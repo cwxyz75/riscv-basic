@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: streams
-blocked_by: [STR4, STR5, STR6, STR7, STR9, STR15, STR16, STR17, STR18]
+blocked_by: [STR4, STR5, STR6, STR7, STR9, STR15, STR16, STR17, STR18, STR20, T389]
 refs: [STR0, STR17, OD394, OD395, OD396, FI1, FA7, FS-SPEC, CONCURRENCY]
 ---
 
@@ -20,8 +20,8 @@ refs: [STR0, STR17, OD394, OD395, OD396, FI1, FA7, FS-SPEC, CONCURRENCY]
 
 ## The change
 
-**Open answers the STR17 shape** (2026-12-21): `OPEN` and `CLONE` of a file answer a duplicate of the file's read or write lender, a view fsd keeps per file
-while a connection needs it (STR17 item 1), and the client makes its stream. fsd makes no stream and no view per open. Build it that way from the start.
+**Open answers the STR17 shape** (2026-12-21): `OPEN` and `CLONE` of a file answer a duplicate of the file's read or write lender, a File (STR20) fsd keeps per file
+while a connection needs it (STR17 item 1), and the client makes its stream. fsd makes no stream and no File per open. `GETVMO` answers the lender too: no client receives fsd's VMO, except `rt::direct` until STR11. Build it that way from the start.
 
 
 1. **Reservations** in `fsfmt/src/pool.rs`: `reserved: u64`. An ordinary `take` sees `available - kept - reserved`; writeback takes from its own reservation.
@@ -54,4 +54,8 @@ a writeback fsd has already started; no pager call takes the append hold; fsd an
 - **Suite:** `a_full_disk_is_enospc_at_the_write_never_after_it`, `a_mapped_store_on_a_full_disk_is_sigbus`,
   `a_fast_writer_waits_for_the_disk_and_finishes`, `fsd_lets_go_of_a_file_when_its_last_mapping_goes`,
   `a_busy_program_at_20_does_not_hold_up_a_page_in`, `a_cut_file_never_shows_old_blocks`.
+- **Two measurements, in the PR** (OD445; findings F5 and F6 of `docs/records/ipc-vmo-review-2026-12-21.md`). They set no bar, and nothing changes for them here:
+  - bytes a second of a large cached stream read, against a plain copy of the same memory. A stream read goes through a kernel buffer that is zeroed twice
+    (`kernel/src/user/stream.rs`, `kernel/src/heap.rs`). D22 has the same question for read requests: add the figures there;
+  - the time a writer waits for a grant while another process reads uncached data, since one fsd thread and one blkd request serve both.
 - **Fable review**, and an Opus re-review of the reservation code.

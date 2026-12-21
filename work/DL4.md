@@ -59,7 +59,7 @@ Nothing is shared between two instances. This is D21.
 7. **A running program's file is not written (OD426), as on Linux.** The kernel counts both sides per file, `exec_out` and `write_out` (STR7), and changes them in the close itself. The shared handler (`fileserver`, STR8) reads them. It keeps no count of its own: it hears of a closed connection later, and a stream can outlive one.
    - Opening a file for writing, or cutting it, while `exec_out > 0` is refused with the new file status `TEXT_BUSY`: `ETXTBSY`.
    - The exec form of `GetVmo` is refused with `TEXT_BUSY` while `write_out > 0`.
-   - Both checks are O(1) and made by the server's one thread, so the two cannot pass each other. The exec form answers a **view** with EXECUTE (STR7), which is counted from that moment, so there is no gap before the program is mapped.
+   - Both checks are O(1) and made by the server's one thread, so the two cannot pass each other. The exec form answers a **File** with EXECUTE (STR20), which is counted from that moment, so there is no gap before the program is mapped.
    - `rename` and `unlink` are not refused: an installer writes a new file and renames it over the old.
    - Shared libraries are covered by the same rule, where Linux covers programs only: they are mapped the same way here.
 8. **Streams.** A file VMO is as long as the largest file (STR3): the loader takes its length from the content size, and refuses an image whose segments pass it.
@@ -77,3 +77,14 @@ Nothing is shared between two instances. This is D21.
 - **Docs:** S4-SPEC's GetVmo once the amendment is approved; SYSCALLS for nothing new (DL3 owns `vmo_seal`); proto's file docs.
 
 **2026-12-20 (OD433).** Runs after `streams`: the file servers' request handling is in `fileserver`, and handles to clients are views (STR7). A program start now reads little by request, so measure D22 again when this lands.
+
+**2026-12-21 (OD445): two changes from the `streams` epic.**
+
+- **Handles to clients are Files (STR20), not views and not VMOs.** Text and rodata map the File. RELRO and data are private copies of it, made with `file_copy`,
+  which are Files too: item 3's relocate, seal and map works on them unchanged. Mapping either needs `MAY_WAIT` (STR21).
+- **An open problem, to settle before this is built: the launcher must not wait for a client's pager.** Item 3 has the spawner map the private copy of the
+  program's file into itself and store relocations there. For a launched program the spawner is the launcher, which has one thread and serves everyone, and the
+  file is one the client chose. A touch of a page the file's pager has not supplied stops the launcher, and an interrupt does not end that wait. Today it
+  waits for nobody: it reads with read requests (`rt/src/aread.rs`). STR21 will refuse the mapping without MAY_WAIT, and the launcher may not pass it for a
+  client's handle. Ways to look at: relocate in the new process before its first instruction; or read the pages to be relocated by read request and write them
+  into an ordinary VMO of the program's job (a copy of RELRO and data only, which are private in any case).
