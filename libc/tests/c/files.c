@@ -316,6 +316,39 @@ int files_test(const char *dir) {
         ok &= a && b && c && d;
     }
     check(ok, "forty files made, read, closed and removed");
+
+    /* STR9: the offset and the append mode belong to the description (on the OS, to the file's stream): switched by fcntl, moved by lseek, shared by dup, left alone by pread and pwrite */
+    {
+        char b[64];
+        struct stat st9;
+        int f = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+        check(f >= 0 && write(f, "0123456789", 10) == 10, "a file of ten bytes");
+        check((fcntl(f, F_GETFL) & O_APPEND) == 0 && (fcntl(f, F_GETFL) & O_ACCMODE) == O_RDWR, "F_GETFL says read-write and no append");
+        check(fcntl(f, F_SETFL, fcntl(f, F_GETFL) | O_APPEND) == 0 && (fcntl(f, F_GETFL) & O_APPEND) != 0, "F_SETFL turns O_APPEND on and F_GETFL says so");
+        check(lseek(f, 2, SEEK_SET) == 2 && write(f, "AB", 2) == 2, "a write with O_APPEND on, the offset elsewhere");
+        check(lseek(f, 0, SEEK_CUR) == 12 && fstat(f, &st9) == 0 && st9.st_size == 12, "went to the end and left the offset after it");
+        check(fcntl(f, F_SETFL, fcntl(f, F_GETFL) & ~O_APPEND) == 0 && (fcntl(f, F_GETFL) & O_APPEND) == 0, "F_SETFL turns it off");
+        check(lseek(f, 1, SEEK_SET) == 1 && write(f, "x", 1) == 1 && lseek(f, 0, SEEK_CUR) == 2, "and a write goes where the offset is");
+        check(pread(f, b, 12, 0) == 12 && memcmp(b, "0x23456789AB", 12) == 0, "the bytes are where they were put");
+        check(lseek(f, 0, SEEK_END) == 12 && lseek(f, -2, SEEK_END) == 10, "SEEK_END counts from the end");
+        check(read(f, b, 8) == 2 && memcmp(b, "AB", 2) == 0, "and a read there gives what is left");
+        errno = 0;
+        check(lseek(f, -100, SEEK_END) == -1 && errno == EINVAL, "a seek before the start is EINVAL");
+        check(lseek(f, 20, SEEK_SET) == 20 && write(f, "Z", 1) == 1, "a write past the end");
+        memset(b, 'q', sizeof b);
+        check(pread(f, b, 10, 12) == 9 && memcmp(b, "\0\0\0\0\0\0\0\0Z", 9) == 0, "the gap reads as zeros");
+        check(lseek(f, 5, SEEK_SET) == 5 && pread(f, b, 3, 0) == 3 && lseek(f, 0, SEEK_CUR) == 5, "pread does not move the offset");
+        check(pwrite(f, "q", 1, 0) == 1 && lseek(f, 0, SEEK_CUR) == 5 && pread(f, b, 1, 0) == 1 && b[0] == 'q', "pwrite does not move it either");
+        struct iovec iov[2] = {{"ab", 2}, {"cd", 2}};
+        check(lseek(f, 0, SEEK_SET) == 0 && writev(f, iov, 2) == 4 && lseek(f, 0, SEEK_CUR) == 4, "writev writes both parts and moves the offset by both");
+        check(pread(f, b, 4, 0) == 4 && memcmp(b, "abcd", 4) == 0, "in order");
+        int g = dup(f);
+        check(g >= 0 && lseek(f, 3, SEEK_SET) == 3 && write(g, "M", 1) == 1, "a dup writes where the other was put");
+        check(lseek(f, 0, SEEK_CUR) == 4 && lseek(g, 0, SEEK_CUR) == 4, "and they share the offset");
+        close(g);
+        close(f);
+        check(unlink(path) == 0, "removed");
+    }
     printf("files: %d failures\n", failures);
     fflush(stdout);
     return failures != 0;

@@ -43,6 +43,7 @@ listed. `rt::fs` passes a server's status through unchanged; the shell maps a fe
   has made a PRIVATE child of: the kernel refuses to shrink a VMO with children, T326; a growth is never refused for a child); the file keeps its length and bytes. The C library gives it `EBUSY`. (NT refuses the same way,
   `STATUS_USER_MAPPED_FILE`.) A truncate of a file nobody maps, or a growth, is never refused for this.
 
+- **A file's stream answers in the kernel's statuses (STR9).** A read, write, seek or flag change on the stream a file server gave with `OPEN` (`fd.rs`, `rt::fs`) ends with the kernel's status, which `fd.rs` maps with the same table: `QUOTA` (-106, the server's, through `pager_fail_grant`) is `EDQUOT`, `NO_SPACE` is `ENOSPC`, `NoMemory` (-5) is `ENOMEM`, `TooBig` (-9) is `EFBIG`, `Interrupted` (-14) is `EINTR` (nothing had moved; the call is not made again, the caller's), `InvalidArgs` (-4, a seek before the start) is `EINVAL`; after a partial success the call answers OK with the short count and the status comes with the next call. A server that gave a stream answers `READ`, `WRITE` and `APPEND` of that file with `NOT_SUPPORTED`.
 - **`SYMLINK` reaches the C library only as a loop.** `pathres` follows a link on the client's side; `ELOOP` is what a path that
   never ends gives, and `fd.rs` maps `SYMLINK` to it for a caller that did not follow.
 - **The spawn channel's own mapping** (`libc/src/spawn.rs`, `status_errno`) is narrower: `NOT_FOUND` is `ENOENT`, `QUOTA` is `EAGAIN`
