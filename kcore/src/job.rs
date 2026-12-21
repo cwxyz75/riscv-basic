@@ -58,10 +58,16 @@ pub const PROCESS_RECORD_BYTES: u64 = 2688;
 /// 32-byte display name, the cell the name is kept in (`Vmos::set_name`) being part of what the record pays for. 3712 to 3776 (KLIM2: an `FMap`'s spare chunks moved into a list of their own behind a box, made at the first `reserve`, so each map of the VMO holds one more small block: 64 bytes a VMO, measured). 3776 to 4032 (VID1: the VMO's uid, and a `VmoRef` where each mapping and region held a bare id: with two regions of a one-page VMO in a family of its own the heap grew by 736 bytes a VMO and the old figure fell 193 short at 64 VMOs, measured).
 /// 4032 to 4480 (STR1: a VMO's file record, made by the first content size: the content size, the time, the append hold with its counts of waiters and the map of streams, 384 bytes in a
 /// 512-byte class, held by `kcore/tests/record_bytes.rs`, which gives every VMO it measures a content size).
-pub const VMO_RECORD_BYTES: u64 = 4480;
+/// 4480 to 4480 + [`HOLD_NODE_BYTES`] (STR14: the file record's append-hold node, a node of the donation graph; the node is made with the record, so a VMO pays for it whether or not its content size is set yet, a bound).
+pub const VMO_RECORD_BYTES: u64 = 4480 + HOLD_NODE_BYTES;
 /// What a stream's object is charged beyond the object itself (STR1): its record in the VMO's file (a box of the stream's words and its seek hold, 336 bytes in a 512-byte class)
 /// and its place in the file's map of streams, as the map's chunks share it.
-pub const STREAM_RECORD_BYTES: u64 = 1024;
+/// 1024 to 1024 + [`HOLD_NODE_BYTES`] (STR14: the stream's seek-hold node).
+pub const STREAM_RECORD_BYTES: u64 = 1024 + HOLD_NODE_BYTES;
+/// What a hold's node in the donation graph holds of the heap (STR14), as the allocator charges it: its slot in the graph (the node's lock and body, in a box of its own) and its record
+/// in the table of hold nodes. An upper bound the kernel asserts at build time (`kernel/src/thread.rs`); the host's graph keeps its nodes elsewhere, so `kcore/tests/record_bytes.rs`
+/// measures the records without them and this is the bound's own part.
+pub const HOLD_NODE_BYTES: u64 = 640;
 /// What the kernel's directory keeps for one job slot beyond the [`JobSlot`] itself: the job's lock and body (`klock::Spin<JobBody>`, class `JOB`), as an upper
 /// bound the kernel asserts at build time (`kernel/src/kmem.rs`), as `kernel/src/vmofam.rs` does for a family's cell. KLIM1.
 pub const KERNEL_JOB_SLOT_EXTRA: u64 = 448;

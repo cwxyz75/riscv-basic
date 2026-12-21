@@ -118,10 +118,19 @@ pub trait MemAccess<M: PhysMem> {
     fn fam(&mut self, r: VmoRef) -> Sec<'_, M> {
         self.fam_keyed(r, 0)
     }
+    /// Who makes and retires the donation graph's hold nodes (STR14, [`crate::hold::HoldNodes`]): used **outside** a family's section (`end` first). The kernel's is its table of
+    /// nodes; an accessor of a host test with no donation graph has the default, whose nodes find nothing (the holds queue and hand over in order and lend nothing).
+    fn hold_nodes(&mut self) -> &mut dyn crate::hold::HoldNodes {
+        // (a zero-sized value: the box allocates nothing, and leaking it loses nothing)
+        alloc::boxed::Box::leak(alloc::boxed::Box::new(crate::hold::UnlinkedNodes))
+    }
 }
 
 /// A borrowed accessor is one too (a context's `mem` reached through `&mut` of the context).
 impl<M: PhysMem, T: MemAccess<M> + ?Sized> MemAccess<M> for &mut T {
+    fn hold_nodes(&mut self) -> &mut dyn crate::hold::HoldNodes {
+        (**self).hold_nodes()
+    }
     fn fam_keyed(&mut self, r: VmoRef, key: u64) -> Sec<'_, M> {
         (**self).fam_keyed(r, key)
     }
@@ -733,6 +742,7 @@ impl Families {
     }
 
     /// A store whose tags have `index_bits` bits of slot (`index_bits_for`).
+    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the store is built once, `Vmos` is by value in it)
     pub fn with_index_bits(index_bits: u32) -> Families {
         Families {
             tags: FamSlots::new(index_bits),

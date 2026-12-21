@@ -1159,6 +1159,11 @@ impl Session {
 }
 
 impl MemAccess<DirectMap> for Session {
+    fn hold_nodes(&mut self) -> &mut dyn kcore::hold::HoldNodes {
+        // (STR14: the table of the donation graph's hold nodes; a zero-sized value, so the box allocates nothing)
+        Box::leak(Box::new(crate::thread::HoldNodeTable))
+    }
+
     fn fam_keyed(&mut self, r: VmoRef, key: u64) -> Sec<'_, DirectMap> {
         let id = r.id;
         let same = self.open.as_ref().is_some_and(|o| {

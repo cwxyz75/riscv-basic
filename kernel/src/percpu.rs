@@ -232,6 +232,8 @@ pub struct PerHart {
     pub emergency_top: AtomicU64,
     /// Dense index of this hart (0 is the boot hart).
     pub index: AtomicUsize,
+    /// The next number of a hold node this hart makes (STR14: a node's id is the hart's index and this count, so no global counter is written when a stream or a file is made).
+    pub hold_seq: AtomicU64,
     /// The SBI hart id.
     pub hart_id: AtomicUsize,
     /// Set (release) once the hart is running kernel code.
@@ -553,6 +555,7 @@ impl PerHart {
             scratch_sp: AtomicU64::new(0),
             emergency_top: AtomicU64::new(0),
             index: AtomicUsize::new(0),
+            hold_seq: AtomicU64::new(0),
             hart_id: AtomicUsize::new(0),
             online: AtomicBool::new(false),
             hart_state: AtomicU8::new(HART_OFFLINE),

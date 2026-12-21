@@ -731,11 +731,19 @@ pub(super) fn pi_thread_gone(s: &ksys::Shared, tid: Tid, pid: u64) {
     {
         match kind {
             kcore::donate::Kind::Pi(key) => pi_owner_ended(s, (tid, pid), donor, key),
-            _ => irq::off(|| {
-                thread::pi_op(|g, sink| {
-                    kcore::donate::revoke_to(g, donor, tid, sink);
+            kind => {
+                // (STR14: a hold's node never lends to a thread that is leaving: a holder lets go of every hold before its call returns, killed or not, so a thread that reaches
+                // the end of its life holds none. This arm would end that edge silently, before `donate::gone` runs)
+                debug_assert!(
+                    kind != kcore::donate::Kind::HoldOwner && !kcore::donate::is_hold(donor),
+                    "a thread ended while it had a hold"
+                );
+                irq::off(|| {
+                    thread::pi_op(|g, sink| {
+                        kcore::donate::revoke_to(g, donor, tid, sink);
+                    })
                 })
-            }),
+            }
         }
     }
     thread::pi_gone(tid);

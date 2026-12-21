@@ -804,6 +804,123 @@ pub fn a_low_holder_runs_at_the_third_waiters_priority() -> Outcome {
     Ok(())
 }
 
+/// A waiter that appends one byte through the stream `WAITER_STREAM` **at its seek offset** (`AT_SEEK`: it takes the stream's seek hold, then the file's append hold), at the priority
+/// in `WAITER_PRIO`.
+extern "C" fn seek_waiter(_: usize) -> ! {
+    let _ = sys::thread_set_sched(0, WAITER_PRIO.load(Ordering::SeqCst) as u8, 0);
+    let s = WAITER_STREAM.load(Ordering::SeqCst);
+    let b = [1u8];
+    let iov = [b.as_ptr() as u64, 1u64];
+    let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, AT];
+    let r = sys::stream_writev(s, args.as_ptr(), 32);
+    if r.status != 0 {
+        APP_ERR.store(1, Ordering::SeqCst);
+    }
+    sys::thread_exit(0)
+}
+
+/// The holder's effective priority, as `object_get_info` THREAD says.
+fn effective_of(t: u64) -> Result<u64, Detail> {
+    let mut buf = [0u8; rt::abi::info::ThreadInfo::BYTES];
+    ok(
+        sys::object_get_info(t, rt::abi::info::THREAD, &mut buf),
+        "object_get_info THREAD",
+    )?;
+    Ok(rt::abi::info::ThreadInfo::from_bytes(&buf).effective_priority)
+}
+
+/// The shape of both STR14 tests (D23): a holder H (5) appends 24 MiB; F (5) queues for the append hold; W (5) takes the seek hold of stream `s` with an `AT_SEEK` append and queues second
+/// for the append hold. Returns the handles (H, F, W) and the stream `s`; the caller's priority is above every one of them, so that at one hart they run only while it naps.
+fn behind_the_first() -> Result<(u64, u64, u64, u64), Detail> {
+    // (above every waiter, so that at one hart the sampling goes on while the holder runs)
+    let _ = sys::thread_set_sched(0, 60, 0);
+    let v = file(1, true, 0)?;
+    APP_BUF.store(buf_map(1 << 20, b'L')? as u64, Ordering::SeqCst);
+    APP_ERR.store(0, Ordering::SeqCst);
+    PRIO_DONE.store(0, Ordering::SeqCst);
+    APP_STREAM.store(stream(v, ast::WRITE | ast::APPEND)?, Ordering::SeqCst);
+    let h = new_thread(low_holder, 0)?;
+    let probe = stream(v, ast::READ)?;
+    let until = sys::clock_get() + 30_000;
+    while end_of(probe)? == 0 && PRIO_DONE.load(Ordering::SeqCst) == 0 && sys::clock_get() < until {
+        sys::thread_yield();
+    }
+    WAITER_PRIO.store(5, Ordering::SeqCst);
+    WAITER_STREAM.store(stream(v, ast::WRITE | ast::APPEND)?, Ordering::SeqCst);
+    let f = new_thread(waiter, 0)?;
+    nap(5)?;
+    let s = stream(v, ast::WRITE | ast::APPEND)?;
+    WAITER_STREAM.store(s, Ordering::SeqCst);
+    let w = new_thread(seek_waiter, 0)?;
+    nap(5)?;
+    ensure_eq!(
+        PRIO_DONE.load(Ordering::SeqCst),
+        0,
+        "the holder is still appending"
+    );
+    ensure_eq!(effective_of(h)?, 5, "nobody lends to the holder yet");
+    Ok((h, f, w, s))
+}
+
+/// The end of the STR14 tests: everything finishes, and the caller's priority goes back.
+fn behind_the_first_end(ts: &[u64]) -> Outcome {
+    for &t in ts {
+        wait_signal(t, sig::TERMINATED, 60_000, "a thread ended")?;
+        sys::handle_close(t);
+    }
+    let _ = sys::thread_set_sched(0, 10, 0);
+    ensure_eq!(APP_ERR.load(Ordering::SeqCst), 0, "a call failed");
+    Ok(())
+}
+
+/// D23 rule B (STR14): a donation to a waiter that is not first reaches the holder. H (5) appends; F (5) queues; W (5) holds the stream `s`'s seek hold and queues second; X (40) calls on
+/// `s`, queues on the seek hold and lends to W. X -> S -> W -> A -> H: the holder is seen at 40, though W queued at 5 behind F, and is back at 5 when X goes.
+pub fn a_waiter_behind_the_first_raised_by_a_donation_raises_the_holder() -> Outcome {
+    let (h, f, w, s) = behind_the_first()?;
+    WAITER_PRIO.store(40, Ordering::SeqCst);
+    WAITER_STREAM.store(s, Ordering::SeqCst);
+    let x = new_thread(seek_waiter, 0)?;
+    // (X runs at once, above H: its call queues on the seek hold W has)
+    nap(5)?;
+    let seen = effective_of(h)?;
+    let w_seen = effective_of(w)?;
+    // X is ended by the end of the test (a kill ends its wait: the lend goes back at once)
+    behind_the_first_end(&[h, f, w, x])?;
+    ensure_eq!(w_seen, 40, "W is lent X's priority");
+    ensure_eq!(
+        seen,
+        40,
+        "the holder, at 5, with W second in line for the append hold, is lent what W is lent"
+    );
+    Ok(())
+}
+
+/// D23 rule B (STR14): `thread_set_sched` of a waiter that is not first reaches the holder, and so does a lowering of it. As above, with no X: W is set to 40 and the holder is seen at 40;
+/// W is set to 5 again before its turn, and the holder is back at 5.
+pub fn a_waiter_behind_the_first_raised_by_thread_set_sched_raises_the_holder() -> Outcome {
+    let (h, f, w, _s) = behind_the_first()?;
+    ensure_eq!(
+        st(sys::thread_set_sched(w, 40, 0)),
+        Some(S::Ok),
+        "thread_set_sched of W"
+    );
+    let raised = effective_of(h)?;
+    ensure_eq!(
+        st(sys::thread_set_sched(w, 5, 0)),
+        Some(S::Ok),
+        "thread_set_sched of W, back"
+    );
+    let lowered = effective_of(h)?;
+    behind_the_first_end(&[h, f, w])?;
+    ensure_eq!(
+        raised,
+        40,
+        "the holder, at 5, with W second in line, is seen at the priority W was set to"
+    );
+    ensure_eq!(lowered, 5, "and back at 5 when W is set to 5 again");
+    Ok(())
+}
+
 /// A stream write is a `vmo_write` for the code-creation policy (T384): a program whose job has `MAKE_EXEC` denied after it started has its `stream_writev` into a VMO an executable
 /// mapping of its space sees refused, nothing written; with no executable mapping the write is made, and the VMO is not mapped executable in the job afterwards.
 pub fn a_stream_write_obeys_the_code_creation_policy() -> Outcome {

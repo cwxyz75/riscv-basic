@@ -153,8 +153,8 @@ fn run(seed: u64, resizable: bool) {
     };
     w.set_size(first).unwrap();
     let keys = [
-        w.vmos.stream_new(w.id.id, 3, 0).unwrap(),
-        w.vmos.stream_new(w.id.id, 3, 0).unwrap(),
+        w.vmos.stream_new(w.id.id, 3, 0, 0).unwrap(),
+        w.vmos.stream_new(w.id.id, 3, 0, 0).unwrap(),
     ];
     for step in 0..300 {
         let ctx = format!("seed {seed} step {step}");

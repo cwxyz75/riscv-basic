@@ -104,7 +104,7 @@ fn a_streams_calls_do_not_depend_on_how_many_streams_the_vmo_has() {
     for streams in [1usize, 10_000] {
         let mut w = world();
         let keys: Vec<u64> = (0..streams)
-            .map(|_| w.vmos.stream_new(w.id.id, 3, 0).unwrap())
+            .map(|_| w.vmos.stream_new(w.id.id, 3, 0, 0).unwrap())
             .collect();
         let mid = keys[keys.len() / 2];
         let before = kcore::fmap::visits();

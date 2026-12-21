@@ -48,6 +48,7 @@ fn world(content: u64, map: u64) -> W {
             0x77,
             (content, 3),
             vmos.host_uids(1),
+            0,
         )
         .unwrap();
     let mut w = W {
@@ -159,7 +160,8 @@ fn a_file_vmo_has_the_largest_size_and_a_content_size() {
             (7, None),
             1,
             (abi::user::TOP + 1, 0),
-            vmos.host_uids(1)
+            vmos.host_uids(1),
+            0
         ),
         Err(VmoError::OutOfRange)
     );

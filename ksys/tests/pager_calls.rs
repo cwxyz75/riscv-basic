@@ -239,6 +239,7 @@ impl W {
                 key,
                 (content, 42),
                 self.vmos.host_uids(1),
+                0,
             )
             .unwrap();
         (id.id, self.vmo_handle(id.id, Rights::PAGER_VMO))

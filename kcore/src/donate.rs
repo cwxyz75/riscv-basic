@@ -82,9 +82,25 @@ pub enum Kind {
     Pi(Key),
     /// A thread held off by a walk lends to the walker (OD284).
     Fence,
-    /// The first waiter of a hold (STR1: the append hold of a file's VMO, the seek hold of a stream) lends to the thread that has it, at the best priority among
-    /// all the waiters (`DonateNode::lift`): one edge a hold, whatever the number of waiters (`kcore::hold`).
+    /// A waiter of a hold (STR1, STR14: the append hold of a file's VMO, the seek hold of a stream) lends to the **hold's node** ([`HOLD_TAG`]): every waiter has this edge,
+    /// and the node's effective priority is the best of the waiters' current ones (`kcore::hold`).
     Hold,
+    /// A hold's node lends to the thread that has the hold (STR14, rule B): one edge a hold, whatever the number of waiters.
+    HoldOwner,
+}
+
+/// The bit that marks an id as a **hold's node** and not a thread (STR14): no thread id has it (thread ids are far below 2^32, `klock::ttab`). The other bits are the node's
+/// own number, which is never given to another node (a hold node's id is not reused, so an id that was retired finds nothing). An id is never a node's address.
+pub const HOLD_TAG: Tid = 1 << 63;
+
+/// Is `id` a hold's node (and not a thread)?
+pub const fn is_hold(id: Tid) -> bool {
+    id & HOLD_TAG != 0
+}
+
+/// The id of the hold node numbered `n` (below 2^63).
+pub const fn hold_id(n: u64) -> Tid {
+    HOLD_TAG | (n & !HOLD_TAG)
 }
 
 /// A thread's one out-edge.
@@ -98,10 +114,6 @@ pub struct Out {
 pub struct DonateNode {
     base: Prio,
     eff: Prio,
-    /// A priority the thread is lifted to for as long as it is the first waiter of a hold (STR1, `kcore::hold`): the best priority of everyone waiting behind it,
-    /// kept as one number so that the hold lends through one edge, not one for each waiter. 0: none. Set and cleared by the hold's owner, which holds the
-    /// hold's lock (`set_lift`).
-    lift: Prio,
     /// The longest chain of donors below this thread (0: none): a donor's height plus one, the largest.
     h: u8,
     out: Option<Out>,
@@ -129,7 +141,6 @@ impl DonateNode {
         DonateNode {
             base,
             eff: base,
-            lift: 0,
             h: 0,
             out: None,
             call: 0,
@@ -232,7 +243,7 @@ impl DonateNode {
         } else {
             (63 - self.mask.leading_zeros()) as Prio
         };
-        let eff = self.base.max(top).max(self.lift);
+        let eff = self.base.max(top);
         let h = if self.hmask == 0 {
             0
         } else {
@@ -331,6 +342,9 @@ impl<M: NodeMutex> Slot<M> {
 
 /// The thread records, as the graph reaches them: a lookup that takes no lock. The reference lives as long as the graph value (the kernel's holds the epoch
 /// section that keeps the records whole).
+///
+/// An id with [`HOLD_TAG`] is a hold's node (STR14): it is found only through the table of hold nodes, by a **validated lookup** (the number is looked up under the epoch; an id
+/// is never a node's address), so an id that was never made, or was retired, finds nothing. The thread table never answers for a tagged id.
 pub trait Graph {
     type M: NodeMutex;
     fn slot(&self, tid: Tid) -> Option<&Slot<Self::M>>;
@@ -370,6 +384,11 @@ impl<G: Graph> Pair<'_, G> {
 
 fn lock_pair<G: Graph>(g: &G, a: Tid, b: Tid) -> Option<Pair<'_, G>> {
     debug_assert!(a != b);
+    // (STR14: an edge always has a thread at one end, so two hold nodes are never locked together; a hold node's id is above every thread's, so the thread is locked first)
+    debug_assert!(
+        !(is_hold(a) && is_hold(b)),
+        "an edge between two hold nodes"
+    );
     let (sa, sb) = (g.slot(a)?, g.slot(b)?);
     // (the negative control `fault-donate-pair-unordered` takes them in the caller's order: two makers in opposite directions then deadlock)
     #[cfg(not(feature = "fault-donate-pair-unordered"))]
@@ -394,6 +413,17 @@ fn lock_pair<G: Graph>(g: &G, a: Tid, b: Tid) -> Option<Pair<'_, G>> {
     })
 }
 
+/// A hold node's edge is made or ended: its generation moves with it, so a walk that read the old edge stops (STR14). The negative control `fault-hold-node-stale-retarget` leaves
+/// the generation where it was for a hold node's edges (a hand-over that moves the node's edge in place), so a walk in flight carries on into the old holder.
+fn bump_edge(fs: &Side, from: Tid) {
+    #[cfg(feature = "fault-hold-node-stale-retarget")]
+    if is_hold(from) {
+        return;
+    }
+    let _ = from;
+    fs.bump();
+}
+
 /// What making or ending an edge left to do: the receiver's change, and where its own chain goes on.
 struct Ended {
     to: Tid,
@@ -412,7 +442,7 @@ fn link<G: Graph>(
     (t, ts): (&mut DonateNode, &Side),
 ) -> Ended {
     f.out = Some(Out { to, kind });
-    fs.bump();
+    bump_edge(fs, from);
     fs.set_contribution((f.eff, f.h));
     t.add(f.eff, f.h);
     let head = t.first_in;
@@ -442,7 +472,7 @@ fn unlink<G: Graph>(
     (t, ts): (&mut DonateNode, &Side),
 ) -> Ended {
     f.out = None;
-    fs.bump();
+    bump_edge(fs, from);
     let (p, h) = fs.contribution();
     t.sub(p, h);
     let (prev, next) = (
@@ -1032,30 +1062,6 @@ pub fn set_base_begin<G: Graph>(g: &G, tid: Tid, base: Prio, sink: &mut dyn FnMu
     }
 }
 
-/// Thread `tid` is lifted to at least `lift` (0: no lift) as the first waiter of a hold (STR1): its effective priority is the largest of its base, what is donated
-/// to it and the lift, and the change is walked to the thread it lends to. A thread that is not in the graph is left alone.
-pub fn set_lift_begin<G: Graph>(g: &G, tid: Tid, lift: Prio, sink: &mut dyn FnMut(Change)) -> Walk {
-    let Some(s) = g.slot(tid) else {
-        return Walk::none();
-    };
-    let mut n = s.node.lock();
-    n.lift = lift;
-    let changed = n.recompute(&s.side);
-    let (eff, next) = (n.eff, n.next(&s.side));
-    drop(n);
-    if changed.0 {
-        sink(Change { tid, eff });
-        Walk::carry(tid, next)
-    } else {
-        Walk::none()
-    }
-}
-
-/// [`set_lift_begin`] to the end of the walk.
-pub fn set_lift<G: Graph>(g: &G, tid: Tid, lift: Prio, sink: &mut dyn FnMut(Change)) {
-    set_lift_begin(g, tid, lift, sink).run(g, sink);
-}
-
 /// [`set_base_begin`] to the end of the walk.
 pub fn set_base<G: Graph>(g: &G, tid: Tid, base: Prio, sink: &mut dyn FnMut(Change)) {
     set_base_begin(g, tid, base, sink).run(g, sink);
@@ -1135,10 +1141,15 @@ pub mod host {
         fn set_instance(&mut self, _tid: Tid) {}
     }
 
-    /// The nodes of some threads.
+    /// The nodes of some threads, and of the hold nodes made (and not retired) so far.
     #[derive(Default)]
     pub struct HostGraph {
         slots: BTreeMap<Tid, Box<Slot<HostMutex>>>,
+        /// The hold nodes (STR14), by id: made and retired while the graph is shared (`&self`), so behind a std mutex that only the table lookup takes. A retired node is
+        /// leaked, not freed (a walk in flight may stand on it, as the kernel's epoch keeps a retired node whole), and its number is never given again.
+        holds: std::sync::Mutex<Vec<(Tid, &'static Slot<HostMutex>)>>,
+        next_hold: core::sync::atomic::AtomicU64,
+        made: core::sync::atomic::AtomicU64,
     }
 
     impl HostGraph {
@@ -1158,16 +1169,82 @@ pub mod host {
             );
         }
 
-        /// How many times any node's lock has been taken.
+        /// A new hold node (STR14): its id. May be called while the graph is shared.
+        #[allow(clippy::expect_used)] // INVARIANT: host tests only; the heap has room
+        pub fn make_hold(&self) -> Tid {
+            self.try_make_hold().expect("room for a hold node")
+        }
+
+        /// [`HostGraph::make_hold`] with every allocation fallible (`None`: no memory, nothing made), for the tests that fail each allocation in turn.
+        #[allow(clippy::unwrap_used)] // INVARIANT: host tests only; a poisoned lock is a test that already failed
+        #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (a host test's graph: a slot is built on the stack, then moved to the heap)
+        pub fn try_make_hold(&self) -> Option<Tid> {
+            let mut one: Vec<Slot<HostMutex>> = Vec::new();
+            one.try_reserve_exact(1).ok()?;
+            one.push(Slot::new(
+                HostMutex(Mutex::new(DonateNode::new(0)), Default::default()),
+                0,
+            ));
+            let mut holds = self.holds.lock().unwrap();
+            holds.try_reserve(1).ok()?;
+            let n = self
+                .next_hold
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let id = super::hold_id(n.saturating_add(1));
+            let slot: &'static Slot<HostMutex> = &Box::leak(one.into_boxed_slice())[0];
+            holds.push((id, slot));
+            self.made
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            Some(id)
+        }
+
+        /// The hold node `id` is retired: it is found no more.
+        #[allow(clippy::unwrap_used)] // INVARIANT: host tests only
+        pub fn retire_hold(&self, id: Tid) {
+            self.holds.lock().unwrap().retain(|&(i, _)| i != id);
+        }
+
+        /// How many hold nodes are live (made and not retired).
+        #[allow(clippy::unwrap_used)] // INVARIANT: host tests only
+        pub fn live_holds(&self) -> usize {
+            self.holds.lock().unwrap().len()
+        }
+
+        /// How many hold nodes have been made.
+        pub fn holds_made(&self) -> u64 {
+            self.made.load(core::sync::atomic::Ordering::Relaxed)
+        }
+
+        /// How many times any node's lock has been taken (hold nodes' too).
+        #[allow(clippy::unwrap_used)] // INVARIANT: host tests only
         pub fn takes(&self) -> u64 {
             self.slots
                 .values()
                 .map(|s| s.node.1.load(core::sync::atomic::Ordering::Relaxed))
+                .chain(
+                    self.holds
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|(_, s)| s.node.1.load(core::sync::atomic::Ordering::Relaxed)),
+                )
                 .sum()
         }
 
+        /// How many times thread or hold node `id`'s lock has been taken.
+        pub fn takes_of(&self, id: Tid) -> u64 {
+            self.slot(id)
+                .map_or(0, |s| s.node.1.load(core::sync::atomic::Ordering::Relaxed))
+        }
+
+        /// Every thread's id and every live hold node's.
+        #[allow(clippy::unwrap_used)] // INVARIANT: host tests only
         pub fn tids(&self) -> Vec<Tid> {
-            self.slots.keys().copied().collect()
+            self.slots
+                .keys()
+                .copied()
+                .chain(self.holds.lock().unwrap().iter().map(|&(i, _)| i))
+                .collect()
         }
 
         pub fn len(&self) -> usize {
@@ -1178,7 +1255,7 @@ pub mod host {
             self.slots.is_empty()
         }
 
-        /// DN1 to DN3 from scratch ([`super::audit`]) over every thread.
+        /// DN1 to DN3 from scratch ([`super::audit`]) over every thread and every live hold node.
         pub fn audit(&self) -> Result<(), alloc::string::String> {
             super::audit(self, &self.tids())
         }
@@ -1186,7 +1263,17 @@ pub mod host {
 
     impl Graph for HostGraph {
         type M = HostMutex;
+        #[allow(clippy::unwrap_used)] // INVARIANT: host tests only
         fn slot(&self, tid: Tid) -> Option<&Slot<HostMutex>> {
+            if super::is_hold(tid) {
+                return self
+                    .holds
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(i, _)| *i == tid)
+                    .map(|&(_, s)| s);
+            }
             self.slots.get(&tid).map(|b| &**b)
         }
     }
@@ -1198,7 +1285,6 @@ pub mod host {
 pub fn audit<G: Graph>(g: &G, tids: &[Tid]) -> Result<(), String> {
     struct Snap {
         base: Prio,
-        lift: Prio,
         eff: Prio,
         h: u8,
         out: Option<Out>,
@@ -1221,7 +1307,6 @@ pub fn audit<G: Graph>(g: &G, tids: &[Tid]) -> Result<(), String> {
             t,
             Snap {
                 base: n.base,
-                lift: n.lift,
                 eff: n.eff,
                 h: n.h,
                 out: n.out,
@@ -1250,7 +1335,7 @@ pub fn audit<G: Graph>(g: &G, tids: &[Tid]) -> Result<(), String> {
         let mut want_donors = [0u32; PRIOS];
         let mut want_h = [0u32; HEIGHTS];
         let mut edges = 0u32;
-        let mut want_eff = n.base.max(n.lift);
+        let mut want_eff = n.base;
         let mut want_height = 0u8;
         for (d, dn) in &snaps {
             if dn.out.is_none_or(|o| o.to != *t) {
@@ -1334,6 +1419,25 @@ pub fn audit<G: Graph>(g: &G, tids: &[Tid]) -> Result<(), String> {
         }
         if n.gone && (n.out.is_some() || n.n_in != 0) {
             return Err(alloc::format!("thread {t} has gone with edges (DN3)"));
+        }
+        // (STR14) a thread lends to a hold's node only with a `Hold` edge, and a hold's node only to a thread with a `HoldOwner` edge, and has no base priority
+        if let Some(o) = n.out {
+            let ok = match (is_hold(*t), is_hold(o.to)) {
+                (false, true) => o.kind == Kind::Hold,
+                (true, false) => o.kind == Kind::HoldOwner,
+                (true, true) => false,
+                (false, false) => o.kind != Kind::Hold && o.kind != Kind::HoldOwner,
+            };
+            if !ok {
+                return Err(alloc::format!(
+                    "{t} -> {} is an edge of kind {:?} between these kinds of node",
+                    o.to,
+                    o.kind
+                ));
+            }
+        }
+        if is_hold(*t) && n.base != 0 {
+            return Err(alloc::format!("hold node {t:x} has a base priority"));
         }
         // acyclic, bounded: the chain above, and the longest chain through this thread
         let mut hops = 0usize;

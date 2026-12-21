@@ -22,7 +22,7 @@ use falloc::Reserved;
 
 mod file;
 mod payer;
-pub use file::{FileAt, FileRec, Hold, Put};
+pub use file::{FileAt, FileRec, Hold, Put, StreamRemoved};
 pub use payer::REPAY_PAGES;
 
 /// Pages in a large page (a level-1 leaf of Sv39) and the block of a LARGE VMO (T318, KERNEL-V1-SPEC 4.3 as amended 2026-12-01).
@@ -2357,8 +2357,11 @@ pub struct Vmos {
     /// File VMOs that went from one outside holder to none (STR7, `Vmos::file_note`), each as (its id, its uid, the object of its maker, which is told): the memory worker settles the level NO_HOLDERS of
     /// that object (`take_holders`). At most one note per VMO (`FileRec::pending`). Its room is made with the VMO's file record (`reserve_file_note`: a hold's end never allocates), 32 bytes a file VMO.
     released: alloc::vec::Vec<(u64, u64, crate::object::ObjId)>,
-    /// The file VMOs this store holds now (what `reserve_file_note` sizes `released` for).
+    /// The file VMOs this store holds now (what `reserve_file_note` sizes `released` and `retired` for).
     file_recs: u32,
+    /// The hold nodes (STR14) of file records that went with their VMO: the memory worker retires them after the family's section (`take_retired`; the epoch's retire may reclaim,
+    /// which must not happen under `VMO`). Its room is made with the file's record (`reserve_file_note`), 8 bytes a file VMO.
+    retired: alloc::vec::Vec<crate::sched::Tid>,
     /// The reclaim sweep's place (T321): the slot of the pager's VMO it is in and the page it goes on from. Per family: the sweep takes one family at a
     /// time (`vmofam::MemAccess::reclaimable`).
     /// (A slot index fits 32 bits: an id carries it in at most 32, `id_at`; kept narrow so the store's record stays within its size class, OD285 (12).)
@@ -6128,6 +6131,7 @@ impl Vmos {
     /// A file VMO a pager makes (`pager_create_vmo` with `FILE`, STR3): a pager's VMO of the largest size, `abi::user::TOP`, with a content size `content` (a `FileRec`, made before the
     /// VMO so that a refusal makes nothing: `NoMemory`). The size never changes; the content size does (`vmo_set_content_size`, a stream write), and the pager is asked for nothing at or
     /// past the end of the last page that holds content.
+    #[allow(clippy::too_many_arguments)] // (the call's parts, as `create_pager_in` has them, and the record's hold node (STR14); the tests name each)
     pub fn create_pager_file_in(
         &mut self,
         jobs: &mut dyn JobsAt,
@@ -6136,13 +6140,14 @@ impl Vmos {
         key: u64,
         (content, now): (u64, u64),
         uid: u64,
+        node: crate::sched::Tid,
     ) -> Result<VmoRef, VmoError> {
         if content > abi::user::TOP {
             return Err(VmoError::OutOfRange);
         }
         // (STR7: the room for the note this file's last outside holder's end leaves, made before the record, and the file counted: a hold's end never allocates)
         self.reserve_file_note()?;
-        let rec = file::new_file(content, now)?;
+        let rec = file::new_file(content, now, node)?;
         let r = self.create_pager_in(
             jobs,
             abi::user::TOP / PAGE_SIZE,
@@ -8275,7 +8280,10 @@ impl Vmos {
 
     /// Is a dirty notice owed to some pager (`take_notice`), or a pager VMO's going to be told to its pager's waiters (`take_gone`)?
     pub fn has_notices(&self) -> bool {
-        self.notices_due != 0 || !self.gone.is_empty() || !self.released.is_empty()
+        self.notices_due != 0
+            || !self.gone.is_empty()
+            || !self.released.is_empty()
+            || !self.retired.is_empty()
     }
 
     /// Is the store empty: no VMO, none dying, nothing logged, no need posted (a family's store can then go)?
@@ -8288,6 +8296,7 @@ impl Vmos {
             && self.dma.pages == 0
             && self.gone.is_empty()
             && self.released.is_empty()
+            && self.retired.is_empty()
     }
 
     /// The shared zero frame, made now (the kernel does it at boot so that a leak check that counts frames sees it in its baseline).
@@ -8557,13 +8566,14 @@ impl Vmos {
         let Some(v) = self.slots.get(slot_i).and_then(|s| s.vmo.as_ref()) else {
             return;
         };
-        let (had_file, source, exec) = (
-            v.file.is_some(),
+        let (file_node, source, exec) = (
+            v.file.as_deref().map(|f| f.append.st.node()),
             v.out_counted.then_some(v.parent).flatten(),
             v.out_exec,
         );
-        if had_file {
+        if let Some(node) = file_node {
             self.file_recs = self.file_recs.saturating_sub(1);
+            self.node_retired(node);
         }
         if let Some(src) = source {
             self.file_out_drop(src.id, Hold { exec, write: false });

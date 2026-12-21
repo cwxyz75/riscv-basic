@@ -71,9 +71,10 @@ impl Hold {
         for &(t, p) in threads {
             g.add(t, p);
         }
+        let node = g.make_hold();
         Arc::new(Hold {
             m: Mutex::new(Inner {
-                st: HoldState::new(),
+                st: HoldState::new(node),
                 q: VecQueue::default(),
                 g,
                 handed: 0,
@@ -85,11 +86,11 @@ impl Hold {
     }
 
     /// Ask for the hold: the node, and whether the caller has it.
-    fn ask(&self, tid: u64, prio: u8) -> (usize, bool) {
+    fn ask(&self, tid: u64) -> (usize, bool) {
         let mut i = self.m.lock().unwrap();
         let i = &mut *i;
-        let node = i.q.make(tid, prio);
-        let got = i.st.acquire(&mut i.q, &i.g, node, tid, &mut |_| {});
+        let node = i.q.make(tid);
+        let got = i.st.acquire(&mut i.q, &i.g, node, tid, &mut |_| {}, &mut 0);
         (node, got == Acquired::Held)
     }
 
@@ -115,7 +116,7 @@ impl Hold {
         let mut i = self.m.lock().unwrap();
         let i = &mut *i;
         let waiting = i.q.list.len();
-        let next = i.st.release(&mut i.q, &i.g, tid, &mut |_| {});
+        let next = i.st.release(&mut i.q, &i.g, tid, &mut |_| {}, &mut 0);
         // (one wake per release, to a waiter, if there was one)
         assert_eq!(
             next.is_some(),
@@ -130,8 +131,8 @@ impl Hold {
         }
     }
 
-    fn appender(&self, tid: u64, prio: u8) {
-        let (node, held) = self.ask(tid, prio);
+    fn appender(&self, tid: u64) {
+        let (node, held) = self.ask(tid);
         if !held {
             self.wait(node);
         }
@@ -140,8 +141,8 @@ impl Hold {
     }
 
     /// A thread that asks and is killed: it leaves if it is still queued, and releases if it was handed the hold meanwhile.
-    fn killed(&self, tid: u64, prio: u8) {
-        let (node, held) = self.ask(tid, prio);
+    fn killed(&self, tid: u64) {
+        let (node, held) = self.ask(tid);
         if held {
             self.release(tid);
             return;
@@ -176,9 +177,9 @@ fn two_appenders_and_a_killed_waiter() {
     explore(|| {
         let h = Hold::new(&[(1, 3), (2, 5), (3, 9)]);
         let (a, b, c) = (h.clone(), h.clone(), h.clone());
-        let ta = thread::spawn(move || a.appender(1, 3));
-        let tb = thread::spawn(move || b.appender(2, 5));
-        let tc = thread::spawn(move || c.killed(3, 9));
+        let ta = thread::spawn(move || a.appender(1));
+        let tb = thread::spawn(move || b.appender(2));
+        let tc = thread::spawn(move || c.killed(3));
         ta.join().unwrap();
         tb.join().unwrap();
         tc.join().unwrap();
@@ -190,11 +191,11 @@ fn two_appenders_and_a_killed_waiter() {
 fn three_appenders_are_served_in_the_order_of_the_queue() {
     explore(|| {
         let h = Hold::new(&[(1, 3), (2, 5), (3, 9)]);
-        let ts: Vec<_> = [(1u64, 3u8), (2, 5), (3, 9)]
+        let ts: Vec<_> = [1u64, 2, 3]
             .into_iter()
-            .map(|(t, p)| {
+            .map(|t| {
                 let h = h.clone();
-                thread::spawn(move || h.appender(t, p))
+                thread::spawn(move || h.appender(t))
             })
             .collect();
         for t in ts {

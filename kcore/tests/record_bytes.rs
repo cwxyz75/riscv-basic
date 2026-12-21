@@ -677,7 +677,7 @@ fn a_file_vmo_and_its_streams_pay_for_what_they_hold() {
         assert!(vmos
             .set_content_size_step(&mut mm, &mut jobs, warm, 10, 1, &mut at)
             .unwrap());
-        let _ = vmos.stream_new(warm, 3, 0).unwrap();
+        let _ = vmos.stream_new(warm, 3, 0, 0).unwrap();
         let mut ids = Vec::new();
         let (h0, k0) = (held(), kernel_bytes(&jobs));
         for _ in 0..n {
@@ -688,8 +688,8 @@ fn a_file_vmo_and_its_streams_pay_for_what_they_hold() {
             assert!(vmos
                 .set_content_size_step(&mut mm, &mut jobs, id, 10, 1, &mut at)
                 .unwrap());
-            vmos.stream_new(id, 3, 0).unwrap();
-            vmos.stream_new(id, 3, 0).unwrap();
+            vmos.stream_new(id, 3, 0, 0).unwrap();
+            vmos.stream_new(id, 3, 0, 0).unwrap();
             ids.push(id);
         }
         let heap = held() - h0;

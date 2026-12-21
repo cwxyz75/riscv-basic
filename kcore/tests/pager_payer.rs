@@ -46,7 +46,15 @@ impl W {
         let mut vmos = Vmos::new();
         vmos.reserve_one().unwrap();
         let pv = vmos
-            .create_pager_file_in(&mut jobs, who[0], (7, None), 1, (0, 1), vmos.host_uids(1))
+            .create_pager_file_in(
+                &mut jobs,
+                who[0],
+                (7, None),
+                1,
+                (0, 1),
+                vmos.host_uids(1),
+                0,
+            )
             .unwrap();
         assert!(!pays || vmos.set_writer_pays(pv.id));
         W {

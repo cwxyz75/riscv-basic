@@ -149,9 +149,8 @@ impl Queue for WaitList<'_, HoldWaiter> {
         self.head_node()
     }
 
-    fn who(&self, id: Self::Id) -> (Tid, u8) {
-        let n = self.at(id);
-        (n.tid(), n.prio())
+    fn who(&self, id: Self::Id) -> Tid {
+        self.at(id).tid()
     }
 
     fn link_back(&mut self, id: Self::Id) {

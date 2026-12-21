@@ -27,6 +27,7 @@ fn work(content: u64) -> u64 {
             0x77,
             (content, 3),
             vmos.host_uids(1),
+            0,
         )
         .unwrap();
     let last = content.div_ceil(PAGE);
