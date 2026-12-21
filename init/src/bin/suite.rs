@@ -61518,6 +61518,8 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
 mod net_tests;
 #[path = "../stream_proto.rs"]
 mod stream_proto;
+#[path = "../stream_tests.rs"]
+mod stream_tests;
 
 // --- thread_spawn (SCHED-SMP-SPEC task 9) ---
 
@@ -68490,6 +68492,46 @@ pub fn app_main() -> i32 {
         (
             "a_read_request_ends_with_a_failed_page",
             a_read_request_ends_with_a_failed_page,
+        ),
+        (
+            "stream_calls_check_their_arguments",
+            stream_tests::stream_calls_check_their_arguments,
+        ),
+        (
+            "a_content_size_is_byte_exact_and_a_regrowth_reads_zeros",
+            stream_tests::a_content_size_is_byte_exact_and_a_regrowth_reads_zeros,
+        ),
+        (
+            "two_processes_append_whole_records",
+            stream_tests::two_processes_append_whole_records,
+        ),
+        (
+            "a_stream_is_shared_by_dup_and_by_a_cloned_table",
+            stream_tests::a_stream_is_shared_by_dup_and_by_a_cloned_table,
+        ),
+        (
+            "a_write_that_fails_midway_reports_what_it_wrote",
+            stream_tests::a_write_that_fails_midway_reports_what_it_wrote,
+        ),
+        (
+            "a_killed_appender_lets_the_next_one_in",
+            stream_tests::a_killed_appender_lets_the_next_one_in,
+        ),
+        (
+            "a_pwrite_past_the_end_does_not_split_an_append",
+            stream_tests::a_pwrite_past_the_end_does_not_split_an_append,
+        ),
+        (
+            "an_appender_whose_source_page_never_comes_stops_nobody",
+            stream_tests::an_appender_whose_source_page_never_comes_stops_nobody,
+        ),
+        (
+            "a_low_holder_runs_at_the_third_waiters_priority",
+            stream_tests::a_low_holder_runs_at_the_third_waiters_priority,
+        ),
+        (
+            "a_stream_write_obeys_the_code_creation_policy",
+            stream_tests::a_stream_write_obeys_the_code_creation_policy,
         ),
         (
             "a_read_request_ends_with_a_shrunk_vmo",

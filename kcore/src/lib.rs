@@ -63,6 +63,7 @@ pub mod futex;
 pub mod handle;
 pub mod harts;
 pub mod heapacct;
+pub mod hold;
 pub mod hview;
 pub mod idxstack;
 pub mod iodomain;

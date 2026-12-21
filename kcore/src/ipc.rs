@@ -1064,6 +1064,16 @@ pub enum KObj {
     /// A read request (AVR2, OD416): the address of its record (`aread::ReadReq`, a heap cell that never moves, freed once by whoever its state word names, AR1) and whether
     /// READABLE has been raised.
     ReadRequest(ReadReqObj),
+    /// A stream (STR1, OD394): a VMO reference and the key of the stream's words (its seek offset, append flag and seek hold) in the VMO's file record, under the VMO's family's lock.
+    Stream(StreamObj),
+}
+
+/// The body of a stream's object (STR1): the VMO it holds one reference on, and the key of its record in that VMO's file (`Vmos::stream_new`). The object's destruction
+/// ends the stream's waiters and takes the record out (`kernel::user::hold::stream_destroyed`) and gives the VMO reference back.
+#[derive(Debug, Clone, Copy)]
+pub struct StreamObj {
+    pub vmo: crate::aspace::VmoRef,
+    pub key: u64,
 }
 
 /// The body of a read request's object: the record is not owned by it (a step in another thread may outlive the object's destruction, AR1).
@@ -1097,6 +1107,7 @@ impl KObj {
             KObj::Swap => 15,
             KObj::Timer(_) => 16,
             KObj::ReadRequest(_) => 17,
+            KObj::Stream(_) => 18,
         }
     }
 
@@ -1123,6 +1134,7 @@ impl KObj {
             KObj::Timer(_) => kind::TIMER,
             KObj::Swap => kind::SWAP,
             KObj::ReadRequest(_) => kind::READ_REQUEST,
+            KObj::Stream(_) => kind::STREAM,
         }
     }
 }
@@ -1408,6 +1420,7 @@ impl Object for KObj {
                 | KObj::Exception(_)
                 | KObj::Pager(_)
                 | KObj::ReadRequest(_)
+                | KObj::Stream(_)
         )
     }
 
@@ -1440,6 +1453,7 @@ impl Object for KObj {
     fn record_bytes(&self) -> u64 {
         match self {
             KObj::Vmo(_) => crate::job::VMO_RECORD_BYTES,
+            KObj::Stream(_) => crate::job::STREAM_RECORD_BYTES,
             // (KLIM1: the job's slot of the directory, twice over, and its place in its parent's list, charged with the job's object)
             KObj::Job(j) => job_record_bytes(j.id),
             KObj::Timer(_) => crate::timer::record_bytes(),
@@ -4266,6 +4280,7 @@ fn signal_word(o: &KObj, peer: Option<&KObj>) -> u32 {
             }
         }
         KObj::Vmo(_)
+        | KObj::Stream(_)
         | KObj::Resource
         | KObj::Debug
         | KObj::Swap
@@ -7465,6 +7480,42 @@ pub fn vmo_of(
             _ => Err(Status::WrongType),
         },
     )
+}
+
+/// The VMO and the key of the stream behind a handle that carries `need` (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED).
+pub fn stream_of(
+    reg: &Registry<KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+    need: Rights,
+) -> Result<StreamObj, Status> {
+    resolve_map(
+        reg,
+        table,
+        h,
+        Some(abi::info::kind::STREAM),
+        need,
+        |o| match o {
+            KObj::Stream(s) => Ok(*s),
+            _ => Err(Status::WrongType),
+        },
+    )
+}
+
+/// The stream's object, and its handle in `table` carrying `rights`, charged to `q` (`stream_create`). The object holds the VMO reference the caller took; nothing is made
+/// on an error, and the caller gives the reference back (and the key's record).
+#[allow(clippy::expect_used)] // INVARIANT: the table's room was checked at the top
+pub fn stream_object_create_with(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    body: StreamObj,
+    rights: Rights,
+    q: &mut Quota,
+) -> Result<Handle, Status> {
+    create_room(reg, table, 1)?;
+    q.objects_with(reg, 1, crate::job::STREAM_RECORD_BYTES, abi::deny::STREAM)?;
+    let obj = q.make(reg, KObj::Stream(body));
+    Ok(table.insert(reg, obj, rights).expect("room was checked"))
 }
 
 /// A process object for `pid`, with a handle in `table` (default process rights).

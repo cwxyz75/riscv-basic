@@ -3684,6 +3684,7 @@ fn child_attach_in<M: PhysMem>(
             | kcore::aspace::VmoError::NotCopyable
             | kcore::aspace::VmoError::NotCommitted
             | kcore::aspace::VmoError::ReadOnly
+            | kcore::aspace::VmoError::NotFile
             | kcore::aspace::VmoError::Unclean => Status::BadState,
         });
     }

@@ -309,6 +309,16 @@ impl Drop for SwapWait {
 /// process, or the access is tried again); `Err` with the pager's status when the page cannot be had, or INTERRUPTED for an interrupt of a wait `in_call` (the flag is taken). The wait holds no lock.
 #[inline(never)]
 pub(super) fn pager_wait_page(need: kcore::aspace::PagerNeed, in_call: bool) -> Result<(), Status> {
+    pager_wait_page_as(need, in_call, true)
+}
+
+/// [`pager_wait_page`]; `stops`: a suspension of the thread stops it in the wait (false for a thread that holds a stream or file hold: the stop would keep the hold, STR1).
+#[inline(never)]
+pub(super) fn pager_wait_page_as(
+    need: kcore::aspace::PagerNeed,
+    in_call: bool,
+    stops: bool,
+) -> Result<(), Status> {
     let Some(mut env) = KernelEnv::new() else {
         return Err(Status::BadState);
     };
@@ -347,15 +357,12 @@ pub(super) fn pager_wait_page(need: kcore::aspace::PagerNeed, in_call: bool) -> 
     }
     let aspace = own_pid().and_then(proc_space);
     loop {
-        thread::wait_prepared(
-            || {
-                node.result_word() != 0
-                    || aspace.as_ref().is_some_and(|a| a.ending() & 1 != 0)
-                    || (in_call && thread::interrupt_pending_own())
-            },
-            || thread::Registered::Yes,
-            u64::MAX,
-        );
+        let ready = || {
+            node.result_word() != 0
+                || aspace.as_ref().is_some_and(|a| a.ending() & 1 != 0)
+                || (in_call && thread::interrupt_pending_own())
+        };
+        sleep_until(&ready, stops);
         // (a return with nothing of these (a stop for a suspended thread, which `wait_prepared` rests after) sleeps again: nothing is polled)
         if node.result_word() != 0
             || super::lifecycle::killed_now().is_some()
@@ -365,6 +372,16 @@ pub(super) fn pager_wait_page(need: kcore::aspace::PagerNeed, in_call: bool) -> 
         }
     }
     pager_wait_leave(&env, obj, &node, in_call)
+}
+
+/// Sleep until `ready` (prepare-first), with a stop point for a suspension of the thread or without one (`pager_wait_page_as`). A frame of its own (KT13).
+#[inline(never)]
+fn sleep_until(ready: &dyn Fn() -> bool, stops: bool) {
+    if stops {
+        thread::wait_prepared(ready, || thread::Registered::Yes, u64::MAX);
+    } else {
+        thread::wait_unstopping(ready, || thread::Registered::Yes, u64::MAX);
+    }
 }
 
 /// The memory worker's unit `SWAP_STARVED` (AVR6): a read of a page out on swap found no frame and nothing in flight, in a flush that was no waiter's (a swap pager's

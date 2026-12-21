@@ -440,6 +440,11 @@ pub mod rights {
         );
         /// A read request (AVR2, OD416): wait for it (WAIT), take its bytes and look at it (READ). **Neither DUPLICATE nor TRANSFER**: the one handle's close is the cancel.
         pub const READ_REQUEST: Rights = Rights(Self::WAIT.0 | Self::READ.0);
+        /// A stream (STR1, OD394): read and write through it (READ, WRITE), look at it (INSPECT), hand it on (DUPLICATE, TRANSFER). `stream_seek` and `stream_set_flags` need
+        /// no right beyond a handle: they change the stream's own offset and append flag, which every handle shares.
+        pub const STREAM: Rights = Rights(
+            Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::READ.0 | Self::WRITE.0 | Self::INSPECT.0,
+        );
         /// A device domain, as `iodomain_create` returns it (the supervisor's control handle, IOMMU-SPEC 4.1): map, unmap, grant,
         /// destroy, and wait for and read its faults.
         pub const IODOMAIN: Rights = Rights(
@@ -487,6 +492,34 @@ pub mod rights {
 /// Signal bits (SYSCALLS.md, "Signals").
 /// Flags for `port_bind` (its fifth argument).
 /// Flags for `vmo_create` (its third argument, MM6).
+/// Streams (STR1, OD394, KERNEL-V1-SPEC amendment of 2026-12-20).
+pub mod stream {
+    /// `stream_create`'s `flags`: read through the stream (needs READ on the VMO handle).
+    pub const READ: u64 = 1;
+    /// Write through the stream (needs WRITE on the VMO handle).
+    pub const WRITE: u64 = 2;
+    /// Every write starts at the content size and is one piece (`stream_set_flags` may set or clear it later).
+    pub const APPEND: u64 = 4;
+    /// Every flag `stream_create` knows.
+    pub const FLAGS: u64 = READ | WRITE | APPEND;
+    /// `stream_seek`'s `whence`: from the start, from the current offset, from the content size.
+    pub const SEEK_SET: u64 = 0;
+    pub const SEEK_CUR: u64 = 1;
+    pub const SEEK_END: u64 = 2;
+    /// The `offset` word of a transfer record that means "the stream's seek offset".
+    pub const AT_SEEK: u64 = u64::MAX;
+    /// The record `stream_readv` and `stream_writev` take: `version`, `iov`, `iov_count`, `offset` (four words); its `size` argument is [`ARGS_BYTES`].
+    pub const ARGS_BYTES: usize = 32;
+    /// The only version of the record.
+    pub const ARGS_V1: u64 = 1;
+    /// The most buffers one transfer names.
+    pub const IOV_MAX: u64 = 1024;
+    /// One buffer of the vector: its address and its length, two words.
+    pub const IOV_BYTES: usize = 16;
+    /// The most bytes one chunk of a transfer moves under one hold of the VMO's family (the call loops over chunks, with an interrupt window between them).
+    pub const CHUNK: usize = 64 * 1024;
+}
+
 pub mod vmo_flags {
     /// The VMO's size may change (`vmo_set_size`).
     pub const RESIZABLE: u64 = 1;
@@ -674,8 +707,10 @@ pub mod info {
     pub const CHANNEL: u64 = 8;
     /// A read request (AVR2, ABI 25.7): [`ReadRequestInfo`]. Needs INSPECT, which the request's handle carries.
     pub const READ_REQUEST: u64 = 9;
+    /// A stream (STR1, ABI 27.2): [`StreamInfo`]. Needs INSPECT, which the stream's handle carries.
+    pub const STREAM: u64 = 10;
     /// One more than the largest topic: a topic at or above it is INVALID_ARGS.
-    pub const TOPICS: u64 = 10;
+    pub const TOPICS: u64 = 11;
 
     /// The kind of object a handle names (HANDLE_BASIC's `kind`). The numbers are the ABI's (a new kind is a new number, a minor bump).
     pub mod kind {
@@ -698,6 +733,8 @@ pub mod info {
         pub const TIMER: u64 = 17;
         /// A read request (AVR2, ABI 25.7).
         pub const READ_REQUEST: u64 = 18;
+        /// A stream (STR1, OD394).
+        pub const STREAM: u64 = 19;
     }
 
     /// A process's or a thread's `state` (PROCESS and THREAD).
@@ -786,6 +823,22 @@ pub mod info {
             /// The pages committed in the VMO itself (a child's own pages, not those it sees through an ancestor): a count the store keeps, so reading it
             /// costs nothing.
             committed_pages,
+            /// The VMO's content size in bytes (STR1: `vmo_set_content_size`); the size in bytes for a VMO that has none.
+            content_size,
+            /// When its content last changed, on the monotonic clock in nanoseconds (0: never, or the VMO has no content size).
+            modified_ns,
+        }
+    }
+
+    record! {
+        /// STREAM (STR1, OD394; needs INSPECT): a look at a stream.
+        StreamInfo {
+            /// The stream's flags (`stream_flags`).
+            flags,
+            /// Its seek offset.
+            seek,
+            /// The content size of its VMO now.
+            content_size,
         }
     }
 
@@ -1207,6 +1260,8 @@ pub mod deny {
     /// gets its rights, and by `process_map` and `process_protect`. Refusing to make is not an error at creation: the VMO is made, and its handle lacks EXECUTE.
     /// Off by default (a clear bit is "the policy lets the job make code"); once set it is never cleared, and every job below inherits it, as for the other bits.
     pub const MAKE_EXEC: u64 = 1 << 14;
+    /// `stream_create` (STR1, ABI 27.2).
+    pub const STREAM: u64 = 1 << 15;
     /// Every bit the kernel knows; any other in a limits record is INVALID_ARGS.
     pub const KNOWN: u64 = PROCESS
         | JOB
@@ -1222,7 +1277,8 @@ pub mod deny {
         | PRESSURE
         | TIMER
         | READ_REQUEST
-        | MAKE_EXEC;
+        | MAKE_EXEC
+        | STREAM;
 }
 
 /// Limits (SYSCALLS.md, "Limits").
@@ -1465,6 +1521,18 @@ pub mod syscall {
         VMO_READ_ASYNC = 43,
         /// `vmo_read_result(request, buffer, capacity) -> outcome, actual` (AVR2, OD416, ABI 25.7): copy a complete read request's bytes to the caller's buffer; SHOULD_WAIT before it is complete.
         VMO_READ_RESULT = 45,
+        /// `vmo_set_content_size(vmo, bytes)` (STR1, OD394, ABI 27.2): set the byte-exact content size of a file VMO (RESIZE). Growing makes the bytes between the old end and the new zeros.
+        VMO_SET_CONTENT_SIZE = 92,
+        /// `stream_create(vmo, flags, seek, job) -> stream` (STR1, OD394, ABI 27.2): a stream over a VMO that has a content size: a seek offset, the right to read and write it, and an append flag.
+        STREAM_CREATE = 94,
+        /// `stream_readv(stream, args, size) -> count` (STR1, ABI 27.2): read a vector of buffers at the seek offset or at a given one.
+        STREAM_READV = 95,
+        /// `stream_writev(stream, args, size) -> count` (STR1, ABI 27.2): write a vector of buffers at the seek offset, at a given one or (with APPEND) at the end.
+        STREAM_WRITEV = 98,
+        /// `stream_seek(stream, whence, offset) -> position` (STR1, ABI 27.2).
+        STREAM_SEEK = 66,
+        /// `stream_set_flags(stream, flags)` (STR1, ABI 27.2): set or clear APPEND, and nothing else.
+        STREAM_SET_FLAGS = 62,
         VMO_CREATE_PHYSICAL = 44,
         /// `vmo_seal(vmo)` (DL3, OD423, ABI 26.0): make a PRIVATE child read-only for the rest of its life; its writable mappings become read-only, and it is charged only the frames it owns. Needs WRITE.
         VMO_SEAL = 46,

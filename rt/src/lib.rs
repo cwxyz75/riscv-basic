@@ -896,6 +896,65 @@ pub mod sys {
             ],
         )
     }
+    /// `vmo_set_content_size(vmo, bytes)` (STR1, ABI 27.2): the byte-exact content size of a file VMO (RESIZE on the handle). The first size adopts what the VMO holds; a growth reads as zeros.
+    pub fn vmo_set_content_size(vmo: u64, bytes: u64) -> Ret {
+        syscall(
+            VMO_SET_CONTENT_SIZE,
+            [vmo as usize, bytes as usize, 0, 0, 0, 0],
+        )
+    }
+    /// `stream_create(vmo, flags, seek, job) -> stream` (STR1): a stream over a file VMO (`abi::stream::READ`, `WRITE`, `APPEND`), its offset at `seek`. `job` 0 is the caller's own.
+    pub fn stream_create(vmo: u64, flags: u64, seek: u64, job: u64) -> Ret {
+        syscall(
+            STREAM_CREATE,
+            [
+                vmo as usize,
+                flags as usize,
+                seek as usize,
+                job as usize,
+                0,
+                0,
+            ],
+        )
+    }
+    /// `stream_readv(stream, args, size) -> count` (STR1): `args` is the versioned record `abi::stream::ARGS_BYTES` long (`version, iov, iov_count, offset`).
+    pub fn stream_readv(stream: u64, args: *const u64, size: usize) -> Ret {
+        syscall(
+            STREAM_READV,
+            [stream as usize, args as usize, size, 0, 0, 0],
+        )
+    }
+    /// `stream_writev(stream, args, size) -> count` (STR1): as [`stream_readv`].
+    pub fn stream_writev(stream: u64, args: *const u64, size: usize) -> Ret {
+        syscall(
+            STREAM_WRITEV,
+            [stream as usize, args as usize, size, 0, 0, 0],
+        )
+    }
+    /// `stream_seek(stream, whence, offset) -> position` (STR1): `whence` is `abi::stream::SEEK_SET`, `SEEK_CUR` or `SEEK_END`, `offset` signed.
+    pub fn stream_seek(stream: u64, whence: u64, offset: i64) -> Ret {
+        syscall(
+            STREAM_SEEK,
+            [stream as usize, whence as usize, offset as usize, 0, 0, 0],
+        )
+    }
+    /// `stream_set_flags(stream, flags)` (STR1): APPEND on or off.
+    pub fn stream_set_flags(stream: u64, flags: u64) -> Ret {
+        syscall(
+            STREAM_SET_FLAGS,
+            [stream as usize, flags as usize, 0, 0, 0, 0],
+        )
+    }
+    /// One `stream_readv` or `stream_writev` over one buffer, at `offset` (`abi::stream::AT_SEEK`: the stream's own): the bytes moved, or the status.
+    pub fn stream_xfer(stream: u64, write: bool, buf: *mut u8, len: usize, offset: u64) -> Ret {
+        let iov = [buf as u64, len as u64];
+        let args = [abi::stream::ARGS_V1, iov.as_ptr() as u64, 1, offset];
+        if write {
+            stream_writev(stream, args.as_ptr(), abi::stream::ARGS_BYTES)
+        } else {
+            stream_readv(stream, args.as_ptr(), abi::stream::ARGS_BYTES)
+        }
+    }
     /// `vmo_read_result(request, buffer, capacity) -> outcome, actual` (AVR2): `a1` is the read's outcome (0 for OK, else the status code) and `a2` the bytes copied.
     pub fn vmo_read_result(request: u64, buf: *mut u8, capacity: usize) -> Ret {
         syscall(

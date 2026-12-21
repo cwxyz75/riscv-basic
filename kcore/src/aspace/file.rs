@@ -1,0 +1,670 @@
+//! A file VMO's content size and the transfers of a stream (STR1, OD394; KERNEL-V1-SPEC amendment of 2026-12-20, items 1 to 3).
+//!
+//! A VMO may have a **content size**, a length in bytes beside its size in pages (`FileRec`, made the first time one is set). The bytes and the length change
+//! together, in one hold of the family's lock: a stream write copies its bytes, marks the pages and moves `content` and `modified_ns` in the **one section** that applies
+//! it, and a read reads `content` and the bytes in the section that ends its copy. Growing the content zeroes what the old end left (the rest of its page, and
+//! whatever the VMO holds of the whole pages of a gap), in that same section, so a store a mapping made past the end never shows (`zero_bytes`).
+//!
+//! The steps here are the **sections** of a call (`ksys::stream`): each takes the `FileAt` the call keeps in its frame, returns `Ok(None)` or `Ok(false)` when its
+//! budget ended (the caller ends the section, opens it again by the VMO's `VmoRef` and calls again with the same arguments), and costs what it touches: at most a
+//! chunk's pages (`CHUNK_PAGES`) of copying, a budget of pages of zeroing (`ZERO_BUDGET`), and the plan's own slices.
+
+use super::*;
+
+/// The bytes of a file VMO's length and the words of its holds, made the first time a content size is set (`Vmos::set_content_size_step`): a heap cell the VMO's record pays for
+/// (`job::VMO_RECORD_BYTES` has the room, held by `kcore/tests/record_bytes.rs`).
+#[derive(Debug)]
+pub struct FileRec {
+    /// The file's length in bytes, at most the VMO's size. Changes only in a section of the family that also holds the bytes it covers (INVARIANTS ST1).
+    pub content: u64,
+    /// How far the file may grow, in bytes, as a server has allowed (STR2; `u64::MAX` until then).
+    pub limit: u64,
+    /// When the content last changed, on the monotonic clock in nanoseconds.
+    pub modified_ns: u64,
+    /// The append hold (`kcore::hold`): one writer at a time advances the end.
+    pub append: crate::hold::HoldRec,
+    /// The streams made over the VMO, by key: each one's seek offset, append flag and seek hold (`StreamRec`), in the family's heap under the family's lock, so that a thread
+    /// that waits for a stream's hold and the stream's destruction meet in one lock (`Vmos::stream_hold`, `HoldState::abolish`). The object a handle names holds the key.
+    streams: crate::fmap::FMap<u64, crate::fbox::FBox<StreamRec>>,
+    /// The key of the next stream (a number is never used for another stream of this file).
+    next_key: u64,
+}
+
+/// A stream's words, shared by every handle to it (STR1): the append flag (and the transfer rights it was made with), the seek offset and the seek hold. Under the family's lock.
+#[derive(Debug)]
+pub struct StreamRec {
+    pub flags: u32,
+    pub seek: u64,
+    pub hold: crate::hold::HoldRec,
+}
+
+/// The pages of zeroing one section does (a gap of more is cleared in several; the budget is the write's own: 16 pages is a chunk).
+const ZERO_BUDGET: usize = 17;
+/// A zero page to write from.
+static ZEROS: [u8; PAGE_SIZE as usize] = [0; PAGE_SIZE as usize];
+
+/// What a stream write puts: the byte to begin at (`None`: at the content size, an append), the bytes and the time to give the file.
+#[derive(Clone, Copy, Debug)]
+pub struct Put<'a> {
+    pub off: Option<u64>,
+    pub data: &'a [u8],
+    pub now: u64,
+}
+
+/// Where a call's steps are (the caller's, in its frame): the write's plan, the plan of the zeroing of a tail the parent shows, the first byte the call writes at (an append that
+/// finds `content` moved throws its plan away), and how far the zeroing of the gap has got.
+#[derive(Debug)]
+pub struct FileAt {
+    plan: PlanAt,
+    tail: PlanAt,
+    /// The plan of the commit of the pages a write covers, in a RESERVE VMO, and whether it is done.
+    commit: PlanAt,
+    committed: bool,
+    anchor: u64,
+    gap: u64,
+    /// The content size the gap's cursor and the tail's plan were made for: another one (a shrink between two sections) throws them away.
+    seen: u64,
+    read: ReadAt,
+    n: usize,
+}
+
+impl FileAt {
+    /// A call that has not begun.
+    pub const NEW: FileAt = FileAt {
+        plan: PlanAt::NEW,
+        tail: PlanAt::NEW,
+        commit: PlanAt::NEW,
+        committed: false,
+        anchor: u64::MAX,
+        gap: 0,
+        seen: u64::MAX,
+        read: ReadAt::NEW,
+        n: usize::MAX,
+    };
+
+    /// Forget the plans and the cursor (the section found the file moved under the call).
+    fn restart(&mut self, anchor: u64) {
+        self.plan = PlanAt::NEW;
+        self.tail = PlanAt::NEW;
+        self.commit = PlanAt::NEW;
+        self.committed = false;
+        self.anchor = anchor;
+        self.gap = 0;
+        self.seen = u64::MAX;
+    }
+
+    /// The gap's cursor and the tail's plans are for content size `content`: if they were made for another, begin them again.
+    fn gap_for(&mut self, content: u64) {
+        if self.seen != content {
+            self.plan = PlanAt::NEW;
+            self.tail = PlanAt::NEW;
+            self.gap = 0;
+            self.seen = content;
+        }
+    }
+}
+
+impl Vmos {
+    /// The content size and the time of the last change of VMO `id` (`None`: the VMO is gone, or has no content size).
+    pub fn file_content(&self, id: u64) -> Option<(u64, u64)> {
+        let v = self.vmo(id)?;
+        // (clamped to the size: a shrink under way has cut the size and cuts the content when it ends)
+        v.file.as_deref().map(|f| {
+            (
+                f.content.min(v.pages.saturating_mul(PAGE_SIZE)),
+                f.modified_ns,
+            )
+        })
+    }
+
+    /// Does VMO `id` have a content size?
+    pub fn has_file(&self, id: u64) -> bool {
+        self.vmo(id).is_some_and(|v| v.file.is_some())
+    }
+
+    /// The checks every file call makes: the VMO is there, ordinary memory, not a pager's, not read-only. Its size in bytes, whether it is resizable.
+    fn file_check(&self, id: u64) -> Result<(u64, bool), VmoError> {
+        let v = self.vmo(id).ok_or(VmoError::Gone)?;
+        if v.kind == VmoKind::Device {
+            return Err(VmoError::Device);
+        }
+        if v.kind != VmoKind::Plain || v.pager.is_some() || v.large || v.hidden {
+            return Err(VmoError::NotFile);
+        }
+        if v.read_only {
+            return Err(VmoError::ReadOnly);
+        }
+        Ok((v.pages.saturating_mul(PAGE_SIZE), v.resizable))
+    }
+
+    /// The file's append hold and its list's head, for `f`, in this hold of the family's lock (`None`: no such VMO or no content size).
+    pub fn file_hold<R>(
+        &mut self,
+        id: u64,
+        f: impl FnOnce(&mut crate::hold::HoldState, &mut crate::pager::WaitHead) -> R,
+    ) -> Option<R> {
+        let mut v = Self::vmo_in(&mut self.slots, id)?;
+        let rec = v.file.as_deref_mut()?;
+        let crate::hold::HoldRec { head, st } = &mut rec.append;
+        Some(f(st, head))
+    }
+
+    /// Make the VMO big enough for `bytes` (a resizable one grows, as `vmo_set_size` does: charged for what it gains, `Quota` or `NoMemory` and nothing changed); a VMO that
+    /// cannot grow answers `OutOfRange`. A frame of its own (KT13).
+    #[inline(never)]
+    fn file_room(&mut self, jobs: &mut dyn JobsAt, id: u64, bytes: u64) -> Result<(), VmoError> {
+        let (cap, resizable) = self.file_check(id)?;
+        if bytes <= cap {
+            return Ok(());
+        }
+        if !resizable {
+            return Err(VmoError::OutOfRange);
+        }
+        if bytes > abi::user::TOP {
+            return Err(VmoError::OutOfRange);
+        }
+        let old = cap / PAGE_SIZE;
+        let new = bytes.div_ceil(PAGE_SIZE);
+        // (a growth changes the size only: no hold is begun, `first == end`)
+        self.range_begin(jobs, id, old, old, Some(new)).map(|_| ())
+    }
+
+    /// One section of `vmo_set_content_size(id, bytes)`: `Ok(true)` when the size is set, `Ok(false)` when the section's budget ended (call again, with the same `at`).
+    /// The first size a VMO is given **adopts what the VMO holds** (a server writes a file's bytes, then says how long it is): nothing is zeroed. A later growth zeroes
+    /// what the old end left, in this section (`NeedPager`: the page holding the old end is out on swap, and the need is posted).
+    pub fn set_content_size_step<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        bytes: u64,
+        now: u64,
+        at: &mut FileAt,
+    ) -> Result<bool, VmoError> {
+        self.file_check(id)?;
+        self.file_room(jobs, id, bytes)?;
+        let Some(old) = self.file_content(id).map(|c| c.0) else {
+            let rec = new_file(bytes, now)?;
+            if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
+                v.file = Some(rec);
+            }
+            return Ok(true);
+        };
+        if bytes > old && !self.gap_cleared(mm, jobs, id, (old, bytes), at)? {
+            return Ok(false);
+        }
+        if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
+            if let Some(f) = v.file.as_deref_mut() {
+                f.content = bytes;
+                f.modified_ns = now;
+            }
+        }
+        Ok(true)
+    }
+
+    /// The gap `[from, to)` of a growth reads as zeros from this section on: the page that holds `from` (the tail the old end left) and the pages after it. Whatever
+    /// the VMO holds itself is zeroed (a frame in place; a swapped page that the gap covers whole is dropped), the pages it inherits from a parent are cut off at the
+    /// gap's first whole page, and a tail the parent shows is first written zero (`tail`, a plan of its own, before anything else). `Ok(false)`: the budget ended.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: from < to, both at most the VMO's size, which is below the user limit
+    fn gap_cleared<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        (from, to): (u64, u64),
+        at: &mut FileAt,
+    ) -> Result<bool, VmoError> {
+        at.gap_for(from);
+        // (a tail the parent shows and the VMO does not hold: written zero through the ordinary write, which copies the page, before the frame-wise zeroing below)
+        let tail_page = from / PAGE_SIZE;
+        if from % PAGE_SIZE != 0 && self.shows_parent_at(id, tail_page) {
+            let n = ((PAGE_SIZE - from % PAGE_SIZE).min(to - from)) as usize;
+            let zeros = ZEROS.get(..n).unwrap_or(&[]);
+            if !self.write_step(mm, jobs, id, from, zeros, &mut at.tail)? {
+                return Ok(false);
+            }
+            at.tail = PlanAt::NEW;
+        }
+        // (the whole pages the VMO inherits stop being seen at the gap's first whole page: a gap reads as zeros whatever the parent shows)
+        let first_whole = from.div_ceil(PAGE_SIZE);
+        if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
+            if v.parent.is_some() && v.inherit > first_whole {
+                v.set_inherit(first_whole);
+            }
+        }
+        self.zero_bytes(mm, jobs, id, (from, to), at)
+    }
+
+    /// Does the VMO show a parent's page at `page` (it holds nothing there itself, and the window it inherits covers it)?
+    fn shows_parent_at(&self, id: u64, page: u64) -> bool {
+        self.vmo(id).is_some_and(|v| {
+            v.parent.is_some() && page < v.inherit && matches!(v.committed.entry(page), Entry::None)
+        })
+    }
+
+    /// Zero the bytes `[from, to)` of what VMO `id` holds: at most `ZERO_BUDGET` pages of it in this section, from the cursor `at.gap` (a page index; 0 begins it).
+    /// `Ok(true)`: all of it. A frame is zeroed in place (a page that was on its way to swap is not: the copy written out is stale); a page out on swap that the range covers
+    /// whole goes back to a hole; one it covers in part is the swap's to bring in first (`NeedPager`, the need posted); holes and pages nobody holds read as zeros already.
+    #[allow(clippy::arithmetic_side_effects)]
+    // INVARIANT: from < to, both at most the VMO's size; a page index times 4096 is below the user limit
+    #[inline(never)]
+    fn zero_bytes<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        (from, to): (u64, u64),
+        at: &mut FileAt,
+    ) -> Result<bool, VmoError> {
+        let last = (to - 1) / PAGE_SIZE;
+        let mut cursor = at.gap.max(from / PAGE_SIZE);
+        let mut budget = ZERO_BUDGET;
+        loop {
+            let tracked = self.vmo(id).ok_or(VmoError::Gone)?.tracked();
+            let Some((page, entry)) = self
+                .vmo(id)
+                .and_then(|v| v.committed.next_entry_at_or_after(cursor))
+            else {
+                break;
+            };
+            if page > last {
+                break;
+            }
+            if budget == 0 {
+                at.gap = page;
+                return Ok(false);
+            }
+            budget -= 1;
+            let (lo, hi) = (
+                from.max(page * PAGE_SIZE) - page * PAGE_SIZE,
+                to.min((page + 1) * PAGE_SIZE) - page * PAGE_SIZE,
+            );
+            self.zero_page(mm, jobs, id, (page, entry, lo, hi), tracked)?;
+            cursor = page + 1;
+        }
+        at.gap = 0;
+        Ok(true)
+    }
+
+    /// Zero bytes `[lo, hi)` of page `page` of what the VMO holds, whose entry is `entry`: a frame in place; a swapped page the range covers whole goes back to a hole; one it covers
+    /// in part is the swap's to bring in first (`NeedPager`, the need posted). A frame of its own (KT13).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: lo <= hi <= PAGE_SIZE, and a frame number shifted is a physical address
+    #[inline(never)]
+    fn zero_page<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        (page, entry, lo, hi): (u64, Entry, u64, u64),
+        tracked: bool,
+    ) -> Result<(), VmoError> {
+        let whole = lo == 0 && hi == PAGE_SIZE;
+        match entry {
+            Entry::Frame(pfn) => {
+                let n = (hi - lo) as usize;
+                mm.mem
+                    .write_bytes((pfn << 12) + lo, ZEROS.get(..n).unwrap_or(&[]));
+                if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
+                    // (T324: the copy written out to swap is stale)
+                    v.committed.cancel_transit(page);
+                }
+            }
+            Entry::Swap(slot) if whole && !tracked => {
+                if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
+                    let _ = v.committed.clear(page);
+                }
+                jobs.machine().swap().free(slot);
+            }
+            Entry::Swap(_) => {
+                let _ = self.post_swap_need(id, page);
+                return Err(VmoError::NeedPager);
+            }
+            Entry::Hole | Entry::None => {}
+        }
+        Ok(())
+    }
+
+    /// The checks and the room of a stream write of `len` bytes at `off` (`None`: at the content size): where it begins, how many bytes fit and the content size now. A VMO that can
+    /// be resized grows to hold the end; one that cannot takes the bytes that fit, and `OutOfRange` if none do. A call that has moved on (an append whose end changed) forgets its plans.
+    /// A frame of its own (KT13).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the end is checked with checked_add against the user limit
+    #[inline(never)]
+    fn write_prepare(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        (off, len): (Option<u64>, usize),
+        at: &mut FileAt,
+    ) -> Result<(u64, usize, u64), VmoError> {
+        let (cap, _) = self.file_check(id)?;
+        let content = self.file_content(id).ok_or(VmoError::NotFile)?.0;
+        let off = off.unwrap_or(content);
+        if at.anchor != off {
+            // (an append whose end moved since the last section, or the first section: the plans of the old place are of no use)
+            at.restart(off);
+        }
+        if len == 0 {
+            return Ok((off, 0, content));
+        }
+        let end = off
+            .checked_add(len as u64)
+            .filter(|&e| e <= abi::user::TOP)
+            .ok_or(VmoError::OutOfRange)?;
+        if end > cap {
+            match self.file_room(jobs, id, end) {
+                Ok(()) => {}
+                Err(VmoError::OutOfRange) if off < cap => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let cap = self.file_check(id)?.0;
+        let n = (cap.saturating_sub(off)).min(len as u64) as usize;
+        if n == 0 {
+            return Err(VmoError::OutOfRange);
+        }
+        Ok((off, n, content))
+    }
+
+    /// One section of a stream write of `data` at `off` (`None`: at the content size, an append): the plan sliced as `write_step`'s, and in **the section where the plan ends**
+    /// the bytes written, the pages marked, the gap zeroed and `content` and `modified_ns` moved together. `Ok(None)`: the budget ended, call again with the same arguments and
+    /// `at`. `Ok(Some((n, at)))`: `n` bytes written at byte `at` (where an append found the end): all of `data`, or fewer where the VMO cannot grow (`OutOfRange` if none fit). A VMO that can be resized grows in the first
+    /// section, charged as `vmo_set_size` is (`Quota`, `NoMemory`). A write of nothing writes nothing.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the end of a write is checked with checked_add against the user limit before any sum
+    pub fn file_write_step<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        put: Put<'_>,
+        at: &mut FileAt,
+    ) -> Result<Option<(usize, u64)>, VmoError> {
+        let Put { off, data, now } = put;
+        let (off, n, content) = self.write_prepare(jobs, id, (off, data.len()), at)?;
+        if n == 0 {
+            return Ok(Some((0, off)));
+        }
+        let data = data.get(..n).unwrap_or(&[]);
+        self.write_file_apply(mm, jobs, id, (off, content, data, now), at)
+    }
+
+    /// The plan and the apply of a stream write whose bytes fit (`write_prepare`): `Ok(None)` when a slice's budget ended. A frame of its own (KT13).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: off + n was checked against the user limit by `write_prepare`
+    #[inline(never)]
+    fn write_file_apply<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        (off, content, data, now): (u64, u64, &[u8], u64),
+        at: &mut FileAt,
+    ) -> Result<Option<(usize, u64)>, VmoError> {
+        let n = data.len();
+        if off > content {
+            at.gap_for(content);
+        }
+        // (the tail the old end left, when the write begins past it: a page out on swap is waited for, one the parent shows is written zero, before the write's plan)
+        if off > content && !self.tail_ready(mm, jobs, id, (content, off), at)? {
+            return Ok(None);
+        }
+        if !self.reserve_ready(mm, jobs, id, (off, n), at)? {
+            return Ok(None);
+        }
+        if !self.write_step(mm, jobs, id, off, data, &mut at.plan)? {
+            return Ok(None);
+        }
+        // (the plan's last section: the bytes are in; the gap below them is zeroed in this same section, then the length moves with them)
+        if off > content && !self.zero_bytes(mm, jobs, id, (content, off), at)? {
+            at.plan = PlanAt::NEW;
+            return Ok(None);
+        }
+        self.write_done(id, (content, off, n), now);
+        at.restart(u64::MAX);
+        Ok(Some((n, off)))
+    }
+
+    /// The end of a stream write, in the section that wrote its bytes: the length and the time move with them, and a parent's pages the gap covers are no longer shown. A frame of
+    /// its own (KT13).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: off + n was checked against the user limit
+    #[inline(never)]
+    fn write_done(&mut self, id: u64, (content, off, n): (u64, u64, usize), now: u64) {
+        let end = off + n as u64;
+        if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
+            if v.file.is_some() {
+                let first_whole = content.div_ceil(PAGE_SIZE);
+                if off > content && v.parent.is_some() && v.inherit > first_whole {
+                    v.set_inherit(first_whole);
+                }
+                if let Some(f) = v.file.as_deref_mut() {
+                    f.content = f.content.max(end);
+                    f.modified_ns = now;
+                }
+            }
+        }
+    }
+
+    /// Before a write into a RESERVE VMO: the pages it covers are committed, and charged, in the write's own sections (nobody committed them before, and a write is not refused for it).
+    /// `Ok(false)`: the commit's budget ended. A frame of its own (KT13).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: off + n was checked against the user limit
+    #[inline(never)]
+    fn reserve_ready<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        (off, n): (u64, usize),
+        at: &mut FileAt,
+    ) -> Result<bool, VmoError> {
+        if at.committed || !self.vmo(id).is_some_and(|v| v.reserve) {
+            return Ok(true);
+        }
+        let first = off / PAGE_SIZE;
+        let pages = (off + n as u64).div_ceil(PAGE_SIZE) - first;
+        if !self.commit_step(mm, jobs, id, (first, pages), false, &mut at.commit)? {
+            return Ok(false);
+        }
+        at.committed = true;
+        Ok(true)
+    }
+
+    /// Before a write past the end: the page that holds the old end is ready to be zeroed in place: a page out on swap is waited for (`NeedPager`), a page the parent shows is
+    /// written zero through the ordinary write. `Ok(false)`: that write's plan ended its slice. A frame of its own (KT13).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: content < off
+    #[inline(never)]
+    fn tail_ready<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        (content, off): (u64, u64),
+        at: &mut FileAt,
+    ) -> Result<bool, VmoError> {
+        if content % PAGE_SIZE == 0 {
+            return Ok(true);
+        }
+        let page = content / PAGE_SIZE;
+        if matches!(
+            self.vmo(id).map(|v| v.committed.entry(page)),
+            Some(Entry::Swap(_))
+        ) {
+            let _ = self.post_swap_need(id, page);
+            return Err(VmoError::NeedPager);
+        }
+        if self.shows_parent_at(id, page) {
+            let n = ((PAGE_SIZE - content % PAGE_SIZE).min(off - content)) as usize;
+            let zeros = ZEROS.get(..n).unwrap_or(&[]);
+            if !self.write_step(mm, jobs, id, content, zeros, &mut at.tail)? {
+                return Ok(false);
+            }
+            at.tail = PlanAt::NEW;
+        }
+        Ok(true)
+    }
+
+    /// One section of a stream read: at most `out.len()` bytes from `off`, cut at the content size, which is read in the section that ends the copy (`Ok(Some(n))`: `n` bytes
+    /// are in `out`, and the length they are cut at is the file's in the same hold as the bytes). `Ok(None)`: the walk's budget ended, call again with the same `at`. A read
+    /// at or past the end reads nothing.
+    pub fn file_read_step<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        id: u64,
+        off: u64,
+        out: &mut [u8],
+        at: &mut FileAt,
+    ) -> Result<Option<usize>, VmoError> {
+        self.file_check(id).or_else(|e| match e {
+            // (a read-only child is read: only a write is refused it)
+            VmoError::ReadOnly => Ok((0, false)),
+            e => Err(e),
+        })?;
+        let content = self.file_content(id).ok_or(VmoError::NotFile)?.0;
+        if at.n == usize::MAX {
+            at.n = (content.saturating_sub(off)).min(out.len() as u64) as usize;
+            at.read = ReadAt::NEW;
+        }
+        let n = at.n;
+        if n > 0 {
+            let dst = out.get_mut(..n).unwrap_or(&mut []);
+            if !self.read_step(mm, id, off, dst, &mut at.read)? {
+                return Ok(None);
+            }
+        }
+        // (the length again, in the section that ends the copy: a cut that came between the slices shows no byte past it)
+        let content = self.file_content(id).ok_or(VmoError::NotFile)?.0;
+        let n = (content.saturating_sub(off)).min(n as u64) as usize;
+        at.n = usize::MAX;
+        Ok(Some(n))
+    }
+
+    /// A new stream over VMO `id`, which has a content size (`NotFile` if not): its key. `flags` are `abi::stream`'s; the seek offset starts at `seek`. `NoMemory`, nothing made.
+    pub fn stream_new(&mut self, id: u64, flags: u32, seek: u64) -> Result<u64, VmoError> {
+        let rec = new_stream(flags, seek)?;
+        let mut v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
+        let f = v.file.as_deref_mut().ok_or(VmoError::NotFile)?;
+        let key = f.next_key;
+        f.streams
+            .try_insert(key, rec)
+            .map_err(|_| VmoError::NoMemory)?;
+        f.next_key = key.saturating_add(1);
+        Ok(key)
+    }
+
+    /// The stream `key` of VMO `id`: its flags, its seek offset and the content size (`None`: the stream or the VMO is gone).
+    pub fn stream_view(&self, id: u64, key: u64) -> Option<(u32, u64, u64)> {
+        let v = self.vmo(id)?;
+        let f = v.file.as_deref()?;
+        let s = f.streams.get(&key)?;
+        // (clamped to the size, as `file_content` is: a shrink under way has cut the size)
+        Some((
+            s.flags,
+            s.seek,
+            f.content.min(v.pages.saturating_mul(PAGE_SIZE)),
+        ))
+    }
+
+    /// Set the append flag of stream `key` (`on`), and nothing else of its flags. Whether the stream is there.
+    pub fn stream_set_append(&mut self, id: u64, key: u64, on: bool) -> bool {
+        let Some(mut v) = Self::vmo_in(&mut self.slots, id) else {
+            return false;
+        };
+        let Some(s) = v.file.as_deref_mut().and_then(|f| f.streams.get_mut(&key)) else {
+            return false;
+        };
+        if on {
+            s.flags |= abi::stream::APPEND as u32;
+        } else {
+            s.flags &= !(abi::stream::APPEND as u32);
+        }
+        true
+    }
+
+    /// Move the seek offset of stream `key` (`stream_seek`): `whence` from the start, the current offset or the content size, `delta` signed. The new offset; `InvalidArgs`
+    /// for one below 0 or above the user limit, `Gone` for a stream that is not there.
+    pub fn stream_seek(
+        &mut self,
+        id: u64,
+        key: u64,
+        whence: u64,
+        delta: i64,
+    ) -> Result<u64, VmoError> {
+        let mut v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
+        let size = v.pages.saturating_mul(PAGE_SIZE);
+        let f = v.file.as_deref_mut().ok_or(VmoError::Gone)?;
+        let content = f.content.min(size);
+        let s = f.streams.get_mut(&key).ok_or(VmoError::Gone)?;
+        let base = match whence {
+            abi::stream::SEEK_SET => 0,
+            abi::stream::SEEK_CUR => s.seek,
+            abi::stream::SEEK_END => content,
+            _ => return Err(VmoError::OutOfRange),
+        };
+        let new = (i128::from(base))
+            .checked_add(i128::from(delta))
+            .filter(|n| (0..=i128::from(abi::user::TOP)).contains(n))
+            .ok_or(VmoError::OutOfRange)?;
+        s.seek = new as u64;
+        Ok(s.seek)
+    }
+
+    /// Set the seek offset of stream `key` after a transfer that used it (a stream that is gone is left gone).
+    pub fn stream_set_seek(&mut self, id: u64, key: u64, pos: u64) {
+        if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
+            if let Some(s) = v.file.as_deref_mut().and_then(|f| f.streams.get_mut(&key)) {
+                s.seek = pos;
+            }
+        }
+    }
+
+    /// Stream `key`'s seek hold and its list's head, for `f`, in this hold of the family's lock (`None`: the stream is gone).
+    pub fn stream_hold<R>(
+        &mut self,
+        id: u64,
+        key: u64,
+        f: impl FnOnce(&mut crate::hold::HoldState, &mut crate::pager::WaitHead) -> R,
+    ) -> Option<R> {
+        let mut v = Self::vmo_in(&mut self.slots, id)?;
+        let s = v.file.as_deref_mut()?.streams.get_mut(&key)?;
+        let crate::hold::HoldRec { head, st } = &mut s.hold;
+        Some(f(st, head))
+    }
+
+    /// Take stream `key` out of the file (its object is destroyed): `true` if it had no waiter left (the caller drained them with `HoldState::abolish` first; a stream
+    /// with waiters stays, and the caller drains again). Never allocates.
+    pub fn stream_remove(&mut self, id: u64, key: u64) -> bool {
+        let Some(mut v) = Self::vmo_in(&mut self.slots, id) else {
+            return true;
+        };
+        let Some(f) = v.file.as_deref_mut() else {
+            return true;
+        };
+        if f.streams.get(&key).is_some_and(|s| s.hold.st.waiting() > 0) {
+            return false;
+        }
+        f.streams.remove(&key);
+        true
+    }
+}
+
+/// A file record with content size `content`, built in the box's own room (the value is large: it is made once the room is had and not carried through the caller's frame, KT13).
+#[inline(never)]
+fn new_file(content: u64, now: u64) -> Result<crate::fbox::FBox<FileRec>, VmoError> {
+    crate::fbox::FBox::try_new_with(move || FileRec {
+        content,
+        limit: u64::MAX,
+        modified_ns: now,
+        append: crate::hold::HoldRec::new(),
+        streams: crate::fmap::FMap::default(),
+        next_key: 1,
+    })
+    .map_err(|_| VmoError::NoMemory)
+}
+
+/// A stream record, built in its box's room as [`new_file`]'s is.
+#[inline(never)]
+fn new_stream(flags: u32, seek: u64) -> Result<crate::fbox::FBox<StreamRec>, VmoError> {
+    crate::fbox::FBox::try_new_with(move || StreamRec {
+        flags,
+        seek,
+        hold: crate::hold::HoldRec::new(),
+    })
+    .map_err(|_| VmoError::NoMemory)
+}

@@ -243,6 +243,8 @@ fn destroyed_other(obj: ipc::KObj) {
         ipc::KObj::Exception(ref e) => act_on_resolution(exception_gone(e)),
         // (AVR2, AR1: the close of a read request: its record is freed by whoever its word names, which may be a step that is running)
         ipc::KObj::ReadRequest(ref r) => super::pagers::read_request_closed(r.addr),
+        // (STR1: the stream's waiters for its seek hold are told it is gone, its record leaves the file, and its reference on the VMO goes)
+        ipc::KObj::Stream(s) => super::stream::stream_destroyed(s),
         _ => {}
     }
 }

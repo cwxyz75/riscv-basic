@@ -1,0 +1,862 @@
+//! The stream tests of the boot suite (STR1, OD394): the content size of a file VMO and the stream object (`stream_create`, `stream_readv`, `stream_writev`, `stream_seek`,
+//! `stream_set_flags`), the append hold and the seek hold. Included by `suite.rs` as a child module, so that it can use the suite's helpers. Threads of one process stand for the
+//! processes of the ticket's names where the kernel's path is the same (the VMO's family and the stream's record are the kernel's, not the process's).
+use super::*;
+use rt::abi::stream as ast;
+
+const AT: u64 = ast::AT_SEEK;
+
+/// A VMO of `pages` pages, resizable or not, with a content size of `size` bytes.
+fn file(pages: u64, resizable: bool, size: u64) -> Result<u64, Detail> {
+    let flags = if resizable {
+        rt::abi::vmo_flags::RESIZABLE
+    } else {
+        0
+    };
+    let v = ok(sys::vmo_create_flags(pages, 0, flags), "vmo_create")?.a1 as u64;
+    ok(sys::vmo_set_content_size(v, size), "the first content size")?;
+    Ok(v)
+}
+
+/// A stream with `flags` over `v`, its offset at 0.
+fn stream(v: u64, flags: u64) -> Result<u64, Detail> {
+    Ok(ok(sys::stream_create(v, flags, 0, 0), "stream_create")?.a1 as u64)
+}
+
+/// `bytes` bytes of the caller's memory, mapped read-write, filled with `fill`: the address.
+fn buf_map(bytes: u64, fill: u8) -> Result<*mut u8, Detail> {
+    let pages = bytes.div_ceil(4096);
+    let v = vmo(pages)?;
+    let at = ok(
+        sys::process_map_anywhere(me()?, v, 0, pages * 4096, PF_R | PF_W),
+        "map a buffer",
+    )?
+    .a1 as usize as *mut u8;
+    // SAFETY: the pages were just mapped read-write for `bytes` bytes and nothing else uses them.
+    unsafe { core::ptr::write_bytes(at, fill, bytes as usize) };
+    Ok(at)
+}
+
+/// The content size of the file `s` is a stream of (its end).
+fn end_of(s: u64) -> Result<u64, Detail> {
+    Ok(ok(sys::stream_seek(s, ast::SEEK_END, 0), "seek to the end")?.a1 as u64)
+}
+
+/// The VMO topic of `v`.
+fn vmo_info(v: u64) -> Result<rt::abi::info::VmoInfo, Detail> {
+    let mut buf = [0u8; rt::abi::info::VmoInfo::BYTES];
+    ok(
+        sys::object_get_info(v, rt::abi::info::VMO, &mut buf),
+        "the VMO topic",
+    )?;
+    Ok(rt::abi::info::VmoInfo::from_bytes(&buf))
+}
+
+/// Read `n` bytes from the start of `s`'s file.
+fn read_all(s: u64, n: usize) -> Result<Vec<u8>, Detail> {
+    let mut out = vec![0u8; n];
+    let mut got = 0usize;
+    while got < n {
+        let r = sys::stream_xfer(s, false, out[got..].as_mut_ptr(), n - got, got as u64);
+        ensure_eq!(r.status, 0, "stream_readv");
+        if r.a1 == 0 {
+            break;
+        }
+        got += r.a1 as usize;
+    }
+    out.truncate(got);
+    Ok(out)
+}
+
+/// The argument checks of every call of the stream family, in the order of SYSCALLS.md, and the content size's calls: the statuses of the reference.
+pub fn stream_calls_check_their_arguments() -> Outcome {
+    let root = root_job()?;
+    let v = file(2, false, 100)?;
+    let plain = vmo(1)?;
+    let ev = event()?;
+    let stale = 0xdead_beef_dead_beef;
+    let nomanage = ok(
+        sys::handle_duplicate(root, Rights::DUPLICATE.0 | Rights::INSPECT.0),
+        "a job handle without MANAGE",
+    )?
+    .a1 as u64;
+    let denies = job_denying(root, rt::abi::deny::STREAM)?;
+    let noread = weaker(v, Rights::DUPLICATE.0 | Rights::WRITE.0 | Rights::INSPECT.0)?;
+    let nowrite = weaker(v, Rights::DUPLICATE.0 | Rights::READ.0 | Rights::INSPECT.0)?;
+    // stream_create
+    for (what, a, want) in [
+        ("no flags", [v, 0, 0, 0], S::InvalidArgs),
+        ("an unknown flag", [v, 8 | ast::READ, 0, 0], S::InvalidArgs),
+        ("a stale VMO", [stale, ast::READ, 0, 0], S::BadHandle),
+        ("an event for a VMO", [ev, ast::READ, 0, 0], S::WrongType),
+        (
+            "READ without READ",
+            [noread, ast::READ, 0, 0],
+            S::AccessDenied,
+        ),
+        (
+            "WRITE without WRITE",
+            [nowrite, ast::WRITE, 0, 0],
+            S::AccessDenied,
+        ),
+        ("a stale job", [v, ast::READ, 0, stale], S::BadHandle),
+        ("an event for a job", [v, ast::READ, 0, ev], S::WrongType),
+        (
+            "a job without MANAGE",
+            [v, ast::READ, 0, nomanage],
+            S::AccessDenied,
+        ),
+        (
+            "a job that denies streams",
+            [v, ast::READ, 0, denies],
+            S::AccessDenied,
+        ),
+        (
+            "an offset past the user limit",
+            [v, ast::READ, TOP + 1, 0],
+            S::InvalidArgs,
+        ),
+        (
+            "a VMO with no content size",
+            [plain, ast::READ, 0, 0],
+            S::BadState,
+        ),
+    ] {
+        ensure_eq!(
+            st(sys::stream_create(a[0], a[1], a[2], a[3])),
+            Some(want),
+            "stream_create with {what}"
+        );
+    }
+    let s = stream(v, ast::READ | ast::WRITE)?;
+    let ro = weaker(s, Rights::READ.0 | Rights::INSPECT.0)?;
+    let wo = weaker(s, Rights::WRITE.0 | Rights::INSPECT.0)?;
+    // stream_seek and stream_set_flags
+    for (what, a, want) in [
+        ("a stale stream", [stale, 0, 0], S::BadHandle),
+        ("an event for a stream", [ev, 0, 0], S::WrongType),
+        ("a whence the call does not know", [s, 3, 0], S::InvalidArgs),
+        (
+            "a position below 0",
+            [s, ast::SEEK_SET, (-1i64) as u64],
+            S::InvalidArgs,
+        ),
+    ] {
+        ensure_eq!(
+            st(sys::stream_seek(a[0], a[1], a[2] as i64)),
+            Some(want),
+            "stream_seek with {what}"
+        );
+    }
+    ensure_eq!(
+        st(sys::stream_set_flags(stale, 0)),
+        Some(S::BadHandle),
+        "stream_set_flags, stale"
+    );
+    ensure_eq!(
+        st(sys::stream_set_flags(ev, 0)),
+        Some(S::WrongType),
+        "stream_set_flags, event"
+    );
+    ensure_eq!(
+        st(sys::stream_set_flags(s, ast::READ)),
+        Some(S::InvalidArgs),
+        "stream_set_flags of a flag that is not APPEND"
+    );
+    ok(sys::stream_set_flags(s, ast::APPEND), "stream_set_flags")?;
+    ok(sys::stream_set_flags(s, 0), "stream_set_flags off")?;
+    // stream_readv and stream_writev: the record and its vector
+    let mut b = [0u8; 8];
+    let iov = [b.as_mut_ptr() as u64, 8u64];
+    let good = [ast::ARGS_V1, iov.as_ptr() as u64, 1, 0];
+    let bad_version = [2u64, iov.as_ptr() as u64, 1, 0];
+    let too_many = [ast::ARGS_V1, iov.as_ptr() as u64, ast::IOV_MAX + 1, 0];
+    let far = [ast::ARGS_V1, iov.as_ptr() as u64, 1, TOP + 1];
+    for (what, h, args, size, want) in [
+        ("a stale stream", stale, good.as_ptr(), 32, S::BadHandle),
+        ("an event", ev, good.as_ptr(), 32, S::WrongType),
+        (
+            "a size that is not the record's",
+            s,
+            good.as_ptr(),
+            24,
+            S::InvalidArgs,
+        ),
+        (
+            "a version the kernel does not know",
+            s,
+            bad_version.as_ptr(),
+            32,
+            S::InvalidArgs,
+        ),
+        (
+            "a pointer that is not the caller's",
+            s,
+            0x10 as *const u64,
+            32,
+            S::InvalidArgs,
+        ),
+        ("too many buffers", s, too_many.as_ptr(), 32, S::TooBig),
+        (
+            "an offset past the user limit",
+            s,
+            far.as_ptr(),
+            32,
+            S::InvalidArgs,
+        ),
+    ] {
+        ensure_eq!(
+            st(sys::stream_readv(h, args, size)),
+            Some(want),
+            "stream_readv with {what}"
+        );
+        ensure_eq!(
+            st(sys::stream_writev(h, args, size)),
+            Some(want),
+            "stream_writev with {what}"
+        );
+    }
+    ensure_eq!(
+        st(sys::stream_readv(wo, good.as_ptr(), 32)),
+        Some(S::AccessDenied),
+        "stream_readv on a stream without READ"
+    );
+    ensure_eq!(
+        st(sys::stream_writev(ro, good.as_ptr(), 32)),
+        Some(S::AccessDenied),
+        "stream_writev on a stream without WRITE"
+    );
+    // vmo_set_content_size
+    let nosize = weaker(v, Rights::DUPLICATE.0 | Rights::READ.0 | Rights::WRITE.0)?;
+    let rg = ok(sys::pager_create(), "pager_create")?;
+    let pvm = ok(
+        sys::pager_create_vmo(rg.a1 as u64, 1, 4096, 0),
+        "a pager's VMO",
+    )?
+    .a1 as u64;
+    for (what, h, bytes, want) in [
+        ("a stale VMO", stale, 10, S::BadHandle),
+        ("an event", ev, 10, S::WrongType),
+        ("no RESIZE", nosize, 10, S::AccessDenied),
+        (
+            "a size past a VMO that cannot grow",
+            v,
+            2 * 4096 + 1,
+            S::InvalidArgs,
+        ),
+        ("a size past the user limit", v, TOP + 1, S::InvalidArgs),
+        ("a pager's VMO", pvm, 10, S::NotSupported),
+    ] {
+        ensure_eq!(
+            st(sys::vmo_set_content_size(h, bytes)),
+            Some(want),
+            "vmo_set_content_size with {what}"
+        );
+    }
+    Ok(())
+}
+
+/// The content size is byte exact: it is what the VMO topic reports, the first size adopts what the VMO holds, a growth reads as zeros (the tail of the page the old end left
+/// too, which held bytes a shrink forgot), the stream topic reports the stream's offset and flags.
+pub fn a_content_size_is_byte_exact_and_a_regrowth_reads_zeros() -> Outcome {
+    let v = vmo(2)?;
+    let data = [0xabu8; 5000];
+    ok(
+        sys::vmo_write(v, 0, data.as_ptr(), data.len()),
+        "write before the size",
+    )?;
+    ok(sys::vmo_set_content_size(v, 5000), "the first size")?;
+    let s = stream(v, ast::READ | ast::WRITE)?;
+    ensure_eq!(
+        read_all(s, 6000)?,
+        data.to_vec(),
+        "the first size adopted the bytes the VMO held"
+    );
+    ok(sys::vmo_set_content_size(v, 10), "shrink")?;
+    ok(sys::vmo_set_content_size(v, 6000), "regrow")?;
+    let got = read_all(s, 6000)?;
+    ensure_eq!(got.len(), 6000, "the file is as long as its size");
+    ensure!(
+        got[..10].iter().all(|&b| b == 0xab),
+        "the bytes below the shrink are kept"
+    );
+    ensure!(
+        got[10..].iter().all(|&b| b == 0),
+        "the bytes a shrink forgot read as zeros after a regrowth"
+    );
+    let info = vmo_info(v)?;
+    ensure_eq!(info.content_size, 6000, "the VMO topic's content size");
+    ensure!(info.modified_ns != 0, "the VMO topic's modification time");
+    ok(sys::stream_seek(s, ast::SEEK_SET, 77), "seek")?;
+    ok(sys::stream_set_flags(s, ast::APPEND), "append on")?;
+    let mut buf = [0u8; rt::abi::info::StreamInfo::BYTES];
+    ok(
+        sys::object_get_info(s, rt::abi::info::STREAM, &mut buf),
+        "the STREAM topic",
+    )?;
+    let si = rt::abi::info::StreamInfo::from_bytes(&buf);
+    ensure_eq!(
+        (si.flags, si.seek, si.content_size),
+        (ast::READ | ast::WRITE | ast::APPEND, 77, 6000),
+        "the STREAM topic"
+    );
+    // a write past the end leaves zeros in the gap
+    let nine = [9u8; 4];
+    let at = 8000u64;
+    let iov = [nine.as_ptr() as u64, 4u64];
+    let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, at];
+    let w = sys::stream_writev(s, args.as_ptr(), 32);
+    // (APPEND is on: an append ignores the offset and lands at the end)
+    ensure_eq!((w.status, w.a1), (0, 4), "an append");
+    ensure_eq!(end_of(s)?, 6004, "the end after an append");
+    ok(sys::stream_set_flags(s, 0), "append off")?;
+    let w = sys::stream_writev(s, args.as_ptr(), 32);
+    ensure_eq!((w.status, w.a1), (0, 4), "a write past the end");
+    ensure_eq!(end_of(s)?, 8004, "the end after a write past it");
+    let got = read_all(s, 8004)?;
+    ensure!(
+        got[6004..8000].iter().all(|&b| b == 0),
+        "the gap reads as zeros"
+    );
+    Ok(())
+}
+
+static REC_ERR: AtomicU32 = AtomicU32::new(0);
+static REC_STREAM: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+const REC_N: usize = 300;
+
+/// Append `REC_N` records of 64 bytes, each of one byte (this thread's tag), written as two buffers of one call.
+extern "C" fn appends_records(tag: usize) -> ! {
+    let s = REC_STREAM[tag].load(Ordering::SeqCst);
+    let a = [tag as u8 + 1; 24];
+    let b = [tag as u8 + 1; 40];
+    for _ in 0..REC_N {
+        let iov = [a.as_ptr() as u64, 24u64, b.as_ptr() as u64, 40u64];
+        let args = [ast::ARGS_V1, iov.as_ptr() as u64, 2, 0];
+        let r = sys::stream_writev(s, args.as_ptr(), 32);
+        if r.status != 0 || r.a1 != 64 {
+            REC_ERR.store(1, Ordering::SeqCst);
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// Two writers of one file append records of 64 bytes, each record two buffers of one `stream_writev`: every record is whole in the file, and the file holds them all.
+pub fn two_processes_append_whole_records() -> Outcome {
+    let v = file(1, true, 0)?;
+    REC_ERR.store(0, Ordering::SeqCst);
+    let mut ts = [0u64; 2];
+    for (i, t) in ts.iter_mut().enumerate() {
+        REC_STREAM[i].store(stream(v, ast::WRITE | ast::APPEND)?, Ordering::SeqCst);
+        *t = new_thread(appends_records, i)?;
+    }
+    for &t in &ts {
+        wait_signal(t, sig::TERMINATED, 60_000, "an appender ended")?;
+        sys::handle_close(t);
+    }
+    ensure_eq!(
+        REC_ERR.load(Ordering::SeqCst),
+        0,
+        "an append failed or was short"
+    );
+    let r = stream(v, ast::READ)?;
+    ensure_eq!(
+        end_of(r)?,
+        (2 * REC_N * 64) as u64,
+        "the file holds every record"
+    );
+    let all = read_all(r, 2 * REC_N * 64)?;
+    let mut count = [0usize; 3];
+    for rec in all.chunks(64) {
+        ensure!(
+            rec.iter().all(|&b| b == rec[0]) && (1..=2).contains(&rec[0]),
+            "a record was split by another append"
+        );
+        count[rec[0] as usize] += 1;
+    }
+    ensure_eq!(
+        (count[1], count[2]),
+        (REC_N, REC_N),
+        "records of each writer"
+    );
+    Ok(())
+}
+
+/// One stream shared by `handle_duplicate` and by a transfer through a channel: all names one offset and one set of flags.
+pub fn a_stream_is_shared_by_dup_and_by_a_cloned_table() -> Outcome {
+    let v = file(1, true, 0)?;
+    let s = stream(v, ast::READ | ast::WRITE)?;
+    let dup = ok(sys::handle_duplicate(s, Rights::SAME.0), "duplicate")?.a1 as u64;
+    let hello = *b"hello";
+    let world = *b" world";
+    let w1 = sys::stream_xfer(s, true, hello.as_ptr() as *mut u8, 5, AT);
+    let w2 = sys::stream_xfer(dup, true, world.as_ptr() as *mut u8, 6, AT);
+    ensure_eq!(
+        (w1.status, w1.a1, w2.status, w2.a1),
+        (0, 5, 0, 6),
+        "two writes through two names"
+    );
+    ensure_eq!(
+        read_all(s, 11)?,
+        b"hello world".to_vec(),
+        "the second write went after the first"
+    );
+    // (the transfer makes a new handle for the same object: the offset is the stream's, not the handle's)
+    let (a, b) = {
+        let c = ok(sys::channel_create(), "channel_create")?;
+        (c.a1 as u64, c.a2 as u64)
+    };
+    ok(
+        sys::channel_write(a, b"x".as_ptr(), 1, [s].as_ptr(), 1),
+        "send the stream",
+    )?;
+    let mut got = [0u64; 1];
+    let mut byte = [0u8; 1];
+    ok(
+        sys::channel_read(b, byte.as_mut_ptr(), 1, got.as_mut_ptr(), 1),
+        "receive it",
+    )?;
+    let moved = got[0];
+    ok(
+        sys::stream_seek(moved, ast::SEEK_SET, 0),
+        "seek through the received handle",
+    )?;
+    let mut five = [0u8; 5];
+    let r = sys::stream_xfer(dup, false, five.as_mut_ptr(), 5, AT);
+    ensure_eq!(
+        (r.status, r.a1, &five),
+        (0, 5, b"hello"),
+        "a read through the duplicate sees the seek"
+    );
+    ok(
+        sys::stream_set_flags(dup, ast::APPEND),
+        "set APPEND through the duplicate",
+    )?;
+    let mut buf = [0u8; rt::abi::info::StreamInfo::BYTES];
+    ok(
+        sys::object_get_info(moved, rt::abi::info::STREAM, &mut buf),
+        "the STREAM topic",
+    )?;
+    ensure_eq!(
+        rt::abi::info::StreamInfo::from_bytes(&buf).flags & ast::APPEND,
+        ast::APPEND,
+        "the flags are the stream's"
+    );
+    Ok(())
+}
+
+/// A write that fails midway says how much it wrote: a buffer that is not the caller's after good ones (the good bytes are written), a file that cannot grow (the bytes that fit, and
+/// then a refusal), and a write with no byte to move answers the status.
+pub fn a_write_that_fails_midway_reports_what_it_wrote() -> Outcome {
+    let v = file(1, true, 0)?;
+    let s = stream(v, ast::WRITE | ast::READ)?;
+    let good = [7u8; 100];
+    let iov = [good.as_ptr() as u64, 100u64, 0x10u64, 50u64];
+    let args = [ast::ARGS_V1, iov.as_ptr() as u64, 2, 0];
+    let r = sys::stream_writev(s, args.as_ptr(), 32);
+    ensure_eq!(
+        (r.status, r.a1),
+        (0, 100),
+        "the good bytes before the bad buffer"
+    );
+    ensure_eq!(end_of(s)?, 100, "the file holds them");
+    let iov = [0x10u64, 50u64];
+    let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, 0];
+    ensure!(
+        sys::stream_writev(s, args.as_ptr(), 32).status != 0,
+        "a write with no byte to move answers a status"
+    );
+    ensure_eq!(end_of(s)?, 100, "and writes nothing");
+    // a file that cannot grow: short at its end, then refused
+    let f = file(1, false, 4000)?;
+    let fs = stream(f, ast::WRITE)?;
+    let bytes = [1u8; 300];
+    let iov = [bytes.as_ptr() as u64, 300u64];
+    let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, 4000];
+    let r = sys::stream_writev(fs, args.as_ptr(), 32);
+    ensure_eq!(
+        (r.status, r.a1),
+        (0, 96),
+        "a write short at the end of a VMO that cannot grow"
+    );
+    let r = sys::stream_writev(fs, args.as_ptr(), 32);
+    ensure_eq!(
+        st(r),
+        Some(S::InvalidArgs),
+        "a write at the end with no room"
+    );
+    ensure_eq!(
+        vmo_info(f)?.content_size,
+        4096,
+        "the content size is the VMO's size"
+    );
+    Ok(())
+}
+
+static APP_STREAM: AtomicU64 = AtomicU64::new(0);
+static APP_BUF: AtomicU64 = AtomicU64::new(0);
+static APP_TOTAL: AtomicU64 = AtomicU64::new(0);
+static APP_ERR: AtomicU32 = AtomicU32::new(0);
+
+/// Append 128 KiB, sixteen times: the counts that came back are summed (a call ended by an interrupt is short, or answers INTERRUPTED having written nothing).
+extern "C" fn appends_big(_: usize) -> ! {
+    let s = APP_STREAM.load(Ordering::SeqCst);
+    let buf = APP_BUF.load(Ordering::SeqCst);
+    for _ in 0..16 {
+        let iov = [buf, 128 * 1024u64];
+        let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, 0];
+        let r = sys::stream_writev(s, args.as_ptr(), 32);
+        match st(r) {
+            Some(S::Ok) => {
+                APP_TOTAL.fetch_add(r.a1 as u64, Ordering::SeqCst);
+            }
+            Some(S::Interrupted) => {}
+            _ => APP_ERR.store(1, Ordering::SeqCst),
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// Appenders that are interrupted while they wait for the append hold, or are in the middle of a call, let the next one in: the file holds exactly the bytes the calls reported, and an
+/// append made afterwards is whole.
+pub fn a_killed_appender_lets_the_next_one_in() -> Outcome {
+    let v = file(1, true, 0)?;
+    let buf = buf_map(128 * 1024, 0x42)?;
+    APP_BUF.store(buf as u64, Ordering::SeqCst);
+    APP_TOTAL.store(0, Ordering::SeqCst);
+    APP_ERR.store(0, Ordering::SeqCst);
+    let mut ts = [0u64; 3];
+    for t in ts.iter_mut() {
+        // (one stream each: the hold they queue for is the file's)
+        APP_STREAM.store(stream(v, ast::WRITE | ast::APPEND)?, Ordering::SeqCst);
+        *t = new_thread(appends_big, 0)?;
+        nap(2)?;
+    }
+    for _ in 0..40 {
+        for &t in &ts {
+            sys::thread_interrupt(t);
+        }
+        nap(1)?;
+    }
+    for &t in &ts {
+        wait_signal(t, sig::TERMINATED, 60_000, "an appender ended")?;
+        sys::handle_close(t);
+    }
+    ensure_eq!(
+        APP_ERR.load(Ordering::SeqCst),
+        0,
+        "an append answered a status that is neither OK nor INTERRUPTED"
+    );
+    let s = stream(v, ast::WRITE | ast::APPEND)?;
+    let before = end_of(s)?;
+    ensure_eq!(
+        before,
+        APP_TOTAL.load(Ordering::SeqCst),
+        "the file holds the bytes the calls reported"
+    );
+    let iov = [buf as u64, 4096u64];
+    let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, 0];
+    let r = sys::stream_writev(s, args.as_ptr(), 32);
+    ensure_eq!(
+        (r.status, r.a1),
+        (0, 4096),
+        "an append after the others were interrupted"
+    );
+    ensure_eq!(end_of(s)?, before + 4096, "it landed at the end");
+    Ok(())
+}
+
+static PW_DONE: AtomicU32 = AtomicU32::new(0);
+
+/// Eight appends of 1 MiB.
+extern "C" fn appends_mebibytes(_: usize) -> ! {
+    let s = APP_STREAM.load(Ordering::SeqCst);
+    let buf = APP_BUF.load(Ordering::SeqCst);
+    for _ in 0..8 {
+        let iov = [buf, 1 << 20u64];
+        let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, 0];
+        let r = sys::stream_writev(s, args.as_ptr(), 32);
+        if r.status != 0 || r.a1 != 1 << 20 {
+            APP_ERR.store(1, Ordering::SeqCst);
+        }
+    }
+    PW_DONE.store(1, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// A write at an offset past the end takes the append hold, so it cannot land between the chunks of an append that is in flight: every run of the appended byte in the file is a whole
+/// number of the 1 MiB appends.
+pub fn a_pwrite_past_the_end_does_not_split_an_append() -> Outcome {
+    let v = file(1, true, 0)?;
+    APP_BUF.store(buf_map(1 << 20, b'A')? as u64, Ordering::SeqCst);
+    APP_ERR.store(0, Ordering::SeqCst);
+    PW_DONE.store(0, Ordering::SeqCst);
+    let a = stream(v, ast::WRITE | ast::APPEND)?;
+    APP_STREAM.store(a, Ordering::SeqCst);
+    let t = new_thread(appends_mebibytes, 0)?;
+    // (the first chunk of the first append is in: the append holds the hold)
+    let r = stream(v, ast::READ | ast::WRITE)?;
+    let until = sys::clock_get() + 30_000;
+    while end_of(r)? == 0 && sys::clock_get() < until {
+        sys::thread_yield();
+    }
+    let e = buf_map(4096, b'E')?;
+    let iov = [e as u64, 4096u64];
+    let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, 16 << 20];
+    let w = sys::stream_writev(r, args.as_ptr(), 32);
+    ensure_eq!((w.status, w.a1), (0, 4096), "the write past the end");
+    wait_signal(t, sig::TERMINATED, 60_000, "the appender ended")?;
+    sys::handle_close(t);
+    ensure_eq!(APP_ERR.load(Ordering::SeqCst), 0, "an append failed");
+    // scan the file: runs of 'A'
+    let end = end_of(r)? as usize;
+    let piece = buf_map(1 << 20, 0)?;
+    let (mut run, mut total, mut at) = (0usize, 0usize, 0usize);
+    let mut runs = Vec::new();
+    while at < end {
+        let n = (end - at).min(1 << 20);
+        let x = sys::stream_xfer(r, false, piece, n, at as u64);
+        ensure_eq!((x.status, x.a1 as usize), (0, n), "read the file");
+        // SAFETY: `piece` is a mapped buffer of 1 MiB, and `n` bytes of it were just written by the kernel.
+        let bytes = unsafe { core::slice::from_raw_parts(piece, n) };
+        for &b in bytes {
+            if b == b'A' {
+                run += 1;
+                total += 1;
+            } else if run != 0 {
+                runs.push(run);
+                run = 0;
+            }
+        }
+        at += n;
+    }
+    if run != 0 {
+        runs.push(run);
+    }
+    ensure_eq!(total, 8 << 20, "the appended bytes in the file");
+    ensure!(
+        runs.iter().all(|r| r % (1 << 20) == 0),
+        "an append was split by the write past the end: runs {runs:?}"
+    );
+    Ok(())
+}
+
+static SRC_ADDR: AtomicU64 = AtomicU64::new(0);
+static SRC_STATUS: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// A write whose only buffer is a page of a pager that never supplies it: it waits for the page, in the first chunk, holding nothing.
+extern "C" fn writes_from_a_stalled_pager(_: usize) -> ! {
+    let s = APP_STREAM.load(Ordering::SeqCst);
+    let iov = [SRC_ADDR.load(Ordering::SeqCst), 100u64];
+    let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, 0];
+    let r = sys::stream_writev(s, args.as_ptr(), 32);
+    SRC_STATUS.store(r.status as u32, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// An appender whose source page a pager never supplies stops nobody: in a later chunk it ends the call with what it has written (no wait with the hold held), and in the first chunk it
+/// waits holding nothing, so another append goes through meanwhile; the pager's death ends that wait.
+pub fn an_appender_whose_source_page_never_comes_stops_nobody() -> Outcome {
+    let pg = ok(sys::pager_create(), "pager_create")?;
+    let (pager, chan) = (pg.a1 as u64, pg.a2 as u64);
+    let pvm = ok(sys::pager_create_vmo(pager, 7, 4096, 0), "a pager's VMO")?.a1 as u64;
+    let at = ok(
+        sys::process_map_anywhere(me()?, pvm, 0, 4096, PF_R),
+        "map it",
+    )?
+    .a1 as u64;
+    let v = file(1, true, 0)?;
+    let s = stream(v, ast::WRITE | ast::APPEND)?;
+    // a later chunk: 64 KiB of good bytes, then the stalled page
+    let good = buf_map(64 * 1024, b'g')?;
+    let iov = [good as u64, 64 * 1024u64, at, 4096u64];
+    let args = [ast::ARGS_V1, iov.as_ptr() as u64, 2, 0];
+    let r = sys::stream_writev(s, args.as_ptr(), 32);
+    ensure_eq!(
+        (r.status, r.a1),
+        (0, 64 * 1024),
+        "the call ends short at the page that never comes"
+    );
+    ensure_eq!(end_of(s)?, 64 * 1024, "and the file holds what was written");
+    // the first chunk: the page is waited for with nothing held
+    SRC_ADDR.store(at, Ordering::SeqCst);
+    SRC_STATUS.store(u32::MAX, Ordering::SeqCst);
+    let s2 = stream(v, ast::WRITE | ast::APPEND)?;
+    APP_STREAM.store(s2, Ordering::SeqCst);
+    let t = new_thread(writes_from_a_stalled_pager, 0)?;
+    nap(20)?;
+    ensure_eq!(
+        SRC_STATUS.load(Ordering::SeqCst),
+        u32::MAX,
+        "the writer waits for the page"
+    );
+    let iov = [good as u64, 4096u64];
+    let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, 0];
+    let r = sys::stream_writev(s, args.as_ptr(), 32);
+    ensure_eq!(
+        (r.status, r.a1),
+        (0, 4096),
+        "an append while another writer waits for its source page"
+    );
+    sys::handle_close(chan);
+    sys::handle_close(pager);
+    wait_signal(
+        t,
+        sig::TERMINATED,
+        20_000,
+        "the waiting writer ended with the pager",
+    )?;
+    sys::handle_close(t);
+    ensure!(
+        SRC_STATUS.load(Ordering::SeqCst) != 0,
+        "the writer's call answered a status"
+    );
+    ensure_eq!(
+        end_of(s)?,
+        64 * 1024 + 4096,
+        "nothing the stalled writer did is in the file"
+    );
+    Ok(())
+}
+
+static PRIO_DONE: AtomicU32 = AtomicU32::new(0);
+
+/// The holder: priority 5, one append of 8 MiB (eight buffers of the same 1 MiB).
+extern "C" fn low_holder(_: usize) -> ! {
+    let _ = sys::thread_set_sched(0, 5, 0);
+    let s = APP_STREAM.load(Ordering::SeqCst);
+    let buf = APP_BUF.load(Ordering::SeqCst);
+    let mut iov = [0u64; 16];
+    for i in 0..8 {
+        iov[2 * i] = buf;
+        iov[2 * i + 1] = 1 << 20;
+    }
+    let args = [ast::ARGS_V1, iov.as_ptr() as u64, 8, 0];
+    let r = sys::stream_writev(s, args.as_ptr(), 32);
+    if r.status != 0 || r.a1 != 8 << 20 {
+        APP_ERR.store(1, Ordering::SeqCst);
+    }
+    PRIO_DONE.store(1, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+static WAITER_PRIO: AtomicU32 = AtomicU32::new(0);
+static WAITER_STREAM: AtomicU64 = AtomicU64::new(0);
+
+/// A waiter for the append hold, at the priority in `WAITER_PRIO`: one byte appended.
+extern "C" fn waiter(_: usize) -> ! {
+    let _ = sys::thread_set_sched(0, WAITER_PRIO.load(Ordering::SeqCst) as u8, 0);
+    let s = WAITER_STREAM.load(Ordering::SeqCst);
+    let b = [1u8];
+    let iov = [b.as_ptr() as u64, 1u64];
+    let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, 0];
+    let r = sys::stream_writev(s, args.as_ptr(), 32);
+    if r.status != 0 {
+        APP_ERR.store(1, Ordering::SeqCst);
+    }
+    sys::thread_exit(0)
+}
+
+/// A holder at priority 5 runs at the priority of the best of three waiters (10, 15 and 40, the best the third to come): the lend goes through the first waiter's one edge at the best
+/// priority waiting, and the holder is seen at 40 while the others wait.
+pub fn a_low_holder_runs_at_the_third_waiters_priority() -> Outcome {
+    let v = file(1, true, 0)?;
+    APP_BUF.store(buf_map(1 << 20, b'L')? as u64, Ordering::SeqCst);
+    APP_ERR.store(0, Ordering::SeqCst);
+    PRIO_DONE.store(0, Ordering::SeqCst);
+    APP_STREAM.store(stream(v, ast::WRITE | ast::APPEND)?, Ordering::SeqCst);
+    let holder = new_thread(low_holder, 0)?;
+    let probe = stream(v, ast::READ)?;
+    let until = sys::clock_get() + 30_000;
+    while end_of(probe)? == 0 && PRIO_DONE.load(Ordering::SeqCst) == 0 && sys::clock_get() < until {
+        sys::thread_yield();
+    }
+    let mut ts = Vec::new();
+    for p in [10u32, 15, 40] {
+        WAITER_PRIO.store(p, Ordering::SeqCst);
+        WAITER_STREAM.store(stream(v, ast::WRITE | ast::APPEND)?, Ordering::SeqCst);
+        ts.push(new_thread(waiter, 0)?);
+        nap(5)?;
+    }
+    let mut peak = 0u64;
+    let deadline = sys::clock_get() + 20_000;
+    while PRIO_DONE.load(Ordering::SeqCst) == 0 && sys::clock_get() < deadline && peak < 40 {
+        let mut buf = [0u8; rt::abi::info::ThreadInfo::BYTES];
+        if sys::object_get_info(holder, rt::abi::info::THREAD, &mut buf).status == 0 {
+            peak = peak.max(rt::abi::info::ThreadInfo::from_bytes(&buf).effective_priority);
+        }
+        nap(1)?;
+    }
+    wait_signal(holder, sig::TERMINATED, 60_000, "the holder ended")?;
+    for t in ts {
+        wait_signal(t, sig::TERMINATED, 60_000, "a waiter ended")?;
+        sys::handle_close(t);
+    }
+    ensure_eq!(APP_ERR.load(Ordering::SeqCst), 0, "a call failed");
+    ensure!(
+        peak >= 40,
+        "the holder, at 5, was seen at {peak}: the best waiter's priority is 40"
+    );
+    Ok(())
+}
+
+/// A stream write is a `vmo_write` for the code-creation policy (T384): a program whose job has `MAKE_EXEC` denied after it started has its `stream_writev` into a VMO an executable
+/// mapping of its space sees refused, nothing written; with no executable mapping the write is made, and the VMO is not mapped executable in the job afterwards.
+pub fn a_stream_write_obeys_the_code_creation_policy() -> Outcome {
+    use rt::abi::deny as d;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let (p, mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 87, j)?;
+    child_ready(p, mine)?;
+    let l = rt::sys::JobLimits::new(rt::sys::NO_LIMITS).with_deny(d::MAKE_EXEC);
+    ensure_eq!(
+        st(rt::sys::job_set_limits_with(j, &l)),
+        Some(S::Ok),
+        "the bit is added to the running child's job"
+    );
+    let (denied, fine) = (S::AccessDenied.code(), S::Ok.code());
+    let v = file(4, false, 4 * 4096)?;
+    let s = stream(v, ast::WRITE | ast::READ)?;
+    let theirs = ok(sys::handle_duplicate(s, Rights::SAME.0), "duplicate")?.a1 as u64;
+    let x = ok(
+        sys::process_map_anywhere(p, v, 0, 0x4000, PF_R | PF_X),
+        "map X in the child",
+    )?
+    .a1 as u64;
+    // (the child's first message carries the stream, and its byte `s` says to write it with `stream_writev`)
+    let hs = [theirs];
+    ensure_eq!(
+        sys::channel_write(mine, b"s".as_ptr(), 1, hs.as_ptr(), 1).status,
+        0,
+        "send the stream"
+    );
+    ensure_eq!(
+        policy_child_answer(mine, "the child's stream_writev")?,
+        denied,
+        "stream_writev into a VMO an executable mapping of the job sees"
+    );
+    let mut got = [0xffu8; 1];
+    ok(sys::vmo_read(v, 0, got.as_mut_ptr(), 1), "vmo_read")?;
+    ensure_eq!(got[0], 0, "nothing was written");
+    ok(sys::process_unmap(p, x), "unmap X")?;
+    ensure_eq!(
+        sys::channel_write(mine, b"s".as_ptr(), 1, core::ptr::null(), 0).status,
+        0,
+        "ask again"
+    );
+    ensure_eq!(
+        policy_child_answer(mine, "the child's second stream_writev")?,
+        fine,
+        "the write with no executable mapping"
+    );
+    ensure_eq!(
+        st(sys::process_map_anywhere(p, v, 0, 0x4000, PF_R | PF_X)),
+        Some(S::AccessDenied),
+        "a VMO written through a stream by the job is not mapped executable in it"
+    );
+    end_policy_child(p)?;
+    sys::handle_close(mine);
+    sys::handle_close(p);
+    sys::handle_close(j);
+    Ok(())
+}

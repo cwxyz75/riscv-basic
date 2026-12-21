@@ -147,6 +147,7 @@ fn build<M: PhysMem, X: Machine>(
     match checked(h, topic, c, &mut w)? {
         Target::Done => {}
         Target::Vmo(id) => vmo(id, c, &mut w)?,
+        Target::Stream(st) => stream(st, c, &mut w)?,
         Target::Job(id) => job(id, c, &mut w)?,
     }
     Ok(w.len())
@@ -173,6 +174,7 @@ fn checked<M: PhysMem, X: Machine>(
                     | (info::TIMER, KObj::Timer(_))
                     | (info::CHANNEL, KObj::Channel(_))
                     | (info::READ_REQUEST, KObj::ReadRequest(_))
+                    | (info::STREAM, KObj::Stream(_))
             );
             (fits, obj.kind_code())
         })?;
@@ -234,6 +236,7 @@ fn checked<M: PhysMem, X: Machine>(
                 Ok(Target::Done)
             }
             KObj::Vmo(id) => Ok(Target::Vmo(*id)),
+            KObj::Stream(st) => Ok(Target::Stream(*st)),
             KObj::Job(j) => Ok(Target::Job(j.id)),
             // (not reached: `kind_fits` above)
             _ => Err(Status::WrongType),
@@ -245,6 +248,7 @@ fn checked<M: PhysMem, X: Machine>(
 enum Target {
     Done,
     Vmo(VmoRef),
+    Stream(ipc::StreamObj),
     Job(JobId),
 }
 
@@ -265,6 +269,31 @@ fn vmo<M: PhysMem, X: Machine>(
             | flag(vmos.is_large(id.id), abi::vmo_flags::LARGE),
     );
     w.push(vmos.committed_pages(id.id).unwrap_or(0));
+    // (STR1: the content size, or the size in bytes for a VMO that has none, and the time the content last changed)
+    let (content, modified) = vmos
+        .file_content(id.id)
+        .unwrap_or((pages.saturating_mul(4096), 0));
+    w.push(content);
+    w.push(modified);
+    Ok(())
+}
+
+/// The STREAM topic (`abi::info::StreamInfo`): the stream's flags and seek offset and its VMO's content size, read in one section of the VMO's family.
+#[inline(never)]
+fn stream<M: PhysMem, X: Machine>(
+    st: ipc::StreamObj,
+    c: &mut InfoCtx<'_, M, X>,
+    w: &mut Words<'_>,
+) -> Result<(), Status> {
+    let (flags, seek, content) = c
+        .mem
+        .fam(st.vmo)
+        .vmos
+        .stream_view(st.vmo.id, st.key)
+        .ok_or(Status::BadHandle)?;
+    w.push(u64::from(flags));
+    w.push(seek);
+    w.push(content);
     Ok(())
 }
 

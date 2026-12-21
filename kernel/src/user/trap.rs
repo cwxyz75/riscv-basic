@@ -2557,6 +2557,12 @@ pub(super) fn mem_route(n: usize, a: &[u64; 6]) -> bool {
         | nr::VMO_WRITE
         | nr::VMO_READ_ASYNC
         | nr::VMO_READ_RESULT
+        | nr::VMO_SET_CONTENT_SIZE
+        | nr::STREAM_CREATE
+        | nr::STREAM_READV
+        | nr::STREAM_WRITEV
+        | nr::STREAM_SEEK
+        | nr::STREAM_SET_FLAGS
         | nr::VMO_COMMIT
         | nr::VMO_DECOMMIT
         | nr::VMO_SET_SIZE
@@ -2783,6 +2789,15 @@ fn direct_call(n: usize, a: [u64; 6], cx: Option<&mut super::call::CallCx>) -> O
         (nr::VMO_COMMIT, Some(cx)) => vmo_commit_call(cx, a),
         (nr::VMO_READ_ASYNC, Some(cx)) => super::calls::vmo_read_async_call(cx, a),
         (nr::VMO_READ_RESULT, Some(cx)) => vmo_read_result_call(cx, a),
+        // (STR1: streams and the content size, with no `OBJ0`: the family's sections and the holds of `stream.rs`)
+        (nr::VMO_SET_CONTENT_SIZE, Some(cx)) => super::stream::set_size_call(cx, a),
+        (nr::STREAM_CREATE, Some(cx)) => super::calls::stream_create_call(cx, a),
+        (nr::STREAM_READV | nr::STREAM_WRITEV, Some(cx)) => {
+            super::stream::xfer_call(cx, n == nr::STREAM_WRITEV, a)
+        }
+        (nr::STREAM_SEEK | nr::STREAM_SET_FLAGS, Some(cx)) => {
+            super::calls::stream_word_call(cx, n == nr::STREAM_SEEK, a)
+        }
         (_, Some(_)) => return None,
         (n, None) => return direct_call_legacy(n, a),
     };

@@ -63,7 +63,12 @@ pub fn app_main() -> i32 {
                 if r.a2 == 1 {
                     vmo = got[0];
                 }
-                let w = rt::sys::vmo_write(vmo, 0, byte.as_ptr(), 1);
+                // (STR1: a message whose byte is `s` is written to the handle as a stream, with `stream_writev`, at offset 0)
+                let w = if byte[0] == b's' {
+                    rt::sys::stream_xfer(vmo, true, byte.as_ptr() as *mut u8, 1, 0)
+                } else {
+                    rt::sys::vmo_write(vmo, 0, byte.as_ptr(), 1)
+                };
                 let answer = w.status.to_le_bytes();
                 rt::sys::channel_write(rt::BOOTSTRAP, answer.as_ptr(), 4, core::ptr::null(), 0);
             }
