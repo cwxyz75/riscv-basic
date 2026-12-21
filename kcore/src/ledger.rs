@@ -516,9 +516,18 @@ impl Ledger {
     /// Add `n` to counter `k` of `i` and every ancestor, refusing at the first level it would carry past its limit (or past `u64::MAX`, CNT1); a
     /// refusal takes back what was added below the refusing level, whose index it returns.
     fn chain_charge(&self, i: u32, k: usize, n: u64) -> Result<(), u32> {
+        self.chain_charge_to(i, None, k, n)
+    }
+
+    /// `chain_charge` up to, **not including**, `stop` (a job on the chain; `None`: the whole chain): the levels below it are charged all or nothing, and `stop` and everything above
+    /// it are not touched (STR5's transfer).
+    fn chain_charge_to(&self, i: u32, stop: Option<u32>, k: usize, n: u64) -> Result<(), u32> {
         let (rmw, load) = orderings(k);
         let mut cur = Some(i);
         while let Some(c) = cur {
+            if Some(c) == stop {
+                break;
+            }
             let (Some(rec), next) = (self.rec(c), self.parent_of(c)) else {
                 self.undo(i, c, k, n);
                 return Err(c);
@@ -602,8 +611,16 @@ impl Ledger {
 
     /// Credit `n` of counter `k` to `i` and every ancestor. Each level's parent is read before its counter moves.
     fn chain_credit(&self, i: u32, k: usize, n: u64) {
+        self.chain_credit_to(i, None, k, n);
+    }
+
+    /// `chain_credit` up to, **not including**, `stop` (`None`: the whole chain).
+    fn chain_credit_to(&self, i: u32, stop: Option<u32>, k: usize, n: u64) {
         let mut cur = Some(i);
         while let Some(c) = cur {
+            if Some(c) == stop {
+                break;
+            }
             model_assert!(
                 self.rec(c)
                     .is_some_and(|r| r.head.live.load(Ordering::Acquire)),
@@ -1079,6 +1096,85 @@ impl Ledger {
             self.drain(hart, Scope::Subtree(at, Some(s)));
             drained = Some(at);
         }
+    }
+
+    /// The lowest job that is `a` or above it and `b` or above it, as a slot index (STR5): `None` when either job has no chain to the root (it is gone). A walk of at most
+    /// `JOB_DEPTH_MAX + 1` links up each side, so it is bounded by the depth of the tree and not by the number of jobs.
+    fn common_ancestor(&self, a: u32, b: u32) -> Option<u32> {
+        let mut above = [u32::MAX; JOB_DEPTH_MAX as usize + 2];
+        let mut n = 0usize;
+        let mut cur = Some(a);
+        while let Some(c) = cur {
+            *above.get_mut(n)? = c;
+            n = n.checked_add(1)?;
+            cur = self.parent_of(c);
+        }
+        let mut cur = Some(b);
+        let mut steps = 0usize;
+        while let Some(c) = cur {
+            if above.get(..n)?.contains(&c) {
+                return Some(c);
+            }
+            steps = steps.checked_add(1)?;
+            if steps > above.len() {
+                return None;
+            }
+            cur = self.parent_of(c);
+        }
+        None
+    }
+
+    /// Move `n` of `r` that is charged to `from` onto `to`, in one step that counts no job twice (STR5, OD394): the jobs from `to` up to, **not including**, the lowest job above
+    /// both (their common ancestor) are charged, all or nothing and with the limits of those levels, and then the jobs from `from` up to it are credited. The common ancestor and
+    /// everything above it, the machine's commit among them, are not touched (they hold the page before and after), so `charge` then `credit` is not the same: it would count the
+    /// shared ancestors twice for a moment and refuse a move near a limit that the move does not pass. `Exceeded` when a level below the common ancestor would pass its limit
+    /// (after the drain every refusal makes, as `charge`'s), `NoSuchJob` for a job that is not live; nothing changes on an error. The stock of the harts is not used: the counters
+    /// below the common ancestor are written directly.
+    pub fn transfer(
+        &self,
+        hart: usize,
+        from: JobId,
+        to: JobId,
+        r: Resource,
+        n: u64,
+    ) -> Result<(), JobError> {
+        if !self.exists(from) || !self.exists(to) {
+            return Err(JobError::NoSuchJob);
+        }
+        if n == 0 || from == to {
+            return Ok(());
+        }
+        let stop = self
+            .common_ancestor(from.index(), to.index())
+            .ok_or(JobError::NoSuchJob)?;
+        // (the negative control: the receiver's whole chain is charged and the sender's whole chain credited, as a `charge` then a `credit` would)
+        let stop = if cfg!(feature = "fault-ledger-transfer-charges-all") {
+            u32::MAX
+        } else {
+            stop
+        };
+        let k = counter(r);
+        let mut drained: Option<u32> = None;
+        loop {
+            self.touch(hart);
+            let at = match self.chain_charge_to(to.index(), Some(stop), k, n) {
+                Ok(()) => break,
+                Err(at) => at,
+            };
+            let Some(s) = stock_index(r) else {
+                return Err(JobError::Exceeded);
+            };
+            if cfg!(feature = "fault-ledger-no-drain")
+                || drained.is_some_and(|d| self.within(at, d))
+            {
+                return Err(JobError::Exceeded);
+            }
+            self.drain(hart, Scope::Subtree(at, Some(s)));
+            drained = Some(at);
+        }
+        self.touch(hart);
+        self.chain_credit_to(from.index(), Some(stop), k, n);
+        Ok(())
     }
 
     /// Give back `n` of `r` that a charge to `id` took, on `hart` (J2: once, by the caller's bookkeeping): into the hart's cell for the job when it

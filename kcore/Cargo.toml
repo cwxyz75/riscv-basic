@@ -246,6 +246,10 @@ fault-ledger-clear-unversioned = []
 # LGS1's re-review: a charge that read a limit before a lowering and adds past the new one after the lowering's clear, with no mark of its own (the
 # counter left above its limit unmarked, so a later credit is stocked); `ledger_concurrency` must fail with it under shuttle.
 fault-ledger-charge-no-remark = []
+# STR5's negative control (`ledger_model`'s `a_move_counts_no_shared_ancestor_twice...` and `ledger_concurrency`'s `a_move_against_a_charge`, loom and shuttle, must fail with it): a move of a
+# page charge that charges the receiver's whole chain and credits the sender's whole chain (`charge` then `credit`), so the shared ancestors are counted twice for a moment and a move
+# under a full parent is refused.
+fault-ledger-transfer-charges-all = []
 # LGS3's negative control: a NO_PROCESSES set that does not read the process count again after it (`JobHeads::sync_np`): a change of the count between
 # the set's read and its store of the head is lost; `no_processes_concurrency` (loom) must fail with it.
 fault-np-no-reread = []

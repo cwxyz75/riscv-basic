@@ -2757,3 +2757,266 @@ pub fn a_grant_ahead_of_many_pages_is_one_call_and_lets_writes_through() -> Outc
     }
     Ok(())
 }
+
+// ---- STR5: the writer pays. A writer is a child of crash role 87 in a job of its own: it `vmo_write`s one byte into the file it was handed, and answers the call's status.
+
+const WP_KEY: u64 = 0x55;
+
+/// Limits of a job with `pages` pages and no other limit (kernel bytes unlimited too: the payer's block is its kernel bytes).
+fn wp_job(parent: u64, pages: u64) -> Result<u64, Detail> {
+    job_kb(parent, u64::MAX, u64::MAX, pages, u64::MAX)
+}
+
+/// A job's usage of pages, once the dying VMOs' drains are done.
+fn wp_pages(j: u64) -> Result<u64, Detail> {
+    Ok(job_use(j, R::Pages)?.0)
+}
+
+/// Set a job's page limit, the rest of its limits open.
+fn wp_limit(j: u64, pages: u64) -> Outcome {
+    let mut l = OPEN_LIMITS;
+    l[2] = pages;
+    l[6] = u64::MAX;
+    ensure_eq!(
+        st(rt::sys::job_set_limits_with(j, &rt::sys::JobLimits::new(l))),
+        Some(S::Ok),
+        "set the page limit"
+    );
+    Ok(())
+}
+
+/// A file of one page charged to `server`, supplied (clean), with its pager: (pager, request channel, VMO).
+fn wp_file(server: u64) -> Result<(u64, u64, u64), Detail> {
+    let r = ok(sys::pager_create(), "pager_create")?;
+    let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+    let v = ok(
+        sys::pager_create_vmo_in(pager, WP_KEY, FP_PAGE, rt::abi::vmo_flags::FILE, server),
+        "pager_create_vmo in the server's job",
+    )?
+    .a1 as u64;
+    fp_supply(pager, v, 0, 0x22)?;
+    Ok((pager, ch, v))
+}
+
+/// A writer in job `j`, ready.
+fn wp_writer(j: u64) -> Result<(u64, u64), Detail> {
+    let (p, mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 87, j)?;
+    child_ready(p, mine)?;
+    Ok((p, mine))
+}
+
+/// The writer writes one byte into `v` (handing it the handle the first time): the status of its `vmo_write`.
+fn wp_write(mine: u64, v: Option<u64>) -> Result<i32, Detail> {
+    let dup = match v {
+        Some(v) => Some(ok(sys::handle_duplicate(v, Rights::SAME.0), "duplicate")?.a1 as u64),
+        None => None,
+    };
+    ensure_eq!(policy_child_send(mine, dup), 0, "ask the writer");
+    policy_child_answer(mine, "the writer's answer")
+}
+
+/// The server writes the page back: `pager_writeback_begin` and `pager_writeback_done` over the file's one page: (pages made clean, pages unpaid).
+fn wp_writeback(pager: u64, v: u64) -> Result<(u64, u64), Detail> {
+    ok(
+        sys::pager_writeback_begin(pager, v, 0, FP_PAGE),
+        "begin the writeback",
+    )?;
+    let r = ok(
+        sys::pager_writeback_done(pager, v, 0, FP_PAGE),
+        "end the writeback",
+    )?;
+    Ok((r.a1 as u64, r.a2 as u64))
+}
+
+fn wp_close(hs: &[u64]) {
+    for &h in hs {
+        sys::handle_close(h);
+    }
+}
+
+/// A job that writes into a clean page of a file pays for it, from the server's job (the page it dirtied is its own until it is written back): the writer's pages go up by one, the server's down by one.
+pub fn a_writer_pays_for_the_pages_it_dirties() -> Outcome {
+    let root = root_job()?;
+    let (server, writer) = (wp_job(root, 64)?, wp_job(root, 256)?);
+    let (pager, ch, v) = wp_file(server)?;
+    let (p, mine) = wp_writer(writer)?;
+    let (s0, w0) = (wp_pages(server)?, wp_pages(writer)?);
+    ensure_eq!(s0, 1, "the server's job holds the supplied page");
+    ensure_eq!(wp_write(mine, Some(v))?, 0, "the write");
+    ensure_eq!(
+        (wp_pages(server)?, wp_pages(writer)?),
+        (s0 - 1, w0 + 1),
+        "the page moved to the writer"
+    );
+    ensure_eq!(fp_dirty(pager, v, 1)?.2, vec![(0, FP_PAGE)], "and is dirty");
+    let _ = ch;
+    ok(sys::process_kill(p, 3), "end the writer")?;
+    wait_ended(p, 3000)?;
+    wp_close(&[p, mine, v, pager, ch, server, writer]);
+    Ok(())
+}
+
+/// The second writer of a page that is dirty already pays nothing, and the first still pays.
+pub fn a_second_writer_of_a_dirty_page_pays_nothing() -> Outcome {
+    let root = root_job()?;
+    let (server, w1, w2) = (wp_job(root, 64)?, wp_job(root, 256)?, wp_job(root, 256)?);
+    let (pager, ch, v) = wp_file(server)?;
+    let (p1, m1) = wp_writer(w1)?;
+    let (p2, m2) = wp_writer(w2)?;
+    let (a0, b0) = (wp_pages(w1)?, wp_pages(w2)?);
+    ensure_eq!(wp_write(m1, Some(v))?, 0, "the first writer");
+    ensure_eq!(wp_write(m2, Some(v))?, 0, "the second writer");
+    ensure_eq!(
+        (wp_pages(w1)?, wp_pages(w2)?, wp_pages(server)?),
+        (a0 + 1, b0, 0),
+        "the first dirtier pays, the second pays nothing"
+    );
+    for p in [p1, p2] {
+        ok(sys::process_kill(p, 3), "end a writer")?;
+        wait_ended(p, 3000)?;
+    }
+    wp_close(&[p1, m1, p2, m2, v, pager, ch, server, w1, w2]);
+    Ok(())
+}
+
+/// A page written back is clean and the server's job pays for it again: `pager_writeback_done` answers one clean and none unpaid, and the writer's usage is what it was.
+pub fn a_clean_page_is_the_servers_again() -> Outcome {
+    let root = root_job()?;
+    let (server, writer) = (wp_job(root, 64)?, wp_job(root, 256)?);
+    let (pager, ch, v) = wp_file(server)?;
+    let (p, mine) = wp_writer(writer)?;
+    let w0 = wp_pages(writer)?;
+    ensure_eq!(wp_write(mine, Some(v))?, 0, "the write");
+    ensure_eq!(wp_pages(writer)?, w0 + 1, "the writer pays");
+    ensure_eq!(wp_writeback(pager, v)?, (1, 0), "one clean, none unpaid");
+    ensure_eq!(
+        (wp_pages(server)?, wp_pages(writer)?),
+        (1, w0),
+        "the page is the server's again"
+    );
+    ok(sys::process_kill(p, 3), "end the writer")?;
+    wait_ended(p, 3000)?;
+    wp_close(&[p, mine, v, pager, ch, server, writer]);
+    Ok(())
+}
+
+/// A server with no room for the page at the writeback leaves it with its payer, clean, and counts it unpaid; the server drops it with `vmo_decommit` and the payer is credited.
+pub fn a_server_at_its_limit_leaves_clean_pages_with_their_payer_and_drops_them() -> Outcome {
+    let root = root_job()?;
+    let (server, writer) = (wp_job(root, 64)?, wp_job(root, 256)?);
+    let (pager, ch, v) = wp_file(server)?;
+    let (p, mine) = wp_writer(writer)?;
+    let w0 = wp_pages(writer)?;
+    ensure_eq!(wp_write(mine, Some(v))?, 0, "the write");
+    // (the server's job is at its limit: nothing more fits)
+    wp_limit(server, 0)?;
+    ensure_eq!(
+        wp_writeback(pager, v)?,
+        (1, 1),
+        "one made clean, one left with its payer"
+    );
+    ensure_eq!(
+        (wp_pages(server)?, wp_pages(writer)?),
+        (0, w0 + 1),
+        "the writer still pays"
+    );
+    ensure_eq!(fp_dirty(pager, v, 1)?.2.len(), 0, "the page is clean");
+    ok(
+        sys::vmo_decommit(v, 0, FP_PAGE),
+        "the server drops the clean page",
+    )?;
+    ensure_eq!(wp_pages(writer)?, w0, "the writer is credited by the drop");
+    ensure_eq!(wp_pages(server)?, 0, "and the server was never charged");
+    ok(sys::process_kill(p, 3), "end the writer")?;
+    wait_ended(p, 3000)?;
+    wp_close(&[p, mine, v, pager, ch, server, writer]);
+    Ok(())
+}
+
+/// A writer that is gone leaves its page charged to its job until the page is written back or dropped; the writeback credits it, and the job's usage is then none.
+pub fn a_dead_writers_pages_are_credited_when_they_are_written_back() -> Outcome {
+    let root = root_job()?;
+    let (server, writer) = (wp_job(root, 64)?, wp_job(root, 256)?);
+    let (pager, ch, v) = wp_file(server)?;
+    let (p, mine) = wp_writer(writer)?;
+    ensure_eq!(wp_write(mine, Some(v))?, 0, "the write");
+    ok(sys::process_kill(p, 3), "kill the writer")?;
+    wait_ended(p, 3000)?;
+    sys::handle_close(p);
+    sys::handle_close(mine);
+    job_settled(writer, R::Processes, 0)?;
+    ensure_eq!(
+        wp_pages(writer)?,
+        1,
+        "the dirty page outlives the writer's processes"
+    );
+    ensure_eq!(wp_writeback(pager, v)?, (1, 0), "written back, none unpaid");
+    ensure_eq!(wp_pages(writer)?, 0, "the dead writer's page is credited");
+    ensure_eq!(wp_pages(server)?, 1, "and the server's again");
+    wp_close(&[v, pager, ch, server, writer]);
+    Ok(())
+}
+
+/// An unpaid page (clean, still its first writer's) that a second job dirties leaves the first: the second pays for it.
+pub fn an_unpaid_page_dirtied_by_a_second_job_leaves_the_first() -> Outcome {
+    let root = root_job()?;
+    let (server, w1, w2) = (wp_job(root, 64)?, wp_job(root, 256)?, wp_job(root, 256)?);
+    let (pager, ch, v) = wp_file(server)?;
+    let (p1, m1) = wp_writer(w1)?;
+    let (p2, m2) = wp_writer(w2)?;
+    let (a0, b0) = (wp_pages(w1)?, wp_pages(w2)?);
+    ensure_eq!(wp_write(m1, Some(v))?, 0, "the first writer");
+    wp_limit(server, 0)?;
+    ensure_eq!(
+        wp_writeback(pager, v)?,
+        (1, 1),
+        "unpaid: the server has no room"
+    );
+    ensure_eq!(wp_pages(w1)?, a0 + 1, "the first writer still pays");
+    ensure_eq!(wp_write(m2, Some(v))?, 0, "the second writer");
+    ensure_eq!(
+        (wp_pages(w1)?, wp_pages(w2)?),
+        (a0, b0 + 1),
+        "the page left the first writer"
+    );
+    for p in [p1, p2] {
+        ok(sys::process_kill(p, 3), "end a writer")?;
+        wait_ended(p, 3000)?;
+    }
+    wp_close(&[p1, m1, p2, m2, v, pager, ch, server, w1, w2]);
+    Ok(())
+}
+
+/// A store through a mapping is paid for by the job of the process that stores: the file is the server job's, the storing thread is this process's. The fault makes no charge (`debug_stat` 265 stays where it
+/// was: moving a page between payers is no new charge) and the server's job pays one page less.
+pub fn a_store_through_a_mapping_is_paid_by_the_storing_job() -> Outcome {
+    let root = root_job()?;
+    let server = wp_job(root, 64)?;
+    let (pager, ch, v) = wp_file(server)?;
+    let at = ok(
+        sys::process_map_anywhere(me()?, v, 0, FP_PAGE, PF_R | PF_W),
+        "map the file",
+    )?
+    .a1 as u64;
+    ensure_eq!(wp_pages(server)?, 1, "the server holds the page");
+    // (read it first: the table is built, and the store is a fault on a mapped, clean page)
+    // SAFETY: the page was just mapped readable and nothing else uses it.
+    let _ = unsafe { core::ptr::read_volatile(at as *const u8) };
+    let before = sys::debug_stat(265);
+    TD_ADDR.store(at, Ordering::SeqCst);
+    TD_DONE.store(0, Ordering::SeqCst);
+    let t = new_thread(td_storer, 0)?;
+    wait_signal(t, sig::TERMINATED, 2000, "the store goes through")?;
+    sys::handle_close(t);
+    ensure_eq!(TD_DONE.load(Ordering::SeqCst), 1, "the store was made");
+    ensure_eq!(
+        sys::debug_stat(265),
+        before,
+        "a store's fault made no charge (OD224 (2))"
+    );
+    ensure_eq!(wp_pages(server)?, 0, "the page is the storing job's now");
+    ensure_eq!(fp_dirty(pager, v, 1)?.2, vec![(0, FP_PAGE)], "and is dirty");
+    ok(sys::process_unmap(me()?, at), "unmap")?;
+    wp_close(&[v, pager, ch, server]);
+    Ok(())
+}

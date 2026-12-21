@@ -1140,7 +1140,8 @@ pub mod signals {
     pub const RESUMED: u32 = 1 << 7;
     /// A job has no process left in it or in any job below it, and the teardown of every one that was there has credited what it was
     /// charged (level: falls when a process is created in the job or below it; T308, OD214). Signal bits are per object kind: this one is
-    /// a job's.
+    /// a job's. **It does not say that the job's page usage is gone** (STR5, OD394: the writer pays): the pages of a pager's file VMO that a process of the job
+    /// dirtied stay charged to the job until the server writes them back or drops them, and may outlive the job's processes.
     pub const NO_PROCESSES: u32 = 1 << 8;
     /// A memory-pressure object's level (T320, OD236 (4)): exactly one of the three is set, the level the machine's free memory is at. Signal bits are
     /// per object kind: these are a pressure object's.

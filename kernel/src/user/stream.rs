@@ -788,6 +788,8 @@ fn write_chunk(
     let mut at = FileAt::NEW;
     // (STR4: through a view of a trapped file each page the write dirties needs the server's grant; through the server's own object none does)
     at.set_view(st.view);
+    // (STR5: the writer pays for the pages of a pager's file it makes dirty or makes)
+    at.set_actor(job);
     chunk_rounds(st, job, (off, data, more), &mut at)
 }
 

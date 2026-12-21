@@ -2541,6 +2541,21 @@ impl Jobs {
         })
     }
 
+    /// [`charge`](Jobs::charge) of a resource that is not pages, **not counted** as a charge made in a fault (`charges_on`, OD224 (2)): the one kernel allocation a store's fault may make, the block of
+    /// payers a writer pays for (STR5), is charged by it. Nothing else may use it.
+    pub fn charge_unnoted(&self, id: JobId, r: Resource, n: u64) -> Result<(), JobError> {
+        debug_assert!(r != Resource::Pages && r != Resource::Threads);
+        self.on_hart(|h| self.0.ledger.charge(h, id, r, n))
+    }
+
+    /// Move `pages` pages charged to `from` onto `to` (STR5, OD394: the writer pays): `to` and the jobs above it up to, not including, the lowest job above both are charged, and
+    /// then `from`'s side is credited; the common ancestor, everything above it and the machine's commit are not touched, because the pages stay committed. All or nothing: `Exceeded`
+    /// (QUOTA) when a level below the common ancestor would pass its limit, and nothing changes. No lock. It is not a charge in the sense of a fault's (`charges_on`): the page was
+    /// charged already, and only its payer changes.
+    pub fn transfer(&self, from: JobId, to: JobId, pages: u64) -> Result<(), JobError> {
+        self.on_hart(|h| self.0.ledger.transfer(h, from, to, Resource::Pages, pages))
+    }
+
     /// Charge `frames` frames of kernel memory a job holds (its threads' kernel stacks, its processes' page tables: OD152) to `id`: their bytes
     /// (`FRAME_BYTES` each) as `KernelBytes` to the job and every ancestor, and the frames to the machine's commit (`kernel_frames`), all or
     /// nothing (J1). `Exceeded` (QUOTA) when a job would pass its kernel-bytes limit, `NoCommit` (NO_MEMORY) when the machine would pass its commit

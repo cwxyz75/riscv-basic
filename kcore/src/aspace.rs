@@ -21,7 +21,9 @@ use crate::Mm;
 use falloc::Reserved;
 
 mod file;
+mod payer;
 pub use file::{FileAt, FileRec, Hold, Put};
+pub use payer::REPAY_PAGES;
 
 /// Pages in a large page (a level-1 leaf of Sv39) and the block of a LARGE VMO (T318, KERNEL-V1-SPEC 4.3 as amended 2026-12-01).
 pub const BLOCK_PAGES: u64 = 512;
@@ -778,6 +780,8 @@ pub struct PlanAt {
     pages: alloc::vec::Vec<Planned>,
     /// The write goes through a view (STR4): it may dirty a page of a VMO made with `TRAP_DIRTY` only if the page is dirty already or granted (checked in the section that applies it).
     trap: bool,
+    /// The job whose write this is, as an index plus one (0: none, STR5): it pays for the pages of a pager's VMO that the write makes dirty or makes, and nobody does when there is none.
+    actor: u32,
 }
 
 impl PlanAt {
@@ -787,6 +791,7 @@ impl PlanAt {
         shape: 0,
         pages: alloc::vec::Vec::new(),
         trap: false,
+        actor: 0,
     };
 
     /// A plan done in one hold with its apply: the callers that cannot end their section (the host tests' and the kernel's own).
@@ -796,7 +801,18 @@ impl PlanAt {
             shape: 0,
             pages: alloc::vec::Vec::new(),
             trap: false,
+            actor: 0,
         }
+    }
+
+    /// The write is made by a process of `job` (STR5): it pays for the pages of a pager's VMO that it dirties or makes (the first writer of a page pays, a second pays nothing).
+    pub fn set_actor(&mut self, job: JobId) {
+        self.actor = job.index().saturating_add(1);
+    }
+
+    /// The job that makes the write, if the caller said (`set_actor`).
+    fn actor(&self) -> Option<JobId> {
+        self.actor.checked_sub(1).map(JobId::from_index)
     }
 
     /// The write goes through a view of the VMO (STR4): a page of a VMO made with `TRAP_DIRTY` must be granted for it to go dirty. A write through the server's own object is not trapped.
@@ -1174,6 +1190,9 @@ struct Holder {
     range: bool,
     /// The range call is the kernel's reclaim of clean pages (STR4): the grants of the pages it takes stay (the server's promise is about the page, not its frame).
     reclaim: bool,
+    /// Pages a step of the range call took out of a pager's VMO whose charge was a writer's (STR5): they were credited to that writer as they went (`Vmo::unpay`), and the step's
+    /// credit to the VMO's own job is that many fewer (`credit_tracked`). At most `RANGE_STEP` a step; 0 between steps.
+    elsewhere: u8,
 }
 
 impl Holder {
@@ -1184,6 +1203,7 @@ impl Holder {
         walk: 0,
         range: false,
         reclaim: false,
+        elsewhere: 0,
     };
 
     /// Is something holding the VMO off (a call that would race it waits)?
@@ -1502,7 +1522,10 @@ impl Vmo {
     fn credit_tracked(&mut self, jobs: &mut dyn JobsAt, gave: u64) {
         let gave = gave.min(self.charge);
         self.charge = self.charge.saturating_sub(gave);
-        jobs.ledger().credit(self.job, Resource::Pages, gave);
+        // (STR5: the pages of a pager's VMO that a writer paid for were credited to the writer as they went; the charge counts them all, the VMO's own job gets back the rest)
+        let elsewhere = u64::from(core::mem::take(&mut self.holder.elsewhere)).min(gave);
+        jobs.ledger()
+            .credit(self.job, Resource::Pages, gave.saturating_sub(elsewhere));
     }
 
     /// Record `raw` (a frame, or `None` for a hole) at `page`. A new leaf is charged to the VMO's job first unless the floor already paid for it
@@ -1722,6 +1745,8 @@ impl Vmo {
                 at = pg.saturating_add(1);
                 continue;
             }
+            // (STR5: a page a writer pays for is credited to the writer as it goes, before the leaf that holds the payer can be freed)
+            self.unpay(jobs, pg);
             match self.clear_page(jobs, pg) {
                 Entry::Frame(pfn) => {
                     if let Some(slot) = out.get_mut(n) {
@@ -2252,6 +2277,9 @@ impl core::ops::IndexMut<usize> for SlotTable {
 /// Set when a VMO is dying (`Vmos::drain_dying` has work): the drain's queue hint (OMM4: a call refused for room looks here before it helps the drain).
 pub static DRAIN_PENDING: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+
+/// What a write's apply fills: the frames it made (page, whether it was a hole) and the pages it took over.
+type Rooms = (alloc::vec::Vec<(u64, bool)>, alloc::vec::Vec<u64>);
 
 /// Dying VMOs ever made (`stash_dying`) and dying VMOs whose last page went back (`drain_dying`): counts that only grow (OMM4). A call refused for room while a
 /// drain is pending reads the first as its goal and helps the drain until the second reaches it (ranges that die after its refusal are not its to wait for).
@@ -3375,7 +3403,20 @@ impl Vmos {
         (charge, floor): (u64, u64),
     ) {
         let mut committed = self.take_index(slot_i);
-        jobs.ledger().credit(job, Resource::Pages, charge);
+        // (STR5: the pages a writer paid for go back to the writer, and the blocks that recorded them with their bytes; the VMO's own job gets back the rest)
+        let mut elsewhere = 0u64;
+        {
+            let l = jobs.ledger();
+            committed.drain_payers(
+                |who| {
+                    payer::give_up(l, who, 1);
+                    elsewhere = elsewhere.saturating_add(1);
+                },
+                |owner| payer::give_up_block(l, owner),
+            );
+        }
+        jobs.ledger()
+            .credit(job, Resource::Pages, charge.saturating_sub(elsewhere));
         // (the index: one charge per leaf it still holds, holes included, and never fewer than the floor)
         jobs.ledger().credit(
             job,
@@ -8643,34 +8684,13 @@ impl Vmos {
         // (the ledger first, T311: the frames go back while it is held, so the audit, which takes it, does not see them gone from the leaf while
         // the family still counts them; a DMA VMO's are counted as DMA, not as the family's published frames, until the section's end)
         let _ = jobs.ledger();
-        let (mut n, mut freed) = (0usize, 0u64);
-        while n < budget {
-            let Some((pg, _)) = d.committed.next_entry_at_or_after(0) else {
-                break;
-            };
-            match d.committed.clear(pg) {
-                Entry::Frame(pfn) => {
-                    let dropped = mm.db.dec(pfn);
-                    debug_assert!(
-                        dropped.is_ok(),
-                        "a committed page holds the VMO's reference"
-                    );
-                    freed += 1;
-                }
-                // (T324: the slot goes back to its area)
-                Entry::Swap(slot) => {
-                    jobs.machine().swap().free(slot);
-                }
-                _ => {}
-            }
-            n += 1;
-        }
+        let (freed, elsewhere) = Self::drain_pages(&mut d.committed, (mm, jobs), budget);
         // (the charge goes back as the frames do, so that the machine cannot commit what is still held; a hidden node, which holds the source's frames
         // and is charged nothing, credits none; whatever of the charge no frame was held for goes with the last)
         let now = freed.min(d.charge);
         d.charge -= now;
         let ledger = jobs.ledger();
-        ledger.credit(d.job, Resource::Pages, now);
+        ledger.credit(d.job, Resource::Pages, now.saturating_sub(elsewhere));
         if d.dma {
             // (its frames leave the DMA backstop as they go back: D4)
             self.dma.give_back(freed);
@@ -8704,6 +8724,41 @@ impl Vmos {
             self.flag(&DRAIN_PENDING, false);
         }
         more
+    }
+
+    /// Take up to `budget` pages out of a dying VMO's index: the frames' references go (and the swap slots), a page a writer pays for is credited to the writer first (STR5, `payer::drain_unpay`).
+    /// Returns the frames freed and the pages a writer paid for. A frame of its own (KT13).
+    #[inline(never)]
+    fn drain_pages<M: PhysMem>(
+        committed: &mut crate::pagemap::PageMap,
+        (mm, jobs): (&mut Mm<M>, &mut dyn JobsAt),
+        budget: usize,
+    ) -> (u64, u64) {
+        let (mut n, mut freed, mut elsewhere) = (0usize, 0u64, 0u64);
+        while n < budget {
+            let Some((pg, _)) = committed.next_entry_at_or_after(0) else {
+                break;
+            };
+            // (STR5: a page a writer pays for is credited to the writer first)
+            elsewhere = elsewhere.saturating_add(payer::drain_unpay(committed, jobs, pg));
+            match committed.clear(pg) {
+                Entry::Frame(pfn) => {
+                    let dropped = mm.db.dec(pfn);
+                    debug_assert!(
+                        dropped.is_ok(),
+                        "a committed page holds the VMO's reference"
+                    );
+                    freed = freed.saturating_add(1);
+                }
+                // (T324: the slot goes back to its area)
+                Entry::Swap(slot) => {
+                    jobs.machine().swap().free(slot);
+                }
+                _ => {}
+            }
+            n = n.saturating_add(1);
+        }
+        (freed, elsewhere)
     }
 
     /// Drain every dying VMO (the host tests, which have no switch points to run it between).
@@ -8866,7 +8921,7 @@ impl Vmos {
     ) -> Result<(), VmoError> {
         self.plan_recheck(id, first, PlanFor::Write, at);
         self.write_held_off(id, first, &at.pages)?;
-        self.write_make(mm, jobs, id, first, &at.pages)?;
+        self.write_make(mm, jobs, id, first, (&at.pages, at.actor()))?;
         // (4) the takeovers: the leaf is there, so the index needs no memory and no charge, and nothing touched the node or its other children since the plan
         for (page, p) in (first..).zip(at.pages.iter()) {
             let Planned::Take {
@@ -8912,8 +8967,56 @@ impl Vmos {
         jobs: &mut dyn JobsAt,
         id: u64,
         first: u64,
-        pages: &[Planned],
+        (pages, actor): (&[Planned], Option<JobId>),
     ) -> Result<(), VmoError> {
+        let (mut done, mut holes) = Self::write_rooms(pages)?;
+        // (STR3: a file VMO a pager made was charged nothing for its size, and a page the pager supplies is charged as it comes: the page a write makes is charged now, and given
+        // back by the undo as it goes with the VMO's other frames)
+        let paid = self.file_pages_charge(jobs, id, pages, actor)?;
+        let made = self.write_made(
+            mm,
+            jobs,
+            (id, first),
+            (pages, actor),
+            (&mut done, &mut holes),
+        );
+        if made.is_err() {
+            self.file_pages_credit(jobs, id, paid);
+        }
+        made
+    }
+
+    /// The frames and leaves of a write's apply and the writer's payment, all undone on a refusal (`write_undo`; the charge of the pages a file made is given back by the caller). A frame of its own (KT13).
+    #[inline(never)]
+    fn write_made<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        (id, first): (u64, u64),
+        (pages, actor): (&[Planned], Option<JobId>),
+        (done, holes): (&mut alloc::vec::Vec<(u64, bool)>, &mut alloc::vec::Vec<u64>),
+    ) -> Result<(), VmoError> {
+        // (2) the new frames, (3) a leaf for every takeover; the copy log as it was, for the undo
+        let log = self.log_mark();
+        let made = match self.write_fresh(mm, jobs, (id, first), pages, done) {
+            Ok(()) => self.write_leaves(jobs, (id, first), pages, holes),
+            Err(e) => Err(e),
+        };
+        // (STR5: the writer pays for the pages it dirties: the last step that can be refused, so that a refusal is undone with the frames this call made and the charge it took)
+        let made = if made.is_ok() {
+            self.write_pay(jobs, id, first, (pages, actor))
+        } else {
+            made
+        };
+        if made.is_err() {
+            self.write_undo(mm, jobs, id, (done, holes), log);
+        }
+        made
+    }
+
+    /// The two vectors a write's apply fills (the frames it makes, the leaves it takes over), with their room reserved: `NoMemory` and nothing taken otherwise. A frame of its own (KT13).
+    #[inline(never)]
+    fn write_rooms(pages: &[Planned]) -> Result<Rooms, VmoError> {
         let fresh = pages
             .iter()
             .filter(|p| matches!(p, Planned::Make(_)))
@@ -8929,21 +9032,19 @@ impl Vmos {
         holes
             .try_reserve_exact(takes)
             .map_err(|_| VmoError::NoMemory)?;
-        // (STR3: a file VMO a pager made was charged nothing for its size, and a page the pager supplies is charged as it comes: the page a write makes is charged now, and given
-        // back by the undo as it goes with the VMO's other frames)
-        let paid = self.file_pages_charge(jobs, id, pages)?;
-        // (2) the new frames, (3) a leaf for every takeover; the copy log as it was, for the undo
-        let log = self.log_mark();
-        let made = match self.write_fresh(mm, jobs, (id, first), pages, &mut done) {
-            Ok(()) => self.write_leaves(jobs, (id, first), pages, &mut holes),
-            Err(e) => Err(e),
-        };
-        if let Err(e) = made {
-            self.write_undo(mm, jobs, id, (&done, &holes), log);
-            self.file_pages_credit(jobs, id, paid);
-            return Err(e);
-        }
-        Ok(())
+        Ok((done, holes))
+    }
+
+    /// The writer's payment for the pages of a write (`pay_core`). A frame of its own (KT13).
+    #[inline(never)]
+    fn write_pay(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        first: u64,
+        (pages, actor): (&[Planned], Option<JobId>),
+    ) -> Result<(), VmoError> {
+        self.pay_core(jobs, id, first, (Some(pages), pages.len(), actor))
     }
 
     /// STR3: the pages a write makes in a file VMO a pager made are charged to its job before they are made (`Quota` or `NoMemory`, nothing changed), and counted in the VMO's
@@ -8954,20 +9055,22 @@ impl Vmos {
         jobs: &mut dyn JobsAt,
         id: u64,
         pages: &[Planned],
-    ) -> Result<u64, VmoError> {
+        actor: Option<JobId>,
+    ) -> Result<(u64, JobId), VmoError> {
         let Some(v) = self.vmo(id) else {
             return Err(VmoError::Gone);
         };
         if !v.is_file_pager() {
-            return Ok(0);
+            return Ok((0, v.job));
         }
-        let job = v.job;
+        // (STR5: the pages a write grows are the writer's to pay for, `charge(writer, 1)` for each: the server's job is not asked for what a client wrote)
+        let job = actor.unwrap_or(v.job);
         let fresh = pages
             .iter()
             .filter(|p| matches!(p, Planned::Make(hit) if !matches!(hit, Some(Hit::Frame(..) | Hit::Swapped))))
             .count() as u64;
         if fresh == 0 {
-            return Ok(0);
+            return Ok((0, job));
         }
         jobs.ledger()
             .charge(job, Resource::Pages, fresh)
@@ -8975,18 +9078,18 @@ impl Vmos {
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
             v.charge = v.charge.saturating_add(fresh);
         }
-        Ok(fresh)
+        Ok((fresh, job))
     }
 
     /// Give back what `file_pages_charge` charged, for a write that was undone.
     #[inline(never)]
-    fn file_pages_credit(&mut self, jobs: &mut dyn JobsAt, id: u64, paid: u64) {
+    fn file_pages_credit(&mut self, jobs: &mut dyn JobsAt, id: u64, (paid, job): (u64, JobId)) {
         if paid == 0 {
             return;
         }
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
             v.charge = v.charge.saturating_sub(paid);
-            jobs.ledger().credit(v.job, Resource::Pages, paid);
+            jobs.ledger().credit(job, Resource::Pages, paid);
         }
     }
 
@@ -9039,6 +9142,14 @@ impl Vmos {
         }
         v.put(jobs, page, None).map_err(VmoError::from_status)?;
         Ok(true)
+    }
+
+    /// The fault a refusal of the writer's payment ends in (`pay_core`): the job's limit, or no memory for the record.
+    fn fault_error_of(e: VmoError) -> FaultError {
+        match e {
+            VmoError::Quota => FaultError::Quota,
+            _ => FaultError::NoMemory,
+        }
     }
 
     /// The status of a fault the apply of a plan met: what a write or commit answers (`Fenced` is `Busy`, the SNAPSHOT or supply fence: the caller waits and calls again).
@@ -9948,6 +10059,23 @@ impl Vmos {
     /// The `KernelBytes` the indexes of all live VMOs of `job` hold (hidden nodes included): what the job's usage must contain for them (tests
     /// and audits).
     pub fn index_bytes_of_job(&self, job: JobId) -> u64 {
+        // (STR5: the blocks of payers that were charged to `job`, in whichever VMO their leaves are)
+        let owner = job.index().saturating_add(1);
+        let blocks: u64 = self
+            .slots
+            .iter()
+            .map(|s| {
+                s.vmo
+                    .as_ref()
+                    .map_or(0, |v| v.committed.payer_blocks_of(owner))
+                    .saturating_add(
+                        s.dying
+                            .as_ref()
+                            .map_or(0, |d| d.committed.payer_blocks_of(owner)),
+                    )
+            })
+            .sum();
+        let blocks = blocks.saturating_mul(crate::pagemap::PAYER_BYTES);
         self.slots
             .iter()
             .filter_map(|s| s.vmo.as_ref())
@@ -9970,6 +10098,7 @@ impl Vmos {
                     })
                     .sum::<u64>(),
             )
+            .saturating_add(blocks)
     }
 
     /// Pages of VMO `id` that have a frame now (committed by a fault, a write or `commit`).
@@ -10716,9 +10845,10 @@ impl Vmos {
         id: u64,
         page: u64,
         (write, may_take, commit): (bool, bool, bool),
+        actor: Option<JobId>,
         rs: &mut Resume,
     ) -> Result<Pg, FaultError> {
-        if let Some(r) = self.page_early(mm, id, page, write, rs) {
+        if let Some(r) = self.page_early(mm, jobs, (id, page), (write, actor), rs) {
             return r;
         }
         let found = self.page_found(mm, jobs, (id, page), (write, may_take, commit), rs)?;
@@ -10754,9 +10884,9 @@ impl Vmos {
     fn page_early<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
-        id: u64,
-        page: u64,
-        write: bool,
+        jobs: &mut dyn JobsAt,
+        (id, page): (u64, u64),
+        (write, actor): (bool, Option<JobId>),
         rs: &mut Resume,
     ) -> Option<Result<Pg, FaultError>> {
         if self.fenced(id, page, write) {
@@ -10766,7 +10896,7 @@ impl Vmos {
         if let Some(r) = self.read_only_page(mm, id, page, write, rs) {
             return Some(r);
         }
-        let r = self.pager_page(id, page, write)?;
+        let r = self.pager_page(jobs, id, page, (write, actor))?;
         Some(r.map(|(pfn, own)| Pg::Got {
             pfn,
             own,
@@ -11055,9 +11185,10 @@ impl Vmos {
     #[inline(never)]
     fn pager_page(
         &mut self,
+        jobs: &mut dyn JobsAt,
         id: u64,
         page: u64,
-        write: bool,
+        (write, actor): (bool, Option<JobId>),
     ) -> Option<Result<(Pfn, bool), FaultError>> {
         let v = self.vmo(id).filter(|v| v.pager.is_some() && !v.read_only)?;
         if page >= v.pages {
@@ -11072,6 +11203,10 @@ impl Vmos {
             // (STR4: a store, through a mapping or a kernel copy, to a page of a trapped VMO that is neither dirty nor granted waits for the server's grant; the server's own mapping is no exception)
             if v.trapped() && !v.committed.admits_dirty(page) {
                 return Some(Err(self.grant_fault(id, page)));
+            }
+            // (STR5: the job whose store this is pays for the page it makes dirty, before it is dirty: a job with no room for it takes the refusal, QUOTA, and the page stays clean)
+            if let Err(e) = self.pay_core(jobs, id, page, (None, 1, actor)) {
+                return Some(Err(Self::fault_error_of(e)));
             }
             self.mark_dirty(id, page);
             return Some(Ok((pfn, true)));
@@ -11178,6 +11313,7 @@ impl Vmos {
     }
 
     /// What the logger's run holds now, for `log_unwind`.
+    #[inline(never)]
     fn log_mark(&self) -> LogMark {
         match self.copy_log.run(self.logger) {
             Some(run) => LogMark {
@@ -14651,8 +14787,15 @@ impl<F: PageTableFormat> AddressSpace<F> {
         rs: &mut Resume,
     ) -> Result<Option<(Pfn, bool, u64)>, FaultError> {
         let (_, fetch_page) = plan.vmo_page();
-        let Pg::Got { pfn, own, holder } =
-            Self::fetch_or_grow(mm, vmos, jobs, plan, fetch_page, rs, &mut self.grow_plan)?
+        let Pg::Got { pfn, own, holder } = Self::fetch_or_grow(
+            mm,
+            vmos,
+            jobs,
+            plan,
+            (fetch_page, self.meter),
+            rs,
+            &mut self.grow_plan,
+        )?
         else {
             return Ok(None);
         };
@@ -14672,7 +14815,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         vmos: &mut Vmos,
         jobs: &mut dyn JobsAt,
         plan: &FaultPlan,
-        fetch_page: u64,
+        (fetch_page, actor): (u64, Option<JobId>),
         rs: &mut Resume,
         grow: &mut alloc::vec::Vec<(GrowKey, PlanAt)>,
     ) -> Result<Pg, FaultError> {
@@ -14682,7 +14825,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         if !grow.is_empty() && plan.grows {
             return Self::grow_slice(mm, vmos, jobs, plan, fetch_page, rs, grow);
         }
-        match vmos.page_for(mm, jobs, fetch_vmo, fetch_page, flags, rs) {
+        match vmos.page_for(mm, jobs, fetch_vmo, fetch_page, flags, actor, rs) {
             // (KLIM4, OD407 (4)) a page of a grow-down mapping that was never committed: the batch that holds it is committed here, in this section (the family's
             // lock, the ledger and the frames, as `vmo_commit` takes them), and the page found again; a refusal is final
             // (the climb that found the page uncommitted was this section's budget: the plan of the batch begins in the next)
@@ -14818,6 +14961,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             plan.vmo.id,
             fetch_page,
             (plan.write, true, false),
+            None,
             rs,
         )
     }

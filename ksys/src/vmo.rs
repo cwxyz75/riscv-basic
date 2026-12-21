@@ -794,7 +794,7 @@ fn vmo_rw_in<M: PhysMem>(
     if writing {
         let data = copy_from_user_in(aspace, mem, buf, len)?;
         write_claim(mem, id, job)?;
-        vmo_write_bytes(mem, id, offset, &data, view)
+        vmo_write_bytes(mem, id, offset, &data, (view, job))
     } else {
         vmo_read_out((aspace, mem), id, (offset, buf, len))
     }
@@ -827,13 +827,15 @@ fn vmo_write_bytes<M: PhysMem>(
     id: VmoRef,
     offset: u64,
     data: &[u8],
-    view: bool,
+    (view, job): (bool, JobId),
 ) -> Result<(), Status> {
     // (the plan of the write is sliced, VID4: a slice that spends its budget ends the section, and the next opens by the VmoRef; the apply is one section, and its effect is
     // what an unsliced write at that moment would have done)
     let mut at = kcore::aspace::PlanAt::NEW;
     // (STR4: through a view of a trapped VMO the apply finds each page dirty or granted, or refuses with the need of the grant)
     at.set_trap(view);
+    // (STR5: the caller's job pays for the pages of a pager's VMO the write makes dirty)
+    at.set_actor(job);
     loop {
         let f = mem.fam(id);
         if f.vmos

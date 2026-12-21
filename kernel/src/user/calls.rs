@@ -2117,10 +2117,10 @@ pub(super) fn vmo_seal_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply 
     }
 }
 
-/// `pager_writeback_done(pager, vmo, offset, length) -> pages` (T317), with no `OBJ0` (OMM3).
+/// `pager_writeback_done(pager, vmo, offset, length) -> pages, unpaid` (T317, STR5), with no `OBJ0` (OMM3).
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 pub(super) fn pager_writeback_done_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
-    let n = call_section(cx, (false, Sp::None), |c| {
+    let (n, unpaid) = call_section(cx, (false, Sp::None), |c| {
         let ksys::CallCtx {
             objs, handles, mem, ..
         } = c;
@@ -2128,7 +2128,7 @@ pub(super) fn pager_writeback_done_call(cx: &mut super::call::CallCx, a: [u64; 6
         ksys::pager::pager_writeback_done_in(caller, &mut **mem, a)
     })
     .map_err(|e| (e, None, None))?;
-    Ok((Some(n), None))
+    Ok((Some(n), Some(unpaid)))
 }
 
 /// `pager_fail(pager, vmo, offset, length, status)` (MM9), with no `OBJ0` (OMM3).

@@ -143,6 +143,8 @@ pub struct FileAt {
     more: u64,
     /// The write goes through a **view** (STR4): a file VMO made with `TRAP_DIRTY` needs a grant for each page it makes dirty. A write through the server's own object needs none.
     view: bool,
+    /// The job that makes the write (STR5), as an index plus one, 0 for none: it pays for the pages of a pager's file the write makes dirty or makes.
+    actor: u32,
 }
 
 impl core::fmt::Debug for FileAt {
@@ -172,6 +174,7 @@ impl FileAt {
         need: (0, 0),
         more: 0,
         view: false,
+        actor: 0,
     };
 
     /// The range of bytes the section that answered `NeedGrant` asks the pager to allow: from the limit it found to the end of the whole write, rounded up to a page.
@@ -186,6 +189,11 @@ impl FileAt {
     /// (`Holder::range`, which the step took) and ends it with `Vmos::range_end`. Kept in the word a refused grant uses, which a call that cuts never reads.
     pub fn cut_range(&self) -> Option<(u64, u64)> {
         (self.need.0 < self.need.1).then_some((u64::from(self.need.0), u64::from(self.need.1)))
+    }
+
+    /// The write is made by a process of `job` (STR5): the writer of a page pays for it (`Vmos::pay_core`). Set by the caller before the first section.
+    pub fn set_actor(&mut self, job: JobId) {
+        self.actor = job.index().saturating_add(1);
     }
 
     /// The call goes through a view (STR4): its writes to a file VMO made with `TRAP_DIRTY` wait for the server's grant of each page they dirty. Set by the caller before the first section.
@@ -440,6 +448,7 @@ impl Vmos {
         if from % PAGE_SIZE != 0 && self.shows_parent_at(id, tail_page) {
             let n = ((PAGE_SIZE - from % PAGE_SIZE).min(to - from)) as usize;
             let zeros = ZEROS.get(..n).unwrap_or(&[]);
+            at.tail.actor = at.actor;
             if !self.write_step_any(mm, jobs, id, from, zeros, &mut at.tail)? {
                 return Ok(false);
             }
@@ -693,6 +702,7 @@ impl Vmos {
         }
         // (STR4: the pages a write through a view dirties are the server's to have granted: `write_prepare` found them so in this section, and the apply looks again)
         at.plan.set_trap(at.view);
+        at.plan.actor = at.actor;
         if !self.write_step_any(mm, jobs, id, off, data, &mut at.plan)? {
             return Ok(None);
         }
@@ -780,6 +790,7 @@ impl Vmos {
         if self.shows_parent_at(id, page) {
             let n = ((PAGE_SIZE - content % PAGE_SIZE).min(off - content)) as usize;
             let zeros = ZEROS.get(..n).unwrap_or(&[]);
+            at.tail.actor = at.actor;
             if !self.write_step_any(mm, jobs, id, content, zeros, &mut at.tail)? {
                 return Ok(false);
             }
