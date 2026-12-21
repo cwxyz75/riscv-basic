@@ -7,8 +7,8 @@ horizon: long
 complexity: H
 change_risk: H
 epic: streams
-blocked_by: [STR4, STR5, STR6, STR7, STR9, STR15, STR16, STR17, STR18, STR20, T389]
-refs: [STR0, STR17, OD394, OD395, OD396, FI1, FA7, FS-SPEC, CONCURRENCY]
+blocked_by: [STR4, STR5, STR6, STR7, STR9, STR15, STR16, STR17, STR18, STR20, STR25, STR26, T389]
+refs: [STR0, STR17, OD394, OD395, OD396, FI1, FA7, OD451, FS-SPEC, S4-SPEC, CONCURRENCY]
 ---
 
 ## Today
@@ -31,10 +31,12 @@ while a connection needs it (STR17 item 1), and the client makes its stream. fsd
 2. **Granting** on a GRANT request: reserve `max(asked, 64 pages)` when the pool has room, and more on sequential growth. Short of room: commit once, since
    that returns retired blocks, then grant what fits, or `pager_fail` with NO_SPACE.
 3. **Writeback in runs.** One transaction per run of adjacent pages, at most 64. Yield to waiting requests between runs: a grant wanted by a writer is served before the next run.
-4. **Failures** use `pager_writeback_fail` (STR4). Delete `keep_dirty` and the write into fsd's own VMO. A permanent disk error ends payers' waits (STR6).
-   - **Spare grants come back first.** Keep a list of files with granted and unused pages. Before refusing a grant for space, or holding one for the budget, `pager_revoke` from its head until the request fits. Otherwise 1,000 files of one byte each, with 64 pages granted apiece, make an empty disk answer ENOSPC.
+4. **Failures** use `pager_writeback_fail` (STR4). Delete `keep_dirty` and the write into fsd's own VMO. No writer waits in the kernel for a write-back (STR25), so a dead disk needs no call to end such waits: `MakeRoom` answers with the disk's error.
+   - **Spare grants come back first.** Keep a list of files with granted and unused pages. Before refusing a grant for space or for the budget, `pager_revoke` from its head until the request fits. Otherwise 1,000 files of one byte each, with 64 pages granted apiece, make an empty disk answer ENOSPC.
 5. **The dirty budget** counts granted pages, since fsd hears of a dirty one only from a query. At most a tenth of RAM dirty per volume (Linux's `dirty_background_ratio`). At that figure fsd **starts writeback at once**, not at the
-   2 s interval. At twice that, after taking spare grants back, it holds further grants in a queue and serves them, oldest first, as runs complete. **It holds a grant only while a writeback is in flight**; with none to start (nothing is dirty), it grants. Writers then wait on disk progress, an event.
+   2 s interval. At twice that, after taking spare grants back:
+   - **a stream write's request is refused at once** (OD451), with a status of its own (`pager_fail_grant`): the write ends short or with that status, and the library asks for room (item 11);
+   - **a fault's request** (STR26's word in the request) is held in a queue and served, oldest first, as runs complete, since a fault has nobody to answer. **It is held only while a writeback is in flight**; with none to start (nothing is dirty), fsd grants.
 6. **`unpaid` pages** from `writeback_done` are decommitted at once (STR5).
 7. **Sizes.** SETSIZE stays a request: flush the cut tail, update the inode, then `vmo_set_content_size`. Growth's size comes back from
    `pager_query_dirty`; the inode takes it, and `modified_ns` as mtime, in the run's transaction. STAT and FSTAT answer the kernel's content size and time for a file that is open, and flush nothing (they flush the file today). A QUERY or MAKE_INDEX on size or mtime first takes the figures of the files on the dirty list into their inodes: these exist in fsd only.
@@ -42,8 +44,18 @@ while a connection needs it (STR17 item 1), and the client makes its stream. fsd
 9. **`sync`** on one file flushes that file and commits. Keep a list of files with dirty pages for a whole-volume sync.
 10. **Priority ceiling (OD395).** First thing in `main`, fsd and blkd call `thread_set_sched(0, 21, 0)` and stop with a named line if it is refused. Narrow CONCURRENCY rule 3 for pager waits. The
     session's job allows 31 (`init/src/session.rs:263`); launched programs stop at 20. Check the result of the session's `job_set_sched`, ignored today.
+11. **`MakeRoom`** (OD451; the S4-SPEC text is a draft in `docs/records/spec-drafts-2026-12-21-waits.md`: wait for the owner's approval).
+    - *fsd:* the reply is parked as a slow read's is. fsd writes back, in runs, what was dirty when the request arrived, until the range fits the budget or nothing of that is left. **It grants the range before it answers**, and takes such requests in the order they came,
+      so a heavy writer elsewhere cannot take the room first. That is where the queue STR6 kept in the kernel belongs. Other requests are served between runs.
+    - *`rt`'s file library*, which libc uses too, after a write that moved nothing:
+      - refused by **fsd's budget**: `MakeRoom`, then the write again. It asks again as long as fsd answers that the range was allowed (another writer of the same file may have used it);
+      - **QUOTA with `a2` 1** (STR25): `MakeRoom` **once**, then the write again. A second QUOTA is the program's. More rounds would only write back other programs' pages;
+      - QUOTA with `a2` 0, or a stream with no connection to ask on: the status goes to the program.
+      The wait is a `channel_call`: it lends priority, and a signal or the server's death ends it.
+    - *memfsd* answers at once that nothing was waiting.
+    - **What is accepted:** pages held by another file server are not written back for this one, and at a job's own limit a sibling can take the room first. Both are QUOTA, plainly.
 
-**Why this cannot deadlock** (write it in the code): fsd waits only for blkd; it never touches its own clean or absent pages; a held grant is released by
+**Why this cannot deadlock** (write it in the code): fsd waits only for blkd; it never touches its own clean or absent pages; a held grant (a fault's) and a parked `MakeRoom` are released by
 a writeback fsd has already started; no pager call takes the append hold; fsd and blkd run from the boot image, not from a disk they serve.
 
 ## Acceptance
@@ -54,7 +66,9 @@ a writeback fsd has already started; no pager call takes the append hold; fsd an
 - **Suite:** `a_full_disk_is_enospc_at_the_write_never_after_it`, `a_mapped_store_on_a_full_disk_is_sigbus` (SIGBUS needs SGN3, in the
   signals epic and not done: until it lands, the test checks the exit a PAGER exception gives the process, as STR24's C test does, and SGN3
   turns it into SIGBUS),
-  `a_fast_writer_waits_for_the_disk_and_finishes`, `fsd_lets_go_of_a_file_when_its_last_mapping_goes`,
+  `a_fast_writer_waits_for_the_disk_and_finishes` (in `MakeRoom`, never in the write: a count of the time spent in `stream_writev` says so),
+  `a_writer_at_its_jobs_limit_copies_a_file_larger_than_the_limit`, `a_steady_writer_does_not_starve_another_of_room`, `a_job_full_of_its_own_memory_asks_for_no_write_back`,
+  `a_dead_disk_ends_make_room_with_its_error`, `fsd_lets_go_of_a_file_when_its_last_mapping_goes`,
   `a_busy_program_at_20_does_not_hold_up_a_page_in`, `a_cut_file_never_shows_old_blocks`.
 - **Two measurements, in the PR** (OD445; findings F5 and F6 of `docs/records/ipc-vmo-review-2026-12-21.md`). They set no bar, and nothing changes for them here:
   - bytes a second of a large cached stream read, against a plain copy of the same memory. A stream read goes through a kernel buffer that is zeroed twice

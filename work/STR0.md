@@ -31,7 +31,7 @@ corrected it, this epic's text wins.
 | Content size | A byte-exact length per file VMO, kept by the kernel beside the page size. Reads past it are short. |
 | File | What a client holds of a file: an object of its own, not a VMO (STR20). The server keeps the VMO. |
 | Stream | A reference to a File or a VMO, a seek offset, read/write rights and an append flag. Duplicated and forked handles share it. |
-| Append hold | One writer at a time per VMO advances the end. Waiters queue in order and lend priority to the holder. The server's calls ignore it. |
+| Append hold | One writer at a time per VMO advances the end. Waiters queue in order and lend priority to the holder. The server's calls ignore it. It is never held across a wait for the server (STR26). |
 | Grant | The server allows growth (ordinary VMO) or dirtying (pager VMO) a range at a time. A write with no grant asks, and sleeps until the server grants or fails it. |
 | Payer | Clean pages: the server's job. A dirty page: the job that dirtied it first (OD394). |
 | Let-go | The kernel tells the server when nothing outside it holds the file any more (OD396). |
@@ -42,7 +42,7 @@ File and line references are to commit 1c1cfc87 (2026-12-20); find the named fun
 
 - **Waits.** Every wait names the event that ends it. No sleep, poll, back-off, retry loop or timeout as the end of a wait
   (CONCURRENCY rules 1 to 4). No system call answers RETRY or a status that means "call again". A deadline exists only where the program
-  gave one or the outside world is being waited for. A shortage is a plain failure, unless a named event will end it.
+  gave one or the outside world is being waited for. A shortage is a plain failure (OD451): a kernel call never sleeps for room.
 - **Performance antipatterns** (the owner's list, as in NR0; reviewers check each):
   - no scan of a whole class of objects, and no unbounded list walked on a per-call path;
   - no global atomic written, and no single-instance lock taken, on a per-call or per-event path;
@@ -70,7 +70,7 @@ File and line references are to commit 1c1cfc87 (2026-12-20); find the named fun
 | STR7 | Kernel: the no-outside-holders signal, and the count of executable views | STR1 |
 | STR8 | fsd and memfsd share one request handler (`fileserver`) | — |
 | STR9 | memfsd, `rt` and libc on streams for `/tmp` and the boot image | STR2, STR7, STR8 |
-| STR10 | fsd on streams: block reservations, the dirty budget, let-go, the priority ceiling | STR4-STR9, STR15, STR16, STR17, STR18, STR20, T389 |
+| STR10 | fsd on streams: block reservations, the dirty budget, let-go, the priority ceiling | STR4-STR9, STR15, STR16, STR17, STR18, STR20, STR25, STR26, T389 |
 | STR11 | The old paths go: `rt::direct`, the state page, `APPEND`, `DATA_VMO`, the shared-offset slots | STR10, STR12 |
 | STR12 | procd renders each `/proc` file once, at open | STR9 |
 | STR13 | Real `fcntl` and `flock` locks | STR9 |
@@ -85,6 +85,8 @@ File and line references are to commit 1c1cfc87 (2026-12-20); find the named fun
 | STR22 | Kernel: a pager's VMO is a file and its handle cannot be sent; the variants nothing uses go | STR10, STR11, STR19, STR21, STR23, STR24 |
 | STR23 | Kernel: `fork` works with a private mapping of a disk file (a SNAPSHOT of a private copy with a pager above it) | STR16, STR20, T390 |
 | STR24 | Kernel: a file can always be cut, on `/tmp` as on the disk, and a touch past the end is one fault on both | STR10, STR17, STR18, STR20, STR21, STR23 |
+| STR25 | Kernel: a write at its job's limit answers QUOTA at once and says if unwritten pages hold the room; STR6's wait goes | STR5, STR16 |
+| STR26 | Kernel: a write gets leave for the whole of itself first, and holds nothing while it waits | STR14, STR16, STR25 |
 | T390 | A file's holder count leaks when a private copy is snapshotted (reproduce first) | — |
 | T389 | `pager_supply` from a source page out on swap is BAD_STATE (reproduce first) | — |
 | T388 | Intermittent: the quota session's bomb phase returns -1002 with no thread phase (tidy, epic streams; reproduce first, then fix) | — |
@@ -95,9 +97,9 @@ File and line references are to commit 1c1cfc87 (2026-12-20); find the named fun
   1. STR14 (PR #1377): fix its conflict with the epic and merge it first.
   2. STR15, STR16, T389 and T390 (STR16's STR6 has merged). They merge in the order **T389, STR15, T390, STR16**, and each merges the epic
      into its branch before its PR is opened, since they share kernel files (`kcore/src/aspace.rs`, `kcore/src/aspace/file.rs`).
-  3. STR18, then STR20.
+  3. STR25, then STR18, STR26 and STR20 (STR25 first, since it only takes code out of files the others change; the manager may reorder STR18, STR26 and STR20).
   4. STR17, STR21 and STR23 in parallel (STR23 also needs T390).
-  5. STR19 and STR10 (each after STR17; STR10 also needs STR16 and T389).
+  5. STR19 and STR10 (each after STR17; STR10 also needs STR16, STR25, STR26 and T389).
   6. STR24 (after STR10, STR21 and STR23), then STR11, then STR22.
   - T388 (a tidy with no blocker) starts whenever an engineer slot is free.
 - **`work.py ready`** hides a ticket whose blockers have merged but are not closed yet (they close at the epic's smoke): check the merged PRs as well.
@@ -106,7 +108,7 @@ File and line references are to commit 1c1cfc87 (2026-12-20); find the named fun
 merges, in landing order: a ticket that changes or removes a meaning takes the next major (N.0, so of STR15 and STR16 the first to merge is
 28.0 and the second N+1.0); a relaxation (a refusal that now succeeds, an argument accepted that was refused) is a minor bump of the major in
 force (the owner, 2026-12-21: T389, STR23); a ticket with no kernel change takes none (T390 if its fix changes no answer, STR17, STR19).
-With the landing order above that is T389 27.10, STR15 28.0, STR16 29.0, STR18 30.0, STR20 31.0; STR21's major and STR23's minor follow in
+(STR25 and STR26 are majors too, added on 2026-12-21: the numbers after STR16's 29.0 move up in the order things land.) Before they were added, that was T389 27.10, STR15 28.0, STR16 29.0, STR18 30.0, STR20 31.0; STR21's major and STR23's minor follow in
 whichever order they merge, then STR24 and STR22 a major each.
 
 **Place in the sequence** (`docs/records/epic-sequence-2026-12-20.md`): after `falloc-core`, before `descriptors`. New code uses `falloc`'s
