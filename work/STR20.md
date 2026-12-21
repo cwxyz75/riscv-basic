@@ -82,7 +82,7 @@ ordinary memory. STR21 is about waiting.
      granter" is no longer enough: a VMO's own stream now passes the gate.
    - The STR2 tests that meet the limit through a stream made from the VMO make a File first. One new test covers the VMO's side.
 9. **What may still differ between two Files.** Say these in SYSCALLS, beside `process_map`:
-   - A touch past the end is a PAGER exception on a pager's file. On an ordinary one it reads zeros to the end of its pages.
+   - A touch past the end is a PAGER exception on a pager's file. On an ordinary one it reads zeros to the end of its pages. STR24 makes them one.
    - `fork` of a process with a **writable private mapping**: over a `/tmp` file it works; over a disk file it fails with ENOMEM, because a SNAPSHOT of memory with a pager above it is refused
      (`by_ceiling` in `libc/src/fork.rs`, `ChildMode::Snapshot` in `kcore/src/aspace.rs`). That is so today. STR23 removes the difference.
 10. **Tests that make a private child of a pager's VMO.** `vmo_create_child` refuses one from this ticket on. Those in the suite, `init/src/bin/hello.rs`, `ksys/tests/` (`pager_calls`, `proc_calls`,
