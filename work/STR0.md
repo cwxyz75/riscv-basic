@@ -97,7 +97,7 @@ types from the start. FA6 and FA7 convert what this epic leaves.
 
 **Spec amendments: approved and made** (owner, 2026-12-20, OD437): KERNEL-V1-SPEC, S4-SPEC and FS-SPEC each end with one dated 2026-12-20. Build what they say. If a ticket and an amendment differ, stop on that part and say so: the permission covers those three texts and no further change.
 
-**More amendments are approved, and not yet in the specs** (owner, 2026-12-21, OD447): `docs/records/spec-drafts-2026-12-21.md`, for STR17, STR20, STR21, STR22 and STR23. Each ticket's PR appends its own, word for word. (STR24's, in `spec-drafts-2026-12-21-cuts.md`, is **not** approved yet.) The permission covers that text and no other change.
+**More amendments are approved, and not yet in the specs** (owner, 2026-12-21, OD447): `docs/records/spec-drafts-2026-12-21.md`, for STR17, STR20, STR21, STR22 and STR23. Each ticket's PR appends its own, word for word. STR24's is in `spec-drafts-2026-12-21-cuts.md` (OD450). The permission covers that text and no other change.
 
 **Done when** `write()` makes one system call whatever the offset, on `/tmp` and on the disk; no file operation but open, stat, truncate,
 sync, locks and directory work sends a message; and D7's charge rule holds under the models.

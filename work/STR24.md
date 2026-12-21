@@ -16,7 +16,7 @@ refs: [STR0, STR3, STR9, STR16, STR20, STR21, STR23, OD234, OD243, OD449, KERNEL
 - **A VMO:** the owner is refused. Plain memory is not pulled out from under a program that was handed it (V4, unchanged).
 - **A File:** the cut always works. A program that mapped the part that is gone faults if it touches it. It asked for a mapping that may do that (`MAY_WAIT`, STR21).
 
-**Blocked on the spec.** The text is a draft in `docs/records/spec-drafts-2026-12-21-cuts.md`. Do not build this, and do not edit a spec, until the owner has approved it.
+**The spec text is approved** (owner, 2026-12-21, OD450). This ticket's PR appends the amendment in `docs/records/spec-drafts-2026-12-21-cuts.md` to the end of KERNEL-V1-SPEC, word for word, with its approval paragraph. Nothing else in a spec changes.
 
 ## Today
 
