@@ -1746,3 +1746,69 @@ fn the_dirty_query_of_a_file_vmo_has_a_header_with_the_size_and_the_time() {
     let r = w.query_dirty([w.pager, vh, 100 * 4096, 4096, 0x40_0000, 1]);
     assert_eq!(r, Ok((0, 0)));
 }
+
+/// Take page `p` of VMO `id` out to swap slot `slot`, as the swap-out path does (the frame is freed here).
+fn swap_page_out(w: &mut W, id: u64, p: u64, slot: u64) {
+    let pfn = w
+        .vmos
+        .swap_out_page(id, p, slot, &|f| w.mm.db.is_pinned(f))
+        .expect("the page is clean and unpinned");
+    w.mm.db.dec(pfn).unwrap();
+}
+
+/// Read page `p` of VMO `id` back from its slot, as the swap pager's reply does.
+fn swap_page_in(w: &mut W, id: u64, p: u64) {
+    let pfn = w.mm.db.alloc().unwrap();
+    assert!(w.vmos.swap_in_page(id, p, pfn).is_some());
+}
+
+/// T389: a source page that is out on swap is committed (as `vmo_read` counts it): `pager_supply` is not a plain BAD_STATE for it. The call is
+/// refused with the swap need posted (the kernel waits for the swap read and makes the call again), and it succeeds once the page is back. A page that was never written (a hole) stays BAD_STATE.
+#[test]
+fn a_source_page_out_on_swap_is_waited_for_not_refused_bad_state() {
+    let mut w = world();
+    let (src, sh) = w.source(3, 7);
+    let (pv, vh) = w.pager_vmo(5, 4);
+    swap_page_out(&mut w, src, 1, 41);
+    let r = w.supply(vh, 0, 3 * 4096, sh, 0);
+    // (a refusal is BAD_STATE with a need posted: the need, not the status, tells the kernel to wait and make the call again)
+    assert_eq!(r, Err(ksys::refuse()), "refused, to be made again");
+    let need = w.vmos.take_need().expect("the swap need was posted");
+    assert_eq!((need.vmo.id, need.page), (src, 1));
+    assert_eq!(w.vmos.committed_pages(pv), Some(0), "nothing moved");
+    swap_page_in(&mut w, src, 1);
+    assert_eq!(w.supply(vh, 0, 3 * 4096, sh, 0), Ok(()));
+    assert_eq!(w.vmos.committed_pages(pv), Some(3));
+}
+
+/// T389: a source page that was never written stays BAD_STATE.
+#[test]
+fn a_source_page_never_written_is_still_bad_state() {
+    let mut w = world();
+    let (_, vh) = w.pager_vmo(5, 4);
+    let (src, sh) = w.source(3, 7);
+    w.vmos.decommit(&mut w.mm, &mut w.jobs, src, 1, 1).unwrap();
+    assert_eq!(w.supply(vh, 0, 3 * 4096, sh, 0), Err(Status::BadState));
+    assert!(
+        w.vmos.take_need().is_none(),
+        "a plain refusal: no need is posted, the kernel does not wait"
+    );
+}
+
+/// T389 sweep: each page of a run swapped out in turn is waited for and then supplied.
+#[test]
+fn each_page_of_a_run_swapped_out_in_turn_is_waited_for_then_supplied() {
+    for p in 0..4u64 {
+        let mut w = world();
+        let (src, sh) = w.source(4, 7);
+        let (pv, vh) = w.pager_vmo(5, 4);
+        swap_page_out(&mut w, src, p, 100 + p);
+        let r = w.supply(vh, 0, 4 * 4096, sh, 0);
+        assert_eq!(r, Err(ksys::refuse()), "page {p}");
+        let need = w.vmos.take_need().expect("the swap need was posted");
+        assert_eq!((need.vmo.id, need.page), (src, p));
+        swap_page_in(&mut w, src, p);
+        assert_eq!(w.supply(vh, 0, 4 * 4096, sh, 0), Ok(()), "page {p}");
+        assert_eq!(w.vmos.committed_pages(pv), Some(4));
+    }
+}

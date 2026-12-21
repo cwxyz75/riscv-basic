@@ -1826,7 +1826,7 @@ pub struct SupplySide {
     /// A plain VMO of its own: no pager, no parent, no children, not a hidden node.
     pub own: bool,
     pub pages: u64,
-    /// Every page of the range has a frame (false when the range is outside the VMO).
+    /// Every page of the range has a frame or is out on swap (false when the range is outside the VMO).
     pub committed: bool,
 }
 
@@ -6292,7 +6292,11 @@ impl Vmos {
                 && v.children.is_empty()
                 && !v.hidden,
             pages: v.pages,
-            committed: in_range && (0..count).all(|i| v.committed.contains(page + i)),
+            // (a page out on swap is committed, as `is_committed` and `vmo_read` count it, T389: `supply_swap_ready` then waits for it)
+            committed: in_range
+                && (0..count).all(|i| {
+                    v.committed.contains(page + i) || v.committed.swap_slot(page + i).is_some()
+                }),
         })
     }
 
