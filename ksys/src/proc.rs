@@ -3376,6 +3376,10 @@ fn map_region_made<M: PhysMem>(
     (perms, max_perms): (Perms, Perms),
 ) -> Result<(), Status> {
     let f = mem.fam(vid);
+    if koid.viewed && f.vmos.file_outside(vid.id).unwrap_or(0) == 0 {
+        // (STR7: the view was closed, and with no other holder the maker was told: a mapping is never added to a file that shows no holder; as if the close came first)
+        return Err(Status::BadHandle);
+    }
     // The region's record is charged as kernel bytes, the region made, and only then the page tables its pages are touched through are built and
     // charged, exactly (T297, OD192: a touch needs no frame for one). The order matters: nothing can fail after a table is built, so a table that was
     // never reachable is never freed, and no hart can have cached a walk through it (TLB2). A large mapping's tables were built in slices before this

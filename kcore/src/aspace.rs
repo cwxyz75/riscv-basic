@@ -11885,6 +11885,18 @@ impl<F: PageTableFormat> AddressSpace<F> {
         }
     }
 
+    /// A mapping made from a view is refused when the file of VMO `id` shows no holder outside its maker (STR7: the view's close came first and its last holder was told to the maker; a holder
+    /// derived from a view is not added to a file that shows none, the count being read in the section that adds it): the reference the swap took is given back. Whether it was refused.
+    #[inline(never)]
+    fn view_refused<M: PhysMem>(&mut self, sec: &mut crate::vmofam::Sec<'_, M>, id: u64) -> bool {
+        if sec.vmos.file_outside(id).unwrap_or(0) != 0 {
+            return false;
+        }
+        let _ = sec.vmos.release(sec.mm, sec.jobs, id);
+        self.settle_regions(sec.jobs);
+        true
+    }
+
     /// Mark the region at `start` as made from a view of its VMO (STR7): the file's `outside` counts it (and `exec_out`, `write_out` as its permissions say) until the region goes, and a clone
     /// of it that shares the VMO is counted too. Called with the space's lock held, right after the region was made and before any merge (a merge needs both halves to agree). `false`
     /// (nothing changed, nothing counted) when no region starts there or its VMO has no content size.
@@ -14028,11 +14040,14 @@ impl<F: PageTableFormat> AddressSpace<F> {
         // (one section for the VMO's list and the region: the section of `replace_ready_in` ended since, and another mapping of this VMO may have used the room
         // it made, so the room is made again here, in the section that uses it. No memory refuses the swap *after* the old regions went: the range is then
         // unmapped, every list and count agree, and the new region's reference is given back)
-        let sec = mem.fam_keyed(vmo, fam);
+        let mut sec = mem.fam_keyed(vmo, fam);
         if sec.vmos.maps_reserve(vmo.id).is_err() {
             let _ = sec.vmos.release(sec.mm, sec.jobs, vmo.id);
             self.settle_regions(sec.jobs);
             return Err(RegionError::TooMany);
+        }
+        if viewed && self.view_refused(&mut sec, vmo.id) {
+            return Err(RegionError::NoSuchVmo);
         }
         let large = sec.vmos.is_large(vmo.id);
         self.swap_record(
