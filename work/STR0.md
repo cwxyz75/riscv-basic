@@ -32,7 +32,7 @@ corrected it, this epic's text wins.
 | File | What a client holds of a file: an object of its own, not a VMO (STR20). The server keeps the VMO. |
 | Stream | A reference to a File or a VMO, a seek offset, read/write rights and an append flag. Duplicated and forked handles share it. |
 | Append hold | One writer at a time per VMO advances the end. Waiters queue in order and lend priority to the holder. The server's calls ignore it. It is never held across a wait for the server (STR26). |
-| Grant | The server allows growth (ordinary VMO) or dirtying (pager VMO) a range at a time. A write with no grant asks, and sleeps until the server grants or fails it. |
+| Grant | The server allows growth (ordinary VMO) or dirtying (pager VMO) a range at a time. A write with no grant asks, and sleeps, holding nothing (STR26), until the server grants or fails it. |
 | Payer | Clean pages: the server's job. A dirty page: the job that dirtied it first (OD394). |
 | Let-go | The kernel tells the server when nothing outside it holds the file any more (OD396). |
 
@@ -86,7 +86,7 @@ File and line references are to commit 1c1cfc87 (2026-12-20); find the named fun
 | STR23 | Kernel: `fork` works with a private mapping of a disk file (a SNAPSHOT of a private copy with a pager above it) | STR16, STR20, T390 |
 | STR24 | Kernel: a file can always be cut, on `/tmp` as on the disk, and a touch past the end is one fault on both | STR10, STR17, STR18, STR20, STR21, STR23 |
 | STR25 | Kernel: a write at its job's limit answers QUOTA at once and says if unwritten pages hold the room; STR6's wait goes | STR5, STR16 |
-| STR26 | Kernel: a write gets leave for the whole of itself first, and holds nothing while it waits | STR14, STR16, STR25 |
+| STR26 | Kernel: a transfer holds nothing while it waits for a server, and a write gets leave for the whole of itself first | STR14, STR16, STR18, STR20, STR25 |
 | T390 | A file's holder count leaks when a private copy is snapshotted (reproduce first) | — |
 | T389 | `pager_supply` from a source page out on swap is BAD_STATE (reproduce first) | — |
 | T388 | Intermittent: the quota session's bomb phase returns -1002 with no thread phase (tidy, epic streams; reproduce first, then fix) | — |
@@ -97,7 +97,7 @@ File and line references are to commit 1c1cfc87 (2026-12-20); find the named fun
   1. STR14 (PR #1377): fix its conflict with the epic and merge it first.
   2. STR15, STR16, T389 and T390 (STR16's STR6 has merged). They merge in the order **T389, STR15, T390, STR16**, and each merges the epic
      into its branch before its PR is opened, since they share kernel files (`kcore/src/aspace.rs`, `kcore/src/aspace/file.rs`).
-  3. STR25, then STR18, STR26 and STR20 (STR25 first, since it only takes code out of files the others change; the manager may reorder STR18, STR26 and STR20).
+  3. STR18 and STR20, in that order, then STR26. STR25 lands when its spec text is approved and an engineer is free: it only takes code out, and whoever lands second merges (STR18 was under way when it was filed).
   4. STR17, STR21 and STR23 in parallel (STR23 also needs T390).
   5. STR19 and STR10 (each after STR17; STR10 also needs STR16, STR25, STR26 and T389).
   6. STR24 (after STR10, STR21 and STR23), then STR11, then STR22.
