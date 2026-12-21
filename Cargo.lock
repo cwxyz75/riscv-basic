@@ -217,6 +217,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "failalloc"
+version = "0.1.0"
+
+[[package]]
+name = "falloc"
+version = "0.1.0"
+dependencies = [
+ "failalloc",
+ "falloc",
+]
+
+[[package]]
 name = "fdtable"
 version = "0.1.0"
 
@@ -394,6 +406,8 @@ name = "kcore"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "failalloc",
+ "falloc",
  "iommucore",
  "kcore",
  "loom",
@@ -405,6 +419,7 @@ name = "kernel"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "falloc",
  "iommucore",
  "kcore",
  "klock",
@@ -426,6 +441,7 @@ name = "klock"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "falloc",
  "kcore",
  "loom",
  "rngcore",
@@ -437,6 +453,8 @@ name = "ksys"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "failalloc",
+ "falloc",
  "iommucore",
  "kcore",
  "kfuzz-gen",

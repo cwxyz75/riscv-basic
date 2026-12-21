@@ -41,6 +41,7 @@ use abi::status::Status;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::ops::Bound;
+use falloc::Reserved;
 
 /// The most harts (OD279): the hints and the queues are sized from the machine's count, not from this.
 pub use crate::harts::MAX_HARTS;
@@ -593,7 +594,7 @@ impl HartQueue {
                 "a timer queue with no room"
             );
             let i = u32::try_from(self.ents.len()).unwrap_or(NO_ENT);
-            self.ents.push(Ent::EMPTY);
+            self.ents.try_push(Ent::EMPTY).reserved();
             i
         };
         let pos = self.heap.len();
@@ -609,7 +610,7 @@ impl HartQueue {
                 next_free: NO_ENT,
             };
         }
-        self.heap.push(i);
+        self.heap.try_push(i).reserved();
         self.sift_up(pos);
         i
     }
@@ -1227,17 +1228,21 @@ impl CpuBucket {
                 }
             }
             None => {
-                self.where_.insert_reserved(obj, (w.subject, w.wait));
+                self.where_
+                    .insert_reserved(obj, (w.subject, w.wait))
+                    .reserved();
             }
         }
-        self.by_due.insert_reserved(
-            DueKey {
-                subject: w.subject,
-                wait: w.wait,
-                obj,
-            },
-            w.gen,
-        );
+        self.by_due
+            .insert_reserved(
+                DueKey {
+                    subject: w.subject,
+                    wait: w.wait,
+                    obj,
+                },
+                w.gen,
+            )
+            .reserved();
     }
 
     /// One record of `subject`'s, the timer and its generation: those that wait first, then those an expiry popped and has not raised (the end of a subject
@@ -1279,7 +1284,9 @@ impl CpuBucket {
             }
             self.op(2);
             self.by_due.remove(&k);
-            self.popped.insert_reserved((subject, k.obj), gen);
+            self.popped
+                .insert_reserved((subject, k.obj), gen)
+                .reserved();
             if let Some(o) = out.get_mut(*n) {
                 *o = Some(Popped {
                     obj: k.obj,

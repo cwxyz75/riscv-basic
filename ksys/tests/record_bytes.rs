@@ -95,7 +95,6 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> Process {
                 AddressSpace::new(PageTable::new_with_kernel_half(mm, kernel).unwrap()),
             )),
             handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 4096))
-                .ok()
                 .expect("a handle table"),
             job,
             obj: None,

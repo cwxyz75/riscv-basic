@@ -1,0 +1,8 @@
+[package]
+name = "failalloc"
+version = "0.1.0"
+edition = "2021"
+description = "OS track (FA1): the host-only failing allocator for tests: the N-th allocation fails (or every one from the N-th), a sweep over every allocation point of an operation, and a child-process runner that reports an infallible allocation as an abort. Used as a dev-dependency only (std)"
+publish = false
+
+[dependencies]

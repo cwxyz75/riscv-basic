@@ -41,11 +41,9 @@ fn a_set_of_children_is_ordered_by_seat_as_a_map_is() {
             match rng.below(4) {
                 0 | 1 => {
                     if let std::collections::btree_map::Entry::Vacant(e) = m.entry(place) {
-                        // (a preparer that reserved, and one that did not: the set grows without room, as `FMap` does)
-                        if rng.chance(50) {
-                            k.reserve(1).unwrap();
-                        }
-                        k.insert(place, 100 + step);
+                        // (a preparer reserves: an insert into a map without room is refused, `FMap::insert_reserved` allocates nothing)
+                        k.reserve(1).unwrap();
+                        k.insert(place, 100 + step).unwrap();
                         e.insert(100 + step);
                     }
                 }
@@ -69,4 +67,18 @@ fn two_hidden_children_need_no_allocation_and_keep_their_order() {
     assert_eq!(k.len(), 2);
     assert_eq!(k.to_vec(), vec![(3, 2), (9, 1)]);
     assert_eq!(k.first(), Some((3, 2)));
+}
+
+/// A set full inline that gets an insert nobody reserved for (three preparers that counted on one free seat) moves to the map by itself, which makes
+/// its own room and can say no; nothing is lost.
+#[test]
+fn a_full_inline_set_spills_to_the_map_without_a_reserve() {
+    let mut k = Kids::new();
+    for place in 0..5u64 {
+        k.insert(place, 100 + place).unwrap();
+    }
+    assert_eq!(k.len(), 5);
+    for place in 0..5u64 {
+        assert_eq!(k.remove(place), Some(100 + place));
+    }
 }

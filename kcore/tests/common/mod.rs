@@ -41,8 +41,8 @@ impl PhysMem for FakeMem {
     }
 }
 
-/// Non-zero while the fake machine allocates for itself (a counting allocator does not count it: `record_bytes.rs`).
-pub static EXEMPT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Non-zero while the fake machine allocates for itself (a failing or counting allocator does not count it: `failalloc`, `record_bytes.rs`).
+pub use failalloc::EXEMPT;
 
 /// xorshift64*: deterministic, good enough for choosing operations.
 pub struct Rng(pub u64);

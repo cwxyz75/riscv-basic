@@ -18,6 +18,7 @@ use crate::pagemap::{Entry, PageMap};
 use crate::pagetable::{MapError, PageTable, PageTableFormat, Perms, PhysMem, Sv39};
 use crate::vmofam::Sec;
 use crate::Mm;
+use falloc::Reserved;
 
 /// Pages in a large page (a level-1 leaf of Sv39) and the block of a LARGE VMO (T318, KERNEL-V1-SPEC 4.3 as amended 2026-12-01).
 pub const BLOCK_PAGES: u64 = 512;
@@ -1963,7 +1964,9 @@ impl SlotTable {
             chunk
                 .try_reserve_exact(size)
                 .map_err(|_| abi::status::Status::NoMemory)?;
-            self.chunks.push(chunk);
+            self.chunks
+                .try_push(chunk)
+                .map_err(|_| abi::status::Status::NoMemory)?;
         }
         Ok(())
     }
@@ -2041,7 +2044,9 @@ impl SlotTable {
     #[inline(never)]
     fn chunk_unreserved(&mut self) {
         let size = self.chunk();
-        self.chunks.push(alloc::vec::Vec::with_capacity(size));
+        self.chunks
+            .try_push(alloc::vec::Vec::with_capacity(size))
+            .reserved();
     }
 
     /// Add an empty slot of generation `gen` at the end. Room was made by `try_reserve` (the kernel's path: it allocates nothing); a caller that did not (the
@@ -2706,7 +2711,7 @@ impl CopyLog {
             }
             _ => {
                 if let Some(m) = self.more.as_mut() {
-                    m.insert_reserved(tid, CopyRun::one(e));
+                    m.insert_reserved(tid, CopyRun::one(e)).reserved();
                 }
             }
         }
@@ -3322,7 +3327,12 @@ impl Vmos {
             self.look_note(id, key.0, m, meter);
         }
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
-            if let Some(old) = v.maps.insert_reserved(key, m) {
+            let Ok(old) = v.maps.insert_reserved(key, m) else {
+                // (room was reserved by `maps_reserve`: a caller that skipped it loses the entry, and the counts below must not include it)
+                debug_assert!(false, "maps_insert without maps_reserve");
+                return;
+            };
+            if let Some(old) = old {
                 v.exec_maps = v.exec_maps.saturating_sub(u32::from(old.executable()));
                 v.write_maps = v.write_maps.saturating_sub(u32::from(old.writable()));
             }
@@ -6766,7 +6776,7 @@ impl Vmos {
         };
         if let Some(mut h) = Self::vmo_in(&mut self.slots, l.id) {
             // (room was made by `shallow_plan`: the insert does not allocate)
-            h.children.insert(place, child);
+            h.children.insert(place, child).reserved();
             h.refs = h.refs.saturating_add(1);
         }
         let (floor, frames) = self.take_paid(child);
@@ -7256,7 +7266,7 @@ impl Vmos {
                 let place = self.vmo(child).map_or(0, |c| c.uid);
                 if let Some(mut v) = Self::vmo_in(&mut self.slots, source) {
                     // (room was reserved by `child_prepare`: the insert does not allocate)
-                    v.children.insert(place, child);
+                    v.children.insert(place, child).reserved();
                     v.refs = v.refs.saturating_add(1);
                 }
                 Link { id: source, offset }
@@ -7293,7 +7303,7 @@ impl Vmos {
         if let Some(l) = self.snapshot_reuse(source, offset, pages) {
             let place = self.vmo(child).map_or(0, |c| c.uid);
             if let Some(mut h) = Self::vmo_in(&mut self.slots, l.id) {
-                h.children.insert(place, child);
+                h.children.insert(place, child).reserved();
                 h.refs = h.refs.saturating_add(1);
             }
             // (NR4: what the prepare paid ahead for the new node it might have needed goes back: the floor, and the frames if it had chosen the node)
@@ -11638,22 +11648,24 @@ impl<F: PageTableFormat> AddressSpace<F> {
         }
         // (the region holds a reference on its VMO until it goes: L15)
         vmos.retain(vmo.id).map_err(|_| RegionError::NoSuchVmo)?;
-        self.regions.insert_reserved(
-            start,
-            Region {
-                pages,
-                vmo,
-                koid,
-                vmo_page,
-                perms: PermBits::new(perms),
-                max_perms: PermBits::new(max_perms),
-                gen: self.next_gen,
-                dying: false,
-                fam: vmos.family_key(),
-                held: 0,
-                shape: Shape::of(vmos.is_large(vmo.id), false, perms.write),
-            },
-        );
+        self.regions
+            .insert_reserved(
+                start,
+                Region {
+                    pages,
+                    vmo,
+                    koid,
+                    vmo_page,
+                    perms: PermBits::new(perms),
+                    max_perms: PermBits::new(max_perms),
+                    gen: self.next_gen,
+                    dying: false,
+                    fam: vmos.family_key(),
+                    held: 0,
+                    shape: Shape::of(vmos.is_large(vmo.id), false, perms.write),
+                },
+            )
+            .reserved();
         self.next_gen = self.next_gen.saturating_add(1); // (a u64 counter: it does not wrap in any lifetime)
         vmos.maps_insert(
             vmo.id,
@@ -12242,22 +12254,24 @@ impl<F: PageTableFormat> AddressSpace<F> {
             growsdown = low.shape.grows(); // (and grows as the lower half does)
             written = low.shape.written(); // (and has been written as the lower half has)
         }
-        self.regions.insert_reserved(
-            va,
-            Region {
-                pages: pages - lower_pages,
-                vmo,
-                koid,
-                vmo_page: vmo_page + lower_pages,
-                perms,
-                max_perms,
-                gen: upper_gen,
-                dying,
-                fam: vmos.family_key(),
-                held: 0,
-                shape: Shape::new(vmos.is_large(vmo.id), growsdown).with_written(written),
-            },
-        );
+        self.regions
+            .insert_reserved(
+                va,
+                Region {
+                    pages: pages - lower_pages,
+                    vmo,
+                    koid,
+                    vmo_page: vmo_page + lower_pages,
+                    perms,
+                    max_perms,
+                    gen: upper_gen,
+                    dying,
+                    fam: vmos.family_key(),
+                    held: 0,
+                    shape: Shape::new(vmos.is_large(vmo.id), growsdown).with_written(written),
+                },
+            )
+            .reserved();
         vmos.maps_set_pages(vmo.id, (self.owner, start), lower_pages);
         vmos.maps_insert(
             vmo.id,
@@ -13768,22 +13782,24 @@ impl<F: PageTableFormat> AddressSpace<F> {
         let pages = (end - start) / PAGE_SIZE;
         self.replace_drop_old_in(mem, (start, end, token), vmo);
         let large = mem.fam_keyed(vmo, fam).vmos.is_large(vmo.id);
-        self.regions.insert_reserved(
-            start,
-            Region {
-                pages,
-                vmo,
-                koid,
-                vmo_page,
-                perms: PermBits::new(perms),
-                max_perms: PermBits::new(max_perms),
-                gen: self.next_gen,
-                dying: false,
-                fam,
-                held: 0,
-                shape: Shape::of(large, false, perms.write),
-            },
-        );
+        self.regions
+            .insert_reserved(
+                start,
+                Region {
+                    pages,
+                    vmo,
+                    koid,
+                    vmo_page,
+                    perms: PermBits::new(perms),
+                    max_perms: PermBits::new(max_perms),
+                    gen: self.next_gen,
+                    dying: false,
+                    fam,
+                    held: 0,
+                    shape: Shape::of(large, false, perms.write),
+                },
+            )
+            .reserved();
         self.next_gen = self.next_gen.saturating_add(1);
         mem.fam_keyed(vmo, fam).vmos.maps_insert(
             vmo.id,

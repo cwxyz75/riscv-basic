@@ -29,7 +29,7 @@ impl AsPool {
         for i in 0..u32::try_from(n).ok()? {
             let mut cell = AsCell::vacant();
             cell.set_pool_slot(i);
-            slots.push(UnsafeCell::new(Some(Arc::new(cell))));
+            slots.try_push(UnsafeCell::new(Some(Arc::new(cell)))).ok()?;
         }
         Some(AsPool { slots, free })
     }

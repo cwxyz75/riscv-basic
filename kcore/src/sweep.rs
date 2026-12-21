@@ -17,6 +17,7 @@
 
 use crate::chunkvec::ChunkVec;
 use crate::object::{at_in, Cx, ObjId, Object, Phase, Shared, SweepStep, RELEASE_UNITS};
+use falloc::Reserved;
 
 /// The whole-graph sweep's state (see the module).
 pub struct Sweep {
@@ -133,7 +134,7 @@ impl Sweep {
             self.incomplete = true;
             return;
         }
-        self.work.push(id);
+        self.work.try_push(id).reserved();
     }
 
     /// The marker marks `id` reached, if a sweep runs and it is not marked yet, and puts it on its work list (its references are followed in a later slice).
@@ -262,7 +263,7 @@ impl Sweep {
                     if refs.try_reserve(obj.held_count()).is_err() {
                         return false;
                     }
-                    obj.held(&mut |r| refs.push(r));
+                    obj.held(&mut |r| refs.try_push(r).reserved());
                     true
                 })
             })

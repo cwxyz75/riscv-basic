@@ -9,6 +9,7 @@ use abi::syscall as nr;
 use abi::Handle;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use falloc::Reserved;
 use kcore::aspace::AddressSpace;
 use kcore::aspace::Vmos;
 use kcore::fbox::FBox;
@@ -460,7 +461,7 @@ impl ProcTable {
 #[allow(clippy::expect_used)] // INVARIANT: boot and test setup only: allocation failure there is a failure to start
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the boot loader's and the host tests' records)
 pub fn put_process(procs: &ProcTable, pid: u64, p: Process) {
-    let mut b = FBox::try_new(p).ok().expect("memory for a process record");
+    let mut b = FBox::try_new(p).expect("memory for a process record");
     b.set_instance(pid);
     procs
         .try_insert(pid, b)
@@ -708,9 +709,9 @@ impl Process {
     /// Thread `tid` joins (under `PROC`, in the room reserved for it).
     #[allow(clippy::cast_possible_truncation)] // INVARIANT: as `new`
     pub fn thread_joins(&self, g: &mut ProcInner, tid: Tid, stack: Option<SpawnStack>) {
-        g.live_tids.insert_reserved(tid);
+        g.live_tids.insert_reserved(tid).reserved();
         if let Some(st) = stack {
-            g.stacks.insert_reserved(tid, st);
+            g.stacks.insert_reserved(tid, st).reserved();
         }
         self.aspace.life().set_threads(g.live_tids.len() as u32);
     }

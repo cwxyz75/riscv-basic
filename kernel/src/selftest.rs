@@ -15,6 +15,11 @@ use kcore::pagetable::Perms;
 
 type Outcome = Result<(), String>;
 
+/// A refused allocation in a test, as the outcome's error.
+fn oom(_: kcore::fmap::NoMem) -> String {
+    String::from("out of memory")
+}
+
 fn ensure(condition: bool, what: &str) -> Outcome {
     if condition {
         Ok(())
@@ -653,7 +658,7 @@ fn k_total_frames() -> u64 {
 fn heap_works() -> Outcome {
     let mut v: kcore::chunkvec::ChunkVec<u64> = kcore::chunkvec::ChunkVec::new(); // (in blocks of at most the stated order, OD227 point 7)
     for i in 0..10_000 {
-        v.push(i * 3);
+        v.try_push(i * 3).map_err(oom)?;
     }
     ensure_eq(v.iter().sum::<u64>(), 3 * (9_999 * 10_000 / 2), "sum")?;
     let b = Box::new([7u8; 4096]);
@@ -1111,7 +1116,7 @@ fn slab_serves_small_objects_and_everything_comes_back() -> Outcome {
             addr.is_multiple_of(16),
             "and is aligned to its class (at least 16)",
         )?;
-        held.push((b, pattern));
+        held.try_push((b, pattern)).map_err(oom)?;
     }
     ensure(
         held.iter().all(|(b, p)| b.iter().all(|x| x == p)),
@@ -1135,7 +1140,7 @@ fn slab_serves_small_objects_and_everything_comes_back() -> Outcome {
         if i % 2 == 0 {
             drop(o);
         } else {
-            later.push(o);
+            later.try_push(o).map_err(oom)?;
         }
     }
     drop(later);
@@ -1305,6 +1310,7 @@ fn a_heap_run_takes_zeroed_frames() -> Outcome {
 /// `ChunkVec` of 16 MiB of words (two million) and a registry-sized reservation of slots of a third of a KiB take only runs of at most
 /// `chunkvec::BLOCK_ORDER` (the run counts above it stand still), where one `Vec` would have doubled to a run of 2048 frames. The debug
 /// kernel's allocator would panic at such a run outside `heap::transient`; this shows the tables need none.
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn a_large_table_asks_for_no_run_above_the_stated_order() -> Outcome {
     let above = || -> u64 {
         (kcore::chunkvec::BLOCK_ORDER as u64 + 1..=kcore::buddy::MAX_ORDER as u64)
@@ -1317,7 +1323,7 @@ fn a_large_table_asks_for_no_run_above_the_stated_order() -> Outcome {
         if words.try_reserve(1).is_err() {
             return Err("room for the words".into());
         }
-        words.push(i);
+        words.try_push(i).map_err(oom)?;
     }
     let mut slots: kcore::chunkvec::ChunkVec<[u64; 40]> = kcore::chunkvec::ChunkVec::new();
     slots

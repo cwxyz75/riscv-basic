@@ -1,4 +1,4 @@
-//! A box that can say no (KT9, T177): stable Rust has no fallible `Box::new`, and the kernel's syscall layer is `forbid(unsafe_code)`. A
+//! A box that can say no (KT9, T177, FA1): stable Rust has no fallible `Box::new`, and the kernel's syscall layer is `forbid(unsafe_code)`. A
 //! `Vec` can reserve fallibly, and a `Vec` of exactly one element converts to a `Box<[T; 1]>` without another allocation.
 
 #![allow(
@@ -7,6 +7,7 @@
     clippy::unreachable
 )] // INVARIANT: chunk and entry indices come from the map's own searches over non-empty chunks; counts are bounded by memory; a one-element vector is a one-element box
 
+use crate::NoMemory;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut};
@@ -16,8 +17,13 @@ use core::ops::{Deref, DerefMut};
 pub struct FBox<T>(Box<[T; 1]>);
 
 impl<T> FBox<T> {
+    /// Make the box, or say there is no memory (the value is dropped: a caller that needs it back uses [`FBox::try_new_or_back`]).
+    pub fn try_new(v: T) -> Result<FBox<T>, NoMemory> {
+        FBox::try_new_or_back(v).map_err(|_| NoMemory)
+    }
+
     /// Make the box, or give the value back.
-    pub fn try_new(v: T) -> Result<FBox<T>, T> {
+    pub fn try_new_or_back(v: T) -> Result<FBox<T>, T> {
         let mut vec: Vec<T> = Vec::new();
         if vec.try_reserve_exact(1).is_err() {
             return Err(v);

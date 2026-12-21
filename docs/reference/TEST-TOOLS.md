@@ -381,6 +381,17 @@ the checked release build (`FUZZ_SEEDS`, `FUZZ_CALLS`). A failure prints its rep
 
 The guest half is the program `init/src/bin/kfuzz.rs`: the same generator, its calls made through the system library against the real kernel, one seed per child process in a small job (the suite test `the_guest_fuzzer_leaves_nothing_behind` runs seeds 1 to 4 on every kernel boot; widen `SEEDS` there, or run the shard with a larger range, for a long hunt). A kernel panic is the boot test's `##PANIC`; after each child the job is killed and its counters (processes, threads, pages, jobs, objects, IPC bytes, kernel bytes) must settle at zero and the kernel heap must come back. A seed replays to the same calls (the window moves with ASLR, but the calls are relative to it).
 
+**The failing allocator and the falloc sweeps (FA1).** The harness is the dev crate `failalloc` (host only, `std`): `Failing` is the test binary's `GlobalAlloc`,
+which fails the N-th allocation made while armed (`start`, `arm`, `disarm`; `set_persist` fails every one from the N-th on; the counts are per thread, `EXEMPT`
+is the process-wide switch a fake machine raises while it allocates for itself). `failalloc::sweep` / `sweep_eq` run an operation in process with each of its
+allocation points failed in turn, in both modes, and check that a refusal left the state as it was; `failalloc::Runner` runs each (scenario, N) in a child process
+and reports an infallible allocation as an abort with the allocating site (`KALLOC_CHILD=name:n[:persist]`, `KALLOC_SCENARIO`, `KALLOC_MAX`, `KALLOC_PERSIST`).
+`cargo test -p failalloc` (`tests/selftest.rs`: an operation that allocates infallibly is reported as an abort in the child; the sweep catches an operation that
+changes state and refuses) and `cargo test -p falloc` (`tests/sweep.rs`: every fallible call of `FVec`, `FString`, `try_format!`, `FMap`, `FSet`, `FBox` and `ChunkVec`
+under the sweep; `tests/fmap_owned_keys.rs`: `FMap<FVec<u8>, _>` against `BTreeMap` with borrowed lookups; `tests/insert_reserved.rs`: `insert_reserved` allocates
+nothing and without a reserve is `Err` in release; the `compile_fail` doc tests: `FVec` has no `push`, `clone`, `collect` or `extend`, `FString` no `push_str`;
+mutation-checked by dropping the roll-back of `try_extend` and of `try_format!`). `kcore/tests/write_undo_alloc.rs` and `ksys/tests/allocfail.rs` run on it.
+
 **The allocation-failure sweep.** `ksys/tests/allocfail.rs` runs each scenario with its N-th allocation failing, for
 every N until the scenario finishes without reaching it. Each case runs in a child process, because an infallible
 allocation aborts on failure: a child that dies is reported with the scenario, the N and the frames of the failing

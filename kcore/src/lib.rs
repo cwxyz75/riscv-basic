@@ -50,7 +50,7 @@ pub mod devwin;
 pub mod donate;
 pub mod dying;
 pub mod elf;
-pub mod fbox;
+pub use falloc::fbox;
 pub mod fcache;
 pub mod fdt;
 pub mod fence;

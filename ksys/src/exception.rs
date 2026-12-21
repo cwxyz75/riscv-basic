@@ -7,6 +7,7 @@ use abi::rights::{ProcessRights, Rights};
 use abi::status::Status;
 use abi::Handle;
 use alloc::vec::Vec;
+use falloc::Reserved;
 use kcore::chunkvec::ChunkVec;
 use kcore::fbox::FBox;
 use kcore::handle::{Entry, HandleTable};
@@ -1041,7 +1042,7 @@ fn list_short(
             continue;
         }
         if short.len() < short.capacity() {
-            short.push(Short { tid, have, want });
+            short.try_push(Short { tid, have, want }).reserved();
         } else {
             over = true;
         }
@@ -1153,7 +1154,7 @@ fn keep_piece(
             let old = core::mem::replace(old, piece);
             release_piece(us, jobs, old);
         }
-        _ => pieces.insert(at, piece),
+        _ => pieces.try_insert(at, piece).reserved(),
     }
 }
 

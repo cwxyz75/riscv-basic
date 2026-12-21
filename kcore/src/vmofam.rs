@@ -29,6 +29,7 @@ use crate::job::{JobId, Jobs, JobsAt};
 use crate::pagetable::PhysMem;
 use crate::Mm;
 use abi::status::Status;
+use falloc::Reserved;
 
 /// One family's section: its store, the job ledger and the frame database, borrowed together.
 pub struct Sec<'a, M: PhysMem> {
@@ -630,8 +631,8 @@ impl FamSlots {
                 i
             }
             None => {
-                self.gens.push((self.first_gen, false));
-                self.next.push(0);
+                self.gens.try_push((self.first_gen, false)).reserved();
+                self.next.try_push(0).reserved();
                 self.gens.len() - 1
             }
         };
@@ -949,7 +950,7 @@ impl<M: PhysMem> MemAccess<M> for FamAccess<'_, M> {
         let tag = self.fams.tags.alloc();
         let i = self.fams.tags.index_of(tag).unwrap_or(0);
         while self.fams.fams.len() <= i {
-            self.fams.fams.push(None);
+            self.fams.fams.try_push(None).reserved();
         }
         new_family_in(
             &mut self.fams.fams[i],

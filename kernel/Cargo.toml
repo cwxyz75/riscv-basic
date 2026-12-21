@@ -9,6 +9,7 @@ libsys = { path = "../libsys", default-features = false }
 abi = { path = "../abi" }
 proto = { path = "../proto" }
 kcore = { path = "../kcore" }
+falloc = { path = "../falloc" }
 rngcore = { path = "../rngcore" }
 ksys = { path = "../ksys" }
 klock = { path = "../klock" }

@@ -615,7 +615,7 @@ fn replace_wakes_the_waiters_of_the_old_handle_unless_the_negative_control_is_on
         w.ok(nr::HANDLE_REPLACE, [ev, SAME, 0, 0, 0, 0]);
         let n = w.objs.cx().take_notify();
         assert_eq!(
-            n.threads.to_vec(),
+            n.threads.try_to_vec().unwrap(),
             if skip { vec![] } else { vec![9] },
             "skip_forced_touch = {skip}"
         );
