@@ -1,0 +1,129 @@
+//! STR1: the work of the stream calls is in proportion to the bytes they move and independent of how many streams the VMO has (KLIM-style work counts, host).
+//!
+//! (1) The sections of a write of `n` bytes in chunks of at most 64 KiB (the kernel's chunk, `abi::stream::CHUNK`) grow with `n` (the steps one chunk takes are bounded by its pages, not by anything else
+//! the VMO holds), and none copies more than one chunk. (2) With one stream on the VMO and with 10,000, a stream's seek, view, hold lookup and a chunk's write visit **no entry of any map**
+//! (`kcore::fmap::visits`: a lookup by key steps over none), and take the same steps.
+mod common;
+use common::FakeMem;
+use kcore::aspace::{FileAt, Put, VmoRef, Vmos};
+use kcore::frame::FrameDb;
+use kcore::job::{JobId, Jobs, Limits};
+use kcore::Mm;
+
+const CHUNK: usize = 64 * 1024;
+
+struct W {
+    mm: Mm<FakeMem>,
+    vmos: Vmos,
+    jobs: Jobs,
+    id: VmoRef,
+}
+
+fn world() -> W {
+    let mut jobs = Jobs::new();
+    let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let mut vmos = Vmos::new();
+    vmos.reserve_one().unwrap();
+    let id = vmos
+        .create_in(&mut jobs, 1, job, vmos.host_uids(1))
+        .unwrap();
+    vmos.set_resizable(id.id);
+    let mut w = W {
+        mm: Mm {
+            db: FrameDb::new(4000, 200_000),
+            mem: FakeMem::default(),
+        },
+        vmos,
+        jobs,
+        id,
+    };
+    let mut at = FileAt::NEW;
+    while !w
+        .vmos
+        .set_content_size_step(&mut w.mm, &mut w.jobs, id.id, 0, 1, &mut at)
+        .unwrap()
+    {}
+    w
+}
+
+/// The sections one chunk of `n` bytes takes, written at `off`.
+fn sections(w: &mut W, off: Option<u64>, n: usize) -> usize {
+    let data = vec![0x5au8; n];
+    let mut at = FileAt::NEW;
+    let mut k = 0;
+    loop {
+        k += 1;
+        if w.vmos
+            .file_write_step(
+                &mut w.mm,
+                &mut w.jobs,
+                w.id.id,
+                Put {
+                    off,
+                    data: &data,
+                    now: 2,
+                },
+                &mut at,
+            )
+            .unwrap()
+            .is_some()
+        {
+            return k;
+        }
+        assert!(k < 10_000, "a chunk never ends");
+    }
+}
+
+#[test]
+fn the_sections_of_a_write_grow_with_its_bytes() {
+    let mut w = world();
+    let mut last = 0;
+    for pages in [1usize, 4, 16] {
+        let k = sections(&mut w, None, pages * 4096);
+        assert!(
+            k >= last,
+            "{pages} pages took {k} sections, fewer than {last}"
+        );
+        // (a chunk of at most 64 KiB is 16 pages: a bounded number of sections for any chunk, each section's budget being its own)
+        assert!(k <= 16 * pages + 2, "{pages} pages took {k} sections");
+        last = k;
+    }
+    // (a long write is a sequence of chunks, each as the one above: the work is the chunks' sum)
+    let one = sections(&mut w, None, CHUNK);
+    let four: usize = (0..4).map(|_| sections(&mut w, None, CHUNK)).sum();
+    assert!(
+        four <= 4 * one + 4,
+        "four chunks took {four} sections, one took {one}"
+    );
+}
+
+#[test]
+fn a_streams_calls_do_not_depend_on_how_many_streams_the_vmo_has() {
+    let mut cost = Vec::new();
+    for streams in [1usize, 10_000] {
+        let mut w = world();
+        let keys: Vec<u64> = (0..streams)
+            .map(|_| w.vmos.stream_new(w.id.id, 3, 0).unwrap())
+            .collect();
+        let mid = keys[keys.len() / 2];
+        let before = kcore::fmap::visits();
+        let k = sections(&mut w, None, 8192);
+        w.vmos.stream_set_seek(w.id.id, mid, 100);
+        let _ = w.vmos.stream_view(w.id.id, mid).unwrap();
+        w.vmos.stream_seek(w.id.id, mid, 1, 5).unwrap();
+        let _ = w
+            .vmos
+            .stream_hold(w.id.id, mid, |st, _| st.is_free())
+            .unwrap();
+        let walked = kcore::fmap::visits() - before;
+        assert_eq!(
+            walked, 0,
+            "{streams} streams: a call visited {walked} map entries"
+        );
+        cost.push(k);
+    }
+    assert_eq!(
+        cost[0], cost[1],
+        "the write's sections depend on the streams the VMO has"
+    );
+}

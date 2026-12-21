@@ -488,7 +488,10 @@ fn call_section_in<R>(
 /// process table, no `OBJ0`; the memory session alone, a call's (`local` false: a pager need goes to the store's slot) or a local one (the copy sync's, a
 /// look's abandonment). A frame of its own (KT13).
 #[inline(never)]
-fn mem_section<R>(local: bool, f: impl FnOnce(&mut ksys::MemCtx<'_, kmem::DirectMap>) -> R) -> R {
+pub(super) fn mem_section<R>(
+    local: bool,
+    f: impl FnOnce(&mut ksys::MemCtx<'_, kmem::DirectMap>) -> R,
+) -> R {
     let was = irq::save_and_disable();
     let mut mem = if local {
         crate::vmofam::Session::local()
@@ -1739,6 +1742,33 @@ pub(super) fn vmo_read_async_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> 
     .map_err(|e| (e, None, None))?;
     super::pagers::read_request_first_step(made.addr);
     Ok((Some(made.handle.0), None))
+}
+
+/// `stream_create(vmo, flags, seek, job) -> stream` (STR1, OD394), with no `OBJ0` (OMM3): the stream's record made in the VMO's file and its object and handle made in one section of the
+/// caller's `HT` (nothing made on an error). A frame of its own (KT13).
+#[inline(never)]
+pub(super) fn stream_create_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
+    let made = call_section(cx, (true, Sp::None), |c| {
+        let handles = c.handles.ok_or(Status::BadState)?;
+        ksys::stream::create_in(&mut c.objs, (handles, c.job), &mut *c.mem, &a)
+    })
+    .map_err(|e| (e, None, None))?;
+    Ok((Some(made.0), None))
+}
+
+/// `stream_seek(stream, whence, offset) -> position` and `stream_set_flags(stream, flags)` (STR1): the stream's own words, changed in one section of its VMO's family. A frame of its
+/// own (KT13).
+#[inline(never)]
+pub(super) fn stream_word_call(cx: &mut super::call::CallCx, seek: bool, a: [u64; 6]) -> Reply {
+    call_section(cx, (false, Sp::None), |c| {
+        let handles = c.handles.ok_or(Status::BadState)?;
+        if seek {
+            ksys::stream::seek_in(&c.objs, handles, &mut *c.mem, &a).map(|p| (Some(p), None))
+        } else {
+            ksys::stream::set_flags_in(&c.objs, handles, &mut *c.mem, &a).map(|()| (None, None))
+        }
+    })
+    .map_err(|e| (e, None, None))
 }
 
 /// `pager_create() -> (pager, channel)` (MM9), with no `OBJ0` (OMM3): the caller's `HT` for the call (its two inserts, and the pager listed under its job before

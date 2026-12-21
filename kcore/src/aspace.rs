@@ -20,6 +20,9 @@ use crate::vmofam::Sec;
 use crate::Mm;
 use falloc::Reserved;
 
+mod file;
+pub use file::{FileAt, FileRec, Put};
+
 /// Pages in a large page (a level-1 leaf of Sv39) and the block of a LARGE VMO (T318, KERNEL-V1-SPEC 4.3 as amended 2026-12-01).
 pub const BLOCK_PAGES: u64 = 512;
 /// Bytes in a large page.
@@ -517,6 +520,8 @@ pub enum VmoError {
     ReadOnly,
     /// A decommit of a pager's VMO kept pages that are dirty or in transit (T317); the clean ones went: BAD_STATE.
     Unclean,
+    /// The VMO has no content size (a stream is made over a VMO that has one), or is not one that can have one (a pager's, a DMA, a LARGE VMO): STR1.
+    NotFile,
 }
 
 /// What a walk through a family found.
@@ -1093,22 +1098,25 @@ pub struct RangeStep {
     pub err: Option<VmoError>,
 }
 
-/// `Vmo::restore`: a shrink under way's size and `inherit` to go back to, packed in two words (`pages` `u64::MAX` for none: no VMO has that many pages),
-/// not an `Option` of a pair (three words), so that a VMO's slot keeps its size with the walker beside it (KT13, OMM2: the slot is built in a frame of its
-/// own, `SlotTable::push_vacant`, which must stay under the stack-frame bound).
+/// `Vmo::restore`: a shrink under way's size and `inherit` to go back to, packed in two 32-bit words (`pages` `u32::MAX` for none: a VMO has at most `abi::user::TOP / 4096`,
+/// 2^26, pages, so both fit), not an `Option` of a pair, so that a VMO's slot keeps its size with the walker and the file record beside it (KT13, OMM2, STR1: the slot is built
+/// in a frame of its own, `SlotTable::push_vacant`, which must stay under the stack-frame bound).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Restore(u64, u64);
+struct Restore(u32, u32);
 
 impl Restore {
-    const NONE: Restore = Restore(u64::MAX, 0);
+    const NONE: Restore = Restore(u32::MAX, 0);
 
     fn of(pages: u64, inherit: u64) -> Restore {
-        debug_assert!(pages != u64::MAX, "a VMO of u64::MAX pages");
-        Restore(pages, inherit)
+        debug_assert!(pages < u64::from(u32::MAX), "a VMO of 2^32 pages");
+        Restore(
+            u32::try_from(pages).unwrap_or(u32::MAX.saturating_sub(1)),
+            u32::try_from(inherit).unwrap_or(u32::MAX.saturating_sub(1)),
+        )
     }
 
     fn get(self) -> Option<(u64, u64)> {
-        (self.0 != u64::MAX).then_some((self.0, self.1))
+        (self.0 != u32::MAX).then_some((u64::from(self.0), u64::from(self.1)))
     }
 
     fn take(&mut self) -> Option<(u64, u64)> {
@@ -1261,6 +1269,9 @@ struct Vmo {
     /// is the empty name, which every VMO starts with: a name is a heap cell of its own (32 bytes) made by the first `set_name`, so that a VMO's slot, which a family
     /// of one VMO holds in a chunk of its own and which the table builds in a frame of its own (KT13), stays the size it was.
     name: Option<crate::fbox::FBox<crate::name::DisplayName>>,
+    /// A file VMO's content size, its time of change and its append hold (STR1, `file.rs`): made the first time a content size is set; `None` is a VMO with none, which
+    /// behaves as before. A heap cell the VMO's record pays for (`job::VMO_RECORD_BYTES`), so the slot keeps its size.
+    file: Option<crate::fbox::FBox<FileRec>>,
 }
 
 /// `Vmo::walk`: the source of a `pager_supply` under way (T305 B): its pages are holes between the supply's phases, which run in two families'
@@ -4632,6 +4643,7 @@ impl Vmos {
             exec_view: false,
             pend: Pend::None,
             name: None,
+            file: None,
         })
     }
 
@@ -4683,6 +4695,7 @@ impl Vmos {
             exec_view: false,
             pend: Pend::None,
             name: None,
+            file: None,
         })
     }
 
@@ -7151,6 +7164,7 @@ impl Vmos {
             exec_view: false,
             pend: Pend::None,
             name: None,
+            file: None,
         })
     }
 
@@ -9671,6 +9685,10 @@ impl Vmos {
             }
             v.pages = new;
             v.set_inherit(v.inherit.min(new));
+            // (STR1: the content is never longer than the VMO; a shrink cuts it, in the hold that cuts the size)
+            if let Some(f) = v.file.as_deref_mut() {
+                f.content = f.content.min(new.saturating_mul(PAGE_SIZE));
+            }
         }
         if first < end {
             v.kept = false;

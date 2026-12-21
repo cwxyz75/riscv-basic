@@ -82,6 +82,9 @@ pub enum Kind {
     Pi(Key),
     /// A thread held off by a walk lends to the walker (OD284).
     Fence,
+    /// The first waiter of a hold (STR1: the append hold of a file's VMO, the seek hold of a stream) lends to the thread that has it, at the best priority among
+    /// all the waiters (`DonateNode::lift`): one edge a hold, whatever the number of waiters (`kcore::hold`).
+    Hold,
 }
 
 /// A thread's one out-edge.
@@ -95,6 +98,10 @@ pub struct Out {
 pub struct DonateNode {
     base: Prio,
     eff: Prio,
+    /// A priority the thread is lifted to for as long as it is the first waiter of a hold (STR1, `kcore::hold`): the best priority of everyone waiting behind it,
+    /// kept as one number so that the hold lends through one edge, not one for each waiter. 0: none. Set and cleared by the hold's owner, which holds the
+    /// hold's lock (`set_lift`).
+    lift: Prio,
     /// The longest chain of donors below this thread (0: none): a donor's height plus one, the largest.
     h: u8,
     out: Option<Out>,
@@ -122,6 +129,7 @@ impl DonateNode {
         DonateNode {
             base,
             eff: base,
+            lift: 0,
             h: 0,
             out: None,
             call: 0,
@@ -224,7 +232,7 @@ impl DonateNode {
         } else {
             (63 - self.mask.leading_zeros()) as Prio
         };
-        let eff = self.base.max(top);
+        let eff = self.base.max(top).max(self.lift);
         let h = if self.hmask == 0 {
             0
         } else {
@@ -1024,6 +1032,30 @@ pub fn set_base_begin<G: Graph>(g: &G, tid: Tid, base: Prio, sink: &mut dyn FnMu
     }
 }
 
+/// Thread `tid` is lifted to at least `lift` (0: no lift) as the first waiter of a hold (STR1): its effective priority is the largest of its base, what is donated
+/// to it and the lift, and the change is walked to the thread it lends to. A thread that is not in the graph is left alone.
+pub fn set_lift_begin<G: Graph>(g: &G, tid: Tid, lift: Prio, sink: &mut dyn FnMut(Change)) -> Walk {
+    let Some(s) = g.slot(tid) else {
+        return Walk::none();
+    };
+    let mut n = s.node.lock();
+    n.lift = lift;
+    let changed = n.recompute(&s.side);
+    let (eff, next) = (n.eff, n.next(&s.side));
+    drop(n);
+    if changed.0 {
+        sink(Change { tid, eff });
+        Walk::carry(tid, next)
+    } else {
+        Walk::none()
+    }
+}
+
+/// [`set_lift_begin`] to the end of the walk.
+pub fn set_lift<G: Graph>(g: &G, tid: Tid, lift: Prio, sink: &mut dyn FnMut(Change)) {
+    set_lift_begin(g, tid, lift, sink).run(g, sink);
+}
+
 /// [`set_base_begin`] to the end of the walk.
 pub fn set_base<G: Graph>(g: &G, tid: Tid, base: Prio, sink: &mut dyn FnMut(Change)) {
     set_base_begin(g, tid, base, sink).run(g, sink);
@@ -1166,6 +1198,7 @@ pub mod host {
 pub fn audit<G: Graph>(g: &G, tids: &[Tid]) -> Result<(), String> {
     struct Snap {
         base: Prio,
+        lift: Prio,
         eff: Prio,
         h: u8,
         out: Option<Out>,
@@ -1188,6 +1221,7 @@ pub fn audit<G: Graph>(g: &G, tids: &[Tid]) -> Result<(), String> {
             t,
             Snap {
                 base: n.base,
+                lift: n.lift,
                 eff: n.eff,
                 h: n.h,
                 out: n.out,
@@ -1216,7 +1250,7 @@ pub fn audit<G: Graph>(g: &G, tids: &[Tid]) -> Result<(), String> {
         let mut want_donors = [0u32; PRIOS];
         let mut want_h = [0u32; HEIGHTS];
         let mut edges = 0u32;
-        let mut want_eff = n.base;
+        let mut want_eff = n.base.max(n.lift);
         let mut want_height = 0u8;
         for (d, dn) in &snaps {
             if dn.out.is_none_or(|o| o.to != *t) {

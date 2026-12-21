@@ -17,7 +17,7 @@ import os, re, sys
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 DOC = os.path.join(ROOT, "docs/reference/SYSCALLS.md")
 TSV = os.path.join(ROOT, "docs/reference/syscall-tests.tsv")
-SUITES = ["init/src/bin/suite.rs", "init/src/net_tests.rs"]
+SUITES = ["init/src/bin/suite.rs", "init/src/net_tests.rs", "init/src/stream_tests.rs"]
 HOST_COVERS = {
     # AVR2: the machine cannot make the kernel run out of room for an object or for the room of a result; the host's tests make exactly that (the registry's cap, a failing allocation in turn)
     ("vmo_read_async", "NO_MEMORY"): "host:ksys/tests/aread_calls.rs::vmo_read_async_errors_in_order_and_makes_nothing",

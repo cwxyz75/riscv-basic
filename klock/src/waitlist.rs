@@ -14,6 +14,7 @@
 use core::marker::PhantomData;
 use core::ptr::NonNull;
 use kcore::fence::{FenceSleeper, Sleepers};
+use kcore::hold::{HoldWaiter, Queue};
 use kcore::pager::{Field, ListNode, PagerIndex, WaitHead, WaitNode, Waiters};
 use kcore::sched::Tid;
 
@@ -136,6 +137,38 @@ impl<'h, N: ListNode> WaitList<'h, N> {
         n.set_prev(0);
         n.set_next(0);
         n.set_linked(false);
+    }
+}
+
+/// The waiters of a hold (STR1, `kcore::hold`): an ordered list, linked at the back, the first taken off at a hand-over. The head's two words are the hold's own (`HoldRec::head`), under the
+/// lock the hold names (the family's `VMO` for a file's append hold and a stream's seek hold).
+impl Queue for WaitList<'_, HoldWaiter> {
+    type Id = NodeRef<HoldWaiter>;
+
+    fn first(&self) -> Option<Self::Id> {
+        self.head_node()
+    }
+
+    fn who(&self, id: Self::Id) -> (Tid, u8) {
+        let n = self.at(id);
+        (n.tid(), n.prio())
+    }
+
+    fn link_back(&mut self, id: Self::Id) {
+        WaitList::link_back(self, id);
+    }
+
+    fn unlink(&mut self, id: Self::Id) {
+        self.unlink_node(id);
+    }
+
+    fn grant(&mut self, id: Self::Id) {
+        // (the last touch: the waiter may free the node as soon as it reads this)
+        self.at(id).set_granted();
+    }
+
+    fn abolish(&mut self, id: Self::Id) {
+        self.at(id).set_gone();
     }
 }
 

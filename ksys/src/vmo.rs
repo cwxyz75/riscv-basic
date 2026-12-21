@@ -747,7 +747,7 @@ fn vmo_rw_in<M: PhysMem>(
 /// land), and otherwise marks the VMO written for good, so that no mapping of it is made executable by a job under the policy (`process_map`, `process_protect`). One
 /// read of the lock-free policy and one constant-time look at the VMO; a job that is not under the policy changes nothing. A frame of its own (KT13).
 #[inline(never)]
-fn write_claim<M: PhysMem>(
+pub fn write_claim<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     id: VmoRef,
     job: JobId,
@@ -802,6 +802,8 @@ pub(crate) fn write_status(e: kcore::aspace::VmoError) -> Status {
         // (OD213 (9): a read-only child's handle has no WRITE, so this is not reached through the call)
         E::ReadOnly => Status::AccessDenied,
         E::NoMemory => Status::NoMemory,
+        // (not reached: the store's `write` is not a file's)
+        E::NotFile => Status::BadState,
         // (not reached: the store's write returns none of these; NO_MEMORY as before)
         E::Fixed
         | E::NotResizable
@@ -834,6 +836,7 @@ pub(crate) fn read_status(e: kcore::aspace::VmoError) -> Status {
         | E::NotCopyable
         | E::NotCommitted
         | E::ReadOnly
+        | E::NotFile
         | E::Unclean => Status::InvalidArgs,
     }
 }
