@@ -24,7 +24,7 @@ kept by structure: **only the `falloc` crate declares `extern crate alloc`**, an
 
 It runs in the commit hook (`scripts/hooks/pre-commit`, beside format, the docs check and clippy), in the feature gate (`make feature`: the `alloc-check` target, which CI runs as a step of its `docs` job, so that it never skips) and
 by hand (`python3 scripts/alloc_check.py [--report]`; `--self-test` plants each fault in a temporary tree and checks that each one fails, and runs in `make docs-check`).
-The list goes to `main` with `falloc-core` and `falloc` (FA13) empties it; the check then passes strictly.
+The list goes to `main` with `falloc-core` and the `falloc` epic (FA13) empties it; the check then passes strictly. A row names the ticket that converts it, which must be a work item. A path dependency that is not a workspace member, or a target table that names loom or shuttle in a form other than `cfg(loom)`, `cfg(shuttle)` or `cfg(any(...))` of them, is refused. Every file under `daemons/src` must be a daemon or be included by one with `#[path]`; the package has no lib target. `daemons/rust-toolchain.toml` must equal `init/`'s.
 
 ## The calls that hand out `alloc` types
 
@@ -36,9 +36,9 @@ allocates infallibly later. The check finds the three names as words in a file. 
 ## The third-party whitelist
 
 One line per crate: name, version (the line is stale when `Cargo.lock` moves), and why a daemon may link it: "no alloc", or what it allocates and why that is acceptable.
-`Cargo.lock` lists a crate's dependencies for every target, so a crate that only another target needs (here `libc`, through `cpufeatures`) is listed too.
+A crate a workspace manifest in the closure asks for directly carries `[direct: default-features=on|off features=a,b|none]`, the request its reason was written for (a manifest that asks for more fails the check). `Cargo.lock` lists a crate's dependencies for every target, so a crate that only another target needs (here `libc`, through `cpufeatures`) is listed too.
 
-- `scrypt 0.11.0` — allocates: about 16 MiB, infallibly, on every password check, whatever its features. Not acceptable in the end; it is the password check of the `auth` crate (authd's, and the login's through `session.rs`), and FA8 replaces it with our own ROMix over a buffer authd reserves at startup. FA8 takes it and its tree off this list
+- `scrypt 0.11.0` — [direct: default-features=off features=none] allocates: about 16 MiB, infallibly, on every password check, whatever its features. Not acceptable in the end; it is the password check of the `auth` crate (authd's, and the login's through `session.rs`), and FA8 replaces it with our own ROMix over a buffer authd reserves at startup. FA8 takes it and its tree off this list
 - `pbkdf2 0.12.2` — no alloc (default features off); scrypt's tree, leaves with it (FA8)
 - `hmac 0.12.1` — no alloc; scrypt's tree (FA8)
 - `sha2 0.10.9` — no alloc; scrypt's tree (FA8)

@@ -10,7 +10,7 @@
 set -eu
 root="$(cd "$(dirname "$0")/.." && pwd)"
 dir=init
-if [ "$1" = "-C" ]; then
+if [ "${1:-}" = "-C" ]; then
     dir="$2"
     shift 2
 fi
@@ -22,6 +22,7 @@ if ! rustup toolchain list | grep -q "^$pin" || ! rustup component list --toolch
 fi
 cmd="$1"
 shift
+# (`build` passes its arguments to both packages: give it none that name one, such as `--bin`)
 if [ "$cmd" = build ] && [ "$dir" = init ]; then
     (cd "$root/init" && cargo build --locked "$@")
     dir=daemons

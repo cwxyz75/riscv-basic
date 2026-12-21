@@ -30,6 +30,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ALLOW = os.path.join("docs", "reference", "ALLOC-ALLOW.md")
 PACKAGE = "daemons"  # the package whose closure is checked
 EXEMPT = "falloc"  # the one crate that may declare `extern crate alloc`
+SKIP_CFG = re.compile(r"^cfg\(\s*(?:(?:loom|shuttle)|any\(\s*(?:loom|shuttle)(?:\s*,\s*(?:loom|shuttle))*\s*,?\s*\))\s*\)$")
 SKIP_TARGETS = ("loom", "shuttle")  # a `[target.'cfg(...)'.dependencies]` table that names one of these is not linked into the user target
 
 # ---------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -250,21 +251,22 @@ def strip_rust(src, strings=True):
                 else:
                     out.append("\n" if src[i] == "\n" else "")
                     i += 1
-        elif strings and c == "r" and re.match(r'r#*"', src[i : i + 40]) and not (i and (src[i - 1].isalnum() or src[i - 1] == "_") and src[i - 1] != "b"):
+        elif c == "r" and re.match(r'r#*"', src[i : i + 40]) and not (i and (src[i - 1].isalnum() or src[i - 1] == "_") and src[i - 1] != "b"):
             h = len(re.match(r"r(#*)", src[i:]).group(1))
             end = src.find('"' + "#" * h, i + 2 + h)
             end = n if end < 0 else end + 1 + h
-            out.append("\n" * src.count("\n", i, end))
+            out.append("\n" * src.count("\n", i, end) if strings else src[i:end])
             i = end
-        elif strings and c == '"':
+        elif c == '"':
             j = i + 1
             while j < n and src[j] != '"':
                 j += 2 if src[j] == "\\" else 1
-            out.append("\n" * src.count("\n", i, j))
+            out.append("\n" * src.count("\n", i, j) if strings else src[i : j + 1])
             i = j + 1
-        elif strings and c == "'":
+        elif c == "'":
             m = re.match(r"'(?:\\[^']*|[^\\'])'", src[i : i + 14])
             if m:  # a character literal; otherwise a lifetime
+                out.append("" if strings else m.group(0))
                 i += m.end()
             else:
                 out.append(c)
@@ -326,6 +328,10 @@ def module_files(top):
 # The workspace and the closure.
 
 
+class Refuse(Exception):
+    """A manifest the check cannot read safely: refused, not guessed."""
+
+
 class Workspace:
     def __init__(self, root):
         self.root = root
@@ -344,21 +350,27 @@ class Workspace:
         man = self.crates[name]["man"]
         out = list(man.get("dependencies", {}).items())
         for cfg, tab in man.get("target", {}).items():
-            if any(w in cfg for w in SKIP_TARGETS):
+            if SKIP_CFG.match(cfg):
                 continue
+            if any(w in cfg for w in SKIP_TARGETS):
+                raise Refuse("alloc_check: %s: the target table `%s` names loom or shuttle in a form the check does not skip (only `cfg(loom)`, `cfg(shuttle)` and `cfg(any(...))` of them): write it so" % (name, cfg))
             out += list(tab.get("dependencies", {}).items())
         res = []
         for key, d in out:
             d = {"version": d} if isinstance(d, str) else d
             if d.get("workspace"):
-                raise SystemExit("alloc_check: %s: `workspace = true` dependency %s is not supported" % (name, key))
-            res.append((d.get("package", key), key, d))
+                raise Refuse("alloc_check: %s: `workspace = true` dependency %s is not supported" % (name, key))
+            pkg = d.get("package", key)
+            if "path" in d and pkg not in self.crates:
+                raise Refuse("alloc_check: %s: the path dependency `%s` is not a workspace member, so the check cannot read it" % (name, key))
+            res.append((pkg, key, d))
         return res
 
     def closure(self, top):
         """Workspace crates reachable from `top` with their features resolved, and the third-party package names they ask for."""
         want = {top: (set(), True)}  # crate -> (features asked for, default features on)
         third, enabled = set(), {}
+        self.sigs = {}
         changed = True
         while changed:
             changed = False
@@ -409,6 +421,8 @@ class Workspace:
                             changed = True
                     else:
                         third.add(pkg)
+                        sig = "default-features=%s features=%s" % ("on" if d.get("default-features", True) else "off", ",".join(sorted(d.get("features", []))) or "none")
+                        self.sigs.setdefault(pkg, set()).add(sig)
         return want, third
 
     def third_party(self, names):
@@ -478,7 +492,20 @@ def check(root, report=False):
         return ["the workspace has no `%s` package" % PACKAGE], rep
     white, nycrates, nydaemons, table, bad = parse_allow(root)
     errs += bad
+    for n_, why in list(nycrates.items()) + list(nydaemons.items()):
+        ids = re.findall(r"\b[A-Z]{1,5}\d+\b", why)
+        wdir = os.path.join(root, "work")
+        if not ids:
+            errs.append("not-yet row `%s` names no ticket (the one that converts it)" % n_)
+        elif os.path.isdir(wdir):
+            for i_ in ids:
+                if not os.path.exists(os.path.join(wdir, i_ + ".md")):
+                    errs.append("not-yet row `%s` names %s, which is not a work item (work/%s.md)" % (n_, i_, i_))
     rel = lambda p: os.path.relpath(p, root)
+
+    pins = [os.path.join(root, d, "rust-toolchain.toml") for d in ("init", PACKAGE)]
+    if all(os.path.exists(x) for x in pins) and read(pins[0]) != read(pins[1]):
+        errs.append("daemons/rust-toolchain.toml differs from init/rust-toolchain.toml: `scripts/user_cargo.sh` installs init's pin, so the two must be the same file")
 
     # 1. the workspace crates in the closure
     want, third = ws.closure(PACKAGE)
@@ -488,7 +515,11 @@ def check(root, report=False):
     for c in members:
         if c == EXEMPT:
             continue
-        files = list(rust_files(os.path.join(ws.crates[c]["dir"], "src")))
+        cdir = ws.crates[c]["dir"]
+        files = list(rust_files(os.path.join(cdir, "src")))
+        lib = ws.crates[c]["man"].get("lib", {}).get("path")
+        if lib and os.path.join(cdir, lib) not in files:
+            files += list(rust_files(os.path.dirname(os.path.join(cdir, lib))))
         alloc, hatch, _ = scan(files)
         linking[c] = alloc
         if alloc and c not in nycrates:
@@ -507,8 +538,18 @@ def check(root, report=False):
         errs.append("`%s` is the one crate that links alloc by design; it is not on the not-yet list" % EXEMPT)
 
     # 2. the daemons' own files
-    bins = sorted(rust_files(os.path.join(ws.crates[PACKAGE]["dir"], "src", "bin")))
+    pdir = ws.crates[PACKAGE]["dir"]
+    bins = sorted(rust_files(os.path.join(pdir, "src", "bin")))
     names = set()
+    pman = ws.crates[PACKAGE]["man"]
+    if "lib" in pman or "bin" in pman or os.path.exists(os.path.join(pdir, "src", "lib.rs")) or os.path.exists(os.path.join(pdir, "src", "main.rs")):
+        errs.append("the `%s` package is its binaries in src/bin and the modules they include with `#[path]`: no `[lib]`, `[[bin]]`, src/lib.rs or src/main.rs" % PACKAGE)
+    reached = set()
+    for b in bins:
+        reached.update(module_files(b))
+    for f in rust_files(os.path.join(pdir, "src")):
+        if f not in reached:
+            errs.append("%s is not a daemon and no daemon includes it with `#[path]` (a plain `mod x;` is not followed): the check could not read what links it" % rel(f))
     for b in bins:
         d = os.path.splitext(os.path.basename(b))[0]
         names.add(d)
@@ -542,6 +583,11 @@ def check(root, report=False):
         elif w[0] != ver:
             errs.append("third-party crate `%s` is at %s in Cargo.lock and the whitelist of %s says %s: look at what changed, then write the new version" % (name, ver, ALLOW, w[0]))
     rep[0] = "closure of %s: %d workspace crates, %d third-party packages" % (PACKAGE, len(members), len(pk))
+    for name, sigs in sorted(ws.sigs.items()):
+        why = white.get(name, ("", ""))[1]
+        for sig in sorted(sigs):
+            if name in white and "[direct: %s]" % sig not in why:
+                errs.append("third-party crate `%s` is asked for with %s and its whitelist line of %s does not say `[direct: %s]`: the line's reason (no alloc) holds for the features it was written for" % (name, sig, ALLOW, sig))
     have = {n for n, _ in pk}
     for n in sorted(white):
         if n not in have:
@@ -585,7 +631,7 @@ ALLOW_MD = """# The allow-list
 
 ## The third-party whitelist
 
-- `tp 1.2.3` \u2014 no alloc
+- `tp 1.2.3` \u2014 [direct: default-features=off features=none] no alloc
 - `tpleaf 0.1.0` \u2014 no alloc
 
 ## Not yet converted
@@ -612,19 +658,30 @@ def build(root, fault=None):
     members = ["daemons", "falloc", "good", "old", "bad", "gated"]
     w("Cargo.toml", "[workspace]\nmembers = [%s]\n" % ", ".join('"%s"' % m for m in members))
     lock = LOCK
-    deps = '\ngood = { path = "../good" }\nfalloc = { path = "../falloc" }\nold = { path = "../old" }\ntp = "1"\n'
+    deps = '\ngood = { path = "../good" }\nfalloc = { path = "../falloc" }\nold = { path = "../old" }\ntp = { version = "1", default-features = false }\n'
     deps += 'gated = { path = "../gated", default-features = false }\n'
-    tables = "\n[target.'cfg(loom)'.dependencies]\nunlisted = \"9\"\n\n[dev-dependencies]\nbad = { path = \"../bad\" }\n"
+    tables = "\n[target.'cfg(any(loom, shuttle))'.dependencies]\nunlisted = \"9\"\n\n[target.'cfg(loom)'.dependencies]\nunlisted = \"9\"\n\n[dev-dependencies]\nbad = { path = \"../bad\" }\n"
     allow = ALLOW_MD
     d1 = "#![no_std]\nuse falloc::FVec;\nfn main() {}\n"
     d2 = 'extern crate alloc;\n#[path = "../m.rs"]\nmod m;\nfn main() { x.or_abort(); }\n'
     m = "// alloc:: in prose and \"alloc::vec\" in a string are nothing\nuse core::alloc::Layout;\n"
     good = "use falloc::FVec;\npub fn f() { let _ = core::alloc::Layout::new::<u8>(); }\n"
     gated_dep = '[dependencies]\nbad = { path = "../bad", optional = true }\n\n[features]\ndefault = []\nheap = ["dep:bad"]\n'
+    if fault == "not-loom":
+        tables += "\n[target.'cfg(not(loom))'.dependencies]\nbad = { path = \"../bad\" }\n"
+    if fault == "ghost":
+        deps += 'ghost = { path = "../ghost" }\n'
+    if fault == "tp-features":
+        deps = deps.replace('tp = { version = "1", default-features = false }', 'tp = { version = "1", default-features = false, features = ["std"] }')
+    if fault == "left-closure":
+        deps = deps.replace('old = { path = "../old" }\n', "")
+    if fault in ("feature-slash", "feature-weak"):
+        deps = deps.replace('default-features = false }\n', 'features = ["heap"] }\n', 1) if False else deps.replace('gated = { path = "../gated", default-features = false }', 'gated = { path = "../gated", features = ["heap"] }')
+        gated_dep = '[dependencies]\nbad = { path = "../bad", optional = true }\n\n[features]\nheap = ["%s"]\n' % ("bad/extra" if fault == "feature-slash" else "bad?/extra")
     if fault == "alloc-crate":
         deps += 'bad = { path = "../bad" }\n'
     if fault == "feature-on":
-        deps = deps.replace('default-features = false }', 'features = ["heap"] }')
+        deps = deps.replace('gated = { path = "../gated", default-features = false }', 'gated = { path = "../gated", features = ["heap"] }')
     if fault == "unlisted-tp":
         deps += 'unlisted = "9"\n'
         lock = lock.replace(' "tpleaf",\n', ' "tpleaf",\n "unlisted",\n')
@@ -639,10 +696,15 @@ def build(root, fault=None):
         d1 = '#[path = "../m.rs"]\nmod m;\n' + d1
     if fault == "hatch":
         d1 += "fn g(v: &ChunkVec<u8>) { let _ = v.try_to_vec(); }\n"
+    if fault == "string-comment":
+        d1 = '#[path = "../m.rs"]\nmod m;\n' + d1
+        m += "use alloc::vec::Vec;\n"
+        d1 = d1.replace("fn main() {}", 'fn main() { let _s = "a/*b"; }')
+        d1 = '#![no_std]\nfn first() { let _s = "a/*b"; }\n' + d1
     if fault == "stale-crate":
         allow = allow.replace("- crate `old` \u2014 FA99\n", "- crate `old` \u2014 FA99\n- crate `good` \u2014 FA97\n")
     if fault == "stale-daemon":
-        d2 = "fn main() { x.or_abort(); }\n"
+        d2 = '#[path = "../m.rs"]\nmod m;\nfn main() { x.or_abort(); }\n'
     if fault == "or-abort-rise":
         d2 += "fn h() { y.or_abort(); }\n"
     if fault == "or-abort-fall":
@@ -655,6 +717,11 @@ def build(root, fault=None):
     w("daemons/src/bin/d1.rs", d1)
     w("daemons/src/bin/d2.rs", d2)
     w("daemons/src/m.rs", m)
+    if fault == "unreached":
+        w("daemons/src/extra.rs", "pub fn f() {}\n")
+    if fault == "pins":
+        w("init/rust-toolchain.toml", 'channel = "a"\n')
+        w("daemons/rust-toolchain.toml", 'channel = "b"\n')
     w("falloc/Cargo.toml", '[package]\nname = "falloc"\nversion = "0.1.0"\n')
     w("falloc/src/lib.rs", "extern crate alloc;\npub struct FVec;\n")
     w("good/Cargo.toml", '[package]\nname = "good"\nversion = "0.1.0"\n\n[dependencies]\nfalloc = { path = "../falloc" }\n')
@@ -675,7 +742,10 @@ def self_test():
     def run(fault):
         with tempfile.TemporaryDirectory() as t:
             build(t, fault)
-            return check(t)[0]
+            try:
+                return check(t)[0]
+            except Refuse as e:
+                return [str(e)]
 
     def expect(fault, needle):
         nonlocal ok
@@ -690,6 +760,15 @@ def self_test():
 
     expect(None, None)  # the clean tree passes: prose, strings, `core::alloc`, a `cfg(loom)` dependency, a dev-dependency and an unset feature are nothing
     expect("alloc-crate", "crate `bad` links alloc")
+    expect("not-loom", "names loom or shuttle in a form")  # `cfg(not(loom))` is linked: refused, not skipped (only `cfg(loom)`, `cfg(shuttle)` and `any` of them are)
+    expect("ghost", "not a workspace member")
+    expect("tp-features", "[direct: default-features=off features=std]")
+    expect("left-closure", "not-yet crate `old` is not in the daemons' closure")
+    expect("feature-slash", "crate `bad` links alloc")  # `dep/feature` turns an optional dependency on
+    expect("feature-weak", None)  # `dep?/feature` does not
+    expect("string-comment", "daemon `d1` links alloc")  # `/*` in a string is not a comment that hides a `#[path]` module
+    expect("unreached", "no daemon includes it")
+    expect("pins", "differs from init/rust-toolchain.toml")
     expect("feature-on", "crate `bad` links alloc")
     expect("unlisted-tp", "`unlisted 9.9.9`")
     expect("tp-version", "`tp` is at 1.2.4")
@@ -731,7 +810,11 @@ def main(argv):
     if argv[1:] not in ([], ["--report"]):
         print(__doc__)
         return 2
-    errs, rep = check(ROOT, report=bool(argv[1:]))
+    try:
+        errs, rep = check(ROOT, report=bool(argv[1:]))
+    except Refuse as e:
+        print(e)
+        return 1
     for line in rep if argv[1:] else [r for r in rep if r.startswith("note")]:
         print(line)
     if errs:
