@@ -65,7 +65,8 @@ pub const VMO_RECORD_BYTES: u64 = 4480 + HOLD_NODE_BYTES;
 /// 1024 to 1024 + [`HOLD_NODE_BYTES`] (STR14: the stream's seek-hold node).
 pub const STREAM_RECORD_BYTES: u64 = 1024 + HOLD_NODE_BYTES;
 /// What a hold's node in the donation graph holds of the heap (STR14), as the allocator charges it: its slot in the graph (the node's lock and body, in a box of its own) and its record
-/// in the table of hold nodes. An upper bound the kernel asserts at build time (`kernel/src/thread.rs`); the host's graph keeps its nodes elsewhere, so `kcore/tests/record_bytes.rs`
+/// in the table of hold nodes (`klock::holdtab::node_bytes`). The size as measured, which the kernel asserts equal at build time (`kernel/src/thread.rs`: the slot's charged size and the
+/// record's, 512 and 16); the host's graph keeps its nodes elsewhere, so `kcore/tests/record_bytes.rs`
 /// measures the records without them and this is the bound's own part.
 pub const HOLD_NODE_BYTES: u64 = 528;
 /// What the kernel's directory keeps for one job slot beyond the [`JobSlot`] itself: the job's lock and body (`klock::Spin<JobBody>`, class `JOB`), as an upper
