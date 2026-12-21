@@ -1164,10 +1164,23 @@ pub(super) fn set_size_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply 
         return bad(e);
     }
     let r = set_size_steps(id, a[1]);
+    if r.is_ok() {
+        grant_wake(id);
+    }
     crate::vmofam::release_vmo(id);
     match r {
         Ok(()) => Ok((None, None)),
         Err(e) => bad(e),
+    }
+}
+
+/// The server's own growth raised the limit: the writers waiting for a grant the new limit covers go on (STR2). A frame of its own (KT13).
+#[inline(never)]
+fn grant_wake(id: kcore::aspace::VmoRef) {
+    let mut mem = crate::vmofam::Session::local();
+    let e = ksys::pager::grant_ending_of(&mut mem, id);
+    if let (Some(e), Some(mut env)) = (e, super::pagers::KernelEnv::new()) {
+        ksys::pager::end_waits(&mut env, &e);
     }
 }
 

@@ -865,6 +865,8 @@ fn fail_range<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     a: &[u64; 6],
 ) -> Result<(PagerRef, kcore::aspace::VmoRef, u64, u64), Status> {
+    // (the handles first, whatever the kind: the documented order)
+    range_handles(caller, a)?;
     match a[5] {
         0 | abi::pager::READ => range(caller, mem, a),
         abi::pager::GRANT => grant_range(caller, mem, a),
@@ -2377,6 +2379,10 @@ pub fn grant_wait_begin<M: PhysMem, E: Env + ?Sized>(
         if !p.alive || p.id != u64::from(need.pager) {
             return Begin::Failed(Status::PeerClosed);
         }
+        // (a pager that became a swap area after it named the file: its flush is the area's, which no grant request goes through)
+        if p.area.is_some() {
+            return Begin::Failed(Status::BadState);
+        }
         // (the look and the link are one hold of the pager's lock, as `kcore/tests/grant_loom.rs` models; its negative control `fault-grant-link-after-check` links in a second hold)
         let needed = mem
             .fam(need.vmo)
@@ -2462,6 +2468,27 @@ pub fn pager_grant_in<M: PhysMem>(
             result: kcore::pager::encode(Ok(())),
         },
     ))
+}
+
+/// The grant waits of file VMO `vmo` its present limit covers (STR2): after the server's own `vmo_set_content_size` raised the limit, a writer waiting for a grant must go on, as after `pager_grant`.
+/// `None` when no pager allows the VMO's growth. The caller ends them with no section open (`end_waits`). A frame of its own (KT13).
+#[inline(never)]
+pub fn grant_ending_of<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    vmo: kcore::aspace::VmoRef,
+) -> Option<Ending> {
+    let f = mem.fam(vmo);
+    let granter = f.vmos.granter_of(vmo.id);
+    let limit = f.vmos.file_limit(vmo.id);
+    mem.end();
+    let (_, _, obj) = granter?;
+    Some(Ending {
+        obj: obj?,
+        vmo,
+        first: GRANT_KEY,
+        end: GRANT_KEY.saturating_add(limit? / 4096),
+        result: kcore::pager::encode(Ok(())),
+    })
 }
 
 /// `pager_revoke(pager, vmo, offset) -> limit`: the limit lowered to `offset` and no lower than the content size rounded up to a page (it never raises it, and never waits for a writer). Errors

@@ -265,6 +265,10 @@ impl W {
         out
     }
 
+    fn vmos_ref(&self, id: u64) -> kcore::aspace::VmoRef {
+        self.vmos.vr(id)
+    }
+
     fn limit(&self, id: u64) -> u64 {
         self.vmos.file_limit(id).unwrap()
     }
@@ -522,4 +526,27 @@ fn the_calls_check_their_arguments() {
         w.call(|c, m| pager_revoke_in(c, m, a)),
         Err(Status::AccessDenied)
     );
+}
+
+#[test]
+fn the_servers_own_growth_ends_the_waits_its_new_limit_covers() {
+    let mut w = world();
+    let (id, _vh) = granted_file(&mut w, 16, 0);
+    let mut at = FileAt::NEW;
+    assert_eq!(w.write(id, None, 100, 0, &mut at), Err(VmoError::NeedGrant));
+    assert_eq!(w.wait_for_grant(10, id, at.grant_need()), Ok(true));
+    // (the server sets the content size itself, which raises the limit: its waiters must go on, as after `pager_grant`)
+    let mut at2 = FileAt::NEW;
+    while !w
+        .vmos
+        .set_content_size_step(&mut w.mm, &mut w.jobs, id, 2 * PAGE, 1, &mut at2)
+        .unwrap()
+    {}
+    let vr = w.vmos_ref(id);
+    let e = {
+        let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        grant_ending_of(&mut mem, vr).unwrap()
+    };
+    end_waits(&mut w.env, &e);
+    assert_eq!(w.result_of(10), Some(Ok(())));
 }
