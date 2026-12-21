@@ -1,7 +1,7 @@
 ---
 id: DL4
 kind: slice
-title: "Shared images for every program: files have an executable bit, the file protocol has an exec form of GetVmo, and rt::spawn maps text and rodata straight from the file's VMO while RELRO and data become private children that are relocated and sealed (fixes D21)"
+title: "Shared images for every program: files have an executable bit, the file protocol has an exec form of GetVmo, and rt::spawn maps text and rodata straight from the file's VMO while RELRO and data are copied into ordinary memory of the new process and relocated there (fixes D21)"
 area: fs
 horizon: long
 complexity: M
@@ -45,21 +45,24 @@ Nothing is shared between two instances. This is D21.
    - S4-SPEC's `GetVmo` amendment changes with it (drafted in DL0's spec document).
 3. **`rt::spawn` maps, it doesn't copy.** For each segment of the program, from the file's executable VMO:
    - **Text (R-X) and plain rodata (R--):** `process_map` of the file's VMO itself at `base + vaddr`, read and execute or read-only. **No child, no copy.** Shared with every other process mapping that file.
-   - **RELRO and data (RW-):** a **PRIVATE** child of the file's VMO, covering just that segment's pages. Map it read-write into the spawner, apply the RELR and RELA relocations, unmap it, then:
-     - RELRO: `vmo_seal` it (DL3) and map it read-only into the new process;
-     - data: map it read-write.
-     - bss beyond the file's bytes is in the same child, zero-filled by the child's own semantics.
+   - **RELRO and data (RW-): copied, as today, into ordinary VMOs of the new process's job** (OD446). Read from the file by read request, relocated there (RELR and RELA), and mapped into the new
+     process. No private copy of the file is made, and the spawner never touches a page of the file. `svc::aload` already copies and relocates a piece at a time: keep it for these segments.
+     - RELRO: mapped read-only from a duplicate narrowed to READ and MAP, and the writable handle is closed. No handle and no ceiling can then make it writable. No seal is needed.
+     - data and bss: one VMO of the segment's memory size, the file's bytes at its start, mapped read-write.
+     - **Why not private copies of the file:** a touch of one can wait on a pager the client controls, which would stop the launcher's one thread, and `fork` would depend on STR23. It costs little: busybox
+       has 640 KiB to share and 28 KiB to copy, fsd 312 and 20, lua 472 and 24 (release builds, 2026-12-21).
+     - **The cost, accepted:** a program with a large `.data` reads and pays for all of it at its start. Do not add a second path for it.
    - DL2 guarantees that nothing relocates text or plain rodata (`-z text`). The loader `debug_assert!`s that no relocation falls outside RELRO or data, and refuses the image if one does.
 4. **Charging follows the owner's rule** with no special code:
    - the file's pages are charged to the file VMO's owner (the boot image to root, memfsd's or fsd's job for theirs);
-   - a private child is charged to the new process's job: whole at creation, then exactly its owned frames once sealed (DL3).
+   - RELRO and data are ordinary VMOs, charged whole to the new process's job when they are made.
 5. **Boot.** `rt::spawn::boot_entry` maps from the boot-image VMO, which now carries EXECUTE, by offset in the same way, so `init`'s early spawns share too.
-6. **Fallibility** (falloc): the spawner's staging is fixed-size, and every child, map and seal failure is NO_MEMORY with the half-made process torn down.
+6. **Fallibility** (falloc): the spawner's staging is fixed-size, and every VMO, read and map failure is NO_MEMORY with the half-made process torn down.
 
 7. **A running program's file is not written (OD426), as on Linux.** The kernel counts both sides per file, `exec_out` and `write_out` (STR7), and changes them in the close itself. The shared handler (`fileserver`, STR8) reads them. It keeps no count of its own: it hears of a closed connection later, and a stream can outlive one.
    - Opening a file for writing, or cutting it, while `exec_out > 0` is refused with the new file status `TEXT_BUSY`: `ETXTBSY`.
    - The exec form of `GetVmo` is refused with `TEXT_BUSY` while `write_out > 0`.
-   - Both checks are O(1) and made by the server's one thread, so the two cannot pass each other. The exec form answers a **view** with EXECUTE (STR7), which is counted from that moment, so there is no gap before the program is mapped.
+   - Both checks are O(1) and made by the server's one thread, so the two cannot pass each other. The exec form answers a **File** with EXECUTE (STR20), which is counted from that moment, so there is no gap before the program is mapped.
    - `rename` and `unlink` are not refused: an installer writes a new file and renames it over the old.
    - Shared libraries are covered by the same rule, where Linux covers programs only: they are mapped the same way here.
 8. **Streams.** A file VMO is as long as the largest file (STR3): the loader takes its length from the content size, and refuses an image whose segments pass it.
@@ -69,11 +72,18 @@ Nothing is shared between two instances. This is D21.
 - **Suite (OD426):** `a_running_programs_file_refuses_a_writer`, `a_file_open_for_writing_refuses_to_run`, `a_running_program_can_be_replaced_by_rename`, `the_file_can_be_written_when_the_last_instance_ends`, `a_program_written_closed_and_run_a_thousand_times_is_never_busy`.
 
 - **Suite:**
-  - `two_instances_of_a_program_share_their_text`: spawn the same program twice, and check through `object_get_info` on each process's mappings that text and rodata map the **same VMO** (same koid), while RELRO and data are distinct private children. Also check that the job's charge for the second instance excludes the shared pages.
+  - `two_instances_of_a_program_share_their_text`: spawn the same program twice, and check through `object_get_info` on each process's mappings that text and rodata map the **same VMO** (same koid), while RELRO and data are VMOs of each process's own. Also check that the job's charge for the second instance excludes the shared pages.
   - `a_file_without_x_cannot_be_spawned`: the exec form is refused, and spawn reports it.
-  - `a_relro_page_cannot_be_written`: a store to RELRO after start faults.
+  - `a_relro_page_cannot_be_written`: a store to RELRO after start faults, and `process_protect` to writable is ACCESS_DENIED.
+  - `a_start_from_a_silent_pager_stops_nobody`: a client gives the launcher a program whose pager never answers; another client's start goes on.
+  - `a_program_loaded_from_the_disk_forks`.
   - A rerun of D21's measurement (`spawnmany` on a 256 MiB boot) shows the per-instance cost falling to its private pages. Record the before and after in the PR.
-- **Host:** the segment-plan function (which segments share, which are private, which get sealed) is pure, and is tested on the ELF corpus with DL2's layout.
-- **Docs:** S4-SPEC's GetVmo once the amendment is approved; SYSCALLS for nothing new (DL3 owns `vmo_seal`); proto's file docs.
+- **Host:** the segment-plan function (which segments share, which are copied, which end read-only) is pure, and is tested on the ELF corpus with DL2's layout.
+- **Docs:** S4-SPEC's GetVmo once the amendment is approved; SYSCALLS for nothing new; proto's file docs.
 
 **2026-12-20 (OD433).** Runs after `streams`: the file servers' request handling is in `fileserver`, and handles to clients are views (STR7). A program start now reads little by request, so measure D22 again when this lands.
+
+**2026-12-21 (OD445, OD446).** Handles to clients are Files (STR20), not views and not VMOs. Text and rodata map the File, with `MAY_WAIT` (STR21): the launcher maps it into the *new* process and never touches it.
+Items 3 and 4 were changed the same day, so that a start waits on no client and a program loaded from the disk can `fork`.
+**The spec text is approved** (OD447): this ticket's PR appends the amendment "how a program's image is loaded" from
+`docs/records/spec-drafts-2026-12-21.md` to KERNEL-V1-SPEC, word for word, with its approval paragraph.

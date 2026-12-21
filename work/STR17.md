@@ -1,15 +1,28 @@
 ---
 id: STR17
 kind: slice
-title: "The client makes its own stream: OPEN, CLONE and GETVMO answer a duplicate of a view the server keeps per file, so an open costs the server no object and the opener's job pays for its stream"
+title: "The client makes its own stream: OPEN, CLONE and GETVMO answer a duplicate of a File the server keeps per file, so an open costs the server no object and the opener's job pays for its stream"
 area: fs
 horizon: long
 complexity: M
 change_risk: M
 epic: streams
-blocked_by: [STR9, STR12, STR15]
-refs: [STR0, STR7, STR8, STR9, STR10, STR12, STR15, DL4, OD394, OD396, OD426, S4-SPEC, KERNEL-V1-SPEC, CONCURRENCY, INVARIANTS, SYSCALLS]
+blocked_by: [STR9, STR12, STR15, STR20]
+refs: [STR0, STR7, STR8, STR9, STR10, STR12, STR15, STR20, OD445, DL4, OD394, OD396, OD426, S4-SPEC, KERNEL-V1-SPEC, CONCURRENCY, INVARIANTS, SYSCALLS]
 ---
+
+**Changed 2026-12-21 (OD445): the lender is a File.** STR20 gives a view a type of its own, and this ticket is built on it. Where the text below says
+"view", read "File", made by `file_create`. The design, the counts, the charges and the owner's answers stand. What differs, and wins over the text below:
+
+- **What the client gets is not a VMO.** `vmo_` calls on it are WRONG_TYPE. So `a_duplicate_has_no_commit_resize_or_wait` expects WRONG_TYPE from `vmo_commit`,
+  `vmo_set_size`, `vmo_set_content_size` and `vmo_create_maker`, and its second case (a view that keeps RESIZE) goes: a File never has it.
+- **Counts are read from the FILE topic**, not the VMO topic.
+- **Item 2, "its callers are unchanged":** STR20 has made libc's `mmap`, the shell, the launcher and `rt::spawn` take a File.
+- **Item 7, SYSCALLS and ST5:** no correction is needed. A File is made from a VMO only, so a client makes none and the server does make every one.
+- **Boot-image files:** `GETVMO` answers a duplicate of the read lender, a File, in place of the child VMO it answers today.
+- **"There is no kernel change"** still holds for this ticket: the kernel's part is STR20.
+- **The S4-SPEC text** the owner approved under Q2 says "a view of the file". The text with "File" is in `docs/records/spec-drafts-2026-12-21.md` and
+  **is approved** (OD447); it replaces item 7's. This ticket's PR appends it to S4-SPEC, word for word, with its approval paragraph. Item 7's "stop and ask first" is answered.
 
 **The owner's ruling** (2026-12-21): **the client makes its own view and stream**, so what an open makes is charged to the opener's job by
 construction, and the server never holds a client's job. The server spends nothing per open beyond a duplicate of a handle. The file's bytes

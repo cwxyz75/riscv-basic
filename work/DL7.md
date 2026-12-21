@@ -24,7 +24,7 @@ refs: [DL0, DL1, DL5, OD423, OD441, USER-VIEW-SPEC, S7-SPEC, T147]
 ## The change
 
 1. **`dlopen(name, flags)`.**
-   - Loads through the process's loader service (DL1), with the same resolution, versions, relocation and RELRO sealing.
+   - Loads through the process's loader service (DL1), with the same resolution, versions, relocation and read-only RELRO.
    - Runs the new modules' `init_array`.
    - `RTLD_NOW` is the only mode: `RTLD_LAZY` is accepted and treated as NOW.
    - `RTLD_GLOBAL` adds the module's symbols to the global scope; `RTLD_LOCAL`, the default, does not.

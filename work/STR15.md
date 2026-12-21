@@ -11,6 +11,9 @@ blocked_by: []
 refs: [STR0, STR3, STR7, STR9, STR10, OD394, OD396, CONCURRENCY, INVARIANTS, SYSCALLS]
 ---
 
+**Note (2026-12-21, OD445).** STR20 gives a view a type of its own, File. This ticket lands first and is built as written, with views. STR20 then turns
+its refusal of a view into WRONG_TYPE.
+
 **The owner's ruling** (2026-12-21): **the file maker claim is explicit, from the start.** A FILE VMO's maker is the handle
 `pager_create_vmo` returns, from the moment it is made. An ordinary VMO (memfsd's `/tmp` files, a VMO a server was handed and did not
 make) is claimed by an explicit call, which is also how a server adopts a VMO it did not create. The implicit claim of the first
