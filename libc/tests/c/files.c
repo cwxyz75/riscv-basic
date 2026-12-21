@@ -354,6 +354,22 @@ int files_test(const char *dir) {
     return failures != 0;
 }
 
+/* STR9: a program started with standard streams that are files of a server that stores by stream (`STDIN=file:..` and the stream handles beside the connections):
+   stdin is read from its offset, stdout and stderr are written through the streams, and the offset of stdout is the stream's (an lseek says where the writes are). */
+int stdstreams_test(void) {
+    char in[32];
+    ssize_t n = read(0, in, sizeof in - 1);
+    if (n < 0) return 2;
+    while (n > 0 && in[n - 1] == '\n') n--;
+    in[n > 0 ? n : 0] = 0;
+    if (write(1, "A\n", 2) != 2) return 3;
+    printf("off %ld\n", (long)lseek(1, 0, SEEK_CUR));
+    printf("in %s\n", in);
+    printf("B\n");
+    fprintf(stderr, "C\n");
+    return 0;
+}
+
 #ifdef STANDALONE
 int main(int argc, char **argv) { return files_test(argc > 2 ? argv[2] : "."); }
 #endif

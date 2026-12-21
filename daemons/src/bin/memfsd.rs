@@ -40,8 +40,9 @@ const FILE_VMO_RIGHTS_WRITE: u32 = FILE_VMO_RIGHTS | Rights::WRITE.0;
 /// The keys of the port that are not a connection's: the pager's request channel, and (with a node's number in the low bits) the last holder of a /tmp file's
 /// VMO going (`NO_HOLDERS` on the maker's handle), and of the copy made for a boot-image file's streams.
 const PAGER_KEY: u64 = 1 << 63;
+/// What each object that holds a file outside the server is charged to the file's account (`Fs::set_hold_cost`): a view, a stream and its record.
+const HOLD_COST: usize = 1024;
 const NOHOLD_KEY: u64 = 1 << 63 | 1 << 62;
-const IMAGE_KEY: u64 = 1 << 63 | 1 << 61;
 const KEY_NODE: u64 = u32::MAX as u64;
 
 /// Files in VMOs (T16): the kernel calls behind `memfs::Vmos`. The pager is the one that grants the files' growth (STR2), and the port hears the last holder of a
@@ -199,8 +200,12 @@ struct Tree {
     /// pager key meaningful while a writer may ask for a grant. Taken off, with the file's unused grant revoked, when the last holder goes.
     held: FSet<NodeId>,
     /// The copy of the bytes of each boot-image file a stream was asked for (the image's VMO has no content size and its children cannot take one: a child's
-    /// handle has RESIZE only if the source handle had it): made at the first open, dropped when its last holder goes.
+    /// handle has RESIZE only if the source handle had it): made at the first open and kept, so that an open makes no copy once the file has one. The copies
+    /// together are no more than the image: the bound of what a client can make the server spend on them, whoever it is.
     image_copies: FMap<NodeId, u64>,
+    /// The held /tmp files whose connection has closed since the last refusal for want of room: the only files whose last holder may have gone with the report
+    /// of it (NO_HOLDERS) not yet taken, so a refusal looks at these, once each, and at no other file.
+    closing: FSet<NodeId>,
 }
 
 struct Server {
@@ -282,8 +287,6 @@ impl Service for Server {
             t.page_requests();
         } else if key & (1 << 62) != 0 {
             t.no_holders((key & KEY_NODE) as NodeId);
-        } else if key & (1 << 61) != 0 {
-            t.no_image_holders((key & KEY_NODE) as NodeId);
         }
     }
 }
@@ -331,6 +334,9 @@ impl Backend for Tree {
     }
 
     fn conn_closed(&mut self, conn: FConn) {
+        if self.held.contains(&conn.node) && self.closing.reserve(1).is_ok() {
+            let _ = self.closing.insert_reserved(conn.node);
+        }
         self.fs.release(conn.node);
         self.fs.owner_release(conn.ext.owner);
     }
@@ -600,6 +606,7 @@ impl Backend for Tree {
                     }
                 };
                 // (a view, not a duplicate: what holds it is counted, so the file's unused grant goes back when the last holder leaves)
+                self.charge_holder(node, v)?;
                 self.hold(node)?;
                 let d = sys::vmo_create_view(v, u64::from(rights), 0);
                 self.rearm(NOHOLD_KEY | u64::from(node));
@@ -653,6 +660,26 @@ impl Tree {
     }
 
     /// Keep /tmp file `node` for as long as anybody outside holds its VMO: a reference to the node, taken once.
+    /// The account whose file `node` is pays for the objects that hold it outside the server: one more than the kernel counts now (`outside` of the VMO `maker`), each at
+    /// `HOLD_COST`. The server's job is where the objects are made (it has no handle to a client's job with the right to charge it, and the charge is no
+    /// less the client's: the account of the file is the account of whoever may open it), and a refusal is the opener's, a plain failure.
+    fn charge_holder(&mut self, node: NodeId, maker: u64) -> Result<(), i32> {
+        let mut buf = [0u8; rt::abi::info::VmoInfo::BYTES];
+        let r = sys::object_get_info(maker, rt::abi::info::VMO, &mut buf);
+        if r.status != 0 {
+            return Err(r.status);
+        }
+        let outside = rt::abi::info::VmoInfo::from_bytes(&buf).outside as usize;
+        let mut taken = 0;
+        loop {
+            let r = self.fs.set_hold_cost(node, (outside + 1) * HOLD_COST);
+            match r {
+                Err(Error::Quota) if self.make_room(node, &mut taken) => {}
+                other => return other.map_err(|e| err_status(e, 0)),
+            }
+        }
+    }
+
     fn hold(&mut self, node: NodeId) -> Result<(), i32> {
         if self.held.contains(&node) {
             return Ok(());
@@ -718,7 +745,7 @@ impl Tree {
     }
 
     /// The copy of the bytes of boot-image file `node` that its streams are made over: a VMO of its own with the content size the file has (the image's
-    /// children cannot take one), made at the first open and dropped when its last holder goes.
+    /// children cannot take one), made at the first open and kept.
     fn image_copy(&mut self, node: NodeId) -> Result<u64, i32> {
         if let Some(&v) = self.image_copies.get(&node) {
             return Ok(v);
@@ -752,16 +779,6 @@ impl Tree {
         if c.status != 0 {
             return fail(v, c.status);
         }
-        let b = sys::port_bind_flags(
-            self.port,
-            v,
-            rt::abi::signals::NO_HOLDERS,
-            IMAGE_KEY | u64::from(node),
-            rt::abi::port_flags::ONESHOT,
-        );
-        if b.status != 0 {
-            return fail(v, b.status);
-        }
         // (room was made above: this cannot refuse)
         self.image_copies.insert_reserved(node, v).reserved();
         Ok(v)
@@ -776,20 +793,25 @@ impl Tree {
         node: NodeId,
         kind: memfs::Kind,
     ) -> Result<u64, i32> {
-        let key = if kind == memfs::Kind::File {
+        let tmp = kind == memfs::Kind::File;
+        let key = NOHOLD_KEY | u64::from(node);
+        // (the charge first: making room for it may let go of this very file if nobody holds it, and the hold is taken after)
+        self.charge_holder(node, maker)?;
+        if tmp {
             self.hold(node)?;
-            NOHOLD_KEY | u64::from(node)
-        } else {
-            IMAGE_KEY | u64::from(node)
-        };
+        }
         let v = sys::vmo_create_view(maker, view, 0);
         if v.status != 0 {
-            self.rearm(key);
+            if tmp {
+                self.rearm(key);
+            }
             return Err(v.status);
         }
         let st = sys::stream_create(v.a1 as u64, flags, 0, 0);
         sys::handle_close(v.a1 as u64);
-        self.rearm(key);
+        if tmp {
+            self.rearm(key);
+        }
         if st.status != 0 {
             return Err(st.status);
         }
@@ -863,7 +885,7 @@ impl Tree {
         if *taken >= 1 << 20 {
             return false;
         }
-        if self.reap_unheld() {
+        if self.reap_closing() {
             return true;
         }
         let Some(victim) = self.fs.spare_victim(node) else {
@@ -894,44 +916,45 @@ impl Tree {
             return;
         }
         self.revoke(node);
+        let _ = self.fs.set_hold_cost(node, 0);
+        self.closing.remove(&node);
         self.held.remove(&node);
         self.fs.release(node);
     }
 
-    /// Let go of every /tmp file that nobody outside holds any more, whether or not the report of its last holder going has been taken: a refusal for want of room
-    /// looks here first, so that what a client closed and removed is the account's again by the time it is refused. `true` if there was one.
-    fn reap_unheld(&mut self) -> bool {
+    /// Let go of the /tmp files whose connection closed since the last time and that nobody outside holds any more, whether or not the report of the last holder
+    /// going has been taken (the memory worker settles it a little after the close): a refusal for want of room looks here first, so that what a client closed
+    /// and removed is the account's again by the time it is refused. Each file is looked at once for each close of a connection to it, and no other is. `true` if
+    /// one was let go.
+    fn reap_closing(&mut self) -> bool {
         let mut any = false;
+        // (a file that something outside still holds stays on the list, for the refusal after its last holder goes before the report of it is taken; these are the files
+        // closed while held, no others)
+        let mut keep: FVec<NodeId> = FVec::new();
         loop {
-            let found = self.held.iter().copied().find(|&n| {
-                self.vmo_of(n).is_some_and(|v| {
-                    let mut buf = [0u8; rt::abi::info::VmoInfo::BYTES];
-                    sys::object_get_info(v, rt::abi::info::VMO, &mut buf).status == 0
-                        && rt::abi::info::VmoInfo::from_bytes(&buf).outside == 0
-                })
-            });
-            let Some(n) = found else {
-                return any;
+            let first = self.closing.iter().next().copied();
+            let Some(n) = first else {
+                break;
             };
-            self.no_holders(n);
-            any = true;
+            self.closing.remove(&n);
+            let unheld = self.vmo_of(n).is_some_and(|v| {
+                let mut buf = [0u8; rt::abi::info::VmoInfo::BYTES];
+                sys::object_get_info(v, rt::abi::info::VMO, &mut buf).status == 0
+                    && rt::abi::info::VmoInfo::from_bytes(&buf).outside == 0
+            });
+            if unheld && self.held.contains(&n) {
+                self.no_holders(n);
+                any = true;
+            } else if self.held.contains(&n) {
+                let _ = keep.try_push(n);
+            }
         }
-    }
-
-    /// The last holder of the copy of boot-image file `node` has gone: the copy goes.
-    fn no_image_holders(&mut self, node: NodeId) {
-        let Some(&v) = self.image_copies.get(&node) else {
-            return;
-        };
-        let mut buf = [0u8; rt::abi::info::VmoInfo::BYTES];
-        if sys::object_get_info(v, rt::abi::info::VMO, &mut buf).status == 0
-            && rt::abi::info::VmoInfo::from_bytes(&buf).outside != 0
-        {
-            self.rearm(IMAGE_KEY | u64::from(node));
-            return;
+        for n in keep.iter().copied() {
+            if self.closing.reserve(1).is_ok() {
+                let _ = self.closing.insert_reserved(n);
+            }
         }
-        self.image_copies.remove(&node);
-        sys::handle_close(v);
+        any
     }
 
     /// The VMO of image file `node` (its data at `off`, `len` bytes, in the image): the one made earlier, or a new read-only PRIVATE child of the
@@ -1143,6 +1166,7 @@ pub fn app_main() -> i32 {
                 port: p.a1 as u64,
                 held: FSet::new(),
                 image_copies: FMap::new(),
+                closing: FSet::new(),
             },
             core,
         ),
