@@ -327,7 +327,7 @@ Write each test first and watch it fail on 7eb22c7d (after STR6) where it can.
      never takes a supply of another, and zeroes in the kernel every byte the amendment calls zeros". It names the tests above. **ST6**
      loses "the pages of a gap are the pager's". **ST7** is unchanged (the kernel dirties no page of its own accord). The
      pagemap row (PIN4's encodings) adds `Owed` and the `PAGER_HAS` bit.
-9. **ABI: a major bump (the next major, 28.0 unless another ticket bumped it first).** No call, flag, status, register or layout is added. But a pager that obeys the 27.7 text can see
+9. **ABI: a major bump (the next major: of STR15 and STR16, the first to merge takes 28.0 and the second N+1.0; STR0's ABI sequence).** No call, flag, status, register or layout is added. But a pager that obeys the 27.7 text can see
    behaviour change:
    - no READ request for a page above `held` (a server that allocates or logs on a READ sees fewer);
    - a supply there is not taken, so the source keeps those pages, still charged to its job;

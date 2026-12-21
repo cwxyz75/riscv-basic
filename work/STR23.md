@@ -7,7 +7,7 @@ horizon: long
 complexity: M
 change_risk: H
 epic: streams
-blocked_by: [STR20, T390]
+blocked_by: [STR16, STR20, T390]
 refs: [STR0, STR3, STR16, STR20, DL4, OD446, KERNEL-V1-SPEC, INVARIANTS, SYSCALLS]
 ---
 
@@ -44,6 +44,9 @@ Zircon's `ZX_VMO_CHILD_SNAPSHOT_MODIFIED` is the same.
 - **Unchanged, and say so in the PR:** the job rule, the charge (the child whole, the hidden node for its frames), the code-creation marks, the dirty trap, and what a pager's death does.
 
 No lock, wait or walk is added. Census boot only if a take moves.
+
+**ABI: a minor bump** (the owner's reading, 2026-12-21): a SNAPSHOT that was refused (and a `fork` that failed with ENOMEM) now succeeds,
+a relaxation. The version history says so.
 
 ## Acceptance
 

@@ -7,7 +7,7 @@ horizon: long
 complexity: M
 change_risk: M
 epic: streams
-blocked_by: [STR10, STR11, STR21]
+blocked_by: [STR10, STR11, STR19, STR21, STR23, STR24]
 refs: [STR0, STR3, STR4, STR5, STR10, STR21, OD248, OD445, KERNEL-V1-SPEC, INVARIANTS, SYSCALLS]
 ---
 

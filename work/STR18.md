@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: streams
-blocked_by: [STR15]
+blocked_by: [STR14, STR15, STR16, T390]
 refs: [STR0, STR1, STR3, STR7, STR9, STR15, STR16, OD394, OD396, OD212, CONCURRENCY, INVARIANTS, SYSCALLS, KERNEL-V1-SPEC]
 ---
 
@@ -79,6 +79,12 @@ File and line references are to a7f7312d on `epic/streams`. If a line has moved,
    - **No race:** each caller makes the record in a section of the family, which is exclusive, so two makers on two harts cannot both
      make one.
    - **Who pays:** the VMO's job, through `VMO_RECORD_BYTES`, as today (OD212). Each calling object is charged as now.
+   - **The hold node (STR14, PR #1377; added 2026-12-21).** A file record carries a hold node of the donation graph, and STR14 makes it
+     **outside** the family section: `pager_create_vmo` with FILE checks `has_file`, makes the node with `HoldNodes::make` before the
+     section, passes it in, and retires it if it went unused (`FileAt::wants_node` where only the section can tell that the record is
+     made). **Every caller above that may now make the record lazily** (`stream_create`, `vmo_create_view`, `pager_attach_grants`, FILE
+     creation, `vmo_create_maker`) follows the same pattern: no node is made under the family lock.
+   - **NO_MEMORY at any of those sites leaves nothing changed**: no record, no node left made (it is retired), no charge, no count.
 6. **Streams on any VMO `vmo_read` can read.** `file_check` splits in two:
    - **The read gate** refuses only what `vmo_read` refuses: a device VMO, NOT_SUPPORTED (`read_step_into`, `kcore/src/aspace.rs:9531-9533`).
      A DMA VMO is readable.
@@ -186,9 +192,12 @@ Write the tests first and watch each fail on today's code.
 - **ABI by the written rule:** the content size of a fresh VMO, the end of adoption and the BAD_STATEs that go change meanings, so this
   is a **major bump**, the next major after the last one taken on the epic, unless the owner rules on open question 1. Every changed
   meaning exists only on `epic/streams`; against `main` (27.1) the one change is that `vmo_create_child` accepts an unaligned length.
-- **Locking:** no lock is taken on a new path, and no take moves (the record's allocation moves between sections of the same family
-  lock). No census run is owed. If the implementation adds a take, run `make os-ktest-4` with `OS_CENSUS_OUT=<file>` and
-  `scripts/lock_census.py check <file>` before the PR opens, as `TESTING.md` rule 4 says, and say so in the PR.
+  By the owner's reading (2026-12-21) the unaligned child alone would be a minor bump, since it is a relaxation (an argument that was
+  refused is accepted); the other changed meanings keep this ticket a major.
+- **Locking:** the record's allocation moves between sections of the same family lock, but **the census run is owed** (corrected
+  2026-12-21): after STR14, making a record means making a hold node, and the callers that now make records lazily are new call paths
+  of that make. Run one `make os-ktest-4` with `OS_CENSUS_OUT=<file>` and `scripts/lock_census.py check <file>` before the PR opens, as
+  `TESTING.md` rule 4 says, and say so in the PR.
 - **Review: Fable first** (kernel). Opus re-review of the fix diff only if the fixes touch the record's lazy making or the gates.
 - **Runs, once each, after the last change:** a narrowed one-hart boot of the new and changed suite tests, and the host tests of
   `kcore`, `ksys` and `memfs`. No smoke and no soak: CI and the owner do.
@@ -202,8 +211,9 @@ Write the tests first and watch each fail on today's code.
   loses the error "BAD_STATE: the VMO has no content size" and makes the record with
   `file_rec_ensure`. Its boot-image row ("not claimable (no content size, no RESIZE)") reads "not claimable (no RESIZE)". This
   ticket merges `FileRec` and the pre-check onto STR15's.
-- **STR16** (gap watermark): `held` stays in `FileRec` (FILE VMOs make theirs at creation). It reads `v.content` in place of
-  `f.content`, and `is_file_pager` is the flag. The overlap is textual.
+- **STR16** (gap watermark), **which lands before this ticket** (the owner's order, 2026-12-21): `held` stays in `FileRec` (FILE VMOs make theirs at creation). Every read of
+  `f.content` that STR16 added converts to `v.content`, and `is_file_pager` is the flag. The overlap is textual.
+- **STR14** (hold nodes) and **T390** (the holder count of a snapshotted copy) land before this ticket too; merge the epic first.
 - **STR10:** waits for this ticket, so fsd is written against this shape.
 - **STR19:** deletes memfsd's image copy and simplifies procd on top of this.
 
