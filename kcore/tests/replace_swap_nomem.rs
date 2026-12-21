@@ -67,6 +67,12 @@ fn a_swap_that_finds_the_vmos_list_without_room_refuses_and_leaves_the_range_unm
         "the swap made no allocation, so the test refused nothing"
     );
     assert_eq!(r, Err(RegionError::TooMany));
+    // (the callers abort after any refusal: with the reservation gone it finds nothing, and does not trip the assertion of an unreserve it has not)
+    a.replace_abort_in(
+        &mut Single::new(&mut mm, &mut vmos, &mut jobs),
+        (BASE, BASE + PAGE),
+        token,
+    );
     assert!(
         a.region_marks().is_empty(),
         "the refused swap left a region: {:?}",

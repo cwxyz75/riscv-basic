@@ -11424,19 +11424,23 @@ impl<F: PageTableFormat> AddressSpace<F> {
     /// The reservation that starts at `start` goes (the REPLACE's swap or its abort). A frame of its own (KT13).
     #[inline(never)]
     fn unreserve(&mut self, start: u64, token: u32) {
+        let held = self.unreserve_if_held(start, token);
+        debug_assert!(held, "a REPLACE took out a reservation it has not");
+    }
+
+    /// `unreserve`, for the abort that may follow a swap which took the reservation out and was then refused: whether it was held.
+    #[inline(never)]
+    fn unreserve_if_held(&mut self, start: u64, token: u32) -> bool {
         let found = self
             .ops
             .reserved
             .binary_search_by_key(&start, |e| e.0)
             .ok()
             .filter(|&i| self.ops.reserved.get(i).is_some_and(|e| e.2 == token));
-        debug_assert!(
-            found.is_some(),
-            "a REPLACE took out a reservation it has not"
-        );
         if let Some(i) = found {
             self.ops.reserved.remove(i);
         }
+        found.is_some()
     }
 
     /// The thread that runs live operation `token` (what a refused call lends its priority to), `None` once it has ended or if there never was one.
@@ -13819,7 +13823,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
     /// The swap of a replacement (T306), after `replace_prepare_in` and the new region's tables, in the same section: the old regions of `[start,
     /// end)` go, with their VMO references (a VMO's last frees its frames: the caller checked that no page of the range was mapped since the clearing
     /// pass began, and every hart was flushed after the last step, TLB2), the new one is inserted in the room reserved for it, and it merges with a
-    /// neighbour that agrees. `Err(TooMany)` only when no memory is left for the VMO's list of mappings, after the old regions went (see the body). A frame of its own (KT13).
+    /// neighbour that agrees. `Err(TooMany)` only when no memory is left for the VMO's list of mappings, after the old regions went (see the body): the reservation is gone with them, and the caller's abort finds nothing marked. The tables the replacement built stay charged to the space over the unmapped range, as over any hole, until an unmap or the space's teardown frees them. A frame of its own (KT13).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: start < end, both page aligned (checked by the caller)
     #[inline(never)]
     pub fn replace_swap_in<M: PhysMem>(
@@ -13861,8 +13865,9 @@ impl<F: PageTableFormat> AddressSpace<F> {
         (start, end): (u64, u64),
         token: u32,
     ) {
-        // (the old regions are the range's again from here)
-        self.unreserve(start, token);
+        // (the old regions are the range's again from here. A swap that was refused for want of memory (`replace_swap_in`'s `Err`) took the reservation out
+        // already, with the old regions: there is then nothing of it to take out, nor any region it marked)
+        self.unreserve_if_held(start, token);
         let mut from = start;
         while let Some(s) = self
             .regions
