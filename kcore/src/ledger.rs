@@ -1043,12 +1043,24 @@ impl Ledger {
     /// (with a batch for the stock when it fits); a refusal of the counters drains the refusing level's subtree on every hart and tries again, and
     /// is answered (`Exceeded`) only when the counters still refuse.
     pub fn charge(&self, hart: usize, id: JobId, r: Resource, n: u64) -> Result<(), JobError> {
-        self.charge_lvl(hart, id, r, n).map_err(|(e, _)| e)
+        // (inlined, not a call: this is on the deepest kernel paths, and the budget of their stacks counts every frame, KT13)
+        self.charge_core(hart, id, r, n).map_err(|(e, _)| e)
     }
 
     /// [`Ledger::charge`] that also says **which job refused** (STR6: a writer refused at a level waits there for its own pages): the slot index of the lowest job on the chain whose limit the
     /// charge would pass, once the drain every refusal makes has left nothing in the cells that could have paid for it. `None` for a job that is not there.
     pub fn charge_lvl(
+        &self,
+        hart: usize,
+        id: JobId,
+        r: Resource,
+        n: u64,
+    ) -> Result<(), (JobError, Option<u32>)> {
+        self.charge_core(hart, id, r, n)
+    }
+
+    #[inline(always)]
+    fn charge_core(
         &self,
         hart: usize,
         id: JobId,
@@ -1154,11 +1166,23 @@ impl Ledger {
         r: Resource,
         n: u64,
     ) -> Result<(), JobError> {
-        self.transfer_lvl(hart, from, to, r, n).map_err(|(e, _)| e)
+        self.transfer_core(hart, from, to, r, n).map_err(|(e, _)| e)
     }
 
     /// [`Ledger::transfer`] that also says which job refused (the slot index of the level below the common ancestor that would pass its limit; STR6).
     pub fn transfer_lvl(
+        &self,
+        hart: usize,
+        from: JobId,
+        to: JobId,
+        r: Resource,
+        n: u64,
+    ) -> Result<(), (JobError, Option<u32>)> {
+        self.transfer_core(hart, from, to, r, n)
+    }
+
+    #[inline(always)]
+    fn transfer_core(
         &self,
         hart: usize,
         from: JobId,
