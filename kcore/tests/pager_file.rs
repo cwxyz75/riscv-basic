@@ -1065,3 +1065,38 @@ fn a_cut_and_regrowth_while_a_page_is_being_written_back_does_not_make_the_old_c
         "the bytes past the cut are zeros, not the pager's old copy"
     );
 }
+
+/// STR16 review F4: a decommit whose pin test says a frame is pinned (`iodomain_map`, PIN1) keeps a marked page's frame: it does not turn the page owed, and no frame comes out.
+///
+/// Mutation check: move `leave_owed` in `clear_span_run` before the pin test and the page is owed and a frame comes out.
+#[test]
+fn a_pinned_marked_page_is_kept_by_a_decommit() {
+    let mut w = world(0, 0);
+    w.set_content(40 * PAGE).unwrap();
+    w.put(Some(20 * PAGE), &[5u8; 100]).unwrap();
+    w.clean(20);
+    assert_eq!(w.vmos.page_state(w.pv.id, 20), Some(PageState::Clean));
+    assert!(w.vmos.page_owed(w.pv.id, 20).is_none());
+    w.a.unmap_vmo_pages(&mut w.mm, w.pv, 20, 1);
+    assert_eq!(
+        w.vmos.range_begin(&mut w.jobs, w.pv.id, 20, 21, None),
+        Ok(true)
+    );
+    let mut out = [0u64; 8];
+    let st = w
+        .vmos
+        .range_step(&mut w.jobs, w.pv.id, &mut out, &|_, _| true)
+        .unwrap();
+    assert_eq!(st.n, 0, "no frame comes out of a pinned page");
+    w.vmos.range_end(&mut w.mm, &mut w.jobs, w.pv.id, true);
+    assert_eq!(
+        w.vmos.page_owed(w.pv.id, 20),
+        None,
+        "the page is not owed: it keeps its frame"
+    );
+    assert_eq!(w.vmos.page_state(w.pv.id, 20), Some(PageState::Clean));
+    assert_eq!(w.vmos.committed_pages(w.pv.id), Some(1));
+    // the same page, unpinned, is owed
+    assert_eq!(w.decommit(20, 1), Ok(1));
+    assert_eq!(w.vmos.page_owed(w.pv.id, 20), Some(4096));
+}

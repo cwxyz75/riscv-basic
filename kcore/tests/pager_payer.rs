@@ -525,6 +525,46 @@ fn a_server_at_its_limit_leaves_clean_pages_with_their_payer_and_drops_them() {
     assert_eq!(w.vmos.payer_counts(w.pv.id), Some((0, 0)));
 }
 
+/// STR16 review F3: a page above the watermark that a writer paid for and the pager wrote back is marked (the pager holds it), and a server with no room leaves it clean and the writer's. Its
+/// decommit (or a reclaim) leaves the page owed, **after** the writer is credited: the writer's pages and counts go back to 0 and no payer entry stays on a slot with no frame.
+///
+/// Mutation check: take `self.unpay(jobs, pg, run)` out of `clear_span_run` before `leave_owed` (call `leave_owed` first) and the writer's pages stay 1.
+#[test]
+fn a_writer_paid_marked_page_left_owed_by_a_decommit_credits_the_writer() {
+    let mut w = W::new([Limits::UNLIMITED; 3]);
+    w.put(1, Some(20 * PAGE), &[7; 100]).unwrap();
+    assert_eq!((w.pages(0), w.pages(1)), (0, 1));
+    // (the server has no room for a page now)
+    let none = Limits {
+        pages: 0,
+        ..Limits::UNLIMITED
+    };
+    w.jobs.set_limits(w.who[0], none).unwrap();
+    assert_eq!(
+        w.writeback(),
+        (1, 1),
+        "the server has no room: the page stays the writer's, clean"
+    );
+    assert_eq!(w.vmos.payer_of(w.pv.id, 20), Some(w.who[1]));
+    assert_eq!(w.vmos.page_owed(w.pv.id, 20), None, "it has its frame");
+    assert_eq!(
+        w.vmos.decommit(&mut w.mm, &mut w.jobs, w.pv.id, 20, 1),
+        Ok(1)
+    );
+    assert_eq!(
+        w.vmos.page_owed(w.pv.id, 20),
+        Some(4096),
+        "the pager's page is owed, in place"
+    );
+    assert_eq!((w.pages(0), w.pages(1)), (0, 0), "the writer is credited");
+    assert_eq!(w.jobs.dirty_paid(w.who[1]), 0);
+    assert_eq!(
+        w.vmos.payer_counts(w.pv.id),
+        Some((0, 0)),
+        "no payer entry stays on a slot with no frame"
+    );
+}
+
 #[test]
 fn a_dead_writers_pages_are_credited_when_they_are_written_back() {
     let mut w = clean_file([Limits::UNLIMITED; 3], 2);
