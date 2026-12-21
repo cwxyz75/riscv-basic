@@ -12,7 +12,7 @@ extern crate alloc;
 use crate::sys;
 use abi::rights::Rights;
 use alloc::vec::Vec;
-use kcore::elf::{self, Source};
+use kshared::elf::{self, Source};
 use svc::aload;
 
 /// An ELF image in a VMO, read in pieces (KLIM4: a program is never copied whole into the spawner's heap, so its size is the VMO's and the job's quota bounds
@@ -72,7 +72,7 @@ fn running_abi() -> Option<(u32, u32)> {
         .flatten()
 }
 
-/// Whether `image` may run on this kernel: it carries an ABI note whose pair fits (`kcore::elf::abi_fits`, P10). A program with no note was not built by
+/// Whether `image` may run on this kernel: it carries an ABI note whose pair fits (`kshared::elf::abi_fits`, P10). A program with no note was not built by
 /// this tree's rules and is refused (AC1b). The check every path that makes a process from an ELF makes: [`spawn_in_exact`] before it creates anything,
 /// and [`map_image`] for a caller that builds the process itself.
 pub fn check_abi(image: &[u8]) -> Result<(), SpawnError> {

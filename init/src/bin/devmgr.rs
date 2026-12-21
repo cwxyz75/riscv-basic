@@ -81,6 +81,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
+use kshared::fdt::TreeNode;
 use proto::devmgr::{self, Status};
 use proto::startup::{Role, Startup};
 use rt::abi::rights::{DomainRights, Rights, VmoRights};
@@ -488,12 +489,9 @@ fn sleep(nap: u64, ms: u64) {
 }
 
 /// Enumerate bus 0 (see the header comment). `None` if the tree names no PCI host or its windows cannot be mapped.
-fn pci_enumerate(res: u64, me: u64, nodes: &[kcore::fdt::Node]) -> Option<Pci> {
-    let host = kcore::iommutree::discover(nodes)
-        .ok()?
-        .pci
-        .into_iter()
-        .next()?;
+fn pci_enumerate(res: u64, me: u64, tree: &kshared::fdt::Fdt<'_>) -> Option<Pci> {
+    let discovered = kshared::iommutree::discover(tree).ok()?;
+    let host = discovered.pci.first()?;
     let window = host
         .memory
         .iter()
@@ -1474,13 +1472,13 @@ pub fn app_main() -> i32 {
     let Some(blob) = read_dtb(res, me) else {
         return 4;
     };
-    let Ok(nodes) = kcore::fdt::parse(&blob) else {
+    let Ok(tree) = kshared::fdt::Fdt::new(&blob) else {
         return 5;
     };
     // the real-time clocks (a goldfish RTC on QEMU `virt`): a VMO of each one's register page, kept for claims
     let mut rtcs: Vec<u64> = Vec::new();
-    for n in nodes
-        .iter()
+    for n in tree
+        .nodes()
         .filter(|n| n.is_compatible("google,goldfish-rtc"))
     {
         if let Some((base, size)) = n.reg() {
@@ -1492,7 +1490,7 @@ pub fn app_main() -> i32 {
             }
         }
     }
-    let mut pci = pci_enumerate(res, me, &nodes);
+    let mut pci = pci_enumerate(res, me, &tree);
     let image = rt::spawn::boot_entry(bi, b"bin/blkd");
     let p = sys::port_create();
     if p.status != 0 {

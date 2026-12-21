@@ -358,6 +358,7 @@ dependencies = [
  "ish",
  "kcore",
  "kfuzz-gen",
+ "kshared",
  "libsys",
  "memfs",
  "mounts",
@@ -410,6 +411,7 @@ dependencies = [
  "falloc",
  "iommucore",
  "kcore",
+ "kshared",
  "loom",
  "shuttle",
 ]
@@ -445,6 +447,17 @@ dependencies = [
  "kcore",
  "loom",
  "rngcore",
+ "shuttle",
+]
+
+[[package]]
+name = "kshared"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "failalloc",
+ "falloc",
+ "loom",
  "shuttle",
 ]
 
@@ -597,7 +610,7 @@ dependencies = [
 name = "netring"
 version = "0.1.0"
 dependencies = [
- "kcore",
+ "kshared",
  "loom",
  "shuttle",
 ]
@@ -642,7 +655,7 @@ dependencies = [
  "abi",
  "cfmt",
  "fdtable",
- "kcore",
+ "kshared",
  "libm",
  "mapcore",
  "pathres",
@@ -811,7 +824,7 @@ dependencies = [
  "dns",
  "fsfmt",
  "heapcore",
- "kcore",
+ "kshared",
  "libsys",
  "proto",
  "svc",
@@ -971,7 +984,7 @@ name = "svc"
 version = "0.1.0"
 dependencies = [
  "abi",
- "kcore",
+ "kshared",
  "names",
 ]
 

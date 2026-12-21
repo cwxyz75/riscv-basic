@@ -392,6 +392,16 @@ under the sweep; `tests/fmap_owned_keys.rs`: `FMap<FVec<u8>, _>` against `BTreeM
 nothing and without a reserve is `Err` in release; the `compile_fail` doc tests: `FVec` has no `push`, `clone`, `collect` or `extend`, `FString` no `push_str`;
 mutation-checked by dropping the roll-back of `try_extend` and of `try_format!`). `kcore/tests/write_undo_alloc.rs` and `ksys/tests/allocfail.rs` run on it.
 
+**`kshared` (FA3).** The alloc-free crate that `rt`, `netring` and the daemons link instead of `kcore` (`kcore` re-exports its modules at their old paths).
+`cargo test -p kshared`: `tests/elf_loader.rs` and `tests/elf_note.rs` (the ELF parser and the ABI note, moved from `kcore/tests`; with the sweeps of FA3: every
+allocation of `parse` and `abi_note` refused in turn answers `ElfError::NoMemory` / `NoteError::NoMemory` and nothing else, on a fixed image, on a static-PIE and on a
+300-relocation table; mutation-checked by turning the relocation list's refusal back into `ElfError::Relocation`, which the sweep found in the moved code),
+`tests/ring_model.rs` and `tests/ring_concurrency.rs` (moved with `ring`; loom and shuttle runs and the two `fault-ring-*` controls are in `make os-models-loom` and
+`make os-models-jobs-swap`, now with `-p kshared`), and the unit tests of `fdt`. `kcore/tests/fdt_golden.rs` checks `Fdt::nodes()` and `Fdt::find` against `fdt::parse`
+over every real tree (paths, cell counts, properties in order, `reg`, truncations and corruptions refused alike; mutation-checked by reading a child's properties as
+the node's and by dropping the parent's cell counts), and `kcore/tests/iommutree.rs` runs `kshared::iommutree::discover` over the cursor and over the parsed nodes
+(equal answers) and refuses each of its allocations in turn (`Absent::NoMemory`; mutation-checked by ignoring the refusal of the host list's push).
+
 **The allocation-failure sweep.** `ksys/tests/allocfail.rs` runs each scenario with its N-th allocation failing, for
 every N until the scenario finishes without reaching it. Each case runs in a child process, because an infallible
 allocation aborts on failure: a child that dies is reported with the scenario, the N and the frames of the failing

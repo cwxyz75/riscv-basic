@@ -19,10 +19,14 @@
 //! * segments may not share a page (they would have to agree on permissions), and the
 //!   entry point must lie in an executable segment.
 
-use crate::frame::PAGE_SIZE;
-use crate::pagetable::Perms;
+use crate::perms::Perms;
 use abi::user::{BASE, TOP};
-use alloc::vec::Vec;
+use falloc::chunkvec::ChunkVec;
+use falloc::fvec::FVec;
+use falloc::NoMemory;
+
+/// The page size the image's segments are laid out in (`kcore::frame::PAGE_SIZE`, which asserts that it is this one).
+pub const PAGE_SIZE: u64 = 4096;
 
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
@@ -78,19 +82,21 @@ const WINDOW: usize = 4096;
 /// note segment cost one read of the source for every 4 KiB, not one for every entry.
 struct Reader<'a, S: Source + ?Sized> {
     src: &'a S,
-    buf: Vec<u8>,
+    buf: FVec<u8>,
     start: u64,
     have: usize,
 }
 
 impl<'a, S: Source + ?Sized> Reader<'a, S> {
-    fn new(src: &'a S) -> Reader<'a, S> {
-        Reader {
+    fn new(src: &'a S) -> Result<Reader<'a, S>, ElfError> {
+        let mut buf = FVec::try_with_capacity(WINDOW)?;
+        buf.try_extend(core::iter::repeat_n(0u8, WINDOW))?;
+        Ok(Reader {
             src,
-            buf: alloc::vec![0u8; WINDOW],
+            buf,
             start: 0,
             have: 0,
-        }
+        })
     }
 
     /// The `n` (at most `WINDOW`) bytes at `offset`, or `None` if they are not all inside the image.
@@ -148,6 +154,14 @@ pub enum ElfError {
     TooBig,
     EntryNotExecutable,
     NoLoadSegments,
+    /// The parse could not get the memory it needs (the window it reads through, the segments, the relocations): nothing was kept.
+    NoMemory,
+}
+
+impl From<NoMemory> for ElfError {
+    fn from(_: NoMemory) -> ElfError {
+        ElfError::NoMemory
+    }
 }
 
 /// One segment to map: `memsz` bytes at `vaddr`, the first `filesz` of which come from
@@ -176,7 +190,7 @@ impl Segment {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Image {
     pub entry: u64,
-    pub segments: Vec<Segment>,
+    pub segments: FVec<Segment>,
     /// A static-PIE (`ET_DYN`): `entry` and the segments' `vaddr` are offsets from a base the loader chooses.
     pub pie: bool,
     /// For a static-PIE, the bytes from the base to the end of its last segment, rounded up to a page (what one reservation must cover); 0 for `ET_EXEC`.
@@ -184,7 +198,7 @@ pub struct Image {
     /// `PT_GNU_RELRO`'s range as link addresses, `(start, end)`: inside one writable segment (checked); the part that is read-only once the relocations are applied.
     pub relro: Option<(u64, u64)>,
     /// For a static-PIE, its `R_RISCV_RELATIVE` relocations (checked: each word lies inside one writable segment's file bytes), **sorted by offset**.
-    pub relocs: crate::chunkvec::ChunkVec<Reloc>, // (one per pointer in the image: in blocks of at most the stated order, OD227 point 7)
+    pub relocs: ChunkVec<Reloc>, // (one per pointer in the image: in blocks of at most the stated order, OD227 point 7)
 }
 
 /// One `R_RISCV_RELATIVE` relocation: the 8-byte word at link address `offset` becomes `base + addend`.
@@ -336,10 +350,10 @@ fn parse_header<S: Source + ?Sized>(
 // INVARIANT: the file is hostile data: the header length (64 bytes) and every program header's range were checked against the file length before these reads, with checked_add on the offsets
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the boot loader's images and the system library, read at boot)
 pub fn parse_source<S: Source + ?Sized>(src: &S) -> Result<Image, ElfError> {
-    let mut r = Reader::new(src);
+    let mut r = Reader::new(src)?;
     let (pie, entry, phoff, phnum) = parse_header(&mut r)?;
     let len = src.len();
-    let mut segments: Vec<Segment> = Vec::new();
+    let mut segments: FVec<Segment> = FVec::new();
     let mut total: u64 = 0;
     let mut dynamic: Option<(u64, u64)> = None; // (file offset, filesz) of a static-PIE's PT_DYNAMIC
     let mut relro: Option<(u64, u64)> = None; // PT_GNU_RELRO's (vaddr, vaddr + memsz)
@@ -427,13 +441,13 @@ pub fn parse_source<S: Source + ?Sized>(src: &S) -> Result<Image, ElfError> {
                     exec: x,
                     user: true,
                 };
-                segments.push(Segment {
+                segments.try_push(Segment {
                     vaddr,
                     memsz,
                     filesz,
                     offset,
                     perms,
-                });
+                })?;
             }
             _ => {}
         }
@@ -443,7 +457,7 @@ pub fn parse_source<S: Source + ?Sized>(src: &S) -> Result<Image, ElfError> {
     }
     // (sorted by first page, a neighbour check: no two segments share a page; not a pass over every pair)
     let mut reached = 0u64;
-    let mut order: Vec<usize> = (0..segments.len()).collect();
+    let mut order: FVec<usize> = FVec::try_collect(0..segments.len())?;
     order.sort_unstable_by_key(|&i| segments[i].pages().0);
     for &i in &order {
         let (a0, a1) = segments[i].pages();
@@ -478,8 +492,8 @@ pub fn parse_source<S: Source + ?Sized>(src: &S) -> Result<Image, ElfError> {
         0
     };
     let relocs = match dynamic {
-        Some((doff, dsz)) => check_relocations(&mut r, &sorted_index(&segments), doff, dsz, span)?,
-        None => crate::chunkvec::ChunkVec::new(),
+        Some((doff, dsz)) => check_relocations(&mut r, &sorted_index(&segments)?, doff, dsz, span)?,
+        None => ChunkVec::new(),
     };
     Ok(Image {
         entry,
@@ -496,20 +510,17 @@ type FileRange = (u64, u64, u64, bool);
 
 /// The segments' file ranges, sorted by `vaddr` (no two segments share a page, so no two ranges overlap): where a word or a table at a link address lies in
 /// some segment's file bytes is one binary search.
-fn sorted_index(segments: &[Segment]) -> Vec<FileRange> {
-    let mut v: Vec<FileRange> = segments
-        .iter()
-        .map(|s| {
-            (
-                s.vaddr,
-                s.vaddr.saturating_add(s.filesz),
-                s.offset,
-                s.perms.write,
-            )
-        })
-        .collect();
+fn sorted_index(segments: &[Segment]) -> Result<FVec<FileRange>, ElfError> {
+    let mut v: FVec<FileRange> = FVec::try_collect(segments.iter().map(|s| {
+        (
+            s.vaddr,
+            s.vaddr.saturating_add(s.filesz),
+            s.offset,
+            s.perms.write,
+        )
+    }))?;
     v.sort_unstable();
-    v
+    Ok(v)
 }
 
 /// The segment (from `sorted_index`) whose file bytes hold `[at, end)`: `(vaddr, offset, writable)` of it.
@@ -540,7 +551,7 @@ fn check_relocations<S: Source + ?Sized>(
     doff: u64,
     dsz: u64,
     span: u64,
-) -> Result<crate::chunkvec::ChunkVec<Reloc>, ElfError> {
+) -> Result<ChunkVec<Reloc>, ElfError> {
     let end = doff.checked_add(dsz).ok_or(ElfError::Dynamic)?;
     if end > r.src.len() || !dsz.is_multiple_of(16) {
         return Err(ElfError::Dynamic);
@@ -581,7 +592,7 @@ fn check_relocations<S: Source + ?Sized>(
     {
         return Err(ElfError::Dynamic);
     }
-    let mut out = crate::chunkvec::ChunkVec::new();
+    let mut out = ChunkVec::new();
     // The packed table first: its relocations are made with a placeholder addend, which is filled from the words themselves in one ascending pass (the table
     // and the words are read in turn, and a window of the source holds one place at a time).
     if let Some(table) = relr.filter(|_| relrsz > 0) {
@@ -645,12 +656,11 @@ fn check_relocations<S: Source + ?Sized>(
             if relocatable_word(index, r_off).is_none() || addend > span {
                 return Err(ElfError::Relocation);
             }
-            // (a table too big for the caller's memory is a refusal, not an abort: the table is client data of any size)
+            // (a table too big for the caller's memory is a refusal, `NoMemory`, not an abort: the table is client data of any size)
             out.try_push(Reloc {
                 offset: r_off,
                 addend,
-            })
-            .map_err(|_| ElfError::Relocation)?;
+            })?;
         }
     }
     sort_relocs(&mut out);
@@ -668,7 +678,7 @@ fn check_relocations<S: Source + ?Sized>(
 /// One word of the packed table: it must be a relocatable word (in a writable segment) and above the last (so no word is named twice, and the list is no longer
 /// than the words); its addend is read afterwards.
 fn push_packed(
-    out: &mut crate::chunkvec::ChunkVec<Reloc>,
+    out: &mut ChunkVec<Reloc>,
     last: &mut Option<u64>,
     index: &[FileRange],
     limit: u64,
@@ -682,12 +692,11 @@ fn push_packed(
     {
         return Err(ElfError::Relocation);
     }
-    // (a table too big for the caller's memory is a refusal, not an abort: the table is client data of any size)
+    // (a table too big for the caller's memory is a refusal, `NoMemory`, not an abort: the table is client data of any size)
     out.try_push(Reloc {
         offset: word,
         addend: 0,
-    })
-    .map_err(|_| ElfError::Relocation)?;
+    })?;
     *last = Some(word);
     Ok(())
 }
@@ -703,10 +712,10 @@ fn table_in_file(index: &[FileRange], table: u64, size: u64) -> Result<u64, ElfE
 }
 
 /// Sort the relocations by offset, in place (a heapsort over the vector's own `get` and `swap`: no memory of its own, and no more than `n log n` steps).
-fn sort_relocs(v: &mut crate::chunkvec::ChunkVec<Reloc>) {
-    let key = |v: &crate::chunkvec::ChunkVec<Reloc>, i: usize| v.get(i).map_or(0, |r| r.offset);
+fn sort_relocs(v: &mut ChunkVec<Reloc>) {
+    let key = |v: &ChunkVec<Reloc>, i: usize| v.get(i).map_or(0, |r| r.offset);
     // the sift of the element at `root` down in the heap of the first `n`
-    let sift = |v: &mut crate::chunkvec::ChunkVec<Reloc>, mut root: usize, n: usize| loop {
+    let sift = |v: &mut ChunkVec<Reloc>, mut root: usize, n: usize| loop {
         let Some(mut child) = root.checked_mul(2).and_then(|c| c.checked_add(1)) else {
             return;
         };
@@ -749,6 +758,14 @@ pub enum NoteError {
     Duplicate,
     /// No `PT_NOTE`, or none holds a note with the ABI owner and type.
     Missing,
+    /// The window the note is read through could not be had. (`abi_fits` answers `false`: a program whose note could not be read does not fit.)
+    NoMemory,
+}
+
+impl From<NoMemory> for NoteError {
+    fn from(_: NoMemory) -> NoteError {
+        NoteError::NoMemory
+    }
 }
 
 const PT_NOTE: u32 = 4;
@@ -778,7 +795,7 @@ pub fn abi_note(bytes: &[u8]) -> Result<(u32, u32), NoteError> {
 /// [`abi_note`] of an image a [`Source`] holds (a VMO read in pieces: `rt::spawn`).
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (as `abi_note`'s callers: the loader's start at boot, user code's `rt::spawn`)
 pub fn abi_note_source<S: Source + ?Sized>(src: &S) -> Result<(u32, u32), NoteError> {
-    let mut r = Reader::new(src);
+    let mut r = Reader::new(src).map_err(|_| NoteError::NoMemory)?;
     let (_, _, phoff, phnum) = parse_header(&mut r).map_err(|_| NoteError::BadElf)?;
     let mut found: Option<(u32, u32)> = None;
     // (the notes' bytes all together are at most the file's: with a header table of 1,170 entries, each one naming the whole file, the work would be

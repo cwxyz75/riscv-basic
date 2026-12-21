@@ -1,0 +1,29 @@
+[package]
+name = "kshared"
+version = "0.1.0"
+edition = "2021"
+description = "OS track (FA3, OD422): the pure modules that the kernel and user space share, with no `alloc` of their own: usync, ring, elf, fdt, iommutree (kcore re-exports each at its old path)"
+
+[dependencies]
+abi = { path = "../abi" }
+falloc = { path = "../falloc" }
+
+[features]
+# SIO1's negative controls (`kcore/tests/ring_concurrency.rs`, loom and shuttle, must fail with each); kcore forwards them.
+fault-ring-flag-early = []
+fault-ring-no-recheck = []
+
+# Concurrency checkers, host only (dependencies, not dev-dependencies, because the library itself uses their atomics under the cfg):
+# `RUSTFLAGS="--cfg loom"` (or "--cfg shuttle") swaps the atomics in `kshared::sync` for the checker's own (and so `kcore::sync`'s: it re-exports these).
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
+[target.'cfg(shuttle)'.dependencies]
+shuttle = "0.8"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)", "cfg(shuttle)"] }
+
+# FA3: the parser's allocations (its window, its segments, its relocations) are refused one at a time in `tests/elf_loader.rs` and `tests/elf_note.rs`.
+[dev-dependencies]
+failalloc = { path = "../failalloc" }

@@ -10,7 +10,7 @@
 //!   for it: a read that waits for the client's pager is an event on the server's port. The reads, in order: the header and program headers (and, for a static-PIE,
 //!   its dynamic section and relocation table, and the ABI note), each into a `Vec`; then, for each segment, its file bytes into the segment's VMO.
 //!
-//! The header, the program headers, the relocations and the note are checked by `kcore::elf` itself, over a **resident** copy of the pieces of the image read so
+//! The header, the program headers, the relocations and the note are checked by `kshared::elf` itself, over a **resident** copy of the pieces of the image read so
 //! far ([`Resident`]): a read the parser makes of a piece not yet read is not an error but the next [`Want`], and the parse begins again when it arrives. So the
 //! machine and the one-shot loader accept and refuse the same images with the same error, by the same code. A piece is read a window at a time, the window doubling
 //! (16 KiB up to 1 MiB) as misses go on, so the parses a load makes are logarithmic in the image's tables, not one per window.
@@ -21,7 +21,7 @@ use abi::rights::ProcessRights;
 use abi::user::STACK_TOP;
 use alloc::vec::Vec;
 use core::cell::Cell;
-use kcore::elf::{self, Source};
+use kshared::elf::{self, Source};
 
 /// Why a spawn failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

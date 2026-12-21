@@ -12,7 +12,7 @@ abi = { path = "../abi" }
 cfmt = { path = "../cfmt" }
 proto = { path = "../proto" }
 rt = { path = "../rt", features = ["heap"] }
-kcore = { path = "../kcore" }
+kshared = { path = "../kshared" }
 waitcore = { path = "../waitcore" }
 libm = "0.2"
 sockshim = { path = "../sockshim" }

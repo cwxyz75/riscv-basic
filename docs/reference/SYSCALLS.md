@@ -45,7 +45,7 @@ written against the library alone that checks this reference; `syscall-tests.tsv
     `ABI_MISMATCH` (-118, `FILE-STATUS.md`), and libc maps it to `ENOEXEC`. `fork` clones a process and loads no ELF, so it has no check. **There is no new syscall status:** no syscall takes an ELF (the kernel parses one only
     at boot, OS-ARCHITECTURE 9), so the refusal is a loader error and a launcher reply code. `rt`'s start-up checks too, the second line for a launcher that skipped the first: `rt_start` compares `sys_abi_version()` with the
     pair compiled into the program by the same predicate, and on a mismatch ends the program with exit code `rt::EXIT_ABI_MISMATCH` (-3003) before `app_main` runs (it prints `##PANIC user program: built for ABI M.m, the kernel is M.m`
-    only if the program already holds a debug resource, which comes with its startup message, so usually it says nothing and the exit code is the signal). Tests: `abi::version`'s host tests, `kcore/tests/elf_note.rs`,
+    only if the program already holds a debug resource, which comes with its startup message, so usually it says nothing and the exit code is the signal). Tests: `abi::version`'s host tests, `kshared/tests/elf_note.rs`,
     `programs_are_refused_unless_their_abi_fits` (suite), `a_program_built_for_another_abi_is_not_started` (kernel boot), `abi-conformance`, and the build check (`kernel/build.rs` fails a build in which any embedded program
     lacks the note with exactly the pair of `abi::version`).
 - **Every call that makes an object names the job it charges** (AC4, P5, OD259): a job handle with MANAGE, or 0 for the caller's own job. **Where it stands in the argument list:** the **last argument**, unless the call's
@@ -204,7 +204,7 @@ section always says what is true now.
 - **P10 Versioned by major and minor; a minor is additive.** A program runs only on the same major and a kernel whose minor is at least the one it was built
   against; it carries the pair in an ELF note, and the loaders refuse a mismatch or a missing note. Until the freeze every breaking change bumps the major.
   Enforced by: `abi::version::compatible`'s host test (every combination around the boundaries), the build check (`kernel/build.rs`: every program carries the note with this build's pair),
-  `kcore/tests/elf_note.rs`, and the suite's `programs_are_refused_unless_their_abi_fits`. Status: holds.
+  `kshared/tests/elf_note.rs`, and the suite's `programs_are_refused_unless_their_abi_fits`. Status: holds.
 
 ## Limits
 
