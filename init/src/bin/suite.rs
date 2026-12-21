@@ -36630,8 +36630,9 @@ fn memfsd_tmp_is_sized_from_the_ram_of_the_machine() -> Outcome {
     ensure_eq!(tmp.unlink(b"big"), Ok(()), "the 32 MiB file goes");
     for i in 0..20_000u32 {
         let name = alloc::format!("n{i}");
+        // (no right to the data: no stream and no VMO for each of 20,000 files, which the test is not about: it is about the number of nodes the machine's RAM allows)
         let f = tmp
-            .open(name.as_bytes(), pfl::CREATE, prt::READ | prt::WRITE)
+            .open(name.as_bytes(), pfl::CREATE, 0)
             .map_err(|e| msg_e(e, line!()))?;
         f.close();
     }
