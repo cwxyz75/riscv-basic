@@ -2436,14 +2436,15 @@ fn replace_swap_in<M: PhysMem>(
         space.replace_unprepare_in(&mut *mem, vid, fam);
         return Err(region_status(x));
     }
-    // (the swap cannot fail; it merges with a neighbour that agrees, at the edges)
-    space.replace_swap_in(
-        &mut *mem,
-        (call.start, call.end, call.token),
-        (vid, koid, vmo_page, fam),
-        (perms, max_perms),
-    );
-    Ok(())
+    // (the swap merges with a neighbour that agrees, at the edges; it fails only for want of memory for the VMO's list of mappings, with the range unmapped)
+    space
+        .replace_swap_in(
+            &mut *mem,
+            (call.start, call.end, call.token),
+            (vid, koid, vmo_page, fam),
+            (perms, max_perms),
+        )
+        .map_err(region_status)
 }
 
 /// The tables of the replacing mapping, charged exactly. A frame of its own (KT13).

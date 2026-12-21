@@ -10,8 +10,8 @@
 //!
 //! and then arms it around the code under test: [`start`]`(n)` says which allocation fails (the `n`-th made while armed; with [`set_persist`], that one
 //! and every one after it, as real exhaustion does not recover), [`arm`] begins counting and [`disarm`] ends it and returns the count. The state is
-//! **per thread** (the test harness runs tests on threads of one process), except [`EXEMPT`], a process-wide counter a test's fake machine raises while
-//! it allocates for itself (the allocations of the fake are not the code under test).
+//! **per thread** (the test harness runs tests on threads of one process), [`EXEMPT`] too: a counter of the thread, which a test's fake machine raises while
+//! it allocates for itself (the allocations of the fake are not the code under test, and another test's thread is not exempted by it).
 //!
 //! Two ways to run an operation with every allocation failing in turn:
 //!
@@ -23,7 +23,7 @@
 //!   (default 4000) and `KALLOC_PERSIST` adds the persistent mode.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
 thread_local! {
     static ARMED: Cell<bool> = const { Cell::new(false) };
@@ -33,8 +33,40 @@ thread_local! {
     static SITE: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Non-zero while a test's fake machine allocates for itself: such allocations are neither counted nor failed.
-pub static EXEMPT: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static EXEMPT_N: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Non-zero while a test's fake machine allocates for itself: such allocations are neither counted nor failed. **Per thread** (a test thread's fake does
+/// not exempt the code under test on another thread). It has the calls of an atomic counter (the `Ordering` is not used), so that a fake's
+/// `EXEMPT.fetch_add(1, Relaxed)` reads as it always did.
+pub static EXEMPT: Exempt = Exempt;
+
+/// The type of [`EXEMPT`].
+pub struct Exempt;
+
+impl Exempt {
+    /// Raise this thread's count by `n`; returns the count before.
+    pub fn fetch_add(&self, n: usize, _: Ordering) -> usize {
+        EXEMPT_N.with(|c| {
+            let was = c.get();
+            c.set(was.saturating_add(n));
+            was
+        })
+    }
+    /// Lower this thread's count by `n`; returns the count before.
+    pub fn fetch_sub(&self, n: usize, _: Ordering) -> usize {
+        EXEMPT_N.with(|c| {
+            let was = c.get();
+            c.set(was.saturating_sub(n));
+            was
+        })
+    }
+    /// This thread's count.
+    pub fn load(&self, _: Ordering) -> usize {
+        EXEMPT_N.with(|c| c.get())
+    }
+}
 
 /// Begin a count: the `n`-th allocation made while armed (across all the armed regions after this call) fails. `n = 0` fails none.
 pub fn start(n: usize) {

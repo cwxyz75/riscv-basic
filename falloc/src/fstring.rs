@@ -1,4 +1,4 @@
-//! `FString`: UTF-8 text in an [`FVec<u8>`], every allocation in a `try_*` call (FA1), and [`try_format!`](crate::try_format): formatted text
+//! `FString`: UTF-8 text in a `String` that is never grown by an infallible call, every allocation in a `try_*` call (FA1), and [`try_format!`](crate::try_format): formatted text
 //! appended with room made before each write.
 //!
 //! ```compile_fail
@@ -13,32 +13,38 @@
 //! assert_eq!(&*s, "ab-07!");
 //! ```
 
-use crate::{FVec, NoMemory};
+use crate::NoMemory;
+use alloc::string::String;
 use core::borrow::Borrow;
 use core::fmt;
 use core::ops::Deref;
 
-/// A string that can say no. Its bytes are always UTF-8 (only `&str` and `char` get in).
+/// A string that can say no. A `String` inside, so `as_str` is free and the UTF-8 is the standard library's; only `try_*` calls grow it.
 #[derive(Default, PartialEq, Eq, PartialOrd, Ord)]
-pub struct FString(FVec<u8>);
+pub struct FString(String);
 
 impl FString {
     pub const fn new() -> FString {
-        FString(FVec::new())
+        FString(String::new())
     }
 
     /// A string of a copy of `s`, or no memory.
     pub fn try_from_str(s: &str) -> Result<FString, NoMemory> {
-        Ok(FString(FVec::try_from_slice(s.as_bytes())?))
+        let mut t = FString::new();
+        t.0.try_reserve_exact(s.len()).map_err(|_| NoMemory)?; // (a copy: the size it needs, as `FVec::try_from_slice` takes)
+        t.0.push_str(s);
+        Ok(t)
     }
 
     pub fn try_reserve(&mut self, n: usize) -> Result<(), NoMemory> {
-        self.0.try_reserve(n)
+        self.0.try_reserve(n).map_err(|_| NoMemory)
     }
 
     /// Append `s`, or no memory (the string is as it was).
     pub fn try_push_str(&mut self, s: &str) -> Result<(), NoMemory> {
-        self.0.try_extend_from_slice(s.as_bytes())
+        self.0.try_reserve(s.len()).map_err(|_| NoMemory)?;
+        self.0.push_str(s); // (room was made above: no allocation)
+        Ok(())
     }
 
     /// Append `c`, or no memory (the string is as it was).
@@ -53,12 +59,11 @@ impl FString {
     }
 
     pub fn as_str(&self) -> &str {
-        // (the bytes are UTF-8 by construction; a refusal to decode, which cannot happen, shows as an empty string)
-        core::str::from_utf8(&self.0).unwrap_or("")
+        self.0.as_str()
     }
 
     pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+        self.0.as_bytes()
     }
 
     pub fn capacity(&self) -> usize {

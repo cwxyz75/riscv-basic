@@ -133,6 +133,8 @@ jobs:
       - name: The boot harness refuses more harts in flight than the host has cores, and chaos packs its boots to fit (OD183)
         run: python3 scripts/host_cores.py --self-test
       - run: cargo test -p abi -p cfmt -p clockmodel -p data -p ish -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc
+      - name: falloc's release-build contract (an insert outside its reserve is an Err, not a panic; FA1)
+        run: cargo test -p falloc --release --test insert_reserved
 
   # The second half of `host (rest)`, a job of its own since 2026-12-19 (the io-vmo-async epic's gate, run 50483247698: the job ran past its 10 minutes
   # with the host tests, the transcripts and the controls in one): the crates that do not build `kcore`.

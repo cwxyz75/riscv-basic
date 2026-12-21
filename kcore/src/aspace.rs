@@ -3321,17 +3321,20 @@ impl Vmos {
 
     /// Record a region (after `maps_reserve`). `meter` is the job of the space that maps it (`AddressSpace::set_meter`): the stranger looks under way
     /// that have gone by the node hear of it here (`look_note`).
-    fn maps_insert(&mut self, id: u64, key: (u64, u64), m: MapRef, meter: Option<JobId>) {
-        self.max_owner = self.max_owner.max(key.0);
-        if self.stranger_looks.is_some() {
-            self.look_note(id, key.0, m, meter);
-        }
+    ///
+    /// `Err` only when the room `maps_reserve` made was not there: the entry is **not** recorded and nothing else changes (the counts and the look are
+    /// after the insert), so the caller, which has not recorded the region either, or takes it back, stays consistent. The room is there when the
+    /// caller holds one section from its `maps_reserve` to here (`map_region_obj`, `split_at`: the store is `&mut` throughout, and nothing between
+    /// the two touches this VMO's list); across sections it is not (`replace_swap_in` reserves again in its own section).
+    fn maps_insert(
+        &mut self,
+        id: u64,
+        key: (u64, u64),
+        m: MapRef,
+        meter: Option<JobId>,
+    ) -> Result<(), falloc::NoMemory> {
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
-            let Ok(old) = v.maps.insert_reserved(key, m) else {
-                // (room was reserved by `maps_reserve`: a caller that skipped it loses the entry, and the counts below must not include it)
-                debug_assert!(false, "maps_insert without maps_reserve");
-                return;
-            };
+            let old = v.maps.insert_reserved(key, m)?;
             if let Some(old) = old {
                 v.exec_maps = v.exec_maps.saturating_sub(u32::from(old.executable()));
                 v.write_maps = v.write_maps.saturating_sub(u32::from(old.writable()));
@@ -3339,6 +3342,11 @@ impl Vmos {
             v.exec_maps = v.exec_maps.saturating_add(u32::from(m.executable()));
             v.write_maps = v.write_maps.saturating_add(u32::from(m.writable()));
         }
+        self.max_owner = self.max_owner.max(key.0);
+        if self.stranger_looks.is_some() {
+            self.look_note(id, key.0, m, meter);
+        }
+        Ok(())
     }
 
     fn maps_remove(&mut self, id: u64, key: (u64, u64)) {
@@ -11667,12 +11675,14 @@ impl<F: PageTableFormat> AddressSpace<F> {
             )
             .reserved();
         self.next_gen = self.next_gen.saturating_add(1); // (a u64 counter: it does not wrap in any lifetime)
+                                                         // (the room is there: `maps_reserve` above made it, and `vmos` is `&mut` to here, with nothing between that touches this VMO's list)
         vmos.maps_insert(
             vmo.id,
             (self.owner, start),
             MapRef::of(pages, vmo_page, perms.write, perms.exec),
             self.meter,
-        );
+        )
+        .reserved();
         Ok(())
     }
 
@@ -12283,7 +12293,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
             )
             .with_exec(perms.get().exec),
             self.meter,
-        );
+        )
+        .reserved(); // (`split_at` made the room, `vmos` is `&mut` from its `maps_reserve` to here, and nothing between touches this VMO's list)
     }
 
     /// Unmap `[start, start + len)` (page aligned; holes are fine): regions are split at the edges and the ones inside go, with their
@@ -13766,22 +13777,16 @@ impl<F: PageTableFormat> AddressSpace<F> {
         }
     }
 
-    /// The swap of a replacement (T306), after `replace_prepare_in` and the new region's tables, in the same section: the old regions of `[start,
-    /// end)` go, with their VMO references (a VMO's last frees its frames: the caller checked that no page of the range was mapped since the clearing
-    /// pass began, and every hart was flushed after the last step, TLB2), the new one is inserted in the room reserved for it, and it merges with a
-    /// neighbour that agrees. Infallible. A frame of its own (KT13).
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: start < end, both page aligned (checked by the caller)
+    /// The new region of a swap and its entry in the VMO's list, in the room made (`replace_swap_in`, which made the room for the entry in this section). A frame
+    /// of its own (KT13).
     #[inline(never)]
-    pub fn replace_swap_in<M: PhysMem>(
+    fn swap_record(
         &mut self,
-        mem: &mut dyn crate::vmofam::MemAccess<M>,
-        (start, end, token): (u64, u64, u32),
+        vmos: &mut Vmos,
+        (start, pages, large): (u64, u64, bool),
         (vmo, koid, vmo_page, fam): (VmoRef, u64, u64, u64),
         (perms, max_perms): (Perms, Perms),
     ) {
-        let pages = (end - start) / PAGE_SIZE;
-        self.replace_drop_old_in(mem, (start, end, token), vmo);
-        let large = mem.fam_keyed(vmo, fam).vmos.is_large(vmo.id);
         self.regions
             .insert_reserved(
                 start,
@@ -13801,14 +13806,50 @@ impl<F: PageTableFormat> AddressSpace<F> {
             )
             .reserved();
         self.next_gen = self.next_gen.saturating_add(1);
-        mem.fam_keyed(vmo, fam).vmos.maps_insert(
+        // (the room was made in this section, by the caller)
+        vmos.maps_insert(
             vmo.id,
             (self.owner, start),
             MapRef::of(pages, vmo_page, perms.write, perms.exec),
             self.meter,
+        )
+        .reserved();
+    }
+
+    /// The swap of a replacement (T306), after `replace_prepare_in` and the new region's tables, in the same section: the old regions of `[start,
+    /// end)` go, with their VMO references (a VMO's last frees its frames: the caller checked that no page of the range was mapped since the clearing
+    /// pass began, and every hart was flushed after the last step, TLB2), the new one is inserted in the room reserved for it, and it merges with a
+    /// neighbour that agrees. `Err(TooMany)` only when no memory is left for the VMO's list of mappings, after the old regions went (see the body). A frame of its own (KT13).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: start < end, both page aligned (checked by the caller)
+    #[inline(never)]
+    pub fn replace_swap_in<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        (start, end, token): (u64, u64, u32),
+        (vmo, koid, vmo_page, fam): (VmoRef, u64, u64, u64),
+        (perms, max_perms): (Perms, Perms),
+    ) -> Result<(), RegionError> {
+        let pages = (end - start) / PAGE_SIZE;
+        self.replace_drop_old_in(mem, (start, end, token), vmo);
+        // (one section for the VMO's list and the region: the section of `replace_ready_in` ended since, and another mapping of this VMO may have used the room
+        // it made, so the room is made again here, in the section that uses it. No memory refuses the swap *after* the old regions went: the range is then
+        // unmapped, every list and count agree, and the new region's reference is given back)
+        let sec = mem.fam_keyed(vmo, fam);
+        if sec.vmos.maps_reserve(vmo.id).is_err() {
+            let _ = sec.vmos.release(sec.mm, sec.jobs, vmo.id);
+            self.settle_regions(sec.jobs);
+            return Err(RegionError::TooMany);
+        }
+        let large = sec.vmos.is_large(vmo.id);
+        self.swap_record(
+            sec.vmos,
+            (start, pages, large),
+            (vmo, koid, vmo_page, fam),
+            (perms, max_perms),
         );
         self.settle_regions(mem.ledger());
         self.merge_edges_in(mem, start, end);
+        Ok(())
     }
 
     /// A replacement that is refused or given up (T306): the regions of `[start, end)` it marked are ordinary again and merged back where it split them,
