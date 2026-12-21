@@ -1123,6 +1123,7 @@ pub fn supply_held<M: PhysMem>(
         match supply_step(mem, (dst, dpage), count, (src, spage), &mut cur) {
             SupplyStep::More => {}
             SupplyStep::Held => break Err((cur.done, VmoError::Busy)),
+            SupplyStep::Swap => break Err((cur.done, VmoError::NeedPager)),
             SupplyStep::Done(r) => break r.map(|()| cur.done),
         }
     };
@@ -1157,6 +1158,9 @@ pub enum SupplyStep {
     /// The destination is held by another call after `cursor.done` pages moved (nothing of this batch applied: its frames went back to the source). The caller
     /// ends the section, waits for the destination's holder (`Vmos::post_for_call`, the fence), and steps again.
     Held,
+    /// The next page to move is a source page out on swap that the destination lacks (T389): the pages before it moved, the need for its swap read is posted (`Vmos::post_supply_swap_need`, with
+    /// the run left to move) and the supply is waiting for it. The caller ends the section, waits for the page as any call waits for a page it needs, and steps again.
+    Swap,
     /// The supply is over: `Ok`, or the error that stopped it (`cursor.done` pages moved).
     Done(Result<(), (u64, VmoError)>),
 }
@@ -1193,11 +1197,29 @@ pub fn supply_step<M: PhysMem>(
     };
     cur.done += got;
     match err {
+        // (a page that came back meanwhile is nothing to wait for: the next step moves it)
+        Some(VmoError::NeedPager)
+            if post_swap_wait(mem, src, (spage + cur.done, count - cur.done)) =>
+        {
+            SupplyStep::Swap
+        }
+        Some(VmoError::NeedPager) => SupplyStep::More,
         Some(VmoError::Busy) if cur.done > 0 => SupplyStep::Held,
         Some(e) => SupplyStep::Done(Err((cur.done, e))),
         None if cur.done >= count => SupplyStep::Done(Ok(())),
         None => SupplyStep::More,
     }
+}
+
+/// The need of a supply that met a source page out on swap the destination lacks (`Vmos::post_supply_swap_need`): page `page` of `src`, `left` pages still to move
+/// from it. Whether one was posted. A frame of its own (KT13).
+#[inline(never)]
+fn post_swap_wait<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    src: VmoRef,
+    (page, left): (u64, u64),
+) -> bool {
+    mem.fam(src).vmos.post_supply_swap_need(src.id, page, left)
 }
 
 /// The batch of [`supply_step`]: the frames of its `n` pages in this frame, its phases each in its own (KT13).
@@ -1224,12 +1246,15 @@ fn supply_batch<M: PhysMem>(
     (src, spage): (VmoRef, u64),
     batch: &mut [Pfn],
 ) -> Result<(u64, Option<VmoError>), VmoError> {
-    let n = batch.len() as i64;
-    // 1: out of the source, into transit
+    // 1: out of the source, into transit (a source page out on swap has no frame: it is not in transit, T389)
     let sjob: JobId = {
         let s = mem.fam(src);
         s.vmos.supply_out(s.mm, src.id, spage, batch)?
     };
+    let n = batch
+        .iter()
+        .filter(|&&f| f != crate::aspace::NO_FRAME)
+        .count() as i64;
     mem.transit(n);
     // 2: into the destination
     let (taken, got, err) = {

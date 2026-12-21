@@ -143,7 +143,7 @@ pub struct PagerNeed {
     pub vmo: VmoRef,
     pub page: u64,
     /// The run of pages the call that posted it needs from `page` on, 1 or more (NR1: a `vmo_write`, `vmo_commit` or `vmo_read` over absent pages asks the pager
-    /// for the whole run in one request, as far as the call's range goes; the wait is for `page`, the first). 1 for a fault, a fence, a look and a swap's need.
+    /// for the whole run in one request, as far as the call's range goes; the wait is for `page`, the first). 1 for a fault, a fence and a look, and for a swap's need but a supply's (T389: the run the supply has left, which the swap area reads ahead).
     pub pages: u32,
 }
 
@@ -1974,6 +1974,9 @@ impl Vmo {
     }
 }
 
+/// What `Vmos::supply_out` writes in place of a frame for a source page that is out on swap (T389): no frame, nothing taken from the page.
+pub const NO_FRAME: Pfn = Pfn::MAX;
+
 /// One side of a `pager_supply`, as `Vmos::supply_side` reads it.
 #[derive(Clone, Copy, Debug)]
 pub struct SupplySide {
@@ -1991,7 +1994,7 @@ pub struct SupplySide {
 }
 
 /// `supply_check` over its two sides, the refusals in the order a single store gives them: the pager's VMO gone or not a pager's, the source
-/// gone, either busy, the source not a plain VMO of its own, either range outside its VMO, a source page with no frame.
+/// gone, either busy, the source not a plain VMO of its own, either range outside its VMO, a source page with no frame that is not out on swap.
 pub fn supply_judge(
     d: Option<SupplySide>,
     dpage: u64,
@@ -6554,31 +6557,42 @@ impl Vmos {
         crate::vmofam::supply(&mut one, (dst, dpage), count, (src, spage))
     }
 
-    /// The source's pages that a write-out is under way for are clean again (a supply takes them: T324), and one that is out on swap is read back first: its
-    /// need is posted and the call answers `NeedPager` (a refusal: the kernel waits for the page and makes the call again), as a page of a pager's VMO that is not supplied is.
+    /// The source's pages that a write-out is under way for are clean again (a supply takes them: T324). A page out on swap is **not** read back here (T389): it is
+    /// committed, and the move meets it as a page with no frame to take (`supply_out`): where the destination has the page already nothing is needed of it, and
+    /// where it has not the supply waits for the swap read and goes on from that page (`SupplyStep::Swap`, with the need `post_supply_swap_need` posts).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: spage + i < spage + count, which the caller checked against the size
-    fn supply_swap_ready(&mut self, src: u64, spage: u64, count: u64) -> Result<(), VmoError> {
+    fn supply_swap_ready(&mut self, src: u64, spage: u64, count: u64) {
         let Some(s) = self.vmo(src) else {
-            return Ok(()); // (`supply_hold` says so)
+            return; // (`supply_hold` says so)
         };
         if s.pager.is_some() || spage.saturating_add(count) > s.pages {
-            return Ok(());
-        }
-        for i in 0..count {
-            if self
-                .vmo(src)
-                .is_some_and(|v| v.committed.swap_slot(spage + i).is_some())
-            {
-                self.post_swap_need(src, spage + i);
-                return Err(VmoError::NeedPager);
-            }
+            return;
         }
         if let Some(mut v) = Self::vmo_in(&mut self.slots, src) {
             for i in 0..count {
                 v.committed.cancel_transit(spage + i);
             }
         }
-        Ok(())
+    }
+
+    /// The need of a supply that met a source page out on swap the destination lacks (T389): the swap read of page `page` of `src`, asked for with the run of `run`
+    /// pages the supply still has to move from it (the swap pager begins the reads of the pages of the run that are out on swap too, as far as its window goes, so the
+    /// supply does not wait for them one at a time). The same need `vmo_read` posts. Returns whether a need was posted (false: the page is not out on swap now).
+    pub fn post_supply_swap_need(&mut self, src: u64, page: u64, run: u64) -> bool {
+        if self
+            .vmo(src)
+            .is_none_or(|v| v.committed.swap_slot(page).is_none())
+        {
+            return false;
+        }
+        match self.post_swap_need(src, page) {
+            Some(mut need) => {
+                need.pages = u32::try_from(run.max(1)).unwrap_or(u32::MAX);
+                self.need = Some(need);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Is a walk over the VMO's mappings under way that holds other changes to its pages off (T335 slice C: a supply's, a SNAPSHOT's, a writeback
@@ -6780,14 +6794,13 @@ impl Vmos {
         }
     }
 
-    /// The first section of a `pager_supply` (T335 slice C, T305 B): the source's pages are checked (none out on swap: its need is posted and the
-    /// call is refused once the kernel has waited for it; no range call or walk under way; inside the source; every page committed), except that
+    /// The first section of a `pager_supply` (T335 slice C, T305 B): the source's pages are checked (a page out on swap is committed: the move meets it, T389; no range call or walk under way; inside the source; every page committed), except that
     /// they may still be mapped (the walk that follows takes them out of every space; `supply_held_ready` checks that none is held then, and
     /// `vmofam::supply_held` moves them), and the source is marked as
     /// supplying until `supply_end`: from here a fault on it is `Fenced` (none can map a page again before the frames move), and every call that would
     /// change it is refused `Busy`.
     pub fn supply_hold(&mut self, src: u64, spage: u64, count: u64) -> Result<(), VmoError> {
-        self.supply_swap_ready(src, spage, count)?;
+        self.supply_swap_ready(src, spage, count);
         let s = self.vmo(src).ok_or(VmoError::Gone)?;
         if Self::held_off(s) {
             return Err(self.held_refused(src));
@@ -6796,7 +6809,9 @@ impl Vmos {
         if send > s.pages {
             return Err(VmoError::OutOfRange);
         }
-        if (spage..send).any(|p| s.committed.get(p).is_none()) {
+        // (a page out on swap is committed: it is met by the move, T389)
+        if (spage..send).any(|p| s.committed.get(p).is_none() && s.committed.swap_slot(p).is_none())
+        {
             return Err(VmoError::NotSuppliable);
         }
         let walker = self.section_thread();
@@ -6833,6 +6848,8 @@ impl Vmos {
         for i in 0..count {
             match s.committed.get(spage + i) {
                 Some(pfn) if mm.db.refs(pfn) == Some(1) => {}
+                // (a page out on swap: no frame, nothing maps it, T389)
+                None if s.committed.swap_slot(spage + i).is_some() => {}
                 _ => return Err(VmoError::NotSuppliable),
             }
         }
@@ -6885,16 +6902,31 @@ impl Vmos {
         for i in 0..out.len() as u64 {
             match s.committed.get(spage + i) {
                 Some(pfn) if mm.db.refs(pfn) == Some(1) => {}
+                // (a page out on swap has no frame to take: its place in `out` is `NO_FRAME`, T389)
+                None if s.committed.swap_slot(spage + i).is_some() => {}
                 _ => return Err(VmoError::NotSuppliable),
             }
         }
         let job = s.job;
+        self.supply_take(src, spage, out);
+        Ok(job)
+    }
+
+    /// `supply_out`'s taking of the frames (its pages were checked): each page's frame to `out` and its slot made a hole, a page out on swap `NO_FRAME` and left as it is
+    /// (T389). A frame of its own (KT13).
+    #[inline(never)]
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: spage + i < spage + out.len(), checked against the size by the caller
+    fn supply_take(&mut self, src: u64, spage: u64, out: &mut [Pfn]) {
         if let Some(mut v) = Self::vmo_in(&mut self.slots, src) {
             for (i, f) in out.iter_mut().enumerate() {
-                *f = v.committed.make_hole(spage + i as u64).unwrap_or(0);
+                let page = spage + i as u64;
+                *f = if v.committed.swap_slot(page).is_some() {
+                    NO_FRAME
+                } else {
+                    v.committed.make_hole(page).unwrap_or(0)
+                };
             }
         }
-        Ok(job)
     }
 
     /// `pager_supply`'s second phase, under the pager VMO's family: the frames in transit become pages `dpage ..` of `dst`, the destination's job
@@ -6929,6 +6961,15 @@ impl Vmos {
         let djob = d.job;
         let (mut taken, mut done) = (0u64, 0u64);
         for (i, &pfn) in frames.iter().enumerate() {
+            if pfn == NO_FRAME {
+                // (T389: the source's page is out on swap and has no frame to give: where the destination has the page already nothing is needed of it, and where it has not
+                // the supply stops before it and waits for the swap read; the pages before it are supplied)
+                if self.dest_has_page(dst, dpage + i as u64) {
+                    done += 1;
+                    continue;
+                }
+                return (taken, done, Some(VmoError::NeedPager));
+            }
             match self.supply_page(mm, jobs, (dst, djob), dpage + i as u64, pfn) {
                 // (a page already supplied: the waiter is served as well, and the source keeps its page)
                 Ok(false) => done += 1,
@@ -6943,6 +6984,19 @@ impl Vmos {
             self.copy_state |= F_RECLAIM_DUE; // (clean pages are there for the sweep, T321)
         }
         (taken, done, None)
+    }
+
+    /// Does the pager VMO `dst` have page `page` already, or is it no page of the file (`supply_in` leaves it as it is and the source keeps its page)?
+    #[inline(never)]
+    fn dest_has_page(&self, dst: u64, page: u64) -> bool {
+        // (a page out on swap is supplied already: its slot is the page's only copy, and is not replaced, nor is the page charged again, T323)
+        self.vmo(dst).is_some_and(|v| {
+            v.committed.contains(page)
+                || matches!(v.committed.entry(page), Entry::Swap(_))
+                // (STR3: a page at or past the end of a file a pager made is no page of the file, which a cut may have put there since the request: not taken, the source keeps its page.
+                // STR16: nor is a page the kernel zero-fills)
+                || (v.is_file_pager() && (page >= v.file_end() || v.zero_filled(page)))
+        })
     }
 
     /// One page of `supply_in`: frame `pfn` becomes page `page` of the pager VMO `dst` (charged to `djob`): whether it did (`false`: the page was supplied already, or **is not the pager's to
@@ -6961,18 +7015,7 @@ impl Vmos {
         page: u64,
         pfn: Pfn,
     ) -> Result<bool, VmoError> {
-        // (a page out on swap is supplied already: its slot is the page's only copy, and is not replaced, nor is the page charged again, T323)
-        if self.vmo(dst).is_some_and(|v| {
-            v.committed.contains(page) || matches!(v.committed.entry(page), Entry::Swap(_))
-        }) {
-            return Ok(false);
-        }
-        // (STR3: a page at or past the end of a file a pager made is no page of the file, which a cut may have put there since the request: not taken, the source keeps its page. STR16: nor is a
-        // page the kernel zero-fills)
-        if self
-            .vmo(dst)
-            .is_some_and(|v| v.is_file_pager() && (page >= v.file_end() || v.zero_filled(page)))
-        {
+        if self.dest_has_page(dst, page) {
             return Ok(false);
         }
         let (from, z) = self
@@ -7023,6 +7066,9 @@ impl Vmos {
         // ledger, must not run until the section's end stores the totals again)
         let _ = jobs.ledger();
         for (i, &pfn) in frames.iter().enumerate() {
+            if pfn == NO_FRAME {
+                continue; // (a page out on swap: `supply_out` left its slot as it was)
+            }
             let page = spage + i as u64;
             let hole = self
                 .vmo(src)

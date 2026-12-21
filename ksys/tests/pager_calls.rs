@@ -7,7 +7,7 @@ use kcore::aspace::{AddressSpace, PagerNeed, Vmos};
 use kcore::frame::FrameDb;
 use kcore::hview::Lookup;
 use kcore::ipc::{self, Quota};
-use kcore::job::{JobId, Jobs};
+use kcore::job::{JobId, Jobs, Limits};
 use kcore::object::ObjId;
 use kcore::pager::{Outcome, WaitNode};
 use kcore::pagetable::PageTable;
@@ -1763,28 +1763,38 @@ fn swap_page_in(w: &mut W, id: u64, p: u64) {
     assert!(w.vmos.swap_in_page(id, p, pfn).is_some());
 }
 
-/// T389: a source page that is out on swap is committed (as `vmo_read` counts it): `pager_supply` is not a plain BAD_STATE for it. The call is
-/// refused with the swap need posted (the kernel waits for the swap read and makes the call again), and it succeeds once the page is back. A page that was never written (a hole) stays BAD_STATE.
+/// T389: a source page that is out on swap is committed (as `vmo_read` counts it): `pager_supply` does not refuse BAD_STATE for it. The pages before it move,
+/// the swap need for it is posted (the run left to move is its `pages`), the call waits for the page and goes on from it once it is back.
 #[test]
-fn a_source_page_out_on_swap_is_waited_for_not_refused_bad_state() {
+fn a_source_page_out_on_swap_is_waited_for_and_the_supply_goes_on() {
     let mut w = world();
     let (src, sh) = w.source(3, 7);
     let (pv, vh) = w.pager_vmo(5, 4);
     swap_page_out(&mut w, src, 1, 41);
-    let r = w.supply(vh, 0, 3 * 4096, sh, 0);
-    // (a refusal is BAD_STATE with a need posted: the need, not the status, tells the kernel to wait and make the call again)
-    assert_eq!(r, Err(ksys::refuse()), "refused, to be made again");
+    let mut run = SupplyRun::begin(&mut w, vh, sh, 3);
+    assert_eq!(run.step(&mut w), SupplyOutcome::Wait);
     let need = w.vmos.take_need().expect("the swap need was posted");
-    assert_eq!((need.vmo.id, need.page), (src, 1));
-    assert_eq!(w.vmos.committed_pages(pv), Some(0), "nothing moved");
+    assert_eq!((need.vmo.id, need.page, need.pages), (src, 1, 2));
+    assert_eq!(
+        w.vmos.committed_pages(pv),
+        Some(1),
+        "the page before it moved"
+    );
+    // (the source's mark is up: nothing swaps the page out again between its read and the move)
     swap_page_in(&mut w, src, 1);
-    assert_eq!(w.supply(vh, 0, 3 * 4096, sh, 0), Ok(()));
+    assert!(w
+        .vmos
+        .swap_out_page(src, 1, 42, &|f| w.mm.db.is_pinned(f))
+        .is_none());
+    assert_eq!(run.step(&mut w), SupplyOutcome::Done(Ok(())));
+    run.end(&mut w);
     assert_eq!(w.vmos.committed_pages(pv), Some(3));
+    assert_endings_tile(&run.endings, 3);
 }
 
-/// T389: a source page that was never written stays BAD_STATE.
+/// T389: a source page that was never written, or was decommitted, stays BAD_STATE, and no need is posted: the kernel does not wait.
 #[test]
-fn a_source_page_never_written_is_still_bad_state() {
+fn a_source_page_never_written_or_decommitted_is_still_bad_state() {
     let mut w = world();
     let (_, vh) = w.pager_vmo(5, 4);
     let (src, sh) = w.source(3, 7);
@@ -1792,8 +1802,18 @@ fn a_source_page_never_written_is_still_bad_state() {
     assert_eq!(w.supply(vh, 0, 3 * 4096, sh, 0), Err(Status::BadState));
     assert!(
         w.vmos.take_need().is_none(),
-        "a plain refusal: no need is posted, the kernel does not wait"
+        "a plain refusal: no need is posted"
     );
+    // a RESERVE source whose page was never committed
+    let job = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let id = w
+        .vmos
+        .create_with(&mut w.jobs, 2, job, true, w.vmos.host_uids(1))
+        .unwrap()
+        .id;
+    let sh = w.vmo_handle(id, Rights::VMO);
+    assert_eq!(w.supply(vh, 0, 2 * 4096, sh, 0), Err(Status::BadState));
+    assert!(w.vmos.take_need().is_none());
 }
 
 /// T389 sweep: each page of a run swapped out in turn is waited for and then supplied.
@@ -1804,12 +1824,64 @@ fn each_page_of_a_run_swapped_out_in_turn_is_waited_for_then_supplied() {
         let (src, sh) = w.source(4, 7);
         let (pv, vh) = w.pager_vmo(5, 4);
         swap_page_out(&mut w, src, p, 100 + p);
-        let r = w.supply(vh, 0, 4 * 4096, sh, 0);
-        assert_eq!(r, Err(ksys::refuse()), "page {p}");
+        let mut run = SupplyRun::begin(&mut w, vh, sh, 4);
+        assert_eq!(run.step(&mut w), SupplyOutcome::Wait, "page {p}");
         let need = w.vmos.take_need().expect("the swap need was posted");
-        assert_eq!((need.vmo.id, need.page), (src, p));
+        assert_eq!(
+            (need.vmo.id, need.page, need.pages),
+            (src, p, (4 - p) as u32)
+        );
+        assert_eq!(w.vmos.committed_pages(pv), Some(p), "the pages before it");
         swap_page_in(&mut w, src, p);
-        assert_eq!(w.supply(vh, 0, 4 * 4096, sh, 0), Ok(()), "page {p}");
+        assert_eq!(run.step(&mut w), SupplyOutcome::Done(Ok(())), "page {p}");
+        run.end(&mut w);
         assert_eq!(w.vmos.committed_pages(pv), Some(4));
     }
+}
+
+/// T389: two or more pages out at once (and a run of them): each is waited for in turn, the call goes on from where it stopped, and each wait names the run left.
+#[test]
+fn several_pages_out_at_once_are_waited_for_in_turn_and_the_pages_after_move() {
+    let mut w = world();
+    let (src, sh) = w.source(6, 7);
+    let (pv, vh) = w.pager_vmo(5, 6);
+    for p in [1, 2, 4] {
+        swap_page_out(&mut w, src, p, 100 + p);
+    }
+    let mut run = SupplyRun::begin(&mut w, vh, sh, 6);
+    for (p, left, moved) in [(1u64, 5u64, 1u64), (2, 4, 2), (4, 2, 4)] {
+        assert_eq!(run.step(&mut w), SupplyOutcome::Wait, "page {p}");
+        let need = w.vmos.take_need().expect("the swap need was posted");
+        assert_eq!((need.page, need.pages), (p, left as u32), "page {p}");
+        assert_eq!(w.vmos.committed_pages(pv), Some(moved), "page {p}");
+        swap_page_in(&mut w, src, p);
+    }
+    assert_eq!(run.step(&mut w), SupplyOutcome::Done(Ok(())));
+    run.end(&mut w);
+    assert_eq!(w.vmos.committed_pages(pv), Some(6));
+    assert_endings_tile(&run.endings, 6);
+}
+
+/// T389: a source page out on swap whose destination page is supplied already is not waited for, and the page stays on swap with the source (the destination's page is left as it is).
+#[test]
+fn a_swapped_source_page_the_destination_has_is_not_waited_for() {
+    let mut w = world();
+    let (_, other) = w.source(1, 9);
+    let (pv, vh) = w.pager_vmo(5, 4);
+    w.supply(vh, 4096, 4096, other, 0).unwrap();
+    let (src, sh) = w.source(3, 7);
+    swap_page_out(&mut w, src, 1, 41);
+    let mut run = SupplyRun::begin(&mut w, vh, sh, 3);
+    assert_eq!(run.step(&mut w), SupplyOutcome::Done(Ok(())), "no wait");
+    run.end(&mut w);
+    assert!(w.vmos.take_need().is_none());
+    assert_eq!(w.vmos.committed_pages(pv), Some(3));
+    assert_eq!(
+        w.vmos.swap_slot_at(src, 1),
+        Some(41),
+        "the source keeps its page, still on swap"
+    );
+    let mut b = [0u8; 1];
+    w.vmos.read(&mut w.mm, pv, 4096, &mut b).unwrap();
+    assert_eq!(b, [9], "the destination's page is left as it was");
 }
