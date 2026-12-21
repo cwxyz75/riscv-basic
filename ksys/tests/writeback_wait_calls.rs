@@ -158,7 +158,12 @@ impl W {
     /// The pager writes the page back: begin, done and the repay, as the calls do.
     fn written_back(&mut self) {
         self.vmos.writeback_begin(self.id, 0, 1).unwrap();
-        assert_eq!(self.vmos.writeback_done(self.id, 0, 1).unwrap(), 1);
+        assert_eq!(
+            self.vmos
+                .writeback_done(&mut self.jobs, self.id, 0, 1)
+                .unwrap(),
+            1
+        );
         self.vmos
             .writeback_repay(&mut self.jobs, self.id, 0, 1)
             .unwrap();

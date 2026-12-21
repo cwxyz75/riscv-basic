@@ -166,7 +166,10 @@ impl W {
             let mut at = first;
             while at < first + count {
                 let n = (first + count - at).min(kcore::aspace::REPAY_PAGES);
-                cleaned += self.vmos.writeback_done(self.pv.id, at, n).unwrap();
+                cleaned += self
+                    .vmos
+                    .writeback_done(&mut self.jobs, self.pv.id, at, n)
+                    .unwrap();
                 unpaid += self
                     .vmos
                     .writeback_repay(&mut self.jobs, self.pv.id, at, n)
@@ -789,7 +792,10 @@ fn a_count_that_reaches_0_wakes_everyone_even_where_no_room_came() {
     wait_at(&w, w.who[1]);
     // (page 1 only, a partial write-back: the root's count stays above 0 and no room came there)
     w.vmos.writeback_begin(w.pv.id, 1, 1).unwrap();
-    assert_eq!(w.vmos.writeback_done(w.pv.id, 1, 1).unwrap(), 1);
+    assert_eq!(
+        w.vmos.writeback_done(&mut w.jobs, w.pv.id, 1, 1).unwrap(),
+        1
+    );
     w.vmos.writeback_repay(&mut w.jobs, w.pv.id, 1, 1).unwrap();
     assert_eq!(w.jobs.dirty_paid(JobId::ROOT), 1);
     assert_eq!(
@@ -805,7 +811,10 @@ fn a_count_that_reaches_0_wakes_everyone_even_where_no_room_came() {
     // (the last page: the root's count reaches 0, and its writer is woken though no room came)
     wait_at(&w, JobId::ROOT);
     w.vmos.writeback_begin(w.pv.id, 2, 1).unwrap();
-    assert_eq!(w.vmos.writeback_done(w.pv.id, 2, 1).unwrap(), 1);
+    assert_eq!(
+        w.vmos.writeback_done(&mut w.jobs, w.pv.id, 2, 1).unwrap(),
+        1
+    );
     w.vmos.writeback_repay(&mut w.jobs, w.pv.id, 2, 1).unwrap();
     assert_eq!(w.jobs.dirty_paid(JobId::ROOT), 0);
     assert_eq!(
@@ -847,4 +856,100 @@ fn the_end_of_a_vmo_owes_a_wake_to_every_writer_waiting() {
     let uid2 = w.jobs.dirty_entries(w.who[2])[0].0;
     w.jobs.dirty_sub(w.who[2], uid2, 1);
     assert_eq!(w.jobs.dirty_paid(JobId::ROOT), 0);
+}
+
+// STR16: a store into a hole is a page the kernel makes, charged to the storer; a store into a read-faulted zero page moves the page's charge to the storer; both are the server's again at the writeback.
+#[test]
+fn a_store_into_a_hole_is_paid_by_the_storer_and_goes_back_at_the_writeback() {
+    let mut w = W::new([Limits::UNLIMITED; 3]);
+    {
+        let mut at = FileAt::NEW;
+        while !w
+            .vmos
+            .set_content_size_step(&mut w.mm, &mut w.jobs, w.pv.id, 8 * PAGE, 5, &mut at)
+            .unwrap()
+        {}
+    }
+    let mut a = AddressSpace::new(PageTable::new(&mut w.mm).unwrap());
+    a.map_region(&mut w.vmos, BASE, 8, w.pv, 0, Perms::RW)
+        .unwrap();
+    // (the load of page 1 by the space of job 0, the server's: a clean zero page, the VMO's job's)
+    a.handle_fault(
+        &mut w.mm,
+        &mut w.vmos,
+        &mut w.jobs,
+        BASE + PAGE,
+        Access::Read,
+    )
+    .unwrap();
+    assert_eq!((w.pages(0), w.pages(1), w.pages(2)), (1, 0, 0));
+    a.set_meter(w.who[2]);
+    // a store to the absent hole page 3: made by the kernel, charged to the storer, dirty, listed
+    a.handle_fault(
+        &mut w.mm,
+        &mut w.vmos,
+        &mut w.jobs,
+        BASE + 3 * PAGE,
+        Access::Write,
+    )
+    .unwrap();
+    assert_eq!(w.state(3), Some(PageState::Dirty));
+    assert_eq!((w.pages(0), w.pages(2)), (1, 1), "the page is the storer's");
+    assert_eq!(w.vmos.take_need(), None);
+    // a store to the clean zero page 1 (a transfer): the charge moves from the server to the storer
+    a.handle_fault(
+        &mut w.mm,
+        &mut w.vmos,
+        &mut w.jobs,
+        BASE + PAGE,
+        Access::Write,
+    )
+    .unwrap();
+    assert_eq!(w.state(1), Some(PageState::Dirty));
+    assert_eq!((w.pages(0), w.pages(2)), (0, 2));
+    assert_eq!(w.vmos.payer_of(w.pv.id, 1), Some(w.who[2]));
+    assert_eq!(w.vmos.payer_of(w.pv.id, 3), Some(w.who[2]));
+    let mut out = [(0u64, 0u64); 8];
+    assert_eq!(w.vmos.dirty_query(w.pv.id, 0, 8, &mut out), Ok((2, 2)));
+    // the writeback gives both pages back to the server's job
+    let (cleaned, _) = w.writeback();
+    assert_eq!(cleaned, 2);
+    assert_eq!(
+        (w.pages(0), w.pages(2)),
+        (2, 0),
+        "the charge is the server's again"
+    );
+    // a store with no room is the quota's refusal, at once and with no request: nothing changed
+    w.jobs
+        .set_limits(
+            w.who[2],
+            Limits {
+                pages: 0,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        a.handle_fault(
+            &mut w.mm,
+            &mut w.vmos,
+            &mut w.jobs,
+            BASE + 5 * PAGE,
+            Access::Write
+        ),
+        Err(FaultError::Quota)
+    );
+    assert_eq!(w.state(5), None);
+    assert_eq!((w.pages(0), w.pages(2)), (2, 0));
+    assert_eq!(w.vmos.take_need(), None);
+    a.unmap_region(&mut w.mm, &mut w.vmos, &mut w.jobs, BASE)
+        .unwrap();
+    w.vmos.release(&mut w.mm, &mut w.jobs, w.pv.id).unwrap();
+    while w
+        .vmos
+        .drain_dying(&mut w.mm, &mut w.jobs, kcore::aspace::RANGE_STEP)
+    {}
+    for j in 0..3 {
+        assert_eq!(w.pages(j), 0, "job {j}");
+    }
 }

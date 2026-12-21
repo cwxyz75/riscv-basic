@@ -283,3 +283,12 @@ fn random_pins_agree_with_the_model() {
         db.audit().unwrap();
     }
 }
+
+/// STR16: a frame number must leave the page map's mark bits free: a machine with frames at or above 2^44 is refused.
+#[test]
+fn frame_numbers_must_be_below_two_to_the_forty_four() {
+    assert!(FrameDb::pfns_fit(&[(0x8_0000, 1 << 20)]));
+    assert!(FrameDb::pfns_fit(&[((1 << 44) - 10, 10)]));
+    assert!(!FrameDb::pfns_fit(&[((1 << 44) - 10, 11)]));
+    assert!(!FrameDb::pfns_fit(&[(0x8_0000, 16), (1 << 44, 1)]));
+}

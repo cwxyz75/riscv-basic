@@ -2496,7 +2496,7 @@ fn writeback_done_piece<M: PhysMem>(
     let f = mem.fam(vmo);
     let cleaned = f
         .vmos
-        .writeback_done(vmo.id, page, n)
+        .writeback_done(f.jobs, vmo.id, page, n)
         .map_err(map_vmo_error)?;
     let unpaid = f
         .vmos

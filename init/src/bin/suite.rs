@@ -70084,6 +70084,30 @@ pub fn app_main() -> i32 {
             stream_tests::a_reader_waiting_for_a_page_that_is_cut_ends,
         ),
         (
+            "a_pager_that_keeps_old_bytes_cannot_show_them_after_a_cut_and_regrowth",
+            stream_tests::a_pager_that_keeps_old_bytes_cannot_show_them_after_a_cut_and_regrowth,
+        ),
+        (
+            "a_hole_of_a_gibibyte_reads_zeros_with_no_request",
+            stream_tests::a_hole_of_a_gibibyte_reads_zeros_with_no_request,
+        ),
+        (
+            "a_store_into_a_hole_waits_for_the_grant_and_the_writer_pays",
+            stream_tests::a_store_into_a_hole_waits_for_the_grant_and_the_writer_pays,
+        ),
+        (
+            "a_written_back_page_above_a_hole_is_asked_for_again_after_a_decommit",
+            stream_tests::a_written_back_page_above_a_hole_is_asked_for_again_after_a_decommit,
+        ),
+        (
+            "the_servers_own_write_into_a_hole_never_waits_for_itself",
+            stream_tests::the_servers_own_write_into_a_hole_never_waits_for_itself,
+        ),
+        (
+            "the_servers_own_pwrite_past_the_end_with_a_reclaimed_tail_never_waits",
+            stream_tests::the_servers_own_pwrite_past_the_end_with_a_reclaimed_tail_never_waits,
+        ),
+        (
             "a_read_waiting_for_the_seek_hold_is_interrupted",
             stream_tests::a_read_waiting_for_the_seek_hold_is_interrupted,
         ),

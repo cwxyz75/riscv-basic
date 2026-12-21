@@ -413,14 +413,14 @@ fn a_writeback_begin_takes_write_away_and_a_store_meanwhile_is_dirty_again() {
     assert_eq!(vmos.page_state(pv, 1), Some(PageState::Dirty));
     assert_eq!(vmos.page_state(pv, 2), Some(PageState::Dirty));
     // done: the pages still in transit (0 and 3) are clean; 1 and 2 stay dirty
-    assert_eq!(vmos.writeback_done(pv, 0, 4), Ok(2));
+    assert_eq!(vmos.writeback_done(&mut jobs, pv, 0, 4), Ok(2));
     assert_eq!(vmos.page_state(pv, 0), Some(PageState::Clean));
     assert_eq!(vmos.page_state(pv, 3), Some(PageState::Clean));
     assert_eq!(vmos.page_state(pv, 1), Some(PageState::Dirty));
     assert_eq!(vmos.dirty_query(pv, 0, 4, &mut runs), Ok((1, 1)));
     assert_eq!(runs[0], (1, 2));
     // a second done does nothing, and a begin of clean pages moves nothing
-    assert_eq!(vmos.writeback_done(pv, 0, 4), Ok(0));
+    assert_eq!(vmos.writeback_done(&mut jobs, pv, 0, 4), Ok(0));
     assert_eq!(vmos.writeback_begin(pv, 0, 1), Ok(0));
     // out of range, and not a pager's VMO
     assert!(vmos.writeback_begin(pv, 3, 2).is_err());
@@ -538,7 +538,7 @@ fn the_states_follow_a_reference_model_under_random_stores_writes_begins_and_don
                         }
                     }
                     assert_eq!(
-                        vmos.writeback_done(pv, lo, len),
+                        vmos.writeback_done(&mut jobs, pv, lo, len),
                         Ok(cleaned),
                         "seed {seed} step {step}"
                     );

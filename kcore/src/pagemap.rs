@@ -20,13 +20,46 @@ const SWAP_TAG: u64 = 1 << 62;
 /// The swap slot numbers the tag can hold: `0 .. SWAP_SLOT_MAX`.
 pub const SWAP_SLOT_MAX: u64 = 1 << 62;
 
-/// Is `v` a frame number (not `NONE`, `HOLE` or a swap tag)?
+/// STR16: a frame number is below 2^44 (RVA23: 56-bit physical addresses, 4 KiB pages), so bits 44 to 61 of a frame's slot are free for the pager's mark: `PAGER_HAS` (bit 44: the pager holds the
+/// page's bytes as of its last write-back, so a reclaim leaves `Owed`, not `None`) and `z` (bits 45 to 57: the byte of the page from which the kernel zeroes a supply of it). One helper masks them
+/// (`pfn_of`), and every place a slot's value leaves the map as a frame number goes through it.
+pub const PFN_BITS: u32 = 44;
+pub const PFN_MASK: u64 = (1 << PFN_BITS) - 1;
+const PAGER_HAS: u64 = 1 << PFN_BITS;
+const Z_SHIFT: u32 = PFN_BITS + 1;
+const Z_FIELD: u64 = 0x1fff << Z_SHIFT;
+/// `z` of a page the pager holds whole: no byte of a supply of it is zeroed.
+pub const Z_WHOLE: u16 = 4096;
+/// The tag of a page the pager holds that has **no frame** (STR16, `Entry::Owed`): bit 63 set, the value neither `NONE` nor `HOLE`: `OWED_TAG | z`, `z` in `0..=4096`.
+const OWED_TAG: u64 = 1 << 63;
+
+/// Is `v` a frame number (not `NONE`, `HOLE`, an owed page or a swap tag)? A frame's mark bits do not matter.
 const fn is_frame(v: u64) -> bool {
     v & (SWAP_TAG | (1 << 63)) == 0
 }
 /// Is `v` a swap slot (the tag)?
 const fn is_swap(v: u64) -> bool {
     v >> 62 == 1
+}
+/// Is `v` an owed page (STR16)?
+const fn is_owed(v: u64) -> bool {
+    v >> 62 == 2
+}
+/// The frame number of a frame's slot: the mark masked off.
+const fn pfn_of(v: u64) -> u64 {
+    v & PFN_MASK
+}
+/// The slot of frame `pfn` marked `PAGER_HAS` with `z`.
+const fn marked(pfn: u64, z: u16) -> u64 {
+    pfn | PAGER_HAS | ((z as u64) << Z_SHIFT)
+}
+/// The `z` of a marked frame's slot, `None` for one that is not marked.
+const fn mark_of(v: u64) -> Option<u16> {
+    if v & PAGER_HAS == 0 {
+        None
+    } else {
+        Some(((v & Z_FIELD) >> Z_SHIFT) as u16)
+    }
 }
 /// What one leaf costs the kernel heap, as the allocator charges it (T254, OD153 Q3): the block of its 64 slots at its size class, and its entry
 /// (the key, the box and the count) at its share of the map's chunks (`fmap::entry_bytes`). The map's own first chunk is the VMO record's
@@ -122,6 +155,9 @@ pub enum Entry {
     Frame(Pfn),
     /// The page is out on swap at this slot (T323): it has a place in the VMO's index and no frame.
     Swap(u64),
+    /// STR16: a page of a file a pager made that the **pager holds** and the kernel has no frame for (a reclaim or a decommit took it): the pager is asked for it; the kernel zeroes the bytes
+    /// of a supply of it from `z`. **Never a hole**: a hole reads as zeros. Counted as neither a frame nor a hole.
+    Owed(u16),
 }
 
 impl Entry {
@@ -415,7 +451,7 @@ impl PageMap {
 
     pub fn get(&self, page: u64) -> Option<Pfn> {
         let v = self.raw(page);
-        is_frame(v).then_some(v)
+        is_frame(v).then_some(pfn_of(v))
     }
 
     /// The swap slot of `page`, if it is out on swap (T323).
@@ -434,7 +470,8 @@ impl PageMap {
             NONE => Entry::None,
             HOLE => Entry::Hole,
             s if is_swap(s) => Entry::Swap(s & !SWAP_TAG),
-            pfn => Entry::Frame(pfn),
+            o if is_owed(o) => Entry::Owed((o & !OWED_TAG) as u16),
+            pfn => Entry::Frame(pfn_of(pfn)),
         }
     }
 
@@ -444,6 +481,8 @@ impl PageMap {
 
     /// Record that `page` is backed by `pfn`. `Err` if the memory for the bookkeeping cannot be had (nothing changed).
     pub fn insert(&mut self, page: u64, pfn: Pfn) -> Result<(), abi::status::Status> {
+        // (STR16: a frame number leaves the mark bits free; RVA23's physical addresses are 56 bits)
+        debug_assert!(pfn <= PFN_MASK, "a frame number above 2^44");
         self.put(page, pfn)
     }
 
@@ -481,7 +520,7 @@ impl PageMap {
         self.len -= 1;
         self.swapped += 1;
         self.len |= CHANGED;
-        Some(v)
+        Some(pfn_of(v))
     }
 
     /// The page's slot is read back into frame `pfn` (T323): its entry becomes the frame, and the slot is returned (the caller frees it). The page counts as
@@ -530,6 +569,13 @@ impl PageMap {
 
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK; len counts frames; used counts non-NONE slots (at most 64)
     fn put(&mut self, page: u64, raw: u64) -> Result<(), abi::status::Status> {
+        // (negative control `fault-pager-has-everywhere`: every frame is put with the mark set and a `z`, so that a decode that does not mask it is a bogus frame number)
+        #[cfg(feature = "fault-pager-has-everywhere")]
+        let raw = if is_frame(raw) && raw & PAGER_HAS == 0 {
+            marked(raw, 0x155)
+        } else {
+            raw
+        };
         let key = page / CHUNK;
         if !self.leaves.contains_key(&key) {
             self.leaves
@@ -581,6 +627,163 @@ impl PageMap {
             }
         }
         Ok(())
+    }
+
+    // ---- STR16: what the pager holds of a page the kernel has no frame for, and of a frame ----
+
+    /// The `z` of the page at `page` if its frame carries the mark `PAGER_HAS` (the pager holds the page's bytes as of its last write-back).
+    pub fn mark(&self, page: u64) -> Option<u16> {
+        let v = self.raw(page);
+        if is_frame(v) {
+            mark_of(v)
+        } else {
+            None
+        }
+    }
+
+    /// The `z` of the page at `page` if the pager holds it and the kernel has no frame (`Entry::Owed`).
+    pub fn owed(&self, page: u64) -> Option<u16> {
+        match self.entry(page) {
+            Entry::Owed(z) => Some(z),
+            _ => None,
+        }
+    }
+
+    /// Mark the frame at `page`: the pager holds its bytes, and a supply of it is zeroed from `z`. `false`, nothing changed, when the page has no frame. Changes no answer of a lookup (no `CHANGED`).
+    /// Never allocates.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK
+    pub fn set_mark(&mut self, page: u64, z: u16) -> bool {
+        debug_assert!(z <= Z_WHOLE);
+        let Some(leaf) = self.leaves.get_mut(&(page / CHUNK)) else {
+            return false;
+        };
+        let slot = &mut leaf.slots[(page % CHUNK) as usize];
+        if !is_frame(*slot) {
+            return false;
+        }
+        *slot = marked(pfn_of(*slot), z.min(Z_WHOLE));
+        true
+    }
+
+    /// Take the mark off the frame at `page`. Never allocates.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK
+    pub fn clear_mark(&mut self, page: u64) {
+        if let Some(leaf) = self.leaves.get_mut(&(page / CHUNK)) {
+            let slot = &mut leaf.slots[(page % CHUNK) as usize];
+            if is_frame(*slot) {
+                *slot = pfn_of(*slot);
+            }
+        }
+    }
+
+    /// The pager's copy of the page at `page` keeps its bytes past `z` no longer in the kernel's eyes: a marked frame's or an owed page's `z` falls to `z` if it is higher. A page that is neither is left.
+    /// Never allocates.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK
+    pub fn lower_z(&mut self, page: u64, z: u16) {
+        let Some(leaf) = self.leaves.get_mut(&(page / CHUNK)) else {
+            return;
+        };
+        let slot = &mut leaf.slots[(page % CHUNK) as usize];
+        let v = *slot;
+        if is_frame(v) {
+            if let Some(old) = mark_of(v) {
+                *slot = marked(pfn_of(v), old.min(z));
+            }
+        } else if is_owed(v) {
+            *slot = OWED_TAG | u64::from(((v & !OWED_TAG) as u16).min(z));
+        }
+    }
+
+    /// The pager holds the page at `page` whole: a marked frame with `z` 4096, or an owed page with `z` 4096.
+    pub fn held_whole(&self, page: u64) -> bool {
+        match self.raw(page) {
+            v if is_frame(v) => mark_of(v) == Some(Z_WHOLE),
+            v if is_owed(v) => v & !OWED_TAG == u64::from(Z_WHOLE),
+            _ => false,
+        }
+    }
+
+    /// The marked frame at `page` becomes an owed page **in place** (a reclaim or a decommit of a page the pager holds, STR16): no leaf is freed, `used` is unchanged, the frame count is one
+    /// less, the page's bits (dirty, in transit, used) go with its frame, and its grant stays when `keep_grant` (a reclaim: the server is not told). The frame is returned. `None`, nothing
+    /// changed, when the page has no marked frame. The caller took the page's payer first (`take_payer`: a slot with no frame has none). Never allocates.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK; len is at least 1 when a frame is replaced
+    pub fn frame_to_owed(&mut self, page: u64, keep_grant: bool) -> Option<Pfn> {
+        let leaf = self.leaves.get_mut(&(page / CHUNK))?;
+        let at = (page % CHUNK) as usize;
+        let v = leaf.slots[at];
+        let z = if is_frame(v) {
+            mark_of(v)?
+        } else {
+            return None;
+        };
+        leaf.slots[at] = OWED_TAG | u64::from(z);
+        leaf.forget(at);
+        if !keep_grant {
+            leaf.granted &= !(1u64 << at);
+        }
+        self.len -= 1;
+        self.len |= CHANGED;
+        Some(pfn_of(v))
+    }
+
+    /// Put frame `pfn` at `page` with the mark `z` (a supply into an owed page or a page the pager holds): as `insert`, and marked. Replaces an owed slot or nothing; `NoMemory` as `insert`.
+    pub fn insert_marked(
+        &mut self,
+        page: u64,
+        pfn: Pfn,
+        z: u16,
+    ) -> Result<(), abi::status::Status> {
+        self.put(page, marked(pfn, z.min(Z_WHOLE)))
+    }
+
+    /// The pages `first .. end` (at most 64) that are in transit, as a mask (bit `i` is page `first + i`): what `end_writeback` is about to make clean.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: end - first is at most 64, so the shifts are below 64
+    pub fn transit_mask(&self, first: u64, end: u64) -> u64 {
+        debug_assert!(end.saturating_sub(first) <= CHUNK);
+        let mut m = 0u64;
+        let mut at = first;
+        while at < end {
+            let key = at / CHUNK;
+            let stop = end.min((key + 1) * CHUNK);
+            if let Some(leaf) = self.leaves.get(&key) {
+                let w = Self::window(key, at, stop);
+                let bits = (leaf.transit & w) >> (at - key * CHUNK);
+                m |= bits << (at - first);
+            }
+            at = stop;
+        }
+        m
+    }
+
+    /// The rise of the watermark passes the page at `page`, which the pager holds whole (STR16): a marked frame loses its mark, and an owed page becomes nothing, in place. **No `CHANGED`**: the page
+    /// is asked for before the rise as after it (below the watermark), so no climb's answer moved and the family's shape is not bumped. A leaf it empties is freed when the map holds more than `keep`
+    /// leaves (the caller credits it by the difference in `leaf_count`). Never allocates.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK; used is at least 1 for a slot that is not NONE
+    pub fn pass_whole(&mut self, page: u64, keep: u64) {
+        let key = page / CHUNK;
+        let Some(leaf) = self.leaves.get_mut(&key) else {
+            return;
+        };
+        let at = (page % CHUNK) as usize;
+        let v = leaf.slots[at];
+        if is_frame(v) {
+            if mark_of(v).is_some() {
+                leaf.slots[at] = pfn_of(v);
+            }
+            return;
+        }
+        if !is_owed(v) {
+            return;
+        }
+        leaf.slots[at] = NONE;
+        leaf.used -= 1;
+        let gone = leaf.used == 0
+            && leaf.granted == 0
+            && leaf.payers == 0
+            && self.leaves.len() as u64 > keep;
+        if gone {
+            self.leaves.remove(&key);
+        }
     }
 
     /// The state of the page at `page` (T317): `None` unless it has a frame. A VMO that is not a pager's never has a bit set, so its pages read `Clean`.
@@ -1248,7 +1451,7 @@ impl PageMap {
         if gone {
             self.leaves.remove(&key);
         }
-        Some(v)
+        Some(pfn_of(v))
     }
 
     /// The payer of the page at `page` (STR5): 0 for the VMO's job, else the index of a job plus one. Never allocates.
@@ -1446,7 +1649,7 @@ impl PageMap {
         for leaf in self.leaves.values() {
             for &v in leaf.slots.iter() {
                 if is_frame(v) {
-                    frame(v);
+                    frame(pfn_of(v));
                 } else if is_swap(v) {
                     slot(v & !SWAP_TAG);
                 }

@@ -1,28 +1,53 @@
-//! STR3: a file VMO a pager made (FILE) against a byte vector, under random operations: positional writes and appends (past the end too: the gap reads zeros), reads, growths and **cuts**
-//! (`set_content_size_step` and the drop of the pages past the new end, dirty ones too), the pager's writeback of dirty pages to its own "disk", and the kernel's reclaim of clean pages. The
-//! pager is emulated: it answers a request for a page from its disk (zeros for a page it never wrote), cleans the disk past a cut as a server does (`truncate`), and keeps whatever it
-//! wrote back. After every operation the length equals the model's and every byte read equals the model's; **a job is charged exactly for the pages the VMO holds**; and when the VMO is
-//! released every charge has come back. A PRIVATE child of the file is made at the start and read at the end: what it did not write is the file's, short at the end.
+//! STR3, STR16: a file VMO a pager made (FILE) against a byte vector, under random operations: positional writes and appends (past the end too: the gap reads zeros), reads, growths by size, cuts
+//! (`set_content_size_step` and the drop of the pages past the new end, dirty ones too, **inside a page too**), the pager's writeback of dirty pages (a run or a page at a time, in any order, some
+//! left dirty), the kernel's reclaim and the server's decommit of pages, **stores by fault** (a touch of a hole is a page the kernel makes), and a pager that supplies pages **nobody asked for**.
 //!
-//! Mutation check (run by hand, result in the PR): skip the zeroing of the page that holds the new end in `cut_begin` and of the old tail in `gap_cleared`: a cut then growth shows the old bytes.
+//! **The pager is adversarial** (STR16): it never truncates its disk at a cut, so its store keeps the old bytes of every page it ever wrote back (the bytes past a cut inside a page too); a page it
+//! never wrote back is **poison**, 0xA5 in every byte. It supplies what is on its disk, whatever the kernel's contents are meant to be. After every operation the length equals the model's and
+//! every byte read equals the model's: the kernel zeroes in its own what the amendment calls zeros. And **every request names a page the pager holds** (written back since its last cut: `holds`):
+//! the kernel asks only for what the pager has, and a supply of any other page is not taken. **A job is charged exactly for the pages the VMO holds**; and when the VMO is released every charge has come
+//! back. A PRIVATE child of the file is made at the start and read at the end: what it did not write is the file's, short at the end.
+//!
+//! Mutation checks (run by hand; each fails this model; the results are in the PR):
+//! 1. `need_of` ignores the watermark (STR3 as built: delete its `zero_filled` test): a request for a page the pager does not hold.
+//! 2. `held` not lowered at a growth or a cut (`Vmo::move_content`): stale bytes after a cut and a regrowth.
+//! 3. a supply above the watermark taken (`supply_page`'s `zero_filled` test): a poisoned or stale page shows.
+//! 4. no zeroing from the watermark or `z` at a supply (`supply_page`'s `from`): the stale bytes of a cut inside a page show.
+//! 5. `PAGER_HAS` not set at `writeback_done` (`pager_holds_more`'s `set_mark`): a reclaimed written-back page above a hole reads zeros.
+//! 6. `Owed` kept across a cut (`clear_span_run`: a cut leaves an owed page): a regrowth asks for a page the pager does not hold.
+//! 7. the rise passing over an absent page, or over a page whose `z` is below 4096 (`pager_holds_more`'s stop rule): a hole is asked for, or stale bytes show.
+//! 8. a supply into an owed page not given the mark (`supply_page`'s `put_marked`): data lost at the second reclaim.
+//! 9. `z` dropped when an owed page comes back as a frame (`PageMap::insert_marked`): stale bytes after a decommit of the page.
+//! 10. the rise made at the dirtying instead of at `writeback_done` (`mark_written` raising the watermark): a hole is asked for.
 mod common;
 use common::{FakeMem, Rng, SEEDS};
-use kcore::aspace::{ChildMode, FileAt, Put, VmoError, VmoRef, Vmos};
+use kcore::aspace::{
+    Access, AddressSpace, ChildMode, FaultError, FileAt, Put, VmoError, VmoRef, Vmos,
+};
 use kcore::frame::FrameDb;
 use kcore::job::{JobId, Jobs, Limits, Resource};
+use kcore::pagetable::{PageTable, Perms};
 use kcore::Mm;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 const PAGE: u64 = 4096;
+const BASE: u64 = 0xffff_ffd0_0000_0000;
+const TOP: u64 = 30 * PAGE;
+const POISON: u8 = 0xa5;
 
 struct W {
     mm: Mm<FakeMem>,
     vmos: Vmos,
     jobs: Jobs,
+    a: AddressSpace,
     job: JobId,
     pv: VmoRef,
-    /// The pager's disk: the bytes of each page it has written back (a page it never wrote is zeros).
+    /// The pager's disk: the bytes of each page it has ever written back. **Never truncated.**
     disk: HashMap<u64, Vec<u8>>,
+    /// The pages the pager holds: written back since its last cut (a cut keeps those that start below the new end).
+    holds: BTreeSet<u64>,
+    /// The requests the kernel made, and the pages they named.
+    asked: u64,
 }
 
 impl W {
@@ -34,20 +59,51 @@ impl W {
         let pv = vmos
             .create_pager_file_in(&mut jobs, job, (7, None), 1, (0, 1), vmos.host_uids(1), 0)
             .unwrap();
+        let mut mm = Mm {
+            db: FrameDb::new(4000, 200_000),
+            mem: FakeMem::default(),
+        };
+        let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+        a.map_region(&mut vmos, BASE, TOP / PAGE, pv, 0, Perms::RW)
+            .unwrap();
         W {
-            mm: Mm {
-                db: FrameDb::new(4000, 200_000),
-                mem: FakeMem::default(),
-            },
+            mm,
             vmos,
             jobs,
+            a,
             job,
             pv,
             disk: HashMap::new(),
+            holds: BTreeSet::new(),
+            asked: 0,
         }
     }
 
-    /// The pager answers the need the last refusal posted: every page of the run that is still absent is supplied from the disk.
+    /// What the pager has for page `p`: what it wrote back (stale bytes included), else poison.
+    fn pager_bytes(&self, p: u64) -> Vec<u8> {
+        self.disk
+            .get(&p)
+            .cloned()
+            .unwrap_or_else(|| vec![POISON; PAGE as usize])
+    }
+
+    /// Supply page `p` with `bytes` from a source VMO of its own (released after: a supply that is not taken leaves the source its page). Returns whether the pager's page was taken.
+    fn supply_bytes(&mut self, p: u64, bytes: &[u8]) -> bool {
+        let src = self.vmos.create(&mut self.jobs, 1).id;
+        self.vmos
+            .write(&mut self.mm, &mut self.jobs, src, 0, bytes)
+            .unwrap();
+        let before = self.vmos.committed_pages(self.pv.id).unwrap();
+        let r = self
+            .vmos
+            .supply(&mut self.mm, &mut self.jobs, self.pv.id, p, 1, src, 0);
+        assert_eq!(r, Ok(1));
+        let taken = self.vmos.committed_pages(self.pv.id).unwrap() > before;
+        let _ = self.vmos.release(&mut self.mm, &mut self.jobs, src);
+        taken
+    }
+
+    /// The pager answers the need the last refusal posted: every page of the run that is still absent is supplied from the disk. **Every page it is asked for is a page it holds.**
     fn serve(&mut self) {
         let need = self.vmos.take_need().expect("a refusal posts its need");
         assert_eq!(need.vmo, self.pv, "the need names the file");
@@ -60,23 +116,21 @@ impl W {
             need.page + u64::from(need.pages) <= end,
             "a run never extends past the end of the file"
         );
+        self.asked += 1;
         for p in need.page..need.page + u64::from(need.pages) {
             if self.vmos.page_state(self.pv.id, p).is_some() {
                 continue;
             }
-            let bytes = self
-                .disk
-                .get(&p)
-                .cloned()
-                .unwrap_or_else(|| vec![0u8; PAGE as usize]);
-            let src = self.vmos.create(&mut self.jobs, 1).id;
-            self.vmos
-                .write(&mut self.mm, &mut self.jobs, src, 0, &bytes)
-                .unwrap();
-            let r = self
-                .vmos
-                .supply(&mut self.mm, &mut self.jobs, self.pv.id, p, 1, src, 0);
-            assert_eq!(r, Ok(1));
+            assert!(
+                self.holds.contains(&p),
+                "the kernel asked for page {p}, which the pager does not hold (holds {:?})",
+                self.holds
+            );
+            let bytes = self.pager_bytes(p);
+            assert!(
+                self.supply_bytes(p, &bytes),
+                "a page the pager holds is taken"
+            );
         }
     }
 
@@ -122,7 +176,25 @@ impl W {
         }
     }
 
-    /// `vmo_set_content_size` of the server: the sections, the drop of what a cut leaves, and the server's own cleaning of what is past the new end of its disk.
+    /// A touch of page `page` of the mapped file, as a thread's access: a request is served and the touch made again. `Err` for a page past the end.
+    fn fault(&mut self, page: u64, write: bool) -> Result<(), FaultError> {
+        let access = if write { Access::Write } else { Access::Read };
+        loop {
+            match self.a.handle_fault(
+                &mut self.mm,
+                &mut self.vmos,
+                &mut self.jobs,
+                BASE + page * PAGE,
+                access,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(FaultError::NeedPager(_)) => self.serve(),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// `vmo_set_content_size` of the server: the sections, and the drop of what a cut leaves. **The pager's disk is not touched.**
     fn set_content(&mut self, bytes: u64) {
         let old = self.vmos.file_content(self.pv.id).unwrap().0;
         let mut at = FileAt::NEW;
@@ -131,24 +203,21 @@ impl W {
             .set_content_size_step(&mut self.mm, &mut self.jobs, self.pv.id, bytes, 6, &mut at)
             .unwrap_or_else(|e| panic!("set_content_size {bytes}: {e:?}"))
         {}
-        if at.cut_range().is_some() {
+        if let Some((first, end)) = at.cut_range() {
+            self.a
+                .unmap_vmo_pages(&mut self.mm, self.pv, first, end - first);
             self.vmos
                 .file_cut_run(&mut self.mm, &mut self.jobs, self.pv.id)
                 .unwrap();
         }
         if bytes < old {
-            // (truncate: the disk keeps nothing past the new end, the partial last page cleaned past it)
-            self.disk.retain(|&p, _| p * PAGE < bytes);
-            if let Some(page) = self.disk.get_mut(&(bytes / PAGE)) {
-                for b in page.iter_mut().skip((bytes % PAGE) as usize) {
-                    *b = 0;
-                }
-            }
+            // (the pager keeps its disk as it was; what it holds is what starts below the new end)
+            self.holds.retain(|&p| p * PAGE < bytes);
         }
     }
 
-    /// The pager's writeback: every dirty run is begun, its frames copied to the disk, and ended.
-    fn writeback(&mut self) {
+    /// The pager's writeback: the dirty runs are listed; of each run, now and then, none; else begun, the frames copied to the disk, and ended whole or page by page in any order.
+    fn writeback(&mut self, rng: &mut Rng) {
         let end = self.vmos.file_end_pages(self.pv.id).unwrap();
         let mut out = [(0u64, 0u64); 64];
         let (n, _) = self
@@ -156,15 +225,36 @@ impl W {
             .dirty_query(self.pv.id, 0, end.max(1), &mut out)
             .unwrap();
         for &(first, count) in out.iter().take(n) {
+            if rng.chance(25) {
+                continue;
+            }
             self.vmos.writeback_begin(self.pv.id, first, count).unwrap();
+            // (the call takes the write permission off every mapping of the range before it answers: a store after this faults, and is seen)
+            self.a
+                .write_protect_vmo_range(&mut self.mm, self.pv, first, count);
             for p in first..first + count {
                 let mut page = vec![0u8; PAGE as usize];
                 self.vmos
                     .read(&mut self.mm, self.pv.id, p * PAGE, &mut page)
                     .unwrap();
                 self.disk.insert(p, page);
+                self.holds.insert(p);
             }
-            self.vmos.writeback_done(self.pv.id, first, count).unwrap();
+            if rng.chance(50) {
+                self.vmos
+                    .writeback_done(&mut self.jobs, self.pv.id, first, count)
+                    .unwrap();
+            } else {
+                let mut order: Vec<u64> = (first..first + count).collect();
+                for i in (1..order.len()).rev() {
+                    order.swap(i, rng.below(i as u64 + 1) as usize);
+                }
+                for p in order {
+                    self.vmos
+                        .writeback_done(&mut self.jobs, self.pv.id, p, 1)
+                        .unwrap();
+                }
+            }
         }
     }
 
@@ -177,21 +267,29 @@ impl W {
     }
 }
 
+/// A size near a page boundary or anywhere, so that cuts and growths land inside pages as often as on them.
+fn size(rng: &mut Rng) -> u64 {
+    match rng.below(3) {
+        0 => rng.below(TOP),
+        1 => (rng.below(30) * PAGE + rng.below(5)).min(TOP),
+        _ => (rng.below(30) * PAGE).saturating_sub(rng.below(5)),
+    }
+}
+
 fn run(seed: u64) {
     let mut rng = Rng::new(seed);
     let mut w = W::new();
     let mut model: Vec<u8> = Vec::new();
-    let top = 30 * PAGE;
     let mut child: Option<(VmoRef, Vec<u8>)> = None;
     // (a child is charged its whole size when it is made, and holds it until it is released)
     let mut child_paid = 0u64;
-    for step in 0..250 {
+    for step in 0..300 {
         let ctx = format!("seed {seed} step {step}");
-        let op = rng.below(10);
+        let op = rng.below(16);
 
         match op {
             0..=2 => {
-                let off = rng.below(top);
+                let off = rng.below(TOP);
                 let n = 1 + rng.below(9000) as usize;
                 let d: Vec<u8> = (0..n).map(|_| 1 + rng.below(255) as u8).collect();
                 let (got, at) = w.write(Some(off), &d);
@@ -210,29 +308,81 @@ fn run(seed: u64) {
                 model.extend_from_slice(&d);
             }
             4 | 5 => {
-                let off = rng.below(top);
+                let off = rng.below(TOP);
                 let n = 1 + rng.below(9000) as usize;
                 let from = (off as usize).min(model.len());
                 let to = (off as usize + n).min(model.len());
-                assert_eq!(
-                    w.read(w.pv.id, off, n),
-                    model[from..to].to_vec(),
-                    "{ctx}: read at {off} of {n}"
+                let got = w.read(w.pv.id, off, n);
+                let want = &model[from..to];
+                let bad = (0..got.len().max(want.len())).find(|&i| got.get(i) != want.get(i));
+                assert!(
+                    bad.is_none(),
+                    "{ctx}: read at {off} of {n}: first difference at byte {} (file byte {}): got {:?}, want {:?}",
+                    bad.unwrap_or(0),
+                    off + bad.unwrap_or(0) as u64,
+                    bad.and_then(|i| got.get(i)),
+                    bad.and_then(|i| want.get(i))
                 );
             }
-            6 => {
-                // a cut (or a growth: the same call)
-                let size = rng.below(top);
-                w.set_content(size);
-                model.resize(size as usize, 0);
+            6 | 7 => {
+                // a cut or a growth by size (the same call), on a page or inside one
+                let s = size(&mut rng);
+                w.set_content(s);
+                model.resize(s as usize, 0);
             }
-            7 => w.writeback(),
             8 => {
-                // the kernel reclaims a clean page (a dirty one is kept: BAD_STATE in the call)
+                w.writeback(&mut rng);
+            }
+            9 => {
+                // the kernel's reclaim and the server's decommit of pages (a dirty page is kept: BAD_STATE in the call)
                 let end = w.vmos.file_end_pages(w.pv.id).unwrap();
                 if end > 0 {
                     let p = rng.below(end);
-                    let _ = w.vmos.decommit(&mut w.mm, &mut w.jobs, w.pv.id, p, 1);
+                    let n = 1 + rng.below(3).min(end - p - 1);
+                    w.a.unmap_vmo_pages(&mut w.mm, w.pv, p, n);
+                    let _ = w.vmos.decommit(&mut w.mm, &mut w.jobs, w.pv.id, p, n);
+                }
+            }
+            10 => {
+                // the pager supplies a page nobody asked for, with what its store has (stale bytes, or poison for a page it never wrote): a page it does not hold is not taken
+                let p = rng.below(31);
+                let bytes = w.pager_bytes(p);
+                let present = w.vmos.page_state(w.pv.id, p).is_some();
+                let taken = w.supply_bytes(p, &bytes);
+                let end = w.vmos.file_end_pages(w.pv.id).unwrap();
+                assert!(
+                    !taken || (!present && p < end && w.holds.contains(&p)),
+                    "{ctx}: a supply of page {p} the pager does not hold was taken"
+                );
+            }
+            11 | 12 => {
+                // a store by fault: a hole is a page the kernel makes; the byte is stored through the frame, as the access that faulted
+                let end = w.vmos.file_end_pages(w.pv.id).unwrap().min(TOP / PAGE);
+                if end > 0 {
+                    let p = rng.below(end);
+                    assert_eq!(
+                        w.fault(p, true),
+                        Ok(()),
+                        "{ctx}: the store's fault at page {p} of {end}, content {}",
+                        w.content()
+                    );
+                    let at = p * PAGE + rng.below(PAGE);
+                    if (at as usize) < model.len() {
+                        let v = 1 + rng.below(255) as u8;
+                        let (pfn, own) = w.vmos.frame_info(w.pv.id, p).expect("the page is there");
+                        assert!(own, "{ctx}: a page stored to is writable: page {p} state {:?} content {} end {}", w.vmos.page_state(w.pv.id, p), w.content(), end);
+                        use kcore::pagetable::PhysMem;
+                        w.mm.mem.write_bytes((pfn << 12) + at % PAGE, &[v]);
+                        model[at as usize] = v;
+                    }
+                }
+            }
+            13 => {
+                // a read fault: a hole is a clean zero page, charged to the job
+                let end = w.vmos.file_end_pages(w.pv.id).unwrap().min(TOP / PAGE);
+                if end > 0 {
+                    let p = rng.below(end);
+                    assert_eq!(w.fault(p, false), Ok(()), "{ctx}: the load's fault");
                 }
             }
             _ => {
@@ -268,7 +418,11 @@ fn run(seed: u64) {
     }
     // the whole file reads as the model's
     let all = w.read(w.pv.id, 0, model.len().max(1) + 100);
-    assert_eq!(all, model, "seed {seed}: the whole file");
+    let bad = (0..all.len().max(model.len())).find(|&i| all.get(i) != model.get(i));
+    assert!(
+        bad.is_none(),
+        "seed {seed}: the whole file differs at byte {bad:?}"
+    );
     // the child shows the file as it was where the file still is the same, and nothing past the end of the file now
     if let Some((c, then)) = child {
         let end = (model.len() as u64).div_ceil(PAGE) * PAGE;
@@ -297,13 +451,15 @@ fn run(seed: u64) {
         let _ = w.vmos.release(&mut w.mm, &mut w.jobs, c.id);
     }
     // everything the file held goes back
+    w.a.unmap_region(&mut w.mm, &mut w.vmos, &mut w.jobs, BASE)
+        .unwrap();
     let _ = w.vmos.release(&mut w.mm, &mut w.jobs, w.pv.id);
     assert_eq!(w.pages_used(), 0, "seed {seed}: every charge came back");
 }
 
 #[test]
 fn a_file_vmo_follows_a_byte_vector_under_cuts_and_growths() {
-    for seed in 0..SEEDS.min(120) {
+    for seed in 0..SEEDS {
         run(seed);
     }
 }
