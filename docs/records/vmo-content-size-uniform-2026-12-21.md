@@ -390,7 +390,7 @@ Each row was checked in `docs/reference/SYSCALLS.md` and the code on `epic/strea
 | Call | What differs, by kind | Uniform model removes it? | Recommendation |
 |---|---|---|---|
 | `pager_grant(pager, vmo, offset, length)` | **Result and behaviour.** Trapped VMO (TRAP_DIRTY, STR4): sets per-page bits a leaf per step, may answer TOO_BIG, QUOTA or NO_MEMORY, has no gap rule, **returns bytes granted**. Ordinary grant-limited VMO (STR2): raises a limit, refuses a gap (BAD_STATE), **returns the new limit** (`ksys/src/pager.rs:2621-2631`, `grant_trapped` against `grant_limit`; PR #1356, deviation 2). | **No.** These are two grant models: a limit for growth, and a bit per page for dirtying. They have nothing to do with content size. | **Unify the registers and the unit** (see below). |
-| `pager_revoke(pager, vmo, offset[, length])` | **Arguments and result.** Trapped VMO: reads a length from `a3`, takes back unspent grants over the range, **returns bytes taken back**. Ordinary VMO: ignores `a3`, lowers the limit to `offset` (not below the content), **returns the new limit** (`pager.rs:2728-2760`; PR #1356, deviation 5, shipped as a minor, 27.6). | **No**, for the same reason. | **Unify** with `pager_grant` (below), not split. |
+| `pager_revoke(pager, vmo, offset[, length])` | **Arguments and result.** Trapped VMO: reads a length from `a3`, takes back unspent grants over the range, **returns bytes taken back**. Ordinary VMO: ignores `a3`, lowers the limit to `offset` (not below the content), **returns the new limit**; memfsd also uses a revoke at `TOP` to read the limit (`pager.rs:2728-2760`; PR #1356, deviation 5, shipped as a minor, 27.6). | **No**, for the same reason. | **Unify** with `pager_grant` (below), not split. |
 | `pager_fail_grant` (29) | Already its own call (STR2): it ends grant waits, as `pager_fail` ends content waits. Same shape for both grant models. | — | **Keep.** It is a different event (a grant refused, not a page refused), which is the right reason for a call of its own. |
 | `pager_query_dirty` | **Buffer layout.** A FILE VMO's buffer begins with a 16-byte header (content size, `modified_ns`), and `entries` 0 still writes it. Any other pager VMO's has no header (`pager.rs:2217-2240`; STR3, deviation 1). | **It could**: every VMO would have a content size, so every pager VMO could get the header. But a non-FILE pager VMO's content size never moves by a write (U5's write gate refuses its streams), so the header would tell its pager nothing. And `pager_query_dirty` is on `main` (T317): a header for every pager VMO would change a `main` meaning for no gain. | **Keep** as it is. The header answers a question only a FILE VMO raises: how far writes grew the file. |
 | `pager_writeback_done` | `a2` (pages left with their payer) can be nonzero only for WRITER_PAYS; for any other VMO it is 0. | — | **Keep.** It is one definition for every kind ("pages the VMO's job could not take back"), which is 0 where no other job pays. That is not a kind rule. |
@@ -422,8 +422,11 @@ This is better than a separate call because:
 
 - **No register is read by kind**, and no result changes unit by kind. A server that serves both kinds (memfsd's `/tmp` files are
   grant-limited; fsd's files will be trapped) uses one code path and accounts in bytes either way.
-- The server's accounting needs nothing it does not have. STR2 returned the limit because a revoke may stop at the content; "bytes taken
-  back" carries the same information, and memfsd's grant accounting (STR9) is in bytes already.
+- **The cost to memfsd is real, and it is named here.** memfsd accounts a `/tmp` file by its limit. It stores the limit
+  `pager_revoke` returns (`fs.set_grant(node, r.a1)`, `memfsd.rs:738-742`), and it reads the limit by revoking at `TOP`, which changes
+  nothing (`memfsd.rs:874-878`). Under one signature, the VMO topic of `object_get_info` reports the limit, which is additive and is
+  the honest way to read it. memfsd reads it there, and the revoke-at-`TOP` idiom goes (it was itself a call used for a side answer).
+  memfsd can also track the limit from the bytes each call returns, since it makes every grant itself.
 - **A separate call would add an ABI entry to keep a kind dependency**: two calls whose choice depends on how the VMO was made. That is
   the "some VMOs work one way" shape the owner objects to.
 
@@ -431,14 +434,22 @@ The cost:
 
 - It changes the meaning of `pager_grant`'s result and `pager_revoke`'s registers for grant-limited files. That is a **major bump**, on
   calls that exist only on `epic/streams` (27.3 and 27.6; `main` is 27.0 and has neither).
-- In-tree users: memfsd's grant code and its fake (`memfs/tests/common/mod.rs`), and the STR2 and STR4 host and suite tests.
+- In-tree users: memfsd's grant code (`revoke`, the grant answer) and its fake (`memfs/tests/common/mod.rs`), and the STR2 and STR4
+  host and suite tests. The VMO topic gains `limit`.
+- **The alternative, also defensible:** give the trapped model its own pair (`pager_grant_pages`, `pager_revoke_pages`), as STR2 gave
+  `pager_fail_grant` its own number. Each call then has one meaning, and memfsd is untouched.
+  - The old pair would then refuse a trapped VMO. That removes a 27.6 meaning, so it is a major bump too.
+  - It is not "a minor". Moving the trapped revoke off `pager_revoke` changes what `pager_revoke` does for a trapped VMO.
+  - Its weakness is the one the owner named: which call to use depends on how the VMO was made.
+  - The planner prefers unifying. The owner decides (Q5).
 
 **On the ABI churn the owner wants to avoid:**
 
 - The uniform model (STR17) is a major bump.
 - Unifying the two calls is a major bump.
-- Splitting `pager_revoke` into its own call is a minor bump. If the owner chose the split now and the uniform model later, that is two
-  ABI changes, and the split would leave the kind dependency in place.
+- Splitting `pager_revoke` into its own call is also a major bump once the old call stops reading `a3` for a trapped VMO; only a split
+  that leaves the old behaviour in place is a minor, and it keeps the kind dependency. If the owner chose the split now and the uniform
+  model later, that is two ABI changes.
 - **Recommendation: drop the "own call" follow-up and do the unification in the same major as STR17.** Either fold it into STR17 (it
   touches `ksys/src/pager.rs` only, plus memfsd's two call sites) or give it its own small ticket landed before the epic merges, if
   the owner allows one major for several tickets of the epic (Q1).
