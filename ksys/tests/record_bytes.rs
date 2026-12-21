@@ -40,7 +40,7 @@ thread_local! {
 fn add(d: i64) {
     let _ = HELD.try_with(|h| h.set(h.get() + d));
 }
-/// One measurement at a time (`common::EXEMPT` is global).
+/// One measurement at a time (`common::EXEMPT` is the thread's own).
 static ONE: Mutex<()> = Mutex::new(());
 
 struct Counting;
@@ -95,7 +95,6 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> Process {
                 AddressSpace::new(PageTable::new_with_kernel_half(mm, kernel).unwrap()),
             )),
             handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 4096))
-                .ok()
                 .expect("a handle table"),
             job,
             obj: None,

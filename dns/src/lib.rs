@@ -6,8 +6,8 @@
 
 extern crate alloc;
 
-use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
+use falloc::{FMap, FVec, NoMemory};
 
 /// The longest name (RFC 1035: 255 bytes on the wire, 253 as text).
 pub const MAX_NAME: usize = 253;
@@ -235,13 +235,25 @@ pub const CACHE_ENTRIES: usize = 4096;
 /// The longest an answer is kept, whatever its TTL says (systemd-resolved's cache maximum, 2 hours).
 pub const MAX_TTL_SECS: u32 = 7200;
 
+/// One name's answer in the cache.
+struct Entry {
+    addrs: FVec<[u8; 4]>,
+    /// When it expires (ms).
+    until: u64,
+    /// Which put made it: with `until`, its place in the expiry order.
+    seq: u64,
+}
+
 /// The cache: the answers by name (lower-cased, no final dot), and the same names ordered by when they expire. A lookup costs `O(log n)`;
 /// expired entries leave from the front of the order when the cache is looked at, so expiry costs only the expired. A full cache gives up
-/// the entry that expires soonest.
+/// the entry that expires soonest. Every table is a `falloc` type (FA5, OD422): a `put` that finds no room for its entry makes none of it (the answer is
+/// simply not kept), and a lookup or an expiry allocates nothing.
 #[derive(Default)]
 pub struct Cache {
-    by_name: BTreeMap<Vec<u8>, (Vec<[u8; 4]>, u64)>, // name -> (addresses, expires at ms)
-    expiry: BTreeSet<(u64, Vec<u8>)>,
+    by_name: FMap<FVec<u8>, Entry>,
+    /// `(expires at ms, put number)` to the name, in expiry order.
+    expiry: FMap<(u64, u64), FVec<u8>>,
+    seq: u64,
     visits: u64,
 }
 
@@ -264,19 +276,25 @@ impl Cache {
         self.visits
     }
 
+    /// The oldest-expiring entry out (it allocates nothing).
+    fn evict_first(&mut self) -> Option<u64> {
+        let (&k, name) = self.expiry.first_key_value()?;
+        self.by_name.discard(name.as_slice());
+        self.expiry.discard(&k);
+        self.visits += 1;
+        Some(k.0)
+    }
+
     fn expire(&mut self, now_ms: u64) {
-        while let Some((t, _)) = self.expiry.first() {
-            if *t > now_ms {
+        while let Some((&(t, _), _)) = self.expiry.first_key_value() {
+            if t > now_ms {
                 break;
             }
-            if let Some((_, name)) = self.expiry.pop_first() {
-                self.by_name.remove(&name);
-                self.visits += 1;
-            }
+            self.evict_first();
         }
     }
 
-    pub fn get(&mut self, name: &[u8], now_ms: u64) -> Option<Vec<[u8; 4]>> {
+    fn entry(&mut self, name: &[u8], now_ms: u64) -> Option<&Entry> {
         self.expire(now_ms);
         let n = name.strip_suffix(b".").unwrap_or(name);
         if n.len() > MAX_NAME {
@@ -288,28 +306,73 @@ impl Cache {
         key.copy_from_slice(n);
         key.make_ascii_lowercase();
         self.visits += 1;
-        self.by_name.get(&*key).map(|e| e.0.clone())
+        self.by_name.get(&*key)
     }
 
-    pub fn put(&mut self, name: &[u8], addrs: &[[u8; 4]], ttl_secs: u32, now_ms: u64) {
-        if addrs.is_empty() || ttl_secs == 0 {
-            return;
+    /// The first address held for `name` that has not expired by `now_ms`, changing nothing (no expiry, no count): a read for a test or a display.
+    pub fn peek(&self, name: &[u8], now_ms: u64) -> Option<[u8; 4]> {
+        let n = name.strip_suffix(b".").unwrap_or(name);
+        if n.len() > MAX_NAME {
+            return None;
         }
-        let n = name.strip_suffix(b".").unwrap_or(name).to_ascii_lowercase();
+        let mut key = [0u8; MAX_NAME];
+        let key = &mut key[..n.len()];
+        key.copy_from_slice(n);
+        key.make_ascii_lowercase();
+        let e = self.by_name.get(&*key)?;
+        (e.until > now_ms)
+            .then(|| e.addrs.first().copied())
+            .flatten()
+    }
+
+    /// The first address held for `name`, if any (it allocates nothing).
+    pub fn first(&mut self, name: &[u8], now_ms: u64) -> Option<[u8; 4]> {
+        self.entry(name, now_ms)?.addrs.first().copied()
+    }
+
+    /// All the addresses held for `name`, copied out.
+    pub fn get(&mut self, name: &[u8], now_ms: u64) -> Option<Vec<[u8; 4]>> {
+        self.entry(name, now_ms).map(|e| e.addrs.to_vec())
+    }
+
+    /// Keep `addrs` for `name` for `ttl_secs` (capped). `NoMemory`: nothing was kept, and what the cache held is as it was; the lookup that asked is not
+    /// in error for it.
+    pub fn put(
+        &mut self,
+        name: &[u8],
+        addrs: &[[u8; 4]],
+        ttl_secs: u32,
+        now_ms: u64,
+    ) -> Result<(), NoMemory> {
+        if addrs.is_empty() || ttl_secs == 0 {
+            return Ok(());
+        }
+        let n = name.strip_suffix(b".").unwrap_or(name);
+        // (every allocation first: the name twice, the addresses, the room in both tables; then steps that cannot refuse)
+        let mut key = FVec::try_from_slice(n)?;
+        key.as_mut_slice().make_ascii_lowercase();
+        let by_expiry = key.try_clone()?;
+        let addrs = FVec::try_from_slice(addrs)?;
+        self.by_name.reserve(1)?;
+        self.expiry.reserve(1)?;
         self.expire(now_ms);
-        if let Some((_, old)) = self.by_name.remove(&n) {
+        if let Some(old) = self.by_name.remove(key.as_slice()) {
             self.visits += 1;
-            self.expiry.remove(&(old, n.clone()));
+            self.expiry.discard(&(old.until, old.seq));
         }
         if self.by_name.len() >= CACHE_ENTRIES {
-            if let Some((_, soonest)) = self.expiry.pop_first() {
-                self.by_name.remove(&soonest);
-                self.visits += 1;
-            }
+            self.evict_first();
         }
-        let until = now_ms + u64::from(ttl_secs.min(MAX_TTL_SECS)) * 1000;
-        self.expiry.insert((until, n.clone()));
-        self.by_name.insert(n, (addrs.to_vec(), until));
+        let until = now_ms.saturating_add(u64::from(ttl_secs.min(MAX_TTL_SECS)) * 1000);
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        // (room was made above for one more in each)
+        falloc::Reserved::reserved(self.expiry.insert_reserved((until, seq), by_expiry));
+        falloc::Reserved::reserved(
+            self.by_name
+                .insert_reserved(key, Entry { addrs, until, seq }),
+        );
+        Ok(())
     }
 }
 

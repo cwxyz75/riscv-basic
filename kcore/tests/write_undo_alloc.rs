@@ -7,52 +7,13 @@ use kcore::aspace::{ChildMode, VmoError, Vmos};
 use kcore::frame::FrameDb;
 use kcore::job::{JobId, Jobs, Limits, Resource};
 use kcore::Mm;
-use std::alloc::{GlobalAlloc, Layout, System};
 
 mod common;
-use common::{FakeMem, EXEMPT};
+use common::FakeMem;
 
-thread_local! {
-    static COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static FAIL_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-fn should_fail() -> bool {
-    if EXEMPT.load(std::sync::atomic::Ordering::Relaxed) != 0 {
-        return false;
-    }
-    let at = FAIL_AT.with(|f| f.get());
-    if at == 0 {
-        return false;
-    }
-    let c = COUNT.with(|c| {
-        c.set(c.get() + 1);
-        c.get()
-    });
-    c == at
-}
-
-struct Failing;
-// SAFETY: every method forwards to the system allocator, or returns null (which the contract allows) for the one allocation chosen to fail.
-unsafe impl GlobalAlloc for Failing {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        if should_fail() {
-            return std::ptr::null_mut();
-        }
-        System.alloc(l)
-    }
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        System.dealloc(p, l)
-    }
-    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        if should_fail() {
-            return std::ptr::null_mut();
-        }
-        System.realloc(p, l, n)
-    }
-}
+// (the N-th allocation fails: `failalloc`'s allocator and counts are per thread)
 #[global_allocator]
-static A: Failing = Failing;
+static A: failalloc::Failing = failalloc::Failing;
 
 const PAGES: u64 = 130;
 
@@ -157,12 +118,12 @@ fn a_write_refused_by_any_allocation_changes_nothing() {
     for n in 1.. {
         let mut w = world();
         let before = state(&w);
-        COUNT.with(|c| c.set(0));
-        FAIL_AT.with(|f| f.set(n));
+        failalloc::start(n);
+        failalloc::arm();
         let snap = w.ids[1];
         let r = w.vmos.write(&mut w.mm, &mut w.jobs, snap, off, &data);
-        FAIL_AT.with(|f| f.set(0));
-        let reached = COUNT.with(|c| c.get()) >= n;
+        let reached = failalloc::disarm() >= n;
+        failalloc::start(0);
         match r {
             Err(VmoError::NoMemory) => {
                 refusals += 1;

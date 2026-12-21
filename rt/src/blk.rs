@@ -15,13 +15,10 @@
 //! answers false. That call has then announced itself to the driver, which raises [`BlkDevice::completion_event`] at the next
 //! completion.
 
-extern crate alloc;
-
 use crate::ring::{Consumer, EventBell, Kind, Mapping, Producer, Shape, Wait};
 use crate::sys;
 use abi::rights::Rights;
 use abi::status::Status as Sys;
-use alloc::vec::Vec;
 use fsfmt::{DevError, Device, BLOCK};
 use proto::blk::{self, ring::Entry, Op, Status, SECTOR};
 
@@ -159,8 +156,8 @@ pub struct BlkDevice {
     scratch: [u8; BLOCK],
     /// The channel's calls: the request and reply buffers, kept from call to call.
     txid: u32,
-    req: Vec<u8>,
-    rx: Vec<u8>,
+    req: falloc::FVec<u8>,
+    rx: falloc::FVec<u8>,
 }
 
 /// `bits` (fewer than 64) ones from bit `at`.
@@ -220,8 +217,12 @@ impl BlkDevice {
             dead: false,
             scratch: [0; BLOCK],
             txid: 2,
-            req: Vec::with_capacity(blk::REQ_HEADER + BLOCK),
-            rx: alloc::vec![0u8; REPLY_MAX],
+            req: falloc::FVec::try_with_capacity(blk::REQ_HEADER + BLOCK).ok()?,
+            rx: {
+                let mut rx = falloc::FVec::try_with_capacity(REPLY_MAX).ok()?;
+                rx.try_resize(REPLY_MAX, 0).ok()?;
+                rx
+            },
         })
     }
 
@@ -432,7 +433,8 @@ impl BlkDevice {
             txid: self.txid,
             op,
         }
-        .encode_into(&mut self.req);
+        .encode_into(&mut self.req)
+        .map_err(|_| DevError::Io)?;
         let n = match channel_call(self.ch, &self.req, &[], &mut self.rx, &mut []) {
             Ok(n) => n,
             Err(st) => {
@@ -473,7 +475,10 @@ fn request(
     got: &mut [u64],
 ) -> Option<usize> {
     let bytes = blk::Request { txid, op }.encode();
-    let Ok(n) = channel_call(ch, &bytes, send, reply, got) else {
+    let Ok(n) = bytes
+        .map_err(|_| ())
+        .and_then(|b| channel_call(ch, &b, send, reply, got).map_err(|_| ()))
+    else {
         for &h in send {
             sys::handle_close(h);
         }

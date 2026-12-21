@@ -1,0 +1,838 @@
+//! `procd`: the `/proc` server (USER-VIEW-SPEC section 8, step UV6): a read-only, synthesized directory in front of what a session
+//! knows about its processes. It holds a process handle (INSPECT only) for each program the session's shell started and told it
+//! about, and the session's job; it can show nothing else. So `/proc` lists the session's own programs and no process outside it
+//! (UVI3), and the system files report the session's job, not the machine.
+//!
+//! ```text
+//! /proc/<pid>/status   Name, State (R running, Z exited), Pid, ExitCode
+//! /proc/<pid>/stat     `pid (name) R|Z`
+//! /proc/<pid>/cmdline  the arguments, each ended by a NUL
+//! /proc/meminfo        MemTotal, MemFree, MemAvailable in kB: the session job's pages (a compat rendering of `object_get_info`'s JOB topic); CommitLimit and Committed_AS (the
+//!                       job's page limit and what it has committed: `object_get_info`'s JOB topic), Cached (the cache of the session's pagers, from `memd`'s scope for the
+//!                       session: T322) and SwapTotal and SwapFree (none until `swapd`). Never more than the session's own job (UVI3).
+//! /proc/cpuinfo        one `processor : N` stanza per online hart
+//! /proc/uptime         seconds since boot, and an idle time of 0.00
+//! /proc/loadavg        `0.00 0.00 0.00 <running>/<known> <last pid>`: the averages are not measured (work item T131)
+//! /proc/threads        the live threads of the session's job and every job below it, one decimal number (`object_get_info`'s JOB topic: AVR5's test of the shell: sixteen
+//!                       programs whose requests wait for their pagers cost the shell no thread)
+//! ```
+//!
+//! The shell sends, on the control channel, `A<pid:u32 LE><arguments NUL-separated>` with a duplicate of the process handle,
+//! and `D<pid:u32 LE>` when it has waited for the program (the entry then goes).
+//!
+//! Handles: `ServiceFs` (the root connection), `Job` (the session job, INSPECT), `ServiceProc` (the control channel), `ServiceMemd` (optional: a connection to
+//! `memd`'s scope for this session).
+#![no_std]
+#![no_main]
+// (the heap-probe API is deprecated by FA4 (OD422); this server converts in its own ticket, FA6-FA13, and keeps the probes until then)
+#![allow(deprecated)]
+
+extern crate alloc;
+
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+use falloc::OrAbort;
+use proto::file::{self, flags, op, rights as pr, status};
+use proto::startup::Role;
+use rt::abi::signals;
+use rt::pipeline::{Backend, Event};
+use rt::service::{self, Core, Req, Sent, Service};
+use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
+use rt::sys;
+use svc::{Limits, Room};
+
+const POOL: Limits = Limits::NONE;
+const CTL_KEY: u64 = 1 << 63;
+/// The port key of the channel to `memd` (a back end of the loop).
+const MEMD_KEY: u64 = 1 << 63 | 1;
+/// Port keys of the entries' process handles, bound for TERMINATED: the tag with the pid in the low 32 bits (the tag's two top bits
+/// are set, which `CTL_KEY` and `MEMD_KEY` do not have together).
+const ENTRY_KEY: u64 = 3 << 62;
+const PAGE_KB: u64 = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PidFile {
+    Status,
+    Stat,
+    Cmdline,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SysFile {
+    Meminfo,
+    Cpuinfo,
+    Uptime,
+    Loadavg,
+    Threads,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Node {
+    Root,
+    Pid(u32),
+    PidFile(u32, PidFile),
+    Sys(SysFile),
+}
+
+impl Node {
+    fn is_dir(self) -> bool {
+        matches!(self, Node::Root | Node::Pid(_))
+    }
+}
+
+const PID_FILES: [(&[u8], PidFile); 3] = [
+    (b"status", PidFile::Status),
+    (b"stat", PidFile::Stat),
+    (b"cmdline", PidFile::Cmdline),
+];
+/// (`proto::procfs::SYS_NAMES` lists the same names in the same order, for the page of the root directory.)
+const SYS_FILES: [(&[u8], SysFile); 5] = [
+    (proto::procfs::SYS_NAMES[0], SysFile::Meminfo),
+    (proto::procfs::SYS_NAMES[1], SysFile::Cpuinfo),
+    (proto::procfs::SYS_NAMES[2], SysFile::Uptime),
+    (proto::procfs::SYS_NAMES[3], SysFile::Loadavg),
+    (proto::procfs::SYS_NAMES[4], SysFile::Threads),
+];
+
+struct Entry {
+    args: falloc::FVec<u8>,
+    handle: u64,
+    /// Its TERMINATED has been seen (and counted out of `running`, and the handle unbound).
+    ended: bool,
+}
+
+struct Conn {
+    node: Node,
+    rights: u32,
+    /// The connection's port key (set once the runtime has given it): a waiter for `memd`'s figures is found, and dropped, by it.
+    key: u64,
+}
+
+struct Procd {
+    core: Core<Conn>,
+    job: Option<u64>,
+    /// A connection to `memd` (the session's scope), asked for the cache and swap lines of `meminfo`: a pipelined call (OD280
+    /// D7), so the other requests are served while it is out.
+    memd: Option<Backend<()>>,
+    /// `memd`'s figures while the requests that waited for them are being answered (`None` outside that, or no `memd`).
+    memd_figures: Option<proto::memd::Stat>,
+    /// Who waits for `memd`'s figures: the connection and its request, handled again when they come. One request to `memd` is
+    /// outstanding for all of them.
+    memd_waiters: BTreeMap<u64, (Req, falloc::FVec<u8>)>,
+    ctl: u64,
+    /// By pid. There is no count to limit: they come only from the shell (the control channel), one for each process it started, and
+    /// each is admitted through the heap's room.
+    entries: BTreeMap<u32, Entry>,
+    /// Entries whose process has not ended, kept from the TERMINATED events (`/proc/loadavg` reads it, no system call per entry).
+    running: usize,
+}
+
+fn parse_pid(name: &[u8]) -> Option<u32> {
+    if name.is_empty() || name.len() > 9 || (name.len() > 1 && name[0] == b'0') {
+        return None;
+    }
+    let mut n = 0u32;
+    for &b in name {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        n = n * 10 + u32::from(b - b'0');
+    }
+    Some(n)
+}
+
+impl Procd {
+    /// Is `msg`, from connection `key`, a request whose answer holds `meminfo`'s figures (its bytes or its size)?
+    fn reads_meminfo(&self, key: u64, msg: &[u8]) -> bool {
+        let (Ok(req), Some(c)) = (file::decode_request(msg), self.core.conn(key)) else {
+            return false;
+        };
+        let target = match req.op {
+            op::READ | op::GETSIZE | op::FSTAT => Some(c.node),
+            op::STAT if req.payload.is_empty() => Some(c.node),
+            op::STAT => self.resolve(c.node, req.payload),
+            _ => None,
+        };
+        matches!(target, Some(Node::Sys(SysFile::Meminfo)))
+    }
+
+    /// Have `memd`'s figures on their way. `false`: there is no `memd` to ask. A `memd` that is alive answers; one that dies
+    /// ends the wait (no deadline).
+    fn ask_memd(&mut self) -> bool {
+        let Some(m) = self.memd.as_mut() else {
+            return false;
+        };
+        m.outstanding() > 0
+            || m.submit((), |txid| {
+                proto::memd::encode_request(txid, proto::memd::OP_STAT, &[])
+            })
+            .is_ok()
+    }
+
+    /// `memd` answered, or died: handle the requests that waited.
+    fn memd_answered(&mut self, e: Event<()>) {
+        self.memd_figures = match e {
+            Event::Reply { bytes, handles, .. } => {
+                for &h in handles.iter() {
+                    sys::handle_close(h);
+                }
+                proto::memd::decode_reply(&bytes)
+                    .filter(|r| r.status == proto::memd::status::OK)
+                    .and_then(|r| proto::memd::Stat::decode(r.payload))
+            }
+            Event::Unavailable { .. } => None,
+        };
+        for (key, (rq, msg)) in core::mem::take(&mut self.memd_waiters) {
+            // (the client may have gone meanwhile)
+            if self.core.has_conn(key) {
+                self.answer(rq, &msg, None);
+                self.core.resume(key);
+            }
+        }
+        self.memd_figures = None;
+    }
+
+    fn entry(&self, pid: u32) -> Option<&Entry> {
+        self.entries.get(&pid)
+    }
+
+    /// Write the name to show: the process's display name when it has one (OF6), else the first argument. **To print only (NM1)**: no entry is
+    /// found, matched or ordered by it (entries are found by pid), and the shown name is whatever the program or its launcher set. Written
+    /// as it is read (invalid UTF-8 as U+FFFD), allocating only through `out`.
+    fn write_name(e: &Entry, out: &mut Out) -> core::fmt::Result {
+        if let Ok(n) = rt::name::get(e.handle) {
+            if !n.as_bytes().is_empty() {
+                return Self::write_lossy(n.as_bytes(), out);
+            }
+        }
+        let first = e.args.split(|&b| b == 0).next().unwrap_or(b"");
+        Self::write_lossy(first, out)
+    }
+
+    fn write_lossy(bytes: &[u8], out: &mut Out) -> core::fmt::Result {
+        use core::fmt::Write;
+        for chunk in bytes.utf8_chunks() {
+            out.write_str(chunk.valid())?;
+            if !chunk.invalid().is_empty() {
+                out.write_str("\u{FFFD}")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `Some(exit code)` once the program has ended.
+    fn exited(e: &Entry) -> Option<i32> {
+        let r = sys::process_exit_code(e.handle);
+        if r.status == 0 {
+            Some(r.a1 as i64 as i32)
+        } else {
+            None
+        }
+    }
+
+    fn child(&self, node: Node, name: &[u8]) -> Option<Node> {
+        match node {
+            Node::Root => {
+                if let Some(pid) = parse_pid(name) {
+                    return self.entry(pid).map(|_| Node::Pid(pid));
+                }
+                SYS_FILES
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, f)| Node::Sys(*f))
+            }
+            Node::Pid(p) => PID_FILES
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, f)| Node::PidFile(p, *f)),
+            _ => None,
+        }
+    }
+
+    /// Resolve a relative path (components separated by `/`) from `node`.
+    fn resolve(&self, node: Node, path: &[u8]) -> Option<Node> {
+        let mut cur = node;
+        for comp in path.split(|&b| b == b'/').filter(|c| !c.is_empty()) {
+            cur = self.child(cur, comp)?;
+        }
+        Some(cur)
+    }
+
+    /// The text of a file, built in a buffer that is grown with `try_reserve` and never aborts: `None` when the heap cannot hold it (the caller
+    /// answers NO_MEMORY, and the connection lives).
+    fn render(&self, node: Node) -> Option<Vec<u8>> {
+        use core::fmt::Write;
+        let mut out = Out {
+            v: Vec::new(),
+            ok: true,
+        };
+        let done = (|| -> core::fmt::Result {
+            match node {
+                Node::PidFile(pid, f) => {
+                    let Some(e) = self.entry(pid) else {
+                        return Ok(());
+                    };
+                    let state = match Self::exited(e) {
+                        None => "R",
+                        Some(_) => "Z",
+                    };
+                    match f {
+                        PidFile::Status => {
+                            out.write_str("Name:\t")?;
+                            Self::write_name(e, &mut out)?;
+                            write!(out, "\nState:\t{state}\nPid:\t{pid}\n")?;
+                            if let Some(c) = Self::exited(e) {
+                                writeln!(out, "ExitCode:\t{c}")?;
+                            }
+                        }
+                        PidFile::Stat => {
+                            write!(out, "{pid} (")?;
+                            Self::write_name(e, &mut out)?;
+                            writeln!(out, ") {state}")?;
+                        }
+                        PidFile::Cmdline => {
+                            out.v
+                                .try_reserve(e.args.len() + 1)
+                                .map_err(|_| core::fmt::Error)?;
+                            out.v.extend_from_slice(&e.args);
+                            out.v.push(0);
+                        }
+                    }
+                }
+                Node::Sys(SysFile::Meminfo) => {
+                    // (QDEF1, KLIM9: the limit in force along the session job's chain, the machine's commit limit when none has one, and the room under it)
+                    let (total, free, committed) = match self.job {
+                        Some(j) => {
+                            let used = sys::job_usage(j, sys::Reading::Pages);
+                            let force = sys::job_usage(j, sys::Reading::PagesInForce);
+                            if used.status == 0 && force.status == 0 {
+                                let (limit, room) = (force.a1 as u64, force.a2 as u64);
+                                (
+                                    limit.saturating_mul(PAGE_KB),
+                                    room.saturating_mul(PAGE_KB),
+                                    (used.a1 as u64).saturating_mul(PAGE_KB),
+                                )
+                            } else {
+                                (0, 0, 0)
+                            }
+                        }
+                        None => (0, 0, 0),
+                    };
+                    // the cache and swap lines: the session's pagers' pages and the swap, from memd (none held, none: 0)
+                    let (cached, swap_total, swap_free) = match self.memd_figures {
+                        Some(st) => (
+                            st.cache_pages.saturating_mul(PAGE_KB),
+                            st.swap_total.saturating_mul(PAGE_KB),
+                            st.swap_free.saturating_mul(PAGE_KB),
+                        ),
+                        None => (0, 0, 0),
+                    };
+                    write!(
+                        out,
+                        "MemTotal:       {total} kB\nMemFree:        {free} kB\nMemAvailable:   {free} kB\nCommitLimit:    {total} kB\nCommitted_AS:   {committed} kB\nCached:         {cached} kB\nSwapTotal:      {swap_total} kB\nSwapFree:       {swap_free} kB\n"
+                    )?;
+                }
+                Node::Sys(SysFile::Cpuinfo) => {
+                    let n = self.job.map_or(1, |j| {
+                        let r = sys::job_usage(j, sys::Reading::Processors);
+                        if r.status == 0 {
+                            (r.a1 as u64).max(1)
+                        } else {
+                            1
+                        }
+                    });
+                    for i in 0..n {
+                        write!(out, "processor\t: {i}\n\n")?;
+                    }
+                }
+                Node::Sys(SysFile::Uptime) => {
+                    let ms = sys::clock_get();
+                    writeln!(out, "{}.{:02} 0.00", ms / 1000, (ms % 1000) / 10)?;
+                }
+                Node::Sys(SysFile::Threads) => {
+                    let n = self.job.map_or(0, |j| {
+                        let r = sys::job_usage(j, sys::Reading::Threads);
+                        if r.status == 0 {
+                            r.a1 as u64
+                        } else {
+                            0
+                        }
+                    });
+                    writeln!(out, "{n}")?;
+                }
+                Node::Sys(SysFile::Loadavg) => {
+                    let last = self.entries.last_key_value().map_or(0, |(p, _)| *p);
+                    writeln!(
+                        out,
+                        "0.00 0.00 0.00 {}/{} {last}",
+                        self.running,
+                        self.entries.len()
+                    )?;
+                }
+                _ => {}
+            }
+            Ok(())
+        })();
+        (done.is_ok() && out.ok).then_some(out.v)
+    }
+
+    /// One page of a directory after `cookie`, encoded (`file::encode_entries`) entry by entry with no vector of entries: the root reads one page of
+    /// the pids (`proto::procfs`), not every pid. `None` when the heap cannot hold it.
+    fn listing(
+        &self,
+        node: Node,
+        cookie: &[u8],
+        page_bytes: usize,
+    ) -> Option<(falloc::FVec<u8>, usize)> {
+        match node {
+            // (the shortest entry is a one-byte name and its 3 bytes of framing)
+            Node::Root => proto::procfs::try_root_listing(
+                |from| {
+                    self.entries
+                        .range((from, core::ops::Bound::Unbounded))
+                        .map(|(pid, _)| *pid)
+                },
+                cookie,
+                page_bytes,
+            )
+            .ok(),
+            Node::Pid(_) => {
+                let names: [&[u8]; 3] = [PID_FILES[0].0, PID_FILES[1].0, PID_FILES[2].0];
+                let mut out = falloc::FVec::new();
+                let mut n = 0;
+                if let Some(from) = proto::procfs::static_from(&names, cookie) {
+                    for name in &names[from..] {
+                        match file::push_entry(&mut out, page_bytes, false, false, name) {
+                            Err(_) => return None,
+                            Ok(false) => break,
+                            Ok(true) => n += 1,
+                        }
+                    }
+                }
+                Some((out, n))
+            }
+            _ => Some((falloc::FVec::new(), 0)),
+        }
+    }
+
+    /// The heap cannot hold the answer: a header with NO_MEMORY, and the connection lives.
+    fn no_memory(&mut self, rq: Req, txid: u32) {
+        self.send(rq, txid, rt::abi::status::Status::NoMemory.code(), 0, &[]);
+    }
+
+    fn send(&mut self, rq: Req, txid: u32, st: i32, a: u64, payload: &[u8]) {
+        match (file::Reply {
+            txid,
+            status: st,
+            a,
+            payload,
+        })
+        .encode()
+        {
+            Ok(b) => {
+                if self.core.reply(rq, b, None) == Sent::Closed {
+                    while self.core.pop_closed().is_some() {}
+                }
+            }
+            // (out of memory for a reply: a short NO_MEMORY, a header alone, and the connection lives)
+            Err(file::FrameError::NoMemory) if !payload.is_empty() => {
+                self.send(rq, txid, rt::abi::status::Status::NoMemory.code(), 0, &[])
+            }
+            Err(_) => self.core.close_conn(rq.key),
+        }
+    }
+
+    /// Admit an entry for `pid` with the process handle `h`: a pid already known, a heap without room for it and a handle the port cannot
+    /// watch for TERMINATED (it needs WAIT) are refused, and the handle stays the caller's.
+    fn add_entry(&mut self, pid: u32, args: &[u8], h: u64) -> bool {
+        if self.entries.contains_key(&pid)
+            || !(service::HeapRoom.room(args.len())
+                && svc::tree_ask(
+                    &mut service::HeapRoom,
+                    core::mem::size_of::<(u32, Entry)>(),
+                    self.entries.len(),
+                ))
+        {
+            return false;
+        }
+        let Some(a) = service::try_copy(args) else {
+            return false;
+        };
+        if sys::port_bind(
+            self.core.port(),
+            h,
+            signals::TERMINATED,
+            ENTRY_KEY | u64::from(pid),
+        )
+        .status
+            != 0
+        {
+            return false;
+        }
+        self.entries.insert(
+            pid,
+            Entry {
+                args: a,
+                handle: h,
+                ended: false,
+            },
+        );
+        self.running += 1;
+        true
+    }
+
+    /// The shell's control channel: add and remove entries.
+    fn control(&mut self) {
+        loop {
+            let mut buf = [0u8; 600];
+            let mut hs = [0u64; 1];
+            let r = sys::channel_read(self.ctl, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), 1);
+            if r.status != 0 {
+                return;
+            }
+            let msg = &buf[..r.a1];
+            let handle = if r.a2 >= 1 { Some(hs[0]) } else { None };
+            match (msg.first(), msg.get(1..5)) {
+                (Some(b'A'), Some(p)) if msg.len() >= 5 => {
+                    let pid = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                    if let Some(h) = handle {
+                        if !self.add_entry(pid, &msg[5..], h) {
+                            sys::handle_close(h);
+                        }
+                    }
+                }
+                (Some(b'D'), Some(p)) if msg.len() == 5 => {
+                    let pid = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                    if let Some(e) = self.entries.remove(&pid) {
+                        if !e.ended {
+                            self.running -= 1;
+                            sys::port_unbind(self.core.port(), ENTRY_KEY | u64::from(pid));
+                        }
+                        sys::handle_close(e.handle);
+                    }
+                    if let Some(h) = handle {
+                        sys::handle_close(h);
+                    }
+                }
+                _ => {
+                    if let Some(h) = handle {
+                        sys::handle_close(h);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Service for Procd {
+    type Conn = Conn;
+
+    fn core(&mut self) -> &mut Core<Conn> {
+        &mut self.core
+    }
+
+    fn other_event(&mut self, key: u64, observed: u32) {
+        if key == CTL_KEY && observed & signals::READABLE != 0 {
+            self.control();
+        } else if key & ENTRY_KEY == ENTRY_KEY && observed & signals::TERMINATED != 0 {
+            // (the process ended: counted out of `running` once, and no longer watched, or the level would report it again. A packet
+            // taken in the same wait as a `D` and an `A` of the same pid names the new entry: its process is asked)
+            if let Some(e) = self.entries.get_mut(&(key as u32)) {
+                if !e.ended && Self::exited(e).is_some() {
+                    sys::port_unbind(self.core.port(), key);
+                    e.ended = true;
+                    self.running -= 1;
+                }
+            }
+        }
+    }
+
+    fn request(&mut self, rq: Req, msg: &[u8], handles: &[u64]) {
+        let key = rq.key;
+        // take what the shell has told us first: a program may ask before the port reported the shell's message
+        self.control();
+        // (these requests carry no handle: one that does is refused at once)
+        if handles.is_empty() && self.reads_meminfo(key, msg) {
+            // (the copy of the request and a node of the map are asked for before the request is parked; a heap without them answers it now,
+            // as it does when memd is not there)
+            let copy = service::try_copy(msg).filter(|_| {
+                svc::tree_ask(
+                    &mut service::HeapRoom,
+                    8 + core::mem::size_of::<Vec<u8>>(),
+                    self.memd_waiters.len(),
+                )
+            });
+            if let Some(copy) = copy {
+                if self.ask_memd() {
+                    self.core.park(key);
+                    // (one entry per parked connection, and `closed` drops the entry of one that leaves while it waits)
+                    self.memd_waiters.insert(key, (rq, copy));
+                    return;
+                }
+            }
+        }
+        self.answer(rq, msg, handles.first().copied());
+    }
+
+    fn backend(&mut self, _key: u64) {
+        while let Some(e) = self.memd.as_mut().and_then(|m| m.next()) {
+            self.memd_answered(e);
+        }
+        if let Some(m) = self.memd.take_if(|m| m.is_dead()) {
+            self.core.unwatch_backend(MEMD_KEY);
+            sys::handle_close(m.channel());
+        }
+    }
+
+    fn closed(&mut self, conn: Conn) {
+        self.memd_waiters.remove(&conn.key);
+    }
+}
+
+impl Procd {
+    /// Answer one request.
+    fn answer(&mut self, rq: Req, msg: &[u8], ep: Option<u64>) {
+        let key = rq.key;
+        let close_ep = |h: Option<u64>| {
+            if let Some(h) = h {
+                sys::handle_close(h);
+            }
+        };
+        let Ok(req) = file::decode_request(msg) else {
+            close_ep(ep);
+            match file::peek_txid(msg) {
+                Some(t) => self.send(rq, t, status::BAD_REQUEST, 0, &[]),
+                None => self.core.close_conn(key),
+            }
+            return;
+        };
+        let txid = req.txid;
+        if op::handles(req.op) != Some(usize::from(ep.is_some())) {
+            close_ep(ep);
+            return self.send(rq, txid, status::BAD_REQUEST, 0, &[]);
+        }
+        let (node, rights) = {
+            let c = self
+                .core
+                .conn(key)
+                .expect("a request came from a live connection");
+            (c.node, c.rights)
+        };
+        let is_dir = node.is_dir();
+        let denied = rt::abi::status::Status::AccessDenied.code();
+        let need = |r: u32| rights & r == r;
+        if req.op != op::CLONE && op::is_directory_op(req.op) != is_dir {
+            close_ep(ep);
+            let st = if is_dir {
+                status::IS_DIRECTORY
+            } else {
+                status::NOT_DIRECTORY
+            };
+            return self.send(rq, txid, st, 0, &[]);
+        }
+        match req.op {
+            op::OPEN | op::CLONE => {
+                let path: &[u8] = if req.op == op::OPEN { req.payload } else { &[] };
+                let Some(ep) = ep else {
+                    return self.send(rq, txid, status::BAD_REQUEST, 0, &[]);
+                };
+                if (req.op == op::OPEN && !need(pr::READ)) || req.rights & !rights != 0 {
+                    sys::handle_close(ep);
+                    return self.send(rq, txid, denied, 0, &[]);
+                }
+                // a read-only tree: nothing is created or truncated, and no connection may write
+                if req.flags & (flags::CREATE | flags::TRUNCATE) != 0 || req.rights & pr::WRITE != 0
+                {
+                    sys::handle_close(ep);
+                    return self.send(rq, txid, denied, 0, &[]);
+                }
+                if !path.is_empty() && file::split_path(path).is_err() {
+                    sys::handle_close(ep);
+                    return self.send(rq, txid, status::BAD_REQUEST, 0, &[]);
+                }
+                let Some(target) = self.resolve(node, path) else {
+                    sys::handle_close(ep);
+                    return self.send(rq, txid, status::NOT_FOUND, 0, &[]);
+                };
+                if req.flags & flags::DIRECTORY != 0 && !target.is_dir() {
+                    sys::handle_close(ep);
+                    return self.send(rq, txid, status::NOT_DIRECTORY, 0, &[]);
+                }
+                if target.is_dir() && req.flags & flags::DIRECTORY == 0 && !path.is_empty() {
+                    sys::handle_close(ep);
+                    return self.send(rq, txid, status::IS_DIRECTORY, 0, &[]);
+                }
+                let account = self
+                    .core
+                    .account_of(key)
+                    .expect("a live connection has an account");
+                match self.core.try_add_conn(
+                    ep,
+                    account,
+                    Conn {
+                        node: target,
+                        rights: req.rights,
+                        key: 0,
+                    },
+                ) {
+                    Ok(k) => {
+                        if let Some(c) = self.core.conn_mut(k) {
+                            c.key = k;
+                        }
+                    }
+                    Err(e) => {
+                        sys::handle_close(ep);
+                        let st = match e {
+                            svc::Refuse::NoMemory => rt::abi::status::Status::NoMemory.code(),
+                            svc::Refuse::Quota => status::QUOTA,
+                            _ => status::BAD_REQUEST,
+                        };
+                        return self.send(rq, txid, st, 0, &[]);
+                    }
+                }
+                self.send(rq, txid, 0, if target.is_dir() { 2 } else { 1 }, &[]);
+            }
+            op::READDIR => {
+                if !need(pr::ENUMERATE) {
+                    return self.send(rq, txid, denied, 0, &[]);
+                }
+                let page = file::dir_page(req.b);
+                match self.listing(node, req.payload, page) {
+                    Some((bytes, n)) => self.send(rq, txid, 0, n as u64, &bytes),
+                    None => self.no_memory(rq, txid),
+                }
+            }
+            op::STAT | op::FSTAT => {
+                if !need(pr::READ) {
+                    return self.send(rq, txid, denied, 0, &[]);
+                }
+                let target = if req.op == op::FSTAT || req.payload.is_empty() {
+                    Some(node)
+                } else {
+                    self.resolve(node, req.payload)
+                };
+                let Some(t) = target else {
+                    return self.send(rq, txid, status::NOT_FOUND, 0, &[]);
+                };
+                let size = if t.is_dir() {
+                    0
+                } else {
+                    let Some(text) = self.render(t) else {
+                        return self.no_memory(rq, txid);
+                    };
+                    text.len() as u64
+                };
+                let info = file::StatInfo {
+                    kind: if t.is_dir() { 2 } else { 1 },
+                    size,
+                    mtime: 0,
+                    mode: if t.is_dir() { 0o555 } else { 0o444 },
+                    uid: file::ABSENT,
+                    gid: file::ABSENT,
+                };
+                self.send(rq, txid, 0, 0, &info.to_bytes());
+            }
+            op::GETSIZE => {
+                let Some(text) = self.render(node) else {
+                    return self.no_memory(rq, txid);
+                };
+                self.send(rq, txid, 0, text.len() as u64, &[]);
+            }
+            op::READ => {
+                if !need(pr::READ) {
+                    return self.send(rq, txid, denied, 0, &[]);
+                }
+                let len = req.b as usize;
+                if len > file::MAX_IO {
+                    return self.send(rq, txid, status::BAD_REQUEST, 0, &[]);
+                }
+                let Some(data) = self.render(node) else {
+                    return self.no_memory(rq, txid);
+                };
+                let from = (req.a as usize).min(data.len());
+                let to = from.saturating_add(len).min(data.len());
+                self.send(rq, txid, 0, (to - from) as u64, &data[from..to]);
+            }
+            _ => {
+                // writes, size changes, renames, unlinks: this tree is read-only
+                close_ep(ep);
+                self.send(rq, txid, denied, 0, &[]);
+            }
+        }
+    }
+}
+
+/// A buffer that formatting writes into: it grows with `try_reserve`, and a refusal is a failed write (`ok` false), not an abort.
+struct Out {
+    v: Vec<u8>,
+    ok: bool,
+}
+
+impl core::fmt::Write for Out {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        if self.v.try_reserve(s.len()).is_err() {
+            self.ok = false;
+            return Err(core::fmt::Error);
+        }
+        self.v.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
+}
+
+#[no_mangle]
+pub fn app_main() -> i32 {
+    let env = match startup::read() {
+        Ok(e) => e,
+        Err(startup::EnvError::NoMessage) => return EXIT_NO_STARTUP,
+        Err(_) => return EXIT_BAD_STARTUP,
+    };
+    let (Some(root_ch), Some(ctl)) = (env.handle(Role::ServiceFs), env.handle(Role::ServiceProc))
+    else {
+        return 3;
+    };
+    let p = sys::port_create();
+    if p.status != 0 {
+        return 4;
+    }
+    let port = p.a1 as u64;
+    let mut d = Procd {
+        core: Core::new(
+            port,
+            POOL,
+            file::MAX_MESSAGE,
+            1,
+            30_000,
+            rt::service::Frame::File,
+        ),
+        job: env.handle(Role::Job),
+        memd: env
+            .handle(Role::ServiceMemd)
+            .map(|ch| Backend::new(ch, 1, 256).or_abort("the memd backend")),
+        memd_figures: None,
+        memd_waiters: BTreeMap::new(),
+        ctl,
+        entries: BTreeMap::new(),
+        running: 0,
+    };
+    sys::port_bind(port, ctl, signals::READABLE, CTL_KEY);
+    let Some(root_key) = d.core.add_conn(
+        root_ch,
+        svc::ROOT,
+        Conn {
+            node: Node::Root,
+            rights: pr::READ | pr::ENUMERATE,
+            key: 0,
+        },
+    ) else {
+        return 5;
+    };
+    if let Some(c) = d.core.conn_mut(root_key) {
+        c.key = root_key;
+    }
+    if let Some(ch) = d.memd.as_ref().map(|m| m.channel()) {
+        if !d.core.watch_backend(ch, MEMD_KEY) {
+            d.memd = None;
+        }
+    }
+    service::run(&mut d)
+}

@@ -3,7 +3,8 @@
 //! its reads one at a time and is given each, yields the same mappings (address, protection, bytes), entry, stack and startup message; an image the one-shot loader refuses
 //! is refused with the same error; and a failure of any read, of any call, or an abort at any step, leaves nothing open.
 use abi::version::{note, MAJOR, MINOR};
-use kcore::elf::{self, Source};
+use falloc::FVec;
+use kshared::elf::{self, Source};
 use std::collections::BTreeMap;
 use svc::aload::{spawn_sync, Env, Fed, Machine, Sink, SpawnError, Step, Want};
 
@@ -255,6 +256,10 @@ fn outcome(env: &Fake, r: Result<u64, SpawnError>) -> Outcome {
 const STARTUP: &[u8] = b"startup message";
 
 /// The startup handles the caller owns: two, opened in the fake.
+fn fv<T: Clone>(xs: &[T]) -> FVec<T> {
+    FVec::try_from_slice(xs).unwrap()
+}
+
 fn with_handles(env: &mut Fake) -> Vec<u64> {
     vec![env.handle("startup"), env.handle("startup")]
 }
@@ -280,7 +285,7 @@ fn machine(
     let mut env = Fake::new();
     let hs = with_handles(&mut env);
     env.fail_at = fail_at;
-    let mut m = Machine::new(image.len() as u64, 7, STARTUP.to_vec(), hs);
+    let mut m = Machine::new(image.len() as u64, 7, fv(STARTUP), fv(&hs));
     let mut reads = Reads::new();
     let mut fed = Fed::Start;
     let mut steps = 0usize;
@@ -304,7 +309,7 @@ fn machine(
                 }
                 let bytes = &image[offset as usize..(offset + len) as usize];
                 fed = match sink {
-                    Sink::Vec => Fed::Vec(bytes.to_vec()),
+                    Sink::Vec => Fed::Vec(fv(bytes)),
                     Sink::Vmo { vmo, at } => {
                         // (written in the pieces the one-shot loader writes, so that a failure of the n-th call lands on the same write in both)
                         let mut done = 0;
@@ -933,13 +938,13 @@ fn a_process_limit_is_the_limit_not_a_sys_error() {
         env.quota = true;
         let hs = with_handles(&mut env);
         let r = if machine_driver {
-            let mut m = Machine::new(img.len() as u64, 7, STARTUP.to_vec(), hs);
+            let mut m = Machine::new(img.len() as u64, 7, fv(STARTUP), fv(&hs));
             let mut fed = Fed::Start;
             loop {
                 match m.advance(&mut env, fed) {
                     Step::Read(w) => {
                         let bytes = img[w.offset as usize..(w.offset + w.len) as usize].to_vec();
-                        fed = Fed::Vec(bytes);
+                        fed = Fed::Vec(fv(&bytes));
                     }
                     Step::Done(h) => break Ok(h),
                     Step::Failed(e) => break Err(e),

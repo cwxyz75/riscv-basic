@@ -55,7 +55,6 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, pid: u64) -> Process {
         ksys::ProcParts {
             aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, space)),
             handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
-                .ok()
                 .expect("a handle table"),
             job: JobId::ROOT,
             obj: None,

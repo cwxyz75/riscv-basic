@@ -11,8 +11,8 @@
 //! (flags bit 0: read only). `Read`'s reply body is `count * 512` bytes. `Write` carries
 //! `count * 512` bytes of data. `Flush` has neither.
 
-use crate::{rd_u16, rd_u32, rd_u64};
-use alloc::vec::Vec;
+use crate::{new_buf, rd_u16, rd_u32, rd_u64, Enc};
+use falloc::{FVec, NoMemory};
 
 pub const SECTOR: usize = 512;
 /// Most sectors one request moves, through the ring (128 KiB, OD382).
@@ -108,14 +108,12 @@ pub struct Malformed {
 }
 
 impl Request<'_> {
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        self.encode_into(&mut out);
-        out
+    pub fn encode(&self) -> Result<FVec<u8>, NoMemory> {
+        new_buf(|out| self.encode_into(out))
     }
 
-    /// [`Self::encode`] into a buffer the caller keeps (emptied first).
-    pub fn encode_into(&self, out: &mut Vec<u8>) {
+    /// [`Self::encode`] into a buffer the caller keeps (emptied first). `NoMemory` leaves it emptied.
+    pub fn encode_into(&self, out: &mut FVec<u8>) -> Result<(), NoMemory> {
         let attach;
         let (code, sector, count, data): (u16, u64, u32, &[u8]) = match &self.op {
             Op::Info => (OP_INFO, 0, 0, &[]),
@@ -132,13 +130,14 @@ impl Request<'_> {
             }
         };
         out.clear();
-        out.reserve(REQ_HEADER + data.len());
-        out.extend_from_slice(&self.txid.to_le_bytes());
-        out.extend_from_slice(&code.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&sector.to_le_bytes());
-        out.extend_from_slice(&count.to_le_bytes());
-        out.extend_from_slice(data);
+        let mut e = Enc::new(out, REQ_HEADER + data.len())?;
+        e.u32(self.txid)
+            .u16(code)
+            .u16(0)
+            .u64(sector)
+            .u32(count)
+            .bytes(data);
+        e.done()
     }
 }
 
@@ -205,29 +204,32 @@ pub fn check(
     }
 }
 
-pub fn encode_reply(txid: u32, status: Status, body: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(REPLY_HEADER + body.len());
-    out.extend_from_slice(&txid.to_le_bytes());
-    out.extend_from_slice(&(status as i32).to_le_bytes());
-    out.extend_from_slice(body);
-    out
+pub fn encode_reply(txid: u32, status: Status, body: &[u8]) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_reply_into(out, txid, status, body))
+}
+
+/// [`encode_reply`] into a buffer the caller keeps (appended to; `NoMemory` leaves it as it was).
+pub fn encode_reply_into(
+    out: &mut FVec<u8>,
+    txid: u32,
+    status: Status,
+    body: &[u8],
+) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, REPLY_HEADER + body.len())?;
+    e.u32(txid).i32(status as i32).bytes(body);
+    e.done()
 }
 
 /// [`encode_reply`] without an abort: the reply, else the header alone with `NO_MEMORY` (a reply that cannot be built is refused, and the
 /// connection lives), else `None` (not even the header fits: the caller ends the connection).
-pub fn try_encode_reply(
-    txid: u32,
-    status: Status,
-    body: &[u8],
-    reserve: crate::Reserve<'_>,
-) -> Option<Vec<u8>> {
-    let t = txid.to_le_bytes();
-    crate::build(&[&t, &(status as i32).to_le_bytes(), body], reserve)
-        .or_else(|| crate::build(&[&t, &(Status::NoMemory as i32).to_le_bytes()], reserve))
+pub fn try_encode_reply(txid: u32, status: Status, body: &[u8]) -> Option<FVec<u8>> {
+    encode_reply(txid, status, body)
+        .or_else(|_| encode_reply(txid, Status::NoMemory, &[]))
+        .ok()
 }
 
-pub fn encode_info(i: &Info) -> Vec<u8> {
-    info_bytes(i).to_vec()
+pub fn encode_info(i: &Info) -> Result<FVec<u8>, NoMemory> {
+    FVec::try_from_slice(&info_bytes(i))
 }
 
 /// The bytes of [`encode_info`], with no allocation.
@@ -259,7 +261,7 @@ pub fn decode_info(body: &[u8]) -> Option<Info> {
 }
 
 /// The ring transport (SIO3): what both sides agree on. The VMO holds the submission ring at byte 0, the completion ring at
-/// [`ring::CQ_OFFSET`] (both `kcore::ring` single-producer shapes of [`ring::ENTRIES`] records) and the data at [`ring::DATA_OFFSET`].
+/// [`ring::CQ_OFFSET`] (both `kshared::ring` single-producer shapes of [`ring::ENTRIES`] records) and the data at [`ring::DATA_OFFSET`].
 /// The client has at most [`ring::ENTRIES`] requests outstanding, so the completion ring of an honest client never fills. Completions
 /// may come in any order; the `id` says which request.
 pub mod ring {
@@ -355,6 +357,7 @@ pub mod ring {
 mod tests {
     use super::*;
     use alloc::vec;
+    use alloc::vec::Vec;
 
     #[test]
     fn golden_encodings() {
@@ -366,7 +369,7 @@ mod tests {
             },
         };
         assert_eq!(
-            r.encode(),
+            r.encode().unwrap().to_vec(),
             [7, 0, 0, 0, 2, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0]
         );
         let data = vec![0xabu8; 1024];
@@ -378,7 +381,7 @@ mod tests {
                 data: &data,
             },
         };
-        let e = w.encode();
+        let e = w.encode().unwrap().to_vec();
         assert_eq!(
             &e[..20],
             &[9, 0, 0, 0, 3, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0]
@@ -386,7 +389,7 @@ mod tests {
         assert_eq!(e.len(), 20 + 1024);
         assert_eq!(decode_request(&e), Ok(w));
         assert_eq!(
-            encode_reply(7, Status::BadRange, &[]),
+            encode_reply(7, Status::BadRange, &[]).unwrap().to_vec(),
             [7, 0, 0, 0, 1, 0, 0, 0]
         );
         let info = Info {
@@ -396,10 +399,10 @@ mod tests {
             max_io: 16,
         };
         assert_eq!(
-            encode_info(&info),
+            encode_info(&info).unwrap().to_vec(),
             [0, 0x80, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0]
         );
-        assert_eq!(decode_info(&encode_info(&info)), Some(info));
+        assert_eq!(decode_info(&encode_info(&info).unwrap()), Some(info));
     }
 
     #[test]
@@ -414,7 +417,7 @@ mod tests {
         ] {
             let r = Request { txid: 1, op };
             // Info and Flush must have zero sector and count; the others anything
-            assert_eq!(decode_request(&r.encode()), Ok(r));
+            assert_eq!(decode_request(&r.encode().unwrap()), Ok(r));
         }
     }
 
@@ -430,14 +433,18 @@ mod tests {
             txid: 4,
             op: Op::Info,
         }
-        .encode();
+        .encode()
+        .unwrap()
+        .to_vec();
         ok[6] = 1; // flags
         assert_eq!(decode_request(&ok), Err(Malformed { txid: Some(4) }));
         let mut unknown = Request {
             txid: 4,
             op: Op::Info,
         }
-        .encode();
+        .encode()
+        .unwrap()
+        .to_vec();
         unknown[4] = 99;
         assert_eq!(decode_request(&unknown), Err(Malformed { txid: Some(4) }));
         // Info with a nonzero sector, or trailing data, is not Info
@@ -445,7 +452,9 @@ mod tests {
             txid: 4,
             op: Op::Info,
         }
-        .encode();
+        .encode()
+        .unwrap()
+        .to_vec();
         info[8] = 1;
         assert!(decode_request(&info).is_err());
         let mut read = Request {
@@ -455,7 +464,9 @@ mod tests {
                 count: 1,
             },
         }
-        .encode();
+        .encode()
+        .unwrap()
+        .to_vec();
         read.push(0);
         assert!(decode_request(&read).is_err(), "a read carries no data");
         // a write whose data length is not count * 512
@@ -467,7 +478,9 @@ mod tests {
                 data: &[0; 512],
             },
         }
-        .encode();
+        .encode()
+        .unwrap()
+        .to_vec();
         w.pop();
         assert!(decode_request(&w).is_err());
     }
@@ -544,8 +557,8 @@ mod tests {
                 data_bytes: 0x4_0000,
             },
         };
-        assert_eq!(decode_request(&r.encode()), Ok(r.clone()));
-        let mut long = r.encode();
+        assert_eq!(decode_request(&r.encode().unwrap()), Ok(r.clone()));
+        let mut long = r.encode().unwrap().to_vec();
         long.push(0);
         assert!(decode_request(&long).is_err());
     }

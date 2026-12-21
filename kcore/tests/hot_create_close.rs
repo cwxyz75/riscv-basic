@@ -328,7 +328,7 @@ fn the_survivor_of_a_hot_close_sees_peer_closed_and_its_observer_wakes() {
     };
     assert!(c.destroyed());
     assert_eq!(
-        ans.threads().to_vec(),
+        ans.threads().try_to_vec().unwrap(),
         vec![7],
         "the observer is woken by the close's answer"
     );
@@ -450,7 +450,7 @@ fn a_channel_end_with_queued_handles_goes_to_the_full_path() {
         "the end lives until the full path releases it"
     );
     assert_eq!(
-        ans.release().to_vec(),
+        ans.release().try_to_vec().unwrap(),
         vec![bo],
         "its reference is the full path's"
     );

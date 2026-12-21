@@ -4,7 +4,7 @@
 //! the tests), so the ring logic, the validation of everything read from shared memory and the ownership rules are
 //! host-tested, with loom and shuttle for the doorbell handshake. `no_std`, no `unsafe`.
 //!
-//! The indices and the waiting-flag protocol are `rt::ring`'s (`kcore::ring`, SIO1); what is netring's own is the
+//! The indices and the waiting-flag protocol are `rt::ring`'s (`kshared::ring`, SIO1); what is netring's own is the
 //! layout of NET-SPEC 5.3 (two waiting flags, each over two rings), the entry, its validation and the slot states.
 //!
 //! **Nothing read from shared memory is trusted**: a slot number must be below [`SLOTS`], a length at most
@@ -73,8 +73,8 @@ pub mod stat {
     pub const COUNT: usize = 11;
 }
 
-pub use kcore::ring::Mem;
-use kcore::ring::{self, Indices};
+pub use kshared::ring::Mem;
+use kshared::ring::{self, Indices};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RingId {

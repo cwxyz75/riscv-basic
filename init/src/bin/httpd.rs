@@ -10,6 +10,8 @@
 //! an accept (its job is full) stops it accepting until a connection ends.
 #![no_std]
 #![no_main]
+// (the heap-probe API is deprecated by FA4 (OD422); this server converts in its own ticket, FA6-FA13, and keeps the probes until then)
+#![allow(deprecated)]
 
 extern crate alloc;
 
@@ -321,7 +323,7 @@ impl Server {
                                 Ok(d) if !d.is_empty() => {
                                     *off += d.len() as u64;
                                     *left -= d.len() as u64;
-                                    *out = d;
+                                    *out = d.to_vec();
                                 }
                                 _ => {
                                     // the file cannot be finished: a reset, so the body is never taken for complete

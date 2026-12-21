@@ -15,6 +15,7 @@
 
 use crate::sync::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use alloc::vec::Vec;
+use falloc::Reserved;
 
 /// How deep the job tree may be (SCHED-SMP-SPEC 3.11, OD407 (1)): the root is level 1, and a `job_create` whose job would be the 17th level is refused
 /// ([`JobError::TooDeep`], NO_MEMORY). Every walk of a job's ancestors is bounded by it.
@@ -796,7 +797,7 @@ impl dyn JobsAt + '_ {
         let lay = Layout::new(slots);
         let made = Blocks::try_new(&lay, &mut || self.step_point());
         let made = match made {
-            Ok(b) => crate::fbox::FBox::try_new(b),
+            Ok(b) => crate::fbox::FBox::try_new_or_back(b),
             Err(b) => Err(b),
         };
         match made {
@@ -1559,7 +1560,7 @@ impl Jobs {
                 return Err(JobError::NoCommit);
             }
             hot.uses.store(1, Ordering::Release);
-            b.children.insert_reserved(id.0);
+            b.children.insert_reserved(id.0).reserved();
             hot.sched
                 .store(parent_hot.sched.load(Ordering::Acquire), Ordering::Release);
             parent_hot.uses.fetch_add(1, Ordering::AcqRel);
@@ -1795,7 +1796,7 @@ impl Jobs {
     /// Process `pid` is in the process table, charged to `job`: it is a member of `job` (`reserve_member` made the room, so this allocates nothing and
     /// cannot fail). The job's lock alone.
     pub fn add_member(&self, job: JobId, pid: u64) {
-        let _ = self.locked(job, |b| b.members.insert_reserved(pid));
+        let _ = self.locked(job, |b| b.members.insert_reserved(pid).reserved());
     }
 
     /// Process `pid` has left the process table: it is a member of `job` no longer. The process still holds its use of `job`. The job's lock alone.
@@ -1919,7 +1920,7 @@ impl Jobs {
     /// used by the next insert: a caller that may race another creation in the same job uses [`Jobs::pager_reserve_add`], OMM3.)
     pub fn pager_add(&self, job: JobId, obj: crate::object::ObjId) {
         let _ = self.locked(job, |b| {
-            b.pagers.insert_reserved(obj);
+            b.pagers.insert_reserved(obj).reserved();
             self.0
                 .heads
                 .note_listed(job, crate::jobhead::Listed::Pagers);
@@ -1932,7 +1933,7 @@ impl Jobs {
     pub fn pager_reserve_add(&self, job: JobId, obj: crate::object::ObjId) -> Result<(), JobError> {
         self.locked(job, |b| {
             b.pagers.reserve(1).map_err(|_| JobError::NoCommit)?;
-            let _ = b.pagers.insert_reserved(obj);
+            b.pagers.insert_reserved(obj).reserved();
             self.0
                 .heads
                 .note_listed(job, crate::jobhead::Listed::Pagers);

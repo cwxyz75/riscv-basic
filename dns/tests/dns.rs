@@ -258,19 +258,19 @@ fn a_truncated_answer_uses_a_record_it_already_holds_and_otherwise_says_so() {
 #[test]
 fn the_cache_expires_and_ignores_case() {
     let mut c = Cache::new();
-    c.put(b"Example.COM.", &[[1, 2, 3, 4]], 10, 0);
+    c.put(b"Example.COM.", &[[1, 2, 3, 4]], 10, 0).unwrap();
     assert_eq!(c.get(b"example.com", 9_999), Some(vec![[1, 2, 3, 4]]));
     assert_eq!(c.get(b"EXAMPLE.com.", 9_999), Some(vec![[1, 2, 3, 4]]));
     assert_eq!(c.get(b"example.com", 10_000), None, "expired after the TTL");
-    c.put(b"none.test", &[], 60, 0);
-    c.put(b"zero.test", &[[1, 1, 1, 1]], 0, 0);
+    c.put(b"none.test", &[], 60, 0).unwrap();
+    c.put(b"zero.test", &[[1, 1, 1, 1]], 0, 0).unwrap();
     assert!(
         c.get(b"none.test", 1).is_none() && c.get(b"zero.test", 1).is_none(),
         "nothing to cache"
     );
     // a second answer for a name replaces the first (and its place in the expiry order)
-    c.put(b"re.test", &[[1, 1, 1, 1]], 10, 0);
-    c.put(b"re.test", &[[2, 2, 2, 2]], 100, 0);
+    c.put(b"re.test", &[[1, 1, 1, 1]], 10, 0).unwrap();
+    c.put(b"re.test", &[[2, 2, 2, 2]], 100, 0).unwrap();
     assert_eq!(c.get(b"re.test", 50_000), Some(vec![[2, 2, 2, 2]]));
     assert_eq!(c.len(), 1);
 }
@@ -278,7 +278,7 @@ fn the_cache_expires_and_ignores_case() {
 #[test]
 fn ttl_is_capped_at_two_hours() {
     let mut c = Cache::new();
-    c.put(b"long.test", &[[9, 9, 9, 9]], 100_000, 0);
+    c.put(b"long.test", &[[9, 9, 9, 9]], 100_000, 0).unwrap();
     assert!(
         c.get(b"long.test", 7_199_999).is_some() && c.get(b"long.test", 7_200_000).is_none(),
         "TTL capped at 2 h (systemd-resolved's cache maximum)"
@@ -303,18 +303,19 @@ fn the_cache_holds_4096_and_evicts_the_soonest_to_expire() {
     assert_eq!(CACHE_ENTRIES, 4096);
     let mut c = Cache::new();
     // the first name has the longest life: the oldest is not what goes
-    c.put(b"first.test", &[[1, 0, 0, 0]], 7000, 0);
+    c.put(b"first.test", &[[1, 0, 0, 0]], 7000, 0).unwrap();
     for i in 0..CACHE_ENTRIES - 1 {
         c.put(
             format!("h{i}.test").as_bytes(),
             &[[2, 0, 0, 1]],
             100 + i as u32,
             1000,
-        );
+        )
+        .unwrap();
     }
     assert_eq!(c.len(), CACHE_ENTRIES, "all of them are held");
     assert!(c.get(b"h0.test", 2000).is_some() && c.get(b"first.test", 2000).is_some());
-    c.put(b"new.test", &[[3, 0, 0, 1]], 50, 3000);
+    c.put(b"new.test", &[[3, 0, 0, 1]], 50, 3000).unwrap();
     assert_eq!(c.len(), CACHE_ENTRIES, "never above the bound");
     assert!(
         c.get(b"h0.test", 4000).is_none(),
@@ -327,7 +328,7 @@ fn the_cache_holds_4096_and_evicts_the_soonest_to_expire() {
     );
     assert!(c.get(b"new.test", 4000).is_some());
     // a put with all entries expired takes the expired one's place
-    c.put(b"late.test", &[[4, 0, 0, 1]], 50, 400_000);
+    c.put(b"late.test", &[[4, 0, 0, 1]], 50, 400_000).unwrap();
     assert!(c.get(b"late.test", 400_001).is_some());
 }
 
@@ -335,7 +336,8 @@ fn the_cache_holds_4096_and_evicts_the_soonest_to_expire() {
 fn lookup_visits(size: usize) -> u64 {
     let mut c = Cache::new();
     for i in 0..size {
-        c.put(format!("n{i}.test").as_bytes(), &[[1, 0, 0, 1]], 3600, 0);
+        c.put(format!("n{i}.test").as_bytes(), &[[1, 0, 0, 1]], 3600, 0)
+            .unwrap();
     }
     let before = c.visits();
     for i in 0..1000 {

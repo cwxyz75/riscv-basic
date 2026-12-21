@@ -964,7 +964,7 @@ fn queueing_a_packet_settles_the_port_so_its_waiters_wake() {
     ipc::port_queue_in(&mut w.reg.cx(), &w.table, w.port, 1, [0; 32], &mut w.jobs).unwrap();
     let n = w.reg.cx().take_notify();
     assert_eq!(
-        n.threads.to_vec(),
+        n.threads.try_to_vec().unwrap(),
         vec![5],
         "the waiter of the port is woken"
     );

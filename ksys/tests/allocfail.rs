@@ -10,84 +10,15 @@
 //!
 //! `KALLOC_SCENARIO` limits the run to one scenario by name; `KALLOC_MAX` caps N (default 4000).
 use abi::syscall as nr;
+use failalloc::{arm, disarm, start};
 use kcore::hview::Lookup;
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
 mod common;
 use common::*;
 
-/// Counts the allocations made while armed and fails the one numbered `FAIL_AT`.
-struct Failing;
-static ARMED: AtomicUsize = AtomicUsize::new(0);
-static COUNT: AtomicUsize = AtomicUsize::new(0);
-static FAIL_AT: AtomicUsize = AtomicUsize::new(0);
-static PERSIST: AtomicUsize = AtomicUsize::new(0);
-
-fn should_fail() -> bool {
-    if ARMED.load(Ordering::Relaxed) == 0 || EXEMPT.load(Ordering::Relaxed) != 0 {
-        return false;
-    }
-    let c = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-    let at = FAIL_AT.load(Ordering::Relaxed);
-    // one failure (the N-th), or, in the persistent mode (real exhaustion does not recover), the N-th and every allocation after it
-    let fail = if PERSIST.load(Ordering::Relaxed) != 0 {
-        c >= at
-    } else {
-        c == at
-    };
-    if fail {
-        // (the backtrace allocates: stop failing while it is made) say where the failing allocation was, for the parent's report
-        let was = ARMED.swap(0, Ordering::Relaxed);
-        eprintln!("ALLOCSITE\n{}", std::backtrace::Backtrace::force_capture());
-        ARMED.store(was, Ordering::Relaxed);
-    }
-    fail
-}
-
-// SAFETY: every method forwards to the system allocator, or returns null (which the contract allows) for the one allocation chosen to fail.
-unsafe impl GlobalAlloc for Failing {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        if should_fail() {
-            return std::ptr::null_mut();
-        }
-        System.alloc(l)
-    }
-    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        if should_fail() {
-            return std::ptr::null_mut();
-        }
-        System.alloc_zeroed(l)
-    }
-    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        if should_fail() {
-            return std::ptr::null_mut();
-        }
-        System.realloc(p, l, n)
-    }
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        System.dealloc(p, l)
-    }
-}
-
 #[global_allocator]
-static A: Failing = Failing;
-
-/// Start a scenario's count: the `n`-th allocation made while armed, across all its armed calls, fails.
-fn start(n: usize) {
-    COUNT.store(0, Ordering::Relaxed);
-    FAIL_AT.store(n, Ordering::Relaxed);
-}
-
-fn arm() {
-    ARMED.store(1, Ordering::Relaxed);
-}
-
-/// Stop counting for now; the allocations made while armed so far.
-fn disarm() -> usize {
-    ARMED.store(0, Ordering::Relaxed);
-    COUNT.load(Ordering::Relaxed)
-}
+static A: failalloc::Failing = failalloc::Failing;
 
 type Reply = ksys::Reply;
 /// What a scenario calls to make an armed syscall.
@@ -380,10 +311,6 @@ fn armed_cleanup(w: &mut World) {
 
 /// The child: run one scenario with the `n`-th allocation failing (and, in the persistent mode, every one after it) and check what is left.
 /// Prints `ALLOCS=<made>` and exits 0 on success.
-struct Named {
-    name: &'static str,
-}
-
 fn all_names() -> Vec<&'static str> {
     let mut v: Vec<&'static str> = scenarios().iter().map(|s| s.name).collect();
     v.extend(pscenarios().iter().map(|s| s.name));
@@ -407,7 +334,7 @@ fn child(name: &str, n: usize, persist: bool) {
         .find(|s| s.name == name)
         .expect("scenario");
     let mut w = world();
-    PERSIST.store(usize::from(persist), Ordering::Relaxed);
+    failalloc::set_persist(persist);
     let mut made = 0;
     start(n);
     let mut go = |w: &mut World, nr: usize, a: [u64; 6]| -> Reply {
@@ -421,9 +348,9 @@ fn child(name: &str, n: usize, persist: bool) {
             if let Err((st, _, _)) = &r {
                 assert_eq!(*st, abi::status::Status::NoMemory, "scenario {name}, failing allocation {n}: the call returned {st:?}, not NO_MEMORY");
                 made += this;
-                let was = PERSIST.swap(0, Ordering::Relaxed);
+                let was = failalloc::set_persist(false);
                 let again = dispatch(w, nr, a);
-                PERSIST.store(was, Ordering::Relaxed);
+                failalloc::set_persist(was);
                 assert!(again.is_ok(), "scenario {name}, failing allocation {n}: after NO_MEMORY the same call, with memory, returned {again:?}: work was lost (call {nr} {a:?}, {} handles, room {})", w.handles.len(), w.handles.room());
                 return r;
             }
@@ -432,141 +359,35 @@ fn child(name: &str, n: usize, persist: bool) {
         r
     };
     let _ = (sc.run)(&mut w, &mut go);
-    PERSIST.store(0, Ordering::Relaxed);
+    failalloc::set_persist(false);
     cleanup(&mut w);
     audit(&mut w).unwrap_or_else(|e| panic!("scenario {name}, failing allocation {n}: {e}"));
     baseline(&mut w).unwrap_or_else(|e| panic!("scenario {name}, failing allocation {n}: {e}"));
-    println!("ALLOCS={}", COUNT.load(Ordering::Relaxed));
+    failalloc::report_count();
 }
 
 #[test]
 fn child_entry() {
     // (run by the parent below with KALLOC_CHILD=name:n; a plain `cargo test` skips it)
-    if let Ok(v) = std::env::var("KALLOC_CHILD") {
-        let mut parts = v.split(':');
-        let (name, n) = (parts.next().unwrap(), parts.next().unwrap());
-        child(name, n.parse().unwrap(), parts.next() == Some("persist"));
+    if let Some(c) = failalloc::child_spec() {
+        child(&c.name, c.n, c.persist);
     }
 }
 
 #[test]
 fn every_failing_allocation_is_reported_as_no_memory_and_leaves_the_state_clean() {
-    let only = std::env::var("KALLOC_SCENARIO").ok();
-    let max: usize = std::env::var("KALLOC_MAX")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(4000);
-    let exe = std::env::current_exe().unwrap();
-    let mut findings = Vec::new();
-    let mut summary = Vec::new();
     // (the persistent mode, where every allocation from the N-th on fails, doubles the run: it is the overnight target's, `KALLOC_PERSIST=1`)
-    let modes: &[&str] = if std::env::var("KALLOC_PERSIST").is_ok() {
-        &["", ":persist"]
-    } else {
-        &[""]
-    };
-    for (sc, mode) in modes
-        .iter()
-        .copied()
-        .flat_map(|m| all_names().into_iter().map(move |s| (Named { name: s }, m)))
-    {
-        if only.as_deref().is_some_and(|o| o != sc.name) {
-            continue;
-        }
-        let mut n = 1;
-        loop {
-            let out = std::process::Command::new(&exe)
-                .args(["child_entry", "--exact", "--nocapture", "--test-threads=1"])
-                .env("KALLOC_CHILD", format!("{}:{n}{mode}", sc.name))
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if !out.status.success() {
-                // the first frames in kcore or ksys of the failing allocation's backtrace name the site (the function, and the line when known)
-                let frames: Vec<&str> = stderr
-                    .lines()
-                    .skip_while(|l| !l.starts_with("ALLOCSITE"))
-                    .collect();
-                let mut site: Vec<String> = Vec::new();
-                for (k, l) in frames.iter().enumerate() {
-                    let name = l.trim().split_once(": ").map(|x| x.1).unwrap_or("");
-                    if (name.contains("kcore::") || name.contains("ksys::"))
-                        && !name.contains("allocfail")
-                        && !name.contains("alloc::")
-                        && site.len() < 2
-                    {
-                        let at = frames
-                            .get(k + 1)
-                            .map(|a| {
-                                a.trim()
-                                    .trim_start_matches("at ")
-                                    .rsplit("riscv-basic/")
-                                    .next()
-                                    .unwrap_or("")
-                            })
-                            .unwrap_or("");
-                        site.push(format!(
-                            "{} at {at}",
-                            name.split("::<").next().unwrap_or(name)
-                        ));
-                    }
-                }
-                let why = if out.status.code().is_none() {
-                    format!(
-                        "the process aborted: an allocation on this path cannot fail ({})",
-                        site.join(" <- ")
-                    )
-                } else {
-                    stderr
-                        .lines()
-                        .find(|l| l.starts_with("scenario "))
-                        .unwrap_or("the child failed")
-                        .to_string()
-                };
-                findings.push(format!(
-                    "scenario {}, failing allocation {n}: {why}",
-                    sc.name
-                ));
-                n += 1;
-                if n > max {
-                    break;
-                }
-                continue;
-            }
-            // (libtest prints "test child_entry ... " before what the test prints, on the same line)
-            let made: usize = stdout
-                .lines()
-                .find_map(|l| l.split_once("ALLOCS=").map(|(_, v)| v.trim().to_string()))
-                .and_then(|v| v.parse().ok())
-                .expect("the child reports how many allocations the scenario made");
-            if made < n {
-                // the scenario finished without reaching allocation n: every one of its allocations has been failed in turn
-                summary.push(format!(
-                    "{}: {made} allocations, each failed in turn",
-                    sc.name
-                ));
-                break;
-            }
-            n += 1;
-            if !mode.is_empty() && n > 14 {
-                summary.push(format!(
-                    "{}{mode}: the first 14 allocations, each failed from there on",
-                    sc.name
-                ));
-                break;
-            }
-            assert!(n <= max, "scenario {} still allocating at {max}", sc.name);
-        }
-    }
-    for s in &summary {
+    let report = failalloc::Runner::from_env("child_entry")
+        .site_crates(&["kcore::", "ksys::"])
+        .run(&all_names());
+    for s in &report.summary {
         eprintln!("{s}");
     }
     assert!(
-        findings.is_empty(),
+        report.findings.is_empty(),
         "{} failing allocations:\n{}",
-        findings.len(),
-        findings.join("\n")
+        report.findings.len(),
+        report.findings.join("\n")
     );
 }
 
@@ -614,7 +435,6 @@ fn pprocess(
         ksys::ProcParts {
             aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, space)),
             handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
-                .ok()
                 .expect("a handle table"),
             job: kcore::job::JobId::ROOT,
             obj: None,
@@ -817,7 +637,6 @@ fn pscenarios() -> Vec<PScenario> {
                     w.procs.get_mut(&pid).unwrap().handles = kcore::fbox::FBox::try_new(
                         klock::htcell::HtCell::standalone(0, kcore::handle::MAX_SLOTS),
                     )
-                    .ok()
                     .expect("a handle table");
                 }
                 let (ph, _v) = w.handles(2);
@@ -930,7 +749,7 @@ fn pchild(name: &str, n: usize, persist: bool) {
         .find(|s| s.name == name)
         .expect("scenario");
     let mut w = pworld();
-    PERSIST.store(usize::from(persist), Ordering::Relaxed);
+    failalloc::set_persist(persist);
     let mut made = 0;
     start(n);
     let mut go = |w: &mut PW, nr: usize, a: [u64; 6]| -> Reply {
@@ -949,10 +768,10 @@ fn pchild(name: &str, n: usize, persist: bool) {
                     "scenario {name}, failing allocation {n}: the call returned {st:?}, not NO_MEMORY"
                 );
                 made += this;
-                let was = PERSIST.swap(0, Ordering::Relaxed);
+                let was = failalloc::set_persist(false);
                 let again = w.call(nr, a);
                 w.cleanup();
-                PERSIST.store(was, Ordering::Relaxed);
+                failalloc::set_persist(was);
                 assert!(
                     again.is_ok(),
                     "scenario {name}, failing allocation {n}: after NO_MEMORY the same call, with memory, returned {again:?}: work was lost (call {nr} {a:?})"
@@ -964,7 +783,7 @@ fn pchild(name: &str, n: usize, persist: bool) {
         r
     };
     (sc.run)(&mut w, &mut go);
-    PERSIST.store(0, Ordering::Relaxed);
+    failalloc::set_persist(false);
     // everything closed: nothing alive, nothing charged
     for p in w.procs.values() {
         p.handles.held_mut().drain(&mut w.objs.cx());
@@ -990,7 +809,7 @@ fn pchild(name: &str, n: usize, persist: bool) {
             "scenario {name}, failing allocation {n}: the root job still holds {used} of {r:?}"
         );
     }
-    println!("ALLOCS={}", COUNT.load(Ordering::Relaxed));
+    failalloc::report_count();
 }
 
 // ---- process_start and thread_spawn (T177): the calls that take a `UserState` ----
@@ -2164,7 +1983,7 @@ fn uchild(name: &str, n: usize, persist: bool) {
         .expect("scenario");
     let mut w = uworld(sc.created);
     let (call, aux) = (sc.setup)(&mut w);
-    PERSIST.store(usize::from(persist), Ordering::Relaxed);
+    failalloc::set_persist(persist);
     start(n);
     arm();
     let r = call(&mut w, aux);
@@ -2188,7 +2007,7 @@ fn uchild(name: &str, n: usize, persist: bool) {
             Err(abi::status::Status::NoMemory),
             "scenario {name}, failing allocation {n}: the call returned {r:?}, not NO_MEMORY"
         );
-        PERSIST.store(0, Ordering::Relaxed);
+        failalloc::set_persist(false);
         let again = call(&mut w, aux);
         w.cleanup();
         assert!(
@@ -2198,7 +2017,7 @@ fn uchild(name: &str, n: usize, persist: bool) {
     } else {
         assert!(r.is_ok(), "scenario {name}: the call failed with {r:?}");
     }
-    PERSIST.store(0, Ordering::Relaxed);
+    failalloc::set_persist(false);
     (sc.teardown)(&mut w);
     for p in w.us.shared.procs.values() {
         p.handles
@@ -2382,7 +2201,7 @@ fn ichild(name: &str, n: usize, persist: bool) {
     let free = h.w.mm.db.free_count();
     let free_ids = h.ids.free_total();
     let kernel_bytes = h.kernel_bytes(kcore::job::JobId::ROOT);
-    PERSIST.store(usize::from(persist), Ordering::Relaxed);
+    failalloc::set_persist(persist);
     let mut made = 0;
     start(n);
     let mut go = |h: &mut Host, nr: usize, a: [u64; 6]| -> Reply {
@@ -2399,9 +2218,9 @@ fn ichild(name: &str, n: usize, persist: bool) {
                     "scenario {name}, failing allocation {n}: the call returned {st:?}, not NO_MEMORY"
                 );
                 made += this;
-                let was = PERSIST.swap(0, Ordering::Relaxed);
+                let was = failalloc::set_persist(false);
                 let again = h.call(nr, a);
-                PERSIST.store(was, Ordering::Relaxed);
+                failalloc::set_persist(was);
                 assert!(
                     again.is_ok(),
                     "scenario {name}, failing allocation {n}: after NO_MEMORY the same call, with memory, returned {again:?}: work was lost (call {nr} {a:?})"
@@ -2413,7 +2232,7 @@ fn ichild(name: &str, n: usize, persist: bool) {
         r
     };
     (sc.run)(&mut h, &mut go);
-    PERSIST.store(0, Ordering::Relaxed);
+    failalloc::set_persist(false);
     // everything closed: no domain, no mapping, no hold, nothing charged, every frame back
     h.w.handles.drain(&mut h.w.objs.cx());
     h.settle();
@@ -2482,5 +2301,5 @@ fn ichild(name: &str, n: usize, persist: bool) {
         "scenario {name}, failing allocation {n}: frames not given back"
     );
     audit(&mut h.w).unwrap_or_else(|e| panic!("scenario {name}, failing allocation {n}: {e}"));
-    println!("ALLOCS={}", COUNT.load(Ordering::Relaxed));
+    failalloc::report_count();
 }

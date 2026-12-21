@@ -7,5 +7,9 @@ description = "OS track: the pure core of the service runtime (slice R): account
 [dependencies]
 names = { path = "../names" }
 abi = { path = "../abi" }
-# AVR3: the resumable ELF load (`svc::aload`) reads and checks an image with `kcore::elf`.
-kcore = { path = "../kcore" }
+falloc = { path = "../falloc" }
+# AVR3: the resumable ELF load (`svc::aload`) reads and checks an image with `kshared::elf`.
+kshared = { path = "../kshared" }
+
+[dev-dependencies]
+failalloc = { path = "../failalloc" }

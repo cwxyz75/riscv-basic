@@ -5,6 +5,7 @@
 
 use crate::fmap::FMap;
 use crate::frame::Pfn;
+use falloc::Reserved;
 
 /// Pages in one leaf.
 pub const CHUNK: u64 = 64;
@@ -505,16 +506,18 @@ impl PageMap {
                 .reserve(1)
                 .map_err(|_| abi::status::Status::NoMemory)?;
             let slots = new_slots().ok_or(abi::status::Status::NoMemory)?;
-            self.leaves.insert_reserved(
-                key,
-                Leaf {
-                    slots,
-                    used: 0,
-                    dirty: 0,
-                    transit: 0,
-                    recent: 0,
-                },
-            );
+            self.leaves
+                .insert_reserved(
+                    key,
+                    Leaf {
+                        slots,
+                        used: 0,
+                        dirty: 0,
+                        transit: 0,
+                        recent: 0,
+                    },
+                )
+                .reserved();
         }
         self.len |= CHANGED;
         if let Some(leaf) = self.leaves.get_mut(&key) {

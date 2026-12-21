@@ -2,10 +2,10 @@
 //! accepts have no count of their own), and a new cookie is never one of a live accept's, however far the counter has gone (it wraps
 //! past 2^32). Pure: the handles it holds are the caller's `T`.
 
-use alloc::collections::BTreeMap;
+use falloc::{FMap, NoMemory};
 
 pub struct PostedSet<T> {
-    by_cookie: BTreeMap<u32, T>,
+    by_cookie: FMap<u32, T>,
     next: u32,
     ops: u64,
 }
@@ -19,7 +19,7 @@ impl<T> Default for PostedSet<T> {
 impl<T> PostedSet<T> {
     pub const fn new() -> PostedSet<T> {
         PostedSet {
-            by_cookie: BTreeMap::new(),
+            by_cookie: FMap::new(),
             next: 1,
             ops: 0,
         }
@@ -39,9 +39,17 @@ impl<T> PostedSet<T> {
         c
     }
 
-    pub fn insert(&mut self, cookie: u32, v: T) {
+    /// Make the room for one more accept, or `NoMemory` (nothing changes): a caller that must not fail after it has acted (an accept already written to
+    /// the stack) makes the room first, and its `insert` then finds it.
+    pub fn reserve(&mut self) -> Result<(), NoMemory> {
+        self.by_cookie.reserve(1)
+    }
+
+    /// Post an accept under `cookie`, or `NoMemory` (nothing is kept; the value is dropped).
+    pub fn insert(&mut self, cookie: u32, v: T) -> Result<(), NoMemory> {
         self.ops += 1;
-        self.by_cookie.insert(cookie, v);
+        self.by_cookie.try_insert(cookie, v)?;
+        Ok(())
     }
 
     pub fn take(&mut self, cookie: u32) -> Option<T> {
@@ -57,9 +65,11 @@ impl<T> PostedSet<T> {
         self.by_cookie.len()
     }
 
-    /// Every accept, in cookie order, given up (the listener closes).
-    pub fn drain(&mut self) -> alloc::collections::btree_map::IntoValues<u32, T> {
-        core::mem::take(&mut self.by_cookie).into_values()
+    /// The accept with the least cookie, taken out, if there is one: a listener that closes gives them up one by one, in cookie order, and allocates
+    /// nothing.
+    pub fn pop_first(&mut self) -> Option<T> {
+        let first = self.by_cookie.first_key_value().map(|(k, _)| *k)?;
+        self.by_cookie.remove(&first)
     }
 
     /// Map operations made so far (a test's step count).

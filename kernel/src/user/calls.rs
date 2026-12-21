@@ -1,6 +1,7 @@
 //! The process, thread and job syscalls that need the scheduler (what the pure half in `ksys` decides, the kernel carries out).
 
 use super::*;
+use falloc::Reserved;
 use kcore::mapwalk::WalkStep;
 use kcore::vmofam::MemAccess;
 
@@ -210,7 +211,7 @@ impl KernelMachine {
             if !self.room(1) {
                 return;
             }
-            self.cpu.push((t, thread::cpu_ns(t)));
+            self.cpu.try_push((t, thread::cpu_ns(t))).reserved();
             (self.sched, self.sched_live) =
                 sched_of(s, t).map_or_else(Default::default, |r| ((t, r), true));
         }
@@ -255,7 +256,7 @@ impl KernelMachine {
                 if !self.room(1) {
                     return;
                 }
-                self.cpu.push((t, thread::cpu_ns(t)));
+                self.cpu.try_push((t, thread::cpu_ns(t))).reserved();
             }
         }
     }

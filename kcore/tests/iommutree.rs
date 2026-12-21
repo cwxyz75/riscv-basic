@@ -40,7 +40,7 @@ fn the_real_tree_gives_the_registers_the_sources_and_the_map() {
     let i = discover(&nodes()).unwrap();
     assert_eq!((i.base, i.size), (0x301_0000, 0x1000));
     assert_eq!(
-        i.sources,
+        i.sources[..],
         [0x24, 0x25, 0x26, 0x27].map(|number| Source { number, trigger: 1 })
     );
     assert_eq!(i.source(Cause::CommandQueue).unwrap().number, 36);
@@ -48,13 +48,13 @@ fn the_real_tree_gives_the_registers_the_sources_and_the_map() {
     assert_eq!(i.pci.len(), 1);
     assert_eq!(i.pci[0].ecam, (0x3000_0000, 0x1000_0000));
     assert_eq!(
-        i.pci[0].memory,
-        vec![(0x4000_0000, 0x4000_0000), (0x4_0000_0000, 0x4_0000_0000)],
+        i.pci[0].memory[..],
+        [(0x4000_0000, 0x4000_0000), (0x4_0000_0000, 0x4_0000_0000)],
         "the two memory windows of ranges; not the I/O window at 0x3000000"
     );
     assert_eq!(
-        i.pci[0].map,
-        vec![MapEntry {
+        i.pci[0].map[..],
+        [MapEntry {
             rid_base: 0,
             did_base: 0,
             len: 0x10000
@@ -233,8 +233,8 @@ fn qemu_10_2s_map_is_an_iommu_whose_pci_host_misses_one_requester_id() {
     );
     let i = discover(&n).expect("an empty entry is no refusal");
     assert_eq!(
-        i.pci[0].map,
-        vec![MapEntry {
+        i.pci[0].map[..],
+        [MapEntry {
             rid_base: 0,
             did_base: 0,
             len: 0xffff
@@ -293,8 +293,8 @@ fn a_map_naming_another_iommu_too_keeps_this_one_but_opens_no_window() {
     );
     let i = discover(&n).unwrap();
     assert_eq!(
-        i.pci[0].map,
-        vec![MapEntry {
+        i.pci[0].map[..],
+        [MapEntry {
             rid_base: 0,
             did_base: 0,
             len: 0x8000
@@ -397,4 +397,46 @@ fn the_highest_address_is_the_top_of_the_64_bit_window() {
 fn the_pci_hosts_intx_and_the_iommus_sources_are_never_a_processs() {
     let a = kcore::aiatree::discover(&nodes()).unwrap();
     assert_eq!(a.sources, vec![11], "the RTC only (IOMMU12)");
+}
+
+// ---- FA3: the discovery that the device manager runs over `kshared`'s cursor, and its allocations ----
+
+#[global_allocator]
+static ALLOC: failalloc::Failing = failalloc::Failing;
+
+/// The device manager's path (the tree read in place, no `Vec<Node>`) gives what the kernel's does, on the real tree.
+#[test]
+fn the_cursor_and_the_parsed_nodes_discover_the_same_iommu() {
+    let tree = kcore::fdt::Fdt::new(IOMMU_TREE).unwrap();
+    assert_eq!(kshared::iommutree::discover(&tree), discover(&nodes()));
+    let none = kcore::fdt::Fdt::new(NO_IOMMU_TREE).unwrap();
+    assert_eq!(kshared::iommutree::discover(&none), Err(Absent::None));
+}
+
+/// Refuse each allocation of the discovery in turn: it answers `Absent::NoMemory` (never another refusal, never a partial answer) and, when it gets
+/// through, gives the baseline.
+#[test]
+fn a_refused_allocation_is_no_memory() {
+    let tree = kcore::fdt::Fdt::new(IOMMU_TREE).unwrap();
+    let baseline = discover(&nodes()).unwrap();
+    let s = failalloc::sweep(
+        || (),
+        |_| {
+            let i = kshared::iommutree::discover(&tree)?;
+            assert_eq!(i, baseline);
+            Ok::<(), Absent>(())
+        },
+        |_| (),
+        |n, _, _, e| {
+            assert_eq!(
+                *e,
+                Absent::NoMemory,
+                "allocation {n}: a refusal is NoMemory"
+            )
+        },
+    );
+    assert!(
+        s.points >= 4 && s.refusals > 0,
+        "{s:?}: sources, entries, the host's windows and its map, the host list"
+    );
 }

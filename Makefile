@@ -15,7 +15,7 @@ DISK_FLAGS    := -global virtio-mmio.force-legacy=false -drive file=$(DISK),if=n
 
 
 .PHONY: os-boot-test-sbi-console os-boot-test-entropy os-boot-test-loadaddr os-latency os-bench os-boot-test-overflow fetch-third-party libc-gap
-.PHONY: os-models-fence-hview os-models-loom-core os-models-loom-waits os-models-loom-observers os-count-neg os-models-ledger os-models-machine os-models-jobs-swap os-models-objects os-models-objects-slots os-models-objects-ptab os-models-objects-inflight os-models-objects-sweep os-ktest-window-neg os-boot-neg-avr6 os-boot-avr2 os-boot-avr3 os-boot-avr45 os-ktest-loader-neg os-ktest-big-threads soak-piece overnight-piece lint-host os-aarch64-check os-models os-models-loom os-models-shuttle os-models-shuttle-controls os-models-host-controls os-models-host-controls-rest os-models-shuttle-runs os-models-shuttle-runs-hot os-models-futex os-models-futex-model os-models-futex-requeue os-models-aread os-models-pager-swap os-models-port-waits os-models-shuttle-controls-2 os-models-host-controls-2 os-models-futex-requeue-2 os-models-aread-host os-models-loom-observers-controls os-models-objects-ttab feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main kernel-fail lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-2 os-ktest-4 os-ktest-4-swap os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg os-ktest-exhaust os-ktest-exhaust-neg os-ktest-counters-end kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b os-boot-test-smoke-c docs-check os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check os-boot-test-smoke-d os-ktest-4-2 os-ktest-4-swap-2 os-ktest-release-2 os-ktest-release-content-2 os-ktest-shuffle-2 os-ktest-small-2
+.PHONY: os-models-fence-hview os-models-loom-core os-models-loom-waits os-models-loom-observers os-count-neg os-models-ledger os-models-machine os-models-jobs-swap os-models-objects os-models-objects-slots os-models-objects-ptab os-models-objects-inflight os-models-objects-sweep os-ktest-window-neg os-boot-neg-avr6 os-boot-avr2 os-boot-avr3 os-boot-avr45 os-ktest-loader-neg os-ktest-big-threads soak-piece overnight-piece lint-host os-aarch64-check os-models os-models-loom os-models-shuttle os-models-shuttle-controls os-models-host-controls os-models-host-controls-rest os-models-shuttle-runs os-models-shuttle-runs-hot os-models-futex os-models-futex-model os-models-futex-requeue os-models-aread os-models-pager-swap os-models-port-waits os-models-shuttle-controls-2 os-models-host-controls-2 os-models-futex-requeue-2 os-models-aread-host os-models-loom-observers-controls os-models-objects-ttab feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main kernel-fail lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-2 os-ktest-4 os-ktest-4-swap os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg os-ktest-exhaust os-ktest-exhaust-neg os-ktest-counters-end kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b os-boot-test-smoke-c docs-check alloc-check os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check os-boot-test-smoke-d os-ktest-4-2 os-ktest-4-swap-2 os-ktest-release-2 os-ktest-release-content-2 os-ktest-shuffle-2 os-ktest-small-2
 
 help:
 	@echo "make test       host tests for the home-computer crates (no QEMU needed)"
@@ -28,16 +28,19 @@ help:
 	@echo "make os-test     OS track: host tests, plus loom and shuttle (os-miri adds Miri)"
 	@echo "make kernel      OS track: build the kernel (with the user programs)"
 	@echo "make os-boot-test OS track: boot the kernel headlessly, check its structured output"
-	@echo "make hooks      install the commit hook (format, docs check, clippy); once per clone"
+	@echo "make hooks      install the commit hook (format, docs check, alloc check, clippy); once per clone"
+	@echo "make alloc-check the daemons' dependency closure links no alloc beyond docs/reference/ALLOC-ALLOW.md (FA2)"
 	@echo "make feature    the feature gate: what CI runs on a pull request into an epic branch (builds only: no tests, no QEMU)"
 	@echo "make check      the epic gate (smoke): what CI runs on a pull request into main"
 
 # The host tests' binaries, built and not run: the feature gate compiles only (OD405); `test` runs them in the epic gate.
 compile-tests:
-	cargo test --no-run -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p waitcore -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 -p libsys
+	cargo test --no-run -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p kshared -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p waitcore -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 -p libsys
 
 test:
-	cargo test -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p waitcore -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 -p libsys
+	cargo test -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p kshared -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p waitcore -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 -p libsys
+	# (the release half of falloc's `insert_reserved` contract: with no debug assertions a missed reserve is `Err(NoMemory)`, which the debug build panics on)
+	cargo test -p falloc --release --test insert_reserved
 	python3 home/scripts/verify_demo_images.py
 
 fmt:
@@ -51,13 +54,15 @@ fmt-check:
 lint: lint-host lint-target
 
 lint-host:
-	cargo clippy -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p waitcore -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 --all-targets -- -D warnings
+	cargo clippy -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p kshared -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p waitcore -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 --all-targets -- -D warnings
 
 lint-target:
 	cd home/kernel && cargo clippy -- -D warnings
 	# (user space's clippy is the pinned nightly's: `--no-deps`, so that the crates every build shares are linted once, by the host lint's stable clippy, and a newer nightly's new lints do not
 	# fail them here; rt, oslibc and init, which only user space builds, are linted by the nightly's clippy)
-	scripts/user_cargo.sh clippy --no-deps -p rt -p oslibc -p init -- -D warnings
+	scripts/user_cargo.sh clippy --no-deps -p rt -p resolve -p oslibc -p init -- -D warnings
+	# (FA2: the daemons are a package of their own; the same clippy, from inside `daemons/`)
+	scripts/user_cargo.sh -C daemons clippy --no-deps -p daemons -- -D warnings
 	cd kernel && cargo clippy -- -D warnings
 	# SFU2: the latency trace's code is linted on every pull request too (a stack-frame lint in `latency::report` was found only by hand, KSC1)
 	cd kernel && cargo clippy --features latency-trace --target-dir ../target/clippy-latency -- -D warnings
@@ -341,9 +346,9 @@ os-models-loom-core:
 	RUSTFLAGS="--cfg loom" cargo test -p netring --release --test doorbell_concurrency --target-dir target/loom
 	# SIO1: `rt::ring`'s doorbells under loom (no lost doorbell, no record lost or doubled, backpressure), and its two negative controls (the flag read before
 	# the publish; a sleeper that does not look again)
-	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test ring_concurrency --target-dir target/loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ring-flag-early was not caught by ring_concurrency (loom)' cargo test -p kcore --release --features fault-ring-flag-early --test ring_concurrency --target-dir target/neg-loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ring-no-recheck was not caught by ring_concurrency (loom)' cargo test -p kcore --release --features fault-ring-no-recheck --test ring_concurrency --target-dir target/neg-loom
+	RUSTFLAGS="--cfg loom" cargo test -p kshared --release --test ring_concurrency --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ring-flag-early was not caught by ring_concurrency (loom)' cargo test -p kshared --release --features fault-ring-flag-early --test ring_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ring-no-recheck was not caught by ring_concurrency (loom)' cargo test -p kshared --release --features fault-ring-no-recheck --test ring_concurrency --target-dir target/neg-loom
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test latch_concurrency --target-dir target/loom
 	# JBO1: a job's direct count and its object's structure reference (creations racing ends and the last closes), and its negative control (the 0 -> 1 step that looks, adds, and retains after)
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test job_head_concurrency --target-dir target/loom
@@ -548,7 +553,8 @@ os-models-machine:
 # `rt::ring` with its two controls. The union of the three targets is what the two jobs ran.
 os-models-jobs-swap:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test job_closed_stack --test job_listed_index --test swapmap_loom --target-dir target/loom
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test swapmap_concurrency --test job_unlink_consumers --test ring_concurrency --target-dir target/shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test swapmap_concurrency --test job_unlink_consumers --target-dir target/shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kshared --release --test ring_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-closed-relaxed was not caught by job_closed_stack (loom)' cargo test -p kcore --release --features fault-closed-relaxed --test job_closed_stack --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-closed-clear-late was not caught by job_closed_stack (loom)' cargo test -p kcore --release --features fault-closed-clear-late --test job_closed_stack --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-listed-stays was not caught by job_listed_index (loom)' cargo test -p kcore --release --features fault-listed-stays --test job_listed_index --target-dir target/neg-loom
@@ -556,8 +562,8 @@ os-models-jobs-swap:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-swapmap-sub-then-empty was not caught by swapmap_concurrency (shuttle)' cargo test -p kcore --release --features fault-swapmap-sub-then-empty --test swapmap_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-swap-summary-before-leaf was not caught by swapmap_concurrency (shuttle)' cargo test -p kcore --release --features fault-swap-summary-before-leaf --test swapmap_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-unlink-shared-consume was not caught by job_unlink_consumers (shuttle)' cargo test -p kcore --release --features fault-unlink-shared-consume --test job_unlink_consumers --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ring-flag-early was not caught by ring_concurrency (shuttle)' cargo test -p kcore --release --features fault-ring-flag-early --test ring_concurrency --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ring-no-recheck was not caught by ring_concurrency (shuttle)' cargo test -p kcore --release --features fault-ring-no-recheck --test ring_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ring-flag-early was not caught by ring_concurrency (shuttle)' cargo test -p kshared --release --features fault-ring-flag-early --test ring_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ring-no-recheck was not caught by ring_concurrency (shuttle)' cargo test -p kshared --release --features fault-ring-no-recheck --test ring_concurrency --target-dir target/neg-shuttle
 
 # Host negative controls that the `host (controls)` job runs (no model checker, so no job of the models is needed; a job of their own since 2026-12-19: as a step of `host (rest)` they met its 10 minutes, run 50483247698): the ones `os-models-objects-slots` and
 # `os-models-loom-observers` gave up at their 10 minutes (2026-12-13; TESTING.md, Budgets).
@@ -757,7 +763,7 @@ os-miri-2:
 	# (the allocation-failure sweep starts child processes of itself, which Miri cannot do; the host run and `os-allocfail` cover it)
 	cargo +$(MIRI_TOOLCHAIN) miri test -p ksys $(addprefix --test ,$(MIRI_KSYS_2)) --target-dir target/miri -- --skip every_failing_allocation_is_reported_as_no_memory_and_leaves_the_state_clean
 os-miri-3:
-	cargo +$(MIRI_TOOLCHAIN) miri test -p abi -p kcore --lib --test frame_model --target-dir target/miri
+	cargo +$(MIRI_TOOLCHAIN) miri test -p abi -p kcore -p kshared --lib --test frame_model --target-dir target/miri
 	cargo +$(MIRI_TOOLCHAIN) miri test -p ksys --lib $(addprefix --test ,$(MIRI_KSYS_3)) --target-dir target/miri
 	cargo +$(MIRI_TOOLCHAIN) miri test -p ksys --doc --target-dir target/miri
 	cargo +$(MIRI_TOOLCHAIN) miri test -p klock --target-dir target/miri
@@ -1292,6 +1298,8 @@ libc-gap: fetch-third-party
 # Contract-document checks (work item T55): known-stale statements and the decision log's bookkeeping.
 docs-check:
 	python3 scripts/check_docs.py
+	# FA2 (OD422): the check's own self-test (the check itself is the `alloc-check` target: the hook and the feature gate run it)
+	python3 -I scripts/alloc_check.py --self-test
 	# LA2 (OD326 (3)): the take sites of the covered lock classes may not grow (docs/reference/LOCK-ALLOW.md), and the checker's own tests
 	python3 -I scripts/lock_census.py sites
 	python3 -I scripts/lock_census.py --self-test
@@ -1316,7 +1324,7 @@ docs-check:
 build: kernel-main home-kernel
 	python3 scripts/check_vector_codegen.py
 
-# The commit hook (scripts/hooks/pre-commit): format, the docs check and clippy, on every commit; no tests. Once per clone
+# The commit hook (scripts/hooks/pre-commit): format, the docs check, the alloc check and clippy, on every commit; no tests. Once per clone
 # (worktrees share the setting).
 hooks:
 	git config core.hooksPath scripts/hooks
@@ -1327,11 +1335,16 @@ hooks:
 epic-bisect:
 	sh scripts/epic_bisect.sh $(or $(TARGET),os-ktest-4)
 
+# FA2 (OD422, docs/reference/ALLOC-ALLOW.md): the daemons' dependency closure links no alloc, apart from the not-yet list; no third-party crate that
+# the whitelist does not name. Manifests and Cargo.lock only: no build, no network, well under a second. The commit hook, the feature gate and CI's `alloc check` run it.
+alloc-check:
+	python3 -I scripts/alloc_check.py
+
 # Tier 0, the feature gate (OD144, OD405, TESTING.md): what a pull request into an epic branch must pass. Format, the docs check, clippy,
 # and a build of everything with warnings as errors in CI: the host crates' tests (built, not run), the OS kernel with its user programs, the
 # home kernel, the optimised system image, the kernel against the AArch64 stub. No test runs and nothing starts QEMU (the docs check refuses both).
 # CI runs it (the `host` and `build` jobs); it is not a local routine.
-FEATURE_TARGETS := fmt-check docs-check lint compile-tests os-aarch64-check build os-release
+FEATURE_TARGETS := fmt-check docs-check alloc-check lint compile-tests os-aarch64-check build os-release
 feature: $(FEATURE_TARGETS)
 
 # Tier 1, the epic gate (OD144, OD405, TESTING.md): what an epic branch must pass before it merges into main. The feature gate, the host tests and
@@ -1410,6 +1423,7 @@ ifeq ($(PKG),)
 	python3 scripts/mutants.py pcicore
 	python3 scripts/mutants.py virtio
 	python3 scripts/mutants.py kcore
+	python3 scripts/mutants.py kshared
 else
 	python3 scripts/mutants.py $(PKG) $(if $(SHARD),--shard $(SHARD),)
 endif
@@ -1419,7 +1433,7 @@ endif
 # artifact in CI). Not a gate. (0.6.16 cannot read the coverage data of rustc 1.100 and reports 0 percent everywhere: found by the first overnight
 # run, 2026-11-21; with 0.9.2 the host tests of the four crates cover 90.4 percent of regions and 91.3 percent of lines.)
 os-coverage:
-	cargo llvm-cov -p kcore -p klock -p abi -p ksys -p iommucore --summary-only
+	cargo llvm-cov -p kcore -p kshared -p klock -p abi -p ksys -p iommucore --summary-only
 	cargo llvm-cov report --html --output-dir target/cov
 
 # KT8: the host fuzzer of the syscall layer (`ksys/tests/fuzz.rs`, sequences from `kfuzz-gen`, audits after every call) over many seeds. A failing

@@ -42,6 +42,7 @@ use crate::object::{ObjId, Object, Registry, Shared, Slot, SlotCells};
 use crate::obsrec::{ObsList, On, Rec, RecArena};
 use abi::limits::MAX_MSG_HANDLES;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
+use falloc::Reserved;
 
 /// A thread id as the kernel names it.
 pub type Tid = u64;
@@ -539,7 +540,11 @@ impl CallMap {
     }
 
     /// The record for a call, made in a room that was reserved.
-    pub fn insert_reserved(&mut self, id: u64, rec: CallRec) -> Option<CallRec> {
+    pub fn insert_reserved(
+        &mut self,
+        id: u64,
+        rec: CallRec,
+    ) -> Result<Option<CallRec>, crate::fmap::NoMem> {
         self.map.insert_reserved(id, rec)
     }
 
@@ -828,7 +833,7 @@ impl Answer {
         if self.release.len() < self.release.capacity()
             || (self.own && self.release.try_reserve(1).is_ok())
         {
-            self.release.push(obj);
+            self.release.try_push(obj).reserved();
         } else {
             debug_assert!(false, "a reference to release found no room");
             self.gone_short = self.gone_short.saturating_add(1);
@@ -962,7 +967,7 @@ impl Section {
         while self.spares.len() < want {
             let mut n = Notify::default();
             fit(&mut n, t, p)?;
-            self.spares.push(n);
+            self.spares.try_push(n).reserved();
         }
         Ok(())
     }
@@ -1790,17 +1795,18 @@ impl<'a, T: Object> View<'a, T> {
             });
             if join && live && told.ran {
                 if let Some(a) = a {
-                    a.watchers = a.watchers.saturating_add(1);
-                    // (the binder's reserved unit is used by this insert: P2b)
+                    // (the binder's reserved unit is used by this insert: P2b. It is inside that reserve: `bound_reserve` made `bind_reserved` units of room in
+                    // the list under this same object's lock, one for each binder that has not joined yet, and only a join (this) or `bound_unreserve` spends
+                    // one, each after the binder's own reserve; no other insert into `binds` takes room without one. A binder that skipped its reserve is the
+                    // bug `told.short` reports, and then the binding is **not** counted: `watchers` rises only with the entry, so the two agree)
                     a.bind_reserved = a.bind_reserved.saturating_sub(1);
                     told.short = match a.binds.as_mut() {
-                        Some(m) => {
-                            let before = m.short_inserts();
-                            m.insert_reserved((port, slot), ());
-                            m.short_inserts() != before
-                        }
+                        Some(m) => m.insert_reserved((port, slot), ()).is_err(),
                         None => true,
                     };
+                    if !told.short {
+                        a.watchers = a.watchers.saturating_add(1);
+                    }
                 }
             }
         });
@@ -2045,7 +2051,7 @@ impl<'a, T: Object> View<'a, T> {
         }
         let g = &mut self.ans.gone;
         if g.len() < g.capacity() || (self.ans.own && g.try_reserve(1).is_ok()) {
-            g.push((obj, table, handle));
+            g.try_push((obj, table, handle)).reserved();
         } else {
             debug_assert!(false, "a removed handle's note found no room");
             self.ans.gone_short = self.ans.gone_short.saturating_add(1);
@@ -2966,10 +2972,10 @@ impl Obs<'_> {
     fn collect(&mut self, rec: u32, thread: Tid) {
         let t = &mut self.ans.notify.threads;
         if t.len() < t.capacity() {
-            t.push(thread);
+            t.try_push(thread).reserved();
         } else if self.ans.own && t.try_reserve(1).is_ok() {
             // (ORG4: an admission made in a call's own section made its room there, not here: the registry's own answer grows by one)
-            t.push(thread);
+            t.try_push(thread).reserved();
         } else {
             // (no room, and none to be had: the record is flagged owed and the caller takes it after its locks, `Shared::take_owed`; the record is off its list, so
             // the wake must not be dropped: a call's section is fitted at its start and a thread admitted after it has no room there)
@@ -2988,10 +2994,10 @@ impl Obs<'_> {
             return;
         }
         if p.len() < p.capacity() {
-            p.push(port);
+            p.try_push(port).reserved();
         } else if self.ans.own {
             if p.try_reserve(1).is_ok() {
-                p.push(port);
+                p.try_push(port).reserved();
             } else {
                 self.oc.lost.fetch_add(1, Relaxed);
             }
@@ -3229,7 +3235,7 @@ impl<'a, T: Object> crate::object::ObjsCx<'a, T> {
         // section's)
         let _ = fit(&mut n, t, p);
         let short = n.ports.capacity() < oc.port_room.load(Relaxed);
-        self.sec.spares.push(n);
+        self.sec.spares.try_push(n).reserved();
         if short {
             self.note_port_room();
         }

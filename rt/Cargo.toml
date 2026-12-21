@@ -9,13 +9,13 @@ abi = { path = "../abi" }
 libsys = { path = "../libsys", default-features = false }
 proto = { path = "../proto", optional = true }
 svc = { path = "../svc", optional = true }
-dns = { path = "../dns", optional = true }
+falloc = { path = "../falloc" }
 fsfmt = { path = "../fsfmt", optional = true }
-# (T287: `sync::Semaphore` is `kcore::usync`, the protocol the host model checks, so every program has it)
-kcore = { path = "../kcore" }
+# (T287: `sync::Semaphore` is `kshared::usync`, the protocol the host model checks, so every program has it)
+kshared = { path = "../kshared" }
 heapcore = { path = "../heapcore", optional = true }
 
 [features]
 # A global allocator that grows by mapping VMOs into a reserved virtual range, the
 # startup-message reader and blocking socket helpers. Programs that use it get `alloc`.
-heap = ["dep:fsfmt", "dep:proto", "dep:heapcore", "dep:svc", "dep:dns"]
+heap = ["dep:fsfmt", "dep:proto", "dep:heapcore", "dep:svc"]

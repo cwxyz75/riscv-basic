@@ -1,13 +1,15 @@
 [workspace]
 resolver = "2"
 members = [
-    "abi", "ksys", "kfuzz-gen", "auth", "cfmt", "clockmodel", "data", "dhcp", "doofs", "doofs-tools", "fdtable", "fsfmt", "heapcore", "init", "ish", "iommucore", "kcore", "klock", "libc", "mapcore", "pcicore", "virtio", "libsys", "kernel", "memfs", "mounts", "names", "netcore", "pathres", "pregex", "profile", "netring", "netsim", "nettcp", "netwire", "dns", "http1", "rngcore", "sockshim", "waitcore", "proto", "rt", "shell-core", "supervise", "svc",
+    "falloc", "failalloc", "kshared",
+    "abi", "ksys", "kfuzz-gen", "auth", "cfmt", "clockmodel", "daemons", "data", "dhcp", "doofs", "doofs-tools", "fdtable", "fsfmt", "heapcore", "init", "ish", "iommucore", "kcore", "klock", "libc", "mapcore", "pcicore", "virtio", "libsys", "kernel", "memfs", "mounts", "names", "netcore", "pathres", "pregex", "profile", "netring", "netsim", "nettcp", "netwire", "dns", "http1", "rngcore", "sockshim", "waitcore", "proto", "rt", "resolve", "shell-core", "supervise", "svc",
     "home/basic", "home/basic-script", "home/cartfs", "home/console", "home/kernel", "home/logo", "home/rv64", "home/turtle",
 ]
 # Plain `cargo test` / `cargo build` at the root only touches the host-testable
 # host-testable crates. The two kernels target bare-metal RISC-V and are built from
 # inside kernel/ and home/kernel/ (see Makefile), which pick up their .cargo/config.toml.
 default-members = [
+    "falloc", "failalloc", "kshared",
     "abi", "ksys", "kfuzz-gen", "auth", "cfmt", "clockmodel", "data", "dhcp", "doofs", "doofs-tools", "fdtable", "fsfmt", "heapcore", "ish", "iommucore", "kcore", "klock", "libsys", "mapcore", "pcicore", "virtio", "memfs", "mounts", "names", "netcore", "pathres", "pregex", "netring", "netsim", "nettcp", "netwire", "dns", "http1", "rngcore", "sockshim", "waitcore", "proto", "shell-core", "supervise", "svc",
     "home/basic", "home/basic-script", "home/cartfs", "home/console", "home/logo", "home/rv64", "home/turtle",
 ]
@@ -15,6 +17,9 @@ default-members = [
 # The user programs are embedded in the boot image and must stay small (the launcher accepts
 # images up to 4 MiB): no debug info for the packages that make them. (The kernels keep theirs.)
 [profile.dev.package.init]
+debug = 0
+opt-level = 2
+[profile.dev.package.daemons]
 debug = 0
 opt-level = 2
 [profile.dev.package.rt]
@@ -97,6 +102,8 @@ opt-level = 2
 # The home computer's crates keep opt-level 0.
 [profile.dev.package.abi]
 opt-level = 2
+[profile.dev.package.kshared]
+opt-level = 2
 [profile.dev.package.kcore]
 opt-level = 2
 [profile.dev.package.klock]
@@ -148,4 +155,9 @@ overflow-checks = true
 [profile.release.package.abi]
 overflow-checks = true
 [profile.release.package.iommucore]
+overflow-checks = true
+# FA1, FA3: code that left kcore for these crates keeps the checks it had
+[profile.release.package.kshared]
+overflow-checks = true
+[profile.release.package.falloc]
 overflow-checks = true

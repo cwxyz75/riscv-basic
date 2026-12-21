@@ -38,7 +38,10 @@ fn build_and_start(cx: &mut CallCx, image: &[u8], arg: u64) -> Result<(u64, Tid)
     if image.is_empty() {
         return Err(LoadError::NoProgram);
     }
-    let parsed = elf::parse(image).map_err(LoadError::Elf)?;
+    let parsed = elf::parse(image).map_err(|e| match e {
+        elf::ElfError::NoMemory => LoadError::NoMemory,
+        e => LoadError::Elf(e),
+    })?;
     // (AC1b: a program runs only on the ABI it was built for, and one with no note was not built by this tree's rules; nothing is allocated yet)
     if !elf::abi_fits(image, (abi::version::MAJOR, abi::version::MINOR)) {
         return Err(LoadError::Abi);
@@ -255,7 +258,6 @@ fn build_and_start(cx: &mut CallCx, image: &[u8], arg: u64) -> Result<(u64, Tid)
         cell.handle_growth().clone(),
         cell.handle_dir().clone(),
     ))
-    .ok()
     .expect("memory for the first process's handle table");
     let process = Process::new(
         ksys::ProcParts {

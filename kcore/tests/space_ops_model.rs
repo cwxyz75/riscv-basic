@@ -430,12 +430,15 @@ impl World {
                         }
                     };
                     match swapped {
-                        Some(fam) => self.a.replace_swap_in(
-                            &mut mem,
-                            (start, end, tok),
-                            (v, 0, 0, fam),
-                            (rw(), rw()),
-                        ),
+                        Some(fam) => self
+                            .a
+                            .replace_swap_in(
+                                &mut mem,
+                                (start, end, tok),
+                                (v, 0, 0, fam),
+                                (rw(), rw()),
+                            )
+                            .expect("the swap has memory in the model"),
                         None => self.a.replace_abort_in(&mut mem, (start, end), tok),
                     }
                     self.end_op(tok)?;

@@ -57,7 +57,7 @@ impl<T> Mutex<T> {
     }
 
     pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
-        kcore::usync::try_lock(&self.state).then(|| MutexGuard { lock: self })
+        kshared::usync::try_lock(&self.state).then(|| MutexGuard { lock: self })
     }
 
     pub fn lock(&self) -> MutexGuard<'_, T> {
@@ -67,14 +67,14 @@ impl<T> Mutex<T> {
 
     /// Lock, giving up at `deadline` (an absolute tick).
     pub fn lock_until(&self, deadline: u64) -> Option<MutexGuard<'_, T>> {
-        kcore::usync::lock_until(&self.state, deadline, &KernelFutex)
+        kshared::usync::lock_until(&self.state, deadline, &KernelFutex)
             .then(|| MutexGuard { lock: self })
     }
 }
 
 impl<T> Drop for MutexGuard<'_, T> {
     fn drop(&mut self) {
-        kcore::usync::unlock(&self.lock.state, &KernelFutex);
+        kshared::usync::unlock(&self.lock.state, &KernelFutex);
     }
 }
 
@@ -93,7 +93,7 @@ impl<T> DerefMut for MutexGuard<'_, T> {
     }
 }
 
-/// A condition variable (the protocol is `kcore::usync`, LSC3): waiters sleep on a sequence number that `notify_*` bumps. A notify
+/// A condition variable (the protocol is `kshared::usync`, LSC3): waiters sleep on a sequence number that `notify_*` bumps. A notify
 /// with no waiter makes no system call, and `notify_all` wakes one waiter and moves the others onto the mutex's word
 /// (`futex_requeue`), so that they wake one at a time as the lock is passed on. One condition variable is meant to go with one
 /// mutex: one that has been used with two still works, but its `notify_all` then wakes every waiter at once.
@@ -126,7 +126,7 @@ impl Condvar {
         let lock = guard.lock;
         // the protocol lets go of the mutex and takes it again itself
         core::mem::forget(guard);
-        let timed_out = kcore::usync::cond_wait(
+        let timed_out = kshared::usync::cond_wait(
             &self.seq,
             &self.waiters,
             &self.mutex,
@@ -138,11 +138,11 @@ impl Condvar {
     }
 
     pub fn notify_one(&self) {
-        kcore::usync::notify_one(&self.seq, &self.waiters, &KernelFutex);
+        kshared::usync::notify_one(&self.seq, &self.waiters, &KernelFutex);
     }
 
     pub fn notify_all(&self) {
-        kcore::usync::notify_all(&self.seq, &self.waiters, &self.mutex, &KernelFutex);
+        kshared::usync::notify_all(&self.seq, &self.waiters, &self.mutex, &KernelFutex);
     }
 }
 
@@ -211,25 +211,25 @@ impl Default for Once {
     }
 }
 
-/// A counting semaphore: the protocol is `kcore::usync` (T287), run here over the kernel's futex; the host checks the same code under
+/// A counting semaphore: the protocol is `kshared::usync` (T287), run here over the kernel's futex; the host checks the same code under
 /// loom and shuttle over a model futex (`kcore/tests/usync_concurrency.rs`).
 pub struct Semaphore {
     count: AtomicU32,
 }
 
-/// The kernel's futex, for `kcore::usync`.
+/// The kernel's futex, for `kshared::usync`.
 struct KernelFutex;
 
-impl kcore::usync::Futex for KernelFutex {
-    fn wait(&self, word: &AtomicU32, expected: u32, deadline: u64) -> kcore::usync::Wait {
+impl kshared::usync::Futex for KernelFutex {
+    fn wait(&self, word: &AtomicU32, expected: u32, deadline: u64) -> kshared::usync::Wait {
         match wait(word, expected, deadline) {
             // (SHOULD_WAIT: the word differed: the caller looks at it again)
-            Status::ShouldWait => kcore::usync::Wait::Differed,
+            Status::ShouldWait => kshared::usync::Wait::Differed,
             // (OK: woken; INTERRUPTED: `thread_interrupt` ended the wait, look again)
-            Status::Ok | Status::Interrupted => kcore::usync::Wait::Woken,
+            Status::Ok | Status::Interrupted => kshared::usync::Wait::Woken,
             // (any other status says nothing about the word: a semaphore gives up rather than spin, a mutex aborts naming it: no futex call refuses for memory, NR10)
-            Status::TimedOut => kcore::usync::Wait::TimedOut,
-            other => kcore::usync::Wait::Failed(other as i64),
+            Status::TimedOut => kshared::usync::Wait::TimedOut,
+            other => kshared::usync::Wait::Failed(other as i64),
         }
     }
     fn abort(&self, status: i64) -> ! {
@@ -247,7 +247,7 @@ impl kcore::usync::Futex for KernelFutex {
     }
 }
 
-impl kcore::usync::RequeueFutex for KernelFutex {
+impl kshared::usync::RequeueFutex for KernelFutex {
     fn requeue(&self, from: &AtomicU32, to: usize, expected: u32) -> Option<usize> {
         // (the kernel does not read the second word: it is a key)
         let r = sys::futex_requeue(from.as_ptr(), to as *const u32, 1, u32::MAX, expected, 0);
@@ -255,7 +255,7 @@ impl kcore::usync::RequeueFutex for KernelFutex {
     }
 }
 
-pub use kcore::usync::Took;
+pub use kshared::usync::Took;
 
 impl Semaphore {
     pub const fn new(count: u32) -> Semaphore {
@@ -265,11 +265,11 @@ impl Semaphore {
     }
 
     pub fn post(&self) {
-        kcore::usync::post(&self.count, &KernelFutex);
+        kshared::usync::post(&self.count, &KernelFutex);
     }
 
     pub fn try_wait(&self) -> bool {
-        kcore::usync::try_wait(&self.count)
+        kshared::usync::try_wait(&self.count)
     }
 
     /// Take one, giving up at `deadline`; false if it passed.
@@ -280,7 +280,7 @@ impl Semaphore {
     /// As `wait_until`, saying how the permit was taken (`Took::AfterTimeout`: only after the futex reported a timeout, which for a
     /// permit posted before the deadline is a lost wake; T222's test reads it).
     pub fn wait_until_how(&self, deadline: u64) -> Option<Took> {
-        kcore::usync::wait_until(&self.count, deadline, &KernelFutex)
+        kshared::usync::wait_until(&self.count, deadline, &KernelFutex)
     }
 
     pub fn wait(&self) {

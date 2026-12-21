@@ -7,12 +7,9 @@
 //! (`crate::aread`), which holds no thread while it waits for the image and is bound on the server's port; the machine itself, and the steps both share, are
 //! `svc::aload`, tested on the host.
 
-extern crate alloc;
-
 use crate::sys;
 use abi::rights::Rights;
-use alloc::vec::Vec;
-use kcore::elf::{self, Source};
+use kshared::elf::{self, Source};
 use svc::aload;
 
 /// An ELF image in a VMO, read in pieces (KLIM4: a program is never copied whole into the spawner's heap, so its size is the VMO's and the job's quota bounds
@@ -72,7 +69,7 @@ fn running_abi() -> Option<(u32, u32)> {
         .flatten()
 }
 
-/// Whether `image` may run on this kernel: it carries an ABI note whose pair fits (`kcore::elf::abi_fits`, P10). A program with no note was not built by
+/// Whether `image` may run on this kernel: it carries an ABI note whose pair fits (`kshared::elf::abi_fits`, P10). A program with no note was not built by
 /// this tree's rules and is refused (AC1b). The check every path that makes a process from an ELF makes: [`spawn_in_exact`] before it creates anything,
 /// and [`map_image`] for a caller that builds the process itself.
 pub fn check_abi(image: &[u8]) -> Result<(), SpawnError> {
@@ -81,8 +78,11 @@ pub fn check_abi(image: &[u8]) -> Result<(), SpawnError> {
 
 /// [`check_abi`] of an image a [`Source`] holds (the note is walked in place, a piece at a time).
 pub fn check_abi_src<S: Source + ?Sized>(image: &S) -> Result<(), SpawnError> {
-    match running_abi() {
-        Some(running) if elf::abi_fits_source(image, running) => Ok(()),
+    match (running_abi(), elf::abi_note_source(image)) {
+        (_, Err(elf::NoteError::NoMemory)) => {
+            Err(SpawnError::Sys(abi::status::Status::NoMemory.code()))
+        }
+        (Some(running), Ok(built)) if abi::version::compatible(built, running) => Ok(()),
         _ => Err(SpawnError::AbiMismatch),
     }
 }
@@ -103,43 +103,29 @@ pub fn spawn_exact(image: &[u8], startup: &[u8], handles: &[u64]) -> Result<u64,
 }
 
 /// The startup message and handles with a duplicate of this process's debug resource added (HD4), if it has one and the message is one it can
-/// extend; otherwise the ones given. The handles are consumed either way, as `spawn` consumes them.
-fn with_debug(startup: &[u8], handles: &[u64]) -> (alloc::vec::Vec<u8>, alloc::vec::Vec<u64>) {
-    use proto::startup::{Role, Startup};
-    let plain = || (startup.to_vec(), handles.to_vec());
+/// extend (`proto::startup::with_role_handle`, which is host-tested under the failing allocator); otherwise copies of the ones given. The handles are consumed
+/// either way, as `spawn` consumes them: closed here if the copies cannot be made (`Sys(NO_MEMORY)`).
+fn with_debug(
+    startup: &[u8],
+    handles: &[u64],
+) -> Result<(falloc::FVec<u8>, falloc::FVec<u64>), SpawnError> {
+    use proto::startup::{with_role_handle, Role};
     let dbg = crate::debug::handle();
-    if dbg == 0 {
-        return plain();
-    }
-    // (LLIM3: only the head is read and written: the strings, inline or in a VMO, are not needed to add a role)
-    let Ok(mut head) = Startup::decode_head(startup, handles.len()) else {
-        return plain();
-    };
-    if head.roles.iter().any(|(r, _)| *r == Role::Debug) {
-        return plain();
-    }
-    let d = sys::handle_duplicate(dbg, Rights::SAME.0);
-    if d.status != 0 {
-        return plain();
-    }
-    head.roles.push((Role::Debug, handles.len() as u32));
-    let bytes = if head.strings_handle.is_some() {
-        head.encode_split()
+    let made = if dbg == 0 {
+        falloc::FVec::try_from_slice(startup)
+            .and_then(|st| Ok((st, falloc::FVec::try_from_slice(handles)?)))
     } else {
-        // inline: the strings follow the head and are copied as they are, with the head rewritten
-        head.encode_inline(&startup[head.head_len..])
+        with_role_handle(startup, handles, Role::Debug, || {
+            let d = sys::handle_duplicate(dbg, Rights::SAME.0);
+            (d.status == 0).then_some(d.a1 as u64)
+        })
     };
-    match bytes {
-        Some(bytes) => {
-            let mut hs = handles.to_vec();
-            hs.push(d.a1 as u64);
-            (bytes, hs)
+    made.map_err(|_| {
+        for &h in handles {
+            sys::handle_close(h);
         }
-        None => {
-            sys::handle_close(d.a1 as u64);
-            plain()
-        }
-    }
+        SpawnError::Sys(abi::status::Status::NoMemory.code())
+    })
 }
 
 /// Like [`spawn`], with the process and all the memory built for it charged to `job` (a job
@@ -151,7 +137,7 @@ pub fn spawn_in(
     handles: &[u64],
     job: u64,
 ) -> Result<u64, SpawnError> {
-    let (bytes, hs) = with_debug(startup, handles);
+    let (bytes, hs) = with_debug(startup, handles)?;
     spawn_in_exact(image, &bytes, &hs, job)
 }
 
@@ -187,7 +173,7 @@ pub fn spawn_from_vmo_in(
     handles: &[u64],
     job: u64,
 ) -> Result<u64, SpawnError> {
-    let (bytes, hs) = with_debug(startup, handles);
+    let (bytes, hs) = with_debug(startup, handles)?;
     spawn_from_vmo_exact(vmo, offset, len, &bytes, &hs, job)
 }
 
@@ -486,14 +472,12 @@ impl Load {
         {
             return early(SpawnError::BadElf);
         }
-        let (mut st, mut hs) = (Vec::new(), Vec::new());
-        if st.try_reserve_exact(startup.len()).is_err()
-            || hs.try_reserve_exact(handles.len()).is_err()
-        {
+        let (Ok(st), Ok(hs)) = (
+            falloc::FVec::try_from_slice(startup),
+            falloc::FVec::try_from_slice(handles),
+        ) else {
             return early(SpawnError::TooBig);
-        }
-        st.extend_from_slice(startup);
-        hs.extend_from_slice(handles);
+        };
         let mut load = Load {
             machine: aload::Machine::new(image.len, job, st, hs),
             reader: None,
@@ -527,7 +511,10 @@ impl Load {
         let fed = match a.poll {
             core::task::Poll::Pending => return LoadStep::Waiting { rebind: a.rebind },
             core::task::Poll::Ready(Ok(())) if self.to_vmo => aload::Fed::Vmo,
-            core::task::Poll::Ready(Ok(())) => aload::Fed::Vec(reader.take()),
+            core::task::Poll::Ready(Ok(())) => match falloc::FVec::try_from_slice(&reader.take()) {
+                Ok(bytes) => aload::Fed::Vec(bytes),
+                Err(_) => aload::Fed::Sink(abi::status::Status::NoMemory.code()),
+            },
             core::task::Poll::Ready(Err(c)) if reader.sink_failed() => aload::Fed::Sink(c),
             core::task::Poll::Ready(Err(c)) => aload::Fed::Failed(c),
         };
@@ -618,7 +605,7 @@ impl ImageRef {
     }
 
     /// The whole extent in memory: for a file of data (a table, a manifest) that a service must read whole, never for a program.
-    pub fn bytes(&self) -> Option<Vec<u8>> {
+    pub fn bytes(&self) -> Option<falloc::FVec<u8>> {
         read_bytes(self.vmo, self.offset, self.len)
     }
 }
@@ -626,7 +613,8 @@ impl ImageRef {
 /// The boot image's entry `name`, from the VMO `bi` that holds the image: the table is read (its first 128 KiB, or the whole image if it is smaller) and
 /// parsed, and the entry's extent is returned; nothing of the entry itself is read.
 pub fn boot_entry(bi: u64, name: &[u8]) -> Option<ImageRef> {
-    let entries = boot_entries(bi)?;
+    let table = boot_entries(bi)?;
+    let entries = table.entries()?;
     let e = entries.iter().find(|e| e.name == name)?;
     Some(ImageRef {
         vmo: bi,
@@ -637,13 +625,18 @@ pub fn boot_entry(bi: u64, name: &[u8]) -> Option<ImageRef> {
 
 /// The table of the boot image in the VMO `bi`: a prefix of 64 KiB is read and parsed, and the prefix doubles while the table does not fit in it (the image has
 /// no cap on its entries, KLIM4), up to the image's size. Nothing of the entries' bytes is read.
-pub fn boot_entries(bi: u64) -> Option<Vec<proto::bootimg::Entry>> {
+pub fn boot_entries(bi: u64) -> Option<BootTable> {
     let total = sys::vmo_size(bi).a1 as u64;
     let mut take = total.min(64 * 1024);
     loop {
         let prefix = read_bytes(bi, 0, take)?;
         match proto::bootimg::parse_prefix(&prefix, total as usize) {
-            Ok(entries) => return Some(entries),
+            Ok(_) => {
+                return Some(BootTable {
+                    prefix,
+                    total: total as usize,
+                })
+            }
             Err(proto::bootimg::BootImageError::Truncated) if take < total => {
                 take = take.saturating_mul(2).min(total);
             }
@@ -652,17 +645,29 @@ pub fn boot_entries(bi: u64) -> Option<Vec<proto::bootimg::Entry>> {
     }
 }
 
+/// The bytes of a boot image's table (a prefix of the image): its entries borrow them ([`BootTable::entries`]).
+pub struct BootTable {
+    prefix: falloc::FVec<u8>,
+    total: usize,
+}
+
+impl BootTable {
+    /// The entries of the table (checked when the table was read; `None` only if the heap refuses the list).
+    pub fn entries(&self) -> Option<falloc::FVec<proto::bootimg::Entry<'_>>> {
+        proto::bootimg::parse_prefix(&self.prefix, self.total).ok()
+    }
+}
+
 /// Read `len` bytes at `offset` from a VMO into memory, in pieces: a table or a file of data that a program must hold whole (a boot image's table, a test
 /// image a test changes). **Never a program image to spawn**: that is [`spawn_from_vmo`], which copies from the VMO to the segments and holds none of it.
 /// `None` if the extent is outside the VMO or the memory for it cannot be had.
-pub fn read_bytes(vmo: u64, offset: u64, len: u64) -> Option<Vec<u8>> {
+pub fn read_bytes(vmo: u64, offset: u64, len: u64) -> Option<falloc::FVec<u8>> {
     if len == 0 {
         return None;
     }
     let src = VmoSource::new(vmo, offset, len)?;
-    let mut img = Vec::new();
-    img.try_reserve_exact(usize::try_from(len).ok()?).ok()?;
-    img.resize(usize::try_from(len).ok()?, 0);
+    let mut img = falloc::FVec::try_with_capacity(usize::try_from(len).ok()?).ok()?;
+    img.try_resize(usize::try_from(len).ok()?, 0).ok()?;
     let mut at = 0usize;
     while at < img.len() {
         let n = (img.len() - at).min(COPY_PIECE);

@@ -27,7 +27,8 @@ impl IndexStack {
         next.try_reserve(n).ok()?;
         for i in 0..n32 {
             let after = i.saturating_add(1);
-            next.push(AtomicU32::new(if after == n32 { NONE } else { after }));
+            next.try_push(AtomicU32::new(if after == n32 { NONE } else { after }))
+                .ok()?;
         }
         Some(IndexStack {
             head: AtomicU64::new(word(if n32 == 0 { NONE } else { 0 }, 0)),

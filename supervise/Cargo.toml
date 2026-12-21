@@ -5,3 +5,7 @@ edition = "2021"
 description = "OS track S8: the pure restart-intensity policy of a supervisor (NET-SPEC 9.2); meant to become the shared supervisor library"
 
 [dependencies]
+falloc = { path = "../falloc" }
+
+[dev-dependencies]
+failalloc = { path = "../failalloc" }

@@ -6,6 +6,9 @@ description = "OS track: pure kernel logic (no hardware, no unsafe), tested on t
 
 [dependencies]
 abi = { path = "../abi" }
+falloc = { path = "../falloc" }
+# FA3: usync, ring, elf, fdt and iommutree (and the atomics `kcore::sync` re-exports) live in this alloc-free crate, which user space links without kcore.
+kshared = { path = "../kshared" }
 # IOMMU3: the device-domain store (`kcore::iodomain`) is built on the IOMMU's formats (OD148 step b).
 iommucore = { path = "../iommucore" }
 
@@ -22,7 +25,7 @@ fault-prio-max-ever = []
 std-cells = []
 # KLIM6: `kcore::fmap::visits()` counts the entries an iteration of an `FMap` steps over (a lookup by key steps over none), so that a test can show that a call
 # which promises an index does not walk a map. Host tests only (the dev-dependency on itself below); the kernel never turns it on.
-count-visits = []
+count-visits = ["falloc/count-visits"]
 # OSP3's negative controls: the published copy of a handle table (`kcore::hview`: `handle_concurrency`, loom and shuttle, must fail with each of the three) and the
 # shade of a new handle (`sweep_slices` must fail with it).
 # ODV1's negative controls (`deferred_model`, loom and shuttle, must fail with each): the worker looks at its queue before it prepares to sleep, an owed
@@ -31,8 +34,8 @@ count-visits = []
 fault-obs-stack-no-tag = []
 # SIO1's negative controls (`ring_concurrency`, loom and shuttle, must fail with each): the producer reads the consumer's waiting flag before it publishes,
 # and a side that says it sleeps does not look again
-fault-ring-flag-early = []
-fault-ring-no-recheck = []
+fault-ring-flag-early = ["kshared/fault-ring-flag-early"]
+fault-ring-no-recheck = ["kshared/fault-ring-no-recheck"]
 # IPF2's negative controls (`port_hook_concurrency`; each must fail it): the hook reads a port's hints with no fence after it lowers the running count
 # (loom: shuttle is sequentially consistent) or lowers the count after it has looked for room, and a refile does not look again, under `PORTQ`, that the
 # record is still filed at the port; and (loom) the other fences of the two-step pairs left out: the port's side of the hook's pair, and each side of a
@@ -360,6 +363,7 @@ shuttle = "0.8"
 
 # The model, concurrency and allocation tests of `kcore::iodomain` drive the simulated IOMMU as the hardware (IOMMU3).
 [dev-dependencies]
+failalloc = { path = "../failalloc" }
 iommucore = { path = "../iommucore", features = ["sim"] }
 kcore = { path = ".", features = ["std-cells", "count-visits"] }
 

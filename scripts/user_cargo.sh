@@ -1,11 +1,19 @@
 #!/bin/sh
-# Cargo for user space (DL2, OD423): `scripts/user_cargo.sh build [--release]`, `scripts/user_cargo.sh clippy -p init -- -D warnings`.
+# Cargo for user space (DL2, OD423): `scripts/user_cargo.sh build [--release]`, `scripts/user_cargo.sh clippy -p init -- -D warnings`,
+# `scripts/user_cargo.sh -C daemons clippy -p daemons -- -D warnings`.
 #
-# User space is built from inside `init/`, on the pinned nightly of `init/rust-toolchain.toml`, for our own target (`targets/`) with `-Z build-std`
+# User space is two packages (FA2): `init/` (the tools, the tests and the ports) and `daemons/` (the 20 daemons, whose dependency closure
+# `scripts/alloc_check.py` keeps free of `alloc`). Both build into `target/user/`, so the boot image's programs keep their names and place.
+# `build` builds both; any other command runs in `init/`, or in the directory `-C` names. User space is built from inside the package, on the pinned nightly of `init/rust-toolchain.toml`, for our own target (`targets/`) with `-Z build-std`
 # (`init/.cargo/config.toml`). This installs the pin if it is missing (rustup does not install the toolchain a toolchain file names, and CI's jobs install
 # only the root file's), and runs cargo with `--locked`: the nightly cargo must never rewrite `Cargo.lock` into a form the pinned stable cannot read.
 set -eu
 root="$(cd "$(dirname "$0")/.." && pwd)"
+dir=init
+if [ "${1:-}" = "-C" ]; then
+    dir="$2"
+    shift 2
+fi
 cd "$root/init"
 pin="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
 if ! rustup toolchain list | grep -q "^$pin" || ! rustup component list --toolchain "$pin" | grep -q "^clippy.*(installed)"; then
@@ -14,4 +22,10 @@ if ! rustup toolchain list | grep -q "^$pin" || ! rustup component list --toolch
 fi
 cmd="$1"
 shift
+# (`build` passes its arguments to both packages: give it none that name one, such as `--bin`)
+if [ "$cmd" = build ] && [ "$dir" = init ]; then
+    (cd "$root/init" && cargo build --locked "$@")
+    dir=daemons
+fi
+cd "$root/$dir"
 exec cargo "$cmd" --locked "$@"

@@ -263,9 +263,12 @@ fn the_images_assign_like_the_bus_does() {
         ]
     );
     assert_eq!(
-        bar_writes(&a[0]),
+        bar_writes(&a[0]).collect::<Vec<_>>(),
         vec![(0x20, 0x4000_0000), (0x24, 0)],
         "a 64-bit BAR is two writes"
     );
-    assert_eq!(bar_writes(&a[3]), vec![(0x14, 0x4000_c000)]);
+    assert_eq!(
+        bar_writes(&a[3]).collect::<Vec<_>>(),
+        vec![(0x14, 0x4000_c000)]
+    );
 }

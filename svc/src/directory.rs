@@ -5,11 +5,10 @@
 //!
 //! Generic over the listener `L` (the runtime stores a channel handle; the model tests store a number).
 
-use crate::{AccountId, Accounts, Refuse, Room};
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
-use alloc::vec::Vec;
+use crate::{AccountId, Accounts, Refuse};
 use core::ops::Bound::{Excluded, Unbounded};
 use core::sync::atomic::{AtomicU64, Ordering};
+use falloc::{FDeque, FMap, FSet, FVec, NoMemory, Reserved};
 
 /// The longest service name: a file name's (`names::MAX_NAME`, Linux's 255), so that `vol-<name>` and every name the file servers
 /// accept can be published. There is no limit on how many names a directory keeps: each is charged to whoever published it (below).
@@ -103,7 +102,7 @@ pub struct Pending<L> {
 
 /// The opens held for one name, oldest first (by a sequence number, so that one can leave from the middle in O(log n)).
 struct Queue<L> {
-    pending: BTreeMap<u64, Pending<L>>,
+    pending: FMap<u64, Pending<L>>,
     /// The listener the queue is in the ready list under, if it is there.
     ready_as: Option<L>,
     /// The listener refused a forward for lack of room and is watched for WRITABLE: nothing is ready until it is.
@@ -111,10 +110,10 @@ struct Queue<L> {
 }
 
 /// The names a connection may use.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct View {
     /// `None`: every name (the directory's own full connection).
-    names: Option<BTreeSet<Vec<u8>>>,
+    names: Option<FSet<FVec<u8>>>,
     /// What the set costs the connection that asked for it, in held bytes (`entry_bytes` counted once: the set holds each name once, so
     /// its length plus [`NAME_ENTRY_BYTES`] a name).
     bytes: u32,
@@ -133,44 +132,45 @@ impl View {
     }
 
     /// A narrower view with exactly `names`; every one must already be allowed (`Invalid` otherwise: a view
-    /// cannot grant what its parent could not use) and valid.
+    /// cannot grant what its parent could not use) and valid. `NoMemory` if the set cannot be made: nothing is built (SV1).
     pub fn restrict(&self, names: &[&[u8]]) -> Result<View, Refuse> {
-        self.restrict_in(names, &mut crate::Always)
-    }
-
-    /// [`View::restrict`], asking `room` for what the names cost (each name's length and its entry, counted whether or not it repeats) before the
-    /// set is built, so a heap that cannot hold it answers `NoMemory` and builds nothing (SV1).
-    pub fn restrict_in(&self, names: &[&[u8]], room: &mut impl Room) -> Result<View, Refuse> {
-        let mut upper = 0usize;
         for &n in names {
             if !valid_name(n) || !self.allows(n) {
                 return Err(Refuse::Invalid);
             }
-            upper = upper.saturating_add(n.len() + NAME_ENTRY_BYTES);
         }
-        // (the names' bytes, and the set's nodes: a set is built from empty, every node but the root holds at least five names, so it has at
-        // most two a leaf's worth of five names, and one insert's chain beyond them)
-        let nodes = (names.len() / 5 + 1)
-            .saturating_mul(2)
-            .saturating_add(crate::chain_count(names.len()));
-        if !room.room(upper)
-            || !crate::ask_nodes(&mut *room, core::mem::size_of::<Vec<u8>>(), nodes)
-        {
-            return Err(Refuse::NoMemory);
-        }
-        let mut set = BTreeSet::new();
+        let mut set = FSet::new();
         let mut bytes = 0u64;
         for &n in names {
-            if !valid_name(n) || !self.allows(n) {
-                return Err(Refuse::Invalid);
+            if set.contains(n) {
+                continue;
             }
-            if set.insert(n.to_vec()) {
-                bytes += (n.len() + NAME_ENTRY_BYTES) as u64;
-            }
+            // (each name is copied and its place made, one at a time: a refusal drops what was built so far, and nothing of the directory changed)
+            let key = FVec::try_from_slice(n)?;
+            set.try_insert(key)?;
+            bytes += (n.len() + NAME_ENTRY_BYTES) as u64;
         }
         Ok(View {
             names: Some(set),
             bytes: u32::try_from(bytes).unwrap_or(u32::MAX),
+        })
+    }
+
+    /// A copy of the view, or no memory.
+    pub fn try_clone(&self) -> Result<View, NoMemory> {
+        let names = match &self.names {
+            None => None,
+            Some(set) => {
+                let mut copy = FSet::new();
+                for k in set.iter() {
+                    copy.try_insert(k.try_clone()?)?;
+                }
+                Some(copy)
+            }
+        };
+        Ok(View {
+            names,
+            bytes: self.bytes,
         })
     }
 
@@ -184,6 +184,19 @@ impl View {
         self.bytes
     }
 }
+
+impl PartialEq for View {
+    fn eq(&self, o: &View) -> bool {
+        self.bytes == o.bytes
+            && match (&self.names, &o.names) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.len() == b.len() && a.iter().eq(b.iter()),
+                _ => false,
+            }
+    }
+}
+
+impl Eq for View {}
 
 struct Entry<L> {
     listener: L,
@@ -204,18 +217,18 @@ pub struct Gone<L> {
 
 /// The published names.
 pub struct Directory<L> {
-    entries: BTreeMap<Vec<u8>, Entry<L>>,
+    entries: FMap<FVec<u8>, Entry<L>>,
     /// The name each listener is published under (a handle is in one entry): a closed listener is found here, not by a walk.
-    by_listener: BTreeMap<L, Vec<u8>>,
+    by_listener: FMap<L, FVec<u8>>,
     /// Entries visited by `list_after` and the listener lookup (a count for the tests that bound them).
     steps: AtomicU64,
     /// The opens held for a name, which may have no entry (nobody has published it yet: it is not listed, and a plain open does not find it).
-    queues: BTreeMap<Vec<u8>, Queue<L>>,
+    queues: FMap<FVec<u8>, Queue<L>>,
     /// The name and sequence number of each held open, by the client's endpoint: a client that closes its end is found here, not by a walk.
-    by_pending: BTreeMap<L, (Vec<u8>, u64)>,
+    by_pending: FMap<L, (FVec<u8>, u64)>,
     next_seq: u64,
     /// The listeners whose queues have opens to forward, in the order they are served (a pass forwards a bounded number from the first).
-    ready: VecDeque<L>,
+    ready: FDeque<L>,
     /// Slots of `ready` that name a listener no longer in use (replaced by a republish, or its queue gone): skipped when they come up.
     garbage: usize,
 }
@@ -229,13 +242,13 @@ impl<L: Ord + Copy> Default for Directory<L> {
 impl<L: Ord + Copy> Directory<L> {
     pub fn new() -> Directory<L> {
         Directory {
-            entries: BTreeMap::new(),
-            by_listener: BTreeMap::new(),
+            entries: FMap::new(),
+            by_listener: FMap::new(),
             steps: AtomicU64::new(0),
-            queues: BTreeMap::new(),
-            by_pending: BTreeMap::new(),
+            queues: FMap::new(),
+            by_pending: FMap::new(),
             next_seq: 0,
-            ready: VecDeque::new(),
+            ready: FDeque::new(),
             garbage: 0,
         }
     }
@@ -259,15 +272,15 @@ impl<L: Ord + Copy> Directory<L> {
 
     /// Publish `name`, charged to `payer` as held bytes (`entry_bytes`). A name whose service is alive is `Invalid` to take (no hijacking;
     /// unpublish first); a *stale* name is replaced, the old payer credited and the new one charged, and the old listener returned for
-    /// the runtime to close. `Quota` if the payer's chain cannot hold the charge, `NoMemory` if `room` says the heap cannot grow by it;
-    /// a refusal changes nothing. There is no limit on the names a directory keeps beyond what its payers may hold.
+    /// the runtime to close. `Quota` if the payer's chain cannot hold the charge, `NoMemory` if the name's copies or the tables' rows cannot be made
+    /// (made first, before anything changes); a refusal changes nothing. There is no limit on the names a directory keeps beyond what its payers may
+    /// hold.
     pub fn publish(
         &mut self,
         name: &[u8],
         listener: L,
         payer: AccountId,
         accounts: &mut Accounts,
-        room: &mut impl Room,
     ) -> Result<Option<Gone<L>>, Refuse> {
         if !valid_name(name) {
             return Err(Refuse::Invalid);
@@ -276,19 +289,14 @@ impl<L: Ord + Copy> Directory<L> {
         match self.entries.get(name) {
             Some(e) if !e.stale => Err(Refuse::Invalid),
             Some(e) => {
-                // (the entry stays, so the maps do not grow: only the charge moves. The old charge is given back first, so a payer under the same
+                // (the entry stays, so that map does not grow: only the charge moves. The old charge is given back first, so a payer under the same
                 // ancestor is not refused for room the old charge is about to free, and put back if the new one is refused)
                 let (old_payer, old_bytes) = (e.payer, e.bytes);
-                // (the name's copy and a node of the index by listener may be allocated: asked before anything changes)
-                if !room.room(name.len())
-                    || !crate::tree_ask(
-                        &mut *room,
-                        core::mem::size_of::<L>() + core::mem::size_of::<Vec<u8>>(),
-                        self.by_listener.len(),
-                    )
-                    || (self.queues.contains_key(name) && !self.reserve_ready(1))
-                {
-                    return Err(Refuse::NoMemory);
+                // (the name's copy for the index by listener, and that index's row, and a slot of the ready list: made before anything changes)
+                let copy = FVec::try_from_slice(name)?;
+                self.by_listener.reserve(1)?;
+                if self.queues.contains_key(name) {
+                    self.reserve_ready(1)?;
                 }
                 accounts.release_held(old_payer, old_bytes);
                 if let Err(e) = accounts.charge_held(payer, bytes) {
@@ -302,7 +310,7 @@ impl<L: Ord + Copy> Directory<L> {
                 e.payer = payer;
                 e.bytes = bytes;
                 self.by_listener.remove(&old);
-                self.by_listener.insert(listener, name.to_vec());
+                self.by_listener.insert_reserved(listener, copy).reserved();
                 self.listener_is_up(name, listener);
                 Ok(Some(Gone {
                     listener: old,
@@ -311,33 +319,27 @@ impl<L: Ord + Copy> Directory<L> {
             }
             None => {
                 accounts.can_charge_held(payer, bytes)?;
-                // (the name's bytes, and the nodes the two maps may split)
-                if !room.room(bytes as usize)
-                    || !crate::tree_ask(
-                        &mut *room,
-                        core::mem::size_of::<Vec<u8>>() + core::mem::size_of::<Entry<L>>(),
-                        self.entries.len(),
-                    )
-                    || !crate::tree_ask(
-                        &mut *room,
-                        core::mem::size_of::<L>() + core::mem::size_of::<Vec<u8>>(),
-                        self.by_listener.len(),
-                    )
-                    || (self.queues.contains_key(name) && !self.reserve_ready(1))
-                {
-                    return Err(Refuse::NoMemory);
+                // (the name's two copies, and the rows of the two maps: made first, so that what follows cannot fail)
+                let key = FVec::try_from_slice(name)?;
+                let copy = FVec::try_from_slice(name)?;
+                self.entries.reserve(1)?;
+                self.by_listener.reserve(1)?;
+                if self.queues.contains_key(name) {
+                    self.reserve_ready(1)?;
                 }
                 accounts.charge_held(payer, bytes)?;
-                self.entries.insert(
-                    name.to_vec(),
-                    Entry {
-                        listener,
-                        stale: false,
-                        payer,
-                        bytes,
-                    },
-                );
-                self.by_listener.insert(listener, name.to_vec());
+                self.entries
+                    .insert_reserved(
+                        key,
+                        Entry {
+                            listener,
+                            stale: false,
+                            payer,
+                            bytes,
+                        },
+                    )
+                    .reserved();
+                self.by_listener.insert_reserved(listener, copy).reserved();
                 self.listener_is_up(name, listener);
                 Ok(None)
             }
@@ -411,9 +413,8 @@ impl<L: Ord + Copy> Directory<L> {
     }
 
     /// Keep an open of `name` (client endpoint `endpoint`, with the `flags` and `rights` the service is to be told) for later, charged
-    /// `pending_bytes(name)` to `payer`. The heap's room and the payer's quota are asked first: a refusal (`Quota`, `NoMemory`) changes nothing. The
+    /// `pending_bytes(name)` to `payer`. The payer's quota and the room are asked first: a refusal (`Quota`, `NoMemory`) changes nothing. The
     /// name needs no entry. A queue of a name that is published now and whose listener is not blocked is ready at once.
-    #[allow(clippy::too_many_arguments)]
     pub fn enqueue(
         &mut self,
         name: &[u8],
@@ -422,62 +423,64 @@ impl<L: Ord + Copy> Directory<L> {
         rights: u32,
         payer: AccountId,
         accounts: &mut Accounts,
-        room: &mut impl Room,
     ) -> Result<(), Refuse> {
         if !valid_name(name) || self.by_pending.contains_key(&endpoint) {
             return Err(Refuse::Invalid);
         }
         let bytes = pending_bytes(name);
         accounts.can_charge_held(payer, bytes)?;
-        let new_queue = !self.queues.contains_key(name);
-        if !room.room(bytes as usize)
-            || !crate::tree_ask(
-                &mut *room,
-                core::mem::size_of::<u64>() + core::mem::size_of::<Pending<L>>(),
-                self.queues.get(name).map_or(0, |q| q.pending.len()),
-            )
-            || !crate::tree_ask(
-                &mut *room,
-                core::mem::size_of::<L>() + core::mem::size_of::<(Vec<u8>, u64)>(),
-                self.by_pending.len(),
-            )
-            || (new_queue
-                && (!crate::tree_ask(
-                    &mut *room,
-                    core::mem::size_of::<Vec<u8>>() + core::mem::size_of::<Queue<L>>(),
-                    self.queues.len(),
-                ) || !self.reserve_ready(1)))
-        {
-            return Err(Refuse::NoMemory);
-        }
+        // (everything that allocates is made first: the copy of the name for the index by endpoint, the row of that index, and either a row in the
+        // queue's own table or, for a name with no queue yet, the queue with its key, its row, its table's first row and a slot of the ready list)
+        let copy = FVec::try_from_slice(name)?;
+        self.by_pending.reserve(1)?;
+        let new_queue = if self.queues.contains_key(name) {
+            if let Some(q) = self.queues.get_mut(name) {
+                q.pending.reserve(1)?;
+            }
+            None
+        } else {
+            let key = FVec::try_from_slice(name)?;
+            self.queues.reserve(1)?;
+            self.reserve_ready(1)?;
+            let mut q = Queue {
+                pending: FMap::new(),
+                ready_as: None,
+                blocked: false,
+            };
+            q.pending.reserve(1)?;
+            Some((key, q))
+        };
         accounts.charge_held(payer, bytes)?;
         let seq = self.next_seq;
         self.next_seq += 1;
-        let q = self.queues.entry(name.to_vec()).or_insert(Queue {
-            pending: BTreeMap::new(),
-            ready_as: None,
-            blocked: false,
-        });
-        q.pending.insert(
-            seq,
-            Pending {
-                endpoint,
-                flags,
-                rights,
-                payer,
-            },
-        );
-        self.by_pending.insert(endpoint, (name.to_vec(), seq));
+        if let Some((key, q)) = new_queue {
+            self.queues.insert_reserved(key, q).reserved();
+        }
+        if let Some(q) = self.queues.get_mut(name) {
+            q.pending
+                .insert_reserved(
+                    seq,
+                    Pending {
+                        endpoint,
+                        flags,
+                        rights,
+                        payer,
+                    },
+                )
+                .reserved();
+        }
+        self.by_pending
+            .insert_reserved(endpoint, (copy, seq))
+            .reserved();
         Ok(())
     }
 
     /// Make room in `ready` for one more slot than can be in use now (every queue, and every slot that is garbage): a push is then never an
-    /// allocation, wherever it happens. False if the heap cannot grow by it.
-    fn reserve_ready(&mut self, extra: usize) -> bool {
+    /// allocation, wherever it happens. `NoMemory` if it cannot be made.
+    fn reserve_ready(&mut self, extra: usize) -> Result<(), NoMemory> {
         let want = self.queues.len() + self.garbage + extra;
         self.ready
             .try_reserve(want.saturating_sub(self.ready.len()))
-            .is_ok()
     }
 
     /// `listener` is now the live listener of `name`: its queue, if it has one, is ready under it (and not blocked).
@@ -495,8 +498,8 @@ impl<L: Ord + Copy> Directory<L> {
     /// The body of [`Directory::listener_is_up`] over the fields it changes, so that a caller that holds a borrow of another field (the name, in
     /// `by_listener`) need not copy the name (an allocation that cannot be asked for first). `unblock` clears the queue's blocked flag too.
     fn make_ready(
-        queues: &mut BTreeMap<Vec<u8>, Queue<L>>,
-        ready: &mut VecDeque<L>,
+        queues: &mut FMap<FVec<u8>, Queue<L>>,
+        ready: &mut FDeque<L>,
         garbage: &mut usize,
         name: &[u8],
         listener: L,
@@ -512,11 +515,14 @@ impl<L: Ord + Copy> Directory<L> {
             return;
         }
         if q.ready_as != Some(listener) {
+            // (the slot was reserved when the queue or its listener was made; if it is not there the queue is not ready, which a debug build says)
+            if ready.push_back_reserved(listener).is_err() {
+                return;
+            }
             if q.ready_as.is_some() {
                 *garbage += 1;
             }
             q.ready_as = Some(listener);
-            ready.push_back(listener);
         }
     }
 
@@ -752,20 +758,10 @@ impl<L: Ord + Copy> Directory<L> {
         }
     }
 
-    /// One page of the names a connection with `view` can see (stale ones included: they exist): at most `n` names after `after` (all of them
-    /// from the start when `after` is empty), in order. Reads the page and no more: the full view is a range of the entries, and a restricted
-    /// view a range of its own set.
-    pub fn list_after(&self, view: &View, after: &[u8], n: usize) -> Vec<Vec<u8>> {
-        let mut out = Vec::new();
-        self.visit_after(view, after, n, &mut |k| {
-            out.push(k.to_vec());
-            true
-        });
-        out
-    }
-
-    /// [`Directory::list_after`] without a vector: `f` is called for each name (the same ones, in the same order) until it answers `false`; a server
-    /// builds its reply from them one at a time, so a heap that cannot hold it is a refusal and not an abort.
+    /// One page of the names a connection with `view` can see (stale ones included: they exist): `f` is called for each of at most `n` names after
+    /// `after` (all of them from the start when `after` is empty), in order, until it answers `false`. Reads the page and no more: the full view is a
+    /// range of the entries, and a restricted view a range of its own set. A server builds its reply from them one at a time, so a heap that cannot hold it
+    /// is a refusal and not an abort.
     pub fn visit_after(
         &self,
         view: &View,
@@ -781,7 +777,7 @@ impl<L: Ord + Copy> Directory<L> {
         let mut given = 0usize;
         match &view.names {
             None => {
-                for (k, _) in self.entries.range::<[u8], _>((from, Unbounded)).take(n) {
+                for (k, _) in self.entries.range_from::<[u8]>(from).take(n) {
                     self.visit(1);
                     if !f(k) {
                         return;
@@ -789,7 +785,7 @@ impl<L: Ord + Copy> Directory<L> {
                 }
             }
             Some(set) => {
-                for k in set.range::<[u8], _>((from, Unbounded)) {
+                for k in set.range_from::<[u8]>(from) {
                     if given >= n {
                         break;
                     }

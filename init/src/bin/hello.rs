@@ -14,7 +14,7 @@ use rt::startup::{self, EnvError, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 
 /// `echo` sends back what it reads until the end; `exit` ends with `code` once it has read a byte; `stay` ends with `code` at the end of
 /// its input.
-fn child(args: &[Vec<u8>], stdin: u64, stdout: u64) -> i32 {
+fn child(args: &[falloc::FVec<u8>], stdin: u64, stdout: u64) -> i32 {
     let mode = args.get(2).map_or(&b""[..], |a| a.as_slice());
     let code: i32 = args
         .get(3)
@@ -44,7 +44,7 @@ fn send_spawn(ch: u64, txid: u32, args: &[&[u8]], streams: [u64; 3], strings: Op
         return false;
     };
     let (head, _) = match enc {
-        proto::spawn::Encoded::Inline(b) => (b, Vec::new()),
+        proto::spawn::Encoded::Inline(b) => (b, falloc::FVec::new()),
         proto::spawn::Encoded::Split { head, strings } => (head, strings),
     };
     let mut hs = [0u64; 4];

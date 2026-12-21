@@ -141,6 +141,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "daemons"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "auth",
+ "clockmodel",
+ "dhcp",
+ "doofs",
+ "falloc",
+ "fsfmt",
+ "kshared",
+ "memfs",
+ "mounts",
+ "netcore",
+ "netring",
+ "netwire",
+ "pcicore",
+ "profile",
+ "proto",
+ "rngcore",
+ "rt",
+ "shell-core",
+ "supervise",
+ "svc",
+ "virtio",
+]
+
+[[package]]
 name = "data"
 version = "0.1.0"
 
@@ -196,6 +224,10 @@ dependencies = [
 [[package]]
 name = "dns"
 version = "0.1.0"
+dependencies = [
+ "failalloc",
+ "falloc",
+]
 
 [[package]]
 name = "doofs"
@@ -214,6 +246,18 @@ dependencies = [
  "doofs",
  "fsfmt",
  "memfs",
+]
+
+[[package]]
+name = "failalloc"
+version = "0.1.0"
+
+[[package]]
+name = "falloc"
+version = "0.1.0"
+dependencies = [
+ "failalloc",
+ "falloc",
 ]
 
 [[package]]
@@ -335,19 +379,16 @@ name = "init"
 version = "0.1.0"
 dependencies = [
  "abi",
- "auth",
  "basic",
  "basic-script",
- "clockmodel",
- "dhcp",
- "doofs",
+ "falloc",
  "fsfmt",
  "http1",
  "ish",
  "kcore",
  "kfuzz-gen",
+ "kshared",
  "libsys",
- "memfs",
  "mounts",
  "netcore",
  "netring",
@@ -357,10 +398,10 @@ dependencies = [
  "pcicore",
  "profile",
  "proto",
+ "resolve",
  "rngcore",
  "rt",
  "shell-core",
- "supervise",
  "svc",
  "virtio",
 ]
@@ -394,8 +435,11 @@ name = "kcore"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "failalloc",
+ "falloc",
  "iommucore",
  "kcore",
+ "kshared",
  "loom",
  "shuttle",
 ]
@@ -405,6 +449,7 @@ name = "kernel"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "falloc",
  "iommucore",
  "kcore",
  "klock",
@@ -426,9 +471,21 @@ name = "klock"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "falloc",
  "kcore",
  "loom",
  "rngcore",
+ "shuttle",
+]
+
+[[package]]
+name = "kshared"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "failalloc",
+ "falloc",
+ "loom",
  "shuttle",
 ]
 
@@ -437,6 +494,8 @@ name = "ksys"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "failalloc",
+ "falloc",
  "iommucore",
  "kcore",
  "kfuzz-gen",
@@ -557,6 +616,8 @@ dependencies = [
 name = "mounts"
 version = "0.1.0"
 dependencies = [
+ "failalloc",
+ "falloc",
  "names",
 ]
 
@@ -579,7 +640,7 @@ dependencies = [
 name = "netring"
 version = "0.1.0"
 dependencies = [
- "kcore",
+ "kshared",
  "loom",
  "shuttle",
 ]
@@ -623,13 +684,15 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "cfmt",
+ "falloc",
  "fdtable",
- "kcore",
+ "kshared",
  "libm",
  "mapcore",
  "pathres",
  "pregex",
  "proto",
+ "resolve",
  "rt",
  "sockshim",
  "waitcore",
@@ -658,6 +721,10 @@ dependencies = [
 [[package]]
 name = "pcicore"
 version = "0.1.0"
+dependencies = [
+ "failalloc",
+ "falloc",
+]
 
 [[package]]
 name = "pin-project-lite"
@@ -705,6 +772,8 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "console",
+ "failalloc",
+ "falloc",
  "names",
  "netcore",
  "svc",
@@ -782,6 +851,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
+name = "resolve"
+version = "0.1.0"
+dependencies = [
+ "dns",
+ "falloc",
+ "rt",
+]
+
+[[package]]
 name = "rngcore"
 version = "0.1.0"
 
@@ -790,10 +868,10 @@ name = "rt"
 version = "0.1.0"
 dependencies = [
  "abi",
- "dns",
+ "falloc",
  "fsfmt",
  "heapcore",
- "kcore",
+ "kshared",
  "libsys",
  "proto",
  "svc",
@@ -866,6 +944,8 @@ name = "shell-core"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "failalloc",
+ "falloc",
  "proto",
  "svc",
 ]
@@ -947,13 +1027,19 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "supervise"
 version = "0.1.0"
+dependencies = [
+ "failalloc",
+ "falloc",
+]
 
 [[package]]
 name = "svc"
 version = "0.1.0"
 dependencies = [
  "abi",
- "kcore",
+ "failalloc",
+ "falloc",
+ "kshared",
  "names",
 ]
 
@@ -1097,6 +1183,10 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "virtio"
 version = "0.1.0"
+dependencies = [
+ "failalloc",
+ "falloc",
+]
 
 [[package]]
 name = "waitcore"

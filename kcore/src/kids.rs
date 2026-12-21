@@ -12,13 +12,14 @@
 //! before another child's removal still holds. The inline form is left alone **only while a free seat would stay after the promised insert**: a promise
 //! is for the next insert, and two preparers that both counted on one free seat must not make the second insert allocate, so `reserve` leaves the inline form
 //! whenever it could not take a second child as well. **The limit**: a promise is not counted, so three preparers of a childless node that all reserve before any
-//! attaches make the third attach allocate (infallibly: the set moves to the map), as `FMap`'s one spare chunk is shared by the preparers that reserve before an insert;
+//! attaches make the third attach allocate (the set moves to the map, which can say no), as `FMap`'s one spare chunk is shared by the preparers that reserve before an insert;
 //! the same weakness the `ChunkVec` before it had.
 //!
 //! Every operation is a few words of work or one `FMap` search; none walks the children.
 
 use crate::fbox::FBox;
 use crate::fmap::{FMap, NoMem};
+use falloc::Reserved;
 
 /// The most children the inline form holds.
 const INLINE: usize = 2;
@@ -73,33 +74,35 @@ impl Kids {
         if self.len().saturating_add(n) < INLINE {
             return Ok(());
         }
-        let mut m = FBox::try_new(FMap::new()).map_err(|_| NoMem)?;
+        let mut m = FBox::try_new(FMap::new())?;
         m.reserve(self.len().saturating_add(n))?;
         for &(p, id) in self.small.iter().take(usize::from(self.n)) {
-            m.insert_reserved(p, id);
+            m.insert_reserved(p, id).reserved();
         }
         self.n = 0;
         self.big = Some(m);
         Ok(())
     }
 
-    /// Insert child `id` at `place` (after `reserve`). Allocates nothing with the room `reserve` made; without it the set grows anyway, as `FMap`'s does.
+    /// Insert child `id` at `place` (after `reserve`). Allocates nothing with the room `reserve` made. A caller that skipped `reserve`, or three that counted
+    /// on one free seat (a promise two preparers shared), finds the set full inline: it moves to the map now, which allocates and can say no (`Err`, the
+    /// set as it was); a map without room for the entry is `Err` too (`FMap::insert_reserved`, which never allocates).
     #[inline(never)]
-    pub fn insert(&mut self, place: u64, id: u64) {
+    pub fn insert(&mut self, place: u64, id: u64) -> Result<(), NoMem> {
         if let Some(m) = self.big.as_mut() {
-            m.insert_reserved(place, id);
-            return;
+            // (preparers share the map's spare chunks, a promise is not counted: an insert that finds the room taken makes its own, which can say no)
+            if !m.has_room(1) {
+                m.reserve(1)?;
+            }
+            return m.insert_reserved(place, id).map(|_| ());
         }
         let n = usize::from(self.n);
         if let Some(e) = self.small.iter_mut().take(n).find(|e| e.0 == place) {
             e.1 = id;
-            return;
+            return Ok(());
         }
         if n >= INLINE {
-            // (a promise two preparers shared: the set moves to the map now. The one allocation here is infallible, as `FMap::insert_reserved` goes on without
-            // room, `short_inserts`; only a caller that skipped `reserve`, or three that counted on one free seat, sees it)
-            self.spill(place, id);
-            return;
+            return self.spill(place, id);
         }
         let at = self
             .small
@@ -120,18 +123,22 @@ impl Kids {
             *slot = (place, id);
         }
         self.n = self.n.saturating_add(1);
+        Ok(())
     }
 
-    /// `insert` of a set that is full inline and has no room: it moves to the map, infallibly (a frame of its own: KT13).
+    /// `insert` of a set that is full inline and has no room: it moves to the map, making the map and its room first (a frame of its own: KT13). On `Err` the set
+    /// is as it was.
     #[inline(never)]
-    fn spill(&mut self, place: u64, id: u64) {
-        let mut m = FBox::from_box(alloc::boxed::Box::new([FMap::new()]));
+    fn spill(&mut self, place: u64, id: u64) -> Result<(), NoMem> {
+        let mut m = FBox::try_new(FMap::new())?;
+        m.reserve(self.len().saturating_add(1))?;
         for &(p, c) in self.small.iter().take(usize::from(self.n)) {
-            m.insert_reserved(p, c);
+            m.insert_reserved(p, c)?;
         }
-        m.insert_reserved(place, id);
+        m.insert_reserved(place, id)?;
         self.n = 0;
         self.big = Some(m);
+        Ok(())
     }
 
     /// Take the child at `place` out (allocates nothing). The map, once made, stays: a promise made earlier keeps its room.

@@ -1,11 +1,11 @@
 //! `rt::ring` (OD278 D4, SIO1): a ring of fixed-size records in a VMO that two processes (or threads) map, with an event, a futex or a port
 //! packet as the doorbell. **Between processes the doorbell is an event** ([`EventBell`], OD380): a ring is a VMO plus a channel, and the
 //! side that sleeps has its event and the channel's `PEER_CLOSED` bound to one port. The futex doorbell is for the threads of one process
-//! (its futexes are private), and the port packet for two sides that trust each other with their ports. The indices, the flag protocol and the blocking loops are `kcore::ring`, host-tested under loom and shuttle; here are the mapping (the
+//! (its futexes are private), and the port packet for two sides that trust each other with their ports. The indices, the flag protocol and the blocking loops are `kshared::ring`, host-tested under loom and shuttle; here are the mapping (the
 //! thin unsafe layer) and the two doorbells.
 //!
 //! The creator makes the VMO with [`Shape::bytes`] bytes (committed, if another job maps it), maps it and calls [`Shape::create`]; each side then
-//! maps it and attaches a [`Producer`] or a [`Consumer`] with the shape it expects. Nothing read from the VMO is trusted (`kcore::ring`), but a
+//! maps it and attaches a [`Producer`] or a [`Consumer`] with the shape it expects. Nothing read from the VMO is trusted (`kshared::ring`), but a
 //! peer that is given the VMO's handle with `RESIZE` could shrink it and make the other side fault: hand it over without.
 //!
 //! **The producers of an MPSC ring trust each other.** One takes its slot before it writes it, so one that dies or stops between the two, or that
@@ -18,7 +18,7 @@ use crate::{sys, Ret};
 use abi::status::Status;
 use core::sync::atomic::{fence, AtomicU32, Ordering};
 
-pub use kcore::ring::*;
+pub use kshared::ring::*;
 
 /// A mapped region of shared memory.
 #[derive(Clone, Copy)]

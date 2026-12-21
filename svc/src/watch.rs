@@ -9,11 +9,11 @@
 //! them at the start of each pass, and a delivery happens once for each port packet of the connection and once in the retry after the pass),
 //! so a listener has at most one answer waiting and one ask pending.
 
-use alloc::vec::Vec;
+use falloc::{FVec, Reserved};
 
 #[derive(Default)]
 pub struct DeliveryWatch {
-    done: Vec<u64>,
+    done: FVec<u64>,
     pending: usize,
     slots: usize,
 }
@@ -58,7 +58,7 @@ impl DeliveryWatch {
     pub fn delivered(&mut self, key: u64) {
         self.pending = self.pending.saturating_sub(1);
         debug_assert!(self.done.len() < self.done.capacity());
-        self.done.push(key);
+        self.done.try_push(key).reserved();
     }
 
     pub fn has_done(&self) -> bool {
@@ -71,8 +71,7 @@ impl DeliveryWatch {
         if k.is_none() && self.pending == 0 && self.done.capacity() > 4 * self.slots.max(1) {
             // (nothing waits: a smaller vector in place of this one, made where a refusal leaves the room as it was, never a realloc that
             // aborts when the heap refuses)
-            let mut v = Vec::new();
-            if v.try_reserve_exact(2 * self.slots).is_ok() {
+            if let Ok(v) = FVec::try_with_capacity(2 * self.slots) {
                 self.done = v;
             }
         }

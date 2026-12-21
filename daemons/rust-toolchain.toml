@@ -1,0 +1,7 @@
+# User space (OD423, DL2): built on a pinned nightly, for our own target (`targets/riscv64gc-unknown-riscv-os.json`, PIC with the prebuilt-free
+# `core` and `alloc` made by `-Z build-std`). rustup uses the nearest file, and the Makefile always builds user space from inside `init/`; the
+# kernel, the home kernel and the host crates are on the stable the root `rust-toolchain.toml` pins. A pin bump is a pull request of its own.
+[toolchain]
+channel = "nightly-2026-11-24"
+components = ["rust-src", "clippy", "rustfmt", "llvm-tools"]
+profile = "minimal"

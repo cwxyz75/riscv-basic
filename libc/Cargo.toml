@@ -11,8 +11,10 @@ name = "oslibc"
 abi = { path = "../abi" }
 cfmt = { path = "../cfmt" }
 proto = { path = "../proto" }
+falloc = { path = "../falloc" }
 rt = { path = "../rt", features = ["heap"] }
-kcore = { path = "../kcore" }
+resolve = { path = "../resolve" }
+kshared = { path = "../kshared" }
 waitcore = { path = "../waitcore" }
 libm = "0.2"
 sockshim = { path = "../sockshim" }

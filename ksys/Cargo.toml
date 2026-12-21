@@ -7,6 +7,7 @@ description = "OS track: the kernel's syscall layer as host-testable logic behin
 [dependencies]
 abi = { path = "../abi" }
 kcore = { path = "../kcore" }
+falloc = { path = "../falloc" }
 # IOMMU6: the device-domain calls drive `kcore::iodomain` over the IOMMU's formats and registers.
 iommucore = { path = "../iommucore" }
 klock = { path = "../klock" }
@@ -75,6 +76,7 @@ fault-aread-free-stepping = ["kcore/fault-aread-free-stepping"]
 fault-aread-no-gone-note = ["kcore/fault-aread-no-gone-note"]
 
 [dev-dependencies]
+failalloc = { path = "../failalloc" }
 ksys = { path = ".", features = ["host"] }
 # OSP4: the tests' own registries (`Kobjs::new()`) over `kcore::stdcells`.
 kcore = { path = "../kcore", features = ["std-cells", "count-visits"] }

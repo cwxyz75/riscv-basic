@@ -16,10 +16,10 @@ mod prog;
 use alloc::format;
 use alloc::vec::Vec;
 use http1::{parse_response_head, ResponseError};
+use resolve::{resolve, ResolveError};
 use rngcore::sha256::Sha256;
 use rt::fs::Fs;
 use rt::net::{Net, NetError};
-use rt::resolve::{resolve, ResolveError};
 use rt::sys;
 
 fn parse_addr_port(s: &[u8]) -> Option<([u8; 4], u16)> {
@@ -63,7 +63,7 @@ pub fn app_main() -> i32 {
                     .unwrap_or(30)
             }
             b"--dns" => dns = args.next().and_then(|a| parse_addr_port(a)),
-            _ => url = Some(a.clone()),
+            _ => url = Some(a),
         }
     }
     let Some(url) = url else {
@@ -74,7 +74,7 @@ pub fn app_main() -> i32 {
         return 2;
     };
     let Some(rest) = url.strip_prefix(b"http://") else {
-        let _ = p.complain(&url, "only http:// URLs are supported");
+        let _ = p.complain(url, "only http:// URLs are supported");
         return 2;
     };
     let (hostport, path) = match rest.iter().position(|&c| c == b'/') {
@@ -92,7 +92,7 @@ pub fn app_main() -> i32 {
         None => (hostport, 80),
     };
     if host.is_empty() || port == 0 {
-        let _ = p.complain(&url, "bad URL");
+        let _ = p.complain(url, "bad URL");
         return 2;
     }
     let overall = sys::clock_get() + secs * 1000;

@@ -97,7 +97,7 @@ fn random_walks_agree_with_the_btreemap() {
                 0..=3 => {
                     let n = 1 + (r.next() % 3) as usize;
                     m.reserve(n).unwrap();
-                    assert_eq!(m.insert_reserved(k, step), o.insert(k, step));
+                    assert_eq!(m.insert_reserved(k, step), Ok(o.insert(k, step)));
                 }
                 4 | 5 => assert_eq!(m.remove(&k), o.remove(&k)),
                 8 => {
@@ -172,7 +172,7 @@ fn reserve_pays_for_the_inserts_and_removal_allocates_nothing() {
         m.reserve(n).unwrap();
         let before = ALLOCS.load(Ordering::Relaxed);
         for _ in 0..n {
-            m.insert_reserved(r.next() % 3000, round);
+            m.insert_reserved(r.next() % 3000, round).unwrap();
         }
         assert_eq!(
             ALLOCS.load(Ordering::Relaxed),
@@ -224,7 +224,7 @@ fn fbox_makes_one_allocation_and_refuses_when_there_is_none() {
         .name("fmap-fail".into())
         .spawn(|| {
             FAIL.store(1, Ordering::Relaxed);
-            let r = FBox::try_new([1u64; 32]);
+            let r = FBox::try_new_or_back([1u64; 32]);
             FAIL.store(0, Ordering::Relaxed);
             assert_eq!(r.err(), Some([1u64; 32]));
         })
@@ -255,7 +255,7 @@ fn fit_for_keeps_the_room_for_every_insert_while_the_bound_holds() {
             let grow = (step / 700).is_multiple_of(2);
             if o.len() < n && (grow || r.next().is_multiple_of(3)) {
                 if let std::collections::btree_map::Entry::Vacant(e) = o.entry(k) {
-                    count(&mut || assert_eq!(m.insert_reserved(k, step), None));
+                    count(&mut || assert_eq!(m.insert_reserved(k, step), Ok(None)));
                     e.insert(step);
                 }
             } else if let Some((&d, _)) = o.range(k..).next().or_else(|| o.iter().next()) {
@@ -303,7 +303,7 @@ fn the_floor_moves_with_the_promises_and_inserts_stay_allocation_free() {
             2..=9 if o.len() < bound => {
                 let k = r.next() % 5000;
                 if let std::collections::btree_map::Entry::Vacant(e) = o.entry(k) {
-                    assert_eq!(m.insert_reserved(k, step), None);
+                    assert_eq!(m.insert_reserved(k, step), Ok(None));
                     e.insert(step);
                 }
             }

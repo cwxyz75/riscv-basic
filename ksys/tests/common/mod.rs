@@ -34,8 +34,8 @@ impl FakeMem {
     }
 }
 
-/// Non-zero while the fake machine allocates for itself.
-pub static EXEMPT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Non-zero while the fake machine allocates for itself (a failing or counting allocator does not count it: `failalloc`, `record_bytes.rs`).
+pub use failalloc::EXEMPT;
 
 impl PhysMem for FakeMem {
     fn read_u64(&self, pa: u64) -> u64 {

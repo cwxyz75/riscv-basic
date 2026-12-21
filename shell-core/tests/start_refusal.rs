@@ -71,10 +71,13 @@ fn out_of_room_is_memory_or_a_limit() {
 fn the_words_say_what_was_met() {
     assert!(
         refusal_text("the working directory", Status::NoMemory.code())
+            .to_string()
             .starts_with("no memory: the working directory")
     );
-    assert!(refusal_text("a mount", proto::file::status::QUOTA).starts_with("quota: a mount"));
-    assert!(
-        refusal_text("a mount", Status::TimedOut.code()).starts_with("could not start: a mount")
-    );
+    assert!(refusal_text("a mount", proto::file::status::QUOTA)
+        .to_string()
+        .starts_with("quota: a mount"));
+    assert!(refusal_text("a mount", Status::TimedOut.code())
+        .to_string()
+        .starts_with("could not start: a mount"));
 }

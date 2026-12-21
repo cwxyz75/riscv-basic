@@ -201,7 +201,6 @@ fn process(pid: u64, aspace: AddressSpace) -> Process {
         ksys::ProcParts {
             aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, aspace)),
             handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
-                .ok()
                 .expect("a handle table"),
             job: JobId::ROOT,
             obj: None,

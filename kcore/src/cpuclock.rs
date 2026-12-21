@@ -24,6 +24,7 @@
 //! clock: the alarm is exact.
 
 use crate::sync::{fence, AtomicU32, AtomicU64, Ordering};
+use falloc::Reserved;
 
 /// No alarm: a thread or a process with no armed CPU timer.
 pub const NEVER: u64 = u64::MAX;
@@ -214,23 +215,33 @@ impl Default for ClockTable {
 impl ClockTable {
     /// A table of `n` records (at most [`MAX_PROC_CLOCKS`]), all free, on the free list in order.
     #[allow(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)] // INVARIANT: n is at most 2^22, so an index plus one fits 32 bits
-    pub fn new(n: usize) -> ClockTable {
+    pub fn try_new(n: usize) -> Result<ClockTable, crate::fmap::NoMem> {
         let n = n.min(MAX_PROC_CLOCKS - 1);
-        let mut recs = crate::chunkvec::ChunkVec::with_capacity(n);
+        let mut recs = crate::chunkvec::ChunkVec::try_with_capacity(n)?;
         for i in 0..n {
-            recs.push(Rec {
+            recs.try_push(Rec {
                 state: AtomicU64::new(0),
                 refs: AtomicU64::new(0),
                 accrued: AtomicU64::new(0),
                 alarm: AtomicU64::new(NEVER),
                 threads: AtomicU64::new(0),
                 next: AtomicU32::new(if i + 1 < n { (i + 1) as u32 } else { NONE }),
-            });
+            })
+            .reserved(); // (the room was made by `try_with_capacity`)
         }
-        ClockTable {
+        Ok(ClockTable {
             armed: AtomicU64::new(0),
             free_head: AtomicU64::new(if n == 0 { u64::from(NONE) } else { 0 }),
             recs,
+        })
+    }
+
+    /// [`ClockTable::try_new`] where out of memory is a failure to start (boot and the tests: as `Vec::with_capacity`'s abort).
+    #[allow(clippy::panic)] // INVARIANT: as `Vec::with_capacity`, which aborts: the table is made at boot, or in a test
+    pub fn new(n: usize) -> ClockTable {
+        match ClockTable::try_new(n) {
+            Ok(t) => t,
+            Err(_) => panic!("ClockTable::new({n}): out of memory"),
         }
     }
 

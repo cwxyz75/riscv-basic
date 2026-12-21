@@ -22,94 +22,14 @@ use crate::abi::signals;
 use crate::abi::status::Status;
 use crate::sys;
 use crate::PortPacket;
-extern crate alloc;
+use falloc::{FSet, FVec, NoMemory, OrAbort, Reserved};
+#[allow(deprecated)]
+// (`HeapRoom` below: the probe the servers not yet on falloc still call, until their own tickets, FA6-FA13)
+use svc::Room;
+use svc::{AccountId, Accounts, ConnTable, CookieBegin, Limits};
 
-use alloc::collections::BTreeSet;
-use alloc::vec::Vec;
-use svc::{AccountId, Accounts, ConnTable, CookieBegin, Limits, Room};
-
-/// The frame of a header-only reply: what a client of this server decodes as "the request failed with this status". The runtime cannot know a protocol's reply
-/// layout or its status codes (a reply's bytes are the server's), so a server names them once, in [`Core::new`]. Every layout starts with the request's
-/// `txid:u32` and the `status:i32`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Frame {
-    /// `proto::file`: `txid, status, a:u64 = 0, len:u32 = 0` (20 bytes); the protocol's `QUOTA` (-106) and the kernel's NO_MEMORY.
-    File,
-    /// `txid, status` and nothing else (8 bytes), kernel status codes (a test's server).
-    Short,
-    /// `proto::blk`: `txid, status` (8 bytes); the protocol's `NoMemory` (7) for either refusal.
-    Blk,
-    /// `proto::devmgr`: `txid, status` (8 bytes); the protocol's `Quota` (5) and `NoMemory` (7).
-    Devmgr,
-    /// `proto::net`: `txid, status` (8 bytes), the protocol's own codes (`QUOTA` 6, `NO_MEMORY` 17).
-    Net,
-    /// `proto::random`: `txid, status` (8 bytes); the protocol's `NO_MEMORY` (3) for either refusal.
-    Random,
-    /// `proto::memd`: `txid, status, len:u32 = 0` (12 bytes); `NO_ROOM` (3) for either refusal.
-    Memd,
-    /// `proto::launch`: `txid, status, version:u32` (12 bytes), kernel status codes.
-    Launch,
-    /// `proto::clock`: `txid, status`, and the time and its quality zero (24 bytes), kernel status codes (the client reads a negative status as the kernel's).
-    Clock,
-}
-
-/// The longest header-only reply of any [`Frame`].
-const FRAME_MAX: usize = 24;
-const _: () = assert!(
-    proto::file::REPLY_HEADER <= FRAME_MAX
-        && proto::launch::REPLY_LEN <= FRAME_MAX
-        && proto::clock::REPLY_LEN <= FRAME_MAX
-        && proto::net::REPLY_HEADER <= FRAME_MAX
-);
-
-impl Frame {
-    /// The bytes of the header-only reply of `txid` for the refusal `why` ([`Status::Quota`] or [`Status::NoMemory`]), as the runtime writes them.
-    pub fn refusal(self, txid: u32, why: Status) -> Vec<u8> {
-        let mut out = [0u8; FRAME_MAX];
-        let n = self.encode(txid, why, &mut out);
-        out[..n].to_vec()
-    }
-
-    /// The header-only reply of `txid` for the refusal `why` (QUOTA or NO_MEMORY), built in `out` (no allocation: a refusal is answered when memory is short):
-    /// its length.
-    fn encode(self, txid: u32, why: Status, out: &mut [u8; FRAME_MAX]) -> usize {
-        let quota = why == Status::Quota;
-        let status = match self {
-            Frame::File if quota => proto::file::status::QUOTA,
-            Frame::Blk => proto::blk::Status::NoMemory as i32,
-            Frame::Devmgr => {
-                if quota {
-                    proto::devmgr::Status::Quota as i32
-                } else {
-                    proto::devmgr::Status::NoMemory as i32
-                }
-            }
-            Frame::Net => {
-                if quota {
-                    proto::net::status::QUOTA
-                } else {
-                    proto::net::status::NO_MEMORY
-                }
-            }
-            Frame::Random => proto::random::status::NO_MEMORY,
-            Frame::Memd => proto::memd::status::NO_ROOM,
-            _ => why.code(),
-        };
-        *out = [0; FRAME_MAX];
-        out[0..4].copy_from_slice(&txid.to_le_bytes());
-        out[4..8].copy_from_slice(&status.to_le_bytes());
-        match self {
-            Frame::File => proto::file::REPLY_HEADER,
-            Frame::Short | Frame::Blk | Frame::Devmgr | Frame::Net | Frame::Random => 8,
-            Frame::Memd => 12,
-            Frame::Launch => {
-                out[8..12].copy_from_slice(&proto::launch::reply_bytes(txid, status)[8..12]);
-                proto::launch::REPLY_LEN
-            }
-            Frame::Clock => proto::clock::REPLY_LEN,
-        }
-    }
-}
+pub use proto::frame::Frame;
+use proto::frame::FRAME_MAX;
 
 /// Fallible admission against the real heap (QDEF2, D20, INVARIANTS SV1): can the heap grow by `bytes`? The caller asks for what its
 /// admission allocates (a record and the nodes a tree insert may split, `svc::split_bytes`), and a reply that may be large is built
@@ -126,6 +46,7 @@ const PAGE_BYTES: usize = 4096;
 /// The most blocks held at once (the rest of a larger ask is one block).
 const PROBE_PIECES: usize = 32;
 
+#[allow(deprecated)]
 impl Room for HeapRoom {
     fn room(&mut self, bytes: usize) -> bool {
         // (whole pages: a tail of a few hundred bytes would be a block of a class whose span may be several pages)
@@ -139,7 +60,7 @@ impl Room for HeapRoom {
     }
 
     fn room_blocks(&mut self, size: usize, count: usize) -> bool {
-        let Ok(layout) = alloc::alloc::Layout::from_size_align(size.max(1), 16) else {
+        let Ok(layout) = core::alloc::Layout::from_size_align(size.max(1), 16) else {
             return false;
         };
         // (more than a batch is probed in batches: each is held at once, and the batches one after another)
@@ -157,15 +78,16 @@ impl Room for HeapRoom {
 
 impl HeapRoom {
     /// `count` (at most [`PROBE_PIECES`]) blocks of `layout` held at once, then freed: did the heap give them all?
-    fn hold_and_free(layout: alloc::alloc::Layout, count: usize) -> bool {
-        use alloc::alloc::{alloc, dealloc};
+    fn hold_and_free(layout: core::alloc::Layout, count: usize) -> bool {
+        use crate::heap::HEAP;
+        use core::alloc::GlobalAlloc;
         let mut held = [core::ptr::null_mut::<u8>(); PROBE_PIECES];
         let mut got = 0;
         // SAFETY: the layout has a non-zero size; each block is freed with that layout, once, and none is read or written.
         // (`black_box`: the compiler may drop an allocation that is only freed again, and then the probe would ask the heap nothing.)
         unsafe {
             while got < count {
-                let p = core::hint::black_box(alloc(layout));
+                let p = core::hint::black_box(HEAP.alloc(layout));
                 if p.is_null() {
                     break;
                 }
@@ -173,7 +95,7 @@ impl HeapRoom {
                 got += 1;
             }
             for &p in &held[..got] {
-                dealloc(p, layout);
+                HEAP.dealloc(p, layout);
             }
         }
         got == count
@@ -235,7 +157,7 @@ struct Slot<C> {
 /// How a read from a connection ended.
 pub enum Read {
     /// A message, the handles that came with it and its reply id (0: written, not called).
-    Msg(Vec<u8>, Vec<u64>, u64),
+    Msg(FVec<u8>, FVec<u64>, u64),
     /// Nothing to read now (or a reply is being held, so nothing is read).
     Nothing,
     /// The connection ended (the peer closed, or the message broke the protocol: it has been closed).
@@ -261,12 +183,12 @@ pub struct Core<C> {
     accounts: Accounts,
     conns: ConnTable<Slot<C>>,
     /// Kernel object ids of the channel ends we serve.
-    own: BTreeSet<u64>,
-    rx: Vec<u8>,
+    own: FSet<u64>,
+    rx: FVec<u8>,
     max_handles: usize,
     hold_timeout: u64,
     /// Connections that ended since the server last looked (see `pop_closed`).
-    closed: Vec<C>,
+    closed: FVec<C>,
     /// Set by `exit_with`: the loop returns this once the current request is done.
     exit: Option<i32>,
     /// The frame of the header-only reply that answers a request whose reply the kernel refused for quota or memory.
@@ -278,7 +200,7 @@ pub struct Core<C> {
     /// Set by `run` around a request: `send` keeps its reply in `pending`.
     defer: bool,
     /// The port keys of the back-end channels (`watch_backend`).
-    backends: BTreeSet<u64>,
+    backends: FSet<u64>,
     /// Connections whose held reply the server wants to hear of when it is delivered (`notify_unheld`), and those delivered since (`take_unheld`).
     unheld: svc::DeliveryWatch,
     /// Replies to calls that had ended (`Core::callers_gone`).
@@ -300,7 +222,7 @@ pub enum Unheld {
 struct Pending {
     key: u64,
     ch: u64,
-    bytes: Vec<u8>,
+    bytes: FVec<u8>,
     handle: Option<u64>,
     /// The reply id of the call this answers (CALL2), 0 for a message written plainly.
     rid: u64,
@@ -319,12 +241,11 @@ enum Watch {
 }
 
 impl<C> Core<C> {
-    /// What one connection of state `C` keeps in the server's heap, as a share (a node of an ordered map is at least 5/11 full, and the nodes
-    /// above add a fifth: the whole node a lone entry may need, [`svc::conn_bytes`], over five and a fifth) and the room for its state when
-    /// it ends. A server that makes the client pay for what its connections cost (netd charges it to the account, in bytes) adds this to the
+    /// What one connection of state `C` keeps in the server's heap, as a share (its entries' share of the tables' chunks, [`svc::conn_bytes`]) and the
+    /// room for its state when it ends. A server that makes the client pay for what its connections cost (netd charges it to the account, in bytes) adds this to the
     /// state's own cost.
     pub const fn conn_share_bytes() -> usize {
-        svc::conn_bytes::<Slot<C>>() * 6 / 25 + core::mem::size_of::<C>()
+        svc::conn_bytes::<Slot<C>>() + core::mem::size_of::<C>()
     }
 
     /// A runtime on `port`: `pool` is the server's total (the root account's limits), `max_msg` the largest
@@ -341,19 +262,25 @@ impl<C> Core<C> {
     ) -> Core<C> {
         Core {
             port,
-            accounts: Accounts::new(pool),
+            // (startup: the root account's record, before the server has served anyone)
+            accounts: Accounts::new(pool).or_abort("the root account"),
             conns: ConnTable::new(),
-            own: BTreeSet::new(),
-            rx: alloc::vec![0u8; max_msg],
+            own: FSet::new(),
+            // (startup: the request buffer, before the server has served anyone)
+            rx: {
+                let mut rx = FVec::new();
+                rx.try_resize(max_msg, 0).or_abort("the request buffer");
+                rx
+            },
             max_handles,
             hold_timeout,
-            closed: Vec::new(),
+            closed: FVec::new(),
             exit: None,
             frame,
             refusals: 0,
             pending: None,
             defer: false,
-            backends: BTreeSet::new(),
+            backends: FSet::new(),
             unheld: svc::DeliveryWatch::new(),
             caller_gone: 0,
         }
@@ -363,9 +290,13 @@ impl<C> Core<C> {
     /// [`Service::backend`]. `false` if the port cannot watch it.
     pub fn watch_backend(&mut self, ch: u64, key: u64) -> bool {
         let mask = signals::READABLE | signals::PEER_CLOSED;
+        if self.backends.reserve(1).is_err() {
+            return false;
+        }
         let ok = sys::port_bind(self.port, ch, mask, key).status() == Some(Status::Ok);
         if ok {
-            self.backends.insert(key);
+            // (room was made above: this cannot refuse)
+            self.backends.insert_reserved(key).reserved();
         }
         ok
     }
@@ -450,7 +381,13 @@ impl<C> Core<C> {
     }
 
     /// Remember the notice that answers `cookie` on `key`, and send it there.
-    pub fn send_cookie_notice(&mut self, key: u64, cookie: u32, notice: Vec<u8>) -> Sent {
+    pub fn send_cookie_notice(
+        &mut self,
+        key: u64,
+        cookie: u32,
+        notice: impl Into<FVec<u8>>,
+    ) -> Sent {
+        let notice: FVec<u8> = notice.into();
         self.conns
             .record_cookie(&mut self.accounts, key, cookie, &notice);
         self.send(key, notice, None)
@@ -516,7 +453,7 @@ impl<C> Core<C> {
         parent: AccountId,
         limits: Limits,
     ) -> Result<AccountId, svc::Refuse> {
-        self.accounts.open(&mut HeapRoom, parent, limits)
+        self.accounts.open(parent, limits)
     }
 
     /// Would a new connection be admitted to `account` now? (A server that must not create or change
@@ -532,21 +469,23 @@ impl<C> Core<C> {
     /// server's heap cannot grow by a connection, `HeapRoom`).
     pub fn admit(&mut self, account: AccountId) -> Result<(), svc::Refuse> {
         if let Some(full) = self.accounts.full_for_conn(account) {
-            self.reap_closed(full);
+            self.reap_closed(full)?;
         }
         if !self.accounts.would_admit_conn(account) {
             return Err(svc::Refuse::Quota);
         }
-        if !svc::ask_conn::<Slot<C>>(&mut HeapRoom, self.conns.len()) {
-            return Err(svc::Refuse::NoMemory);
-        }
+        // (the room for the connection's entries, made now: the insert that follows finds it made)
+        self.conns.reserve_one()?;
         Ok(())
     }
 
     /// End the connections of `top` and the accounts below it whose peer is closed and that have nothing left to read. Only that
     /// subtree is walked (`ConnTable::keys_within`): the cost is the full account's own state, never every connection of the server.
-    fn reap_closed(&mut self, top: AccountId) {
-        for key in self.conns.keys_within(&self.accounts, top) {
+    fn reap_closed(&mut self, top: AccountId) -> Result<(), svc::Refuse> {
+        // (the keys are listed first: ending a connection changes the index being walked. A heap with no room for the list refuses the admission: the
+        // connection it was for needs memory too)
+        let keys: FVec<u64> = FVec::try_collect(self.conns.keys_within(&self.accounts, top))?;
+        for &key in keys.iter() {
             let Some(slot) = self.conns.get(key) else {
                 continue;
             };
@@ -556,6 +495,7 @@ impl<C> Core<C> {
                 self.close_conn(key);
             }
         }
+        Ok(())
     }
 
     /// The port (a server may bind its own objects on it, with keys that have the top bit set).
@@ -611,8 +551,7 @@ impl<C> Core<C> {
         if !self.closed.is_empty() || self.closed.capacity() <= 2 * need + 8 {
             return;
         }
-        let mut fresh: Vec<C> = Vec::new();
-        if fresh.try_reserve_exact(need).is_ok() {
+        if let Ok(fresh) = FVec::try_with_capacity(need) {
             self.closed = fresh;
         }
     }
@@ -664,23 +603,11 @@ impl<C> Core<C> {
         let koid = info.a1 as u64;
         // (ends the closed ones first if the account is full)
         self.admit(account)?;
-        // (the room for the state of the connection when it ends, taken now: a close allocates nothing)
-        if !self.room_for_closed_state() {
-            return Err(svc::Refuse::NoMemory);
-        }
-        if self.closed.capacity() < self.closed.len() + self.conns.len() + 1 {
-            let target = (self.closed.len() + self.conns.len() + 1).max(2 * self.closed.capacity());
-            if self
-                .closed
-                .try_reserve_exact(target - self.closed.len())
-                .is_err()
-            {
-                return Err(svc::Refuse::NoMemory);
-            }
-        }
+        // (the room for the state of the connection when it ends, and for its koid in the set of ends we serve, taken now: a close allocates nothing)
+        self.reserve_closed_state()?;
+        self.own.reserve(1)?;
         let key = self.conns.insert(
             &mut self.accounts,
-            &mut HeapRoom,
             account,
             Slot {
                 ch,
@@ -696,7 +623,8 @@ impl<C> Core<C> {
             self.conns.remove(&mut self.accounts, key);
             return Err(svc::Refuse::Invalid);
         }
-        self.own.insert(koid);
+        // (room was made above: this cannot refuse)
+        self.own.insert_reserved(koid).reserved();
         Ok(key)
     }
 
@@ -721,8 +649,7 @@ impl<C> Core<C> {
             sys::handle_close(slot.ch);
             self.own.remove(&slot.koid);
             // (room for it was reserved when the connection was admitted: a close allocates nothing)
-            debug_assert!(self.closed.len() < self.closed.capacity());
-            self.closed.push(slot.state);
+            self.closed.try_push(slot.state).reserved();
             if let Some(a) = account {
                 self.reap_account(a);
             }
@@ -750,7 +677,7 @@ impl<C> Core<C> {
     ///
     /// A message the kernel refuses for **quota or memory** is not held (no event says that room is back): its handle is closed, and the connection ends
     /// (there is no request to answer with the status).
-    pub fn send(&mut self, key: u64, bytes: Vec<u8>, handle: Option<u64>) -> Sent {
+    pub fn send(&mut self, key: u64, bytes: impl Into<FVec<u8>>, handle: Option<u64>) -> Sent {
         self.send_vec(key, bytes, handle, 0, false)
     }
 
@@ -768,7 +695,7 @@ impl<C> Core<C> {
     ///   ([`Core::refusals_answered`] counts these), so that a server that did something on the strength of the reply being
     ///   delivered (devmgr's claim) can undo it. If that small write is refused too, the connection ends (`Closed`).
     /// - Any other refusal: the handle is closed and the connection ends, which the client sees as PEER_CLOSED.
-    pub fn reply(&mut self, req: Req, bytes: Vec<u8>, handle: Option<u64>) -> Sent {
+    pub fn reply(&mut self, req: Req, bytes: impl Into<FVec<u8>>, handle: Option<u64>) -> Sent {
         self.send_vec(req.key, bytes, handle, req.rid, true)
     }
 
@@ -780,9 +707,9 @@ impl<C> Core<C> {
     /// [`Core::reply`] of a copy of `bytes` made without an abort (a fixed-size reply a server builds on its stack): if the heap cannot hold the copy
     /// the connection ends (a reply of this size cannot be made smaller), the handle is closed, and the server lives.
     pub fn reply_copy(&mut self, req: Req, bytes: &[u8], handle: Option<u64>) -> Sent {
-        match try_copy(bytes) {
-            Some(v) => self.reply(req, v, handle),
-            None => {
+        match FVec::try_from_slice(bytes) {
+            Ok(v) => self.reply(req, v, handle),
+            Err(NoMemory) => {
                 if let Some(h) = handle {
                     sys::handle_close(h);
                 }
@@ -801,11 +728,12 @@ impl<C> Core<C> {
     fn send_vec(
         &mut self,
         key: u64,
-        bytes: Vec<u8>,
+        bytes: impl Into<FVec<u8>>,
         handle: Option<u64>,
         rid: u64,
         answers: bool,
     ) -> Sent {
+        let bytes: FVec<u8> = bytes.into();
         let close_handle = |h: Option<u64>| {
             if let Some(h) = h {
                 sys::handle_close(h);
@@ -875,14 +803,14 @@ impl<C> Core<C> {
             Some(Status::Ok) => Sent::Sent,
             // (no room in the client's queue: hold the message until its WRITABLE)
             Some(Status::ShouldWait) => {
-                match self.conns.hold(
-                    &mut self.accounts,
-                    &mut HeapRoom,
-                    key,
-                    bytes,
-                    handle,
-                    sys::clock_get(),
-                ) {
+                // (the held bytes are a copy the table owns: a heap that cannot make it holds nothing, and the connection ends as for a refused hold)
+                let held = FVec::try_from_slice(&bytes)
+                    .map_err(svc::Refuse::from)
+                    .and_then(|b| {
+                        self.conns
+                            .hold(&mut self.accounts, key, b, handle, sys::clock_get())
+                    });
+                match held {
                     Ok(()) => {
                         if let Some(slot) = self.conns.get_mut(key) {
                             slot.held_answers = answers;
@@ -1020,22 +948,28 @@ impl<C> Core<C> {
         self.unheld.has_done()
     }
 
-    /// Is there room in the heap for what admitting one more connection allocates (what `try_add_conn` asks)?
-    pub fn room_for_conn(&self) -> bool {
-        self.room_for_closed_state() && svc::ask_conn::<Slot<C>>(&mut HeapRoom, self.conns.len())
+    /// Make the room for what admitting one more connection allocates (what `try_add_conn` asks): the real reservation, not a probe, so the admission that
+    /// follows finds it made. `false`: the heap has none, and nothing changed.
+    pub fn room_for_conn(&mut self) -> bool {
+        self.reserve_closed_state().is_ok()
+            && self.own.reserve(1).is_ok()
+            && self.conns.reserve_one().is_ok()
     }
 
-    /// Is there room for the vector of ended connections' states to hold one more (it grows by doubling, and the room is asked before it does)?
-    /// What `try_add_conn` asks first, so that the probe of `room_for_conn` and the admission cannot differ.
-    fn room_for_closed_state(&self) -> bool {
-        let want = self.closed.len() + self.conns.len() + 1;
+    /// Make the room for the vector of ended connections' states to hold one more (it grows by doubling, and the room is made before it does): a close
+    /// then allocates nothing.
+    fn reserve_closed_state(&mut self) -> Result<(), NoMemory> {
+        let want = self
+            .closed
+            .len()
+            .saturating_add(self.conns.len())
+            .saturating_add(1);
         if self.closed.capacity() >= want {
-            return true;
+            return Ok(());
         }
-        let target = want.max(2 * self.closed.capacity());
-        target
-            .checked_mul(core::mem::size_of::<C>())
-            .is_some_and(|bytes| HeapRoom.room(bytes))
+        let target = want.max(self.closed.capacity().saturating_mul(2));
+        self.closed
+            .try_reserve_exact(target.saturating_sub(self.closed.len()))
     }
 
     /// A connection whose held reply was delivered and that asked (`notify_unheld`), one at a time; one that ended is not among them. When
@@ -1089,11 +1023,18 @@ impl<C> Core<C> {
     /// reads gets a plain write). It is written at once and is never held: if the call has ended its handles went with the kernel's close, and if the
     /// client has no room or is gone, the handles are closed and the connection ends (a claim reply is only ever the answer to a request just read). A reply the kernel
     /// refuses for quota or memory is answered as [`Core::reply`] answers it.
-    pub fn reply_handles(&mut self, req: Req, bytes: Vec<u8>, handles: Vec<u64>) -> Sent {
+    pub fn reply_handles(
+        &mut self,
+        req: Req,
+        bytes: impl Into<FVec<u8>>,
+        handles: impl Into<FVec<u64>>,
+    ) -> Sent {
+        let bytes: FVec<u8> = bytes.into();
+        let handles: FVec<u64> = handles.into();
         self.flush();
         let Req { key, rid } = req;
         let Some(slot) = self.conns.get(key) else {
-            for h in handles {
+            for &h in handles.iter() {
                 sys::handle_close(h);
             }
             return Sent::Closed;
@@ -1113,14 +1054,14 @@ impl<C> Core<C> {
             }
             // (refused for quota or memory: the grant is undone and the request is answered with the status, as [`Core::reply`] does)
             Some(s @ (Status::NoMemory | Status::Quota)) => {
-                for h in handles {
+                for &h in handles.iter() {
                     sys::handle_close(h);
                 }
                 return self.refused(key, ch, rid, &bytes, s, true);
             }
             _ => {}
         }
-        for h in handles {
+        for &h in handles.iter() {
             sys::handle_close(h);
         }
         self.close_conn(key);
@@ -1197,11 +1138,7 @@ impl<C> Core<C> {
                 if sys::clock_get().saturating_sub(h.since) < self.hold_timeout =>
             {
                 // still no room: keep it, with its first `since`
-                if self
-                    .conns
-                    .rehold(&mut self.accounts, &mut HeapRoom, key, h)
-                    .is_err()
-                {
+                if self.conns.rehold(&mut self.accounts, key, h).is_err() {
                     self.close_conn(key);
                 } else {
                     self.watch_held(key, ch);
@@ -1237,7 +1174,8 @@ impl<C> Core<C> {
     /// End the connections whose reply has been held longer than the timeout (the client never reads).
     pub fn expire_held(&mut self) {
         let now = sys::clock_get();
-        for k in self.conns.expired(now, self.hold_timeout) {
+        // (the oldest first, one at a time: no list of them is made, so ending them allocates nothing)
+        while let Some(k) = self.conns.first_expired(now, self.hold_timeout) {
             if let Some(h) = self.conns.take_held(&mut self.accounts, k) {
                 if let Some(handle) = h.handle {
                     sys::handle_close(handle);
@@ -1286,24 +1224,16 @@ impl<C> Core<C> {
         }
         let (nb, nh) = (r.a1, r.a2);
         // (built without an abort: a heap that cannot hold the message or its handles ends this connection, and the server lives)
-        let mut handles: Vec<u64> = Vec::new();
-        let mut msg = Vec::new();
-        if handles.try_reserve_exact(nh).is_err() {
+        let (Ok(handles), Ok(msg)) = (
+            FVec::try_from_slice(&hs[..nh]),
+            FVec::try_from_slice(&self.rx[..nb]),
+        ) else {
             for &h in &hs[..nh] {
                 sys::handle_close(h);
             }
             self.close_conn(key);
             return Read::Ended;
-        }
-        handles.extend_from_slice(&hs[..nh]);
-        if msg.try_reserve_exact(nb).is_err() {
-            for &h in &handles {
-                sys::handle_close(h);
-            }
-            self.close_conn(key);
-            return Read::Ended;
-        }
-        msg.extend_from_slice(&self.rx[..nb]);
+        };
         // (a request of a `channel_call` came with the kernel's reply id, `a3`: the token its reply is made with)
         Read::Msg(msg, handles, r.a3 as u64)
     }
@@ -1339,15 +1269,12 @@ pub fn answer(ch: u64, rid: u64, bytes: &[u8], handles: &[u64]) -> crate::Ret {
 }
 
 /// A copy that reports running out of memory instead of aborting the server.
-pub fn try_copy(src: &[u8]) -> Option<Vec<u8>> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(src.len()).ok()?;
-    v.extend_from_slice(src);
-    Some(v)
+pub fn try_copy(src: &[u8]) -> Option<FVec<u8>> {
+    FVec::try_from_slice(src).ok()
 }
 
 /// Hand one request to the server (the loop's, or a server outside it that keeps its own `Core`).
-pub fn dispatch<S: Service>(service: &mut S, req: Req, msg: Vec<u8>, handles: &[u64]) {
+pub fn dispatch<S: Service>(service: &mut S, req: Req, msg: FVec<u8>, handles: &[u64]) {
     service.request(req, &msg, handles);
 }
 

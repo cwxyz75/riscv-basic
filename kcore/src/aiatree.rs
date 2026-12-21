@@ -30,38 +30,14 @@ pub struct Aia {
     pub dropped: Vec<u32>,
 }
 
-/// The first cell of a property of this node or, failing that, of the nearest ancestor that has it (how `interrupt-parent` is inherited).
+/// The first cell of a property of this node or, failing that, of the nearest ancestor that has it (how `interrupt-parent` is inherited): `kshared`'s reader
+/// over the parsed nodes.
 pub(crate) fn inherited(nodes: &[Node], n: &Node, name: &str) -> Option<u32> {
-    if let Some(v) = n.cells(name).first() {
-        return Some(*v);
-    }
-    let mut path = n.path.as_str();
-    while let Some(slash) = path.rfind('/') {
-        path = &path[..slash];
-        let want = if path.is_empty() { "/" } else { path };
-        let ancestor = nodes.iter().find(|x| x.path == want)?;
-        if let Some(v) = ancestor.cells(name).first() {
-            return Some(*v);
-        }
-        // an interrupt controller or an interrupt nexus above the device is its own interrupt domain: the root's parent is not the device's
-        if ancestor.prop("interrupt-controller").is_some()
-            || ancestor.prop("interrupt-map").is_some()
-        {
-            return None;
-        }
-        if path.is_empty() {
-            return None; // the root was the last place to look
-        }
-    }
-    None
+    crate::fdt::inherited(&crate::fdt::Nodes(nodes), n, name)
 }
 
 pub(crate) fn phandle(n: &Node) -> Option<u32> {
-    // (`linux,phandle` is the older spelling of the same property)
-    n.cells("phandle")
-        .first()
-        .copied()
-        .or_else(|| n.cells("linux,phandle").first().copied())
+    crate::fdt::phandle(n)
 }
 
 /// Find the supervisor-domain APLIC (the one without children, with `msi-parent`: message-signalled delivery needs an IMSIC) and what goes

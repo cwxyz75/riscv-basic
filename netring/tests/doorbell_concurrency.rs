@@ -6,8 +6,8 @@
 //!   RUSTFLAGS="--cfg shuttle" cargo test -p netring --release --test doorbell_concurrency
 #![cfg(any(loom, shuttle))]
 
-use kcore::ring::{announce, withdraw};
-use kcore::sync::{AtomicU32, Ordering};
+use kshared::ring::{announce, withdraw};
+use kshared::sync::{AtomicU32, Ordering};
 use netring::{must_signal, Entry, Mem, Ring, RingId, CAPACITY};
 
 #[cfg(loom)]
@@ -24,7 +24,7 @@ impl Mem for Shm {
         self.0[off / 4].store(v, Ordering::Release)
     }
     fn fence(&self) {
-        kcore::sync::fence(Ordering::SeqCst)
+        kshared::sync::fence(Ordering::SeqCst)
     }
 }
 

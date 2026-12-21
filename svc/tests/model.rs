@@ -1,7 +1,11 @@
 //! The service core against an independent reference: usage is recomputed from the list of live
 //! connections and held replies after every step (never kept incrementally), and every refusal must be
 //! exactly the one the limits along the chain demand.
-use svc::{AccountId, Accounts, Always, ConnTable, Limits, Refuse, ACCOUNT_BYTES, ROOT};
+use falloc::FVec;
+use svc::{AccountId, Accounts, ConnTable, Limits, Refuse, ACCOUNT_BYTES, ROOT};
+
+#[global_allocator]
+static A: failalloc::Failing = failalloc::Failing;
 
 struct Rng(u64);
 impl Rng {
@@ -18,21 +22,38 @@ impl Rng {
     }
 }
 
-/// A heap that says no at random, and remembers that it was asked and what it said.
-struct FakeRoom {
+static REFUSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The real heap, made to say no at random (FA4): `Injector::run` arms the failing allocator around one operation with the k-th allocation of it
+/// refused (for a random small k), one run in `one_in` (0: never). An operation that never reaches its k-th allocation succeeds, and one that does
+/// answers `NoMemory` and must have changed nothing, which the recomputation of the books after the step checks.
+struct Injector {
     rng: Rng,
-    /// One in this many questions is refused (0: never).
     one_in: u64,
-    asked: bool,
-    said_no: bool,
+    /// The last run had an allocation refused (and answered anyway: it need not have been reached).
+    armed_fail: bool,
 }
 
-impl svc::Room for FakeRoom {
-    fn room(&mut self, _bytes: usize) -> bool {
-        self.asked = true;
-        self.said_no = self.one_in != 0 && self.rng.below(self.one_in) == 0;
-        !self.said_no
+impl Injector {
+    fn run<R>(&mut self, op: impl FnOnce() -> R) -> R {
+        self.armed_fail = self.one_in != 0 && self.rng.below(self.one_in) == 0;
+        failalloc::start(if self.armed_fail {
+            1 + self.rng.below(4) as usize
+        } else {
+            0
+        });
+        failalloc::arm();
+        let r = op();
+        failalloc::disarm();
+        failalloc::start(0);
+        r
     }
+}
+
+fn fvec(n: usize) -> FVec<u8> {
+    let mut v = FVec::try_with_capacity(n).unwrap();
+    v.try_resize(n, 7).unwrap();
+    v
 }
 
 /// The reference, written from the rules and sharing no code with `svc`: accounts as (parent, normalised limits, alive, depth), and
@@ -128,7 +149,7 @@ fn random_walk_against_the_reference() {
         // (half of the seeds run on a pool with no limit of its own, where only the heap and the depth bound anything)
         let pool = if seed % 2 == 0 { NONE } else { pool };
         let one_in = [0, 7, 3][(seed % 3) as usize];
-        let mut acc = Accounts::new(pool);
+        let mut acc = Accounts::new(pool).unwrap();
         let mut table: ConnTable<u32> = ConnTable::new();
         let mut m = Model::default();
         // (an independent reference for the hold index: when each held connection was first held)
@@ -136,11 +157,10 @@ fn random_walk_against_the_reference() {
         m.accts.push((None, pool, true, 1));
         for step in 0..300 {
             let live = m.live_accts();
-            let fr = |rng: &mut Rng| FakeRoom {
+            let mut inj = Injector {
                 rng: Rng(rng.next() | 1),
                 one_in,
-                asked: false,
-                said_no: false,
+                armed_fail: false,
             };
             match rng.below(9) {
                 0 => {
@@ -164,29 +184,25 @@ fn random_walk_against_the_reference() {
                         stream_bytes: u64::MAX,
                         file_bytes: u32::MAX,
                     };
-                    let mut room = fr(&mut rng);
-                    let r = acc.open(&mut room, AccountId(parent), lim_);
+                    let r = inj.run(|| acc.open(AccountId(parent), lim_));
                     let depth = m.accts[parent as usize].3;
                     let over = |l: u32, r: u32| l != u32::MAX && l > r;
                     if depth >= 16 {
                         assert_eq!(r, Err(Refuse::Quota), "seed {seed} step {step}: depth");
-                        assert!(!room.asked);
                     } else if over(lim_.conns, pc)
                         || over(lim_.held_bytes, ph)
                         || over(lim_.inflight, pi)
                     {
                         assert_eq!(r, Err(Refuse::Invalid), "seed {seed} step {step}: looser");
-                        assert!(!room.asked);
                     } else if !m.can(parent, 0, ACCOUNT_BYTES) {
                         assert_eq!(r, Err(Refuse::Quota), "seed {seed} step {step}: record");
-                        assert!(!room.asked);
-                    } else if room.said_no {
-                        assert_eq!(r, Err(Refuse::NoMemory), "seed {seed} step {step}");
-                    } else {
+                    } else if r == Err(Refuse::NoMemory) {
                         assert!(
-                            room.asked,
-                            "seed {seed} step {step}: an admission asks the heap"
+                            inj.armed_fail,
+                            "seed {seed} step {step}: no failure was made"
                         );
+                        REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    } else {
                         let id = r.unwrap_or_else(|e| panic!("seed {seed} step {step}: {e:?}"));
                         // (what equals the least limit above it is stored as none of its own)
                         let norm = |l: u32, r: u32| if l == r { u32::MAX } else { l };
@@ -209,18 +225,16 @@ fn random_walk_against_the_reference() {
                 1..=3 => {
                     let a = live[rng.below(live.len() as u64) as usize];
                     let want = m.can(a, 1, 0);
-                    let mut room = fr(&mut rng);
-                    let r = table.insert(&mut acc, &mut room, AccountId(a), a);
+                    let r = inj.run(|| table.insert(&mut acc, AccountId(a), a));
                     if !want {
                         assert_eq!(r, Err(Refuse::Quota), "seed {seed} step {step}: conn");
-                        assert!(!room.asked);
-                    } else if room.said_no {
-                        assert_eq!(r, Err(Refuse::NoMemory), "seed {seed} step {step}");
-                    } else {
+                    } else if r == Err(Refuse::NoMemory) {
                         assert!(
-                            room.asked,
-                            "seed {seed} step {step}: an admission asks the heap"
+                            inj.armed_fail,
+                            "seed {seed} step {step}: no failure was made"
                         );
+                        REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    } else {
                         m.conns.push((r.expect("admitted"), a, None));
                     }
                 }
@@ -234,17 +248,19 @@ fn random_walk_against_the_reference() {
                     let i = rng.below(m.conns.len() as u64) as usize;
                     let (k, a, held) = m.conns[i];
                     let n = 1 + rng.below(1500) as usize;
-                    let mut room = fr(&mut rng);
-                    let r = table.hold(&mut acc, &mut room, k, vec![7; n], None, step);
+                    let bytes = fvec(n);
+                    let r = inj.run(|| table.hold(&mut acc, k, bytes, None, step));
                     if held.is_some() {
                         assert_eq!(r, Err(Refuse::Invalid));
                     } else if !m.can(a, 0, n as u32) {
                         assert_eq!(r, Err(Refuse::Quota), "seed {seed} step {step}: held");
-                        assert!(!room.asked);
-                    } else if room.said_no {
-                        assert_eq!(r, Err(Refuse::NoMemory), "seed {seed} step {step}");
+                    } else if r == Err(Refuse::NoMemory) {
+                        assert!(
+                            inj.armed_fail,
+                            "seed {seed} step {step}: no failure was made"
+                        );
+                        REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     } else {
-                        assert!(room.asked, "seed {seed} step {step}: a hold asks the heap");
                         assert!(r.is_ok());
                         m.conns[i].2 = Some(n);
                         since.insert(k, step);
@@ -262,7 +278,7 @@ fn random_walk_against_the_reference() {
                     if let Some(h) = h {
                         if rng.below(2) == 0 {
                             table
-                                .rehold(&mut acc, &mut Always, k, h)
+                                .rehold(&mut acc, k, h)
                                 .expect("what was just released fits again");
                             m.conns[i].2 = was;
                             since.insert(k, first.unwrap());
@@ -272,7 +288,17 @@ fn random_walk_against_the_reference() {
                 7 => {
                     // expiry: exactly the holds older than the timeout
                     let now = step + 50;
-                    let mut got = table.expired(now, 30);
+                    // (the keys whose hold is older than the timeout: ended one at a time, oldest first, as the server does, and held again after)
+                    let mut got = vec![];
+                    let mut probe = Vec::new();
+                    while let Some(k) = table.first_expired(now, 30) {
+                        got.push(k);
+                        let h = table.take_held(&mut acc, k).expect("held");
+                        probe.push((k, h));
+                    }
+                    for (k, h) in probe {
+                        table.rehold(&mut acc, k, h).expect("fits again");
+                    }
                     got.sort_unstable();
                     let want: Vec<u64> = since
                         .iter()
@@ -286,20 +312,23 @@ fn random_walk_against_the_reference() {
                         "seed {seed} step {step}: the first expiry"
                     );
                     assert_eq!(
-                        table.held_keys().len(),
+                        table.held_keys().count(),
                         since.len(),
                         "seed {seed} step {step}: the holds"
                     );
                     assert!(got.iter().all(|k| table.is_held(*k)));
-                    let held_keys = table.held_keys();
+                    let held_keys: Vec<u64> = table.held_keys().collect();
                     assert!(got.iter().all(|k| held_keys.contains(k)));
                     // the loop's deadline for ending connections: the first instant at which something has expired
                     match table.next_expiry(30) {
                         None => assert!(held_keys.is_empty(), "seed {seed} step {step}"),
                         Some(t) => {
-                            assert!(!table.expired(t, 30).is_empty(), "seed {seed} step {step}");
                             assert!(
-                                table.expired(t - 1, 30).is_empty(),
+                                table.first_expired(t, 30).is_some(),
+                                "seed {seed} step {step}"
+                            );
+                            assert!(
+                                table.first_expired(t - 1, 30).is_none(),
                                 "seed {seed} step {step}"
                             );
                         }
@@ -347,7 +376,8 @@ fn random_walk_against_the_reference() {
             assert_eq!(table.len(), m.conns.len());
         }
         // everything released: nothing is charged anywhere
-        for k in table.keys() {
+        let all: Vec<u64> = table.keys().collect();
+        for k in all {
             table.remove(&mut acc, k);
         }
         // ... and the accounts, deepest first: their records come back too
@@ -367,6 +397,14 @@ fn random_walk_against_the_reference() {
 }
 
 #[test]
+fn the_walk_was_refused_memory_at_random() {
+    // (runs after the walk in no order: the walk is its own test, so run a short one here to see the injection bites)
+    let before = REFUSED.load(std::sync::atomic::Ordering::Relaxed);
+    random_walk_against_the_reference();
+    assert!(REFUSED.load(std::sync::atomic::Ordering::Relaxed) > before);
+}
+
+#[test]
 fn inflight_and_violations_and_keys() {
     let mut acc = Accounts::new(Limits {
         conns: 4,
@@ -374,10 +412,10 @@ fn inflight_and_violations_and_keys() {
         inflight: 2,
         stream_bytes: u64::MAX,
         file_bytes: u32::MAX,
-    });
+    })
+    .unwrap();
     let child = acc
         .open(
-            &mut Always,
             ROOT,
             Limits {
                 conns: 2,
@@ -413,14 +451,13 @@ fn inflight_and_violations_and_keys() {
     );
     // keys are never reused while the server runs
     let mut t: ConnTable<()> = ConnTable::new();
-    let a = t.insert(&mut acc, &mut Always, ROOT, ()).unwrap();
+    let a = t.insert(&mut acc, ROOT, ()).unwrap();
     t.remove(&mut acc, a);
-    let b = t.insert(&mut acc, &mut Always, ROOT, ()).unwrap();
+    let b = t.insert(&mut acc, ROOT, ()).unwrap();
     assert_ne!(a, b);
     // a looser child is refused; an unknown account is reported
     assert_eq!(
         acc.open(
-            &mut Always,
             child,
             Limits {
                 conns: 3,
@@ -434,7 +471,6 @@ fn inflight_and_violations_and_keys() {
     );
     assert_eq!(
         acc.open(
-            &mut Always,
             AccountId(99),
             Limits {
                 conns: 1,

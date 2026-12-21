@@ -16,6 +16,7 @@ use abi::status::Status;
 use abi::Handle;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use falloc::Reserved;
 
 /// One queued message: bytes, and the handles that travel with it (each holding a
 /// reference to its object).
@@ -328,7 +329,7 @@ impl Channel {
             .free_cost
             .saturating_add(m.cost().saturating_sub(m.charged()));
         self.queued_handles = self.queued_handles.saturating_add(m.handles.len());
-        self.queue.insert_reserved(m.serial, m);
+        self.queue.insert_reserved(m.serial, m).reserved();
     }
 
     /// Take the message `serial` out of the queue. Allocates nothing.
@@ -822,7 +823,7 @@ impl PortObj {
         let i = self.take_slot_raw(item);
         if let Some(k) = key {
             if let Some(m) = self.keys.as_mut() {
-                m.insert_reserved(k, i);
+                m.insert_reserved(k, i).reserved();
             }
         }
         i
@@ -844,14 +845,16 @@ impl PortObj {
             }
             return i;
         }
-        self.slots.push(PortSlot {
-            item,
-            prev: NIL,
-            next: NIL,
-            listed: false,
-            link: NIL,
-            gen: 0,
-        });
+        self.slots
+            .try_push(PortSlot {
+                item,
+                prev: NIL,
+                next: NIL,
+                listed: false,
+                link: NIL,
+                gen: 0,
+            })
+            .reserved();
         u32::try_from(self.slots.len().saturating_sub(1)).unwrap_or(NIL)
     }
 
@@ -3560,7 +3563,8 @@ fn call_made(
     if let Some(KObj::Channel(mc)) = me.and_then(|s| s.obj.as_mut()) {
         mc.next_call = tag.id.saturating_add(1);
         mc.calls
-            .insert_reserved(tag.id, CallRec::new(tag.tid, tag.call_no, serial, via));
+            .insert_reserved(tag.id, CallRec::new(tag.tid, tag.call_no, serial, via))
+            .reserved();
         st.arrived = Some(Arrival::Call(tag.id));
     }
 }

@@ -27,6 +27,29 @@ type Test = (&'static str, fn() -> Outcome);
 const BAD: u64 = 0x7777_0001; // a handle value nobody was ever given
 const KERNEL_ADDR: usize = 0xffff_ffff_8020_0000;
 
+/// A startup message from vectors (what the tests build): each string is made with a fallible call and a refusal fails the test.
+fn startup_of_vecs(
+    args: Vec<Vec<u8>>,
+    env: Vec<Vec<u8>>,
+    namespace: Vec<(Vec<u8>, u32)>,
+    roles: Vec<(Role, u32)>,
+) -> Startup {
+    let mut s = Startup::default();
+    for a in &args {
+        s.push_arg(a).unwrap();
+    }
+    for e in &env {
+        s.push_env(e).unwrap();
+    }
+    for (p, i) in &namespace {
+        s.push_namespace(p, *i).unwrap();
+    }
+    for &(r, i) in &roles {
+        s.push_role(r, i).unwrap();
+    }
+    s
+}
+
 fn st(r: Ret) -> Option<S> {
     r.status()
 }
@@ -2531,7 +2554,7 @@ extern "C" fn covered_starter(_: usize) -> ! {
 }
 
 /// One round with a process started while its exception channel is installed: its first thread's fault reaches the channel.
-fn covered_start_round(image: &kcore::elf::Image, bytes: &[u8]) -> Outcome {
+fn covered_start_round(image: &kshared::elf::Image, bytes: &[u8]) -> Outcome {
     let p = proc_create()?;
     let (entry, stack_top) =
         rt::spawn::map_image(p, image, bytes, 0).map_err(|_| detail("map the image"))?;
@@ -2581,7 +2604,7 @@ fn a_thread_spawned_during_a_process_channel_install_is_covered() -> Outcome {
     let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
     let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
     let parsed =
-        kcore::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
+        kshared::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     for _ in 0..ROUNDS {
         covered_spawn_round()?;
         covered_start_round(&parsed, &bytes)?;
@@ -12357,7 +12380,7 @@ fn launch_image_with(
     let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
     let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
     let parsed =
-        kcore::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
+        kshared::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     let proc = if job == 0 {
         proc_create()?
     } else {
@@ -14946,6 +14969,8 @@ fn killed_fence_sleeper_leaves_the_family_list() -> Outcome {
     let mut writers: Vec<Option<FPeer>> = Vec::new();
     let mut mappers = Vec::new();
     let (mut seen, mut runs) = (false, 0);
+    // (what each run saw, for the failure's message: a run that ends with no proof says how it ended, and a red CI boot is all there is to read)
+    let mut trail = String::new();
     let run = (|| -> Outcome {
         for _ in 0..2 * RUNS {
             writers.push(Some(start_fpeer(v, 3)?));
@@ -14978,6 +15003,7 @@ fn killed_fence_sleeper_leaves_the_family_list() -> Outcome {
                 }
             }
             inv_sleep(20);
+            let sent_at = sys::clock_get();
             let walker = fw_start(v, 5)?;
             let deadline = sys::clock_get() + 20_000;
             let mut asleep = false;
@@ -14989,12 +15015,15 @@ fn killed_fence_sleeper_leaves_the_family_list() -> Outcome {
                 inv_sleep(1);
             }
             let mut outcome = Ok(());
+            let walk_done_at_look = FW_DONE.load(Ordering::SeqCst) != 0;
+            let mut linked_after = u64::MAX;
             if asleep {
                 // W1 is killed while both sleep on the fence: it leaves the list by itself and its process ends; W2 is still linked unless the walk ended
                 if let Some(w1) = writers[2 * r].take() {
                     sys::process_kill(w1.proc, 0);
                     let ended = wait_ended(w1.proc, 10_000);
                     let linked = sys::debug_stat(373);
+                    linked_after = linked as u64;
                     w1.end();
                     outcome = ended.and_then(|()| {
                         ensure!(
@@ -15006,9 +15035,18 @@ fn killed_fence_sleeper_leaves_the_family_list() -> Outcome {
                     seen = linked == 1;
                 }
             }
+            let walk_done_after_kill = FW_DONE.load(Ordering::SeqCst) != 0;
             while FW_DONE.load(Ordering::SeqCst) == 0 && sys::clock_get() < deadline {
                 inv_sleep(1);
             }
+            let _ = core::fmt::Write::write_fmt(
+                &mut trail,
+                format_args!(
+                    " [run {runs}: both asleep {asleep}, walk done at that look {walk_done_at_look}, linked after the kill {}, walk done after the kill {walk_done_after_kill}, {} ms]",
+                    if linked_after == u64::MAX { -1 } else { linked_after as i64 },
+                    sys::clock_get().saturating_sub(sent_at)
+                ),
+            );
             fw_end(walker);
             for w in writers[2 * r..2 * r + 2].iter_mut() {
                 if let Some(w) = w.take() {
@@ -15037,7 +15075,7 @@ fn killed_fence_sleeper_leaves_the_family_list() -> Outcome {
         }
         ensure!(
             seen,
-            "in {runs} runs the killed writer was never seen gone from the list with the other writer still asleep on the fence"
+            "in {runs} runs the killed writer was never seen gone from the list with the other writer still asleep on the fence:{trail}"
         );
         println!(
             "killed fence sleeper: left the family's list in run {runs}, the other writer still asleep on the fence"
@@ -15902,7 +15940,7 @@ fn a_fork_with_100000_handles_works() -> Outcome {
     let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
     let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
     let parsed =
-        kcore::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
+        kshared::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     let t = proc_create()?;
     let (entry, stack_top) = rt::spawn::map_image(t, &parsed, &bytes, 0)
         .map_err(|_| detail("map the image into the clone"))?;
@@ -16938,7 +16976,7 @@ fn memd_call(
     payload: &[u8],
     hs: &[u64],
 ) -> Result<(i32, Vec<u8>), Detail> {
-    let req = proto::memd::encode_request(txid, op, payload);
+    let req = proto::memd::encode_request(txid, op, payload).unwrap();
     ensure_eq!(
         st(sys::channel_write(
             ch,
@@ -17009,15 +17047,17 @@ impl MemdRig {
         sys::handle_close(root);
         let (ctl, ctl_theirs) = channel()?;
         let (attach, attach_theirs) = channel()?;
-        let s = Startup {
-            args: vec![b"memd".to_vec()],
-            roles: vec![
+        let s = Startup::with(
+            &[b"memd"],
+            &[],
+            &[],
+            &[
                 (Role::Resource, 0),
                 (Role::MemdControl, 1),
                 (Role::MemdAttach, 2),
             ],
-            ..Startup::default()
-        };
+        )
+        .unwrap();
         let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
         let proc = image
             .spawn_in(&bytes, &[res, ctl_theirs, attach_theirs], job)
@@ -17132,15 +17172,13 @@ fn start_committer(job: u64, pages: u64) -> Result<(u64, u64), Detail> {
     let out_w_child = weaker(out_w, Rights::WRITE.0 | Rights::WAIT.0 | Rights::TRANSFER.0)?;
     sys::handle_close(in_r);
     sys::handle_close(out_w);
-    let s = Startup {
-        args: vec![
-            b"hello".to_vec(),
-            b"commit".to_vec(),
-            format!("{pages}").into_bytes(),
-        ],
-        roles: vec![(Role::Stdin, 0), (Role::Stdout, 1)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"hello", b"commit", &format!("{pages}").into_bytes()],
+        &[],
+        &[],
+        &[(Role::Stdin, 0), (Role::Stdout, 1)],
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn_in(&bytes, &[in_r_child, out_w_child], job)
@@ -19728,7 +19766,9 @@ impl FakeDisk {
                 sector_size: 512,
                 read_only: false,
                 max_io: blk::CHANNEL_IO_SECTORS,
-            }),
+            })
+            .unwrap()
+            .to_vec(),
             blk::Op::Flush => Vec::new(),
             blk::Op::Read { sector, count } => {
                 if FAKE_HOLD.load(Ordering::SeqCst) {
@@ -19737,14 +19777,17 @@ impl FakeDisk {
                     return true;
                 }
                 let Some(data) = self.read(sector, count) else {
-                    self.reply(rid, &blk::encode_reply(req.txid, blk::Status::IoError, &[]));
+                    self.reply(
+                        rid,
+                        &blk::encode_reply(req.txid, blk::Status::IoError, &[]).unwrap(),
+                    );
                     return true;
                 };
                 data
             }
             blk::Op::Write { sector, data, .. } => {
                 let st = self.write(sector, data);
-                self.reply(rid, &blk::encode_reply(req.txid, st, &[]));
+                self.reply(rid, &blk::encode_reply(req.txid, st, &[]).unwrap());
                 return true;
             }
             blk::Op::Attach { data_bytes } => {
@@ -19759,7 +19802,7 @@ impl FakeDisk {
                 }
                 *ring = Some(new);
                 let body = blk::MAX_IO_SECTORS.to_le_bytes();
-                let reply = blk::encode_reply(req.txid, blk::Status::Ok, &body);
+                let reply = blk::encode_reply(req.txid, blk::Status::Ok, &body).unwrap();
                 // (the reply carries the ring's handle: a refused reply other than CALLER_GONE leaves it ours)
                 let st = rt::service::answer(self.ch, rid, &reply, &[theirs]).status;
                 if st != 0 && st != S::CallerGone.code() {
@@ -19768,7 +19811,10 @@ impl FakeDisk {
                 return true;
             }
         };
-        self.reply(rid, &blk::encode_reply(req.txid, blk::Status::Ok, &body));
+        self.reply(
+            rid,
+            &blk::encode_reply(req.txid, blk::Status::Ok, &body).unwrap(),
+        );
         true
     }
 
@@ -19858,7 +19904,7 @@ impl FakeDisk {
                                     let data = self.read(sector, count).unwrap_or_default();
                                     self.reply(
                                         rid,
-                                        &blk::encode_reply(txid, blk::Status::Ok, &data),
+                                        &blk::encode_reply(txid, blk::Status::Ok, &data).unwrap(),
                                     );
                                 }
                             }
@@ -20017,11 +20063,13 @@ fn fsd_on(blk: u64) -> Result<(u64, Fs, u64), Detail> {
         len,
     };
     let (mine, theirs) = channel()?;
-    let s = Startup {
-        args: vec![b"fsd".to_vec()],
-        roles: vec![(Role::ServiceFs, 0), (Role::BlockDevice, 1)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"fsd"],
+        &[],
+        &[],
+        &[(Role::ServiceFs, 0), (Role::BlockDevice, 1)],
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let root = root_job()?;
     let fj = job(root, u64::MAX, u64::MAX, u64::MAX);
@@ -20317,16 +20365,18 @@ fn proc_meminfo_shows_commit_cache_and_swap() -> Outcome {
         "duplicate",
     )?
     .a1 as u64;
-    let s = Startup {
-        args: vec![b"procd".to_vec()],
-        roles: vec![
+    let s = Startup::with(
+        &[b"procd"],
+        &[],
+        &[],
+        &[
             (Role::ServiceFs, 0),
             (Role::Job, 1),
             (Role::ServiceProc, 2),
             (Role::ServiceMemd, 3),
         ],
-        ..Startup::default()
-    };
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let pd = image
         .spawn_in(&bytes, &[root_theirs, jh, ctl_theirs, for_procd], sess)
@@ -20428,11 +20478,7 @@ fn procd_lists_more_than_256_programs() -> Outcome {
             offset: off,
             len,
         };
-        let s = Startup {
-            args: vec![name.to_vec()],
-            roles,
-            ..Startup::default()
-        };
+        let s = Startup::with(&[name], &[], &[], &roles).unwrap();
         let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
         image.spawn(&bytes, hs).map_err(|e| {
             let mut d = Detail::new();
@@ -20484,7 +20530,7 @@ fn procd_lists_more_than_256_programs() -> Outcome {
             .read_dir()
             .map_err(|e| msg_e(e, line!()))?
             .into_iter()
-            .map(|e| e.name)
+            .map(|e| e.name.to_vec())
             .collect())
     };
     ensure!(
@@ -20575,11 +20621,7 @@ fn a_foreground_set_larger_than_one_message_is_ended_by_ctrl_c() -> Outcome {
             offset: off,
             len,
         };
-        let s = Startup {
-            args: vec![name.to_vec()],
-            roles,
-            ..Startup::default()
-        };
+        let s = Startup::with(&[name], &[], &[], &roles).unwrap();
         let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
         image.spawn(&bytes, hs).map_err(|e| {
             let mut d = Detail::new();
@@ -20617,7 +20659,7 @@ fn a_foreground_set_larger_than_one_message_is_ended_by_ctrl_c() -> Outcome {
         for &i in of {
             hs.push(weaker(children[i as usize], rights)?);
         }
-        let req = pc::encode(txid, what);
+        let req = pc::encode(txid, what).unwrap();
         ensure_eq!(
             st(sys::channel_write(
                 ctl,
@@ -20712,11 +20754,7 @@ fn spawn_boot_program(name: &[u8], roles: Vec<(Role, u32)>, hs: &[u64]) -> Resul
         offset: off,
         len,
     };
-    let s = Startup {
-        args: vec![name.to_vec()],
-        roles,
-        ..Startup::default()
-    };
+    let s = Startup::with(&[name], &[], &[], &roles).unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     image.spawn(&bytes, hs).map_err(|e| {
         let mut d = Detail::new();
@@ -20938,7 +20976,7 @@ fn a_hangup_ends_the_console_when_the_foreground_has_ended() -> Outcome {
             procs.0.push(c);
             kids.push(c);
         }
-        let req = pc::encode(7000, pc::Control::SetForeground);
+        let req = pc::encode(7000, pc::Control::SetForeground).unwrap();
         let hs: Vec<u64> = kids
             .iter()
             .map(|&k| weaker(k, rights))
@@ -20965,7 +21003,7 @@ fn a_hangup_ends_the_console_when_the_foreground_has_ended() -> Outcome {
         Ok((consoled, ctl, term, kids))
     };
     let hangup = |term: u64| -> Outcome {
-        let m = pc::term::encode(7001, pc::term::OP_HANGUP);
+        let m = pc::term::encode(7001, pc::term::OP_HANGUP).unwrap();
         ensure_eq!(
             st(sys::channel_write(
                 term,
@@ -33537,12 +33575,10 @@ fn programs_are_refused_unless_their_abi_fits() -> Outcome {
         (0, major as usize, minor as usize),
         "sys_abi_version"
     );
-    let startup = Startup {
-        args: vec![b"hello".to_vec()],
-        ..Startup::default()
-    }
-    .encode_inline()
-    .map_err(|_| msg_at(line!()))?;
+    let startup = Startup::with(&[b"hello"], &[], &[], &[])
+        .unwrap()
+        .encode_inline()
+        .map_err(|_| msg_at(line!()))?;
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     sys::handle_close(root);
@@ -33557,7 +33593,7 @@ fn programs_are_refused_unless_their_abi_fits() -> Outcome {
     };
     let before = counts()?;
     let parsed =
-        kcore::elf::parse(&image).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
+        kshared::elf::parse(&image).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     // (the patched fields: the major word at 20 of the note, the minor word at 24, the type at 8)
     for (what, field, bytes) in [
         ("major + 1", 20usize, major.wrapping_add(1).to_le_bytes()),
@@ -33565,7 +33601,7 @@ fn programs_are_refused_unless_their_abi_fits() -> Outcome {
         ("minor + 1", 24, minor.wrapping_add(1).to_le_bytes()),
         ("no note", 8, 0x7f7f_7f7fu32.to_le_bytes()),
     ] {
-        let mut copy = image.clone();
+        let mut copy = image.to_vec();
         copy[at + field..at + field + 4].copy_from_slice(&bytes);
         let r = rt::spawn::spawn_in(&copy, &startup, &[], j);
         ensure!(
@@ -33667,12 +33703,12 @@ fn start_hello(args: &[&[u8]]) -> Result<(u64, u64, u64), Detail> {
     let out_w_child = weaker(out_w, Rights::WRITE.0 | Rights::WAIT.0 | Rights::TRANSFER.0)?;
     sys::handle_close(in_r);
     sys::handle_close(out_w);
-    let s = Startup {
-        args: args.iter().map(|a| a.to_vec()).collect(),
-        env: vec![],
-        namespace: vec![],
-        roles: vec![(Role::Stdin, 0), (Role::Stdout, 1)],
-    };
+    let s = startup_of_vecs(
+        args.iter().map(|a| a.to_vec()).collect(),
+        vec![],
+        vec![],
+        vec![(Role::Stdin, 0), (Role::Stdout, 1)],
+    );
     send_startup(mine, &s, &[in_r_child, out_w_child])?;
     Ok((p, in_w, out_r))
 }
@@ -33781,12 +33817,12 @@ fn hello_hogs_in_a_job(mode: &[u8], touch: bool, pages: u64) -> Result<(u64, u64
     if touch {
         args.push(b"touch".to_vec());
     }
-    let s = Startup {
+    let s = startup_of_vecs(
         args,
-        env: vec![],
-        namespace: vec![],
-        roles: vec![(Role::Stdin, 0), (Role::Stdout, 1)],
-    };
+        vec![],
+        vec![],
+        vec![(Role::Stdin, 0), (Role::Stdout, 1)],
+    );
     send_startup(mine, &s, &[in_r, out_w])?;
     wait_ended(p, 120_000)?;
     let blocks = sys::process_exit_code(p).a1 as i64;
@@ -33868,12 +33904,13 @@ fn an_rt_programs_allocator_is_refused_at_its_jobs_limit_not_a_fault() -> Outcom
     let (p, mine) = launch_image_in(image, 0, j)?;
     let (in_w, in_r) = socket()?;
     let (out_r, out_w) = socket()?;
-    let s = Startup {
-        args: vec![b"hello".to_vec(), b"hog".to_vec(), b"touch".to_vec()],
-        env: vec![],
-        namespace: vec![],
-        roles: vec![(Role::Stdin, 0), (Role::Stdout, 1)],
-    };
+    let s = Startup::with(
+        &[b"hello", b"hog", b"touch"],
+        &[],
+        &[],
+        &[(Role::Stdin, 0), (Role::Stdout, 1)],
+    )
+    .unwrap();
     send_startup(mine, &s, &[in_r, out_w])?;
     wait_ended(p, 30_000)?;
     let blocks = sys::process_exit_code(p).a1 as i64;
@@ -34151,11 +34188,13 @@ fn start_launcher_with_jobs_limited(
         "dup the programs' job",
     )?
     .a1 as u64;
-    let s = Startup {
-        args: vec![b"launcher".to_vec()],
-        roles: vec![(Role::ServiceLaunch, 0), (Role::Job, 1)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"launcher"],
+        &[],
+        &[],
+        &[(Role::ServiceLaunch, 0), (Role::Job, 1)],
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn(&bytes, &[theirs, theirs_jobs])
@@ -34198,15 +34237,17 @@ fn start_launcher_rig() -> Result<LauncherRig, Detail> {
         "dup the programs' job",
     )?
     .a1 as u64;
-    let s = Startup {
-        args: vec![b"launcher".to_vec()],
-        roles: vec![
+    let s = Startup::with(
+        &[b"launcher"],
+        &[],
+        &[],
+        &[
             (Role::ServiceLaunch, 0),
             (Role::Job, 1),
             (Role::ServiceLaunchSecond, 2),
         ],
-        ..Startup::default()
-    };
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let lp = image
         .spawn_in(&bytes, &[theirs, theirs_jobs, theirs2], own)
@@ -34348,13 +34389,14 @@ fn hello_startup(args: &[&[u8]]) -> Result<(Vec<u8>, u64, u64, u64, u64), Detail
     let out_w_child = weaker(out_w, Rights::WRITE.0 | Rights::WAIT.0 | Rights::TRANSFER.0)?;
     sys::handle_close(in_r);
     sys::handle_close(out_w);
-    let s = Startup {
-        args: args.iter().map(|a| a.to_vec()).collect(),
-        roles: vec![(Role::Stdin, 0), (Role::Stdout, 1)],
-        ..Startup::default()
-    };
+    let s = startup_of_vecs(
+        args.iter().map(|a| a.to_vec()).collect(),
+        vec![],
+        vec![],
+        vec![(Role::Stdin, 0), (Role::Stdout, 1)],
+    );
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-    Ok((bytes, in_w, in_r_child, out_r, out_w_child))
+    Ok((bytes.to_vec(), in_w, in_r_child, out_r, out_w_child))
 }
 
 fn launcher_spawns_a_program_from_the_boot_image() -> Outcome {
@@ -34645,6 +34687,21 @@ fn code<T, E: Into<i32>>(r: Result<T, E>) -> Option<i32> {
     r.err().map(Into::into)
 }
 
+/// An `FVec` of these bytes, to compare with what the runtime hands out.
+fn fv(b: &[u8]) -> falloc::FVec<u8> {
+    falloc::FVec::try_from_slice(b).unwrap()
+}
+
+/// An `FVec` of these handles, for `rt::startup::pack`.
+fn fv64(h: &[u64]) -> falloc::FVec<u64> {
+    falloc::FVec::try_from_slice(h).unwrap()
+}
+
+/// A read's bytes as a plain `Vec`, to compare with the bytes a test expects (the runtime hands out `FVec`s).
+fn plain<E>(r: Result<falloc::FVec<u8>, E>) -> Result<Vec<u8>, E> {
+    r.map(|v| v.to_vec())
+}
+
 /// Start memfsd from the boot image: (process handle, a root connection with every right, the
 /// boot image VMO).
 fn start_memfsd() -> Result<(u64, Fs, u64), Detail> {
@@ -34676,12 +34733,12 @@ fn start_memfsd_env(job: Option<u64>, env: &[&str]) -> Result<(u64, Fs, u64), De
     };
     let (mine, theirs) = channel()?;
     let image_dup = ok(sys::handle_duplicate(bi, Rights::SAME.0), "dup")?.a1 as u64;
-    let s = Startup {
-        args: vec![b"memfsd".to_vec()],
-        env: env.iter().map(|e| e.as_bytes().to_vec()).collect(),
-        roles: vec![(Role::ServiceFs, 0), (Role::BootImage, 1)],
-        ..Startup::default()
-    };
+    let s = startup_of_vecs(
+        vec![b"memfsd".to_vec()],
+        env.iter().map(|e| e.as_bytes().to_vec()).collect(),
+        vec![],
+        vec![(Role::ServiceFs, 0), (Role::BootImage, 1)],
+    );
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let spawned = match job {
         Some(j) => image.spawn_in(&bytes, &[theirs, image_dup], j),
@@ -34695,8 +34752,8 @@ fn start_memfsd_env(job: Option<u64>, env: &[&str]) -> Result<(u64, Fs, u64), De
     Ok((p, Fs::new(mine), bi))
 }
 
-fn names(es: &[proto::file::DirEntry]) -> Vec<Vec<u8>> {
-    es.iter().map(|e| e.name.clone()).collect()
+fn names(es: &[rt::fs::DirEntry]) -> Vec<Vec<u8>> {
+    es.iter().map(|e| e.name.to_vec()).collect()
 }
 
 fn memfsd_serves_the_boot_image() -> Outcome {
@@ -34779,7 +34836,7 @@ fn memfsd_serves_the_boot_image() -> Outcome {
         root.open_stop(b"usr/bin/hello", 0, prt::READ).err(),
         Some(rt::fs::Stopped::Link {
             consumed: 2,
-            target: b"../bin".to_vec()
+            target: fv(b"../bin")
         }),
         "/usr/bin is a link to ../bin"
     );
@@ -34791,15 +34848,16 @@ fn memfsd_serves_the_boot_image() -> Outcome {
     let mut view = Fs::new(root.ch);
     let (mut prog, _) = pathres::open_following(&table, b"/usr/bin/hello", |_, rel| {
         view.open_stop(rel, 0, prt::READ).map_err(|e| match e {
-            rt::fs::Stopped::Link { consumed, target } => {
-                pathres::Stop::Symlink { consumed, target }
-            }
+            rt::fs::Stopped::Link { consumed, target } => pathres::Stop::Symlink {
+                consumed,
+                target: target.to_vec(),
+            },
             rt::fs::Stopped::Status(s) => pathres::Stop::Status(s.status()),
         })
     })
     .map_err(|_| msg_at(line!()))?;
     ensure_eq!(
-        prog.read(0, 4),
+        plain(prog.read(0, 4)),
         Ok(b"\x7fELF".to_vec()),
         "a program read through /usr/bin"
     );
@@ -34870,21 +34928,29 @@ fn memfsd_serves_the_boot_image() -> Outcome {
     );
     ensure_eq!(f.size(), Ok(13), "its size");
     ensure_eq!(
-        f.read(7, 100),
+        plain(f.read(7, 100)),
         Ok(b"world\n".to_vec()),
         "a read from the middle"
     );
-    ensure_eq!(f.read(13, 10), Ok(vec![]), "a read at the end");
-    ensure_eq!(f.read(u64::MAX, 10), Ok(vec![]), "a read far past the end");
+    ensure_eq!(plain(f.read(13, 10)), Ok(vec![]), "a read at the end");
+    ensure_eq!(
+        plain(f.read(u64::MAX, 10)),
+        Ok(vec![]),
+        "a read far past the end"
+    );
     let mut g = root
         .open(b"home/sub/inner.txt", 0, prt::READ)
         .map_err(|e| msg_e(e, line!()))?;
-    ensure_eq!(g.read_all(), Ok(b"inner\n".to_vec()), "a nested fixture");
+    ensure_eq!(
+        plain(g.read_all()),
+        Ok(b"inner\n".to_vec()),
+        "a nested fixture"
+    );
     let mut t = root
         .open(b"etc/trusted", 0, prt::READ)
         .map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
-        t.read_all(),
+        plain(t.read_all()),
         Ok(include_bytes!("../../../bootfs/etc/trusted").to_vec()),
         "the trust list"
     );
@@ -34924,15 +34990,19 @@ fn memfsd_tmp_is_the_only_writable_place() -> Outcome {
         .open(b"note", pfl::CREATE, prt::READ | prt::WRITE)
         .map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(f.write(0, b"hello"), Ok(5), "write");
-    ensure_eq!(f.read_all(), Ok(b"hello".to_vec()), "read it back");
+    ensure_eq!(plain(f.read_all()), Ok(b"hello".to_vec()), "read it back");
     ensure_eq!(f.write(8, b"!"), Ok(1), "a write past the end");
     ensure_eq!(
-        f.read_all(),
+        plain(f.read_all()),
         Ok(b"hello\0\0\0!".to_vec()),
         "leaves a zero gap"
     );
     ensure_eq!(f.set_size(2), Ok(()), "truncate");
-    ensure_eq!(f.read_all(), Ok(b"he".to_vec()), "and the data is cut");
+    ensure_eq!(
+        plain(f.read_all()),
+        Ok(b"he".to_vec()),
+        "and the data is cut"
+    );
     ensure_eq!(tmp.mkdir(b"d"), Ok(()), "mkdir");
     ensure_eq!(code(tmp.mkdir(b"d")), Some(pst::EXISTS), "mkdir twice");
     ensure_eq!(
@@ -35003,7 +35073,7 @@ fn memfsd_takes_symlinks_up_to_4095_bytes() -> Outcome {
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
     let make = |tmp: &mut Fs, name: &[u8], target: &[u8]| -> Result<i32, Detail> {
-        let (a, payload) = proto::file::encode_symlink(name, target);
+        let (a, payload) = proto::file::encode_symlink(name, target).unwrap();
         Ok(tmp
             .call(pop::SYMLINK, 0, 0, a, 0, &payload, None)
             .map_err(|e| msg_e(e, line!()))?
@@ -35019,7 +35089,7 @@ fn memfsd_takes_symlinks_up_to_4095_bytes() -> Outcome {
         "a link of 4,095 bytes is made"
     );
     ensure_eq!(
-        tmp.readlink(b"lnk"),
+        plain(tmp.readlink(b"lnk")),
         Ok(long.clone()),
         "and read back whole"
     );
@@ -35050,7 +35120,7 @@ fn memfsd_takes_symlinks_up_to_4095_bytes() -> Outcome {
         tmp.open_stop(b"d/rel", 0, prt::READ).err(),
         Some(Stopped::Link {
             consumed: 2,
-            target: b"f".to_vec()
+            target: fv(b"f")
         }),
         "a walk meets it and says what it is"
     );
@@ -35083,7 +35153,7 @@ fn memfsd_rename() -> Outcome {
     );
     // the open connection follows the node to its new name
     ensure_eq!(
-        f.read_all(),
+        plain(f.read_all()),
         Ok(b"contents".to_vec()),
         "an open file survives a rename"
     );
@@ -35097,7 +35167,7 @@ fn memfsd_rename() -> Outcome {
         .open(b"e/z", 0, prt::READ)
         .map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
-        z.read_all(),
+        plain(z.read_all()),
         Ok(b"contents".to_vec()),
         "the moved file's data"
     );
@@ -35111,12 +35181,12 @@ fn memfsd_rename() -> Outcome {
         .open(b"e/other", 0, prt::READ)
         .map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
-        again.read_all(),
+        plain(again.read_all()),
         Ok(b"contents".to_vec()),
         "the replacement's data"
     );
     ensure_eq!(
-        other.read_all(),
+        plain(other.read_all()),
         Ok(b"old".to_vec()),
         "the replaced file lives while held"
     );
@@ -35322,7 +35392,11 @@ fn memfsd_rights_only_shrink() -> Outcome {
         "a write-only connection may ask the size (append, seek)"
     );
     ensure_eq!(w.write(3, b"d"), Ok(1), "but it writes");
-    ensure_eq!(r.read_all(), Ok(b"abcd".to_vec()), "and the reader sees it");
+    ensure_eq!(
+        plain(r.read_all()),
+        Ok(b"abcd".to_vec()),
+        "and the reader sees it"
+    );
     // a file connection cannot be given directory rights
     ensure_eq!(
         code(rw.clone_conn(prt::CREATE)),
@@ -35479,11 +35553,7 @@ fn start_registry() -> Result<(u64, Fs), Detail> {
         len,
     };
     let (mine, theirs) = channel()?;
-    let s = Startup {
-        args: vec![b"registryd".to_vec()],
-        roles: vec![(Role::ServiceRegistry, 0)],
-        ..Startup::default()
-    };
+    let s = Startup::with(&[b"registryd"], &[], &[], &[(Role::ServiceRegistry, 0)]).unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn(&bytes, &[theirs]).map(track).map_err(|e| {
         let mut d = Detail::new();
@@ -35700,7 +35770,7 @@ extern "C" fn worker_toy_clock(arg: usize) -> ! {
         let Ok(txid) = proto::clock::decode_request(&buf[..r.a1]) else {
             break;
         };
-        let rep = proto::clock::encode_reply(txid, 0, 42, proto::clock::quality::SYNCED);
+        let rep = proto::clock::encode_reply(txid, 0, 42, proto::clock::quality::SYNCED).unwrap();
         sys::channel_write(ep, rep.as_ptr(), rep.len(), core::ptr::null(), 0);
         answered += 1;
     }
@@ -36172,12 +36242,13 @@ fn start_account_probe(lch: u64, bi: u64, txid: u32, dir: &mut Fs) -> Result<Acc
     let out_w_child = weaker(out_w, Rights::WRITE.0 | Rights::WAIT.0 | Rights::TRANSFER.0)?;
     sys::handle_close(in_r);
     sys::handle_close(out_w);
-    let s = Startup {
-        args: vec![b"probe".to_vec(), b"accounts".to_vec()],
-        namespace: vec![(b".".to_vec(), 2)],
-        roles: vec![(Role::Stdin, 0), (Role::Stdout, 1)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"probe", b"accounts"],
+        &[],
+        &[(b".", 2)],
+        &[(Role::Stdin, 0), (Role::Stdout, 1)],
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let (status, proc) = ask_launcher(
         lch,
@@ -36501,7 +36572,11 @@ fn memfsd_quotas_and_connection_limit() -> Outcome {
         Some(pst::QUOTA),
         "an open refused at the limit"
     );
-    ensure_eq!(c.read_all(), Ok(b"x".to_vec()), "left the file alone");
+    ensure_eq!(
+        plain(c.read_all()),
+        Ok(b"x".to_vec()),
+        "left the file alone"
+    );
     for x in conns {
         x.close();
     }
@@ -36649,7 +36724,13 @@ fn a_server_out_of_memory_refuses_and_lives() -> Outcome {
     );
     // the server is alive and answers what keeps nothing
     ensure!(root.stat(b"bin/hello").is_ok(), "memfsd answers a stat");
-    ensure!(root.read_dir().is_ok(), "and a directory listing");
+    if let Err(e) = root.read_dir() {
+        ensure!(
+            false,
+            "and a directory listing: it was refused with status {}",
+            e.status()
+        );
+    }
     ensure!(
         sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 1).status != 0,
         "memfsd did not end"
@@ -36732,12 +36813,13 @@ fn ctest_hits_edquot_at_its_accounts_file_bytes() -> Outcome {
     let slash = root.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
     let (out_mine, out_theirs) = socket()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
-    let s = Startup {
-        args: vec![b"ctest".to_vec(), b"edquot".to_vec()],
-        namespace: vec![(b"/".to_vec(), 1), (b"/tmp".to_vec(), 2)],
-        roles: vec![(Role::Stdout, 0)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"ctest", b"edquot"],
+        &[],
+        &[(b"/", 1), (b"/tmp", 2)],
+        &[(Role::Stdout, 0)],
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let (status, proc) = ask_launcher(
         lch,
@@ -37251,6 +37333,7 @@ fn clone_request(txid: u32) -> Vec<u8> {
     }
     .encode()
     .unwrap()
+    .to_vec()
 }
 
 fn memfsd_refuses_both_ends_of_one_channel() -> Outcome {
@@ -37468,7 +37551,7 @@ fn memfsd_unlinked_open_files_live_until_closed() -> Outcome {
         "the name is gone"
     );
     ensure_eq!(
-        f.read_all(),
+        plain(f.read_all()),
         Ok(b"data".to_vec()),
         "the open connection still reads"
     );
@@ -37476,7 +37559,7 @@ fn memfsd_unlinked_open_files_live_until_closed() -> Outcome {
         .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
         .map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
-        f2.read_all(),
+        plain(f2.read_all()),
         Ok(vec![]),
         "the name now means a new, empty file"
     );
@@ -37485,7 +37568,7 @@ fn memfsd_unlinked_open_files_live_until_closed() -> Outcome {
     let mut f3 = tmp
         .open(b"f", pfl::TRUNCATE, prt::READ | prt::WRITE)
         .map_err(|e| msg_e(e, line!()))?;
-    ensure_eq!(f3.read_all(), Ok(vec![]), "TRUNCATE empties it");
+    ensure_eq!(plain(f3.read_all()), Ok(vec![]), "TRUNCATE empties it");
     ensure_eq!(
         code(tmp.open(b"f", pfl::TRUNCATE, prt::READ)),
         Some(pst::BAD_REQUEST),
@@ -38158,7 +38241,7 @@ fn an_unlinked_mapped_file_keeps_its_data() -> Outcome {
         .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
         .map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
-        g.read_all(),
+        plain(g.read_all()),
         Ok(vec![]),
         "the name now means a new, empty file"
     );
@@ -39249,7 +39332,7 @@ impl Drop for BlkDriver {
 fn devmgr_connect(ch: u64, txid: u32) -> Result<u64, Detail> {
     use proto::devmgr as dm;
     let (c, theirs) = channel()?;
-    let req = dm::encode_connect(txid);
+    let req = dm::encode_connect(txid).unwrap();
     let w = sys::channel_write(ch, req.as_ptr(), req.len(), [theirs].as_ptr(), 1);
     if st(w) != Some(S::Ok) {
         sys::handle_close(c);
@@ -39359,12 +39442,9 @@ impl BlkRig {
                     ));
                 }
                 roles.push((Role::ServiceBlk, hs.len() as u32));
-                let arg = proto::devmgr::encode_claim_arg(&claim).ok_or_else(|| msg_at(line!()))?;
-                let s = Startup {
-                    args: vec![b"blkd".to_vec(), arg],
-                    roles,
-                    ..Startup::default()
-                };
+                let arg = proto::devmgr::encode_claim_arg(&claim).map_err(|_| msg_at(line!()))?;
+                let s =
+                    startup_of_vecs(vec![b"blkd".to_vec(), arg.to_vec()], vec![], vec![], roles);
                 s.encode_inline().map_err(|_| msg_at(line!()))
             })();
             let bytes = match claimed {
@@ -39451,7 +39531,7 @@ fn blk_raw(ch: u64, bytes: &[u8]) -> Result<Vec<u8>, Detail> {
 }
 
 fn blk_call(ch: u64, txid: u32, op: blk::Op<'_>) -> Result<(blk::Status, Vec<u8>), Detail> {
-    let reply = blk_raw(ch, &blk::Request { txid, op }.encode())?;
+    let reply = blk_raw(ch, &blk::Request { txid, op }.encode().unwrap())?;
     let (t, status, body) = blk::decode_reply(&reply).ok_or_else(|| msg_at(line!()))?;
     ensure_eq!(t, txid, "the reply answers this transaction");
     Ok((status, body.to_vec()))
@@ -39654,7 +39734,8 @@ fn blk_round_trip() -> Outcome {
             data: &[0u8; 1024],
         },
     }
-    .encode();
+    .encode()
+    .unwrap();
     short_write.truncate(short_write.len() - 1);
     let r = blk_raw(ch, &short_write)?;
     ensure_eq!(
@@ -39674,7 +39755,8 @@ fn blk_round_trip() -> Outcome {
                 data: &big,
             },
         }
-        .encode(),
+        .encode()
+        .unwrap(),
     )?;
     ensure_eq!(
         blk::decode_reply(&r).map(|(t, s, _)| (t, s)),
@@ -39758,7 +39840,8 @@ fn blk_attach_by_hand(ch: u64, txid: u32, hs: &[u64]) -> Result<(blk::Status, u6
             data_bytes: fsfmt::BLOCK as u32,
         },
     }
-    .encode();
+    .encode()
+    .unwrap();
     ensure_eq!(
         st(sys::channel_write(
             ch,
@@ -39915,7 +39998,8 @@ fn blk_send_write(ch: u64, txid: u32, sector: u64, data: &[u8]) -> Outcome {
             data,
         },
     }
-    .encode();
+    .encode()
+    .unwrap();
     ensure_eq!(
         st(sys::channel_write(
             ch,
@@ -40351,7 +40435,8 @@ fn blk_reports_read_only_io_errors_and_timeouts() -> Outcome {
                     count: 16,
                 },
             }
-            .encode();
+            .encode()
+            .unwrap();
             ensure_eq!(
                 sysst(sys::channel_write(
                     d.ch,
@@ -42226,10 +42311,7 @@ fn every_driver_job_has_finite_io_limits() -> Outcome {
             (
                 1,
                 PCI_RNG_RID,
-                virtio::VectorMap {
-                    config: virtio::NO_VECTOR,
-                    queues: vec![0],
-                },
+                virtio::VectorMap::new(virtio::NO_VECTOR, &[0]).unwrap(),
             ),
         ] {
             let b = claim_and_bring_up(mgr, 10 + k as u32, rid, k, &vectors)?;
@@ -42288,7 +42370,8 @@ fn dma_survives_a_dead_supervisor() -> Outcome {
                 count: 16,
             },
         }
-        .encode();
+        .encode()
+        .unwrap();
         ensure_eq!(
             st(sys::channel_write(
                 d.ch,
@@ -42632,7 +42715,7 @@ static SUM: AtomicU64 = AtomicU64::new(0);
 static COUNT: AtomicU32 = AtomicU32::new(0);
 const ITEMS: u64 = 2500;
 
-// ---- rt::ring (SIO1): the VMO mapping and the two doorbells, which only the machine shows (the protocol is kcore::ring's host tests) ----
+// ---- rt::ring (SIO1): the VMO mapping and the two doorbells, which only the machine shows (the protocol is kshared::ring's host tests) ----
 
 use rt::ring::{self, Bell, Consumer, FutexBell, Mapping, PortBell, Producer, Shape};
 
@@ -43059,12 +43142,13 @@ fn c_transcript_matches_the_host() -> Outcome {
     let dot = root
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
-    let s = Startup {
-        args: vec![b"ctest".to_vec()],
-        namespace: vec![(b"/".to_vec(), 1), (b".".to_vec(), 2)],
-        roles: vec![(Role::Stdout, 0)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"ctest"],
+        &[],
+        &[(b"/", 1), (b".", 2)],
+        &[(Role::Stdout, 0)],
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn(&bytes, &[out_theirs, slash.ch, dot.ch])
@@ -43121,12 +43205,13 @@ fn lua_script_matches_the_host_build() -> Outcome {
     let dot = root
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
-    let s = Startup {
-        args: vec![b"lua".to_vec(), b"/etc/lua/s7.lua".to_vec()],
-        namespace: vec![(b"/".to_vec(), 2), (b".".to_vec(), 3)],
-        roles: vec![(Role::Stdout, 0), (Role::Stderr, 1)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"lua", b"/etc/lua/s7.lua"],
+        &[],
+        &[(b"/", 2), (b".", 3)],
+        &[(Role::Stdout, 0), (Role::Stderr, 1)],
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn(&bytes, &[out_theirs, err_theirs, slash.ch, dot.ch])
@@ -43206,18 +43291,18 @@ fn run_lua_upstream(file: &str) -> Outcome {
         .map_err(|e| msg_e(e, line!()))?;
     let setup = b"package.path='/etc/lua-tests/?.lua' _port=true _soft=true _nomsg=true";
     let path = alloc::format!("/etc/lua-tests/{file}.lua");
-    let s = Startup {
-        args: vec![
+    let s = startup_of_vecs(
+        vec![
             b"lua".to_vec(),
             b"-e".to_vec(),
             setup.to_vec(),
             path.into_bytes(),
         ],
         // (the upstream tests expect a PATH, though this OS has nothing to run through one)
-        env: vec![b"PATH=/bin".to_vec()],
-        namespace: vec![(b"/".to_vec(), 2), (b".".to_vec(), 3)],
-        roles: vec![(Role::Stdout, 0), (Role::Stderr, 1)],
-    };
+        vec![b"PATH=/bin".to_vec()],
+        vec![(b"/".to_vec(), 2), (b".".to_vec(), 3)],
+        vec![(Role::Stdout, 0), (Role::Stderr, 1)],
+    );
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn(&bytes, &[out_theirs, err_theirs, slash.ch, dot.ch])
@@ -43315,12 +43400,13 @@ fn run_basic_golden(
 ) -> Result<Vec<u8>, Detail> {
     let (out_mine, out_theirs) = socket()?;
     let ro = root.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
-    let s = Startup {
-        args: vec![b"basic".to_vec(), b"--golden".to_vec(), name.to_vec()],
-        namespace: vec![(b"/".to_vec(), 1)],
-        roles: vec![(Role::Stdout, 0)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"basic", b"--golden", name],
+        &[],
+        &[(b"/", 1)],
+        &[(Role::Stdout, 0)],
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn(&bytes, &[out_theirs, ro.ch]).map_err(|e| {
         let mut d = Detail::new();
@@ -43371,7 +43457,7 @@ fn basic_golden_corpus_on_the_target() -> Outcome {
         let mut f = root
             .open(&path, 0, prt::READ)
             .map_err(|e| msg_e(e, line!()))?;
-        let want = f.read_all().map_err(|e| msg_e(e, line!()))?;
+        let want = f.read_all().map_err(|e| msg_e(e, line!()))?.to_vec();
         f.close();
         if got != want {
             failed.push(name.clone());
@@ -43414,7 +43500,7 @@ fn devmgr_open_at(
     txid: u32,
     index: u16,
 ) -> Result<(proto::devmgr::Status, Option<u64>), Detail> {
-    let req = proto::devmgr::encode_open_block_at(txid, index);
+    let req = proto::devmgr::encode_open_block_at(txid, index).unwrap();
     ensure_eq!(
         st(sys::channel_write(
             ch,
@@ -43558,7 +43644,7 @@ fn devmgr_starts_blkd_for_the_disk() -> Outcome {
     {
         use proto::devmgr as dm;
         let (c2, c2_theirs) = channel()?;
-        let req = dm::encode_connect(40);
+        let req = dm::encode_connect(40).unwrap();
         let hs = [c2_theirs];
         ensure_eq!(
             st(sys::channel_write(
@@ -43587,7 +43673,7 @@ fn devmgr_starts_blkd_for_the_disk() -> Outcome {
             "the second client is served"
         );
         // Connect without its handle, and OpenBlock with one, are refused
-        let bare = dm::encode_connect(42);
+        let bare = dm::encode_connect(42).unwrap();
         sys::channel_write(c2, bare.as_ptr(), bare.len(), core::ptr::null(), 0);
         let w = sys::object_wait(c2, sig::READABLE, sys::clock_get() + 5000);
         ensure_eq!(st(w), Some(S::Ok), "answered");
@@ -43626,7 +43712,7 @@ fn devmgr_starts_blkd_for_the_disk() -> Outcome {
 
 /// `ListPci` on `ch`: the manager's entries.
 fn pci_list(ch: u64, txid: u32) -> Result<Vec<proto::devmgr::PciEntry>, Detail> {
-    let req = proto::devmgr::encode_list_pci(txid);
+    let req = proto::devmgr::encode_list_pci(txid).unwrap();
     ensure_eq!(
         st(sys::channel_write(
             ch,
@@ -43649,7 +43735,7 @@ fn pci_list(ch: u64, txid: u32) -> Result<Vec<proto::devmgr::PciEntry>, Detail> 
     let (t, status, entries) =
         proto::devmgr::decode_list_pci_reply(&buf[..r.a1]).ok_or_else(|| msg_at(line!()))?;
     ensure_eq!((t, status), (txid, proto::devmgr::Status::Ok), "the list");
-    Ok(entries)
+    Ok(entries.collect())
 }
 
 /// `ClaimPci` of `rid` on `ch`, carrying `job` if any: (the status, the claim, the handles).
@@ -43666,7 +43752,7 @@ fn pci_claim(
     ),
     Detail,
 > {
-    let req = proto::devmgr::encode_claim_pci(txid, rid);
+    let req = proto::devmgr::encode_claim_pci(txid, rid).unwrap();
     let hs: Vec<u64> = job.into_iter().collect();
     ensure_eq!(
         st(sys::channel_write(
@@ -43689,7 +43775,7 @@ fn pci_claim(
     let r = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), got.as_mut_ptr(), got.len());
     ensure_eq!(st(r), Some(S::Ok), "read the claim's reply");
     let (t, status, claim) =
-        proto::devmgr::decode_claim_pci_reply(&buf[..r.a1]).ok_or_else(|| msg_at(line!()))?;
+        proto::devmgr::decode_claim_pci_reply(&buf[..r.a1]).map_err(|_| msg_at(line!()))?;
     ensure_eq!(t, txid, "the reply answers this transaction");
     let hs = got[..r.a2].to_vec();
     ensure_eq!(
@@ -43815,7 +43901,7 @@ fn pci_devices_are_found_and_claimed() -> Outcome {
         // a second client, whose connection will hold the claim
         let (c2, c2_theirs) = channel()?;
         held.push(c2);
-        let req = dm::encode_connect(2);
+        let req = dm::encode_connect(2).unwrap();
         let hs = [c2_theirs];
         ensure_eq!(
             st(sys::channel_write(
@@ -43952,7 +44038,7 @@ fn pci_devices_are_found_and_claimed() -> Outcome {
         ensure_eq!(s, D::Ok, "the network function is claimed");
         let net = net.ok_or_else(|| msg_at(line!()))?;
         ensure_eq!(
-            (net.dma_pages.clone(), net.irqs.clone()),
+            (net.dma_pages.to_vec(), net.irqs.to_vec()),
             (
                 vec![2, 64, 64],
                 vec![
@@ -44125,16 +44211,18 @@ fn spawn_devmgr(res: u64, bi: u64, theirs: u64, mj: u64, drivers: u64) -> Result
         dup(drivers, "dup the drivers' job")?,
         theirs,
     ];
-    let s = Startup {
-        args: vec![b"devmgr".to_vec()],
-        roles: vec![
+    let s = Startup::with(
+        &[b"devmgr"],
+        &[],
+        &[],
+        &[
             (Role::Resource, 0),
             (Role::BootImage, 1),
             (Role::Job, 2),
             (Role::ServiceDevmgr, 3),
         ],
-        ..Startup::default()
-    };
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     image.spawn_in(&bytes, &hs, mj).map_err(|e| {
         let mut d = Detail::new();
@@ -44169,11 +44257,13 @@ fn spawn_fsd(blk_ch: u64) -> Result<(u64, Fs), Detail> {
         len,
     };
     let (mine, theirs) = channel()?;
-    let s = Startup {
-        args: vec![b"fsd".to_vec()],
-        roles: vec![(Role::ServiceFs, 0), (Role::BlockDevice, 1)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"fsd"],
+        &[],
+        &[],
+        &[(Role::ServiceFs, 0), (Role::BlockDevice, 1)],
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn(&bytes, &[theirs, blk_ch])
@@ -44283,12 +44373,12 @@ impl DiskRig {
             roles.push((Role::ServiceMemd, 2));
             hs.push(m);
         }
-        let s = Startup {
-            args: vec![b"fsd".to_vec()],
-            env: env.iter().map(|e| e.as_bytes().to_vec()).collect(),
+        let s = startup_of_vecs(
+            vec![b"fsd".to_vec()],
+            env.iter().map(|e| e.as_bytes().to_vec()).collect(),
+            vec![],
             roles,
-            ..Startup::default()
-        };
+        );
         let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
         let fj = job(parent, u64::MAX, u64::MAX, u64::MAX)?;
         let p = image.spawn_in(&bytes, &hs, fj).map(track).map_err(|e| {
@@ -44978,12 +45068,13 @@ fn a_cached_read_of_a_file_by_the_c_library_is_one_system_call() -> Outcome {
     let (out_mine, out_theirs) = socket()?;
     let (in_mine, in_theirs) = socket()?;
     let dot = root.clone_conn(RW_DIR).map_err(|e| msg_e(e, line!()))?;
-    let s = Startup {
-        args: vec![b"ctest".to_vec(), b"onecall".to_vec(), b".".to_vec()],
-        namespace: vec![(b".".to_vec(), 0)],
-        roles: vec![(Role::Stdout, 1), (Role::Stdin, 2)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"ctest", b"onecall", b"."],
+        &[],
+        &[(b".", 0)],
+        &[(Role::Stdout, 1), (Role::Stdin, 2)],
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let c = image
         .spawn(&bytes, &[dot.ch, out_theirs, in_theirs])
@@ -45259,7 +45350,7 @@ fn fsd_cache_is_bounded_by_its_job() -> Outcome {
     let data = fsd_pattern(PAGES * 4096);
     f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
     // (the file's blocks are in the block cache before the limit: a read by the protocol, so that the passes below grow the cache of pages and nothing else)
-    ensure_eq!(f.read_all(), Ok(data.clone()), "the file reads back");
+    ensure_eq!(plain(f.read_all()), Ok(data.clone()), "the file reads back");
     let (v, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
     let base = job_use(fj, R::Pages)?.0;
     let mut limits = OPEN_LIMITS;
@@ -45447,7 +45538,7 @@ fn fsd_keeps_files_across_a_restart() -> Outcome {
     let (hits, more, _) = root.query(&all_tags).map_err(|e| msg_e(e, line!()))?;
     let found: Vec<(Vec<u8>, Vec<u8>)> = hits
         .iter()
-        .map(|h| (h.key.clone(), h.path.clone()))
+        .map(|h| (h.key.to_vec(), h.path.to_vec()))
         .collect();
     ensure_eq!(
         found,
@@ -45572,12 +45663,16 @@ fn fsd_keeps_files_across_a_restart() -> Outcome {
     let mut b = docs
         .open(b"b.txt", 0, prt::READ)
         .map_err(|e| msg_e(e, line!()))?;
-    ensure_eq!(b.read_all(), Ok(b"hello, disk".to_vec()), "the small file");
+    ensure_eq!(
+        plain(b.read_all()),
+        Ok(b"hello, disk".to_vec()),
+        "the small file"
+    );
     let mut g = docs
         .open(b"big", 0, prt::READ)
         .map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
-        g.read_all(),
+        plain(g.read_all()),
         Ok(fsd_pattern(18_000)),
         "the five-block file, truncated"
     );
@@ -45830,11 +45925,7 @@ fn start_clockd(bi: u64, job_h: u64, devmgr_ch: u64) -> Result<(Fs, Vec<u64>), D
         len,
     };
     let (reg_mine, reg_theirs) = channel()?;
-    let s = Startup {
-        args: vec![b"registryd".to_vec()],
-        roles: vec![(Role::ServiceRegistry, 0)],
-        ..Startup::default()
-    };
+    let s = Startup::with(&[b"registryd"], &[], &[], &[(Role::ServiceRegistry, 0)]).unwrap();
     let reg = image
         .spawn_in(
             &s.encode_inline().map_err(|_| msg_at(line!()))?,
@@ -45850,11 +45941,13 @@ fn start_clockd(bi: u64, job_h: u64, devmgr_ch: u64) -> Result<(Fs, Vec<u64>), D
         offset: off,
         len,
     };
-    let s = Startup {
-        args: vec![b"clockd".to_vec()],
-        roles: vec![(Role::ServiceDevmgr, 0), (Role::ServiceRegistry, 1)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"clockd"],
+        &[],
+        &[],
+        &[(Role::ServiceDevmgr, 0), (Role::ServiceRegistry, 1)],
+    )
+    .unwrap();
     let clockd = image
         .spawn_in(
             &s.encode_inline().map_err(|_| msg_at(line!()))?,
@@ -45983,11 +46076,7 @@ fn start_volmgr_rig_with(res: u64, bi: u64, stand_in: bool) -> Result<VolmgrRig,
         len,
     };
     let (reg_mine, reg_theirs) = channel()?;
-    let s = Startup {
-        args: vec![b"registryd".to_vec()],
-        roles: vec![(Role::ServiceRegistry, 0)],
-        ..Startup::default()
-    };
+    let s = Startup::with(&[b"registryd"], &[], &[], &[(Role::ServiceRegistry, 0)]).unwrap();
     image
         .spawn_in(
             &s.encode_inline().map_err(|_| msg_at(line!()))?,
@@ -45999,7 +46088,7 @@ fn start_volmgr_rig_with(res: u64, bi: u64, stand_in: bool) -> Result<VolmgrRig,
     let publish = root.clone_conn(prt::ALL).map_err(|e| msg_e(e, line!()))?;
     // the clock service, as a second client of the device manager, so that the volume server can stamp files with wall time
     let (cd_dm, cd_theirs) = channel()?;
-    let req = proto::devmgr::encode_connect(1);
+    let req = proto::devmgr::encode_connect(1).unwrap();
     ensure_eq!(
         st(sys::channel_write(
             dm_mine,
@@ -46029,11 +46118,13 @@ fn start_volmgr_rig_with(res: u64, bi: u64, stand_in: bool) -> Result<VolmgrRig,
         offset: off,
         len,
     };
-    let s = Startup {
-        args: vec![b"clockd".to_vec()],
-        roles: vec![(Role::ServiceDevmgr, 0), (Role::ServiceRegistry, 1)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"clockd"],
+        &[],
+        &[],
+        &[(Role::ServiceDevmgr, 0), (Role::ServiceRegistry, 1)],
+    )
+    .unwrap();
     cimage
         .spawn_in(
             &s.encode_inline().map_err(|_| msg_at(line!()))?,
@@ -46054,15 +46145,17 @@ fn start_volmgr_rig_with(res: u64, bi: u64, stand_in: bool) -> Result<VolmgrRig,
         offset: off,
         len,
     };
-    let s = Startup {
-        args: vec![b"volmgr".to_vec()],
-        roles: vec![
+    let s = Startup::with(
+        &[b"volmgr"],
+        &[],
+        &[],
+        &[
             (Role::ServiceDevmgr, 0),
             (Role::ServiceRegistry, 1),
             (Role::BootImage, 2),
         ],
-        ..Startup::default()
-    };
+    )
+    .unwrap();
     image
         .spawn_in(
             &s.encode_inline().map_err(|_| msg_at(line!()))?,
@@ -46187,13 +46280,13 @@ impl DevmgrStandIn {
             *n += 1;
             match policy(index, *n) {
                 StandIn::Busy => {
-                    let rep = dm::encode_reply(txid, dm::Status::Busy);
+                    let rep = dm::encode_reply(txid, dm::Status::Busy).unwrap();
                     sys::channel_write(self.ours, rep.as_ptr(), rep.len(), core::ptr::null(), 0);
                 }
                 StandIn::Dead => {
                     let (gone, given) = channel()?;
                     sys::handle_close(gone);
-                    let rep = dm::encode_reply(txid, dm::Status::Ok);
+                    let rep = dm::encode_reply(txid, dm::Status::Ok).unwrap();
                     sys::channel_write(self.ours, rep.as_ptr(), rep.len(), &given, 1);
                 }
                 StandIn::Pass => {
@@ -46608,7 +46701,7 @@ fn volmgr_serves_volumes_by_the_table() -> Outcome {
         max: 100,
     };
     let (hits, _, _) = data.query(&since).map_err(|e| msg_e(e, line!()))?;
-    let paths: Vec<Vec<u8>> = hits.iter().map(|h| h.path.clone()).collect();
+    let paths: Vec<Vec<u8>> = hits.iter().map(|h| h.path.to_vec()).collect();
     ensure!(
         paths.contains(&b"kept/note".to_vec()) && paths.contains(&b"kept".to_vec()),
         "the new file and directory carry wall-clock times: {paths:?}"
@@ -46667,7 +46760,7 @@ fn volmgr_serves_volumes_by_the_table() -> Outcome {
         .open(b"kept/note", 0, prt::READ)
         .map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
-        f.read_all(),
+        plain(f.read_all()),
         Ok(b"through the volume manager".to_vec()),
         "the file after the restart"
     );
@@ -46701,7 +46794,7 @@ fn symlinks_are_followed_by_the_client_not_the_server() -> Outcome {
     }
     let (p, mut root) = spawn_fsd(blk)?;
     let link = |root: &mut Fs, path: &[u8], target: &[u8]| -> Result<(), Detail> {
-        let (a, payload) = proto::file::encode_symlink(path, target);
+        let (a, payload) = proto::file::encode_symlink(path, target).unwrap();
         let r = root
             .call(pop::SYMLINK, 0, 0, a, 0, &payload, None)
             .map_err(|e| msg_e(e, line!()))?;
@@ -46720,7 +46813,7 @@ fn symlinks_are_followed_by_the_client_not_the_server() -> Outcome {
     link(&mut root, b"loop1", b"loop2")?;
     link(&mut root, b"loop2", b"loop1")?;
     // the server refuses a target that climbs above the connection root, or is absolute (FS-SPEC 9.1)
-    let (a, payload) = proto::file::encode_symlink(b"d/esc", b"../../d/f");
+    let (a, payload) = proto::file::encode_symlink(b"d/esc", b"../../d/f").unwrap();
     let r = root
         .call(pop::SYMLINK, 0, 0, a, 0, &payload, None)
         .map_err(|e| msg_e(e, line!()))?;
@@ -46734,7 +46827,7 @@ fn symlinks_are_followed_by_the_client_not_the_server() -> Outcome {
         root.open_stop(b"d/rel", 0, prt::READ).err(),
         Some(Stopped::Link {
             consumed: 2,
-            target: b"f".to_vec()
+            target: fv(b"f")
         }),
         "a final link is reported with the components consumed and its target"
     );
@@ -46742,7 +46835,7 @@ fn symlinks_are_followed_by_the_client_not_the_server() -> Outcome {
         root.open_stop(b"dirl/f", 0, prt::READ).err(),
         Some(Stopped::Link {
             consumed: 1,
-            target: b"d".to_vec()
+            target: fv(b"d")
         }),
         "a link in the middle stops the walk"
     );
@@ -46771,7 +46864,10 @@ fn symlinks_are_followed_by_the_client_not_the_server() -> Outcome {
         let mut view = Fs::new(root.ch);
         let (mut file, _) = pathres::open_following(&table, path, |_, rel| {
             view.open_stop(rel, 0, prt::READ).map_err(|e| match e {
-                Stopped::Link { consumed, target } => pathres::Stop::Symlink { consumed, target },
+                Stopped::Link { consumed, target } => pathres::Stop::Symlink {
+                    consumed,
+                    target: target.to_vec(),
+                },
                 Stopped::Status(s) => pathres::Stop::Status(s.status()),
             })
         })
@@ -46782,7 +46878,7 @@ fn symlinks_are_followed_by_the_client_not_the_server() -> Outcome {
         })?;
         let data = file.read_all().map_err(|e| msg_e(e, line!()))?;
         file.close();
-        Ok(data)
+        Ok(data.to_vec())
     };
     ensure_eq!(
         read_via(b"/d/rel")?,
@@ -46857,14 +46953,15 @@ fn urandom_probe_answered(random: u64) -> Result<(), Detail> {
     ensure_eq!(r.status, 0, "the first call");
     let (id, len) = proto::random::decode_request(&b[..r.a1]).map_err(|_| msg_at(line!()))?;
     ensure_eq!(len, 1, "devd's first call asks for one byte");
-    let m = proto::random::encode_reply(id, proto::random::status::OK, &[0]);
+    let m = proto::random::encode_reply(id, proto::random::status::OK, &[0]).unwrap();
     let w = rt::service::answer(random, r.a3 as u64, &m, &[]);
     ensure_eq!(w.status, 0, "the answer to the first call");
     Ok(())
 }
 
 fn urandom_answer(random: u64, asked: (u32, usize), byte: u8) -> Result<(), Detail> {
-    let m = proto::random::encode_reply(asked.0, proto::random::status::OK, &vec![byte; asked.1]);
+    let m = proto::random::encode_reply(asked.0, proto::random::status::OK, &vec![byte; asked.1])
+        .unwrap();
     let w = sys::channel_write(random, m.as_ptr(), m.len(), core::ptr::null(), 0);
     ensure_eq!(w.status, 0, "the fake's answer");
     Ok(())
@@ -46916,11 +47013,13 @@ fn devd_urandom_does_not_stall_its_other_clients() -> Outcome {
     };
     let (mine, theirs) = channel()?;
     let (registry, devds_registry) = channel()?;
-    let s = Startup {
-        args: vec![b"devd".to_vec()],
-        roles: vec![(Role::ServiceFs, 0), (Role::ServiceRegistry, 1)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"devd"],
+        &[],
+        &[],
+        &[(Role::ServiceFs, 0), (Role::ServiceRegistry, 1)],
+    )
+    .unwrap();
     let p = image
         .spawn(
             &s.encode_inline().map_err(|_| msg_at(line!()))?,
@@ -46964,7 +47063,11 @@ fn devd_urandom_does_not_stall_its_other_clients() -> Outcome {
     );
     ensure!(first.0 != second.0, "each request has its own id");
     ensure!(no_reply_yet(a.ch) && no_reply_yet(b.ch), "both wait");
-    ensure_eq!(zero.read(0, 100), Ok(vec![0u8; 100]), "served meanwhile");
+    ensure_eq!(
+        plain(zero.read(0, 100)),
+        Ok(vec![0u8; 100]),
+        "served meanwhile"
+    );
     // out of order: the second reader's two pieces first
     urandom_answer(random, second, 0xbb)?;
     let rest = urandom_asked(random)?;
@@ -47000,7 +47103,7 @@ fn devd_urandom_does_not_stall_its_other_clients() -> Outcome {
         pst::IO_ERROR,
         "after the death"
     );
-    ensure_eq!(zero.read(0, 3), Ok(vec![0u8; 3]), "devd goes on");
+    ensure_eq!(plain(zero.read(0, 3)), Ok(vec![0u8; 3]), "devd goes on");
     sys::handle_close(registry);
     a.close();
     b.close();
@@ -47029,11 +47132,13 @@ fn devd_queues_random_reads_past_the_backend_and_skips_the_gone() -> Outcome {
     };
     let (mine, theirs) = channel()?;
     let (registry, devds_registry) = channel()?;
-    let s = Startup {
-        args: vec![b"devd".to_vec()],
-        roles: vec![(Role::ServiceFs, 0), (Role::ServiceRegistry, 1)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"devd"],
+        &[],
+        &[],
+        &[(Role::ServiceFs, 0), (Role::ServiceRegistry, 1)],
+    )
+    .unwrap();
     let p = image
         .spawn(
             &s.encode_inline().map_err(|_| msg_at(line!()))?,
@@ -47143,11 +47248,7 @@ fn devd_serves_null_and_zero() -> Outcome {
         len,
     };
     let (mine, theirs) = channel()?;
-    let s = Startup {
-        args: vec![b"devd".to_vec()],
-        roles: vec![(Role::ServiceFs, 0)],
-        ..Startup::default()
-    };
+    let s = Startup::with(&[b"devd"], &[], &[], &[(Role::ServiceFs, 0)]).unwrap();
     let p = image
         .spawn(&s.encode_inline().map_err(|_| msg_at(line!()))?, &[theirs])
         .map(track)
@@ -47164,7 +47265,7 @@ fn devd_serves_null_and_zero() -> Outcome {
         .map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(null.write(0, b"gone"), Ok(4), "a write to null is accepted");
     ensure_eq!(
-        null.read(0, 100),
+        plain(null.read(0, 100)),
         Ok(vec![]),
         "a read of null is the end at once"
     );
@@ -47174,7 +47275,7 @@ fn devd_serves_null_and_zero() -> Outcome {
         .open(b"zero", 0, prt::READ | prt::WRITE)
         .map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
-        zero.read(0, 5000),
+        plain(zero.read(0, 5000)),
         Ok(vec![0u8; 5000]),
         "a read of zero is zeros"
     );
@@ -48610,7 +48711,7 @@ struct PciFn {
 /// A hand-driven function's MSI-X capability, its BARs (as `pcicore` sizes them) and where each BAR is mapped here.
 struct PciMsix {
     m: pcicore::Msix,
-    bars: Vec<pcicore::Bar>,
+    bars: falloc::FVec<pcicore::Bar>,
     maps: Vec<(u8, u64)>,
     /// Where its configuration page is mapped here, and the physical address of its lowest BAR, mapped here at `bars_va`.
     cfg: u64,
@@ -48729,7 +48830,9 @@ const PCI_MEM32_LEN: u64 = 0x4000_0000;
 /// that a hand-driven function and `devmgr`'s functions never decode overlapping windows: enumerate, size, assign, program every
 /// function's BARs (each function is left with decoding off) and return the assignment and what `pcicore` made of each function.
 #[allow(clippy::type_complexity)]
-fn pci_bus_program(res: u64) -> Result<(Vec<pcicore::Assignment>, Vec<pcicore::Function>), Detail> {
+fn pci_bus_program(
+    res: u64,
+) -> Result<(falloc::FVec<pcicore::Assignment>, Vec<pcicore::Function>), Detail> {
     let me = ok(sys::process_self(), "process_self")?.a1 as u64;
     let ecam = sys::vmo_create_physical(res, PCI_ECAM, PCI_BUS_BYTES);
     if st(ecam) != Some(S::Ok) {
@@ -48814,7 +48917,7 @@ fn pci_bus_program(res: u64) -> Result<(Vec<pcicore::Assignment>, Vec<pcicore::F
         Ok(a) => Ok((a, funcs)),
         Err(e) => {
             ensure!(false, "bus 0's BARs do not fit the 32-bit window: {e:?}");
-            Ok((Vec::new(), Vec::new()))
+            Ok((falloc::FVec::new(), Vec::new()))
         }
     }
 }
@@ -48897,7 +49000,6 @@ fn pci_fn_map(
     let f = funcs
         .iter()
         .find(|f| f.bdf == bdf)
-        .cloned()
         .ok_or_else(|| msg_at(line!()))?;
     let (Some((_, l)), Some(msix)) = (f.virtio, f.msix) else {
         ensure!(
@@ -48917,7 +49019,7 @@ fn pci_fn_map(
         device: l.device.map(|d| (va(l.bar, d.offset), d.len)),
         msix: Some(PciMsix {
             m: msix,
-            bars: f.bars,
+            bars: f.bars.try_clone().map_err(|_| msg_at(line!()))?,
             maps,
             cfg: at.cfg,
             lo,
@@ -52603,7 +52705,10 @@ fn claim_and_bring_up(
     let base = CLAIM_VA + k * CLAIM_STRIDE;
     let up = (|| {
         ensure_eq!(s, proto::devmgr::Status::Ok, "the claim of {rid:#x}");
-        let c = c.clone().ok_or_else(|| msg_at(line!()))?;
+        let c = c
+            .as_ref()
+            .and_then(|c| c.try_clone().ok())
+            .ok_or_else(|| msg_at(line!()))?;
         let (bar, dom, rings, data) = (hs[0], hs[1], hs[2], hs[3]);
         let me = ok(sys::process_self(), "process_self")?.a1 as u64;
         let m = sys::process_map(me, bar, base, 0, c.bar_bytes, PF_R | PF_W);
@@ -52749,10 +52854,7 @@ const BLK1_PATTERN: (u64, u64) = (7, 3);
 const BLK2_PATTERN: (u64, u64) = (11, 5);
 /// Block: the configuration change on entry 0, queue 0 on entry 1 (the class plan of `pcicore::claim`).
 fn blk_vectors() -> virtio::VectorMap {
-    virtio::VectorMap {
-        config: 0,
-        queues: vec![1],
-    }
+    virtio::VectorMap::new(0, &[1]).unwrap()
 }
 
 /// Run `body` with `devmgr` started (its service channel) and the root resource; the manager ends when the channel closes, which
@@ -53071,15 +53173,12 @@ fn pci_driver_cannot_forge_through_devmgr() -> Outcome {
             1,
             PCI_RNG_RID,
             0,
-            &virtio::VectorMap {
-                config: virtio::NO_VECTOR,
-                queues: vec![0],
-            },
+            &virtio::VectorMap::new(virtio::NO_VECTOR, &[0]).unwrap(),
         )?;
         let r = (|| {
             use proto::devmgr::PciIrq;
             ensure_eq!(
-                (x.c.dma_pages.clone(), x.c.irqs.clone()),
+                (x.c.dma_pages.to_vec(), x.c.irqs.to_vec()),
                 (vec![1, 1], vec![PciIrq { entry: 1, what: 0 }]),
                 "the entropy class: two DMA pages, queue 0 on entry 1"
             );
@@ -55312,7 +55411,7 @@ fn a_cloned_shared_region_shares_its_futex() -> Outcome {
     let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
     let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
     let parsed =
-        kcore::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
+        kshared::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     let (v, base) = shared_page()?;
     let t = proc_create()?;
     // (KLIM4: the clone comes first. The image of a static-PIE and its 8 MiB stack are placed in the child by the kernel, which under `aslr=off` takes the
@@ -56930,7 +57029,7 @@ fn image_footprint(image: rt::spawn::ImageRef) -> Result<u64, Detail> {
     let src = rt::spawn::VmoSource::new(image.vmo, image.offset, image.len)
         .ok_or_else(|| detail("read the image"))?;
     let parsed =
-        kcore::elf::parse_source(&src).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
+        kshared::elf::parse_source(&src).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     let mut pages = abi::user::STACK_COMMIT_INITIAL;
     for seg in &parsed.segments {
         let (first, end) = seg.pages();
@@ -57003,7 +57102,7 @@ fn serve_spawns(
                         0
                     }
                 };
-                let m = proto::spawn::encode_reply(txid, status, 0);
+                let m = proto::spawn::encode_reply(txid, status, 0).unwrap();
                 // (the program calls: its reply goes to its call by the reply id the read gave, CALL2)
                 ensure_eq!(
                     rt::service::answer(ch, r.a3 as u64, &m, &[]).status,
@@ -57015,14 +57114,14 @@ fn serve_spawns(
             _ => return Err(msg_at(line!())),
         };
         ensure_eq!(r.a2, nhs, "three streams");
-        let s = Startup {
-            args: req.args.iter().map(|a| a.to_vec()).collect(),
-            env: req.env.iter().map(|a| a.to_vec()).collect(),
-            roles: vec![(Role::Stdin, 0), (Role::Stdout, 1), (Role::Stderr, 2)],
-            ..Startup::default()
-        };
+        let s = startup_of_vecs(
+            req.args.clone().map(|a| a.to_vec()).collect(),
+            req.env.clone().map(|a| a.to_vec()).collect(),
+            vec![],
+            vec![(Role::Stdin, 0), (Role::Stdout, 1), (Role::Stderr, 2)],
+        );
         // (strings over the inline limit go in a VMO charged to the child's job, as the shell does)
-        let (bytes, give) = rt::startup::pack(&s, hs[..proto::spawn::HANDLES].to_vec(), j)
+        let (bytes, give) = rt::startup::pack(&s, fv64(&hs[..proto::spawn::HANDLES]), j)
             .map_err(|_| msg_at(line!()))?;
         let p = image.spawn_in(&bytes, &give, j).map_err(|e| {
             let mut d = Detail::new();
@@ -57030,11 +57129,11 @@ fn serve_spawns(
             d
         })?;
         // (`exitsame` children all get one pid: two number spaces, a shell's and `fork`'s, can give the same)
-        let pid = match req.args.get(2) {
-            Some(&a) if a == b"exitsame" => 77,
+        let pid = match req.args.clone().nth(2) {
+            Some(a) if a == b"exitsame" => 77,
             _ => sys::koids(p).a1 as u32,
         };
-        let m = proto::spawn::encode_reply(req.txid, 0, pid);
+        let m = proto::spawn::encode_reply(req.txid, 0, pid).unwrap();
         ensure_eq!(
             rt::service::answer(ch, r.a3 as u64, &m, &[p]).status,
             0,
@@ -57098,15 +57197,17 @@ fn split_hello_request() -> Result<(Vec<u8>, Vec<u64>, u64, u64), Detail> {
         b"t".to_vec(),
     ];
     args.extend((0..4000).map(|_| b"0123456789".to_vec()));
-    let st = Startup {
+    let st = startup_of_vecs(
         args,
-        roles: vec![(Role::Stdin, 0), (Role::Stdout, 1)],
-        ..Startup::default()
-    };
+        vec![],
+        vec![],
+        vec![(Role::Stdin, 0), (Role::Stdout, 1)],
+    );
     let (_b, in_w, in_r, out_r, out_w) = hello_startup(&[b"x"])?;
-    let (bytes, hs) = rt::startup::pack(&st, vec![in_r, out_w], 0).map_err(|_| msg_at(line!()))?;
+    let (bytes, hs) =
+        rt::startup::pack(&st, fv64(&[in_r, out_w]), 0).map_err(|_| msg_at(line!()))?;
     ensure_eq!(hs.len(), 3, "the strings are the third handle");
-    Ok((bytes, hs, in_w, out_r))
+    Ok((bytes.to_vec(), hs.to_vec(), in_w, out_r))
 }
 
 /// A pager's VMO that holds the bytes of the VMO `v` (a client's own pager: the test serves it): `sent` is the VMO as a sender gives it (READ, TRANSFER, INSPECT; none
@@ -57331,6 +57432,41 @@ fn a_strings_vmo_is_legal_tender_whatever_backs_it() -> Outcome {
     Ok(())
 }
 
+/// Whether the launcher's own job is what it was (`before`, with `heap_before` pages in use then) but for its heap: no thread, no object, no queued data to speak of, and no
+/// kernel bytes **except the records of the heap's chunks** it has grown or given back since. The heap keeps one empty chunk and gives back the others (`heapcore`), so a
+/// launcher that served one start at a time holds fewer than one that serves two at once, and a start that overlaps another maps a chunk the quiet launcher did not hold:
+/// the launcher's own memory, which comes and goes with its peak and does not pile up. A kernel byte that moves with no chunk moving is the launcher's own state kept, and fails.
+fn launcher_own_unchanged(
+    own: u64,
+    before: [u64; 4],
+    heap_before: u64,
+    exact: bool,
+) -> Result<bool, Detail> {
+    // (the pages are read before and after the ledger and must agree: a chunk mapped between the two readings is not a figure of either)
+    let pages_a = job_use(own, R::Pages)?.0;
+    let now = ledger_of(own)?;
+    let pages_b = job_use(own, R::Pages)?.0;
+    if pages_a != pages_b {
+        return Ok(false);
+    }
+    let chunk = rt::heap::CHUNK_PAGES as i64;
+    let pages = pages_a as i64 - heap_before as i64;
+    if pages % chunk != 0 {
+        return Ok(false);
+    }
+    let chunks = pages / chunk;
+    let kernel = now[2] as i64 - before[2] as i64;
+    // (a chunk's kernel records: its VMO, its mapping and the pages' own: 1,444 bytes measured; at most one chunk apart, and none at the end)
+    const CHUNK_RECORDS: i64 = 2048;
+    let allowed = if exact { 0 } else { 1 };
+    Ok(now[..2] == before[..2]
+        && now[3] < before[3] + 256
+        && chunks.abs() <= allowed
+        && kernel.abs() <= chunks.abs() * CHUNK_RECORDS
+        && (chunks != 0 || kernel == 0)
+        && kernel * chunks >= 0)
+}
+
 /// T377 and AVR4: a pager the client controls stalls its own start and nothing else, and **a start that waits is the program's, not the launcher's**: the launcher
 /// has one thread (its loop's) before, while a start waits for the client's pager and after; its own job's ledger (objects, kernel bytes, queued data) is what it was
 /// while the start's job and its copy of the strings, its request and its buffer are charged below `programs`; a start on another connection is answered meanwhile;
@@ -57348,6 +57484,7 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
         job_settled(rig.programs, R::Processes, 0)?;
     }
     let own_before = ledger_of(rig.own)?;
+    let heap_before = job_use(rig.own, R::Pages)?.0;
     ensure_eq!(own_before[0], 1, "the launcher has one thread, its loop's");
     let below_before = ledger_of(rig.programs)?;
     let (bytes, mut hs, in_w, out_r) = split_hello_request()?;
@@ -57367,7 +57504,7 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
     // (the queued bytes the launcher's own job is charged for a pending start are a port packet's, tens of bytes; the request's buffer, 40,010 bytes, is the program's)
     let own_now = ledger_of(rig.own)?;
     ensure!(
-        own_now[..3] == own_before[..3] && own_now[3] < own_before[3] + 256,
+        launcher_own_unchanged(rig.own, own_before, heap_before, false)?,
         "the pending start charges the launcher's own job no thread, object, kernel byte or request buffer: {own_now:?}, was {own_before:?}"
     );
     ensure_eq!(
@@ -57392,7 +57529,7 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
     a_start_on_the_other_connection(&rig, 1)?;
     let own_now = ledger_of(rig.own)?;
     ensure!(
-        own_now[..3] == own_before[..3] && own_now[3] < own_before[3] + 256,
+        launcher_own_unchanged(rig.own, own_before, heap_before, false)?,
         "the launcher's own job is what it was after another start too: {own_now:?}, was {own_before:?}"
     );
     // the client goes
@@ -57407,9 +57544,19 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
         below_before,
         "the program's job is gone and nothing is left below `programs`"
     );
+    // Nothing piles up per start: what the launcher's own job holds now (its heap at the peak of two starts at once, kept) is what it holds after more starts.
+    let settled = (job_use(rig.own, R::Pages)?.0, ledger_of(rig.own)?);
+    for txid in 3..6 {
+        a_start_on_the_other_connection(&rig, txid)?;
+    }
+    ensure_eq!(
+        (job_use(rig.own, R::Pages)?.0, ledger_of(rig.own)?),
+        settled,
+        "three more starts left the launcher's own job (pages, then threads, objects, kernel bytes, queued bytes) as it was"
+    );
     let own_now = ledger_of(rig.own)?;
     ensure!(
-        own_now[..3] == own_before[..3] && own_now[3] < own_before[3] + 256,
+        launcher_own_unchanged(rig.own, own_before, heap_before, false)?,
         "the launcher's own job is what it was, with one thread throughout: {own_now:?}, was {own_before:?}"
     );
     // (the launcher serves on: it ends with its last client)
@@ -57446,15 +57593,17 @@ fn the_shell_charges_the_program_that_asked() -> Outcome {
     let sj = job(rj, u64::MAX, u64::MAX, u64::MAX)?;
     sys::handle_close(rj);
     let (tty, tty_theirs) = socket()?;
-    let s = Startup {
-        args: vec![b"sh".to_vec()],
-        roles: vec![
+    let s = Startup::with(
+        &[b"sh"],
+        &[],
+        &[],
+        &[
             (Role::Tty, 0),
             (Role::ServiceFs, 1),
             (Role::ServiceLaunch, 2),
         ],
-        ..Startup::default()
-    };
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let shell = image
         .spawn_in(&bytes, &[tty_theirs, root.ch, rig.ch], sj)
@@ -57605,15 +57754,17 @@ fn sh_reports_no_memory_when_it_cannot_watch_a_pipe() -> Outcome {
     let sj = stream_proto::ipc_job(rj, 256 * 1024)?;
     sys::handle_close(rj);
     let (tty, tty_theirs) = socket()?;
-    let s = Startup {
-        args: vec![b"sh".to_vec()],
-        roles: vec![
+    let s = Startup::with(
+        &[b"sh"],
+        &[],
+        &[],
+        &[
             (Role::Tty, 0),
             (Role::ServiceFs, 1),
             (Role::ServiceLaunch, 2),
         ],
-        ..Startup::default()
-    };
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let shell = image
         .spawn_in(&bytes, &[tty_theirs, root.ch, rig.ch], sj)
@@ -57874,12 +58025,13 @@ fn a_c_program_polls_1000_pipes_at_a_constant_cost() -> Outcome {
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
     let (out_mine, out_theirs) = socket()?;
-    let s = Startup {
-        args: vec![b"ctest".to_vec(), b"pollmany".to_vec()],
-        namespace: vec![(b".".to_vec(), 1)],
-        roles: vec![(Role::Stdout, 0)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"ctest", b"pollmany"],
+        &[],
+        &[(b".", 1)],
+        &[(Role::Stdout, 0)],
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn_in(&bytes, &[out_theirs, dot.ch], j)
@@ -57981,11 +58133,12 @@ fn started_run_in(
     } else {
         sys::handle_close(sig_theirs);
     }
-    let s = Startup {
-        args: args.iter().map(|a| a.to_vec()).collect(),
+    let s = startup_of_vecs(
+        args.iter().map(|a| a.to_vec()).collect(),
+        vec![],
+        vec![],
         roles,
-        ..Startup::default()
-    };
+    );
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     // (a failure anywhere in the run ends both jobs, and so the program and every child it started, closes what the run still held and waits for the teardown: a
     // test that failed and left them alive kept the machine's memory, and every test after it met a full machine. `a_c_program_waits_for_200_children_by_events`
@@ -58066,10 +58219,7 @@ fn a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault() -> Outcome {
     };
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, image_footprint(image)? + 2048)?;
-    let s = Startup {
-        args: vec![b"ctest".to_vec(), b"memlimit".to_vec()],
-        ..Startup::default()
-    };
+    let s = Startup::with(&[b"ctest", b"memlimit"], &[], &[], &[]).unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn_in(&bytes, &[], j).map_err(|e| {
         let mut d = Detail::new();
@@ -58129,10 +58279,7 @@ fn a_c_programs_mmap_is_enomem_at_its_jobs_limit() -> Outcome {
     };
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, image_footprint(image)? + 512)?;
-    let s = Startup {
-        args: vec![b"ctest".to_vec(), b"mapfull".to_vec()],
-        ..Startup::default()
-    };
+    let s = Startup::with(&[b"ctest", b"mapfull"], &[], &[], &[]).unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn_in(&bytes, &[], j).map_err(|e| {
         let mut d = Detail::new();
@@ -58168,10 +58315,7 @@ fn a_c_program_names_its_threads() -> Outcome {
         offset: off,
         len,
     };
-    let s = Startup {
-        args: vec![b"ctest".to_vec(), b"names".to_vec()],
-        ..Startup::default()
-    };
+    let s = Startup::with(&[b"ctest", b"names"], &[], &[], &[]).unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn(&bytes, &[]).map_err(|e| {
         let mut d = Detail::new();
@@ -58395,10 +58539,7 @@ fn partial_munmap_gives_the_pages_back() -> Outcome {
     };
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, image_footprint(image)? + 2048)?;
-    let s = Startup {
-        args: vec![b"ctest".to_vec(), b"trim".to_vec()],
-        ..Startup::default()
-    };
+    let s = Startup::with(&[b"ctest", b"trim"], &[], &[], &[]).unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn_in(&bytes, &[], j).map_err(|e| {
         let mut d = Detail::new();
@@ -58467,15 +58608,13 @@ fn ctest_fork_case_in(
     let tmp = fsroot
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
-    let s = Startup {
-        args: vec![b"ctest".to_vec(), b"fork".to_vec(), which.to_vec()],
-        namespace: vec![
-            (b"/".to_vec(), 0),
-            (b".".to_vec(), 1),
-            (b"/tmp".to_vec(), 2),
-        ],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"ctest", b"fork", which],
+        &[],
+        &[(b"/", 0), (b".", 1), (b"/tmp", 2)],
+        &[],
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn_in(&bytes, &[slash.ch, dot.ch, tmp.ch], j)
@@ -58961,32 +59100,36 @@ fn a_server_whose_reply_is_refused_for_quota_answers_quota_and_keeps_the_connect
 fn a_refusal_frame_decodes_in_its_protocol() -> Outcome {
     use rt::service::Frame;
     let (q, m) = (S::Quota, S::NoMemory);
-    let b = Frame::File.refusal(7, q);
+    let b = Frame::File.refusal(7, q).unwrap();
     let f = proto::file::decode_reply(&b).map_err(|_| msg_at(line!()))?;
     ensure_eq!(
         (f.txid, f.status, f.payload.len()),
         (7, proto::file::status::QUOTA, 0),
         "file QUOTA"
     );
-    let b = Frame::File.refusal(7, m);
+    let b = Frame::File.refusal(7, m).unwrap();
     let f = proto::file::decode_reply(&b).map_err(|_| msg_at(line!()))?;
     ensure_eq!((f.txid, f.status), (7, m.code()), "file NO_MEMORY");
     ensure_eq!(
-        proto::net::decode_reply(&Frame::Net.refusal(8, q)).map(|r| (r.0, r.1, r.2.len())),
+        proto::net::decode_reply(&Frame::Net.refusal(8, q).unwrap()).map(|r| (r.0, r.1, r.2.len())),
         Some((8, proto::net::status::QUOTA, 0)),
         "net QUOTA"
     );
     ensure_eq!(
-        proto::net::decode_reply(&Frame::Net.refusal(8, m)).map(|r| (r.0, r.1)),
+        proto::net::decode_reply(&Frame::Net.refusal(8, m).unwrap()).map(|r| (r.0, r.1)),
         Some((8, proto::net::status::NO_MEMORY)),
         "net NO_MEMORY"
     );
     ensure_eq!(
-        proto::random::decode_reply(&Frame::Random.refusal(9, q)).map(|r| (r.0, r.1, r.2.len())),
+        proto::random::decode_reply(&Frame::Random.refusal(9, q).unwrap()).map(|r| (
+            r.0,
+            r.1,
+            r.2.len()
+        )),
         Some((9, proto::random::status::NO_MEMORY, 0)),
         "random"
     );
-    let b = Frame::Memd.refusal(10, m);
+    let b = Frame::Memd.refusal(10, m).unwrap();
     let r = proto::memd::decode_reply(&b).ok_or_else(|| msg_at(line!()))?;
     ensure_eq!(
         (r.txid, r.status, r.payload.len()),
@@ -58994,27 +59137,31 @@ fn a_refusal_frame_decodes_in_its_protocol() -> Outcome {
         "memd"
     );
     ensure_eq!(
-        proto::blk::decode_reply(&Frame::Blk.refusal(11, q)).map(|r| (r.0, r.1, r.2.len())),
+        proto::blk::decode_reply(&Frame::Blk.refusal(11, q).unwrap()).map(|r| (
+            r.0,
+            r.1,
+            r.2.len()
+        )),
         Some((11, proto::blk::Status::NoMemory, 0)),
         "blk"
     );
     ensure_eq!(
-        proto::devmgr::decode_reply(&Frame::Devmgr.refusal(12, q)),
+        proto::devmgr::decode_reply(&Frame::Devmgr.refusal(12, q).unwrap()),
         Some((12, proto::devmgr::Status::Quota)),
         "devmgr QUOTA"
     );
     ensure_eq!(
-        proto::devmgr::decode_reply(&Frame::Devmgr.refusal(12, m)),
+        proto::devmgr::decode_reply(&Frame::Devmgr.refusal(12, m).unwrap()),
         Some((12, proto::devmgr::Status::NoMemory)),
         "devmgr NO_MEMORY"
     );
     ensure_eq!(
-        proto::launch::decode_reply(&Frame::Launch.refusal(13, q)),
+        proto::launch::decode_reply(&Frame::Launch.refusal(13, q).unwrap()),
         Some((13, q.code())),
         "launch"
     );
     ensure_eq!(
-        proto::clock::decode_reply(&Frame::Clock.refusal(14, m)).map(|r| (r.0, r.1)),
+        proto::clock::decode_reply(&Frame::Clock.refusal(14, m).unwrap()).map(|r| (r.0, r.1)),
         Some((14, m.code())),
         "clock"
     );
@@ -59569,12 +59716,7 @@ fn via_launcher(
         forward.push(slash.ch);
         forward.push(dot.ch);
     }
-    let s = Startup {
-        args,
-        namespace,
-        roles: vec![(Role::Stdout, 0)],
-        ..Startup::default()
-    };
+    let s = startup_of_vecs(args, vec![], namespace, vec![(Role::Stdout, 0)]);
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let (status, proc) = ask_launcher_for(ch, bi, 1, off, len, &bytes, &forward, processes)?;
     ensure_eq!(status, 0, "the launcher started the program");
@@ -59796,11 +59938,13 @@ fn a_shell_call_waits_past_30_seconds_for_its_reply() -> Outcome {
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let (shell, theirs) = channel()?;
-    let s = Startup {
-        args: vec![b"ctest".to_vec(), b"fork".to_vec(), b"shellwait".to_vec()],
-        roles: vec![(Role::ServiceSpawn, 0)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"ctest", b"fork", b"shellwait"],
+        &[],
+        &[],
+        &[(Role::ServiceSpawn, 0)],
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn_in(&bytes, &[theirs], j).map_err(|e| {
         let mut d = Detail::new();
@@ -59829,7 +59973,7 @@ fn a_shell_call_waits_past_30_seconds_for_its_reply() -> Outcome {
             alive,
             "the program gave up its call before the shell answered"
         );
-        let m = proto::spawn::encode_reply(txid, 0, 0);
+        let m = proto::spawn::encode_reply(txid, 0, 0).unwrap();
         ensure_eq!(
             rt::service::answer(shell, rd.a3 as u64, &m, &[]).status,
             0,
@@ -59898,12 +60042,13 @@ fn open_posix_fork_cases_match_the_host() -> Outcome {
     let dot = fsroot
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
-    let s = Startup {
-        args: vec![b"ctest".to_vec(), b"pts".to_vec(), b"fork".to_vec()],
-        namespace: vec![(b"/".to_vec(), 1), (b".".to_vec(), 2)],
-        roles: vec![(Role::Stdout, 0)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"ctest", b"pts", b"fork"],
+        &[],
+        &[(b"/", 1), (b".", 2)],
+        &[(Role::Stdout, 0)],
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn_in(&bytes, &[out_theirs, slash.ch, dot.ch], j)
@@ -60658,7 +60803,7 @@ fn a_cloned_process_is_started_with_no_bootstrap_and_holds_its_parents_handle_va
     let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
     let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
     let parsed =
-        kcore::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
+        kshared::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     let t = proc_create()?;
     let (entry, stack_top) = rt::spawn::map_image(t, &parsed, &bytes, 0)
         .map_err(|_| detail("map the image into the clone"))?;

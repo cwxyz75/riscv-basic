@@ -11,8 +11,8 @@
 //! `flags` bit 0, in a VMO the request carries as its fourth handle. The arguments are held to Linux's `ARG_MAX` (2 MiB, counted as `execve`
 //! counts) and `MAX_ARG_STRLEN`. Reply: `txid:u32, status:i32` (the launcher's reply shape).
 
-use crate::{rd_u16, rd_u32, startup};
-use alloc::vec::Vec;
+use crate::{rd_u16, rd_u32, startup, Enc};
+use falloc::{FVec, NoMemory};
 
 pub const OP_SPAWN: u16 = 1;
 /// Send a signal to a program in the asker's chain: `txid:u32, op:u16 (2), reserved:u16 (0), pid:u32, sig:u32`.
@@ -42,9 +42,48 @@ pub struct Request<'a> {
     pub txid: u32,
     /// The program, by the name the shell knows commands by.
     pub prog: &'a [u8],
-    pub args: Vec<&'a [u8]>,
-    pub env: Vec<&'a [u8]>,
+    pub args: Strings<'a>,
+    pub env: Strings<'a>,
 }
+
+/// The strings of a request, read one at a time from the bytes (their lengths were all checked when the request was decoded): nothing is copied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Strings<'a> {
+    rest: &'a [u8],
+    left: usize,
+}
+
+impl<'a> Strings<'a> {
+    /// The strings that are left.
+    pub fn len(&self) -> usize {
+        self.left
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.left == 0
+    }
+}
+
+impl<'a> Iterator for Strings<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        if self.left == 0 {
+            return None;
+        }
+        let n = rd_u32(self.rest, 0)? as usize;
+        let s = self.rest.get(4..4 + n)?;
+        self.rest = &self.rest[4 + n..];
+        self.left -= 1;
+        Some(s)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.left, Some(self.left))
+    }
+}
+
+impl ExactSizeIterator for Strings<'_> {}
 
 /// A request whose strings may not have been read yet: [`decode_head`]'s answer. The strings are `inline` (all of them) or, when `in_vmo`, the
 /// first `strings_len` bytes of the request's fourth handle.
@@ -71,13 +110,21 @@ pub enum SpawnError {
     BadLength,
     /// [`decode`] of a request whose strings are in a VMO: use [`decode_head`].
     BlockMissing,
+    /// The request could not be built: the heap refused its room (nothing was written).
+    NoMemory,
+}
+
+impl From<NoMemory> for SpawnError {
+    fn from(_: NoMemory) -> SpawnError {
+        SpawnError::NoMemory
+    }
 }
 
 /// An encoded request: inline, or a head and the strings for the VMO (the request's fourth handle).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Encoded {
-    Inline(Vec<u8>),
-    Split { head: Vec<u8>, strings: Vec<u8> },
+    Inline(FVec<u8>),
+    Split { head: FVec<u8>, strings: FVec<u8> },
 }
 
 impl Encoded {
@@ -128,39 +175,48 @@ pub fn encode(
     check_args(prog, args.iter().chain(env).copied())?;
     let strings_len: usize = args.iter().chain(env).map(|s| 4 + s.len()).sum();
     let in_vmo = strings_len > startup::INLINE_STRINGS;
-    let mut out =
-        Vec::with_capacity(HEADER + 4 + prog.len() + if in_vmo { 0 } else { strings_len });
-    out.extend_from_slice(&txid.to_le_bytes());
-    out.extend_from_slice(&OP_SPAWN.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&(args.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(env.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(strings_len as u32).to_le_bytes());
-    out.extend_from_slice(&(if in_vmo { FLAG_STRINGS_VMO } else { 0 }).to_le_bytes());
-    out.extend_from_slice(&(prog.len() as u32).to_le_bytes());
-    out.extend_from_slice(prog);
-    let mut strings = Vec::new();
-    let dst = if in_vmo {
-        strings.reserve(strings_len);
-        &mut strings
-    } else {
-        &mut out
-    };
-    for s in args.iter().chain(env) {
-        dst.extend_from_slice(&(s.len() as u32).to_le_bytes());
-        dst.extend_from_slice(s);
-    }
+    let head_len = HEADER + 4 + prog.len();
+    // (the head is always inline: a program's name of 131,071 bytes with it can be over a message)
     if in_vmo {
-        // (the head is always inline: a program's name of 131,071 bytes with it can be over a message)
-        if strings_len > startup::BLOCK_MAX || out.len() > MAX_BYTES {
+        if strings_len > startup::BLOCK_MAX || head_len > MAX_BYTES {
             return Err(SpawnError::TooBig);
         }
-        return Ok(Encoded::Split { head: out, strings });
-    }
-    if out.len() > MAX_BYTES {
+    } else if head_len + strings_len > MAX_BYTES {
         return Err(SpawnError::TooBig);
     }
-    Ok(Encoded::Inline(out))
+    let put_head = |w: &mut Enc<'_>| {
+        w.u32(txid)
+            .u16(OP_SPAWN)
+            .u16(0)
+            .u32(args.len() as u32)
+            .u32(env.len() as u32)
+            .u32(strings_len as u32)
+            .u32(if in_vmo { FLAG_STRINGS_VMO } else { 0 })
+            .u32(prog.len() as u32)
+            .bytes(prog);
+    };
+    let put_strings = |w: &mut Enc<'_>| {
+        for s in args.iter().chain(env) {
+            w.u32(s.len() as u32).bytes(s);
+        }
+    };
+    let mut out = FVec::new();
+    if !in_vmo {
+        // (one reservation for the head and the strings after it)
+        let mut w = Enc::new(&mut out, head_len + strings_len)?;
+        put_head(&mut w);
+        put_strings(&mut w);
+        w.done()?;
+        return Ok(Encoded::Inline(out));
+    }
+    let mut w = Enc::new(&mut out, head_len)?;
+    put_head(&mut w);
+    w.done()?;
+    let mut strings = FVec::new();
+    let mut w = Enc::new(&mut strings, strings_len)?;
+    put_strings(&mut w);
+    w.done()?;
+    Ok(Encoded::Split { head: out, strings })
 }
 
 /// [`encode`] for a request that must be inline (a fixed small one): `TooBig` if its strings would need a VMO.
@@ -169,7 +225,7 @@ pub fn encode_inline(
     prog: &[u8],
     args: &[&[u8]],
     env: &[&[u8]],
-) -> Result<Vec<u8>, SpawnError> {
+) -> Result<FVec<u8>, SpawnError> {
     match encode(txid, prog, args, env)? {
         Encoded::Inline(b) => Ok(b),
         Encoded::Split { .. } => Err(SpawnError::TooBig),
@@ -262,18 +318,16 @@ impl<'a> Head<'a> {
             *at += 4 + n;
             Ok(s)
         };
-        let mut args = Vec::with_capacity(self.nargs);
+        let args_at = at;
         let mut cost = startup::arg_size(self.prog.len(), core::iter::empty());
         for _ in 0..self.nargs {
             let s = take(&mut at)?;
             cost = cost.saturating_add(startup::arg_cost(s.len()));
-            args.push(s);
         }
-        let mut env = Vec::with_capacity(self.nenv);
+        let env_at = at;
         for _ in 0..self.nenv {
             let s = take(&mut at)?;
             cost = cost.saturating_add(startup::arg_cost(s.len()));
-            env.push(s);
         }
         if at != block.len() {
             return Err(SpawnError::BadLength);
@@ -284,8 +338,14 @@ impl<'a> Head<'a> {
         Ok(Request {
             txid: self.txid,
             prog: self.prog,
-            args,
-            env,
+            args: Strings {
+                rest: &block[args_at..],
+                left: self.nargs,
+            },
+            env: Strings {
+                rest: &block[env_at..],
+                left: self.nenv,
+            },
         })
     }
 }
@@ -301,12 +361,20 @@ pub fn decode(b: &[u8]) -> Result<Request<'_>, SpawnError> {
 
 /// The reply to a spawn: `txid:u32, status:i32, pid:u32` (the new program's pid, 0 on failure), and on success its process
 /// handle. The reply to a signal request is the same shape with pid 0.
-pub fn encode_reply(txid: u32, status: i32, pid: u32) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(&txid.to_le_bytes());
-    out.extend_from_slice(&status.to_le_bytes());
-    out.extend_from_slice(&pid.to_le_bytes());
-    out
+pub fn encode_reply(txid: u32, status: i32, pid: u32) -> Result<FVec<u8>, NoMemory> {
+    crate::new_buf(|out| encode_reply_into(out, txid, status, pid))
+}
+
+/// [`encode_reply`] into a buffer the caller keeps (appended to; `NoMemory` leaves it as it was).
+pub fn encode_reply_into(
+    out: &mut FVec<u8>,
+    txid: u32,
+    status: i32,
+    pid: u32,
+) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, 12)?;
+    e.u32(txid).i32(status).u32(pid);
+    e.done()
 }
 
 pub fn decode_reply(b: &[u8]) -> Option<(u32, i32, u32)> {
@@ -316,14 +384,20 @@ pub fn decode_reply(b: &[u8]) -> Option<(u32, i32, u32)> {
     Some((rd_u32(b, 0)?, rd_u32(b, 4)? as i32, rd_u32(b, 8)?))
 }
 
-pub fn encode_signal(txid: u32, pid: u32, sig: u32) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(&txid.to_le_bytes());
-    out.extend_from_slice(&OP_SIGNAL.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&pid.to_le_bytes());
-    out.extend_from_slice(&sig.to_le_bytes());
-    out
+pub fn encode_signal(txid: u32, pid: u32, sig: u32) -> Result<FVec<u8>, NoMemory> {
+    crate::new_buf(|out| encode_signal_into(out, txid, pid, sig))
+}
+
+/// [`encode_signal`] into a buffer the caller keeps (appended to; `NoMemory` leaves it as it was).
+pub fn encode_signal_into(
+    out: &mut FVec<u8>,
+    txid: u32,
+    pid: u32,
+    sig: u32,
+) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, SIGNAL_BYTES)?;
+    e.u32(txid).u16(OP_SIGNAL).u16(0).u32(pid).u32(sig);
+    e.done()
 }
 
 /// A request a program sends the shell.
@@ -344,14 +418,20 @@ pub enum Message<'a> {
     },
 }
 
-pub fn encode_term(txid: u32, what: u16, value: u32) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(&txid.to_le_bytes());
-    out.extend_from_slice(&OP_TERM.to_le_bytes());
-    out.extend_from_slice(&what.to_le_bytes());
-    out.extend_from_slice(&value.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out
+pub fn encode_term(txid: u32, what: u16, value: u32) -> Result<FVec<u8>, NoMemory> {
+    crate::new_buf(|out| encode_term_into(out, txid, what, value))
+}
+
+/// [`encode_term`] into a buffer the caller keeps (appended to; `NoMemory` leaves it as it was).
+pub fn encode_term_into(
+    out: &mut FVec<u8>,
+    txid: u32,
+    what: u16,
+    value: u32,
+) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, TERM_BYTES)?;
+    e.u32(txid).u16(OP_TERM).u16(what).u32(value).u32(0);
+    e.done()
 }
 
 pub fn decode_message(b: &[u8]) -> Result<Message<'_>, SpawnError> {
@@ -385,10 +465,11 @@ pub fn decode_message(b: &[u8]) -> Result<Message<'_>, SpawnError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
 
     fn inline(e: Encoded) -> Vec<u8> {
         match e {
-            Encoded::Inline(b) => b,
+            Encoded::Inline(b) => b.to_vec(),
             Encoded::Split { .. } => panic!("split"),
         }
     }
@@ -399,8 +480,8 @@ mod tests {
         let r = decode(&b).unwrap();
         assert_eq!(r.txid, 7);
         assert_eq!(r.prog, b"busybox");
-        assert_eq!(r.args, [&b"echo"[..], b"hi"]);
-        assert_eq!(r.env, [&b"A=1"[..]]);
+        assert_eq!(r.args.collect::<Vec<_>>(), [&b"echo"[..], b"hi"]);
+        assert_eq!(r.env.collect::<Vec<_>>(), [&b"A=1"[..]]);
     }
 
     #[test]
@@ -482,11 +563,11 @@ mod tests {
         };
         assert!(h.in_vmo && h.strings_len == strings.len());
         let r = h.with_strings(&strings).unwrap();
-        assert_eq!(r.args, a);
-        assert_eq!(r.env, e);
+        assert_eq!(r.args.collect::<Vec<_>>(), a);
+        assert_eq!(r.env.collect::<Vec<_>>(), e);
         // a short block is refused, a long one too
         assert!(h.with_strings(&strings[1..]).is_err());
-        let mut longer = strings.clone();
+        let mut longer = strings.to_vec();
         longer.push(0);
         assert!(h.with_strings(&longer).is_err());
     }
@@ -559,9 +640,12 @@ mod tests {
 
     #[test]
     fn replies_and_signals_round_trip() {
-        assert_eq!(decode_reply(&encode_reply(5, -3, 9)), Some((5, -3, 9)));
+        assert_eq!(
+            decode_reply(&encode_reply(5, -3, 9).unwrap()),
+            Some((5, -3, 9))
+        );
         assert_eq!(decode_reply(&[0; 8]), None);
-        let m = encode_signal(4, 77, 15);
+        let m = encode_signal(4, 77, 15).unwrap().to_vec();
         assert_eq!(
             decode_message(&m),
             Ok(Message::Signal {
@@ -576,7 +660,7 @@ mod tests {
         let mut longer = m.clone();
         longer.push(0);
         assert!(decode_message(&longer).is_err());
-        let t = encode_term(6, TERM_SET_MODE, 5);
+        let t = encode_term(6, TERM_SET_MODE, 5).unwrap().to_vec();
         assert_eq!(
             decode_message(&t),
             Ok(Message::Term {

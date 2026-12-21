@@ -187,7 +187,7 @@ pub fn init_dying(n: usize) {
         .try_reserve(n)
         .expect("memory for the dying-process table");
     for _ in 0..n {
-        table.push(DyingRec::new());
+        table.try_push(DyingRec::new()).expect("room was reserved");
     }
     let old = DYING_TABLE.swap(
         alloc::boxed::Box::into_raw(alloc::boxed::Box::new(table)),

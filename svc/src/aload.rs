@@ -1,5 +1,5 @@
 //! Building a process from an ELF image, as a state machine that can be **resumed** (AVR3, OD416, S4-SPEC amendment of 2026-12-16 item 4): the pure half of
-//! `rt::spawn`. `no_std` + `alloc`, `forbid(unsafe_code)`; everything the kernel is asked is asked through [`Env`], so that the host tests run it against a fake that
+//! `rt::spawn`. `no_std`, `forbid(unsafe_code)`; everything the kernel is asked is asked through [`Env`], so that the host tests run it against a fake that
 //! counts what is made and what is given back.
 //!
 //! Two drivers share one set of steps (what the one-shot loader does between two reads of the image):
@@ -10,18 +10,16 @@
 //!   for it: a read that waits for the client's pager is an event on the server's port. The reads, in order: the header and program headers (and, for a static-PIE,
 //!   its dynamic section and relocation table, and the ABI note), each into a `Vec`; then, for each segment, its file bytes into the segment's VMO.
 //!
-//! The header, the program headers, the relocations and the note are checked by `kcore::elf` itself, over a **resident** copy of the pieces of the image read so
+//! The header, the program headers, the relocations and the note are checked by `kshared::elf` itself, over a **resident** copy of the pieces of the image read so
 //! far ([`Resident`]): a read the parser makes of a piece not yet read is not an error but the next [`Want`], and the parse begins again when it arrives. So the
 //! machine and the one-shot loader accept and refuse the same images with the same error, by the same code. A piece is read a window at a time, the window doubling
 //! (16 KiB up to 1 MiB) as misses go on, so the parses a load makes are logarithmic in the image's tables, not one per window.
 
-extern crate alloc;
-
 use abi::rights::ProcessRights;
 use abi::user::STACK_TOP;
-use alloc::vec::Vec;
 use core::cell::Cell;
-use kcore::elf::{self, Source};
+use falloc::FVec;
+use kshared::elf::{self, Source};
 
 /// Why a spawn failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -275,11 +273,26 @@ fn create_process<E: Env>(
     }
 }
 
-/// Whether the ABI note `note` fits the running kernel `running`.
-fn abi_ok(note: Result<(u32, u32), elf::NoteError>, running: Option<(u32, u32)>) -> bool {
+/// The refusal of an image the parser could not read: a shortage of memory is a shortage (`Sys(NoMemory)`), not a bad image.
+fn elf_refusal(e: elf::ElfError) -> SpawnError {
+    match e {
+        elf::ElfError::NoMemory => SpawnError::Sys(abi::status::Status::NoMemory.code()),
+        _ => SpawnError::BadElf,
+    }
+}
+
+/// Whether the ABI note `note` fits the running kernel `running`: `AbiMismatch` if it does not (or there is none), and a shortage of memory in the
+/// reading of it is `Sys(NoMemory)`, never a mismatch.
+fn abi_ok(
+    note: Result<(u32, u32), elf::NoteError>,
+    running: Option<(u32, u32)>,
+) -> Result<(), SpawnError> {
     match (note, running) {
-        (Ok(built), Some(run)) => abi::version::compatible(built, run),
-        _ => false,
+        (Err(elf::NoteError::NoMemory), _) => {
+            Err(SpawnError::Sys(abi::status::Status::NoMemory.code()))
+        }
+        (Ok(built), Some(run)) if abi::version::compatible(built, run) => Ok(()),
+        _ => Err(SpawnError::AbiMismatch),
     }
 }
 
@@ -324,11 +337,10 @@ pub fn map_sync<E: Env, S: Source + ?Sized>(
     job: u64,
 ) -> Result<(u64, u64), SpawnError> {
     let at = place(env, proc, parsed, job)?;
-    let mut piece: Vec<u8> = Vec::new();
-    if piece.try_reserve_exact(COPY_PIECE).is_err() {
+    let mut piece: FVec<u8> = FVec::new();
+    if piece.try_reserve_exact(COPY_PIECE).is_err() || piece.try_resize(COPY_PIECE, 0).is_err() {
         return Err(SpawnError::TooBig);
     }
-    piece.resize(COPY_PIECE, 0);
     for seg in &parsed.segments {
         let (vmo, pages, lead) = make_segment(env, seg, &at, job)?;
         if let Err(e) = copy_segment(env, image, seg, (vmo, lead), &mut piece) {
@@ -354,13 +366,14 @@ pub fn spawn_sync<E: Env, S: Source + ?Sized>(
         close_all(env, handles);
         Err(e)
     };
-    let Ok(parsed) = elf::parse_source(image) else {
-        return early(env, SpawnError::BadElf);
+    let parsed = match elf::parse_source(image) {
+        Ok(p) => p,
+        Err(e) => return early(env, elf_refusal(e)),
     };
     // (AC1b: before any process, VMO or mapping is made, so a refusal leaves nothing behind)
     let running = env.running_abi();
-    if !abi_ok(elf::abi_note_source(image), running) {
-        return early(env, SpawnError::AbiMismatch);
+    if let Err(e) = abi_ok(elf::abi_note_source(image), running) {
+        return early(env, e);
     }
     let proc = match create_process(env, job, startup, handles) {
         Ok(p) => p,
@@ -390,7 +403,7 @@ pub fn spawn_sync<E: Env, S: Source + ?Sized>(
 pub struct Resident {
     len: u64,
     /// `(start, bytes)`, sorted by start, disjoint.
-    chunks: Vec<(u64, Vec<u8>)>,
+    chunks: FVec<(u64, FVec<u8>)>,
     missing: Cell<Option<u64>>,
 }
 
@@ -398,7 +411,7 @@ impl Resident {
     pub fn new(len: u64) -> Resident {
         Resident {
             len,
-            chunks: Vec::new(),
+            chunks: FVec::new(),
             missing: Cell::new(None),
         }
     }
@@ -415,13 +428,9 @@ impl Resident {
     }
 
     /// Hold `bytes` read from `offset` (inside a gap: see [`Resident::gap_end`]). `false` if the room for it cannot be had.
-    fn insert(&mut self, offset: u64, bytes: Vec<u8>) -> bool {
-        if self.chunks.try_reserve(1).is_err() {
-            return false;
-        }
+    fn insert(&mut self, offset: u64, bytes: FVec<u8>) -> bool {
         let i = self.chunks.partition_point(|(s, _)| *s < offset);
-        self.chunks.insert(i, (offset, bytes));
-        true
+        self.chunks.try_insert(i, (offset, bytes)).is_ok()
     }
 }
 
@@ -501,7 +510,7 @@ pub enum Fed {
     /// The first call.
     Start,
     /// The bytes of a [`Sink::Vec`] read.
-    Vec(Vec<u8>),
+    Vec(FVec<u8>),
     /// A [`Sink::Vmo`] read is in the VMO.
     Vmo,
     /// The read failed with this status (a pager that failed or died, a VMO that shrank, a refusal of room): the image could not be read, as a [`Source`]'s `false`.
@@ -531,9 +540,9 @@ enum Phase {
 pub struct Machine {
     phase: Phase,
     job: u64,
-    startup: Vec<u8>,
+    startup: FVec<u8>,
     /// The handles that move into the child's message (ours until `moved`).
-    handles: Vec<u64>,
+    handles: FVec<u64>,
     moved: bool,
     resident: Resident,
     held: u64,
@@ -550,7 +559,7 @@ pub struct Machine {
 
 impl Machine {
     /// A spawn of the `len`-byte image with `startup` and `handles` (owned: they are consumed in every case).
-    pub fn new(len: u64, job: u64, startup: Vec<u8>, handles: Vec<u64>) -> Machine {
+    pub fn new(len: u64, job: u64, startup: FVec<u8>, handles: FVec<u64>) -> Machine {
         Machine {
             phase: Phase::Parse,
             job,
@@ -659,16 +668,17 @@ impl Machine {
         if let Some(at) = self.resident.take_missing() {
             return self.want_vec(env, at);
         }
-        let Ok(parsed) = parsed else {
-            return self.fail(env, SpawnError::BadElf);
+        let parsed = match parsed {
+            Ok(p) => p,
+            Err(e) => return self.fail(env, elf_refusal(e)),
         };
         let note = elf::abi_note_source(&self.resident);
         if let Some(at) = self.resident.take_missing() {
             return self.want_vec(env, at);
         }
         let running = env.running_abi();
-        if !abi_ok(note, running) {
-            return self.fail(env, SpawnError::AbiMismatch);
+        if let Err(e) = abi_ok(note, running) {
+            return self.fail(env, e);
         }
         // (the header, the tables and the note are checked: nothing of them is kept)
         self.resident = Resident::new(0);

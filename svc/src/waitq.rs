@@ -1,8 +1,8 @@
 //! A queue of requests that wait for a back end, with no count of its own (QDEF2, OD409): each entry is charged to its client's account
-//! as held bytes (its own bytes and the place it takes in the queue) and admitted only if the heap can grow by it. Pulled out of `devd`
+//! as held bytes (its own bytes and the place it takes in the queue) and admitted only if the queue can make the room for it. Pulled out of `devd`
 //! so that the charge and the credit have a host oracle: whatever happens to an entry, its charge is credited exactly once.
-use crate::{AccountId, Accounts, Refuse, Room};
-use alloc::collections::VecDeque;
+use crate::{AccountId, Accounts, Refuse};
+use falloc::FDeque;
 
 /// What one queued entry costs besides its own bytes: its place in the queue, twice (a queue that grows by doubling holds up to twice
 /// what it uses).
@@ -19,7 +19,7 @@ pub struct Queued<T> {
 }
 
 pub struct WaitQueue<T> {
-    q: VecDeque<Queued<T>>,
+    q: FDeque<Queued<T>>,
 }
 
 impl<T> Default for WaitQueue<T> {
@@ -30,7 +30,7 @@ impl<T> Default for WaitQueue<T> {
 
 impl<T> WaitQueue<T> {
     pub const fn new() -> Self {
-        WaitQueue { q: VecDeque::new() }
+        WaitQueue { q: FDeque::new() }
     }
 
     pub fn len(&self) -> usize {
@@ -42,11 +42,10 @@ impl<T> WaitQueue<T> {
     }
 
     /// Queue `item`, which will carry `own` bytes, for `account`. Refused with the item back and nothing changed: `Quota` if the
-    /// account's chain cannot hold `own` and the entry, `NoMemory` if the heap cannot grow by it.
+    /// account's chain cannot hold `own` and the entry, `NoMemory` if the queue cannot make the room.
     pub fn enqueue(
         &mut self,
         accounts: &mut Accounts,
-        room: &mut dyn Room,
         account: AccountId,
         own: u32,
         item: T,
@@ -55,24 +54,29 @@ impl<T> WaitQueue<T> {
         if let Err(e) = accounts.charge_held(account, bytes) {
             return Err((item, e));
         }
-        if !room.room(entry_bytes::<T>() as usize) || self.q.try_reserve(1).is_err() {
+        // (the room is made for the one entry before it is pushed: a refusal gives the charge back and the item with it)
+        if self.q.try_reserve(1).is_err() {
             accounts.release_held(account, bytes);
             return Err((item, Refuse::NoMemory));
         }
-        self.q.push_back(Queued {
+        let queued = Queued {
             item,
             account,
             bytes,
-        });
-        Ok(())
+        };
+        match self.q.push_back_reserved(queued) {
+            Ok(()) => Ok(()),
+            Err(q) => {
+                accounts.release_held(account, bytes);
+                Err((q.item, Refuse::NoMemory))
+            }
+        }
     }
 
     /// The oldest entry. An empty queue gives its storage back.
     pub fn pop(&mut self) -> Option<Queued<T>> {
         let e = self.q.pop_front();
-        if self.q.is_empty() {
-            self.q = VecDeque::new();
-        }
+        self.q.release_if_empty();
         e
     }
 }

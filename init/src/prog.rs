@@ -31,7 +31,7 @@ pub fn start() -> Result<Prog, i32> {
 
 impl Prog {
     /// The arguments after the program name.
-    pub fn args(&self) -> &[Vec<u8>] {
+    pub fn args(&self) -> &[falloc::FVec<u8>] {
         self.env.startup.args.get(1..).unwrap_or(&[])
     }
 
@@ -72,11 +72,11 @@ impl Prog {
         let mut f = dir.open(rel, 0, proto::file::rights::READ)?;
         let data = f.read_all();
         f.close();
-        Ok(data?)
+        Ok(data?.to_vec())
     }
 
     /// The entries of a directory.
-    pub fn read_dir(&self, path: &[u8]) -> Result<Vec<proto::file::DirEntry>, i32> {
+    pub fn read_dir(&self, path: &[u8]) -> Result<Vec<rt::fs::DirEntry>, i32> {
         let (base, rel) = self.base_for(path).ok_or(-1)?;
         let mut dir = rt::fs::Fs::new(base);
         let want = proto::file::rights::READ | proto::file::rights::ENUMERATE;
@@ -87,7 +87,7 @@ impl Prog {
         };
         let list = d.read_dir();
         d.close();
-        Ok(list?)
+        Ok(list?.into_iter().collect())
     }
 
     /// The connection a path is relative to: `/` for absolute paths when the program was given a

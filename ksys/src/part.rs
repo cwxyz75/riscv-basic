@@ -365,7 +365,7 @@ impl PartDir for HostParts {
         self.map.borrow().len()
     }
     fn adopt(&self, tid: Tid, part: FBox<UserPart>) {
-        let _ = self.map.borrow_mut().insert_reserved(tid, part);
+        falloc::Reserved::reserved(self.map.borrow_mut().insert_reserved(tid, part));
     }
     fn forget(&self, tid: Tid) {
         self.map.borrow_mut().remove(&tid);

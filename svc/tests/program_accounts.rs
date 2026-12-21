@@ -1,6 +1,6 @@
 //! The account of a program (T293, OD186, R-SPEC section 3): the default limits stop one program inside its own account, a program
 //! that starts others mints sub-accounts that are charged to its own, and everything comes back when the connections go.
-use svc::{Accounts, Always, Budget, Limits, Refuse, ACCOUNT_BYTES, MAX_ACCOUNT_DEPTH, ROOT};
+use svc::{Accounts, Limits, Refuse, ACCOUNT_BYTES, MAX_ACCOUNT_DEPTH, ROOT};
 
 /// What a profile's quota might give a program: sixteen connections, 64 KiB held and sixteen requests (the figures the account used to
 /// default to; the default is none of its own now, `Limits::NONE`).
@@ -22,9 +22,9 @@ const POOL: Limits = Limits {
 
 #[test]
 fn a_program_stops_at_its_own_account_and_the_pool_is_left_to_the_rest() {
-    let mut a = Accounts::new(POOL);
-    let first = a.open(&mut Always, ROOT, DEFAULT_LIMITS).unwrap();
-    let second = a.open(&mut Always, ROOT, DEFAULT_LIMITS).unwrap();
+    let mut a = Accounts::new(POOL).unwrap();
+    let first = a.open(ROOT, DEFAULT_LIMITS).unwrap();
+    let second = a.open(ROOT, DEFAULT_LIMITS).unwrap();
     for _ in 0..DEFAULT_LIMITS.conns {
         a.charge_conn(first).unwrap();
     }
@@ -38,17 +38,16 @@ fn a_program_stops_at_its_own_account_and_the_pool_is_left_to_the_rest() {
 
 #[test]
 fn a_sub_account_is_charged_to_its_parent_and_cannot_exceed_it() {
-    let mut a = Accounts::new(POOL);
-    let prog = a.open(&mut Always, ROOT, DEFAULT_LIMITS).unwrap();
+    let mut a = Accounts::new(POOL).unwrap();
+    let prog = a.open(ROOT, DEFAULT_LIMITS).unwrap();
     // a child may not be looser than its parent
     let loose = Limits {
         conns: DEFAULT_LIMITS.conns + 1,
         ..DEFAULT_LIMITS
     };
-    assert_eq!(a.open(&mut Always, prog, loose), Err(Refuse::Invalid));
+    assert_eq!(a.open(prog, loose), Err(Refuse::Invalid));
     let child = a
         .open(
-            &mut Always,
             prog,
             Limits {
                 conns: 4,
@@ -72,7 +71,6 @@ fn a_sub_account_is_charged_to_its_parent_and_cannot_exceed_it() {
     assert_eq!(a.charge_conn(prog), Err(Refuse::Quota));
     // and a parent that is full refuses its child's next connection too, though the child has room
     let roomy = a.open(
-        &mut Always,
         prog,
         Limits {
             conns: 1,
@@ -85,9 +83,9 @@ fn a_sub_account_is_charged_to_its_parent_and_cannot_exceed_it() {
 
 #[test]
 fn everything_comes_back_when_the_program_ends() {
-    let mut a = Accounts::new(POOL);
-    let prog = a.open(&mut Always, ROOT, DEFAULT_LIMITS).unwrap();
-    let child = a.open(&mut Always, prog, DEFAULT_LIMITS).unwrap();
+    let mut a = Accounts::new(POOL).unwrap();
+    let prog = a.open(ROOT, DEFAULT_LIMITS).unwrap();
+    let child = a.open(prog, DEFAULT_LIMITS).unwrap();
     for _ in 0..3 {
         a.charge_conn(child).unwrap();
     }
@@ -114,7 +112,7 @@ fn everything_comes_back_when_the_program_ends() {
     assert_eq!(a.close(prog), Ok(()));
     assert_eq!(a.count(), 1);
     assert_eq!(a.usage(ROOT).unwrap(), (0, 0, 0), "and the records");
-    let again = a.open(&mut Always, ROOT, DEFAULT_LIMITS).unwrap();
+    let again = a.open(ROOT, DEFAULT_LIMITS).unwrap();
     assert_eq!(a.usage(again).unwrap(), (0, 0, 0));
 }
 
@@ -122,10 +120,9 @@ fn everything_comes_back_when_the_program_ends() {
 /// allowed under any parent (the accounts above hold it), and the room of a child under such an account is the nearest limit above.
 #[test]
 fn file_bytes_may_not_exceed_the_parents_and_none_of_its_own_is_allowed() {
-    let mut a = Accounts::new(POOL);
+    let mut a = Accounts::new(POOL).unwrap();
     let prog = a
         .open(
-            &mut Always,
             ROOT,
             Limits {
                 file_bytes: 1000,
@@ -137,10 +134,9 @@ fn file_bytes_may_not_exceed_the_parents_and_none_of_its_own_is_allowed() {
         file_bytes: 1001,
         ..DEFAULT_LIMITS
     };
-    assert_eq!(a.open(&mut Always, prog, over), Err(Refuse::Invalid));
+    assert_eq!(a.open(prog, over), Err(Refuse::Invalid));
     let ok = a
         .open(
-            &mut Always,
             prog,
             Limits {
                 file_bytes: 1000,
@@ -150,12 +146,11 @@ fn file_bytes_may_not_exceed_the_parents_and_none_of_its_own_is_allowed() {
         .unwrap();
     assert_eq!(a.file_room(ok), 1000);
     // none of its own: allowed, and held by the accounts above
-    let none = a.open(&mut Always, prog, DEFAULT_LIMITS).unwrap();
+    let none = a.open(prog, DEFAULT_LIMITS).unwrap();
     assert_eq!(a.file_room(none), 1000);
     // a child of an account with none of its own is held by the nearest limit above
     assert_eq!(
         a.open(
-            &mut Always,
             none,
             Limits {
                 file_bytes: 1001,
@@ -166,7 +161,6 @@ fn file_bytes_may_not_exceed_the_parents_and_none_of_its_own_is_allowed() {
     );
     assert!(a
         .open(
-            &mut Always,
             none,
             Limits {
                 file_bytes: 400,
@@ -193,11 +187,10 @@ fn file_bytes_on_the_wire_zero_is_none_and_nothing_larger_than_an_account_holds(
 /// A server reaps closed connections only where they stand in the way: under the highest full account of the chain.
 #[test]
 fn the_highest_full_account_is_the_one_in_the_way() {
-    let mut a = Accounts::new(POOL);
-    let prog = a.open(&mut Always, ROOT, DEFAULT_LIMITS).unwrap();
+    let mut a = Accounts::new(POOL).unwrap();
+    let prog = a.open(ROOT, DEFAULT_LIMITS).unwrap();
     let child = a
         .open(
-            &mut Always,
             prog,
             Limits {
                 conns: 2,
@@ -205,7 +198,7 @@ fn the_highest_full_account_is_the_one_in_the_way() {
             },
         )
         .unwrap();
-    let other = a.open(&mut Always, ROOT, DEFAULT_LIMITS).unwrap();
+    let other = a.open(ROOT, DEFAULT_LIMITS).unwrap();
     assert_eq!(a.full_for_conn(child), None);
     a.charge_conn(child).unwrap();
     a.charge_conn(child).unwrap();
@@ -223,14 +216,14 @@ fn the_highest_full_account_is_the_one_in_the_way() {
 
 /// A root with no limit of its own in any field: only the heap and the depth bound what a client can make it keep.
 fn unlimited() -> Accounts {
-    Accounts::new(Limits::NONE)
+    Accounts::new(Limits::NONE).unwrap()
 }
 
 #[test]
 fn ten_thousand_accounts_open_under_an_unlimited_root() {
     let mut a = unlimited();
     for i in 0..10_000 {
-        a.open(&mut Always, ROOT, Limits::NONE)
+        a.open(ROOT, Limits::NONE)
             .unwrap_or_else(|e| panic!("open {i}: {e:?}"));
     }
     assert_eq!(a.count(), 10_001);
@@ -241,7 +234,6 @@ fn a_none_account_nests_under_a_tight_parent_and_the_parent_binds() {
     let mut a = unlimited();
     let tight = a
         .open(
-            &mut Always,
             ROOT,
             Limits {
                 conns: 4,
@@ -250,7 +242,7 @@ fn a_none_account_nests_under_a_tight_parent_and_the_parent_binds() {
         )
         .unwrap();
     // (T297: a launcher's NONE account under a forwarded tight one nests; it is no longer `Invalid`)
-    let child = a.open(&mut Always, tight, Limits::NONE).unwrap();
+    let child = a.open(tight, Limits::NONE).unwrap();
     for _ in 0..4 {
         a.charge_conn(child).unwrap();
     }
@@ -263,7 +255,6 @@ fn a_finite_child_above_its_parent_is_invalid() {
     let mut a = unlimited();
     let tight = a
         .open(
-            &mut Always,
             ROOT,
             Limits {
                 conns: 4,
@@ -272,7 +263,7 @@ fn a_finite_child_above_its_parent_is_invalid() {
             },
         )
         .unwrap();
-    let none = a.open(&mut Always, tight, Limits::NONE).unwrap();
+    let none = a.open(tight, Limits::NONE).unwrap();
     for under in [tight, none] {
         for bad in [
             Limits {
@@ -284,13 +275,12 @@ fn a_finite_child_above_its_parent_is_invalid() {
                 ..Limits::NONE
             },
         ] {
-            assert_eq!(a.open(&mut Always, under, bad), Err(Refuse::Invalid));
+            assert_eq!(a.open(under, bad), Err(Refuse::Invalid));
         }
     }
     // (a field that equals the least above it is stored as none of its own: it could never bind)
     let same = a
         .open(
-            &mut Always,
             none,
             Limits {
                 conns: 4,
@@ -307,8 +297,9 @@ fn stream_bytes_are_a_64_bit_count() {
     let mut a = Accounts::new(Limits {
         stream_bytes: 6 << 30,
         ..Limits::NONE
-    });
-    let c = a.open(&mut Always, ROOT, Limits::NONE).unwrap();
+    })
+    .unwrap();
+    let c = a.open(ROOT, Limits::NONE).unwrap();
     a.charge_stream(c, 5 << 30).unwrap();
     assert_eq!(a.stream_left(c), 1 << 30);
     a.charge_stream(c, 1 << 30).unwrap();
@@ -328,14 +319,15 @@ fn a_chain_of_accounts_costs_its_root_held_bytes() {
     let mut a = Accounts::new(Limits {
         held_bytes: 8192,
         ..Limits::NONE
-    });
+    })
+    .unwrap();
     let fits = 8192 / ACCOUNT_BYTES;
     for _ in 0..fits {
-        a.open(&mut Always, ROOT, Limits::NONE).unwrap();
+        a.open(ROOT, Limits::NONE).unwrap();
     }
     let before = (a.usage(ROOT).unwrap(), a.count());
     assert_eq!(
-        a.open(&mut Always, ROOT, Limits::NONE),
+        a.open(ROOT, Limits::NONE),
         Err(Refuse::Quota),
         "the {}th",
         fits + 1
@@ -354,11 +346,11 @@ fn accounts_nest_sixteen_deep_and_no_deeper() {
     let mut a = unlimited();
     let mut at = ROOT;
     for _ in 0..15 {
-        at = a.open(&mut Always, at, Limits::NONE).unwrap();
+        at = a.open(at, Limits::NONE).unwrap();
     }
     assert_eq!(a.depth(at), Ok(16));
     let before = (a.usage(at).unwrap(), a.usage(ROOT).unwrap(), a.count());
-    assert_eq!(a.open(&mut Always, at, Limits::NONE), Err(Refuse::Quota));
+    assert_eq!(a.open(at, Limits::NONE), Err(Refuse::Quota));
     assert_eq!(
         (a.usage(at).unwrap(), a.usage(ROOT).unwrap(), a.count()),
         before
@@ -371,7 +363,7 @@ fn the_charge_walk_visits_only_limiting_ancestors() {
     let mut a = unlimited();
     let mut at = ROOT;
     for _ in 0..15 {
-        at = a.open(&mut Always, at, Limits::NONE).unwrap();
+        at = a.open(at, Limits::NONE).unwrap();
     }
     let s0 = a.steps();
     a.charge_inflight(at).unwrap();
@@ -382,12 +374,12 @@ fn the_charge_walk_visits_only_limiting_ancestors() {
     let mut a = Accounts::new(Limits {
         inflight: 1000,
         ..Limits::NONE
-    });
+    })
+    .unwrap();
     let mut at = ROOT;
     for i in 0..15 {
         at = a
             .open(
-                &mut Always,
                 at,
                 Limits {
                     inflight: 900 - i,
@@ -410,7 +402,6 @@ fn a_none_account_counts_only_its_own_usage() {
     let mut a = unlimited();
     let parent = a
         .open(
-            &mut Always,
             ROOT,
             Limits {
                 conns: 4,
@@ -418,8 +409,8 @@ fn a_none_account_counts_only_its_own_usage() {
             },
         )
         .unwrap();
-    let child = a.open(&mut Always, parent, Limits::NONE).unwrap();
-    let grand = a.open(&mut Always, child, Limits::NONE).unwrap();
+    let child = a.open(parent, Limits::NONE).unwrap();
+    let grand = a.open(child, Limits::NONE).unwrap();
     a.charge_conn(grand).unwrap();
     a.charge_conn(grand).unwrap();
     assert_eq!(a.usage(parent).unwrap().0, 2);
@@ -441,7 +432,7 @@ fn a_none_account_counts_only_its_own_usage() {
 fn count_is_kept_not_counted() {
     let mut a = unlimited();
     let ids: Vec<_> = (0..10_000)
-        .map(|_| a.open(&mut Always, ROOT, Limits::NONE).unwrap())
+        .map(|_| a.open(ROOT, Limits::NONE).unwrap())
         .collect();
     for id in ids.iter().take(5_000) {
         a.close(*id).unwrap();
@@ -452,32 +443,18 @@ fn count_is_kept_not_counted() {
     assert_eq!(a.steps(), s, "count() walks nothing");
     // (the closed records are reused: no more than the 10,000 ever stand)
     for _ in 0..5_000 {
-        a.open(&mut Always, ROOT, Limits::NONE).unwrap();
+        a.open(ROOT, Limits::NONE).unwrap();
     }
     assert_eq!(a.count(), 10_001);
-}
-
-#[test]
-fn a_refused_admission_changes_nothing() {
-    let mut a = unlimited();
-    let before = (a.usage(ROOT).unwrap(), a.count());
-    let mut none = Budget::new(0);
-    assert_eq!(a.open(&mut none, ROOT, Limits::NONE), Err(Refuse::NoMemory));
-    assert_eq!((a.usage(ROOT).unwrap(), a.count()), before);
-    let mut some = Budget::new(1 << 20);
-    a.open(&mut some, ROOT, Limits::NONE).unwrap();
-    assert!(some.left() < 1 << 20, "the heap was asked");
-    let _ = Always;
 }
 
 /// A finite stream limit equal to the room above it is no limit of its own (normalised to none): the account then counts only what is charged to
 /// it directly, and a charge to an account below it passes it by. (A limit above the room is `Invalid`: another test.)
 #[test]
 fn a_stream_limit_equal_to_the_room_above_is_none_of_its_own() {
-    let mut acc = Accounts::new(Limits::NONE);
+    let mut acc = Accounts::new(Limits::NONE).unwrap();
     let p = acc
         .open(
-            &mut svc::Always,
             ROOT,
             Limits {
                 stream_bytes: 100,
@@ -487,7 +464,6 @@ fn a_stream_limit_equal_to_the_room_above_is_none_of_its_own() {
         .unwrap();
     let c = acc
         .open(
-            &mut svc::Always,
             p,
             Limits {
                 stream_bytes: 100,
@@ -497,7 +473,6 @@ fn a_stream_limit_equal_to_the_room_above_is_none_of_its_own() {
         .unwrap();
     let g = acc
         .open(
-            &mut svc::Always,
             c,
             Limits {
                 stream_bytes: 50,
