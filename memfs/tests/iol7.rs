@@ -455,3 +455,46 @@ fn make_index_visits_the_nodes_that_have_the_attribute_not_every_node() {
     }
     assert_eq!(visited, [20, 20], "ten nodes, twice, at either size");
 }
+
+/// STR9: the account's list of files with spare grant is walked a step or two for a refused file, and an owner's release walks its own files and its own spares:
+/// neither follows the number of files the tree holds.
+#[test]
+fn the_spare_lists_are_walked_for_their_own_owner_only() {
+    let (mut victim_steps, mut release_steps) = (Vec::new(), Vec::new());
+    for n in [1_000usize, 50_000] {
+        let mut fs = Fs::new(big());
+        fs.set_held_limit(1 << 40);
+        // `n` files of the root owner, each with a grant of its own to spare (a grant over a byte that is used)
+        for i in 0..n {
+            let f = fs.create_file(ROOT, format!("f{i}").as_bytes()).unwrap();
+            fs.grant(f, 0, 1).unwrap();
+        }
+        let acct = fs.owner_open(ROOT_OWNER, 0).unwrap();
+        fs.set_actor(acct);
+        let mine = fs.create_file(ROOT, b"mine").unwrap();
+        let theirs = fs.create_file(ROOT, b"theirs").unwrap();
+        fs.grant(mine, 0, 1).unwrap();
+        fs.grant(theirs, 0, 1).unwrap();
+        fs.set_actor(ROOT_OWNER);
+        let before = fs.steps();
+        let v = fs.spare_victim(mine).expect("the account's other file");
+        assert_eq!(v, theirs);
+        victim_steps.push(fs.steps() - before);
+        let before = fs.steps();
+        fs.owner_release(acct);
+        release_steps.push(fs.steps() - before);
+        // the heir (the root owner) has them all now, and `mine` is a victim of one of the others
+        assert!(fs.spare_victim(mine).is_some());
+    }
+    assert_eq!(
+        victim_steps[0], victim_steps[1],
+        "the same work at either size"
+    );
+    assert!(victim_steps[0] <= 3, "{victim_steps:?}");
+    assert_eq!(
+        release_steps[0], release_steps[1],
+        "the same work at either size"
+    );
+    // (the account's two files, each walked on the node list and on the spare list)
+    assert!(release_steps[0] <= 8, "{release_steps:?}");
+}

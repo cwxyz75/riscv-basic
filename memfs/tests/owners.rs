@@ -638,6 +638,42 @@ mod grants {
         );
     }
 
+    /// The objects that hold a file outside the server are charged to the file's account, a refusal changes nothing, and they are given back with the node.
+    #[test]
+    fn the_holders_of_a_file_are_charged_to_its_account() {
+        let mut fs = small();
+        let a = fs.owner_open(ROOT_OWNER, 4 * REAL_CHUNK).unwrap();
+        fs.set_actor(a);
+        let f = fs.create_file(ROOT, b"f").unwrap();
+        fs.set_hold_cost(f, 1000).unwrap();
+        assert_eq!(fs.owner_usage(a).unwrap().0, 1000);
+        assert_eq!(fs.owner_usage(ROOT_OWNER).unwrap().0, 1000, "and above it");
+        assert_eq!(
+            fs.set_hold_cost(f, 5 * REAL_CHUNK),
+            Err(Error::Quota),
+            "no room: refused"
+        );
+        assert_eq!(fs.owner_usage(a).unwrap().0, 1000, "nothing changed");
+        fs.set_hold_cost(f, 400).unwrap();
+        assert_eq!(fs.owner_usage(a).unwrap().0, 400, "fewer holders: less");
+        // the room it takes is the file's bytes' room
+        let mut k = K::default();
+        KS.with(|m| m.borrow_mut().insert(f, K::default()));
+        write(&mut fs, f, &mut k, 4 * REAL_CHUNK).unwrap_err();
+        fs.set_hold_cost(f, 0).unwrap();
+        fs.unlink(ROOT, b"f").unwrap();
+        fs.set_hold_cost(f, 0).unwrap_err();
+        assert_eq!(fs.owner_usage(a).unwrap().0, 0);
+        // a node that dies with holders still counted gives them back
+        let g = fs.create_file(ROOT, b"g").unwrap();
+        fs.retain(g).unwrap();
+        fs.set_hold_cost(g, 700).unwrap();
+        fs.unlink(ROOT, b"g").unwrap();
+        assert_eq!(fs.owner_usage(a).unwrap().0, 700, "held by a connection");
+        fs.release(g);
+        assert_eq!(fs.owner_usage(a).unwrap().0, 0);
+    }
+
     /// A file the limits of the tree say is too big is `TooBig`, not `Quota`, and nothing changes.
     #[test]
     fn a_grant_past_the_largest_file_is_too_big() {

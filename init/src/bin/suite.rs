@@ -37020,6 +37020,125 @@ fn cat_of_an_image_file_sends_no_read_message() -> Outcome {
     Ok(())
 }
 
+/// STR9 (ticket item 8): a C program started with standard streams that are files of memfsd gets the stream beside each connection (`Role::StdinStream` and the others): it
+/// reads its stdin from the stream's offset, its `write(1, ..)` and `printf` land in the file in order, an `lseek(1, 0, SEEK_CUR)` says the stream's offset, and stderr is a file too.
+fn a_c_program_uses_the_streams_of_its_standard_files() -> Outcome {
+    let (_p, mut root, bi) = start_memfsd()?;
+    let mut tmp = root
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut input = tmp
+        .open(b"in", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(input.write(0, b"hello\n"), Ok(6), "the input");
+    let out = tmp
+        .open(b"out", pfl::CREATE | pfl::TRUNCATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let err = tmp
+        .open(b"err", pfl::CREATE | pfl::TRUNCATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure!(
+        input.stream != 0 && out.stream != 0 && err.stream != 0,
+        "memfsd gave a stream for each"
+    );
+    // (each stream starts at offset 0: the input is read from its start)
+    ensure_eq!(
+        sys::stream_seek(input.stream, rt::abi::stream::SEEK_SET, 0).status,
+        0,
+        "the input stream starts at 0"
+    );
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let s = Startup::with(
+        &[b"ctest", b"stdstreams"],
+        &[b"STDIN=file:2:0", b"STDOUT=file:4:0", b"STDERR=file:4:0"],
+        &[],
+        &[
+            (Role::Stdin, 0),
+            (Role::StdinStream, 1),
+            (Role::Stdout, 2),
+            (Role::StdoutStream, 3),
+            (Role::Stderr, 4),
+            (Role::StderrStream, 5),
+        ],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let (ich, ist, och, ost, ech, est) = (
+        input.ch,
+        input.stream,
+        out.ch,
+        out.stream,
+        err.ch,
+        err.stream,
+    );
+    let child = image
+        .spawn(&bytes, &[ich, ist, och, ost, ech, est])
+        .map(track)
+        .map_err(|_| msg_at(line!()))?;
+    wait_ended(child, 30_000)?;
+    let code = sys::process_exit_code(child).a1 as i64;
+    sys::handle_close(child);
+    ensure!(
+        code != 99,
+        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+    );
+    ensure_eq!(code, 0, "ctest stdstreams exits 0");
+    for (name, want) in [
+        (&b"out"[..], &b"A\noff 2\nin hello\nB\n"[..]),
+        (b"err", b"C\n"),
+    ] {
+        let mut f = tmp
+            .open(name, 0, prt::READ)
+            .map_err(|e| msg_e(e, line!()))?;
+        let got = f.read_all().map_err(|e| msg_e(e, line!()))?;
+        ensure_eq!(&got[..], want, "what the program wrote to its {name:?}");
+        f.close();
+    }
+    Ok(())
+}
+
+/// STR9 (SV1, the client pays): the objects that hold a file outside memfsd (a view and a stream for each open) are charged to the account whose file it is, at the count the
+/// kernel reports: an account at its limit is refused the open that would make memfsd spend one more, a plain QUOTA, and has room again when it lets go.
+fn a_client_at_its_limit_cannot_make_memfsd_spend_for_it() -> Outcome {
+    let (_p, mut root, _bi) = start_memfsd()?;
+    // 2048 bytes: room for two holders of 1 KiB and no data
+    let mut acct = root
+        .account(16, 64, 64 * 1024, 2048, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut tmp = acct
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let a = tmp
+        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let b = tmp
+        .open(b"f", 0, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure!(a.stream != 0 && b.stream != 0, "two streams");
+    match tmp.open(b"f", 0, prt::READ | prt::WRITE) {
+        Err(e) => ensure_eq!(e.status(), pst::QUOTA, "the third holder is refused"),
+        Ok(_) => ensure!(false, "a third holder was made at the account's limit"),
+    }
+    // (a refused open left nothing behind: letting one go makes room for exactly one)
+    b.close();
+    let c = tmp
+        .open(b"f", 0, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure!(c.stream != 0, "room again after a holder let go");
+    match tmp.open(b"f", 0, prt::READ | prt::WRITE) {
+        Err(e) => ensure_eq!(e.status(), pst::QUOTA, "and no more than one"),
+        Ok(_) => ensure!(false, "a third holder again"),
+    }
+    a.close();
+    c.close();
+    Ok(())
+}
+
 /// STR9: two shells append to one log at once (`>>` opens with APPEND: each write lands at the end the file has when it is made, so no line is lost to the other shell).
 fn two_shells_append_to_one_log() -> Outcome {
     let rig = start_launcher_rig()?;
@@ -37115,7 +37234,8 @@ fn memfsd_holds_each_client_account_to_a_file_bytes_quota() -> Outcome {
         root.account(16, 16, 64 * 1024, file_bytes, RW_DIR)
             .map_err(|e| msg_e(e, line!()))
     };
-    let mut a_root = acct(&mut root, 6 * 1024 * 1024)?;
+    // (6 MiB of data and a little over: each open file is held by streams, which the account pays 1 KiB each for)
+    let mut a_root = acct(&mut root, 6 * 1024 * 1024 + 8192)?;
     let mut b_root = acct(&mut root, 0)?;
     let mut a_tmp = a_root
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
@@ -37205,7 +37325,7 @@ fn memfsd_holds_each_client_account_to_a_file_bytes_quota() -> Outcome {
 fn memfsd_account_file_bytes_stop_a_child_and_not_its_starter() -> Outcome {
     let (_p, mut root, _bi) = start_memfsd()?;
     let mut starter = root
-        .account(16, 16, 64 * 1024, 256 * 1024, RW_DIR)
+        .account(16, 16, 64 * 1024, 256 * 1024 + 8192, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
     let mut st_tmp = starter
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
@@ -37213,7 +37333,7 @@ fn memfsd_account_file_bytes_stop_a_child_and_not_its_starter() -> Outcome {
     let chunk = alloc::vec![0x5au8; 16 * 1024];
     // a program the starter starts, with 64 KiB of file bytes (four chunks)
     let mut prog = st_tmp
-        .account(4, 8, 32 * 1024, 64 * 1024, RW_DIR)
+        .account(4, 8, 32 * 1024, 64 * 1024 + 2048, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
     // (the account's root is the starter's directory: `/tmp`)
     let mut pr_tmp = prog.clone_conn(RW_DIR).map_err(|e| msg_e(e, line!()))?;
@@ -37413,7 +37533,7 @@ fn account_file_bytes_above_the_parents_are_bad_request() -> Outcome {
 fn memfsd_a_file_of_an_ended_program_passes_to_its_starter() -> Outcome {
     let (_p, mut root, _bi) = start_memfsd()?;
     let mut starter = root
-        .account(16, 16, 64 * 1024, 256 * 1024, RW_DIR)
+        .account(16, 16, 64 * 1024, 256 * 1024 + 8192, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
     let mut st_tmp = starter
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
@@ -37421,7 +37541,7 @@ fn memfsd_a_file_of_an_ended_program_passes_to_its_starter() -> Outcome {
     let chunk = alloc::vec![0x42u8; 16 * 1024];
     // the first program, limited to 64 KiB, makes a file of exactly that, and is at its limit
     let mut p1 = st_tmp
-        .account(4, 8, 32 * 1024, 64 * 1024, RW_DIR)
+        .account(4, 8, 32 * 1024, 64 * 1024 + 2048, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
     let mut f = p1
         .open(b"db", pfl::CREATE, prt::READ | prt::WRITE)
@@ -67316,6 +67436,14 @@ pub fn app_main() -> i32 {
             cat_of_an_image_file_sends_no_read_message,
         ),
         ("two_shells_append_to_one_log", two_shells_append_to_one_log),
+        (
+            "a_c_program_uses_the_streams_of_its_standard_files",
+            a_c_program_uses_the_streams_of_its_standard_files,
+        ),
+        (
+            "a_client_at_its_limit_cannot_make_memfsd_spend_for_it",
+            a_client_at_its_limit_cannot_make_memfsd_spend_for_it,
+        ),
         (
             "devd_queues_random_reads_past_the_backend_and_skips_the_gone",
             devd_queues_random_reads_past_the_backend_and_skips_the_gone,

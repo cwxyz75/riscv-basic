@@ -830,6 +830,8 @@ int rwlock_test(void);
 #define RUN_RWLOCK(argc, argv) ((argc) > 1 && strcmp((argv)[1], "rwlock") == 0)
 int files_test(const char *dir);
 #define RUN_FILES(argc, argv) ((argc) > 1 && strcmp((argv)[1], "files") == 0)
+int stdstreams_test(void);
+#define RUN_STDSTREAMS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "stdstreams") == 0)
 int onecall_test(const char *dir);
 #define RUN_ONECALL(argc, argv) ((argc) > 2 && strcmp((argv)[1], "onecall") == 0)
 int args_test(int argc, char **argv);
@@ -885,6 +887,8 @@ static int rwlock_test(void) { return 0; }
 #define RUN_RWLOCK(argc, argv) 0
 static int files_test(const char *dir) { (void)dir; return 0; }
 #define RUN_FILES(argc, argv) 0
+static int stdstreams_test(void) { return 0; }
+#define RUN_STDSTREAMS(argc, argv) 0
 static int onecall_test(const char *dir) { (void)dir; return 0; }
 #define RUN_ONECALL(argc, argv) 0
 static int args_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
@@ -955,6 +959,7 @@ int main(int argc, char **argv) {
     if (RUN_PTS(argc, argv)) return pts_test(argc, argv);
     if (RUN_POSIX2(argc, argv)) return posix2_test();
     if (RUN_EDQUOT(argc, argv)) return edquot_test();
+    if (RUN_STDSTREAMS(argc, argv)) return stdstreams_test();
     if (RUN_MEMLIMIT(argc, argv)) return memlimit_test();
     if (RUN_MAPFULL(argc, argv)) return mapfull_test();
     if (RUN_NAMES(argc, argv)) return names_test();

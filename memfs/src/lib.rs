@@ -432,6 +432,9 @@ struct Node<F> {
     /// A handle to the file's store object has been handed out (`share_file`): the file then holds, and is charged, at least one chunk, so a
     /// client cannot hold a store object per empty file for nothing (the object costs the server memory whatever the file's length).
     pinned: bool,
+    /// What the objects that hold this file outside the server (streams, views, mappings) are charged to the file's owner (`set_hold_cost`, STR9): the server's own
+    /// kernel objects for them are in its job, and the account whose file it is pays for them.
+    hold_cost: usize,
     /// The end, in bytes, the file's writers may grow it to without asking the server (STR9: the limit the kernel's VMO has, as the tree knows it; a multiple of
     /// `CHUNK`, 0 for none). The tree charges `max(len, grant)`: what was allowed is paid for before it is used, so that no write needs a message and no account
     /// passes its limit by more than a chunk for each open file. While the file has writers `len` is the length the tree last looked at (`observe`), no more than
@@ -533,6 +536,7 @@ impl<S: Store> Fs<S> {
             pinned: false,
             grant: 0,
             spare_prev: NO_NODE,
+            hold_cost: 0,
             spare_next: NO_NODE,
             spared: false,
         };
@@ -1013,6 +1017,7 @@ impl<S: Store> Fs<S> {
             pinned: false,
             grant: 0,
             spare_prev: NO_NODE,
+            hold_cost: 0,
             spare_next: NO_NODE,
             spared: false,
         };
@@ -1269,7 +1274,7 @@ impl<S: Store> Fs<S> {
                 match n.data {
                     Data::File { len, file } => {
                         let e = eff(len, n.grant);
-                        self.owner_credit(n.owner, held_of(e, n.pinned));
+                        self.owner_credit(n.owner, held_of(e, n.pinned) + n.hold_cost);
                         self.bytes -= e;
                         self.store.discard(file, len);
                     }
@@ -1587,6 +1592,24 @@ impl<S: Store> Fs<S> {
             return Ok(cand);
         }
         Err(refusal)
+    }
+
+    /// Charge file `id`'s owner (and the accounts above it) `cost` bytes for the objects that hold the file outside the server, in place of what it was charged
+    /// before (a figure that rises is refused with `Quota` if the account has no room, and nothing changes; one that falls is given back). The server sets it
+    /// from the count of holders the kernel reports, at each open and when the last holder goes (0).
+    pub fn set_hold_cost(&mut self, id: NodeId, cost: usize) -> Result<(), Error> {
+        let n = self.node(id)?;
+        let (owner, old) = (n.owner, n.hold_cost);
+        if cost > old {
+            if !self.owner_room(owner, cost - old) {
+                return Err(Error::Quota);
+            }
+            self.owner_charge(owner, cost - old);
+        } else {
+            self.owner_credit(owner, old - cost);
+        }
+        self.node_mut(id)?.hold_cost = cost;
+        Ok(())
     }
 
     /// Take the grant of file `id` down to `limit` bytes (what the kernel's limit is after a revoke: never below the content size rounded up to a page), and
