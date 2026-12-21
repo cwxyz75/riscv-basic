@@ -1033,8 +1033,8 @@ impl PortObj {
 pub enum KObj {
     Channel(Channel),
     Event(Event),
-    /// A memory object, by `VmoRef` (the id in the VMO store and the VMO's uid: OD415).
-    Vmo(crate::aspace::VmoRef),
+    /// A memory object, by `VmoRef` (the id in the VMO store and the VMO's uid: OD415), and its flags (`vmo_obj`, STR7: a view, what it is counted as, the file's maker, the level NO_HOLDERS).
+    Vmo(crate::aspace::VmoRef, u8),
     Process(ProcessObj),
     Thread(ThreadObj),
     /// A thread's fault, offered to a handler (EX2).
@@ -1068,12 +1068,29 @@ pub enum KObj {
     Stream(StreamObj),
 }
 
+/// The flags of a VMO object (`KObj::Vmo`, STR7, OD396).
+pub mod vmo_obj {
+    /// Made by `vmo_create_view`: what it holds is outside the maker's (the file's `outside` counts it).
+    pub const VIEW: u8 = 1;
+    /// A view made with EXECUTE (counted in `exec_out`).
+    pub const EXEC: u8 = 2;
+    /// A view made with WRITE (counted in `write_out`).
+    pub const WRITE: u8 = 4;
+    /// The file's maker's object (`FileRec::server`): it carries the level NO_HOLDERS.
+    pub const SERVER: u8 = 8;
+    /// NO_HOLDERS is up (only on a SERVER object): the file's `outside` was 0 when it was last settled.
+    pub const NO_HOLDERS: u8 = 16;
+}
+
 /// The body of a stream's object (STR1): the VMO it holds one reference on, and the key of its record in that VMO's file (`Vmos::stream_new`). The object's destruction
-/// ends the stream's waiters and takes the record out (`kernel::user::hold::stream_destroyed`) and gives the VMO reference back.
+/// ends the stream's waiters and takes the record out (`kernel::user::hold::stream_destroyed`) and gives the VMO reference back. `view` (STR7): made from a view, so the VMO's
+/// `outside` counts it (and `write_out` if it can write); its destruction gives the count back in the section that gives the reference back.
 #[derive(Debug, Clone, Copy)]
 pub struct StreamObj {
     pub vmo: crate::aspace::VmoRef,
     pub key: u64,
+    pub view: bool,
+    pub write: bool,
 }
 
 /// The body of a read request's object: the record is not owned by it (a step in another thread may outlive the object's destruction, AR1).
@@ -1091,7 +1108,7 @@ impl KObj {
         match self {
             KObj::Channel(_) => 0,
             KObj::Event(_) => 1,
-            KObj::Vmo(_) => 2,
+            KObj::Vmo(..) => 2,
             KObj::Process(_) => 3,
             KObj::Thread(_) => 4,
             KObj::Exception(_) => 5,
@@ -1118,7 +1135,7 @@ impl KObj {
         match self {
             KObj::Channel(_) => kind::CHANNEL,
             KObj::Event(_) => kind::EVENT,
-            KObj::Vmo(_) => kind::VMO,
+            KObj::Vmo(..) => kind::VMO,
             KObj::Process(_) => kind::PROCESS,
             KObj::Thread(_) => kind::THREAD,
             KObj::Exception(_) => kind::EXCEPTION,
@@ -1168,7 +1185,7 @@ impl KObj {
     /// Whether `object_set_name` and the NAME topic accept this kind: a process, thread, VMO, job, channel, port or timer. (A thread's name is the scheduler's
     /// record's and a VMO's the store's: `display_name` is `None` for both.)
     pub fn is_nameable(&self) -> bool {
-        matches!(self, KObj::Vmo(_) | KObj::Thread(_)) || self.display_name().is_some()
+        matches!(self, KObj::Vmo(..) | KObj::Thread(_)) || self.display_name().is_some()
     }
 }
 
@@ -1192,7 +1209,7 @@ impl Object for KObj {
         use abi::rights::{DomainRights, JobRights, ProcessRights, TimerRights, VmoRights};
         match self {
             KObj::Timer(_) => TimerRights::MASK.bits(),
-            KObj::Vmo(_) => VmoRights::MASK.bits(),
+            KObj::Vmo(..) => VmoRights::MASK.bits(),
             KObj::Process(_) => ProcessRights::MASK.bits(),
             KObj::Job(_) => JobRights::MASK.bits(),
             KObj::IoDomain(_) => DomainRights::MASK.bits(),
@@ -1213,7 +1230,7 @@ impl Object for KObj {
     /// interrupt, a domain, an exception, a pager, a thread: the graveyard, a kill, a tracked list) or that the kernel holds for itself.
     fn hot_destroyable(&self) -> bool {
         match self {
-            KObj::Channel(_) | KObj::Socket(_) | KObj::Event(_) | KObj::Port(_) | KObj::Vmo(_) => {
+            KObj::Channel(_) | KObj::Socket(_) | KObj::Event(_) | KObj::Port(_) | KObj::Vmo(..) => {
                 true
             }
             KObj::Timer(t) => !t.timer.on_cpu_clock(),
@@ -1412,7 +1429,7 @@ impl Object for KObj {
     fn needs_cleanup(&self) -> bool {
         matches!(
             self,
-            KObj::Vmo(_)
+            KObj::Vmo(..)
                 | KObj::Process(_)
                 | KObj::Job(_)
                 | KObj::Interrupt(_)
@@ -1452,7 +1469,7 @@ impl Object for KObj {
 
     fn record_bytes(&self) -> u64 {
         match self {
-            KObj::Vmo(_) => crate::job::VMO_RECORD_BYTES,
+            KObj::Vmo(..) => crate::job::VMO_RECORD_BYTES,
             KObj::Stream(_) => crate::job::STREAM_RECORD_BYTES,
             // (KLIM1: the job's slot of the directory, twice over, and its place in its parent's list, charged with the job's object)
             KObj::Job(j) => job_record_bytes(j.id),
@@ -4279,8 +4296,14 @@ fn signal_word(o: &KObj, peer: Option<&KObj>) -> u32 {
                 0
             }
         }
-        KObj::Vmo(_)
-        | KObj::Stream(_)
+        KObj::Vmo(_, f) => {
+            if f & vmo_obj::NO_HOLDERS != 0 {
+                signals::NO_HOLDERS
+            } else {
+                0
+            }
+        }
+        KObj::Stream(_)
         | KObj::Resource
         | KObj::Debug
         | KObj::Swap
@@ -6248,7 +6271,7 @@ pub fn vmo_object_make(
 ) -> Result<ObjId, Status> {
     create_room(reg, table, 1)?;
     q.objects_with(reg, 1, crate::job::VMO_RECORD_BYTES, abi::deny::VMO)?;
-    Ok(q.make(reg, KObj::Vmo(id)))
+    Ok(q.make(reg, KObj::Vmo(id, 0)))
 }
 
 /// The handle to an object `vmo_object_make` made (the room was kept then).
@@ -6270,9 +6293,21 @@ pub fn vmo_object_create_with(
     rights: Rights,
     q: &mut Quota,
 ) -> Result<Handle, Status> {
+    vmo_object_create_flags(reg, table, (id, 0), rights, q)
+}
+
+/// [`vmo_object_create_with`] for an object with flags (`vmo_obj`: a view of STR7).
+#[allow(clippy::expect_used)] // INVARIANT: the table's room was checked at the top
+pub fn vmo_object_create_flags(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    (id, flags): (crate::aspace::VmoRef, u8),
+    rights: Rights,
+    q: &mut Quota,
+) -> Result<Handle, Status> {
     create_room(reg, table, 1)?;
     q.objects_with(reg, 1, crate::job::VMO_RECORD_BYTES, abi::deny::VMO)?;
-    let obj = q.make(reg, KObj::Vmo(id));
+    let obj = q.make(reg, KObj::Vmo(id, flags));
     Ok(table.insert(reg, obj, rights).expect("room was checked"))
 }
 
@@ -7476,10 +7511,84 @@ pub fn vmo_of(
         Some(abi::info::kind::VMO),
         need.into().rights(),
         |o| match o {
-            KObj::Vmo(id) => Ok(*id),
+            KObj::Vmo(id, _) => Ok(*id),
             _ => Err(Status::WrongType),
         },
     )
+}
+
+/// [`vmo_of`], and the object's flags (`vmo_obj`): whether the handle names a view (STR7).
+pub fn vmo_flags_of(
+    reg: &Registry<KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+    need: impl Into<Need<kind::Vmo>>,
+) -> Result<(crate::aspace::VmoRef, u8), Status> {
+    resolve_map(
+        reg,
+        table,
+        h,
+        Some(abi::info::kind::VMO),
+        need.into().rights(),
+        |o| match o {
+            KObj::Vmo(id, f) => Ok((*id, *f)),
+            _ => Err(Status::WrongType),
+        },
+    )
+}
+
+/// [`vmo_of`], the object's id and its flags, and the handle's rights (STR7: the claim of a file's maker, `vmo_create_view`'s source).
+pub fn vmo_object_of(
+    reg: &Registry<KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+    need: impl Into<Need<kind::Vmo>>,
+) -> Result<(crate::aspace::VmoRef, ObjId, u8, Rights), Status> {
+    let need = need.into().rights();
+    let (r, v) = resolve_with_id(
+        reg,
+        table,
+        h,
+        Some(abi::info::kind::VMO),
+        need,
+        |o, id| match o {
+            KObj::Vmo(v, f) => Ok((*v, id, *f)),
+            _ => Err(Status::WrongType),
+        },
+    )?;
+    let (v, id, f) = v?;
+    Ok((v, id, f, r.rights))
+}
+
+/// `f` on the flags of the VMO object `obj`, under the object's `OBJ`, and then its word stored and its observers told in the same take (STR7: NO_HOLDERS is a level kept
+/// equal to the file's count, so it is read **under this lock** by `f`, which may open a section of the VMO's family: `OBJ` before `VMO`). `f` answers whether it changed the flags.
+/// `false` when the object is gone, is not a VMO's, or `f` changed nothing. No allocation.
+pub fn vmo_flags_settled(
+    v: &mut crate::observe::View<'_, KObj>,
+    obj: ObjId,
+    f: impl FnOnce(&mut u8) -> bool,
+) -> bool {
+    v.with_pair_settled(obj, None, |_, s, _| match s.obj.as_mut() {
+        Some(KObj::Vmo(_, fl)) => {
+            let before = *fl & vmo_obj::NO_HOLDERS != 0;
+            if !f(fl) {
+                return refused(false);
+            }
+            let after = *fl & vmo_obj::NO_HOLDERS != 0;
+            Settled {
+                out: true,
+                changed: true,
+                asserted: if after && !before {
+                    signals::NO_HOLDERS
+                } else {
+                    0
+                },
+                arrived: None,
+            }
+        }
+        _ => refused(false),
+    })
+    .unwrap_or(false)
 }
 
 /// The VMO and the key of the stream behind a handle that carries `need` (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED).

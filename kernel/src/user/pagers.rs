@@ -126,6 +126,10 @@ impl ksys::pager::Env for KernelEnv {
         read_request_done(obj);
     }
 
+    fn settle_flags(&mut self, obj: ObjId, f: &mut dyn FnMut(&mut u8) -> bool) {
+        vmo_flags_settled(obj, f);
+    }
+
     fn fence_wait(&mut self, need: kcore::aspace::PagerNeed) {
         super::fence::wait_for_the_walk(need)
     }
@@ -158,6 +162,21 @@ impl ksys::pager::Env for KernelEnv {
 /// nothing). No lock held. A frame of its own (KT13).
 #[inline(never)]
 fn read_request_done(obj: ObjId) {
+    with_answer(|v| ipc::read_request_done(v, obj));
+}
+
+/// The flags of the VMO object `obj` changed by `f` under its `OBJ`, its word settled and the wakes that made collected and made after the lock (STR7: the level NO_HOLDERS of a file's
+/// maker; `f` opens a section of the file's family inside the take, `OBJ` before `VMO`). The object may be gone already: its id then names nothing. No lock held. A frame of its own (KT13).
+#[inline(never)]
+fn vmo_flags_settled(obj: ObjId, f: &mut dyn FnMut(&mut u8) -> bool) {
+    with_answer(|v| {
+        ipc::vmo_flags_settled(v, obj, |fl| f(fl));
+    });
+}
+
+/// A change of an object's word made in a view of the kernel's own answer, and the wakes it collected made after its lock (`read_request_done`'s and `vmo_flags_settled`'s common part). No
+/// lock held.
+fn with_answer(f: impl FnOnce(&mut kcore::observe::View<'_, ipc::KObj>)) {
     let (Some(shared), Some(timers)) = (obj_shared(), super::hot::hot_timers()) else {
         return;
     };
@@ -171,7 +190,7 @@ fn read_request_done(obj: ObjId) {
     {
         let _pin = klock::kdomain::pin();
         let mut v = kcore::observe::View::new(shared, timers, &mut ans);
-        ipc::read_request_done(&mut v, obj);
+        f(&mut v);
     }
     if !ans.is_empty() {
         crate::heap::nofail(|| {
@@ -206,11 +225,19 @@ pub(crate) fn read_request_first_step(addr: usize) {
     }
 }
 
-/// The last handle of a read request went and its object is destroyed: the close of AR1. No lock held. A frame of its own (KT13).
+/// The last handle of a read request went and its object is destroyed: the close of AR1, and the end of what a request made from a view counted in the file's `outside` (STR7: read
+/// **before** the close, while the record is alive: after it a step may free it). No lock held. A frame of its own (KT13).
 #[inline(never)]
 pub(crate) fn read_request_closed(addr: usize) {
+    let held = {
+        let rq = klock::waitlist::req_at(addr);
+        rq.view.then_some(rq.vmo)
+    };
     if let Some(mut env) = KernelEnv::new() {
         ksys::aread::close(&mut env, addr);
+    }
+    if let Some(vmo) = held {
+        crate::vmofam::end_hold(vmo, kcore::aspace::Hold::NONE);
     }
 }
 

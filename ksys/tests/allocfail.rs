@@ -291,7 +291,7 @@ fn armed_cleanup(w: &mut World) {
     }
     while let Some(o) = w.objs.cx().take_cleanup() {
         match o {
-            kcore::ipc::KObj::Vmo(id) => {
+            kcore::ipc::KObj::Vmo(id, _) => {
                 let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id.id);
             }
             kcore::ipc::KObj::Job(j) => {
@@ -527,7 +527,7 @@ impl PW {
             while let Some(o) = self.objs.cx().take_cleanup() {
                 any = true;
                 match o {
-                    kcore::ipc::KObj::Vmo(id) => {
+                    kcore::ipc::KObj::Vmo(id, _) => {
                         let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id.id);
                     }
                     kcore::ipc::KObj::Job(j) => {
@@ -898,7 +898,7 @@ impl UW {
             while let Some(o) = self.us.objs().take_cleanup() {
                 any = true;
                 match o {
-                    kcore::ipc::KObj::Vmo(id) => {
+                    kcore::ipc::KObj::Vmo(id, _) => {
                         let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id.id);
                     }
                     kcore::ipc::KObj::Job(j) => {
@@ -1882,7 +1882,7 @@ fn pager_close(w: &mut UW) -> kcore::ipc::PagerObj {
     while let Some(o) = w.us.objs().take_cleanup() {
         match o {
             kcore::ipc::KObj::Pager(b) => body = Some(b),
-            kcore::ipc::KObj::Vmo(id) => {
+            kcore::ipc::KObj::Vmo(id, _) => {
                 let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id.id);
             }
             kcore::ipc::KObj::Job(j) => ksys::job_object_destroyed(&mut w.us, &mut w.jobs, &j),

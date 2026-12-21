@@ -2198,6 +2198,13 @@ fn replace_status(x: kcore::aspace::RegionError) -> Status {
     }
 }
 
+/// What a mapping knows of the VMO object whose handle `process_map` was given: its koid (`Region::koid`, T208) and whether it is a view (STR7: the file's maker counts a region made from one).
+#[derive(Clone, Copy, Debug)]
+struct MapObj {
+    koid: u64,
+    viewed: bool,
+}
+
 /// `process_map`'s checks for a REPLACE (every one `process_map` makes, in its order, for a fixed range: T306), in the section that makes them: the
 /// target, the VMO, the permissions, the most they may be raised to, and the caller's job. A frame of its own (KT13).
 #[allow(clippy::type_complexity)]
@@ -2205,7 +2212,7 @@ fn replace_status(x: kcore::aspace::RegionError) -> Status {
 fn replace_check<M: PhysMem, X: Machine>(
     c: &mut CallCtx<'_, M, X>,
     a: &[u64; 6],
-) -> Result<(u64, kcore::aspace::VmoRef, Perms, Perms, u64), Status> {
+) -> Result<(u64, kcore::aspace::VmoRef, Perms, Perms, MapObj), Status> {
     let (tpid, vid, max_perms, caller_job, koid) = map_handles(&c.objs, (c.handles, c.job), a)?;
     let perms = replace_admitted(c, a, (tpid, vid), caller_job)?;
     let max_perms = map_policy(c, (tpid, vid), (perms, max_perms))?;
@@ -2356,7 +2363,7 @@ pub fn process_replace_end<M: PhysMem, X: Machine>(
 fn replace_swap<M: PhysMem, X: Machine>(
     c: &mut CallCtx<'_, M, X>,
     call: &ReplaceCall,
-    what: (kcore::aspace::VmoRef, u64, u64),
+    what: (kcore::aspace::VmoRef, MapObj, u64),
     perms: (Perms, Perms),
 ) -> Result<(), Status> {
     let Some(job) = c
@@ -2420,7 +2427,7 @@ fn replace_swap_in<M: PhysMem>(
     (spaces, mem): (&mut crate::Spaces, &mut dyn MemAccess<M>),
     job: JobId,
     call: &ReplaceCall,
-    (vid, koid, vmo_page): (kcore::aspace::VmoRef, u64, u64),
+    (vid, koid, vmo_page): (kcore::aspace::VmoRef, MapObj, u64),
     (perms, max_perms): (Perms, Perms),
 ) -> Result<(), Status> {
     // (the clearing pass reached the end of the range, and nothing was mapped in it since: NR6)
@@ -2441,8 +2448,9 @@ fn replace_swap_in<M: PhysMem>(
         .replace_swap_in(
             &mut *mem,
             (call.start, call.end, call.token),
-            (vid, koid, vmo_page, fam),
+            (vid, koid.koid, vmo_page, fam),
             (perms, max_perms),
+            koid.viewed,
         )
         .map_err(region_status)
 }
@@ -2879,7 +2887,7 @@ fn resolve_map_args(
         _ => None,
     })?;
     let (ve, vid) = ipc::resolve_with(objs, caller, vh, None, Rights::NONE, |o| match o {
-        ipc::KObj::Vmo(id) => Some(*id),
+        ipc::KObj::Vmo(id, _) => Some(*id),
         _ => None,
     })?;
     let tpid = tpid.ok_or(Status::WrongType)?;
@@ -3135,7 +3143,7 @@ fn map_policy<M: PhysMem, X: Machine>(
 fn map_commit_target<M: PhysMem, X: Machine>(
     c: &mut CallCtx<'_, M, X>,
     (tpid, caller_job): (u64, JobId),
-    at: (kcore::aspace::VmoRef, u64, u64),
+    at: (kcore::aspace::VmoRef, MapObj, u64),
     how: (&[u64; 6], Perms, Perms),
     prebuilt: Option<u32>,
 ) -> Result<(), Status> {
@@ -3201,7 +3209,7 @@ fn map_handles(
     objs: &kcore::object::Registry<kcore::ipc::KObj>,
     (handles, job): (Option<&klock::htcell::HtCell>, JobId),
     a: &[u64; 6],
-) -> Result<(u64, kcore::aspace::VmoRef, Perms, JobId, u64), Status> {
+) -> Result<(u64, kcore::aspace::VmoRef, Perms, JobId, MapObj), Status> {
     let caller = handles.ok_or(Status::BadState)?;
     let (tpid, vid, max_perms) = resolve_map_args(objs, caller, Handle(a[0]), Handle(a[1]), a[5])?;
     Ok((tpid, vid, max_perms, job, map_koid(objs, caller, a)))
@@ -3214,11 +3222,14 @@ fn map_koid(
     objs: &kcore::object::Registry<kcore::ipc::KObj>,
     handles: &klock::htcell::HtCell,
     a: &[u64; 6],
-) -> u64 {
-    ipc::resolve(objs, handles, Handle(a[1]), None, Rights::NONE)
+) -> MapObj {
+    let koid = ipc::resolve(objs, handles, Handle(a[1]), None, Rights::NONE)
         .ok()
         .and_then(|r| objs.koid(r.id))
-        .unwrap_or(0)
+        .unwrap_or(0);
+    let viewed = ipc::vmo_flags_of(objs, handles, Handle(a[1]), Rights::NONE)
+        .is_ok_and(|(_, f)| f & ipc::vmo_obj::VIEW != 0);
+    MapObj { koid, viewed }
 }
 
 /// For an ANYWHERE mapping of a LARGE VMO `vid` from byte `offset`: the first page it maps, so that it is placed where its address and its offset
@@ -3329,7 +3340,7 @@ fn map_commit<M: PhysMem>(
     (tjob, space): (JobId, &mut AddressSpace),
     mem: &mut dyn MemAccess<M>,
     caller_job: JobId,
-    (vid, koid, vaddr): (kcore::aspace::VmoRef, u64, u64),
+    (vid, koid, vaddr): (kcore::aspace::VmoRef, MapObj, u64),
     (a, perms, max_perms, prebuilt): (&[u64; 6], Perms, Perms, bool),
 ) -> Result<(), Status> {
     let (offset, length) = (a[3], a[4]);
@@ -3360,7 +3371,7 @@ fn map_commit<M: PhysMem>(
 fn map_region_made<M: PhysMem>(
     space: &mut AddressSpace,
     mem: &mut dyn MemAccess<M>,
-    (vid, koid, vaddr): (kcore::aspace::VmoRef, u64, u64),
+    (vid, koid, vaddr): (kcore::aspace::VmoRef, MapObj, u64),
     (offset, length): (u64, u64),
     (perms, max_perms): (Perms, Perms),
 ) -> Result<(), Status> {
@@ -3374,7 +3385,7 @@ fn map_region_made<M: PhysMem>(
         f.vmos,
         vaddr,
         length / 4096,
-        (vid, koid, offset / 4096),
+        (vid, koid.koid, offset / 4096),
         (perms, max_perms),
     ) {
         space.settle_regions(f.jobs);
@@ -3385,6 +3396,10 @@ fn map_region_made<M: PhysMem>(
             kcore::aspace::RegionError::Held => crate::refuse(),
             _ => Status::InvalidArgs,
         });
+    }
+    if koid.viewed {
+        // (STR7: marked in the section that made the region, before the tables and the merge: a merge needs both halves to agree)
+        space.set_viewed(f.vmos, vaddr);
     }
     Ok(())
 }
@@ -3624,13 +3639,33 @@ fn child_publish<M: PhysMem, X: Machine>(
     // (the object is made with the family's section ended (OSP4 part 2: `OBJ` before `VMO` and the ledger's gate), and its handle published only once the
     // child is attached: nothing reaches the child before)
     let obj = child_object(objs, caller.held_mut(), &mut **mem, payer, (id, child))?;
-    child_attach_in(&mut **mem, objs, obj, (id, child, first, pages), mode)?;
+    // (STR7: a PRIVATE child made from a view is a holder outside the file's maker, until its last reference goes)
+    let viewed = source_is_view(objs, caller, source);
+    child_attach_in(
+        &mut **mem,
+        objs,
+        obj,
+        (id, child, first, pages),
+        (mode, viewed),
+    )?;
     mem.end();
     let handle = ipc::object_publish(objs, caller.held_mut(), obj, rights);
     if mode == kcore::aspace::ChildMode::Snapshot {
         crate::walks::snapshot_walk(c, id, child);
     }
     Ok(handle.0)
+}
+
+/// Whether handle `source` names a view (STR7). A frame of its own (KT13).
+#[inline(never)]
+fn source_is_view(objs: &Kobjs, handles: &klock::htcell::HtCell, source: u64) -> bool {
+    ipc::vmo_flags_of(
+        objs.registry_for_call(),
+        handles,
+        Handle(source),
+        Rights::NONE,
+    )
+    .is_ok_and(|(_, f)| f & ipc::vmo_obj::VIEW != 0)
 }
 
 /// `child_publish`'s attach of the prepared child, in a hold of the family (a frame of its own: KT13). The section was ended for the object: the
@@ -3643,7 +3678,7 @@ fn child_attach_in<M: PhysMem>(
     objs: &mut Kobjs,
     obj: kcore::object::ObjId,
     (id, child, first, pages): (kcore::aspace::VmoRef, kcore::aspace::VmoRef, u64, u64),
-    mode: kcore::aspace::ChildMode,
+    (mode, viewed): (kcore::aspace::ChildMode, bool),
 ) -> Result<(), Status> {
     let f = mem.fam(id);
     if mode == kcore::aspace::ChildMode::Snapshot {
@@ -3690,6 +3725,8 @@ fn child_attach_in<M: PhysMem>(
     }
     if mode == kcore::aspace::ChildMode::Snapshot {
         f.vmos.snapshot_fence(id.id, child.id);
+    } else if viewed {
+        f.vmos.child_outside(child.id, id.id);
     }
     Ok(())
 }
@@ -4165,6 +4202,8 @@ fn clone_low<M: PhysMem, X: Machine>(
         koid: 0,
         vmo_page: 0,
         grows: true,
+        // (a RESERVE VMO of the kernel's own: no file's maker counts it)
+        viewed: false,
         ..cl.region
     };
     let end_low = cl.vaddr + gap * 4096;
@@ -4680,6 +4719,10 @@ fn clone_place<M: PhysMem>(
             kcore::aspace::RegionError::Held => crate::refuse(),
             _ => Status::InvalidArgs,
         });
+    }
+    // (STR7: a clone that shares the VMO of a mapping made from a view is one too, counted by its own entry: the original's space may end first)
+    if region.viewed && map_vmo == region.vmo {
+        aspace.set_viewed(f.vmos, vaddr);
     }
     // (DL3: the clone of a mapping that was writable was writable too, whatever it is now)
     if region.written {

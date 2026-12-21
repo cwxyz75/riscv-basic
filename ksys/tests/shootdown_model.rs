@@ -660,7 +660,7 @@ impl World {
             .close(&mut self.objs.cx(), abi::Handle(h))
             .unwrap();
         while let Some(o) = self.objs.cx().take_cleanup() {
-            if let ipc::KObj::Vmo(id) = o {
+            if let ipc::KObj::Vmo(id, _) = o {
                 let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id.id);
             }
         }

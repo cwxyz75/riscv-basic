@@ -68498,6 +68498,26 @@ pub fn app_main() -> i32 {
             stream_tests::stream_calls_check_their_arguments,
         ),
         (
+            "vmo_create_view_checks_its_arguments",
+            stream_tests::vmo_create_view_checks_its_arguments,
+        ),
+        (
+            "a_file_server_hears_when_the_last_client_handle_goes",
+            stream_tests::a_file_server_hears_when_the_last_client_handle_goes,
+        ),
+        (
+            "a_mapping_alone_keeps_a_file_held",
+            stream_tests::a_mapping_alone_keeps_a_file_held,
+        ),
+        (
+            "a_killed_clients_holds_are_given_back",
+            stream_tests::a_killed_clients_holds_are_given_back,
+        ),
+        (
+            "a_view_made_after_the_signal_lowers_it",
+            stream_tests::a_view_made_after_the_signal_lowers_it,
+        ),
+        (
             "a_content_size_is_byte_exact_and_a_regrowth_reads_zeros",
             stream_tests::a_content_size_is_byte_exact_and_a_regrowth_reads_zeros,
         ),

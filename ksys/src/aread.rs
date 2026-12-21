@@ -50,8 +50,33 @@ pub fn create_in<M: PhysMem>(
     who: (Tid, u8),
     a: &[u64; 6],
 ) -> Result<Created, Status> {
-    let (id, payer, offset, length) = admit_in(objs, (handles, job), mem, a)?;
-    make_in(objs, handles, mem, (id, offset, length), (payer, who))
+    let (id, payer, offset, length, viewed) = admit_in(objs, (handles, job), mem, a)?;
+    // (STR7: a request made from a view is counted in the file's `outside` from here, in a section of its own, until its object's destruction (`kernel::user::wake`); undone if it is not made)
+    let counted = viewed && count_view(mem, id);
+    let made = make_in(
+        objs,
+        handles,
+        mem,
+        (id, offset, length),
+        (payer, who, counted),
+    );
+    if made.is_err() && counted {
+        let f = mem.fam(id);
+        f.vmos.file_out_drop(id.id, kcore::aspace::Hold::NONE);
+        mem.end();
+    }
+    made
+}
+
+/// Count one holder outside the file's maker (a read request made from a view), in a section of the VMO's family that ends here; false for a VMO that has no content size. A frame of its own (KT13).
+#[inline(never)]
+fn count_view<M: PhysMem>(mem: &mut dyn MemAccess<M>, id: kcore::aspace::VmoRef) -> bool {
+    let counted = mem
+        .fam(id)
+        .vmos
+        .file_out_add(id.id, kcore::aspace::Hold::NONE);
+    mem.end();
+    counted
 }
 
 /// The size in pages and the kind of the VMO, read in a section of its family that ends here (the family's section ends before an object is made: `OBJ` comes before `VMO`). A frame
@@ -76,8 +101,8 @@ fn admit_in<M: PhysMem>(
     (handles, job): (&klock::htcell::HtCell, JobId),
     mem: &mut dyn MemAccess<M>,
     a: &[u64; 6],
-) -> Result<(kcore::aspace::VmoRef, kcore::job::Payer, u64, usize), Status> {
-    let id = ipc::vmo_of(
+) -> Result<(kcore::aspace::VmoRef, kcore::job::Payer, u64, usize, bool), Status> {
+    let (id, oflags) = ipc::vmo_flags_of(
         objs.registry_for_call(),
         handles,
         Handle(a[0]),
@@ -102,7 +127,13 @@ fn admit_in<M: PhysMem>(
     if kind == Some(kcore::aspace::VmoKind::Device) {
         return Err(Status::NotSupported);
     }
-    Ok((id, payer, offset, length as usize))
+    Ok((
+        id,
+        payer,
+        offset,
+        length as usize,
+        oflags & ipc::vmo_obj::VIEW != 0,
+    ))
 }
 
 /// The end of [`create_in`], after every check: the charge's quota, then the record, the cell, the object and its handle, and the object's name in the record. A frame of its own (KT13).
@@ -112,11 +143,11 @@ fn make_in<M: PhysMem>(
     handles: &klock::htcell::HtCell,
     mem: &mut dyn MemAccess<M>,
     args: (kcore::aspace::VmoRef, u64, usize),
-    (payer, who): (kcore::job::Payer, (Tid, u8)),
+    (payer, who, view): (kcore::job::Payer, (Tid, u8), bool),
 ) -> Result<Created, Status> {
     let job = payer.job();
     let mut q = Quota::new(mem.ledger(), payer);
-    let (handle, obj, addr) = make_seeded(objs, handles, &mut q, args, (job, who))?;
+    let (handle, obj, addr) = make_seeded(objs, handles, &mut q, args, (job, who, view))?;
     req_at(addr).set_obj(obj);
     Ok(Created { handle, obj, addr })
 }
@@ -128,9 +159,9 @@ fn make_seeded(
     handles: &klock::htcell::HtCell,
     q: &mut Quota,
     args: (kcore::aspace::VmoRef, u64, usize),
-    (job, who): (JobId, (Tid, u8)),
+    (job, who, view): (JobId, (Tid, u8), bool),
 ) -> Result<(Handle, ObjId, usize), Status> {
-    let seed = seed_of(args, (job, who))?;
+    let seed = seed_of(args, (job, who), view)?;
     ipc::read_request_create_in(objs, handles.held_mut(), q, seed)
 }
 
@@ -139,6 +170,7 @@ fn make_seeded(
 fn seed_of(
     (id, offset, length): (kcore::aspace::VmoRef, u64, usize),
     (job, who): (JobId, (Tid, u8)),
+    view: bool,
 ) -> Result<kcore::aread::Seed, Status> {
     Ok(kcore::aread::Seed {
         vmo: id,
@@ -149,6 +181,7 @@ fn seed_of(
         tid: who.0,
         prio: who.1,
         length,
+        view,
     })
 }
 

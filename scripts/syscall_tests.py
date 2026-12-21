@@ -26,6 +26,8 @@ HOST_COVERS = {
     # STR1: the records and the growth of the content size's calls are failed in turn on the host (the kernel's heap for a transfer's vector is out of its reach); QUOTA of a growth
     ("stream_create", "NO_MEMORY"): "host:kcore/tests/stream_allocfail.rs::a_stream_is_made_or_refused_with_nothing_changed",
     ("vmo_set_content_size", "NO_MEMORY"): "host:kcore/tests/stream_allocfail.rs::the_first_content_size_is_made_or_refused_with_nothing_changed",
+    # STR7: the view's object is refused at the registry's cap, and the count the call took is given back by the call
+    ("vmo_create_view", "NO_MEMORY"): "host:kcore/tests/object_room.rs::the_object_cap_refuses_a_view_and_makes_nothing",
     ("stream_writev", "NO_MEMORY"): "host:kcore/tests/stream_allocfail.rs::a_growing_write_is_made_or_refused_with_nothing_changed",
 }
 

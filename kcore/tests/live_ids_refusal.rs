@@ -35,7 +35,7 @@ static A: Refusing = Refusing;
 fn a_list_of_live_objects_is_refused_not_aborted() {
     let reg: Registry<KObj> = Registry::new();
     for i in 0..600u64 {
-        reg.create(KObj::Vmo(kcore::aspace::VmoRef { id: i, uid: i }));
+        reg.create(KObj::Vmo(kcore::aspace::VmoRef { id: i, uid: i }, 0));
     }
     let want = reg.live_ids().len();
     assert_eq!(want, 600);

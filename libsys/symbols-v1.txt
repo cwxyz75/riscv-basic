@@ -111,6 +111,7 @@ sys_timer_set
 sys_timer_cancel
 sys_timer_take
 sys_vmo_set_content_size
+sys_vmo_create_view
 sys_stream_create
 sys_stream_readv
 sys_stream_writev
