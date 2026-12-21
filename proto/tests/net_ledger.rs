@@ -2,7 +2,7 @@
 //! accepting stream, the release), against the account and the pool, with the pool whole at the end of every history.
 use proto::net::Pressure;
 use proto::netledger::{admit, release, Charge, Ledger, Starved};
-use svc::{Accounts, Always, Limits, ROOT};
+use svc::{Accounts, Limits, ROOT};
 
 fn limits(pool_bytes: u64) -> Limits {
     Limits {
@@ -19,7 +19,7 @@ fn client() -> Limits {
 }
 
 fn world(pool: u64) -> (Accounts, Pressure) {
-    (Accounts::new(limits(pool)), Pressure::new(pool))
+    (Accounts::new(limits(pool)).unwrap(), Pressure::new(pool))
 }
 
 fn used(a: &Accounts) -> u64 {
@@ -29,7 +29,7 @@ fn used(a: &Accounts) -> u64 {
 #[test]
 fn a_record_is_admitted_whatever_the_pressure_and_buffers_are_not() {
     let (mut a, mut p) = world(3_000);
-    let acc = a.open(&mut Always, ROOT, client()).unwrap();
+    let acc = a.open(ROOT, client()).unwrap();
     assert!(
         admit(&mut a, &mut p, acc, 2_100, false, true),
         "a record, under the pool"
@@ -63,7 +63,7 @@ fn a_record_is_admitted_whatever_the_pressure_and_buffers_are_not() {
 #[test]
 fn a_connection_is_charged_its_record_then_its_buffers_and_all_goes_back_at_release() {
     let (mut a, mut p) = world(1 << 20);
-    let acc = a.open(&mut Always, ROOT, client()).unwrap();
+    let acc = a.open(ROOT, client()).unwrap();
     let mut l = Ledger::new();
     assert!(admit(&mut a, &mut p, acc, 300, false, true));
     l.admitted(7, acc, 300);
@@ -99,7 +99,7 @@ fn a_connection_is_charged_its_record_then_its_buffers_and_all_goes_back_at_rele
 #[test]
 fn a_connection_that_was_never_accepted_goes_back_whole_from_the_record_alone() {
     let (mut a, mut p) = world(1 << 20);
-    let acc = a.open(&mut Always, ROOT, client()).unwrap();
+    let acc = a.open(ROOT, client()).unwrap();
     let mut l = Ledger::new();
     assert!(admit(&mut a, &mut p, acc, 300, false, true));
     l.admitted(1, acc, 300);
@@ -115,8 +115,8 @@ fn a_connection_that_was_never_accepted_goes_back_whole_from_the_record_alone() 
 fn accepting_refunds_the_record_and_moves_the_buffers_to_the_stream() {
     let (mut a, mut p) = world(1 << 20);
     let (lacc, sacc) = (
-        a.open(&mut Always, ROOT, client()).unwrap(),
-        a.open(&mut Always, ROOT, client()).unwrap(),
+        a.open(ROOT, client()).unwrap(),
+        a.open(ROOT, client()).unwrap(),
     );
     let mut l = Ledger::new();
     // the stream paid its own record when its accept was posted
@@ -150,10 +150,10 @@ fn accepting_refunds_the_record_and_moves_the_buffers_to_the_stream() {
 #[test]
 fn an_accept_whose_stream_account_cannot_take_the_buffers_changes_nothing_and_release_still_refunds(
 ) {
-    let mut a = Accounts::new(limits(1 << 20));
+    let mut a = Accounts::new(limits(1 << 20)).unwrap();
     let mut p = Pressure::new(1 << 20);
-    let lacc = a.open(&mut Always, ROOT, client()).unwrap();
-    let small = a.open(&mut Always, ROOT, limits(100)).unwrap();
+    let lacc = a.open(ROOT, client()).unwrap();
+    let small = a.open(ROOT, limits(100)).unwrap();
     let mut l = Ledger::new();
     assert!(admit(&mut a, &mut p, lacc, 300, false, true));
     l.admitted(9, lacc, 300);
@@ -189,8 +189,8 @@ fn random_histories_leave_the_pool_whole() {
     };
     for _ in 0..200 {
         let (mut a, mut p) = world(20_000);
-        let acc = a.open(&mut Always, ROOT, client()).unwrap();
-        let stream = a.open(&mut Always, ROOT, client()).unwrap();
+        let acc = a.open(ROOT, client()).unwrap();
+        let stream = a.open(ROOT, client()).unwrap();
         let mut l = Ledger::new();
         let mut alive: Vec<u32> = vec![];
         let mut stream_records = 0u64;
@@ -297,8 +297,8 @@ fn a_prepaid_accept_keeps_the_connections_record_as_the_streams_own() {
     // the pool holds exactly the listener's queued record: the stream could not be charged its own at the post
     let (mut a, mut p) = world(300);
     let (lacc, sacc) = (
-        a.open(&mut Always, ROOT, client()).unwrap(),
-        a.open(&mut Always, ROOT, client()).unwrap(),
+        a.open(ROOT, client()).unwrap(),
+        a.open(ROOT, client()).unwrap(),
     );
     let mut l = Ledger::new();
     assert!(admit(&mut a, &mut p, lacc, 300, false, true));
@@ -329,7 +329,7 @@ fn a_prepaid_accept_keeps_the_connections_record_as_the_streams_own() {
 fn a_full_pool_refuses_a_post_and_tells_the_listener_once_when_room_returns() {
     const CONN: u64 = 300;
     let (mut a, mut p) = world(3 * CONN);
-    let acc = a.open(&mut Always, ROOT, client()).unwrap();
+    let acc = a.open(ROOT, client()).unwrap();
     let mut starved = Starved::new();
     let mut l = Ledger::new();
     for c in 0..3u32 {
@@ -387,8 +387,8 @@ fn a_queued_connection_pays_for_its_accept_when_the_pool_or_the_account_is_full_
 fn an_accept_refused_for_the_pool_says_pool() {
     use proto::netledger::Refused;
     let (mut a, mut p) = world(1_000);
-    let lacc = a.open(&mut Always, ROOT, client()).unwrap();
-    let sacc = a.open(&mut Always, ROOT, client()).unwrap();
+    let lacc = a.open(ROOT, client()).unwrap();
+    let sacc = a.open(ROOT, client()).unwrap();
     let mut l = Ledger::new();
     assert!(admit(&mut a, &mut p, lacc, 300, false, true));
     l.admitted(3, lacc, 300);

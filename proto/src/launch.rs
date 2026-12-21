@@ -1,8 +1,9 @@
 //! The launcher protocol (S4-SPEC section 6): `Spawn` carries the image's extent in a VMO
 //! (element 0 of the message's handles) and the startup message to deliver to the child.
 
+use crate::Enc;
 use crate::{rd_u16, rd_u32, rd_u64, startup};
-use alloc::vec::Vec;
+use falloc::{FVec, NoMemory};
 
 pub const OP_SPAWN: u16 = 1;
 /// Handles a `Spawn` may carry: the image VMO plus at most the startup message's.
@@ -54,25 +55,35 @@ pub enum LaunchError {
     BadImage,
     BadStartup,
     BadLength,
+    /// The message could not be built: the heap refused its room (nothing was written).
+    NoMemory,
 }
 
 impl Spawn<'_> {
-    pub fn encode(&self) -> Result<Vec<u8>, LaunchError> {
+    pub fn encode(&self) -> Result<FVec<u8>, LaunchError> {
+        let mut out = FVec::new();
+        self.encode_into(&mut out)?;
+        Ok(out)
+    }
+
+    /// [`Spawn::encode`] into a buffer the caller keeps (appended to; any error leaves it as it was).
+    pub fn encode_into(&self, out: &mut FVec<u8>) -> Result<(), LaunchError> {
         if self.image_len == 0 || self.image_offset.checked_add(self.image_len).is_none() {
             return Err(LaunchError::BadImage);
         }
         if self.startup.len() > startup::MAX_BYTES {
             return Err(LaunchError::BadStartup);
         }
-        let mut out = Vec::new();
-        out.extend_from_slice(&self.txid.to_le_bytes());
-        out.extend_from_slice(&OP_SPAWN.to_le_bytes());
-        out.extend_from_slice(&self.processes.to_le_bytes());
-        out.extend_from_slice(&self.image_offset.to_le_bytes());
-        out.extend_from_slice(&self.image_len.to_le_bytes());
-        out.extend_from_slice(&(self.startup.len() as u32).to_le_bytes());
-        out.extend_from_slice(self.startup);
-        Ok(out)
+        let mut e =
+            Enc::new(out, HEADER + self.startup.len()).map_err(|_| LaunchError::NoMemory)?;
+        e.u32(self.txid)
+            .u16(OP_SPAWN)
+            .u16(self.processes)
+            .u64(self.image_offset)
+            .u64(self.image_len)
+            .u32(self.startup.len() as u32)
+            .bytes(self.startup);
+        e.done().map_err(|_| LaunchError::NoMemory)
     }
 }
 
@@ -124,8 +135,14 @@ pub fn reply_handles(status: i32) -> usize {
 }
 
 /// The launcher's reply: `txid:u32, status:i32, version:u32` (and, on success, the process handle and the program's job in the handle array).
-pub fn encode_reply(txid: u32, status: i32) -> Vec<u8> {
-    reply_bytes(txid, status).to_vec()
+pub fn encode_reply(txid: u32, status: i32) -> Result<FVec<u8>, NoMemory> {
+    FVec::try_from_slice(&reply_bytes(txid, status))
+}
+
+/// [`encode_reply`] into a buffer the caller keeps (appended to; `NoMemory` leaves it as it was).
+pub fn encode_reply_into(out: &mut FVec<u8>, txid: u32, status: i32) -> Result<(), NoMemory> {
+    out.try_reserve_exact(REPLY_LEN)?;
+    out.try_extend_from_slice(&reply_bytes(txid, status))
 }
 
 /// The bytes of [`encode_reply`], with no allocation.

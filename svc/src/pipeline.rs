@@ -13,8 +13,7 @@
 //! `channel_call` (OD379). The client owns its end of the channel: a message that answers nothing outstanding is dropped, and its
 //! handles closed.
 
-use alloc::collections::BTreeMap;
-use alloc::vec::Vec;
+use falloc::{FMap, FVec, NoMemory, Reserved};
 
 /// Strays dropped by one [`Pipeline::next`] before it returns (a back end that floods must not hold the caller's loop; what is left
 /// stays queued, so the port reports the channel again).
@@ -46,8 +45,11 @@ pub enum SendError {
 #[derive(Debug)]
 pub enum Recv {
     /// A message and the handles that came with it.
-    Msg(Vec<u8>, Vec<u64>),
+    Msg(FVec<u8>, FVec<u64>),
     Empty,
+    /// A reply with this transaction id was read and could not be held (no memory): its handles are closed and it is lost. Only the request it
+    /// answers fails (UNAVAILABLE); the back end is as it was.
+    Lost(u32),
     /// Nothing is queued and nothing more will come: the peer has gone, or what is queued cannot be read.
     Closed,
 }
@@ -61,6 +63,8 @@ pub enum Refused {
     Unavailable,
     /// The channel refused the write with this status.
     Send(i32),
+    /// The heap could not make the room for the request (its table slot, or the message: nothing was sent).
+    NoMemory,
 }
 
 /// What became of one outstanding request.
@@ -69,8 +73,8 @@ pub enum Event<T> {
     /// Its reply, the whole message (the id included), and the handles that came with it, which are now the caller's.
     Reply {
         token: T,
-        bytes: Vec<u8>,
-        handles: Vec<u64>,
+        bytes: FVec<u8>,
+        handles: FVec<u64>,
     },
     /// The back end died before answering (UNAVAILABLE).
     Unavailable { token: T },
@@ -80,7 +84,7 @@ pub enum Event<T> {
 pub struct Pipeline<T> {
     limit: usize,
     last: u32,
-    waiting: BTreeMap<u32, T>,
+    waiting: FMap<u32, T>,
     dead: bool,
 }
 
@@ -89,7 +93,7 @@ impl<T> Pipeline<T> {
         Pipeline {
             limit,
             last: 0,
-            waiting: BTreeMap::new(),
+            waiting: FMap::new(),
             dead: false,
         }
     }
@@ -114,7 +118,7 @@ impl<T> Pipeline<T> {
         &mut self,
         link: &mut impl Link,
         token: T,
-        encode: impl FnOnce(u32) -> Vec<u8>,
+        encode: impl FnOnce(u32) -> Result<FVec<u8>, NoMemory>,
     ) -> Result<(), (Refused, T)> {
         if self.dead {
             return Err((Refused::Unavailable, token));
@@ -122,12 +126,18 @@ impl<T> Pipeline<T> {
         if self.waiting.len() >= self.limit {
             return Err((Refused::Full, token));
         }
+        // (the slot for the request is made before anything is sent: a send that went and then found no room could not be undone)
+        if self.waiting.reserve(1).is_err() {
+            return Err((Refused::NoMemory, token));
+        }
         let id = self.take_id();
-        let msg = encode(id);
+        let Ok(msg) = encode(id) else {
+            return Err((Refused::NoMemory, token));
+        };
         debug_assert_eq!(msg.get(..4), Some(&id.to_le_bytes()[..]));
         match link.send(&msg) {
             Ok(()) => {
-                self.waiting.insert(id, token);
+                self.waiting.insert_reserved(id, token).reserved();
                 Ok(())
             }
             // (not marked dead here: replies queued before the peer went are still to be delivered; `next` finds the end)
@@ -175,7 +185,7 @@ impl<T> Pipeline<T> {
                             handles,
                         });
                     }
-                    for h in handles {
+                    for &h in handles.iter() {
                         link.close(h);
                     }
                     dropped += 1;
@@ -183,12 +193,18 @@ impl<T> Pipeline<T> {
                         return None;
                     }
                 }
+                Recv::Lost(id) => {
+                    if let Some(token) = self.waiting.remove(&id) {
+                        return Some(Event::Unavailable { token });
+                    }
+                }
                 Recv::Empty => return None,
                 Recv::Closed => self.dead = true,
             }
         }
+        let first = self.waiting.first_key_value().map(|(k, _)| *k)?;
         self.waiting
-            .pop_first()
-            .map(|(_, token)| Event::Unavailable { token })
+            .remove(&first)
+            .map(|token| Event::Unavailable { token })
     }
 }

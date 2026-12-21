@@ -8,3 +8,7 @@ description = "OS track: the pure half of the shell (S4-SPEC section 8): line gr
 svc = { path = "../svc" }
 proto = { path = "../proto" }
 abi = { path = "../abi" }
+falloc = { path = "../falloc" }
+
+[dev-dependencies]
+failalloc = { path = "../failalloc" }

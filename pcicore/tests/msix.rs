@@ -757,7 +757,7 @@ fn a_reclaim_grants_afresh_on_a_new_domain_and_makes_no_dma() {
             dmas_before,
             "only the claimant's DMA VMOs are left"
         );
-        for h in kept {
+        for &h in kept.iter() {
             w.handles.remove(&h);
         }
     }

@@ -40,8 +40,14 @@ use core::borrow::Borrow;
 use core::ops::{Deref, DerefMut};
 
 /// A growable array that can say no. See the module comment.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct FVec<T>(Vec<T>);
+
+impl<T> Default for FVec<T> {
+    fn default() -> FVec<T> {
+        FVec::new()
+    }
+}
 
 impl<T> FVec<T> {
     pub const fn new() -> FVec<T> {
@@ -156,6 +162,16 @@ impl<T> FVec<T> {
 }
 
 impl<T: Clone> FVec<T> {
+    /// Make the vector `n` elements long: cut it to `n`, or add copies of `x` up to `n` (room for all of them first, so that no element is added if
+    /// there is none: no memory leaves the vector as it was).
+    pub fn try_resize(&mut self, n: usize, x: T) -> Result<(), NoMemory> {
+        if n > self.0.len() {
+            self.try_reserve(n.saturating_sub(self.0.len()))?;
+        }
+        self.0.resize(n, x); // (room: no allocation)
+        Ok(())
+    }
+
     /// Add a copy of every element of `xs`, or none (no memory: the vector is as it was).
     pub fn try_extend_from_slice(&mut self, xs: &[T]) -> Result<(), NoMemory> {
         self.try_reserve(xs.len())?;
@@ -191,6 +207,12 @@ impl<T> DerefMut for FVec<T> {
     }
 }
 
+impl<T> AsRef<[T]> for FVec<T> {
+    fn as_ref(&self) -> &[T] {
+        &self.0
+    }
+}
+
 impl<T> Borrow<[T]> for FVec<T> {
     fn borrow(&self) -> &[T] {
         &self.0
@@ -208,6 +230,37 @@ impl<T: Eq> Eq for FVec<T> {}
 impl<T: PartialEq> PartialEq<[T]> for FVec<T> {
     fn eq(&self, o: &[T]) -> bool {
         self.0.as_slice() == o
+    }
+}
+
+/// Comparison with the plain forms a test or a decoder holds (`==` against an array, a slice or a `Vec` is a read, not an allocation).
+impl<T: PartialEq, const N: usize> PartialEq<[T; N]> for FVec<T> {
+    fn eq(&self, o: &[T; N]) -> bool {
+        self.0.as_slice() == o.as_slice()
+    }
+}
+
+impl<T: PartialEq, const N: usize> PartialEq<&[T; N]> for FVec<T> {
+    fn eq(&self, o: &&[T; N]) -> bool {
+        self.0.as_slice() == o.as_slice()
+    }
+}
+
+impl<T: PartialEq> PartialEq<&[T]> for FVec<T> {
+    fn eq(&self, o: &&[T]) -> bool {
+        self.0.as_slice() == *o
+    }
+}
+
+impl<T: PartialEq> PartialEq<Vec<T>> for FVec<T> {
+    fn eq(&self, o: &Vec<T>) -> bool {
+        self.0 == *o
+    }
+}
+
+impl<T: PartialEq> PartialEq<FVec<T>> for Vec<T> {
+    fn eq(&self, o: &FVec<T>) -> bool {
+        *self == o.0
     }
 }
 

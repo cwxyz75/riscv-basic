@@ -3,15 +3,14 @@
 //! No count bounds the accounts. Every field of an account's limits may be **none of its own** (`u32::MAX`, `u64::MAX` for the stream
 //! bytes): allowed under any parent, and held by the accounts above. Three rules bound what a client can make a server keep:
 //! - an account record is paid for: `open` charges [`ACCOUNT_BYTES`] to the parent's chain as held bytes, and `close` credits them;
-//! - `open` asks the server's heap whether it can grow first ([`Room`]), and a refusal changes nothing (`NoMemory`);
+//! - `open` makes the room for the record first (`FMap::reserve`, a real allocation that can say no), and a refusal changes nothing (`NoMemory`);
 //! - a chain of accounts is at most [`MAX_ACCOUNT_DEPTH`] deep, the root being 1 (OD414), and every charge walks only the account
 //!   itself and its **limiting** ancestors (those with a finite field), through the `up` link, so a walk is at most that deep and
 //!   usually two accounts.
 
-use crate::room::Room;
 use crate::Refuse;
-use alloc::collections::BTreeMap;
 use core::sync::atomic::{AtomicU64, Ordering};
+use falloc::{FMap, NoMemory, Reserved};
 
 /// What an account may use. Each field is a ceiling; `u32::MAX` (`u64::MAX` for the stream bytes) is "none of its own": allowed under
 /// any parent, and held only by the accounts above.
@@ -99,14 +98,11 @@ struct Acct {
     depth: u8,
 }
 
-/// What an account record costs its parent's chain, as held bytes, and what the heap is asked for before one is made: the record
-/// in an ordered map is in a node that is at least 5/11 full (a leaf is `16 + 11 * (key + record) + 12 * 8` bytes with the room for its
-/// edges), so one record's share is that node over 5; the nodes above it add at most a fifth; rounded up to a multiple of 64.
-/// `tests/conns.rs` holds a counting allocator to it.
+/// What an account record costs its parent's chain, as held bytes: the record's share of the map's chunks (`conns::fmap_entry_bytes`), rounded up to a
+/// multiple of 64. `tests/conns.rs` holds a counting allocator to it.
 pub const ACCOUNT_BYTES: u32 = {
-    let node = crate::conns::node_bytes(4 + core::mem::size_of::<Acct>());
-    let share = node / 5;
-    ((share + share / 5).div_ceil(64) * 64) as u32
+    let share = crate::conns::fmap_entry_bytes(4 + core::mem::size_of::<Acct>());
+    (share.div_ceil(64) * 64) as u32
 };
 
 /// The resources an account counts.
@@ -158,7 +154,7 @@ impl Res {
 pub struct Accounts {
     /// The records by id. A record is freed by the heap when its account closes, so nothing outlives its account (SV1: no high-water mark);
     /// ids are taken from `next_id` and skip any that is alive, so a closed account's id is not used again until the counter wraps.
-    v: BTreeMap<u32, Acct>,
+    v: FMap<u32, Acct>,
     next_id: u32,
     /// Accounts alive, the root included (kept, not counted).
     live: usize,
@@ -168,30 +164,32 @@ pub struct Accounts {
 
 impl Accounts {
     /// A server whose total pool is `pool` (the root account's limits).
-    pub fn new(pool: Limits) -> Accounts {
-        Accounts {
-            v: BTreeMap::from([(
-                0,
-                Acct {
-                    parent: None,
-                    up: None,
-                    first_child: None,
-                    next_sibling: None,
-                    prev_sibling: None,
-                    limits: pool,
-                    conns: 0,
-                    held: 0,
-                    inflight: 0,
-                    stream: 0,
-                    violations: 0,
-                    children: 0,
-                    depth: 1,
-                },
-            )]),
+    pub fn new(pool: Limits) -> Result<Accounts, NoMemory> {
+        let mut v = FMap::new();
+        v.try_insert(
+            0,
+            Acct {
+                parent: None,
+                up: None,
+                first_child: None,
+                next_sibling: None,
+                prev_sibling: None,
+                limits: pool,
+                conns: 0,
+                held: 0,
+                inflight: 0,
+                stream: 0,
+                violations: 0,
+                children: 0,
+                depth: 1,
+            },
+        )?;
+        Ok(Accounts {
+            v,
             next_id: 1,
             live: 1,
             steps: AtomicU64::new(0),
-        }
+        })
     }
 
     fn rec(&self, id: AccountId) -> Result<&Acct, Refuse> {
@@ -243,12 +241,7 @@ impl Accounts {
     /// `Invalid`; one equal to it is stored as none of its own (it could never bind). Under an account of the deepest level the answer
     /// is `Quota`, and so it is when the chain's held bytes cannot take [`ACCOUNT_BYTES`]; `NoMemory` if the server's heap cannot grow
     /// by it. A refusal changes nothing.
-    pub fn open(
-        &mut self,
-        room: &mut dyn Room,
-        parent: AccountId,
-        limits: Limits,
-    ) -> Result<AccountId, Refuse> {
+    pub fn open(&mut self, parent: AccountId, limits: Limits) -> Result<AccountId, Refuse> {
         let p = self.rec(parent)?;
         if p.depth >= MAX_ACCOUNT_DEPTH {
             return Err(Refuse::Quota);
@@ -292,11 +285,7 @@ impl Accounts {
         if self.v.len() >= u32::MAX as usize {
             return Err(Refuse::Quota);
         }
-        if !(room.room(ACCOUNT_BYTES as usize)
-            && crate::tree_ask(&mut *room, 4 + core::mem::size_of::<Acct>(), self.v.len()))
-        {
-            return Err(Refuse::NoMemory);
-        }
+        self.v.reserve(1)?;
         // The nearest limiting ancestor: the parent if it limits (the root always does), else the parent's own `up`.
         let parent_limiting = parent == ROOT || self.at(parent).limits != Limits::NONE;
         let up = if parent_limiting {
@@ -325,7 +314,7 @@ impl Accounts {
             id = id.wrapping_add(1);
         }
         self.next_id = id.wrapping_add(1);
-        self.v.insert(id, acct);
+        self.v.insert_reserved(id, acct).reserved();
         let id = AccountId(id);
         if let Some(f) = first {
             self.at_mut(f).prev_sibling = Some(id);
@@ -374,6 +363,9 @@ impl Accounts {
         self.at_mut(parent).children -= 1;
         self.credit(parent, u64::from(ACCOUNT_BYTES), Res::Held);
         self.v.remove(&id.0);
+        // (SV1, no high-water mark: the room the removal left in the map's lists goes back. Best effort: a smaller list that cannot be had leaves the room until the
+        // next insert's `reserve`, and the close cannot fail)
+        self.v.trim();
         self.live -= 1;
         Ok(())
     }

@@ -277,11 +277,19 @@ impl<K: Ord, V> FMap<K, V> {
         Some(ci.min(self.chunks.len() - 1))
     }
 
-    /// First position whose key is `>= k` (`strict`: `> k`).
-    fn bound_pos(&self, k: &K, strict: bool) -> Pos {
+    /// First position whose key is `>= k` (`strict`: `> k`), `k` a borrowed form of the key.
+    fn bound_pos<Q: Ord + ?Sized>(&self, k: &Q, strict: bool) -> Pos
+    where
+        K: Borrow<Q>,
+    {
         let ci = self.chunks.partition_point(|c| {
-            c.last()
-                .is_some_and(|e| if strict { e.0 <= *k } else { e.0 < *k })
+            c.last().is_some_and(|e| {
+                if strict {
+                    e.0.borrow() <= k
+                } else {
+                    e.0.borrow() < k
+                }
+            })
         });
         // (past the last chunk said without a lookup: the table's out-of-line path costs a call, KT5)
         if ci >= self.chunks.len() {
@@ -291,7 +299,13 @@ impl<K: Ord, V> FMap<K, V> {
             None => (self.chunks.len(), 0),
             Some(c) => (
                 ci,
-                c.partition_point(|e| if strict { e.0 <= *k } else { e.0 < *k }),
+                c.partition_point(|e| {
+                    if strict {
+                        e.0.borrow() <= k
+                    } else {
+                        e.0.borrow() < k
+                    }
+                }),
             ),
         }
     }
@@ -498,6 +512,28 @@ impl<K: Ord, V> FMap<K, V> {
     }
 }
 
+/// The impl of `range_from` (kept beside `range`).
+impl<K: Ord, V> FMap<K, V> {
+    /// Entries from `from` to the end, in key order, where `from` is a bound on a **borrowed** form of the key (`Excluded(&b"abc"[..])` for a map keyed by
+    /// `FVec<u8>`): a search to the first entry, not a walk from the start. (`range` takes bounds of the key type itself, which an owned key cannot make
+    /// without an allocation.)
+    pub fn range_from<Q: Ord + ?Sized>(&self, from: Bound<&Q>) -> Range<'_, K, V>
+    where
+        K: Borrow<Q>,
+    {
+        let front = match from {
+            Bound::Unbounded => (0, 0),
+            Bound::Included(k) => self.bound_pos(k, false),
+            Bound::Excluded(k) => self.bound_pos(k, true),
+        };
+        Range {
+            map: self,
+            front,
+            back: (self.chunks.len(), 0),
+        }
+    }
+}
+
 /// The iterator of `range` and `iter`.
 pub struct Range<'a, K, V> {
     map: &'a FMap<K, V>,
@@ -586,6 +622,13 @@ impl<K: Ord> FSet<K> {
     }
     pub fn clear(&mut self) {
         self.0.clear()
+    }
+    /// The keys from a bound on a borrowed form of the key to the end (see [`FMap::range_from`]).
+    pub fn range_from<Q: Ord + ?Sized>(&self, from: Bound<&Q>) -> impl Iterator<Item = &K>
+    where
+        K: Borrow<Q>,
+    {
+        self.0.range_from(from).map(|(k, _)| k)
     }
 }
 

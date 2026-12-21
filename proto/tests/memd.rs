@@ -301,7 +301,7 @@ fn requests_and_replies_round_trip() {
         (OP_REPORT, &9u64.to_le_bytes()[..]),
         (OP_STAT, &b""[..]),
     ] {
-        let m = encode_request(5, op, payload);
+        let m = encode_request(5, op, payload).unwrap().to_vec();
         let r = decode_request(&m).expect("decodes");
         assert_eq!((r.txid, r.op, r.payload), (5, op, payload));
     }
@@ -326,15 +326,15 @@ fn the_stat_record_and_the_notices_round_trip() {
         marks: 5,
         pagers: 6,
     };
-    let b = s.encode();
+    let b = s.encode().unwrap().to_vec();
     assert_eq!(Stat::decode(&b), Some(s));
     assert_eq!(Stat::decode(&b[..b.len() - 1]), None);
-    let reply = encode_reply(7, status::OK, &b);
+    let reply = encode_reply(7, status::OK, &b).unwrap().to_vec();
     let r = decode_reply(&reply).expect("a reply");
     assert_eq!((r.txid, r.status), (7, status::OK));
     assert_eq!(Stat::decode(r.payload), Some(s));
     for l in [Level::Low, Level::Critical] {
-        let n = encode_notice(l);
+        let n = encode_notice(l).unwrap().to_vec();
         let r = decode_reply(&n).expect("a notice");
         assert_eq!(r.txid, 0, "a notice has no request");
         assert_eq!(notice_level(&r), Some(l));
@@ -346,8 +346,8 @@ fn the_stat_record_and_the_notices_round_trip() {
 #[test]
 fn no_malformed_message_panics_the_decoders() {
     let mut r = Rng(7);
-    let good = encode_request(1, OP_STAT, &[]);
-    let reply = encode_reply(1, 0, &[1, 2, 3]);
+    let good = encode_request(1, OP_STAT, &[]).unwrap().to_vec();
+    let reply = encode_reply(1, 0, &[1, 2, 3]).unwrap().to_vec();
     for _ in 0..5_000 {
         for base in [&good, &reply] {
             let mut m = base.clone();
@@ -446,21 +446,21 @@ fn stat_reads_kept_figures() {
             let ids: Vec<u32> = rf.scopes.keys().copied().collect();
             match r.below(9) {
                 0 => {
-                    let id = b.open_scope(7, 0);
+                    let id = b.open_scope(7, 0).unwrap();
                     rf.scopes.insert(id, ());
                 }
                 1 if !ids.is_empty() => {
                     let s = ids[r.below(ids.len() as u64) as usize];
                     let koid = next_koid;
                     next_koid += 1;
-                    assert!(b.add_mark(koid, 9, Some(s)));
+                    assert!(b.add_mark(koid, 9, Some(s)).unwrap());
                     rf.marks.push((koid, Some(s)));
                 }
                 2 => {
                     let koid = next_koid;
                     next_koid += 1;
-                    assert!(b.add_mark(koid, 9, None));
-                    assert!(!b.add_mark(koid, 9, None), "a job is marked once");
+                    assert!(b.add_mark(koid, 9, None).unwrap());
+                    assert!(!b.add_mark(koid, 9, None).unwrap(), "a job is marked once");
                     rf.marks.push((koid, None));
                 }
                 3 if !ids.is_empty() => {
@@ -468,7 +468,7 @@ fn stat_reads_kept_figures() {
                     let key = next_key;
                     next_key += 1;
                     let pages = r.below(1000);
-                    b.pager_set(s, key, None, pages);
+                    b.pager_set(s, key, None, pages).unwrap();
                     rf.pagers.push((key, s, pages));
                 }
                 4 if !rf.pagers.is_empty() => {
@@ -476,7 +476,7 @@ fn stat_reads_kept_figures() {
                     let i = r.below(rf.pagers.len() as u64) as usize;
                     let (key, s, old) = rf.pagers[i];
                     let pages = r.below(1000);
-                    b.pager_set(s, key, Some(old), pages);
+                    b.pager_set(s, key, Some(old), pages).unwrap();
                     rf.pagers[i].2 = pages;
                 }
                 5 if !rf.pagers.is_empty() => {
@@ -535,11 +535,11 @@ fn stat_costs_the_same_with_one_and_with_a_thousand_marks_and_pagers() {
     let mut cost = Vec::new();
     for n in [1u64, 1000] {
         let mut b = Book::new();
-        let scopes: Vec<u32> = (0..100).map(|_| b.open_scope(7, 0)).collect();
+        let scopes: Vec<u32> = (0..100).map(|_| b.open_scope(7, 0).unwrap()).collect();
         for i in 0..n {
             let s = scopes[(i % 100) as usize];
-            b.add_mark(1000 + i, 9, Some(s));
-            b.pager_set(s, 10_000 + i, None, 5);
+            b.add_mark(1000 + i, 9, Some(s)).unwrap();
+            b.pager_set(s, 10_000 + i, None, 5).unwrap();
         }
         let before = b.steps();
         for &s in &scopes {
@@ -594,7 +594,7 @@ fn normal_reads_no_job() {
             "no marks: nothing to read at {level:?}"
         );
     }
-    b.add_mark(5, 9, None);
+    b.add_mark(5, 9, None).unwrap();
     assert!(
         !b.needs_jobs(Level::Normal),
         "memd's loop makes no job_usage call at NORMAL"
@@ -609,13 +609,13 @@ fn normal_reads_no_job() {
 #[test]
 fn dropping_a_scope_visits_its_own_marks() {
     let mut b = Book::new();
-    let big = b.open_scope(7, 0);
-    let small = b.open_scope(8, 0);
+    let big = b.open_scope(7, 0).unwrap();
+    let small = b.open_scope(8, 0).unwrap();
     for i in 0..998 {
-        b.add_mark(i, 9, Some(big));
+        b.add_mark(i, 9, Some(big)).unwrap();
     }
-    b.add_mark(5000, 10, Some(small));
-    b.add_mark(5001, 11, Some(small));
+    b.add_mark(5000, 10, Some(small)).unwrap();
+    b.add_mark(5001, 11, Some(small)).unwrap();
     b.listener_closed(small);
     let before = b.steps();
     let mut closed = Vec::new();
@@ -637,9 +637,9 @@ fn dropping_a_scope_visits_its_own_marks() {
 #[test]
 fn the_pager_walk_is_a_cursor_over_the_set() {
     let mut b = Book::new();
-    let s = b.open_scope(7, 0);
+    let s = b.open_scope(7, 0).unwrap();
     for k in [30u64, 10, 20] {
-        b.pager_set(s, k, None, 1);
+        b.pager_set(s, k, None, 1).unwrap();
     }
     let mut seen = Vec::new();
     let mut at = None;

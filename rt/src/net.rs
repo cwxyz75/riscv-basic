@@ -17,6 +17,7 @@ use abi::signals;
 use abi::status::Status;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use falloc::Reserved;
 use proto::net::{self as pn, EpEvent, Info, Request};
 
 /// The largest reply of the stack's service channel: `GetArp` with a full neighbour table (16,388 bytes; `GetStats` is about 1,200 and cannot
@@ -562,6 +563,11 @@ impl Listener {
     }
 
     fn post_in(&self, p: &mut Posted, snd_buf: u32, rcv_buf: u32) -> Result<(), NetError> {
+        // (the room for the accept's row is made before anything is posted: a post that was written cannot be unwritten)
+        if p.list.reserve().is_err() {
+            p.owes_post = true;
+            return Err(NetError::Sys(Status::NoMemory.code()));
+        }
         let chan = sys::channel_create();
         if chan.status != 0 {
             p.owes_post = true;
@@ -592,7 +598,9 @@ impl Listener {
                 NetError::Sys(w.status)
             });
         }
-        p.list.insert(cookie, (cmine, smine, snd_buf, rcv_buf));
+        p.list
+            .insert(cookie, (cmine, smine, snd_buf, rcv_buf))
+            .reserved();
         p.owes_post = false;
         Ok(())
     }
@@ -674,7 +682,7 @@ impl Listener {
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        for (c, s, _, _) in self.posted.get_mut().list.drain() {
+        while let Some((c, s, _, _)) = self.posted.get_mut().list.pop_first() {
             sys::handle_close(c);
             sys::handle_close(s);
         }

@@ -10,7 +10,7 @@
 //! sizes are 32 bits, a wire format: **a boot image is at most 4 GiB**.
 
 use crate::{rd_u16, rd_u32};
-use alloc::vec::Vec;
+use falloc::{FVec, NoMemory};
 
 pub const MAGIC: [u8; 4] = *b"BIMG";
 /// The least bytes an entry takes in the table: `name_len:u16`, a name of one byte, `offset:u32`, `size:u32`. A `count` that the bytes cannot hold is
@@ -21,8 +21,9 @@ pub const MAX_NAME: usize = 255;
 pub const ALIGN: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Entry {
-    pub name: Vec<u8>,
+pub struct Entry<'a> {
+    /// The entry's name, a slice of the image the table was read from.
+    pub name: &'a [u8],
     pub offset: u32,
     pub size: u32,
 }
@@ -45,14 +46,28 @@ pub enum BootImageError {
     Overlap,
     /// A name is also a directory another name lives in (`bin` and `bin/ls`).
     Conflict,
+    /// The heap refused the room the work needs (the sorted names, the entries, the image): nothing was kept.
+    NoMemory,
+}
+
+impl From<NoMemory> for BootImageError {
+    fn from(_: NoMemory) -> BootImageError {
+        BootImageError::NoMemory
+    }
+}
+
+/// The names, sorted (a vector of the slices: the names themselves are borrowed).
+fn sorted<'a>(names: &[&'a [u8]]) -> Result<FVec<&'a [u8]>, NoMemory> {
+    let mut v = FVec::try_from_slice(names)?;
+    v.sort_unstable();
+    Ok(v)
 }
 
 /// Does any name equal `a` followed by `/` and more of another name? Each name's directory prefixes (the bytes before each `/`) are looked up among the
 /// sorted names: no pass over every pair (at most `MAX_NAME` lookups of a binary search a name).
-fn has_conflict(names: &[&[u8]]) -> bool {
-    let mut sorted: Vec<&[u8]> = names.to_vec();
-    sorted.sort_unstable();
-    names.iter().any(|b| {
+fn has_conflict(names: &[&[u8]]) -> Result<bool, NoMemory> {
+    let sorted = sorted(names)?;
+    Ok(names.iter().any(|b| {
         b.iter()
             .enumerate()
             .filter(|&(_, &c)| c == b'/')
@@ -60,14 +75,13 @@ fn has_conflict(names: &[&[u8]]) -> bool {
                 b.get(..at)
                     .is_some_and(|dir| sorted.binary_search(&dir).is_ok())
             })
-    })
+    }))
 }
 
 /// Is a name there twice? Sorted, then neighbours compared: no pass over every pair.
-fn has_duplicate(names: &[&[u8]]) -> bool {
-    let mut sorted: Vec<&[u8]> = names.to_vec();
-    sorted.sort_unstable();
-    sorted.windows(2).any(|w| w[0] == w[1])
+fn has_duplicate(names: &[&[u8]]) -> Result<bool, NoMemory> {
+    let sorted = sorted(names)?;
+    Ok(sorted.windows(2).any(|w| w[0] == w[1]))
 }
 
 /// An image name is a relative path of non-empty components, none of them `.` or `..`, with
@@ -81,12 +95,12 @@ fn valid_name(n: &[u8]) -> bool {
 }
 
 /// Build an image from `(name, data)` pairs, in order.
-pub fn build(files: &[(&[u8], &[u8])]) -> Result<Vec<u8>, BootImageError> {
-    let all: Vec<&[u8]> = files.iter().map(|(n, _)| *n).collect();
-    if has_duplicate(&all) {
+pub fn build(files: &[(&[u8], &[u8])]) -> Result<FVec<u8>, BootImageError> {
+    let all: FVec<&[u8]> = FVec::try_collect(files.iter().map(|(n, _)| *n))?;
+    if has_duplicate(&all)? {
         return Err(BootImageError::DuplicateName);
     }
-    if has_conflict(&all) {
+    if has_conflict(&all)? {
         return Err(BootImageError::Conflict);
     }
     let mut table = 8usize;
@@ -96,26 +110,31 @@ pub fn build(files: &[(&[u8], &[u8])]) -> Result<Vec<u8>, BootImageError> {
         }
         table += 2 + name.len() + 8;
     }
+    // (each entry's offset is where the one before ends, rounded up to a page: the whole size is known before anything is written, so the room is made once)
+    let mut total = align_page(table);
+    for (_, data) in files {
+        total = align_page(total + data.len());
+    }
+    let mut out = FVec::try_with_capacity(total)?;
     let mut offset = align_page(table);
-    let mut out = Vec::new();
-    out.extend_from_slice(&MAGIC);
-    out.extend_from_slice(&(files.len() as u32).to_le_bytes());
-    let mut offsets = Vec::new();
+    out.try_extend_from_slice(&MAGIC)?;
+    out.try_extend_from_slice(&(files.len() as u32).to_le_bytes())?;
     for (name, data) in files {
-        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        out.extend_from_slice(name);
+        out.try_extend_from_slice(&(name.len() as u16).to_le_bytes())?;
+        out.try_extend_from_slice(name)?;
         let off = u32::try_from(offset).map_err(|_| BootImageError::TooBig)?;
         let size = u32::try_from(data.len()).map_err(|_| BootImageError::TooBig)?;
-        out.extend_from_slice(&off.to_le_bytes());
-        out.extend_from_slice(&size.to_le_bytes());
-        offsets.push(offset);
+        out.try_extend_from_slice(&off.to_le_bytes())?;
+        out.try_extend_from_slice(&size.to_le_bytes())?;
         offset = align_page(offset + data.len());
     }
-    for ((_, data), off) in files.iter().zip(offsets) {
-        out.resize(off, 0);
-        out.extend_from_slice(data);
+    let mut at = align_page(table);
+    for (_, data) in files {
+        out.try_resize(at, 0)?;
+        out.try_extend_from_slice(data)?;
+        at = align_page(at + data.len());
     }
-    out.resize(offset, 0);
+    out.try_resize(offset, 0)?;
     Ok(out)
 }
 
@@ -125,16 +144,17 @@ pub fn align_page(n: usize) -> usize {
 }
 
 /// Parse and validate a whole image: the table, and that every byte after the table that is no file's is zero.
-pub fn parse(img: &[u8]) -> Result<Vec<Entry>, BootImageError> {
+pub fn parse(img: &[u8]) -> Result<FVec<Entry<'_>>, BootImageError> {
     let entries = parse_prefix(img, img.len())?;
     let table_end = table_len(img, entries.len());
-    let mut spans: Vec<(usize, usize)> = entries
-        .iter()
-        .map(|e| (e.offset as usize, e.offset as usize + e.size as usize))
-        .collect();
+    let mut spans: FVec<(usize, usize)> = FVec::try_collect(
+        entries
+            .iter()
+            .map(|e| (e.offset as usize, e.offset as usize + e.size as usize)),
+    )?;
     spans.sort();
     let mut at = table_end;
-    for (start, end) in spans.into_iter().chain([(img.len(), img.len())]) {
+    for (start, end) in spans.iter().copied().chain([(img.len(), img.len())]) {
         if img
             .get(at..start)
             .is_some_and(|gap| gap.iter().any(|&b| b != 0))
@@ -157,7 +177,7 @@ fn table_len(img: &[u8], count: usize) -> usize {
 
 /// Like [`parse`] when only a *prefix* of the image is in memory (at least the whole table) and
 /// the image is `total_len` bytes long: the extents are checked against `total_len`.
-pub fn parse_prefix(img: &[u8], total_len: usize) -> Result<Vec<Entry>, BootImageError> {
+pub fn parse_prefix(img: &[u8], total_len: usize) -> Result<FVec<Entry<'_>>, BootImageError> {
     if img.get(0..4).ok_or(BootImageError::Truncated)? != MAGIC {
         return Err(BootImageError::BadMagic);
     }
@@ -171,7 +191,7 @@ pub fn parse_prefix(img: &[u8], total_len: usize) -> Result<Vec<Entry>, BootImag
         return Err(BootImageError::Truncated);
     }
     let mut at = 8usize;
-    let mut entries: Vec<Entry> = Vec::with_capacity(count);
+    let mut entries: FVec<Entry<'_>> = FVec::try_with_capacity(count)?;
     for _ in 0..count {
         let n = rd_u16(img, at).ok_or(BootImageError::Truncated)? as usize;
         if n == 0 || n > MAX_NAME {
@@ -179,21 +199,20 @@ pub fn parse_prefix(img: &[u8], total_len: usize) -> Result<Vec<Entry>, BootImag
         }
         let name = img
             .get(at + 2..at + 2 + n)
-            .ok_or(BootImageError::Truncated)?
-            .to_vec();
-        if !valid_name(&name) {
+            .ok_or(BootImageError::Truncated)?;
+        if !valid_name(name) {
             return Err(BootImageError::BadName);
         }
         let offset = rd_u32(img, at + 2 + n).ok_or(BootImageError::Truncated)?;
         let size = rd_u32(img, at + 6 + n).ok_or(BootImageError::Truncated)?;
         at += 10 + n;
-        entries.push(Entry { name, offset, size });
+        entries.try_push(Entry { name, offset, size })?;
     }
-    let all: Vec<&[u8]> = entries.iter().map(|e| e.name.as_slice()).collect();
-    if has_duplicate(&all) {
+    let all: FVec<&[u8]> = FVec::try_collect(entries.iter().map(|e| e.name))?;
+    if has_duplicate(&all)? {
         return Err(BootImageError::DuplicateName);
     }
-    if has_conflict(&all) {
+    if has_conflict(&all)? {
         return Err(BootImageError::Conflict);
     }
     for e in &entries {
@@ -208,11 +227,12 @@ pub fn parse_prefix(img: &[u8], total_len: usize) -> Result<Vec<Entry>, BootImag
         }
     }
     // No two non-empty extents may share bytes.
-    let mut spans: Vec<(u32, u32)> = entries
-        .iter()
-        .filter(|e| e.size > 0)
-        .map(|e| (e.offset, e.offset + e.size))
-        .collect();
+    let mut spans: FVec<(u32, u32)> = FVec::try_collect(
+        entries
+            .iter()
+            .filter(|e| e.size > 0)
+            .map(|e| (e.offset, e.offset + e.size)),
+    )?;
     spans.sort();
     if spans.windows(2).any(|w| w[0].1 > w[1].0) {
         return Err(BootImageError::Overlap);

@@ -96,21 +96,18 @@ pub fn run() -> crate::report::Report {
         let roots = user::Roots::make().map_err(|e| format!("roots: {e:?}"))?;
         let mut roles: Vec<(Role, u32)> = alloc::vec![(Role::BootImage, 0), (Role::Serial, 1)];
         roles.extend(user::Roots::roles(2));
-        let msg = Startup {
-            args: if cfg!(feature = "repl") {
-                alloc::vec![b"init".to_vec(), b"repl".to_vec()]
-            } else if crate::dtb::boot_arg_present("recovery") {
-                // the physical console asked for credential recovery at this boot (UV5a)
-                alloc::vec![b"init".to_vec(), b"recovery".to_vec()]
-            } else {
-                alloc::vec![b"init".to_vec()]
-            },
-            env: Vec::new(),
-            namespace: Vec::new(),
-            roles,
-        }
-        .encode_inline()
-        .map_err(|e| format!("startup: {e:?}"))?;
+        let args: &[&[u8]] = if cfg!(feature = "repl") {
+            &[b"init", b"repl"]
+        } else if crate::dtb::boot_arg_present("recovery") {
+            // the physical console asked for credential recovery at this boot (UV5a)
+            &[b"init", b"recovery"]
+        } else {
+            &[b"init"]
+        };
+        let msg = Startup::of(args, &roles)
+            .map_err(|e| format!("startup: {e:?}"))?
+            .encode_inline()
+            .map_err(|e| format!("startup: {e:?}"))?;
         let [job, resource, debug] = roots.handles();
         if let Err(e) = end.write_handles(&msg, &[image, user_sock, job, resource, debug]) {
             user::ktable_close(image);

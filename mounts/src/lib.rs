@@ -12,18 +12,14 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-extern crate alloc;
+use falloc::{FMap, FSet, FString, FVec, NoMemory};
 
-use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::string::String;
-use alloc::vec::Vec;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Entry {
     pub uuid: [u8; 16],
-    pub name: String,
+    pub name: FString,
     pub readonly: bool,
-    pub sub: Option<String>,
+    pub sub: Option<FString>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +36,8 @@ pub enum ErrorKind {
     Duplicate,
     /// The text is not UTF-8.
     NotText,
+    /// The heap could not hold the table (FA4).
+    NoMemory,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,14 +79,44 @@ pub fn parse_uuid(s: &str) -> Option<[u8; 16]> {
 }
 
 /// The uuid as 32 lower-case hex digits (the name under `/svc/vol/by-uuid/`).
-pub fn uuid_hex(u: &[u8; 16]) -> String {
-    let mut s = String::with_capacity(32);
-    for b in u {
-        for d in [b >> 4, b & 15] {
-            s.push(char::from_digit(u32::from(d), 16).unwrap_or('0'));
+pub fn uuid_hex(u: &[u8; 16]) -> UuidHex {
+    let mut s = [b'0'; 32];
+    for (pair, b) in s.chunks_mut(2).zip(u) {
+        for (c, d) in pair.iter_mut().zip([b >> 4, b & 15]) {
+            *c = char::from_digit(u32::from(d), 16).map_or(b'0', |c| c as u8);
         }
     }
-    s
+    UuidHex(s)
+}
+
+/// A uuid as 32 lower-case hex digits, held inline (no allocation).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct UuidHex([u8; 32]);
+
+impl core::ops::Deref for UuidHex {
+    type Target = str;
+    fn deref(&self) -> &str {
+        // (only ASCII hex digits are ever written)
+        core::str::from_utf8(&self.0).unwrap_or("")
+    }
+}
+
+impl core::fmt::Display for UuidHex {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self)
+    }
+}
+
+impl core::fmt::Debug for UuidHex {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(&**self, f)
+    }
+}
+
+impl PartialEq<&str> for UuidHex {
+    fn eq(&self, other: &&str) -> bool {
+        **self == **other
+    }
 }
 
 pub fn valid_name(n: &str) -> bool {
@@ -109,16 +137,17 @@ fn valid_sub(p: &str) -> bool {
 }
 
 /// Parse the table.
-pub fn parse(text: &[u8]) -> Result<Vec<Entry>, ParseError> {
+pub fn parse(text: &[u8]) -> Result<FVec<Entry>, ParseError> {
     let text = core::str::from_utf8(text).map_err(|_| ParseError {
         line: 0,
         kind: ErrorKind::NotText,
     })?;
-    let mut out: Vec<Entry> = Vec::new();
-    let mut uuids: BTreeSet<[u8; 16]> = BTreeSet::new();
-    let mut seen_names: BTreeSet<&str> = BTreeSet::new();
+    let mut out: FVec<Entry> = FVec::new();
+    let mut uuids: FSet<[u8; 16]> = FSet::new();
+    let mut seen_names: FSet<&str> = FSet::new();
     for (i, raw) in text.lines().enumerate() {
         let err = |kind| ParseError { line: i + 1, kind };
+        let nomem = |_: NoMemory| err(ErrorKind::NoMemory);
         let line = raw.split('#').next().unwrap_or("");
         let mut f = line.split([' ', '\t']).filter(|s| !s.is_empty());
         let Some(u) = f.next() else { continue };
@@ -135,26 +164,32 @@ pub fn parse(text: &[u8]) -> Result<Vec<Entry>, ParseError> {
                 if !valid_sub(p) || sub.is_some() {
                     return Err(err(ErrorKind::BadOption));
                 }
-                sub = Some(String::from(p));
+                sub = Some(FString::try_from_str(p).map_err(nomem)?);
             } else {
                 return Err(err(ErrorKind::BadOption));
             }
         }
-        if !uuids.insert(uuid) || !seen_names.insert(name) {
+        // (room for the entry first, in the table and in both sets: a refusal here leaves the sets as they were, and the whole parse is dropped)
+        out.try_reserve(1).map_err(nomem)?;
+        let (new_uuid, new_name) = (!uuids.contains(&uuid), !seen_names.contains(name));
+        if !new_uuid || !new_name {
             return Err(err(ErrorKind::Duplicate));
         }
-        out.push(Entry {
+        uuids.try_insert(uuid).map_err(nomem)?;
+        seen_names.try_insert(name).map_err(nomem)?;
+        out.try_push(Entry {
             uuid,
-            name: String::from(name),
+            name: FString::try_from_str(name).map_err(nomem)?,
             readonly,
             sub,
-        });
+        })
+        .map_err(nomem)?;
     }
     Ok(out)
 }
 
 /// What probing one device gave `volmgr` (see [`discover_all`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Probe {
     /// A volume was recognised on the device.
     Volume(Found),
@@ -169,12 +204,12 @@ pub enum Probe {
 /// The discovery loop of `volmgr` (IOL4): ask `probe(index)` for index 0, 1, 2, ... until it says [`Probe::End`] or [`Probe::Lost`], or
 /// the next index would not fit the wire's `u16` (bus 0 never gets there). There is no count of devices of our own. The volumes found are
 /// returned with their device numbers, in order.
-pub fn discover_all(mut probe: impl FnMut(u16) -> Probe) -> Vec<(u16, Found)> {
-    let mut out = Vec::new();
+pub fn discover_all(mut probe: impl FnMut(u16) -> Probe) -> Result<FVec<(u16, Found)>, NoMemory> {
+    let mut out = FVec::new();
     let mut index: u16 = 0;
     loop {
         match probe(index) {
-            Probe::Volume(f) => out.push((index, f)),
+            Probe::Volume(f) => out.try_push((index, f))?,
             Probe::Ignored => {}
             Probe::End | Probe::Lost => break,
         }
@@ -183,55 +218,61 @@ pub fn discover_all(mut probe: impl FnMut(u16) -> Probe) -> Vec<(u16, Found)> {
             None => break,
         };
     }
-    out
+    Ok(out)
 }
 
 /// A volume `volmgr` recognised on some device.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Found {
     /// The device number (in `devmgr`'s order).
     pub device: u16,
     pub uuid: [u8; 16],
     /// Display text from the superblock; never used for naming.
-    pub label: String,
+    pub label: FString,
 }
 
 /// What to do with one found volume.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Decision {
     /// Serve it: always under `by-uuid/<hex>`, and under `name` too if the table maps its uuid.
     Publish {
-        by_uuid: String,
-        name: Option<String>,
+        by_uuid: UuidHex,
+        name: Option<FString>,
         readonly: bool,
-        sub: Option<String>,
+        sub: Option<FString>,
     },
     /// A second device with the same uuid as an earlier one (a cloned disk): not served, the first keeps its names.
     RefuseDuplicate,
 }
 
-/// Decide for every found volume, in order. A uuid seen before is refused; names come only from the table.
-pub fn plan(table: &[Entry], found: &[Found]) -> Vec<(Found, Decision)> {
-    let mut seen: BTreeSet<[u8; 16]> = BTreeSet::new();
-    let by_uuid: BTreeMap<[u8; 16], &Entry> = table.iter().map(|e| (e.uuid, e)).collect();
-    let mut out = Vec::new();
+/// Decide for every found volume, in order: entry `i` of the answer is the decision for `found[i]`. A uuid seen before is refused; names come only from the
+/// table. `NoMemory` if the heap cannot hold the answer (nothing is kept).
+pub fn plan(table: &[Entry], found: &[Found]) -> Result<FVec<Decision>, NoMemory> {
+    let mut seen: FSet<[u8; 16]> = FSet::new();
+    seen.reserve(found.len())?;
+    let mut by_uuid: FMap<[u8; 16], &Entry> = FMap::new();
+    by_uuid.reserve(table.len())?;
+    for e in table {
+        by_uuid.try_insert(e.uuid, e)?;
+    }
+    let mut out = FVec::try_with_capacity(found.len())?;
     for f in found {
-        if !seen.insert(f.uuid) {
-            out.push((f.clone(), Decision::RefuseDuplicate));
+        if !seen.try_insert(f.uuid)? {
+            out.try_push(Decision::RefuseDuplicate)?;
             continue;
         }
         let e = by_uuid.get(&f.uuid).copied();
-        out.push((
-            f.clone(),
-            Decision::Publish {
-                by_uuid: uuid_hex(&f.uuid),
-                name: e.map(|e| e.name.clone()),
-                readonly: e.is_some_and(|e| e.readonly),
-                sub: e.and_then(|e| e.sub.clone()),
-            },
-        ));
+        out.try_push(Decision::Publish {
+            by_uuid: uuid_hex(&f.uuid),
+            name: e.map(|e| e.name.try_clone()).transpose()?,
+            readonly: e.is_some_and(|e| e.readonly),
+            sub: e
+                .and_then(|e| e.sub.as_ref())
+                .map(FString::try_clone)
+                .transpose()?,
+        })?;
     }
-    out
+    Ok(out)
 }
 
 /// How `volmgr` opens and probes one device (FS-SPEC section 6, step 5d; T286, T209): a pure state machine over the device

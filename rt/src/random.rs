@@ -67,6 +67,9 @@ impl Random {
             } else {
                 pr::encode_read_nowait(self.txid, chunk.len() as u16)
             };
+            let Ok(req) = req else {
+                return Err(RandomError::Sys(Status::NoMemory.code()));
+            };
             let w = sys::channel_write(self.ch, req.as_ptr(), req.len(), core::ptr::null(), 0);
             if w.status != 0 {
                 return Err(if w.status == Status::PeerClosed.code() {

@@ -625,7 +625,7 @@ pub fn app_main() -> i32 {
         .startup
         .args
         .get(1)
-        .and_then(|a| devmgr::decode_claim_arg(a))
+        .and_then(|a| devmgr::decode_claim_arg(a).ok())
     else {
         return 3;
     };

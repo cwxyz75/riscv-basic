@@ -32,6 +32,7 @@ extern crate alloc;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use falloc::OrAbort;
 use mounts::{discovery, Decision, Found};
 use proto::devmgr;
 use proto::startup::{Role, Startup};
@@ -45,17 +46,17 @@ const MAX_RESTARTS: u32 = 5;
 
 struct Volume {
     device: u16,
-    uuid_hex: String,
-    name: Option<String>,
+    uuid_hex: mounts::UuidHex,
+    name: Option<falloc::FString>,
     readonly: bool,
-    sub: Option<String>,
+    sub: Option<falloc::FString>,
     proc: Option<u64>,
     restarts: u32,
 }
 
 /// One OpenBlock exchange: the status and the block channel.
 fn open_block(dm: u64, txid: u32, index: u16) -> Option<(devmgr::Status, Option<u64>)> {
-    let req = devmgr::encode_open_block_at(txid, index);
+    let req = devmgr::encode_open_block_at(txid, index).ok()?;
     if sys::channel_write(dm, req.as_ptr(), req.len(), core::ptr::null(), 0).status != 0 {
         return None;
     }
@@ -266,18 +267,20 @@ fn start(
     let (ready_mine, ready_theirs) = (rc.a1 as u64, rc.a2 as u64);
     handles.push(ready_theirs);
     roles.push((Role::Ready, handles.len() as u32 - 1));
-    let mut args: Vec<Vec<u8>> = alloc::vec![b"fsd".to_vec()];
+    let mut startup = Startup::default();
+    let mut built = startup.push_arg(b"fsd").is_ok();
     if v.readonly {
-        args.push(b"ro".to_vec());
+        built = built && startup.push_arg(b"ro").is_ok();
     }
     if let Some(s) = &v.sub {
-        args.push(format!("sub={s}").into_bytes());
+        built = built && startup.push_arg(format!("sub={s}").as_bytes()).is_ok();
     }
-    let startup = Startup {
-        args,
-        roles,
-        ..Startup::default()
-    };
+    for r in roles {
+        built = built && startup.push_role(r.0, r.1).is_ok();
+    }
+    if !built {
+        return false;
+    }
     let Ok(bytes) = startup.encode_inline() else {
         return false;
     };
@@ -361,7 +364,7 @@ pub fn app_main() -> i32 {
         return 4;
     };
     let table = match rt::spawn::boot_entry(bi, b"etc/mounts").and_then(|r| r.bytes()) {
-        None => Vec::new(),
+        None => falloc::FVec::new(),
         Some(t) => match mounts::parse(&t) {
             Ok(t) => t,
             Err(e) => {
@@ -370,7 +373,7 @@ pub fn app_main() -> i32 {
                     e.kind,
                     e.line
                 );
-                Vec::new()
+                falloc::FVec::new()
             }
         },
     };
@@ -380,25 +383,32 @@ pub fn app_main() -> i32 {
     let mut txid = 0u32;
     let mut chans: Vec<u64> = Vec::new();
     // every device the device manager lists, until it says there are no more (no count of our own, IOL4)
-    let found: Vec<Found> = mounts::discover_all(|index| match discover(dm, &mut txid, index) {
+    let found_all = mounts::discover_all(|index| match discover(dm, &mut txid, index) {
         Discovered::Volume(sb, ch) => {
             chans.push(ch);
             mounts::Probe::Volume(Found {
                 device: index,
                 uuid: sb.uuid,
-                label: String::from(sb.label_str()),
+                label: falloc::FString::try_from_str(sb.label_str()).unwrap_or_default(),
             })
         }
         Discovered::Ignored => mounts::Probe::Ignored,
         Discovered::End => mounts::Probe::End,
         Discovered::Lost => mounts::Probe::Lost,
     })
-    .into_iter()
-    .map(|(_, f)| f)
-    .collect();
+    .or_abort("the volumes found");
+    let found: Vec<Found> = found_all
+        .iter()
+        .map(|(_, f)| Found {
+            device: f.device,
+            uuid: f.uuid,
+            label: f.label.try_clone().unwrap_or_default(),
+        })
+        .collect();
     // ---- naming and serving
     let mut volumes: Vec<Volume> = Vec::new();
-    for ((f, d), ch) in mounts::plan(&table, &found).into_iter().zip(chans) {
+    let plan = mounts::plan(&table, &found).or_abort("the volume plan");
+    for ((f, d), ch) in found.iter().zip(plan.iter()).zip(chans) {
         match d {
             Decision::RefuseDuplicate => {
                 say!(
@@ -416,10 +426,10 @@ pub fn app_main() -> i32 {
             } => {
                 let mut v = Volume {
                     device: f.device,
-                    uuid_hex: by_uuid,
-                    name,
-                    readonly,
-                    sub,
+                    uuid_hex: *by_uuid,
+                    name: name.as_ref().and_then(|n| n.try_clone().ok()),
+                    readonly: *readonly,
+                    sub: sub.as_ref().and_then(|n| n.try_clone().ok()),
                     proc: None,
                     restarts: 0,
                 };

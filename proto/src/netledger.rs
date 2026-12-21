@@ -3,6 +3,9 @@
 //! admitted, the connection was accepted by a stream, or it was released. Pure functions and a table over `svc::Accounts` and the pool's
 //! [`Pressure`], so that every charge and every refund is tested on the host; `netd` only supplies the heap's answer.
 
+// (`alloc` is named in this module only: FA10 and FA8 convert it, and the crate root no longer declares it)
+extern crate alloc;
+
 use crate::net::Pressure;
 use alloc::collections::BTreeMap;
 use svc::{AccountId, Accounts};

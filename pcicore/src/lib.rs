@@ -31,10 +31,8 @@
     )
 )]
 
-extern crate alloc;
-
-use alloc::vec::Vec;
 use core::fmt;
+use falloc::{FVec, NoMemory};
 
 /// The bytes of a function's configuration space this crate reads: the conventional space (the header and the capability list).
 pub const CFG_BYTES: usize = 256;
@@ -115,6 +113,14 @@ pub enum Error {
     VirtioLayout,
     /// An MSI-X entry index outside the table the capability describes, or named twice in one programming.
     MsixEntry(u16),
+    /// The heap could not hold a list the function describes (FA4).
+    NoMemory,
+}
+
+impl From<NoMemory> for Error {
+    fn from(_: NoMemory) -> Error {
+        Error::NoMemory
+    }
 }
 
 /// A function's address on its bus: bus, device, function.
@@ -229,11 +235,11 @@ pub struct Cap {
 
 /// The capability list, in list order. The walk is bounded: a pointer outside 0x40..=0xfc, a pointer seen before, or more than
 /// [`MAX_CAPS`] steps is an error. (The low two bits of each pointer are reserved and masked, as the specification says.)
-pub fn capabilities(cfg: &[u8]) -> Result<Vec<Cap>, Error> {
+pub fn capabilities(cfg: &[u8]) -> Result<FVec<Cap>, Error> {
     if cfg.len() < CFG_BYTES {
         return Err(Error::Short);
     }
-    let mut out = Vec::new();
+    let mut out = FVec::new();
     if rd16(cfg, reg::STATUS)? & STATUS_CAP_LIST == 0 {
         return Ok(out);
     }
@@ -250,10 +256,10 @@ pub fn capabilities(cfg: &[u8]) -> Result<Vec<Cap>, Error> {
             return Err(Error::CapLoop);
         }
         *slot = true;
-        out.push(Cap {
+        out.try_push(Cap {
             id: rd8(cfg, u16::from(p))?,
             offset: p,
-        });
+        })?;
         p = rd8(cfg, u16::from(p) + 1)? & !3;
     }
     Ok(out)
@@ -321,8 +327,8 @@ pub fn command_enabled(cmd: u16) -> u16 {
 
 /// The BARs `masks` (the six registers read back after [`SIZING_VALUE`] was written) describe. A register that reads back 0 is
 /// not implemented.
-pub fn decode_bars(masks: &[u32; 6]) -> Result<Vec<Bar>, Error> {
-    let mut out = Vec::new();
+pub fn decode_bars(masks: &[u32; 6]) -> Result<FVec<Bar>, Error> {
+    let mut out = FVec::new();
     let mut i: u8 = 0;
     while i < 6 {
         let m = masks.get(usize::from(i)).copied().unwrap_or(0);
@@ -336,11 +342,11 @@ pub fn decode_bars(masks: &[u32; 6]) -> Result<Vec<Bar>, Error> {
             if addr == 0 || !size.is_power_of_two() {
                 return Err(Error::BarSize(i));
             }
-            out.push(Bar {
+            out.try_push(Bar {
                 index: i,
                 kind: BarKind::Io,
                 size,
-            });
+            })?;
             i = i.saturating_add(1);
             continue;
         }
@@ -355,11 +361,11 @@ pub fn decode_bars(masks: &[u32; 6]) -> Result<Vec<Bar>, Error> {
                 if !size.is_power_of_two() || (addr | size.wrapping_sub(1)) != u32::MAX {
                     return Err(Error::BarSize(i));
                 }
-                out.push(Bar {
+                out.try_push(Bar {
                     index: i,
                     kind: BarKind::Mem32 { prefetchable },
                     size: u64::from(size),
-                });
+                })?;
                 i = i.saturating_add(1);
             }
             2 => {
@@ -376,11 +382,11 @@ pub fn decode_bars(masks: &[u32; 6]) -> Result<Vec<Bar>, Error> {
                 {
                     return Err(Error::BarSize(i));
                 }
-                out.push(Bar {
+                out.try_push(Bar {
                     index: i,
                     kind: BarKind::Mem64 { prefetchable },
                     size,
-                });
+                })?;
                 i = i.saturating_add(2);
             }
             t => return Err(Error::BarType(t as u8)),
@@ -411,23 +417,21 @@ pub const PAGE: u64 = 4096;
 /// overlapping, all inside the window; 32-bit BARs only below 4 GiB. Deterministic: the BARs are placed largest first, then in
 /// requester-id and register order, so the same set always gets the same addresses (`devmgr` and the suite agree without talking).
 /// I/O BARs are skipped. [`Error::NoSpace`] if they do not all fit.
-pub fn assign(window: (u64, u64), bars: &[(Bdf, Bar)]) -> Result<Vec<Assignment>, Error> {
+pub fn assign(window: (u64, u64), bars: &[(Bdf, Bar)]) -> Result<FVec<Assignment>, Error> {
     let (base, len) = window;
     let end = base.checked_add(len).ok_or(Error::NoSpace)?;
-    let mut todo: Vec<(Bdf, Bar)> = bars
-        .iter()
-        .copied()
-        .filter(|(_, b)| b.is_memory())
-        .collect();
-    todo.sort_by(|a, b| {
+    let mut todo: FVec<(Bdf, Bar)> =
+        FVec::try_collect(bars.iter().copied().filter(|(_, b)| b.is_memory()))?;
+    // (a total order: two equal entries are the same BAR, so an unstable sort places them alike)
+    todo.sort_unstable_by(|a, b| {
         b.1.size
             .cmp(&a.1.size)
             .then(a.0.cmp(&b.0))
             .then(a.1.index.cmp(&b.1.index))
     });
     let mut next = base;
-    let mut out = Vec::with_capacity(todo.len());
-    for (bdf, bar) in todo {
+    let mut out = FVec::try_with_capacity(todo.len())?;
+    for &(bdf, bar) in todo.iter() {
         let span = bar.size.max(PAGE);
         if !span.is_power_of_two() {
             return Err(Error::BarSize(bar.index));
@@ -440,27 +444,33 @@ pub fn assign(window: (u64, u64), bars: &[(Bdf, Bar)]) -> Result<Vec<Assignment>
         if stop > end || (matches!(bar.kind, BarKind::Mem32 { .. }) && stop > 1 << 32) {
             return Err(Error::NoSpace);
         }
-        out.push(Assignment {
+        out.try_push(Assignment {
             bdf,
             index: bar.index,
             kind: bar.kind,
             addr,
             size: bar.size,
             span,
-        });
+        })?;
         next = stop;
     }
     Ok(out)
 }
 
 /// The register writes that program `a`: (configuration-space offset, value), one for a 32-bit BAR and two for a 64-bit one.
-pub fn bar_writes(a: &Assignment) -> Vec<(u16, u32)> {
+pub fn bar_writes(a: &Assignment) -> impl Iterator<Item = (u16, u32)> {
     let off = reg::BAR0.wrapping_add(4u16.wrapping_mul(u16::from(a.index.min(5))));
-    let mut w = alloc::vec![(off, a.addr as u32)];
-    if let BarKind::Mem64 { .. } = a.kind {
-        w.push((off.wrapping_add(4), (a.addr >> 32) as u32));
-    }
-    w
+    let n = if matches!(a.kind, BarKind::Mem64 { .. }) {
+        2
+    } else {
+        1
+    };
+    [
+        (off, a.addr as u32),
+        (off.wrapping_add(4), (a.addr >> 32) as u32),
+    ]
+    .into_iter()
+    .take(n)
 }
 
 /// The MSI-X capability (PCI local bus specification 3.0, "MSI-X capability and table structure").
@@ -665,8 +675,8 @@ pub struct VirtioCap {
 /// Every vendor-specific capability of a virtio function, decoded as `struct virtio_pci_cap` (cap_vndr, cap_next, cap_len, cfg_type,
 /// bar, id, padding, offset, length; the notify structure adds a 32-bit multiplier). A capability shorter than its structure is an
 /// error.
-pub fn virtio_caps(cfg: &[u8], caps: &[Cap]) -> Result<Vec<VirtioCap>, Error> {
-    let mut out = Vec::new();
+pub fn virtio_caps(cfg: &[u8], caps: &[Cap]) -> Result<FVec<VirtioCap>, Error> {
+    let mut out = FVec::new();
     for &c in caps.iter().filter(|c| c.id == cap_id::VENDOR) {
         cap_fits(c, 16)?;
         let o = u16::from(c.offset);
@@ -681,7 +691,7 @@ pub fn virtio_caps(cfg: &[u8], caps: &[Cap]) -> Result<Vec<VirtioCap>, Error> {
             return Err(Error::VirtioCap(c.offset));
         }
         cap_fits(c, u16::from(need))?;
-        out.push(VirtioCap {
+        out.try_push(VirtioCap {
             cap: c.offset,
             cfg_type,
             bar: rd8(cfg, o + 4)?,
@@ -692,7 +702,7 @@ pub fn virtio_caps(cfg: &[u8], caps: &[Cap]) -> Result<Vec<VirtioCap>, Error> {
             } else {
                 0
             },
-        });
+        })?;
     }
     Ok(out)
 }
@@ -797,12 +807,12 @@ impl Flr {
 }
 
 /// One enumerated function, as `devmgr` keeps it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Function {
     pub bdf: Bdf,
     pub header: Header,
-    pub bars: Vec<Bar>,
-    pub caps: Vec<Cap>,
+    pub bars: FVec<Bar>,
+    pub caps: FVec<Cap>,
     pub msix: Option<Msix>,
     /// For a modern virtio function: its device id and where its structures are.
     pub virtio: Option<(u16, VirtioLayout)>,
@@ -827,12 +837,15 @@ pub fn describe(bdf: Bdf, cfg: &[u8], masks: &[u32; 6]) -> Result<Option<Functio
         None => None,
     };
     if let Some(m) = &msix {
-        let mut others = Vec::new();
-        if let Some((_, l)) = &virtio {
-            others.extend([l.common, l.notify, l.isr]);
-            others.extend(l.device);
+        // (at most four structures: the common, notify, ISR and device configuration)
+        match &virtio {
+            Some((_, l)) => {
+                let found = [l.common, l.notify, l.isr, l.device.unwrap_or(l.common)];
+                let n = if l.device.is_some() { 4 } else { 3 };
+                check_msix(m, &bars, found.get(..n).unwrap_or(&[]))?;
+            }
+            None => check_msix(m, &bars, &[])?,
         }
-        check_msix(m, &bars, &others)?;
     }
     let flr = flr(cfg, &caps)?;
     Ok(Some(Function {
@@ -989,9 +1002,9 @@ pub fn msix_disable(m: &Msix, bars: &[Bar], a: &mut dyn MsixAccess) -> Result<()
 
 /// The entries whose pending bit is set in the pending-bit array (a diagnostic: nothing depends on it). Bits past the table are not
 /// reported.
-pub fn msix_pending(m: &Msix, bars: &[Bar], a: &mut dyn MsixAccess) -> Result<Vec<u16>, Error> {
+pub fn msix_pending(m: &Msix, bars: &[Bar], a: &mut dyn MsixAccess) -> Result<FVec<u16>, Error> {
     check_msix(m, bars, &[])?;
-    let mut out = Vec::new();
+    let mut out = FVec::new();
     let words = m.pba_bytes() / 4;
     for w in 0..words {
         let off = w
@@ -1002,7 +1015,7 @@ pub fn msix_pending(m: &Msix, bars: &[Bar], a: &mut dyn MsixAccess) -> Result<Ve
         for b in 0..32u64 {
             let i = w.saturating_mul(32).saturating_add(b);
             if v & (1 << b) != 0 && i < u64::from(m.table_size) {
-                out.push(i as u16);
+                out.try_push(i as u16)?;
             }
         }
     }
@@ -1014,7 +1027,7 @@ pub fn msix_pending(m: &Msix, bars: &[Bar], a: &mut dyn MsixAccess) -> Result<Ve
 /// run it over a model of the kernel and of the device with every failure point.
 pub mod claim {
     use super::{msix_disable, msix_enable, Bar, Error as PciError, Msix, MsixAccess, MsixEntry};
-    use alloc::vec::Vec;
+    use falloc::{FVec, Reserved};
 
     /// What an interrupt of a driver means: the configuration-change event, or a queue's used buffers (VIRTIO 1.x, 4.1.5.1.2).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1118,8 +1131,8 @@ pub mod claim {
     #[derive(Debug, PartialEq, Eq)]
     pub struct Claim {
         pub domain: u64,
-        pub dma: Vec<u64>,
-        pub irqs: Vec<(Irq, u64)>,
+        pub dma: FVec<u64>,
+        pub irqs: FVec<(Irq, u64)>,
     }
 
     /// Where a claim failed.
@@ -1131,6 +1144,8 @@ pub mod claim {
             needs: u16,
         },
         Limits,
+        /// The heap could not hold the claim's lists (nothing was made).
+        NoMemory,
         Domain,
         Dma(usize),
         Grant(Irq),
@@ -1187,30 +1202,33 @@ pub mod claim {
         if !k.set_io_limits(plan.io_pages(), plan.vectors()) {
             return Err(Failed::Limits);
         }
+        // (the lists are made first: a handle the kernel gave must always have a place to be kept, and so to be closed)
+        let dma = FVec::try_with_capacity(if make_dma { plan.dma_pages.len() } else { 0 })
+            .map_err(|_| Failed::NoMemory)?;
+        let irqs = FVec::try_with_capacity(plan.irqs.len()).map_err(|_| Failed::NoMemory)?;
+        let mut entries = FVec::try_with_capacity(plan.irqs.len()).map_err(|_| Failed::NoMemory)?;
         let domain = k.domain_create().ok_or(Failed::Domain)?;
-        let mut c = Claim {
-            domain,
-            dma: Vec::new(),
-            irqs: Vec::new(),
-        };
+        let mut c = Claim { domain, dma, irqs };
         let r = (|| {
             if make_dma {
                 for (n, &pages) in plan.dma_pages.iter().enumerate() {
-                    c.dma.push(k.dma_create(pages).ok_or(Failed::Dma(n))?);
+                    let h = k.dma_create(pages).ok_or(Failed::Dma(n))?;
+                    c.dma.try_push(h).reserved();
                 }
             }
-            let mut entries = Vec::with_capacity(plan.irqs.len());
             for &irq in plan.irqs {
                 let (h, address) = k.grant(domain, irq.entry()).ok_or(Failed::Grant(irq))?;
-                c.irqs.push((irq, h));
-                entries.push((
-                    irq.entry(),
-                    MsixEntry {
-                        address,
-                        data: msi_data,
-                        masked: false,
-                    },
-                ));
+                c.irqs.try_push((irq, h)).reserved();
+                entries
+                    .try_push((
+                        irq.entry(),
+                        MsixEntry {
+                            address,
+                            data: msi_data,
+                            masked: false,
+                        },
+                    ))
+                    .reserved();
             }
             msix_enable(m, bars, &entries, a).map_err(Failed::Msix)
         })();
@@ -1233,10 +1251,10 @@ pub mod claim {
     /// last one destroys the domain: IOMMU-SPEC 10.3).
     pub fn release(c: Claim, k: &mut dyn Kernel) -> bool {
         let ok = k.domain_destroy(c.domain);
-        for (_, h) in c.irqs {
+        for &(_, h) in c.irqs.iter() {
             k.close(h);
         }
-        for h in c.dma {
+        for &h in c.dma.iter() {
             k.close(h);
         }
         k.close(c.domain);

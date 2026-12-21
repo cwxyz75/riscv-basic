@@ -51,12 +51,14 @@ extern crate alloc;
 
 pub mod chunkvec;
 pub mod fbox;
+pub mod fdeque;
 pub mod fmap;
 pub mod fstring;
 pub mod fvec;
 
 pub use chunkvec::ChunkVec;
 pub use fbox::FBox;
+pub use fdeque::FDeque;
 pub use fmap::{FMap, FSet};
 pub use fstring::FString;
 pub use fvec::FVec;

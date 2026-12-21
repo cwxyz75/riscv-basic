@@ -31,7 +31,7 @@ fn leak_c_string(s: &[u8]) -> *mut c_char {
     v.leak().as_mut_ptr() as *mut c_char
 }
 
-fn leak_array(items: &[Vec<u8>]) -> *mut *mut c_char {
+fn leak_array(items: &[falloc::FVec<u8>]) -> *mut *mut c_char {
     let mut v: Vec<*mut c_char> = items.iter().map(|s| leak_c_string(s)).collect();
     v.push(core::ptr::null_mut());
     v.leak().as_mut_ptr()
@@ -153,12 +153,12 @@ pub fn run_main() -> i32 {
     }
     // SAFETY: single-threaded start-up; the array is leaked and NULL-terminated.
     unsafe {
-        let shown: alloc::vec::Vec<_> = env
+        let shown: alloc::vec::Vec<&[u8]> = env
             .startup
             .env
             .iter()
+            .map(|v| &v[..])
             .filter(|v| !crate::spawn::is_limits(v))
-            .cloned()
             .collect();
         crate::compat::env_init(shown.iter().map(|s| leak_c_string(s)).collect())
     };

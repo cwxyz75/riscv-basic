@@ -499,15 +499,17 @@ impl Server {
                 match self.fs.read_dir(node, cookie, 128) {
                     Ok(list) => {
                         let entries: Vec<file::DirEntry> = list
-                            .into_iter()
+                            .iter()
                             .map(|(name, k)| file::DirEntry {
-                                is_dir: k == Kind::Dir,
-                                is_link: k == Kind::Symlink,
+                                is_dir: *k == Kind::Dir,
+                                is_link: *k == Kind::Symlink,
                                 name,
                             })
                             .collect();
-                        let (bytes, n) = file::encode_entries(&entries, file::dir_page(req.b));
-                        self.send(rq, txid, 0, n as u64, &bytes, None);
+                        match file::encode_entries(&entries, file::dir_page(req.b)) {
+                            Ok((bytes, n)) => self.send(rq, txid, 0, n as u64, &bytes, None),
+                            Err(_) => self.send(rq, txid, Status::NoMemory.code(), 0, &[], None),
+                        }
                     }
                     Err(e) => self.send(rq, txid, err_status(e, 0), 0, &[], None),
                 }
@@ -536,11 +538,9 @@ impl Server {
                     return self.send(rq, txid, status::BAD_REQUEST, 0, &[], None);
                 };
                 let (old, new) = req.payload.split_at(n);
-                let (old, new) = match (file::split_path(old), file::split_path(new)) {
+                let (old, new) = match (rt::paths::components(old), rt::paths::components(new)) {
                     (Ok(o), Ok(n)) => (o, n),
-                    (Err(e), _) | (_, Err(e)) => {
-                        return self.send(rq, txid, file::path_status(e), 0, &[], None)
-                    }
+                    (Err(e), _) | (_, Err(e)) => return self.send(rq, txid, e, 0, &[], None),
                 };
                 let (old_last, old_parents) =
                     old.split_last().expect("a split path is never empty");
@@ -571,14 +571,14 @@ impl Server {
                 let target = if req.payload.is_empty() {
                     Ok(node)
                 } else {
-                    match file::split_path(req.payload) {
+                    match rt::paths::components(req.payload) {
                         Ok(comps) => {
                             if self.link_on_path(node, &comps, req.flags & flags::NOFOLLOW == 0) {
                                 return self.send_status(rq, txid, status::SYMLINK);
                             }
                             self.fs.walk(node, &comps)
                         }
-                        Err(e) => return self.send(rq, txid, file::path_status(e), 0, &[], None),
+                        Err(e) => return self.send(rq, txid, e, 0, &[], None),
                     }
                 };
                 self.stat_reply(rq, txid, target);
@@ -679,9 +679,9 @@ impl Server {
                     return self.send(rq, txid, status::BAD_REQUEST, 0, &[], None);
                 };
                 let (path, target) = req.payload.split_at(n);
-                let comps = match file::split_path(path) {
+                let comps = match rt::paths::components(path) {
                     Ok(c) => c,
-                    Err(e) => return self.send(rq, txid, file::path_status(e), 0, &[], None),
+                    Err(e) => return self.send(rq, txid, e, 0, &[], None),
                 };
                 let (last, parents) = comps.split_last().expect("a split path is never empty");
                 if self.link_on_path(node, parents, true) {
@@ -698,9 +698,9 @@ impl Server {
                 if !need(pr::READ) {
                     return self.send(rq, txid, denied, 0, &[], None);
                 }
-                let comps = match file::split_path(req.payload) {
+                let comps = match rt::paths::components(req.payload) {
                     Ok(c) => c,
-                    Err(e) => return self.send(rq, txid, file::path_status(e), 0, &[], None),
+                    Err(e) => return self.send(rq, txid, e, 0, &[], None),
                 };
                 // (the link is the last component: only links in the middle stop the walk)
                 if self.link_on_path(node, &comps, false) {
@@ -862,7 +862,7 @@ impl Server {
 
     fn stat_reply(&mut self, rq: Req, txid: u32, target: Result<NodeId, Error>) {
         match target.and_then(|id| self.stat_info(id)) {
-            Ok(s) => self.send(rq, txid, 0, s.size, &s.encode_payload(), None),
+            Ok(s) => self.send(rq, txid, 0, s.size, &s.to_bytes(), None),
             Err(e) => self.send(rq, txid, err_status(e, 0), 0, &[], None),
         }
     }
@@ -895,7 +895,7 @@ impl Server {
         let (target, created_new) = if path.is_empty() {
             (dir, false)
         } else {
-            let comps = file::split_path(path).map_err(file::path_status)?;
+            let comps = rt::paths::components(path)?;
             let (last, parents) = comps.split_last().expect("a split path is never empty");
             let follow = fl & flags::NOFOLLOW == 0 && fl & flags::EXCLUSIVE == 0;
             if self.link_on_path(dir, &comps, follow) {
@@ -927,7 +927,7 @@ impl Server {
         let undo = |s: &mut Server, st: i32| {
             if created_new {
                 // a node we just made for a refused open must not linger
-                if let Ok(comps) = file::split_path(path) {
+                if let Ok(comps) = rt::paths::components(path) {
                     if let Some((last, parents)) = comps.split_last() {
                         if let Ok(p) = s.fs.walk(dir, parents) {
                             let _ = s.fs.unlink(p, last);
@@ -1002,10 +1002,10 @@ fn build_tree(fs: &mut Fs, entries: &[proto::bootimg::Entry], home_src: &[u8]) -
         Err(_) => return None,
     }
     for e in entries {
-        let Some(name) = session_name(&e.name, home_src) else {
+        let Some(name) = session_name(e.name, home_src) else {
             continue;
         };
-        let comps = file::split_path(&name).ok()?;
+        let comps = rt::paths::components(&name).ok()?;
         // `tmp` is the one writable directory and is made above: an image name may not use it
         if comps[0] == b"tmp" {
             return None;
@@ -1074,7 +1074,10 @@ pub fn app_main() -> i32 {
         return 3;
     };
     // Only the table is needed to build the tree.
-    let Some(entries) = rt::spawn::boot_entries(image_vmo) else {
+    let Some(table) = rt::spawn::boot_entries(image_vmo) else {
+        return 5;
+    };
+    let Some(entries) = table.entries() else {
         return 5;
     };
     // tmpfs's ceilings (OD410): half of the machine's RAM for data, and half of its pages for nodes (the heap and the server's job refuse

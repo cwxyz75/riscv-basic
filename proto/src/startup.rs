@@ -7,8 +7,8 @@
 //! **strings** (the arguments, then the environment, each a `u32` length and its bytes), which follow the head inline while they are
 //! at most [`INLINE_STRINGS`] bytes and otherwise travel in a VMO named by `strings_handle` (a handle of the message, counted as named).
 
-use crate::rd_u32;
-use alloc::vec::Vec;
+use crate::{rd_u32, Enc};
+use falloc::{FVec, NoMemory};
 
 pub const MAGIC: u32 = 0x5354_4152;
 pub const VERSION: u32 = 2;
@@ -336,14 +336,102 @@ pub fn valid_prefix(prefix: &[u8]) -> bool {
     })
 }
 
-/// A decoded startup message. Handle indices index the message's handle array.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// A decoded startup message. Handle indices index the message's handle array. Every part is a fallible vector: a message is built with
+/// the `push_*` methods (each reserves, and answers `NoMemory`), or in one go with [`Startup::of`].
+#[derive(Debug, PartialEq, Eq, Default)]
 pub struct Startup {
-    pub args: Vec<Vec<u8>>,
-    pub env: Vec<Vec<u8>>,
+    pub args: FVec<FVec<u8>>,
+    pub env: FVec<FVec<u8>>,
     /// (prefix, handle index): `"."` the working directory, `"/"` the root.
-    pub namespace: Vec<(Vec<u8>, u32)>,
-    pub roles: Vec<(Role, u32)>,
+    pub namespace: FVec<(FVec<u8>, u32)>,
+    pub roles: FVec<(Role, u32)>,
+}
+
+impl Startup {
+    /// A message with these arguments and roles (no environment, no namespace), or `NoMemory`.
+    pub fn of(args: &[&[u8]], roles: &[(Role, u32)]) -> Result<Startup, NoMemory> {
+        let mut s = Startup::default();
+        for a in args {
+            s.push_arg(a)?;
+        }
+        s.roles.try_extend_from_slice(roles)?;
+        Ok(s)
+    }
+
+    /// A message with these arguments, environment strings, namespace entries and roles, or `NoMemory`.
+    pub fn with(
+        args: &[&[u8]],
+        env: &[&[u8]],
+        namespace: &[(&[u8], u32)],
+        roles: &[(Role, u32)],
+    ) -> Result<Startup, NoMemory> {
+        let mut s = Startup::of(args, roles)?;
+        for e in env {
+            s.push_env(e)?;
+        }
+        for (p, i) in namespace {
+            s.push_namespace(p, *i)?;
+        }
+        Ok(s)
+    }
+
+    /// Add an argument (a copy of `a`).
+    pub fn push_arg(&mut self, a: &[u8]) -> Result<(), NoMemory> {
+        let v = FVec::try_from_slice(a)?;
+        self.args.try_push(v)
+    }
+
+    /// Add an environment string (a copy of `e`).
+    pub fn push_env(&mut self, e: &[u8]) -> Result<(), NoMemory> {
+        let v = FVec::try_from_slice(e)?;
+        self.env.try_push(v)
+    }
+
+    /// Add an environment string `name=value`.
+    pub fn push_var(&mut self, name: &[u8], value: &[u8]) -> Result<(), NoMemory> {
+        let mut v = FVec::try_with_capacity(name.len() + 1 + value.len())?;
+        v.try_extend_from_slice(name)?;
+        v.try_push(b'=')?;
+        v.try_extend_from_slice(value)?;
+        self.env.try_push(v)
+    }
+
+    /// Add a namespace entry: `prefix` names the handle at `index`.
+    pub fn push_namespace(&mut self, prefix: &[u8], index: u32) -> Result<(), NoMemory> {
+        let v = FVec::try_from_slice(prefix)?;
+        self.namespace.try_push((v, index))
+    }
+
+    /// Add a role.
+    pub fn push_role(&mut self, role: Role, index: u32) -> Result<(), NoMemory> {
+        self.roles.try_push((role, index))
+    }
+
+    /// A copy, or `NoMemory`.
+    pub fn try_clone(&self) -> Result<Startup, NoMemory> {
+        Ok(Startup {
+            args: try_clone_strings(&self.args)?,
+            env: try_clone_strings(&self.env)?,
+            namespace: try_clone_prefixes(&self.namespace)?,
+            roles: self.roles.try_clone()?,
+        })
+    }
+}
+
+fn try_clone_strings(v: &FVec<FVec<u8>>) -> Result<FVec<FVec<u8>>, NoMemory> {
+    let mut out = FVec::try_with_capacity(v.len())?;
+    for s in v {
+        out.try_push(s.try_clone()?)?;
+    }
+    Ok(out)
+}
+
+fn try_clone_prefixes(v: &FVec<(FVec<u8>, u32)>) -> Result<FVec<(FVec<u8>, u32)>, NoMemory> {
+    let mut out = FVec::try_with_capacity(v.len())?;
+    for (p, i) in v {
+        out.try_push((p.try_clone()?, *i))?;
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -372,15 +460,23 @@ pub enum StartupError {
     BadNamespace,
     /// A NUL byte in an argument, environment string or prefix.
     NulInString,
+    /// The heap refused the room the message needs (nothing was built).
+    NoMemory,
     /// [`Startup::decode`] of a message whose strings are in a VMO: use [`Startup::decode_head`] and [`Head::with_strings`].
     BlockMissing,
 }
 
+impl From<NoMemory> for StartupError {
+    fn from(_: NoMemory) -> StartupError {
+        StartupError::NoMemory
+    }
+}
+
 /// An encoded startup message: inline, or a head and the strings that go in a VMO (`handle index` in the head: [`Startup::encode_with_handles`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Encoded {
-    Inline(Vec<u8>),
-    Split { head: Vec<u8>, strings: Vec<u8> },
+    Inline(FVec<u8>),
+    Split { head: FVec<u8>, strings: FVec<u8> },
 }
 
 impl Encoded {
@@ -393,7 +489,7 @@ impl Encoded {
     }
 
     /// The inline message; callers that build small fixed messages (the kernel, `init`, the supervisors) use this.
-    pub fn inline(self) -> Option<Vec<u8>> {
+    pub fn inline(self) -> Option<FVec<u8>> {
         match self {
             Encoded::Inline(b) => Some(b),
             Encoded::Split { .. } => None,
@@ -402,13 +498,13 @@ impl Encoded {
 }
 
 /// The checked head of a startup message: everything but the strings.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Head {
     pub argc: usize,
     pub envc: usize,
     /// (prefix, handle index).
-    pub namespace: Vec<(Vec<u8>, u32)>,
-    pub roles: Vec<(Role, u32)>,
+    pub namespace: FVec<(FVec<u8>, u32)>,
+    pub roles: FVec<(Role, u32)>,
     /// Bytes of strings, inline or in the VMO.
     pub strings_len: usize,
     /// The index of the VMO handle that holds the strings, or `None` when they follow the head inline.
@@ -418,6 +514,19 @@ pub struct Head {
 }
 
 impl Head {
+    /// A copy, or `NoMemory`.
+    pub fn try_clone(&self) -> Result<Head, NoMemory> {
+        Ok(Head {
+            argc: self.argc,
+            envc: self.envc,
+            namespace: try_clone_prefixes(&self.namespace)?,
+            roles: self.roles.try_clone()?,
+            strings_len: self.strings_len,
+            strings_handle: self.strings_handle,
+            head_len: self.head_len,
+        })
+    }
+
     /// The handle index of a role, if present.
     pub fn handle_of(&self, role: Role) -> Option<u32> {
         self.roles.iter().find(|(r, _)| *r == role).map(|(_, i)| *i)
@@ -425,8 +534,16 @@ impl Head {
 
     /// The head as a message of a split startup (its strings in the VMO at `strings_handle`): what `rt::spawn` re-encodes to add a role (HD4).
     /// `None` for a head whose strings are inline (re-encode those with [`Startup::encode`]), or one that no longer fits a message.
-    pub fn encode_split(&self) -> Option<Vec<u8>> {
-        let h = self.strings_handle?;
+    /// `Err(NoMemory)` if the message could not be built.
+    pub fn encode_split(&self) -> Result<Option<FVec<u8>>, NoMemory> {
+        let Some(h) = self.strings_handle else {
+            return Ok(None);
+        };
+        let fits = head_size(&self.namespace, &self.roles) <= MAX_BYTES
+            && self.namespace.len() + self.roles.len() < MAX_HANDLES;
+        if !fits {
+            return Ok(None);
+        }
         let out = write_head(
             self.argc,
             self.envc,
@@ -434,28 +551,34 @@ impl Head {
             &self.roles,
             self.strings_len,
             h,
-        );
-        (out.len() <= MAX_BYTES && self.namespace.len() + self.roles.len() < MAX_HANDLES)
-            .then_some(out)
+            &[],
+        )?;
+        Ok(Some(out))
     }
 
     /// The head and `strings` (what follows the head of an inline message) as one inline message again, for a head that changed (a role added); `None`
     /// when the result would not fit a message or `strings` is not this head's.
-    pub fn encode_inline(&self, strings: &[u8]) -> Option<Vec<u8>> {
+    /// `Err(NoMemory)` if the message could not be built.
+    pub fn encode_inline(&self, strings: &[u8]) -> Result<Option<FVec<u8>>, NoMemory> {
         if self.strings_handle.is_some() || strings.len() != self.strings_len {
-            return None;
+            return Ok(None);
         }
-        let mut out = write_head(
+        let fits = head_size(&self.namespace, &self.roles).saturating_add(strings.len())
+            <= MAX_BYTES
+            && self.namespace.len() + self.roles.len() <= MAX_HANDLES;
+        if !fits {
+            return Ok(None);
+        }
+        let out = write_head(
             self.argc,
             self.envc,
             &self.namespace,
             &self.roles,
             self.strings_len,
             NO_BLOCK,
-        );
-        out.extend_from_slice(strings);
-        (out.len() <= MAX_BYTES && self.namespace.len() + self.roles.len() <= MAX_HANDLES)
-            .then_some(out)
+            strings,
+        )?;
+        Ok(Some(out))
     }
 
     /// The whole startup, given the strings (`block` is exactly `strings_len` bytes: the inline tail or what was read from the VMO).
@@ -476,20 +599,21 @@ impl Head {
         }
         let mut at = 0;
         let mut s = Startup {
-            args: Vec::with_capacity(self.argc),
-            env: Vec::with_capacity(self.envc),
-            namespace: self.namespace.clone(),
-            roles: self.roles.clone(),
+            args: FVec::try_with_capacity(self.argc)?,
+            env: FVec::try_with_capacity(self.envc)?,
+            namespace: try_clone_prefixes(&self.namespace)?,
+            roles: self.roles.try_clone()?,
         };
         for i in 0..total {
             let v = get_str(block, &mut at)?;
             if v.contains(&0) {
                 return Err(StartupError::NulInString);
             }
+            let v = FVec::try_from_slice(v)?;
             if i < self.argc {
-                s.args.push(v);
+                s.args.try_push(v)?;
             } else {
-                s.env.push(v);
+                s.env.try_push(v)?;
             }
         }
         if at != block.len() {
@@ -511,28 +635,28 @@ impl Startup {
                 return Err(StartupError::StringTooLong);
             }
         }
-        let mut prefixes: Vec<&[u8]> = Vec::with_capacity(self.namespace.len());
+        let mut prefixes: FVec<&[u8]> = FVec::try_with_capacity(self.namespace.len())?;
         for (prefix, _) in &self.namespace {
             if !valid_prefix(prefix) {
                 return Err(StartupError::BadNamespace);
             }
-            prefixes.push(prefix);
+            prefixes.try_push(prefix)?;
         }
         prefixes.sort_unstable();
         if prefixes.windows(2).any(|w| w[0] == w[1]) {
             return Err(StartupError::BadNamespace);
         }
-        let mut roles: Vec<u32> = self.roles.iter().map(|(r, _)| r.to_u32()).collect();
+        let mut roles: FVec<u32> = FVec::try_collect(self.roles.iter().map(|(r, _)| r.to_u32()))?;
         roles.sort_unstable();
         if roles.windows(2).any(|w| w[0] == w[1]) {
             return Err(StartupError::DuplicateRole);
         }
-        let mut idxs: Vec<u32> = self
-            .namespace
-            .iter()
-            .map(|(_, i)| *i)
-            .chain(self.roles.iter().map(|(_, i)| *i))
-            .collect();
+        let mut idxs: FVec<u32> = FVec::try_collect(
+            self.namespace
+                .iter()
+                .map(|(_, i)| *i)
+                .chain(self.roles.iter().map(|(_, i)| *i)),
+        )?;
         idxs.sort_unstable();
         if idxs.windows(2).any(|w| w[0] == w[1]) {
             return Err(StartupError::DuplicateHandle);
@@ -540,31 +664,20 @@ impl Startup {
         Ok(())
     }
 
-    /// The strings block: the arguments, then the environment, each a `u32` length and its bytes.
-    fn strings_block(&self) -> Vec<u8> {
-        let n: usize = self
-            .args
+    /// The bytes of the strings block: the arguments, then the environment, each a `u32` length and its bytes.
+    fn strings_len(&self) -> usize {
+        self.args
             .iter()
             .chain(self.env.iter())
             .map(|s| 4 + s.len())
-            .sum();
-        let mut out = Vec::with_capacity(n);
-        for s in self.args.iter().chain(self.env.iter()) {
-            out.extend_from_slice(&(s.len() as u32).to_le_bytes());
-            out.extend_from_slice(s);
-        }
-        out
+            .sum()
     }
 
-    fn head_bytes(&self, strings_len: usize, strings_handle: u32) -> Result<Vec<u8>, StartupError> {
-        Ok(write_head(
-            self.args.len(),
-            self.env.len(),
-            &self.namespace,
-            &self.roles,
-            strings_len,
-            strings_handle,
-        ))
+    /// The strings block, appended to `out` (the room is the caller's).
+    fn put_strings(&self, out: &mut Enc<'_>) {
+        for s in self.args.iter().chain(self.env.iter()) {
+            out.u32(s.len() as u32).bytes(s);
+        }
     }
 
     /// Encode; fails if any limit is exceeded (so an encoder cannot produce what the decoder would refuse). Strings of at most
@@ -576,7 +689,7 @@ impl Startup {
 
     /// Encode a message that must be inline: the small fixed messages the kernel, `init` and the supervisors build (no program's arguments), which never
     /// need a VMO. `TooBig` if the strings would not follow the head inline.
-    pub fn encode_inline(&self) -> Result<Vec<u8>, StartupError> {
+    pub fn encode_inline(&self) -> Result<FVec<u8>, StartupError> {
         self.encode()?.inline().ok_or(StartupError::TooBig)
     }
 
@@ -586,14 +699,27 @@ impl Startup {
         if self.namespace.len() + self.roles.len() > MAX_HANDLES {
             return Err(StartupError::TooBig);
         }
-        let strings = self.strings_block();
-        if strings.len() > BLOCK_MAX {
+        let strings_len = self.strings_len();
+        if strings_len > BLOCK_MAX {
             return Err(StartupError::TooBig);
         }
-        if strings.len() <= INLINE_STRINGS {
-            let mut out = self.head_bytes(strings.len(), NO_BLOCK)?;
-            if out.len() + strings.len() <= MAX_BYTES {
-                out.extend_from_slice(&strings);
+        if strings_len <= INLINE_STRINGS {
+            let head_len = head_size(&self.namespace, &self.roles);
+            if head_len + strings_len <= MAX_BYTES {
+                // (one reservation for the head and the strings after it)
+                let mut out = FVec::try_with_capacity(head_len + strings_len)?;
+                let mut w = Enc::new(&mut out, 0)?;
+                put_head(
+                    &mut w,
+                    self.args.len(),
+                    self.env.len(),
+                    &self.namespace,
+                    &self.roles,
+                    strings_len,
+                    NO_BLOCK,
+                );
+                self.put_strings(&mut w);
+                w.done()?;
                 return Ok(Encoded::Inline(out));
             }
         }
@@ -605,10 +731,22 @@ impl Startup {
         {
             return Err(StartupError::DuplicateHandle);
         }
-        let head = self.head_bytes(strings.len(), n as u32)?;
-        if head.len() > MAX_BYTES {
+        if head_size(&self.namespace, &self.roles) > MAX_BYTES {
             return Err(StartupError::TooBig);
         }
+        let head = write_head(
+            self.args.len(),
+            self.env.len(),
+            &self.namespace,
+            &self.roles,
+            strings_len,
+            n as u32,
+            &[],
+        )?;
+        let mut strings = FVec::try_with_capacity(strings_len)?;
+        let mut w = Enc::new(&mut strings, 0)?;
+        self.put_strings(&mut w);
+        w.done()?;
         Ok(Encoded::Split { head, strings })
     }
 
@@ -633,7 +771,8 @@ impl Startup {
         if strings_len > BLOCK_MAX {
             return Err(StartupError::TooBig);
         }
-        let mut used = alloc::vec![false; nhandles];
+        let mut used: FVec<bool> = FVec::try_with_capacity(nhandles)?;
+        used.try_resize(nhandles, false)?;
         let mut claim = |idx: u32| -> Result<u32, StartupError> {
             let i = idx as usize;
             if i >= nhandles {
@@ -649,7 +788,7 @@ impl Startup {
             .then(|| claim(strings_handle))
             .transpose()?;
         let mut at = HEAD_FIXED;
-        let mut namespace: Vec<(Vec<u8>, u32)> = Vec::new();
+        let mut namespace: FVec<(FVec<u8>, u32)> = FVec::new();
         for _ in 0..nsc {
             let n = rd_u32(b, at).ok_or(StartupError::Truncated)? as usize;
             if n > MAX_PREFIX {
@@ -657,15 +796,16 @@ impl Startup {
             }
             let start = at + 4;
             let end = start.checked_add(n).ok_or(StartupError::Truncated)?;
-            let prefix = b.get(start..end).ok_or(StartupError::Truncated)?.to_vec();
+            let prefix = b.get(start..end).ok_or(StartupError::Truncated)?;
             let idx = rd_u32(b, end).ok_or(StartupError::Truncated)?;
             at = end + 4;
-            if !valid_prefix(&prefix) || namespace.iter().any(|(p, _)| *p == prefix) {
+            if !valid_prefix(prefix) || namespace.iter().any(|(p, _)| **p == *prefix) {
                 return Err(StartupError::BadNamespace);
             }
-            namespace.push((prefix, claim(idx)?));
+            let idx = claim(idx)?;
+            namespace.try_push((FVec::try_from_slice(prefix)?, idx))?;
         }
-        let mut roles: Vec<(Role, u32)> = Vec::new();
+        let mut roles: FVec<(Role, u32)> = FVec::new();
         for _ in 0..nroles {
             let role = rd_u32(b, at).ok_or(StartupError::Truncated)?;
             let idx = rd_u32(b, at + 4).ok_or(StartupError::Truncated)?;
@@ -674,7 +814,7 @@ impl Startup {
             if roles.iter().any(|(r, _)| *r == role) {
                 return Err(StartupError::DuplicateRole);
             }
-            roles.push((role, claim(idx)?));
+            roles.try_push((role, claim(idx)?))?;
         }
         match block {
             // inline: exactly `strings_len` bytes follow, nothing after
@@ -724,15 +864,21 @@ impl Startup {
     }
 }
 
-fn write_head(
+/// The bytes of a head: the fixed part, each namespace entry (`prefix_len:u32, prefix, index:u32`) and each role (`role:u32, index:u32`).
+fn head_size(namespace: &[(FVec<u8>, u32)], roles: &[(Role, u32)]) -> usize {
+    let ns: usize = namespace.iter().map(|(p, _)| 8 + p.len()).sum();
+    HEAD_FIXED + ns + 8 * roles.len()
+}
+
+fn put_head(
+    out: &mut Enc<'_>,
     argc: usize,
     envc: usize,
-    namespace: &[(Vec<u8>, u32)],
+    namespace: &[(FVec<u8>, u32)],
     roles: &[(Role, u32)],
     strings_len: usize,
     strings_handle: u32,
-) -> Vec<u8> {
-    let mut out = Vec::new();
+) {
     for v in [
         MAGIC,
         VERSION,
@@ -743,21 +889,43 @@ fn write_head(
         strings_len as u32,
         strings_handle,
     ] {
-        out.extend_from_slice(&v.to_le_bytes());
+        out.u32(v);
     }
     for (prefix, idx) in namespace {
-        out.extend_from_slice(&(prefix.len() as u32).to_le_bytes());
-        out.extend_from_slice(prefix);
-        out.extend_from_slice(&idx.to_le_bytes());
+        out.u32(prefix.len() as u32).bytes(prefix).u32(*idx);
     }
     for (role, idx) in roles {
-        out.extend_from_slice(&role.to_u32().to_le_bytes());
-        out.extend_from_slice(&idx.to_le_bytes());
+        out.u32(role.to_u32()).u32(*idx);
     }
-    out
 }
 
-fn get_str(b: &[u8], at: &mut usize) -> Result<Vec<u8>, StartupError> {
+/// A head, then `after` (the inline strings, or nothing), in one reservation.
+fn write_head(
+    argc: usize,
+    envc: usize,
+    namespace: &[(FVec<u8>, u32)],
+    roles: &[(Role, u32)],
+    strings_len: usize,
+    strings_handle: u32,
+    after: &[u8],
+) -> Result<FVec<u8>, NoMemory> {
+    let mut out = FVec::new();
+    let mut w = Enc::new(&mut out, head_size(namespace, roles) + after.len())?;
+    put_head(
+        &mut w,
+        argc,
+        envc,
+        namespace,
+        roles,
+        strings_len,
+        strings_handle,
+    );
+    w.bytes(after);
+    w.done()?;
+    Ok(out)
+}
+
+fn get_str<'a>(b: &'a [u8], at: &mut usize) -> Result<&'a [u8], StartupError> {
     let len = rd_u32(b, *at).ok_or(StartupError::Truncated)? as usize;
     if len >= ARG_STRLEN_MAX {
         return Err(StartupError::StringTooLong);
@@ -766,5 +934,5 @@ fn get_str(b: &[u8], at: &mut usize) -> Result<Vec<u8>, StartupError> {
     let end = start.checked_add(len).ok_or(StartupError::Truncated)?;
     let bytes = b.get(start..end).ok_or(StartupError::Truncated)?;
     *at = end;
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }

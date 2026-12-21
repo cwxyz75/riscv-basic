@@ -5,6 +5,9 @@
 //! messages with transaction ids; an **endpoint channel** carries the datagram messages. Authority is which name a program's
 //! view contains, not an identity: the class of a connection decides which operations and flags it may use.
 
+// (`alloc` is named in this module only: FA10 and FA8 convert it, and the crate root no longer declares it)
+extern crate alloc;
+
 use crate::{rd_u16, rd_u32};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;

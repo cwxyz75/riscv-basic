@@ -6,6 +6,7 @@ extern crate alloc;
 use crate::rpc;
 use crate::sys;
 use abi::rights::Rights;
+use abi::status::Status;
 use alloc::vec::Vec;
 use proto::launch;
 use proto::startup::Startup;
@@ -47,9 +48,13 @@ pub fn spawn_via(
         startup: &startup_bytes,
     }
     .encode()
-    .map_err(|_| {
+    .map_err(|e| {
         close_extra(forward, &fwd);
-        -4
+        if e == launch::LaunchError::NoMemory {
+            Status::NoMemory.code()
+        } else {
+            -4
+        }
     })?;
     // The launcher needs its own handle to the image (ours stays ours).
     let d = sys::handle_duplicate(image_vmo, Rights::SAME.0);

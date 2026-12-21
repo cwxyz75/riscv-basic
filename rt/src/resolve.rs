@@ -110,6 +110,7 @@ pub fn resolve(
 
 /// Can the heap take one more entry in a cache of `len` names: a row in each of its two trees, the name twice and the addresses? (A refusal
 /// to cache is not an error: the lookup itself succeeded.)
+#[allow(deprecated)] // (FA5 moves `resolve` out of rt, and its cache onto `falloc`)
 fn cache_has_room(len: usize, name: usize, addrs: usize) -> bool {
     use core::mem::size_of;
     use svc::Room;

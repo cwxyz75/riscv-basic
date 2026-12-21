@@ -4,7 +4,12 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use falloc::{FVec, NoMemory};
 use svc::pipeline::{Event, Link, Pipeline, Recv, Refused, SendError};
+
+fn fv<T: Clone>(xs: &[T]) -> FVec<T> {
+    FVec::try_from_slice(xs).unwrap()
+}
 
 type Msg = (Vec<u8>, Vec<u64>);
 
@@ -67,7 +72,7 @@ impl Link for Chan {
     fn recv(&mut self) -> Recv {
         let mut w = self.0.borrow_mut();
         match w.replies.pop_front() {
-            Some((b, h)) => Recv::Msg(b, h),
+            Some((b, h)) => Recv::Msg(fv(&b), fv(&h)),
             None if w.dead => Recv::Closed,
             None => Recv::Empty,
         }
@@ -79,8 +84,8 @@ impl Link for Chan {
 }
 
 /// A request whose payload is `tag`, under the id the pipeline gives.
-fn request(tag: u32) -> impl FnOnce(u32) -> Vec<u8> {
-    move |txid| [txid.to_le_bytes(), tag.to_le_bytes()].concat()
+fn request(tag: u32) -> impl FnOnce(u32) -> Result<FVec<u8>, NoMemory> {
+    move |txid| FVec::try_from_slice(&[txid.to_le_bytes(), tag.to_le_bytes()].concat())
 }
 
 fn submit(p: &mut Pipeline<u32>, c: &mut Chan, tag: u32) {
@@ -208,8 +213,8 @@ fn replies_nobody_asked_for_are_dropped_and_their_handles_closed() {
         got,
         vec![Event::Reply {
             token: 1,
-            bytes: [&txid.to_le_bytes()[..], b"mine"].concat(),
-            handles: vec![11],
+            bytes: fv(&[&txid.to_le_bytes()[..], b"mine"].concat()),
+            handles: fv(&[11]),
         }]
     );
     assert_eq!(c.0.borrow().closed_handles, vec![7, 8, 9, 10, 12]);
@@ -258,4 +263,42 @@ fn a_call_takes_an_id_of_the_same_sequence_and_none_once_dead() {
     c.die();
     drain(&mut p, &mut c);
     assert_eq!(p.call_id(), Err(Refused::Unavailable));
+}
+
+/// A link whose next read finds a reply it could not hold (no memory).
+struct Lossy(Chan, Option<u32>);
+
+impl Link for Lossy {
+    fn send(&mut self, msg: &[u8]) -> Result<(), SendError> {
+        self.0.send(msg)
+    }
+    fn recv(&mut self) -> Recv {
+        match self.1.take() {
+            Some(id) => Recv::Lost(id),
+            None => self.0.recv(),
+        }
+    }
+    fn close(&mut self, h: u64) {
+        self.0.close(h)
+    }
+}
+
+#[test]
+fn a_reply_that_could_not_be_held_fails_only_its_request() {
+    let mut c = Chan::default();
+    let mut p = Pipeline::new(8);
+    submit(&mut p, &mut c, 1);
+    submit(&mut p, &mut c, 2);
+    let reqs = c.take_requests();
+    let (lost_id, kept_id) = (reqs[0].0, reqs[1].0);
+    c.reply(kept_id, b"ok");
+    let mut l = Lossy(c, Some(lost_id));
+    let mut got = Vec::new();
+    while let Some(e) = p.next(&mut l) {
+        got.push(e);
+    }
+    assert!(matches!(got[0], Event::Unavailable { token: 1 }), "{got:?}");
+    assert!(matches!(got[1], Event::Reply { token: 2, .. }), "{got:?}");
+    assert!(!p.is_dead(), "the back end goes on");
+    assert_eq!(p.outstanding(), 0);
 }

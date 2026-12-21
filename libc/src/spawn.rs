@@ -572,7 +572,9 @@ fn signal_via_shell(pid: c_int, sig: c_int) -> Result<(), c_int> {
         return Err(3);
     }
     let txid = NEXT_TX.fetch_add(1, Ordering::Relaxed);
-    let req = proto::spawn::encode_signal(txid, pid as u32, sig as u32);
+    let Ok(req) = proto::spawn::encode_signal(txid, pid as u32, sig as u32) else {
+        return Err(12);
+    };
     match shell_call(ch, &req, &[]) {
         Ok((reply, h)) => {
             if let Some(x) = h {
@@ -672,7 +674,9 @@ pub fn term_via_shell(what: u16, value: u32) -> Result<u32, c_int> {
         return Err(25);
     }
     let txid = NEXT_TX.fetch_add(1, Ordering::Relaxed);
-    let req = proto::spawn::encode_term(txid, what, value);
+    let Ok(req) = proto::spawn::encode_term(txid, what, value) else {
+        return Err(12);
+    };
     match shell_call(ch, &req, &[]) {
         Ok((reply, h)) => {
             if let Some(x) = h {
