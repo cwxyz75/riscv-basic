@@ -248,6 +248,10 @@ os-models-pager-swap:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-pager-end-before-alive was not caught by pager_events_loom (shuttle)' cargo test -p kcore --release --features fault-pager-end-before-alive --test pager_events_loom --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-grant-link-after-check was not caught by grant_loom (shuttle)' cargo test -p kcore --release --features fault-grant-link-after-check --test grant_loom --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-grant-link-after-check was not caught by grant_loom (loom)' cargo test -p kcore --release --features fault-grant-link-after-check --test grant_loom --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-dirty-link-after-look was not caught by dirty_wait (shuttle)' cargo test -p kcore --release --features fault-dirty-link-after-look --test dirty_wait --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-dirty-link-after-look was not caught by dirty_wait (loom)' cargo test -p kcore --release --features fault-dirty-link-after-look --test dirty_wait --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-dirty-wake-all was not caught by dirty_wait (shuttle)' cargo test -p kcore --release --features fault-dirty-wake-all --test dirty_wait --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-dirty-wake-all was not caught by dirty_wait (loom)' cargo test -p kcore --release --features fault-dirty-wake-all --test dirty_wait --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-trap-transit-keeps-grant was not caught by trap_concurrency (shuttle)' cargo test -p kcore --release --features fault-trap-transit-keeps-grant --test trap_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-trap-transit-keeps-grant was not caught by trap_concurrency (loom)' cargo test -p kcore --release --features fault-trap-transit-keeps-grant --test trap_concurrency --target-dir target/neg-loom
 	@scripts/neg_control.sh 'fault-pager-range-from-first was not caught by pager_index' cargo test -p kcore --release --features fault-pager-range-from-first --test pager_index --target-dir target/neg-host
@@ -499,7 +503,7 @@ os-models-objects-sweep:
 	@scripts/neg_control.sh 'fault-attach-no-live-check was not caught by iodomain_calls' cargo test -p ksys --features fault-attach-no-live-check --test iodomain_calls --target-dir target/neg-collect
 	@scripts/neg_control.sh 'fault-grant-keeps-handle was not caught by iodomain_calls' cargo test -p ksys --features fault-grant-keeps-handle --test iodomain_calls --target-dir target/neg-collect -- between_a_grants_object
 	# (the loom runs of the pager's events, the swap read's starved state and the read request, moved here from `os-models-loom-waits` on 2026-12-18: that job ran 9 m 25 s on the runner, three more test binaries to build)
-	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test pager_events_loom --test grant_loom --test trap_concurrency --test swap_starved_loom --test aread_loom --target-dir target/loom
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test pager_events_loom --test grant_loom --test trap_concurrency --test swap_starved_loom --test aread_loom --test dirty_wait --target-dir target/loom
 
 # LGS1 (OD340): the job ledger's counters and per-hart stock, a CI job of its own (`models (ledger)`: every other models job is near its 10
 # minutes). The model against today's ledger runs with the host tests; here its two host controls (a refusal that does not drain, a report that forgets the stock); the
@@ -724,7 +728,7 @@ os-models-shuttle-runs-hot:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test vmofamily_concurrency --test vmofam_locks_concurrency --test cow_sync_concurrency --target-dir target/shuttle
 	# OMM1: a pager's waiters under its lock (`pager_waitlist`: a page's waiters, a supply, a cancel and flushers; one write per page, no lost wake) and the
 	# dead-pager scan of the memory worker (`dead_pager_scan`: every pager whose reader died is found once)
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test pager_waitlist --test pager_events_loom --test grant_loom --test trap_concurrency --test fence_model --test fence_chain --test dead_pager_scan --test pager_writeback_concurrency --test reclaim_concurrency --test swap_concurrency --test swap_starved_loom --test aread_loom --test holders_loom --target-dir target/shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test pager_waitlist --test pager_events_loom --test grant_loom --test trap_concurrency --test fence_model --test fence_chain --test dead_pager_scan --test pager_writeback_concurrency --test reclaim_concurrency --test swap_concurrency --test swap_starved_loom --test aread_loom --test holders_loom --test dirty_wait --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test park_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test iodomain_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test iodomain_vectors_concurrency --target-dir target/shuttle
@@ -761,7 +765,7 @@ os-models-shuttle-runs-hot:
 # shards `os-miri-1` .. `os-miri-6`, each its own job and each a piece of at most about 70 minutes (T283; TEST-TOOLS.md has the
 # minutes). Every file in ksys/tests/ and iommucore/tests/ is in exactly one MIRI_KSYS_n or MIRI_IOMMU_n (`make docs-check`
 # refuses a file in none or in two).
-MIRI_KSYS_1 := code_policy grant_calls trap_calls iodomain_calls create_calls exception_calls job_calls job_walk_cost family_walk_cost pager_calls pager_events swap_flush place_anywhere narrow_calls rights_table fence_lend spaceop_lend stale_ends tag_reuse
+MIRI_KSYS_1 := code_policy grant_calls writeback_wait_calls trap_calls iodomain_calls create_calls exception_calls job_calls job_walk_cost family_walk_cost pager_calls pager_events swap_flush place_anywhere narrow_calls rights_table fence_lend spaceop_lend stale_ends tag_reuse
 MIRI_KSYS_2 := fuzz proc_calls read_commit ipc_calls spawn_calls start_calls vmo_calls wait_calls allocfail aread_calls aread_model
 MIRI_KSYS_3 := iodomain_free_slices collector_model thread_set_model shootdown_model io_frames record_bytes family_calls reclaim_calls nonpaged_calls info_calls proc_table rounds aread_steps aread_concurrency
 MIRI_IOMMU_3 := msi_model vectors accessors sim_bringup store_order

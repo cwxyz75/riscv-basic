@@ -22,7 +22,7 @@ use falloc::Reserved;
 
 mod file;
 mod payer;
-pub use file::{FileAt, FileRec, Hold, Put, StreamRemoved};
+pub use file::{FileAt, FileRec, Hold, Put, StreamRemoved, WbAsk};
 pub use payer::REPAY_PAGES;
 
 /// Pages in a large page (a level-1 leaf of Sv39) and the block of a LARGE VMO (T318, KERNEL-V1-SPEC 4.3 as amended 2026-12-01).
@@ -1707,11 +1707,27 @@ impl Vmo {
     fn clear_span(
         &mut self,
         jobs: &mut dyn JobsAt,
-        mut at: u64,
+        at: u64,
         end: u64,
         out: &mut [Pfn],
         keep_unclean: bool,
         pinned: Option<&dyn Fn(Pfn, u32) -> bool>,
+    ) -> (u64, usize, u64) {
+        let mut run = payer::DirtyRun::new();
+        let r = self.clear_span_run(jobs, (at, end), (out, keep_unclean, pinned), &mut run);
+        // (STR6: the count of the writers' pages the step took, once its credits are made)
+        run.settle(jobs.ledger());
+        r
+    }
+
+    /// `clear_span`'s loop, the writers' pages it gives back gathered in `run`. A frame of its own (KT13).
+    #[inline(never)]
+    fn clear_span_run(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        (mut at, end): (u64, u64),
+        (out, keep_unclean, pinned): (&mut [Pfn], bool, Pinned<'_>),
+        run: &mut payer::DirtyRun,
     ) -> (u64, usize, u64) {
         let mut n = 0usize;
         let mut swaps = 0u64;
@@ -1746,7 +1762,7 @@ impl Vmo {
                 continue;
             }
             // (STR5: a page a writer pays for is credited to the writer as it goes, before the leaf that holds the payer can be freed)
-            self.unpay(jobs, pg);
+            self.unpay(jobs, pg, run);
             match self.clear_page(jobs, pg) {
                 Entry::Frame(pfn) => {
                     if let Some(slot) = out.get_mut(n) {
@@ -2016,7 +2032,7 @@ impl VmoSlot {
             c.2 = v.promised_bytes();
         }
         // (a dying DMA VMO's frames are in `Vmos::dma`'s pages until `drain_dying` frees them, which the ledger counts apart: not here too)
-        if let Some(d) = self.dying.as_ref().filter(|d| !d.dma) {
+        if let Some(d) = self.dying.as_ref().filter(|d| !d.dma()) {
             c = (
                 c.0.saturating_add(d.committed.len() as u64),
                 c.1.saturating_add(d.charge),
@@ -2030,13 +2046,35 @@ impl VmoSlot {
 /// What is left of a VMO that is being given back in batches: its job (still held), its index and what it was charged.
 struct DyingVmo {
     job: JobId,
+    /// The index leaves paid ahead (`floor`, below 2^30: a VMO has at most 2^26 pages) with the two flags in its top bits (`DYING_CHARGED`, `DYING_DMA`): one word, so that the record stays in its size class
+    /// beside the VMO's uid (STR6: the pages a writer paid for are counted by it until they go).
+    floor_flags: u32,
+    /// The VMO's uid.
+    uid: u64,
     committed: PageMap,
-    charged: bool,
-    /// The pages still charged for it (the frames' credits as they go, the rest when the last goes) and the index leaves paid ahead.
+    /// The pages still charged for it (the frames' credits as they go, the rest when the last goes).
     charge: u64,
-    leaf_floor: u64,
-    /// A DMA VMO's: its frames leave the DMA backstop (`Vmos::dma`'s pages) as they are freed, not before.
-    dma: bool,
+}
+
+/// A step's test of a frame that must stay (a pin's).
+type Pinned<'a> = Option<&'a dyn Fn(Pfn, u32) -> bool>;
+
+/// A dying VMO's index was charged to its job (`DyingVmo::floor_flags`).
+const DYING_CHARGED: u32 = 1 << 31;
+/// A dying VMO is a DMA VMO's: its frames leave the DMA backstop as they are freed, not before.
+const DYING_DMA: u32 = 1 << 30;
+
+impl DyingVmo {
+    /// The index leaves paid ahead.
+    fn leaf_floor(&self) -> u64 {
+        u64::from(self.floor_flags & !(DYING_CHARGED | DYING_DMA))
+    }
+    fn charged(&self) -> bool {
+        self.floor_flags & DYING_CHARGED != 0
+    }
+    fn dma(&self) -> bool {
+        self.floor_flags & DYING_DMA != 0
+    }
 }
 
 /// The slots of the VMOs, in fixed chunks. A VMO's slot is a third of a KiB, so a table of them in one `Vec` doubles to megabytes of contiguous
@@ -3405,18 +3443,25 @@ impl Vmos {
         slot_i: usize,
         (charge, floor): (u64, u64),
     ) {
+        let uid = self
+            .slots
+            .get(slot_i)
+            .and_then(|s| s.vmo.as_ref())
+            .map_or(0, |v| v.uid);
         let mut committed = self.take_index(slot_i);
         // (STR5: the pages a writer paid for go back to the writer, and the blocks that recorded them with their bytes; the VMO's own job gets back the rest)
         let mut elsewhere = 0u64;
         {
             let l = jobs.ledger();
+            let mut run = payer::DirtyRun::new();
             committed.drain_payers(
                 |who| {
-                    payer::give_up(l, who, 1);
+                    run.give(l, who, uid);
                     elsewhere = elsewhere.saturating_add(1);
                 },
                 |owner| payer::give_up_block(l, owner),
             );
+            run.settle(l);
         }
         jobs.ledger()
             .credit(job, Resource::Pages, charge.saturating_sub(elsewhere));
@@ -8091,7 +8136,7 @@ impl Vmos {
                 promised = promised.saturating_add(v.promised_bytes());
             }
             // (not a dying DMA VMO's frames: they are in `dma.pages` until `drain_dying` frees them, J6 L1 counts them there)
-            if let Some(d) = s.dying.as_ref().filter(|d| !d.dma) {
+            if let Some(d) = s.dying.as_ref().filter(|d| !d.dma()) {
                 frames = frames.saturating_add(d.committed.len() as u64);
                 charged = charged.saturating_add(d.charge);
             }
@@ -8648,16 +8693,21 @@ impl Vmos {
         dma: bool,
         (charge, floor): (u64, u64),
     ) {
+        let uid = self.slots[slot_i].vmo.as_ref().map_or(0, |v| v.uid);
         let committed = self.take_index(slot_i);
         let head = self.dying_head;
         let slot = &mut self.slots[slot_i];
+        let flags = u32::try_from(floor)
+            .unwrap_or(DYING_DMA - 1)
+            .min(DYING_DMA - 1)
+            | if charged { DYING_CHARGED } else { 0 }
+            | if dma { DYING_DMA } else { 0 };
         slot.dying = Some(DyingVmo {
             job,
+            floor_flags: flags,
+            uid,
             committed,
-            charged,
             charge,
-            leaf_floor: floor,
-            dma,
         });
         slot.dying_next = head;
         self.dying_head = slot_i as u32 + 1;
@@ -8688,38 +8738,38 @@ impl Vmos {
             self.dying_head = next;
             return self.dying_head != 0;
         };
-        let leaves = (d.committed.leaf_count() as u64).max(d.leaf_floor);
+        let leaves = (d.committed.leaf_count() as u64).max(d.leaf_floor());
         // (STR4: nobody will store to a dying VMO: its grants go, and the leaves that held only them are credited below with the others)
         d.committed.drop_grants();
         // (the ledger first, T311: the frames go back while it is held, so the audit, which takes it, does not see them gone from the leaf while
         // the family still counts them; a DMA VMO's are counted as DMA, not as the family's published frames, until the section's end)
         let _ = jobs.ledger();
-        let (freed, elsewhere) = Self::drain_pages(&mut d.committed, (mm, jobs), budget);
+        let (freed, elsewhere) = Self::drain_pages(&mut d.committed, (mm, jobs), (budget, d.uid));
         // (the charge goes back as the frames do, so that the machine cannot commit what is still held; a hidden node, which holds the source's frames
         // and is charged nothing, credits none; whatever of the charge no frame was held for goes with the last)
         let now = freed.min(d.charge);
         d.charge -= now;
         let ledger = jobs.ledger();
         ledger.credit(d.job, Resource::Pages, now.saturating_sub(elsewhere));
-        if d.dma {
+        if d.dma() {
             // (its frames leave the DMA backstop as they go back: D4)
             self.dma.give_back(freed);
         }
-        if d.charged {
+        if d.charged() {
             ledger.credit(
                 d.job,
                 Resource::KernelBytes,
-                (leaves - (d.committed.leaf_count() as u64).max(d.leaf_floor))
+                (leaves - (d.committed.leaf_count() as u64).max(d.leaf_floor()))
                     .saturating_mul(crate::pagemap::LEAF_BYTES),
             );
         }
         if d.committed.next_entry_at_or_after(0).is_none() {
             ledger.credit(d.job, Resource::Pages, d.charge);
-            if d.charged {
+            if d.charged() {
                 ledger.credit(
                     d.job,
                     Resource::KernelBytes,
-                    d.leaf_floor.saturating_mul(crate::pagemap::LEAF_BYTES),
+                    d.leaf_floor().saturating_mul(crate::pagemap::LEAF_BYTES),
                 );
             }
             ledger.release(d.job);
@@ -8742,15 +8792,17 @@ impl Vmos {
     fn drain_pages<M: PhysMem>(
         committed: &mut crate::pagemap::PageMap,
         (mm, jobs): (&mut Mm<M>, &mut dyn JobsAt),
-        budget: usize,
+        (budget, uid): (usize, u64),
     ) -> (u64, u64) {
         let (mut n, mut freed, mut elsewhere) = (0usize, 0u64, 0u64);
+        let mut run = payer::DirtyRun::new();
         while n < budget {
             let Some((pg, _)) = committed.next_entry_at_or_after(0) else {
                 break;
             };
             // (STR5: a page a writer pays for is credited to the writer first)
-            elsewhere = elsewhere.saturating_add(payer::drain_unpay(committed, jobs, pg));
+            elsewhere =
+                elsewhere.saturating_add(payer::drain_unpay(committed, jobs, (pg, uid), &mut run));
             match committed.clear(pg) {
                 Entry::Frame(pfn) => {
                     let dropped = mm.db.dec(pfn);
@@ -8768,6 +8820,8 @@ impl Vmos {
             }
             n = n.saturating_add(1);
         }
+        // (STR6: the count of the writers' pages that went, and their uses, once the credits are all made)
+        run.settle(jobs.ledger());
         (freed, elsewhere)
     }
 
@@ -9082,9 +9136,10 @@ impl Vmos {
         if fresh == 0 {
             return Ok((0, job));
         }
+        // (STR6: a refusal at a job's limit is noted for the wait of a stream write: `Jobs::take_refusal`)
         jobs.ledger()
-            .charge(job, Resource::Pages, fresh)
-            .map_err(Self::refusal)?;
+            .charge_pages_lvl(job, fresh)
+            .map_err(|(e, _)| Self::refusal(e))?;
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
             v.charge = v.charge.saturating_add(fresh);
         }
@@ -10028,7 +10083,7 @@ impl Vmos {
                 self.slots
                     .iter()
                     .filter_map(|s| s.dying.as_ref())
-                    .filter(|d| !d.dma)
+                    .filter(|d| !d.dma())
                     .map(|d| d.charge)
                     .sum::<u64>(),
             )
@@ -10047,7 +10102,7 @@ impl Vmos {
                 self.slots
                     .iter()
                     .filter_map(|s| s.dying.as_ref())
-                    .filter(|d| !d.dma)
+                    .filter(|d| !d.dma())
                     .map(|d| d.committed.len() as u64)
                     .sum::<u64>(),
             )
@@ -10100,10 +10155,10 @@ impl Vmos {
                 self.slots
                     .iter()
                     .filter_map(|s| s.dying.as_ref())
-                    .filter(|d| d.job == job && d.charged)
+                    .filter(|d| d.job == job && d.charged())
                     .map(|d| {
                         (d.committed.leaf_count() as u64)
-                            .max(d.leaf_floor)
+                            .max(d.leaf_floor())
                             .saturating_mul(crate::pagemap::LEAF_BYTES)
                     })
                     .sum::<u64>(),

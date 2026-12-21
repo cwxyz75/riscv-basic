@@ -825,6 +825,10 @@ impl Session {
         if told.notice {
             crate::deferred::queue_notices();
         }
+        // (STR6: a credit of pages a writer paid for left a job's level owed a wake: one load when none did)
+        if kcore::dirty::take_owed() {
+            crate::deferred::queue_dirty_wakes();
+        }
         if open.pinned {
             unpin(open.cell);
         }
