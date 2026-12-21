@@ -143,8 +143,8 @@ fn encode_reply(txid: u32, status: i32, a: u64, payload: &[u8]) -> Option<Vec<u8
     Some(v)
 }
 
-/// The reply of a listing: the entries that fit `max` bytes, built in the one buffer the reply is (a single reservation: a heap with room for a stat's reply has
-/// room for this), or no memory.
+/// The reply of a listing: the entries that fit `max` bytes, built in the one buffer the reply is (a single reservation: the one allocation a listing makes,
+/// as a stat makes one), or no memory.
 fn entries_reply(
     txid: u32,
     entries: &[file::DirEntry],
