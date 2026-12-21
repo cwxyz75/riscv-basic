@@ -33,8 +33,8 @@ The VMO already counts its writable mappings in O(1) (`write_maps`, T384).
 6. **These four seals are for VMOs. A File, a private copy included, refuses them** (WRONG_TYPE, as every `vmo_` call on a File): a page of a copy that nobody has written is still the server's and changes with the file, so
    `WRITE` on it would promise what it cannot keep. A **private child of an ordinary VMO** has the same
    weakness while its parent can be written: `WRITE` on it is refused, BAD_STATE, while its parent is not itself sealed against writes. Without that,
-   the approved invariant ("no byte of the VMO seen through any handle or mapping changes") is false for such a child. **The spec text for this item is a draft** (`docs/records/spec-drafts-2026-12-21.md`, the
-   fourth amendment) and waits for the owner.
+   the approved invariant ("no byte of the VMO seen through any handle or mapping changes") is false for such a child. **The spec text is approved** (OD447): this ticket's PR appends the amendment
+   "what `vmo_seal` does" from `docs/records/spec-drafts-2026-12-21.md`, word for word, with its approval paragraph.
 
 ## Acceptance
 

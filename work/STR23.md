@@ -13,7 +13,7 @@ refs: [STR0, STR3, STR16, STR20, DL4, OD446, KERNEL-V1-SPEC, INVARIANTS, SYSCALL
 
 **The owner's decision** (2026-12-21, OD446). The design and its traps are section 10.3 of `docs/records/ipc-vmo-review-2026-12-21.md`.
 
-**Blocked on the spec** (`docs/records/spec-drafts-2026-12-21.md`): one sentence in KERNEL-V1-SPEC 4.3.
+**The spec text is approved** (owner, 2026-12-21, OD447). This ticket's PR appends the amendment "a snapshot of a private copy of a file" from `docs/records/spec-drafts-2026-12-21.md` to the end of the spec, word for word, with its approval paragraph. Nothing else in a spec changes.
 
 ## Today
 

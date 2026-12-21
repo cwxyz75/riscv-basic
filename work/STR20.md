@@ -16,8 +16,7 @@ view (STR7) is an object of its own, is counted, is never the maker and needs gr
 It gets a type. **The aim is conceptual clarity: what a thing is called says how it behaves, without opening it to look.** Where this ticket leaves a choice open, take the
 one that serves that. The reasons, and the splits that were turned down, are in `docs/records/ipc-vmo-review-2026-12-21.md`, section 8.
 
-**Blocked on the spec.** The amendment texts are drafts in `docs/records/spec-drafts-2026-12-21.md`. Do not build this ticket, and do not
-edit a spec, until the owner has approved that text.
+**The spec text is approved** (owner, 2026-12-21, OD447). This ticket's PR appends the amendment "a File is an object of its own" from `docs/records/spec-drafts-2026-12-21.md` to the end of the spec, word for word, with its approval paragraph. Nothing else in a spec changes.
 
 Code references are to 25ff7c0c on `epic/streams`. If a line has moved, find the named function.
 
@@ -83,7 +82,7 @@ ordinary memory. STR21 is about waiting.
      granter" is no longer enough: a VMO's own stream now passes the gate.
    - The STR2 tests that meet the limit through a stream made from the VMO make a File first. One new test covers the VMO's side.
 9. **What may still differ between two Files.** Say these in SYSCALLS, beside `process_map`:
-   - A touch past the end is a PAGER exception on a pager's file. On an ordinary one it reads zeros to the end of its pages.
+   - A touch past the end is a PAGER exception on a pager's file. On an ordinary one it reads zeros to the end of its pages. STR24 makes them one.
    - `fork` of a process with a **writable private mapping**: over a `/tmp` file it works; over a disk file it fails with ENOMEM, because a SNAPSHOT of memory with a pager above it is refused
      (`by_ceiling` in `libc/src/fork.rs`, `ChildMode::Snapshot` in `kcore/src/aspace.rs`). That is so today. STR23 removes the difference.
 10. **Tests that make a private child of a pager's VMO.** `vmo_create_child` refuses one from this ticket on. Those in the suite, `init/src/bin/hello.rs`, `ksys/tests/` (`pager_calls`, `proc_calls`,
