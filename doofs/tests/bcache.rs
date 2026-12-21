@@ -34,6 +34,8 @@ struct Scripted {
     bad: BTreeSet<u64>,
     /// Reads left outstanding do not end.
     hold: bool,
+    /// The read of this block ends next, held or not.
+    release: Option<u64>,
     started: u64,
     longest: usize,
     waits: u64,
@@ -48,6 +50,7 @@ impl Scripted {
             room,
             bad: BTreeSet::new(),
             hold: false,
+            release: None,
             started: 0,
             longest: 0,
             waits: 0,
@@ -98,6 +101,15 @@ impl Disk for Scripted {
     }
 
     fn completion(&mut self, block: &mut Sink<'_>) -> bool {
+        if let Some(at) = self.release.take() {
+            if let Some(i) = self.flights.iter().position(|f| f.addr == at) {
+                let f = self.flights.swap_remove(i);
+                for (addr, d) in (f.addr..).zip(&f.data) {
+                    block(addr, d.as_deref().map_err(|e| *e));
+                }
+                return true;
+            }
+        }
         if self.flights.is_empty() || self.hold || self.rng.below(3) != 0 {
             return false;
         }
@@ -216,7 +228,7 @@ fn differential(seed: u64, cap: usize, room: usize) -> (u64, u64) {
         if done >= 400 {
             break;
         }
-        let ready = parked.take_ready(&fs.vol.pool.dev);
+        let ready = parked.take_ready(&mut fs.vol.pool.dev);
         let (runs, r) = match ready {
             Some((w, r)) => (w.runs, r),
             None if parked.len() < 8 && started < 400 => {
@@ -238,7 +250,7 @@ fn differential(seed: u64, cap: usize, room: usize) -> (u64, u64) {
         match fs.vol.pool.dev.end(runs) {
             Some(w) => {
                 parks += 1;
-                parked.push(w, r);
+                parked.push(&mut fs.vol.pool.dev, w, r);
             }
             None => {
                 assert_eq!(got, run(&mut reference, &ids, r), "seed {seed}: {r:?}");
@@ -474,4 +486,69 @@ fn trim_to_drops_the_oldest_blocks_and_none_being_read() {
     let held = c.resident();
     assert_eq!(c.trim_to(0), held, "all of them");
     assert_eq!(c.resident(), 0);
+}
+
+/// A thousand requests each wait for a block of their own: when one block's read ends, one request is ready, and the server looked at one (a
+/// walk of the parked ones would look at a thousand).
+#[test]
+fn one_completion_makes_one_of_a_thousand_parked_requests_ready() {
+    let (dev, _) = volume();
+    let mut c = CachedDevice::new(Scripted::new(dev, 1, 4000), 4096);
+    c.disk_mut().hold = true;
+    let mut parked: Suspended<u64> = Suspended::default();
+    let mut buf = [0; BLOCK];
+    for i in 0..1000u64 {
+        let addr = 100 + i;
+        c.begin(0);
+        assert!(c.read(addr, &mut buf).is_err());
+        let w = c.end(0).expect("a miss");
+        parked.push(&mut c, w, addr);
+    }
+    assert_eq!(parked.len(), 1000);
+    assert!(!parked.any_ready(&mut c));
+    assert!(parked.take_ready(&mut c).is_none());
+    assert_eq!(parked.examined(), 0, "nothing ended, nothing looked at");
+    for (n, addr) in [(1, 600), (2, 100), (3, 1099)] {
+        c.disk_mut().release = Some(addr);
+        c.drain();
+        let (_, work) = parked
+            .take_ready(&mut c)
+            .expect("the request whose block came");
+        assert_eq!(work, addr);
+        assert!(parked.take_ready(&mut c).is_none());
+        assert_eq!(
+            parked.examined(),
+            n,
+            "one completion, one request looked at"
+        );
+    }
+    assert_eq!(parked.len(), 997);
+}
+
+/// A request whose read could not be started (the disk has no room) waits for a read to end, one request for each that does, and for an idle disk.
+#[test]
+fn a_request_with_no_room_for_its_read_is_woken_by_a_read_that_ends() {
+    let (dev, _) = volume();
+    let mut c = CachedDevice::new(Scripted::new(dev, 1, 1), 64);
+    c.disk_mut().hold = true;
+    let mut parked: Suspended<u64> = Suspended::default();
+    let mut buf = [0; BLOCK];
+    for addr in [200u64, 300, 400] {
+        c.begin(0);
+        assert!(c.read(addr, &mut buf).is_err());
+        let w = c.end(0).expect("a miss");
+        parked.push(&mut c, w, addr);
+    }
+    // (the first got the disk's one place; the others have none)
+    assert_eq!(c.reading(), 1);
+    assert!(!parked.any_ready(&mut c));
+    c.disk_mut().release = Some(200);
+    c.drain();
+    // the request whose block is here, and one of the two that had no room
+    let order: Vec<u64> =
+        std::iter::from_fn(|| parked.take_ready(&mut c).map(|(_, w)| w)).collect();
+    assert_eq!(order[..2], [200, 300]);
+    // the disk is idle now: the last one may try again, and does not wait for ever
+    assert_eq!(order, [200, 300, 400]);
+    assert!(parked.is_empty());
 }

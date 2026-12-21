@@ -1,0 +1,1302 @@
+//! The file protocol's request handler, shared by `fsd` and `memfsd` (STR8, T114; S4-SPEC section 7).
+//!
+//! A [`Server`] owns the **connection table** (through a [`Transport`], which is the runtime's `Core` in a daemon and a model in the host tests) and the
+//! whole request match: it decodes a request, checks the connection's rights, dispatches the operation to a [`Backend`] and replies by reply id. What
+//! differs between the two servers is the backend's: the tree and its data (`memfs` in memory, `doofs` on a disk), the owners that pay for memory,
+//! the page cache and the pager, the clock. Everything the two had in common (the framing, the rights, the open and its undo, the listing, the
+//! symlink walk, the account) is here once.
+//!
+//! **Suspension.** A server whose storage can miss (fsd's block cache) runs a request as an *attempt* ([`Backend::begin`], [`Backend::end`]): a
+//! miss says nothing and changes nothing, and the request is run again when what it waits for is here. The handler asks [`Backend::before_reply`]
+//! before every reply and before every effect that must not be done twice (a connection added): [`Outcome::Suspend`] says the attempt has missed, and
+//! the handler goes on to the end without saying anything. [`Backend::end`] then yields what the attempt waits for; the server keeps the request in
+//! its table under a [`Token`] ([`Backend::park`] says which wait it is), stops reading its connection, and [`Server::resume`] runs it again when the
+//! backend's event comes. The backend finds a parked request by its token: nothing here walks the parked requests.
+//!
+//! **Allocation.** Only `falloc`'s types: a refused allocation answers `NO_MEMORY` and the server lives on (OD422).
+//!
+//! **Statuses.** A backend answers with the wire status (`proto::file::status`, or the kernel's `Status::code()`) of the failure, since what a
+//! failure is called depends on its storage (`doofs`'s `NO_SPACE` and `IO_ERROR`, `memfs`'s `QUOTA`). The handler adds only the protocol's own:
+//! `BAD_REQUEST`, `NOT_DIRECTORY`, `IS_DIRECTORY`, `EXISTS`, `SYMLINK`, and `ACCESS_DENIED` for a right the connection lacks.
+#![no_std]
+#![forbid(unsafe_code)]
+
+use abi::status::Status;
+use falloc::{FMap, FVec, NoMemory};
+use proto::file::{self, flags, op, rights as pr, status, StatInfo};
+use svc::{AccountId, Limits, Refuse};
+
+#[cfg(feature = "rt")]
+mod rt_link;
+
+/// One request as the runtime read it: its connection and the reply id of the call (0: written, not called). The runtime's own `Req`, field for field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Req {
+    pub key: u64,
+    pub rid: u64,
+}
+
+/// How a reply left, as the runtime says it (`rt::service::Sent`).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Sent {
+    Sent,
+    Held,
+    Refused,
+    Closed,
+}
+
+/// What a node is, to the protocol. (`memfsd`'s boot-image files are `File`.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    File,
+    Dir,
+    Symlink,
+}
+
+/// The kind byte of a `STAT` and an `OPEN` reply (1 file, 2 directory, 3 symlink).
+pub const fn kind_byte(k: Kind) -> u8 {
+    match k {
+        Kind::File => 1,
+        Kind::Dir => 2,
+        Kind::Symlink => 3,
+    }
+}
+
+/// What a connection is bound to. `ext` is the backend's own per-connection state (who pays, where a read goes on).
+pub struct Conn<N, E> {
+    pub node: N,
+    pub rights: u32,
+    pub is_dir: bool,
+    pub ext: E,
+}
+
+/// Whether the attempt goes on or has missed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Say it, do it: from here the attempt is not run again.
+    Proceed,
+    /// The attempt has missed: say nothing and change nothing; the request is run again.
+    Suspend,
+}
+
+/// Names a parked request. The server makes it (one per request, kept across its runs) and the backend keeps it with what the request waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Token(pub u64);
+
+/// A run count at which no backend lets an attempt miss: a request that could not be kept waits for its storage where it stands.
+pub const NEVER_MISS: u32 = u32::MAX - 1;
+
+/// The result of a `QUERY`, for the handler to encode.
+pub struct QueryOut<'a> {
+    pub hits: &'a [file::QueryHit<'a>],
+    /// The `(key, id)` to ask again after.
+    pub resume: Option<(&'a [u8], u64)>,
+    /// The search has more than it returned.
+    pub more: bool,
+}
+
+/// The part of the runtime's connection table the handler uses. A daemon's is `rt::service::Core` (feature `rt`); the host tests' is a model.
+pub trait Transport<C> {
+    fn conn(&self, key: u64) -> Option<&C>;
+    fn conn_mut(&mut self, key: u64) -> Option<&mut C>;
+    fn account_of(&self, key: u64) -> Option<AccountId>;
+    /// Would a connection be admitted to `account`? `NoMemory` if the heap cannot grow by one.
+    fn admit(&mut self, account: AccountId) -> Result<(), Refuse>;
+    fn open_account(&mut self, parent: AccountId, limits: Limits) -> Result<AccountId, Refuse>;
+    fn close_account(&mut self, account: AccountId);
+    /// Serve `ch` as a connection. On a refusal the state is dropped and the handle stays the caller's.
+    fn try_add_conn(&mut self, ch: u64, account: AccountId, conn: C) -> Result<u64, Refuse>;
+    fn close_conn(&mut self, key: u64);
+    /// A connection that ended, its state handed back (`None`: none left).
+    fn pop_closed(&mut self) -> Option<C>;
+    fn reply(&mut self, rq: Req, bytes: FVec<u8>, handle: Option<u64>) -> Sent;
+    fn close_handle(&mut self, handle: u64);
+    /// Stop reading `key`: its request is parked.
+    fn park(&mut self, key: u64);
+    /// Read `key` again: its parked request is done.
+    fn resume(&mut self, key: u64);
+}
+
+/// What a server supplies: its tree and its data. Every method answers with a wire status on failure (see the crate's documentation).
+///
+/// The methods with a body are optional. An operation a server does not have answers `NOT_SUPPORTED`.
+pub trait Backend {
+    /// A node of the tree.
+    type Node: Copy + Eq;
+    /// What a connection keeps for the backend. `Copy`: the handler keeps a copy to give back what `child_ext` took when a connection is refused.
+    type Ext: Copy;
+    /// What an attempt that missed waits for (given back to [`Backend::park`]).
+    type Wait;
+
+    // ---- the attempt ----
+
+    /// An attempt at a request begins; `runs` is how often it has been run (at least [`NEVER_MISS`]: it must not miss).
+    fn begin(&mut self, _runs: u32) {}
+    /// The attempt ends. `Some`: it missed, so what it did counts for nothing and the request is to be run again, when what is waited for is here.
+    fn end(&mut self, _runs: u32) -> Option<Self::Wait> {
+        None
+    }
+    /// The server kept the request that missed under `token`: the backend keeps the wait with it, and says (to its own loop) when it is over.
+    fn park(&mut self, _token: Token, _wait: Self::Wait) {}
+    /// Before a reply is made, and before an effect that must not be done twice: [`Outcome::Suspend`] if the attempt has missed.
+    fn before_reply(&mut self) -> Outcome {
+        Outcome::Proceed
+    }
+    /// Has the attempt missed? (The endpoint of a request that will be run again stays open.)
+    fn missed(&mut self) -> bool {
+        false
+    }
+    /// A request from a connection with `ext` starts (file times are the time of the change; the memory this request makes is the owner's).
+    fn start_request(&mut self, _ext: &Self::Ext) {}
+    /// Something under `node` may be about to change: a commit is due. (`attr_set` and `make_index` call their own, after checking their type.)
+    fn changed(&mut self, _node: Self::Node) {}
+
+    // ---- connections ----
+
+    /// The state of a connection made from one with `parent` (an `OPEN`, a `CLONE`), or from an `ACCOUNT` request (`account_file_bytes`: its `c`, the
+    /// file bytes of the new account). It owns what it took (a reference to an owner) until [`Backend::conn_closed`] or [`Backend::drop_ext`].
+    fn child_ext(
+        &mut self,
+        parent: &Self::Ext,
+        account_file_bytes: Option<u32>,
+    ) -> Result<Self::Ext, i32>;
+    /// A state made by `child_ext` that no connection took.
+    fn drop_ext(&mut self, _ext: Self::Ext) {}
+    /// A connection to `node` was made.
+    fn conn_added(&mut self, _node: Self::Node) {}
+    /// A connection ended: release what it held.
+    fn conn_closed(&mut self, conn: Conn<Self::Node, Self::Ext>);
+
+    // ---- the tree ----
+
+    fn kind(&mut self, node: Self::Node) -> Result<Kind, i32>;
+    fn lookup(&mut self, dir: Self::Node, name: &[u8]) -> Result<Self::Node, i32>;
+    /// The node at `comps` below `root`.
+    fn walk(&mut self, root: Self::Node, comps: &[&[u8]]) -> Result<Self::Node, i32>;
+    /// Append a symlink's target to `out`.
+    fn read_link(&mut self, node: Self::Node, out: &mut FVec<u8>) -> Result<(), i32>;
+    fn create_file(&mut self, dir: Self::Node, name: &[u8]) -> Result<Self::Node, i32>;
+    fn mkdir(&mut self, dir: Self::Node, name: &[u8]) -> Result<(), i32>;
+    fn unlink(&mut self, dir: Self::Node, name: &[u8]) -> Result<(), i32>;
+    /// Move `from/from_name` to `to/to_name` (`exclusive`: the target name must be free). `root` is the connection's node: a symlink may not
+    /// land where its target would climb above it.
+    fn rename(
+        &mut self,
+        root: Self::Node,
+        from: Self::Node,
+        from_name: &[u8],
+        to: Self::Node,
+        to_name: &[u8],
+        exclusive: bool,
+    ) -> Result<(), i32>;
+    /// Make a symlink `name` to `target` in `dir`; `root` is the connection's node (the target may not climb above it).
+    fn symlink(
+        &mut self,
+        root: Self::Node,
+        dir: Self::Node,
+        name: &[u8],
+        target: &[u8],
+    ) -> Result<(), i32>;
+    /// Read-only nodes never grant WRITE or CREATE.
+    fn is_readonly(&mut self, node: Self::Node) -> bool;
+    /// The entries of `dir` after `cookie` (the last name the client saw), at most `max` of them, in order; `visit` says whether to go on.
+    fn read_dir(
+        &mut self,
+        dir: Self::Node,
+        cookie: Option<&[u8]>,
+        max: usize,
+        visit: &mut dyn FnMut(&[u8], Kind) -> bool,
+    ) -> Result<(), i32>;
+    fn stat(&mut self, node: Self::Node) -> Result<StatInfo, i32>;
+
+    // ---- data ----
+
+    fn size(&mut self, node: Self::Node) -> Result<u64, i32>;
+    fn set_size(&mut self, node: Self::Node, size: u64) -> Result<(), i32>;
+    /// Append up to `len` bytes of `node` from `offset` to `out` (a reply being built: its header is there already).
+    fn read(
+        &mut self,
+        ext: &mut Self::Ext,
+        node: Self::Node,
+        offset: u64,
+        len: usize,
+        out: &mut FVec<u8>,
+    ) -> Result<(), i32>;
+    /// A read of `n` bytes at `offset` was answered.
+    fn after_read(&mut self, _ext: &mut Self::Ext, _node: Self::Node, _offset: u64, _n: u64) {}
+    fn write(&mut self, node: Self::Node, offset: u64, data: &[u8]) -> Result<usize, i32>;
+    /// Write `data` at the end the file has when the server gets to it: where it went, and how many bytes.
+    fn append(&mut self, node: Self::Node, data: &[u8]) -> Result<(u64, usize), i32>;
+    /// Make everything so far durable (memory has nothing to commit).
+    fn sync(&mut self, _node: Self::Node) -> Result<(), i32> {
+        Ok(())
+    }
+    /// A handle to the file's VMO that reads and maps (writes, for a connection that may): and the file's length.
+    fn get_vmo(&mut self, node: Self::Node, conn_rights: u32) -> Result<(u64, u64), i32>;
+    /// `DataVmo` (`which` 0 the file's VMO, 1 its state page).
+    fn data_vmo(
+        &mut self,
+        _ext: &mut Self::Ext,
+        _node: Self::Node,
+        _conn_rights: u32,
+        _which: u64,
+    ) -> Result<u64, i32> {
+        Err(Status::NotSupported.code())
+    }
+
+    // ---- attributes and queries (a server without them says NOT_SUPPORTED) ----
+
+    fn attr_set(
+        &mut self,
+        _node: Self::Node,
+        _ty: u8,
+        _name: &[u8],
+        _value: &[u8],
+    ) -> Result<(), i32> {
+        Err(Status::NotSupported.code())
+    }
+    /// Append the value to `out`; the type code is the result.
+    fn attr_get(
+        &mut self,
+        _node: Self::Node,
+        _name: &[u8],
+        _out: &mut FVec<u8>,
+    ) -> Result<u8, i32> {
+        Err(Status::NotSupported.code())
+    }
+    fn attr_remove(&mut self, _node: Self::Node, _name: &[u8]) -> Result<(), i32> {
+        Err(Status::NotSupported.code())
+    }
+    /// The names of `node`'s attributes after `after` (empty: all), in order; `visit` says whether to go on.
+    fn attr_list(
+        &mut self,
+        _node: Self::Node,
+        _after: &[u8],
+        _visit: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<(), i32> {
+        Err(Status::NotSupported.code())
+    }
+    fn make_index(&mut self, _ty: u8, _name: &[u8]) -> Result<(), i32> {
+        Err(Status::NotSupported.code())
+    }
+    /// Run `q` below `node` and give the result to `emit` once.
+    fn query(
+        &mut self,
+        _node: Self::Node,
+        _q: &file::Query<'_>,
+        _emit: &mut dyn FnMut(QueryOut<'_>) -> Result<(), i32>,
+    ) -> Result<(), i32> {
+        Err(Status::NotSupported.code())
+    }
+}
+
+/// A request kept while the backend waits for its storage.
+struct Parked {
+    rq: Req,
+    msg: FVec<u8>,
+    handle: Option<u64>,
+    /// How often it has been run.
+    runs: u32,
+}
+
+/// The file protocol over a backend and a transport.
+pub struct Server<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> {
+    pub backend: B,
+    pub link: T,
+    /// A walk met a symlink: (components consumed, target text) for the reply (`status::SYMLINK`).
+    link_stop: Option<(usize, FVec<u8>)>,
+    parked: FMap<u64, Parked>,
+    next_token: u64,
+    /// An open that failed after its connection was made has ended that connection, and with it the endpoint: the handler must not close it again.
+    endpoint_ended: bool,
+}
+
+const fn no_memory() -> i32 {
+    Status::NoMemory.code()
+}
+
+fn nm(_: NoMemory) -> i32 {
+    no_memory()
+}
+
+/// The validated components of `path`, or the protocol's status for it (`NO_MEMORY` when the list does not fit the heap).
+pub fn components(path: &[u8]) -> Result<FVec<&[u8]>, i32> {
+    let parts = file::split_path(path).map_err(file::path_status)?;
+    let mut list: FVec<&[u8]> = FVec::try_with_capacity(parts.len()).map_err(nm)?;
+    list.try_extend(parts).map_err(nm)?;
+    Ok(list)
+}
+
+/// A split path is never empty; a path that is would be the caller's bad request.
+fn split_last<'a, 'p>(comps: &'a [&'p [u8]]) -> Result<(&'a &'p [u8], &'a [&'p [u8]]), i32> {
+    comps.split_last().ok_or(status::BAD_REQUEST)
+}
+
+impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
+    pub fn new(backend: B, link: T) -> Self {
+        Server {
+            backend,
+            link,
+            link_stop: None,
+            parked: FMap::new(),
+            next_token: 0,
+            endpoint_ended: false,
+        }
+    }
+
+    /// How many requests are parked.
+    pub fn parked(&self) -> usize {
+        self.parked.len()
+    }
+
+    /// Serve `ch` as a connection to `node` (the service channel: the root, with every right). `ext` is the state `child_ext` would have made.
+    pub fn add_conn(
+        &mut self,
+        account: AccountId,
+        ch: u64,
+        node: B::Node,
+        rights: u32,
+        is_dir: bool,
+        ext: B::Ext,
+    ) -> Result<u64, Refuse> {
+        // (a connection made is not made again)
+        if self.backend.before_reply() == Outcome::Suspend {
+            return Err(Refuse::Invalid);
+        }
+        let key = self.link.try_add_conn(
+            ch,
+            account,
+            Conn {
+                node,
+                rights,
+                is_dir,
+                ext,
+            },
+        )?;
+        self.backend.conn_added(node);
+        Ok(key)
+    }
+
+    /// A connection that the transport ended is handed over (the runtime's `Service::closed`).
+    pub fn closed(&mut self, conn: Conn<B::Node, B::Ext>) {
+        self.backend.conn_closed(conn);
+    }
+
+    /// End a connection and release what it held.
+    pub fn close_conn(&mut self, key: u64) {
+        self.link.close_conn(key);
+        self.release_closed();
+    }
+
+    /// Release what the connections that ended held.
+    pub fn release_closed(&mut self) {
+        while let Some(c) = self.link.pop_closed() {
+            self.backend.conn_closed(c);
+        }
+    }
+
+    /// One request arrived on connection `rq.key` (the runtime's `Service::request`), with the handle that came with it: this takes the handle.
+    pub fn request(&mut self, rq: Req, msg: &[u8], handle: Option<u64>) {
+        if let Some(wait) = self.attempt(rq, msg, handle, 0) {
+            self.keep(rq, msg, handle, wait, 1);
+        }
+    }
+
+    /// Run again the request parked under `token`, whose wait is over. (A request whose connection has gone is dropped, its handle closed.)
+    pub fn resume(&mut self, token: Token) {
+        let Some(mut p) = self.parked.remove(&token.0) else {
+            return;
+        };
+        if self.link.conn(p.rq.key).is_none() {
+            if let Some(h) = p.handle {
+                self.link.close_handle(h);
+            }
+            return;
+        }
+        match self.attempt(p.rq, &p.msg, p.handle, p.runs) {
+            None => self.link.resume(p.rq.key),
+            Some(wait) => {
+                // (the slot it left is made again before it is taken: a refusal here is the one no-memory case below)
+                p.runs += 1;
+                match self.parked.reserve(1) {
+                    Ok(()) => {
+                        self.backend.park(token, wait);
+                        let _ = self.parked.insert_reserved(token.0, p);
+                    }
+                    Err(_) => {
+                        let (rq, handle) = (p.rq, p.handle);
+                        let _ = self.attempt(rq, &p.msg, handle, NEVER_MISS);
+                        self.link.resume(rq.key);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Run a request, `runs` times run before. `Some`: it missed, has said and changed nothing, and is to be run again.
+    fn attempt(&mut self, rq: Req, msg: &[u8], handle: Option<u64>, runs: u32) -> Option<B::Wait> {
+        self.backend.begin(runs);
+        self.handle_request(rq, msg, handle);
+        self.backend.end(runs)
+    }
+
+    /// Keep a request that missed until its wait is over, and stop reading its connection. With no memory to keep it, it waits for its storage here.
+    fn keep(&mut self, rq: Req, msg: &[u8], handle: Option<u64>, wait: B::Wait, runs: u32) {
+        let room = self
+            .parked
+            .reserve(1)
+            .ok()
+            .and_then(|()| FVec::try_from_slice(msg).ok());
+        let Some(copy) = room else {
+            let _ = self.attempt(rq, msg, handle, NEVER_MISS);
+            return;
+        };
+        let token = Token(self.next_token);
+        self.next_token += 1;
+        self.link.park(rq.key);
+        self.backend.park(token, wait);
+        let _ = self.parked.insert_reserved(
+            token.0,
+            Parked {
+                rq,
+                msg: copy,
+                handle,
+                runs,
+            },
+        );
+    }
+
+    // ---- replies ----
+
+    fn close_ep(&mut self, ep: Option<u64>) {
+        if std_take(&mut self.endpoint_ended) {
+            return;
+        }
+        if let Some(h) = ep {
+            self.link.close_handle(h);
+        }
+    }
+
+    /// Hand a built reply to the transport (the connection ends if the reply cannot go). `false`: the attempt has missed and nothing was said.
+    fn reply_built(&mut self, rq: Req, bytes: FVec<u8>, handle: Option<u64>) -> bool {
+        // after a miss nothing is said: the request is run again
+        if self.backend.before_reply() == Outcome::Suspend {
+            self.close_ep(handle);
+            return false;
+        }
+        if self.link.reply(rq, bytes, handle) == Sent::Closed {
+            self.release_closed();
+        }
+        true
+    }
+
+    fn send(
+        &mut self,
+        rq: Req,
+        txid: u32,
+        status: i32,
+        a: u64,
+        payload: &[u8],
+        handle: Option<u64>,
+    ) {
+        if self.backend.before_reply() == Outcome::Suspend {
+            self.close_ep(handle);
+            return;
+        }
+        let built = file::Reply {
+            txid,
+            status,
+            a,
+            payload,
+        }
+        .encode();
+        let Ok(bytes) = built else {
+            // out of memory (or a payload that cannot be a reply): drop the connection
+            self.close_ep(handle);
+            self.close_conn(rq.key);
+            return;
+        };
+        if self.link.reply(rq, bytes, handle) == Sent::Closed {
+            self.release_closed();
+        }
+    }
+
+    fn fail(&mut self, rq: Req, txid: u32, st: i32) {
+        self.send(rq, txid, st, 0, &[], None);
+    }
+
+    /// A reply that carries only a status, except that `SYMLINK` carries the stop `link_on_path` remembered.
+    fn send_status(&mut self, rq: Req, txid: u32, st: i32) {
+        if st == status::SYMLINK {
+            if let Some((consumed, target)) = self.link_stop.take() {
+                return self.send(rq, txid, st, consumed as u64, &target, None);
+            }
+        }
+        self.send(rq, txid, st, 0, &[], None);
+    }
+
+    /// A reply buffer with its header's room made (to be filled in by `finish`).
+    fn reply_buf() -> Result<FVec<u8>, i32> {
+        let mut out = FVec::new();
+        out.try_resize(file::REPLY_HEADER, 0).map_err(nm)?;
+        Ok(out)
+    }
+
+    /// Fill in the header of a reply built after it: the payload is what follows.
+    fn finish(out: &mut FVec<u8>, txid: u32, a: u64) {
+        let n = (out.len() - file::REPLY_HEADER) as u32;
+        out[0..4].copy_from_slice(&txid.to_le_bytes());
+        out[4..8].copy_from_slice(&0i32.to_le_bytes());
+        out[8..16].copy_from_slice(&a.to_le_bytes());
+        out[16..20].copy_from_slice(&n.to_le_bytes());
+    }
+
+    // ---- the walk ----
+
+    /// Does walking `comps` from `node` meet a symlink? A link in the middle always stops the walk; the last component only if `follow_last`.
+    /// If so the stop is remembered for `send_status` and `true` is returned (USER-VIEW-SPEC section 5: a server never follows a link, the client does).
+    fn link_on_path(&mut self, node: B::Node, comps: &[&[u8]], follow_last: bool) -> bool {
+        let mut at = node;
+        for (i, c) in comps.iter().enumerate() {
+            let Ok(id) = self.backend.lookup(at, c) else {
+                return false; // missing: the ordinary error follows
+            };
+            match self.backend.kind(id) {
+                Ok(Kind::Symlink) if i + 1 < comps.len() || follow_last => {
+                    let mut t = FVec::new();
+                    if self.backend.read_link(id, &mut t).is_ok() {
+                        self.link_stop = Some((i + 1, t));
+                        return true;
+                    }
+                    return false;
+                }
+                Ok(Kind::Dir) => at = id,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    // ---- the request ----
+
+    fn handle_request(&mut self, rq: Req, msg: &[u8], endpoint: Option<u64>) {
+        let key = rq.key;
+        self.link_stop = None;
+        let Some(c) = self.link.conn(key) else {
+            self.close_ep(endpoint);
+            return;
+        };
+        // (file times are the time of the change, not of the last open; what this request creates belongs to the connection's owner)
+        self.backend.start_request(&c.ext);
+        let (is_dir, conn_rights, node) = (c.is_dir, c.rights, c.node);
+        let Ok(req) = file::decode_request(msg) else {
+            // (nothing was read; ending a connection is not done twice)
+            let _ = self.backend.before_reply();
+            self.close_ep(endpoint);
+            match file::peek_txid(msg) {
+                Some(t) => self.fail(rq, t, status::BAD_REQUEST),
+                None => self.close_conn(key),
+            }
+            return;
+        };
+        let txid = req.txid;
+        let want = op::handles(req.op);
+        if want.is_none() || want != Some(usize::from(endpoint.is_some())) {
+            self.close_ep(endpoint);
+            return self.fail(rq, txid, status::BAD_REQUEST);
+        }
+        if req.op != op::CLONE
+            && req.op != op::ACCOUNT
+            && req.op != op::SYNC
+            && !matches!(
+                req.op,
+                op::ATTR_SET | op::ATTR_GET | op::ATTR_REMOVE | op::ATTR_LIST
+            )
+            && op::is_directory_op(req.op) != is_dir
+        {
+            self.close_ep(endpoint);
+            let st = if is_dir {
+                status::IS_DIRECTORY
+            } else {
+                status::NOT_DIRECTORY
+            };
+            return self.fail(rq, txid, st);
+        }
+        let need = |r: u32| conn_rights & r == r;
+        let denied = Status::AccessDenied.code();
+        match req.op {
+            op::OPEN | op::CLONE => {
+                let path: &[u8] = if req.op == op::OPEN { req.payload } else { &[] };
+                if (req.op == op::OPEN && !need(pr::READ)) || req.rights & !conn_rights != 0 {
+                    self.close_ep(endpoint);
+                    return self.fail(rq, txid, denied);
+                }
+                let Some(account) = self.link.account_of(key) else {
+                    self.close_ep(endpoint);
+                    return self.fail(rq, txid, status::BAD_REQUEST);
+                };
+                let opened = self.open(
+                    key,
+                    account,
+                    node,
+                    conn_rights,
+                    path,
+                    req.flags,
+                    req.rights,
+                    false,
+                    None,
+                    endpoint,
+                );
+                match opened {
+                    Ok(kind) => self.send(rq, txid, 0, u64::from(kind), &[], None),
+                    Err(s) => {
+                        // (the endpoint of a request that will be run again stays)
+                        if !self.backend.missed() {
+                            self.close_ep(endpoint);
+                        }
+                        self.send_status(rq, txid, s);
+                    }
+                }
+            }
+            op::ACCOUNT => {
+                // A clone that is the root of a new account (R-SPEC.md section 3): `a` is the connection limit (low 32 bits) and the in-flight
+                // limit (high 32), `b` the bytes held for slow readers. The rights field names the new root's rights, which may not exceed this
+                // connection's (refused as a `Clone` is; OD194). They are the connection's nominal rights (the open skips the node's own
+                // restrictions, which the data layer enforces whatever a connection says: a root with every right on a read-only node writes nothing there).
+                if req.rights & !conn_rights != 0 {
+                    self.close_ep(endpoint);
+                    return self.fail(rq, txid, denied);
+                }
+                let Ok(held_bytes) = u32::try_from(req.b) else {
+                    self.close_ep(endpoint);
+                    return self.fail(rq, txid, status::BAD_REQUEST);
+                };
+                // `c`, the file bytes (OD197): the payload, empty for none of its own
+                let Some(file_bytes) =
+                    file::account_file_bytes(req.payload).and_then(Limits::file_bytes_from_wire)
+                else {
+                    self.close_ep(endpoint);
+                    return self.fail(rq, txid, status::BAD_REQUEST);
+                };
+                let limits = Limits {
+                    conns: req.a as u32,
+                    held_bytes,
+                    inflight: (req.a >> 32) as u32,
+                    stream_bytes: u64::MAX,
+                    file_bytes,
+                };
+                let Some(parent) = self.link.account_of(key) else {
+                    self.close_ep(endpoint);
+                    return self.fail(rq, txid, status::BAD_REQUEST);
+                };
+                let account = match self.link.open_account(parent, limits) {
+                    Ok(a) => a,
+                    Err(Refuse::Quota) => {
+                        self.close_ep(endpoint);
+                        return self.fail(rq, txid, status::QUOTA);
+                    }
+                    Err(Refuse::NoMemory) => {
+                        self.close_ep(endpoint);
+                        return self.fail(rq, txid, no_memory());
+                    }
+                    Err(_) => {
+                        // looser than the connection's own account allows
+                        self.close_ep(endpoint);
+                        return self.fail(rq, txid, status::BAD_REQUEST);
+                    }
+                };
+                let opened = self.open(
+                    key,
+                    account,
+                    node,
+                    conn_rights,
+                    &[],
+                    0,
+                    req.rights,
+                    true,
+                    Some(file_bytes),
+                    endpoint,
+                );
+                match opened {
+                    Ok(kind) => self.send(rq, txid, 0, u64::from(kind), &[], None),
+                    Err(s) => {
+                        self.link.close_account(account);
+                        if !self.backend.missed() {
+                            self.close_ep(endpoint);
+                        }
+                        self.send_status(rq, txid, s);
+                    }
+                }
+            }
+            op::READDIR => {
+                if !need(pr::ENUMERATE) {
+                    return self.fail(rq, txid, denied);
+                }
+                let cookie = if req.payload.is_empty() {
+                    None
+                } else if file::valid_name(req.payload).is_ok() {
+                    Some(req.payload)
+                } else {
+                    return self.fail(rq, txid, status::BAD_REQUEST);
+                };
+                self.read_dir(rq, txid, node, cookie, req.b);
+            }
+            op::MKDIR | op::UNLINK => {
+                self.backend.changed(node);
+                if !need(pr::WRITE) {
+                    return self.fail(rq, txid, denied);
+                }
+                let r = if req.op == op::MKDIR {
+                    self.backend.mkdir(node, req.payload)
+                } else {
+                    self.backend.unlink(node, req.payload)
+                };
+                self.send(rq, txid, r.err().unwrap_or(0), 0, &[], None);
+            }
+            op::RENAME => {
+                self.backend.changed(node);
+                if !need(pr::WRITE) {
+                    return self.fail(rq, txid, denied);
+                }
+                // `a` bytes of old path, then the new path (the payload holds nothing else)
+                let split = usize::try_from(req.a)
+                    .ok()
+                    .filter(|n| *n <= req.payload.len());
+                let Some(n) = split else {
+                    return self.fail(rq, txid, status::BAD_REQUEST);
+                };
+                let (old, new) = req.payload.split_at(n);
+                let (old, new) = match (components(old), components(new)) {
+                    (Ok(o), Ok(n)) => (o, n),
+                    (Err(e), _) | (_, Err(e)) => return self.fail(rq, txid, e),
+                };
+                let r = self.rename(node, &old, &new, req.flags & flags::EXCLUSIVE != 0);
+                self.send(rq, txid, r.err().unwrap_or(0), 0, &[], None);
+            }
+            op::STAT => {
+                if !need(pr::READ) {
+                    return self.fail(rq, txid, denied);
+                }
+                let target = if req.payload.is_empty() {
+                    Ok(node)
+                } else {
+                    match components(req.payload) {
+                        Ok(comps) => {
+                            if self.link_on_path(node, &comps, req.flags & flags::NOFOLLOW == 0) {
+                                return self.send_status(rq, txid, status::SYMLINK);
+                            }
+                            self.backend.walk(node, &comps)
+                        }
+                        Err(e) => return self.fail(rq, txid, e),
+                    }
+                };
+                self.stat_reply(rq, txid, target);
+            }
+            op::FSTAT => {
+                // (a descriptor opened for writing may describe itself, as POSIX `fstat` allows: `tar` does it on its archive)
+                if !need(pr::READ) && !need(pr::WRITE) {
+                    return self.fail(rq, txid, denied);
+                }
+                self.stat_reply(rq, txid, Ok(node));
+            }
+            op::GETSIZE => {
+                // (a writer may learn the size too: `lseek(SEEK_END)` and append need it)
+                if !need(pr::READ) && !need(pr::WRITE) {
+                    return self.fail(rq, txid, denied);
+                }
+                match self.backend.size(node) {
+                    Ok(n) => self.send(rq, txid, 0, n, &[], None),
+                    Err(e) => self.fail(rq, txid, e),
+                }
+            }
+            op::SETSIZE => {
+                self.backend.changed(node);
+                if !need(pr::WRITE) {
+                    return self.fail(rq, txid, denied);
+                }
+                let r = self.backend.set_size(node, req.a);
+                self.send(rq, txid, r.err().unwrap_or(0), 0, &[], None);
+            }
+            op::READ => {
+                if !need(pr::READ) {
+                    return self.fail(rq, txid, denied);
+                }
+                if req.b as usize > file::MAX_IO {
+                    return self.fail(rq, txid, status::BAD_REQUEST);
+                }
+                self.read(rq, txid, key, node, req.a, req.b as usize);
+            }
+            op::WRITE => {
+                self.backend.changed(node);
+                if !need(pr::WRITE) {
+                    return self.fail(rq, txid, denied);
+                }
+                match self.backend.write(node, req.a, req.payload) {
+                    Ok(n) => self.send(rq, txid, 0, n as u64, &[], None),
+                    Err(e) => self.fail(rq, txid, e),
+                }
+            }
+            op::APPEND => {
+                self.backend.changed(node);
+                if !need(pr::WRITE) {
+                    return self.fail(rq, txid, denied);
+                }
+                match self.backend.append(node, req.payload) {
+                    Ok((at, n)) => self.send(rq, txid, 0, n as u64, &at.to_le_bytes(), None),
+                    Err(e) => self.fail(rq, txid, e),
+                }
+            }
+            op::DATA_VMO => {
+                let Some(c) = self.link.conn_mut(key) else {
+                    return;
+                };
+                match self.backend.data_vmo(&mut c.ext, node, conn_rights, req.a) {
+                    Ok(h) => self.send(rq, txid, 0, 0, &[], Some(h)),
+                    Err(st) => self.fail(rq, txid, st),
+                }
+            }
+            op::ATTR_SET => {
+                if !need(pr::WRITE) {
+                    return self.fail(rq, txid, denied);
+                }
+                let Ok((ty, name, value)) = file::decode_attr_set(req.payload) else {
+                    return self.fail(rq, txid, status::BAD_REQUEST);
+                };
+                let r = self.backend.attr_set(node, ty, name, value);
+                self.send(rq, txid, r.err().unwrap_or(0), 0, &[], None);
+            }
+            op::ATTR_GET => {
+                if !need(pr::READ) {
+                    return self.fail(rq, txid, denied);
+                }
+                let mut v = FVec::new();
+                match self.backend.attr_get(node, req.payload, &mut v) {
+                    Ok(ty) => self.send(rq, txid, 0, u64::from(ty), &v, None),
+                    Err(e) => self.fail(rq, txid, e),
+                }
+            }
+            op::ATTR_REMOVE => {
+                if !need(pr::WRITE) {
+                    return self.fail(rq, txid, denied);
+                }
+                self.backend.changed(node);
+                let r = self.backend.attr_remove(node, req.payload);
+                self.send(rq, txid, r.err().unwrap_or(0), 0, &[], None);
+            }
+            op::ATTR_LIST => {
+                if !need(pr::READ) {
+                    return self.fail(rq, txid, denied);
+                }
+                self.attr_list(rq, txid, node, req.payload);
+            }
+            op::MAKE_INDEX => {
+                // (the INDEX right is not defined yet, T109(3): writing is what the server asks for)
+                if !need(pr::WRITE) {
+                    return self.fail(rq, txid, denied);
+                }
+                let Ok((ty, name)) = file::decode_make_index(req.payload) else {
+                    return self.fail(rq, txid, status::BAD_REQUEST);
+                };
+                let r = self.backend.make_index(ty, name);
+                self.send(rq, txid, r.err().unwrap_or(0), 0, &[], None);
+            }
+            op::QUERY => {
+                if !need(pr::ENUMERATE) {
+                    return self.fail(rq, txid, denied);
+                }
+                let Ok(q) = file::decode_query(req.a, req.b, req.payload) else {
+                    return self.fail(rq, txid, status::BAD_REQUEST);
+                };
+                self.query(rq, txid, node, &q);
+            }
+            op::GETVMO => {
+                if !need(pr::READ) {
+                    return self.fail(rq, txid, denied);
+                }
+                match self.backend.get_vmo(node, conn_rights) {
+                    Ok((h, len)) => self.send(rq, txid, 0, 0, &len.to_le_bytes(), Some(h)),
+                    Err(st) => self.fail(rq, txid, st),
+                }
+            }
+            op::SYNC => {
+                let r = self.backend.sync(node);
+                self.send(rq, txid, r.err().unwrap_or(0), 0, &[], None);
+            }
+            op::SYMLINK => {
+                if !need(pr::CREATE) {
+                    return self.fail(rq, txid, denied);
+                }
+                // `a` bytes of path, then the target
+                let split = usize::try_from(req.a)
+                    .ok()
+                    .filter(|n| *n <= req.payload.len());
+                let Some(n) = split else {
+                    return self.fail(rq, txid, status::BAD_REQUEST);
+                };
+                let (path, target) = req.payload.split_at(n);
+                let comps = match components(path) {
+                    Ok(c) => c,
+                    Err(e) => return self.fail(rq, txid, e),
+                };
+                let Ok((last, parents)) = split_last(&comps) else {
+                    return self.fail(rq, txid, status::BAD_REQUEST);
+                };
+                if self.link_on_path(node, parents, true) {
+                    return self.send_status(rq, txid, status::SYMLINK);
+                }
+                let r = match self.backend.walk(node, parents) {
+                    Ok(parent) => self.backend.symlink(node, parent, last, target),
+                    Err(e) => Err(e),
+                };
+                self.backend.changed(node);
+                self.send(rq, txid, r.err().unwrap_or(0), 0, &[], None);
+            }
+            op::READLINK => {
+                if !need(pr::READ) {
+                    return self.fail(rq, txid, denied);
+                }
+                let comps = match components(req.payload) {
+                    Ok(c) => c,
+                    Err(e) => return self.fail(rq, txid, e),
+                };
+                // (the link itself is the last component: only links in the middle stop the walk)
+                if self.link_on_path(node, &comps, false) {
+                    return self.send_status(rq, txid, status::SYMLINK);
+                }
+                let mut t = FVec::new();
+                let r = match self.backend.walk(node, &comps) {
+                    Ok(id) => self.backend.read_link(id, &mut t),
+                    Err(e) => Err(e),
+                };
+                match r {
+                    Ok(()) => self.send(rq, txid, 0, t.len() as u64, &t, None),
+                    Err(e) => self.fail(rq, txid, e),
+                }
+            }
+            _ => {
+                self.close_ep(endpoint);
+                self.fail(rq, txid, status::BAD_REQUEST);
+            }
+        }
+    }
+
+    fn rename(
+        &mut self,
+        node: B::Node,
+        old: &[&[u8]],
+        new: &[&[u8]],
+        exclusive: bool,
+    ) -> Result<(), i32> {
+        let (old_last, old_parents) = split_last(old)?;
+        let (new_last, new_parents) = split_last(new)?;
+        let from = self.backend.walk(node, old_parents)?;
+        let to = self.backend.walk(node, new_parents)?;
+        self.backend
+            .rename(node, from, old_last, to, new_last, exclusive)
+    }
+
+    fn stat_reply(&mut self, rq: Req, txid: u32, target: Result<B::Node, i32>) {
+        match target.and_then(|id| self.backend.stat(id)) {
+            Ok(s) => self.send(rq, txid, 0, s.size, &s.to_bytes(), None),
+            Err(e) => self.fail(rq, txid, e),
+        }
+    }
+
+    /// `READ`: the reply is built where it is, header first.
+    fn read(&mut self, rq: Req, txid: u32, key: u64, node: B::Node, offset: u64, len: usize) {
+        let mut out = match Self::reply_buf() {
+            Ok(o) => o,
+            Err(e) => return self.fail(rq, txid, e),
+        };
+        let Some(c) = self.link.conn_mut(key) else {
+            return;
+        };
+        if let Err(e) = self.backend.read(&mut c.ext, node, offset, len, &mut out) {
+            return self.fail(rq, txid, e);
+        }
+        let n = (out.len() - file::REPLY_HEADER) as u64;
+        Self::finish(&mut out, txid, n);
+        if self.reply_built(rq, out, None) {
+            if let Some(c) = self.link.conn_mut(key) {
+                self.backend.after_read(&mut c.ext, node, offset, n);
+            }
+        }
+    }
+
+    /// `READDIR`: the entries go into the reply as they come, as many as `b` (the page's bytes) allows, and the listing's one buffer is the reply.
+    fn read_dir(&mut self, rq: Req, txid: u32, node: B::Node, cookie: Option<&[u8]>, b: u64) {
+        // (a page is at most this many entries: what is gathered at once)
+        const PAGE_ENTRIES: usize = 128;
+        let max = file::REPLY_HEADER + file::dir_page(b);
+        let mut out = match Self::reply_buf() {
+            Ok(o) => o,
+            Err(e) => return self.fail(rq, txid, e),
+        };
+        let (mut count, mut refused) = (0u64, false);
+        let listed =
+            self.backend.read_dir(
+                node,
+                cookie,
+                PAGE_ENTRIES,
+                &mut |name, k| match file::push_entry(
+                    &mut out,
+                    max,
+                    k == Kind::Dir,
+                    k == Kind::Symlink,
+                    name,
+                ) {
+                    Ok(true) => {
+                        count += 1;
+                        true
+                    }
+                    Ok(false) => false,
+                    Err(_) => {
+                        refused = true;
+                        false
+                    }
+                },
+            );
+        match listed {
+            Ok(()) if refused => self.fail(rq, txid, no_memory()),
+            Ok(()) => {
+                Self::finish(&mut out, txid, count);
+                self.reply_built(rq, out, None);
+            }
+            Err(e) => self.fail(rq, txid, e),
+        }
+    }
+
+    /// `ATTR_LIST`: the names after the cookie that fit one reply; `a` says whether more remain.
+    fn attr_list(&mut self, rq: Req, txid: u32, node: B::Node, after: &[u8]) {
+        let mut out = match Self::reply_buf() {
+            Ok(o) => o,
+            Err(e) => return self.fail(rq, txid, e),
+        };
+        let (mut more, mut refused) = (false, false);
+        let listed = self.backend.attr_list(node, after, &mut |name| {
+            if out.len() - file::REPLY_HEADER + 2 + name.len() > file::MAX_IO {
+                more = true;
+                return false;
+            }
+            let put = out
+                .try_extend_from_slice(&(name.len() as u16).to_le_bytes())
+                .and_then(|()| out.try_extend_from_slice(name));
+            if put.is_err() {
+                refused = true;
+                return false;
+            }
+            true
+        });
+        match listed {
+            Ok(()) if refused => self.fail(rq, txid, no_memory()),
+            Ok(()) => {
+                Self::finish(&mut out, txid, u64::from(more));
+                self.reply_built(rq, out, None);
+            }
+            Err(e) => self.fail(rq, txid, e),
+        }
+    }
+
+    /// `QUERY`: the backend runs it and hands the result over once; it is packed into the reply.
+    fn query(&mut self, rq: Req, txid: u32, node: B::Node, q: &file::Query<'_>) {
+        let mut built: Option<(u64, FVec<u8>)> = None;
+        let r = self.backend.query(node, q, &mut |res| {
+            let mut out = Self::reply_buf()?;
+            let hits = res.hits;
+            let (mut n, mut wrote) =
+                file::encode_hits_into(&mut out, hits.iter(), res.resume, file::MAX_IO)
+                    .map_err(nm)?;
+            if n == 0 && !hits.is_empty() && res.resume.is_some() {
+                // (room kept for the resume record must not make a hit that fits alone too big: the last hit is the cursor)
+                out.truncate(file::REPLY_HEADER);
+                (n, wrote) = file::encode_hits_into(&mut out, hits.iter(), None, file::MAX_IO)
+                    .map_err(nm)?;
+            }
+            if n == 0 && !hits.is_empty() {
+                // one hit (a very long path) does not fit a reply: say so instead of `more` forever (T117 11)
+                return Err(Status::TooBig.code());
+            }
+            let more = res.more || n < hits.len();
+            let mut a = u64::from(more) * file::query_reply::MORE;
+            if wrote {
+                a |= file::query_reply::RESUME;
+            }
+            built = Some((a, out));
+            Ok(())
+        });
+        match (r, built) {
+            (Ok(()), Some((a, mut out))) => {
+                Self::finish(&mut out, txid, a);
+                self.reply_built(rq, out, None);
+            }
+            (Ok(()), None) => self.fail(rq, txid, status::BAD_REQUEST),
+            (Err(e), _) => self.fail(rq, txid, e),
+        }
+    }
+
+    /// Open (or clone, with an empty `path`) a node and bind `endpoint` to it. Returns the kind byte (1 file, 2 directory, 3 symlink) or a status.
+    /// `account_file_bytes` is `Some` for an `ACCOUNT` request.
+    #[allow(clippy::too_many_arguments)]
+    fn open(
+        &mut self,
+        key: u64,
+        account: AccountId,
+        dir: B::Node,
+        dir_rights: u32,
+        path: &[u8],
+        fl: u16,
+        want: u32,
+        same_rights: bool,
+        account_file_bytes: Option<u32>,
+        endpoint: Option<u64>,
+    ) -> Result<u8, i32> {
+        let Some(endpoint) = endpoint else {
+            return Err(status::BAD_REQUEST);
+        };
+        self.backend.changed(dir);
+        // (what the new connection keeps for the backend: made first, and given back on every refusal)
+        let Some(parent) = self.link.conn(key) else {
+            return Err(status::BAD_REQUEST);
+        };
+        let ext = self.backend.child_ext(&parent.ext, account_file_bytes)?;
+        match self.open_node(
+            account,
+            dir,
+            dir_rights,
+            path,
+            fl,
+            want,
+            same_rights,
+            ext,
+            endpoint,
+        ) {
+            Ok(kind) => Ok(kind),
+            Err(OpenErr::Before(st)) => {
+                self.backend.drop_ext(ext);
+                Err(st)
+            }
+            // (a connection that was made and then ended gave its state back with it)
+            Err(OpenErr::After(st)) => {
+                // (after a miss the request is run again, and the endpoint is the connection's no more: the rerun finds it closed with the connection, as before)
+                self.endpoint_ended = !self.backend.missed();
+                Err(st)
+            }
+        }
+    }
+
+    /// The part of an open that follows the state's making: the checks, the node, the connection, the truncate.
+    #[allow(clippy::too_many_arguments)]
+    fn open_node(
+        &mut self,
+        account: AccountId,
+        dir: B::Node,
+        dir_rights: u32,
+        path: &[u8],
+        fl: u16,
+        want: u32,
+        same_rights: bool,
+        ext: B::Ext,
+        endpoint: u64,
+    ) -> Result<u8, OpenErr> {
+        let denied = Status::AccessDenied.code();
+        // The connection limit comes first: nothing may be created or truncated for an open that is going to be refused.
+        match self.link.admit(account) {
+            Ok(()) => {}
+            Err(Refuse::NoMemory) => return Err(OpenErr::Before(no_memory())),
+            Err(_) => return Err(OpenErr::Before(status::QUOTA)),
+        }
+        // A clone (or an open of an empty path) names the node it is on: no flag applies.
+        let fl = if path.is_empty() { 0 } else { fl };
+        let (target, created_new) = if path.is_empty() {
+            (dir, false)
+        } else {
+            let comps = components(path)?;
+            let (last, parents) = split_last(&comps)?;
+            let follow = fl & flags::NOFOLLOW == 0 && fl & flags::EXCLUSIVE == 0;
+            if self.link_on_path(dir, &comps, follow) {
+                return Err(status::SYMLINK.into());
+            }
+            let parent = self.backend.walk(dir, parents)?;
+            match self.backend.lookup(parent, last) {
+                Ok(id) => {
+                    if fl & flags::CREATE != 0 && fl & flags::EXCLUSIVE != 0 {
+                        return Err(status::EXISTS.into());
+                    }
+                    (id, false)
+                }
+                Err(st) if st == status::NOT_FOUND && fl & flags::CREATE != 0 => {
+                    if dir_rights & pr::CREATE == 0 {
+                        return Err(denied.into());
+                    }
+                    (self.backend.create_file(parent, last)?, true)
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let kind = self.backend.kind(target)?;
+        let is_dir = kind == Kind::Dir;
+        if fl & flags::DIRECTORY != 0 && !is_dir {
+            return Err(self.undo(dir, path, created_new, status::NOT_DIRECTORY));
+        }
+        if is_dir && fl & flags::DIRECTORY == 0 && !path.is_empty() {
+            return Err(self.undo(dir, path, created_new, status::IS_DIRECTORY));
+        }
+        // Asking to write something read-only is refused (rights only shrink, and a read-only node never grants WRITE or CREATE).
+        let readonly = self.backend.is_readonly(target);
+        if !same_rights && readonly && want & (pr::WRITE | pr::CREATE) != 0 {
+            return Err(self.undo(dir, path, created_new, denied));
+        }
+        if !same_rights && !is_dir && want & (pr::ENUMERATE | pr::CREATE) != 0 {
+            return Err(self.undo(dir, path, created_new, status::BAD_REQUEST));
+        }
+        if fl & flags::TRUNCATE != 0 && (is_dir || want & pr::WRITE == 0) {
+            return Err(self.undo(dir, path, created_new, status::BAD_REQUEST));
+        }
+        let key = match self.add_conn(account, endpoint, target, want, is_dir, ext) {
+            Ok(key) => key,
+            Err(Refuse::NoMemory) => return Err(self.undo(dir, path, created_new, no_memory())),
+            Err(Refuse::Quota) => return Err(self.undo(dir, path, created_new, status::QUOTA)),
+            // not something the port can watch (an event or a VMO passed as the "endpoint")
+            Err(_) => return Err(self.undo(dir, path, created_new, status::BAD_REQUEST)),
+        };
+        // Truncate last: nothing destructive happens unless the open succeeds.
+        if fl & flags::TRUNCATE != 0 {
+            if let Err(st) = self.backend.set_size(target, 0) {
+                self.close_conn(key);
+                return Err(OpenErr::After(st));
+            }
+        }
+        Ok(kind_byte(kind))
+    }
+
+    /// A node made for an open that is refused must not linger.
+    fn undo(&mut self, dir: B::Node, path: &[u8], created: bool, st: i32) -> OpenErr {
+        if created {
+            if let Ok(comps) = components(path) {
+                if let Some((last, parents)) = comps.split_last() {
+                    if let Ok(p) = self.backend.walk(dir, parents) {
+                        let _ = self.backend.unlink(p, last);
+                    }
+                }
+            }
+        }
+        OpenErr::Before(st)
+    }
+}
+
+/// Why an open failed: before a connection took the state it made (the state goes back), or after (it went with the connection).
+enum OpenErr {
+    Before(i32),
+    After(i32),
+}
+
+impl From<i32> for OpenErr {
+    fn from(st: i32) -> OpenErr {
+        OpenErr::Before(st)
+    }
+}
+
+/// Read a flag and clear it.
+fn std_take(f: &mut bool) -> bool {
+    core::mem::replace(f, false)
+}

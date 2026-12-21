@@ -1,0 +1,726 @@
+//! The host fixture of the protocol tests: a model of the runtime's connection table (`Model`) and a backend over the pure `memfs` tree (`MemBackend`),
+//! the same data layer `memfsd` serves, with no VMOs and no owners. The backend can also be told to miss, as `fsd`'s block cache does.
+
+#![allow(dead_code)]
+
+use fileserver::{Backend, Conn, Kind, Outcome, QueryOut, Req, Sent, Server, Token, Transport};
+use proto::file::{self, op, rights as pr, status, StatInfo};
+use std::collections::{BTreeMap, BTreeSet};
+use svc::{AccountId, Accounts, Limits, Refuse};
+
+pub use falloc::FVec;
+
+/// The runtime's `Core`, as far as the handler uses it. Channels numbered `BAD_CHANNEL` and above are not a channel end the port can watch.
+pub const BAD_CHANNEL: u64 = 1 << 40;
+
+pub struct Model {
+    pub accounts: Accounts,
+    pub conns: BTreeMap<u64, (AccountId, Conn<u32, ()>)>,
+    pub closed: Vec<Conn<u32, ()>>,
+    pub replies: Vec<(Req, Vec<u8>, Option<u64>)>,
+    pub closed_handles: BTreeSet<u64>,
+    pub parked_keys: BTreeSet<u64>,
+    pub last_key: u64,
+    next_key: u64,
+}
+
+impl Model {
+    pub fn new() -> Model {
+        Model {
+            accounts: Accounts::new(Limits::NONE).unwrap(),
+            conns: BTreeMap::new(),
+            closed: Vec::new(),
+            replies: Vec::new(),
+            closed_handles: BTreeSet::new(),
+            parked_keys: BTreeSet::new(),
+            last_key: 0,
+            next_key: 1,
+        }
+    }
+}
+
+impl Transport<Conn<u32, ()>> for Model {
+    fn conn(&self, key: u64) -> Option<&Conn<u32, ()>> {
+        self.conns.get(&key).map(|(_, c)| c)
+    }
+
+    fn conn_mut(&mut self, key: u64) -> Option<&mut Conn<u32, ()>> {
+        self.conns.get_mut(&key).map(|(_, c)| c)
+    }
+
+    fn account_of(&self, key: u64) -> Option<AccountId> {
+        self.conns.get(&key).map(|(a, _)| *a)
+    }
+
+    fn admit(&mut self, account: AccountId) -> Result<(), Refuse> {
+        if self.accounts.would_admit_conn(account) {
+            Ok(())
+        } else {
+            Err(Refuse::Quota)
+        }
+    }
+
+    fn open_account(&mut self, parent: AccountId, limits: Limits) -> Result<AccountId, Refuse> {
+        self.accounts.open(parent, limits)
+    }
+
+    fn close_account(&mut self, account: AccountId) {
+        let _ = self.accounts.close(account);
+    }
+
+    fn try_add_conn(
+        &mut self,
+        ch: u64,
+        account: AccountId,
+        conn: Conn<u32, ()>,
+    ) -> Result<u64, Refuse> {
+        if ch >= BAD_CHANNEL {
+            return Err(Refuse::Invalid);
+        }
+        self.accounts.charge_conn(account)?;
+        let key = self.next_key;
+        self.next_key += 1;
+        self.conns.insert(key, (account, conn));
+        self.last_key = key;
+        Ok(key)
+    }
+
+    fn close_conn(&mut self, key: u64) {
+        if let Some((a, c)) = self.conns.remove(&key) {
+            self.accounts.release_conn(a);
+            self.accounts.reap(a);
+            self.closed.push(c);
+        }
+        self.parked_keys.remove(&key);
+    }
+
+    fn pop_closed(&mut self) -> Option<Conn<u32, ()>> {
+        self.closed.pop()
+    }
+
+    fn reply(&mut self, rq: Req, bytes: FVec<u8>, handle: Option<u64>) -> Sent {
+        self.replies.push((rq, bytes.to_vec(), handle));
+        Sent::Sent
+    }
+
+    fn close_handle(&mut self, handle: u64) {
+        self.closed_handles.insert(handle);
+    }
+
+    fn park(&mut self, key: u64) {
+        self.parked_keys.insert(key);
+    }
+
+    fn resume(&mut self, key: u64) {
+        self.parked_keys.remove(&key);
+    }
+}
+
+/// The wire status of a failure of the tree, as `memfsd` answers it.
+pub fn err_status(e: memfs::Error, name_len: usize) -> i32 {
+    use memfs::Error as E;
+    match e {
+        E::NotFound => status::NOT_FOUND,
+        E::Exists => status::EXISTS,
+        E::NotEmpty => status::NOT_EMPTY,
+        E::IsDirectory => status::IS_DIRECTORY,
+        E::NotDirectory => status::NOT_DIRECTORY,
+        E::Quota => status::QUOTA,
+        E::NoMemory => abi::status::Status::NoMemory.code(),
+        E::TooBig => abi::status::Status::TooBig.code(),
+        E::ReadOnly => abi::status::Status::AccessDenied.code(),
+        E::BadName if name_len > file::MAX_COMPONENT => status::NAME_TOO_LONG,
+        E::BadEncoding => status::BAD_NAME,
+        E::BadName | E::BadRange | E::Invalid => status::BAD_REQUEST,
+        E::NoAttr => status::NO_ATTR,
+        E::NoIndex => status::NO_INDEX,
+        E::BadValue => status::BAD_VALUE,
+        E::BadTarget => status::BAD_TARGET,
+        E::Busy => abi::status::Status::BadState.code(),
+    }
+}
+
+fn kind_of(k: memfs::Kind) -> Kind {
+    match k {
+        memfs::Kind::Dir => Kind::Dir,
+        memfs::Kind::Symlink => Kind::Symlink,
+        _ => Kind::File,
+    }
+}
+
+/// The handle `get_vmo` hands out (a made-up number: the model has no kernel).
+pub const VMO_HANDLE: u64 = 7777;
+
+/// The tree under test, and the simulation of a storage that misses.
+pub struct MemBackend {
+    pub fs: memfs::Fs,
+    /// Answer `NOT_SUPPORTED` for attributes, indexes and queries (a server without them).
+    pub bare: bool,
+    /// The next attempts miss (`fsd`'s cache): they say nothing, change nothing, and wait for the wait `miss_wait` says.
+    pub miss: bool,
+    pub miss_wait: u64,
+    missed_now: bool,
+    /// Parked requests by the wait they have: the backend's own table, looked up by the event of the wait.
+    pub waits: BTreeMap<u64, Token>,
+    pub begins: u32,
+    pub changed: Vec<u32>,
+    pub reads_after: Vec<(u32, u64, u64)>,
+    pub closed_conns: u32,
+}
+
+impl MemBackend {
+    pub fn new() -> MemBackend {
+        MemBackend {
+            fs: memfs::Fs::new(memfs::Limits::default()),
+            bare: false,
+            miss: false,
+            miss_wait: 0,
+            missed_now: false,
+            waits: BTreeMap::new(),
+            begins: 0,
+            changed: Vec::new(),
+            reads_after: Vec::new(),
+            closed_conns: 0,
+        }
+    }
+
+    fn live(&self) -> Result<(), i32> {
+        if self.missed_now {
+            Err(status::IO_ERROR)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Backend for MemBackend {
+    type Node = u32;
+    type Ext = ();
+    type Wait = u64;
+
+    fn begin(&mut self, _runs: u32) {
+        self.begins += 1;
+        // (the miss is the attempt's first read: everything after it fails and says nothing)
+        self.missed_now = self.miss;
+    }
+
+    fn end(&mut self, _runs: u32) -> Option<u64> {
+        std::mem::take(&mut self.missed_now).then_some(self.miss_wait)
+    }
+
+    fn park(&mut self, token: Token, wait: u64) {
+        self.waits.insert(wait, token);
+    }
+
+    fn before_reply(&mut self) -> Outcome {
+        if self.miss {
+            self.missed_now = true;
+        }
+        if self.missed_now {
+            Outcome::Suspend
+        } else {
+            Outcome::Proceed
+        }
+    }
+
+    fn missed(&mut self) -> bool {
+        self.missed_now
+    }
+
+    fn changed(&mut self, node: u32) {
+        self.changed.push(node);
+    }
+
+    fn child_ext(&mut self, _parent: &(), _account_file_bytes: Option<u32>) -> Result<(), i32> {
+        Ok(())
+    }
+
+    fn conn_added(&mut self, node: u32) {
+        let _ = self.fs.retain(node);
+    }
+
+    fn conn_closed(&mut self, conn: Conn<u32, ()>) {
+        self.closed_conns += 1;
+        self.fs.release(conn.node);
+    }
+
+    fn kind(&mut self, node: u32) -> Result<Kind, i32> {
+        self.fs
+            .kind(node)
+            .map(kind_of)
+            .map_err(|e| err_status(e, 0))
+    }
+
+    fn lookup(&mut self, dir: u32, name: &[u8]) -> Result<u32, i32> {
+        self.fs
+            .lookup(dir, name)
+            .map_err(|e| err_status(e, name.len()))
+    }
+
+    fn walk(&mut self, root: u32, comps: &[&[u8]]) -> Result<u32, i32> {
+        self.fs.walk(root, comps).map_err(|e| err_status(e, 0))
+    }
+
+    fn read_link(&mut self, node: u32, out: &mut FVec<u8>) -> Result<(), i32> {
+        let t = self.fs.read_link(node).map_err(|e| err_status(e, 0))?;
+        out.try_extend_from_slice(&t).map_err(|_| -5)
+    }
+
+    fn create_file(&mut self, dir: u32, name: &[u8]) -> Result<u32, i32> {
+        self.live()?;
+        self.fs
+            .create_file(dir, name)
+            .map_err(|e| err_status(e, name.len()))
+    }
+
+    fn mkdir(&mut self, dir: u32, name: &[u8]) -> Result<(), i32> {
+        self.live()?;
+        self.fs
+            .mkdir(dir, name)
+            .map(|_| ())
+            .map_err(|e| err_status(e, name.len()))
+    }
+
+    fn unlink(&mut self, dir: u32, name: &[u8]) -> Result<(), i32> {
+        self.live()?;
+        self.fs
+            .unlink(dir, name)
+            .map_err(|e| err_status(e, name.len()))
+    }
+
+    fn rename(
+        &mut self,
+        _root: u32,
+        from: u32,
+        from_name: &[u8],
+        to: u32,
+        to_name: &[u8],
+        exclusive: bool,
+    ) -> Result<(), i32> {
+        self.live()?;
+        let r = if exclusive {
+            self.fs.rename_noreplace(from, from_name, to, to_name)
+        } else {
+            self.fs.rename(from, from_name, to, to_name)
+        };
+        r.map_err(|e| err_status(e, from_name.len().max(to_name.len())))
+    }
+
+    fn symlink(&mut self, root: u32, dir: u32, name: &[u8], target: &[u8]) -> Result<(), i32> {
+        self.live()?;
+        self.fs
+            .symlink(dir, name, target, root)
+            .map(|_| ())
+            .map_err(|e| err_status(e, name.len()))
+    }
+
+    fn is_readonly(&mut self, node: u32) -> bool {
+        self.fs.is_readonly(node).unwrap_or(true)
+    }
+
+    fn read_dir(
+        &mut self,
+        dir: u32,
+        cookie: Option<&[u8]>,
+        max: usize,
+        visit: &mut dyn FnMut(&[u8], Kind) -> bool,
+    ) -> Result<(), i32> {
+        let mut going = true;
+        let r = self.fs.read_dir_visit(dir, cookie, max, |name, k| {
+            if going {
+                going = visit(name, kind_of(k));
+            }
+            Ok(())
+        });
+        r.map_err(|e| err_status(e, 0))
+    }
+
+    fn stat(&mut self, node: u32) -> Result<StatInfo, i32> {
+        let fs = &self.fs;
+        let e = |e| err_status(e, 0);
+        let attr = |name: &[u8]| fs.attr_get(node, name).ok().map(|(_, v)| v);
+        Ok(StatInfo {
+            kind: fileserver::kind_byte(kind_of(fs.kind(node).map_err(e)?)),
+            size: fs.size(node).map_err(e)?,
+            mtime: fs.mtime(node).map_err(e)?,
+            mode: file::attr_u32(attr(file::ATTR_POSIX_MODE).as_deref()),
+            uid: file::attr_u32(attr(file::ATTR_POSIX_UID).as_deref()),
+            gid: file::attr_u32(attr(file::ATTR_POSIX_GID).as_deref()),
+        })
+    }
+
+    fn size(&mut self, node: u32) -> Result<u64, i32> {
+        self.fs.size(node).map_err(|e| err_status(e, 0))
+    }
+
+    fn set_size(&mut self, node: u32, size: u64) -> Result<(), i32> {
+        self.live()?;
+        self.fs.set_size(node, size).map_err(|e| err_status(e, 0))
+    }
+
+    fn read(
+        &mut self,
+        _ext: &mut (),
+        node: u32,
+        offset: u64,
+        len: usize,
+        out: &mut FVec<u8>,
+    ) -> Result<(), i32> {
+        let data = self
+            .fs
+            .read(node, offset, len)
+            .map_err(|e| err_status(e, 0))?;
+        out.try_extend_from_slice(&data).map_err(|_| -5)
+    }
+
+    fn after_read(&mut self, _ext: &mut (), node: u32, offset: u64, n: u64) {
+        self.reads_after.push((node, offset, n));
+    }
+
+    fn write(&mut self, node: u32, offset: u64, data: &[u8]) -> Result<usize, i32> {
+        self.live()?;
+        self.fs
+            .write(node, offset, data)
+            .map_err(|e| err_status(e, 0))
+    }
+
+    fn append(&mut self, node: u32, data: &[u8]) -> Result<(u64, usize), i32> {
+        self.live()?;
+        let at = self.fs.size(node).map_err(|e| err_status(e, 0))?;
+        let n = self
+            .fs
+            .write(node, at, data)
+            .map_err(|e| err_status(e, 0))?;
+        Ok((at, n))
+    }
+
+    fn get_vmo(&mut self, node: u32, _conn_rights: u32) -> Result<(u64, u64), i32> {
+        match self.fs.kind(node) {
+            Ok(memfs::Kind::File) => Ok((VMO_HANDLE, self.fs.size(node).unwrap_or(0))),
+            Ok(_) => Err(status::BAD_REQUEST),
+            Err(e) => Err(err_status(e, 0)),
+        }
+    }
+
+    fn attr_set(&mut self, node: u32, ty: u8, name: &[u8], value: &[u8]) -> Result<(), i32> {
+        if self.bare {
+            return Err(abi::status::Status::NotSupported.code());
+        }
+        let Some(ty) = memfs::AttrType::from_code(ty) else {
+            return Err(status::BAD_VALUE);
+        };
+        self.fs
+            .attr_set(node, name, ty, value)
+            .map_err(|e| err_status(e, name.len()))
+    }
+
+    fn attr_get(&mut self, node: u32, name: &[u8], out: &mut FVec<u8>) -> Result<u8, i32> {
+        if self.bare {
+            return Err(abi::status::Status::NotSupported.code());
+        }
+        let (ty, v) = self
+            .fs
+            .attr_get(node, name)
+            .map_err(|e| err_status(e, name.len()))?;
+        out.try_extend_from_slice(&v).map_err(|_| -5)?;
+        Ok(ty as u8)
+    }
+
+    fn attr_remove(&mut self, node: u32, name: &[u8]) -> Result<(), i32> {
+        if self.bare {
+            return Err(abi::status::Status::NotSupported.code());
+        }
+        self.fs
+            .attr_remove(node, name)
+            .map_err(|e| err_status(e, name.len()))
+    }
+
+    fn attr_list(
+        &mut self,
+        node: u32,
+        after: &[u8],
+        visit: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<(), i32> {
+        if self.bare {
+            return Err(abi::status::Status::NotSupported.code());
+        }
+        let names = self.fs.attr_list(node).map_err(|e| err_status(e, 0))?;
+        for n in names
+            .iter()
+            .filter(|n| after.is_empty() || n.as_slice() > after)
+        {
+            if !visit(n) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn make_index(&mut self, ty: u8, name: &[u8]) -> Result<(), i32> {
+        if self.bare {
+            return Err(abi::status::Status::NotSupported.code());
+        }
+        let Some(ty) = memfs::AttrType::from_code(ty) else {
+            return Err(status::BAD_VALUE);
+        };
+        self.fs
+            .make_index(name, ty)
+            .map_err(|e| err_status(e, name.len()))
+    }
+
+    fn query(
+        &mut self,
+        node: u32,
+        q: &file::Query<'_>,
+        emit: &mut dyn FnMut(QueryOut<'_>) -> Result<(), i32>,
+    ) -> Result<(), i32> {
+        if self.bare {
+            return Err(abi::status::Status::NotSupported.code());
+        }
+        let term = match q.term {
+            file::QueryTerm::Eq(v) => memfs::Term::Eq(v.to_vec()),
+            file::QueryTerm::Range { lo, hi } => memfs::Term::Range {
+                lo: lo.map(<[u8]>::to_vec),
+                hi: hi.map(<[u8]>::to_vec),
+            },
+        };
+        let max = usize::try_from(q.max).unwrap_or(usize::MAX);
+        let r = self
+            .fs
+            .query(
+                node,
+                q.index,
+                &term,
+                q.after.map(|(k, id)| (k, id as u32)),
+                max,
+            )
+            .map_err(|e| err_status(e, 0))?;
+        let hits: Vec<file::QueryHit<'_>> = r
+            .hits
+            .iter()
+            .map(|h| file::QueryHit {
+                key: &h.key,
+                id: u64::from(h.id),
+                path: &h.path,
+            })
+            .collect();
+        let resume = r
+            .resume
+            .as_ref()
+            .map(|(k, id)| (k.as_slice(), u64::from(*id)));
+        emit(QueryOut {
+            hits: &hits,
+            resume,
+            more: r.more,
+        })
+    }
+}
+
+pub type Srv = Server<MemBackend, Model>;
+
+/// A reply, decoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rep {
+    pub txid: u32,
+    pub status: i32,
+    pub a: u64,
+    pub payload: Vec<u8>,
+    pub handle: Option<u64>,
+}
+
+/// The server with the tree the table's cases run on, and a connection of each kind to it.
+///
+/// ```text
+/// /dir/            (a directory)      /dir/inner  (a file "in")
+/// /file            "hello world"      /link  -> "file"     /ro  "ro" (read-only)
+/// ```
+pub struct Fixture {
+    pub srv: Srv,
+    pub root: u64,
+    /// `/dir` with READ, WRITE, ENUMERATE and CREATE.
+    pub dir: u64,
+    /// `/dir` with READ only.
+    pub dir_r: u64,
+    /// `/dir` with WRITE, ENUMERATE and CREATE, not READ.
+    pub dir_nr: u64,
+    /// `/file` with READ and WRITE; READ only; WRITE only; no right.
+    pub file_rw: u64,
+    pub file_r: u64,
+    pub file_w: u64,
+    pub file_none: u64,
+    pub ro: u64,
+    next_txid: u32,
+    next_ch: u64,
+}
+
+pub const ALL_BUT_PUBLISH: u32 = pr::READ | pr::WRITE | pr::ENUMERATE | pr::CREATE;
+
+impl Fixture {
+    pub fn new() -> Fixture {
+        Self::with(MemBackend::new())
+    }
+
+    pub fn with(mut b: MemBackend) -> Fixture {
+        let dir = b.fs.mkdir(memfs::ROOT, b"dir").unwrap();
+        let inner = b.fs.create_file(dir, b"inner").unwrap();
+        b.fs.write(inner, 0, b"in").unwrap();
+        let file = b.fs.create_file(memfs::ROOT, b"file").unwrap();
+        b.fs.write(file, 0, b"hello world").unwrap();
+        b.fs.symlink(memfs::ROOT, b"link", b"file", memfs::ROOT)
+            .unwrap();
+        let ro = b.fs.create_file(memfs::ROOT, b"ro").unwrap();
+        b.fs.write(ro, 0, b"ro").unwrap();
+        b.fs.set_readonly(ro).unwrap();
+        let mut srv = Server::new(b, Model::new());
+        let conn = |srv: &mut Srv, node: u32, rights: u32, is_dir: bool| {
+            srv.add_conn(
+                svc::ROOT,
+                100 + u64::from(node) + u64::from(rights) * 1000,
+                node,
+                rights,
+                is_dir,
+                (),
+            )
+            .unwrap()
+        };
+        let root = conn(&mut srv, memfs::ROOT, pr::ALL, true);
+        let dir_w = conn(&mut srv, dir, ALL_BUT_PUBLISH, true);
+        let dir_r = conn(&mut srv, dir, pr::READ, true);
+        let dir_nr = conn(&mut srv, dir, pr::WRITE | pr::ENUMERATE | pr::CREATE, true);
+        let file_rw = conn(&mut srv, file, pr::READ | pr::WRITE, false);
+        let file_r = conn(&mut srv, file, pr::READ, false);
+        let file_w = conn(&mut srv, file, pr::WRITE, false);
+        let file_none = conn(&mut srv, file, 0, false);
+        let ro_c = conn(&mut srv, ro, pr::READ, false);
+        Fixture {
+            srv,
+            root,
+            dir: dir_w,
+            dir_r,
+            dir_nr,
+            file_rw,
+            file_r,
+            file_w,
+            file_none,
+            ro: ro_c,
+            next_txid: 1,
+            next_ch: 5000,
+        }
+    }
+
+    /// A channel number nobody has used.
+    pub fn channel(&mut self) -> u64 {
+        self.next_ch += 1;
+        self.next_ch
+    }
+
+    /// Send a request on `key` and take the one reply it brings (`None`: it said nothing).
+    #[allow(clippy::too_many_arguments)]
+    pub fn call(
+        &mut self,
+        key: u64,
+        op: u16,
+        flags: u16,
+        rights: u32,
+        a: u64,
+        b: u64,
+        payload: &[u8],
+        handle: Option<u64>,
+    ) -> Option<Rep> {
+        let txid = self.next_txid;
+        self.next_txid += 1;
+        let msg = file::Request {
+            txid,
+            op,
+            flags,
+            rights,
+            a,
+            b,
+            payload,
+        }
+        .encode()
+        .unwrap();
+        self.raw(key, &msg, handle)
+    }
+
+    /// Send the bytes of a request.
+    pub fn raw(&mut self, key: u64, msg: &[u8], handle: Option<u64>) -> Option<Rep> {
+        self.srv.link.replies.clear();
+        self.srv.request(Req { key, rid: 0 }, msg, handle);
+        assert!(
+            self.srv.link.replies.len() <= 1,
+            "one request, at most one reply: {:?}",
+            self.srv.link.replies
+        );
+        let (_, bytes, handle) = self.srv.link.replies.pop()?;
+        let r = file::decode_reply(&bytes).expect("a well-formed reply");
+        Some(Rep {
+            txid: r.txid,
+            status: r.status,
+            a: r.a,
+            payload: r.payload.to_vec(),
+            handle,
+        })
+    }
+
+    pub fn ok(&mut self, key: u64, op: u16, a: u64, b: u64, payload: &[u8]) -> Rep {
+        let r = self
+            .call(key, op, 0, 0, a, b, payload, None)
+            .expect("a reply");
+        assert_eq!(r.status, 0, "op {op}: {r:?}");
+        r
+    }
+
+    /// Open `path` from `key`; the new connection's key, or the status.
+    pub fn open(&mut self, key: u64, path: &str, flags: u16, rights: u32) -> Result<u64, i32> {
+        let ch = self.channel();
+        let before = self.srv.link.conns.len();
+        let r = self
+            .call(
+                key,
+                op::OPEN,
+                flags,
+                rights,
+                0,
+                0,
+                path.as_bytes(),
+                Some(ch),
+            )
+            .expect("a reply");
+        if r.status == 0 {
+            assert!(
+                !self.srv.link.closed_handles.contains(&ch),
+                "a good open keeps its endpoint"
+            );
+            assert_eq!(self.srv.link.conns.len(), before + 1);
+            Ok(self.srv.link.last_key)
+        } else {
+            assert!(
+                self.srv.link.closed_handles.contains(&ch),
+                "a refused open closes its endpoint"
+            );
+            assert_eq!(self.srv.link.conns.len(), before);
+            Err(r.status)
+        }
+    }
+
+    pub fn names(&mut self, key: u64, cookie: &str, b: u64) -> (Vec<(u8, String)>, u64) {
+        let r = self.ok(key, op::READDIR, 0, b, cookie.as_bytes());
+        let list = file::decode_entries(&r.payload)
+            .unwrap()
+            .map(|e| {
+                (
+                    if e.is_dir {
+                        2
+                    } else if e.is_link {
+                        3
+                    } else {
+                        1
+                    },
+                    String::from_utf8(e.name.to_vec()).unwrap(),
+                )
+            })
+            .collect();
+        (list, r.a)
+    }
+}

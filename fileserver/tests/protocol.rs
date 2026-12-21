@@ -1,0 +1,1222 @@
+//! The file protocol, every operation with every right and every error, from one table (STR8).
+//!
+//! The table is written from S4-SPEC section 7 and `docs/reference/FILE-STATUS.md`, not from the handler: a row is a request on a kind of
+//! connection and what the spec says comes back. Each row runs on a fresh fixture (`common::Fixture`: a small tree and a connection of each kind to it),
+//! against the pure `memfs` tree behind the handler. The rows after the table are the protocol's sequences: a listing in pages, a refused open that
+//! leaves nothing behind, an account's limits.
+
+mod common;
+use abi::status::Status;
+use common::*;
+use fileserver::Transport;
+use proto::file::{self, flags as fl, op, rights as pr, status as st};
+
+#[derive(Clone, Copy, Debug)]
+enum On {
+    Root,
+    Dir,
+    DirR,
+    DirNr,
+    FileRw,
+    FileR,
+    FileW,
+    FileNone,
+    Ro,
+}
+
+/// What follows the header of a request: bytes as they are, or a payload built the way its operation builds it.
+#[derive(Clone, Copy)]
+enum P {
+    B(&'static [u8]),
+    /// `RENAME`: `a` is the old path's length.
+    Rename(&'static str, &'static str),
+    /// `SYMLINK`: `a` is the path's length.
+    Link(&'static str, &'static str),
+    /// `ATTR_SET`: type, name, value.
+    Attr(u8, &'static str, &'static [u8]),
+    /// `MAKE_INDEX`: type, name.
+    Index(u8, &'static str),
+}
+
+#[derive(Clone, Copy)]
+struct Case {
+    name: &'static str,
+    on: On,
+    op: u16,
+    flags: u16,
+    rights: u32,
+    a: u64,
+    b: u64,
+    payload: P,
+    /// The request carries an endpoint (a handle).
+    endpoint: bool,
+    status: i32,
+    /// The reply's `a`, when the row says one.
+    want_a: Option<u64>,
+    /// The reply's payload, when the row says one.
+    want_payload: Option<&'static [u8]>,
+}
+
+const DENIED: i32 = -3; // checked against `Status::AccessDenied` below
+const NOT_SUPPORTED: i32 = -4; // checked against `Status::NotSupported` below
+
+fn row(name: &'static str, on: On, op: u16) -> Case {
+    Case {
+        name,
+        on,
+        op,
+        flags: 0,
+        rights: 0,
+        a: 0,
+        b: 0,
+        payload: P::B(b""),
+        endpoint: false,
+        status: 0,
+        want_a: None,
+        want_payload: None,
+    }
+}
+
+impl Case {
+    fn flags(mut self, f: u16) -> Case {
+        self.flags = f;
+        self
+    }
+    fn rights(mut self, r: u32) -> Case {
+        self.rights = r;
+        self
+    }
+    fn a(mut self, a: u64) -> Case {
+        self.a = a;
+        self
+    }
+    fn b(mut self, b: u64) -> Case {
+        self.b = b;
+        self
+    }
+    fn pay(mut self, p: &'static str) -> Case {
+        self.payload = P::B(p.as_bytes());
+        self
+    }
+    fn p(mut self, p: P) -> Case {
+        self.payload = p;
+        self
+    }
+    fn ep(mut self) -> Case {
+        self.endpoint = true;
+        self
+    }
+    fn err(mut self, status: i32) -> Case {
+        self.status = status;
+        self
+    }
+    fn gives_a(mut self, a: u64) -> Case {
+        self.want_a = Some(a);
+        self
+    }
+    fn gives(mut self, p: &'static [u8]) -> Case {
+        self.want_payload = Some(p);
+        self
+    }
+}
+
+fn status_of(code: i32) -> i32 {
+    match code {
+        DENIED => Status::AccessDenied.code(),
+        NOT_SUPPORTED => Status::NotSupported.code(),
+        c => c,
+    }
+}
+
+const ELEVEN: [u8; 8] = 11u64.to_le_bytes();
+const RW: u32 = pr::READ | pr::WRITE;
+const LONG: &str = "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789";
+
+fn table() -> Vec<Case> {
+    use On::*;
+    vec![
+        // ---- Open ----
+        row("open a file", Root, op::OPEN)
+            .pay("file")
+            .rights(pr::READ)
+            .ep()
+            .gives_a(1),
+        row("open a nested file", Root, op::OPEN)
+            .pay("dir/inner")
+            .rights(pr::READ)
+            .ep()
+            .gives_a(1),
+        row("open a directory with DIRECTORY", Root, op::OPEN)
+            .pay("dir")
+            .flags(fl::DIRECTORY)
+            .rights(pr::READ)
+            .ep()
+            .gives_a(2),
+        row(
+            "open a directory without DIRECTORY is IS_DIRECTORY",
+            Root,
+            op::OPEN,
+        )
+        .pay("dir")
+        .rights(pr::READ)
+        .ep()
+        .err(st::IS_DIRECTORY),
+        row(
+            "open a file with DIRECTORY is NOT_DIRECTORY",
+            Root,
+            op::OPEN,
+        )
+        .pay("file")
+        .flags(fl::DIRECTORY)
+        .rights(pr::READ)
+        .ep()
+        .err(st::NOT_DIRECTORY),
+        row("open a missing name", Root, op::OPEN)
+            .pay("nothing")
+            .rights(pr::READ)
+            .ep()
+            .err(st::NOT_FOUND),
+        row("open below a missing directory", Root, op::OPEN)
+            .pay("nothing/x")
+            .rights(pr::READ)
+            .ep()
+            .err(st::NOT_FOUND),
+        row("open below a file", Root, op::OPEN)
+            .pay("file/x")
+            .rights(pr::READ)
+            .ep()
+            .err(st::NOT_DIRECTORY),
+        row("open with CREATE makes the file", Root, op::OPEN)
+            .pay("new")
+            .flags(fl::CREATE)
+            .rights(RW)
+            .ep()
+            .gives_a(1),
+        row(
+            "open with CREATE of an existing name opens it",
+            Root,
+            op::OPEN,
+        )
+        .pay("file")
+        .flags(fl::CREATE)
+        .rights(RW)
+        .ep()
+        .gives_a(1),
+        row(
+            "open with CREATE|EXCLUSIVE of an existing name",
+            Root,
+            op::OPEN,
+        )
+        .pay("file")
+        .flags(fl::CREATE | fl::EXCLUSIVE)
+        .rights(RW)
+        .ep()
+        .err(st::EXISTS),
+        row(
+            "open with CREATE needs CREATE on the connection",
+            DirR,
+            op::OPEN,
+        )
+        .pay("new")
+        .flags(fl::CREATE)
+        .rights(pr::READ)
+        .ep()
+        .err(DENIED),
+        row("open needs READ on the directory", DirNr, op::OPEN)
+            .pay("inner")
+            .rights(pr::READ)
+            .ep()
+            .err(DENIED),
+        row(
+            "open asks for no more than the connection has",
+            DirR,
+            op::OPEN,
+        )
+        .pay("inner")
+        .rights(RW)
+        .ep()
+        .err(DENIED),
+        row("open a read-only node for writing", Root, op::OPEN)
+            .pay("ro")
+            .rights(pr::WRITE)
+            .ep()
+            .err(DENIED),
+        row("open a read-only node for reading", Root, op::OPEN)
+            .pay("ro")
+            .rights(pr::READ)
+            .ep()
+            .gives_a(1),
+        row("open a file asking ENUMERATE", Root, op::OPEN)
+            .pay("file")
+            .rights(pr::ENUMERATE)
+            .ep()
+            .err(st::BAD_REQUEST),
+        row("open a file asking CREATE", Root, op::OPEN)
+            .pay("file")
+            .rights(pr::CREATE)
+            .ep()
+            .err(st::BAD_REQUEST),
+        row("open with TRUNCATE and WRITE", Root, op::OPEN)
+            .pay("file")
+            .flags(fl::TRUNCATE)
+            .rights(pr::WRITE)
+            .ep()
+            .gives_a(1),
+        row("open with TRUNCATE and no WRITE", Root, op::OPEN)
+            .pay("file")
+            .flags(fl::TRUNCATE)
+            .rights(pr::READ)
+            .ep()
+            .err(st::BAD_REQUEST),
+        row("open a directory with TRUNCATE", Root, op::OPEN)
+            .pay("dir")
+            .flags(fl::TRUNCATE | fl::DIRECTORY)
+            .rights(pr::WRITE)
+            .ep()
+            .err(st::BAD_REQUEST),
+        row("open the empty path is the node itself", Root, op::OPEN)
+            .rights(pr::READ)
+            .ep()
+            .gives_a(2),
+        row(
+            "open through a link in the middle stops the walk",
+            Root,
+            op::OPEN,
+        )
+        .pay("link/x")
+        .rights(pr::READ)
+        .ep()
+        .err(st::SYMLINK)
+        .gives_a(1)
+        .gives(b"file"),
+        row(
+            "open a link as the last component stops the walk",
+            Root,
+            op::OPEN,
+        )
+        .pay("link")
+        .rights(pr::READ)
+        .ep()
+        .err(st::SYMLINK)
+        .gives_a(1)
+        .gives(b"file"),
+        row("open a link with NOFOLLOW opens the link", Root, op::OPEN)
+            .pay("link")
+            .flags(fl::NOFOLLOW)
+            .rights(pr::READ)
+            .ep()
+            .gives_a(3),
+        row(
+            "open a link with EXCLUSIVE does not follow it",
+            Root,
+            op::OPEN,
+        )
+        .pay("link")
+        .flags(fl::CREATE | fl::EXCLUSIVE)
+        .rights(RW)
+        .ep()
+        .err(st::EXISTS),
+        row("open with a leading slash", Root, op::OPEN)
+            .pay("/file")
+            .rights(pr::READ)
+            .ep()
+            .err(st::BAD_REQUEST),
+        row("open with a dot-dot component", Root, op::OPEN)
+            .pay("dir/../file")
+            .rights(pr::READ)
+            .ep()
+            .err(st::BAD_REQUEST),
+        row("open with a component over 255 bytes", Root, op::OPEN)
+            .pay(LONG)
+            .rights(pr::READ)
+            .ep()
+            .err(st::NAME_TOO_LONG),
+        row("open with a control character in a name", Root, op::OPEN)
+            .p(P::B(b"a\x01b"))
+            .rights(pr::READ)
+            .ep()
+            .err(st::BAD_NAME),
+        row("open without an endpoint", Root, op::OPEN)
+            .pay("file")
+            .rights(pr::READ)
+            .err(st::BAD_REQUEST),
+        // ---- Clone and Account ----
+        row("clone a directory", Root, op::CLONE)
+            .rights(pr::READ)
+            .ep()
+            .gives_a(2),
+        row("clone a file connection", FileRw, op::CLONE)
+            .rights(pr::READ)
+            .ep()
+            .gives_a(1),
+        row(
+            "clone asks for no more than the connection has",
+            FileR,
+            op::CLONE,
+        )
+        .rights(RW)
+        .ep()
+        .err(DENIED),
+        row("clone ignores flags", Root, op::CLONE)
+            .flags(fl::CREATE | fl::TRUNCATE)
+            .rights(pr::READ)
+            .ep()
+            .gives_a(2),
+        row("account", Root, op::ACCOUNT)
+            .a(8 | 8 << 32)
+            .rights(pr::READ)
+            .ep()
+            .gives_a(2),
+        row(
+            "account asks for no more than the connection has",
+            DirR,
+            op::ACCOUNT,
+        )
+        .a(8)
+        .rights(RW)
+        .ep()
+        .err(DENIED),
+        row("account with held bytes over 32 bits", Root, op::ACCOUNT)
+            .b(1 << 32)
+            .rights(pr::READ)
+            .ep()
+            .err(st::BAD_REQUEST),
+        row(
+            "account with a file-bytes field of the wrong length",
+            Root,
+            op::ACCOUNT,
+        )
+        .p(P::B(b"abc"))
+        .rights(pr::READ)
+        .ep()
+        .err(st::BAD_REQUEST),
+        row(
+            "account with no room for its own first connection",
+            Root,
+            op::ACCOUNT,
+        )
+        .a(0)
+        .rights(pr::READ)
+        .ep()
+        .err(st::QUOTA),
+        // ---- framing ----
+        row("an operation nobody defines", Root, 99).err(st::BAD_REQUEST),
+        row("a handle on an operation that takes none", Root, op::MKDIR)
+            .pay("x")
+            .ep()
+            .err(st::BAD_REQUEST),
+        row(
+            "a directory operation on a file connection",
+            FileRw,
+            op::READDIR,
+        )
+        .err(st::NOT_DIRECTORY),
+        row("a file operation on a directory connection", Root, op::READ)
+            .b(1)
+            .err(st::IS_DIRECTORY),
+        // ---- ReadDir ----
+        row("readdir needs ENUMERATE", DirR, op::READDIR).err(DENIED),
+        row("readdir", Dir, op::READDIR).gives_a(1),
+        row("readdir with a cookie that is not a name", Dir, op::READDIR)
+            .pay("a/b")
+            .err(st::BAD_REQUEST),
+        // ---- Mkdir, Unlink, Rename ----
+        row("mkdir", Root, op::MKDIR).pay("new"),
+        row("mkdir of an existing name", Root, op::MKDIR)
+            .pay("dir")
+            .err(st::EXISTS),
+        row("mkdir needs WRITE", DirR, op::MKDIR)
+            .pay("new")
+            .err(DENIED),
+        row("mkdir with a slash in the name", Root, op::MKDIR)
+            .pay("a/b")
+            .err(st::BAD_REQUEST),
+        row("unlink a file", Root, op::UNLINK).pay("file"),
+        row("unlink a non-empty directory", Root, op::UNLINK)
+            .pay("dir")
+            .err(st::NOT_EMPTY),
+        row("unlink a missing name", Root, op::UNLINK)
+            .pay("nothing")
+            .err(st::NOT_FOUND),
+        row("unlink needs WRITE", DirR, op::UNLINK)
+            .pay("inner")
+            .err(DENIED),
+        row("rename", Root, op::RENAME).p(P::Rename("file", "moved")),
+        row("rename into a directory", Root, op::RENAME).p(P::Rename("file", "dir/moved")),
+        row("rename over a file replaces it", Root, op::RENAME).p(P::Rename("file", "dir/inner")),
+        row(
+            "rename with EXCLUSIVE onto an existing name",
+            Root,
+            op::RENAME,
+        )
+        .flags(fl::EXCLUSIVE)
+        .p(P::Rename("file", "link"))
+        .err(st::EXISTS),
+        row("rename with EXCLUSIVE onto a free name", Root, op::RENAME)
+            .flags(fl::EXCLUSIVE)
+            .p(P::Rename("file", "free")),
+        row("rename of a missing name", Root, op::RENAME)
+            .p(P::Rename("nothing", "x"))
+            .err(st::NOT_FOUND),
+        row("rename a directory below itself", Root, op::RENAME)
+            .p(P::Rename("dir", "dir/sub"))
+            .err(st::BAD_REQUEST),
+        row("rename with a length past the payload", Root, op::RENAME)
+            .a(999)
+            .pay("filefile")
+            .err(st::BAD_REQUEST),
+        row("rename needs WRITE", DirR, op::RENAME)
+            .p(P::Rename("inner", "x"))
+            .err(DENIED),
+        // ---- Stat, FStat, GetSize, SetSize ----
+        row("stat a file", Root, op::STAT).pay("file").gives_a(11),
+        row(
+            "stat the directory itself: its size is its entries",
+            Root,
+            op::STAT,
+        )
+        .gives_a(4),
+        row("stat a nested file", Root, op::STAT)
+            .pay("dir/inner")
+            .gives_a(2),
+        row("stat a missing name", Root, op::STAT)
+            .pay("nothing")
+            .err(st::NOT_FOUND),
+        row("stat a link stops the walk", Root, op::STAT)
+            .pay("link")
+            .err(st::SYMLINK)
+            .gives_a(1)
+            .gives(b"file"),
+        row("stat a link with NOFOLLOW", Root, op::STAT)
+            .pay("link")
+            .flags(fl::NOFOLLOW),
+        row("stat needs READ", DirNr, op::STAT)
+            .pay("inner")
+            .err(DENIED),
+        row("fstat", FileRw, op::FSTAT).gives_a(11),
+        row("fstat on a write-only connection", FileW, op::FSTAT).gives_a(11),
+        row("fstat with no right", FileNone, op::FSTAT).err(DENIED),
+        row("getsize", FileR, op::GETSIZE).gives_a(11),
+        row("getsize on a write-only connection", FileW, op::GETSIZE).gives_a(11),
+        row("getsize with no right", FileNone, op::GETSIZE).err(DENIED),
+        row("setsize", FileRw, op::SETSIZE).a(5),
+        row("setsize needs WRITE", FileR, op::SETSIZE)
+            .a(5)
+            .err(DENIED),
+        // ---- Read, Write, Append ----
+        row("read", FileR, op::READ)
+            .a(6)
+            .b(5)
+            .gives_a(5)
+            .gives(b"world"),
+        row("read the whole file", FileR, op::READ)
+            .a(0)
+            .b(100)
+            .gives_a(11)
+            .gives(b"hello world"),
+        row("read past the end", FileR, op::READ)
+            .a(100)
+            .b(10)
+            .gives_a(0)
+            .gives(b""),
+        row("read more than a message holds", FileR, op::READ)
+            .b(file::MAX_IO as u64 + 1)
+            .err(st::BAD_REQUEST),
+        row("read needs READ", FileW, op::READ).b(1).err(DENIED),
+        row("write", FileRw, op::WRITE).a(6).pay("there").gives_a(5),
+        row("write past the end", FileRw, op::WRITE)
+            .a(20)
+            .pay("x")
+            .gives_a(1),
+        row("write needs WRITE", FileR, op::WRITE)
+            .a(0)
+            .pay("x")
+            .err(DENIED),
+        row("write a read-only node's connection", Ro, op::WRITE)
+            .a(0)
+            .pay("x")
+            .err(DENIED),
+        row("append", FileRw, op::APPEND)
+            .pay("!")
+            .gives_a(1)
+            .gives(&ELEVEN),
+        row("append needs WRITE", FileR, op::APPEND)
+            .pay("!")
+            .err(DENIED),
+        row("data_vmo is not supported here", FileRw, op::DATA_VMO).err(NOT_SUPPORTED),
+        // ---- attributes ----
+        row("attr_set", FileRw, op::ATTR_SET).p(P::Attr(2, "x", &[1, 0, 0, 0, 0, 0, 0, 0])),
+        row("attr_set on a directory connection", Root, op::ATTR_SET).p(P::Attr(1, "x", b"text")),
+        row("attr_set needs WRITE", FileR, op::ATTR_SET)
+            .p(P::Attr(1, "x", b"v"))
+            .err(DENIED),
+        row("attr_set of an unknown type", FileRw, op::ATTR_SET)
+            .p(P::Attr(9, "x", b"v"))
+            .err(st::BAD_VALUE),
+        row(
+            "attr_set of a value that does not fit its type",
+            FileRw,
+            op::ATTR_SET,
+        )
+        .p(P::Attr(2, "x", b"short"))
+        .err(st::BAD_VALUE),
+        row("attr_set with a payload too short", FileRw, op::ATTR_SET)
+            .p(P::B(b""))
+            .err(st::BAD_REQUEST),
+        row("attr_get of a missing attribute", FileR, op::ATTR_GET)
+            .pay("x")
+            .err(st::NO_ATTR),
+        row("attr_get needs READ", FileW, op::ATTR_GET)
+            .pay("x")
+            .err(DENIED),
+        row(
+            "attr_remove of a missing attribute",
+            FileRw,
+            op::ATTR_REMOVE,
+        )
+        .pay("x")
+        .err(st::NO_ATTR),
+        row("attr_remove needs WRITE", FileR, op::ATTR_REMOVE)
+            .pay("x")
+            .err(DENIED),
+        row("attr_list of a node with none", FileR, op::ATTR_LIST)
+            .gives_a(0)
+            .gives(b""),
+        row("attr_list needs READ", FileW, op::ATTR_LIST).err(DENIED),
+        row("make_index", Root, op::MAKE_INDEX).p(P::Index(1, "tag")),
+        row("make_index of an unknown type", Root, op::MAKE_INDEX)
+            .p(P::Index(9, "tag"))
+            .err(st::BAD_VALUE),
+        row("make_index needs WRITE", DirR, op::MAKE_INDEX)
+            .p(P::Index(1, "tag"))
+            .err(DENIED),
+        row("make_index on a file connection", FileRw, op::MAKE_INDEX)
+            .p(P::Index(1, "tag"))
+            .err(st::NOT_DIRECTORY),
+        row("query of an index that does not exist", Root, op::QUERY)
+            .b(file::query_flags::EQ)
+            .p(P::B(b"\x03\x00tag\x01\x00x"))
+            .a(10)
+            .err(st::NO_INDEX),
+        row("query needs ENUMERATE", DirR, op::QUERY)
+            .b(file::query_flags::EQ)
+            .p(P::B(b"\x03\x00tag\x01\x00x"))
+            .a(10)
+            .err(DENIED),
+        row("query with flags no one defines", Root, op::QUERY)
+            .b(1 << 20)
+            .err(st::BAD_REQUEST),
+        // ---- GetVmo, Sync ----
+        row("getvmo", FileR, op::GETVMO).gives_a(0).gives(&ELEVEN),
+        row("getvmo needs READ", FileW, op::GETVMO).err(DENIED),
+        row("sync on a directory", Root, op::SYNC),
+        row("sync on a file", FileRw, op::SYNC),
+        // ---- Symlink, Readlink ----
+        row("symlink", Root, op::SYMLINK).p(P::Link("ln", "file")),
+        row("symlink in a directory", Root, op::SYMLINK).p(P::Link("dir/ln", "inner")),
+        row("symlink needs CREATE", DirR, op::SYMLINK)
+            .p(P::Link("ln", "file"))
+            .err(DENIED),
+        row(
+            "symlink that climbs above the connection",
+            Root,
+            op::SYMLINK,
+        )
+        .p(P::Link("ln", "../x"))
+        .err(st::BAD_TARGET),
+        row("symlink below a link", Root, op::SYMLINK)
+            .p(P::Link("link/ln", "x"))
+            .err(st::SYMLINK)
+            .gives_a(1),
+        row("symlink over an existing name", Root, op::SYMLINK)
+            .p(P::Link("file", "x"))
+            .err(st::EXISTS),
+        row("symlink with a length past the payload", Root, op::SYMLINK)
+            .a(99)
+            .pay("ln")
+            .err(st::BAD_REQUEST),
+        row("readlink", Root, op::READLINK)
+            .pay("link")
+            .gives_a(4)
+            .gives(b"file"),
+        row("readlink of a file", Root, op::READLINK)
+            .pay("file")
+            .err(st::BAD_REQUEST),
+        row("readlink of a missing name", Root, op::READLINK)
+            .pay("nothing")
+            .err(st::NOT_FOUND),
+        row("readlink below a link", Root, op::READLINK)
+            .pay("link/x")
+            .err(st::SYMLINK)
+            .gives_a(1),
+        row("readlink needs READ", DirNr, op::READLINK)
+            .pay("x")
+            .err(DENIED),
+    ]
+}
+
+fn conn_of(f: &Fixture, on: On) -> u64 {
+    match on {
+        On::Root => f.root,
+        On::Dir => f.dir,
+        On::DirR => f.dir_r,
+        On::DirNr => f.dir_nr,
+        On::FileRw => f.file_rw,
+        On::FileR => f.file_r,
+        On::FileW => f.file_w,
+        On::FileNone => f.file_none,
+        On::Ro => f.ro,
+    }
+}
+
+#[test]
+fn every_operation_right_and_error() {
+    let mut failures = Vec::new();
+    for c in table() {
+        let mut f = Fixture::new();
+        let key = conn_of(&f, c.on);
+        let (a, payload): (u64, Vec<u8>) = match c.payload {
+            P::B(b) => (c.a, b.to_vec()),
+            P::Rename(old, new) => (old.len() as u64, [old.as_bytes(), new.as_bytes()].concat()),
+            P::Link(path, target) => (
+                path.len() as u64,
+                [path.as_bytes(), target.as_bytes()].concat(),
+            ),
+            P::Attr(ty, name, value) => (
+                c.a,
+                file::encode_attr_set(ty, name.as_bytes(), value)
+                    .unwrap()
+                    .to_vec(),
+            ),
+            P::Index(ty, name) => (
+                c.a,
+                file::encode_make_index(ty, name.as_bytes())
+                    .unwrap()
+                    .to_vec(),
+            ),
+        };
+        let ch = f.channel();
+        let handle = c.endpoint.then_some(ch);
+        let conns_before = f.srv.link.conns.len();
+        let r = f
+            .call(key, c.op, c.flags, c.rights, a, c.b, &payload, handle)
+            .unwrap_or_else(|| panic!("{}: no reply", c.name));
+        let want = status_of(c.status);
+        let mut bad = Vec::new();
+        if r.status != want {
+            bad.push(format!("status {} (wanted {})", r.status, want));
+        }
+        if let Some(wa) = c.want_a {
+            if r.a != wa {
+                bad.push(format!("a {} (wanted {})", r.a, wa));
+            }
+        }
+        if let Some(wp) = c.want_payload {
+            if r.payload != wp {
+                bad.push(format!("payload {:?} (wanted {:?})", r.payload, wp));
+            }
+        }
+        if c.endpoint {
+            let closed = f.srv.link.closed_handles.contains(&ch);
+            let made = f.srv.link.conns.len() - conns_before;
+            if (r.status == 0) == closed {
+                bad.push(format!(
+                    "the endpoint was {}",
+                    if closed {
+                        "closed on success"
+                    } else {
+                        "kept on failure"
+                    }
+                ));
+            }
+            if made != usize::from(r.status == 0) {
+                bad.push(format!("{made} connections made"));
+            }
+        }
+        if r.txid == 0 {
+            bad.push("no txid".into());
+        }
+        if !bad.is_empty() {
+            failures.push(format!("{}: {}", c.name, bad.join("; ")));
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+// ---- sequences ----
+
+#[test]
+fn what_is_written_is_read_back_and_appended() {
+    let mut f = Fixture::new();
+    let c = f.open(f.root, "made", fl::CREATE, RW).unwrap();
+    assert_eq!(f.ok(c, op::WRITE, 0, 0, b"abc").a, 3);
+    let r = f.ok(c, op::APPEND, 0, 0, b"def");
+    assert_eq!((r.a, r.payload), (3, 3u64.to_le_bytes().to_vec()));
+    assert_eq!(f.ok(c, op::READ, 0, 100, b"").payload, b"abcdef");
+    assert_eq!(f.ok(c, op::GETSIZE, 0, 0, b"").a, 6);
+    f.ok(c, op::SETSIZE, 2, 0, b"");
+    assert_eq!(f.ok(c, op::READ, 0, 100, b"").payload, b"ab");
+    // (a read tells the backend, once it was answered, where it went on from)
+    assert_eq!(
+        f.srv.backend.reads_after.last(),
+        Some(&(f.srv.link.conn(c).unwrap().node, 0, 2))
+    );
+}
+
+#[test]
+fn a_refused_open_leaves_nothing_behind() {
+    let mut f = Fixture::new();
+    // CREATE|TRUNCATE without WRITE: refused after the file was made, so the file is taken away again
+    assert_eq!(
+        f.open(f.root, "made", fl::CREATE | fl::TRUNCATE, pr::READ),
+        Err(st::BAD_REQUEST)
+    );
+    assert_eq!(f.open(f.root, "made", 0, pr::READ), Err(st::NOT_FOUND));
+    // CREATE of a directory name asked as a file
+    assert_eq!(
+        f.open(f.root, "newdir", fl::CREATE | fl::DIRECTORY, pr::READ),
+        Err(st::NOT_DIRECTORY)
+    );
+    assert_eq!(f.open(f.root, "newdir", 0, pr::READ), Err(st::NOT_FOUND));
+    // an endpoint the port cannot serve: refused, and what was made for it is undone
+    let bad = BAD_CHANNEL + 1;
+    let r = f
+        .call(f.root, op::OPEN, fl::CREATE, RW, 0, 0, b"made", Some(bad))
+        .unwrap();
+    assert_eq!(r.status, st::BAD_REQUEST);
+    assert!(f.srv.link.closed_handles.contains(&bad));
+    assert_eq!(f.open(f.root, "made", 0, pr::READ), Err(st::NOT_FOUND));
+    // the connection count is as it was: nothing leaked a reference to the node
+    let live = f.srv.link.conns.len();
+    let c = f.open(f.root, "file", 0, pr::READ).unwrap();
+    f.srv.close_conn(c);
+    assert_eq!(f.srv.link.conns.len(), live);
+    assert_eq!(f.srv.backend.closed_conns, 1);
+}
+
+#[test]
+fn a_truncating_open_empties_the_file() {
+    let mut f = Fixture::new();
+    let c = f.open(f.root, "file", fl::TRUNCATE, pr::WRITE).unwrap();
+    assert_eq!(f.ok(c, op::GETSIZE, 0, 0, b"").a, 0);
+}
+
+#[test]
+fn a_listing_in_pages_has_every_name_once() {
+    let mut f = Fixture::new();
+    let all: Vec<String> = (0..300).map(|i| format!("n{i:03}")).collect();
+    for n in &all {
+        f.ok(f.root, op::MKDIR, 0, 0, n.as_bytes());
+    }
+    // the fixture's four names and 300 more, in bytewise order
+    let mut want: Vec<String> = all.clone();
+    want.extend(["dir", "file", "link", "ro"].map(String::from));
+    want.sort();
+    for (b, per_page) in [(0u64, 128usize), (258, 258 / 6)] {
+        let (mut got, mut cookie) = (Vec::new(), String::new());
+        loop {
+            let (page, n) = f.names(f.root, &cookie, b);
+            assert_eq!(n as usize, page.len(), "a is the number of entries");
+            if page.is_empty() {
+                break;
+            }
+            assert!(
+                page.len() <= per_page,
+                "{} entries on a page of at most {per_page}",
+                page.len()
+            );
+            cookie = page.last().unwrap().1.clone();
+            got.extend(page.into_iter().map(|(k, name)| {
+                assert_eq!(
+                    k,
+                    if name.starts_with('n') {
+                        2
+                    } else if name == "link" {
+                        3
+                    } else if name == "dir" {
+                        2
+                    } else {
+                        1
+                    }
+                );
+                name
+            }));
+        }
+        assert_eq!(got, want, "b = {b}");
+    }
+}
+
+#[test]
+fn attributes_are_set_read_listed_and_removed() {
+    let mut f = Fixture::new();
+    let c = f.file_rw;
+    f.ok(
+        c,
+        op::ATTR_SET,
+        0,
+        0,
+        &file::encode_attr_set(1, b"b", b"two").unwrap(),
+    );
+    f.ok(
+        c,
+        op::ATTR_SET,
+        0,
+        0,
+        &file::encode_attr_set(1, b"a", b"one").unwrap(),
+    );
+    f.ok(
+        c,
+        op::ATTR_SET,
+        0,
+        0,
+        &file::encode_attr_set(1, b"c", b"three").unwrap(),
+    );
+    let r = f.ok(c, op::ATTR_GET, 0, 0, b"b");
+    assert_eq!((r.a, r.payload), (1, b"two".to_vec()));
+    let names = |f: &mut Fixture, after: &[u8]| {
+        let r = f.ok(f.file_rw, op::ATTR_LIST, 0, 0, after);
+        (
+            file::decode_names(&r.payload)
+                .unwrap()
+                .map(|n| n.to_vec())
+                .collect::<Vec<_>>(),
+            r.a,
+        )
+    };
+    assert_eq!(
+        names(&mut f, b""),
+        (vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()], 0)
+    );
+    assert_eq!(names(&mut f, b"a"), (vec![b"b".to_vec(), b"c".to_vec()], 0));
+    f.ok(c, op::ATTR_REMOVE, 0, 0, b"b");
+    assert_eq!(names(&mut f, b""), (vec![b"a".to_vec(), b"c".to_vec()], 0));
+    // many names: one reply holds what fits and says there is more
+    let long = "x".repeat(200);
+    for i in 0..400 {
+        f.ok(
+            c,
+            op::ATTR_SET,
+            0,
+            0,
+            &file::encode_attr_set(0, format!("{long}{i:03}").as_bytes(), b"v").unwrap(),
+        );
+    }
+    let (first, more) = names(&mut f, b"");
+    assert_eq!(more, 1);
+    assert!(first.len() > 100 && first.len() < 400);
+    let mut seen = first.len();
+    let mut last = first.last().unwrap().clone();
+    loop {
+        let (page, more) = names(&mut f, &last);
+        seen += page.len();
+        if more == 0 {
+            break;
+        }
+        last = page.last().unwrap().clone();
+    }
+    assert_eq!(seen, 402);
+}
+
+#[test]
+fn a_query_finds_what_an_index_holds_and_pages() {
+    let mut f = Fixture::new();
+    f.ok(
+        f.root,
+        op::MAKE_INDEX,
+        0,
+        0,
+        &file::encode_make_index(1, b"tag").unwrap(),
+    );
+    for n in ["a", "b", "c"] {
+        let c = f
+            .open(f.root, &format!("dir/{n}x"), fl::CREATE, RW)
+            .unwrap();
+        f.ok(
+            c,
+            op::ATTR_SET,
+            0,
+            0,
+            &file::encode_attr_set(1, b"tag", n.as_bytes()).unwrap(),
+        );
+    }
+    let q = file::Query {
+        index: b"tag",
+        term: file::QueryTerm::Range { lo: None, hi: None },
+        after: None,
+        max: 2,
+    };
+    let (b, payload) = q.encode().unwrap();
+    let r = f.ok(f.root, op::QUERY, 2, b, &payload);
+    let (hits, resume) = file::decode_hits(r.a, &r.payload).unwrap();
+    let hits: Vec<_> = hits.map(|h| h.path.to_vec()).collect();
+    assert_eq!(hits, [b"dir/ax".to_vec(), b"dir/bx".to_vec()]);
+    assert_eq!(
+        (r.a & file::query_reply::MORE, resume),
+        (file::query_reply::MORE, None)
+    );
+    // an equality term finds the one
+    let q = file::Query {
+        index: b"tag",
+        term: file::QueryTerm::Eq(b"c"),
+        after: None,
+        max: 10,
+    };
+    let (b, payload) = q.encode().unwrap();
+    let r = f.ok(f.root, op::QUERY, 10, b, &payload);
+    assert_eq!(r.a, 0);
+    assert_eq!(file::decode_hits(r.a, &r.payload).unwrap().0.count(), 1);
+}
+
+#[test]
+fn a_server_without_attributes_says_so() {
+    let mut b = MemBackend::new();
+    b.bare = true;
+    let mut f = Fixture::with(b);
+    let ns = Status::NotSupported.code();
+    for (c, o, pay) in [
+        (
+            f.file_rw,
+            op::ATTR_SET,
+            file::encode_attr_set(1, b"x", b"v").unwrap().to_vec(),
+        ),
+        (f.file_rw, op::ATTR_GET, b"x".to_vec()),
+        (f.file_rw, op::ATTR_REMOVE, b"x".to_vec()),
+        (f.file_rw, op::ATTR_LIST, vec![]),
+        (
+            f.root,
+            op::MAKE_INDEX,
+            file::encode_make_index(1, b"t").unwrap().to_vec(),
+        ),
+    ] {
+        assert_eq!(
+            f.call(c, o, 0, 0, 0, 0, &pay, None).unwrap().status,
+            ns,
+            "op {o}"
+        );
+    }
+    let q = file::Query {
+        index: b"t",
+        term: file::QueryTerm::Eq(b"x"),
+        after: None,
+        max: 1,
+    };
+    let (b, payload) = q.encode().unwrap();
+    assert_eq!(
+        f.call(f.root, op::QUERY, 0, 0, 1, b, &payload, None)
+            .unwrap()
+            .status,
+        ns
+    );
+}
+
+#[test]
+fn a_connection_account_limits_what_is_opened_through_it() {
+    let mut f = Fixture::new();
+    // an account that holds two connections: its root (the ACCOUNT request's) and one more
+    let ch = f.channel();
+    let r = f
+        .call(f.root, op::ACCOUNT, 0, pr::READ, 2, 0, b"", Some(ch))
+        .unwrap();
+    assert_eq!(r.status, 0);
+    let acct = f.srv.link.last_key;
+    let one = f.open(acct, "file", 0, pr::READ).unwrap();
+    assert_eq!(f.open(acct, "file", 0, pr::READ), Err(st::QUOTA));
+    // a connection that ends frees its place
+    f.srv.close_conn(one);
+    f.open(acct, "file", 0, pr::READ).unwrap();
+    // an account may not be looser than its parent's: this one's `conns` is more than the parent has left
+    let ch2 = f.channel();
+    let r = f
+        .call(acct, op::ACCOUNT, 0, pr::READ, 5, 0, b"", Some(ch2))
+        .unwrap();
+    assert_eq!(r.status, st::BAD_REQUEST);
+    assert!(f.srv.link.closed_handles.contains(&ch2));
+}
+
+#[test]
+fn a_request_that_is_not_a_request() {
+    let mut f = Fixture::new();
+    // too short to carry its txid: the connection ends, and nothing is said
+    assert_eq!(f.raw(f.root, &[1, 2], None), None);
+    assert!(f.srv.link.conn(f.root).is_none());
+    // too short for a request, but with a txid: answered under it
+    let mut f = Fixture::new();
+    let r = f.raw(f.root, &[7, 0, 0, 0, 9], None).unwrap();
+    assert_eq!((r.txid, r.status), (7, st::BAD_REQUEST));
+    assert!(f.srv.link.conn(f.root).is_some());
+    // a length field that disagrees with the bytes, and bits no operation defines
+    let mut msg = file::Request {
+        txid: 5,
+        op: op::GETSIZE,
+        flags: 0,
+        rights: 0,
+        a: 0,
+        b: 0,
+        payload: b"",
+    }
+    .encode()
+    .unwrap()
+    .to_vec();
+    msg.push(0);
+    assert_eq!(
+        f.raw(f.file_rw, &msg, None).unwrap().status,
+        st::BAD_REQUEST
+    );
+    let mut msg = file::Request {
+        txid: 6,
+        op: op::GETSIZE,
+        flags: 0,
+        rights: 0,
+        a: 0,
+        b: 0,
+        payload: b"",
+    }
+    .encode()
+    .unwrap()
+    .to_vec();
+    msg[6] = 0xff;
+    let r = f.raw(f.file_rw, &msg, None).unwrap();
+    assert_eq!((r.txid, r.status), (6, st::BAD_REQUEST));
+    // a handle that came with a request that takes none is closed
+    let ch = f.channel();
+    assert_eq!(
+        f.call(f.file_rw, op::GETSIZE, 0, 0, 0, 0, b"", Some(ch))
+            .unwrap()
+            .status,
+        st::BAD_REQUEST
+    );
+    assert!(f.srv.link.closed_handles.contains(&ch));
+}
+
+#[test]
+fn a_link_in_the_middle_of_a_path_stops_the_walk() {
+    let mut f = Fixture::new();
+    // a link in the middle of a path stops the walk with the components consumed and the target
+    let r = f
+        .call(f.root, op::SYMLINK, 0, 0, 5, 0, b"lndirdir", None)
+        .unwrap();
+    assert_eq!(r.status, 0);
+    let r = f
+        .call(f.root, op::STAT, 0, 0, 0, 0, b"lndir/inner", None)
+        .unwrap();
+    assert_eq!(
+        (r.status, r.a, r.payload),
+        (st::SYMLINK, 1, b"dir".to_vec())
+    );
+}
+
+// ---- a storage that misses (fsd's block cache) ----
+
+/// What the server does with a request whose storage misses: it says nothing and changes nothing, keeps the request (and its endpoint) and stops
+/// reading its connection; the backend's event for the wait finds it by its token, and it is run again.
+#[test]
+fn a_request_that_misses_waits_and_is_run_again_once() {
+    let mut f = Fixture::new();
+    f.srv.backend.miss = true;
+    f.srv.backend.miss_wait = 42;
+    // a mutation: nothing changes while the attempt misses
+    assert_eq!(f.call(f.root, op::MKDIR, 0, 0, 0, 0, b"made", None), None);
+    assert!(f.srv.backend.fs.lookup(memfs::ROOT, b"made").is_err());
+    assert_eq!(f.srv.parked(), 1);
+    assert!(f.srv.link.parked_keys.contains(&f.root));
+    // an open: its endpoint stays open, and no connection is made
+    let ch = f.channel();
+    f.srv.backend.miss_wait = 43;
+    let conns = f.srv.link.conns.len();
+    assert_eq!(
+        f.call(f.dir, op::OPEN, fl::CREATE, RW, 0, 0, b"fresh", Some(ch)),
+        None
+    );
+    assert!(!f.srv.link.closed_handles.contains(&ch));
+    assert_eq!(f.srv.link.conns.len(), conns);
+    assert_eq!(f.srv.parked(), 2);
+    // the storage answers the first: that request, and only it, runs again, and the connection is read again
+    f.srv.backend.miss = false;
+    let token = f.srv.backend.waits.remove(&42).unwrap();
+    f.srv.link.replies.clear();
+    f.srv.resume(token);
+    assert_eq!(f.srv.link.replies.len(), 1, "one reply");
+    let r = file::decode_reply(&f.srv.link.replies[0].1).unwrap();
+    assert_eq!(r.status, 0);
+    assert!(
+        f.srv.backend.fs.lookup(memfs::ROOT, b"made").is_ok(),
+        "done once"
+    );
+    assert!(!f.srv.link.parked_keys.contains(&f.root));
+    assert_eq!(f.srv.parked(), 1);
+    // a token that is spent does nothing
+    f.srv.link.replies.clear();
+    f.srv.resume(token);
+    assert!(f.srv.link.replies.is_empty());
+    // the open: run again, it makes its connection and keeps the endpoint
+    let token = f.srv.backend.waits.remove(&43).unwrap();
+    f.srv.resume(token);
+    assert_eq!(f.srv.link.conns.len(), conns + 1);
+    assert!(!f.srv.link.closed_handles.contains(&ch));
+    assert_eq!(f.srv.parked(), 0);
+}
+
+#[test]
+fn a_request_that_misses_again_waits_again() {
+    let mut f = Fixture::new();
+    f.srv.backend.miss = true;
+    f.srv.backend.miss_wait = 1;
+    assert_eq!(f.call(f.root, op::MKDIR, 0, 0, 0, 0, b"made", None), None);
+    let token = f.srv.backend.waits.remove(&1).unwrap();
+    // run again, and it misses on something else
+    f.srv.backend.miss_wait = 2;
+    f.srv.resume(token);
+    assert_eq!(f.srv.parked(), 1);
+    assert_eq!(
+        f.srv.backend.waits.get(&2),
+        Some(&token),
+        "the same token, its new wait"
+    );
+    assert!(f.srv.link.parked_keys.contains(&f.root));
+    f.srv.backend.miss = false;
+    f.srv.link.replies.clear();
+    f.srv.resume(token);
+    assert_eq!(f.srv.link.replies.len(), 1);
+    assert_eq!(f.srv.parked(), 0);
+}
+
+#[test]
+fn a_parked_request_whose_connection_has_gone_is_dropped_with_its_endpoint() {
+    let mut f = Fixture::new();
+    f.srv.backend.miss = true;
+    f.srv.backend.miss_wait = 1;
+    let ch = f.channel();
+    assert_eq!(
+        f.call(f.dir, op::OPEN, 0, pr::READ, 0, 0, b"inner", Some(ch)),
+        None
+    );
+    f.srv.close_conn(f.dir);
+    f.srv.backend.miss = false;
+    let token = f.srv.backend.waits.remove(&1).unwrap();
+    f.srv.link.replies.clear();
+    f.srv.resume(token);
+    assert!(f.srv.link.replies.is_empty());
+    assert!(f.srv.link.closed_handles.contains(&ch));
+    assert_eq!(f.srv.parked(), 0);
+}
+
+/// A thousand requests wait, each for its own block: one completion runs one request, and what the server does to find it does not grow with
+/// the thousand.
+#[test]
+fn one_completion_runs_one_of_a_thousand_parked_requests() {
+    let mut f = Fixture::new();
+    f.srv.backend.miss = true;
+    for i in 0..1000u64 {
+        f.srv.backend.miss_wait = i;
+        assert_eq!(f.call(f.root, op::GETSIZE, 0, 0, 0, 0, b"", None), None);
+    }
+    assert_eq!(f.srv.parked(), 1000);
+    assert_eq!(f.srv.backend.begins, 1000);
+    f.srv.backend.miss = false;
+    let token = f.srv.backend.waits.remove(&777).unwrap();
+    f.srv.link.replies.clear();
+    f.srv.resume(token);
+    assert_eq!(f.srv.backend.begins, 1001, "one request run");
+    assert_eq!(f.srv.link.replies.len(), 1);
+    assert_eq!(f.srv.parked(), 999);
+}

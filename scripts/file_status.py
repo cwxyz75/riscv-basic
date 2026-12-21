@@ -47,11 +47,20 @@ def libc_errnos(src):
     return out
 
 
+# fsd and memfsd answer through the `fileserver` crate's handler (STR8): what it names, both name
+SHARED = ["fileserver/src/lib.rs"]
+SHARED_BY = ["fsd", "memfsd"]
+
+
+def server_files(s):
+    return ["daemons/src/bin/%s.rs" % s] + (SHARED if s in SHARED_BY else [])
+
+
 def server_uses(name, root):
     out = []
     for s in SERVERS:
-        p = "daemons/src/bin/%s.rs" % s
-        if os.path.exists(os.path.join(root, p)) and re.search(r"\bstatus::%s\b" % name, read(p, root)):
+        files = [p for p in server_files(s) if os.path.exists(os.path.join(root, p))]
+        if any(re.search(r"\bstatus::%s\b" % name, read(p, root)) for p in files):
             out.append(s)
     return out
 
@@ -93,7 +102,7 @@ def self_test():
     """Plant each fault in a scratch copy of the inputs; the check must report it (and nothing on the clean copy)."""
     import shutil
     import tempfile
-    files = [DOC, PROTO, LIBC] + ["daemons/src/bin/%s.rs" % s for s in SERVERS]
+    files = [DOC, PROTO, LIBC] + SHARED + ["daemons/src/bin/%s.rs" % s for s in SERVERS]
     faults = [
         ("a status missing from the document", DOC, "| -117 | `NO_SPACE`", "| -117 | `NO_SPACE_X`", "NO_SPACE"),
         ("a wrong number", DOC, "| -105 | `NAME_TOO_LONG`", "| -999 | `NAME_TOO_LONG`", "listed as -999"),

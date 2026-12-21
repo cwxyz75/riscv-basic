@@ -18,6 +18,7 @@ pcicore = { path = "../pcicore" }
 virtio = { path = "../virtio" }
 memfs = { path = "../memfs" }
 doofs = { path = "../doofs" }
+fileserver = { path = "../fileserver", features = ["rt"] }
 fsfmt = { path = "../fsfmt" }
 clockmodel = { path = "../clockmodel" }
 mounts = { path = "../mounts" }
