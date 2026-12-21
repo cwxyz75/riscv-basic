@@ -85,3 +85,5 @@ Nothing is shared between two instances. This is D21.
 
 **2026-12-21 (OD445, OD446).** Handles to clients are Files (STR20), not views and not VMOs. Text and rodata map the File, with `MAY_WAIT` (STR21): the launcher maps it into the *new* process and never touches it.
 Items 3 and 4 were changed the same day, so that a start waits on no client and a program loaded from the disk can `fork`.
+**The spec text is approved** (OD447): this ticket's PR appends the amendment "how a program's image is loaded" from
+`docs/records/spec-drafts-2026-12-21.md` to KERNEL-V1-SPEC, word for word, with its approval paragraph.

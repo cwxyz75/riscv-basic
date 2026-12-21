@@ -13,7 +13,7 @@ refs: [STR0, STR18, STR20, DSC4, DL4, OD234, OD417, OD445, S4-SPEC, KERNEL-V1-SP
 
 **The owner's decision** (2026-12-21, OD445). It is finding F1 and recommendation R1 of `docs/records/ipc-vmo-review-2026-12-21.md`.
 
-**Blocked on the spec** in the same way as STR20: `docs/records/spec-drafts-2026-12-21.md`.
+**The spec text is approved** (owner, 2026-12-21, OD447). This ticket's PR appends the amendment "a wait on another program is asked for" from `docs/records/spec-drafts-2026-12-21.md` to the end of the spec, word for word, with its approval paragraph. Nothing else in a spec changes.
 
 ## Today
 
