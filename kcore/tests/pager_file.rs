@@ -499,3 +499,41 @@ fn a_fault_around_maps_no_frame_past_the_end_and_a_supply_past_it_is_not_taken()
         .file_cut_run(&mut w.mm, &mut w.jobs, w.pv.id)
         .unwrap();
 }
+
+#[test]
+fn a_childs_fault_around_maps_no_frame_past_the_end_either() {
+    let mut w = world(2 * PAGE + 10, 0);
+    for p in 0..3 {
+        w.supply(p, 0x31);
+    }
+    let c = w
+        .vmos
+        .child_prepare(
+            &mut w.jobs,
+            w.pv.id,
+            0,
+            3,
+            w.job,
+            ChildMode::Private,
+            w.vmos.host_uids(2),
+        )
+        .unwrap();
+    w.vmos
+        .child_attach(&mut w.jobs, c.id, w.pv.id, 0, 3, ChildMode::Private);
+    w.a.map_region(&mut w.vmos, BASE, 3, c, 0, Perms::RW)
+        .unwrap();
+    let mut at = FileAt::NEW;
+    assert!(w
+        .vmos
+        .set_content_size_step(&mut w.mm, &mut w.jobs, w.pv.id, PAGE + 10, 11, &mut at)
+        .unwrap());
+    w.a.handle_fault(&mut w.mm, &mut w.vmos, &mut w.jobs, BASE, Access::Read)
+        .unwrap();
+    assert!(
+        w.a.table().translate(&w.mm, BASE + 2 * PAGE).is_none(),
+        "the climb's guard alone keeps the parent's frame past the end unmapped"
+    );
+    w.vmos
+        .file_cut_run(&mut w.mm, &mut w.jobs, w.pv.id)
+        .unwrap();
+}
