@@ -56,13 +56,13 @@ ordinary memory. STR21 is about waiting.
    **`file_copy(file, offset, bytes, job, flags) -> file`** is new, and makes a private copy: what `vmo_create_child` with PRIVATE, and its flag WRITABLE, does for a view today, with the same
    charge, rights rule (`child_rights`, without COMMIT and RESIZE) and counts. The result is a File with the bit COPY.
    - **A copy is written through a mapping, and only there.** A stream with WRITE over a copy is NOT_SUPPORTED, whatever backs it. Today that depends on whether a pager is above it.
-   - A copy can be copied, mapped, read by request and by a READ stream, and **sealed**: `vmo_seal` becomes `seal`, and takes a VMO it takes today or a copy.
+   - A copy can be copied, mapped, and read by request and by a READ stream. **It cannot be sealed** (OD446): `vmo_seal` of any File is WRONG_TYPE.
    - **`vmo_create_child` takes a VMO only.** Of a VMO with a pager, or with one above it, it is NOT_SUPPORTED: the server makes a File first. So **no handle of type VMO names memory with a pager above it**, and a
      private child of ordinary memory is a VMO as before.
    - **Why no `vmo_` call is missed on a copy** (read in the code): libc maps its copies and calls nothing else on them (`libc/src/compat.rs`, `map_file`'s children); its commits and
-     decommits are of anonymous VMOs; `fork` clones the regions. DL4 maps its copies, relocates through the mapping, and seals them.
+     decommits are of anonymous VMOs; `fork` clones the regions. DL4 makes none (OD446).
 4. **Every other call that takes a VMO answers WRONG_TYPE for a File:** `vmo_read`, `vmo_write`, `vmo_commit`, `vmo_decommit`, `vmo_set_size`,
-   `vmo_set_content_size`, `vmo_create_child`, `vmo_create_maker`, the pager calls, `swap_attach` and `iodomain_map`. Use one resolver for "a VMO"
+   `vmo_set_content_size`, `vmo_create_child`, `vmo_seal`, `vmo_create_maker`, the pager calls, `swap_attach` and `iodomain_map`. Use one resolver for "a VMO"
    (`ipc::vmo_of`, `vmo_flags_of`) and one for "a VMO or a File", and choose at each call. The PR lists every call and its choice.
    - Delete `vmo_rw_view`, its grant wait, and the `view` arguments that only it feeds. `stream_writev` and mapped stores keep theirs.
 5. **A read request on a File ends at the content byte, whatever backs it.** Today only a FILE VMO does that (`file_room`, `ksys/src/aread.rs`), so a
@@ -85,7 +85,7 @@ ordinary memory. STR21 is about waiting.
 9. **What may still differ between two Files.** Say these in SYSCALLS, beside `process_map`:
    - A touch past the end is a PAGER exception on a pager's file. On an ordinary one it reads zeros to the end of its pages.
    - `fork` of a process with a **writable private mapping**: over a `/tmp` file it works; over a disk file it fails with ENOMEM, because a SNAPSHOT of memory with a pager above it is refused
-     (`by_ceiling` in `libc/src/fork.rs`, `ChildMode::Snapshot` in `kcore/src/aspace.rs`). That is so today. DL4 has to solve it.
+     (`by_ceiling` in `libc/src/fork.rs`, `ChildMode::Snapshot` in `kcore/src/aspace.rs`). That is so today. STR23 removes the difference.
 10. **Tests that make a private child of a pager's VMO.** `vmo_create_child` refuses one from this ticket on. Those in the suite, `init/src/bin/hello.rs`, `ksys/tests/` (`pager_calls`, `proc_calls`,
    `reclaim_calls`, `aread_calls`) and `kcore/tests/` make a File and copy it, or call the kernel's inner step if that is their subject. The PR maps each old test to its new form and loses none.
 
@@ -108,7 +108,7 @@ Write each first and watch it fail.
 - **Suite:** `a_file_refuses_every_vmo_call`: a table of the calls of item 4, each WRONG_TYPE with nothing changed.
   `a_file_is_mapped_streamed_copied_and_read_by_request`. `a_file_cannot_be_made_from_a_file`.
   `a_file_never_carries_commit_resize_or_wait`. `a_private_copy_of_a_file_is_a_file`: a copy, and a copy of it, of a `/tmp` file and of a FILE one: kind 20, each `vmo_` call WRONG_TYPE, a
-  mapped store stays private, `seal` works, a WRITE stream is refused alike. `a_vmo_never_has_a_pager_above_it`.
+  mapped store stays private, a WRITE stream is refused alike. `a_vmo_never_has_a_pager_above_it`.
   `a_stream_made_from_the_vmo_raises_the_limit_and_asks_nobody`, and without COMMIT it commits no RESERVE page.
   `a_disk_file_that_grew_is_read_and_mapped_to_its_end`. `a_read_request_on_a_file_stops_at_its_last_byte`, on an ordinary file and on a FILE one.
 - **Suite:** STR7's holder tests pass with Files. `a_vmo_write_through_a_view_waits_for_the_servers_grant` goes with the path it tests; a mapped store
