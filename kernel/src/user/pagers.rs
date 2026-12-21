@@ -506,20 +506,7 @@ fn sleep_for_grant(node: &WaitNode, in_call: bool, stops: bool) {
     }
 }
 
-/// How a writer's sleep for write-back ended (STR6, [`pager_wait_writeback`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum WbEnd {
-    /// A wake took the writer's node off its job's list: pages came back.
-    Woken,
-    /// The wait ended with no wake and no failure (the write is tried again, the node still linked).
-    Again,
-    /// The VMO has nothing dirty or in transit: a write-back has nothing to give back.
-    Nothing,
-    /// The pager's wait ended with this status (its death, or a permanent failure of the write-back).
-    Pager(Status),
-    /// A kill or an interrupt ended the wait.
-    Stopped,
-}
+pub(super) use kcore::dirty::WbEnd;
 
 /// A writer refused at its job's limit waits for pages of its own to be written back (STR6): with a VMO to ask, the writer's node `mine` (linked on its job's list by the caller) and a node of the
 /// pager's index under the thread's own key `writeback_key` (a request of its own, which a full channel does not lose) are both on this stack; the request is flushed, and the thread sleeps with no
@@ -531,14 +518,7 @@ pub(super) fn pager_wait_writeback(
     vmo: Option<kcore::aspace::VmoRef>,
     mine: &kcore::dirty::DirtyWaiter,
 ) -> WbEnd {
-    let r = wait_writeback(vmo, mine);
-    // (a wake that came before any step above ended the wait another way is the wake: the pages the picked VMO had were what it was for, and the writer's room is there)
-    // (not a stop: the interrupt flag is taken by the stop's own call, and the caller passes the wake on)
-    if matches!(r, WbEnd::Nothing | WbEnd::Pager(_) | WbEnd::Again) && mine.is_woken() {
-        WbEnd::Woken
-    } else {
-        r
-    }
+    kcore::dirty::settle(wait_writeback(vmo, mine), mine.is_woken())
 }
 
 /// [`pager_wait_writeback`] without the last word on a wake. A frame of its own (KT13).

@@ -321,3 +321,56 @@ impl DQueue for VecDQueue {
         self.woken.push(id);
     }
 }
+
+/// How a writer's sleep for write-back ended (STR6, the kernel's `pager_wait_writeback`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WbEnd {
+    /// A wake took the writer's node off its job's list: pages came back.
+    Woken,
+    /// The wait ended with no wake and no failure (the write is tried again, the node still linked).
+    Again,
+    /// The VMO has nothing dirty or in transit: a write-back has nothing to give back.
+    Nothing,
+    /// The pager's wait ended with this status (its death, or a permanent failure of the write-back).
+    Pager(abi::status::Status),
+    /// A kill or an interrupt ended the wait.
+    Stopped,
+}
+
+/// The last word on a sleep's end: a wake that came before another end took effect is the wake (the pages the VMO had were what it was for, and the writer's room is there), **except** a stop:
+/// the stop's own call takes the interrupt flag, and the wake is passed on when the node leaves the list.
+pub fn settle(r: WbEnd, woken: bool) -> WbEnd {
+    if woken && matches!(r, WbEnd::Nothing | WbEnd::Pager(_) | WbEnd::Again) {
+        WbEnd::Woken
+    } else {
+        r
+    }
+}
+
+/// What a writer does when the search for a VMO finds none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoPick {
+    /// A wake has come: it is the writer's, and it charges again.
+    Woken,
+    /// Every VMO that could be asked was (`tried` of them): none gives pages, QUOTA.
+    Quota,
+    /// A page is being recorded or credited, or a VMO that ended has pages to give back that its drain has not credited yet: the credit that follows is certain, so the writer sleeps on its node alone.
+    Sleep,
+}
+
+/// [`NoPick`] for a search that found none, with `tried` VMOs set aside already, `ended` saying that one of them was a VMO that ended (BAD_HANDLE: its pages are credited by the drain, which
+/// wakes the writer; a writer that failed QUOTA now would fail for room that is about to come).
+pub fn none_found(woken: bool, tried: usize, ended: bool) -> NoPick {
+    if woken {
+        NoPick::Woken
+    } else if tried > 0 && !ended {
+        NoPick::Quota
+    } else {
+        NoPick::Sleep
+    }
+}
+
+/// Do the interrupts get their turn before the next search (the second and every later one of one wait: a search is a walk of the level's subtree)?
+pub fn window_before_pick(tried: usize) -> bool {
+    tried > 0
+}

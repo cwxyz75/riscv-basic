@@ -6,7 +6,10 @@
 //! pages that came back; and each page's room goes to one writer.** Scenarios: (4) three pages dirty and two cleaned, the wakes held to the pages; (1) two writers, one page cleaned (one gets it, the other has none to wait for); (2) two writers, two pages
 //! cleaned (both get one); (3) one writer, and the page cleaned while it links.
 //!
-//! Negative controls (each must FAIL): `fault-dirty-link-after-look` (the writer looks at the count before it raises the word the credits read: a lost wake) and
+//! Scenarios (5) and (6): the wake is **deferred** to another thread (the memory worker's `DIRTY_WORK`: the credit is made where the page came back, the wake later), for one page with two writers and
+//! for two pages of three. The stack of levels owed a wake itself (`Jobs::dirty_wake_push` and `dirty_wake_pop`) is not modelled: it is covered by the census boot and the review.
+//!
+//! Negative controls (each must FAIL): `fault-dirty-defer-drop` (the deferred wake is never run), `fault-dirty-link-after-look` (the writer looks at the count before it raises the word the credits read: a lost wake) and
 //! `fault-dirty-wake-all` (a wake that wakes every writer: more wakes than pages).
 //!
 //!   RUSTFLAGS="--cfg loom"    cargo test -p kcore --release --test dirty_wait --target-dir target/loom
@@ -155,22 +158,38 @@ impl World {
 
     /// A credit of one page: the look at the word, and the wake.
     fn wake_some(&self, emptied: bool) {
-        let c = self.level.credited(1, emptied);
-        if c {
-            loop {
-                let mut out = [0u64; 4];
-                let (n, more) = {
-                    let mut q = self.q.lock().unwrap();
-                    self.level.wake(&mut *q, &mut out)
-                };
-                self.woken.fetch_add(n, Ordering::SeqCst);
-                if n > 0 {
-                    self.cv.notify_all();
-                }
-                if !more {
-                    break;
-                }
+        if self.level.credited(1, emptied) {
+            self.wake_loop();
+        }
+    }
+
+    /// The wake under the level's lock, a few at a time, until nothing more is owed with a writer linked.
+    fn wake_loop(&self) {
+        loop {
+            let mut out = [0u64; 4];
+            let (n, more) = {
+                let mut q = self.q.lock().unwrap();
+                self.level.wake(&mut *q, &mut out)
+            };
+            self.woken.fetch_add(n, Ordering::SeqCst);
+            if n > 0 {
+                self.cv.notify_all();
             }
+            if !more {
+                break;
+            }
+        }
+    }
+
+    /// One page written back, the wake **deferred** (the kernel's `Session::end` leaves it to the memory worker): the credit is made where the page came back, the wake is another thread's,
+    /// which runs whenever it likes against the writers' links, looks and sleeps.
+    fn clean_deferred(self: &Arc<World>) {
+        self.room.fetch_add(1, Ordering::SeqCst);
+        let emptied = self.level.paid.fetch_sub(1, Ordering::SeqCst) == 1;
+        self.credited.fetch_add(1, Ordering::SeqCst);
+        if self.level.credited(1, emptied) && !cfg!(feature = "fault-dirty-defer-drop") {
+            let w = self.clone();
+            thread::spawn(move || w.wake_loop()).join().unwrap();
         }
     }
 
@@ -291,5 +310,47 @@ fn a_page_cleaned_while_the_writer_links() {
         a.join().unwrap();
         c.join().unwrap();
         w.check(1, 0, false);
+    });
+}
+
+/// The wake is the memory worker's, not the cleaner's (`deferred::DIRTY_WORK`): whatever the interleaving of the worker's wake with the writers' links, looks and sleeps, no wake is lost, a
+/// writer that waited always ends, and the wakes never exceed the pages.
+#[test]
+fn a_wake_left_to_another_thread_is_never_lost() {
+    explore(|| {
+        let w = World::new(1, 0);
+        let a = {
+            let w = w.clone();
+            thread::spawn(move || w.writer(1))
+        };
+        let b = {
+            let w = w.clone();
+            thread::spawn(move || w.writer(2))
+        };
+        // (the test's own thread is the cleaner: loom allows four threads, and the wake's is the fourth)
+        w.clean_deferred();
+        a.join().unwrap();
+        b.join().unwrap();
+        w.check(1, 1, false);
+    });
+}
+
+#[test]
+fn two_pages_whose_wakes_are_left_to_another_thread_serve_two_writers() {
+    explore(|| {
+        let w = World::new(3, 0);
+        let a = {
+            let w = w.clone();
+            thread::spawn(move || w.writer(1))
+        };
+        let b = {
+            let w = w.clone();
+            thread::spawn(move || w.writer(2))
+        };
+        w.clean_deferred();
+        w.clean_deferred();
+        a.join().unwrap();
+        b.join().unwrap();
+        w.check(2, 0, true);
     });
 }

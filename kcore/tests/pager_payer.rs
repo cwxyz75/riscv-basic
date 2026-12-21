@@ -734,7 +734,7 @@ fn a_refusal_names_the_level_and_the_descent_finds_a_sibling_subtree() {
         "nothing dirty below it"
     );
     assert_eq!(w.jobs.dirty_paid(w.who[1]), 0);
-    // the wait succeeds: the sibling's page is written back, its charge goes back to the server's job, the root's count falls to 0 and the writer's page now fits
+    // the wait succeeds: the sibling's page is written back, its charge goes back to the server's job, the root's count falls to 0 (the writer's job's own limit is a different level: the root's use did not change, so nothing is credited there)
     let paid_before = w.jobs.dirty_paid(JobId::ROOT);
     assert!(paid_before > 0);
     let (cleaned, unpaid) = w.writeback();
@@ -745,4 +745,65 @@ fn a_refusal_names_the_level_and_the_descent_finds_a_sibling_subtree() {
         None,
         "nothing is left to ask for: a write now fails at once"
     );
+}
+
+/// A writer waiting (`waiting` raised, as `Level::arrive` does) at job `j`.
+fn wait_at(w: &W, j: JobId) {
+    w.jobs
+        .dirty_with(j, |l, _| {
+            l.waiting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })
+        .unwrap();
+}
+
+/// The levels on the stack of levels owed a wake (taking them off), and the pages owed a wake at `j`.
+fn owed(w: &W, j: JobId) -> (u64, bool) {
+    let owed = w
+        .jobs
+        .dirty_with(j, |l, _| l.owed.load(std::sync::atomic::Ordering::SeqCst))
+        .unwrap();
+    (owed, owed > 0)
+}
+
+/// STR6 re-review F1: a write-back moves a writer's charge to the server's job, both under the root. No room comes at the root (its use does not change) or above: the level is not credited
+/// the pages, **but a count that reaches 0 still owes every writer a wake**, or a writer waiting there would sleep for a page that will never give it room. Below the common ancestor the
+/// writer's own level is credited the page as before.
+///
+/// Mutation check: take the `|| now == 0` out of `dirty_sub_to` and the root assertion fails (no level is owed a wake).
+#[test]
+fn a_count_that_reaches_0_wakes_everyone_even_where_no_room_came() {
+    let mut w = clean_file([Limits::UNLIMITED; 3], 4);
+    w.put(1, Some(PAGE + 5), &[9; 10]).unwrap();
+    w.put(2, Some(2 * PAGE), &[9; 10]).unwrap();
+    assert_eq!(w.jobs.dirty_paid(JobId::ROOT), 2);
+    assert!(!w.jobs.dirty_wake_pending());
+    wait_at(&w, JobId::ROOT);
+    wait_at(&w, w.who[1]);
+    // (page 1 only, a partial write-back: the root's count stays above 0 and no room came there)
+    w.vmos.writeback_begin(w.pv.id, 1, 1).unwrap();
+    assert_eq!(w.vmos.writeback_done(w.pv.id, 1, 1).unwrap(), 1);
+    w.vmos.writeback_repay(&mut w.jobs, w.pv.id, 1, 1).unwrap();
+    assert_eq!(w.jobs.dirty_paid(JobId::ROOT), 1);
+    assert_eq!(
+        owed(&w, JobId::ROOT),
+        (0, false),
+        "no room at the root, and pages are left: no wake"
+    );
+    assert_eq!(
+        owed(&w, w.who[1]),
+        (kcore::dirty::EVERYONE, true),
+        "the writer's own level reached 0: every writer there is woken"
+    );
+    // (the last page: the root's count reaches 0, and its writer is woken though no room came)
+    wait_at(&w, JobId::ROOT);
+    w.vmos.writeback_begin(w.pv.id, 2, 1).unwrap();
+    assert_eq!(w.vmos.writeback_done(w.pv.id, 2, 1).unwrap(), 1);
+    w.vmos.writeback_repay(&mut w.jobs, w.pv.id, 2, 1).unwrap();
+    assert_eq!(w.jobs.dirty_paid(JobId::ROOT), 0);
+    assert_eq!(
+        owed(&w, JobId::ROOT),
+        (kcore::dirty::EVERYONE, true),
+        "the count reached 0: everyone is woken, and finds QUOTA"
+    );
+    assert!(w.jobs.dirty_wake_pending(), "and the level is on the stack");
 }
