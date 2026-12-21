@@ -63,6 +63,12 @@ fn a_large_reserve_survives_trim_and_a_second_reserve() {
         for k in 0..12 * 16u64 {
             m.try_insert(k * 10, k).unwrap();
         }
+        // (make the lower chunks full: a split of one is then the next insert into it)
+        for c in 0..11u64 {
+            for i in 0..8u64 {
+                m.try_insert(c * 80 + i * 10 + 1, 0).unwrap();
+            }
+        }
         m.reserve(10).unwrap();
         if between == 0 {
             m.trim();
@@ -71,7 +77,7 @@ fn a_large_reserve_survives_trim_and_a_second_reserve() {
         }
         for c in 0..10u64 {
             // (one key into each of ten different chunks)
-            assert!(m.insert_reserved(c * 160 + 5, 0).is_ok(), "insert {c}");
+            assert!(m.insert_reserved(c * 80 + 3, 0).is_ok(), "insert {c}");
         }
         assert_eq!(m.short_inserts(), 0);
     }
