@@ -106,6 +106,16 @@ enum Conn {
     },
 }
 
+/// What a connection's `Connect` or `Accept` request keeps while its endpoint lives, in held bytes of its client's account and the pool (`svc::cookies`: the entry's share
+/// of the heap's chunks, as the maps hold it, and the reserve for its notice). The held-bytes limits below are counted in these, so that they bound the cookies a client may
+/// have at once (the connections it may have: a live endpoint keeps its one cookie) and not the price of one, which is the heap's and is what it is.
+const COOKIE_COST: u32 = svc::cookies::ENTRY_BYTES + svc::cookies::RESERVE;
+/// The cookies one client of the stack may keep at once (its held bytes were 64 KiB at the 96 bytes a cookie was charged once: 682, which the suite's 300 queued
+/// connections of one client are well within).
+const CLIENT_COOKIES: u32 = 682;
+/// The cookies all the clients together may keep at once (the pool's held bytes were 256 KiB at 96 bytes a cookie: 2,730).
+const POOL_COOKIES: u32 = 2730;
+
 /// What the stack keeps for a stream, in bytes charged to its account when it is made and given back exactly when it goes (NET7, NET13): its
 /// state, the core's record of the connection and its index rows, netd's own rows of it (the tables below), a held socket's two index rows,
 /// and its connection in the service runtime's table. The buffers are charged apart, at their current size. Rounded up to a multiple of 64.
@@ -2520,7 +2530,7 @@ impl Service for Netd {
                 // no limit of its own on connections or stream bytes: what the pool allows (NET7 as amended, OD411)
                 let limits = Limits {
                     conns: u32::MAX,
-                    held_bytes: 64 * 1024,
+                    held_bytes: CLIENT_COOKIES * COOKIE_COST,
                     inflight: 16,
                     stream_bytes: u64::MAX,
                     file_bytes: u32::MAX,
@@ -2670,7 +2680,7 @@ pub fn app_main() -> i32 {
     // each charges (OD411, NET7).
     let pool = Limits {
         conns: u32::MAX,
-        held_bytes: 256 * 1024,
+        held_bytes: POOL_COOKIES * COOKIE_COST,
         inflight: 64,
         stream_bytes: budget.pool,
         file_bytes: u32::MAX,

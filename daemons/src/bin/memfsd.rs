@@ -143,6 +143,32 @@ fn encode_reply(txid: u32, status: i32, a: u64, payload: &[u8]) -> Option<Vec<u8
     Some(v)
 }
 
+/// The reply of a listing: the entries that fit `max` bytes, built in the one buffer the reply is (a single reservation: the one allocation a listing makes,
+/// as a stat makes one), or no memory.
+fn entries_reply(
+    txid: u32,
+    entries: &[file::DirEntry],
+    max: usize,
+) -> Result<falloc::FVec<u8>, falloc::NoMemory> {
+    let (mut size, mut fit) = (0usize, 0usize);
+    for e in entries {
+        if size + 3 + e.name.len() > max {
+            break;
+        }
+        size += 3 + e.name.len();
+        fit += 1;
+    }
+    let mut out: falloc::FVec<u8> = falloc::FVec::new();
+    out.try_reserve_exact(file::REPLY_HEADER + size)?;
+    out.try_resize(file::REPLY_HEADER, 0)?;
+    file::encode_entries_into(&mut out, &entries[..fit], max)?;
+    out[0..4].copy_from_slice(&txid.to_le_bytes());
+    out[4..8].copy_from_slice(&0i32.to_le_bytes());
+    out[8..16].copy_from_slice(&(fit as u64).to_le_bytes());
+    out[16..20].copy_from_slice(&(size as u32).to_le_bytes());
+    Ok(out)
+}
+
 struct Conn {
     node: NodeId,
     rights: u32,
@@ -496,21 +522,35 @@ impl Server {
                 } else {
                     return self.send(rq, txid, status::BAD_REQUEST, 0, &[], None);
                 };
-                match self.fs.read_dir(node, cookie, 128) {
-                    Ok(list) => {
-                        let entries: Vec<file::DirEntry> = list
-                            .iter()
-                            .map(|(name, k)| file::DirEntry {
-                                is_dir: *k == Kind::Dir,
-                                is_link: *k == Kind::Symlink,
-                                name,
-                            })
-                            .collect();
-                        match file::encode_entries(&entries, file::dir_page(req.b)) {
-                            Ok((bytes, n)) => self.send(rq, txid, 0, n as u64, &bytes, None),
-                            Err(_) => self.send(rq, txid, Status::NoMemory.code(), 0, &[], None),
+                // (the page is gathered on the stack, the names borrowed from the tree: a listing allocates only its reply, as a stat does, so a server whose heap is
+                // full still answers it)
+                const PAGE_ENTRIES: usize = 128;
+                let mut page = [file::DirEntry {
+                    is_dir: false,
+                    is_link: false,
+                    name: &[],
+                }; PAGE_ENTRIES];
+                let mut n = 0;
+                let listed = self
+                    .fs
+                    .read_dir_visit(node, cookie, PAGE_ENTRIES, |name, k| {
+                        page[n] = file::DirEntry {
+                            is_dir: k == Kind::Dir,
+                            is_link: k == Kind::Symlink,
+                            name,
+                        };
+                        n += 1;
+                        Ok(())
+                    });
+                match listed {
+                    Ok(()) => match entries_reply(txid, &page[..n], file::dir_page(req.b)) {
+                        Ok(out) => {
+                            if self.core.reply(rq, out, None) == Sent::Closed {
+                                self.release_closed();
+                            }
                         }
-                    }
+                        Err(_) => self.send(rq, txid, Status::NoMemory.code(), 0, &[], None),
+                    },
                     Err(e) => self.send(rq, txid, err_status(e, 0), 0, &[], None),
                 }
             }

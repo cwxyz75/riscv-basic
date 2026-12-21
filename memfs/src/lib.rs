@@ -1942,20 +1942,50 @@ impl<S: Store> Fs<S> {
         after: Option<&[u8]>,
         max: usize,
     ) -> Result<Vec<(Vec<u8>, Kind)>, Error> {
-        let m = match &self.node(dir)?.data {
-            Data::Dir(m) => m,
-            _ => return Err(Error::NotDirectory),
+        let Data::Dir(m) = &self.node(dir)?.data else {
+            return Err(Error::NotDirectory);
         };
-        let mut out = Vec::new();
-        let iter: alloc::boxed::Box<dyn Iterator<Item = (&Vec<u8>, &NodeId)>> = match after {
-            Some(a) => alloc::boxed::Box::new(
-                m.range::<[u8], _>((core::ops::Bound::Excluded(a), core::ops::Bound::Unbounded)),
-            ),
-            None => alloc::boxed::Box::new(m.iter()),
-        };
-        for (name, id) in iter.take(max) {
-            out.push((name.clone(), self.kind(*id)?));
-        }
+        // (a heap that cannot hold the page, or a name of it, is `NoMemory` and nothing is kept)
+        let mut out: Vec<(Vec<u8>, Kind)> = Vec::new();
+        out.try_reserve_exact(max.min(m.len()))
+            .map_err(|_| Error::NoMemory)?;
+        self.read_dir_visit(dir, after, max, |name, kind| {
+            let mut copy = Vec::new();
+            copy.try_reserve_exact(name.len())
+                .map_err(|_| Error::NoMemory)?;
+            copy.extend_from_slice(name);
+            out.push((copy, kind)); // (room: reserved above)
+            Ok(())
+        })?;
         Ok(out)
+    }
+
+    /// [`Fs::read_dir`] without a copy: `visit` is given each entry's name (borrowed from the tree) and kind, in order, at most `max` of them; it allocates
+    /// nothing, so a server answers a listing from a heap that has no room (the visitor's own storage is the caller's). An `Err` from `visit` ends the walk with it.
+    pub fn read_dir_visit<'a>(
+        &'a self,
+        dir: NodeId,
+        after: Option<&[u8]>,
+        max: usize,
+        mut visit: impl FnMut(&'a [u8], Kind) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let Data::Dir(m) = &self.node(dir)?.data else {
+            return Err(Error::NotDirectory);
+        };
+        match after {
+            Some(a) => {
+                let range = m
+                    .range::<[u8], _>((core::ops::Bound::Excluded(a), core::ops::Bound::Unbounded));
+                for (name, id) in range.take(max) {
+                    visit(name, self.kind(*id)?)?;
+                }
+            }
+            None => {
+                for (name, id) in m.iter().take(max) {
+                    visit(name, self.kind(*id)?)?;
+                }
+            }
+        }
+        Ok(())
     }
 }

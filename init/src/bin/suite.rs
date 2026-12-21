@@ -36724,7 +36724,13 @@ fn a_server_out_of_memory_refuses_and_lives() -> Outcome {
     );
     // the server is alive and answers what keeps nothing
     ensure!(root.stat(b"bin/hello").is_ok(), "memfsd answers a stat");
-    ensure!(root.read_dir().is_ok(), "and a directory listing");
+    if let Err(e) = root.read_dir() {
+        ensure!(
+            false,
+            "and a directory listing: it was refused with status {}",
+            e.status()
+        );
+    }
     ensure!(
         sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 1).status != 0,
         "memfsd did not end"
@@ -57426,6 +57432,41 @@ fn a_strings_vmo_is_legal_tender_whatever_backs_it() -> Outcome {
     Ok(())
 }
 
+/// Whether the launcher's own job is what it was (`before`, with `heap_before` pages in use then) but for its heap: no thread, no object, no queued data to speak of, and no
+/// kernel bytes **except the records of the heap's chunks** it has grown or given back since. The heap keeps one empty chunk and gives back the others (`heapcore`), so a
+/// launcher that served one start at a time holds fewer than one that serves two at once, and a start that overlaps another maps a chunk the quiet launcher did not hold:
+/// the launcher's own memory, which comes and goes with its peak and does not pile up. A kernel byte that moves with no chunk moving is the launcher's own state kept, and fails.
+fn launcher_own_unchanged(
+    own: u64,
+    before: [u64; 4],
+    heap_before: u64,
+    exact: bool,
+) -> Result<bool, Detail> {
+    // (the pages are read before and after the ledger and must agree: a chunk mapped between the two readings is not a figure of either)
+    let pages_a = job_use(own, R::Pages)?.0;
+    let now = ledger_of(own)?;
+    let pages_b = job_use(own, R::Pages)?.0;
+    if pages_a != pages_b {
+        return Ok(false);
+    }
+    let chunk = rt::heap::CHUNK_PAGES as i64;
+    let pages = pages_a as i64 - heap_before as i64;
+    if pages % chunk != 0 {
+        return Ok(false);
+    }
+    let chunks = pages / chunk;
+    let kernel = now[2] as i64 - before[2] as i64;
+    // (a chunk's kernel records: its VMO, its mapping and the pages' own: 1,444 bytes measured; at most one chunk apart, and none at the end)
+    const CHUNK_RECORDS: i64 = 2048;
+    let allowed = if exact { 0 } else { 1 };
+    Ok(now[..2] == before[..2]
+        && now[3] < before[3] + 256
+        && chunks.abs() <= allowed
+        && kernel.abs() <= chunks.abs() * CHUNK_RECORDS
+        && (chunks != 0 || kernel == 0)
+        && kernel * chunks >= 0)
+}
+
 /// T377 and AVR4: a pager the client controls stalls its own start and nothing else, and **a start that waits is the program's, not the launcher's**: the launcher
 /// has one thread (its loop's) before, while a start waits for the client's pager and after; its own job's ledger (objects, kernel bytes, queued data) is what it was
 /// while the start's job and its copy of the strings, its request and its buffer are charged below `programs`; a start on another connection is answered meanwhile;
@@ -57443,6 +57484,7 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
         job_settled(rig.programs, R::Processes, 0)?;
     }
     let own_before = ledger_of(rig.own)?;
+    let heap_before = job_use(rig.own, R::Pages)?.0;
     ensure_eq!(own_before[0], 1, "the launcher has one thread, its loop's");
     let below_before = ledger_of(rig.programs)?;
     let (bytes, mut hs, in_w, out_r) = split_hello_request()?;
@@ -57462,7 +57504,7 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
     // (the queued bytes the launcher's own job is charged for a pending start are a port packet's, tens of bytes; the request's buffer, 40,010 bytes, is the program's)
     let own_now = ledger_of(rig.own)?;
     ensure!(
-        own_now[..3] == own_before[..3] && own_now[3] < own_before[3] + 256,
+        launcher_own_unchanged(rig.own, own_before, heap_before, false)?,
         "the pending start charges the launcher's own job no thread, object, kernel byte or request buffer: {own_now:?}, was {own_before:?}"
     );
     ensure_eq!(
@@ -57487,7 +57529,7 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
     a_start_on_the_other_connection(&rig, 1)?;
     let own_now = ledger_of(rig.own)?;
     ensure!(
-        own_now[..3] == own_before[..3] && own_now[3] < own_before[3] + 256,
+        launcher_own_unchanged(rig.own, own_before, heap_before, false)?,
         "the launcher's own job is what it was after another start too: {own_now:?}, was {own_before:?}"
     );
     // the client goes
@@ -57502,9 +57544,19 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
         below_before,
         "the program's job is gone and nothing is left below `programs`"
     );
+    // Nothing piles up per start: what the launcher's own job holds now (its heap at the peak of two starts at once, kept) is what it holds after more starts.
+    let settled = (job_use(rig.own, R::Pages)?.0, ledger_of(rig.own)?);
+    for txid in 3..6 {
+        a_start_on_the_other_connection(&rig, txid)?;
+    }
+    ensure_eq!(
+        (job_use(rig.own, R::Pages)?.0, ledger_of(rig.own)?),
+        settled,
+        "three more starts left the launcher's own job (pages, then threads, objects, kernel bytes, queued bytes) as it was"
+    );
     let own_now = ledger_of(rig.own)?;
     ensure!(
-        own_now[..3] == own_before[..3] && own_now[3] < own_before[3] + 256,
+        launcher_own_unchanged(rig.own, own_before, heap_before, false)?,
         "the launcher's own job is what it was, with one thread throughout: {own_now:?}, was {own_before:?}"
     );
     // (the launcher serves on: it ends with its last client)
