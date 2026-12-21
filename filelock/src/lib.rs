@@ -10,12 +10,13 @@
 //! are granted in the order they were made among those that conflict: a request is granted only when no held range of another owner conflicts with it
 //! and no earlier queued request that overlaps it does (another owner's that conflicts with it, or the same owner's of the other kind, which the later
 //! request would override); one that is held up by a queued request only is queued too (or `Busy`, without `wait`). An owner's own requests never hold each
-//! other up. A release looks at the queued requests whose range overlaps what it released, through an interval index, and at no others; each such request
+//! other up, and neither does a queued request that is itself held up by what the asker holds (it is behind the asker already: a downgrade, a lock again of
+//! held bytes and an upgrade that waits for the other readers only are never refused for it). A release looks at the queued requests whose range overlaps what it released, through an interval index, and at no others; each such request
 //! finds its earlier rivals through indexes that visit nothing but earlier ones (`Tree::overlapping_before`).
 //!
 //! **Deadlock.** With `detect` on, a request that would wait is refused ([`Reply::Deadlock`]) if the owners it waits for, and the processes they belong to (the
 //! `token` an owner was opened with), wait in a circle. A process waits for the owners of the ranges that hold its request up, *and* for the owners of the earlier queued requests that do (a request waits
-//! behind them too). The walk takes at most one step for each token. Circles through another server are not seen. The token is what a client says it is
+//! behind them too). The walk takes at most one step for each token, and at most a fixed budget of steps in all (past it the request is refused as `Refused::Limit`, a plain failure). Circles through another server are not seen. The token is what a client says it is
 //! (no kernel object stands behind it on the wire today): a client that borrows another process's token can make a request of a third process that waits
 //! on it be refused with `Deadlock` that is not one (it never grants a lock and never loses one); that is recorded as a weakness, not closed.
 //!
@@ -257,8 +258,30 @@ impl File {
             if kind == Kind::Exclusive && o.owner == owner && o.kind == Kind::Exclusive {
                 return true;
             }
+            // (a request that is itself held up by what the asker holds is behind the asker already: going first reorders nothing, and waiting for it would
+            // make a circle of the asker's own making: a downgrade, a lock again of what it holds, an upgrade that waits for the other readers only)
+            if o.owner != owner && self.holds_against(owner, o) {
+                return true;
+            }
             f(o.owner)
         });
+    }
+
+    /// Does `owner` hold a range that conflicts with the queued request `w` (so that `w` waits for `owner`)?
+    fn holds_against(&self, owner: Owner, w: &Waiter) -> bool {
+        let clash = |k: Kind| k == Kind::Exclusive || w.kind == Kind::Exclusive;
+        if let Some((&(_, _), &(e, k))) = self
+            .mine
+            .range((owner, 0)..(owner, w.range.start))
+            .next_back()
+        {
+            if e > w.range.start && clash(k) {
+                return true;
+            }
+        }
+        self.mine
+            .range((owner, w.range.start)..(owner, w.range.end))
+            .any(|(_, &(_, k))| clash(k))
     }
 
     /// Is a request of `owner` for `kind` on `r` (queued under `t`, or not yet: `t` is then `Ticket::MAX`) held up by a held range or by an earlier queued one?
@@ -843,6 +866,15 @@ impl Locks {
                 // (what this request held back is free to go on: a later request that waited behind it, or a shared range that took the place of an exclusive one)
                 lo = lo.min(w.range.start);
                 hi = hi.max(w.range.end);
+                // (a grant gives its owner a range: the owner's other requests are no longer held up by queued ones that wait for that range, wherever they are)
+                if let Some(file) = self.files.get(&fid) {
+                    for &(_, t2) in self.by_owner.range((w.owner, 0)..=(w.owner, END)) {
+                        if let Some(o) = file.waiting.get(&t2) {
+                            lo = lo.min(o.range.start);
+                            hi = hi.max(o.range.end);
+                        }
+                    }
+                }
                 dead = true;
             }
             if !dead {
@@ -872,13 +904,15 @@ impl Locks {
         owner: Owner,
         kind: Kind,
         r: Range,
-    ) -> Result<bool, NoMemory> {
+    ) -> Result<bool, Refused> {
         let mut walk = Walk {
             t0,
             stack: FVec::new(),
             seen: FSet::new(),
             fail: false,
             cycle: false,
+            steps: 0,
+            over: false,
         };
         if let Some(file) = self.files.get(&fid) {
             self.push_holders(file, owner, kind, r, Ticket::MAX, &mut walk);
@@ -900,14 +934,23 @@ impl Locks {
                 }
             }
         }
+        if walk.over {
+            return Err(Refused::Limit);
+        }
         if walk.fail {
-            return Err(NoMemory);
+            return Err(Refused::NoMemory);
         }
         Ok(walk.cycle)
     }
 
     /// Note that the process of owner `o` is waited for: a cycle if it is the walk's own, else to be walked once. `false`: stop.
     fn note(&self, o: Owner, walk: &mut Walk) -> bool {
+        walk.steps += 1;
+        if walk.steps > WALK_BUDGET {
+            walk.over = true;
+            walk.fail = true;
+            return false;
+        }
         let Some(tok) = self.owners.get(&o).map(|i| i.token) else {
             return true;
         };
@@ -947,7 +990,15 @@ impl Locks {
             return;
         }
         file.rivals(skip, kind, r, before, &mut |o| {
-            o == skip || self.note(o, walk)
+            if o == skip {
+                walk.steps += 1;
+                return walk.steps <= WALK_BUDGET || {
+                    walk.over = true;
+                    walk.fail = true;
+                    false
+                };
+            }
+            self.note(o, walk)
         });
     }
 }
@@ -959,4 +1010,10 @@ struct Walk {
     seen: FSet<Token>,
     fail: bool,
     cycle: bool,
+    /// Steps taken (processes and queued requests looked at), against [`WALK_BUDGET`].
+    steps: usize,
+    over: bool,
 }
+
+/// The most steps a deadlock check takes: past it the request is refused as `Limit` (a plain failure) rather than the check being left to grow with other clients' queues.
+const WALK_BUDGET: usize = 20_000;

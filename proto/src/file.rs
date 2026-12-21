@@ -155,8 +155,8 @@ pub mod op {
     // by its death). Every one of these answers at once; none is held open. The ranges are `a..b` (`b` exclusive; [`lock::END`] for the file's end).
     /// Make a lock owner: the endpoint the request carries becomes a connection to this file whose only operations are the lock operations below, and which owns
     /// the range locks sent on it. `a` is the process's token (a number that names it to every owner it makes, which the server uses to find circles of processes
-    /// waiting for each other), `b` the process id `TESTLOCK` reports. Needs READ or WRITE on this connection (the owner keeps those rights: a shared lock needs READ, an exclusive one WRITE,
-    /// else `ACCESS_DENIED`). A directory connection takes lock operations too. The new connection counts against the account's connection limit.
+    /// waiting for each other), `b` the process id `TESTLOCK` reports. Needs READ or WRITE on this connection. (Which kind a descriptor may lock is the descriptor's, decided by the client's library as POSIX has it: one owner
+    /// serves every descriptor of the file a process has open, and locks are advisory: they grant no access to data.) A directory connection takes lock operations too. The new connection counts against the account's connection limit.
     pub const LOCK_OWNER: u16 = 31;
     /// Ask for a lock on `a..b` of the kind in the payload's one byte ([`super::lock::SHARED`], [`super::lock::EXCLUSIVE`]), never waiting. On a file connection it is
     /// `flock`'s (the range must be the whole file, `0..END`); on a lock owner, `fcntl`'s. The reply's status is OK (granted), `LOCK_BUSY` (another owner holds a

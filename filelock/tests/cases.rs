@@ -610,3 +610,69 @@ fn cancelling_all_of_an_owners_requests_ends_the_waits_and_goes_on_with_what_the
     l.cancel_all(1, &mut k);
     l.cancel_all(77, &mut k);
 }
+
+#[test]
+fn a_request_is_not_held_up_by_a_queued_one_that_waits_for_the_asker() {
+    // A holds EX 0..10 and B queues for it: A's downgrade, and A's lock again, are granted (B waits for A, not the other way round)
+    let mut l = table(3, true);
+    let mut k = Rec::default();
+    assert_eq!(l.request(0, X, r(0, 10), None, &mut k), Ok(Reply::Granted));
+    assert!(matches!(
+        l.request(1, X, r(0, 10), Some(1), &mut k),
+        Ok(Reply::Queued(_))
+    ));
+    assert_eq!(l.request(0, X, r(0, 10), None, &mut k), Ok(Reply::Granted));
+    assert_eq!(
+        l.request(0, S, r(0, 10), Some(2), &mut k),
+        Ok(Reply::Granted)
+    );
+    assert!(
+        k.granted.is_empty(),
+        "B still waits for the shared lock to go"
+    );
+    // A and C hold SH, B queues for EX: A's upgrade waits (for C only), and is granted when C lets go, with no deadlock found and no hang
+    let mut l = table(3, false);
+    let mut k = Rec::default();
+    assert_eq!(l.request(0, S, r(0, 10), None, &mut k), Ok(Reply::Granted));
+    assert_eq!(l.request(2, S, r(0, 10), None, &mut k), Ok(Reply::Granted));
+    assert!(matches!(
+        l.request(1, X, r(0, 10), Some(1), &mut k),
+        Ok(Reply::Queued(_))
+    ));
+    assert!(matches!(
+        l.request(0, X, r(0, 10), Some(2), &mut k),
+        Ok(Reply::Queued(_))
+    ));
+    l.unlock(2, r(0, 10), &mut k).unwrap();
+    assert_eq!(k.granted, vec![2], "the upgrade, not a hang");
+    let mut l = table(3, true);
+    let mut k = Rec::default();
+    assert_eq!(l.request(0, S, r(0, 10), None, &mut k), Ok(Reply::Granted));
+    assert_eq!(l.request(2, S, r(0, 10), None, &mut k), Ok(Reply::Granted));
+    assert!(matches!(
+        l.request(1, X, r(0, 10), Some(1), &mut k),
+        Ok(Reply::Queued(_))
+    ));
+    assert!(matches!(
+        l.request(0, X, r(0, 10), Some(2), &mut k),
+        Ok(Reply::Queued(_))
+    ));
+}
+
+#[test]
+fn a_deadlock_check_has_a_budget_and_a_request_past_it_is_refused_plainly() {
+    let mut l = Locks::new(256, true);
+    let mut k = Rec::default();
+    l.open_owner(0, 1, 1, 1).unwrap();
+    assert_eq!(l.request(0, X, r(0, 10), None, &mut k), Ok(Reply::Granted));
+    for i in 1..=400u64 {
+        l.open_owner(i, 1, 1 + i, 1).unwrap();
+        // (some of these are refused once the walks pass the budget: that is the point)
+        let _ = l.request(i, X, r(0, 10), Some(i), &mut k);
+    }
+    l.open_owner(1000, 1, 5000, 1).unwrap();
+    assert!(matches!(
+        l.request(1000, X, r(0, 10), Some(9), &mut k),
+        Err(Refused::Limit)
+    ));
+}

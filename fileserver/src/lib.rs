@@ -1162,14 +1162,7 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                     Ok(e) => e,
                     Err(st) => return refuse(self, st),
                 };
-                match self.add_conn(
-                    account,
-                    ep,
-                    node,
-                    conn_rights & (pr::READ | pr::WRITE),
-                    false,
-                    ext,
-                ) {
+                match self.add_conn(account, ep, node, 0, false, ext) {
                     Ok(key) => {
                         let Some(c) = self.link.conn_mut(key) else {
                             return self.fail(rq, txid, status::BAD_REQUEST);
@@ -1200,18 +1193,6 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                 else {
                     return refuse(self, status::BAD_REQUEST);
                 };
-                // (the owner connection keeps the file connection's read and write rights: a shared lock needs the right to read, an exclusive one the right to
-                // write, as POSIX has it for `fcntl`; `flock` takes either)
-                if role == Role::LockOwner {
-                    let need = if kind == LockKind::Exclusive {
-                        pr::WRITE
-                    } else {
-                        pr::READ
-                    };
-                    if conn_rights & need == 0 {
-                        return refuse(self, Status::AccessDenied.code());
-                    }
-                }
                 // a whole-file lock is of the whole file
                 if role == Role::Node && (r.start != 0 || r.end != lock::END) {
                     return refuse(self, status::BAD_REQUEST);

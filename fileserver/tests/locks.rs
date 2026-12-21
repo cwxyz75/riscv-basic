@@ -403,31 +403,6 @@ fn a_lock_owner_is_a_connection_of_its_account_and_is_refused_when_that_is_full(
 }
 
 #[test]
-fn a_lock_owner_may_lock_only_what_its_file_connection_could_read_or_write() {
-    let mut f = Fixture::new();
-    let (r, w) = (f.another(pr::READ), f.another(pr::WRITE));
-    let (or, ow) = (f.owner(r, 1, 1), f.owner(w, 2, 2));
-    assert_eq!(
-        f.lock(or, EX, 0, 10),
-        pr_denied(),
-        "no write right, no write lock"
-    );
-    assert_eq!(f.lock(or, SH, 0, 10), 0);
-    assert_eq!(
-        f.lock(ow, SH, 20, 30),
-        pr_denied(),
-        "no read right, no read lock"
-    );
-    assert_eq!(f.lock(ow, EX, 20, 30), 0);
-    // flock takes either
-    assert_eq!(f.lock(r, EX, 0, END), 0);
-    // a refused wait closes its endpoint
-    let (rep, ch) = f.lock_wait(or, EX, 40, 50);
-    assert_eq!(rep.status, pr_denied());
-    assert!(f.srv.link.closed_handles.contains(&ch));
-}
-
-#[test]
 fn an_unlock_that_would_split_past_the_limit_is_refused_and_changes_nothing() {
     let mut f = Fixture::new();
     let a = f.another(pr::READ | pr::WRITE);

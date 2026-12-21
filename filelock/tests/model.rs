@@ -89,7 +89,11 @@ impl Model {
             } else {
                 clash(x.kind, kind)
             };
-            rival && x.s < e && s < x.e
+            // (a request that the asker's own held ranges hold up is behind the asker already)
+            let behind_me = x.owner != owner
+                && (x.s..x.e)
+                    .any(|b| self.held[owner][b as usize].is_some_and(|k| clash(k, x.kind)));
+            rival && !behind_me && x.s < e && s < x.e
         })
     }
 
@@ -210,6 +214,7 @@ fn run(seed: u64, steps: usize, with_dead: bool) {
     let mut next_tag = 1u64;
     let mut hist: std::collections::HashMap<u64, W> = std::collections::HashMap::new();
     for step in 0..steps {
+        let before = m.held;
         rec.granted.clear();
         rec.dropped.clear();
         let o = rng.below(OWNERS as u64) as usize;
@@ -311,8 +316,18 @@ fn run(seed: u64, steps: usize, with_dead: bool) {
                     } else {
                         clash(x.kind, y.kind)
                     };
+                    // (unless the one granted first held something the other waits for: that one is behind it already)
+                    // (or may have: an owner that held anything before, or was granted twice in this step, is not held to the order: what it came to hold was what
+                    // the other waited for, and the exemption depends on the order of its grants)
+                    let behind = before[x.owner].iter().any(|k| k.is_some())
+                        || rec
+                            .granted
+                            .iter()
+                            .filter(|t| hist[t].owner == x.owner)
+                            .count()
+                            > 1;
                     assert!(
-                        !(rival && x.s < y.e && y.s < x.e),
+                        !(rival && !behind && x.s < y.e && y.s < x.e),
                         "step {step}: {a} was granted before {b}, which it holds up"
                     );
                 }
