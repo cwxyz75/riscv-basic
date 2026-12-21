@@ -243,23 +243,15 @@ clone and reply paths, and the suite's `/proc` helpers.
 - **A slot the client makes and the server binds** (an unbound view object made in the client's job, sent with `OPEN`, bound by the server).
   It is exact and client-paid, but it needs a new object state, two handles in `OPEN`'s request and new calls.
 
-## Open questions for the owner
+## Owner's answers (2026-12-21)
 
-- **Q1. The handle `OPEN` answers.** Is a duplicate of a view the server keeps per file (this ticket) acceptable in place of the sketch's
-  handle "whose rights allow making views and nothing more"? The client can read, write and map through the duplicate, exactly as through
-  the view `GETVMO` hands out today. Everything it makes from it is counted, granted and its own. The alternative is the view-only right,
-  with handle counting and a kernel writer/exec exclusion (fact 3).
-- **Q2. The S4-SPEC amendment** of section 7 in item 7, as drafted there, or in the owner's words. This covers the reply's handle and the
-  sixth amendment's "no count of its own".
-- **Q3. Who pays for an old lender a client keeps alive.** This ticket charges each lender 1 KiB to the file's account until NO_HOLDERS
-  (item 1). That is the bound on a client that keeps duplicates and reopens. It is the file's account, the J7 complaint in small, because
-  the kernel cannot say who holds a duplicate. Is that acceptable?
-  - If it is not, the read lender could be kept while the file is linked or has connections. Then no new read lender is made for an open
-    file.
-  - The write lender cannot be kept that way: TEXT_BUSY would last for as long as the file exists.
-  - Any other bound needs the kernel to count handles.
+- **Q1: yes.** A duplicate of the per-file view is the handle `OPEN` answers. No view-only right.
+- **Q2: yes, and the owner gives permission for the S4-SPEC amendment** of section 7 (item 7, as drafted in this ticket, covering the reply's
+  handle and the sixth amendment's "no count of its own"). It is appended as a dated amendment at the end of S4-SPEC, never as a rewrite of the
+  body, by the implementing PR. This permission covers that text and nothing else under `docs/specs/`.
+- **Q3: yes.** Each lender is charged 1 KiB to the file's account until NO_HOLDERS.
 
-Until Q1 to Q3 are answered the ticket is not started.
+Nothing is open for the engineer on these.
 
 ## Acceptance
 
