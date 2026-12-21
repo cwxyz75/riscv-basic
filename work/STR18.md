@@ -11,7 +11,7 @@ blocked_by: [STR15]
 refs: [STR0, STR1, STR3, STR7, STR9, STR15, STR16, OD394, OD396, OD212, CONCURRENCY, INVARIANTS, SYSCALLS, KERNEL-V1-SPEC]
 ---
 
-**Items 11 and 12 were added on 2026-12-21 (OD445)**, after the owner's answers below, from `docs/records/ipc-vmo-review-2026-12-21.md` (7.3 and R4). STR20 (a view becomes a
+**Items 10 and 11 were added on 2026-12-21 (OD445)**, after the owner's answers below, from `docs/records/ipc-vmo-review-2026-12-21.md` (7.3 and R4). STR20 (a view becomes a
 File) lands after this ticket, so build it with views.
 
 **Why.** The owner does not want VMOs that "work one way and others another". Today "has a content size or not" is a kind of its own:
@@ -131,9 +131,7 @@ File and line references are to a7f7312d on `epic/streams`. If a line has moved,
     - With a granter, the write is inside the grant, since the grant gate runs before anything is charged. `/tmp` works as today, and clients never get COMMIT.
     - With none, the stream's record carries one bit, taken from the source handle at `stream_create`. A write over a page nobody has committed, on a stream without it, is
       BAD_STATE, as `vmo_write` answers; if bytes have moved, the write ends short. V3 gains the sentence.
-12. **A PRIVATE child past the end of its FILE has no page there, whoever asks** (OD445). (STR20 makes such a child a File, which no `vmo_` call writes. The rule still holds for its mapped stores.) A store through a mapping raises PAGER, but `vmo_write` makes a zero page (`plan_hit`,
-    `kcore/src/aspace.rs`). `vmo_write` and `vmo_commit` of the child there become INVALID_ARGS, unless the child already owns the page. A write that grows the file itself is unchanged. Correct the
-    comment on `found_past_end`.
+    - STR20 narrows "has a granter" to a stream made from a File. Build it here as written.
 
 ## The antipatterns (STR0's list, as in NR0)
 
@@ -179,11 +177,10 @@ Write the tests first and watch each fail on today's code.
   - one test per kind the read gate admits (item 6);
   - `stream_calls_check_their_arguments` with BAD_STATE gone from `stream_create` and `vmo_create_view`.
   - The STR1 to STR9 stream tests and `abi_conformance` pass.
-- **Items 10 to 12:**
+- **Items 10 and 11:**
   - Host (`grant_calls.rs`, `trap_calls.rs`): one table of grants and revokes run on a grant-limited and a trapped file answers bytes for both; a revoke that leaves a hole is INVALID_ARGS.
   - Suite: `a_stream_without_commit_cannot_commit_a_reserve_vmo` (a RESERVE VMO with no granter: BAD_STATE, and the creator's job is charged nothing; with COMMIT it
     writes; with a granter it writes inside the grant). It fails today. The `/tmp` tests pass unchanged.
-  - Suite: `a_private_child_past_its_files_end_answers_alike`: `vmo_write`, `vmo_read` and a mapped store, on a page the child does not own and on one it does. It fails today.
 - **The rows and the generators:** `docs/reference/syscall-tests.tsv` loses the BAD_STATE rows that no longer exist and gains the
   NOT_SUPPORTED ones; kfuzz-gen knows unaligned child lengths.
 - **ABI by the written rule:** the content size of a fresh VMO, the end of adoption and the BAD_STATEs that go change meanings, so this

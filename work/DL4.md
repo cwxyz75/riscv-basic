@@ -88,3 +88,5 @@ Nothing is shared between two instances. This is D21.
   waits for nobody: it reads with read requests (`rt/src/aread.rs`). STR21 will refuse the mapping without MAY_WAIT, and the launcher may not pass it for a
   client's handle. Ways to look at: relocate in the new process before its first instruction; or read the pages to be relocated by read request and write them
   into an ordinary VMO of the program's job (a copy of RELRO and data only, which are private in any case).
+- **A second open problem: `fork` of a program loaded from the disk.** Its data segment is then a writable private copy of a disk file, and `fork` cannot snapshot memory that has a pager above it
+  (STR20, item 9): it fails with ENOMEM. Today no program has such a segment, since the loader copies. The second way above solves this one too, since the data is then ordinary memory.

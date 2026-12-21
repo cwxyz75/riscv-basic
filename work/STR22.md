@@ -25,9 +25,10 @@ each multiplies the answers a call can give.
 1. `pager_create_vmo` always makes a file VMO: the largest size, a content size of `bytes`, and the dirty trap. Its only flag is WRITER_PAYS. The bits FILE,
    TRAP_DIRTY and RESIZABLE are INVALID_ARGS there.
 2. Go: a pager VMO's `vmo_set_size` and its exemption in the strangers' check for a resize (OD248), `pager_query_dirty`'s buffer without a header, the
-   branches `is_file_pager` and `trapped` separate from "has a pager", and the info bits FILE and TRAP_DIRTY (PAGER says it).
-3. **The handle `pager_create_vmo` returns has no TRANSFER**, nor has any duplicate, so it cannot be sent in a message. With STR20 this makes one sentence true of the whole system: ***a VMO
-   somebody sent you never waits on another program.*** It waits for STR11 because `rt::direct` is given fsd's VMO until then. (`process_clone_handles` copies it into a process of the same job that its
+   branches `is_file_pager` and `trapped` separate from "has a pager", and STR20's case for a File over a pager's VMO made without FILE.
+3. **The handle `pager_create_vmo` returns has no TRANSFER**, nor has any duplicate, so it cannot be sent in a message. With STR20 this makes one sentence true of the whole system: ***no `vmo_` call on
+   a VMO somebody sent you, and no touch of a mapping of it, waits for another program to act.*** A File, a stream and a read request may; a stream even over a plain VMO, since a write that
+   grows it queues for the append hold, which another writer keeps while it waits for a grant. It waits for STR11 because `rt::direct` is given fsd's VMO until then. (`process_clone_handles` copies it into a process of the same job that its
    holder made, as every handle with DUPLICATE. The STR15 tests that send a FILE maker to another process change: the maker of an ordinary VMO can still be sent.)
 4. **WRITER_PAYS stays a flag.** It is a policy, and a server of read-only files has no use for it.
 5. **What this costs, and the review understated it.** A pager that does not care about dirtying cannot grant a whole file in one call: a grant covers at most
