@@ -20736,7 +20736,27 @@ fn a_proc_file_read_a_byte_at_a_time_is_one_rendering() -> Outcome {
             "the text is read and sized through the stream"
         );
     }
+    // a clone of the connection is an open of its own: it is rendered now, and shows the program (the file the first connection holds is the old moment)
+    let mut g = f.clone_conn(prt::READ).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        g.read_all().map_err(|e| msg_e(e, line!()))?.to_vec(),
+        b"0.00 0.00 0.00 1/1 7\n".to_vec(),
+        "a clone is rendered when it is made"
+    );
+    g.close();
     f.close();
+    // a connection opened with no right to read has no text: no stream, and nothing to ask the size of
+    let mut n = rig
+        .root
+        .open(b"uptime", 0, 0)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(n.stream, 0, "no stream for an open that may not read");
+    match n.fstat() {
+        Err(e) if e == S::AccessDenied.code() => {}
+        Err(e) => return Err(msg_e(e, line!())),
+        Ok(_) => return Err(msg_at(line!())),
+    }
+    n.close();
     Ok(())
 }
 
@@ -20847,6 +20867,87 @@ fn stat_of_proc_renders_nothing() -> Outcome {
     Ok(())
 }
 
+/// STR12: an open of `/proc/meminfo` that waits for `memd` is not lost when its client goes, or when `memd` does. A client closes its connection while its open is
+/// parked: the open is answered when `memd` answers, to nobody, its stream and rendering go with the reply that is not delivered, and the server serves on. A second open is parked and `memd` closes its
+/// channel: the open is answered with no figures (the cache line is 0), and the server serves on.
+fn a_parked_meminfo_open_survives_its_client_and_memd() -> Outcome {
+    let mut rig = start_procd(true)?;
+    let memd = rig.memd.unwrap();
+    let park = |rig: &mut ProcdRig, conn: &Fs| -> Result<u64, Detail> {
+        let (mine, theirs) = channel()?;
+        let open = proto::file::Request {
+            txid: 9,
+            op: pop::OPEN,
+            flags: 0,
+            rights: prt::READ,
+            a: 0,
+            b: 0,
+            payload: b"meminfo",
+        }
+        .encode()
+        .map_err(|_| msg_at(line!()))?;
+        raw_request(conn.ch, &open, &[theirs])?;
+        let w = sys::object_wait(
+            rig.memd.unwrap_or(0),
+            sig::READABLE | sig::PEER_CLOSED,
+            sys::clock_get() + 10_000,
+        );
+        ensure_eq!(w.status, 0, "the open asks memd");
+        Ok(mine)
+    };
+    let mut buf = [0u8; 256];
+    // the client goes
+    let c = rig
+        .root
+        .clone_conn(prt::READ | prt::ENUMERATE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mine = park(&mut rig, &c)?;
+    let r = sys::channel_read(memd, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
+    ensure_eq!(r.status, 0, "memd's question");
+    let q = proto::memd::decode_request(&buf[..r.a1]).map_err(|_| msg_at(line!()))?;
+    let txid = q.txid;
+    sys::handle_close(c.ch);
+    let answer = proto::memd::encode_reply(txid, proto::memd::status::BAD_REQUEST, &[])
+        .map_err(|_| msg_at(line!()))?;
+    raw_request(memd, &answer, &[])?;
+    // (a parked connection's close is seen when its request is answered: the open is made for the client that went, its reply goes nowhere, and the new connection
+    // ends with the client's own end, which the client closes as it goes)
+    sys::handle_close(mine);
+    ensure!(
+        !procd_text(&mut rig.root, b"uptime")?.is_empty(),
+        "the server serves on"
+    );
+    // memd goes
+    let c2 = rig
+        .root
+        .clone_conn(prt::READ | prt::ENUMERATE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mine2 = park(&mut rig, &c2)?;
+    let r = sys::channel_read(memd, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
+    ensure_eq!(r.status, 0, "memd's second question");
+    sys::handle_close(memd);
+    rig.memd = None;
+    let w = sys::object_wait(
+        c2.ch,
+        sig::READABLE | sig::PEER_CLOSED,
+        sys::clock_get() + 10_000,
+    );
+    ensure_eq!(w.status, 0, "the open is answered when memd goes");
+    let mut rbuf = alloc::vec![0u8; 4096];
+    let mut hs = [0u64; 2];
+    let r = sys::channel_read(c2.ch, rbuf.as_mut_ptr(), rbuf.len(), hs.as_mut_ptr(), 2);
+    ensure_eq!((r.status, r.a2), (0, 1), "the reply carries the stream");
+    let mut f = Fs::with_stream(mine2, hs[0]);
+    let text = String::from_utf8_lossy(&f.read_all().map_err(|e| msg_e(e, line!()))?).into_owned();
+    f.close();
+    ensure!(
+        text.contains("Cached:         0 kB"),
+        "no figures from memd: {text}"
+    );
+    sys::handle_close(c2.ch);
+    Ok(())
+}
+
 /// STR12: a client that opens many `/proc` files meets its own limit. The rendering is a VMO of the server's, charged to the opener's account (`held_bytes`, rounded up
 /// to a page), and the charge returns when the last holder of the VMO (the client's stream) goes. An account with room for three renderings opens three files and is
 /// refused the fourth with QUOTA; a sibling with no limit still opens; closing one gives the room back. (The account is made with the `ACCOUNT` request, which a
@@ -20883,20 +20984,57 @@ fn many_open_proc_files_meet_the_openers_account() -> Outcome {
         other,
         "what the three opened is the file"
     );
-    // closing one returns its charge, when the server has seen its last holder go
+    // closing one returns its charge at once: the server looks at the renderings nothing holds before it refuses
     files.pop().unwrap().close();
-    let mut again = None;
-    ensure!(
-        memd_until(5000, || match acct.open(b"cpuinfo", 0, prt::READ) {
-            Ok(f) => {
-                again = Some(f);
-                Ok(true)
-            }
-            Err(e) if e == pst::QUOTA => Ok(false),
-            Err(e) => Err(msg_e(e, line!())),
-        })?,
-        "the room of a closed file comes back"
+    let again = Some(
+        acct.open(b"cpuinfo", 0, prt::READ)
+            .map_err(|e| msg_e(e, line!()))?,
     );
+    // an account looser than the one it is made under, a held-bytes figure no account holds, and the depth of accounts
+    match acct.account(u32::MAX, u32::MAX, 8 * 4096, 0, prt::READ) {
+        Err(e) if e == pst::BAD_REQUEST => {}
+        Err(e) => return Err(msg_e(e, line!())),
+        Ok(_) => return Err(msg_at(line!())),
+    }
+    let (mine, theirs) = channel()?;
+    let huge = proto::file::Request {
+        txid: 5,
+        op: pop::ACCOUNT,
+        flags: 0,
+        rights: prt::READ,
+        a: u64::MAX,
+        b: u64::MAX,
+        payload: &[],
+    }
+    .encode()
+    .map_err(|_| msg_at(line!()))?;
+    raw_request(rig.root.ch, &huge, &[theirs])?;
+    ensure_eq!(
+        reply_status(rig.root.ch)?,
+        pst::BAD_REQUEST,
+        "held bytes beyond 32 bits"
+    );
+    sys::handle_close(mine);
+    let mut chain = Vec::new();
+    let mut depth_refused = false;
+    for _ in 0..24 {
+        let top = match chain.last_mut() {
+            Some(l) => l,
+            None => &mut rig.root,
+        };
+        match top.account(u32::MAX, u32::MAX, 0, 0, prt::READ | prt::ENUMERATE) {
+            Ok(a) => chain.push(a),
+            Err(e) if e == pst::QUOTA => {
+                depth_refused = true;
+                break;
+            }
+            Err(e) => return Err(msg_e(e, line!())),
+        }
+    }
+    ensure!(depth_refused, "accounts nest to a depth and no further");
+    for a in chain {
+        a.close();
+    }
     // a refusal of rights, and the account of a file
     match rig.root.account(
         u32::MAX,
@@ -68694,6 +68832,10 @@ pub fn app_main() -> i32 {
         (
             "many_open_proc_files_meet_the_openers_account",
             many_open_proc_files_meet_the_openers_account,
+        ),
+        (
+            "a_parked_meminfo_open_survives_its_client_and_memd",
+            a_parked_meminfo_open_survives_its_client_and_memd,
         ),
         (
             "a_foreground_set_larger_than_one_message_is_ended_by_ctrl_c",

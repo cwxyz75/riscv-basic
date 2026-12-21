@@ -271,6 +271,8 @@ struct Accts {
     on: bool,
     /// On the memory filesystem: its root, in an account of its own.
     mem: Option<Fs>,
+    /// On `/proc` (STR12: the renderings a program opens are charged to its account there): the root of `procd`, in an account of its own.
+    proc: Option<Fs>,
     /// On each volume (by its registry name `vol-<name>`): the volume's root, in an account of its own.
     vols: Vec<(Vec<u8>, Fs)>,
 }
@@ -281,6 +283,7 @@ impl Default for Accts {
             limits: svc::DEFAULT_LIMITS,
             on: false,
             mem: None,
+            proc: None,
             vols: Vec::new(),
         }
     }
@@ -293,6 +296,9 @@ impl Accts {
     fn close(self) {
         if let Some(m) = self.mem {
             m.close();
+        }
+        if let Some(p) = self.proc {
+            p.close();
         }
         for (_, v) in self.vols {
             v.close();
@@ -1839,6 +1845,31 @@ impl Os {
             }
             _ => {}
         }
+        // and on `/proc`, the same way (a program that opens many files there meets its own limit)
+        let minted = match parent.as_deref_mut() {
+            Some(p) => p.accts.proc.as_mut(),
+            None => self.proc_root.as_mut(),
+        }
+        .map(|src| {
+            // (`/proc` is read-only: the account's root has the rights the shell's connection to it has)
+            src.account(
+                l.conns,
+                l.inflight,
+                l.held_bytes,
+                l.file_bytes_wire(),
+                rights::READ | rights::ENUMERATE,
+            )
+            .map_err(i32::from)
+        });
+        match minted {
+            Some(Ok(a)) => accts.proc = Some(a),
+            Some(Err(e)) if shell_core::account_refusal_ends_start(e) => {
+                drop_stdio(stdio);
+                accts.close();
+                return Err(refused("an account on /proc", e));
+            }
+            _ => {}
+        }
         let r = self.start_inner(pid, prog, argv, env, stdio, parent, &mut accts);
         match (&r, self.pending_broker.as_mut()) {
             // the broker keeps the program's accounts for its children
@@ -2194,7 +2225,7 @@ impl Os {
                 Err(_) => {}
             }
         }
-        if let Some(d) = self.proc_root.as_mut() {
+        if let Some(d) = accts.proc.as_mut().or(self.proc_root.as_mut()) {
             match d.clone_conn(rights::READ | rights::ENUMERATE) {
                 Ok(c) => {
                     if ns_push(

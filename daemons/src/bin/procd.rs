@@ -36,7 +36,7 @@
 extern crate alloc;
 
 use alloc::collections::BTreeMap;
-use falloc::{FMap, FVec, OrAbort, Reserved};
+use falloc::{FMap, FSet, FVec, OrAbort, Reserved};
 use proto::file::{self, flags, op, rights as pr, status};
 use proto::startup::Role;
 use rt::abi::signals;
@@ -54,8 +54,8 @@ const MEMD_KEY: u64 = 1 << 63 | 1;
 /// are set, which `CTL_KEY` and `MEMD_KEY` do not have together).
 const ENTRY_KEY: u64 = 3 << 62;
 const PAGE_KB: u64 = 4;
-/// Port keys of the snapshots' VMOs, bound for NO_HOLDERS: the tag with the snapshot's number in the low bits (only the second bit of the tag is set).
-const SNAP_KEY: u64 = 1 << 62;
+/// Port keys of the snapshots' VMOs, bound for NO_HOLDERS: the tag with the snapshot's number in the low bits (the top bit set, as every key that is no connection's, and bit 61: `CTL_KEY`, `MEMD_KEY` and `ENTRY_KEY` have none of these together).
+const SNAP_KEY: u64 = 1 << 63 | 1 << 61;
 const PAGE: usize = 4096;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -138,6 +138,8 @@ struct Procd {
     memd_waiters: BTreeMap<u64, (Req, FVec<u8>, Option<u64>)>,
     /// The renderings some stream outside still holds, by number (the low bits of the port key that reports their last holder going).
     snaps: FMap<u64, Snap>,
+    /// The same renderings by (account, number): a refusal for the account's limit looks at the renderings of that account's limiting subtree only.
+    by_account: FSet<(u32, u64)>,
     next_snap: u64,
     ctl: u64,
     /// By pid. There is no count to limit: they come only from the shell (the control channel), one for each process it started, and
@@ -487,8 +489,45 @@ impl Procd {
         let Some(s) = self.snaps.remove(&id) else {
             return;
         };
+        self.by_account.remove(&(s.account.0, id));
         sys::handle_close(s.vmo);
         self.core.release_held(s.account, s.charged);
+    }
+
+    /// An account is refused for its `held_bytes`: the renderings whose last holder has gone, and whose report has not been taken yet (the memory worker settles it a little
+    /// after the close), are given back first, as `Core::admit` ends the closed connections of a full account before it refuses. Only the renderings of the subtree of the nearest
+    /// account that has a limit are looked at, each once, and each by the count the kernel keeps (`outside`), no other.
+    fn release_unheld(&mut self, account: AccountId) {
+        let mut top = account;
+        while self
+            .core
+            .accounts()
+            .limits(top)
+            .is_ok_and(|l| l.held_bytes == u32::MAX)
+        {
+            match self.core.accounts().parent(top) {
+                Some(p) => top = p,
+                None => break,
+            }
+        }
+        let mut ids: FVec<u64> = FVec::new();
+        'walk: for a in self.core.accounts().subtree(top) {
+            for &(_, id) in self.by_account.range((a.0, 0)..=(a.0, u64::MAX)) {
+                let Some(s) = self.snaps.get(&id) else {
+                    continue;
+                };
+                let mut buf = [0u8; rt::abi::info::VmoInfo::BYTES];
+                if sys::object_get_info(s.vmo, rt::abi::info::VMO, &mut buf).status == 0
+                    && rt::abi::info::VmoInfo::from_bytes(&buf).outside == 0
+                    && ids.try_push(id).is_err()
+                {
+                    break 'walk;
+                }
+            }
+        }
+        for &id in ids.iter() {
+            self.snapshot_released(id);
+        }
     }
 
     /// The rendering of `target`, made once for a connection `account` opens: written into a VMO, charged to `account`, and given as a read-only stream over a view
@@ -503,7 +542,13 @@ impl Procd {
         let bytes = len.div_ceil(PAGE).max(1) * PAGE;
         let charged = u32::try_from(bytes).map_err(|_| nomem)?;
         self.snaps.reserve(1).map_err(|_| nomem)?;
-        match self.core.accounts().charge_held(account, charged) {
+        self.by_account.reserve(1).map_err(|_| nomem)?;
+        let mut charge = self.core.accounts().charge_held(account, charged);
+        if matches!(charge, Err(svc::Refuse::Quota)) {
+            self.release_unheld(account);
+            charge = self.core.accounts().charge_held(account, charged);
+        }
+        match charge {
             Ok(()) => {}
             Err(svc::Refuse::Quota) => return Err(status::QUOTA),
             Err(svc::Refuse::NoMemory) => return Err(nomem),
@@ -524,6 +569,7 @@ impl Procd {
                         },
                     )
                     .reserved();
+                self.by_account.insert_reserved((account.0, id)).reserved();
                 // (bound last: the level of NO_HOLDERS is down while the stream holds the file, and the report comes once, when its last holder leaves)
                 let b = sys::port_bind_flags(
                     self.core.port(),
@@ -534,6 +580,7 @@ impl Procd {
                 );
                 if b.status != 0 {
                     self.snaps.remove(&id);
+                    self.by_account.remove(&(account.0, id));
                     sys::handle_close(stream);
                     sys::handle_close(vmo);
                     self.core.release_held(account, charged);
@@ -674,7 +721,7 @@ impl Service for Procd {
     fn other_event(&mut self, key: u64, observed: u32) {
         if key == CTL_KEY && observed & signals::READABLE != 0 {
             self.control();
-        } else if key & (3 << 62) == SNAP_KEY {
+        } else if key & (7 << 61) == SNAP_KEY {
             if observed & signals::NO_HOLDERS != 0 {
                 self.snapshot_released(key & !SNAP_KEY);
             }
@@ -1054,6 +1101,7 @@ pub fn app_main() -> i32 {
         memd_figures: None,
         memd_waiters: BTreeMap::new(),
         snaps: FMap::new(),
+        by_account: FSet::new(),
         next_snap: 1,
         ctl,
         entries: BTreeMap::new(),
