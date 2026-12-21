@@ -2477,8 +2477,9 @@ pub fn a_load_past_the_end_of_a_mapped_file_faults() -> Outcome {
     Ok(())
 }
 
-/// A write that grows a file whose old tail page is not in memory (the content ends inside page 1, which was reclaimed first) asks the pager for that page, once, and for no page of
-/// the ones it makes past the end; the bytes the page held past the old end are zeros afterwards.
+/// STR16: a write that grows a file whose old tail page is not in memory (the content ends inside page 1, which nobody supplied) asks the pager for **nothing**: the pages it makes past the end
+/// and the gap are the kernel's zeros, and the old tail's bytes past the old end are zeros whatever the pager keeps. (STR3 asked for the old tail page, once.) A later read of the tail asks for the
+/// page, which the pager holds below the old end, and the kernel zeroes what it supplies from the old end.
 pub fn a_growing_write_asks_for_the_old_tail_page_at_most() -> Outcome {
     let (pager, ch, v) = file_pager(FP_PAGE + 1000)?;
     let s = stream(v, ast::WRITE)?;
@@ -2488,16 +2489,12 @@ pub fn a_growing_write_asks_for_the_old_tail_page_at_most() -> Outcome {
     FP_BUF.store(buf_map(10, 0x5a)? as u64, Ordering::SeqCst);
     FP_DONE.store(0, Ordering::SeqCst);
     let t = new_thread(fp_writer, 0)?;
-    let (key, off, len, kind) = pager_request(ch)?;
-    ensure_eq!(
-        (key, off, len, kind),
-        (FP_KEY, FP_PAGE, FP_PAGE, rt::abi::pager::READ),
-        "the old tail page, and it only"
-    );
-    ensure_eq!(FP_DONE.load(Ordering::SeqCst), 0, "the writer waits for it");
-    // the page the pager supplies carries stale bytes past the old end of the file
-    fp_supply(pager, v, 1, 0x55)?;
-    wait_signal(t, sig::TERMINATED, 2000, "the writer ends")?;
+    wait_signal(
+        t,
+        sig::TERMINATED,
+        2000,
+        "the writer ends with no request to wait for",
+    )?;
     sys::handle_close(t);
     ensure_eq!(
         (
@@ -2509,26 +2506,44 @@ pub fn a_growing_write_asks_for_the_old_tail_page_at_most() -> Outcome {
     );
     fp_no_request(
         ch,
-        "no request for the pages the write made past the end, nor a second one for the tail",
+        "no request: not for the old tail, nor for the pages the write made past the end",
     )?;
     ensure_eq!(
         end_of(s)?,
         FP_PAGE + 1000 + 4 * FP_PAGE + 10,
         "the file's size"
     );
-    // the old tail reads zeros past the old end, and the new bytes are where they were written
-    let rs = stream(v, ast::READ)?;
-    let mut got = vec![0u8; (FP_PAGE - 1000) as usize];
-    let r = sys::stream_xfer(rs, false, got.as_mut_ptr(), got.len(), FP_PAGE + 1000);
+    // the old tail: a read asks for page 1 (it holds the pager's bytes below the old end), once, and what the pager keeps past that end reads as zeros
+    FP_V.store(v, Ordering::SeqCst);
+    FP_OFF.store(FP_PAGE, Ordering::SeqCst);
+    FP_LEN.store(FP_PAGE, Ordering::SeqCst);
+    FP_BUF.store(buf_map(FP_PAGE, 0xee)? as u64, Ordering::SeqCst);
+    FP_DONE.store(0, Ordering::SeqCst);
+    FP_STATUS.store(1, Ordering::SeqCst);
+    let t = new_thread(fp_reader, 0)?;
+    let (key, off, len, kind) = pager_request(ch)?;
     ensure_eq!(
-        (r.status, r.a1 as usize),
-        (0, got.len()),
-        "read the old tail"
+        (key, off, len, kind),
+        (FP_KEY, FP_PAGE, FP_PAGE, rt::abi::pager::READ),
+        "the reader asks for the old tail page"
+    );
+    fp_supply(pager, v, 1, 0x55)?;
+    wait_signal(t, sig::TERMINATED, 2000, "the reader ends")?;
+    sys::handle_close(t);
+    ensure_eq!(FP_STATUS.load(Ordering::SeqCst), 0, "the read");
+    // SAFETY: the buffer is `FP_PAGE` bytes `buf_map` made and the reader has ended.
+    let got = unsafe {
+        core::slice::from_raw_parts(FP_BUF.load(Ordering::SeqCst) as *const u8, FP_PAGE as usize)
+    };
+    ensure!(
+        got[..1000].iter().all(|&b| b == 0x55),
+        "the pager's bytes below the old end"
     );
     ensure!(
-        got.iter().all(|&b| b == 0),
+        got[1000..].iter().all(|&b| b == 0),
         "the bytes the pager's page held past the old end are zeros"
     );
+    let rs = stream(v, ast::READ)?;
     let mut got = [0u8; 10];
     let r = sys::stream_xfer(
         rs,
@@ -2539,6 +2554,7 @@ pub fn a_growing_write_asks_for_the_old_tail_page_at_most() -> Outcome {
     );
     ensure_eq!((r.status, r.a1), (0, 10), "read the new bytes");
     ensure_eq!(got, [0x5au8; 10], "as they were written");
+    fp_no_request(ch, "nothing more was asked")?;
     for h in [rs, s, v, pager, ch] {
         sys::handle_close(h);
     }
@@ -2668,6 +2684,387 @@ pub fn cut_then_grow_reads_zeros() -> Outcome {
     ensure_eq!(head, [0x77u8; 100], "as it was");
     fp_no_request(ch, "nothing asked the pager: the pages are in memory")?;
     for h in [s, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// STR16: a pager that keeps the old bytes of a file it was cut from (its store is never truncated) cannot show them after a regrowth: the pager answers 0x77 for every page and also supplies the
+/// old range unasked after the regrowth. A stream read, `vmo_read`, a mapped load and `vmo_read_async` all see zeros, and the pager is asked for nothing above the cut.
+pub fn a_pager_that_keeps_old_bytes_cannot_show_them_after_a_cut_and_regrowth() -> Outcome {
+    let (pager, ch, v) = file_pager(4 * FP_PAGE)?;
+    for p in 0..4 {
+        fp_supply(pager, v, p, 0x77)?;
+    }
+    ok(
+        sys::vmo_set_content_size(v, FP_PAGE + 100),
+        "cut inside page 1",
+    )?;
+    ok(sys::vmo_set_content_size(v, 8 * FP_PAGE), "grow again")?;
+    // the pager supplies the old range again, unasked: the kernel keeps what it zero-fills
+    for p in 1..4 {
+        fp_supply(pager, v, p, 0x77)?;
+    }
+    let from = FP_PAGE + 100;
+    let n = (8 * FP_PAGE - from) as usize;
+    // a stream
+    let s = stream(v, ast::READ)?;
+    let mut got = vec![0u8; n];
+    let r = sys::stream_xfer(s, false, got.as_mut_ptr(), n, from);
+    ensure_eq!((r.status, r.a1 as usize), (0, n), "the stream read");
+    ensure!(got.iter().all(|&b| b == 0), "a stream read shows zeros");
+    // vmo_read
+    let mut got = vec![0xeeu8; n];
+    let r = sys::vmo_read(v, from, got.as_mut_ptr(), n);
+    ensure_eq!(r.status, 0, "vmo_read");
+    ensure!(got.iter().all(|&b| b == 0), "vmo_read shows zeros");
+    // a mapped load, a byte in every page past the cut
+    let at = ok(
+        sys::process_map_anywhere(me()?, v, 0, 8 * FP_PAGE, PF_R),
+        "map the file",
+    )?
+    .a1 as u64;
+    for off in [
+        FP_PAGE + 100,
+        FP_PAGE + 4000,
+        2 * FP_PAGE,
+        3 * FP_PAGE + 5,
+        5 * FP_PAGE,
+        7 * FP_PAGE + 4095,
+    ] {
+        // SAFETY: the mapping is readable and 8 pages long; `off` is inside it.
+        let b = unsafe { core::ptr::read_volatile((at + off) as *const u8) };
+        ensure_eq!(b, 0, "a mapped load shows zeros");
+    }
+    // SAFETY: as above.
+    ensure_eq!(
+        unsafe { core::ptr::read_volatile((at + FP_PAGE + 99) as *const u8) },
+        0x77,
+        "what stayed"
+    );
+    ok(sys::process_unmap(me()?, at), "unmap")?;
+    // vmo_read_async
+    let started = rt::aread::Request::start(v, from, 3 * FP_PAGE, 0);
+    ensure!(
+        started.is_ok(),
+        "vmo_read_async: {:?}",
+        started.as_ref().err()
+    );
+    let Ok(mut req) = started else {
+        return Ok(());
+    };
+    wait_signal(
+        req.handle(),
+        sig::READABLE,
+        2000,
+        "the read request completes",
+    )?;
+    let mut buf = vec![0xeeu8; 3 * FP_PAGE as usize];
+    match req.result(&mut buf) {
+        core::task::Poll::Ready(Ok(m)) => {
+            ensure_eq!(m, buf.len(), "the request's bytes");
+            ensure!(buf.iter().all(|&b| b == 0), "vmo_read_async shows zeros");
+        }
+        other => {
+            ensure!(false, "the request's result: {:?}", other);
+        }
+    }
+    drop(req);
+    fp_no_request(ch, "nothing above the cut was asked of the pager")?;
+    for h in [s, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// STR16: a growth to a gibibyte is a hole: a read in the middle and at the last page is zeros with no request, and the VMO's committed pages stay 0 after the stream reads; a mapped load of
+/// a hole page makes one page.
+pub fn a_hole_of_a_gibibyte_reads_zeros_with_no_request() -> Outcome {
+    let (pager, ch, v) = file_pager(FP_PAGE)?;
+    fp_supply(pager, v, 0, 0x66)?;
+    ok(sys::vmo_set_content_size(v, 1 << 30), "grow to a gibibyte")?;
+    let s = stream(v, ast::READ)?;
+    for off in [512u64 << 20, (1u64 << 30) - FP_PAGE] {
+        let mut got = vec![0xeeu8; FP_PAGE as usize];
+        let r = sys::stream_xfer(s, false, got.as_mut_ptr(), got.len(), off);
+        ensure_eq!((r.status, r.a1 as usize), (0, got.len()), "read the hole");
+        ensure!(got.iter().all(|&b| b == 0), "the hole is zeros");
+    }
+    fp_no_request(ch, "a hole is asked of nobody")?;
+    ensure_eq!(
+        vmo_info(v)?.committed_pages,
+        1,
+        "only the supplied page: the reads made nothing"
+    );
+    let at = ok(
+        sys::process_map_anywhere(me()?, v, 512 << 20, FP_PAGE, PF_R),
+        "map a hole page",
+    )?
+    .a1 as u64;
+    // SAFETY: the page was just mapped readable.
+    ensure_eq!(
+        unsafe { core::ptr::read_volatile(at as *const u8) },
+        0,
+        "a mapped load of the hole"
+    );
+    fp_no_request(ch, "the load asked nothing")?;
+    ensure_eq!(vmo_info(v)?.committed_pages, 2, "the load made one page");
+    ok(sys::process_unmap(me()?, at), "unmap")?;
+    for h in [s, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// STR16: a mapped store into a hole of a `TRAP_DIRTY | WRITER_PAYS` file asks the server for the GRANT (never a READ), the storing job is charged one page and the server's job none, and
+/// the charge goes back to the server's job at `pager_writeback_done`.
+pub fn a_store_into_a_hole_waits_for_the_grant_and_the_writer_pays() -> Outcome {
+    let root = root_job()?;
+    let server = wp_job(root, 64)?;
+    let r = ok(sys::pager_create(), "pager_create")?;
+    let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+    let v = ok(
+        sys::pager_create_vmo_in(
+            pager,
+            TD_KEY,
+            TD_PAGE,
+            rt::abi::vmo_flags::FILE
+                | rt::abi::vmo_flags::TRAP_DIRTY
+                | rt::abi::vmo_flags::WRITER_PAYS,
+            server,
+        ),
+        "a trapped file in the server's job",
+    )?
+    .a1 as u64;
+    fp_supply(pager, v, 0, 0x11)?;
+    ok(
+        sys::vmo_set_content_size(v, 8 * TD_PAGE),
+        "grow: pages 1.. are a hole",
+    )?;
+    let vw = view(v)?;
+    let at = ok(
+        sys::process_map_anywhere(me()?, vw, 0, 8 * TD_PAGE, PF_R | PF_W),
+        "map the view",
+    )?
+    .a1 as u64;
+    let (s0, c0) = (wp_pages(server)?, vmo_info(v)?.committed_pages);
+    TD_ADDR.store(at + 4 * TD_PAGE + 8, Ordering::SeqCst);
+    TD_DONE.store(0, Ordering::SeqCst);
+    let t = new_thread(td_storer, 0)?;
+    let (key, off, len, kind) = pager_request(ch)?;
+    ensure_eq!(
+        (key, off, len, kind),
+        (TD_KEY, 4 * TD_PAGE, TD_PAGE, rt::abi::pager::GRANT),
+        "a GRANT for the page, never a READ"
+    );
+    ensure!(!request_waiting(ch, 20), "no second request");
+    ensure_eq!(TD_DONE.load(Ordering::SeqCst), 0, "the store waits");
+    ensure_eq!(
+        (wp_pages(server)?, vmo_info(v)?.committed_pages),
+        (s0, c0),
+        "nothing is made or charged to the server while it waits"
+    );
+    ok(
+        sys::pager_grant(pager, v, 4 * TD_PAGE, TD_PAGE),
+        "grant the page",
+    )?;
+    wait_signal(t, sig::TERMINATED, 2000, "the store goes through")?;
+    sys::handle_close(t);
+    ensure_eq!(
+        (wp_pages(server)?, vmo_info(v)?.committed_pages),
+        (s0, c0 + 1),
+        "the page was made, and the storing job paid for it: the server's job did not"
+    );
+    ensure_eq!(
+        fp_dirty(pager, v, 8)?.2,
+        vec![(4 * TD_PAGE, TD_PAGE)],
+        "the page is dirty and listed"
+    );
+    ok(
+        sys::pager_writeback_begin(pager, v, 4 * TD_PAGE, TD_PAGE),
+        "begin",
+    )?;
+    ok(
+        sys::pager_writeback_done(pager, v, 4 * TD_PAGE, TD_PAGE),
+        "done",
+    )?;
+    ensure_eq!(
+        wp_pages(server)?,
+        s0 + 1,
+        "the charge went back to the server's job at the writeback"
+    );
+    fp_no_request(ch, "no other request")?;
+    ok(sys::process_unmap(me()?, at), "unmap")?;
+    wp_close(&[vw, v, pager, ch, server]);
+    Ok(())
+}
+
+/// STR16: a page the pager wrote back above a hole is the pager's: after the server's decommit (the deterministic stand-in for a reclaim) a read of it asks for it again, once, and a read of
+/// the hole beside it asks nothing.
+pub fn a_written_back_page_above_a_hole_is_asked_for_again_after_a_decommit() -> Outcome {
+    let (pager, ch, v) = file_pager(0)?;
+    ok(sys::vmo_set_content_size(v, 8 * FP_PAGE), "grow: all hole")?;
+    let ws = stream(v, ast::WRITE)?;
+    let data = [0x44u8; 16];
+    let r = sys::stream_xfer(ws, true, data.as_ptr() as *mut u8, data.len(), 5 * FP_PAGE);
+    ensure_eq!(
+        (r.status, r.a1),
+        (0, 16),
+        "a write into the hole: no wait for the pager"
+    );
+    fp_no_request(ch, "the write asked nothing")?;
+    ensure_eq!(
+        fp_dirty(pager, v, 8)?.2,
+        vec![(5 * FP_PAGE, FP_PAGE)],
+        "page 5 is dirty"
+    );
+    ok(
+        sys::pager_writeback_begin(pager, v, 5 * FP_PAGE, FP_PAGE),
+        "begin",
+    )?;
+    ok(
+        sys::pager_writeback_done(pager, v, 5 * FP_PAGE, FP_PAGE),
+        "done",
+    )?;
+    ok(
+        sys::vmo_decommit(v, 5 * FP_PAGE, FP_PAGE),
+        "the server's decommit",
+    )?;
+    // the page above (6) and the one below (4) are holes: read with no request
+    let mut buf = vec![0xeeu8; FP_PAGE as usize];
+    let r = sys::vmo_read(v, 6 * FP_PAGE, buf.as_mut_ptr(), buf.len());
+    ensure_eq!(r.status, 0, "read the hole");
+    ensure!(buf.iter().all(|&b| b == 0), "zeros");
+    fp_no_request(ch, "a hole is asked of nobody")?;
+    // the written-back page is the pager's: one READ for it
+    FP_V.store(v, Ordering::SeqCst);
+    FP_OFF.store(5 * FP_PAGE, Ordering::SeqCst);
+    FP_LEN.store(16, Ordering::SeqCst);
+    FP_BUF.store(buf_map(16, 0xee)? as u64, Ordering::SeqCst);
+    FP_DONE.store(0, Ordering::SeqCst);
+    FP_STATUS.store(1, Ordering::SeqCst);
+    let t = new_thread(fp_reader, 0)?;
+    let (key, off, len, kind) = pager_request(ch)?;
+    ensure_eq!(
+        (key, off, len, kind),
+        (FP_KEY, 5 * FP_PAGE, FP_PAGE, rt::abi::pager::READ),
+        "one READ, for the written-back page"
+    );
+    fp_supply(pager, v, 5, 0x44)?;
+    wait_signal(t, sig::TERMINATED, 2000, "the reader ends")?;
+    sys::handle_close(t);
+    ensure_eq!(FP_STATUS.load(Ordering::SeqCst), 0, "the read");
+    fp_no_request(ch, "and no other")?;
+    for h in [ws, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// STR16: the server's own write into a hole of its file never waits for the pager (which is the server itself): one thread writes, no request comes, and the write is done.
+pub fn the_servers_own_write_into_a_hole_never_waits_for_itself() -> Outcome {
+    let (pager, ch, v) = file_pager(FP_PAGE)?;
+    ok(
+        sys::vmo_set_content_size(v, 16 * FP_PAGE),
+        "grow: pages 1.. are a hole",
+    )?;
+    let ws = stream(v, ast::WRITE)?;
+    FP_S.store(ws, Ordering::SeqCst);
+    FP_OFF.store(9 * FP_PAGE + 100, Ordering::SeqCst);
+    FP_LEN.store(32, Ordering::SeqCst);
+    FP_BUF.store(buf_map(32, 0x6b)? as u64, Ordering::SeqCst);
+    FP_DONE.store(0, Ordering::SeqCst);
+    let t = new_thread(fp_writer, 0)?;
+    wait_signal(
+        t,
+        sig::TERMINATED,
+        2000,
+        "the write ends: it waited for no one",
+    )?;
+    sys::handle_close(t);
+    ensure_eq!(
+        (
+            FP_STATUS.load(Ordering::SeqCst),
+            FP_COUNT.load(Ordering::SeqCst)
+        ),
+        (0, 32),
+        "the write"
+    );
+    fp_no_request(ch, "no request")?;
+    let rs = stream(v, ast::READ)?;
+    let mut got = [0u8; 32];
+    let r = sys::stream_xfer(rs, false, got.as_mut_ptr(), 32, 9 * FP_PAGE + 100);
+    ensure_eq!((r.status, r.a1), (0, 32), "read it back");
+    ensure_eq!(got, [0x6bu8; 32], "as written");
+    for h in [rs, ws, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// STR16: the server decommits its tail page (the content ends inside it), then writes past the end with a gap through its own stream: no request, no wait, and the tail's old bytes past the old
+/// end read as zeros once the pager supplies the page below the old end.
+pub fn the_servers_own_pwrite_past_the_end_with_a_reclaimed_tail_never_waits() -> Outcome {
+    let (pager, ch, v) = file_pager(FP_PAGE + 1000)?;
+    fp_supply(pager, v, 1, 0x55)?;
+    ok(
+        sys::vmo_decommit(v, FP_PAGE, FP_PAGE),
+        "the server's decommit of the tail page",
+    )?;
+    let ws = stream(v, ast::WRITE)?;
+    FP_S.store(ws, Ordering::SeqCst);
+    FP_OFF.store(6 * FP_PAGE + 3, Ordering::SeqCst);
+    FP_LEN.store(8, Ordering::SeqCst);
+    FP_BUF.store(buf_map(8, 0x31)? as u64, Ordering::SeqCst);
+    FP_DONE.store(0, Ordering::SeqCst);
+    let t = new_thread(fp_writer, 0)?;
+    wait_signal(
+        t,
+        sig::TERMINATED,
+        2000,
+        "the write ends: it waited for no one",
+    )?;
+    sys::handle_close(t);
+    ensure_eq!(
+        (
+            FP_STATUS.load(Ordering::SeqCst),
+            FP_COUNT.load(Ordering::SeqCst)
+        ),
+        (0, 8),
+        "the write"
+    );
+    fp_no_request(ch, "no request for the tail, the gap or the write")?;
+    // the tail page below the old end is the pager's: asked for when read, and zeroed past the old end
+    FP_V.store(v, Ordering::SeqCst);
+    FP_OFF.store(FP_PAGE, Ordering::SeqCst);
+    FP_LEN.store(FP_PAGE, Ordering::SeqCst);
+    FP_BUF.store(buf_map(FP_PAGE, 0xee)? as u64, Ordering::SeqCst);
+    FP_DONE.store(0, Ordering::SeqCst);
+    FP_STATUS.store(1, Ordering::SeqCst);
+    let t = new_thread(fp_reader, 0)?;
+    let (_, off, _, kind) = pager_request(ch)?;
+    ensure_eq!(
+        (off, kind),
+        (FP_PAGE, rt::abi::pager::READ),
+        "the tail page is asked for by the read"
+    );
+    fp_supply(pager, v, 1, 0x55)?;
+    wait_signal(t, sig::TERMINATED, 2000, "the reader ends")?;
+    sys::handle_close(t);
+    ensure_eq!(FP_STATUS.load(Ordering::SeqCst), 0, "the read");
+    // SAFETY: the buffer is `FP_PAGE` bytes `buf_map` made and the reader has ended.
+    let got = unsafe {
+        core::slice::from_raw_parts(FP_BUF.load(Ordering::SeqCst) as *const u8, FP_PAGE as usize)
+    };
+    ensure!(
+        got[..1000].iter().all(|&b| b == 0x55),
+        "below the old end: the pager's"
+    );
+    ensure!(
+        got[1000..].iter().all(|&b| b == 0),
+        "past the old end: zeros"
+    );
+    for h in [ws, v, pager, ch] {
         sys::handle_close(h);
     }
     Ok(())

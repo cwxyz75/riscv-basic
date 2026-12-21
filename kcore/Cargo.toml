@@ -42,6 +42,8 @@ fault-grant-link-after-check = []
 # STR4's negative control (`trap_concurrency`, loom and shuttle, must fail with it): a store to a page that is in transit is admitted as if the old grant were still its own (the old block is already on its way out: the
 # store makes the page dirty with no grant spent).
 fault-trap-transit-keeps-grant = []
+# STR16 negative control: every frame of a page map is put with the pager's mark and a `z` set, so that a decode that does not mask them is a bogus frame number
+fault-pager-has-everywhere = []
 # OSP4: `kcore::stdcells`, a store of registry slots over the standard library's mutexes, for the host tests (`Registry::new()`, `Kobjs::new()`).
 # The crate's own tests turn it on through the dev-dependency on itself below; the kernel never does.
 std-cells = []

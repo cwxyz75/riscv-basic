@@ -27,6 +27,11 @@ pub struct FileRec {
     trap: bool,
     /// The VMO was made with `WRITER_PAYS` (STR5): the job of the process that makes or dirties a page pays for it (`Vmos::pay_core`, `file_pages_charge`). Set once, by `Vmos::set_writer_pays`.
     writer_pays: bool,
+    /// STR16: how far the pager is known to hold the file's real bytes, in bytes: **an absent page at or above it is the kernel's zeros** (no request, no supply taken); below it the pager is asked.
+    /// Set and read only for a file VMO a pager made (`is_file_pager`). The pager holds the file it describes at its creation (`content`); the number falls at a cut and at a growth
+    /// (`Vmo::move_content`: the bytes past the old end become zeros even in a page the pager holds) and rises only at `pager_writeback_done` (`Vmos::writeback_done`), over pages the pager holds whole.
+    /// **Invariant:** `held <= file_end * PAGE`. A page the pager holds above it is marked in its slot (`PAGER_HAS` on a frame, `Entry::Owed`), so no memory is kept for holes or for islands.
+    pub(super) held: u64,
     /// When the content last changed, on the monotonic clock in nanoseconds.
     pub modified_ns: u64,
     /// Bumped at every change of `content` (wrapping): a call's cursor over a gap is for one value of it, so a shrink and a regrowth to the same size between two sections
@@ -110,7 +115,7 @@ pub struct StreamRec {
 /// The pages of zeroing one section does (a gap of more is cleared in several; the budget is the write's own: 16 pages is a chunk).
 const ZERO_BUDGET: usize = 17;
 /// A zero page to write from.
-static ZEROS: [u8; PAGE_SIZE as usize] = [0; PAGE_SIZE as usize];
+pub(super) static ZEROS: [u8; PAGE_SIZE as usize] = [0; PAGE_SIZE as usize];
 
 /// What a stream write puts: the byte to begin at (`None`: at the content size, an append), the bytes and the time to give the file.
 #[derive(Clone, Copy, Debug)]
@@ -468,7 +473,7 @@ impl Vmos {
         if !bytes.is_multiple_of(PAGE_SIZE) {
             let page = bytes / PAGE_SIZE;
             let entry = self.vmo(id).map(|v| v.committed.entry(page));
-            if let Some(entry @ Entry::Frame(_)) = entry {
+            if let Some(entry @ (Entry::Frame(_) | Entry::Owed(_))) = entry {
                 self.zero_page(
                     mm,
                     jobs,
@@ -617,6 +622,19 @@ impl Vmos {
                     if v.pager.is_none() {
                         v.committed.cancel_transit(page);
                     }
+                    // (STR16: the pager's copy of a marked page keeps its old bytes past `lo`: the kernel zeroes them at its next supply of the page. Nothing is marked dirty: the page
+                    // is dirtied by no one's act but a store, ST7)
+                    if v.is_file_pager() {
+                        v.committed
+                            .lower_z(page, u16::try_from(lo).unwrap_or(u16::MAX));
+                    }
+                }
+            }
+            // (STR16: a page the pager holds and the kernel has no frame for: the zeroing is the supply's, from this byte on. Nothing is asked and nothing is marked dirty)
+            Entry::Owed(_) => {
+                if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
+                    v.committed
+                        .lower_z(page, u16::try_from(lo).unwrap_or(u16::MAX));
                 }
             }
             Entry::Swap(slot) if whole && !tracked => {
@@ -860,12 +878,8 @@ impl Vmos {
             let _ = self.post_swap_need(id, page);
             return Err(VmoError::NeedPager);
         }
-        // (STR3: the page of a file's pager that holds the old end is changed by the growth, its tail zeroed: a page nobody has supplied is asked of the pager first, by this write
-        // and no other page (the pages the write adds are the kernel's zeros))
-        if self.tail_absent(id, page) {
-            self.post_page_need(id, page);
-            return Err(VmoError::NeedPager);
-        }
+        // (STR16: a page of a file's pager that is absent is not asked for, whoever writes: the bytes past the old end are zeros by the watermark, `held`, which the growth lowers to the old end, and
+        // by `z` of an owed page, which the zeroing of the gap lowers: the kernel zeroes them at every supply. A server's own write past the end never waits for itself)
         if self.shows_parent_at(id, page) {
             let n = ((PAGE_SIZE - content % PAGE_SIZE).min(off - content)) as usize;
             let zeros = ZEROS.get(..n).unwrap_or(&[]);
@@ -876,29 +890,6 @@ impl Vmos {
             at.tail = PlanAt::NEW;
         }
         Ok(true)
-    }
-
-    /// Is `page`, which holds the old end of a file VMO a pager made, one the pager has not supplied (no frame, no hole, nothing on swap)?
-    fn tail_absent(&self, id: u64, page: u64) -> bool {
-        self.vmo(id)
-            .is_some_and(|v| v.is_file_pager() && v.committed.entry(page) == Entry::None)
-    }
-
-    /// Post the need of page `page` of VMO `id`'s own pager (the call answers `NeedPager`, and the kernel waits for the supply and makes the section again).
-    fn post_page_need(&mut self, id: u64, page: u64) {
-        let Some(v) = self.vmo(id) else { return };
-        let Some(tag) = v.pager else { return };
-        let Ok(pager) = u32::try_from(tag.pager()) else {
-            return;
-        };
-        let need = PagerNeed {
-            pager,
-            vmo: VmoRef { id, uid: v.uid },
-            page,
-            pages: 1,
-        };
-        self.need = Some(need);
-        self.flag(&PAGER_NEED_PENDING, true);
     }
 
     /// One section of a stream read: at most `out.len()` bytes from `off`, cut at the content size, which is read in the section that ends the copy (`Ok(Some(n))`: `n` bytes
@@ -1175,6 +1166,7 @@ pub(super) fn new_file(
 ) -> Result<crate::fbox::FBox<FileRec>, VmoError> {
     crate::fbox::FBox::try_new_with(move || FileRec {
         content,
+        held: content,
         limit: u64::MAX,
         granter: None,
         trap: false,

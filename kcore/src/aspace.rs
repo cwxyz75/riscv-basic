@@ -1428,6 +1428,65 @@ impl Vmo {
         self.set_inherit(inherit);
     }
 
+    /// STR16: the pages of `at .. to` (at most a leaf's width) that `mask` names (bit `i` is page `at + i`) were just written back: the pager holds them whole now. Moves the watermark, and marks
+    /// the pages it does not reach (`Vmos::writeback_done`). A frame of its own (KT13).
+    #[inline(never)]
+    fn pager_holds_more(&mut self, at: u64, to: u64, mask: u64) {
+        let last = self.file_end();
+        let keep = self.keep();
+        let held = self.file.as_deref().map_or(0, |f| f.held);
+        // (a page cut or zeroed in part while it was in transit keeps the mark it got then: the pager's copy is whole only up to its `z`, and is no rise over it)
+        let whole = |m: &PageMap, p: u64| {
+            p.checked_sub(at)
+                .is_some_and(|i| i < 64 && mask >> i & 1 != 0 && m.mark(p).is_none())
+                || m.held_whole(p)
+        };
+        let mut p = held / PAGE_SIZE;
+        // (the page at the watermark was cut or zeroed in part while it was in transit: the pager holds its bytes below its `z` (the frame was whole there when it was copied), and the
+        // watermark rises that far, no further)
+        if p >= at
+            && p < to
+            && p < last
+            && p.checked_sub(at)
+                .is_some_and(|i| i < 64 && mask >> i & 1 != 0)
+        {
+            if let Some(z) = self
+                .committed
+                .mark(p)
+                .filter(|z| *z < crate::pagemap::Z_WHOLE)
+            {
+                if let Some(f) = self.file.as_deref_mut() {
+                    f.held = f
+                        .held
+                        .max(p.saturating_mul(PAGE_SIZE).saturating_add(u64::from(z)));
+                }
+            }
+        }
+        // (the page at the watermark is the pager's now, whole: the run begins there)
+        if p >= at && p < to && p < last && whole(&self.committed, p) {
+            while p < to && p < last && whole(&self.committed, p) {
+                self.committed.pass_whole(p, keep);
+                p = p.saturating_add(1);
+            }
+            if let Some(f) = self.file.as_deref_mut() {
+                f.held = f.held.max(p.saturating_mul(PAGE_SIZE));
+            }
+        }
+        // (every cleaned page the rise did not reach is an island: the pager holds it, and not what is below it)
+        let held = self.file.as_deref().map_or(0, |f| f.held);
+        let mut m = mask;
+        while m != 0 {
+            let page = at.saturating_add(u64::from(m.trailing_zeros()));
+            m &= m.saturating_sub(1);
+            if page < last
+                && page.saturating_mul(PAGE_SIZE) >= held
+                && self.committed.mark(page).is_none()
+            {
+                self.committed.set_mark(page, crate::pagemap::Z_WHOLE);
+            }
+        }
+    }
+
     /// The page where the file ends: the first page that holds no content (STR3). A VMO with no `FileRec` ends where it does, at `pages`. A file VMO a pager made (`FILE`) has
     /// the largest size, and a touch at or past this page is no page of the pager's. The one helper every comparison of a pager VMO's pages with its end goes through.
     fn file_end(&self) -> u64 {
@@ -1444,11 +1503,39 @@ impl Vmo {
         self.pager.is_some() && self.file.is_some()
     }
 
+    /// STR16: is `page` of this file VMO a page **the kernel zero-fills**: the slot holds nothing (no frame, hole, swap slot or owed page) and the page starts at or above the watermark `held`, so
+    /// the pager holds none of its bytes? The pager is asked nothing for such a page and a supply of it is not taken. `false` for a VMO that is not a file a pager made. One comparison and the slot
+    /// the climb read.
+    fn zero_filled(&self, page: u64) -> bool {
+        let Some(f) = self.file.as_deref().filter(|_| self.pager.is_some()) else {
+            return false;
+        };
+        page.saturating_mul(PAGE_SIZE) >= f.held
+            && matches!(self.committed.entry(page), Entry::None)
+    }
+
+    /// The byte of `page` from which a supply of it is zeroed (STR16), and whether its frame is marked: the pager's `z` of an owed page, and the watermark's byte when the page holds it. 4096 for
+    /// a page the pager holds whole.
+    fn supply_zero_from(&self, page: u64) -> (u64, Option<u16>) {
+        let held = self.file.as_deref().map_or(0, |f| f.held);
+        let z = self.committed.owed(page);
+        let mut from = z.map_or(PAGE_SIZE, u64::from);
+        if page == held / PAGE_SIZE && !held.is_multiple_of(PAGE_SIZE) {
+            from = from.min(held % PAGE_SIZE);
+        }
+        (from, z)
+    }
+
     /// Move the content size to `content` at time `now` (the one place the length of a file changes: a write that grows it, `vmo_set_content_size`, a cut). **A file VMO a pager made
     /// answers a lookup by its content size** (`file_end`), so the change is counted by the family's shape like an entry put: a plan or a climb made before it is thrown away.
     fn move_content(&mut self, content: u64, now: u64) {
         let pager = self.is_file_pager();
         if let Some(f) = self.file.as_deref_mut() {
+            // (STR16: the bytes between the old end and the new, and those past a cut, are the kernel's zeros whatever the pager's copy shows: the watermark falls to the smaller of the two
+            // ends, in the section that moves the length, so no touch can see one without the other, ST1)
+            if content != f.content {
+                f.held = f.held.min(f.content.min(content));
+            }
             f.content = content;
             f.gen = f.gen.wrapping_add(1);
             f.modified_ns = now;
@@ -1595,6 +1682,20 @@ impl Vmo {
         r
     }
 
+    /// `put` of frame `pfn` marked `PAGER_HAS` with `z` (STR16): a supply into an owed page. The slot is the page's already, so no leaf is made.
+    fn put_marked(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        page: u64,
+        pfn: Pfn,
+        z: u16,
+    ) -> Result<(), abi::status::Status> {
+        // (the owed slot has its leaf, charged when the page first came: nothing is charged or promised here)
+        debug_assert!(self.committed.has_leaf(page));
+        let _ = jobs;
+        self.committed.insert_marked(page, pfn, z)
+    }
+
     /// Credit the leaves a removal freed (`before` was `leaf_count()` ahead of it). Every removal from the index goes through a helper that does this
     /// (or credits by the difference itself): the charge is exactly `leaf_count() * LEAF_BYTES`.
     fn credit_leaves(&mut self, jobs: &mut dyn JobsAt, before: usize) {
@@ -1736,6 +1837,52 @@ impl Vmo {
         r
     }
 
+    /// STR16: a decommit or a reclaim of `page` of a file VMO a pager made, its payer and pin already dealt with: a marked clean frame (the pager holds its bytes above the watermark) leaves the page
+    /// **owed**, in place: the frame goes into `out[*n]` for the caller to free, the pager is asked for the page again and the kernel zeroes the supply from `z`; the leaf stays. `false`: not marked
+    /// (a page above the watermark with no mark, or one below it), the caller clears it. A frame of its own (KT13).
+    #[inline(never)]
+    fn leave_owed(&mut self, page: u64, out: &mut [Pfn], n: &mut usize) -> bool {
+        let Some(pfn) = self.committed.frame_to_owed(page, self.holder.reclaim) else {
+            return false;
+        };
+        if let Some(slot) = out.get_mut(*n) {
+            *slot = pfn;
+            *n = n.saturating_add(1);
+        }
+        true
+    }
+
+    /// STR16: is `page` of a file VMO a pager made an owed page (the pager holds it, and the kernel has no frame): a decommit or a reclaim passes it by.
+    fn owed_page(&self, page: u64) -> bool {
+        self.is_file_pager() && self.committed.owed(page).is_some()
+    }
+
+    /// `clear_span_run`'s clear of one page: a frame goes into `out[*n]`; a page out on swap goes with its slot, which goes back to its area (T324); the page was committed, so it is credited like
+    /// a frame that went, by the count this returns (1 for a swap slot, else 0). A frame of its own (KT13).
+    #[inline(never)]
+    fn clear_into(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        pg: u64,
+        out: &mut [Pfn],
+        n: &mut usize,
+    ) -> u64 {
+        match self.clear_page(jobs, pg) {
+            Entry::Frame(pfn) => {
+                if let Some(slot) = out.get_mut(*n) {
+                    *slot = pfn;
+                    *n = n.saturating_add(1);
+                }
+                0
+            }
+            Entry::Swap(slot) => {
+                jobs.machine().swap().free(slot);
+                1
+            }
+            _ => 0,
+        }
+    }
+
     /// `clear_span`'s loop, the writers' pages it gives back gathered in `run`. A frame of its own (KT13).
     #[inline(never)]
     fn clear_span_run(
@@ -1768,6 +1915,11 @@ impl Vmo {
                 at = pg.saturating_add(1);
                 continue;
             }
+            // (STR16: a decommit or a reclaim of a page the pager holds leaves it owed, in place; an owed page has no frame to give back; a cut takes both whole)
+            if keep_unclean && self.owed_page(pg) {
+                at = pg.saturating_add(1);
+                continue;
+            }
             // (T323: nor a page whose frame is pinned: the pin is another's claim on the page where it is; it counts as used, so that the sweep does not
             // pick it again at once, only to have its mappings taken down for nothing)
             let own = self.end_swap_transit(pg);
@@ -1779,21 +1931,13 @@ impl Vmo {
             }
             // (STR5: a page a writer pays for is credited to the writer as it goes, before the leaf that holds the payer can be freed)
             self.unpay(jobs, pg, run);
-            match self.clear_page(jobs, pg) {
-                Entry::Frame(pfn) => {
-                    if let Some(slot) = out.get_mut(n) {
-                        *slot = pfn;
-                        n = n.saturating_add(1);
-                    }
-                }
-                // (a page out on swap goes with its slot, which goes back to its area (T324); the page was committed, so it is credited like a frame that
-                // went, by the count this returns)
-                Entry::Swap(slot) => {
-                    jobs.machine().swap().free(slot);
-                    swaps = swaps.saturating_add(1);
-                }
-                _ => {}
+            // (STR16: after the pin test and the payer, a marked clean frame of a file a pager made is given back and leaves the page owed, in place)
+            if keep_unclean && self.is_file_pager() && self.leave_owed(pg, out, &mut n) {
+                entries = entries.saturating_add(1);
+                at = pg.saturating_add(1);
+                continue;
             }
+            swaps = swaps.saturating_add(self.clear_into(jobs, pg, out, &mut n));
             entries = entries.saturating_add(1);
             at = pg.saturating_add(1);
         }
@@ -5367,6 +5511,9 @@ impl Vmos {
             }
             match v.committed.entry(at.page) {
                 Entry::None => {}
+                // (STR16: an owed page is a page the pager holds and the kernel has no frame for: for a climb it is nothing, at the pager's own node, which has no parent; `need_of` and
+                // `zero_filled` look at the slot)
+                Entry::Owed(_) => return Some(Self::chain_end(at, Entry::None)),
                 entry => return Some(Self::chain_end(at, entry)),
             }
         }
@@ -5628,6 +5775,10 @@ impl Vmos {
         if v.is_file_pager() && page >= v.file_end() {
             return None;
         }
+        // (STR16: an absent page at or above the watermark is the kernel's zeros: the pager is asked nothing for it, and every caller reads `None` as "not the pager's")
+        if v.zero_filled(page) {
+            return None;
+        }
         Some(PagerNeed {
             pager: u32::try_from(v.pager?.pager()).ok()?,
             vmo: VmoRef {
@@ -5854,6 +6005,16 @@ impl Vmos {
     pub fn page_state(&self, id: u64, page: u64) -> Option<PageState> {
         let v = self.vmo(id).filter(|v| v.pager.is_some())?;
         v.committed.state(page)
+    }
+
+    /// STR16: the byte from which a supply of `page` of file VMO `id` is zeroed, if the pager holds the page above the watermark and nothing of it is resident (`Entry::Owed`); for the tests and the audit.
+    pub fn page_owed(&self, id: u64, page: u64) -> Option<u16> {
+        self.vmo(id)?.committed.owed(page)
+    }
+
+    /// STR16: the watermark of file VMO `id` in bytes (`FileRec::held`); for the tests and the audit.
+    pub fn file_held(&self, id: u64) -> Option<u64> {
+        self.vmo(id)?.file.as_deref().map(|f| f.held)
     }
 
     /// How many pages of VMO `id` are dirty or in transit (what a decommit keeps and reclaim must skip).
@@ -6164,7 +6325,20 @@ impl Vmos {
 
     /// End a writeback of pages `first .. first + count` of the pager's VMO `id`: each page still in transit is clean (a page written since the
     /// begin is dirty and stays so). Returns how many became clean.
-    pub fn writeback_done(&mut self, id: u64, first: u64, count: u64) -> Result<u64, VmoError> {
+    ///
+    /// STR16, a file VMO a pager made: **the one path that makes the pager hold more.** A cleaned page's `z` is 4096 (the pager holds the corrected copy). If a cleaned page is the page at the
+    /// watermark (the page that holds it, or starts at it), the watermark rises to the end of the run that begins there and goes on over pages the pager holds whole (cleaned by this call, marked
+    /// frames and owed pages with `z` 4096), each mark it passes taken off and each owed page it passes made nothing. It stops at the first other page (absent, a kernel zero page, a page dirty that was
+    /// never the pager's, a page with `z` below 4096), at the window's end and at the file's last page. Each cleaned page still above it is marked `PAGER_HAS`. The window is worked in pieces of a
+    /// leaf's width, a mask operation each. A rise moves the watermark only over pages the pager holds, which are asked for before and after, so **no climb's answer changes and the family's shape is
+    /// not bumped**.
+    pub fn writeback_done(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        first: u64,
+        count: u64,
+    ) -> Result<u64, VmoError> {
         let mut v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
         let end = Self::pager_window(&v, first, count)?;
         // (T335 C: a writeback's begin is still taking the write permission away: a page made clean now could be stored to through a translation the
@@ -6173,7 +6347,26 @@ impl Vmos {
             drop(v);
             return Err(self.held_refused(id));
         }
-        let cleaned = v.committed.end_writeback(first, end);
+        let file = v.is_file_pager();
+        let before = v.committed.leaf_count();
+        let mut cleaned = 0u64;
+        let mut at = first;
+        while at < end {
+            let to = end.min(at.saturating_add(crate::pagemap::CHUNK));
+            let mask = if file {
+                v.committed.transit_mask(at, to)
+            } else {
+                0
+            };
+            cleaned = cleaned.saturating_add(v.committed.end_writeback(at, to));
+            if file && mask != 0 {
+                v.pager_holds_more(at, to, mask);
+            }
+            at = to;
+        }
+        if file {
+            v.credit_leaves(jobs, before);
+        }
         drop(v);
         if cleaned > 0 {
             self.set_bit(F_RECLAIM_DUE, true); // (the pages are clean now: the sweep may take them, T321)
@@ -6334,6 +6527,8 @@ impl Vmos {
                 && v.pager.is_some()
                 && v.file_end() > need.page
                 && !v.committed.contains(need.page)
+                // (STR16: a page a cut and a growth made the kernel's zeros since the request is no wait: the waiter looks again and finds zeros)
+                && !v.zero_filled(need.page)
         })
     }
 
@@ -6740,8 +6935,9 @@ impl Vmos {
     /// rest go back. Returns which frames `dst` took (bit `i` for `frames[i]`), how many pages count as supplied (the leading ones, taken or there
     /// already), and why it stopped short.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: frames.len() <= 64 (a batch, `RANGE_STEP`), so the shifts are in range; dpage + i < dend, checked
-    pub fn supply_in(
+    pub fn supply_in<M: PhysMem>(
         &mut self,
+        mm: &mut Mm<M>,
         jobs: &mut dyn JobsAt,
         dst: u64,
         dpage: u64,
@@ -6774,7 +6970,7 @@ impl Vmos {
                 }
                 return (taken, done, Some(VmoError::NeedPager));
             }
-            match self.supply_page(jobs, (dst, djob), dpage + i as u64, pfn) {
+            match self.supply_page(mm, jobs, (dst, djob), dpage + i as u64, pfn) {
                 // (a page already supplied: the waiter is served as well, and the source keeps its page)
                 Ok(false) => done += 1,
                 Ok(true) => {
@@ -6797,16 +6993,23 @@ impl Vmos {
         self.vmo(dst).is_some_and(|v| {
             v.committed.contains(page)
                 || matches!(v.committed.entry(page), Entry::Swap(_))
-                // (STR3: a page at or past the end of a file a pager made is no page of the file, which a cut may have put there since the request: not taken, the source keeps its page)
-                || (v.is_file_pager() && page >= v.file_end())
+                // (STR3: a page at or past the end of a file a pager made is no page of the file, which a cut may have put there since the request: not taken, the source keeps its page.
+                // STR16: nor is a page the kernel zero-fills)
+                || (v.is_file_pager() && (page >= v.file_end() || v.zero_filled(page)))
         })
     }
 
-    /// One page of `supply_in`: frame `pfn` becomes page `page` of the pager VMO `dst` (charged to `djob`): whether it did (`false`: the page was supplied already). A frame of its
-    /// own (KT13).
+    /// One page of `supply_in`: frame `pfn` becomes page `page` of the pager VMO `dst` (charged to `djob`): whether it did (`false`: the page was supplied already, or **is not the pager's to
+    /// supply**: the source keeps its page and nothing is charged). A frame of its own (KT13).
+    ///
+    /// STR16, a file VMO a pager made: a page the table calls the kernel's zeros (absent, at or above the watermark) is not taken, as a page past the end is not, so that a cut and a regrowth can
+    /// never show the bytes the pager still has there. A page the pager holds is taken, and the kernel zeroes its bytes from `z` (an owed page) and from the watermark's byte (the page that holds
+    /// it): the pager's copy may keep what a cut or a growth made zeros. A supply into an owed page makes a frame with the same mark and `z`, so that a second reclaim leaves it owed again.
     #[inline(never)]
-    fn supply_page(
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `from` is below PAGE_SIZE when it is used, so the length and the offset into the frame stay inside the page
+    fn supply_page<M: PhysMem>(
         &mut self,
+        mm: &mut Mm<M>,
         jobs: &mut dyn JobsAt,
         (dst, djob): (u64, JobId),
         page: u64,
@@ -6815,11 +7018,18 @@ impl Vmos {
         if self.dest_has_page(dst, page) {
             return Ok(false);
         }
+        let (from, z) = self
+            .vmo(dst)
+            .filter(|v| v.is_file_pager())
+            .map_or((PAGE_SIZE, None), |v| v.supply_zero_from(page));
         if let Err(e) = jobs.ledger().charge(djob, Resource::Pages, 1) {
             return Err(Self::refusal(e));
         }
         let inserted = match Self::vmo_in(&mut self.slots, dst) {
-            Some(mut v) => v.put(jobs, page, Some(pfn)),
+            Some(mut v) => match z {
+                Some(z) => v.put_marked(jobs, page, pfn, z),
+                None => v.put(jobs, page, Some(pfn)),
+            },
             None => Err(abi::status::Status::NoMemory),
         };
         if let Err(e) = inserted {
@@ -6828,6 +7038,12 @@ impl Vmos {
         }
         if let Some(mut v) = Self::vmo_in(&mut self.slots, dst) {
             v.charge = v.charge.saturating_add(1);
+        }
+        // (the frame is the VMO's now: the bytes the pager's copy may keep past what the kernel knows to be zeros are zeroed in it, at every supply, until a write-back gives the pager the corrected copy)
+        if from < PAGE_SIZE {
+            let n = (PAGE_SIZE - from) as usize;
+            mm.mem
+                .write_bytes((pfn << 12) + from, file::ZEROS.get(..n).unwrap_or(&[]));
         }
         Ok(true)
     }
@@ -10000,7 +10216,8 @@ impl Vmos {
             return Err(VmoError::NoMemory);
         }
         // (a RESERVE VMO: the pages nobody shows a frame for are the ones committed now; one that is inherited is committed already)
-        let fresh = if vmo.reserve {
+        // (STR16: so is a page of a file a pager made that the kernel zero-fills: a page the VMO's job pays for as a zero-filled fault's is)
+        let fresh = if vmo.reserve || vmo.is_file_pager() {
             pages
                 .iter()
                 .filter(|p| {
@@ -10997,7 +11214,7 @@ impl Vmos {
             return r;
         }
         let found = self.page_found(mm, jobs, (id, page), (write, may_take, commit), rs)?;
-        self.page_done(mm, jobs, (id, page), found)
+        self.page_done(mm, jobs, (id, page), found, (write, actor))
     }
 
     /// `page_for` with what the family showed: the frame to map, a new frame made for the VMO, or that the slice ended. A frame of its own (KT13).
@@ -11008,8 +11225,10 @@ impl Vmos {
         jobs: &mut dyn JobsAt,
         (id, page): (u64, u64),
         found: PageFound,
+        (write, actor): (bool, Option<JobId>),
     ) -> Result<Pg, FaultError> {
         match found {
+            PageFound::Zero => self.zero_fill_page(mm, jobs, (id, page), (write, actor)),
             PageFound::Done(pfn, own, holder) => Ok(Pg::Got { pfn, own, holder }),
             PageFound::Make(hit, inherits) => {
                 let (pfn, own) = self.page_make(mm, jobs, id, page, hit, inherits)?;
@@ -11182,8 +11401,8 @@ impl Vmos {
         }
         // (MM9) a page nobody has, in a family that has a pager: it is asked for, not zero
         if hit.is_none() {
-            if let Some(e) = self.need_fault(found) {
-                return Err(e);
+            if let Some(e) = self.absent_page_answer(found, id) {
+                return e;
             }
         }
         self.page_found_rest(mm, jobs, (id, page), (flags, found), (hit, inherits), rs)
@@ -11528,6 +11747,214 @@ impl Vmos {
         }
     }
 
+    /// A page nobody has, in a family that has a pager: the pager is asked for it (`Some(Err)`), or, STR16, it is a page of the file VMO itself that the kernel zero-fills, made by the fault with the
+    /// page's charge and not by `page_make` alone, which charges nothing (`Some(Ok(Zero))`); `None`: no pager is involved. A frame of its own (KT13).
+    #[inline(never)]
+    fn absent_page_answer(
+        &mut self,
+        found: &ChainStep,
+        id: u64,
+    ) -> Option<Result<PageFound, FaultError>> {
+        if let Some(e) = self.need_fault(found) {
+            return Some(Err(e));
+        }
+        self.zero_fills_here(found, id)
+            .then_some(Ok(PageFound::Zero))
+    }
+
+    /// STR16: did the climb end at a page of VMO `id` itself (the file VMO a pager made, not a child that reads through it) that the kernel zero-fills? A frame of its own (KT13).
+    #[inline(never)]
+    fn zero_fills_here(&self, found: &ChainStep, id: u64) -> bool {
+        let ChainStep::Found {
+            entry: Entry::None,
+            pager: (node, page),
+            ..
+        } = *found
+        else {
+            return false;
+        };
+        node == id && self.vmo(id).is_some_and(|v| v.zero_filled(page))
+    }
+
+    /// STR16: the fault (or kernel copy) on a page of a file VMO a pager made that the kernel zero-fills: **a page the kernel makes, charged and recorded like any other of a file**, in one section,
+    /// and the pager is asked nothing. A load maps it read-only, a store owns it (dirty).
+    #[inline(never)]
+    fn zero_fill_page<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        (id, page): (u64, u64),
+        (write, actor): (bool, Option<JobId>),
+    ) -> Result<Pg, FaultError> {
+        // (the charges of this section are made by design, amendment item 6 and the owner's ruling of STR16: a hole is a page the kernel makes, and the job of the VMO (or the writer) pays for it and for
+        // its index leaf, as for a page a supply brings. They are counted with a stack's growth, not as a fault's charge (`debug_stat` 265, OD224 (2)): that counter is for a fault that charges by accident)
+        // (a store that only waits for its grant makes nothing, and does not enter the ledger's gate: the bracket is opened after the grant check)
+        if write {
+            self.zero_fill_grant(id, page)?;
+        }
+        let mark = jobs.growth_begin();
+        let made = if write {
+            self.zero_fill_store(mm, jobs, (id, page), actor)
+        } else {
+            self.zero_fill_load(mm, jobs, (id, page))
+        };
+        jobs.growth_end(mark);
+        let pfn = made?;
+        Ok(Pg::Got {
+            pfn,
+            own: write,
+            holder: Some((id, page)),
+        })
+    }
+
+    /// A **read** of a page the kernel zero-fills: a kernel supply of a zero page, charged one page to the VMO's job as `supply_page` charges (amendment item 6: a clean page of a pager's VMO is the
+    /// VMO's job's), clean, with no mark, mapped read-only. It goes through `page_make`, so a PRIVATE child that read the page before (the shared zero frame) is logged as a mapping of an older
+    /// version. A refusal (`Quota`, `NoMemory`) changes nothing. A frame of its own (KT13).
+    #[inline(never)]
+    fn zero_fill_load<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        (id, page): (u64, u64),
+    ) -> Result<Pfn, FaultError> {
+        let v = self.vmo(id).ok_or(FaultError::VmoGone)?;
+        let (job, inherits) = (v.job, v.parent.is_some());
+        jobs.ledger()
+            .charge(job, Resource::Pages, 1)
+            .map_err(|e| Self::fault_error_of(Self::refusal(e)))?;
+        match self.page_make(mm, jobs, id, page, None, inherits) {
+            Ok((pfn, _)) => {
+                if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
+                    v.charge = v.charge.saturating_add(1);
+                }
+                Ok(pfn)
+            }
+            Err(e) => {
+                jobs.ledger().credit(job, Resource::Pages, 1);
+                Err(e)
+            }
+        }
+    }
+
+    /// A **store** into a page the kernel zero-fills, in this order: (1) the grant, for a trapped VMO (checked by `zero_fill_page` before this, `admits_dirty`, else the grant's need, as `pager_page` has it); (2) the charge, to the writer or
+    /// to the VMO's job (`file_pages_charge`, as a page a write grows); (3) the zeroed frame; (4) the payer recorded (`pay_core`, with the page as made); (5) the page dirty. A refusal undoes what the
+    /// section did. A frame of its own (KT13).
+    #[inline(never)]
+    fn zero_fill_store<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        (id, page): (u64, u64),
+        actor: Option<JobId>,
+    ) -> Result<Pfn, FaultError> {
+        let paid = self.zero_fill_charge(jobs, id, actor)?;
+        self.zero_fill_make(mm, jobs, (id, page), (actor, paid))
+    }
+
+    /// Steps 3 to 5 of `zero_fill_store`: the zeroed frame, the payer and the dirty page; a refusal gives back the frame and the charge. A frame of its own (KT13).
+    #[inline(never)]
+    fn zero_fill_make<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        (id, page): (u64, u64),
+        (actor, paid): (Option<JobId>, (u64, JobId)),
+    ) -> Result<Pfn, FaultError> {
+        let log = self.log_mark();
+        let pfn = match self.zero_fill_frame(mm, jobs, (id, page)) {
+            Ok(pfn) => pfn,
+            Err(e) => {
+                self.file_pages_credit(jobs, id, paid);
+                return Err(e);
+            }
+        };
+        self.zero_fill_finish(mm, jobs, (id, page), (actor, paid, log))?;
+        Ok(pfn)
+    }
+
+    /// Step 1 of `zero_fill_store`: a store to a page of a trapped VMO that is neither dirty nor granted waits for the server's grant. A frame of its own (KT13).
+    #[inline(never)]
+    fn zero_fill_grant(&mut self, id: u64, page: u64) -> Result<(), FaultError> {
+        let v = self.vmo(id).ok_or(FaultError::VmoGone)?;
+        if v.trapped() && !v.committed.admits_dirty(page) {
+            return Err(self.grant_fault(id, page));
+        }
+        Ok(())
+    }
+
+    /// Steps 4 and 5 of `zero_fill_store`: the payer recorded and the page dirty; on a refusal the frame and the charge are undone. A frame of its own (KT13).
+    #[inline(never)]
+    fn zero_fill_finish<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        (id, page): (u64, u64),
+        (actor, paid, log): (Option<JobId>, (u64, JobId), LogMark),
+    ) -> Result<(), FaultError> {
+        if let Err(e) = self.zero_fill_pay(jobs, (id, page), actor) {
+            self.log_unwind(log);
+            self.zero_fill_undo(mm, jobs, (id, page), paid);
+            return Err(e);
+        }
+        self.mark_dirty(id, page);
+        Ok(())
+    }
+
+    /// Step 2 of `zero_fill_store`: the page's charge. A frame of its own (KT13).
+    #[inline(never)]
+    fn zero_fill_charge(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        actor: Option<JobId>,
+    ) -> Result<(u64, JobId), FaultError> {
+        self.file_pages_charge(jobs, id, &[Planned::Make(None)], actor)
+            .map_err(Self::fault_error_of)
+    }
+
+    /// Step 3: the zeroed frame, in the index (`page_make`, which logs a copy a PRIVATE child may still show as the shared zero frame). A frame of its own (KT13).
+    #[inline(never)]
+    fn zero_fill_frame<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        (id, page): (u64, u64),
+    ) -> Result<Pfn, FaultError> {
+        let inherits = self.vmo(id).is_some_and(|v| v.parent.is_some());
+        self.page_make(mm, jobs, id, page, None, inherits)
+            .map(|(pfn, _)| pfn)
+    }
+
+    /// The undo of steps 2 and 3 when step 4 is refused: the frame goes back and the charge with it. A frame of its own (KT13).
+    #[inline(never)]
+    fn zero_fill_undo<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        (id, page): (u64, u64),
+        paid: (u64, JobId),
+    ) {
+        if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
+            if let Some(f) = v.take_frame(jobs, page) {
+                let _ = mm.db.dec(f);
+            }
+        }
+        self.file_pages_credit(jobs, id, paid);
+    }
+
+    /// Step 4 of `zero_fill_store`: the payer of the page the kernel made. A frame of its own (KT13).
+    #[inline(never)]
+    fn zero_fill_pay(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        (id, page): (u64, u64),
+        actor: Option<JobId>,
+    ) -> Result<(), FaultError> {
+        let planned = [Planned::Make(None)];
+        self.pay_core(jobs, id, page, (Some(&planned), 1, actor))
+            .map_err(Self::fault_error_of)
+    }
+
     /// The second half of `page_for`: a new frame for `page` of VMO `id` (its page is paid for already), zeroed or a copy of the inherited frame
     /// `hit` names, and logged when other mappings may show an older version. A frame of its own (KT13).
     #[allow(clippy::too_many_arguments)]
@@ -11564,6 +11991,8 @@ impl Vmos {
 
 /// What `Vmos::page_found` found.
 enum PageFound {
+    /// STR16: the page is one of the file VMO's own that the kernel zero-fills (`Vmos::zero_fill_page`).
+    Zero,
     /// The frame to map, whether the VMO owns it, and the node and page that hold it (none for the shared zero frame).
     Done(Pfn, bool, Option<(u64, u64)>),
     /// A new frame is to be made: what the lookup found, and whether the VMO inherits.

@@ -540,6 +540,14 @@ impl RecordIndex {
 }
 
 impl FrameDb {
+    /// STR16: every frame of `ranges` has a number below 2^44 (RVA23's physical addresses are 56 bits wide): a page map's slot keeps the pager's mark in the bits above (`pagemap::PAGER_HAS`), so a
+    /// frame of a higher number would be read as marked. A machine that has one is refused at boot, as one below the profile is.
+    pub fn pfns_fit(ranges: &[(Pfn, usize)]) -> bool {
+        ranges.iter().all(|&(base, count)| {
+            base.saturating_add(count as u64) <= crate::pagemap::PFN_MASK.saturating_add(1)
+        })
+    }
+
     /// A database over frames `base .. base + count`, all free, with its records and its own allocator on the heap (the host tests).
     pub fn new(base: Pfn, count: usize) -> FrameDb {
         FrameDb {
@@ -557,6 +565,9 @@ impl FrameDb {
         links: &'static mut [Link],
         records: &'static [Record],
     ) -> Option<FrameDb> {
+        if !FrameDb::pfns_fit(ranges) {
+            return None;
+        }
         let palloc = Palloc::with_ranges(ranges, links)?;
         if records.len() < FrameDb::meta_len(ranges) {
             return None;
@@ -577,6 +588,7 @@ impl FrameDb {
         source: Box<dyn FrameSource>,
     ) -> Option<FrameDb> {
         if records.len() < FrameDb::meta_len(ranges)
+            || !FrameDb::pfns_fit(ranges)
             || !crate::palloc::valid_ranges(ranges)
             || source.total() != FrameDb::meta_len(ranges)
         {

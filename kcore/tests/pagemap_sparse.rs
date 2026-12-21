@@ -92,7 +92,7 @@ fn random_walks_agree_with_the_btreemap_up_to_2_pow_26_pages() {
             probes.push(p);
             match r.next() % 8 {
                 0..=2 => {
-                    let f = r.next() >> 8;
+                    let f = r.next() >> 20; // (a frame number is below 2^44, STR16)
                     assert_eq!(m.insert(p, f), Ok(()));
                     o.insert(p, M::Frame(f));
                 }

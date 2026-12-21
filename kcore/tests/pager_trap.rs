@@ -494,3 +494,163 @@ fn a_cut_below_the_pages_a_grant_waits_for_ends_with_the_range() {
     }
     assert_eq!(w.vmos.granted_pages(w.pv.id), 0);
 }
+
+// STR16: a hole is a page the kernel makes, and making a page of a trapped file is a dirtying: it needs the grant, as a new page does.
+
+impl W {
+    /// `vmo_set_content_size` to `bytes`.
+    fn set_content(&mut self, bytes: u64) {
+        let mut at = FileAt::NEW;
+        while !self
+            .vmos
+            .set_content_size_step(&mut self.mm, &mut self.jobs, self.pv.id, bytes, 11, &mut at)
+            .unwrap()
+        {}
+        if let Some((first, end)) = at.cut_range() {
+            self.a
+                .unmap_vmo_pages(&mut self.mm, self.pv, first, end - first);
+            self.vmos
+                .file_cut_run(&mut self.mm, &mut self.jobs, self.pv.id)
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_store_into_a_hole_needs_the_grant_exactly_as_a_new_page_does() {
+    let mut w = build(2, false);
+    w.set_content(10 * PAGE);
+    w.a.map_region(&mut w.vmos, BASE, 10, w.pv, 0, Perms::RW)
+        .unwrap();
+    let used = w.pages_used();
+    // a load of a hole: a clean zero page, no request, no grant
+    assert_eq!(
+        w.a.handle_fault(
+            &mut w.mm,
+            &mut w.vmos,
+            &mut w.jobs,
+            BASE + 4 * PAGE,
+            Access::Read
+        ),
+        Ok(())
+    );
+    assert_eq!(w.vmos.take_need(), None);
+    assert_eq!(w.vmos.page_state(w.pv.id, 4), Some(PageState::Clean));
+    // a store to that clean zero page asks for the grant (a clean page going dirty), never for contents
+    assert_eq!(w.store(4), Err(FaultError::NeedPager(w.grant_need(4))));
+    assert_eq!(w.vmos.take_need(), Some(w.grant_need(4)));
+    // a store to an absent hole page asks for the grant too, and makes nothing while it waits
+    assert_eq!(w.store(6), Err(FaultError::NeedPager(w.grant_need(6))));
+    assert_eq!(w.vmos.take_need(), Some(w.grant_need(6)));
+    assert_eq!(w.vmos.page_state(w.pv.id, 6), None);
+    assert_eq!(w.pages_used(), used + 1, "only the load's page is charged");
+    w.grant(4, 5);
+    w.grant(6, 7);
+    assert_eq!(w.store(4), Ok(()));
+    assert_eq!(w.store(6), Ok(()));
+    assert_eq!(w.vmos.take_need(), None);
+    assert_eq!(w.vmos.page_state(w.pv.id, 4), Some(PageState::Dirty));
+    assert_eq!(w.vmos.page_state(w.pv.id, 6), Some(PageState::Dirty));
+    assert_eq!(w.vmos.granted_pages(w.pv.id), 0, "both grants were spent");
+    assert_eq!(w.pages_used(), used + 2);
+}
+
+#[test]
+fn a_clients_pwrite_with_a_gap_on_a_trapped_file_dirties_no_page_without_a_grant() {
+    let mut w = build(2, false);
+    // (page 1's tail, the old end 2 pages: the old tail page stays clean, and the write is refused for the grant of the page it writes)
+    w.set_content(PAGE + 100);
+    assert_eq!(
+        w.put(true, 20 * PAGE + 5, &[7u8; 8]),
+        Err(VmoError::NeedGrant)
+    );
+    assert_eq!(
+        w.asked.0,
+        20 * PAGE,
+        "the grant asked for is the page the write lands in, not the old tail or the gap"
+    );
+    assert_eq!(
+        w.vmos.page_state(w.pv.id, 1),
+        Some(PageState::Clean),
+        "the old tail page stays clean"
+    );
+    assert_eq!(w.vmos.unclean_pages(w.pv.id), 0);
+    assert_eq!(w.vmos.take_need(), None, "no request for contents either");
+    // the length did not move
+    assert_eq!(w.vmos.file_content(w.pv.id).unwrap().0, PAGE + 100);
+    w.grant(20, 21);
+    assert_eq!(
+        w.put(true, 20 * PAGE + 5, &[7u8; 8]),
+        Ok((8, 20 * PAGE + 5))
+    );
+    assert_eq!(w.vmos.unclean_pages(w.pv.id), 1);
+}
+
+/// A ledger that counts the brackets of a stack's growth, which the zero-fill arm opens around its charges (STR16).
+struct Counting<'a> {
+    jobs: &'a mut Jobs,
+    begins: u64,
+}
+
+impl kcore::job::JobsAt for Counting<'_> {
+    fn ledger(&mut self) -> &Jobs {
+        self.jobs
+    }
+    fn heads(&self) -> &kcore::jobhead::JobHeads {
+        self.jobs.heads()
+    }
+    fn machine(&self) -> &kcore::machine::Machine {
+        self.jobs.machine()
+    }
+    fn processes(&self, id: JobId) -> u64 {
+        self.jobs.processes(id)
+    }
+    fn growth_begin(&mut self) -> u64 {
+        self.begins += 1;
+        0
+    }
+}
+
+/// STR16 review F6: a store that only waits for its grant makes nothing, so it does not open the growth bracket (which takes the ledger's gate in the kernel and is counted in `debug_stat` 264);
+/// the store that makes the page does.
+///
+/// Mutation check: open the bracket in `zero_fill_page` before `zero_fill_grant` and the first count is 1.
+#[test]
+fn a_store_that_waits_for_its_grant_does_not_enter_the_ledgers_gate() {
+    let mut w = build(2, false);
+    w.set_content(10 * PAGE);
+    w.a.map_region(&mut w.vmos, BASE, 10, w.pv, 0, Perms::RW)
+        .unwrap();
+    let want = w.grant_need(6);
+    let mut c = Counting {
+        jobs: &mut w.jobs,
+        begins: 0,
+    };
+    let r = w.a.handle_fault(
+        &mut w.mm,
+        &mut w.vmos,
+        &mut c,
+        BASE + 6 * PAGE,
+        Access::Write,
+    );
+    assert_eq!(r, Err(FaultError::NeedPager(want)));
+    assert_eq!(c.begins, 0, "a wait for the grant opens no bracket");
+    let begins = c.begins;
+    w.grant(6, 7);
+    let mut c = Counting {
+        jobs: &mut w.jobs,
+        begins,
+    };
+    let r = w.a.handle_fault(
+        &mut w.mm,
+        &mut w.vmos,
+        &mut c,
+        BASE + 6 * PAGE,
+        Access::Write,
+    );
+    assert_eq!(r, Ok(()));
+    assert_eq!(
+        c.begins, 1,
+        "the store that makes the page brackets its charges"
+    );
+}
