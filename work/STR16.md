@@ -83,10 +83,26 @@ File and line references are to commit 54a14d25 (`epic/streams`, 2026-12-21). If
 - **Kept in the file's own record**, beside its VMO handle (`memfs::PagedFile`, `memfs/src/store.rs:212`): two handles and two counts of the
   connections that hold each. This needs no allocation of its own, so an open never allocates in the server once the file's lender exists.
 - **Each `OPEN` or `CLONE` of a file with READ or WRITE** answers `handle_duplicate(lender, rights)`, where the lender is the write lender if
-  the connection has WRITE, else the read lender. The rights are the lender's narrowed to the connection's. The connection records which
-  lender it holds (a field of `memfsd::Ext`). The count goes up when the connection is made and down at `conn_closed`.
+  the connection has WRITE, else the read lender. The rights are the lender's narrowed to the connection's.
+- **The connection records its lender, through `fileserver`.** `open_data` runs before `add_conn` (`fileserver/src/lib.rs:1682-1698`), so:
+  - `Backend::open_data` returns the handle and a `Lent` value (none, read or write).
+  - `fileserver::Conn` stores the `Lent`.
+  - A failed `add_conn` or truncate calls a new `Backend::unlend(node, lent)` beside its `close_handle`.
+  - `conn_closed` receives the connection with its `Lent`.
+  - ACCOUNT roots (`with_stream` false, :1581) and a connection with neither READ nor WRITE hold none.
+  - The count goes up with the connection and down at `conn_closed` or `unlend`.
+- **`GETVMO`** answers a duplicate of the connection's own lender. A connection that holds none answers as today for its kind: BAD_REQUEST
+  for a directory, ACCESS_DENIED for a file connection without READ.
 - **When a count falls to 0** the server closes its handle to that lender. A client that still holds a duplicate keeps the view alive, so the
   file stays held, and its writer stays counted, until the client lets go.
+- **Each lender the server makes is charged to the file's account, 1 KiB, until the file's next NO_HOLDERS.**
+  - It is charged through `memfs::Fs::set_hold_cost`, which stays for this one use.
+  - Without the charge, memfsd's job could be filled by a loop the server cannot see. A client opens, keeps the duplicate (or never reads the
+    reply), and closes the connection. The count falls to 0 and the server closes its handle. The next open makes a new lender. The kernel
+    counts objects, not handles, so `outside` shows one holder whatever the number of old lenders.
+  - The charge bounds that loop by the file's account. Ordinary use holds at most two charges per file at a time.
+  - NO_HOLDERS is the only event that proves every old lender gone. That is why the charge clears there and not when a count falls.
+  - This charge is the file's account's, not the opener's (Q3).
 - **A file of the boot image** has only a read lender, made from the file's read-only VMO that streams are made over (see 6).
 
 ### 2. The client makes its stream, in `rt::fs`
@@ -111,16 +127,23 @@ File and line references are to commit 54a14d25 (`epic/streams`, 2026-12-21). If
 
 ### 3. memfsd
 
-- `open_data` answers the duplicate (item 1). Delete `stream_over`, `charge_holder`, `HOLD_COST` and the `set_hold_cost` calls, and delete
-  `memfs::Fs::set_hold_cost` and its charge.
+- `open_data` answers the duplicate (item 1). Delete `stream_over`, `charge_holder` and the per-holder charge (`outside + 1` holders at
+  `HOLD_COST`). `set_hold_cost` stays only for the lenders' charge (item 1).
 - `get_vmo` of a `/tmp` file answers a duplicate of the connection's lender, not a new view, so `GETVMO` too costs no object.
 - **Holding.** The node is held (`hold`, :692) from the first lender's making, as it is today from the first stream's. While any lender is
   alive `outside` is at least 1, so NO_HOLDERS cannot rise. When a count falls to 0 and the lender is closed, the node goes on `closing`
-  (`conn_closed`, :338). `no_holders` and `reap_closing` stay as they are, with no charge to clear. The open no longer re-arms the binding,
+  (`conn_closed`, :338). `no_holders` and `reap_closing` stay as they are, and `no_holders` clears the lenders' charge. The open no longer re-arms the binding,
   since it makes nothing that could lower the level. The lender's making re-arms it, as `stream_over` does now.
 - **Writers and exec (OD426, DL4).** The write lender counts in `write_out` from the first writable open until the last writable connection
   has closed and every duplicate of it has gone. So DL4's check "anything holds the file with WRITE" sees a writer from the moment the server
   answered the open. No window is left between the reply and the client's stream. DL4 builds on this. It needs no kernel exclusion.
+  - **The cost: the server now keeps a count of its own.** `write_out` stays at 1 or more until memfsd has taken the PEER_CLOSED of the
+    last writable connection. S4-SPEC (the amendment of 2026-12-20, sixth) item 3 says "the server keeps no count of its own, since it hears
+    of a closed connection later". So `cc -o p; ./p` could meet a spurious TEXT_BUSY if the exec request were served before the close.
+  - DL4 must take every port event already queued before it answers TEXT_BUSY, and check again. The close is queued before the client's
+    next request is sent. DL4 adds a close-then-exec test.
+  - The spec sentence is part of Q2.
+  - The exec form of `GETVMO` still makes a view with EXECUTE per request (DL4's), since no lender has EXECUTE.
 
 ### 4. procd
 
@@ -128,7 +151,12 @@ procd renders each file at open into a VMO of its own (STR12), and the rendering
 charge to the opener's account (`held_bytes`) and the NO_HOLDERS binding, made last. It replies with **the view itself**, READ, INSPECT and
 TRANSFER, made at open, in place of the stream it makes from that view today (`procd.rs:620-628`). The client makes the stream as in item 2.
 The view is counted from its making, so the level is down before the reply and a reader can never meet a freed snapshot. Add the view's
-object to the bytes `held_bytes` charges for a rendering. The STR12 follow-up engineer names the functions that change. They are procd's open,
+object to the bytes `held_bytes` charges for a rendering.
+- **An accepted exception, not the owner's rule.** procd's VMO and view stay procd's job's, per open. The opener's account pays for them
+  through `held_bytes`, as STR12 built it. Only the stream is the opener's job's.
+- **STR15 breaks procd as it is written.** procd binds NO_HOLDERS on a `vmo_create` handle (`procd.rs:574`). STR15 takes WAIT from that
+  handle and the claim from `vmo_set_content_size`. procd must claim its snapshot with `vmo_create_maker` and bind on the maker.
+  STR15's table of callers now lists procd (added with this ticket). Whichever of STR15 and this ticket lands second keeps procd working. The STR12 follow-up engineer names the functions that change. They are procd's open,
 clone and reply paths, and the suite's `/proc` helpers.
 
 ### 5. The protocol: a flag day inside the tree
@@ -136,7 +164,7 @@ clone and reply paths, and the suite's `/proc` helpers.
 - **What the reply carries.** The reply to `OPEN` and `CLONE` of a regular file whose server stores its data carries one handle: a **view of
   the file** with READ, WRITE as the connection allows, MAP, INSPECT, DUPLICATE and TRANSFER. The client makes its stream from it. Update
   the reply's documentation in `proto/src/file.rs` and the `fileserver` crate's: `Backend::open_data`'s doc says it answers the handle the
-  client makes its stream from. Its signature is unchanged.
+  client makes its stream from. Its signature changes to return the `Lent` too (item 1).
 - **There is no version constant to bump** (STR9 deviation 1). Every program is in one image, so this is a flag day: producers and consumers
   change in one PR.
   - Producers: memfsd, procd, and `fileserver`'s test backend (`fileserver/tests/common/mod.rs`). fsd is STR10's, and it builds this shape
@@ -165,24 +193,29 @@ clone and reply paths, and the suite's `/proc` helpers.
   - An open costs the server a handle duplicate.
   - Keep the image copy's sentence until its ticket.
   - The tests column loses `the_holders_of_a_file_are_charged_to_its_account` and gains this ticket's tests.
-- FILE-STATUS and `proto` docs say what the reply carries (item 5). SYSCALLS.md does not change. Its `vmo_create_view` text says that a
-  server "makes every view itself, from one thread", which stays true. A duplicate is no new view.
+- FILE-STATUS and `proto` docs say what the reply carries (item 5).
+- SYSCALLS.md `vmo_create_view` says a maker "makes every view itself, from one thread", and ST5 says the same. That is already false
+  for a client that holds a view with DUPLICATE (today's `GETVMO` view), and it is plainly false here. Correct both: a client that holds a
+  view may make more, and the maker's recheck is the count in the VMO topic, not its own record of views.
 - **The spec (stop and ask first).** S4-SPEC, the amendment of 2026-12-20, item 1, says the reply to an `Open` "carries one handle: a
   **stream**", and that "a file of the boot image has a stream with READ only". This ticket changes both to "a view of the file, from which
   the client makes its stream". The permission of 2026-12-20 does not cover that (STR0: "no further change"). **The S4-SPEC part may not
   be built until the owner approves an amendment** (Q2). Proposed text: "The reply to an `Open` of a regular file carries one handle: a view
   of the file (KERNEL-V1-SPEC, the amendment of 2026-12-20) with READ if the connection has READ and WRITE if it has WRITE. The client makes
   its stream from it, in its own job. A file of the boot image has a view with READ only." KERNEL-V1-SPEC item 5 ("Handles it gives to
-  clients are views, made by `vmo_create_view`") stays true as written.
+  clients are views, made by `vmo_create_view`") stays true as written. The same amendment is asked to replace the sixth
+  amendment's "the server keeps no count of its own" (item 3, see 3) with "the server counts its writable connections through the write
+  lender it keeps for them".
 
 ## Cost per open, and the antipatterns
 
 - **Per open, in the server:**
   - One `handle_duplicate`. Its slot leaves the server's table with the reply.
   - No object, no heap allocation and no job charge, once the file's lender exists.
-  - At the first open of a kind for a file: one view object in memfsd's job, bounded by the number of files, not by opens.
-- **Memory the server no longer spends.** Per open: a view object, a stream object and the stream's record, 1 KiB charged to the file's
-  account, and the heap the charge's bookkeeping used. Per `GETVMO` of a `/tmp` file: a view object.
+  - At the first open of a kind for a file, or after its count fell to 0: one view object in memfsd's job. It is charged 1 KiB to the file's
+    account until the file's NO_HOLDERS, so the number of lenders is bounded by the account, not by opens.
+- **Memory the server no longer spends.** Per open: a view object, a stream object and the stream's record, and 1 KiB charged to the
+  file's account. Per `GETVMO` of a `/tmp` file: a view object.
 - **Per open, on the client:**
   - `stream_create` (one object and its record, charged to its job) and two `handle_close` calls.
   - Today it made no call: the reply carried the stream. That is one creation and two closes more.
@@ -216,9 +249,17 @@ clone and reply paths, and the suite's `/proc` helpers.
   handle "whose rights allow making views and nothing more"? The client can read, write and map through the duplicate, exactly as through
   the view `GETVMO` hands out today. Everything it makes from it is counted, granted and its own. The alternative is the view-only right,
   with handle counting and a kernel writer/exec exclusion (fact 3).
-- **Q2. The S4-SPEC amendment** of section 7 in item 7, as drafted there, or in the owner's words.
+- **Q2. The S4-SPEC amendment** of section 7 in item 7, as drafted there, or in the owner's words. This covers the reply's handle and the
+  sixth amendment's "no count of its own".
+- **Q3. Who pays for an old lender a client keeps alive.** This ticket charges each lender 1 KiB to the file's account until NO_HOLDERS
+  (item 1). That is the bound on a client that keeps duplicates and reopens. It is the file's account, the J7 complaint in small, because
+  the kernel cannot say who holds a duplicate. Is that acceptable?
+  - If it is not, the read lender could be kept while the file is linked or has connections. Then no new read lender is made for an open
+    file.
+  - The write lender cannot be kept that way: TEXT_BUSY would last for as long as the file exists.
+  - Any other bound needs the kernel to count handles.
 
-Until both are answered the ticket is not started.
+Until Q1 to Q3 are answered the ticket is not started.
 
 ## Acceptance
 
@@ -228,28 +269,37 @@ Each test is written first and watched failing on the STR9 shape.
   - `an_open_is_charged_to_the_openers_job`: a child opens a file its starter made, and a client opens a root-owned boot-image file. In
     both cases the opener's job's objects and kernel bytes rise by one stream (the JOB topic before and after), and the file's account and
     the starter's job do not change. Today the starter's account is charged, which J7 says.
-  - `a_client_at_its_job_limit_cannot_make_a_server_spend_by_opening`: a client opens one file 1,000 times, keeping each stream, until
-    its job refuses. memfsd's job's objects and kernel bytes are the same before and after (the JOB topic of memfsd's job, read through the
-    suite's handle), and the failure is the client's `QUOTA` from `stream_create`. Mutation check: make the stream in the server again, and
+  - `a_client_at_its_job_limit_cannot_make_a_server_spend_by_opening`: memfsd runs in a job of the test's own (`start_memfsd_in(job)`).
+    A client opens one file 1,000 times, keeping each stream and **closing each connection** (so memfsd's connection limit is never
+    reached), until its job refuses. memfsd's job's objects and kernel bytes are the same before and after, within the one lender (the JOB
+    topic of memfsd's job). The failure is the client's `QUOTA` from `stream_create`. Mutation check: make the stream in the server again, and
     the test fails. This replaces `a_client_at_its_limit_cannot_make_memfsd_spend_for_it`.
 - **Suite: the server out of memory still answers.** `a_server_out_of_memory_still_answers_open`: memfsd's job at its limit. An `OPEN` of a
   file whose lender exists succeeds. An `OPEN` that needs a new lender answers NO_MEMORY or QUOTA plainly. memfsd answers the next request.
+  - `a_client_that_keeps_duplicates_meets_the_files_account`: a raw client loops OPEN, keep the duplicate, close the connection. Each
+    turn makes a lender. The loop ends at the file account's `QUOTA` (Q3), and memfsd's job stays below a bound the test computes from the
+    account's limit. Then the client closes its duplicates, and after NO_HOLDERS the account is back where it was.
   - Host: a failalloc sweep over `fileserver`'s open path with the test backend refuses each allocation in turn. Every refusal is a plain
     status, and the connection and lender counts are balanced afterwards.
 - **Suite: the counts.**
   - `a_writable_open_counts_a_writer_before_the_client_makes_its_stream`: after the reply and before `stream_create`, the VMO topic of the
-    file shows `write_out` of at least 1 and `outside` of at least 1, through the maker's handle in a test server.
-  - `an_unlinked_file_opened_and_not_yet_streamed_keeps_its_data`: open, unlink, wait for memfsd to take its NO_HOLDERS reports
-    (a following `STAT` round trip), then `stream_create` and read back the bytes.
-  - `a_kept_handle_keeps_the_file_held_and_charged`: a client closes its stream and its connection and keeps the duplicate. The file's
-    bytes stay on its account until the duplicate closes, then go.
-- **Suite: the client's failure order.** `an_open_whose_stream_is_refused_leaves_the_server_balanced`: a client at its job's object limit
-  opens. The open fails with ENOMEM through libc and QUOTA through `rt`, and memfsd's connection count for the account and the file's
-  lender count are back where they were (`memfsd_quotas_and_connection_limit`'s probe).
+    file shows `write_out` of at least 1 and `outside` of at least 1, read through the duplicate (it has INSPECT), against memfsd.
+  - `an_unlinked_file_opened_and_not_yet_streamed_keeps_its_data`: write a file, open it, unlink it, **close the connection** (only the
+    duplicate holds the file), and wait until memfsd has taken the close: `memfsd_quotas_and_connection_limit`'s probe shows the count
+    fall. The lender is alive, so `outside` never reached 0 and there is no note to wait for. Then `stream_create` reads back the bytes.
+  - `a_kept_handle_keeps_an_unlinked_file_held_and_charged`: a client writes a file, unlinks it, closes its stream and its connection, and
+    keeps the duplicate. The file's bytes stay on its account until the duplicate closes, then go. The file is unlinked, so the test fails
+    if the server let it go early.
+- **Suite: the client's failure order.** `an_open_whose_stream_is_refused_leaves_the_server_balanced`: the client makes its channel and
+  sends a raw OPEN. It then fills its job to the object limit, so that `stream_create` is the call refused. It undoes as item 2 says. Then:
+  - memfsd's connection count for the account is back where it was (`memfsd_quotas_and_connection_limit`'s probe);
+  - `write_out`, read through a second duplicate taken before, falls back once memfsd has taken the close.
+  - The same open through `rt` fails with QUOTA, and through libc with ENOMEM.
 - **Suite: no stream through the wrong door.** `a_read_only_open_cannot_make_a_write_stream`: `stream_create` with WRITE on the duplicate
   that a read-only open answered is ACCESS_DENIED. `a_duplicate_has_no_commit_resize_or_wait`: `vmo_commit`, `vmo_set_size`,
   `vmo_set_content_size` and `port_bind` of NO_HOLDERS on the duplicate are each refused (one check each), and `vmo_create_maker` (STR15)
-  is refused because the object is a view.
+  is refused. A second case, on a duplicate that keeps RESIZE through a test server's own view, shows that the refusal is for the view and not
+  only for the missing RESIZE.
 - **Host:** `fileserver`'s protocol tests with the test backend: the reply's handle for READ, WRITE, CLONE and a directory (none); the
   lender's count over random opens, clones and closes equals a recount, and the lender is closed exactly when its count reaches 0.
   `memfs`'s tests lose `the_holders_of_a_file_are_charged_to_its_account`.
