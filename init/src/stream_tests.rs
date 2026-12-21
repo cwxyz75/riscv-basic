@@ -2373,12 +2373,9 @@ pub fn a_refused_grant_is_no_space_at_the_write() -> Outcome {
     wait_signal(t, sig::TERMINATED, 2000, "the writer ends")?;
     sys::handle_close(t);
     ensure_eq!(
-        (
-            FP_STATUS.load(Ordering::SeqCst),
-            FP_COUNT.load(Ordering::SeqCst)
-        ),
-        (S::Quota.code() as i64 as u64, 0),
-        "the server's status, no bytes"
+        FP_STATUS.load(Ordering::SeqCst),
+        S::Quota.code() as i64 as u64,
+        "the server's status (a1 is no count on an error)"
     );
     ensure_eq!(fp_dirty(pager, v, 4)?.2.len(), 0, "the page stayed clean");
     // a grant ahead lets the next write through with no request
