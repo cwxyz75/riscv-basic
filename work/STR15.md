@@ -283,14 +283,12 @@ The gap-pages watermark ticket also touches `FileRec`. This ticket adds no field
 The two touch different words, but the implementer who lands second merges `file.rs`, the `record_bytes.rs` room check and ST5/ST-rows
 with care. STR14 (hold priority, rule B) does not touch these words.
 
-### Open questions for the owner
+### Owner's answers (2026-12-21)
 
-1. **The ABI bump.** Removing the implicit claim and `vmo_create`'s WAIT is a major bump (28.0) by the written rule. Neither meaning has
-   reached `main` (27.2 to 27.7 exist only on `epic/streams`). Does the owner want the rule followed (28.0, recommended), or a ruling that
-   meanings first published within an unmerged epic may be revised in a minor? The implementer does not decide this.
-2. **The word "maker".** The spec's word "maker" now covers an adopter, which is a server that did not make the VMO. In this planner's
-   reading that is within the spec ("the maker's own handle" is the claimed object's), so no amendment is asked for. If the owner reads
-   "maker" as "creator" only, adoption needs a one-line amendment of item 7, which the owner must approve.
+1. **ABI: follow the written rule.** Removing the implicit claim and `vmo_create`'s WAIT changes existing meanings: **28.0**, as the ticket recommends.
+2. **"Maker" covers an adopter.** No amendment to item 7 of the 2026-12-20 amendment is needed.
+
+Nothing is open for the engineer on these two.
 
 ## Acceptance
 
