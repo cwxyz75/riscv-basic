@@ -3,7 +3,7 @@
 //! its reads one at a time and is given each, yields the same mappings (address, protection, bytes), entry, stack and startup message; an image the one-shot loader refuses
 //! is refused with the same error; and a failure of any read, of any call, or an abort at any step, leaves nothing open.
 use abi::version::{note, MAJOR, MINOR};
-use kcore::elf::{self, Source};
+use kshared::elf::{self, Source};
 use std::collections::BTreeMap;
 use svc::aload::{spawn_sync, Env, Fed, Machine, Sink, SpawnError, Step, Want};
 

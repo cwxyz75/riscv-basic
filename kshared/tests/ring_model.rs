@@ -1,9 +1,9 @@
-//! `kcore::ring` (`rt::ring`, SIO1) on one thread: the host count (a busy ring makes no system call), one ring of the doorbell per sleep, the ring
+//! `kshared::ring` (`rt::ring`, SIO1) on one thread: the host count (a busy ring makes no system call), one ring of the doorbell per sleep, the ring
 //! against a queue across the indices' wrap, and a peer that writes what it likes into the shared memory. The orderings and the lost wakeup are
 //! `ring_concurrency.rs`'s.
 #![cfg(not(any(loom, shuttle)))]
 
-use kcore::ring::{
+use kshared::ring::{
     header, AtomicMem, Bell, Consumer, Error, Kind, Mem, Producer, Shape, Violation, Wait,
 };
 use std::cell::Cell;

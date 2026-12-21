@@ -3,8 +3,8 @@
 mod common;
 use abi::user::{BASE, TOP};
 use common::{Rng, SEEDS};
-use kcore::elf::*;
-use kcore::pagetable::Perms;
+use kshared::elf::*;
+use kshared::perms::Perms;
 
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
@@ -79,8 +79,8 @@ fn a_good_image_parses_to_exactly_these_segments() {
     let img = parse(&good()).unwrap();
     assert_eq!(img.entry, 0x1_0010);
     assert_eq!(
-        img.segments,
-        vec![
+        img.segments.as_slice(),
+        &[
             Segment {
                 vaddr: 0x1_0000,
                 memsz: 0x800,
@@ -1202,5 +1202,64 @@ fn the_relro_range_is_mapped_read_only() {
     assert!(
         img.mapped_perms(&img.segments[1]).write,
         "a segment only partly in RELRO stays writable"
+    );
+}
+
+// ---- FA3: the parse allocates only through falloc's fallible calls; a refusal is `ElfError::NoMemory` and nothing else (the sweep) ----
+
+#[global_allocator]
+static ALLOC: failalloc::Failing = failalloc::Failing;
+
+/// Refuse every allocation of `parse` in turn: it answers `ElfError::NoMemory` (never another error, never a partial image, never an abort: an infallible
+/// allocation left in the parse would abort the test binary), and a parse that gets through (a refusal of an allocation it did not need) equals the baseline.
+fn sweep_parse(bytes: Vec<u8>, points_at_least: usize) {
+    let baseline = parse(&bytes).unwrap();
+    let s = failalloc::sweep(
+        || (),
+        |_| {
+            let img = parse(&bytes)?;
+            assert_eq!(
+                img, baseline,
+                "a parse that was refused nothing differs from the baseline"
+            );
+            Ok::<(), ElfError>(())
+        },
+        |_| (),
+        |n, _, _, e| {
+            assert_eq!(
+                *e,
+                ElfError::NoMemory,
+                "allocation {n}: a refusal is NoMemory"
+            )
+        },
+    );
+    assert!(
+        s.points >= points_at_least,
+        "{s:?}: the parse has fewer allocation points than it must"
+    );
+    assert!(s.refusals > 0, "{s:?}");
+}
+
+#[test]
+fn a_refused_allocation_is_no_memory_in_a_fixed_image() {
+    // (the window, the segment list, the ordering scratch)
+    sweep_parse(good(), 3);
+}
+
+#[test]
+fn a_refused_allocation_is_no_memory_in_a_static_pie_with_relocations() {
+    // (and the relocation list, and the index of the segments' file ranges)
+    sweep_parse(good_pie(), 5);
+    // (a relocation table of 300 entries: the chunked list grows, and each growth is a point)
+    let relas: Vec<(u64, u64, u64)> = (0..300u64).map(|i| (0x2200 + i * 8, 3, i)).collect();
+    let dynamic = vec![
+        (DT_RELA, 0x2100),
+        (DT_RELASZ, relas.len() as u64 * 24),
+        (DT_RELAENT, 24),
+        (DT_NULL, 0),
+    ];
+    sweep_parse(
+        pie_sized(&dynamic, &relas, &[], &[], &[], 0x2000 + 0x400),
+        6,
     );
 }

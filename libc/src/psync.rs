@@ -3,14 +3,14 @@
 //! Every object has a `flags` word: 0 for the default **private** one, whose calls are the plain futex calls of this process, and `PTHREAD_PROCESS_SHARED` (1) for a shared
 //! one, whose calls name the futex by the VMO and the offset of the word (`futex_flags::SHARED`), so that the processes that map the memory (a `MAP_SHARED` mapping, a file's,
 //! what a `fork` child inherits) wait and wake on one word. A read-write lock waits on its one state word with a **bitset**: readers and writers sleep on the same word and
-//! each wake names the kind it wants (the protocol is `kcore::usync`'s).
+//! each wake names the kind it wants (the protocol is `kshared::usync`'s).
 
 use crate::errno;
 use crate::thread::{deadline_of_ptr, wait_on, wake_on, Timespec};
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_uint, c_void};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use kcore::usync;
+use kshared::usync;
 use rt::abi::futex_flags::SHARED;
 use rt::abi::status::Status;
 use rt::sync::Mutex;
@@ -235,7 +235,7 @@ fn unlock(w: &AtomicU32, flags: u64) {
 
 // ---- read-write locks ----
 
-/// A read-write lock (`pthread_rwlock_t`, 16 bytes): one 64-bit word and the flags. The protocol and the word's layout are `kcore::usync`'s (LSC3, OD375),
+/// A read-write lock (`pthread_rwlock_t`, 16 bytes): one 64-bit word and the flags. The protocol and the word's layout are `kshared::usync`'s (LSC3, OD375),
 /// which the host model-checks. Writers are preferred (a reader waits while a writer holds the lock or waits for it) unless the lock's attribute said
 /// `PTHREAD_RWLOCK_PREFER_READER_NP`. `flags` is the attribute's word: bit 0 process-shared, bits 1 and 2 the kind (zero, as the static initialiser leaves it,
 /// is writer preference).
@@ -295,7 +295,7 @@ enum Wait {
     Until(u64),
 }
 
-/// What `kcore::usync` says of a lock not had, as the pthread calls say it.
+/// What `kshared::usync` says of a lock not had, as the pthread calls say it.
 fn rw_result(r: Result<(), usync::RwError>) -> c_int {
     match r {
         Ok(()) => 0,

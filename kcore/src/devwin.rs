@@ -63,30 +63,13 @@ fn behind_the_iommu_if_pci(n: &Node, nodes: &[Node]) -> bool {
 
 /// A node that is disabled (`status` other than `okay`) is not in use: firmware marks the devices it owns that way.
 pub(crate) fn disabled(n: &Node) -> bool {
-    n.prop("status").is_some_and(|v| {
-        let s = v.split(|&b| b == 0).next().unwrap_or(&[]);
-        s != b"okay" && s != b"ok"
-    })
+    crate::fdt::disabled(n)
 }
 
 /// Does every ancestor of `n` pass addresses through unchanged (a `ranges` property that is empty)? A bus with translating `ranges`, or
 /// none, makes the child's `reg` a bus-local address, not a physical one: such a node is refused rather than translated.
 pub(crate) fn physical(n: &Node, nodes: &[Node]) -> bool {
-    let mut path = n.path.as_str();
-    while let Some(slash) = path.rfind('/') {
-        path = &path[..slash];
-        if path.is_empty() {
-            return true; // reached the root
-        }
-        let Some(parent) = nodes.iter().find(|p| p.path == path) else {
-            return false;
-        };
-        match parent.prop("ranges") {
-            Some([]) => {}
-            _ => return false,
-        }
-    }
-    true
+    crate::fdt::physical(n, &crate::fdt::Nodes(nodes))
 }
 
 /// The page range `[start, end)` that the byte range `(address, size)` touches (widened outward to whole pages); `None` for an empty or

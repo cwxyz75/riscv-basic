@@ -5,7 +5,7 @@ edition = "2021"
 description = "OS track S8: the driver/stack shared-memory data path as pure logic: layout, the four rings, and the slot ownership state machines (NET-SPEC 5.3 to 5.5)"
 
 [dependencies]
-kcore = { path = "../kcore" }
+kshared = { path = "../kshared" }
 
 [target.'cfg(loom)'.dev-dependencies]
 loom = "0.7"

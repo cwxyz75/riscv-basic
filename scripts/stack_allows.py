@@ -20,7 +20,7 @@ import re
 import sys
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-CRATES = {"kernel": "src/main.rs", "ksys": "src/lib.rs", "kcore": "src/lib.rs"}
+CRATES = {"kernel": "src/main.rs", "ksys": "src/lib.rs", "kcore": "src/lib.rs", "kshared": "src/lib.rs"}
 THRESHOLD = 1024
 BOOT_NOTE = "KT13: boot or test only, on a stack nothing else is under"
 CONST_NOTE = "KT13: a const fn that builds a static at compile time"
@@ -90,14 +90,15 @@ BOOT = {
     # kcore: the device tree, the ELF images and the IOMMU tables are read by boot code only; the audits are the tests' invariant checks
     ("kcore/src/stdcells.rs", "new"),  # KLIM1: the host's job slot, built by a test (feature `std-cells`)
     ("kcore/src/aiatree.rs", "discover_with"),
-    ("kcore/src/iommutree.rs", "pci_memory_windows"),
-    ("kcore/src/iommutree.rs", "discover"),
+    ("kshared/src/iommutree.rs", "pci_memory_windows"),
+    ("kshared/src/iommutree.rs", "discover"),
     ("kcore/src/iommutree.rs", "highest_address"),
-    ("kcore/src/fdt.rs", "scan"),
-    ("kcore/src/fdt.rs", "test_finisher_base"),
-    ("kcore/src/fdt.rs", "walk_props"),
+    ("kshared/src/fdt.rs", "scan"),
+    ("kshared/src/fdt.rs", "test_finisher_base"),
+    ("kshared/src/fdt.rs", "walk_props"),
     # T340: the walker under the parses, the parse without `/cpus`, the harts read a node at a time (boot code only: a `CpuRef` is a few KiB)
-    ("kcore/src/fdt.rs", "walk"),
+    ("kshared/src/fdt.rs", "walk"),
+    ("kshared/src/fdt.rs", "next"),  # FA3: the cursor over the nodes (`Nodes`), read by user space's device manager and the host tests; the kernel never calls it
     ("kcore/src/fdt.rs", "parse_skipping"),
     ("kcore/src/fdt.rs", "for_each_cpu"),
     ("kcore/src/fdt.rs", "cpu_intc_harts"),
@@ -105,12 +106,12 @@ BOOT = {
     ("kcore/src/isa.rs", "extensions_of"),
     ("kcore/src/devwin.rs", "device_windows"),
     ("kcore/src/frame.rs", "with_ranges"),
-    ("kcore/src/elf.rs", "parse_source"),
-    ("kcore/src/elf.rs", "abi_note_source"),
-    ("kcore/src/elf.rs", "check_relocations"),
+    ("kshared/src/elf.rs", "parse_source"),
+    ("kshared/src/elf.rs", "abi_note_source"),
+    ("kshared/src/elf.rs", "check_relocations"),
     # the ABI note (AC1b): read by the loader's `build_and_start` (boot) and by user code's `rt::spawn`, never on a thread's or an interrupt's kernel stack
-    ("kcore/src/elf.rs", "phdr_table"),
-    ("kcore/src/elf.rs", "one_note"),
+    ("kshared/src/elf.rs", "phdr_table"),
+    ("kshared/src/elf.rs", "one_note"),
     ("kcore/src/iodomain.rs", "new"),
     # the object registry: made once at boot by `UserState::new` (and by the host tests)
     ("kcore/src/object.rs", "new"),

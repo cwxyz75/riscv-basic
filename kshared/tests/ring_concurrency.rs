@@ -1,13 +1,13 @@
-//! `kcore::ring` (`rt::ring`, SIO1) under loom and shuttle, with a model of the futex: no doorbell is lost (a lost one is a thread asleep for ever,
+//! `kshared::ring` (`rt::ring`, SIO1) under loom and shuttle, with a model of the futex: no doorbell is lost (a lost one is a thread asleep for ever,
 //! which both checkers report as a deadlock), no record is lost or duplicated, and a full ring holds its producer back.
-//!   RUSTFLAGS="--cfg loom"    cargo test -p kcore --release --test ring_concurrency
-//!   RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test ring_concurrency
+//!   RUSTFLAGS="--cfg loom"    cargo test -p kshared --release --test ring_concurrency
+//!   RUSTFLAGS="--cfg shuttle" cargo test -p kshared --release --test ring_concurrency
 //! The negative controls, each of which must fail here: `--features fault-ring-flag-early` (the flag is read before the publish) and
 //! `--features fault-ring-no-recheck` (the sleeper does not look again).
 #![cfg(any(loom, shuttle))]
 
-use kcore::ring::{AtomicMem, Bell, Consumer, Kind, Mem, Producer, Shape, Wait};
-use kcore::sync::{fence, AtomicU32, Ordering};
+use kshared::ring::{AtomicMem, Bell, Consumer, Kind, Mem, Producer, Shape, Wait};
+use kshared::sync::{fence, AtomicU32, Ordering};
 
 #[cfg(loom)]
 use loom::{
