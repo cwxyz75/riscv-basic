@@ -180,3 +180,8 @@ Write the tests first and watch each fail on today's code.
    makes it, would save about 11% of an anonymous VMO's kernel bytes, but a record would need its own payer.
 4. **`vmo_create(0)`.** Kept INVALID_ARGS (recommended: the kernel assumes a VMO has a page). An empty file is one page with content 0,
    set by the creator.
+5. **`pager_grant` and `pager_revoke`** (the record, section 10, Q5): the record recommends one signature for both grant models:
+   `pager_revoke` always reads a length, and both return bytes. That should be done in the same major as this ticket, folded in here
+   or as its own small ticket, in place of the held "`pager_revoke` gets its own call" follow-up. If the owner says fold it in, it is
+   item 10 of this ticket: `ksys/src/pager.rs` (`grant_limit`, `revoke_checked`), memfsd's two call sites and its fake, and the
+   STR2 and STR4 tests.

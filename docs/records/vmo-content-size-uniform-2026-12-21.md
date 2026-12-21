@@ -9,7 +9,9 @@ recommendation the owner can accept or reject. File and line references are to `
 at 0ff1f1c1.
 
 **Recommendation in one line:** adopt the uniform model (section 8), as two tickets, STR17 (kernel) and STR18 (memfsd and procd),
-before STR10 starts. The intermediate option costs nearly as much and adds a rule rather than removing one.
+before STR10 starts. The intermediate option costs nearly as much and adds a rule rather than removing one. Section 10 lists the calls
+that behave by kind. The only one the owner was weighing a split for (`pager_revoke`) is better unified with `pager_grant` in the same
+major.
 
 ## 1. What Fuchsia does (checked against fuchsia.dev, 2026-12-21)
 
@@ -370,8 +372,89 @@ allows one major for several tickets of the epic (Q1), landing STR15, STR16 and 
 - **Q4. `vmo_create(0)`.** Fuchsia allows a zero-size VMO. Ours refuses it. Under U2 an empty file needs `vmo_create(4096)` and then a
   content size of 0 (two calls). Keep the refusal (recommended: the kernel assumes a VMO has a page, e.g. `vmofam.rs:1646`'s `.max(1)`),
   or allow 0?
+- **Q5. `pager_grant` and `pager_revoke`** (section 10): unify their registers and results in the same major as STR17 (recommended), split `pager_revoke` into its own call (a minor, but it keeps a register read by kind), or leave them as they are?
 
-## 10. Recommendation
+## 10. Calls whose arguments, registers or results depend on the kind of VMO
+
+The coordinator asked for this list (2026-12-21). The owner is holding the small follow-up "`pager_revoke` gets its own call" until
+this record lands, so that the ABI is not churned twice.
+
+**The question for each call:**
+
+- What differs by kind?
+- Does the uniform model, or the intermediate option, remove the difference?
+- Keep it, split it into a call of its own, or unify it?
+
+Each row was checked in `docs/reference/SYSCALLS.md` and the code on `epic/streams`.
+
+| Call | What differs, by kind | Uniform model removes it? | Recommendation |
+|---|---|---|---|
+| `pager_grant(pager, vmo, offset, length)` | **Result and behaviour.** Trapped VMO (TRAP_DIRTY, STR4): sets per-page bits a leaf per step, may answer TOO_BIG, QUOTA or NO_MEMORY, has no gap rule, **returns bytes granted**. Ordinary grant-limited VMO (STR2): raises a limit, refuses a gap (BAD_STATE), **returns the new limit** (`ksys/src/pager.rs:2621-2631`, `grant_trapped` against `grant_limit`; PR #1356, deviation 2). | **No.** These are two grant models: a limit for growth, and a bit per page for dirtying. They have nothing to do with content size. | **Unify the registers and the unit** (see below). |
+| `pager_revoke(pager, vmo, offset[, length])` | **Arguments and result.** Trapped VMO: reads a length from `a3`, takes back unspent grants over the range, **returns bytes taken back**. Ordinary VMO: ignores `a3`, lowers the limit to `offset` (not below the content), **returns the new limit** (`pager.rs:2728-2760`; PR #1356, deviation 5, shipped as a minor, 27.6). | **No**, for the same reason. | **Unify** with `pager_grant` (below), not split. |
+| `pager_fail_grant` (29) | Already its own call (STR2): it ends grant waits, as `pager_fail` ends content waits. Same shape for both grant models. | — | **Keep.** It is a different event (a grant refused, not a page refused), which is the right reason for a call of its own. |
+| `pager_query_dirty` | **Buffer layout.** A FILE VMO's buffer begins with a 16-byte header (content size, `modified_ns`), and `entries` 0 still writes it. Any other pager VMO's has no header (`pager.rs:2217-2240`; STR3, deviation 1). | **It could**: every VMO would have a content size, so every pager VMO could get the header. But a non-FILE pager VMO's content size never moves by a write (U5's write gate refuses its streams), so the header would tell its pager nothing. And `pager_query_dirty` is on `main` (T317): a header for every pager VMO would change a `main` meaning for no gain. | **Keep** as it is. The header answers a question only a FILE VMO raises: how far writes grew the file. |
+| `pager_writeback_done` | `a2` (pages left with their payer) can be nonzero only for WRITER_PAYS; for any other VMO it is 0. | — | **Keep.** It is one definition for every kind ("pages the VMO's job could not take back"), which is 0 where no other job pays. That is not a kind rule. |
+| `pager_writeback_fail` | Works for every pager VMO, trapped or not. | — | Nothing to do. |
+| `vmo_set_content_size` | Kinds without a content size refuse (NOT_SUPPORTED); a read-only child refuses (ACCESS_DENIED); the first size adopts; a FILE VMO's cut is allowed with children. | **Yes**, for "has no content size" and for adoption (U3, U4). The write gate's refusals stay as properties of the memory. A FILE VMO's cut stays FILE's (a pager's own act, spec item 4). | **Unify** (STR17). |
+| `stream_create`, `vmo_create_view`, `pager_attach_grants` | BAD_STATE for a VMO with no content size. | **Yes** (U5, U6). | **Unify** (STR17). |
+| `vmo_set_size` | ACCESS_DENIED for FILE. | — | **Keep.** It is the same rule as for every VMO not made RESIZABLE (`RESIZABLE` with FILE is INVALID_ARGS), not a FILE rule. |
+| `pager_create_vmo` flags | TRAP_DIRTY and WRITER_PAYS need FILE (INVALID_ARGS without); RESIZABLE with FILE is INVALID_ARGS. FILE's `bytes` may be unaligned or 0. | The unaligned `bytes` stops being FILE's alone (U2 gives every creation the exact bytes as content). The flag dependencies stay. | **Keep** the flag rules. They describe the memory: a trap and a payer only make sense for a file whose growth is by content size. |
+| `vmo_create_child` | NOT_SUPPORTED for device, DMA and LARGE VMOs and for a SNAPSHOT of a pager's VMO (MM9); read-only from a handle without WRITE; page-aligned length only. | The aligned length goes (U2). The rest stay. | **Keep** the rest: properties of the memory. |
+| `vmo_read_async` | Short at the content size for FILE only (`ksys/src/aread.rs:391-401`, `file_room`). | It could clamp every VMO at its content size, but `vmo_read` does not, and a read request is `vmo_read` made asynchronous. | **Keep**: the content size bounds kernel copies only where the size in pages is fictitious (FILE, ST6). |
+| `object_get_info` VMO topic | `content_size` is invented (`pages * 4096`) for a VMO with none. | **Yes**. | **Unify** (STR17). |
+| `vmo_seal` (DSC4, planned) | NOT_SUPPORTED for pager, device and DMA VMOs (KERNEL-V1-SPEC amendment of 2026-12-20, second). | — | **Keep**: the spec's rule. |
+
+**`pager_grant` and `pager_revoke`: unify, not split.**
+
+The difference here is in the **registers and the unit**, not in what the server means: "allow this range" and "take back this range".
+One signature serves both models:
+
+- `pager_grant(pager, vmo, offset, length) -> bytes granted`.
+  - For a grant-limited file it raises the limit to `max(limit, offset + length)`, refuses a gap (BAD_STATE) as today, and returns
+    `new limit - old limit`.
+  - For a trapped file it does what it does today.
+- `pager_revoke(pager, vmo, offset, length) -> bytes taken back`. **It always reads `length`.**
+  - For a grant-limited file the range must reach the limit (`offset + length >= limit`, INVALID_ARGS otherwise, since a limit cannot
+    have a hole). The limit falls to `max(offset, content rounded up)`, and the call returns `old limit - new limit`.
+  - For a trapped file it does what it does today.
+
+This is better than a separate call because:
+
+- **No register is read by kind**, and no result changes unit by kind. A server that serves both kinds (memfsd's `/tmp` files are
+  grant-limited; fsd's files will be trapped) uses one code path and accounts in bytes either way.
+- The server's accounting needs nothing it does not have. STR2 returned the limit because a revoke may stop at the content; "bytes taken
+  back" carries the same information, and memfsd's grant accounting (STR9) is in bytes already.
+- **A separate call would add an ABI entry to keep a kind dependency**: two calls whose choice depends on how the VMO was made. That is
+  the "some VMOs work one way" shape the owner objects to.
+
+The cost:
+
+- It changes the meaning of `pager_grant`'s result and `pager_revoke`'s registers for grant-limited files. That is a **major bump**, on
+  calls that exist only on `epic/streams` (27.3 and 27.6; `main` is 27.0 and has neither).
+- In-tree users: memfsd's grant code and its fake (`memfs/tests/common/mod.rs`), and the STR2 and STR4 host and suite tests.
+
+**On the ABI churn the owner wants to avoid:**
+
+- The uniform model (STR17) is a major bump.
+- Unifying the two calls is a major bump.
+- Splitting `pager_revoke` into its own call is a minor bump. If the owner chose the split now and the uniform model later, that is two
+  ABI changes, and the split would leave the kind dependency in place.
+- **Recommendation: drop the "own call" follow-up and do the unification in the same major as STR17.** Either fold it into STR17 (it
+  touches `ksys/src/pager.rs` only, plus memfsd's two call sites) or give it its own small ticket landed before the epic merges, if
+  the owner allows one major for several tickets of the epic (Q1).
+
+**Which splits the uniform model makes unnecessary, and which it still wants:**
+
+- It makes unnecessary every call or flag that exists only to give a VMO a content size: the boot-image copy, RESIZE on the image's
+  handle, a "content size at child creation" flag, and STR15's "give it a content size first" step.
+- It does **not** remove the two grant models, so it neither needs nor forbids the `pager_revoke` split. That question stands on its
+  own, and the answer above is "unify", whichever way the content-size question goes.
+- It wants **no new split**.
+
+**Does this change the overall recommendation?** No. It adds one: unify `pager_grant` and `pager_revoke` in the same major as STR17
+(Q5).
+
+## 11. Recommendation
 
 **Adopt the uniform model**, as STR17 (kernel) and STR18 (memfsd and procd), before STR10 starts.
 
