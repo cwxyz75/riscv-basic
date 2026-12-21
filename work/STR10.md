@@ -45,7 +45,7 @@ while a connection needs it (STR17 item 1), and the client makes its stream. fsd
 9. **`sync`** on one file flushes that file and commits. Keep a list of files with dirty pages for a whole-volume sync.
 10. **Priority ceiling (OD395).** First thing in `main`, fsd and blkd call `thread_set_sched(0, 21, 0)` and stop with a named line if it is refused. Narrow CONCURRENCY rule 3 for pager waits. The
     session's job allows 31 (`init/src/session.rs:263`); launched programs stop at 20. Check the result of the session's `job_set_sched`, ignored today.
-11. **`MakeRoom`** (OD451; the S4-SPEC text is a draft in `docs/records/spec-drafts-2026-12-21-waits.md`: wait for the owner's approval).
+11. **`MakeRoom`** (OD451; the S4-SPEC text is approved, OD452: this ticket's PR appends it from `docs/records/spec-drafts-2026-12-21-waits.md`, word for word, with its approval paragraph).
     - *fsd:* the reply is parked as a slow read's is, and other requests are served between runs. Requests are taken in the order they came, in one queue with the faults' held grants. That is where the queue STR6 kept in the kernel belongs.
       - `why` BUDGET: write back, in runs, what was dirty when the request arrived, until some of the range fits the budget or nothing of that is left. **Grant that part before answering**, so a heavy writer elsewhere cannot take the room first.
       - `why` QUOTA: write back **all** that was dirty when it arrived. Stopping when "the range can be allowed" would stop at once: at a job's limit fsd has already allowed it, and it is the quota that is short.

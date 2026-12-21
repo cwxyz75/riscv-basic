@@ -97,7 +97,7 @@ File and line references are to commit 1c1cfc87 (2026-12-20); find the named fun
   1. STR14 (PR #1377): fix its conflict with the epic and merge it first.
   2. STR15, STR16, T389 and T390 (STR16's STR6 has merged). They merge in the order **T389, STR15, T390, STR16**, and each merges the epic
      into its branch before its PR is opened, since they share kernel files (`kcore/src/aspace.rs`, `kcore/src/aspace/file.rs`).
-  3. STR18 and STR20, in that order, then STR26. STR25 lands when its spec text is approved and an engineer is free: it only takes code out, and whoever lands second merges (STR18 was under way when it was filed).
+  3. STR18 and STR20, in that order, then STR26. STR25 (its text is approved, OD452) lands when an engineer is free: it only takes code out, and whoever lands second merges (STR18 was under way when it was filed).
   4. STR17, STR21 and STR23 in parallel (STR23 also needs T390).
   5. STR19 and STR10 (each after STR17; STR10 also needs STR16, STR25, STR26 and T389).
   6. STR24 (after STR10, STR21 and STR23), then STR11, then STR22.

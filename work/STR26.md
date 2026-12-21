@@ -13,7 +13,7 @@ refs: [STR0, STR2, STR4, STR10, STR14, STR25, OD451, CONCURRENCY, KERNEL-V1-SPEC
 
 **The owner's decision** (2026-12-21, OD451): **nothing is held across a wait for another program.** Section 11.3 of `docs/records/ipc-vmo-review-2026-12-21.md`, and the note after section 11, which corrects it on large appends.
 
-**Blocked on the owner's approval** of `docs/records/spec-drafts-2026-12-21-waits.md`, as STR25.
+**The spec text is approved** (owner, 2026-12-21, OD452) and goes in with STR25. This ticket makes it true, and changes no spec.
 
 ## Today
 
