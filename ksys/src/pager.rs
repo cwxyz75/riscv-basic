@@ -2426,15 +2426,36 @@ pub fn pager_attach_grants_in<M: PhysMem>(
         Handle(a[1]),
         abi::rights::VmoRights::RESIZE,
     )?;
-    // (under the pager's `OBJ`, before the family's section: the flag and `swap_attach`'s look at it are ordered by that lock, so a pager is a swap area or a grantor, never both)
+    // (under the pager's `OBJ`, before the family's section: the count and `swap_attach`'s two looks at it (the first, and the one that puts the area) are ordered by that lock, so a pager is
+    // a swap area or a grantor, never both)
     let free = ipc::with_pager(caller.reg, obj, |p| {
-        if p.area.is_some() {
+        if !p.alive || p.area.is_some() {
             return false;
         }
-        p.grants = true;
+        p.grants = p.grants.saturating_add(1);
         true
     });
-    if free != Some(true) || mem.ledger().at(|j| j.swap_is_area(id)) {
+    if free != Some(true) {
+        return Err(Status::BadState);
+    }
+    let r = attach_grants_file(mem, (id, obj), vmo, a[2]);
+    if r.is_err() {
+        // (a refused attach changes nothing: its count goes back)
+        let _ = ipc::with_pager(caller.reg, obj, |p| p.grants = p.grants.saturating_sub(1));
+    }
+    r
+}
+
+/// `pager_attach_grants`'s section of the family: the VMO has a content size and names no pager yet. A frame of its own (KT13).
+#[inline(never)]
+fn attach_grants_file<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    (id, obj): (u64, ObjId),
+    vmo: kcore::aspace::VmoRef,
+    key: u64,
+) -> Result<(), Status> {
+    if mem.ledger().at(|j| j.swap_is_area(id)) {
+        mem.end();
         return Err(Status::BadState);
     }
     let f = mem.fam(vmo);
@@ -2442,7 +2463,7 @@ pub fn pager_attach_grants_in<M: PhysMem>(
         Err(Status::BadState)
     } else {
         f.vmos
-            .attach_grants(vmo.id, (id, obj), a[2])
+            .attach_grants(vmo.id, (id, obj), key)
             .map_err(crate::stream::file_status)
     };
     mem.end();

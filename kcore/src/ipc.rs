@@ -565,8 +565,8 @@ pub struct PagerObj {
     pub user_end: ObjId,
     pub job: JobId,
     pub alive: bool,
-    /// The pager has named a file VMO whose growth it allows (`pager_attach_grants`, STR2), under its `OBJ`: such a pager is never made a swap area (a grant request would be claimed as a swap read). Never cleared.
-    pub grants: bool,
+    /// The attaches of file VMOs whose growth this pager allows that are made or under way (`pager_attach_grants`, STR2), under its `OBJ`: a pager with any is never made a swap area (a grant request would be claimed as a swap read). A refused attach gives its count back; a made one is never given back.
+    pub grants: u32,
     pub waiters: crate::pager::PagerIndex,
     pub area: Option<alloc::boxed::Box<crate::swap::Area>>,
 }
@@ -593,7 +593,7 @@ impl PagerObj {
             user_end: ObjId::NONE,
             job,
             alive: true,
-            grants: false,
+            grants: 0,
             waiters: crate::pager::PagerIndex::new(),
             area: None,
         }
