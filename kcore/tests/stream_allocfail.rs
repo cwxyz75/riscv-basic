@@ -165,3 +165,51 @@ fn a_node_is_asked_for_by_the_first_size_alone() {
     assert!(!at.take_needs_node());
     assert_eq!(w.g.live_holds(), 1, "no node made for it");
 }
+
+/// A node that cannot be made leaves a VMO that was to get its first content size exactly as it was: the step asks before it changes anything (the size, the charge), and the
+/// refusal is `NoMemory`. The driver is the kernel's loop (`set_size_run`): the step, then `FileAt::provide_node` outside the section.
+#[test]
+fn no_node_for_the_first_size_changes_nothing() {
+    struct None_;
+    impl kcore::hold::HoldNodes for None_ {
+        fn make(&mut self) -> Option<kcore::sched::Tid> {
+            None
+        }
+        fn retire(&mut self, _: kcore::sched::Tid) {}
+    }
+    let mut w = world();
+    // (a size past the VMO's own, which a resizable VMO is grown to: the growth is what must not happen)
+    let big = 40 * 4096;
+    let pages = w.vmos.pages(w.id.id).unwrap();
+    let charged = w.jobs.dirty_paid(JobId::ROOT);
+    let mut at = FileAt::NEW;
+    at.wants_node();
+    let first = w
+        .vmos
+        .set_content_size_step(&mut w.mm, &mut w.jobs, w.id.id, big, 1, &mut at);
+    assert_eq!(first, Ok(false));
+    assert_eq!(at.provide_node(&mut None_), Err(VmoError::NoMemory));
+    assert_eq!(
+        w.vmos.pages(w.id.id).unwrap(),
+        pages,
+        "the VMO was not grown"
+    );
+    assert!(!w.vmos.has_file(w.id.id));
+    assert_eq!(w.jobs.dirty_paid(JobId::ROOT), charged);
+    assert_eq!(at.unused_node(), 0);
+    // (and with a node the same call grows and sets the size)
+    let mut at = FileAt::NEW;
+    at.wants_node();
+    let mut nodes = kcore::hold::UnlinkedNodes::default();
+    loop {
+        let done = w
+            .vmos
+            .set_content_size_step(&mut w.mm, &mut w.jobs, w.id.id, big, 1, &mut at)
+            .unwrap();
+        if done {
+            break;
+        }
+        at.provide_node(&mut nodes).unwrap();
+    }
+    assert!(w.vmos.pages(w.id.id).unwrap() >= 40);
+}

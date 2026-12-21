@@ -216,6 +216,20 @@ impl FileAt {
         core::mem::take(&mut self.needs_node)
     }
 
+    /// Whether the last section asked for a node (not yet taken: [`FileAt::provide_node`] takes it).
+    pub fn wants_a_node(&self) -> bool {
+        self.needs_node
+    }
+
+    /// After a section that answered `Ok(false)`: if it asked for a node ([`FileAt::take_needs_node`]), make one with `nodes` (outside every section) and give it to the call;
+    /// `NoMemory` if there is none (nothing was changed: the step asked before it did anything). The kernel's `set_size_run` and the host tests' driver both call this.
+    pub fn provide_node(&mut self, nodes: &mut dyn crate::hold::HoldNodes) -> Result<(), VmoError> {
+        if self.take_needs_node() {
+            self.node = NodeSlot(nodes.make().ok_or(VmoError::NoMemory)?);
+        }
+        Ok(())
+    }
+
     /// The hold node the call was given and the step did not use (the caller retires it), or 0.
     pub fn unused_node(&self) -> crate::sched::Tid {
         self.node.0
@@ -364,11 +378,6 @@ impl Vmos {
         now: u64,
         at: &mut FileAt,
     ) -> Result<bool, VmoError> {
-        if at.node_on_demand && at.node.0 == 0 {
-            // (the node is made outside the section, and the step runs again: nothing it did so far is changed by a second run)
-            at.needs_node = true;
-            return Ok(false);
-        }
         // (STR7: the room for the note this file's last outside holder's end leaves, made before the record: a hold's end never allocates)
         self.reserve_file_note()?;
         // (the node is the record's only once the record is stored: until then it stays in `at`, and whatever refuses leaves it with the caller, who retires it)
@@ -395,6 +404,12 @@ impl Vmos {
         at: &mut FileAt,
     ) -> Result<bool, VmoError> {
         self.file_check(id)?;
+        // (STR14: a first size with no node to give the record asks for one **before anything changes**: the caller makes it outside the section, and a refusal for memory (NO_MEMORY)
+        // leaves the VMO as it was, its size too)
+        if at.node_on_demand && at.node.0 == 0 && self.file_content(id).is_none() {
+            at.needs_node = true;
+            return Ok(false);
+        }
         let pager = self.is_file_pager(id);
         // (STR3: a cut's drop of pages is under way: the length does not move, up or down, until it ends, or a growth would show pages the cut has still to drop, or a later slice
         // would drop pages the growth wrote. The caller waits for the hold's end as for any hold of the VMO)

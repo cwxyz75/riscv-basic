@@ -1,5 +1,6 @@
 //! The table of the donation graph's hold nodes (STR14, OD444): a node is found by an **index and a generation** in its id, in constant work, with no lock; it is
-//! made and retired with **no lock of any class**.
+//! made and retired with **no lock of the kernel's order**: the table has no lock class of its own (INVARIANTS ST2). The one allocation a make may do, a chunk of slots for a hart that
+//! has used its own (4 KiB, once in 256 nodes of a hart, never freed before the table), is the heap's, taken under its lock with interrupts off like any allocation.
 //!
 //! **The id** (a raw 62-bit number; `kcore::donate::hold_id` tags it with bit 63): the hart that made it (bits 51 to 61), a generation (bits 32 to 50) and the index of
 //! the node's slot in that hart's slots (bits 0 to 31). A lookup reads the slot at that index in the epoch section it is given, takes the address in it, and
@@ -12,7 +13,7 @@
 //! a slot is made by whoever retires the node, on any hart: it pushes the slot onto the owner's **remote stack** (a Treiber push, one compare-and-swap), and the owner
 //! takes the whole stack with one swap when its own list is empty (so no pop is ever made against a head that others push on: no ABA). So a make takes a free slot of
 //! this hart, or a slot of a chunk it makes (an allocation, fallible), and a retire is a swap of the slot's address and a push: **no lock is taken by either**, which
-//! is why the table is no lock class (INVARIANTS ST2).
+//! is why the table is no lock class (INVARIANTS ST2). The chunks are kernel heap, charged to no job: at most `max_per_hart` slots of 16 bytes for each hart (the bound the kernel sets at boot from the thread and object backstops), the slots of a hart never freed once made.
 //!
 //! **The node** is a record of its own (the id and the value), made before the slot is published and freed through the epoch ([`Retire`]) after the slot is emptied, so
 //! a walk that read its address in a section stands on a whole record until the section ends.
@@ -111,6 +112,10 @@ impl<V, M: Machine, R: Retire> HoldTab<V, M, R> {
     /// An empty table for `harts` harts, each with room for `max_per_hart` nodes in all (a make beyond it is refused: `None`), given back through `retire`.
     /// Allocates the directories (boot, and the host tests' worlds).
     pub fn new(harts: usize, max_per_hart: usize, retire: R) -> Self {
+        debug_assert!(
+            max_per_hart < (1 << 30),
+            "a hart's slots are numbered below 2^32, and the table's room is far below it"
+        );
         let chunks = max_per_hart.div_ceil(CHUNK).max(1);
         let parts = (0..harts.clamp(1, 1 << HART_BITS))
             .map(|_| {
@@ -186,7 +191,12 @@ impl<V, M: Machine, R: Retire> HoldTab<V, M, R> {
     fn take_slot(&self, h: usize, part: &Part, l: &mut Local) -> Option<u32> {
         if l.head == NIL {
             // (everything the others freed, in one swap: no pop against a pushed-on head)
-            l.head = part.remote.swap(NIL, Ordering::Acquire);
+            // (the negative control `fault-holdtab-push-relaxed`: both ends of the stack Relaxed, so the owner may read a slot's generation and link from before the free)
+            #[cfg(not(feature = "fault-holdtab-push-relaxed"))]
+            let order = Ordering::Acquire;
+            #[cfg(feature = "fault-holdtab-push-relaxed")]
+            let order = Ordering::Relaxed;
+            l.head = part.remote.swap(NIL, order);
         }
         if l.head != NIL {
             let i = l.head;
@@ -245,11 +255,15 @@ impl<V, M: Machine, R: Retire> HoldTab<V, M, R> {
         #[cfg(feature = "fault-holdtab-reuse-same-generation")]
         slot.gen.store(gen, Ordering::Relaxed);
         let mut head = part.remote.load(Ordering::Relaxed);
+        #[cfg(not(feature = "fault-holdtab-push-relaxed"))]
+        let order = Ordering::Release;
+        #[cfg(feature = "fault-holdtab-push-relaxed")]
+        let order = Ordering::Relaxed;
         loop {
             slot.link.store(head, Ordering::Relaxed);
             match part
                 .remote
-                .compare_exchange(head, i, Ordering::Release, Ordering::Relaxed)
+                .compare_exchange(head, i, order, Ordering::Relaxed)
             {
                 Ok(_) => return,
                 Err(now) => head = now,
@@ -289,9 +303,10 @@ impl<V, M: Machine, R: Retire> HoldTab<V, M, R> {
         ((n.id == id).then_some(&n.v), 1)
     }
 
-    /// Retire node `id` (the one who ends it calls it once, after every edge of the graph to and from it is ended): the slot is emptied and freed, and the node is
-    /// given back through the epoch. Takes no lock. False for an id that names no live node.
-    pub fn remove(&self, id: u64) -> bool {
+    /// Retire node `id` (the one who ends it calls it once, after every edge of the graph to and from it is ended), **in an epoch section `_s`** (as a lookup: the slot's node is
+    /// read to check its id before it is taken, and a stale id may name a slot whose later node is being reclaimed): the slot is emptied and freed, and the node is given back
+    /// through the epoch. Takes no lock of the covered classes. False for an id that names no live node (retired already, or never made).
+    pub fn remove<S: Section>(&self, id: u64, _s: &S) -> bool {
         let (h, gen, i) = Self::split(id);
         let Some(slot) = self.slot(h, i) else {
             return false;

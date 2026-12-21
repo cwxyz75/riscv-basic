@@ -148,6 +148,17 @@ fn reader(w: &World, tab: &Tab, id: u64, want: u64) -> bool {
     found
 }
 
+/// Retire `id` in a read section, as the kernel does (`remove` takes one: a stale id may name a slot whose later node is being reclaimed).
+fn remove(w: &World, tab: &Tab, id: u64) -> bool {
+    let pin = w.domain.pin();
+    tab.remove(id, &pin)
+}
+
+/// The index of the slot an id names (the table's own layout: the low 32 bits).
+fn index_of(id: u64) -> u32 {
+    id as u32
+}
+
 /// The maker (hart 0) makes A, another hart retires it (a remote free) while a reader looks A's id up: it finds A whole or nothing. After, the maker makes C in A's slot (the
 /// generation moved on): A's id finds nothing.
 fn remote_free_model() {
@@ -158,7 +169,7 @@ fn remote_free_model() {
         let (w, tab) = (w.clone(), tab.clone());
         thread::spawn(move || {
             ME.with(|m| m.set(OTHER));
-            assert!(tab.remove(a), "A is live");
+            assert!(remove(&w, &tab, a), "A is live");
             w.domain.reclaim(|e| bury(&w, e));
         })
     };
@@ -181,7 +192,6 @@ fn remote_free_model() {
     other.join().unwrap();
     helper.join().unwrap();
     reading.join().unwrap();
-    // (after the retire, the maker makes C, which takes A's freed slot from the remote stack: A's id still finds nothing, and C is found)
     ME.with(|m| m.set(MAKER));
     let c = tab.make(rec(300)).expect("room");
     assert_ne!(a, c);
@@ -196,7 +206,101 @@ fn remote_free_model() {
     finish(w, tab);
 }
 
-/// Two harts make at the same time and each retires the other's node: nothing is lost, no id is given twice.
+/// The race the remote stack is for: another hart's retire of A (the generation moved on, the slot pushed on the owner's remote stack) **against the owner's make of B**, which takes the
+/// stack with one swap when its own list is empty (the owner has one slot made, A's: B takes A's slot if the push is in, a fresh one if not). A reader looks A's id up throughout. Whatever
+/// the order: B's id is not A's, the reader finds A whole or nothing and **never B** (an owner that read the slot's generation from before the free would give B A's id), and B is found.
+fn remote_free_against_make_model() {
+    let (w, tab) = world();
+    ME.with(|m| m.set(MAKER));
+    let a = tab.make(rec(100)).expect("room");
+    let other = {
+        let (w, tab) = (w.clone(), tab.clone());
+        thread::spawn(move || {
+            ME.with(|m| m.set(OTHER));
+            assert!(remove(&w, &tab, a), "A is live");
+        })
+    };
+    let reading = {
+        let (w, tab) = (w.clone(), tab.clone());
+        thread::spawn(move || {
+            ME.with(|m| m.set(READER));
+            reader(&w, &tab, a, 100);
+            reader(&w, &tab, a, 100);
+        })
+    };
+    // (the owner, in this thread: its make races the remote retire)
+    let b = tab.make(rec(200)).expect("room");
+    assert_ne!(a, b, "an id was given twice");
+    assert!(reader(&w, &tab, b, 200), "B is live");
+    other.join().unwrap();
+    reading.join().unwrap();
+    ME.with(|m| m.set(MAIN));
+    let pin = w.domain.pin();
+    assert!(tab.get(a, &pin).is_none(), "a retired id found a node");
+    assert!(tab.get(b, &pin).is_some());
+    drop(pin);
+    assert_eq!(tab.live(), 1);
+    finish(w, tab);
+}
+
+/// Two harts free into one owner's remote stack at once (two compare-and-swaps on one head), and the owner then takes both with its one swap: no slot is lost (the next two makes
+/// take the two freed slots, in a table with room for the fresh ones too), no id is given twice, and the retired ids find nothing.
+fn two_remote_frees_model() {
+    let world_and_tab = {
+        ME.with(|m| m.set(MAIN));
+        let w = Arc::new(World {
+            domain: Domain::new(5, CFG),
+            grave: Mutex::new(Vec::new()),
+        });
+        let tab = Arc::new(Tab::new(3, 8, R(w.clone())));
+        (w, tab)
+    };
+    let (w, tab) = world_and_tab;
+    ME.with(|m| m.set(MAKER));
+    let a = tab.make(rec(100)).expect("room");
+    let b = tab.make(rec(200)).expect("room");
+    let one = {
+        let (w, tab) = (w.clone(), tab.clone());
+        thread::spawn(move || {
+            ME.with(|m| m.set(OTHER));
+            assert!(remove(&w, &tab, a));
+        })
+    };
+    let two = {
+        let (w, tab) = (w.clone(), tab.clone());
+        thread::spawn(move || {
+            ME.with(|m| m.set(READER));
+            assert!(remove(&w, &tab, b));
+        })
+    };
+    one.join().unwrap();
+    two.join().unwrap();
+    ME.with(|m| m.set(MAKER));
+    let c = tab.make(rec(300)).expect("room");
+    let d = tab.make(rec(400)).expect("room");
+    let mut freed = [index_of(a), index_of(b)];
+    let mut taken = [index_of(c), index_of(d)];
+    freed.sort_unstable();
+    taken.sort_unstable();
+    assert_eq!(
+        freed, taken,
+        "a freed slot was lost, or a fresh one was taken before it"
+    );
+    for old in [a, b] {
+        for new in [c, d] {
+            assert_ne!(old, new, "an id was given twice");
+        }
+    }
+    ME.with(|m| m.set(MAIN));
+    let pin = w.domain.pin();
+    assert!(tab.get(a, &pin).is_none() && tab.get(b, &pin).is_none());
+    assert!(tab.get(c, &pin).is_some() && tab.get(d, &pin).is_some());
+    drop(pin);
+    finish(w, tab);
+}
+
+/// Two harts make at the same time (each in its own slots); then each retires the other's node at the same time (two remote frees into two owners): nothing is lost and every
+/// retired id finds nothing.
 fn two_makers_model() {
     let (w, tab) = world();
     let both = |hart: usize, v: u64| {
@@ -215,6 +319,22 @@ fn two_makers_model() {
         "a made node was not found"
     );
     assert_eq!(tab.live(), 2);
+    let cross = |hart: usize, id: u64| {
+        let (w, tab) = (w.clone(), tab.clone());
+        thread::spawn(move || {
+            ME.with(|m| m.set(hart));
+            assert!(remove(&w, &tab, id), "a made node is live");
+        })
+    };
+    // (the maker of `a` retires `b` and the maker of `b` retires `a`)
+    let (x, y) = (cross(MAKER, b), cross(OTHER, a));
+    x.join().unwrap();
+    y.join().unwrap();
+    ME.with(|m| m.set(MAIN));
+    let pin = w.domain.pin();
+    assert!(tab.get(a, &pin).is_none() && tab.get(b, &pin).is_none());
+    drop(pin);
+    assert_eq!(tab.live(), 0);
     finish(w, tab);
 }
 
@@ -237,4 +357,14 @@ fn a_lookup_concurrent_with_a_retire_never_sees_a_freed_node_or_a_later_one() {
 #[test]
 fn two_harts_make_at_once_and_lose_nothing() {
     check(two_makers_model);
+}
+
+#[test]
+fn a_remote_retire_against_the_owners_make_never_hands_out_an_old_id() {
+    check(remote_free_against_make_model);
+}
+
+#[test]
+fn two_harts_free_into_one_owner_and_no_slot_is_lost() {
+    check(two_remote_frees_model);
 }

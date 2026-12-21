@@ -89,8 +89,9 @@ pub enum Kind {
     HoldOwner,
 }
 
-/// The bit that marks an id as a **hold's node** and not a thread (STR14): no thread id has it (thread ids are far below 2^32, `klock::ttab`). The other bits are the node's
-/// own number, which is never given to another node (a hold node's id is not reused, so an id that was retired finds nothing). An id is never a node's address.
+/// The bit that marks an id as a **hold's node** and not a thread (STR14): no thread id has it (thread ids stop at `kcore::sched::MAX_TID`, 2^62 - 1). The other bits are the node's
+/// own number: the kernel's (`klock::holdtab`) is a hart, a slot's generation and the slot's index, so an id that was retired finds nothing until its slot has been reused 2^19 times
+/// (the generation wraps, and no id outlives its node by more than a walk's section: every edge to or from a node is ended before the node is retired). An id is never a node's address.
 pub const HOLD_TAG: Tid = 1 << 63;
 
 /// Is `id` a hold's node (and not a thread)?

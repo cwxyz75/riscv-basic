@@ -309,6 +309,11 @@ pub struct Pinned {
     pub pins: u32,
 }
 
+/// The `PI` instance of every thread whose id does not fit below it (ids go to 2^62 - 1, the instance is a `u32`): the ids from `u32::MAX - 1` up all map here, so an edge between two
+/// such threads takes two `PI` locks of **equal** instance, which the check accepts for this one instance alone (STR14 review). The order of the two is enforced on the full id by
+/// the donation graph (the lower thread id first); the hold nodes' reserved instance is `u32::MAX`, above it. Taking the same lock twice is still refused (the lock's own recursion check).
+pub const PI_SATURATED_INSTANCE: u32 = u32::MAX - 1;
+
 /// The instance of the kernel's own handle table, the last of class `HT` (after every process's): a hart may hold it **besides** the two tables the class allows
 /// (a call that moves handles between two processes and makes an exception room under an address-space section: `process_start`, ORG4).
 pub const KERNEL_HT_INSTANCE: u32 = u32::MAX;
@@ -413,7 +418,10 @@ impl Held {
         if class > top
             || (class == top
                 && class.allows_two()
-                && instance > top_instance
+                && (instance > top_instance
+                    || (class == Class::Pi
+                        && instance == top_instance
+                        && instance == PI_SATURATED_INSTANCE))
                 && self.stack[..self.len]
                     .iter()
                     .filter(|&&(c, _)| c == class)

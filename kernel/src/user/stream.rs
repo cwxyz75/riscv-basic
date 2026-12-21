@@ -1311,12 +1311,11 @@ fn set_size_run(id: kcore::aspace::VmoRef, bytes: u64) -> Result<Option<(u64, u6
                 .map(|done| done.then_some(()))
                 .map_err(ksys::stream::file_status)
         };
-        if at.take_needs_node() {
-            // (outside the family's section: the node's making may allocate)
+        // (a node asked for is made outside the family's section; the step asked before it changed anything, so a refusal changes nothing)
+        if at.wants_a_node() {
             m.mem.end();
-            let node =
-                kcore::hold::HoldNodes::make(&mut thread::HoldNodeTable).ok_or(Status::NoMemory)?;
-            at.set_node(node);
+            at.provide_node(&mut thread::HoldNodeTable)
+                .map_err(ksys::stream::file_status)?;
         }
         r
     });

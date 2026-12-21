@@ -4,7 +4,7 @@
 #![cfg(not(any(loom, shuttle)))]
 use klock::holdtab::{HoldTab, CHUNK};
 use klock::kdomain;
-use klock::ptab::KernelRetire;
+use klock::ptab::{Erased, Retire};
 use klock::{Class, Machine};
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -27,7 +27,21 @@ impl Machine for Host {
     fn released(_: Class, _: u32) {}
 }
 
-type Tab = HoldTab<u64, Host, KernelRetire>;
+/// What a retired node comes to with one thread of control: freed at once (the kernel's retire does the same with no epoch domain installed, but through a function address
+/// carried as an integer, which Miri refuses; the table's own pointers are what this model is for).
+struct Now;
+impl Retire for Now {
+    fn retire(&self, e: Erased) {
+        // SAFETY: the table gave the node back after emptying its slot, and this is the one thread: no reader holds it.
+        unsafe { e.free() }
+    }
+    fn free_now(&self, e: Erased) {
+        // SAFETY: as above.
+        unsafe { e.free() }
+    }
+}
+
+type Tab = HoldTab<u64, Host, Now>;
 
 struct Rng(u64);
 impl Rng {
@@ -39,17 +53,24 @@ impl Rng {
     }
 }
 
+/// Retire `id` in a read section, as the kernel does.
+fn rm(tab: &Tab, id: u64) -> bool {
+    let s = kdomain::pin();
+    tab.remove(id, &s)
+}
+
 fn on(h: usize) {
     HART.with(|x| x.set(h));
 }
 
 #[test]
 fn random_operations_agree_with_a_reference_map() {
-    let tab = Tab::new(2, 4 * CHUNK, KernelRetire);
+    let tab = Tab::new(2, 4 * CHUNK, Now);
     let mut reference: BTreeMap<u64, u64> = BTreeMap::new();
     let mut gone: Vec<u64> = Vec::new();
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-    for step in 0..40_000u64 {
+    let steps = if cfg!(miri) { 1_500 } else { 40_000 };
+    for step in 0..steps {
         match rng.next() % 5 {
             0..=2 => {
                 on((rng.next() % 2) as usize);
@@ -68,10 +89,10 @@ fn random_operations_agree_with_a_reference_map() {
                     .iter()
                     .nth((rng.next() as usize) % reference.len().max(1))
                 {
-                    assert!(tab.remove(id));
+                    assert!(rm(&tab, id));
                     reference.remove(&id);
                     gone.push(id);
-                    assert!(!tab.remove(id), "a second retire of one id");
+                    assert!(!rm(&tab, id), "a second retire of one id");
                 }
             }
             _ => {
@@ -98,14 +119,14 @@ fn random_operations_agree_with_a_reference_map() {
 
 #[test]
 fn a_full_table_refuses_a_make_and_changes_nothing() {
-    let tab = Tab::new(1, CHUNK, KernelRetire);
+    let tab = Tab::new(1, CHUNK, Now);
     on(0);
     let ids: Vec<u64> = (0..CHUNK as u64)
         .map(|i| tab.make(i).expect("room"))
         .collect();
     assert!(tab.make(0).is_none(), "the table is full");
     assert_eq!(tab.live(), CHUNK);
-    assert!(tab.remove(ids[3]));
+    assert!(rm(&tab, ids[3]));
     assert!(tab.make(77).is_some(), "a freed slot is made again");
     // a hart the table has no part for makes nothing
     on(5);
@@ -115,7 +136,8 @@ fn a_full_table_refuses_a_make_and_changes_nothing() {
 
 #[test]
 fn a_lookup_looks_at_one_place_however_many_nodes_there_are() {
-    let tab = Tab::new(1, 20_000, KernelRetire);
+    let big = if cfg!(miri) { 300 } else { 10_000 };
+    let tab = Tab::new(1, 20_000, Now);
     on(0);
     let first = tab.make(1).unwrap();
     let probes = |tab: &Tab, id: u64| {
@@ -126,10 +148,10 @@ fn a_lookup_looks_at_one_place_however_many_nodes_there_are() {
     };
     let at_one = probes(&tab, first);
     let mut last = first;
-    for i in 0..10_000u64 {
+    for i in 0..big {
         last = tab.make(i).unwrap();
     }
-    assert_eq!(tab.live(), 10_001);
+    assert_eq!(tab.live(), big as usize + 1);
     assert_eq!(
         probes(&tab, first),
         at_one,

@@ -2696,11 +2696,12 @@ impl kcore::donate::Graph for KGraph {
 /// (the checker compares instances strictly ascending). Two hold nodes are never locked together, and a thread's instance is [`pi_instance`], which is never this one.
 const HOLD_NODE_INSTANCE: u32 = u32::MAX;
 
-/// The `PI` lock's instance of thread `tid`: the id as a `u32`, **saturated one below** [`HOLD_NODE_INSTANCE`], so that no thread's instance equals a hold node's whatever
-/// the id (thread ids come from one counter and stop at `kcore::sched::MAX_TID`, 2^62 - 1: a bare truncation could give a thread the hold's number).
+/// The `PI` lock's instance of thread `tid`: the id as a `u32`, **saturated at [`klock::PI_SATURATED_INSTANCE`]**, one below [`HOLD_NODE_INSTANCE`], so that no thread's instance equals a
+/// hold node's whatever the id (thread ids stop at `kcore::sched::MAX_TID`, 2^62 - 1). Monotone in the id: two threads of ids from `u32::MAX - 1` up share the saturated instance, and
+/// the order check accepts that one equality for `PI` (the donation graph orders the pair on the full id).
 const fn pi_instance(tid: Tid) -> u32 {
-    if tid >= HOLD_NODE_INSTANCE as Tid {
-        HOLD_NODE_INSTANCE - 1
+    if tid >= klock::PI_SATURATED_INSTANCE as Tid {
+        klock::PI_SATURATED_INSTANCE
     } else {
         tid as u32
     }
@@ -2786,8 +2787,13 @@ impl kcore::hold::HoldNodes for HoldNodeTable {
     fn retire(&mut self, id: Tid) {
         // (marked gone first: no edge is made to or from it, and a walk that reaches it stops. Its edges were ended by the record's owner)
         irq::off(|| kcore::donate::leaving(&KGraph::new(), id));
-        // (the slot is emptied and freed; the node goes through the epoch, freed once no walk can stand on it. No lock)
-        let _ = holds().remove(id & !kcore::donate::HOLD_TAG);
+        // (the slot is emptied and freed; the node goes through the epoch, freed once no walk can stand on it. No lock. In a read section, as a lookup: the slot's node is read to
+        // check its id, and the id is the record's own, ended once)
+        let ended = irq::off(|| {
+            let pin = klock::kdomain::pin();
+            holds().remove(id & !kcore::donate::HOLD_TAG, &pin)
+        });
+        debug_assert!(ended, "a hold node retired that was not live (or twice)");
     }
 }
 

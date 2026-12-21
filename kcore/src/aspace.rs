@@ -6201,7 +6201,8 @@ impl Vmos {
             key,
             uid,
         );
-        // (the node is the record's only once the record is stored: on an error the caller keeps it, and retires it)
+        // (the node is the record's only once the record is stored: on an error the caller keeps it, and retires it. The VMO was made by the call above, under this same `&mut self`,
+        // so it is in its slot: the `else` is not reached, and if it were there is no VMO at `r.id` to be left without a record, so nothing is left behind)
         let Some(mut v) = Self::vmo_in(&mut self.slots, r.id) else {
             return Err(VmoError::Gone);
         };
