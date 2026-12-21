@@ -14969,6 +14969,8 @@ fn killed_fence_sleeper_leaves_the_family_list() -> Outcome {
     let mut writers: Vec<Option<FPeer>> = Vec::new();
     let mut mappers = Vec::new();
     let (mut seen, mut runs) = (false, 0);
+    // (what each run saw, for the failure's message: a run that ends with no proof says how it ended, and a red CI boot is all there is to read)
+    let mut trail = String::new();
     let run = (|| -> Outcome {
         for _ in 0..2 * RUNS {
             writers.push(Some(start_fpeer(v, 3)?));
@@ -15001,6 +15003,7 @@ fn killed_fence_sleeper_leaves_the_family_list() -> Outcome {
                 }
             }
             inv_sleep(20);
+            let sent_at = sys::clock_get();
             let walker = fw_start(v, 5)?;
             let deadline = sys::clock_get() + 20_000;
             let mut asleep = false;
@@ -15012,12 +15015,15 @@ fn killed_fence_sleeper_leaves_the_family_list() -> Outcome {
                 inv_sleep(1);
             }
             let mut outcome = Ok(());
+            let walk_done_at_look = FW_DONE.load(Ordering::SeqCst) != 0;
+            let mut linked_after = u64::MAX;
             if asleep {
                 // W1 is killed while both sleep on the fence: it leaves the list by itself and its process ends; W2 is still linked unless the walk ended
                 if let Some(w1) = writers[2 * r].take() {
                     sys::process_kill(w1.proc, 0);
                     let ended = wait_ended(w1.proc, 10_000);
                     let linked = sys::debug_stat(373);
+                    linked_after = linked as u64;
                     w1.end();
                     outcome = ended.and_then(|()| {
                         ensure!(
@@ -15029,9 +15035,18 @@ fn killed_fence_sleeper_leaves_the_family_list() -> Outcome {
                     seen = linked == 1;
                 }
             }
+            let walk_done_after_kill = FW_DONE.load(Ordering::SeqCst) != 0;
             while FW_DONE.load(Ordering::SeqCst) == 0 && sys::clock_get() < deadline {
                 inv_sleep(1);
             }
+            let _ = core::fmt::Write::write_fmt(
+                &mut trail,
+                format_args!(
+                    " [run {runs}: both asleep {asleep}, walk done at that look {walk_done_at_look}, linked after the kill {}, walk done after the kill {walk_done_after_kill}, {} ms]",
+                    if linked_after == u64::MAX { -1 } else { linked_after as i64 },
+                    sys::clock_get().saturating_sub(sent_at)
+                ),
+            );
             fw_end(walker);
             for w in writers[2 * r..2 * r + 2].iter_mut() {
                 if let Some(w) = w.take() {
@@ -15060,7 +15075,7 @@ fn killed_fence_sleeper_leaves_the_family_list() -> Outcome {
         }
         ensure!(
             seen,
-            "in {runs} runs the killed writer was never seen gone from the list with the other writer still asleep on the fence"
+            "in {runs} runs the killed writer was never seen gone from the list with the other writer still asleep on the fence:{trail}"
         );
         println!(
             "killed fence sleeper: left the family's list in run {runs}, the other writer still asleep on the fence"
