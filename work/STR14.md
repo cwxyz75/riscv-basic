@@ -301,13 +301,10 @@ Write each test first and watch it fail against STR1's code where it can fail.
 8. **Review:** a Fable first review (kernel, concurrency), aimed at the lock order of section 4, the hand-over races of section 5 and the
    node's lifetime under the epoch and the `HoldNodes` paths. Then an Opus re-review of the fix diff only. The ticket has its own PR into `epic/streams`.
 
-## Open questions for the owner (not decided here; the engineer stops on them if the answer is needed)
+## Owner's answers (2026-12-21)
 
-1. **SCHED-SMP-SPEC 4.8 speaks of threads only** ("A thread has at most one out-edge", DN1 over threads). This design adds a node per hold
-   that is not a thread. The rules hold for every thread, and the hold node keeps "one out-edge". The planner reads it as within KERNEL-V1-SPEC's
-   2026-12-20 amendment ("runs at the best priority among them"), with no amendment needed. **Does the owner want a dated amendment
-   to 4.8 that names hold nodes?** It would need the owner's approval, and this ticket makes none.
-2. **The depth limit through holds.** A hold now counts two edges against `MAX_DONATION_DEPTH` = 8 (a spec number). The deepest realistic
-   chain (a call, then the stream's hold, then the file's) is five edges. Past eight, the lend is refused and counted, and the waiter is still
-   served in turn. Planner's recommendation: count holds like any node and keep 8. **Is that acceptable, or should the limit rise?**
-   Raising it is a spec change.
+1. **SCHED-SMP-SPEC 4.8: no amendment needed.** The hold node is covered by KERNEL-V1-SPEC's 2026-12-20 amendment.
+2. **The depth limit: 8 stays.** A hold counts two edges against `MAX_DONATION_DEPTH`; past 8 the lend is refused and counted, and the waiter
+   is still served in turn (the clamp of section 6).
+
+Nothing is open for the engineer on these two.
