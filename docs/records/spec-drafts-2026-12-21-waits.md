@@ -1,9 +1,13 @@
-# The waiting rule and its spec amendments, 2026-12-21 (draft, for the owner's review)
+# The waiting rule and its spec amendments, 2026-12-21 (approved; put in place by STR25 and STR10)
 
-The owner decided the principle on 2026-12-21 (OD451): a kernel call may wait for contention, and never in the hope that resources will become available. **None of this text is approved, and none of it is in force.** Once it is: STR25's pull request puts
-the rule in `CONCURRENCY.md` and appends the KERNEL-V1-SPEC and FS-SPEC amendments; STR10's appends the S4-SPEC one. Each goes in word for word, with its approval paragraph.
+**Approved by the owner on 2026-12-21** ("Approve the drafts", on this second version; OD452). The principle is OD451. The approval covers the text below and no other change to a spec or to `CONCURRENCY.md`.
 
-Second version. The independent review read the first (`ipc-vmo-review-2026-12-21.md`, section 12); its corrections are in, and a clause about memory already charged for is out, because T354 leaves that question to the owner.
+**How it reaches the documents.** STR25's pull request puts the rule in `CONCURRENCY.md` in place of rule 4, and appends the KERNEL-V1-SPEC and FS-SPEC amendments to the ends of those specs. STR10's appends the S4-SPEC one. Each goes in word for word. An amendment drops "*draft; ...*" from its
+heading, has "**user-approved**" in its place, and this paragraph under it:
+
+> **This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-21** ("Approve the drafts"), on the text in `docs/records/spec-drafts-2026-12-21-waits.md` (OD452). The approval covers that text and no other. An agent may not amend a spec without it.
+
+If building a ticket shows that its text is wrong, stop on that part and ask: do not adjust the text.
 
 ## CONCURRENCY.md, rule 4 (replaces "A shortage now is a failure now")
 

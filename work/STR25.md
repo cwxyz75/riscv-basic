@@ -13,7 +13,7 @@ refs: [STR0, STR6, STR10, STR16, STR26, OD394, OD451, CONCURRENCY, KERNEL-V1-SPE
 
 **The owner's decision** (2026-12-21, OD451): **a kernel call never waits for room.** It undoes STR6. The reasons and the comparison are in `docs/records/ipc-vmo-review-2026-12-21.md`, sections 11.1 and 11.2.
 
-**Blocked on the owner's approval** of the rule and the spec text in `docs/records/spec-drafts-2026-12-21-waits.md`. Do not build this, and do not edit `CONCURRENCY.md` or a spec, until then.
+**The rule and the spec text are approved** (owner, 2026-12-21, OD452). This ticket's PR puts rule 4 in `CONCURRENCY.md` and appends the KERNEL-V1-SPEC and FS-SPEC amendments from `docs/records/spec-drafts-2026-12-21-waits.md`, word for word, with the approval paragraph. Nothing else in a spec changes.
 
 ## Today
 
