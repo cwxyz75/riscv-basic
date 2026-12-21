@@ -189,7 +189,7 @@ fn an_enqueue_is_all_or_nothing() {
         );
         assert!(s.refusals > 0, "prior {prior}: {s:?}");
     }
-    // the charge of a refused one is back
+    // an enqueue is charged what `pending_bytes` says
     let mut a = Accounts::new(Limits::NONE).unwrap();
     let before = a.usage(ROOT).unwrap().1;
     let mut d: Directory<u32> = Directory::new();
@@ -236,7 +236,10 @@ fn a_cookie_begin_and_record_are_all_or_nothing() {
         |(c, a)| {
             c.record(a, ROOT, 7, b"hello");
             // (the table holds the entry, with or without its notice, exactly as often as it holds its charge)
-            assert_eq!(c.len() as u32 * 96, c.charged());
+            assert_eq!(
+                c.charged(),
+                c.len() as u32 * (svc::cookies::ENTRY_BYTES + svc::cookies::RESERVE)
+            );
             assert_eq!(a.usage(ROOT).unwrap().1, c.charged());
             Ok::<(), ()>(())
         },

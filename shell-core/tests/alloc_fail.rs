@@ -36,26 +36,85 @@ fn a_resolve_is_the_whole_path_or_no_memory() {
     assert!(s.refusals > 0, "{s:?}");
 }
 
+type Table = Chains<u64, u64>;
+
+fn table(n: u32) -> Table {
+    let mut c = Table::new();
+    for i in 0..n {
+        let id = 100 + i;
+        assert!(c.insert_desc(id, 1 + i % 3, u64::from(id)).is_ok());
+    }
+    assert!(c.insert_broker(1, 1).is_ok());
+    c
+}
+
+fn state(c: &Table) -> (Vec<u32>, Vec<Vec<u32>>, bool) {
+    let mut ids: Vec<u32> = c.desc_ids().collect();
+    ids.sort_unstable();
+    let chains = (0..5).map(|r| c.chain(r).collect()).collect();
+    (ids, chains, c.broker(1).is_some())
+}
+
+/// A refused insert hands its payload back and leaves both tables as they were, for a new root, an existing root, a descendant moved to another root
+/// and the same chain again; and an insert that is not refused is the whole of it.
 #[test]
 fn the_chain_tables_refuse_whole_and_hand_the_payload_back() {
-    let mut c: Chains<u64, u64> = Chains::new();
-    for i in 0..40u32 {
-        let id = 100 + i;
-        if let Err((_, d)) = c.insert_desc(id, 1 + i % 3, u64::from(id)) {
-            panic!("an unfailing heap refused {d}");
+    let mut refusals = 0;
+    for (n, id, root) in [
+        (0u32, 500u32, 4u32),
+        (7, 500, 2),
+        (7, 500, 4),
+        (7, 101, 3),
+        (7, 101, 2),
+        (40, 900, 1),
+    ] {
+        let s = sweep_eq(
+            || table(n),
+            |c| match c.insert_desc(id, root, 5) {
+                Ok(()) => {
+                    assert_eq!(c.root_of(id), Some(root));
+                    assert!(c.chain(root).any(|x| x == id));
+                    Ok(())
+                }
+                Err((_, d)) => {
+                    assert_eq!(d, 5);
+                    Err(())
+                }
+            },
+            state,
+        );
+        refusals += s.refusals;
+        // (an insert into a table that has room asks the heap for nothing: only the new-root cases must be refused)
+        if root == 4 {
+            assert!(s.refusals > 0, "{n} {id} {root}: {s:?}");
         }
     }
-    let before = c.desc_ids().count();
-    // every allocation from the first one on is refused: an insert gives its payload back and changes nothing
-    failalloc::start(1);
-    failalloc::set_persist(true);
+    assert!(refusals > 0);
+    let s = sweep_eq(
+        || table(7),
+        |c| match c.insert_broker(9_000, 6) {
+            Ok(_) => Ok(()),
+            Err((_, b)) => {
+                assert_eq!(b, 6);
+                Err(())
+            }
+        },
+        state,
+    );
+    assert!(s.refusals > 0, "{s:?}");
+}
+
+/// Taking a chain apart allocates nothing, so it cannot be refused.
+#[test]
+fn ending_a_chain_asks_the_heap_for_nothing() {
+    let mut c = table(60);
+    failalloc::start(0);
     failalloc::arm();
-    let r = c.insert_desc(9_000, 77, 5);
-    let b = c.insert_broker(9_000, 6);
-    failalloc::disarm();
-    failalloc::set_persist(false);
-    assert_eq!(r.map_err(|(_, d)| d), Err(5));
-    assert_eq!(b.map_err(|(_, v)| v), Err(6));
-    assert_eq!(c.desc_ids().count(), before);
-    assert!(!c.has_chain(77) && c.broker(9_000).is_none());
+    let mut n = 0;
+    while c.pop_chain(2).is_some() {
+        n += 1;
+    }
+    assert_eq!(failalloc::disarm(), 0);
+    assert_eq!(n, 20);
+    assert!(!c.has_chain(2) && c.has_chain(1));
 }

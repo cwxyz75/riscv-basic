@@ -15,8 +15,11 @@ use falloc::{FMap, Reserved};
 
 /// The answered cookies a table keeps.
 pub const MAX_ANSWERED: usize = 16;
-/// What an entry costs the account besides the notice it holds (the cookie, the hash and the bookkeeping).
-pub const ENTRY_BYTES: u32 = 32;
+/// What an entry costs the account besides the notice it holds: its share of the heap in the entries map and in the answered map (`conns::fmap_entry_bytes`
+/// of each row, so that what the account is charged is what the maps hold; `tests/cookies.rs` holds it to the real allocator).
+pub const ENTRY_BYTES: u32 = (crate::conns::fmap_entry_bytes(core::mem::size_of::<(u32, Entry)>())
+    + crate::conns::fmap_entry_bytes(core::mem::size_of::<(u64, (u32, Notice))>()))
+    as u32;
 /// What a cookie reserves when it begins, for its notice: most notices fit in it, so the charge that can fail comes **before** the server
 /// acts, and a request is refused (`Quota`) rather than answered and then forgotten.
 pub const RESERVE: u32 = 64;
@@ -48,18 +51,11 @@ impl core::ops::Deref for Notice {
 }
 
 #[derive(Debug)]
-enum State {
-    /// The first request was acted on; its notice has not been sent.
-    Pending,
-    /// The notice that answered it.
-    Done(Notice),
-}
-
-#[derive(Debug)]
 struct Entry {
-    /// When the cookie began: the order in which the answered ones are dropped (the oldest first).
+    /// When the cookie began: the order in which the answered ones are dropped (the oldest first), and the key of its notice in `answered`.
     seq: u64,
-    state: State,
+    /// Its notice has been sent and is kept in `answered` (else the first request was acted on and the notice is still to come).
+    done: bool,
 }
 
 /// What [`CookieTable::begin`] decided.
@@ -82,8 +78,8 @@ pub enum CookieBegin {
 pub struct CookieTable {
     /// Each cookie's entry: a lookup, however many are pending.
     entries: FMap<u32, Entry>,
-    /// The answered cookies by the order they began: the oldest is the first row.
-    answered: FMap<u64, u32>,
+    /// The answered cookies by the order they began, with their notices: the oldest is the first row. At most [`MAX_ANSWERED`] rows.
+    answered: FMap<u64, (u32, Notice)>,
     next_seq: u64,
 }
 
@@ -107,7 +103,7 @@ impl CookieTable {
     }
 
     fn drop_oldest_answered(&mut self, accounts: &mut Accounts, account: AccountId) -> bool {
-        let oldest = self.answered.first_key_value().map(|(s, c)| (*s, *c));
+        let oldest = self.answered.first_key_value().map(|(s, (c, _))| (*s, *c));
         match oldest {
             Some((seq, cookie)) => {
                 self.answered.remove(&seq);
@@ -127,9 +123,9 @@ impl CookieTable {
         cookie: u32,
     ) -> CookieBegin {
         if let Some(e) = self.entries.get(&cookie) {
-            return match &e.state {
-                State::Done(bytes) => CookieBegin::Replay(*bytes),
-                State::Pending => CookieBegin::InFlight,
+            return match self.answered.get(&e.seq) {
+                Some((_, notice)) if e.done => CookieBegin::Replay(*notice),
+                _ => CookieBegin::InFlight,
             };
         }
         // (the entry's room is made before anything is dropped or charged: a refusal changes nothing)
@@ -150,13 +146,7 @@ impl CookieTable {
         let seq = self.next_seq;
         self.next_seq += 1;
         self.entries
-            .insert_reserved(
-                cookie,
-                Entry {
-                    seq,
-                    state: State::Pending,
-                },
-            )
+            .insert_reserved(cookie, Entry { seq, done: false })
             .reserved();
         CookieBegin::New
     }
@@ -173,30 +163,28 @@ impl CookieTable {
         let Some(e) = self.entries.get_mut(&cookie) else {
             return;
         };
-        if !matches!(e.state, State::Pending) {
+        if e.done {
             return;
         }
         // (a notice larger than the reserve, or a table that cannot make the room for the answered row, is not remembered: the entry goes)
         let seq = e.seq;
-        let kept = Notice::new(notice).filter(|_| self.answered.try_insert(seq, cookie).is_ok());
+        let kept =
+            Notice::new(notice).filter(|n| self.answered.try_insert(seq, (cookie, *n)).is_ok());
         let Some(kept) = kept else {
             self.entries.remove(&cookie);
             accounts.release_held(account, ENTRY_BYTES + RESERVE);
             return;
         };
+        let _ = kept;
         if let Some(e) = self.entries.get_mut(&cookie) {
-            e.state = State::Done(kept);
+            e.done = true;
         }
     }
 
     /// Forget a **pending** `cookie` (its request ended without a notice: a posted accept whose channel the client closed). An
     /// answered cookie stays: its notice may be asked for again.
     pub fn forget(&mut self, accounts: &mut Accounts, account: AccountId, cookie: u32) {
-        if self
-            .entries
-            .get(&cookie)
-            .is_some_and(|e| matches!(e.state, State::Pending))
-        {
+        if self.entries.get(&cookie).is_some_and(|e| !e.done) {
             self.entries.remove(&cookie);
             accounts.release_held(account, ENTRY_BYTES + RESERVE);
         }

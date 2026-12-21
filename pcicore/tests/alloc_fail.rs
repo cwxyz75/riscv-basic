@@ -79,3 +79,60 @@ fn a_refusal_is_no_memory() {
     );
     assert!(seen);
 }
+
+/// A claim makes its lists before the kernel gives it a handle: a heap that refuses them is `Failed::NoMemory` with no domain made (so no handle is
+/// left without a place to be closed from).
+#[test]
+fn a_claim_refused_its_lists_makes_no_domain() {
+    use pcicore::claim::{self, Failed, Kernel};
+    struct Fake {
+        domains: usize,
+    }
+    impl Kernel for Fake {
+        fn set_io_limits(&mut self, _: u64, _: u64) -> bool {
+            true
+        }
+        fn domain_create(&mut self) -> Option<u64> {
+            self.domains += 1;
+            Some(1)
+        }
+        fn dma_create(&mut self, _: u32) -> Option<u64> {
+            None
+        }
+        fn grant(&mut self, _: u64, _: u16) -> Option<(u64, u64)> {
+            None
+        }
+        fn domain_destroy(&mut self, _: u64) -> bool {
+            true
+        }
+        fn close(&mut self, _: u64) {}
+    }
+    struct NoRegs;
+    impl MsixAccess for NoRegs {
+        fn cfg_read16(&mut self, _: u16) -> u16 {
+            0
+        }
+        fn cfg_write16(&mut self, _: u16, _: u16) {}
+        fn bar_read32(&mut self, _: u8, _: u64) -> u32 {
+            0
+        }
+        fn bar_write32(&mut self, _: u8, _: u64, _: u32) {}
+    }
+    let m = Msix {
+        cap: 0x40,
+        table_size: 8,
+        table_bar: 0,
+        table_offset: 0,
+        pba_bar: 0,
+        pba_offset: 0x800,
+    };
+    let mut k = Fake { domains: 0 };
+    failalloc::start(1);
+    failalloc::set_persist(true);
+    failalloc::arm();
+    let r = claim::claim(&claim::BLOCK, &m, &[], 1, &mut k, &mut NoRegs);
+    failalloc::disarm();
+    failalloc::set_persist(false);
+    assert_eq!(r.err(), Some(Failed::NoMemory));
+    assert_eq!(k.domains, 0, "no domain was made");
+}

@@ -385,7 +385,7 @@ fn held_copy(v: &[Held]) -> Option<Vec<Held>> {
 /// Add a namespace entry unless the asking program does not hold it; record it for the new program's own spawn grant.
 fn ns_push(
     startup: &mut Startup,
-    forward: &[u64],
+    forward: &mut Vec<u64>,
     mounts: &mut Vec<Held>,
     allow: Option<&[Held]>,
     (name, source): (&[u8], &[u8]),
@@ -404,10 +404,15 @@ fn ns_push(
         sys::handle_close(ch);
         return Err(falloc::NoMemory);
     };
+    if forward.try_reserve(1).is_err() {
+        sys::handle_close(ch);
+        return Err(falloc::NoMemory);
+    }
     if let Err(e) = startup.push_namespace(name, forward.len() as u32) {
         sys::handle_close(ch);
         return Err(e);
     }
+    forward.push(ch);
     mounts.push(Held {
         name: held_name,
         writable,
@@ -1162,7 +1167,15 @@ impl Os {
     ) -> bool {
         let ch = self.chains.broker(asker).map_or(u64::MAX, |b| b.ch);
         let txid = proto::file::peek_txid(msg).unwrap_or(0);
+        // (set when the asker's broker, and with it its channel, was closed for want of room: nothing is written to a number that may be reused)
+        let gone = core::cell::Cell::new(false);
         let reply = |status: i32, pid: u32, h: Option<u64>| {
+            if gone.get() {
+                if let Some(x) = h {
+                    sys::handle_close(x);
+                }
+                return;
+            }
             let Ok(m) = proto::spawn::encode_reply(txid, status, pid) else {
                 // (no heap for the 16 bytes: the request stays unanswered and its caller times out; a handle is not left)
                 if let Some(x) = h {
@@ -1439,6 +1452,7 @@ impl Os {
         // (the broker was taken out above, so the table has room for it again; if it has not, the program's broker is closed: it can start no more)
         if let Err((_, b)) = self.chains.insert_broker(asker, b) {
             b.close();
+            gone.set(true);
         }
         let tmp = self.new_tmp.take();
         match started {
@@ -1468,6 +1482,9 @@ impl Os {
                 );
                 if let Err((_, ph)) = self.chains.insert_desc(id, root, ph) {
                     // (no room to record the program: it is ended and refused, as a start the machine has no room for)
+                    if let Some(b) = self.pending_broker.take() {
+                        b.close();
+                    }
                     sys::process_kill(ph, -1);
                     sys::handle_close(ph);
                     self.forget_program(id);
@@ -2046,7 +2063,7 @@ impl Os {
             Ok(c) => {
                 if ns_push(
                     &mut startup,
-                    &forward,
+                    &mut forward,
                     &mut mounts,
                     None,
                     (b".", b""),
@@ -2055,6 +2072,9 @@ impl Os {
                 )
                 .is_err()
                 {
+                    if let Some(Ok(r)) = root {
+                        r.close();
+                    }
                     refuse_room!("a namespace entry", Status::NoMemory.code());
                 }
             }
@@ -2087,7 +2107,7 @@ impl Os {
             Some(Ok(r)) => {
                 if ns_push(
                     &mut startup,
-                    &forward,
+                    &mut forward,
                     &mut mounts,
                     allow.as_deref(),
                     (b"/", b""),
@@ -2117,7 +2137,7 @@ impl Os {
                 Ok(c) => {
                     if ns_push(
                         &mut startup,
-                        &forward,
+                        &mut forward,
                         &mut mounts,
                         allow.as_deref(),
                         (b"/dev", b""),
@@ -2140,7 +2160,7 @@ impl Os {
                 Ok(c) => {
                     if ns_push(
                         &mut startup,
-                        &forward,
+                        &mut forward,
                         &mut mounts,
                         allow.as_deref(),
                         (b"/proc", b""),
@@ -2173,7 +2193,7 @@ impl Os {
             if let Some(c) = opened {
                 if ns_push(
                     &mut startup,
-                    &forward,
+                    &mut forward,
                     &mut mounts,
                     allow.as_deref(),
                     (b"/tmp", b""),
@@ -2214,7 +2234,7 @@ impl Os {
             if let Some(c) = opened {
                 if ns_push(
                     &mut startup,
-                    &forward,
+                    &mut forward,
                     &mut mounts,
                     allow.as_deref(),
                     (b"/tmp", b""),
@@ -2223,6 +2243,10 @@ impl Os {
                 )
                 .is_err()
                 {
+                    // (the directory was made for this program: it goes too)
+                    if let Some(t) = self.tmp.as_mut() {
+                        let _ = t.unlink(&name);
+                    }
                     refuse_room!("a namespace entry", Status::NoMemory.code());
                 }
                 chain_tmp = Some(name.clone());
@@ -2246,7 +2270,7 @@ impl Os {
                     Ok(f) => {
                         if ns_push(
                             &mut startup,
-                            &forward,
+                            &mut forward,
                             &mut mounts,
                             allow.as_deref(),
                             (path.as_bytes(), b""),
@@ -2300,7 +2324,7 @@ impl Os {
                 if let Some(f) = opened {
                     if ns_push(
                         &mut startup,
-                        &forward,
+                        &mut forward,
                         &mut mounts,
                         allow.as_deref(),
                         (&mount, &name),
@@ -2324,6 +2348,10 @@ impl Os {
             parent.as_ref().and_then(|p| p.processes),
         );
         if self.spawn_grant && processes != Some(1) {
+            // (the broker's copy of the mounts is made before any handle is)
+            let Some(held) = held_copy(&mounts) else {
+                refuse_room!("the program's spawn grant", Status::NoMemory.code());
+            };
             let c = sys::channel_create();
             if c.status != 0 {
                 // (a program that is owed a spawn channel is not started without one)
@@ -2354,7 +2382,7 @@ impl Os {
                             processes,
                             accts: Accts::none(),
                             cwd_path: cwd_path.clone(),
-                            mounts: held_copy(&mounts).ok_or_else(no_memory)?,
+                            mounts: held,
                             confined: confined.clone(),
                             tmp: chain_tmp.clone(),
                             handles_int: false,

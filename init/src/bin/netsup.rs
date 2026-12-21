@@ -33,7 +33,6 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
-use falloc::OrAbort;
 use netring::{ctl, state};
 use proto::devmgr::{self, PciClaim, Status as DStatus};
 use proto::startup::{Role, Startup};
@@ -596,7 +595,10 @@ pub fn app_main() -> i32 {
     let Some(drv_image) = read_bin(bi, b"bin/netdrv") else {
         return 19;
     };
-    let mut sup = Supervisor::new(Policy::NET);
+    // (two children: the driver and the stack)
+    let Ok(mut sup) = Supervisor::new(Policy::NET, 2) else {
+        return 20;
+    };
     let mut drv = Child {
         proc: None,
         seq: 0,
@@ -1093,14 +1095,20 @@ fn spawn_dhcpc(h: &Held, image: rt::spawn::ImageRef, registry: u64) -> Result<u6
     let Some(blob) = dup(h.blob, Rights::SAME) else {
         return Err(25);
     };
-    let s = Startup::with(
+    // (a restart is not startup: a refusal fails this one start and the supervisor goes on)
+    let Ok(s) = Startup::with(
         &[b"dhcpc"],
         &[],
         &[(b"/svc", 0)],
         &[(Role::NetConfigBlob, 1)],
-    )
-    .or_abort("startup message");
+    ) else {
+        sys::handle_close(blob);
+        sys::handle_close(view.ch);
+        return Err(21);
+    };
     let Ok(bytes) = s.encode_inline() else {
+        sys::handle_close(blob);
+        sys::handle_close(view.ch);
         return Err(21);
     };
     match image.spawn(&bytes, &[view.ch, blob]) {

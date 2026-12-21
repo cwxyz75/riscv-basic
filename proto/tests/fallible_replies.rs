@@ -314,3 +314,41 @@ fn the_startup_and_boot_image_builders_are_all_or_nothing() {
     );
     assert!(stats.refusals > 0, "{stats:?}");
 }
+
+/// memd's book: opening a scope, marking a job (two tables reserved before either is changed) and registering a pager are all-or-nothing.
+#[test]
+fn memd_book_operations_are_all_or_nothing() {
+    use proto::memd::Book;
+    fn state(b: &Book) -> (usize, usize, usize) {
+        (b.scopes(), b.marks(), b.pagers())
+    }
+    let s = sweep_eq(Book::new, |b| b.open_scope(10, 1).map(|_| ()), state);
+    assert!(s.refusals > 0, "{s:?}");
+    let s = sweep_eq(
+        || {
+            let mut b = Book::new();
+            let id = b.open_scope(10, 1).unwrap();
+            assert_eq!(id, 1.max(id));
+            b
+        },
+        |b| {
+            let scope = Some(b.next_scope_id() - 1);
+            b.add_mark(77, 5, scope).map(|_| ())
+        },
+        state,
+    );
+    assert!(s.refusals > 0, "{s:?}");
+    let s = sweep_eq(
+        || {
+            let mut b = Book::new();
+            b.open_scope(10, 1).unwrap();
+            b
+        },
+        |b| {
+            let scope = b.next_scope_id() - 1;
+            b.pager_set(scope, 9, None, 4)
+        },
+        state,
+    );
+    assert!(s.refusals > 0, "{s:?}");
+}

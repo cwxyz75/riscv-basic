@@ -264,3 +264,41 @@ fn a_call_takes_an_id_of_the_same_sequence_and_none_once_dead() {
     drain(&mut p, &mut c);
     assert_eq!(p.call_id(), Err(Refused::Unavailable));
 }
+
+/// A link whose next read finds a reply it could not hold (no memory).
+struct Lossy(Chan, Option<u32>);
+
+impl Link for Lossy {
+    fn send(&mut self, msg: &[u8]) -> Result<(), SendError> {
+        self.0.send(msg)
+    }
+    fn recv(&mut self) -> Recv {
+        match self.1.take() {
+            Some(id) => Recv::Lost(id),
+            None => self.0.recv(),
+        }
+    }
+    fn close(&mut self, h: u64) {
+        self.0.close(h)
+    }
+}
+
+#[test]
+fn a_reply_that_could_not_be_held_fails_only_its_request() {
+    let mut c = Chan::default();
+    let mut p = Pipeline::new(8);
+    submit(&mut p, &mut c, 1);
+    submit(&mut p, &mut c, 2);
+    let reqs = c.take_requests();
+    let (lost_id, kept_id) = (reqs[0].0, reqs[1].0);
+    c.reply(kept_id, b"ok");
+    let mut l = Lossy(c, Some(lost_id));
+    let mut got = Vec::new();
+    while let Some(e) = p.next(&mut l) {
+        got.push(e);
+    }
+    assert!(matches!(got[0], Event::Unavailable { token: 1 }), "{got:?}");
+    assert!(matches!(got[1], Event::Reply { token: 2, .. }), "{got:?}");
+    assert!(!p.is_dead(), "the back end goes on");
+    assert_eq!(p.outstanding(), 0);
+}

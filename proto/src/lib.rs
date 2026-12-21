@@ -71,7 +71,10 @@ impl<'a> Enc<'a> {
     }
 
     pub(crate) fn bytes(&mut self, b: &[u8]) -> &mut Self {
-        if self.out.try_extend_from_slice(b).is_err() {
+        // (the size given to `new` is exact: a put that finds no room is a wrong size, never a second allocation)
+        let room = self.out.capacity().saturating_sub(self.out.len());
+        debug_assert!(room >= b.len(), "an encoder was given too small a size");
+        if room < b.len() || self.out.try_extend_from_slice(b).is_err() {
             self.failed = true;
         }
         self

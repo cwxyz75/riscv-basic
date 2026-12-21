@@ -47,12 +47,15 @@ impl Link for ChannelLink {
                 ) {
                     (Ok(bytes), Ok(handles)) => Recv::Msg(bytes, handles),
                     _ => {
-                        // (a reply that cannot be held is lost, and its handles closed: the back end is treated as gone, so that every request
-                        // outstanding on it fails UNAVAILABLE and nothing waits for an answer that will not come)
+                        // (a reply that cannot be held is lost, and its handles closed: the request it answers fails UNAVAILABLE and the back end goes on)
                         for &h in &hs[..r.a2] {
                             sys::handle_close(h);
                         }
-                        Recv::Closed
+                        let id = self
+                            .rx
+                            .get(..4)
+                            .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                        Recv::Lost(id)
                     }
                 }
             }

@@ -55,7 +55,7 @@ impl Reference {
 fn random_exit_histories_agree_with_the_reference() {
     for seed in 1..2000u64 {
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-        let mut s = Supervisor::new(Policy::NET);
+        let mut s = Supervisor::new(Policy::NET, 2).unwrap();
         let mut r = Reference {
             policy: Policy::NET,
             granted: vec![],
@@ -78,7 +78,7 @@ fn random_exit_histories_agree_with_the_reference() {
 
 #[test]
 fn the_per_child_limit_is_three_in_thirty_seconds() {
-    let mut s = Supervisor::new(Policy::NET);
+    let mut s = Supervisor::new(Policy::NET, 2).unwrap();
     assert_eq!(s.on_exit(0, 0, true), Action::Restart { delay: 0 });
     assert_eq!(s.on_exit(0, SEC, true), Action::Restart { delay: 250 * MS });
     assert_eq!(s.on_exit(0, 2 * SEC, true), Action::Restart { delay: SEC });
@@ -97,7 +97,7 @@ fn the_per_child_limit_is_three_in_thirty_seconds() {
 
 #[test]
 fn restarts_outside_the_window_do_not_count() {
-    let mut s = Supervisor::new(Policy::NET);
+    let mut s = Supervisor::new(Policy::NET, 2).unwrap();
     for i in 0..3 {
         assert!(matches!(
             s.on_exit(0, i * SEC, true),
@@ -113,7 +113,7 @@ fn restarts_outside_the_window_do_not_count() {
 
 #[test]
 fn the_overall_limit_is_six_in_sixty_seconds() {
-    let mut s = Supervisor::new(Policy::NET);
+    let mut s = Supervisor::new(Policy::NET, 2).unwrap();
     for i in 0..6 {
         assert!(
             matches!(
@@ -133,7 +133,7 @@ fn the_overall_limit_is_six_in_sixty_seconds() {
 
 #[test]
 fn a_child_that_must_not_restart_takes_the_supervisor_down_at_once() {
-    let mut s = Supervisor::new(Policy::NET);
+    let mut s = Supervisor::new(Policy::NET, 2).unwrap();
     assert_eq!(s.on_exit(0, 0, false), Action::Down);
     assert_eq!(s.down_reason(), Some(DownReason::NoRestart));
 }

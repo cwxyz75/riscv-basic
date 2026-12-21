@@ -47,6 +47,9 @@ pub enum Recv {
     /// A message and the handles that came with it.
     Msg(FVec<u8>, FVec<u64>),
     Empty,
+    /// A reply with this transaction id was read and could not be held (no memory): its handles are closed and it is lost. Only the request it
+    /// answers fails (UNAVAILABLE); the back end is as it was.
+    Lost(u32),
     /// Nothing is queued and nothing more will come: the peer has gone, or what is queued cannot be read.
     Closed,
 }
@@ -188,6 +191,11 @@ impl<T> Pipeline<T> {
                     dropped += 1;
                     if dropped == DROP_BATCH {
                         return None;
+                    }
+                }
+                Recv::Lost(id) => {
+                    if let Some(token) = self.waiting.remove(&id) {
+                        return Some(Event::Unavailable { token });
                     }
                 }
                 Recv::Empty => return None,
