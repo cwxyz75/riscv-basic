@@ -737,6 +737,7 @@ fn a_vmo_write_into_a_pager_file_is_paid_by_the_callers_job_and_refused_with_quo
             w.vmos.host_uids(1),
         )
         .unwrap();
+    assert!(w.vmos.set_writer_pays(pv.id));
     let src = w.vmos.create(&mut w.jobs, 1).id;
     w.vmos
         .write(&mut w.mm, &mut w.jobs, src, 0, &[0x11; 4096])

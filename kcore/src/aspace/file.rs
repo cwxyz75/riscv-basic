@@ -25,6 +25,8 @@ pub struct FileRec {
     /// The VMO was made with `TRAP_DIRTY` (STR4): a page of it goes from clean to dirty, or comes into being by growth, only with a grant, through a view, a mapping or a kernel copy.
     /// Set once, by `Vmos::set_trap_dirty`, in the call that made the VMO.
     trap: bool,
+    /// The VMO was made with `WRITER_PAYS` (STR5): the job of the process that makes or dirties a page pays for it (`Vmos::pay_core`, `file_pages_charge`). Set once, by `Vmos::set_writer_pays`.
+    writer_pays: bool,
     /// When the content last changed, on the monotonic clock in nanoseconds.
     pub modified_ns: u64,
     /// Bumped at every change of `content` (wrapping): a call's cursor over a gap is for one value of it, so a shrink and a regrowth to the same size between two sections
@@ -1078,6 +1080,7 @@ pub(super) fn new_file(content: u64, now: u64) -> Result<crate::fbox::FBox<FileR
         limit: u64::MAX,
         granter: None,
         trap: false,
+        writer_pays: false,
         modified_ns: now,
         gen: 0,
         append: crate::hold::HoldRec::new(),
@@ -1270,6 +1273,11 @@ impl Vmo {
         self.file.as_deref().is_some_and(|f| f.trap)
     }
 
+    /// The job that pays for the pages a write by `actor` makes or dirties: `actor` for a VMO made with `WRITER_PAYS`, and none otherwise (the VMO's own job pays, as before STR5).
+    pub(super) fn writer(&self, actor: Option<JobId>) -> Option<JobId> {
+        actor.filter(|_| self.file.as_deref().is_some_and(|f| f.writer_pays))
+    }
+
     /// Grant the pages `first .. end` of this VMO, which lie in the leaf of `first`: the leaf is made first when it is not there, charged to the VMO's job as a leaf of the index is (`Quota`,
     /// `NoMemory`, nothing changed), and its bits are set. A leaf that holds a grant is not freed when its last page goes. Returns the pages the step covers. A frame of its own (KT13).
     #[inline(never)]
@@ -1299,6 +1307,23 @@ impl Vmo {
 }
 
 impl Vmos {
+    /// Make file VMO `id` one whose writers pay (`pager_create_vmo` with `WRITER_PAYS`, in the call that made it, before any page exists): `false` if it is not a file VMO a pager made.
+    pub fn set_writer_pays(&mut self, id: u64) -> bool {
+        let Some(mut v) = Self::vmo_in(&mut self.slots, id) else {
+            return false;
+        };
+        if !v.is_file_pager() {
+            return false;
+        }
+        match v.file.as_deref_mut() {
+            Some(f) => {
+                f.writer_pays = true;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Is VMO `id` a file VMO made with `TRAP_DIRTY`?
     pub fn is_trapped(&self, id: u64) -> bool {
         self.vmo(id).is_some_and(Vmo::trapped)

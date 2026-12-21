@@ -9064,7 +9064,7 @@ impl Vmos {
             return Ok((0, v.job));
         }
         // (STR5: the pages a write grows are the writer's to pay for, `charge(writer, 1)` for each: the server's job is not asked for what a client wrote)
-        let job = actor.unwrap_or(v.job);
+        let job = v.writer(actor).unwrap_or(v.job);
         let fresh = pages
             .iter()
             .filter(|p| matches!(p, Planned::Make(hit) if !matches!(hit, Some(Hit::Frame(..) | Hit::Swapped))))

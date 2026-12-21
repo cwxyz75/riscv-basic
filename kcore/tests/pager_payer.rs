@@ -32,6 +32,11 @@ struct W {
 
 impl W {
     fn new(limits: [Limits; 3]) -> W {
+        W::made(limits, true)
+    }
+
+    /// The file made with `WRITER_PAYS` or, with `pays` false, without it (every file before ABI 27.7).
+    fn made(limits: [Limits; 3], pays: bool) -> W {
         let mut jobs = Jobs::new();
         let who = [
             jobs.create(JobId::ROOT, limits[0]).unwrap(),
@@ -43,6 +48,7 @@ impl W {
         let pv = vmos
             .create_pager_file_in(&mut jobs, who[0], (7, None), 1, (0, 1), vmos.host_uids(1))
             .unwrap();
+        assert!(!pays || vmos.set_writer_pays(pv.id));
         W {
             mm: Mm {
                 db: FrameDb::new(4000, 200_000),
@@ -336,6 +342,37 @@ fn clean_file(limits: [Limits; 3], pages: u64) -> W {
     }
     assert_eq!(w.pages(0), pages);
     w
+}
+
+/// A file made without WRITER_PAYS is the server's to pay for whoever writes: no page moves, a writer with no room is not refused, no block of payers is made.
+#[test]
+fn a_file_made_without_the_flag_is_paid_by_the_server() {
+    let mut w = W::made(
+        [
+            Limits::UNLIMITED,
+            Limits {
+                pages: 0,
+                ..Limits::UNLIMITED
+            },
+            Limits::UNLIMITED,
+        ],
+        false,
+    );
+    let data = vec![1u8; 4 * PAGE as usize];
+    w.put(0, None, &data).unwrap();
+    w.writeback();
+    w.put(1, Some(PAGE + 5), &[9; 10]).unwrap();
+    w.put(2, Some(2 * PAGE), &[9; 10]).unwrap();
+    assert_eq!((w.pages(0), w.pages(1), w.pages(2)), (4, 0, 0));
+    assert_eq!(
+        w.vmos.payer_of(w.pv.id, 1),
+        Some(w.who[0]),
+        "the server's own"
+    );
+    assert_eq!(w.vmos.payer_counts(w.pv.id), Some((0, 0)));
+    assert_eq!(w.bytes(1), 0);
+    w.put(1, Some(4 * PAGE), &[9; 10]).unwrap();
+    assert_eq!((w.pages(0), w.pages(1)), (5, 0), "a grown page too");
 }
 
 #[test]

@@ -1044,6 +1044,10 @@ impl kcore::job::JobsAt for LazyJobs {
         ledger()
     }
 
+    fn counters(&mut self) -> &kcore::job::Jobs {
+        ledger()
+    }
+
     fn heads(&self) -> &kcore::jobhead::JobHeads {
         job_heads()
     }

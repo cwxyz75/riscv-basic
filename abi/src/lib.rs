@@ -544,6 +544,11 @@ pub mod vmo_flags {
     /// of the VMO (a stream or `vmo_write`), a store through a mapping and a kernel copy into one wait for the grant, which the first use spends; the server's own writes through the handle `pager_create_vmo` returned
     /// need none. A failed grant ends the write short or fails it, and a mapped store is an exception of kind PAGER. `futex_lock_pi` of a shared word in such a VMO is NOT_SUPPORTED.
     pub const TRAP_DIRTY: u64 = 16;
+    /// `pager_create_vmo` only, with FILE (STR5, OD394, ABI 27.7): **the writer pays**. A page of the VMO that a process of another job than the VMO's makes (a write that grows the file) or
+    /// dirties (a write through a view, a store through a mapping, a kernel copy) is charged to that process's job and not to the VMO's (the server's), and goes back to the VMO's job when
+    /// the page is clean again (`pager_writeback_done`, whose second result register `a2` counts the pages it could not give back). A writer with no room is refused QUOTA. Without the
+    /// flag the VMO's job pays for every page, as before 27.7.
+    pub const WRITER_PAYS: u64 = 32;
 }
 
 /// Flags for `vmo_create_child` (its fifth argument, MM8): exactly one of SNAPSHOT and PRIVATE, and PRIVATE may carry WRITABLE.

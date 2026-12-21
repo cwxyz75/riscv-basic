@@ -250,6 +250,8 @@ fault-ledger-charge-no-remark = []
 # page charge that charges the receiver's whole chain and credits the sender's whole chain (`charge` then `credit`), so the shared ancestors are counted twice for a moment and a move
 # under a full parent is refused.
 fault-ledger-transfer-charges-all = []
+# (OD224 (2): a stocked move that does not give the page to the sender's side; `a_stocked_move_against_a_drain` and `ledger_model` must fail with it)
+fault-ledger-transfer-stock-leaks = []
 # LGS3's negative control: a NO_PROCESSES set that does not read the process count again after it (`JobHeads::sync_np`): a change of the count between
 # the set's read and its store of the head is lost; `no_processes_concurrency` (loom) must fail with it.
 fault-np-no-reread = []

@@ -427,11 +427,15 @@ fn pager_create_vmo<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     let file = a[3] & abi::vmo_flags::FILE != 0;
     if (!file && (a[2] == 0 || !a[2].is_multiple_of(4096)))
         || a[2] > abi::user::TOP
-        || a[3] & !(abi::vmo_flags::RESIZABLE | abi::vmo_flags::FILE | abi::vmo_flags::TRAP_DIRTY)
+        || a[3]
+            & !(abi::vmo_flags::RESIZABLE
+                | abi::vmo_flags::FILE
+                | abi::vmo_flags::TRAP_DIRTY
+                | abi::vmo_flags::WRITER_PAYS)
             != 0
         || (file && a[3] & abi::vmo_flags::RESIZABLE != 0)
         // (STR4: TRAP_DIRTY is a flag of a file VMO)
-        || (!file && a[3] & abi::vmo_flags::TRAP_DIRTY != 0)
+        || (!file && a[3] & (abi::vmo_flags::TRAP_DIRTY | abi::vmo_flags::WRITER_PAYS) != 0)
     {
         return fail(Status::InvalidArgs);
     }
@@ -508,6 +512,10 @@ fn file_vmo_make<M: PhysMem>(
     // (STR4: a page of this VMO goes dirty only with the server's grant)
     if flags & abi::vmo_flags::TRAP_DIRTY != 0 {
         f.vmos.set_trap_dirty(made.id);
+    }
+    // (STR5: the writer of a page pays for it only in a VMO made with the flag)
+    if flags & abi::vmo_flags::WRITER_PAYS != 0 {
+        f.vmos.set_writer_pays(made.id);
     }
     Ok(made)
 }
