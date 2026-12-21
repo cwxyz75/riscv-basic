@@ -14,11 +14,11 @@
 //! pager, no request behind it) is a reply with `txid` 0 whose payload is the level that asks for a trim (`1` LOW, `2` CRITICAL).
 //! Little endian throughout.
 
+use crate::{new_buf, Enc};
 use crate::{rd_u16, rd_u32, rd_u64};
-use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::vec::Vec;
 use core::ops::Bound::{Excluded, Unbounded};
 use core::sync::atomic::{AtomicU64, Ordering};
+use falloc::{FMap, FSet, FVec, NoMemory, Reserved};
 
 /// Control (handles: the job to mark, with KILL and INSPECT): mark it `oom: kill`.
 pub const OP_MARK: u16 = 1;
@@ -240,14 +240,14 @@ impl Reactor {
 
 /// What `memd` keeps of one scope (one session): its job's handle, who is attached, what its pagers and marks add up to, and its counters.
 /// Handles and accounts are plain numbers here (the book is pure; `memd` owns the system calls).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Scope {
     job: u64,
     account: u32,
     listening: bool,
     clients: u32,
     /// The koids of the marks this scope offered (`Book::marks` holds them): a scope that goes takes exactly these.
-    marks: BTreeSet<u64>,
+    marks: FSet<u64>,
     /// Kept, not counted: the pagers registered through this scope's clients and the pages they hold.
     pagers: u64,
     cache_pages: u128,
@@ -294,14 +294,14 @@ pub struct Figures {
 
 /// `memd`'s tables, indexed: scopes by id, marks by the job's koid, pagers by connection key. There is **no count** to fill: scopes and marks
 /// come only from trusted callers (the session manager and `init`) and pagers are clients' connections, which their accounts bound; the
-/// caller asks its heap before it inserts (`svc::Room`). Every figure `OP_STAT` shows is **kept** as entries come and go, so reading it is a
+/// each insert reserves its room first and says `NoMemory` with the table as it was. Every figure `OP_STAT` shows is **kept** as entries come and go, so reading it is a
 /// lookup, and what a scope takes with it is its own marks, found in its own set.
 #[derive(Debug, Default)]
 pub struct Book {
-    scopes: BTreeMap<u32, Scope>,
+    scopes: FMap<u32, Scope>,
     next_scope: u32,
-    marks: BTreeMap<u64, Mark>,
-    pagers: BTreeSet<u64>,
+    marks: FMap<u64, Mark>,
+    pagers: FSet<u64>,
     cache_pages: u128,
     trims: u64,
     released: u64,
@@ -352,27 +352,30 @@ impl Book {
         self.next_scope
     }
 
-    /// A new scope with the session's `job` handle and the `account` opened for it; its id. The scope is listening.
-    pub fn open_scope(&mut self, job: u64, account: u32) -> u32 {
+    /// A new scope with the session's `job` handle and the `account` opened for it; its id. The scope is listening. `NoMemory` leaves the book as it was.
+    pub fn open_scope(&mut self, job: u64, account: u32) -> Result<u32, NoMemory> {
+        self.scopes.reserve(1)?;
         let id = self.next_scope;
         self.next_scope += 1;
-        self.scopes.insert(
-            id,
-            Scope {
-                job,
-                account,
-                listening: true,
-                clients: 0,
-                marks: BTreeSet::new(),
-                pagers: 0,
-                cache_pages: 0,
-                trims: 0,
-                released: 0,
-                kills: 0,
-                last_victim: 0,
-            },
-        );
-        id
+        self.scopes
+            .insert_reserved(
+                id,
+                Scope {
+                    job,
+                    account,
+                    listening: true,
+                    clients: 0,
+                    marks: FSet::new(),
+                    pagers: 0,
+                    cache_pages: 0,
+                    trims: 0,
+                    released: 0,
+                    kills: 0,
+                    last_victim: 0,
+                },
+            )
+            .reserved();
+        Ok(id)
     }
 
     pub fn scope(&self, id: u32) -> Option<&Scope> {
@@ -407,7 +410,7 @@ impl Book {
             return None;
         }
         let s = self.scopes.remove(&id)?;
-        for koid in &s.marks {
+        for koid in s.marks.iter() {
             self.visit(1);
             if let Some(m) = self.marks.remove(koid) {
                 close(m.job);
@@ -442,17 +445,22 @@ impl Book {
 
     // ---- marks
 
-    /// Mark the job `koid` (its handle `job`), offered by `scope` if any. `false` if that job is marked already (the caller closes its handle).
-    pub fn add_mark(&mut self, koid: u64, job: u64, scope: Option<u32>) -> bool {
+    /// Mark the job `koid` (its handle `job`), offered by `scope` if any. `false` if that job is marked already (the caller closes its handle). Room
+    /// for both entries (the mark, and its place in the scope's set) is reserved before either is made: `NoMemory` leaves the book as it was.
+    pub fn add_mark(&mut self, koid: u64, job: u64, scope: Option<u32>) -> Result<bool, NoMemory> {
         if self.marks.contains_key(&koid) {
-            return false;
+            return Ok(false);
         }
         let scope = scope.filter(|s| self.scopes.contains_key(s));
+        self.marks.reserve(1)?;
         if let Some(s) = scope.and_then(|s| self.scopes.get_mut(&s)) {
-            s.marks.insert(koid);
+            s.marks.reserve(1)?;
+            s.marks.insert_reserved(koid).reserved();
         }
-        self.marks.insert(koid, Mark { job, scope });
-        true
+        self.marks
+            .insert_reserved(koid, Mark { job, scope })
+            .reserved();
+        Ok(true)
     }
 
     /// The first mark after `after` (the first of all for `None`), as a cursor: `(koid, mark)`. Each is a visit.
@@ -492,9 +500,16 @@ impl Book {
     // ---- pagers
 
     /// A client connection `key` of `scope` registered as a pager holding `pages` (it held `old` before, if it was a pager already).
-    pub fn pager_set(&mut self, scope: u32, key: u64, old: Option<u64>, pages: u64) {
+    pub fn pager_set(
+        &mut self,
+        scope: u32,
+        key: u64,
+        old: Option<u64>,
+        pages: u64,
+    ) -> Result<(), NoMemory> {
         if old.is_none() {
-            self.pagers.insert(key);
+            self.pagers.reserve(1)?;
+            self.pagers.insert_reserved(key).reserved();
             if let Some(s) = self.scopes.get_mut(&scope) {
                 s.pagers += 1;
             }
@@ -503,6 +518,7 @@ impl Book {
         if let Some(s) = self.scopes.get_mut(&scope) {
             s.cache_pages = s.cache_pages - u128::from(old.unwrap_or(0)) + u128::from(pages);
         }
+        Ok(())
     }
 
     /// The pager `key` of `scope`, holding `pages`, is gone.
@@ -578,13 +594,20 @@ impl Book {
 // ---- the wire ------------------------------------------------------------------------------------------------------------------------
 
 /// The bytes of a request.
-pub fn encode_request(txid: u32, op: u16, payload: &[u8]) -> Vec<u8> {
-    let mut v = Vec::with_capacity(8 + payload.len());
-    v.extend_from_slice(&txid.to_le_bytes());
-    v.extend_from_slice(&op.to_le_bytes());
-    v.extend_from_slice(&0u16.to_le_bytes());
-    v.extend_from_slice(payload);
-    v
+pub fn encode_request(txid: u32, op: u16, payload: &[u8]) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_request_into(out, txid, op, payload))
+}
+
+/// [`encode_request`] into a buffer the caller keeps (appended to; `NoMemory` leaves it as it was).
+pub fn encode_request_into(
+    out: &mut FVec<u8>,
+    txid: u32,
+    op: u16,
+    payload: &[u8],
+) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, 8 + payload.len())?;
+    e.u32(txid).u16(op).u16(0).bytes(payload);
+    e.done()
 }
 
 /// A decoded request.
@@ -612,39 +635,31 @@ pub fn decode_request(b: &[u8]) -> Result<Request<'_>, Option<u32>> {
 }
 
 /// The bytes of a reply.
-pub fn encode_reply(txid: u32, status: i32, payload: &[u8]) -> Vec<u8> {
-    let mut v = Vec::with_capacity(12 + payload.len());
-    v.extend_from_slice(&txid.to_le_bytes());
-    v.extend_from_slice(&status.to_le_bytes());
-    v.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    v.extend_from_slice(payload);
-    v
+pub fn encode_reply(txid: u32, status: i32, payload: &[u8]) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_reply_into(out, txid, status, payload))
+}
+
+/// [`encode_reply`] into a buffer the caller keeps (appended to; `NoMemory` leaves it as it was).
+pub fn encode_reply_into(
+    out: &mut FVec<u8>,
+    txid: u32,
+    status: i32,
+    payload: &[u8],
+) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, 12 + payload.len())?;
+    e.u32(txid)
+        .i32(status)
+        .u32(payload.len() as u32)
+        .bytes(payload);
+    e.done()
 }
 
 /// [`encode_reply`] without an abort: the reply, else the header alone with `NO_ROOM` (memd's NO_MEMORY: its memory cannot hold what the
 /// request would add), else `None` (the caller ends the connection).
-pub fn try_encode_reply(
-    txid: u32,
-    status: i32,
-    payload: &[u8],
-    reserve: crate::Reserve<'_>,
-) -> Option<Vec<u8>> {
-    let t = txid.to_le_bytes();
-    let full = crate::build(
-        &[
-            &t,
-            &status.to_le_bytes(),
-            &(payload.len() as u32).to_le_bytes(),
-            payload,
-        ],
-        reserve,
-    );
-    full.or_else(|| {
-        crate::build(
-            &[&t, &status::NO_ROOM.to_le_bytes(), &0u32.to_le_bytes()],
-            reserve,
-        )
-    })
+pub fn try_encode_reply(txid: u32, status: i32, payload: &[u8]) -> Option<FVec<u8>> {
+    encode_reply(txid, status, payload)
+        .or_else(|_| encode_reply(txid, status::NO_ROOM, &[]))
+        .ok()
 }
 
 /// A decoded reply (or notice).
@@ -667,23 +682,10 @@ pub fn decode_reply(b: &[u8]) -> Option<Reply<'_>> {
     })
 }
 
-/// The message memd sends a pager to ask it to trim for `level`.
-pub fn encode_notice(level: Level) -> Vec<u8> {
+/// The message memd sends a pager to ask it to trim for `level`; `NoMemory` if the heap refuses it (a notice is advisory: the pager is asked at the
+/// next pass).
+pub fn encode_notice(level: Level) -> Result<FVec<u8>, NoMemory> {
     encode_reply(0, status::OK, &[level as u8])
-}
-
-/// [`encode_notice`] without an abort: `None` if the reservation is refused (a notice is advisory: the pager is asked at the next pass).
-pub fn try_encode_notice(level: Level, reserve: crate::Reserve<'_>) -> Option<Vec<u8>> {
-    let t = 0u32.to_le_bytes();
-    crate::build(
-        &[
-            &t,
-            &status::OK.to_le_bytes(),
-            &1u32.to_le_bytes(),
-            &[level as u8],
-        ],
-        reserve,
-    )
 }
 
 /// The level a notice asks a trim for (none for a reply that answers a request).
@@ -723,8 +725,8 @@ impl Stat {
     pub const WORDS: usize = 12;
     pub const BYTES: usize = Self::WORDS * 8;
 
-    pub fn encode(&self) -> Vec<u8> {
-        self.to_bytes().to_vec()
+    pub fn encode(&self) -> Result<FVec<u8>, NoMemory> {
+        FVec::try_from_slice(&self.to_bytes())
     }
 
     /// The same bytes as [`Stat::encode`], with no allocation (a server builds its reply from them without an abort).

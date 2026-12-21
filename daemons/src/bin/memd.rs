@@ -13,6 +13,8 @@
 //! Every decision is logged as one structured line (`memd: ...`) unless the parent asked for quiet (`QUIET=1`).
 #![no_std]
 #![no_main]
+// (the heap-probe API is deprecated by FA4 (OD422); this server converts in its own ticket, FA6-FA13, and keeps the probes until then)
+#![allow(deprecated)]
 
 extern crate alloc;
 
@@ -117,7 +119,7 @@ impl Memd {
 
     fn reply(&mut self, rq: Req, txid: u32, status: i32, payload: &[u8]) {
         // (built without an abort: a reply that does not fit is NO_ROOM, and if not even that fits the connection ends)
-        match pm::try_encode_reply(txid, status, payload, &mut proto::reserve_exact) {
+        match pm::try_encode_reply(txid, status, payload) {
             Some(b) => {
                 let _ = self.core.reply(rq, b, None);
             }
@@ -190,7 +192,7 @@ impl Memd {
             at = Some(k);
             // (flushed here: inside a request a reply is kept back, and what was counted as sent must be what went; a write that failed closed the
             // connection)
-            let Some(notice) = pm::try_encode_notice(level, &mut proto::reserve_exact) else {
+            let Ok(notice) = pm::encode_notice(level) else {
                 continue;
             };
             let sent_to = self.core.send(k, notice, None);
@@ -266,10 +268,17 @@ impl Memd {
             sys::handle_close(job);
             return false;
         }
-        if !self.book.add_mark(koid, job, scope) {
-            // (already marked: the second handle is not needed)
-            sys::handle_close(job);
-            return true;
+        match self.book.add_mark(koid, job, scope) {
+            Ok(true) => {}
+            Ok(false) => {
+                // (already marked: the second handle is not needed)
+                sys::handle_close(job);
+                return true;
+            }
+            Err(_) => {
+                sys::handle_close(job);
+                return false;
+            }
         }
         say!("memd: mark job={koid}");
         true
@@ -446,12 +455,17 @@ impl Service for Memd {
                     if let Some(c) = self.core.conn_mut(key) {
                         c.pager = Some(pages);
                     }
-                    self.book.pager_set(scope, key, old, pages);
+                    if self.book.pager_set(scope, key, old, pages).is_err() {
+                        if let Some(c) = self.core.conn_mut(key) {
+                            c.pager = old;
+                        }
+                        return self.reply(rq, txid, pm::status::NO_ROOM, &[]);
+                    }
                     self.reply(rq, txid, pm::status::OK, &[]);
                     // a pager that registers while the level is bad is asked at once
                     let level = self.level();
                     if level != Level::Normal {
-                        if let Some(n) = pm::try_encode_notice(level, &mut proto::reserve_exact) {
+                        if let Ok(n) = pm::encode_notice(level) {
                             let _ = self.core.send(key, n, None);
                             if let Some(c) = self.core.conn_mut(key) {
                                 c.noticed = true;
@@ -474,7 +488,14 @@ impl Service for Memd {
                     let answered = core::mem::take(&mut c.noticed);
                     let class = c.class;
                     if let Class::Client(s) = class {
-                        self.book.pager_set(s, key, Some(old), pages);
+                        if self.book.pager_set(s, key, Some(old), pages).is_err() {
+                            // (a refusal leaves the book as it was: so does the connection)
+                            if let Some(c) = self.core.conn_mut(key) {
+                                c.pager = Some(old);
+                                c.noticed = answered;
+                            }
+                            return self.reply(rq, txid, pm::status::NO_ROOM, &[]);
+                        }
                     }
                     if answered && pages < old {
                         self.book.note_released(
@@ -597,11 +618,12 @@ impl Memd {
             noticed: false,
         };
         // (the listener is a connection of the scope's account, which then lives as long as the listener or a client of it)
-        match self.core.add_conn(listener, account, conn) {
+        let listener_key = match self.core.add_conn(listener, account, conn) {
             Some(k) => {
                 if let Some(c) = self.core.conn_mut(k) {
                     c.key = k;
                 }
+                k
             }
             None => {
                 sys::handle_close(listener);
@@ -612,8 +634,16 @@ impl Memd {
                 let _ = self.core.accounts().close(account);
                 return self.reply(rq, txid, pm::status::BAD_HANDLE, &[]);
             }
-        }
-        let opened = self.book.open_scope(job, account.0);
+        };
+        let Ok(opened) = self.book.open_scope(job, account.0) else {
+            // (the probes above said there was room: the heap changed since; the listener's connection and its account go)
+            sys::handle_close(job);
+            if offered {
+                sys::handle_close(hs[2]);
+            }
+            self.core.close_conn(listener_key);
+            return self.reply(rq, txid, pm::status::NO_ROOM, &[]);
+        };
         debug_assert_eq!(opened, id);
         let mut marked = 0u8;
         if offered {

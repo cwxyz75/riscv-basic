@@ -10,6 +10,8 @@
 //! an accept (its job is full) stops it accepting until a connection ends.
 #![no_std]
 #![no_main]
+// (the heap-probe API is deprecated by FA4 (OD422); this server converts in its own ticket, FA6-FA13, and keeps the probes until then)
+#![allow(deprecated)]
 
 extern crate alloc;
 

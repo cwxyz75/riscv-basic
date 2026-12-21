@@ -57,7 +57,9 @@ impl Clock {
     /// Ask for the time, until `deadline` (an absolute tick).
     pub fn now(&mut self, deadline: u64) -> Result<Now, ClockError> {
         self.txid = self.txid.wrapping_add(1);
-        let req = pc::encode_now(self.txid);
+        let Ok(req) = pc::encode_now(self.txid) else {
+            return Err(ClockError::Sys(Status::NoMemory.code()));
+        };
         let w = sys::channel_write(self.ch, req.as_ptr(), req.len(), core::ptr::null(), 0);
         if w.status != 0 {
             return Err(if w.status == Status::PeerClosed.code() {

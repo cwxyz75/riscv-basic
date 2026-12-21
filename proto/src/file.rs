@@ -1,8 +1,8 @@
 //! The file protocol (S4-SPEC section 7): framing of requests and replies, operation and
 //! status numbers, rights, and path validation. The server logic lives in `memfs`.
 
-use crate::{rd_u16, rd_u32, rd_u64};
-use alloc::vec::Vec;
+use crate::{new_buf, rd_u16, rd_u32, rd_u64, Enc};
+use falloc::{FVec, NoMemory};
 
 pub const REQUEST_HEADER: usize = 32;
 pub const REPLY_HEADER: usize = 20;
@@ -26,20 +26,25 @@ pub fn dir_page(b: u64) -> usize {
 
 /// What a listing has after `cookie` (the last name the client saw; empty: all of it), for a server whose whole directory is at
 /// hand in a fixed order (procd, devd). A cookie that has left the list is followed by the larger numbers and every other name, if
-/// it was a number (a process that has ended), and by nothing otherwise.
-pub fn entries_after(mut entries: Vec<DirEntry>, cookie: &[u8]) -> Vec<DirEntry> {
-    if cookie.is_empty() {
-        return entries;
-    }
-    if let Some(i) = entries.iter().position(|e| e.name == cookie) {
-        return entries.split_off(i + 1);
-    }
+/// it was a number (a process that has ended), and by nothing otherwise. The entries are borrowed: nothing is copied.
+pub fn entries_after<'e, 'n>(
+    entries: &'e [DirEntry<'n>],
+    cookie: &'e [u8],
+) -> impl Iterator<Item = &'e DirEntry<'n>> + Clone {
+    // (the three cases as one iterator: the tail after the cookie, the larger numbers and the others, or nothing)
     let number = |name: &[u8]| core::str::from_utf8(name).ok()?.parse::<u64>().ok();
-    match number(cookie) {
-        Some(n) => entries.retain(|e| number(&e.name).is_none_or(|m| m > n)),
-        None => entries.clear(),
-    }
-    entries
+    let (from, floor, none) = if cookie.is_empty() {
+        (0, None, false)
+    } else if let Some(i) = entries.iter().position(|e| e.name == cookie) {
+        (i + 1, None, false)
+    } else if let Some(n) = number(cookie) {
+        (0, Some(n), false)
+    } else {
+        (0, None, true)
+    };
+    entries[if none { entries.len() } else { from }..]
+        .iter()
+        .filter(move |e| floor.is_none_or(|n| number(e.name).is_none_or(|m| m > n)))
 }
 
 /// Protocol rights (not kernel rights).
@@ -292,35 +297,43 @@ pub struct Request<'a> {
 pub enum FrameError {
     TooShort,
     TooBig,
+    /// The message could not be built: the heap refused its room (nothing was written).
+    NoMemory,
     /// A flag or right bit that no operation defines.
     BadBits,
     /// The length field disagrees with the bytes that follow.
     BadLength,
 }
 
+impl From<NoMemory> for FrameError {
+    fn from(_: NoMemory) -> FrameError {
+        FrameError::NoMemory
+    }
+}
+
 impl Request<'_> {
-    pub fn encode(&self) -> Result<Vec<u8>, FrameError> {
-        let mut out = Vec::new();
+    pub fn encode(&self) -> Result<FVec<u8>, FrameError> {
+        let mut out = FVec::new();
         self.encode_into(&mut out)?;
         Ok(out)
     }
 
-    /// [`Request::encode`] into a buffer the caller keeps (cleared first; it grows only if it is too small).
-    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), FrameError> {
+    /// [`Request::encode`] into a buffer the caller keeps (cleared first; it grows only if it is too small). A refusal leaves it cleared.
+    pub fn encode_into(&self, out: &mut FVec<u8>) -> Result<(), FrameError> {
         if self.payload.len() > MAX_IO {
             return Err(FrameError::TooBig);
         }
         out.clear();
-        out.reserve_exact(REQUEST_HEADER + self.payload.len());
-        out.extend_from_slice(&self.txid.to_le_bytes());
-        out.extend_from_slice(&self.op.to_le_bytes());
-        out.extend_from_slice(&self.flags.to_le_bytes());
-        out.extend_from_slice(&self.rights.to_le_bytes());
-        out.extend_from_slice(&self.a.to_le_bytes());
-        out.extend_from_slice(&self.b.to_le_bytes());
-        out.extend_from_slice(&(self.payload.len() as u32).to_le_bytes());
-        out.extend_from_slice(self.payload);
-        Ok(())
+        let mut e = Enc::new(out, REQUEST_HEADER + self.payload.len())?;
+        e.u32(self.txid)
+            .u16(self.op)
+            .u16(self.flags)
+            .u32(self.rights)
+            .u64(self.a)
+            .u64(self.b)
+            .u32(self.payload.len() as u32)
+            .bytes(self.payload);
+        Ok(e.done()?)
     }
 }
 
@@ -370,34 +383,25 @@ pub struct Reply<'a> {
 }
 
 impl Reply<'_> {
-    /// [`Reply::encode`] that reports a refused allocation as `None` instead of aborting (a server builds a reply that may be large
-    /// where it is built: QDEF2, D20). `Some(Err(..))` is the frame error, as for `encode`.
-    pub fn try_encode(&self) -> Option<Result<Vec<u8>, FrameError>> {
-        if self.payload.len() > MAX_IO {
-            return Some(Err(FrameError::TooBig));
-        }
-        let mut out = Vec::new();
-        out.try_reserve_exact(REPLY_HEADER + self.payload.len())
-            .ok()?;
-        out.extend_from_slice(&self.txid.to_le_bytes());
-        out.extend_from_slice(&self.status.to_le_bytes());
-        out.extend_from_slice(&self.a.to_le_bytes());
-        out.extend_from_slice(&(self.payload.len() as u32).to_le_bytes());
-        out.extend_from_slice(self.payload);
-        Some(Ok(out))
+    /// The reply's bytes, or `NoMemory` (QDEF2, D20: a server builds a reply that may be large where it is built, and a refusal is an answer, not an abort).
+    pub fn encode(&self) -> Result<FVec<u8>, FrameError> {
+        let mut out = FVec::new();
+        self.encode_into(&mut out)?;
+        Ok(out)
     }
 
-    pub fn encode(&self) -> Result<Vec<u8>, FrameError> {
+    /// [`Reply::encode`] into a buffer the caller keeps (appended to; a refusal leaves it as it was).
+    pub fn encode_into(&self, out: &mut FVec<u8>) -> Result<(), FrameError> {
         if self.payload.len() > MAX_IO {
             return Err(FrameError::TooBig);
         }
-        let mut out = Vec::with_capacity(REPLY_HEADER + self.payload.len());
-        out.extend_from_slice(&self.txid.to_le_bytes());
-        out.extend_from_slice(&self.status.to_le_bytes());
-        out.extend_from_slice(&self.a.to_le_bytes());
-        out.extend_from_slice(&(self.payload.len() as u32).to_le_bytes());
-        out.extend_from_slice(self.payload);
-        Ok(out)
+        let mut e = Enc::new(out, REPLY_HEADER + self.payload.len())?;
+        e.u32(self.txid)
+            .i32(self.status)
+            .u64(self.a)
+            .u32(self.payload.len() as u32)
+            .bytes(self.payload);
+        Ok(e.done()?)
     }
 }
 
@@ -495,110 +499,195 @@ pub fn check_link_target(target: &[u8], depth: usize) -> Result<(), PathError> {
     Ok(())
 }
 
+/// A path's components, validated: an iterator over the path's own bytes (nothing is copied or allocated). It runs from the front and the back.
+#[derive(Clone, Debug)]
+pub struct Path<'a> {
+    parts: core::slice::Split<'a, u8, fn(&u8) -> bool>,
+    count: usize,
+}
+
+fn is_slash(b: &u8) -> bool {
+    *b == b'/'
+}
+
+impl<'a> Path<'a> {
+    /// How many components are left.
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+}
+
+impl<'a> Iterator for Path<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        let c = self.parts.next()?;
+        self.count -= 1;
+        Some(c)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.count, Some(self.count))
+    }
+}
+
+impl<'a> DoubleEndedIterator for Path<'a> {
+    fn next_back(&mut self) -> Option<&'a [u8]> {
+        let c = self.parts.next_back()?;
+        self.count -= 1;
+        Some(c)
+    }
+}
+
+impl ExactSizeIterator for Path<'_> {}
+
 /// Split a relative path into validated components. `..` can never appear, so a directory
 /// connection is a sandbox boundary. There is no count of components and no length of the whole: the request's payload is bounded by
 /// [`MAX_IO`], which is the only bound on a path on the wire (IOL1). An *empty* path is `Malformed` here: the server treats an
-/// empty `Open` path as `Clone` (S4-SPEC section 7) before calling this.
-pub fn split_path(p: &[u8]) -> Result<Vec<&[u8]>, PathError> {
+/// empty `Open` path as `Clone` (S4-SPEC section 7) before calling this. Every component is checked before the first is given.
+pub fn split_path(p: &[u8]) -> Result<Path<'_>, PathError> {
     if p.is_empty() {
         return Err(PathError::Malformed);
     }
-    let mut out = Vec::new();
-    for c in p.split(|&b| b == b'/') {
+    let mut count = 0;
+    for c in p.split(is_slash as fn(&u8) -> bool) {
         valid_name(c)?;
-        out.push(c);
+        count += 1;
     }
-    Ok(out)
+    Ok(Path {
+        parts: p.split(is_slash as fn(&u8) -> bool),
+        count,
+    })
 }
 
-/// One directory entry as `ReadDir` returns it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DirEntry {
+/// One directory entry as `ReadDir` returns it: the name is borrowed (from the server's own table, or from the reply it was read from).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirEntry<'a> {
     pub is_dir: bool,
     /// A symbolic link (kind byte 3). Never also `is_dir`.
     pub is_link: bool,
-    pub name: Vec<u8>,
+    pub name: &'a [u8],
 }
 
-/// Pack entries as `kind:u8 (1 file, 2 directory, 3 symlink), name_len:u16, name`, stopping before `max`
-/// bytes; returns the bytes and how many entries fit.
-pub fn encode_entries(entries: &[DirEntry], max: usize) -> (Vec<u8>, usize) {
-    let mut out = Vec::new();
-    let mut n = 0;
-    for e in entries {
-        if out.len() + 3 + e.name.len() > max {
-            break;
-        }
-        out.push(if e.is_dir {
-            2
-        } else if e.is_link {
-            3
-        } else {
-            1
-        });
-        out.extend_from_slice(&(e.name.len() as u16).to_le_bytes());
-        out.extend_from_slice(&e.name);
-        n += 1;
-    }
-    (out, n)
-}
-
-/// Append one directory entry to `out` (the framing of [`encode_entries`]) unless it would take `out` past `max` bytes, reserving what it
-/// needs with `reserve` and never aborting: `None` if the reservation is refused, `Some(false)` if the entry does not fit under `max`
-/// (nothing is appended), `Some(true)` if it was appended. A server builds a page of a listing this way, one entry at a time, with no
-/// vector of entries.
-pub fn push_entry(
-    out: &mut Vec<u8>,
-    max: usize,
-    is_dir: bool,
-    is_link: bool,
-    name: &[u8],
-    reserve: crate::Reserve<'_>,
-) -> Option<bool> {
-    let need = 3 + name.len();
-    if out.len() + need > max {
-        return Some(false);
-    }
-    if out.capacity() - out.len() < need {
-        // (grown by what is there, so a page of many entries is a few reservations)
-        let more = need.max(out.len()).max(256);
-        if !reserve(out, more) && !reserve(out, need) {
-            return None;
-        }
-    }
-    out.push(if is_dir {
+fn kind_byte(is_dir: bool, is_link: bool) -> u8 {
+    if is_dir {
         2
     } else if is_link {
         3
     } else {
         1
-    });
-    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
-    out.extend_from_slice(name);
-    Some(true)
+    }
 }
 
-pub fn decode_entries(b: &[u8]) -> Result<Vec<DirEntry>, FrameError> {
-    let mut at = 0;
-    let mut out = Vec::new();
-    while at < b.len() {
-        let kind = *b.get(at).ok_or(FrameError::TooShort)?;
-        let n = rd_u16(b, at + 1).ok_or(FrameError::TooShort)? as usize;
-        let name = b
-            .get(at + 3..at + 3 + n)
-            .ok_or(FrameError::BadLength)?
-            .to_vec();
-        if !(1..=3).contains(&kind) || valid_name(&name).is_err() {
-            return Err(FrameError::BadLength);
+/// Pack entries as `kind:u8 (1 file, 2 directory, 3 symlink), name_len:u16, name`, stopping before `max`
+/// bytes, into `out` (appended to; one reservation of exactly the bytes that fit, and a refusal leaves `out` as it was). Returns how many entries fit.
+/// The entries are walked twice (once to count, once to write), so the iterator must be cloneable.
+pub fn encode_entries_into<'a, 'n: 'a, I>(
+    out: &mut FVec<u8>,
+    entries: I,
+    max: usize,
+) -> Result<usize, NoMemory>
+where
+    I: IntoIterator<Item = &'a DirEntry<'n>>,
+    I::IntoIter: Clone,
+{
+    let entries = entries.into_iter();
+    let (mut size, mut n) = (0, 0);
+    for e in entries.clone() {
+        if size + 3 + e.name.len() > max {
+            break;
         }
-        out.push(DirEntry {
+        size += 3 + e.name.len();
+        n += 1;
+    }
+    let mut w = Enc::new(out, size)?;
+    for e in entries.take(n) {
+        w.u8(kind_byte(e.is_dir, e.is_link))
+            .u16(e.name.len() as u16)
+            .bytes(e.name);
+    }
+    w.done()?;
+    Ok(n)
+}
+
+/// [`encode_entries_into`] into a new buffer: the bytes and how many entries fit.
+pub fn encode_entries<'a, 'n: 'a, I>(entries: I, max: usize) -> Result<(FVec<u8>, usize), NoMemory>
+where
+    I: IntoIterator<Item = &'a DirEntry<'n>>,
+    I::IntoIter: Clone,
+{
+    let mut out = FVec::new();
+    let n = encode_entries_into(&mut out, entries, max)?;
+    Ok((out, n))
+}
+
+/// Append one directory entry to `out` (the framing of [`encode_entries`]) unless it would take `out` past `max` bytes, reserving what it
+/// needs and never aborting: `Err` if the reservation is refused (`out` is as it was), `Ok(false)` if the entry does not fit under `max`
+/// (nothing is appended), `Ok(true)` if it was appended. A server builds a page of a listing this way, one entry at a time, with no
+/// vector of entries.
+pub fn push_entry(
+    out: &mut FVec<u8>,
+    max: usize,
+    is_dir: bool,
+    is_link: bool,
+    name: &[u8],
+) -> Result<bool, NoMemory> {
+    let need = 3 + name.len();
+    if out.len() + need > max {
+        return Ok(false);
+    }
+    if out.capacity() - out.len() < need {
+        // (grown by what is there, so a page of many entries is a few reservations)
+        let more = need.max(out.len()).max(256);
+        if out.try_reserve_exact(more).is_err() {
+            out.try_reserve_exact(need)?;
+        }
+    }
+    out.try_push(kind_byte(is_dir, is_link))?;
+    out.try_extend_from_slice(&(name.len() as u16).to_le_bytes())?;
+    out.try_extend_from_slice(name)?;
+    Ok(true)
+}
+
+/// The entries of a `ReadDir` reply, checked whole (every kind, length and name) and then read one at a time: the names borrow the reply.
+#[derive(Clone, Debug)]
+pub struct Entries<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Iterator for Entries<'a> {
+    type Item = DirEntry<'a>;
+
+    fn next(&mut self) -> Option<DirEntry<'a>> {
+        let b = self.rest;
+        let kind = *b.first()?;
+        let n = rd_u16(b, 1)? as usize;
+        let name = b.get(3..3 + n)?;
+        self.rest = &b[3 + n..];
+        Some(DirEntry {
             is_dir: kind == 2,
             is_link: kind == 3,
             name,
-        });
+        })
+    }
+}
+
+pub fn decode_entries(b: &[u8]) -> Result<Entries<'_>, FrameError> {
+    let mut at = 0;
+    while at < b.len() {
+        let kind = *b.get(at).ok_or(FrameError::TooShort)?;
+        let n = rd_u16(b, at + 1).ok_or(FrameError::TooShort)? as usize;
+        let name = b.get(at + 3..at + 3 + n).ok_or(FrameError::BadLength)?;
+        if !(1..=3).contains(&kind) || valid_name(name).is_err() {
+            return Err(FrameError::BadLength);
+        }
         at += 3 + n;
     }
-    Ok(out)
+    Ok(Entries { rest: b })
 }
 
 // -------------------------------------------------------------------------------- stat (USER-VIEW-SPEC section 6)
@@ -628,8 +717,8 @@ pub const ABSENT: u32 = u32::MAX;
 pub const STAT_PAYLOAD: usize = 21;
 
 impl StatInfo {
-    pub fn encode_payload(&self) -> Vec<u8> {
-        self.to_bytes().to_vec()
+    pub fn encode_payload(&self) -> Result<FVec<u8>, NoMemory> {
+        FVec::try_from_slice(&self.to_bytes())
     }
 
     /// The same bytes as [`StatInfo::encode_payload`], with no allocation (a server builds its reply from them without an abort).
@@ -674,9 +763,8 @@ pub fn attr_u32(value: Option<&[u8]>) -> u32 {
 
 // -------------------------------------------------------------------------------- attributes, queries (FS-SPEC 9.1)
 
-fn put16(out: &mut Vec<u8>, b: &[u8]) {
-    out.extend_from_slice(&(b.len() as u16).to_le_bytes());
-    out.extend_from_slice(b);
+fn put16(e: &mut Enc<'_>, b: &[u8]) {
+    e.u16(b.len() as u16).bytes(b);
 }
 
 fn get16<'a>(b: &'a [u8], at: &mut usize) -> Result<&'a [u8], FrameError> {
@@ -687,12 +775,14 @@ fn get16<'a>(b: &'a [u8], at: &mut usize) -> Result<&'a [u8], FrameError> {
 }
 
 /// `ATTR_SET`'s payload: `ty:u8, name_len:u16, name, value`.
-pub fn encode_attr_set(ty: u8, name: &[u8], value: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(3 + name.len() + value.len());
-    out.push(ty);
-    put16(&mut out, name);
-    out.extend_from_slice(value);
-    out
+pub fn encode_attr_set(ty: u8, name: &[u8], value: &[u8]) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| {
+        let mut e = Enc::new(out, 3 + name.len() + value.len())?;
+        e.u8(ty);
+        put16(&mut e, name);
+        e.bytes(value);
+        e.done()
+    })
 }
 
 pub fn decode_attr_set(b: &[u8]) -> Result<(u8, &[u8], &[u8]), FrameError> {
@@ -703,10 +793,12 @@ pub fn decode_attr_set(b: &[u8]) -> Result<(u8, &[u8], &[u8]), FrameError> {
 }
 
 /// `MAKE_INDEX`'s payload: `ty:u8, name`.
-pub fn encode_make_index(ty: u8, name: &[u8]) -> Vec<u8> {
-    let mut out = alloc::vec![ty];
-    out.extend_from_slice(name);
-    out
+pub fn encode_make_index(ty: u8, name: &[u8]) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| {
+        let mut e = Enc::new(out, 1 + name.len())?;
+        e.u8(ty).bytes(name);
+        e.done()
+    })
 }
 
 pub fn decode_make_index(b: &[u8]) -> Result<(u8, &[u8]), FrameError> {
@@ -714,27 +806,64 @@ pub fn decode_make_index(b: &[u8]) -> Result<(u8, &[u8]), FrameError> {
     Ok((ty, &b[1..]))
 }
 
-/// Pack names as `len:u16, name`, stopping before `max` bytes; returns the bytes and how many fit (`ATTR_LIST`'s reply).
-pub fn encode_names(names: &[Vec<u8>], max: usize) -> (Vec<u8>, usize) {
-    let mut out = Vec::new();
-    let mut n = 0;
-    for name in names {
-        if out.len() + 2 + name.len() > max {
+/// Pack names as `len:u16, name`, stopping before `max` bytes, into `out` (appended to; one reservation, and a refusal leaves `out` as it was);
+/// returns how many fit (`ATTR_LIST`'s reply). The iterator is walked twice, so it must be cloneable.
+pub fn encode_names_into<'a, I>(out: &mut FVec<u8>, names: I, max: usize) -> Result<usize, NoMemory>
+where
+    I: IntoIterator<Item = &'a [u8]>,
+    I::IntoIter: Clone,
+{
+    let names = names.into_iter();
+    let (mut size, mut n) = (0, 0);
+    for name in names.clone() {
+        if size + 2 + name.len() > max {
             break;
         }
-        put16(&mut out, name);
+        size += 2 + name.len();
         n += 1;
     }
-    (out, n)
+    let mut e = Enc::new(out, size)?;
+    for name in names.take(n) {
+        put16(&mut e, name);
+    }
+    e.done()?;
+    Ok(n)
 }
 
-pub fn decode_names(b: &[u8]) -> Result<Vec<Vec<u8>>, FrameError> {
-    let mut at = 0;
-    let mut out = Vec::new();
-    while at < b.len() {
-        out.push(get16(b, &mut at)?.to_vec());
+/// [`encode_names_into`] into a new buffer.
+pub fn encode_names<'a, I>(names: I, max: usize) -> Result<(FVec<u8>, usize), NoMemory>
+where
+    I: IntoIterator<Item = &'a [u8]>,
+    I::IntoIter: Clone,
+{
+    let mut out = FVec::new();
+    let n = encode_names_into(&mut out, names, max)?;
+    Ok((out, n))
+}
+
+/// The names of an `ATTR_LIST` reply, checked whole and then read one at a time (they borrow the reply).
+#[derive(Clone, Debug)]
+pub struct Names<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Iterator for Names<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        let mut at = 0;
+        let v = get16(self.rest, &mut at).ok()?;
+        self.rest = &self.rest[at..];
+        Some(v)
     }
-    Ok(out)
+}
+
+pub fn decode_names(b: &[u8]) -> Result<Names<'_>, FrameError> {
+    let mut at = 0;
+    while at < b.len() {
+        get16(b, &mut at)?;
+    }
+    Ok(Names { rest: b })
 }
 
 /// A query's term on an index key.
@@ -776,32 +905,52 @@ pub mod query_flags {
 
 impl Query<'_> {
     /// `(b, payload)` of the request (`a` is `max`).
-    pub fn encode(&self) -> (u64, Vec<u8>) {
+    pub fn encode(&self) -> Result<(u64, FVec<u8>), NoMemory> {
+        let mut out = FVec::new();
+        let flags = self.encode_into(&mut out)?;
+        Ok((flags, out))
+    }
+
+    /// [`Query::encode`] into a buffer the caller keeps (appended to; a refusal leaves it as it was): the request's `b`.
+    pub fn encode_into(&self, out: &mut FVec<u8>) -> Result<u64, NoMemory> {
+        let field = |b: &[u8]| 2 + b.len();
+        let mut size = field(self.index);
+        match &self.term {
+            QueryTerm::Eq(v) => size += field(v),
+            QueryTerm::Range { lo, hi } => {
+                size += lo.map_or(0, field) + hi.map_or(0, field);
+            }
+        }
+        if let Some((k, _)) = self.after {
+            size += field(k) + 8;
+        }
         let mut flags = 0;
-        let mut out = Vec::new();
-        put16(&mut out, self.index);
+        let mut enc = Enc::new(out, size)?;
+        let out = &mut enc;
+        put16(out, self.index);
         match &self.term {
             QueryTerm::Eq(v) => {
                 flags |= query_flags::EQ;
-                put16(&mut out, v);
+                put16(out, v);
             }
             QueryTerm::Range { lo, hi } => {
                 if let Some(l) = lo {
                     flags |= query_flags::LO;
-                    put16(&mut out, l);
+                    put16(out, l);
                 }
                 if let Some(h) = hi {
                     flags |= query_flags::HI;
-                    put16(&mut out, h);
+                    put16(out, h);
                 }
             }
         }
         if let Some((k, id)) = self.after {
             flags |= query_flags::AFTER;
-            put16(&mut out, k);
-            out.extend_from_slice(&id.to_le_bytes());
+            put16(out, k);
+            out.u64(id);
         }
-        (flags, out)
+        enc.done()?;
+        Ok(flags)
     }
 }
 
@@ -855,75 +1004,127 @@ pub mod query_reply {
     pub const RESUME: u64 = 2;
 }
 
-/// One `QUERY` result: `key_len:u16, key, id:u64, path_len:u16, path`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QueryHit {
-    pub key: Vec<u8>,
+/// One `QUERY` result: `key_len:u16, key, id:u64, path_len:u16, path` (borrowed: from the server's index, or from the reply).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueryHit<'a> {
+    pub key: &'a [u8],
     pub id: u64,
-    pub path: Vec<u8>,
+    pub path: &'a [u8],
 }
 
-/// Pack hits, stopping before `max` bytes, and the resume record after them when there is one and every hit fit (room is kept for it).
-/// Returns the bytes, how many hits fit, and whether the record was written (the reply's `a` is then `MORE | RESUME`).
-pub fn encode_hits(
-    hits: &[QueryHit],
+/// Pack hits, stopping before `max` bytes, and the resume record after them when there is one and every hit fit (room is kept for it), into
+/// `out` (appended to; one reservation, and a refusal leaves `out` as it was). Returns how many hits fit, and whether the record was written (the
+/// reply's `a` is then `MORE | RESUME`). The hits are walked twice, so the iterator must be cloneable.
+pub fn encode_hits_into<'a, 'h: 'a, I>(
+    out: &mut FVec<u8>,
+    hits: I,
     resume: Option<(&[u8], u64)>,
     max: usize,
-) -> (Vec<u8>, usize, bool) {
+) -> Result<(usize, bool), NoMemory>
+where
+    I: IntoIterator<Item = &'a QueryHit<'h>>,
+    I::IntoIter: Clone,
+{
+    let hits = hits.into_iter();
+    let total = hits.clone().count();
     let keep = resume.map_or(0, |(k, _)| 10 + k.len());
-    let mut out = Vec::new();
-    let mut n = 0;
-    for h in hits {
-        if out.len() + 12 + h.key.len() + h.path.len() + keep > max {
+    let (mut size, mut n) = (0, 0);
+    for h in hits.clone() {
+        if size + 12 + h.key.len() + h.path.len() + keep > max {
             break;
         }
-        put16(&mut out, &h.key);
-        out.extend_from_slice(&h.id.to_le_bytes());
-        put16(&mut out, &h.path);
+        size += 12 + h.key.len() + h.path.len();
         n += 1;
     }
-    let wrote = match resume {
-        Some((k, id)) if n == hits.len() => {
-            put16(&mut out, k);
-            out.extend_from_slice(&id.to_le_bytes());
-            true
-        }
-        _ => false,
-    };
-    (out, n, wrote)
+    let record = resume.filter(|_| n == total);
+    if let Some((k, _)) = record {
+        size += 10 + k.len();
+    }
+    let mut e = Enc::new(out, size)?;
+    for h in hits.take(n) {
+        put16(&mut e, h.key);
+        e.u64(h.id);
+        put16(&mut e, h.path);
+    }
+    if let Some((k, id)) = record {
+        put16(&mut e, k);
+        e.u64(id);
+    }
+    e.done()?;
+    Ok((n, record.is_some()))
+}
+
+/// [`encode_hits_into`] into a new buffer: the bytes, how many hits fit, and whether the record was written.
+pub fn encode_hits<'a, 'h: 'a, I>(
+    hits: I,
+    resume: Option<(&[u8], u64)>,
+    max: usize,
+) -> Result<(FVec<u8>, usize, bool), NoMemory>
+where
+    I: IntoIterator<Item = &'a QueryHit<'h>>,
+    I::IntoIter: Clone,
+{
+    let mut out = FVec::new();
+    let (n, wrote) = encode_hits_into(&mut out, hits, resume, max)?;
+    Ok((out, n, wrote))
 }
 
 /// A resume record: the `(key, id)` to ask again `after`.
-pub type Resume = (Vec<u8>, u64);
+pub type Resume<'a> = (&'a [u8], u64);
+
+/// The hits of a reply, checked whole and then read one at a time (they borrow the reply). The resume record is not among them.
+#[derive(Clone, Debug)]
+pub struct Hits<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Iterator for Hits<'a> {
+    type Item = QueryHit<'a>;
+
+    fn next(&mut self) -> Option<QueryHit<'a>> {
+        if self.rest.is_empty() {
+            return None;
+        }
+        let mut at = 0;
+        let key = get16(self.rest, &mut at).ok()?;
+        let id = rd_u64(self.rest, at)?;
+        at += 8;
+        let path = get16(self.rest, &mut at).ok()?;
+        self.rest = &self.rest[at..];
+        Some(QueryHit { key, id, path })
+    }
+}
 
 /// The hits of a reply whose `a` is `a`, and its resume record when `a` has `RESUME` (the record is the last, and has no path: the
 /// bytes after its id end the payload). With `RESUME` and no record, or a record cut short, the frame is refused.
-pub fn decode_hits(a: u64, b: &[u8]) -> Result<(Vec<QueryHit>, Option<Resume>), FrameError> {
+pub fn decode_hits(a: u64, b: &[u8]) -> Result<(Hits<'_>, Option<Resume<'_>>), FrameError> {
     let mut at = 0;
-    let mut out = Vec::new();
     let mut resume = None;
+    let mut end = b.len();
     while at < b.len() {
-        let key = get16(b, &mut at)?.to_vec();
+        let start = at;
+        let key = get16(b, &mut at)?;
         let id = rd_u64(b, at).ok_or(FrameError::TooShort)?;
         at += 8;
         if a & query_reply::RESUME != 0 && at == b.len() {
             resume = Some((key, id));
+            end = start;
             break;
         }
-        let path = get16(b, &mut at)?.to_vec();
-        out.push(QueryHit { key, id, path });
+        get16(b, &mut at)?;
     }
     if a & query_reply::RESUME != 0 && resume.is_none() {
         return Err(FrameError::BadLength);
     }
-    Ok((out, resume))
+    Ok((Hits { rest: &b[..end] }, resume))
 }
 
 /// `SYMLINK`'s payload: the path then the target (the request's `a` is the path's length).
-pub fn encode_symlink(path: &[u8], target: &[u8]) -> (u64, Vec<u8>) {
-    let mut out = path.to_vec();
-    out.extend_from_slice(target);
-    (path.len() as u64, out)
+pub fn encode_symlink(path: &[u8], target: &[u8]) -> Result<(u64, FVec<u8>), NoMemory> {
+    let mut out = FVec::try_with_capacity(path.len() + target.len())?;
+    out.try_extend_from_slice(path)?;
+    out.try_extend_from_slice(target)?;
+    Ok((path.len() as u64, out))
 }
 
 pub fn decode_symlink(a: u64, b: &[u8]) -> Result<(&[u8], &[u8]), FrameError> {

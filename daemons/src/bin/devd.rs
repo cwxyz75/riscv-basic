@@ -99,13 +99,10 @@ impl Devd {
             return;
         };
         let own = u32::try_from(fill.len).unwrap_or(u32::MAX);
-        if let Err((fill, e)) = self.waiting.enqueue(
-            self.core.accounts(),
-            &mut service::HeapRoom,
-            account,
-            own,
-            fill,
-        ) {
+        if let Err((fill, e)) = self
+            .waiting
+            .enqueue(self.core.accounts(), account, own, fill)
+        {
             let st = match e {
                 svc::Refuse::NoMemory => rt::abi::status::Status::NoMemory.code(),
                 _ => status::QUOTA,
@@ -181,7 +178,7 @@ impl Devd {
                 bytes,
                 handles,
             } => {
-                for h in handles {
+                for &h in handles.iter() {
                     sys::handle_close(h);
                 }
                 (token, Some(bytes))
@@ -230,19 +227,18 @@ impl Devd {
             a,
             payload,
         }
-        .try_encode();
+        .encode();
         match bytes {
-            // (the heap is out of memory for a reply: a short NO_MEMORY, which is a header alone, and the connection lives)
-            None if !payload.is_empty() => {
-                self.send(rq, txid, rt::abi::status::Status::NoMemory.code(), 0, &[])
-            }
-            None => self.core.close_conn(rq.key),
-            Some(Ok(b)) => {
+            Ok(b) => {
                 if self.core.reply(rq, b, None) == Sent::Closed {
                     while self.core.pop_closed().is_some() {}
                 }
             }
-            Some(Err(_)) => self.core.close_conn(rq.key),
+            // (the heap is out of memory for a reply: a short NO_MEMORY, which is a header alone, and the connection lives)
+            Err(file::FrameError::NoMemory) if !payload.is_empty() => {
+                self.send(rq, txid, rt::abi::status::Status::NoMemory.code(), 0, &[])
+            }
+            Err(_) => self.core.close_conn(rq.key),
         }
     }
 }

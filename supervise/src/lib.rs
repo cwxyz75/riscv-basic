@@ -2,13 +2,11 @@
 //! what delay) or give up. The restart *intensity* rule: more than `per_child` restarts of one child within
 //! `per_child_window`, or more than `overall` restarts of all children within `overall_window`, and the supervisor is
 //! `Down` for good. The restart delay grows with the number of recent restarts of that child, so a crash loop does not
-//! spin. `no_std` plus `alloc`, no `unsafe`; time is an opaque nanosecond count the caller passes in.
+//! spin. `no_std`, no `alloc` (the history is a `falloc::FVec`, its room made when the supervisor is: `on_exit` never allocates, so one refusal cannot take a running supervisor down), no `unsafe`; time is an opaque nanosecond count the caller passes in.
 #![no_std]
 #![forbid(unsafe_code)]
 
-extern crate alloc;
-
-use alloc::vec::Vec;
+use falloc::{FVec, NoMemory, Reserved};
 
 pub type Time = u64;
 pub const MS: Time = 1_000_000;
@@ -54,17 +52,26 @@ pub enum DownReason {
 pub struct Supervisor {
     policy: Policy,
     /// `(child, time)` of every restart granted, oldest first.
-    restarts: Vec<(usize, Time)>,
+    restarts: FVec<(usize, Time)>,
     down: Option<DownReason>,
 }
 
 impl Supervisor {
-    pub fn new(policy: Policy) -> Supervisor {
-        Supervisor {
+    /// A supervisor of `children` children. The room for its whole history is made here (the entries kept are fewer than `overall`, and fewer than
+    /// `per_child` for each child, within the windows, plus the one being added), so `on_exit` allocates nothing: `NoMemory` is for the starter to
+    /// answer, once.
+    pub fn new(policy: Policy, children: usize) -> Result<Supervisor, NoMemory> {
+        let most = policy
+            .overall
+            .max(policy.per_child.saturating_mul(children))
+            .saturating_add(1);
+        let mut restarts = FVec::new();
+        restarts.try_reserve_exact(most)?;
+        Ok(Supervisor {
             policy,
-            restarts: Vec::new(),
+            restarts,
             down: None,
-        }
+        })
     }
 
     pub fn is_down(&self) -> bool {
@@ -112,8 +119,17 @@ impl Supervisor {
         }
         // forget history older than the longest window
         let keep = self.policy.per_child_window.max(self.policy.overall_window);
-        self.restarts.retain(|&(_, t)| now.saturating_sub(t) < keep);
-        self.restarts.push((child, now));
+        let mut kept = 0;
+        for i in 0..self.restarts.len() {
+            let entry = self.restarts[i];
+            if now.saturating_sub(entry.1) < keep {
+                self.restarts[kept] = entry;
+                kept += 1;
+            }
+        }
+        self.restarts.truncate(kept);
+        // (the room was made in `new`: a history over its bound is a caller with more children than it said)
+        self.restarts.try_push((child, now)).reserved();
         let delay = self.policy.delays[own.min(self.policy.delays.len() - 1)];
         Action::Restart { delay }
     }

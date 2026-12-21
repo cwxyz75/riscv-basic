@@ -948,10 +948,10 @@ impl Service for DevMgr {
                         })
                         .collect();
                     match devmgr::encode_list_pci_reply(txid, &entries) {
-                        Some(b) => {
+                        Ok(b) => {
                             let _ = self.core.reply(rq, b, None);
                         }
-                        None => self.reply(rq, txid, Status::Failed, None),
+                        Err(_) => self.reply(rq, txid, Status::Failed, None),
                     }
                 }
                 Err(Some(t)) => self.reply(rq, t, Status::BadRequest, None),
@@ -1232,48 +1232,51 @@ impl DevMgr {
             }
             Ok(())
         })();
-        let claim = devmgr::PciClaim {
-            vendor: d.vendor,
-            device: d.device,
-            bar_bytes: bar.span,
-            common: (l.common.offset as u32, l.common.len as u32),
-            notify: (l.notify.offset as u32, l.notify.len as u32),
-            notify_multiplier: l.notify_multiplier,
-            isr: (l.isr.offset as u32, l.isr.len as u32),
-            device_cfg: l.device.map_or((0, 0), |r| (r.offset as u32, r.len as u32)),
-            dma_pages: if reclaim {
-                Vec::new()
-            } else {
-                plan.dma_pages.to_vec()
-            },
-            irqs: c
-                .irqs
-                .iter()
-                .map(|&(q, _)| devmgr::PciIrq {
+        let claim = (|| -> Result<devmgr::PciClaim, falloc::NoMemory> {
+            Ok(devmgr::PciClaim {
+                vendor: d.vendor,
+                device: d.device,
+                bar_bytes: bar.span,
+                common: (l.common.offset as u32, l.common.len as u32),
+                notify: (l.notify.offset as u32, l.notify.len as u32),
+                notify_multiplier: l.notify_multiplier,
+                isr: (l.isr.offset as u32, l.isr.len as u32),
+                device_cfg: l.device.map_or((0, 0), |r| (r.offset as u32, r.len as u32)),
+                dma_pages: if reclaim {
+                    falloc::FVec::new()
+                } else {
+                    falloc::FVec::try_from_slice(plan.dma_pages)?
+                },
+                irqs: falloc::FVec::try_collect(c.irqs.iter().map(|&(q, _)| devmgr::PciIrq {
                     entry: q.entry(),
                     what: match q {
                         pcicore::claim::Irq::Config => devmgr::IRQ_CONFIG,
                         pcicore::claim::Irq::Queue(n) => n,
                     },
-                })
-                .collect(),
-        };
-        if let Err(e) = made.and_then(|()| {
-            devmgr::encode_claim_pci_reply(0, &claim)
-                .map(|_| ())
-                .ok_or("the reply")
-        }) {
-            print_claim_failed(d.bdf, e);
-            for h in give {
-                sys::handle_close(h);
+                }))?,
+            })
+        })();
+        let checked = made.and_then(|()| {
+            let claim = claim.map_err(|_| "the claim")?;
+            devmgr::encode_claim_pci_reply(0, &claim).map_err(|_| "the reply")?;
+            Ok(claim)
+        });
+        let claim = match checked {
+            Ok(claim) => claim,
+            Err(e) => {
+                print_claim_failed(d.bdf, e);
+                for h in give {
+                    sys::handle_close(h);
+                }
+                let _ = pcicore::msix_disable(&m, &f.bars, &mut acc);
+                pcicore::claim::release(c, &mut k);
+                return Err(Status::Failed);
             }
-            let _ = pcicore::msix_disable(&m, &f.bars, &mut acc);
-            pcicore::claim::release(c, &mut k);
-            return Err(Status::Failed);
-        }
+        };
         // (the handle order of the reply: the BAR, the domain, the DMA VMOs, the interrupts)
         let irqs = give.split_off(2);
-        give.append(&mut c.dma);
+        give.extend(c.dma.iter().copied());
+        c.dma.clear();
         give.extend(irqs);
         d.claim = Some(PciClaimed {
             owner,
@@ -1370,14 +1373,11 @@ impl DevMgr {
         let (mine, theirs) = (pair.a1 as u64, pair.a2 as u64);
         roles.push((Role::ServiceBlk, handles.len() as u32));
         handles.push(theirs);
-        let bytes = devmgr::encode_claim_arg(claim).and_then(|arg| {
-            Startup {
-                args: alloc::vec![b"blkd".to_vec(), arg],
-                roles,
-                ..Startup::default()
-            }
-            .encode_inline()
-            .ok()
+        let bytes = devmgr::encode_claim_arg(claim).ok().and_then(|arg| {
+            Startup::of(&[b"blkd", &arg], &roles)
+                .ok()?
+                .encode_inline()
+                .ok()
         });
         let (Some(bytes), Some(image)) = (bytes, self.image) else {
             handles.push(mine);

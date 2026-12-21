@@ -62,15 +62,9 @@ A crate or a daemon that links alloc today, with the ticket that converts it. Th
 because it left the closure, FA3; `kshared` is alloc-free). A row comes off in the change that converts its crate.
 
 - crate `rt` — FA5 (the runtime's heap, its startup message, its stdio and its service loops)
-- crate `svc` — FA4
 - crate `proto` — FA4 (all but `proto::net`), FA10 (`proto::net`)
 - crate `data` — FA4 (FA9 if its conversion is large: `sessiond` serves it)
 - crate `profile` — FA4 (FA9 if its conversion is large)
-- crate `mounts` — FA4
-- crate `shell-core` — FA4
-- crate `supervise` — FA4
-- crate `pcicore` — FA4
-- crate `virtio` — FA4
 - crate `memfs` — FA6
 - crate `doofs` — FA7
 - crate `fsfmt` — FA7
@@ -114,8 +108,8 @@ the word `or_abort` in its files (comments and strings left out). A daemon's cou
 | devd | 0 |
 | devmgr | 0 |
 | dhcpc | 0 |
-| fsd | 0 |
-| init | 0 |
+| fsd | 1 |
+| init | 5 |
 | launcher | 0 |
 | memd | 0 |
 | memfsd | 0 |
@@ -126,4 +120,4 @@ the word `or_abort` in its files (comments and strings left out). A daemon's cou
 | registryd | 0 |
 | rngd | 0 |
 | sessiond | 0 |
-| volmgr | 0 |
+| volmgr | 2 |

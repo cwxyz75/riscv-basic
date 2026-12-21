@@ -30,13 +30,29 @@ impl Rng {
 
 // --- startup message ---
 
+use falloc::FVec;
+
+fn fv(v: &[u8]) -> FVec<u8> {
+    FVec::try_from_slice(v).unwrap()
+}
+fn fvv(v: Vec<Vec<u8>>) -> FVec<FVec<u8>> {
+    FVec::try_collect(v.iter().map(|x| fv(x))).unwrap()
+}
+fn fvn(v: Vec<(Vec<u8>, u32)>) -> FVec<(FVec<u8>, u32)> {
+    FVec::try_collect(v.iter().map(|(p, i)| (fv(p), *i))).unwrap()
+}
+fn fvr(v: Vec<(Role, u32)>) -> FVec<(Role, u32)> {
+    FVec::try_collect(v).unwrap()
+}
+
 fn sample_startup() -> Startup {
-    Startup {
-        args: vec![b"ls".to_vec(), b"-l".to_vec()],
-        env: vec![],
-        namespace: vec![(b".".to_vec(), 0)],
-        roles: vec![(Role::Stdin, 1), (Role::Stdout, 2)],
-    }
+    Startup::with(
+        &[b"ls", b"-l"],
+        &[],
+        &[(b".", 0)],
+        &[(Role::Stdin, 1), (Role::Stdout, 2)],
+    )
+    .unwrap()
 }
 
 const STARTUP_HEX: &str =
@@ -54,8 +70,41 @@ const STARTUP_SPLIT_HEAD_HEX: &str =
      01 00 00 00 01 00 00 00  02 00 00 00 02 00 00 00";
 const STARTUP_SPLIT_STRINGS_HEX: &str = "02 00 00 00 6c 73  02 00 00 00 2d 6c";
 
+fn sp(p: &[u8]) -> Result<Vec<&[u8]>, PathError> {
+    file::split_path(p).map(|i| i.collect())
+}
+
 fn enc(s: &Startup) -> Vec<u8> {
-    s.encode().unwrap().inline().unwrap()
+    s.encode().unwrap().inline().unwrap().to_vec()
+}
+
+fn dec_hits(
+    a: u64,
+    b: &[u8],
+) -> Result<(Vec<file::QueryHit<'_>>, Option<file::Resume<'_>>), FrameError> {
+    file::decode_hits(a, b).map(|(h, r)| (h.collect(), r))
+}
+
+fn dec_list(b: &[u8]) -> Option<(u32, proto::devmgr::Status, Vec<proto::devmgr::PciEntry>)> {
+    proto::devmgr::decode_list_pci_reply(b).map(|(t, s, e)| (t, s, e.collect()))
+}
+
+type Claim = Option<(u32, proto::devmgr::Status, Option<proto::devmgr::PciClaim>)>;
+
+fn dec_claim(b: &[u8]) -> Claim {
+    proto::devmgr::decode_claim_pci_reply(b).ok()
+}
+
+fn dec_claim_arg(a: &[u8]) -> Option<proto::devmgr::PciClaim> {
+    proto::devmgr::decode_claim_arg(a).ok()
+}
+
+fn dec_names(b: &[u8]) -> Result<Vec<&[u8]>, FrameError> {
+    file::decode_names(b).map(|n| n.collect())
+}
+
+fn dec_entries(b: &[u8]) -> Result<Vec<DirEntry<'_>>, FrameError> {
+    file::decode_entries(b).map(|e| e.collect())
 }
 
 #[test]
@@ -110,19 +159,23 @@ fn startup_names_a_drivers_interrupts_by_what_they_are_for() {
         }
     }
     // the last queue's role survives a startup message
-    let s = Startup {
-        args: vec![b"drv".to_vec()],
-        roles: vec![(Role::DeviceIrqConfig, 0), (Role::DeviceIrqQueue(2046), 1)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"drv"],
+        &[],
+        &[],
+        &[(Role::DeviceIrqConfig, 0), (Role::DeviceIrqQueue(2046), 1)],
+    )
+    .unwrap();
     let b = enc(&s);
     assert_eq!(Startup::decode(&b, 2).unwrap(), s);
     // a driver's startup with its interrupts round-trips
-    let s = Startup {
-        args: vec![b"blkd".to_vec()],
-        roles: vec![(Role::DeviceIrqConfig, 0), (Role::DeviceIrqQueue(0), 1)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"blkd"],
+        &[],
+        &[],
+        &[(Role::DeviceIrqConfig, 0), (Role::DeviceIrqQueue(0), 1)],
+    )
+    .unwrap();
     let b = s.encode().unwrap().inline().unwrap();
     let d = Startup::decode(&b, 2).unwrap();
     assert_eq!(d, s);
@@ -145,7 +198,7 @@ fn startup_v2_split_golden_bytes() {
     assert_eq!(
         s.encode_with_handles(3).unwrap(),
         // inline while small: the split layout is only for a message that needs it
-        Encoded::Inline(hex(STARTUP_HEX))
+        Encoded::Inline(fv(&hex(STARTUP_HEX)))
     );
     let h = Startup::decode_head(&head, 4).unwrap();
     assert_eq!(
@@ -163,9 +216,9 @@ fn startup_v2_split_golden_bytes() {
     assert_eq!(h.with_strings(&long), Err(StartupError::TrailingBytes));
     // and the encoder produces exactly this head for strings over the inline limit
     let big = Startup {
-        args: vec![vec![b'a'; 40_000]],
-        namespace: vec![(b".".to_vec(), 0)],
-        roles: vec![(Role::Stdin, 1), (Role::Stdout, 2)],
+        args: fvv(vec![vec![b'a'; 40_000]]),
+        namespace: fvn(vec![(b".".to_vec(), 0)]),
+        roles: fvr(vec![(Role::Stdin, 1), (Role::Stdout, 2)]),
         ..Startup::default()
     };
     let Encoded::Split { head, strings } = big.encode().unwrap() else {
@@ -232,7 +285,9 @@ fn startup_rejects_every_kind_of_malformation() {
     b[24..28].copy_from_slice(&(proto::startup::BLOCK_MAX as u32 + 1).to_le_bytes());
     assert_eq!(d(&b, 3), Err(StartupError::TooBig));
     let mut s = Startup::default();
-    s.args.push(vec![b'x'; proto::startup::ARG_STRLEN_MAX]);
+    s.args
+        .try_push(fv(&vec![b'x'; proto::startup::ARG_STRLEN_MAX]))
+        .unwrap();
     assert_eq!(s.encode(), Err(StartupError::StringTooLong));
 }
 
@@ -245,10 +300,10 @@ fn startup_carries_100000_arguments() {
         .map(|i| format!("VAR{i}={}", "x".repeat(990)).into_bytes())
         .collect();
     let s = Startup {
-        args,
-        env,
-        namespace: vec![(b".".to_vec(), 0)],
-        roles: vec![(Role::Stdin, 1), (Role::Stdout, 2)],
+        args: fvv(args),
+        env: fvv(env),
+        namespace: fvn(vec![(b".".to_vec(), 0)]),
+        roles: fvr(vec![(Role::Stdin, 1), (Role::Stdout, 2)]),
     };
     let total: usize = s.args.iter().chain(&s.env).map(|x| x.len()).sum();
     assert!(total > 1_700_000, "{total}");
@@ -264,7 +319,7 @@ fn startup_carries_100000_arguments() {
     assert_eq!(Startup::decode(&head, 4), Err(StartupError::BlockMissing));
     // strings over the block bound are refused by the encoder
     let huge = Startup {
-        args: vec![vec![b'a'; 100_000]; 45],
+        args: fvv(vec![vec![b'a'; 100_000]; 45]),
         ..Startup::default()
     };
     assert_eq!(huge.encode(), Err(StartupError::TooBig));
@@ -273,7 +328,7 @@ fn startup_carries_100000_arguments() {
 #[test]
 fn startup_string_length_boundary_is_linuxs() {
     let at = |n: usize| Startup {
-        args: vec![vec![b'q'; n]],
+        args: fvv(vec![vec![b'q'; n]]),
         ..Startup::default()
     };
     // 131,071 bytes (and the NUL) pass; 131,072 is StringTooLong
@@ -297,12 +352,12 @@ fn startup_string_length_boundary_is_linuxs() {
 #[test]
 fn startup_names_up_to_252_handles() {
     let mk = |ns: usize, roles: usize| Startup {
-        namespace: (0..ns)
+        namespace: fvn((0..ns)
             .map(|i| (format!("/n{i}").into_bytes(), i as u32))
-            .collect(),
-        roles: (0..roles)
+            .collect()),
+        roles: fvr((0..roles)
             .map(|i| (Role::from_u32(1 + i as u32).unwrap(), (ns + i) as u32))
-            .collect(),
+            .collect()),
         ..Startup::default()
     };
     // 244 namespace entries and 8 roles: 252 handles
@@ -337,7 +392,7 @@ fn a_split_header_whose_handle_a_role_also_names_is_a_duplicate() {
     );
     // the encoder will not name an index a role holds, either
     let mut s = sample_startup();
-    s.args = vec![vec![b'a'; 40_000]];
+    s.args = fvv(vec![vec![b'a'; 40_000]]);
     assert_eq!(s.encode_with_handles(2), Err(StartupError::DuplicateHandle));
     // and an unnamed fourth handle (the strings handle at 2 of 4: index 3 nobody names)
     let mut head = hex(STARTUP_SPLIT_HEAD_HEX);
@@ -349,20 +404,20 @@ fn a_split_header_whose_handle_a_role_also_names_is_a_duplicate() {
 fn startup_encoder_refuses_what_the_decoder_would() {
     // no count limit: 100,000 arguments encode (the strings go to a VMO)
     let s = Startup {
-        args: vec![b"a".to_vec(); 100_000],
+        args: fvv(vec![b"a".to_vec(); 100_000]),
         ..Startup::default()
     };
     assert!(matches!(s.encode(), Ok(Encoded::Split { .. })));
     let max = Startup {
-        args: vec![vec![b'z'; 20_000]],
+        args: fvv(vec![vec![b'z'; 20_000]]),
         ..Startup::default()
     };
     assert!(Startup::decode(&enc(&max), 0).is_ok());
     // a head that does not fit one message
     let wide = Startup {
-        namespace: (0..244)
+        namespace: fvn((0..244)
             .map(|i| (format!("/{}{i}", "a".repeat(4000)).into_bytes(), i))
-            .collect(),
+            .collect()),
         ..Startup::default()
     };
     assert_eq!(wide.encode(), Err(StartupError::TooBig));
@@ -386,30 +441,31 @@ fn startup_seeded_random_round_trips_and_mutations_never_panic() {
             } else {
                 format!("/p{i}").into_bytes()
             };
-            s.namespace.push((prefix, i as u32));
+            s.namespace.try_push((fv(&prefix), i as u32)).unwrap();
         }
         for i in 0..nroles {
             s.roles
-                .push((Role::from_u32(1 + i as u32).unwrap(), (nns + i) as u32));
+                .try_push((Role::from_u32(1 + i as u32).unwrap(), (nns + i) as u32))
+                .unwrap();
         }
         for _ in 0..rng.below(20) {
-            s.args.push(word(&mut rng, 40));
+            s.args.try_push(fv(&word(&mut rng, 40))).unwrap();
         }
         for _ in 0..rng.below(20) {
-            s.env.push(word(&mut rng, 40));
+            s.env.try_push(fv(&word(&mut rng, 40))).unwrap();
         }
         // sometimes enough to need the VMO
         if case % 50 == 0 {
-            s.args.push(word(&mut rng, 100_000));
-            s.args.push(vec![b'k'; 30_000]);
+            s.args.try_push(fv(&word(&mut rng, 100_000))).unwrap();
+            s.args.try_push(fv(&[b'k'; 30_000])).unwrap();
         }
         let nh = nns + nroles;
         let e = s.encode().unwrap();
         let (bytes, back) = match &e {
-            Encoded::Inline(b) => (b.clone(), Startup::decode(b, nh).unwrap()),
+            Encoded::Inline(b) => (b.to_vec(), Startup::decode(b, nh).unwrap()),
             Encoded::Split { head, strings } => {
                 let h = Startup::decode_head(head, nh + 1).unwrap();
-                (head.clone(), h.with_strings(strings).unwrap())
+                (head.to_vec(), h.with_strings(strings).unwrap())
             }
         };
         assert_eq!(back, s, "case {case}");
@@ -472,7 +528,7 @@ fn bootimg_golden_bytes() {
     want.extend_from_slice(b"xyz");
     want.resize(0x3000, 0);
     let files: [(&[u8], &[u8]); 2] = [(b"a", b"hi"), (b"bc", b"xyz")];
-    assert_eq!(bootimg::build(&files).unwrap(), want);
+    assert_eq!(bootimg::build(&files).unwrap().to_vec(), want);
     let entries = bootimg::parse(&want).unwrap();
     assert_eq!(entries.len(), 2);
     assert_eq!(bootimg::find(&want, &entries, b"a"), Some(&b"hi"[..]));
@@ -494,14 +550,14 @@ fn bootimg_entries_start_on_pages_and_the_gaps_are_zero() {
         (b"page", &page),
         (b"dir/last", b"end"),
     ];
-    let img = bootimg::build(&files).unwrap();
+    let img = bootimg::build(&files).unwrap().to_vec();
     let entries = bootimg::parse(&img).unwrap();
     assert_eq!(img.len() % 4096, 0, "the image ends on a page");
     let mut owned = vec![false; img.len()];
     let table_end = 8 + entries.iter().map(|e| 10 + e.name.len()).sum::<usize>();
     owned[..table_end].fill(true);
     for (e, (name, data)) in entries.iter().zip(files.iter()) {
-        assert_eq!(&e.name[..], *name);
+        assert_eq!(e.name, *name);
         assert_eq!(e.offset % 4096, 0, "{name:?} starts on a page");
         let (start, end) = (e.offset as usize, e.offset as usize + e.size as usize);
         assert_eq!(&img[start..end], *data);
@@ -518,7 +574,7 @@ fn bootimg_entries_start_on_pages_and_the_gaps_are_zero() {
     }
     // a 16-aligned offset is refused (the old layout)
     let files2: [(&[u8], &[u8]); 2] = [(b"a", b"hi"), (b"bc", b"xyz")];
-    let good = bootimg::build(&files2).unwrap();
+    let good = bootimg::build(&files2).unwrap().to_vec();
     let mut sixteen = good.clone();
     sixteen[11..15].copy_from_slice(&0x1010u32.to_le_bytes());
     assert_eq!(bootimg::parse(&sixteen), Err(BootImageError::BadOffset));
@@ -541,7 +597,7 @@ fn bootimg_entries_start_on_pages_and_the_gaps_are_zero() {
 #[test]
 fn bootimg_rejects_malformed_images() {
     let files: [(&[u8], &[u8]); 2] = [(b"a", b"hi"), (b"bc", b"xyz")];
-    let good = bootimg::build(&files).unwrap();
+    let good = bootimg::build(&files).unwrap().to_vec();
     let mut m = good.clone();
     m[0] = b'X';
     assert_eq!(bootimg::parse(&m), Err(BootImageError::BadMagic));
@@ -567,7 +623,7 @@ fn bootimg_rejects_malformed_images() {
     // duplicate names
     // (the builder refuses them now, so make the bytes: rename the second entry "b" to "a")
     let two: [(&[u8], &[u8]); 2] = [(b"a", b"1"), (b"b", b"2")];
-    let mut d = bootimg::build(&two).unwrap();
+    let mut d = bootimg::build(&two).unwrap().to_vec();
     d[21] = b'a';
     assert_eq!(bootimg::parse(&d), Err(BootImageError::DuplicateName));
     // empty name
@@ -587,7 +643,7 @@ fn a_boot_image_of_5000_entries_parses() {
         .map(|i| format!("bin/p{i:05}").into_bytes())
         .collect();
     let files: Vec<(&[u8], &[u8])> = names.iter().map(|n| (n.as_slice(), &b"x"[..])).collect();
-    let img = bootimg::build(&files).unwrap();
+    let img = bootimg::build(&files).unwrap().to_vec();
     let entries = bootimg::parse(&img).unwrap();
     assert_eq!(entries.len(), 5000);
     assert_eq!(
@@ -629,7 +685,7 @@ fn a_count_the_length_cannot_hold_is_truncated_with_no_allocation() {
 #[test]
 fn bootimg_fuzz_never_panics() {
     let files: [(&[u8], &[u8]); 3] = [(b"init", b"\x7fELF.."), (b"cat", b"c"), (b"x/y", b"zz")];
-    let good = bootimg::build(&files).unwrap();
+    let good = bootimg::build(&files).unwrap().to_vec();
     let mut rng = Rng(77);
     for _ in 0..20_000 {
         let mut b = good.clone();
@@ -639,7 +695,7 @@ fn bootimg_fuzz_never_panics() {
         }
         if let Ok(entries) = bootimg::parse(&b) {
             for e in &entries {
-                assert!(bootimg::find(&b, &entries, &e.name).is_some());
+                assert!(bootimg::find(&b, &entries, e.name).is_some());
             }
         }
     }
@@ -685,7 +741,7 @@ fn file_framing_errors() {
         b: 0,
         payload: b"abc",
     };
-    let good = req.encode().unwrap();
+    let good = req.encode().unwrap().to_vec();
     assert_eq!(file::decode_request(&good[..31]), Err(FrameError::TooShort));
     let mut long = good.clone();
     long.push(0);
@@ -708,47 +764,36 @@ fn file_framing_errors() {
 #[test]
 fn path_validation() {
     use PathError::*;
-    assert_eq!(file::split_path(b"a"), Ok(vec![&b"a"[..]]));
-    assert_eq!(file::split_path(b"a/b/c"), Ok(vec![&b"a"[..], b"b", b"c"]));
-    assert_eq!(file::split_path(b""), Err(Malformed));
-    assert_eq!(file::split_path(b"/a"), Err(Malformed), "a leading slash");
-    assert_eq!(file::split_path(b"a/"), Err(Malformed), "a trailing slash");
-    assert_eq!(file::split_path(b"a//b"), Err(Malformed));
-    assert_eq!(file::split_path(b"a\0b"), Err(Malformed));
+    assert_eq!(sp(b"a"), Ok(vec![&b"a"[..]]));
+    assert_eq!(sp(b"a/b/c"), Ok(vec![&b"a"[..], b"b", b"c"]));
+    assert_eq!(sp(b""), Err(Malformed));
+    assert_eq!(sp(b"/a"), Err(Malformed), "a leading slash");
+    assert_eq!(sp(b"a/"), Err(Malformed), "a trailing slash");
+    assert_eq!(sp(b"a//b"), Err(Malformed));
+    assert_eq!(sp(b"a\0b"), Err(Malformed));
     // names are UTF-8 without control characters (FS-SPEC F6)
+    assert_eq!(sp(b"caf\xc3\xa9/x"), Ok(vec![&b"caf\xc3\xa9"[..], b"x"]));
+    assert_eq!(sp(b"a\xffb"), Err(BadEncoding), "not UTF-8");
     assert_eq!(
-        file::split_path(b"caf\xc3\xa9/x"),
-        Ok(vec![&b"caf\xc3\xa9"[..], b"x"])
-    );
-    assert_eq!(file::split_path(b"a\xffb"), Err(BadEncoding), "not UTF-8");
-    assert_eq!(
-        file::split_path(b"ok/\xed\xa0\x80"),
+        sp(b"ok/\xed\xa0\x80"),
         Err(BadEncoding),
         "a surrogate in the second component"
     );
-    assert_eq!(
-        file::split_path(b"a\nb"),
-        Err(BadEncoding),
-        "a control character"
-    );
-    assert_eq!(
-        file::split_path(b"x\xc2\x85"),
-        Err(BadEncoding),
-        "a C1 control (NEL)"
-    );
+    assert_eq!(sp(b"a\nb"), Err(BadEncoding), "a control character");
+    assert_eq!(sp(b"x\xc2\x85"), Err(BadEncoding), "a C1 control (NEL)");
     assert_eq!(file::path_status(BadEncoding), file::status::BAD_NAME);
     assert_eq!(file::path_status(Dots), file::status::BAD_REQUEST);
-    assert_eq!(file::split_path(b".."), Err(Dots));
-    assert_eq!(file::split_path(b"a/../b"), Err(Dots), "no parent, ever");
-    assert_eq!(file::split_path(b"./a"), Err(Dots));
-    assert_eq!(file::split_path(&vec![b'x'; 256]), Err(TooLong));
-    assert!(file::split_path(&vec![b'x'; 255]).is_ok());
+    assert_eq!(sp(b".."), Err(Dots));
+    assert_eq!(sp(b"a/../b"), Err(Dots), "no parent, ever");
+    assert_eq!(sp(b"./a"), Err(Dots));
+    assert_eq!(sp(&vec![b'x'; 256]), Err(TooLong));
+    assert!(sp(&vec![b'x'; 255]).is_ok());
     // IOL1: no count of components and no length of the whole; the message bounds a path on the wire
     assert_eq!(file::path_status(TooLong), file::status::NAME_TOO_LONG);
     let deep = vec!["a"; 2000].join("/");
-    assert_eq!(file::split_path(deep.as_bytes()).unwrap().len(), 2000);
+    assert_eq!(sp(deep.as_bytes()).unwrap().len(), 2000);
     let long = vec!["abcdefgh"; 3555].join("/"); // 31,994 bytes
-    assert!(long.len() > 31_000 && file::split_path(long.as_bytes()).is_ok());
+    assert!(long.len() > 31_000 && sp(long.as_bytes()).is_ok());
 }
 
 #[test]
@@ -757,41 +802,32 @@ fn directory_entries_pack_and_unpack() {
         DirEntry {
             is_dir: true,
             is_link: false,
-            name: b"sub".to_vec(),
+            name: b"sub",
         },
         DirEntry {
             is_dir: false,
             is_link: false,
-            name: b"a.txt".to_vec(),
+            name: b"a.txt",
         },
         DirEntry {
             is_dir: false,
             is_link: true,
-            name: b"l".to_vec(),
+            name: b"l",
         },
     ];
-    let (bytes, n) = file::encode_entries(&es, 1000);
+    let (bytes, n) = file::encode_entries(&es, 1000).unwrap();
     assert_eq!(n, 3);
     assert_eq!(
         bytes,
         hex("02 03 00 73 75 62  01 05 00 61 2e 74 78 74  03 01 00 6c")
     );
-    assert_eq!(file::decode_entries(&bytes).unwrap(), es);
-    let (b2, n2) = file::encode_entries(&es[..2], 8);
+    assert_eq!(dec_entries(&bytes).unwrap(), es);
+    let (b2, n2) = file::encode_entries(&es[..2], 8).unwrap();
     assert_eq!(n2, 1, "only what fits");
     assert_eq!(b2.len(), 6);
-    assert!(
-        file::decode_entries(&hex("04 01 00 61")).is_err(),
-        "unknown kind"
-    );
-    assert!(
-        file::decode_entries(&hex("01 05 00 61")).is_err(),
-        "short name"
-    );
-    assert!(
-        file::decode_entries(&hex("01 02 00 2e 2e")).is_err(),
-        "dotdot"
-    );
+    assert!(dec_entries(&hex("04 01 00 61")).is_err(), "unknown kind");
+    assert!(dec_entries(&hex("01 05 00 61")).is_err(), "short name");
+    assert!(dec_entries(&hex("01 02 00 2e 2e")).is_err(), "dotdot");
 }
 
 // --- launcher and console ---
@@ -854,18 +890,18 @@ fn launch_golden_and_errors() {
     big[24..28].copy_from_slice(&(proto::startup::MAX_BYTES as u32 + 1).to_le_bytes());
     assert_eq!(launch::decode_spawn(&big), Err(LaunchError::BadStartup));
     assert_eq!(
-        launch::decode_reply(&launch::encode_reply(9, -108)),
+        launch::decode_reply(&launch::encode_reply(9, -108).unwrap()),
         Some((9, -108))
     );
     assert_eq!(launch::decode_reply(&[0u8; 7]), None);
     assert_eq!(launch::MAX_HANDLES, 253);
     // AVR4: the reply, golden (txid 9, status -108, version 2), and what is refused
     assert_eq!(
-        launch::encode_reply(9, -108),
+        launch::encode_reply(9, -108).unwrap().to_vec(),
         hex("09 00 00 00 94 ff ff ff 02 00 00 00")
     );
     assert_eq!(
-        launch::encode_reply(0x0102_0304, 0),
+        launch::encode_reply(0x0102_0304, 0).unwrap().to_vec(),
         hex("04 03 02 01 00 00 00 00 02 00 00 00")
     );
     assert_eq!(
@@ -895,11 +931,11 @@ fn launch_golden_and_errors() {
 #[test]
 fn console_control_golden_and_errors() {
     assert_eq!(
-        console::encode(5, Control::SetForeground),
+        console::encode(5, Control::SetForeground).unwrap(),
         hex("05 00 00 00 01 00 00 00")
     );
     assert_eq!(
-        console::encode(5, Control::ClearForeground),
+        console::encode(5, Control::ClearForeground).unwrap(),
         hex("05 00 00 00 02 00 00 00")
     );
     let set = hex("05 00 00 00 01 00 00 00");
@@ -915,7 +951,7 @@ fn console_control_golden_and_errors() {
     assert_eq!(console::decode(&clear, 1), Err(ControlError::BadHandles));
     assert_eq!(console::decode(&set[..7], 1), Err(ControlError::TooShort));
     assert_eq!(
-        console::encode(5, Control::AddForeground),
+        console::encode(5, Control::AddForeground).unwrap(),
         hex("05 00 00 00 09 00 00 00")
     );
     assert_eq!(
@@ -943,7 +979,7 @@ fn request_fuzz_never_panics() {
         b: 0,
         payload: b"dir/file",
     };
-    let good = req.encode().unwrap();
+    let good = req.encode().unwrap().to_vec();
     let mut rng = Rng(4242);
     for _ in 0..20_000 {
         let mut b = good.clone();
@@ -953,11 +989,11 @@ fn request_fuzz_never_panics() {
         }
         b.truncate(rng.below(b.len() as u64 + 1) as usize);
         if let Ok(r) = file::decode_request(&b) {
-            let _ = file::split_path(r.payload);
+            let _ = sp(r.payload);
             let _ = file::op::handles(r.op);
         }
         let _ = file::decode_reply(&b);
-        let _ = file::decode_entries(&b);
+        let _ = dec_entries(&b);
         let _ = launch::decode_spawn(&b);
         let _ = console::decode(&b, 1);
     }
@@ -1180,7 +1216,9 @@ mod streams {
 #[test]
 fn attribute_and_index_payload_goldens() {
     // ty 2 (U64), name "age" (len 3), value 7 as 8 little-endian bytes
-    let p = file::encode_attr_set(2, b"age", &7u64.to_le_bytes());
+    let p = file::encode_attr_set(2, b"age", &7u64.to_le_bytes())
+        .unwrap()
+        .to_vec();
     assert_eq!(p, hex("02 03 00 61 67 65 07 00 00 00 00 00 00 00"));
     assert_eq!(
         file::decode_attr_set(&p),
@@ -1201,30 +1239,24 @@ fn attribute_and_index_payload_goldens() {
     );
     assert_eq!(file::decode_attr_set(&[]), Err(FrameError::TooShort));
     // MAKE_INDEX: ty 2, name "year"
-    let p = file::encode_make_index(2, b"year");
+    let p = file::encode_make_index(2, b"year").unwrap().to_vec();
     assert_eq!(p, hex("02 79 65 61 72"));
     assert_eq!(file::decode_make_index(&p), Ok((2, &b"year"[..])));
     assert_eq!(file::decode_make_index(&[]), Err(FrameError::TooShort));
     // ATTR_LIST's reply
-    let (bytes, n) = file::encode_names(&[b"a".to_vec(), b"bc".to_vec(), b"def".to_vec()], 100);
+    let (bytes, n) = file::encode_names([&b"a"[..], b"bc", b"def"], 100).unwrap();
     assert_eq!(
-        (bytes.clone(), n),
+        (bytes.to_vec(), n),
         (hex("01 00 61 02 00 62 63 03 00 64 65 66"), 3)
     );
+    assert_eq!(dec_names(&bytes), Ok(vec![&b"a"[..], b"bc", b"def"]));
+    let (bytes, n) = file::encode_names([&b"a"[..], b"bc", b"def"], 7).unwrap();
     assert_eq!(
-        file::decode_names(&bytes),
-        Ok(vec![b"a".to_vec(), b"bc".to_vec(), b"def".to_vec()])
-    );
-    let (bytes, n) = file::encode_names(&[b"a".to_vec(), b"bc".to_vec(), b"def".to_vec()], 7);
-    assert_eq!(
-        (bytes, n),
+        (bytes.to_vec(), n),
         (hex("01 00 61 02 00 62 63"), 2),
         "stops before the limit"
     );
-    assert_eq!(
-        file::decode_names(&hex("03 00 61 62")),
-        Err(FrameError::BadLength)
-    );
+    assert_eq!(dec_names(&hex("03 00 61 62")), Err(FrameError::BadLength));
 }
 
 #[test]
@@ -1236,7 +1268,7 @@ fn query_goldens_and_rejections() {
         after: None,
         max: 50,
     };
-    let (flags, payload) = q.encode();
+    let (flags, payload) = q.encode().unwrap();
     assert_eq!(flags, 1);
     assert_eq!(
         payload,
@@ -1255,7 +1287,7 @@ fn query_goldens_and_rejections() {
         after: Some((&key, 5)),
         max: 1000,
     };
-    let (flags, payload) = q.encode();
+    let (flags, payload) = q.encode().unwrap();
     assert_eq!(flags, 10);
     assert_eq!(
         payload,
@@ -1273,7 +1305,7 @@ fn query_goldens_and_rejections() {
         after: None,
         max: 3,
     };
-    let (flags, payload) = q.encode();
+    let (flags, payload) = q.encode().unwrap();
     assert_eq!(flags, 6);
     assert_eq!(file::decode_query(3, flags, &payload), Ok(q));
     // an open range: flags 0, only the index
@@ -1313,28 +1345,22 @@ fn query_goldens_and_rejections() {
 fn query_hit_goldens() {
     // key 1999 big-endian, node 3, path "d/a"
     let h = file::QueryHit {
-        key: vec![0, 0, 0, 0, 0, 0, 7, 0xcf],
+        key: &[0, 0, 0, 0, 0, 0, 7, 0xcf],
         id: 3,
-        path: b"d/a".to_vec(),
+        path: b"d/a",
     };
-    let (bytes, n, wrote) = file::encode_hits(std::slice::from_ref(&h), None, 100);
+    let (bytes, n, wrote) = file::encode_hits(std::slice::from_ref(&h), None, 100).unwrap();
     assert_eq!((n, wrote), (1, false));
     assert_eq!(
         bytes,
         hex("08 00 00 00 00 00 00 00 07 cf 03 00 00 00 00 00 00 00 03 00 64 2f 61")
     );
-    assert_eq!(file::decode_hits(1, &bytes), Ok((vec![h.clone()], None)));
-    let two = [h.clone(), h.clone()];
-    let (bytes, n, _) = file::encode_hits(&two, None, 30);
+    assert_eq!(dec_hits(1, &bytes), Ok((vec![h], None)));
+    let two = [h, h];
+    let (bytes, n, _) = file::encode_hits(&two, None, 30).unwrap();
     assert_eq!((n, bytes.len()), (1, 23), "the second hit does not fit");
-    assert_eq!(
-        file::decode_hits(1, &hex("08 00 00")),
-        Err(FrameError::BadLength)
-    );
-    assert_eq!(
-        file::decode_hits(1, &hex("00 00 01 00")),
-        Err(FrameError::TooShort)
-    );
+    assert_eq!(dec_hits(1, &hex("08 00 00")), Err(FrameError::BadLength));
+    assert_eq!(dec_hits(1, &hex("00 00 01 00")), Err(FrameError::TooShort));
 }
 
 /// IOL2: a reply that stops for the server's work budget ends with a resume record `key_len:u16, key, id:u64` (no path), and the reply's
@@ -1342,54 +1368,52 @@ fn query_hit_goldens() {
 #[test]
 fn query_resume_record_goldens() {
     let h = file::QueryHit {
-        key: vec![0, 0, 0, 0, 0, 0, 7, 0xcf],
+        key: &[0, 0, 0, 0, 0, 0, 7, 0xcf],
         id: 3,
-        path: b"d/a".to_vec(),
+        path: b"d/a",
     };
     let key = [0x61u8, 0x62];
     // one hit, then the cursor: key "ab", node 9
-    let (bytes, n, wrote) = file::encode_hits(std::slice::from_ref(&h), Some((&key, 9)), 100);
+    let (bytes, n, wrote) =
+        file::encode_hits(std::slice::from_ref(&h), Some((&key, 9)), 100).unwrap();
     assert_eq!((n, wrote), (1, true));
     assert_eq!(
         bytes,
         hex("08 00 00 00 00 00 00 00 07 cf 03 00 00 00 00 00 00 00 03 00 64 2f 61 02 00 61 62 09 00 00 00 00 00 00 00")
     );
-    let resume = Some((key.to_vec(), 9));
+    let resume = Some((&key[..], 9));
     assert_eq!(
-        file::decode_hits(file::query_reply::MORE | file::query_reply::RESUME, &bytes),
-        Ok((vec![h.clone()], resume.clone()))
+        dec_hits(file::query_reply::MORE | file::query_reply::RESUME, &bytes),
+        Ok((vec![h], resume))
     );
     // no hit at all: the record alone
-    let (bytes, n, wrote) = file::encode_hits(&[], Some((&key, 9)), 100);
+    let (bytes, n, wrote) = file::encode_hits(&[], Some((&key, 9)), 100).unwrap();
     assert_eq!((n, wrote), (0, true));
     assert_eq!(bytes, hex("02 00 61 62 09 00 00 00 00 00 00 00"));
-    assert_eq!(file::decode_hits(3, &bytes), Ok((vec![], resume.clone())));
+    assert_eq!(dec_hits(3, &bytes), Ok((vec![], resume)));
     // without the bit the same bytes are a truncated hit
-    assert_eq!(file::decode_hits(1, &bytes), Err(FrameError::TooShort));
+    assert_eq!(dec_hits(1, &bytes), Err(FrameError::TooShort));
     // the bit and no record
-    let (plain, _, _) = file::encode_hits(std::slice::from_ref(&h), None, 100);
-    assert_eq!(file::decode_hits(3, &plain), Err(FrameError::BadLength));
-    assert_eq!(file::decode_hits(3, &[]), Err(FrameError::BadLength));
+    let (plain, _, _) = file::encode_hits(std::slice::from_ref(&h), None, 100).unwrap();
+    assert_eq!(dec_hits(3, &plain), Err(FrameError::BadLength));
+    assert_eq!(dec_hits(3, &[]), Err(FrameError::BadLength));
     // a record cut short is refused: in its key, in its id
+    assert_eq!(dec_hits(3, &hex("02 00 61")), Err(FrameError::BadLength));
     assert_eq!(
-        file::decode_hits(3, &hex("02 00 61")),
-        Err(FrameError::BadLength)
-    );
-    assert_eq!(
-        file::decode_hits(3, &hex("02 00 61 62 09 00 00")),
+        dec_hits(3, &hex("02 00 61 62 09 00 00")),
         Err(FrameError::TooShort)
     );
     // not every hit fits (room for the record is kept): no record is sent, and the last hit sent is the cursor
-    let two = [h.clone(), h.clone()];
-    let (bytes, n, wrote) = file::encode_hits(&two, Some((&key, 9)), 50);
+    let two = [h, h];
+    let (bytes, n, wrote) = file::encode_hits(&two, Some((&key, 9)), 50).unwrap();
     assert_eq!((n, wrote, bytes.len()), (1, false, 23));
-    let (bytes, n, wrote) = file::encode_hits(&two, Some((&key, 9)), 35);
+    let (bytes, n, wrote) = file::encode_hits(&two, Some((&key, 9)), 35).unwrap();
     assert_eq!(
         (n, wrote, bytes.len()),
         (1, false, 23),
         "the second hit does not fit, so no record follows"
     );
-    let (bytes, n, wrote) = file::encode_hits(&two, Some((&key, 9)), 33);
+    let (bytes, n, wrote) = file::encode_hits(&two, Some((&key, 9)), 33).unwrap();
     assert_eq!(
         (n, wrote, bytes.len()),
         (0, false, 0),
@@ -1399,7 +1423,8 @@ fn query_resume_record_goldens() {
 
 #[test]
 fn symlink_payload_and_target_rule() {
-    let (a, payload) = file::encode_symlink(b"d/l", b"../x");
+    let (a, payload) = file::encode_symlink(b"d/l", b"../x").unwrap();
+    let payload = payload.to_vec();
     assert_eq!((a, payload.clone()), (3, b"d/l../x".to_vec()));
     assert_eq!(
         file::decode_symlink(a, &payload),
@@ -1507,8 +1532,8 @@ fn the_new_decoders_never_panic_on_any_bytes() {
             .collect();
         let _ = file::decode_attr_set(&b);
         let _ = file::decode_make_index(&b);
-        let _ = file::decode_names(&b);
-        let _ = file::decode_hits(r.below(4), &b);
+        let _ = dec_names(&b);
+        let _ = dec_hits(r.below(4), &b);
         let _ = file::decode_symlink(r.below(50), &b);
         let _ = file::decode_query(r.below(10), r.below(32), &b);
         let _ = file::check_link_target(&b, r.below(4) as usize);
@@ -1545,27 +1570,26 @@ fn queries_and_hits_survive_a_round_trip() {
             after,
             max: r.below(2000),
         };
-        let (flags, payload) = q.encode();
+        let (flags, payload) = q.encode().unwrap();
         assert_eq!(file::decode_query(q.max, flags, &payload).as_ref(), Ok(&q));
-        let hits: Vec<file::QueryHit> = (0..r.below(6))
-            .map(|_| file::QueryHit {
-                key: rnd(&mut r),
-                id: r.below(1 << 30) * 0x1_0000_0001,
-                path: rnd(&mut r),
+        let owned: Vec<(Vec<u8>, u64, Vec<u8>)> = (0..r.below(6))
+            .map(|_| (rnd(&mut r), r.below(1 << 30) * 0x1_0000_0001, rnd(&mut r)))
+            .collect();
+        let hits: Vec<file::QueryHit> = owned
+            .iter()
+            .map(|(k, i, p)| file::QueryHit {
+                key: k,
+                id: *i,
+                path: p,
             })
             .collect();
         let resume = rnd(&mut r);
         let cursor = (r.below(2) == 0).then_some((&resume[..], r.below(1 << 30)));
-        let (bytes, n, wrote) = file::encode_hits(&hits, cursor, 4096);
+        let (bytes, n, wrote) = file::encode_hits(&hits, cursor, 4096).unwrap();
         let a = if wrote { file::query_reply::RESUME } else { 0 };
-        let (got, back) = file::decode_hits(a, &bytes).unwrap();
+        let (got, back) = dec_hits(a, &bytes).unwrap();
         assert_eq!(got, hits[..n].to_vec());
-        assert_eq!(
-            back,
-            wrote
-                .then(|| cursor.map(|(k, i)| (k.to_vec(), i)))
-                .flatten()
-        );
+        assert_eq!(back, wrote.then_some(cursor).flatten());
     }
 }
 
@@ -1580,7 +1604,7 @@ fn stat_payload_goldens_and_the_advisory_attribute_helper() {
         uid: 1000,
         gid: ABSENT,
     };
-    let p = s.encode_payload();
+    let p = s.encode_payload().unwrap().to_vec();
     assert_eq!(
         p,
         hex("01  08 07 06 05 04 03 02 01  a4 01 00 00  e8 03 00 00  ff ff ff ff")
@@ -1611,7 +1635,8 @@ fn stat_payload_goldens_and_the_advisory_attribute_helper() {
 
 #[test]
 fn terminal_provider_requests_round_trip_and_reject_junk() {
-    use proto::console::term::{decode, encode, OP_ATTACH, OP_DETACH, OP_HANGUP};
+    use proto::console::term::{decode, OP_ATTACH, OP_DETACH, OP_HANGUP};
+    let encode = |t: u32, o: u16| proto::console::term::encode(t, o).unwrap().to_vec();
     for (op, handles) in [(OP_ATTACH, 1), (OP_DETACH, 0), (OP_HANGUP, 0)] {
         assert_eq!(decode(&encode(7, op), handles), Some((7, op)));
         // the wrong number of handles is refused: an attach without a socket, a hangup that smuggles one in
@@ -1630,14 +1655,20 @@ fn terminal_provider_requests_round_trip_and_reject_junk() {
 #[test]
 fn devmgr_list_pci_golden_bytes_and_errors() {
     use proto::devmgr::*;
-    assert_eq!(encode_list_pci(7), hex("07 00 00 00 06 00 00 00"));
+    assert_eq!(
+        encode_list_pci(7).unwrap().to_vec(),
+        hex("07 00 00 00 06 00 00 00")
+    );
     assert_eq!(decode_list_pci(&hex("07 00 00 00 06 00 00 00")), Ok(7));
     assert_eq!(
         decode_list_pci(&hex("07 00 00 00 06 00 01 00")),
         Err(Some(7)),
         "nonzero index"
     );
-    assert_eq!(decode_list_pci(&encode_claim_pci(7, 0)), Err(Some(7)));
+    assert_eq!(
+        decode_list_pci(&encode_claim_pci(7, 0).unwrap()),
+        Err(Some(7))
+    );
     let e = [
         PciEntry {
             rid: 0x20,
@@ -1654,40 +1685,33 @@ fn devmgr_list_pci_golden_bytes_and_errors() {
             class: 0x010000,
         },
     ];
-    let r = encode_list_pci_reply(9, &e).unwrap();
+    let r = encode_list_pci_reply(9, &e).unwrap().to_vec();
     assert_eq!(
         r,
         hex("09 00 00 00 00 00 00 00 02 00 00 00 \
              20 00 f4 1a 44 10 0f 00 00 ff 00 00 \
              28 00 f4 1a 42 10 26 00 00 00 01 00")
     );
-    assert_eq!(decode_list_pci_reply(&r), Some((9, Status::Ok, e.to_vec())));
-    assert_eq!(decode_list_pci_reply(&r[..r.len() - 1]), None, "short");
+    assert_eq!(dec_list(&r), Some((9, Status::Ok, e.to_vec())));
+    assert_eq!(dec_list(&r[..r.len() - 1]), None, "short");
     let mut lying = r.clone();
     lying[8] = 3; // a count the message does not hold
-    assert_eq!(decode_list_pci_reply(&lying), None);
+    assert_eq!(dec_list(&lying), None);
     lying[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
-    assert_eq!(decode_list_pci_reply(&lying), None);
+    assert_eq!(dec_list(&lying), None);
     assert_eq!(
-        decode_list_pci_reply(&encode_reply(9, Status::Failed)),
+        dec_list(&encode_reply(9, Status::Failed).unwrap()),
         Some((9, Status::Failed, vec![]))
     );
     assert_eq!(
-        decode_list_pci_reply(&encode_reply(9, Status::Ok)),
+        dec_list(&encode_reply(9, Status::Ok).unwrap()),
         None,
         "an Ok is always the long form"
     );
     let mut not_ok = r.clone();
     not_ok[4] = 5;
-    assert_eq!(
-        decode_list_pci_reply(&not_ok),
-        None,
-        "a long reply that is not Ok"
-    );
-    assert_eq!(
-        encode_list_pci_reply(1, &vec![e[0]; MAX_PCI_ENTRIES + 1]),
-        None
-    );
+    assert_eq!(dec_list(&not_ok), None, "a long reply that is not Ok");
+    assert!(encode_list_pci_reply(1, &vec![e[0]; MAX_PCI_ENTRIES + 1]).is_err());
     assert_eq!(Status::from_i32(6), Some(Status::Refused));
 }
 
@@ -1695,31 +1719,55 @@ fn devmgr_list_pci_golden_bytes_and_errors() {
 fn devmgr_net_and_rng_claims_golden_bytes() {
     use proto::devmgr::*;
     // ClaimNet, ClaimRng and ReclaimNet (IOMMU11): the request layout of OpenBlock with their own op; the reply is ClaimPci's
-    assert_eq!(encode_claim_net(7, 0), hex("07 00 00 00 03 00 00 00"));
-    assert_eq!(encode_claim_rng(7, 0), hex("07 00 00 00 04 00 00 00"));
-    assert_eq!(encode_reclaim_net(7, 0), hex("07 00 00 00 08 00 00 00"));
+    assert_eq!(
+        encode_claim_net(7, 0).unwrap().to_vec(),
+        hex("07 00 00 00 03 00 00 00")
+    );
+    assert_eq!(
+        encode_claim_rng(7, 0).unwrap().to_vec(),
+        hex("07 00 00 00 04 00 00 00")
+    );
+    assert_eq!(
+        encode_reclaim_net(7, 0).unwrap().to_vec(),
+        hex("07 00 00 00 08 00 00 00")
+    );
     assert_eq!(
         decode_reclaim_net(&hex("07 00 00 00 08 00 01 00")),
         Ok((7, 1))
     );
-    assert_eq!(decode_reclaim_net(&encode_claim_pci(7, 1)), Err(Some(7)));
-    assert_eq!(decode_claim_pci(&encode_reclaim_net(7, 1)), Err(Some(7)));
-    assert_eq!(op_of(&encode_reclaim_net(7, 1)), Some(OP_RECLAIM_NET));
+    assert_eq!(
+        decode_reclaim_net(&encode_claim_pci(7, 1).unwrap()),
+        Err(Some(7))
+    );
+    assert_eq!(
+        decode_claim_pci(&encode_reclaim_net(7, 1).unwrap()),
+        Err(Some(7))
+    );
+    assert_eq!(
+        op_of(&encode_reclaim_net(7, 1).unwrap()),
+        Some(OP_RECLAIM_NET)
+    );
     assert_eq!((NET_DMA_QUEUE, NET_DMA_RX, NET_DMA_TX), (0, 1, 2));
 }
 
 #[test]
 fn devmgr_claim_pci_golden_bytes_and_errors() {
     use proto::devmgr::*;
-    assert_eq!(encode_claim_pci(7, 0x28), hex("07 00 00 00 07 00 28 00"));
+    assert_eq!(
+        encode_claim_pci(7, 0x28).unwrap().to_vec(),
+        hex("07 00 00 00 07 00 28 00")
+    );
     assert_eq!(
         decode_claim_pci(&hex("07 00 00 00 07 00 28 00")),
         Ok((7, 0x28))
     );
     assert_eq!(decode_claim_pci(&hex("07 00 00 00 07 00 28")), Err(Some(7)));
-    assert_eq!(decode_claim_pci(&encode_claim_net(7, 0x28)), Err(Some(7)));
     assert_eq!(
-        decode_request(&encode_claim_pci(7, 0)),
+        decode_claim_pci(&encode_claim_net(7, 0x28).unwrap()),
+        Err(Some(7))
+    );
+    assert_eq!(
+        decode_request(&encode_claim_pci(7, 0).unwrap()),
         Err(Some(7)),
         "OpenBlock refuses it"
     );
@@ -1732,16 +1780,17 @@ fn devmgr_claim_pci_golden_bytes_and_errors() {
         notify_multiplier: 4,
         isr: (0x1000, 0x1000),
         device_cfg: (0x2000, 0x1000),
-        dma_pages: vec![1, 4],
-        irqs: vec![
+        dma_pages: FVec::try_collect(vec![1, 4]).unwrap(),
+        irqs: FVec::try_collect(vec![
             PciIrq {
                 entry: 0,
                 what: IRQ_CONFIG,
             },
             PciIrq { entry: 1, what: 0 },
-        ],
+        ])
+        .unwrap(),
     };
-    let r = encode_claim_pci_reply(9, &c).unwrap();
+    let r = encode_claim_pci_reply(9, &c).unwrap().to_vec();
     assert_eq!(
         r,
         hex("09 00 00 00 00 00 00 00 f4 1a 42 10 \
@@ -1769,39 +1818,31 @@ fn devmgr_claim_pci_golden_bytes_and_errors() {
         (0, 1, 3)
     );
     assert_eq!(
-        decode_claim_pci_reply(&r),
-        Some((9, Status::Ok, Some(c.clone())))
+        dec_claim(&r),
+        Some((9, Status::Ok, Some(c.try_clone().unwrap())))
     );
-    assert_eq!(
-        decode_claim_pci_reply(&r[..r.len() - 4]),
-        None,
-        "an interrupt missing"
-    );
+    assert_eq!(dec_claim(&r[..r.len() - 4]), None, "an interrupt missing");
     let mut lying = r.clone();
     lying[68] = 17;
-    assert_eq!(
-        decode_claim_pci_reply(&lying),
-        None,
-        "more interrupts than the limit"
-    );
+    assert_eq!(dec_claim(&lying), None, "more interrupts than the limit");
     let mut lying = r.clone();
     lying[68] = 1;
     assert_eq!(
-        decode_claim_pci_reply(&lying),
+        dec_claim(&lying),
         None,
         "an interrupt count that disagrees with the length"
     );
     let mut lying = r.clone();
     lying[72] = 5;
     assert_eq!(
-        decode_claim_pci_reply(&lying),
+        dec_claim(&lying),
         None,
         "an interrupt at an entry its meaning does not have"
     );
     let mut lying = r.clone();
     lying[76..80].copy_from_slice(&[0, 0, 0xff, 0xff]);
     assert_eq!(
-        decode_claim_pci_reply(&lying),
+        dec_claim(&lying),
         None,
         "two interrupts with the same meaning"
     );
@@ -1810,36 +1851,28 @@ fn devmgr_claim_pci_golden_bytes_and_errors() {
         vec![PciIrq { entry: 1, what: 0 }, PciIrq { entry: 1, what: 0 }],
     ] {
         let bad = PciClaim {
-            irqs: bad,
-            ..c.clone()
+            irqs: FVec::try_collect(bad).unwrap(),
+            ..c.try_clone().unwrap()
         };
-        assert_eq!(encode_claim_pci_reply(9, &bad), None, "{:?}", bad.irqs);
+        assert!(encode_claim_pci_reply(9, &bad).is_err(), "{:?}", bad.irqs);
     }
     let mut lying = r.clone();
     lying[56] = 9;
-    assert_eq!(
-        decode_claim_pci_reply(&lying),
-        None,
-        "more DMA VMOs than the limit"
-    );
+    assert_eq!(dec_claim(&lying), None, "more DMA VMOs than the limit");
     let mut lying = r.clone();
     lying[4] = 3;
+    assert_eq!(dec_claim(&lying), None, "a long reply that is not Ok");
     assert_eq!(
-        decode_claim_pci_reply(&lying),
-        None,
-        "a long reply that is not Ok"
-    );
-    assert_eq!(
-        decode_claim_pci_reply(&encode_reply(9, Status::Refused)),
+        dec_claim(&encode_reply(9, Status::Refused).unwrap()),
         Some((9, Status::Refused, None))
     );
     // the second message, once bus mastering is on: the plain Ok, which is never a claim reply
-    let started = encode_reply(9, Status::Ok);
+    let started = encode_reply(9, Status::Ok).unwrap().to_vec();
     assert_eq!(started, [9, 0, 0, 0, 0, 0, 0, 0]);
-    assert_eq!(decode_claim_pci_reply(&started), None);
+    assert_eq!(dec_claim(&started), None);
     assert_eq!(decode_claim_pci_started(&started), Some(9));
     assert_eq!(
-        decode_claim_pci_started(&encode_reply(9, Status::Refused)),
+        decode_claim_pci_started(&encode_reply(9, Status::Refused).unwrap()),
         None
     );
     assert_eq!(
@@ -1849,41 +1882,42 @@ fn devmgr_claim_pci_golden_bytes_and_errors() {
     // IOL4: the bound is the handles one message carries (the BAR, the domain, the DMA VMOs, the interrupts), by name
     let most = abi::limits::MAX_MSG_HANDLES;
     let claim_of = |dma: usize, irqs: usize| PciClaim {
-        dma_pages: vec![1; dma],
-        irqs: (0..irqs as u16)
-            .map(|q| PciIrq {
-                entry: q + 1,
-                what: q,
-            })
-            .collect(),
-        ..c.clone()
+        dma_pages: FVec::try_collect(vec![1; dma]).unwrap(),
+        irqs: FVec::try_collect((0..irqs as u16).map(|q| PciIrq {
+            entry: q + 1,
+            what: q,
+        }))
+        .unwrap(),
+        ..c.try_clone().unwrap()
     };
     // 2 + 20 + (MAX_MSG_HANDLES - 22) handles encode and decode, one more is refused
     let full = claim_of(20, most - 22);
     assert_eq!(full.handles(), most);
-    let enc = encode_claim_pci_reply(9, &full).unwrap();
+    let enc = encode_claim_pci_reply(9, &full).unwrap().to_vec();
     assert!(enc.len() <= MAX_CLAIM_REPLY);
-    let (_, st, back) = decode_claim_pci_reply(&enc).unwrap();
+    let (_, st, back) = dec_claim(&enc).unwrap();
     assert_eq!((st, back), (Status::Ok, Some(full)));
-    assert_eq!(encode_claim_pci_reply(9, &claim_of(20, most - 21)), None);
-    assert_eq!(encode_claim_pci_reply(9, &claim_of(21, most - 22)), None);
+    assert!(encode_claim_pci_reply(9, &claim_of(20, most - 21)).is_err());
+    assert!(encode_claim_pci_reply(9, &claim_of(21, most - 22)).is_err());
     // a reply whose counts name more handles than one message carries is refused, without sizing anything from the counts
-    let mut over = encode_claim_pci_reply(9, &claim_of(20, most - 22)).unwrap();
+    let mut over = encode_claim_pci_reply(9, &claim_of(20, most - 22))
+        .unwrap()
+        .to_vec();
     let at_irqs = PCI_CLAIM_FIXED_LEN + 4 * 20;
     over[at_irqs..at_irqs + 4].copy_from_slice(&(most as u32 - 21).to_le_bytes());
     over.extend_from_slice(&[0u8; 4]);
-    assert_eq!(decode_claim_pci_reply(&over), None);
+    assert_eq!(dec_claim(&over), None);
     let mut huge = enc.clone();
     huge[56..60].copy_from_slice(&u32::MAX.to_le_bytes());
-    assert_eq!(decode_claim_pci_reply(&huge), None);
+    assert_eq!(dec_claim(&huge), None);
     // random bytes never panic
     let mut r = Rng(0x5eed);
     for _ in 0..20000 {
         let n = r.below(120) as usize;
         let b: Vec<u8> = (0..n).map(|_| r.next() as u8).collect();
-        let _ = decode_claim_pci_reply(&b);
+        let _ = dec_claim(&b);
         let _ = decode_claim_pci_started(&b);
-        let _ = decode_list_pci_reply(&b);
+        let _ = dec_list(&b);
         let _ = decode_claim_pci(&b);
         let _ = decode_list_pci(&b);
     }
@@ -1903,16 +1937,17 @@ fn a_drivers_claim_travels_as_its_startup_argument() {
         notify_multiplier: 4,
         isr: (0x1000, 0x1000),
         device_cfg: (0x2000, 0x1000),
-        dma_pages: vec![1, 4],
-        irqs: vec![
+        dma_pages: FVec::try_collect(vec![1, 4]).unwrap(),
+        irqs: FVec::try_collect(vec![
             PciIrq {
                 entry: 0,
                 what: IRQ_CONFIG,
             },
             PciIrq { entry: 1, what: 0 },
-        ],
+        ])
+        .unwrap(),
     };
-    let a = encode_claim_arg(&c).unwrap();
+    let a = encode_claim_arg(&c).unwrap().to_vec();
     // worked out by hand: the reply's bytes with txid 0, two digits each, lower case
     assert_eq!(
         &a[..24],
@@ -1921,10 +1956,10 @@ fn a_drivers_claim_travels_as_its_startup_argument() {
     );
     assert_eq!(a.len(), 2 * (PCI_CLAIM_FIXED_LEN + 4 * 2 + 4 + 4 * 2));
     assert!(!a.contains(&0));
-    assert_eq!(decode_claim_arg(&a), Some(c.clone()));
+    assert_eq!(dec_claim_arg(&a), Some(c.try_clone().unwrap()));
     let s = Startup {
-        args: vec![b"blkd".to_vec(), a.clone()],
-        roles: vec![
+        args: fvv(vec![b"blkd".to_vec(), a.clone()]),
+        roles: fvr(vec![
             (Role::BlkMmio, 0),
             (Role::DeviceDomain, 1),
             (Role::BlkQueueDma, 2),
@@ -1932,7 +1967,7 @@ fn a_drivers_claim_travels_as_its_startup_argument() {
             (Role::DeviceIrqConfig, 4),
             (Role::DeviceIrqQueue(0), 5),
             (Role::ServiceBlk, 6),
-        ],
+        ]),
         ..Startup::default()
     };
     assert_eq!(Startup::decode(s.encode().unwrap().bytes(), 7).unwrap(), s);
@@ -1963,20 +1998,16 @@ fn a_drivers_claim_travels_as_its_startup_argument() {
     // anything else is refused: an odd length, upper case, a digit that is no digit, a reply with another txid or an error
     let mut odd = a.clone();
     odd.pop();
-    assert_eq!(decode_claim_arg(&odd), None);
-    assert_eq!(decode_claim_arg(&a.to_ascii_uppercase()), None);
+    assert_eq!(dec_claim_arg(&odd), None);
+    assert_eq!(dec_claim_arg(&a.to_ascii_uppercase()), None);
     let mut junk = a.clone();
     junk[30] = b'g';
-    assert_eq!(decode_claim_arg(&junk), None);
+    assert_eq!(dec_claim_arg(&junk), None);
     let mut other = a.clone();
     other[1] = b'1';
-    assert_eq!(decode_claim_arg(&other), None, "txid 1");
-    assert_eq!(
-        decode_claim_arg(b"0000000003000000"),
-        None,
-        "an error reply"
-    );
-    assert_eq!(decode_claim_arg(b""), None);
+    assert_eq!(dec_claim_arg(&other), None, "txid 1");
+    assert_eq!(dec_claim_arg(b"0000000003000000"), None, "an error reply");
+    assert_eq!(dec_claim_arg(b""), None);
 }
 
 /// OD197: the `c` of an Account request is its payload: empty, or eight little-endian bytes; nothing else.
@@ -2023,14 +2054,14 @@ fn a_spawn_head_that_claims_more_than_arg_max_is_refused_before_any_read() {
 
 fn big_startup(nargs: usize, roles: usize) -> Startup {
     Startup {
-        args: (0..nargs)
+        args: fvv((0..nargs)
             .map(|i| format!("argument-{i:06}").into_bytes())
-            .collect(),
-        env: vec![b"A=1".to_vec()],
-        namespace: vec![(b"/n".to_vec(), 0)],
-        roles: (0..roles)
+            .collect()),
+        env: fvv(vec![b"A=1".to_vec()]),
+        namespace: fvn(vec![(b"/n".to_vec(), 0)]),
+        roles: fvr((0..roles)
             .map(|i| (Role::from_u32(1 + i as u32).unwrap(), 1 + i as u32))
-            .collect(),
+            .collect()),
     }
 }
 
@@ -2043,21 +2074,22 @@ fn a_split_head_is_rewritten_with_a_role_added_and_decodes_to_the_same_startup_p
     let mut h = Startup::decode_head(&head, 4).unwrap();
     assert!(h.strings_handle.is_some());
     assert!(
-        h.encode_inline(&strings).is_none(),
+        h.encode_inline(&strings).unwrap().is_none(),
         "a split head is not re-encoded inline"
     );
-    h.roles.push((Role::Debug, 4));
-    let nh = h.encode_split().unwrap();
+    h.roles.try_push((Role::Debug, 4)).unwrap();
+    let nh = h.encode_split().unwrap().unwrap();
     let again = Startup::decode_head(&nh, 5).unwrap();
     assert_eq!(again.strings_handle, h.strings_handle);
     let full = again.with_strings(&strings).unwrap();
-    let mut want = s.clone();
-    want.roles.push((Role::Debug, 4));
+    let mut want = s.try_clone().unwrap();
+    want.roles.try_push((Role::Debug, 4)).unwrap();
     assert_eq!(full, want);
     // a role that names the strings' handle is the duplicate the decoder refuses
-    let mut dup = h.clone();
-    dup.roles.push((Role::Tty, dup.strings_handle.unwrap()));
-    let b = dup.encode_split().unwrap();
+    let mut dup = h.try_clone().unwrap();
+    let sh = dup.strings_handle.unwrap();
+    dup.roles.try_push((Role::Tty, sh)).unwrap();
+    let b = dup.encode_split().unwrap().unwrap();
     assert_eq!(
         Startup::decode_head(&b, 5),
         Err(StartupError::DuplicateHandle)
@@ -2071,40 +2103,40 @@ fn an_inline_head_is_rewritten_with_a_role_added_and_refuses_what_does_not_fit()
     let mut h = Startup::decode_head(&inline, 3).unwrap();
     assert!(h.strings_handle.is_none());
     assert!(
-        h.encode_split().is_none(),
+        h.encode_split().unwrap().is_none(),
         "an inline head has no strings handle"
     );
     let strings = inline[h.head_len..].to_vec();
     assert!(
-        h.encode_inline(&strings[1..]).is_none(),
+        h.encode_inline(&strings[1..]).unwrap().is_none(),
         "the strings are not this head's"
     );
-    h.roles.push((Role::Debug, 3));
-    let nb = h.encode_inline(&strings).unwrap();
-    let mut want = s.clone();
-    want.roles.push((Role::Debug, 3));
+    h.roles.try_push((Role::Debug, 3)).unwrap();
+    let nb = h.encode_inline(&strings).unwrap().unwrap();
+    let mut want = s.try_clone().unwrap();
+    want.roles.try_push((Role::Debug, 3)).unwrap();
     assert_eq!(Startup::decode(&nb, 4).unwrap(), want);
     // the boundary: 252 named handles still fit, 253 do not
-    let mut many = h.clone();
-    many.roles = (0..proto::startup::MAX_HANDLES - 1)
+    let mut many = h.try_clone().unwrap();
+    many.roles = fvr((0..proto::startup::MAX_HANDLES - 1)
         .map(|i| (Role::Debug, i as u32 + 1))
-        .collect();
-    assert!(many.encode_inline(&strings).is_some());
-    many.roles.push((Role::Debug, 999));
-    assert!(many.encode_inline(&strings).is_none());
+        .collect());
+    assert!(many.encode_inline(&strings).unwrap().is_some());
+    many.roles.try_push((Role::Debug, 999)).unwrap();
+    assert!(many.encode_inline(&strings).unwrap().is_none());
     // a split head: 251 names and the strings' handle are 252, 252 and it are 253
     let Encoded::Split { head, .. } = big_startup(5000, 0).encode_with_handles(1).unwrap() else {
         panic!("split");
     };
     let mut sh = Startup::decode_head(&head, 2).unwrap();
     sh.namespace.clear();
-    sh.roles = (0..proto::startup::MAX_HANDLES - 1)
+    sh.roles = fvr((0..proto::startup::MAX_HANDLES - 1)
         .map(|i| (Role::Debug, i as u32 + 1))
-        .collect();
+        .collect());
     sh.strings_handle = Some(0);
-    assert!(sh.encode_split().is_some());
-    sh.roles.push((Role::Debug, 999));
-    assert!(sh.encode_split().is_none());
+    assert!(sh.encode_split().unwrap().is_some());
+    sh.roles.try_push((Role::Debug, 999)).unwrap();
+    assert!(sh.encode_split().unwrap().is_none());
 }
 
 #[test]
@@ -2155,7 +2187,7 @@ fn a_hostile_strings_block_is_accepted_whole_or_refused_and_never_panics() {
     };
     let h = Startup::decode_head(&head, 3).unwrap();
     for case in 0..3000u32 {
-        let mut b = strings.clone();
+        let mut b = strings.to_vec();
         match case % 4 {
             0 => {
                 for _ in 0..1 + rng.below(8) {
@@ -2190,7 +2222,7 @@ fn a_hostile_strings_block_is_accepted_whole_or_refused_and_never_panics() {
     };
     let sh = proto::spawn::decode_head(&head).unwrap();
     for case in 0..3000u32 {
-        let mut b = strings.clone();
+        let mut b = strings.to_vec();
         match case % 3 {
             0 => {
                 let i = rng.below(b.len() as u64) as usize;

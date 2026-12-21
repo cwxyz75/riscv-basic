@@ -30,7 +30,7 @@ struct Stack {
 impl Stack {
     fn new(pool: Limits) -> Stack {
         Stack {
-            accounts: Accounts::new(pool),
+            accounts: Accounts::new(pool).unwrap(),
             conns: ConnTable::new(),
             connections: 0,
             closed_handles: 0,
@@ -40,9 +40,7 @@ impl Stack {
     }
 
     fn open(&mut self) -> u64 {
-        self.conns
-            .insert(&mut self.accounts, &mut svc::Always, ROOT, ())
-            .unwrap()
+        self.conns.insert(&mut self.accounts, ROOT, ()).unwrap()
     }
 
     /// A request carrying `handles` handles arrives. Returns what was decided.
@@ -58,9 +56,11 @@ impl Stack {
             CookieBegin::New => self.connections += 1,
             CookieBegin::Replay(bytes) => {
                 self.closed_handles += handles;
-                self.sent.push(bytes.clone());
+                self.sent.push(bytes.to_vec());
             }
-            CookieBegin::InFlight | CookieBegin::Quota => self.closed_handles += handles,
+            CookieBegin::InFlight | CookieBegin::Quota | CookieBegin::NoMemory => {
+                self.closed_handles += handles
+            }
         }
         begin
     }
@@ -100,7 +100,7 @@ fn a_repeat_after_the_answer_gets_the_same_notice_again() {
     s.answer(k, 7, b"accepted-7");
     assert_eq!(
         s.request(k, 7, 2),
-        CookieBegin::Replay(b"accepted-7".to_vec())
+        CookieBegin::Replay(svc::cookies::Notice::new(b"accepted-7").unwrap())
     );
     assert_eq!(s.connections, 1, "one connection");
     assert_eq!(s.closed_handles, 2, "the repeat's handles are closed");
@@ -118,7 +118,7 @@ fn a_repeated_connect_cookie_makes_one_connection_and_a_failure_replays_too() {
     s.answer(k, 1, b"connected-1");
     assert_eq!(
         s.request(k, 1, 1),
-        CookieBegin::Replay(b"connected-1".to_vec())
+        CookieBegin::Replay(svc::cookies::Notice::new(b"connected-1").unwrap())
     );
     assert_eq!(s.connections, 1);
     assert_eq!(s.closed_handles, 1);
@@ -128,7 +128,7 @@ fn a_repeated_connect_cookie_makes_one_connection_and_a_failure_replays_too() {
     s.answer(k2, 1, b"failed-1");
     assert_eq!(
         s.request(k2, 1, 1),
-        CookieBegin::Replay(b"failed-1".to_vec())
+        CookieBegin::Replay(svc::cookies::Notice::new(b"failed-1").unwrap())
     );
 }
 
@@ -149,7 +149,7 @@ fn the_table_keeps_the_last_sixteen_answered_and_every_pending_one() {
     let last = MAX_ANSWERED as u32 + 3;
     assert_eq!(
         s.request(k, last, 0),
-        CookieBegin::Replay(last.to_le_bytes().to_vec())
+        CookieBegin::Replay(svc::cookies::Notice::new(&last.to_le_bytes()).unwrap())
     );
     assert_eq!(s.request(k, 1000, 0), CookieBegin::InFlight);
     // the oldest answered ones are forgotten (a repeat of them is acted on as new)
@@ -207,11 +207,11 @@ fn a_refused_request_repeated_gets_the_same_refusal_again() {
     s.answer(k, 5, b"failed-quota");
     assert_eq!(
         s.request(k, 5, 2),
-        CookieBegin::Replay(b"failed-quota".to_vec())
+        CookieBegin::Replay(svc::cookies::Notice::new(b"failed-quota").unwrap())
     );
     assert_eq!(
         s.request(k, 5, 2),
-        CookieBegin::Replay(b"failed-quota".to_vec())
+        CookieBegin::Replay(svc::cookies::Notice::new(b"failed-quota").unwrap())
     );
     assert_eq!(s.connections, 1, "never acted on twice");
 }
@@ -232,7 +232,10 @@ fn a_cancelled_pending_cookie_is_forgotten_and_a_new_one_works_but_an_answered_o
         "only the pending one went"
     );
     assert_eq!(s.request(k, 3, 0), CookieBegin::New, "a new cookie works");
-    assert_eq!(s.request(k, 2, 0), CookieBegin::Replay(b"two".to_vec()));
+    assert_eq!(
+        s.request(k, 2, 0),
+        CookieBegin::Replay(svc::cookies::Notice::new(b"two").unwrap())
+    );
 }
 
 /// NLIM3: a listener's posted accepts have no count, so a table holds as many pending cookies as the account has room for, and each
@@ -248,7 +251,7 @@ fn a_table_of_many_pending_cookies_is_indexed() {
         stream_bytes: 0,
         file_bytes: u32::MAX,
     };
-    let mut accounts = Accounts::new(big);
+    let mut accounts = Accounts::new(big).unwrap();
     let mut t = CookieTable::new();
     let n = 300_000u32;
     let start = std::time::Instant::now();

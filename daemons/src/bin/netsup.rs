@@ -167,9 +167,9 @@ fn claim_request(chan: u64, job: u64, txid: u32, req: &[u8]) -> Result<(PciClaim
         }
     };
     let c = match devmgr::decode_claim_pci_reply(&buf[..n]) {
-        Some((t, DStatus::Ok, Some(c))) if t == txid && handles.len() == c.handles() => c,
-        Some((t, DStatus::NoDevice, _)) if t == txid => return Err(13),
-        Some((t, DStatus::Busy, _)) if t == txid => return Err(14),
+        Ok((t, DStatus::Ok, Some(c))) if t == txid && handles.len() == c.handles() => c,
+        Ok((t, DStatus::NoDevice, _)) if t == txid => return Err(13),
+        Ok((t, DStatus::Busy, _)) if t == txid => return Err(14),
         _ => {
             close(&handles);
             return Err(15);
@@ -189,7 +189,12 @@ fn claim_request(chan: u64, job: u64, txid: u32, req: &[u8]) -> Result<(PciClaim
 /// The first claim: the layout, the device's handles, and the DMA VMOs (queue memory, receive pool, transmit pool).
 fn claim(chan: u64, job: u64) -> Result<(PciClaim, Device, [u64; 3]), i32> {
     let txid = next_txid();
-    let (c, hs) = claim_request(chan, job, txid, &devmgr::encode_claim_net(txid, 0))?;
+    let (c, hs) = claim_request(
+        chan,
+        job,
+        txid,
+        &devmgr::encode_claim_net(txid, 0).map_err(|_| 10)?,
+    )?;
     let n = c.dma_pages.len();
     if n != 3 || c.irqs.len() != 3 {
         for h in hs {
@@ -228,7 +233,7 @@ fn reclaim(h: &Held) -> Result<(), i32> {
         h.devmgr,
         h.drv_job,
         txid,
-        &devmgr::encode_reclaim_net(txid, 0),
+        &devmgr::encode_reclaim_net(txid, 0).map_err(|_| 10)?,
     )?;
     if !c.dma_pages.is_empty() || c.irqs.len() != 3 || hs.len() != 5 {
         for x in hs {
@@ -398,25 +403,26 @@ fn spawn_driver(h: &Held, image: rt::spawn::ImageRef) -> Result<(u64, u64), i32>
             &mut handles,
         )
         & add(Role::NetCtl, Some(drv_end), &mut handles);
-    let Some(arg) = devmgr::encode_claim_arg(&h.claim) else {
+    let Ok(arg) = devmgr::encode_claim_arg(&h.claim) else {
         for x in handles.into_iter().chain([stack_end]) {
             sys::handle_close(x);
         }
         return Err(21);
     };
-    let s = Startup {
-        args: alloc::vec![b"netdrv".to_vec(), arg],
-        roles,
-        env: {
-            let mut e = fault_env(h);
-            let g = h.next_gen.get();
-            h.next_gen.set(g + 1);
-            e.push(alloc::format!("GEN={g}").into_bytes());
-            e
-        },
-        ..Startup::default()
-    };
-    let Ok(bytes) = s.encode_inline() else {
+    let g = h.next_gen.get();
+    h.next_gen.set(g + 1);
+    let built = (|| -> Result<Startup, falloc::NoMemory> {
+        let mut s = Startup::of(&[b"netdrv", &arg], &roles)?;
+        for e in fault_env(h).iter() {
+            s.push_env(e)?;
+        }
+        s.push_env(alloc::format!("GEN={g}").as_bytes())?;
+        Ok(s)
+    })();
+    let Ok(bytes) = built
+        .map_err(|_| ())
+        .and_then(|s| s.encode_inline().map_err(|_| ()))
+    else {
         for x in handles.into_iter().chain([stack_end]) {
             sys::handle_close(x);
         }
@@ -589,7 +595,10 @@ pub fn app_main() -> i32 {
     let Some(drv_image) = read_bin(bi, b"bin/netdrv") else {
         return 19;
     };
-    let mut sup = Supervisor::new(Policy::NET);
+    // (two children: the driver and the stack)
+    let Ok(mut sup) = Supervisor::new(Policy::NET, 2) else {
+        return 20;
+    };
     let mut drv = Child {
         proc: None,
         seq: 0,
@@ -992,17 +1001,17 @@ fn spawn_netd(
         (Role::NetConfigBlob, 8),
         (Role::OwnJob, 9)
     ];
-    let s = Startup {
-        args: alloc::vec![b"netd".to_vec()],
-        roles,
-        env: {
-            let mut e = fault_env(h);
-            e.extend(h.secret_env.iter().cloned());
-            e
-        },
-        ..Startup::default()
-    };
-    let Ok(bytes) = s.encode_inline() else {
+    let built = (|| -> Result<Startup, falloc::NoMemory> {
+        let mut s = Startup::of(&[b"netd"], &roles)?;
+        for e in fault_env(h).iter().chain(h.secret_env.iter()) {
+            s.push_env(e)?;
+        }
+        Ok(s)
+    })();
+    let Ok(bytes) = built
+        .map_err(|_| ())
+        .and_then(|s| s.encode_inline().map_err(|_| ()))
+    else {
         return Err(21);
     };
     // in the stack's own job, so that what it may use is what that job has
@@ -1086,13 +1095,20 @@ fn spawn_dhcpc(h: &Held, image: rt::spawn::ImageRef, registry: u64) -> Result<u6
     let Some(blob) = dup(h.blob, Rights::SAME) else {
         return Err(25);
     };
-    let s = Startup {
-        args: alloc::vec![b"dhcpc".to_vec()],
-        roles: alloc::vec![(Role::NetConfigBlob, 1)],
-        namespace: alloc::vec![(b"/svc".to_vec(), 0)],
-        ..Startup::default()
+    // (a restart is not startup: a refusal fails this one start and the supervisor goes on)
+    let Ok(s) = Startup::with(
+        &[b"dhcpc"],
+        &[],
+        &[(b"/svc", 0)],
+        &[(Role::NetConfigBlob, 1)],
+    ) else {
+        sys::handle_close(blob);
+        sys::handle_close(view.ch);
+        return Err(21);
     };
     let Ok(bytes) = s.encode_inline() else {
+        sys::handle_close(blob);
+        sys::handle_close(view.ch);
         return Err(21);
     };
     match image.spawn(&bytes, &[view.ch, blob]) {
@@ -1153,7 +1169,7 @@ fn rig_mode(h: &Held, parent: u64) -> i32 {
     };
     hs.push(srx);
     hs.push(stx);
-    let Some(msg) = devmgr::encode_claim_pci_reply(0, &h.claim) else {
+    let Ok(msg) = devmgr::encode_claim_pci_reply(0, &h.claim) else {
         return 24;
     };
     if sys::channel_write(parent, msg.as_ptr(), msg.len(), hs.as_ptr(), hs.len()).status != 0 {

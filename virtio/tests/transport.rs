@@ -724,11 +724,10 @@ fn a_vector_the_device_refuses_fails_the_bring_up() {
 
 #[test]
 fn a_vector_map_gives_each_queue_its_entry_or_shares_the_last() {
-    let m = VectorMap {
-        config: 0,
-        queues: vec![1, 2],
-    };
+    let m = VectorMap::new(0, &[1, 2]).unwrap();
     assert_eq!((m.queue(0), m.queue(1), m.queue(5)), (1, 2, 2));
+    assert_eq!(m.queues(), &[1, 2]);
+    assert!(VectorMap::new(0, &[1, 2, 3, 4, 5]).is_none());
     assert_eq!(VectorMap::none().queue(0), 0xffff);
     assert_eq!(VectorMap::none().config, 0xffff);
 }

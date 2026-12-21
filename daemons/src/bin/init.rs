@@ -8,6 +8,7 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use falloc::OrAbort;
 use proto::startup::Role;
 use rt::io;
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
@@ -83,11 +84,13 @@ pub fn app_main() -> i32 {
         }
         (c.a1 as u64, c.a2 as u64)
     };
-    let launcher_startup = proto::startup::Startup {
-        args: alloc::vec![b"launcher".to_vec()],
-        roles: alloc::vec![(Role::ServiceLaunch, 0), (Role::Job, 1)],
-        ..proto::startup::Startup::default()
-    };
+    let launcher_startup = proto::startup::Startup::with(
+        &[b"launcher"],
+        &[],
+        &[],
+        &[(Role::ServiceLaunch, 0), (Role::Job, 1)],
+    )
+    .or_abort("startup message");
     let Ok(lbytes) = launcher_startup.encode_inline() else {
         return 11;
     };
@@ -111,11 +114,13 @@ pub fn app_main() -> i32 {
     if fs_image_dup.status != 0 {
         return 15;
     }
-    let fs_startup = proto::startup::Startup {
-        args: alloc::vec![b"memfsd".to_vec()],
-        roles: alloc::vec![(Role::ServiceFs, 0), (Role::BootImage, 1)],
-        ..proto::startup::Startup::default()
-    };
+    let fs_startup = proto::startup::Startup::with(
+        &[b"memfsd"],
+        &[],
+        &[],
+        &[(Role::ServiceFs, 0), (Role::BootImage, 1)],
+    )
+    .or_abort("startup message");
     let Ok(fbytes) = fs_startup.encode_inline() else {
         return 16;
     };
@@ -139,7 +144,7 @@ pub fn app_main() -> i32 {
         })
     {
         banner.push(' ');
-        banner.push_str(&String::from_utf8_lossy(&e.name));
+        banner.push_str(&String::from_utf8_lossy(e.name));
     }
     banner.push_str("\r\n");
     if io::write_all(serial, banner.as_bytes()).is_err() {
@@ -317,11 +322,18 @@ fn run_program(
         }
         return String::from("run: could not make pipes\r\n");
     };
-    let startup = Startup {
-        args: words.iter().map(|w| w.to_vec()).collect(),
-        roles: alloc::vec![(Role::Stdin, 0), (Role::Stdout, 1)],
-        ..Startup::default()
-    };
+    let mut startup = Startup::default();
+    let mut built =
+        startup.push_role(Role::Stdin, 0).is_ok() && startup.push_role(Role::Stdout, 1).is_ok();
+    for w in words.iter() {
+        built = built && startup.push_arg(w).is_ok();
+    }
+    if !built {
+        for h in [in_w, in_r, out_r, out_w] {
+            sys::handle_close(h);
+        }
+        return String::from("run: out of memory\r\n");
+    }
     let proc = rt::launch::spawn_via(
         launch_ch,
         image_vmo,
@@ -493,11 +505,13 @@ fn console_session(serial: u64, img: &[u8], entries: &[proto::bootimg::Entry]) -
     }
     let (tty_mine, tty_theirs) = (tty.a1 as u64, tty.a2 as u64);
     let (ctl_mine, ctl_theirs) = (ctl_pair.a1 as u64, ctl_pair.a2 as u64);
-    let startup = proto::startup::Startup {
-        args: alloc::vec![b"consoled".to_vec()],
-        roles: alloc::vec![(Role::Serial, 0), (Role::Tty, 1), (Role::ServiceConsole, 2)],
-        ..proto::startup::Startup::default()
-    };
+    let startup = proto::startup::Startup::with(
+        &[b"consoled"],
+        &[],
+        &[],
+        &[(Role::Serial, 0), (Role::Tty, 1), (Role::ServiceConsole, 2)],
+    )
+    .or_abort("startup message");
     let Ok(sbytes) = startup.encode_inline() else {
         return 23;
     };
@@ -546,11 +560,9 @@ fn console_session(serial: u64, img: &[u8], entries: &[proto::bootimg::Entry]) -
                         let out = sys::socket_create();
                         let spawned = (out.status == 0)
                             .then(|| {
-                                let st = proto::startup::Startup {
-                                    args: alloc::vec![b"spin".to_vec()],
-                                    roles: alloc::vec![(Role::Stdout, 0)],
-                                    ..Default::default()
-                                };
+                                let st =
+                                    proto::startup::Startup::of(&[b"spin"], &[(Role::Stdout, 0)])
+                                        .ok()?;
                                 let bytes = st.encode_inline().ok()?;
                                 let out_w = narrow_handle(
                                     out.a2 as u64,
@@ -566,19 +578,23 @@ fn console_session(serial: u64, img: &[u8], entries: &[proto::bootimg::Entry]) -
                             Some(p) => {
                                 let dup = sys::handle_duplicate(p, kill_wait);
                                 txid += 1;
-                                let msg = proto::console::encode(
+                                let hs = [dup.a1 as u64];
+                                let sent = proto::console::encode(
                                     txid,
                                     proto::console::Control::SetForeground,
-                                );
-                                let hs = [dup.a1 as u64];
-                                let w = sys::channel_write(
-                                    ctl_mine,
-                                    msg.as_ptr(),
-                                    msg.len(),
-                                    hs.as_ptr(),
-                                    1,
-                                );
-                                if dup.status != 0 || w.status != 0 {
+                                )
+                                .is_ok_and(|msg| {
+                                    sys::channel_write(
+                                        ctl_mine,
+                                        msg.as_ptr(),
+                                        msg.len(),
+                                        hs.as_ptr(),
+                                        1,
+                                    )
+                                    .status
+                                        == 0
+                                });
+                                if dup.status != 0 || !sent {
                                     sys::process_kill(p, -1);
                                     sys::handle_close(p);
                                     String::from("spin: could not register\n")
@@ -841,8 +857,9 @@ fn sessions_test(
 fn ctl_call(ctl: u64, txid: &mut u32, c: proto::console::Control) -> Option<u32> {
     use rt::sys;
     *txid += 1;
-    let msg = proto::console::encode(*txid, c);
-    if sys::channel_write(ctl, msg.as_ptr(), msg.len(), core::ptr::null(), 0).status != 0 {
+    if !proto::console::encode(*txid, c).is_ok_and(|msg| {
+        sys::channel_write(ctl, msg.as_ptr(), msg.len(), core::ptr::null(), 0).status == 0
+    }) {
         return None;
     }
     let mut rb = [0u8; 16];
@@ -997,12 +1014,13 @@ fn detach_test(serial: u64, image_vmo: u64, img: &[u8], entries: &[proto::bootim
     let mut txid = 0u32;
     let mut call = |op: u16, handle: Option<u64>| -> bool {
         txid += 1;
-        let msg = proto::console::term::encode(txid, op);
         let hs: &[u64] = match &handle {
             Some(h) => core::slice::from_ref(h),
             None => &[],
         };
-        if sys::channel_write(term, msg.as_ptr(), msg.len(), hs.as_ptr(), hs.len()).status != 0 {
+        if !proto::console::term::encode(txid, op).is_ok_and(|msg| {
+            sys::channel_write(term, msg.as_ptr(), msg.len(), hs.as_ptr(), hs.len()).status == 0
+        }) {
             return false;
         }
         if sys::object_wait(term, signals::READABLE, sys::clock_get() + 3000).status != 0 {
@@ -1136,15 +1154,17 @@ fn start_memd(entries: &[proto::bootimg::Entry], image_vmo: u64, services: u64) 
     }
     let (ctl_mine, ctl_theirs) = (ctl.a1 as u64, ctl.a2 as u64);
     let (att_memd, att_sessiond) = (att.a1 as u64, att.a2 as u64);
-    let startup = proto::startup::Startup {
-        args: alloc::vec![b"memd".to_vec()],
-        roles: alloc::vec![
+    let startup = proto::startup::Startup::with(
+        &[b"memd"],
+        &[],
+        &[],
+        &[
             (Role::Resource, 0),
             (Role::MemdControl, 1),
-            (Role::MemdAttach, 2)
+            (Role::MemdAttach, 2),
         ],
-        ..proto::startup::Startup::default()
-    };
+    )
+    .or_abort("startup message");
     let bytes = startup.encode_inline().ok()?;
     let p = bin
         .spawn_in(&bytes, &[res, ctl_theirs, att_memd], services)
@@ -1152,8 +1172,9 @@ fn start_memd(entries: &[proto::bootimg::Entry], image_vmo: u64, services: u64) 
     sys::handle_close(p);
     // the policy first, and its answer, so that it is in force before any session opens its scope
     let flags = if honor { proto::memd::HONOR_OFFERS } else { 0 };
-    let req = proto::memd::encode_request(1, proto::memd::OP_POLICY, &[flags]);
-    if sys::channel_write(ctl_mine, req.as_ptr(), req.len(), core::ptr::null(), 0).status != 0 {
+    if !proto::memd::encode_request(1, proto::memd::OP_POLICY, &[flags]).is_ok_and(|req| {
+        sys::channel_write(ctl_mine, req.as_ptr(), req.len(), core::ptr::null(), 0).status == 0
+    }) {
         return None;
     }
     let w = sys::object_wait(
@@ -1187,7 +1208,10 @@ fn run_sessiond(serial: u64, image_vmo: u64, recovery: bool) -> i32 {
     if total.status != 0 {
         return 4;
     }
-    let Some(entries) = rt::spawn::boot_entries(image_vmo) else {
+    let Some(table) = rt::spawn::boot_entries(image_vmo) else {
+        return 5;
+    };
+    let Some(entries) = table.entries() else {
         return 5;
     };
     let Some(e) = entries.iter().find(|e| e.name == b"bin/sessiond") else {
@@ -1227,27 +1251,22 @@ fn run_sessiond(serial: u64, image_vmo: u64, recovery: bool) -> i32 {
     // The memory policy (T322): `memd`, in the same job, before the session manager. `init` holds its control channel, the only one that may mark a job
     // `oom: kill`, and gives the session manager the attach channel. A machine whose `memd` does not start runs with no memory policy.
     let memd_attach = start_memd(&entries, image_vmo, services.a1 as u64);
-    let startup = proto::startup::Startup {
-        args: alloc::vec![b"sessiond".to_vec()],
-        env: if recovery {
-            alloc::vec![b"RECOVERY=1".to_vec()]
-        } else {
-            Vec::new()
-        },
-        roles: {
-            let mut roles = alloc::vec![
-                (Role::BootImage, 0),
-                (Role::Serial, 1),
-                (Role::Job, 2),
-                (Role::Resource, 3)
-            ];
-            if memd_attach.is_some() {
-                roles.push((Role::MemdAttach, 4));
-            }
-            roles
-        },
-        ..proto::startup::Startup::default()
-    };
+    let mut roles = alloc::vec![
+        (Role::BootImage, 0),
+        (Role::Serial, 1),
+        (Role::Job, 2),
+        (Role::Resource, 3)
+    ];
+    if memd_attach.is_some() {
+        roles.push((Role::MemdAttach, 4));
+    }
+    let startup = proto::startup::Startup::with(
+        &[b"sessiond"],
+        if recovery { &[b"RECOVERY=1"] } else { &[] },
+        &[],
+        &roles,
+    )
+    .or_abort("startup message");
     let Ok(bytes) = startup.encode_inline() else {
         return 53;
     };

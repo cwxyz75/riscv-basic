@@ -24,6 +24,8 @@
 //! `memd`'s scope for this session).
 #![no_std]
 #![no_main]
+// (the heap-probe API is deprecated by FA4 (OD422); this server converts in its own ticket, FA6-FA13, and keeps the probes until then)
+#![allow(deprecated)]
 
 extern crate alloc;
 
@@ -170,7 +172,7 @@ impl Procd {
     fn memd_answered(&mut self, e: Event<()>) {
         self.memd_figures = match e {
             Event::Reply { bytes, handles, .. } => {
-                for h in handles {
+                for &h in handles.iter() {
                     sys::handle_close(h);
                 }
                 proto::memd::decode_reply(&bytes)
@@ -375,38 +377,40 @@ impl Procd {
 
     /// One page of a directory after `cookie`, encoded (`file::encode_entries`) entry by entry with no vector of entries: the root reads one page of
     /// the pids (`proto::procfs`), not every pid. `None` when the heap cannot hold it.
-    fn listing(&self, node: Node, cookie: &[u8], page_bytes: usize) -> Option<(Vec<u8>, usize)> {
+    fn listing(
+        &self,
+        node: Node,
+        cookie: &[u8],
+        page_bytes: usize,
+    ) -> Option<(falloc::FVec<u8>, usize)> {
         match node {
             // (the shortest entry is a one-byte name and its 3 bytes of framing)
             Node::Root => proto::procfs::try_root_listing(
-                &self.entries,
+                |from| {
+                    self.entries
+                        .range((from, core::ops::Bound::Unbounded))
+                        .map(|(pid, _)| *pid)
+                },
                 cookie,
                 page_bytes,
-                &mut proto::reserve_exact,
-            ),
+            )
+            .ok(),
             Node::Pid(_) => {
                 let names: [&[u8]; 3] = [PID_FILES[0].0, PID_FILES[1].0, PID_FILES[2].0];
-                let mut out = Vec::new();
+                let mut out = falloc::FVec::new();
                 let mut n = 0;
                 if let Some(from) = proto::procfs::static_from(&names, cookie) {
                     for name in &names[from..] {
-                        match file::push_entry(
-                            &mut out,
-                            page_bytes,
-                            false,
-                            false,
-                            name,
-                            &mut proto::reserve_exact,
-                        ) {
-                            None => return None,
-                            Some(false) => break,
-                            Some(true) => n += 1,
+                        match file::push_entry(&mut out, page_bytes, false, false, name) {
+                            Err(_) => return None,
+                            Ok(false) => break,
+                            Ok(true) => n += 1,
                         }
                     }
                 }
                 Some((out, n))
             }
-            _ => Some((Vec::new(), 0)),
+            _ => Some((falloc::FVec::new(), 0)),
         }
     }
 
@@ -422,19 +426,18 @@ impl Procd {
             a,
             payload,
         })
-        .try_encode()
+        .encode()
         {
-            // (out of memory for a reply: a short NO_MEMORY, a header alone, and the connection lives)
-            None if !payload.is_empty() => {
-                self.send(rq, txid, rt::abi::status::Status::NoMemory.code(), 0, &[])
-            }
-            None => self.core.close_conn(rq.key),
-            Some(Ok(b)) => {
+            Ok(b) => {
                 if self.core.reply(rq, b, None) == Sent::Closed {
                     while self.core.pop_closed().is_some() {}
                 }
             }
-            Some(Err(_)) => self.core.close_conn(rq.key),
+            // (out of memory for a reply: a short NO_MEMORY, a header alone, and the connection lives)
+            Err(file::FrameError::NoMemory) if !payload.is_empty() => {
+                self.send(rq, txid, rt::abi::status::Status::NoMemory.code(), 0, &[])
+            }
+            Err(_) => self.core.close_conn(rq.key),
         }
     }
 

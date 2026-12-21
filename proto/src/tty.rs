@@ -20,6 +20,9 @@
 //!   queue: when it is full the *oldest* bytes are dropped and counted; once the queue has
 //!   drained, a one-line notice reports the count.
 
+// (`alloc` is named in this module only: FA10 and FA8 convert it, and the crate root no longer declares it)
+extern crate alloc;
+
 use crate::console::mode;
 use alloc::collections::VecDeque;
 use alloc::format;

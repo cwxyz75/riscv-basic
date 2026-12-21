@@ -182,7 +182,7 @@ fn random_histories_of_connect_grow_release_orphan_and_close_match_a_recount() {
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         // a pool of an odd size, so the pressure marks are not round
         let pool = 1_000_003 + rng.next() % 4_000_000;
-        let mut a = Accounts::new(pool_limits(pool));
+        let mut a = Accounts::new(pool_limits(pool)).unwrap();
         let mut pressure = Budget::compute(256 << 20, pool).pressure();
         assert!(!pressure.is_on());
         let mut p_model = false;
@@ -192,9 +192,7 @@ fn random_histories_of_connect_grow_release_orphan_and_close_match_a_recount() {
             match rng.next() % 8 {
                 // a client arrives: an account with no limit of its own
                 0 => {
-                    let id = a
-                        .open(&mut svc::Always, svc::ROOT, client_limits())
-                        .unwrap();
+                    let id = a.open(svc::ROOT, client_limits()).unwrap();
                     accounts.push(Some(id));
                 }
                 // connect: the stream's fixed cost and its buffers, together, or nothing
@@ -313,13 +311,10 @@ fn random_histories_of_connect_grow_release_orphan_and_close_match_a_recount() {
 #[test]
 fn no_account_has_a_count_and_the_pool_is_shared() {
     let pool = 1u64 << 20;
-    let mut a = Accounts::new(pool_limits(pool));
+    let mut a = Accounts::new(pool_limits(pool)).unwrap();
     let mut ids = vec![];
     for _ in 0..100 {
-        ids.push(
-            a.open(&mut svc::Always, svc::ROOT, client_limits())
-                .unwrap(),
-        );
+        ids.push(a.open(svc::ROOT, client_limits()).unwrap());
     }
     let each = 1_024;
     // one account alone may take the whole pool (no limit of its own)

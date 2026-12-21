@@ -302,7 +302,9 @@ impl Console {
     /// Push an event to the owner (best effort: a full or dead channel loses it).
     fn event(&self, e: ctl::Event) {
         if let Some(ch) = self.ctl_ch {
-            let bytes = ctl::encode_event(e);
+            let Ok(bytes) = ctl::encode_event(e) else {
+                return;
+            };
             sys::channel_write(ch, bytes.as_ptr(), bytes.len(), core::ptr::null(), 0);
         }
     }

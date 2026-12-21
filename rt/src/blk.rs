@@ -159,7 +159,7 @@ pub struct BlkDevice {
     scratch: [u8; BLOCK],
     /// The channel's calls: the request and reply buffers, kept from call to call.
     txid: u32,
-    req: Vec<u8>,
+    req: falloc::FVec<u8>,
     rx: Vec<u8>,
 }
 
@@ -220,7 +220,7 @@ impl BlkDevice {
             dead: false,
             scratch: [0; BLOCK],
             txid: 2,
-            req: Vec::with_capacity(blk::REQ_HEADER + BLOCK),
+            req: falloc::FVec::try_with_capacity(blk::REQ_HEADER + BLOCK).ok()?,
             rx: alloc::vec![0u8; REPLY_MAX],
         })
     }
@@ -432,7 +432,8 @@ impl BlkDevice {
             txid: self.txid,
             op,
         }
-        .encode_into(&mut self.req);
+        .encode_into(&mut self.req)
+        .map_err(|_| DevError::Io)?;
         let n = match channel_call(self.ch, &self.req, &[], &mut self.rx, &mut []) {
             Ok(n) => n,
             Err(st) => {
@@ -473,7 +474,10 @@ fn request(
     got: &mut [u64],
 ) -> Option<usize> {
     let bytes = blk::Request { txid, op }.encode();
-    let Ok(n) = channel_call(ch, &bytes, send, reply, got) else {
+    let Ok(n) = bytes
+        .map_err(|_| ())
+        .and_then(|b| channel_call(ch, &b, send, reply, got).map_err(|_| ()))
+    else {
         for &h in send {
             sys::handle_close(h);
         }

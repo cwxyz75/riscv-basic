@@ -368,16 +368,16 @@ impl Roots {
 /// before any other message the helper protocols put on the channel.
 #[cfg_attr(feature = "interactive", allow(dead_code))]
 pub fn send_roots(end: &KernelEnd, roots: Roots) -> Result<(), Status> {
-    let msg = proto::startup::Startup {
-        args: Vec::new(),
-        env: Vec::new(),
-        namespace: Vec::new(),
-        roles: Roots::roles(0).to_vec(),
-    }
-    .encode_inline();
-    let Ok(msg) = msg else {
-        roots.discard();
-        return Err(Status::InvalidArgs);
+    // (the message is built with fallible calls: a machine out of memory refuses the start, it does not abort the kernel)
+    let msg = proto::startup::Startup::of(&[], &Roots::roles(0))
+        .map_err(|_| Status::NoMemory)
+        .and_then(|s| s.encode_inline().map_err(|_| Status::NoMemory));
+    let msg = match msg {
+        Ok(m) => m,
+        Err(e) => {
+            roots.discard();
+            return Err(e);
+        }
     };
     match end.write_handles(&msg, &roots.handles()) {
         Ok(()) => Ok(()),

@@ -1,6 +1,7 @@
 //! Asking the heap before a tree grows. `BTreeMap` cannot report a refused allocation, so the owner of a connection (netd) gives the core a
 //! probe of its heap, and the places where the stack's own tables grow ask it first (the shape of `svc::tree_ask`: the nodes one insert may
 //! allocate, held at once). A refusal is an ordinary outcome of the call (a dropped segment, a refused open), never an abort.
+#![allow(deprecated)] // (the probe `Room` and `tree_ask` go with the conversion of the network stack, FA10-FA13)
 use svc::Room;
 
 /// `room(size, count)`: can the heap take `count` blocks of `size` bytes at once? A plain function, so that it is `Copy` and carries no state

@@ -154,10 +154,18 @@ pub fn read() -> Result<Env, EnvError> {
 /// charged to `job` (0: the caller's own job; a handle with MANAGE: the new program's), so a program's arguments are charged to the program that has them.
 /// Every builder of a message that carries a program's arguments calls this. On error `handles` are not touched (the caller still owns them) and nothing
 /// is left behind; the error is a status (a `proto::startup` refusal is `INVALID_ARGS`, `-4`).
-pub fn pack(startup: &Startup, handles: Vec<u64>, job: u64) -> Result<(Vec<u8>, Vec<u64>), i32> {
-    let enc = startup
-        .encode_with_handles(handles.len())
-        .map_err(|_| Status::InvalidArgs.code())?;
+pub fn pack(
+    startup: &Startup,
+    handles: Vec<u64>,
+    job: u64,
+) -> Result<(falloc::FVec<u8>, Vec<u64>), i32> {
+    let enc = startup.encode_with_handles(handles.len()).map_err(|e| {
+        if e == StartupError::NoMemory {
+            Status::NoMemory.code()
+        } else {
+            Status::InvalidArgs.code()
+        }
+    })?;
     match enc {
         Encoded::Inline(bytes) => Ok((bytes, handles)),
         Encoded::Split { head, strings } => {

@@ -169,8 +169,10 @@ pub fn app_main() -> i32 {
     };
     // claim the clock device (none: the service still runs, with quality Unset)
     let mut rtc = false;
-    let req = devmgr::encode_claim_rtc(1, 0);
-    if sys::channel_write(devmgr_ch, req.as_ptr(), req.len(), core::ptr::null(), 0).status == 0 {
+    let sent = devmgr::encode_claim_rtc(1, 0).is_ok_and(|req| {
+        sys::channel_write(devmgr_ch, req.as_ptr(), req.len(), core::ptr::null(), 0).status == 0
+    });
+    if sent {
         let w = sys::object_wait(
             devmgr_ch,
             rt::abi::signals::READABLE,

@@ -378,7 +378,7 @@ impl Rngd {
 
     /// A reply with `status` and no bytes.
     fn reply_status(&mut self, rq: Req, txid: u32, status: i32) {
-        match pr::try_encode_reply(txid, status, &[], &mut proto::reserve_exact) {
+        match pr::try_encode_reply(txid, status, &[]) {
             Some(b) => {
                 let _ = self.core.reply(rq, b, None);
             }
@@ -391,14 +391,14 @@ impl Rngd {
     fn serve(&mut self, rq: Req, txid: u32, n: usize) {
         let mut out: Vec<u8> = Vec::new();
         let reply = if out.try_reserve_exact(n).is_err() {
-            pr::try_encode_reply(txid, pr::status::NO_MEMORY, &[], &mut proto::reserve_exact)
+            pr::try_encode_reply(txid, pr::status::NO_MEMORY, &[])
         } else {
             out.resize(n, 0);
             let r = if self.drbg.fill(&mut out) {
                 self.served += n as u64;
-                pr::try_encode_reply(txid, pr::status::OK, &out, &mut proto::reserve_exact)
+                pr::try_encode_reply(txid, pr::status::OK, &out)
             } else {
-                pr::try_encode_reply(txid, pr::status::NOT_SEEDED, &[], &mut proto::reserve_exact)
+                pr::try_encode_reply(txid, pr::status::NOT_SEEDED, &[])
             };
             out.fill(0);
             r
@@ -454,12 +454,7 @@ impl Service for Rngd {
         let (txid, n) = match pr::decode_request(msg) {
             Ok(x) => x,
             Err(Some(t)) => {
-                match pr::try_encode_reply(
-                    t,
-                    pr::status::BAD_REQUEST,
-                    &[],
-                    &mut proto::reserve_exact,
-                ) {
+                match pr::try_encode_reply(t, pr::status::BAD_REQUEST, &[]) {
                     Some(b) => {
                         let _ = self.core.reply(rq, b, None);
                     }
@@ -598,7 +593,7 @@ pub fn app_main() -> i32 {
 /// Claim the entropy device on our bound connection (for the job we run in) and bring it up; `None` if there is none or it does not
 /// work.
 fn claim_device(devmgr_ch: u64) -> Option<Device> {
-    let req = devmgr::encode_claim_rng(1, 0);
+    let req = devmgr::encode_claim_rng(1, 0).ok()?;
     if sys::channel_write(devmgr_ch, req.as_ptr(), req.len(), core::ptr::null(), 0).status != 0 {
         return None;
     }
@@ -625,7 +620,7 @@ fn claim_device(devmgr_ch: u64) -> Option<Device> {
         }
     };
     let c = match devmgr::decode_claim_pci_reply(&b[..n]) {
-        Some((1, devmgr::Status::Ok, Some(c)))
+        Ok((1, devmgr::Status::Ok, Some(c)))
             if nh == c.handles()
                 && c.dma_pages.len() == 2
                 && (c.vendor, c.device) == (0x1af4, 0x1044) =>

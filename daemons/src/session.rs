@@ -35,7 +35,7 @@ pub fn load_profiles(img: &[u8], entries: &[proto::bootimg::Entry]) -> Vec<Loade
         .iter()
         .filter(|e| e.name.starts_with(b"etc/profiles/") && e.name.ends_with(b".json"))
     {
-        let Some(bytes) = image_entry(img, entries, &e.name) else {
+        let Some(bytes) = image_entry(img, entries, e.name) else {
             continue;
         };
         let text = String::from_utf8_lossy(bytes).into_owned();
@@ -43,7 +43,7 @@ pub fn load_profiles(img: &[u8], entries: &[proto::bootimg::Entry]) -> Vec<Loade
             Ok(p) => out.push(Loaded { profile: p, text }),
             Err(err) => {
                 rt::sys::debug_write(
-                    alloc::format!("sessiond: {}: {err}\n", String::from_utf8_lossy(&e.name))
+                    alloc::format!("sessiond: {}: {err}\n", String::from_utf8_lossy(e.name))
                         .as_bytes(),
                 );
             }
@@ -162,9 +162,10 @@ fn open_scope(attach: u64, session: u64, apps: u64) -> Option<(u64, u64)> {
     }
     let hs = hs.map(|h| h.unwrap_or(0));
     let txid = ATTACH_TXID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    let req = pm::encode_request(txid, pm::OP_SCOPE, &[1]);
     // (the handles go with the request; a failed call leaves them with this one)
-    if sys::channel_write(attach, req.as_ptr(), req.len(), hs.as_ptr(), hs.len()).status != 0 {
+    if !pm::encode_request(txid, pm::OP_SCOPE, &[1]).is_ok_and(|req| {
+        sys::channel_write(attach, req.as_ptr(), req.len(), hs.as_ptr(), hs.len()).status == 0
+    }) {
         for h in hs {
             sys::handle_close(h);
         }
@@ -320,13 +321,12 @@ pub fn start_stack(
             }
             return Err(31);
         };
-        let st = Startup {
-            args: alloc::vec![name.to_vec()],
-            roles,
-            // (the services that log their start-up to the serial line stay quiet in a user's session)
-            env: [alloc::vec![b"QUIET=1".to_vec()], extra].concat(),
-            ..Startup::default()
-        };
+        // (the services that log their start-up to the serial line stay quiet in a user's session)
+        let mut st = Startup::of(&[name], &roles).map_err(|_| 32)?;
+        st.push_env(b"QUIET=1").map_err(|_| 32)?;
+        for e in &extra {
+            st.push_env(e).map_err(|_| 32)?;
+        }
         let Ok(bytes) = st.encode_inline() else {
             return Err(32);
         };
@@ -600,8 +600,9 @@ pub fn start_stack(
         }
         // the clock service is a second client of the device manager
         let (cd_mine, cd_theirs) = chan().ok()?;
-        let req = proto::devmgr::encode_connect(1);
-        if sys::channel_write(dm_mine, req.as_ptr(), req.len(), &cd_theirs, 1).status != 0 {
+        if !proto::devmgr::encode_connect(1).is_ok_and(|req| {
+            sys::channel_write(dm_mine, req.as_ptr(), req.len(), &cd_theirs, 1).status == 0
+        }) {
             return None;
         }
         if sys::object_wait(dm_mine, rt::abi::signals::READABLE, sys::clock_get() + 3000).status
@@ -899,16 +900,13 @@ pub fn start_authd(
     if image.status != 0 {
         return None;
     }
-    let startup = proto::startup::Startup {
-        args: alloc::vec![b"authd".to_vec()],
-        env: if recovery {
-            alloc::vec![b"RECOVERY=1".to_vec()]
-        } else {
-            Vec::new()
-        },
-        roles: alloc::vec![(Role::ServiceAuth, 0), (Role::BootImage, 1)],
-        ..proto::startup::Startup::default()
-    };
+    let startup = proto::startup::Startup::with(
+        &[b"authd"],
+        if recovery { &[b"RECOVERY=1"] } else { &[] },
+        &[],
+        &[(Role::ServiceAuth, 0), (Role::BootImage, 1)],
+    )
+    .ok()?;
     let bytes = startup.encode_inline().ok()?;
     rt::spawn::spawn(bin, &bytes, &[theirs, image.a1 as u64]).ok()?;
     Some(Authd {

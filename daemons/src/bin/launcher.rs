@@ -15,6 +15,8 @@
 //! (MANAGE and TRANSFER only), for the asker to name as the payer of what it reads on the program's behalf.
 #![no_std]
 #![no_main]
+// (the heap-probe API is deprecated by FA4 (OD422); this server converts in its own ticket, FA6-FA13, and keeps the probes until then)
+#![allow(deprecated)]
 
 extern crate alloc;
 

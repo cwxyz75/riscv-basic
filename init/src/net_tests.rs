@@ -57,12 +57,12 @@ fn spawn_prog_env(
         offset: off,
         len,
     };
-    let s = Startup {
-        args: args.iter().map(|a| a.to_vec()).collect(),
-        roles,
+    let s = crate::startup_of_vecs(
+        args.iter().map(|a| a.to_vec()).collect(),
         env,
-        ..Startup::default()
-    };
+        vec![],
+        roles,
+    );
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     image.spawn_in(&bytes, handles, job).map_err(|e| {
         let mut d = Detail::new();
@@ -113,7 +113,7 @@ fn rngd_job_and_conn(parent: u64, mine: u64, txid: u32) -> Result<(u64, u64), De
 
 /// `Connect` on `mine` with `hs` (the new client's end, and a job to bind it to if any): the manager's answer.
 fn connect_with(mine: u64, txid: u32, hs: &[u64]) -> Result<proto::devmgr::Status, Detail> {
-    let req = proto::devmgr::encode_connect(txid);
+    let req = proto::devmgr::encode_connect(txid).unwrap();
     ensure_eq!(
         st(sys::channel_write(
             mine,
@@ -190,7 +190,7 @@ fn start_mgr(res: u64, bi: u64, mj: u64) -> Result<(u64, u64, u64), Detail> {
         mj,
     )?;
     let (sup_end, mgr_end) = channel()?;
-    let req = proto::devmgr::encode_connect(1);
+    let req = proto::devmgr::encode_connect(1).unwrap();
     ensure_eq!(
         st(sys::channel_write(
             mine,
@@ -627,7 +627,7 @@ fn start_full_env(
         mj,
     )?;
     let (sup_dm, mgr_end) = channel()?;
-    let req = proto::devmgr::encode_connect(1);
+    let req = proto::devmgr::encode_connect(1).unwrap();
     ensure_eq!(
         st(sys::channel_write(
             mine,
@@ -658,11 +658,7 @@ fn start_full_env(
         len,
     };
     let (reg_mine, reg_theirs) = channel()?;
-    let s = Startup {
-        args: vec![b"registryd".to_vec()],
-        roles: vec![(Role::ServiceRegistry, 0)],
-        ..Startup::default()
-    };
+    let s = Startup::with(&[b"registryd"], &[], &[], &[(Role::ServiceRegistry, 0)]).unwrap();
     let reg = image
         .spawn_in(
             &s.encode_inline().map_err(|_| msg_at(line!()))?,
@@ -1083,11 +1079,11 @@ pub fn net_device_cannot_write_the_transmit_pool() -> Outcome {
             "the driver's eight handles and the stack's two pool views"
         );
         let (_, status, c) =
-            proto::devmgr::decode_claim_pci_reply(&b[..r.a1]).ok_or_else(|| msg_at(line!()))?;
+            proto::devmgr::decode_claim_pci_reply(&b[..r.a1]).map_err(|_| msg_at(line!()))?;
         ensure_eq!(status, proto::devmgr::Status::Ok, "the claim");
         let c = c.ok_or_else(|| msg_at(line!()))?;
         ensure_eq!(
-            (c.vendor, c.device, c.dma_pages.clone()),
+            (c.vendor, c.device, c.dma_pages.to_vec()),
             (0x1af4, 0x1041, vec![2, 64, 64]),
             "virtio-net-pci, with its queue memory and two pools"
         );
@@ -2977,11 +2973,7 @@ pub fn rng_seeds_through_the_iommu() -> Outcome {
         };
         let (reg_mine, reg_theirs) = channel()?;
         reg_ch = reg_mine;
-        let s = Startup {
-            args: vec![b"registryd".to_vec()],
-            roles: vec![(Role::ServiceRegistry, 0)],
-            ..Startup::default()
-        };
+        let s = Startup::with(&[b"registryd"], &[], &[], &[(Role::ServiceRegistry, 0)]).unwrap();
         let reg = image
             .spawn_in(
                 &s.encode_inline().map_err(|_| msg_at(line!()))?,
@@ -2994,7 +2986,7 @@ pub fn rng_seeds_through_the_iommu() -> Outcome {
         let rng_pub = root.clone_conn(prt::ALL).map_err(|e| msg_e(e, line!()))?;
         // ClaimRng is only for a connection bound to the driver's job, and names no job: on our unbound connection it is refused
         // with no handle and with a job of the claimant's choosing (which is how a driver would name a side job to escape the limits)
-        let req = proto::devmgr::encode_claim_rng(3, 0);
+        let req = proto::devmgr::encode_claim_rng(3, 0).unwrap();
         sys::channel_write(mine, req.as_ptr(), req.len(), core::ptr::null(), 0);
         ensure_eq!(
             devmgr_status(mine, 3)?,
@@ -3005,8 +2997,8 @@ pub fn rng_seeds_through_the_iommu() -> Outcome {
         let (scratch, bound) = rngd_job_and_conn(sj, mine, 4)?;
         let refused = (|| -> Outcome {
             for (txid, req) in [
-                (1u32, proto::devmgr::encode_claim_rng(1, 0)),
-                (2, proto::devmgr::encode_claim_pci(2, RNG_RID)),
+                (1u32, proto::devmgr::encode_claim_rng(1, 0).unwrap()),
+                (2, proto::devmgr::encode_claim_pci(2, RNG_RID).unwrap()),
             ] {
                 let side = job(sj, u64::MAX, u64::MAX, u64::MAX)?;
                 if sys::channel_write(bound, req.as_ptr(), req.len(), &side, 1).status != 0 {
@@ -3183,17 +3175,17 @@ pub fn c_sockets_over_the_stack() -> Outcome {
         };
         let (out_mine, out_theirs) = socket()?;
         let svc_view = f.view(b"net")?;
-        let s = Startup {
-            args: vec![b"ctest".to_vec(), b"sockets".to_vec()],
-            namespace: vec![(b"/svc".to_vec(), 1)],
-            roles: vec![(Role::Stdout, 0)],
+        let s = crate::startup_of_vecs(
+            vec![b"ctest".to_vec(), b"sockets".to_vec()],
             // (the harness's scripted DNS server, when this boot has one: T195; without it `getaddrinfo` asks the configured server and the
             // test takes its EAI_AGAIN branch)
-            env: host_fixture(1)
+            host_fixture(1)
                 .map(|p| alloc::format!("RESOLVER=10.0.2.2:{p}").into_bytes())
                 .into_iter()
                 .collect(),
-        };
+            vec![(b"/svc".to_vec(), 1)],
+            vec![(Role::Stdout, 0)],
+        );
         let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
         let p = image
             .spawn(&bytes, &[out_theirs, svc_view.ch])
@@ -3346,12 +3338,12 @@ fn spawn_with_svc(
         namespace.push((n, 2 + i as u32));
         handles.push(h);
     }
-    let s = Startup {
-        args: args.iter().map(|a| a.to_vec()).collect(),
+    let s = crate::startup_of_vecs(
+        args.iter().map(|a| a.to_vec()).collect(),
+        vec![],
         namespace,
-        roles: vec![(Role::Stdout, 0)],
-        ..Startup::default()
-    };
+        vec![(Role::Stdout, 0)],
+    );
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn(&bytes, &handles).map_err(|e| {
         let mut d = Detail::new();

@@ -31,6 +31,8 @@ pub mod name;
 #[cfg(feature = "heap")]
 pub mod net;
 #[cfg(feature = "heap")]
+pub mod paths;
+#[cfg(feature = "heap")]
 pub mod pipeline;
 pub mod random;
 pub mod resolve;

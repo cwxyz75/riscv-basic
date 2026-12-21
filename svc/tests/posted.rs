@@ -10,7 +10,7 @@ fn steps(n: u32) -> u64 {
     for i in 0..n {
         let before = p.ops();
         let c = p.fresh_cookie();
-        p.insert(c, i);
+        p.insert(c, i).unwrap();
         worst = worst.max(p.ops() - before);
         cookies.push(c);
     }
@@ -19,7 +19,7 @@ fn steps(n: u32) -> u64 {
         if let Some(v) = p.take(c) {
             let before = p.ops();
             let c2 = p.fresh_cookie();
-            p.insert(c2, v);
+            p.insert(c2, v).unwrap();
             worst = worst.max(p.ops() - before);
             let before = p.ops();
             p.take(c2);
@@ -42,13 +42,13 @@ fn a_post_and_a_take_cost_the_same_at_any_size() {
 fn a_cookie_is_never_a_live_one_and_never_zero_across_the_wrap() {
     let mut p: PostedSet<()> = PostedSet::new();
     p.set_next(u32::MAX - 1);
-    p.insert(u32::MAX, ());
-    p.insert(1, ());
-    p.insert(2, ());
+    p.insert(u32::MAX, ()).unwrap();
+    p.insert(1, ()).unwrap();
+    p.insert(2, ()).unwrap();
     let mut got = vec![];
     for _ in 0..3 {
         let c = p.fresh_cookie();
-        p.insert(c, ());
+        p.insert(c, ()).unwrap();
         got.push(c);
     }
     assert_eq!(

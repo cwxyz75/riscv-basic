@@ -6,6 +6,10 @@ description = "OS track: the mount table of FS-SPEC section 6 (step 5e): parse /
 
 [dependencies]
 names = { path = "../names" }
+falloc = { path = "../falloc" }
+
+[dev-dependencies]
+failalloc = { path = "../failalloc" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

@@ -25,10 +25,8 @@
     )
 )]
 
-extern crate alloc;
-
-use alloc::vec::Vec;
 use core::sync::atomic::{fence, Ordering};
+use falloc::{FVec, NoMemory, Reserved};
 
 /// Device status bits (VIRTIO 1.x, 2.1).
 pub mod status {
@@ -110,31 +108,59 @@ pub enum Error {
     /// The device did not take an MSI-X vector: `config_msix_vector` (`queue` None) or queue `queue`'s `queue_msix_vector` read back
     /// something other than what was written (VIRTIO 1.x 4.1.5.1.2: a device that cannot map an event reads back `NO_VECTOR`).
     VectorRefused { queue: Option<u16>, vector: u16 },
+    /// The heap could not hold what the queue keeps (FA4).
+    NoMemory,
+}
+
+impl From<NoMemory> for Error {
+    fn from(_: NoMemory) -> Error {
+        Error::NoMemory
+    }
 }
 
 /// Which MSI-X table entry each event of a device is mapped to (VIRTIO 1.x 4.1.5.1.2), given by the driver's caller from what its
 /// supervisor granted: the configuration change, and the queues. A queue past the end of `queues` shares the last entry; with no
 /// entry at all, or [`NO_VECTOR`], the event is not mapped (a polling driver).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VectorMap {
     pub config: u16,
-    pub queues: Vec<u16>,
+    queues: [u16; MAX_QUEUE_VECTORS],
+    queue_count: usize,
 }
+
+/// The most queue vectors a [`VectorMap`] holds (the devices of this system have at most two queues; the plan of a driver class asks for
+/// at most three interrupts, the configuration change included).
+pub const MAX_QUEUE_VECTORS: usize = 4;
 
 impl VectorMap {
     /// Nothing mapped: the driver polls.
     pub fn none() -> VectorMap {
         VectorMap {
             config: NO_VECTOR,
-            queues: Vec::new(),
+            queues: [NO_VECTOR; MAX_QUEUE_VECTORS],
+            queue_count: 0,
         }
+    }
+
+    /// The configuration change on entry `config`, queue `n` on entry `queues[n]`; `None` if there are more than [`MAX_QUEUE_VECTORS`] queues.
+    pub fn new(config: u16, queues: &[u16]) -> Option<VectorMap> {
+        let mut m = VectorMap::none();
+        m.config = config;
+        m.queues.get_mut(..queues.len())?.copy_from_slice(queues);
+        m.queue_count = queues.len();
+        Some(m)
+    }
+
+    /// The entries of the queues, in queue order.
+    pub fn queues(&self) -> &[u16] {
+        self.queues.get(..self.queue_count).unwrap_or(&[])
     }
 
     /// The entry queue `q` is mapped to.
     pub fn queue(&self, q: u16) -> u16 {
-        self.queues
-            .get(usize::from(q))
-            .or(self.queues.last())
+        let all = self.queues();
+        all.get(usize::from(q))
+            .or(all.last())
             .copied()
             .unwrap_or(NO_VECTOR)
     }
@@ -228,7 +254,7 @@ pub struct PciTransport<R: Regs> {
     pub regs: R,
     pub at: PciLocations,
     /// Queue `q`'s notification offset, read when it was set up (VIRTIO 1.x 4.1.4.4: `queue_notify_off * multiplier`).
-    notify_off: Vec<(u16, u64)>,
+    notify_off: FVec<(u16, u64)>,
 }
 
 impl<R: Regs> PciTransport<R> {
@@ -236,7 +262,7 @@ impl<R: Regs> PciTransport<R> {
         PciTransport {
             regs,
             at,
-            notify_off: Vec::new(),
+            notify_off: FVec::new(),
         }
     }
 
@@ -342,8 +368,10 @@ impl<R: Regs> Transport for PciTransport<R> {
         {
             return Err(Error::NotifyOutside(q));
         }
-        self.notify_off.retain(|(n, _)| *n != q);
-        self.notify_off.push((q, off));
+        match self.notify_off.iter_mut().find(|(n, _)| *n == q) {
+            Some(slot) => slot.1 = off,
+            None => self.notify_off.try_push((q, off))?,
+        }
         self.regs.write16(self.c(common::QUEUE_ENABLE), 1);
         Ok(())
     }
@@ -493,31 +521,38 @@ pub struct Buf {
 }
 
 /// A split virtqueue, driver side. The free list and what is in flight are kept here, never read back from memory the device can
-/// write.
+/// write. A chain is a list of descriptors linked **backwards** in the driver's own table (`prev`), from its last descriptor to its
+/// head, so that adding and finishing a chain allocate nothing: the tables are made once, with the queue.
 pub struct SplitQueue {
     pub layout: Layout,
     /// The queue memory's I/O address (`iodomain_map`'s answer for it).
     pub io_base: u64,
-    free: Vec<u16>,
-    /// For each descriptor that heads a chain in flight: the chain's descriptors.
-    in_flight: Vec<Option<Vec<u16>>>,
+    free: FVec<u16>,
+    /// For each descriptor that heads a chain in flight: the chain's last descriptor.
+    in_flight: FVec<Option<u16>>,
+    /// For each descriptor of a chain in flight but its head: the descriptor before it.
+    prev: FVec<u16>,
     next_avail: u16,
     last_used: u16,
 }
 
 impl SplitQueue {
     /// A queue of `size` at I/O address `io_base`, over memory of `mem_bytes` bytes (which the caller zeroed); `NoRoom` if the
-    /// layout does not fit.
+    /// layout does not fit, `NoMemory` if the heap cannot hold its three tables (all made here, none later).
     pub fn new(size: u16, io_base: u64, mem_bytes: u64) -> Result<SplitQueue, Error> {
         let layout = Layout::new(size)?;
         if layout.bytes > mem_bytes {
             return Err(Error::NoRoom);
         }
+        let free = FVec::try_collect((0..size).rev())?;
+        let in_flight = FVec::try_collect((0..size).map(|_| None))?;
+        let prev = FVec::try_collect((0..size).map(|_| 0))?;
         Ok(SplitQueue {
             layout,
             io_base,
-            free: (0..size).rev().collect(),
-            in_flight: (0..size).map(|_| None).collect(),
+            free,
+            in_flight,
+            prev,
             next_avail: 0,
             last_used: 0,
         })
@@ -543,13 +578,17 @@ impl SplitQueue {
         if chain.is_empty() || chain.len() > self.free.len() {
             return Err(Error::NoRoom);
         }
-        let mut ids = Vec::with_capacity(chain.len());
-        for _ in chain {
-            ids.push(self.free.pop().ok_or(Error::NoRoom)?);
-        }
-        for (k, b) in chain.iter().enumerate() {
-            let id = ids.get(k).copied().unwrap_or(0);
-            let next = ids.get(k.wrapping_add(1)).copied();
+        // (the room was counted above: every pop finds a descriptor, and the table of links is as long as the queue)
+        let head = self.free.pop().ok_or(Error::NoRoom)?;
+        let mut id = head;
+        let mut last = head;
+        let mut left = chain.iter().peekable();
+        while let Some(b) = left.next() {
+            let next = if left.peek().is_some() {
+                Some(self.free.pop().ok_or(Error::NoRoom)?)
+            } else {
+                None
+            };
             let mut flags = if b.device_writes { desc::WRITE } else { 0 };
             if next.is_some() {
                 flags |= desc::NEXT;
@@ -559,8 +598,14 @@ impl SplitQueue {
             mem.write32(d.wrapping_add(8), b.len);
             mem.write16(d.wrapping_add(12), flags);
             mem.write16(d.wrapping_add(14), next.unwrap_or(0));
+            if let Some(n) = next {
+                if let Some(p) = self.prev.get_mut(usize::from(n)) {
+                    *p = id;
+                }
+                id = n;
+            }
+            last = id;
         }
-        let head = ids.first().copied().unwrap_or(0);
         mem.write16(
             self.layout.avail_flags(),
             if interrupt { 0 } else { AVAIL_F_NO_INTERRUPT },
@@ -572,7 +617,7 @@ impl SplitQueue {
         mem.write16(self.layout.avail_idx(), self.next_avail);
         fence(Ordering::SeqCst);
         if let Some(slot) = self.in_flight.get_mut(usize::from(head)) {
-            *slot = Some(ids);
+            *slot = Some(last);
         }
         Ok(head)
     }
@@ -590,13 +635,21 @@ impl SplitQueue {
         let id = mem.read32(e);
         let len = mem.read32(e.wrapping_add(4));
         self.last_used = self.last_used.wrapping_add(1);
-        let chain = u16::try_from(id)
-            .ok()
-            .and_then(|i| self.in_flight.get_mut(usize::from(i)))
+        let head = u16::try_from(id).map_err(|_| Error::BadUsed(id))?;
+        let last = self
+            .in_flight
+            .get_mut(usize::from(head))
             .and_then(Option::take)
             .ok_or(Error::BadUsed(id))?;
-        self.free.extend(chain.iter().rev());
-        Ok(Some((id as u16, len)))
+        // (the chain's descriptors, last to head: the free list takes them in that order, so the head is the next one given out; the room is
+        // the queue's own, which the chain came from, so the pushes cannot be refused)
+        let mut at = last;
+        while at != head {
+            self.free.try_push(at).reserved();
+            at = self.prev.get(usize::from(at)).copied().unwrap_or(head);
+        }
+        self.free.try_push(head).reserved();
+        Ok(Some((head, len)))
     }
 }
 
