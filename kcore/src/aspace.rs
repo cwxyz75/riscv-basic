@@ -1002,19 +1002,18 @@ fn note_writable_gone(
 /// A VMO's parent: the node it inherits unwritten pages from, and where its page 0 sits in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Link {
-    /// The parent's id: never 0 (an id's low bits are its slot + 1), so that `Option<Link>` has a niche and a VMO's slot keeps its size (KT13, `record_bytes`).
+    /// The parent's id: never 0 (an id's low bits are its slot + 1), so that `Option<Link>` has a niche and a VMO's slot keeps its size (KT13; held by the size assertion on `Vmo` below the region's).
     id: core::num::NonZeroU64,
     offset: u64,
 }
 
 impl Link {
-    /// The link to node `id` (a real id: never 0), page 0 of this node at `offset` in it.
-    fn new(id: u64, offset: u64) -> Link {
-        debug_assert!(id != 0, "a link to no node");
-        Link {
-            id: core::num::NonZeroU64::new(id).unwrap_or(core::num::NonZeroU64::MIN),
+    /// The link to node `id`, page 0 of this node at `offset` in it. `None` for id 0, which no node has (an id's low bits are its slot + 1).
+    fn new(id: u64, offset: u64) -> Option<Link> {
+        Some(Link {
+            id: core::num::NonZeroU64::new(id)?,
             offset,
-        }
+        })
     }
 }
 
@@ -7699,7 +7698,11 @@ impl Vmos {
                     v.children.insert(place, child).reserved();
                     v.refs = v.refs.saturating_add(1);
                 }
-                Link::new(source, offset)
+                // (a source that is no node: the caller found it)
+                let Some(l) = Link::new(source, offset) else {
+                    return;
+                };
+                l
             }
             ChildMode::Snapshot => {
                 let Some(l) = self.snapshot_link(jobs, (child, source), (offset, pages)) else {
@@ -7754,7 +7757,7 @@ impl Vmos {
                 "a staged child reached the hidden path (`child_settle` goes first)"
             );
             let hidden = self.snapshot_hidden(jobs, child, source)?;
-            Some(Link::new(hidden, offset))
+            Link::new(hidden, offset)
         }
     }
 
@@ -7810,7 +7813,7 @@ impl Vmos {
             }
         }
         if let Some(mut v) = Self::vmo_in(&mut self.slots, source) {
-            v.set_parent(Some(Link::new(hidden, 0)));
+            v.set_parent(Link::new(hidden, 0));
             v.had_parent = true;
             v.set_inherit(pages);
         }
@@ -8648,6 +8651,10 @@ impl Vmos {
             self.node_retired(node);
         }
         if let Some(src) = source {
+            debug_assert!(
+                self.vmo(src.get()).is_some_and(|f| f.file.is_some()),
+                "the file of a counted copy is gone or has no record"
+            );
             self.file_out_drop(src.get(), Hold { exec, write: false });
         }
     }
@@ -11621,6 +11628,8 @@ impl PermBits {
 
 // (a region holds its VMO's `VmoRef`, id and uid (OD415), so it is 64 bytes, not the 56 it was, and `REGION_RECORD_BYTES` follows from the types: 408 to 664, the size class of a chunk of its map moved)
 const _: () = assert!(core::mem::size_of::<Region>() <= 64);
+// (a VMO's slot keeps its size, KT13: `out_file` and the `Option<Link>` niche made room for the file a private copy is counted in, T390; `record_bytes` holds the charge)
+const _: () = assert!(core::mem::size_of::<Vmo>() <= 376);
 
 struct Region {
     pages: u64,
