@@ -9,7 +9,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use falloc::{FMap, FVec, Reserved};
+use falloc::{FMap, FSet, FVec, Reserved};
 use fileserver::{Backend, Kind};
 use memfs::{AttrType, Error, Limits, NodeId, PagedStore, StoreError, Vmos, ROOT};
 use proto::file::{self, rights as pr, status};
@@ -37,8 +37,19 @@ const FILE_VMO_RIGHTS: u32 = Rights::READ.0
 /// file's pages with `vmo_decommit` or change its size with `vmo_set_size`; memfsd does that with its own handle, on `SetSize`).
 const FILE_VMO_RIGHTS_WRITE: u32 = FILE_VMO_RIGHTS | Rights::WRITE.0;
 
-/// Files in VMOs (T16): the kernel calls behind `memfs::Vmos`.
-struct SysVmos;
+/// The keys of the port that are not a connection's: the pager's request channel, and (with a node's number in the low bits) the last holder of a /tmp file's
+/// VMO going (`NO_HOLDERS` on the maker's handle), and of the copy made for a boot-image file's streams.
+const PAGER_KEY: u64 = 1 << 63;
+const NOHOLD_KEY: u64 = 1 << 63 | 1 << 62;
+const IMAGE_KEY: u64 = 1 << 63 | 1 << 61;
+const KEY_NODE: u64 = u32::MAX as u64;
+
+/// Files in VMOs (T16): the kernel calls behind `memfs::Vmos`. The pager is the one that grants the files' growth (STR2), and the port hears the last holder of a
+/// file leave.
+struct SysVmos {
+    pager: u64,
+    port: u64,
+}
 
 fn store_status(status: i32) -> StoreError {
     if status == Status::BadState.code() {
@@ -122,6 +133,37 @@ impl Vmos for SysVmos {
     fn close(&mut self, v: u64) {
         sys::handle_close(v);
     }
+
+    fn attach_stream(&mut self, v: &u64, key: u64, len: usize) -> Result<(), StoreError> {
+        let r = sys::vmo_set_content_size(*v, len as u64);
+        if r.status != 0 {
+            return Err(store_status(r.status));
+        }
+        let r = sys::pager_attach_grants(self.pager, *v, key);
+        if r.status != 0 {
+            return Err(store_status(r.status));
+        }
+        // (the level is up while nobody holds the file: the first report is that, and the oneshot is armed again at every open)
+        let b = sys::port_bind_flags(
+            self.port,
+            *v,
+            rt::abi::signals::NO_HOLDERS,
+            NOHOLD_KEY | key,
+            rt::abi::port_flags::ONESHOT,
+        );
+        if b.status != 0 {
+            return Err(StoreError::NoMemory);
+        }
+        Ok(())
+    }
+
+    fn set_content_size(&mut self, v: &u64, len: usize) -> Result<(), StoreError> {
+        let r = sys::vmo_set_content_size(*v, len as u64);
+        if r.status != 0 {
+            return Err(store_status(r.status));
+        }
+        Ok(())
+    }
 }
 
 type Fs = memfs::Fs<PagedStore<SysVmos>>;
@@ -149,6 +191,16 @@ struct Tree {
     /// with zeros), so a client allowed to read one file learns nothing of another. They are memfsd's (OD212: the creator pays), and cost it no
     /// pages: a child made from a handle without WRITE is not charged its size (OD213 (9)), only its record.
     file_vmos: FMap<NodeId, u64>,
+    /// The pager of the /tmp files' growth and its request channel (the port's `PAGER_KEY`), and the port.
+    pager: u64,
+    requests: u64,
+    port: u64,
+    /// The /tmp files somebody outside holds (a stream, a mapping, a view): each holds a reference to its node, so a file whose last name is gone keeps its VMO and its
+    /// pager key meaningful while a writer may ask for a grant. Taken off, with the file's unused grant revoked, when the last holder goes.
+    held: FSet<NodeId>,
+    /// The copy of the bytes of each boot-image file a stream was asked for (the image's VMO has no content size and its children cannot take one: a child's
+    /// handle has RESIZE only if the source handle had it): made at the first open, dropped when its last holder goes.
+    image_copies: FMap<NodeId, u64>,
 }
 
 struct Server {
@@ -210,6 +262,17 @@ impl Service for Server {
 
     fn closed(&mut self, conn: FConn) {
         self.srv.closed(conn);
+    }
+
+    fn other_event(&mut self, key: u64, _observed: u32) {
+        let t = &mut self.srv.backend;
+        if key == PAGER_KEY {
+            t.page_requests();
+        } else if key & (1 << 62) != 0 {
+            t.no_holders((key & KEY_NODE) as NodeId);
+        } else if key & (1 << 61) != 0 {
+            t.no_image_holders((key & KEY_NODE) as NodeId);
+        }
     }
 }
 
@@ -357,6 +420,8 @@ impl Backend for Tree {
     /// programs of the boot image (`/bin/*`, read-only image files that cannot carry attributes) are executable by default.
     fn stat(&mut self, id: NodeId) -> Result<file::StatInfo, i32> {
         let e = |e| err_status(e, 0);
+        // (what the streams wrote: the size and the time are the file's object's)
+        self.sync(id);
         let kind = self.fs.kind(id).map_err(e)?;
         let attr = |name: &[u8]| self.fs.attr_get(id, name).ok().map(|(_, v)| v);
         let mut mode = file::attr_u32(attr(file::ATTR_POSIX_MODE).as_deref());
@@ -378,11 +443,61 @@ impl Backend for Tree {
     }
 
     fn size(&mut self, node: NodeId) -> Result<u64, i32> {
+        self.sync(node);
         self.fs.size(node).map_err(|e| err_status(e, 0))
     }
 
     fn set_size(&mut self, node: NodeId, size: u64) -> Result<(), i32> {
-        self.fs.set_size(node, size).map_err(|e| err_status(e, 0))
+        // (the length the streams made is the file's: a cut keeps what is before it, a growth zeros from there)
+        self.sync(node);
+        let r = self.fs.set_size(node, size).map_err(|e| err_status(e, 0));
+        // (the VMO's limit follows the length up and stays where it was on the way down: bring it back to what the tree charges for)
+        if r.is_ok() {
+            self.revoke(node);
+        }
+        self.sync(node);
+        r
+    }
+
+    fn by_stream(&mut self, node: NodeId) -> bool {
+        matches!(
+            self.fs.kind(node),
+            Ok(memfs::Kind::File | memfs::Kind::Image)
+        )
+    }
+
+    /// The stream of a file connection (STR9): a stream over a view of the file's VMO with the rights the open asked for. A /tmp file's VMO is its own (the
+    /// maker's handle is memfsd's), a boot-image file's is a copy of its bytes (`image_copy`) and only readable. The node is held while anybody outside holds the file.
+    fn open_data(
+        &mut self,
+        _ext: &Ext,
+        node: NodeId,
+        rights: u32,
+        append: bool,
+    ) -> Result<Option<u64>, i32> {
+        let (read, write) = (rights & pr::READ != 0, rights & pr::WRITE != 0);
+        if !read && !write {
+            return Ok(None);
+        }
+        let kind = self.fs.kind(node).map_err(|e| err_status(e, 0))?;
+        let (maker, can_write) = match kind {
+            memfs::Kind::File => (self.file_stream_vmo(node)?, write),
+            memfs::Kind::Image => (self.image_copy(node)?, false),
+            _ => return Ok(None),
+        };
+        let view = (can_write)
+            .then_some(Rights::WRITE.0)
+            .into_iter()
+            .chain(read.then_some(Rights::READ.0))
+            .fold(Rights::INSPECT.0, |a, b| a | b);
+        let flags = (u64::from(read) * rt::abi::stream::READ)
+            | (u64::from(can_write) * rt::abi::stream::WRITE)
+            | (u64::from(can_write && append) * rt::abi::stream::APPEND);
+        if flags & (rt::abi::stream::READ | rt::abi::stream::WRITE) == 0 {
+            return Ok(None);
+        }
+        let stream = self.stream_over(maker, u64::from(view), flags, node, kind)?;
+        Ok(Some(stream))
     }
 
     fn read(
@@ -456,13 +571,17 @@ impl Backend for Tree {
             Ok(memfs::Kind::File) => {
                 // A file in memory is its own VMO (T16): made at the first request (or the first byte), kept while the file lives, so
                 // what a mapping shows, `read` and `write` are one thing. The server's handle is the only one with COMMIT.
+                self.file_stream_vmo(node)?;
                 let (v, len) = self
                     .fs
                     .share_file(node, |st, file, len| {
                         st.share(file, len).map(|v| (*v, len as u64))
                     })
                     .map_err(|e| err_status(e, 0))?;
-                let d = sys::handle_duplicate(v, rights);
+                // (a view, not a duplicate: what holds it is counted, so the file's unused grant goes back when the last holder leaves)
+                self.hold(node)?;
+                let d = sys::vmo_create_view(v, u64::from(rights), 0);
+                self.rearm(NOHOLD_KEY | u64::from(node));
                 if d.status != 0 {
                     return Err(d.status);
                 }
@@ -501,7 +620,261 @@ impl Backend for Tree {
     }
 }
 
+fn page(n: usize) -> usize {
+    n.div_ceil(4096) * 4096
+}
+
 impl Tree {
+    /// Hear again of the last holder of the file or copy under `key` going (the binding is oneshot: it is armed again when something was made from the VMO, and
+    /// reports at once if the level is up).
+    fn rearm(&mut self, key: u64) {
+        let _ = sys::port_rearm(self.port, key);
+    }
+
+    /// Keep /tmp file `node` for as long as anybody outside holds its VMO: a reference to the node, taken once.
+    fn hold(&mut self, node: NodeId) -> Result<(), i32> {
+        if self.held.contains(&node) {
+            return Ok(());
+        }
+        self.held.reserve(1).map_err(no_memory)?;
+        self.fs.retain(node).map_err(|e| err_status(e, 0))?;
+        // (room was made above: this cannot refuse)
+        let _ = self.held.insert_reserved(node);
+        Ok(())
+    }
+
+    /// The server's handle to the VMO of /tmp file `node`, if it has one that streams are made over.
+    fn vmo_of(&self, node: NodeId) -> Option<u64> {
+        let f = self.fs.file_record(node)?;
+        if !f.is_streamed() {
+            return None;
+        }
+        self.fs.store().vmo(f).copied()
+    }
+
+    /// Take the size and the time of the file from its VMO (its content size and the time of its last change): what the streams did that the tree has not seen.
+    fn sync(&mut self, node: NodeId) {
+        let Some(v) = self.vmo_of(node) else {
+            return;
+        };
+        let mut buf = [0u8; rt::abi::info::VmoInfo::BYTES];
+        if sys::object_get_info(v, rt::abi::info::VMO, &mut buf).status != 0 {
+            return;
+        }
+        let i = rt::abi::info::VmoInfo::from_bytes(&buf);
+        self.fs.observe(node, i.content_size as usize);
+        if i.modified_ns != 0 {
+            self.fs.set_mtime(node, i.modified_ns);
+        }
+    }
+
+    /// Take back what the writers of /tmp file `node` were allowed and have not used: the VMO's limit goes down to its content size (to a page), and the account
+    /// is given the rest back. `false` if the file has no such VMO or the kernel refused.
+    fn revoke(&mut self, node: NodeId) -> bool {
+        let Some(v) = self.vmo_of(node) else {
+            return false;
+        };
+        self.sync(node);
+        let Some((len, _)) = self.fs.file_extent(node) else {
+            return false;
+        };
+        let r = sys::pager_revoke(self.pager, v, page(len) as u64);
+        if r.status != 0 {
+            return false;
+        }
+        self.fs.set_grant(node, r.a1);
+        true
+    }
+
+    /// The VMO of /tmp file `node` that streams are made over, made if the file has none: with its content size, and the growth of it granted by this server.
+    fn file_stream_vmo(&mut self, node: NodeId) -> Result<u64, i32> {
+        self.sync(node);
+        self.fs
+            .open_file(node, |st, file, len| {
+                st.open_stream(file, len, u64::from(node)).copied()
+            })
+            .map_err(|e| err_status(e, 0))
+    }
+
+    /// The copy of the bytes of boot-image file `node` that its streams are made over: a VMO of its own with the content size the file has (the image's
+    /// children cannot take one), made at the first open and dropped when its last holder goes.
+    fn image_copy(&mut self, node: NodeId) -> Result<u64, i32> {
+        if let Some(&v) = self.image_copies.get(&node) {
+            return Ok(v);
+        }
+        self.image_copies.reserve(1).map_err(no_memory)?;
+        let (off, len) = self.fs.image_extent(node).unwrap_or((0, 0));
+        let made = sys::vmo_create_bytes(page(len as usize).max(4096) as u64, 0, 0);
+        if made.status != 0 {
+            return Err(made.status);
+        }
+        let v = made.a1 as u64;
+        let fail = |v: u64, status: i32| {
+            sys::handle_close(v);
+            Err(status)
+        };
+        let mut buf = [0u8; 4096];
+        let mut at = 0u64;
+        while at < len {
+            let n = (len - at).min(buf.len() as u64) as usize;
+            let r = sys::vmo_read(self.image_vmo, off + at, buf.as_mut_ptr(), n);
+            if r.status != 0 {
+                return fail(v, r.status);
+            }
+            let w = sys::vmo_write(v, at, buf.as_ptr(), n);
+            if w.status != 0 {
+                return fail(v, w.status);
+            }
+            at += n as u64;
+        }
+        let c = sys::vmo_set_content_size(v, len);
+        if c.status != 0 {
+            return fail(v, c.status);
+        }
+        let b = sys::port_bind_flags(
+            self.port,
+            v,
+            rt::abi::signals::NO_HOLDERS,
+            IMAGE_KEY | u64::from(node),
+            rt::abi::port_flags::ONESHOT,
+        );
+        if b.status != 0 {
+            return fail(v, b.status);
+        }
+        // (room was made above: this cannot refuse)
+        self.image_copies.insert_reserved(node, v).reserved();
+        Ok(v)
+    }
+
+    /// A stream with `flags` over a view of `maker` with the rights `view`.
+    fn stream_over(
+        &mut self,
+        maker: u64,
+        view: u64,
+        flags: u64,
+        node: NodeId,
+        kind: memfs::Kind,
+    ) -> Result<u64, i32> {
+        let key = if kind == memfs::Kind::File {
+            self.hold(node)?;
+            NOHOLD_KEY | u64::from(node)
+        } else {
+            IMAGE_KEY | u64::from(node)
+        };
+        let v = sys::vmo_create_view(maker, view, 0);
+        if v.status != 0 {
+            self.rearm(key);
+            return Err(v.status);
+        }
+        let st = sys::stream_create(v.a1 as u64, flags, 0, 0);
+        sys::handle_close(v.a1 as u64);
+        self.rearm(key);
+        if st.status != 0 {
+            return Err(st.status);
+        }
+        Ok(st.a1 as u64)
+    }
+
+    /// The requests the kernel has written on the pager's channel (a bounded batch per wake-up: what is left reports again): a stream write past a file's limit
+    /// asks for a grant.
+    fn page_requests(&mut self) {
+        for _ in 0..16 {
+            let mut b = [0u8; rt::abi::pager::REQUEST_BYTES];
+            let r = sys::channel_read(
+                self.requests,
+                b.as_mut_ptr(),
+                b.len(),
+                core::ptr::null_mut(),
+                0,
+            );
+            if r.status != 0 || r.a1 as usize != b.len() {
+                break;
+            }
+            let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+            if w(3) == rt::abi::pager::GRANT {
+                self.grant_request(w(0), w(1), w(2));
+            }
+        }
+    }
+
+    /// A GRANT request: file `key` may grow over `length` bytes from its limit `offset`. The tree decides (`memfs::Fs::grant`: the checks a write made, for the
+    /// end it needs or a step more); a refusal for want of room takes the unused grant of the account's other files, one at a time, and asks again; what is
+    /// still refused fails the write with the status the old `WRITE` answered.
+    fn grant_request(&mut self, key: u64, offset: u64, length: u64) {
+        let Ok(node) = NodeId::try_from(key) else {
+            return;
+        };
+        let Some(v) = self.vmo_of(node) else {
+            return;
+        };
+        self.sync(node);
+        let mut taken = 0;
+        let r = loop {
+            match self.fs.grant(node, offset, length) {
+                Err(Error::Quota) if taken < 1024 => {
+                    let Some(victim) = self.fs.spare_victim(node) else {
+                        break Err(Error::Quota);
+                    };
+                    taken += 1;
+                    if !self.revoke(victim) {
+                        // (a file whose VMO cannot be reached has no spare to give: the tree forgets it)
+                        self.fs.set_grant(victim, 0);
+                    }
+                }
+                other => break other,
+            }
+        };
+        let done = match r {
+            Ok(limit) if (limit as u64) > offset => {
+                let g = sys::pager_grant(self.pager, v, offset, limit as u64 - offset);
+                if g.status == 0 {
+                    return;
+                }
+                g.status
+            }
+            Ok(_) => Status::BadState.code(),
+            Err(e) => err_status(e, 0),
+        };
+        let _ = sys::pager_fail_grant(self.pager, v, offset, length, done);
+    }
+
+    /// The last holder of the VMO of /tmp file `node` has gone (or a report that the level was up, which a stream made since has taken down): the file's unused
+    /// grant goes back, and the node is let go.
+    fn no_holders(&mut self, node: NodeId) {
+        if !self.held.contains(&node) {
+            return;
+        }
+        let Some(v) = self.vmo_of(node) else {
+            return;
+        };
+        let mut buf = [0u8; rt::abi::info::VmoInfo::BYTES];
+        if sys::object_get_info(v, rt::abi::info::VMO, &mut buf).status == 0
+            && rt::abi::info::VmoInfo::from_bytes(&buf).outside != 0
+        {
+            self.rearm(NOHOLD_KEY | u64::from(node));
+            return;
+        }
+        self.revoke(node);
+        self.held.remove(&node);
+        self.fs.release(node);
+    }
+
+    /// The last holder of the copy of boot-image file `node` has gone: the copy goes.
+    fn no_image_holders(&mut self, node: NodeId) {
+        let Some(&v) = self.image_copies.get(&node) else {
+            return;
+        };
+        let mut buf = [0u8; rt::abi::info::VmoInfo::BYTES];
+        if sys::object_get_info(v, rt::abi::info::VMO, &mut buf).status == 0
+            && rt::abi::info::VmoInfo::from_bytes(&buf).outside != 0
+        {
+            self.rearm(IMAGE_KEY | u64::from(node));
+            return;
+        }
+        self.image_copies.remove(&node);
+        sys::handle_close(v);
+    }
+
     /// The VMO of image file `node` (its data at `off`, `len` bytes, in the image): the one made earlier, or a new read-only PRIVATE child of the
     /// image over the file's pages (`proto::bootimg` starts every file on a page and zeros the rest of its last page: the kernel builds the image, and
     /// `init`, `sessiond` and `authd` check the padding with `parse`; memfsd reads only the table), narrowed to
@@ -668,17 +1041,29 @@ pub fn app_main() -> i32 {
     setting(b"TMP_BYTES", &mut limits.max_bytes);
     setting(b"TMP_FILE", &mut limits.max_file);
     setting(b"TMP_META", &mut limits.max_meta);
-    let mut fs = Fs::with_store(limits, PagedStore::new(SysVmos));
+    // the pager that grants the files' growth (STR2), and the port: both before the files, since a file's VMO names them
+    let p = sys::port_create();
+    if p.status != 0 {
+        return 7;
+    }
+    let pg = sys::pager_create();
+    if pg.status != 0 {
+        return 7;
+    }
+    let (pager, requests) = (pg.a1 as u64, pg.a2 as u64);
+    let mut fs = Fs::with_store(
+        limits,
+        PagedStore::new(SysVmos {
+            pager,
+            port: p.a1 as u64,
+        }),
+    );
     // the whole pool is the root owner's room, in the whole chunks the server holds (OD197)
     fs.set_held_limit(POOL.file_bytes as usize);
     // the profile's home: a directory of the image that is `/home` in this session (default `home`)
     let home_src = env.var(b"HOME_SRC").unwrap_or(b"home").to_vec();
     if build_tree(&mut fs, &entries, &home_src).is_none() {
         return 6;
-    }
-    let p = sys::port_create();
-    if p.status != 0 {
-        return 7;
     }
     let core = Core::new(
         p.a1 as u64,
@@ -694,6 +1079,11 @@ pub fn app_main() -> i32 {
                 fs,
                 image_vmo,
                 file_vmos: FMap::new(),
+                pager,
+                requests,
+                port: p.a1 as u64,
+                held: FSet::new(),
+                image_copies: FMap::new(),
             },
             core,
         ),
@@ -715,6 +1105,17 @@ pub fn app_main() -> i32 {
         .is_err()
     {
         return 9;
+    }
+    if sys::port_bind(
+        p.a1 as u64,
+        requests,
+        rt::abi::signals::READABLE | rt::abi::signals::PEER_CLOSED,
+        PAGER_KEY,
+    )
+    .status
+        != 0
+    {
+        return 7;
     }
     service::run(&mut server)
 }

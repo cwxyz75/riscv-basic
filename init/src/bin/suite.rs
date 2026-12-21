@@ -36801,7 +36801,7 @@ fn a_server_out_of_memory_refuses_and_lives() -> Outcome {
 /// QDEF2 (OD409): `ctest edquot` (`libc/tests/c/posix2.c`) writes past the file-bytes limit of the account it was started in. The launcher's
 /// account has no limit of its own and nests under the connection's, which has 4 MiB, so the write ends with `EDQUOT` at 4 MiB (the table of
 /// programs that gave `ctest` 4 MiB in the shell is gone).
-fn ctest_hits_edquot_at_its_accounts_file_bytes() -> Outcome {
+fn a_tmp_file_stops_at_its_accounts_bytes() -> Outcome {
     let (_p, mut root, _bi) = start_memfsd()?;
     let (_lp, lch, bi) = start_launcher()?;
     let mut acct = root
@@ -36861,6 +36861,235 @@ fn ctest_hits_edquot_at_its_accounts_file_bytes() -> Outcome {
         );
     }
     ensure_eq!(code, 0, "ctest edquot exits 0");
+    Ok(())
+}
+
+/// STR9: a write to a file of `/tmp` is one system call at any offset (a stream's write: the VMO is the file, and a write past what the file was allowed to hold asks the
+/// server's pager inside the same call, so the caller sees no second call and no message), whatever the gap before it; a file read back with the same calls has the bytes, the
+/// connection's `READ`, `WRITE` and `APPEND` are refused (a server that gave a stream refuses them), and the length memfsd answers is the one the writes made.
+fn a_write_to_tmp_is_one_system_call_at_any_offset() -> Outcome {
+    let (_p, mut root, _bi) = start_memfsd()?;
+    let mut tmp = root
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut f = tmp
+        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure!(f.stream != 0, "the reply of OPEN carries a stream");
+    let mut end = 0u64;
+    // (a gap of a page, of many pages, of a megabyte and more: the pager grants what is asked, a step at a time, inside the call)
+    for (i, off) in [0u64, 4096, 5 * 4096 + 17, 100_000, 1 << 20, 3 << 20]
+        .into_iter()
+        .enumerate()
+    {
+        let mut data = alloc::vec![i as u8 + 1; 5000];
+        let r = sys::stream_xfer(f.stream, true, data.as_mut_ptr(), data.len(), off);
+        ensure_eq!(r.status, 0, "the write at {off}");
+        ensure_eq!(r.a1, 5000, "all of it, in the one call, at {off}");
+        end = end.max(off + 5000);
+    }
+    ensure_eq!(
+        f.size().ok(),
+        Some(end),
+        "the length is where the last write ended"
+    );
+    ensure_eq!(
+        f.fstat().map(|s| s.size).ok(),
+        Some(end),
+        "memfsd's FSTAT says what the stream wrote"
+    );
+    let mut back = alloc::vec![0u8; 5000];
+    for (i, off) in [0u64, 4096, 5 * 4096 + 17, 100_000, 1 << 20, 3 << 20]
+        .into_iter()
+        .enumerate()
+    {
+        let r = sys::stream_xfer(f.stream, false, back.as_mut_ptr(), back.len(), off);
+        ensure_eq!(r.status, 0, "the read at {off}");
+        ensure!(
+            r.a1 == 5000 && back.iter().all(|&b| b == i as u8 + 1 || b == 0),
+            "what was written at {off} is there"
+        );
+    }
+    let hole = {
+        let mut z = alloc::vec![0xffu8; 4096];
+        let r = sys::stream_xfer(f.stream, false, z.as_mut_ptr(), z.len(), 1 << 19);
+        ensure_eq!(r.a1, 4096, "a read in the gap");
+        z
+    };
+    ensure!(hole.iter().all(|&b| b == 0), "a gap reads as zeros");
+    // the messages that carried file data are refused
+    let ns = rt::abi::status::Status::NotSupported.code();
+    for (txid, opc, payload) in [
+        (1u32, pop::READ, &b""[..]),
+        (2, pop::WRITE, b"x"),
+        (3, pop::APPEND, b"x"),
+    ] {
+        let rq = proto::file::Request {
+            txid,
+            op: opc,
+            flags: 0,
+            rights: 0,
+            a: 0,
+            b: 10,
+            payload,
+        }
+        .encode()
+        .unwrap();
+        raw_request(f.ch, &rq, &[])?;
+        ensure_eq!(reply_status(f.ch)?, ns, "op {opc} on a file with a stream");
+    }
+    Ok(())
+}
+
+/// STR9: `cat` of a large file of the boot image reads it through its stream: memfsd refuses `READ` of it (it gave a stream), so the whole file arriving at `cat`'s output, byte for
+/// byte, is a count of zero `READ` messages for it.
+fn cat_of_an_image_file_sends_no_read_message() -> Outcome {
+    let (_p, mut root, bi) = start_memfsd()?;
+    let (_lp, lch, _) = start_launcher()?;
+    let (off, len) = image_entry(bi, b"bin/cat")?;
+    // the largest file of the image under `bin/` that is 256 KiB or more (an image file of a megabyte, where there is one)
+    let size = sys::vmo_size(bi).a1;
+    let prefix = rt::spawn::read_bytes(bi, 0, (size as u64).min(128 * 1024))
+        .ok_or_else(|| detail("read the boot image table"))?;
+    let entries = bootimg::parse_prefix(&prefix, size).map_err(|_| msg_at(line!()))?;
+    let big = entries
+        .iter()
+        .filter(|e| e.name.starts_with(b"bin/") && e.size >= 256 * 1024)
+        .max_by_key(|e| e.size)
+        .ok_or_else(|| detail("an image file of 256 KiB or more under bin/"))?;
+    let (name, boff, blen) = (
+        big.name.to_vec(),
+        u64::from(big.offset),
+        u64::from(big.size),
+    );
+    // memfsd refuses READ of it by message
+    let mut slash = root.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+    let f = slash
+        .open(&name, 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure!(f.stream != 0, "an image file's open carries a stream");
+    let rq = proto::file::Request {
+        txid: 1,
+        op: pop::READ,
+        flags: 0,
+        rights: 0,
+        a: 0,
+        b: 100,
+        payload: &[],
+    }
+    .encode()
+    .unwrap();
+    raw_request(f.ch, &rq, &[])?;
+    ensure_eq!(
+        reply_status(f.ch)?,
+        rt::abi::status::Status::NotSupported.code(),
+        "READ of an image file is refused"
+    );
+    // and cat copies it all
+    let (out_mine, out_theirs) = socket()?;
+    let path = [b"/".as_slice(), &name].concat();
+    let s = Startup::with(&[b"cat", &path], &[], &[(b"/", 1)], &[(Role::Stdout, 0)]).unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let cat_root = root.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+    let (status, proc) = ask_launcher(lch, bi, 1, off, len, &bytes, &[out_theirs, cat_root.ch])?;
+    ensure_eq!(status, 0, "the launcher started cat");
+    let proc = proc.ok_or_else(|| msg_at(line!()))?;
+    let mut got = Vec::new();
+    let mut buf = alloc::vec![0u8; 16 * 1024];
+    loop {
+        match rt::io::read(out_mine, &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+    }
+    wait_ended(proc, 30_000)?;
+    ensure_eq!(sys::process_exit_code(proc).a1 as i64, 0, "cat exits 0");
+    sys::handle_close(proc);
+    sys::handle_close(out_mine);
+    let want = rt::spawn::read_bytes(bi, boff, blen)
+        .ok_or_else(|| detail("read the file from the image"))?;
+    ensure_eq!(got.len(), want.len(), "every byte arrives");
+    ensure!(got == want, "and they are the file's");
+    Ok(())
+}
+
+/// STR9: two shells append to one log at once (`>>` opens with APPEND: each write lands at the end the file has when it is made, so no line is lost to the other shell).
+fn two_shells_append_to_one_log() -> Outcome {
+    let rig = start_launcher_rig()?;
+    let (_mp, mut root, bi) = start_memfsd()?;
+    let (off, len) = image_entry(bi, b"bin/sh")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let mut shells = Vec::new();
+    for (who, launch) in [(b'a', rig.ch), (b'b', rig.ch2)] {
+        let fs = root.clone_conn(RW_DIR).map_err(|e| msg_e(e, line!()))?;
+        let (tty, tty_theirs) = socket()?;
+        let s = Startup::with(
+            &[b"sh"],
+            &[],
+            &[],
+            &[
+                (Role::Tty, 0),
+                (Role::ServiceFs, 1),
+                (Role::ServiceLaunch, 2),
+            ],
+        )
+        .unwrap();
+        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+        let shell = image
+            .spawn(&bytes, &[tty_theirs, fs.ch, launch])
+            .map(track)
+            .map_err(|_| msg_at(line!()))?;
+        let mut script = Vec::new();
+        for i in 0..20 {
+            script.extend_from_slice(
+                alloc::format!("echo {}{i:02} >> /tmp/log\n", who as char).as_bytes(),
+            );
+        }
+        ensure_eq!(
+            sys::socket_write(tty, script.as_ptr(), script.len()).status,
+            0,
+            "the script"
+        );
+        ensure_eq!(sys::socket_shutdown(tty).status, 0, "the end of the input");
+        shells.push((shell, tty));
+    }
+    for (shell, tty) in shells {
+        wait_ended(shell, 60_000)?;
+        sys::handle_close(shell);
+        sys::handle_close(tty);
+    }
+    let mut tmp = root
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut log = tmp
+        .open(b"log", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    let text = log.read_all().map_err(|e| msg_e(e, line!()))?;
+    let text = String::from_utf8_lossy(&text).into_owned();
+    let lines: Vec<&str> = text.lines().collect();
+    ensure_eq!(
+        lines.len(),
+        40,
+        "every line of both shells is in the log: {text:?}"
+    );
+    for who in ['a', 'b'] {
+        for i in 0..20 {
+            let want = alloc::format!("{who}{i:02}");
+            ensure_eq!(
+                lines.iter().filter(|l| **l == want).count(),
+                1,
+                "line {want} once"
+            );
+        }
+    }
+    sys::handle_close(rig.ch2);
+    sys::handle_close(rig.ch);
+    sys::handle_close(rig.programs);
+    sys::handle_close(rig.own);
     Ok(())
 }
 
@@ -37367,8 +37596,8 @@ fn memfsd_refuses_both_ends_of_one_channel() -> Outcome {
 
 fn memfsd_survives_memory_pressure_from_quota_legal_clients() -> Outcome {
     // Files use the whole byte quota, names the whole name budget, and 197 clients each ask for a
-    // 32 KiB read while the shared IPC budget is full, so every reply has to be held. The server
-    // must stay up (it drops the connections it cannot serve).
+    // 32 KiB page of the listing of `/tmp` (a file is read through its stream, which sends no message, so the big reply is a listing's) while the shared
+    // IPC budget is full, so every reply has to be held. The server must stay up (it drops the connections it cannot serve).
     let (p, mut root, _bi) = start_memfsd()?;
     let mut tmp = root
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
@@ -37405,12 +37634,9 @@ fn memfsd_survives_memory_pressure_from_quota_legal_clients() -> Outcome {
         }
     }
     ensure!(made == nnames, "{made} long-named directories");
-    let mut one = tmp
-        .open(b"f000", 0, prt::READ)
-        .map_err(|e| msg_e(e, line!()))?;
     let mut conns: Vec<Fs> = Vec::new();
     for _ in 0..nconns {
-        match one.clone_conn(prt::READ) {
+        match tmp.clone_conn(RO_DIR) {
             Ok(c) => conns.push(c),
             Err(_) => break,
         }
@@ -37440,7 +37666,7 @@ fn memfsd_survives_memory_pressure_from_quota_legal_clients() -> Outcome {
     }
     let rq = proto::file::Request {
         txid: 7,
-        op: pop::READ,
+        op: pop::READDIR,
         flags: 0,
         rights: 0,
         a: 0,
@@ -38324,17 +38550,12 @@ fn memfsd_listing_pages_and_a_slow_client_stalls_only_itself() -> Outcome {
         all.windows(2).all(|w| w[0].name < w[1].name),
         "in name order"
     );
-    // a client that sends many reads and never reads a reply
-    let mut big = tmp
-        .open(b"big", pfl::CREATE, prt::READ | prt::WRITE)
-        .map_err(|e| msg_e(e, line!()))?;
-    big.write(0, &alloc::vec![7u8; 32 * 1024])
-        .map_err(|e| msg_e(e, line!()))?;
-    let slow = big.clone_conn(prt::READ).map_err(|e| msg_e(e, line!()))?;
+    // a client that sends many listing requests and never reads a reply
+    let slow = tmp.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
     for i in 0..12u32 {
         let rq = proto::file::Request {
             txid: 1000 + i,
-            op: pop::READ,
+            op: pop::READDIR,
             flags: 0,
             rights: 0,
             a: 0,
@@ -38385,7 +38606,7 @@ fn memfsd_listing_pages_and_a_slow_client_stalls_only_itself() -> Outcome {
         let reply = proto::file::decode_reply(&buf[..r.a1]).map_err(|_| msg_e(-4, line!()))?;
         ensure_eq!(reply.txid, 1000 + got, "in order");
         ensure_eq!(reply.status, 0, "reply {got}");
-        ensure_eq!(reply.payload.len(), 32 * 1024, "its length");
+        ensure!(reply.payload.len() > 16 * 1024, "a page of the listing");
         got += 1;
     }
     Ok(())
@@ -67060,9 +67281,18 @@ pub fn app_main() -> i32 {
             a_server_out_of_memory_refuses_and_lives,
         ),
         (
-            "ctest_hits_edquot_at_its_accounts_file_bytes",
-            ctest_hits_edquot_at_its_accounts_file_bytes,
+            "a_tmp_file_stops_at_its_accounts_bytes",
+            a_tmp_file_stops_at_its_accounts_bytes,
         ),
+        (
+            "a_write_to_tmp_is_one_system_call_at_any_offset",
+            a_write_to_tmp_is_one_system_call_at_any_offset,
+        ),
+        (
+            "cat_of_an_image_file_sends_no_read_message",
+            cat_of_an_image_file_sends_no_read_message,
+        ),
+        ("two_shells_append_to_one_log", two_shells_append_to_one_log),
         (
             "devd_queues_random_reads_past_the_backend_and_skips_the_gone",
             devd_queues_random_reads_past_the_backend_and_skips_the_gone,

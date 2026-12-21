@@ -839,11 +839,11 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                 if !need(pr::READ) {
                     return self.fail(rq, txid, denied);
                 }
-                if self.backend.by_stream(node) {
-                    return self.fail(rq, txid, Status::NotSupported.code());
-                }
                 if req.b as usize > file::MAX_IO {
                     return self.fail(rq, txid, status::BAD_REQUEST);
+                }
+                if self.backend.by_stream(node) {
+                    return self.fail(rq, txid, Status::NotSupported.code());
                 }
                 self.read(rq, txid, key, node, req.a, req.b as usize);
             }
