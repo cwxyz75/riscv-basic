@@ -359,6 +359,58 @@ fn a_move_against_a_charge() {
     );
 }
 
+/// STR5, OD224 (2): a move through the harts' stock (hart 0: the receiver's cell is filled and the sender's cell takes the page) against a charge on hart 1 that finds the parent's
+/// limit reached by the stock and drains it. The move succeeds on every schedule and the usage afterwards is exact, whether the charge was refused for the batch in flight or not, and a charge after the move always finds room (the stock is drained for it) (a move that
+/// forgot the sender's side, negative control `fault-ledger-transfer-stock-leaks`, leaves the sender charged).
+fn a_stocked_move_against_a_drain() {
+    let l = Arc::new(Ledger::with_capacity(2, small(), 5));
+    let (p, a, b, c) = (
+        JobId::from_index(1),
+        JobId::from_index(2),
+        JobId::from_index(3),
+        JobId::from_index(4),
+    );
+    let pages = |n| Limits {
+        pages: n,
+        ..Limits::UNLIMITED
+    };
+    l.create(0, p, JobId::ROOT, &pages(5)).unwrap();
+    for j in [a, b, c] {
+        l.create(0, j, p, &Limits::UNLIMITED).unwrap();
+    }
+    l.charge(0, a, Resource::Pages, 2).unwrap();
+    l.drain_job(0, p);
+    let mover = {
+        let l = l.clone();
+        thread::spawn(move || l.transfer(0, a, b, Resource::Pages, 1))
+    };
+    let charger = {
+        let l = l.clone();
+        thread::spawn(move || l.charge(1, c, Resource::Pages, 2))
+    };
+    assert_eq!(mover.join().unwrap(), Ok(()), "the move fits every limit");
+    // (the charge may meet the batch the move has in flight, charged and not yet in a cell, which no drain can reach: a refusal then is the stock's, as for a charge's miss)
+    let got = charger.join().unwrap().is_ok();
+    let c_pages = if got { 2 } else { 0 };
+    assert_eq!(
+        (
+            l.usage(a).unwrap().pages,
+            l.usage(b).unwrap().pages,
+            l.usage(c).unwrap().pages
+        ),
+        (1, 1, c_pages)
+    );
+    assert_eq!(l.usage(p).unwrap().pages, 2 + c_pages);
+    l.drain_job(0, p);
+    assert_eq!(
+        l.counted(p, Resource::Pages),
+        2 + c_pages,
+        "no page lost or counted twice"
+    );
+    // (and with the move done, the stock it left is drained for the charge)
+    assert_eq!(l.charge(1, c, Resource::Pages, 2 - c_pages), Ok(()));
+}
+
 /// Bounded preemptions keep each model inside the models job's budget (the controls' races need two).
 #[cfg(loom)]
 fn bounded() -> loom::model::Builder {
@@ -383,6 +435,18 @@ fn loom_death_against_a_refusal() {
 #[test]
 fn loom_a_move_against_a_charge() {
     bounded().check(a_move_against_a_charge);
+}
+
+#[cfg(loom)]
+#[test]
+fn loom_a_stocked_move_against_a_drain() {
+    bounded().check(a_stocked_move_against_a_drain);
+}
+
+#[cfg(shuttle)]
+#[test]
+fn shuttle_a_stocked_move_against_a_drain() {
+    shuttle::check_pct(a_stocked_move_against_a_drain, 20000, 3);
 }
 
 #[cfg(shuttle)]

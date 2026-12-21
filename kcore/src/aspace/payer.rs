@@ -139,8 +139,11 @@ impl Vmos {
         first: u64,
         (plan, n, actor): (Option<&[Planned]>, usize, Option<JobId>),
     ) -> Result<(), VmoError> {
-        let Some(actor) = actor else { return Ok(()) };
         let Some(v) = self.vmo(id).filter(|v| v.pager.is_some()) else {
+            return Ok(());
+        };
+        // (only a VMO made with `WRITER_PAYS` has its writers pay)
+        let Some(actor) = v.writer(actor) else {
             return Ok(());
         };
         let own = v.job == actor;
@@ -223,7 +226,7 @@ impl Vmos {
             if v.committed.install_payer_block(page, block, to).is_err() {
                 // (not reached: the leaf holds the page that needs it, and has no block)
                 debug_assert!(false, "a block for a leaf that has one or is not there");
-                give_up_block(jobs.ledger(), to);
+                give_up_block(jobs.counters(), to);
                 return Err(VmoError::NoMemory);
             }
         }
@@ -233,7 +236,7 @@ impl Vmos {
     /// A block of payers for the writer `actor`: its bytes charged to it and one use of its job held for the block (given back with it).
     #[inline(never)]
     fn make_block(jobs: &mut dyn JobsAt, actor: JobId) -> Result<PayerBlock, VmoError> {
-        let l = jobs.ledger();
+        let l = jobs.counters();
         // (not counted as a charge of a fault: a store's fault may have to make the block, `Jobs::charge_unnoted`)
         l.charge_unnoted(actor, Resource::KernelBytes, PAYER_BYTES)
             .map_err(Self::refusal)?;
@@ -260,7 +263,7 @@ impl Vmos {
         let mut failed = None;
         for &(cur, _, count) in moves {
             let from = self.vmo(id).ok_or(VmoError::Gone)?.payer_job(cur);
-            match jobs.ledger().transfer(from, actor, count) {
+            match jobs.counters().transfer(from, actor, count) {
                 Ok(()) => done = done.saturating_add(1),
                 Err(e) => {
                     failed = Some(Self::refusal(e));
@@ -274,7 +277,7 @@ impl Vmos {
             kept = 0;
             for (k, &(cur, _, count)) in moves.iter().enumerate().take(done).rev() {
                 let from = self.vmo(id).ok_or(VmoError::Gone)?.payer_job(cur);
-                if jobs.ledger().transfer(actor, from, count).is_err() {
+                if jobs.counters().transfer(actor, from, count).is_err() {
                     kept = k.saturating_add(1);
                     break;
                 }
@@ -298,7 +301,7 @@ impl Vmos {
         for &(cur, page, count) in moves {
             let from = self.vmo(id).ok_or(VmoError::Gone)?.payer_job(cur);
             let mut v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
-            let l = jobs.ledger();
+            let l = jobs.counters();
             for p in page..page.saturating_add(count) {
                 if to != 0 {
                     l.retain(actor);
@@ -336,7 +339,7 @@ impl Vmos {
                 continue;
             }
             if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
-                jobs.ledger().retain(actor);
+                jobs.counters().retain(actor);
                 v.committed.set_payer(page, to);
             }
         }
@@ -355,7 +358,7 @@ impl Vmos {
             let owner = Self::vmo_in(&mut self.slots, id)
                 .and_then(|mut v| v.committed.drop_empty_block(page));
             if let Some(owner) = owner {
-                give_up_block(jobs.ledger(), owner);
+                give_up_block(jobs.counters(), owner);
             }
         }
     }
@@ -390,11 +393,11 @@ impl Vmos {
             };
             let from = job_of(who);
             // (the run in one move; a job with no room for the whole run may have room for some pages of it)
-            let whole = jobs.ledger().transfer(from, job, run).is_ok();
+            let whole = jobs.counters().transfer(from, job, run).is_ok();
             // (a refusal of one page is a refusal of the rest of the run: the job is full; they are counted, not asked again)
             let mut refused = false;
             for p in page..page.saturating_add(run) {
-                if whole || (!refused && jobs.ledger().transfer(from, job, 1).is_ok()) {
+                if whole || (!refused && jobs.counters().transfer(from, job, 1).is_ok()) {
                     self.repaid(jobs, id, p, from);
                 } else {
                     refused = true;

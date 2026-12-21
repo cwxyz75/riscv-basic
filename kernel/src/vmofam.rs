@@ -542,6 +542,11 @@ impl JobsAt for Ledger {
         crate::kmem::ledger()
     }
 
+    /// No gate (`JobsAt::counters`): a move of a charge between jobs touches no frame and no commit.
+    fn counters(&mut self) -> &Jobs {
+        crate::kmem::ledger()
+    }
+
     fn growth_begin(&mut self) -> u64 {
         self.take();
         let j = crate::kmem::ledger();

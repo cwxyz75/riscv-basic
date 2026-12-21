@@ -69022,6 +69022,10 @@ pub fn app_main() -> i32 {
             stream_tests::an_unpaid_page_dirtied_by_a_second_job_leaves_the_first,
         ),
         (
+            "a_file_without_writer_pays_stays_the_servers_to_pay",
+            stream_tests::a_file_without_writer_pays_stays_the_servers_to_pay,
+        ),
+        (
             "a_store_through_a_mapping_is_paid_by_the_storing_job",
             stream_tests::a_store_through_a_mapping_is_paid_by_the_storing_job,
         ),

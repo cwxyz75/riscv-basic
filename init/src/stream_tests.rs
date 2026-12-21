@@ -2787,10 +2787,18 @@ fn wp_limit(j: u64, pages: u64) -> Outcome {
 
 /// A file of one page charged to `server`, supplied (clean), with its pager: (pager, request channel, VMO).
 fn wp_file(server: u64) -> Result<(u64, u64, u64), Detail> {
+    wp_file_with(
+        server,
+        rt::abi::vmo_flags::FILE | rt::abi::vmo_flags::WRITER_PAYS,
+    )
+}
+
+/// `wp_file` of a VMO made with `flags`.
+fn wp_file_with(server: u64, flags: u64) -> Result<(u64, u64, u64), Detail> {
     let r = ok(sys::pager_create(), "pager_create")?;
     let (pager, ch) = (r.a1 as u64, r.a2 as u64);
     let v = ok(
-        sys::pager_create_vmo_in(pager, WP_KEY, FP_PAGE, rt::abi::vmo_flags::FILE, server),
+        sys::pager_create_vmo_in(pager, WP_KEY, FP_PAGE, flags, server),
         "pager_create_vmo in the server's job",
     )?
     .a1 as u64;
@@ -2850,6 +2858,25 @@ pub fn a_writer_pays_for_the_pages_it_dirties() -> Outcome {
     );
     ensure_eq!(fp_dirty(pager, v, 1)?.2, vec![(0, FP_PAGE)], "and is dirty");
     let _ = ch;
+    ok(sys::process_kill(p, 3), "end the writer")?;
+    wait_ended(p, 3000)?;
+    wp_close(&[p, mine, v, pager, ch, server, writer]);
+    Ok(())
+}
+
+/// A file made without WRITER_PAYS (every file before ABI 27.7) is paid for by the server's job whoever writes: the writer's pages do not move, and a writer with no room is not refused.
+pub fn a_file_without_writer_pays_stays_the_servers_to_pay() -> Outcome {
+    let root = root_job()?;
+    let (server, writer) = (wp_job(root, 64)?, wp_job(root, 256)?);
+    let (pager, ch, v) = wp_file_with(server, rt::abi::vmo_flags::FILE)?;
+    let (p, mine) = wp_writer(writer)?;
+    let (s0, w0) = (wp_pages(server)?, wp_pages(writer)?);
+    ensure_eq!(wp_write(mine, Some(v))?, 0, "the write");
+    ensure_eq!(
+        (wp_pages(server)?, wp_pages(writer)?),
+        (s0, w0),
+        "the page stayed the server's"
+    );
     ok(sys::process_kill(p, 3), "end the writer")?;
     wait_ended(p, 3000)?;
     wp_close(&[p, mine, v, pager, ch, server, writer]);

@@ -1126,10 +1126,12 @@ impl Ledger {
 
     /// Move `n` of `r` that is charged to `from` onto `to`, in one step that counts no job twice (STR5, OD394): the jobs from `to` up to, **not including**, the lowest job above
     /// both (their common ancestor) are charged, all or nothing and with the limits of those levels, and then the jobs from `from` up to it are credited. The common ancestor and
-    /// everything above it, the machine's commit among them, are not touched (they hold the page before and after), so `charge` then `credit` is not the same: it would count the
+    /// everything above it, the machine's commit among them, are not touched by the direct move (they hold the page before and after; the stocked move's miss-fill charges the receiver's whole chain by a batch,
+    /// as a charge's miss does, so for that moment a charger under a nearly full ancestor can be refused for the batch in flight, which no drain reaches: the move itself is never refused for it, since a
+    /// refused fill goes on to the direct move), so `charge` then `credit` is not the same: it would count the
     /// shared ancestors twice for a moment and refuse a move near a limit that the move does not pass. `Exceeded` when a level below the common ancestor would pass its limit
-    /// (after the drain every refusal makes, as `charge`'s), `NoSuchJob` for a job that is not live; nothing changes on an error. The stock of the harts is not used: the counters
-    /// below the common ancestor are written directly.
+    /// (after the drain every refusal makes, as `charge`'s), `NoSuchJob` for a job that is not live; nothing changes on an error. The harts' stock is used first, as a charge's
+    /// is (`transfer_stocked`: no shared counter is written when the hart's cell covers the move); the counters below the common ancestor are written directly when it does not.
     pub fn transfer(
         &self,
         hart: usize,
@@ -1147,6 +1149,9 @@ impl Ledger {
         let stop = self
             .common_ancestor(from.index(), to.index())
             .ok_or(JobError::NoSuchJob)?;
+        if self.transfer_stocked(hart, from, to, r, n) {
+            return Ok(());
+        }
         // (the negative control: the receiver's whole chain is charged and the sender's whole chain credited, as a `charge` then a `credit` would)
         let stop = if cfg!(feature = "fault-ledger-transfer-charges-all") {
             u32::MAX
@@ -1175,6 +1180,46 @@ impl Ledger {
         self.touch(hart);
         self.chain_credit_to(from.index(), Some(stop), k, n);
         Ok(())
+    }
+
+    /// The move through the harts' stock (OD224 (2): a store's fault writes no shared counter when it can help it): a cell of this hart that names `to` holds charge already
+    /// on `to`'s chain (counters up to the root), so taking `n` from it makes `n` of `to`'s usage and leaves every counter as it was, and `n` put in the cell of `from` (or
+    /// credited from it, as any credit) takes the same from `from`'s usage; a job's usage is its counter less the cells below it, so each level's usage changes exactly as
+    /// the direct move's does, the common ancestor's and those above it with no change at all. A cell that does not cover the move is filled as a charge's miss fills it
+    /// (`n + batch` on `to`'s chain, the batch into the cell: refused at a limit, it is the direct move's turn, after its drain). False: the move is not made; the caller
+    /// goes on to the counters.
+    #[inline(never)]
+    fn transfer_stocked(&self, hart: usize, from: JobId, to: JobId, r: Resource, n: u64) -> bool {
+        // (the negative control `fault-ledger-transfer-charges-all` is the direct move's alone)
+        if cfg!(feature = "fault-ledger-transfer-charges-all") || hart >= self.harts() {
+            return false;
+        }
+        let Some(s) = stock_index(r) else {
+            return false;
+        };
+        let b = self.batch.get(s).copied().unwrap_or(1);
+        if self.take(hart, to.index(), s, n) {
+            // (the sender's side: into its cell, or, past the cap, the counters)
+            if !cfg!(feature = "fault-ledger-transfer-stock-leaks") {
+                self.stock(hart, from.index(), s, n, false);
+            }
+            return true;
+        }
+        if n < b {
+            self.touch(hart);
+            // (n < b, a batch fits 32 bits: no overflow)
+            if self
+                .chain_charge(to.index(), counter(r), n.saturating_add(b))
+                .is_ok()
+            {
+                self.stock(hart, to.index(), s, b, true);
+                if !cfg!(feature = "fault-ledger-transfer-stock-leaks") {
+                    self.stock(hart, from.index(), s, n, false);
+                }
+                return true;
+            }
+        }
+        false
     }
 
     /// Give back `n` of `r` that a charge to `id` took, on `hart` (J2: once, by the caller's bookkeeping): into the hart's cell for the job when it
