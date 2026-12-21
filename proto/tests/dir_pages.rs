@@ -4,6 +4,7 @@ use proto::file::{decode_entries, dir_page, encode_entries, entries_after, DirEn
 
 fn entry(name: &str) -> DirEntry<'_> {
     DirEntry {
+        id: 0,
         is_dir: false,
         is_link: false,
         name: name.as_bytes(),

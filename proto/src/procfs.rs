@@ -86,8 +86,9 @@ pub fn try_root_listing<I: Iterator<Item = u32>>(
         pids_after,
         cookie,
         page_bytes / 4,
-        &mut |is_dir, name| match crate::file::push_entry(&mut out, page_bytes, is_dir, false, name)
-        {
+        &mut |is_dir, name| match crate::file::push_entry(
+            &mut out, page_bytes, is_dir, false, 0, name,
+        ) {
             Err(_) => {
                 refused = true;
                 false

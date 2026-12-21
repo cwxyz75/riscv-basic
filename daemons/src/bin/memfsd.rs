@@ -206,6 +206,8 @@ struct Tree {
     /// The held /tmp files whose connection has closed since the last refusal for want of room: the only files whose last holder may have gone with the report
     /// of it (NO_HOLDERS) not yet taken, so a refusal looks at these, once each, and at no other file.
     closing: FSet<NodeId>,
+    /// What `stat` says is the volume (`st_dev`): the koid of this server's pager, which no other object of the boot shares and which is the same for every client.
+    volume: u64,
 }
 
 struct Server {
@@ -422,13 +424,13 @@ impl Backend for Tree {
         dir: NodeId,
         cookie: Option<&[u8]>,
         max: usize,
-        visit: &mut dyn FnMut(&[u8], Kind) -> bool,
+        visit: &mut dyn FnMut(&[u8], Kind, u64) -> bool,
     ) -> Result<(), i32> {
         // (the names are borrowed from the tree: a listing allocates only its reply, as a stat does, so a server whose heap is full still answers it)
         let mut going = true;
         self.fs
-            .read_dir_visit(dir, cookie, max, |name, k| {
-                going = going && visit(name, kind_of(k));
+            .read_dir_visit_ids(dir, cookie, max, |name, k, id| {
+                going = going && visit(name, kind_of(k), u64::from(id) + 1);
                 Ok(())
             })
             .map_err(|e| err_status(e, 0))
@@ -457,7 +459,14 @@ impl Backend for Tree {
             mode,
             uid: file::attr_u32(attr(file::ATTR_POSIX_UID).as_deref()),
             gid: file::attr_u32(attr(file::ATTR_POSIX_GID).as_deref()),
+            ino: u64::from(id) + 1,
+            dev: self.volume,
         })
+    }
+
+    fn node_id(&mut self, node: NodeId) -> u64 {
+        // (one more than the tree's number: the root's is 0, and a file id of 0 means "none" to a client)
+        u64::from(node) + 1
     }
 
     fn size(&mut self, node: NodeId) -> Result<u64, i32> {
@@ -1167,6 +1176,7 @@ pub fn app_main() -> i32 {
                 held: FSet::new(),
                 image_copies: FMap::new(),
                 closing: FSet::new(),
+                volume: sys::koids(pager).a1 as u64,
             },
             core,
         ),

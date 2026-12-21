@@ -16,6 +16,7 @@ every case with `main` renamed, runs it, and prints the transcript the OS's `cte
     posix_tests.py --children-c       print the host's transcript of `libc/tests/c/children.c` (`ctest children`, a test of the suite)
     posix_tests.py --fdthreads-c      print the host's transcript of `libc/tests/c/fdthreads.c` (`ctest fdthreads`)
     posix_tests.py --files-c          print the host's transcript of `libc/tests/c/files.c` (`ctest files`)
+    posix_tests.py --locks-c          print the host's transcript of `libc/tests/c/locks.c` (`ctest locks all`: every line `ok`, the independent oracle of STR13's locks)
     posix_tests.py --sockets-c        print the host's transcript of `libc/tests/c/sockets_threads.c` (the threaded part of `ctest sockets`)
     posix_tests.py --epoll-c          print the host's transcript of `libc/tests/c/epoll.c` (`ctest epoll`, a test of the suite; a Linux host's)
     posix_tests.py --pollmany-c       print the host's transcript of `libc/tests/c/pollmany.c` (`ctest pollmany`, a test of the suite; a Linux host's)
@@ -248,6 +249,20 @@ def host_files_c_transcript():
         return run.stdout.splitlines()
 
 
+def host_locks_c_transcript():
+    """`libc/tests/c/locks.c` built and run on the host (STR13): its transcript, in which every line is `ok` (the OS's run of each case must exit 0)."""
+    with tempfile.TemporaryDirectory() as d:
+        exe = os.path.join(d, "locks_host")
+        cc = subprocess.run(["cc", "-O1", "-w", "-DSTANDALONE", "-o", exe, os.path.join(ROOT, "libc", "tests", "c", "locks.c"), "-lpthread"], capture_output=True, text=True)
+        if cc.returncode != 0:
+            raise SystemExit("could not build the host locks program: " + cc.stderr[-600:])
+        run = subprocess.run([exe, "all", d], capture_output=True, text=True, timeout=120, cwd=d)
+        lines = run.stdout.splitlines()
+        if run.returncode != 0 or any(l.startswith("FAIL") for l in lines):
+            raise SystemExit(f"the host locks program exited {run.returncode}: {run.stdout[-900:]}")
+        return lines
+
+
 def files_c_expected():
     """What `ctest files` must print: `files.expected`, which the host's run must still agree with."""
     want = committed("files.expected")
@@ -311,6 +326,8 @@ def wait_self_test():
     wait_c_expected("pollmany", "spawnin", expected="pipein.expected")
     wait_c_expected("fdkinds")
     wait_c_expected("limits")
+    # STR13: the locks program on the host is the oracle of the OS's locks: it must pass there
+    host_locks_c_transcript()
     # IOL1: paths are Linux's (the host's own PATH_MAX is the oracle)
     wait_c_expected("paths", "paths")
     # LLIM3: the arguments and the environment at Linux's size (the host is Linux: its own ARG_MAX is the transcript's oracle)
@@ -481,6 +498,8 @@ if __name__ == "__main__":
         print("\n".join(host_children_c_transcript()))
     elif "--files-c" in sys.argv:
         print("\n".join(host_files_c_transcript()))
+    elif "--locks-c" in sys.argv:
+        print("\n".join(host_locks_c_transcript()))
     elif "--fdthreads-c" in sys.argv:
         print("\n".join(host_fdthreads_c_transcript()))
     elif "--pshared-c" in sys.argv:

@@ -6,7 +6,7 @@
 use crate::rpc;
 use crate::sys;
 use falloc::{FBox, FVec, NoMemory};
-use proto::file::{self, Reply, Request};
+use proto::file::{self, lock, Reply, Request};
 
 /// The deadline of a call to a file server: none (OD420). A server on this machine answers, or its end of the channel closes (PEER_CLOSED); no backstop
 /// of ours stands in for either, and a program that wants a deadline gives one to the service it calls, not to this client.
@@ -34,6 +34,8 @@ impl Stat {
                 mode: file::ABSENT,
                 uid: file::ABSENT,
                 gid: file::ABSENT,
+                ino: 0,
+                dev: 0,
             },
         }
     }
@@ -87,6 +89,8 @@ pub struct DirEntry {
     pub is_dir: bool,
     /// A symbolic link (never also `is_dir`).
     pub is_link: bool,
+    /// The entry's node id on its server (what `stat` of it says as `ino`); 0 when the server does not say.
+    pub id: u64,
     pub name: FVec<u8>,
 }
 
@@ -780,6 +784,85 @@ impl Fs {
         Self::parse_stat(&r).map_err(Stopped::Status)
     }
 
+    /// A **lock owner** on this file connection (STR13): a connection of its own that holds `fcntl`'s record locks for the process whose deadlock token is `token`
+    /// and whose pid is `pid` (what `F_GETLK` says). The server releases everything the owner holds when this end closes, by `close` or by the process dying. Needs
+    /// READ or WRITE on the file. Returns the channel end (the owner is not an `Fs` to anything but the lock calls).
+    pub fn lock_owner(&mut self, token: u64, pid: u64) -> Result<Fs, FsError> {
+        let c = sys::channel_create();
+        if c.status != 0 {
+            return Err(c.status.into());
+        }
+        let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
+        match self.call(file::op::LOCK_OWNER, 0, 0, token, pid, &[], Some(theirs)) {
+            Ok(a) if a.status == 0 => Ok(Fs::new(mine)),
+            Ok(a) => {
+                sys::handle_close(mine);
+                Err(a.status.into())
+            }
+            Err(e) => {
+                sys::handle_close(mine);
+                Err(e)
+            }
+        }
+    }
+
+    /// Take a lock on `start..end` (`lock::END`: to the end of the file) now or fail: `LOCK_BUSY` if another owner holds a conflicting one. `shared`: a read lock.
+    pub fn lock(&mut self, shared: bool, start: u64, end: u64) -> Result<(), FsError> {
+        let kind = [if shared {
+            lock::SHARED
+        } else {
+            lock::EXCLUSIVE
+        }];
+        self.simple(file::op::LOCK, start, end, &kind).map(|_| ())
+    }
+
+    /// [`Fs::lock`] that may wait: when it must, the answer is the request's ticket and the server writes one message to `waiter` (and closes it) when the lock is
+    /// granted, or closes it if the request ends some other way. The handle is the server's in every case. `0`: granted at once (`waiter` is closed).
+    pub fn lock_wait(
+        &mut self,
+        shared: bool,
+        start: u64,
+        end: u64,
+        waiter: u64,
+    ) -> Result<u64, FsError> {
+        let kind = [if shared {
+            lock::SHARED
+        } else {
+            lock::EXCLUSIVE
+        }];
+        let r = self.call(file::op::LOCK_WAIT, 0, 0, start, end, &kind, Some(waiter))?;
+        if r.status != 0 {
+            return Err(r.status.into());
+        }
+        Ok(r.a)
+    }
+
+    /// Release this owner's (or this file connection's) locks within `start..end`.
+    pub fn unlock(&mut self, start: u64, end: u64) -> Result<(), FsError> {
+        self.simple(file::op::UNLOCK, start, end, &[]).map(|_| ())
+    }
+
+    /// The first lock of another owner that would stop this owner from taking `start..end`, if any.
+    pub fn test_lock(
+        &mut self,
+        shared: bool,
+        start: u64,
+        end: u64,
+    ) -> Result<Option<lock::Conflict>, FsError> {
+        let kind = [if shared {
+            lock::SHARED
+        } else {
+            lock::EXCLUSIVE
+        }];
+        let r = self.simple(file::op::TESTLOCK, start, end, &kind)?;
+        lock::Conflict::decode(r.a, &r.payload).map_err(|_| FsError::Status(-4))
+    }
+
+    /// End the wait `ticket`: `true` if it was still waiting (its endpoint is closed with no message), `false` if it is over (granted, or never waited).
+    pub fn lock_cancel(&mut self, ticket: u64) -> Result<bool, FsError> {
+        Ok(self.simple(file::op::LOCK_CANCEL, ticket, 0, &[])?.a == 1)
+    }
+
     pub fn fstat(&mut self) -> Result<Stat, FsError> {
         let a = self.simple(file::op::FSTAT, 0, 0, &[])?;
         Self::parse_stat(&a)
@@ -950,6 +1033,7 @@ impl Fs {
             out.try_push(DirEntry {
                 is_dir: e.is_dir,
                 is_link: e.is_link,
+                id: e.id,
                 name: FVec::try_from_slice(e.name)?,
             })?;
         }

@@ -58966,6 +58966,16 @@ fn ctest_fork_case_in(
     extra_pages: u64,
     ipc_bytes: Option<u64>,
 ) -> Result<i64, Detail> {
+    ctest_case_in(&[b"ctest", b"fork", which], extra_pages, ipc_bytes)
+}
+
+/// STR13: `ctest locks <case> /tmp` (`libc/tests/c/locks.c`) in a job of its own, on a scratch filesystem: the program's exit code (0: every check held).
+fn ctest_locks_case(which: &[u8]) -> Result<i64, Detail> {
+    ctest_case_in(&[b"ctest", b"locks", which, b"/tmp"], u64::MAX, None)
+}
+
+/// A `ctest` program with `args`, in a job of its own with a scratch filesystem (see [`ctest_fork_case`]).
+fn ctest_case_in(args: &[&[u8]], extra_pages: u64, ipc_bytes: Option<u64>) -> Result<i64, Detail> {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
     let image = rt::spawn::ImageRef {
@@ -58995,13 +59005,7 @@ fn ctest_fork_case_in(
     let tmp = fsroot
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
-    let s = Startup::with(
-        &[b"ctest", b"fork", which],
-        &[],
-        &[(b"/", 0), (b".", 1), (b"/tmp", 2)],
-        &[],
-    )
-    .unwrap();
+    let s = Startup::with(args, &[], &[(b"/", 0), (b".", 1), (b"/tmp", 2)], &[]).unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn_in(&bytes, &[slash.ch, dot.ch, tmp.ch], j)
@@ -60044,6 +60048,214 @@ fn a_chain_of_1000_snapshots_reads_its_root() -> Outcome {
 fn killing_a_fork_child_leaks_nothing() -> Outcome {
     let code = ctest_fork_case(b"killed", u64::MAX)?;
     ensure_eq!(code, 0, "ctest fork killed exits 0");
+    Ok(())
+}
+
+/// STR13: a holder that is killed frees its record locks (the server sees its lock owner's channel close), and a thread of another process that waited for one of them is
+/// granted it: `ctest locks killed` (`libc/tests/c/locks.c`, whose host run is the oracle of its lines).
+fn a_killed_holder_frees_its_locks_and_the_waiter_is_granted() -> Outcome {
+    let code = ctest_locks_case(b"killed")?;
+    ensure_eq!(code, 0, "ctest locks killed exits 0");
+    Ok(())
+}
+
+/// STR13: two threads of one process wait for two different locks the other process holds; each is granted its own, when that lock is let go and not before (one wait, one
+/// channel): `ctest locks threads`.
+fn two_threads_waiting_for_two_locks_each_get_their_own() -> Outcome {
+    let code = ctest_locks_case(b"threads")?;
+    ensure_eq!(code, 0, "ctest locks threads exits 0");
+    Ok(())
+}
+
+/// STR13: the rest of `libc/tests/c/locks.c`, case by case (each is its own process tree with its own scratch filesystem): overlapping record locks of two processes, the close of
+/// any descriptor dropping them, a fork child's share of `flock` and none of `fcntl`, a `flock` waiter granted, `EDEADLK`, `EINTR`, and `stat`, `fstat` and `readdir` naming a
+/// file alike.
+fn record_locks_and_flock_between_processes_match_the_host() -> Outcome {
+    for case in [
+        &b"overlap"[..],
+        b"close",
+        b"fork",
+        b"exit",
+        b"flock",
+        b"deadlock",
+        b"eintr",
+        b"identity",
+        b"sqliteopen",
+    ] {
+        let code = ctest_locks_case(case)?;
+        ensure_eq!(
+            code,
+            0,
+            "ctest locks <case> exits 0 (the case is the one in the line above)"
+        );
+    }
+    Ok(())
+}
+
+/// STR13: `stat` says the volume and the node of the server, and two servers never say alike: the same path in two memfsd instances has the same node number and two volumes.
+fn two_servers_never_name_a_file_alike() -> Outcome {
+    let (_p1, mut r1, _) = start_memfsd()?;
+    let (_p2, mut r2, _) = start_memfsd()?;
+    let a = r1.stat(b"home/hello.txt").map_err(|e| msg_e(e, line!()))?;
+    let b = r2.stat(b"home/hello.txt").map_err(|e| msg_e(e, line!()))?;
+    let c = r1.stat(b"home/lines.txt").map_err(|e| msg_e(e, line!()))?;
+    ensure!(
+        a.info.ino != 0 && a.info.dev != 0,
+        "a server that has ids says them"
+    );
+    ensure_eq!(a.info.ino, b.info.ino, "one tree, one node number");
+    ensure!(a.info.dev != b.info.dev, "two servers, two volumes");
+    ensure_eq!(a.info.dev, c.info.dev, "one server, one volume");
+    ensure!(a.info.ino != c.info.ino, "two files, two numbers");
+    // (the descriptor says it too)
+    let mut f = r1
+        .open(b"home/hello.txt", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    let fs = f.fstat().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        (fs.info.dev, fs.info.ino),
+        (a.info.dev, a.info.ino),
+        "fstat equals stat"
+    );
+    Ok(())
+}
+
+/// A program of the boot image started on `fs`'s root (as `/`, `.` and `/tmp`) with `args` and a socket for its standard output: the process, and the read end of the socket.
+fn start_in_scratch_fs(
+    fs: &mut Fs,
+    program: &[u8],
+    args: &[&[u8]],
+) -> Result<(u64, u64, u64), Detail> {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, program)?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let slash = fs.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+    let dot = fs
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let tmp = fs
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let (out_mine, out_theirs) = socket()?;
+    // (a standard input that stays open and says nothing: a program that finds none closed is ended by the hangup)
+    let (in_mine, in_theirs) = socket()?;
+    let s = Startup::with(
+        args,
+        &[],
+        &[(b"/", 0), (b".", 1), (b"/tmp", 2)],
+        &[(Role::Stdout, 3), (Role::Stdin, 4)],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = image
+        .spawn_in(
+            &bytes,
+            &[slash.ch, dot.ch, tmp.ch, out_theirs, in_theirs],
+            j,
+        )
+        .map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn: {e:?}"));
+            d
+        })?;
+    Ok((p, out_mine, in_mine))
+}
+
+/// What the program wrote, once it has ended, and its exit code.
+fn finish_in_scratch_fs(p: u64, out: u64, inp: u64, ms: u64) -> Result<(i64, Vec<u8>), Detail> {
+    wait_ended(p, ms)?;
+    let code = sys::process_exit_code(p).a1 as i64;
+    sys::handle_close(p);
+    let mut all = Vec::new();
+    let mut b = [0u8; 256];
+    while let Ok(n) = rt::io::read(out, &mut b) {
+        if n == 0 {
+            break;
+        }
+        all.extend_from_slice(&b[..n]);
+    }
+    sys::handle_close(out);
+    sys::handle_close(inp);
+    Ok((code, all))
+}
+
+/// STR13 (T142 (1)): two `sqlite3` shells write one database file at once, 100 rows each, every row in a transaction of its own (a journal, `fsync`, the shared, reserved,
+/// pending and exclusive locks as `fcntl` ranges), and a third reads it back: `pragma integrity_check` says `ok` and every row of both writers is there. Without locks that
+/// are held the writers fail (planted by hand with `fcntl` answering every request as granted: `Error: stepping, disk I/O error`). The integrity check is SQLite's own, run on
+/// the OS; the host's `sqlite3` is the oracle of the shell test's database (`scripts/s4e_shell_test.py`), not of this one: the suite has no host to ask.
+fn two_sqlite_writers_keep_the_database_whole() -> Outcome {
+    let (_p, mut fs, _bi) = start_memfsd()?;
+    let script = |who: u32| -> Vec<u8> {
+        let mut s = Vec::new();
+        for i in 0..100 {
+            s.extend_from_slice(format!("insert into t values({who},{i});").as_bytes());
+        }
+        s
+    };
+    let (p0, o0, i_p0) = start_in_scratch_fs(
+        &mut fs,
+        b"bin/sqlite3",
+        &[b"sqlite3", b"/tmp/w.db", b"create table t(w int, n int);"],
+    )?;
+    let (code, out) = finish_in_scratch_fs(p0, o0, i_p0, 120_000)?;
+    if code != 0 || !out.is_empty() {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(
+            &mut d,
+            format_args!(
+                "sqlite3 makes the table: exit {code}, said {:?}",
+                String::from_utf8_lossy(&out)
+            ),
+        );
+        return Err(d);
+    }
+    let (s1, s2) = (script(1), script(2));
+    let a1: [&[u8]; 4] = [b"sqlite3", b"/tmp/w.db", b".timeout 60000", &s1];
+    let a2: [&[u8]; 4] = [b"sqlite3", b"/tmp/w.db", b".timeout 60000", &s2];
+    let (p1, o1, i_p1) = start_in_scratch_fs(&mut fs, b"bin/sqlite3", &a1)?;
+    let (p2, o2, i_p2) = start_in_scratch_fs(&mut fs, b"bin/sqlite3", &a2)?;
+    let (c1, w1) = finish_in_scratch_fs(p1, o1, i_p1, 300_000)?;
+    let (c2, w2) = finish_in_scratch_fs(p2, o2, i_p2, 300_000)?;
+    if (c1, c2) != (0, 0) || !w1.is_empty() || !w2.is_empty() {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(
+            &mut d,
+            format_args!(
+                "both writers finish without an error: exit {c1} {c2}, said {:?} {:?}",
+                String::from_utf8_lossy(&w1),
+                String::from_utf8_lossy(&w2)
+            ),
+        );
+        return Err(d);
+    }
+    let (p3, o3, i_p3) = start_in_scratch_fs(
+        &mut fs,
+        b"bin/sqlite3",
+        &[
+            b"sqlite3",
+            b"/tmp/w.db",
+            b"pragma integrity_check;",
+            b"select w, count(*) from t group by w order by w;",
+        ],
+    )?;
+    let (c3, out) = finish_in_scratch_fs(p3, o3, i_p3, 120_000)?;
+    if c3 != 0 || out != b"ok\n1|100\n2|100\n" {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(
+            &mut d,
+            format_args!(
+                "the database is whole and has every row of both writers: exit {c3}, said {:?}",
+                String::from_utf8_lossy(&out)
+            ),
+        );
+        return Err(d);
+    }
     Ok(())
 }
 
@@ -67812,6 +68024,26 @@ pub fn app_main() -> i32 {
             partial_munmap_gives_the_pages_back,
         ),
         ("a_split_thread_stack_is_freed", a_split_thread_stack_is_freed),
+        (
+            "a_killed_holder_frees_its_locks_and_the_waiter_is_granted",
+            a_killed_holder_frees_its_locks_and_the_waiter_is_granted,
+        ),
+        (
+            "two_threads_waiting_for_two_locks_each_get_their_own",
+            two_threads_waiting_for_two_locks_each_get_their_own,
+        ),
+        (
+            "record_locks_and_flock_between_processes_match_the_host",
+            record_locks_and_flock_between_processes_match_the_host,
+        ),
+        (
+            "two_servers_never_name_a_file_alike",
+            two_servers_never_name_a_file_alike,
+        ),
+        (
+            "two_sqlite_writers_keep_the_database_whole",
+            two_sqlite_writers_keep_the_database_whole,
+        ),
         (
             "open_posix_fork_cases_match_the_host",
             open_posix_fork_cases_match_the_host,

@@ -26,6 +26,8 @@
 //! started with the descriptor gets a duplicate of the same stream ([`stdio_for_child`]). A call that is interrupted goes back to the caller (`EINTR`): none is made again here.
 //! Everything else (`fstat`, `ftruncate`, `fsync`, `mmap`'s VMO) stays a message on the connection. A file whose server sent no stream is the paragraph above, unchanged.
 
+pub(crate) mod locks;
+
 use crate::errno;
 use crate::poll::{Look, Watchers};
 use alloc::boxed::Box;
@@ -684,6 +686,9 @@ pub fn dup_to(from: c_int, to: c_int) -> c_int {
     drop(t);
     match r {
         Ok(old) => {
+            if let Some(o) = &old {
+                locks::closing(o);
+            }
             drop(old);
             to
         }
@@ -794,6 +799,9 @@ pub(crate) fn errno_of(status: i32) -> c_int {
         ps::BAD_NAME => 84, // EILSEQ: a name that is not UTF-8 or has a control character (FS-SPEC F6)
         ps::SYMLINK | LOOP => 40, // ELOOP
         ps::BAD_TARGET => 22, // EINVAL: a link target the server refuses
+        ps::DEADLOCK => 35, // EDEADLK: a lock wait that would close a circle of processes (STR13)
+        ps::LOCK_BUSY => 11, // EAGAIN: a lock another process holds
+        ps::LOCK_LIMIT => 37, // ENOLCK: the process holds or waits for as many locks as one may
         -3 => 13,           // EACCES
         -9 => 27,           // EFBIG: TOO_BIG, a stream write past the largest size a file may have
         -14 => 4,           // EINTR: a stream call that a signal interrupted (no byte had moved)
@@ -1193,6 +1201,8 @@ pub fn forget_sockets() {
 
 /// In the child: its descriptor table is its own.
 pub fn fork_child() {
+    // (the parent's lock owners are the parent's: the copies of their channels are closed, so that the parent's death still releases its locks)
+    locks::fork_child();
     // (forked from inside a `vfork` child: its table is this process's only one. The other is forgotten and not dropped: its
     // descriptions were not passed to this process)
     let mut t = FDS.lock();
@@ -1534,6 +1544,8 @@ pub extern "C" fn close(fd: c_int) -> c_int {
         // (dropped with no lock held: the last descriptor of a description closes it; a call another thread is inside holds it
         // until that call ends)
         Some(e) => {
+            // (POSIX: closing any descriptor of a file ends the process's record locks on it)
+            locks::closing(&e);
             drop(e);
             0
         }
@@ -2037,15 +2049,19 @@ pub extern "C" fn fdatasync(fd: c_int) -> c_int {
     fsync(fd)
 }
 
-/// The entries of a directory, read whole when it is opened: `(name, is_dir, is_link)`. `Err` is an errno.
-pub fn dir_entries(path: &[u8]) -> Result<Vec<(Vec<u8>, bool, bool)>, c_int> {
+/// One entry of [`dir_entries`]: its name, whether it is a directory, whether it is a link and its id.
+pub type DirEntryInfo = (Vec<u8>, bool, bool, u64);
+
+/// The entries of a directory, read whole when it is opened: `(name, is_dir, is_link, id)` (the id is the node's on its server, the `st_ino` of the same
+/// file, or 0). `Err` is an errno.
+pub fn dir_entries(path: &[u8]) -> Result<Vec<DirEntryInfo>, c_int> {
     // (`opendir` and `glob` give a path like any other call: `PATH_MAX` bytes or more is `ENAMETOOLONG`)
     if path.len() >= pathres::PATH_MAX {
         return Err(ENAMETOOLONG);
     }
     match open_path(path, pf::DIRECTORY, rights::READ | rights::ENUMERATE) {
         Ok((mut fs, _)) => {
-            let mut all: Vec<(Vec<u8>, bool, bool)> = Vec::new();
+            let mut all: Vec<DirEntryInfo> = Vec::new();
             let r = loop {
                 let cookie = all.last().map(|e| e.0.clone()).unwrap_or_default();
                 // (a page is a reply like a read's, and is sized like one)
@@ -2053,7 +2069,7 @@ pub fn dir_entries(path: &[u8]) -> Result<Vec<(Vec<u8>, bool, bool)>, c_int> {
                     Ok(page) if page.is_empty() => break Ok(()),
                     Ok(page) => all.extend(
                         page.into_iter()
-                            .map(|e| (e.name.to_vec(), e.is_dir, e.is_link)),
+                            .map(|e| (e.name.to_vec(), e.is_dir, e.is_link, e.id)),
                     ),
                     Err(e) => break Err(errno_of(e.status())),
                 }
@@ -2203,14 +2219,9 @@ pub fn vfork_leave() {
 /// defaults.
 #[no_mangle]
 pub extern "C" fn fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
-    // F_GETLK, F_SETLK, F_SETLKW: every lock is granted and nothing is held (advisory, and one writer at a time is the caller's
-    // business: work item T142); F_GETLK says the region is unlocked. `arg` is the pointer to the `struct flock`.
+    // F_GETLK, F_SETLK, F_SETLKW (STR13): record locks held through the file's server (`locks.rs`); `arg` is the pointer to the `struct flock`.
     if (5..=7).contains(&cmd) {
-        if cmd == 5 && arg != 0 {
-            // SAFETY: the caller passes a `struct flock` for F_GETLK; `l_type` is its first field (a `short`)
-            unsafe { *(arg as *mut i16) = 2 }; // F_UNLCK
-        }
-        return 0;
+        return locks::fcntl_lock(fd, cmd, arg);
     }
     if cmd == 0 || cmd == 1030 {
         // F_DUPFD, F_DUPFD_CLOEXEC: the lowest free descriptor from `arg`
@@ -2369,8 +2380,8 @@ pub struct Timespec {
 
 /// `struct stat` (USER-VIEW-SPEC section 6): the mode, owner and group are the node's advisory `posix.*` attributes or defaults
 /// (directories `0755`, files `0644`, links `0777`; the owner and group of the session); `st_nlink` is 1 (hard links are refused);
-/// `st_dev` and `st_ino` are opaque tokens (the mount the node was found through, and a hash of its path), never ids a server
-/// or a disk format uses.
+/// `st_dev` and `st_ino` are the server's id of the volume and of the node (STR13), the same in `stat`, `fstat` and `readdir`, so two names of one file
+/// are equal on both and the files of two servers never are; a server with no ids (devd, procd, registryd) is told by a hash of the path.
 #[repr(C)]
 pub struct Stat {
     pub st_dev: u64,
@@ -2433,8 +2444,10 @@ unsafe fn fill_stat(out: *mut Stat, info: &proto::file::StatInfo, dev: u64, abs:
         tv_nsec: nanos,
     };
     *out = Stat {
-        st_dev: dev,
-        st_ino: fnv(abs),
+        // (the server's own ids when it gives them: the volume and the node, the same in `stat`, `fstat` and `readdir` of any process; a server that has
+        // none (the device and process servers) is named by the path, as before)
+        st_dev: if info.dev != 0 { info.dev } else { dev },
+        st_ino: if info.ino != 0 { info.ino } else { fnv(abs) },
         st_mode: kind_bits | perm,
         st_nlink: 1,
         st_uid: if info.uid == ABSENT {
@@ -2474,8 +2487,8 @@ pub(crate) unsafe fn stat_b(p: &[u8], out: *mut Stat, nofollow: bool) -> c_int {
     })
     .map_err(status_of);
     match r {
-        Ok(((s, h), abs)) => {
-            fill_stat(out, &s.info, h, &abs);
+        Ok(((s, _), abs)) => {
+            fill_stat(out, &s.info, 0, &abs);
             0
         }
         Err(e) => fail(e),
@@ -2618,6 +2631,8 @@ pub unsafe extern "C" fn fstat(fd: c_int, out: *mut Stat) -> c_int {
                 mode: 0o620,
                 uid: proto::file::ABSENT,
                 gid: proto::file::ABSENT,
+                ino: 0,
+                dev: 0,
             };
             fill_stat(out, &info, 0, &[]);
             (*out).st_mode = if pair {
@@ -2637,6 +2652,8 @@ pub unsafe extern "C" fn fstat(fd: c_int, out: *mut Stat) -> c_int {
                 mode: 0o600,
                 uid: proto::file::ABSENT,
                 gid: proto::file::ABSENT,
+                ino: 0,
+                dev: 0,
             };
             fill_stat(out, &info, 0, &[]);
             (*out).st_mode = 0o600;
@@ -2650,6 +2667,8 @@ pub unsafe extern "C" fn fstat(fd: c_int, out: *mut Stat) -> c_int {
                 mode: 0o777,
                 uid: proto::file::ABSENT,
                 gid: proto::file::ABSENT,
+                ino: 0,
+                dev: 0,
             };
             fill_stat(out, &info, 0, &[]);
             (*out).st_mode = S_IFSOCK | 0o777;

@@ -64,6 +64,13 @@ impl<N, E> Transport<Conn<N, E>> for Core<Conn<N, E>> {
         rt::sys::handle_close(handle);
     }
 
+    fn notify(&mut self, handle: u64) -> bool {
+        // (one byte on the waiter's own channel: its room is the waiter's, and a write that is refused for want of it, or because the end is gone, is not a grant)
+        let r = rt::sys::channel_write(handle, [1u8].as_ptr(), 1, core::ptr::null(), 0);
+        rt::sys::handle_close(handle);
+        r.status == 0
+    }
+
     fn park(&mut self, key: u64) {
         Core::park(self, key);
     }

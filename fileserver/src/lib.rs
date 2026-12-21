@@ -13,6 +13,11 @@
 //! its table under a [`Token`] ([`Backend::park`] says which wait it is), stops reading its connection, and [`Server::resume`] runs it again when the
 //! backend's event comes. The backend finds a parked request by its token: nothing here walks the parked requests.
 //!
+//! **Locks (STR13).** `LOCK_OWNER`, `LOCK`, `LOCK_WAIT`, `UNLOCK`, `TESTLOCK` and `LOCK_CANCEL` are answered here, over two `filelock` tables: `flock`'s whole-file locks
+//! belong to the file connection the request came on, `fcntl`'s ranges to a *lock owner* (a connection of its own, made by `LOCK_OWNER` from the endpoint the request
+//! carries, which only lock operations may use and whose closing, by its holder's act or death, releases everything it holds). Nothing waits in the server: a request
+//! that must wait is queued and its endpoint is written once, and closed, when the lock is granted.
+//!
 //! **Allocation.** Only `falloc`'s types: a refused allocation answers `NO_MEMORY` and the server lives on (OD422).
 //!
 //! **Statuses.** A backend answers with the wire status (`proto::file::status`, or the kernel's `Status::code()`) of the failure, since what a
@@ -23,7 +28,8 @@
 
 use abi::status::Status;
 use falloc::{FMap, FVec, NoMemory};
-use proto::file::{self, flags, op, rights as pr, status, StatInfo};
+use filelock::{Kind as LockKind, Locks, Range, Refused, Reply as LockReply, Sink};
+use proto::file::{self, flags, lock, op, rights as pr, status, StatInfo};
 use svc::{AccountId, Limits, Refuse};
 
 #[cfg(feature = "rt")]
@@ -62,12 +68,37 @@ pub const fn kind_byte(k: Kind) -> u8 {
     }
 }
 
+/// What a connection is for: the ordinary kind, or a **lock owner** (`LOCK_OWNER`), which only lock operations may use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Node,
+    LockOwner,
+}
+
 /// What a connection is bound to. `ext` is the backend's own per-connection state (who pays, where a read goes on).
 pub struct Conn<N, E> {
     pub node: N,
     pub rights: u32,
     pub is_dir: bool,
     pub ext: E,
+    /// The number the lock tables know this connection by (made by the server; never reused).
+    pub lid: u64,
+    pub role: Role,
+}
+
+impl<N, E> Conn<N, E> {
+    /// A connection the server's own wiring makes outside `Server::add_conn` (a listener, a policy channel): it has no rights, so it never locks, and its lock identity
+    /// (0) is no connection's that does.
+    pub fn plain(node: N, rights: u32, is_dir: bool, ext: E) -> Conn<N, E> {
+        Conn {
+            node,
+            rights,
+            is_dir,
+            ext,
+            lid: 0,
+            role: Role::Node,
+        }
+    }
 }
 
 /// Whether the attempt goes on or has missed.
@@ -111,6 +142,9 @@ pub trait Transport<C> {
     fn pop_closed(&mut self) -> Option<C>;
     fn reply(&mut self, rq: Req, bytes: FVec<u8>, handle: Option<u64>) -> Sent;
     fn close_handle(&mut self, handle: u64);
+    /// A lock wait is over: write one message of one byte on the channel end `handle` (a waiter's) and close it. `false`: nothing was written, because the other
+    /// end has gone, or `handle` is not a channel that takes it (the handle is closed either way).
+    fn notify(&mut self, handle: u64) -> bool;
     /// Stop reading `key`: its request is parked.
     fn park(&mut self, key: u64);
     /// Read `key` again: its parked request is done.
@@ -200,14 +234,19 @@ pub trait Backend {
     /// Read-only nodes never grant WRITE or CREATE.
     fn is_readonly(&mut self, node: Self::Node) -> bool;
     /// The entries of `dir` after `cookie` (the last name the client saw), at most `max` of them, in order; `visit` says whether to go on.
+    ///
+    /// `visit` takes the entry's name, kind and **node id** (what `stat` says as `ino`).
     fn read_dir(
         &mut self,
         dir: Self::Node,
         cookie: Option<&[u8]>,
         max: usize,
-        visit: &mut dyn FnMut(&[u8], Kind) -> bool,
+        visit: &mut dyn FnMut(&[u8], Kind, u64) -> bool,
     ) -> Result<(), i32>;
+    /// What `STAT` says: its `ino` and `dev` are the node id and the volume's id (STR13).
     fn stat(&mut self, node: Self::Node) -> Result<StatInfo, i32>;
+    /// The node's id, which no other live node of this server has: `stat`'s `ino`, `read_dir`'s entries' ids and what the lock tables name a file by. Never misses.
+    fn node_id(&mut self, node: Self::Node) -> u64;
 
     // ---- data ----
 
@@ -326,6 +365,42 @@ pub struct Server<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> {
     next_token: u64,
     /// An open that failed after its connection was made has ended that connection, and with it the endpoint: the handler must not close it again.
     endpoint_ended: bool,
+    /// The range locks (`fcntl`'s: owners are lock-owner connections, found circles refused) and the whole-file locks (`flock`'s: owners are file connections).
+    plocks: Locks,
+    flocks: Locks,
+    next_lid: u64,
+}
+
+/// What the lock tables tell the transport: a granted request's waiter is written and closed, a request that ends otherwise has its endpoint closed.
+struct LinkSink<'a, C, T>(&'a mut T, core::marker::PhantomData<C>);
+
+impl<'a, C, T> LinkSink<'a, C, T> {
+    fn of(link: &'a mut T) -> LinkSink<'a, C, T> {
+        LinkSink(link, core::marker::PhantomData)
+    }
+}
+
+impl<C, T: Transport<C>> Sink for LinkSink<'_, C, T> {
+    fn granted(&mut self, tag: u64) -> bool {
+        self.0.notify(tag)
+    }
+    fn dropped(&mut self, tag: u64) {
+        self.0.close_handle(tag);
+    }
+}
+
+/// The range `a..b` of a lock request, or `None` if it is empty.
+fn lock_range(a: u64, b: u64) -> Option<Range> {
+    Range::new(a, b)
+}
+
+/// The kind of a lock request (its payload's one byte).
+fn lock_kind(payload: &[u8]) -> Option<LockKind> {
+    match payload {
+        [lock::SHARED] => Some(LockKind::Shared),
+        [lock::EXCLUSIVE] => Some(LockKind::Exclusive),
+        _ => None,
+    }
 }
 
 const fn no_memory() -> i32 {
@@ -358,6 +433,9 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
             parked: FMap::new(),
             next_token: 0,
             endpoint_ended: false,
+            plocks: Locks::new(lock::OWNER_LIMIT, true),
+            flocks: Locks::new(lock::OWNER_LIMIT, false),
+            next_lid: 0,
         }
     }
 
@@ -380,6 +458,7 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         if self.backend.before_reply() == Outcome::Suspend {
             return Err(Refuse::Invalid);
         }
+        self.next_lid += 1;
         let key = self.link.try_add_conn(
             ch,
             account,
@@ -388,6 +467,8 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                 rights,
                 is_dir,
                 ext,
+                lid: self.next_lid,
+                role: Role::Node,
             },
         )?;
         self.backend.conn_added(node);
@@ -396,7 +477,17 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
 
     /// A connection that the transport ended is handed over (the runtime's `Service::closed`).
     pub fn closed(&mut self, conn: Conn<B::Node, B::Ext>) {
+        self.release_locks(&conn);
         self.backend.conn_closed(conn);
+    }
+
+    /// What a connection that ended held in the lock tables goes, and what that lets others have is granted.
+    fn release_locks(&mut self, c: &Conn<B::Node, B::Ext>) {
+        let mut sink = LinkSink::of(&mut self.link);
+        match c.role {
+            Role::LockOwner => self.plocks.drop_owner(c.lid, &mut sink),
+            Role::Node => self.flocks.drop_owner(c.lid, &mut sink),
+        }
     }
 
     /// End a connection and release what it held.
@@ -408,6 +499,7 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
     /// Release what the connections that ended held.
     pub fn release_closed(&mut self) {
         while let Some(c) = self.link.pop_closed() {
+            self.release_locks(&c);
             self.backend.conn_closed(c);
         }
     }
@@ -605,7 +697,7 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         };
         // (file times are the time of the change, not of the last open; what this request creates belongs to the connection's owner)
         self.backend.start_request(&c.ext);
-        let (is_dir, conn_rights, node) = (c.is_dir, c.rights, c.node);
+        let (is_dir, conn_rights, node, role, lid) = (c.is_dir, c.rights, c.node, c.role, c.lid);
         let Ok(req) = file::decode_request(msg) else {
             // (nothing was read; ending a connection is not done twice)
             let _ = self.backend.before_reply();
@@ -619,6 +711,11 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         let txid = req.txid;
         let want = op::handles(req.op);
         if want.is_none() || want != Some(usize::from(endpoint.is_some())) {
+            self.close_ep(endpoint);
+            return self.fail(rq, txid, status::BAD_REQUEST);
+        }
+        // a lock owner takes only lock operations (it has no rights, and is not a way to anything else)
+        if role == Role::LockOwner && !op::is_lock_op(req.op) {
             self.close_ep(endpoint);
             return self.fail(rq, txid, status::BAD_REQUEST);
         }
@@ -873,6 +970,12 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                     Err(e) => self.fail(rq, txid, e),
                 }
             }
+            op::LOCK_OWNER
+            | op::LOCK
+            | op::LOCK_WAIT
+            | op::UNLOCK
+            | op::TESTLOCK
+            | op::LOCK_CANCEL => self.lock_op(rq, &req, endpoint, (node, conn_rights, role, lid)),
             op::DATA_VMO => {
                 let Some(c) = self.link.conn_mut(key) else {
                     return;
@@ -1007,6 +1110,193 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         }
     }
 
+    /// The lock operations (STR13). Every one answers at once. `(node, conn_rights, role, lid)` are the connection's.
+    fn lock_op(
+        &mut self,
+        rq: Req,
+        req: &file::Request<'_>,
+        endpoint: Option<u64>,
+        (node, conn_rights, role, lid): (B::Node, u32, Role, u64),
+    ) {
+        let txid = req.txid;
+        // (nothing here touches storage, so an attempt never misses in this arm; one that has missed is run again, with its endpoint)
+        if self.backend.before_reply() == Outcome::Suspend {
+            return;
+        }
+        let refuse = |this: &mut Self, st: i32| {
+            this.close_ep(endpoint);
+            this.fail(rq, txid, st);
+        };
+        if role == Role::Node && conn_rights & (pr::READ | pr::WRITE) == 0 {
+            return refuse(self, Status::AccessDenied.code());
+        }
+        match req.op {
+            op::LOCK_OWNER => {
+                if role == Role::LockOwner {
+                    return refuse(self, status::BAD_REQUEST);
+                }
+                let Some(ep) = endpoint else {
+                    return self.fail(rq, txid, status::BAD_REQUEST);
+                };
+                let (Some(c), Some(account)) =
+                    (self.link.conn(rq.key), self.link.account_of(rq.key))
+                else {
+                    return refuse(self, status::BAD_REQUEST);
+                };
+                let parent_ext = c.ext;
+                // (the connection limit comes first, as for an open: a refused owner has made nothing)
+                match self.link.admit(account) {
+                    Ok(()) => {}
+                    Err(Refuse::NoMemory) => return refuse(self, no_memory()),
+                    Err(_) => return refuse(self, status::QUOTA),
+                }
+                let ext = match self.backend.child_ext(&parent_ext, None) {
+                    Ok(e) => e,
+                    Err(st) => return refuse(self, st),
+                };
+                match self.add_conn(account, ep, node, 0, false, ext) {
+                    Ok(key) => {
+                        let Some(c) = self.link.conn_mut(key) else {
+                            return self.fail(rq, txid, status::BAD_REQUEST);
+                        };
+                        c.role = Role::LockOwner;
+                        let owner = c.lid;
+                        let id = self.backend.node_id(node);
+                        if self.plocks.open_owner(owner, id, req.a, req.b).is_err() {
+                            // (the connection owns the endpoint now: ending it closes it)
+                            self.close_conn(key);
+                            return self.fail(rq, txid, no_memory());
+                        }
+                        self.send(rq, txid, 0, 0, &[], None);
+                    }
+                    Err(e) => {
+                        self.backend.drop_ext(ext);
+                        let st = match e {
+                            Refuse::NoMemory => no_memory(),
+                            Refuse::Quota => status::QUOTA,
+                            _ => status::BAD_REQUEST,
+                        };
+                        refuse(self, st);
+                    }
+                }
+            }
+            op::LOCK | op::LOCK_WAIT => {
+                let (Some(kind), Some(r)) = (lock_kind(req.payload), lock_range(req.a, req.b))
+                else {
+                    return refuse(self, status::BAD_REQUEST);
+                };
+                // a whole-file lock is of the whole file
+                if role == Role::Node && (r.start != 0 || r.end != lock::END) {
+                    return refuse(self, status::BAD_REQUEST);
+                }
+                // (a request that waits carries the endpoint the grant is told on: one that does not queue closes it)
+                let wait = if req.op == op::LOCK_WAIT {
+                    endpoint
+                } else {
+                    None
+                };
+                if role == Role::Node {
+                    if !self.flocks.has_owner(lid) {
+                        let id = self.backend.node_id(node);
+                        if self.flocks.open_owner(lid, id, 0, 0).is_err() {
+                            return refuse(self, no_memory());
+                        }
+                    }
+                    // Converting a whole-file lock is not atomic (flock(2)): the old lock is let go first, and the request then waits, or fails, without it. A request for
+                    // the kind already held changes nothing.
+                    match self.flocks.held_kind(lid) {
+                        Some(k) if k == kind => {
+                            self.close_ep(endpoint);
+                            return self.send(rq, txid, 0, 0, &[], None);
+                        }
+                        Some(_) => {
+                            let _ = self
+                                .flocks
+                                .unlock(lid, r, &mut LinkSink::of(&mut self.link));
+                        }
+                        None => {}
+                    }
+                }
+                let table = if role == Role::LockOwner {
+                    &mut self.plocks
+                } else {
+                    &mut self.flocks
+                };
+                match table.request(lid, kind, r, wait, &mut LinkSink::of(&mut self.link)) {
+                    Ok(LockReply::Granted) => {
+                        self.close_ep(endpoint);
+                        self.send(rq, txid, 0, 0, &[], None);
+                    }
+                    // (the table keeps the endpoint)
+                    Ok(LockReply::Queued(t)) => self.send(rq, txid, 0, t, &[], None),
+                    Ok(LockReply::Busy) => refuse(self, status::LOCK_BUSY),
+                    Ok(LockReply::Deadlock) => refuse(self, status::DEADLOCK),
+                    Err(Refused::NoMemory) => refuse(self, no_memory()),
+                    Err(Refused::Limit) => refuse(self, status::LOCK_LIMIT),
+                    Err(Refused::NoOwner) => refuse(self, status::BAD_REQUEST),
+                }
+            }
+            op::UNLOCK => {
+                let r = if role == Role::Node {
+                    Range {
+                        start: 0,
+                        end: lock::END,
+                    }
+                } else {
+                    let Some(r) = lock_range(req.a, req.b) else {
+                        return self.fail(rq, txid, status::BAD_REQUEST);
+                    };
+                    r
+                };
+                let table = if role == Role::LockOwner {
+                    &mut self.plocks
+                } else {
+                    &mut self.flocks
+                };
+                match table.unlock(lid, r, &mut LinkSink::of(&mut self.link)) {
+                    // (a connection that never locked holds nothing)
+                    Ok(()) | Err(Refused::NoOwner) => self.send(rq, txid, 0, 0, &[], None),
+                    Err(Refused::NoMemory) => self.fail(rq, txid, no_memory()),
+                    Err(Refused::Limit) => self.fail(rq, txid, status::LOCK_LIMIT),
+                }
+            }
+            op::TESTLOCK => {
+                let (Some(kind), Some(r)) = (lock_kind(req.payload), lock_range(req.a, req.b))
+                else {
+                    return self.fail(rq, txid, status::BAD_REQUEST);
+                };
+                if role != Role::LockOwner {
+                    return self.fail(rq, txid, status::BAD_REQUEST);
+                }
+                match self.plocks.test(lid, kind, r) {
+                    None => self.send(rq, txid, 0, 0, &[], None),
+                    Some(c) => {
+                        let wire = lock::Conflict {
+                            start: c.range.start,
+                            end: c.range.end,
+                            kind: match c.kind {
+                                LockKind::Shared => lock::SHARED,
+                                LockKind::Exclusive => lock::EXCLUSIVE,
+                            },
+                            pid: c.pid,
+                        };
+                        self.send(rq, txid, 0, wire.start, &wire.to_bytes(), None);
+                    }
+                }
+            }
+            _ => {
+                // LOCK_CANCEL: the ticket of a request this connection made
+                let table = if role == Role::LockOwner {
+                    &mut self.plocks
+                } else {
+                    &mut self.flocks
+                };
+                let was = table.cancel(lid, req.a, &mut LinkSink::of(&mut self.link));
+                self.send(rq, txid, 0, u64::from(was), &[], None);
+            }
+        }
+    }
+
     fn rename(
         &mut self,
         node: B::Node,
@@ -1060,16 +1350,18 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
             Err(e) => return self.fail(rq, txid, e),
         };
         let (mut count, mut refused) = (0u64, false);
-        let listed =
-            self.backend.read_dir(
+        let listed = self
+            .backend
+            .read_dir(
                 node,
                 cookie,
                 PAGE_ENTRIES,
-                &mut |name, k| match file::push_entry(
+                &mut |name, k, id| match file::push_entry(
                     &mut out,
                     max,
                     k == Kind::Dir,
                     k == Kind::Symlink,
+                    id,
                     name,
                 ) {
                     Ok(true) => {

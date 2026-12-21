@@ -20,7 +20,7 @@ pub const PATH_MAX: usize = 4096;
 pub fn dir_page(b: u64) -> usize {
     match usize::try_from(b) {
         Ok(0) | Err(_) => MAX_IO,
-        Ok(n) => n.clamp(3 + MAX_COMPONENT, MAX_IO),
+        Ok(n) => n.clamp(ENTRY_HEADER + MAX_COMPONENT, MAX_IO),
     }
 }
 
@@ -149,16 +149,53 @@ pub mod op {
     /// Write the payload at the file's end as it is when the server gets to it (`O_APPEND`: the server's one loop is what makes it atomic between
     /// processes). The reply's `a` is how much was written, its payload the eight bytes of the offset it was written at.
     pub const APPEND: u16 = 30;
+    // Advisory locks of a file (STR13; S4-SPEC section 7, as amended 2026-12-20, item 6). A server of regular files keeps two kinds that do not see each other: the
+    // **whole-file** locks of `flock`, which belong to the file connection a `LOCK` is sent on, and the **range** locks of `fcntl`, which belong to an *owner*: the
+    // connection `LOCK_OWNER` made, which a process keeps one of for each file and sends its range locks on, so that they go when it closes it (by its own act or
+    // by its death). Every one of these answers at once; none is held open. The ranges are `a..b` (`b` exclusive; [`lock::END`] for the file's end).
+    /// Make a lock owner: the endpoint the request carries becomes a connection to this file whose only operations are the lock operations below, and which owns
+    /// the range locks sent on it. `a` is the process's token (a number that names it to every owner it makes, which the server uses to find circles of processes
+    /// waiting for each other), `b` the process id `TESTLOCK` reports. Needs READ or WRITE on this connection. The new connection counts against the account's
+    /// connection limit.
+    pub const LOCK_OWNER: u16 = 31;
+    /// Ask for a lock on `a..b` of the kind in the payload's one byte ([`super::lock::SHARED`], [`super::lock::EXCLUSIVE`]), never waiting. On a file connection it is
+    /// `flock`'s (the range must be the whole file, `0..END`); on a lock owner, `fcntl`'s. The reply's status is OK (granted), `LOCK_BUSY` (another owner holds a
+    /// conflicting range), `LOCK_LIMIT` or `NO_MEMORY`.
+    pub const LOCK: u16 = 32;
+    /// As [`LOCK`], but the request carries one endpoint of a channel, and a request that conflicts **waits**: the reply is OK and its `a` is a ticket (not 0), and
+    /// when the lock is granted the server writes one message of one byte to the endpoint and closes it. If the request ends otherwise (cancelled, its owner
+    /// closed, or the server cannot send), the server closes the endpoint without a message. A request that is granted at once, or refused, answers as `LOCK` does,
+    /// with `a` 0, and closes the endpoint. A request that would close a circle of processes waiting for each other on this server answers `DEADLOCK` (not for
+    /// `flock`'s). One wait is one channel: nothing else may share it.
+    pub const LOCK_WAIT: u16 = 33;
+    /// Let go of `a..b` (a lock owner: range locks cut as POSIX says, which may need memory: `NO_MEMORY`; a file connection: the whole-file lock, whatever the
+    /// range says).
+    pub const UNLOCK: u16 = 34;
+    /// Is `a..b` free for a lock of the kind in the payload (a lock owner only)? OK with `a` the start of the first range of another owner that conflicts and a payload
+    /// of 17 bytes (see [`super::lock::Conflict`]), or OK with an empty payload when there is none.
+    pub const TESTLOCK: u16 = 35;
+    /// End the waiting request `a` (a ticket from `LOCK_WAIT`) of this owner or connection: the reply's `a` is 1 if it was still waiting (the server closed its endpoint
+    /// without a message), 0 if it is not (it was granted, and its message is sent).
+    pub const LOCK_CANCEL: u16 = 36;
 
     /// How many handles a request with this op carries (`None`: unknown op).
     pub fn handles(op: u16) -> Option<usize> {
         match op {
-            OPEN | CLONE | ACCOUNT | PUBLISH | VIEW => Some(1),
+            OPEN | CLONE | ACCOUNT | PUBLISH | VIEW | LOCK_OWNER | LOCK_WAIT => Some(1),
             READDIR | MKDIR | UNLINK | RENAME | STAT | READ | WRITE | GETSIZE | SETSIZE | FSTAT
             | GETVMO | UNPUBLISH | ATTR_SET | ATTR_GET | ATTR_REMOVE | ATTR_LIST | MAKE_INDEX
-            | QUERY | SYMLINK | READLINK | SYNC | DATA_VMO | APPEND => Some(0),
+            | QUERY | SYMLINK | READLINK | SYNC | DATA_VMO | APPEND | LOCK | UNLOCK | TESTLOCK
+            | LOCK_CANCEL => Some(0),
             _ => None,
         }
+    }
+
+    /// Is this one of the lock operations (STR13)? A lock owner's connection takes these and no others.
+    pub fn is_lock_op(op: u16) -> bool {
+        matches!(
+            op,
+            LOCK_OWNER | LOCK | LOCK_WAIT | UNLOCK | TESTLOCK | LOCK_CANCEL
+        )
     }
 
     /// Does this op belong to a directory connection only? (`CLONE`, `ACCOUNT` and `SYNC` are valid on both kinds; every
@@ -282,6 +319,62 @@ pub mod status {
     /// The arguments of a program to start are over Linux's `ARG_MAX` (2 MiB, counted as `execve` counts: `proto::startup::arg_size`) or a string is
     /// 131,072 bytes (`MAX_ARG_STRLEN`, with its NUL) or more (LLIM3, OD408; the shell): the library says `E2BIG`.
     pub const ARG_TOO_BIG: i32 = -119;
+    /// A lock request that would wait would close a circle of processes waiting for each other (STR13): the library says `EDEADLK`.
+    pub const DEADLOCK: i32 = -120;
+    /// A lock request that does not wait meets a conflicting lock of another owner (STR13): the library says `EAGAIN`.
+    pub const LOCK_BUSY: i32 = -121;
+    /// An owner holds, or waits for, as many locks as a server keeps for one (STR13): the library says `ENOLCK`.
+    pub const LOCK_LIMIT: i32 = -122;
+}
+
+/// The operands of the lock operations (STR13).
+pub mod lock {
+    use super::{rd_u64, FrameError};
+
+    /// The kind byte of a lock request: read (shared) and write (exclusive).
+    pub const SHARED: u8 = 1;
+    pub const EXCLUSIVE: u8 = 2;
+    /// The end of a range that runs to the end of the file, whatever its length.
+    pub const END: u64 = u64::MAX;
+    /// The most locks (and queued requests, three each) an owner may have.
+    pub const OWNER_LIMIT: usize = 256;
+
+    /// What `TESTLOCK` reports of the lock in the way: the reply's `a` is its start, and the payload its `end:u64, kind:u8, pid:u64`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Conflict {
+        pub start: u64,
+        pub end: u64,
+        pub kind: u8,
+        pub pid: u64,
+    }
+
+    pub const CONFLICT_PAYLOAD: usize = 17;
+
+    impl Conflict {
+        pub fn to_bytes(&self) -> [u8; CONFLICT_PAYLOAD] {
+            let mut p = [0u8; CONFLICT_PAYLOAD];
+            p[0..8].copy_from_slice(&self.end.to_le_bytes());
+            p[8] = self.kind;
+            p[9..17].copy_from_slice(&self.pid.to_le_bytes());
+            p
+        }
+
+        /// From the reply's `a` and payload (empty: no conflict).
+        pub fn decode(a: u64, payload: &[u8]) -> Result<Option<Conflict>, FrameError> {
+            if payload.is_empty() {
+                return Ok(None);
+            }
+            if payload.len() != CONFLICT_PAYLOAD || !(1..=2).contains(&payload[8]) {
+                return Err(FrameError::BadLength);
+            }
+            Ok(Some(Conflict {
+                start: a,
+                end: rd_u64(payload, 0).ok_or(FrameError::TooShort)?,
+                kind: payload[8],
+                pid: rd_u64(payload, 9).ok_or(FrameError::TooShort)?,
+            }))
+        }
+    }
 }
 
 /// A request, borrowing its payload.
@@ -570,6 +663,8 @@ pub fn split_path(p: &[u8]) -> Result<Path<'_>, PathError> {
 /// One directory entry as `ReadDir` returns it: the name is borrowed (from the server's own table, or from the reply it was read from).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DirEntry<'a> {
+    /// The server's node id of the entry (what `STAT` of it says as `ino`): 0 from a server that has none.
+    pub id: u64,
     pub is_dir: bool,
     /// A symbolic link (kind byte 3). Never also `is_dir`.
     pub is_link: bool,
@@ -586,7 +681,10 @@ fn kind_byte(is_dir: bool, is_link: bool) -> u8 {
     }
 }
 
-/// Pack entries as `kind:u8 (1 file, 2 directory, 3 symlink), name_len:u16, name`, stopping before `max`
+/// The bytes of an entry before its name: `kind:u8, id:u64, name_len:u16`.
+pub const ENTRY_HEADER: usize = 11;
+
+/// Pack entries as `kind:u8 (1 file, 2 directory, 3 symlink), id:u64, name_len:u16, name`, stopping before `max`
 /// bytes, into `out` (appended to; one reservation of exactly the bytes that fit, and a refusal leaves `out` as it was). Returns how many entries fit.
 /// The entries are walked twice (once to count, once to write), so the iterator must be cloneable.
 pub fn encode_entries_into<'a, 'n: 'a, I>(
@@ -601,15 +699,16 @@ where
     let entries = entries.into_iter();
     let (mut size, mut n) = (0, 0);
     for e in entries.clone() {
-        if size + 3 + e.name.len() > max {
+        if size + ENTRY_HEADER + e.name.len() > max {
             break;
         }
-        size += 3 + e.name.len();
+        size += ENTRY_HEADER + e.name.len();
         n += 1;
     }
     let mut w = Enc::new(out, size)?;
     for e in entries.take(n) {
         w.u8(kind_byte(e.is_dir, e.is_link))
+            .u64(e.id)
             .u16(e.name.len() as u16)
             .bytes(e.name);
     }
@@ -637,9 +736,10 @@ pub fn push_entry(
     max: usize,
     is_dir: bool,
     is_link: bool,
+    id: u64,
     name: &[u8],
 ) -> Result<bool, NoMemory> {
-    let need = 3 + name.len();
+    let need = ENTRY_HEADER + name.len();
     if out.len() + need > max {
         return Ok(false);
     }
@@ -651,6 +751,7 @@ pub fn push_entry(
         }
     }
     out.try_push(kind_byte(is_dir, is_link))?;
+    out.try_extend_from_slice(&id.to_le_bytes())?;
     out.try_extend_from_slice(&(name.len() as u16).to_le_bytes())?;
     out.try_extend_from_slice(name)?;
     Ok(true)
@@ -668,10 +769,12 @@ impl<'a> Iterator for Entries<'a> {
     fn next(&mut self) -> Option<DirEntry<'a>> {
         let b = self.rest;
         let kind = *b.first()?;
-        let n = rd_u16(b, 1)? as usize;
-        let name = b.get(3..3 + n)?;
-        self.rest = &b[3 + n..];
+        let id = rd_u64(b, 1)?;
+        let n = rd_u16(b, 9)? as usize;
+        let name = b.get(ENTRY_HEADER..ENTRY_HEADER + n)?;
+        self.rest = &b[ENTRY_HEADER + n..];
         Some(DirEntry {
+            id,
             is_dir: kind == 2,
             is_link: kind == 3,
             name,
@@ -683,12 +786,14 @@ pub fn decode_entries(b: &[u8]) -> Result<Entries<'_>, FrameError> {
     let mut at = 0;
     while at < b.len() {
         let kind = *b.get(at).ok_or(FrameError::TooShort)?;
-        let n = rd_u16(b, at + 1).ok_or(FrameError::TooShort)? as usize;
-        let name = b.get(at + 3..at + 3 + n).ok_or(FrameError::BadLength)?;
+        let n = rd_u16(b, at + 9).ok_or(FrameError::TooShort)? as usize;
+        let name = b
+            .get(at + ENTRY_HEADER..at + ENTRY_HEADER + n)
+            .ok_or(FrameError::BadLength)?;
         if !(1..=3).contains(&kind) || valid_name(name).is_err() {
             return Err(FrameError::BadLength);
         }
-        at += 3 + n;
+        at += ENTRY_HEADER + n;
     }
     Ok(Entries { rest: b })
 }
@@ -703,8 +808,10 @@ pub const ATTR_POSIX_UID: &[u8] = b"posix.uid";
 pub const ATTR_POSIX_GID: &[u8] = b"posix.gid";
 
 /// What `STAT` and `FSTAT` return: the reply's `a` is `size` and the payload is
-/// `kind:u8 (1 file, 2 directory, 3 symlink), mtime:u64 (ns), mode:u32, uid:u32, gid:u32`; a mode, uid or gid the node has no
-/// attribute for is [`ABSENT`]. A directory's size is its entry count, a symlink's its target's length.
+/// `kind:u8 (1 file, 2 directory, 3 symlink), mtime:u64 (ns), mode:u32, uid:u32, gid:u32, ino:u64, dev:u64`; a mode, uid or gid the node has no
+/// attribute for is [`ABSENT`]. A directory's size is its entry count, a symlink's its target's length. `ino` is the server's **node id**, which no other live node of
+/// the server has and which `STAT`, `FSTAT` and `READDIR` all give (STR13); `dev` is an id of the server's volume, the same in every reply of the server and unlike
+/// any other server's. A server that keeps no stored files has neither: both are 0, and the C library makes its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatInfo {
     pub kind: u8,
@@ -713,11 +820,13 @@ pub struct StatInfo {
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
+    pub ino: u64,
+    pub dev: u64,
 }
 
 /// The value of a `StatInfo` field the node has no attribute for.
 pub const ABSENT: u32 = u32::MAX;
-pub const STAT_PAYLOAD: usize = 21;
+pub const STAT_PAYLOAD: usize = 37;
 
 impl StatInfo {
     pub fn encode_payload(&self) -> Result<FVec<u8>, NoMemory> {
@@ -732,6 +841,8 @@ impl StatInfo {
         p[9..13].copy_from_slice(&self.mode.to_le_bytes());
         p[13..17].copy_from_slice(&self.uid.to_le_bytes());
         p[17..21].copy_from_slice(&self.gid.to_le_bytes());
+        p[21..29].copy_from_slice(&self.ino.to_le_bytes());
+        p[29..37].copy_from_slice(&self.dev.to_le_bytes());
         p
     }
 
@@ -747,6 +858,8 @@ impl StatInfo {
             mode: rd_u32(payload, 9).ok_or(FrameError::TooShort)?,
             uid: rd_u32(payload, 13).ok_or(FrameError::TooShort)?,
             gid: rd_u32(payload, 17).ok_or(FrameError::TooShort)?,
+            ino: rd_u64(payload, 21).ok_or(FrameError::TooShort)?,
+            dev: rd_u64(payload, 29).ok_or(FrameError::TooShort)?,
         })
     }
 }

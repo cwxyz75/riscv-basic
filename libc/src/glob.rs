@@ -70,7 +70,7 @@ fn split_last(path: &[u8]) -> (Vec<u8>, Vec<u8>) {
 
 fn exists(path: &[u8]) -> bool {
     let (dir, name) = split_last(path);
-    crate::fd::dir_entries(&dir).is_ok_and(|l| l.iter().any(|(n, _, _)| *n == name))
+    crate::fd::dir_entries(&dir).is_ok_and(|l| l.iter().any(|(n, _, _, _)| *n == name))
 }
 
 fn expand(base: Vec<u8>, comps: &[&[u8]], noescape: bool, out: &mut Vec<Vec<u8>>) {
@@ -92,7 +92,7 @@ fn expand(base: Vec<u8>, comps: &[&[u8]], noescape: bool, out: &mut Vec<Vec<u8>>
         return;
     };
     let flags = FNM_PATHNAME | FNM_PERIOD | if noescape { FNM_NOESCAPE } else { 0 };
-    for (name, is_dir, _) in list {
+    for (name, is_dir, _, _) in list {
         if name == b"." || name == b".." || !cfmt::glob::fnmatch(first, &name, flags) {
             continue;
         }
@@ -134,7 +134,7 @@ pub unsafe extern "C" fn glob(
             let (dir, name) = split_last(&p);
             let is_dir = crate::fd::dir_entries(&dir)
                 .ok()
-                .is_some_and(|l| l.iter().any(|(n, d, _)| *n == name && *d));
+                .is_some_and(|l| l.iter().any(|(n, d, _, _)| *n == name && *d));
             if trailing_slash && !is_dir {
                 continue;
             }

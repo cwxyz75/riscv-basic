@@ -1,0 +1,11 @@
+[package]
+name = "filelock"
+version = "0.1.0"
+edition = "2021"
+description = "OS track (STR13): the advisory byte-range lock table of a file server: granted ranges that split and merge as POSIX says, waiters in arrival order behind an interval index, deadlock detection across processes. Pure, no_std, alloc only through falloc, host-tested."
+
+[dependencies]
+falloc = { path = "../falloc" }
+
+[dev-dependencies]
+failalloc = { path = "../failalloc" }
