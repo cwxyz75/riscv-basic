@@ -404,7 +404,9 @@ impl<V: Vmos> PagedStore<V> {
             // What lies in the last page past the old end is zero as the invariant says, unless a client stored there through a mapping
             // (it may write the whole page): the file grows over it, so clear it now, as a POSIX file system does.
             let tail = round_up(len);
-            if len > 0 && tail > len {
+            // (a streamed file's growth is the kernel's: `vmo_set_content_size` clears from the old end in one step, and a write to the stream since the length was
+            // read here must not be wiped by this one)
+            if len > 0 && tail > len && !f.streamed {
                 let zeros = [0u8; PAGE];
                 let _ = self.vmos.write(v, len, &zeros[..tail - len]);
             }

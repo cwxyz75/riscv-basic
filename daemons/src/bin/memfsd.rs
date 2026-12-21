@@ -462,7 +462,13 @@ impl Backend for Tree {
     fn set_size(&mut self, node: NodeId, size: u64) -> Result<(), i32> {
         // (the length the streams made is the file's: a cut keeps what is before it, a growth zeros from there)
         self.sync(node);
-        let r = self.fs.set_size(node, size).map_err(|e| err_status(e, 0));
+        let mut taken = 0;
+        let r = loop {
+            match self.fs.set_size(node, size) {
+                Err(Error::Quota) if self.make_room(node, &mut taken) => {}
+                other => break other.map_err(|e| err_status(e, 0)),
+            }
+        };
         // (the VMO's limit follows the length up and stays where it was on the way down: bring it back to what the tree charges for)
         if r.is_ok() {
             self.revoke(node);
@@ -584,12 +590,15 @@ impl Backend for Tree {
                 // A file in memory is its own VMO (T16): made at the first request (or the first byte), kept while the file lives, so
                 // what a mapping shows, `read` and `write` are one thing. The server's handle is the only one with COMMIT.
                 self.file_stream_vmo(node)?;
-                let (v, len) = self
-                    .fs
-                    .share_file(node, |st, file, len| {
+                let mut taken = 0;
+                let (v, len) = loop {
+                    match self.fs.share_file(node, |st, file, len| {
                         st.share(file, len).map(|v| (*v, len as u64))
-                    })
-                    .map_err(|e| err_status(e, 0))?;
+                    }) {
+                        Err(Error::Quota) if self.make_room(node, &mut taken) => {}
+                        other => break other.map_err(|e| err_status(e, 0))?,
+                    }
+                };
                 // (a view, not a duplicate: what holds it is counted, so the file's unused grant goes back when the last holder leaves)
                 self.hold(node)?;
                 let d = sys::vmo_create_view(v, u64::from(rights), 0);
@@ -823,26 +832,19 @@ impl Tree {
         let mut taken = 0;
         let r = loop {
             match self.fs.grant(node, offset, length) {
-                Err(Error::Quota) if taken < 1024 => {
-                    // (a file nobody holds any more whose report has not been taken yet: its bytes and its grant are the account's again)
-                    if self.reap_unheld() {
-                        continue;
-                    }
-                    let Some(victim) = self.fs.spare_victim(node) else {
-                        break Err(Error::Quota);
-                    };
-                    taken += 1;
-                    if !self.revoke(victim) {
-                        // (a file whose VMO cannot be reached has no spare to give: the tree forgets it)
-                        self.fs.set_grant(victim, 0);
-                    }
-                }
+                Err(Error::Quota) if self.make_room(node, &mut taken) => {}
                 other => break other,
             }
         };
         let done = match r {
             Ok(limit) if (limit as u64) > offset => {
-                let g = sys::pager_grant(self.pager, v, offset, limit as u64 - offset);
+                // (the limit now, not the one the request was made at: a revoke since (a neighbour's refused request took this file's spare, or a truncate)
+                // lowered it, and a grant must leave no gap; a revoke at the top of the address space changes nothing and says what the limit is)
+                let at = match sys::pager_revoke(self.pager, v, rt::abi::user::TOP) {
+                    r if r.status == 0 => (r.a1 as u64).min(offset),
+                    _ => offset,
+                };
+                let g = sys::pager_grant(self.pager, v, at, limit as u64 - at);
                 if g.status == 0 {
                     return;
                 }
@@ -852,6 +854,27 @@ impl Tree {
             Err(e) => grant_status(e),
         };
         let _ = sys::pager_fail_grant(self.pager, v, offset, length, done);
+    }
+
+    /// A refusal of `node` for want of room: free what can be freed, once. First the files nobody holds any more whose report has not been taken yet (their bytes
+    /// and grants are the account's again), then the unused grant of one other file of the account or those above it. `false` if there is nothing more to take (or
+    /// `taken` has passed the number of files a tree can have), and the refusal stands.
+    fn make_room(&mut self, node: NodeId, taken: &mut u32) -> bool {
+        if *taken >= 1 << 20 {
+            return false;
+        }
+        if self.reap_unheld() {
+            return true;
+        }
+        let Some(victim) = self.fs.spare_victim(node) else {
+            return false;
+        };
+        *taken += 1;
+        if !self.revoke(victim) {
+            // (a file whose VMO cannot be reached has no spare to give: the tree forgets it)
+            self.fs.set_grant(victim, 0);
+        }
+        true
     }
 
     /// The last holder of the VMO of /tmp file `node` has gone (or a report that the level was up, which a stream made since has taken down): the file's unused

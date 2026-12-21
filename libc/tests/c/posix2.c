@@ -499,7 +499,7 @@ int edquot_test(void) {
             else total += n;
         }
     }
-    CHECK(opened == 4 && err == EDQUOT && total >= 3L * 1024 * 1024 && total <= 4L * 1024 * 1024, "a write past the account's file-bytes quota (4 MiB for ctest) is EDQUOT");
+    CHECK(opened == 4 && err == EDQUOT && total >= 4L * 1024 * 1024 - 32 * 1024 && total <= 4L * 1024 * 1024, "a write past the account's file-bytes quota (4 MiB for ctest) is EDQUOT");
     int gone = 1;
     for (int f = 0; f < 4; f++) {
         close(fd[f]);

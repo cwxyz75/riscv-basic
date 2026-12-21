@@ -711,7 +711,12 @@ impl Fs {
     /// nothing asks again.
     pub fn write_all(&mut self, mut offset: u64, mut data: &[u8]) -> Result<(), FsError> {
         while !data.is_empty() {
-            let n = data.len().min(file::MAX_IO);
+            // (a stream takes the whole of it: no message limit, and an append lands in one piece)
+            let n = if self.stream != 0 {
+                data.len()
+            } else {
+                data.len().min(file::MAX_IO)
+            };
             let w = self.write(offset, &data[..n])?;
             if w == 0 || w > n {
                 // (a write that moves no byte, or more than it was given, and says OK breaks the protocol: it is not asked again)

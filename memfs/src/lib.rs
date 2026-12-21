@@ -1559,6 +1559,33 @@ impl<S: Store> Fs<S> {
             self.spare_sync(id);
             return Ok(cand);
         }
+        // Not even the end asked for fits: grant what does, to a chunk (the largest multiple of 16 KiB the account, those above it and the machine's
+        // half still have room for), if that is more than the file may already reach. The writer is served as far as it, asks again for the rest and is refused:
+        // a quota is exact to a chunk, as the write it replaces was.
+        let fits = |fs: &Self, cand: usize| {
+            fs.bytes + cand.saturating_sub(base) <= fs.limits.max_bytes
+                && fs.owner_room(owner, held_of(cand, pinned) - held_of(base, pinned))
+        };
+        let (mut lo, mut hi) = (held(base) / CHUNK, asked / CHUNK);
+        // (`lo` chunks cost nothing more than what is charged; the search is for the largest count below `hi` that fits)
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            if fits(self, mid * CHUNK) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let cand = lo * CHUNK;
+        if cand > grant.max(offset as usize) && fits(self, cand) {
+            self.bytes += cand.saturating_sub(base);
+            self.owner_charge(owner, held_of(cand, pinned) - held_of(base, pinned));
+            if let Ok(n) = self.node_mut(id) {
+                n.grant = cand;
+            }
+            self.spare_sync(id);
+            return Ok(cand);
+        }
         Err(refusal)
     }
 

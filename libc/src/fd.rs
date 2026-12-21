@@ -1370,7 +1370,7 @@ fn open_bytes(path: &[u8], flags: c_int) -> c_int {
     // (`O_APPEND` asks for no read right: a server that stores by stream appends in the stream's write, and `GETSIZE` and `APPEND` of one that sends no stream
     // take a writer; the right was added for finding the end by `GETSIZE`, which a writer may do since FS-SPEC)
     let mut f = 0u16;
-    if flags & O_APPEND != 0 {
+    if flags & O_APPEND != 0 && r & rights::WRITE != 0 {
         f |= pf::APPEND;
     }
     if flags & O_CREAT != 0 {
@@ -2087,6 +2087,10 @@ pub fn stdio_for_child(fd: c_int) -> Option<(u64, Option<alloc::string::String>,
         }
         Entry::File(f) if f.stream != 0 => {
             let c = conn(f.ch).clone_conn(f.rights()).ok()?;
+            // (the clone of a file with a stream comes with a stream of its own; the child is given this file's, whose offset it shares)
+            if c.stream != 0 {
+                rt::sys::handle_close(c.stream);
+            }
             let d = rt::sys::handle_duplicate(f.stream, Rights::SAME.0);
             if d.status != 0 {
                 rt::sys::handle_close(c.ch);
@@ -2097,6 +2101,9 @@ pub fn stdio_for_child(fd: c_int) -> Option<(u64, Option<alloc::string::String>,
         }
         Entry::File(f) => {
             let c = conn(f.ch).clone_conn(f.rights()).ok()?;
+            if c.stream != 0 {
+                rt::sys::handle_close(c.stream);
+            }
             let mode =
                 u8::from(f.readable) << 1 | u8::from(f.writable) << 2 | u8::from(f.writable) << 3;
             if f.writable {
@@ -2560,7 +2567,12 @@ pub fn map_source(fd: c_int, shared: bool) -> Result<MapSource, c_int> {
             let mut sync = 0;
             if shared && writable {
                 match conn(f.ch).clone_conn(rights::READ) {
-                    Ok(c) => sync = c.ch,
+                    Ok(c) => {
+                        sync = c.ch;
+                        if c.stream != 0 {
+                            rt::sys::handle_close(c.stream);
+                        }
+                    }
                     Err(s) => {
                         rt::sys::handle_close(vmo);
                         return Err(errno_of(s.status()));

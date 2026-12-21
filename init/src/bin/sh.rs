@@ -3290,12 +3290,19 @@ impl Os {
         };
         let mut f = tmp.open(&under, fl, rights::WRITE).map_err(host_err)?;
         // (a stream with APPEND ignores the offset)
-        let off = if append && f.stream == 0 {
-            f.size().unwrap_or(0)
+        let r = if append && f.stream == 0 {
+            // (no stream: the server's own APPEND finds the end and writes there)
+            let mut r = Ok(());
+            for piece in bytes.chunks(proto::file::MAX_IO) {
+                if let Err(e) = f.append(piece) {
+                    r = Err(e);
+                    break;
+                }
+            }
+            r
         } else {
-            0
+            f.write_all(0, bytes)
         };
-        let r = f.write_all(off, bytes);
         f.close();
         r.map_err(host_err)
     }

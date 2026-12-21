@@ -411,7 +411,7 @@ mod grants {
     /// A write of `n` bytes at the end of the file, as the kernel and a pager do it: past the limit the pager is asked, and a refusal is the write's.
     fn write(fs: &mut Fs, id: u32, k: &mut K, n: usize) -> Result<(), Error> {
         let end = k.content + n;
-        if end > k.limit {
+        while end > k.limit {
             let mut tried = 0;
             let g = loop {
                 match fs.grant(id, k.limit as u64, (end - k.limit) as u64) {
@@ -428,6 +428,11 @@ mod grants {
                 }
             };
             k.limit = g;
+            if end > g {
+                // (a grant as far as the room goes: what fits is written, and the writer asks again for the rest)
+                k.content = k.content.max(g);
+                fs.observe(id, k.content);
+            }
         }
         k.content = end;
         fs.observe(id, end);
@@ -569,10 +574,12 @@ mod grants {
         // g asks for the rest of the account's room and more: refused alone...
         let mut kg = K::default();
         let big = 5 * REAL_CHUNK;
+        let part = fs.grant(g, 0, big as u64).unwrap();
+        assert!(part < big, "f's spare is held against g: only what is free");
         assert_eq!(
-            fs.grant(g, 0, big as u64),
+            fs.grant(g, part as u64, 4096),
             Err(Error::Quota),
-            "f's spare is held against g"
+            "and then nothing"
         );
         // ...and served once f's spare is taken
         write(&mut fs, g, &mut kg, big).unwrap();
@@ -612,6 +619,22 @@ mod grants {
             total,
             10 * REAL_CHUNK,
             "exact to the chunk, whatever the steps were"
+        );
+    }
+
+    /// A request for more than the account has left is granted as far as the account goes, to the chunk; the next request is refused.
+    #[test]
+    fn a_request_past_the_room_is_granted_what_fits() {
+        let mut fs = small();
+        let a = fs.owner_open(ROOT_OWNER, 10 * REAL_CHUNK).unwrap();
+        fs.set_actor(a);
+        let id = fs.create_file(ROOT, b"f").unwrap();
+        let got = fs.grant(id, 0, 30 * REAL_CHUNK as u64).unwrap();
+        assert_eq!(got, 10 * REAL_CHUNK, "all the account has");
+        assert_eq!(
+            fs.grant(id, got as u64, 4096),
+            Err(Error::Quota),
+            "and no more"
         );
     }
 
