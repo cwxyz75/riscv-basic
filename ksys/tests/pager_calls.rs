@@ -228,6 +228,21 @@ impl W {
         );
         (id.id, self.vmo_handle(id.id, Rights::PAGER_VMO))
     }
+    /// A file VMO a pager made (FILE) with content size `content`, and a handle with the pager VMO's rights.
+    fn file_pager_vmo(&mut self, key: u64, content: u64) -> (u64, u64) {
+        let id = self
+            .vmos
+            .create_pager_file_in(
+                &mut self.jobs,
+                JobId::ROOT,
+                (self.pid, Some(self.pobj)),
+                key,
+                (content, 42),
+                self.vmos.host_uids(1),
+            )
+            .unwrap();
+        (id.id, self.vmo_handle(id.id, Rights::PAGER_VMO))
+    }
     /// An anonymous VMO of `pages` committed pages that hold `fill`.
     fn source(&mut self, pages: u64, fill: u8) -> (u64, u64) {
         let id = self.vmos.create(&mut self.jobs, pages).id;
@@ -1613,4 +1628,68 @@ fn a_supply_whose_destination_is_destroyed_while_it_waits_answers_bad_handle() {
         "what did not move stays with the source"
     );
     assert_endings_tile(&run.endings, 32);
+}
+
+/// STR3: the answer of `pager_query_dirty` for a file VMO begins with a header of `abi::pager::DIRTY_HEADER_BYTES` bytes, the content size and `modified_ns`, before the pairs; the buffer is
+/// checked for the header even with no entries; a VMO that is not a file has no header.
+#[test]
+fn the_dirty_query_of_a_file_vmo_has_a_header_with_the_size_and_the_time() {
+    use kcore::aspace::Access;
+    use kcore::pagetable::Perms;
+    let mut w = world();
+    let (src, sh) = w.source(1, 9);
+    let (pv, vh) = w.file_pager_vmo(5, 6000);
+    w.supply(vh, 0, 4096, sh, 0).unwrap();
+    let _ = src;
+    let user_rw = Perms {
+        user: true,
+        ..Perms::RW
+    };
+    let vr_pv = w.vmos.vr(pv);
+    let buf = w.vmos.create(&mut w.jobs, 1).id;
+    let vr_buf = w.vmos.vr(buf);
+    {
+        let a = w.us.shared.procs.get(&1).unwrap().aspace.held_mut();
+        a.map_region(&mut w.vmos, 0x50_0000, 1, vr_pv, 0, user_rw)
+            .unwrap();
+        a.handle_fault(
+            &mut w.mm,
+            &mut w.vmos,
+            &mut w.jobs,
+            0x50_0000,
+            Access::Write,
+        )
+        .unwrap();
+        a.map_region(&mut w.vmos, 0x40_0000, 1, vr_buf, 0, user_rw)
+            .unwrap();
+        a.handle_fault(
+            &mut w.mm,
+            &mut w.vmos,
+            &mut w.jobs,
+            0x40_0000,
+            Access::Write,
+        )
+        .unwrap();
+    }
+    let words = |w: &mut W, n: usize| -> Vec<u64> {
+        let mut got = vec![0u8; n * 8];
+        w.vmos.read(&mut w.mm, buf, 0, &mut got).unwrap();
+        got.chunks(8)
+            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    };
+    // one run: the header (6000 bytes, changed at 42), then the pair
+    let r = w.query_dirty([w.pager, vh, 0, 2 * 4096, 0x40_0000, 4]);
+    assert_eq!(r, Ok((1, 1)));
+    assert_eq!(words(&mut w, 4), vec![6000, 42, 0, 4096]);
+    // no entries: the header alone, and a buffer for it is required
+    let r = w.query_dirty([w.pager, vh, 0, 2 * 4096, 0x40_0000, 0]);
+    assert_eq!(r, Ok((0, 1)));
+    assert_eq!(words(&mut w, 2), vec![6000, 42]);
+    assert!(w
+        .query_dirty([w.pager, vh, 0, 2 * 4096, 0x7000_0000, 0])
+        .is_err());
+    // a window past the end of the file but inside the VMO is fine (the whole VMO is 2^26 pages)
+    let r = w.query_dirty([w.pager, vh, 100 * 4096, 4096, 0x40_0000, 1]);
+    assert_eq!(r, Ok((0, 0)));
 }

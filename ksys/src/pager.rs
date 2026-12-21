@@ -1660,11 +1660,11 @@ fn read_step<M: PhysMem, E: Env + ?Sized>(
         });
         return FlushStep::Again;
     };
-    // (NR1: the run the call needs, in one request: as far as the VMO goes)
+    // (NR1: the run the call needs, in one request: as far as the VMO goes, and for a file VMO as far as its last page that holds content, STR3)
     let room = mem
         .fam(vmo)
         .vmos
-        .pages(vmo.id)
+        .file_end_pages(vmo.id)
         .unwrap_or(0)
         .saturating_sub(page)
         .max(1);
@@ -2050,7 +2050,8 @@ pub fn pager_shrunk<M: PhysMem>(
     vmo: kcore::aspace::VmoRef,
 ) -> Option<Ending> {
     let vmos = &mem.fam(vmo).vmos;
-    match (vmos.pager_of(vmo.id), vmos.pages(vmo.id)) {
+    // (STR3: a file VMO ends at its last page that holds content, not at its size, which is the largest: a cut ends the waits for the pages it took, from the new end)
+    match (vmos.pager_of(vmo.id), vmos.file_end_pages(vmo.id)) {
         (Some((_, _, Some(obj))), Some(size)) => Some(Ending {
             obj,
             vmo,
@@ -2081,6 +2082,9 @@ pub fn pager_vmo_gone<E: Env + ?Sized>(env: &mut E, uid: u64, pager: ObjId) {
         },
     );
 }
+
+/// The bytes of the header a file VMO's `pager_query_dirty` answer begins with (STR3): the content size and the time it last changed, two little-endian words.
+const DIRTY_HEADER_BYTES: usize = abi::pager::DIRTY_HEADER_BYTES;
 
 /// The most dirty runs one `pager_query_dirty` reports: a larger buffer is used up to this (`avail` says how many there were, and a narrower window
 /// asks for the rest).
@@ -2123,7 +2127,8 @@ pub fn pager_query_dirty_in<M: PhysMem>(
     let (bytes, actual, avail) = dirty_fetch(caller, space, mem, &a)?;
     // (the family's section ends before the copy: M17)
     mem.end();
-    if actual > 0 {
+    // (STR3: a file VMO's answer begins with a header, so the buffer is written even when no run is dirty)
+    if !bytes.is_empty() {
         kcore::usercopy::copy_to_user_verified_in(space, mem, a[4], &bytes)?;
     }
     Ok((actual as u64, avail as u64))
@@ -2140,10 +2145,31 @@ fn query_args<M: PhysMem>(
 ) -> Result<(kcore::aspace::VmoRef, u64, u64, usize), Status> {
     let (_, vmo, first, count) = range(caller, mem, a)?;
     let entries = a[5].min(MAX_DIRTY_RANGES) as usize;
-    if entries > 0 {
-        kcore::usercopy::verify_writable_in(space, mem, a[4], entries.saturating_mul(16))?;
+    // (STR3: a file VMO's answer has the header of `DIRTY_HEADER_BYTES` before its runs, which the buffer must hold even for no runs)
+    let header = if mem.fam(vmo).vmos.is_file_pager(vmo.id) {
+        DIRTY_HEADER_BYTES
+    } else {
+        0
+    };
+    if entries > 0 || header > 0 {
+        kcore::usercopy::verify_writable_in(
+            space,
+            mem,
+            a[4],
+            entries.saturating_mul(16).saturating_add(header),
+        )?;
     }
     Ok((vmo, first, count, entries))
+}
+
+/// The header of a file VMO's `pager_query_dirty` answer (STR3): the content size and `modified_ns`, little-endian; `None` for any other VMO. A frame of its own (KT13).
+#[inline(never)]
+fn dirty_header(vmos: &kcore::aspace::Vmos, id: u64) -> Option<[u8; DIRTY_HEADER_BYTES]> {
+    let (content, modified) = vmos.file_content(id).filter(|_| vmos.is_file_pager(id))?;
+    let mut h = [0u8; DIRTY_HEADER_BYTES];
+    h[..8].copy_from_slice(&content.to_le_bytes());
+    h[8..].copy_from_slice(&modified.to_le_bytes());
+    Some(h)
 }
 
 /// The dirty runs of a window as the bytes `pager_query_dirty` writes (little-endian byte offset and byte length for each), with how many were
@@ -2160,18 +2186,28 @@ fn dirty_runs_bytes<M: PhysMem>(
     runs.resize(entries, (0, 0));
     let mut bytes: Vec<u8> = Vec::new();
     bytes
-        .try_reserve_exact(entries.saturating_mul(16))
+        .try_reserve_exact(entries.saturating_mul(16).saturating_add(16))
         .map_err(|_| Status::NoMemory)?;
-    let (actual, avail) = mem
-        .fam(vmo)
+    let f = mem.fam(vmo);
+    let (actual, avail) = f
         .vmos
         .dirty_query(vmo.id, first, count, &mut runs)
         .map_err(map_vmo_error)?;
-    for &(page, pages) in runs.iter().take(actual) {
+    // (STR3: a file VMO's server learns of a growth with the pages that made it: the content size and when it last changed, read in the section that lists the runs)
+    if let Some(header) = dirty_header(f.vmos, vmo.id) {
+        bytes.extend_from_slice(&header);
+    }
+    push_runs(&mut bytes, runs.get(..actual).unwrap_or(&[]));
+    Ok((bytes, actual, avail))
+}
+
+/// The runs (first page, pages) as pairs of little-endian words (byte offset, byte length) after `bytes`' end. A frame of its own (KT13).
+#[inline(never)]
+fn push_runs(bytes: &mut Vec<u8>, runs: &[(u64, u64)]) {
+    for &(page, pages) in runs {
         bytes.extend_from_slice(&page.saturating_mul(4096).to_le_bytes());
         bytes.extend_from_slice(&pages.saturating_mul(4096).to_le_bytes());
     }
-    Ok((bytes, actual, avail))
 }
 
 /// `pager_writeback_begin(pager, vmo, offset, length) -> pages` (T317; Zircon's `ZX_PAGER_OP_WRITEBACK_BEGIN`): every dirty page of the window is in

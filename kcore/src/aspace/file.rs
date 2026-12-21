@@ -119,6 +119,12 @@ impl FileAt {
         )
     }
 
+    /// The pages `[first, end)` a cut that `set_content_size_step` began has still to drop (STR3), when it began one: the call then runs the range steps under the VMO's hold
+    /// (`Holder::range`, which the step took) and ends it with `Vmos::range_end`. Kept in the word a refused grant uses, which a call that cuts never reads.
+    pub fn cut_range(&self) -> Option<(u64, u64)> {
+        (self.need.0 < self.need.1).then_some((u64::from(self.need.0), u64::from(self.need.1)))
+    }
+
     /// The pager refused what `grant_need` named: the next section writes what the limit holds and ends short (`NeedGrant` again if not one byte fits).
     pub fn deny_grant(&mut self) {
         self.denied = true;
@@ -178,7 +184,12 @@ impl Vmos {
         if v.kind == VmoKind::Device {
             return Err(VmoError::Device);
         }
-        if v.kind != VmoKind::Plain || v.pager.is_some() || v.large || v.hidden {
+        // (a pager's VMO is a file only if the pager made it with FILE (STR3: it has a content size from its creation); any other has none, and none can be given)
+        if v.kind != VmoKind::Plain
+            || (v.pager.is_some() && v.file.is_none())
+            || v.large
+            || v.hidden
+        {
             return Err(VmoError::NotFile);
         }
         // (a RESERVE child's window onto a parent is credited page by page when it is cut, which a content size does not do; and a pager above the VMO would keep a hold across
@@ -237,6 +248,12 @@ impl Vmos {
         at: &mut FileAt,
     ) -> Result<bool, VmoError> {
         self.file_check(id)?;
+        let pager = self.is_file_pager(id);
+        // (STR3: a cut's drop of pages is under way: the length does not move, up or down, until it ends, or a growth would show pages the cut has still to drop, or a later slice
+        // would drop pages the growth wrote. The caller waits for the hold's end as for any hold of the VMO)
+        if pager && self.vmo(id).is_some_and(|v| v.holder.range) {
+            return Err(self.held_refused(id));
+        }
         self.file_room(jobs, id, bytes)?;
         let Some(old) = self.file_content(id).map(|c| c.0) else {
             let rec = new_file(bytes, now)?;
@@ -245,14 +262,15 @@ impl Vmos {
             }
             return Ok(true);
         };
+        if pager && bytes < old {
+            return self.cut_begin(mm, jobs, id, (old, bytes), now, at);
+        }
         if bytes > old && !self.gap_cleared(mm, jobs, id, (old, bytes), at)? {
             return Ok(false);
         }
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
+            v.move_content(bytes, now);
             if let Some(f) = v.file.as_deref_mut() {
-                f.content = bytes;
-                f.gen = f.gen.wrapping_add(1);
-                f.modified_ns = now;
                 // (the server's own growth asks nobody: it raises the limit with it, ST4)
                 if f.granter.is_some() {
                     f.limit = f.limit.max(bytes.next_multiple_of(PAGE_SIZE));
@@ -260,6 +278,71 @@ impl Vmos {
             }
         }
         Ok(true)
+    }
+
+    /// The first section of a cut of a file VMO a pager made, from `old` bytes to `bytes` (STR3): the length is lowered in this section, so a reader is short at once and a touch of a
+    /// page past the new end fails; if whole pages are past it, the VMO is held as a range call holds it (`Holder::range`, the pages `[first, end)` still to go, marked as a shrink so
+    /// that dirty pages and pinned ones go too) and the range is left in `at` for the call to run. The size in pages is not touched. `Busy` (the fence's need posted) while another
+    /// range call or a walk holds the VMO. A frame of its own (KT13).
+    #[inline(never)]
+    fn cut_begin<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        (old, bytes): (u64, u64),
+        now: u64,
+        at: &mut FileAt,
+    ) -> Result<bool, VmoError> {
+        let holder = self.section_thread();
+        let (first, end) = (bytes.div_ceil(PAGE_SIZE), old.div_ceil(PAGE_SIZE));
+        if self.vmo(id).is_some_and(Self::held_off) {
+            return Err(self.held_refused(id));
+        }
+        // (the page that holds the new end, if the pager has supplied it, has the bytes after the end zeroed here, so that a writeback of it, and a later growth over a page that was
+        // reclaimed and supplied again, never bring the bytes the cut forgot back: the zeroing of a growth reaches only the pages the VMO holds)
+        if !bytes.is_multiple_of(PAGE_SIZE) {
+            let page = bytes / PAGE_SIZE;
+            let entry = self.vmo(id).map(|v| v.committed.entry(page));
+            if let Some(entry @ Entry::Frame(_)) = entry {
+                self.zero_page(
+                    mm,
+                    jobs,
+                    id,
+                    (page, entry, bytes % PAGE_SIZE, PAGE_SIZE),
+                    true,
+                )?;
+            }
+        }
+        let mut g = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
+        g.move_content(bytes, now);
+        if first < end {
+            // (the marker of a step that drops what a decommit keeps: dirty pages and pinned ones; the size and the window it goes back to are the ones it has)
+            g.restore = Restore::of(g.pages, g.inherit);
+            g.kept = false;
+            g.holder.at = first;
+            g.holder.end = end;
+            g.holder.range = true;
+            g.holder.tid = holder.unwrap_or(0);
+            // (as `range_begin`: the call holds the VMO until `range_end`, so a close in the gaps between its steps cannot free the frames it has taken)
+            g.refs = g.refs.saturating_add(1);
+            at.need = (
+                u32::try_from(first).unwrap_or(u32::MAX),
+                u32::try_from(end).unwrap_or(u32::MAX),
+            );
+        }
+        Ok(true)
+    }
+
+    /// Run the drop of pages a cut began (`FileAt::cut_range`) to its end in one go, and let the VMO go: the host tests', where no mapping holds a page and nothing runs between the steps
+    /// (the kernel runs the same steps in batches under `vmo_range_call`'s three parts).
+    pub fn file_cut_run<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+    ) -> Result<(), VmoError> {
+        self.range_run(mm, jobs, id).map(|_| ())
     }
 
     /// The gap `[from, to)` of a growth reads as zeros from this section on: the page that holds `from` (the tail the old end left) and the pages after it. Whatever
@@ -365,8 +448,10 @@ impl Vmos {
                 mm.mem
                     .write_bytes((pfn << 12) + lo, ZEROS.get(..n).unwrap_or(&[]));
                 if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
-                    // (T324: the copy written out to swap is stale)
-                    v.committed.cancel_transit(page);
+                    // (T324: the copy written out to swap is stale; a pager's page in transit is a writeback, which is the pager's to end)
+                    if v.pager.is_none() {
+                        v.committed.cancel_transit(page);
+                    }
                 }
             }
             Entry::Swap(slot) if whole && !tracked => {
@@ -453,9 +538,19 @@ impl Vmos {
         if len == 0 {
             return Ok((off, 0, content));
         }
-        off.checked_add(len as u64)
+        let end = off
+            .checked_add(len as u64)
             .filter(|&e| e <= abi::user::TOP)
             .ok_or(VmoError::OutOfRange)?;
+        // (STR3: a write that ends past the length waits for a cut's drop of pages to end, by the fence wait, before it moves the length: a later slice of the cut would drop the pages it
+        // wrote, or the cut's reader would see pages the cut has still to drop. A write inside the length waits for nothing)
+        if end > content
+            && self
+                .vmo(id)
+                .is_some_and(|v| v.is_file_pager() && v.holder.range)
+        {
+            return Err(self.held_refused(id));
+        }
         // (STR2: the pager's allowance, then the growth: both read and made in this section, which also writes the bytes: a revoke cannot come between)
         let len = self.allowed_room(jobs, id, (off, len, cap), at)?;
         let cap = self.file_check(id)?.0;
@@ -541,11 +636,8 @@ impl Vmos {
                 if off > content && v.parent.is_some() && v.inherit > first_whole {
                     v.set_inherit(first_whole);
                 }
-                if let Some(f) = v.file.as_deref_mut() {
-                    f.content = f.content.max(end);
-                    f.gen = f.gen.wrapping_add(1);
-                    f.modified_ns = now;
-                }
+                let content = v.file.as_deref().map_or(end, |f| f.content.max(end));
+                v.move_content(content, now);
             }
         }
     }
@@ -597,6 +689,12 @@ impl Vmos {
             let _ = self.post_swap_need(id, page);
             return Err(VmoError::NeedPager);
         }
+        // (STR3: the page of a file's pager that holds the old end is changed by the growth, its tail zeroed: a page nobody has supplied is asked of the pager first, by this write
+        // and no other page (the pages the write adds are the kernel's zeros))
+        if self.tail_absent(id, page) {
+            self.post_page_need(id, page);
+            return Err(VmoError::NeedPager);
+        }
         if self.shows_parent_at(id, page) {
             let n = ((PAGE_SIZE - content % PAGE_SIZE).min(off - content)) as usize;
             let zeros = ZEROS.get(..n).unwrap_or(&[]);
@@ -606,6 +704,29 @@ impl Vmos {
             at.tail = PlanAt::NEW;
         }
         Ok(true)
+    }
+
+    /// Is `page`, which holds the old end of a file VMO a pager made, one the pager has not supplied (no frame, no hole, nothing on swap)?
+    fn tail_absent(&self, id: u64, page: u64) -> bool {
+        self.vmo(id)
+            .is_some_and(|v| v.is_file_pager() && v.committed.entry(page) == Entry::None)
+    }
+
+    /// Post the need of page `page` of VMO `id`'s own pager (the call answers `NeedPager`, and the kernel waits for the supply and makes the section again).
+    fn post_page_need(&mut self, id: u64, page: u64) {
+        let Some(v) = self.vmo(id) else { return };
+        let Some(tag) = v.pager else { return };
+        let Ok(pager) = u32::try_from(tag.pager()) else {
+            return;
+        };
+        let need = PagerNeed {
+            pager,
+            vmo: VmoRef { id, uid: v.uid },
+            page,
+            pages: 1,
+        };
+        self.need = Some(need);
+        self.flag(&PAGER_NEED_PENDING, true);
     }
 
     /// One section of a stream read: at most `out.len()` bytes from `off`, cut at the content size, which is read in the section that ends the copy (`Ok(Some(n))`: `n` bytes
@@ -850,7 +971,7 @@ impl Vmos {
 
 /// A file record with content size `content`, built in the box's own room (the value is large: it is made once the room is had and not carried through the caller's frame, KT13).
 #[inline(never)]
-fn new_file(content: u64, now: u64) -> Result<crate::fbox::FBox<FileRec>, VmoError> {
+pub(super) fn new_file(content: u64, now: u64) -> Result<crate::fbox::FBox<FileRec>, VmoError> {
     crate::fbox::FBox::try_new_with(move || FileRec {
         content,
         limit: u64::MAX,

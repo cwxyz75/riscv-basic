@@ -601,7 +601,7 @@ fn vmo_range_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Reply 
 /// The batches of `vmo_range_call`, with a switch point between two. A frame of its own (KT13): the batch is filled in place by each, one copy of its
 /// frames, in this frame.
 #[inline(never)]
-fn range_batches(n: usize, call: ksys::RangeCall) -> Result<(), Status> {
+pub(super) fn range_batches(n: usize, call: ksys::RangeCall) -> Result<(), Status> {
     let mut batch = ksys::RangeBatch::EMPTY;
     loop {
         if range_batch(n, call, &mut batch)? {
@@ -655,7 +655,7 @@ fn range_walk(n: usize, call: ksys::RangeCall, batch: &mut ksys::RangeBatch) {
 /// The end of `vmo_range_call` (whether the call kept pages of a pager's VMO that were dirty): the VMO is no longer busy; for a shrink that ran to its end, the pages it took from a pager's VMO are not there to be
 /// supplied, so the waits for them end (T317). A memory-only section (OMM3), then the waits under the pager's `OBJ` alone. A frame of its own (KT13).
 #[inline(never)]
-fn range_finish_call(call: ksys::RangeCall, ok: bool) -> bool {
+pub(super) fn range_finish_call(call: ksys::RangeCall, ok: bool) -> bool {
     let (kept, ending) = mem_section(false, |m| {
         let f = m.mem.fam(call.id);
         let kept = f.vmos.range_end(f.mm, f.jobs, call.id.id, ok);

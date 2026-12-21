@@ -423,10 +423,12 @@ fn pager_create_vmo<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
         Ok(j) => j,
         Err(e) => return fail(e),
     };
-    if a[2] == 0
-        || !a[2].is_multiple_of(4096)
+    // (STR3: with FILE `bytes` is the content size, which need not be whole pages and may be 0; the VMO's size is the largest and no call changes it, so FILE is not with RESIZABLE)
+    let file = a[3] & abi::vmo_flags::FILE != 0;
+    if (!file && (a[2] == 0 || !a[2].is_multiple_of(4096)))
         || a[2] > abi::user::TOP
-        || a[3] & !abi::vmo_flags::RESIZABLE != 0
+        || a[3] & !(abi::vmo_flags::RESIZABLE | abi::vmo_flags::FILE) != 0
+        || (file && a[3] & abi::vmo_flags::RESIZABLE != 0)
     {
         return fail(Status::InvalidArgs);
     }
@@ -459,6 +461,24 @@ fn pager_vmo_make<M: PhysMem>(
     f.vmos.reserve_one()?;
     // (the room for the note of this VMO's going: its free, by any path, never allocates)
     f.vmos.reserve_pager_note()?;
+    if a[3] & abi::vmo_flags::FILE != 0 {
+        // (STR3: a file VMO: the largest size, and the content size `bytes`, made before the VMO so that a refusal makes nothing)
+        let now = c.timer.now;
+        return f
+            .vmos
+            .create_pager_file_in(
+                f.jobs,
+                job,
+                (pager.0, Some(pager.1)),
+                a[1],
+                (a[2], now),
+                uid,
+            )
+            .map_err(|e| match e {
+                kcore::aspace::VmoError::OutOfRange => Status::InvalidArgs,
+                _ => Status::NoMemory,
+            });
+    }
     let id = f.vmos.create_pager_in(
         f.jobs,
         a[2] / 4096,
@@ -714,7 +734,13 @@ fn rw_range<M: PhysMem>(
     if len > MAX_MSG_BYTES as u64 {
         return Err(Status::TooBig);
     }
-    let size = mem.fam(id).vmos.pages(id.id).ok_or(Status::BadHandle)? * 4096;
+    // (STR3: a file VMO a pager made ends at its last page that holds content: a read or a write through the handle past it is refused, as the pages are no one's)
+    let size = mem
+        .fam(id)
+        .vmos
+        .file_end_pages(id.id)
+        .ok_or(Status::BadHandle)?
+        * 4096;
     if offset.checked_add(len).is_none_or(|end| end > size) {
         return Err(Status::InvalidArgs);
     }

@@ -533,6 +533,10 @@ pub mod vmo_flags {
     pub const LARGE: u64 = 4;
     /// The bytes of one large page (a level-1 leaf of Sv39) and the size a LARGE VMO is a multiple of.
     pub const LARGE_BLOCK_BYTES: u64 = 2 << 20;
+    /// `pager_create_vmo` only (STR3, OD394): a **file** VMO. It has the largest size a VMO may have (`abi::user::TOP`) for its whole life, a content size (the call's `bytes`, which
+    /// need not be a multiple of a page) and no RESIZABLE: it grows and shrinks by its content size alone (`vmo_set_content_size`, a stream write), and `vmo_set_size` of it is
+    /// ACCESS_DENIED. A touch at or past the end of the last page that holds content fails at once and the pager is asked for nothing. Alone: not with RESIZABLE.
+    pub const FILE: u64 = 8;
 }
 
 /// Flags for `vmo_create_child` (its fifth argument, MM8): exactly one of SNAPSHOT and PRIVATE, and PRIVATE may carry WRITABLE.
@@ -1714,6 +1718,8 @@ pub mod pager {
     /// Grant (STR2, ABI 27.3): a stream write needs the file to be allowed to grow past its limit. Offset is the limit (the first byte not yet allowed) and length the bytes
     /// the write needs from there, to the end of the whole write; the server answers with `pager_grant` (at least the page at the offset), or `pager_fail_grant`.
     pub const GRANT: u64 = 3;
+    /// The header of the buffer `pager_query_dirty` fills for a file VMO (`vmo_flags::FILE`, STR3, ABI 27.4): the content size and `modified_ns`, two little-endian words, before the pairs.
+    pub const DIRTY_HEADER_BYTES: usize = 16;
 }
 
 /// The user address space (SYSCALLS.md, "User address space and process start").

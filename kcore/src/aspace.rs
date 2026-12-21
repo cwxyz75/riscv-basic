@@ -111,6 +111,9 @@ pub enum FaultError {
     /// a kernel copy and a call on the VMO wait for the walk's end, lending the walker their priority, and are made again (OD284). Also the access to a page of a
     /// range a REPLACE holds (NR6): the need is the REPLACE's operation (`PagerNeed::space_op`), and the thread waits for its end the same way.
     Fenced,
+    /// The page is at or past the end of the last page that holds content of a file VMO a pager made with FILE (STR3): a touch there fails at once, and the pager is asked for
+    /// nothing. A fault is an exception of kind PAGER; a kernel copy answers INVALID_ARGS.
+    PastEnd,
 }
 
 /// A VMO named by what a holder keeps: its `id` (the place: the family's tag and the slot in it, which VID2 reuses) and its `uid` (never reused: CNT1,
@@ -1353,6 +1356,36 @@ impl Vmo {
         }
         self.pages = pages;
         self.set_inherit(inherit);
+    }
+
+    /// The page where the file ends: the first page that holds no content (STR3). A VMO with no `FileRec` ends where it does, at `pages`. A file VMO a pager made (`FILE`) has
+    /// the largest size, and a touch at or past this page is no page of the pager's. The one helper every comparison of a pager VMO's pages with its end goes through.
+    fn file_end(&self) -> u64 {
+        self.file
+            .as_deref()
+            .filter(|_| self.pager.is_some())
+            .map_or(self.pages, |f| {
+                f.content.div_ceil(PAGE_SIZE).min(self.pages)
+            })
+    }
+
+    /// Is this a file VMO a pager made (`pager_create_vmo` with `FILE`): the pager is asked for nothing at or past `file_end`, and the size is the largest for the VMO's whole life.
+    fn is_file_pager(&self) -> bool {
+        self.pager.is_some() && self.file.is_some()
+    }
+
+    /// Move the content size to `content` at time `now` (the one place the length of a file changes: a write that grows it, `vmo_set_content_size`, a cut). **A file VMO a pager made
+    /// answers a lookup by its content size** (`file_end`), so the change is counted by the family's shape like an entry put: a plan or a climb made before it is thrown away.
+    fn move_content(&mut self, content: u64, now: u64) {
+        let pager = self.is_file_pager();
+        if let Some(f) = self.file.as_deref_mut() {
+            f.content = content;
+            f.gen = f.gen.wrapping_add(1);
+            f.modified_ns = now;
+        }
+        if pager {
+            self.committed.note_changed();
+        }
     }
 
     /// The content size is cut to the VMO's size (STR1: a shrink that ran to its end).
@@ -5339,6 +5372,10 @@ impl Vmos {
             return None;
         }
         let v = self.vmo(node)?;
+        // (STR3: a page at or past the end of a file is no page of the pager's: nothing is asked of it. Every caller that must tell this from "no pager" checks `found_past_end` first)
+        if v.is_file_pager() && page >= v.file_end() {
+            return None;
+        }
         Some(PagerNeed {
             pager: u32::try_from(v.pager?.pager()).ok()?,
             vmo: VmoRef {
@@ -5348,6 +5385,34 @@ impl Vmos {
             page,
             pages: 1,
         })
+    }
+
+    /// STR3: did the climb end at a page of a file VMO a pager made (`FILE`) that is at or past the end of the file, whatever it found there (nothing, a hole, a frame left past
+    /// the end by a cut)? The page then belongs to no one: a read or a touch fails (`FaultError::PastEnd`, `VmoError::OutOfRange`) and a write makes a zero page of its own. A climb that
+    /// found a page the asking VMO owns never passed the pager's node, so a PRIVATE child keeps what it wrote past the end and fails on the rest. A frame of its own (KT13).
+    #[inline(never)]
+    fn found_past_end(&self, found: &ChainStep) -> bool {
+        let ChainStep::Found {
+            pager: (node, page),
+            ..
+        } = *found
+        else {
+            return false;
+        };
+        node != 0
+            && self
+                .vmo(node)
+                .is_some_and(|v| v.is_file_pager() && page >= v.file_end())
+    }
+
+    /// The first page that holds no content of VMO `id` (`Vmo::file_end`: the VMO's size in pages for one with no content size), `None` if the VMO is gone.
+    pub fn file_end_pages(&self, id: u64) -> Option<u64> {
+        self.vmo(id).map(Vmo::file_end)
+    }
+
+    /// Is VMO `id` a file VMO a pager made (`pager_create_vmo` with `FILE`)?
+    pub fn is_file_pager(&self, id: u64) -> bool {
+        self.vmo(id).is_some_and(Vmo::is_file_pager)
     }
 
     /// Does some node above `id` (inclusive) have a pager? A bit (`Vmo::pager_above`, set when a link is made: a node's chain never changes its pagers), no climb.
@@ -5823,7 +5888,8 @@ impl Vmos {
     ) -> Result<(usize, usize), VmoError> {
         let mut v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
         let end = Self::pager_window(&v, first, count)?;
-        if end == v.pages {
+        // (STR3: the look reaches the end of the file, not the end of a VMO of the largest size, which a window of at most MAX_PAGER_RANGE_PAGES never could)
+        if end >= v.file_end() {
             v.told = false;
         }
         Ok(v.committed.dirty_runs(first, end, out))
@@ -5872,6 +5938,36 @@ impl Vmos {
             Some(end) if end <= v.pages => Ok(end),
             _ => Err(VmoError::OutOfRange),
         }
+    }
+
+    /// A file VMO a pager makes (`pager_create_vmo` with `FILE`, STR3): a pager's VMO of the largest size, `abi::user::TOP`, with a content size `content` (a `FileRec`, made before the
+    /// VMO so that a refusal makes nothing: `NoMemory`). The size never changes; the content size does (`vmo_set_content_size`, a stream write), and the pager is asked for nothing at or
+    /// past the end of the last page that holds content.
+    pub fn create_pager_file_in(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        job: JobId,
+        (pager, obj): (u64, Option<crate::object::ObjId>),
+        key: u64,
+        (content, now): (u64, u64),
+        uid: u64,
+    ) -> Result<VmoRef, VmoError> {
+        if content > abi::user::TOP {
+            return Err(VmoError::OutOfRange);
+        }
+        let rec = file::new_file(content, now)?;
+        let r = self.create_pager_in(
+            jobs,
+            abi::user::TOP / PAGE_SIZE,
+            job,
+            (pager, obj),
+            key,
+            uid,
+        );
+        if let Some(mut v) = Self::vmo_in(&mut self.slots, r.id) {
+            v.file = Some(rec);
+        }
+        Ok(r)
     }
 
     /// A VMO whose pages come from `pager` (MM9): nothing is committed; an access to a page nobody has supplied is a `NeedPager`. The key is what
@@ -5972,7 +6068,7 @@ impl Vmos {
         self.vmo(need.vmo.id).is_some_and(|v| {
             v.uid == need.vmo.uid
                 && v.pager.is_some()
-                && v.pages > need.page
+                && v.file_end() > need.page
                 && !v.committed.contains(need.page)
         })
     }
@@ -8614,6 +8710,9 @@ impl Vmos {
         holes
             .try_reserve_exact(takes)
             .map_err(|_| VmoError::NoMemory)?;
+        // (STR3: a file VMO a pager made was charged nothing for its size, and a page the pager supplies is charged as it comes: the page a write makes is charged now, and given
+        // back by the undo as it goes with the VMO's other frames)
+        let paid = self.file_pages_charge(jobs, id, pages)?;
         // (2) the new frames, (3) a leaf for every takeover; the copy log as it was, for the undo
         let log = self.log_mark();
         let made = match self.write_fresh(mm, jobs, (id, first), pages, &mut done) {
@@ -8622,9 +8721,54 @@ impl Vmos {
         };
         if let Err(e) = made {
             self.write_undo(mm, jobs, id, (&done, &holes), log);
+            self.file_pages_credit(jobs, id, paid);
             return Err(e);
         }
         Ok(())
+    }
+
+    /// STR3: the pages a write makes in a file VMO a pager made are charged to its job before they are made (`Quota` or `NoMemory`, nothing changed), and counted in the VMO's
+    /// `charge` as the pages a pager supplies are, so that they go back as the frames go. Returns what was charged (0 for any other VMO). A frame of its own (KT13).
+    #[inline(never)]
+    fn file_pages_charge(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        pages: &[Planned],
+    ) -> Result<u64, VmoError> {
+        let Some(v) = self.vmo(id) else {
+            return Err(VmoError::Gone);
+        };
+        if !v.is_file_pager() {
+            return Ok(0);
+        }
+        let job = v.job;
+        let fresh = pages
+            .iter()
+            .filter(|p| matches!(p, Planned::Make(hit) if !matches!(hit, Some(Hit::Frame(..) | Hit::Swapped))))
+            .count() as u64;
+        if fresh == 0 {
+            return Ok(0);
+        }
+        jobs.ledger()
+            .charge(job, Resource::Pages, fresh)
+            .map_err(Self::refusal)?;
+        if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
+            v.charge = v.charge.saturating_add(fresh);
+        }
+        Ok(fresh)
+    }
+
+    /// Give back what `file_pages_charge` charged, for a write that was undone.
+    #[inline(never)]
+    fn file_pages_credit(&mut self, jobs: &mut dyn JobsAt, id: u64, paid: u64) {
+        if paid == 0 {
+            return;
+        }
+        if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
+            v.charge = v.charge.saturating_sub(paid);
+            jobs.ledger().credit(v.job, Resource::Pages, paid);
+        }
     }
 
     /// Step 2 of a write's apply: a new frame for each `Make` page, each recorded in `done` (the page, and whether it was a hole) for the undo. A frame of its own (KT13).
@@ -8864,6 +9008,15 @@ impl Vmos {
         left: &mut usize,
     ) -> Result<Option<Planned>, VmoError> {
         let hit = Self::hit_of(found);
+        // (STR3: a page at or past the end of a file is no page of the pager's. A write makes a zero page of its own, or keeps one it owns (the pages a stream write adds are the
+        // kernel's zeros, and the pager is not asked for them); a read or a commit is refused)
+        if self.found_past_end(found) {
+            return match (kind, hit) {
+                (PlanFor::Write, Some(Hit::Frame(_, true))) => Ok(Some(Planned::Own)),
+                (PlanFor::Write, _) => Ok(Some(Planned::Make(None))),
+                _ => Err(VmoError::OutOfRange),
+            };
+        }
         match hit {
             Some(Hit::Frame(_, true)) => Ok(Some(Planned::Own)),
             Some(Hit::Frame(pfn, false)) => {
@@ -9136,6 +9289,10 @@ impl Vmos {
                 self.post_fence(node);
                 return Err(VmoError::Busy);
             }
+        }
+        // (STR3: a read at or past the end of a file is refused, and asks nothing)
+        if self.found_past_end(&found) {
+            return Err(VmoError::OutOfRange);
         }
         // (MM9) a page of a pager's VMO that nobody has supplied is asked for, not read as zeros; (T324) out on swap: the page is asked of the swap pager (the need
         // names the area), and it is not zeros: the caller waits as for a pager's page
@@ -10509,6 +10666,10 @@ impl Vmos {
     ) -> Result<PageFound, FaultError> {
         let (write, _, commit) = flags;
         let hit = Self::hit_of(found);
+        // (STR3: a touch at or past the end of a file fails at once, whatever the family shows there, and asks the pager for nothing)
+        if self.found_past_end(found) {
+            return Err(FaultError::PastEnd);
+        }
         if let (Some(Hit::Frame(pfn, own)), ChainStep::Found { node, page: at, .. }) = (hit, *found)
         {
             if own || !write {
@@ -10663,6 +10824,10 @@ impl Vmos {
         if page >= v.pages {
             return None;
         }
+        // (STR3: a frame left at or past the end of the file is not shown)
+        if page >= v.file_end() {
+            return Some(Err(FaultError::PastEnd));
+        }
         let pfn = v.committed.get(page)?;
         if write {
             self.mark_dirty(id, page);
@@ -10704,6 +10869,9 @@ impl Vmos {
         mm: &mut Mm<M>,
         found: &ChainStep,
     ) -> Result<Pg, FaultError> {
+        if self.found_past_end(found) {
+            return Err(FaultError::PastEnd);
+        }
         match (Self::hit_of(found), *found) {
             (Some(Hit::Frame(pfn, own)), ChainStep::Found { node, page: at, .. }) => Ok(Pg::Got {
                 pfn,
