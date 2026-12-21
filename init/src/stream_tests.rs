@@ -1027,8 +1027,12 @@ pub fn a_file_server_hears_when_the_last_client_handle_goes() -> Outcome {
         !level(v),
         "a view takes the level down in the call that makes it"
     );
-    ensure_eq!(counts(v)?.0, 1, "the view is counted");
-    ensure_eq!(counts(v)?.2, 1, "the view can write");
+    // (the handle `vmo_create` makes has EXECUTE, so a view made with the source's rights has it too)
+    ensure_eq!(
+        counts(v)?,
+        (1, 1, 1),
+        "the view is counted, with what it can do"
+    );
     // (a read-only view: counted, not as a writer)
     let ro = ok(
         sys::vmo_create_view(
@@ -1039,9 +1043,13 @@ pub fn a_file_server_hears_when_the_last_client_handle_goes() -> Outcome {
         "a read-only view",
     )?
     .a1 as u64;
-    ensure_eq!(counts(v)?, (2, 0, 1), "two views, one writer");
+    ensure_eq!(
+        counts(v)?,
+        (2, 1, 1),
+        "two views, one writer, one that can execute"
+    );
     let s = stream(a, ast::READ | ast::WRITE)?;
-    ensure_eq!(counts(v)?, (3, 0, 2), "a stream made from a view");
+    ensure_eq!(counts(v)?, (3, 1, 2), "a stream made from a view");
     // (a stream made from the maker's own object is not outside: it is the maker's)
     let own = stream(v, ast::READ)?;
     ensure_eq!(counts(v)?.0, 3, "the maker's own stream is not counted");
@@ -1099,7 +1107,7 @@ pub fn a_mapping_alone_keeps_a_file_held() -> Outcome {
     sys::handle_close(w2);
     ensure_eq!(counts(v)?, (2, 0, 1), "two mappings");
     ok(
-        sys::process_unmap(me()?, at2 + 4096),
+        sys::process_unmap_range(me()?, at2 + 4096, 4096),
         "unmap the second page",
     )?;
     ensure_eq!(counts(v)?, (2, 0, 1), "a split mapping is still one holder");
@@ -1225,7 +1233,7 @@ pub fn vmo_create_view_checks_its_arguments() -> Outcome {
         "rights the handle lacks"
     );
     ensure_eq!(
-        st(sys::vmo_create_view(v, 1 << 31, 0)),
+        st(sys::vmo_create_view(v, 1 << 21, 0)),
         Some(S::InvalidArgs),
         "a bit no VMO handle has"
     );
@@ -1236,7 +1244,7 @@ pub fn vmo_create_view_checks_its_arguments() -> Outcome {
         "a VMO that is not a file"
     );
     let root = root_job()?;
-    let tight = job_kb(root, u64::MAX, u64::MAX, 64, 0)?;
+    let tight = job_kb(root, u64::MAX, u64::MAX, 64, 16)?;
     ensure_eq!(
         st(sys::vmo_create_view(v, u64::from(Rights::SAME.0), tight)),
         Some(S::Quota),

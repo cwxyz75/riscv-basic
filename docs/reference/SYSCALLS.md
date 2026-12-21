@@ -133,7 +133,7 @@ ACCESS_DENIED, as for any right the source lacks):
 Every other kind (channel, socket, event, port, pager, thread, exception, interrupt, resource, debug, pressure) has no per-kind right: it holds only
 generic rights, and any bit of the per-kind range is ACCESS_DENIED for it.
 
-**The default sets** (what the call that makes the object gives): a VMO, DUPLICATE, TRANSFER, READ, WRITE, INSPECT, SET_NAME, EXECUTE, MAP and RESIZE (and COMMIT for
+**The default sets** (what the call that makes the object gives): a VMO, DUPLICATE, TRANSFER, READ, WRITE, WAIT (STR7: the maker of a file waits for NO_HOLDERS on its own handle), INSPECT, SET_NAME, EXECUTE, MAP and RESIZE (and COMMIT for
 a RESERVE VMO, DMA for a DMA VMO; EXECUTE is left out for a VMO a job under `MAKE_EXEC` makes, DL3); a process (`process_create`, `process_start`'s parent), DUPLICATE, TRANSFER, INSPECT, SET_NAME, WAIT and every process right, and
 no MANAGE; the handle `process_self` returns, DUPLICATE, INSPECT, SET_NAME, WAIT, MAP_INTO, THREADS, EXCEPTION and CLONE_FROM (not TRANSFER, KILL, SUSPEND or START);
 a job, DUPLICATE, TRANSFER, MANAGE, INSPECT, SET_NAME, WAIT, KILL and SET_LIMITS; a thread, a timer, a channel end and a port (each now with INSPECT, for the NAME topic), SET_NAME as well. A device-domain handle from `iodomain_create` carries IO_MAP, IO_UNMAP, IO_GRANT,

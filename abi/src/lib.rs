@@ -344,12 +344,13 @@ pub mod rights {
                 | Self::INSPECT.0
                 | Self::SET_NAME.0,
         );
-        /// A VMO: the VMO rights without COMMIT and DMA (those are given by the call that makes the handle).
+        /// A VMO: the VMO rights without COMMIT and DMA, with WAIT for NO_HOLDERS of a file's maker (STR7) (those are given by the call that makes the handle).
         pub const VMO: Rights = Rights(
             Self::DUPLICATE.0
                 | Self::TRANSFER.0
                 | Self::READ.0
                 | Self::WRITE.0
+                | Self::WAIT.0
                 | Self::INSPECT.0
                 | Self::SET_NAME.0
                 | VmoRights::EXECUTE.bits()
