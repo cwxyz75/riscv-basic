@@ -79,7 +79,6 @@ fn one_ending_credit_wakes_each_of_twelve_writers_once_though_each_links_again()
             wakes[id] += 1;
             // (the writer charges again, finds the room taken, and links again)
             q.rearm(id);
-            l.waiting.fetch_sub(1, Ordering::SeqCst);
             assert!(l.arrive(&mut q, id));
         }
         if n == 0 && !more {

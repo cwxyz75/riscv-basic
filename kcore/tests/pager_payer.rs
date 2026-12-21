@@ -952,3 +952,76 @@ fn a_search_that_is_capped_says_so() {
         Search::None
     );
 }
+
+/// STR6 fourth re-review F1: a writer's pages all go in an **earlier slice** of a big VMO's drain, and the last slice credits nothing at that level. The slice that removes the (VMO, payer) entry is the
+/// ending credit (it is the event a writer that picked the entry sleeps for): every writer linked is owed a wake there, not the one page.
+///
+/// Mutation check: apply `all` whatever `removed` says (or make the slices ordinary credits): `owed` is 1.
+#[test]
+fn the_slice_that_removes_a_payers_entry_wakes_every_writer_waiting() {
+    let pages = kcore::aspace::RANGE_STEP as u64 * 3 + 1;
+    let mut w = clean_file([Limits::UNLIMITED; 3], pages);
+    w.put(1, Some(0), &[7]).unwrap();
+    w.jobs.dirty_attach(w.who[2], 999, 0).unwrap();
+    w.jobs.dirty_add(w.who[2], 999, 1);
+    for _ in 0..5 {
+        wait_at(&w, JobId::ROOT);
+    }
+    w.vmos.release(&mut w.mm, &mut w.jobs, w.pv.id).unwrap();
+    while w
+        .vmos
+        .drain_dying(&mut w.mm, &mut w.jobs, kcore::aspace::RANGE_STEP)
+    {}
+    assert_eq!(w.jobs.dirty_paid(JobId::ROOT), 1, "the other entry is left");
+    assert_eq!(owed(&w, JobId::ROOT).0, 5, "five linked: five owed");
+}
+
+/// STR6 fourth re-review F2: a writer picked (V, P); a write-back's repay removed P's entry with an ordinary credit; V was released with no paid page left (no ending credit). The writer that asks V
+/// now (BAD_HANDLE) must find the entry gone (`dirty_holds`: nothing is coming for it, it looks at the charge again), and while the entry is there it is held (the drain's removal wakes it).
+#[test]
+fn the_entry_a_writer_picked_is_found_gone_after_a_repay_and_the_end() {
+    let mut w = clean_file([Limits::UNLIMITED; 3], 4);
+    w.put(1, Some(PAGE + 5), &[9; 10]).unwrap();
+    w.put(2, Some(2 * PAGE), &[9; 10]).unwrap();
+    let (_, uid) = w.jobs.dirty_pick(w.who[1], &[]).unwrap();
+    assert!(matches!(
+        w.jobs.dirty_holds(JobId::ROOT, uid),
+        kcore::job::Search::Found(..)
+    ));
+    // (the pager writes the page back: the repay removes the entry, an ordinary credit)
+    w.writeback();
+    assert_eq!(
+        w.jobs.dirty_holds(JobId::ROOT, uid),
+        kcore::job::Search::None
+    );
+    w.vmos.release(&mut w.mm, &mut w.jobs, w.pv.id).unwrap();
+    w.vmos.drain_all(&mut w.mm, &mut w.jobs);
+    assert_eq!(
+        w.jobs.dirty_holds(JobId::ROOT, uid),
+        kcore::job::Search::None
+    );
+}
+
+/// STR6 fourth re-review F3: one ending that settles more than once (the pages alternate between two writers: a run per change of payer) owes **at most the writers linked**, not the sum.
+#[test]
+fn an_ending_that_settles_many_times_owes_no_more_than_the_writers_linked() {
+    for waiters in [5u64, 12] {
+        let mut w = W::new([Limits::UNLIMITED; 3]);
+        for p in 0..8u64 {
+            w.put(1 + (p % 2) as usize, Some(p * PAGE), &[1]).unwrap();
+        }
+        w.jobs.dirty_attach(w.who[2], 999, 0).unwrap();
+        w.jobs.dirty_add(w.who[2], 999, 1);
+        for _ in 0..waiters {
+            wait_at(&w, JobId::ROOT);
+        }
+        w.vmos.release(&mut w.mm, &mut w.jobs, w.pv.id).unwrap();
+        w.vmos.drain_all(&mut w.mm, &mut w.jobs);
+        assert_eq!(w.jobs.dirty_paid(JobId::ROOT), 1);
+        assert_eq!(
+            owed(&w, JobId::ROOT).0,
+            waiters,
+            "{waiters} linked: that many owed"
+        );
+    }
+}

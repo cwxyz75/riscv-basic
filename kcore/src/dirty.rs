@@ -201,11 +201,29 @@ impl Level {
         if self.waiting.load(Ordering::SeqCst) == 0 {
             return false;
         }
-        // (`everyone`: a count that reached 0, or the end of a VMO: every writer **linked now** is owed one wake, by the word read here, so the wake is bounded by the writers waiting at the credit, and
-        // the writers a wake sends back to the list's end are not woken again for it)
+        // (`everyone`: a count that reached 0, or the end of a VMO's entry: every writer **linked now** is owed one wake. The owed is raised **to** the writers linked, not by them, so that the
+        // credits of one ending (a run settles once per payer) do not add up: the wake is bounded by the writers waiting at the credit, and the writers a wake sends back to the list's end are
+        // not woken again for it. The pages of an ordinary credit add.)
         let waiting = u64::from(self.waiting.load(Ordering::SeqCst));
-        self.add_owed(if everyone { pages.max(waiting) } else { pages });
+        if everyone {
+            self.owed.fetch_max(waiting, Ordering::SeqCst);
+        } else {
+            // (the pages that came back, no more than the writers linked: more would only wake a writer that has come back to the list again)
+            self.add_owed_up_to(pages, waiting);
+        }
         true
+    }
+
+    fn add_owed_up_to(&self, n: u64, cap: u64) {
+        let mut o = self.owed.load(Ordering::SeqCst);
+        while let Err(now) = self.owed.compare_exchange(
+            o,
+            o.saturating_add(n).min(cap.max(o)),
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            o = now;
+        }
     }
 
     fn add_owed(&self, n: u64) {

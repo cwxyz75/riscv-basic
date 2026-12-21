@@ -111,14 +111,21 @@ impl Jobs {
         }
         let stop = to.and_then(|t| self.0.ledger.common_ancestor_of(id, t));
         let mut credit = true;
-        let _ = self.locked(id, |b| {
-            if let Some(e) = b.dirty_vmos.get_mut(&uid) {
-                e.1 = e.1.saturating_sub(n);
-                if e.1 == 0 {
-                    b.dirty_vmos.remove(&uid);
+        let removed = self
+            .locked(id, |b| {
+                if let Some(e) = b.dirty_vmos.get_mut(&uid) {
+                    e.1 = e.1.saturating_sub(n);
+                    if e.1 == 0 {
+                        b.dirty_vmos.remove(&uid);
+                        return true;
+                    }
                 }
-            }
-        });
+                false
+            })
+            .unwrap_or(false);
+        // (an ending credit owes everyone a wake **only where it removes the (VMO, payer) entry**: that removal is exactly the event a writer that picked the entry and found the VMO ended sleeps for, and it
+        // happens once per entry, in whichever slice of the drain takes the payer's last page)
+        let all = all && removed;
         let mut cur = Some(id.index());
         while let Some(c) = cur {
             let Some(l) = self.level(c) else { break };
@@ -150,6 +157,15 @@ impl Jobs {
     /// [`Jobs::dirty_pick`] that says **why** it found none: the subtree holds nothing to ask (`None`), or the walk met `max_steps` job-lock takes first (`Capped`: the writer must not read it as
     /// "wait for a credit that is certain", since it never looked at the rest).
     pub fn dirty_search(&self, id: JobId, skip: &[u64], max_steps: u32) -> Search {
+        self.dirty_walk(id, &|u| !skip.contains(&u), max_steps)
+    }
+
+    /// Does job `id` or a job below it still hold an entry for VMO `uid` (a writer that found the VMO ended asks before it sleeps for the removal of that entry)? `Capped`: not known.
+    pub fn dirty_holds(&self, id: JobId, uid: u64) -> Search {
+        self.dirty_walk(id, &|u| u == uid, DIRTY_SEARCH_STEPS)
+    }
+
+    fn dirty_walk(&self, id: JobId, want: &dyn Fn(u64) -> bool, max_steps: u32) -> Search {
         enum Step {
             Found(u64, u64),
             Child(u32),
@@ -170,10 +186,7 @@ impl Jobs {
             };
             let step = self.locked(JobId(node), |b| {
                 if !looked {
-                    if let Some((uid, e)) = b
-                        .dirty_vmos
-                        .iter()
-                        .find(|(u, e)| e.1 > 0 && !skip.contains(*u))
+                    if let Some((uid, e)) = b.dirty_vmos.iter().find(|(u, e)| e.1 > 0 && want(**u))
                     {
                         return Step::Found(e.0, *uid);
                     }

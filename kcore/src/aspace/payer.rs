@@ -54,11 +54,6 @@ impl DirtyRun {
         }
     }
 
-    /// Say whether the pages this run settles are the last of a VMO that ends (the drain's last slice): every writer waiting is woken then.
-    pub(super) fn set_ending(&mut self, on: bool) {
-        self.ending = on;
-    }
-
     /// A page of VMO `uid` that the writer `entry` (index plus one) paid for goes: its charge is credited to the writer now.
     pub(super) fn give(&mut self, l: &Jobs, entry: u32, uid: u64) {
         if self.n > 0 && (self.entry != entry || self.uid != uid) {

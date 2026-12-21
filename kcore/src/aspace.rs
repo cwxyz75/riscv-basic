@@ -8802,9 +8802,8 @@ impl Vmos {
         (budget, uid): (usize, u64),
     ) -> (u64, u64) {
         let (mut n, mut freed, mut elsewhere) = (0usize, 0u64, 0u64);
-        // (the slice that takes the last entries wakes every writer waiting, once, at every level it credits: the runs of this slice all say so)
-        let mut run = payer::DirtyRun::new();
-        run.set_ending(committed.len().saturating_add(committed.swapped()) <= budget);
+        // (every slice is an ending credit: it owes everyone a wake where it removes a payer's entry; see `dirty_sub_core`)
+        let mut run = payer::DirtyRun::ending();
         while n < budget {
             let Some((pg, _)) = committed.next_entry_at_or_after(0) else {
                 break;
