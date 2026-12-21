@@ -447,3 +447,131 @@ The sketch's rule "a VMO never waits on another program" was the requesting sess
 **Added after the owner's decision (OD445).** The owner asked why a private copy of a File should not be a File. It should. Section 8.2 says that needs a second set of `vmo_` calls; the code shows it does
 not: libc only maps its private copies, and DL4 only maps and seals them. With `pager_create_vmo`'s handle not transferable (STR22), the sketch's rule holds in this form: a VMO somebody sent you never
 waits on another program. The reviewer has not seen this change.
+
+## 9. Fourth pass: the tickets and the spec text
+
+Written by the reviewer. Read only, nothing run, on `plan/str-file-type` (code at 25ff7c0c). Each finding is marked **[spec]** (blocks
+approval of the draft text), **[build]** (blocks building a ticket as written) or **[minor]**.
+
+**The short answer.** The two changes made after my third pass hold in the code, with one hole each. The plan is right and worth
+doing. The drafts should not be approved as they stand: three sentences are stronger than what will be built, and several spec
+sentences they make false are not named. The fixes are wording, plus one small rule.
+
+### 9.1 Do the two changes hold?
+
+**A private copy of a File is a File: yes.** I withdraw the argument of 8.2. DL4 needs handles to copies, but not `vmo_` calls on
+them. Verified: libc makes its copies at `libc/src/compat.rs:919`, `:951` and `:1176` and then only maps them; its `vmo_commit` and
+`vmo_decommit` (`:608-626`, `:806`, `:1305`) are on anonymous pieces; `fork` clones regions and makes SNAPSHOT children only of
+anonymous VMOs (`libc/src/fork.rs:405-417`). `process_clone_region` exposes no handle, so the hidden nodes it makes do not break "no
+handle of type VMO names memory with a pager above it".
+
+**A pager's VMO that cannot be sent: yes, by message.** I looked for another road and found none: spawn and bootstrap pass handles
+in messages; `handle_duplicate` cannot add a right; swap and devmgr take no pager VMO; the debug calls read no memory;
+`process_clone_handles` stays inside one job, as STR22 says. Only fsd calls `pager_create_vmo` in production
+(`daemons/src/bin/fsd.rs:169`).
+
+**F9.1 [spec] A VMO somebody sent you can still make you wait: through a stream you make over it.** A client makes an ordinary
+RESIZABLE VMO, attaches its own pager for grants (`pager_attach_grants`), and sends the VMO, which keeps TRANSFER. The server makes a
+stream over it, as DSC5's memfd pattern invites, and writes past the limit. The limit gate applies to every stream, from a File or
+not (verified, `kcore/src/aspace/file.rs:564-580`: only the dirty trap looks at `at.view`), so the server waits for the client's
+pager. The draft's sentence lists "a stream" among what may wait, so it is literally true, and still a squirrel: a stream over plain
+memory that waits on its sender. Fix, in STR20: **grants bind Files, not VMOs.** A stream made from a VMO handle asks no grant and
+raises the limit, as `vmo_write` and `vmo_set_content_size` on that handle already do (STR2 item 6). It is one condition at
+`file.rs:568`, it makes the limit and the trap follow one rule, and memfsd is unaffected because its clients hold Files.
+
+**F9.2 [minor, but DL4 must know] `fork` differs between two Files.** A writable private copy is cloned with SNAPSHOT
+(`fork.rs:414`, `by_ceiling`), and a SNAPSHOT of anything under a pager is refused (verified, `kcore/src/aspace.rs:7455-7459`). So a
+process with a writable private mapping of a `/tmp` file forks, and one with the same mapping of a disk file does not. This is true
+today and STR20 does not change it. But STR20 item 8 lists only one difference between Files, and after DL4 every program loaded from
+disk has such a mapping (its data segment). Add it to item 8, and to DL4's open problems beside the launcher one.
+
+### 9.2 Are the tickets buildable?
+
+The order has no cycle: STR15, STR18, STR20, then STR17 and STR21, STR10, STR11, STR22.
+
+**F9.3 [build] STR20 breaks fsd's files between STR20 and STR10.** STR20 item 7 has fsd's GETVMO answer a File at once, and item 5
+ends a read request on a File at its content size. Until STR10, fsd's VMOs are pager VMOs without FILE, grown with `vmo_set_size`
+(verified, `daemons/src/bin/fsd.rs:169-184`). Under STR18, `vmo_set_size` does not raise the content size (item 4) and
+`vmo_set_content_size` refuses a pager VMO without FILE (item 3). So such a File's content size stays at the length the VMO was made
+with. A file that grows afterwards is then read short by the launcher and mapped short by libc, whose window is bounded by the
+helper of item 6 (`libc/src/compat.rs:882-889`). Fix in STR20: for a File over a pager VMO made without FILE, the end is the VMO's
+size, as today. STR22 deletes the case.
+
+**F9.4 [build] STR20 does not list the tests that make children of a pager's VMO.** `vmo_create_child` refuses one from this ticket
+on. The suite, `init/src/bin/hello.rs` and `ksys/tests/pager_calls.rs` make them. STR22 item 6 has the right form of words; STR20
+needs the same.
+
+**F9.5 [minor] STR21's rule for servers is too strong for DL4.** "No server passes it for a handle a client sent" forbids the
+launcher from mapping a client's program File into the new process, which DL4 requires and which is safe: the launcher never
+touches that mapping. Say instead: no server passes MAY_WAIT for a mapping into its own address space of a handle a client sent.
+
+**F9.6 [minor] Work done twice.** STR18 item 12 changes `vmo_write` and `vmo_commit` on a PRIVATE child past its FILE's end; one
+ticket later no `vmo_` call can reach such a child. Keep the comment fix and the mapped-store rule, and drop the rest. STR21 adds the
+info bits FILE and TRAP_DIRTY and STR22 removes them: do not add them.
+
+STR22, T389, D24 and D25 are fine as written. STR22 item 5 is right that I understated the cost of folding the trap into FILE.
+
+### 9.3 The draft spec text
+
+**F9.7 [spec] Third amendment, item 3 is stronger than what is built.** Replace it with: "No handle to a pager's VMO can be sent in
+a message. So a `vmo_` call on a VMO that arrived in a message, a mapping of it, and a stream made from it never wait on another
+program; a File, a stream made from a File, and a read request may." The stream clause needs F9.1's rule; without that rule, drop
+"and a stream made from it".
+
+**F9.8 [spec] Second amendment, item 4 promises more than STR21 lists.** "Each property that changes how a call on it answers" would
+include having children, being mapped by a stranger, and the written and executing marks of the code policy. Replace with: "whether a
+pager supplies it, and each property fixed when it was made that changes how a call on it answers."
+
+**F9.9 [spec] Second amendment, item 3 is out of date once the third lands.** A stranger can no longer hold a pager's VMO. Replace
+with: "A stranger may map a File over a pager's VMO that is not fully supplied, with MAY_WAIT."
+
+**F9.10 [spec] Sentences the drafts make false and do not name** (KERNEL-V1-SPEC unless marked):
+- The amendment of 2026-12-02 (OD248), items 1 and 2 (lines 708-709): a pager's VMO may be RESIZABLE and resized. The third draft
+  replaces only the later sentence that kept it. Add: "The amendment of 2026-12-02 (a pager's VMO may be RESIZABLE) is withdrawn."
+- The amendment of 2026-12-17 (third), lines 1065 and 1071, and the amendment of 2026-12-20 (second), item 1: they name `vmo_seal`
+  and call a program's relocated segments "private children". Add: "`vmo_seal` there reads `seal`, and 'private children' reads
+  'private children or private copies'."
+- The amendment of 2026-12-20, item 4, third bullet: "while the VMO has children" and "A child keeps the pages it owns". Add: "child
+  there reads private copy."
+- The amendment of 2026-12-20 (second), item 1: the four seals "may be set on any ordinary VMO". DSC4's new item 6 refuses WRITE on
+  a private child whose parent is not sealed, and refuses all four on a File. **No draft covers this.** Either draft it or take the
+  first refusal out of DSC4; the second follows from "a pager's ... VMO is refused" only by analogy and should be stated.
+- S4-SPEC, the amendment of 2026-12-01 (line 435): "a handle to the file's own VMO". The S4 draft's item 2 implies the change; name
+  the sentence.
+Not new, but still open: item 1 of the 2026-12-20 amendment, "A VMO without one behaves as before", is STR18's question 2.
+
+**F9.11 [minor] The definition of a File is too wide.** "What a server lets others hold of a VMO it runs" also describes clockd's
+page and blkd's ring, which are and should stay VMOs. Replace with: "what a file server lets others hold of a file's VMO".
+
+The rest of the drafts I find right: the S4 text, items 1 to 6 of the first amendment, and the MAY_WAIT rule.
+
+### 9.4 Squirrels left
+
+1. **A copy inside File.** A File with COPY refuses a WRITE stream, accepts `seal`, and has holder counts that mean nothing. It is
+   a smaller animal than the one removed, and it shares the property that matters (its unwritten pages are the server's). I accept
+   it. State it as one rule in SYSCALLS, and show COPY wherever the kind is shown.
+2. **A stream made from the maker's VMO.** It needs no grant and is not counted (`StreamObj.view`, `kcore/src/ipc.rs`); one made
+   from a File does and is. No topic says which. With F9.1's rule this becomes "a stream is on the VMO's side or the File's". Report
+   the bit in STR21's list.
+3. **The grant-limited VMO** (F9.1) and **`fork` over a disk file's copy** (F9.2).
+4. **The word "view" survives** for a different thing: the kernel's shared read-only objects (`vmo_view_object`,
+   `ksys/src/vmo.rs:68-74`) and the specs' "a read-only view of `clockd`'s page". Those are VMOs. Harmless, but the docs check that
+   STR22 proposes for removed names should not be extended to this word.
+
+### 9.5 Is anything not worth doing?
+
+No. I would build all of it. The reversal of 8.2 was the right call and makes STR21 simpler than the R1 I proposed.
+
+Not verified: USER-VIEW-SPEC, FS-SPEC and OS-ARCHITECTURE beyond a spot check of the lines that name GetVmo; sections 3.1 and 3.5
+of KERNEL-V1-SPEC for a sentence about TRANSFER on created handles; how a copy is counted in its file's holders; whether a `/tmp`
+mapping can touch an uncommitted page; STR6's merged code.
+
+## Fourth note by the requesting session (not the reviewer's text)
+
+Section 9's findings were checked and taken into the tickets and the drafts, with three differences:
+
+- **F9.7.** The replacement text says a stream made from a VMO never waits on another program once grants bind Files only. It can: a write that grows the VMO takes the append hold whichever side its stream is on
+  (`write_appending`, `kernel/src/user/stream.rs`), and another writer keeps that hold while it waits for a grant. The drafts promise nothing for streams. F9.1's rule is taken all the same, since the
+  spec already states it for the server's own writes.
+- **F9.1 and STR18's item 11 meet.** Once a VMO's own stream passes the grant gate, "the file has a granter" no longer bounds what it commits. STR20 narrows that rule to streams made from a File.
+- **F9.10** missed two sentences, now named: section 4.3's "on pager-backed parents", and the policy amendment of 2026-12-19.

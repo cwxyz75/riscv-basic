@@ -32,12 +32,12 @@ refs: [STR0, STR18, STR20, DSC4, DL4, OD234, OD417, OD445, S4-SPEC, KERNEL-V1-SP
    - A mapping that was allowed stays allowed: `process_clone_region` and `process_protect` ask nothing. A fault never asks.
    - Not covered, on purpose: swap (the system's own), a stream call and a read request (their type says what they do), and the kernel's holds and walks.
    - The refusal comes after the rights and before anything is charged. It is decided once, at the call: neither the type nor `pager` ever changes.
-2. **The VMO topic says what the VMO is.** The flags word gains: PAGER (a user pager supplies it), FILE, WRITER_PAYS, TRAP_DIRTY (while the
-   flag exists, STR22), GRANT_LIMITED, READ_ONLY, CHILD, PHYSICAL, DMA, and MAKER (this handle's object). Bits only; each is one field read in the section the
+2. **The VMO topic says what the VMO is.** The flags word gains: PAGER (a user pager supplies it), WRITER_PAYS, GRANT_LIMITED, READ_ONLY, CHILD, PHYSICAL, DMA, and MAKER (this handle's object). Bits only; each is one field read in the section the
    topic already takes. The FILE topic (STR20) gains one, PAGER.
    DSC4's seals go into the same word: leave them room, and say so in `abi::info`.
 3. **Callers.** libc's `mmap` and `rt`'s mapping of a file pass the flag for a File. `rt::direct` and fsd map no pager memory (they
-   read and write by handle), so they pass nothing. **No server passes it for a handle a client sent.** The PR lists
+   read and write by handle), so they pass nothing. **No server passes it to map, into its own address space, a handle a client sent.** (The launcher will map a client's program into the *new process*, DL4, and never touches
+   that mapping: that is allowed.) The PR lists
    every place that passes it, with the reason.
    - `scripts/check_docs.py` (or a check beside it) keeps that list: a new use of MAY_WAIT in `daemons/` that is not on it fails the docs check.
 
