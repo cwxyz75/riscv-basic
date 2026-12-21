@@ -1206,5 +1206,20 @@ fn set_size_steps(id: kcore::aspace::VmoRef, bytes: u64) -> Result<(), Status> {
             .set_content_size_step(f.mm, f.jobs, id.id, bytes, now, &mut at)
             .map(|done| done.then_some(()))
             .map_err(ksys::stream::file_status)
-    })
+    })?;
+    // (STR3: the first section of a cut of a file a pager serves lowered the length at once and took the VMO's hold (`Holder::range`); the pages past the new end go now, in batches under
+    // that hold, dirty ones too, with a switch point between two, as a shrink's do. The hold is let go whatever the batches came to, and the waits for pages that are gone end)
+    cut_pages(id, at.cut_range())
+}
+
+/// The batches of a cut (STR3), when the first section began one: the pages `[first, end)` of the file go, the hold is let go whatever came of them. A frame of its own (KT13).
+#[inline(never)]
+fn cut_pages(id: kcore::aspace::VmoRef, range: Option<(u64, u64)>) -> Result<(), Status> {
+    if let Some((first, end)) = range {
+        let call = ksys::RangeCall { id, first, end };
+        let r = super::calls::range_batches(nr::VMO_SET_SIZE, call);
+        let _ = super::calls::range_finish_call(call, r.is_ok());
+        r?;
+    }
+    Ok(())
 }

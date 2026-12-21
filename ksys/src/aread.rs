@@ -310,28 +310,34 @@ fn read_run<M: PhysMem>(
 ) -> Option<Got> {
     let mut at = ReadAt::NEW;
     let id = rq.vmo;
+    // (STR3: a read of a file VMO ends at its content size, read in the first section of the run, and answers short: the bytes it moved are its answer)
+    let mut run = Run {
+        n,
+        short: false,
+        first: true,
+    };
     loop {
-        let f = mem.fam(id);
-        let mut dest = rq.dest(cursor);
-        match f
-            .vmos
-            .read_step_into(f.mm, id.id, from, n, &mut dest, &mut at)
-        {
+        let mut f = mem.fam(id);
+        match read_slice(&mut f, rq, (from, cursor), (&mut run, &mut at)) {
             Ok(true) => {
                 mem.end();
-                rq.set_cursor(cursor.saturating_add(n));
-                return None;
+                rq.set_cursor(cursor.saturating_add(run.n));
+                return run_done(run.short);
             }
             // (the slice's budget ended: the section ends and the next opens by the VmoRef, VID4)
             Ok(false) => mem.end(),
             Err(VmoError::NeedPager | VmoError::Busy) => {
                 let need = f.vmos.take_need();
                 mem.end();
-                rq.set_cursor(cursor.saturating_add(at.done().min(n)));
+                rq.set_cursor(cursor.saturating_add(at.done().min(run.n)));
                 return Some(match need {
                     Some(n) => Got::Need(n),
                     None => Got::Failed(Status::BadState),
                 });
+            }
+            // (STR3: a cut of the file moved the end under the read: what it read before is its answer)
+            Err(VmoError::OutOfRange) if f.vmos.is_file_pager(id.id) => {
+                return cut_short(mem, rq, cursor.saturating_add(at.done().min(run.n)));
             }
             Err(e) => {
                 mem.end();
@@ -339,6 +345,59 @@ fn read_run<M: PhysMem>(
             }
         }
     }
+}
+
+/// What one run of a read still has to move: the bytes (`n`, cut at a file's content size), whether the cut made it short, and whether the first section has still to look at the end.
+struct Run {
+    n: usize,
+    short: bool,
+    first: bool,
+}
+
+/// One section's slice of a run: in the first, the end of a file VMO a pager made (STR3: its content size, which cuts the run), then the bytes into the request's buffer
+/// (`Vmos::read_step_into`). A frame of its own (KT13).
+#[inline(never)]
+fn read_slice<M: PhysMem>(
+    f: &mut kcore::vmofam::Sec<'_, M>,
+    rq: &ReadReq,
+    (from, cursor): (u64, usize),
+    (run, at): (&mut Run, &mut ReadAt),
+) -> Result<bool, VmoError> {
+    if core::mem::take(&mut run.first) {
+        (run.n, run.short) = file_room(f.vmos, rq.vmo.id, from, run.n);
+    }
+    if run.n == 0 {
+        return Ok(true);
+    }
+    let mut dest = rq.dest(cursor);
+    f.vmos
+        .read_step_into(f.mm, rq.vmo.id, from, run.n, &mut dest, at)
+}
+
+/// The end of a run that read all it asked: `None` to go on, or `Done` when a file's end made it short. A frame of its own (KT13).
+#[inline(never)]
+fn run_done(short: bool) -> Option<Got> {
+    short.then_some(Got::Done)
+}
+
+/// A read the end of a file moved under (STR3): what it read before is its answer. A frame of its own (KT13).
+#[inline(never)]
+fn cut_short<M: PhysMem>(mem: &mut dyn MemAccess<M>, rq: &ReadReq, cursor: usize) -> Option<Got> {
+    mem.end();
+    rq.set_cursor(cursor);
+    Some(Got::Done)
+}
+
+/// The bytes of a run of `n` from byte `from` that the VMO holds (`n` for any VMO but a file VMO a pager made, STR3, which ends at its content size), and whether that is fewer than
+/// `n`. A frame of its own (KT13).
+#[inline(never)]
+fn file_room(vmos: &kcore::aspace::Vmos, id: u64, from: u64, n: usize) -> (usize, bool) {
+    if !vmos.is_file_pager(id) {
+        return (n, false);
+    }
+    let content = vmos.file_content(id).map_or(0, |c| c.0);
+    let room = usize::try_from(content.saturating_sub(from)).unwrap_or(usize::MAX);
+    (room.min(n), room < n)
 }
 
 /// What the registration of a request found.
@@ -510,7 +569,8 @@ pub fn result_look(
         match rq.outcome() {
             None => Err(Status::ShouldWait),
             Some(Ok(())) if capacity < rq.length as u64 => Err(Status::BufferTooSmall),
-            Some(Ok(())) => Ok((0, rq.length)),
+            // (STR3: the bytes the read moved, which are fewer than its length when a file's end cut it)
+            Some(Ok(())) => Ok((0, rq.cursor())),
             Some(Err(s)) => Ok((i64::from(s.code()) as u64, 0)),
         }
     })
@@ -530,7 +590,7 @@ pub fn result_piece(
 ) -> Result<usize, Status> {
     ipc::with_read_request(reg, obj, |addr| {
         let rq = req_at(addr);
-        if rq.length != len || !matches!(rq.outcome(), Some(Ok(()))) {
+        if rq.cursor() != len || !matches!(rq.outcome(), Some(Ok(()))) {
             return Err(Status::BadState);
         }
         Ok(rq.take_bytes(at, out))

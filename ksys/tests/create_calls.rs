@@ -403,6 +403,8 @@ mod payer {
         resource: u64,
         pager: u64,
         source: u64,
+        /// A handle to a VMO that has a content size (a file), the source of `stream_create` and `vmo_create_view`.
+        file: u64,
         process2: u64,
         /// A handle to process 3, in job B, made and not started, with code at `CODE` (for `process_start`).
         process3: u64,
@@ -420,6 +422,8 @@ mod payer {
         ("vmo_create", abi::deny::VMO),
         ("vmo_create_large", abi::deny::VMO),
         ("vmo_create_child", abi::deny::VMO),
+        ("vmo_create_view", abi::deny::VMO),
+        ("stream_create", abi::deny::STREAM),
         ("vmo_create_physical", abi::deny::VMO),
         ("pager_create_vmo", abi::deny::VMO),
         ("process_create", abi::deny::PROCESS),
@@ -542,6 +546,7 @@ mod payer {
                 resource: 0,
                 pager: 0,
                 source: 0,
+                file: 0,
                 process2: 0,
                 process3: 0,
                 windows: &WINDOWS,
@@ -572,6 +577,24 @@ mod payer {
                 &mut kcore::ipc::Kobjs::new(&r.us.shared.reg, &mut r.us.sec),
                 p.handles.held_mut(),
                 id,
+                &mut q(&mut r.jobs, JobId::ROOT),
+            )
+            .unwrap()
+            .0;
+            let fid = r
+                .vmos
+                .create_in(&mut r.jobs, 4, JobId::ROOT, r.vmos.host_uids(1))
+                .unwrap();
+            let mut at = kcore::aspace::FileAt::NEW;
+            while !r
+                .vmos
+                .set_content_size_step(&mut r.mm, &mut r.jobs, fid.id, 100, 1, &mut at)
+                .unwrap()
+            {}
+            r.file = ipc::vmo_object_create_in(
+                &mut kcore::ipc::Kobjs::new(&r.us.shared.reg, &mut r.us.sec),
+                p.handles.held_mut(),
+                fid,
                 &mut q(&mut r.jobs, JobId::ROOT),
             )
             .unwrap()
@@ -837,6 +860,30 @@ mod payer {
                         &mut mem,
                         (7, 3),
                         &[self.source, 0, 8, job, 0, 0],
+                    )
+                    .map(|_| ())
+                }
+                "vmo_create_view" => {
+                    let p = self.us.shared.procs.get(&1).unwrap();
+                    let mut mem =
+                        kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
+                    ksys::stream::create_view_in(
+                        &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
+                        (&p.handles, self.a),
+                        &mut mem,
+                        &[self.file, Rights::SAME.0.into(), job, 0, 0, 0],
+                    )
+                    .map(|_| ())
+                }
+                "stream_create" => {
+                    let p = self.us.shared.procs.get(&1).unwrap();
+                    let mut mem =
+                        kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
+                    ksys::stream::create_in(
+                        &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
+                        (&p.handles, self.a),
+                        &mut mem,
+                        &[self.file, abi::stream::READ, 0, job, 0, 0],
                     )
                     .map(|_| ())
                 }
@@ -1128,6 +1175,9 @@ fn makes(call: &str) -> Option<Makes> {
         "vmo_create" | "vmo_create_child" | "vmo_create_physical" | "pager_create_vmo" => {
             Kind(d::VMO)
         }
+        // (STR7: a view is a second object on a file's VMO, charged as one; STR1: a stream is an object of its own kind)
+        "vmo_create_view" => Kind(d::VMO),
+        "stream_create" => Kind(d::STREAM),
         "process_create" => Kind(d::PROCESS),
         // (AVR2: the read request is the one object that has a kind of its own and no creating call in the dispatcher's tables: the kernel's call makes it with `ksys::aread::create_in`)
         "vmo_read_async" => Kind(d::READ_REQUEST),
@@ -1169,6 +1219,16 @@ fn makes(call: &str) -> Option<Makes> {
         | "vmo_commit"
         | "vmo_decommit"
         | "vmo_set_size"
+        // (STR1, STR2: the file and grant calls make no object)
+        | "vmo_set_content_size"
+        | "stream_readv"
+        | "stream_writev"
+        | "stream_seek"
+        | "stream_set_flags"
+        | "pager_attach_grants"
+        | "pager_grant"
+        | "pager_revoke"
+        | "pager_fail_grant"
         | "vmo_seal"
         | "process_map"
         | "process_unmap"
@@ -1374,7 +1434,7 @@ fn every_creating_call_is_refused_by_a_job_that_denies_its_kind() {
         unknown.is_empty(),
         "calls of abi::syscall::TABLE that `makes` does not classify (a creating call needs a kind and a runner here): {unknown:?}"
     );
-    assert_eq!(creating, 23, "the creating calls");
+    assert_eq!(creating, 25, "the creating calls");
 }
 
 /// The code lines (a comment, whole or trailing, taken off) of every `.rs` file under `dirs` (relative to the workspace), by path relative to the workspace.
