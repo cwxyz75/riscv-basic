@@ -1885,3 +1885,69 @@ fn a_swapped_source_page_the_destination_has_is_not_waited_for() {
     w.vmos.read(&mut w.mm, pv, 4096, &mut b).unwrap();
     assert_eq!(b, [9], "the destination's page is left as it was");
 }
+
+/// T389: the run a supply's swap need asks the swap area to read ahead is the pages the destination lacks, in a row: it stops at a page the destination has (which is not
+/// read back for nothing).
+#[test]
+fn the_swap_need_of_a_supply_asks_for_the_pages_the_destination_lacks_in_a_row() {
+    let mut w = world();
+    let (_, other) = w.source(1, 9);
+    let (pv, vh) = w.pager_vmo(5, 6);
+    w.supply(vh, 2 * 4096, 4096, other, 0).unwrap();
+    let (src, sh) = w.source(6, 7);
+    for p in [1, 3] {
+        swap_page_out(&mut w, src, p, 100 + p);
+    }
+    let mut run = SupplyRun::begin(&mut w, vh, sh, 6);
+    assert_eq!(run.step(&mut w), SupplyOutcome::Wait);
+    let need = w.vmos.take_need().expect("the swap need was posted");
+    assert_eq!(
+        (need.page, need.pages),
+        (1, 1),
+        "page 2 of the destination is there: the run is the one page"
+    );
+    swap_page_in(&mut w, src, 1);
+    assert_eq!(run.step(&mut w), SupplyOutcome::Wait);
+    let need = w.vmos.take_need().expect("the swap need was posted");
+    assert_eq!((need.page, need.pages), (3, 3), "pages 3 to 5 lack");
+    swap_page_in(&mut w, src, 3);
+    assert_eq!(run.step(&mut w), SupplyOutcome::Done(Ok(())));
+    run.end(&mut w);
+    assert_eq!(w.vmos.committed_pages(pv), Some(6));
+}
+
+/// T389: a supply that ends part-way (the swap read failed, the caller was killed: the kernel ends the call at the wait) leaves the pages it moved supplied (their waiters were
+/// woken), the source's moved pages holes, and the pages not moved with the source, its mark down; the same call made again answers BAD_STATE (the moved pages are holes), and the call
+/// for the pages not moved succeeds once the page is back.
+#[test]
+fn a_supply_ended_at_a_swap_wait_leaves_the_moved_pages_moved_and_the_rest_with_the_source() {
+    let mut w = world();
+    let (src, sh) = w.source(4, 7);
+    let (pv, vh) = w.pager_vmo(5, 4);
+    swap_page_out(&mut w, src, 2, 41);
+    w.begin(10, pv, 1).unwrap(); // a thread waits for page 1 (moved) and one for page 3 (not)
+    w.begin(11, pv, 3).unwrap();
+    let mut run = SupplyRun::begin(&mut w, vh, sh, 4);
+    assert_eq!(run.step(&mut w), SupplyOutcome::Wait);
+    w.vmos.take_need().expect("the swap need was posted");
+    assert_eq!(w.woken(), vec![10], "the moved page's waiter was woken");
+    // (the call ends here: the mark goes)
+    run.end(&mut w);
+    assert!(!w.vmos.is_walking(src), "the source's mark is down");
+    assert_eq!(
+        w.vmos.committed_pages(pv),
+        Some(2),
+        "pages 0 and 1 stay supplied"
+    );
+    assert_eq!(
+        w.supply(vh, 0, 4 * 4096, sh, 0),
+        Err(Status::BadState),
+        "the same call again: the moved pages are holes in the source"
+    );
+    assert!(w.vmos.take_need().is_none());
+    // the pages not moved are the source's still: made again for them, with the page back, it moves them
+    swap_page_in(&mut w, src, 2);
+    assert_eq!(w.supply(vh, 2 * 4096, 2 * 4096, sh, 2 * 4096), Ok(()));
+    assert_eq!(w.vmos.committed_pages(pv), Some(4));
+    assert_eq!(w.woken(), vec![11]);
+}

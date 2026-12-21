@@ -1030,3 +1030,36 @@ fn a_wait_for_a_run_begins_the_reads_of_the_run_as_far_as_the_window_goes() {
     assert_eq!(w2.result().map(|r| r.is_ok()), Some(true));
     assert_eq!(w.waiters(0), 0);
 }
+
+/// T389: the read-ahead is never taken from a machine that is short of frames (the pages it reads sit in a marked source and no thread waits for them): with fewer free
+/// frames than its floor only the waiter's own read begins.
+#[test]
+fn the_read_ahead_leaves_a_short_machine_alone() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world(1);
+    let v = w.vmo(6);
+    for page in [0, 1, 2] {
+        let i = w.stage(0, v, page);
+        w.answer(0, i).unwrap();
+    }
+    w.exhaust();
+    for _ in 0..5 {
+        w.free_one_frame();
+    }
+    let node = w.read_run(0, v, 0, 12, 4);
+    assert!(w.read_io(0, v, 0).is_some(), "the waiter's own read begins");
+    assert!(
+        w.read_io(0, v, 1).is_none(),
+        "no read ahead with 4 free frames"
+    );
+    {
+        let r = w.read_io(0, v, 0).expect("its read begun");
+        ipc::with_pager(w.env.reg(), w.pagers[0].obj, |p| {
+            p.area.as_deref_mut().unwrap().mark_sent(r)
+        })
+        .unwrap();
+        w.answer(0, r).unwrap();
+    }
+    assert_eq!(node.result().map(|r| r.is_ok()), Some(true));
+    assert_eq!(w.waiters(0), 0);
+}
