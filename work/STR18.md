@@ -1,0 +1,60 @@
+---
+id: STR18
+kind: slice
+title: "memfsd streams a boot-image file over a read-only child of the image at the file's exact length, so the copies go; procd makes its snapshot at its length"
+area: fs
+horizon: long
+complexity: L
+change_risk: L
+epic: streams
+blocked_by: [STR17]
+refs: [STR0, STR9, STR12, STR17, OD212, OD213, S4-SPEC]
+---
+
+**Why.** STR9 copies each boot-image file a stream is asked for into a fresh VMO in memfsd's job, because the image's children could not
+have a content size (PR #1355, deviation 5). After STR17 every VMO has one from its creation, and a child's is the length asked for. The
+evaluation is `docs/records/vmo-content-size-uniform-2026-12-21.md`, section 7.
+
+File and line references are to a7f7312d on `epic/streams`.
+
+## Today
+
+- `Tree::image_copy` (`daemons/src/bin/memfsd.rs:758-795`) makes a VMO at the file's page-rounded length, copies the file in through a
+  4 KiB buffer, sets its content size and keeps it in `image_copies` for memfsd's life. It costs memfsd's job up to the whole image in
+  pages.
+- `file_vmo` (`memfsd.rs:974`) already makes a read-only PRIVATE child of the image per file for `GETVMO`, at the page-rounded length,
+  charged no pages (OD213 (9)). An empty file is one page of its own (`vmo_create(1)`).
+- procd's `make_snapshot` (`daemons/src/bin/procd.rs:599-620`) makes a VMO larger than the text, writes it, and then sets the content
+  size.
+
+## The change
+
+1. **memfsd.** `file_vmo` makes the child at the file's **exact** length (`len`, not rounded), which STR17 allows; its content size is
+   then `len`.
+   - The empty file stays a page of its own, with content size 0, set on memfsd's own handle before it is narrowed.
+   - Image streams are made over a READ view of that child (`stream_over`), as `/tmp` streams are over a view of their maker.
+   - Delete `image_copy` and `image_copies`.
+   - `GETVMO` and the stream share the one child per file. `file_vmos` is the only map.
+2. **What a client can see** is unchanged. The child maps and `vmo_read`s its last page whole. That page's bytes past the file are the
+   image's zero padding (`proto::bootimg` starts every file on a page and zeros the rest of its last page; `init`, `sessiond` and
+   `authd` check it). Say so beside `file_vmo`.
+3. **procd.** `make_snapshot` makes the VMO at `text.len()` when it is not 0, and drops its `vmo_set_content_size`. An empty rendering
+   keeps one page and sets 0.
+4. The memfs fake (`memfs/tests/common/mod.rs`) needs nothing more than STR17 gives it.
+
+No kernel, ABI or lock change. No spec change: S4-SPEC's 2026-12-20 amendment, item 1 ("A file of the boot image has a stream with READ
+only"), holds as before.
+
+## The antipatterns
+
+Nothing walks, nothing allocates under a lock, and nothing waits. The copy, a loop over the file's bytes in memfsd's one thread, goes.
+
+## Acceptance
+
+- **Suite:** `a_boot_image_file_is_streamed_without_a_copy`.
+  - It opens three image files, reads each to its end through the stream, and compares the bytes with `GETVMO`'s child.
+  - It reads memfsd's job's page usage before and after: it must not grow by the files' pages. This is the oracle for "no copy".
+  - It must fail on today's code.
+- **Suite:** the STR9 image tests and `cat` of a 1 MiB image file pass, and STR9's count still holds (no READ message).
+- **Suite:** STR12's `/proc` tests pass unchanged (`ps`, `free`, `nproc` in the shell test).
+- `memfs` and `fileserver` host tests pass. Default review.

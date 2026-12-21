@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: streams
-blocked_by: [STR4, STR5, STR6, STR7, STR9, STR15]
+blocked_by: [STR4, STR5, STR6, STR7, STR9, STR15, STR17]
 refs: [STR0, OD394, OD395, OD396, FI1, FA7, FS-SPEC, CONCURRENCY]
 ---
 
