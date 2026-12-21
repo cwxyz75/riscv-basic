@@ -67,7 +67,9 @@ meaning**:
   file with none is passed over, and one with a maker is settled for that maker. `file_unclaim` **no longer clears `pending`**. A note queued
   under a maker that has died serves the next maker instead of being dropped. So a file never has more than one note queued, whatever
   sequence of deaths and claims it sees, and the room `reserve_file_note` makes (one per file record) stays enough. `file_note` still posts
-  only when `server` is `Some`, `outside == 0` and `!pending`.
+  only when `server` is `Some`, `outside == 0` and `!pending`. `take_holders` clears `pending` on **every** pop, before it looks at
+  `server` (as `file.rs:1238` does today). An implementer must not skip that for a file with no maker, or its `pending` sticks and no
+  later maker is ever told.
 
 ### 2. The claim step (one function, two callers)
 
@@ -100,7 +102,9 @@ leaves the level down. No special case is needed, and none may be written.
 
 ### 3. A FILE VMO's maker from creation
 
-`pager_create_vmo` with FILE runs `claim` on the object it made, after `vmo_publish` and before it returns. The claim cannot be refused,
+`pager_create_vmo` with FILE runs `claim` on the object it made, after `vmo_publish` and before it returns. It runs **after any
+`OBJ0` section of the call has ended** (`pager_create_vmo` is a full-path call, `kernel/src/user/trap.rs:3032`), in the order `OBJ`
+then `VMO`, as `vmo_create_view`'s settle does, and the lock census covers it. The claim cannot be refused,
 because the `FileRec` is new and `server` is `None`. If the object is already gone (a thread of the caller closed the handle number first),
 `vmo_flags_settled` finds nothing and the call still returns its handle number as today. That race is the caller's own, as with any handle.
 
@@ -139,7 +143,9 @@ and no page, and it holds one reference on the VMO.
   with a content size. A server handed a VMO first gives it a content size if it has none (that also needs RESIZE), then claims.
   **What adoption does not see:** handles to the VMO that are not views (the creator's own, a plain duplicate somebody else holds) are not
   counted, as today (ST5: only views are outside). An adopter learns only of holders made through views.
-- **After the maker's death.** When the maker's object is destroyed (`release_vmo_object`), `server` is cleared. A later claim succeeds:
+- **After the maker's death.** "Death" is the destruction of the maker **object**, when its last handle goes. It is not the end of a
+  process: a duplicate held elsewhere, or a handle in an unread channel message, keeps the object, and the claim, alive. When the maker's
+  object is destroyed (`release_vmo_object`), `server` is cleared. A later claim succeeds:
   it re-adopts the file, for example a restarted server. The claimer's view of "the maker is gone" must be ordered after the clear. The
   object's destruction runs in the call that closes its last handle, before that call returns, and in a kill's teardown before TERMINATED is
   raised. **The implementer verifies both orders in the code and says so in the PR.** If either does not hold, stop and record it, because
@@ -162,7 +168,8 @@ and no page, and it holds one reference on the VMO.
 is the object `vmo_create_maker` makes, so WAIT on a `vmo_create` handle would show nothing. Keeping it would leave a default right that
 serves no purpose (least authority). So:
 
-- `vmo_create` (both the hot and the full path) gives `Rights::VMO` again, as before STR7.
+- `vmo_create` gives `Rights::VMO` again, as before STR7. Both paths change: the full path (`ksys/src/vmo.rs:146-148`) and the hot
+  path's `vmo_create_store` (:190-192). So do the assertions in `ksys/tests/vmo_calls.rs:228,243`.
 - `VMO_MADE` is deleted.
 - Only two handles ever carry WAIT on a VMO object: the one `pager_create_vmo` with FILE returns, and the one `vmo_create_maker` returns.
 
@@ -177,7 +184,7 @@ in-tree caller is moved:
 | memfsd `Tree::image_copy` | No change in code. It stops claiming, and nothing waited on it. Its streams are views, counted as before; nobody hears them. |
 | memfs `set_content_size` (later sizes) | None. |
 | The suite's STR7 tests and their helper (`init/src/stream_tests.rs:1414-1710`) | Each file they make is claimed with `vmo_create_maker` after its first size. The level and wait checks use the maker's handle. `a_files_wait_right_is_the_makers_alone_and_a_child_that_can_run_it_is_counted` is rewritten: `vmo_create`'s handle has no WAIT (ACCESS_DENIED); the maker's and a FILE `pager_create_vmo` handle's have it. |
-| The suite's other stream tests | None, because none reads the level. The implementer greps `vmo_set_content_size`, `NO_HOLDERS` and `object_wait` over `init/`, `daemons/`, `rt/`, `libc/` and `fileserver/` and lists what was checked in the PR. |
+| The suite's other stream tests | None, because none reads the level. The implementer greps `vmo_set_content_size`, `NO_HOLDERS` and `object_wait` over `init/`, `daemons/`, `rt/`, `libc/` and `fileserver/` and lists what was checked in the PR. `init/src/bin/abi_conformance.rs:379` sets a size and reads no level: no change. |
 | Host tests that call `file_claim` | Follow the new `file_unclaim(id, obj)` and the note that names the file. |
 | fsd | Nothing now. STR10 binds NO_HOLDERS on the handle `pager_create_vmo` returns, which now carries WAIT and is the maker. STR10 is blocked by this ticket. |
 | The boot image | Nothing: it is not claimable (no content size, no RESIZE), and memfsd copies it. |
@@ -274,6 +281,8 @@ Write the tests first and watch each fail on the current code (the negative cont
   - the level ends true to the count in every interleaving.
   - **Negative control `fault-holders-claim-no-read`** (the claim sets `server` and raises the level without reading the count) must fail
     loom. The existing controls keep failing.
+  - Optional: a claim racing the maker object's destruction. It is refused BAD_STATE only while `server` still names the dying object,
+    and succeeds after.
 - **ksys host** (`ksys/tests/pager_calls.rs`, `ksys/tests/vmo_calls.rs`, `ksys/tests/create_calls.rs`):
   - `vmo_create`'s handle is `Rights::VMO` (no WAIT).
   - `pager_create_vmo` with FILE gives WAIT and claims (`file_server` is its object, the level up at once with no `vmo_set_content_size`).
@@ -288,7 +297,7 @@ Write the tests first and watch each fail on the current code (the negative cont
     level, a view lowers it, its close raises it.
   - `a_server_adopts_a_file_it_did_not_make`: one process makes and sizes the VMO and transfers a handle with RESIZE and DUPLICATE. The
     receiver claims and hears the last view close.
-  - `a_file_is_re_adopted_after_its_maker_dies`: the maker's process is killed with a view still out. After TERMINATED, a claim succeeds at
+  - `a_file_is_re_adopted_after_its_maker_dies`: the maker's process, which holds the **only** handle to the maker object, is killed with a view still out. After TERMINATED, a claim succeeds at
     once (no BAD_STATE), its level is down, and the view's close raises it.
   - `vmo_create_maker_checks_its_arguments`, in SYSCALLS order: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (no RESIZE; no DUPLICATE; a view
     with both), the job's errors, BAD_STATE (no content size; a second claim while the maker lives; a claim of a FILE VMO, already claimed
