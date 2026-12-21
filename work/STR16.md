@@ -353,17 +353,10 @@ Write each test first and watch it fail on 7eb22c7d (after STR6) where it can.
 
     An Opus re-review of the fix diff only if a fix touches wait, wake or lock logic. The ticket has its own PR into `epic/streams`.
 
-## Open questions for the owner (not decided here; the engineer stops on them if the answer is needed)
+## Owner's answers (2026-12-21)
 
-1. **One number, or one number plus a mark per island page?** The ruling said one number per file record. One number cannot express a
-   page the pager holds above a hole. That page is made by a pwrite past the end, written back and then reclaimed. There are two ways to
-   use one number alone:
-   - **(a)** Let the watermark rise over the hole at that writeback. The pager is then asked for the hole's pages, which amendment item 4
-     forbids, and a pager that kept stale bytes shows them: failing case 1 again, by a longer route.
-   - **(a′)** Rise only over pages the pager holds, with no record of the island. The island is then zero-filled after a reclaim, and its
-     data is lost.
+1. **The per-page mark is approved** (the `PAGER_HAS` flag and the `Owed` slot, as this ticket writes them). No amendment to item 4 is needed.
+2. **A major ABI bump is approved**, by the written rule.
+3. **STR10 waits for STR16**, so that fsd is written against this contract.
 
-   This ticket adds the island mark in the page's own index slot: a free slot bit for a resident page, and a new absent encoding for a
-   reclaimed one. It costs no memory, no allocation and no new refusal, and it is empty for a file written without holes. **Planner's
-   recommendation: the slot mark, as written here.** If the owner prefers (a), drop the `PAGER_HAS` and `Owed` parts and have the rise go
-   over holes. That needs an amendment to item 4, and the owner's approval of its text; this ticket makes none.
+Nothing is open for the engineer on these.
