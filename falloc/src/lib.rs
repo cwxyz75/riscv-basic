@@ -76,10 +76,12 @@ impl core::fmt::Display for NoMemory {
 pub trait OrAbort<T> {
     /// The value, or an abort that says `##ABORT startup: <what>` (a panic in the program's runtime, whose handler prints it and ends the
     /// process). `what` names what could not be made.
+    #[track_caller]
     fn or_abort(self, what: &str) -> T;
 }
 
 impl<T> OrAbort<T> for Result<T, NoMemory> {
+    #[track_caller]
     #[allow(clippy::panic)] // INVARIANT: the one sanctioned abort: startup code only, counted per daemon by the dependency check (FA0, FA2)
     fn or_abort(self, what: &str) -> T {
         match self {

@@ -41,8 +41,10 @@ fn a_set_of_children_is_ordered_by_seat_as_a_map_is() {
             match rng.below(4) {
                 0 | 1 => {
                     if let std::collections::btree_map::Entry::Vacant(e) = m.entry(place) {
-                        // (a preparer reserves: an insert into a map without room is refused, `FMap::insert_reserved` allocates nothing)
-                        k.reserve(1).unwrap();
+                        // (a preparer that reserved, and one that did not: the set makes its own room, as before)
+                        if rng.chance(50) {
+                            k.reserve(1).unwrap();
+                        }
                         k.insert(place, 100 + step).unwrap();
                         e.insert(100 + step);
                     }

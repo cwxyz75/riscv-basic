@@ -950,7 +950,9 @@ impl<M: PhysMem> MemAccess<M> for FamAccess<'_, M> {
         let tag = self.fams.tags.alloc();
         let i = self.fams.tags.index_of(tag).unwrap_or(0);
         while self.fams.fams.len() <= i {
-            self.fams.fams.try_push(None).reserved();
+            if self.fams.fams.try_push(None).is_err() {
+                return Err(Status::NoMemory);
+            }
         }
         new_family_in(
             &mut self.fams.fams[i],

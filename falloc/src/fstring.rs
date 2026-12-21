@@ -19,7 +19,7 @@ use core::fmt;
 use core::ops::Deref;
 
 /// A string that can say no. Its bytes are always UTF-8 (only `&str` and `char` get in).
-#[derive(Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FString(FVec<u8>);
 
 impl FString {
@@ -76,6 +76,13 @@ impl FString {
             n = n.saturating_sub(1);
         }
         self.0.truncate(n)
+    }
+}
+
+/// Hashes as a `str` does, so that `Borrow<str>` agrees with `Hash`.
+impl core::hash::Hash for FString {
+    fn hash<H: core::hash::Hasher>(&self, h: &mut H) {
+        self.as_str().hash(h)
     }
 }
 

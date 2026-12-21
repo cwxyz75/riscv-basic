@@ -53,3 +53,26 @@ fn inside_its_reserve_it_allocates_nothing() {
     failalloc::start(0);
     let _ = NoMemory;
 }
+
+/// A reserve for more than `MAX_RESERVE` inserts survives a later `trim` and `reserve(1)`: ten inserts, each splitting a different full chunk,
+/// still find their room (the outer list keeps a slot for every spare chunk).
+#[test]
+fn a_large_reserve_survives_trim_and_a_second_reserve() {
+    for between in 0..2 {
+        let mut m: FMap<u64, u64> = FMap::new();
+        for k in 0..12 * 16u64 {
+            m.try_insert(k * 10, k).unwrap();
+        }
+        m.reserve(10).unwrap();
+        if between == 0 {
+            m.trim();
+        } else {
+            m.reserve(1).unwrap();
+        }
+        for c in 0..10u64 {
+            // (one key into each of ten different chunks)
+            assert!(m.insert_reserved(c * 160 + 5, 0).is_ok(), "insert {c}");
+        }
+        assert_eq!(m.short_inserts(), 0);
+    }
+}

@@ -395,8 +395,13 @@ impl<K: Ord, V> FMap<K, V> {
     /// `trim` or `reserve`.
     pub fn trim(&mut self) {
         let floor = self.floor();
-        self.chunks
-            .trim(MAX_RESERVE.max(floor.saturating_sub(self.chunks.len())));
+        // (the outer list keeps a slot for a split of every spare chunk a `reserve` made: `reserve(n)` for n above `MAX_RESERVE` is not cut back by a later
+        // `trim` or `reserve(1)`)
+        self.chunks.trim(
+            MAX_RESERVE
+                .max(floor.saturating_sub(self.chunks.len()))
+                .max(self.spare.len()),
+        );
         self.spare
             .trim(MAX_RESERVE.max(floor.saturating_sub(self.spare.len())));
     }

@@ -725,7 +725,7 @@ impl<T> ChunkVec<T> {
     }
 
     /// The bytes its blocks hold as the caller's allocator charges them: `charge(n)` is what a block of `n` bytes costs (the kernel's is
-    /// `job::charged_bytes`: its size class, or its run of frames; T254, `kcore::chunkvec::HeapBytes::heap_bytes`).
+    /// `job::charged_bytes`: its size class, or its run of frames; T254, `HandleTable::slot_bytes`).
     pub fn heap_bytes_with(&self, charge: impl Fn(u64) -> u64) -> u64 {
         let block = |bytes: usize, cap: usize| charge((cap as u64).saturating_mul(bytes as u64));
         let mut b = block(core::mem::size_of::<T>(), self.head.capacity());
