@@ -1,8 +1,8 @@
 //! The disk filesystem server (FS-SPEC section 5, step 5c): speaks the file protocol over channels, one connection per open
 //! node, on top of the pure `doofs` crate and one block driver (`rt::blk::BlkDevice`, a ring). It mounts the volume at start (the
 //! newest superblock slot that verifies; the free map is rebuilt by the walk), serves, and commits every few seconds, on
-//! `Sync` and when its last client has gone. Single-threaded: one port, every connection bound. A copy of `memfsd`'s
-//! request handling on the other filesystem (work item T114).
+//! `Sync` and when its last client has gone. Single-threaded: one port, every connection bound. The file protocol's
+//! request handling is `fileserver`'s (STR8), shared with `memfsd`; this file is the disk backend.
 //!
 //! **The page cache (T316).** `fsd` is the pager (`pager_create`) of one VMO per file that has been given out with `GetVmo`: a client maps
 //! it and reads the file's pages, `fsd` supplies each page from the file's blocks when it is first touched, and drops the pages a `Write` or a
@@ -382,8 +382,8 @@ struct Shared {
 
 impl Shared {
     fn word(&self) -> &AtomicU64 {
-        // SAFETY: `base` is this process's writable mapping of the one page of `vmo`, made by `Server::state_page` and removed only by
-        // `Server::evict`, which drops the `Shared` with it.
+        // SAFETY: `base` is this process's writable mapping of the one page of `vmo`, made by `Volume::state_page` and removed only by
+        // `Volume::evict`, which drops the `Shared` with it.
         unsafe { &*(self.base as *const AtomicU64) }
     }
 

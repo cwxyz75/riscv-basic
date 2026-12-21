@@ -307,6 +307,8 @@ pub struct Server<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> {
     link_stop: Option<(usize, FVec<u8>)>,
     parked: FMap<u64, Parked>,
     next_token: u64,
+    /// An open that failed after its connection was made has ended that connection, and with it the endpoint: the handler must not close it again.
+    endpoint_ended: bool,
 }
 
 const fn no_memory() -> i32 {
@@ -338,6 +340,7 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
             link_stop: None,
             parked: FMap::new(),
             next_token: 0,
+            endpoint_ended: false,
         }
     }
 
@@ -466,6 +469,9 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
     // ---- replies ----
 
     fn close_ep(&mut self, ep: Option<u64>) {
+        if std_take(&mut self.endpoint_ended) {
+            return;
+        }
         if let Some(h) = ep {
             self.link.close_handle(h);
         }
@@ -1170,7 +1176,11 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                 Err(st)
             }
             // (a connection that was made and then ended gave its state back with it)
-            Err(OpenErr::After(st)) => Err(st),
+            Err(OpenErr::After(st)) => {
+                // (after a miss the request is run again, and the endpoint is the connection's no more: the rerun finds it closed with the connection, as before)
+                self.endpoint_ended = !self.backend.missed();
+                Err(st)
+            }
         }
     }
 
@@ -1284,4 +1294,9 @@ impl From<i32> for OpenErr {
     fn from(st: i32) -> OpenErr {
         OpenErr::Before(st)
     }
+}
+
+/// Read a flag and clear it.
+fn std_take(f: &mut bool) -> bool {
+    core::mem::replace(f, false)
 }
