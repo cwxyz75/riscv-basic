@@ -424,6 +424,12 @@ pub struct JobBody {
     /// Moves every time the job's scheduling limits are set or lowered ([`Jobs::set_sched`], OLF4, P28): a priority set against a maximum read
     /// with an older generation is looked at again. Under the job's lock, with the limits.
     sched_gen: u64,
+    /// STR6: the file VMOs that hold pages this job **itself** pays for (a page of a pager's VMO whose payer is this job and not the VMO's), by the VMO's uid: its place (to name it) and how
+    /// many such pages it holds. One entry per (VMO, payer), made before the first page is recorded (`Jobs::dirty_attach`, which may refuse: NO_MEMORY, nothing changed) and gone with the
+    /// last. Under this job's lock; what the wait looks in for a VMO to ask a writeback of.
+    dirty_vmos: crate::fmap::FMap<u64, (u64, u64)>,
+    /// STR6: the writers waiting at this level for their own dirty pages to be written back (the head of a list of nodes on their stacks, `crate::dirty::DirtyWaiter`).
+    dirty_waiters: crate::pager::WaitHead,
 }
 
 impl JobBody {
@@ -436,6 +442,8 @@ impl JobBody {
             pagers: crate::fmap::FSet::new(),
             children: crate::fmap::FSet::new(),
             sched_gen: 0,
+            dirty_vmos: crate::fmap::FMap::new(),
+            dirty_waiters: crate::pager::WaitHead::new(),
         }
     }
 }
@@ -578,6 +586,11 @@ struct Hot {
     /// The parent the dead job's slot is to be taken out of (its index plus one), kept by `free_record` since the head's own `parent` is reset with the
     /// record. Only meaningful while the slot is on the unlink stack.
     unlink_parent: AtomicU32,
+    /// STR6: the job's counts for the wait for its dirty pages (`crate::dirty::Level`): its subtree's pages of pager's files it pays for, its writers waiting, the pages credited and not yet woken for.
+    lvl: crate::dirty::Level,
+    /// STR6: the next level on the stack of levels owed a wake (`Jobs::dirty_wake_pop`), and whether this one is on it.
+    dwake_next: AtomicU32,
+    dqueued: AtomicBool,
 }
 
 impl Hot {
@@ -591,6 +604,9 @@ impl Hot {
             depth: AtomicU8::new(0),
             unlink_next: AtomicU32::new(UNLINK_NIL),
             unlink_parent: AtomicU32::new(0),
+            lvl: crate::dirty::Level::new(),
+            dwake_next: AtomicU32::new(UNLINK_NIL),
+            dqueued: AtomicBool::new(false),
         }
     }
 }
@@ -651,6 +667,9 @@ pub struct Jobs(alloc::sync::Arc<Tree>);
 /// What a [`Jobs`] handle names.
 struct Tree {
     ledger: crate::ledger::Ledger,
+    /// STR6: for each hart, the job (slot index plus one) that refused the last charge of pages or move of a writer's pages made on it, 0 for none: read and cleared by [`Jobs::take_refusal`] in the same
+    /// non-preemptible stretch (the kernel's section, interrupts off), so that a stream write that is refused knows which level to wait at.
+    refusal: alloc::boxed::Box<[AtomicU32]>,
     /// Every job's record: the ledger's counters, the hot words, the heads, the CPU accounting and the per-job locks (KLIM1: one directory of chunks that
     /// never move; the ledger, the heads and the CPU table are views of it).
     dir: alloc::sync::Arc<dyn JobDir>,
@@ -672,6 +691,9 @@ struct Tree {
     /// pushed again finds the count moved and tries again (no ABA). A slot's link is read before the compare-and-swap that proves it still the head's: the
     /// slots' memory is never freed, so the read is of live memory. No lock, flag or busy bit: a consumer holds the one slot it popped and nothing else.
     unlink: AtomicU64,
+    /// STR6: the stack of levels owed a wake of their writers (`Jobs::dirty_wake_pop`), in the unlink stack's form: `(pops << 32) | first slot`, [`UNLINK_NIL`] in the low half for none. A credit that
+    /// leaves a level with waiters pushes it (once at a time, `Hot::dqueued`); the kernel's memory worker pops and wakes.
+    dwake: AtomicU64,
 }
 
 pub use crate::swapmap::SWAP_AREAS_MAX;
@@ -926,6 +948,8 @@ impl Default for Jobs {
     }
 }
 
+mod dirty_acct;
+
 impl Jobs {
     /// A ledger with only the root job (held by the kernel), on a machine of its own (`Machine::host`), with the host's directory ([`HostJobDir`]) and stocks.
     #[cfg(feature = "std-cells")]
@@ -994,6 +1018,7 @@ impl Jobs {
             harts,
         ));
         Jobs(alloc::sync::Arc::new(Tree {
+            refusal: (0..harts.max(1)).map(|_| AtomicU32::new(0)).collect(),
             ledger,
             dir,
             cpu,
@@ -1001,6 +1026,7 @@ impl Jobs {
             machine,
             heads,
             unlink: AtomicU64::new(u64::from(UNLINK_NIL)),
+            dwake: AtomicU64::new(u64::from(UNLINK_NIL)),
         }))
     }
 
@@ -2562,6 +2588,62 @@ impl Jobs {
     /// charged already, and only its payer changes.
     pub fn transfer(&self, from: JobId, to: JobId, pages: u64) -> Result<(), JobError> {
         self.on_hart(|h| self.0.ledger.transfer(h, from, to, Resource::Pages, pages))
+    }
+
+    /// [`Jobs::transfer`] that also says which job refused (STR6): the level a writer waits at.
+    pub fn transfer_lvl(
+        &self,
+        from: JobId,
+        to: JobId,
+        pages: u64,
+    ) -> Result<(), (JobError, Option<JobId>)> {
+        self.on_hart(|h| {
+            self.0
+                .ledger
+                .transfer_lvl(h, from, to, Resource::Pages, pages)
+                .map_err(|(e, at)| {
+                    self.note_refusal(h, at);
+                    (e, at.map(JobId))
+                })
+        })
+    }
+
+    fn note_refusal(&self, hart: usize, at: Option<u32>) {
+        if let Some(c) = self.0.refusal.get(hart) {
+            c.store(at.map_or(0, |i| i.saturating_add(1)), Ordering::Relaxed);
+        }
+    }
+
+    /// The job that refused the last charge of pages or move of a writer's pages made on this hart, and none after (STR6). Call it in the stretch that made the refused charge: the hart cannot have
+    /// run another one in between.
+    pub fn take_refusal(&self) -> Option<JobId> {
+        self.on_hart(|h| {
+            let v = self
+                .0
+                .refusal
+                .get(h)
+                .map_or(0, |c| c.swap(0, Ordering::Relaxed));
+            v.checked_sub(1).map(JobId)
+        })
+    }
+
+    /// [`Jobs::charge`] of pages that also says which job refused (STR6): the level a writer waits at. `None` for a refusal of the machine's commit (no job's limit: NO_MEMORY, nothing to wait for).
+    pub fn charge_pages_lvl(&self, id: JobId, n: u64) -> Result<(), (JobError, Option<JobId>)> {
+        self.on_hart(|h| {
+            self.0
+                .ledger
+                .charge_lvl(h, id, Resource::Pages, n)
+                .map_err(|(e, at)| {
+                    self.note_refusal(h, at);
+                    (e, at.map(JobId))
+                })?;
+            if let Err(e) = self.0.machine.charge(n) {
+                self.0.ledger.credit(h, id, Resource::Pages, n);
+                return Err((e, None));
+            }
+            self.0.ledger.note_charge(h);
+            Ok(())
+        })
     }
 
     /// Charge `frames` frames of kernel memory a job holds (its threads' kernel stacks, its processes' page tables: OD152) to `id`: their bytes

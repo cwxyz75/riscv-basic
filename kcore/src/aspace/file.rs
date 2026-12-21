@@ -1306,7 +1306,37 @@ impl Vmo {
     }
 }
 
+/// What a writer waiting for room asks of the VMO it asks the pager to write back (STR6, [`Vmos::writeback_ask`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WbAsk {
+    /// The first dirty run, as (first page, pages): the request names it.
+    Dirty(u64, u64),
+    /// No page is dirty and some are in transit: the pager is writing them, and their return is the event.
+    Transit,
+    /// Nothing is dirty or in transit: a write-back has nothing to give back.
+    Nothing,
+}
+
 impl Vmos {
+    /// Does a write by `actor` to file VMO `id` pay for its pages from the actor's job (a file made with `WRITER_PAYS`, written from a job other than the VMO's: STR6, the writers that may wait
+    /// for room)?
+    pub fn writer_waits(&self, id: u64, actor: JobId) -> bool {
+        self.vmo(id)
+            .is_some_and(|v| v.job != actor && v.file.as_deref().is_some_and(|f| f.writer_pays))
+    }
+
+    /// What a writeback of VMO `id` would give a writer waiting for room (STR6): its first dirty run, else whether pages are in transit. `None` for a VMO that is gone or has no pager.
+    pub fn writeback_ask(&self, id: u64) -> Option<WbAsk> {
+        let v = self.vmo(id)?;
+        v.pager?;
+        let end = v.file_end().max(v.pages);
+        Some(match v.committed.first_dirty_run(0, end) {
+            Some((first, pages)) => WbAsk::Dirty(first, pages),
+            None if v.committed.has_transit() => WbAsk::Transit,
+            None => WbAsk::Nothing,
+        })
+    }
+
     /// Make file VMO `id` one whose writers pay (`pager_create_vmo` with `WRITER_PAYS`, in the call that made it, before any page exists): `false` if it is not a file VMO a pager made.
     pub fn set_writer_pays(&mut self, id: u64) -> bool {
         let Some(mut v) = Self::vmo_in(&mut self.slots, id) else {

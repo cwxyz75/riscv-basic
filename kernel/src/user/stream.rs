@@ -602,6 +602,38 @@ fn held_status(g: Got) -> Status {
     }
 }
 
+/// The start of a write: the offset checked, the stream's flags, and the first chunk copied with nothing held (a page a pager owes is waited for) into `buf`. A frame of its own, so that its locals
+/// are not in the call's while the chunks go (KT13).
+#[inline(never)]
+fn write_prepare(
+    cell: &klock::aslock::AsCell,
+    st: ipc::StreamObj,
+    (vec, buf): (&mut Vector, &mut Vec<u8>),
+    offset: u64,
+) -> Result<u32, Status> {
+    if offset != abi::stream::AT_SEEK && offset > abi::user::TOP {
+        return Err(Status::InvalidArgs);
+    }
+    let (flags, _, _) = view(st)?;
+    let first = (vec.total).min(abi::stream::CHUNK as u64) as usize;
+    crate::heap::transient(|| buf.try_reserve_exact(first)).map_err(|_| Status::NoMemory)?;
+    gather_waiting(cell, vec, first, buf)?;
+    Ok(flags)
+}
+
+/// Why a chunk of a write did not go: a status, or (STR6) the job at whose limit a writer of a file made with `WRITER_PAYS` was refused, which the call waits at once it has let go of its holds. One word
+/// like `Status`, carried by the `Err` of the chunks' results (so that no frame of the chain has a parameter for it: KT13).
+enum Stop {
+    Status(Status),
+    Full(JobId),
+}
+
+impl From<Status> for Stop {
+    fn from(s: Status) -> Stop {
+        Stop::Status(s)
+    }
+}
+
 /// A write, after its vector is read and its stream and VMO are held by the call: the first chunk is copied with nothing held (a page a pager owes is waited for), then the
 /// holds are taken in their order (the stream's seek hold, then the VMO's append hold), and the chunks go one section each. A frame of its own (KT13).
 #[inline(never)]
@@ -612,29 +644,38 @@ fn write_call(
     offset: u64,
 ) -> Result<u64, Status> {
     let use_seek = offset == abi::stream::AT_SEEK;
-    if !use_seek && offset > abi::user::TOP {
-        return Err(Status::InvalidArgs);
-    }
-    let (flags, _, _) = view(st)?;
     let mut buf: Vec<u8> = Vec::new();
-    let first = (vec.total).min(abi::stream::CHUNK as u64) as usize;
-    crate::heap::transient(|| buf.try_reserve_exact(first)).map_err(|_| Status::NoMemory)?;
-    gather_waiting(cell, &mut vec, first, &mut buf)?;
+    let flags = write_prepare(cell, st, (&mut vec, &mut buf), offset)?;
     if vec.total == 0 {
         return Ok(0);
     }
-    // (the seek hold first, the append hold second: the order every call takes them in)
-    if use_seek {
-        let got = acquire(Which::Stream(st.vmo, st.key));
-        if got != Got::Held {
-            return Err(held_status(got));
+    let mut wait = super::dirtywait::DirtyWait::new();
+    loop {
+        // (the seek hold first, the append hold second: the order every call takes them in)
+        if use_seek {
+            let got = acquire(Which::Stream(st.vmo, st.key));
+            if got != Got::Held {
+                return Err(held_status(got));
+            }
+        }
+        let r = write_appending(
+            cell,
+            (st, job),
+            (flags, offset, use_seek),
+            (&mut vec, &mut buf),
+        );
+        if use_seek {
+            release(Which::Stream(st.vmo, st.key));
+        }
+        match r {
+            Err(Stop::Full(level)) => match wait.refused(level) {
+                super::dirtywait::Next::Retry => {}
+                super::dirtywait::Next::Fail(s) => return Err(s),
+            },
+            Err(Stop::Status(s)) => return Err(s),
+            Ok(n) => return Ok(n),
         }
     }
-    let r = write_appending(cell, (st, job), (flags, offset, use_seek), vec, buf);
-    if use_seek {
-        release(Which::Stream(st.vmo, st.key));
-    }
-    r
 }
 
 /// The append hold of a write, if it needs it (an append, or a write that ends past the content size when it starts), and the chunks. A frame of its own (KT13).
@@ -643,9 +684,8 @@ fn write_appending(
     cell: &klock::aslock::AsCell,
     (st, job): (ipc::StreamObj, JobId),
     (flags, offset, use_seek): (u32, u64, bool),
-    vec: Vector,
-    buf: Vec<u8>,
-) -> Result<u64, Status> {
+    (vec, buf): (&mut Vector, &mut Vec<u8>),
+) -> Result<u64, Stop> {
     let (_, seek, content) = view(st)?;
     let appending = flags & abi::stream::APPEND as u32 != 0;
     let start = if use_seek { seek } else { offset };
@@ -654,10 +694,10 @@ fn write_appending(
     if held {
         let got = acquire(Which::File(st.vmo));
         if got != Got::Held {
-            return Err(held_status(got));
+            return Err(held_status(got).into());
         }
     }
-    let moved = write_chunks(cell, (st, job), (appending, start), vec, buf);
+    let moved = write_chunks(cell, (st, job), (appending, start), (vec, buf));
     if held {
         release(Which::File(st.vmo));
     }
@@ -679,9 +719,8 @@ fn write_chunks(
     cell: &klock::aslock::AsCell,
     (st, job): (ipc::StreamObj, JobId),
     (appending, start): (bool, u64),
-    mut vec: Vector,
-    mut buf: Vec<u8>,
-) -> Result<(u64, u64), Status> {
+    (vec, buf): (&mut Vector, &mut Vec<u8>),
+) -> Result<(u64, u64), Stop> {
     let mut moved = 0u64;
     let mut end = start;
     let mut at = start;
@@ -690,7 +729,7 @@ fn write_chunks(
     loop {
         let want = buf.len();
         let off = if appending { None } else { Some(at) };
-        match write_chunk(st, job, off, (&buf, rest)) {
+        match write_chunk(st, job, off, (buf, rest)) {
             Ok((n, wrote_at)) => {
                 moved = moved.saturating_add(n as u64);
                 end = wrote_at.saturating_add(n as u64);
@@ -715,12 +754,12 @@ fn write_chunks(
         if super::lifecycle::killed_now().is_some() || super::lifecycle::take_interrupt() {
             break;
         }
-        let Some(short) = refill(cell, &mut vec, &mut buf, &mut rest) else {
+        let Some(short) = refill(cell, vec, buf, &mut rest) else {
             break;
         };
         if short {
             // (a source page that is not there: this chunk is the last and the call ends with what it has, so a grant is asked for this chunk alone: nothing after it will be written)
-            if let Some((n, w)) = write_last(st, job, (appending, at), (&buf, 0)) {
+            if let Some((n, w)) = write_last(st, job, (appending, at), (buf, 0)) {
                 moved = moved.saturating_add(n as u64);
                 end = w.saturating_add(n as u64);
             }
@@ -757,6 +796,7 @@ fn write_last(
     (appending, at): (bool, u64),
     (buf, more): (&[u8], u64),
 ) -> Option<(usize, u64)> {
+    // (the chunk after the first: bytes have moved, so a refusal ends the call short and no wait is made: the level is not told)
     write_chunk(
         st,
         job,
@@ -772,6 +812,8 @@ enum Wrote {
     Done(usize, u64),
     /// The chunk ends past the file's limit and the file's pager has not allowed it: wait for a grant (STR2).
     Grant,
+    /// The pages the write pays for were refused by this job's limit (STR6): the call lets go of its holds and waits there for its own dirty pages to be written back.
+    Full(JobId),
 }
 
 /// One chunk of a write, in the sections of the VMO's family, with the code-creation policy's claim (T384) in the first: the bytes written and where. `more` is what the whole write has left
@@ -784,7 +826,7 @@ fn write_chunk(
     job: JobId,
     off: Option<u64>,
     (data, more): (&[u8], u64),
-) -> Result<(usize, u64), Status> {
+) -> Result<(usize, u64), Stop> {
     let mut at = FileAt::NEW;
     // (STR4: through a view of a trapped file each page the write dirties needs the server's grant; through the server's own object none does)
     at.set_view(st.view);
@@ -800,16 +842,36 @@ fn chunk_rounds(
     job: JobId,
     (off, data, more): (Option<u64>, &[u8], u64),
     at: &mut FileAt,
-) -> Result<(usize, u64), Status> {
+) -> Result<(usize, u64), Stop> {
     let mut refused: Option<Status> = None;
     loop {
         match chunk_round(st, job, (off, data, more), at)? {
             Wrote::Done(n, wrote_at) => return Ok((n, wrote_at)),
             Wrote::Grant => granted(st, at, &mut refused)?,
+            // (STR6: the job that refused is the call's to wait at, once it has let go of its holds)
+            Wrote::Full(level) => return Err(Stop::Full(level)),
         }
         if super::lifecycle::killed_now().is_some() {
-            return Err(Status::Interrupted);
+            return Err(Status::Interrupted.into());
         }
+    }
+}
+
+/// Drop the refusal an earlier section left noted on this hart (STR6). A frame of its own, so that the chunk's step has none of its temporaries (KT13: the write's frames are on the deepest path of a thread's stack).
+#[inline(never)]
+fn refusal_dropped(f: &mut kcore::vmofam::Sec<'_, kmem::DirectMap>) {
+    let _ = f.jobs.counters().take_refusal();
+}
+
+/// A section's charge was refused (`Quota`): the job that refused it, if the writer of a file made with `WRITER_PAYS` waits there, else a plain QUOTA (STR6). A frame of its own (KT13).
+#[inline(never)]
+fn quota_wrote(
+    f: &mut kcore::vmofam::Sec<'_, kmem::DirectMap>,
+    (vmo, job): (u64, JobId),
+) -> Result<Option<Wrote>, Status> {
+    match f.jobs.counters().take_refusal() {
+        Some(level) if f.vmos.writer_waits(vmo, job) => Ok(Some(Wrote::Full(level))),
+        _ => Err(Status::Quota),
     }
 }
 
@@ -825,7 +887,9 @@ fn chunk_round(
     // (the call's holds are held: a wait in the chunk is no stop point)
     run_steps(true, |m| {
         ksys::write_claim(m.mem, st.vmo, job)?;
-        let f = m.mem.fam(st.vmo);
+        let mut f = m.mem.fam(st.vmo);
+        // (STR6: the job that refuses this section's charge is noted on the hart; one an earlier section left is dropped first)
+        refusal_dropped(&mut f);
         match f.vmos.file_write_step(
             f.mm,
             f.jobs,
@@ -841,6 +905,8 @@ fn chunk_round(
             Ok(Some((n, wrote_at))) => Ok(Some(Wrote::Done(n, wrote_at))),
             Ok(None) => Ok(None),
             Err(kcore::aspace::VmoError::NeedGrant) => Ok(Some(Wrote::Grant)),
+            // (STR6: pages a writer pays for, refused at a job's limit: the writer of a file made with WRITER_PAYS waits there; the server's own job and every other refusal is a plain QUOTA)
+            Err(kcore::aspace::VmoError::Quota) => quota_wrote(&mut f, (st.vmo.id, job)),
             Err(e) => Err(ksys::stream::file_status(e)),
         }
     })

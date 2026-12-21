@@ -1043,6 +1043,30 @@ impl Ledger {
     /// (with a batch for the stock when it fits); a refusal of the counters drains the refusing level's subtree on every hart and tries again, and
     /// is answered (`Exceeded`) only when the counters still refuse.
     pub fn charge(&self, hart: usize, id: JobId, r: Resource, n: u64) -> Result<(), JobError> {
+        // (inlined, not a call: this is on the deepest kernel paths, and the budget of their stacks counts every frame, KT13)
+        self.charge_core(hart, id, r, n).map_err(|(e, _)| e)
+    }
+
+    /// [`Ledger::charge`] that also says **which job refused** (STR6: a writer refused at a level waits there for its own pages): the slot index of the lowest job on the chain whose limit the
+    /// charge would pass, once the drain every refusal makes has left nothing in the cells that could have paid for it. `None` for a job that is not there.
+    pub fn charge_lvl(
+        &self,
+        hart: usize,
+        id: JobId,
+        r: Resource,
+        n: u64,
+    ) -> Result<(), (JobError, Option<u32>)> {
+        self.charge_core(hart, id, r, n)
+    }
+
+    #[inline(always)]
+    fn charge_core(
+        &self,
+        hart: usize,
+        id: JobId,
+        r: Resource,
+        n: u64,
+    ) -> Result<(), (JobError, Option<u32>)> {
         let i = id.index();
         let k = counter(r);
         // (a hit first: a cell naming the job holds its charge, so the job is live, and the hit reads only the hart's own line)
@@ -1052,11 +1076,13 @@ impl Ledger {
             }
         }
         if !self.exists(id) {
-            return Err(JobError::NoSuchJob);
+            return Err((JobError::NoSuchJob, None));
         }
         let Some(s) = stock_index(r) else {
             self.touch(hart);
-            return self.chain_charge(i, k, n).map_err(|_| JobError::Exceeded);
+            return self
+                .chain_charge(i, k, n)
+                .map_err(|at| (JobError::Exceeded, Some(at)));
         };
         let b = self.batch.get(s).copied().unwrap_or(1);
         if n > 0 && n < b && hart < self.harts() {
@@ -1078,7 +1104,7 @@ impl Ledger {
         k: usize,
         s: usize,
         n: u64,
-    ) -> Result<(), JobError> {
+    ) -> Result<(), (JobError, Option<u32>)> {
         let mut drained: Option<u32> = None;
         loop {
             self.touch(hart);
@@ -1087,11 +1113,11 @@ impl Ledger {
                 Err(at) => at,
             };
             if cfg!(feature = "fault-ledger-no-drain") {
-                return Err(JobError::Exceeded);
+                return Err((JobError::Exceeded, Some(at)));
             }
             // (`at` and `drained` are both on the chain: refused at or below a level already drained is final)
             if drained.is_some_and(|d| self.within(at, d)) {
-                return Err(JobError::Exceeded);
+                return Err((JobError::Exceeded, Some(at)));
             }
             self.drain(hart, Scope::Subtree(at, Some(s)));
             drained = Some(at);
@@ -1100,6 +1126,11 @@ impl Ledger {
 
     /// The lowest job that is `a` or above it and `b` or above it, as a slot index (STR5): `None` when either job has no chain to the root (it is gone). A walk of at most
     /// `JOB_DEPTH_MAX + 1` links up each side, so it is bounded by the depth of the tree and not by the number of jobs.
+    /// [`Ledger::common_ancestor`] of two jobs.
+    pub(crate) fn common_ancestor_of(&self, a: JobId, b: JobId) -> Option<u32> {
+        self.common_ancestor(a.index(), b.index())
+    }
+
     fn common_ancestor(&self, a: u32, b: u32) -> Option<u32> {
         let mut above = [u32::MAX; JOB_DEPTH_MAX as usize + 2];
         let mut n = 0usize;
@@ -1140,15 +1171,39 @@ impl Ledger {
         r: Resource,
         n: u64,
     ) -> Result<(), JobError> {
+        self.transfer_core(hart, from, to, r, n).map_err(|(e, _)| e)
+    }
+
+    /// [`Ledger::transfer`] that also says which job refused (the slot index of the level below the common ancestor that would pass its limit; STR6).
+    pub fn transfer_lvl(
+        &self,
+        hart: usize,
+        from: JobId,
+        to: JobId,
+        r: Resource,
+        n: u64,
+    ) -> Result<(), (JobError, Option<u32>)> {
+        self.transfer_core(hart, from, to, r, n)
+    }
+
+    #[inline(always)]
+    fn transfer_core(
+        &self,
+        hart: usize,
+        from: JobId,
+        to: JobId,
+        r: Resource,
+        n: u64,
+    ) -> Result<(), (JobError, Option<u32>)> {
         if !self.exists(from) || !self.exists(to) {
-            return Err(JobError::NoSuchJob);
+            return Err((JobError::NoSuchJob, None));
         }
         if n == 0 || from == to {
             return Ok(());
         }
         let stop = self
             .common_ancestor(from.index(), to.index())
-            .ok_or(JobError::NoSuchJob)?;
+            .ok_or((JobError::NoSuchJob, None))?;
         if self.transfer_stocked(hart, from, to, r, n) {
             return Ok(());
         }
@@ -1167,12 +1222,12 @@ impl Ledger {
                 Err(at) => at,
             };
             let Some(s) = stock_index(r) else {
-                return Err(JobError::Exceeded);
+                return Err((JobError::Exceeded, Some(at)));
             };
             if cfg!(feature = "fault-ledger-no-drain")
                 || drained.is_some_and(|d| self.within(at, d))
             {
-                return Err(JobError::Exceeded);
+                return Err((JobError::Exceeded, Some(at)));
             }
             self.drain(hart, Scope::Subtree(at, Some(s)));
             drained = Some(at);

@@ -2597,6 +2597,7 @@ pub(super) fn mem_route(n: usize, a: &[u64; 6]) -> bool {
         | nr::PAGER_GRANT
         | nr::PAGER_REVOKE
         | nr::PAGER_FAIL_GRANT
+        | nr::PAGER_FAIL_WRITEBACK
         | nr::PAGER_WRITEBACK_FAIL
         | nr::PAGER_QUERY_DIRTY
         | nr::PAGER_WRITEBACK_BEGIN
@@ -2783,6 +2784,7 @@ fn syscall_special(
         | nr::PAGER_GRANT
         | nr::PAGER_REVOKE
         | nr::PAGER_FAIL_GRANT
+        | nr::PAGER_FAIL_WRITEBACK
         | nr::PAGER_WRITEBACK_FAIL
         | nr::SWAP_ATTACH
         | nr::SWAP_DONE
