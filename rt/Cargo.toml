@@ -9,6 +9,7 @@ abi = { path = "../abi" }
 libsys = { path = "../libsys", default-features = false }
 proto = { path = "../proto", optional = true }
 svc = { path = "../svc", optional = true }
+falloc = { path = "../falloc" }
 dns = { path = "../dns", optional = true }
 fsfmt = { path = "../fsfmt", optional = true }
 # (T287: `sync::Semaphore` is `kcore::usync`, the protocol the host model checks, so every program has it)

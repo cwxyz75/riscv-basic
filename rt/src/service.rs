@@ -26,7 +26,11 @@ extern crate alloc;
 
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
-use svc::{AccountId, Accounts, ConnTable, CookieBegin, Limits, Room};
+use falloc::{FVec, OrAbort};
+// (`HeapRoom` is rt's own probe of the heap, for the vectors rt keeps itself: FA5 replaces them with `falloc` types and deletes it)
+#[allow(deprecated)]
+use svc::Room;
+use svc::{AccountId, Accounts, ConnTable, CookieBegin, Limits};
 
 /// The frame of a header-only reply: what a client of this server decodes as "the request failed with this status". The runtime cannot know a protocol's reply
 /// layout or its status codes (a reply's bytes are the server's), so a server names them once, in [`Core::new`]. Every layout starts with the request's
@@ -126,6 +130,7 @@ const PAGE_BYTES: usize = 4096;
 /// The most blocks held at once (the rest of a larger ask is one block).
 const PROBE_PIECES: usize = 32;
 
+#[allow(deprecated)]
 impl Room for HeapRoom {
     fn room(&mut self, bytes: usize) -> bool {
         // (whole pages: a tail of a few hundred bytes would be a block of a class whose span may be several pages)
@@ -319,12 +324,11 @@ enum Watch {
 }
 
 impl<C> Core<C> {
-    /// What one connection of state `C` keeps in the server's heap, as a share (a node of an ordered map is at least 5/11 full, and the nodes
-    /// above add a fifth: the whole node a lone entry may need, [`svc::conn_bytes`], over five and a fifth) and the room for its state when
-    /// it ends. A server that makes the client pay for what its connections cost (netd charges it to the account, in bytes) adds this to the
+    /// What one connection of state `C` keeps in the server's heap, as a share (its entries' share of the tables' chunks, [`svc::conn_bytes`]) and the
+    /// room for its state when it ends. A server that makes the client pay for what its connections cost (netd charges it to the account, in bytes) adds this to the
     /// state's own cost.
     pub const fn conn_share_bytes() -> usize {
-        svc::conn_bytes::<Slot<C>>() * 6 / 25 + core::mem::size_of::<C>()
+        svc::conn_bytes::<Slot<C>>() + core::mem::size_of::<C>()
     }
 
     /// A runtime on `port`: `pool` is the server's total (the root account's limits), `max_msg` the largest
@@ -341,7 +345,8 @@ impl<C> Core<C> {
     ) -> Core<C> {
         Core {
             port,
-            accounts: Accounts::new(pool),
+            // (startup: the root account's record, before the server has served anyone)
+            accounts: Accounts::new(pool).or_abort("the root account"),
             conns: ConnTable::new(),
             own: BTreeSet::new(),
             rx: alloc::vec![0u8; max_msg],
@@ -516,7 +521,7 @@ impl<C> Core<C> {
         parent: AccountId,
         limits: Limits,
     ) -> Result<AccountId, svc::Refuse> {
-        self.accounts.open(&mut HeapRoom, parent, limits)
+        self.accounts.open(parent, limits)
     }
 
     /// Would a new connection be admitted to `account` now? (A server that must not create or change
@@ -537,16 +542,17 @@ impl<C> Core<C> {
         if !self.accounts.would_admit_conn(account) {
             return Err(svc::Refuse::Quota);
         }
-        if !svc::ask_conn::<Slot<C>>(&mut HeapRoom, self.conns.len()) {
-            return Err(svc::Refuse::NoMemory);
-        }
+        // (the room for the connection's entries, made now: the insert that follows finds it made)
+        self.conns.reserve_one()?;
         Ok(())
     }
 
     /// End the connections of `top` and the accounts below it whose peer is closed and that have nothing left to read. Only that
     /// subtree is walked (`ConnTable::keys_within`): the cost is the full account's own state, never every connection of the server.
     fn reap_closed(&mut self, top: AccountId) {
-        for key in self.conns.keys_within(&self.accounts, top) {
+        // (the keys are listed first: ending a connection changes the index being walked)
+        let keys: Vec<u64> = self.conns.keys_within(&self.accounts, top).collect();
+        for key in keys {
             let Some(slot) = self.conns.get(key) else {
                 continue;
             };
@@ -680,7 +686,6 @@ impl<C> Core<C> {
         }
         let key = self.conns.insert(
             &mut self.accounts,
-            &mut HeapRoom,
             account,
             Slot {
                 ch,
@@ -875,14 +880,14 @@ impl<C> Core<C> {
             Some(Status::Ok) => Sent::Sent,
             // (no room in the client's queue: hold the message until its WRITABLE)
             Some(Status::ShouldWait) => {
-                match self.conns.hold(
-                    &mut self.accounts,
-                    &mut HeapRoom,
-                    key,
-                    bytes,
-                    handle,
-                    sys::clock_get(),
-                ) {
+                // (the held bytes are a copy the table owns: a heap that cannot make it holds nothing, and the connection ends as for a refused hold)
+                let held = FVec::try_from_slice(&bytes)
+                    .map_err(svc::Refuse::from)
+                    .and_then(|b| {
+                        self.conns
+                            .hold(&mut self.accounts, key, b, handle, sys::clock_get())
+                    });
+                match held {
                     Ok(()) => {
                         if let Some(slot) = self.conns.get_mut(key) {
                             slot.held_answers = answers;
@@ -1021,12 +1026,13 @@ impl<C> Core<C> {
     }
 
     /// Is there room in the heap for what admitting one more connection allocates (what `try_add_conn` asks)?
-    pub fn room_for_conn(&self) -> bool {
-        self.room_for_closed_state() && svc::ask_conn::<Slot<C>>(&mut HeapRoom, self.conns.len())
+    pub fn room_for_conn(&mut self) -> bool {
+        self.room_for_closed_state() && self.conns.reserve_one().is_ok()
     }
 
     /// Is there room for the vector of ended connections' states to hold one more (it grows by doubling, and the room is asked before it does)?
     /// What `try_add_conn` asks first, so that the probe of `room_for_conn` and the admission cannot differ.
+    #[allow(deprecated)] // (rt's own vector: FA5)
     fn room_for_closed_state(&self) -> bool {
         let want = self.closed.len() + self.conns.len() + 1;
         if self.closed.capacity() >= want {
@@ -1199,7 +1205,7 @@ impl<C> Core<C> {
                 // still no room: keep it, with its first `since`
                 if self
                     .conns
-                    .rehold(&mut self.accounts, &mut HeapRoom, key, h)
+                    .rehold(&mut self.accounts, key, h)
                     .is_err()
                 {
                     self.close_conn(key);
@@ -1237,7 +1243,8 @@ impl<C> Core<C> {
     /// End the connections whose reply has been held longer than the timeout (the client never reads).
     pub fn expire_held(&mut self) {
         let now = sys::clock_get();
-        for k in self.conns.expired(now, self.hold_timeout) {
+        // (the oldest first, one at a time: no list of them is made, so ending them allocates nothing)
+        while let Some(k) = self.conns.first_expired(now, self.hold_timeout) {
             if let Some(h) = self.conns.take_held(&mut self.accounts, k) {
                 if let Some(handle) = h.handle {
                     sys::handle_close(handle);

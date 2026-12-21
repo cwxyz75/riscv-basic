@@ -809,6 +809,7 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "dns",
+ "falloc",
  "fsfmt",
  "heapcore",
  "kcore",

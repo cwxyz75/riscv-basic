@@ -486,14 +486,12 @@ impl Load {
         {
             return early(SpawnError::BadElf);
         }
-        let (mut st, mut hs) = (Vec::new(), Vec::new());
-        if st.try_reserve_exact(startup.len()).is_err()
-            || hs.try_reserve_exact(handles.len()).is_err()
-        {
+        let (Ok(st), Ok(hs)) = (
+            falloc::FVec::try_from_slice(startup),
+            falloc::FVec::try_from_slice(handles),
+        ) else {
             return early(SpawnError::TooBig);
-        }
-        st.extend_from_slice(startup);
-        hs.extend_from_slice(handles);
+        };
         let mut load = Load {
             machine: aload::Machine::new(image.len, job, st, hs),
             reader: None,
@@ -527,7 +525,10 @@ impl Load {
         let fed = match a.poll {
             core::task::Poll::Pending => return LoadStep::Waiting { rebind: a.rebind },
             core::task::Poll::Ready(Ok(())) if self.to_vmo => aload::Fed::Vmo,
-            core::task::Poll::Ready(Ok(())) => aload::Fed::Vec(reader.take()),
+            core::task::Poll::Ready(Ok(())) => match falloc::FVec::try_from_slice(&reader.take()) {
+                Ok(bytes) => aload::Fed::Vec(bytes),
+                Err(_) => aload::Fed::Sink(abi::status::Status::NoMemory.code()),
+            },
             core::task::Poll::Ready(Err(c)) if reader.sink_failed() => aload::Fed::Sink(c),
             core::task::Poll::Ready(Err(c)) => aload::Fed::Failed(c),
         };

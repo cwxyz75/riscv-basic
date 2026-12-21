@@ -39,6 +39,12 @@ impl<T> PostedSet<T> {
         c
     }
 
+    /// Make the room for one more accept, or `NoMemory` (nothing changes): a caller that must not fail after it has acted (an accept already written to
+    /// the stack) makes the room first, and its `insert` then finds it.
+    pub fn reserve(&mut self) -> Result<(), NoMemory> {
+        self.by_cookie.reserve(1)
+    }
+
     /// Post an accept under `cookie`, or `NoMemory` (nothing is kept; the value is dropped).
     pub fn insert(&mut self, cookie: u32, v: T) -> Result<(), NoMemory> {
         self.ops += 1;
