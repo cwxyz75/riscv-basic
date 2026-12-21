@@ -1,0 +1,449 @@
+# IPC and VMO design review (2026-12-21)
+
+A record, not a spec. An independent review of `ipc-vmo-audit-2026-12-21.md`, against the code of `epic/streams` at 8c83ae4f and the
+planned tickets. Nothing was built or run. "Verified" means I read the code at the lines given; "inferred" means I reasoned from the
+audit or a ticket.
+
+Terms. A **VMO** is a memory object, held by handle and mapped or read. A **pager** is a userspace server that supplies a VMO's pages
+on demand. **RESERVE** is a VMO charged page by page at commit instead of whole at creation. **FILE**, **TRAP_DIRTY** and
+**WRITER_PAYS** are flags of a pager's VMO: its size is unbounded and its content size is its end; a clean page goes dirty only with
+the server's **grant**; the job that dirties a page pays for it. A **stream** is a kernel cursor on a VMO. A **hold** is the per-file
+append lock a stream write takes. The **maker** is the server's own object on a file VMO, and a **view** is the object it hands to
+clients. A **family** is a VMO and all its children, behind one lock. A **stranger** is a process of another job than the VMO's.
+
+## 1. Verdict
+
+The suspicion is half right, and the wrong half matters. The *number* of kinds is not the problem: almost every kind describes a real
+difference in the memory (who supplies it, when it is paid for, whether it is physical), the count is close to Zircon's, and STR18
+removes the one kind that was gratuitous ("has a content size or not"). Splitting VMOs into several object types would not help. What
+is wrong is that the kind is **invisible and cannot be refused**: `object_get_info` reports three of about fifteen discriminators, and
+the two properties that matter to anyone handed a VMO (touching it may wait on another process; it may fault or change under you) are
+neither reported nor opt-in. Today that is held together by a convention every server happens to follow. A second, smaller problem is a
+tail of flag combinations with no user. Both are cheap to fix before the freeze. The rest of IPC is in good shape.
+
+## 2. What is sound and should be left alone
+
+- **One object with flags, not several types.** Zircon does the same: one VMO, with resizable, pager-backed, trap-dirty, unbounded,
+  physical and contiguous variants (verified on fuchsia.dev: `zx_pager_create_vmo` takes `ZX_VMO_RESIZABLE`, `ZX_VMO_TRAP_DIRTY`,
+  `ZX_VMO_UNBOUNDED`). FILE and TRAP_DIRTY are those options by another name. Only WRITER_PAYS has no counterpart, and it follows from
+  the project's own rule that the client pays.
+- **STR18** (every VMO has a content size). It is the right fix, done the right way, and its "what stays a kind" list is honest.
+- **Blocking file I/O lives on streams.** The object's type says the call may wait, as a POSIX `read` may. The hold is carefully
+  built (verified): the first chunk is copied from the caller before any hold is taken (`kernel/src/user/stream.rs:608-622`); under a
+  hold a missing page of the caller's buffer ends the call short instead of waiting (`:263-275`, `:736-750`, `:886-900`); a holder is
+  never a stop point; STR6 gives up the hold before its wait; STR14 makes donation reach the holder. I looked for a way an untrusted
+  appender could pin a shared file's hold through its own pager-backed buffer and did not find one.
+- **No deadline on a pager wait; the pager's death ends it.** This fits CONCURRENCY rule 2 and is what Zircon and Linux do. A fault
+  that only a kill ends (verified, `kernel/src/user/pagers.rs:397-411`, `:564-574`) matches Linux's killable page-fault waits (from
+  memory, not checked on the web). SGN1 is right to keep it. The alternative, restarting a half-finished fault around a signal
+  handler, costs far more than it buys.
+- **Read requests** (`vmo_read_async`) for servers, and blkd making the ring VMO itself (OD383). These are the right tools; finding 1
+  is about making them the default, not replacing them.
+- **Channels, sockets, ports, events, futexes.** Their rules are uniform (never block in the data call, wait explicitly, PEER_CLOSED),
+  and `ipc-kernel` and `sockets` remove the side channels the audit lists in 4.3. I did not read this code in depth and have no
+  finding.
+- **The `signals` epic** touches no VMO rule. PAGER becoming SIGBUS is the POSIX answer.
+- **libc's futex fallback** (audit 4.3). It is correct, not a wart: memory in a copy-on-write mapping is not shared between processes,
+  so a process-shared lock there can only ever work within one process, on any system.
+
+## 3. Findings, most important first
+
+**F1. Whether touching a VMO can wait on another process is hidden and cannot be refused.** *Design objection; failure mode (denial
+of service by an untrusted peer); severe if a server ever slips, harmless today.*
+A client makes a pager and a VMO of it and sends the VMO to a server. If the server calls `vmo_read`, its thread sleeps until the
+client chooses to answer. If it maps the VMO and touches it, the wait cannot even be interrupted; only killing the server ends it. The
+server cannot ask first: the VMO topic's flags are RESIZABLE, RESERVE and LARGE only (verified, `ksys/src/info.rs:266-270`), and
+`process_map` has no flag about it (verified, `abi/src/lib.rs:566-581`). The stranger check waves pager VMOs through on purpose
+(verified, `kcore/src/aspace.rs:9949`, OD234). The defence is a sentence in `rt/src/aread.rs:3-6`. SYSCALLS does mark `vmo_read` as
+"blocking(a page a pager owes)", so this is documented, but not enforced or discoverable. Zircon met the same problem and made the
+mapper opt in: `zx_vmar_map` answers NOT_SUPPORTED for a VMO that is "resizable, discardable, or backed by a pager" unless
+`ZX_VM_ALLOW_FAULTS` is set, and its notes tell services that receive VMOs to use `ZX_VM_REQUIRE_NON_RESIZABLE` (verified on
+fuchsia.dev). Its info flags include `ZX_INFO_VMO_PAGER_BACKED`, set for a clone of one too (verified from kernel source in search
+results, not from the reference page). The same invisibility covers the maker/view distinction: a write through a view waits for a
+grant and one through the maker does not, and no call says which a handle is.
+
+**F2. Flag combinations nobody uses.** *Design objection; uniformity; moderate.*
+After STR10 and STR11, the only pager VMO in production is FILE with TRAP_DIRTY and WRITER_PAYS together (audit 4.1; I confirmed that
+no daemon or library names the flags today). The kernel will still carry, test and document a pager VMO without FILE, a RESIZABLE one
+(OD248), FILE without TRAP_DIRTY, and FILE without WRITER_PAYS; and LARGE has no user at all. Each multiplies special cases:
+`futex_lock_pi` is NOT_SUPPORTED on TRAP_DIRTY only; `vmo_decommit` and `vmo_set_size` answer by kind. This is where "proliferation"
+is a fair word: the kinds are options that were built generally and are used in one configuration.
+
+**F3. A stream write commits a RESERVE VMO's pages with WRITE alone.** *Real defect against the intent of invariant V3; resource
+accounting; low today, wider after STR18.*
+Verified at `kcore/src/aspace/file.rs:738-760` (`reserve_ready`). V3 exists so that only a holder of COMMIT can charge the creating
+job. For `/tmp` this is intended and bounded by grants. After STR18 a stream works on any VMO, so any holder of WRITE on any RESERVE
+VMO can commit it up to its size at the owner's cost. The bound is the VMO's size, so this is not catastrophic, but the right is then
+decorative.
+
+**F4. Small disagreements between two ways of doing one thing.** *Real but minor defects; least surprise.*
+(a) A PRIVATE child past the end of its FILE: `vmo_write` makes a page, a store through a mapping raises PAGER (audit 5.3, confirmed
+there; I did not re-read it). (b) On a FILE, `vmo_read` answers INVALID_ARGS past whole pages and `vmo_read_async` answers OK and short
+at the content byte; STR18 keeps this. A call described as "`vmo_read` without the wait" should answer the same. (c) `pager_supply`
+from a source page out on swap answers BAD_STATE where the code meant to wait (audit 5.1; I read `supply_side` at
+`aspace.rs:6236-6245` and the order in `ksys/src/pager.rs:670-674` and agree with the reading). It makes a call succeed or fail with
+memory pressure. If fsd's job is never paged it cannot occur there; I did not check.
+
+**F5. Every stream and VMO transfer goes through a kernel bounce buffer.** *Performance; design objection; moderate, unmeasured.*
+Verified: `stream_readv` and `stream_writev` allocate a heap buffer of up to 64 KiB per chunk (`kernel/src/user/stream.rs:621`,
+`:1003-1010`), and `vmo_read` one of the call's length (`ksys/src/vmo.rs:921-930`). The heap zeroes a run when it hands it out
+(`kernel/src/heap.rs:839`), `resize(len, 0)` zeroes it again, then the bytes are copied in and copied out: four passes over memory for
+what the audit's table 4.2 counts as one copy. After STR11 every file byte in the system takes this path. It is not a lock problem:
+runs up to 64 KiB come from a per-hart cache (verified, `kcore/src/runcache.rs:16-17`).
+
+**F6. One fsd thread is behind every grant and every page-in; one family lock is behind every child of a file.** *Performance;
+inferred, not measured.*
+doofs never overwrites in place, so with TRAP_DIRTY every clean-to-dirty transition is a request to fsd (batched to 64 pages or more).
+fsd is one thread that waits on blkd, and blkd keeps one request in flight (`daemons/src/bin/blkd.rs` header). A writer's grant
+therefore queues behind an unrelated reader's disk read. Separately, a family has one lock (`kcore/src/vmofam.rs:3-6`), so faults on
+every process's private mapping of one shared library contend on it. Zircon had the same per-hierarchy lock and later worked to split
+it (from memory, unverified). Neither is a reason to change the design now; both should be measured rather than discovered.
+
+**F7. Two opposite answers to "may the owner change memory under a stranger's mapping?"** *Matter of taste, with a complexity cost.*
+For an ordinary or RESERVE VMO the owner's shrink is refused (BAD_STATE), which needs the resumable "strangers look" over a family's
+mappings (some forty sites in `aspace.rs` between lines 2325 and 4241). For a pager's VMO or a FILE the owner proceeds and the mapper
+takes an exception. The receiver cannot tell which it has, and a receiver can make the owner's calls fail. The eight meanings of
+BAD_STATE (audit 5.6) I rate lower than the audit implies: most are "state that can change", which is what the status is for.
+
+## 4. Recommendations
+
+**R1. Make waiting on a user pager opt-in, and report every kind. This is the one I would do if only one were done.**
+The rule: *a VMO that a user pager supplies, itself or through an ancestor, says so in its info, and `process_map`, `vmo_read` and
+`vmo_write` refuse it with NOT_SUPPORTED unless the caller passes MAY_WAIT.* Swap is the system's and is exempt. The info half: the VMO
+topic's flags gain pager-backed, FILE, TRAP_DIRTY, WRITER_PAYS, grant-limited, read-only, child, physical and DMA, and whether this
+handle is a view or the maker.
+- *Buys:* a server that forgets the convention gets a loud error at the call instead of a hang; the convention becomes the default;
+  the hidden kind becomes a visible one. It turns F1 from "nobody has slipped yet" into "nobody can slip silently".
+- *Costs:* one flag bit on three calls (all three have a free register or free bits), a line in libc's `mmap` and in `rt`'s file
+  paths, and tests. The info bits are additive.
+- *Tickets:* fold the info bits into STR18, which already changes the topic. The flag changes the meaning of existing calls, so it
+  belongs in the same major bump as STR15 and STR18 (ABI 28.0), and before STR10, which rewrites the client paths that would pass it.
+  DSC4 already plans to report seals in the same word; it should also say what a seal means for a child with a pager above it.
+- *Spec:* KERNEL-V1-SPEC 4.4 describes mapping a pager's VMO; this needs the owner's approval as an amendment. INVARIANTS V1's text
+  changes with the code.
+- *Strongest argument against:* the convention holds today with no violator, libc will pass the flag blindly on every file `mmap`, and
+  the same protection could be a wrapper in `rt` at no ABI cost. My answer: a capability kernel should be safe by default against an
+  untrusted handle, every server here is written by agents that read a rule only if something enforces it, and Zircon reached the same
+  conclusion in the kernel.
+
+**R2. At STR11, give every unused pager configuration a named user or delete it.**
+The candidate rule: *a pager's VMO is a file* (unbounded, dirty-trapped, writer-pays), with no flags to combine.
+- *Buys:* three flags and a RESIZABLE pager variant leave the test matrix, the errors-by-kind tables and SYSCALLS.
+- *Costs:* tests that use plain pager VMOs move to FILE; a future read-only filesystem gets flags that are inert for it.
+- *Tickets:* STR11, or a new ticket after STR10 proves the combination. Before the freeze, not before STR10.
+- *Spec:* probably (S4-SPEC and KERNEL-V1-SPEC describe pager VMOs and OD248's resize); needs approval.
+- *Strongest argument against:* Zircon keeps the options independent, independent flags are easier to reason about than a bundle, and
+  the code exists and is tested. If the owner expects a second pager server with different needs, keep them. LARGE is the same
+  question and is put to the owner below.
+
+**R3. In STR18, a stream with WRITE over a RESERVE VMO requires COMMIT on the VMO handle it is made from.**
+One sentence, one check at `stream_create`, and V3 becomes true again. memfsd holds COMMIT on its own files. The alternative is to
+amend V3 to say that WRITE commits through a stream; that is a decision for the owner, not a default. No spec change for the check
+itself; INVARIANTS changes with the code.
+
+**R4. Settle F4 in STR18** while the rules are open: one answer for a PRIVATE child past its FILE's end (I would take the mapping's:
+no page past the parent's end); `vmo_read` and `vmo_read_async` agreeing on a FILE's end; and a work item for the supply-from-swap
+order. None needs a spec change that I can see.
+
+**R5. Add two measurements to STR10's acceptance, and change nothing until they are read:** bytes per second of a large cached
+stream read against a plain memory copy (F5), and a writer's grant latency while another process reads uncached data (F6). If F5
+shows what I expect, the cheap step is to stop zeroing twice and the proper one is to copy page by page between the caller and the
+VMO's frames. Argument against: the project's stated position is that speed comes later; agreed, which is why this is a measurement.
+
+**Not recommended:** splitting VMOs into several object types; deadlines on pager waits; making faults interruptible; any change to
+channels, sockets, ports or the `signals` plan.
+
+## 5. Questions only the owner can answer
+
+1. Is "a server never touches a client's VMO directly" meant to stay a convention, or should the kernel enforce it (R1)?
+2. Does any planned work need a pager VMO that is not FILE with both flags, or need LARGE? If not, may they go (R2)?
+3. Should WRITE be enough to commit a RESERVE VMO through a stream (amend V3), or should the stream need COMMIT (R3)?
+4. F7: with R1 in place, would you accept one rule, "the owner's shrink always succeeds and a mapper who did not opt in was refused
+   at map time", which would retire the strangers look and invariant V4's refusals? I have not costed this and do not recommend it
+   yet; it changes INVARIANTS and likely the spec.
+5. Should `vmo_read` on a FILE end at the content byte, as a read request does?
+
+## 6. What I did not check, and where the audit is wrong
+
+Not checked: anything by running it; channel, socket, port and futex code; `hold.rs` and the donation graph; PR #1373 (STR6); swap;
+fsd and memfsd beyond the lines cited; the tests. Audit claims I relied on without re-reading: 3.3's table, 5.3, 5.4 and the user
+survey in 4.1 beyond a grep for the flags. Comparisons with NT sections, Mach external pagers, seL4 and Linux are from memory and were
+not verified on the web; the Zircon claims are verified except where marked.
+
+Audit errors and overstatements:
+- **Table 4.2 undercounts copies.** A stream or `vmo_read` transfer is two copies and two zeroing passes, not one copy (F5).
+- **4.3 on the shared futex** presents libc's fallback as a silent failure. It is the correct behaviour.
+- **Section 1's "a call that moves data never blocks"** is true of the queues but not of the caller's own buffers: a `channel_read`
+  into a mapped file page waits for that page, or for a grant under TRAP_DIRTY (SYSCALLS line 1077 says so). That is inherent to
+  demand paging and not a defect, but the rule as stated is too strong.
+- **5.2** says V3's text "does not mention" stream writes. More exactly, V3 is literally about `vmo_commit` and so is not violated to
+  the letter; its purpose is (F3).
+Everything else I checked in the audit (the info flags, the pager exemption at `A:9949`, the uninterruptible fault wait, the blkd and
+`rt::aread` convention, `reserve_ready`) is accurate.
+
+## Note by the session that asked for this review (not the reviewer's text)
+
+I checked F1, F3, F5's read path and the order in F4(c) in the code, and they hold. Two recommendations have
+consequences the review does not mention. Neither is ruled out by them: the owner has said that approved work may be changed or dropped.
+
+- **R3 needs `/tmp` to change, or a narrower rule.** Clients' write streams are made from a view with WRITE and no COMMIT: today by memfsd
+  (`daemons/src/bin/memfsd.rs:797-828`, rights at `:30-38`), and by the client itself after STR17, which says "There is never COMMIT". Giving
+  clients COMMIT would let them go past the grants with `vmo_commit`. A narrower rule that leaves
+  `/tmp` and STR17 as they are: *a stream write commits a RESERVE
+  VMO's pages only inside a pager's grant, or if the stream was made from a handle with COMMIT.*
+- **R1's "same major bump as STR15 and STR18"** would reopen the owner's answer on STR18, that each ticket that changes a
+  meaning takes its own major.
+
+R1 can be decided once, when the VMO is mapped or read: `pager` is set at creation, and `pager_above` never changes after the child is attached
+(`struct Vmo`, `kcore/src/aspace.rs`).
+R1 does not stop an ordinary VMO from changing or shrinking under a reader. That is what DSC4's seals are for.
+
+## 7. Second pass: approved work reconsidered
+
+Written by the reviewer after the owner said that approved, merged or ruled work may be changed or dropped. Same limits: read only,
+nothing run. I did not read the code of STR5, STR6 (PR #1373) or STR16; those judgements are of the designs in the tickets.
+
+### 7.1 Did I hold anything back?
+
+Little, and in two places.
+
+- **R2 was phrased as "name a user or delete".** On the merits I would say it plainly: at STR11 delete the pager VMO without FILE and the
+  RESIZABLE pager VMO (OD248), and fold TRAP_DIRTY into FILE. A server that does not care about dirtying grants the whole file ahead in
+  one call. WRITER_PAYS may stay a flag: it is a policy about who pays, and a read-only file server has no use for it. LARGE I still
+  leave to the owner, because I do not know what it was built for.
+- **F7 was left as a question because it touches invariant V4.** I still have not costed it, so it stays a question. That is not
+  deference; I do not know enough.
+
+Nothing else was shaped by approval. The findings and R1, R3 to R5 are what I think on the merits, with the corrections below.
+
+### 7.2 The streams design, piece by piece
+
+| Piece | Verdict | Reason |
+|---|---|---|
+| STR1 content size, stream, append hold | Keep | It is Zircon's stream, and the hold is the most carefully built part of the epic (section 2). |
+| STR2 grants on ordinary VMOs | Keep | `/tmp` needs a server-side bound on growth, and the grant gate runs before anything is charged (verified, `kcore/src/aspace/file.rs:560-600`). |
+| STR3 FILE | Keep | Zircon's `ZX_VMO_UNBOUNDED`. A file that grows by its content size alone removes the resize races. |
+| STR4 TRAP_DIRTY | Keep, and fold into FILE at STR11 | A copy-on-write filesystem must reserve a block before any page goes dirty. Linux (`page_mkwrite` with delayed allocation, from memory) and Zircon do the same. |
+| STR5 WRITER_PAYS | Keep | It is the most novel piece and the costliest. The alternative, dirty pages charged to fsd and bounded only by its budget, lets one job fill the budget and stall every other writer. This is what Linux's cgroup writeback does (from memory). |
+| STR6 the writer's wait | Keep | It follows from STR5: without it a small-quota job copying a large file fails with QUOTA while its own pages are being written out. The wait names its event and gives up the hold first. If the owner wants one thing cut for simplicity, STR5 and STR6 go together, at the cost above. |
+| STR7 views, maker, NO_HOLDERS | Keep, and report it (R1) | The server and its clients need different capabilities on one VMO. Zircon does this with reference children and a zero-children signal (from memory, unverified). |
+| STR15 explicit maker claim | Keep | It replaces "whoever sets a size first", which was a convention. |
+| STR16 gap watermark | Keep | It fixes three real failures (stale bytes after a cut, a request per hole page, a server waiting on itself) with one number. |
+| STR17 client-made stream from a lender view | Keep | It needs no kernel change and makes the opener pay by construction. Its cost is three more client calls per open. The alternative, a kernel rule that charges a transferred object to its receiver, is a larger change for the same result. |
+| STR18, STR19 | Keep | As section 2. |
+| DSC4 seals | Keep, with two additions | Say what a seal means for a child with a pager above it, and report the seals in the same info word as R1's bits. |
+
+**Is there a materially simpler design with the same guarantees? I do not see one.** The complexity comes from three guarantees the
+owner chose: a disk-full error arrives at the write and not at writeback, the writer pays for dirty memory, and the server spends
+nothing per open. Each piece above exists for one of them. Dropping a guarantee is the only way to drop its piece.
+
+**Do `/tmp` and fsd need two models? Yes, and the difference is real.** A `/tmp` page has no backing store: it must stay anonymous
+memory that swap can take, and it never becomes clean. A disk file's page is written back and becomes clean, which is what the dirty
+trap, the payer transfer and reclaim all hang on. STR0's research note says the same, and I agree with it. What the two share is
+already shared: the stream, the hold, the grant wait and its index, the maker and views. After STR18 gives `pager_grant` one meaning,
+the remaining difference is two sentences: `/tmp` grants bound growth and the file's account pays; a disk file's grants also cover
+dirtying and the writer pays. That is a defensible pair, not a proliferation.
+
+### 7.3 R3, corrected
+
+The coordinator's note is right and R3 as written was wrong. I missed that clients' write streams are made from views with WRITE and
+no COMMIT (verified, `daemons/src/bin/memfsd.rs:30-38`, `:797-828`). R3 would have refused every `/tmp` write. I withdraw it in that
+form.
+
+The narrower rule: **a stream write commits a RESERVE VMO's pages if the file has a granter, or if the stream was made from a handle
+with COMMIT.** With a granter the commit is inside the grant by construction, because the gate that checks the limit runs before
+anything is charged (verified, `file.rs:560-600`; with no granter the limit reads as unbounded, `:568`). With none, the stream carries
+a bit taken from its source handle at `stream_create`, and a write over an uncommitted page without it answers BAD_STATE, as
+`vmo_write` does today. `/tmp`, memfsd and STR17 are unchanged. Clients must not get COMMIT. This belongs in STR18, the ticket that
+makes streams work on every VMO, and V3's text gains the sentence.
+
+### 7.4 R1, restated
+
+Lifting the constraint changes its grouping and one detail of its form, not its substance.
+
+- **Grouping.** The owner has ruled that each ticket that changes a meaning takes its own major, so my "same major bump as STR15 and
+  STR18" is withdrawn. R1's flag is its own ticket and its own major. The info bits are additive and can ride any minor: STR18's or
+  DSC4's.
+- **Timing.** Before the freeze is the requirement. Before STR10 is no longer a requirement: adopting the flag in libc's `mmap` and
+  `rt` is a line each, whenever it lands. After STR18 is the natural place, since that is when streams reach every VMO.
+- **Form.** The check is made once, when the VMO is mapped or read, as the note says: `pager` is fixed at creation and `pager_above`
+  is set only when a child is attached (verified, `kcore/src/aspace.rs:7636-7644`; the other sites initialise it to false). One
+  stricter variant is worth the owner's eye: after STR11 deletes `rt::direct`, nothing in the plan needs a blocking `vmo_read` or
+  `vmo_write` of a client-held pager VMO, so those two calls could simply refuse one, with the flag on `process_map` alone. The rule
+  becomes "pager memory is touched through a stream, a read request, or a mapping that asked for it". I did not check how fsd reads
+  its own cache, so I offer this as an option, not the recommendation.
+- **Scope.** I agree with the note: R1 does nothing about an ordinary VMO changing or shrinking under a reader. That is DSC4's job,
+  and the two together cover a receiver: R1 for "may this wait on someone", seals for "may this change".
+
+### 7.5 The ranking now
+
+Unchanged at the top: R1 is still the one to do if only one is done. R3 in its narrow form is a small addition to STR18. R2 is
+stated more firmly. The approved plan for the streams epic is right as a design; my changes to it are R3's sentence in STR18, the
+flag folding at STR11, and DSC4's two additions.
+
+## Second note by the requesting session (not the reviewer's text)
+
+Checked in the code: the grant gate runs before the commit, and `pager_above` is set only at a child's attach. The stricter variant in 7.4
+needs an exemption for the server's own handle: fsd reads and writes its own cache pages with `vmo_read` and `vmo_write`
+(`daemons/src/bin/fsd.rs:323`, `:332`).
+
+## 8. Third pass: should a VMO be divided?
+
+Written by the reviewer. Read only, nothing run. The three guarantees are taken as fixed.
+
+### 8.1 Answer
+
+**Divide once, by role, and not by kind of memory. Do R1 as well; no split replaces it.**
+
+My earlier sentence, "splitting VMOs into several object types would not help", holds for a split by kind of memory and was too
+broad for a split by role. A **view** (STR7) is already a second kind of object in everything but name. It is a separate object on
+the same memory (`KObj::Vmo(ref, flags)` with the VIEW bit, `kcore/src/ipc.rs:1085-1096`), it is counted as a holder, it can never be
+the maker, and writes through it need grants that the maker's do not (`ksys/src/vmo.rs:657`, `:744-844`, verified). It answers to
+`vmo_*` calls only because it wears the VMO's type. That is the owner's smell in its purest form, and it is the one place where a
+type would say something true. I recommend giving it one.
+
+I do not recommend making the stream encompass the file (8.4), and I do not recommend any type for RESERVE, LARGE, device or DMA
+memory (8.5).
+
+### 8.2 Why a split cannot replace R1
+
+The requesting session's sketch says "VMO: never waits on another program". No split I can construct delivers that sentence, for two
+reasons found in the code and the plans.
+
+- **Private copies must stay handles.** DL4 has the spawner make a PRIVATE child of a file's VMO, map it into *itself*, apply
+  relocations, seal it, and then map it into the new process (`work/DL4.md:47-49`). That needs a handle. libc's `mmap` also makes
+  PRIVATE children as handles (`libc/src/compat.rs:919-960`, verified), though that one could become a mapping flag. A private child
+  of a disk file is plain-looking memory with a pager above it.
+- **The server's own handle is a VMO.** An untrusted program can make a pager, make a VMO of it, and send that handle to a server.
+
+So in every split, some object of type VMO can wait on its sender, unless all pager-descended memory becomes a different type with
+its own copies of `read`, `write`, `map`, `create_child`, `seal` and the info topic. That is a split by kind of memory, it doubles the
+call surface, and it buys exactly what R1's one check at three calls buys. R1 stays the first recommendation, unchanged. Zircon agrees
+in practice: it has VMOs (with `ZX_VM_ALLOW_FAULTS` at the map) and streams, and no third type. Its file servers hand clients a
+stream at open and a VMO only when asked for one to map (verified on fuchsia.dev: `fuchsia.io` `FileInfo.stream` and
+`GetBackingMemory`).
+
+### 8.3 The split I recommend, as rules
+
+1. **A VMO is memory: its holder reads, writes, maps and resizes it with `vmo_*` calls, as its rights allow.** With R1 it also says
+   whether a user pager supplies it.
+2. **A File is what a server lets others hold of a VMO it runs: it can be mapped, streams and private copies can be made from it, a
+   read request can read it, and no other call moves its bytes.** `vmo_*` calls on it are WRONG_TYPE. It is today's view with a type.
+3. **A Stream is one open description: a position and an append flag over a File or a VMO.** Unchanged.
+4. **The server keeps the VMO; clients never receive it.** The maker (STR15) is the VMO handle, as planned.
+
+What this removes, beyond a name: the third way to dirty a file page. Today a client can write a file through a stream, through a
+mapping, or through `vmo_write` on a view, and the last has its own grant wait and payer logic (`vmo_rw_view`, verified). Under rule 2
+that path and the blocking `vmo_read` through a view are deleted, and "bytes of a file move by stream or by mapping" becomes true.
+The page-rounded `vmo_read` against the byte-exact stream (F4b) stops being visible to clients.
+
+**Each kind, mapped:**
+
+| Today | Becomes |
+|---|---|
+| Ordinary, RESERVE, LARGE VMO | VMO. Flags as today, reported in info. |
+| Device, DMA VMO | VMO. See 8.5. |
+| Pager's VMO, FILE (with R2: the only pager VMO) | VMO, held by the server only. |
+| `/tmp` file's RESERVE VMO with a granter | VMO, held by memfsd only. |
+| View, and STR17's lender | **File.** |
+| PRIVATE child of a File | VMO, with "pager above" reported when it is so; R1's flag guards it. |
+| Read-only child, SNAPSHOT member, sealed child | VMO. |
+| memfd (DSC5) | VMO plus a stream made from it; seals as DSC4. Not a File: no server runs it. |
+
+**Each user, mapped:**
+
+- **fsd, memfsd, procd:** keep the VMO and the maker; reply to OPEN with a duplicate of a per-file File (STR17's lender). GETVMO
+  answers a File.
+- **libc:** a descriptor is a stream made from the File. `mmap` MAP_SHARED maps the File; MAP_PRIVATE makes a PRIVATE child of it, as
+  today. Fork is unchanged: handles are cloned, and SNAPSHOT stays refused under a pager.
+- **launcher and spawn:** read an image through a read request on the File, as the launcher does today. `rt/src/spawn.rs:52` uses a
+  plain `vmo_read` on its image source; if that source is ever a server's file it must change, and DL4 rewrites this path anyway.
+- **blkd and drivers:** unchanged. The ring is a VMO blkd makes; device and DMA memory are VMOs.
+- **Boot-image files and `/proc` snapshots:** Files over ordinary memory. A File promises "a server runs this", not "this waits".
+
+### 8.4 The owner's variant: a stream that encompasses the file
+
+Could a client hold only a stream and map through it, as a Unix descriptor does? It can be made to work, and it is how Fuchsia's
+clients mostly live. I advise against it for three reasons.
+
+- **Who pays.** A stream the server makes is charged to the server, which breaks the third guarantee. So the client must still be
+  handed something cursorless to make its own stream from. That something is the File. A "lender stream" would be a stream whose
+  position nobody may use: a File with a misleading type.
+- **Sharing.** A duplicated or forked stream handle shares its offset, which is right for a descriptor. A mapping, a private copy, an
+  image handed to the launcher and a read request want the file with no offset at all. Routing them through a stream ties them to one
+  open description for no gain.
+- **One way to do each thing.** If both File and Stream can be mapped, there are two. If only the Stream can, the launcher and DL4
+  hold cursors they never use.
+
+The cost of keeping both is one extra handle per open in the client. Under STR17 the client already has it.
+
+### 8.5 RESERVE, LARGE, device, DMA
+
+Nothing: creation-time properties, reported in info under R1. A type or a right for any of them would be a split by kind of memory.
+Device and DMA memory are the nearest case, since most `vmo_*` calls refuse them, but only drivers hold them, they made them through
+devmgr, and Zircon keeps physical VMOs as VMOs for the same reason.
+
+### 8.6 Costs, honestly
+
+- **The ABI:** one new object type, `vmo_create_view` renamed, and `vmo_read` and `vmo_write` through a view removed. A major of its
+  own under the owner's rule.
+- **Code:** every match on a view (map, `stream_create`, child creation, read requests, info, the holder counts) gains a type arm
+  where it has a flag test today. That is mechanical. `vmo_rw_view` and its tests go. No extra lookup on a hot path: a File holds
+  the same reference a view does.
+- **Does complexity fall or move?** Mostly it moves, and I will not claim otherwise. `struct Vmo`, its fifteen discriminators and
+  the engine are untouched. What falls is one write path and the client-visible half of the by-kind tables. What is gained is that
+  the type of a handle tells a client which rules apply, which today nothing does.
+
+### 8.7 The strongest case against
+
+R1 plus one info bit ("this handle is a view") plus a rule ("`vmo_read` and `vmo_write` refuse a view") delivers perhaps four fifths
+of this with no new type, no renamed call and no second pass over client code. Zircon, the closest comparable, has no File type and
+is not known to suffer for it. The split lands in the week STR10, STR15, STR17 and STR18 are being built, on the epic's riskiest
+tickets. And a new type invites twins (`file_read`, `file_info`) that would rebuild the surface it was meant to shrink; rule 2 must
+be held to.
+
+My answer: the cheaper version leaves a handle of type VMO on which `vmo_read` is refused for a reason only the info topic reveals,
+which is the complaint that started this review. If the owner finds the churn too high now, the cheaper version is a sound fallback
+and the type can follow before the freeze; the two do not conflict.
+
+### 8.8 Tickets, timing, specs
+
+- **Decide before STR17 is built.** STR17 defines what OPEN hands a client and rewrites `rt`, libc, memfsd and procd to use it. Built
+  once as a File, that work is not repeated. STR10 follows STR17's shape and inherits the answer.
+- **STR15** is unaffected in substance: the maker is the VMO. Only the name of the view-making call is shared.
+- **STR18** proceeds: `stream_create` accepts a VMO or a File, and the info bits of R1 ride with it.
+- **STR11** deletes `vmo_rw_view` along with the old paths.
+- **DSC4, DSC5** are unaffected. **DL4** maps a File for text and seals a PRIVATE child of one, as it plans to with a view.
+- **R1** is its own ticket and major, as section 7.4 says. With the split, a File's type already says "may wait", so R1's flag is
+  needed only for VMO-typed pager memory: the server's own handle and private children.
+- **Specs:** the KERNEL-V1-SPEC amendments of 2026-12-20 describe views and streams, and S4-SPEC describes GETVMO. Both would need
+  amendments, which need the owner's approval. SYSCALLS and INVARIANTS (ST5, ST7) change with the code.
+
+### 8.9 For the owner to decide
+
+1. A File type now (before STR17), the cheaper rule-only version now with the type later, or neither.
+2. Whether clients may still `vmo_read` and `vmo_write` a file at all. I say no in either version.
+3. Whether MAP_PRIVATE should become a mapping flag so that libc holds no child handles. I would leave it: DL4 needs child handles
+   regardless, and one mechanism is better than two.
+
+Not verified in this pass: that nothing but `rt::direct` and `spawn` relies on `vmo_read` or `vmo_write` through a view (I grepped
+`rt`, the launcher and procd, not every program); how a child made from a view is counted; the 2026-12-20 amendments' exact wording;
+the unread last third of the `fuchsia.io` page.
+
+## Third note by the requesting session (not the reviewer's text)
+
+Checked at 8c83ae4f, closing the first item section 8 left unverified:
+
+- **Production callers of GETVMO:** libc's `mmap` (`libc/src/fd.rs:2586`) and the shell's program start (`init/src/bin/sh.rs:2019`, whose
+  image the launcher reads with read requests). No other was found in the daemons, `rt`, `libc`, `svc` or the shell.
+- **Clients that call `vmo_read` or `vmo_write` on a server's file:** only `rt::direct` (`rt/src/direct.rs:92`, `:117`), which STR11
+  deletes. It uses fsd's VMO, not a view. The blocking reads in `init`, `sessiond`, `authd` and `memfsd` are of the boot image's own VMO.
+- **Tests:** the suite calls `get_vmo` on some 32 lines, and those that read or write the result by handle would change.
+- **The view flag** (`vmo_obj::VIEW`) is named on 10 lines in the kernel crates.
+- **DL4** does plan the private child as 8.2 says: mapped into the spawner, relocated, sealed, then mapped into the new process.
+
+The sketch's rule "a VMO never waits on another program" was the requesting session's, and 8.2 is right that it cannot hold.
+
+**Added after the owner's decision (OD445).** The owner asked why a private copy of a File should not be a File. It should. Section 8.2 says that needs a second set of `vmo_` calls; the code shows it does
+not: libc only maps its private copies, and DL4 only maps and seals them. With `pager_create_vmo`'s handle not transferable (STR22), the sketch's rule holds in this form: a VMO somebody sent you never
+waits on another program. The reviewer has not seen this change.

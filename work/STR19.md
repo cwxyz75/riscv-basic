@@ -1,7 +1,7 @@
 ---
 id: STR19
 kind: slice
-title: "memfsd's boot-image files: the read lender is a view of a read-only child of the image at the file's exact length, so the copies go; procd makes its snapshot at its length"
+title: "memfsd's boot-image files: the read lender is a File over a read-only child of the image at the file's exact length, so the copies go; procd makes its snapshot at its length"
 area: fs
 horizon: long
 complexity: L
@@ -32,7 +32,7 @@ File and line references are to a7f7312d on `epic/streams`.
 1. **memfsd.** `file_vmo` makes the child at the file's **exact** length (`len`, not rounded), which STR18 allows; its content size is
    then `len`.
    - The empty file stays a page of its own, with content size 0, set on memfsd's own handle before it is narrowed.
-   - **The image file's read lender (STR17, item 6) is a READ view of that child**, in place of a view of the copy. The client makes its
+   - **The image file's read lender (STR17, item 6) is a READ File over that child** (STR20), in place of one over the copy. The client makes its
      stream from a duplicate of it, as STR17 says. STR17 keeps the copy and leaves its removal to this ticket: this is that ticket.
    - Delete `image_copy` and `image_copies`.
    - `GETVMO` and the stream share the one child per file. `file_vmos` is the only map.

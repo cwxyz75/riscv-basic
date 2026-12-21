@@ -28,7 +28,10 @@ The VMO already counts its writable mappings in O(1) (`write_maps`, T384).
    - `map_policy` and `process_clone_region` for a new writable mapping, and **`process_protect`**: a read-only mapping made before the seal may have a ceiling that allows W, and must not be raised.
    A writable PRIVATE child is still allowed: it changes nothing the receiver sees.
 4. `SHRINK` and `GROW` are checked in `vmo_set_size`, `vmo_set_content_size` and the stream's growth. `vmo_decommit` counts as a write.
-5. The VMO topic reports the seals.
+5. The VMO topic reports the seals, **in the flags word STR21 extends** (OD445): what a VMO is and what is promised about it are read together.
+6. **These four seals are for VMOs. A File, a private copy included, refuses them** (NOT_SUPPORTED): a page of a copy that nobody has written is still the server's and changes with the file, so
+   `WRITE` on it would promise what it cannot keep. `SEAL_PRIVATE` is as today, and works on a copy (STR20, which renames the call `seal`). A **private child of an ordinary VMO** has the same
+   weakness while its parent can be written: refuse `WRITE` on a child whose parent is not itself sealed against writes.
 
 ## Acceptance
 
