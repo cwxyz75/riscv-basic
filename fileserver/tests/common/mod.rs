@@ -166,7 +166,15 @@ pub struct MemBackend {
     pub changed: Vec<u32>,
     pub reads_after: Vec<(u32, u64, u64)>,
     pub closed_conns: u32,
+    /// Give a stream with every open of a file (STR9): `open_data` records `(node, rights, append)` and answers `STREAM_BASE + n`.
+    pub streams: bool,
+    /// Refuse the next `open_data` with this status.
+    pub stream_refusal: Option<i32>,
+    pub stream_log: Vec<(u32, u32, bool)>,
 }
+
+/// The first handle number `open_data` hands out (a made-up number: the model has no kernel).
+pub const STREAM_BASE: u64 = 9000;
 
 impl MemBackend {
     pub fn new() -> MemBackend {
@@ -181,6 +189,9 @@ impl MemBackend {
             changed: Vec::new(),
             reads_after: Vec::new(),
             closed_conns: 0,
+            streams: false,
+            stream_refusal: None,
+            stream_log: Vec::new(),
         }
     }
 
@@ -242,6 +253,27 @@ impl Backend for MemBackend {
     fn conn_closed(&mut self, conn: Conn<u32, ()>) {
         self.closed_conns += 1;
         self.fs.release(conn.node);
+    }
+
+    fn open_data(
+        &mut self,
+        _ext: &(),
+        node: u32,
+        rights: u32,
+        append: bool,
+    ) -> Result<Option<u64>, i32> {
+        if let Some(st) = self.stream_refusal.take() {
+            return Err(st);
+        }
+        if !self.streams {
+            return Ok(None);
+        }
+        self.stream_log.push((node, rights, append));
+        Ok(Some(STREAM_BASE + self.stream_log.len() as u64))
+    }
+
+    fn by_stream(&mut self, _node: u32) -> bool {
+        self.streams
     }
 
     fn kind(&mut self, node: u32) -> Result<Kind, i32> {
@@ -673,6 +705,18 @@ impl Fixture {
 
     /// Open `path` from `key`; the new connection's key, or the status.
     pub fn open(&mut self, key: u64, path: &str, flags: u16, rights: u32) -> Result<u64, i32> {
+        self.open_with_stream(key, path, flags, rights)
+            .map(|(key, _)| key)
+    }
+
+    /// [`Fixture::open`], and the handle the reply carried (the stream).
+    pub fn open_with_stream(
+        &mut self,
+        key: u64,
+        path: &str,
+        flags: u16,
+        rights: u32,
+    ) -> Result<(u64, Option<u64>), i32> {
         let ch = self.channel();
         let before = self.srv.link.conns.len();
         let r = self
@@ -693,8 +737,9 @@ impl Fixture {
                 "a good open keeps its endpoint"
             );
             assert_eq!(self.srv.link.conns.len(), before + 1);
-            Ok(self.srv.link.last_key)
+            Ok((self.srv.link.last_key, r.handle))
         } else {
+            assert_eq!(r.handle, None, "a refused open carries no handle");
             assert!(
                 self.srv.link.closed_handles.contains(&ch),
                 "a refused open closes its endpoint"

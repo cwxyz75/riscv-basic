@@ -233,6 +233,23 @@ pub trait Backend {
     }
     /// A handle to the file's VMO that reads and maps (writes, for a connection that may): and the file's length.
     fn get_vmo(&mut self, node: Self::Node, conn_rights: u32) -> Result<(u64, u64), i32>;
+    /// The stream for a regular file that was just opened or cloned (STR9, the reply of `OPEN` and `CLONE` carries it): `rights` are the connection's, `append` says the open
+    /// asked for APPEND. `Ok(None)`: this server stores no data in a way a stream can name (the client reads and writes by message). A refusal fails the open before any
+    /// connection is made, and the handle is given back to the handler's reply (closed there if the reply cannot go). Called once per open, with the effects of an open
+    /// that must not be done twice: never in an attempt that will be run again.
+    fn open_data(
+        &mut self,
+        _ext: &Self::Ext,
+        _node: Self::Node,
+        _rights: u32,
+        _append: bool,
+    ) -> Result<Option<u64>, i32> {
+        Ok(None)
+    }
+    /// Has this server given (or does it give) streams for `node`? If so `READ`, `WRITE` and `APPEND` of it answer NOT_SUPPORTED (S4-SPEC section 7, as amended 2026-12-20).
+    fn by_stream(&mut self, _node: Self::Node) -> bool {
+        false
+    }
     /// `DataVmo` (`which` 0 the file's VMO, 1 its state page).
     fn data_vmo(
         &mut self,
@@ -648,7 +665,7 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                     endpoint,
                 );
                 match opened {
-                    Ok(kind) => self.send(rq, txid, 0, u64::from(kind), &[], None),
+                    Ok((kind, stream)) => self.send(rq, txid, 0, u64::from(kind), &[], stream),
                     Err(s) => {
                         // (the endpoint of a request that will be run again stays)
                         if !self.backend.missed() {
@@ -718,7 +735,8 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                     endpoint,
                 );
                 match opened {
-                    Ok(kind) => self.send(rq, txid, 0, u64::from(kind), &[], None),
+                    // (the root of an account is a directory: it carries no stream)
+                    Ok((kind, stream)) => self.send(rq, txid, 0, u64::from(kind), &[], stream),
                     Err(s) => {
                         self.link.close_account(account);
                         if !self.backend.missed() {
@@ -821,6 +839,9 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                 if !need(pr::READ) {
                     return self.fail(rq, txid, denied);
                 }
+                if self.backend.by_stream(node) {
+                    return self.fail(rq, txid, Status::NotSupported.code());
+                }
                 if req.b as usize > file::MAX_IO {
                     return self.fail(rq, txid, status::BAD_REQUEST);
                 }
@@ -831,6 +852,9 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                 if !need(pr::WRITE) {
                     return self.fail(rq, txid, denied);
                 }
+                if self.backend.by_stream(node) {
+                    return self.fail(rq, txid, Status::NotSupported.code());
+                }
                 match self.backend.write(node, req.a, req.payload) {
                     Ok(n) => self.send(rq, txid, 0, n as u64, &[], None),
                     Err(e) => self.fail(rq, txid, e),
@@ -840,6 +864,9 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                 self.backend.changed(node);
                 if !need(pr::WRITE) {
                     return self.fail(rq, txid, denied);
+                }
+                if self.backend.by_stream(node) {
+                    return self.fail(rq, txid, Status::NotSupported.code());
                 }
                 match self.backend.append(node, req.payload) {
                     Ok((at, n)) => self.send(rq, txid, 0, n as u64, &at.to_le_bytes(), None),
@@ -1134,7 +1161,8 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         }
     }
 
-    /// Open (or clone, with an empty `path`) a node and bind `endpoint` to it. Returns the kind byte (1 file, 2 directory, 3 symlink) or a status.
+    /// Open (or clone, with an empty `path`) a node and bind `endpoint` to it. Returns the kind byte (1 file, 2 directory, 3 symlink) and the file's stream, if the
+    /// backend gave one (STR9), or a status.
     /// `account_file_bytes` is `Some` for an `ACCOUNT` request.
     #[allow(clippy::too_many_arguments)]
     fn open(
@@ -1149,7 +1177,7 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         same_rights: bool,
         account_file_bytes: Option<u32>,
         endpoint: Option<u64>,
-    ) -> Result<u8, i32> {
+    ) -> Result<(u8, Option<u64>), i32> {
         let Some(endpoint) = endpoint else {
             return Err(status::BAD_REQUEST);
         };
@@ -1159,6 +1187,8 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
             return Err(status::BAD_REQUEST);
         };
         let ext = self.backend.child_ext(&parent.ext, account_file_bytes)?;
+        // (the root of a new account is not a way to a file's data: its reply carries no stream)
+        let with_stream = account_file_bytes.is_none();
         match self.open_node(
             account,
             dir,
@@ -1166,11 +1196,11 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
             path,
             fl,
             want,
-            same_rights,
+            (same_rights, with_stream),
             ext,
             endpoint,
         ) {
-            Ok(kind) => Ok(kind),
+            Ok(opened) => Ok(opened),
             Err(OpenErr::Before(st)) => {
                 self.backend.drop_ext(ext);
                 Err(st)
@@ -1194,10 +1224,10 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         path: &[u8],
         fl: u16,
         want: u32,
-        same_rights: bool,
+        (same_rights, with_stream): (bool, bool),
         ext: B::Ext,
         endpoint: u64,
-    ) -> Result<u8, OpenErr> {
+    ) -> Result<(u8, Option<u64>), OpenErr> {
         let denied = Status::AccessDenied.code();
         // The connection limit comes first: nothing may be created or truncated for an open that is going to be refused.
         match self.link.admit(account) {
@@ -1252,21 +1282,47 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         if fl & flags::TRUNCATE != 0 && (is_dir || want & pr::WRITE == 0) {
             return Err(self.undo(dir, path, created_new, status::BAD_REQUEST));
         }
+        // APPEND is a flag of the stream and means writing (STR9)
+        if fl & flags::APPEND != 0 && (is_dir || want & pr::WRITE == 0) {
+            return Err(self.undo(dir, path, created_new, status::BAD_REQUEST));
+        }
+        // The file's stream (STR9), made before the connection so that a refusal leaves nothing to end; the effects of an open that must not be done twice come after
+        // this check, as the connection's does.
+        let mut stream = None;
+        if with_stream && kind == Kind::File && self.backend.before_reply() == Outcome::Proceed {
+            match self
+                .backend
+                .open_data(&ext, target, want, fl & flags::APPEND != 0)
+            {
+                Ok(h) => stream = h,
+                Err(st) => return Err(self.undo(dir, path, created_new, st)),
+            }
+        }
         let key = match self.add_conn(account, endpoint, target, want, is_dir, ext) {
             Ok(key) => key,
-            Err(Refuse::NoMemory) => return Err(self.undo(dir, path, created_new, no_memory())),
-            Err(Refuse::Quota) => return Err(self.undo(dir, path, created_new, status::QUOTA)),
-            // not something the port can watch (an event or a VMO passed as the "endpoint")
-            Err(_) => return Err(self.undo(dir, path, created_new, status::BAD_REQUEST)),
+            Err(e) => {
+                if let Some(h) = stream {
+                    self.link.close_handle(h);
+                }
+                return Err(match e {
+                    Refuse::NoMemory => self.undo(dir, path, created_new, no_memory()),
+                    Refuse::Quota => self.undo(dir, path, created_new, status::QUOTA),
+                    // not something the port can watch (an event or a VMO passed as the "endpoint")
+                    _ => self.undo(dir, path, created_new, status::BAD_REQUEST),
+                });
+            }
         };
         // Truncate last: nothing destructive happens unless the open succeeds.
         if fl & flags::TRUNCATE != 0 {
             if let Err(st) = self.backend.set_size(target, 0) {
+                if let Some(h) = stream {
+                    self.link.close_handle(h);
+                }
                 self.close_conn(key);
                 return Err(OpenErr::After(st));
             }
         }
-        Ok(kind_byte(kind))
+        Ok((kind_byte(kind), stream))
     }
 
     /// A node made for an open that is refused must not linger.

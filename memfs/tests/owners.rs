@@ -377,3 +377,264 @@ fn releases_of_owners_that_are_gone_or_still_held_change_nothing() {
     assert_eq!(fs.write(g, 0, b"y"), Err(Error::Quota));
     assert_eq!(fs.owner_usage(ROOT_OWNER).unwrap().0, 16 * 1024);
 }
+
+// ---------------------------------------------------------------------------------------------------------- grants (STR9)
+
+mod grants {
+    use super::*;
+    use memfs::{CHUNK as REAL_CHUNK, PAGE};
+
+    fn page(n: usize) -> usize {
+        n.div_ceil(PAGE) * PAGE
+    }
+
+    /// A kernel's view of a file: what is in it (the content size) and the limit its writers have.
+    #[derive(Clone, Copy, Default)]
+    struct K {
+        content: usize,
+        limit: usize,
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// A write of `n` bytes at the end of the file, as the kernel and a pager do it: past the limit the pager is asked, and a refusal is the write's.
+    fn write(fs: &mut Fs, id: u32, k: &mut K, n: usize) -> Result<(), Error> {
+        let end = k.content + n;
+        if end > k.limit {
+            let mut tried = 0;
+            let g = loop {
+                match fs.grant(id, k.limit as u64, (end - k.limit) as u64) {
+                    Ok(g) => break g,
+                    Err(Error::Quota) if tried < 64 => {
+                        // a refused file has a neighbour's spare taken, and asks again
+                        let Some(v) = fs.spare_victim(id) else {
+                            return Err(Error::Quota);
+                        };
+                        tried += 1;
+                        revoke(fs, v, None);
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            k.limit = g;
+        }
+        k.content = end;
+        fs.observe(id, end);
+        Ok(())
+    }
+
+    thread_local! {
+        static KS: std::cell::RefCell<std::collections::BTreeMap<u32, K>> = Default::default();
+    }
+
+    /// The revoke of a file's unused grant: the kernel's limit goes down to its content, rounded to a page.
+    fn revoke(fs: &mut Fs, id: u32, own: Option<&mut K>) {
+        let new = KS.with(|m| {
+            let mut m = m.borrow_mut();
+            let k = m.get_mut(&id).expect("a file the model made");
+            k.limit = page(k.content);
+            k.limit
+        });
+        if let Some(own) = own {
+            own.limit = new;
+        }
+        fs.set_grant(id, new);
+    }
+
+    fn check(fs: &Fs, files: &[(u32, OwnerId)], what: &str) {
+        let mut total = std::collections::BTreeMap::<OwnerId, usize>::new();
+        for &(id, owner) in files {
+            let (len, grant) = fs.file_extent(id).unwrap();
+            let k = KS.with(|m| m.borrow()[&id]);
+            assert!(
+                k.limit <= grant.max(len),
+                "{what}: the kernel's limit is inside the tree's grant"
+            );
+            assert!(
+                k.content <= k.limit.max(len),
+                "{what}: content within the limit"
+            );
+            *total.entry(owner).or_default() += len.max(grant).div_ceil(REAL_CHUNK) * REAL_CHUNK;
+        }
+        let (root_used, root_limit) = fs.owner_usage(ROOT_OWNER).unwrap();
+        assert!(
+            root_used <= root_limit,
+            "{what}: the root's usage {root_used} passes its limit {root_limit}"
+        );
+        assert_eq!(
+            root_used,
+            total.values().sum::<usize>(),
+            "{what}: usage is what the files are charged"
+        );
+        for (&o, &t) in &total {
+            let (used, limit) = fs.owner_usage(o).unwrap();
+            assert!(used <= limit, "{what}: owner {o} passes its limit");
+            assert!(
+                used >= t,
+                "{what}: an owner pays at least for its own files"
+            );
+        }
+        assert!(
+            fs.bytes_used() <= fs.limits().max_bytes,
+            "{what}: the byte pool"
+        );
+    }
+
+    /// An account's grants and usage never pass its limit, over random files, writes and revokes; what the account is charged for is exactly the files'.
+    #[test]
+    fn an_accounts_grants_and_usage_never_pass_its_limit() {
+        for seed in 1..=40u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let mut fs = small();
+            let a = fs.owner_open(ROOT_OWNER, 20 * REAL_CHUNK).unwrap();
+            let b = fs.owner_open(a, 8 * REAL_CHUNK).unwrap();
+            let owners = [a, b];
+            KS.with(|m| m.borrow_mut().clear());
+            let mut files: Vec<(u32, OwnerId)> = Vec::new();
+            for step in 0..400 {
+                match rng.below(10) {
+                    0 | 1 if files.len() < 12 => {
+                        let o = owners[rng.below(2)];
+                        fs.set_actor(o);
+                        let id = fs.create_file(ROOT, format!("f{step}").as_bytes()).unwrap();
+                        fs.retain(id).unwrap();
+                        KS.with(|m| m.borrow_mut().insert(id, K::default()));
+                        files.push((id, o));
+                    }
+                    2 | 3 if !files.is_empty() => {
+                        let (id, _) = files[rng.below(files.len())];
+                        revoke(&mut fs, id, None);
+                    }
+                    _ if !files.is_empty() => {
+                        let (id, _) = files[rng.below(files.len())];
+                        let mut k = KS.with(|m| m.borrow()[&id]);
+                        let n = 1 + rng.below(3 * REAL_CHUNK);
+                        let r = write(&mut fs, id, &mut k, n);
+                        if r.is_ok() {
+                            KS.with(|m| m.borrow_mut().insert(id, k));
+                        } else {
+                            assert_eq!(r, Err(Error::Quota));
+                        }
+                    }
+                    _ => {}
+                }
+                check(&fs, &files, &format!("seed {seed} step {step}"));
+            }
+            // every revoke leaves each file charged for what it holds, rounded to a chunk
+            for &(id, _) in &files {
+                revoke(&mut fs, id, None);
+            }
+            check(&fs, &files, "after the last revoke");
+            for &(id, _) in &files {
+                let (len, grant) = fs.file_extent(id).unwrap();
+                assert!(grant <= page(len), "no spare remains after a revoke");
+            }
+        }
+    }
+
+    /// A file that is refused for want of room is served after a neighbour's spare grant is taken, and not before.
+    #[test]
+    fn a_refused_file_is_served_after_a_neighbours_spare_is_taken() {
+        let mut fs = small();
+        let a = fs.owner_open(ROOT_OWNER, 10 * REAL_CHUNK).unwrap();
+        fs.set_actor(a);
+        let (f, g) = (
+            fs.create_file(ROOT, b"f").unwrap(),
+            fs.create_file(ROOT, b"g").unwrap(),
+        );
+        KS.with(|m| {
+            m.borrow_mut().clear();
+            m.borrow_mut().insert(f, K::default());
+            m.borrow_mut().insert(g, K::default());
+        });
+        let mut kf = K::default();
+        // f writes a byte: the grant steps up (a chunk is the least, and the step is the size doubled, up to a MiB): it holds more than it uses
+        write(&mut fs, f, &mut kf, 4 * REAL_CHUNK).unwrap();
+        write(&mut fs, f, &mut kf, 1).unwrap();
+        KS.with(|m| m.borrow_mut().insert(f, kf));
+        let (len, grant) = fs.file_extent(f).unwrap();
+        assert_eq!(len, 4 * REAL_CHUNK + 1);
+        assert_eq!(grant, 8 * REAL_CHUNK, "the step doubled the file");
+        // g asks for the rest of the account's room and more: refused alone...
+        let mut kg = K::default();
+        let big = 5 * REAL_CHUNK;
+        assert_eq!(
+            fs.grant(g, 0, big as u64),
+            Err(Error::Quota),
+            "f's spare is held against g"
+        );
+        // ...and served once f's spare is taken
+        write(&mut fs, g, &mut kg, big).unwrap();
+        KS.with(|m| m.borrow_mut().insert(g, kg));
+        let (len, grant) = fs.file_extent(f).unwrap();
+        assert_eq!(
+            (len, grant),
+            (4 * REAL_CHUNK + 1, 4 * REAL_CHUNK + PAGE),
+            "f keeps what it holds, to a page"
+        );
+        assert_eq!(fs.owner_usage(a).unwrap().0, 10 * REAL_CHUNK);
+    }
+
+    /// The figures of the old WRITE: a file's writes stop exactly at the account's last chunk, a grant is never refused short of it.
+    #[test]
+    fn writes_stop_at_the_accounts_bytes_to_the_chunk() {
+        let mut fs = small();
+        let a = fs.owner_open(ROOT_OWNER, 10 * REAL_CHUNK).unwrap();
+        fs.set_actor(a);
+        let id = fs.create_file(ROOT, b"f").unwrap();
+        KS.with(|m| {
+            m.borrow_mut().clear();
+            m.borrow_mut().insert(id, K::default());
+        });
+        let mut k = K::default();
+        let mut total = 0;
+        loop {
+            match write(&mut fs, id, &mut k, 4096) {
+                Ok(()) => total += 4096,
+                Err(e) => {
+                    assert_eq!(e, Error::Quota);
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            total,
+            10 * REAL_CHUNK,
+            "exact to the chunk, whatever the steps were"
+        );
+    }
+
+    /// A file the limits of the tree say is too big is `TooBig`, not `Quota`, and nothing changes.
+    #[test]
+    fn a_grant_past_the_largest_file_is_too_big() {
+        let mut fs = Fs::new(Limits {
+            max_nodes: 16,
+            max_bytes: POOL,
+            max_file: 5 * REAL_CHUNK,
+            max_meta: 1024 * 1024,
+        });
+        let f = fs.create_file(ROOT, b"f").unwrap();
+        assert_eq!(
+            fs.grant(f, 0, 5 * REAL_CHUNK as u64 + 1),
+            Err(Error::TooBig)
+        );
+        assert_eq!(fs.grant(f, 0, u64::MAX), Err(Error::TooBig));
+        assert_eq!(fs.file_extent(f), Some((0, 0)));
+        // a step is cut at the largest file
+        assert_eq!(
+            fs.grant(f, 0, 4 * REAL_CHUNK as u64 + 1),
+            Ok(5 * REAL_CHUNK)
+        );
+    }
+}
