@@ -1,7 +1,7 @@
 //! The user-space ring of OD278 D4 (SIO1): the pure half of `rt::ring`. Records of a fixed number of 32-bit words go through shared memory from one
 //! producer (or several: [`Kind::Mpsc`]) to one consumer, with head and tail indices read with acquire and written with release, and two doorbells:
 //! the consumer's (data) and the producers' (room). The memory is the [`Mem`] trait (the processes' mapping in `rt`, atomics in the tests), so loom and
-//! shuttle run this code (`kcore/tests/ring_concurrency.rs`).
+//! shuttle run this code (`kshared/tests/ring_concurrency.rs`).
 //!
 //! **The doorbell.** A side that is about to sleep says so in its waiting flag, fences, looks again, and only then sleeps ([`announce`]). The other side
 //! publishes, fences, and reads the flag ([`rung`]): one of the two sees the other. A busy ring finds the flag clear and makes no system call. The generic

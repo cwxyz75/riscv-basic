@@ -9,7 +9,7 @@ abi = { path = "../abi" }
 falloc = { path = "../falloc" }
 
 [features]
-# SIO1's negative controls (`kcore/tests/ring_concurrency.rs`, loom and shuttle, must fail with each); kcore forwards them.
+# SIO1's negative controls (`tests/ring_concurrency.rs`, loom and shuttle, must fail with each); kcore forwards them.
 fault-ring-flag-early = []
 fault-ring-no-recheck = []
 

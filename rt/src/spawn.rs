@@ -81,8 +81,11 @@ pub fn check_abi(image: &[u8]) -> Result<(), SpawnError> {
 
 /// [`check_abi`] of an image a [`Source`] holds (the note is walked in place, a piece at a time).
 pub fn check_abi_src<S: Source + ?Sized>(image: &S) -> Result<(), SpawnError> {
-    match running_abi() {
-        Some(running) if elf::abi_fits_source(image, running) => Ok(()),
+    match (running_abi(), elf::abi_note_source(image)) {
+        (_, Err(elf::NoteError::NoMemory)) => {
+            Err(SpawnError::Sys(abi::status::Status::NoMemory.code()))
+        }
+        (Some(running), Ok(built)) if abi::version::compatible(built, running) => Ok(()),
         _ => Err(SpawnError::AbiMismatch),
     }
 }

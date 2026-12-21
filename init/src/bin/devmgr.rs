@@ -490,6 +490,7 @@ fn sleep(nap: u64, ms: u64) {
 
 /// Enumerate bus 0 (see the header comment). `None` if the tree names no PCI host or its windows cannot be mapped.
 fn pci_enumerate(res: u64, me: u64, tree: &kshared::fdt::Fdt<'_>) -> Option<Pci> {
+    // (`NoMemory` is no answer either: the device manager goes on without PCI, as it does for a tree with no host)
     let discovered = kshared::iommutree::discover(tree).ok()?;
     let host = discovered.pci.first()?;
     let window = host

@@ -29,6 +29,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 pub const PAGE_SIZE: u64 = 4096;
+const _: () = assert!(
+    PAGE_SIZE == kshared::elf::PAGE_SIZE,
+    "the ELF parser lays segments out in these pages"
+);
 
 /// A physical frame number.
 pub type Pfn = u64;

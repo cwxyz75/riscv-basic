@@ -437,3 +437,41 @@ fn child_cell_counts_and_late_properties_read_alike() {
     );
     assert_eq!(tree.find("/dev@10/inner").unwrap().props().count(), 0);
 }
+
+/// A node name that is empty below the root, or holds a `/`, is refused by every reader (a path of names would not mean one node).
+#[test]
+fn names_that_are_not_names_are_refused() {
+    for bad in [&b""[..], b"a/b"] {
+        let mut st: Vec<u8> = vec![];
+        let w = |v: &mut Vec<u8>, x: u32| v.extend(x.to_be_bytes());
+        w(&mut st, 1);
+        st.extend(b"\0\0\0\0");
+        w(&mut st, 1);
+        st.extend(bad);
+        st.push(0);
+        while !st.len().is_multiple_of(4) {
+            st.push(0);
+        }
+        w(&mut st, 2);
+        w(&mut st, 2);
+        w(&mut st, 9);
+        let mut b = vec![];
+        for x in [
+            0xd00d_feedu32,
+            (40 + st.len()) as u32,
+            40,
+            (40 + st.len()) as u32,
+            0,
+            17,
+            16,
+            0,
+            0,
+            st.len() as u32,
+        ] {
+            b.extend(x.to_be_bytes());
+        }
+        b.extend(&st);
+        assert_eq!(Fdt::new(&b).err(), Some(FdtError::BadStructure));
+        assert_eq!(fdt::parse(&b).err(), Some(FdtError::BadStructure));
+    }
+}

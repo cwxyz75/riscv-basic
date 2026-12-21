@@ -1413,6 +1413,7 @@ ifeq ($(PKG),)
 	python3 scripts/mutants.py pcicore
 	python3 scripts/mutants.py virtio
 	python3 scripts/mutants.py kcore
+	python3 scripts/mutants.py kshared
 else
 	python3 scripts/mutants.py $(PKG) $(if $(SHARD),--shard $(SHARD),)
 endif
@@ -1422,7 +1423,7 @@ endif
 # artifact in CI). Not a gate. (0.6.16 cannot read the coverage data of rustc 1.100 and reports 0 percent everywhere: found by the first overnight
 # run, 2026-11-21; with 0.9.2 the host tests of the four crates cover 90.4 percent of regions and 91.3 percent of lines.)
 os-coverage:
-	cargo llvm-cov -p kcore -p klock -p abi -p ksys -p iommucore --summary-only
+	cargo llvm-cov -p kcore -p kshared -p klock -p abi -p ksys -p iommucore --summary-only
 	cargo llvm-cov report --html --output-dir target/cov
 
 # KT8: the host fuzzer of the syscall layer (`ksys/tests/fuzz.rs`, sequences from `kfuzz-gen`, audits after every call) over many seeds. A failing

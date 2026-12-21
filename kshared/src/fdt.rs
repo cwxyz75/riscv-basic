@@ -1,7 +1,7 @@
-//! A device-tree reader (S6a-2, S6c): `has_compatible`, an allocation-free scan the kernel uses to
-//! tell a PLIC machine from an AIA one, and `parse`, the whole tree for the device manager.
-//! Hostile input never panics and costs a bounded amount: every offset is bounds-checked, and the
-//! limits below cap nodes, depth, properties, name lengths and the bytes the parse retains.
+//! A device-tree reader (S6a-2, S6c, FA3): `has_compatible` and the other scans, which allocate nothing and which the kernel uses to tell a PLIC machine
+//! from an AIA one; `walk`, which the kernel's `parse` collects the whole tree with; and [`Fdt`], a cursor over the nodes that borrows the blob, which user
+//! space (the device manager) reads the tree with. Hostile input never panics and costs a bounded amount: every offset is bounds-checked, and the
+//! limits below cap nodes, depth, properties and name lengths.
 
 /// The magic number of a flattened device tree.
 pub const MAGIC: u32 = 0xd00d_feed;
@@ -344,8 +344,6 @@ pub const MAX_DEPTH: usize = 16;
 pub const MAX_PROPS_PER_NODE: usize = 64;
 /// Longest node name and property name accepted (the specification says 31; QEMU's are shorter).
 pub const MAX_NAME: usize = 128;
-/// Most bytes the parse may retain in all (paths, property names and values together).
-pub const MAX_RETAINED: usize = 8 * 1024 * 1024;
 /// The longest tree the boot reads and `resource_dtb` shares (OD279, T342: a 4096-hart tree is about 0.7 KiB a hart as a blob, and the host test
 /// `a_4096_hart_tree_is_read_by_the_early_boot_in_a_fraction_of_the_arena` holds it under this); a larger one is refused at boot. The one number, in `abi`.
 pub const MAX_BOOT_DTB_BYTES: usize = abi::limits::MAX_DTB_BYTES;
@@ -421,6 +419,10 @@ pub fn walk<'a>(
                     return Err(FdtError::TooBig);
                 }
                 let name = core::str::from_utf8(&rest[..len]).map_err(|_| bad)?;
+                // (the specification forbids an empty name below the root and a `/` in a name: a path made of names would not mean one node)
+                if (name.is_empty() && depth > 0) || name.contains('/') {
+                    return Err(bad);
+                }
                 at = at
                     .checked_add(4 + (len + 1).next_multiple_of(4))
                     .ok_or(bad)?;

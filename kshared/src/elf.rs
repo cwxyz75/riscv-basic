@@ -25,7 +25,7 @@ use falloc::chunkvec::ChunkVec;
 use falloc::fvec::FVec;
 use falloc::NoMemory;
 
-/// The page size the image's segments are laid out in (`kcore::frame::PAGE_SIZE`, which asserts that it is this one).
+/// The page size the image's segments are laid out in (`kcore::frame::PAGE_SIZE`, which asserts at compile time that it is this one).
 pub const PAGE_SIZE: u64 = 4096;
 
 const PT_LOAD: u32 = 1;

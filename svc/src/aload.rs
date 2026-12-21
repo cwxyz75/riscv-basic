@@ -275,11 +275,26 @@ fn create_process<E: Env>(
     }
 }
 
-/// Whether the ABI note `note` fits the running kernel `running`.
-fn abi_ok(note: Result<(u32, u32), elf::NoteError>, running: Option<(u32, u32)>) -> bool {
+/// The refusal of an image the parser could not read: a shortage of memory is a shortage (`Sys(NoMemory)`), not a bad image.
+fn elf_refusal(e: elf::ElfError) -> SpawnError {
+    match e {
+        elf::ElfError::NoMemory => SpawnError::Sys(abi::status::Status::NoMemory.code()),
+        _ => SpawnError::BadElf,
+    }
+}
+
+/// Whether the ABI note `note` fits the running kernel `running`: `AbiMismatch` if it does not (or there is none), and a shortage of memory in the
+/// reading of it is `Sys(NoMemory)`, never a mismatch.
+fn abi_ok(
+    note: Result<(u32, u32), elf::NoteError>,
+    running: Option<(u32, u32)>,
+) -> Result<(), SpawnError> {
     match (note, running) {
-        (Ok(built), Some(run)) => abi::version::compatible(built, run),
-        _ => false,
+        (Err(elf::NoteError::NoMemory), _) => {
+            Err(SpawnError::Sys(abi::status::Status::NoMemory.code()))
+        }
+        (Ok(built), Some(run)) if abi::version::compatible(built, run) => Ok(()),
+        _ => Err(SpawnError::AbiMismatch),
     }
 }
 
@@ -354,13 +369,14 @@ pub fn spawn_sync<E: Env, S: Source + ?Sized>(
         close_all(env, handles);
         Err(e)
     };
-    let Ok(parsed) = elf::parse_source(image) else {
-        return early(env, SpawnError::BadElf);
+    let parsed = match elf::parse_source(image) {
+        Ok(p) => p,
+        Err(e) => return early(env, elf_refusal(e)),
     };
     // (AC1b: before any process, VMO or mapping is made, so a refusal leaves nothing behind)
     let running = env.running_abi();
-    if !abi_ok(elf::abi_note_source(image), running) {
-        return early(env, SpawnError::AbiMismatch);
+    if let Err(e) = abi_ok(elf::abi_note_source(image), running) {
+        return early(env, e);
     }
     let proc = match create_process(env, job, startup, handles) {
         Ok(p) => p,
@@ -659,16 +675,17 @@ impl Machine {
         if let Some(at) = self.resident.take_missing() {
             return self.want_vec(env, at);
         }
-        let Ok(parsed) = parsed else {
-            return self.fail(env, SpawnError::BadElf);
+        let parsed = match parsed {
+            Ok(p) => p,
+            Err(e) => return self.fail(env, elf_refusal(e)),
         };
         let note = elf::abi_note_source(&self.resident);
         if let Some(at) = self.resident.take_missing() {
             return self.want_vec(env, at);
         }
         let running = env.running_abi();
-        if !abi_ok(note, running) {
-            return self.fail(env, SpawnError::AbiMismatch);
+        if let Err(e) = abi_ok(note, running) {
+            return self.fail(env, e);
         }
         // (the header, the tables and the note are checked: nothing of them is kept)
         self.resident = Resident::new(0);
