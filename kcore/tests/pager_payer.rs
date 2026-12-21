@@ -956,7 +956,7 @@ fn a_search_that_is_capped_says_so() {
 /// STR6 fourth re-review F1: a writer's pages all go in an **earlier slice** of a big VMO's drain, and the last slice credits nothing at that level. The slice that removes the (VMO, payer) entry is the
 /// ending credit (it is the event a writer that picked the entry sleeps for): every writer linked is owed a wake there, not the one page.
 ///
-/// Mutation check: apply `all` whatever `removed` says (or make the slices ordinary credits): `owed` is 1.
+/// Mutation check: make the slices ordinary credits (`DirtyRun::new()` in `drain_pages`): `owed` is 1. (`all` whatever `removed` says is caught by `a_payer_with_a_page_in_each_of_several_slices_wakes_each_writer_once`.)
 #[test]
 fn the_slice_that_removes_a_payers_entry_wakes_every_writer_waiting() {
     let pages = kcore::aspace::RANGE_STEP as u64 * 3 + 1;
@@ -976,30 +976,26 @@ fn the_slice_that_removes_a_payers_entry_wakes_every_writer_waiting() {
     assert_eq!(owed(&w, JobId::ROOT).0, 5, "five linked: five owed");
 }
 
-/// STR6 fourth re-review F2: a writer picked (V, P); a write-back's repay removed P's entry with an ordinary credit; V was released with no paid page left (no ending credit). The writer that asks V
-/// now (BAD_HANDLE) must find the entry gone (`dirty_holds`: nothing is coming for it, it looks at the charge again), and while the entry is there it is held (the drain's removal wakes it).
+/// STR6 fifth re-review: the search says which job's entry it found, and a writer that asked a VMO that ended checks **that entry** (`dirty_entry_held`: one lock take, no walk) before it sleeps for its
+/// removal. Pick, then a repay removes the entry with an ordinary credit, then the VMO is released: the entry is gone and nothing is coming for the writer (it looks at the charge again).
 #[test]
 fn the_entry_a_writer_picked_is_found_gone_after_a_repay_and_the_end() {
     let mut w = clean_file([Limits::UNLIMITED; 3], 4);
     w.put(1, Some(PAGE + 5), &[9; 10]).unwrap();
     w.put(2, Some(2 * PAGE), &[9; 10]).unwrap();
-    let (_, uid) = w.jobs.dirty_pick(w.who[1], &[]).unwrap();
-    assert!(matches!(
-        w.jobs.dirty_holds(JobId::ROOT, uid),
-        kcore::job::Search::Found(..)
-    ));
-    // (the pager writes the page back: the repay removes the entry, an ordinary credit)
+    let kcore::job::Search::Found(_, uid, job) =
+        w.jobs
+            .dirty_search(w.who[1], &[], kcore::job::DIRTY_SEARCH_STEPS)
+    else {
+        panic!("an entry");
+    };
+    assert_eq!(job, w.who[1], "the payer's own job");
+    assert!(w.jobs.dirty_entry_held(job, uid));
     w.writeback();
-    assert_eq!(
-        w.jobs.dirty_holds(JobId::ROOT, uid),
-        kcore::job::Search::None
-    );
+    assert!(!w.jobs.dirty_entry_held(job, uid), "removed by the repay");
     w.vmos.release(&mut w.mm, &mut w.jobs, w.pv.id).unwrap();
     w.vmos.drain_all(&mut w.mm, &mut w.jobs);
-    assert_eq!(
-        w.jobs.dirty_holds(JobId::ROOT, uid),
-        kcore::job::Search::None
-    );
+    assert!(!w.jobs.dirty_entry_held(job, uid));
 }
 
 /// STR6 fourth re-review F3: one ending that settles more than once (the pages alternate between two writers: a run per change of payer) owes **at most the writers linked**, not the sum.
@@ -1024,4 +1020,69 @@ fn an_ending_that_settles_many_times_owes_no_more_than_the_writers_linked() {
             "{waiters} linked: that many owed"
         );
     }
+}
+
+/// STR6 fifth re-review F3: one payer with a page in **each of several slices** of a big VMO's drain, `W` writers linked, and between the slices the wake run with the woken writers linked again at the back
+/// (so `W` are always linked): the wakes made are no more than `W` for the one entry that is removed, plus the one page each earlier slice credited.
+///
+/// Mutation check: make `dirty_sub_core` apply `all` whether or not it removed the entry (`let all = all;`): every slice owes everyone and the total is `3 W`.
+#[test]
+fn a_payer_with_a_page_in_each_of_several_slices_wakes_each_writer_once() {
+    let step = kcore::aspace::RANGE_STEP as u64;
+    let waiters = 12usize;
+    let mut w = clean_file([Limits::UNLIMITED; 3], step * 3);
+    for p in 0..3 {
+        w.put(1, Some(p * step * PAGE), &[7]).unwrap();
+    }
+    w.jobs.dirty_attach(w.who[2], 999, 0).unwrap();
+    w.jobs.dirty_add(w.who[2], 999, 1);
+    for _ in 0..waiters {
+        wait_at(&w, JobId::ROOT);
+    }
+    w.vmos.release(&mut w.mm, &mut w.jobs, w.pv.id).unwrap();
+    let mut wakes = 0usize;
+    loop {
+        let more = w
+            .vmos
+            .drain_dying(&mut w.mm, &mut w.jobs, kcore::aspace::RANGE_STEP);
+        // (the memory worker: the wake owed, in batches of eight, and each woken writer linked again at the back, so that `waiters` are linked again when the next slice credits)
+        wakes += w
+            .jobs
+            .dirty_with(JobId::ROOT, |l, _| {
+                let mut q = kcore::dirty::VecDQueue::default();
+                for i in 0..waiters {
+                    q.name(i, i as u64 + 1);
+                    q.nodes.push((i, i as u64 + 1));
+                }
+                let mut woke = 0usize;
+                loop {
+                    let mut out = [0u64; 8];
+                    let (n, more) = l.wake(&mut q, &mut out);
+                    woke += n;
+                    for t in out.iter().take(n) {
+                        let id = usize::try_from(*t).unwrap() - 1;
+                        q.rearm(id);
+                        q.nodes.push((id, *t));
+                        l.waiting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    if !more {
+                        break;
+                    }
+                }
+                woke
+            })
+            .unwrap();
+        while w.jobs.dirty_wake_pop().is_some() {}
+        if !more {
+            break;
+        }
+    }
+    assert!(
+        wakes <= waiters + 2,
+        "the removal owes everyone once, the two earlier slices a page each: {wakes}"
+    );
+    assert!(
+        wakes >= waiters,
+        "every writer is woken for the removal: {wakes}"
+    );
 }

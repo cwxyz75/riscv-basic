@@ -132,7 +132,8 @@ impl World {
                 if stale {
                     // (a wake took the node while the writer's own look found the room: the wake is passed on, as a credit of the page it was for)
                     self.credited.fetch_add(1, Ordering::SeqCst);
-                    self.wake_some(true);
+                    // (the kernel's `dirty_pass_on`: a credit of the one page it was for, not an ending)
+                    self.wake_some(false);
                 }
                 return;
             }
@@ -187,6 +188,22 @@ impl World {
         let emptied = self.level.paid.fetch_sub(1, Ordering::SeqCst) == 1;
         self.credited.fetch_add(1, Ordering::SeqCst);
         if !self.level.credited(1, emptied) || cfg!(feature = "fault-dirty-defer-drop") {
+            return None;
+        }
+        if spawn {
+            let w = self.clone();
+            Some(thread::spawn(move || w.wake_loop()))
+        } else {
+            self.wake_loop();
+            None
+        }
+    }
+
+    /// The credit of a VMO that **ends** while the count stays above 0 and no room came at this level (`dirty_sub_ending`): the count falls by one, everyone linked is owed one wake, and the wake is
+    /// another thread's (`spawn`).
+    fn end_deferred(self: &Arc<World>, spawn: bool) -> Option<thread::JoinHandle<()>> {
+        self.level.paid.fetch_sub(1, Ordering::SeqCst);
+        if !self.level.credited(1, true) {
             return None;
         }
         if spawn {
@@ -360,5 +377,33 @@ fn two_pages_whose_wakes_are_left_to_another_thread_serve_two_writers() {
         b.join().unwrap();
         d.map(|d| d.join().unwrap());
         w.check(2, 0, true);
+    });
+}
+
+/// A VMO that ends with the count staying above 0 and no room coming owes each writer linked one wake; a woken writer that finds no room links again **at the back** and sleeps, and is not woken for the
+/// same credit again (no storm: the wakes are no more than the writers linked at each of the two credits, the ending and the last page's), and the writer that waits still ends (the last page empties the
+/// count: one is served by its room, the other finds QUOTA).
+#[test]
+fn an_ending_credit_with_the_count_above_0_wakes_each_writer_once() {
+    explore(|| {
+        let w = World::new(2, 0);
+        let a = {
+            let w = w.clone();
+            thread::spawn(move || w.writer(1))
+        };
+        let b = {
+            let w = w.clone();
+            thread::spawn(move || w.writer(2))
+        };
+        let d = w.end_deferred(true);
+        w.clean();
+        a.join().unwrap();
+        b.join().unwrap();
+        d.map(|d| d.join().unwrap());
+        w.check(1, 1, false);
+        assert!(
+            w.woken.load(Ordering::SeqCst) <= 4,
+            "at most the two writers for each of the two credits"
+        );
     });
 }

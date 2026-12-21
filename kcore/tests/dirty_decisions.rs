@@ -1,7 +1,7 @@
 //! STR6 re-review: the decisions of a writer's wait that the kernel makes between its sleeps (`kcore::dirty`), as functions the host can run. The kernel's `DirtyWait::sleep` and
 //! `pager_wait_writeback` call exactly these.
 //!
-//! Mutation checks: let `settle` return `Woken` for a `Stopped` (F3), let `none_found` ignore `woken` (F4), let it answer `Quota` with nothing tried (F5), or let `window_before_pick` answer false
+//! Mutation checks: let `settle` return `Woken` for a `Stopped` (F3), let `none_found` ignore `woken`, or let `window_before_pick` answer false
 //! (F6): the test of that name fails.
 use abi::status::Status;
 use kcore::dirty::{none_found, settle, window_before_pick, Level, NoPick, VecDQueue, WbEnd};
@@ -24,25 +24,34 @@ fn a_stop_is_never_turned_into_a_wake_and_every_other_end_is() {
     assert_eq!(settle(WbEnd::Woken, false), WbEnd::Woken);
 }
 
-/// F4 and F5: with no VMO left to ask, a wake that has come is taken (never QUOTA); with VMOs set aside the writer fails QUOTA; with none tried it sleeps on its node alone (the credit that
-/// follows is certain), and never polls.
+/// STR6 fifth re-review: a writer whose search finds none sleeps **only on an event that is provably certain** (its level's count reads 0, or the entry of a VMO that ended is still held), else it looks at
+/// the charge once and then fails QUOTA; a wake that has come is always taken. In particular nothing sleeps on "a credit is surely coming" with no such evidence.
+///
+/// Mutation checks: sleep when `looked` or with no evidence (the stranding), ignore `woken`, or retry without end.
 #[test]
-fn a_search_that_finds_none_takes_a_wake_that_came_then_fails_or_sleeps() {
-    for tried in 0..9 {
-        for ended in [false, true] {
-            assert_eq!(
-                none_found(true, tried, ended),
-                NoPick::Woken,
-                "{tried} tried"
-            );
+fn a_search_that_finds_none_sleeps_only_on_a_certain_event() {
+    for zero in [false, true] {
+        for held in [false, true] {
+            for looked in [false, true] {
+                assert_eq!(none_found(true, (zero, held), looked), NoPick::Woken);
+                let want = if zero || held {
+                    NoPick::Sleep
+                } else if !looked {
+                    NoPick::Retry
+                } else {
+                    NoPick::Quota
+                };
+                assert_eq!(
+                    none_found(false, (zero, held), looked),
+                    want,
+                    "{zero} {held} {looked}"
+                );
+            }
         }
     }
-    assert_eq!(none_found(false, 1, false), NoPick::Quota);
-    assert_eq!(none_found(false, 8, false), NoPick::Quota);
-    assert_eq!(none_found(false, 0, false), NoPick::Sleep);
-    // (a VMO that ended has pages the drain will credit, and wake the writer for: QUOTA now would fail for room that is coming)
-    assert_eq!(none_found(false, 1, true), NoPick::Sleep);
-    assert_eq!(none_found(false, 8, true), NoPick::Sleep);
+    // (nothing known: one more look, then QUOTA, never a sleep)
+    assert_eq!(none_found(false, (false, false), false), NoPick::Retry);
+    assert_eq!(none_found(false, (false, false), true), NoPick::Quota);
 }
 
 /// F6: the interrupts get their turn between two searches of one wait and not before the first.

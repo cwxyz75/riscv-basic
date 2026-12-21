@@ -19,7 +19,8 @@ pub const DIRTY_SEARCH_STEPS: u32 = 1 << 16;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Search {
     /// A VMO (its place and uid).
-    Found(u64, u64),
+    /// A VMO (its place and uid) and the job whose entry it is.
+    Found(u64, u64, JobId),
     /// Nothing that is not set aside: the whole subtree was looked at.
     None,
     /// The walk met its step bound before it had looked at the whole subtree.
@@ -149,7 +150,7 @@ impl Jobs {
     /// may be above 0 for the moment a page is being recorded, or all that is left is in the VMOs of `skip`).
     pub fn dirty_pick(&self, id: JobId, skip: &[u64]) -> Option<(u64, u64)> {
         match self.dirty_search(id, skip, DIRTY_SEARCH_STEPS) {
-            Search::Found(place, uid) => Some((place, uid)),
+            Search::Found(place, uid, _) => Some((place, uid)),
             Search::None | Search::Capped => None,
         }
     }
@@ -157,17 +158,26 @@ impl Jobs {
     /// [`Jobs::dirty_pick`] that says **why** it found none: the subtree holds nothing to ask (`None`), or the walk met `max_steps` job-lock takes first (`Capped`: the writer must not read it as
     /// "wait for a credit that is certain", since it never looked at the rest).
     pub fn dirty_search(&self, id: JobId, skip: &[u64], max_steps: u32) -> Search {
-        self.dirty_walk(id, &|u| !skip.contains(&u), max_steps)
+        self.dirty_walk(id, skip, max_steps)
     }
 
-    /// Does job `id` or a job below it still hold an entry for VMO `uid` (a writer that found the VMO ended asks before it sleeps for the removal of that entry)? `Capped`: not known.
-    pub fn dirty_holds(&self, id: JobId, uid: u64) -> Search {
-        self.dirty_walk(id, &|u| u == uid, DIRTY_SEARCH_STEPS)
+    /// Does job `id` still hold an entry with pages for VMO `uid` (one lock take)? A writer that asked a VMO that ended checks the entry it picked before it sleeps for its removal: the VMO's uid is dead,
+    /// so a job index that was reused cannot hold it.
+    pub fn dirty_entry_held(&self, id: JobId, uid: u64) -> bool {
+        self.dirty_entry_held_at(id.index(), uid)
     }
 
-    fn dirty_walk(&self, id: JobId, want: &dyn Fn(u64) -> bool, max_steps: u32) -> Search {
+    /// [`Jobs::dirty_entry_held`] for the job's slot index.
+    pub fn dirty_entry_held_at(&self, index: u32, uid: u64) -> bool {
+        self.locked(JobId(index), |b| {
+            b.dirty_vmos.get(&uid).is_some_and(|e| e.1 > 0)
+        })
+        .unwrap_or(false)
+    }
+
+    fn dirty_walk(&self, id: JobId, skip: &[u64], max_steps: u32) -> Search {
         enum Step {
-            Found(u64, u64),
+            Found(u64, u64, u32),
             Child(u32),
             Done,
         }
@@ -186,9 +196,12 @@ impl Jobs {
             };
             let step = self.locked(JobId(node), |b| {
                 if !looked {
-                    if let Some((uid, e)) = b.dirty_vmos.iter().find(|(u, e)| e.1 > 0 && want(**u))
+                    if let Some((uid, e)) = b
+                        .dirty_vmos
+                        .iter()
+                        .find(|(u, e)| e.1 > 0 && !skip.contains(*u))
                     {
-                        return Step::Found(e.0, *uid);
+                        return Step::Found(e.0, *uid, node);
                     }
                 }
                 let mut f = from;
@@ -204,7 +217,7 @@ impl Jobs {
                 Step::Done
             });
             match step {
-                Some(Step::Found(place, uid)) => return Search::Found(place, uid),
+                Some(Step::Found(place, uid, job)) => return Search::Found(place, uid, JobId(job)),
                 Some(Step::Child(c)) => {
                     if let Some(top) = stack.get_mut(sp.saturating_sub(1)) {
                         *top = (node, c.saturating_add(1), true);

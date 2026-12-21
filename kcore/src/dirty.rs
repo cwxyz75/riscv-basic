@@ -226,16 +226,6 @@ impl Level {
         }
     }
 
-    fn add_owed(&self, n: u64) {
-        let mut o = self.owed.load(Ordering::SeqCst);
-        while let Err(now) =
-            self.owed
-                .compare_exchange(o, o.saturating_add(n), Ordering::SeqCst, Ordering::SeqCst)
-        {
-            o = now;
-        }
-    }
-
     /// The wake, under the level's lock: up to as many writers as pages are owed and `out` has room for are taken off the list, first come first served, marked woken, and their threads
     /// put in `out`. Returns how many, and whether pages are still owed with writers still linked (the caller calls again).
     pub fn wake<Q: DQueue + ?Sized>(&self, q: &mut Q, out: &mut [Tid]) -> (usize, bool) {
@@ -262,7 +252,7 @@ impl Level {
         let left = owed.saturating_sub(n as u64);
         let more = left > 0 && q.first().is_some();
         if more {
-            self.add_owed(left);
+            self.add_owed_up_to(left, u64::from(self.waiting.load(Ordering::SeqCst)));
         }
         (n, more)
     }
@@ -359,21 +349,29 @@ pub fn settle(r: WbEnd, woken: bool) -> WbEnd {
 pub enum NoPick {
     /// A wake has come: it is the writer's, and it charges again.
     Woken,
-    /// Every VMO that could be asked was (`tried` of them): none gives pages, QUOTA.
-    Quota,
-    /// A page is being recorded or credited, or a VMO that ended has pages to give back that its drain has not credited yet: the credit that follows is certain, so the writer sleeps on its node alone.
+    /// Sleep on the node alone: an event that is **certain** is coming for it (see [`none_found`]).
     Sleep,
+    /// Look at the charge once more (the first time only).
+    Retry,
+    /// No VMO is left to ask and no certain event is coming: QUOTA.
+    Quota,
 }
 
-/// [`NoPick`] for a search that found none, with `tried` VMOs set aside already, `ended` saying that one of them was a VMO that ended (BAD_HANDLE: its pages are credited by the drain, which
-/// wakes the writer; a writer that failed QUOTA now would fail for room that is about to come).
-pub fn none_found(woken: bool, tried: usize, ended: bool) -> NoPick {
+/// What a writer does when its search for a VMO to ask finds none (it was not woken: `woken`), by the rule of **sleeping only on an event that is provably certain**:
+///
+/// 1. the level's count reads 0 (`count_zero`): the credit that lowered it ran before the writer's read, the writer has been linked since before that, so the wake of everyone is certain;
+/// 2. the entry of a VMO that **ended** is still held by its payer (`ended_held`): its removal, in a step of the VMO's drain, wakes every writer linked;
+///
+/// Otherwise the charge is looked at once more (`looked` says it was), then QUOTA (a refusal is a plain failure: CONCURRENCY rule 4). No walk of the subtree and no guess.
+pub fn none_found(woken: bool, (count_zero, ended_held): (bool, bool), looked: bool) -> NoPick {
     if woken {
         NoPick::Woken
-    } else if tried > 0 && !ended {
-        NoPick::Quota
-    } else {
+    } else if count_zero || ended_held {
         NoPick::Sleep
+    } else if !looked {
+        NoPick::Retry
+    } else {
+        NoPick::Quota
     }
 }
 
