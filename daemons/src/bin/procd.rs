@@ -36,7 +36,7 @@
 extern crate alloc;
 
 use alloc::collections::BTreeMap;
-use falloc::{FMap, FSet, FVec, OrAbort, Reserved};
+use falloc::{FMap, FVec, OrAbort, Reserved};
 use proto::file::{self, flags, op, rights as pr, status};
 use proto::startup::Role;
 use rt::abi::signals;
@@ -116,6 +116,8 @@ struct Conn {
     key: u64,
     /// The length of the rendering this file connection was opened on (what `FSTAT` says); 0 for a directory.
     size: u64,
+    /// The number of the rendering it was opened on (0: none); when the connection closes the rendering is noted for a refusal to look at.
+    snap: u64,
 }
 
 /// What a rendering is kept in for the client that opened it: the server's handle to the VMO (the maker's), and what the opener's account was charged for it.
@@ -138,8 +140,8 @@ struct Procd {
     memd_waiters: BTreeMap<u64, (Req, FVec<u8>, Option<u64>)>,
     /// The renderings some stream outside still holds, by number (the low bits of the port key that reports their last holder going).
     snaps: FMap<u64, Snap>,
-    /// The same renderings by (account, number): a refusal for the account's limit looks at the renderings of that account's limiting subtree only.
-    by_account: FSet<(u32, u64)>,
+    /// The renderings whose connection has closed (what a refusal for `held_bytes` looks at).
+    closing: svc::Closing,
     next_snap: u64,
     ctl: u64,
     /// By pid. There is no count to limit: they come only from the shell (the control channel), one for each process it started, and
@@ -469,7 +471,9 @@ impl Procd {
         {
             Ok(b) => {
                 if self.core.reply(rq, b, handle) == Sent::Closed {
-                    while self.core.pop_closed().is_some() {}
+                    while let Some(c) = self.core.pop_closed() {
+                        self.closed(c);
+                    }
                 }
             }
             // (out of memory for a reply: a short NO_MEMORY, a header alone, and the connection lives)
@@ -489,42 +493,28 @@ impl Procd {
         let Some(s) = self.snaps.remove(&id) else {
             return;
         };
-        self.by_account.remove(&(s.account.0, id));
+        self.closing.forget(id);
         sys::handle_close(s.vmo);
         self.core.release_held(s.account, s.charged);
     }
 
-    /// An account is refused for its `held_bytes`: the renderings whose last holder has gone, and whose report has not been taken yet (the memory worker settles it a little
-    /// after the close), are given back first, as `Core::admit` ends the closed connections of a full account before it refuses. Only the renderings of the subtree of the nearest
-    /// account that has a limit are looked at, each once, and each by the count the kernel keeps (`outside`), no other.
-    fn release_unheld(&mut self, account: AccountId) {
-        let mut top = account;
-        while self
-            .core
-            .accounts()
-            .limits(top)
-            .is_ok_and(|l| l.held_bytes == u32::MAX)
-        {
-            match self.core.accounts().parent(top) {
-                Some(p) => top = p,
-                None => break,
-            }
+    /// A charge is refused for the account's `held_bytes`: the renderings whose connection has closed and whose last holder has gone, but whose report has not been taken yet
+    /// (the memory worker settles it a little after the close), are given back first, as `Core::admit` ends the closed connections of a full account before it refuses. The
+    /// list is of the closed connections' renderings only (`svc::Closing`): each is looked at once per refusal by the count the kernel keeps (`outside`), and no live
+    /// rendering is looked at, however many there are.
+    fn release_unheld(&mut self) {
+        // (the connections ended in this batch of events are handed over at its end: take them now, so that the renderings of a client that closed one and asked for another are noted)
+        while let Some(c) = self.core.pop_closed() {
+            self.closed(c);
         }
-        let mut ids: FVec<u64> = FVec::new();
-        'walk: for a in self.core.accounts().subtree(top) {
-            for &(_, id) in self.by_account.range((a.0, 0)..=(a.0, u64::MAX)) {
-                let Some(s) = self.snaps.get(&id) else {
-                    continue;
-                };
+        let snaps = &self.snaps;
+        let ids = self.closing.take_unheld(|id| {
+            snaps.get(&id).is_some_and(|s| {
                 let mut buf = [0u8; rt::abi::info::VmoInfo::BYTES];
-                if sys::object_get_info(s.vmo, rt::abi::info::VMO, &mut buf).status == 0
+                sys::object_get_info(s.vmo, rt::abi::info::VMO, &mut buf).status == 0
                     && rt::abi::info::VmoInfo::from_bytes(&buf).outside == 0
-                    && ids.try_push(id).is_err()
-                {
-                    break 'walk;
-                }
-            }
-        }
+            })
+        });
         for &id in ids.iter() {
             self.snapshot_released(id);
         }
@@ -532,7 +522,7 @@ impl Procd {
 
     /// The rendering of `target`, made once for a connection `account` opens: written into a VMO, charged to `account`, and given as a read-only stream over a view
     /// of it. The length and the stream. A shortage (heap, the account's `held_bytes`, the machine) is a plain failure with nothing left behind.
-    fn snapshot(&mut self, target: Node, account: AccountId) -> Result<(u64, u64), i32> {
+    fn snapshot(&mut self, target: Node, account: AccountId) -> Result<(u64, u64, u64), i32> {
         let nomem = rt::abi::status::Status::NoMemory.code();
         let Some(text) = self.render(target) else {
             return Err(nomem);
@@ -542,10 +532,9 @@ impl Procd {
         let bytes = len.div_ceil(PAGE).max(1) * PAGE;
         let charged = u32::try_from(bytes).map_err(|_| nomem)?;
         self.snaps.reserve(1).map_err(|_| nomem)?;
-        self.by_account.reserve(1).map_err(|_| nomem)?;
         let mut charge = self.core.accounts().charge_held(account, charged);
         if matches!(charge, Err(svc::Refuse::Quota)) {
-            self.release_unheld(account);
+            self.release_unheld();
             charge = self.core.accounts().charge_held(account, charged);
         }
         match charge {
@@ -569,7 +558,6 @@ impl Procd {
                         },
                     )
                     .reserved();
-                self.by_account.insert_reserved((account.0, id)).reserved();
                 // (bound last: the level of NO_HOLDERS is down while the stream holds the file, and the report comes once, when its last holder leaves)
                 let b = sys::port_bind_flags(
                     self.core.port(),
@@ -580,13 +568,12 @@ impl Procd {
                 );
                 if b.status != 0 {
                     self.snaps.remove(&id);
-                    self.by_account.remove(&(account.0, id));
                     sys::handle_close(stream);
                     sys::handle_close(vmo);
                     self.core.release_held(account, charged);
                     return Err(b.status);
                 }
-                Ok((len as u64, stream))
+                Ok((len as u64, stream, id))
             }
             Err(st) => {
                 self.core.release_held(account, charged);
@@ -777,6 +764,9 @@ impl Service for Procd {
     }
 
     fn closed(&mut self, conn: Conn) {
+        if conn.snap != 0 {
+            self.closing.note(conn.snap);
+        }
         if let Some((_, _, Some(ep))) = self.memd_waiters.remove(&conn.key) {
             sys::handle_close(ep);
         }
@@ -877,16 +867,16 @@ impl Procd {
                     return self.send(rq, txid, refused(e), 0, &[]);
                 }
                 // a file is rendered now, once, for the connection (a directory, and a connection that may not read, have no text)
-                let (size, stream) = if !target.is_dir() && req.rights & pr::READ != 0 {
+                let (size, stream, snap) = if !target.is_dir() && req.rights & pr::READ != 0 {
                     match self.snapshot(target, account) {
-                        Ok((size, stream)) => (size, Some(stream)),
+                        Ok((size, stream, snap)) => (size, Some(stream), snap),
                         Err(st) => {
                             sys::handle_close(ep);
                             return self.send(rq, txid, st, 0, &[]);
                         }
                     }
                 } else {
-                    (0, None)
+                    (0, None, 0)
                 };
                 match self.core.try_add_conn(
                     ep,
@@ -896,6 +886,7 @@ impl Procd {
                         rights: req.rights,
                         key: 0,
                         size,
+                        snap,
                     },
                 ) {
                     Ok(k) => {
@@ -973,6 +964,7 @@ impl Procd {
                         rights: req.rights,
                         key: 0,
                         size: 0,
+                        snap: 0,
                     },
                 ) {
                     Ok(k) => {
@@ -1101,7 +1093,7 @@ pub fn app_main() -> i32 {
         memd_figures: None,
         memd_waiters: BTreeMap::new(),
         snaps: FMap::new(),
-        by_account: FSet::new(),
+        closing: svc::Closing::new(),
         next_snap: 1,
         ctl,
         entries: BTreeMap::new(),
@@ -1116,6 +1108,7 @@ pub fn app_main() -> i32 {
             rights: pr::READ | pr::ENUMERATE,
             key: 0,
             size: 0,
+            snap: 0,
         },
     ) else {
         return 5;

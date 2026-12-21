@@ -17,6 +17,7 @@
 pub mod accounts;
 pub mod aload;
 pub mod aread;
+pub mod closing;
 pub mod conns;
 pub mod cookies;
 pub mod directory;
@@ -29,6 +30,7 @@ pub mod watch;
 pub use accounts::{
     AccountId, Accounts, Limits, Subtree, ACCOUNT_BYTES, DEFAULT_LIMITS, MAX_ACCOUNT_DEPTH, ROOT,
 };
+pub use closing::Closing;
 pub use conns::{conn_bytes, fmap_entry_bytes, ConnTable, Held};
 pub use cookies::{CookieBegin, CookieTable};
 pub use directory::{Directory, Gone, Lookup, Pass, Pending, Route, Sent, View};
