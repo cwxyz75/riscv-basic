@@ -73,6 +73,7 @@ File and line references are to commit 1c1cfc87 (2026-12-20); find the named fun
 | STR11 | The old paths go: `rt::direct`, the state page, `APPEND`, `DATA_VMO`, the shared-offset slots | STR10, STR12 |
 | STR12 | procd renders each `/proc` file once, at open | STR9 |
 | STR13 | Real `fcntl` and `flock` locks | STR9 |
+| STR14 | Kernel: a hold is a node of the donation graph, so a queued waiter's change of priority reaches its holder (D23 rule B, OD444) | STR1 |
 
 **Order.** STR1, then STR2, STR3 and STR7 in parallel with STR8; STR4, STR5, STR6 in turn. STR9 lands before fsd, so the stream calls meet
 real programs before the dirty trap exists.
