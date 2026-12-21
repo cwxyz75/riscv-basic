@@ -153,7 +153,9 @@ fn the_last_close_of_a_files_holders_does_not_depend_on_how_many_files_there_are
                 .set_content_size_step(&mut mm, &mut jobs, id.id, 0, 1, &mut at)
                 .unwrap()
             {}
-            assert!(vmos.file_claim(id.id, ObjId::from_words([n + 1, 0]).unwrap()));
+            assert!(vmos
+                .file_claim(id.id, ObjId::from_words([n + 1, 0]).unwrap())
+                .is_some());
             assert!(vmos.file_out_add(id.id, Hold::NONE));
             id
         };
@@ -177,4 +179,97 @@ fn the_last_close_of_a_files_holders_does_not_depend_on_how_many_files_there_are
             "{others} other files: the close visited a map entry"
         );
     }
+}
+
+/// STR15: the note names the file, not the maker. A maker dies with a note queued; a new object claims the file; the last holder goes: **one** note serves the new maker (the unclaim leaves the note's bit, so the last
+/// close posts none of its own), `take_holders` names the maker as it is when the note is taken, and the level rises on it. A note taken while the file has no maker is passed over and clears its bit, so that
+/// the next maker is told. (Negative control `fault-holders-unclaim-clears-pending`: the unclaim clears the bit, and the second close posts a second note.)
+#[test]
+fn a_note_queued_under_a_dead_maker_serves_the_next_one() {
+    use kcore::aspace::Hold;
+    use kcore::ipc::vmo_obj;
+    use kcore::object::ObjId;
+    let mut jobs = Jobs::new();
+    let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let mut vmos = Vmos::new();
+    let mut mm = Mm {
+        db: FrameDb::new(4000, 200_000),
+        mem: FakeMem::default(),
+    };
+    vmos.reserve_one().unwrap();
+    let id = vmos
+        .create_in(&mut jobs, 1, job, vmos.host_uids(1))
+        .unwrap();
+    let mut at = FileAt::NEW;
+    while !vmos
+        .set_content_size_step(&mut mm, &mut jobs, id.id, 0, 1, &mut at)
+        .unwrap()
+    {}
+    let (a, b) = (
+        ObjId::from_words([1, 0]).unwrap(),
+        ObjId::from_words([2, 0]).unwrap(),
+    );
+    // (a size claims nothing; the maker is the first claim, which reads the count its own section sees)
+    assert_eq!(vmos.file_server(id.id), None);
+    assert!(vmos.file_out_add(id.id, Hold::NONE));
+    assert_eq!(vmos.file_claim(id.id, a), Some(1));
+    assert_eq!(vmos.file_claim(id.id, b), None, "one maker a file");
+    // (the last holder goes: a note is queued for the maker; then the maker's object is destroyed with the note still queued)
+    vmos.file_out_drop(id.id, Hold::NONE);
+    assert_eq!(vmos.file_notes_queued(id.id), 1);
+    vmos.file_unclaim(id.id);
+    assert_eq!(vmos.file_server(id.id), None);
+    assert_eq!(
+        vmos.file_notes_queued(id.id),
+        1,
+        "the unclaim leaves the note"
+    );
+    // (a new maker claims, reads 0 and is up at once; a holder comes and goes: no second note, the first still serves)
+    assert_eq!(vmos.file_claim(id.id, b), Some(0));
+    let mut flags = 0u8;
+    kcore::holders::claim(&mut flags, 0);
+    assert_ne!(flags & vmo_obj::NO_HOLDERS, 0);
+    assert!(vmos.file_out_add(id.id, Hold::NONE));
+    kcore::holders::settle(&mut flags, || vmos.file_outside(id.id), false);
+    assert_eq!(
+        flags & vmo_obj::NO_HOLDERS,
+        0,
+        "the holder lowers the level"
+    );
+    vmos.file_out_drop(id.id, Hold::NONE);
+    assert_eq!(
+        vmos.file_notes_queued(id.id),
+        1,
+        "one note for the file, whatever the deaths and claims"
+    );
+    let (v, o) = vmos.take_holders().expect("the note serves the new maker");
+    assert_eq!((v.id, o), (id.id, b));
+    kcore::holders::settle(&mut flags, || vmos.file_outside(id.id), true);
+    assert_ne!(
+        flags & vmo_obj::NO_HOLDERS,
+        0,
+        "the level rises on the new maker"
+    );
+    assert!(vmos.take_holders().is_none());
+    // (a note taken while the file has no maker is passed over, and its bit is clear: the next maker is told)
+    assert!(vmos.file_out_add(id.id, Hold::NONE));
+    vmos.file_out_drop(id.id, Hold::NONE);
+    assert_eq!(vmos.file_notes_queued(id.id), 1);
+    vmos.file_unclaim(id.id);
+    assert!(
+        vmos.take_holders().is_none(),
+        "no maker: the note is passed over"
+    );
+    assert_eq!(vmos.file_claim(id.id, a), Some(0));
+    assert!(vmos.file_out_add(id.id, Hold::NONE));
+    vmos.file_out_drop(id.id, Hold::NONE);
+    assert_eq!(
+        vmos.file_notes_queued(id.id),
+        1,
+        "the bit was cleared by the pop: the next last close posts"
+    );
+    assert_eq!(
+        vmos.take_holders().map(|(v, o)| (v.id, o)),
+        Some((id.id, a))
+    );
 }

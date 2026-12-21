@@ -13,6 +13,8 @@ pub struct Vmo {
     /// The content size and the pager key of a VMO that streams are made over (`attach_stream`).
     pub content: Option<usize>,
     pub key: Option<u64>,
+    /// The file's maker is claimed (`attach_stream`: `vmo_create_maker`, STR15): once, and a size alone does not claim.
+    pub maker: bool,
 }
 
 #[derive(Default)]
@@ -50,6 +52,7 @@ impl Vmos for Fake {
             pages: (0..bytes / PAGE).map(|_| None).collect(),
             content: None,
             key: None,
+            maker: false,
         }));
         Ok(self.vmos.len() - 1)
     }
@@ -134,12 +137,14 @@ impl Vmos for Fake {
         assert!(self.vmos[v].take().is_some(), "closed twice");
     }
 
-    fn attach_stream(&mut self, v: &usize, key: u64, len: usize) -> Result<(), StoreError> {
+    fn attach_stream(&mut self, v: &mut usize, key: u64, len: usize) -> Result<(), StoreError> {
         let vmo = self.vmos[*v].as_mut().expect("a closed VMO");
         assert!(vmo.content.is_none(), "attached twice");
+        assert!(!vmo.maker, "claimed twice");
         assert!(len <= vmo.size, "a content size past the VMO");
         vmo.content = Some(len);
         vmo.key = Some(key);
+        vmo.maker = true;
         Ok(())
     }
 

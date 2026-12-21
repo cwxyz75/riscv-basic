@@ -238,42 +238,123 @@ pub fn set_flags_in<M: PhysMem>(
     }
 }
 
-/// The VMO a `vmo_set_content_size` names, its object's id and flags (`ipc::vmo_obj`): BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED for no RESIZE.
+/// The VMO a `vmo_set_content_size` names: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED for no RESIZE. (A size claims nothing, STR15.)
 pub fn content_vmo(
     objs: &Kobjs,
     handles: &dyn kcore::hview::Lookup,
     h: Handle,
-) -> Result<(VmoRef, kcore::object::ObjId, u8), Status> {
+) -> Result<VmoRef, Status> {
     ipc::vmo_object_of(objs.registry_for_call(), handles, h, VmoRights::RESIZE)
-        .map(|(v, o, f, _)| (v, o, f))
+        .map(|(v, _, _, _)| v)
 }
 
-/// The first `vmo_set_content_size` of an object that is not a view makes it the **maker** of the file (STR7): the object carries the level NO_HOLDERS, up while no view, stream, mapping, PRIVATE
-/// child or read request made from a view is alive. Under the object's `OBJ`, in one take: the claim in the VMO's file record (one maker a file) and the flags of the object, with the level
-/// set to the count read there. A view, an object that is the maker already and an object that is gone change nothing. Run after the size is set (a file record is there), with no lock held.
+/// The claim (STR15): `obj`, an object of VMO `vmo` that is made and **not yet published** (no handle names it, so nothing can race it with a second claim or a close), becomes the **maker** of the
+/// file: the one place a file gets a maker (`pager_create_vmo` with FILE, `vmo_create_maker`). Under the object's `OBJ`, in one take: in **one section of the family**, the claim in the file's record
+/// (`Vmos::file_claim`: a file record, and no maker) and the count of holders outside read there; then SERVER on the object's flags and the level NO_HOLDERS made to match that count
+/// (`kcore::holders::claim`). BAD_STATE (nothing changed) if the VMO has no file record or the file has a maker. Run with no `OBJ0`, from the caller's own `HT` (`HT`, `OBJ`, `VMO`).
 #[inline(never)]
-pub fn claim_maker<M: PhysMem>(
+pub fn claim<M: PhysMem>(
     objs: &mut Kobjs,
     mem: &mut dyn MemAccess<M>,
-    (vmo, obj, flags): (VmoRef, kcore::object::ObjId, u8),
-) {
-    if flags & (ipc::vmo_obj::VIEW | ipc::vmo_obj::SERVER) != 0 {
-        return;
-    }
+    vmo: VmoRef,
+    obj: kcore::object::ObjId,
+) -> Result<(), Status> {
+    let mut claimed = false;
     ipc::vmo_flags_settled(&mut objs.view(), obj, |fl| {
         if *fl & (ipc::vmo_obj::VIEW | ipc::vmo_obj::SERVER) != 0 {
             return false;
         }
-        if !mem.fam(vmo).vmos.file_claim(vmo.id, obj) {
-            mem.end();
-            return false;
-        }
-        *fl |= ipc::vmo_obj::SERVER;
-        let n = mem.fam(vmo).vmos.file_outside(vmo.id);
+        let n = mem.fam(vmo).vmos.file_claim(vmo.id, obj);
         mem.end();
-        kcore::holders::settle(fl, || n, false);
+        let Some(n) = n else {
+            return false;
+        };
+        kcore::holders::claim(fl, n);
+        claimed = true;
         true
     });
+    if claimed {
+        Ok(())
+    } else {
+        Err(Status::BadState)
+    }
+}
+
+/// `vmo_create_maker(vmo, job) -> maker` (STR15): a new object on the same VMO, made the file's maker, its handle carrying the source's rights and WAIT, charged to `job` (0: the caller's own) as one object and no
+/// page; it holds one reference on the VMO. BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (no RESIZE or no DUPLICATE; a view), the job's errors (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED, QUOTA), BAD_STATE (the VMO has no
+/// content size; the file has a maker whose object is not destroyed), QUOTA, NO_MEMORY. Nothing is made on an error. In order: the handle and the job; the pre-check in one section of the family (so the BAD_STATE
+/// comes before any charge); the object, made with no handle (`vmo_object_make`); the claim, which looks again (a claim that lost a race unmakes the object and answers BAD_STATE); the handle's publication.
+#[inline(never)]
+pub fn create_maker_in<M: PhysMem>(
+    objs: &mut Kobjs,
+    (handles, job): (&klock::htcell::HtCell, JobId),
+    mem: &mut dyn MemAccess<M>,
+    a: &[u64; 6],
+) -> Result<Handle, Status> {
+    let (vmo, _, flags, have) = ipc::vmo_object_of(
+        objs.registry_for_call(),
+        handles,
+        Handle(a[0]),
+        VmoRights::RESIZE | Rights::DUPLICATE,
+    )?;
+    // (a view is outside by definition and is never a maker, whatever rights it was given)
+    if flags & ipc::vmo_obj::VIEW != 0 {
+        return Err(Status::AccessDenied);
+    }
+    let payer = crate::payer_admit(
+        objs.registry_for_call(),
+        handles,
+        job,
+        mem.ledger(),
+        (a[1], abi::deny::VMO),
+    )?;
+    maker_precheck(mem, vmo)?;
+    let rights = Rights(have.0 | Rights::WAIT.0);
+    maker_made(objs, handles, mem, vmo, (rights, payer))
+}
+
+/// `create_maker_in`'s pre-check, in one section of the VMO's family: a file record (a content size) and no maker. A frame of its own (KT13).
+#[inline(never)]
+fn maker_precheck<M: PhysMem>(mem: &mut dyn MemAccess<M>, vmo: VmoRef) -> Result<(), Status> {
+    let r = match mem.fam(vmo).vmos.file_claimable(vmo.id) {
+        Some(true) => Ok(()),
+        Some(false) | None => Err(Status::BadState),
+    };
+    mem.end();
+    r
+}
+
+/// `create_maker_in`'s end: the reference on the VMO, the object made with no handle, the claim, then the handle. Nothing is left on a refusal. A frame of its own (KT13).
+#[inline(never)]
+fn maker_made<M: PhysMem>(
+    objs: &mut Kobjs,
+    handles: &klock::htcell::HtCell,
+    mem: &mut dyn MemAccess<M>,
+    vmo: VmoRef,
+    (rights, payer): (Rights, kcore::job::Payer),
+) -> Result<Handle, Status> {
+    mem.fam(vmo)
+        .vmos
+        .retain(vmo.id)
+        .map_err(|_| Status::BadHandle)?;
+    // (the section ends before the object is made: `OBJ` before `VMO`)
+    mem.end();
+    let mut quota = Quota::new(mem.ledger(), payer);
+    let obj = match ipc::vmo_object_make(objs, handles.held_mut(), vmo, &mut quota) {
+        Ok(o) => o,
+        Err(e) => {
+            let f = mem.fam(vmo);
+            let _ = f.vmos.release(f.mm, f.jobs, vmo.id);
+            mem.end();
+            return Err(e);
+        }
+    };
+    if let Err(e) = claim(objs, mem, vmo, obj) {
+        // (a claim that lost a race since the pre-check: the object, its charge and its reference go; no handle was published)
+        objs.release(obj);
+        return Err(e);
+    }
+    Ok(ipc::object_publish(objs, handles.held_mut(), obj, rights))
 }
 
 /// `vmo_create_view(vmo, rights, job) -> view` (STR7, OD396): a second object on the same VMO, its handle carrying `rights` (`Rights::SAME`: the source's), charged to `job` as one object and no page.

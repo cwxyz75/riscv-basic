@@ -39,8 +39,8 @@ pub struct FileRec {
     streams: crate::fmap::FMap<u64, crate::fbox::FBox<StreamRec>>,
     /// The key of the next stream (a number is never used for another stream of this file).
     next_key: u64,
-    /// The object of the file's maker (STR7), which carries the level NO_HOLDERS (`ipc::vmo_obj::SERVER`): `None` until the maker's first `vmo_set_content_size` claims it
-    /// (`Vmos::file_claim`) and after its object is destroyed (`Vmos::file_unclaim`).
+    /// The object of the file's maker (STR7), which carries the level NO_HOLDERS (`ipc::vmo_obj::SERVER`): `None` until a claim (`Vmos::file_claim`: `pager_create_vmo` with FILE at creation, `vmo_create_maker`
+    /// after: STR15) and after its object is destroyed (`Vmos::file_unclaim`).
     server: Option<crate::object::ObjId>,
     /// The holders outside the maker (STR7, OD396): view objects, streams made from a view, regions mapped through a view, PRIVATE children made from a view and read requests made from
     /// a view. The maker's own object and streams are not counted. Changed under the family's lock, in the section that makes or ends the holder.
@@ -1128,35 +1128,64 @@ impl Vmos {
         self.file_counts(id).map(|c| c.0)
     }
 
+    /// Whether file `id` can be claimed: `Some(true)` for a file with no maker, `Some(false)` with one, `None` for a VMO that is gone or has no file record (no content size). A look, for the claimer's pre-check (STR15).
+    pub fn file_claimable(&self, id: u64) -> Option<bool> {
+        Some(self.vmo(id)?.file.as_deref()?.server.is_none())
+    }
+
     /// The object of the file's maker, if one has claimed it (`None`: gone, no file, or no claim).
     pub fn file_server(&self, id: u64) -> Option<crate::object::ObjId> {
         self.vmo(id)?.file.as_deref()?.server
     }
 
-    /// The object `obj` is the file's maker, if no object is yet (`false` otherwise: the VMO has no file record, or a maker). Done under `obj`'s `OBJ`, which sets the flag in the object's
-    /// body in the same take (`ipc::vmo_flags_settled`).
-    pub fn file_claim(&mut self, id: u64, obj: crate::object::ObjId) -> bool {
-        let Some(mut v) = Self::vmo_in(&mut self.slots, id) else {
-            return false;
-        };
-        match v.file.as_deref_mut() {
-            Some(f) if f.server.is_none() => {
-                f.server = Some(obj);
-                true
-            }
-            _ => false,
+    /// The object `obj` is the file's maker, if no object is yet: the holders outside it **read in the same section** (STR15). `None` (nothing changed) for a VMO that is gone, has no file
+    /// record, or has a maker. Done under `obj`'s `OBJ`, which sets the flag in the object's body and settles its level from the count returned, in the same take (`ksys::stream::claim`).
+    ///
+    /// Negative control `fault-holders-claim-no-read` (`holders_loom` must fail with it) is in `holders::claim`, which raises the level from this count.
+    pub fn file_claim(&mut self, id: u64, obj: crate::object::ObjId) -> Option<u32> {
+        let mut v = Self::vmo_in(&mut self.slots, id)?;
+        let f = v.file.as_deref_mut()?;
+        if f.server.is_some() {
+            return None;
         }
+        f.server = Some(obj);
+        Some(f.outside)
     }
 
-    /// The maker's object was destroyed (the caller saw `vmo_obj::SERVER` in its body, which only the object that claimed the file carries): the file has none (no note is posted from now on).
-    /// Done from the object's cleanup, with no lock held.
+    /// The maker's object was destroyed (the caller saw `vmo_obj::SERVER` in its body, which only the object that claimed the file carries): the file has none, and no note is posted from now
+    /// on. Done from the object's cleanup, with no lock held. **`server` is cleared only by the destruction of the object it names** (SERVER is set only by a claim, a claim needs `server` to be `None`,
+    /// so a destroyed object with SERVER is the current maker: ST5), which is why no object is named. A note already queued stays: `pending` is the queue's, not the maker's (the next maker is served by it).
+    ///
+    /// Negative control `fault-holders-unclaim-clears-pending` (the model's "never two notes for one file" must fail with it): the unclaim clears `pending` as it did before STR15.
     pub fn file_unclaim(&mut self, id: u64) {
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
             if let Some(f) = v.file.as_deref_mut() {
+                debug_assert!(
+                    f.server.is_some(),
+                    "a maker's object went and the file has none"
+                );
                 f.server = None;
-                f.pending = false;
+                if cfg!(feature = "fault-holders-unclaim-clears-pending") {
+                    f.pending = false;
+                }
             }
         }
+    }
+
+    /// The notes queued for file `id` (the host tests': at most one, whatever sequence of claims and deaths).
+    pub fn file_notes_queued(&self, id: u64) -> usize {
+        let Some(uid) = self.vmo(id).map(|v| v.uid) else {
+            return 0;
+        };
+        self.released
+            .iter()
+            .filter(|&&(i, u)| i == id && u == uid)
+            .count()
+    }
+
+    /// The notes queued and the room for them (the host tests': never more than the room).
+    pub fn file_notes_room(&self) -> (usize, usize) {
+        (self.released.len(), self.released.capacity())
     }
 
     /// One more holder outside the maker (STR7: a view, a stream made from a view, a read request made from one): counted, with `exec_out` and `write_out` as `h` says. `false` (nothing
@@ -1195,7 +1224,6 @@ impl Vmos {
     /// memory worker settles the maker's level NO_HOLDERS (`take_holders`) after the family's section, under the maker's `OBJ`.
     pub(super) fn file_note(&mut self, id: u64) {
         let uid;
-        let server;
         {
             let Some(mut v) = Self::vmo_in(&mut self.slots, id) else {
                 return;
@@ -1204,13 +1232,9 @@ impl Vmos {
             let Some(f) = v.file.as_deref_mut() else {
                 return;
             };
-            let Some(obj) = f.server else {
-                return;
-            };
-            if f.outside != 0 || f.pending {
+            if f.server.is_none() || f.outside != 0 || f.pending {
                 return;
             }
-            server = obj;
             f.pending = true;
         }
         if self.released.len() == self.released.capacity() && self.released.try_reserve(1).is_err()
@@ -1224,13 +1248,14 @@ impl Vmos {
             }
             return;
         }
-        self.released.push((id, uid, server));
+        self.released.push((id, uid));
     }
 
-    /// The next file whose maker is to be told that nothing outside holds it (STR7): the VMO and the maker's object, with the note's bit cleared **now**, so that the next last end posts
-    /// again. The caller ends the family's section, takes the maker's `OBJ` and settles NO_HOLDERS from `file_outside` read there. A note for a VMO that went, or whose maker went, is passed over.
+    /// The next file whose maker is to be told that nothing outside holds it (STR7): the VMO and the **current** maker's object, with the note's bit cleared **now** (on every pop, before the maker is looked
+    /// at: a file with none is passed over, and its bit must not stay set, or no later maker would be told), so that the next last end posts again. The note names the file, not the maker (STR15): one queued
+    /// under a maker that has died serves the next. The caller ends the family's section, takes the maker's `OBJ` and settles NO_HOLDERS from `file_outside` read there. A note for a VMO that went is passed over.
     pub fn take_holders(&mut self) -> Option<(VmoRef, crate::object::ObjId)> {
-        while let Some((id, uid, obj)) = self.released.pop() {
+        while let Some((id, uid)) = self.released.pop() {
             let Some(mut v) = Self::vmo_in(&mut self.slots, id).filter(|v| v.uid == uid) else {
                 continue;
             };
@@ -1238,7 +1263,7 @@ impl Vmos {
                 continue;
             };
             f.pending = false;
-            if f.server == Some(obj) {
+            if let Some(obj) = f.server {
                 return Some((VmoRef { id, uid }, obj));
             }
         }

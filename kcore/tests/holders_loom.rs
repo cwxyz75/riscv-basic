@@ -12,6 +12,10 @@
 //! section that adds it and is refused at 0 (the view's close came first: BAD_HANDLE); it never raises the count from 0, so it never needs a settle. Negative control (must FAIL):
 //! `--features fault-holders-derived-unchecked`, an add that does not look at the count, which leaves the level up over a mapping that holds the file.
 //!
+//! **STR15: the claim** (`kcore::holders::claim`, with the count its own section of the family read, under the new maker's `OBJ`) is one more participant, in two scenarios (`run_claim_close`, `run_claim_view`):
+//! a claim racing the last close of a view, and a claim racing a new view. The level ends true to the count in every interleaving. Negative control (must FAIL): `--features fault-holders-claim-no-read`, a claim
+//! that raises the level without using the count, which leaves it up over a view that was made first.
+//!
 //!   RUSTFLAGS="--cfg loom"    cargo test -p kcore --release --test holders_loom --target-dir target/loom
 //!   RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test holders_loom --target-dir target/shuttle
 #![cfg(any(loom, shuttle))]
@@ -221,4 +225,176 @@ fn a_mapping_racing_the_last_views_close_is_refused_or_keeps_the_level_down() {
 #[test]
 fn a_mapping_racing_the_last_views_close_is_refused_or_keeps_the_level_down() {
     shuttle::check_random(run_derived, 5000);
+}
+
+/// The family's side of the claim scenarios: the count, the maker's claim (`FileRec::server`), the note's bit and its queue.
+struct Fam3 {
+    outside: u32,
+    server: bool,
+    pending: bool,
+    notes: u32,
+}
+
+struct World3 {
+    obj: Mutex<u8>,
+    family: Mutex<Fam3>,
+}
+
+/// `Vmos::file_claim` under the new maker's `OBJ`, the family's section inside the take, then `holders::claim` from the count that section read: whether the claim succeeded.
+fn claim_it(w: &World3) -> bool {
+    let mut fl = w.obj.lock().unwrap();
+    let n = {
+        let mut f = w.family.lock().unwrap();
+        if f.server {
+            return false;
+        }
+        f.server = true;
+        f.outside
+    };
+    kcore::holders::claim(&mut fl, n);
+    true
+}
+
+/// `file_out_drop`'s note: posted when the count reached 0 under a maker and none is queued.
+fn drop_one3(w: &World3) {
+    let mut f = w.family.lock().unwrap();
+    f.outside -= 1;
+    if f.outside == 0 && f.server && !f.pending {
+        f.pending = true;
+        f.notes += 1;
+    }
+}
+
+/// The memory worker's pass (`take_holders`: the bit is cleared on every pop; a file with no maker is passed over; then the maker's level is settled from the count read under `OBJ`).
+fn drain3(w: &World3) {
+    loop {
+        let served = {
+            let mut f = w.family.lock().unwrap();
+            if f.notes == 0 {
+                return;
+            }
+            f.notes -= 1;
+            f.pending = false;
+            f.server
+        };
+        if served {
+            let mut fl = w.obj.lock().unwrap();
+            settle(
+                &mut fl,
+                || {
+                    let n = w.family.lock().unwrap().outside;
+                    Some(n)
+                },
+                true,
+            );
+        }
+    }
+}
+
+fn level_is_true(w: &World3, what: &str) {
+    let (n, server) = {
+        let f = w.family.lock().unwrap();
+        (f.outside, f.server)
+    };
+    assert!(server, "{what}: the claim succeeded");
+    let fl = *w.obj.lock().unwrap();
+    assert_eq!(fl & vmo_obj::SERVER, vmo_obj::SERVER, "{what}");
+    assert_eq!(
+        fl & vmo_obj::NO_HOLDERS != 0,
+        n == 0,
+        "{what}: the level is up exactly when nothing outside holds the file (count {n})"
+    );
+}
+
+/// A claim racing the last close of the one view: the close's section first (no maker: no note; the claim reads 0 and raises the level), or the claim's first (the close posts a note, and the worker settles it).
+fn run_claim_close() {
+    let w = Arc::new(World3 {
+        obj: Mutex::new(0),
+        family: Mutex::new(Fam3 {
+            outside: 1,
+            server: false,
+            pending: false,
+            notes: 0,
+        }),
+    });
+    let closer = {
+        let w = w.clone();
+        thread::spawn(move || drop_one3(&w))
+    };
+    let claimer = {
+        let w = w.clone();
+        thread::spawn(move || assert!(claim_it(&w)))
+    };
+    closer.join().unwrap();
+    // (the memory worker, some time after the closer's section, while the claimer may be anywhere)
+    drain3(&w);
+    claimer.join().unwrap();
+    drain3(&w);
+    level_is_true(&w, "a claim and the last close");
+}
+
+/// A claim racing a new view (the count 0 to 1): the view's section first (it reads no maker and settles nobody; the claim reads 1 and lowers the level), or the claim's first (the view reads the maker and settles).
+fn run_claim_view() {
+    let w = Arc::new(World3 {
+        obj: Mutex::new(0),
+        family: Mutex::new(Fam3 {
+            outside: 0,
+            server: false,
+            pending: false,
+            notes: 0,
+        }),
+    });
+    let creator = {
+        let w = w.clone();
+        thread::spawn(move || {
+            // (`vmo_create_view`: counted in its section, which says whether a maker is there; the maker's level is settled after it)
+            let maker = {
+                let mut f = w.family.lock().unwrap();
+                f.outside += 1;
+                f.server
+            };
+            if maker {
+                let mut fl = w.obj.lock().unwrap();
+                settle(
+                    &mut fl,
+                    || {
+                        let n = w.family.lock().unwrap().outside;
+                        Some(n)
+                    },
+                    false,
+                );
+            }
+        })
+    };
+    let claimer = {
+        let w = w.clone();
+        thread::spawn(move || assert!(claim_it(&w)))
+    };
+    creator.join().unwrap();
+    claimer.join().unwrap();
+    level_is_true(&w, "a claim and a new view");
+}
+
+#[cfg(loom)]
+#[test]
+fn a_claim_racing_the_last_close_of_a_view_leaves_the_level_true_to_the_count() {
+    loom::model(run_claim_close);
+}
+
+#[cfg(shuttle)]
+#[test]
+fn a_claim_racing_the_last_close_of_a_view_leaves_the_level_true_to_the_count() {
+    shuttle::check_random(run_claim_close, 5000);
+}
+
+#[cfg(loom)]
+#[test]
+fn a_claim_racing_a_new_view_leaves_the_level_true_to_the_count() {
+    loom::model(run_claim_view);
+}
+
+#[cfg(shuttle)]
+#[test]
+fn a_claim_racing_a_new_view_leaves_the_level_true_to_the_count() {
+    shuttle::check_random(run_claim_view, 5000);
 }

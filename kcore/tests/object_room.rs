@@ -276,3 +276,28 @@ fn the_object_cap_refuses_a_view_and_makes_nothing() {
     assert_eq!(reg.live(), abi::limits::MAX_OBJECTS, "nothing was made");
     assert_eq!(t.len(), 0, "and no handle either");
 }
+
+/// STR15: `vmo_create_maker`'s object is made by `vmo_object_make` (no handle yet): at the object cap it is refused NO_MEMORY and makes nothing, and the table has no handle for it either.
+#[test]
+fn the_object_cap_refuses_a_maker_and_makes_nothing() {
+    use kcore::ipc::{vmo_object_make, KObj};
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
+    for i in 0..abi::limits::MAX_OBJECTS as u64 {
+        reg.create(KObj::Vmo(kcore::aspace::VmoRef { id: i, uid: i }, 0));
+    }
+    let mut t = HandleTable::new(8);
+    let mut jobs = Jobs::new();
+    let mut q = Quota::uncharged(&mut jobs);
+    assert_eq!(
+        vmo_object_make(
+            &mut reg,
+            &mut t,
+            kcore::aspace::VmoRef { id: 1, uid: 1 },
+            &mut q
+        ),
+        Err(Status::NoMemory)
+    );
+    assert_eq!(reg.live(), abi::limits::MAX_OBJECTS, "nothing was made");
+    assert_eq!(t.len(), 0, "and no handle either");
+}

@@ -196,7 +196,15 @@ pub trait Vmos {
     fn close(&mut self, v: Self::Vmo);
     /// Make the VMO a file that streams can be made over (STR9): its content size is `len` (a first size adopts what the VMO holds), and its growth past its
     /// pages asks the server's pager, with `key` in the request. Not called twice for one VMO. The default does nothing (a store without streams).
-    fn attach_stream(&mut self, _v: &Self::Vmo, _key: u64, _len: usize) -> Result<(), StoreError> {
+    ///
+    /// **The file's maker (STR15):** the store claims the file with `vmo_create_maker` and puts the maker's handle in `v`'s place, closing the handle it replaces, **only once every step has succeeded**;
+    /// on a failure `v` is as it was, so that a later call can try again. The maker has `v`'s rights and WAIT: the level NO_HOLDERS is on it.
+    fn attach_stream(
+        &mut self,
+        _v: &mut Self::Vmo,
+        _key: u64,
+        _len: usize,
+    ) -> Result<(), StoreError> {
         Ok(())
     }
     /// The file's length changed (the server's own `SetSize`): say so to the VMO's content size. Only called for a VMO `attach_stream` was called for.
@@ -267,7 +275,7 @@ impl<V: Vmos> PagedStore<V> {
             f.vmo = Some(self.vmos.create(round_up(len).max(PAGE))?);
         }
         if !f.streamed {
-            let v = f.vmo.as_ref().expect("made above");
+            let v = f.vmo.as_mut().expect("made above");
             if let Err(e) = self.vmos.attach_stream(v, key, len) {
                 if made {
                     if let Some(v) = f.vmo.take() {

@@ -207,6 +207,8 @@ os-models-futex-model:
 	@scripts/neg_control.sh 'fault-futex-key-pid was not caught by futex_model' cargo test -p kcore --features fault-futex-key-pid --test futex_model --target-dir target/neg-futex
 	@scripts/neg_control.sh 'fault-futex-requeue-loses was not caught by futex_model' cargo test -p kcore --features fault-futex-requeue-loses --test futex_model --target-dir target/neg-futex
 	@scripts/neg_control.sh 'fault-futex-bitset-ignored was not caught by futex_model' cargo test -p kcore --features fault-futex-bitset-ignored --test futex_model --target-dir target/neg-futex
+	# STR15: an unclaim that clears the note's bit leaves two notes for one file (`vmofamily_model`'s claim, death and re-claim steps)
+	@scripts/neg_control.sh 'fault-holders-unclaim-clears-pending was not caught by vmofamily_model' cargo test -p kcore --features fault-holders-unclaim-clears-pending --test vmofamily_model --target-dir target/neg-holders
 	@scripts/neg_control.sh 'fault-futex-requeue-no-bucket was not caught by futex_model' cargo test -p kcore --features fault-futex-requeue-no-bucket --test futex_model --target-dir target/neg-futex
 	@scripts/neg_control.sh 'fault-pi-handover-loses-owner was not caught by pifutex_model' cargo test -p kcore --features fault-pi-handover-loses-owner --test pifutex_model --target-dir target/neg-futex
 	@scripts/neg_control.sh 'fault-pi-no-levels was not caught by pifutex_model' cargo test -p kcore --features fault-pi-no-levels --test pifutex_model --target-dir target/neg-futex
@@ -397,6 +399,7 @@ os-models-loom-waits:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test holders_loom --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-holders-no-recheck was not caught by holders_loom (loom)' cargo test -p kcore --release --features fault-holders-no-recheck --test holders_loom --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-holders-derived-unchecked was not caught by holders_loom (loom)' cargo test -p kcore --release --features fault-holders-derived-unchecked --test holders_loom --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-holders-claim-no-read was not caught by holders_loom (loom)' cargo test -p kcore --release --features fault-holders-claim-no-read --test holders_loom --target-dir target/neg-loom
 	# OMM2: a walk's fence sleepers in the fenced VMO's family (`fence_model`: the join, the walk's last section and end, a kill, a second walker)
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test fence_model --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-fence-join-split was not caught by fence_model (loom)' cargo test -p kcore --release --features fault-fence-join-split --test fence_model --target-dir target/neg-loom

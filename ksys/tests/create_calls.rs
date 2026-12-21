@@ -403,8 +403,8 @@ mod payer {
         resource: u64,
         pager: u64,
         source: u64,
-        /// A handle to a VMO that has a content size (a file), the source of `stream_create` and `vmo_create_view`.
-        file: u64,
+        /// A handle to a VMO that has a content size (a file), the source of `stream_create`, `vmo_create_view` and `vmo_create_maker` (STR15: it has no maker).
+        pub file: u64,
         process2: u64,
         /// A handle to process 3, in job B, made and not started, with code at `CODE` (for `process_start`).
         process3: u64,
@@ -423,6 +423,7 @@ mod payer {
         ("vmo_create_large", abi::deny::VMO),
         ("vmo_create_child", abi::deny::VMO),
         ("vmo_create_view", abi::deny::VMO),
+        ("vmo_create_maker", abi::deny::VMO),
         ("stream_create", abi::deny::STREAM),
         ("vmo_create_physical", abi::deny::VMO),
         ("pager_create_vmo", abi::deny::VMO),
@@ -718,6 +719,142 @@ mod payer {
             .map_err(|e| e.0)
         }
 
+        /// STR15: a call of the VMO calls (`ksys::vmo_call`) with process 1's context: its first result.
+        pub fn vmo_call(&mut self, n: usize, a: [u64; 6]) -> Result<u64, Status> {
+            let UserState {
+                shared,
+                sec: objs_sec,
+                ..
+            } = &mut self.us;
+            let ksys::Shared {
+                reg: objs_reg,
+                procs,
+                ..
+            } = &**shared;
+            let objs = kcore::ipc::Kobjs::new(objs_reg, objs_sec);
+            let p = procs.get(&1).unwrap();
+            let cell = p.aspace.clone();
+            let mut c = Ctx {
+                objs,
+                handles: ksys::Handles::new(&p.handles),
+                job: self.a,
+                aspace: cell.held_mut(),
+                mem: &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
+                faults: ksys::Faults::default(),
+                timer: Default::default(),
+                job_sched: &self.sched,
+                windows: self.windows,
+                defer_out: false,
+                deferred: None,
+                lent: None,
+            };
+            ksys::vmo_call(n, a, &mut c)
+                .expect("a VMO call")
+                .map(|r| r.0.unwrap())
+                .map_err(|e| e.0)
+        }
+
+        /// `vmo_create_maker(h, job)`: the maker's handle.
+        pub fn create_maker(&mut self, h: u64, job: u64) -> Result<u64, Status> {
+            let p = self.us.shared.procs.get(&1).unwrap();
+            let mut mem = kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
+            ksys::stream::create_maker_in(
+                &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
+                (&p.handles, self.a),
+                &mut mem,
+                &[h, job, 0, 0, 0, 0],
+            )
+            .map(|h| h.0)
+        }
+
+        /// `vmo_create_view(h, rights, 0)`: a view's handle.
+        pub fn create_view(&mut self, h: u64, rights: u64) -> Result<u64, Status> {
+            let p = self.us.shared.procs.get(&1).unwrap();
+            let mut mem = kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
+            ksys::stream::create_view_in(
+                &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
+                (&p.handles, self.a),
+                &mut mem,
+                &[h, rights, 0, 0, 0, 0],
+            )
+            .map(|h| h.0)
+        }
+
+        /// `pager_create_vmo(pager, 1, bytes, flags, 0)`: the handle (the caller's own pager).
+        pub fn pager_vmo(&mut self, bytes: u64, flags: u64) -> Result<u64, Status> {
+            let pager = self.pager;
+            self.vmo_call(nr::PAGER_CREATE_VMO, [pager, 1, bytes, flags, 0, 0])
+        }
+
+        /// The rights of process 1's handle `h`.
+        pub fn rights_of(&self, h: u64) -> Rights {
+            let p = self.us.shared.procs.get(&1).unwrap();
+            ipc::resolve_entry(&p.handles, abi::Handle(h), Rights::NONE)
+                .expect("a handle")
+                .rights
+        }
+
+        /// The VMO, the object and the flags behind handle `h`.
+        pub fn behind(&self, h: u64) -> (kcore::aspace::VmoRef, kcore::object::ObjId, u8) {
+            let p = self.us.shared.procs.get(&1).unwrap();
+            let (v, o, f, _) = ipc::vmo_object_of(
+                &self.us.shared.reg,
+                &p.handles,
+                abi::Handle(h),
+                Rights::NONE,
+            )
+            .unwrap();
+            (v, o, f)
+        }
+
+        /// The object of the maker of the file behind `h`.
+        pub fn maker_of(&self, h: u64) -> Option<kcore::object::ObjId> {
+            self.vmos.file_server(self.behind(h).0.id)
+        }
+
+        /// The level NO_HOLDERS of the object behind `h`.
+        pub fn level_of(&self, h: u64) -> bool {
+            ipc::signals_of_object(&self.us.shared.reg, self.behind(h).1).unwrap()
+                & abi::signals::NO_HOLDERS
+                != 0
+        }
+
+        /// A new object (a **view**, counted as one, if `view`) on the VMO behind `of`, with a handle carrying exactly `rights`: a handle that has fewer rights than the file's own.
+        pub fn other_object(&mut self, of: u64, rights: Rights, view: bool) -> u64 {
+            let id = self.behind(of).0;
+            let p = self.us.shared.procs.get(&1).unwrap();
+            if view {
+                assert!(self.vmos.file_out_add(id.id, kcore::aspace::Hold::NONE));
+            }
+            self.vmos.retain(id.id).unwrap();
+            ipc::vmo_object_create_flags(
+                &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
+                p.handles.held_mut(),
+                (id, if view { ipc::vmo_obj::VIEW } else { 0 }),
+                rights,
+                &mut q(&mut self.jobs, JobId::ROOT),
+            )
+            .unwrap()
+            .0
+        }
+
+        /// A VMO of `pages` pages with no content size (not a file), and a handle to it.
+        pub fn plain_vmo(&mut self, pages: u64) -> u64 {
+            let id = self
+                .vmos
+                .create_in(&mut self.jobs, pages, JobId::ROOT, self.vmos.host_uids(1))
+                .unwrap();
+            let p = self.us.shared.procs.get(&1).unwrap();
+            ipc::vmo_object_create_in(
+                &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
+                p.handles.held_mut(),
+                id,
+                &mut q(&mut self.jobs, JobId::ROOT),
+            )
+            .unwrap()
+            .0
+        }
+
         /// Run the call `name` with the job argument `job` (for `job_create` the parent; for `thread_spawn`, which has none, ignored: the target process is in B).
         pub fn run(&mut self, name: &str, job: u64) -> Result<(), Status> {
             let status = |r: Option<ksys::Reply>| {
@@ -872,6 +1009,18 @@ mod payer {
                         (&p.handles, self.a),
                         &mut mem,
                         &[self.file, Rights::SAME.0.into(), job, 0, 0, 0],
+                    )
+                    .map(|_| ())
+                }
+                "vmo_create_maker" => {
+                    let p = self.us.shared.procs.get(&1).unwrap();
+                    let mut mem =
+                        kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
+                    ksys::stream::create_maker_in(
+                        &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
+                        (&p.handles, self.a),
+                        &mut mem,
+                        &[self.file, job, 0, 0, 0, 0],
                     )
                     .map(|_| ())
                 }
@@ -1176,7 +1325,7 @@ fn makes(call: &str) -> Option<Makes> {
             Kind(d::VMO)
         }
         // (STR7: a view is a second object on a file's VMO, charged as one; STR1: a stream is an object of its own kind)
-        "vmo_create_view" => Kind(d::VMO),
+        "vmo_create_view" | "vmo_create_maker" => Kind(d::VMO),
         "stream_create" => Kind(d::STREAM),
         "process_create" => Kind(d::PROCESS),
         // (AVR2: the read request is the one object that has a kind of its own and no creating call in the dispatcher's tables: the kernel's call makes it with `ksys::aread::create_in`)
@@ -1437,7 +1586,7 @@ fn every_creating_call_is_refused_by_a_job_that_denies_its_kind() {
         unknown.is_empty(),
         "calls of abi::syscall::TABLE that `makes` does not classify (a creating call needs a kind and a runner here): {unknown:?}"
     );
-    assert_eq!(creating, 25, "the creating calls");
+    assert_eq!(creating, 26, "the creating calls");
 }
 
 /// The code lines (a comment, whole or trailing, taken off) of every `.rs` file under `dirs` (relative to the workspace), by path relative to the workspace.
@@ -1661,4 +1810,145 @@ fn process_create_takes_its_objects_with_no_memory_lock_held() {
     );
     assert!(h.is_ok(), "the three steps make the process: {h:?}");
     assert_eq!(w.us.procs.len(), before + 1);
+}
+
+// ---- STR15: the file maker is claimed explicitly ----------------------------------------------------------------------------------------------------
+
+/// `pager_create_vmo` with FILE makes the object, claims the file and then publishes the handle: when the call returns, the file's maker is that object and the level is up (the count is 0), with no
+/// `vmo_set_content_size` ever. Its handle can wait (WAIT, on a new object handed to its caller alone). Without FILE: no WAIT and no claim.
+#[test]
+fn a_file_vmo_is_claimed_at_creation_and_its_handle_can_wait() {
+    let mut r = R::new(0, 0);
+    let h = r.pager_vmo(100, abi::vmo_flags::FILE).unwrap();
+    assert_eq!(r.rights_of(h), Rights::PAGER_FILE);
+    assert!(r.rights_of(h).contains(Rights::WAIT));
+    let (_, obj, flags) = r.behind(h);
+    assert_eq!(flags, ipc::vmo_obj::SERVER | ipc::vmo_obj::NO_HOLDERS);
+    assert_eq!(
+        r.maker_of(h),
+        Some(obj),
+        "the maker is the object the call made"
+    );
+    assert!(
+        r.level_of(h),
+        "the level is up: nothing outside holds the file"
+    );
+    // (a view lowers it: the count is read under the maker's `OBJ`)
+    let view = r.create_view(h, Rights::SAME.0.into()).unwrap();
+    assert!(!r.level_of(h));
+    assert_eq!(
+        r.maker_of(view),
+        Some(obj),
+        "the view's file has the same maker"
+    );
+    // a pager VMO that is not a file: the old rights, no claim, no file record
+    let plain = r.pager_vmo(4096, 0).unwrap();
+    assert_eq!(r.rights_of(plain), Rights::PAGER_VMO);
+    assert!(!r.rights_of(plain).contains(Rights::WAIT));
+    assert_eq!(r.maker_of(plain), None);
+    assert_eq!(r.behind(plain).2, 0);
+}
+
+/// `vmo_create_maker`: the errors in order, nothing made on any of them, the claim, and the handle's rights (the source's and WAIT, COMMIT kept for a RESERVE source).
+#[test]
+fn vmo_create_maker_claims_a_file_with_the_sources_rights_and_wait() {
+    let mut r = R::new(0, 0);
+    let file = r.file;
+    let ro = |r: &R| r.fingerprint();
+    // BAD_HANDLE, WRONG_TYPE, then ACCESS_DENIED: no RESIZE, no DUPLICATE, a view with both (a view is outside by definition)
+    assert_eq!(r.create_maker(0xdead_beef, 0), Err(Status::BadHandle));
+    let wrong = r.wrong;
+    assert_eq!(r.create_maker(wrong, 0), Err(Status::WrongType));
+    let no_resize = r.other_object(
+        file,
+        Rights(Rights::VMO.0 & !abi::rights::VmoRights::RESIZE.bits()),
+        false,
+    );
+    let no_dup = r.other_object(file, Rights(Rights::VMO.0 & !Rights::DUPLICATE.0), false);
+    let view = r.other_object(file, Rights::VMO, true);
+    for (label, h) in [
+        ("no RESIZE", no_resize),
+        ("no DUPLICATE", no_dup),
+        ("a view", view),
+    ] {
+        let before = ro(&r);
+        assert_eq!(r.create_maker(h, 0), Err(Status::AccessDenied), "{label}");
+        assert_eq!(ro(&r), before, "{label}: nothing made");
+    }
+    // the job's errors come before the state's
+    let plain = r.plain_vmo(1);
+    let (b_plain, stale) = (r.b_plain, r.stale);
+    for (label, job, want) in [
+        ("a job handle without MANAGE", b_plain, Status::AccessDenied),
+        ("a stale job", stale, Status::BadHandle),
+        ("a job of another kind", wrong, Status::WrongType),
+    ] {
+        let before = ro(&r);
+        assert_eq!(r.create_maker(plain, job), Err(want), "{label}");
+        assert_eq!(ro(&r), before, "{label}: nothing made");
+    }
+    // BAD_STATE: no content size (an ordinary VMO that never had a size is no file)
+    let before = ro(&r);
+    assert_eq!(r.create_maker(plain, 0), Err(Status::BadState));
+    assert_eq!(
+        ro(&r),
+        before,
+        "no content size: nothing made, nothing charged"
+    );
+    // a FILE VMO is claimed at creation: a second claim is BAD_STATE
+    let pf = r.pager_vmo(100, abi::vmo_flags::FILE).unwrap();
+    let before = ro(&r);
+    assert_eq!(r.create_maker(pf, 0), Err(Status::BadState));
+    assert_eq!(ro(&r), before, "a claimed file: nothing made");
+    // the claim of a file with no maker: the source's rights and WAIT, one object more, the level up at once
+    assert_eq!(
+        r.maker_of(file),
+        None,
+        "a size claims nothing: the file has no maker yet"
+    );
+    let objects = r.fingerprint().1;
+    let maker = r.create_maker(file, 0).unwrap();
+    assert_eq!(r.fingerprint().1, objects + 1, "one object, and no page");
+    assert_eq!(r.rights_of(maker), Rights(Rights::VMO.0 | Rights::WAIT.0));
+    let (_, obj, flags) = r.behind(maker);
+    assert_ne!(obj, r.behind(file).1, "a new object on the same VMO");
+    // (the `view` made above holds the file: the claim settles to the count its own section read, so the level is down)
+    assert_eq!(flags, ipc::vmo_obj::SERVER);
+    assert_eq!(r.maker_of(file), Some(obj));
+    assert!(
+        !r.level_of(maker),
+        "a holder was out before the claim: the level is down"
+    );
+    assert!(
+        !r.level_of(file),
+        "the source object is not the maker: no level"
+    );
+    // a second claim while the maker lives
+    let before = ro(&r);
+    assert_eq!(r.create_maker(file, 0), Err(Status::BadState));
+    assert_eq!(
+        r.create_maker(no_dup, 0),
+        Err(Status::AccessDenied),
+        "the rights are checked first"
+    );
+    assert_eq!(ro(&r), before, "a second claim: nothing made");
+    // a view of the maker lowers the level; the maker's handle can be the source of a view and a stream
+    let v = r.create_view(maker, Rights::SAME.0.into()).unwrap();
+    assert!(!r.level_of(maker));
+    assert_eq!(
+        r.create_maker(v, 0),
+        Err(Status::AccessDenied),
+        "a view is never a maker"
+    );
+}
+
+/// A RESERVE VMO's handle has COMMIT: the maker made from it keeps COMMIT, as a duplicate does, and has WAIT.
+#[test]
+fn the_makers_handle_keeps_commit_of_a_reserve_source() {
+    let mut r = R::new(0, 0);
+    let file = r.file;
+    let full = Rights(Rights::VMO.0 | abi::rights::VmoRights::COMMIT.bits());
+    let src = r.other_object(file, full, false);
+    let maker = r.create_maker(src, 0).unwrap();
+    assert_eq!(r.rights_of(maker), Rights(full.0 | Rights::WAIT.0));
 }

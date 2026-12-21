@@ -143,9 +143,9 @@ fn vmo_create<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
         c.mem,
         payer,
         if reserve {
-            Rights(Rights::VMO_MADE.0 | VmoRights::COMMIT.bits())
+            Rights(Rights::VMO.0 | VmoRights::COMMIT.bits())
         } else {
-            Rights::VMO_MADE
+            Rights::VMO
         },
     );
     let mut quota = ipc::Quota::new(c.mem.ledger(), payer);
@@ -187,9 +187,9 @@ pub fn vmo_create_store<M: PhysMem>(
         mem,
         payer,
         if reserve {
-            Rights(Rights::VMO_MADE.0 | VmoRights::COMMIT.bits())
+            Rights(Rights::VMO.0 | VmoRights::COMMIT.bits())
         } else {
-            Rights::VMO_MADE
+            Rights::VMO
         },
     );
     Ok((id, rights))
@@ -451,8 +451,43 @@ fn pager_create_vmo<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
         Ok(id) => id,
         Err(e) => return fail(e),
     };
+    if file {
+        // (STR15: a file VMO's maker is the object this call makes, from its creation, and its handle can wait for NO_HOLDERS)
+        let rights = made_rights(c.mem, payer, Rights::PAGER_FILE);
+        return vmo_publish_maker(c, id, rights, payer);
+    }
     let rights = made_rights(c.mem, payer, Rights::PAGER_VMO);
     vmo_publish(c, id, rights, payer)
+}
+
+/// [`vmo_publish`] for a new file VMO (STR15): the object is made with no handle, **claims the file** (it is its only object, so the claim cannot be refused: the record is new and has no maker), and only then is its
+/// handle published, so no thread can name the object, close it or claim the file before the call returns. `HT`, `OBJ`, `VMO` in that order, with no `OBJ0`; the section of the VMO's family has ended
+/// before the object is made. Without the object (the table or the quota refused) the VMO goes again. A frame of its own (KT13).
+#[inline(never)]
+fn vmo_publish_maker<M: PhysMem>(
+    c: &mut Ctx<'_, M>,
+    id: VmoRef,
+    rights: Rights,
+    payer: Payer,
+) -> Reply {
+    c.mem.end();
+    let mut quota = ipc::Quota::new(c.mem.ledger(), payer);
+    let obj = match ipc::vmo_object_make(&mut c.objs, c.handles.table(), id, &mut quota) {
+        Ok(o) => o,
+        Err(e) => {
+            let f = c.mem.fam(id);
+            let _ = f.vmos.release(f.mm, f.jobs, id.id);
+            return fail(e);
+        }
+    };
+    if let Err(e) = crate::stream::claim(&mut c.objs, &mut *c.mem, id, obj) {
+        // (not reached: a new record, no maker, no handle to the object)
+        debug_assert!(false, "the claim of a new file was refused");
+        c.objs.release(obj);
+        return fail(e);
+    }
+    let h = ipc::object_publish(&mut c.objs, c.handles.table(), obj, rights);
+    Ok((Some(h.0), None))
 }
 
 /// `pager_create_vmo`'s VMO in a fresh family (its room made first). A frame of its own (KT13).

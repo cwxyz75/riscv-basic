@@ -344,7 +344,7 @@ pub mod rights {
                 | Self::INSPECT.0
                 | Self::SET_NAME.0,
         );
-        /// A VMO: the VMO rights without COMMIT, DMA and WAIT (those are given by the call that makes the handle: `VMO_MADE`'s WAIT, for NO_HOLDERS (STR7)).
+        /// A VMO: the VMO rights without COMMIT, DMA and WAIT (WAIT, for NO_HOLDERS, is given only to a file's maker: `PAGER_FILE`, and the handle `vmo_create_maker` returns, STR15).
         pub const VMO: Rights = Rights(
             Self::DUPLICATE.0
                 | Self::TRANSFER.0
@@ -356,9 +356,6 @@ pub mod rights {
                 | VmoRights::MAP.bits()
                 | VmoRights::RESIZE.bits(),
         );
-        /// The handle `vmo_create` returns (the maker's): a VMO's, with WAIT, the right to wait for the signal NO_HOLDERS of a file's maker (STR7). Only `vmo_create` gives it; a child, a view, a
-        /// received or a kernel-made VMO's handle never has it, and rights only shrink, so no handle gains it.
-        pub const VMO_MADE: Rights = Rights(Self::VMO.0 | Self::WAIT.0);
         /// A process, as `process_create` and `process_start`'s parent see it: every process right, and no MANAGE.
         pub const PROCESS: Rights = Rights(
             Self::DUPLICATE.0
@@ -400,6 +397,9 @@ pub mod rights {
         pub const PAGER: Rights = Rights(Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::MANAGE.0);
         /// The VMO of a pager: the VMO rights, without COMMIT (committing would put zeros where the pager's data belongs).
         pub const PAGER_VMO: Rights = Self::VMO;
+        /// The handle `pager_create_vmo` returns with `vmo_flags::FILE` (STR15): `PAGER_VMO` and WAIT, the right to wait for the signal NO_HOLDERS. The object is the file's maker from its creation,
+        /// and this is the only handle to a **new** object (made by the call, handed to its caller alone) that has WAIT by default; the other is the handle `vmo_create_maker` returns (the source's rights and WAIT).
+        pub const PAGER_FILE: Rights = Rights(Self::PAGER_VMO.0 | Self::WAIT.0);
         pub const THREAD: Rights = Rights(
             Self::DUPLICATE.0
                 | Self::TRANSFER.0
@@ -1157,8 +1157,8 @@ pub mod signals {
     /// object kind: this one is a timer's.
     pub const SIGNALED: u32 = 1 << 12;
     /// A file VMO's maker's own handle: nothing outside the maker holds the file (STR7, OD396; KERNEL-V1-SPEC amendment of 2026-12-20, item 7). A level: up while no view, stream, mapping,
-    /// PRIVATE child or read request made from a view of the VMO is alive, and so up from the first `vmo_set_content_size` of an object the maker holds, until `vmo_create_view`
-    /// makes the first view. Signal bits are per object kind: this one is a VMO object's.
+    /// PRIVATE child or read request made from a view of the VMO is alive, and so up from the claim (`pager_create_vmo` with FILE, which claims at creation, or `vmo_create_maker`, STR15)
+    /// until `vmo_create_view` makes the first view. Signal bits are per object kind: this one is a VMO object's.
     pub const NO_HOLDERS: u32 = 1 << 13;
     /// User signals: bits 24 to 31, changed only by `event_signal`.
     pub const USER_MASK: u32 = 0xff00_0000;
@@ -1556,6 +1556,9 @@ pub mod syscall {
         /// the caller's own) as one object and no page. What the view and the streams, mappings, PRIVATE children and read requests made from it hold is **outside**: the kernel counts it, and raises NO_HOLDERS
         /// on the maker's own object while none is left.
         VMO_CREATE_VIEW = 17,
+        /// `vmo_create_maker(vmo, job) -> maker` (STR15, ABI 28.0): a new object on a VMO that has a content size, made the file's maker (RESIZE and DUPLICATE; refused for a view or a file that has a maker), its handle
+        /// carrying the source's rights and WAIT, charged to `job` (0: the caller's own) as one object and no page. How an ordinary VMO is claimed, and how a server adopts a VMO it did not make.
+        VMO_CREATE_MAKER = 3,
         /// `stream_create(vmo, flags, seek, job) -> stream` (STR1, OD394, ABI 27.2): a stream over a VMO that has a content size: a seek offset, the right to read and write it, and an append flag.
         STREAM_CREATE = 94,
         /// `stream_readv(stream, args, size) -> count` (STR1, ABI 27.2): read a vector of buffers at the seek offset or at a given one.

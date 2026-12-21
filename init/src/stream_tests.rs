@@ -1413,6 +1413,14 @@ pub fn a_read_waiting_for_the_seek_hold_is_interrupted() -> Outcome {
 
 // ---- STR7: what a file's maker hears of its holders (`vmo_create_view`, NO_HOLDERS) ----
 
+/// A file claimed explicitly (STR15): [`file`], then `vmo_create_maker`: the maker's handle (the source's rights and WAIT, the level NO_HOLDERS on it), with the plain handle closed. A size claims nothing.
+fn claimed_file(pages: u64, resizable: bool, size: u64) -> Result<u64, Detail> {
+    let plain = file(pages, resizable, size)?;
+    let m = ok(sys::vmo_create_maker(plain, 0), "vmo_create_maker")?.a1 as u64;
+    sys::handle_close(plain);
+    Ok(m)
+}
+
 /// A view of `v` with the source's rights, charged to the caller's job.
 fn view(v: u64) -> Result<u64, Detail> {
     Ok(ok(
@@ -1446,7 +1454,7 @@ fn counts(v: u64) -> Result<(u64, u64, u64), Detail> {
 /// A file server hears when the last client handle goes: the maker's object has the level up while nothing outside holds the file; a view, a stream made from it and a PRIVATE child
 /// each take it down, and it is up again, and the wait ends, after the last of them is closed. `exec_out` and `write_out` are exact when the closing call returns.
 pub fn a_file_server_hears_when_the_last_client_handle_goes() -> Outcome {
-    let v = file(2, true, 100)?;
+    let v = claimed_file(2, true, 100)?;
     ensure!(level(v), "a file nobody holds shows NO_HOLDERS");
     ensure_eq!(counts(v)?, (0, 0, 0), "no holder yet");
     // (a view, rights as the source's: it can write, it cannot execute: the source had no EXECUTE either)
@@ -1511,7 +1519,7 @@ pub fn a_file_server_hears_when_the_last_client_handle_goes() -> Outcome {
 /// A mapping alone keeps a file held: the view is closed and the mapping stays, so the file is held; the unmap is the last holder going, and the maker hears it. A mapping of an executable view
 /// is counted in `exec_out` until it goes, and a writable one in `write_out`.
 pub fn a_mapping_alone_keeps_a_file_held() -> Outcome {
-    let v = file(2, true, 4096)?;
+    let v = claimed_file(2, true, 4096)?;
     let w = view(v)?;
     let at = ok(
         sys::process_map_anywhere(me()?, w, 0, 4096, PF_R | PF_W),
@@ -1564,7 +1572,7 @@ pub fn a_mapping_alone_keeps_a_file_held() -> Outcome {
 /// A killed client's holds are given back: a never-started process is given a copy of the table, with views, a stream and a mapping through a view in it; it is killed, and the maker hears
 /// it once the teardown has closed them.
 pub fn a_killed_clients_holds_are_given_back() -> Outcome {
-    let v = file(1, true, 100)?;
+    let v = claimed_file(1, true, 100)?;
     let a = view(v)?;
     let s = stream(a, ast::READ)?;
     let m = ok(
@@ -1601,7 +1609,7 @@ pub fn a_killed_clients_holds_are_given_back() -> Outcome {
 /// A view made after the signal lowers it: the maker has heard the last go and not closed yet; a new view takes the level down at once, before the call returns, and the maker's wait is
 /// armed again (it hears the second last close, and the level it saw before is not a stale one).
 pub fn a_view_made_after_the_signal_lowers_it() -> Outcome {
-    let v = file(1, true, 100)?;
+    let v = claimed_file(1, true, 100)?;
     for round in 0..20 {
         let a = view(v)?;
         ensure!(
@@ -1628,7 +1636,7 @@ pub fn a_view_made_after_the_signal_lowers_it() -> Outcome {
 
 /// `vmo_create_view`'s argument checks, in the order of SYSCALLS.md.
 pub fn vmo_create_view_checks_its_arguments() -> Outcome {
-    let v = file(1, true, 100)?;
+    let v = claimed_file(1, true, 100)?;
     ensure_eq!(
         st(sys::vmo_create_view(
             0xdead_0000,
@@ -1683,14 +1691,41 @@ pub fn vmo_create_view_checks_its_arguments() -> Outcome {
     Ok(())
 }
 
-/// Only the handle `vmo_create` made can wait for NO_HOLDERS (a child's, a view's made with fewer rights and a duplicate narrowed below WAIT cannot: ACCESS_DENIED), and a PRIVATE child
-/// of a view that was made with EXECUTE counts in `exec_out` until its last reference goes, so a server never reads "nothing runs from the file" while a child that can run it lives (the
-/// view that made it is closed first).
+/// The handles that can wait for NO_HOLDERS are the two a maker is made with (STR15): the one `pager_create_vmo` with FILE returns and the one `vmo_create_maker` returns. The handle `vmo_create` returns cannot
+/// (ACCESS_DENIED), nor can a pager VMO's without FILE, a child's, a view's made with fewer rights or a duplicate narrowed below WAIT. And a PRIVATE child of a view that was made with EXECUTE counts in
+/// `exec_out` until its last reference goes, so a server never reads "nothing runs from the file" while a child that can run it lives (the view that made it is closed first).
 pub fn a_files_wait_right_is_the_makers_alone_and_a_child_that_can_run_it_is_counted() -> Outcome {
-    let v = file(2, true, 4096)?;
+    let plain = file(2, true, 4096)?;
+    ensure_eq!(
+        st(sys::object_wait(plain, sig::NO_HOLDERS, 0)),
+        Some(S::AccessDenied),
+        "the handle vmo_create made cannot wait: it is no maker"
+    );
+    let v = ok(sys::vmo_create_maker(plain, 0), "vmo_create_maker")?.a1 as u64;
     ensure!(
         st(sys::object_wait(v, sig::NO_HOLDERS, 0)) != Some(S::AccessDenied),
-        "the handle vmo_create made can wait"
+        "the maker's handle can wait"
+    );
+    ensure_eq!(
+        st(sys::object_wait(plain, sig::NO_HOLDERS, 0)),
+        Some(S::AccessDenied),
+        "and the handle it was made from still cannot"
+    );
+    // (the handle of a FILE pager VMO can wait; a pager VMO that is no file has the old rights)
+    let (pager, _ch, fv) = file_pager(100)?;
+    ensure!(
+        st(sys::object_wait(fv, sig::NO_HOLDERS, 0)) != Some(S::AccessDenied),
+        "the handle pager_create_vmo returns with FILE can wait"
+    );
+    let nf = ok(
+        sys::pager_create_vmo(pager, FP_KEY + 1, 4096, 0),
+        "pager_create_vmo without FILE",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        st(sys::object_wait(nf, sig::NO_HOLDERS, 0)),
+        Some(S::AccessDenied),
+        "a pager VMO that is no file has no WAIT"
     );
     let w = view(v)?;
     let narrow = weaker(v, Rights::READ.0 | Rights::DUPLICATE.0 | Rights::INSPECT.0)?;
@@ -1725,6 +1760,268 @@ pub fn a_files_wait_right_is_the_makers_alone_and_a_child_that_can_run_it_is_cou
     ensure_eq!(counts(v)?, (0, 0, 0), "the child's close gave it back");
     hears(v, "the child went")?;
     sys::handle_close(narrow);
+    Ok(())
+}
+
+// ---- STR15: the file maker is claimed explicitly ----
+
+/// `vmo_create_maker(v, 0)`: the maker's handle.
+fn maker(v: u64) -> Result<u64, Detail> {
+    Ok(ok(sys::vmo_create_maker(v, 0), "vmo_create_maker")?.a1 as u64)
+}
+
+/// A file VMO a pager made at its final size never calls `vmo_set_content_size`, and is its maker from the moment the call returns: the level is up at once, a view takes it down, and the view's close raises it
+/// and ends the maker's wait. (Before STR15 nothing claimed such a file: the level never rose and its server heard nothing.)
+pub fn a_file_vmo_made_at_its_final_size_hears_no_holders() -> Outcome {
+    let (_pager, _ch, v) = file_pager(100)?;
+    ensure!(
+        level(v),
+        "the maker of a FILE VMO shows the level the moment pager_create_vmo returns, with no content size ever set"
+    );
+    for round in 0..5 {
+        let a = view(v)?;
+        ensure!(
+            !level(v),
+            "round {round}: the view lowered the level in its own call"
+        );
+        sys::handle_close(a);
+        hears(v, "the last view closed")?;
+    }
+    // (a second claim of it is refused: it is claimed already, and no other non-view object of it exists)
+    ensure_eq!(
+        st(sys::vmo_create_maker(v, 0)),
+        Some(S::BadState),
+        "a FILE VMO has its maker"
+    );
+    Ok(())
+}
+
+/// An ordinary file has no maker until `vmo_create_maker`: a size and a view change no level on it; the claim reads the count its own section sees (a view held before it lowers the level at once), and then a view
+/// lowers the level and its close raises it.
+pub fn an_ordinary_file_is_claimed_explicitly() -> Outcome {
+    let plain = file(1, true, 100)?;
+    ensure!(!level(plain), "a size claims nothing: no maker, no level");
+    let early = view(plain)?;
+    let m = maker(plain)?;
+    ensure!(
+        !level(m),
+        "a view was out when the claim read the count: the level is down"
+    );
+    ensure_eq!(counts(m)?.0, 1, "the early view is counted");
+    sys::handle_close(early);
+    hears(m, "the early view's close, after the claim")?;
+    let a = view(m)?;
+    ensure!(!level(m), "a view lowers it");
+    sys::handle_close(a);
+    hears(m, "the view's close")?;
+    // (the plain handle is not the maker: it shows no level, whatever happens)
+    let b = view(plain)?;
+    sys::handle_close(b);
+    ensure!(
+        !level(plain),
+        "the handle the maker was made from is not the maker"
+    );
+    Ok(())
+}
+
+/// A server handed a VMO it did not make adopts it: a handle with RESIZE and DUPLICATE that came through a channel claims, and hears the last view close. (The receiver is the same process: the call looks at
+/// the handle's rights and object, not at who holds it.)
+pub fn a_server_adopts_a_file_it_did_not_make() -> Outcome {
+    let v = file(1, true, 100)?;
+    let ch = ok(sys::channel_create(), "channel_create")?;
+    let (a, b) = (ch.a1 as u64, ch.a2 as u64);
+    let sent = weaker(v, Rights::SAME.0)?;
+    let hs = [sent];
+    ok(
+        sys::channel_write(a, [0u8; 1].as_ptr(), 1, hs.as_ptr(), 1),
+        "send the VMO",
+    )?;
+    let mut got = [0u64; 1];
+    let mut bytes = [0u8; 8];
+    let r = ok(
+        sys::channel_read(b, bytes.as_mut_ptr(), 8, got.as_mut_ptr(), 1),
+        "receive the VMO",
+    )?;
+    ensure_eq!(r.a2, 1, "one handle came");
+    let theirs = got[0];
+    let m = maker(theirs)?;
+    ensure!(
+        level(m),
+        "the adopter's level is up: nothing holds the file"
+    );
+    let w = view(m)?;
+    ensure!(!level(m), "a view lowers it");
+    sys::handle_close(w);
+    hears(m, "the adopted file's last view closed")?;
+    Ok(())
+}
+
+/// A maker's death is the destruction of its object, which a kill reaches before TERMINATED: after it the file has no maker, and a claim from another non-view object (the creator's own `vmo_create`
+/// handle) re-adopts it **at once**: no BAD_STATE, the level down over the view that is out, up again at its close. The maker's only handle is in a child that was never started; the view is out
+/// in the test.
+pub fn a_file_is_re_adopted_after_its_maker_dies() -> Outcome {
+    let plain = file(1, true, 100)?;
+    let m = maker(plain)?;
+    let p = proc_create()?;
+    let src = me()?;
+    ok(
+        sys::process_clone_handles(src, p),
+        "give the child a copy of the table",
+    )?;
+    sys::handle_close(src);
+    // (the child's copy is the maker's only handle now)
+    sys::handle_close(m);
+    let a = view(plain)?;
+    ensure_eq!(
+        st(sys::vmo_create_maker(plain, 0)),
+        Some(S::BadState),
+        "the maker lives: its object is in the child"
+    );
+    ok(sys::process_kill(p, 7), "kill the child")?;
+    wait_ended(p, 20_000)?;
+    sys::handle_close(p);
+    let m2 = maker(plain)?;
+    ensure!(!level(m2), "the view is out: the new maker's level is down");
+    sys::handle_close(a);
+    hears(m2, "the view closed under the new maker")?;
+    Ok(())
+}
+
+/// A FILE VMO's maker object is its only non-view object (duplicates and transfers name it; views are VIEW and have no RESIZE of their own to give): when the last handle of it goes, nobody can claim the file.
+/// A view with every right it can have is refused ACCESS_DENIED and nothing changes.
+pub fn a_file_vmo_cannot_be_re_adopted() -> Outcome {
+    let (_pager, _ch, v) = file_pager(100)?;
+    let p = proc_create()?;
+    let src = me()?;
+    ok(
+        sys::process_clone_handles(src, p),
+        "give the child a copy of the table",
+    )?;
+    sys::handle_close(src);
+    let a = view(v)?;
+    sys::handle_close(v);
+    ok(sys::process_kill(p, 7), "kill the child")?;
+    wait_ended(p, 20_000)?;
+    sys::handle_close(p);
+    ensure_eq!(
+        st(sys::vmo_create_maker(a, 0)),
+        Some(S::AccessDenied),
+        "a view is never a maker, whatever rights it has"
+    );
+    ensure_eq!(
+        counts(a)?.0,
+        1,
+        "nothing changed: the view still holds the file"
+    );
+    Ok(())
+}
+
+/// `vmo_create_maker`'s argument checks, in the order of SYSCALLS.md, with nothing made or counted by a refusal.
+pub fn vmo_create_maker_checks_its_arguments() -> Outcome {
+    let v = file(1, true, 100)?;
+    ensure_eq!(
+        st(sys::vmo_create_maker(0xdead_0000, 0)),
+        Some(S::BadHandle),
+        "a handle that is not there"
+    );
+    let e = event()?;
+    ensure_eq!(
+        st(sys::vmo_create_maker(e, 0)),
+        Some(S::WrongType),
+        "an event"
+    );
+    let no_resize = weaker(v, Rights::READ.0 | Rights::WRITE.0 | Rights::DUPLICATE.0)?;
+    ensure_eq!(
+        st(sys::vmo_create_maker(no_resize, 0)),
+        Some(S::AccessDenied),
+        "a handle with no RESIZE"
+    );
+    let resize = Rights::VMO.0 & !Rights::DUPLICATE.0;
+    let no_dup = weaker(v, resize)?;
+    ensure_eq!(
+        st(sys::vmo_create_maker(no_dup, 0)),
+        Some(S::AccessDenied),
+        "a handle with no DUPLICATE"
+    );
+    let w = view(v)?;
+    ensure_eq!(
+        st(sys::vmo_create_maker(w, 0)),
+        Some(S::AccessDenied),
+        "a view with RESIZE and DUPLICATE both"
+    );
+    sys::handle_close(w);
+    // (the job's errors come before the state's: this VMO has no content size)
+    let bare = ok(sys::vmo_create(1), "a VMO with no content size")?.a1 as u64;
+    ensure_eq!(
+        st(sys::vmo_create_maker(bare, 0xdead_0000)),
+        Some(S::BadHandle),
+        "a job handle that is not there"
+    );
+    ensure_eq!(
+        st(sys::vmo_create_maker(bare, e)),
+        Some(S::WrongType),
+        "an event as the job"
+    );
+    let root = root_job()?;
+    let plain_job = weaker(root, Rights::JOB.0 & !Rights::MANAGE.0)?;
+    ensure_eq!(
+        st(sys::vmo_create_maker(bare, plain_job)),
+        Some(S::AccessDenied),
+        "a job handle without MANAGE"
+    );
+    ensure_eq!(
+        st(sys::vmo_create_maker(bare, 0)),
+        Some(S::BadState),
+        "a VMO with no content size is no file"
+    );
+    let tight = job_kb(root, u64::MAX, u64::MAX, 64, 16)?;
+    ensure_eq!(
+        st(sys::vmo_create_maker(v, tight)),
+        Some(S::Quota),
+        "a job that cannot pay for the object"
+    );
+    // (a FILE VMO is claimed at creation)
+    let (_pager, _ch, fv) = file_pager(100)?;
+    ensure_eq!(
+        st(sys::vmo_create_maker(fv, 0)),
+        Some(S::BadState),
+        "a FILE VMO has its maker already"
+    );
+    // (the claim, then a second while the maker lives)
+    let m = maker(v)?;
+    ensure_eq!(
+        st(sys::vmo_create_maker(v, 0)),
+        Some(S::BadState),
+        "a second claim while the maker lives"
+    );
+    ensure_eq!(counts(m)?, (0, 0, 0), "nothing was counted by the refusals");
+    ensure!(level(m), "the level did not move");
+    Ok(())
+}
+
+/// A first `vmo_set_content_size` claims nothing (it did, before STR15: the first caller with RESIZE became the maker): the file has no maker, no level ever shows on the handle, and a later `vmo_create_maker`
+/// succeeds (it is BAD_STATE if a size had claimed).
+pub fn setting_a_size_claims_nothing() -> Outcome {
+    let v = ok(
+        sys::vmo_create_flags(1, 0, rt::abi::vmo_flags::RESIZABLE),
+        "vmo_create",
+    )?
+    .a1 as u64;
+    ok(sys::vmo_set_content_size(v, 10), "the first size")?;
+    ok(sys::vmo_set_content_size(v, 50), "a later size")?;
+    ok(sys::vmo_set_content_size(v, 0), "a size of 0")?;
+    ensure!(
+        !level(v),
+        "a size raised no level on the handle that set it"
+    );
+    let a = view(v)?;
+    sys::handle_close(a);
+    ensure!(
+        !level(v),
+        "a view's close raised none either: the file has no maker"
+    );
+    let m = maker(v)?;
+    ensure!(level(m), "the claim that follows is the first");
     Ok(())
 }
 

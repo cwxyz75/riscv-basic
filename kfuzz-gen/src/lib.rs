@@ -242,6 +242,7 @@ pub const CALLS: &[usize] = &[
     // (STR1: the kernel's own calls, which the host's syscall layer does not handle and answers as it answers any call it does not know; the guest fuzzer reaches them)
     nr::VMO_SET_CONTENT_SIZE,
     nr::VMO_CREATE_VIEW,
+    nr::VMO_CREATE_MAKER,
     nr::STREAM_CREATE,
     nr::STREAM_READV,
     nr::STREAM_WRITEV,
@@ -276,6 +277,7 @@ fn wants(n: usize) -> Option<Kind> {
         | nr::VMO_COMMIT
         | nr::VMO_SET_CONTENT_SIZE
         | nr::VMO_CREATE_VIEW
+        | nr::VMO_CREATE_MAKER
         | nr::STREAM_CREATE => Kind::Vmo,
         nr::STREAM_READV | nr::STREAM_WRITEV | nr::STREAM_SEEK | nr::STREAM_SET_FLAGS => {
             Kind::Stream
@@ -585,6 +587,7 @@ impl Gen {
             }
             nr::VMO_SET_CONTENT_SIZE => c.args = [handle, self.below(3 * 4096), 0, 0, 0, 0],
             nr::VMO_CREATE_VIEW => c.args = [handle, self.below(0x80), 0, 0, 0, 0],
+            nr::VMO_CREATE_MAKER => c.args = [handle, 0, 0, 0, 0, 0],
             nr::STREAM_CREATE => c.args = [handle, self.below(8), self.below(100), 0, 0, 0],
             nr::STREAM_SEEK => {
                 c.args = [

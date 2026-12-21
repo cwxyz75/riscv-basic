@@ -1219,6 +1219,12 @@ fn a_loggers_walk_names_the_spaces_that_lost_a_translation() {
 /// STR7: a file's counts of the holders outside its maker (`outside`, `exec_out`, `write_out`) against a recount from the things that hold it (the views and streams a list keeps, the regions
 /// `regions_info` shows, the PRIVATE children made from a view), after random views, maps, splits (unmap and protect of part of a region), merges, children and closes; and the note the last
 /// close leaves: one per change of the count to 0, none otherwise, and none once the maker is gone.
+///
+/// **STR15: the claim, the maker's death and the re-claim are steps too**, checked against a reference that keeps the maker, the note's bit and the level (the flags of the maker's object, settled as
+/// the kernel settles them). A claim succeeds exactly when the reference has no maker (the VMO has a content size from the start); `file_server` is the reference's maker after every step; a file
+/// never has two notes queued, whatever the sequence of deaths and claims (half the seeds leave the notes queued until a step drains them, so a note outlives its maker); and after the notes are
+/// drained the level of the current maker is up exactly when the count is 0. (A claim **through a view** never succeeds: that is `ksys::stream::claim`'s refusal of an object with VIEW, tested on the host in
+/// `ksys/tests/pager_calls.rs`, with the call's own checks.) Negative control `fault-holders-unclaim-clears-pending` (an unclaim that clears the note's bit) must fail it with two notes for one file.
 #[test]
 fn a_files_outside_counts_equal_a_recount_of_its_holders() {
     use kcore::aspace::{FileAt, Hold};
@@ -1243,8 +1249,13 @@ fn a_files_outside_counts_equal_a_recount_of_its_holders() {
         assert!(vmos
             .set_content_size_step(&mut mm, &mut jobs, file.id, VPAGES * PAGE, 1, &mut at)
             .unwrap());
-        let maker = ObjId::from_words([7, 0]).unwrap();
-        let mut claimed = false;
+        // (the reference: the file's maker, the level of its object's flags, and whether a note is queued)
+        let mut maker: Option<ObjId> = None;
+        let mut next_obj = 7u64;
+        let mut flags = 0u8;
+        let mut ref_pending = false;
+        // (half the seeds drain the notes at every step, as the worker does after a section; the others only when a step says so, so that a note outlives its maker)
+        let lazy = seed % 2 == 0;
         // (views and streams: what each was counted with)
         let mut holds: Vec<Hold> = Vec::new();
         let mut children: Vec<(u64, bool)> = Vec::new();
@@ -1253,7 +1264,7 @@ fn a_files_outside_counts_equal_a_recount_of_its_holders() {
             let before = vmos.file_outside(file.id).unwrap();
             let s = rng.below(WIN);
             let n = 1 + rng.below((WIN - s).min(6));
-            match rng.below(10) {
+            match rng.below(13) {
                 0 if holds.len() < 12 => {
                     let h = Hold {
                         exec: rng.chance(30),
@@ -1345,10 +1356,38 @@ fn a_files_outside_counts_equal_a_recount_of_its_holders() {
                     vmos.release(&mut mm, &mut jobs, c).unwrap();
                     while vmos.drain_dying(&mut mm, &mut jobs, 16) {}
                 }
-                _ if !claimed && step > 20 => {
-                    claimed = vmos.file_claim(file.id, maker);
-                    assert!(claimed, "{ctx}");
-                    // (a claim with nothing outside is settled by the claimer: no note)
+                9 | 10 if step > 20 => {
+                    // a claim by a new object (twice in a row, as 10 does after 9, is refused): it succeeds exactly when the reference has no maker, and answers the count its own section read
+                    next_obj += 1;
+                    let obj = ObjId::from_words([next_obj, 0]).unwrap();
+                    let r = vmos.file_claim(file.id, obj);
+                    if maker.is_none() {
+                        assert_eq!(r, Some(before), "{ctx}: a claim of a file with no maker");
+                        maker = Some(obj);
+                        // (a claim settles from the count it read: the claimer's own, no note)
+                        flags = 0;
+                        kcore::holders::claim(&mut flags, before);
+                    } else {
+                        assert_eq!(r, None, "{ctx}: a second claim");
+                    }
+                }
+                11 if step > 20 => {
+                    // the maker's object is destroyed: the file has none, a note already queued stays
+                    if maker.take().is_some() {
+                        vmos.file_unclaim(file.id);
+                    }
+                }
+                12 if step > 20 => {
+                    // everything outside lets go (the count reaches 0 with a maker, and often)
+                    for h in holds.drain(..) {
+                        vmos.file_out_drop(file.id, h);
+                    }
+                    a.unmap_range(&mut mm, &mut vmos, &mut jobs, BASE, WIN * PAGE)
+                        .unwrap();
+                    for (c, _) in children.drain(..) {
+                        vmos.release(&mut mm, &mut jobs, c).unwrap();
+                    }
+                    while vmos.drain_dying(&mut mm, &mut jobs, 16) {}
                 }
                 _ => {}
             }
@@ -1377,20 +1416,46 @@ fn a_files_outside_counts_equal_a_recount_of_its_holders() {
                 Some((out, ex, wr)),
                 "{ctx}: the counts against a recount of the holders"
             );
-            let mut notes = 0;
-            while let Some((v, o)) = vmos.take_holders() {
-                assert_eq!((v.id, o), (file.id, maker), "{ctx}");
-                notes += 1;
+            // (an add that raises the count from 0 settles the maker's level, as `vmo_create_view` does)
+            if before == 0 && out > 0 && maker.is_some() {
+                kcore::holders::settle(&mut flags, || Some(out), false);
             }
-            if claimed && before > 0 && out == 0 {
-                assert_eq!(
-                    notes, 1,
-                    "{ctx}: the close that ended the last holder leaves one note"
-                );
-            } else {
-                assert!(notes <= 1, "{ctx}: at most one note");
-                if before == 0 || out > 0 {
-                    assert_eq!(notes, 0, "{ctx}: no note unless the last holder went");
+            // (the note: one when the count fell to 0 under a maker and none is queued)
+            let posted = out < before && out == 0 && maker.is_some() && !ref_pending;
+            ref_pending |= posted;
+            assert_eq!(
+                vmos.file_notes_queued(file.id),
+                usize::from(ref_pending),
+                "{ctx}: at most one note for a file, and one exactly when the reference says"
+            );
+            assert_eq!(vmos.file_server(file.id), maker, "{ctx}: the file's maker");
+            if !lazy || rng.below(13) < 3 {
+                let mut notes = 0;
+                while let Some((v, o)) = vmos.take_holders() {
+                    assert_eq!(
+                        (v.id, Some(o)),
+                        (file.id, maker),
+                        "{ctx}: the current maker"
+                    );
+                    notes += 1;
+                    kcore::holders::settle(&mut flags, || Some(out), true);
+                }
+                // (a note queued under a maker that died serves the next one; with none it is passed over)
+                assert_eq!(notes, usize::from(ref_pending && maker.is_some()), "{ctx}");
+                if !lazy && maker.is_some() && before > 0 && out == 0 {
+                    assert_eq!(
+                        notes, 1,
+                        "{ctx}: the close that ended the last holder leaves one note"
+                    );
+                }
+                ref_pending = false;
+                assert_eq!(vmos.file_notes_queued(file.id), 0, "{ctx}");
+                if maker.is_some() {
+                    assert_eq!(
+                        flags & kcore::ipc::vmo_obj::NO_HOLDERS != 0,
+                        out == 0,
+                        "{ctx}: after the notes, the level is up exactly when nothing outside holds the file"
+                    );
                 }
             }
         }
@@ -1408,7 +1473,9 @@ fn a_files_outside_counts_equal_a_recount_of_its_holders() {
             Some((0, 0, 0)),
             "seed {seed}: all given back"
         );
-        vmos.file_unclaim(file.id);
+        if maker.is_some() {
+            vmos.file_unclaim(file.id);
+        }
         assert!(vmos.take_holders().is_none());
         vmos.release(&mut mm, &mut jobs, file.id).unwrap();
         while vmos.drain_dying(&mut mm, &mut jobs, 16) {}
