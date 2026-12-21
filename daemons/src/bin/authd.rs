@@ -10,7 +10,7 @@
 //! * `reset-allowed` -> `ok` or `no`: would a `set` be honoured now (the manager asks before prompting for a new password).
 //! * `count` -> the number of credentials held.
 //!
-//! `check`, `reset-allowed` and `count` change nothing and carry no number. The session manager (`init/src/session.rs`) asks with a `channel_call` and no
+//! `check`, `reset-allowed` and `count` change nothing and carry no number. The session manager (`daemons/src/session.rs`) asks with a `channel_call` and no
 //! timeout (a dead `authd` is the end of the channel), and this server replies to it by the call's reply id.
 //!
 //! The reply never carries a verifier, a hash or a salt. The seed credentials come from the boot image (`etc/credentials`,

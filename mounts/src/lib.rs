@@ -48,7 +48,7 @@ pub struct ParseError {
 }
 
 /// The longest local volume name: a registry name's (`names::MAX_NAME`, Linux's 255) less the `vol-` that `volmgr` puts in front of it when it
-/// publishes the volume (`init/src/bin/volmgr.rs`: `vol-<name>`), so that every name this table accepts can be published. The table has no
+/// publishes the volume (`daemons/src/bin/volmgr.rs`: `vol-<name>`), so that every name this table accepts can be published. The table has no
 /// limit on its entries: it is a file the owner writes, and the file's own size bounds it.
 pub const MAX_NAME: usize = names::MAX_NAME - b"vol-".len();
 // (`volmgr` also publishes `vol-uuid-<32 hex digits>`)

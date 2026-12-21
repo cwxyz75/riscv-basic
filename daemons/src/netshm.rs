@@ -1,5 +1,5 @@
 //! Shared memory for the network data path (NET-SPEC 5.3): `netring::Mem` (`rt::ring`'s) over a mapped region, which
-//! is `rt::ring::Mapping`; here are the header's 64-bit counters and byte fields. Included (`#[path]`) by `netdrv`, `netd` and the suite, like `prog.rs`.
+//! is `rt::ring::Mapping`; here are the header's 64-bit counters and byte fields. Included (`#[path]`) by `netdrv`, `netd`, `netsup` and the suite (`init/src/net_tests.rs` includes it from here).
 #![allow(dead_code)]
 
 use rt::ring::{Mapping, Mem};

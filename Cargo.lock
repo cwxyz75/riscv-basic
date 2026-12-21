@@ -141,6 +141,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "daemons"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "auth",
+ "clockmodel",
+ "dhcp",
+ "doofs",
+ "falloc",
+ "fsfmt",
+ "kshared",
+ "memfs",
+ "mounts",
+ "netcore",
+ "netring",
+ "netwire",
+ "pcicore",
+ "profile",
+ "proto",
+ "rngcore",
+ "rt",
+ "shell-core",
+ "supervise",
+ "svc",
+ "virtio",
+]
+
+[[package]]
 name = "data"
 version = "0.1.0"
 
@@ -351,12 +379,8 @@ name = "init"
 version = "0.1.0"
 dependencies = [
  "abi",
- "auth",
  "basic",
  "basic-script",
- "clockmodel",
- "dhcp",
- "doofs",
  "falloc",
  "fsfmt",
  "http1",
@@ -365,7 +389,6 @@ dependencies = [
  "kfuzz-gen",
  "kshared",
  "libsys",
- "memfs",
  "mounts",
  "netcore",
  "netring",
@@ -379,7 +402,6 @@ dependencies = [
  "rngcore",
  "rt",
  "shell-core",
- "supervise",
  "svc",
  "virtio",
 ]

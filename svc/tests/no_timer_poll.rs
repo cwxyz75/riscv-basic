@@ -5,18 +5,24 @@
 
 const RUNTIME: &str = include_str!("../../rt/src/service.rs");
 const SERVICES: &[(&str, &str)] = &[
-    ("memfsd", include_str!("../../init/src/bin/memfsd.rs")),
-    ("launcher", include_str!("../../init/src/bin/launcher.rs")),
-    ("devmgr", include_str!("../../init/src/bin/devmgr.rs")),
-    ("blkd", include_str!("../../init/src/bin/blkd.rs")),
-    ("fsd", include_str!("../../init/src/bin/fsd.rs")),
-    ("registryd", include_str!("../../init/src/bin/registryd.rs")),
-    ("procd", include_str!("../../init/src/bin/procd.rs")),
-    ("devd", include_str!("../../init/src/bin/devd.rs")),
-    ("memd", include_str!("../../init/src/bin/memd.rs")),
-    ("rngd", include_str!("../../init/src/bin/rngd.rs")),
-    ("clockd", include_str!("../../init/src/bin/clockd.rs")),
-    ("netd", include_str!("../../init/src/bin/netd.rs")),
+    ("memfsd", include_str!("../../daemons/src/bin/memfsd.rs")),
+    (
+        "launcher",
+        include_str!("../../daemons/src/bin/launcher.rs"),
+    ),
+    ("devmgr", include_str!("../../daemons/src/bin/devmgr.rs")),
+    ("blkd", include_str!("../../daemons/src/bin/blkd.rs")),
+    ("fsd", include_str!("../../daemons/src/bin/fsd.rs")),
+    (
+        "registryd",
+        include_str!("../../daemons/src/bin/registryd.rs"),
+    ),
+    ("procd", include_str!("../../daemons/src/bin/procd.rs")),
+    ("devd", include_str!("../../daemons/src/bin/devd.rs")),
+    ("memd", include_str!("../../daemons/src/bin/memd.rs")),
+    ("rngd", include_str!("../../daemons/src/bin/rngd.rs")),
+    ("clockd", include_str!("../../daemons/src/bin/clockd.rs")),
+    ("netd", include_str!("../../daemons/src/bin/netd.rs")),
 ];
 
 /// What the polling runtime was made of: a constant for a poll period, and the calls that retried every held reply and said whether to wake on a timer.
