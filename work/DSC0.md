@@ -30,7 +30,7 @@ File and line references are to commit 1c1cfc87 (2026-12-20); find the named fun
 
 - **Waits.** Every wait names the event that ends it. No sleep, poll, back-off, retry loop or timeout as the end of a wait
   (CONCURRENCY rules 1 to 4). No system call answers RETRY or a status that means "call again". A deadline exists only where the program
-  gave one or the outside world is being waited for. A shortage is a plain failure, unless a named event will end it.
+  gave one or the outside world is being waited for. A shortage is a plain failure (OD451): a kernel call never sleeps for room.
 - **Performance antipatterns** (the owner's list, as in NR0; reviewers check each):
   - no scan of a whole class of objects, and no unbounded list walked on a per-call path;
   - no global atomic written, and no single-instance lock taken, on a per-call or per-event path;
