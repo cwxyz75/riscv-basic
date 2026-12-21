@@ -1676,11 +1676,11 @@ pub fn release_vmo(id: VmoRef) {
 /// Let the reference of a VMO object with `flags` (`ipc::vmo_obj`) go, **in the section that ends what the object counted** (STR7): a view's share of the file's `outside`, `exec_out` and
 /// `write_out` falls before the call that closed it returns, and the maker's object (SERVER) leaves the file without one. A frame of its own (KT13).
 #[inline(never)]
-pub fn release_vmo_object(id: VmoRef, flags: u8) {
+pub fn release_vmo_object(id: VmoRef, flags: u8, obj: Option<kcore::object::ObjId>) {
     let mut mem = Session::call();
     let f = mem.fam(id);
     if flags & ipc::vmo_obj::SERVER != 0 {
-        f.vmos.file_unclaim(id.id);
+        f.vmos.file_unclaim(id.id, obj);
     }
     if flags & ipc::vmo_obj::VIEW != 0 {
         f.vmos.file_out_drop(

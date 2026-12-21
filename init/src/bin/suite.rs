@@ -69844,6 +69844,34 @@ pub fn app_main() -> i32 {
             stream_tests::a_files_wait_right_is_the_makers_alone_and_a_child_that_can_run_it_is_counted,
         ),
         (
+            "a_file_vmo_made_at_its_final_size_hears_no_holders",
+            stream_tests::a_file_vmo_made_at_its_final_size_hears_no_holders,
+        ),
+        (
+            "an_ordinary_file_is_claimed_explicitly",
+            stream_tests::an_ordinary_file_is_claimed_explicitly,
+        ),
+        (
+            "a_server_adopts_a_file_it_did_not_make",
+            stream_tests::a_server_adopts_a_file_it_did_not_make,
+        ),
+        (
+            "a_file_is_re_adopted_after_its_maker_dies",
+            stream_tests::a_file_is_re_adopted_after_its_maker_dies,
+        ),
+        (
+            "a_file_vmo_cannot_be_re_adopted",
+            stream_tests::a_file_vmo_cannot_be_re_adopted,
+        ),
+        (
+            "vmo_create_maker_checks_its_arguments",
+            stream_tests::vmo_create_maker_checks_its_arguments,
+        ),
+        (
+            "setting_a_size_claims_nothing",
+            stream_tests::setting_a_size_claims_nothing,
+        ),
+        (
             "a_content_size_is_byte_exact_and_a_regrowth_reads_zeros",
             stream_tests::a_content_size_is_byte_exact_and_a_regrowth_reads_zeros,
         ),

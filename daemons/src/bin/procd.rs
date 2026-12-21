@@ -604,6 +604,17 @@ impl Procd {
         if c.status != 0 {
             return fail(c.status);
         }
+        // (STR15: a size claims nothing: the snapshot is claimed by an object of its own, which has WAIT, and the level NO_HOLDERS is on its handle; it takes the plain handle's place)
+        let m = sys::vmo_create_maker(vmo, 0);
+        if m.status != 0 {
+            return fail(m.status);
+        }
+        sys::handle_close(vmo);
+        let vmo = m.a1 as u64;
+        let fail = |st: i32| {
+            sys::handle_close(vmo);
+            Err(st)
+        };
         let view = sys::vmo_create_view(vmo, u64::from(Rights::READ.0 | Rights::INSPECT.0), 0);
         if view.status != 0 {
             return fail(view.status);

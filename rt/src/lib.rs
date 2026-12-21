@@ -910,6 +910,11 @@ pub mod sys {
             [vmo as usize, rights as usize, job as usize, 0, 0, 0],
         )
     }
+    /// `vmo_create_maker(vmo, job) -> maker` (STR15, ABI 28.0): a new object on a VMO that has a content size, made the file's maker (RESIZE and DUPLICATE on `vmo`): its handle has the source's rights and WAIT, so its
+    /// NO_HOLDERS can be waited for or bound. How an ordinary VMO is claimed, and how a server adopts one it did not make. `job` 0 is the caller's own.
+    pub fn vmo_create_maker(vmo: u64, job: u64) -> Ret {
+        syscall(VMO_CREATE_MAKER, [vmo as usize, job as usize, 0, 0, 0, 0])
+    }
     /// `stream_create(vmo, flags, seek, job) -> stream` (STR1): a stream over a file VMO (`abi::stream::READ`, `WRITE`, `APPEND`), its offset at `seek`. `job` 0 is the caller's own.
     pub fn stream_create(vmo: u64, flags: u64, seek: u64, job: u64) -> Ret {
         syscall(

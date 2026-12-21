@@ -1203,7 +1203,7 @@ fn a_replace_through_a_view_counts_its_region_and_is_refused_when_the_views_clos
         .set_content_size_step(&mut mm, &mut jobs, id, 4 * PAGE, 1, &mut at)
         .unwrap());
     let maker = ObjId::from_words([7, 0]).unwrap();
-    assert!(vmos.file_claim(id, maker));
+    assert_eq!(vmos.file_claim(id, maker), Some(0));
     let vr = vmos.vr(id);
     let rw = Perms::RW.user();
     let replace = |a: &mut AddressSpace,
@@ -1255,6 +1255,6 @@ fn a_replace_through_a_view_counts_its_region_and_is_refused_when_the_views_clos
     assert_eq!(vmos.file_counts(id), Some((0, 0, 0)));
     assert!(vmos.take_holders().is_none(), "no second note");
     a.destroy(&mut mm, &mut vmos, &mut jobs);
-    vmos.file_unclaim(id);
+    vmos.file_unclaim(id, Some(maker));
     vmos.release(&mut mm, &mut jobs, id).unwrap();
 }

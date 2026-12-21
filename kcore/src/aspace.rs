@@ -2408,9 +2408,9 @@ pub struct Vmos {
     gone: alloc::vec::Vec<(u64, crate::object::ObjId)>,
     /// The pager VMOs this store holds now (what `reserve_pager_note` sizes `gone` for).
     pager_vmos: u32,
-    /// File VMOs that went from one outside holder to none (STR7, `Vmos::file_note`), each as (its id, its uid, the object of its maker, which is told): the memory worker settles the level NO_HOLDERS of
-    /// that object (`take_holders`). At most one note per VMO (`FileRec::pending`). Its room is made with the VMO's file record (`reserve_file_note`: a hold's end never allocates), 32 bytes a file VMO.
-    released: alloc::vec::Vec<(u64, u64, crate::object::ObjId)>,
+    /// File VMOs that went from one outside holder to none (STR7, `Vmos::file_note`), each as (its id, its uid): the memory worker settles the level NO_HOLDERS of
+    /// the file's maker as it is when the note is taken (`take_holders`, STR15). At most one note per VMO (`FileRec::pending`). Its room is made with the VMO's file record (`reserve_file_note`: a hold's end never allocates), 16 bytes a file VMO.
+    released: alloc::vec::Vec<(u64, u64)>,
     /// The file VMOs this store holds now (what `reserve_file_note` sizes `released` and `retired` for).
     file_recs: u32,
     /// The hold nodes (STR14) of file records that went with their VMO: the memory worker retires them after the family's section (`take_retired`; the epoch's retire may reclaim,

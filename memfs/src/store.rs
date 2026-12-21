@@ -194,9 +194,16 @@ pub trait Vmos {
     fn write(&mut self, v: &Self::Vmo, offset: usize, data: &[u8]) -> Result<(), StoreError>;
     /// The file is gone: drop the server's handle (mappings and clients' handles keep the pages).
     fn close(&mut self, v: Self::Vmo);
-    /// Make the VMO a file that streams can be made over (STR9): its content size is `len` (a first size adopts what the VMO holds), and its growth past its
-    /// pages asks the server's pager, with `key` in the request. Not called twice for one VMO. The default does nothing (a store without streams).
+    /// Make the VMO a file that streams can be made over (STR9), step one: its content size is `len` (a first size adopts what the VMO holds), and its growth past its
+    /// pages asks the server's pager, with `key` in the request. Not called twice for one VMO **that it succeeded for** (`PagedFile::granted`): after a failure the next open calls it again, so it
+    /// must leave nothing attached when it fails. The default does nothing (a store without streams).
     fn attach_stream(&mut self, _v: &Self::Vmo, _key: u64, _len: usize) -> Result<(), StoreError> {
+        Ok(())
+    }
+    /// Step two (STR15): **the file's maker.** The store claims the file with `vmo_create_maker` and puts the maker's handle in `v`'s place, closing the handle it replaces, and arms the report of the last
+    /// holder's going on it, **only once every step has succeeded**: on a failure `v` is as it was and nothing is claimed, so that a later call can try again (the grants of step one stay: they are
+    /// the VMO's, and step one is not called again). The maker has `v`'s rights and WAIT: the level NO_HOLDERS is on it. Not called twice for one VMO it succeeded for. The default does nothing.
+    fn claim_stream(&mut self, _v: &mut Self::Vmo, _key: u64) -> Result<(), StoreError> {
         Ok(())
     }
     /// The file's length changed (the server's own `SetSize`): say so to the VMO's content size. Only called for a VMO `attach_stream` was called for.
@@ -215,6 +222,8 @@ pub struct PagedFile<H> {
     shared: bool,
     /// Streams can be made over the VMO (`PagedStore::open_stream`): its content size is the file's length, which the server's resizes keep up.
     streamed: bool,
+    /// Step one of the stream's making (`Vmos::attach_stream`: the content size and the grants) has succeeded for the VMO and is not made again, whether or not step two (`claim_stream`) has.
+    granted: bool,
 }
 
 impl<H> PagedFile<H> {
@@ -267,12 +276,23 @@ impl<V: Vmos> PagedStore<V> {
             f.vmo = Some(self.vmos.create(round_up(len).max(PAGE))?);
         }
         if !f.streamed {
-            let v = f.vmo.as_ref().expect("made above");
-            if let Err(e) = self.vmos.attach_stream(v, key, len) {
+            let v = f.vmo.as_mut().expect("made above");
+            // (step one once; step two until it succeeds. A VMO this call made is closed on a failure and made again by the next open, with nothing attached to it)
+            let r = if f.granted {
+                Ok(())
+            } else {
+                self.vmos.attach_stream(v, key, len)
+            };
+            let r = r.and_then(|()| {
+                f.granted = true;
+                self.vmos.claim_stream(v, key)
+            });
+            if let Err(e) = r {
                 if made {
                     if let Some(v) = f.vmo.take() {
                         self.vmos.close(v);
                     }
+                    f.granted = false;
                 }
                 return Err(e);
             }
@@ -296,6 +316,7 @@ impl<V: Vmos> Store for PagedStore<V> {
             vmo: None,
             shared: false,
             streamed: false,
+            granted: false,
         }
     }
 
