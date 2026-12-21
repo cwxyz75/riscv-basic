@@ -69,7 +69,7 @@ File and line references are to commit 1c1cfc87 (2026-12-20); find the named fun
 | STR7 | Kernel: the no-outside-holders signal, and the count of executable views | STR1 |
 | STR8 | fsd and memfsd share one request handler (`fileserver`) | — |
 | STR9 | memfsd, `rt` and libc on streams for `/tmp` and the boot image | STR2, STR7, STR8 |
-| STR10 | fsd on streams: block reservations, the dirty budget, let-go, the priority ceiling | STR4-STR9, STR15 |
+| STR10 | fsd on streams: block reservations, the dirty budget, let-go, the priority ceiling | STR4-STR9, STR15, STR16 |
 | STR11 | The old paths go: `rt::direct`, the state page, `APPEND`, `DATA_VMO`, the shared-offset slots | STR10, STR12 |
 | STR12 | procd renders each `/proc` file once, at open | STR9 |
 | STR13 | Real `fcntl` and `flock` locks | STR9 |
