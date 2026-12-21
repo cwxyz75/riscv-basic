@@ -185,18 +185,14 @@ Write the tests first and watch each fail on today's code.
 - **STR10:** waits for this ticket, so fsd is written against this shape.
 - **STR19:** deletes memfsd's image copy and simplifies procd on top of this.
 
-## Open questions for the owner
+## Owner's answers (2026-12-21)
 
-1. **One major for the epic, or one per ticket?** STR15 is 28.0, and STR16 and this ticket each change meanings again. The written rule
-   gives each its own major. The tickets follow it unless the owner rules that tickets of one unmerged epic may share one.
-2. **The spec's "may".** This ticket reads KERNEL-V1-SPEC's 2026-12-20 item 1 as permitting every VMO to have a content size: no
-   amendment. If the owner reads it otherwise, a one-line amendment is needed, and only the owner can approve it.
-3. **Who pays for the record.** Kept in every VMO's record charge, as today (recommended). The alternative, charging whoever first
-   makes it, would save about 11% of an anonymous VMO's kernel bytes, but a record would need its own payer.
-4. **`vmo_create(0)`.** Kept INVALID_ARGS (recommended: the kernel assumes a VMO has a page). An empty file is one page with content 0,
-   set by the creator.
-5. **`pager_grant` and `pager_revoke`** (the record, section 10, Q5): the record recommends one signature for both grant models:
-   `pager_revoke` always reads a length, and both return bytes. That should be done in the same major as this ticket, folded in here
-   or as its own small ticket, in place of the held "`pager_revoke` gets its own call" follow-up. If the owner says fold it in, it is
-   item 10 of this ticket: `ksys/src/pager.rs` (`grant_limit`, `revoke_checked`), the VMO topic gains `limit`, memfsd reads the limit
-   there in place of its revoke at `TOP` (`memfsd.rs:738-742`, `874-878`), its fake follows, and the STR2 and STR4 tests.
+The owner accepted every recommendation of this ticket and of the record.
+
+1. **ABI: the written rule.** Each ticket that changes a meaning takes its own major (STR15 28.0, then STR16, then this ticket).
+2. **The spec's "may":** permissive, no amendment.
+3. **The record charge:** kept in every VMO's record charge, as today.
+4. **`vmo_create(0)`:** stays INVALID_ARGS.
+5. **`pager_grant` and `pager_revoke`: unify.** Folded into this ticket as item 10 (no separate "`pager_revoke` gets its own call" follow-up).
+
+Nothing is open for the engineer.
