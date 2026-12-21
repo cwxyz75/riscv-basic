@@ -39102,6 +39102,124 @@ fn an_unlinked_mapped_file_keeps_its_data() -> Outcome {
     Ok(())
 }
 
+/// T390: an unlinked /tmp file that a client mapped MAP_PRIVATE and writable and forked (the parent's copy, and a SNAPSHOT of it in the child) is freed by memfsd when the last of the
+/// two ends, whichever it is: memfsd hears NO_HOLDERS once, and the file's pages (memfsd's job's) come back. The parent first left the count at 1 for good, and the file's memory
+/// stayed until memfsd ended.
+fn memfsd_frees_an_unlinked_file_after_a_forked_private_mapping() -> Outcome {
+    for parent_first in [true, false] {
+        let rootj = root_job()?;
+        let mj = job(rootj, 1, 16, 8192)?;
+        let (_p, mut root, _bi) = start_memfsd_in(Some(mj))?;
+        let mut tmp = root
+            .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+            .map_err(|e| msg_e(e, line!()))?;
+        // (one round of the writes on a file that then goes, before the baseline: memfsd's heap keeps one chunk it mapped, as `memfsd_get_vmo_answers_for_every_regular_file`)
+        let cold = job_use(mj, R::Pages)?.0;
+        let mut w = tmp
+            .open(b"w", pfl::CREATE, prt::READ | prt::WRITE)
+            .map_err(|e| msg_e(e, line!()))?;
+        for i in 0..8u64 {
+            w.write(i * 32 * 1024, &alloc::vec![0x41u8; 32 * 1024])
+                .map_err(|e| msg_e(e, line!()))?;
+        }
+        w.set_size(0).map_err(|e| msg_e(e, line!()))?;
+        tmp.unlink(b"w").map_err(|e| msg_e(e, line!()))?;
+        w.close();
+        let until = sys::clock_get() + 2000;
+        let base = loop {
+            let now = job_use(mj, R::Pages)?.0;
+            if now < cold + rt::heap::CHUNK_PAGES as u64 + 16 {
+                break now;
+            }
+            ensure!(
+                sys::clock_get() < until,
+                "the warm-up file's pages came back ({cold}, now {now})"
+            );
+            rt::io::nap(2);
+        };
+        let mut f = tmp
+            .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+            .map_err(|e| msg_e(e, line!()))?;
+        for i in 0..8u64 {
+            f.write(i * 32 * 1024, &alloc::vec![0x42u8; 32 * 1024])
+                .map_err(|e| msg_e(e, line!()))?;
+        }
+        let (v, _, len) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+        ensure_eq!(len, 256 * 1024, "the length");
+        let c = ok(
+            sys::vmo_create_child(v, 0, len, 0, rt::abi::child_flags::PRIVATE),
+            "a PRIVATE copy of the file",
+        )?
+        .a1 as u64;
+        let at = ok(
+            sys::process_map_anywhere(me()?, c, 0, len, PF_R | PF_W),
+            "map the copy",
+        )?
+        .a1 as u64;
+        ok(sys::vmo_write(c, 0, [7u8].as_ptr(), 1), "write the copy")?;
+        let p = proc_create()?;
+        ok(
+            sys::process_clone_region(me()?, p, at, rt::abi::clone_mode::SNAPSHOT),
+            "fork the region",
+        )?;
+        // (only the copy and the fork hold the file: the name, the connection and the view are gone)
+        tmp.unlink(b"f").map_err(|e| msg_e(e, line!()))?;
+        f.close();
+        sys::handle_close(v);
+        let held = job_use(mj, R::Pages)?.0;
+        ensure!(
+            held >= base + 60,
+            "the file's pages are memfsd's job's while the copy and the fork hold it ({base} to {held})"
+        );
+        let end_copy = || -> Outcome {
+            sys::handle_close(c);
+            ok(sys::process_unmap(me()?, at), "unmap the copy")?;
+            Ok(())
+        };
+        let end_fork = || -> Outcome {
+            ok(sys::process_kill(p, 5), "end the fork")?;
+            wait_ended(p, 20_000)?;
+            sys::handle_close(p);
+            Ok(())
+        };
+        if parent_first {
+            end_copy()?;
+            // (the fork still holds the file: its pages stay)
+            rt::io::nap(20);
+            let now = job_use(mj, R::Pages)?.0;
+            ensure!(
+                now >= base + 60,
+                "the fork holds the file after its parent ({base} to {now})"
+            );
+            end_fork()?;
+        } else {
+            end_fork()?;
+            rt::io::nap(20);
+            let now = job_use(mj, R::Pages)?.0;
+            ensure!(
+                now >= base + 60,
+                "the copy holds the file after the fork ({base} to {now})"
+            );
+            end_copy()?;
+        }
+        let until = sys::clock_get() + 2000;
+        loop {
+            let now = job_use(mj, R::Pages)?.0;
+            if now < base + 16 {
+                break;
+            }
+            ensure!(
+                sys::clock_get() < until,
+                "the file's pages came back (parent first: {parent_first}; {base}, now {now})"
+            );
+            rt::io::nap(2);
+        }
+        tmp.close();
+        root.close();
+    }
+    Ok(())
+}
+
 /// T16 (V4, NT's `STATUS_USER_MAPPED_FILE`): when the mapper is in another job than memfsd, a truncate that would take pages it has mapped is
 /// refused, and changes nothing: the file keeps its length and bytes, and the mapper is not ended. Growing is allowed; a truncate of what nobody maps is.
 fn a_truncate_under_another_jobs_mapping_is_refused() -> Outcome {
@@ -68268,6 +68386,10 @@ pub fn app_main() -> i32 {
             an_unlinked_mapped_file_keeps_its_data,
         ),
         (
+            "memfsd_frees_an_unlinked_file_after_a_forked_private_mapping",
+            memfsd_frees_an_unlinked_file_after_a_forked_private_mapping,
+        ),
+        (
             "a_truncate_under_another_jobs_mapping_is_refused",
             a_truncate_under_another_jobs_mapping_is_refused,
         ),
@@ -69708,6 +69830,10 @@ pub fn app_main() -> i32 {
         (
             "a_killed_clients_holds_are_given_back",
             stream_tests::a_killed_clients_holds_are_given_back,
+        ),
+        (
+            "a_forked_private_mapping_lets_the_file_go",
+            stream_tests::a_forked_private_mapping_lets_the_file_go,
         ),
         (
             "a_view_made_after_the_signal_lowers_it",

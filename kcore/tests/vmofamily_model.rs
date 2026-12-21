@@ -1253,7 +1253,7 @@ fn a_files_outside_counts_equal_a_recount_of_its_holders() {
             let before = vmos.file_outside(file.id).unwrap();
             let s = rng.below(WIN);
             let n = 1 + rng.below((WIN - s).min(6));
-            match rng.below(10) {
+            match rng.below(11) {
                 0 if holds.len() < 12 => {
                     let h = Hold {
                         exec: rng.chance(30),
@@ -1338,6 +1338,29 @@ fn a_files_outside_counts_equal_a_recount_of_its_holders() {
                         } else {
                             vmos.release(&mut mm, &mut jobs, c.id).unwrap();
                         }
+                    }
+                }
+                // (T390: a SNAPSHOT of a copy counted in the file: the child shows the file's pages through the node put over the copy, so it is counted in the same file with the
+                // same EXECUTE bit, in the attach, and it outlives the copy or is outlived by it; a merge of the node counts nothing. The kernel's fork does this to every private
+                // mapping of a view)
+                9 if !children.is_empty() && children.len() < 10 && vmos.reserve_n(2).is_ok() => {
+                    let (src, exec) = children[rng.below(children.len() as u64) as usize];
+                    if let Ok(c) = vmos.child_prepare(
+                        &mut jobs,
+                        src,
+                        0,
+                        VPAGES,
+                        job,
+                        ChildMode::Snapshot,
+                        vmos.host_uids(2),
+                    ) {
+                        vmos.child_stage(&mut mm, &mut jobs, (c.id, src), (0, VPAGES));
+                        vmos.child_settle(&mut mm, &mut jobs, (c.id, src), (0, VPAGES));
+                        vmos.child_attach(&mut jobs, c.id, src, 0, VPAGES, ChildMode::Snapshot);
+                        vmos.snapshot_fence(src, c.id);
+                        let (sr, cr) = (vmos.vr(src), vmos.vr(c.id));
+                        vmos.snapshot_unfence(&mut mm, &mut jobs, sr, cr);
+                        children.push((c.id, exec));
                     }
                 }
                 8 if !children.is_empty() => {
