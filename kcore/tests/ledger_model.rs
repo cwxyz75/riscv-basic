@@ -245,6 +245,72 @@ impl World {
         }
     }
 
+    /// STR5: a page charge held by `from` moves to `to`. The expected answer is computed apart from the ledger's code: the levels of `to`'s side, from `to` up to the lowest job
+    /// above both (not including it), each have room for the amount; a move that passes a limit there is refused and changes nothing, and any other is made, however full the
+    /// common ancestor and the levels above it are (they hold the pages before and after). Skipped when a level at or above the common ancestor is over its limit already (the
+    /// reference's `charge` would refuse it, which the move does not).
+    fn transfer(&mut self) {
+        let pages: Vec<usize> = self
+            .held
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, k, _))| matches!(k, Kind::R(Resource::Pages)))
+            .map(|(i, _)| i)
+            .collect();
+        if pages.is_empty() {
+            return;
+        }
+        let i = pages[self.rng.below(pages.len() as u64) as usize];
+        let (from, _, n) = self.held[i];
+        let to = self.pick_job();
+        let mut from_chain = vec![from];
+        while let Some(p) = self.reference.parent(*from_chain.last().unwrap()) {
+            from_chain.push(p);
+        }
+        let mut lca = to;
+        while !from_chain.contains(&lca) {
+            lca = self.reference.parent(lca).unwrap();
+        }
+        let over = |w: &World, c: JobId| {
+            let limit = w.reference.limits(c).unwrap().effective(Resource::Pages);
+            w.reference.usage(c).unwrap().pages > limit
+        };
+        let mut c = lca;
+        loop {
+            if over(self, c) {
+                return;
+            }
+            match self.reference.parent(c) {
+                Some(p) => c = p,
+                None => break,
+            }
+        }
+        let mut room = true;
+        let mut c = to;
+        while c != lca {
+            let limit = self.reference.limits(c).unwrap().effective(Resource::Pages);
+            let used = self.reference.usage(c).unwrap().pages;
+            room &= limit == UNLIMITED || used + n <= limit;
+            c = self.reference.parent(c).unwrap();
+        }
+        let want = if room || from == to {
+            Ok(())
+        } else {
+            Err(JobError::Exceeded)
+        };
+        let h = self.hart();
+        let got = self.ledger.transfer(h, from, to, Resource::Pages, n);
+        assert_eq!(
+            got, want,
+            "a move of {n} pages from {from:?} to {to:?} (common ancestor {lca:?}): the ledger answered {got:?}"
+        );
+        if got.is_ok() {
+            self.reference.credit(from, Resource::Pages, n);
+            assert_eq!(self.reference.charge(to, Resource::Pages, n), Ok(()));
+            self.held[i].0 = to;
+        }
+    }
+
     fn set_limits(&mut self) {
         let j = self.pick_job();
         let limits = self.limits();
@@ -264,7 +330,8 @@ impl World {
                     self.credit(i);
                 }
             }
-            80..=89 => self.set_limits(),
+            80..=84 => self.set_limits(),
+            85..=89 => self.transfer(),
             90..=95 => self.charge_io(),
             96..=97 => {
                 let (h, of) = (self.hart(), self.hart());
@@ -564,4 +631,76 @@ fn stock_touches_the_shared_counters_once_per_batch() {
             assert_eq!(l.usage(j).unwrap().get(r), held * u);
         }
     }
+}
+
+/// STR5: a move of a page charge counts the jobs below the common ancestor and nothing else. Siblings under a full parent exchange pages (a charge and then a credit would
+/// pass the parent's limit for a moment and be refused); a refusal at the receiver's own limit changes nothing; a move to an ancestor or from one touches one side only.
+#[test]
+fn a_move_counts_no_shared_ancestor_twice_and_refuses_only_at_the_receiver() {
+    let lim = |pages| Limits {
+        pages,
+        ..Limits::UNLIMITED
+    };
+    let l = Ledger::new(2, Config::KERNEL);
+    let (p, a, b) = (
+        JobId::from_index(1),
+        JobId::from_index(2),
+        JobId::from_index(3),
+    );
+    l.create(0, p, JobId::ROOT, &lim(10)).unwrap();
+    l.create(0, a, p, &lim(UNLIMITED)).unwrap();
+    l.create(0, b, p, &lim(5)).unwrap();
+    // (the batches would put stock on the counters: the exact path, so the counters are the charges)
+    assert_eq!(l.charge(0, a, Resource::Pages, 10), Ok(()));
+    l.drain_job(0, p);
+    assert_eq!(l.usage(p).unwrap().pages, 10);
+    // the parent is full: a charge to b is refused, a move of five pages is not
+    assert_eq!(l.charge(1, b, Resource::Pages, 5), Err(JobError::Exceeded));
+    assert_eq!(l.transfer(1, a, b, Resource::Pages, 5), Ok(()));
+    assert_eq!(
+        l.usage(p).unwrap().pages,
+        10,
+        "the parent holds them before and after"
+    );
+    assert_eq!(l.usage(a).unwrap().pages, 5);
+    assert_eq!(l.usage(b).unwrap().pages, 5);
+    assert_eq!(l.usage(JobId::ROOT).unwrap().pages, 10);
+    // the receiver's own limit refuses, and nothing moved
+    assert_eq!(
+        l.transfer(1, a, b, Resource::Pages, 1),
+        Err(JobError::Exceeded)
+    );
+    assert_eq!(l.usage(a).unwrap().pages, 5);
+    assert_eq!(l.usage(b).unwrap().pages, 5);
+    // to an ancestor: only the sender's side is credited; from it: only the receiver's side is charged
+    assert_eq!(l.transfer(0, b, p, Resource::Pages, 2), Ok(()));
+    assert_eq!(l.usage(b).unwrap().pages, 3);
+    assert_eq!(
+        l.usage(p).unwrap().pages,
+        10,
+        "the parent's use includes what is below it"
+    );
+    assert_eq!(l.transfer(0, p, a, Resource::Pages, 2), Ok(()));
+    assert_eq!(l.usage(p).unwrap().pages, 10);
+    assert_eq!(l.usage(a).unwrap().pages, 7);
+    // a job that is gone, a move of nothing, a move to oneself
+    assert_eq!(
+        l.transfer(0, a, JobId::from_index(9), Resource::Pages, 1),
+        Err(JobError::NoSuchJob)
+    );
+    assert_eq!(l.transfer(0, a, b, Resource::Pages, 0), Ok(()));
+    assert_eq!(l.transfer(0, a, a, Resource::Pages, 3), Ok(()));
+    assert_eq!(l.usage(a).unwrap().pages, 7);
+    // a grandchild: the levels below the common ancestor are its own and its parent's, and the parent's limit counts it
+    let c = JobId::from_index(4);
+    l.create(0, c, b, &lim(UNLIMITED)).unwrap();
+    assert_eq!(l.transfer(1, a, c, Resource::Pages, 2), Ok(()));
+    assert_eq!(l.usage(b).unwrap().pages, 5);
+    assert_eq!(
+        l.transfer(1, a, c, Resource::Pages, 1),
+        Err(JobError::Exceeded)
+    );
+    assert_eq!(l.usage(a).unwrap().pages, 5);
+    assert_eq!(l.usage(c).unwrap().pages, 2);
+    assert_eq!(l.usage(p).unwrap().pages, 10);
 }

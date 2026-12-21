@@ -289,6 +289,76 @@ fn release_against_a_drain() {
     assert_eq!(root.counted(JobId::ROOT, O), 0, "no credit lost or doubled");
 }
 
+/// STR5: a move of two pages between siblings (hart 0) against a charge of a third job below the same parent (hart 1), the parent's limit being exactly what the two together
+/// use: the move does not touch the parent, so **both succeed on every schedule** and the parent's counter never passes its limit. A move that charged the receiver's whole chain and
+/// then credited the sender's (negative control `fault-ledger-transfer-charges-all`) would be refused for the parent's limit or let the other charge in between.
+fn a_move_against_a_charge() {
+    let l = Arc::new(Ledger::with_capacity(2, small(), 5));
+    let (p, a, b, c) = (
+        JobId::from_index(1),
+        JobId::from_index(2),
+        JobId::from_index(3),
+        JobId::from_index(4),
+    );
+    let pages = |n| Limits {
+        pages: n,
+        ..Limits::UNLIMITED
+    };
+    l.create(0, p, JobId::ROOT, &pages(3)).unwrap();
+    for j in [a, b, c] {
+        l.create(0, j, p, &Limits::UNLIMITED).unwrap();
+    }
+    l.charge(0, a, Resource::Pages, 2).unwrap();
+    l.drain_job(0, p);
+    let mover = {
+        let l = l.clone();
+        thread::spawn(move || {
+            let r = l.transfer(0, a, b, Resource::Pages, 2);
+            assert!(
+                l.counted(p, Resource::Pages) <= 3,
+                "the parent passed its limit"
+            );
+            r
+        })
+    };
+    let charger = {
+        let l = l.clone();
+        thread::spawn(move || {
+            let r = l.charge(1, c, Resource::Pages, 1);
+            assert!(
+                l.counted(p, Resource::Pages) <= 3,
+                "the parent passed its limit"
+            );
+            r
+        })
+    };
+    assert_eq!(
+        mover.join().unwrap(),
+        Ok(()),
+        "the move does not touch the parent"
+    );
+    assert_eq!(
+        charger.join().unwrap(),
+        Ok(()),
+        "the parent has room for the charge whatever the move does"
+    );
+    assert_eq!(l.usage(p).unwrap().pages, 3);
+    assert_eq!(
+        (
+            l.usage(a).unwrap().pages,
+            l.usage(b).unwrap().pages,
+            l.usage(c).unwrap().pages
+        ),
+        (0, 2, 1)
+    );
+    l.drain_job(0, p);
+    assert_eq!(
+        l.counted(p, Resource::Pages),
+        3,
+        "no page lost or counted twice"
+    );
+}
+
 /// Bounded preemptions keep each model inside the models job's budget (the controls' races need two).
 #[cfg(loom)]
 fn bounded() -> loom::model::Builder {
@@ -307,6 +377,19 @@ fn loom_chargers_and_a_drainer() {
 #[test]
 fn loom_death_against_a_refusal() {
     bounded().check(death_against_a_refusal);
+}
+
+#[cfg(loom)]
+#[test]
+fn loom_a_move_against_a_charge() {
+    bounded().check(a_move_against_a_charge);
+}
+
+#[cfg(shuttle)]
+#[test]
+fn shuttle_a_move_against_a_charge() {
+    known_pct(a_move_against_a_charge, 0, 3, 20); // (`fault-ledger-transfer-charges-all`)
+    shuttle::check_pct(a_move_against_a_charge, 20000, 3);
 }
 
 #[cfg(loom)]
