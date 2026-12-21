@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: streams
-blocked_by: [STR4, STR5, STR6, STR7, STR9]
+blocked_by: [STR4, STR5, STR6, STR7, STR9, STR15]
 refs: [STR0, OD394, OD395, OD396, FI1, FA7, FS-SPEC, CONCURRENCY]
 ---
 
@@ -34,7 +34,7 @@ refs: [STR0, OD394, OD395, OD396, FI1, FA7, FS-SPEC, CONCURRENCY]
 6. **`unpaid` pages** from `writeback_done` are decommitted at once (STR5).
 7. **Sizes.** SETSIZE stays a request: flush the cut tail, update the inode, then `vmo_set_content_size`. Growth's size comes back from
    `pager_query_dirty`; the inode takes it, and `modified_ns` as mtime, in the run's transaction. STAT and FSTAT answer the kernel's content size and time for a file that is open, and flush nothing (they flush the file today). A QUERY or MAKE_INDEX on size or mtime first takes the figures of the files on the dirty list into their inodes: these exist in fsd only.
-8. **Let-go.** Bind NO_HOLDERS (STR7) per file VMO: on it, write back, then close. Delete `holders`, `mapped`, `stuck` and the shrink probe.
+8. **Let-go.** Bind NO_HOLDERS (STR7) per file VMO, on the handle `pager_create_vmo` with FILE returns (the maker from creation, with WAIT: STR15): on it, write back, then close. Delete `holders`, `mapped`, `stuck` and the shrink probe.
 9. **`sync`** on one file flushes that file and commits. Keep a list of files with dirty pages for a whole-volume sync.
 10. **Priority ceiling (OD395).** First thing in `main`, fsd and blkd call `thread_set_sched(0, 21, 0)` and stop with a named line if it is refused. Narrow CONCURRENCY rule 3 for pager waits. The
     session's job allows 31 (`init/src/session.rs:263`); launched programs stop at 20. Check the result of the session's `job_set_sched`, ignored today.
