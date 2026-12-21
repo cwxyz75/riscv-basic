@@ -15,13 +15,10 @@
 //! answers false. That call has then announced itself to the driver, which raises [`BlkDevice::completion_event`] at the next
 //! completion.
 
-extern crate alloc;
-
 use crate::ring::{Consumer, EventBell, Kind, Mapping, Producer, Shape, Wait};
 use crate::sys;
 use abi::rights::Rights;
 use abi::status::Status as Sys;
-use alloc::vec::Vec;
 use fsfmt::{DevError, Device, BLOCK};
 use proto::blk::{self, ring::Entry, Op, Status, SECTOR};
 
@@ -160,7 +157,7 @@ pub struct BlkDevice {
     /// The channel's calls: the request and reply buffers, kept from call to call.
     txid: u32,
     req: falloc::FVec<u8>,
-    rx: Vec<u8>,
+    rx: falloc::FVec<u8>,
 }
 
 /// `bits` (fewer than 64) ones from bit `at`.
@@ -221,7 +218,11 @@ impl BlkDevice {
             scratch: [0; BLOCK],
             txid: 2,
             req: falloc::FVec::try_with_capacity(blk::REQ_HEADER + BLOCK).ok()?,
-            rx: alloc::vec![0u8; REPLY_MAX],
+            rx: {
+                let mut rx = falloc::FVec::try_with_capacity(REPLY_MAX).ok()?;
+                rx.try_resize(REPLY_MAX, 0).ok()?;
+                rx
+            },
         })
     }
 

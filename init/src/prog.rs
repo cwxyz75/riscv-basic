@@ -72,7 +72,7 @@ impl Prog {
         let mut f = dir.open(rel, 0, proto::file::rights::READ)?;
         let data = f.read_all();
         f.close();
-        Ok(data?)
+        Ok(data?.to_vec())
     }
 
     /// The entries of a directory.
@@ -87,7 +87,7 @@ impl Prog {
         };
         let list = d.read_dir();
         d.close();
-        Ok(list?)
+        Ok(list?.into_iter().collect())
     }
 
     /// The connection a path is relative to: `/` for absolute paths when the program was given a

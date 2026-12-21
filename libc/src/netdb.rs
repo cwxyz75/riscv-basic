@@ -1,5 +1,5 @@
 //! `getaddrinfo` and friends (S9 step 7, S9-SPEC 11.2): IPv4 only, numeric services only, answers from the stub resolver of
-//! `rt::resolve` over `/svc/net`. `RESOLVER=ADDR:PORT` in the environment replaces the configured DNS server (the test hook).
+//! `resolve` over `/svc/net`. `RESOLVER=ADDR:PORT` in the environment replaces the configured DNS server (the test hook).
 use crate::errno;
 use alloc::boxed::Box;
 use core::ffi::{c_char, c_int, c_void, CStr};
@@ -94,15 +94,13 @@ pub unsafe extern "C" fn getaddrinfo(
                 }
             };
             let deadline = rt::sys::clock_get() + 12_000;
-            match crate::socket::with_net_pub(|n| {
-                Ok(rt::resolve::resolve(n, name, server, deadline))
-            }) {
+            match crate::socket::with_net_pub(|n| Ok(resolve::resolve(n, name, server, deadline))) {
                 Ok(Ok(a)) => a,
-                Ok(Err(rt::resolve::ResolveError::Timeout)) => return EAI_AGAIN,
+                Ok(Err(resolve::ResolveError::Timeout)) => return EAI_AGAIN,
                 Ok(Err(
-                    rt::resolve::ResolveError::NoSuchName
-                    | rt::resolve::ResolveError::NoData
-                    | rt::resolve::ResolveError::BadName,
+                    resolve::ResolveError::NoSuchName
+                    | resolve::ResolveError::NoData
+                    | resolve::ResolveError::BadName,
                 )) => return EAI_NONAME,
                 Ok(Err(_)) => return EAI_FAIL,
                 Err(e) => {

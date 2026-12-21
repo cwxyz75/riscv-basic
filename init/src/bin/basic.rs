@@ -115,7 +115,7 @@ fn read_under_home(root: u64, path: &str) -> Option<String> {
     let mut f = dir.open(full.as_bytes(), 0, rights::READ).ok()?;
     let data = f.read_all();
     f.close();
-    String::from_utf8(data.ok()?).ok()
+    String::from_utf8(data.ok()?.to_vec()).ok()
 }
 
 fn golden(p: &prog::Prog, name: &[u8]) -> Result<(), i32> {

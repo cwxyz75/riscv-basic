@@ -142,7 +142,7 @@ enum Work {
     /// A client's, on connection `rq.key` (parked), with the handle that came with it; its reply is made with `rq`.
     Request {
         rq: Req,
-        msg: Vec<u8>,
+        msg: falloc::FVec<u8>,
         handle: Option<u64>,
     },
     /// The pager's: `count` pages of `node` from `page`.
@@ -2025,7 +2025,7 @@ pub fn app_main() -> i32 {
         let mut v = rt::fs::Fs::new(h);
         rt::clock::Clock::connect(&mut v)
             .ok()
-            .map(|c| Backend::new(c.into_channel(), 1, proto::clock::REPLY_LEN))
+            .and_then(|c| Backend::new(c.into_channel(), 1, proto::clock::REPLY_LEN).ok())
     });
     let listeners = [
         env.handle(Role::ServiceListener),

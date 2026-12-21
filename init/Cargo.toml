@@ -22,6 +22,7 @@ clockmodel = { path = "../clockmodel" }
 mounts = { path = "../mounts" }
 pathres = { path = "../pathres" }
 rt = { path = "../rt", features = ["heap"] }
+resolve = { path = "../resolve" }
 libsys = { path = "../libsys", default-features = false }
 abi = { path = "../abi" }
 kfuzz-gen = { path = "../kfuzz-gen" }

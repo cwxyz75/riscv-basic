@@ -59,7 +59,7 @@ lint-target:
 	cd home/kernel && cargo clippy -- -D warnings
 	# (user space's clippy is the pinned nightly's: `--no-deps`, so that the crates every build shares are linted once, by the host lint's stable clippy, and a newer nightly's new lints do not
 	# fail them here; rt, oslibc and init, which only user space builds, are linted by the nightly's clippy)
-	scripts/user_cargo.sh clippy --no-deps -p rt -p oslibc -p init -- -D warnings
+	scripts/user_cargo.sh clippy --no-deps -p rt -p resolve -p oslibc -p init -- -D warnings
 	cd kernel && cargo clippy -- -D warnings
 	# SFU2: the latency trace's code is linted on every pull request too (a stack-frame lint in `latency::report` was found only by hand, KSC1)
 	cd kernel && cargo clippy --features latency-trace --target-dir ../target/clippy-latency -- -D warnings

@@ -7,11 +7,8 @@
 //! (`crate::aread`), which holds no thread while it waits for the image and is bound on the server's port; the machine itself, and the steps both share, are
 //! `svc::aload`, tested on the host.
 
-extern crate alloc;
-
 use crate::sys;
 use abi::rights::Rights;
-use alloc::vec::Vec;
 use kshared::elf::{self, Source};
 use svc::aload;
 
@@ -106,50 +103,29 @@ pub fn spawn_exact(image: &[u8], startup: &[u8], handles: &[u64]) -> Result<u64,
 }
 
 /// The startup message and handles with a duplicate of this process's debug resource added (HD4), if it has one and the message is one it can
-/// extend; otherwise the ones given. The handles are consumed either way, as `spawn` consumes them.
-fn with_debug(startup: &[u8], handles: &[u64]) -> (alloc::vec::Vec<u8>, alloc::vec::Vec<u64>) {
-    use proto::startup::{Role, Startup};
-    let plain = || (startup.to_vec(), handles.to_vec());
+/// extend (`proto::startup::with_role_handle`, which is host-tested under the failing allocator); otherwise copies of the ones given. The handles are consumed
+/// either way, as `spawn` consumes them: closed here if the copies cannot be made (`TooBig`).
+fn with_debug(
+    startup: &[u8],
+    handles: &[u64],
+) -> Result<(falloc::FVec<u8>, falloc::FVec<u64>), SpawnError> {
+    use proto::startup::{with_role_handle, Role};
     let dbg = crate::debug::handle();
-    if dbg == 0 {
-        return plain();
-    }
-    // (LLIM3: only the head is read and written: the strings, inline or in a VMO, are not needed to add a role)
-    let Ok(mut head) = Startup::decode_head(startup, handles.len()) else {
-        return plain();
-    };
-    if head.roles.iter().any(|(r, _)| *r == Role::Debug) {
-        return plain();
-    }
-    let d = sys::handle_duplicate(dbg, Rights::SAME.0);
-    if d.status != 0 {
-        return plain();
-    }
-    if head
-        .roles
-        .try_push((Role::Debug, handles.len() as u32))
-        .is_err()
-    {
-        sys::handle_close(d.a1 as u64);
-        return plain();
-    }
-    let bytes = if head.strings_handle.is_some() {
-        head.encode_split()
+    let made = if dbg == 0 {
+        falloc::FVec::try_from_slice(startup)
+            .and_then(|st| Ok((st, falloc::FVec::try_from_slice(handles)?)))
     } else {
-        // inline: the strings follow the head and are copied as they are, with the head rewritten
-        head.encode_inline(&startup[head.head_len..])
+        with_role_handle(startup, handles, Role::Debug, || {
+            let d = sys::handle_duplicate(dbg, Rights::SAME.0);
+            (d.status == 0).then_some(d.a1 as u64)
+        })
     };
-    match bytes {
-        Ok(Some(bytes)) => {
-            let mut hs = handles.to_vec();
-            hs.push(d.a1 as u64);
-            (bytes.to_vec(), hs)
+    made.map_err(|_| {
+        for &h in handles {
+            sys::handle_close(h);
         }
-        _ => {
-            sys::handle_close(d.a1 as u64);
-            plain()
-        }
-    }
+        SpawnError::TooBig
+    })
 }
 
 /// Like [`spawn`], with the process and all the memory built for it charged to `job` (a job
@@ -161,7 +137,7 @@ pub fn spawn_in(
     handles: &[u64],
     job: u64,
 ) -> Result<u64, SpawnError> {
-    let (bytes, hs) = with_debug(startup, handles);
+    let (bytes, hs) = with_debug(startup, handles)?;
     spawn_in_exact(image, &bytes, &hs, job)
 }
 
@@ -197,7 +173,7 @@ pub fn spawn_from_vmo_in(
     handles: &[u64],
     job: u64,
 ) -> Result<u64, SpawnError> {
-    let (bytes, hs) = with_debug(startup, handles);
+    let (bytes, hs) = with_debug(startup, handles)?;
     spawn_from_vmo_exact(vmo, offset, len, &bytes, &hs, job)
 }
 
@@ -629,7 +605,7 @@ impl ImageRef {
     }
 
     /// The whole extent in memory: for a file of data (a table, a manifest) that a service must read whole, never for a program.
-    pub fn bytes(&self) -> Option<Vec<u8>> {
+    pub fn bytes(&self) -> Option<falloc::FVec<u8>> {
         read_bytes(self.vmo, self.offset, self.len)
     }
 }
@@ -671,7 +647,7 @@ pub fn boot_entries(bi: u64) -> Option<BootTable> {
 
 /// The bytes of a boot image's table (a prefix of the image): its entries borrow them ([`BootTable::entries`]).
 pub struct BootTable {
-    prefix: Vec<u8>,
+    prefix: falloc::FVec<u8>,
     total: usize,
 }
 
@@ -685,14 +661,13 @@ impl BootTable {
 /// Read `len` bytes at `offset` from a VMO into memory, in pieces: a table or a file of data that a program must hold whole (a boot image's table, a test
 /// image a test changes). **Never a program image to spawn**: that is [`spawn_from_vmo`], which copies from the VMO to the segments and holds none of it.
 /// `None` if the extent is outside the VMO or the memory for it cannot be had.
-pub fn read_bytes(vmo: u64, offset: u64, len: u64) -> Option<Vec<u8>> {
+pub fn read_bytes(vmo: u64, offset: u64, len: u64) -> Option<falloc::FVec<u8>> {
     if len == 0 {
         return None;
     }
     let src = VmoSource::new(vmo, offset, len)?;
-    let mut img = Vec::new();
-    img.try_reserve_exact(usize::try_from(len).ok()?).ok()?;
-    img.resize(usize::try_from(len).ok()?, 0);
+    let mut img = falloc::FVec::try_with_capacity(usize::try_from(len).ok()?).ok()?;
+    img.try_resize(usize::try_from(len).ok()?, 0).ok()?;
     let mut at = 0usize;
     while at < img.len() {
         let n = (img.len() - at).min(COPY_PIECE);

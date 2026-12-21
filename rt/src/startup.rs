@@ -1,13 +1,11 @@
 //! Reading the startup message (S4-SPEC section 5) from the bootstrap channel.
 
-extern crate alloc;
-
 use crate::{sys, BOOTSTRAP};
 use abi::limits::{MAX_MSG_BYTES, MAX_MSG_HANDLES};
 use abi::rights::Rights;
 use abi::signals;
 use abi::status::Status;
-use alloc::vec::Vec;
+use falloc::FVec;
 use proto::startup::{Encoded, Head, Role, Startup, StartupError};
 
 /// What a program was started with.
@@ -15,7 +13,7 @@ use proto::startup::{Encoded, Head, Role, Startup, StartupError};
 pub struct Env {
     pub startup: Startup,
     /// The handles that arrived with the message; the startup message's indices refer here.
-    pub handles: Vec<u64>,
+    pub handles: FVec<u64>,
     /// The value the strings' VMO's handle had (LLIM3), closed once read: a test asks the kernel whether it still stands.
     pub strings_closed: Option<u64>,
 }
@@ -58,15 +56,14 @@ impl Env {
 
 /// Read the strings of a split startup message from the VMO at handle `at` (LLIM3): check it is a VMO, copy exactly `len` bytes (one copy: a sender that
 /// keeps a writable handle can change only what its own child reads, and the child validates its copy), close the handle and put 0 in its slot.
-fn take_block(handles: &mut [u64], at: usize, len: usize) -> Result<Vec<u8>, StartupError> {
+fn take_block(handles: &mut [u64], at: usize, len: usize) -> Result<FVec<u8>, StartupError> {
     let h = handles[at];
     // (T377: a VMO is legal tender, whatever backs it: a page that was swapped out comes back, a pager's page is waited for. The wait is this program's alone:
     // its parent's pager can hold up nobody but the child that was given the VMO, and the parent's death ends it)
-    let mut block: Vec<u8> = Vec::new();
-    if block.try_reserve_exact(len).is_err() {
+    let mut block: FVec<u8> = FVec::new();
+    if block.try_resize(len, 0).is_err() {
         return Err(StartupError::BadIndex);
     }
-    block.resize(len, 0);
     let r = sys::vmo_read_all(h, 0, &mut block);
     sys::handle_close(h);
     handles[at] = 0;
@@ -80,8 +77,12 @@ fn take_block(handles: &mut [u64], at: usize, len: usize) -> Result<Vec<u8>, Sta
 /// that came with a message it refuses, so a bad parent cannot leak handles into us. A message whose strings are in a VMO is read in full and its handle
 /// closed (its slot in [`Env::handles`] is 0: the indices stay stable).
 pub fn read() -> Result<Env, EnvError> {
+    // (one buffer for the wait loop: a program that cannot have it never got its startup message, and says so)
+    let mut bytes: FVec<u8> = FVec::new();
+    if bytes.try_resize(MAX_MSG_BYTES, 0).is_err() {
+        return Err(EnvError::Read(Status::NoMemory.code()));
+    }
     loop {
-        let mut bytes = alloc::vec![0u8; MAX_MSG_BYTES];
         let mut handles = [0u64; MAX_MSG_HANDLES];
         let r = sys::channel_read(
             BOOTSTRAP,
@@ -92,7 +93,12 @@ pub fn read() -> Result<Env, EnvError> {
         );
         if r.status == 0 {
             let (nb, nh) = (r.a1, r.a2);
-            let mut hs: Vec<u64> = handles[..nh].to_vec();
+            let Ok(mut hs) = FVec::try_from_slice(&handles[..nh]) else {
+                for &h in &handles[..nh] {
+                    sys::handle_close(h);
+                }
+                return Err(EnvError::Read(Status::NoMemory.code()));
+            };
             let mut strings_closed = None;
             let decoded = Startup::decode_head(&bytes[..nb], nh).and_then(|head: Head| match head
                 .strings_handle
@@ -118,7 +124,7 @@ pub fn read() -> Result<Env, EnvError> {
                     Ok(env)
                 }
                 Err(e) => {
-                    for h in hs {
+                    for &h in hs.iter() {
                         if h != 0 {
                             sys::handle_close(h);
                         }
@@ -144,7 +150,7 @@ pub fn read() -> Result<Env, EnvError> {
                 }
             }
             Some(Status::PeerClosed) => return Err(EnvError::NoMessage),
-            _ => return Err(EnvError::Read(r.status as i32)),
+            _ => return Err(EnvError::Read(r.status)),
         }
     }
 }
@@ -154,11 +160,7 @@ pub fn read() -> Result<Env, EnvError> {
 /// charged to `job` (0: the caller's own job; a handle with MANAGE: the new program's), so a program's arguments are charged to the program that has them.
 /// Every builder of a message that carries a program's arguments calls this. On error `handles` are not touched (the caller still owns them) and nothing
 /// is left behind; the error is a status (a `proto::startup` refusal is `INVALID_ARGS`, `-4`).
-pub fn pack(
-    startup: &Startup,
-    handles: Vec<u64>,
-    job: u64,
-) -> Result<(falloc::FVec<u8>, Vec<u64>), i32> {
+pub fn pack(startup: &Startup, handles: FVec<u64>, job: u64) -> Result<(FVec<u8>, FVec<u64>), i32> {
     let enc = startup.encode_with_handles(handles.len()).map_err(|e| {
         if e == StartupError::NoMemory {
             Status::NoMemory.code()
@@ -186,7 +188,10 @@ pub fn pack(
                 return Err(d.status);
             }
             let mut hs = handles;
-            hs.push(d.a1 as u64);
+            if hs.try_push(d.a1 as u64).is_err() {
+                sys::handle_close(d.a1 as u64);
+                return Err(Status::NoMemory.code());
+            }
             Ok((head, hs))
         }
     }

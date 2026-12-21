@@ -436,7 +436,7 @@ fn fs_cat(root: &mut rt::fs::Fs, path: &[u8]) -> Vec<u8> {
             let r = f.read_all();
             f.close();
             match r {
-                Ok(data) => data,
+                Ok(data) => data.to_vec(),
                 Err(e) => fs_error("cat", path, e).into_bytes(),
             }
         }

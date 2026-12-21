@@ -7,17 +7,14 @@
 //! threads are under way at once on one connection, each getting its own reply. A stream's state from its notices is behind a lock
 //! that is held only while queued messages are read and applied, never across a wait (LSC4).
 
-extern crate alloc;
-
 use crate::fs::Fs;
 use crate::rpc;
 use crate::sync::{Mutex, MutexGuard};
 use crate::sys;
 use abi::signals;
 use abi::status::Status;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use falloc::Reserved;
+use falloc::{FVec, NoMemory, Reserved};
 use proto::net::{self as pn, EpEvent, Info, Request};
 
 /// The largest reply of the stack's service channel: `GetArp` with a full neighbour table (16,388 bytes; `GetStats` is about 1,200 and cannot
@@ -26,11 +23,16 @@ const REPLY_MAX: usize = 4 + 16 * pn::limits::ARP_MAX;
 const _: () = assert!(REPLY_MAX >= 4 + 16 * pn::limits::ARP_MAX && REPLY_MAX >= 4 + 12 * 341);
 
 /// A zeroed buffer for a reply, or `None` when the heap cannot give 16 KiB (the call then fails with the system's `NoMemory`, it does not abort).
-fn reply_buffer() -> Option<alloc::vec::Vec<u8>> {
-    let mut v = alloc::vec::Vec::new();
-    v.try_reserve_exact(REPLY_MAX).ok()?;
-    v.resize(REPLY_MAX, 0);
+fn reply_buffer() -> Option<FVec<u8>> {
+    let mut v = FVec::try_with_capacity(REPLY_MAX).ok()?;
+    v.try_resize(REPLY_MAX, 0).ok()?;
     Some(v)
+}
+
+impl From<NoMemory> for NetError {
+    fn from(_: NoMemory) -> NetError {
+        NetError::Sys(Status::NoMemory.code())
+    }
 }
 
 /// A request/reply connection to the stack.
@@ -40,22 +42,22 @@ pub struct Net {
 }
 
 /// What a datagram receive returns.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Datagram {
     pub src: [u8; 4],
     pub port: u16,
-    pub payload: Vec<u8>,
+    pub payload: FVec<u8>,
     /// How many datagrams the stack dropped for this endpoint since the previous one.
     pub dropped: u32,
 }
 
 /// An echo reply.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct EchoReply {
     pub src: [u8; 4],
     pub seq: u16,
     pub ttl: u8,
-    pub payload: Vec<u8>,
+    pub payload: FVec<u8>,
 }
 
 /// Why a call failed: a kernel status, the stack's status, or no answer in time.
@@ -100,7 +102,7 @@ impl Net {
         r: &Request,
         send: Option<u64>,
         deadline: u64,
-    ) -> Result<(i32, Vec<u8>), NetError> {
+    ) -> Result<(i32, FVec<u8>), NetError> {
         let hs = [send.unwrap_or(0)];
         self.call_with(r, &hs[..usize::from(send.is_some())], deadline)
     }
@@ -112,7 +114,7 @@ impl Net {
         r: &Request,
         send: &[u64],
         deadline: u64,
-    ) -> Result<(i32, Vec<u8>), NetError> {
+    ) -> Result<(i32, FVec<u8>), NetError> {
         let txid = self.txid.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         let req = pn::encode_request(txid, 0, r);
         let Some(mut rep) = reply_buffer() else {
@@ -128,7 +130,7 @@ impl Net {
                 let Some((_, status, body)) = pn::decode_reply(&rep[..len]) else {
                     return Err(NetError::Garbled);
                 };
-                Ok((status, body.to_vec()))
+                Ok((status, FVec::try_from_slice(body)?))
             }
             Err(e) => {
                 for &h in send {
@@ -161,7 +163,7 @@ impl Net {
         sys::handle_close(self.ch);
     }
 
-    fn ok(&self, r: &Request, send: Option<u64>, deadline: u64) -> Result<Vec<u8>, NetError> {
+    fn ok(&self, r: &Request, send: Option<u64>, deadline: u64) -> Result<FVec<u8>, NetError> {
         match self.call(r, send, deadline)? {
             (0, body) => Ok(body),
             (s, _) => Err(NetError::Stack(s)),
@@ -198,14 +200,19 @@ impl Net {
         self.ok(&Request::ClearConfig, None, deadline).map(|_| ())
     }
 
-    pub fn arp(&self, deadline: u64) -> Result<Vec<pn::ArpRow>, NetError> {
+    pub fn arp(&self, deadline: u64) -> Result<FVec<pn::ArpRow>, NetError> {
         let b = self.ok(&Request::GetArp, None, deadline)?;
-        pn::decode_arp(&b).ok_or(NetError::Garbled)
+        // (`proto::net`'s decoders still build an `alloc` vector, until FA10: its rows move into ours)
+        Ok(FVec::try_collect(
+            pn::decode_arp(&b).ok_or(NetError::Garbled)?,
+        )?)
     }
 
-    pub fn stats(&self, deadline: u64) -> Result<Vec<(u16, u64)>, NetError> {
+    pub fn stats(&self, deadline: u64) -> Result<FVec<(u16, u64)>, NetError> {
         let b = self.ok(&Request::GetStats, None, deadline)?;
-        pn::decode_stats(&b).ok_or(NetError::Garbled)
+        Ok(FVec::try_collect(
+            pn::decode_stats(&b).ok_or(NetError::Garbled)?,
+        )?)
     }
 
     fn open_endpoint(
@@ -215,7 +222,7 @@ impl Net {
         addr: [u8; 4],
         oflags: u32,
         deadline: u64,
-    ) -> Result<(u64, Vec<u8>), NetError> {
+    ) -> Result<(u64, FVec<u8>), NetError> {
         self.open_endpoint_with(kind, port, addr, oflags, (0, 0, 0), deadline)
     }
 
@@ -228,7 +235,7 @@ impl Net {
         oflags: u32,
         (backlog, snd_buf, rcv_buf): (u32, u32, u32),
         deadline: u64,
-    ) -> Result<(u64, Vec<u8>), NetError> {
+    ) -> Result<(u64, FVec<u8>), NetError> {
         let c = sys::channel_create();
         if c.status != 0 {
             return Err(NetError::Sys(c.status));
@@ -280,8 +287,9 @@ impl Drop for Net {
 }
 
 /// Take the endpoint event that is queued, if there is one.
-fn try_event(ch: u64) -> Result<Option<Vec<u8>>, NetError> {
-    let mut buf = alloc::vec![0u8; 2048];
+fn try_event(ch: u64) -> Result<Option<FVec<u8>>, NetError> {
+    let mut buf = FVec::try_with_capacity(2048)?;
+    buf.try_resize(2048, 0)?;
     let rd = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
     if rd.status == Status::ShouldWait.code() {
         return Ok(None);
@@ -303,7 +311,7 @@ fn wait_event(ch: u64, deadline: u64) -> Result<bool, NetError> {
 }
 
 /// Read the next endpoint event, waiting until `deadline`.
-fn next_event(ch: u64, deadline: u64) -> Result<Vec<u8>, NetError> {
+fn next_event(ch: u64, deadline: u64) -> Result<FVec<u8>, NetError> {
     loop {
         let closed = wait_event(ch, deadline)?;
         match try_event(ch)? {
@@ -364,7 +372,7 @@ impl Udp {
                     return Ok(Datagram {
                         src,
                         port,
-                        payload: payload.to_vec(),
+                        payload: FVec::try_from_slice(payload)?,
                         dropped,
                     })
                 }
@@ -419,7 +427,7 @@ impl Echo {
                         src,
                         seq: s,
                         ttl,
-                        payload: payload.to_vec(),
+                        payload: FVec::try_from_slice(payload)?,
                     })
                 }
                 Some(EpEvent::EchoReply { .. }) => continue,

@@ -6,18 +6,15 @@
 //! `submit` is a plain write and `next` a plain read: the back end is **lent no priority** (OD380). A caller that cannot go on
 //! without the answer uses [`Backend::call`], a `channel_call`, which lends it (DC1; CONCURRENCY rule 3).
 
-extern crate alloc;
-
 use crate::{rpc, sys};
 use abi::status::Status;
-use alloc::vec::Vec;
 use falloc::{FVec, NoMemory};
 pub use svc::pipeline::{Event, Refused};
 use svc::pipeline::{Link, Pipeline, Recv, SendError};
 
 struct ChannelLink {
     ch: u64,
-    rx: Vec<u8>,
+    rx: FVec<u8>,
 }
 
 impl Link for ChannelLink {
@@ -78,15 +75,14 @@ pub struct Backend<T> {
 
 impl<T> Backend<T> {
     /// At most `limit` requests outstanding on `ch`; `max_reply` is the largest reply in bytes. The channel stays the caller's to
-    /// close.
-    pub fn new(ch: u64, limit: usize, max_reply: usize) -> Backend<T> {
-        Backend {
+    /// close. `NoMemory` if the reply buffer cannot be had.
+    pub fn new(ch: u64, limit: usize, max_reply: usize) -> Result<Backend<T>, NoMemory> {
+        let mut rx = FVec::try_with_capacity(max_reply)?;
+        rx.try_resize(max_reply, 0)?;
+        Ok(Backend {
             pipe: Pipeline::new(limit),
-            link: ChannelLink {
-                ch,
-                rx: alloc::vec![0u8; max_reply],
-            },
-        }
+            link: ChannelLink { ch, rx },
+        })
     }
 
     pub fn channel(&self) -> u64 {

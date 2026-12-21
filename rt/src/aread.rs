@@ -18,13 +18,11 @@
 //! Nothing here waits, retries or polls: a refusal (`QUOTA`, `NO_MEMORY`) is a plain failure of the call that was refused, and a read that cannot finish ends with its
 //! outcome (the pager's status) as an event.
 
-extern crate alloc;
-
 use crate::sys;
 use abi::limits::MAX_MSG_BYTES;
 use abi::status::Status;
-use alloc::vec::Vec;
 use core::task::Poll;
+use falloc::FVec;
 use svc::aread::{Plan, Step};
 
 /// One read request: the kernel object, and the only handle to it.
@@ -104,7 +102,7 @@ pub fn rearm(port: u64, key: u64) -> bool {
 #[derive(Debug)]
 pub enum Sink {
     /// A `Vec`, reserved up front for the whole read (fallibly): [`Reader::take`] gives it when the read is done.
-    ToVec(Vec<u8>),
+    ToVec(FVec<u8>),
     /// A VMO the caller made (and keeps the handle to), written with `vmo_write` from `at` on.
     ToVmo { vmo: u64, at: u64 },
 }
@@ -112,10 +110,8 @@ pub enum Sink {
 impl Sink {
     /// A `Vec` sink with room for `len` bytes, or `NO_MEMORY` (the caller's heap cannot hold a read that big: nothing is held).
     pub fn to_vec(len: u64) -> Result<Sink, i32> {
-        let mut v = Vec::new();
         let n = usize::try_from(len).map_err(|_| Status::NoMemory.code())?;
-        v.try_reserve_exact(n)
-            .map_err(|_| Status::NoMemory.code())?;
+        let v = FVec::try_with_capacity(n).map_err(|_| Status::NoMemory.code())?;
         Ok(Sink::ToVec(v))
     }
 }
@@ -142,7 +138,7 @@ pub struct Reader {
     /// Where in the sink's VMO the next bytes go (`ToVmo`).
     written: u64,
     /// The buffer a request's result is copied into (at most `MAX_MSG_BYTES`, made once).
-    buf: Vec<u8>,
+    buf: FVec<u8>,
     /// The last failure was the sink's write, not the read.
     sink_failed: bool,
 }
@@ -155,11 +151,9 @@ impl Reader {
         let Some(plan) = Plan::new(offset, len) else {
             return Err(Status::InvalidArgs.code());
         };
-        let mut buf = Vec::new();
         let n = len.min(MAX_MSG_BYTES as u64) as usize;
-        buf.try_reserve_exact(n)
-            .map_err(|_| Status::NoMemory.code())?;
-        buf.resize(n, 0);
+        let mut buf = FVec::try_with_capacity(n).map_err(|_| Status::NoMemory.code())?;
+        buf.try_resize(n, 0).map_err(|_| Status::NoMemory.code())?;
         let mut r = Reader {
             src: vmo,
             job,
@@ -188,10 +182,10 @@ impl Reader {
     }
 
     /// The bytes read so far of a [`Sink::ToVec`] read, taken (the sink is left empty); empty for a VMO sink.
-    pub fn take(&mut self) -> Vec<u8> {
+    pub fn take(&mut self) -> FVec<u8> {
         match &mut self.sink {
             Sink::ToVec(v) => core::mem::take(v),
-            Sink::ToVmo { .. } => Vec::new(),
+            Sink::ToVmo { .. } => FVec::new(),
         }
     }
 
@@ -283,7 +277,8 @@ impl Reader {
                 if v.capacity() - v.len() < n {
                     return Err(Status::NoMemory.code());
                 }
-                v.extend_from_slice(bytes);
+                v.try_extend_from_slice(bytes)
+                    .map_err(|_| Status::NoMemory.code())?;
                 Ok(())
             }
             Sink::ToVmo { vmo, at } => {
