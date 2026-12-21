@@ -7,8 +7,8 @@ horizon: long
 complexity: H
 change_risk: H
 epic: streams
-blocked_by: [STR4, STR5, STR6, STR7, STR9, STR15, STR17]
-refs: [STR0, OD394, OD395, OD396, FI1, FA7, FS-SPEC, CONCURRENCY]
+blocked_by: [STR4, STR5, STR6, STR7, STR9, STR15, STR16, STR17, STR18]
+refs: [STR0, STR17, OD394, OD395, OD396, FI1, FA7, FS-SPEC, CONCURRENCY]
 ---
 
 ## Today
@@ -19,6 +19,10 @@ refs: [STR0, OD394, OD395, OD396, FI1, FA7, FS-SPEC, CONCURRENCY]
 - One thread does everything, and waits only for blkd. Nothing limits dirty pages. fsd and blkd run at priority 10, like a program.
 
 ## The change
+
+**Open answers the STR17 shape** (2026-12-21): `OPEN` and `CLONE` of a file answer a duplicate of the file's read or write lender, a view fsd keeps per file
+while a connection needs it (STR17 item 1), and the client makes its stream. fsd makes no stream and no view per open. Build it that way from the start.
+
 
 1. **Reservations** in `fsfmt/src/pool.rs`: `reserved: u64`. An ordinary `take` sees `available - kept - reserved`; writeback takes from its own reservation.
    - Cost of a run of `n` pages: `n` data blocks plus `meta_blocks(n)`. Write `meta_blocks` as a pure function from the tree's fan-out and

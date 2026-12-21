@@ -218,6 +218,7 @@ in-tree caller is moved:
 | The suite's STR7 tests and their helper (`init/src/stream_tests.rs:1414-1710`) | Each file they make is claimed with `vmo_create_maker` after its first size. The level and wait checks use the maker's handle. `a_files_wait_right_is_the_makers_alone_and_a_child_that_can_run_it_is_counted` is rewritten: `vmo_create`'s handle has no WAIT (ACCESS_DENIED); the maker's and a FILE `pager_create_vmo` handle's have it. |
 | The suite's other stream tests | None, because none reads the level. The implementer greps `vmo_set_content_size`, `NO_HOLDERS` and `object_wait` over `init/`, `daemons/`, `rt/`, `libc/` and `fileserver/` and lists what was checked in the PR. `init/src/bin/abi_conformance.rs:379` sets a size and reads no level: no change. |
 | Host tests that call `file_claim` or `file_unclaim` | Follow the note that names the file and the unclaim that leaves `pending`: `kcore/tests/region_ops_model.rs:1253-1255`, `vmofamily_model.rs:1411-1412` and `stream_work.rs:156-171` assert today's unclaim. |
+| procd (STR12, landed in parallel) | It binds NO_HOLDERS on a `vmo_create` handle (`daemons/src/bin/procd.rs:574`), which loses WAIT and no longer claims by its size: procd claims each snapshot with `vmo_create_maker` after its size and binds on the maker (added by STR17's planning). |
 | fsd | Nothing now. STR10 binds NO_HOLDERS on the handle `pager_create_vmo` returns, which now carries WAIT and is the maker. STR10 is blocked by this ticket. |
 | The boot image | Nothing: it is not claimable (no content size, no RESIZE), and memfsd copies it. |
 
@@ -283,14 +284,10 @@ The gap-pages watermark ticket also touches `FileRec`. This ticket adds no field
 The two touch different words, but the implementer who lands second merges `file.rs`, the `record_bytes.rs` room check and ST5/ST-rows
 with care. STR14 (hold priority, rule B) does not touch these words.
 
-**STR17** (every VMO has a content size from creation; `docs/records/vmo-content-size-uniform-2026-12-21.md`) removes the error
+**STR18** (every VMO has a content size from creation; `docs/records/vmo-content-size-uniform-2026-12-21.md`) removes the error
 "BAD_STATE: the VMO has no content size" of `vmo_create_maker` and the sentence "A server handed a VMO first gives it a content size if
-it has none"; the claim makes the file record with STR17's `file_rec_ensure` if none exists. The boot image's row reads "not claimable
-(no RESIZE)". STR17 is blocked by this ticket, which lands first: STR17 then removes them. The logic is unchanged.
-
-**A caller missing from item 6's table:** procd (STR12, merged after this ticket was planned). `make_snapshot` sets a content size and
-binds NO_HOLDERS on the same handle (`daemons/src/bin/procd.rs:573-577`, `:725`), so it relies on the implicit claim this ticket
-removes. It must call `vmo_create_maker` after the size, and bind NO_HOLDERS on the maker. Add it to the table and to the grep.
+it has none"; the claim makes the file record with STR18's `file_rec_ensure` if none exists. The boot image's row reads "not claimable
+(no RESIZE)". STR18 is blocked by this ticket, which lands first: STR18 then removes them. The logic is unchanged.
 
 ### Owner's answers (2026-12-21)
 

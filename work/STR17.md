@@ -1,202 +1,319 @@
 ---
 id: STR17
 kind: slice
-title: "Kernel: every VMO has a content size, from its creation: the bytes it was made with (a child's, the exact length asked for), a plain number beside its pages; the file record is made when a stream, a view, a grant or a maker first needs it"
-area: kernel
+title: "The client makes its own stream: OPEN, CLONE and GETVMO answer a duplicate of a view the server keeps per file, so an open costs the server no object and the opener's job pays for its stream"
+area: fs
 horizon: long
-complexity: H
-change_risk: H
+complexity: M
+change_risk: M
 epic: streams
-blocked_by: [STR15]
-refs: [STR0, STR1, STR3, STR7, STR9, STR15, STR16, OD394, OD396, OD212, CONCURRENCY, INVARIANTS, SYSCALLS, KERNEL-V1-SPEC]
+blocked_by: [STR9, STR12, STR15]
+refs: [STR0, STR7, STR8, STR9, STR10, STR12, STR15, DL4, OD394, OD396, OD426, S4-SPEC, KERNEL-V1-SPEC, CONCURRENCY, INVARIANTS, SYSCALLS]
 ---
 
-**Why.** The owner does not want VMOs that "work one way and others another". Today "has a content size or not" is a kind of its own:
+**The owner's ruling** (2026-12-21): **the client makes its own view and stream**, so what an open makes is charged to the opener's job by
+construction, and the server never holds a client's job. The server spends nothing per open beyond a duplicate of a handle. The file's bytes
+still count against the file's account. The costs the owner accepted: OPEN's reply changes shape for memfsd, procd, fsd and `fileserver`;
+STR9's server-side stream making is undone; `rt` and libc make the stream on every open path; an open takes more kernel calls on the client.
 
-- `stream_create` and `vmo_create_view` answer BAD_STATE for a VMO without one;
-- a read-only child can never have one;
-- so memfsd copies every boot-image file it streams.
+**This ticket builds the ruling in a shape that differs from the sketch in one point, and the owner must confirm it (Q1 below).** The sketch
+had the server reply with a handle to the file's VMO "whose rights allow making views and nothing more". That handle does not exist today, and
+it would leave three holes. A duplicate of a **view the server keeps per file** has none of them, and needs no kernel change. The facts
+follow.
 
-The evaluation, with the inventory of today's kinds, Fuchsia's model (checked) and the costs, is
-`docs/records/vmo-content-size-uniform-2026-12-21.md`. This ticket is its section 3 (rules U1 to U7). STR18 then deletes the image copy.
-
-File and line references are to a7f7312d on `epic/streams`. If a line has moved, find the named function.
+File and line references are to commit 54a14d25 (`epic/streams`, 2026-12-21). If a line has moved, find the named function.
 
 ## Today
 
-- The content size lives in `FileRec.content` (`kcore/src/aspace/file.rs:16`), a heap record made by the **first**
-  `vmo_set_content_size`, which "adopts what the VMO holds" and zeroes nothing (`set_content_size_step`, `file.rs:319-343`). Every
-  `VMO_RECORD_BYTES` (4480, `kcore/src/job.rs:59-61`) already pays for that record, whether it is made or not.
-- `file_check` (`file.rs:260-282`) refuses as "not a file" a DMA VMO (`kind != Plain`), a pager VMO without FILE, a LARGE VMO, a
-  hidden node, a VMO with a pager above it and a RESERVE child, and a device VMO as `Device`. All of these are NOT_SUPPORTED
-  (`ksys/src/stream.rs:24`). It refuses a read-only child as `ReadOnly`, which the stream read lets through (`file.rs:837-842`).
-- "Is a FILE VMO" is `pager.is_some() && file.is_some()` (`Vmo::is_file_pager`, `kcore/src/aspace.rs:1427`).
-- `vmo_create_child` refuses an unaligned length (`ksys/src/proc.rs:3537`).
-- The info topic reports `pages * 4096` for a VMO with no content size (`ksys/src/info.rs:272-276`).
-- **memfs relies on adoption.** A `/tmp` file is grown by `vmo_set_size` and written by `vmo_write` while it is served by messages, and
-  gets its first content size at its first stream open (`attach_stream`, `memfs/src/store.rs:259-279`, `361-410`).
+- **Each open makes two objects in the server's job.** memfsd `Tree::open_data` (`daemons/src/bin/memfsd.rs:504-534`) calls `stream_over`
+  (:797-828): `vmo_create_view` then `stream_create`, both with job 0, so both are memfsd's. procd does the same for each `/proc` open
+  (`daemons/src/bin/procd.rs:620-624`). `GETVMO` of a `/tmp` file makes one more view (`get_vmo`, memfsd.rs:617-625).
+- **The STR9 follow-up charges these holders to the file's account, not the opener's.** `charge_holder` (:675-690) sets
+  `Fs::set_hold_cost(node, (outside + 1) * HOLD_COST)` (1 KiB each, `HOLD_COST` :44). INVARIANTS J7 says what follows: a child that opens its
+  starter's file charges the starter; a boot-image file is root's, and root has no limit; an account with file-bytes quota 0 reaches root's
+  `u32::MAX`. The server cannot charge the opener's job: `vmo_create_view` and `stream_create` charge a job only through a handle with MANAGE,
+  and MANAGE also lets the holder make processes in that job.
+- **The reply** of `OPEN` and `CLONE` carries the stream (`fileserver::Server::open_node`, `fileserver/src/lib.rs:1679-1715`;
+  `Backend::open_data` :284, `by_stream` :294). `rt::fs::Fs::open_stop_with` and `clone_conn` (`rt/src/fs.rs:450-495`) keep it as
+  `Fs::stream`; libc's `File` and `stdio_for_child` (`libc/src/fd.rs:2099`) use that.
+- **A boot-image file's stream** is over a copy of its bytes, made at its first open and kept (`image_copy`, memfsd.rs:758-794; STR9
+  deviation 5): memfsd's memory, charged to no client.
+
+## The facts the design rests on (read in the code)
+
+1. **No right set allows `vmo_create_view` and nothing else.** `create_view_in` (`ksys/src/stream.rs:285-314`) needs DUPLICATE on the source
+   handle, and `view_rights` (:344-357) caps the view at the source handle's rights. A client that is to make a READ and WRITE view must hold
+   READ and WRITE on its source handle. Today a handle with them can also `vmo_read`, `vmo_write`, map and `stream_create` directly.
+2. **Through the maker's own object, that would be a hole.** What is made from the maker's object is **not counted** (ST5: "the maker's own
+   object, the streams made from it and mappings through it" are the maker's) and **needs no grant** (ST7; `write_chunk` sets
+   `at.set_view(st.view)`, `kernel/src/user/stream.rs:789`; `vmo_rw_view`, `ksys/src/vmo.rs:745`). So a client given READ or WRITE on the
+   maker could write past the server's grants and hold the file where the server cannot see it.
+3. **A view-only right would be the smallest kernel addition, and it would still leave three holes.** The addition would be two VMO rights,
+   "a view made through this handle may have READ" and "... WRITE", which allow nothing else. That is monotone (a handle with READ and
+   DUPLICATE can already make such a view) and unforgeable if no default set carries the bits. The holes:
+   - **The handle is not a holder.** It is a duplicate, not an object, and `outside` counts objects. Between the reply and the client's
+     `vmo_create_view`, `outside` can be 0 and NO_HOLDERS is up. memfsd re-arms its binding at every open (`rearm`, :667), sees the level at
+     once, and lets the file go (`no_holders`, :913-932). An unlinked file then loses its node while the client is about to write it.
+   - **A client that keeps the handle pins the file's memory where no account sees it.** The handle keeps the VMO object alive after the
+     server has let the file go and credited the account. Its pages are memfsd's job's. A client that repeats create, open, unlink and close
+     while keeping the handles fills memfsd's job, which is the failure the falloc epic removes.
+   - **A writer can slip in before an exec view (DL4, OD426).** S4-SPEC (the amendment of 2026-12-20, sixth) item 3 has the server refuse the
+     exec form of `GetVmo` while the kernel counts a writer, "counted from the moment it is made". A writable open answered with a view-only
+     handle is not counted until the client makes its view. An exec request served in that window sees `write_out` 0.
+4. **A view the server keeps per file closes all three, with today's kernel.** A view is an object, counted in `outside` from the call that
+   makes it (ST5), and everything made through it is outside and trapped. A view made with WRITE counts in `write_out`. A **duplicate** of that
+   view's handle names the same object, so the client's handle keeps the view alive, and with it the count. What the client makes from the
+   duplicate (`stream_create(dup, flags, 0, 0)`) is made from a view: counted, granted, and charged to the job the client names, its own.
+   Reading, writing or mapping through the duplicate is what a client could already do through the view `GETVMO` hands out today.
+5. **What does not change in the kernel: nothing.** No call, right, flag, lock or ABI number. STR2 (grants), STR4 (the dirty trap), STR5 (the
+   writer pays) and STR7 (the counts) attach to the VMO and to views, and the stream the client makes is made from a view. STR15's maker
+   (`vmo_create_maker`, the WAIT handle) is the object the lenders are made from (below).
 
 ## The change
 
-1. **The number on every VMO.** `Vmo` gains `content: u64`, `modified_ns: u64` and `content_gen: u64` (today's `FileRec::gen`). All
-   three leave `FileRec`. The generation must move too: `vmo_set_content_size`'s own sliced gap zeroing reads it to see a shrink and
-   regrowth between its sections (`gap_cleared`, `file.rs:447`), and a VMO with no record would otherwise have none. Every creation
-   sets them in the section that makes the VMO:
-   - `vmo_create(bytes)`: `bytes`. The hot path's `vmo_create_store` passes it: one store, no new branch.
-   - `vmo_create_child(.., offset, bytes, ..)`: `bytes`. **`bytes` need not be page aligned** (drop the check at `proc.rs:3537`;
-     `offset` stays aligned, `bytes` 0 stays INVALID_ARGS). The child has `ceil(bytes / 4096)` pages and is charged as today for them.
-   - `pager_create_vmo`, with or without FILE: `bytes`.
-   - `vmo_create_physical`, `vmo_create_dma_in`, a LARGE VMO: the length.
-   - The kernel's own VMOs (`vmo_with_bytes`, `kernel/src/vmofam.rs:1637`): `bytes.len()`, so the boot image's content size is its
-     length.
-   - `process_clone_region`'s and every internal child: its length. A hidden node: its size.
-   - `modified_ns` is the creation time: one read of the `time` CSR, no lock and no shared word.
+### 1. The lenders: one view per file and kind, kept while a connection needs it
 
-   **Invariant (ST1, extended):** `content <= pages * 4096` on every VMO after every section.
-2. **FILE is a flag.** `Vmo` gains a bit set by `pager_create_vmo` with FILE. `is_file_pager` reads it, and `file_end` (ST6) reads
-   `self.content` when it is set. Nothing else about FILE changes.
-3. **`vmo_set_content_size` needs RESIZE, as the spec's item 1 says, and passes the write gate of item 6**, since a growth writes zeros.
-   The kinds that gate refuses stay NOT_SUPPORTED, now for what the memory cannot do rather than for a missing content size. They are a
-   pager VMO without FILE, a LARGE VMO, a VMO with a pager above it, a RESERVE child, and a device or DMA VMO.
-   - **No adoption.** Every growth zeroes from the old end (the spec's "Bytes between the old end and the new are zeros, in the last page
-     too"), with today's sliced gap zeroing (`gap_cleared`, `ZERO_BUDGET`). The `new_file` branch of `set_content_size_step` goes.
-   - Past the size: a RESIZABLE VMO grows (`file_room`, as today); any other VMO answers INVALID_ARGS, as today. A FILE VMO's size is `TOP`.
-   - A read-only VMO stays ACCESS_DENIED (it has no RESIZE in any case). A cut of a FILE VMO is unchanged (STR3).
-   - It makes no `FileRec`. It bumps `content_gen`, and raises `limit` if a granter exists, as today.
-4. **`vmo_set_size` keeps its meaning.** It does not raise the content size. A shrink below it cuts it to the new size (`cut_content`),
-   as today. This differs from Fuchsia's `zx_vmo_set_size` on purpose: memfs grows a streamed file's pages before it sets the length,
-   and a reader must never see the page-rounded length in between (the record, section 3, U3).
-5. **The file record is made when it is first needed.** One helper, `Vmos::file_rec_ensure(id)`, in the caller's section of the family:
-   - if the record exists it does nothing;
-   - otherwise it calls `reserve_file_note()` (STR7's room rule) and `new_file`, and stores the record;
-   - NO_MEMORY changes nothing.
+- A file the server serves by stream has up to two **lenders**: views of its VMO made by the server with `vmo_create_view(maker, rights, 0)`.
+  - The **read lender** has READ, MAP, INSPECT, DUPLICATE and TRANSFER.
+  - The **write lender** has those and WRITE. It counts in `write_out` (ST5) while it lives.
+  - The rights are today's `FILE_VMO_RIGHTS` and `FILE_VMO_RIGHTS_WRITE` (memfsd.rs:30-38) with DUPLICATE kept, so `GETVMO` hands out the
+    same rights as now. There is never COMMIT, RESIZE or WAIT.
+- **Made at the first open of its kind**, from the maker's handle (STR15: memfsd's `/tmp` maker is the object `vmo_create_maker` made; it
+  replaces the `vmo_create` handle in the store). A failure is a plain refusal of that open (QUOTA or NO_MEMORY). The server lives.
+- **Kept in the file's own record**, beside its VMO handle (`memfs::PagedFile`, `memfs/src/store.rs:212`): two handles and two counts of the
+  connections that hold each. This needs no allocation of its own, so an open never allocates in the server once the file's lender exists.
+- **Each `OPEN` or `CLONE` of a file with READ or WRITE** answers `handle_duplicate(lender, rights)`, where the lender is the write lender if
+  the connection has WRITE, else the read lender. The rights are the lender's narrowed to the connection's.
+- **The connection records its lender, through `fileserver`.** `open_data` runs before `add_conn` (`fileserver/src/lib.rs:1682-1698`), so:
+  - `Backend::open_data` returns the handle and a `Lent` value (none, read or write).
+  - `fileserver::Conn` stores the `Lent`.
+  - A failed `add_conn` or truncate calls a new `Backend::unlend(node, lent)` beside its `close_handle`.
+  - `conn_closed` receives the connection with its `Lent`.
+  - ACCOUNT roots (`with_stream` false, :1581) and a connection with neither READ nor WRITE hold none.
+  - The count goes up with the connection and down at `conn_closed` or `unlend`.
+- **`GETVMO`** answers a duplicate of the connection's own lender. A connection that holds none answers as today for its kind: BAD_REQUEST
+  for a directory, ACCESS_DENIED for a file connection without READ.
+- **When a count falls to 0** the server closes its handle to that lender. A client that still holds a duplicate keeps the view alive, so the
+  file stays held, and its writer stays counted, until the client lets go.
+- **Each lender the server makes is charged to the file's account, 1 KiB, until the file's next NO_HOLDERS.**
+  - It is charged through `memfs::Fs::set_hold_cost`, which stays for this one use.
+  - Without the charge, memfsd's job could be filled by a loop the server cannot see. A client opens, keeps the duplicate (or never reads the
+    reply), and closes the connection. The count falls to 0 and the server closes its handle. The next open makes a new lender. The kernel
+    counts objects, not handles, so `outside` shows one holder whatever the number of old lenders.
+  - The charge bounds that loop by the file's account. Ordinary use holds at most two charges per file at a time.
+  - NO_HOLDERS is the only event that proves every old lender gone. That is why the charge clears there and not when a count falls.
+  - This charge is the file's account's, not the opener's (Q3).
+- **A file of the boot image** has only a read lender, made from the file's read-only VMO that streams are made over (see 6).
 
-   It is called by `stream_create` (`stream_new`), `vmo_create_view` (`file_out_add`'s caller), `pager_attach_grants`
-   (`ksys/src/pager.rs:2604`), FILE creation (`create_pager_file_in`, as today) and STR15's `vmo_create_maker` (merged before this ticket).
-   - **No race:** each caller makes the record in a section of the family, which is exclusive, so two makers on two harts cannot both
-     make one.
-   - **Who pays:** the VMO's job, through `VMO_RECORD_BYTES`, as today (OD212). Each calling object is charged as now.
-6. **Streams on any VMO `vmo_read` can read.** `file_check` splits in two:
-   - **The read gate** refuses only what `vmo_read` refuses: a device VMO, NOT_SUPPORTED (`read_step_into`, `kcore/src/aspace.rs:9531-9533`).
-     A DMA VMO is readable.
-   - **The write gate** keeps today's refusals: NOT_SUPPORTED for a device or DMA VMO, a pager VMO without FILE, a LARGE VMO, a VMO
-     with a pager above it and a RESERVE child; ACCESS_DENIED for a read-only VMO.
-   - `stream_create` with WRITE checks the write gate at creation. With READ only, it checks the read gate.
-   - Its BAD_STATE "no content size" goes, and so do `vmo_create_view`'s and `pager_attach_grants`'s (which keeps BAD_STATE for "not
-     resizable" and "a pager allows its growth already").
-   - **For each kind the read gate newly admits** (a pager VMO without FILE, a VMO with a pager above it, a RESERVE child, a LARGE VMO,
-     a DMA VMO),
-     a suite test reads through a stream, including a read that waits for a page. If one cannot be made right here, that kind stays
-     refused for READ with NOT_SUPPORTED, and SYSCALLS names it and why. That is a property of the memory, not a missing content size.
-7. **The info topic** reports `Vmo.content` and `Vmo.modified_ns` for every VMO.
-8. **The callers that relied on adoption move, in this PR** (as STR15 moves its callers):
-   - **memfs keeps every file's content size equal to its length, from the VMO's creation.**
-     - memfs makes a VMO in three places: `resize_pages`, `share` (`store.rs:247-249`) and `open_stream` (`:266-268`), each at
-       `round_up(len).max(PAGE)`. `resize` returns early when the length does not change (`:334`).
-     - So the trait's `Vmos::create` takes the length as well as the size and sets it as the content size. `resize_pages` calls
-       `vmo_set_content_size(len)` after each change of length, for every file, not only streamed ones.
-     - `attach_stream` sets no size. It claims with STR15's `vmo_create_maker`, which is why this ticket waits for STR15.
-     - The trait's contract for `set_content_size` ("Only called for a VMO attach_stream was called for", `store.rs:202`) changes, and
-       so does the fake's assert of it (`memfs/tests/common/mod.rs:146-150`).
-   - memfs's own tail zeroing in `resize_pages` (`store.rs:404-409`) is then the kernel's for every file. Delete it.
-   - The fake in `memfs/tests/common/mod.rs` follows the kernel's new rule: content from creation, no adoption, zeroing on growth.
-   - The engineer greps `vmo_set_content_size` over `init/`, `daemons/`, `rt/`, `libc/`, `memfs/`, `fileserver/` and `kernel/`, and
-     every suite helper that writes and then sizes, and lists in the PR each caller and why it is a shrink or keeps the size current.
-     procd's (`procd.rs:601-616`) is a shrink: unchanged here (STR18 simplifies it).
-9. **Docs in the PR.**
-   - **SYSCALLS.md:**
-     - `vmo_create`, `vmo_create_child` (unaligned `bytes`, and that an unaligned child shows its last page whole through a mapping and
-       `vmo_read`, as an aligned child shows whole pages; a server that needs a byte-exact boundary pads, as the boot image does),
-       `pager_create_vmo`, `vmo_set_content_size` (no adoption, the kinds), `stream_create` (the two gates), `vmo_create_view`,
-       `pager_attach_grants`, the info topic, and the ABI version history.
-   - **INVARIANTS:** ST1 (every VMO, `content <= pages * 4096`), ST5 (the record is made lazily; the counts start at 0 with it), ST6
-     (FILE is a flag).
-   - **No spec amendment.** KERNEL-V1-SPEC's amendment of 2026-12-20, item 1, says "A VMO may have a content size": under this ticket
-     every VMO has one, which that text allows, and no VMO is left that "behaves as before" without one. The owner's reading is open
-     question 2. If the owner reads item 1 as requiring VMOs without one, stop: the amendment is the owner's.
+### 2. The client makes its stream, in `rt::fs`
 
-## The antipatterns (STR0's list, as in NR0)
+- `Fs::open_stop_with` and `Fs::clone_conn` (`rt/src/fs.rs:450-495`), on a reply with status 0 and a handle `h`, in this order:
+  1. `s = stream_create(h, flags, 0, 0)`. `flags` is READ if the open asked for READ, WRITE if it asked for WRITE, and APPEND if the open's
+     flags had APPEND. Job 0 is the client's own, so the stream is the opener's.
+  2. `handle_close(h)`, whatever step 1 answered. `rt` keeps no duplicate (`GETVMO` asks again).
+  3. If step 1 failed: `handle_close(mine)` (the connection), then the open fails with step 1's status. libc says ENOMEM for QUOTA and
+     NO_MEMORY.
+- **The server stays balanced** in every order. The client's handles go in its own calls (or in its teardown, if it is killed in between). The
+  connection's close reaches `conn_closed`, which lowers the lender's count. If that was the last connection of its kind, the server closes the
+  lender, and NO_HOLDERS follows when nothing else holds the file. A file `O_CREAT` made, or `O_TRUNC` cut, stays made or cut: the server
+  did its part before it answered, as when a client is killed after the reply.
+- **Who decides the rights.** The server: the duplicate carries WRITE only for a connection with WRITE, and `stream_create` asks for
+  WRITE on the VMO handle for a WRITE stream (ACCESS_DENIED otherwise). APPEND is the stream's flag and any holder of the stream may set it
+  (`stream_set_flags`), as today. The server's rule that APPEND needs WRITE stays (`open_node`, `fileserver/src/lib.rs:1676`).
+- **Nothing else in `rt` or libc changes.** `Fs { ch, stream }` is as before. dup, fork, exec and `proto::spawn`'s standard streams pass
+  the stream, which every holder shares, as STR9 built it. The shell's `>>` is an open with APPEND. The C ABI that the test programs see does
+  not change.
+- `Fs::get_vmo` (`rt/src/fs.rs:1055`) gets a duplicate of a lender where it got a view. The rights are the same, so its callers are unchanged.
 
-- *"no scan of a whole class of objects, and no unbounded list walked on a per-call path"*: every change is a store on one VMO; the
-  record is made for one VMO.
-- *"no global atomic written, and no single-instance lock taken, on a per-call or per-event path"*: the creation time is a CSR read.
-  No new lock is taken anywhere; the record's allocation moves from one section of the family to others of the same family.
-- *"no work, allocation or copy under a lock that grows with a size the caller chose"*: an unaligned child zeroes nothing at creation.
-  A content growth zeroes in today's budgeted slices. The record's allocation is one fixed-size box, as today.
-- *"no wake-all"*: no wake is added.
-- *"no recursion over a structure a user shapes"*: none.
-- **Not taken:** a `FileRec` allocated for every child (the intermediate option), which would put an allocation on every region of
-  every `fork`.
+### 3. memfsd
 
-## Acceptance
+- `open_data` answers the duplicate (item 1). Delete `stream_over`, `charge_holder` and the per-holder charge (`outside + 1` holders at
+  `HOLD_COST`). `set_hold_cost` stays only for the lenders' charge (item 1).
+- `get_vmo` of a `/tmp` file answers a duplicate of the connection's lender, not a new view, so `GETVMO` too costs no object.
+- **Holding.** The node is held (`hold`, :692) from the first lender's making, as it is today from the first stream's. While any lender is
+  alive `outside` is at least 1, so NO_HOLDERS cannot rise. When a count falls to 0 and the lender is closed, the node goes on `closing`
+  (`conn_closed`, :338). `no_holders` and `reap_closing` stay as they are, and `no_holders` clears the lenders' charge. The open no longer re-arms the binding,
+  since it makes nothing that could lower the level. The lender's making re-arms it, as `stream_over` does now.
+- **Writers and exec (OD426, DL4).** The write lender counts in `write_out` from the first writable open until the last writable connection
+  has closed and every duplicate of it has gone. So DL4's check "anything holds the file with WRITE" sees a writer from the moment the server
+  answered the open. No window is left between the reply and the client's stream. DL4 builds on this. It needs no kernel exclusion.
+  - **The cost: the server now keeps a count of its own.** `write_out` stays at 1 or more until memfsd has taken the PEER_CLOSED of the
+    last writable connection. S4-SPEC (the amendment of 2026-12-20, sixth) item 3 says "the server keeps no count of its own, since it hears
+    of a closed connection later". So `cc -o p; ./p` could meet a spurious TEXT_BUSY if the exec request were served before the close.
+  - DL4 must take every port event already queued before it answers TEXT_BUSY, and check again. The close is queued before the client's
+    next request is sent. DL4 adds a close-then-exec test.
+  - The spec sentence is part of Q2.
+  - The exec form of `GETVMO` still makes a view with EXECUTE per request (DL4's), since no lender has EXECUTE.
 
-Write the tests first and watch each fail on today's code.
+### 4. procd
 
-- **Host, model** (`kcore/tests/stream_model.rs`, `vmofamily_model.rs`, `pager_file_model.rs`): the reference gives every VMO a
-  content size from creation.
-  - Random creates (aligned and unaligned), children (unaligned lengths, read-only ones), `vmo_set_size`, `vmo_set_content_size` and
-    stream writes.
-  - After every step: `content <= pages * 4096`; a stream read equals the reference's bytes cut at `content`; a growth reads zeros
-    from the old end, the first growth included; `is_file_pager` equals "made with FILE".
-  - **Mutation checks:** (a) keep adoption for the first size: the model's "a growth reads zeros" fails; (b) let `vmo_set_size` raise
-    the content: the model's length check fails.
-- **Host** (`kcore/tests/record_bytes.rs`): measured with the number on the slot and the record made lazily. `VMO_RECORD_BYTES` is
-  changed only by what the test measures, and the PR gives both figures.
-- **Host** (`ksys/tests/vmo_calls.rs`, `create_calls.rs`, `grant_calls.rs`, `pager_calls.rs`, `info_calls.rs`):
-  - `stream_create`, `vmo_create_view` and `pager_attach_grants` succeed on a fresh `vmo_create` VMO;
-  - `stream_create` with WRITE on each write-gated kind is NOT_SUPPORTED, and a device VMO is NOT_SUPPORTED for READ;
-  - `vmo_create_child` with an unaligned length succeeds and reports it;
-  - a lazy record that cannot be allocated is NO_MEMORY with nothing made (extend `kcore/tests/stream_allocfail.rs`).
-- **Loom/shuttle:** none new. No new concurrent interleaving: the record is made in one exclusive section, and STR7's settle is
-  unchanged. `holders_loom.rs` still passes with the record made by the view's own call, and its negative controls still fail.
-- **Suite (QEMU, one hart):**
-  - `a_fresh_vmo_streams_its_bytes` (`vmo_create(5000)`, a stream reads 5,000 bytes and stops);
-  - `a_read_only_child_of_exact_length_streams_its_file` (a child of 5,000 bytes of a larger VMO, with a handle without WRITE: a READ
-    stream reads 5,000 bytes and then 0; a WRITE stream is ACCESS_DENIED);
-  - `a_first_growth_of_the_content_reads_zeros`;
-  - `a_tmp_file_grown_by_messages_then_streamed_reads_whole` (memfs's move: a file written by WRITE messages past its first page, then
-    opened for a stream, reads every byte);
-  - one test per kind the read gate admits (item 6);
-  - `stream_calls_check_their_arguments` with BAD_STATE gone from `stream_create` and `vmo_create_view`.
-  - The STR1 to STR9 stream tests and `abi_conformance` pass.
-- **The rows and the generators:** `docs/reference/syscall-tests.tsv` loses the BAD_STATE rows that no longer exist and gains the
-  NOT_SUPPORTED ones; kfuzz-gen knows unaligned child lengths.
-- **ABI by the written rule:** the content size of a fresh VMO, the end of adoption and the BAD_STATEs that go change meanings, so this
-  is a **major bump**, the next major after the last one taken on the epic, unless the owner rules on open question 1. Every changed
-  meaning exists only on `epic/streams`; against `main` (27.1) the one change is that `vmo_create_child` accepts an unaligned length.
-- **Locking:** no lock is taken on a new path, and no take moves (the record's allocation moves between sections of the same family
-  lock). No census run is owed. If the implementation adds a take, run `make os-ktest-4` with `OS_CENSUS_OUT=<file>` and
-  `scripts/lock_census.py check <file>` before the PR opens, as `TESTING.md` rule 4 says, and say so in the PR.
-- **Review: Fable first** (kernel). Opus re-review of the fix diff only if the fixes touch the record's lazy making or the gates.
-- **Runs, once each, after the last change:** a narrowed one-hart boot of the new and changed suite tests, and the host tests of
-  `kcore`, `ksys` and `memfs`. No smoke and no soak: CI and the owner do.
+procd renders each file at open into a VMO of its own (STR12), and the rendering is per open by nature. Its open path keeps the VMO, its
+charge to the opener's account (`held_bytes`) and the NO_HOLDERS binding, made last. It replies with **the view itself**, READ, INSPECT and
+TRANSFER, made at open, in place of the stream it makes from that view today (`procd.rs:620-628`). The client makes the stream as in item 2.
+The view is counted from its making, so the level is down before the reply and a reader can never meet a freed snapshot. Add the view's
+object to the bytes `held_bytes` charges for a rendering.
+- **An accepted exception, not the owner's rule.** procd's VMO and view stay procd's job's, per open. The opener's account pays for them
+  through `held_bytes`, as STR12 built it. Only the stream is the opener's job's.
+- **STR15 breaks procd as it is written.** procd binds NO_HOLDERS on a `vmo_create` handle (`procd.rs:574`). STR15 takes WAIT from that
+  handle and the claim from `vmo_set_content_size`. procd must claim its snapshot with `vmo_create_maker` and bind on the maker.
+  STR15's table of callers now lists procd (added with this ticket). Whichever of STR15 and this ticket lands second keeps procd working. The STR12 follow-up engineer names the functions that change. They are procd's open,
+clone and reply paths, and the suite's `/proc` helpers.
 
-## Overlap with other tickets
+### 5. The protocol: a flag day inside the tree
 
-- **STR15** (explicit maker), **which must land first.** Today the maker is claimed by the first `vmo_set_content_size` of a non-view
-  object, and only when a record exists (`kernel/src/user/stream.rs:1183-1185`; `file_claim`, `file.rs:1138-1148`). This ticket makes no
-  record there. Without STR15's explicit claim, memfsd's `/tmp` files, procd's snapshots and the suite's STR7 tests
-  (`init/src/stream_tests.rs:10-18`) would never get a maker, and NO_HOLDERS would never rise. With STR15 merged, its `vmo_create_maker`
-  loses the error "BAD_STATE: the VMO has no content size" and makes the record with
-  `file_rec_ensure`. Its boot-image row ("not claimable (no content size, no RESIZE)") reads "not claimable (no RESIZE)". This
-  ticket merges `FileRec` and the pre-check onto STR15's.
-- **STR16** (gap watermark): `held` stays in `FileRec` (FILE VMOs make theirs at creation). It reads `v.content` in place of
-  `f.content`, and `is_file_pager` is the flag. The overlap is textual.
-- **STR10:** waits for this ticket, so fsd is written against this shape.
-- **STR18:** deletes memfsd's image copy and simplifies procd on top of this.
+- **What the reply carries.** The reply to `OPEN` and `CLONE` of a regular file whose server stores its data carries one handle: a **view of
+  the file** with READ, WRITE as the connection allows, MAP, INSPECT, DUPLICATE and TRANSFER. The client makes its stream from it. Update
+  the reply's documentation in `proto/src/file.rs` and the `fileserver` crate's: `Backend::open_data`'s doc says it answers the handle the
+  client makes its stream from. Its signature changes to return the `Lent` too (item 1).
+- **There is no version constant to bump** (STR9 deviation 1). Every program is in one image, so this is a flag day: producers and consumers
+  change in one PR.
+  - Producers: memfsd, procd, and `fileserver`'s test backend (`fileserver/tests/common/mod.rs`). fsd is STR10's, and it builds this shape
+    directly.
+  - Consumers: `rt::fs` (`open_stop_with`, `clone_conn`, `get_vmo`), and the suite tests that send `OPEN` or `CLONE` themselves and read the
+    reply's handle as a stream (`grep -n 'op::OPEN\|op::CLONE\|pop::OPEN\|pop::CLONE' init/src`). The implementer lists each one in the PR.
+- devd and the other servers that send no handle are unchanged.
+
+### 6. The boot image (separable: the copy stays in this ticket)
+
+- An image file's streams are made today over a copy of its bytes, because the image's children cannot take a content size (STR9 deviation 5).
+  In this ticket the read lender of an image file is a view of that same copy, made at the first open and kept as the copy is.
+  - Nothing new is copied.
+  - What a client makes from it is the client's.
+  - The copy itself stays memfsd's.
+- **Removing the copy is not designed here.** The owner has asked whether a content size should become a property of every VMO (a child's
+  being the exact length its creator asked for). The answer lands in the records as `vmo-content-size-uniform-2026-12-21`. A right or a
+  creation flag of the child's own is ruled out. The copy's removal is written as its own ticket from that ruling. Nothing else in this
+  ticket depends on it.
+
+### 7. Documents, in the implementing PR
+
+- INVARIANTS **J7**. Delete the paragraph on holders charged to the file's account, and its parenthesis. Write in its place:
+  - The objects an open makes are made by the client, in its own job.
+  - The server keeps at most two lenders a file, counted in `outside` while any connection or client handle holds them.
+  - An open costs the server a handle duplicate.
+  - Keep the image copy's sentence until its ticket.
+  - The tests column loses `the_holders_of_a_file_are_charged_to_its_account` and gains this ticket's tests.
+- FILE-STATUS and `proto` docs say what the reply carries (item 5).
+- SYSCALLS.md `vmo_create_view` says a maker "makes every view itself, from one thread", and ST5 says the same. That is already false
+  for a client that holds a view with DUPLICATE (today's `GETVMO` view), and it is plainly false here. Correct both: a client that holds a
+  view may make more, and the maker's recheck is the count in the VMO topic, not its own record of views.
+- **The spec (stop and ask first).** S4-SPEC, the amendment of 2026-12-20, item 1, says the reply to an `Open` "carries one handle: a
+  **stream**", and that "a file of the boot image has a stream with READ only". This ticket changes both to "a view of the file, from which
+  the client makes its stream". The permission of 2026-12-20 does not cover that (STR0: "no further change"). **The S4-SPEC part may not
+  be built until the owner approves an amendment** (Q2). Proposed text: "The reply to an `Open` of a regular file carries one handle: a view
+  of the file (KERNEL-V1-SPEC, the amendment of 2026-12-20) with READ if the connection has READ and WRITE if it has WRITE. The client makes
+  its stream from it, in its own job. A file of the boot image has a view with READ only." KERNEL-V1-SPEC item 5 ("Handles it gives to
+  clients are views, made by `vmo_create_view`") stays true as written. The same amendment is asked to replace the sixth
+  amendment's "the server keeps no count of its own" (item 3, see 3) with "the server counts its writable connections through the write
+  lender it keeps for them".
+
+## Cost per open, and the antipatterns
+
+- **Per open, in the server:**
+  - One `handle_duplicate`. Its slot leaves the server's table with the reply.
+  - No object, no heap allocation and no job charge, once the file's lender exists.
+  - At the first open of a kind for a file, or after its count fell to 0: one view object in memfsd's job. It is charged 1 KiB to the file's
+    account until the file's NO_HOLDERS, so the number of lenders is bounded by the account, not by opens.
+- **Memory the server no longer spends.** Per open: a view object, a stream object and the stream's record, and 1 KiB charged to the
+  file's account. Per `GETVMO` of a `/tmp` file: a view object.
+- **Per open, on the client:**
+  - `stream_create` (one object and its record, charged to its job) and two `handle_close` calls.
+  - Today it made no call: the reply carried the stream. That is one creation and two closes more.
+  - The owner's sketch had two creations. The lender saves the client's own view.
+- **The owner's list** (NR0, 2026-12-15), each met:
+  - "no scan of a whole class of objects ..., and no scan of an unbounded list on a per-call path": the lender is found in the file's own
+    record, and the counts are two words there. `closing` and `reap_closing` are unchanged (one look per close).
+  - "no global atomic written on a per-call or per-event path" and "no single-instance lock on a per-call path": no kernel change. The
+    client's `stream_create` takes the VMO family's section as it does in the server today. memfsd is one thread with no lock of its own.
+  - "no sleep, poll, timeout or backoff as the end of a wait": nothing waits. The client's failure is a plain status. The server's let-go is
+    the NO_HOLDERS event, as now.
+  - "no wake-all" and "no work under a lock that grows with a caller-chosen size": nothing new wakes. No new work happens under a lock.
+  - The STR0 summary adds "no recursion over a structure a user shapes": there is none.
+
+## Rejected alternatives
+
+- **Keep STR9's shape.** The server's job makes and holds every client's objects, and the charge lands on the file's account. That is the
+  problem.
+- **A narrow CHARGE job right.** The server would hold a right over the client's job, and every server would need to know which job to
+  charge.
+- **A per-opener ledger in the server.** A second accounting of kernel objects in user space, which the kernel's own charge already is.
+- **The sketch's view-only handle.** It needs a new kernel right, and it leaves the three holes of fact 3. Closing the first two would need
+  the kernel to count handles, not objects. Closing the third would need a kernel exclusion of writers and executors. The lender gets all
+  three from STR7's counts as built.
+- **A slot the client makes and the server binds** (an unbound view object made in the client's job, sent with `OPEN`, bound by the server).
+  It is exact and client-paid, but it needs a new object state, two handles in `OPEN`'s request and new calls.
 
 ## Open questions for the owner
 
-1. **One major for the epic, or one per ticket?** STR15 is 28.0, and STR16 and this ticket each change meanings again. The written rule
-   gives each its own major. The tickets follow it unless the owner rules that tickets of one unmerged epic may share one.
-2. **The spec's "may".** This ticket reads KERNEL-V1-SPEC's 2026-12-20 item 1 as permitting every VMO to have a content size: no
-   amendment. If the owner reads it otherwise, a one-line amendment is needed, and only the owner can approve it.
-3. **Who pays for the record.** Kept in every VMO's record charge, as today (recommended). The alternative, charging whoever first
-   makes it, would save about 11% of an anonymous VMO's kernel bytes, but a record would need its own payer.
-4. **`vmo_create(0)`.** Kept INVALID_ARGS (recommended: the kernel assumes a VMO has a page). An empty file is one page with content 0,
-   set by the creator.
-5. **`pager_grant` and `pager_revoke`** (the record, section 10, Q5): the record recommends one signature for both grant models:
-   `pager_revoke` always reads a length, and both return bytes. That should be done in the same major as this ticket, folded in here
-   or as its own small ticket, in place of the held "`pager_revoke` gets its own call" follow-up. If the owner says fold it in, it is
-   item 10 of this ticket: `ksys/src/pager.rs` (`grant_limit`, `revoke_checked`), the VMO topic gains `limit`, memfsd reads the limit
-   there in place of its revoke at `TOP` (`memfsd.rs:738-742`, `874-878`), its fake follows, and the STR2 and STR4 tests.
+- **Q1. The handle `OPEN` answers.** Is a duplicate of a view the server keeps per file (this ticket) acceptable in place of the sketch's
+  handle "whose rights allow making views and nothing more"? The client can read, write and map through the duplicate, exactly as through
+  the view `GETVMO` hands out today. Everything it makes from it is counted, granted and its own. The alternative is the view-only right,
+  with handle counting and a kernel writer/exec exclusion (fact 3).
+- **Q2. The S4-SPEC amendment** of section 7 in item 7, as drafted there, or in the owner's words. This covers the reply's handle and the
+  sixth amendment's "no count of its own".
+- **Q3. Who pays for an old lender a client keeps alive.** This ticket charges each lender 1 KiB to the file's account until NO_HOLDERS
+  (item 1). That is the bound on a client that keeps duplicates and reopens. It is the file's account, the J7 complaint in small, because
+  the kernel cannot say who holds a duplicate. Is that acceptable?
+  - If it is not, the read lender could be kept while the file is linked or has connections. Then no new read lender is made for an open
+    file.
+  - The write lender cannot be kept that way: TEXT_BUSY would last for as long as the file exists.
+  - Any other bound needs the kernel to count handles.
+
+Until Q1 to Q3 are answered the ticket is not started.
+
+## Acceptance
+
+Each test is written first and watched failing on the STR9 shape.
+
+- **Suite: the opener's job pays.**
+  - `an_open_is_charged_to_the_openers_job`: a child opens a file its starter made, and a client opens a root-owned boot-image file. In
+    both cases the opener's job's objects and kernel bytes rise by one stream (the JOB topic before and after), and the file's account and
+    the starter's job do not change. Today the starter's account is charged, which J7 says.
+  - `a_client_at_its_job_limit_cannot_make_a_server_spend_by_opening`: memfsd runs in a job of the test's own (`start_memfsd_in(job)`).
+    A client opens one file 1,000 times, keeping each stream and **closing each connection** (so memfsd's connection limit is never
+    reached), until its job refuses. memfsd's job's objects and kernel bytes are the same before and after, within the one lender (the JOB
+    topic of memfsd's job). The failure is the client's `QUOTA` from `stream_create`. Mutation check: make the stream in the server again, and
+    the test fails. This replaces `a_client_at_its_limit_cannot_make_memfsd_spend_for_it`.
+- **Suite: the server out of memory still answers.** `a_server_out_of_memory_still_answers_open`: memfsd's job at its limit. An `OPEN` of a
+  file whose lender exists succeeds. An `OPEN` that needs a new lender answers NO_MEMORY or QUOTA plainly. memfsd answers the next request.
+  - `a_client_that_keeps_duplicates_meets_the_files_account`: a raw client loops OPEN, keep the duplicate, close the connection. Each
+    turn makes a lender. The loop ends at the file account's `QUOTA` (Q3), and memfsd's job stays below a bound the test computes from the
+    account's limit. Then the client closes its duplicates, and after NO_HOLDERS the account is back where it was.
+  - Host: a failalloc sweep over `fileserver`'s open path with the test backend refuses each allocation in turn. Every refusal is a plain
+    status, and the connection and lender counts are balanced afterwards.
+- **Suite: the counts.**
+  - `a_writable_open_counts_a_writer_before_the_client_makes_its_stream`: after the reply and before `stream_create`, the VMO topic of the
+    file shows `write_out` of at least 1 and `outside` of at least 1, read through the duplicate (it has INSPECT), against memfsd.
+  - `an_unlinked_file_opened_and_not_yet_streamed_keeps_its_data`: write a file, open it, unlink it, **close the connection** (only the
+    duplicate holds the file), and wait until memfsd has taken the close: `memfsd_quotas_and_connection_limit`'s probe shows the count
+    fall. The lender is alive, so `outside` never reached 0 and there is no note to wait for. Then `stream_create` reads back the bytes.
+  - `a_kept_handle_keeps_an_unlinked_file_held_and_charged`: a client writes a file, unlinks it, closes its stream and its connection, and
+    keeps the duplicate. The file's bytes stay on its account until the duplicate closes, then go. The file is unlinked, so the test fails
+    if the server let it go early.
+- **Suite: the client's failure order.** `an_open_whose_stream_is_refused_leaves_the_server_balanced`: the client makes its channel and
+  sends a raw OPEN. It then fills its job to the object limit, so that `stream_create` is the call refused. It undoes as item 2 says. Then:
+  - memfsd's connection count for the account is back where it was (`memfsd_quotas_and_connection_limit`'s probe);
+  - `write_out`, read through a second duplicate taken before, falls back once memfsd has taken the close.
+  - The same open through `rt` fails with QUOTA, and through libc with ENOMEM.
+- **Suite: no stream through the wrong door.** `a_read_only_open_cannot_make_a_write_stream`: `stream_create` with WRITE on the duplicate
+  that a read-only open answered is ACCESS_DENIED. `a_duplicate_has_no_commit_resize_or_wait`: `vmo_commit`, `vmo_set_size`,
+  `vmo_set_content_size` and `port_bind` of NO_HOLDERS on the duplicate are each refused (one check each), and `vmo_create_maker` (STR15)
+  is refused. A second case, on a duplicate that keeps RESIZE through a test server's own view, shows that the refusal is for the view and not
+  only for the missing RESIZE.
+- **Host:** `fileserver`'s protocol tests with the test backend: the reply's handle for READ, WRITE, CLONE and a directory (none); the
+  lender's count over random opens, clones and closes equals a recount, and the lender is closed exactly when its count reaches 0.
+  `memfs`'s tests lose `the_holders_of_a_file_are_charged_to_its_account`.
+- **Still passing in the new shape:** STR9's and STR12's suite tests (`memfsd_*`, `a_write_to_tmp_is_one_system_call_at_any_offset`,
+  `a_tmp_file_stops_at_its_accounts_bytes`, `a_c_program_uses_the_streams_of_its_standard_files`, `two_shells_append_to_one_log`,
+  `cat_of_an_image_file_sends_no_read_message`, `fork_shares_file_offsets`, `a_server_out_of_memory_refuses_and_lives`, the `/proc` tests),
+  STR13's lock tests, and the C transcripts (`c_transcript_matches_the_host`, `libc/tests/c/files.c`).
+- **Documents:** J7, FILE-STATUS and `proto` docs rewritten as item 7 says, in the PR. No SYSCALLS.md, ABI, `create_calls`,
+  `syscall-tests.tsv`, kfuzz-gen, `libsys/symbols-v1.txt` or lock-census change, since there is no kernel change. If the implementer finds one
+  is needed, they stop and say so.
+- **Tests run by the implementer:**
+  - The host tests of `fileserver`, `memfs` and `proto`, once.
+  - One narrowed 1-hart kernel-only boot after the last change, with the tests above and the STR9 list.
+  - The slice-aware 4-hart boot.
+  - No smoke, no soak.
+- **Review:** Opus, since there is no kernel or rights change. If the lender's count or the close-and-hold order gains new wait logic, an
+  Opus re-review of that fix diff.

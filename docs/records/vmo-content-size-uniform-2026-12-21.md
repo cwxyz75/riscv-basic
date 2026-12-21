@@ -8,7 +8,7 @@ This record lists what the code does today, states the uniform model and an inte
 recommendation the owner can accept or reject. File and line references are to `epic/streams` at a7f7312d (2026-12-21). `main` is
 at 0ff1f1c1.
 
-**Recommendation in one line:** adopt the uniform model (section 8), as two tickets, STR17 (kernel) and STR18 (memfsd and procd),
+**Recommendation in one line:** adopt the uniform model (section 8), as two tickets, STR18 (kernel) and STR19 (memfsd and procd),
 before STR10 starts. The intermediate option costs nearly as much and adds a rule rather than removing one. Section 10 lists the calls
 that behave by kind. The only one the owner was weighing a split for (`pager_revoke`) is better unified with `pager_grant` in the same
 major.
@@ -289,10 +289,10 @@ not a scan, but it is a new allocation on a path NR0's work made lean. The unifo
     trait takes the length as well as the size), and again at every change of length in `resize_pages`, for every file. `attach_stream`
     then sets no size. The trait's contract for `set_content_size` ("Only called for a VMO attach_stream was called for", `store.rs:202`)
     and the fake's assert of it (`memfs/tests/common/mod.rs:146-150`) change with it. This is a
-    required caller move, and it goes in STR17 with the kernel change, as STR15 moves its callers. With it, memfs's own tail zeroing
+    required caller move, and it goes in STR18 with the kernel change, as STR15 moves its callers. With it, memfs's own tail zeroing
     (`store.rs:404-409`) is the kernel's for every file.
   - procd announces a length at or below its creation size (`procd.rs:601-616`), which is a shrink, so it is safe.
-  - `image_copy` is deleted (STR18).
+  - `image_copy` is deleted (STR19).
   - The engineer greps every `vmo_set_content_size` caller and every suite helper that writes and then sizes, and confirms that each is a
     shrink or keeps the size current from creation.
 - **The lazy `FileRec` has four makers in place of one.** Each must call `reserve_file_note` first (STR7's room rule) and handle
@@ -306,12 +306,12 @@ not a scan, but it is a new allocation on a path NR0's work made lean. The unifo
 | Ticket | Effect |
 |---|---|
 | STR6 (writer waits) | None. |
-| STR10 (fsd on streams) | Simpler: fsd's FILE VMOs are unchanged, and no fsd code may rely on BAD_STATE "no content size" or on the first size adopting. Should wait for STR17 so it is built on the new shape (section 9). |
+| STR10 (fsd on streams) | Simpler: fsd's FILE VMOs are unchanged, and no fsd code may rely on BAD_STATE "no content size" or on the first size adopting. Should wait for STR18 so it is built on the new shape (section 9). |
 | STR11 (old paths go) | Simpler: `mmap`'s length is always the content size. |
 | STR13 (locks), STR14 (hold priority) | None. |
 | STR15 (explicit maker) | One error and two sentences go (above); a textual merge in `FileRec` and in `vmo_create_maker`'s pre-check. Logic unchanged. |
 | STR16 (gap watermark) | None in logic: `held` is FILE-only and FILE VMOs make their `FileRec` at creation. Textual: it reads `v.content` in place of `f.content`, and `is_file_pager` is a flag. |
-| The client-makes-its-own-view-and-stream ticket | **Not on `epic/streams` when this record was written** (fetched at a7f7312d). What the uniform model would change for it: a client can make a stream on **any** VMO handle it holds, a read-only image child included, with no BAD_STATE case to handle. If that ticket has memfsd hand a client a view and the client makes its own stream, image files need no special path: the view is of the exact-length child. If that ticket plans its own fix for image files (a copy in the client's job, or RESIZE on the image handle), STR18 replaces it. |
+| STR17 (the client makes its own stream; landed on `epic/streams` at 25ef02cb while this record was written) | No conflict. It keeps the image copy and says its removal is "written as its own ticket from that ruling" (its item 6): that is STR19, which makes the image file's read lender a view of the exact-length child in place of a view of the copy. Under the uniform model a client's `stream_create` on any duplicate it is given never meets the BAD_STATE "no content size". The client ticket's own concerns (who pays for an open, lenders, NO_HOLDERS) are untouched. STR19 waits for it, so the two do not edit memfsd's open path at once. |
 | DSC4 (seals) | None: GROW and SHRINK apply to `vmo_set_content_size` as before. |
 | DSC5 (memfd) | Simpler (above). |
 
@@ -319,7 +319,7 @@ not a scan, but it is a new allocation on a path NR0's work made lean. The unifo
 
 **A big-bang refactor is not needed.** The change splits along the line the epic already uses:
 
-- **STR17, kernel (Fable review, own PR).**
+- **STR18, kernel (Fable review, own PR).**
   - `Vmo.content` and `Vmo.modified_ns`, and the FILE flag.
   - Every creation sets the content (U2).
   - `vmo_create_child` takes unaligned `bytes`.
@@ -333,38 +333,38 @@ not a scan, but it is a new allocation on a path NR0's work made lean. The unifo
     `kcore/src/aspace/file.rs` (about 40 `file.as_deref` sites, `set_content_size_step`, `new_file`), `ksys/src/{vmo,proc,stream,pager,info,aread}.rs`,
     `kernel/src/vmofam.rs`; host tests in about 15 `kcore`/`ksys` test files (listed in the ticket); the suite's
     `stream_calls_check_their_arguments` and the BAD_STATE cases; `abi_conformance`; `syscall-tests.tsv`. Comparable to STR3.
-- **STR18, memfsd and procd (default review).**
+- **STR19, memfsd and procd (default review).**
   - The image copy goes (section 7).
   - procd's call goes.
   - A suite test: a boot-image file's stream is over a child, and memfsd's job holds no copy.
-  - Rough size: `memfsd.rs`, `procd.rs`, one suite test. (The memfs fake moves in STR17.)
+  - Rough size: `memfsd.rs`, `procd.rs`, one suite test. (The memfs fake moves in STR18.)
 
-**Before STR10 starts:** STR17 has landed. fsd's FILE VMOs are the same under both shapes, but STR10's let-go and size code reads
+**Before STR10 starts:** STR18 has landed. fsd's FILE VMOs are the same under both shapes, but STR10's let-go and size code reads
 `content` and the maker, and it should be written against `Vmo.content` and the lazy record, not migrated afterwards. STR10's
-`blocked_by` gains STR17.
+`blocked_by` gains STR18.
 
 **Order with STR15 and STR16: STR15 first.** Today the maker is claimed by the first `vmo_set_content_size` of a non-view object, and
-the claim needs a `FileRec` (`kernel/src/user/stream.rs:1183-1185`, `claim_maker`; `Vmos::file_claim`, `file.rs:1138-1148`). STR17's
-`vmo_set_content_size` makes no record, and STR17's memfs move leaves `attach_stream` with no size call. Landed before STR15, that would
+the claim needs a `FileRec` (`kernel/src/user/stream.rs:1183-1185`, `claim_maker`; `Vmos::file_claim`, `file.rs:1138-1148`). STR18's
+`vmo_set_content_size` makes no record, and STR18's memfs move leaves `attach_stream` with no size call. Landed before STR15, that would
 leave memfsd's `/tmp` files, procd's snapshots (`procd.rs:573-577`) and the suite's STR7 tests (`init/src/stream_tests.rs:10-18`) with
-no maker, and NO_HOLDERS would never rise. So **STR17 is blocked by STR15**, whose explicit claim makes the record with
+no maker, and NO_HOLDERS would never rise. So **STR18 is blocked by STR15**, whose explicit claim makes the record with
 `file_rec_ensure`. STR16 may land in either order, and the second to land merges `FileRec`.
 
 **A gap in STR15 found here.** procd (STR12, merged after STR15 was planned) claims implicitly too: it sets a content size and binds
 NO_HOLDERS on the same handle (`procd.rs:573-577`, `:725`). STR15's table of callers does not list it, and it must call
 `vmo_create_maker`. A note has been added to STR15. If the owner
-allows one major for several tickets of the epic (Q1), landing STR15, STR16 and STR17 before the epic merges costs one bump.
+allows one major for several tickets of the epic (Q1), landing STR15, STR16 and STR18 before the epic merges costs one bump.
 
 ## 9. Risks, and questions only the owner can answer
 
 **Risks.**
 
-- **R1.** A caller that relied on "first size adopts" with a growth loses bytes. memfs does today (section 7), so STR17 moves it in
+- **R1.** A caller that relied on "first size adopts" with a growth loses bytes. memfs does today (section 7), so STR18 moves it in
   the same PR. A suite test pins it: a `/tmp` file grown by messages past its first page, then opened for a stream, reads whole. The
-  grep in STR17's acceptance covers the rest.
+  grep in STR18's acceptance covers the rest.
 - **R2.** The read gate is widened to kinds no stream has read before: a pager VMO without FILE, a pager-above child, a RESERVE child,
   a LARGE VMO and a DMA VMO.
-  Each needs a suite test of a stream read that waits for a page. If one cannot be made right in STR17, it stays refused (NOT_SUPPORTED)
+  Each needs a suite test of a stream read that waits for a page. If one cannot be made right in STR18, it stays refused (NOT_SUPPORTED)
   with its reason in SYSCALLS. It is a property of the memory, not a missing content size.
 - **R3.** An unaligned child shows the source's bytes in its last page through a mapping or `vmo_read` (section 3). This is not new in
   kind, since aligned children show whole pages too, but a reader of the new SYSCALLS text may assume otherwise. It must be stated.
@@ -391,7 +391,7 @@ allows one major for several tickets of the epic (Q1), landing STR15, STR16 and 
 - **Q4. `vmo_create(0)`.** Fuchsia allows a zero-size VMO. Ours refuses it. Under U2 an empty file needs `vmo_create(4096)` and then a
   content size of 0 (two calls). Keep the refusal (recommended: the kernel assumes a VMO has a page, e.g. `vmofam.rs:1646`'s `.max(1)`),
   or allow 0?
-- **Q5. `pager_grant` and `pager_revoke`** (section 10): unify their registers and results in the same major as STR17 (recommended), split `pager_revoke` into its own call (a minor, but it keeps a register read by kind), or leave them as they are?
+- **Q5. `pager_grant` and `pager_revoke`** (section 10): unify their registers and results in the same major as STR18 (recommended), split `pager_revoke` into its own call (a minor, but it keeps a register read by kind), or leave them as they are?
 
 ## 10. Calls whose arguments, registers or results depend on the kind of VMO
 
@@ -414,13 +414,13 @@ Each row was checked in `docs/reference/SYSCALLS.md` and the code on `epic/strea
 | `pager_query_dirty` | **Buffer layout.** A FILE VMO's buffer begins with a 16-byte header (content size, `modified_ns`), and `entries` 0 still writes it. Any other pager VMO's has no header (`pager.rs:2217-2240`; STR3, deviation 1). | **It could**: every VMO would have a content size, so every pager VMO could get the header. But a non-FILE pager VMO's content size never moves by a write (U5's write gate refuses its streams), so the header would tell its pager nothing. And `pager_query_dirty` is on `main` (T317): a header for every pager VMO would change a `main` meaning for no gain. | **Keep** as it is. The header answers a question only a FILE VMO raises: how far writes grew the file. |
 | `pager_writeback_done` | `a2` (pages left with their payer) can be nonzero only for WRITER_PAYS; for any other VMO it is 0. | — | **Keep.** It is one definition for every kind ("pages the VMO's job could not take back"), which is 0 where no other job pays. That is not a kind rule. |
 | `pager_writeback_fail` | Works for every pager VMO, trapped or not. | — | Nothing to do. |
-| `vmo_set_content_size` | Kinds without a content size refuse (NOT_SUPPORTED); a read-only child refuses (ACCESS_DENIED); the first size adopts; a FILE VMO's cut is allowed with children. | **Yes**, for "has no content size" and for adoption (U3, U4). The write gate's refusals stay as properties of the memory. A FILE VMO's cut stays FILE's (a pager's own act, spec item 4). | **Unify** (STR17). |
-| `stream_create`, `vmo_create_view`, `pager_attach_grants` | BAD_STATE for a VMO with no content size. | **Yes** (U5, U6). | **Unify** (STR17). |
+| `vmo_set_content_size` | Kinds without a content size refuse (NOT_SUPPORTED); a read-only child refuses (ACCESS_DENIED); the first size adopts; a FILE VMO's cut is allowed with children. | **Yes**, for "has no content size" and for adoption (U3, U4). The write gate's refusals stay as properties of the memory. A FILE VMO's cut stays FILE's (a pager's own act, spec item 4). | **Unify** (STR18). |
+| `stream_create`, `vmo_create_view`, `pager_attach_grants` | BAD_STATE for a VMO with no content size. | **Yes** (U5, U6). | **Unify** (STR18). |
 | `vmo_set_size` | ACCESS_DENIED for FILE. | — | **Keep.** It is the same rule as for every VMO not made RESIZABLE (`RESIZABLE` with FILE is INVALID_ARGS), not a FILE rule. |
 | `pager_create_vmo` flags | TRAP_DIRTY and WRITER_PAYS need FILE (INVALID_ARGS without); RESIZABLE with FILE is INVALID_ARGS. FILE's `bytes` may be unaligned or 0. | The unaligned `bytes` stops being FILE's alone (U2 gives every creation the exact bytes as content). The flag dependencies stay. | **Keep** the flag rules. They describe the memory: a trap and a payer only make sense for a file whose growth is by content size. |
 | `vmo_create_child` | NOT_SUPPORTED for device, DMA and LARGE VMOs and for a SNAPSHOT of a pager's VMO (MM9); read-only from a handle without WRITE; page-aligned length only. | The aligned length goes (U2). The rest stay. | **Keep** the rest: properties of the memory. |
 | `vmo_read_async` | Short at the content size for FILE only (`ksys/src/aread.rs:391-401`, `file_room`). | It could clamp every VMO at its content size, but `vmo_read` does not, and a read request is `vmo_read` made asynchronous. | **Keep**: the content size bounds kernel copies only where the size in pages is fictitious (FILE, ST6). |
-| `object_get_info` VMO topic | `content_size` is invented (`pages * 4096`) for a VMO with none. | **Yes**. | **Unify** (STR17). |
+| `object_get_info` VMO topic | `content_size` is invented (`pages * 4096`) for a VMO with none. | **Yes**. | **Unify** (STR18). |
 | `vmo_seal` (DSC4, planned) | NOT_SUPPORTED for pager, device and DMA VMOs (KERNEL-V1-SPEC amendment of 2026-12-20, second). | — | **Keep**: the spec's rule. |
 
 **`pager_grant` and `pager_revoke`: unify, not split.**
@@ -464,12 +464,12 @@ The cost:
 
 **On the ABI churn the owner wants to avoid:**
 
-- The uniform model (STR17) is a major bump.
+- The uniform model (STR18) is a major bump.
 - Unifying the two calls is a major bump.
 - Splitting `pager_revoke` into its own call is also a major bump once the old call stops reading `a3` for a trapped VMO; only a split
   that leaves the old behaviour in place is a minor, and it keeps the kind dependency. If the owner chose the split now and the uniform
   model later, that is two ABI changes.
-- **Recommendation: drop the "own call" follow-up and do the unification in the same major as STR17.** Either fold it into STR17 (it
+- **Recommendation: drop the "own call" follow-up and do the unification in the same major as STR18.** Either fold it into STR18 (it
   touches `ksys/src/pager.rs` only, plus memfsd's two call sites) or give it its own small ticket landed before the epic merges, if
   the owner allows one major for several tickets of the epic (Q1).
 
@@ -481,12 +481,12 @@ The cost:
   own, and the answer above is "unify", whichever way the content-size question goes.
 - It wants **no new split**.
 
-**Does this change the overall recommendation?** No. It adds one: unify `pager_grant` and `pager_revoke` in the same major as STR17
+**Does this change the overall recommendation?** No. It adds one: unify `pager_grant` and `pager_revoke` in the same major as STR18
 (Q5).
 
 ## 11. Recommendation
 
-**Adopt the uniform model**, as STR17 (kernel) and STR18 (memfsd and procd), before STR10 starts.
+**Adopt the uniform model**, as STR18 (kernel) and STR19 (memfsd and procd), before STR10 starts.
 
 - **It removes rules.** Five of the six differences listed in section 2 go. "Has a content size or not" stops being a kind. The kinds
   that remain describe the memory, as Fuchsia's do.
