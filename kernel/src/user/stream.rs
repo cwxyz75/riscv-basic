@@ -786,6 +786,8 @@ fn write_chunk(
     (data, more): (&[u8], u64),
 ) -> Result<(usize, u64), Status> {
     let mut at = FileAt::NEW;
+    // (STR4: through a view of a trapped file each page the write dirties needs the server's grant; through the server's own object none does)
+    at.set_view(st.view);
     chunk_rounds(st, job, (off, data, more), &mut at)
 }
 

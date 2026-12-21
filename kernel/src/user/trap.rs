@@ -395,21 +395,23 @@ fn asid_generation() -> u64 {
 
 /// Resolve the VMO handle `h` of the calling thread with `need` (P1, Q-b12, OMM3): the caller's table looked up with **no lock** in one epoch read section (the
 /// registry's slot cells, OD276), interrupts off for its length. The call is linearised here: a close that completed before the lookup answers BAD_HANDLE, one
-/// that completes after does not stop the call (a VMO's id is never valid again once it is gone: the copy answers BAD_HANDLE then).
+/// that completes after does not stop the call (a VMO's id is never valid again once it is gone: the copy answers BAD_HANDLE then). Also whether the handle names a **view**
+/// (STR4: a write through a view of a VMO made with `TRAP_DIRTY` waits for the server's grant).
 #[inline(never)]
-fn vmo_resolve(
+fn vmo_resolve_view(
     cx: &mut super::call::CallCx,
     h: u64,
     need: Rights,
-) -> Result<kcore::aspace::VmoRef, ReplyErr> {
+) -> Result<(kcore::aspace::VmoRef, bool), ReplyErr> {
     let (objs, caller) = cx.split();
     let was = crate::irq::save_and_disable();
     let r = {
         let _pin = klock::kdomain::pin();
-        ipc::vmo_of(objs.registry_for_call(), caller.handles, Handle(h), need)
+        ipc::vmo_flags_of(objs.registry_for_call(), caller.handles, Handle(h), need)
     };
     crate::irq::restore(was);
-    r.map_err(|e| (e, None, None))
+    r.map(|(id, f)| (id, f & ipc::vmo_obj::VIEW != 0))
+        .map_err(|e| (e, None, None))
 }
 
 /// `vmo_resolve` with no right required, and the handle's rights (for `vmo_commit`, whose right depends on the VMO's kind: `ksys::commit_right`).
@@ -575,9 +577,9 @@ fn copy_deferred(d: &ksys::Deferred) -> Result<(), Status> {
 #[inline(never)]
 fn vmo_rw_call(cx: &mut super::call::CallCx, writing: bool, a: [u64; 6]) -> Reply {
     let need = if writing { Rights::WRITE } else { Rights::READ };
-    let id = vmo_resolve(cx, a[0], need)?;
+    let (id, view) = vmo_resolve_view(cx, a[0], need)?;
     let job = cx.job;
-    let (r, pager) = vmo_rw_locked(writing, (id, job), cx.aspace(), a);
+    let (r, pager) = vmo_rw_locked(writing, (id, job, view), cx.aspace(), a);
     put_need_back(pager);
     r
 }
@@ -681,13 +683,13 @@ fn read_result_copy(
 #[inline(never)]
 fn vmo_rw_locked(
     writing: bool,
-    (id, job): (kcore::aspace::VmoRef, kcore::job::JobId),
+    (id, job, view): (kcore::aspace::VmoRef, kcore::job::JobId, bool),
     aspace: &alloc::sync::Arc<klock::aslock::AsCell>,
     a: [u64; 6],
 ) -> (Reply, Option<kcore::aspace::PagerNeed>) {
     let _as = klock::aslock::AsCell::hold(aspace);
     let mut mem = crate::vmofam::Session::local();
-    let r = ksys::vmo_rw_resolved(writing, aspace.held_mut(), &mut mem, (id, job), a);
+    let r = ksys::vmo_rw_view(writing, aspace.held_mut(), &mut mem, (id, job, view), a);
     (r, mem.take_need())
 }
 
@@ -2595,6 +2597,7 @@ pub(super) fn mem_route(n: usize, a: &[u64; 6]) -> bool {
         | nr::PAGER_GRANT
         | nr::PAGER_REVOKE
         | nr::PAGER_FAIL_GRANT
+        | nr::PAGER_WRITEBACK_FAIL
         | nr::PAGER_QUERY_DIRTY
         | nr::PAGER_WRITEBACK_BEGIN
         | nr::PAGER_WRITEBACK_DONE
@@ -2780,6 +2783,7 @@ fn syscall_special(
         | nr::PAGER_GRANT
         | nr::PAGER_REVOKE
         | nr::PAGER_FAIL_GRANT
+        | nr::PAGER_WRITEBACK_FAIL
         | nr::SWAP_ATTACH
         | nr::SWAP_DONE
         | nr::PAGER_QUERY_DIRTY

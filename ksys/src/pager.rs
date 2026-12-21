@@ -2090,6 +2090,32 @@ pub fn pager_shrunk<M: PhysMem>(
     }
 }
 
+/// A cut of a trapped file ended (STR4): the grant waits for the pages from its new end up end with the result a grant gives, so each waiter looks again and finds the end (a fault takes its
+/// PAGER exception, a copy INVALID_ARGS, a write that grows asks again): the waits of `pager_shrunk`'s range are for contents, these are in the grant keys. `None` for a file that is not trapped.
+pub fn pager_shrunk_grants<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    vmo: kcore::aspace::VmoRef,
+) -> Option<Ending> {
+    let vmos = &mem.fam(vmo).vmos;
+    if !vmos.is_trapped(vmo.id) {
+        return None;
+    }
+    match (
+        vmos.pager_of(vmo.id),
+        vmos.file_end_pages(vmo.id),
+        vmos.pages(vmo.id),
+    ) {
+        (Some((_, _, Some(obj))), Some(first), Some(end)) => Some(Ending {
+            obj,
+            vmo,
+            first: GRANT_KEY.saturating_add(first),
+            end: GRANT_KEY.saturating_add(end),
+            result: kcore::pager::encode(Ok(())),
+        }),
+        _ => None,
+    }
+}
+
 /// A pager VMO went (its last reference dropped, by whatever path: the destruction of its object, an unmap, a process's end, the cascade of a child's close; `Vmos::release_last`
 /// queued the note, `take_gone`): the waits for any page of it (a thread's, a read request's) end BAD_HANDLE (KERNEL-V1-SPEC 4.4 and the second amendment, item 8): nothing is
 /// left that could supply the page. After the family's section, under the pager's `OBJ` alone, a range of the pager's index (`end_waits`).
@@ -2557,16 +2583,68 @@ fn attach_grants_file<M: PhysMem>(
 /// `pager_grant(pager, vmo, offset, length) -> limit`: the checks and the raise, in the caller's section; with the waits the new limit covers to end (`Ending`, by the caller, with no section
 /// open). INVALID_ARGS (a range that is not whole pages, empty, or past the user limit; a VMO no pager allows the growth of), ACCESS_DENIED (another pager's), BAD_STATE (`offset` above the
 /// limit: a grant never covers a gap).
+///
+/// **A file VMO made with `TRAP_DIRTY` (STR4)** is granted a leaf's worth of pages at a time: this call does **one step** (the pages from `offset` to the end of its leaf, or of the range) and answers the
+/// bytes the step covers and `true`; the caller (the kernel's call) runs it again for the rest, with a preemption point between steps, and answers the sum. The waits to end are those of the step's pages.
 pub fn pager_grant_in<M: PhysMem>(
     caller: Caller<'_>,
     mem: &mut dyn MemAccess<M>,
     a: [u64; 6],
-) -> Result<(u64, Ending), Status> {
-    let (pager, vmo, _, _) = grant_range(caller, mem, &a)?;
+) -> Result<(u64, Ending, bool), Status> {
+    let (pager, vmo, first, count) = grant_range(caller, mem, &a)?;
+    if mem.fam(vmo).vmos.is_trapped(vmo.id) {
+        return grant_trapped(mem, (pager, vmo), (first, count));
+    }
+    grant_limit(mem, (pager, vmo), (a[2], a[3]))
+}
+
+/// One step of the grant of a trapped file (see [`pager_grant_in`]). A frame of its own (KT13).
+#[inline(never)]
+fn grant_trapped<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    (pager, vmo): (PagerRef, kcore::aspace::VmoRef),
+    (first, count): (u64, u64),
+) -> Result<(u64, Ending, bool), Status> {
+    // (KW1, AC7: a call names at most `MAX_PAGER_RANGE_PAGES` pages, the kernel's loop of steps is bounded by it)
+    if count > abi::limits::MAX_PAGER_RANGE_PAGES {
+        return Err(Status::TooBig);
+    }
     let f = mem.fam(vmo);
-    let limit = f
+    let r = f
         .vmos
-        .grant_raise(vmo.id, pager.id, a[2], a[3])
+        .trap_grant(
+            f.jobs,
+            vmo.id,
+            pager.id,
+            (first, first.saturating_add(count)),
+        )
+        .map_err(grant_status);
+    mem.end();
+    let pages = r?;
+    Ok((
+        pages.saturating_mul(4096),
+        Ending {
+            obj: pager.obj,
+            vmo,
+            first: GRANT_KEY.saturating_add(first),
+            end: GRANT_KEY.saturating_add(first).saturating_add(pages),
+            result: kcore::pager::encode(Ok(())),
+        },
+        true,
+    ))
+}
+
+/// The raise of the limit of a file whose growth a pager allows (STR2), and the waits it covers. A frame of its own (KT13).
+#[inline(never)]
+fn grant_limit<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    (pager, vmo): (PagerRef, kcore::aspace::VmoRef),
+    (offset, length): (u64, u64),
+) -> Result<(u64, Ending, bool), Status> {
+    let limit = mem
+        .fam(vmo)
+        .vmos
+        .grant_raise(vmo.id, pager.id, offset, length)
         .map_err(grant_status);
     mem.end();
     let limit = limit?;
@@ -2580,6 +2658,7 @@ pub fn pager_grant_in<M: PhysMem>(
             end: GRANT_KEY.saturating_add(limit / 4096),
             result: kcore::pager::encode(Ok(())),
         },
+        false,
     ))
 }
 
@@ -2591,9 +2670,14 @@ pub fn grant_ending_of<M: PhysMem>(
     vmo: kcore::aspace::VmoRef,
 ) -> Option<Ending> {
     let f = mem.fam(vmo);
+    // (STR4: a trapped VMO has no limit: a grant of a page ends the waits for that page, and the server's growth ends none)
+    let trapped = f.vmos.is_trapped(vmo.id);
     let granter = f.vmos.granter_of(vmo.id);
     let limit = f.vmos.file_limit(vmo.id);
     mem.end();
+    if trapped {
+        return None;
+    }
     let (_, _, obj) = granter?;
     Some(Ending {
         obj: obj?,
@@ -2606,13 +2690,26 @@ pub fn grant_ending_of<M: PhysMem>(
 
 /// `pager_revoke(pager, vmo, offset) -> limit`: the limit lowered to `offset` and no lower than the content size rounded up to a page (it never raises it, and never waits for a writer). Errors
 /// as `pager_grant`'s, and INVALID_ARGS for an `offset` that is not a page's.
+///
+/// **A file VMO made with `TRAP_DIRTY` (STR4)** reads `a[3]`, the length in bytes (whole pages, not 0, at most `MAX_PAGER_RANGE_PAGES` pages: TOO_BIG): the grants of those pages that nobody has spent
+/// are taken back, and the call answers how many bytes of grant it took back.
 pub fn pager_revoke_in<M: PhysMem>(
     caller: Caller<'_>,
     mem: &mut dyn MemAccess<M>,
     a: [u64; 6],
 ) -> Result<u64, Status> {
     let (pager, vmo) = range_handles(caller, &a)?;
-    if !a[2].is_multiple_of(4096) || a[2] > abi::user::TOP {
+    revoke_checked(mem, (pager, vmo), (a[2], a[3]))
+}
+
+/// `pager_revoke` once the handles are resolved. A frame of its own (KT13).
+#[inline(never)]
+fn revoke_checked<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    (pager, vmo): (PagerRef, kcore::aspace::VmoRef),
+    (offset, length): (u64, u64),
+) -> Result<u64, Status> {
+    if !offset.is_multiple_of(4096) || offset > abi::user::TOP {
         return Err(Status::InvalidArgs);
     }
     let granter = mem.fam(vmo).vmos.granter_of(vmo.id);
@@ -2622,11 +2719,79 @@ pub fn pager_revoke_in<M: PhysMem>(
         Some(_) => return Err(Status::AccessDenied),
         None => return Err(Status::InvalidArgs),
     }
+    if mem.fam(vmo).vmos.is_trapped(vmo.id) {
+        mem.end();
+        return revoke_trapped(mem, (pager, vmo), (offset, length));
+    }
     let f = mem.fam(vmo);
     let r = f
         .vmos
-        .grant_revoke(vmo.id, pager.id, a[2])
+        .grant_revoke(vmo.id, pager.id, offset)
         .map_err(grant_status);
+    mem.end();
+    r
+}
+
+/// `pager_revoke` of a trapped VMO's range `offset, length` (bytes). A frame of its own (KT13).
+#[inline(never)]
+fn revoke_trapped<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    (pager, vmo): (PagerRef, kcore::aspace::VmoRef),
+    (offset, length): (u64, u64),
+) -> Result<u64, Status> {
+    if !length.is_multiple_of(4096) || length == 0 {
+        return Err(Status::InvalidArgs);
+    }
+    let end = offset
+        .checked_add(length)
+        .filter(|&e| e <= abi::user::TOP)
+        .ok_or(Status::InvalidArgs)?;
+    if length / 4096 > abi::limits::MAX_PAGER_RANGE_PAGES {
+        return Err(Status::TooBig);
+    }
+    let f = mem.fam(vmo);
+    let r = f
+        .vmos
+        .trap_revoke(f.jobs, vmo.id, pager.id, (offset / 4096, end / 4096))
+        .map_err(grant_status);
+    mem.end();
+    r.map(|n| n.saturating_mul(4096))
+}
+
+/// `pager_writeback_fail(pager, vmo, offset, length) -> pages` (STR4): the pages of the range that are in transit are dirty again, and the grant waits for them end (they look again: the page is
+/// dirty, so they need none). The range is `pager_writeback_done`'s. The pages that became dirty, and the waits to end (the caller ends them with no section open).
+pub fn pager_writeback_fail_in<M: PhysMem>(
+    caller: Caller<'_>,
+    mem: &mut dyn MemAccess<M>,
+    a: [u64; 6],
+) -> Result<(u64, Ending), Status> {
+    let (pager, vmo, first, count) = range(caller, mem, &a)?;
+    let (n, lo, hi) = fail_span(mem, vmo, (first, count))?;
+    // (only the waits of the pages that became dirty end: the others still need their grant)
+    Ok((
+        n,
+        Ending {
+            obj: pager.obj,
+            vmo,
+            first: GRANT_KEY.saturating_add(lo),
+            end: GRANT_KEY.saturating_add(hi),
+            result: kcore::pager::encode(Ok(())),
+        },
+    ))
+}
+
+/// The section of `pager_writeback_fail`: the pages in transit are dirty again; how many, and the span that holds them. A frame of its own (KT13).
+#[inline(never)]
+fn fail_span<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    vmo: kcore::aspace::VmoRef,
+    (first, count): (u64, u64),
+) -> Result<(u64, u64, u64), Status> {
+    let r = mem
+        .fam(vmo)
+        .vmos
+        .writeback_fail_span(vmo.id, first, count)
+        .map_err(map_vmo_error);
     mem.end();
     r
 }
@@ -2639,6 +2804,9 @@ fn grant_status(e: VmoError) -> Status {
         VmoError::NotFile | VmoError::OutOfRange => Status::InvalidArgs,
         // (another pager's file)
         VmoError::Granted => Status::AccessDenied,
+        // (STR4: the leaf of a trapped VMO's grant is charged to its job, and built)
+        VmoError::Quota => Status::Quota,
+        VmoError::NoMemory => Status::NoMemory,
         // (`offset` above the limit)
         _ => Status::BadState,
     }

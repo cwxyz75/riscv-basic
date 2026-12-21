@@ -540,6 +540,10 @@ pub mod vmo_flags {
     /// need not be a multiple of a page) and no RESIZABLE: it grows and shrinks by its content size alone (`vmo_set_content_size`, a stream write), and `vmo_set_size` of it is
     /// ACCESS_DENIED. A touch at or past the end of the last page that holds content fails at once and the pager is asked for nothing. Alone: not with RESIZABLE.
     pub const FILE: u64 = 8;
+    /// `pager_create_vmo` only, with FILE (STR4, OD394, ABI 27.6): **a page goes from clean to dirty, or comes into being by growth, only if the server has granted it** (`pager_grant`). A write through a view
+    /// of the VMO (a stream or `vmo_write`), a store through a mapping and a kernel copy into one wait for the grant, which the first use spends; the server's own writes through the handle `pager_create_vmo` returned
+    /// need none. A failed grant ends the write short or fails it, and a mapped store is an exception of kind PAGER. `futex_lock_pi` of a shared word in such a VMO is NOT_SUPPORTED.
+    pub const TRAP_DIRTY: u64 = 16;
 }
 
 /// Flags for `vmo_create_child` (its fifth argument, MM8): exactly one of SNAPSHOT and PRIVATE, and PRIVATE may carry WRITABLE.
@@ -1624,6 +1628,9 @@ pub mod syscall {
         /// `pager_writeback_begin(pager, vmo, offset, length) -> pages`: the dirty pages are in transit and write-protected (T317).
         PAGER_WRITEBACK_BEGIN = 109,
         /// `pager_attach_grants(pager, vmo, key)` (STR2, OD394, ABI 27.3): an ordinary resizable file VMO (it has a content size) names the pager that allows its growth: it gets a limit, and a stream write past the limit asks the pager.
+        /// `pager_writeback_fail(pager, vmo, offset, length) -> pages` (STR4, ABI 27.6): the pages of the range that a writeback began and the file system refused are dirty again, keep their grant, and are listed by the next
+        /// `pager_query_dirty`; the waits for a grant of those pages end (the page is dirty: they need none). Returns how many pages became dirty again.
+        PAGER_WRITEBACK_FAIL = 18,
         PAGER_ATTACH_GRANTS = 56,
         /// `pager_grant(pager, vmo, offset, length) -> limit` (STR2, ABI 27.3): allow the file to grow to `offset + length` (whole pages; `offset` at or below the limit). Returns the new limit.
         PAGER_GRANT = 124,

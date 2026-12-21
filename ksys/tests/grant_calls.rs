@@ -146,7 +146,7 @@ impl W {
 
     fn grant(&mut self, vh: u64, offset: u64, length: u64) -> Result<u64, Status> {
         let a = [self.pager, vh, offset, length, 0, 0];
-        let (limit, e) = self.call(|c, m| pager_grant_in(c, m, a))?;
+        let (limit, e, _) = self.call(|c, m| pager_grant_in(c, m, a))?;
         end_waits(&mut self.env, &e);
         Ok(limit)
     }

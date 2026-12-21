@@ -427,8 +427,11 @@ fn pager_create_vmo<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     let file = a[3] & abi::vmo_flags::FILE != 0;
     if (!file && (a[2] == 0 || !a[2].is_multiple_of(4096)))
         || a[2] > abi::user::TOP
-        || a[3] & !(abi::vmo_flags::RESIZABLE | abi::vmo_flags::FILE) != 0
+        || a[3] & !(abi::vmo_flags::RESIZABLE | abi::vmo_flags::FILE | abi::vmo_flags::TRAP_DIRTY)
+            != 0
         || (file && a[3] & abi::vmo_flags::RESIZABLE != 0)
+        // (STR4: TRAP_DIRTY is a flag of a file VMO)
+        || (!file && a[3] & abi::vmo_flags::TRAP_DIRTY != 0)
     {
         return fail(Status::InvalidArgs);
     }
@@ -457,27 +460,14 @@ fn pager_vmo_make<M: PhysMem>(
     pager: (u64, kcore::object::ObjId),
 ) -> Result<VmoRef, Status> {
     let uid = c.mem.uids(1)?;
-    let f = c.mem.fresh()?;
+    let mut f = c.mem.fresh()?;
     f.vmos.reserve_one()?;
     // (the room for the note of this VMO's going: its free, by any path, never allocates)
     f.vmos.reserve_pager_note()?;
     if a[3] & abi::vmo_flags::FILE != 0 {
         // (STR3: a file VMO: the largest size, and the content size `bytes`, made before the VMO so that a refusal makes nothing)
         let now = c.timer.now;
-        return f
-            .vmos
-            .create_pager_file_in(
-                f.jobs,
-                job,
-                (pager.0, Some(pager.1)),
-                a[1],
-                (a[2], now),
-                uid,
-            )
-            .map_err(|e| match e {
-                kcore::aspace::VmoError::OutOfRange => Status::InvalidArgs,
-                _ => Status::NoMemory,
-            });
+        return file_vmo_make(&mut f, (a[1], a[2], a[3]), (pager, job, now), uid);
     }
     let id = f.vmos.create_pager_in(
         f.jobs,
@@ -491,6 +481,35 @@ fn pager_vmo_make<M: PhysMem>(
         f.vmos.set_resizable(id.id);
     }
     Ok(id)
+}
+
+/// The file VMO of `pager_create_vmo` (`(key, content size, flags)`), in the fresh family `f` (STR3, STR4: with `TRAP_DIRTY` no page of it goes dirty without the server's grant). A frame of its own (KT13).
+#[inline(never)]
+fn file_vmo_make<M: PhysMem>(
+    f: &mut kcore::vmofam::Sec<'_, M>,
+    (key, bytes, flags): (u64, u64, u64),
+    (pager, job, now): ((u64, kcore::object::ObjId), kcore::job::JobId, u64),
+    uid: u64,
+) -> Result<VmoRef, Status> {
+    let made = f
+        .vmos
+        .create_pager_file_in(
+            f.jobs,
+            job,
+            (pager.0, Some(pager.1)),
+            key,
+            (bytes, now),
+            uid,
+        )
+        .map_err(|e| match e {
+            kcore::aspace::VmoError::OutOfRange => Status::InvalidArgs,
+            _ => Status::NoMemory,
+        })?;
+    // (STR4: a page of this VMO goes dirty only with the server's grant)
+    if flags & abi::vmo_flags::TRAP_DIRTY != 0 {
+        f.vmos.set_trap_dirty(made.id);
+    }
+    Ok(made)
 }
 
 /// `vmo_create_physical(resource, pa, bytes, job)`: a VMO over device memory inside one of the device windows (PL5). The VMO's object (it has no pages to
@@ -623,11 +642,12 @@ pub fn commit_right(vmos: &kcore::aspace::Vmos, id: u64) -> Option<Rights> {
 fn vmo_rw<M: PhysMem>(n: usize, a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     let writing = n == nr::VMO_WRITE;
     let need = if writing { Rights::WRITE } else { Rights::READ };
-    let id = match ipc::vmo_of(&c.objs, &c.handles, Handle(a[0]), need) {
-        Ok(id) => id,
+    let (id, flags) = match ipc::vmo_flags_of(&c.objs, &c.handles, Handle(a[0]), need) {
+        Ok(x) => x,
         Err(e) => return fail(e),
     };
-    vmo_rw_resolved(writing, c.aspace, &mut *c.mem, (id, c.job), *a)
+    let view = flags & ipc::vmo_obj::VIEW != 0;
+    vmo_rw_view(writing, c.aspace, &mut *c.mem, (id, c.job, view), *a)
 }
 
 /// The most parent links `debug_stat` 396 counts.
@@ -710,7 +730,19 @@ pub fn vmo_rw_resolved<M: PhysMem>(
     (id, job): (VmoRef, JobId),
     a: [u64; 6],
 ) -> Reply {
-    match vmo_rw_in(writing, (aspace, mem), (id, job), &a) {
+    vmo_rw_view(writing, aspace, mem, (id, job, false), a)
+}
+
+/// [`vmo_rw_resolved`] for a handle that may name a **view** (STR4): a `vmo_write` through a view of a VMO made with `TRAP_DIRTY` waits for the server's grant of each page it dirties (the write is
+/// refused with `refuse()` and its need posted, then made again, as a page nobody has supplied is; a refused grant is the call's status). Through the server's own object it needs none.
+pub fn vmo_rw_view<M: PhysMem>(
+    writing: bool,
+    aspace: &mut dyn kcore::usercopy::SpaceAt,
+    mem: &mut dyn MemAccess<M>,
+    (id, job, view): (VmoRef, JobId, bool),
+    a: [u64; 6],
+) -> Reply {
+    match vmo_rw_in(writing, (aspace, mem), (id, job, view), &a) {
         Ok(()) => Ok((None, None)),
         Err(e) => fail(e),
     }
@@ -754,7 +786,7 @@ fn rw_range<M: PhysMem>(
 fn vmo_rw_in<M: PhysMem>(
     writing: bool,
     (aspace, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
-    (id, job): (VmoRef, JobId),
+    (id, job, view): (VmoRef, JobId, bool),
     a: &[u64; 6],
 ) -> Result<(), Status> {
     let (offset, buf, len) = (a[1], a[2], a[3]);
@@ -762,7 +794,7 @@ fn vmo_rw_in<M: PhysMem>(
     if writing {
         let data = copy_from_user_in(aspace, mem, buf, len)?;
         write_claim(mem, id, job)?;
-        vmo_write_bytes(mem, id, offset, &data)
+        vmo_write_bytes(mem, id, offset, &data, view)
     } else {
         vmo_read_out((aspace, mem), id, (offset, buf, len))
     }
@@ -795,10 +827,13 @@ fn vmo_write_bytes<M: PhysMem>(
     id: VmoRef,
     offset: u64,
     data: &[u8],
+    view: bool,
 ) -> Result<(), Status> {
     // (the plan of the write is sliced, VID4: a slice that spends its budget ends the section, and the next opens by the VmoRef; the apply is one section, and its effect is
     // what an unsliced write at that moment would have done)
     let mut at = kcore::aspace::PlanAt::NEW;
+    // (STR4: through a view of a trapped VMO the apply finds each page dirty or granted, or refuses with the need of the grant)
+    at.set_trap(view);
     loop {
         let f = mem.fam(id);
         if f.vmos
