@@ -712,8 +712,8 @@ fn write_chunks(
             break;
         };
         if short {
-            // (a source page that is not there: this chunk is the last, and the call ends with what it has; no wait with a hold held)
-            if let Some((n, w)) = write_last(st, job, (appending, at), (&buf, rest)) {
+            // (a source page that is not there: this chunk is the last and the call ends with what it has, so a grant is asked for this chunk alone: nothing after it will be written)
+            if let Some((n, w)) = write_last(st, job, (appending, at), (&buf, 0)) {
                 moved = moved.saturating_add(n as u64);
                 end = w.saturating_add(n as u64);
             }

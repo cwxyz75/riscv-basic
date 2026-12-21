@@ -68554,6 +68554,14 @@ pub fn app_main() -> i32 {
             stream_tests::a_revoke_then_a_grant_leaves_no_gap,
         ),
         (
+            "a_servers_own_growth_ends_a_wait_for_a_grant",
+            stream_tests::a_servers_own_growth_ends_a_wait_for_a_grant,
+        ),
+        (
+            "a_grantor_is_never_a_swap_area",
+            stream_tests::a_grantor_is_never_a_swap_area,
+        ),
+        (
             "a_thousand_small_appends_inside_one_grant_send_one_request",
             stream_tests::a_thousand_small_appends_inside_one_grant_send_one_request,
         ),

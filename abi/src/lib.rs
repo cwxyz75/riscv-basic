@@ -1606,6 +1606,8 @@ pub mod syscall {
         PAGER_GRANT = 124,
         /// `pager_revoke(pager, vmo, offset) -> limit` (STR2, ABI 27.3): take back the grant above `offset` that is not in use (never below the content size). Returns the new limit.
         PAGER_REVOKE = 28,
+        /// `pager_fail_grant(pager, vmo, offset, length, status)` (STR2, ABI 27.3): the stream writes waiting for a grant over the range fail with `status` (`pager_fail`'s twin for the other kind of wait; `pager_fail` ignores its sixth register as it always did).
+        PAGER_FAIL_GRANT = 29,
         SOCKET_CREATE = 70,
         SOCKET_WRITE = 71,
         SOCKET_READ = 72,
@@ -1710,7 +1712,7 @@ pub mod pager {
     /// page goes dirty since the pager last asked (`pager_query_dirty` of the whole VMO), never queued: the pager also asks on its own interval.
     pub const WRITEBACK: u64 = 2;
     /// Grant (STR2, ABI 27.3): a stream write needs the file to be allowed to grow past its limit. Offset is the limit (the first byte not yet allowed) and length the bytes
-    /// the write needs from there, to the end of the whole write; the server answers with `pager_grant` (at least the page at the offset), or `pager_fail` of kind GRANT.
+    /// the write needs from there, to the end of the whole write; the server answers with `pager_grant` (at least the page at the offset), or `pager_fail_grant`.
     pub const GRANT: u64 = 3;
 }
 

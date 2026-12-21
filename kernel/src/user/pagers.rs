@@ -376,7 +376,7 @@ pub(super) fn pager_wait_page_as(
 
 /// Wait for the pager of file VMO `vmo` to allow growth over bytes `[from, to)` (STR2): the caller's stream write is past the file's limit. A node on this stack is linked into the pager's index,
 /// under the key `GRANT_KEY + page` so that it is never a wait for a page, in the same hold of the pager's `OBJ` as the look at the limit (P7); the request (`GRANT`, once per key, for the whole
-/// range) is flushed, and the thread sleeps with no lock until a `pager_grant` covers the page at `from`, `pager_fail` of kind GRANT ends it with a status, the pager dies (PEER_CLOSED) or its
+/// range) is flushed, and the thread sleeps with no lock until a `pager_grant` covers the page at `from`, `pager_fail_grant` ends it with a status, the pager dies (PEER_CLOSED) or its
 /// VMO goes (BAD_HANDLE), or it is killed or interrupted (INTERRUPTED). `Ok` when the limit moved (the caller looks again; a kill also ends it `Ok`). **No deadline**, and no stop for a
 /// suspension: the caller holds the file's append hold, and nothing a caller controls may keep it. The wait holds no lock. A frame of its own (KT13).
 #[inline(never)]

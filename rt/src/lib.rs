@@ -1841,25 +1841,17 @@ pub mod sys {
             ],
         )
     }
-    /// [`pager_fail`] of a kind of request (`abi::pager::READ`: the waits for pages, `abi::pager::GRANT`: the stream writes waiting for a grant over the range): the waits end with `status`, and a
-    /// write that has already moved bytes ends with them (STR2).
-    pub fn pager_fail_kind(
-        pager: u64,
-        vmo: u64,
-        offset: u64,
-        length: u64,
-        status: i32,
-        kind: u64,
-    ) -> Ret {
+    /// The stream writes waiting for a grant over the range fail with `status` (a write that has already moved bytes ends with them; STR2).
+    pub fn pager_fail_grant(pager: u64, vmo: u64, offset: u64, length: u64, status: i32) -> Ret {
         syscall(
-            PAGER_FAIL,
+            PAGER_FAIL_GRANT,
             [
                 pager as usize,
                 vmo as usize,
                 offset as usize,
                 length as usize,
                 status as isize as usize,
-                kind as usize,
+                0,
             ],
         )
     }

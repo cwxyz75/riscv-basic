@@ -191,7 +191,8 @@ fn attach_state<E: Env + ?Sized>(env: &E, obj: ObjId) -> Result<(), Status> {
     ipc::with_pager(env.reg(), obj, |p| {
         if !p.alive {
             Err(Status::PeerClosed)
-        } else if p.area.is_some() {
+        } else if p.area.is_some() || p.grants != 0 {
+            // (a pager that allows a file's growth is not a swap area: STR2)
             Err(Status::BadState)
         } else {
             Ok(())
@@ -269,8 +270,8 @@ fn attach_put<M: PhysMem, E: Env + ?Sized>(
     let put = ipc::with_pager(env.reg(), pager.obj, |p| {
         if !p.alive {
             Err(Status::PeerClosed)
-        } else if p.area.is_some() {
-            // (not reached: this attach's ledger entry would have been refused while another area of the number lives, `SwapMap::attach`)
+        } else if p.area.is_some() || p.grants != 0 {
+            // (a grantor made itself one while the map was being made: STR2; and otherwise not reached: this attach's ledger entry would have been refused while another area of the number lives, `SwapMap::attach`)
             Err(Status::BadState)
         } else {
             p.area = area.take();

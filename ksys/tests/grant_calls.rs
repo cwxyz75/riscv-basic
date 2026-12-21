@@ -1,10 +1,10 @@
-//! STR2: the grant calls on the host (KERNEL-V1-SPEC amendment of 2026-12-20, item 5): `pager_attach_grants`, `pager_grant`, `pager_revoke` and `pager_fail` of kind GRANT, with the wait of a
+//! STR2: the grant calls on the host (KERNEL-V1-SPEC amendment of 2026-12-20, item 5): `pager_attach_grants`, `pager_grant`, `pager_revoke` and `pager_fail_grant`, with the wait of a
 //! stream write as the kernel makes it (`grant_wait_begin`, then the flush) over a file VMO whose growth a pager allows. The write itself is the store's own section (`file_write_step`), which
 //! answers `NeedGrant` with the range to ask for.
 //!
 //! * a write inside the limit sends nothing; one past it sends **exactly one** request, `[limit, end of the whole write)`, however many writers wait for that page;
 //! * a partial grant ends the wait short, and the second request is for the rest only;
-//! * `pager_fail` of kind GRANT ends the waits of its range with the status (NO_SPACE), and the write then takes the bytes the limit holds, or answers the status if none;
+//! * `pager_fail_grant` ends the waits of its range with the status (NO_SPACE), and the write then takes the bytes the limit holds, or answers the status if none;
 //! * the death of the pager ends the wait with PEER_CLOSED;
 //! * a revoke returns the unused grant and a grant above what is left is refused (never a gap);
 //! * the arguments: the handles, whole pages, the pager that owns the file, a swap area.

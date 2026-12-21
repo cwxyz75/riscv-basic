@@ -2326,7 +2326,7 @@ pub fn pager_send_notice<M: PhysMem, E: Env + ?Sized>(
 // ---------------------------------------------------------------------------
 // Grants (STR2, OD394; KERNEL-V1-SPEC amendment of 2026-12-20, item 5)
 
-/// What `pager_grant` and `pager_fail` of kind GRANT need of their arguments: the pager and the file VMO (one whose growth this pager allows), and the byte range as page numbers.
+/// What `pager_grant` and `pager_fail_grant` need of their arguments: the pager and the file VMO (one whose growth this pager allows), and the byte range as page numbers.
 /// Unlike [`range`] the range may lie past the VMO's size (a grant is for growth), and its length is not capped (raising a limit is O(1); the waits it ends go in batches).
 #[inline(never)]
 #[allow(clippy::type_complexity)]
@@ -2426,7 +2426,36 @@ pub fn pager_attach_grants_in<M: PhysMem>(
         Handle(a[1]),
         abi::rights::VmoRights::RESIZE,
     )?;
+    // (under the pager's `OBJ`, before the family's section: the count and `swap_attach`'s two looks at it (the first, and the one that puts the area) are ordered by that lock, so a pager is
+    // a swap area or a grantor, never both)
+    let free = ipc::with_pager(caller.reg, obj, |p| {
+        if !p.alive || p.area.is_some() {
+            return false;
+        }
+        p.grants = p.grants.saturating_add(1);
+        true
+    });
+    if free != Some(true) {
+        return Err(Status::BadState);
+    }
+    let r = attach_grants_file(mem, (id, obj), vmo, a[2]);
+    if r.is_err() {
+        // (a refused attach changes nothing: its count goes back)
+        let _ = ipc::with_pager(caller.reg, obj, |p| p.grants = p.grants.saturating_sub(1));
+    }
+    r
+}
+
+/// `pager_attach_grants`'s section of the family: the VMO has a content size and names no pager yet. A frame of its own (KT13).
+#[inline(never)]
+fn attach_grants_file<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    (id, obj): (u64, ObjId),
+    vmo: kcore::aspace::VmoRef,
+    key: u64,
+) -> Result<(), Status> {
     if mem.ledger().at(|j| j.swap_is_area(id)) {
+        mem.end();
         return Err(Status::BadState);
     }
     let f = mem.fam(vmo);
@@ -2434,7 +2463,7 @@ pub fn pager_attach_grants_in<M: PhysMem>(
         Err(Status::BadState)
     } else {
         f.vmos
-            .attach_grants(vmo.id, (id, obj), a[2])
+            .attach_grants(vmo.id, (id, obj), key)
             .map_err(crate::stream::file_status)
     };
     mem.end();

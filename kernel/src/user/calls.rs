@@ -47,7 +47,8 @@ fn mem_pager_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Reply 
     match n {
         nr::PAGER_CREATE => pager_create_call(cx, a),
         nr::PAGER_SUPPLY => pager_supply_call(cx, a),
-        nr::PAGER_FAIL => pager_fail_call(cx, a),
+        nr::PAGER_FAIL => pager_fail_call(cx, a, 0),
+        nr::PAGER_FAIL_GRANT => pager_fail_call(cx, a, abi::pager::GRANT),
         nr::PAGER_ATTACH_GRANTS | nr::PAGER_REVOKE => pager_grant_word_call(cx, n, a),
         nr::PAGER_GRANT => pager_grant_call(cx, a),
         nr::SWAP_ATTACH => swap_attach_call(cx, a),
@@ -2072,7 +2073,9 @@ pub(super) fn pager_writeback_done_call(cx: &mut super::call::CallCx, a: [u64; 6
 
 /// `pager_fail(pager, vmo, offset, length, status)` (MM9), with no `OBJ0` (OMM3).
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
-pub(super) fn pager_fail_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
+pub(super) fn pager_fail_call(cx: &mut super::call::CallCx, mut a: [u64; 6], kind: u64) -> Reply {
+    // (`pager_fail` ignores its sixth register, as it always did; `pager_fail_grant` is the grant kind's call: STR2)
+    a[5] = kind;
     let e = call_section(cx, (false, Sp::None), |c| {
         let ksys::CallCtx {
             objs, handles, mem, ..
