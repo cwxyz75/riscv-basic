@@ -2,8 +2,9 @@
 //! time that follows their number (and `log n`), not the size of the tree. Nodes live in one `FVec` arena: an insert takes a slot (a free one first) and a
 //! removal gives it back, so once [`Tree::fit`] has made room for the entries a caller has promised, nothing here allocates.
 //!
-//! The priorities come from a private generator the tree's users never see, so the keys a user picks cannot shape the tree; the recursion below is as deep
-//! as the tree is high (`log n` for random priorities).
+//! The priorities come from a private generator whose seed the server sets from something a client cannot know (`Locks::seed`) and that every tree of a table
+//! advances, so the keys a user picks cannot shape the tree; the recursion below is as deep as the tree is high (`log n` for random priorities). Each node also
+//! keeps the smallest id below it, so that a walk can be asked for the entries *made before* some id without visiting the rest.
 
 use falloc::{FVec, NoMemory};
 
@@ -15,6 +16,7 @@ struct Node {
     id: u64,
     end: u64,
     max_end: u64,
+    min_id: u64,
     prio: u32,
     l: u32,
     r: u32,
@@ -37,11 +39,16 @@ impl Default for Tree {
 
 impl Tree {
     pub const fn new() -> Tree {
+        Tree::with_seed(0x9e37_79b9)
+    }
+
+    /// A tree whose priorities start from `seed` (any value: zero is made nonzero).
+    pub const fn with_seed(seed: u32) -> Tree {
         Tree {
             nodes: FVec::new(),
             free: NIL,
             root: NIL,
-            seed: 0x9e37_79b9,
+            seed: if seed == 0 { 0x9e37_79b9 } else { seed },
         }
     }
 
@@ -71,13 +78,17 @@ impl Tree {
     fn pull(&mut self, t: u32) {
         let (l, r) = (self.nodes[t as usize].l, self.nodes[t as usize].r);
         let mut m = self.nodes[t as usize].end;
+        let mut lo = self.nodes[t as usize].id;
         if l != NIL {
             m = m.max(self.nodes[l as usize].max_end);
+            lo = lo.min(self.nodes[l as usize].min_id);
         }
         if r != NIL {
             m = m.max(self.nodes[r as usize].max_end);
+            lo = lo.min(self.nodes[r as usize].min_id);
         }
         self.nodes[t as usize].max_end = m;
+        self.nodes[t as usize].min_id = lo;
     }
 
     /// The nodes with keys below `key` and the rest.
@@ -131,6 +142,7 @@ impl Tree {
             id,
             end,
             max_end: end,
+            min_id: id,
             prio,
             l: NIL,
             r: NIL,
@@ -186,29 +198,47 @@ impl Tree {
         found
     }
 
-    fn walk(&self, t: u32, s: u64, e: u64, f: &mut dyn FnMut(u64, u64, u64) -> bool) -> bool {
+    fn walk(
+        &self,
+        t: u32,
+        s: u64,
+        e: u64,
+        before: u64,
+        f: &mut dyn FnMut(u64, u64, u64) -> bool,
+    ) -> bool {
         if t == NIL {
             return true;
         }
         let n = &self.nodes[t as usize];
-        if n.max_end <= s {
+        if n.max_end <= s || n.min_id >= before {
             return true;
         }
-        if !self.walk(n.l, s, e, f) {
+        if !self.walk(n.l, s, e, before, f) {
             return false;
         }
         if n.start >= e {
             // (every node to the right starts at or after this one)
             return true;
         }
-        if n.end > s && !f(n.start, n.id, n.end) {
+        if n.end > s && n.id < before && !f(n.start, n.id, n.end) {
             return false;
         }
-        self.walk(n.r, s, e, f)
+        self.walk(n.r, s, e, before, f)
     }
 
     /// Call `f(start, id, end)` for the entries that overlap `s..e`, in key order, until it says `false`. Returns whether the walk ran to its end.
     pub fn overlapping(&self, s: u64, e: u64, f: &mut dyn FnMut(u64, u64, u64) -> bool) -> bool {
-        self.walk(self.root, s, e, f)
+        self.walk(self.root, s, e, u64::MAX, f)
+    }
+
+    /// `overlapping`, for the entries whose id is below `before` only (subtrees with none are not visited).
+    pub fn overlapping_before(
+        &self,
+        s: u64,
+        e: u64,
+        before: u64,
+        f: &mut dyn FnMut(u64, u64, u64) -> bool,
+    ) -> bool {
+        self.walk(self.root, s, e, before, f)
     }
 }

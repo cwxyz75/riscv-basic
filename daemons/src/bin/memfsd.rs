@@ -1181,6 +1181,7 @@ pub fn app_main() -> i32 {
             core,
         ),
     };
+    server.srv.seed_locks(sys::clock_ns());
     // The service channel is the root directory connection with every right (it holds the root owner, as every connection holds its own).
     server.srv.backend.fs.owner_hold(memfs::ROOT_OWNER);
     if server

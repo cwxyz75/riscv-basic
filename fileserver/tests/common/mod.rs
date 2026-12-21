@@ -22,6 +22,8 @@ pub struct Model {
     pub closed: Vec<Conn<u32, ()>>,
     pub replies: Vec<(Req, Vec<u8>, Option<u64>)>,
     pub closed_handles: BTreeSet<u64>,
+    /// Every close, in order (a handle closed twice shows twice).
+    pub close_log: Vec<u64>,
     /// The waiters a lock grant was written to, in order, and the ends that are gone (a write to one of these fails).
     pub notified: Vec<u64>,
     pub gone: BTreeSet<u64>,
@@ -38,6 +40,7 @@ impl Model {
             closed: Vec::new(),
             replies: Vec::new(),
             closed_handles: BTreeSet::new(),
+            close_log: Vec::new(),
             notified: Vec::new(),
             gone: BTreeSet::new(),
             parked_keys: BTreeSet::new(),
@@ -113,10 +116,12 @@ impl Transport<Conn<u32, ()>> for Model {
 
     fn close_handle(&mut self, handle: u64) {
         self.closed_handles.insert(handle);
+        self.close_log.push(handle);
     }
 
     fn notify(&mut self, handle: u64) -> bool {
         self.closed_handles.insert(handle);
+        self.close_log.push(handle);
         if self.gone.contains(&handle) {
             return false;
         }

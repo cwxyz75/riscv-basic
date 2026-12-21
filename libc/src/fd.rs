@@ -1144,11 +1144,19 @@ pub fn fork_prepare() -> Result<(), c_int> {
             .refs
             .fetch_add(1, Ordering::SeqCst);
     }
+    // (the lock owners are held still from here to the child's start, so that the child's copy of them is whole: `fork_release` or `fork_abort` lets go)
+    locks::fork_hold();
     Ok(())
+}
+
+/// The child was made: the lock owners the parent held across the snapshot are free.
+pub fn fork_release() {
+    locks::fork_release();
 }
 
 /// The child was not made: the counts `fork_prepare` took for it go back.
 pub fn fork_abort() {
+    locks::fork_release();
     for f in files() {
         let shared = f.pos.lock().shared;
         if shared != OWN {

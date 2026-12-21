@@ -439,6 +439,12 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         }
     }
 
+    /// Mix something a client cannot know (the clock) into the lock tables' index priorities (`filelock::Locks::seed`).
+    pub fn seed_locks(&mut self, s: u64) {
+        self.plocks.seed(s);
+        self.flocks.seed(s.rotate_left(17) ^ 0x9e37_79b9_7f4a_7c15);
+    }
+
     /// How many requests are parked.
     pub fn parked(&self) -> usize {
         self.parked.len()
@@ -726,6 +732,8 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                 req.op,
                 op::ATTR_SET | op::ATTR_GET | op::ATTR_REMOVE | op::ATTR_LIST
             )
+            // (the lock operations are those of a directory too: flock and fcntl lock a directory as any open file)
+            && !op::is_lock_op(req.op)
             && op::is_directory_op(req.op) != is_dir
         {
             self.close_ep(endpoint);
@@ -1154,7 +1162,14 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                     Ok(e) => e,
                     Err(st) => return refuse(self, st),
                 };
-                match self.add_conn(account, ep, node, 0, false, ext) {
+                match self.add_conn(
+                    account,
+                    ep,
+                    node,
+                    conn_rights & (pr::READ | pr::WRITE),
+                    false,
+                    ext,
+                ) {
                     Ok(key) => {
                         let Some(c) = self.link.conn_mut(key) else {
                             return self.fail(rq, txid, status::BAD_REQUEST);
@@ -1185,6 +1200,18 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                 else {
                     return refuse(self, status::BAD_REQUEST);
                 };
+                // (the owner connection keeps the file connection's read and write rights: a shared lock needs the right to read, an exclusive one the right to
+                // write, as POSIX has it for `fcntl`; `flock` takes either)
+                if role == Role::LockOwner {
+                    let need = if kind == LockKind::Exclusive {
+                        pr::WRITE
+                    } else {
+                        pr::READ
+                    };
+                    if conn_rights & need == 0 {
+                        return refuse(self, Status::AccessDenied.code());
+                    }
+                }
                 // a whole-file lock is of the whole file
                 if role == Role::Node && (r.start != 0 || r.end != lock::END) {
                     return refuse(self, status::BAD_REQUEST);
@@ -1202,14 +1229,30 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                             return refuse(self, no_memory());
                         }
                     }
-                    // Converting a whole-file lock is not atomic (flock(2)): the old lock is let go first, and the request then waits, or fails, without it. A request for
-                    // the kind already held changes nothing.
+                    // Converting a whole-file lock: one that nobody holds up is made at once, in place (a refusal for want of room then changes nothing). One that
+                    // is held up is not atomic (flock(2)): the old lock is let go first, and the request then waits, or fails, without it. A request for the kind
+                    // already held changes nothing.
                     match self.flocks.held_kind(lid) {
                         Some(k) if k == kind => {
                             self.close_ep(endpoint);
                             return self.send(rq, txid, 0, 0, &[], None);
                         }
                         Some(_) => {
+                            match self.flocks.request(
+                                lid,
+                                kind,
+                                r,
+                                None,
+                                &mut LinkSink::of(&mut self.link),
+                            ) {
+                                Ok(LockReply::Granted) => {
+                                    self.close_ep(endpoint);
+                                    return self.send(rq, txid, 0, 0, &[], None);
+                                }
+                                Err(Refused::NoMemory) => return refuse(self, no_memory()),
+                                Err(Refused::Limit) => return refuse(self, status::LOCK_LIMIT),
+                                _ => {}
+                            }
                             let _ = self
                                 .flocks
                                 .unlock(lid, r, &mut LinkSink::of(&mut self.link));
@@ -1291,7 +1334,13 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                 } else {
                     &mut self.flocks
                 };
-                let was = table.cancel(lid, req.a, &mut LinkSink::of(&mut self.link));
+                // (ticket 0 is every request of the connection that waits: a close of the file by one thread ends the waits of the others)
+                let was = if req.a == 0 {
+                    table.cancel_all(lid, &mut LinkSink::of(&mut self.link));
+                    false
+                } else {
+                    table.cancel(lid, req.a, &mut LinkSink::of(&mut self.link))
+                };
                 self.send(rq, txid, 0, u64::from(was), &[], None);
             }
         }

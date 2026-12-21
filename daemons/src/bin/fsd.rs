@@ -1653,6 +1653,7 @@ pub fn app_main() -> i32 {
     let mut server = Fsd {
         srv: fileserver::Server::new(volume, core),
     };
+    server.srv.seed_locks(sys::clock_ns());
     // The first time is waited for, by a call (nothing is being served yet, and the first changes are to carry it); later ones are
     // events of the loop.
     let sent = sys::clock_get();

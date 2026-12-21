@@ -155,12 +155,12 @@ pub mod op {
     // by its death). Every one of these answers at once; none is held open. The ranges are `a..b` (`b` exclusive; [`lock::END`] for the file's end).
     /// Make a lock owner: the endpoint the request carries becomes a connection to this file whose only operations are the lock operations below, and which owns
     /// the range locks sent on it. `a` is the process's token (a number that names it to every owner it makes, which the server uses to find circles of processes
-    /// waiting for each other), `b` the process id `TESTLOCK` reports. Needs READ or WRITE on this connection. The new connection counts against the account's
-    /// connection limit.
+    /// waiting for each other), `b` the process id `TESTLOCK` reports. Needs READ or WRITE on this connection (the owner keeps those rights: a shared lock needs READ, an exclusive one WRITE,
+    /// else `ACCESS_DENIED`). A directory connection takes lock operations too. The new connection counts against the account's connection limit.
     pub const LOCK_OWNER: u16 = 31;
     /// Ask for a lock on `a..b` of the kind in the payload's one byte ([`super::lock::SHARED`], [`super::lock::EXCLUSIVE`]), never waiting. On a file connection it is
     /// `flock`'s (the range must be the whole file, `0..END`); on a lock owner, `fcntl`'s. The reply's status is OK (granted), `LOCK_BUSY` (another owner holds a
-    /// conflicting range), `LOCK_LIMIT` or `NO_MEMORY`.
+    /// conflicting range, or an earlier request that is still waiting would, which this one would have to wait behind), `LOCK_LIMIT` or `NO_MEMORY`.
     pub const LOCK: u16 = 32;
     /// As [`LOCK`], but the request carries one endpoint of a channel, and a request that conflicts **waits**: the reply is OK and its `a` is a ticket (not 0), and
     /// when the lock is granted the server writes one message of one byte to the endpoint and closes it. If the request ends otherwise (cancelled, its owner
@@ -175,7 +175,7 @@ pub mod op {
     /// of 17 bytes (see [`super::lock::Conflict`]), or OK with an empty payload when there is none.
     pub const TESTLOCK: u16 = 35;
     /// End the waiting request `a` (a ticket from `LOCK_WAIT`) of this owner or connection: the reply's `a` is 1 if it was still waiting (the server closed its endpoint
-    /// without a message), 0 if it is not (it was granted, and its message is sent).
+    /// without a message), 0 if it is not (it was granted, and its message is sent). Ticket 0 ends every waiting request of the connection (the reply's `a` is 0).
     pub const LOCK_CANCEL: u16 = 36;
 
     /// How many handles a request with this op carries (`None`: unknown op).

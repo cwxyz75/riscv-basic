@@ -37,7 +37,7 @@ listed. `rt::fs` passes a server's status through unchanged; the shell maps a fe
 | -119 | `ARG_TOO_BIG` | The arguments of a program to start are over `ARG_MAX` (2 MiB, counted as Linux's `execve` counts: `proto::startup::arg_size`), or a string is 131,072 bytes (`MAX_ARG_STRLEN`, with its NUL) or more (LLIM3, OD408). Answered by the shell's spawn service (not a file-protocol server: no server is listed). | `E2BIG` 7 | |
 | -120 | `DEADLOCK` | A lock request that waits would close a circle of waiting owners within this server (STR13): only record locks (`fcntl`) are checked, and a circle that runs through two servers is not found. | `EDEADLK` 35 | fsd, memfsd |
 | -121 | `LOCK_BUSY` | A lock request that does not wait (`LOCK`) meets a conflicting lock another owner holds (STR13); a request that may wait (`LOCK_WAIT`) is queued instead and answered with a ticket. | `EAGAIN` 11 | fsd, memfsd |
-| -122 | `LOCK_LIMIT` | One lock owner (or file connection) holds, or waits for, as many lock ranges as it may (`lock::OWNER_LIMIT`, a queued request counting three), so the server's memory for locks stays bounded by what its clients can pay for (STR13). | `ENOLCK` 37 | fsd, memfsd |
+| -122 | `LOCK_LIMIT` | One lock owner (or file connection) holds, or waits for, as many lock ranges as it may (`lock::OWNER_LIMIT`, a queued request counting three; an `UNLOCK` that would cut a range in two past it too), so the server's memory for locks stays bounded by what its clients can pay for (STR13). | `ENOLCK` 37 | fsd, memfsd |
 
 ## Notes
 

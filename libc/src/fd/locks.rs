@@ -12,7 +12,7 @@
 //! **Waiting.** A request that may wait is sent with a channel of its own (one wait, one channel); the server answers at once, and when the request must wait writes one
 //! message to that channel and closes it at the grant. The wait is `sig::wait_any` on the channel, so a signal ends it: `LOCK_CANCEL` then says whether the grant came first
 //! (the call succeeds) or not (`EINTR`). A channel that closes with no message is a server that went (`ENOLCK`). A deadlock the server finds among its owners is `EDEADLK`:
-//! the token an owner carries is the koid of an event the process made, which is what it is told apart by. A circle that runs through two servers is not found (it waits).
+//! the token an owner carries is the koid of an event the process made, which is what it is told apart by (a client could name another's: see `filelock`). A circle that runs through two servers is not found (it waits).
 //!
 //! A descriptor that is not a file (a pipe, a socket, an epoll set) takes the call as it always did: granted, nothing held.
 
@@ -173,21 +173,31 @@ fn take(fs: &mut Fs, shared: bool, start: u64, end: u64, wait: bool) -> Result<(
                 break if got.status == 0 { Ok(()) } else { Err(ENOLCK) };
             }
             crate::sig::Wait::Timeout => continue,
-            crate::sig::Wait::Interrupted => {
-                // (the grant may have come first: then the call has succeeded)
-                break match fs.lock_cancel(ticket) {
-                    Ok(true) | Err(_) => Err(4),
-                    Ok(false) => Ok(()),
-                };
-            }
-            crate::sig::Wait::NoRoom => {
-                let _ = fs.lock_cancel(ticket);
-                break Err(12);
-            }
+            crate::sig::Wait::Interrupted => break ended(fs, ticket, mine, 4),
+            crate::sig::Wait::NoRoom => break ended(fs, ticket, mine, 12),
         }
     };
     rt::sys::handle_close(mine);
     r
+}
+
+/// A wait that is given up (a signal, or no room to wait): `Ok` if the grant came first, else `Err(errno)`. When the server cannot say, the channel does: the grant is a
+/// message on it.
+fn ended(fs: &mut Fs, ticket: u64, mine: u64, errno: c_int) -> Result<(), c_int> {
+    match fs.lock_cancel(ticket) {
+        Ok(true) => Err(errno),
+        Ok(false) => Ok(()),
+        Err(_) => {
+            let mut b = [0u8; 8];
+            let got =
+                rt::sys::channel_read(mine, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
+            if got.status == 0 {
+                Ok(())
+            } else {
+                Err(errno)
+            }
+        }
+    }
 }
 
 /// `flock`.
@@ -396,6 +406,10 @@ pub(super) fn closing(e: &Entry) {
     if COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
+    // (a `vfork` child shares the process's locks and has a descriptor table of its own: what it closes does not end the parent's locks)
+    if crate::spawn::in_vfork_child() {
+        return;
+    }
     let Entry::File(f) = e else {
         return;
     };
@@ -410,26 +424,32 @@ pub(super) fn closing(e: &Entry) {
         COUNT.fetch_sub(1, Ordering::Release);
         all.swap_remove(i)
     };
-    // (said, not left to the close of the channel, so that what it frees is free when this returns)
+    // (said, not left to the close of the channel, so that what it frees is free when this returns; the waits of other threads of the process on this owner end
+    // first, so that none of them is granted a lock that is let go of as it arrives)
+    let _ = conn(gone.ch).lock_cancel(0);
     let _ = conn(gone.ch).unlock(0, proto::file::lock::END);
+}
+
+/// In a `fork` parent, as the snapshot is planned: the owners are held (the guard forgotten) until the child is started or the fork given up, so that the
+/// child's copy of them is whole.
+pub(super) fn fork_hold() {
+    core::mem::forget(OWNERS.lock());
+}
+
+/// The parent lets go of what `fork_hold` took.
+pub(super) fn fork_release() {
+    // SAFETY: `fork_hold` took the lock and forgot its guard, and every path of the fork gives it up once (`fork_abort` for a fork given up, `fork_release` for
+    // one that started its child); nothing else keeps a guard of it in the meantime.
+    unsafe { OWNERS.force_unlock() };
 }
 
 /// In a `fork` child: the owners are the parent's (their channels are closed here, so the parent's death still ends its locks) and the child's token is its own.
 pub(super) fn fork_child() {
-    // (the lock is held in the copy if another thread of the parent held it at the call: nobody here will ever let it go, so it is made anew, the owners it held
-    // forgotten, and their channels, which are the copies of the parent's, closed by the process's end)
-    if let Some(mut all) = OWNERS.try_lock() {
-        // (the `Arc`s are the copied memory's, dropped here, and drop closes each channel)
-        all.clear();
-    } else {
-        // SAFETY: the child has one thread, the one that called `fork`; no guard of the copied lock can be live, so no one reads the cell while it is overwritten.
-        unsafe {
-            core::ptr::write(
-                core::ptr::addr_of!(OWNERS) as *mut Mutex<Vec<Arc<Owner>>>,
-                Mutex::new(Vec::new()),
-            );
-        }
-    }
+    // (the child's copy of the lock is held, as the parent held it across the snapshot; no one else is here to hold it)
+    // SAFETY: the copy was made while `fork_hold`'s lock was held and has no guard in this process: this is the child's one thread, which gives it up.
+    unsafe { OWNERS.force_unlock() };
+    // (the `Arc`s are the copied memory's, dropped here, and drop closes each channel)
+    OWNERS.lock().clear();
     COUNT.store(0, Ordering::Release);
     let h = TOKEN_H.swap(0, Ordering::AcqRel);
     if h != 0 {

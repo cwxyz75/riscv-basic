@@ -33,6 +33,8 @@ struct Rec {
 impl Sink for Rec {
     fn granted(&mut self, tag: u64) -> bool {
         if self.dead.contains(&tag) {
+            // (a sink that cannot tell a waiter lets go of its tag itself: the table does not call `dropped` for it)
+            self.dropped.push(tag);
             return false;
         }
         self.granted.push(tag);
@@ -79,6 +81,18 @@ impl Model {
             .any(|o| (s..e).any(|b| self.held[o][b as usize].is_some_and(|k| clash(k, kind))))
     }
 
+    /// Is a request (the queue's `upto` first entries are the earlier ones) held up by an earlier queued one?
+    fn held_back(&self, owner: usize, kind: Kind, s: u64, e: u64, upto: usize) -> bool {
+        self.queue[..upto].iter().any(|x| {
+            let rival = if x.owner == owner {
+                x.kind != kind
+            } else {
+                clash(x.kind, kind)
+            };
+            rival && x.s < e && s < x.e
+        })
+    }
+
     fn set(&mut self, owner: usize, kind: Option<Kind>, s: u64, e: u64) {
         for b in s..e {
             self.held[owner][b as usize] = kind;
@@ -106,14 +120,7 @@ impl Model {
         'again: loop {
             for i in 0..self.queue.len() {
                 let w = self.queue[i].clone();
-                let earlier = self.queue[..i].iter().any(|x| {
-                    let rival = if x.owner == w.owner {
-                        x.kind != w.kind
-                    } else {
-                        clash(x.kind, w.kind)
-                    };
-                    rival && x.s < w.e && w.s < x.e
-                });
+                let earlier = self.held_back(w.owner, w.kind, w.s, w.e, i);
                 if !earlier && !self.conflicts_held(w.owner, w.kind, w.s, w.e) {
                     self.queue.remove(i);
                     if dead.contains(&w.tag) {
@@ -201,6 +208,7 @@ fn run(seed: u64, steps: usize, with_dead: bool) {
             .unwrap();
     }
     let mut next_tag = 1u64;
+    let mut hist: std::collections::HashMap<u64, W> = std::collections::HashMap::new();
     for step in 0..steps {
         rec.granted.clear();
         rec.dropped.clear();
@@ -226,7 +234,8 @@ fn run(seed: u64, steps: usize, with_dead: bool) {
                     rec.dead.push(tag);
                 }
                 let reply = locks.request(o as u64, kind, r, wait.then_some(tag), &mut rec);
-                let blocked = m.conflicts_held(o, kind, s, e);
+                let blocked =
+                    m.conflicts_held(o, kind, s, e) || m.held_back(o, kind, s, e, m.queue.len());
                 match reply {
                     Ok(Reply::Granted) => {
                         assert!(!blocked, "step {step}: granted over a conflict");
@@ -236,14 +245,16 @@ fn run(seed: u64, steps: usize, with_dead: bool) {
                     Ok(Reply::Busy) => assert!(blocked && !wait, "step {step}: busy"),
                     Ok(Reply::Queued(t)) => {
                         assert!(blocked && wait, "step {step}: queued");
-                        m.queue.push(W {
+                        let w = W {
                             ticket: t,
                             owner: o,
                             kind,
                             s,
                             e,
                             tag,
-                        });
+                        };
+                        hist.insert(tag, w.clone());
+                        m.queue.push(w);
                     }
                     Ok(Reply::Deadlock) => panic!("step {step}: deadlock with detection off"),
                     Err(e) => panic!("step {step}: {e:?}"),
@@ -289,6 +300,24 @@ fn run(seed: u64, steps: usize, with_dead: bool) {
             sorted(want_g),
             "step {step}: granted"
         );
+        // (requests that hold each other up are granted in the order they were made; others may go in either order: a downgrade lets a later one through
+        // before an earlier one that waited for another range)
+        for (i, a) in rec.granted.iter().enumerate() {
+            for b in &rec.granted[i + 1..] {
+                if a > b {
+                    let (x, y) = (&hist[a], &hist[b]);
+                    let rival = if x.owner == y.owner {
+                        x.kind != y.kind
+                    } else {
+                        clash(x.kind, y.kind)
+                    };
+                    assert!(
+                        !(rival && x.s < y.e && y.s < x.e),
+                        "step {step}: {a} was granted before {b}, which it holds up"
+                    );
+                }
+            }
+        }
         assert_eq!(
             sorted(rec.dropped.clone()),
             sorted(want_d),

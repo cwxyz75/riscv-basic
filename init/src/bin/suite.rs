@@ -60080,14 +60080,21 @@ fn record_locks_and_flock_between_processes_match_the_host() -> Outcome {
         b"deadlock",
         b"eintr",
         b"identity",
+        b"vfork",
         b"sqliteopen",
     ] {
         let code = ctest_locks_case(case)?;
-        ensure_eq!(
-            code,
-            0,
-            "ctest locks <case> exits 0 (the case is the one in the line above)"
-        );
+        if code != 0 {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(
+                &mut d,
+                format_args!(
+                    "ctest locks {} exits 0: got {code}",
+                    String::from_utf8_lossy(case)
+                ),
+            );
+            return Err(d);
+        }
     }
     Ok(())
 }

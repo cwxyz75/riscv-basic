@@ -329,6 +329,32 @@ fn a_release_allocates_nothing() {
     l.drop_owner(0, &mut k);
     assert_eq!(disarm(), 0);
     assert_eq!(k.granted, vec![2]);
+
+    // an owner at its limit, with waiters of its own, is dropped and cancelled without allocating
+    let mut l = Locks::new(12, true);
+    let mut k = Rec::default();
+    l.open_owner(0, 7, 1, 1).unwrap();
+    l.open_owner(1, 7, 2, 2).unwrap();
+    assert_eq!(
+        l.request(1, X, r(1000, 2000), None, &mut k),
+        Ok(Reply::Granted)
+    );
+    for i in 0..12u64 {
+        match l.request(0, X, r(i * 10, i * 10 + 5), None, &mut k) {
+            Ok(Reply::Granted) => {}
+            Err(Refused::Limit) => break,
+            e => panic!("{e:?}"),
+        }
+    }
+    assert!(matches!(
+        l.request(0, X, r(1500, 1600), Some(9), &mut k),
+        Ok(Reply::Queued(_)) | Err(Refused::Limit)
+    ));
+    start(0);
+    arm();
+    l.cancel_all(0, &mut k);
+    l.drop_owner(0, &mut k);
+    assert_eq!(disarm(), 0, "dropping an owner at its limit allocated");
 }
 
 #[test]
@@ -395,3 +421,192 @@ fn a_refused_request_changes_nothing() {
 
 #[global_allocator]
 static A: failalloc::Failing = failalloc::Failing;
+
+#[test]
+fn a_reader_arriving_fresh_does_not_pass_a_queued_writer() {
+    let mut l = table(4, false);
+    let mut k = Rec::default();
+    assert_eq!(l.request(0, S, r(0, 10), None, &mut k), Ok(Reply::Granted));
+    assert!(matches!(
+        l.request(1, X, r(0, 10), Some(10), &mut k),
+        Ok(Reply::Queued(_))
+    ));
+    // a reader that meets no held conflict is still behind the writer that asked first: queued, or busy when it does not wait
+    assert_eq!(l.request(2, S, r(0, 10), None, &mut k), Ok(Reply::Busy));
+    assert!(matches!(
+        l.request(2, S, r(0, 10), Some(20), &mut k),
+        Ok(Reply::Queued(_))
+    ));
+    // (bytes the writer does not ask for are not behind it)
+    assert_eq!(l.request(3, S, r(10, 20), None, &mut k), Ok(Reply::Granted));
+    l.unlock(0, r(0, 10), &mut k).unwrap();
+    assert_eq!(k.granted, vec![10], "the writer first");
+    l.unlock(1, r(0, 10), &mut k).unwrap();
+    assert_eq!(k.granted, vec![10, 20]);
+}
+
+#[test]
+fn an_owners_own_requests_never_hold_each_other_up() {
+    // two threads of one process share an owner: a shared request behind its own queued exclusive one is not queued behind it, and an exclusive one is not
+    // held up by its own exclusive one
+    let mut l = table(2, true);
+    let mut k = Rec::default();
+    assert_eq!(l.request(1, X, r(0, 10), None, &mut k), Ok(Reply::Granted));
+    assert!(matches!(
+        l.request(0, X, r(0, 10), Some(1), &mut k),
+        Ok(Reply::Queued(_))
+    ));
+    assert!(matches!(
+        l.request(0, X, r(0, 10), Some(2), &mut k),
+        Ok(Reply::Queued(_))
+    ));
+    l.unlock(1, r(0, 10), &mut k).unwrap();
+    assert_eq!(k.granted, vec![1, 2]);
+}
+
+#[test]
+fn a_deadlock_through_a_queued_request_is_found() {
+    // P1 holds 0..10, P4 holds 20..30, P2 holds 100..101. P3 queues for 0..20 (behind P1), P2 for 10..30 (behind P4); P4 lets go, so P2 waits for P3's earlier
+    // request alone. P1 asking for P2's byte closes the circle P1 -> P2 -> P3 -> P1.
+    let mut l = table(4, true);
+    let mut k = Rec::default();
+    assert_eq!(l.request(0, X, r(0, 10), None, &mut k), Ok(Reply::Granted));
+    assert_eq!(l.request(3, X, r(20, 30), None, &mut k), Ok(Reply::Granted));
+    assert_eq!(
+        l.request(1, X, r(100, 101), None, &mut k),
+        Ok(Reply::Granted)
+    );
+    assert!(matches!(
+        l.request(2, X, r(0, 20), Some(3), &mut k),
+        Ok(Reply::Queued(_))
+    ));
+    assert!(matches!(
+        l.request(1, X, r(10, 30), Some(2), &mut k),
+        Ok(Reply::Queued(_))
+    ));
+    l.unlock(3, r(20, 30), &mut k).unwrap();
+    assert!(k.granted.is_empty(), "P2 stays behind P3's request");
+    assert_eq!(
+        l.request(0, X, r(100, 101), Some(1), &mut k),
+        Ok(Reply::Deadlock)
+    );
+    // and a request that closes no circle waits
+    assert!(matches!(
+        l.request(3, X, r(100, 101), Some(4), &mut k),
+        Ok(Reply::Queued(_))
+    ));
+}
+
+#[test]
+fn an_unlock_may_not_split_a_range_past_the_owners_limit() {
+    let mut l = Locks::new(8, false);
+    let mut k = Rec::default();
+    l.open_owner(0, 1, 1, 1).unwrap();
+    assert_eq!(
+        l.request(0, X, r(0, 100_000), None, &mut k),
+        Ok(Reply::Granted)
+    );
+    let mut refused = false;
+    for i in 0..1000u64 {
+        match l.unlock(0, r(2 * i + 1, 2 * i + 2), &mut k) {
+            Ok(()) => {}
+            Err(e) => {
+                assert_eq!(e, Refused::Limit);
+                refused = true;
+                break;
+            }
+        }
+    }
+    assert!(refused, "unlock splits are held to the limit");
+    let mut n = 0;
+    l.held(0, &mut |_, _| n += 1);
+    assert!(n <= 8, "the owner holds {n} records");
+    // the refusal changed nothing, and an unlock that does not split still goes through
+    let mut again = 0;
+    l.held(0, &mut |_, _| again += 1);
+    assert_eq!(n, again);
+    l.unlock(0, r(0, END), &mut k).unwrap();
+    let mut left = 0;
+    l.held(0, &mut |_, _| left += 1);
+    assert_eq!(left, 0);
+}
+
+#[test]
+fn an_unlock_of_the_whole_file_looks_only_at_waiters_that_overlap_what_the_owner_held() {
+    let mut l = Locks::new(1 << 20, false);
+    let mut k = Rec::default();
+    l.open_owner(0, 1, 1, 1).unwrap();
+    l.open_owner(1, 1, 2, 1).unwrap();
+    assert_eq!(
+        l.request(1, X, r(0, 1_000_000), None, &mut k),
+        Ok(Reply::Granted)
+    );
+    assert_eq!(
+        l.request(0, X, r(5_000_000, 5_000_001), None, &mut k),
+        Ok(Reply::Granted)
+    );
+    for i in 2..2002u64 {
+        l.open_owner(i, 1, 1 + i, 1).unwrap();
+        assert!(matches!(
+            l.request(i, X, r(i * 10, i * 10 + 1), Some(i), &mut k),
+            Ok(Reply::Queued(_))
+        ));
+    }
+    let before = l.examined();
+    // owner 0 holds one byte no one waits for: its `0..END` unlock (what `close` and `flock(LOCK_UN)` send) looks at nobody
+    l.unlock(0, r(0, END), &mut k).unwrap();
+    assert_eq!(l.examined(), before);
+    // a new reader on a file with 2,000 queued writers elsewhere looks at none of them either
+    assert_eq!(
+        l.request(0, S, r(9_000_000, 9_000_010), None, &mut k),
+        Ok(Reply::Granted)
+    );
+    assert_eq!(l.examined(), before);
+}
+
+#[test]
+fn many_shared_waiters_for_one_range_are_granted_with_work_that_follows_their_number() {
+    let mut l = Locks::new(1 << 20, false);
+    let mut k = Rec::default();
+    l.open_owner(0, 1, 1, 1).unwrap();
+    assert_eq!(l.request(0, X, r(0, 10), None, &mut k), Ok(Reply::Granted));
+    for i in 1..=500u64 {
+        l.open_owner(i, 1, 1 + i, 1).unwrap();
+        assert!(matches!(
+            l.request(i, S, r(0, 10), Some(i), &mut k),
+            Ok(Reply::Queued(_))
+        ));
+    }
+    let before = l.examined();
+    l.unlock(0, r(0, 10), &mut k).unwrap();
+    assert_eq!(k.granted.len(), 500);
+    assert!(l.examined() - before <= 2 * 500 + 10);
+}
+
+#[test]
+fn cancelling_all_of_an_owners_requests_ends_the_waits_and_goes_on_with_what_they_held_back() {
+    let mut l = table(3, false);
+    let mut k = Rec::default();
+    assert_eq!(l.request(0, X, r(0, 10), None, &mut k), Ok(Reply::Granted));
+    assert!(matches!(
+        l.request(1, X, r(0, 10), Some(1), &mut k),
+        Ok(Reply::Queued(_))
+    ));
+    assert!(matches!(
+        l.request(1, X, r(20, 30), Some(2), &mut k),
+        Ok(Reply::Granted | Reply::Queued(_))
+    ));
+    assert!(matches!(
+        l.request(2, S, r(0, 10), Some(3), &mut k),
+        Ok(Reply::Queued(_))
+    ));
+    l.cancel_all(1, &mut k);
+    assert_eq!(k.dropped, vec![1]);
+    assert_eq!(l.waiting(), 1);
+    // (owner 2 was behind owner 1's request, not held up by anything that is still held but owner 0's range)
+    l.unlock(0, r(0, 10), &mut k).unwrap();
+    assert_eq!(k.granted, vec![3]);
+    // an owner with nothing queued, or unknown, is nothing
+    l.cancel_all(1, &mut k);
+    l.cancel_all(77, &mut k);
+}

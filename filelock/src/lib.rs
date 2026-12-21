@@ -6,17 +6,22 @@
 //! unlocking cuts too. Ranges of different owners overlap only when both are shared.
 //!
 //! **Waiting.** A request that conflicts with a held range either fails ([`Reply::Busy`]) or is queued under a ticket. Nothing here blocks or sleeps: when a
-//! release lets a queued request through, [`Sink::granted`] is called with the tag the request came with, and the server tells whoever waits. A request that
-//! finds no held conflict is granted at once, ahead of the queue (so that two threads of one process cannot wait on each other through it); the queued
-//! requests are granted in the order they were made, each only when no held range and no earlier queued request of another owner that overlaps it
-//! conflicts with it. A release looks at the queued requests whose range overlaps what it released, through an interval index, and at no others.
+//! release lets a queued request through, [`Sink::granted`] is called with the tag the request came with, and the server tells whoever waits. Requests
+//! are granted in the order they were made among those that conflict: a request is granted only when no held range of another owner conflicts with it
+//! and no earlier queued request that overlaps it does (another owner's that conflicts with it, or the same owner's of the other kind, which the later
+//! request would override); one that is held up by a queued request only is queued too (or `Busy`, without `wait`). An owner's own requests never hold each
+//! other up. A release looks at the queued requests whose range overlaps what it released, through an interval index, and at no others; each such request
+//! finds its earlier rivals through indexes that visit nothing but earlier ones (`Tree::overlapping_before`).
 //!
 //! **Deadlock.** With `detect` on, a request that would wait is refused ([`Reply::Deadlock`]) if the owners it waits for, and the processes they belong to (the
-//! `token` an owner was opened with), wait in a circle. The walk takes at most one step for each token. Circles through another server are not seen.
+//! `token` an owner was opened with), wait in a circle. A process waits for the owners of the ranges that hold its request up, *and* for the owners of the earlier queued requests that do (a request waits
+//! behind them too). The walk takes at most one step for each token. Circles through another server are not seen. The token is what a client says it is
+//! (no kernel object stands behind it on the wire today): a client that borrows another process's token can make a request of a third process that waits
+//! on it be refused with `Deadlock` that is not one (it never grants a lock and never loses one); that is recorded as a weakness, not closed.
 //!
 //! **Memory.** Every allocation is `falloc`'s. A request that cannot get memory fails and changes nothing. What a queued request will need when it is
 //! granted is made when it is queued, so a release never allocates. An owner holds at most `limit` records, counting a queued request as three (its grant
-//! may split a range).
+//! may split a range); an unlock that would split a range past the limit is refused as well.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -83,7 +88,8 @@ impl From<NoMemory> for Refused {
 
 /// What the table tells its server about queued requests.
 pub trait Sink {
-    /// The request that carried `tag` is to be granted: tell it. `false`: it cannot be told (its waiter has gone), and it is not granted.
+    /// The request that carried `tag` is to be granted: tell it. `false`: it cannot be told (its waiter has gone), it is not granted, and the sink has already
+    /// released what the tag names (`dropped` is not called for it).
     fn granted(&mut self, tag: u64) -> bool;
     /// The request that carried `tag` ended without a grant (cancelled, its owner dropped, or not deliverable): release what the tag names.
     fn dropped(&mut self, tag: u64);
@@ -133,18 +139,29 @@ struct File {
     sh: Tree,
     ex: Tree,
     waiting: FMap<Ticket, Waiter>,
-    /// The queued ranges by `(start, ticket)`.
+    /// The queued ranges by `(start, ticket)`, and the exclusive ones alone (a shared request is held up by an earlier exclusive one only).
     wtree: Tree,
+    wex: Tree,
 }
 
 impl File {
-    fn new() -> File {
+    fn new(seed: &mut u32) -> File {
+        let mut next = || {
+            // (xorshift: every tree of the table starts from its own place in one sequence)
+            let mut x = *seed;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *seed = x;
+            x
+        };
         File {
             mine: FMap::new(),
-            sh: Tree::new(),
-            ex: Tree::new(),
+            sh: Tree::with_seed(next()),
+            ex: Tree::with_seed(next()),
             waiting: FMap::new(),
-            wtree: Tree::new(),
+            wtree: Tree::with_seed(next()),
+            wex: Tree::with_seed(next()),
         }
     }
 
@@ -218,30 +235,42 @@ impl File {
         best
     }
 
-    /// Is `w` (queued under `t`) held up by a held range, or by an earlier queued request of another owner that overlaps it?
-    fn blocked(&self, w: &Waiter, t: Ticket) -> bool {
-        if self.first_conflict(w.owner, w.kind, w.range).is_some() {
+    /// Call `f(owner)` for the owners of the queued requests, made before `before`, that hold up a request of `owner` for `kind` on `r`, until it says `false`:
+    /// another owner's that conflicts with it, or one of the same owner of the other kind (which the later request would override). A shared request is held up
+    /// by exclusive requests only; an exclusive one by all but its own owner's exclusive ones (an owner has few of those: its limit).
+    fn rivals(
+        &self,
+        owner: Owner,
+        kind: Kind,
+        r: Range,
+        before: Ticket,
+        f: &mut dyn FnMut(Owner) -> bool,
+    ) {
+        let tree = match kind {
+            Kind::Shared => &self.wex,
+            Kind::Exclusive => &self.wtree,
+        };
+        tree.overlapping_before(r.start, r.end, before, &mut |_, id, _| {
+            let Some(o) = self.waiting.get(&id) else {
+                return true;
+            };
+            if kind == Kind::Exclusive && o.owner == owner && o.kind == Kind::Exclusive {
+                return true;
+            }
+            f(o.owner)
+        });
+    }
+
+    /// Is a request of `owner` for `kind` on `r` (queued under `t`, or not yet: `t` is then `Ticket::MAX`) held up by a held range or by an earlier queued one?
+    fn blocked(&self, owner: Owner, kind: Kind, r: Range, t: Ticket) -> bool {
+        if self.first_conflict(owner, kind, r).is_some() {
             return true;
         }
         let mut b = false;
-        self.wtree
-            .overlapping(w.range.start, w.range.end, &mut |_, id, _| {
-                if id < t {
-                    if let Some(o) = self.waiting.get(&id) {
-                        // (another owner's request that conflicts, or one of the same owner of the other kind, which the later one would override)
-                        let rival = if o.owner == w.owner {
-                            o.kind != w.kind
-                        } else {
-                            o.kind == Kind::Exclusive || w.kind == Kind::Exclusive
-                        };
-                        if rival {
-                            b = true;
-                            return false;
-                        }
-                    }
-                }
-                true
-            });
+        self.rivals(owner, kind, r, t, &mut |_| {
+            b = true;
+            false
+        });
         b
     }
 }
@@ -265,12 +294,13 @@ fn plan(
                 he = he.max(le);
             }
             // (the room is the owner's own count, which is at most the limit: the vector was made with it)
-            let _ = out.try_push(Piece {
+            out.try_push(Piece {
                 start: ls,
                 end: le,
                 kind: lk,
                 merged: same,
-            });
+            })
+            .reserved();
         }
     };
     // the last record that starts before `r`: the only one of those that can reach it
@@ -329,6 +359,7 @@ pub struct Locks {
     by_owner: FSet<(Owner, Ticket)>,
     by_token: FMap<(Token, Ticket), FileId>,
     next_ticket: u64,
+    seed: u32,
     waiting_total: usize,
     /// Scratch, made once or with each queued request: nothing allocates on a release.
     pieces: FVec<Piece>,
@@ -349,12 +380,19 @@ impl Locks {
             by_owner: FSet::new(),
             by_token: FMap::new(),
             next_ticket: 0,
+            seed: 0x2545_f491,
             waiting_total: 0,
             pieces: FVec::new(),
             tickets: FVec::new(),
             ranges: FVec::new(),
             examined: Cell::new(0),
         }
+    }
+
+    /// Mix `s` (something a client cannot know) into where the trees' priorities start, so that no client can choose keys that shape one.
+    pub fn seed(&mut self, s: u64) {
+        let x = self.seed ^ (s as u32) ^ ((s >> 32) as u32).rotate_left(11);
+        self.seed = if x == 0 { 0x2545_f491 } else { x };
     }
 
     /// The scratch every operation uses, made once (by the first owner): an owner holds at most `limit` records, so these are never too small.
@@ -413,7 +451,7 @@ impl Locks {
         self.owners.contains_key(&owner)
     }
 
-    /// The kind of lock `owner` holds over the whole of `r`, if one kind covers it (a table of whole-file locks has one record at most).
+    /// The kind of the first record `owner` holds (a table of whole-file locks, `flock`'s, has one record at most).
     pub fn held_kind(&self, owner: Owner) -> Option<Kind> {
         let info = self.owners.get(&owner)?;
         let file = self.files.get(&info.file)?;
@@ -440,7 +478,8 @@ impl Locks {
     fn file_mut_or_make(&mut self, fid: FileId) -> Result<(), NoMemory> {
         if !self.files.contains_key(&fid) {
             self.files.reserve(1)?;
-            self.files.insert_reserved(fid, File::new())?;
+            let f = File::new(&mut self.seed);
+            self.files.insert_reserved(fid, f)?;
         }
         Ok(())
     }
@@ -465,7 +504,7 @@ impl Locks {
         let blocked = self
             .files
             .get(&info.file)
-            .is_some_and(|f| f.first_conflict(owner, kind, r).is_some());
+            .is_some_and(|f| f.blocked(owner, kind, r, Ticket::MAX));
         if !blocked {
             self.hold(owner, kind, r, sink)?;
             return Ok(Reply::Granted);
@@ -508,6 +547,7 @@ impl Locks {
         let w = file.waiting.len() + 1;
         file.waiting.reserve(1)?;
         file.wtree.fit(w)?;
+        file.wex.fit(w)?;
         let promise = file.mine.len() + 3 + 3 * w;
         file.mine.fit_for(promise)?;
         file.sh.fit(promise)?;
@@ -527,6 +567,9 @@ impl Locks {
             )
             .reserved();
         file.wtree.insert(r.start, t, r.end).reserved();
+        if kind == Kind::Exclusive {
+            file.wex.insert(r.start, t, r.end).reserved();
+        }
         self.by_owner.insert_reserved((owner, t)).reserved();
         if self.detect {
             self.by_token
@@ -573,12 +616,23 @@ impl Locks {
             self.reap(info.file);
             return Err(Refused::NoMemory);
         }
+        // (only a downgrade lets others in: the bytes of an exclusive range of the owner's that became shared)
+        self.ranges.clear();
+        if kind == Kind::Shared {
+            for p in self.pieces.iter().filter(|p| p.kind == Kind::Exclusive) {
+                self.ranges
+                    .try_push((p.start.max(r.start), p.end.min(r.end)))
+                    .reserved();
+            }
+        }
         apply(file, owner, Some(kind), r, hull, &self.pieces);
         if let Some(i) = self.owners.get_mut(&owner) {
             i.holds = holds;
         }
-        // (a downgrade, or a range that took the place of a bigger one, can let others in)
-        self.regrant(info.file, r.start, r.end, sink);
+        for i in 0..self.ranges.len() {
+            let (a, b) = self.ranges[i];
+            self.regrant(info.file, a, b, sink);
+        }
         Ok(())
     }
 
@@ -591,18 +645,31 @@ impl Locks {
         plan(file, owner, None, r, &mut self.pieces);
         let (added, removed) = delta(&self.pieces, None, r);
         if added > removed {
+            // (cutting a range in two makes a record: the owner's limit holds for that too)
+            if info.holds + added - removed + 3 * info.waits > self.limit {
+                self.reap(info.file);
+                return Err(Refused::Limit);
+            }
             let promise = file.mine.len() + 3 + 3 * file.waiting.len();
             file.mine.fit_for(promise)?;
             file.sh.fit(promise)?;
             file.ex.fit(promise)?;
+        }
+        // (what is let go of is the pieces of the owner's own ranges inside `r`, not all of `r`: only queued requests that overlap those can go on)
+        self.ranges.clear();
+        for p in self.pieces.iter() {
+            self.ranges
+                .try_push((p.start.max(r.start), p.end.min(r.end)))
+                .reserved();
         }
         apply(file, owner, None, r, (r.start, r.end), &self.pieces);
         let holds = info.holds + added - removed;
         if let Some(i) = self.owners.get_mut(&owner) {
             i.holds = holds;
         }
-        if removed > 0 {
-            self.regrant(info.file, r.start, r.end, sink);
+        for i in 0..self.ranges.len() {
+            let (a, b) = self.ranges[i];
+            self.regrant(info.file, a, b, sink);
         }
         self.reap(info.file);
         Ok(())
@@ -652,23 +719,7 @@ impl Locks {
         let fid = info.file;
         self.ranges.clear();
         // its queued requests
-        self.tickets.clear();
-        for &(_, t) in self.by_owner.range((owner, 0)..=(owner, END)) {
-            let _ = self.tickets.try_push(t);
-        }
-        for i in 0..self.tickets.len() {
-            let t = self.tickets[i];
-            if let Some(w) = self
-                .files
-                .get(&fid)
-                .and_then(|f| f.waiting.get(&t))
-                .copied()
-            {
-                self.dequeue_of(fid, t, &w);
-                sink.dropped(w.tag);
-                let _ = self.ranges.try_push((w.range.start, w.range.end));
-            }
-        }
+        self.drop_waits(owner, fid, sink);
         // its ranges
         if let Some(file) = self.files.get_mut(&fid) {
             plan(
@@ -680,9 +731,46 @@ impl Locks {
             );
             for p in self.pieces.iter() {
                 file.del(owner, p.start);
-                let _ = self.ranges.try_push((p.start, p.end));
+                self.ranges.try_push((p.start, p.end)).reserved();
             }
         }
+        for i in 0..self.ranges.len() {
+            let (a, b) = self.ranges[i];
+            self.regrant(fid, a, b, sink);
+        }
+        self.reap(fid);
+    }
+
+    /// End every queued request of `owner`, telling the sink; the ranges they asked for are left in `self.ranges` (which the caller cleared) to be regranted.
+    fn drop_waits(&mut self, owner: Owner, fid: FileId, sink: &mut dyn Sink) {
+        self.tickets.clear();
+        for &(_, t) in self.by_owner.range((owner, 0)..=(owner, END)) {
+            self.tickets.try_push(t).reserved();
+        }
+        for i in 0..self.tickets.len() {
+            let t = self.tickets[i];
+            if let Some(w) = self
+                .files
+                .get(&fid)
+                .and_then(|f| f.waiting.get(&t))
+                .copied()
+            {
+                self.dequeue_of(fid, t, &w);
+                sink.dropped(w.tag);
+                self.ranges
+                    .try_push((w.range.start, w.range.end))
+                    .reserved();
+            }
+        }
+    }
+
+    /// End every queued request of `owner` (its ranges stay): what they held back is granted.
+    pub fn cancel_all(&mut self, owner: Owner, sink: &mut dyn Sink) {
+        let Some(fid) = self.owners.get(&owner).map(|i| i.file) else {
+            return;
+        };
+        self.ranges.clear();
+        self.drop_waits(owner, fid, sink);
         for i in 0..self.ranges.len() {
             let (a, b) = self.ranges[i];
             self.regrant(fid, a, b, sink);
@@ -699,6 +787,9 @@ impl Locks {
         if let Some(file) = self.files.get_mut(&fid) {
             file.waiting.remove(&t);
             file.wtree.remove(w.range.start, t);
+            if w.kind == Kind::Exclusive {
+                file.wex.remove(w.range.start, t);
+            }
         }
         self.by_owner.remove(&(w.owner, t));
         if self.detect {
@@ -725,7 +816,7 @@ impl Locks {
                 let tickets = &mut self.tickets;
                 // (the room for every queued request was made when it was queued)
                 file.wtree.overlapping(lo, hi, &mut |_, id, _| {
-                    let _ = tickets.try_push(id);
+                    tickets.try_push(id).reserved();
                     true
                 });
             }
@@ -741,14 +832,13 @@ impl Locks {
                     continue;
                 };
                 self.examined.set(self.examined.get() + 1);
-                if file.blocked(&w, t) {
+                if file.blocked(w.owner, w.kind, w.range, t) {
                     continue;
                 }
                 self.dequeue_of(fid, t, &w);
+                // (a waiter that cannot be told is not granted: the sink has let go of its tag)
                 if sink.granted(w.tag) {
                     self.grant(fid, &w);
-                } else {
-                    sink.dropped(w.tag);
                 }
                 // (what this request held back is free to go on: a later request that waited behind it, or a shared range that took the place of an exclusive one)
                 lo = lo.min(w.range.start);
@@ -791,7 +881,7 @@ impl Locks {
             cycle: false,
         };
         if let Some(file) = self.files.get(&fid) {
-            self.push_holders(file, owner, kind, r, &mut walk);
+            self.push_holders(file, owner, kind, r, Ticket::MAX, &mut walk);
         }
         while !walk.fail && !walk.cycle {
             let Some(tok) = walk.stack.pop() else {
@@ -804,7 +894,7 @@ impl Locks {
                 let Some(w) = file.waiting.get(&t) else {
                     continue;
                 };
-                self.push_holders(file, w.owner, w.kind, w.range, &mut walk);
+                self.push_holders(file, w.owner, w.kind, w.range, t, &mut walk);
                 if walk.fail || walk.cycle {
                     break;
                 }
@@ -816,30 +906,48 @@ impl Locks {
         Ok(walk.cycle)
     }
 
-    /// The processes that hold what `kind` on `r` of `file` runs into (not `skip`'s own), each taken once.
-    fn push_holders(&self, file: &File, skip: Owner, kind: Kind, r: Range, walk: &mut Walk) {
-        file.conflicts(skip, kind, r, &mut |_, o, _, _| {
-            let Some(tok) = self.owners.get(&o).map(|i| i.token) else {
-                return true;
-            };
-            if tok == walk.t0 {
-                walk.cycle = true;
-                return false;
-            }
-            match walk.seen.try_insert(tok) {
-                Ok(true) => {
-                    if walk.stack.try_push(tok).is_err() {
-                        walk.fail = true;
-                        return false;
-                    }
-                }
-                Ok(false) => {}
-                Err(_) => {
+    /// Note that the process of owner `o` is waited for: a cycle if it is the walk's own, else to be walked once. `false`: stop.
+    fn note(&self, o: Owner, walk: &mut Walk) -> bool {
+        let Some(tok) = self.owners.get(&o).map(|i| i.token) else {
+            return true;
+        };
+        if tok == walk.t0 {
+            walk.cycle = true;
+            return false;
+        }
+        match walk.seen.try_insert(tok) {
+            Ok(true) => {
+                if walk.stack.try_push(tok).is_err() {
                     walk.fail = true;
                     return false;
                 }
             }
-            true
+            Ok(false) => {}
+            Err(_) => {
+                walk.fail = true;
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The processes that a request of `skip` for `kind` on `r` of `file` (queued under `before`, or not yet) waits for: the holders of what it runs into,
+    /// and the owners of the earlier queued requests that hold it up. Its own owner's are not waited for. Each process is taken once.
+    fn push_holders(
+        &self,
+        file: &File,
+        skip: Owner,
+        kind: Kind,
+        r: Range,
+        before: Ticket,
+        walk: &mut Walk,
+    ) {
+        file.conflicts(skip, kind, r, &mut |_, o, _, _| self.note(o, walk));
+        if walk.fail || walk.cycle {
+            return;
+        }
+        file.rivals(skip, kind, r, before, &mut |o| {
+            o == skip || self.note(o, walk)
         });
     }
 }

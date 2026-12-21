@@ -59,7 +59,7 @@ impl Fixture {
 #[test]
 fn a_whole_file_lock_is_of_the_connection_and_a_second_connection_is_refused_or_waits() {
     let mut f = Fixture::new();
-    let (a, b) = (f.another(pr::READ), f.another(pr::WRITE));
+    let (a, b) = (f.another(pr::READ | pr::WRITE), f.another(pr::WRITE));
     assert_eq!(f.lock(a, EX, 0, END), 0);
     assert_eq!(f.lock(b, SH, 0, END), status::LOCK_BUSY);
     assert_eq!(f.lock(b, EX, 0, END), status::LOCK_BUSY);
@@ -87,7 +87,10 @@ fn a_whole_file_lock_is_of_the_connection_and_a_second_connection_is_refused_or_
 #[test]
 fn closing_a_connection_releases_its_whole_file_lock_and_grants_the_waiter() {
     let mut f = Fixture::new();
-    let (a, b) = (f.another(pr::READ), f.another(pr::READ));
+    let (a, b) = (
+        f.another(pr::READ | pr::WRITE),
+        f.another(pr::READ | pr::WRITE),
+    );
     assert_eq!(f.lock(a, EX, 0, END), 0);
     let (r, ch) = f.lock_wait(b, EX, 0, END);
     assert_ne!(r.a, 0);
@@ -103,7 +106,7 @@ fn closing_a_connection_releases_its_whole_file_lock_and_grants_the_waiter() {
         "b holds it now"
     );
     // closing a waiter's connection drops its request and closes its endpoint
-    let c = f.another(pr::READ);
+    let c = f.another(pr::READ | pr::WRITE);
     let (r, ch2) = f.lock_wait(c, SH, 0, END);
     assert_ne!(r.a, 0);
     f.srv.close_conn(c);
@@ -114,7 +117,7 @@ fn closing_a_connection_releases_its_whole_file_lock_and_grants_the_waiter() {
 #[test]
 fn a_whole_file_lock_takes_only_the_whole_file_and_only_what_a_file_connection_may() {
     let mut f = Fixture::new();
-    let a = f.another(pr::READ);
+    let a = f.another(pr::READ | pr::WRITE);
     assert_eq!(
         f.lock(a, EX, 0, 10),
         status::BAD_REQUEST,
@@ -127,8 +130,9 @@ fn a_whole_file_lock_takes_only_the_whole_file_and_only_what_a_file_connection_m
     // TESTLOCK is for lock owners
     let r = f.call(a, op::TESTLOCK, 0, 0, 0, END, EX, None).unwrap();
     assert_eq!(r.status, status::BAD_REQUEST);
-    // a directory has no locks, a connection with no right to read or write has none either
-    assert_eq!(f.lock(f.dir, EX, 0, END), status::IS_DIRECTORY);
+    // a directory is locked like any open file; a connection with no right to read or write has no locks
+    assert_eq!(f.lock(f.dir, EX, 0, END), 0);
+    assert_eq!(f.unlock(f.dir, 0, END), 0);
     assert_eq!(f.lock(f.file_none, EX, 0, END), pr_denied());
     let ch = f.channel();
     let r = f
@@ -157,7 +161,10 @@ fn pr_denied() -> i32 {
 #[test]
 fn a_lock_owner_holds_ranges_and_only_lock_operations_go_through_it() {
     let mut f = Fixture::new();
-    let (a, b) = (f.another(pr::READ), f.another(pr::READ));
+    let (a, b) = (
+        f.another(pr::READ | pr::WRITE),
+        f.another(pr::READ | pr::WRITE),
+    );
     let (oa, ob) = (f.owner(a, 1, 11), f.owner(b, 2, 22));
     assert_eq!(f.lock(oa, EX, 10, 20), 0);
     assert_eq!(f.lock(ob, EX, 20, 30), 0, "next to it");
@@ -202,6 +209,10 @@ fn a_lock_owner_holds_ranges_and_only_lock_operations_go_through_it() {
         .call(oa, op::LOCK_OWNER, 0, 0, 3, 3, &[], Some(ch))
         .unwrap();
     assert_eq!(r.status, status::BAD_REQUEST, "no owner of an owner");
+    assert!(
+        f.srv.link.closed_handles.contains(&ch),
+        "its endpoint is closed"
+    );
     // unlock cuts a range
     assert_eq!(f.unlock(oa, 12, 14), 0);
     let r = f.call(ob, op::TESTLOCK, 0, 0, 12, 14, EX, None).unwrap();
@@ -260,8 +271,11 @@ fn the_death_of_an_owners_holder_releases_its_ranges_and_the_waiter_is_written()
 #[test]
 fn a_waiter_that_has_gone_is_not_granted_and_the_next_one_is() {
     let mut f = Fixture::new();
-    let a = f.another(pr::READ);
-    let (b, c) = (f.another(pr::READ), f.another(pr::READ));
+    let a = f.another(pr::READ | pr::WRITE);
+    let (b, c) = (
+        f.another(pr::READ | pr::WRITE),
+        f.another(pr::READ | pr::WRITE),
+    );
     let (oa, ob, oc) = (f.owner(a, 1, 1), f.owner(b, 2, 2), f.owner(c, 3, 3));
     assert_eq!(f.lock(oa, EX, 0, 10), 0);
     let (_, gone) = f.lock_wait(ob, EX, 0, 10);
@@ -301,8 +315,11 @@ fn a_circle_of_three_processes_is_refused_with_deadlock() {
     // without the wait it is only busy
     assert_eq!(f.lock(o[2], EX, 0, 1), status::LOCK_BUSY);
     // flock's locks have no circle check: they wait
-    let (x, y) = (f.another(pr::READ), f.another(pr::READ));
-    let z = f.another(pr::READ);
+    let (x, y) = (
+        f.another(pr::READ | pr::WRITE),
+        f.another(pr::READ | pr::WRITE),
+    );
+    let z = f.another(pr::READ | pr::WRITE);
     assert_eq!(f.lock(x, EX, 0, END), 0);
     let (r, _) = f.lock_wait(y, EX, 0, END);
     assert_ne!(r.a, 0);
@@ -313,12 +330,16 @@ fn a_circle_of_three_processes_is_refused_with_deadlock() {
 #[test]
 fn an_owner_is_held_to_the_limit_and_a_refused_one_is_made_nothing() {
     let mut f = Fixture::new();
-    let a = f.another(pr::READ);
+    let a = f.another(pr::READ | pr::WRITE);
     let o = f.owner(a, 1, 1);
     for i in 0..lock::OWNER_LIMIT as u64 {
         assert_eq!(f.lock(o, EX, i * 10, i * 10 + 1), 0, "lock {i}");
     }
     assert_eq!(f.lock(o, EX, 100_000, 100_001), status::LOCK_LIMIT);
+    // (the refusal made nothing: another owner takes that byte)
+    let b = f.another(pr::READ | pr::WRITE);
+    let ob = f.owner(b, 2, 2);
+    assert_eq!(f.lock(ob, EX, 100_000, 100_001), 0);
     // joining records adds none
     assert_eq!(f.lock(o, EX, 1, 10), 0);
 }
@@ -379,4 +400,93 @@ fn a_lock_owner_is_a_connection_of_its_account_and_is_refused_when_that_is_full(
     assert!(f.srv.link.closed_handles.contains(&ch));
     // the refusal made no owner: the file connection still locks as a file
     assert_eq!(f.lock(file, EX, 0, END), 0);
+}
+
+#[test]
+fn a_lock_owner_may_lock_only_what_its_file_connection_could_read_or_write() {
+    let mut f = Fixture::new();
+    let (r, w) = (f.another(pr::READ), f.another(pr::WRITE));
+    let (or, ow) = (f.owner(r, 1, 1), f.owner(w, 2, 2));
+    assert_eq!(
+        f.lock(or, EX, 0, 10),
+        pr_denied(),
+        "no write right, no write lock"
+    );
+    assert_eq!(f.lock(or, SH, 0, 10), 0);
+    assert_eq!(
+        f.lock(ow, SH, 20, 30),
+        pr_denied(),
+        "no read right, no read lock"
+    );
+    assert_eq!(f.lock(ow, EX, 20, 30), 0);
+    // flock takes either
+    assert_eq!(f.lock(r, EX, 0, END), 0);
+    // a refused wait closes its endpoint
+    let (rep, ch) = f.lock_wait(or, EX, 40, 50);
+    assert_eq!(rep.status, pr_denied());
+    assert!(f.srv.link.closed_handles.contains(&ch));
+}
+
+#[test]
+fn an_unlock_that_would_split_past_the_limit_is_refused_and_changes_nothing() {
+    let mut f = Fixture::new();
+    let a = f.another(pr::READ | pr::WRITE);
+    let o = f.owner(a, 1, 1);
+    assert_eq!(f.lock(o, EX, 0, 1_000_000), 0);
+    let mut refused = None;
+    for i in 0..lock::OWNER_LIMIT as u64 + 2 {
+        let st = f.unlock(o, 2 * i + 1, 2 * i + 2);
+        if st != 0 {
+            refused = Some((i, st));
+            break;
+        }
+    }
+    let (i, st) = refused.expect("the limit holds for splits too");
+    assert_eq!(st, status::LOCK_LIMIT);
+    assert!(i < lock::OWNER_LIMIT as u64);
+    // the byte that was refused is still locked: another owner cannot take it
+    let b = f.another(pr::READ | pr::WRITE);
+    let ob = f.owner(b, 2, 2);
+    assert_eq!(f.lock(ob, EX, 2 * i + 1, 2 * i + 2), status::LOCK_BUSY);
+}
+
+#[test]
+fn every_handle_of_a_lock_request_is_closed_once() {
+    let mut f = Fixture::new();
+    let (a, b) = (
+        f.another(pr::READ | pr::WRITE),
+        f.another(pr::READ | pr::WRITE),
+    );
+    assert_eq!(f.lock(a, EX, 0, END), 0);
+    let (_, w1) = f.lock_wait(b, EX, 0, END);
+    f.srv.link.gone.insert(w1);
+    assert_eq!(f.unlock(a, 0, END), 0);
+    let n = f.srv.link.close_log.iter().filter(|&&h| h == w1).count();
+    assert_eq!(
+        n, 1,
+        "a waiter that cannot be told has its endpoint closed once"
+    );
+}
+
+#[test]
+fn lock_cancel_with_ticket_zero_ends_every_wait_of_the_owner() {
+    let mut f = Fixture::new();
+    let (a, b) = (
+        f.another(pr::READ | pr::WRITE),
+        f.another(pr::READ | pr::WRITE),
+    );
+    let (oa, ob) = (f.owner(a, 1, 1), f.owner(b, 2, 2));
+    assert_eq!(f.lock(oa, EX, 0, 100), 0);
+    let (r1, w1) = f.lock_wait(ob, EX, 0, 10);
+    let (r2, w2) = f.lock_wait(ob, EX, 50, 60);
+    assert!(r1.a != 0 && r2.a != 0);
+    let r = f.call(ob, op::LOCK_CANCEL, 0, 0, 0, 0, &[], None).unwrap();
+    assert_eq!((r.status, r.a), (0, 0));
+    assert!(f.srv.link.closed_handles.contains(&w1) && f.srv.link.closed_handles.contains(&w2));
+    assert_eq!(f.unlock(oa, 0, 100), 0);
+    assert_eq!(
+        f.told(),
+        Vec::<u64>::new(),
+        "nothing is granted to a wait that was ended"
+    );
 }

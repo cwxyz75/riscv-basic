@@ -3,7 +3,8 @@
  * on a scratch filesystem); a case exits 0 when every check holds.
  *
  * Two processes take turns by pipes. The cases that need a process to be waiting (a deadlock, an interrupted wait, a wait that a death ends) give it a moment to
- * get there (`SETTLE`): a wait that is not yet in place can only make the check that nothing has happened yet pass for the wrong reason, never fail. */
+ * get there (`SETTLE`): a wait that is not yet in place can only make a check that nothing has happened yet pass for the wrong reason, and a deadlock is
+ * refused to whichever of the two processes asks second (the case accepts either, and checks that it is exactly one). */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -285,6 +286,17 @@ static void flocks(void) {
     CHECK(hear(k.from, 5000) == 'w', "flock: the child's wait is granted");
     CHECK(reap(&k) == 0, "flock: the child's checks held");
     close(fd);
+    /* a directory is locked like any open file */
+    char dpath[300];
+    snprintf(dpath, sizeof dpath, "%s", dirname_);
+    int d1 = open(dpath, O_RDONLY), d2 = open(dpath, O_RDONLY);
+    CHECK(d1 >= 0 && d2 >= 0 && flock(d1, LOCK_EX) == 0, "flock: a directory takes an exclusive lock");
+    errno = 0;
+    CHECK(flock(d2, LOCK_EX | LOCK_NB) == -1 && busy(errno), "flock: and refuses a second");
+    flock(d1, LOCK_UN);
+    CHECK(flock(d2, LOCK_EX | LOCK_NB) == 0, "flock: and gives it up");
+    close(d1);
+    close(d2);
 }
 
 /* ---- a deadlock between two processes is EDEADLK, not a wait ---- */
@@ -294,9 +306,10 @@ static int dead_kid(int in, int out) {
     if (fd < 0) return 1;
     if (rec(fd, F_SETLK, F_WRLCK, 1, 1, NULL) != 0) return 2;
     if (say(out, 'r') || hear(in, 5000) != 'g') return 3;
-    /* waits for the parent's byte 0 */
-    if (rec(fd, F_SETLKW, F_WRLCK, 0, 1, NULL) != 0) return 4;
-    return say(out, 'w') ? 5 : 0;
+    /* waits for the parent's byte 0: granted ('w'), or refused as a deadlock ('e'), which lets go of byte 1 as it exits */
+    if (rec(fd, F_SETLKW, F_WRLCK, 0, 1, NULL) == 0) return say(out, 'w') ? 5 : 0;
+    if (errno != EDEADLK) return 4;
+    return say(out, 'e') ? 5 : 0;
 }
 
 static void deadlock(void) {
@@ -310,9 +323,14 @@ static void deadlock(void) {
     settle();
     errno = 0;
     int r = rec(fd, F_SETLKW, F_WRLCK, 1, 1, NULL);
-    CHECK(r == -1 && errno == EDEADLK, "deadlock: asking for what the waiting child holds is EDEADLK");
-    CHECK(rec(fd, F_SETLK, F_UNLCK, 0, 1, NULL) == 0, "deadlock: let go of byte 0");
-    CHECK(hear(k.from, 5000) == 'w', "deadlock: the child is granted it");
+    int mine = r == -1 && errno == EDEADLK;
+    CHECK(mine || r == 0, "deadlock: the parent's wait is refused as EDEADLK, or granted because the child's was");
+    if (mine) {
+        CHECK(rec(fd, F_SETLK, F_UNLCK, 0, 1, NULL) == 0, "deadlock: let go of byte 0");
+        CHECK(hear(k.from, 5000) == 'w', "deadlock: the child is granted it");
+    } else {
+        CHECK(hear(k.from, 5000) == 'e', "deadlock: the child was refused with EDEADLK");
+    }
     CHECK(reap(&k) == 0, "deadlock: the child's checks held");
     close(fd);
 }
@@ -470,6 +488,35 @@ static void identity(void) {
     close(b);
 }
 
+/* ---- a vfork child closing a descriptor does not end the parent's locks ---- */
+
+static int vfork_kid(int in, int out) {
+    int fd = openagain("v");
+    if (fd < 0) return 1;
+    if (say(out, 'r') || hear(in, 5000) != 'g') return 2;
+    errno = 0;
+    return rec(fd, F_SETLK, F_WRLCK, 0, 1, NULL) == -1 && busy(errno) ? 0 : 3;
+}
+
+static void vforked(void) {
+    int fd = makefile("v");
+    CHECK(fd >= 0 && rec(fd, F_SETLK, F_WRLCK, 0, 1, NULL) == 0, "vfork: the parent locks byte 0");
+    if (fd < 0) return;
+    pid_t c = vfork();
+    if (c == 0) {
+        close(fd); /* the child's own descriptor: the parent's lock is not its to give up */
+        _exit(0);
+    }
+    int st = 0;
+    CHECK(c > 0 && waitpid(c, &st, 0) == c && WIFEXITED(st), "vfork: the child closed the descriptor and went");
+    struct kid k;
+    CHECK(spawn_kid(&k, vfork_kid) == 0, "vfork: set up");
+    CHECK(hear(k.from, 5000) == 'r', "vfork: the other process is ready");
+    say(k.to, 'g');
+    CHECK(reap(&k) == 0, "vfork: the other process is still refused the byte");
+    close(fd);
+}
+
 /* The calls SQLite makes to open a database (its full-path resolution, `open`, `fstat` and the first lock): the step that fails is the exit code (the host passes them all). */
 static int sqliteopen(void) {
     char path[300], buf[300];
@@ -507,6 +554,14 @@ int locks_test(const char *which, const char *dir) {
     if (all || !strcmp(which, "identity")) identity();
     if (all || !strcmp(which, "threads")) threads();
     if (all || !strcmp(which, "killed")) killed();
+    if (all || !strcmp(which, "vfork")) vforked();
+    int known = all;
+    static const char *names[] = {"overlap", "close", "fork", "exit", "flock", "deadlock", "eintr", "identity", "threads", "killed", "vfork", "sqliteopen"};
+    for (unsigned i = 0; i < sizeof names / sizeof *names; i++) known |= !strcmp(which, names[i]);
+    if (!known) {
+        printf("FAIL: no case called %s\n", which);
+        return 2;
+    }
     if (!strcmp(which, "sqliteopen")) {
         int r = sqliteopen();
         printf("sqliteopen: step %d\n", r);
