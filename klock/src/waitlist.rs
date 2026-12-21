@@ -207,10 +207,6 @@ impl DQueue for WaitList<'_, DirtyWaiter> {
         WaitList::link_back(self, id);
     }
 
-    fn link_front(&mut self, id: Self::Id) {
-        self.link_first(id);
-    }
-
     fn unlink(&mut self, id: Self::Id) {
         self.unlink_node(id);
     }

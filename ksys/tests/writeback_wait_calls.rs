@@ -385,3 +385,38 @@ fn a_write_back_done_ends_the_requests_of_the_waiters() {
     assert_eq!(w.result_of(10), Some(Ok(())));
     assert_eq!(w.result_of(11), Some(Ok(())));
 }
+
+/// STR6 third re-review F2 (early QUOTA): a VMO that **ends before the writer asks** (a big one still draining, or a small one freed with its credit left to the memory worker) is *gone*, not a
+/// dead pager: the wait is refused BAD_HANDLE, which the kernel reads as "the VMO's end credits what I paid for: sleep for that credit", and not PEER_CLOSED (which set the VMO aside and, with
+/// none left, answered QUOTA though the credit was certain). The pager's death is still PEER_CLOSED.
+///
+/// Mutation check: map a gone VMO to `PeerClosed` in `writeback_object` or `writeback_wait_begin`: the assertions fail.
+#[test]
+fn a_vmo_that_has_ended_is_bad_handle_not_peer_closed() {
+    let mut w = world();
+    w.dirty();
+    let vmo = w.vmos.vr(w.id);
+    let (pager, obj) = {
+        let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        writeback_object(&mut mem, vmo).unwrap()
+    };
+    w.vmos.release(&mut w.mm, &mut w.jobs, w.id).unwrap();
+    // (the VMO is released: its pages are credited by its drain)
+    let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+    assert_eq!(
+        writeback_object(&mut mem, vmo).err(),
+        Some(Status::BadHandle),
+        "gone, not a dead pager"
+    );
+    let need = PagerNeed {
+        pager,
+        vmo,
+        page: writeback_key(10),
+        pages: 1,
+    };
+    let node = Box::new(WaitNode::new(10, vmo, writeback_key(10)));
+    assert_eq!(
+        writeback_wait_begin(&w.env, &mut mem, &node, need, obj),
+        Begin::Failed(Status::BadHandle)
+    );
+}

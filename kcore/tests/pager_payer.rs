@@ -799,8 +799,8 @@ fn a_count_that_reaches_0_wakes_everyone_even_where_no_room_came() {
     );
     assert_eq!(
         owed(&w, w.who[1]),
-        (kcore::dirty::EVERYONE, true),
-        "the writer's own level reached 0: every writer there is woken"
+        (1, true),
+        "the writer's own level reached 0: every writer there (one) is woken"
     );
     // (the last page: the root's count reaches 0, and its writer is woken though no room came)
     wait_at(&w, JobId::ROOT);
@@ -810,8 +810,8 @@ fn a_count_that_reaches_0_wakes_everyone_even_where_no_room_came() {
     assert_eq!(w.jobs.dirty_paid(JobId::ROOT), 0);
     assert_eq!(
         owed(&w, JobId::ROOT),
-        (kcore::dirty::EVERYONE, true),
-        "the count reached 0: everyone is woken, and finds QUOTA"
+        (2, true),
+        "the count reached 0: the two writers linked at the root are woken, and find QUOTA"
     );
     assert!(w.jobs.dirty_wake_pending(), "and the level is on the stack");
 }
@@ -837,14 +837,118 @@ fn the_end_of_a_vmo_owes_a_wake_to_every_writer_waiting() {
     );
     assert_eq!(
         owed(&w, JobId::ROOT).0,
-        kcore::dirty::EVERYONE,
-        "the end of a VMO owes every writer a wake, not as many as pages"
+        2,
+        "the end of a VMO owes every writer linked a wake (two), not as many as pages (one), and no more than the writers linked"
     );
     while w.jobs.dirty_wake_pop().is_some() {}
     w.jobs.dirty_with(JobId::ROOT, |l, _| {
         l.owed.store(0, std::sync::atomic::Ordering::SeqCst)
     });
-    let uid2 = w.jobs.dirty_entries(w.who[2])[0].0;
+    // (an ordinary credit of one page, with the count staying above 0, owes one wake though two writers are linked)
+    w.jobs.dirty_attach(w.who[2], 777, 0).unwrap();
+    w.jobs.dirty_add(w.who[2], 777, 1);
+    let uid2 = w
+        .jobs
+        .dirty_entries(w.who[2])
+        .iter()
+        .find(|e| e.0 != 777)
+        .unwrap()
+        .0;
     w.jobs.dirty_sub(w.who[2], uid2, 1);
-    assert_eq!(w.jobs.dirty_paid(JobId::ROOT), 0);
+    assert_eq!(w.jobs.dirty_paid(JobId::ROOT), 1);
+    assert_eq!(
+        owed(&w, JobId::ROOT).0,
+        1,
+        "an ordinary credit of one page owes one wake"
+    );
+}
+
+/// STR6 third re-review F1 (the wake storm): the wake an ending credit owes is **the number of writers linked when it is made**, not more, however many pages the credit has: two writers linked and a
+/// credit of one page owes two; the next credit, made when no writer is linked, owes nothing.
+#[test]
+fn the_wake_of_an_ending_credit_is_bounded_by_the_writers_linked() {
+    let mut w = clean_file([Limits::UNLIMITED; 3], 4);
+    w.put(1, Some(PAGE + 5), &[9; 10]).unwrap();
+    w.put(2, Some(2 * PAGE), &[9; 10]).unwrap();
+    let uid = w.jobs.dirty_entries(w.who[1])[0].0;
+    for _ in 0..12 {
+        wait_at(&w, JobId::ROOT);
+    }
+    w.jobs.dirty_sub_ending(w.who[1], uid, 1);
+    assert_eq!(
+        owed(&w, JobId::ROOT).0,
+        12,
+        "twelve linked: twelve owed, nothing like 2^40"
+    );
+}
+
+/// A file whose `pages` pages are dirty by writer 1, another VMO's page dirty by writer 2 (so that no count reaches 0 when the file goes), and `waiters` writers linked at the root.
+fn file_with_waiters(pages: u64, waiters: u64) -> W {
+    let mut w = W::new([Limits::UNLIMITED; 3]);
+    w.put(1, None, &vec![1u8; (pages * PAGE) as usize]).unwrap();
+    w.jobs.dirty_attach(w.who[2], 999, 0).unwrap();
+    w.jobs.dirty_add(w.who[2], 999, 1);
+    for _ in 0..waiters {
+        wait_at(&w, JobId::ROOT);
+    }
+    w
+}
+
+/// STR6 third re-review F3: the end of a **small** VMO (`free_committed`) owes every writer linked a wake, though the count stays above 0.
+///
+/// Mutation check: `DirtyRun::ending()` at `free_committed` made `DirtyRun::new()`: the assertion fails (one page, so one wake).
+#[test]
+fn the_end_of_a_small_vmo_wakes_every_writer_waiting() {
+    let mut w = file_with_waiters(1, 5);
+    w.vmos.release(&mut w.mm, &mut w.jobs, w.pv.id).unwrap();
+    w.vmos.drain_all(&mut w.mm, &mut w.jobs);
+    assert_eq!(
+        w.jobs.dirty_paid(JobId::ROOT),
+        1,
+        "the other VMO's page is left"
+    );
+    assert_eq!(
+        owed(&w, JobId::ROOT).0,
+        5,
+        "five linked: five owed, not one page's worth"
+    );
+}
+
+/// STR6 third re-review F3: the end of a **big** VMO (`drain_dying`, in slices of `RANGE_STEP` pages, `drain_pages`) owes every writer a wake at its last slice, and the slices before it the pages
+/// that came back: the wake is bounded by the writers linked and the pages.
+///
+/// Mutation check: `DirtyRun::ending()` at `drain_pages` made `DirtyRun::new()` (or the `set_ending` call taken out): the lower bound fails.
+#[test]
+fn the_end_of_a_big_vmo_wakes_every_writer_waiting() {
+    let pages = kcore::aspace::RANGE_STEP as u64 * 3 + 1;
+    let mut w = file_with_waiters(pages, 1000);
+    w.vmos.release(&mut w.mm, &mut w.jobs, w.pv.id).unwrap();
+    while w
+        .vmos
+        .drain_dying(&mut w.mm, &mut w.jobs, kcore::aspace::RANGE_STEP)
+    {}
+    assert_eq!(w.jobs.dirty_paid(JobId::ROOT), 1);
+    let o = owed(&w, JobId::ROOT).0;
+    assert!(o >= 1000, "every writer linked is owed one: {o}");
+    assert!(
+        o <= 1000 + pages,
+        "and no more than the writers and the pages: {o}"
+    );
+}
+
+/// STR6 third re-review F1: a search that meets its step bound says so (`Capped`), and does not read as "nothing to ask".
+#[test]
+fn a_search_that_is_capped_says_so() {
+    let w = file_with_waiters(1, 0);
+    use kcore::job::Search;
+    assert!(matches!(
+        w.jobs.dirty_search(JobId::ROOT, &[], 1000),
+        Search::Found(..)
+    ));
+    assert_eq!(w.jobs.dirty_search(JobId::ROOT, &[], 0), Search::Capped);
+    let (_, uid) = w.jobs.dirty_pick(JobId::ROOT, &[]).unwrap();
+    assert_eq!(
+        w.jobs.dirty_search(JobId::ROOT, &[uid, 999], 1000),
+        Search::None
+    );
 }

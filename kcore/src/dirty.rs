@@ -11,7 +11,7 @@
 //! `SeqCst` fence, then a load of `waiting`: the waiter's raise and the credit's lowering are a store-load pair on both sides, so either the look sees the room or the credit sees the waiter
 //! (the negative control `fault-dirty-link-after-look` links after the look and strands the writer).
 //! **The wake** is [`Level::wake`]: with the family's lock let go, up to `owed` writers, **first come first served and no more than pages came back**, are unlinked and marked woken, their
-//! threads returned for the caller to wake; a woken writer charges again and, if another took the room, links at the **front**. The wake of `wake all` (the negative control
+//! threads returned for the caller to wake; a woken writer charges again and, if another took the room, links at the **back** (it never jumps the queue, so that the writers it woke before it are woken before it is woken again). The wake of `wake all` (the negative control
 //! `fault-dirty-wake-all`) fails the count assertion.
 //!
 //! This module is pure: it names no lock and no hardware; the queue is the caller's ([`DQueue`]: the kernel's is `klock::waitlist::WaitList<DirtyWaiter>`, the host model's a `Vec`).
@@ -37,9 +37,6 @@ pub fn take_owed() -> bool {
     OWED.load(core::sync::atomic::Ordering::SeqCst)
         && OWED.swap(false, core::sync::atomic::Ordering::SeqCst)
 }
-
-/// The wake a count that reached 0 owes: every writer linked (more than any list holds).
-pub const EVERYONE: u64 = 1 << 40;
 
 /// A file VMO's name outside its family: its uid and its place (`VmoRef`'s two words).
 pub type VmoKey = (u64, u64);
@@ -129,8 +126,6 @@ pub trait DQueue {
     fn who(&self, id: Self::Id) -> Tid;
     /// Link `id` (on no list) as the last.
     fn link_back(&mut self, id: Self::Id);
-    /// Link `id` (on no list) as the first.
-    fn link_front(&mut self, id: Self::Id);
     /// Unlink `id`.
     fn unlink(&mut self, id: Self::Id);
     /// Is `id` linked (the node's own flag)?
@@ -165,10 +160,9 @@ impl Level {
         self.paid.load(Ordering::SeqCst)
     }
 
-    /// A writer arrives, under the level's lock: the word the credits read is raised **first**, a fence, and then the node is linked (at the front when the writer was woken and the room had gone,
-    /// else at the back). The caller looks for the room **after** this (a retry of its charge). The count is read here too: `false` says it is 0, so that nothing will ever be credited and the
+    /// A writer arrives, under the level's lock: the word the credits read is raised **first**, a fence, and then the node is linked at the back. The caller looks for the room **after** this (a retry of its charge). The count is read here too: `false` says it is 0, so that nothing will ever be credited and the
     /// writer must not wait (the node is not linked then).
-    pub fn arrive<Q: DQueue + ?Sized>(&self, q: &mut Q, id: Q::Id, front: bool) -> bool {
+    pub fn arrive<Q: DQueue + ?Sized>(&self, q: &mut Q, id: Q::Id) -> bool {
         if cfg!(feature = "fault-dirty-link-after-look") {
             // (the negative control: the count is looked at before the word is raised, so a credit that came between sees no waiter)
             if self.paid.load(Ordering::SeqCst) == 0 {
@@ -183,11 +177,8 @@ impl Level {
                 return false;
             }
         }
-        if front {
-            q.link_front(id);
-        } else {
-            q.link_back(id);
-        }
+        // (always at the back: a writer that was woken and found the room gone does not jump the queue, or the writers behind it would never be woken)
+        q.link_back(id);
         true
     }
 
@@ -202,15 +193,18 @@ impl Level {
         true
     }
 
-    /// `pages` pages were credited at this level (the count was lowered by the caller first, and `emptied` says it reached 0): a fence, then a look at the word the writers raise. `true`: a writer is
-    /// linked, and `owed` holds the pages, for [`Level::wake`] (the caller queues the level for it). **A count that reached 0 owes a wake to every writer linked** ([`EVERYONE`]): none of them has a
-    /// page left to wait for, and each finds the room, or QUOTA, at its next look. No lock.
-    pub fn credited(&self, pages: u64, emptied: bool) -> bool {
+    /// `pages` pages were credited at this level (the count was lowered by the caller first, and `everyone` says it reached 0 or the pages are a VMO's that ended): a fence, then a look at the word the writers raise. `true`: a writer is
+    /// linked, and `owed` holds the pages, for [`Level::wake`] (the caller queues the level for it). **A count that reached 0, or a VMO that ended, owes one wake to every writer linked** (the number linked when the credit is made, not more): none of them has a page left to wait for
+    /// (a count of 0), or a writer ended by the VMO's end sleeps for this credit alone, and each finds the room, or QUOTA, at its next look. No lock.
+    pub fn credited(&self, pages: u64, everyone: bool) -> bool {
         fence(Ordering::SeqCst);
         if self.waiting.load(Ordering::SeqCst) == 0 {
             return false;
         }
-        self.add_owed(if emptied { EVERYONE } else { pages });
+        // (`everyone`: a count that reached 0, or the end of a VMO: every writer **linked now** is owed one wake, by the word read here, so the wake is bounded by the writers waiting at the credit, and
+        // the writers a wake sends back to the list's end are not woken again for it)
+        let waiting = u64::from(self.waiting.load(Ordering::SeqCst));
+        self.add_owed(if everyone { pages.max(waiting) } else { pages });
         true
     }
 
@@ -302,11 +296,6 @@ impl DQueue for VecDQueue {
     fn link_back(&mut self, id: usize) {
         let t = self.who(id);
         self.nodes.push((id, t));
-    }
-
-    fn link_front(&mut self, id: usize) {
-        let t = self.who(id);
-        self.nodes.insert(0, (id, t));
     }
 
     fn unlink(&mut self, id: usize) {

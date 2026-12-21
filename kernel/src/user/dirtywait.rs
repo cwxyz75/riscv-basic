@@ -30,8 +30,8 @@ pub(super) struct DirtyWait {
     level: Option<JobId>,
     /// The node is on the level's list.
     linked: bool,
-    /// The writer was woken and the room was taken: it relinks at the front.
-    front: bool,
+    /// A last look at the charge was made before QUOTA for a writer with no VMO left to ask (a VMO that ended may have been credited while it asked).
+    looked: bool,
     /// A count of 0 was found once, and the write tried again.
     retried: bool,
 }
@@ -56,7 +56,7 @@ impl DirtyWait {
             node: DirtyWaiter::new(thread::current()),
             level: None,
             linked: false,
-            front: false,
+            looked: false,
             retried: false,
         }
     }
@@ -73,7 +73,7 @@ impl DirtyWait {
         if self.level != Some(level) {
             self.leave();
             self.level = Some(level);
-            self.front = false;
+            self.looked = false;
             self.retried = false;
         }
         if !self.linked {
@@ -85,9 +85,8 @@ impl DirtyWait {
     /// Link the node at `level` (the count read in the same hold says whether anything can ever be credited), and try again.
     #[inline(never)]
     fn arrive(&mut self, level: JobId) -> Next {
-        let front = self.front;
         let id = WaitList::id_of(&self.node);
-        match with_level(level, |l, q| l.arrive(q, id, front)) {
+        match with_level(level, |l, q| l.arrive(q, id)) {
             Some(true) => {
                 self.linked = true;
                 self.retried = false;
@@ -114,11 +113,19 @@ impl DirtyWait {
                 // (a search is a walk of the level's subtree: the interrupts get their turn between two)
                 crate::irq::window();
             }
-            let pick = kmem::jobs()
-                .jobs()
-                .dirty_pick(level, tried.get(..n).unwrap_or(&[]));
-            let Some((id, uid)) = pick else {
-                return self.none_left(level, (n, ended));
+            let found = kmem::jobs().jobs().dirty_search(
+                level,
+                tried.get(..n).unwrap_or(&[]),
+                kcore::job::DIRTY_SEARCH_STEPS,
+            );
+            let (id, uid) = match found {
+                kcore::job::Search::Found(id, uid) => (id, uid),
+                kcore::job::Search::None => return self.none_left(level, (n, ended)),
+                // (the walk did not look at the whole subtree: a sleep for a credit would be a guess, and no request was made)
+                kcore::job::Search::Capped => {
+                    self.leave();
+                    return Next::Fail(Status::Quota);
+                }
             };
             let r = super::pagers::pager_wait_writeback(
                 Some(kcore::aspace::VmoRef { id, uid }),
@@ -154,6 +161,11 @@ impl DirtyWait {
     fn none_left(&mut self, level: JobId, (tried, ended): (usize, bool)) -> Next {
         match kcore::dirty::none_found(self.node.is_woken(), tried, ended) {
             kcore::dirty::NoPick::Woken => self.woken(level),
+            kcore::dirty::NoPick::Quota if !self.looked => {
+                // (a VMO that ended before it was asked may have been credited meanwhile: one more look at the charge, then QUOTA)
+                self.looked = true;
+                Next::Retry
+            }
             kcore::dirty::NoPick::Quota => {
                 self.leave();
                 Next::Fail(Status::Quota)
@@ -168,12 +180,12 @@ impl DirtyWait {
         }
     }
 
-    /// A wake took the node off the list: it is the writer's own, and it is linked again at the front if the room is not there. A wake that comes with a kill or an interrupt is passed on.
+    /// A wake took the node off the list: it is the writer's own, and it is linked again at the back if the room is not there (it never jumps the queue). A wake that comes with a kill or an interrupt is passed on.
     #[inline(never)]
     fn woken(&mut self, level: JobId) -> Next {
         self.linked = false;
         self.node.rearm();
-        self.front = true;
+        self.looked = false;
         if super::lifecycle::killed_now().is_some() || super::lifecycle::take_interrupt() {
             self.pass_on(level);
             return Next::Fail(Status::Interrupted);

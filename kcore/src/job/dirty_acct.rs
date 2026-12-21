@@ -12,6 +12,20 @@
 use super::*;
 use crate::dirty::Level;
 
+/// The job-lock takes one search for a VMO to ask may make.
+pub const DIRTY_SEARCH_STEPS: u32 = 1 << 16;
+
+/// What a search of a level's subtree for a VMO to ask found (`Jobs::dirty_search`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Search {
+    /// A VMO (its place and uid).
+    Found(u64, u64),
+    /// Nothing that is not set aside: the whole subtree was looked at.
+    None,
+    /// The walk met its step bound before it had looked at the whole subtree.
+    Capped,
+}
+
 impl Jobs {
     fn level(&self, i: u32) -> Option<&Level> {
         self.0.dir.slot(i).map(|s| &s.hot.lvl)
@@ -127,6 +141,15 @@ impl Jobs {
     /// is above 0, depth first, a job's lock at a time (the children are read under their parent's lock; the level is left before the next is taken). `None` when the search finds none (the count
     /// may be above 0 for the moment a page is being recorded, or all that is left is in the VMOs of `skip`).
     pub fn dirty_pick(&self, id: JobId, skip: &[u64]) -> Option<(u64, u64)> {
+        match self.dirty_search(id, skip, DIRTY_SEARCH_STEPS) {
+            Search::Found(place, uid) => Some((place, uid)),
+            Search::None | Search::Capped => None,
+        }
+    }
+
+    /// [`Jobs::dirty_pick`] that says **why** it found none: the subtree holds nothing to ask (`None`), or the walk met `max_steps` job-lock takes first (`Capped`: the writer must not read it as
+    /// "wait for a credit that is certain", since it never looked at the rest).
+    pub fn dirty_search(&self, id: JobId, skip: &[u64], max_steps: u32) -> Search {
         enum Step {
             Found(u64, u64),
             Child(u32),
@@ -139,10 +162,12 @@ impl Jobs {
         let mut steps = 0u32;
         while sp > 0 {
             steps = steps.saturating_add(1);
-            if steps > 1 << 16 {
-                return None;
+            if steps > max_steps {
+                return Search::Capped;
             }
-            let (node, from, looked) = *stack.get(sp.saturating_sub(1))?;
+            let Some(&(node, from, looked)) = stack.get(sp.saturating_sub(1)) else {
+                return Search::None;
+            };
             let step = self.locked(JobId(node), |b| {
                 if !looked {
                     if let Some((uid, e)) = b
@@ -166,7 +191,7 @@ impl Jobs {
                 Step::Done
             });
             match step {
-                Some(Step::Found(place, uid)) => return Some((place, uid)),
+                Some(Step::Found(place, uid)) => return Search::Found(place, uid),
                 Some(Step::Child(c)) => {
                     if let Some(top) = stack.get_mut(sp.saturating_sub(1)) {
                         *top = (node, c.saturating_add(1), true);
@@ -179,7 +204,7 @@ impl Jobs {
                 Some(Step::Done) | None => sp = sp.saturating_sub(1),
             }
         }
-        None
+        Search::None
     }
 
     /// Run `f` on job `id`'s level and the head of its list of waiting writers, **under the job's lock** (the kernel turns the head into a list of `DirtyWaiter` nodes; nothing else is taken).

@@ -521,6 +521,28 @@ pub(super) fn pager_wait_writeback(
     kcore::dirty::settle(wait_writeback(vmo, mine), mine.is_woken())
 }
 
+/// The pager of `vmo` for a wait for write-back: BAD_HANDLE if the VMO is gone (its drain credits the writer), PEER_CLOSED if its pager is. A frame of its own (KT13).
+#[inline(never)]
+fn writeback_object_of(vmo: kcore::aspace::VmoRef) -> Result<(u32, ObjId), Status> {
+    let mut mem = crate::vmofam::Session::local();
+    ksys::pager::writeback_object(&mut mem, vmo)
+}
+
+/// The writer's request goes on the pager's channel. A frame of its own (KT13).
+#[inline(never)]
+fn flush_request(env: &mut KernelEnv, mem: &mut crate::vmofam::Session, obj: ObjId, wprio: u8) {
+    ksys::pager::pager_flush_as(
+        env,
+        mem,
+        obj,
+        ksys::pager::Finder::Waiter {
+            prio: wprio,
+            in_call: true,
+        },
+    );
+    mem.end();
+}
+
 /// [`pager_wait_writeback`] without the last word on a wake. A frame of its own (KT13).
 #[inline(never)]
 fn wait_writeback(vmo: Option<kcore::aspace::VmoRef>, mine: &kcore::dirty::DirtyWaiter) -> WbEnd {
@@ -531,10 +553,11 @@ fn wait_writeback(vmo: Option<kcore::aspace::VmoRef>, mine: &kcore::dirty::Dirty
     let Some(mut env) = KernelEnv::new() else {
         return WbEnd::Pager(Status::NoMemory);
     };
-    let mut mem = crate::vmofam::Session::local();
-    let Some((pager, obj)) = ksys::pager::writeback_object(&mut mem, vmo) else {
-        return WbEnd::Pager(Status::PeerClosed);
+    let (pager, obj) = match writeback_object_of(vmo) {
+        Ok(x) => x,
+        Err(s) => return WbEnd::Pager(s),
     };
+    let mut mem = crate::vmofam::Session::local();
     let need = kcore::aspace::PagerNeed {
         pager,
         vmo,
@@ -556,16 +579,7 @@ fn wait_writeback(vmo: Option<kcore::aspace::VmoRef>, mine: &kcore::dirty::Dirty
         ksys::pager::Begin::Closed => return WbEnd::Pager(Status::BadState),
     }
     // (the request goes on the channel before the thread sleeps: its reader must see it)
-    ksys::pager::pager_flush_as(
-        &mut env,
-        &mut mem,
-        obj,
-        ksys::pager::Finder::Waiter {
-            prio: wprio,
-            in_call: true,
-        },
-    );
-    mem.end();
+    flush_request(&mut env, &mut mem, obj, wprio);
     sleep_for_writeback(Some(&node), mine);
     let woken = mine.is_woken();
     // (a woken writer leaves the pager's node without taking the thread's interrupt flag: the call that is interrupted takes it)

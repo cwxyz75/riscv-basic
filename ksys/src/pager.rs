@@ -1767,15 +1767,17 @@ fn writeback_step<M: PhysMem, E: Env + ?Sized>(
     FlushStep::Again
 }
 
-/// The pager of file VMO `vmo` (its number and its object) for a writer's wait for write-back (STR6): `None` when no pager is named or its object is gone.
+/// The pager of file VMO `vmo` (its number and its object) for a writer's wait for write-back (STR6): `BAD_HANDLE` when the VMO is gone (its pages are credited by its drain, which wakes
+/// the writer: the end of a VMO), `PEER_CLOSED` when its pager's object is gone.
 pub fn writeback_object<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     vmo: kcore::aspace::VmoRef,
-) -> Option<(u32, ObjId)> {
+) -> Result<(u32, ObjId), Status> {
     let g = mem.fam(vmo).vmos.pager_of(vmo.id);
     mem.end();
-    let (p, _, obj) = g?;
-    Some((u32::try_from(p).ok()?, obj?))
+    let (p, _, obj) = g.ok_or(Status::BadHandle)?;
+    let p = u32::try_from(p).map_err(|_| Status::PeerClosed)?;
+    Ok((p, obj.ok_or(Status::PeerClosed)?))
 }
 
 /// A writer is about to wait for pages of VMO `need.vmo` to be written back (STR6): **in one hold of the pager's `OBJ`** (as [`grant_wait_begin`]) the pager's life, what a write-back of the VMO has to
@@ -1798,7 +1800,11 @@ pub fn writeback_wait_begin<M: PhysMem, E: Env + ?Sized>(
         }
         let ask = mem.fam(need.vmo).vmos.writeback_ask(need.vmo.id);
         mem.end();
-        if matches!(ask, None | Some(kcore::aspace::WbAsk::Nothing)) {
+        if ask.is_none() {
+            // (the VMO is gone: its drain credits what the writer paid for)
+            return Begin::Failed(Status::BadHandle);
+        }
+        if matches!(ask, Some(kcore::aspace::WbAsk::Nothing)) {
             return Begin::Present;
         }
         env.list(&mut p.waiters, &mut |w| {

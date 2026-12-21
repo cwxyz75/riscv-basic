@@ -8802,7 +8802,9 @@ impl Vmos {
         (budget, uid): (usize, u64),
     ) -> (u64, u64) {
         let (mut n, mut freed, mut elsewhere) = (0usize, 0u64, 0u64);
-        let mut run = payer::DirtyRun::ending();
+        // (the slice that takes the last entries wakes every writer waiting, once, at every level it credits: the runs of this slice all say so)
+        let mut run = payer::DirtyRun::new();
+        run.set_ending(committed.len().saturating_add(committed.swapped()) <= budget);
         while n < budget {
             let Some((pg, _)) = committed.next_entry_at_or_after(0) else {
                 break;
@@ -8827,7 +8829,7 @@ impl Vmos {
             }
             n = n.saturating_add(1);
         }
-        // (STR6: the count of the writers' pages that went, and their uses, once the credits are all made)
+        // (STR6: the count of the writers' pages that went, and their uses, once the credits are all made; the slice that empties the VMO wakes every writer waiting once, the others as many as pages)
         run.settle(jobs.ledger());
         (freed, elsewhere)
     }

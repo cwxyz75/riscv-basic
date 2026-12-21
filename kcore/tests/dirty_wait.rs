@@ -104,7 +104,6 @@ impl World {
         {
             self.q.lock().unwrap().name(id, id as u64 + 1);
         }
-        let mut front = false;
         loop {
             if self.charge() {
                 self.done.fetch_add(1, Ordering::SeqCst);
@@ -113,7 +112,7 @@ impl World {
             // (refused at the level: arrive, then look again)
             let linked = {
                 let mut q = self.q.lock().unwrap();
-                self.level.arrive(&mut *q, id, front)
+                self.level.arrive(&mut *q, id)
             };
             if !linked {
                 // (nothing is counted: one more charge, for pages that came back meanwhile, then QUOTA)
@@ -144,7 +143,6 @@ impl World {
             }
             q.rearm(id);
             drop(q);
-            front = true;
         }
     }
 

@@ -956,6 +956,7 @@ impl Default for Jobs {
 }
 
 mod dirty_acct;
+pub use dirty_acct::{Search, DIRTY_SEARCH_STEPS};
 
 impl Jobs {
     /// A ledger with only the root job (held by the kernel), on a machine of its own (`Machine::host`), with the host's directory ([`HostJobDir`]) and stocks.
@@ -1025,8 +1026,8 @@ impl Jobs {
             harts,
         ));
         Jobs(alloc::sync::Arc::new(Tree {
-            // (every hart the machine can have, not the harts counted now: the harts come online after the ledger is made, and a refusal on one of them must not be lost: STR6)
-            refusal: (0..harts.max(crate::harts::MAX_HARTS))
+            // (every hart the machine can have, not the harts counted now: the harts come online after the ledger is made, and a refusal on one of them must not be lost: STR6. 16 KiB of boot memory, a word a hart: a field in the kernel's per-hart records, as the ledger's stocks are, would need a second trait object here for 16 KiB, so it is not made)
+            refusal: (0..crate::harts::MAX_HARTS)
                 .map(|_| AtomicU32::new(0))
                 .collect(),
             ledger,

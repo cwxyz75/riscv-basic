@@ -77,7 +77,8 @@ const fn cell(slot: u32, gen: u32, amount: u64) -> u64 {
     clippy::as_conversions
 )] // INVARIANT: an amount is below 2^30 and a sum of two below 2^31; a cell index is below `CELLS`; slots and generations are bit fields of one word
 impl CpuCells {
-    /// Cells for `harts` harts (at least one) over the records of `dir`.
+    /// Cells for `harts` harts (at least one) over the records of `dir`. The count is the harts counted when the ledger is made (1 at boot); a hart beyond it **shares** cell sets (`hart_cells` wraps): every cell is
+    /// a compare-and-swap word, so sharing costs contention on the line, not accuracy, and the sizing is left (MAX_HARTS sets would be 256 KiB of boot memory for a diagnostic figure).
     pub fn new(dir: alloc::sync::Arc<dyn JobDir>, harts: usize) -> CpuCells {
         let harts = harts.max(1);
         CpuCells {
