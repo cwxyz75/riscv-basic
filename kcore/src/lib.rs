@@ -64,6 +64,7 @@ pub mod handle;
 pub mod harts;
 pub mod heapacct;
 pub mod hold;
+pub mod holders;
 pub mod hview;
 pub mod idxstack;
 pub mod iodomain;

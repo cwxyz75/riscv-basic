@@ -99,7 +99,7 @@ fn a_freed_slot_waits_for_the_epoch_and_is_reused_only_after_it() {
     let (mut reg, d) = deferred();
     let a = reg
         .cx()
-        .create(KObj::Vmo(kcore::aspace::VmoRef { id: 1, uid: 1 }));
+        .create(KObj::Vmo(kcore::aspace::VmoRef { id: 1, uid: 1 }, 0));
     reg.cx().release(a);
     drop(reg.cx().take_cleanups());
     assert!(!reg.cx().is_alive(a), "the object is gone at once");
@@ -108,7 +108,7 @@ fn a_freed_slot_waits_for_the_epoch_and_is_reused_only_after_it() {
     // (new objects take other slots while it waits)
     let b = reg
         .cx()
-        .create(KObj::Vmo(kcore::aspace::VmoRef { id: 2, uid: 2 }));
+        .create(KObj::Vmo(kcore::aspace::VmoRef { id: 2, uid: 2 }, 0));
     assert_ne!(
         index(a),
         index(b),
@@ -117,7 +117,7 @@ fn a_freed_slot_waits_for_the_epoch_and_is_reused_only_after_it() {
     d.pass_epoch();
     let c = reg
         .cx()
-        .create(KObj::Vmo(kcore::aspace::VmoRef { id: 3, uid: 3 }));
+        .create(KObj::Vmo(kcore::aspace::VmoRef { id: 3, uid: 3 }, 0));
     assert_eq!(index(c), index(a), "the slot is reused after the epoch");
     assert_ne!(c, a, "with a newer generation");
     assert!(
@@ -132,10 +132,10 @@ fn with_no_epoch_a_freed_slot_is_reused_at_once() {
     // (the host's store gives a retired slot back at once: one thread of control, no lock-free reader)
     let mut own_reg = kcore::ipc::KOwned::new();
     let mut reg = own_reg.cx();
-    let a = reg.create(KObj::Vmo(kcore::aspace::VmoRef { id: 1, uid: 1 }));
+    let a = reg.create(KObj::Vmo(kcore::aspace::VmoRef { id: 1, uid: 1 }, 0));
     reg.release(a);
     drop(reg.take_cleanups());
-    let b = reg.create(KObj::Vmo(kcore::aspace::VmoRef { id: 2, uid: 2 }));
+    let b = reg.create(KObj::Vmo(kcore::aspace::VmoRef { id: 2, uid: 2 }, 0));
     assert_eq!(index(a), index(b));
     assert!(!reg.is_alive(a));
 }
@@ -145,7 +145,7 @@ fn a_sweep_that_frees_an_object_retires_its_slot_too() {
     let (mut reg, d) = deferred();
     let a = reg
         .cx()
-        .create(KObj::Vmo(kcore::aspace::VmoRef { id: 1, uid: 1 }));
+        .create(KObj::Vmo(kcore::aspace::VmoRef { id: 1, uid: 1 }, 0));
     // (no handle holds it: the sweep finds it unreachable)
     assert_eq!(reg.sweep(&[]), 1);
     drop(reg.cx().take_cleanups());
@@ -164,10 +164,13 @@ fn slots_waiting_for_the_epoch_do_not_stop_creations() {
         assert_eq!(t.len(), 1, "a slot is the call's for the creation");
         let id = reg.cx().create_charged(
             &mut t,
-            KObj::Vmo(kcore::aspace::VmoRef {
-                id: round,
-                uid: round,
-            }),
+            KObj::Vmo(
+                kcore::aspace::VmoRef {
+                    id: round,
+                    uid: round,
+                },
+                0,
+            ),
             None,
         );
         reg.cx().release(id);
@@ -177,7 +180,7 @@ fn slots_waiting_for_the_epoch_do_not_stop_creations() {
     d.pass_epoch();
     let id = reg
         .cx()
-        .create(KObj::Vmo(kcore::aspace::VmoRef { id: 1, uid: 1 }));
+        .create(KObj::Vmo(kcore::aspace::VmoRef { id: 1, uid: 1 }, 0));
     assert!(reg.cx().is_alive(id));
     assert_eq!(reg.cx().live(), 1);
     assert_eq!(
@@ -194,7 +197,7 @@ fn a_promise_holds_its_slot_and_the_promised_creation_takes_it() {
     let made = reg.cx().slot_count();
     let id = reg.cx().create_promised(
         ticket,
-        KObj::Vmo(kcore::aspace::VmoRef { id: 7, uid: 7 }),
+        KObj::Vmo(kcore::aspace::VmoRef { id: 7, uid: 7 }, 0),
         None,
     );
     assert!(reg.cx().is_alive(id));
@@ -208,10 +211,10 @@ fn a_promise_holds_its_slot_and_the_promised_creation_takes_it() {
 fn a_lock_free_creation_makes_a_live_object_with_a_new_koid() {
     let mut own_reg = kcore::ipc::KOwned::new();
     let mut reg = own_reg.cx();
-    let a = reg.create(KObj::Vmo(kcore::aspace::VmoRef { id: 1, uid: 1 }));
+    let a = reg.create(KObj::Vmo(kcore::aspace::VmoRef { id: 1, uid: 1 }, 0));
     let shared = reg.shared().clone();
     let b = shared
-        .create(KObj::Vmo(kcore::aspace::VmoRef { id: 2, uid: 2 }), None)
+        .create(KObj::Vmo(kcore::aspace::VmoRef { id: 2, uid: 2 }, 0), None)
         .unwrap();
     assert!(reg.is_alive(b) && b != a);
     assert_eq!(reg.live(), 2);
@@ -233,12 +236,12 @@ fn a_creation_fills_the_cap_exactly_and_a_refusal_changes_nothing() {
     let shared = reg.shared().clone();
     for v in 0..3 {
         shared
-            .create(KObj::Vmo(kcore::aspace::VmoRef { id: v, uid: v }), None)
+            .create(KObj::Vmo(kcore::aspace::VmoRef { id: v, uid: v }, 0), None)
             .unwrap();
     }
     let (live, koid, slots) = (reg.live(), reg.next_koid(), reg.slot_count());
     assert_eq!(
-        shared.create(KObj::Vmo(kcore::aspace::VmoRef { id: 9, uid: 9 }), None),
+        shared.create(KObj::Vmo(kcore::aspace::VmoRef { id: 9, uid: 9 }, 0), None),
         Err(Status::NoMemory),
         "at the cap: exact, no slack"
     );
@@ -261,13 +264,13 @@ fn a_promise_lowers_the_lock_free_mark() {
     let p = reg.promise().unwrap();
     let shared = reg.shared().clone();
     assert_eq!(
-        shared.create(KObj::Vmo(kcore::aspace::VmoRef { id: 1, uid: 1 }), None),
+        shared.create(KObj::Vmo(kcore::aspace::VmoRef { id: 1, uid: 1 }, 0), None),
         Err(Status::NoMemory),
         "the promised object's room is not the lock-free path's"
     );
     reg.unpromise(p);
     assert!(shared
-        .create(KObj::Vmo(kcore::aspace::VmoRef { id: 1, uid: 1 }), None)
+        .create(KObj::Vmo(kcore::aspace::VmoRef { id: 1, uid: 1 }, 0), None)
         .is_ok());
 }
 
@@ -278,16 +281,16 @@ fn a_creation_stops_at_the_koids_end_and_changes_nothing() {
     reg.fast_forward_koid(u64::MAX - 2);
     let shared = reg.shared().clone();
     let a = shared
-        .create(KObj::Vmo(kcore::aspace::VmoRef { id: 1, uid: 1 }), None)
+        .create(KObj::Vmo(kcore::aspace::VmoRef { id: 1, uid: 1 }, 0), None)
         .unwrap();
     assert_eq!(reg.koid(a), Some(u64::MAX - 2));
     let b = shared
-        .create(KObj::Vmo(kcore::aspace::VmoRef { id: 2, uid: 2 }), None)
+        .create(KObj::Vmo(kcore::aspace::VmoRef { id: 2, uid: 2 }, 0), None)
         .unwrap();
     assert_eq!(reg.koid(b), Some(u64::MAX - 1));
     let (live, koid) = (reg.live(), reg.next_koid());
     assert_eq!(
-        shared.create(KObj::Vmo(kcore::aspace::VmoRef { id: 3, uid: 3 }), None),
+        shared.create(KObj::Vmo(kcore::aspace::VmoRef { id: 3, uid: 3 }, 0), None),
         Err(Status::NoMemory),
         "the last value is never issued"
     );
@@ -298,7 +301,7 @@ fn a_creation_stops_at_the_koids_end_and_changes_nothing() {
     // and the slot the refused creation took is free again, not lost: a second refusal makes no slot
     let slots = reg.slot_count();
     assert_eq!(
-        shared.create(KObj::Vmo(kcore::aspace::VmoRef { id: 4, uid: 4 }), None),
+        shared.create(KObj::Vmo(kcore::aspace::VmoRef { id: 4, uid: 4 }, 0), None),
         Err(Status::NoMemory)
     );
     assert_eq!(reg.slot_count(), slots);
@@ -309,18 +312,18 @@ fn a_slot_never_used_starts_at_the_first_generation_and_a_reused_one_keeps_its_o
     let mut own_reg = kcore::ipc::KOwned::new();
     let mut reg = own_reg.cx();
     reg.set_first_generation(100);
-    let a = reg.create(KObj::Vmo(kcore::aspace::VmoRef { id: 1, uid: 1 }));
+    let a = reg.create(KObj::Vmo(kcore::aspace::VmoRef { id: 1, uid: 1 }, 0));
     assert_eq!(a.to_words()[1], 100, "a fresh slot");
     reg.release(a);
     drop(reg.take_cleanups());
     reg.set_first_generation(500);
-    let b = reg.create(KObj::Vmo(kcore::aspace::VmoRef { id: 2, uid: 2 }));
+    let b = reg.create(KObj::Vmo(kcore::aspace::VmoRef { id: 2, uid: 2 }, 0));
     assert_eq!(index(b), index(a));
     assert_eq!(b.to_words()[1], 101, "a reused slot goes on from its own");
     let c = reg
         .shared()
         .clone()
-        .create(KObj::Vmo(kcore::aspace::VmoRef { id: 3, uid: 3 }), None)
+        .create(KObj::Vmo(kcore::aspace::VmoRef { id: 3, uid: 3 }, 0), None)
         .unwrap();
     assert_eq!(c.to_words()[1], 500, "a fresh slot, made lock-free");
 }

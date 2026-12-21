@@ -1630,6 +1630,59 @@ fn a_supply_whose_destination_is_destroyed_while_it_waits_answers_bad_handle() {
     assert_endings_tile(&run.endings, 32);
 }
 
+/// STR7: the memory worker's settle of a file's NO_HOLDERS (`Owed::Holders`): the last holder's end leaves one note, the worker's take raises the level on the maker's object, and a holder
+/// that came back before it ran (the count is read again under the maker's `OBJ`) leaves it down.
+#[test]
+fn the_workers_settle_raises_no_holders_only_while_nothing_holds_the_file() {
+    use kcore::aspace::{FileAt, Hold};
+    let mut w = world();
+    let id = w.vmos.create(&mut w.jobs, 1);
+    let mut at = FileAt::NEW;
+    assert!(w
+        .vmos
+        .set_content_size_step(&mut w.mm, &mut w.jobs, id.id, 10, 1, &mut at)
+        .unwrap());
+    let h = w.vmo_handle(id.id, Rights::SAME);
+    let obj = {
+        let p = w.us.shared.procs.get(&1).unwrap();
+        let (_, o, _, _) =
+            ipc::vmo_object_of(&w.us.shared.reg, &p.handles, Handle(h), Rights::NONE).unwrap();
+        o
+    };
+    // the claim, as `ksys::stream::claim_maker` makes it
+    assert!(w.vmos.file_claim(id.id, obj));
+    let level = |w: &W| {
+        ipc::signals_of_object(&w.us.shared.reg, obj).unwrap() & abi::signals::NO_HOLDERS != 0
+    };
+    // (flags: SERVER, level down because a holder exists)
+    w.env.settle_flags(obj, &mut |fl| {
+        *fl |= ipc::vmo_obj::SERVER;
+        true
+    });
+    assert!(!level(&w));
+    assert!(w.vmos.file_out_add(id.id, Hold::NONE));
+    w.vmos.file_out_drop(id.id, Hold::NONE);
+    assert!(w.vmos.has_notices(), "the last end left a note");
+    assert!(pager_send_notice(
+        &mut w.env,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs)
+    ));
+    assert!(level(&w), "the worker raised the level");
+    // a holder back before the worker ran: the note finds the count and leaves the level down
+    assert!(w.vmos.file_out_add(id.id, Hold::NONE));
+    w.env.settle_flags(obj, &mut |fl| {
+        *fl &= !ipc::vmo_obj::NO_HOLDERS;
+        true
+    });
+    w.vmos.file_out_drop(id.id, Hold::NONE);
+    assert!(w.vmos.file_out_add(id.id, Hold::NONE));
+    assert!(pager_send_notice(
+        &mut w.env,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs)
+    ));
+    assert!(!level(&w), "a holder that came back keeps the level down");
+}
+
 /// STR3: the answer of `pager_query_dirty` for a file VMO begins with a header of `abi::pager::DIRTY_HEADER_BYTES` bytes, the content size and `modified_ns`, before the pairs; the buffer is
 /// checked for the header even with no entries; a VMO that is not a file has no header.
 #[test]

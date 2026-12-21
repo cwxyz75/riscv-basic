@@ -21,7 +21,7 @@ use crate::Mm;
 use falloc::Reserved;
 
 mod file;
-pub use file::{FileAt, FileRec, Put};
+pub use file::{FileAt, FileRec, Hold, Put};
 
 /// Pages in a large page (a level-1 leaf of Sv39) and the block of a LARGE VMO (T318, KERNEL-V1-SPEC 4.3 as amended 2026-12-01).
 pub const BLOCK_PAGES: u64 = 512;
@@ -365,7 +365,7 @@ pub struct FutexMap {
 }
 
 /// A region as `process_map_info` reports it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct RegionInfo {
     pub start: u64,
     pub pages: u64,
@@ -379,6 +379,23 @@ pub struct RegionInfo {
     pub grows: bool,
     /// The mapping has been writable at some time (DL3: a clone of it keeps the fact, and a job under the code-creation policy cannot raise it to execute).
     pub written: bool,
+    /// The mapping was made from a view of its VMO (STR7): a clone of it that shares the VMO is counted as outside the file's maker too.
+    pub viewed: bool,
+}
+
+impl core::fmt::Debug for RegionInfo {
+    // (by hand: the derive's frame with the STR7 word met KT13's 1,024 bytes)
+    #[inline(never)]
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut d = f.debug_struct("RegionInfo");
+        d.field("start", &self.start).field("pages", &self.pages);
+        d.field("vmo", &self.vmo).field("koid", &self.koid);
+        d.field("vmo_page", &self.vmo_page);
+        d.field("perms", &self.perms)
+            .field("max_perms", &self.max_perms);
+        d.field("flags", &(self.grows, self.written, self.viewed));
+        d.finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1279,6 +1296,9 @@ struct Vmo {
     /// A file VMO's content size, its time of change and its append hold (STR1, `file.rs`): made the first time a content size is set; `None` is a VMO with none, which
     /// behaves as before. A heap cell the VMO's record pays for (`job::VMO_RECORD_BYTES`), so the slot keeps its size.
     file: Option<crate::fbox::FBox<FileRec>>,
+    /// A PRIVATE child made from a view of a file VMO (STR7): the file's `outside` counts it, from its attach until its last reference goes (`Vmos::child_outside`; its source is its
+    /// parent). A bit in the padding beside the other bools.
+    out_counted: bool,
 }
 
 /// `Vmo::walk`: the source of a `pager_supply` under way (T305 B): its pages are holes between the supply's phases, which run in two families'
@@ -1799,7 +1819,9 @@ pub struct MapRef {
 impl MapRef {
     const WRITABLE: u64 = 1 << 63;
     const EXECUTABLE: u64 = 1 << 62;
-    const FLAGS: u64 = Self::WRITABLE | Self::EXECUTABLE;
+    /// Made from a view (STR7): the file's `outside` counts this region.
+    const VIEWED: u64 = 1 << 61;
+    const FLAGS: u64 = Self::WRITABLE | Self::EXECUTABLE | Self::VIEWED;
 
     /// A window of `pages` pages from VMO page `vmo_page`, writable or not, and not executable (`with_exec` says it is).
     pub const fn new(pages: u64, vmo_page: u64, writable: bool) -> MapRef {
@@ -1830,6 +1852,20 @@ impl MapRef {
         }
     }
 
+    /// The same window, made from a view or not (STR7).
+    pub const fn with_view(self, viewed: bool) -> MapRef {
+        MapRef {
+            pages_and_write: (self.pages_and_write & !Self::VIEWED)
+                | if viewed { Self::VIEWED } else { 0 },
+            vmo_page: self.vmo_page,
+        }
+    }
+
+    /// Was the region made from a view of its VMO (STR7)?
+    pub const fn viewed(&self) -> bool {
+        self.pages_and_write & Self::VIEWED != 0
+    }
+
     /// How many pages of the VMO the region maps.
     #[inline(always)]
     pub const fn pages(&self) -> u64 {
@@ -1858,11 +1894,15 @@ impl MapRef {
     }
 
     fn set_pages(&mut self, pages: u64) {
-        *self = MapRef::new(pages, self.vmo_page, self.writable()).with_exec(self.executable());
+        *self = MapRef::new(pages, self.vmo_page, self.writable())
+            .with_exec(self.executable())
+            .with_view(self.viewed());
     }
 
     fn set_perms(&mut self, writable: bool, exec: bool) {
-        *self = MapRef::new(self.pages(), self.vmo_page, writable).with_exec(exec);
+        *self = MapRef::new(self.pages(), self.vmo_page, writable)
+            .with_exec(exec)
+            .with_view(self.viewed());
     }
 }
 
@@ -2246,6 +2286,11 @@ pub struct Vmos {
     gone: alloc::vec::Vec<(u64, crate::object::ObjId)>,
     /// The pager VMOs this store holds now (what `reserve_pager_note` sizes `gone` for).
     pager_vmos: u32,
+    /// File VMOs that went from one outside holder to none (STR7, `Vmos::file_note`), each as (its id, its uid, the object of its maker, which is told): the memory worker settles the level NO_HOLDERS of
+    /// that object (`take_holders`). At most one note per VMO (`FileRec::pending`). Its room is made with the VMO's file record (`reserve_file_note`: a hold's end never allocates), 32 bytes a file VMO.
+    released: alloc::vec::Vec<(u64, u64, crate::object::ObjId)>,
+    /// The file VMOs this store holds now (what `reserve_file_note` sizes `released` for).
+    file_recs: u32,
     /// The reclaim sweep's place (T321): the slot of the pager's VMO it is in and the page it goes on from. Per family: the sweep takes one family at a
     /// time (`vmofam::MemAccess::reclaimable`).
     /// (A slot index fits 32 bits: an id carries it in at most 32, `id_at`; kept narrow so the store's record stays within its size class, OD285 (12).)
@@ -3407,6 +3452,7 @@ impl Vmos {
         m: MapRef,
         meter: Option<JobId>,
     ) -> Result<(), falloc::NoMemory> {
+        let mut note = false;
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
             let old = v.maps.insert_reserved(key, m)?;
             if let Some(old) = old {
@@ -3415,6 +3461,11 @@ impl Vmos {
             }
             v.exec_maps = v.exec_maps.saturating_add(u32::from(m.executable()));
             v.write_maps = v.write_maps.saturating_add(u32::from(m.writable()));
+            v.view_counts(old, Some(m));
+            note = old.is_some_and(|o| o.viewed());
+        }
+        if note {
+            self.file_note(id);
         }
         self.max_owner = self.max_owner.max(key.0);
         if self.stranger_looks.is_some() {
@@ -3424,14 +3475,44 @@ impl Vmos {
     }
 
     fn maps_remove(&mut self, id: u64, key: (u64, u64)) {
+        let mut viewed = false;
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
             if let Some(m) = v.maps.remove(&key) {
                 v.exec_maps = v.exec_maps.saturating_sub(u32::from(m.executable()));
                 v.write_maps = v.write_maps.saturating_sub(u32::from(m.writable()));
+                v.view_counts(Some(m), None);
+                viewed = m.viewed();
             }
             // (the room the list's vectors kept goes too: a VMO that was mapped many times holds what its regions pay for, T254)
             v.maps.trim();
         }
+        if viewed {
+            // (STR7: the count of the file's holders fell, in this section: the last one's end tells its maker)
+            self.file_note(id);
+        }
+    }
+
+    /// The region at `key` was made from a view of VMO `id` (STR7): the file's `outside` counts it, and `exec_out` and `write_out` if it can execute or write. `false` (and nothing counted) for
+    /// a VMO with no file record or an entry already counted or not there: the region is then not marked as viewed either.
+    pub fn maps_set_view(&mut self, id: u64, key: (u64, u64)) -> bool {
+        let Some(mut v) = Self::vmo_in(&mut self.slots, id) else {
+            return false;
+        };
+        if v.file.is_none() {
+            return false;
+        }
+        let Some(old) = v.maps.get(&key).copied() else {
+            return false;
+        };
+        if old.viewed() {
+            return false;
+        }
+        let new = old.with_view(true);
+        if let Some(e) = v.maps.get_mut(&key) {
+            *e = new;
+        }
+        v.view_counts(Some(old), Some(new));
+        true
     }
 
     /// A region's window changed: its page count (a split's lower half, a merge's union).
@@ -3445,10 +3526,13 @@ impl Vmos {
 
     /// A region's permissions changed (`protect`, a seal): whether it allows writing and executing now.
     fn maps_set_perms(&mut self, id: u64, key: (u64, u64), writable: bool, exec: bool) {
+        // (a permission change keeps the view bit: the count of holders is unchanged, `exec_out` and `write_out` follow the permissions)
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
             if let Some(m) = v.maps.get_mut(&key) {
                 let (was_x, was_w) = (m.executable(), m.writable());
+                let before = *m;
                 m.set_perms(writable, exec);
+                let after = *m;
                 v.exec_maps = v
                     .exec_maps
                     .saturating_add(u32::from(exec))
@@ -3457,6 +3541,7 @@ impl Vmos {
                     .write_maps
                     .saturating_add(u32::from(writable))
                     .saturating_sub(u32::from(was_w));
+                v.view_counts(Some(before), Some(after));
             }
         }
     }
@@ -3473,6 +3558,7 @@ impl Vmos {
             if v.maps.rekey(&(owner, old), (owner, new)) {
                 if let Some(e) = v.maps.get_mut(&(owner, new)) {
                     let (was_x, was_w) = (e.executable(), e.writable());
+                    let before = *e;
                     *e = m;
                     v.exec_maps = v
                         .exec_maps
@@ -3482,6 +3568,7 @@ impl Vmos {
                         .write_maps
                         .saturating_add(u32::from(m.writable()))
                         .saturating_sub(u32::from(was_w));
+                    v.view_counts(Some(before), Some(m));
                 }
             }
         }
@@ -4388,7 +4475,8 @@ impl Vmos {
                     Some(m)
                         if *m
                             == MapRef::new(r.pages, r.vmo_page, r.perms.get().write)
-                                .with_exec(r.perms.get().exec) => {}
+                                .with_exec(r.perms.get().exec)
+                                .with_view(r.shape.viewed()) => {}
                     other => {
                         return Err(format!(
                             "ML1: region {base:#x} of owner {} says {} pages from {} but the VMO lists {other:?}",
@@ -4707,6 +4795,7 @@ impl Vmos {
             pend: Pend::None,
             name: None,
             file: None,
+            out_counted: false,
         })
     }
 
@@ -4759,6 +4848,7 @@ impl Vmos {
             pend: Pend::None,
             name: None,
             file: None,
+            out_counted: false,
         })
     }
 
@@ -7291,6 +7381,7 @@ impl Vmos {
             pend: Pend::None,
             name: None,
             file: None,
+            out_counted: false,
         })
     }
 
@@ -8069,7 +8160,7 @@ impl Vmos {
 
     /// Is a dirty notice owed to some pager (`take_notice`), or a pager VMO's going to be told to its pager's waiters (`take_gone`)?
     pub fn has_notices(&self) -> bool {
-        self.notices_due != 0 || !self.gone.is_empty()
+        self.notices_due != 0 || !self.gone.is_empty() || !self.released.is_empty()
     }
 
     /// Is the store empty: no VMO, none dying, nothing logged, no need posted (a family's store can then go)?
@@ -8081,6 +8172,7 @@ impl Vmos {
             && self.detached == 0
             && self.dma.pages == 0
             && self.gone.is_empty()
+            && self.released.is_empty()
     }
 
     /// The shared zero frame, made now (the kernel does it at boot so that a leak check that counts frames sees it in its baseline).
@@ -8315,6 +8407,7 @@ impl Vmos {
             self.notices_due = self.notices_due.saturating_sub(1);
         }
         self.pager_vmo_left(slot_i);
+        self.file_released(slot_i);
         if self.live == 0 {
             self.free_zero(mm);
         }
@@ -8341,6 +8434,24 @@ impl Vmos {
             self.free_slot(slot_i);
         }
         Ok(self.leave_parent(parent, place, cur))
+    }
+
+    /// The VMO in slot `slot_i`, which is going, had a file record, or is a PRIVATE child made from a view of its source (STR7: `source` has one outside holder fewer, and its maker is told if it was the last).
+    #[inline(never)]
+    fn file_released(&mut self, slot_i: usize) {
+        let Some(v) = self.slots.get(slot_i).and_then(|s| s.vmo.as_ref()) else {
+            return;
+        };
+        let (had_file, source) = (
+            v.file.is_some(),
+            v.out_counted.then_some(v.parent).flatten(),
+        );
+        if had_file {
+            self.file_recs = self.file_recs.saturating_sub(1);
+        }
+        if let Some(src) = source {
+            self.file_out_drop(src.id, Hold::NONE);
+        }
     }
 
     /// Put the note of a pager VMO that went on the queue. The room is there (`reserve_pager_note`); a store whose room was not made (a host test's) makes it here.
@@ -11221,6 +11332,13 @@ impl Shape {
     fn same_kind(self, other: Shape) -> bool {
         (self.0 | 4 | 8) == (other.0 | 4 | 8)
     }
+    /// Set in the fifth bit when the region was made from a view of its VMO (STR7): the file's `outside` counts it, so a merge needs both halves to agree (it is part of the kind).
+    fn viewed(self) -> bool {
+        self.0 & 16 != 0
+    }
+    fn with_viewed(self, on: bool) -> Shape {
+        Shape(self.0 & !16 | u8::from(on) << 4)
+    }
     /// Set in the fourth bit while a replacement holds a region it **adopted** from a killed unmapper (an orphan: it was dying); its abort makes it an orphan again.
     fn adopted(self) -> bool {
         self.0 & 8 != 0
@@ -11937,11 +12055,41 @@ impl<F: PageTableFormat> AddressSpace<F> {
     pub fn set_growsdown(&mut self, vmos: &Vmos, start: u64) -> bool {
         match self.regions.get_mut(&start) {
             Some(r) if vmos.is_reserve(r.vmo.id) => {
-                r.shape = Shape::new(r.shape.large(), true).with_written(r.shape.written());
+                r.shape = Shape(r.shape.0 | 2);
                 true
             }
             _ => false,
         }
+    }
+
+    /// A mapping made from a view is refused when the file of VMO `id` shows no holder outside its maker (STR7: the view's close came first and its last holder was told to the maker; a holder
+    /// derived from a view is not added to a file that shows none, the count being read in the section that adds it): the reference the swap took is given back. Whether it was refused.
+    #[inline(never)]
+    fn view_refused<M: PhysMem>(&mut self, sec: &mut crate::vmofam::Sec<'_, M>, id: u64) -> bool {
+        if sec.vmos.file_outside(id).unwrap_or(0) != 0 {
+            return false;
+        }
+        let _ = sec.vmos.release(sec.mm, sec.jobs, id);
+        self.settle_regions(sec.jobs);
+        true
+    }
+
+    /// Mark the region at `start` as made from a view of its VMO (STR7): the file's `outside` counts it (and `exec_out`, `write_out` as its permissions say) until the region goes, and a clone
+    /// of it that shares the VMO is counted too. Called with the space's lock held, right after the region was made and before any merge (a merge needs both halves to agree). `false`
+    /// (nothing changed, nothing counted) when no region starts there or its VMO has no content size.
+    pub fn set_viewed(&mut self, vmos: &mut Vmos, start: u64) -> bool {
+        let owner = self.owner;
+        let Some(r) = self.regions.get_mut(&start) else {
+            return false;
+        };
+        if r.shape.viewed() {
+            return true;
+        }
+        if !vmos.maps_set_view(r.vmo.id, (owner, start)) {
+            return false;
+        }
+        r.shape = r.shape.with_viewed(true);
+        true
     }
 
     /// The checks of `map_region_max` that need no region: the range (its end), the permissions, and the window onto the VMO. A frame of its own
@@ -12088,6 +12236,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             max_perms: r.max_perms.get(),
             grows: r.shape.grows(),
             written: r.shape.written(),
+            viewed: r.shape.viewed(),
         }
     }
 
@@ -12484,12 +12633,14 @@ impl<F: PageTableFormat> AddressSpace<F> {
         let mut koid = 0;
         let mut growsdown = false;
         let mut written = false;
+        let mut viewed = false;
         if let Some(low) = self.regions.get_mut(&start) {
             low.pages = lower_pages;
             low.gen = lower_gen;
             koid = low.koid; // (the upper half maps the same VMO object)
             growsdown = low.shape.grows(); // (and grows as the lower half does)
             written = low.shape.written(); // (and has been written as the lower half has)
+            viewed = low.shape.viewed(); // (and was made from a view as the lower half was: STR7, counted by its own entry)
         }
         self.regions
             .insert_reserved(
@@ -12505,7 +12656,9 @@ impl<F: PageTableFormat> AddressSpace<F> {
                     dying,
                     fam: vmos.family_key(),
                     held: 0,
-                    shape: Shape::new(vmos.is_large(vmo.id), growsdown).with_written(written),
+                    shape: Shape::new(vmos.is_large(vmo.id), growsdown)
+                        .with_written(written)
+                        .with_viewed(viewed),
                 },
             )
             .reserved();
@@ -12518,7 +12671,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 vmo_page + lower_pages,
                 perms.get().write,
             )
-            .with_exec(perms.get().exec),
+            .with_exec(perms.get().exec)
+            .with_view(viewed),
             self.meter,
         )
         .reserved(); // (`split_at` made the room, `vmos` is `&mut` from its `maps_reserve` to here, and nothing between touches this VMO's list)
@@ -12888,7 +13042,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 r.pages -= n;
                 r.vmo_page += n;
                 let moved = MapRef::new(r.pages, r.vmo_page, r.perms.get().write)
-                    .with_exec(r.perms.get().exec);
+                    .with_exec(r.perms.get().exec)
+                    .with_view(r.shape.viewed());
                 let (vmo, key) = (r.vmo, r.fam);
                 // (the region's start moves up inside its own gap: the same entry under a new key, which allocates nothing)
                 self.regions.rekey(&start, stop);
@@ -14055,17 +14210,21 @@ impl<F: PageTableFormat> AddressSpace<F> {
         (start, end, token): (u64, u64, u32),
         (vmo, koid, vmo_page, fam): (VmoRef, u64, u64, u64),
         (perms, max_perms): (Perms, Perms),
+        viewed: bool,
     ) -> Result<(), RegionError> {
         let pages = (end - start) / PAGE_SIZE;
         self.replace_drop_old_in(mem, (start, end, token), vmo);
         // (one section for the VMO's list and the region: the section of `replace_ready_in` ended since, and another mapping of this VMO may have used the room
         // it made, so the room is made again here, in the section that uses it. No memory refuses the swap *after* the old regions went: the range is then
         // unmapped, every list and count agree, and the new region's reference is given back)
-        let sec = mem.fam_keyed(vmo, fam);
+        let mut sec = mem.fam_keyed(vmo, fam);
         if sec.vmos.maps_reserve(vmo.id).is_err() {
             let _ = sec.vmos.release(sec.mm, sec.jobs, vmo.id);
             self.settle_regions(sec.jobs);
             return Err(RegionError::TooMany);
+        }
+        if viewed && self.view_refused(&mut sec, vmo.id) {
+            return Err(RegionError::NoSuchVmo);
         }
         let large = sec.vmos.is_large(vmo.id);
         self.swap_record(
@@ -14074,6 +14233,10 @@ impl<F: PageTableFormat> AddressSpace<F> {
             (vmo, koid, vmo_page, fam),
             (perms, max_perms),
         );
+        if viewed {
+            // (STR7: marked before the merge, in the section that made it)
+            self.set_viewed(sec.vmos, start);
+        }
         self.settle_regions(mem.ledger());
         self.merge_edges_in(mem, start, end);
         Ok(())

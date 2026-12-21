@@ -1256,7 +1256,7 @@ fn destroyed_vmos_and_processes_are_handed_back_for_cleanup_exactly_once() {
         .take_cleanups()
         .into_iter()
         .filter_map(|o| {
-            if let KObj::Vmo(id) = o {
+            if let KObj::Vmo(id, _) = o {
                 Some(id.id)
             } else {
                 None
@@ -1300,7 +1300,7 @@ fn destroyed_vmos_and_processes_are_handed_back_for_cleanup_exactly_once() {
         .take_cleanups()
         .into_iter()
         .filter_map(|o| {
-            if let KObj::Vmo(id) = o {
+            if let KObj::Vmo(id, _) = o {
                 Some(id.id)
             } else {
                 None

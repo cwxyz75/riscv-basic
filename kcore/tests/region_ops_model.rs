@@ -139,6 +139,7 @@ fn finish(
         (start, start + len, token),
         (vref, 0, vp, fam),
         (perms, max),
+        false,
     )
 }
 
@@ -994,6 +995,7 @@ fn a_replacement_never_leaves_the_vmos_list_without_the_owners_mapping_between_s
         (BASE, BASE + 2 * PAGE, token),
         (va, 0, 0, fam),
         (rw, rw),
+        false,
     )
     .unwrap();
     assert!(

@@ -286,7 +286,7 @@ pub fn vmo_of(
         Some(abi::info::kind::VMO),
         Rights::NONE,
         |o, _| match o {
-            KObj::Vmo(id) => Some(*id),
+            KObj::Vmo(id, _) => Some(*id),
             _ => None,
         },
     )?;

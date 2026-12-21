@@ -76,7 +76,7 @@ fn the_object_cap_refuses_both_constructors_and_makes_nothing() {
     let mut own_reg = kcore::ipc::KOwned::new();
     let mut reg = own_reg.cx();
     for i in 0..abi::limits::MAX_OBJECTS as u64 {
-        reg.create(KObj::Vmo(kcore::aspace::VmoRef { id: i, uid: i }));
+        reg.create(KObj::Vmo(kcore::aspace::VmoRef { id: i, uid: i }, 0));
     }
     assert_eq!(reg.live(), abi::limits::MAX_OBJECTS);
     let mut t = HandleTable::new(8);
@@ -112,7 +112,7 @@ fn the_object_cap_is_a_setting_and_the_tables_grow_to_meet_it() {
     let mut jobs = Jobs::new();
     let mut q = Quota::uncharged(&mut jobs);
     for i in 0..cap as u64 - 1 {
-        reg.create(KObj::Vmo(kcore::aspace::VmoRef { id: i, uid: i }));
+        reg.create(KObj::Vmo(kcore::aspace::VmoRef { id: i, uid: i }, 0));
     }
     assert!(vmo_object_create_with(
         &mut reg,
@@ -204,7 +204,7 @@ fn a_promised_object_counts_against_the_cap_until_it_is_made_or_given_back() {
     let mut own_reg = kcore::ipc::KOwned::new();
     let mut reg = own_reg.cx();
     for i in 0..4u64 {
-        reg.create(KObj::Vmo(kcore::aspace::VmoRef { id: i, uid: i }));
+        reg.create(KObj::Vmo(kcore::aspace::VmoRef { id: i, uid: i }, 0));
     }
     reg.set_caps(6, abi::limits::MAX_IPC_BYTES);
     let mut t = HandleTable::new(8);
@@ -229,7 +229,11 @@ fn a_promised_object_counts_against_the_cap_until_it_is_made_or_given_back() {
         Err(Status::NoMemory),
         "a constructor may not take a promised room"
     );
-    let o = reg.create_promised(p1, KObj::Vmo(kcore::aspace::VmoRef { id: 9, uid: 9 }), None);
+    let o = reg.create_promised(
+        p1,
+        KObj::Vmo(kcore::aspace::VmoRef { id: 9, uid: 9 }, 0),
+        None,
+    );
     assert!(reg.is_alive(o));
     assert_eq!((reg.live(), reg.promised()), (5, 1));
     reg.unpromise(p2);
@@ -245,4 +249,30 @@ fn a_promised_object_counts_against_the_cap_until_it_is_made_or_given_back() {
         .is_ok(),
         "the room given back is a constructor's again"
     );
+}
+
+/// STR7: `vmo_create_view`'s object is made by `vmo_object_create_flags`: at the object cap it is refused NO_MEMORY and makes nothing (the call undoes the count it took before).
+#[test]
+fn the_object_cap_refuses_a_view_and_makes_nothing() {
+    use kcore::ipc::{vmo_obj, vmo_object_create_flags, KObj};
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
+    for i in 0..abi::limits::MAX_OBJECTS as u64 {
+        reg.create(KObj::Vmo(kcore::aspace::VmoRef { id: i, uid: i }, 0));
+    }
+    let mut t = HandleTable::new(8);
+    let mut jobs = Jobs::new();
+    let mut q = Quota::uncharged(&mut jobs);
+    assert_eq!(
+        vmo_object_create_flags(
+            &mut reg,
+            &mut t,
+            (kcore::aspace::VmoRef { id: 1, uid: 1 }, vmo_obj::VIEW),
+            Rights::READ,
+            &mut q
+        ),
+        Err(Status::NoMemory)
+    );
+    assert_eq!(reg.live(), abi::limits::MAX_OBJECTS, "nothing was made");
+    assert_eq!(t.len(), 0, "and no handle either");
 }

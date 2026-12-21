@@ -903,6 +903,13 @@ pub mod sys {
             [vmo as usize, bytes as usize, 0, 0, 0, 0],
         )
     }
+    /// `vmo_create_view(vmo, rights, job) -> view` (STR7, ABI 27.3): a second object on the same VMO, its rights narrowed like a duplicate's; what the file's maker counts as held outside it. `job` 0 is the caller's own.
+    pub fn vmo_create_view(vmo: u64, rights: u64, job: u64) -> Ret {
+        syscall(
+            VMO_CREATE_VIEW,
+            [vmo as usize, rights as usize, job as usize, 0, 0, 0],
+        )
+    }
     /// `stream_create(vmo, flags, seek, job) -> stream` (STR1): a stream over a file VMO (`abi::stream::READ`, `WRITE`, `APPEND`), its offset at `seek`. `job` 0 is the caller's own.
     pub fn stream_create(vmo: u64, flags: u64, seek: u64, job: u64) -> Ret {
         syscall(

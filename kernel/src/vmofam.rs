@@ -32,8 +32,9 @@ use crate::kmem::{DirectMap, Held};
 use abi::status::Status;
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use kcore::aspace::{AddressSpace, PagerNeed, VmoRef, VmoTotals, Vmos};
+use kcore::aspace::{AddressSpace, Hold, PagerNeed, VmoRef, VmoTotals, Vmos};
 use kcore::frame::Pfn;
+use kcore::ipc;
 use kcore::job::{Jobs, JobsAt};
 use kcore::vmofam::{MemAccess, Sec};
 use kcore::Mm;
@@ -1653,5 +1654,44 @@ pub fn vmo_with_bytes(bytes: &[u8], job: kcore::job::JobId) -> Result<VmoRef, St
 pub fn release_vmo(id: VmoRef) {
     let mut mem = Session::call();
     let f = mem.fam(id);
+    let _ = f.vmos.release(f.mm, f.jobs, id.id);
+}
+
+/// Let the reference of a VMO object with `flags` (`ipc::vmo_obj`) go, **in the section that ends what the object counted** (STR7): a view's share of the file's `outside`, `exec_out` and
+/// `write_out` falls before the call that closed it returns, and the maker's object (SERVER) leaves the file without one. A frame of its own (KT13).
+#[inline(never)]
+pub fn release_vmo_object(id: VmoRef, flags: u8) {
+    let mut mem = Session::call();
+    let f = mem.fam(id);
+    if flags & ipc::vmo_obj::SERVER != 0 {
+        f.vmos.file_unclaim(id.id);
+    }
+    if flags & ipc::vmo_obj::VIEW != 0 {
+        f.vmos.file_out_drop(
+            id.id,
+            Hold {
+                exec: flags & ipc::vmo_obj::EXEC != 0,
+                write: flags & ipc::vmo_obj::WRITE != 0,
+            },
+        );
+    }
+    let _ = f.vmos.release(f.mm, f.jobs, id.id);
+}
+
+/// A holder outside the file's maker that held no reference of its own on the VMO ends (a read request made from a view, STR7). A frame of its own (KT13).
+#[inline(never)]
+pub fn end_hold(id: VmoRef, hold: Hold) {
+    let mut mem = Session::call();
+    mem.fam(id).vmos.file_out_drop(id.id, hold);
+}
+
+/// Let the reference of a stream go, with its share of the file's counts if it was made from a view (STR7: the same section). A frame of its own (KT13).
+#[inline(never)]
+pub fn release_vmo_held(id: VmoRef, hold: Option<Hold>) {
+    let mut mem = Session::call();
+    let f = mem.fam(id);
+    if let Some(h) = hold {
+        f.vmos.file_out_drop(id.id, h);
+    }
     let _ = f.vmos.release(f.mm, f.jobs, id.id);
 }

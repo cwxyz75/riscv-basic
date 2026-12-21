@@ -268,7 +268,7 @@ fn a_hot_close_credits_the_job_back_exactly() {
     let c = close_hot(&mut w, vm).unwrap();
     assert_eq!(
         c.vmo,
-        Some(kcore::aspace::VmoRef { id: 5, uid: 5 }),
+        Some((kcore::aspace::VmoRef { id: 5, uid: 5 }, 0)),
         "the VMO's store id is the caller's to release"
     );
     assert_eq!(usage(&w), before, "everything comes back, with no settle");
@@ -677,13 +677,16 @@ fn an_object_built_from_its_koid_keeps_it_beside_a_lock_free_creation() {
             given = Some(koid);
             other = Some(
                 shared
-                    .create(KObj::Vmo(kcore::aspace::VmoRef { id: 1, uid: 1 }), None)
+                    .create(KObj::Vmo(kcore::aspace::VmoRef { id: 1, uid: 1 }, 0), None)
                     .unwrap(),
             );
-            KObj::Vmo(kcore::aspace::VmoRef {
-                id: koid,
-                uid: koid,
-            })
+            KObj::Vmo(
+                kcore::aspace::VmoRef {
+                    id: koid,
+                    uid: koid,
+                },
+                0,
+            )
         },
         None,
     );

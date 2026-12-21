@@ -444,7 +444,7 @@ pub fn cleanup_keep(w: &mut World) {
         while let Some(o) = w.objs.cx().take_cleanup() {
             any = true;
             match o {
-                KObj::Vmo(id) => {
+                KObj::Vmo(id, _) => {
                     let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id.id);
                 }
                 KObj::Job(j) => {

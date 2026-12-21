@@ -1759,6 +1759,30 @@ pub(super) fn stream_create_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> R
     Ok((Some(made.0), None))
 }
 
+/// The first `vmo_set_content_size` of an object that is not a view makes it the maker of the file (STR7, `ksys::stream::claim_maker`): its claim in the file's record, its flags and the level
+/// NO_HOLDERS in one take of its `OBJ`. A frame of its own (KT13).
+#[inline(never)]
+pub(super) fn claim_maker_call(
+    cx: &mut super::call::CallCx,
+    made: (kcore::aspace::VmoRef, kcore::object::ObjId, u8),
+) {
+    call_section(cx, (false, Sp::None), |c| {
+        ksys::stream::claim_maker(&mut c.objs, &mut *c.mem, made)
+    });
+}
+
+/// `vmo_create_view(vmo, rights, job) -> view` (STR7, OD396), with no `OBJ0` (OMM3): the view's place in the file's counts and its reference in one section of the VMO's family, then its object and
+/// handle in one section of the caller's `HT` (nothing made on an error), then the maker's level settled under its `OBJ`. A frame of its own (KT13).
+#[inline(never)]
+pub(super) fn vmo_create_view_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
+    let made = call_section(cx, (true, Sp::None), |c| {
+        let handles = c.handles.ok_or(Status::BadState)?;
+        ksys::stream::create_view_in(&mut c.objs, (handles, c.job), &mut *c.mem, &a)
+    })
+    .map_err(|e| (e, None, None))?;
+    Ok((Some(made.0), None))
+}
+
 /// `stream_seek(stream, whence, offset) -> position` and `stream_set_flags(stream, flags)` (STR1): the stream's own words, changed in one section of its VMO's family. A frame of its
 /// own (KT13).
 #[inline(never)]

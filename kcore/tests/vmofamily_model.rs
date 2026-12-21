@@ -1214,3 +1214,197 @@ fn a_loggers_walk_names_the_spaces_that_lost_a_translation() {
     vmos.release(&mut mm, &mut jobs, c.id).unwrap();
     vmos.release(&mut mm, &mut jobs, src.id).unwrap();
 }
+
+/// STR7: a file's counts of the holders outside its maker (`outside`, `exec_out`, `write_out`) against a recount from the things that hold it (the views and streams a list keeps, the regions
+/// `regions_info` shows, the PRIVATE children made from a view), after random views, maps, splits (unmap and protect of part of a region), merges, children and closes; and the note the last
+/// close leaves: one per change of the count to 0, none otherwise, and none once the maker is gone.
+#[test]
+fn a_files_outside_counts_equal_a_recount_of_its_holders() {
+    use kcore::aspace::{FileAt, Hold};
+    use kcore::object::ObjId;
+    for seed in 1..=40u64 {
+        let mut rng = Rng::new(0x57_0007 + seed);
+        let mut mm = Mm {
+            db: FrameDb::new(4000, 500),
+            mem: FakeMem::default(),
+        };
+        let mut vmos = Vmos::new();
+        let mut jobs = Jobs::new();
+        let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+        let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+        const WIN: u64 = 24;
+        const VPAGES: u64 = 8;
+        vmos.reserve_one().unwrap();
+        let file = vmos
+            .create_in(&mut jobs, VPAGES, job, vmos.host_uids(1))
+            .unwrap();
+        let mut at = FileAt::NEW;
+        assert!(vmos
+            .set_content_size_step(&mut mm, &mut jobs, file.id, VPAGES * PAGE, 1, &mut at)
+            .unwrap());
+        let maker = ObjId::from_words([7, 0]).unwrap();
+        let mut claimed = false;
+        // (views and streams: what each was counted with)
+        let mut holds: Vec<Hold> = Vec::new();
+        let mut children: Vec<u64> = Vec::new();
+        for step in 0..400 {
+            let ctx = format!("seed {seed} step {step}");
+            let before = vmos.file_outside(file.id).unwrap();
+            let s = rng.below(WIN);
+            let n = 1 + rng.below((WIN - s).min(6));
+            match rng.below(10) {
+                0 if holds.len() < 12 => {
+                    let h = Hold {
+                        exec: rng.chance(30),
+                        write: rng.chance(50),
+                    };
+                    assert!(vmos.file_out_add(file.id, h), "{ctx}");
+                    holds.push(h);
+                }
+                1 | 2 if !holds.is_empty() => {
+                    let h = holds.swap_remove(rng.below(holds.len() as u64) as usize);
+                    vmos.file_out_drop(file.id, h);
+                }
+                3 | 4 => {
+                    // a mapping, from a view or not
+                    let exec = rng.chance(25);
+                    let perms = Perms {
+                        user: true,
+                        read: true,
+                        write: !exec && rng.chance(50),
+                        exec,
+                    };
+                    let vp = rng.below(VPAGES - n.min(VPAGES) + 1);
+                    let free = (s..s + n).all(|p| {
+                        a.regions_info().iter().all(|r| {
+                            p < (r.start - BASE) / PAGE || p >= (r.start - BASE) / PAGE + r.pages
+                        })
+                    });
+                    if n <= VPAGES && free {
+                        let vr = vmos.vr(file.id);
+                        a.map_region_max(&mut vmos, BASE + s * PAGE, n, vr, vp, perms, perms)
+                            .unwrap();
+                        if rng.chance(70) {
+                            assert!(a.set_viewed(&mut vmos, BASE + s * PAGE), "{ctx}");
+                        }
+                        a.merge_near(
+                            &mut mm,
+                            &mut vmos,
+                            &mut jobs,
+                            BASE + s * PAGE,
+                            BASE + (s + n) * PAGE,
+                        );
+                    }
+                }
+                5 => {
+                    a.unmap_range(&mut mm, &mut vmos, &mut jobs, BASE + s * PAGE, n * PAGE)
+                        .unwrap();
+                }
+                6 => {
+                    let want = Perms {
+                        user: true,
+                        read: true,
+                        write: rng.chance(50),
+                        exec: false,
+                    };
+                    let _ = a.protect_range(
+                        &mut mm,
+                        &mut vmos,
+                        &mut jobs,
+                        BASE + s * PAGE,
+                        n * PAGE,
+                        want,
+                    );
+                }
+                7 if children.len() < 6 && vmos.reserve_n(2).is_ok() => {
+                    if let Ok(c) = vmos.child_prepare(
+                        &mut jobs,
+                        file.id,
+                        0,
+                        VPAGES,
+                        job,
+                        ChildMode::Private,
+                        vmos.host_uids(1),
+                    ) {
+                        vmos.child_attach(&mut jobs, c.id, file.id, 0, VPAGES, ChildMode::Private);
+                        // (a child made from a view is counted; a child made from the maker's own object is not)
+                        if rng.chance(70) {
+                            assert!(vmos.child_outside(c.id, file.id), "{ctx}");
+                            assert!(!vmos.child_outside(c.id, file.id), "{ctx}: once");
+                            children.push(c.id);
+                        } else {
+                            vmos.release(&mut mm, &mut jobs, c.id).unwrap();
+                        }
+                    }
+                }
+                8 if !children.is_empty() => {
+                    let c = children.swap_remove(rng.below(children.len() as u64) as usize);
+                    vmos.release(&mut mm, &mut jobs, c).unwrap();
+                    while vmos.drain_dying(&mut mm, &mut jobs, 16) {}
+                }
+                _ if !claimed && step > 20 => {
+                    claimed = vmos.file_claim(file.id, maker);
+                    assert!(claimed, "{ctx}");
+                    // (a claim with nothing outside is settled by the claimer: no note)
+                }
+                _ => {}
+            }
+            let regions: Vec<_> = a
+                .regions_info()
+                .into_iter()
+                .filter(|r| r.viewed && r.vmo.id == file.id)
+                .collect();
+            let (mut out, mut ex, mut wr) = (0u32, 0u32, 0u32);
+            for h in &holds {
+                out += 1;
+                ex += u32::from(h.exec);
+                wr += u32::from(h.write);
+            }
+            for r in &regions {
+                out += 1;
+                ex += u32::from(r.perms.exec);
+                wr += u32::from(r.perms.write);
+            }
+            out += children.len() as u32;
+            assert_eq!(
+                vmos.file_counts(file.id),
+                Some((out, ex, wr)),
+                "{ctx}: the counts against a recount of the holders"
+            );
+            let mut notes = 0;
+            while let Some((v, o)) = vmos.take_holders() {
+                assert_eq!((v.id, o), (file.id, maker), "{ctx}");
+                notes += 1;
+            }
+            if claimed && before > 0 && out == 0 {
+                assert_eq!(
+                    notes, 1,
+                    "{ctx}: the close that ended the last holder leaves one note"
+                );
+            } else {
+                assert!(notes <= 1, "{ctx}: at most one note");
+                if before == 0 || out > 0 {
+                    assert_eq!(notes, 0, "{ctx}: no note unless the last holder went");
+                }
+            }
+        }
+        for h in holds.drain(..) {
+            vmos.file_out_drop(file.id, h);
+        }
+        a.unmap_range(&mut mm, &mut vmos, &mut jobs, BASE, WIN * PAGE)
+            .unwrap();
+        for c in children.drain(..) {
+            vmos.release(&mut mm, &mut jobs, c).unwrap();
+        }
+        while vmos.drain_dying(&mut mm, &mut jobs, 16) {}
+        assert_eq!(
+            vmos.file_counts(file.id),
+            Some((0, 0, 0)),
+            "seed {seed}: all given back"
+        );
+        vmos.file_unclaim(file.id);
+        assert!(vmos.take_holders().is_none());
+        vmos.release(&mut mm, &mut jobs, file.id).unwrap();
+        while vmos.drain_dying(&mut mm, &mut jobs, 16) {}
+    }
+}

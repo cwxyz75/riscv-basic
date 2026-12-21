@@ -1411,6 +1411,278 @@ pub fn a_read_waiting_for_the_seek_hold_is_interrupted() -> Outcome {
     Ok(())
 }
 
+// ---- STR7: what a file's maker hears of its holders (`vmo_create_view`, NO_HOLDERS) ----
+
+/// A view of `v` with the source's rights, charged to the caller's job.
+fn view(v: u64) -> Result<u64, Detail> {
+    Ok(ok(
+        sys::vmo_create_view(v, u64::from(Rights::SAME.0), 0),
+        "vmo_create_view",
+    )?
+    .a1 as u64)
+}
+
+/// Whether the level NO_HOLDERS is up on `v` (read now).
+fn level(v: u64) -> bool {
+    sys::object_signals(v).a1 as u32 & sig::NO_HOLDERS != 0
+}
+
+/// Wait for the level to be up on `v`: the maker's wait on its own object, which a worker raises after the last close.
+fn hears(v: u64, what: &str) -> Outcome {
+    let r = wait_signal(v, sig::NO_HOLDERS, 5000, what)?;
+    ensure!(
+        r.a1 as u32 & sig::NO_HOLDERS != 0,
+        "NO_HOLDERS is up: {what}"
+    );
+    Ok(())
+}
+
+/// The three counts of the VMO topic: (`outside`, `exec_out`, `write_out`).
+fn counts(v: u64) -> Result<(u64, u64, u64), Detail> {
+    let i = vmo_info(v)?;
+    Ok((i.outside, i.exec_out, i.write_out))
+}
+
+/// A file server hears when the last client handle goes: the maker's object has the level up while nothing outside holds the file; a view, a stream made from it and a PRIVATE child
+/// each take it down, and it is up again, and the wait ends, after the last of them is closed. `exec_out` and `write_out` are exact when the closing call returns.
+pub fn a_file_server_hears_when_the_last_client_handle_goes() -> Outcome {
+    let v = file(2, true, 100)?;
+    ensure!(level(v), "a file nobody holds shows NO_HOLDERS");
+    ensure_eq!(counts(v)?, (0, 0, 0), "no holder yet");
+    // (a view, rights as the source's: it can write, it cannot execute: the source had no EXECUTE either)
+    let a = view(v)?;
+    ensure!(
+        !level(v),
+        "a view takes the level down in the call that makes it"
+    );
+    // (the handle `vmo_create` makes has EXECUTE, so a view made with the source's rights has it too)
+    ensure_eq!(
+        counts(v)?,
+        (1, 1, 1),
+        "the view is counted, with what it can do"
+    );
+    // (a read-only view: counted, not as a writer)
+    let ro = ok(
+        sys::vmo_create_view(
+            v,
+            u64::from(Rights::READ.0 | Rights::DUPLICATE.0 | Rights::INSPECT.0),
+            0,
+        ),
+        "a read-only view",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        counts(v)?,
+        (2, 1, 1),
+        "two views, one writer, one that can execute"
+    );
+    let s = stream(a, ast::READ | ast::WRITE)?;
+    ensure_eq!(counts(v)?, (3, 1, 2), "a stream made from a view");
+    // (a stream made from the maker's own object is not outside: it is the maker's)
+    let own = stream(v, ast::READ)?;
+    ensure_eq!(counts(v)?.0, 3, "the maker's own stream is not counted");
+    let child = ok(
+        sys::vmo_create_child(ro, 0, 4096, 0, rt::abi::child_flags::PRIVATE),
+        "a PRIVATE child of a view",
+    )?
+    .a1 as u64;
+    ensure_eq!(counts(v)?.0, 4, "a PRIVATE child of a view is counted");
+    sys::handle_close(a);
+    ensure_eq!(
+        counts(v)?.0,
+        3,
+        "closing a view does not close its stream: the stream holds the VMO, and counts itself"
+    );
+    sys::handle_close(s);
+    sys::handle_close(ro);
+    ensure_eq!(counts(v)?, (1, 0, 0), "only the child holds");
+    ensure!(!level(v), "the child still holds the file");
+    sys::handle_close(child);
+    ensure_eq!(
+        counts(v)?,
+        (0, 0, 0),
+        "the last close gave every count back before it returned"
+    );
+    hears(v, "the last client handle went")?;
+    sys::handle_close(own);
+    Ok(())
+}
+
+/// A mapping alone keeps a file held: the view is closed and the mapping stays, so the file is held; the unmap is the last holder going, and the maker hears it. A mapping of an executable view
+/// is counted in `exec_out` until it goes, and a writable one in `write_out`.
+pub fn a_mapping_alone_keeps_a_file_held() -> Outcome {
+    let v = file(2, true, 4096)?;
+    let w = view(v)?;
+    let at = ok(
+        sys::process_map_anywhere(me()?, w, 0, 4096, PF_R | PF_W),
+        "map through the view",
+    )?
+    .a1 as u64;
+    sys::handle_close(w);
+    ensure_eq!(
+        counts(v)?,
+        (1, 0, 1),
+        "the mapping holds the file after its view is closed"
+    );
+    ensure!(!level(v), "a mapping alone keeps the file held");
+    // (part of it unmapped: a split is one region more, and both halves are counted until the rest goes)
+    let w2 = view(v)?;
+    let at2 = ok(
+        sys::process_map_anywhere(me()?, w2, 0, 2 * 4096, PF_R),
+        "a read-only mapping of two pages through another view",
+    )?
+    .a1 as u64;
+    sys::handle_close(w2);
+    ensure_eq!(counts(v)?, (2, 0, 1), "two mappings");
+    ok(
+        sys::process_unmap_range(me()?, at2 + 4096, 4096),
+        "unmap the second page",
+    )?;
+    ensure_eq!(counts(v)?, (2, 0, 1), "a split mapping is still one holder");
+    ok(sys::process_unmap(me()?, at2), "unmap the first")?;
+    ensure_eq!(counts(v)?, (1, 0, 1), "the second mapping gone");
+    ensure!(!level(v), "one mapping still holds the file");
+    ok(sys::process_unmap(me()?, at), "unmap the last")?;
+    ensure_eq!(
+        counts(v)?,
+        (0, 0, 0),
+        "the unmap gave the last count back before it returned"
+    );
+    hears(v, "the last mapping went")?;
+    // (a mapping through the maker's own object is not outside)
+    let own = ok(
+        sys::process_map_anywhere(me()?, v, 0, 4096, PF_R),
+        "map through the maker's own object",
+    )?
+    .a1 as u64;
+    ensure_eq!(counts(v)?.0, 0, "the maker's own mapping is not counted");
+    ensure!(level(v), "the level stays up over it");
+    ok(sys::process_unmap(me()?, own), "unmap it")?;
+    Ok(())
+}
+
+/// A killed client's holds are given back: a never-started process is given a copy of the table, with views, a stream and a mapping through a view in it; it is killed, and the maker hears
+/// it once the teardown has closed them.
+pub fn a_killed_clients_holds_are_given_back() -> Outcome {
+    let v = file(1, true, 100)?;
+    let a = view(v)?;
+    let s = stream(a, ast::READ)?;
+    let m = ok(
+        sys::process_map_anywhere(me()?, a, 0, 4096, PF_R),
+        "map through a view",
+    )?
+    .a1 as u64;
+    let p = proc_create()?;
+    let src = me()?;
+    ok(
+        sys::process_clone_handles(src, p),
+        "give the child a copy of the table",
+    )?;
+    sys::handle_close(src);
+    // (ours closed and unmapped: what the child holds is the holder now, a copy of every handle)
+    sys::handle_close(a);
+    sys::handle_close(s);
+    ok(sys::process_unmap(me()?, m), "unmap ours")?;
+    let held = counts(v)?;
+    ensure!(
+        held.0 >= 2,
+        "the child's copies hold the file ({} outside)",
+        held.0
+    );
+    ensure!(!level(v), "the child holds the file");
+    ok(sys::process_kill(p, 5), "kill the child")?;
+    wait_ended(p, 20_000)?;
+    sys::handle_close(p);
+    hears(v, "the killed client's holds were given back")?;
+    ensure_eq!(counts(v)?, (0, 0, 0), "nothing held after the kill");
+    Ok(())
+}
+
+/// A view made after the signal lowers it: the maker has heard the last go and not closed yet; a new view takes the level down at once, before the call returns, and the maker's wait is
+/// armed again (it hears the second last close, and the level it saw before is not a stale one).
+pub fn a_view_made_after_the_signal_lowers_it() -> Outcome {
+    let v = file(1, true, 100)?;
+    for round in 0..20 {
+        let a = view(v)?;
+        ensure!(
+            !level(v),
+            "round {round}: the view lowered the level in its own call"
+        );
+        sys::handle_close(a);
+        hears(v, "the last close")?;
+        let b = view(v)?;
+        ensure!(
+            !level(v),
+            "round {round}: a view made after the signal lowers it"
+        );
+        sys::handle_close(b);
+        hears(v, "the second last close")?;
+    }
+    // (the maker's own handle closed while holders remain: the file keeps them, nobody is told: no maker)
+    let c = view(v)?;
+    sys::handle_close(v);
+    ensure_eq!(counts(c)?.0, 1, "the view still holds the file");
+    sys::handle_close(c);
+    Ok(())
+}
+
+/// `vmo_create_view`'s argument checks, in the order of SYSCALLS.md.
+pub fn vmo_create_view_checks_its_arguments() -> Outcome {
+    let v = file(1, true, 100)?;
+    ensure_eq!(
+        st(sys::vmo_create_view(
+            0xdead_0000,
+            u64::from(Rights::SAME.0),
+            0
+        )),
+        Some(S::BadHandle),
+        "a handle that is not there"
+    );
+    let e = event()?;
+    ensure_eq!(
+        st(sys::vmo_create_view(e, u64::from(Rights::SAME.0), 0)),
+        Some(S::WrongType),
+        "an event"
+    );
+    let plain = weaker(v, Rights::READ.0 | Rights::WRITE.0)?;
+    ensure_eq!(
+        st(sys::vmo_create_view(plain, u64::from(Rights::SAME.0), 0)),
+        Some(S::AccessDenied),
+        "a handle with no DUPLICATE"
+    );
+    let ro = weaker(v, Rights::READ.0 | Rights::DUPLICATE.0)?;
+    ensure_eq!(
+        st(sys::vmo_create_view(
+            ro,
+            u64::from(Rights::READ.0 | Rights::WRITE.0),
+            0
+        )),
+        Some(S::AccessDenied),
+        "rights the handle lacks"
+    );
+    ensure_eq!(
+        st(sys::vmo_create_view(v, 1 << 21, 0)),
+        Some(S::InvalidArgs),
+        "a bit no VMO handle has"
+    );
+    let bare = ok(sys::vmo_create(1), "a VMO with no content size")?.a1 as u64;
+    ensure_eq!(
+        st(sys::vmo_create_view(bare, u64::from(Rights::SAME.0), 0)),
+        Some(S::BadState),
+        "a VMO that is not a file"
+    );
+    let root = root_job()?;
+    let tight = job_kb(root, u64::MAX, u64::MAX, 64, 16)?;
+    ensure_eq!(
+        st(sys::vmo_create_view(v, u64::from(Rights::SAME.0), tight)),
+        Some(S::Quota),
+        "a job that cannot pay for the object"
+    );
+    ensure_eq!(counts(v)?, (0, 0, 0), "nothing was counted by the refusals");
+    ensure!(level(v), "the level did not move");
+    Ok(())
+}
+
 // ---- STR3: file VMOs a pager made (`pager_create_vmo` with FILE): the end of the file, the old tail page, the cut.
 
 const FP_KEY: u64 = 0x33;

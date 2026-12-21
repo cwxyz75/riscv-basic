@@ -79,6 +79,15 @@ pub trait Env {
     fn raise_readable(&mut self, obj: ObjId) {
         let _ = obj;
     }
+    /// The flags of the VMO object `obj`, changed by `f` under the object's `OBJ` and its word settled in the same take (`ipc::vmo_flags_settled`, STR7): the level NO_HOLDERS of a file's
+    /// maker, read from the file's count in a section of its family opened inside `f`. An object that is gone names nothing and `f` does not run. No lock held by the caller.
+    fn settle_flags(&mut self, obj: ObjId, f: &mut dyn FnMut(&mut u8) -> bool) {
+        let _ = (obj, f);
+        debug_assert!(
+            false,
+            "an env that settles no VMO object was handed a note for one"
+        );
+    }
     /// The ledger (a job's list of pagers is under that job's lock, taken alone).
     fn jobs(&mut self) -> &mut dyn JobsAt;
     /// A preemption point between two batches of a long walk (KW1: no lock held; the kernel passes `irq::window()`).
@@ -2083,6 +2092,22 @@ pub fn pager_vmo_gone<E: Env + ?Sized>(env: &mut E, uid: u64, pager: ObjId) {
     );
 }
 
+/// The memory worker's settle of a file's NO_HOLDERS (STR7): under the maker's `OBJ`, the count is read again (a section of the file's family, inside the take: `OBJ` before `VMO`) and the
+/// level is made to match it, whatever the note said. The note's bit was cleared when it was taken, so the next last end posts another. A maker that is gone names nothing.
+#[inline(never)]
+pub fn holders_settle<M: PhysMem, E: Env + ?Sized>(
+    env: &mut E,
+    mem: &mut dyn MemAccess<M>,
+    vmo: kcore::aspace::VmoRef,
+    maker: ObjId,
+) {
+    env.settle_flags(maker, &mut |fl| {
+        let n = mem.fam(vmo).vmos.file_outside(vmo.id);
+        mem.end();
+        kcore::holders::settle(fl, || n, true)
+    });
+}
+
 /// The bytes of the header a file VMO's `pager_query_dirty` answer begins with (STR3): the content size and the time it last changed, two little-endian words.
 const DIRTY_HEADER_BYTES: usize = abi::pager::DIRTY_HEADER_BYTES;
 
@@ -2293,6 +2318,8 @@ pub fn pager_send_notices<M: PhysMem, E: Env + ?Sized>(env: &mut E, mem: &mut dy
 /// What the notice queue's consumer found owing: a pager VMO that went (its waits are to end), or a dirty notice (and the pager's object to write it to).
 pub enum Owed {
     Gone(u64, ObjId),
+    /// A file whose last holder outside its maker ended (STR7): the VMO and its maker's object, whose level NO_HOLDERS is to be settled.
+    Holders(kcore::aspace::VmoRef, ObjId),
     Dirty(kcore::aspace::DirtyNotice, Option<ObjId>),
     /// A family was queued but nothing is owed now (a notice that was written or shrunk away meanwhile).
     Nothing,
@@ -2304,6 +2331,8 @@ pub fn pager_take_owed<M: PhysMem>(mem: &mut dyn MemAccess<M>) -> Option<Owed> {
     let f = mem.notices()?;
     let owed = if let Some((uid, pager)) = f.vmos.take_gone() {
         Owed::Gone(uid, pager)
+    } else if let Some((vmo, maker)) = f.vmos.take_holders() {
+        Owed::Holders(vmo, maker)
     } else if let Some(n) = f.vmos.take_notice() {
         let obj = f.vmos.pager_of(n.vmo.id).and_then(|t| t.2);
         Owed::Dirty(n, obj)
@@ -2324,6 +2353,7 @@ pub fn pager_tell<M: PhysMem, E: Env + ?Sized>(
 ) {
     match owed {
         Owed::Gone(uid, pager) => pager_vmo_gone(env, uid, pager),
+        Owed::Holders(vmo, maker) => holders_settle(env, mem, vmo, maker),
         Owed::Nothing => {}
         Owed::Dirty(n, obj) => {
             let end = obj.and_then(|o| {
@@ -2739,6 +2769,12 @@ impl Env for HostEnv {
     fn raise_readable(&mut self, obj: ObjId) {
         let mut objs = Kobjs::new(&self.reg, &mut self.sec);
         ipc::read_request_done(&mut objs.view(), obj);
+        objs.answer().clear();
+    }
+
+    fn settle_flags(&mut self, obj: ObjId, f: &mut dyn FnMut(&mut u8) -> bool) {
+        let mut objs = Kobjs::new(&self.reg, &mut self.sec);
+        ipc::vmo_flags_settled(&mut objs.view(), obj, |fl| f(fl));
         objs.answer().clear();
     }
 
