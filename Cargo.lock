@@ -150,6 +150,7 @@ dependencies = [
  "dhcp",
  "doofs",
  "falloc",
+ "fileserver",
  "fsfmt",
  "kshared",
  "memfs",
@@ -263,6 +264,19 @@ dependencies = [
 [[package]]
 name = "fdtable"
 version = "0.1.0"
+
+[[package]]
+name = "fileserver"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "failalloc",
+ "falloc",
+ "memfs",
+ "proto",
+ "rt",
+ "svc",
+]
 
 [[package]]
 name = "find-msvc-tools"

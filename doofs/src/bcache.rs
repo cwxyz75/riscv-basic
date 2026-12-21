@@ -10,6 +10,11 @@
 //! ([`fsfmt::Device::commit_point`]: a transaction kept, a reply about to go) a later miss waits instead. So the caller has one
 //! rule: after a miss, say nothing and change nothing ([`fsfmt::Device::missed`]).
 //!
+//! **A completion runs the one request that waited for it.** [`Suspended`] keeps a parked request under an id, and the device keeps, for each
+//! block being read, the ids that wait for it: when that block's read ends (whatever its outcome) the waiters are put on a ready list, and
+//! [`Suspended::take_ready`] takes the front of it. A request whose block was not being read (no room for the read) waits for the next read to
+//! end, one request per read that ends, or for the disk to be idle. Nothing walks the parked requests.
+//!
 //! A request that has been run [`MAX_RESTARTS`] times (a scan of many uncached blocks, or a cache too small for it) waits on its
 //! misses, so it always ends.
 //!
@@ -93,6 +98,12 @@ pub struct CachedDevice<D: Disk> {
     ended: u64,
     may_miss: bool,
     missed: Option<u64>,
+    /// The parked requests (ids of a [`Suspended`]) that wait for a block being read, by block.
+    watchers: BTreeMap<u64, VecDeque<u64>>,
+    /// Those whose block was not being read, so a read could not be started for them: one is woken for each read that ends.
+    no_room: VecDeque<u64>,
+    /// Those that may run again, in the order they became ready.
+    woken: VecDeque<u64>,
 }
 
 impl<D: Disk> CachedDevice<D> {
@@ -110,6 +121,9 @@ impl<D: Disk> CachedDevice<D> {
             ended: 0,
             may_miss: false,
             missed: None,
+            watchers: BTreeMap::new(),
+            no_room: VecDeque::new(),
+            woken: VecDeque::new(),
         }
     }
 
@@ -189,11 +203,16 @@ impl<D: Disk> CachedDevice<D> {
     fn complete(&mut self) -> bool {
         let (pending, failed) = (&mut self.pending, &mut self.failed);
         let alone = &mut self.alone;
+        let (watchers, woken) = (&mut self.watchers, &mut self.woken);
         let (blocks, lru, tick, cap) = (&mut self.blocks, &mut self.lru, &mut self.tick, self.cap);
         let got = self.disk.completion(&mut |addr, data| {
             let Some(p) = pending.remove(&addr) else {
                 return;
             };
+            // (whatever the outcome, those that waited for this block can run again)
+            if let Some(ids) = watchers.remove(&addr) {
+                woken.extend(ids);
+            }
             match data {
                 _ if p.stale => {}
                 Ok(data) => {
@@ -211,7 +230,33 @@ impl<D: Disk> CachedDevice<D> {
             }
         });
         self.ended += u64::from(got);
+        if got {
+            // (a read has ended: room for one request that could not start its read)
+            if let Some(id) = self.no_room.pop_front() {
+                self.woken.push_back(id);
+            }
+        }
         got
+    }
+
+    /// Park the request `id` that waits as `w` says: with the block's read, or for the next read to end, or as ready at once.
+    fn register(&mut self, id: u64, w: &Wait) {
+        if self.pending.contains_key(&w.addr) {
+            self.watchers.entry(w.addr).or_default().push_back(id);
+        } else if self.ready(w) {
+            self.woken.push_back(id);
+        } else {
+            self.no_room.push_back(id);
+        }
+    }
+
+    /// With nothing being read no read will end to wake a request that waits for room: one of them runs.
+    fn wake_stranded(&mut self) {
+        if self.woken.is_empty() && self.pending.is_empty() {
+            if let Some(id) = self.no_room.pop_front() {
+                self.woken.push_back(id);
+            }
+        }
     }
 
     fn start(&mut self, addr: u64, count: usize, hint: bool) -> Result<bool, DevError> {
@@ -403,40 +448,60 @@ impl<D: Disk> Device for CachedDevice<D> {
     }
 }
 
-/// The requests that wait for a block, in the order they were parked.
+/// The requests that wait for a block, each under an id; the device says which may run ([`CachedDevice`]'s ready list).
 pub struct Suspended<T> {
-    list: VecDeque<(Wait, T)>,
+    items: BTreeMap<u64, (Wait, T)>,
+    next: u64,
+    examined: u64,
 }
 
 impl<T> Default for Suspended<T> {
     fn default() -> Suspended<T> {
         Suspended {
-            list: VecDeque::new(),
+            items: BTreeMap::new(),
+            next: 0,
+            examined: 0,
         }
     }
 }
 
 impl<T> Suspended<T> {
-    pub fn push(&mut self, wait: Wait, work: T) {
-        self.list.push_back((wait, work));
+    /// Park `work`, which waits as `wait` (the result of [`CachedDevice::end`] on `dev`) says.
+    pub fn push<D: Disk>(&mut self, dev: &mut CachedDevice<D>, wait: Wait, work: T) {
+        let id = self.next;
+        self.next += 1;
+        dev.register(id, &wait);
+        self.items.insert(id, (wait, work));
     }
 
     pub fn len(&self) -> usize {
-        self.list.len()
+        self.items.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.list.is_empty()
+        self.items.is_empty()
+    }
+
+    /// How many parked requests `take_ready` has looked at in all: one for each it returned.
+    pub fn examined(&self) -> u64 {
+        self.examined
     }
 
     /// Is there one that may run?
-    pub fn any_ready<D: Disk>(&self, dev: &CachedDevice<D>) -> bool {
-        self.list.iter().any(|(w, _)| dev.ready(w))
+    pub fn any_ready<D: Disk>(&self, dev: &mut CachedDevice<D>) -> bool {
+        dev.wake_stranded();
+        !dev.woken.is_empty()
     }
 
-    /// Take the oldest request whose block is here (or has failed).
-    pub fn take_ready<D: Disk>(&mut self, dev: &CachedDevice<D>) -> Option<(Wait, T)> {
-        let i = self.list.iter().position(|(w, _)| dev.ready(w))?;
-        self.list.remove(i)
+    /// Take the request that became ready first (its block is here, or has failed).
+    pub fn take_ready<D: Disk>(&mut self, dev: &mut CachedDevice<D>) -> Option<(Wait, T)> {
+        dev.wake_stranded();
+        while let Some(id) = dev.woken.pop_front() {
+            self.examined += 1;
+            if let Some(x) = self.items.remove(&id) {
+                return Some(x);
+            }
+        }
+        None
     }
 }

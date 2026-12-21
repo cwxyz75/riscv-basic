@@ -157,7 +157,7 @@ jobs:
         run: rustup toolchain install
       - name: Warnings are errors (OD405)
         run: sh scripts/ci_deny_warnings.sh
-      - run: cargo test -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p waitcore -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64
+      - run: cargo test -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p waitcore -p doofs -p doofs-tools -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64
       - name: The transcripts of the C library's waiting programs (ctest epoll, pollmany, children, limits) are what this Linux host prints
         run: python3 scripts/posix_tests.py --wait-self-test
       - name: Check the demo pictures against the independent renderer
