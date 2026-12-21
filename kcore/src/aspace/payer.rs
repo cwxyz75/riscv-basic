@@ -71,7 +71,7 @@ impl Vmo {
         }
         if let Some(u) = self.committed.take_payer(page) {
             give_up_taken(jobs.ledger(), u);
-            // (a step takes at most `RANGE_STEP` pages, so the count is far below the field's range)
+            // (a step takes at most `RANGE_STEP` pages, so the count is far below the field's range, see the assertion below)
             self.holder.elsewhere = self.holder.elsewhere.saturating_add(1);
         }
     }
@@ -234,7 +234,8 @@ impl Vmos {
     #[inline(never)]
     fn make_block(jobs: &mut dyn JobsAt, actor: JobId) -> Result<PayerBlock, VmoError> {
         let l = jobs.ledger();
-        l.charge(actor, Resource::KernelBytes, PAYER_BYTES)
+        // (not counted as a charge of a fault: a store's fault may have to make the block, `Jobs::charge_unnoted`)
+        l.charge_unnoted(actor, Resource::KernelBytes, PAYER_BYTES)
             .map_err(Self::refusal)?;
         let Ok(block) = PayerBlock::try_new([0u32; CHUNK as usize]) else {
             l.credit(actor, Resource::KernelBytes, PAYER_BYTES);
@@ -254,14 +255,48 @@ impl Vmos {
         moves: &[Move],
         actor: JobId,
     ) -> Result<(), VmoError> {
+        // (all the transfers first; a refusal gives the earlier ones back, so that the file and the ledger are as they were: V2)
+        let mut done = 0usize;
+        let mut failed = None;
+        for &(cur, _, count) in moves {
+            let from = self.vmo(id).ok_or(VmoError::Gone)?.payer_job(cur);
+            match jobs.ledger().transfer(from, actor, count) {
+                Ok(()) => done = done.saturating_add(1),
+                Err(e) => {
+                    failed = Some(Self::refusal(e));
+                    break;
+                }
+            }
+        }
+        let mut kept = done;
+        if failed.is_some() {
+            // (best effort, last run first: a run whose way back is refused, because the old payer's job filled up meanwhile, stays with the writer with every run before it, recorded: a legal state)
+            kept = 0;
+            for (k, &(cur, _, count)) in moves.iter().enumerate().take(done).rev() {
+                let from = self.vmo(id).ok_or(VmoError::Gone)?.payer_job(cur);
+                if jobs.ledger().transfer(actor, from, count).is_err() {
+                    kept = k.saturating_add(1);
+                    break;
+                }
+            }
+        }
+        self.record_moves(jobs, id, moves.get(..kept).unwrap_or(moves), actor)?;
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// The runs of `moves` have been transferred: their pages are recorded as the writer's (the entry a page had gives its use back, the writer's is taken, and a page the VMO's own job pays for
+    /// again has no entry and, if it was the block's last, no block). A frame of its own (KT13).
+    #[inline(never)]
+    fn record_moves(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        moves: &[Move],
+        actor: JobId,
+    ) -> Result<(), VmoError> {
+        let to = self.vmo(id).ok_or(VmoError::Gone)?.payer_entry(actor);
         for &(cur, page, count) in moves {
-            let (from, to) = {
-                let v = self.vmo(id).ok_or(VmoError::Gone)?;
-                (v.payer_job(cur), v.payer_entry(actor))
-            };
-            jobs.ledger()
-                .transfer(from, actor, count)
-                .map_err(Self::refusal)?;
+            let from = self.vmo(id).ok_or(VmoError::Gone)?.payer_job(cur);
             let mut v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
             let l = jobs.ledger();
             for p in page..page.saturating_add(count) {
@@ -296,7 +331,7 @@ impl Vmos {
             let page = first.saturating_add(i as u64);
             if !self
                 .vmo(id)
-                .is_some_and(|v| kind_at(v, plan, (first, i)) == Kind::Fresh)
+                .is_some_and(|v| v.is_file_pager() && kind_at(v, plan, (first, i)) == Kind::Fresh)
             {
                 continue;
             }
@@ -356,10 +391,13 @@ impl Vmos {
             let from = job_of(who);
             // (the run in one move; a job with no room for the whole run may have room for some pages of it)
             let whole = jobs.ledger().transfer(from, job, run).is_ok();
+            // (a refusal of one page is a refusal of the rest of the run: the job is full; they are counted, not asked again)
+            let mut refused = false;
             for p in page..page.saturating_add(run) {
-                if whole || jobs.ledger().transfer(from, job, 1).is_ok() {
+                if whole || (!refused && jobs.ledger().transfer(from, job, 1).is_ok()) {
                     self.repaid(jobs, id, p, from);
                 } else {
+                    refused = true;
                     unpaid = unpaid.saturating_add(1);
                 }
             }
@@ -411,3 +449,6 @@ impl Vmos {
         Some(self.vmo(id)?.committed.payer_counts())
     }
 }
+
+// (`Holder::elsewhere` is a byte: a step's window is at most `RANGE_STEP` pages)
+const _: () = assert!(super::RANGE_STEP <= 255);

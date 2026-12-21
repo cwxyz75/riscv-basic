@@ -2986,3 +2986,37 @@ pub fn an_unpaid_page_dirtied_by_a_second_job_leaves_the_first() -> Outcome {
     wp_close(&[p1, m1, p2, m2, v, pager, ch, server, w1, w2]);
     Ok(())
 }
+
+/// A store through a mapping is paid for by the job of the process that stores: the file is the server job's, the storing thread is this process's. The fault makes no charge (`debug_stat` 265 stays where it
+/// was: moving a page between payers is no new charge) and the server's job pays one page less.
+pub fn a_store_through_a_mapping_is_paid_by_the_storing_job() -> Outcome {
+    let root = root_job()?;
+    let server = wp_job(root, 64)?;
+    let (pager, ch, v) = wp_file(server)?;
+    let at = ok(
+        sys::process_map_anywhere(me()?, v, 0, FP_PAGE, PF_R | PF_W),
+        "map the file",
+    )?
+    .a1 as u64;
+    ensure_eq!(wp_pages(server)?, 1, "the server holds the page");
+    // (read it first: the table is built, and the store is a fault on a mapped, clean page)
+    // SAFETY: the page was just mapped readable and nothing else uses it.
+    let _ = unsafe { core::ptr::read_volatile(at as *const u8) };
+    let before = sys::debug_stat(265);
+    TD_ADDR.store(at, Ordering::SeqCst);
+    TD_DONE.store(0, Ordering::SeqCst);
+    let t = new_thread(td_storer, 0)?;
+    wait_signal(t, sig::TERMINATED, 2000, "the store goes through")?;
+    sys::handle_close(t);
+    ensure_eq!(TD_DONE.load(Ordering::SeqCst), 1, "the store was made");
+    ensure_eq!(
+        sys::debug_stat(265),
+        before,
+        "a store's fault made no charge (OD224 (2))"
+    );
+    ensure_eq!(wp_pages(server)?, 0, "the page is the storing job's now");
+    ensure_eq!(fp_dirty(pager, v, 1)?.2, vec![(0, FP_PAGE)], "and is dirty");
+    ok(sys::process_unmap(me()?, at), "unmap")?;
+    wp_close(&[v, pager, ch, server]);
+    Ok(())
+}

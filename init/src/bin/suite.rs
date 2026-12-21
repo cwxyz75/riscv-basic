@@ -68867,6 +68867,10 @@ pub fn app_main() -> i32 {
             stream_tests::an_unpaid_page_dirtied_by_a_second_job_leaves_the_first,
         ),
         (
+            "a_store_through_a_mapping_is_paid_by_the_storing_job",
+            stream_tests::a_store_through_a_mapping_is_paid_by_the_storing_job,
+        ),
+        (
             "a_grant_ahead_of_many_pages_is_one_call_and_lets_writes_through",
             stream_tests::a_grant_ahead_of_many_pages_is_one_call_and_lets_writes_through,
         ),

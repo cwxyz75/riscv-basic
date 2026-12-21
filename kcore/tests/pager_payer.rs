@@ -563,3 +563,27 @@ fn a_big_file_that_goes_gives_each_page_back_to_its_payer_in_batches() {
         assert_eq!(w.bytes(j), 0, "job {j}'s bytes came back");
     }
 }
+
+#[test]
+fn a_write_refused_at_its_second_run_leaves_the_ledger_as_it_was() {
+    // pages 0 and 2 are clean and the server's, page 1 is dirty: two runs move; the writer has room for one page
+    let mut w = clean_file([Limits::UNLIMITED; 3], 3);
+    w.put(0, Some(PAGE), &[1]).unwrap();
+    w.jobs
+        .set_limits(
+            w.who[1],
+            Limits {
+                pages: 1,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    let before = (w.pages(0), w.pages(1), w.bytes(1));
+    assert_eq!(
+        w.put(1, Some(0), &vec![9u8; 3 * PAGE as usize]),
+        Err(VmoError::Quota)
+    );
+    assert_eq!((w.pages(0), w.pages(1), w.bytes(1)), before);
+    assert_eq!(w.vmos.payer_counts(w.pv.id), Some((0, 0)));
+    assert_eq!(w.vmos.payer_of(w.pv.id, 0), Some(w.who[0]));
+}
