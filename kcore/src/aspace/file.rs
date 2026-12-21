@@ -423,7 +423,7 @@ impl Vmos {
         if from % PAGE_SIZE != 0 && self.shows_parent_at(id, tail_page) {
             let n = ((PAGE_SIZE - from % PAGE_SIZE).min(to - from)) as usize;
             let zeros = ZEROS.get(..n).unwrap_or(&[]);
-            if !self.write_step(mm, jobs, id, from, zeros, &mut at.tail)? {
+            if !self.write_step_any(mm, jobs, id, from, zeros, &mut at.tail)? {
                 return Ok(false);
             }
             at.tail = PlanAt::NEW;
@@ -671,7 +671,7 @@ impl Vmos {
         if !self.reserve_ready(mm, jobs, id, (off, n), at)? {
             return Ok(None);
         }
-        if !self.write_step(mm, jobs, id, off, data, &mut at.plan)? {
+        if !self.write_step_any(mm, jobs, id, off, data, &mut at.plan)? {
             return Ok(None);
         }
         // (the plan's last section: the bytes are in; the gap below them is zeroed in this same section, then the length moves with them)
@@ -758,7 +758,7 @@ impl Vmos {
         if self.shows_parent_at(id, page) {
             let n = ((PAGE_SIZE - content % PAGE_SIZE).min(off - content)) as usize;
             let zeros = ZEROS.get(..n).unwrap_or(&[]);
-            if !self.write_step(mm, jobs, id, content, zeros, &mut at.tail)? {
+            if !self.write_step_any(mm, jobs, id, content, zeros, &mut at.tail)? {
                 return Ok(false);
             }
             at.tail = PlanAt::NEW;
@@ -1065,7 +1065,7 @@ fn new_stream(flags: u32, seek: u64) -> Result<crate::fbox::FBox<StreamRec>, Vmo
 
 impl Vmos {
     /// Make the room for one more file record's note (`NoMemory`, nothing changed): the notes owed and the file VMOs held are all within the room, so a hold's end never allocates.
-    fn reserve_file_note(&mut self) -> Result<(), VmoError> {
+    pub(super) fn reserve_file_note(&mut self) -> Result<(), VmoError> {
         let want = (self.file_recs as usize).saturating_add(1);
         self.released
             .try_reserve_exact(want)

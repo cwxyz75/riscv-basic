@@ -1842,6 +1842,35 @@ pub fn a_load_past_the_end_of_a_mapped_file_faults() -> Outcome {
         Some(S::AccessDenied),
         "no call changes it"
     );
+    // (the call's own checks: FILE is not with RESIZABLE, `bytes` is at most the largest size, an unknown bit is refused; 0 bytes is a file of no content)
+    let fl = rt::abi::vmo_flags::FILE;
+    ensure_eq!(
+        st(sys::pager_create_vmo(
+            pager,
+            FP_KEY,
+            FP_PAGE,
+            fl | rt::abi::vmo_flags::RESIZABLE
+        )),
+        Some(S::InvalidArgs),
+        "FILE with RESIZABLE"
+    );
+    ensure_eq!(
+        st(sys::pager_create_vmo(pager, FP_KEY, (1 << 38) + 1, fl)),
+        Some(S::InvalidArgs),
+        "a content size above the largest size"
+    );
+    ensure_eq!(
+        st(sys::pager_create_vmo(pager, FP_KEY, 0, fl | 1 << 20)),
+        Some(S::InvalidArgs),
+        "an unknown flag bit"
+    );
+    ensure_eq!(
+        st(sys::vmo_set_content_size(v, (1 << 38) + 1)),
+        Some(S::InvalidArgs),
+        "a content size above the largest size, by the call"
+    );
+    let empty = ok(sys::pager_create_vmo(pager, FP_KEY, 0, fl), "an empty file")?.a1 as u64;
+    sys::handle_close(empty);
     let mut b = [0u8; 8];
     ensure_eq!(
         st(sys::vmo_read(v, 3 * FP_PAGE, b.as_mut_ptr(), 8)),
@@ -1976,6 +2005,27 @@ pub fn a_file_mapped_privately_can_be_cut() -> Outcome {
         Some(S::Ok),
         "map the file"
     );
+    // (the walk of the cut has mappings to take down: the file's, and the child's, with their pages touched)
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            child,
+            PG_MAP + 8 * FP_PAGE,
+            0,
+            4 * FP_PAGE,
+            PF_R
+        )),
+        Some(S::Ok),
+        "map the child"
+    );
+    // SAFETY: both mappings were just made readable over four pages of a file whose pages 0..3 the pager supplied.
+    let seen = unsafe {
+        (
+            core::ptr::read_volatile((PG_MAP + 3 * FP_PAGE) as *const u8),
+            core::ptr::read_volatile((PG_MAP + 8 * FP_PAGE + 3 * FP_PAGE) as *const u8),
+        )
+    };
+    ensure_eq!(seen, (0x11 + 3, 0x11 + 3), "page 3 through both mappings");
     let (size, _, runs) = fp_dirty(pager, v, 4)?;
     ensure_eq!(
         (size, runs.len()),
@@ -2014,6 +2064,11 @@ pub fn a_file_mapped_privately_can_be_cut() -> Outcome {
     );
     ensure_eq!(b, [0x11u8; 4], "too");
     ensure_eq!(st(sys::process_unmap(me, PG_MAP)), Some(S::Ok), "unmap");
+    ensure_eq!(
+        st(sys::process_unmap(me, PG_MAP + 8 * FP_PAGE)),
+        Some(S::Ok),
+        "unmap the child"
+    );
     for h in [child, v, pager, ch] {
         sys::handle_close(h);
     }

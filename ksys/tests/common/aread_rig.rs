@@ -141,6 +141,21 @@ impl W {
         );
         (id.id, self.vmo_handle(id.id, Rights::PAGER_VMO))
     }
+    /// A file VMO a pager made (FILE, STR3) of `content` bytes, and a handle to it.
+    pub fn file_pager_vmo(&mut self, content: u64) -> (u64, u64) {
+        let id = self
+            .vmos
+            .create_pager_file_in(
+                &mut self.jobs,
+                JobId::ROOT,
+                (self.pid, Some(self.pobj)),
+                0x5a,
+                (content, 1),
+                self.vmos.host_uids(1),
+            )
+            .unwrap();
+        (id.id, self.vmo_handle(id.id, Rights::PAGER_VMO))
+    }
     /// An anonymous VMO of `pages` pages, page `i` filled with `fill + i`.
     pub fn anon(&mut self, pages: u64, fill: u8) -> (u64, u64) {
         let id = self.vmos.create(&mut self.jobs, pages).id;

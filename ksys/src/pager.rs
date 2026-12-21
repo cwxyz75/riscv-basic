@@ -2059,8 +2059,26 @@ pub fn pager_shrunk<M: PhysMem>(
     vmo: kcore::aspace::VmoRef,
 ) -> Option<Ending> {
     let vmos = &mem.fam(vmo).vmos;
-    // (STR3: a file VMO ends at its last page that holds content, not at its size, which is the largest: a cut ends the waits for the pages it took, from the new end)
-    match (vmos.pager_of(vmo.id), vmos.file_end_pages(vmo.id)) {
+    // (STR3: a file VMO ends at its last page that holds content, not at its size, which is the largest: a cut ends the waits for the pages it took, from the new end, up to the size
+    // (the keys above it are the grants'), and with the result a supply gives: each waiter looks again and finds the end for itself (a fault takes its PAGER exception, a kernel copy
+    // INVALID_ARGS, a stream read is short, a read request answers short, a growing write plans again))
+    if vmos.is_file_pager(vmo.id) {
+        return match (
+            vmos.pager_of(vmo.id),
+            vmos.file_end_pages(vmo.id),
+            vmos.pages(vmo.id),
+        ) {
+            (Some((_, _, Some(obj))), Some(first), Some(end)) => Some(Ending {
+                obj,
+                vmo,
+                first,
+                end,
+                result: kcore::pager::encode(Ok(())),
+            }),
+            _ => None,
+        };
+    }
+    match (vmos.pager_of(vmo.id), vmos.pages(vmo.id)) {
         (Some((_, _, Some(obj))), Some(size)) => Some(Ending {
             obj,
             vmo,

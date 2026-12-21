@@ -5101,7 +5101,14 @@ impl Vmos {
     #[inline(never)]
     pub fn window_frames(&self, id: u64, first: u64, n: u64) -> Option<u64> {
         let v = self.vmo(id).filter(|v| v.parent.is_none())?;
-        Some(v.committed.frame_mask(first, n))
+        let mask = v.committed.frame_mask(first, n);
+        // (STR3: a frame at or past the end of a file a pager made is no page of the file: a fault-around maps none)
+        let room = v.file_end().saturating_sub(first);
+        Some(
+            mask & 1u64
+                .checked_shl(room as u32)
+                .map_or(u64::MAX, |b| b.wrapping_sub(1)),
+        )
     }
 
     /// `frame_info` for a neighbour of a fault (the fault-around), in one walk up the family: `None` also when the frame is in transit to swap (T324) in the
@@ -5112,13 +5119,18 @@ impl Vmos {
     pub fn neighbour_frame(&self, id: u64, page: u64) -> Option<(Pfn, bool)> {
         let mut at = self.chain_start(id, page, None)?;
         let mut budget = crate::mapwalk::WALK_BUDGET as usize;
+        let found = self.chain_find(&mut at, ChainGoal::Entry, &mut budget);
+        // (STR3: a frame past the end of a file a pager made is not mapped by a fault-around)
+        if self.found_past_end(&found) {
+            return None;
+        }
         let ChainStep::Found {
             node,
             page: at_page,
             entry: Entry::Frame(pfn),
             own,
             ..
-        } = self.chain_find(&mut at, ChainGoal::Entry, &mut budget)
+        } = found
         else {
             return None;
         };
@@ -6049,6 +6061,8 @@ impl Vmos {
         if content > abi::user::TOP {
             return Err(VmoError::OutOfRange);
         }
+        // (STR7: the room for the note this file's last outside holder's end leaves, made before the record, and the file counted: a hold's end never allocates)
+        self.reserve_file_note()?;
         let rec = file::new_file(content, now)?;
         let r = self.create_pager_in(
             jobs,
@@ -6060,6 +6074,7 @@ impl Vmos {
         );
         if let Some(mut v) = Self::vmo_in(&mut self.slots, r.id) {
             v.file = Some(rec);
+            self.file_recs = self.file_recs.saturating_add(1);
         }
         Ok(r)
     }
@@ -6587,6 +6602,13 @@ impl Vmos {
         if self.vmo(dst).is_some_and(|v| {
             v.committed.contains(page) || matches!(v.committed.entry(page), Entry::Swap(_))
         }) {
+            return Ok(false);
+        }
+        // (STR3: a page at or past the end of a file a pager made is no page of the file, which a cut may have put there since the request: not taken, the source keeps its page)
+        if self
+            .vmo(dst)
+            .is_some_and(|v| v.is_file_pager() && page >= v.file_end())
+        {
             return Ok(false);
         }
         if let Err(e) = jobs.ledger().charge(djob, Resource::Pages, 1) {
@@ -8669,6 +8691,32 @@ impl Vmos {
     #[allow(clippy::arithmetic_side_effects)]
     // INVARIANT: the range is checked first (`write_range`), against the VMO's size, and is not empty, so end - 1 does not underflow
     pub fn write_step<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        offset: u64,
+        data: &[u8],
+        at: &mut PlanAt,
+    ) -> Result<bool, VmoError> {
+        // (STR3: only a stream write makes pages past the end of a file a pager made, in the section that moves the length (`write_step_any`): a write by handle is bounded by the end as
+        // it is now, in this section, so a cut that came since the call's own check cannot be followed by a page past the new end)
+        if let Some(end) = self
+            .vmo(id)
+            .filter(|v| v.is_file_pager())
+            .map(Vmo::file_end)
+        {
+            if offset.saturating_add(data.len() as u64) > end.saturating_mul(PAGE_SIZE) {
+                return Err(VmoError::OutOfRange);
+            }
+        }
+        self.write_step_any(mm, jobs, id, offset, data, at)
+    }
+
+    /// `write_step` with no bound at the end of a file a pager made: the stream write's own (`file_write_step`) and the zeroing it does.
+    #[allow(clippy::arithmetic_side_effects)]
+    // INVARIANT: as `write_step`
+    pub(crate) fn write_step_any<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
         jobs: &mut dyn JobsAt,

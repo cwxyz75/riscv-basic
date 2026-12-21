@@ -198,15 +198,15 @@ fn a_touch_past_the_end_fails_and_asks_the_pager_for_nothing() {
     assert_eq!(
         w.vmos
             .write(&mut w.mm, &mut w.jobs, w.pv.id, 2 * PAGE, &[1]),
-        Ok(()),
-        "a handle's write makes the zero page (the call's own check refuses it before: `rw_range`)"
+        Err(VmoError::OutOfRange),
+        "a write by handle makes no page past the end either (only a stream write does, in the section that moves the length)"
     );
     assert_eq!(
         w.vmos.commit(&mut w.mm, &mut w.jobs, w.pv.id, 5, 1),
         Err(VmoError::OutOfRange)
     );
     assert_eq!(w.vmos.take_need(), None);
-    // a frame left past the end (the write above made one) is not shown to a touch
+    // and the touch still fails
     assert_eq!(
         w.a.handle_fault(
             &mut w.mm,
@@ -465,14 +465,37 @@ fn a_query_that_reaches_the_end_of_the_file_asks_for_the_notice_again() {
 }
 
 #[test]
-fn a_reader_of_a_cut_file_ends_the_waits_for_the_pages_it_took() {
-    // (the waits end from the new end of the file, not from the VMO's size: `ksys::pager::pager_shrunk`, checked on the kernel's side by the suite)
-    let mut w = world(8 * PAGE, 0);
-    w.set_content(2 * PAGE).unwrap();
-    assert_eq!(w.vmos.file_end_pages(w.pv.id), Some(2));
-    assert_eq!(
-        w.vmos.pages(w.pv.id),
-        Some(TOP_PAGES),
-        "the size does not change"
+fn a_fault_around_maps_no_frame_past_the_end_and_a_supply_past_it_is_not_taken() {
+    let mut w = world(2 * PAGE + 10, 8);
+    for p in 0..3 {
+        w.supply(p, 0x31);
+    }
+    // a supply past the end is not taken: the source keeps its page and nothing is charged
+    let src = w.vmos.create(&mut w.jobs, 1).id;
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, src, 0, &[9u8; 4096])
+        .unwrap();
+    let before = w.pages_used();
+    // (the call answers for the pages it went over; what it took is what the charge and the page's state say)
+    w.vmos
+        .supply(&mut w.mm, &mut w.jobs, w.pv.id, 5, 1, src, 0)
+        .unwrap();
+    assert_eq!(w.pages_used(), before);
+    assert_eq!(w.vmos.page_state(w.pv.id, 5), None);
+    // a cut lowers the length; page 2 is a frame until the cut's slices drop it, and a fault on page 0 must not map it
+    let mut at = FileAt::NEW;
+    assert!(w
+        .vmos
+        .set_content_size_step(&mut w.mm, &mut w.jobs, w.pv.id, PAGE + 10, 11, &mut at)
+        .unwrap());
+    assert_eq!(w.vmos.page_state(w.pv.id, 2), Some(PageState::Clean));
+    w.a.handle_fault(&mut w.mm, &mut w.vmos, &mut w.jobs, BASE, Access::Read)
+        .unwrap();
+    assert!(
+        w.a.table().translate(&w.mm, BASE + 2 * PAGE).is_none(),
+        "a fault-around does not map the frame past the end"
     );
+    w.vmos
+        .file_cut_run(&mut w.mm, &mut w.jobs, w.pv.id)
+        .unwrap();
 }

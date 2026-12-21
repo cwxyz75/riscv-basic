@@ -56,8 +56,12 @@ impl W {
             need.page < end,
             "a page at or past the end of the file is never asked for"
         );
+        assert!(
+            need.page + u64::from(need.pages) <= end,
+            "a run never extends past the end of the file"
+        );
         for p in need.page..need.page + u64::from(need.pages) {
-            if p >= end || self.vmos.page_state(self.pv.id, p).is_some() {
+            if self.vmos.page_state(self.pv.id, p).is_some() {
                 continue;
             }
             let bytes = self

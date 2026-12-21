@@ -652,14 +652,35 @@ fn range_walk(n: usize, call: ksys::RangeCall, batch: &mut ksys::RangeBatch) {
     }
 }
 
+/// STR3: a cut of a file a pager serves ends the waits for the pages it took **before** the hold is let go, whatever the batches came to: no growth and no new wait can be made while the
+/// hold is up, so none of the waits it ends is for a page that is there to be supplied. The waiters look again and find the end for themselves. Whether it was a file's cut. A frame of its
+/// own (KT13).
+#[inline(never)]
+fn end_cut_waits(call: ksys::RangeCall) -> bool {
+    let early = mem_section(false, |m| {
+        let f = m.mem.fam(call.id);
+        if f.vmos.is_file_pager(call.id.id) {
+            ksys::pager::pager_shrunk(&mut *m.mem, call.id)
+        } else {
+            None
+        }
+    });
+    let done = early.is_some();
+    if let (Some(e), Some(mut env)) = (early, super::pagers::KernelEnv::new()) {
+        ksys::pager::end_waits(&mut env, &e);
+    }
+    done
+}
+
 /// The end of `vmo_range_call` (whether the call kept pages of a pager's VMO that were dirty): the VMO is no longer busy; for a shrink that ran to its end, the pages it took from a pager's VMO are not there to be
 /// supplied, so the waits for them end (T317). A memory-only section (OMM3), then the waits under the pager's `OBJ` alone. A frame of its own (KT13).
 #[inline(never)]
 pub(super) fn range_finish_call(call: ksys::RangeCall, ok: bool) -> bool {
+    let early_done = end_cut_waits(call);
     let (kept, ending) = mem_section(false, |m| {
         let f = m.mem.fam(call.id);
         let kept = f.vmos.range_end(f.mm, f.jobs, call.id.id, ok);
-        let ending = if ok {
+        let ending = if ok && !early_done {
             ksys::pager::pager_shrunk(&mut *m.mem, call.id)
         } else {
             None

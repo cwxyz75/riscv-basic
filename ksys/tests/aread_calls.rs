@@ -587,3 +587,61 @@ fn a_request_handle_without_read_is_access_denied_and_the_rights_are_wait_and_re
     w.close(weak.0);
     w.close(h);
 }
+
+/// STR3: a read of a file VMO a pager made answers short at the content size (the bytes it moved are its length, `vmo_read_result`'s `actual`), a read at or past the end is empty and
+/// complete, and a read waiting for a page that a cut then takes ends by looking again: it answers short, never INVALID_ARGS.
+#[test]
+fn a_read_of_a_file_vmo_answers_short_at_the_content_size_and_after_a_cut() {
+    let mut w = world();
+    let (vmo, vh) = w.file_pager_vmo(2 * PAGE + 100);
+    for p in 0..3 {
+        let (_, s) = w.anon(1, 0x40 + 0x10 * p as u8);
+        w.supply(vh, p, s);
+    }
+    let h = w.read_async([vh, PAGE, 3 * PAGE, 0, 0, 0]).unwrap();
+    let r = w.result(h, 3 * PAGE).unwrap();
+    assert_eq!((r.outcome, r.actual), (0, (PAGE + 100) as usize), "short");
+    assert_eq!(r.bytes[0], 0x50);
+    assert_eq!(r.bytes[PAGE as usize], 0x60);
+    w.close(h);
+    let h = w.read_async([vh, 5 * PAGE, PAGE, 0, 0, 0]).unwrap();
+    let r = w.result(h, PAGE).unwrap();
+    assert_eq!(
+        (r.outcome, r.actual),
+        (0, 0),
+        "past the end: empty, complete"
+    );
+    w.close(h);
+    // a read waiting for page 2 of a longer file; a cut below it ends the wait, and the request is short
+    let (vmo2, vh2) = w.file_pager_vmo(6 * PAGE);
+    for p in 0..2 {
+        let (_, s) = w.anon(1, 0x70 + 0x10 * p as u8);
+        w.supply(vh2, p, s);
+    }
+    let h = w.read_async([vh2, 0, 6 * PAGE, 0, 0, 0]).unwrap();
+    assert_eq!(w.result(h, 6 * PAGE).unwrap_err(), Status::ShouldWait);
+    let mut at = kcore::aspace::FileAt::NEW;
+    assert!(w
+        .vmos
+        .set_content_size_step(&mut w.mm, &mut w.jobs, vmo2, PAGE + 10, 9, &mut at)
+        .unwrap());
+    w.vmos.file_cut_run(&mut w.mm, &mut w.jobs, vmo2).unwrap();
+    {
+        let vr = w.vmos_ref(vmo2);
+        let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        let e = pager_shrunk(&mut mem, vr).unwrap();
+        drop(mem);
+        assert_eq!(
+            (e.first, e.end),
+            (2, 1 << 26),
+            "from the new last page to the size"
+        );
+        end_waits(&mut w.env, &e);
+    }
+    w.run_steps(|_| 0);
+    let _ = vmo;
+    let r = w.result(h, 6 * PAGE).unwrap();
+    // (the two pages it had read before the cut stay in its answer: they were the file's when it read them; the run after the cut finds the end and answers short)
+    assert_eq!((r.outcome, r.actual), (0, (2 * PAGE) as usize));
+    w.close(h);
+}
