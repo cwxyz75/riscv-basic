@@ -83,6 +83,8 @@ File and line references are to commit 1c1cfc87 (2026-12-20); find the named fun
 | STR20 | Kernel: a File is an object of its own. What a client holds of a server's VMO is mapped, streamed, copied privately and read by request; a private copy of a File is a File; `vmo_` calls on either are WRONG_TYPE | STR7, STR15, STR18 |
 | STR21 | Kernel: a wait on another program is asked for (`MAY_WAIT`), and the VMO topic reports every kind | STR18, STR20 |
 | STR22 | Kernel: a pager's VMO is a file and its handle cannot be sent; the variants nothing uses go | STR10, STR11, STR21 |
+| STR23 | Kernel: `fork` works with a private mapping of a disk file (a SNAPSHOT of a private copy with a pager above it) | STR20, T390 |
+| T390 | A file's holder count leaks when a private copy is snapshotted (reproduce first) | none |
 | T389 | `pager_supply` from a source page out on swap is BAD_STATE (reproduce first) | none |
 | T388 | Intermittent: the quota session's bomb phase returns -1002 with no thread phase (tidy, epic streams; reproduce first, then fix) | none |
 
@@ -94,7 +96,7 @@ types from the start. FA6 and FA7 convert what this epic leaves.
 
 **Spec amendments: approved and made** (owner, 2026-12-20, OD437): KERNEL-V1-SPEC, S4-SPEC and FS-SPEC each end with one dated 2026-12-20. Build what they say. If a ticket and an amendment differ, stop on that part and say so: the permission covers those three texts and no further change.
 
-**More amendments are drafted, not approved** (2026-12-21, OD445): `docs/records/spec-drafts-2026-12-21.md`, for STR17, STR20, STR21 and STR22. Those tickets wait for the owner's approval of that text.
+**More amendments are drafted, not approved** (2026-12-21, OD445): `docs/records/spec-drafts-2026-12-21.md`, for STR17, STR20, STR21, STR22 and STR23. Those tickets wait for the owner's approval of that text.
 
 **Done when** `write()` makes one system call whatever the offset, on `/tmp` and on the disk; no file operation but open, stat, truncate,
 sync, locks and directory work sends a message; and D7's charge rule holds under the models.

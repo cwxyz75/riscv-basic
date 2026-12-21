@@ -1,10 +1,11 @@
 # Draft spec amendments for Files and asked-for waits, 2026-12-21 (for the owner's review)
 
-The owner decided the design on 2026-12-21 (OD445). **None of this is in any spec yet, and the approval of the design is not taken as approval of this text.** Once the
-owner approves it, each amendment is appended to the end of its spec with its approval paragraph, by the pull request of the ticket named. STR17, STR20, STR21 and STR22, and item 6 of DSC4,
-wait for that.
+The owner decided the design on 2026-12-21 (OD445, OD446). **None of this is in any spec yet, and the approval of the design is not taken as approval of this text.** Once the
+owner approves it, each amendment is appended to the end of its spec with its approval paragraph, by the pull request of the ticket named. STR17, STR20, STR21, STR22, STR23, DSC4
+(its item 6 and the end of today's seal) and DL4's loading of data wait for that.
 
-Second version: the independent review read the first (`ipc-vmo-review-2026-12-21.md`, section 9) and its corrections are in.
+Third version. The second took in the independent review's corrections (`ipc-vmo-review-2026-12-21.md`, section 9). This one adds `fork` and program loading (its section 10): in the first amendment, item 2 loses its
+exception for a seal and item 7 its lines on `vmo_seal`; the fourth is rewritten; the fifth and sixth are new. The second and third, and S4-SPEC's, are as they were.
 
 ## KERNEL-V1-SPEC
 
@@ -15,7 +16,7 @@ It adds to sections 3.5, 4.3 and 4.4, and replaces the sentences it names.
 1. **A File** is a kernel object: what a file server lets others hold of a file's VMO. `file_create(vmo, rights, job) -> file` makes one from a VMO, never from a File. It never carries
    COMMIT, RESIZE or WAIT.
 2. A File can be mapped, a stream can be made from it, a private copy can be made from it, and a read request can read it. **No other call moves its bytes**: every other call that takes a
-   VMO answers WRONG_TYPE for a File, `seal` of a private copy excepted.
+   VMO answers WRONG_TYPE for a File.
 3. **A private copy of a File is a File**, made by `file_copy(file, offset, bytes, job, flags)`. Its writes are its holder's own, and a page nobody has written is still the server's. It is written
    through a mapping only. `vmo_create_child` makes children of ordinary memory only.
 4. A read request on a File ends at its content size.
@@ -28,8 +29,6 @@ It adds to sections 3.5, 4.3 and 4.4, and replaces the sentences it names.
    - The amendment of 2026-12-20 (streams). Item 2: `stream_create` takes a VMO or a File. Item 4: in "while the VMO has children" and "A child keeps the pages it owns", the children are private copies. Item 5:
      "Handles it gives to clients are **views**, made by `vmo_create_view`, and those do" becomes "What it gives to clients are **Files**, made by `file_create`, and writes through those do". Item 7: "view"
      becomes "File".
-   - The amendments of 2026-12-17 (third) and 2026-12-20 (second): `vmo_seal` is renamed `seal`, and SEAL_PRIVATE applies to a private copy of a File as to a PRIVATE child. In "Its relocated and writable
-     segments are private children", they are private children or private copies.
    - The amendment of 2026-12-19 (the code-creation policy): "PRIVATE child" includes a private copy.
 
 ### Amendment 2026-12-21 (second): a wait on another program is asked for (OD445) — *draft; STR21*
@@ -51,13 +50,28 @@ amendment of 2026-12-02 stays for other pagers", and in item 5, "made with the f
 3. **No handle to a pager's VMO can be sent in a message:** the one `pager_create_vmo` returns has no TRANSFER, and a duplicate cannot add it. So no `vmo_` call on a VMO that arrived in a message, and no touch of
    a mapping of it, waits for another program to act. A File, a stream and a read request may.
 
-### Amendment 2026-12-21 (fourth): what the four seals may be set on (OD445) — *draft; DSC4*
+### Amendment 2026-12-21 (fourth): what `vmo_seal` does (OD445, OD446) — *draft; DSC4*
 
-It adds to item 1 of the amendment of 2026-12-20 (second).
-
-1. A File, a private copy included, is refused the seals SHRINK, GROW, WRITE and SEAL, NOT_SUPPORTED: a page nobody has written is the server's, and changes with the file.
-2. `WRITE` on a PRIVATE child is refused with BAD_STATE while its parent is not itself sealed against writes. Otherwise a page the child has not written would change after the seal, and item 6 of that amendment
+1. In the amendment of 2026-12-17 (third), "**A private child can be sealed**" and its three bullets are withdrawn. In that of 2026-12-20 (second), so are `SEAL_PRIVATE`, the replacement sentence that brings it in, and
+   item 4's last sentence. A child made from a handle without WRITE is read-only as before; after a VMO is made, only the seal `WRITE` stops its bytes from changing.
+2. `vmo_seal(vmo, seals)` sets Linux's four seals, SHRINK, GROW, WRITE and SEAL, as the amendment of 2026-12-20 (second) says. A File, a private copy included, answers WRONG_TYPE.
+3. `WRITE` on a PRIVATE child is refused with BAD_STATE while its parent is not itself sealed against writes. Otherwise a page the child has not written would change after the seal, and item 6 of that amendment
    would be false.
+
+### Amendment 2026-12-21 (fifth): a snapshot of a private copy of a file (OD446) — *draft; STR23*
+
+It adds to section 4.3's SNAPSHOT child.
+
+1. A SNAPSHOT of a private copy of a file fixes the pages the copy has written. A page neither has written is still the file's, and follows it, for both. This holds whether or not a pager supplies the file.
+2. It is made by `process_clone_region` only, for `fork`. A SNAPSHOT of a pager's own VMO is refused, as before.
+
+### Amendment 2026-12-21 (sixth): how a program's image is loaded (OD446) — *draft; DL4*
+
+It replaces, in the amendment of 2026-12-17 (third), "Its relocated and writable segments are private children, charged to the process's job as they are made, and exactly once sealed."
+
+1. "Its relocated and writable segments are copied into ordinary VMOs of the process's job, charged whole as they are made. A relocated segment that ends read-only is mapped without write, and no handle that could write
+   it is kept."
+2. Whoever loads a program for another reads the program's file with read requests, and never touches a mapping of it: a client's file cannot stop the loader.
 
 ## S4-SPEC
 

@@ -34,7 +34,7 @@ The owner's criterion: "what's the best solution long-term", knowing that dynami
 4. **Image charging.**
    - Shared image pages are charged once, to the file VMO's owner.
    - Private pages are charged to the process's job as they're made.
-   - A sealed child is charged exactly what it owns.
+   - ("A sealed child is charged exactly what it owns" is withdrawn: OD446. RELRO and data are copied into ordinary VMOs and charged whole.)
 5. **DL1 joins this epic**, and **FZ1 waits for it**: the libraries become the program-facing boundary that the freeze stabilises.
 6. **Rust underneath, C-ABI surfaces** for anything that can be dynamically linked. Rust has no stable ABI, so a shared library exports versioned C-ABI functions, and Rust programs use them through a thin static crate with safe types. This is a general pattern for the system, not only for this epic.
 7. **One shared object, `libos.so`**: the dynamic loader, the runtime surface (today's `rt`) and the C library (today's `oslibc`, already Rust with 485 C exports). It is the program's interpreter (`PT_INTERP`), and it owns every per-process singleton: the heap, the thread control block, startup, and the namespace and descriptor tables.
@@ -69,10 +69,10 @@ The owner's criterion: "what's the best solution long-term", knowing that dynami
 |---|---|---|
 | DL2 | Toolchain: user space on a pinned nightly with our own target and `build-std`; the root toolchain pinned; a real RELRO layout with packed relocations and `-z now`; `-z text` replaces `-znotext`; `kcore::elf` accepts RELR and RELRO and allows relocations only where they belong | — |
 | DL3 | Kernel: the code-creation policy (a job deny bit, monotonic), the child EXECUTE fix, EXECUTE on the boot-image VMO, `vmo_seal`, and the charging of sealed children | — |
-| DL4 | Shared images for static programs: the file protocol's exec form, executable bits in memfs and doofs, and `rt::spawn` mapping text and rodata straight from the file's VMO with RELRO and data as sealed private children (fixes D21) | DL2, DL3 |
+| DL4 | Shared images for static programs: the file protocol's exec form, executable bits in memfs and doofs, and `rt::spawn` mapping text and rodata straight from the file's VMO with RELRO and data copied into ordinary memory (OD446; fixes D21) | DL2, DL3 |
 | DL5 | ELF TLS. **Moved to the `signals` epic (2026-12-20)**, which runs before this one | — |
 | DL6 | `libos.so`: rt and oslibc built as one PIC shared object with versioned C-ABI exports, the symbol-list check, and the thin static `os` crate for Rust programs | DL2, DL5, FA5 |
-| DL1 | The loader in `libos.so`: `PT_INTERP`, the loader-service channel, `DT_NEEDED`, GNU hash, relocations, RELRO sealing, init arrays, libsys preloaded, the ABI-note rule | DL4, DL5, DL6 |
+| DL1 | The loader in `libos.so`: `PT_INTERP`, the loader-service channel, `DT_NEEDED`, GNU hash, relocations, RELRO made read-only, init arrays, libsys preloaded, the ABI-note rule | DL4, DL5, DL6 |
 | DL7 | `dlopen`, `dlsym`, `dladdr`, `dlclose` (never unloads), dynamic TLS; Lua C modules and SQLite extensions as the oracles | DL1 |
 | DL8 | Every program but `init` linked dynamically; the `proto` rule and its dependency check; the boot image carries `libos.so` | DL1, FA2 |
 | DL9 | The acceptance run: a dynamic binary survives a change to a protocol it never sees, and N instances share their images; D21 and the epic close | DL7, DL8 |

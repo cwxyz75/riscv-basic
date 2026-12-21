@@ -575,3 +575,124 @@ Section 9's findings were checked and taken into the tickets and the drafts, wit
   spec already states it for the server's own writes.
 - **F9.1 and STR18's item 11 meet.** Once a VMO's own stream passes the grant gate, "the file has a granter" no longer bounds what it commits. STR20 narrows that rule to streams made from a File.
 - **F9.10** missed two sentences, now named: section 4.3's "on pager-backed parents", and the policy amendment of 2026-12-19.
+
+## 10. Fifth pass: fork and program loading
+
+Written by the reviewer. Read only, nothing run, on `origin/epic/streams` at 4d1910e2.
+
+**I rated F9.2 too low.** After DL4 as it was planned, no program loaded from a disk could fork. That is not minor.
+
+**On the fourth note:** I agree. A growing write takes the append hold whichever side its stream is on, and the holder may be in a
+grant wait. The drafts are right to promise nothing for streams.
+
+### 10.1 Answer
+
+**Do both. A now, as DL4's design. B as its own kernel ticket after STR20. They solve different problems, and A alone leaves a
+squirrel.** A third thing turned up on the way and should be done first: a holder-count defect that exists today (10.4).
+
+### 10.2 Fix A: share the code, copy the data
+
+It is sound, and it is the better design whatever happens to B.
+
+- **The launcher never waits.** It already reads images by read request. Mapping the text File into the new process touches no
+  page. RELRO and data are written into ordinary VMOs. Headers, the dynamic section and the relocation tables are read the same way.
+- **DL1, with the loader inside the process:** the same steps work there. Map the ordinary VMO read-write, relocate, unmap, map it
+  again from a duplicate narrowed to READ and MAP, and close the writable handle. The mapping's ceiling then has no write and no
+  handle can raise it, which is what a seal gave. This is as strong as the seal against the process itself.
+- **Fork works as today:** the segments are ordinary private memory.
+- **The code policy (T384, DL3)** is untouched: text is mapped from the File and never written; nothing copied is executable.
+- **bss** gets simpler: one ordinary VMO of the segment's memory size, with the file bytes read into its start.
+- **The charge** is the whole of RELRO and data to the process's job. A writable private copy was charged whole too, so only RELRO
+  changes: it loses the refund a sealed child got for pages it never wrote. At the measured sizes (20 to 28 KiB writable in all)
+  that is nothing.
+- **Large `.data`** is the real cost: it is read and charged at every start instead of on first touch. I would accept it and say
+  so in DL4. A threshold that falls back to a private copy would bring both paths back.
+
+**The claim about the seal holds.** Nothing would seal a File copy, so STR20's exception goes and a File takes no `vmo_` call at
+all. It goes further than the proposal says: **SEAL_PRIVATE then has no user anywhere** (DL1 item 7 and DL4's RELRO
+step were the only planned ones, `work/DL1.md:48`, `work/DL4.md:49`; today only `rt`'s wrapper and the suite call it). By the rule already applied to the pager variants it should go, which
+leaves `vmo_seal` with DSC4's four seals only and no reason to rename it. That is the owner's call; I recommend it.
+
+### 10.3 Fix B: a SNAPSHOT of a private copy under a pager
+
+**The reading is confirmed.** `fork` clones a writable private file mapping with SNAPSHOT (`libc/src/fork.rs:414`); `child_check`
+refuses it when a pager is in the chain (`kcore/src/aspace.rs:7455-7459`); NotCopyable is NOT_SUPPORTED (`ksys/src/proc.rs:3513`);
+`mem_errno` makes that ENOMEM (`mapcore/src/fork.rs:111`).
+
+**The design is sound.** The comment's reason is true of the pager's own VMO only. For a copy, `snapshot_hidden` already builds the
+right shape: the hidden node takes the copy's pages and its seat under the file, and the copy and the child hang under it
+(`aspace.rs:7740-7765`, `hang_under`). A climb notes the pager on its way up whatever nodes it passes (`need_of`,
+`found_past_end`, `:5590-5632`), a cut is judged at the climb and walks no children, and a merge is generic (`:7871-8070`).
+**A `/tmp` copy already behaves exactly this way**: its parent is ordinary, the SNAPSHOT is allowed, and its unwritten pages still
+follow the file. So B adds no new meaning; it removes a difference between two Files. Zircon has the same thing:
+`ZX_VMO_CHILD_SNAPSHOT_MODIFIED` "behaves as though an eager copy was performed on any pages in the parent not backed by a pager",
+and "pager-backed pages will have at least copy-on-write semantics" (verified on fuchsia.dev). Zircon allows it only on a direct
+child of the pager's VMO; we need not.
+
+**What the ticket must say.**
+
+1. *The change.* `child_check` refuses a SNAPSHOT only when the source itself has a pager. The hidden node and the new child get
+   `pager_above` when the source has it (`place_hidden` builds with false, and `child_attach` sets it for PRIVATE only,
+   `:7681-7689`). The field's comment and INVARIANTS change: it is still set once, when the link is made.
+2. *Region only.* `process_clone_region` is the one way in. `file_copy` gets no SNAPSHOT flag and `vmo_create_child` takes no File,
+   so STR20's "no handle of type VMO names memory with a pager above it" stands.
+3. *Trap: the holder count* (10.4). The new child must count as a holder of the file, with the source's EXECUTE bit, or the server
+   lets the file go while the forked child still depends on its pager.
+4. *Trap: the shallow plan.* `copy_window` excludes `pager_above` "because the SNAPSHOT is refused anyway" (`:6979-6996`). Lift it,
+   or every fork after the first adds a layer and the promise of the 2026-12-17 amendment (a few own pages do not deepen the
+   chain) fails for these.
+5. *Trap: walks from the file down.* Reclaim, a cut and a supply remove the file's frames from every mapping below. A hidden node
+   in between has no mappings and may shadow a page. Chains of PRIVATE copies already exercise this; hidden nodes under a pager
+   never have. The reverse-map model must cover it.
+6. *Trap: swap and the pressure drop.* A hidden node's page that leaves memory must keep an entry, or the climb passes it and asks
+   the pager for a page the file never held. I did not check this.
+7. *Unchanged, say so:* the job rule (the child's job is the source's), the charge (the child whole, the hidden node for its
+   frames), the code marks, the dirty trap (the copy's own pages are never the pager's), pager death (a PAGER exception).
+
+*Acceptance.* **Host:** the family model with a pager at the root and SNAPSHOTs of copies, under random writes, supplies, reclaim,
+cuts and releases in every order: each member reads its own writes as of the snapshot and the file's current page elsewhere; the
+ledger audits; the file's `outside` equals a recount. Mutation checks: leave the child uncounted; leave the bit off the hidden
+node. **Suite, on a disk file and on `/tmp` alike:** a C program that maps privately, writes, forks; neither sees the other's
+later writes; an unwritten page read after a reclaim comes from the pager; the parent exits first and the child still reads; when
+both are gone the server hears NO_HOLDERS once. A cut of the file under the pair. A hundred forks in a row do not deepen the chain.
+
+*Size.* My estimate: under two hundred lines of kernel, most of it the count; the models and tests are the bulk. Complexity M,
+change risk H (the copy-on-write engine). Fable review.
+
+**Is a cheaper answer good enough?** libc copying the mapping at fork costs memory and reads in proportion to the mapping, inside a
+call that must not allocate between its first clone and its last. A documented limit leaves ENOMEM on the disk and success on
+`/tmp` for the same program, which is the smell this whole review was about. B is the only answer that removes the difference,
+and most of it is deleting a refusal.
+
+### 10.4 A defect that exists today (found while attacking B)
+
+**A file's holder count leaks when a private copy of it is snapshotted.** A copy made from a view is counted in its file's
+`outside`, and its release drops the count at `v.parent` (`file_released`, `aspace.rs:8598-8612`). A SNAPSHOT re-parents the copy
+under a hidden node (`hang_under`), which has no file record, so `file_out_drop` returns without doing anything
+(`kcore/src/aspace/file.rs:1179-1186`). Scenario, reachable now on `/tmp`: map a file MAP_PRIVATE and writable, fork, and let the
+parent exit first. The count never returns to zero, memfsd never hears NO_HOLDERS, and an unlinked file's memory stays until
+memfsd ends. No test covers it. Read, not run: **reproduce first.** File it as a tidy item in `streams` ahead of B; B's item 3
+needs its fix (the copy must remember its file by id, not find it through its parent).
+
+### 10.5 The spec drafts
+
+**Can be approved now regardless:** the second amendment (MAY_WAIT), the third (a pager's VMO is a file), the S4 text, and the
+first amendment apart from its seal clauses.
+
+**If A is taken,** in the first amendment: item 2 loses ", `seal` of a private copy excepted"; the sentences that rename `vmo_seal`
+and apply SEAL_PRIVATE to a copy go; and the line on the amendment of 2026-12-17 (third) becomes: "'Its relocated and writable
+segments are private children, charged to the process's job as they are made, and exactly once sealed' becomes 'Its relocated and
+writable segments are copied into ordinary VMOs of the process's job, charged whole as they are made; a relocated read-only
+segment is mapped without write, from a handle that cannot write.'" Whether "A private child can be sealed" stays is the owner's
+decision on SEAL_PRIVATE.
+
+**If B is taken,** add to section 4.3's SNAPSHOT: "A SNAPSHOT of a private copy of a file fixes the pages the copy has written. A
+page neither has written is still the file's and follows it, for both. A SNAPSHOT of a pager's own VMO is refused." The same
+sentence describes ordinary files' copies today, so it is one rule for every File.
+
+Not verified: swap and the pressure drop on hidden nodes; the reverse-map walks through a hidden node below a pager; DL3's code; that `process_map` of a File makes no touch of its pages.
+
+## Fifth note by the requesting session (not the reviewer's text)
+
+Section 10 was checked and taken into the tickets and drafts (OD446). The leak of 10.4 was read again at the lines given and holds; it is T390. On the item the reviewer left open, swap: a page that goes out keeps its slot in the hidden node's
+index (`PageMap::swap_out`, `kcore/src/pagemap.rs`), and the sweep takes hidden nodes' pages (`Vmos::swappable`), so a climb stops there; STR23 pins it with a test. The reviewer has not read the third version of the drafts.
