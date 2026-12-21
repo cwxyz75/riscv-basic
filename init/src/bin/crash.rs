@@ -46,6 +46,14 @@ pub fn app_main() -> i32 {
         87 => {
             // T384: a program whose job gets the code-creation policy (`MAKE_EXEC`) after it started: it says it is ready, and for every message it is sent (the first
             // carries a VMO handle, which it keeps) it writes one byte into that VMO with `vmo_write` and answers the call's status as four bytes
+            // (STR6: the pages the `i` message's thread will use are touched now, before the writer's job is put at its limit: a stack page faulted in later is a charge the job has no room for)
+            // SAFETY: `STACK` is this program's own static, used only as the stack of the one thread `i` starts, which has not been started; a volatile write of one byte at each page of it.
+            unsafe {
+                let base = core::ptr::addr_of_mut!(STACK) as *mut u8;
+                core::ptr::write_volatile(base, 0);
+                core::ptr::write_volatile(base.add(4096), 0);
+                core::ptr::write_volatile(base.add(8191), 0);
+            }
             rt::sys::channel_write(rt::BOOTSTRAP, b"r".as_ptr(), 1, core::ptr::null(), 0);
             let mut vmo = 0u64;
             loop {
