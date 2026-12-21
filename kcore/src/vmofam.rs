@@ -1284,7 +1284,7 @@ fn supply_batch<M: PhysMem>(
     // 2: into the destination
     let (taken, got, err) = {
         let s = mem.fam(dst);
-        s.vmos.supply_in(s.jobs, dst.id, dpage, batch)
+        s.vmos.supply_in(s.mm, s.jobs, dst.id, dpage, batch)
     };
     mem.transit(-i64::from(taken.count_ones()));
     // 3: the source settles; what the destination did not take goes back

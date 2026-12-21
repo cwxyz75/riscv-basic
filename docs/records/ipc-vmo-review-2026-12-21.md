@@ -696,3 +696,295 @@ Not verified: swap and the pressure drop on hidden nodes; the reverse-map walks 
 
 Section 10 was checked and taken into the tickets and drafts (OD446). The leak of 10.4 was read again at the lines given and holds; it is T390. On the item the reviewer left open, swap: a page that goes out keeps its slot in the hidden node's
 index (`PageMap::swap_out`, `kcore/src/pagemap.rs`), and the sweep takes hidden nodes' pages (`Vmos::swappable`), so a climb stops there; STR23 pins it with a test. The reviewer has not read the third version of the drafts.
+
+## 11. Sixth pass: what the kernel may wait for
+
+Written by the reviewer. Read only, nothing run, on `origin/epic/streams` at d57e30f7. STR6 is judged as if the last fix proposed
+for #1388 were in: as a correct implementation of its design.
+
+### 11.1 The rule
+
+The owner's principle is CONCURRENCY rule 4 ("a shortage now is a failure now") with its escape taken out. STR0 added "unless a
+named event will end it", and STR6 is what came through. The coordinator's wording ("not for the outside world") is too wide: a
+page read from a disk is the outside world, and no kernel with demand paging can refuse to wait for it. The line that holds is
+between **contents and room**. A page that exists and must be fetched is owed by one party to this request, as a call's reply is.
+Room depends on what other programs do next, and can be absent for ever with every party healthy.
+
+Proposed text for CONCURRENCY.md, replacing rule 4:
+
+> **4. A call never sleeps for room.** A call refused for memory, quota, disk space or a server's budget answers at once
+> (NO_MEMORY, QUOTA, NO_SPACE), or short if it has moved something. Where something could make room, the answer says so, and the
+> program asks for it and waits there, in a wait it made itself.
+>
+> **4a. A call sleeps for three things only:** a thread inside the kernel to finish with something (a lock, a hold, a walk); what
+> its caller asked to wait for (`object_wait`, `port_wait`, a futex, `channel_call`, a sleep); and a page it must touch, as a fault
+> on that page would. A fault may also wait for a grant: it has nobody to answer.
+>
+> **4b. Nothing is held across a wait for another program.** A call that must wait for a page or a grant lets go of its holds
+> first if it has done nothing, and ends short if it has.
+>
+> **4c. A pager answers a call's request at once**, with the page, a grant or a refusal. It may leave only a fault's request
+> unanswered while it makes room.
+
+It is still a rule after the exception, because the exception is a category (a fetch, which a fault makes anyway) and the
+forbidden thing is a category (room). 4c is a rule for servers that the kernel cannot enforce; the request must say whether it
+came from a fault.
+
+### 11.2 A. STR6's wait: remove it
+
+**Verdict: remove the wait, keep the accounting, and let the library wait in a call to the file's server.** The proposal is right
+in substance. Three corrections.
+
+1. **The kernel must tell the writer whether asking can help.** Without that, a library cannot tell "my job has dirty pages" from
+   "my job is simply full", and under other programs' writes it would loop: every round the server writes back someone's pages.
+   The count already exists (`Level::count`, the job's `dirty_paid`, `kcore/src/dirty.rs:144-170`). `stream_writev` answers QUOTA
+   with that count in a second register. It is a fact, not "call again", so rule 1 stands.
+2. **One round, not a loop.** Count 0: fail. Otherwise the library makes one `channel_call`, "make room": the server writes back
+   what was dirty when the request arrived, parks the reply meanwhile, and answers. The library tries the write once more. A second
+   QUOTA is the answer. A job at its limit cannot dirty more, so one round cleans every page of that job the server holds; what is
+   left is another server's, or a sibling took the room. The server needs to know nothing about payers. The round is bounded by
+   the dirty budget, because past it fsd refuses grants.
+3. **Appends are safe.** QUOTA comes only when nothing moved, so the second try is a whole append of its own. A short count is
+   returned as today. Two processes on one stream each make their own call.
+
+*What is lost, plainly.* First come, first served among writers of one job: a sibling can take the room and the first writer
+fails. The case of dirty pages under a second file server, which STR6 handles and has a test for. And a program that holds a
+stream but no connection gets QUOTA with no way to ask. I accept all three: each is a shortage reported as one.
+
+*Compared with (i), keeping STR6:* it is correct and more capable, and it is a wait for room, in real time, with no deadline,
+inside a call that is otherwise one copy. It costs 889 lines in three files plus hooks in the write path, the section end, the
+memory worker and the pager's flush, and call 19. Mapped stores at the same limit do not get it. *Compared with (ii), a smaller
+kernel wait on the file's own pager:* cheaper than (i) and it could serve mapped stores, but it is the same forbidden wait with a
+shorter queue. If the owner's rule is the rule, (ii) fails it too.
+
+*Strongest argument against removal:* STR6 is merged, modelled under loom, and reviewed; removing it puts risk back into the write
+path to buy a principle, and gives programs a worse answer in three cases. My reply: the principle is what keeps the next such
+wait out, and the three cases are honest failures.
+
+*What goes:* `kernel/src/user/dirtywait.rs`; in `kcore/src/dirty.rs` everything but the count (`DirtyWaiter`, `arrive`, `leave`,
+`credited`'s wake half, `wake`, `OWED`, `WbEnd`, `NoPick`); in `job/dirty_acct.rs` `dirty_pick`, `dirty_with`, `dirty_wake_pop`,
+`dirty_pass_on` and the per-VMO entries that only the pick reads; `pager_wait_writeback` in `pagers.rs`; `Wrote::Full`, the
+refusal note on the hart and `writer_waits` in the write path; the memory worker's DIRTY_WORK; the WRITEBACK request a waiter
+sends (`ksys/src/pager.rs:1739`; the T317 dirty notice stays); and `pager_fail_writeback`. *What stays:* all of STR5, and
+`dirty_add`, `dirty_sub*` and `dirty_paid`, which STR16's payer tests read (verified in `origin/str16`'s diff). Size M, change
+risk M: the hooks sit on hot paths. PR #1388 is closed unmerged.
+
+### 11.3 B. The grant wait: leave it in the kernel, and change two things around it
+
+**Verdict: do not move it out.** A grant is the server's answer to a request the write made for it: in substance a call to one
+known program, ended by its answer or its death. It must exist for mapped stores in any case. Moving it out would make every
+growing write a refusal, a message and a second write, and end "one system call whatever the offset". memfsd answers every grant
+request at once, in the handler (verified, `daemons/src/bin/memfsd.rs:867-895`), so for `/tmp` this wait is already the length of
+a call.
+
+What breaks the rule is not the wait but two things near it.
+
+1. **STR10 item 5 turns the grant into a wait for room.** fsd would hold grants while writebacks complete, so a write sleeps on
+   disk progress. Change it (rule 4c): past its budget fsd refuses a call's grant request at once with a status of its own; the
+   write ends short or with that status; the library makes the same "make room" call as in A and tries once more. fsd holds only
+   a fault's request. One mechanism then serves both shortages.
+2. **The append hold is kept through the grant wait** (verified: `write_appending` takes it, and `granted` sleeps inside
+   `chunk_rounds`, `kernel/src/user/stream.rs:861-968`). So is the wait for an absent tail page. Other appenders then wait on
+   another program. Apply rule 4b, as `read_call` and STR6 already do: with nothing written, let go, wait, begin again; with
+   something written, end short. The request already asks for the whole write, so an append normally stays one piece; it splits
+   only when the server grants less than was asked, which is the server's choice near a full disk.
+
+*Strongest argument against:* the kernel still sleeps, with no deadline, on a user program's goodwill, and 4c is a promise the
+kernel cannot check. A stuck fsd stops every growing write. True; it also stops every page-in, and a program's file server is
+the one program it cannot avoid trusting. And after item 2 an appender can be overtaken by later ones while it waits, so the
+order of 2026-12-20 item 2 ("served in order") weakens to "no append is interleaved".
+
+### 11.4 C. The sweep
+
+| Sleep | Where | Verdict |
+|---|---|---|
+| `object_wait`, `port_wait*`, futex, `channel_call`, `channel_reply_wait`, sleeps | `waits.rs:138`, `:349`, `:576`, `:1518`, `hot.rs` | Passes: asked for |
+| Append and seek holds | `stream.rs:92` | Contention, **but breaks 4b today**: the holder may be asleep on a pager (B item 2) |
+| Fence, walk, REPLACE, a supply's hold on its source | `fence.rs:85-88`, `spaceop.rs:174` | Passes: contention |
+| A page of a pager's VMO, in a fault | `pagers.rs:410` | Allowed: nobody to answer |
+| The same in a call (`stream_readv`, `stream_writev`'s old tail, `vmo_read`, `vmo_write`, a copy to the caller's buffer) | `pagers.rs:410`, `stream.rs:234-275` | Allowed by 4a: a fetch |
+| A page out on the system's swap, in a fault or a call; `pager_supply`'s source page (T389) | same path | Allowed by 4a |
+| A grant, in a fault | `pagers.rs:499` | Allowed |
+| A grant, in a stream write | `stream.rs:939-968` | Allowed as a call to the server, **on conditions 1 and 2 of B** |
+| A writer at its limit, for write-back (STR6) | `dirtywait.rs`, `pagers.rs:526-605` | **Breaks it: room.** Remove |
+| A full pager channel | unsent list, `pagers.rs` `flush_marked` | Passes: nothing sleeps |
+| A pager object that is going | `pagers.rs:682` | Passes: contention with the destroyer |
+| Teardown, suspension, exit | `lifecycle.rs:258`, `:1191`, `:1301` | Passes as far as read (comments only) |
+| The IOMMU's command completion, with a time bound | `iommu.rs:791-801`, `deferred.rs:351-379` | The machine's own hardware; a deadline as backstop is against rule 2. Not read closely; pre-existing |
+| Kernel workers idling; test hooks | `collector.rs`, `deferred.rs:482`, `calls.rs:2045` | Not calls |
+| Reclaim on a refused allocation | not read | T354 already says some refusals for room are retried; check it against rule 4 |
+
+**Should `vmo_read` of a pager's page stay?** After STR20 and STR22 only the server can make that call on its own VMO, where it
+waits for itself. I would have `vmo_read` and `vmo_write` answer a refusal for an absent page of a pager's VMO, in STR22. Uncached
+stream reads stay: a fetch, and taking it out would cost the shared offset its atomicity for no gain.
+
+### 11.5 Tickets, order, spec text
+
+1. Merge #1391 (STR16) first; it reads the counts and never the wait. Close #1388.
+2. **New ticket, the removal** (after #1391, before STR10): 11.2's list; QUOTA carries the count; SYSCALLS, INVARIANTS, ABI major.
+   The suite tests that assert the wait (`a_writer_at_its_limit_continues_when_its_pages_are_written`, `a_failed_disk_ends_the_wait`
+   and their kin) become tests of the count and of the library's one round.
+3. **New ticket, 4b in the stream write** (B item 2): small, in `stream.rs`; its test is an appender that is not held up by one
+   whose grant is pending.
+4. **STR10** changes: item 4 loses "ends payers' waits (STR6)"; item 5 as B item 1; it gains the "make room" request in
+   `fileserver` and `rt`'s file library, and the grant request's "from a fault" flag (kernel, one bit, with ticket 3).
+5. **STR22**: the refusal for an absent page of the server's own VMO, if the owner agrees.
+
+Spec text, all needing the owner's approval:
+- KERNEL-V1-SPEC, amendment of 2026-12-20, item 6, third bullet becomes: "A writer whose job, or a job above it, is at its limit
+  is refused with QUOTA at once, or ends short if it has written something. The answer says how many dirty file pages are charged
+  below that limit, so that the writer can ask their server to write them back. Nothing waits."
+- The same amendment, item 5, gains: "A writer that has written nothing lets go of the append hold before it waits for a grant.
+  A request says whether a fault or a call made it; a pager answers a call's at once."
+- Item 2, "Those that wait are served in order" becomes "Those that wait for the hold are served in order".
+- S4-SPEC gains the "make room" request on a file's connection.
+
+### 11.6 For the owner to decide
+
+1. The rule's wording, and above all whether a fetch (4a's third case) is allowed in a call. I say yes.
+2. A: removal as in 11.2, the smaller kernel wait, or STR6 as it is. Removal loses first-come order, the second-server case and
+   stream-only holders.
+3. B: whether fsd may hold a fault's grant (the alternative is a fault that fails), and whether a weaker append order is
+   acceptable.
+4. Whether a server's `vmo_read` of its own absent page should refuse.
+
+Not verified: #1388's code; what STR13 relies on; reclaim, the IOMMU waits and the lifecycle waits beyond their comments; that
+`dirty_attach`'s entries have no reader but the pick; that mapped stores at the limit fault today (taken from the audit).
+
+## Sixth note by the requesting session (not the reviewer's text)
+
+Section 11 was checked in the code and taken into STR25, STR26, STR10 and the drafts (OD451), with four differences:
+
+- **11.3, item 2, does not keep a large append whole.** It says the request asks for the whole write, so an append normally stays one piece. The request does, but it is made only when a **chunk** meets a page it has no leave for (`grant_gate` and `trap_gate` see one chunk of 64 KiB). A
+  larger append may have written its first chunks by then, and ending short there lets another append in. STR26 looks at the whole write before the first byte.
+- **One round is not enough for the server's budget.** Another program's writes could take the room each time, and an ordinary copy would fail for no fault of its own. `MakeRoom` allows the range before it answers, and serves requests in order. At a job's own limit it is one round, as 11.2 says.
+- **A bit and not a count** in QUOTA's second result: a count would tell a program about jobs beside it.
+- **The wait for a free frame** (`swap_make_room`, `kernel/src/user/calls.rs`), which the sweep left unread, is a wait for room in form. It is allowed by name: the memory was charged and promised.
+
+The reviewer has not read STR25, STR26 or the drafts.
+
+## 12. Seventh pass: the waiting plan
+
+Written by the reviewer. Read only, nothing run, on `origin/epic/streams` at d9388f20. Findings are **[approval]** (blocks
+approving the draft text), **[build: ticket]** or **[minor]**.
+
+**The short answer.** The plan is right and STR6 should not stay. The four departures from section 11 are all improvements, and
+the sixth note is right that my 11.3 would have split a large append. The text should not be approved as it stands: one sentence
+of the rule is false, the rule is not yet true of reads, and `MakeRoom` as drafted fails in the two cases it exists for.
+
+### 12.1 STR26: leave for the whole write first
+
+**The reading is right.** `grant_gate` and `trap_gate` judge `off + len` of one chunk (`kcore/src/aspace/file.rs:659`, `:1555`);
+`more` only widens the request. A large append writes chunks and then meets the limit.
+
+**"An append is one piece" holds in every case I tried.** Pages past the content size can be touched only by a write that takes
+the append hold (`write_appending`, `kernel/src/user/stream.rs:704`), and a mapped touch there is a fault, so between the look and
+the last byte only the server can take leave away: a revoke or a cut. Item 4 then ends the write short, which is one piece as
+far as it went. A grant used by another writer is found by the next look, with the hold. A partial grant followed by a refusal
+writes the part and ends short through the existing `denied` path, provided "begin again" keeps that state: say so in the ticket.
+Bad buffers end it short. Two threads on one offset: the second simply goes first. Letting go of the seek hold is right, or the
+stream's sharers wait on the server.
+
+**F12.1 [build: STR26] The rule it implements is not made true of reads.** A read at the stream's offset takes the seek hold
+(`stream.rs:1038`) and waits for the file's own absent page with it held (`read_chunk` with `holding`, `page_wait`, `:284`); it
+lets go only for the caller's buffer (`ReadEnd::Blocked`, `:1063`). A write inside the file that must fetch a partly overwritten
+page does the same. STR26 covers grants and the old tail only. Extend it: any wait for a page with a hold held is "let go, wait,
+begin again" before the first byte and "end short" after. The read path already has the shape.
+
+**F12.2 [minor] Starvation.** A large append among steady small ones can go round without end; each round is a server round
+trip, and the call stays killable. "Stop and ask" is enough for now. The absent tail page can likewise be reclaimed again between
+the wait and the retake. Both are rare and neither is a hang.
+
+**F12.3 [minor] Order.** STR26's `blocked_by` omits STR18 and STR20, which change the same gates (STR18 item 11; STR20's "grants
+bind Files"). The whole-range look must apply both. Build it after them.
+
+**Cost.** One comparison for a limit. For a trapped file the bits of the write's own pages, whose leaves the write touches
+anyway. Fine.
+
+### 12.2 STR10's `MakeRoom`
+
+**F12.4 [approval] At a job's own limit it does nothing.** The draft and STR10 item 11 stop the write-back when the server "can
+allow the range". At a job's limit the range is already allowed: the grant was never the problem, the quota is. So fsd answers at
+once, writes nothing back, and the second write is QUOTA. The request needs to say why it is made. Replacement for S4 item 1:
+"`MakeRoom(offset, length, why)` on a connection with WRITE. With `why` BUDGET the server writes back what was waiting when the
+request arrived, a run at a time, until it can allow bytes of the range from its start or nothing is left, and allows them before
+it answers. With `why` QUOTA it writes back all that was waiting when the request arrived. It serves others meanwhile, and takes
+such requests in the order they came."
+
+**F12.5 [approval] A write larger than the budget fails for ever.** STR26 asks leave for the whole range; STR10 item 5 refuses
+"at once" past the budget; `MakeRoom` answers whether "the range" is allowed. A single write of more than twice a tenth of RAM
+can never be allowed whole, so it gets the budget status every time, where it should proceed in parts. Both the grant request and
+`MakeRoom` must allow the **prefix that fits** and refuse the rest; the kernel then writes the part and ends short. Replacement
+for S4 item 2: "The answer says how much was written back, and how many bytes from `offset` are now allowed." STR10 item 5: "a
+stream write's request is granted as far as the budget lets it, and the rest refused at once". The library stops when nothing
+was written back and nothing is allowed.
+
+**F12.6 [build: STR10] An append has no offset to ask for.** The library does not know the content size the retry will start
+at. Give `MakeRoom` an append form in which the server uses its own end.
+
+**F12.7 [minor] Two queues.** Held fault grants are served "oldest first" and `MakeRoom` "in the order they came", with no order
+between the two. Make it one queue.
+
+*Sound as written:* a client that asks and never writes pins nothing, because item 4 takes spare grants back before any refusal;
+a dead disk answers with its error; many clients queue; termination holds once F12.5's stop condition is in. A client can force
+write-back by asking repeatedly, as it can with `fsync` today.
+
+**F12.8 [owner] A short append reaches the program.** STR26 item 6 returns a short append as it is. After this plan any append
+larger than what the server grants at once is short, where today it completes. Many programs do not loop on a short write to a
+file. I would have libc's `write` go on after a short append too: the kernel still keeps each piece whole, and the alternative is
+silent truncation in programs that never check.
+
+### 12.3 STR25: one bit
+
+**Fine as written.** One bit is all the library uses. It still tells a program that some job under the refusing ancestor has
+unwritten file pages; that is one bit, the refusing level is the useful place to read it, and timing shows as much. It meets rule
+1: it states a fact, and the library's one further try is bounded. The deletion list is complete as far as I can check, and the
+acceptance test fails today because the first case sleeps.
+
+### 12.4 The rule's text
+
+**F12.9 [approval] "A server answers a call's request at once, with the page, the grant or a refusal" is false.** A page read
+from a disk is not at once, and the rule's own third bullet allows that wait. The same words are in the KERNEL-V1-SPEC draft,
+item 2. Replace both with: "A server never makes a call wait for room: it answers a call's request for a grant at once, with the
+grant or a refusal, and a request for a page as soon as the page is read. Only a fault's request may be left while the server
+makes room."
+
+**F12.10 [approval] "Three things only" forbids waits that will remain.** After STR25 and STR26 these are outside the three
+bullets and the parenthesis: the IOMMU's bounded wait for a command to complete (`kernel/src/arch/riscv64/iommu.rs:791-801`),
+which is the machine's hardware and has a deadline as backstop; the refusals T354 lists as retried or waited on; and, until
+F12.1 is built, "nothing is held" is false of the seek hold. Either name them ("the kernel does not meet this yet: T354, the
+IOMMU") as the page's opening paragraph already does for other rules, or add "the machine's own hardware" as a fourth thing.
+
+**A tighter version**, for the owner who wants one sentence:
+
+> **4. A call waits only for a thread in the kernel to finish, for what its caller asked it to wait for, or for a page or a
+> leave that one server owes it. It never waits for room, and it holds nothing while it waits for a server.**
+
+The three paragraphs of the draft then become its notes: what room is (memory, quota, disk space, a budget; not memory already
+charged), what "holds nothing" means in practice, and the server's half. That is short enough to be used and precise enough to
+judge by: for a new wait, ask which of the three it is, and what is held.
+
+### 12.5 The other spec text
+
+- KERNEL-V1-SPEC draft, item 1, replaces the bullet at line 1132; quote the whole bullet, since its last sentence ("The wait also
+  ends when …") goes too. Item 2 needs F12.9's wording. Item 3 is right.
+- FS-SPEC draft: right (line 317).
+- I found no other sentence made false in KERNEL-V1-SPEC, S4-SPEC or FS-SPEC by searching for the waits; S9-SPEC's "rule 4" is its
+  own; NET-SPEC does not lean on it.
+- `work/STR0.md:35` and `:65` still say a write "sleeps until the server grants"; true, but add "holding nothing".
+
+### 12.6 Order, and whether anything is not worth doing
+
+STR25 first is right: it only removes. Then STR18, STR20, STR26, in that order (F12.3). STR10 after all of them. Nothing here is
+not worth doing, and I see no simpler whole: the pieces are one rule, one removal, one change to the write's shape, and one
+request.
+
+Not verified: `trap_gate`'s body beyond its signature and the note's description; `swap_make_room` beyond its header; that
+`dirty_attach`'s entries have no other reader (STR25 says to check); fsd's parking of replies; whether libc's `write` loops on
+short counts today; USER-VIEW-SPEC and OS-ARCHITECTURE.
+
+## Seventh note by the requesting session (not the reviewer's text)
+
+Section 12 was checked and taken in: the seek hold (F12.1) in STR26, `why`, the part that fits and the append form (F12.4 to F12.6) and the one queue (F12.7) in STR10 and the S4-SPEC draft, the order (F12.3), and the rule in the reviewer's one sentence with its notes. On F12.8 the
+tickets follow the reviewer: libc's `write` goes on after a short append. libc does not do that today for any short write (`File::stream_write`). One error the review did not catch, the requesting session's own: the first draft allowed a wait for "memory a program has already been charged
+for". T354 records the owner's ruling against waiting for a write-out to swap, and leaves exceptions to the owner. The clause is gone from the rule, and the question, with a recommendation, is in T354. The sixth note's last point is withdrawn with it. The reviewer has not read the second version.

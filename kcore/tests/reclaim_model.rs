@@ -413,7 +413,7 @@ fn the_sweep_follows_a_reference_clock_and_never_drops_what_it_must_not() {
                         .filter(|&i| w.st[i as usize] == St::Transit)
                         .count();
                     assert_eq!(
-                        w.vmos.writeback_done(w.pv, lo, len),
+                        w.vmos.writeback_done(&mut w.jobs, w.pv, lo, len),
                         Ok(done as u64),
                         "{tag}"
                     );

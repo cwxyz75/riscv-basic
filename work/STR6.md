@@ -11,6 +11,9 @@ blocked_by: [STR5]
 refs: [STR0, STR5, OD394, CONCURRENCY, SYSCALLS]
 ---
 
+**Superseded (2026-12-21, OD451).** Merged in PRs #1373 and #1385. The owner has since decided that a kernel call never waits for room, and STR25 takes the wait out. Do no more work on it. PR #1388 is closed unmerged. The text below is what was
+built.
+
 ## Today
 
 No counter says how many dirty pages a job pays for, and nothing signals that one was written back. Without this ticket a writer faster than
