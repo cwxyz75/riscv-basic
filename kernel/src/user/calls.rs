@@ -2121,14 +2121,18 @@ pub(super) fn vmo_seal_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply 
 /// `pager_writeback_done(pager, vmo, offset, length) -> pages, unpaid` (T317, STR5), with no `OBJ0` (OMM3).
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 pub(super) fn pager_writeback_done_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
-    let (n, unpaid) = call_section(cx, (false, Sp::None), |c| {
+    let (n, unpaid, e) = call_section(cx, (false, Sp::None), |c| {
         let ksys::CallCtx {
             objs, handles, mem, ..
         } = c;
         let caller = pager_caller(objs, *handles)?;
-        ksys::pager::pager_writeback_done_in(caller, &mut **mem, a)
+        ksys::pager::pager_writeback_done_end(caller, &mut **mem, a)
     })
     .map_err(|e| (e, None, None))?;
+    if n > 0 {
+        // (STR6: the writers that asked for this VMO's write-back look again, and ask again for what is still dirty: a request is answered once)
+        end_grant_waits(&e);
+    }
     Ok((Some(n), Some(unpaid)))
 }
 

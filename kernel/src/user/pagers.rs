@@ -533,7 +533,8 @@ pub(super) fn pager_wait_writeback(
 ) -> WbEnd {
     let r = wait_writeback(vmo, mine);
     // (a wake that came before any step above ended the wait another way is the wake: the pages the picked VMO had were what it was for, and the writer's room is there)
-    if r != WbEnd::Woken && mine.is_woken() {
+    // (not a stop: the interrupt flag is taken by the stop's own call, and the caller passes the wake on)
+    if matches!(r, WbEnd::Nothing | WbEnd::Pager(_) | WbEnd::Again) && mine.is_woken() {
         WbEnd::Woken
     } else {
         r

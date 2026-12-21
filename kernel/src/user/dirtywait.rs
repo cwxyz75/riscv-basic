@@ -34,8 +34,6 @@ pub(super) struct DirtyWait {
     front: bool,
     /// A count of 0 was found once, and the write tried again.
     retried: bool,
-    /// Picks that found no VMO in a row.
-    nopick: u8,
 }
 
 /// Run `f` on job `level`'s level and its list of waiters, under the job's lock. `None`: the job is gone.
@@ -60,7 +58,6 @@ impl DirtyWait {
             linked: false,
             front: false,
             retried: false,
-            nopick: 0,
         }
     }
 
@@ -112,37 +109,32 @@ impl DirtyWait {
         let mut tried = [0u64; 8];
         let mut n = 0usize;
         loop {
+            if n > 0 {
+                // (a search is a walk of the level's subtree: the interrupts get their turn between two)
+                crate::irq::window();
+            }
             let pick = kmem::jobs()
                 .jobs()
                 .dirty_pick(level, tried.get(..n).unwrap_or(&[]));
             let Some((id, uid)) = pick else {
-                if n > 0 || self.nopick >= 64 {
+                if self.node.is_woken() {
+                    return self.woken(level);
+                }
+                if n > 0 {
                     self.leave();
                     return Next::Fail(Status::Quota);
                 }
-                // (a page is being recorded or credited and its entry is not there yet: the write is tried again, which is the look)
-                self.nopick = self.nopick.saturating_add(1);
-                crate::irq::window();
-                return Next::Retry;
+                // (a page is being recorded or credited and its entry is not there yet, or is being given back: the credit that follows is certain, and the writer sleeps for it alone)
+                return match super::pagers::pager_wait_writeback(None, &self.node) {
+                    super::pagers::WbEnd::Woken => self.woken(level),
+                    _ => self.stopped(),
+                };
             };
-            self.nopick = 0;
             match super::pagers::pager_wait_writeback(
                 Some(kcore::aspace::VmoRef { id, uid }),
                 &self.node,
             ) {
-                super::pagers::WbEnd::Woken => {
-                    // (the wake took the node off the list: it is the writer's own, and it is linked again at the front if the room is not there)
-                    self.linked = false;
-                    self.node.rearm();
-                    self.front = true;
-                    if super::lifecycle::killed_now().is_some()
-                        || super::lifecycle::take_interrupt()
-                    {
-                        self.pass_on(level);
-                        return Next::Fail(Status::Interrupted);
-                    }
-                    return Next::Retry;
-                }
+                super::pagers::WbEnd::Woken => return self.woken(level),
                 super::pagers::WbEnd::Again => return Next::Retry,
                 // (nothing in that VMO can be written back, its pager is gone or it ended: the next one)
                 super::pagers::WbEnd::Nothing
@@ -153,6 +145,9 @@ impl DirtyWait {
                             n = n.saturating_add(1);
                         }
                         None => {
+                            if self.node.is_woken() {
+                                return self.woken(level);
+                            }
                             self.leave();
                             return Next::Fail(Status::Quota);
                         }
@@ -162,15 +157,32 @@ impl DirtyWait {
                     self.leave();
                     return Next::Fail(s);
                 }
-                super::pagers::WbEnd::Stopped => {
-                    self.leave();
-                    if super::lifecycle::killed_now().is_none() {
-                        super::lifecycle::take_interrupt();
-                    }
-                    return Next::Fail(Status::Interrupted);
-                }
+                super::pagers::WbEnd::Stopped => return self.stopped(),
             }
         }
+    }
+
+    /// A wake took the node off the list: it is the writer's own, and it is linked again at the front if the room is not there. A wake that comes with a kill or an interrupt is passed on.
+    #[inline(never)]
+    fn woken(&mut self, level: JobId) -> Next {
+        self.linked = false;
+        self.node.rearm();
+        self.front = true;
+        if super::lifecycle::killed_now().is_some() || super::lifecycle::take_interrupt() {
+            self.pass_on(level);
+            return Next::Fail(Status::Interrupted);
+        }
+        Next::Retry
+    }
+
+    /// A kill or an interrupt ended the wait: the node leaves the list (a wake that had taken it is passed on) and the call is interrupted.
+    #[inline(never)]
+    fn stopped(&mut self) -> Next {
+        self.leave();
+        if super::lifecycle::killed_now().is_none() {
+            super::lifecycle::take_interrupt();
+        }
+        Next::Fail(Status::Interrupted)
     }
 
     /// The node is off the list: taken off under the job's lock if it is still on it; a wake that had taken it off, and that nobody used, is passed on.

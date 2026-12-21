@@ -102,7 +102,6 @@ impl World {
             self.q.lock().unwrap().name(id, id as u64 + 1);
         }
         let mut front = false;
-        let mut after_empty = false;
         loop {
             if self.charge() {
                 self.done.fetch_add(1, Ordering::SeqCst);
@@ -115,14 +114,13 @@ impl World {
             };
             if !linked {
                 // (nothing is counted: one more charge, for pages that came back meanwhile, then QUOTA)
-                if after_empty || !self.charge() {
+                if !self.charge() {
                     self.quota.fetch_add(1, Ordering::SeqCst);
                 } else {
                     self.done.fetch_add(1, Ordering::SeqCst);
                 }
                 return;
             }
-            after_empty = false;
             if self.charge() {
                 let stale = {
                     let mut q = self.q.lock().unwrap();

@@ -2438,7 +2438,39 @@ pub fn pager_writeback_done_in<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     a: [u64; 6],
 ) -> Result<(u64, u64), Status> {
-    let (_, vmo, first, count) = range(caller, mem, &a)?;
+    pager_writeback_done_end(caller, mem, a).map(|(c, u, _)| (c, u))
+}
+
+/// [`pager_writeback_done_in`], and the ending of the waits of the writers that asked for this VMO's write-back (STR6: each looks again, and asks again for what is still dirty, so that no writer
+/// sleeps with its request answered).
+pub fn pager_writeback_done_end<M: PhysMem>(
+    caller: Caller<'_>,
+    mem: &mut dyn MemAccess<M>,
+    a: [u64; 6],
+) -> Result<(u64, u64, Ending), Status> {
+    let (pager, vmo, first, count) = range(caller, mem, &a)?;
+    let (cleaned, unpaid) = writeback_done_pieces(mem, vmo, (first, count))?;
+    Ok((cleaned, unpaid, writeback_waits_of(pager.obj, vmo)))
+}
+
+/// The ending of the waits for a write-back of `vmo` (STR6).
+fn writeback_waits_of(obj: ObjId, vmo: kcore::aspace::VmoRef) -> Ending {
+    Ending {
+        obj,
+        vmo,
+        first: WRITEBACK_KEY,
+        end: GRANT_KEY,
+        result: kcore::pager::encode(Ok(())),
+    }
+}
+
+/// The window of `pager_writeback_done_in`, a piece at a time. A frame of its own (KT13).
+#[inline(never)]
+fn writeback_done_pieces<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    vmo: kcore::aspace::VmoRef,
+    (first, count): (u64, u64),
+) -> Result<(u64, u64), Status> {
     let (mut cleaned, mut unpaid, mut at) = (0u64, 0u64, 0u64);
     while at < count {
         let n = count.saturating_sub(at).min(kcore::aspace::REPAY_PAGES);

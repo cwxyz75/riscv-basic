@@ -642,7 +642,7 @@ fn a_write_refused_at_its_second_run_leaves_the_ledger_as_it_was() {
     assert_eq!(w.vmos.payer_of(w.pv.id, 0), Some(w.who[0]));
 }
 
-/// STR6: the count of a job's dirty pages moves with the pages (a write, a writeback, a cut), the entry of the VMO goes with the last page, and the "has dirty" list of the parent follows the count.
+/// STR6: the count of a job's dirty pages moves with the pages (a write, a writeback, a cut), the entry of the VMO goes with the last page, and a search of the job's subtree finds what is left.
 #[test]
 fn the_dirty_count_follows_the_pages_and_the_entry_goes_with_the_last() {
     let mut w = clean_file([Limits::UNLIMITED; 3], 4);
@@ -685,7 +685,7 @@ fn the_dirty_count_follows_the_pages_and_the_entry_goes_with_the_last() {
     assert_eq!(
         w.jobs.dirty_pick(JobId::ROOT, &[]),
         None,
-        "the has-dirty list is empty"
+        "nothing is left to find"
     );
 }
 

@@ -103,7 +103,8 @@ impl Jobs {
             if credit && Some(c) == stop {
                 credit = false;
             }
-            if credit && l.credited(n, now == 0) {
+            // (a count that reaches 0 wakes every writer even where no room came: none has a page left to wait for, and each finds QUOTA at its next look)
+            if (credit || now == 0) && l.credited(if credit { n } else { 0 }, now == 0) {
                 self.dirty_wake_push(c);
             }
             cur = self.0.heads.parent(JobId(c)).map(JobId::index);

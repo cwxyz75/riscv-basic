@@ -375,7 +375,7 @@ impl Vmos {
                 l.dirty_add(actor, uid, count);
             }
             if cur != 0 {
-                l.dirty_sub_to(from, uid, count, (to != 0).then_some(actor));
+                l.dirty_sub_to(from, uid, count, Some(actor));
             }
             for p in page..page.saturating_add(count) {
                 if to != 0 {
