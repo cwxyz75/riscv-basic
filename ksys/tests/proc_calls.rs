@@ -5264,7 +5264,7 @@ fn a_vmo_with_children_may_grow_and_may_not_shrink() {
             .get(abi::Handle(child))
             .unwrap();
         match w.objs.with_obj(e.obj, |o| match o {
-            ipc::KObj::Vmo(i) => Some(*i),
+            ipc::KObj::Vmo(i, _) => Some(*i),
             _ => None,
         }) {
             Some(Some(i)) => i,

@@ -167,7 +167,7 @@ fn checked<M: PhysMem, X: Machine>(
             let fits = matches!(
                 (topic, &*obj),
                 (info::HANDLE_BASIC, _)
-                    | (info::VMO, KObj::Vmo(_))
+                    | (info::VMO, KObj::Vmo(..))
                     | (info::PROCESS, KObj::Process(_))
                     | (info::THREAD, KObj::Thread(_))
                     | (info::JOB, KObj::Job(_))
@@ -235,7 +235,7 @@ fn checked<M: PhysMem, X: Machine>(
                 w.push(rq.node.key().1);
                 Ok(Target::Done)
             }
-            KObj::Vmo(id) => Ok(Target::Vmo(*id)),
+            KObj::Vmo(id, _) => Ok(Target::Vmo(*id)),
             KObj::Stream(st) => Ok(Target::Stream(*st)),
             KObj::Job(j) => Ok(Target::Job(j.id)),
             // (not reached: `kind_fits` above)
@@ -275,6 +275,11 @@ fn vmo<M: PhysMem, X: Machine>(
         .unwrap_or((pages.saturating_mul(4096), 0));
     w.push(content);
     w.push(modified);
+    // (STR7: the holders outside the file's maker, exact as of the close that ended the last one: the counts change in that close's own section)
+    let (outside, exec_out, write_out) = vmos.file_counts(id.id).unwrap_or((0, 0, 0));
+    w.push(u64::from(outside));
+    w.push(u64::from(exec_out));
+    w.push(u64::from(write_out));
     Ok(())
 }
 
@@ -536,7 +541,7 @@ fn name_target<X: Machine>(
     let (entry, (nameable, seen)) =
         ipc::resolve_with(objs, handles, h, None, Rights::NONE, |obj| {
             let seen = match obj {
-                KObj::Vmo(id) => Seen::Vmo(*id),
+                KObj::Vmo(id, _) => Seen::Vmo(*id),
                 KObj::Thread(t) => Seen::Thread(t.tid.filter(|_| !t.terminated && !t.gone)),
                 KObj::Process(p) => Seen::Process(p.pid),
                 _ => Seen::Other,

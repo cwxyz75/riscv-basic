@@ -128,3 +128,53 @@ fn a_streams_calls_do_not_depend_on_how_many_streams_the_vmo_has() {
         "the write's sections depend on the streams the VMO has"
     );
 }
+
+/// STR7: the close that ends a file's last holder outside its maker does work independent of how many other files there are: it changes the counts of its own VMO, posts one note (room made with
+/// the file's record), and the memory worker's take pops it; none of it visits an entry of any map or looks at another file (with 1 and with 10,000 other files, each with a holder of its own).
+#[test]
+fn the_last_close_of_a_files_holders_does_not_depend_on_how_many_files_there_are() {
+    use kcore::aspace::Hold;
+    use kcore::object::ObjId;
+    for others in [1usize, 10_000] {
+        let mut jobs = Jobs::new();
+        let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+        let mut vmos = Vmos::new();
+        let mut mm = Mm {
+            db: FrameDb::new(4000, 200_000),
+            mem: FakeMem::default(),
+        };
+        let mut make = |vmos: &mut Vmos, n: u64| -> VmoRef {
+            vmos.reserve_one().unwrap();
+            let id = vmos
+                .create_in(&mut jobs, 1, job, vmos.host_uids(1))
+                .unwrap();
+            let mut at = FileAt::NEW;
+            while !vmos
+                .set_content_size_step(&mut mm, &mut jobs, id.id, 0, 1, &mut at)
+                .unwrap()
+            {}
+            assert!(vmos.file_claim(id.id, ObjId::from_words([n + 1, 0]).unwrap()));
+            assert!(vmos.file_out_add(id.id, Hold::NONE));
+            id
+        };
+        let files: Vec<VmoRef> = (0..others as u64 + 1).map(|n| make(&mut vmos, n)).collect();
+        let target = files[files.len() / 2];
+        let before = kcore::fmap::visits();
+        vmos.file_out_drop(target.id, Hold::NONE);
+        assert_eq!(vmos.file_counts(target.id), Some((0, 0, 0)));
+        let (v, _) = vmos.take_holders().expect("the last close left its note");
+        assert_eq!(
+            v, target,
+            "{others} other files: the note is the file's own"
+        );
+        assert!(
+            vmos.take_holders().is_none(),
+            "{others} other files: one note, no other file looked at"
+        );
+        assert_eq!(
+            kcore::fmap::visits() - before,
+            0,
+            "{others} other files: the close visited a map entry"
+        );
+    }
+}

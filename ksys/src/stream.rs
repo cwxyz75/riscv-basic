@@ -8,7 +8,7 @@
 use abi::rights::{Rights, VmoRights};
 use abi::status::Status;
 use abi::Handle;
-use kcore::aspace::{VmoError, VmoRef};
+use kcore::aspace::{Hold, VmoError, VmoRef};
 use kcore::ipc::{self, Kobjs, Quota};
 use kcore::job::JobId;
 use kcore::pagetable::PhysMem;
@@ -62,7 +62,7 @@ pub fn create_in<M: PhysMem>(
     if flags & abi::stream::WRITE != 0 {
         need |= Rights::WRITE.0;
     }
-    let vmo = ipc::vmo_of(
+    let (vmo, obj_flags) = ipc::vmo_flags_of(
         objs.registry_for_call(),
         handles,
         Handle(a[0]),
@@ -75,17 +75,39 @@ pub fn create_in<M: PhysMem>(
         mem.ledger(),
         (a[3], abi::deny::STREAM),
     )?;
+    stream_finish(objs, handles, mem, (vmo, obj_flags, need), (a, payer))
+}
+
+/// [`create_in`]'s end after the job's checks: the seek offset, the record's making and the object. A frame of its own (KT13).
+#[inline(never)]
+fn stream_finish<M: PhysMem>(
+    objs: &mut Kobjs,
+    handles: &klock::htcell::HtCell,
+    mem: &mut dyn MemAccess<M>,
+    (vmo, obj_flags, need): (VmoRef, u8, u32),
+    (a, payer): (&[u64; 6], kcore::job::Payer),
+) -> Result<Handle, Status> {
+    let flags = a[1];
+    // (STR7: a stream made from a view is a holder outside the file's maker, counted from its making to its destruction)
+    let view = obj_flags & ipc::vmo_obj::VIEW != 0;
+    let write = flags & abi::stream::WRITE != 0;
     if a[2] > abi::user::TOP {
         return Err(Status::InvalidArgs);
     }
-    let key = stream_key(mem, vmo, flags, a[2])?;
+    let key = stream_key(
+        mem,
+        vmo,
+        flags,
+        a[2],
+        view.then_some(Hold { exec: false, write }),
+    )?;
     // (the stream's rights are the ones its flags give: READ and WRITE only as made, INSPECT, and the right to hand it on)
     let rights = (Rights::STREAM.0 & !(Rights::READ.0 | Rights::WRITE.0)) | need;
     make_in(
         objs,
         handles,
         mem,
-        (ipc::StreamObj { vmo, key }, Rights(rights)),
+        ((vmo, key, view, write), Rights(rights)),
         payer,
     )
 }
@@ -97,13 +119,19 @@ fn make_in<M: PhysMem>(
     objs: &mut Kobjs,
     handles: &klock::htcell::HtCell,
     mem: &mut dyn MemAccess<M>,
-    (body, rights): (ipc::StreamObj, Rights),
+    ((vmo, key, view, write), rights): ((VmoRef, u64, bool, bool), Rights),
     payer: kcore::job::Payer,
 ) -> Result<Handle, Status> {
+    let body = ipc::StreamObj {
+        vmo,
+        key,
+        view,
+        write,
+    };
     let mut quota = Quota::new(mem.ledger(), payer);
     let made = ipc::stream_object_create_with(objs, handles.held_mut(), body, rights, &mut quota);
     if made.is_err() {
-        stream_undo(mem, body.vmo, body.key);
+        stream_undo(mem, body);
     }
     made
 }
@@ -115,11 +143,16 @@ fn stream_key<M: PhysMem>(
     vmo: VmoRef,
     flags: u64,
     seek: u64,
+    counted: Option<Hold>,
 ) -> Result<u64, Status> {
     let f = mem.fam(vmo);
     f.vmos.retain(vmo.id).map_err(|_| Status::BadHandle)?;
     match f.vmos.stream_new(vmo.id, flags as u32, seek) {
         Ok(k) => {
+            // (STR7: counted in the section that makes the stream's record, which only a file VMO has)
+            if let Some(h) = counted {
+                f.vmos.file_out_add(vmo.id, h);
+            }
             mem.end();
             Ok(k)
         }
@@ -138,10 +171,19 @@ fn stream_key<M: PhysMem>(
 
 /// A stream whose object could not be made: its record and the VMO's reference go back. A frame of its own (KT13).
 #[inline(never)]
-fn stream_undo<M: PhysMem>(mem: &mut dyn MemAccess<M>, vmo: VmoRef, key: u64) {
-    let f = mem.fam(vmo);
-    let _ = f.vmos.stream_remove(vmo.id, key);
-    let _ = f.vmos.release(f.mm, f.jobs, vmo.id);
+fn stream_undo<M: PhysMem>(mem: &mut dyn MemAccess<M>, body: ipc::StreamObj) {
+    let f = mem.fam(body.vmo);
+    let _ = f.vmos.stream_remove(body.vmo.id, body.key);
+    if body.view {
+        f.vmos.file_out_drop(
+            body.vmo.id,
+            Hold {
+                exec: false,
+                write: body.write,
+            },
+        );
+    }
+    let _ = f.vmos.release(f.mm, f.jobs, body.vmo.id);
     mem.end();
 }
 
@@ -196,11 +238,159 @@ pub fn set_flags_in<M: PhysMem>(
     }
 }
 
-/// The VMO a `vmo_set_content_size` names: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED for no RESIZE.
+/// The VMO a `vmo_set_content_size` names, its object's id and flags (`ipc::vmo_obj`): BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED for no RESIZE.
 pub fn content_vmo(
     objs: &Kobjs,
     handles: &dyn kcore::hview::Lookup,
     h: Handle,
-) -> Result<VmoRef, Status> {
-    ipc::vmo_of(objs.registry_for_call(), handles, h, VmoRights::RESIZE)
+) -> Result<(VmoRef, kcore::object::ObjId, u8), Status> {
+    ipc::vmo_object_of(objs.registry_for_call(), handles, h, VmoRights::RESIZE)
+        .map(|(v, o, f, _)| (v, o, f))
+}
+
+/// The first `vmo_set_content_size` of an object that is not a view makes it the **maker** of the file (STR7): the object carries the level NO_HOLDERS, up while no view, stream, mapping, PRIVATE
+/// child or read request made from a view is alive. Under the object's `OBJ`, in one take: the claim in the VMO's file record (one maker a file) and the flags of the object, with the level
+/// set to the count read there. A view, an object that is the maker already and an object that is gone change nothing. Run after the size is set (a file record is there), with no lock held.
+#[inline(never)]
+pub fn claim_maker<M: PhysMem>(
+    objs: &mut Kobjs,
+    mem: &mut dyn MemAccess<M>,
+    (vmo, obj, flags): (VmoRef, kcore::object::ObjId, u8),
+) {
+    if flags & (ipc::vmo_obj::VIEW | ipc::vmo_obj::SERVER) != 0 {
+        return;
+    }
+    ipc::vmo_flags_settled(&mut objs.view(), obj, |fl| {
+        if *fl & (ipc::vmo_obj::VIEW | ipc::vmo_obj::SERVER) != 0 {
+            return false;
+        }
+        if !mem.fam(vmo).vmos.file_claim(vmo.id, obj) {
+            mem.end();
+            return false;
+        }
+        *fl |= ipc::vmo_obj::SERVER;
+        let n = mem.fam(vmo).vmos.file_outside(vmo.id);
+        mem.end();
+        kcore::holders::settle(fl, || n, false);
+        true
+    });
+}
+
+/// `vmo_create_view(vmo, rights, job) -> view` (STR7, OD396): a second object on the same VMO, its handle carrying `rights` (`Rights::SAME`: the source's), charged to `job` as one object and no page.
+/// BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (the handle lacks DUPLICATE; or `rights` are not a subset of the handle's: a view never has a right its source handle lacked, EXECUTE included, as a
+/// duplicate has none), INVALID_ARGS (a bit no VMO handle has), the job's errors (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED, QUOTA), BAD_STATE (the VMO has no content size: it is not a file), QUOTA, NO_MEMORY.
+/// The view is counted in the file's `outside` (and `exec_out`, `write_out` as its rights say) from the section that makes it until its object's destruction; if it is the first, the maker's
+/// level NO_HOLDERS falls in this call, before it returns.
+#[inline(never)]
+pub fn create_view_in<M: PhysMem>(
+    objs: &mut Kobjs,
+    (handles, job): (&klock::htcell::HtCell, JobId),
+    mem: &mut dyn MemAccess<M>,
+    a: &[u64; 6],
+) -> Result<Handle, Status> {
+    let (vmo, _, _, have) = ipc::vmo_object_of(
+        objs.registry_for_call(),
+        handles,
+        Handle(a[0]),
+        Rights::DUPLICATE,
+    )?;
+    let rights = view_rights(have, a[1])?;
+    let payer = crate::payer_admit(
+        objs.registry_for_call(),
+        handles,
+        job,
+        mem.ledger(),
+        (a[2], abi::deny::VMO),
+    )?;
+    let mut flags = ipc::vmo_obj::VIEW;
+    if rights.has(VmoRights::EXECUTE) {
+        flags |= ipc::vmo_obj::EXEC;
+    }
+    if rights.contains(Rights::WRITE) {
+        flags |= ipc::vmo_obj::WRITE;
+    }
+    let server = view_counted(mem, vmo, flags)?;
+    view_made(objs, handles, mem, (vmo, flags, server), (rights, payer))
+}
+
+/// `create_view_in`'s end, with the view counted: the object and its handle, then the level; on a refusal the count and the reference go back. A frame of its own (KT13).
+#[inline(never)]
+fn view_made<M: PhysMem>(
+    objs: &mut Kobjs,
+    handles: &klock::htcell::HtCell,
+    mem: &mut dyn MemAccess<M>,
+    (vmo, flags, server): (VmoRef, u8, Option<kcore::object::ObjId>),
+    (rights, payer): (Rights, kcore::job::Payer),
+) -> Result<Handle, Status> {
+    let mut quota = Quota::new(mem.ledger(), payer);
+    let made =
+        ipc::vmo_object_create_flags(objs, handles.held_mut(), (vmo, flags), rights, &mut quota);
+    if made.is_err() {
+        view_undo(mem, vmo, flags);
+        return made;
+    }
+    // (the first view takes the level down, in this call: under the maker's `OBJ`, from the count read there. A maker that is gone, or none, has no level)
+    if let Some(obj) = server {
+        ipc::vmo_flags_settled(&mut objs.view(), obj, |fl| {
+            let n = mem.fam(vmo).vmos.file_outside(vmo.id);
+            mem.end();
+            kcore::holders::settle(fl, || n, false)
+        });
+    }
+    made
+}
+
+/// The rights of a view from the source handle's `have` and the `want` of the call: `Rights::SAME`, or a subset of `have` that a VMO handle may carry.
+fn view_rights(have: Rights, want: u64) -> Result<Rights, Status> {
+    let want = u32::try_from(want).map_err(|_| Status::InvalidArgs)?;
+    let want = Rights(want);
+    if want == Rights::SAME {
+        return Ok(have);
+    }
+    if !want.is_valid_for(VmoRights::MASK.bits()) {
+        return Err(Status::InvalidArgs);
+    }
+    if !want.is_subset_of(have) {
+        return Err(Status::AccessDenied);
+    }
+    Ok(want)
+}
+
+/// The view's reference on the VMO and its place in the file's counts, in one section of the VMO's family (BAD_STATE for a VMO that has no content size); the object of the file's maker, if
+/// it has one. A frame of its own (KT13).
+#[inline(never)]
+fn view_counted<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    vmo: VmoRef,
+    flags: u8,
+) -> Result<Option<kcore::object::ObjId>, Status> {
+    let f = mem.fam(vmo);
+    f.vmos.retain(vmo.id).map_err(|_| Status::BadHandle)?;
+    let hold = Hold {
+        exec: flags & ipc::vmo_obj::EXEC != 0,
+        write: flags & ipc::vmo_obj::WRITE != 0,
+    };
+    if !f.vmos.file_out_add(vmo.id, hold) {
+        let _ = f.vmos.release(f.mm, f.jobs, vmo.id);
+        mem.end();
+        return Err(Status::BadState);
+    }
+    let server = f.vmos.file_server(vmo.id);
+    mem.end();
+    Ok(server)
+}
+
+/// A view whose object could not be made: its reference and its place in the counts go back. A frame of its own (KT13).
+#[inline(never)]
+fn view_undo<M: PhysMem>(mem: &mut dyn MemAccess<M>, vmo: VmoRef, flags: u8) {
+    let f = mem.fam(vmo);
+    f.vmos.file_out_drop(
+        vmo.id,
+        Hold {
+            exec: flags & ipc::vmo_obj::EXEC != 0,
+            write: flags & ipc::vmo_obj::WRITE != 0,
+        },
+    );
+    let _ = f.vmos.release(f.mm, f.jobs, vmo.id);
+    mem.end();
 }

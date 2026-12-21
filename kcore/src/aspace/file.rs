@@ -13,7 +13,6 @@ use super::*;
 
 /// The bytes of a file VMO's length and the words of its holds, made the first time a content size is set (`Vmos::set_content_size_step`): a heap cell the VMO's record pays for
 /// (`job::VMO_RECORD_BYTES` has the room, held by `kcore/tests/record_bytes.rs`).
-#[derive(Debug)]
 pub struct FileRec {
     /// The file's length in bytes, at most the VMO's size. Changes only in a section of the family that also holds the bytes it covers (INVARIANTS ST1).
     pub content: u64,
@@ -35,6 +34,65 @@ pub struct FileRec {
     streams: crate::fmap::FMap<u64, crate::fbox::FBox<StreamRec>>,
     /// The key of the next stream (a number is never used for another stream of this file).
     next_key: u64,
+    /// The object of the file's maker (STR7), which carries the level NO_HOLDERS (`ipc::vmo_obj::SERVER`): `None` until the maker's first `vmo_set_content_size` claims it
+    /// (`Vmos::file_claim`) and after its object is destroyed (`Vmos::file_unclaim`).
+    server: Option<crate::object::ObjId>,
+    /// The holders outside the maker (STR7, OD396): view objects, streams made from a view, regions mapped through a view, PRIVATE children made from a view and read requests made from
+    /// a view. The maker's own object and streams are not counted. Changed under the family's lock, in the section that makes or ends the holder.
+    outside: u32,
+    /// How many of them can execute (views made with EXECUTE, executable regions): exact as of the close that ended the last one, since it is changed in that close's own section.
+    exec_out: u32,
+    /// How many of them can write (views, streams and regions that allow WRITE).
+    write_out: u32,
+    /// A note for the maker is queued (`Vmos::file_note`): the memory worker clears it and settles the level (`Vmos::take_holders`). One note a file at most.
+    pending: bool,
+}
+
+impl core::fmt::Debug for FileRec {
+    // (by hand: the derive's frame met KT13's 1,024 bytes with the STR7 words)
+    #[inline(never)]
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FileRec")
+            .field("content", &self.content)
+            .field("limit", &self.limit)
+            .field("outside", &(self.outside, self.exec_out, self.write_out))
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a counted holder can do (STR7): its share of `exec_out` and `write_out`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hold {
+    pub exec: bool,
+    pub write: bool,
+}
+
+impl Hold {
+    /// A holder that can neither execute nor write (a PRIVATE child, a read request).
+    pub const NONE: Hold = Hold {
+        exec: false,
+        write: false,
+    };
+}
+
+impl Vmo {
+    /// A region entry of this VMO changed from `old` to `new` (either may be none): the file's counts follow the entries that were made from a view (STR7). Nothing for a VMO with no file record.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: each count is bounded by the holders, which the object and region limits bound far below u32::MAX; the decrements follow an increment
+    pub(super) fn view_counts(&mut self, old: Option<MapRef>, new: Option<MapRef>) {
+        let Some(f) = self.file.as_deref_mut() else {
+            return;
+        };
+        if let Some(o) = old.filter(|o| o.viewed()) {
+            f.outside = f.outside.saturating_sub(1);
+            f.exec_out = f.exec_out.saturating_sub(u32::from(o.executable()));
+            f.write_out = f.write_out.saturating_sub(u32::from(o.writable()));
+        }
+        if let Some(n) = new.filter(|n| n.viewed()) {
+            f.outside = f.outside.saturating_add(1);
+            f.exec_out = f.exec_out.saturating_add(u32::from(n.executable()));
+            f.write_out = f.write_out.saturating_add(u32::from(n.writable()));
+        }
+    }
 }
 
 /// A stream's words, shared by every handle to it (STR1): the append flag (and the transfer rights it was made with), the seek offset and the seek hold. Under the family's lock.
@@ -239,9 +297,12 @@ impl Vmos {
         self.file_check(id)?;
         self.file_room(jobs, id, bytes)?;
         let Some(old) = self.file_content(id).map(|c| c.0) else {
+            // (STR7: the room for the note this file's last outside holder's end leaves, made before the record: a hold's end never allocates)
+            self.reserve_file_note()?;
             let rec = new_file(bytes, now)?;
             if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
                 v.file = Some(rec);
+                self.file_recs = self.file_recs.saturating_add(1);
             }
             return Ok(true);
         };
@@ -860,6 +921,11 @@ fn new_file(content: u64, now: u64) -> Result<crate::fbox::FBox<FileRec>, VmoErr
         append: crate::hold::HoldRec::new(),
         streams: crate::fmap::FMap::default(),
         next_key: 1,
+        server: None,
+        outside: 0,
+        exec_out: 0,
+        write_out: 0,
+        pending: false,
     })
     .map_err(|_| VmoError::NoMemory)
 }
@@ -873,4 +939,160 @@ fn new_stream(flags: u32, seek: u64) -> Result<crate::fbox::FBox<StreamRec>, Vmo
         hold: crate::hold::HoldRec::new(),
     })
     .map_err(|_| VmoError::NoMemory)
+}
+
+// ---- the holders outside a file's maker (STR7, OD396) ----
+
+impl Vmos {
+    /// Make the room for one more file record's note (`NoMemory`, nothing changed): the notes owed and the file VMOs held are all within the room, so a hold's end never allocates.
+    fn reserve_file_note(&mut self) -> Result<(), VmoError> {
+        let want = (self.file_recs as usize).saturating_add(1);
+        self.released
+            .try_reserve_exact(want)
+            .map_err(|_| VmoError::NoMemory)
+    }
+
+    /// The file's counts of VMO `id`: (`outside`, `exec_out`, `write_out`), `None` for a VMO that is gone or has no content size.
+    pub fn file_counts(&self, id: u64) -> Option<(u32, u32, u32)> {
+        let f = self.vmo(id)?.file.as_deref()?;
+        Some((f.outside, f.exec_out, f.write_out))
+    }
+
+    /// The holders outside the maker (`None`: no such file).
+    pub fn file_outside(&self, id: u64) -> Option<u32> {
+        self.file_counts(id).map(|c| c.0)
+    }
+
+    /// The object of the file's maker, if one has claimed it (`None`: gone, no file, or no claim).
+    pub fn file_server(&self, id: u64) -> Option<crate::object::ObjId> {
+        self.vmo(id)?.file.as_deref()?.server
+    }
+
+    /// The object `obj` is the file's maker, if no object is yet (`false` otherwise: the VMO has no file record, or a maker). Done under `obj`'s `OBJ`, which sets the flag in the object's
+    /// body in the same take (`ipc::vmo_flags_settled`).
+    pub fn file_claim(&mut self, id: u64, obj: crate::object::ObjId) -> bool {
+        let Some(mut v) = Self::vmo_in(&mut self.slots, id) else {
+            return false;
+        };
+        match v.file.as_deref_mut() {
+            Some(f) if f.server.is_none() => {
+                f.server = Some(obj);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The maker's object was destroyed (the caller saw `vmo_obj::SERVER` in its body, which only the object that claimed the file carries): the file has none (no note is posted from now on).
+    /// Done from the object's cleanup, with no lock held.
+    pub fn file_unclaim(&mut self, id: u64) {
+        if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
+            if let Some(f) = v.file.as_deref_mut() {
+                f.server = None;
+                f.pending = false;
+            }
+        }
+    }
+
+    /// One more holder outside the maker (STR7: a view, a stream made from a view, a read request made from one): counted, with `exec_out` and `write_out` as `h` says. `false` (nothing
+    /// counted) for a VMO that is gone or has no content size: a view of one is refused (`BAD_STATE`).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: bounded by the holders, as `view_counts`
+    pub fn file_out_add(&mut self, id: u64, h: Hold) -> bool {
+        let Some(mut v) = Self::vmo_in(&mut self.slots, id) else {
+            return false;
+        };
+        let Some(f) = v.file.as_deref_mut() else {
+            return false;
+        };
+        f.outside = f.outside.saturating_add(1);
+        f.exec_out = f.exec_out.saturating_add(u32::from(h.exec));
+        f.write_out = f.write_out.saturating_add(u32::from(h.write));
+        true
+    }
+
+    /// A holder outside the maker is gone (the section that ends it: its object's destruction, a close that ended a region, a child's last reference): the counts fall, and when the last one is
+    /// gone the maker is told (`file_note`). A VMO that is gone or has no file record changes nothing.
+    pub fn file_out_drop(&mut self, id: u64, h: Hold) {
+        {
+            let Some(mut v) = Self::vmo_in(&mut self.slots, id) else {
+                return;
+            };
+            let Some(f) = v.file.as_deref_mut() else {
+                return;
+            };
+            f.outside = f.outside.saturating_sub(1);
+            f.exec_out = f.exec_out.saturating_sub(u32::from(h.exec));
+            f.write_out = f.write_out.saturating_sub(u32::from(h.write));
+        }
+        self.file_note(id);
+    }
+
+    /// If file `id` has no holder outside its maker, has a maker, and no note is pending, queue the note (STR7): the room was made with the file's record, so this never allocates. The
+    /// memory worker settles the maker's level NO_HOLDERS (`take_holders`) after the family's section, under the maker's `OBJ`.
+    pub(super) fn file_note(&mut self, id: u64) {
+        let uid;
+        let server;
+        {
+            let Some(mut v) = Self::vmo_in(&mut self.slots, id) else {
+                return;
+            };
+            uid = v.uid;
+            let Some(f) = v.file.as_deref_mut() else {
+                return;
+            };
+            let Some(obj) = f.server else {
+                return;
+            };
+            if f.outside != 0 || f.pending {
+                return;
+            }
+            server = obj;
+            f.pending = true;
+        }
+        if self.released.len() == self.released.capacity() && self.released.try_reserve(1).is_err()
+        {
+            // (not reached in the kernel: the file's record made the room; a store whose room was not made (a host test's) has none to spare)
+            debug_assert!(false, "a file's note has no room: its record made it");
+            if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
+                if let Some(f) = v.file.as_deref_mut() {
+                    f.pending = false;
+                }
+            }
+            return;
+        }
+        self.released.push((id, uid, server));
+    }
+
+    /// The next file whose maker is to be told that nothing outside holds it (STR7): the VMO and the maker's object, with the note's bit cleared **now**, so that the next last end posts
+    /// again. The caller ends the family's section, takes the maker's `OBJ` and settles NO_HOLDERS from `file_outside` read there. A note for a VMO that went, or whose maker went, is passed over.
+    pub fn take_holders(&mut self) -> Option<(VmoRef, crate::object::ObjId)> {
+        while let Some((id, uid, obj)) = self.released.pop() {
+            let Some(mut v) = Self::vmo_in(&mut self.slots, id).filter(|v| v.uid == uid) else {
+                continue;
+            };
+            let Some(f) = v.file.as_deref_mut() else {
+                continue;
+            };
+            f.pending = false;
+            if f.server == Some(obj) {
+                return Some((VmoRef { id, uid }, obj));
+            }
+        }
+        None
+    }
+
+    /// A PRIVATE child `child` of file `source` was made from a view (STR7): the file's `outside` counts it until the child's last reference goes. `false` (nothing counted) if `source` has no file
+    /// record, or the child is not there or is counted already.
+    pub fn child_outside(&mut self, child: u64, source: u64) -> bool {
+        if !self.vmo(source).is_some_and(|v| v.file.is_some()) {
+            return false;
+        }
+        match Self::vmo_in(&mut self.slots, child) {
+            Some(mut c) if !c.out_counted && c.parent.is_some_and(|l| l.id == source) => {
+                c.out_counted = true;
+            }
+            _ => return false,
+        }
+        self.file_out_add(source, Hold::NONE)
+    }
 }

@@ -734,7 +734,7 @@ impl<'m> Host<'m> {
             while let Some(o) = self.w.objs.cx().take_cleanup() {
                 any = true;
                 match o {
-                    KObj::Vmo(id) => {
+                    KObj::Vmo(id, _) => {
                         let _ = self.w.vmos.release(&mut self.w.mm, &mut self.w.jobs, id.id);
                     }
                     KObj::Job(j) => {
@@ -1031,7 +1031,7 @@ impl<'m> Host<'m> {
     }
     pub fn vmo_id(&self, h: u64) -> u64 {
         match self.w.objs.with_obj(self.obj_of(h), |o| match o {
-            KObj::Vmo(id) => Some(*id),
+            KObj::Vmo(id, _) => Some(*id),
             _ => None,
         }) {
             Some(Some(id)) => id.id,

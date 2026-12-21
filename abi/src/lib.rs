@@ -344,12 +344,13 @@ pub mod rights {
                 | Self::INSPECT.0
                 | Self::SET_NAME.0,
         );
-        /// A VMO: the VMO rights without COMMIT and DMA (those are given by the call that makes the handle).
+        /// A VMO: the VMO rights without COMMIT and DMA, with WAIT for NO_HOLDERS of a file's maker (STR7) (those are given by the call that makes the handle).
         pub const VMO: Rights = Rights(
             Self::DUPLICATE.0
                 | Self::TRANSFER.0
                 | Self::READ.0
                 | Self::WRITE.0
+                | Self::WAIT.0
                 | Self::INSPECT.0
                 | Self::SET_NAME.0
                 | VmoRights::EXECUTE.bits()
@@ -827,6 +828,13 @@ pub mod info {
             content_size,
             /// When its content last changed, on the monotonic clock in nanoseconds (0: never, or the VMO has no content size).
             modified_ns,
+            /// The holders outside the maker (STR7): views, streams made from a view, regions mapped through a view, PRIVATE children made from a view and pending read requests made
+            /// from a view. 0 for a VMO that has no content size.
+            outside,
+            /// How many of those can execute: views made with EXECUTE and executable regions mapped through a view (STR7). Exact as of the close that ended the last one.
+            exec_out,
+            /// How many of those can write: views, streams and regions that allow WRITE (STR7). Exact as of the close that ended the last one.
+            write_out,
         }
     }
 
@@ -1132,6 +1140,10 @@ pub mod signals {
     /// A timer's expiry has been seen and not taken (OF1; level: up from the first expiry until `timer_take`, `timer_set` or `timer_cancel`). Signal bits are per
     /// object kind: this one is a timer's.
     pub const SIGNALED: u32 = 1 << 12;
+    /// A file VMO's maker's own handle: nothing outside the maker holds the file (STR7, OD396; KERNEL-V1-SPEC amendment of 2026-12-20, item 7). A level: up while no view, stream, mapping,
+    /// PRIVATE child or read request made from a view of the VMO is alive, and so up from the first `vmo_set_content_size` of an object the maker holds, until `vmo_create_view`
+    /// makes the first view. Signal bits are per object kind: this one is a VMO object's.
+    pub const NO_HOLDERS: u32 = 1 << 13;
     /// User signals: bits 24 to 31, changed only by `event_signal`.
     pub const USER_MASK: u32 = 0xff00_0000;
     /// Every signal a wait or a port binding may name.
@@ -1148,6 +1160,7 @@ pub mod signals {
         | PRESSURE_LOW
         | PRESSURE_CRITICAL
         | SIGNALED
+        | NO_HOLDERS
         | USER_MASK;
 }
 
@@ -1523,6 +1536,10 @@ pub mod syscall {
         VMO_READ_RESULT = 45,
         /// `vmo_set_content_size(vmo, bytes)` (STR1, OD394, ABI 27.2): set the byte-exact content size of a file VMO (RESIZE). Growing makes the bytes between the old end and the new zeros.
         VMO_SET_CONTENT_SIZE = 92,
+        /// `vmo_create_view(vmo, rights, job) -> view` (STR7, OD396, ABI 27.3): a second object on the same VMO, its handle carrying `rights` (at most the handle's own; EXECUTE only if it has it), charged to `job` (0:
+        /// the caller's own) as one object and no page. What the view and the streams, mappings, PRIVATE children and read requests made from it hold is **outside**: the kernel counts it, and raises NO_HOLDERS
+        /// on the maker's own object while none is left.
+        VMO_CREATE_VIEW = 17,
         /// `stream_create(vmo, flags, seek, job) -> stream` (STR1, OD394, ABI 27.2): a stream over a VMO that has a content size: a seek offset, the right to read and write it, and an append flag.
         STREAM_CREATE = 94,
         /// `stream_readv(stream, args, size) -> count` (STR1, ABI 27.2): read a vector of buffers at the seek offset or at a given one.

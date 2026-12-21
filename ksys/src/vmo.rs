@@ -578,7 +578,7 @@ pub fn vmo_and_rights(
         Some(abi::info::kind::VMO),
         Rights::NONE,
         |o| match o {
-            ipc::KObj::Vmo(id) => Some(*id),
+            ipc::KObj::Vmo(id, _) => Some(*id),
             _ => None,
         },
     )?;

@@ -877,9 +877,9 @@ fn new_family_in(
     zero: Option<Pfn>,
     dma: &alloc::sync::Arc<crate::aspace::DmaBudget>,
 ) {
-    let mut v = Vmos::new_family(tag, u64::from(tag), zero);
+    // (made in the slot itself: a local would be a second copy of the store on this frame)
+    let v = slot.insert(Vmos::new_family(tag, u64::from(tag), zero));
     v.share_dma_budget(alloc::sync::Arc::clone(dma));
-    *slot = Some(v);
 }
 
 impl<M: PhysMem> MemAccess<M> for FamAccess<'_, M> {

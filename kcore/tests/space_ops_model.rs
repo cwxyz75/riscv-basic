@@ -437,6 +437,7 @@ impl World {
                                 (start, end, tok),
                                 (v, 0, 0, fam),
                                 (rw(), rw()),
+                                false,
                             )
                             .expect("the swap has memory in the model"),
                         None => self.a.replace_abort_in(&mut mem, (start, end), tok),

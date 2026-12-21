@@ -174,7 +174,14 @@ pub(super) fn stream_destroyed(s: ipc::StreamObj) {
             break;
         }
     }
-    crate::vmofam::release_vmo(s.vmo);
+    // (STR7: a stream made from a view gives its share of the file's counts back in the section that gives its reference back)
+    crate::vmofam::release_vmo_held(
+        s.vmo,
+        s.view.then_some(kcore::aspace::Hold {
+            exec: false,
+            write: s.write,
+        }),
+    );
 }
 
 /// Take stream `s` out of its file: whether it had no waiter left. A frame of its own (KT13).
@@ -1147,7 +1154,7 @@ fn read_chunk(
 /// old end's that is out on swap waited for between. A frame of its own (KT13).
 #[inline(never)]
 pub(super) fn set_size_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
-    let id = {
+    let (id, obj, flags) = {
         let (objs, caller) = cx.split();
         let was = irq::save_and_disable();
         let r = {
@@ -1156,7 +1163,7 @@ pub(super) fn set_size_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply 
         };
         irq::restore(was);
         match r {
-            Ok(id) => id,
+            Ok(x) => x,
             Err(e) => return bad(e),
         }
     };
@@ -1169,7 +1176,11 @@ pub(super) fn set_size_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply 
     }
     crate::vmofam::release_vmo(id);
     match r {
-        Ok(()) => Ok((None, None)),
+        Ok(()) => {
+            // (STR7: the first size an object that is not a view sets makes it the maker of the file, which carries NO_HOLDERS)
+            super::calls::claim_maker_call(cx, (id, obj, flags));
+            Ok((None, None))
+        }
         Err(e) => bad(e),
     }
 }
