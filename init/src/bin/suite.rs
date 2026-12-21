@@ -18853,6 +18853,230 @@ fn a_swap_read_waits_for_its_window_page() -> Outcome {
     })
 }
 
+/// The supplier of T389's tests: `pager_supply` of `AV_SUP_PAGES` pages of the VMO `AV_VMO` from page `AV_SUP_FIRST` into the pager VMO `AV_SUP_DST`, once told to (helper 1);
+/// the status is what it reports.
+static AV_SUP_PAGER: AtomicU64 = AtomicU64::new(0);
+static AV_SUP_DST: AtomicU64 = AtomicU64::new(0);
+static AV_SUP_FIRST: AtomicU64 = AtomicU64::new(0);
+static AV_SUP_PAGES: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn av_supplier(arg: usize) -> ! {
+    if !av_wait_go(arg) {
+        AV_DONE[arg].store(3, Ordering::SeqCst);
+        sys::thread_exit(2)
+    }
+    let r = sys::pager_supply(
+        AV_SUP_PAGER.load(Ordering::SeqCst),
+        AV_SUP_DST.load(Ordering::SeqCst),
+        0,
+        AV_SUP_PAGES.load(Ordering::SeqCst) * 4096,
+        AV_VMO.load(Ordering::SeqCst),
+        AV_SUP_FIRST.load(Ordering::SeqCst) * 4096,
+    );
+    AV_RES[arg].store(r.status as i64 as u64, Ordering::SeqCst);
+    AV_DONE[arg].store(1, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// T389 setup: the rig's VMO filled (page `p` is the word `p + 1`), some frames given back for the reads, a run of `n` pages that are all out on swap, and a pager with a
+/// VMO of `n` pages to supply into. Returns (the pager, its channel, the pager VMO, the run's first page).
+fn av_supply_setup(rig: &mut AvRig, n: u64) -> Result<(u64, u64, u64, u64), Detail> {
+    let (v, _pages) = av_fill_vmo(rig, false)?;
+    av_free_frames(rig, v, 64)?;
+    let out = av_on_swap(rig, None, n as usize);
+    ensure_eq!(out.len() as u64, n, "pages are out on swap");
+    ensure!(
+        out.windows(2).all(|w| w[1] == w[0] + 1),
+        "the first pages out on swap are a run: {out:?}"
+    );
+    AV_VMO.store(v, Ordering::SeqCst);
+    let (pager, ch, pv) = pager_vmo_of(n)?;
+    AV_SUP_PAGER.store(pager, Ordering::SeqCst);
+    AV_SUP_DST.store(pv, Ordering::SeqCst);
+    AV_SUP_FIRST.store(out[0], Ordering::SeqCst);
+    AV_SUP_PAGES.store(n, Ordering::SeqCst);
+    Ok((pager, ch, pv, out[0]))
+}
+
+/// T389: `pager_supply` from a source whose pages are out on swap (an end-to-end check through the real kernel wait: the call waits for the swap read and goes on).
+/// Four pages of the source's run are out on swap, and the area's window is two pages: the call is not refused BAD_STATE; **both reads of the window are asked for
+/// before either is answered** (the swap area begins the reads of the run with the first, so the call does not wait for the pages one at a time); once the pager answers
+/// them (and the two after) the call is Ok and the pager VMO's pages are the source's words.
+fn a_supply_from_a_swapped_source_waits_for_the_swap_read() -> Outcome {
+    av_rig(&[2], |rig| {
+        let (pager, ch, pv, first) = av_supply_setup(rig, 4)?;
+        let t = av_spawn(av_supplier, 1)?;
+        AV_GO[1].store(1, Ordering::SeqCst);
+        ensure!(
+            rig.wait_serving_writes(20_000, &|r| r
+                .pending
+                .iter()
+                .filter(|q| q.kind == rt::abi::swap::READ)
+                .count()
+                >= 2),
+            "the first two pages of the run were asked for at once"
+        );
+        ensure_eq!(
+            AV_DONE[1].load(Ordering::SeqCst),
+            0,
+            "the supply waits: it is not refused"
+        );
+        let until = sys::clock_get() + 60_000;
+        while AV_DONE[1].load(Ordering::SeqCst) == 0 {
+            rig.poll();
+            while let Some(i) = rig.find(rt::abi::swap::WRITE, None) {
+                ensure_eq!(st(rig.answer(i, 0)), Some(S::Ok), "answer a write");
+            }
+            if let Some(i) = rig.find(rt::abi::swap::READ, None) {
+                ensure_eq!(st(rig.answer(i, 0)), Some(S::Ok), "answer a read");
+            } else {
+                sys::thread_yield();
+            }
+            ensure!(sys::clock_get() < until, "the supply did not end in 60 s");
+        }
+        wait_signal(t, sig::TERMINATED, 5000, "the supplier ended")?;
+        sys::handle_close(t);
+        ensure_eq!(AV_RES[1].load(Ordering::SeqCst), 0, "the supply is Ok");
+        for k in 0..4u64 {
+            let mut buf = [0u64; 512];
+            ok(
+                sys::vmo_read(pv, k * 4096, buf.as_mut_ptr() as *mut u8, 4096),
+                "read the supplied page",
+            )?;
+            ensure_eq!(
+                buf[0],
+                first + k + 1,
+                "the supplied page is the source's word"
+            );
+        }
+        for h in [pv, ch, pager] {
+            sys::handle_close(h);
+        }
+        Ok(())
+    })
+}
+
+/// T389: the swap read of a source page fails (the swap service answers it with a failure status): the supply ends with that status, as a `vmo_read` of the page would,
+/// (the pages before it that moved stay moved: here none, the failed page is the run's first).
+fn a_supply_from_a_swapped_source_fails_with_the_swap_reads_failure() -> Outcome {
+    av_rig(&[2], |rig| {
+        let (pager, ch, pv, _first) = av_supply_setup(rig, 4)?;
+        let t = av_spawn(av_supplier, 1)?;
+        AV_GO[1].store(1, Ordering::SeqCst);
+        ensure!(
+            rig.wait_serving_writes(20_000, &|r| r
+                .pending
+                .iter()
+                .any(|q| q.kind == rt::abi::swap::READ)),
+            "a read was asked for"
+        );
+        let until = sys::clock_get() + 60_000;
+        while AV_DONE[1].load(Ordering::SeqCst) == 0 {
+            rig.poll();
+            while let Some(i) = rig.find(rt::abi::swap::WRITE, None) {
+                ensure_eq!(st(rig.answer(i, 0)), Some(S::Ok), "answer a write");
+            }
+            if let Some(i) = rig.find(rt::abi::swap::READ, None) {
+                ensure_eq!(st(rig.answer(i, -10)), Some(S::Ok), "answer a read, failed");
+            } else {
+                sys::thread_yield();
+            }
+            ensure!(sys::clock_get() < until, "the supply did not end in 60 s");
+        }
+        wait_signal(t, sig::TERMINATED, 5000, "the supplier ended")?;
+        sys::handle_close(t);
+        ensure_eq!(
+            AV_RES[1].load(Ordering::SeqCst) as i64,
+            -10i64,
+            "the supply ends with the swap read's failure status"
+        );
+        for h in [pv, ch, pager] {
+            sys::handle_close(h);
+        }
+        Ok(())
+    })
+}
+
+/// T389: the swap area's pager is gone (its handles closed) when the supply meets a source page out on swap: the swap read cannot be made, and `pager_supply` ends
+/// PEER_CLOSED, as a `vmo_read` of the page would; nothing of the run was moved (the run's first page is out on swap).
+fn a_supply_from_a_swapped_source_ends_with_the_swap_areas_death() -> Outcome {
+    av_rig(&[2], |rig| {
+        let (pager, ch, pv, first) = av_supply_setup(rig, 4)?;
+        sys::handle_close(rig.areas[0].pg);
+        sys::handle_close(rig.areas[0].ch);
+        let r = sys::pager_supply(
+            pager,
+            pv,
+            0,
+            4 * 4096,
+            AV_VMO.load(Ordering::SeqCst),
+            first * 4096,
+        );
+        ensure_eq!(
+            st(r),
+            Some(S::PeerClosed),
+            "pager_supply ends PEER_CLOSED: the area's pager is gone"
+        );
+        for h in [pv, ch, pager] {
+            sys::handle_close(h);
+        }
+        Ok(())
+    })
+}
+
+/// T389: a source page out on swap whose destination page is supplied already is **not read back**: the supply is Ok at once, no read is asked for, and the source keeps
+/// the page on swap.
+fn a_supply_does_not_read_a_swapped_source_page_the_destination_has() -> Outcome {
+    av_rig(&[2], |rig| {
+        let (pager, ch, pv, first) = av_supply_setup(rig, 4)?;
+        // (every page of the destination is there already: supplied from sources of their own, and kept)
+        for k in 0..4u64 {
+            let src = vmo(1)?;
+            ok(sys::vmo_write(src, 0, [9u8].as_ptr(), 1), "fill a source")?;
+            ok(
+                sys::pager_supply(pager, pv, k * 4096, 4096, src, 0),
+                "supply the destination's page",
+            )?;
+            sys::handle_close(src);
+            // (written: a dirty page is not one the machine's reclaim drops, as it drops a clean page of a pager's VMO when it is short of memory, as this machine is)
+            ok(
+                sys::vmo_write(pv, k * 4096, [1u8].as_ptr(), 1),
+                "make the destination's page dirty",
+            )?;
+        }
+        let on_swap = av_on_swap(rig, None, 4);
+        let t = av_spawn(av_supplier, 1)?;
+        AV_GO[1].store(1, Ordering::SeqCst);
+        // (the swap pager's side is watched while the supplier runs: a read asked for is the failure this test shows, and it is answered, so that the supplier ends)
+        let until = sys::clock_get() + 20_000;
+        let mut asked = 0;
+        while AV_DONE[1].load(Ordering::SeqCst) == 0 && sys::clock_get() < until {
+            rig.poll();
+            while let Some(i) = rig.find(rt::abi::swap::WRITE, None) {
+                ensure_eq!(st(rig.answer(i, 0)), Some(S::Ok), "answer a write");
+            }
+            while let Some(i) = rig.find(rt::abi::swap::READ, None) {
+                asked += 1;
+                ensure_eq!(st(rig.answer(i, 0)), Some(S::Ok), "answer a read");
+            }
+            sys::thread_yield();
+        }
+        ensure_eq!(asked, 0, "no read of a page the destination has");
+        wait_signal(t, sig::TERMINATED, 20_000, "the supplier ended")?;
+        sys::handle_close(t);
+        ensure_eq!(AV_RES[1].load(Ordering::SeqCst), 0, "the supply is Ok");
+        ensure_eq!(
+            av_on_swap(rig, None, 4),
+            on_swap,
+            "the source keeps its pages, on swap (page {first} on)"
+        );
+        for h in [pv, ch, pager] {
+            sys::handle_close(h);
+        }
+        Ok(())
+    })
+}
+
 /// S8 (AVR6, OD417): a decommit ends the wait of a thread for a page that is out on swap. A thread reads a page whose read the test has been asked for and does not
 /// answer; `vmo_decommit` of the page takes its slot away, and the reader's wait ends with it, with no answer from the pager (the page is a decommitted one now: zero).
 fn a_decommit_ends_the_wait_for_a_swapped_page() -> Outcome {
@@ -68896,6 +69120,22 @@ pub fn app_main() -> i32 {
             a_decommit_ends_the_wait_for_a_swapped_page,
         ),
         (
+            "a_supply_from_a_swapped_source_waits_for_the_swap_read",
+            a_supply_from_a_swapped_source_waits_for_the_swap_read,
+        ),
+        (
+            "a_supply_from_a_swapped_source_fails_with_the_swap_reads_failure",
+            a_supply_from_a_swapped_source_fails_with_the_swap_reads_failure,
+        ),
+        (
+            "a_supply_from_a_swapped_source_ends_with_the_swap_areas_death",
+            a_supply_from_a_swapped_source_ends_with_the_swap_areas_death,
+        ),
+        (
+            "a_supply_does_not_read_a_swapped_source_page_the_destination_has",
+            a_supply_does_not_read_a_swapped_source_page_the_destination_has,
+        ),
+        (
             "a_read_request_reads_swapped_pages_with_no_thread_waiting",
             a_read_request_reads_swapped_pages_with_no_thread_waiting,
         ),
@@ -70193,7 +70433,7 @@ pub fn app_main() -> i32 {
     // The four-hart debug kernel-only boot (`make os-ktest-4`) runs as two boots as well (`kpart=noswap`, 3: every Kernel test but the heavy swap tests and `LIFECYCLE_HEAVY`; `kpart=swap`, 4:
     // those alone): the one boot ran at the edge of its 10-minute job (red smoke 47617627701). Any other boot runs them with the rest.
     // (OMM4's `passes_take_no_global_lock` attaches a swap area too, and runs with them, and so do AVR6's four tests of the swap reads' waits, which attach areas of their own)
-    const SWAP_HEAVY: [&str; 14] = [
+    const SWAP_HEAVY: [&str; 18] = [
         "committed_memory_beyond_ram_survives_on_swap",
         "swapd_death_fails_only_the_pages_on_swap",
         "a_fork_child_on_swap_sees_its_snapshot",
@@ -70206,6 +70446,10 @@ pub fn app_main() -> i32 {
         "a_starved_entry_marks_before_it_counts",
         "a_room_wait_ends_by_a_write_answer_or_no_memory",
         "a_decommit_ends_the_wait_for_a_swapped_page",
+        "a_supply_from_a_swapped_source_waits_for_the_swap_read",
+        "a_supply_from_a_swapped_source_fails_with_the_swap_reads_failure",
+        "a_supply_from_a_swapped_source_ends_with_the_swap_areas_death",
+        "a_supply_does_not_read_a_swapped_source_page_the_destination_has",
         "a_read_request_reads_swapped_pages_with_no_thread_waiting",
         "a_read_request_with_no_frame_and_nothing_in_flight_ends_no_memory",
     ];
