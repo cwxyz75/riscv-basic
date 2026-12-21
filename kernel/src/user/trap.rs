@@ -1941,6 +1941,16 @@ fn user_page_fault(frame: &crate::trap::TrapFrame, fault: &crate::arch::Fault) {
     if cfg!(feature = "fault-log") {
         fault_log_unresolved(frame, fault);
     }
+    if miss == Miss::PastEnd {
+        // (STR3: the page is at or past the end of a file its pager serves: the pager is not asked, and the access is the pager's failure, as a page a shrink took is)
+        raise_fault(ksys::exception::Fault {
+            kind: abi::arch::fault::PAGER,
+            pc: fault.pc,
+            address: fault.address,
+            cause: i64::from(Status::InvalidArgs.code()) as u64,
+        });
+        return;
+    }
     if miss == Miss::Stack {
         // (KLIM4, OD407 (4): the grow-down main stack could not commit its batch, a refusal that was final at once: the process ends as Linux's does when
         // stack growth fails, with its own kind, which its parent reads from the exit code; a handler may still take it, as any exception)
@@ -2004,12 +2014,10 @@ fn fault_log_unresolved(frame: &crate::trap::TrapFrame, fault: &crate::arch::Fau
 #[inline(never)]
 fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::PagerNeed>, Miss) {
     let (mut ok, mut need, mut miss) = resolve_user_fault_once(va, access);
-    if let Miss::Fenced = miss {
-        return (false, need, Miss::Fenced);
-    }
-    // (KLIM4: a grow-down stack's refused commit is final at once, CONCURRENCY rule 4: no drain helped, no reclaim pass, no swap, no second try)
-    if let Miss::Stack = miss {
-        return (false, need, Miss::Stack);
+    // (a walk holds the page off: not a refusal; KLIM4: a grow-down stack's refused commit is final at once, CONCURRENCY rule 4: no drain helped, no reclaim pass, no swap, no second
+    // try; STR3: a page past the end of a file is final at once too)
+    if matches!(miss, Miss::Fenced | Miss::Stack | Miss::PastEnd) {
+        return (false, need, miss);
     }
     // (OMM4, owner answer 1: a page refused for want of room while a drain of dying VMOs is pending (a VMO this thread closed holds its pages and their charge
     // until the memory worker gives them back) helps the drain, with switch points between its units (X7), and is tried once more)
@@ -2071,6 +2079,9 @@ enum Miss {
     /// the VMO's end counter here (read under the family's lock when the fault was refused), then the instruction is tried again. Or a REPLACE holds the
     /// range of the page (NR6): the thread sleeps until that REPLACE ends. (The need, a fence's or a space operation's, is the try's need.)
     Fenced,
+    /// A fault on a page at or past the end of a file a pager serves (`FaultError::PastEnd`, STR3): final at once, nothing is asked and nothing waited for; the thread takes an
+    /// exception of kind PAGER with the cause INVALID_ARGS, as it does for a page a shrink took.
+    PastEnd,
     /// A fault on a page of the grow-down main stack whose commit was refused (`FaultError::StackQuota`, `StackNoMemory`; KLIM4): final, the process ends
     /// with `arch::fault::STACK_OVERFLOW`, and nothing is retried.
     Stack,
@@ -2149,6 +2160,7 @@ fn resolve_user_fault_once(
                 Err(kcore::aspace::FaultError::NoMemory) => Miss::NoMemory,
                 Err(kcore::aspace::FaultError::Quota) => Miss::Quota,
                 Err(kcore::aspace::FaultError::Fenced) => Miss::Fenced,
+                Err(kcore::aspace::FaultError::PastEnd) => Miss::PastEnd,
                 Err(
                     kcore::aspace::FaultError::StackQuota
                     | kcore::aspace::FaultError::StackNoMemory,

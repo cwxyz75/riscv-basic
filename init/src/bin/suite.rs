@@ -68594,6 +68594,26 @@ pub fn app_main() -> i32 {
             stream_tests::a_stream_refusal_for_quota_changes_nothing,
         ),
         (
+            "a_load_past_the_end_of_a_mapped_file_faults",
+            stream_tests::a_load_past_the_end_of_a_mapped_file_faults,
+        ),
+        (
+            "a_growing_write_asks_for_the_old_tail_page_at_most",
+            stream_tests::a_growing_write_asks_for_the_old_tail_page_at_most,
+        ),
+        (
+            "a_file_mapped_privately_can_be_cut",
+            stream_tests::a_file_mapped_privately_can_be_cut,
+        ),
+        (
+            "cut_then_grow_reads_zeros",
+            stream_tests::cut_then_grow_reads_zeros,
+        ),
+        (
+            "a_reader_waiting_for_a_page_that_is_cut_ends",
+            stream_tests::a_reader_waiting_for_a_page_that_is_cut_ends,
+        ),
+        (
             "a_read_waiting_for_the_seek_hold_is_interrupted",
             stream_tests::a_read_waiting_for_the_seek_hold_is_interrupted,
         ),
