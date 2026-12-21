@@ -11,6 +11,9 @@ blocked_by: [STR15]
 refs: [STR0, STR1, STR3, STR7, STR9, STR15, STR16, OD394, OD396, OD212, CONCURRENCY, INVARIANTS, SYSCALLS, KERNEL-V1-SPEC]
 ---
 
+**Items 10 and 11 were added on 2026-12-21 (OD445)**, after the owner's answers below, from `docs/records/ipc-vmo-review-2026-12-21.md` (7.3 and R4). STR20 (a view becomes a
+File) lands after this ticket, so build it with views.
+
 **Why.** The owner does not want VMOs that "work one way and others another". Today "has a content size or not" is a kind of its own:
 
 - `stream_create` and `vmo_create_view` answer BAD_STATE for a VMO without one;
@@ -115,6 +118,21 @@ File and line references are to a7f7312d on `epic/streams`. If a line has moved,
      every VMO has one, which that text allows, and no VMO is left that "behaves as before" without one. The owner's reading is open
      question 2. If the owner reads item 1 as requiring VMOs without one, stop: the amendment is the owner's.
 
+10. **`pager_grant` and `pager_revoke` have one meaning for every file** (the owner's answer 5; the text is the record's, section 10. It was missing from this list until
+    2026-12-21).
+    - `pager_grant(pager, vmo, offset, length) -> bytes granted`. A grant-limited file: the limit becomes `max(limit, offset + length)`, a gap is BAD_STATE as today, and the
+      result is the new limit less the old. A trapped file: as today.
+    - `pager_revoke(pager, vmo, offset, length) -> bytes taken back`. It always reads `length`. A grant-limited file: the range must reach the limit
+      (`offset + length >= limit`, else INVALID_ARGS); the limit falls to `max(offset, content rounded up to a page)`, and the result is the old limit less the new. A trapped file: as today.
+    - The VMO topic gains `limit`. memfsd reads it there, and its revoke at `TOP`, which only asked for the limit, goes. memfsd's grant code, the memfs fake and the STR2 and STR4 tests move in this PR.
+11. **A stream write commits a RESERVE VMO's pages only if the file has a granter, or if the stream was made from a handle with COMMIT** (OD445).
+    - Why: `reserve_ready` (`kcore/src/aspace/file.rs`) commits and charges the VMO's job for any stream with WRITE, and this ticket lets a stream be made over any VMO. A holder of
+      WRITE on a RESERVE VMO could then spend its creator's quota, which COMMIT exists to stop (INVARIANTS V3).
+    - With a granter, the write is inside the grant, since the grant gate runs before anything is charged. `/tmp` works as today, and clients never get COMMIT.
+    - With none, the stream's record carries one bit, taken from the source handle at `stream_create`. A write over a page nobody has committed, on a stream without it, is
+      BAD_STATE, as `vmo_write` answers; if bytes have moved, the write ends short. V3 gains the sentence.
+    - STR20 narrows "has a granter" to a stream made from a File. Build it here as written.
+
 ## The antipatterns (STR0's list, as in NR0)
 
 - *"no scan of a whole class of objects, and no unbounded list walked on a per-call path"*: every change is a store on one VMO; the
@@ -159,6 +177,10 @@ Write the tests first and watch each fail on today's code.
   - one test per kind the read gate admits (item 6);
   - `stream_calls_check_their_arguments` with BAD_STATE gone from `stream_create` and `vmo_create_view`.
   - The STR1 to STR9 stream tests and `abi_conformance` pass.
+- **Items 10 and 11:**
+  - Host (`grant_calls.rs`, `trap_calls.rs`): one table of grants and revokes run on a grant-limited and a trapped file answers bytes for both; a revoke that leaves a hole is INVALID_ARGS.
+  - Suite: `a_stream_without_commit_cannot_commit_a_reserve_vmo` (a RESERVE VMO with no granter: BAD_STATE, and the creator's job is charged nothing; with COMMIT it
+    writes; with a granter it writes inside the grant). It fails today. The `/tmp` tests pass unchanged.
 - **The rows and the generators:** `docs/reference/syscall-tests.tsv` loses the BAD_STATE rows that no longer exist and gains the
   NOT_SUPPORTED ones; kfuzz-gen knows unaligned child lengths.
 - **ABI by the written rule:** the content size of a fresh VMO, the end of adoption and the BAD_STATEs that go change meanings, so this

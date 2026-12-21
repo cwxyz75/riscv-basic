@@ -8,7 +8,7 @@ complexity: H
 change_risk: H
 epic: streams
 blocked_by: []
-refs: [OD394, OD395, OD396, OD426, T114, T142, T147, FA6, FA7, DL4, S4-SPEC, FS-SPEC, KERNEL-V1-SPEC, CONCURRENCY]
+refs: [OD394, OD395, OD396, OD426, OD445, T114, T142, T147, FA6, FA7, DL4, S4-SPEC, FS-SPEC, KERNEL-V1-SPEC, CONCURRENCY]
 ---
 
 **Purpose.** Today a write inside a file's size is a system call on its VMO, and a write past the end, an append or a truncate is a
@@ -29,7 +29,8 @@ corrected it, this epic's text wins.
 | Piece | Rule |
 |---|---|
 | Content size | A byte-exact length per file VMO, kept by the kernel beside the page size. Reads past it are short. |
-| Stream | A VMO reference, a seek offset, read/write rights and an append flag. Duplicated and forked handles share it. |
+| File | What a client holds of a file: an object of its own, not a VMO (STR20). The server keeps the VMO. |
+| Stream | A reference to a File or a VMO, a seek offset, read/write rights and an append flag. Duplicated and forked handles share it. |
 | Append hold | One writer at a time per VMO advances the end. Waiters queue in order and lend priority to the holder. The server's calls ignore it. |
 | Grant | The server allows growth (ordinary VMO) or dirtying (pager VMO) a range at a time. A write with no grant asks, and sleeps until the server grants or fails it. |
 | Payer | Clean pages: the server's job. A dirty page: the job that dirtied it first (OD394). |
@@ -69,16 +70,22 @@ File and line references are to commit 1c1cfc87 (2026-12-20); find the named fun
 | STR7 | Kernel: the no-outside-holders signal, and the count of executable views | STR1 |
 | STR8 | fsd and memfsd share one request handler (`fileserver`) | — |
 | STR9 | memfsd, `rt` and libc on streams for `/tmp` and the boot image | STR2, STR7, STR8 |
-| STR10 | fsd on streams: block reservations, the dirty budget, let-go, the priority ceiling | STR4-STR9, STR15, STR16, STR17, STR18 |
+| STR10 | fsd on streams: block reservations, the dirty budget, let-go, the priority ceiling | STR4-STR9, STR15, STR16, STR17, STR18, STR20, T389 |
 | STR11 | The old paths go: `rt::direct`, the state page, `APPEND`, `DATA_VMO`, the shared-offset slots | STR10, STR12 |
 | STR12 | procd renders each `/proc` file once, at open | STR9 |
 | STR13 | Real `fcntl` and `flock` locks | STR9 |
 | STR14 | Kernel: a hold is a node of the donation graph, so a queued waiter's change of priority reaches its holder (D23 rule B, OD444) | STR1 |
 | STR15 | Kernel: the file maker is claimed explicitly (a FILE VMO's handle from creation, `vmo_create_maker` for an ordinary VMO and for adoption); `vmo_set_content_size` claims nothing | — |
 | STR16 | Kernel: a file's gap pages are the kernel's zeros. A watermark per file and a mark per page the pager holds above it; no request for a hole, no stale bytes after a cut | STR6 |
-| STR17 | The client makes its own stream: `OPEN`, `CLONE` and `GETVMO` answer a duplicate of a view the server keeps per file (memfsd, procd), and the per-holder charge to the file's account goes | STR9, STR12, STR15 |
+| STR17 | The client makes its own stream: `OPEN`, `CLONE` and `GETVMO` answer a duplicate of a File the server keeps per file (memfsd, procd), and the per-holder charge to the file's account goes | STR9, STR12, STR15, STR20 |
 | STR18 | Kernel: every VMO has a content size from its creation (a child's is the exact length asked for); the file record is made when first needed; streams on any VMO `vmo_read` reads (`docs/records/vmo-content-size-uniform-2026-12-21.md`) | STR15 |
-| STR19 | memfsd's boot-image files: the read lender is a view of an exact-length read-only child, and the copies go; procd makes its snapshot at its length | STR15, STR17, STR18 |
+| STR19 | memfsd's boot-image files: the read lender is a File over an exact-length read-only child, and the copies go; procd makes its snapshot at its length | STR15, STR17, STR18 |
+| STR20 | Kernel: a File is an object of its own. What a client holds of a server's VMO is mapped, streamed, copied privately and read by request; a private copy of a File is a File; `vmo_` calls on either are WRONG_TYPE | STR7, STR15, STR18 |
+| STR21 | Kernel: a wait on another program is asked for (`MAY_WAIT`), and the VMO topic reports every kind | STR18, STR20 |
+| STR22 | Kernel: a pager's VMO is a file and its handle cannot be sent; the variants nothing uses go | STR10, STR11, STR21 |
+| STR23 | Kernel: `fork` works with a private mapping of a disk file (a SNAPSHOT of a private copy with a pager above it) | STR20, T390 |
+| T390 | A file's holder count leaks when a private copy is snapshotted (reproduce first) | none |
+| T389 | `pager_supply` from a source page out on swap is BAD_STATE (reproduce first) | none |
 | T388 | Intermittent: the quota session's bomb phase returns -1002 with no thread phase (tidy, epic streams; reproduce first, then fix) | none |
 
 **Order.** STR1, then STR2, STR3 and STR7 in parallel with STR8; STR4, STR5, STR6 in turn. STR9 lands before fsd, so the stream calls meet
@@ -88,6 +95,8 @@ real programs before the dirty trap exists.
 types from the start. FA6 and FA7 convert what this epic leaves.
 
 **Spec amendments: approved and made** (owner, 2026-12-20, OD437): KERNEL-V1-SPEC, S4-SPEC and FS-SPEC each end with one dated 2026-12-20. Build what they say. If a ticket and an amendment differ, stop on that part and say so: the permission covers those three texts and no further change.
+
+**More amendments are drafted, not approved** (2026-12-21, OD445): `docs/records/spec-drafts-2026-12-21.md`, for STR17, STR20, STR21, STR22 and STR23. Those tickets wait for the owner's approval of that text.
 
 **Done when** `write()` makes one system call whatever the offset, on `/tmp` and on the disk; no file operation but open, stat, truncate,
 sync, locks and directory work sends a message; and D7's charge rule holds under the models.
