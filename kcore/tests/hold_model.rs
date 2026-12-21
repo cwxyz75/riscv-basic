@@ -58,10 +58,10 @@ fn a_waiter_that_leaves_takes_its_priority_with_it() {
     let _ = h.acquire(&mut q, &g, b, 3, &mut |_| {}, r);
     assert_eq!(donate::eff(&g, 1), Some(9));
     // the best waiter is killed: the holder drops to the next best
-    assert!(h.leave(&mut q, &g, b, false, &mut |_| {}));
+    assert!(h.leave(&mut q, &g, b, false, &mut |_| {}, &mut 0));
     assert_eq!(donate::eff(&g, 1), Some(3));
     // the last waiter is killed: nobody lends, and the node's edge to the holder ends
-    assert!(h.leave(&mut q, &g, a, false, &mut |_| {}));
+    assert!(h.leave(&mut q, &g, a, false, &mut |_| {}, &mut 0));
     assert_eq!(donate::eff(&g, 1), Some(2));
     assert_eq!(donate::eff(&g, 2), Some(3));
     assert_eq!(donate::target(&g, h.node()), None);

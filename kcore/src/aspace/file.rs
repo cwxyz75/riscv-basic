@@ -139,6 +139,10 @@ pub struct FileAt {
     /// The hold node (STR14) the file record this call may make is given: made by the caller before the section (`HoldNodes::make`), taken by the step that makes the record; one left
     /// is the caller's to retire. 0: none (a store with no donation graph: the hold lends nothing).
     node: NodeSlot,
+    /// The caller has no node yet and wants one if the call turns out to make the file's record (`FileAt::wants_node`): the first size sets `needs_node` and answers `Ok(false)` (the
+    /// section's budget ended in effect), the caller makes the node outside the section and calls again. A call that has the file's record already never asks.
+    node_on_demand: bool,
+    needs_node: bool,
     /// The pager refused the growth the write asked for (STR2): the write takes what the limit holds and ends short, where it would otherwise ask again.
     denied: bool,
     /// The range a refused section asked a grant for, in pages (the frame of a section is budgeted: 8 bytes, not 16): the limit it found, and the end of the whole write rounded up
@@ -188,6 +192,8 @@ impl FileAt {
         n: usize::MAX,
         denied: false,
         node: NodeSlot(0),
+        node_on_demand: false,
+        needs_node: false,
         need: (0, 0),
         more: 0,
         view: false,
@@ -197,6 +203,17 @@ impl FileAt {
     /// Set by the caller before the first section: a call whose first content size, if it is one, gives its file record the hold node `node` (STR14).
     pub fn set_node(&mut self, node: crate::sched::Tid) {
         self.node = NodeSlot(node);
+    }
+
+    /// Set by the caller instead of [`FileAt::set_node`]: it makes the node only if the call needs one (the first content size of a VMO that has no record), when the step has
+    /// said so ([`FileAt::take_needs_node`]); every other call takes no section for it (STR14).
+    pub fn wants_node(&mut self) {
+        self.node_on_demand = true;
+    }
+
+    /// The step that found the file's record to be made, with no node to give it, answered `Ok(false)` for the node: true once (the caller makes it, `set_node`, and calls again).
+    pub fn take_needs_node(&mut self) -> bool {
+        core::mem::take(&mut self.needs_node)
     }
 
     /// The hold node the call was given and the step did not use (the caller retires it), or 0.
@@ -347,15 +364,21 @@ impl Vmos {
         now: u64,
         at: &mut FileAt,
     ) -> Result<bool, VmoError> {
+        if at.node_on_demand && at.node.0 == 0 {
+            // (the node is made outside the section, and the step runs again: nothing it did so far is changed by a second run)
+            at.needs_node = true;
+            return Ok(false);
+        }
         // (STR7: the room for the note this file's last outside holder's end leaves, made before the record: a hold's end never allocates)
         self.reserve_file_note()?;
-        // (the node is the record's only once the record is made: a refusal leaves it with the caller, who retires it)
+        // (the node is the record's only once the record is stored: until then it stays in `at`, and whatever refuses leaves it with the caller, who retires it)
         let rec = new_file(bytes, now, at.node.0)?;
+        let Some(mut v) = Self::vmo_in(&mut self.slots, id) else {
+            return Err(VmoError::Gone);
+        };
+        v.file = Some(rec);
         at.node.take();
-        if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
-            v.file = Some(rec);
-            self.file_recs = self.file_recs.saturating_add(1);
-        }
+        self.file_recs = self.file_recs.saturating_add(1);
         Ok(true)
     }
 

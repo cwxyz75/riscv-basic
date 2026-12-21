@@ -61,6 +61,9 @@ fault-famtab-hint-order = []
 # (TTB1, `tests/ttab_concurrency.rs` must FAIL with each) a removed thread-table record freed at once, not through the epoch; a record published with a `Relaxed` store
 fault-ttab-free-early = []
 fault-ttab-publish-relaxed = []
+# (STR14, `tests/holdtab_concurrency.rs` must FAIL with each) a retired hold node freed at once, not through the epoch; a slot reused with the generation it had, so a stale id finds a later node
+fault-holdtab-free-early = []
+fault-holdtab-reuse-same-generation = []
 # (ODV1: `tests/workq.rs` must FAIL with each) an item's state cleared after its `run` instead of before; no once-only guard on a queue
 fault-workq-idle-after-run = []
 fault-workq-no-guard = []

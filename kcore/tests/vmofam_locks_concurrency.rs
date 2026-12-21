@@ -245,6 +245,7 @@ const MARKS: usize = EAGER | GATE;
 
 /// One family at a time; the ledger's gate at the first charge or credit, `FRAME` per frame operation: the kernel's `Session`, over the model's locks.
 struct Acc {
+    nodes: kcore::hold::UnlinkedNodes,
     sys: &'static Sys,
     mm: Mm<SharedMem>,
     open: std::sync::Arc<AtomicUsize>,
@@ -292,6 +293,7 @@ impl Acc {
             held: None,
         });
         Acc {
+            nodes: kcore::hold::UnlinkedNodes::default(),
             sys,
             mm,
             ledger: Lazy {
@@ -395,6 +397,9 @@ impl Drop for Acc {
 }
 
 impl MemAccess<SharedMem> for Acc {
+    fn hold_nodes(&mut self) -> &mut dyn kcore::hold::HoldNodes {
+        &mut self.nodes
+    }
     fn fam_keyed(&mut self, r: VmoRef, key: u64) -> Sec<'_, SharedMem> {
         // (a family's key is its tag here; a lookup by id reads the tag in its high half. The uid is compared, as the kernel's: a place that holds another
         // VMO now, or none, is the empty store's section; id 0 names no VMO, so a section opened for none is the family's)

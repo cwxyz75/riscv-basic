@@ -722,7 +722,7 @@ pub fn an_appender_whose_source_page_never_comes_stops_nobody() -> Outcome {
 
 static PRIO_DONE: AtomicU32 = AtomicU32::new(0);
 
-/// The holder: priority 5, one append of 24 MiB (twenty-four buffers of the same 1 MiB: long enough to be seen at one hart).
+/// The holder: priority 5, one append of 24 MiB (one call with twenty-four iovec entries, each the same 1 MiB buffer: long enough to be seen at one hart).
 extern "C" fn low_holder(_: usize) -> ! {
     let _ = sys::thread_set_sched(0, 5, 0);
     let s = APP_STREAM.load(Ordering::SeqCst);
@@ -813,7 +813,8 @@ extern "C" fn seek_waiter(_: usize) -> ! {
     let iov = [b.as_ptr() as u64, 1u64];
     let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, AT];
     let r = sys::stream_writev(s, args.as_ptr(), 32);
-    if r.status != 0 {
+    // (a caller whose wait was interrupted answers INTERRUPTED: the donation test ends X's wait so)
+    if r.status != 0 && st(r) != Some(S::Interrupted) {
         APP_ERR.store(1, Ordering::SeqCst);
     }
     sys::thread_exit(0)
@@ -827,6 +828,32 @@ fn effective_of(t: u64) -> Result<u64, Detail> {
         "object_get_info THREAD",
     )?;
     Ok(rt::abi::info::ThreadInfo::from_bytes(&buf).effective_priority)
+}
+
+/// A thread that has run and is blocked now: its CPU time is more than 0 and does not move over two naps in a row (the caller is above it, so at one hart it would run during a nap if it
+/// could). The proof that a waiter has queued, which the tests that follow need before they raise it.
+fn blocked(t: u64) -> Outcome {
+    let cpu = |t: u64| -> Result<u64, Detail> {
+        let mut buf = [0u8; rt::abi::info::ThreadInfo::BYTES];
+        ok(
+            sys::object_get_info(t, rt::abi::info::THREAD, &mut buf),
+            "object_get_info THREAD",
+        )?;
+        Ok(rt::abi::info::ThreadInfo::from_bytes(&buf).cpu_ns)
+    };
+    let until = sys::clock_get() + 20_000;
+    let mut last = 0;
+    let mut same = 0;
+    while sys::clock_get() < until {
+        nap(5)?;
+        let now = cpu(t)?;
+        same = if now != 0 && now == last { same + 1 } else { 0 };
+        if same >= 2 {
+            return Ok(());
+        }
+        last = now;
+    }
+    Err(detail("a waiter did not block"))
 }
 
 /// The shape of both STR14 tests (D23): a holder H (5) appends 24 MiB; F (5) queues for the append hold; W (5) takes the seek hold of stream `s` with an `AT_SEEK` append and queues second
@@ -848,11 +875,12 @@ fn behind_the_first() -> Result<(u64, u64, u64, u64), Detail> {
     WAITER_PRIO.store(5, Ordering::SeqCst);
     WAITER_STREAM.store(stream(v, ast::WRITE | ast::APPEND)?, Ordering::SeqCst);
     let f = new_thread(waiter, 0)?;
-    nap(5)?;
+    blocked(f)?;
     let s = stream(v, ast::WRITE | ast::APPEND)?;
     WAITER_STREAM.store(s, Ordering::SeqCst);
     let w = new_thread(seek_waiter, 0)?;
-    nap(5)?;
+    // (W is queued behind F for the append hold, and has the stream's seek hold: it is asleep before anything below raises it)
+    blocked(w)?;
     ensure_eq!(
         PRIO_DONE.load(Ordering::SeqCst),
         0,
@@ -881,10 +909,14 @@ pub fn a_waiter_behind_the_first_raised_by_a_donation_raises_the_holder() -> Out
     WAITER_STREAM.store(s, Ordering::SeqCst);
     let x = new_thread(seek_waiter, 0)?;
     // (X runs at once, above H: its call queues on the seek hold W has)
-    nap(5)?;
+    blocked(x)?;
     let seen = effective_of(h)?;
     let w_seen = effective_of(w)?;
-    // X is ended by the end of the test (a kill ends its wait: the lend goes back at once)
+    // X's wait is ended (an interrupt): the lend goes back at once, and the holder is at 5 again with W still queued
+    sys::thread_interrupt(x);
+    wait_signal(x, sig::TERMINATED, 60_000, "X ended")?;
+    let h_after = effective_of(h)?;
+    let w_after = effective_of(w)?;
     behind_the_first_end(&[h, f, w, x])?;
     ensure_eq!(w_seen, 40, "W is lent X's priority");
     ensure_eq!(
@@ -892,6 +924,8 @@ pub fn a_waiter_behind_the_first_raised_by_a_donation_raises_the_holder() -> Out
         40,
         "the holder, at 5, with W second in line for the append hold, is lent what W is lent"
     );
+    ensure_eq!(w_after, 5, "W is back at 5 when X's wait ended");
+    ensure_eq!(h_after, 5, "the holder is back at 5 when X's wait ended");
     Ok(())
 }
 
@@ -918,6 +952,52 @@ pub fn a_waiter_behind_the_first_raised_by_thread_set_sched_raises_the_holder() 
         "the holder, at 5, with W second in line, is seen at the priority W was set to"
     );
     ensure_eq!(lowered, 5, "and back at 5 when W is set to 5 again");
+    Ok(())
+}
+
+/// STR14: every file and every stream has one hold node in the donation graph, made with its record and retired after the record goes: the kernel's count of live nodes
+/// (`debug_stat` 413) is what it was before after files and streams were made and closed, by the paths that make a node (the first content size, `stream_create`) and the ones that
+/// refuse (a stream over a VMO with no content size, a second first size). A node a path forgot to retire is a number that stays up.
+pub fn hold_nodes_are_made_and_retired_with_their_records() -> Outcome {
+    let live = || sys::debug_stat(413);
+    let base = live();
+    let mut open = Vec::new();
+    for _ in 0..6 {
+        let v = file(1, true, 0)?;
+        let s = stream(v, ast::WRITE | ast::APPEND)?;
+        let s2 = stream(v, ast::READ)?;
+        open.push(v);
+        open.push(s);
+        open.push(s2);
+        // (refused: the VMO has no content size, and the stream's node is given back at once)
+        let plain = ok(sys::vmo_create_flags(1, 0, 0), "vmo_create")?.a1 as u64;
+        ensure!(
+            sys::stream_create(plain, ast::READ, 0, 0).status != 0,
+            "a stream over a VMO with no content size is refused"
+        );
+        sys::handle_close(plain);
+        // (refused: a content size is set once as a first size; a second is a change, which makes no record)
+        ok(sys::vmo_set_content_size(v, 10), "a second content size")?;
+    }
+    // (6 files, 12 streams: 18 nodes, each made with its record)
+    ensure_eq!(
+        live(),
+        base + 18,
+        "a node for each file and each stream, none for the refused"
+    );
+    for h in open {
+        sys::handle_close(h);
+    }
+    // (the records go with their objects, by the kernel's deferred work: the nodes follow)
+    let until = sys::clock_get() + 30_000;
+    while live() != base && sys::clock_get() < until {
+        nap(5)?;
+    }
+    ensure_eq!(
+        live(),
+        base,
+        "every hold node was retired after its record went"
+    );
     Ok(())
 }
 

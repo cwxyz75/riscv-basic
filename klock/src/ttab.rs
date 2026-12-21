@@ -66,26 +66,6 @@ impl<V> NodeBox<V> {
         }))
     }
 
-    /// Room for a record holding `v`, or `None` when the heap has none (a table whose records are made on a caller's behalf: the call answers NO_MEMORY).
-    pub fn try_new(v: V) -> Option<NodeBox<V>> {
-        let layout = core::alloc::Layout::new::<Node<V>>();
-        // SAFETY: `Node<V>` has a non-zero size (it holds a tid and a link), so the layout is valid for `alloc`.
-        let p = unsafe { alloc::alloc::alloc(layout) } as *mut Node<V>;
-        if p.is_null() {
-            return None;
-        }
-        // SAFETY: `p` is room for one `Node<V>` from the global allocator with its layout, not yet initialised: it is written whole before it is read, and `Box::from_raw` frees it
-        // with the same layout (as `NodeBox::new`'s `Box::new` allocates it).
-        unsafe {
-            p.write(Node {
-                tid: 0,
-                next: AtomicUsize::new(0),
-                v,
-            });
-            Some(NodeBox(Box::from_raw(p)))
-        }
-    }
-
     /// The value, to change before the record is published.
     pub fn value_mut(&mut self) -> &mut V {
         &mut self.0.v
@@ -137,16 +117,10 @@ impl<V, M: Machine, R: Retire> Table<V, M, R> {
     /// shards' buckets (boot, and the host tests' worlds).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `n` is a power of two at least 1: `n - 1` cannot wrap; the shard index is below `n`
     pub fn new(shards: usize, retire: R) -> Self {
-        Self::with_class(shards, retire, Class::Tt)
-    }
-
-    /// [`Table::new`] with the shards' lock of another class (STR14: the table of hold nodes is its own class, `HoldNodes`, so its writers are not the thread table's on the census).
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `new`
-    pub fn with_class(shards: usize, retire: R, class: Class) -> Self {
         let n = shards.max(1).next_power_of_two();
         let shards: Vec<Shard<M>> = (0..n)
             .map(|i| Shard {
-                lock: Spin::new(class, i as u32, ()),
+                lock: Spin::new(Class::Tt, i as u32, ()),
                 count: AtomicUsize::new(0),
                 buckets: (0..BUCKETS).map(|_| AtomicUsize::new(0)).collect(),
             })

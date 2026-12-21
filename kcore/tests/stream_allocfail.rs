@@ -131,3 +131,37 @@ fn a_growing_write_is_made_or_refused_with_nothing_changed() {
     );
     assert!(stats.points > 0, "{stats:?}");
 }
+
+/// The node on demand (the kernel's `vmo_set_content_size`): a call that asks for a node only when the file's record is to be made takes no extra section for a VMO that has its record
+/// (the step never says it needs one), and for a VMO that has none the first section answers "not done" with `take_needs_node`, the caller makes the node outside the section, and the
+/// second section makes the record with it (nothing the first did is done twice).
+#[test]
+fn a_node_is_asked_for_by_the_first_size_alone() {
+    let mut w = world();
+    let mut at = FileAt::NEW;
+    at.wants_node();
+    let first = w
+        .vmos
+        .set_content_size_step(&mut w.mm, &mut w.jobs, w.id.id, 100, 1, &mut at);
+    assert_eq!(first, Ok(false), "no node yet: the step asks for one");
+    assert!(at.take_needs_node());
+    assert!(!w.vmos.has_file(w.id.id), "nothing was made");
+    assert!(!at.take_needs_node(), "asked once");
+    at.set_node(w.g.make_hold());
+    let second = w
+        .vmos
+        .set_content_size_step(&mut w.mm, &mut w.jobs, w.id.id, 100, 1, &mut at);
+    assert_eq!(second, Ok(true));
+    assert!(w.vmos.has_file(w.id.id));
+    assert_eq!(at.unused_node(), 0, "the record took the node");
+    assert_eq!(w.g.live_holds(), 1);
+    // (a later size of the same VMO never asks)
+    let mut at = FileAt::NEW;
+    at.wants_node();
+    let third = w
+        .vmos
+        .set_content_size_step(&mut w.mm, &mut w.jobs, w.id.id, 200, 2, &mut at);
+    assert_eq!(third, Ok(true));
+    assert!(!at.take_needs_node());
+    assert_eq!(w.g.live_holds(), 1, "no node made for it");
+}

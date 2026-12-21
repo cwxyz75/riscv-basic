@@ -6201,10 +6201,12 @@ impl Vmos {
             key,
             uid,
         );
-        if let Some(mut v) = Self::vmo_in(&mut self.slots, r.id) {
-            v.file = Some(rec);
-            self.file_recs = self.file_recs.saturating_add(1);
-        }
+        // (the node is the record's only once the record is stored: on an error the caller keeps it, and retires it)
+        let Some(mut v) = Self::vmo_in(&mut self.slots, r.id) else {
+            return Err(VmoError::Gone);
+        };
+        v.file = Some(rec);
+        self.file_recs = self.file_recs.saturating_add(1);
         Ok(r)
     }
 

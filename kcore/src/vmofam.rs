@@ -119,11 +119,8 @@ pub trait MemAccess<M: PhysMem> {
         self.fam_keyed(r, 0)
     }
     /// Who makes and retires the donation graph's hold nodes (STR14, [`crate::hold::HoldNodes`]): used **outside** a family's section (`end` first). The kernel's is its table of
-    /// nodes; an accessor of a host test with no donation graph has the default, whose nodes find nothing (the holds queue and hand over in order and lend nothing).
-    fn hold_nodes(&mut self) -> &mut dyn crate::hold::HoldNodes {
-        // (a zero-sized value: the box allocates nothing, and leaking it loses nothing)
-        alloc::boxed::Box::leak(alloc::boxed::Box::new(crate::hold::UnlinkedNodes))
-    }
+    /// nodes. An accessor of a host test that has no donation graph names a [`crate::hold::UnlinkedNodes`] of its own (every implementation says what its nodes are).
+    fn hold_nodes(&mut self) -> &mut dyn crate::hold::HoldNodes;
 }
 
 /// A borrowed accessor is one too (a context's `mem` reached through `&mut` of the context).
@@ -245,6 +242,8 @@ pub struct Single<'a, M: PhysMem> {
     transit: i64,
     /// The empty store a section of a VMO whose uid does not match is over.
     void: Option<alloc::boxed::Box<Vmos>>,
+    /// The hold nodes this host accessor makes: none that a graph finds (STR14).
+    nodes: crate::hold::UnlinkedNodes,
     _end: SectionEnd,
 }
 
@@ -266,6 +265,7 @@ impl<'a, M: PhysMem> Single<'a, M> {
             jobs: SecJobs::new(jobs),
             transit: 0,
             void: None,
+            nodes: crate::hold::UnlinkedNodes::default(),
             _end: SectionEnd,
         }
     }
@@ -324,6 +324,9 @@ impl<'a, M: PhysMem> Gapped<'a, M> {
 }
 
 impl<M: PhysMem> MemAccess<M> for Gapped<'_, M> {
+    fn hold_nodes(&mut self) -> &mut dyn crate::hold::HoldNodes {
+        self.inner.hold_nodes()
+    }
     fn fam_keyed(&mut self, r: VmoRef, key: u64) -> Sec<'_, M> {
         self.opened();
         self.inner.fam_keyed(r, key)
@@ -376,6 +379,9 @@ impl<M: PhysMem> MemAccess<M> for Gapped<'_, M> {
 }
 
 impl<M: PhysMem> MemAccess<M> for Single<'_, M> {
+    fn hold_nodes(&mut self) -> &mut dyn crate::hold::HoldNodes {
+        &mut self.nodes
+    }
     fn fam_keyed(&mut self, r: VmoRef, _key: u64) -> Sec<'_, M> {
         // (the host's order oracle: a section's family is held to its end, as the kernel's is)
         crate::order::section_end();
@@ -785,6 +791,7 @@ impl Families {
             mm,
             jobs: SecJobs::new(jobs),
             open: None,
+            nodes: crate::hold::UnlinkedNodes::default(),
         }
     }
 
@@ -855,6 +862,7 @@ pub struct FamAccess<'a, M: PhysMem> {
     jobs: SecJobs<'a>,
     /// The slot of the family whose section is open.
     open: Option<usize>,
+    nodes: crate::hold::UnlinkedNodes,
 }
 
 impl<M: PhysMem> FamAccess<'_, M> {
@@ -897,6 +905,9 @@ fn new_family_in(
 }
 
 impl<M: PhysMem> MemAccess<M> for FamAccess<'_, M> {
+    fn hold_nodes(&mut self) -> &mut dyn crate::hold::HoldNodes {
+        &mut self.nodes
+    }
     fn fam_keyed(&mut self, r: VmoRef, _key: u64) -> Sec<'_, M> {
         self.close();
         let i = self.fams.tags.index_of(Vmos::tag_of(r.id));

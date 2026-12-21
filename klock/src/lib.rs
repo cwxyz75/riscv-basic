@@ -30,6 +30,7 @@ pub mod aspool;
 pub mod census;
 pub mod epoch;
 pub mod famtab;
+pub mod holdtab;
 #[cfg(feature = "host-cell")]
 pub mod hostcell;
 pub mod htcell;
@@ -159,15 +160,11 @@ pub enum Class {
     /// (the list is linked through the slots' own cells, so it never needs room), so it may be taken under any lock, `SlotGrow` and `Uart` included.
     /// Never two.
     SlotList = 29,
-    /// One instance per shard of the table of hold nodes of the donation graph (STR14, `klock::ttab::Table::with_class`): the lock of a **writer** of that shard, the make of a hold's
-    /// node (`stream_create`, a file's first content size) and its retire. A lookup (a walk's) takes none. Taken **alone**, with interrupts off, outside every section and with no
-    /// other lock held; nothing is taken or allocated under it. It is last in the order only because nothing is ever held with it (never two: `allows_two` is false).
-    HoldNodes = 30,
 }
 
 impl Class {
     /// Every class, in order.
-    pub const ALL: [Class; 30] = [
+    pub const ALL: [Class; 29] = [
         Class::Collector,
         Class::Ht,
         Class::Proc,
@@ -197,7 +194,6 @@ impl Class {
         Class::Entropy,
         Class::Uart,
         Class::SlotList,
-        Class::HoldNodes,
     ];
 
     /// The number `debug_stat` names this class by (`abi::lock_class`): its discriminant, which [`NUMBERED`] pins to the ABI's constant.
@@ -241,7 +237,6 @@ const NUMBERED: [(Class, usize); abi::lock_class::COUNT] = {
         (Class::Entropy, n::ENTROPY),
         (Class::Uart, n::UART),
         (Class::SlotList, n::SLOTLIST),
-        (Class::HoldNodes, n::HOLDNODES),
     ]
 };
 #[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)] // INVARIANT: i < NUMBERED.len() == Class::ALL.len() (the first assertion), evaluated at compile time

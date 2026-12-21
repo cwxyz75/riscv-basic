@@ -151,7 +151,8 @@ impl Hold {
             let mut i = self.m.lock().unwrap();
             let i = &mut *i;
             let granted = i.q.granted(node);
-            let left = i.st.leave(&mut i.q, &i.g, node, granted, &mut |_| {});
+            let left =
+                i.st.leave(&mut i.q, &i.g, node, granted, &mut |_| {}, &mut 0);
             assert_eq!(left, !granted);
             granted
         };

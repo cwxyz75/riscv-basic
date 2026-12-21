@@ -69758,6 +69758,10 @@ pub fn app_main() -> i32 {
             stream_tests::a_waiter_behind_the_first_raised_by_thread_set_sched_raises_the_holder,
         ),
         (
+            "hold_nodes_are_made_and_retired_with_their_records",
+            stream_tests::hold_nodes_are_made_and_retired_with_their_records,
+        ),
+        (
             "a_stream_write_obeys_the_code_creation_policy",
             stream_tests::a_stream_write_obeys_the_code_creation_policy,
         ),

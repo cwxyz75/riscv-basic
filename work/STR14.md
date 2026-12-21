@@ -271,7 +271,7 @@ Write each test first and watch it fail against STR1's code where it can fail.
    leave ends it.) None of them locks the node of a waiter other than the one involved.
 4. **Suite (QEMU), at one hart:** two tests in `init/src/stream_tests.rs`, sampling the holder's effective priority with `object_get_info`
    THREAD, as `a_low_holder_runs_at_the_third_waiters_priority` does:
-   - `a_waiter_behind_the_first_raised_by_a_donation_raises_the_holder`. H (5) appends 1 MiB. F (5) queues. W (5) holds stream `s`'s seek
+   - `a_waiter_behind_the_first_raised_by_a_donation_raises_the_holder`. H (5) appends 24 MiB (twenty-four 1 MiB buffers of one call: long enough to be seen at one hart; the test's wording, as `a_low_holder_runs_at_the_third_waiters_priority` has it). F (5) queues. W (5) holds stream `s`'s seek
      hold (an `AT_SEEK` append) and queues second. X (40) calls on `s`. **H is seen at 40.**
    - `a_waiter_behind_the_first_raised_by_thread_set_sched_raises_the_holder`. As above with no X: the test raises W to 40 with
      `thread_set_sched` on W's handle. H is seen at 40, and back at 5 once W is set to 5 again before its turn.

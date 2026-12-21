@@ -85,7 +85,7 @@ fn measure(n: u64) -> [(u64, Vec<Tid>); 4] {
     });
     // the newcomer leaves
     let leave = takes(&mut w, |w| {
-        assert!(w.st.leave(&mut w.q, &w.g, id, false, &mut |_| {}));
+        assert!(w.st.leave(&mut w.q, &w.g, id, false, &mut |_| {}, &mut 0));
     });
     // the holder hands over to the first waiter, 2: the others stay queued
     let hand = takes(&mut w, |w| {
@@ -139,4 +139,30 @@ fn the_uncontended_path_takes_no_node_lock() {
         before,
         "an acquire of a free hold and a release with nobody waiting take no node lock"
     );
+}
+
+/// STR14 review: a hold node is found by its index and generation, so the work of finding it does not grow with the number of nodes alive (the owner's antipattern: no list walked on a
+/// per-call path). The same walk at 1 and at 10,000 live hold nodes looks at the same number of places, one for each lookup.
+#[test]
+fn finding_a_hold_node_looks_at_one_place_however_many_nodes_there_are() {
+    fn work(extra: usize) -> (u64, u64) {
+        let w = world(3);
+        // (other holds' nodes, alive: made and never retired)
+        let more: Vec<Tid> = (0..extra).map(|_| w.g.make_hold()).collect();
+        assert_eq!(w.g.live_holds(), extra + 1);
+        let (p0, l0) = w.g.hold_lookups();
+        donate::set_base(&w.g, last(&w), 9, &mut |_| {});
+        let (p1, l1) = w.g.hold_lookups();
+        // (a retired node's id finds nothing, and its place is looked at once)
+        w.g.retire_hold(more[0]);
+        assert!(donate::eff(&w.g, more[0]).is_none());
+        let (p2, l2) = w.g.hold_lookups();
+        assert_eq!((p2 - p1, l2 - l1), (1, 1), "a retired node's id: one place");
+        assert_eq!(w.g.live_holds(), extra);
+        (p1 - p0, l1 - l0)
+    }
+    let (small, big) = (work(1), work(10_000));
+    assert_eq!(small, big, "the places looked at by one priority change");
+    assert!(small.1 > 0, "the change does look hold nodes up");
+    assert_eq!(small.0, small.1, "one place for each lookup");
 }

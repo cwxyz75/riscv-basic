@@ -67,7 +67,7 @@ pub const STREAM_RECORD_BYTES: u64 = 1024 + HOLD_NODE_BYTES;
 /// What a hold's node in the donation graph holds of the heap (STR14), as the allocator charges it: its slot in the graph (the node's lock and body, in a box of its own) and its record
 /// in the table of hold nodes. An upper bound the kernel asserts at build time (`kernel/src/thread.rs`); the host's graph keeps its nodes elsewhere, so `kcore/tests/record_bytes.rs`
 /// measures the records without them and this is the bound's own part.
-pub const HOLD_NODE_BYTES: u64 = 640;
+pub const HOLD_NODE_BYTES: u64 = 528;
 /// What the kernel's directory keeps for one job slot beyond the [`JobSlot`] itself: the job's lock and body (`klock::Spin<JobBody>`, class `JOB`), as an upper
 /// bound the kernel asserts at build time (`kernel/src/kmem.rs`), as `kernel/src/vmofam.rs` does for a family's cell. KLIM1.
 pub const KERNEL_JOB_SLOT_EXTRA: u64 = 448;

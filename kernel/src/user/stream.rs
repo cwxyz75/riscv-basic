@@ -99,6 +99,7 @@ fn acquire(w: Which) -> Got {
         }
     }
     // (leave: a node the hand-over took off is the waiter's own; one still linked is taken off under the family's lock. A hold whose record is gone was abolished, which marked the node)
+    let mut refused = 0u32;
     let left = irq::off(|| {
         with_hold(w, |st, q| {
             // (a node the hold's end took off and marked gone is no longer linked: nothing to leave)
@@ -106,13 +107,16 @@ fn acquire(w: Which) -> Got {
                 return Left::Gone;
             }
             let granted = node.is_granted();
-            if thread::pi_op(|g, sink| st.leave(q, g, WaitList::id_of(&node), granted, sink)) {
+            if thread::pi_op(|g, sink| {
+                st.leave(q, g, WaitList::id_of(&node), granted, sink, &mut refused)
+            }) {
                 Left::Off
             } else {
                 Left::Handed
             }
         })
     });
+    count_refused(refused);
     match left {
         // (still linked, and now off the list)
         Some(Left::Off) => {
@@ -1285,10 +1289,9 @@ fn grant_wake(id: kcore::aspace::VmoRef) {
 /// The steps of [`set_size_call`]. A frame of its own (KT13).
 #[inline(never)]
 fn set_size_steps(id: kcore::aspace::VmoRef, bytes: u64) -> Result<(), Status> {
-    // (STR14: the first content size makes the file's record, and the record's append hold needs its node in the donation graph: made here, before the section that publishes the
-    // record, and only for a VMO that has no record yet. A node the steps did not use is retired after them)
-    let node = file_node(id)?;
-    let cut = set_size_run(id, bytes, node)?;
+    // (STR14: the first content size makes the file's record, and the record's append hold needs its node in the donation graph: the section that finds the record to be made says so,
+    // the node is made outside it and the section runs again. A call on a VMO that has its record takes no section for it. A node the steps did not use is retired after them)
+    let cut = set_size_run(id, bytes)?;
     // (STR3: the first section of a cut of a file a pager serves lowered the length at once and took the VMO's hold (`Holder::range`); the pages past the new end go now, in batches under
     // that hold, dirty ones too, with a switch point between two, as a shrink's do. The hold is let go whatever the batches came to, and the waits for pages that are gone end)
     cut_pages(id, cut)
@@ -1296,20 +1299,26 @@ fn set_size_steps(id: kcore::aspace::VmoRef, bytes: u64) -> Result<(), Status> {
 
 /// The sections of a content size, with the hold node for a record they may make: the range of pages a cut has still to drop. A frame of its own (KT13: the call's state is large).
 #[inline(never)]
-fn set_size_run(
-    id: kcore::aspace::VmoRef,
-    bytes: u64,
-    node: kcore::sched::Tid,
-) -> Result<Option<(u64, u64)>, Status> {
+fn set_size_run(id: kcore::aspace::VmoRef, bytes: u64) -> Result<Option<(u64, u64)>, Status> {
     let mut at = FileAt::NEW;
-    at.set_node(node);
+    at.wants_node();
     let now = thread::now_ns();
     let r = run_steps(false, |m| {
-        let f = m.mem.fam(id);
-        f.vmos
-            .set_content_size_step(f.mm, f.jobs, id.id, bytes, now, &mut at)
-            .map(|done| done.then_some(()))
-            .map_err(ksys::stream::file_status)
+        let r = {
+            let f = m.mem.fam(id);
+            f.vmos
+                .set_content_size_step(f.mm, f.jobs, id.id, bytes, now, &mut at)
+                .map(|done| done.then_some(()))
+                .map_err(ksys::stream::file_status)
+        };
+        if at.take_needs_node() {
+            // (outside the family's section: the node's making may allocate)
+            m.mem.end();
+            let node =
+                kcore::hold::HoldNodes::make(&mut thread::HoldNodeTable).ok_or(Status::NoMemory)?;
+            at.set_node(node);
+        }
+        r
     });
     let unused = at.unused_node();
     if unused != 0 {
@@ -1317,18 +1326,6 @@ fn set_size_run(
     }
     r?;
     Ok(at.cut_range())
-}
-
-/// The hold node for the file record a content size may make: one if the VMO has no record yet (0 if it has: nothing to make). `NO_MEMORY`, nothing made. A frame of its own (KT13).
-#[inline(never)]
-fn file_node(id: kcore::aspace::VmoRef) -> Result<kcore::sched::Tid, Status> {
-    let mut mem = crate::vmofam::Session::local();
-    let has = mem.fam(id).vmos.has_file(id.id);
-    mem.end();
-    if has {
-        return Ok(0);
-    }
-    kcore::hold::HoldNodes::make(&mut thread::HoldNodeTable).ok_or(Status::NoMemory)
 }
 
 /// The batches of a cut (STR3), when the first section began one: the pages `[first, end)` of the file go, the hold is let go whatever came of them. A frame of its own (KT13).

@@ -238,12 +238,21 @@ impl World {
     fn leave(&mut self, t: Tid, h: usize) {
         let (hold, rh) = (&mut self.holds[h], &mut self.rholds[h]);
         let id = hold.qid.remove(&t).unwrap();
-        assert!(hold.st.leave(&mut hold.q, &self.g, id, false, &mut |_| {}));
+        let mut refused = 0u32;
+        assert!(hold
+            .st
+            .leave(&mut hold.q, &self.g, id, false, &mut |_| {}, &mut refused));
         rh.queue.retain(|&x| x != t);
         self.rf.cut(t);
+        let mut want = 0u32;
         if rh.queue.is_empty() {
             rh.end_owner(&mut self.rf);
+        } else {
+            // (one bounded attempt to make the node's edge to the holder, if the hold has none)
+            want += u32::from(rh.make_owner(&mut self.rf));
         }
+        assert_eq!(refused, want, "the refusals of a leave");
+        self.refused += refused;
     }
 
     /// The stream is destroyed: the waiters go in batches of two, the node is retired, and a new hold takes its place.
@@ -674,4 +683,45 @@ fn a_hold_to_holder_edge_refused_at_a_hand_over_is_made_again_at_the_next_acquir
     assert_eq!(w.refused, 3);
     assert_eq!(w.holds[0].st.owner(), 2);
     assert_eq!(donate::eff(&w.g, 2), Some(33));
+}
+
+/// One deep chain stops a hold lending to its holder (the edge is refused at the depth), and the next event of the hold tries again: a leave makes the edge once the chain has
+/// shrunk, so one deep waiter does not stop the hold lending for everyone behind it.
+#[test]
+fn a_leave_tries_the_nodes_edge_to_the_holder_again() {
+    // threads 1..=7, holds 0..=4. Thread 1 has hold 0 and waits on hold 1, held by 2, which waits on hold 2, held by 3, which waits on hold 3, held by 4, which waits on hold 4,
+    // held by 5: eight edges above the holder of hold 0.
+    let mut prios = vec![5 as Prio; 7];
+    prios[6] = 40;
+    let mut w = World::new(&prios, 5);
+    for t in 1..=5 {
+        w.acquire(t as Tid, t - 1);
+    }
+    // (thread t has hold t-1 for t = 1..=5; now each waits on the next hold up: thread 1 on hold 1, 2 on hold 2, 3 on hold 3, 4 on hold 4)
+    for t in 1..=4 {
+        w.acquire(t as Tid, t);
+    }
+    w.check("the chain");
+    let before = w.refused;
+    // threads 6 and 7 wait on hold 0: the node's edge to thread 1 would be the ninth of the chain
+    w.acquire(6, 0);
+    w.acquire(7, 0);
+    w.check("two waiters");
+    assert!(
+        w.refused > before,
+        "the node's edge to the holder is refused"
+    );
+    assert_eq!(donate::eff(&w.g, 1), Some(5), "nobody lends to the holder");
+    // thread 5 lets go of hold 4: it goes to thread 4, whose wait ends: the chain above thread 1 is six edges
+    w.release(4);
+    w.check("the chain shrank");
+    assert_eq!(donate::eff(&w.g, 1), Some(5), "no event of hold 0 yet");
+    // thread 6 leaves hold 0: thread 7 is the one waiter, and the node's edge to the holder is made now
+    w.leave(6, 0);
+    w.check("the edge is made at the leave");
+    assert_eq!(
+        donate::eff(&w.g, 1),
+        Some(40),
+        "the holder runs at the waiter's priority"
+    );
 }

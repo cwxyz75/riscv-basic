@@ -1141,15 +1141,37 @@ pub mod host {
         fn set_instance(&mut self, _tid: Tid) {}
     }
 
+    /// One place of the host graph's table of hold nodes: the generation its next node gets, and the node (a retired node's memory is leaked, not freed: a walk in flight may
+    /// stand on it, as the kernel's epoch keeps a retired node whole).
+    #[derive(Default)]
+    struct HostHold {
+        gen: u32,
+        node: Option<&'static Slot<HostMutex>>,
+    }
+
+    /// The table of hold nodes (index and generation in the id, as the kernel's: a lookup looks at one place, whatever the number of nodes).
+    #[derive(Default)]
+    struct HostHolds {
+        places: Vec<HostHold>,
+        free: Vec<usize>,
+    }
+
     /// The nodes of some threads, and of the hold nodes made (and not retired) so far.
     #[derive(Default)]
     pub struct HostGraph {
         slots: BTreeMap<Tid, Box<Slot<HostMutex>>>,
-        /// The hold nodes (STR14), by id: made and retired while the graph is shared (`&self`), so behind a std mutex that only the table lookup takes. A retired node is
-        /// leaked, not freed (a walk in flight may stand on it, as the kernel's epoch keeps a retired node whole), and its number is never given again.
-        holds: std::sync::Mutex<Vec<(Tid, &'static Slot<HostMutex>)>>,
-        next_hold: core::sync::atomic::AtomicU64,
+        /// The hold nodes (STR14), found by an index and a generation in the id: made and retired while the graph is shared (`&self`), so behind a std mutex that only the
+        /// table lookup takes. An id of a retired node finds nothing, and is not given again (the generation moves on).
+        holds: std::sync::Mutex<HostHolds>,
         made: core::sync::atomic::AtomicU64,
+        /// Places looked at by lookups of hold nodes (the test's count of a lookup's work).
+        probes: core::sync::atomic::AtomicU64,
+        lookups: core::sync::atomic::AtomicU64,
+    }
+
+    /// The id (tagged) of the node at `index` with generation `gen`.
+    fn host_hold_id(index: usize, gen: u32) -> Tid {
+        super::hold_id((u64::from(gen) << 32) | index as u64)
     }
 
     impl HostGraph {
@@ -1185,34 +1207,66 @@ pub mod host {
                 HostMutex(Mutex::new(DonateNode::new(0)), Default::default()),
                 0,
             ));
-            let mut holds = self.holds.lock().unwrap();
-            holds.try_reserve(1).ok()?;
-            let n = self
-                .next_hold
-                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            let id = super::hold_id(n.saturating_add(1));
-            let slot: &'static Slot<HostMutex> = &Box::leak(one.into_boxed_slice())[0];
-            holds.push((id, slot));
+            let mut h = self.holds.lock().unwrap();
+            let index = match h.free.pop() {
+                Some(i) => i,
+                None => {
+                    h.places.try_reserve(1).ok()?;
+                    h.places.push(HostHold::default());
+                    h.places.len().saturating_sub(1)
+                }
+            };
+            let node: &'static Slot<HostMutex> = &Box::leak(one.into_boxed_slice())[0];
+            let place = h.places.get_mut(index)?;
+            place.node = Some(node);
+            let id = host_hold_id(index, place.gen);
             self.made
                 .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             Some(id)
         }
 
-        /// The hold node `id` is retired: it is found no more.
+        /// The hold node `id` is retired: it is found no more, and its place's generation moves on.
         #[allow(clippy::unwrap_used)] // INVARIANT: host tests only
         pub fn retire_hold(&self, id: Tid) {
-            self.holds.lock().unwrap().retain(|&(i, _)| i != id);
+            let mut h = self.holds.lock().unwrap();
+            let raw = id & !super::HOLD_TAG;
+            let (index, gen) = (raw as u32 as usize, (raw >> 32) as u32);
+            let Some(place) = h.places.get_mut(index) else {
+                return;
+            };
+            if place.gen != gen || place.node.is_none() {
+                return;
+            }
+            place.node = None;
+            place.gen = place.gen.wrapping_add(1);
+            if h.free.try_reserve(1).is_ok() {
+                h.free.push(index);
+            }
         }
 
         /// How many hold nodes are live (made and not retired).
         #[allow(clippy::unwrap_used)] // INVARIANT: host tests only
         pub fn live_holds(&self) -> usize {
-            self.holds.lock().unwrap().len()
+            self.holds
+                .lock()
+                .unwrap()
+                .places
+                .iter()
+                .filter(|p| p.node.is_some())
+                .count()
         }
 
         /// How many hold nodes have been made.
         pub fn holds_made(&self) -> u64 {
             self.made.load(core::sync::atomic::Ordering::Relaxed)
+        }
+
+        /// The places a lookup of a hold node looked at, and how many lookups there were: the work of a lookup is one place, whatever the number of nodes.
+        pub fn hold_lookups(&self) -> (u64, u64) {
+            (
+                self.probes.load(core::sync::atomic::Ordering::Relaxed),
+                self.lookups.load(core::sync::atomic::Ordering::Relaxed),
+            )
         }
 
         /// How many times any node's lock has been taken (hold nodes' too).
@@ -1225,8 +1279,10 @@ pub mod host {
                     self.holds
                         .lock()
                         .unwrap()
+                        .places
                         .iter()
-                        .map(|(_, s)| s.node.1.load(core::sync::atomic::Ordering::Relaxed)),
+                        .filter_map(|p| p.node)
+                        .map(|s| s.node.1.load(core::sync::atomic::Ordering::Relaxed)),
                 )
                 .sum()
         }
@@ -1243,7 +1299,16 @@ pub mod host {
             self.slots
                 .keys()
                 .copied()
-                .chain(self.holds.lock().unwrap().iter().map(|&(i, _)| i))
+                .chain(
+                    self.holds
+                        .lock()
+                        .unwrap()
+                        .places
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, p)| p.node.is_some())
+                        .map(|(i, p)| host_hold_id(i, p.gen)),
+                )
                 .collect()
         }
 
@@ -1266,13 +1331,19 @@ pub mod host {
         #[allow(clippy::unwrap_used)] // INVARIANT: host tests only
         fn slot(&self, tid: Tid) -> Option<&Slot<HostMutex>> {
             if super::is_hold(tid) {
-                return self
-                    .holds
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .find(|(i, _)| *i == tid)
-                    .map(|&(_, s)| s);
+                // (one place by the index, its generation checked: the work of a lookup does not depend on how many nodes there are)
+                self.lookups
+                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                self.probes
+                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                let raw = tid & !super::HOLD_TAG;
+                let (index, gen) = (raw as u32 as usize, (raw >> 32) as u32);
+                let h = self.holds.lock().unwrap();
+                return h
+                    .places
+                    .get(index)
+                    .filter(|p| p.gen == gen)
+                    .and_then(|p| p.node);
             }
             self.slots.get(&tid).map(|b| &**b)
         }

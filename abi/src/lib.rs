@@ -1458,10 +1458,8 @@ pub mod lock_class {
     pub const ENTROPY: usize = 27;
     pub const UART: usize = 28;
     pub const SLOTLIST: usize = 29;
-    /// STR14: the shards of the table of hold nodes of the donation graph, last in the order because it is taken alone (nothing is held when it is taken, and nothing is taken under it).
-    pub const HOLDNODES: usize = 30;
     /// How many classes there are (the last one's number).
-    pub const COUNT: usize = 30;
+    pub const COUNT: usize = 29;
 }
 
 /// Syscall numbers (SYSCALLS.md, "Syscall numbers and registers"). One table (AB7): it makes the constants and `TABLE`, which `libsys` turns into one

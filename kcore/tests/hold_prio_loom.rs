@@ -84,7 +84,7 @@ impl World {
         let mut g = self.holds[h].m.lock().unwrap();
         let (st, q) = &mut *g;
         let granted = q.granted(id);
-        st.leave(q, &self.g, id, granted, &mut |_| {})
+        st.leave(q, &self.g, id, granted, &mut |_| {}, &mut 0)
     }
 
     fn eff(&self, t: Tid) -> u8 {

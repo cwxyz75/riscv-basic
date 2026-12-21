@@ -136,14 +136,16 @@ pub trait HoldNodes {
 }
 
 /// The hold nodes of a store that has no donation graph (a host test of something other than priorities): numbers that find no node anywhere, so the holds queue and hand over in
-/// order and lend nothing. The kernel never uses it.
+/// order and lend nothing. Each accessor of such a test owns one (its own count: no global state). The kernel never uses it.
 #[derive(Debug, Default)]
-pub struct UnlinkedNodes;
+pub struct UnlinkedNodes {
+    next: u64,
+}
 
 impl HoldNodes for UnlinkedNodes {
     fn make(&mut self) -> Option<Tid> {
-        static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
-        Some(donate::hold_id(NEXT.fetch_add(1, Ordering::Relaxed)))
+        self.next = self.next.wrapping_add(1);
+        Some(donate::hold_id(self.next))
     }
     fn retire(&mut self, _id: Tid) {}
 }
@@ -358,8 +360,8 @@ impl HoldState {
         n
     }
 
-    /// A waiter that was killed or interrupted leaves, under the hold's lock: its node comes off the list if it is still on it, its edge to the hold's node ends, and with the last
-    /// waiter the node's edge to the holder ends. `true`: it left the queue (the hold is not its own); `false`: the hold was handed to it already (`granted`, read in this same
+    /// A waiter that was killed or interrupted leaves, under the hold's lock: its node comes off the list if it is still on it, its edge to the hold's node ends, with the last
+    /// waiter the node's edge to the holder ends, and otherwise a node with no edge to the holder tries once to make it (`refused` counts a refusal, as at an acquire). `true`: it left the queue (the hold is not its own); `false`: the hold was handed to it already (`granted`, read in this same
     /// hold): it has the hold and must release it.
     pub fn leave<Q: Queue + ?Sized, G: Graph>(
         &mut self,
@@ -368,6 +370,7 @@ impl HoldState {
         id: Q::Id,
         granted: bool,
         sink: &mut dyn FnMut(Change),
+        refused: &mut u32,
     ) -> bool {
         if granted {
             return false;
@@ -378,6 +381,10 @@ impl HoldState {
         donate::revoke_to(g, tid, self.node, sink);
         if self.n == 0 {
             self.end_owner(g, sink);
+        } else {
+            // (the leaver's chain is gone: a node whose edge to the holder was refused, because a deep waiter made its chain too long, tries once more, so one deep waiter does not
+            // stop the hold lending for everyone behind it: each event makes one bounded attempt)
+            self.make_owner(g, sink, refused);
         }
         true
     }
