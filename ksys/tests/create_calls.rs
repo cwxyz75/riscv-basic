@@ -1229,6 +1229,8 @@ fn makes(call: &str) -> Option<Makes> {
         | "pager_grant"
         | "pager_revoke"
         | "pager_fail_grant"
+        // (STR4: the pager's writeback failure makes no object)
+        | "pager_writeback_fail"
         | "vmo_seal"
         | "process_map"
         | "process_unmap"

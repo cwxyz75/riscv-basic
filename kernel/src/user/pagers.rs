@@ -340,8 +340,26 @@ pub(super) fn pager_wait_page(need: kcore::aspace::PagerNeed, in_call: bool) -> 
 }
 
 /// [`pager_wait_page`]; `stops`: a suspension of the thread stops it in the wait (false for a thread that holds a stream or file hold: the stop would keep the hold, STR1).
-#[inline(never)]
+/// **A need whose page is `GRANT_KEY` plus a page (STR4)** is a store to a page of a trapped VMO that has no grant: the wait is for the server's grant, in the same index and ended as a stream write's.
 pub(super) fn pager_wait_page_as(
+    need: kcore::aspace::PagerNeed,
+    in_call: bool,
+    stops: bool,
+) -> Result<(), Status> {
+    if need.page >= kcore::pager::GRANT_KEY {
+        let from = need
+            .page
+            .saturating_sub(kcore::pager::GRANT_KEY)
+            .saturating_mul(4096);
+        let to = from.saturating_add(u64::from(need.pages).saturating_mul(4096));
+        return pager_wait_grant_as(need.vmo, (from, to), in_call, stops);
+    }
+    pager_wait_content_as(need, in_call, stops)
+}
+
+/// The wait for a page's contents of [`pager_wait_page_as`]. A frame of its own (KT13).
+#[inline(never)]
+fn pager_wait_content_as(
     need: kcore::aspace::PagerNeed,
     in_call: bool,
     stops: bool,
@@ -411,6 +429,18 @@ pub(super) fn pager_wait_grant(
     vmo: kcore::aspace::VmoRef,
     (from, to): (u64, u64),
 ) -> Result<(), Status> {
+    pager_wait_grant_as(vmo, (from, to), true, false)
+}
+
+/// [`pager_wait_grant`] for a caller that may be a **fault** or a copy (STR4): `in_call` says an interrupt ends the wait INTERRUPTED (a fault's wait is ended by a kill only), `stops` that a suspension of the
+/// thread stops it in the wait (false for a thread that holds a stream's holds). A frame of its own (KT13).
+#[inline(never)]
+pub(super) fn pager_wait_grant_as(
+    vmo: kcore::aspace::VmoRef,
+    (from, to): (u64, u64),
+    in_call: bool,
+    stops: bool,
+) -> Result<(), Status> {
     let Some(mut env) = KernelEnv::new() else {
         return Err(Status::BadState);
     };
@@ -448,28 +478,28 @@ pub(super) fn pager_wait_grant(
         obj,
         ksys::pager::Finder::Waiter {
             prio: wprio,
-            in_call: true,
+            in_call,
         },
     );
     mem.end();
-    sleep_for_grant(&node);
-    pager_wait_leave(&env, obj, &node, true)
+    sleep_for_grant(&node, in_call, stops);
+    pager_wait_leave(&env, obj, &node, in_call)
 }
 
-/// Sleep (no stop point) until the node has a result, the process is ending, or the thread is interrupted or killed (`pager_wait_grant`). A frame of its own (KT13).
+/// Sleep until the node has a result, the process is ending, or (`in_call`) the thread is interrupted, or it is killed (`pager_wait_grant_as`); with no stop point unless `stops`. A frame of its own (KT13).
 #[inline(never)]
-fn sleep_for_grant(node: &WaitNode) {
+fn sleep_for_grant(node: &WaitNode, in_call: bool, stops: bool) {
     let aspace = own_pid().and_then(proc_space);
     loop {
         let ready = || {
             node.result_word() != 0
                 || aspace.as_ref().is_some_and(|a| a.ending() & 1 != 0)
-                || thread::interrupt_pending_own()
+                || (in_call && thread::interrupt_pending_own())
         };
-        sleep_until(&ready, false);
+        sleep_until(&ready, stops);
         if node.result_word() != 0
             || super::lifecycle::killed_now().is_some()
-            || super::lifecycle::interrupted_now()
+            || (in_call && super::lifecycle::interrupted_now())
         {
             break;
         }

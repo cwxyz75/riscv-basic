@@ -47,6 +47,7 @@ sys_pager_query_dirty
 sys_pager_supply
 sys_pager_writeback_begin
 sys_pager_writeback_done
+sys_pager_writeback_fail
 sys_port_bind
 sys_port_create
 sys_port_queue

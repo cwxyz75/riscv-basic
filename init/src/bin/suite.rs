@@ -68558,6 +68558,30 @@ pub fn app_main() -> i32 {
             stream_tests::a_stream_write_obeys_the_code_creation_policy,
         ),
         (
+            "a_store_to_a_clean_page_waits_for_the_servers_grant",
+            stream_tests::a_store_to_a_clean_page_waits_for_the_servers_grant,
+        ),
+        (
+            "a_refused_grant_faults_a_mapped_store",
+            stream_tests::a_refused_grant_faults_a_mapped_store,
+        ),
+        (
+            "a_refused_grant_is_no_space_at_the_write",
+            stream_tests::a_refused_grant_is_no_space_at_the_write,
+        ),
+        (
+            "a_server_writing_its_own_file_never_waits",
+            stream_tests::a_server_writing_its_own_file_never_waits,
+        ),
+        (
+            "a_system_call_writing_into_a_mapped_file_waits_before_it_has_effects",
+            stream_tests::a_system_call_writing_into_a_mapped_file_waits_before_it_has_effects,
+        ),
+        (
+            "a_failed_writeback_leaves_the_page_dirty_and_ends_the_grant_wait",
+            stream_tests::a_failed_writeback_leaves_the_page_dirty_and_ends_the_grant_wait,
+        ),
+        (
             "a_write_past_the_grant_waits_for_the_server",
             stream_tests::a_write_past_the_grant_waits_for_the_server,
         ),

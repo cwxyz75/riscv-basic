@@ -30,6 +30,8 @@ HOST_COVERS = {
     ("vmo_set_content_size", "NO_MEMORY"): "host:kcore/tests/stream_allocfail.rs::the_first_content_size_is_made_or_refused_with_nothing_changed",
     # STR7: the view's object is refused at the registry's cap, and the count the call took is given back by the call
     ("vmo_create_view", "NO_MEMORY"): "host:kcore/tests/object_room.rs::the_object_cap_refuses_a_view_and_makes_nothing",
+    # STR4: the trapped file's `pager_revoke` reads a length (the suite has the wrapper `pager_revoke_range`, which this check does not know for `pager_revoke`)
+    ("pager_revoke", "TOO_BIG"): "host:ksys/tests/trap_calls.rs::the_revoke_of_a_trapped_file_reads_a_length_and_answers_the_bytes_taken_back",
     ("stream_writev", "NO_MEMORY"): "host:kcore/tests/stream_allocfail.rs::a_growing_write_is_made_or_refused_with_nothing_changed",
 }
 

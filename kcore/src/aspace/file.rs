@@ -22,6 +22,9 @@ pub struct FileRec {
     /// The pager that allows the file's growth (`Vmos::attach_grants`): its number, the key its requests carry, and its object. The VMO is **not** a pager's VMO
     /// (`Vmo::pager` stays unset: reclaim, swap, dirty marks and supply all read that); this is the only place that names the pager.
     pub(super) granter: Option<PagerTag>,
+    /// The VMO was made with `TRAP_DIRTY` (STR4): a page of it goes from clean to dirty, or comes into being by growth, only with a grant, through a view, a mapping or a kernel copy.
+    /// Set once, by `Vmos::set_trap_dirty`, in the call that made the VMO.
+    trap: bool,
     /// When the content last changed, on the monotonic clock in nanoseconds.
     pub modified_ns: u64,
     /// Bumped at every change of `content` (wrapping): a call's cursor over a gap is for one value of it, so a shrink and a regrowth to the same size between two sections
@@ -138,6 +141,8 @@ pub struct FileAt {
     need: (u32, u32),
     /// The bytes of the whole write that come after the section's own (`Put::more`), set by each section before it asks the pager's allowance.
     more: u64,
+    /// The write goes through a **view** (STR4): a file VMO made with `TRAP_DIRTY` needs a grant for each page it makes dirty. A write through the server's own object needs none.
+    view: bool,
 }
 
 impl core::fmt::Debug for FileAt {
@@ -166,6 +171,7 @@ impl FileAt {
         denied: false,
         need: (0, 0),
         more: 0,
+        view: false,
     };
 
     /// The range of bytes the section that answered `NeedGrant` asks the pager to allow: from the limit it found to the end of the whole write, rounded up to a page.
@@ -180,6 +186,11 @@ impl FileAt {
     /// (`Holder::range`, which the step took) and ends it with `Vmos::range_end`. Kept in the word a refused grant uses, which a call that cuts never reads.
     pub fn cut_range(&self) -> Option<(u64, u64)> {
         (self.need.0 < self.need.1).then_some((u64::from(self.need.0), u64::from(self.need.1)))
+    }
+
+    /// The call goes through a view (STR4): its writes to a file VMO made with `TRAP_DIRTY` wait for the server's grant of each page they dirty. Set by the caller before the first section.
+    pub fn set_view(&mut self, view: bool) {
+        self.view = view;
     }
 
     /// The pager refused what `grant_need` named: the next section writes what the limit holds and ends short (`NeedGrant` again if not one byte fits).
@@ -356,6 +367,12 @@ impl Vmos {
     ) -> Result<bool, VmoError> {
         let holder = self.section_thread();
         let (first, end) = (bytes.div_ceil(PAGE_SIZE), old.div_ceil(PAGE_SIZE));
+        // (STR4: the grants ahead of the end go with the cut: its range reaches the last page that holds one)
+        let ahead = self
+            .vmo(id)
+            .filter(|v| v.trapped())
+            .map_or(0, |v| v.committed.grant_end(first));
+        let end = end.max(ahead);
         if self.vmo(id).is_some_and(Self::held_off) {
             return Err(self.held_refused(id));
         }
@@ -534,6 +551,9 @@ impl Vmos {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `off + len` was checked against the user limit by the caller
     #[inline(never)]
     fn grant_gate(&self, id: u64, (off, len): (u64, usize), at: &mut FileAt) -> Option<usize> {
+        if at.view && self.is_trapped(id) {
+            return self.trap_gate(id, (off, len), at);
+        }
         let limit = self.file_limit(id).unwrap_or(u64::MAX);
         let end = off + len as u64;
         if end <= limit {
@@ -671,6 +691,8 @@ impl Vmos {
         if !self.reserve_ready(mm, jobs, id, (off, n), at)? {
             return Ok(None);
         }
+        // (STR4: the pages a write through a view dirties are the server's to have granted: `write_prepare` found them so in this section, and the apply looks again)
+        at.plan.set_trap(at.view);
         if !self.write_step_any(mm, jobs, id, off, data, &mut at.plan)? {
             return Ok(None);
         }
@@ -829,21 +851,29 @@ impl Vmos {
         self.vmo(id)?.file.as_deref().map(|f| f.limit)
     }
 
-    /// The pager that allows VMO `id`'s growth, the key its requests carry and its object (`None`: no pager is named).
+    /// The pager that allows VMO `id`'s growth, the key its requests carry and its object (`None`: no pager is named). For a file VMO made with `TRAP_DIRTY` it is the VMO's own pager (STR4).
     pub fn granter_of(&self, id: u64) -> Option<(u64, u64, Option<crate::object::ObjId>)> {
-        self.vmo(id)?
-            .file
-            .as_deref()?
-            .granter
-            .map(|t| (t.pager(), t.key, t.obj()))
+        let v = self.vmo(id)?;
+        let tag = if v.file.as_deref().is_some_and(|f| f.trap) {
+            v.pager
+        } else {
+            v.file.as_deref()?.granter
+        };
+        tag.map(|t| (t.pager(), t.key, t.obj()))
     }
 
-    /// Is a wait for the grant of page `page` of VMO `id` still needed: the limit is still at or below that page (the look under the pager's `OBJ`, in the family's section, that
-    /// makes a waiter's link and a grant's raise one event: no lost wake)? A VMO that is gone, or names no pager, needs nothing.
+    /// Is a wait for the grant of page `page` of VMO `id` still needed (the look under the pager's `OBJ`, in the family's section, that makes a waiter's link and a grant's raise one event: no lost
+    /// wake)? For an ordinary file VMO the limit is still at or below that page; for one made with `TRAP_DIRTY` the page is neither dirty nor granted (STR4). A VMO that is gone, or names no pager,
+    /// needs nothing.
     pub fn grant_still_needed(&self, id: u64, page: u64) -> bool {
-        self.vmo(id)
-            .and_then(|v| v.file.as_deref())
-            .is_some_and(|f| f.granter.is_some() && f.limit <= page.saturating_mul(PAGE_SIZE))
+        let Some(v) = self.vmo(id) else { return false };
+        let Some(f) = v.file.as_deref() else {
+            return false;
+        };
+        if f.trap {
+            return !v.committed.admits_dirty(page);
+        }
+        f.granter.is_some() && f.limit <= page.saturating_mul(PAGE_SIZE)
     }
 
     /// Name `pager` (its number, the object, and the key its requests carry) as the one that allows growth of the file VMO `id` (`pager_attach_grants`, STR2). The VMO must be ordinary,
@@ -1036,6 +1066,7 @@ pub(super) fn new_file(content: u64, now: u64) -> Result<crate::fbox::FBox<FileR
         content,
         limit: u64::MAX,
         granter: None,
+        trap: false,
         modified_ns: now,
         gen: 0,
         append: crate::hold::HoldRec::new(),
@@ -1214,5 +1245,176 @@ impl Vmos {
             _ => return false,
         }
         self.file_out_add(source, Hold { exec, write: false })
+    }
+}
+
+// ---- the dirty trap (STR4, OD394) ----
+
+/// The pages one step of `pager_grant` covers at most: the pages of one leaf, so that a step makes at most one leaf (charged, built) and sets at most 64 bits.
+pub const GRANT_STEP_PAGES: u64 = crate::pagemap::CHUNK;
+
+impl Vmo {
+    /// Was this file VMO made with `TRAP_DIRTY`?
+    pub(super) fn trapped(&self) -> bool {
+        self.file.as_deref().is_some_and(|f| f.trap)
+    }
+
+    /// Grant the pages `first .. end` of this VMO, which lie in the leaf of `first`: the leaf is made first when it is not there, charged to the VMO's job as a leaf of the index is (`Quota`,
+    /// `NoMemory`, nothing changed), and its bits are set. A leaf that holds a grant is not freed when its last page goes. Returns the pages the step covers. A frame of its own (KT13).
+    #[inline(never)]
+    fn grant_leaf(&mut self, jobs: &mut dyn JobsAt, first: u64, end: u64) -> Result<u64, VmoError> {
+        let mut charged = false;
+        if !self.committed.has_leaf(first) {
+            if self.index_charged() && self.committed.leaf_count() as u64 >= self.leaf_floor {
+                jobs.ledger()
+                    .charge(self.job, Resource::KernelBytes, crate::pagemap::LEAF_BYTES)
+                    .map_err(|e| VmoError::from_status(e.status()))?;
+                charged = true;
+            }
+            if let Err(e) = self.committed.make_leaf(first) {
+                if charged {
+                    jobs.ledger().credit(
+                        self.job,
+                        Resource::KernelBytes,
+                        crate::pagemap::LEAF_BYTES,
+                    );
+                }
+                return Err(VmoError::from_status(e));
+            }
+        }
+        self.committed.grant(first, end);
+        Ok(end.saturating_sub(first))
+    }
+}
+
+impl Vmos {
+    /// Is VMO `id` a file VMO made with `TRAP_DIRTY`?
+    pub fn is_trapped(&self, id: u64) -> bool {
+        self.vmo(id).is_some_and(Vmo::trapped)
+    }
+
+    /// Make file VMO `id` a trapped one (`pager_create_vmo` with `TRAP_DIRTY`, in the call that made it, before any page exists): `false` if it is not a file VMO a pager made.
+    pub fn set_trap_dirty(&mut self, id: u64) -> bool {
+        let Some(mut v) = Self::vmo_in(&mut self.slots, id) else {
+            return false;
+        };
+        if !v.is_file_pager() {
+            return false;
+        }
+        match v.file.as_deref_mut() {
+            Some(f) => {
+                f.trap = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The pages `[first, end)` a trapped VMO's writer needs a grant for, answered for the write at byte `off` of `len` bytes through a view: `Some(n)` the bytes it may write now (all of them when every
+    /// page is dirty or granted; the prefix below the first page that is not when the server refused the range, `at.denied`), `None` (`NeedGrant`, the range to ask for left in `at`) when the first
+    /// page it needs is one the server has not allowed and has not refused. A frame of its own (KT13).
+    #[allow(clippy::arithmetic_side_effects)]
+    // INVARIANT: `off + len` was checked against the user limit by the caller; a page number times the page size is below it
+    #[inline(never)]
+    fn trap_gate(&self, id: u64, (off, len): (u64, usize), at: &mut FileAt) -> Option<usize> {
+        let end = off + len as u64;
+        let first_missing = self.vmo(id).and_then(|v| {
+            v.committed
+                .first_ungranted(off / PAGE_SIZE, end.div_ceil(PAGE_SIZE))
+        });
+        let Some(page) = first_missing else {
+            return Some(len);
+        };
+        let stop = page * PAGE_SIZE;
+        if !at.denied || off >= stop {
+            let to = end.saturating_add(at.more).min(abi::user::TOP);
+            at.need = (
+                u32::try_from(page).unwrap_or(u32::MAX),
+                u32::try_from(to.div_ceil(PAGE_SIZE)).unwrap_or(u32::MAX),
+            );
+            return None;
+        }
+        Some((stop - off).min(len as u64) as usize)
+    }
+
+    /// The page `first_ungranted` found for a write through a view or a store: post the need of its grant (`PagerNeed` whose page is `GRANT_KEY` plus the page, for the `pages` the call needs from
+    /// there), which the caller waits for like the need of a page's contents (`pager_wait_page` tells the two apart by the key).
+    pub(super) fn post_grant_need(&mut self, id: u64, page: u64, pages: u64) -> Option<PagerNeed> {
+        let v = self.vmo(id)?;
+        let pager = u32::try_from(v.pager?.pager()).ok()?;
+        let need = PagerNeed {
+            pager,
+            vmo: VmoRef { id, uid: v.uid },
+            page: crate::pager::GRANT_KEY.saturating_add(page),
+            pages: u32::try_from(pages).unwrap_or(u32::MAX).max(1),
+        };
+        self.need = Some(need);
+        self.flag(&PAGER_NEED_PENDING, true);
+        Some(need)
+    }
+
+    /// One step of `pager_grant` on a trapped file VMO `id` of `pager`: the pages from `first` to `end` or to the end of `first`'s leaf, whichever is first, are granted (their leaf is made first, charged
+    /// to the VMO's job). Returns the pages the step covers, at least one. `AccessDenied` for another pager's VMO, `NotFile` for one that is not trapped, `Quota` and `NoMemory` for the leaf.
+    pub fn trap_grant(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        pager: u64,
+        (first, end): (u64, u64),
+    ) -> Result<u64, VmoError> {
+        let mut v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
+        if !v.trapped() {
+            return Err(VmoError::NotFile);
+        }
+        if v.pager.is_none_or(|t| t.pager() != pager) {
+            return Err(VmoError::Granted);
+        }
+        let stop = end.min(
+            (first / GRANT_STEP_PAGES)
+                .saturating_add(1)
+                .saturating_mul(GRANT_STEP_PAGES),
+        );
+        v.grant_leaf(jobs, first, stop)
+    }
+
+    /// `pager_revoke` on a trapped file VMO `id` of `pager`: the grants of the pages `first .. end` that nobody spent are taken back, the leaves that held nothing else are freed and credited. Returns
+    /// how many grants were taken back. Never waits. Errors as [`Vmos::trap_grant`]'s.
+    pub fn trap_revoke(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        pager: u64,
+        (first, end): (u64, u64),
+    ) -> Result<u64, VmoError> {
+        let mut v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
+        if !v.trapped() {
+            return Err(VmoError::NotFile);
+        }
+        if v.pager.is_none_or(|t| t.pager() != pager) {
+            return Err(VmoError::Granted);
+        }
+        let before = v.committed.leaf_count();
+        let keep = v.keep();
+        let n = v.committed.revoke(first, end, keep);
+        v.credit_leaves(jobs, before);
+        Ok(n)
+    }
+
+    /// The first page of `[first, end)` of VMO `id` that may not become dirty (a trapped VMO's: not dirty, not granted), `None` when every one may, or the VMO is not trapped.
+    pub fn first_ungranted(&self, id: u64, first: u64, end: u64) -> Option<u64> {
+        let v = self.vmo(id).filter(|v| v.trapped())?;
+        v.committed.first_ungranted(first, end)
+    }
+
+    /// How many pages of VMO `id` hold a grant (a leak check).
+    pub fn granted_pages(&self, id: u64) -> u64 {
+        self.vmo(id).map_or(0, |v| v.committed.granted_count())
+    }
+
+    /// `pager_writeback_fail` (STR4): the pages of `first .. first + count` of the pager's VMO `id` that are in transit are dirty again, keeping the reservation they spent. Returns how many.
+    pub fn writeback_fail(&mut self, id: u64, first: u64, count: u64) -> Result<u64, VmoError> {
+        let mut v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
+        let end = Self::pager_window(&v, first, count)?;
+        Ok(v.committed.fail_writeback(first, end))
     }
 }

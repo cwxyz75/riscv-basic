@@ -776,6 +776,8 @@ pub struct PlanAt {
     rs: Resume,
     shape: u64,
     pages: alloc::vec::Vec<Planned>,
+    /// The write goes through a view (STR4): it may dirty a page of a VMO made with `TRAP_DIRTY` only if the page is dirty already or granted (checked in the section that applies it).
+    trap: bool,
 }
 
 impl PlanAt {
@@ -784,6 +786,7 @@ impl PlanAt {
         rs: Resume::NEW,
         shape: 0,
         pages: alloc::vec::Vec::new(),
+        trap: false,
     };
 
     /// A plan done in one hold with its apply: the callers that cannot end their section (the host tests' and the kernel's own).
@@ -792,7 +795,13 @@ impl PlanAt {
             rs: Resume::one_hold(),
             shape: 0,
             pages: alloc::vec::Vec::new(),
+            trap: false,
         }
+    }
+
+    /// The write goes through a view of the VMO (STR4): a page of a VMO made with `TRAP_DIRTY` must be granted for it to go dirty. A write through the server's own object is not trapped.
+    pub fn set_trap(&mut self, trap: bool) {
+        self.trap = trap;
     }
 
     /// The times the plan has begun again (a shape that moved).
@@ -1644,6 +1653,30 @@ impl Vmo {
     /// `out.len()` entries) leave the index, and their frames go to `out`. (Where it stopped, and how many frames.) A frame of its own (KT13).
     #[inline(never)]
     fn clear_step(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        at: u64,
+        end: u64,
+        out: &mut [Pfn],
+        keep_unclean: bool,
+        pinned: Option<&dyn Fn(Pfn, u32) -> bool>,
+    ) -> (u64, usize, u64) {
+        let first = at;
+        let r = self.clear_span(jobs, at, end, out, keep_unclean, pinned);
+        // (STR4: a decommit or a cut takes the grants of the pages it covered, those of pages the VMO holds nothing for too)
+        if self.trapped() {
+            let (stop, _, _) = r;
+            let before = self.committed.leaf_count();
+            let keep = self.keep();
+            self.committed.revoke(first, stop, keep);
+            self.credit_leaves(jobs, before);
+        }
+        r
+    }
+
+    /// The part of `clear_step` that takes the entries. A frame of its own (KT13).
+    #[inline(never)]
+    fn clear_span(
         &mut self,
         jobs: &mut dyn JobsAt,
         mut at: u64,
@@ -8731,6 +8764,11 @@ impl Vmos {
         if !self.plan_range(id, (first, end), PlanFor::Write, at)? {
             return Ok(false);
         }
+        // (STR4: in the section that applies the plan, a write through a view of a trapped VMO finds every page it dirties dirty or granted: the server's grant is spent by the write, and a
+        // revoke cannot come between this look and the marks below)
+        if at.trap && self.trap_wants(id, (first, end)) {
+            return Err(VmoError::NeedPager);
+        }
         self.write_apply(mm, jobs, id, first, at)?;
         self.write_copy(mm, id, offset, data);
         // (T317: the pages of a pager's VMO that were written are dirty, whether or not a mapping exists)
@@ -10964,6 +11002,26 @@ impl Vmos {
         self.post_need_for(found).map(FaultError::NeedPager)
     }
 
+    /// The fault of a store to page `page` of trapped VMO `id` that has no grant: the need of the grant is posted (`PagerNeed` with the key `GRANT_KEY + page`) and the fault says so. A frame of its own (KT13).
+    #[inline(never)]
+    fn grant_fault(&mut self, id: u64, page: u64) -> FaultError {
+        match self.post_grant_need(id, page, 1) {
+            Some(need) => FaultError::NeedPager(need),
+            None => FaultError::NoMemory,
+        }
+    }
+
+    /// Does a write through a view over pages `first .. end` of VMO `id` need a grant it does not have? The need of the first such page is posted for the `pages` the write covers from it.
+    /// `false` for a VMO that is not trapped. A frame of its own (KT13).
+    #[inline(never)]
+    fn trap_wants(&mut self, id: u64, (first, end): (u64, u64)) -> bool {
+        let Some(page) = self.first_ungranted(id, first, end) else {
+            return false;
+        };
+        let _ = self.post_grant_need(id, page, end.saturating_sub(page));
+        true
+    }
+
     /// The fault of a touch of a page that is out on swap (T324): the swap pager is asked for it, and the access waits; `NoRegion` when the page is not on swap
     /// after all. A frame of its own (KT13).
     #[inline(never)]
@@ -10995,6 +11053,10 @@ impl Vmos {
         }
         let pfn = v.committed.get(page)?;
         if write {
+            // (STR4: a store, through a mapping or a kernel copy, to a page of a trapped VMO that is neither dirty nor granted waits for the server's grant; the server's own mapping is no exception)
+            if v.trapped() && !v.committed.admits_dirty(page) {
+                return Some(Err(self.grant_fault(id, page)));
+            }
             self.mark_dirty(id, page);
             return Some(Ok((pfn, true)));
         }

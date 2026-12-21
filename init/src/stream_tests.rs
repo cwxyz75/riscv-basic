@@ -2140,3 +2140,471 @@ pub fn a_reader_waiting_for_a_page_that_is_cut_ends() -> Outcome {
     }
     Ok(())
 }
+
+// ---- STR4: the dirty trap (`pager_create_vmo` with FILE | TRAP_DIRTY): a page goes dirty only with the server's grant.
+
+const TD_KEY: u64 = 0x44;
+const TD_PAGE: u64 = 4096;
+const TD_MAP: u64 = 0x5d4_0000;
+
+static TD_ADDR: AtomicU64 = AtomicU64::new(0);
+static TD_DONE: AtomicU32 = AtomicU32::new(0);
+static TD_CH: AtomicU64 = AtomicU64::new(0);
+static TD_STATUS: AtomicU64 = AtomicU64::new(0);
+
+/// A trapped file of 4 pages, every page supplied (clean): (pager, request channel, the server's own VMO).
+fn trap_file() -> Result<(u64, u64, u64), Detail> {
+    let r = ok(sys::pager_create(), "pager_create")?;
+    let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+    let v = ok(
+        sys::pager_create_vmo(
+            pager,
+            TD_KEY,
+            4 * TD_PAGE,
+            rt::abi::vmo_flags::FILE | rt::abi::vmo_flags::TRAP_DIRTY,
+        ),
+        "pager_create_vmo FILE | TRAP_DIRTY",
+    )?
+    .a1 as u64;
+    for p in 0..4 {
+        fp_supply(pager, v, p, 0x11)?;
+    }
+    Ok((pager, ch, v))
+}
+
+/// A thread that stores one byte at `TD_ADDR`.
+extern "C" fn td_storer(_: usize) -> ! {
+    // SAFETY: the address is a page of a mapping the test made read-write and keeps until the thread has ended.
+    unsafe { core::ptr::write_volatile(TD_ADDR.load(Ordering::SeqCst) as *mut u8, 0x5a) };
+    TD_DONE.store(1, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// A thread that reads one message of channel `TD_CH` into the memory at `TD_ADDR` (a page of a mapped trapped file).
+extern "C" fn td_reader(_: usize) -> ! {
+    let r = sys::channel_read(
+        TD_CH.load(Ordering::SeqCst),
+        TD_ADDR.load(Ordering::SeqCst) as *mut u8,
+        16,
+        core::ptr::null_mut(),
+        0,
+    );
+    TD_STATUS.store(r.status as i64 as u64, Ordering::SeqCst);
+    TD_DONE.store(1, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// A store through a mapping of a clean page of a trapped file asks the server for the grant and sleeps; the grant lets it through, spends itself, and the page is listed dirty. A second store to
+/// the page (dirty) asks for nothing.
+pub fn a_store_to_a_clean_page_waits_for_the_servers_grant() -> Outcome {
+    let me = me()?;
+    let (pager, ch, v) = trap_file()?;
+    let vw = view(v)?;
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            vw,
+            TD_MAP,
+            0,
+            4 * TD_PAGE,
+            PF_R | PF_W
+        )),
+        Some(S::Ok),
+        "map the view"
+    );
+    // (a load needs no grant: the pages are there)
+    // SAFETY: the mapping is read-write and 4 pages long.
+    let first = unsafe { core::ptr::read_volatile(TD_MAP as *const u8) };
+    ensure_eq!(first, 0x11, "a load of a clean page asks nothing");
+    fp_no_request(ch, "a load")?;
+    TD_ADDR.store(TD_MAP + TD_PAGE + 8, Ordering::SeqCst);
+    TD_DONE.store(0, Ordering::SeqCst);
+    let t = new_thread(td_storer, 0)?;
+    let (key, off, len, kind) = pager_request(ch)?;
+    ensure_eq!(
+        (key, off, len, kind),
+        (TD_KEY, TD_PAGE, TD_PAGE, rt::abi::pager::GRANT),
+        "one GRANT request, for the page"
+    );
+    ensure!(!request_waiting(ch, 20), "no second request while it waits");
+    ensure_eq!(TD_DONE.load(Ordering::SeqCst), 0, "the store waits");
+    ensure_eq!(fp_dirty(pager, v, 4)?.2.len(), 0, "and the page is clean");
+    let r = ok(
+        sys::pager_grant(pager, v, TD_PAGE, TD_PAGE),
+        "grant the page",
+    )?;
+    ensure_eq!(r.a1 as u64, TD_PAGE, "the bytes granted");
+    wait_signal(t, sig::TERMINATED, 2000, "the store goes through")?;
+    sys::handle_close(t);
+    ensure_eq!(
+        fp_dirty(pager, v, 4)?.2,
+        vec![(TD_PAGE, TD_PAGE)],
+        "page 1 is dirty, and only it"
+    );
+    // (the grant was spent: a second store, to the dirty page, needs none; one to another page asks again)
+    TD_DONE.store(0, Ordering::SeqCst);
+    let t = new_thread(td_storer, 0)?;
+    wait_signal(t, sig::TERMINATED, 2000, "a store to a dirty page")?;
+    sys::handle_close(t);
+    fp_no_request(ch, "a store to a dirty page")?;
+    TD_ADDR.store(TD_MAP + 2 * TD_PAGE, Ordering::SeqCst);
+    let t = new_thread(td_storer, 0)?;
+    let (_, off, _, kind) = pager_request(ch)?;
+    ensure_eq!(
+        (off, kind),
+        (2 * TD_PAGE, rt::abi::pager::GRANT),
+        "another page needs its own grant"
+    );
+    ok(
+        sys::pager_grant(pager, v, 2 * TD_PAGE, TD_PAGE),
+        "grant page 2",
+    )?;
+    wait_signal(t, sig::TERMINATED, 2000, "the second store goes through")?;
+    sys::handle_close(t);
+    ensure_eq!(
+        st(sys::process_unmap_range(me, TD_MAP, 4 * TD_PAGE)),
+        Some(S::Ok),
+        "unmap"
+    );
+    for h in [vw, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// The server refuses the grant a mapped store waits for: the store takes a PAGER exception with the status as its cause, and the handler's RETRY after a grant lets it through.
+pub fn a_refused_grant_faults_a_mapped_store() -> Outcome {
+    let me = me()?;
+    let (pager, ch, v) = trap_file()?;
+    let vw = view(v)?;
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            vw,
+            TD_MAP,
+            0,
+            4 * TD_PAGE,
+            PF_R | PF_W
+        )),
+        Some(S::Ok),
+        "map the view"
+    );
+    let ech = ok(sys::process_exception_channel(me), "the channel")?.a1 as u64;
+    TD_ADDR.store(TD_MAP + 3 * TD_PAGE, Ordering::SeqCst);
+    TD_DONE.store(0, Ordering::SeqCst);
+    let t = new_thread(td_storer, 0)?;
+    let (_, off, _, kind) = pager_request(ch)?;
+    ensure_eq!(
+        (off, kind),
+        (3 * TD_PAGE, rt::abi::pager::GRANT),
+        "the request"
+    );
+    ensure_eq!(
+        st(sys::pager_fail_grant(
+            pager,
+            v,
+            3 * TD_PAGE,
+            TD_PAGE,
+            S::Quota as i32
+        )),
+        Some(S::Ok),
+        "refuse the grant"
+    );
+    let (kind, _tid, _pc, addr, cause, th, eh) = ex2_message(ech)?;
+    ensure_eq!(
+        kind,
+        u64::from(rt::abi::arch::fault::PAGER),
+        "a PAGER fault"
+    );
+    ensure_eq!(addr, TD_MAP + 3 * TD_PAGE, "at the page");
+    ensure_eq!(
+        cause,
+        S::Quota.code() as i64 as u64,
+        "with the server's status as the cause"
+    );
+    ensure_eq!(fp_dirty(pager, v, 4)?.2.len(), 0, "the page stayed clean");
+    // the handler grants after all and retries
+    ok(
+        sys::pager_grant(pager, v, 3 * TD_PAGE, TD_PAGE),
+        "grant it after all",
+    )?;
+    ensure_eq!(
+        st(sys::exception_resume(eh, rt::abi::exception::RETRY)),
+        Some(S::Ok),
+        "RETRY"
+    );
+    wait_signal(t, sig::TERMINATED, 2000, "the store goes through")?;
+    sys::handle_close(t);
+    ensure_eq!(
+        fp_dirty(pager, v, 4)?.2,
+        vec![(3 * TD_PAGE, TD_PAGE)],
+        "now it is dirty"
+    );
+    for h in [eh, th, ech, vw, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    sys::process_unmap_range(me, TD_MAP, 4 * TD_PAGE);
+    Ok(())
+}
+
+/// A stream write through a view of a trapped file waits for the grant; a refusal ends it with the server's status, nothing moved.
+pub fn a_refused_grant_is_no_space_at_the_write() -> Outcome {
+    let (pager, ch, v) = trap_file()?;
+    let vw = view(v)?;
+    let s = stream(vw, ast::WRITE)?;
+    FP_OFF.store(TD_PAGE, Ordering::SeqCst);
+    FP_S.store(s, Ordering::SeqCst);
+    FP_BUF.store(buf_map(100, 0x5a)? as u64, Ordering::SeqCst);
+    FP_LEN.store(100, Ordering::SeqCst);
+    FP_DONE.store(0, Ordering::SeqCst);
+    let t = new_thread(fp_writer, 0)?;
+    let (key, off, len, kind) = pager_request(ch)?;
+    ensure_eq!(
+        (key, off, len, kind),
+        (TD_KEY, TD_PAGE, TD_PAGE, rt::abi::pager::GRANT),
+        "one GRANT request"
+    );
+    ensure_eq!(FP_DONE.load(Ordering::SeqCst), 0, "the writer waits");
+    ensure_eq!(fp_dirty(pager, v, 4)?.2.len(), 0, "and has written nothing");
+    ok(
+        sys::pager_fail_grant(pager, v, TD_PAGE, TD_PAGE, S::Quota as i32),
+        "refuse the grant",
+    )?;
+    wait_signal(t, sig::TERMINATED, 2000, "the writer ends")?;
+    sys::handle_close(t);
+    ensure_eq!(
+        (
+            FP_STATUS.load(Ordering::SeqCst),
+            FP_COUNT.load(Ordering::SeqCst)
+        ),
+        (S::Quota.code() as i64 as u64, 0),
+        "the server's status, no bytes"
+    );
+    ensure_eq!(fp_dirty(pager, v, 4)?.2.len(), 0, "the page stayed clean");
+    // a grant ahead lets the next write through with no request
+    ok(sys::pager_grant(pager, v, TD_PAGE, TD_PAGE), "grant ahead")?;
+    FP_DONE.store(0, Ordering::SeqCst);
+    let t = new_thread(fp_writer, 0)?;
+    wait_signal(t, sig::TERMINATED, 2000, "the write goes through")?;
+    sys::handle_close(t);
+    ensure_eq!(
+        (
+            FP_STATUS.load(Ordering::SeqCst),
+            FP_COUNT.load(Ordering::SeqCst)
+        ),
+        (0, 100),
+        "the whole write"
+    );
+    fp_no_request(ch, "a write inside a grant")?;
+    ensure_eq!(fp_dirty(pager, v, 4)?.2, vec![(TD_PAGE, TD_PAGE)], "dirty");
+    for h in [s, vw, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// The server writes its own file (through the handle `pager_create_vmo` returned: `vmo_write`, and a stream over it) with no grant at all, and nothing is asked of it.
+pub fn a_server_writing_its_own_file_never_waits() -> Outcome {
+    let (pager, ch, v) = trap_file()?;
+    ok(sys::vmo_write(v, 0, [7u8; 16].as_ptr(), 16), "vmo_write")?;
+    let s = stream(v, ast::WRITE)?;
+    FP_OFF.store(TD_PAGE, Ordering::SeqCst);
+    FP_S.store(s, Ordering::SeqCst);
+    FP_BUF.store(buf_map(100, 0x5a)? as u64, Ordering::SeqCst);
+    FP_LEN.store(100, Ordering::SeqCst);
+    FP_DONE.store(0, Ordering::SeqCst);
+    let t = new_thread(fp_writer, 0)?;
+    wait_signal(t, sig::TERMINATED, 2000, "the stream write does not wait")?;
+    sys::handle_close(t);
+    ensure_eq!(
+        (
+            FP_STATUS.load(Ordering::SeqCst),
+            FP_COUNT.load(Ordering::SeqCst)
+        ),
+        (0, 100),
+        "the whole write"
+    );
+    fp_no_request(ch, "the server's own writes")?;
+    ensure_eq!(
+        fp_dirty(pager, v, 4)?.2,
+        vec![(0, 2 * TD_PAGE)],
+        "pages 0 and 1 are dirty, with no grant asked or given"
+    );
+    let vw = view(v)?;
+    for h in [s, vw, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// A call whose out-buffer is a page of a mapped trapped file (`channel_read` into it) waits for the grant **before** it has effects (OD161: peek, copy, commit): while it waits the message is still in
+/// the channel; after the grant the call completes, the message is gone and its bytes are in the file.
+pub fn a_system_call_writing_into_a_mapped_file_waits_before_it_has_effects() -> Outcome {
+    let me = me()?;
+    let (pager, ch, v) = trap_file()?;
+    let vw = view(v)?;
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            vw,
+            TD_MAP,
+            0,
+            4 * TD_PAGE,
+            PF_R | PF_W
+        )),
+        Some(S::Ok),
+        "map the view"
+    );
+    let c = ok(sys::channel_create(), "channel_create")?;
+    let (a, b) = (c.a1 as u64, c.a2 as u64);
+    ok(
+        sys::channel_write(a, b"hello".as_ptr(), 5, core::ptr::null(), 0),
+        "channel_write",
+    )?;
+    TD_CH.store(b, Ordering::SeqCst);
+    TD_ADDR.store(TD_MAP + 2 * TD_PAGE + 16, Ordering::SeqCst);
+    TD_DONE.store(0, Ordering::SeqCst);
+    TD_STATUS.store(0, Ordering::SeqCst);
+    let t = new_thread(td_reader, 0)?;
+    let (_, off, _, kind) = pager_request(ch)?;
+    ensure_eq!(
+        (off, kind),
+        (2 * TD_PAGE, rt::abi::pager::GRANT),
+        "the call's copy asks for the grant of the page it writes"
+    );
+    ensure_eq!(TD_DONE.load(Ordering::SeqCst), 0, "the call waits");
+    ensure!(
+        sys::object_signals(b).a1 as u32 & sig::READABLE != 0,
+        "and the message is still in the channel: the call has had no effect"
+    );
+    ok(
+        sys::pager_grant(pager, v, 2 * TD_PAGE, TD_PAGE),
+        "grant the page",
+    )?;
+    wait_signal(t, sig::TERMINATED, 2000, "the call completes")?;
+    sys::handle_close(t);
+    ensure_eq!(TD_STATUS.load(Ordering::SeqCst), 0, "OK");
+    ensure!(
+        sys::object_signals(b).a1 as u32 & sig::READABLE == 0,
+        "the message was taken"
+    );
+    // SAFETY: the mapping is 4 pages and the call wrote 5 bytes at the address.
+    let got = unsafe { core::slice::from_raw_parts((TD_MAP + 2 * TD_PAGE + 16) as *const u8, 5) };
+    ensure_eq!(got, b"hello", "and its bytes are in the file");
+    ensure_eq!(
+        fp_dirty(pager, v, 4)?.2,
+        vec![(2 * TD_PAGE, TD_PAGE)],
+        "dirty"
+    );
+    sys::process_unmap_range(me, TD_MAP, 4 * TD_PAGE);
+    for h in [a, b, vw, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// `pager_writeback_fail`: a writer to a page in transit waits for a new grant; the failed writeback makes the page dirty again, the writer looks again and needs none, and the next query lists the page. The
+/// call's arguments, and `pager_revoke`'s length of a trapped file.
+pub fn a_failed_writeback_leaves_the_page_dirty_and_ends_the_grant_wait() -> Outcome {
+    let (pager, ch, v) = trap_file()?;
+    ok(sys::vmo_write(v, 0, [7u8; 16].as_ptr(), 16), "dirty page 0")?;
+    let vw = view(v)?;
+    let s = stream(vw, ast::WRITE)?;
+    GR_STREAM.store(s, Ordering::SeqCst);
+    GR_BUF.store(buf_map(100, 0x5a)? as u64, Ordering::SeqCst);
+    GR_LEN.store(100, Ordering::SeqCst);
+    GR_DONE.store(0, Ordering::SeqCst);
+    let r = ok(
+        sys::pager_writeback_begin(pager, v, 0, 4 * TD_PAGE),
+        "begin",
+    )?;
+    ensure_eq!(r.a1, 1, "one page in transit");
+    ensure_eq!(
+        fp_dirty(pager, v, 4)?.2.len(),
+        0,
+        "a page in transit is not listed"
+    );
+    let t = new_thread(grant_writer, 0)?;
+    let (key, off, len, kind) = pager_request(ch)?;
+    ensure_eq!(
+        (key, off, len, kind),
+        (TD_KEY, 0, TD_PAGE, rt::abi::pager::GRANT),
+        "a store in transit asks for a new grant"
+    );
+    ensure_eq!(GR_DONE.load(Ordering::SeqCst), 0, "the writer waits");
+    // the arguments
+    ensure_eq!(
+        st(sys::pager_writeback_fail(0xdead_beef, v, 0, TD_PAGE)),
+        Some(S::BadHandle),
+        "a stale pager"
+    );
+    ensure_eq!(
+        st(sys::pager_writeback_fail(v, v, 0, TD_PAGE)),
+        Some(S::WrongType),
+        "a VMO is no pager"
+    );
+    let other = ok(sys::pager_create(), "a second pager")?;
+    ensure_eq!(
+        st(sys::pager_writeback_fail(other.a1 as u64, v, 0, TD_PAGE)),
+        Some(S::AccessDenied),
+        "another pager's file"
+    );
+    sys::handle_close(other.a1 as u64);
+    sys::handle_close(other.a2 as u64);
+    ensure_eq!(
+        st(sys::pager_writeback_fail(pager, v, 1, TD_PAGE)),
+        Some(S::InvalidArgs),
+        "an offset that is not a page's"
+    );
+    ensure_eq!(
+        st(sys::pager_writeback_fail(
+            pager,
+            v,
+            0,
+            (rt::abi::limits::MAX_PAGER_RANGE_PAGES + 1) * TD_PAGE
+        )),
+        Some(S::TooBig),
+        "more than a range call allows"
+    );
+    ensure_eq!(
+        st(sys::pager_revoke_range(
+            pager,
+            v,
+            0,
+            (rt::abi::limits::MAX_PAGER_RANGE_PAGES + 1) * TD_PAGE
+        )),
+        Some(S::TooBig),
+        "the revoke of a trapped file reads its length"
+    );
+    ensure_eq!(GR_DONE.load(Ordering::SeqCst), 0, "still waiting");
+    let r = ok(
+        sys::pager_writeback_fail(pager, v, 0, 4 * TD_PAGE),
+        "the writeback failed",
+    )?;
+    ensure_eq!(r.a1, 1, "one page is dirty again");
+    wait_signal(
+        t,
+        sig::TERMINATED,
+        2000,
+        "the writer looks again and goes through",
+    )?;
+    sys::handle_close(t);
+    ensure_eq!(
+        (
+            GR_STATUS.load(Ordering::SeqCst),
+            GR_COUNT.load(Ordering::SeqCst)
+        ),
+        (0, 100),
+        "the whole write"
+    );
+    fp_no_request(ch, "the writer after the failed writeback")?;
+    ensure_eq!(
+        fp_dirty(pager, v, 4)?.2,
+        vec![(0, TD_PAGE)],
+        "the page is dirty and listed"
+    );
+    for h in [s, vw, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}

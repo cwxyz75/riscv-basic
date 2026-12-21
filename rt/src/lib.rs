@@ -1883,6 +1883,21 @@ pub mod sys {
             ],
         )
     }
+    /// Take back the grants a file VMO made with `TRAP_DIRTY` has over `offset .. offset + length` that nobody has spent (whole pages, at most `MAX_PAGER_RANGE_PAGES`): returns the bytes of grant taken
+    /// back (a1), never waits (STR4).
+    pub fn pager_revoke_range(pager: u64, vmo: u64, offset: u64, length: u64) -> Ret {
+        syscall(
+            PAGER_REVOKE,
+            [
+                pager as usize,
+                vmo as usize,
+                offset as usize,
+                length as usize,
+                0,
+                0,
+            ],
+        )
+    }
     /// Take back the grant of `vmo` above `offset` (whole pages; never below the content size): returns the new limit (a1), never waits (STR2).
     pub fn pager_revoke(pager: u64, vmo: u64, offset: u64) -> Ret {
         syscall(
@@ -1932,6 +1947,21 @@ pub mod sys {
     pub fn pager_writeback_done(pager: u64, vmo: u64, offset: u64, length: u64) -> Ret {
         syscall(
             PAGER_WRITEBACK_DONE,
+            [
+                pager as usize,
+                vmo as usize,
+                offset as usize,
+                length as usize,
+                0,
+                0,
+            ],
+        )
+    }
+    /// The pages of `vmo` inside the range that are still in transit are **dirty again**: the file system refused them (STR4). They keep the grant they spent and are listed by the next
+    /// `pager_query_dirty`; the writes and stores waiting for a grant of them go on. Returns how many pages became dirty again (a1).
+    pub fn pager_writeback_fail(pager: u64, vmo: u64, offset: u64, length: u64) -> Ret {
+        syscall(
+            PAGER_WRITEBACK_FAIL,
             [
                 pager as usize,
                 vmo as usize,
