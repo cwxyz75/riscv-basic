@@ -58974,6 +58974,74 @@ fn ctest_locks_case(which: &[u8]) -> Result<i64, Detail> {
     ctest_case_in(&[b"ctest", b"locks", which, b"/tmp"], u64::MAX, None)
 }
 
+/// STR13: the lock cases of `libc/tests/c/locks.c` against files that `fsd` serves (the lock operations are the shared handler's, but the ids, the volume's node
+/// numbers and the paged files are fsd's): the same program, the same host oracle, `/tmp` a directory of an `fsd` volume of the disk rig (a machine with no disk
+/// has no rig: the test is then not run). Each case in a job of its own, on one volume.
+fn record_locks_through_fsd_match_the_host() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdlocks")? else {
+        return Ok(());
+    };
+    let (fsd, mut root, fj) = rig.fsd(&[])?;
+    root.mkdir(b"t").map_err(|e| msg_e(e, line!()))?;
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    for case in [
+        &b"overlap"[..],
+        b"close",
+        b"flock",
+        b"exit",
+        b"killed",
+        b"identity",
+    ] {
+        let rootj = root_job()?;
+        let j = job(rootj, u64::MAX, u64::MAX, u64::MAX);
+        sys::handle_close(rootj);
+        let j = j?;
+        let slash = root.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+        let dot = root
+            .open(b"t", pfl::DIRECTORY, RW_DIR)
+            .map_err(|e| msg_e(e, line!()))?;
+        let tmp = root
+            .open(b"t", pfl::DIRECTORY, RW_DIR)
+            .map_err(|e| msg_e(e, line!()))?;
+        let args: [&[u8]; 4] = [b"ctest", b"locks", case, b"/tmp"];
+        let s = Startup::with(&args, &[], &[(b"/", 0), (b".", 1), (b"/tmp", 2)], &[]).unwrap();
+        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+        let p = image
+            .spawn_in(&bytes, &[slash.ch, dot.ch, tmp.ch], j)
+            .map_err(|e| {
+                let mut d = Detail::new();
+                let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+                d
+            })?;
+        wait_ended(p, 120_000)?;
+        let code = sys::process_exit_code(p).a1 as i64;
+        sys::handle_close(p);
+        job_settled(j, R::Processes, 0)?;
+        sys::handle_close(j);
+        if code != 0 {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(
+                &mut d,
+                format_args!(
+                    "ctest locks {} on fsd exits 0: got {code}",
+                    String::from_utf8_lossy(case)
+                ),
+            );
+            return Err(d);
+        }
+    }
+    root.close();
+    sys::process_kill(fsd, 0);
+    rig.fsd_gone(fsd, fj)?;
+    rig.finish()
+}
+
 /// A `ctest` program with `args`, in a job of its own with a scratch filesystem (see [`ctest_fork_case`]).
 fn ctest_case_in(args: &[&[u8]], extra_pages: u64, ipc_bytes: Option<u64>) -> Result<i64, Detail> {
     let bi = boot_image_vmo()?;
@@ -60081,6 +60149,11 @@ fn record_locks_and_flock_between_processes_match_the_host() -> Outcome {
         b"eintr",
         b"identity",
         b"vfork",
+        b"closerace",
+        b"restart",
+        b"dup2",
+        b"rights",
+        b"limit",
         b"sqliteopen",
     ] {
         let code = ctest_locks_case(case)?;
@@ -68042,6 +68115,10 @@ pub fn app_main() -> i32 {
         (
             "record_locks_and_flock_between_processes_match_the_host",
             record_locks_and_flock_between_processes_match_the_host,
+        ),
+        (
+            "record_locks_through_fsd_match_the_host",
+            record_locks_through_fsd_match_the_host,
         ),
         (
             "two_servers_never_name_a_file_alike",

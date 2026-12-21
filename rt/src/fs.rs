@@ -806,6 +806,16 @@ impl Fs {
         }
     }
 
+    /// Add this file connection's read and write rights to the lock owner whose channel the end `proof` is the peer of (`proof` is a duplicate of the owner's
+    /// client end; the call takes it). `BAD_REQUEST` if it is not an owner of this file.
+    pub fn lock_rights(&mut self, proof: u64) -> Result<(), FsError> {
+        match self.call(file::op::LOCK_RIGHTS, 0, 0, 0, 0, &[], Some(proof)) {
+            Ok(a) if a.status == 0 => Ok(()),
+            Ok(a) => Err(a.status.into()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Take a lock on `start..end` (`lock::END`: to the end of the file) now or fail: `LOCK_BUSY` if another owner holds a conflicting one. `shared`: a read lock.
     pub fn lock(&mut self, shared: bool, start: u64, end: u64) -> Result<(), FsError> {
         let kind = [if shared {

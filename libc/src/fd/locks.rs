@@ -38,6 +38,36 @@ struct Owner {
     dev: u64,
     ino: u64,
     ch: u64,
+    /// What the server lets the owner lock: [`CAN_READ`] (shared locks), [`CAN_WRITE`] (exclusive ones). The rights of the descriptor it was made from, and of the
+    /// later ones that added theirs (`LOCK_RIGHTS`).
+    can: AtomicU32,
+}
+
+const CAN_READ: u32 = 1;
+const CAN_WRITE: u32 = 2;
+
+/// What the descriptor `f` may lock.
+fn can_of(f: &File) -> u32 {
+    (if f.readable { CAN_READ } else { 0 }) | (if f.writable { CAN_WRITE } else { 0 })
+}
+
+/// Make the owner able to lock what `f` may, if it is not: the server adds `f`'s connection's rights, on proof that the owner is this process's.
+fn widen(o: &Owner, f: &File) -> Result<(), c_int> {
+    let want = can_of(f);
+    if o.can.load(Ordering::Acquire) & want == want {
+        return Ok(());
+    }
+    let d = rt::sys::handle_duplicate(o.ch, rt::abi::rights::Rights::SAME.0);
+    if d.status != 0 {
+        return Err(ENOLCK);
+    }
+    match conn(f.ch).lock_rights(d.a1 as u64) {
+        Ok(()) => {
+            o.can.fetch_or(want, Ordering::AcqRel);
+            Ok(())
+        }
+        Err(e) => Err(lock_errno(e.status())),
+    }
 }
 
 impl Drop for Owner {
@@ -125,7 +155,12 @@ fn owner(f: &File, make: bool) -> Result<Option<Arc<Owner>>, c_int> {
         Ok(fs) => fs.ch,
         Err(e) => return Err(lock_errno(e.status())),
     };
-    let made = Arc::new(Owner { dev, ino, ch });
+    let made = Arc::new(Owner {
+        dev,
+        ino,
+        ch,
+        can: AtomicU32::new(can_of(f)),
+    });
     let mut all = OWNERS.lock();
     // (two threads' first locks of one file made two: the first one in is the process's, the other, which holds nothing, closes)
     if let Some(o) = all.iter().find(|o| o.dev == dev && o.ino == ino) {
@@ -181,10 +216,30 @@ fn take(fs: &mut Fs, shared: bool, start: u64, end: u64, wait: bool) -> Result<(
     r
 }
 
-/// A wait that is given up (a signal, or no room to wait): `Ok` if the grant came first, else `Err(errno)`. When the server cannot say, the channel does: the grant is a
-/// message on it.
+/// A wait that is given up (a signal, or no room to wait): `Ok` if the grant came first, else `Err(errno)`.
+///
+/// The cancel is a call of its own and can itself be interrupted (a second signal) or not delivered; both are put right (the interrupted call is waited for again, the
+/// undelivered one sent again, a few times), so that the answer is the server's: *still waiting* (the server closed the wait: no lock, `errno`) or *not waiting* (the
+/// grant came first: the lock is held, the call succeeded). What is left is a call that fails for good: the server is gone (a closed channel), and with it the owner
+/// or file connection the lock would belong to, so no lock is held and the error is true; or the client has no memory to send a request of a few bytes, in which case
+/// the grant, if it was written before this thread reads the channel, is found there and counts as a success. Only a grant written between that read and the
+/// close of `mine` is missed (the server then holds a lock its caller was told it did not get, until the owner goes): that needs the call to fail for want of memory
+/// *and* the grant to land inside the two instructions; it is the one residual window, and it ends with the process's next `close` of the file or its exit.
 fn ended(fs: &mut Fs, ticket: u64, mine: u64, errno: c_int) -> Result<(), c_int> {
-    match fs.lock_cancel(ticket) {
+    let mut r = fs.lock_cancel(ticket);
+    for _ in 0..8 {
+        let Err(e) = r else {
+            break;
+        };
+        if let Some(id) = e.kept() {
+            r = fs.resume(id).map(|a| a.a == 1);
+        } else if e.status() == -18 {
+            r = fs.lock_cancel(ticket);
+        } else {
+            break;
+        }
+    }
+    match r {
         Ok(true) => Err(errno),
         Ok(false) => Ok(()),
         Err(_) => {
@@ -300,6 +355,11 @@ pub(crate) fn fcntl_lock(fd: c_int, cmd: c_int, arg: usize) -> c_int {
                     return -1;
                 }
             };
+            // (a descriptor with more rights than the owner was made from adds them: the server holds an owner to what it may lock)
+            if let Err(e) = widen(&o, &f) {
+                errno::set(e);
+                return -1;
+            }
             match take(&mut conn(o.ch), ty == F_RDLCK, start, end, cmd == F_SETLKW) {
                 Ok(()) => 0,
                 Err(e) => {
@@ -401,7 +461,16 @@ fn range(f: &File, whence: i16, l_start: i64, l_len: i64) -> Result<(u64, u64), 
     ))
 }
 
-/// A descriptor of a file is being closed (`close`, or a `dup2` that replaces it): the process's record locks on that file end, then its owner goes.
+/// A descriptor of a file is being closed (`close`, or a `dup2` that replaces it): the process's record locks on that file end (POSIX: every lock the process holds on
+/// the file, whichever descriptor took it), and the owner goes with them if nothing is using it.
+///
+/// **A thread of the process that is inside a lock call on this file at the moment** (it holds the owner, so the owner is shared) is not cut off: the owner stays,
+/// with the locks let go of, and the other thread's request is the server's to answer after them: a lock it asks for before the release is released with the rest, one
+/// it asks for after is held, as when the two calls are made one after the other in either order (POSIX has no order between a `close` and a lock call of two threads).
+/// A wait that is queued stays queued and is granted as ever. Nothing is lost (the lock a thread was told it has is the lock the server holds: the owner it holds is
+/// still the registered one, so a later `close` releases it), nothing leaks (a kept owner is dropped at the next close of the file, or at the process's end), and no
+/// thread is stuck (its wait is not ended by the close). It holds the registry across the calls to the server (`UNLOCK` answers at once), so no one can take the
+/// owner between the decision and the release.
 pub(super) fn closing(e: &Entry) {
     if COUNT.load(Ordering::Acquire) == 0 {
         return;
@@ -416,18 +485,16 @@ pub(super) fn closing(e: &Entry) {
     let Ok(Some((dev, ino))) = identity(f) else {
         return;
     };
-    let gone = {
-        let mut all = OWNERS.lock();
-        let Some(i) = all.iter().position(|o| o.dev == dev && o.ino == ino) else {
-            return;
-        };
-        COUNT.fetch_sub(1, Ordering::Release);
-        all.swap_remove(i)
+    let mut all = OWNERS.lock();
+    let Some(i) = all.iter().position(|o| o.dev == dev && o.ino == ino) else {
+        return;
     };
-    // (said, not left to the close of the channel, so that what it frees is free when this returns; the waits of other threads of the process on this owner end
-    // first, so that none of them is granted a lock that is let go of as it arrives)
-    let _ = conn(gone.ch).lock_cancel(0);
-    let _ = conn(gone.ch).unlock(0, proto::file::lock::END);
+    // (said, not left to the close of the channel, so that what it frees is free when this returns)
+    let _ = conn(all[i].ch).unlock(0, proto::file::lock::END);
+    if Arc::strong_count(&all[i]) == 1 {
+        COUNT.fetch_sub(1, Ordering::Release);
+        all.swap_remove(i);
+    }
 }
 
 /// In a `fork` parent, as the snapshot is planned: the owners are held (the guard forgotten) until the child is started or the fork given up, so that the

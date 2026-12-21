@@ -71,6 +71,15 @@ impl<N, E> Transport<Conn<N, E>> for Core<Conn<N, E>> {
         r.status == 0
     }
 
+    fn koids(&mut self, handle: u64) -> (u64, u64) {
+        let r = rt::sys::koids(handle);
+        if r.status == 0 {
+            (r.a1 as u64, r.a2 as u64)
+        } else {
+            (0, 0)
+        }
+    }
+
     fn park(&mut self, key: u64) {
         Core::park(self, key);
     }
