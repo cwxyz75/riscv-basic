@@ -20386,10 +20386,7 @@ fn proc_meminfo_shows_commit_cache_and_swap() -> Outcome {
             d
         })?;
     let mut proc_root = Fs::new(root_mine);
-    let mut meminfo = proc_root
-        .open(b"meminfo", 0, prt::READ)
-        .map_err(|e| msg_e(e, line!()))?;
-    // (the cache figure follows fsd's report, a moment after the reads)
+    // (a file is rendered once, at its open: STR12. Each look at the figures is an open of its own)
     let field = |text: &str, name: &str| -> Option<u64> {
         text.lines().find_map(|l| {
             l.strip_prefix(name)?
@@ -20403,8 +20400,12 @@ fn proc_meminfo_shows_commit_cache_and_swap() -> Outcome {
     };
     let mut text = String::new();
     let seen = memd_until(5000, || {
-        let bytes = meminfo.read_all().map_err(|e| msg_e(e, line!()))?;
-        text = String::from_utf8_lossy(&bytes).into_owned();
+        let mut meminfo = proc_root
+            .open(b"meminfo", 0, prt::READ)
+            .map_err(|e| msg_e(e, line!()))?;
+        let bytes = meminfo.read_all();
+        meminfo.close();
+        text = String::from_utf8_lossy(&bytes.map_err(|e| msg_e(e, line!()))?).into_owned();
         Ok(field(&text, "Cached") == Some(40 * 4))
     })?;
     ensure!(seen, "Cached is the 40 pages fsd holds, in kB: {text}");
@@ -20451,7 +20452,6 @@ fn proc_meminfo_shows_commit_cache_and_swap() -> Outcome {
         f.ch,
         fs.ch,
         v,
-        meminfo.ch,
         proc_root.ch,
         ctl_mine,
         scope.listener,
@@ -20542,7 +20542,7 @@ fn procd_lists_more_than_256_programs() -> Outcome {
             .open(b"loadavg", 0, prt::READ)
             .map_err(|e| msg_e(e, line!()))?;
         let text = f.read_all().map_err(|e| msg_e(e, line!()))?;
-        sys::handle_close(f.ch);
+        f.close();
         Ok(String::from_utf8_lossy(&text).into_owned())
     };
     ensure_eq!(
@@ -20564,7 +20564,7 @@ fn procd_lists_more_than_256_programs() -> Outcome {
         .open(b"1000/status", 0, prt::READ)
         .map_err(|e| msg_e(e, line!()))?;
     let text = status.read_all().map_err(|e| msg_e(e, line!()))?;
-    sys::handle_close(status.ch);
+    status.close();
     ensure!(
         String::from_utf8_lossy(&text).contains("State:\tZ"),
         "an ended program is Z"
@@ -20601,6 +20601,323 @@ fn procd_lists_more_than_256_programs() -> Outcome {
     for h in [root.ch, ctl_mine] {
         sys::handle_close(h);
     }
+    Ok(())
+}
+
+/// STR12: a `procd` of its own on the test's channels, for the tests of how `/proc` files are read: the root connection, the shell's control channel, and (with
+/// `fake_memd`) a channel the test answers as `memd`.
+struct ProcdRig {
+    procs: KillProcsOnDrop,
+    root: Fs,
+    ctl: u64,
+    memd: Option<u64>,
+}
+
+impl Drop for ProcdRig {
+    fn drop(&mut self) {
+        for h in [self.root.ch, self.ctl].into_iter().chain(self.memd) {
+            sys::handle_close(h);
+        }
+    }
+}
+
+fn start_procd(fake_memd: bool) -> Result<ProcdRig, Detail> {
+    let (root_mine, root_theirs) = channel()?;
+    let (ctl_mine, ctl_theirs) = channel()?;
+    let mut roles = vec![(Role::ServiceFs, 0), (Role::ServiceProc, 1)];
+    let mut hs = vec![root_theirs, ctl_theirs];
+    let mut memd = None;
+    if fake_memd {
+        let (mine, theirs) = channel()?;
+        roles.push((Role::ServiceMemd, 2));
+        hs.push(theirs);
+        memd = Some(mine);
+    }
+    let pd = spawn_boot_program(b"procd", roles, &hs)?;
+    Ok(ProcdRig {
+        procs: KillProcsOnDrop(vec![pd]),
+        root: Fs::new(root_mine),
+        ctl: ctl_mine,
+        memd,
+    })
+}
+
+/// The shell's announcement of program `pid` (named `sleep`), with a duplicate of `child`'s handle.
+fn announce_to_procd(ctl: u64, child: u64, pid: u32) -> Result<(), Detail> {
+    let h = weaker(
+        child,
+        Rights::INSPECT.0 | Rights::TRANSFER.0 | Rights::WAIT.0,
+    )?;
+    let mut msg = vec![b'A'];
+    msg.extend_from_slice(&pid.to_le_bytes());
+    msg.extend_from_slice(b"sleep");
+    ensure_eq!(
+        st(sys::channel_write(
+            ctl,
+            msg.as_ptr(),
+            msg.len(),
+            [h].as_ptr(),
+            1
+        )),
+        Some(S::Ok),
+        "an announcement"
+    );
+    Ok(())
+}
+
+/// One open of `name` under the root, read whole, and closed.
+fn procd_text(root: &mut Fs, name: &[u8]) -> Result<Vec<u8>, Detail> {
+    let mut f = root
+        .open(name, 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    let text = f.read_all();
+    f.close();
+    Ok(text.map_err(|e| msg_e(e, line!()))?.to_vec())
+}
+
+/// STR12: a `/proc` file is rendered once, at its open, so a file read a byte at a time is one moment's text. `/proc/loadavg` is read one byte, then a program is
+/// announced (its text changes: `0/0 0` to `1/1 7`), then the rest is read a byte at a time: the pieces are the text the file had when it was opened. (Before STR12 each
+/// `READ` rendered again, and the pieces mixed the two.) The size the stream and `FSTAT` give is that text's length, and `READ` and `GETSIZE` are not messages the
+/// server answers (`NOT_SUPPORTED`, as a server that gives streams does).
+fn a_proc_file_read_a_byte_at_a_time_is_one_rendering() -> Outcome {
+    let mut rig = start_procd(false)?;
+    let child = spawn_boot_program(b"spin", vec![], &[])?;
+    rig.procs.0.push(child);
+    let before = procd_text(&mut rig.root, b"loadavg")?;
+    ensure_eq!(
+        before.as_slice(),
+        &b"0.00 0.00 0.00 0/0 0\n"[..],
+        "no program is known"
+    );
+    let mut f = rig
+        .root
+        .open(b"loadavg", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut got = f.read(0, 1).map_err(|e| msg_e(e, line!()))?.to_vec();
+    ensure_eq!(got.len(), 1, "the first byte");
+    announce_to_procd(rig.ctl, child, 7)?;
+    // (the announcement is read from the control channel with the next request, or by the port: a new open shows it)
+    ensure!(
+        memd_until(5000, || Ok(
+            procd_text(&mut rig.root, b"loadavg")? == b"0.00 0.00 0.00 1/1 7\n"
+        ))?,
+        "a new open of the file shows the program"
+    );
+    loop {
+        let b = f.read(got.len() as u64, 1).map_err(|e| msg_e(e, line!()))?;
+        if b.is_empty() {
+            break;
+        }
+        got.extend_from_slice(&b);
+    }
+    ensure_eq!(
+        got.as_slice(),
+        before.as_slice(),
+        "the pieces are the one rendering the open made"
+    );
+    ensure_eq!(
+        f.size().map_err(|e| msg_e(e, line!()))?,
+        before.len() as u64,
+        "the stream's size is the rendering's length"
+    );
+    let fstat = f.fstat().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        fstat.size,
+        before.len() as u64,
+        "FSTAT says the size of the rendering"
+    );
+    for op in [pop::READ, pop::GETSIZE] {
+        let a = f
+            .call(op, 0, 0, 0, 16, &[], None)
+            .map_err(|e| msg_e(e, line!()))?;
+        ensure_eq!(
+            a.status,
+            S::NotSupported.code(),
+            "the text is read and sized through the stream"
+        );
+    }
+    f.close();
+    Ok(())
+}
+
+/// STR12: `stat` of a `/proc` file by path says size 0 and renders nothing. `/proc/meminfo` is the file whose rendering asks `memd`: the test is `memd` and counts
+/// the questions. A stat is answered at once and `memd` is asked nothing; an open asks, and its reply waits for the answer (the opener's end of the new connection
+/// and the stream travel with it); the text the stream gives has the figures the test answered with.
+fn stat_of_proc_renders_nothing() -> Outcome {
+    let mut rig = start_procd(true)?;
+    let memd = rig.memd.unwrap();
+    for name in [&b"uptime"[..], b"loadavg", b"cpuinfo", b"threads"] {
+        let st = rig.root.stat(name).map_err(|e| msg_e(e, line!()))?;
+        ensure!(!st.is_dir, "{name:?} is a file");
+        ensure_eq!(st.size, 0, "a stat by path renders nothing and says 0");
+    }
+    // meminfo too, with no answer from memd (it used to wait for one)
+    let req = proto::file::Request {
+        txid: 1,
+        op: pop::STAT,
+        flags: 0,
+        rights: 0,
+        a: 0,
+        b: 0,
+        payload: b"meminfo",
+    }
+    .encode()
+    .map_err(|_| msg_at(line!()))?;
+    raw_request(rig.root.ch, &req, &[])?;
+    ensure_eq!(
+        reply_status(rig.root.ch)?,
+        0,
+        "the stat of meminfo is answered with no figures from memd"
+    );
+    let mut buf = [0u8; 256];
+    let r = sys::channel_read(memd, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
+    ensure_eq!(
+        st(r),
+        Some(S::ShouldWait),
+        "memd was asked nothing by the stat"
+    );
+    // an open asks, and waits
+    let (mine, theirs) = channel()?;
+    let open = proto::file::Request {
+        txid: 2,
+        op: pop::OPEN,
+        flags: 0,
+        rights: prt::READ,
+        a: 0,
+        b: 0,
+        payload: b"meminfo",
+    }
+    .encode()
+    .map_err(|_| msg_at(line!()))?;
+    raw_request(rig.root.ch, &open, &[theirs])?;
+    let w = sys::object_wait(memd, sig::READABLE, sys::clock_get() + 10_000);
+    ensure_eq!(w.status, 0, "the open asks memd for its figures");
+    let r = sys::channel_read(memd, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
+    ensure_eq!(r.status, 0, "memd's question");
+    let q = proto::memd::decode_request(&buf[..r.a1]).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(q.op, proto::memd::OP_STAT, "the question is its stat");
+    let sig_root = sys::object_signals(rig.root.ch).a1 as u32;
+    ensure!(
+        sig_root & sig::READABLE == 0,
+        "the open is not answered before memd has answered"
+    );
+    let stat = proto::memd::Stat {
+        level: proto::memd::Level::Normal,
+        committed: 0,
+        limit: 0,
+        cache_pages: 25,
+        swap_total: 0,
+        swap_free: 0,
+        trims: 0,
+        released: 0,
+        kills: 0,
+        last_victim: 0,
+        marks: 0,
+        pagers: 0,
+    };
+    let answer = proto::memd::encode_reply(q.txid, proto::memd::status::OK, &stat.to_bytes())
+        .map_err(|_| msg_at(line!()))?;
+    raw_request(memd, &answer, &[])?;
+    let w = sys::object_wait(
+        rig.root.ch,
+        sig::READABLE | sig::PEER_CLOSED,
+        sys::clock_get() + 10_000,
+    );
+    ensure_eq!(w.status, 0, "the open is answered once memd has");
+    let mut rbuf = alloc::vec![0u8; 4096];
+    let mut hs = [0u64; 2];
+    let r = sys::channel_read(
+        rig.root.ch,
+        rbuf.as_mut_ptr(),
+        rbuf.len(),
+        hs.as_mut_ptr(),
+        2,
+    );
+    ensure_eq!((r.status, r.a2), (0, 1), "the reply carries the stream");
+    let rep = proto::file::decode_reply(&rbuf[..r.a1]).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(rep.status, 0, "the open succeeded");
+    let mut f = Fs::with_stream(mine, hs[0]);
+    let text = f.read_all().map_err(|e| msg_e(e, line!()))?;
+    f.close();
+    ensure!(
+        String::from_utf8_lossy(&text).contains("Cached:         100 kB"),
+        "the figures memd gave are in the text: {}",
+        String::from_utf8_lossy(&text)
+    );
+    Ok(())
+}
+
+/// STR12: a client that opens many `/proc` files meets its own limit. The rendering is a VMO of the server's, charged to the opener's account (`held_bytes`, rounded up
+/// to a page), and the charge returns when the last holder of the VMO (the client's stream) goes. An account with room for three renderings opens three files and is
+/// refused the fourth with QUOTA; a sibling with no limit still opens; closing one gives the room back. (The account is made with the `ACCOUNT` request, which a
+/// directory connection of this server now answers: a refusal of rights and one on a file connection are checked here too.)
+fn many_open_proc_files_meet_the_openers_account() -> Outcome {
+    let mut rig = start_procd(false)?;
+    let mut acct = rig
+        .root
+        .account(u32::MAX, u32::MAX, 3 * 4096, 0, prt::READ | prt::ENUMERATE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut files = Vec::new();
+    for _ in 0..3 {
+        files.push(
+            acct.open(b"cpuinfo", 0, prt::READ)
+                .map_err(|e| msg_e(e, line!()))?,
+        );
+    }
+    match acct.open(b"cpuinfo", 0, prt::READ) {
+        Err(e) if e == pst::QUOTA => {}
+        Err(e) => return Err(msg_e(e, line!())),
+        Ok(_) => return Err(msg_at(line!())),
+    }
+    // a file that is only stat-ed holds no rendering, and a stat renders nothing
+    ensure_eq!(
+        acct.stat(b"cpuinfo").map_err(|e| msg_e(e, line!()))?.size,
+        0,
+        "a stat is no rendering"
+    );
+    // the account above, with no limit, is not held by it
+    let other = procd_text(&mut rig.root, b"cpuinfo")?;
+    ensure!(!other.is_empty(), "a client with no limit opens");
+    ensure_eq!(
+        files[0].read_all().map_err(|e| msg_e(e, line!()))?.to_vec(),
+        other,
+        "what the three opened is the file"
+    );
+    // closing one returns its charge, when the server has seen its last holder go
+    files.pop().unwrap().close();
+    let mut again = None;
+    ensure!(
+        memd_until(5000, || match acct.open(b"cpuinfo", 0, prt::READ) {
+            Ok(f) => {
+                again = Some(f);
+                Ok(true)
+            }
+            Err(e) if e == pst::QUOTA => Ok(false),
+            Err(e) => Err(msg_e(e, line!())),
+        })?,
+        "the room of a closed file comes back"
+    );
+    // a refusal of rights, and the account of a file
+    match rig.root.account(
+        u32::MAX,
+        u32::MAX,
+        4096,
+        0,
+        prt::READ | prt::ENUMERATE | prt::WRITE,
+    ) {
+        Err(e) if e == S::AccessDenied.code() => {}
+        Err(e) => return Err(msg_e(e, line!())),
+        Ok(_) => return Err(msg_at(line!())),
+    }
+    match files[0].account(u32::MAX, u32::MAX, 4096, 0, prt::READ) {
+        Err(e) if e == pst::NOT_DIRECTORY => {}
+        Err(e) => return Err(msg_e(e, line!())),
+        Ok(_) => return Err(msg_at(line!())),
+    }
+    for f in files.into_iter().chain(again) {
+        f.close();
+    }
+    acct.close();
     Ok(())
 }
 
@@ -68365,6 +68682,18 @@ pub fn app_main() -> i32 {
         (
             "procd_lists_more_than_256_programs",
             procd_lists_more_than_256_programs,
+        ),
+        (
+            "a_proc_file_read_a_byte_at_a_time_is_one_rendering",
+            a_proc_file_read_a_byte_at_a_time_is_one_rendering,
+        ),
+        (
+            "stat_of_proc_renders_nothing",
+            stat_of_proc_renders_nothing,
+        ),
+        (
+            "many_open_proc_files_meet_the_openers_account",
+            many_open_proc_files_meet_the_openers_account,
         ),
         (
             "a_foreground_set_larger_than_one_message_is_ended_by_ctrl_c",
