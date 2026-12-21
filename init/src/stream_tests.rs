@@ -2522,7 +2522,12 @@ pub fn a_failed_writeback_leaves_the_page_dirty_and_ends_the_grant_wait() -> Out
         "a page in transit is not listed"
     );
     let t = new_thread(grant_writer, 0)?;
-    let (key, off, len, kind) = pager_request(ch)?;
+    // (the server's own write dirtied page 0, so a WRITEBACK notice (a hint the memory worker sends once, when it runs) may come before the GRANT request: the design fixes no order
+    // between the two, only that each is sent; the test waits for the GRANT)
+    let (mut key, mut off, mut len, mut kind) = pager_request(ch)?;
+    while kind == rt::abi::pager::WRITEBACK {
+        (key, off, len, kind) = pager_request(ch)?;
+    }
     ensure_eq!(
         (key, off, len, kind),
         (TD_KEY, 0, TD_PAGE, rt::abi::pager::GRANT),
