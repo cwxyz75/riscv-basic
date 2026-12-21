@@ -10,6 +10,9 @@ use svc::{AccountId, Accounts, Limits, Refuse};
 
 pub use falloc::FVec;
 
+/// The volume id the model's stat says.
+pub const VOLUME: u64 = 0x5eed;
+
 /// The runtime's `Core`, as far as the handler uses it. Channels numbered `BAD_CHANNEL` and above are not a channel end the port can watch.
 pub const BAD_CHANNEL: u64 = 1 << 40;
 
@@ -19,6 +22,15 @@ pub struct Model {
     pub closed: Vec<Conn<u32, ()>>,
     pub replies: Vec<(Req, Vec<u8>, Option<u64>)>,
     pub closed_handles: BTreeSet<u64>,
+    /// Every close, in order (a handle closed twice shows twice).
+    pub close_log: Vec<u64>,
+    /// A handle that is the peer of another (the other end of a channel), for `koids`.
+    pub peers: std::collections::BTreeMap<u64, u64>,
+    /// A handle that is a duplicate of another (one koid), for `koids`.
+    pub same_koid: std::collections::BTreeMap<u64, u64>,
+    /// The waiters a lock grant was written to, in order, and the ends that are gone (a write to one of these fails).
+    pub notified: Vec<u64>,
+    pub gone: BTreeSet<u64>,
     pub parked_keys: BTreeSet<u64>,
     pub last_key: u64,
     next_key: u64,
@@ -32,6 +44,11 @@ impl Model {
             closed: Vec::new(),
             replies: Vec::new(),
             closed_handles: BTreeSet::new(),
+            close_log: Vec::new(),
+            peers: std::collections::BTreeMap::new(),
+            same_koid: std::collections::BTreeMap::new(),
+            notified: Vec::new(),
+            gone: BTreeSet::new(),
             parked_keys: BTreeSet::new(),
             last_key: 0,
             next_key: 1,
@@ -105,6 +122,24 @@ impl Transport<Conn<u32, ()>> for Model {
 
     fn close_handle(&mut self, handle: u64) {
         self.closed_handles.insert(handle);
+        self.close_log.push(handle);
+    }
+
+    fn notify(&mut self, handle: u64) -> bool {
+        self.closed_handles.insert(handle);
+        self.close_log.push(handle);
+        if self.gone.contains(&handle) {
+            return false;
+        }
+        self.notified.push(handle);
+        true
+    }
+
+    fn koids(&mut self, handle: u64) -> (u64, u64) {
+        // (every handle has a koid of its own; `peers` says whose peer it is)
+        let peer = self.peers.get(&handle).map_or(0, |p| p + 1000);
+        let own = self.same_koid.get(&handle).copied().unwrap_or(handle);
+        (own + 1000, peer)
     }
 
     fn park(&mut self, key: u64) {
@@ -355,16 +390,23 @@ impl Backend for MemBackend {
         dir: u32,
         cookie: Option<&[u8]>,
         max: usize,
-        visit: &mut dyn FnMut(&[u8], Kind) -> bool,
+        visit: &mut dyn FnMut(&[u8], Kind, u64) -> bool,
     ) -> Result<(), i32> {
         let mut going = true;
-        let r = self.fs.read_dir_visit(dir, cookie, max, |name, k| {
+        let fs = &self.fs;
+        let r = fs.read_dir_visit(dir, cookie, max, |name, k| {
             if going {
-                going = visit(name, kind_of(k));
+                // (an entry's id is its node's: the tree's own lookup says which)
+                let id = fs.lookup(dir, name).map_or(0, |n| u64::from(n) + 1);
+                going = visit(name, kind_of(k), id);
             }
             Ok(())
         });
         r.map_err(|e| err_status(e, 0))
+    }
+
+    fn node_id(&mut self, node: u32) -> u64 {
+        u64::from(node) + 1
     }
 
     fn stat(&mut self, node: u32) -> Result<StatInfo, i32> {
@@ -378,6 +420,8 @@ impl Backend for MemBackend {
             mode: file::attr_u32(attr(file::ATTR_POSIX_MODE).as_deref()),
             uid: file::attr_u32(attr(file::ATTR_POSIX_UID).as_deref()),
             gid: file::attr_u32(attr(file::ATTR_POSIX_GID).as_deref()),
+            ino: u64::from(node) + 1,
+            dev: VOLUME,
         })
     }
 
@@ -638,6 +682,11 @@ impl Fixture {
             next_txid: 1,
             next_ch: 5000,
         }
+    }
+
+    /// The handle `channel` will make next.
+    pub fn next_channel(&self) -> u64 {
+        self.next_ch + 1
     }
 
     /// A channel number nobody has used.

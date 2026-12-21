@@ -60,6 +60,15 @@ impl<T> Mutex<T> {
         kshared::usync::try_lock(&self.state).then(|| MutexGuard { lock: self })
     }
 
+    /// Let go of a lock whose guard was forgotten (`mem::forget`): a lock that one call takes and another, later, gives up, such as a `fork` holds across its
+    /// snapshot.
+    ///
+    /// # Safety
+    /// The lock must be held, with no live guard, and nothing may be reading or writing the value on the strength of it.
+    pub unsafe fn force_unlock(&self) {
+        kshared::usync::unlock(&self.state, &KernelFutex);
+    }
+
     pub fn lock(&self) -> MutexGuard<'_, T> {
         self.lock_until(FOREVER)
             .expect("a forever lock never times out")

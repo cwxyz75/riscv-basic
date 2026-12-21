@@ -758,6 +758,19 @@ fn file_framing_errors() {
     assert_eq!(file::peek_txid(&good[..3]), None);
     assert_eq!(file::op::handles(file::op::OPEN), Some(1));
     assert_eq!(file::op::handles(file::op::READ), Some(0));
+    // the lock operations (STR13): the ones that carry a channel end for the wait or for an owner say so, and an unknown one is still unknown
+    use file::op;
+    assert_eq!(op::handles(op::LOCK_OWNER), Some(1));
+    assert_eq!(op::handles(op::LOCK_WAIT), Some(1));
+    for o in [op::LOCK, op::UNLOCK, op::TESTLOCK, op::LOCK_CANCEL] {
+        assert_eq!(op::handles(o), Some(0));
+        assert!(
+            !op::is_directory_op(o),
+            "a lock operation belongs to a file"
+        );
+    }
+    assert_eq!(op::handles(op::LOCK_RIGHTS), Some(1));
+    assert_eq!(op::handles(38), None);
     assert_eq!(file::op::handles(99), None);
 }
 
@@ -800,16 +813,19 @@ fn path_validation() {
 fn directory_entries_pack_and_unpack() {
     let es = vec![
         DirEntry {
+            id: 7,
             is_dir: true,
             is_link: false,
             name: b"sub",
         },
         DirEntry {
+            id: 0x0102_0304_0506_0708,
             is_dir: false,
             is_link: false,
             name: b"a.txt",
         },
         DirEntry {
+            id: 0,
             is_dir: false,
             is_link: true,
             name: b"l",
@@ -819,15 +835,27 @@ fn directory_entries_pack_and_unpack() {
     assert_eq!(n, 3);
     assert_eq!(
         bytes,
-        hex("02 03 00 73 75 62  01 05 00 61 2e 74 78 74  03 01 00 6c")
+        hex("02  07 00 00 00 00 00 00 00  03 00  73 75 62
+             01  08 07 06 05 04 03 02 01  05 00  61 2e 74 78 74
+             03  00 00 00 00 00 00 00 00  01 00  6c")
     );
     assert_eq!(dec_entries(&bytes).unwrap(), es);
-    let (b2, n2) = file::encode_entries(&es[..2], 8).unwrap();
+    let (b2, n2) = file::encode_entries(&es[..2], 16).unwrap();
     assert_eq!(n2, 1, "only what fits");
-    assert_eq!(b2.len(), 6);
-    assert!(dec_entries(&hex("04 01 00 61")).is_err(), "unknown kind");
-    assert!(dec_entries(&hex("01 05 00 61")).is_err(), "short name");
-    assert!(dec_entries(&hex("01 02 00 2e 2e")).is_err(), "dotdot");
+    assert_eq!(b2.len(), 14);
+    let id = "00 00 00 00 00 00 00 00";
+    assert!(
+        dec_entries(&hex(&format!("04 {id} 01 00 61"))).is_err(),
+        "unknown kind"
+    );
+    assert!(
+        dec_entries(&hex(&format!("01 {id} 05 00 61"))).is_err(),
+        "short name"
+    );
+    assert!(
+        dec_entries(&hex(&format!("01 {id} 02 00 2e 2e"))).is_err(),
+        "dotdot"
+    );
 }
 
 // --- launcher and console ---
@@ -1504,7 +1532,19 @@ fn the_new_operations_have_numbers_handle_counts_and_kinds() {
         assert_eq!(op::handles(o), Some(0));
         assert!(!op::is_directory_op(o));
     }
-    assert_eq!(op::handles(31), None, "31 is not defined");
+    assert_eq!(
+        (
+            op::LOCK_OWNER,
+            op::LOCK,
+            op::LOCK_WAIT,
+            op::UNLOCK,
+            op::TESTLOCK,
+            op::LOCK_CANCEL,
+            op::LOCK_RIGHTS
+        ),
+        (31, 32, 33, 34, 35, 36, 37)
+    );
+    assert_eq!(op::handles(38), None, "38 is not defined");
     assert_eq!(
         [
             file::status::NO_ATTR,
@@ -1603,18 +1643,23 @@ fn stat_payload_goldens_and_the_advisory_attribute_helper() {
         mode: 0o644,
         uid: 1000,
         gid: ABSENT,
+        ino: 0x1122_3344_5566_7788,
+        dev: 9,
     };
     let p = s.encode_payload().unwrap().to_vec();
     assert_eq!(
         p,
-        hex("01  08 07 06 05 04 03 02 01  a4 01 00 00  e8 03 00 00  ff ff ff ff")
+        hex(
+            "01  08 07 06 05 04 03 02 01  a4 01 00 00  e8 03 00 00  ff ff ff ff
+             88 77 66 55 44 33 22 11  09 00 00 00 00 00 00 00"
+        )
     );
     assert_eq!(StatInfo::decode(27, &p), Ok(s));
     // a wrong length or an unknown kind is an error, never a misread
-    assert!(StatInfo::decode(0, &p[..20]).is_err());
+    assert!(StatInfo::decode(0, &p[..36]).is_err());
     assert!(StatInfo::decode(
         0,
-        &hex("09  00 00 00 00 00 00 00 00  00 00 00 00  00 00 00 00  00 00 00 00")
+        &hex("09  00 00 00 00 00 00 00 00  00 00 00 00  00 00 00 00  00 00 00 00  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00")
     )
     .is_err());
     for n in 0..p.len() {
@@ -2259,4 +2304,46 @@ fn the_run_a_server_says_is_what_its_cache_can_hold() {
         (1, 5, MAX_RUN_PAGES)
     );
     assert_eq!(MAX_RUN_PAGES * 4096, abi::limits::MAX_MSG_BYTES as u64);
+}
+
+#[test]
+fn a_lock_conflict_packs_and_unpacks() {
+    use file::lock::{Conflict, CONFLICT_PAYLOAD, EXCLUSIVE, SHARED};
+    let c = Conflict {
+        start: 0x0102,
+        end: file::lock::END,
+        kind: EXCLUSIVE,
+        pid: 0x0a0b_0c0d,
+    };
+    let p = c.to_bytes();
+    assert_eq!(
+        p.to_vec(),
+        hex("ff ff ff ff ff ff ff ff  02  0d 0c 0b 0a 00 00 00 00")
+    );
+    assert_eq!(Conflict::decode(0x0102, &p), Ok(Some(c)));
+    assert_eq!(
+        Conflict::decode(0, &[]),
+        Ok(None),
+        "no conflict is an empty payload"
+    );
+    // a payload of another length, or a kind that is neither, is an error and never a misread
+    for n in 1..CONFLICT_PAYLOAD {
+        assert!(Conflict::decode(0, &p[..n]).is_err());
+    }
+    let mut bad = p;
+    bad[8] = 0;
+    assert!(Conflict::decode(0, &bad).is_err());
+    bad[8] = 3;
+    assert!(Conflict::decode(0, &bad).is_err());
+    bad[8] = SHARED;
+    assert!(Conflict::decode(0, &bad).is_ok());
+    // the statuses are the ones FILE-STATUS lists
+    assert_eq!(
+        [
+            file::status::DEADLOCK,
+            file::status::LOCK_BUSY,
+            file::status::LOCK_LIMIT
+        ],
+        [-120, -121, -122]
+    );
 }

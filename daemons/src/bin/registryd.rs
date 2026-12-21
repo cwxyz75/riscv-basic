@@ -414,7 +414,7 @@ impl Service for Registry {
                 let (mut out, mut n, mut refused) = (falloc::FVec::<u8>::new(), 0u64, false);
                 self.dir
                     .visit_after(&view, after, 128, &mut |name| match file::push_entry(
-                        &mut out, page, false, false, name,
+                        &mut out, page, false, false, 0, name,
                     ) {
                         Err(_) => {
                             refused = true;

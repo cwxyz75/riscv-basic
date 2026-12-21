@@ -104,6 +104,7 @@ fn a_listing_entry_by_entry_and_in_one_go_fails_cleanly() {
     let es: Vec<file::DirEntry<'_>> = names
         .iter()
         .map(|n| file::DirEntry {
+            id: 0,
             is_dir: false,
             is_link: false,
             name: n.as_bytes(),
@@ -122,8 +123,8 @@ fn a_listing_entry_by_entry_and_in_one_go_fails_cleanly() {
     let s = sweep_eq(
         FVec::<u8>::new,
         |out| {
-            for e in &es[..20] {
-                file::push_entry(out, 4096, e.is_dir, e.is_link, e.name)?;
+            for e in &es[..12] {
+                file::push_entry(out, 4096, e.is_dir, e.is_link, e.id, e.name)?;
             }
             Ok::<(), NoMemory>(())
         },
@@ -239,6 +240,7 @@ fn a_listing_built_entry_by_entry_is_the_encoded_page_and_fails_cleanly() {
             let es: Vec<file::DirEntry<'_>> = entries
                 .iter()
                 .map(|(d, n)| file::DirEntry {
+                    id: 0,
                     is_dir: *d,
                     is_link: false,
                     name: n,
@@ -259,15 +261,15 @@ fn a_listing_built_entry_by_entry_is_the_encoded_page_and_fails_cleanly() {
     // one entry at a time: it stops at the byte bound
     let mut out = FVec::new();
     assert_eq!(
-        file::push_entry(&mut out, 8, false, false, b"abcd"),
+        file::push_entry(&mut out, 16, false, false, 0, b"abcd"),
         Ok(true)
     );
     assert_eq!(
-        file::push_entry(&mut out, 8, false, false, b"abcd"),
+        file::push_entry(&mut out, 16, false, false, 0, b"abcd"),
         Ok(false),
-        "7 + 7 is over 8"
+        "15 + 15 is over 16"
     );
-    assert_eq!(out.len(), 7);
+    assert_eq!(out.len(), 15);
 }
 
 #[test]

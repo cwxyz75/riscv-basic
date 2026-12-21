@@ -9,6 +9,7 @@ abi = { path = "../abi" }
 proto = { path = "../proto" }
 svc = { path = "../svc" }
 falloc = { path = "../falloc" }
+filelock = { path = "../filelock" }
 # (the one adapter of `Transport` to the runtime's `Core`: the daemons turn it on; the host tests run on a model transport without it)
 rt = { path = "../rt", features = ["heap"], optional = true }
 

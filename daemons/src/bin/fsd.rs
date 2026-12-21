@@ -1282,14 +1282,14 @@ impl FileBackend for Volume {
         dir: NodeId,
         cookie: Option<&[u8]>,
         max: usize,
-        visit: &mut dyn FnMut(&[u8], fileserver::Kind) -> bool,
+        visit: &mut dyn FnMut(&[u8], fileserver::Kind, u64) -> bool,
     ) -> Result<(), i32> {
         let list = self
             .fs
-            .read_dir(dir, cookie, max)
+            .read_dir_ids(dir, cookie, max)
             .map_err(|e| fstat(e, 0))?;
-        for (name, k) in &list {
-            if !visit(name, kind_of(*k)) {
+        for (name, k, id) in &list {
+            if !visit(name, kind_of(*k), *id + 1) {
                 break;
             }
         }
@@ -1317,7 +1317,15 @@ impl FileBackend for Volume {
             mode,
             uid,
             gid,
+            ino: id + 1,
+            // (the volume's own id, from its uuid: the same for every client and every boot of it, and not that of any other volume)
+            dev: fsfmt::superblock::owner_of(&self.fs.vol.uuid).max(1),
         })
+    }
+
+    fn node_id(&mut self, node: NodeId) -> u64 {
+        // (one more than the tree's number: the root's is 0, and a file id of 0 means "none" to a client)
+        node + 1
     }
 
     fn size(&mut self, node: NodeId) -> Result<u64, i32> {
@@ -1645,6 +1653,7 @@ pub fn app_main() -> i32 {
     let mut server = Fsd {
         srv: fileserver::Server::new(volume, core),
     };
+    server.srv.seed_locks(sys::clock_ns());
     // The first time is waited for, by a call (nothing is being served yet, and the first changes are to carry it); later ones are
     // events of the loop.
     let sent = sys::clock_get();
@@ -1690,15 +1699,15 @@ pub fn app_main() -> i32 {
         match server.srv.link.add_conn(
             l,
             svc::ROOT,
-            FConn {
-                node: ROOT,
-                rights: 0,
-                is_dir: true,
-                ext: Ext {
+            FConn::plain(
+                ROOT,
+                0,
+                true,
+                Ext {
                     listener: true,
                     ..Ext::FILE
                 },
-            },
+            ),
         ) {
             Some(_) => {}
             None => return 9,
@@ -1706,15 +1715,15 @@ pub fn app_main() -> i32 {
     }
     // The memory policy (T322): a connection to `memd`, if the parent gave one. The cache registers as a pager and is asked to trim when memory is short.
     if let Some(ch) = env.handle(Role::ServiceMemd) {
-        let conn = FConn {
-            node: ROOT,
-            rights: 0,
-            is_dir: true,
-            ext: Ext {
+        let conn = FConn::plain(
+            ROOT,
+            0,
+            true,
+            Ext {
                 memd: true,
                 ..Ext::FILE
             },
-        };
+        );
         if let Some(key) = server.srv.link.add_conn(ch, svc::ROOT, conn) {
             let req = proto::memd::encode_request(1, proto::memd::OP_PAGER, &0u64.to_le_bytes())
                 .or_abort("memd registration");

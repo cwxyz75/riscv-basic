@@ -1400,7 +1400,7 @@ pub struct Dirent {
 
 /// `DIR`: the entries read when it was opened, and where `readdir` is in them.
 pub struct Dir {
-    entries: alloc::vec::Vec<(alloc::vec::Vec<u8>, bool, bool)>,
+    entries: alloc::vec::Vec<crate::fd::DirEntryInfo>,
     next: usize,
     out: Dirent,
 }
@@ -1430,14 +1430,15 @@ pub unsafe extern "C" fn opendir(path: *const c_char) -> *mut Dir {
 #[no_mangle]
 pub unsafe extern "C" fn readdir(d: *mut Dir) -> *mut Dirent {
     let d = &mut *d;
-    let Some((name, is_dir, is_link)) = d.entries.get(d.next) else {
+    let Some((name, is_dir, is_link, id)) = d.entries.get(d.next) else {
         return core::ptr::null_mut();
     };
     d.next += 1;
     let n = name.len().min(255);
     d.out.d_name = [0; 256];
     d.out.d_name[..n].copy_from_slice(&name[..n]);
-    d.out.d_ino = d.next as u64;
+    // (the node's id on its server, the `st_ino` of the same file; a server that gives none: the entry's place)
+    d.out.d_ino = if *id != 0 { *id } else { d.next as u64 };
     d.out.d_off = d.next as i64;
     d.out.d_type = if *is_link {
         10

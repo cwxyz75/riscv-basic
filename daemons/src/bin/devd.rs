@@ -407,6 +407,9 @@ impl Service for Devd {
                     mode: if t == Node::Root { 0o755 } else { 0o666 },
                     uid: file::ABSENT,
                     gid: file::ABSENT,
+                    // (this server's nodes carry no id: a client names them by path)
+                    ino: 0,
+                    dev: 0,
                 };
                 self.send(rq, txid, 0, 0, &info.to_bytes());
             }

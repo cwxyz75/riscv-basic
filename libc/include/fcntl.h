@@ -22,7 +22,7 @@
 int fcntl(int fd, int cmd, ...);
 int open(const char *path, int flags, ...);
 int openat(int dirfd, const char *path, int flags, ...);
-/* advisory record locks (SQLite): the library answers every request as granted, nothing is enforced between processes (work item T142) */
+/* advisory record locks: held by the process through the file's server, released by close of any descriptor of the file and by the process's death; EDEADLK for a wait that would close a circle within one server */
 #define F_GETLK 5
 #define F_SETLK 6
 #define F_SETLKW 7

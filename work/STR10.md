@@ -7,8 +7,8 @@ horizon: long
 complexity: H
 change_risk: H
 epic: streams
-blocked_by: [STR4, STR5, STR6, STR7, STR9]
-refs: [STR0, OD394, OD395, OD396, FI1, FA7, FS-SPEC, CONCURRENCY]
+blocked_by: [STR4, STR5, STR6, STR7, STR9, STR15, STR16, STR17]
+refs: [STR0, STR17, OD394, OD395, OD396, FI1, FA7, FS-SPEC, CONCURRENCY]
 ---
 
 ## Today
@@ -19,6 +19,10 @@ refs: [STR0, OD394, OD395, OD396, FI1, FA7, FS-SPEC, CONCURRENCY]
 - One thread does everything, and waits only for blkd. Nothing limits dirty pages. fsd and blkd run at priority 10, like a program.
 
 ## The change
+
+**Open answers the STR17 shape** (2026-12-21): `OPEN` and `CLONE` of a file answer a duplicate of the file's read or write lender, a view fsd keeps per file
+while a connection needs it (STR17 item 1), and the client makes its stream. fsd makes no stream and no view per open. Build it that way from the start.
+
 
 1. **Reservations** in `fsfmt/src/pool.rs`: `reserved: u64`. An ordinary `take` sees `available - kept - reserved`; writeback takes from its own reservation.
    - Cost of a run of `n` pages: `n` data blocks plus `meta_blocks(n)`. Write `meta_blocks` as a pure function from the tree's fan-out and
@@ -34,7 +38,7 @@ refs: [STR0, OD394, OD395, OD396, FI1, FA7, FS-SPEC, CONCURRENCY]
 6. **`unpaid` pages** from `writeback_done` are decommitted at once (STR5).
 7. **Sizes.** SETSIZE stays a request: flush the cut tail, update the inode, then `vmo_set_content_size`. Growth's size comes back from
    `pager_query_dirty`; the inode takes it, and `modified_ns` as mtime, in the run's transaction. STAT and FSTAT answer the kernel's content size and time for a file that is open, and flush nothing (they flush the file today). A QUERY or MAKE_INDEX on size or mtime first takes the figures of the files on the dirty list into their inodes: these exist in fsd only.
-8. **Let-go.** Bind NO_HOLDERS (STR7) per file VMO: on it, write back, then close. Delete `holders`, `mapped`, `stuck` and the shrink probe.
+8. **Let-go.** Bind NO_HOLDERS (STR7) per file VMO, on the handle `pager_create_vmo` with FILE returns (the maker from creation, with WAIT: STR15): on it, write back, then close. Delete `holders`, `mapped`, `stuck` and the shrink probe.
 9. **`sync`** on one file flushes that file and commits. Keep a list of files with dirty pages for a whole-volume sync.
 10. **Priority ceiling (OD395).** First thing in `main`, fsd and blkd call `thread_set_sched(0, 21, 0)` and stop with a named line if it is refused. Narrow CONCURRENCY rule 3 for pager waits. The
     session's job allows 31 (`init/src/session.rs:263`); launched programs stop at 20. Check the result of the session's `job_set_sched`, ignored today.
