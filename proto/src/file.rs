@@ -155,8 +155,8 @@ pub mod op {
     // by its death). Every one of these answers at once; none is held open. The ranges are `a..b` (`b` exclusive; [`lock::END`] for the file's end).
     /// Make a lock owner: the endpoint the request carries becomes a connection to this file whose only operations are the lock operations below, and which owns
     /// the range locks sent on it. `a` is the process's token (a number that names it to every owner it makes, which the server uses to find circles of processes
-    /// waiting for each other), `b` the process id `TESTLOCK` reports. Needs READ or WRITE on this connection. (Which kind a descriptor may lock is the descriptor's, decided by the client's library as POSIX has it: one owner
-    /// serves every descriptor of the file a process has open, and locks are advisory: they grant no access to data.) A directory connection takes lock operations too. The new connection counts against the account's connection limit.
+    /// waiting for each other), `b` the process id `TESTLOCK` reports. Needs READ or WRITE on this connection. The owner keeps those rights: a shared lock needs READ, an exclusive one WRITE, else `ACCESS_DENIED`
+    /// (as for a read-only descriptor and `F_WRLCK`); [`LOCK_RIGHTS`] adds a later descriptor's. A directory connection takes lock operations too. The new connection counts against the account's connection limit.
     pub const LOCK_OWNER: u16 = 31;
     /// Ask for a lock on `a..b` of the kind in the payload's one byte ([`super::lock::SHARED`], [`super::lock::EXCLUSIVE`]), never waiting. On a file connection it is
     /// `flock`'s (the range must be the whole file, `0..END`); on a lock owner, `fcntl`'s. The reply's status is OK (granted), `LOCK_BUSY` (another owner holds a
@@ -175,13 +175,20 @@ pub mod op {
     /// of 17 bytes (see [`super::lock::Conflict`]), or OK with an empty payload when there is none.
     pub const TESTLOCK: u16 = 35;
     /// End the waiting request `a` (a ticket from `LOCK_WAIT`) of this owner or connection: the reply's `a` is 1 if it was still waiting (the server closed its endpoint
-    /// without a message), 0 if it is not (it was granted, and its message is sent). Ticket 0 ends every waiting request of the connection (the reply's `a` is 0).
+    /// without a message), 0 if it is not (it was granted, and its message is sent).
     pub const LOCK_CANCEL: u16 = 36;
+    /// Give the lock owner whose channel's other end this request carries the READ and WRITE rights of this file connection too (a process has one owner for each
+    /// file, made from the first descriptor that locked it; a later descriptor with more rights adds them, so that what an owner may lock is the most of its
+    /// descriptors'). The endpoint is a duplicate of the client's end of the owner's channel: holding it is the proof that the owner is the caller's. The server closes it.
+    /// `BAD_REQUEST` if it is not the peer of an owner of this file. Sent on a file connection with READ or WRITE.
+    pub const LOCK_RIGHTS: u16 = 37;
 
     /// How many handles a request with this op carries (`None`: unknown op).
     pub fn handles(op: u16) -> Option<usize> {
         match op {
-            OPEN | CLONE | ACCOUNT | PUBLISH | VIEW | LOCK_OWNER | LOCK_WAIT => Some(1),
+            OPEN | CLONE | ACCOUNT | PUBLISH | VIEW | LOCK_OWNER | LOCK_WAIT | LOCK_RIGHTS => {
+                Some(1)
+            }
             READDIR | MKDIR | UNLINK | RENAME | STAT | READ | WRITE | GETSIZE | SETSIZE | FSTAT
             | GETVMO | UNPUBLISH | ATTR_SET | ATTR_GET | ATTR_REMOVE | ATTR_LIST | MAKE_INDEX
             | QUERY | SYMLINK | READLINK | SYNC | DATA_VMO | APPEND | LOCK | UNLOCK | TESTLOCK
@@ -194,7 +201,7 @@ pub mod op {
     pub fn is_lock_op(op: u16) -> bool {
         matches!(
             op,
-            LOCK_OWNER | LOCK | LOCK_WAIT | UNLOCK | TESTLOCK | LOCK_CANCEL
+            LOCK_OWNER | LOCK | LOCK_WAIT | UNLOCK | TESTLOCK | LOCK_CANCEL | LOCK_RIGHTS
         )
     }
 

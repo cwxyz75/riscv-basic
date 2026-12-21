@@ -769,7 +769,8 @@ fn file_framing_errors() {
             "a lock operation belongs to a file"
         );
     }
-    assert_eq!(op::handles(37), None);
+    assert_eq!(op::handles(op::LOCK_RIGHTS), Some(1));
+    assert_eq!(op::handles(38), None);
     assert_eq!(file::op::handles(99), None);
 }
 
@@ -1538,11 +1539,12 @@ fn the_new_operations_have_numbers_handle_counts_and_kinds() {
             op::LOCK_WAIT,
             op::UNLOCK,
             op::TESTLOCK,
-            op::LOCK_CANCEL
+            op::LOCK_CANCEL,
+            op::LOCK_RIGHTS
         ),
-        (31, 32, 33, 34, 35, 36)
+        (31, 32, 33, 34, 35, 36, 37)
     );
-    assert_eq!(op::handles(37), None, "37 is not defined");
+    assert_eq!(op::handles(38), None, "38 is not defined");
     assert_eq!(
         [
             file::status::NO_ATTR,

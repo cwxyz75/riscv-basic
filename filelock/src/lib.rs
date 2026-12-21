@@ -787,20 +787,6 @@ impl Locks {
         }
     }
 
-    /// End every queued request of `owner` (its ranges stay): what they held back is granted.
-    pub fn cancel_all(&mut self, owner: Owner, sink: &mut dyn Sink) {
-        let Some(fid) = self.owners.get(&owner).map(|i| i.file) else {
-            return;
-        };
-        self.ranges.clear();
-        self.drop_waits(owner, fid, sink);
-        for i in 0..self.ranges.len() {
-            let (a, b) = self.ranges[i];
-            self.regrant(fid, a, b, sink);
-        }
-        self.reap(fid);
-    }
-
     /// Take a queued request out of every index.
     fn dequeue(&mut self, fid: FileId, t: Ticket, w: &Waiter) {
         self.dequeue_of(fid, t, w);

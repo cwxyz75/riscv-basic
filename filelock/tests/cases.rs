@@ -352,7 +352,6 @@ fn a_release_allocates_nothing() {
     ));
     start(0);
     arm();
-    l.cancel_all(0, &mut k);
     l.drop_owner(0, &mut k);
     assert_eq!(disarm(), 0, "dropping an owner at its limit allocated");
 }
@@ -581,34 +580,6 @@ fn many_shared_waiters_for_one_range_are_granted_with_work_that_follows_their_nu
     l.unlock(0, r(0, 10), &mut k).unwrap();
     assert_eq!(k.granted.len(), 500);
     assert!(l.examined() - before <= 2 * 500 + 10);
-}
-
-#[test]
-fn cancelling_all_of_an_owners_requests_ends_the_waits_and_goes_on_with_what_they_held_back() {
-    let mut l = table(3, false);
-    let mut k = Rec::default();
-    assert_eq!(l.request(0, X, r(0, 10), None, &mut k), Ok(Reply::Granted));
-    assert!(matches!(
-        l.request(1, X, r(0, 10), Some(1), &mut k),
-        Ok(Reply::Queued(_))
-    ));
-    assert!(matches!(
-        l.request(1, X, r(20, 30), Some(2), &mut k),
-        Ok(Reply::Granted | Reply::Queued(_))
-    ));
-    assert!(matches!(
-        l.request(2, S, r(0, 10), Some(3), &mut k),
-        Ok(Reply::Queued(_))
-    ));
-    l.cancel_all(1, &mut k);
-    assert_eq!(k.dropped, vec![1]);
-    assert_eq!(l.waiting(), 1);
-    // (owner 2 was behind owner 1's request, not held up by anything that is still held but owner 0's range)
-    l.unlock(0, r(0, 10), &mut k).unwrap();
-    assert_eq!(k.granted, vec![3]);
-    // an owner with nothing queued, or unknown, is nothing
-    l.cancel_all(1, &mut k);
-    l.cancel_all(77, &mut k);
 }
 
 #[test]

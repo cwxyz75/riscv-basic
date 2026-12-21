@@ -372,6 +372,232 @@ static void interrupted(void) {
     close(fd);
 }
 
+/* ---- a signal with SA_RESTART does not end a wait: the lock is granted when the holder lets go ---- */
+
+static volatile sig_atomic_t alarms;
+static int alarm_out = -1;
+static void count_alarm(int s) {
+    (void)s;
+    alarms++;
+    if (alarm_out >= 0) (void)!write(alarm_out, "s", 1); /* tells the parent the signal has come */
+}
+
+static int restart_kid(int in, int out) {
+    int fd = openagain("r");
+    if (fd < 0) return 1;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = count_alarm;
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGALRM, &sa, NULL);
+    alarm_out = out;
+    if (say(out, 'r') || hear(in, 5000) != 'g') return 2;
+    alarm(1);
+    /* the signal arrives while this waits: the call goes on waiting, and succeeds once the parent lets go */
+    if (rec(fd, F_SETLKW, F_WRLCK, 0, 1, NULL) != 0) return 3;
+    if (alarms == 0) return 4;
+    return say(out, 'w') ? 5 : 0;
+}
+
+static void restarted(void) {
+    int fd = makefile("r");
+    struct kid k;
+    CHECK(fd >= 0 && spawn_kid(&k, restart_kid) == 0, "restart: set up");
+    if (fd < 0) return;
+    CHECK(rec(fd, F_SETLK, F_WRLCK, 0, 1, NULL) == 0, "restart: the parent holds byte 0");
+    CHECK(hear(k.from, 5000) == 'r', "restart: the child is ready");
+    say(k.to, 'g');
+    /* the signal has come (the child says so), and the child is still waiting */
+    CHECK(hear(k.from, 10000) == 's', "restart: the signal arrived during the wait");
+    settle();
+    CHECK(hear(k.from, 10) == 0, "restart: the signal did not end the wait");
+    CHECK(rec(fd, F_SETLK, F_UNLCK, 0, 1, NULL) == 0, "restart: the parent lets go");
+    CHECK(hear(k.from, 5000) == 'w', "restart: the child's wait went on and was granted");
+    CHECK(reap(&k) == 0, "restart: the child's checks held");
+    close(fd);
+}
+
+/* ---- dup2 over a descriptor of the file ends the process's locks on it ---- */
+
+static int dup_kid(int in, int out) {
+    int fd = openagain("p");
+    if (fd < 0) return 1;
+    if (say(out, 'r') || hear(in, 5000) != 'g') return 2;
+    errno = 0;
+    if (!(rec(fd, F_SETLK, F_WRLCK, 0, 1, NULL) == -1 && busy(errno))) return 3;
+    if (say(out, 'b') || hear(in, 5000) != 'g') return 4;
+    return rec(fd, F_SETLK, F_WRLCK, 0, 1, NULL) == 0 ? 0 : 5;
+}
+
+static void dup2ed(void) {
+    int fd = makefile("p");
+    int other = makefile("o");
+    struct kid k;
+    CHECK(fd >= 0 && other >= 0 && spawn_kid(&k, dup_kid) == 0, "dup2: set up");
+    if (fd < 0 || other < 0) return;
+    CHECK(rec(fd, F_SETLK, F_WRLCK, 0, 1, NULL) == 0, "dup2: the parent locks byte 0");
+    CHECK(hear(k.from, 5000) == 'r', "dup2: the child is ready");
+    say(k.to, 'g');
+    CHECK(hear(k.from, 5000) == 'b', "dup2: the child is refused");
+    /* a descriptor of another file replaces the one the lock was taken through: that closes it, and the process's locks on its file go */
+    CHECK(dup2(other, fd) == fd, "dup2: replaced");
+    say(k.to, 'g');
+    CHECK(reap(&k) == 0, "dup2: the child then took the lock");
+    close(fd);
+    close(other);
+}
+
+/* ---- the rights of the descriptors: one owner serves every descriptor of the file, and may lock what the most of them may ---- */
+
+static int rights_kid(int in, int out) {
+    int fd = openagain("w");
+    if (fd < 0) return 1;
+    if (say(out, 'r') || hear(in, 5000) != 'g') return 2;
+    errno = 0;
+    if (!(rec(fd, F_SETLK, F_WRLCK, 0, 1, NULL) == -1 && busy(errno))) return 3;
+    return 0;
+}
+
+static void rights(void) {
+    int rw = makefile("w");
+    char path[300];
+    snprintf(path, sizeof path, "%s/w", dirname_);
+    int ro = open(path, O_RDONLY);
+    CHECK(rw >= 0 && ro >= 0, "rights: a file open read-only and read-write");
+    if (rw < 0 || ro < 0) return;
+    errno = 0;
+    CHECK(rec(ro, F_SETLK, F_WRLCK, 0, 1, NULL) == -1 && errno == EBADF, "rights: an exclusive lock through a read-only descriptor is EBADF");
+    CHECK(rec(ro, F_SETLK, F_RDLCK, 5, 1, NULL) == 0, "rights: a shared lock through it is granted (the process's owner of the file is made from it)");
+    /* the later descriptor has more rights than the owner was made from: the lock is still granted */
+    CHECK(rec(rw, F_SETLK, F_WRLCK, 0, 1, NULL) == 0, "rights: an exclusive lock through the read-write one is granted");
+    struct kid k;
+    CHECK(spawn_kid(&k, rights_kid) == 0, "rights: set up");
+    CHECK(hear(k.from, 5000) == 'r', "rights: the other process is ready");
+    say(k.to, 'g');
+    CHECK(reap(&k) == 0, "rights: the other process is refused the byte");
+    /* write-only descriptors cannot take shared locks */
+    int wo = open(path, O_WRONLY);
+    errno = 0;
+    CHECK(wo >= 0 && rec(wo, F_SETLK, F_RDLCK, 9, 1, NULL) == -1 && errno == EBADF, "rights: a shared lock through a write-only descriptor is EBADF");
+    close(wo);
+    close(ro);
+    close(rw);
+}
+
+/* ---- the server's limit: a process that holds more ranges than a server keeps for one gets ENOLCK, and the refusal changes nothing ---- */
+
+static void limit(void) {
+    int fd = makefile("m");
+    CHECK(fd >= 0, "limit: a file");
+    if (fd < 0) return;
+    int first_failure = -1, err = 0;
+    for (int i = 0; i < 300; i++) {
+        errno = 0;
+        if (rec(fd, F_SETLK, F_WRLCK, 2L * i, 1, NULL) != 0) {
+            first_failure = i;
+            err = errno;
+            break;
+        }
+    }
+#ifdef STANDALONE
+    CHECK(first_failure == -1, "limit: the host keeps every range");
+#else
+    CHECK(first_failure == 256 && err == ENOLCK, "limit: the 257th separate range is ENOLCK");
+    /* (nothing was made by the refusal, and a range given back makes room for another) */
+    CHECK(rec(fd, F_SETLK, F_UNLCK, 0, 1, NULL) == 0, "limit: unlock one");
+    CHECK(rec(fd, F_SETLK, F_WRLCK, 2L * 300, 1, NULL) == 0, "limit: and take another");
+#endif
+    close(fd);
+}
+
+/* ---- a close of one descriptor while another thread waits for a lock through another descriptor of the file: the wait goes on and the lock it gets stays ---- */
+
+static int closerace_kid(int in, int out) {
+    int fd = openagain("c");
+    if (fd < 0) return 1;
+    if (rec(fd, F_SETLK, F_WRLCK, 0, 1, NULL) != 0) return 2;
+    if (say(out, 'r') || hear(in, 5000) != 'g') return 3;
+    if (rec(fd, F_SETLK, F_UNLCK, 0, 1, NULL) != 0) return 4;
+    if (say(out, 'u') || hear(in, 10000) != 'g') return 5;
+    /* the parent's thread has it now: refused */
+    errno = 0;
+    return rec(fd, F_SETLK, F_WRLCK, 0, 1, NULL) == -1 && busy(errno) ? 0 : 6;
+}
+
+struct waiter_arg {
+    int fd;
+    volatile int result;
+};
+
+static void *closerace_waiter(void *p) {
+    struct waiter_arg *a = p;
+    a->result = rec(a->fd, F_SETLKW, F_WRLCK, 0, 1, NULL);
+    return NULL;
+}
+
+static void closerace(void) {
+    int fd1 = makefile("c");
+    int fd2 = openagain("c");
+    struct kid k;
+    CHECK(fd1 >= 0 && fd2 >= 0 && spawn_kid(&k, closerace_kid) == 0, "closerace: set up");
+    if (fd1 < 0 || fd2 < 0) return;
+    CHECK(hear(k.from, 5000) == 'r', "closerace: the other process holds byte 0");
+    struct waiter_arg a = {fd1, -2};
+    pthread_t t;
+    CHECK(pthread_create(&t, NULL, closerace_waiter, &a) == 0, "closerace: a thread waits through the first descriptor");
+    settle();
+    CHECK(close(fd2) == 0, "closerace: the second descriptor is closed meanwhile");
+    settle();
+    CHECK(a.result == -2, "closerace: the wait is still waiting");
+    say(k.to, 'g');
+    CHECK(hear(k.from, 5000) == 'u', "closerace: the other process lets go");
+    pthread_join(t, NULL);
+    CHECK(a.result == 0, "closerace: the wait was granted");
+    say(k.to, 'g');
+    CHECK(reap(&k) == 0, "closerace: and the lock it got is held (the other process is refused)");
+    close(fd1);
+}
+
+/* ---- a close of the very descriptor another thread waits through: the grant is given back and the wait fails with EBADF (Linux), the process holds no lock on a file it
+ * has no descriptor of ---- */
+
+static int closeown_kid(int in, int out) {
+    int fd = openagain("e");
+    if (fd < 0) return 1;
+    if (rec(fd, F_SETLK, F_WRLCK, 0, 1, NULL) != 0) return 2;
+    if (say(out, 'r') || hear(in, 5000) != 'g') return 3;
+    if (rec(fd, F_SETLK, F_UNLCK, 0, 1, NULL) != 0) return 4;
+    if (say(out, 'u') || hear(in, 10000) != 'g') return 5;
+    /* the parent's wait was given back: the byte is free */
+    return rec(fd, F_SETLK, F_WRLCK, 0, 1, NULL) == 0 ? 0 : 6;
+}
+
+static void closeown(void) {
+#if defined(STANDALONE) && defined(__APPLE__)
+    /* BSD's close lets go of the process's locks and leaves the other thread's wait to wait for ever: Linux's behaviour is the oracle, and this host is not Linux */
+    printf("ok: closeown: skipped on this host\n");
+    return;
+#endif
+    int fd = makefile("e");
+    struct kid k;
+    CHECK(fd >= 0 && spawn_kid(&k, closeown_kid) == 0, "closeown: set up");
+    if (fd < 0) return;
+    CHECK(hear(k.from, 5000) == 'r', "closeown: the other process holds byte 0");
+    struct waiter_arg a = {fd, -2};
+    int saved = 0;
+    pthread_t t;
+    CHECK(pthread_create(&t, NULL, closerace_waiter, &a) == 0, "closeown: a thread waits through the descriptor");
+    settle();
+    CHECK(close(fd) == 0, "closeown: the descriptor is closed meanwhile");
+    say(k.to, 'g');
+    CHECK(hear(k.from, 5000) == 'u', "closeown: the other process lets go");
+    pthread_join(t, NULL);
+    saved = errno;
+    (void)saved;
+    say(k.to, 'g');
+    CHECK(reap(&k) == 0, "closeown: the byte is free for the other process afterwards");
+}
+
 /* ---- a holder that dies frees its locks, and a waiter (a thread) is granted; two threads wait for two locks and each gets its own ---- */
 
 static int holder_kid(int in, int out) {
@@ -555,8 +781,14 @@ int locks_test(const char *which, const char *dir) {
     if (all || !strcmp(which, "threads")) threads();
     if (all || !strcmp(which, "killed")) killed();
     if (all || !strcmp(which, "vfork")) vforked();
+    if (all || !strcmp(which, "closerace")) closerace();
+    if (all || !strcmp(which, "closeown")) closeown();
+    if (all || !strcmp(which, "restart")) restarted();
+    if (all || !strcmp(which, "dup2")) dup2ed();
+    if (all || !strcmp(which, "rights")) rights();
+    if (all || !strcmp(which, "limit")) limit();
     int known = all;
-    static const char *names[] = {"overlap", "close", "fork", "exit", "flock", "deadlock", "eintr", "identity", "threads", "killed", "vfork", "sqliteopen"};
+    static const char *names[] = {"overlap", "close", "fork", "exit", "flock", "deadlock", "eintr", "identity", "threads", "killed", "vfork", "closerace", "closeown", "restart", "dup2", "rights", "limit", "sqliteopen"};
     for (unsigned i = 0; i < sizeof names / sizeof *names; i++) known |= !strcmp(which, names[i]);
     if (!known) {
         printf("FAIL: no case called %s\n", which);

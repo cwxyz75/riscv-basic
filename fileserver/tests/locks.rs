@@ -4,7 +4,7 @@
 mod common;
 
 use common::{Fixture, VOLUME};
-use proto::file::{self, lock, op, rights as pr, status};
+use proto::file::{self, flags as pfl, lock, op, rights as pr, status};
 
 const SH: &[u8] = &[lock::SHARED];
 const EX: &[u8] = &[lock::EXCLUSIVE];
@@ -28,6 +28,13 @@ impl Fixture {
             "the owner keeps its endpoint"
         );
         self.srv.link.last_key
+    }
+
+    /// A lock owner, and the server's end of its channel.
+    fn owner_ch(&mut self, key: u64, token: u64, pid: u64) -> (u64, u64) {
+        let ch = self.next_channel();
+        let o = self.owner(key, token, pid);
+        (o, ch)
     }
 
     fn lock(&mut self, key: u64, kind: &[u8], a: u64, b: u64) -> i32 {
@@ -444,24 +451,121 @@ fn every_handle_of_a_lock_request_is_closed_once() {
 }
 
 #[test]
-fn lock_cancel_with_ticket_zero_ends_every_wait_of_the_owner() {
+fn a_lock_owner_may_lock_only_what_its_file_connection_could_read_or_write() {
     let mut f = Fixture::new();
-    let (a, b) = (
-        f.another(pr::READ | pr::WRITE),
-        f.another(pr::READ | pr::WRITE),
-    );
-    let (oa, ob) = (f.owner(a, 1, 1), f.owner(b, 2, 2));
-    assert_eq!(f.lock(oa, EX, 0, 100), 0);
-    let (r1, w1) = f.lock_wait(ob, EX, 0, 10);
-    let (r2, w2) = f.lock_wait(ob, EX, 50, 60);
-    assert!(r1.a != 0 && r2.a != 0);
-    let r = f.call(ob, op::LOCK_CANCEL, 0, 0, 0, 0, &[], None).unwrap();
-    assert_eq!((r.status, r.a), (0, 0));
-    assert!(f.srv.link.closed_handles.contains(&w1) && f.srv.link.closed_handles.contains(&w2));
-    assert_eq!(f.unlock(oa, 0, 100), 0);
+    let (r, w) = (f.another(pr::READ), f.another(pr::WRITE));
+    let (or, ow) = (f.owner(r, 1, 1), f.owner(w, 2, 2));
     assert_eq!(
-        f.told(),
-        Vec::<u64>::new(),
-        "nothing is granted to a wait that was ended"
+        f.lock(or, EX, 0, 10),
+        pr_denied(),
+        "no write right, no write lock"
     );
+    assert_eq!(f.lock(or, SH, 0, 10), 0);
+    assert_eq!(
+        f.lock(ow, SH, 20, 30),
+        pr_denied(),
+        "no read right, no read lock"
+    );
+    assert_eq!(f.lock(ow, EX, 20, 30), 0);
+    // a refused wait closes its endpoint, and nothing was queued
+    let (rep, ch) = f.lock_wait(or, EX, 40, 50);
+    assert_eq!(rep.status, pr_denied());
+    assert!(f.srv.link.closed_handles.contains(&ch));
+    // flock takes either (it is the connection's, whatever its rights)
+    assert_eq!(f.lock(r, EX, 0, END), 0);
+}
+
+#[test]
+fn lock_rights_adds_a_later_descriptors_rights_to_the_owner_it_proves_it_holds() {
+    let mut f = Fixture::new();
+    let (r, rw) = (f.another(pr::READ), f.another(pr::READ | pr::WRITE));
+    let (o, ch) = f.owner_ch(r, 1, 1);
+    assert_eq!(f.lock(o, EX, 0, 10), pr_denied());
+    // a handle that is the peer of the owner's channel: the proof
+    let proof = f.channel();
+    f.srv.link.peers.insert(proof, ch);
+    let rep = f
+        .call(rw, op::LOCK_RIGHTS, 0, 0, 0, 0, &[], Some(proof))
+        .unwrap();
+    assert_eq!(rep.status, 0);
+    assert!(
+        f.srv.link.closed_handles.contains(&proof),
+        "the server closes the proof"
+    );
+    assert_eq!(f.lock(o, EX, 0, 10), 0, "the owner may write-lock now");
+    // a handle that is the peer of nothing the server made, or of an owner that has gone, is refused and closed
+    let forged = f.channel();
+    let rep = f
+        .call(rw, op::LOCK_RIGHTS, 0, 0, 0, 0, &[], Some(forged))
+        .unwrap();
+    assert_eq!(rep.status, status::BAD_REQUEST);
+    assert!(f.srv.link.closed_handles.contains(&forged));
+    f.srv.close_conn(o);
+    let late = f.channel();
+    f.srv.link.peers.insert(late, ch);
+    let rep = f
+        .call(rw, op::LOCK_RIGHTS, 0, 0, 0, 0, &[], Some(late))
+        .unwrap();
+    assert_eq!(
+        rep.status,
+        status::BAD_REQUEST,
+        "an owner that is gone has no rights to give"
+    );
+    // an owner does not take it, and it needs an endpoint
+    let (o2, ch2) = f.owner_ch(r, 3, 3);
+    let p2 = f.channel();
+    f.srv.link.peers.insert(p2, ch2);
+    let rep = f
+        .call(o2, op::LOCK_RIGHTS, 0, 0, 0, 0, &[], Some(p2))
+        .unwrap();
+    assert_eq!(rep.status, status::BAD_REQUEST);
+    assert_eq!(
+        f.lock(o2, EX, 0, 1),
+        pr_denied(),
+        "a refused one added nothing"
+    );
+    // a connection with no read or write right has nothing to add
+    let none = f.channel();
+    f.srv.link.peers.insert(none, ch2);
+    let rep = f
+        .call(f.file_none, op::LOCK_RIGHTS, 0, 0, 0, 0, &[], Some(none))
+        .unwrap();
+    assert_eq!(rep.status, pr_denied());
+    assert_eq!(f.lock(o2, EX, 0, 1), pr_denied());
+}
+
+#[test]
+fn lock_rights_names_only_an_owner_of_the_same_file_and_the_index_follows_the_owners() {
+    let mut f = Fixture::new();
+    let (r, rw) = (f.another(pr::READ), f.another(pr::READ | pr::WRITE));
+    assert_eq!(f.srv.lock_owner_keys(), 0);
+    let (o, ch) = f.owner_ch(r, 1, 1);
+    assert_eq!(f.srv.lock_owner_keys(), 1);
+    // the same channel end sent twice is one owner: the second is refused and the first keeps its entry
+    let dup = f.channel();
+    f.srv.link.same_koid.insert(dup, ch);
+    let rep = f
+        .call(r, op::LOCK_OWNER, 0, 0, 2, 2, &[], Some(dup))
+        .unwrap();
+    assert_eq!(rep.status, status::BAD_REQUEST);
+    assert_eq!(f.srv.lock_owner_keys(), 1);
+    // a proof for an owner of another file (the directory's connection has none: a file of the root) is refused
+    let other = f
+        .open(f.root, "other", pfl::CREATE, pr::READ | pr::WRITE)
+        .unwrap();
+    let (o2, ch2) = f.owner_ch(other, 3, 3);
+    let proof = f.channel();
+    f.srv.link.peers.insert(proof, ch2);
+    let rep = f
+        .call(rw, op::LOCK_RIGHTS, 0, 0, 0, 0, &[], Some(proof))
+        .unwrap();
+    assert_eq!(rep.status, status::BAD_REQUEST, "an owner of another file");
+    assert_eq!(
+        f.lock(o2, EX, 0, 1),
+        0,
+        "its own file connection could write"
+    );
+    f.srv.close_conn(o);
+    f.srv.close_conn(o2);
+    assert_eq!(f.srv.lock_owner_keys(), 0, "closed owners leave the index");
 }

@@ -24,6 +24,10 @@ pub struct Model {
     pub closed_handles: BTreeSet<u64>,
     /// Every close, in order (a handle closed twice shows twice).
     pub close_log: Vec<u64>,
+    /// A handle that is the peer of another (the other end of a channel), for `koids`.
+    pub peers: std::collections::BTreeMap<u64, u64>,
+    /// A handle that is a duplicate of another (one koid), for `koids`.
+    pub same_koid: std::collections::BTreeMap<u64, u64>,
     /// The waiters a lock grant was written to, in order, and the ends that are gone (a write to one of these fails).
     pub notified: Vec<u64>,
     pub gone: BTreeSet<u64>,
@@ -41,6 +45,8 @@ impl Model {
             replies: Vec::new(),
             closed_handles: BTreeSet::new(),
             close_log: Vec::new(),
+            peers: std::collections::BTreeMap::new(),
+            same_koid: std::collections::BTreeMap::new(),
             notified: Vec::new(),
             gone: BTreeSet::new(),
             parked_keys: BTreeSet::new(),
@@ -127,6 +133,13 @@ impl Transport<Conn<u32, ()>> for Model {
         }
         self.notified.push(handle);
         true
+    }
+
+    fn koids(&mut self, handle: u64) -> (u64, u64) {
+        // (every handle has a koid of its own; `peers` says whose peer it is)
+        let peer = self.peers.get(&handle).map_or(0, |p| p + 1000);
+        let own = self.same_koid.get(&handle).copied().unwrap_or(handle);
+        (own + 1000, peer)
     }
 
     fn park(&mut self, key: u64) {
@@ -669,6 +682,11 @@ impl Fixture {
             next_txid: 1,
             next_ch: 5000,
         }
+    }
+
+    /// The handle `channel` will make next.
+    pub fn next_channel(&self) -> u64 {
+        self.next_ch + 1
     }
 
     /// A channel number nobody has used.

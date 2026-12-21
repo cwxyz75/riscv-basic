@@ -13,7 +13,7 @@
 //! its table under a [`Token`] ([`Backend::park`] says which wait it is), stops reading its connection, and [`Server::resume`] runs it again when the
 //! backend's event comes. The backend finds a parked request by its token: nothing here walks the parked requests.
 //!
-//! **Locks (STR13).** `LOCK_OWNER`, `LOCK`, `LOCK_WAIT`, `UNLOCK`, `TESTLOCK` and `LOCK_CANCEL` are answered here, over two `filelock` tables: `flock`'s whole-file locks
+//! **Locks (STR13).** `LOCK_OWNER`, `LOCK_RIGHTS`, `LOCK`, `LOCK_WAIT`, `UNLOCK`, `TESTLOCK` and `LOCK_CANCEL` are answered here, over two `filelock` tables: `flock`'s whole-file locks
 //! belong to the file connection the request came on, `fcntl`'s ranges to a *lock owner* (a connection of its own, made by `LOCK_OWNER` from the endpoint the request
 //! carries, which only lock operations may use and whose closing, by its holder's act or death, releases everything it holds). Nothing waits in the server: a request
 //! that must wait is queued and its endpoint is written once, and closed, when the lock is granted.
@@ -84,6 +84,8 @@ pub struct Conn<N, E> {
     /// The number the lock tables know this connection by (made by the server; never reused).
     pub lid: u64,
     pub role: Role,
+    /// A lock owner's: the koid of the server's end of its channel, which `LOCK_RIGHTS` names it by (0 for any other connection).
+    pub koid: u64,
 }
 
 impl<N, E> Conn<N, E> {
@@ -97,6 +99,7 @@ impl<N, E> Conn<N, E> {
             ext,
             lid: 0,
             role: Role::Node,
+            koid: 0,
         }
     }
 }
@@ -145,6 +148,8 @@ pub trait Transport<C> {
     /// A lock wait is over: write one message of one byte on the channel end `handle` (a waiter's) and close it. `false`: nothing was written, because the other
     /// end has gone, or `handle` is not a channel that takes it (the handle is closed either way).
     fn notify(&mut self, handle: u64) -> bool;
+    /// The koid of the object `handle` names and of its peer (0: none, or not a handle).
+    fn koids(&mut self, handle: u64) -> (u64, u64);
     /// Stop reading `key`: its request is parked.
     fn park(&mut self, key: u64);
     /// Read `key` again: its parked request is done.
@@ -369,6 +374,8 @@ pub struct Server<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> {
     plocks: Locks,
     flocks: Locks,
     next_lid: u64,
+    /// The lock owners by the koid of the server's end of their channel, for `LOCK_RIGHTS`: value is the connection's key.
+    owner_keys: FMap<u64, u64>,
 }
 
 /// What the lock tables tell the transport: a granted request's waiter is written and closed, a request that ends otherwise has its endpoint closed.
@@ -436,10 +443,16 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
             plocks: Locks::new(lock::OWNER_LIMIT, true),
             flocks: Locks::new(lock::OWNER_LIMIT, false),
             next_lid: 0,
+            owner_keys: FMap::new(),
         }
     }
 
     /// Mix something a client cannot know (the clock) into the lock tables' index priorities (`filelock::Locks::seed`).
+    /// How many lock owners `LOCK_RIGHTS` can name (a test's view: it falls as owners close).
+    pub fn lock_owner_keys(&self) -> usize {
+        self.owner_keys.len()
+    }
+
     pub fn seed_locks(&mut self, s: u64) {
         self.plocks.seed(s);
         self.flocks.seed(s.rotate_left(17) ^ 0x9e37_79b9_7f4a_7c15);
@@ -475,6 +488,7 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                 ext,
                 lid: self.next_lid,
                 role: Role::Node,
+                koid: 0,
             },
         )?;
         self.backend.conn_added(node);
@@ -491,7 +505,10 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
     fn release_locks(&mut self, c: &Conn<B::Node, B::Ext>) {
         let mut sink = LinkSink::of(&mut self.link);
         match c.role {
-            Role::LockOwner => self.plocks.drop_owner(c.lid, &mut sink),
+            Role::LockOwner => {
+                self.owner_keys.remove(&c.koid);
+                self.plocks.drop_owner(c.lid, &mut sink)
+            }
             Role::Node => self.flocks.drop_owner(c.lid, &mut sink),
         }
     }
@@ -720,7 +737,7 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
             self.close_ep(endpoint);
             return self.fail(rq, txid, status::BAD_REQUEST);
         }
-        // a lock owner takes only lock operations (it has no rights, and is not a way to anything else)
+        // a lock owner takes only lock operations (its rights are those it may lock with, and it is not a way to anything else)
         if role == Role::LockOwner && !op::is_lock_op(req.op) {
             self.close_ep(endpoint);
             return self.fail(rq, txid, status::BAD_REQUEST);
@@ -983,7 +1000,8 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
             | op::LOCK_WAIT
             | op::UNLOCK
             | op::TESTLOCK
-            | op::LOCK_CANCEL => self.lock_op(rq, &req, endpoint, (node, conn_rights, role, lid)),
+            | op::LOCK_CANCEL
+            | op::LOCK_RIGHTS => self.lock_op(rq, &req, endpoint, (node, conn_rights, role, lid)),
             op::DATA_VMO => {
                 let Some(c) = self.link.conn_mut(key) else {
                     return;
@@ -1162,13 +1180,38 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                     Ok(e) => e,
                     Err(st) => return refuse(self, st),
                 };
-                match self.add_conn(account, ep, node, 0, false, ext) {
+                let koid = self.link.koids(ep).0;
+                if koid == 0 {
+                    self.backend.drop_ext(ext);
+                    return refuse(self, status::BAD_REQUEST);
+                }
+                // (one channel end sent twice has one koid: the second owner is refused, so that no owner's entry is another's)
+                if self.owner_keys.contains_key(&koid) {
+                    self.backend.drop_ext(ext);
+                    return refuse(self, status::BAD_REQUEST);
+                }
+                if self.owner_keys.reserve(1).is_err() {
+                    self.backend.drop_ext(ext);
+                    return refuse(self, no_memory());
+                }
+                // (the owner keeps the file connection's right to read and to write: what it may lock)
+                match self.add_conn(
+                    account,
+                    ep,
+                    node,
+                    conn_rights & (pr::READ | pr::WRITE),
+                    false,
+                    ext,
+                ) {
                     Ok(key) => {
                         let Some(c) = self.link.conn_mut(key) else {
                             return self.fail(rq, txid, status::BAD_REQUEST);
                         };
                         c.role = Role::LockOwner;
+                        c.koid = koid;
                         let owner = c.lid;
+                        // (the room was reserved above)
+                        let _ = self.owner_keys.insert_reserved(koid, key);
                         let id = self.backend.node_id(node);
                         if self.plocks.open_owner(owner, id, req.a, req.b).is_err() {
                             // (the connection owns the endpoint now: ending it closes it)
@@ -1188,11 +1231,42 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                     }
                 }
             }
+            op::LOCK_RIGHTS => {
+                // (the endpoint is the peer of an owner's channel: held by the owner's holders only)
+                let Some(ep) = endpoint else {
+                    return self.fail(rq, txid, status::BAD_REQUEST);
+                };
+                if role != Role::Node {
+                    return refuse(self, status::BAD_REQUEST);
+                }
+                let peer = self.link.koids(ep).1;
+                let key = self.owner_keys.get(&peer).copied();
+                self.close_ep(endpoint);
+                let Some(c) = key.and_then(|k| self.link.conn_mut(k)) else {
+                    return self.fail(rq, txid, status::BAD_REQUEST);
+                };
+                if c.role != Role::LockOwner || c.node != node {
+                    return self.fail(rq, txid, status::BAD_REQUEST);
+                }
+                c.rights |= conn_rights & (pr::READ | pr::WRITE);
+                self.send(rq, txid, 0, 0, &[], None);
+            }
             op::LOCK | op::LOCK_WAIT => {
                 let (Some(kind), Some(r)) = (lock_kind(req.payload), lock_range(req.a, req.b))
                 else {
                     return refuse(self, status::BAD_REQUEST);
                 };
+                // (a range lock is of what the owner may do with the file: a shared one needs the right to read, an exclusive one the right to write)
+                if role == Role::LockOwner {
+                    let need = if kind == LockKind::Exclusive {
+                        pr::WRITE
+                    } else {
+                        pr::READ
+                    };
+                    if conn_rights & need == 0 {
+                        return refuse(self, Status::AccessDenied.code());
+                    }
+                }
                 // a whole-file lock is of the whole file
                 if role == Role::Node && (r.start != 0 || r.end != lock::END) {
                     return refuse(self, status::BAD_REQUEST);
@@ -1315,13 +1389,7 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                 } else {
                     &mut self.flocks
                 };
-                // (ticket 0 is every request of the connection that waits: a close of the file by one thread ends the waits of the others)
-                let was = if req.a == 0 {
-                    table.cancel_all(lid, &mut LinkSink::of(&mut self.link));
-                    false
-                } else {
-                    table.cancel(lid, req.a, &mut LinkSink::of(&mut self.link))
-                };
+                let was = table.cancel(lid, req.a, &mut LinkSink::of(&mut self.link));
                 self.send(rq, txid, 0, u64::from(was), &[], None);
             }
         }
