@@ -4,7 +4,7 @@
 mod common;
 
 use common::{Fixture, VOLUME};
-use proto::file::{self, lock, op, rights as pr, status};
+use proto::file::{self, flags as pfl, lock, op, rights as pr, status};
 
 const SH: &[u8] = &[lock::SHARED];
 const EX: &[u8] = &[lock::EXCLUSIVE];
@@ -532,4 +532,40 @@ fn lock_rights_adds_a_later_descriptors_rights_to_the_owner_it_proves_it_holds()
         .unwrap();
     assert_eq!(rep.status, pr_denied());
     assert_eq!(f.lock(o2, EX, 0, 1), pr_denied());
+}
+
+#[test]
+fn lock_rights_names_only_an_owner_of_the_same_file_and_the_index_follows_the_owners() {
+    let mut f = Fixture::new();
+    let (r, rw) = (f.another(pr::READ), f.another(pr::READ | pr::WRITE));
+    assert_eq!(f.srv.lock_owner_keys(), 0);
+    let (o, ch) = f.owner_ch(r, 1, 1);
+    assert_eq!(f.srv.lock_owner_keys(), 1);
+    // the same channel end sent twice is one owner: the second is refused and the first keeps its entry
+    let dup = f.channel();
+    f.srv.link.same_koid.insert(dup, ch);
+    let rep = f
+        .call(r, op::LOCK_OWNER, 0, 0, 2, 2, &[], Some(dup))
+        .unwrap();
+    assert_eq!(rep.status, status::BAD_REQUEST);
+    assert_eq!(f.srv.lock_owner_keys(), 1);
+    // a proof for an owner of another file (the directory's connection has none: a file of the root) is refused
+    let other = f
+        .open(f.root, "other", pfl::CREATE, pr::READ | pr::WRITE)
+        .unwrap();
+    let (o2, ch2) = f.owner_ch(other, 3, 3);
+    let proof = f.channel();
+    f.srv.link.peers.insert(proof, ch2);
+    let rep = f
+        .call(rw, op::LOCK_RIGHTS, 0, 0, 0, 0, &[], Some(proof))
+        .unwrap();
+    assert_eq!(rep.status, status::BAD_REQUEST, "an owner of another file");
+    assert_eq!(
+        f.lock(o2, EX, 0, 1),
+        0,
+        "its own file connection could write"
+    );
+    f.srv.close_conn(o);
+    f.srv.close_conn(o2);
+    assert_eq!(f.srv.lock_owner_keys(), 0, "closed owners leave the index");
 }

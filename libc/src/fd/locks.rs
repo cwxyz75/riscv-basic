@@ -232,7 +232,16 @@ fn ended(fs: &mut Fs, ticket: u64, mine: u64, errno: c_int) -> Result<(), c_int>
             break;
         };
         if let Some(id) = e.kept() {
-            r = fs.resume(id).map(|a| a.a == 1);
+            r = fs.resume(id).and_then(|a| {
+                if let Some(h) = a.handle {
+                    rt::sys::handle_close(h);
+                }
+                if a.status != 0 {
+                    Err(a.status.into())
+                } else {
+                    Ok(a.a == 1)
+                }
+            });
         } else if e.status() == -18 {
             r = fs.lock_cancel(ticket);
         } else {
@@ -361,7 +370,16 @@ pub(crate) fn fcntl_lock(fd: c_int, cmd: c_int, arg: usize) -> c_int {
                 return -1;
             }
             match take(&mut conn(o.ch), ty == F_RDLCK, start, end, cmd == F_SETLKW) {
-                Ok(()) => 0,
+                Ok(()) => {
+                    // (a lock granted after the descriptor it was asked through was closed by another thread, which kept the owner for this call: Linux gives it back and says
+                    // EBADF, so that no process holds a lock on a file it has no descriptor of)
+                    if !matches!(lookup(fd), Some(Entry::File(g)) if Arc::ptr_eq(&g, &f)) {
+                        let _ = conn(o.ch).unlock(start, end);
+                        errno::set(9);
+                        return -1;
+                    }
+                    0
+                }
                 Err(e) => {
                     errno::set(e);
                     -1
@@ -467,10 +485,13 @@ fn range(f: &File, whence: i16, l_start: i64, l_len: i64) -> Result<(u64, u64), 
 /// **A thread of the process that is inside a lock call on this file at the moment** (it holds the owner, so the owner is shared) is not cut off: the owner stays,
 /// with the locks let go of, and the other thread's request is the server's to answer after them: a lock it asks for before the release is released with the rest, one
 /// it asks for after is held, as when the two calls are made one after the other in either order (POSIX has no order between a `close` and a lock call of two threads).
-/// A wait that is queued stays queued and is granted as ever. Nothing is lost (the lock a thread was told it has is the lock the server holds: the owner it holds is
-/// still the registered one, so a later `close` releases it), nothing leaks (a kept owner is dropped at the next close of the file, or at the process's end), and no
-/// thread is stuck (its wait is not ended by the close). It holds the registry across the calls to the server (`UNLOCK` answers at once), so no one can take the
-/// owner between the decision and the release.
+/// A wait that is queued stays queued and is granted as ever, unless the descriptor it asked through is the one closed: then the call gives the grant back and fails with
+/// EBADF. Nothing is lost (the lock a thread was told it has is the lock the server holds: the owner it holds is still the registered one, so a later `close` releases
+/// it), nothing leaks (a kept owner is dropped at the next close of the file, or at the process's end), and no thread is stuck (its wait is not ended by the close). It holds the registry across the calls to the server (`UNLOCK` answers at once), so no one can take the
+/// owner between the decision and the release. (Holding the registry over that one round trip makes every lock call of the process wait for the answer, which
+/// comes at once; if the `UNLOCK` went outside it, an owner made in the meantime for the same file could be refused for the ranges of the old one: an `EAGAIN` or an
+/// `EDEADLK` against the process itself.) A lock that the other thread's call is granted after this release is given back by that call when it finds its descriptor
+/// closed (`fcntl_lock`), as Linux does.
 pub(super) fn closing(e: &Entry) {
     if COUNT.load(Ordering::Acquire) == 0 {
         return;

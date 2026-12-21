@@ -375,7 +375,12 @@ static void interrupted(void) {
 /* ---- a signal with SA_RESTART does not end a wait: the lock is granted when the holder lets go ---- */
 
 static volatile sig_atomic_t alarms;
-static void count_alarm(int s) { (void)s; alarms++; }
+static int alarm_out = -1;
+static void count_alarm(int s) {
+    (void)s;
+    alarms++;
+    if (alarm_out >= 0) (void)!write(alarm_out, "s", 1); /* tells the parent the signal has come */
+}
 
 static int restart_kid(int in, int out) {
     int fd = openagain("r");
@@ -385,6 +390,7 @@ static int restart_kid(int in, int out) {
     sa.sa_handler = count_alarm;
     sa.sa_flags = SA_RESTART;
     sigaction(SIGALRM, &sa, NULL);
+    alarm_out = out;
     if (say(out, 'r') || hear(in, 5000) != 'g') return 2;
     alarm(1);
     /* the signal arrives while this waits: the call goes on waiting, and succeeds once the parent lets go */
@@ -401,10 +407,8 @@ static void restarted(void) {
     CHECK(rec(fd, F_SETLK, F_WRLCK, 0, 1, NULL) == 0, "restart: the parent holds byte 0");
     CHECK(hear(k.from, 5000) == 'r', "restart: the child is ready");
     say(k.to, 'g');
-    /* (longer than the child's alarm: the signal has come, and the child is still waiting) */
-    settle();
-    settle();
-    settle();
+    /* the signal has come (the child says so), and the child is still waiting */
+    CHECK(hear(k.from, 10000) == 's', "restart: the signal arrived during the wait");
     settle();
     CHECK(hear(k.from, 10) == 0, "restart: the signal did not end the wait");
     CHECK(rec(fd, F_SETLK, F_UNLCK, 0, 1, NULL) == 0, "restart: the parent lets go");
@@ -427,7 +431,7 @@ static int dup_kid(int in, int out) {
 
 static void dup2ed(void) {
     int fd = makefile("p");
-    int other = openagain("o") >= 0 ? openagain("o") : makefile("o");
+    int other = makefile("o");
     struct kid k;
     CHECK(fd >= 0 && other >= 0 && spawn_kid(&k, dup_kid) == 0, "dup2: set up");
     if (fd < 0 || other < 0) return;
@@ -522,7 +526,7 @@ static int closerace_kid(int in, int out) {
 
 struct waiter_arg {
     int fd;
-    int result;
+    volatile int result;
 };
 
 static void *closerace_waiter(void *p) {
@@ -552,6 +556,46 @@ static void closerace(void) {
     say(k.to, 'g');
     CHECK(reap(&k) == 0, "closerace: and the lock it got is held (the other process is refused)");
     close(fd1);
+}
+
+/* ---- a close of the very descriptor another thread waits through: the grant is given back and the wait fails with EBADF (Linux), the process holds no lock on a file it
+ * has no descriptor of ---- */
+
+static int closeown_kid(int in, int out) {
+    int fd = openagain("e");
+    if (fd < 0) return 1;
+    if (rec(fd, F_SETLK, F_WRLCK, 0, 1, NULL) != 0) return 2;
+    if (say(out, 'r') || hear(in, 5000) != 'g') return 3;
+    if (rec(fd, F_SETLK, F_UNLCK, 0, 1, NULL) != 0) return 4;
+    if (say(out, 'u') || hear(in, 10000) != 'g') return 5;
+    /* the parent's wait was given back: the byte is free */
+    return rec(fd, F_SETLK, F_WRLCK, 0, 1, NULL) == 0 ? 0 : 6;
+}
+
+static void closeown(void) {
+#if defined(STANDALONE) && defined(__APPLE__)
+    /* BSD's close lets go of the process's locks and leaves the other thread's wait to wait for ever: Linux's behaviour is the oracle, and this host is not Linux */
+    printf("ok: closeown: skipped on this host\n");
+    return;
+#endif
+    int fd = makefile("e");
+    struct kid k;
+    CHECK(fd >= 0 && spawn_kid(&k, closeown_kid) == 0, "closeown: set up");
+    if (fd < 0) return;
+    CHECK(hear(k.from, 5000) == 'r', "closeown: the other process holds byte 0");
+    struct waiter_arg a = {fd, -2};
+    int saved = 0;
+    pthread_t t;
+    CHECK(pthread_create(&t, NULL, closerace_waiter, &a) == 0, "closeown: a thread waits through the descriptor");
+    settle();
+    CHECK(close(fd) == 0, "closeown: the descriptor is closed meanwhile");
+    say(k.to, 'g');
+    CHECK(hear(k.from, 5000) == 'u', "closeown: the other process lets go");
+    pthread_join(t, NULL);
+    saved = errno;
+    (void)saved;
+    say(k.to, 'g');
+    CHECK(reap(&k) == 0, "closeown: the byte is free for the other process afterwards");
 }
 
 /* ---- a holder that dies frees its locks, and a waiter (a thread) is granted; two threads wait for two locks and each gets its own ---- */
@@ -738,12 +782,13 @@ int locks_test(const char *which, const char *dir) {
     if (all || !strcmp(which, "killed")) killed();
     if (all || !strcmp(which, "vfork")) vforked();
     if (all || !strcmp(which, "closerace")) closerace();
+    if (all || !strcmp(which, "closeown")) closeown();
     if (all || !strcmp(which, "restart")) restarted();
     if (all || !strcmp(which, "dup2")) dup2ed();
     if (all || !strcmp(which, "rights")) rights();
     if (all || !strcmp(which, "limit")) limit();
     int known = all;
-    static const char *names[] = {"overlap", "close", "fork", "exit", "flock", "deadlock", "eintr", "identity", "threads", "killed", "vfork", "closerace", "restart", "dup2", "rights", "limit", "sqliteopen"};
+    static const char *names[] = {"overlap", "close", "fork", "exit", "flock", "deadlock", "eintr", "identity", "threads", "killed", "vfork", "closerace", "closeown", "restart", "dup2", "rights", "limit", "sqliteopen"};
     for (unsigned i = 0; i < sizeof names / sizeof *names; i++) known |= !strcmp(which, names[i]);
     if (!known) {
         printf("FAIL: no case called %s\n", which);

@@ -13,7 +13,7 @@
 //! its table under a [`Token`] ([`Backend::park`] says which wait it is), stops reading its connection, and [`Server::resume`] runs it again when the
 //! backend's event comes. The backend finds a parked request by its token: nothing here walks the parked requests.
 //!
-//! **Locks (STR13).** `LOCK_OWNER`, `LOCK`, `LOCK_WAIT`, `UNLOCK`, `TESTLOCK` and `LOCK_CANCEL` are answered here, over two `filelock` tables: `flock`'s whole-file locks
+//! **Locks (STR13).** `LOCK_OWNER`, `LOCK_RIGHTS`, `LOCK`, `LOCK_WAIT`, `UNLOCK`, `TESTLOCK` and `LOCK_CANCEL` are answered here, over two `filelock` tables: `flock`'s whole-file locks
 //! belong to the file connection the request came on, `fcntl`'s ranges to a *lock owner* (a connection of its own, made by `LOCK_OWNER` from the endpoint the request
 //! carries, which only lock operations may use and whose closing, by its holder's act or death, releases everything it holds). Nothing waits in the server: a request
 //! that must wait is queued and its endpoint is written once, and closed, when the lock is granted.
@@ -448,6 +448,11 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
     }
 
     /// Mix something a client cannot know (the clock) into the lock tables' index priorities (`filelock::Locks::seed`).
+    /// How many lock owners `LOCK_RIGHTS` can name (a test's view: it falls as owners close).
+    pub fn lock_owner_keys(&self) -> usize {
+        self.owner_keys.len()
+    }
+
     pub fn seed_locks(&mut self, s: u64) {
         self.plocks.seed(s);
         self.flocks.seed(s.rotate_left(17) ^ 0x9e37_79b9_7f4a_7c15);
@@ -732,7 +737,7 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
             self.close_ep(endpoint);
             return self.fail(rq, txid, status::BAD_REQUEST);
         }
-        // a lock owner takes only lock operations (it has no rights, and is not a way to anything else)
+        // a lock owner takes only lock operations (its rights are those it may lock with, and it is not a way to anything else)
         if role == Role::LockOwner && !op::is_lock_op(req.op) {
             self.close_ep(endpoint);
             return self.fail(rq, txid, status::BAD_REQUEST);
@@ -1177,6 +1182,11 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                 };
                 let koid = self.link.koids(ep).0;
                 if koid == 0 {
+                    self.backend.drop_ext(ext);
+                    return refuse(self, status::BAD_REQUEST);
+                }
+                // (one channel end sent twice has one koid: the second owner is refused, so that no owner's entry is another's)
+                if self.owner_keys.contains_key(&koid) {
                     self.backend.drop_ext(ext);
                     return refuse(self, status::BAD_REQUEST);
                 }

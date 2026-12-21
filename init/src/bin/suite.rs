@@ -60150,6 +60150,7 @@ fn record_locks_and_flock_between_processes_match_the_host() -> Outcome {
         b"identity",
         b"vfork",
         b"closerace",
+        b"closeown",
         b"restart",
         b"dup2",
         b"rights",
