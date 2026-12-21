@@ -45,7 +45,8 @@ File and line references are to a7f7312d on `epic/streams`.
 4. The memfs fake (`memfs/tests/common/mod.rs`) needs nothing more than STR18 gives it.
 
 No kernel, ABI or lock change. No spec change: S4-SPEC's 2026-12-20 amendment, item 1 ("A file of the boot image has a stream with READ
-only"), holds as before.
+only"), is replaced by the STR17 amendment approved on 2026-12-21 (`docs/records/spec-drafts-2026-12-21.md`, item 1: "A file of the boot image
+has a File with READ only"), which STR17's PR appends. This ticket keeps to that text.
 
 ## The antipatterns
 

@@ -14,6 +14,16 @@ refs: [STR0, STR3, STR7, STR9, STR10, OD394, OD396, CONCURRENCY, INVARIANTS, SYS
 **Note (2026-12-21, OD445).** STR20 gives a view a type of its own, File. This ticket lands first and is built as written, with views. STR20 then turns
 its refusal of a view into WRONG_TYPE.
 
+**Note (2026-12-21, the owner's order).** **STR14 (PR #1377) merges first; merge the epic into this branch after it, before this PR opens.**
+STR14 makes a file record's hold node outside the family section: `pager_create_vmo` with FILE checks `has_file`, makes the node with
+`HoldNodes::make` before the section, passes it in, and retires it if the call did not use it (`FileAt::wants_node` for a call that finds
+out inside the section that it makes the record). Wherever this ticket makes or touches a file record (the claim of `vmo_create_maker`,
+FILE creation), follow that pattern. T389, T390 and STR16 run beside this ticket; the merge order is T389, STR15, T390, STR16, each merging
+the epic before its PR.
+
+**ABI (2026-12-21).** Of STR15 and STR16, whichever merges first takes 28.0 and the second the next major, N+1.0 (section 8 and the owner's
+answer 1 below stand for the rule; only the number depends on the order).
+
 **The owner's ruling** (2026-12-21): **the file maker claim is explicit, from the start.** A FILE VMO's maker is the handle
 `pager_create_vmo` returns, from the moment it is made. An ordinary VMO (memfsd's `/tmp` files, a VMO a server was handed and did not
 make) is claimed by an explicit call, which is also how a server adopts a VMO it did not create. The implicit claim of the first
@@ -346,9 +356,10 @@ Write the tests first and watch each fail on the current code (the negative cont
     - It makes the maker and transfers the maker's **only** handle to a child process. A third process holds a view.
     The child is killed. After its TERMINATED, the test claims again from its `vmo_create` handle. The claim succeeds at once (no
     BAD_STATE), the level is down (the view is out), and the view's close raises it.
-  - `a_file_vmo_cannot_be_re_adopted`: after the death of the only handle of a FILE VMO's maker, a view with every right it can have
-    is refused ACCESS_DENIED. No non-view handle remains to try. After TERMINATED, a claim succeeds at
-    once (no BAD_STATE), its level is down, and the view's close raises it.
+  - `a_file_vmo_cannot_be_re_adopted`: after the death of the only handle of a FILE VMO's maker (ordered on TERMINATED of the process
+    that held it), `vmo_create_maker` through a view with every right it can have is refused ACCESS_DENIED, and nothing changes. No
+    non-view handle remains to try: nobody can claim the file (item 4). *(Corrected 2026-12-21: this test ended with a sentence copied
+    from the re-adoption test above, "a claim succeeds at once", which contradicted item 4.)*
   - `vmo_create_maker_checks_its_arguments`, in SYSCALLS order: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (no RESIZE; no DUPLICATE; a view
     with both), the job's errors, BAD_STATE (no content size; a second claim while the maker lives; a claim of a FILE VMO, already claimed
     at creation), QUOTA.

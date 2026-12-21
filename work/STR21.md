@@ -35,13 +35,16 @@ refs: [STR0, STR18, STR20, DSC4, DL4, OD234, OD417, OD445, S4-SPEC, KERNEL-V1-SP
 2. **The VMO topic says what the VMO is.** The flags word gains: PAGER (a user pager supplies it), WRITER_PAYS, GRANT_LIMITED, READ_ONLY, CHILD, PHYSICAL, DMA, and MAKER (this handle's object). Bits only; each is one field read in the section the
    topic already takes. The FILE topic (STR20) gains one, PAGER.
    DSC4's seals go into the same word: leave them room, and say so in `abi::info`.
+   - **No FILE or TRAP_DIRTY bit** (the owner, 2026-12-21), not even for the time between this ticket and STR22, which removes those
+     variants. The topic reports what the approved text's item 4 asks (`docs/records/spec-drafts-2026-12-21.md`, "a wait on another program is
+     asked for") for the kinds that exist after STR20, through the bits listed here. The draft is not edited.
 3. **Callers.** libc's `mmap` and `rt`'s mapping of a file pass the flag for a File. `rt::direct` and fsd map no pager memory (they
    read and write by handle), so they pass nothing. **No server passes it to map, into its own address space, a handle a client sent.** (The launcher will map a client's program into the *new process*, DL4, and never touches
    that mapping: that is allowed.) The PR lists
    every place that passes it, with the reason.
    - `scripts/check_docs.py` (or a check beside it) keeps that list: a new use of MAY_WAIT in `daemons/` that is not on it fails the docs check.
 
-**ABI:** a major of its own. **INVARIANTS:** V1's pager exemption (OD234) now reads "with MAY_WAIT"; a new row states the rule of item 1.
+**ABI:** a major of its own (a `process_map` that worked is now refused without the flag: a changed meaning). **INVARIANTS:** V1's pager exemption (OD234) now reads "with MAY_WAIT"; a new row states the rule of item 1.
 **SYSCALLS:** `process_map`, the topics.
 
 ## The antipatterns

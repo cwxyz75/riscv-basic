@@ -51,7 +51,9 @@ a writeback fsd has already started; no pager call takes the append hold; fsd an
 - **Host:** `doofs/tests/space.rs` (reservations, with the `meta_blocks` proof test), `cache.rs` with STR4's kernel model, `crash.rs` and
   `differential.rs` with sizes arriving by writeback. **Mutation checks:** reserve data blocks only; release a reservation twice.
 - **Host:** 10,000 dirty pages of 10 files: transactions at most pages / 64 plus one per file; a grant request waits for at most one run. 1,000 files of one byte on a small pool: no refusal while blocks are free, and no grant held with nothing in flight.
-- **Suite:** `a_full_disk_is_enospc_at_the_write_never_after_it`, `a_mapped_store_on_a_full_disk_is_sigbus`,
+- **Suite:** `a_full_disk_is_enospc_at_the_write_never_after_it`, `a_mapped_store_on_a_full_disk_is_sigbus` (SIGBUS needs SGN3, in the
+  signals epic and not done: until it lands, the test checks the exit a PAGER exception gives the process, as STR24's C test does, and SGN3
+  turns it into SIGBUS),
   `a_fast_writer_waits_for_the_disk_and_finishes`, `fsd_lets_go_of_a_file_when_its_last_mapping_goes`,
   `a_busy_program_at_20_does_not_hold_up_a_page_in`, `a_cut_file_never_shows_old_blocks`.
 - **Two measurements, in the PR** (OD445; findings F5 and F6 of `docs/records/ipc-vmo-review-2026-12-21.md`). They set no bar, and nothing changes for them here:
