@@ -8,7 +8,7 @@
 //! the kernel asks only for what the pager has, and a supply of any other page is not taken. **A job is charged exactly for the pages the VMO holds**; and when the VMO is released every charge has come
 //! back. A PRIVATE child of the file is made at the start and read at the end: what it did not write is the file's, short at the end.
 //!
-//! Mutation checks (run by hand; each fails this model; the results are in the PR):
+//! Mutation checks (run by hand on the 2026-12-21 build, all ten fail this model; number 7 only since the pager ends some writebacks with one call over the whole file, `wide_done`):
 //! 1. `need_of` ignores the watermark (STR3 as built: delete its `zero_filled` test): a request for a page the pager does not hold.
 //! 2. `held` not lowered at a growth or a cut (`Vmo::move_content`): stale bytes after a cut and a regrowth.
 //! 3. a supply above the watermark taken (`supply_page`'s `zero_filled` test): a poisoned or stale page shows.
@@ -224,6 +224,7 @@ impl W {
             .vmos
             .dirty_query(self.pv.id, 0, end.max(1), &mut out)
             .unwrap();
+        let wide = rng.chance(30);
         for &(first, count) in out.iter().take(n) {
             if rng.chance(25) {
                 continue;
@@ -240,7 +241,9 @@ impl W {
                 self.disk.insert(p, page);
                 self.holds.insert(p);
             }
-            if rng.chance(50) {
+            if wide {
+                // (ended by one call over the whole file, below)
+            } else if rng.chance(50) {
                 self.vmos
                     .writeback_done(&mut self.jobs, self.pv.id, first, count)
                     .unwrap();
@@ -255,6 +258,19 @@ impl W {
                         .unwrap();
                 }
             }
+        }
+        if wide {
+            self.wide_done();
+        }
+    }
+
+    /// A pager that ends a window wider than what it wrote (here: the whole file): the pages of it that are not in transit are no page it holds, and the watermark must not rise over them.
+    fn wide_done(&mut self) {
+        let end = self.vmos.file_end_pages(self.pv.id).unwrap();
+        if end > 0 {
+            self.vmos
+                .writeback_done(&mut self.jobs, self.pv.id, 0, end)
+                .unwrap();
         }
     }
 
