@@ -852,16 +852,22 @@ fn the_domain_lock_sits_between_the_kernel_stacks_and_the_unit() {
     );
 }
 
-/// STR14 review: threads whose ids saturate the `PI` instance take two locks of one instance (the check accepts that one equality), every other equal pair of `PI` and a saturated pair
-/// of another class are refused, and a hold node's reserved instance (`u32::MAX`) comes after a saturated thread's.
+/// STR14 review: threads whose ids saturate the `PI` instance take two locks of one instance (the check accepts that one equality), but not three (the class's cap), every other
+/// equal pair of `PI` is refused, no other class accepts an equal pair at that instance, and a hold node's reserved instance (`u32::MAX`) comes after a saturated thread's.
 #[test]
 fn pi_accepts_one_saturated_equality_and_no_other() {
+    const SAT: u32 = klock::PI_SATURATED_INSTANCE;
     let mut h = Held::new();
-    h.push(Class::Pi, klock::PI_SATURATED_INSTANCE);
-    assert!(h.check(Class::Pi, klock::PI_SATURATED_INSTANCE).is_ok());
+    h.push(Class::Pi, SAT);
+    assert!(h.check(Class::Pi, SAT).is_ok());
     assert!(
         h.check(Class::Pi, u32::MAX).is_ok(),
         "a hold node after a thread"
+    );
+    h.push(Class::Pi, SAT);
+    assert!(
+        h.check(Class::Pi, SAT).is_err(),
+        "a third lock of the class"
     );
     let mut h = Held::new();
     h.push(Class::Pi, 7);
@@ -871,4 +877,12 @@ fn pi_accepts_one_saturated_equality_and_no_other() {
     );
     assert!(h.check(Class::Pi, 6).is_err());
     assert!(h.check(Class::Pi, 8).is_ok());
+    for class in [Class::Rq, Class::Ht, Class::Futex] {
+        let mut h = Held::new();
+        h.push(class, SAT);
+        assert!(
+            h.check(class, SAT).is_err(),
+            "{class:?}: the equality is `PI`'s alone"
+        );
+    }
 }

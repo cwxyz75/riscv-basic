@@ -1,7 +1,7 @@
 //! The kernel's lock type and lock-order checker (SCHED-SMP-SPEC 3.3 and 3.4, OD95).
 //!
 //! * [`Class`] is the planned hierarchy: a hart holding class *n* may take only classes numbered above *n*. A class
-//!   may be taken twice only where the table says so ([`Class::allows_two`]), in ascending instance order.
+//!   may be taken twice only where the table says so ([`Class::allows_two`]), in ascending instance order (strictly, but for one equality of `PI`: [`PI_SATURATED_INSTANCE`]).
 //! * [`Held`] is the checker's per-hart stack (`MAX_HELD` deep: the sum of the classes' limits) of what the hart holds, and the pure rule
 //!   [`Held::check`] that the kernel's lock sites call through [`Machine::acquired`]. A release of a lock the hart does not hold
 //!   panics ([`Held::pop`]), for every class but the console's.
@@ -258,7 +258,7 @@ const _: () = {
 };
 
 impl Class {
-    /// May a hart hold two locks of this class at once (in ascending instance order)? The run queues (migration,
+    /// May a hart hold two locks of this class at once (in ascending instance order: strictly, but for [`PI_SATURATED_INSTANCE`] twice)? The run queues (migration,
     /// pull), the address spaces (a call that names a target process takes the caller's and the target's, ascending by process id), the handle
     /// tables (a call that moves handles between two processes, ascending by process id), the objects (the two ends of a pair, ascending `ObjId`)
     /// the futex buckets (`futex_requeue` moves sleepers from one bucket to another with both locked, the lower index first, OF4) and the donation nodes (an edge's two
@@ -394,7 +394,7 @@ impl Held {
     }
 
     /// Would taking `(class, instance)` now be legal? Legal when nothing is held, or the new class is greater than
-    /// the top's, or the classes are equal and the table allows two and the instance is greater, or the class is
+    /// the top's, or the classes are equal and the table allows two and the instance is greater (or, for `PI`, equal at [`PI_SATURATED_INSTANCE`]), or the class is
     /// reentrant and the hart already holds it (a recursive take: it is not pushed again).
     #[allow(clippy::indexing_slicing)] // INVARIANT: len <= MAX_HELD; the slice is of the entries in use
     pub fn check(&self, class: Class, instance: u32) -> Result<(), Violation> {
@@ -785,7 +785,10 @@ mod proofs {
         let mut k = 1;
         while k < s.len() {
             let ((a, ia), (b, ib)) = (s[k - 1], s[k]);
-            ok &= a < b || (a == b && a.allows_two() && ia < ib);
+            ok &= a < b
+                || (a == b
+                    && a.allows_two()
+                    && (ia < ib || (a == Class::Pi && ia == ib && ia == PI_SATURATED_INSTANCE)));
             k += 1;
         }
         for &(c, _) in s {
@@ -825,7 +828,8 @@ mod proofs {
             if kani::any() || h.len == 0 {
                 let class = any_class();
                 let instance: u32 = kani::any();
-                kani::assume(instance < INSTANCES);
+                // (the small instances, and the one `PI` instance that may repeat)
+                kani::assume(instance < INSTANCES || instance == PI_SATURATED_INSTANCE);
                 let again = class.reentrant() && h.holds(class);
                 if h.check(class, instance).is_ok() {
                     for &(c, i) in &h.stack[..h.len] {
@@ -834,7 +838,13 @@ mod proofs {
                             assert!(c <= class);
                         } else {
                             assert!(
-                                c < class || (c == class && class.allows_two() && i < instance)
+                                c < class
+                                    || (c == class
+                                        && class.allows_two()
+                                        && (i < instance
+                                            || (class == Class::Pi
+                                                && i == instance
+                                                && i == PI_SATURATED_INSTANCE)))
                             );
                         }
                     }

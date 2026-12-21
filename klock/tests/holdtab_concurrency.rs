@@ -6,6 +6,8 @@
 //! and, for the negative controls (each must FAIL; `make os-models-objects-holdtab`):
 //!   --features fault-holdtab-free-early              a retired node is given back at once, not through the epoch
 //!   --features fault-holdtab-reuse-same-generation   a slot is reused with the generation it had, so an old id finds the later node
+//!   --features fault-holdtab-push-relaxed            the remote stack's push and the owner's take are both Relaxed, so the owner may read a slot's generation from before its free
+//!                                                    (weak memory: loom only; shuttle is sequentially consistent and passes)
 #![cfg(any(loom, shuttle))]
 use kcore::sync::{AtomicBool, AtomicU64, Ordering};
 use klock::epoch::{Config, Domain};
