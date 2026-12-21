@@ -42,6 +42,12 @@ pub struct Request {
 /// How a wait ended.
 pub type Outcome = Result<(), Status>;
 
+/// The key space of a wait for a **grant** (STR2): the wait of a stream write that needs the file's pager to allow growth past its limit is kept in the pager's one index under the key
+/// `(VMO uid, GRANT_KEY + page)`, where `page` is the first page past the limit. A wait for a page's contents has a page below the VMO's size, which is below 2^26, so the two kinds of
+/// wait never share a key: a grant's request is its own entry (sent once per key, in the order made), and a supply or a failure of pages never ends it, nor a grant a wait for a page.
+/// (The pager object is sized to its largest body: a second head for the grants would not fit its cell, and one index with disjoint keys has the same rules.)
+pub const GRANT_KEY: u64 = 1 << 62;
+
 /// A node's request: none (a later waiter of a page already asked for, or a request written).
 pub const REQ_NONE: u8 = 0;
 /// A node's request: not written yet (the oldest waiter of its page, or one a cancel passed it to).

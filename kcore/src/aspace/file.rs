@@ -16,8 +16,12 @@ use super::*;
 pub struct FileRec {
     /// The file's length in bytes, at most the VMO's size. Changes only in a section of the family that also holds the bytes it covers (INVARIANTS ST1).
     pub content: u64,
-    /// How far the file may grow, in bytes, as a server has allowed (STR2; `u64::MAX` until then).
+    /// How far the file may grow, in bytes, as the pager named by `granter` has allowed (STR2): whole pages, never below `content` (INVARIANTS ST4). `u64::MAX` while no pager
+    /// is named: a stream write is then never asked of anyone.
     pub limit: u64,
+    /// The pager that allows the file's growth (`Vmos::attach_grants`): its number, the key its requests carry, and its object. The VMO is **not** a pager's VMO
+    /// (`Vmo::pager` stays unset: reclaim, swap, dirty marks and supply all read that); this is the only place that names the pager.
+    pub(super) granter: Option<PagerTag>,
     /// When the content last changed, on the monotonic clock in nanoseconds.
     pub modified_ns: u64,
     /// Bumped at every change of `content` (wrapping): a call's cursor over a gap is for one value of it, so a shrink and a regrowth to the same size between two sections
@@ -110,11 +114,12 @@ pub struct Put<'a> {
     pub off: Option<u64>,
     pub data: &'a [u8],
     pub now: u64,
+    /// The bytes of the whole write that come after `data` (STR2): a grant is asked for up to the end of the whole write, in one request.
+    pub more: u64,
 }
 
 /// Where a call's steps are (the caller's, in its frame): the write's plan, the plan of the zeroing of a tail the parent shows, the first byte the call writes at (an append that
 /// finds `content` moved throws its plan away), and how far the zeroing of the gap has got.
-#[derive(Debug)]
 pub struct FileAt {
     plan: PlanAt,
     tail: PlanAt,
@@ -127,6 +132,24 @@ pub struct FileAt {
     seen: u64,
     read: ReadAt,
     n: usize,
+    /// The pager refused the growth the write asked for (STR2): the write takes what the limit holds and ends short, where it would otherwise ask again.
+    denied: bool,
+    /// The range a refused section asked a grant for, in pages (the frame of a section is budgeted: 8 bytes, not 16): the limit it found, and the end of the whole write rounded up
+    /// (`VmoError::NeedGrant`).
+    need: (u32, u32),
+    /// The bytes of the whole write that come after the section's own (`Put::more`), set by each section before it asks the pager's allowance.
+    more: u64,
+}
+
+impl core::fmt::Debug for FileAt {
+    /// The fields that say where the call is (a derived `Debug` over every field has a frame the kernel's budget does not allow: KT13).
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FileAt")
+            .field("anchor", &self.anchor)
+            .field("gap", &self.gap)
+            .field("n", &self.n)
+            .finish_non_exhaustive()
+    }
 }
 
 impl FileAt {
@@ -141,9 +164,26 @@ impl FileAt {
         seen: u64::MAX,
         read: ReadAt::NEW,
         n: usize::MAX,
+        denied: false,
+        need: (0, 0),
+        more: 0,
     };
 
+    /// The range of bytes the section that answered `NeedGrant` asks the pager to allow: from the limit it found to the end of the whole write, rounded up to a page.
+    pub fn grant_need(&self) -> (u64, u64) {
+        (
+            u64::from(self.need.0).saturating_mul(PAGE_SIZE),
+            u64::from(self.need.1).saturating_mul(PAGE_SIZE),
+        )
+    }
+
+    /// The pager refused what `grant_need` named: the next section writes what the limit holds and ends short (`NeedGrant` again if not one byte fits).
+    pub fn deny_grant(&mut self) {
+        self.denied = true;
+    }
+
     /// Forget the plans and the cursor (the section found the file moved under the call).
+    #[inline(never)]
     fn restart(&mut self, anchor: u64) {
         self.plan = PlanAt::NEW;
         self.tail = PlanAt::NEW;
@@ -274,6 +314,10 @@ impl Vmos {
                 f.content = bytes;
                 f.gen = f.gen.wrapping_add(1);
                 f.modified_ns = now;
+                // (the server's own growth asks nobody: it raises the limit with it, ST4)
+                if f.granter.is_some() {
+                    f.limit = f.limit.max(bytes.next_multiple_of(PAGE_SIZE));
+                }
             }
         }
         Ok(true)
@@ -401,9 +445,56 @@ impl Vmos {
         Ok(())
     }
 
-    /// The checks and the room of a stream write of `len` bytes at `off` (`None`: at the content size): where it begins, how many bytes fit and the content size now. A VMO that can
-    /// be resized grows to hold the end; one that cannot takes the bytes that fit, and `OutOfRange` if none do. A call that has moved on (an append whose end changed) forgets its plans.
-    /// A frame of its own (KT13).
+    /// The pager's allowance for a write of `len` bytes at `off`, `more` bytes of the whole write coming after it (STR2): how many of the bytes the limit lets be written. `None`
+    /// (`NeedGrant`: the range to ask for is left in `at`) when the end is past the limit and the pager has not refused, or when it has and not one byte fits. A frame of its own (KT13).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `off + len` was checked against the user limit by the caller
+    #[inline(never)]
+    fn grant_gate(&self, id: u64, (off, len): (u64, usize), at: &mut FileAt) -> Option<usize> {
+        let limit = self.file_limit(id).unwrap_or(u64::MAX);
+        let end = off + len as u64;
+        if end <= limit {
+            return Some(len);
+        }
+        if !at.denied || off >= limit {
+            let to = end.saturating_add(at.more).min(abi::user::TOP);
+            at.need = (
+                u32::try_from(limit / PAGE_SIZE).unwrap_or(u32::MAX),
+                u32::try_from(to.div_ceil(PAGE_SIZE)).unwrap_or(u32::MAX),
+            );
+            return None;
+        }
+        Some((limit - off).min(len as u64) as usize)
+    }
+
+    /// The bytes of a write of `len` at `off` the pager lets be written ([`Vmos::grant_gate`], `NeedGrant` when none are yet) and the room for them: a VMO that can be resized grows to hold the
+    /// end (`file_room`); `cap` is its size now. A frame of its own (KT13).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `off + len` was checked against the user limit by the caller
+    #[inline(never)]
+    fn allowed_room(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        (off, len, cap): (u64, usize, u64),
+        at: &mut FileAt,
+    ) -> Result<usize, VmoError> {
+        let Some(len) = self.grant_gate(id, (off, len), at) else {
+            return Err(VmoError::NeedGrant);
+        };
+        let end = off + len as u64;
+        if end > cap {
+            match self.file_room(jobs, id, end) {
+                Ok(()) => {}
+                Err(VmoError::OutOfRange) if off < cap => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(len)
+    }
+
+    /// The checks and the room of a stream write of `len` bytes at `off` (`None`: at the content size), the bytes of the whole write after it in `at.more`: where it begins, how many bytes fit and the
+    /// content size now. A file whose growth a pager allows (STR2) and whose end is past the limit answers `NeedGrant` (the range to ask for is in `at`), **before** anything is charged or grown; once
+    /// `at` says the pager refused, it takes the bytes the limit holds (`NeedGrant` again if none). A VMO that can be resized grows to hold the end; one that cannot takes the bytes that fit, and
+    /// `OutOfRange` if none do. A call that has moved on (an append whose end changed) forgets its plans. A frame of its own (KT13).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the end is checked with checked_add against the user limit
     #[inline(never)]
     fn write_prepare(
@@ -423,17 +514,11 @@ impl Vmos {
         if len == 0 {
             return Ok((off, 0, content));
         }
-        let end = off
-            .checked_add(len as u64)
+        off.checked_add(len as u64)
             .filter(|&e| e <= abi::user::TOP)
             .ok_or(VmoError::OutOfRange)?;
-        if end > cap {
-            match self.file_room(jobs, id, end) {
-                Ok(()) => {}
-                Err(VmoError::OutOfRange) if off < cap => {}
-                Err(e) => return Err(e),
-            }
-        }
+        // (STR2: the pager's allowance, then the growth: both read and made in this section, which also writes the bytes: a revoke cannot come between)
+        let len = self.allowed_room(jobs, id, (off, len, cap), at)?;
         let cap = self.file_check(id)?.0;
         let n = (cap.saturating_sub(off)).min(len as u64) as usize;
         if n == 0 {
@@ -455,7 +540,13 @@ impl Vmos {
         put: Put<'_>,
         at: &mut FileAt,
     ) -> Result<Option<(usize, u64)>, VmoError> {
-        let Put { off, data, now } = put;
+        let Put {
+            off,
+            data,
+            now,
+            more,
+        } = put;
+        at.more = more;
         let (off, n, content) = self.write_prepare(jobs, id, (off, data.len()), at)?;
         if n == 0 {
             return Ok(Some((0, off)));
@@ -613,6 +704,102 @@ impl Vmos {
         Ok(Some(n))
     }
 
+    /// The limit of VMO `id`'s growth (`None`: the VMO is gone or has no content size; `u64::MAX`: no pager allows its growth).
+    pub fn file_limit(&self, id: u64) -> Option<u64> {
+        self.vmo(id)?.file.as_deref().map(|f| f.limit)
+    }
+
+    /// The pager that allows VMO `id`'s growth, the key its requests carry and its object (`None`: no pager is named).
+    pub fn granter_of(&self, id: u64) -> Option<(u64, u64, Option<crate::object::ObjId>)> {
+        self.vmo(id)?
+            .file
+            .as_deref()?
+            .granter
+            .map(|t| (t.pager(), t.key, t.obj()))
+    }
+
+    /// Is a wait for the grant of page `page` of VMO `id` still needed: the limit is still at or below that page (the look under the pager's `OBJ`, in the family's section, that
+    /// makes a waiter's link and a grant's raise one event: no lost wake)? A VMO that is gone, or names no pager, needs nothing.
+    pub fn grant_still_needed(&self, id: u64, page: u64) -> bool {
+        self.vmo(id)
+            .and_then(|v| v.file.as_deref())
+            .is_some_and(|f| f.granter.is_some() && f.limit <= page.saturating_mul(PAGE_SIZE))
+    }
+
+    /// Name `pager` (its number, the object, and the key its requests carry) as the one that allows growth of the file VMO `id` (`pager_attach_grants`, STR2). The VMO must be ordinary,
+    /// resizable and have a content size; its limit becomes the content size rounded up to a page. The room for the note of its going is made here (`NoMemory`, nothing changed), as for a
+    /// pager VMO's. `Granted` if a pager is named already.
+    pub fn attach_grants(
+        &mut self,
+        id: u64,
+        (pager, obj): (u64, crate::object::ObjId),
+        key: u64,
+    ) -> Result<(), VmoError> {
+        let (_, resizable) = self.file_check(id)?;
+        let tag = PagerTag::new(pager, key, Some(obj)).ok_or(VmoError::OutOfRange)?;
+        {
+            let v = self.vmo(id).ok_or(VmoError::Gone)?;
+            let f = v.file.as_deref().ok_or(VmoError::NotFile)?;
+            if f.granter.is_some() {
+                return Err(VmoError::Granted);
+            }
+            if !resizable {
+                return Err(VmoError::NotResizable);
+            }
+        }
+        self.reserve_gone(1).map_err(|_| VmoError::NoMemory)?;
+        self.pager_vmos = self.pager_vmos.saturating_add(1);
+        if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
+            if let Some(f) = v.file.as_deref_mut() {
+                f.granter = Some(tag);
+                f.limit = f.content.next_multiple_of(PAGE_SIZE);
+            }
+        }
+        Ok(())
+    }
+
+    /// `pager_grant`: raise the limit of VMO `id`, whose granter is `pager`, to cover `[offset, offset + length)` (whole pages; a range already below the limit changes nothing). `BadState` for
+    /// an `offset` above the limit (a grant never covers a gap: the server took back what was there), `AccessDenied` for a VMO another pager allows, `NotFile` for one no pager does. The new limit.
+    pub fn grant_raise(
+        &mut self,
+        id: u64,
+        pager: u64,
+        offset: u64,
+        length: u64,
+    ) -> Result<u64, VmoError> {
+        let mut v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
+        let f = v.file.as_deref_mut().ok_or(VmoError::NotFile)?;
+        match f.granter {
+            Some(t) if t.pager() == pager => {}
+            Some(_) => return Err(VmoError::Granted),
+            None => return Err(VmoError::NotFile),
+        }
+        if offset > f.limit {
+            return Err(VmoError::NotSuppliable);
+        }
+        let end = offset
+            .checked_add(length)
+            .filter(|&e| e <= abi::user::TOP)
+            .ok_or(VmoError::OutOfRange)?;
+        f.limit = f.limit.max(end);
+        Ok(f.limit)
+    }
+
+    /// `pager_revoke`: lower the limit of VMO `id` to `offset` (whole pages), and no lower than the content size rounded up to a page, so the unused grant goes back; it never raises it, and never waits
+    /// for a writer: a write in the section that follows sees the new limit. The new limit. Errors as [`Vmos::grant_raise`]'s.
+    pub fn grant_revoke(&mut self, id: u64, pager: u64, offset: u64) -> Result<u64, VmoError> {
+        let mut v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
+        let f = v.file.as_deref_mut().ok_or(VmoError::NotFile)?;
+        match f.granter {
+            Some(t) if t.pager() == pager => {}
+            Some(_) => return Err(VmoError::Granted),
+            None => return Err(VmoError::NotFile),
+        }
+        let floor = f.content.next_multiple_of(PAGE_SIZE);
+        f.limit = f.limit.min(offset.max(floor));
+        Ok(f.limit)
+    }
+
     /// A new stream over VMO `id`, which has a content size (`NotFile` if not): its key. `flags` are `abi::stream`'s; the seek offset starts at `seek`. `NoMemory`, nothing made.
     pub fn stream_new(&mut self, id: u64, flags: u32, seek: u64) -> Result<u64, VmoError> {
         let rec = new_stream(flags, seek)?;
@@ -728,6 +915,7 @@ fn new_file(content: u64, now: u64) -> Result<crate::fbox::FBox<FileRec>, VmoErr
     crate::fbox::FBox::try_new_with(move || FileRec {
         content,
         limit: u64::MAX,
+        granter: None,
         modified_ns: now,
         gen: 0,
         append: crate::hold::HoldRec::new(),

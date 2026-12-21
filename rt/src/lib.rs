@@ -1848,6 +1848,48 @@ pub mod sys {
             ],
         )
     }
+    /// The stream writes waiting for a grant over the range fail with `status` (a write that has already moved bytes ends with them; STR2).
+    pub fn pager_fail_grant(pager: u64, vmo: u64, offset: u64, length: u64, status: i32) -> Ret {
+        syscall(
+            PAGER_FAIL_GRANT,
+            [
+                pager as usize,
+                vmo as usize,
+                offset as usize,
+                length as usize,
+                status as isize as usize,
+                0,
+            ],
+        )
+    }
+    /// Name `pager` as the grantor of `vmo`'s growth, with `key` in its GRANT requests (STR2): the file VMO (resizable, with a content size) gets a limit, and a stream write past it asks the pager.
+    pub fn pager_attach_grants(pager: u64, vmo: u64, key: u64) -> Ret {
+        syscall(
+            PAGER_ATTACH_GRANTS,
+            [pager as usize, vmo as usize, key as usize, 0, 0, 0],
+        )
+    }
+    /// Allow the file `vmo` to grow over `offset .. offset + length` (whole pages, `offset` at or below the limit): returns the new limit (a1); the writes waiting for it go on (STR2).
+    pub fn pager_grant(pager: u64, vmo: u64, offset: u64, length: u64) -> Ret {
+        syscall(
+            PAGER_GRANT,
+            [
+                pager as usize,
+                vmo as usize,
+                offset as usize,
+                length as usize,
+                0,
+                0,
+            ],
+        )
+    }
+    /// Take back the grant of `vmo` above `offset` (whole pages; never below the content size): returns the new limit (a1), never waits (STR2).
+    pub fn pager_revoke(pager: u64, vmo: u64, offset: u64) -> Ret {
+        syscall(
+            PAGER_REVOKE,
+            [pager as usize, vmo as usize, offset as usize, 0, 0, 0],
+        )
+    }
     /// The runs of dirty pages of `vmo` (a pager's) inside `offset .. offset + length`, written to `buffer` as `entries` pairs of little-endian words
     /// (byte offset, byte length) at most (T317): returns how many were written (a1) and how many there are (a2). A page in transit is not listed.
     pub fn pager_query_dirty(

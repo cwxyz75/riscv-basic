@@ -33,6 +33,9 @@ pub fn file_status(e: VmoError) -> Status {
         | VmoError::NotSuppliable
         | VmoError::NotCopyable
         | VmoError::NotCommitted
+        // (`NeedGrant` is the write's own carrier, which the kernel's loop takes before it maps a status; `Granted` is `pager_attach_grants`'s, mapped there)
+        | VmoError::NeedGrant
+        | VmoError::Granted
         | VmoError::Unclean => Status::BadState,
     }
 }

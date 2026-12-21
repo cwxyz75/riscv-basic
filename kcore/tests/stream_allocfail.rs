@@ -89,6 +89,7 @@ fn a_growing_write_is_made_or_refused_with_nothing_changed() {
                     off: Some(0),
                     data,
                     now: 2,
+                    more: 0,
                 };
                 if let Some(x) =
                     w.vmos

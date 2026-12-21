@@ -539,6 +539,10 @@ pub enum VmoError {
     Unclean,
     /// The VMO has no content size (a stream is made over a VMO that has one), or is not one that can have one (a pager's, a DMA, a LARGE VMO): STR1.
     NotFile,
+    /// A stream write needs the file's pager to allow growth past its limit (STR2): the range is in the call's `FileAt` (`FileAt::grant_need`), and the call waits for the pager.
+    NeedGrant,
+    /// The VMO already names a pager for its growth (`pager_attach_grants`), or names another one than the caller (STR2).
+    Granted,
 }
 
 /// What a walk through a family found.
@@ -8259,11 +8263,16 @@ impl Vmos {
     /// ends the waits for its pages BAD_HANDLE after the family's section (the room was made when the VMO was). A frame of its own (KT13).
     #[inline(never)]
     fn pager_vmo_left(&mut self, slot_i: usize) {
+        // (a file VMO a pager allows the growth of (STR2) leaves its note as a pager VMO does: its room was made at the attach)
         let gone = self
             .slots
             .get(slot_i)
             .and_then(|s| s.vmo.as_ref())
-            .and_then(|v| v.pager.map(|t| (v.uid, t.obj())));
+            .and_then(|v| {
+                v.pager
+                    .or_else(|| v.file.as_deref().and_then(|f| f.granter))
+                    .map(|t| (v.uid, t.obj()))
+            });
         if let Some((uid, obj)) = gone {
             self.pager_vmos = self.pager_vmos.saturating_sub(1);
             // (negative control `fault-aread-no-gone-note`: no note is left, and the waits for the VMO's pages are never ended)

@@ -68554,6 +68554,38 @@ pub fn app_main() -> i32 {
             stream_tests::a_stream_write_obeys_the_code_creation_policy,
         ),
         (
+            "a_write_past_the_grant_waits_for_the_server",
+            stream_tests::a_write_past_the_grant_waits_for_the_server,
+        ),
+        (
+            "a_failed_grant_ends_the_write_short",
+            stream_tests::a_failed_grant_ends_the_write_short,
+        ),
+        (
+            "a_server_that_dies_fails_the_waiting_write",
+            stream_tests::a_server_that_dies_fails_the_waiting_write,
+        ),
+        (
+            "an_interrupt_ends_a_wait_for_a_grant",
+            stream_tests::an_interrupt_ends_a_wait_for_a_grant,
+        ),
+        (
+            "a_revoke_then_a_grant_leaves_no_gap",
+            stream_tests::a_revoke_then_a_grant_leaves_no_gap,
+        ),
+        (
+            "a_servers_own_growth_ends_a_wait_for_a_grant",
+            stream_tests::a_servers_own_growth_ends_a_wait_for_a_grant,
+        ),
+        (
+            "a_grantor_is_never_a_swap_area",
+            stream_tests::a_grantor_is_never_a_swap_area,
+        ),
+        (
+            "a_thousand_small_appends_inside_one_grant_send_one_request",
+            stream_tests::a_thousand_small_appends_inside_one_grant_send_one_request,
+        ),
+        (
             "a_stream_refusal_for_quota_changes_nothing",
             stream_tests::a_stream_refusal_for_quota_changes_nothing,
         ),

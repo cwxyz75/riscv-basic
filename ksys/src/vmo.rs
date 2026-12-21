@@ -805,7 +805,9 @@ pub(crate) fn write_status(e: kcore::aspace::VmoError) -> Status {
         // (not reached: the store's `write` is not a file's)
         E::NotFile => Status::BadState,
         // (not reached: the store's write returns none of these; NO_MEMORY as before)
-        E::Fixed
+        E::NeedGrant
+        | E::Granted
+        | E::Fixed
         | E::NotResizable
         | E::JobMismatch
         | E::HasChildren
@@ -837,6 +839,8 @@ pub(crate) fn read_status(e: kcore::aspace::VmoError) -> Status {
         | E::NotCommitted
         | E::ReadOnly
         | E::NotFile
+        | E::NeedGrant
+        | E::Granted
         | E::Unclean => Status::InvalidArgs,
     }
 }
