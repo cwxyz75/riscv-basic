@@ -721,19 +721,19 @@ pub fn an_appender_whose_source_page_never_comes_stops_nobody() -> Outcome {
 
 static PRIO_DONE: AtomicU32 = AtomicU32::new(0);
 
-/// The holder: priority 5, one append of 8 MiB (eight buffers of the same 1 MiB).
+/// The holder: priority 5, one append of 24 MiB (twenty-four buffers of the same 1 MiB: long enough to be seen at one hart).
 extern "C" fn low_holder(_: usize) -> ! {
     let _ = sys::thread_set_sched(0, 5, 0);
     let s = APP_STREAM.load(Ordering::SeqCst);
     let buf = APP_BUF.load(Ordering::SeqCst);
-    let mut iov = [0u64; 16];
-    for i in 0..8 {
+    let mut iov = [0u64; 48];
+    for i in 0..24 {
         iov[2 * i] = buf;
         iov[2 * i + 1] = 1 << 20;
     }
-    let args = [ast::ARGS_V1, iov.as_ptr() as u64, 8, 0];
+    let args = [ast::ARGS_V1, iov.as_ptr() as u64, 24, 0];
     let r = sys::stream_writev(s, args.as_ptr(), 32);
-    if r.status != 0 || r.a1 != 8 << 20 {
+    if r.status != 0 || r.a1 != 24 << 20 {
         APP_ERR.store(1, Ordering::SeqCst);
     }
     PRIO_DONE.store(1, Ordering::SeqCst);
@@ -760,6 +760,8 @@ extern "C" fn waiter(_: usize) -> ! {
 /// A holder at priority 5 runs at the priority of the best of three waiters (10, 15 and 40, the best the third to come): the lend goes through the first waiter's one edge at the best
 /// priority waiting, and the holder is seen at 40 while the others wait.
 pub fn a_low_holder_runs_at_the_third_waiters_priority() -> Outcome {
+    // (above every waiter, so that at one hart the sampling goes on while the holder runs)
+    let _ = sys::thread_set_sched(0, 60, 0);
     let v = file(1, true, 0)?;
     APP_BUF.store(buf_map(1 << 20, b'L')? as u64, Ordering::SeqCst);
     APP_ERR.store(0, Ordering::SeqCst);
@@ -792,6 +794,7 @@ pub fn a_low_holder_runs_at_the_third_waiters_priority() -> Outcome {
         wait_signal(t, sig::TERMINATED, 60_000, "a waiter ended")?;
         sys::handle_close(t);
     }
+    let _ = sys::thread_set_sched(0, 10, 0);
     ensure_eq!(APP_ERR.load(Ordering::SeqCst), 0, "a call failed");
     ensure!(
         peak >= 40,
@@ -887,7 +890,7 @@ pub fn a_stream_refusal_for_quota_changes_nothing() -> Outcome {
         "a stream the job cannot pay for"
     );
     // (a job with two pages: the VMO is one, and a growth to three is refused)
-    let two = job(root, u64::MAX, u64::MAX, 2)?;
+    let two = job_kb(root, u64::MAX, u64::MAX, 2, u64::MAX)?;
     let g = ok(
         sys::vmo_create_flags(1, two, rt::abi::vmo_flags::RESIZABLE),
         "a VMO in the two-page job",

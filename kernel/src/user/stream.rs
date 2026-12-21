@@ -772,6 +772,8 @@ fn gather_waiting(
     loop {
         match gather(cell, vec, target, out) {
             None => return Ok(()),
+            // (a bad buffer after good ones: the good bytes are the write, and the call ends with them: partial success)
+            Some(UserErr::Status(_)) if !out.is_empty() => return Ok(()),
             Some(UserErr::Status(s)) => return Err(s),
             Some(UserErr::Need(n)) => {
                 crate::vmofam::put_need(n);
