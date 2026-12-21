@@ -114,9 +114,23 @@ pub(crate) type BufferSlot = Option<FBox<Buffers>>;
 
 /// Run `f` with the calling thread's buffers (fresh ones for a thread that has none to keep, or for a call inside `f`).
 fn with_buffers<R>(f: impl FnOnce(&mut Buffers) -> Result<R, FsError>) -> Result<R, FsError> {
+    with_buffers_or(|| {}, f)
+}
+
+/// [`with_buffers`], running `refused` first when there is no room for the buffers (a caller that holds a handle closes it there).
+fn with_buffers_or<R>(
+    refused: impl FnOnce(),
+    f: impl FnOnce(&mut Buffers) -> Result<R, FsError>,
+) -> Result<R, FsError> {
     let mut b = match crate::heap::take_buffers() {
         Some(b) => b,
-        None => FBox::try_new(Buffers::default())?,
+        None => match FBox::try_new(Buffers::default()) {
+            Ok(b) => b,
+            Err(e) => {
+                refused();
+                return Err(e.into());
+            }
+        },
     };
     let r = f(&mut b);
     crate::heap::put_buffers(b);
@@ -286,7 +300,12 @@ impl Fs {
         take: impl FnOnce(Reply<'_>, Option<u64>) -> R,
     ) -> Result<R, FsError> {
         let txid = self.next_txid();
-        with_buffers(|buffers| {
+        let close_send = || {
+            if let Some(h) = send {
+                sys::handle_close(h);
+            }
+        };
+        with_buffers_or(close_send, |buffers| {
             Request {
                 txid,
                 op,

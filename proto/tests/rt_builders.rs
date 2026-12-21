@@ -129,3 +129,37 @@ fn a_message_that_cannot_be_extended_is_copied_as_it_is() {
     );
     assert!(s.refusals > 0, "{s:?}");
 }
+
+#[test]
+fn a_split_startup_message_with_a_role_added_is_all_or_nothing() {
+    // strings over the inline limit travel in a VMO: the head alone is the message, and the strings' handle is the last of the message's
+    let big = vec![b'x'; proto::startup::INLINE_STRINGS + 10];
+    let s = Startup::of(&[&big[..]], &[(Role::Stdout, 0)]).unwrap();
+    let (head, hs) = match s.encode_with_handles(1).unwrap() {
+        proto::startup::Encoded::Split { head, .. } => (head, [10u64, 11]),
+        proto::startup::Encoded::Inline(_) => panic!("expected a split message"),
+    };
+    let (b, h) = with_role_handle(&head, &hs, Role::Debug, || Some(99)).unwrap();
+    assert_eq!(&h[..], &[10, 11, 99]);
+    assert_eq!(
+        Startup::decode_head(&b, 3).unwrap().handle_of(Role::Debug),
+        Some(2)
+    );
+    let mut leaked = 0;
+    let st = sweep_eq(
+        || (),
+        |_| {
+            let mut mine = 0;
+            let r = with_role_handle(&head, &hs, Role::Debug, || {
+                mine += 1;
+                Some(99)
+            });
+            if r.is_err() {
+                leaked += mine;
+            }
+            r.map(|_| ())
+        },
+        |_| (),
+    );
+    assert!(st.refusals > 0 && leaked == 0, "{st:?} {leaked}");
+}

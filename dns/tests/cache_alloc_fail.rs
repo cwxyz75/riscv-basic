@@ -14,6 +14,12 @@ fn state(c: &Cache) -> (usize, Vec<Option<[u8; 4]>>) {
     (c.len(), NAMES.iter().map(|n| c.peek(n, 1)).collect())
 }
 
+/// A refusal must leave the expiry order as it was too: at a far-future time everything expires, and nothing may be left over or missing.
+fn expiry_is_whole(mut c: Cache) {
+    let _ = c.first(b"a.test", u64::MAX / 2);
+    assert_eq!(c.len(), 0, "an expiry row was left over or missing");
+}
+
 fn small() -> Cache {
     let mut c = Cache::new();
     c.put(b"a.test", &[[1, 1, 1, 1]], 100, 0).unwrap();
@@ -86,4 +92,23 @@ fn a_lookup_and_an_expiry_allocate_nothing() {
         (None, 1),
         "a expired (its TTL was 100 s), b stays"
     );
+}
+
+#[test]
+fn a_refused_put_leaves_the_expiry_order_whole() {
+    // every allocation from the first fails: the put is refused, and at a far time the cache empties completely
+    let mut c = small();
+    failalloc::start(1);
+    failalloc::set_persist(true);
+    failalloc::arm();
+    let r = c.put(b"a.test", &[[5, 5, 5, 5]], 300, 0);
+    failalloc::disarm();
+    failalloc::set_persist(false);
+    assert!(r.is_err());
+    assert_eq!(
+        c.peek(b"a.test", 1),
+        Some([1, 1, 1, 1]),
+        "the old answer stays"
+    );
+    expiry_is_whole(c);
 }

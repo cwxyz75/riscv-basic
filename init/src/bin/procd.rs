@@ -31,6 +31,7 @@ extern crate alloc;
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use falloc::OrAbort;
 use proto::file::{self, flags, op, rights as pr, status};
 use proto::startup::Role;
 use rt::abi::signals;
@@ -806,7 +807,7 @@ pub fn app_main() -> i32 {
         job: env.handle(Role::Job),
         memd: env
             .handle(Role::ServiceMemd)
-            .and_then(|ch| Backend::new(ch, 1, 256).ok()),
+            .map(|ch| Backend::new(ch, 1, 256).or_abort("the memd backend")),
         memd_figures: None,
         memd_waiters: BTreeMap::new(),
         ctl,

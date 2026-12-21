@@ -104,7 +104,7 @@ pub fn spawn_exact(image: &[u8], startup: &[u8], handles: &[u64]) -> Result<u64,
 
 /// The startup message and handles with a duplicate of this process's debug resource added (HD4), if it has one and the message is one it can
 /// extend (`proto::startup::with_role_handle`, which is host-tested under the failing allocator); otherwise copies of the ones given. The handles are consumed
-/// either way, as `spawn` consumes them: closed here if the copies cannot be made (`TooBig`).
+/// either way, as `spawn` consumes them: closed here if the copies cannot be made (`Sys(NO_MEMORY)`).
 fn with_debug(
     startup: &[u8],
     handles: &[u64],
@@ -124,7 +124,7 @@ fn with_debug(
         for &h in handles {
             sys::handle_close(h);
         }
-        SpawnError::TooBig
+        SpawnError::Sys(abi::status::Status::NoMemory.code())
     })
 }
 
