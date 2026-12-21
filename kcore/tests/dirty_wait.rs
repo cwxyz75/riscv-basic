@@ -9,7 +9,7 @@
 //! Scenarios (5) and (6): the wake is **deferred** to another thread (the memory worker's `DIRTY_WORK`: the credit is made where the page came back, the wake later), for one page with two writers and
 //! for two pages of three. The stack of levels owed a wake itself (`Jobs::dirty_wake_push` and `dirty_wake_pop`) is not modelled: it is covered by the census boot and the review.
 //!
-//! Negative controls (each must FAIL): `fault-dirty-defer-drop` (the deferred wake is never run), `fault-dirty-link-after-look` (the writer looks at the count before it raises the word the credits read: a lost wake) and
+//! Negative controls (each must FAIL): `fault-dirty-defer-drop` (a **harness self-check**, not a mutation of kernel code: the deferred wake is never run, which the scenarios must notice), `fault-dirty-link-after-look` (the writer looks at the count before it raises the word the credits read: a lost wake) and
 //! `fault-dirty-wake-all` (a wake that wakes every writer: more wakes than pages).
 //!
 //!   RUSTFLAGS="--cfg loom"    cargo test -p kcore --release --test dirty_wait --target-dir target/loom
@@ -181,15 +181,22 @@ impl World {
         }
     }
 
-    /// One page written back, the wake **deferred** (the kernel's `Session::end` leaves it to the memory worker): the credit is made where the page came back, the wake is another thread's,
-    /// which runs whenever it likes against the writers' links, looks and sleeps.
-    fn clean_deferred(self: &Arc<World>) {
+    /// One page written back, the wake **deferred** (the kernel's `Session::end` leaves it to the memory worker): the credit is made where the page came back, and the wake is another thread's
+    /// (`spawn`: returned, to be joined at the end of the test, so that it runs whenever it likes against the writers' links, looks and sleeps and the next credit), or, with `spawn` false,
+    /// the caller's own (a later credit's wake that finds the first still to run).
+    fn clean_deferred(self: &Arc<World>, spawn: bool) -> Option<thread::JoinHandle<()>> {
         self.room.fetch_add(1, Ordering::SeqCst);
         let emptied = self.level.paid.fetch_sub(1, Ordering::SeqCst) == 1;
         self.credited.fetch_add(1, Ordering::SeqCst);
-        if self.level.credited(1, emptied) && !cfg!(feature = "fault-dirty-defer-drop") {
+        if !self.level.credited(1, emptied) || cfg!(feature = "fault-dirty-defer-drop") {
+            return None;
+        }
+        if spawn {
             let w = self.clone();
-            thread::spawn(move || w.wake_loop()).join().unwrap();
+            Some(thread::spawn(move || w.wake_loop()))
+        } else {
+            self.wake_loop();
+            None
         }
     }
 
@@ -328,9 +335,10 @@ fn a_wake_left_to_another_thread_is_never_lost() {
             thread::spawn(move || w.writer(2))
         };
         // (the test's own thread is the cleaner: loom allows four threads, and the wake's is the fourth)
-        w.clean_deferred();
+        let d = w.clean_deferred(true);
         a.join().unwrap();
         b.join().unwrap();
+        d.map(|d| d.join().unwrap());
         w.check(1, 1, false);
     });
 }
@@ -347,10 +355,12 @@ fn two_pages_whose_wakes_are_left_to_another_thread_serve_two_writers() {
             let w = w.clone();
             thread::spawn(move || w.writer(2))
         };
-        w.clean_deferred();
-        w.clean_deferred();
+        // (the first page's wake is a thread of its own; the second page's wake is made here, while the first may not have run yet)
+        let d = w.clean_deferred(true);
+        w.clean_deferred(false);
         a.join().unwrap();
         b.join().unwrap();
+        d.map(|d| d.join().unwrap());
         w.check(2, 0, true);
     });
 }

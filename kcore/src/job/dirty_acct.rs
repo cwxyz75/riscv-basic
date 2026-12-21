@@ -82,6 +82,16 @@ impl Jobs {
     /// [`Jobs::dirty_sub`] for pages whose charge **moved to job `to`** (a repay to the VMO's job, a move to another writer): the count falls all the way up, but the levels at and above the common
     /// ancestor of the two jobs are not credited (no room came back there: nothing of theirs is woken for it).
     pub fn dirty_sub_to(&self, id: JobId, uid: u64, n: u64, to: Option<JobId>) {
+        self.dirty_sub_core(id, uid, n, (to, false));
+    }
+
+    /// [`Jobs::dirty_sub`] for the pages of a VMO that **ends** (its drain): every writer linked at each level is owed a wake, not as many as pages came back, because a writer that picked this VMO
+    /// and was ended by its end (BAD_HANDLE) sleeps for this credit alone, and a first-come-first-served wake of fewer might pass it by.
+    pub fn dirty_sub_ending(&self, id: JobId, uid: u64, n: u64) {
+        self.dirty_sub_core(id, uid, n, (None, true));
+    }
+
+    fn dirty_sub_core(&self, id: JobId, uid: u64, n: u64, (to, all): (Option<JobId>, bool)) {
         if n == 0 {
             return;
         }
@@ -104,7 +114,9 @@ impl Jobs {
                 credit = false;
             }
             // (a count that reaches 0 wakes every writer even where no room came: none has a page left to wait for, and each finds QUOTA at its next look)
-            if (credit || now == 0) && l.credited(if credit { n } else { 0 }, now == 0) {
+            if (credit || now == 0 || all)
+                && l.credited(if credit { n } else { 0 }, now == 0 || all)
+            {
                 self.dirty_wake_push(c);
             }
             cur = self.0.heads.parent(JobId(c)).map(JobId::index);

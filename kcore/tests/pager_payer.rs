@@ -807,3 +807,36 @@ fn a_count_that_reaches_0_wakes_everyone_even_where_no_room_came() {
     );
     assert!(w.jobs.dirty_wake_pending(), "and the level is on the stack");
 }
+
+/// STR6 second re-review F1: the credit of a VMO that **ends** (`Jobs::dirty_sub_ending`, which the drains' runs call) owes a wake to every writer linked at each level it credits, though the count
+/// stays above 0: a writer that picked the VMO and was ended by its end (BAD_HANDLE) sleeps for this credit alone, and a first-come-first-served wake of fewer than the writers waiting might pass it
+/// by. An ordinary credit of the same page owes one.
+///
+/// Mutation check: make `dirty_sub_ending` call `dirty_sub_to` and the first assertion fails.
+#[test]
+fn the_end_of_a_vmo_owes_a_wake_to_every_writer_waiting() {
+    let mut w = clean_file([Limits::UNLIMITED; 3], 4);
+    w.put(1, Some(PAGE + 5), &[9; 10]).unwrap();
+    w.put(2, Some(2 * PAGE), &[9; 10]).unwrap();
+    let uid = w.jobs.dirty_entries(w.who[1])[0].0;
+    wait_at(&w, JobId::ROOT);
+    wait_at(&w, JobId::ROOT);
+    w.jobs.dirty_sub_ending(w.who[1], uid, 1);
+    assert_eq!(
+        w.jobs.dirty_paid(JobId::ROOT),
+        1,
+        "a page is left: the count is not 0"
+    );
+    assert_eq!(
+        owed(&w, JobId::ROOT).0,
+        kcore::dirty::EVERYONE,
+        "the end of a VMO owes every writer a wake, not as many as pages"
+    );
+    while w.jobs.dirty_wake_pop().is_some() {}
+    w.jobs.dirty_with(JobId::ROOT, |l, _| {
+        l.owed.store(0, std::sync::atomic::Ordering::SeqCst)
+    });
+    let uid2 = w.jobs.dirty_entries(w.who[2])[0].0;
+    w.jobs.dirty_sub(w.who[2], uid2, 1);
+    assert_eq!(w.jobs.dirty_paid(JobId::ROOT), 0);
+}

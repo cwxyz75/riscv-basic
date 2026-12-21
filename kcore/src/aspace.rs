@@ -3450,7 +3450,7 @@ impl Vmos {
         let mut elsewhere = 0u64;
         {
             let l = jobs.ledger();
-            let mut run = payer::DirtyRun::new();
+            let mut run = payer::DirtyRun::ending();
             committed.drain_payers(
                 |who| {
                     run.give(l, who, uid);
@@ -8785,7 +8785,7 @@ impl Vmos {
         (budget, uid): (usize, u64),
     ) -> (u64, u64) {
         let (mut n, mut freed, mut elsewhere) = (0usize, 0u64, 0u64);
-        let mut run = payer::DirtyRun::new();
+        let mut run = payer::DirtyRun::ending();
         while n < budget {
             let Some((pg, _)) = committed.next_entry_at_or_after(0) else {
                 break;

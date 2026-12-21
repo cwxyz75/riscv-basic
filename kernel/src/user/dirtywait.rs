@@ -118,20 +118,7 @@ impl DirtyWait {
                 .jobs()
                 .dirty_pick(level, tried.get(..n).unwrap_or(&[]));
             let Some((id, uid)) = pick else {
-                return match kcore::dirty::none_found(self.node.is_woken(), n, ended) {
-                    kcore::dirty::NoPick::Woken => self.woken(level),
-                    kcore::dirty::NoPick::Quota => {
-                        self.leave();
-                        Next::Fail(Status::Quota)
-                    }
-                    // (the credit that follows is certain: the writer sleeps for it alone)
-                    kcore::dirty::NoPick::Sleep => {
-                        match super::pagers::pager_wait_writeback(None, &self.node) {
-                            super::pagers::WbEnd::Woken => self.woken(level),
-                            _ => self.stopped(),
-                        }
-                    }
-                };
+                return self.none_left(level, (n, ended));
             };
             let r = super::pagers::pager_wait_writeback(
                 Some(kcore::aspace::VmoRef { id, uid }),
@@ -150,13 +137,7 @@ impl DirtyWait {
                             *slot = uid;
                             n = n.saturating_add(1);
                         }
-                        None => {
-                            if self.node.is_woken() {
-                                return self.woken(level);
-                            }
-                            self.leave();
-                            return Next::Fail(Status::Quota);
-                        }
+                        None => return self.none_left(level, (tried.len(), ended)),
                     }
                 }
                 super::pagers::WbEnd::Pager(s) => {
@@ -164,6 +145,25 @@ impl DirtyWait {
                     return Next::Fail(s);
                 }
                 super::pagers::WbEnd::Stopped => return self.stopped(),
+            }
+        }
+    }
+
+    /// No VMO is left to ask (`tried` set aside, `ended` of them a VMO that ended): the wake that came, QUOTA, or a sleep for the credit that is certain. A frame of its own (KT13).
+    #[inline(never)]
+    fn none_left(&mut self, level: JobId, (tried, ended): (usize, bool)) -> Next {
+        match kcore::dirty::none_found(self.node.is_woken(), tried, ended) {
+            kcore::dirty::NoPick::Woken => self.woken(level),
+            kcore::dirty::NoPick::Quota => {
+                self.leave();
+                Next::Fail(Status::Quota)
+            }
+            // (the credit that follows is certain: the writer sleeps for it alone)
+            kcore::dirty::NoPick::Sleep => {
+                match super::pagers::pager_wait_writeback(None, &self.node) {
+                    super::pagers::WbEnd::Woken => self.woken(level),
+                    _ => self.stopped(),
+                }
             }
         }
     }
