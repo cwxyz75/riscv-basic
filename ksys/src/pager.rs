@@ -693,7 +693,8 @@ pub struct SupplyProgress {
 pub enum SupplyOutcome {
     /// A batch moved, more are to come.
     More,
-    /// The destination is held by another call after pages moved (NR3): its fence need is posted; the caller ends the section, waits for that holder with no lock
+    /// The next source page is out on swap and the destination lacks it (T389): the swap read's need is posted (`NeedKind::Page`); the caller ends the section, waits for the page and steps again.
+    /// Or, as below, the destination is held by another call after pages moved (NR3): its fence need is posted; the caller ends the section, waits for that holder with no lock
     /// held (`user::fence::wait`) and steps again, which resumes from the pages moved (the source's mark stays up: the supply is still in progress).
     Wait,
     /// The supply is over, with the call's answer. The source's mark is still up: the caller ends it (`pager_supply_end`) after the last `Ending`.
@@ -726,6 +727,8 @@ pub fn pager_supply_step<M: PhysMem>(
             mem.fam(call.vmo).vmos.post_for_call(call.vmo.id);
             SupplyOutcome::Wait
         }
+        // (T389: the next page is a source page out on swap that the destination lacks: its swap read's need is posted, and the call waits for the page, as a call waits for a page it needs, and goes on)
+        kcore::vmofam::SupplyStep::Swap => SupplyOutcome::Wait,
         kcore::vmofam::SupplyStep::Done(Ok(())) => SupplyOutcome::Done(Ok(())),
         kcore::vmofam::SupplyStep::Done(Err((n, e))) => {
             // (refused before any page moved, by a holder of the destination: nothing changed, so the call waits for it, lending, and is made again,
@@ -1866,8 +1869,10 @@ fn area_read_step<M: PhysMem, E: Env + ?Sized>(
 ) -> FlushStep {
     let mut claimed = None;
     let mut wprio = 0u8;
+    let mut run = 1u32;
     env.list(&mut p.waiters, &mut |w| {
         claimed = kcore::pager::claim(w);
+        run = kcore::pager::sending_run(w);
         // (the claimed waiter's, and the best of every waiter linked: the waiters linked before the area was marked are not seen by `starved_raise`)
         wprio = if cfg!(feature = "fault-starved-no-best") {
             kcore::pager::sending_prio(w)
@@ -1894,6 +1899,10 @@ fn area_read_step<M: PhysMem, E: Env + ?Sized>(
         read_begin(mem, p, vmo, page, prio)
     };
     let done = matches!(began, Began::Done | Began::Ended(_));
+    // (T389: a call that needs a run of pages out on swap (a supply of a source) has the reads of the run begun with the first, as far as the window and the frames go)
+    if matches!(began, Began::Done) && run > 1 && vmo != kcore::swap::ROOM_VMO {
+        read_ahead(mem, p, (vmo, page), run);
+    }
     env.list(&mut p.waiters, &mut |w| {
         let _ = kcore::pager::claim_done(w, (vmo, page), done);
     });
@@ -1903,6 +1912,44 @@ fn area_read_step<M: PhysMem, E: Env + ?Sized>(
         Began::Done => FlushStep::Again,
         Began::NoWindow => FlushStep::Done,
         Began::NoFrame(writes) => FlushStep::Starved { vmo, page, writes },
+    }
+}
+
+/// The most pages after the first that `read_ahead` looks at: a bounded look (KW1), the window's size at its largest, a few times over for the pages that are not out on swap.
+const READ_AHEAD_LOOK: u64 = 4 * kcore::swap::WINDOW_MAX as u64;
+
+/// The reads of the pages after `page` of a run of `run` that a waiter needs (T389: `pager_supply`'s source), begun as `read_begin` begins the first: the pages of
+/// `vmo` that are out on this area's slots and have no read in flight. It stops at the first page that finds no window page, no frame or a dead area (the waiter's
+/// own read has marked starvation if it must: these are not waited for, and the call asks for what is left when it goes on). A frame of its own (KT13).
+#[inline(never)]
+fn read_ahead<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    p: &mut ipc::PagerObj,
+    (vmo, page): (kcore::aspace::VmoRef, u64),
+    run: u32,
+) {
+    let pager = u32::try_from(p.id).unwrap_or(0);
+    let Some(area) = p.area.as_deref_mut() else {
+        return;
+    };
+    let last = u64::from(run)
+        .min(READ_AHEAD_LOOK.saturating_add(1))
+        .saturating_sub(1);
+    for k in 1..=last {
+        let need = PagerNeed {
+            pager,
+            vmo,
+            page: page.saturating_add(k),
+            pages: 1,
+        };
+        match kcore::swap::in_begin(mem, area, need) {
+            kcore::swap::Fetch::Started(_)
+            | kcore::swap::Fetch::Joined
+            | kcore::swap::Fetch::Gone => {}
+            kcore::swap::Fetch::Dead
+            | kcore::swap::Fetch::NoWindow
+            | kcore::swap::Fetch::NoFrame => return,
+        }
     }
 }
 

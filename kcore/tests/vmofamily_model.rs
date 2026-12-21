@@ -1259,12 +1259,17 @@ fn a_files_outside_counts_equal_a_recount_of_its_holders() {
         // (views and streams: what each was counted with)
         let mut holds: Vec<Hold> = Vec::new();
         let mut children: Vec<(u64, bool)> = Vec::new();
+        // (T390: VMOs the file does not count: copies not made from a view, their SNAPSHOTs, and PRIVATE grandchildren of counted copies)
+        let mut plain: Vec<u64> = Vec::new();
+        // (counted copies whose handle was released while a descendant (a PRIVATE grandchild, a SNAPSHOT's node) keeps them alive: they hold the file until their last reference goes)
+        let mut zombies: Vec<(u64, bool)> = Vec::new();
         for step in 0..400 {
             let ctx = format!("seed {seed} step {step}");
             let before = vmos.file_outside(file.id).unwrap();
             let s = rng.below(WIN);
             let n = 1 + rng.below((WIN - s).min(6));
-            match rng.below(13) {
+            let arm = rng.below(18);
+            match arm {
                 0 if holds.len() < 12 => {
                     let h = Hold {
                         exec: rng.chance(30),
@@ -1346,14 +1351,97 @@ fn a_files_outside_counts_equal_a_recount_of_its_holders() {
                             assert!(vmos.child_outside(c.id, file.id, exec), "{ctx}");
                             assert!(!vmos.child_outside(c.id, file.id, exec), "{ctx}: once");
                             children.push((c.id, exec));
+                        } else if plain.len() < 6 {
+                            plain.push(c.id);
                         } else {
                             vmos.release(&mut mm, &mut jobs, c.id).unwrap();
                         }
                     }
                 }
-                8 if !children.is_empty() => {
-                    let (c, _) = children.swap_remove(rng.below(children.len() as u64) as usize);
+                // (T390: a SNAPSHOT of a copy counted in the file: the child shows the file's pages through the node put over the copy, so it is counted in the same file with the
+                // same EXECUTE bit, in the attach, and it outlives the copy or is outlived by it; a merge of the node counts nothing. The kernel's fork does this to every private
+                // mapping of a view)
+                13 if !children.is_empty() && children.len() < 10 && vmos.reserve_n(2).is_ok() => {
+                    let (src, exec) = children[rng.below(children.len() as u64) as usize];
+                    if let Ok(c) = vmos.child_prepare(
+                        &mut jobs,
+                        src,
+                        0,
+                        VPAGES,
+                        job,
+                        ChildMode::Snapshot,
+                        vmos.host_uids(2),
+                    ) {
+                        vmos.child_stage(&mut mm, &mut jobs, (c.id, src), (0, VPAGES));
+                        vmos.child_settle(&mut mm, &mut jobs, (c.id, src), (0, VPAGES));
+                        vmos.child_attach(&mut jobs, c.id, src, 0, VPAGES, ChildMode::Snapshot);
+                        vmos.snapshot_fence(src, c.id);
+                        let (sr, cr) = (vmos.vr(src), vmos.vr(c.id));
+                        vmos.snapshot_unfence(&mut mm, &mut jobs, sr, cr);
+                        children.push((c.id, exec));
+                    }
+                }
+                // (a SNAPSHOT of a copy the file does not count is not counted: nothing is made of what the source's own count was not)
+                14 if !plain.is_empty() && plain.len() < 8 && vmos.reserve_n(2).is_ok() => {
+                    let src = plain[rng.below(plain.len() as u64) as usize];
+                    if let Ok(c) = vmos.child_prepare(
+                        &mut jobs,
+                        src,
+                        0,
+                        VPAGES,
+                        job,
+                        ChildMode::Snapshot,
+                        vmos.host_uids(2),
+                    ) {
+                        vmos.child_stage(&mut mm, &mut jobs, (c.id, src), (0, VPAGES));
+                        vmos.child_settle(&mut mm, &mut jobs, (c.id, src), (0, VPAGES));
+                        vmos.child_attach(&mut jobs, c.id, src, 0, VPAGES, ChildMode::Snapshot);
+                        vmos.snapshot_fence(src, c.id);
+                        let (sr, cr) = (vmos.vr(src), vmos.vr(c.id));
+                        vmos.snapshot_unfence(&mut mm, &mut jobs, sr, cr);
+                        plain.push(c.id);
+                    }
+                }
+                // (a write to a copy or a snapshot: a page of its own, so that the next SNAPSHOT takes the shallow plan or makes a hidden node, and a release merges one)
+                15 if !children.is_empty() || !plain.is_empty() => {
+                    let all = children.len() + plain.len();
+                    let i = rng.below(all as u64) as usize;
+                    let id = children
+                        .get(i)
+                        .map_or_else(|| plain[i - children.len()], |c| c.0);
+                    let _ = vmos.write(
+                        &mut mm,
+                        &mut jobs,
+                        id,
+                        rng.below(VPAGES) * PAGE,
+                        &[step as u8],
+                    );
+                }
+                // (a PRIVATE grandchild of a counted copy or snapshot: it keeps its parent alive and is not counted itself)
+                16 if !children.is_empty() && plain.len() < 8 && vmos.reserve_n(2).is_ok() => {
+                    let (src, _) = children[rng.below(children.len() as u64) as usize];
+                    if let Ok(c) = vmos.child_prepare(
+                        &mut jobs,
+                        src,
+                        0,
+                        VPAGES,
+                        job,
+                        ChildMode::Private,
+                        vmos.host_uids(1),
+                    ) {
+                        vmos.child_attach(&mut jobs, c.id, src, 0, VPAGES, ChildMode::Private);
+                        plain.push(c.id);
+                    }
+                }
+                17 if !plain.is_empty() => {
+                    let c = plain.swap_remove(rng.below(plain.len() as u64) as usize);
                     vmos.release(&mut mm, &mut jobs, c).unwrap();
+                    while vmos.drain_dying(&mut mm, &mut jobs, 16) {}
+                }
+                8 if !children.is_empty() => {
+                    let (c, x) = children.swap_remove(rng.below(children.len() as u64) as usize);
+                    vmos.release(&mut mm, &mut jobs, c).unwrap();
+                    zombies.push((c, x));
                     while vmos.drain_dying(&mut mm, &mut jobs, 16) {}
                 }
                 9 | 10 if step > 20 => {
@@ -1384,7 +1472,11 @@ fn a_files_outside_counts_equal_a_recount_of_its_holders() {
                     }
                     a.unmap_range(&mut mm, &mut vmos, &mut jobs, BASE, WIN * PAGE)
                         .unwrap();
-                    for (c, _) in children.drain(..) {
+                    for (c, x) in children.drain(..) {
+                        vmos.release(&mut mm, &mut jobs, c).unwrap();
+                        zombies.push((c, x));
+                    }
+                    for c in plain.drain(..) {
                         vmos.release(&mut mm, &mut jobs, c).unwrap();
                     }
                     while vmos.drain_dying(&mut mm, &mut jobs, 16) {}
@@ -1408,6 +1500,11 @@ fn a_files_outside_counts_equal_a_recount_of_its_holders() {
                 wr += u32::from(r.perms.write);
             }
             for (_, exec) in &children {
+                out += 1;
+                ex += u32::from(*exec);
+            }
+            zombies.retain(|(c, _)| vmos.job_of(*c).is_some());
+            for (_, exec) in &zombies {
                 out += 1;
                 ex += u32::from(*exec);
             }
@@ -1470,20 +1567,52 @@ fn a_files_outside_counts_equal_a_recount_of_its_holders() {
         }
         a.unmap_range(&mut mm, &mut vmos, &mut jobs, BASE, WIN * PAGE)
             .unwrap();
-        for (c, _) in children.drain(..) {
-            vmos.release(&mut mm, &mut jobs, c).unwrap();
-        }
-        while vmos.drain_dying(&mut mm, &mut jobs, 16) {}
-        assert_eq!(
-            vmos.file_counts(file.id),
-            Some((0, 0, 0)),
-            "seed {seed}: all given back"
-        );
         if let Some(m) = maker {
             vmos.file_unclaim(file.id, Some(m));
         }
-        assert!(vmos.take_holders().is_none());
-        vmos.release(&mut mm, &mut jobs, file.id).unwrap();
+        // (T390: in a third of the seeds the file's own handle goes first, while its copies and their snapshots live on; each release then leaves the counts equal to a recount of
+        // what is left, in the order the list has, and the file goes with the last of them)
+        let file_first = seed % 3 == 0;
+        if file_first {
+            vmos.release(&mut mm, &mut jobs, file.id).unwrap();
+            while vmos.drain_dying(&mut mm, &mut jobs, 16) {}
+        }
+        for c in plain.drain(..) {
+            vmos.release(&mut mm, &mut jobs, c).unwrap();
+        }
+        zombies.retain(|(z, _)| vmos.job_of(*z).is_some());
+        while let Some((c, x)) = children.pop() {
+            vmos.release(&mut mm, &mut jobs, c).unwrap();
+            zombies.push((c, x));
+            while vmos.drain_dying(&mut mm, &mut jobs, 16) {}
+            zombies.retain(|(z, _)| vmos.job_of(*z).is_some());
+            if file_first && (!children.is_empty() || !zombies.is_empty()) {
+                let (ex, n) = children
+                    .iter()
+                    .chain(zombies.iter())
+                    .fold((0, 0), |(e, n), (_, x)| (e + u32::from(*x), n + 1));
+                assert_eq!(
+                    vmos.file_counts(file.id),
+                    Some((n, ex, 0)),
+                    "seed {seed}: the file lives on for its copies, counted as they are"
+                );
+            }
+        }
+        if file_first {
+            assert_eq!(
+                vmos.file_counts(file.id),
+                None,
+                "seed {seed}: the file went with its last copy"
+            );
+        } else {
+            assert_eq!(
+                vmos.file_counts(file.id),
+                Some((0, 0, 0)),
+                "seed {seed}: all given back"
+            );
+            assert!(vmos.take_holders().is_none());
+            vmos.release(&mut mm, &mut jobs, file.id).unwrap();
+        }
         while vmos.drain_dying(&mut mm, &mut jobs, 16) {}
     }
 }

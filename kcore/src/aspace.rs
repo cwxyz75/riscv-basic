@@ -143,7 +143,7 @@ pub struct PagerNeed {
     pub vmo: VmoRef,
     pub page: u64,
     /// The run of pages the call that posted it needs from `page` on, 1 or more (NR1: a `vmo_write`, `vmo_commit` or `vmo_read` over absent pages asks the pager
-    /// for the whole run in one request, as far as the call's range goes; the wait is for `page`, the first). 1 for a fault, a fence, a look and a swap's need.
+    /// for the whole run in one request, as far as the call's range goes; the wait is for `page`, the first). 1 for a fault, a fence and a look, and for a swap's need but a supply's (T389: the run the supply has left, which the swap area reads ahead).
     pub pages: u32,
 }
 
@@ -1002,8 +1002,19 @@ fn note_writable_gone(
 /// A VMO's parent: the node it inherits unwritten pages from, and where its page 0 sits in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Link {
-    id: u64,
+    /// The parent's id: never 0 (an id's low bits are its slot + 1), so that `Option<Link>` has a niche and a VMO's slot keeps its size (KT13; held by the size assertion on `Vmo` below the region's).
+    id: core::num::NonZeroU64,
     offset: u64,
+}
+
+impl Link {
+    /// The link to node `id`, page 0 of this node at `offset` in it. `None` for id 0, which no node has (an id's low bits are its slot + 1).
+    fn new(id: u64, offset: u64) -> Option<Link> {
+        Some(Link {
+            id: core::num::NonZeroU64::new(id)?,
+            offset,
+        })
+    }
 }
 
 /// A VMO borrowed for change (`Vmos::vmo_in`): it derefs to the record, and when it is dropped it bumps the family's shape counter (`SlotTable::shape`) if the
@@ -1328,10 +1339,12 @@ struct Vmo {
     /// A file VMO's content size, its time of change and its append hold (STR1, `file.rs`): made the first time a content size is set; `None` is a VMO with none, which
     /// behaves as before. A heap cell the VMO's record pays for (`job::VMO_RECORD_BYTES`), so the slot keeps its size.
     file: Option<crate::fbox::FBox<FileRec>>,
-    /// A PRIVATE child made from a view of a file VMO (STR7): the file's `outside` counts it, from its attach until its last reference goes (`Vmos::child_outside`; its source is its
-    /// parent). A bit in the padding beside the other bools.
-    out_counted: bool,
-    /// With `out_counted`: the child's handle was made with EXECUTE, so the file's `exec_out` counts it too (it can run the file's bytes through a mapping of it, which is no view's region).
+    /// The file VMO whose `outside` counts this VMO (STR7, T390): a PRIVATE child made from a view of it (`Vmos::child_outside`), from its attach until its last reference goes, and a
+    /// SNAPSHOT of a counted VMO (`child_attach`: it shows the file's pages through the hidden node the SNAPSHOT put over the copy). The copy **names** the file and does not find it
+    /// through its parent, which a SNAPSHOT makes a hidden node with no file record. The file cannot go while the copy is there (the chain of links holds a reference on each node
+    /// above it, and a merge keeps the link to the file), so its id is never another VMO's. `None`: not counted. Its niche keeps the slot's size.
+    out_file: Option<core::num::NonZeroU64>,
+    /// With `out_file`: the handle the copy was made from had EXECUTE, so the file's `exec_out` counts it too (it can run the file's bytes through a mapping of it, which is no view's region).
     out_exec: bool,
 }
 
@@ -1382,7 +1395,10 @@ impl CopyWindow {
         n: 0,
         page: [0; SHALLOW_COPY_PAGES as usize],
         frame: 0,
-        link: Link { id: 0, offset: 0 },
+        link: Link {
+            id: core::num::NonZeroU64::MIN,
+            offset: 0,
+        },
     };
 }
 
@@ -1814,6 +1830,9 @@ impl Vmo {
     }
 }
 
+/// What `Vmos::supply_out` writes in place of a frame for a source page that is out on swap (T389): no frame, nothing taken from the page.
+pub const NO_FRAME: Pfn = Pfn::MAX;
+
 /// One side of a `pager_supply`, as `Vmos::supply_side` reads it.
 #[derive(Clone, Copy, Debug)]
 pub struct SupplySide {
@@ -1831,7 +1850,7 @@ pub struct SupplySide {
 }
 
 /// `supply_check` over its two sides, the refusals in the order a single store gives them: the pager's VMO gone or not a pager's, the source
-/// gone, either busy, the source not a plain VMO of its own, either range outside its VMO, a source page with no frame.
+/// gone, either busy, the source not a plain VMO of its own, either range outside its VMO, a source page with no frame that is not out on swap.
 pub fn supply_judge(
     d: Option<SupplySide>,
     dpage: u64,
@@ -4022,13 +4041,13 @@ impl Vmos {
             let seat = v.place;
             let parent_base = cur.base.saturating_sub(l.offset);
             let next = self
-                .vmo(l.id)
+                .vmo(l.id.get())
                 .and_then(|p| p.children.from(seat, true))
                 .map(|(_, s)| s);
             if let Some(s) = next {
                 return self.pre_enter(root, cur, s, parent_base);
             }
-            self.stand(root, cur, l.id, parent_base, true);
+            self.stand(root, cur, l.id.get(), parent_base, true);
         }
     }
 
@@ -4145,7 +4164,7 @@ impl Vmos {
         let Some(pl) = v.parent else {
             return;
         };
-        let Some(pv) = self.vmo(pl.id) else {
+        let Some(pv) = self.vmo(pl.id.get()) else {
             return;
         };
         let par_base = base.saturating_sub(pl.offset);
@@ -4153,13 +4172,13 @@ impl Vmos {
         // that is left alone, and the child takes its seat, unwalked. A plain node's seat can be taken only by a node made since the walk began, which shows
         // the changed state)
         cur.anchor = Anc {
-            id: pl.id,
+            id: pl.id.get(),
             uid: pv.uid,
             base: par_base,
             seat: v.place,
         };
         cur.after = [!(v.hidden && !up); 2];
-        if pl.id == root.id || !pv.hidden {
+        if pl.id.get() == root.id || !pv.hidden {
             return;
         }
         // (a hidden parent merges into its other child when this one goes, and the child takes its seat: go on from the grandparent at the parent's seat, unless the
@@ -4167,10 +4186,10 @@ impl Vmos {
         // after its seat)
         let rest = pv.children.from(v.place, true).is_some();
         if let Some(gl) = pv.parent {
-            if let Some(gv) = self.vmo(gl.id) {
+            if let Some(gv) = self.vmo(gl.id.get()) {
                 cur.via = (pv.uid, v.place);
                 cur.anchor = Anc {
-                    id: gl.id,
+                    id: gl.id.get(),
                     uid: gv.uid,
                     base: par_base.saturating_sub(gl.offset),
                     seat: pv.place,
@@ -4510,7 +4529,7 @@ impl Vmos {
                 return false;
             }
             links = links.saturating_add(1);
-            at = l.id;
+            at = l.id.get();
         }
         self.note_exec_view(id);
         true
@@ -4520,14 +4539,14 @@ impl Vmos {
     /// under the code-creation policy writes them any more. Refuses nothing. Called by `claim_code_exec`, and at the executable mappings the policy does not cover (a job
     /// outside it, which may have mapped a child executable before a job it shares ancestors with was put under the policy). A chain deeper than the bound is marked to the bound.
     pub fn note_exec_view(&mut self, id: u64) {
-        let mut at = self.vmo(id).and_then(|v| v.parent).map(|l| l.id);
+        let mut at = self.vmo(id).and_then(|v| v.parent).map(|l| l.id.get());
         let mut links = 0u64;
         while let Some(a) = at.filter(|_| links < crate::mapwalk::WALK_BUDGET) {
             let Some(mut v) = Self::vmo_in(&mut self.slots, a) else {
                 break;
             };
             v.exec_view = true;
-            at = v.parent.map(|l| l.id);
+            at = v.parent.map(|l| l.id.get());
             links = links.saturating_add(1);
         }
     }
@@ -4554,7 +4573,7 @@ impl Vmos {
         }
         let ordinary_parent = v
             .parent
-            .and_then(|l| self.vmo(l.id))
+            .and_then(|l| self.vmo(l.id.get()))
             .is_some_and(|p| !p.hidden && p.kind == VmoKind::Plain);
         if v.kind != VmoKind::Plain || v.hidden || v.large || v.tracked() || !ordinary_parent {
             return Err(VmoError::NotCopyable);
@@ -4924,7 +4943,7 @@ impl Vmos {
             pend: Pend::None,
             name: None,
             file: None,
-            out_counted: false,
+            out_file: None,
             out_exec: false,
         })
     }
@@ -4978,7 +4997,7 @@ impl Vmos {
             pend: Pend::None,
             name: None,
             file: None,
-            out_counted: false,
+            out_file: None,
             out_exec: false,
         })
     }
@@ -5374,7 +5393,7 @@ impl Vmos {
             return Some(ChainStep::More);
         }
         *budget = budget.saturating_sub(1);
-        at.node = link.id;
+        at.node = link.id.get();
         at.page = next;
         at.own = false;
         None
@@ -5405,7 +5424,7 @@ impl Vmos {
             return Some(ChainStep::More);
         }
         *budget = budget.saturating_sub(1);
-        at.node = link.id;
+        at.node = link.id.get();
         at.page = at.page.saturating_add(link.offset);
         at.own = false;
         None
@@ -6343,31 +6362,42 @@ impl Vmos {
         crate::vmofam::supply(&mut one, (dst, dpage), count, (src, spage))
     }
 
-    /// The source's pages that a write-out is under way for are clean again (a supply takes them: T324), and one that is out on swap is read back first: its
-    /// need is posted and the call answers `NeedPager` (a refusal: the kernel waits for the page and makes the call again), as a page of a pager's VMO that is not supplied is.
+    /// The source's pages that a write-out is under way for are clean again (a supply takes them: T324). A page out on swap is **not** read back here (T389): it is
+    /// committed, and the move meets it as a page with no frame to take (`supply_out`): where the destination has the page already nothing is needed of it, and
+    /// where it has not the supply waits for the swap read and goes on from that page (`SupplyStep::Swap`, with the need `post_supply_swap_need` posts).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: spage + i < spage + count, which the caller checked against the size
-    fn supply_swap_ready(&mut self, src: u64, spage: u64, count: u64) -> Result<(), VmoError> {
+    fn supply_swap_ready(&mut self, src: u64, spage: u64, count: u64) {
         let Some(s) = self.vmo(src) else {
-            return Ok(()); // (`supply_hold` says so)
+            return; // (`supply_hold` says so)
         };
         if s.pager.is_some() || spage.saturating_add(count) > s.pages {
-            return Ok(());
-        }
-        for i in 0..count {
-            if self
-                .vmo(src)
-                .is_some_and(|v| v.committed.swap_slot(spage + i).is_some())
-            {
-                self.post_swap_need(src, spage + i);
-                return Err(VmoError::NeedPager);
-            }
+            return;
         }
         if let Some(mut v) = Self::vmo_in(&mut self.slots, src) {
             for i in 0..count {
                 v.committed.cancel_transit(spage + i);
             }
         }
-        Ok(())
+    }
+
+    /// The need of a supply that met a source page out on swap the destination lacks (T389): the swap read of page `page` of `src`, asked for with the run of `run`
+    /// pages the supply still has to move from it (the swap pager begins the reads of the pages of the run that are out on swap too, as far as its window goes, so the
+    /// supply does not wait for them one at a time). The same need `vmo_read` posts. Returns whether a need was posted (false: the page is not out on swap now).
+    pub fn post_supply_swap_need(&mut self, src: u64, page: u64, run: u64) -> bool {
+        if self
+            .vmo(src)
+            .is_none_or(|v| v.committed.swap_slot(page).is_none())
+        {
+            return false;
+        }
+        match self.post_swap_need(src, page) {
+            Some(mut need) => {
+                need.pages = u32::try_from(run.max(1)).unwrap_or(u32::MAX);
+                self.need = Some(need);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Is a walk over the VMO's mappings under way that holds other changes to its pages off (T335 slice C: a supply's, a SNAPSHOT's, a writeback
@@ -6569,14 +6599,13 @@ impl Vmos {
         }
     }
 
-    /// The first section of a `pager_supply` (T335 slice C, T305 B): the source's pages are checked (none out on swap: its need is posted and the
-    /// call is refused once the kernel has waited for it; no range call or walk under way; inside the source; every page committed), except that
+    /// The first section of a `pager_supply` (T335 slice C, T305 B): the source's pages are checked (a page out on swap is committed: the move meets it, T389; no range call or walk under way; inside the source; every page committed), except that
     /// they may still be mapped (the walk that follows takes them out of every space; `supply_held_ready` checks that none is held then, and
     /// `vmofam::supply_held` moves them), and the source is marked as
     /// supplying until `supply_end`: from here a fault on it is `Fenced` (none can map a page again before the frames move), and every call that would
     /// change it is refused `Busy`.
     pub fn supply_hold(&mut self, src: u64, spage: u64, count: u64) -> Result<(), VmoError> {
-        self.supply_swap_ready(src, spage, count)?;
+        self.supply_swap_ready(src, spage, count);
         let s = self.vmo(src).ok_or(VmoError::Gone)?;
         if Self::held_off(s) {
             return Err(self.held_refused(src));
@@ -6585,7 +6614,9 @@ impl Vmos {
         if send > s.pages {
             return Err(VmoError::OutOfRange);
         }
-        if (spage..send).any(|p| s.committed.get(p).is_none()) {
+        // (a page out on swap is committed: it is met by the move, T389)
+        if (spage..send).any(|p| s.committed.get(p).is_none() && s.committed.swap_slot(p).is_none())
+        {
             return Err(VmoError::NotSuppliable);
         }
         let walker = self.section_thread();
@@ -6622,6 +6653,8 @@ impl Vmos {
         for i in 0..count {
             match s.committed.get(spage + i) {
                 Some(pfn) if mm.db.refs(pfn) == Some(1) => {}
+                // (a page out on swap: no frame, nothing maps it, T389)
+                None if s.committed.swap_slot(spage + i).is_some() => {}
                 _ => return Err(VmoError::NotSuppliable),
             }
         }
@@ -6674,16 +6707,31 @@ impl Vmos {
         for i in 0..out.len() as u64 {
             match s.committed.get(spage + i) {
                 Some(pfn) if mm.db.refs(pfn) == Some(1) => {}
+                // (a page out on swap has no frame to take: its place in `out` is `NO_FRAME`, T389)
+                None if s.committed.swap_slot(spage + i).is_some() => {}
                 _ => return Err(VmoError::NotSuppliable),
             }
         }
         let job = s.job;
+        self.supply_take(src, spage, out);
+        Ok(job)
+    }
+
+    /// `supply_out`'s taking of the frames (its pages were checked): each page's frame to `out` and its slot made a hole, a page out on swap `NO_FRAME` and left as it is
+    /// (T389). A frame of its own (KT13).
+    #[inline(never)]
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: spage + i < spage + out.len(), checked against the size by the caller
+    fn supply_take(&mut self, src: u64, spage: u64, out: &mut [Pfn]) {
         if let Some(mut v) = Self::vmo_in(&mut self.slots, src) {
             for (i, f) in out.iter_mut().enumerate() {
-                *f = v.committed.make_hole(spage + i as u64).unwrap_or(0);
+                let page = spage + i as u64;
+                *f = if v.committed.swap_slot(page).is_some() {
+                    NO_FRAME
+                } else {
+                    v.committed.make_hole(page).unwrap_or(0)
+                };
             }
         }
-        Ok(job)
     }
 
     /// `pager_supply`'s second phase, under the pager VMO's family: the frames in transit become pages `dpage ..` of `dst`, the destination's job
@@ -6717,6 +6765,15 @@ impl Vmos {
         let djob = d.job;
         let (mut taken, mut done) = (0u64, 0u64);
         for (i, &pfn) in frames.iter().enumerate() {
+            if pfn == NO_FRAME {
+                // (T389: the source's page is out on swap and has no frame to give: where the destination has the page already nothing is needed of it, and where it has not
+                // the supply stops before it and waits for the swap read; the pages before it are supplied)
+                if self.dest_has_page(dst, dpage + i as u64) {
+                    done += 1;
+                    continue;
+                }
+                return (taken, done, Some(VmoError::NeedPager));
+            }
             match self.supply_page(jobs, (dst, djob), dpage + i as u64, pfn) {
                 // (a page already supplied: the waiter is served as well, and the source keeps its page)
                 Ok(false) => done += 1,
@@ -6733,6 +6790,18 @@ impl Vmos {
         (taken, done, None)
     }
 
+    /// Does the pager VMO `dst` have page `page` already, or is it no page of the file (`supply_in` leaves it as it is and the source keeps its page)?
+    #[inline(never)]
+    fn dest_has_page(&self, dst: u64, page: u64) -> bool {
+        // (a page out on swap is supplied already: its slot is the page's only copy, and is not replaced, nor is the page charged again, T323)
+        self.vmo(dst).is_some_and(|v| {
+            v.committed.contains(page)
+                || matches!(v.committed.entry(page), Entry::Swap(_))
+                // (STR3: a page at or past the end of a file a pager made is no page of the file, which a cut may have put there since the request: not taken, the source keeps its page)
+                || (v.is_file_pager() && page >= v.file_end())
+        })
+    }
+
     /// One page of `supply_in`: frame `pfn` becomes page `page` of the pager VMO `dst` (charged to `djob`): whether it did (`false`: the page was supplied already). A frame of its
     /// own (KT13).
     #[inline(never)]
@@ -6743,17 +6812,7 @@ impl Vmos {
         page: u64,
         pfn: Pfn,
     ) -> Result<bool, VmoError> {
-        // (a page out on swap is supplied already: its slot is the page's only copy, and is not replaced, nor is the page charged again, T323)
-        if self.vmo(dst).is_some_and(|v| {
-            v.committed.contains(page) || matches!(v.committed.entry(page), Entry::Swap(_))
-        }) {
-            return Ok(false);
-        }
-        // (STR3: a page at or past the end of a file a pager made is no page of the file, which a cut may have put there since the request: not taken, the source keeps its page)
-        if self
-            .vmo(dst)
-            .is_some_and(|v| v.is_file_pager() && page >= v.file_end())
-        {
+        if self.dest_has_page(dst, page) {
             return Ok(false);
         }
         if let Err(e) = jobs.ledger().charge(djob, Resource::Pages, 1) {
@@ -6791,6 +6850,9 @@ impl Vmos {
         // ledger, must not run until the section's end stores the totals again)
         let _ = jobs.ledger();
         for (i, &pfn) in frames.iter().enumerate() {
+            if pfn == NO_FRAME {
+                continue; // (a page out on swap: `supply_out` left its slot as it was)
+            }
             let page = spage + i as u64;
             let hole = self
                 .vmo(src)
@@ -6849,7 +6911,7 @@ impl Vmos {
         let Some(op) = page.checked_add(l.offset) else {
             return Takeover::No;
         };
-        let Some(o) = self.vmo(l.id) else {
+        let Some(o) = self.vmo(l.id.get()) else {
             return Takeover::No;
         };
         if !o.hidden || o.job != v.job || !matches!(o.committed.entry(op), Entry::Frame(_)) {
@@ -6886,7 +6948,7 @@ impl Vmos {
                 break;
             }
         }
-        Takeover::Source(l.id, op)
+        Takeover::Source(l.id.get(), op)
     }
 
     /// The parent links above VMO `id`, counted up to `cap` (`None`: the VMO is gone): a reading for a test (`debug_stat` 396, VID5), bounded by `cap` reads of a
@@ -6896,7 +6958,7 @@ impl Vmos {
         let mut n = 0;
         while n < cap {
             let Some(l) = at.parent else { break };
-            at = self.vmo(l.id)?;
+            at = self.vmo(l.id.get())?;
             n = n.saturating_add(1);
         }
         Some(n)
@@ -6909,7 +6971,7 @@ impl Vmos {
 
     /// The node VMO `id` inherits from (after a SNAPSHOT of it, the hidden node that holds its pages), if any.
     pub fn parent_of(&self, id: u64) -> Option<u64> {
-        self.vmo(id).and_then(|v| v.parent).map(|l| l.id)
+        self.vmo(id).and_then(|v| v.parent).map(|l| l.id.get())
     }
 
     /// Does the VMO inherit pages from another (it is a child or the source of a SNAPSHOT)?
@@ -6978,7 +7040,7 @@ impl Vmos {
         // (no entry of its own, holes included: a hole shadows what the node it hangs under shows)
         if v.committed.next_entry_at_or_after(0).is_some()
             || end > v.inherit
-            || !self.vmo(l.id)?.hidden
+            || !self.vmo(l.id.get())?.hidden
         {
             return None;
         }
@@ -7005,7 +7067,7 @@ impl Vmos {
             || v.pager_above
             || v.holder.range
             || end > v.inherit
-            || !self.vmo(l.id)?.hidden
+            || !self.vmo(l.id.get())?.hidden
         {
             return None;
         }
@@ -7168,7 +7230,7 @@ impl Vmos {
         if i != w.n {
             return None;
         }
-        let mut h = Self::vmo_in(&mut self.slots, w.link.id)?;
+        let mut h = Self::vmo_in(&mut self.slots, w.link.id.get())?;
         h.children.reserve(1).ok()?;
         Some(w.link)
     }
@@ -7182,7 +7244,7 @@ impl Vmos {
         let Some((place, job, pend)) = self.vmo(child).map(|c| (c.uid, c.job, c.pend)) else {
             return;
         };
-        if let Some(mut h) = Self::vmo_in(&mut self.slots, l.id) {
+        if let Some(mut h) = Self::vmo_in(&mut self.slots, l.id.get()) {
             // (room was made by `shallow_plan`: the insert does not allocate)
             h.children.insert(place, child).reserved();
             h.refs = h.refs.saturating_add(1);
@@ -7489,7 +7551,7 @@ impl Vmos {
                     .vmo(source)
                     .and_then(|v| v.parent)
                     .ok_or(VmoError::Gone)?;
-                let mut hv = Self::vmo_in(&mut self.slots, h.id).ok_or(VmoError::Gone)?;
+                let mut hv = Self::vmo_in(&mut self.slots, h.id.get()).ok_or(VmoError::Gone)?;
                 hv.children.reserve(1).map_err(no_memory)?;
             }
             // (a new node's own two children are held inline; a reuse the attach may find needed instead takes its slot in the attach's own hold, `settle_shape`)
@@ -7502,7 +7564,9 @@ impl Vmos {
     #[inline(never)]
     fn held_parent(&self, source: u64) -> Option<u64> {
         let l = self.vmo(source)?.parent?;
-        self.vmo(l.id).filter(|p| Self::held_off(p)).map(|_| l.id)
+        self.vmo(l.id.get())
+            .filter(|p| Self::held_off(p))
+            .map(|_| l.id.get())
     }
 
     /// The child `child_prepare` makes, placed: not yet part of the family.
@@ -7552,7 +7616,7 @@ impl Vmos {
             pend: Pend::None,
             name: None,
             file: None,
-            out_counted: false,
+            out_file: None,
             out_exec: false,
         })
     }
@@ -7637,7 +7701,7 @@ impl Vmos {
             return Err(self.held_refused(h));
         }
         if let Some(l) = self.snapshot_reuse(source, offset, pages) {
-            let mut h = Self::vmo_in(&mut self.slots, l.id).ok_or(VmoError::Gone)?;
+            let mut h = Self::vmo_in(&mut self.slots, l.id.get()).ok_or(VmoError::Gone)?;
             return h.children.reserve(1).map_err(|_| VmoError::NoMemory);
         }
         // (a shallow plan pays nothing for a node: `snapshot_shallow` gives back what was paid)
@@ -7680,7 +7744,11 @@ impl Vmos {
                     v.children.insert(place, child).reserved();
                     v.refs = v.refs.saturating_add(1);
                 }
-                Link { id: source, offset }
+                // (a source that is no node: the caller found it)
+                let Some(l) = Link::new(source, offset) else {
+                    return;
+                };
+                l
             }
             ChildMode::Snapshot => {
                 let Some(l) = self.snapshot_link(jobs, (child, source), (offset, pages)) else {
@@ -7700,6 +7768,10 @@ impl Vmos {
             c.set_inherit(pages);
             c.pager_above = pager_above;
         }
+        if mode == ChildMode::Snapshot {
+            // (T390: a SNAPSHOT of a copy counted in a file shows the file's pages, so it is counted in the same file)
+            self.snapshot_outside(child, source);
+        }
     }
 
     /// The link a SNAPSHOT child gets: under the source's own hidden parent when it can be reused (`snapshot_reuse`), under it with copies of the source's few own pages
@@ -7713,7 +7785,7 @@ impl Vmos {
     ) -> Option<Link> {
         if let Some(l) = self.snapshot_reuse(source, offset, pages) {
             let place = self.vmo(child).map_or(0, |c| c.uid);
-            if let Some(mut h) = Self::vmo_in(&mut self.slots, l.id) {
+            if let Some(mut h) = Self::vmo_in(&mut self.slots, l.id.get()) {
                 h.children.insert(place, child).reserved();
                 h.refs = h.refs.saturating_add(1);
             }
@@ -7731,7 +7803,7 @@ impl Vmos {
                 "a staged child reached the hidden path (`child_settle` goes first)"
             );
             let hidden = self.snapshot_hidden(jobs, child, source)?;
-            Some(Link { id: hidden, offset })
+            Link::new(hidden, offset)
         }
     }
 
@@ -7782,15 +7854,12 @@ impl Vmos {
             // (the hidden node takes the source's seat among its siblings, `place_hidden` having given it the source's place: a walk's cursor that is at a sibling
             // before the seat finds the node there, and one that is in the source's subtree goes on to the siblings after the seat)
             let place = self.vmo(source).map_or(0, |v| v.place);
-            if let Some(mut p) = Self::vmo_in(&mut self.slots, l.id) {
+            if let Some(mut p) = Self::vmo_in(&mut self.slots, l.id.get()) {
                 p.children.replace(place, hidden);
             }
         }
         if let Some(mut v) = Self::vmo_in(&mut self.slots, source) {
-            v.set_parent(Some(Link {
-                id: hidden,
-                offset: 0,
-            }));
+            v.set_parent(Link::new(hidden, 0));
             v.had_parent = true;
             v.set_inherit(pages);
         }
@@ -7908,7 +7977,7 @@ impl Vmos {
         let (_, c) = pv.children.first()?;
         let cv = self.vmo(c)?;
         let link = cv.parent?;
-        if link.id != p || cv.job != pv.job {
+        if link.id.get() != p || cv.job != pv.job {
             return None;
         }
         Some((c, pv.job, pv.parent, pv.inherit, link.offset, cv.inherit))
@@ -8057,7 +8126,7 @@ impl Vmos {
             }
         }
         if let Some(l) = pparent {
-            if let Some(mut pp) = Self::vmo_in(&mut self.slots, l.id) {
+            if let Some(mut pp) = Self::vmo_in(&mut self.slots, l.id.get()) {
                 pp.children.replace(seat, c);
             }
         }
@@ -8418,7 +8487,7 @@ impl Vmos {
             }
             self.audit_children(v, id)?;
             if let Some(l) = v.parent {
-                let pv = self.vmo(l.id).ok_or("a parent that does not exist")?;
+                let pv = self.vmo(l.id.get()).ok_or("a parent that does not exist")?;
                 if pv.children.get(v.place) != Some(id) {
                     return Err("a parent that does not list its child");
                 }
@@ -8445,7 +8514,7 @@ impl Vmos {
             let Some(cv) = self.vmo(c) else {
                 return core::ops::ControlFlow::Break("a child that does not exist");
             };
-            if cv.parent.map(|l| l.id) != Some(id) {
+            if cv.parent.map(|l| l.id.get()) != Some(id) {
                 return core::ops::ControlFlow::Break("a child that does not name its parent");
             }
             if cv.place != place {
@@ -8620,7 +8689,7 @@ impl Vmos {
         };
         let (file_node, source, exec) = (
             v.file.as_deref().map(|f| f.append.st.node()),
-            v.out_counted.then_some(v.parent).flatten(),
+            v.out_file,
             v.out_exec,
         );
         if let Some(node) = file_node {
@@ -8628,7 +8697,11 @@ impl Vmos {
             self.node_retired(node);
         }
         if let Some(src) = source {
-            self.file_out_drop(src.id, Hold { exec, write: false });
+            debug_assert!(
+                self.vmo(src.get()).is_some_and(|f| f.file.is_some()),
+                "the file of a counted copy is gone or has no record"
+            );
+            self.file_out_drop(src.get(), Hold { exec, write: false });
         }
     }
 
@@ -8657,13 +8730,13 @@ impl Vmos {
     #[inline(never)]
     fn leave_parent(&mut self, parent: Option<Link>, place: u64, child: u64) -> Option<u64> {
         let l = parent?;
-        if let Some(mut p) = Self::vmo_in(&mut self.slots, l.id) {
+        if let Some(mut p) = Self::vmo_in(&mut self.slots, l.id.get()) {
             // (the seat is the child's own: a seat another node took, a merge's, is not removed)
             if p.children.get(place) == Some(child) {
                 p.children.remove(place);
             }
         }
-        Some(l.id)
+        Some(l.id.get())
     }
 
     /// What a VMO that goes gives back besides its pages: `credit_unattached`, and the large pages of a LARGE one (T318). A frame of its own (KT13).
@@ -10424,7 +10497,7 @@ impl Vmos {
         let start = match parent {
             Some(l) if !windowed => pg
                 .checked_add(l.offset)
-                .and_then(|up| self.chain_start(l.id, up, None)),
+                .and_then(|up| self.chain_start(l.id.get(), up, None)),
             _ => self.chain_start(id, pg, None),
         };
         if let Some(start) = start {
@@ -11602,6 +11675,8 @@ impl PermBits {
 
 // (a region holds its VMO's `VmoRef`, id and uid (OD415), so it is 64 bytes, not the 56 it was, and `REGION_RECORD_BYTES` follows from the types: 408 to 664, the size class of a chunk of its map moved)
 const _: () = assert!(core::mem::size_of::<Region>() <= 64);
+// (a VMO's slot keeps its size, KT13: `out_file` and the `Option<Link>` niche made room for the file a private copy is counted in, T390; `record_bytes` holds the charge)
+const _: () = assert!(core::mem::size_of::<Vmo>() <= 376);
 
 struct Region {
     pages: u64,

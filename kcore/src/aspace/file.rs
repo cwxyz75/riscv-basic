@@ -1407,13 +1407,36 @@ impl Vmos {
             return false;
         }
         match Self::vmo_in(&mut self.slots, child) {
-            Some(mut c) if !c.out_counted && c.parent.is_some_and(|l| l.id == source) => {
-                c.out_counted = true;
+            Some(mut c)
+                if c.out_file.is_none() && c.parent.is_some_and(|l| l.id.get() == source) =>
+            {
+                c.out_file = core::num::NonZeroU64::new(source);
                 c.out_exec = exec;
             }
             _ => return false,
         }
         self.file_out_add(source, Hold { exec, write: false })
+    }
+
+    /// A SNAPSHOT `child` of `source` was attached (T390): if `source` is counted in a file (a private copy made from a view, or a SNAPSHOT of one), the child shows the file's pages
+    /// too, so it is counted in the same file with the same EXECUTE bit, in the hold that attaches it. No walk, no lock, no allocation: the copy names its file. A merge of the hidden
+    /// node counts nothing and changes no count.
+    pub(super) fn snapshot_outside(&mut self, child: u64, source: u64) {
+        let Some((file, exec)) = self
+            .vmo(source)
+            .and_then(|v| v.out_file.map(|f| (f, v.out_exec)))
+        else {
+            return;
+        };
+        match Self::vmo_in(&mut self.slots, child) {
+            Some(mut c) if c.out_file.is_none() => {
+                c.out_file = Some(file);
+                c.out_exec = exec;
+            }
+            _ => return,
+        }
+        let counted = self.file_out_add(file.get(), Hold { exec, write: false });
+        debug_assert!(counted, "the file of a counted copy is gone");
     }
 }
 
