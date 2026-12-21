@@ -948,7 +948,14 @@ fn a_search_that_is_capped_says_so() {
     assert_eq!(w.jobs.dirty_search(JobId::ROOT, &[], 0), Search::Capped);
     let (_, uid) = w.jobs.dirty_pick(JobId::ROOT, &[]).unwrap();
     assert_eq!(
-        w.jobs.dirty_search(JobId::ROOT, &[uid, 999], 1000),
+        w.jobs.dirty_search(
+            JobId::ROOT,
+            &[
+                kcore::job::Aside::new(uid, None).unwrap(),
+                kcore::job::Aside::new(999, None).unwrap()
+            ],
+            1000
+        ),
         Search::None
     );
 }
@@ -1085,4 +1092,42 @@ fn a_payer_with_a_page_in_each_of_several_slices_wakes_each_writer_once() {
         wakes >= waiters,
         "every writer is woken for the removal: {wakes}"
     );
+}
+
+/// STR6 sixth re-review: the search finds the entry of a VMO that is **dying** (released, its drain not yet done), names the payer job, and `any_entry_held` of the set-aside VMO that ended is true until the
+/// drain removes the entry; a VMO set aside that did not end (no job recorded) never counts; a uid that does not fit [`kcore::job::Aside`] is refused.
+#[test]
+fn an_ended_vmos_entry_is_held_until_its_drain_removes_it() {
+    use kcore::job::{Aside, Search};
+    let pages = kcore::aspace::RANGE_STEP as u64 * 2;
+    let mut w = W::new([Limits::UNLIMITED; 3]);
+    w.put(1, None, &vec![1u8; (pages * PAGE) as usize]).unwrap();
+    w.vmos.release(&mut w.mm, &mut w.jobs, w.pv.id).unwrap();
+    // (dying: a slice of the drain taken, the rest still there)
+    assert!(w
+        .vmos
+        .drain_dying(&mut w.mm, &mut w.jobs, kcore::aspace::RANGE_STEP));
+    let Search::Found(_, uid, job) =
+        w.jobs
+            .dirty_search(w.who[1], &[], kcore::job::DIRTY_SEARCH_STEPS)
+    else {
+        panic!("the dying VMO's entry is found");
+    };
+    assert_eq!(job, w.who[1]);
+    let ended = Aside::new(uid, Some(job)).unwrap();
+    let plain = Aside::new(uid, None).unwrap();
+    assert!(w.jobs.any_entry_held(&[ended]));
+    assert!(
+        !w.jobs.any_entry_held(&[plain]),
+        "a VMO that did not end is not a reason to sleep"
+    );
+    assert!(!w.jobs.any_entry_held(&[]));
+    w.vmos.drain_all(&mut w.mm, &mut w.jobs);
+    assert!(
+        !w.jobs.any_entry_held(&[ended]),
+        "the drain removed the entry"
+    );
+    assert_eq!((ended.uid(), ended.ended_job()), (uid, Some(job.index())));
+    assert_eq!((plain.uid(), plain.ended_job()), (uid, None));
+    assert!(Aside::new(1 << Aside::UID_BITS, None).is_none());
 }

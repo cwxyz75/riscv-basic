@@ -24,34 +24,53 @@ fn a_stop_is_never_turned_into_a_wake_and_every_other_end_is() {
     assert_eq!(settle(WbEnd::Woken, false), WbEnd::Woken);
 }
 
-/// STR6 fifth re-review: a writer whose search finds none sleeps **only on an event that is provably certain** (its level's count reads 0, or the entry of a VMO that ended is still held), else it looks at
-/// the charge once and then fails QUOTA; a wake that has come is always taken. In particular nothing sleeps on "a credit is surely coming" with no such evidence.
+/// STR6 sixth re-review: a writer whose search finds none sleeps **only if the entry of a VMO it asked that ended is still held** (the drain's removal of it wakes it), else it looks at the charge once and
+/// then fails QUOTA (a count that reads 0 is no reason to sleep: the room is back); a wake that has come is always taken.
 ///
-/// Mutation checks: sleep when `looked` or with no evidence (the stranding), ignore `woken`, or retry without end.
+/// Mutation checks: sleep when `looked` with no entry, ignore `woken`, or retry without end.
 #[test]
-fn a_search_that_finds_none_sleeps_only_on_a_certain_event() {
-    for zero in [false, true] {
-        for held in [false, true] {
-            for looked in [false, true] {
-                assert_eq!(none_found(true, (zero, held), looked), NoPick::Woken);
-                let want = if zero || held {
-                    NoPick::Sleep
-                } else if !looked {
-                    NoPick::Retry
-                } else {
-                    NoPick::Quota
-                };
-                assert_eq!(
-                    none_found(false, (zero, held), looked),
-                    want,
-                    "{zero} {held} {looked}"
-                );
-            }
+fn a_search_that_finds_none_sleeps_only_on_a_held_entry() {
+    for held in [false, true] {
+        for looked in [false, true] {
+            assert_eq!(none_found(true, held, looked), NoPick::Woken);
+            let want = if held {
+                NoPick::Sleep
+            } else if !looked {
+                NoPick::Retry
+            } else {
+                NoPick::Quota
+            };
+            assert_eq!(none_found(false, held, looked), want, "{held} {looked}");
         }
     }
-    // (nothing known: one more look, then QUOTA, never a sleep)
-    assert_eq!(none_found(false, (false, false), false), NoPick::Retry);
-    assert_eq!(none_found(false, (false, false), true), NoPick::Quota);
+}
+
+/// STR6 sixth re-review: the left-over of a wake is capped at the writers still linked. An ending credit owes 20 linked writers a wake; ten leave (a kill, a look that found room); the wake takes eight
+/// (the batch) and the left-over (12) is more than the two still linked: **uncapped, the writers that link again behind would be woken for it**.
+///
+/// Mutation check: re-add the left-over with the cap `u64::MAX` (`add_owed_up_to(left, u64::MAX)`): `owed` is 12.
+#[test]
+fn the_left_over_of_a_wake_is_never_more_than_the_writers_linked() {
+    let l = Level::new();
+    l.paid.store(5, Ordering::SeqCst);
+    let mut q = VecDQueue::default();
+    for id in 0..20usize {
+        q.name(id, id as u64 + 1);
+        assert!(l.arrive(&mut q, id));
+    }
+    assert!(l.credited(1, true));
+    for id in 10..20usize {
+        assert!(l.leave(&mut q, id));
+    }
+    let mut out = [0u64; 8];
+    let (n, more) = l.wake(&mut q, &mut out);
+    assert_eq!(n, 8);
+    assert!(more, "two writers are linked and owed is left");
+    assert_eq!(
+        l.owed.load(Ordering::SeqCst),
+        2,
+        "capped at the writers linked"
+    );
 }
 
 /// F6: the interrupts get their turn between two searches of one wait and not before the first.

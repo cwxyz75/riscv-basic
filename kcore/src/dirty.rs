@@ -357,16 +357,14 @@ pub enum NoPick {
     Quota,
 }
 
-/// What a writer does when its search for a VMO to ask finds none (it was not woken: `woken`), by the rule of **sleeping only on an event that is provably certain**:
-///
-/// 1. the level's count reads 0 (`count_zero`): the credit that lowered it ran before the writer's read, the writer has been linked since before that, so the wake of everyone is certain;
-/// 2. the entry of a VMO that **ended** is still held by its payer (`ended_held`): its removal, in a step of the VMO's drain, wakes every writer linked;
-///
-/// Otherwise the charge is looked at once more (`looked` says it was), then QUOTA (a refusal is a plain failure: CONCURRENCY rule 4). No walk of the subtree and no guess.
-pub fn none_found(woken: bool, (count_zero, ended_held): (bool, bool), looked: bool) -> NoPick {
+/// What a writer does when its search for a VMO to ask finds none (it was not woken: `woken`), by the rule of **sleeping only on an event that is provably certain**: the entry of a VMO it asked that
+/// **ended** is still its payer's (`ended_held`): its removal, in a step of the VMO's drain, wakes every writer linked. Otherwise the charge is looked at once more (`looked` says it was) and then the
+/// write fails QUOTA (a refusal is a plain failure: CONCURRENCY rule 4). A level's count that reads 0 is **no** reason to sleep: every step that lowers the count credits the ledger first, so the room
+/// is back when the writer reads 0, and the look at the charge finds it. No walk of the subtree and no guess.
+pub fn none_found(woken: bool, ended_held: bool, looked: bool) -> NoPick {
     if woken {
         NoPick::Woken
-    } else if count_zero || ended_held {
+    } else if ended_held {
         NoPick::Sleep
     } else if !looked {
         NoPick::Retry

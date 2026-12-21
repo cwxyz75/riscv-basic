@@ -956,7 +956,7 @@ impl Default for Jobs {
 }
 
 mod dirty_acct;
-pub use dirty_acct::{Search, DIRTY_SEARCH_STEPS};
+pub use dirty_acct::{Aside, Search, DIRTY_SEARCH_STEPS};
 
 impl Jobs {
     /// A ledger with only the root job (held by the kernel), on a machine of its own (`Machine::host`), with the host's directory ([`HostJobDir`]) and stocks.

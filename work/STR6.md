@@ -71,3 +71,7 @@ the disk fails with QUOTA while its own pages are on their way out.
 ### Fifth follow-up (the Opus re-review of 2928f7e3)
 - The writer sleeps only on a provably certain event (`kcore::dirty::none_found(woken, (count_zero, ended_held), looked)`): the level's count reads 0, or the entry of an ended VMO it asked is still its payer's (`Search::Found` names the payer job; `Jobs::dirty_entry_held` is one lock take; no second walk, no capped case); else one more look at the charge, then QUOTA. This replaces the `tried == 0` sleep and `dirty_holds`.
 - F3: `pager_payer::a_payer_with_a_page_in_each_of_several_slices_wakes_each_writer_once` catches `let all = all;`. F6: loom/shuttle `an_ending_credit_with_the_count_above_0_wakes_each_writer_once`; the model's pass-on is `credited(1, false)` as the kernel's. F7: the left-over re-add is capped at `waiting`.
+
+### Sixth follow-up (the Opus re-review of 3b8cc71f)
+- A count of 0 is no longer a reason to sleep (every step that lowers it credits the ledger first): `none_found(woken, ended_held, looked)`; the only sleep is for a held entry of an ended VMO, then one more look, then QUOTA. The set-aside VMOs are `kcore::job::Aside` (one word: uid and the ended VMO's payer job) so the wait's frame does not grow (KT13); `Jobs::any_entry_held` is tested in kcore.
+- The left-over of a wake is tested (`dirty_decisions::the_left_over_of_a_wake_is_never_more_than_the_writers_linked`); `dirty_sub_core` asserts the count does not fall below 0.

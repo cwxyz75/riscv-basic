@@ -15,10 +15,42 @@ use crate::dirty::Level;
 /// The job-lock takes one search for a VMO to ask may make.
 pub const DIRTY_SEARCH_STEPS: u32 = 1 << 16;
 
+/// A VMO a writer's search has set aside, and, when the VMO had **ended** when it was asked (BAD_HANDLE), the job whose entry the writer picked: **one word** (KT13: the wait's frame is on the kernel's
+/// deepest chain). The VMO's uid is in the low [`Aside::UID_BITS`] bits (a uid is a counter from 1: 2^35 VMOs are not made in a boot, and a uid beyond that is refused by [`Aside::new`]), the
+/// job's slot index plus one in the rest (0: not ended).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Aside(u64);
+
+impl Aside {
+    /// Bits of the uid.
+    pub const UID_BITS: u32 = 35;
+    const UID_MASK: u64 = (1 << Self::UID_BITS) - 1;
+
+    /// A VMO set aside (`ended`: the job whose entry it was, if the VMO had ended). `None`: the uid does not fit.
+    pub fn new(uid: u64, ended: Option<JobId>) -> Option<Aside> {
+        if uid > Self::UID_MASK {
+            return None;
+        }
+        let job = ended.map_or(0, |j| u64::from(j.index()).saturating_add(1));
+        Some(Aside(uid | (job << Self::UID_BITS)))
+    }
+
+    /// The VMO's uid.
+    pub fn uid(self) -> u64 {
+        self.0 & Self::UID_MASK
+    }
+
+    /// The slot index of the job whose entry the writer picked, if the VMO had ended.
+    pub fn ended_job(self) -> Option<u32> {
+        u32::try_from(self.0 >> Self::UID_BITS)
+            .ok()
+            .and_then(|j| j.checked_sub(1))
+    }
+}
+
 /// What a search of a level's subtree for a VMO to ask found (`Jobs::dirty_search`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Search {
-    /// A VMO (its place and uid).
     /// A VMO (its place and uid) and the job whose entry it is.
     Found(u64, u64, JobId),
     /// Nothing that is not set aside: the whole subtree was looked at.
@@ -130,7 +162,9 @@ impl Jobs {
         let mut cur = Some(id.index());
         while let Some(c) = cur {
             let Some(l) = self.level(c) else { break };
-            let now = l.paid.fetch_sub(n, Ordering::SeqCst).saturating_sub(n);
+            let old = l.paid.fetch_sub(n, Ordering::SeqCst);
+            debug_assert!(old >= n, "a count of dirty pages falls below 0");
+            let now = old.saturating_sub(n);
             // (STR6 review: the levels at and above the common ancestor of a transfer's two jobs have no room more: they are not credited)
             if credit && Some(c) == stop {
                 credit = false;
@@ -149,16 +183,25 @@ impl Jobs {
     /// is above 0, depth first, a job's lock at a time (the children are read under their parent's lock; the level is left before the next is taken). `None` when the search finds none (the count
     /// may be above 0 for the moment a page is being recorded, or all that is left is in the VMOs of `skip`).
     pub fn dirty_pick(&self, id: JobId, skip: &[u64]) -> Option<(u64, u64)> {
-        match self.dirty_search(id, skip, DIRTY_SEARCH_STEPS) {
+        match self.dirty_walk(id, &|u| skip.contains(&u), DIRTY_SEARCH_STEPS) {
             Search::Found(place, uid, _) => Some((place, uid)),
             Search::None | Search::Capped => None,
         }
     }
 
-    /// [`Jobs::dirty_pick`] that says **why** it found none: the subtree holds nothing to ask (`None`), or the walk met `max_steps` job-lock takes first (`Capped`: the writer must not read it as
-    /// "wait for a credit that is certain", since it never looked at the rest).
-    pub fn dirty_search(&self, id: JobId, skip: &[u64], max_steps: u32) -> Search {
-        self.dirty_walk(id, skip, max_steps)
+    /// [`Jobs::dirty_pick`] over the VMOs a writer has set aside ([`Aside`]), that says **why** it found none: the subtree holds nothing to ask (`None`), or the walk met `max_steps` job-lock takes
+    /// first (`Capped`: the writer never looked at the rest) , and which job's entry it found.
+    pub fn dirty_search(&self, id: JobId, skip: &[Aside], max_steps: u32) -> Search {
+        self.dirty_walk(id, &|u| skip.iter().any(|a| a.uid() == u), max_steps)
+    }
+
+    /// Is the entry of any set-aside VMO that had **ended** still its payer's (one lock take each, no walk)? A writer with no VMO left to ask sleeps only if so: the removal of that entry, in a step of
+    /// the VMO's drain, wakes it.
+    pub fn any_entry_held(&self, aside: &[Aside]) -> bool {
+        aside.iter().any(|a| {
+            a.ended_job()
+                .is_some_and(|j| self.dirty_entry_held_at(j, a.uid()))
+        })
     }
 
     /// Does job `id` still hold an entry with pages for VMO `uid` (one lock take)? A writer that asked a VMO that ended checks the entry it picked before it sleeps for its removal: the VMO's uid is dead,
@@ -175,7 +218,7 @@ impl Jobs {
         .unwrap_or(false)
     }
 
-    fn dirty_walk(&self, id: JobId, skip: &[u64], max_steps: u32) -> Search {
+    fn dirty_walk(&self, id: JobId, skip: &dyn Fn(u64) -> bool, max_steps: u32) -> Search {
         enum Step {
             Found(u64, u64, u32),
             Child(u32),
@@ -196,10 +239,7 @@ impl Jobs {
             };
             let step = self.locked(JobId(node), |b| {
                 if !looked {
-                    if let Some((uid, e)) = b
-                        .dirty_vmos
-                        .iter()
-                        .find(|(u, e)| e.1 > 0 && !skip.contains(*u))
+                    if let Some((uid, e)) = b.dirty_vmos.iter().find(|(u, e)| e.1 > 0 && !skip(**u))
                     {
                         return Step::Found(e.0, *uid, node);
                     }

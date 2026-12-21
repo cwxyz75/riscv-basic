@@ -5,7 +5,7 @@
 //! (`Jobs::dirty_with`), **after** a refusal and **before** the retry that is its look, so that a credit between the two finds the writer (`kcore::dirty::Level::arrive`, whose model is
 //! `kcore/tests/dirty_wait.rs`). A writer whose retry is refused again asks the pager of a VMO that holds pages its job (or one below it) pays for to write them back
 //! (`pagers::pager_wait_writeback`) and sleeps: with no lock, no hold, no deadline, ended by the credits of those pages (a wake), the death of the pager or a permanent failure of the write-back (its
-//! status), or a kill or an interrupt. **A count of 0 fails the write QUOTA at once**; a wait never starts for the VMO's own job.
+//! status), or a kill or an interrupt. **A count of 0 fails the write QUOTA at once** (after one more look); a wait never starts for the VMO's own job. With no VMO left to ask the writer sleeps only if the entry of a VMO that ended is still held, else it looks once more and fails QUOTA (`kcore::dirty::none_found`).
 //!
 //! **The wake** is the memory worker's (`deferred::DIRTY_WORK`, queued by a section's end that credited a level that has a writer waiting): [`wake_owed`] takes each level off the stack, takes the
 //! writers off its list first come first served (as many as pages came back), and wakes them with no lock held. A writer woken that finds its own look succeeded passes the wake on
@@ -101,13 +101,13 @@ impl DirtyWait {
         }
     }
 
-    /// The refused again, the node linked: ask the pager of a VMO below the level to write back, and sleep. A VMO that has nothing to give (nothing dirty or in transit, its pager gone, or it went) is
-    /// set aside and the next one is asked; the writer fails QUOTA only when none is left (the count is above 0 then only in pages a write-back cannot give back).
+    /// The refused again, the node linked: ask the pager of a VMO below the level to write back, and sleep for the credits. A VMO that has nothing to give (nothing dirty or in transit, its pager gone,
+    /// or it ended) is set aside and the next one is asked. With none left the writer sleeps **only** if a VMO it asked that had ended still has its payer's entry (the drain's removal of it wakes
+    /// the writer); else it looks at the charge once more and fails QUOTA (`kcore::dirty::none_found`). A walk that met its bound fails QUOTA at once.
     #[inline(never)]
     fn sleep(&mut self, level: JobId) -> Next {
-        let mut tried = [0u64; 8];
-        // (`ended[i]`: for the VMO set aside in `tried[i]` that had ended when it was asked, the index of the job whose entry it was, plus one; else 0)
-        let mut ended = [0u32; 8];
+        // (one word each: the VMO set aside and, for one that ended, the job whose entry it was)
+        let mut tried = [kcore::job::Aside::default(); 8];
         let mut n = 0usize;
         loop {
             if kcore::dirty::window_before_pick(n) {
@@ -121,7 +121,9 @@ impl DirtyWait {
             );
             let (id, uid, job) = match found {
                 kcore::job::Search::Found(id, uid, job) => (id, uid, job),
-                kcore::job::Search::None => return self.none_left(level, (&tried, &ended)),
+                kcore::job::Search::None => {
+                    return self.none_left(level, tried.get(..n).unwrap_or(&[]))
+                }
                 // (the walk did not look at the whole subtree: no certain event is known, and no request was made)
                 kcore::job::Search::Capped => {
                     self.leave();
@@ -138,16 +140,15 @@ impl DirtyWait {
                 // (nothing in that VMO can be written back, its pager is gone or it ended: the next one)
                 super::pagers::WbEnd::Nothing
                 | super::pagers::WbEnd::Pager(Status::PeerClosed | Status::BadHandle) => {
-                    match (tried.get_mut(n), ended.get_mut(n)) {
-                        (Some(slot), Some(e)) => {
-                            *slot = uid;
-                            if r == super::pagers::WbEnd::Pager(Status::BadHandle) {
-                                *e = job.index().saturating_add(1);
-                            }
+                    let gone = (r == super::pagers::WbEnd::Pager(Status::BadHandle)).then_some(job);
+                    let aside = kcore::job::Aside::new(uid, gone);
+                    match (tried.get_mut(n), aside) {
+                        (Some(slot), Some(a)) => {
+                            *slot = a;
                             n = n.saturating_add(1);
                         }
-                        // (eight VMOs set aside and a ninth found: none is left to ask for the rule; ST8)
-                        _ => return self.none_left(level, (&tried, &ended)),
+                        // (eight VMOs set aside and a ninth found, or a uid that does not fit: none is left to ask, by the rule; ST8)
+                        _ => return self.none_left(level, tried.get(..n).unwrap_or(&[])),
                     }
                 }
                 super::pagers::WbEnd::Pager(s) => {
@@ -159,13 +160,12 @@ impl DirtyWait {
         }
     }
 
-    /// No VMO is left to ask: the wake that came, a sleep on an event that is provably certain, one more look at the charge, or QUOTA (`kcore::dirty::none_found`). A frame of its own (KT13).
+    /// No VMO is left to ask: the wake that came, a sleep for the removal of an ended VMO's entry, one more look at the charge, or QUOTA (`kcore::dirty::none_found`). A frame of its own (KT13).
     #[inline(never)]
-    fn none_left(&mut self, level: JobId, (tried, ended): (&[u64; 8], &[u32; 8])) -> Next {
+    fn none_left(&mut self, level: JobId, aside: &[kcore::job::Aside]) -> Next {
         let woken = self.node.is_woken();
-        let zero = !woken && kmem::jobs().jobs().dirty_paid(level) == 0;
-        let held = !woken && !zero && Self::ended_entry_held(tried, ended);
-        match kcore::dirty::none_found(woken, (zero, held), self.looked) {
+        let held = !woken && kmem::jobs().jobs().any_entry_held(aside);
+        match kcore::dirty::none_found(woken, held, self.looked) {
             kcore::dirty::NoPick::Woken => self.woken(level),
             kcore::dirty::NoPick::Retry => {
                 // (`looked` stays set until a wake or a change of level: the second time is QUOTA)
@@ -183,17 +183,6 @@ impl DirtyWait {
                 }
             }
         }
-    }
-
-    /// Is the entry of a VMO that had ended still its payer's (one lock take each: its removal is the event the writer sleeps for)? A frame of its own (KT13).
-    #[inline(never)]
-    fn ended_entry_held(tried: &[u64; 8], ended: &[u32; 8]) -> bool {
-        let mut g = kmem::jobs();
-        let jobs = g.jobs();
-        tried
-            .iter()
-            .zip(ended.iter())
-            .any(|(&uid, &j)| j != 0 && jobs.dirty_entry_held_at(j.saturating_sub(1), uid))
     }
 
     /// A wake took the node off the list: it is the writer's own, and it is linked again at the back if the room is not there (it never jumps the queue). A wake that comes with a kill or an interrupt is passed on.
