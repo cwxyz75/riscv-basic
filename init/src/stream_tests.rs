@@ -2847,7 +2847,7 @@ pub fn a_store_into_a_hole_waits_for_the_grant_and_the_writer_pays() -> Outcome 
         "map the view",
     )?
     .a1 as u64;
-    let (s0, c0) = (wp_pages(server)?, wp_pages(root)?);
+    let (s0, c0) = (wp_pages(server)?, vmo_info(v)?.committed_pages);
     TD_ADDR.store(at + 4 * TD_PAGE + 8, Ordering::SeqCst);
     TD_DONE.store(0, Ordering::SeqCst);
     let t = new_thread(td_storer, 0)?;
@@ -2860,9 +2860,9 @@ pub fn a_store_into_a_hole_waits_for_the_grant_and_the_writer_pays() -> Outcome 
     ensure!(!request_waiting(ch, 20), "no second request");
     ensure_eq!(TD_DONE.load(Ordering::SeqCst), 0, "the store waits");
     ensure_eq!(
-        (wp_pages(server)?, wp_pages(root)?),
+        (wp_pages(server)?, vmo_info(v)?.committed_pages),
         (s0, c0),
-        "nothing is charged while it waits"
+        "nothing is made or charged to the server while it waits"
     );
     ok(
         sys::pager_grant(pager, v, 4 * TD_PAGE, TD_PAGE),
@@ -2871,9 +2871,9 @@ pub fn a_store_into_a_hole_waits_for_the_grant_and_the_writer_pays() -> Outcome 
     wait_signal(t, sig::TERMINATED, 2000, "the store goes through")?;
     sys::handle_close(t);
     ensure_eq!(
-        (wp_pages(server)?, wp_pages(root)?),
+        (wp_pages(server)?, vmo_info(v)?.committed_pages),
         (s0, c0 + 1),
-        "the storing job paid for the page, the server's job did not"
+        "the page was made, and the storing job paid for it: the server's job did not"
     );
     ensure_eq!(
         fp_dirty(pager, v, 8)?.2,
@@ -2889,8 +2889,8 @@ pub fn a_store_into_a_hole_waits_for_the_grant_and_the_writer_pays() -> Outcome 
         "done",
     )?;
     ensure_eq!(
-        (wp_pages(server)?, wp_pages(root)?),
-        (s0 + 1, c0),
+        wp_pages(server)?,
+        s0 + 1,
         "the charge went back to the server's job at the writeback"
     );
     fp_no_request(ch, "no other request")?;

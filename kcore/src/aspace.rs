@@ -11696,11 +11696,16 @@ impl Vmos {
         (id, page): (u64, u64),
         (write, actor): (bool, Option<JobId>),
     ) -> Result<Pg, FaultError> {
-        let pfn = if write {
-            self.zero_fill_store(mm, jobs, (id, page), actor)?
+        // (the charges of this section are made by design, amendment item 6 and the owner's ruling of STR16: a hole is a page the kernel makes, and the job of the VMO (or the writer) pays for it and for
+        // its index leaf, as for a page a supply brings. They are counted with a stack's growth, not as a fault's charge (`debug_stat` 265, OD224 (2)): that counter is for a fault that charges by accident)
+        let mark = jobs.growth_begin();
+        let made = if write {
+            self.zero_fill_store(mm, jobs, (id, page), actor)
         } else {
-            self.zero_fill_load(mm, jobs, (id, page))?
+            self.zero_fill_load(mm, jobs, (id, page))
         };
+        jobs.growth_end(mark);
+        let pfn = made?;
         Ok(Pg::Got {
             pfn,
             own: write,
