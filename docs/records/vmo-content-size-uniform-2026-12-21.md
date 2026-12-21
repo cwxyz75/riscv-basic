@@ -52,11 +52,11 @@ every stream transfer passes.
 
 | Kind | Made by | Size | Content size | Resize | Maker (STR7) | Children | Streams |
 |---|---|---|---|---|---|---|---|
-| Ordinary, no content size | `vmo_create` (`ksys/src/vmo.rs:113`); the kernel's own (`vmo_with_bytes`, `kernel/src/vmofam.rs:1637`, the boot image among them) | bytes rounded up to pages; bytes 0 is INVALID_ARGS (`vmo.rs:117-122`) | **none**: no `FileRec`. The info topic reports `pages * 4096` (`ksys/src/info.rs:272-276`) | `vmo_set_size` with RESIZE if made RESIZABLE | nobody: `vmo_create_view` is BAD_STATE (`vmo.rs:877`) | page-aligned offset and length (`ksys/src/proc.rs:3537`) | `stream_create` BAD_STATE (`ksys/src/stream.rs:165`) |
+| Ordinary, no content size | `vmo_create` (`ksys/src/vmo.rs:113`); the kernel's own (`vmo_with_bytes`, `kernel/src/vmofam.rs:1637`, the boot image among them) | bytes rounded up to pages; bytes 0 is INVALID_ARGS (`vmo.rs:117-122`) | **none**: no `FileRec`. The info topic reports `pages * 4096` (`ksys/src/info.rs:272-276`) | `vmo_set_size` with RESIZE if made RESIZABLE | nobody: `vmo_create_view` is BAD_STATE (`view_counted`, `ksys/src/stream.rs:362-376`) | page-aligned offset and length (`ksys/src/proc.rs:3537`) | `stream_create` BAD_STATE (`ksys/src/stream.rs:165`) |
 | Ordinary with a content size (STR1) | the above, then `vmo_set_content_size` (RESIZE) | as above, grown if RESIZABLE when the content passes it (`file_room`, `file.rs:299`) | `FileRec.content`, made by the **first** call, which "adopts what the VMO holds: nothing is zeroed" (`file.rs:316-341`). Later growths zero the gap | as above; `vmo_set_size` shrink clips the content | the first non-view handle that sets a size claims it (STR7; STR15 makes the claim explicit) | as above | yes, READ/WRITE/APPEND |
 | Read-only child (OD213 (9)) | `vmo_create_child` from a handle without WRITE | page-aligned length | **cannot have one**: `vmo_set_content_size` is ACCESS_DENIED (`file_check` returns `ReadOnly`), and its handle has no RESIZE anyway | never | nobody | read-only too | BAD_STATE: it has no content size. The stream read path would accept it (`file_read_step` lets `ReadOnly` through, `file.rs:837-841`) |
 | RESERVE child, LARGE VMO, a VMO with a pager above it, hidden node | various | — | **cannot have one**: `file_check` is NotFile, so `vmo_set_content_size` is NOT_SUPPORTED and streams are BAD_STATE | — | nobody | — | no |
-| Device and DMA VMOs | `vmo_create_physical`, `vmo_create_dma_in` | fixed | cannot (`VmoError::Device`) | no | nobody | NOT_SUPPORTED | no |
+| Device and DMA VMOs | `vmo_create_physical`, `vmo_create_dma_in` | fixed | cannot (`file_check`: `VmoError::Device` for a device VMO, `NotFile` for a DMA one, both NOT_SUPPORTED, `ksys/src/stream.rs:24`) | no | nobody | NOT_SUPPORTED | no |
 | Pager VMO, not FILE | `pager_create_vmo` flags 0 or RESIZABLE | bytes, pages; RESIZABLE grows by `vmo_set_size` (OD248) | **cannot have one** (`file_check`: `v.pager.is_some() && v.file.is_none()`) | as flagged | nobody | PRIVATE only (no SNAPSHOT, MM9) | no |
 | FILE (STR3) | `pager_create_vmo` with FILE | `TOP` for life | **from creation**, `= bytes`, which may be unaligned or 0 (`create_pager_file_in`, `kcore/src/aspace.rs:6131-6155`) | `vmo_set_size` ACCESS_DENIED; grows and is cut by its content size, a cut allowed with children | its creating handle claims (STR15, planned); today the first size set | PRIVATE asks the parent's end (`file_end`) | yes. A fault, `vmo_read_async` and a supply stop at `last` (`Vmo::file_end`, `aspace.rs:1417`; `ksys/src/aread.rs:394`) |
 | FILE plus TRAP_DIRTY (STR4) | flag at creation | as FILE | as FILE | as FILE | as FILE | as FILE | yes; a write through a view needs a grant |
@@ -84,7 +84,9 @@ Rules that differ by kind, in one list:
 ## 3. The uniform model, as rules
 
 **U1. Every VMO has a content size, always.** It is a plain `u64` on the VMO (`Vmo.content`), beside `pages`, with the time of its last
-change (`Vmo.modified_ns`). It is not in `FileRec`.
+change (`Vmo.modified_ns`) and its generation (`Vmo.content_gen`, bumped at every change). None of them is in `FileRec`. The generation
+moves too: `vmo_set_content_size`'s own sliced gap zeroing reads it to see a shrink and regrowth between its sections (`gap_cleared` at
+`file.rs:447`, the field's reason at `file.rs:31-33`), and a VMO with no record would otherwise have none.
 
 **U2. It starts as the byte count the VMO was made with**, not rounded:
 
@@ -120,12 +122,13 @@ how long they are must make the VMO at that length, or write through a stream.
 
 **U5. `stream_create` works on any VMO `vmo_read` can read.** The rights are as today: READ on the stream needs READ on the VMO, and
 WRITE needs WRITE. A stream with WRITE is refused NOT_SUPPORTED, when it is made, on the VMOs whose writes or growth the transfer
-machinery cannot do: a LARGE VMO, a pager VMO without FILE, a VMO with a pager above it, and a RESERVE child. These are today's
+machinery cannot do: a LARGE VMO, a pager VMO without FILE, a VMO with a pager above it, a RESERVE child, and a DMA VMO. These are today's
 `file_check` refusals, now stated as what they are: properties of the memory, as Fuchsia refuses physical and contiguous VMOs. They are no
-longer "this VMO has no content size". Device and DMA VMOs are refused for READ as well, as `vmo_read` refuses them.
+longer "this VMO has no content size". A device VMO is refused for READ as well, as `vmo_read` refuses it (`read_step_into`,
+`kcore/src/aspace.rs:9531-9533`). A DMA VMO is readable by `vmo_read`, so a READ stream works on it.
 
 **U6. The file machinery is made when it is first needed.** `FileRec` keeps the append hold, the streams map, `limit` and `granter`,
-`trap`, `writer_pays`, `gen`, the maker and the holders' counts, `pending`, and STR16's `held`. It is made by the first of:
+`trap`, `writer_pays`, the maker and the holders' counts, `pending`, and STR16's `held`. It is made by the first of:
 
 - `stream_create`;
 - `vmo_create_view`;
@@ -133,7 +136,7 @@ longer "this VMO has no content size". Device and DMA VMOs are refused for READ 
 - `pager_create_vmo` with FILE, at creation, as today;
 - STR15's `vmo_create_maker`.
 
-`vmo_set_content_size` makes none. It moves the number, bumps `gen` if a record exists, and raises `limit` if a granter exists.
+`vmo_set_content_size` makes none. It moves the number and the generation, and raises `limit` if a granter exists.
 
 **U7. FILE is a flag on the VMO, not "a pager VMO with a `FileRec`".** `Vmo::is_file_pager` reads a bit set at creation. Its meaning is
 unchanged: the size is `TOP`, the end of content bounds faults and supplies (ST6), and `vmo_set_size` is refused.
@@ -190,8 +193,9 @@ So it is dominated by the uniform model: about the same kernel work, and more ki
 - `vmo_set_content_size`'s adoption, `stream_create`'s and `vmo_create_view`'s BAD_STATE, and the content of a fresh VMO all change
   meanings, so the uniform model is a **major bump**.
 - **Every changed meaning exists only on the unmerged epic.** `git diff origin/main origin/epic/streams -- docs/reference/SYSCALLS.md`
-  shows that content size, streams, views, FILE and grants arrived in 27.2 to 27.7 on `epic/streams`. `main` is at 27.0 and has no
-  content size at all.
+  shows that content size, streams, views, FILE and grants arrived in 27.2 to 27.7 on `epic/streams`. `main` is at 27.1
+  (`abi/src/version.rs`: NR14's minor; main's own version-history line still says 27.0, which is stale) and has no content size at
+  all.
 - Against `main`, the only call whose meaning changes is `vmo_create_child`: an unaligned `bytes` stops being INVALID_ARGS. That is a
   relaxation.
 - STR15 is already 28.0 (owner, 2026-12-21: follow the written rule). STR16 takes "the next major" too. By the same rule, whichever of
@@ -210,10 +214,11 @@ the `Vmo.content` refactor (or a `FileRec` per child).
 - Today every VMO is **already charged for a `FileRec` it may never have**. `VMO_RECORD_BYTES` went from 4032 to 4480 in STR1 "for a
   VMO's file record ... 384 bytes in a 512-byte class", and `kcore/tests/record_bytes.rs` holds it by giving every VMO it measures a
   content size (`kcore/src/job.rs:59-61`).
-- The uniform model adds 16 bytes to each `Vmo` slot (`content`, `modified_ns`) and removes the same 16 bytes from `FileRec`. STR16
-  adds 8 to `FileRec` either way.
-- The charge does not move: the slot's 16 bytes and the record's room are both inside today's 4480, which the record-bytes test
-  re-measures. The engineer confirms with that test and adjusts the constant by measurement if a class boundary moves.
+- The uniform model adds 24 bytes to each `Vmo` slot (`content`, `modified_ns`, `content_gen`) and removes the same 24 bytes from
+  `FileRec`. STR16 adds 8 to `FileRec` either way.
+- **The charge may move a little, and is set by measurement.** The `Vmo` slot grows by 24 bytes. `FileRec` may not drop out of its
+  512-byte class when it loses them, so the heap a VMO holds with a record can rise by up to the slot's growth. `kcore/tests/record_bytes.rs`
+  re-measures it, and `VMO_RECORD_BYTES` follows the measurement. Expect tens of bytes on 4480, not a new class.
 
 **Who pays for the lazily made `FileRec`.** The VMO's job, through `VMO_RECORD_BYTES`, as today. That is the creator-pays rule
 (OD212). The lazy creators (stream, view, maker, attach) are each charged their own object as now.
@@ -276,10 +281,14 @@ not a scan, but it is a new allocation on a path NR0's work made lean. The unifo
   - It is then grown by `vmo_set_size` and written by `vmo_write` while it is served by messages (`memfs/src/store.rs:360-410`,
     `resize_pages`). Under U3, `vmo_set_size` does not raise the content.
   - It gets its first content size only at its first stream open: `attach_stream(v, key, len)`, called by `PagedStore::open_stream`
-    (`store.rs:259-279`), whose doc says "a first size adopts what the VMO holds".
+    (`store.rs:259-279`). The trait's doc (`store.rs:197`) says "a first size adopts what the VMO holds".
   - Under U4 that call is a **growth** whenever the file grew past its creation size, and it would zero the file's bytes.
-  - So **memfs must keep the content size equal to the file's length for every file, from the VMO's creation**: one
-    `vmo_set_content_size` in `resize_pages` for every file, not only streamed ones. `attach_stream` then sets no size. This is a
+  - So **memfs must keep the content size equal to the file's length for every file, from the VMO's creation**. A VMO is made in three
+    places, `resize_pages`, `share` (`store.rs:247-249`) and `open_stream` (`:266-268`), each at `round_up(len).max(PAGE)`, and
+    `resize` returns early when the length does not change (`:334`). So the length is set where the VMO is made (the `Vmos::create` of the
+    trait takes the length as well as the size), and again at every change of length in `resize_pages`, for every file. `attach_stream`
+    then sets no size. The trait's contract for `set_content_size` ("Only called for a VMO attach_stream was called for", `store.rs:202`)
+    and the fake's assert of it (`memfs/tests/common/mod.rs:146-150`) change with it. This is a
     required caller move, and it goes in STR17 with the kernel change, as STR15 moves its callers. With it, memfs's own tail zeroing
     (`store.rs:404-409`) is the kernel's for every file.
   - procd announces a length at or below its creation size (`procd.rs:601-616`), which is a shrink, so it is safe.
@@ -328,13 +337,22 @@ not a scan, but it is a new allocation on a path NR0's work made lean. The unifo
   - The image copy goes (section 7).
   - procd's call goes.
   - A suite test: a boot-image file's stream is over a child, and memfsd's job holds no copy.
-  - Rough size: `memfsd.rs`, `procd.rs`, one suite test, the memfs fake.
+  - Rough size: `memfsd.rs`, `procd.rs`, one suite test. (The memfs fake moves in STR17.)
 
 **Before STR10 starts:** STR17 has landed. fsd's FILE VMOs are the same under both shapes, but STR10's let-go and size code reads
 `content` and the maker, and it should be written against `Vmo.content` and the lazy record, not migrated afterwards. STR10's
 `blocked_by` gains STR17.
 
-**Order with STR15 and STR16.** They touch the same struct. Any order works, and the second to land merges `FileRec`. If the owner
+**Order with STR15 and STR16: STR15 first.** Today the maker is claimed by the first `vmo_set_content_size` of a non-view object, and
+the claim needs a `FileRec` (`kernel/src/user/stream.rs:1183-1185`, `claim_maker`; `Vmos::file_claim`, `file.rs:1138-1148`). STR17's
+`vmo_set_content_size` makes no record, and STR17's memfs move leaves `attach_stream` with no size call. Landed before STR15, that would
+leave memfsd's `/tmp` files, procd's snapshots (`procd.rs:573-577`) and the suite's STR7 tests (`init/src/stream_tests.rs:10-18`) with
+no maker, and NO_HOLDERS would never rise. So **STR17 is blocked by STR15**, whose explicit claim makes the record with
+`file_rec_ensure`. STR16 may land in either order, and the second to land merges `FileRec`.
+
+**A gap in STR15 found here.** procd (STR12, merged after STR15 was planned) claims implicitly too: it sets a content size and binds
+NO_HOLDERS on the same handle (`procd.rs:573-577`, `:725`). STR15's table of callers does not list it, and it must call
+`vmo_create_maker`. A note has been added to STR15. If the owner
 allows one major for several tickets of the epic (Q1), landing STR15, STR16 and STR17 before the epic merges costs one bump.
 
 ## 9. Risks, and questions only the owner can answer
@@ -344,7 +362,8 @@ allows one major for several tickets of the epic (Q1), landing STR15, STR16 and 
 - **R1.** A caller that relied on "first size adopts" with a growth loses bytes. memfs does today (section 7), so STR17 moves it in
   the same PR. A suite test pins it: a `/tmp` file grown by messages past its first page, then opened for a stream, reads whole. The
   grep in STR17's acceptance covers the rest.
-- **R2.** The read gate is widened to kinds no stream has read before: a pager VMO without FILE, a pager-above child, a RESERVE child.
+- **R2.** The read gate is widened to kinds no stream has read before: a pager VMO without FILE, a pager-above child, a RESERVE child,
+  a LARGE VMO and a DMA VMO.
   Each needs a suite test of a stream read that waits for a page. If one cannot be made right in STR17, it stays refused (NOT_SUPPORTED)
   with its reason in SYSCALLS. It is a property of the memory, not a missing content size.
 - **R3.** An unaligned child shows the source's bytes in its last page through a mapping or `vmo_read` (section 3). This is not new in
@@ -433,7 +452,7 @@ This is better than a separate call because:
 The cost:
 
 - It changes the meaning of `pager_grant`'s result and `pager_revoke`'s registers for grant-limited files. That is a **major bump**, on
-  calls that exist only on `epic/streams` (27.3 and 27.6; `main` is 27.0 and has neither).
+  calls that exist only on `epic/streams` (27.3 and 27.6; `main` is 27.1 and has neither).
 - In-tree users: memfsd's grant code (`revoke`, the grant answer) and its fake (`memfs/tests/common/mod.rs`), and the STR2 and STR4
   host and suite tests. The VMO topic gains `limit`.
 - **The alternative, also defensible:** give the trapped model its own pair (`pager_grant_pages`, `pager_revoke_pages`), as STR2 gave
@@ -473,7 +492,7 @@ The cost:
   that remain describe the memory, as Fuchsia's do.
 - **It does what the owner asked for in the boot-image case,** with no new right, no flag and no "file-like parent". A read-only child
   is made at the file's length and is streamable.
-- **It costs about one STR3-sized kernel ticket.** No memory is added per VMO beyond 16 bytes inside today's charge, and nothing is
+- **It costs about one STR3-sized kernel ticket.** About 24 bytes per VMO are added, set by measurement, and nothing is
   added per event. Every changed meaning is still unmerged, so `main` sees only one relaxation.
 - **The intermediate option** needs most of the same refactor and leaves one more kind than today. It is not recommended.
 - **Keeping the kinds** would cost the least now, but leaves memfsd's copies (up to the image's size, in memfsd's job), a BAD_STATE
@@ -481,9 +500,10 @@ The cost:
 
 **If the owner rejects this**, the smallest steps that remove the boot-image copy within the kinds are:
 
-1. **RESIZE on memfsd's image handle**, so that a child keeps it (`vmo_create_child` passes RESIZE when the source has it, T326), and
-   the child can be given a content size. This needs `file_check` to accept a read-only child for `vmo_set_content_size`, which today
-   refuses it. That is one rule changed in the kernel, and a widening of memfsd's authority over the image.
+1. **RESIZE on memfsd's image handle, and on its children.** Today a read-only child never has RESIZE, whatever the source had
+   (`ksys/src/proc.rs:3604-3612`), and the image handle has no WRITE, so all its children are read-only. So this needs two kernel rules
+   changed: the child-rights rule, so that a read-only child keeps RESIZE, and `file_check`, so that it accepts a read-only child for
+   `vmo_set_content_size`. It also widens memfsd's authority over the image.
 2. Or **content size at child creation, when the parent has one**, plus a content size on the kernel's image (made at boot). That is the
    intermediate option restricted to file-like parents, the special case the owner called weird.
 

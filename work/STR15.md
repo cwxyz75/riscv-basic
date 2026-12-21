@@ -286,7 +286,11 @@ with care. STR14 (hold priority, rule B) does not touch these words.
 **STR17** (every VMO has a content size from creation; `docs/records/vmo-content-size-uniform-2026-12-21.md`) removes the error
 "BAD_STATE: the VMO has no content size" of `vmo_create_maker` and the sentence "A server handed a VMO first gives it a content size if
 it has none"; the claim makes the file record with STR17's `file_rec_ensure` if none exists. The boot image's row reads "not claimable
-(no RESIZE)". If STR17 lands first, implement it that way; if this ticket lands first, STR17 removes them. The logic is unchanged.
+(no RESIZE)". STR17 is blocked by this ticket, which lands first: STR17 then removes them. The logic is unchanged.
+
+**A caller missing from item 6's table:** procd (STR12, merged after this ticket was planned). `make_snapshot` sets a content size and
+binds NO_HOLDERS on the same handle (`daemons/src/bin/procd.rs:573-577`, `:725`), so it relies on the implicit claim this ticket
+removes. It must call `vmo_create_maker` after the size, and bind NO_HOLDERS on the maker. Add it to the table and to the grep.
 
 ### Owner's answers (2026-12-21)
 

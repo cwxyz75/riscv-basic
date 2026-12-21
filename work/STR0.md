@@ -76,8 +76,8 @@ File and line references are to commit 1c1cfc87 (2026-12-20); find the named fun
 | STR14 | Kernel: a hold is a node of the donation graph, so a queued waiter's change of priority reaches its holder (D23 rule B, OD444) | STR1 |
 | STR15 | Kernel: the file maker is claimed explicitly (a FILE VMO's handle from creation, `vmo_create_maker` for an ordinary VMO and for adoption); `vmo_set_content_size` claims nothing | — |
 | STR16 | Kernel: a file's gap pages are the kernel's zeros. A watermark per file and a mark per page the pager holds above it; no request for a hole, no stale bytes after a cut | STR6 |
-| STR17 | Kernel: every VMO has a content size from its creation (a child's is the exact length asked for); the file record is made when first needed; streams on any VMO `vmo_read` reads (`docs/records/vmo-content-size-uniform-2026-12-21.md`) | — |
-| STR18 | memfsd streams boot-image files over an exact-length read-only child (the copies go); procd makes its snapshot at its length | STR17 |
+| STR17 | Kernel: every VMO has a content size from its creation (a child's is the exact length asked for); the file record is made when first needed; streams on any VMO `vmo_read` reads (`docs/records/vmo-content-size-uniform-2026-12-21.md`) | STR15 |
+| STR18 | memfsd streams boot-image files over an exact-length read-only child (the copies go); procd makes its snapshot at its length | STR15, STR17 |
 
 **Order.** STR1, then STR2, STR3 and STR7 in parallel with STR8; STR4, STR5, STR6 in turn. STR9 lands before fsd, so the stream calls meet
 real programs before the dirty trap exists.

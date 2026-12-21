@@ -7,7 +7,7 @@ horizon: long
 complexity: L
 change_risk: L
 epic: streams
-blocked_by: [STR17]
+blocked_by: [STR15, STR17]
 refs: [STR0, STR9, STR12, STR17, OD212, OD213, S4-SPEC]
 ---
 
@@ -39,7 +39,8 @@ File and line references are to a7f7312d on `epic/streams`.
    image's zero padding (`proto::bootimg` starts every file on a page and zeros the rest of its last page; `init`, `sessiond` and
    `authd` check it). Say so beside `file_vmo`.
 3. **procd.** `make_snapshot` makes the VMO at `text.len()` when it is not 0, and drops its `vmo_set_content_size`. An empty rendering
-   keeps one page and sets 0.
+   keeps one page and sets 0. procd claims its snapshot with `vmo_create_maker` (STR15 moves that call) and binds NO_HOLDERS on the
+   maker, as today it binds it on the handle that set the size (`procd.rs:573-577`).
 4. The memfs fake (`memfs/tests/common/mod.rs`) needs nothing more than STR17 gives it.
 
 No kernel, ABI or lock change. No spec change: S4-SPEC's 2026-12-20 amendment, item 1 ("A file of the boot image has a stream with READ
