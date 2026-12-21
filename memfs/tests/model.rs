@@ -667,3 +667,47 @@ fn set_size_at_exactly_the_file_limit() {
     assert_eq!(fs.write(f, max, b"x"), Err(Error::TooBig));
     assert_eq!(fs.write(f, max - 1, b"x"), Ok(1));
 }
+
+/// `read_dir_visit` is `read_dir` without a copy: the same entries, in the same order, from the same place, and the same errors.
+#[test]
+fn read_dir_visit_lists_what_read_dir_does() {
+    let mut fs = Fs::new(Limits::default());
+    for n in ["b", "a", "d", "c"] {
+        fs.create_file(ROOT, n.as_bytes()).unwrap();
+    }
+    fs.mkdir(ROOT, b"sub").unwrap();
+    for (after, max) in [
+        (None, 100),
+        (None, 2),
+        (Some(&b"b"[..]), 100),
+        (Some(&b"zzz"[..]), 4),
+        (None, 0),
+    ] {
+        let mut seen: Vec<(Vec<u8>, Kind)> = Vec::new();
+        fs.read_dir_visit(ROOT, after, max, |n, k| {
+            seen.push((n.to_vec(), k));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(Ok(seen), fs.read_dir(ROOT, after, max));
+    }
+    // a visitor's error ends the walk with it
+    let mut n = 0;
+    assert_eq!(
+        fs.read_dir_visit(ROOT, None, 100, |_, _| {
+            n += 1;
+            if n == 2 {
+                Err(Error::NoMemory)
+            } else {
+                Ok(())
+            }
+        }),
+        Err(Error::NoMemory)
+    );
+    assert_eq!(n, 2);
+    let f = fs.lookup(ROOT, b"c").unwrap();
+    assert_eq!(
+        fs.read_dir_visit(f, None, 1, |_, _| Ok(())),
+        Err(Error::NotDirectory)
+    );
+}
