@@ -61,9 +61,9 @@ A crate a workspace manifest in the closure asks for directly carries `[direct: 
 A crate or a daemon that links alloc today, with the ticket that converts it. The list is the state of the tree when FA2 merged (after FA1 and FA3: `kcore` is not here
 because it left the closure, FA3; `kshared` is alloc-free). A row comes off in the change that converts its crate.
 
-- crate `proto` — FA4 (all but `proto::net`), FA10 (`proto::net`)
-- crate `data` — FA4 (FA9 if its conversion is large: `sessiond` serves it)
-- crate `profile` — FA4 (FA9 if its conversion is large)
+- crate `proto` — FA8 (`proto::tty`), FA10 (`proto::net`, `netledger`)
+- crate `data` — FA9 (sessiond serves it)
+- crate `profile` — FA9
 - crate `memfs` — FA6
 - crate `doofs` — FA7
 - crate `fsfmt` — FA7
