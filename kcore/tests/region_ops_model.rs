@@ -1178,3 +1178,80 @@ fn a_placement_goes_past_a_range_a_replacement_reserves() {
         "the abort frees the range"
     );
 }
+
+/// STR7: a REPLACE that maps a file through a view counts the new region and gives the old ones back in one section, and is refused (`NoSuchVmo`, the answer of a handle that is gone) when
+/// the file shows no holder outside its maker, which is what the close of the view's last holder leaves: nothing is counted, no region is made, the reference is given back, and the maker is
+/// not told again (the last close posted its note already).
+#[test]
+fn a_replace_through_a_view_counts_its_region_and_is_refused_when_the_views_close_came_first() {
+    use kcore::aspace::{FileAt, Hold};
+    use kcore::object::ObjId;
+    let mut mm = Mm {
+        db: FrameDb::new(2000, 500),
+        mem: FakeMem::default(),
+    };
+    let mut vmos = Vmos::new();
+    let mut jobs = Jobs::new();
+    let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+    vmos.reserve_one().unwrap();
+    let id = vmos.create(&mut jobs, 4).id;
+    let mut at = FileAt::NEW;
+    assert!(vmos
+        .set_content_size_step(&mut mm, &mut jobs, id, 4 * PAGE, 1, &mut at)
+        .unwrap());
+    let maker = ObjId::from_words([7, 0]).unwrap();
+    assert!(vmos.file_claim(id, maker));
+    let vr = vmos.vr(id);
+    let rw = Perms::RW.user();
+    let replace = |a: &mut AddressSpace,
+                   mm: &mut Mm<FakeMem>,
+                   vmos: &mut Vmos,
+                   jobs: &mut Jobs,
+                   _t: u32|
+     -> Result<(), RegionError> {
+        let token = a
+            .replace_begin_in(&mut Single::new(mm, vmos, jobs), BASE, 2 * PAGE)
+            .unwrap();
+        let mut cursor = BASE;
+        a.replace_clear_step(mm, &mut cursor, BASE + 2 * PAGE, 64, 4096);
+        let mut mem = Single::new(mm, vmos, jobs);
+        let fam = a.replace_prepare_in(&mut mem, (BASE, 2 * PAGE, token), (vr, 0), rw)?;
+        a.replace_swap_in(
+            &mut mem,
+            (BASE, BASE + 2 * PAGE, token),
+            (vr, 0, 0, fam),
+            (rw, rw),
+            true,
+        )
+    };
+    // (a view holds the file; a viewed mapping is there; a viewed replace over it leaves one region counted)
+    assert!(vmos.file_out_add(id, Hold::NONE));
+    a.map_region_max(&mut vmos, BASE, 2, vr, 0, rw, rw).unwrap();
+    assert!(a.set_viewed(&mut vmos, BASE));
+    assert_eq!(vmos.file_counts(id), Some((2, 0, 1)));
+    replace(&mut a, &mut mm, &mut vmos, &mut jobs, 1).unwrap();
+    assert_eq!(
+        vmos.file_counts(id),
+        Some((2, 0, 1)),
+        "the old region went, the new one is counted"
+    );
+    // (the view's close, then the mapping's: the file shows none, and the maker was told once)
+    vmos.file_out_drop(id, Hold::NONE);
+    a.unmap_range(&mut mm, &mut vmos, &mut jobs, BASE, 2 * PAGE)
+        .unwrap();
+    assert_eq!(vmos.file_counts(id), Some((0, 0, 0)));
+    assert_eq!(
+        vmos.take_holders().map(|(v, o)| (v.id, o)),
+        Some((id, maker))
+    );
+    assert!(vmos.take_holders().is_none());
+    // (a REPLACE resolved from the view before its close: refused now, nothing made or counted, no second note)
+    let r = replace(&mut a, &mut mm, &mut vmos, &mut jobs, 2);
+    assert_eq!(r, Err(RegionError::NoSuchVmo));
+    assert!(a.regions_info().is_empty(), "no region was made");
+    assert_eq!(vmos.file_counts(id), Some((0, 0, 0)));
+    assert!(vmos.take_holders().is_none(), "no second note");
+    a.destroy(&mut mm, &mut vmos, &mut jobs);
+    vmos.file_unclaim(id);
+    vmos.release(&mut mm, &mut jobs, id).unwrap();
+}

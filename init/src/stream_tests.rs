@@ -1682,3 +1682,48 @@ pub fn vmo_create_view_checks_its_arguments() -> Outcome {
     ensure!(level(v), "the level did not move");
     Ok(())
 }
+
+/// Only the handle `vmo_create` made can wait for NO_HOLDERS (a child's, a view's made with fewer rights and a duplicate narrowed below WAIT cannot: ACCESS_DENIED), and a PRIVATE child
+/// of a view that was made with EXECUTE counts in `exec_out` until its last reference goes, so a server never reads "nothing runs from the file" while a child that can run it lives (the
+/// view that made it is closed first).
+pub fn a_files_wait_right_is_the_makers_alone_and_a_child_that_can_run_it_is_counted() -> Outcome {
+    let v = file(2, true, 4096)?;
+    ensure!(
+        st(sys::object_wait(v, sig::NO_HOLDERS, 0)) != Some(S::AccessDenied),
+        "the handle vmo_create made can wait"
+    );
+    let w = view(v)?;
+    let narrow = weaker(v, Rights::READ.0 | Rights::DUPLICATE.0 | Rights::INSPECT.0)?;
+    ensure_eq!(
+        st(sys::object_wait(narrow, sig::NO_HOLDERS, 0)),
+        Some(S::AccessDenied),
+        "a duplicate without WAIT cannot wait"
+    );
+    let child = ok(
+        sys::vmo_create_child(w, 0, 4096, 0, rt::abi::child_flags::PRIVATE),
+        "a PRIVATE child of a view",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        st(sys::object_wait(child, sig::NO_HOLDERS, 0)),
+        Some(S::AccessDenied),
+        "a child's handle never has WAIT"
+    );
+    ensure_eq!(
+        counts(v)?,
+        (2, 2, 1),
+        "the view and the child that can execute"
+    );
+    sys::handle_close(w);
+    ensure_eq!(
+        counts(v)?,
+        (1, 1, 0),
+        "the view's close leaves the child: it holds the file and can run it"
+    );
+    ensure!(!level(v), "the child holds the file");
+    sys::handle_close(child);
+    ensure_eq!(counts(v)?, (0, 0, 0), "the child's close gave it back");
+    hears(v, "the child went")?;
+    sys::handle_close(narrow);
+    Ok(())
+}

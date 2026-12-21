@@ -1215,6 +1215,7 @@ fn a_loggers_walk_names_the_spaces_that_lost_a_translation() {
     vmos.release(&mut mm, &mut jobs, src.id).unwrap();
 }
 
+/// (A REPLACE through a view, with its refusal when the view's close came first, is `region_ops_model`'s `a_replace_through_a_view_counts_its_region_and_is_refused_when_the_views_close_came_first`; a clone's region is a viewed mapping like any other here; a region's front cut, the `maps_shift`, is the unmap of a prefix, which the random unmaps make.)
 /// STR7: a file's counts of the holders outside its maker (`outside`, `exec_out`, `write_out`) against a recount from the things that hold it (the views and streams a list keeps, the regions
 /// `regions_info` shows, the PRIVATE children made from a view), after random views, maps, splits (unmap and protect of part of a region), merges, children and closes; and the note the last
 /// close leaves: one per change of the count to 0, none otherwise, and none once the maker is gone.
@@ -1246,7 +1247,7 @@ fn a_files_outside_counts_equal_a_recount_of_its_holders() {
         let mut claimed = false;
         // (views and streams: what each was counted with)
         let mut holds: Vec<Hold> = Vec::new();
-        let mut children: Vec<u64> = Vec::new();
+        let mut children: Vec<(u64, bool)> = Vec::new();
         for step in 0..400 {
             let ctx = format!("seed {seed} step {step}");
             let before = vmos.file_outside(file.id).unwrap();
@@ -1329,16 +1330,18 @@ fn a_files_outside_counts_equal_a_recount_of_its_holders() {
                         vmos.child_attach(&mut jobs, c.id, file.id, 0, VPAGES, ChildMode::Private);
                         // (a child made from a view is counted; a child made from the maker's own object is not)
                         if rng.chance(70) {
-                            assert!(vmos.child_outside(c.id, file.id), "{ctx}");
-                            assert!(!vmos.child_outside(c.id, file.id), "{ctx}: once");
-                            children.push(c.id);
+                            // (counted with the EXECUTE its handle was made with: it can run the file's bytes)
+                            let exec = rng.chance(40);
+                            assert!(vmos.child_outside(c.id, file.id, exec), "{ctx}");
+                            assert!(!vmos.child_outside(c.id, file.id, exec), "{ctx}: once");
+                            children.push((c.id, exec));
                         } else {
                             vmos.release(&mut mm, &mut jobs, c.id).unwrap();
                         }
                     }
                 }
                 8 if !children.is_empty() => {
-                    let c = children.swap_remove(rng.below(children.len() as u64) as usize);
+                    let (c, _) = children.swap_remove(rng.below(children.len() as u64) as usize);
                     vmos.release(&mut mm, &mut jobs, c).unwrap();
                     while vmos.drain_dying(&mut mm, &mut jobs, 16) {}
                 }
@@ -1365,7 +1368,10 @@ fn a_files_outside_counts_equal_a_recount_of_its_holders() {
                 ex += u32::from(r.perms.exec);
                 wr += u32::from(r.perms.write);
             }
-            out += children.len() as u32;
+            for (_, exec) in &children {
+                out += 1;
+                ex += u32::from(*exec);
+            }
             assert_eq!(
                 vmos.file_counts(file.id),
                 Some((out, ex, wr)),
@@ -1393,7 +1399,7 @@ fn a_files_outside_counts_equal_a_recount_of_its_holders() {
         }
         a.unmap_range(&mut mm, &mut vmos, &mut jobs, BASE, WIN * PAGE)
             .unwrap();
-        for c in children.drain(..) {
+        for (c, _) in children.drain(..) {
             vmos.release(&mut mm, &mut jobs, c).unwrap();
         }
         while vmos.drain_dying(&mut mm, &mut jobs, 16) {}
