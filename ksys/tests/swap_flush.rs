@@ -231,6 +231,31 @@ impl W {
         node
     }
 
+    /// [`W::read`] of a call that needs a run of `run` pages from `page` (T389: `pager_supply`'s source).
+    fn read_run(&mut self, a: usize, vmo: VmoRef, page: u64, tid: u64, run: u32) -> Box<WaitNode> {
+        let need = PagerNeed {
+            pager: u32::try_from(self.pagers[a].id).unwrap(),
+            vmo,
+            page,
+            pages: run,
+        };
+        let mut node = Box::new(WaitNode::new(tid, vmo, page));
+        node.set_run(run);
+        let mut one = Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
+        let b = pager_wait_begin(&self.env, &mut one, &node, need, self.pagers[a].obj);
+        assert_eq!(b, Begin::Linked);
+        pager_flush_as(
+            &mut self.env,
+            &mut one,
+            self.pagers[a].obj,
+            Finder::Waiter {
+                prio: 3,
+                in_call: true,
+            },
+        );
+        node
+    }
+
     /// The waiters registered on area `a`'s pager.
     fn waiters(&self, a: usize) -> usize {
         ipc::with_pager(self.env.reg(), self.pagers[a].obj, |p| {
@@ -958,5 +983,50 @@ fn a_destroyed_vmos_waiter_ends_at_its_areas_next_event() {
         Some(true),
         "the answer's flush found the VMO gone: the waiter looks again"
     );
+    assert_eq!(w.waiters(0), 0);
+}
+
+/// T389: a wait for a run of pages out on swap (a supply's source) has the reads of the run's other pages begun with the first, as far as the window goes (2 pages
+/// here), so the call does not wait for them one at a time; a page of the run that is not out on swap is passed over.
+#[test]
+fn a_wait_for_a_run_begins_the_reads_of_the_run_as_far_as_the_window_goes() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = world(1);
+    let v = w.vmo(6);
+    // pages 0, 2, 3 and 4 are out on the area; 1 and 5 are resident
+    for page in [0, 2, 3, 4] {
+        let i = w.stage(0, v, page);
+        w.answer(0, i).unwrap();
+    }
+    let node = w.read_run(0, v, 0, 12, 6);
+    assert_eq!(node.result(), None);
+    assert!(w.read_io(0, v, 0).is_some(), "the page waited for");
+    assert!(
+        w.read_io(0, v, 1).is_none(),
+        "a resident page is passed over"
+    );
+    assert!(
+        w.read_io(0, v, 2).is_some(),
+        "the next page out on swap: read ahead"
+    );
+    assert!(
+        w.read_io(0, v, 3).is_none(),
+        "the window (2 pages) is full: the rest is asked for when the call goes on"
+    );
+    // a wait for one page reads ahead of nothing
+    let w2 = w.read_run(0, v, 4, 13, 1);
+    assert_eq!(w2.result(), None);
+    assert!(w.read_io(0, v, 3).is_none());
+    // (the swap pager answers every read: the waiters end Ok)
+    for page in [0, 2, 4] {
+        let r = w.read_io(0, v, page).expect("its read begun");
+        ipc::with_pager(w.env.reg(), w.pagers[0].obj, |p| {
+            p.area.as_deref_mut().unwrap().mark_sent(r)
+        })
+        .unwrap();
+        w.answer(0, r).unwrap();
+    }
+    assert_eq!(node.result().map(|r| r.is_ok()), Some(true));
+    assert_eq!(w2.result().map(|r| r.is_ok()), Some(true));
     assert_eq!(w.waiters(0), 0);
 }
