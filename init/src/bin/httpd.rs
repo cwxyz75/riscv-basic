@@ -323,7 +323,7 @@ impl Server {
                                 Ok(d) if !d.is_empty() => {
                                     *off += d.len() as u64;
                                     *left -= d.len() as u64;
-                                    *out = d;
+                                    *out = d.to_vec();
                                 }
                                 _ => {
                                     // the file cannot be finished: a reset, so the body is never taken for complete

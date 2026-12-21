@@ -1,13 +1,11 @@
 //! The client side of the launcher protocol (S4-SPEC section 6): ask the launcher service to start
 //! a program that lives in a VMO.
 
-extern crate alloc;
-
 use crate::rpc;
 use crate::sys;
 use abi::rights::Rights;
 use abi::status::Status;
-use alloc::vec::Vec;
+use falloc::{FVec, Reserved};
 use proto::launch;
 use proto::startup::Startup;
 
@@ -39,7 +37,12 @@ pub fn spawn_via(
     processes: u16,
 ) -> Result<Launched, i32> {
     // (LLIM3: strings over the inline limit go in a VMO of ours, which travels with the other handles: the launcher forwards it and never reads it)
-    let (startup_bytes, fwd) = crate::startup::pack(startup, forward.to_vec(), 0)?;
+    // (room for the strings' VMO handle `pack` may add is made here with the copy: `pack` then cannot refuse for want of it)
+    let mut own: FVec<u64> = FVec::try_with_capacity(forward.len().saturating_add(1))
+        .map_err(|_| Status::NoMemory.code())?;
+    own.try_extend_from_slice(forward)
+        .map_err(|_| Status::NoMemory.code())?;
+    let (startup_bytes, fwd) = crate::startup::pack(startup, own, 0)?;
     let req = launch::Spawn {
         txid,
         image_offset: offset,
@@ -62,9 +65,19 @@ pub fn spawn_via(
         close_extra(forward, &fwd);
         return Err(d.status);
     }
-    let mut hs: Vec<u64> = Vec::with_capacity(1 + fwd.len());
-    hs.push(d.a1 as u64);
-    hs.extend_from_slice(&fwd);
+    let hs = match FVec::try_with_capacity(1 + fwd.len()) {
+        Ok(mut hs) => {
+            // (room was made: these cannot refuse)
+            hs.try_push(d.a1 as u64).reserved();
+            hs.try_extend_from_slice(&fwd).reserved();
+            hs
+        }
+        Err(_) => {
+            sys::handle_close(d.a1 as u64);
+            close_extra(forward, &fwd);
+            return Err(Status::NoMemory.code());
+        }
+    };
     // One call, once (OD421), with no deadline (OD420): the launcher is a service on this machine, so the call waits for its answer or for PEER_CLOSED.
     let mut buf = [0u8; 16];
     let mut h = [0u64; launch::REPLY_HANDLES];

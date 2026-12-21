@@ -1158,7 +1158,10 @@ fn read_at(ch: u64, off: u64, out: &mut [u8]) -> Result<usize, i32> {
 
 fn stop_of(s: rt::fs::Stopped) -> pathres::Stop {
     match s {
-        rt::fs::Stopped::Link { consumed, target } => pathres::Stop::Symlink { consumed, target },
+        rt::fs::Stopped::Link { consumed, target } => pathres::Stop::Symlink {
+            consumed,
+            target: target.to_vec(),
+        },
         rt::fs::Stopped::Status(e) => pathres::Stop::Status(e.status()),
     }
 }
@@ -1838,7 +1841,10 @@ pub fn dir_entries(path: &[u8]) -> Result<Vec<(Vec<u8>, bool, bool)>, c_int> {
                 // (a page is a reply like a read's, and is sized like one)
                 match transfer(CHUNK, DATA_FLOOR, |n| fs.read_dir_page(&cookie, n)).0 {
                     Ok(page) if page.is_empty() => break Ok(()),
-                    Ok(page) => all.extend(page.into_iter().map(|e| (e.name, e.is_dir, e.is_link))),
+                    Ok(page) => all.extend(
+                        page.into_iter()
+                            .map(|e| (e.name.to_vec(), e.is_dir, e.is_link)),
+                    ),
                     Err(e) => break Err(errno_of(e.status())),
                 }
             };

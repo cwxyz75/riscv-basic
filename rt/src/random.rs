@@ -1,11 +1,8 @@
 //! The client of `/svc/random` (S9 step 5): `fill` bytes from the system's generator.
-extern crate alloc;
-
 use crate::fs::Fs;
 use crate::sys;
 use abi::signals;
 use abi::status::Status;
-use alloc::vec::Vec;
 use proto::random as pr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,7 +75,7 @@ impl Random {
                     RandomError::Sys(w.status)
                 });
             }
-            let mut buf: Vec<u8> = alloc::vec![0u8; 8 + pr::MAX_READ];
+            let mut buf = [0u8; 8 + pr::MAX_READ];
             loop {
                 let wait =
                     sys::object_wait(self.ch, signals::READABLE | signals::PEER_CLOSED, deadline);

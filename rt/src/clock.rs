@@ -1,11 +1,8 @@
 //! The client of `/svc/clock` (FS-SPEC section 7): the wall time in UTC nanoseconds and how far to trust it.
-extern crate alloc;
-
 use crate::fs::Fs;
 use crate::sys;
 use abi::signals;
 use abi::status::Status;
-use alloc::vec::Vec;
 use proto::clock as pc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,7 +71,7 @@ impl Clock {
             if wait.status != 0 {
                 return Err(ClockError::TimedOut);
             }
-            let mut buf: Vec<u8> = alloc::vec![0u8; pc::REPLY_LEN];
+            let mut buf = [0u8; pc::REPLY_LEN];
             let rd = sys::channel_read(
                 self.ch,
                 buf.as_mut_ptr(),

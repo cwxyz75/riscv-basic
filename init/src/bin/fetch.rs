@@ -16,10 +16,10 @@ mod prog;
 use alloc::format;
 use alloc::vec::Vec;
 use http1::{parse_response_head, ResponseError};
+use resolve::{resolve, ResolveError};
 use rngcore::sha256::Sha256;
 use rt::fs::Fs;
 use rt::net::{Net, NetError};
-use rt::resolve::{resolve, ResolveError};
 use rt::sys;
 
 fn parse_addr_port(s: &[u8]) -> Option<([u8; 4], u16)> {

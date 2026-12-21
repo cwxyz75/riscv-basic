@@ -60,7 +60,7 @@ lint-target:
 	cd home/kernel && cargo clippy -- -D warnings
 	# (user space's clippy is the pinned nightly's: `--no-deps`, so that the crates every build shares are linted once, by the host lint's stable clippy, and a newer nightly's new lints do not
 	# fail them here; rt, oslibc and init, which only user space builds, are linted by the nightly's clippy)
-	scripts/user_cargo.sh clippy --no-deps -p rt -p oslibc -p init -- -D warnings
+	scripts/user_cargo.sh clippy --no-deps -p rt -p resolve -p oslibc -p init -- -D warnings
 	# (FA2: the daemons are a package of their own; the same clippy, from inside `daemons/`)
 	scripts/user_cargo.sh -C daemons clippy --no-deps -p daemons -- -D warnings
 	cd kernel && cargo clippy -- -D warnings

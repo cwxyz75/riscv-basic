@@ -21,6 +21,7 @@ pub mod clock;
 pub mod console;
 pub mod devmgr;
 pub mod file;
+pub mod frame;
 pub mod launch;
 pub mod memd;
 pub mod net;

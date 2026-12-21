@@ -20515,7 +20515,7 @@ fn procd_lists_more_than_256_programs() -> Outcome {
             .read_dir()
             .map_err(|e| msg_e(e, line!()))?
             .into_iter()
-            .map(|e| e.name)
+            .map(|e| e.name.to_vec())
             .collect())
     };
     ensure!(
@@ -33586,7 +33586,7 @@ fn programs_are_refused_unless_their_abi_fits() -> Outcome {
         ("minor + 1", 24, minor.wrapping_add(1).to_le_bytes()),
         ("no note", 8, 0x7f7f_7f7fu32.to_le_bytes()),
     ] {
-        let mut copy = image.clone();
+        let mut copy = image.to_vec();
         copy[at + field..at + field + 4].copy_from_slice(&bytes);
         let r = rt::spawn::spawn_in(&copy, &startup, &[], j);
         ensure!(
@@ -34672,6 +34672,21 @@ fn code<T, E: Into<i32>>(r: Result<T, E>) -> Option<i32> {
     r.err().map(Into::into)
 }
 
+/// An `FVec` of these bytes, to compare with what the runtime hands out.
+fn fv(b: &[u8]) -> falloc::FVec<u8> {
+    falloc::FVec::try_from_slice(b).unwrap()
+}
+
+/// An `FVec` of these handles, for `rt::startup::pack`.
+fn fv64(h: &[u64]) -> falloc::FVec<u64> {
+    falloc::FVec::try_from_slice(h).unwrap()
+}
+
+/// A read's bytes as a plain `Vec`, to compare with the bytes a test expects (the runtime hands out `FVec`s).
+fn plain<E>(r: Result<falloc::FVec<u8>, E>) -> Result<Vec<u8>, E> {
+    r.map(|v| v.to_vec())
+}
+
 /// Start memfsd from the boot image: (process handle, a root connection with every right, the
 /// boot image VMO).
 fn start_memfsd() -> Result<(u64, Fs, u64), Detail> {
@@ -34723,7 +34738,7 @@ fn start_memfsd_env(job: Option<u64>, env: &[&str]) -> Result<(u64, Fs, u64), De
 }
 
 fn names(es: &[rt::fs::DirEntry]) -> Vec<Vec<u8>> {
-    es.iter().map(|e| e.name.clone()).collect()
+    es.iter().map(|e| e.name.to_vec()).collect()
 }
 
 fn memfsd_serves_the_boot_image() -> Outcome {
@@ -34806,7 +34821,7 @@ fn memfsd_serves_the_boot_image() -> Outcome {
         root.open_stop(b"usr/bin/hello", 0, prt::READ).err(),
         Some(rt::fs::Stopped::Link {
             consumed: 2,
-            target: b"../bin".to_vec()
+            target: fv(b"../bin")
         }),
         "/usr/bin is a link to ../bin"
     );
@@ -34818,15 +34833,16 @@ fn memfsd_serves_the_boot_image() -> Outcome {
     let mut view = Fs::new(root.ch);
     let (mut prog, _) = pathres::open_following(&table, b"/usr/bin/hello", |_, rel| {
         view.open_stop(rel, 0, prt::READ).map_err(|e| match e {
-            rt::fs::Stopped::Link { consumed, target } => {
-                pathres::Stop::Symlink { consumed, target }
-            }
+            rt::fs::Stopped::Link { consumed, target } => pathres::Stop::Symlink {
+                consumed,
+                target: target.to_vec(),
+            },
             rt::fs::Stopped::Status(s) => pathres::Stop::Status(s.status()),
         })
     })
     .map_err(|_| msg_at(line!()))?;
     ensure_eq!(
-        prog.read(0, 4),
+        plain(prog.read(0, 4)),
         Ok(b"\x7fELF".to_vec()),
         "a program read through /usr/bin"
     );
@@ -34897,21 +34913,29 @@ fn memfsd_serves_the_boot_image() -> Outcome {
     );
     ensure_eq!(f.size(), Ok(13), "its size");
     ensure_eq!(
-        f.read(7, 100),
+        plain(f.read(7, 100)),
         Ok(b"world\n".to_vec()),
         "a read from the middle"
     );
-    ensure_eq!(f.read(13, 10), Ok(vec![]), "a read at the end");
-    ensure_eq!(f.read(u64::MAX, 10), Ok(vec![]), "a read far past the end");
+    ensure_eq!(plain(f.read(13, 10)), Ok(vec![]), "a read at the end");
+    ensure_eq!(
+        plain(f.read(u64::MAX, 10)),
+        Ok(vec![]),
+        "a read far past the end"
+    );
     let mut g = root
         .open(b"home/sub/inner.txt", 0, prt::READ)
         .map_err(|e| msg_e(e, line!()))?;
-    ensure_eq!(g.read_all(), Ok(b"inner\n".to_vec()), "a nested fixture");
+    ensure_eq!(
+        plain(g.read_all()),
+        Ok(b"inner\n".to_vec()),
+        "a nested fixture"
+    );
     let mut t = root
         .open(b"etc/trusted", 0, prt::READ)
         .map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
-        t.read_all(),
+        plain(t.read_all()),
         Ok(include_bytes!("../../../bootfs/etc/trusted").to_vec()),
         "the trust list"
     );
@@ -34951,15 +34975,19 @@ fn memfsd_tmp_is_the_only_writable_place() -> Outcome {
         .open(b"note", pfl::CREATE, prt::READ | prt::WRITE)
         .map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(f.write(0, b"hello"), Ok(5), "write");
-    ensure_eq!(f.read_all(), Ok(b"hello".to_vec()), "read it back");
+    ensure_eq!(plain(f.read_all()), Ok(b"hello".to_vec()), "read it back");
     ensure_eq!(f.write(8, b"!"), Ok(1), "a write past the end");
     ensure_eq!(
-        f.read_all(),
+        plain(f.read_all()),
         Ok(b"hello\0\0\0!".to_vec()),
         "leaves a zero gap"
     );
     ensure_eq!(f.set_size(2), Ok(()), "truncate");
-    ensure_eq!(f.read_all(), Ok(b"he".to_vec()), "and the data is cut");
+    ensure_eq!(
+        plain(f.read_all()),
+        Ok(b"he".to_vec()),
+        "and the data is cut"
+    );
     ensure_eq!(tmp.mkdir(b"d"), Ok(()), "mkdir");
     ensure_eq!(code(tmp.mkdir(b"d")), Some(pst::EXISTS), "mkdir twice");
     ensure_eq!(
@@ -35046,7 +35074,7 @@ fn memfsd_takes_symlinks_up_to_4095_bytes() -> Outcome {
         "a link of 4,095 bytes is made"
     );
     ensure_eq!(
-        tmp.readlink(b"lnk"),
+        plain(tmp.readlink(b"lnk")),
         Ok(long.clone()),
         "and read back whole"
     );
@@ -35077,7 +35105,7 @@ fn memfsd_takes_symlinks_up_to_4095_bytes() -> Outcome {
         tmp.open_stop(b"d/rel", 0, prt::READ).err(),
         Some(Stopped::Link {
             consumed: 2,
-            target: b"f".to_vec()
+            target: fv(b"f")
         }),
         "a walk meets it and says what it is"
     );
@@ -35110,7 +35138,7 @@ fn memfsd_rename() -> Outcome {
     );
     // the open connection follows the node to its new name
     ensure_eq!(
-        f.read_all(),
+        plain(f.read_all()),
         Ok(b"contents".to_vec()),
         "an open file survives a rename"
     );
@@ -35124,7 +35152,7 @@ fn memfsd_rename() -> Outcome {
         .open(b"e/z", 0, prt::READ)
         .map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
-        z.read_all(),
+        plain(z.read_all()),
         Ok(b"contents".to_vec()),
         "the moved file's data"
     );
@@ -35138,12 +35166,12 @@ fn memfsd_rename() -> Outcome {
         .open(b"e/other", 0, prt::READ)
         .map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
-        again.read_all(),
+        plain(again.read_all()),
         Ok(b"contents".to_vec()),
         "the replacement's data"
     );
     ensure_eq!(
-        other.read_all(),
+        plain(other.read_all()),
         Ok(b"old".to_vec()),
         "the replaced file lives while held"
     );
@@ -35349,7 +35377,11 @@ fn memfsd_rights_only_shrink() -> Outcome {
         "a write-only connection may ask the size (append, seek)"
     );
     ensure_eq!(w.write(3, b"d"), Ok(1), "but it writes");
-    ensure_eq!(r.read_all(), Ok(b"abcd".to_vec()), "and the reader sees it");
+    ensure_eq!(
+        plain(r.read_all()),
+        Ok(b"abcd".to_vec()),
+        "and the reader sees it"
+    );
     // a file connection cannot be given directory rights
     ensure_eq!(
         code(rw.clone_conn(prt::CREATE)),
@@ -36525,7 +36557,11 @@ fn memfsd_quotas_and_connection_limit() -> Outcome {
         Some(pst::QUOTA),
         "an open refused at the limit"
     );
-    ensure_eq!(c.read_all(), Ok(b"x".to_vec()), "left the file alone");
+    ensure_eq!(
+        plain(c.read_all()),
+        Ok(b"x".to_vec()),
+        "left the file alone"
+    );
     for x in conns {
         x.close();
     }
@@ -37494,7 +37530,7 @@ fn memfsd_unlinked_open_files_live_until_closed() -> Outcome {
         "the name is gone"
     );
     ensure_eq!(
-        f.read_all(),
+        plain(f.read_all()),
         Ok(b"data".to_vec()),
         "the open connection still reads"
     );
@@ -37502,7 +37538,7 @@ fn memfsd_unlinked_open_files_live_until_closed() -> Outcome {
         .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
         .map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
-        f2.read_all(),
+        plain(f2.read_all()),
         Ok(vec![]),
         "the name now means a new, empty file"
     );
@@ -37511,7 +37547,7 @@ fn memfsd_unlinked_open_files_live_until_closed() -> Outcome {
     let mut f3 = tmp
         .open(b"f", pfl::TRUNCATE, prt::READ | prt::WRITE)
         .map_err(|e| msg_e(e, line!()))?;
-    ensure_eq!(f3.read_all(), Ok(vec![]), "TRUNCATE empties it");
+    ensure_eq!(plain(f3.read_all()), Ok(vec![]), "TRUNCATE empties it");
     ensure_eq!(
         code(tmp.open(b"f", pfl::TRUNCATE, prt::READ)),
         Some(pst::BAD_REQUEST),
@@ -38184,7 +38220,7 @@ fn an_unlinked_mapped_file_keeps_its_data() -> Outcome {
         .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
         .map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
-        g.read_all(),
+        plain(g.read_all()),
         Ok(vec![]),
         "the name now means a new, empty file"
     );
@@ -43400,7 +43436,7 @@ fn basic_golden_corpus_on_the_target() -> Outcome {
         let mut f = root
             .open(&path, 0, prt::READ)
             .map_err(|e| msg_e(e, line!()))?;
-        let want = f.read_all().map_err(|e| msg_e(e, line!()))?;
+        let want = f.read_all().map_err(|e| msg_e(e, line!()))?.to_vec();
         f.close();
         if got != want {
             failed.push(name.clone());
@@ -45293,7 +45329,7 @@ fn fsd_cache_is_bounded_by_its_job() -> Outcome {
     let data = fsd_pattern(PAGES * 4096);
     f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
     // (the file's blocks are in the block cache before the limit: a read by the protocol, so that the passes below grow the cache of pages and nothing else)
-    ensure_eq!(f.read_all(), Ok(data.clone()), "the file reads back");
+    ensure_eq!(plain(f.read_all()), Ok(data.clone()), "the file reads back");
     let (v, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
     let base = job_use(fj, R::Pages)?.0;
     let mut limits = OPEN_LIMITS;
@@ -45481,7 +45517,7 @@ fn fsd_keeps_files_across_a_restart() -> Outcome {
     let (hits, more, _) = root.query(&all_tags).map_err(|e| msg_e(e, line!()))?;
     let found: Vec<(Vec<u8>, Vec<u8>)> = hits
         .iter()
-        .map(|h| (h.key.clone(), h.path.clone()))
+        .map(|h| (h.key.to_vec(), h.path.to_vec()))
         .collect();
     ensure_eq!(
         found,
@@ -45606,12 +45642,16 @@ fn fsd_keeps_files_across_a_restart() -> Outcome {
     let mut b = docs
         .open(b"b.txt", 0, prt::READ)
         .map_err(|e| msg_e(e, line!()))?;
-    ensure_eq!(b.read_all(), Ok(b"hello, disk".to_vec()), "the small file");
+    ensure_eq!(
+        plain(b.read_all()),
+        Ok(b"hello, disk".to_vec()),
+        "the small file"
+    );
     let mut g = docs
         .open(b"big", 0, prt::READ)
         .map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
-        g.read_all(),
+        plain(g.read_all()),
         Ok(fsd_pattern(18_000)),
         "the five-block file, truncated"
     );
@@ -46640,7 +46680,7 @@ fn volmgr_serves_volumes_by_the_table() -> Outcome {
         max: 100,
     };
     let (hits, _, _) = data.query(&since).map_err(|e| msg_e(e, line!()))?;
-    let paths: Vec<Vec<u8>> = hits.iter().map(|h| h.path.clone()).collect();
+    let paths: Vec<Vec<u8>> = hits.iter().map(|h| h.path.to_vec()).collect();
     ensure!(
         paths.contains(&b"kept/note".to_vec()) && paths.contains(&b"kept".to_vec()),
         "the new file and directory carry wall-clock times: {paths:?}"
@@ -46699,7 +46739,7 @@ fn volmgr_serves_volumes_by_the_table() -> Outcome {
         .open(b"kept/note", 0, prt::READ)
         .map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
-        f.read_all(),
+        plain(f.read_all()),
         Ok(b"through the volume manager".to_vec()),
         "the file after the restart"
     );
@@ -46766,7 +46806,7 @@ fn symlinks_are_followed_by_the_client_not_the_server() -> Outcome {
         root.open_stop(b"d/rel", 0, prt::READ).err(),
         Some(Stopped::Link {
             consumed: 2,
-            target: b"f".to_vec()
+            target: fv(b"f")
         }),
         "a final link is reported with the components consumed and its target"
     );
@@ -46774,7 +46814,7 @@ fn symlinks_are_followed_by_the_client_not_the_server() -> Outcome {
         root.open_stop(b"dirl/f", 0, prt::READ).err(),
         Some(Stopped::Link {
             consumed: 1,
-            target: b"d".to_vec()
+            target: fv(b"d")
         }),
         "a link in the middle stops the walk"
     );
@@ -46803,7 +46843,10 @@ fn symlinks_are_followed_by_the_client_not_the_server() -> Outcome {
         let mut view = Fs::new(root.ch);
         let (mut file, _) = pathres::open_following(&table, path, |_, rel| {
             view.open_stop(rel, 0, prt::READ).map_err(|e| match e {
-                Stopped::Link { consumed, target } => pathres::Stop::Symlink { consumed, target },
+                Stopped::Link { consumed, target } => pathres::Stop::Symlink {
+                    consumed,
+                    target: target.to_vec(),
+                },
                 Stopped::Status(s) => pathres::Stop::Status(s.status()),
             })
         })
@@ -46814,7 +46857,7 @@ fn symlinks_are_followed_by_the_client_not_the_server() -> Outcome {
         })?;
         let data = file.read_all().map_err(|e| msg_e(e, line!()))?;
         file.close();
-        Ok(data)
+        Ok(data.to_vec())
     };
     ensure_eq!(
         read_via(b"/d/rel")?,
@@ -46999,7 +47042,11 @@ fn devd_urandom_does_not_stall_its_other_clients() -> Outcome {
     );
     ensure!(first.0 != second.0, "each request has its own id");
     ensure!(no_reply_yet(a.ch) && no_reply_yet(b.ch), "both wait");
-    ensure_eq!(zero.read(0, 100), Ok(vec![0u8; 100]), "served meanwhile");
+    ensure_eq!(
+        plain(zero.read(0, 100)),
+        Ok(vec![0u8; 100]),
+        "served meanwhile"
+    );
     // out of order: the second reader's two pieces first
     urandom_answer(random, second, 0xbb)?;
     let rest = urandom_asked(random)?;
@@ -47035,7 +47082,7 @@ fn devd_urandom_does_not_stall_its_other_clients() -> Outcome {
         pst::IO_ERROR,
         "after the death"
     );
-    ensure_eq!(zero.read(0, 3), Ok(vec![0u8; 3]), "devd goes on");
+    ensure_eq!(plain(zero.read(0, 3)), Ok(vec![0u8; 3]), "devd goes on");
     sys::handle_close(registry);
     a.close();
     b.close();
@@ -47197,7 +47244,7 @@ fn devd_serves_null_and_zero() -> Outcome {
         .map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(null.write(0, b"gone"), Ok(4), "a write to null is accepted");
     ensure_eq!(
-        null.read(0, 100),
+        plain(null.read(0, 100)),
         Ok(vec![]),
         "a read of null is the end at once"
     );
@@ -47207,7 +47254,7 @@ fn devd_serves_null_and_zero() -> Outcome {
         .open(b"zero", 0, prt::READ | prt::WRITE)
         .map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
-        zero.read(0, 5000),
+        plain(zero.read(0, 5000)),
         Ok(vec![0u8; 5000]),
         "a read of zero is zeros"
     );
@@ -57053,7 +57100,7 @@ fn serve_spawns(
             vec![(Role::Stdin, 0), (Role::Stdout, 1), (Role::Stderr, 2)],
         );
         // (strings over the inline limit go in a VMO charged to the child's job, as the shell does)
-        let (bytes, give) = rt::startup::pack(&s, hs[..proto::spawn::HANDLES].to_vec(), j)
+        let (bytes, give) = rt::startup::pack(&s, fv64(&hs[..proto::spawn::HANDLES]), j)
             .map_err(|_| msg_at(line!()))?;
         let p = image.spawn_in(&bytes, &give, j).map_err(|e| {
             let mut d = Detail::new();
@@ -57136,9 +57183,10 @@ fn split_hello_request() -> Result<(Vec<u8>, Vec<u64>, u64, u64), Detail> {
         vec![(Role::Stdin, 0), (Role::Stdout, 1)],
     );
     let (_b, in_w, in_r, out_r, out_w) = hello_startup(&[b"x"])?;
-    let (bytes, hs) = rt::startup::pack(&st, vec![in_r, out_w], 0).map_err(|_| msg_at(line!()))?;
+    let (bytes, hs) =
+        rt::startup::pack(&st, fv64(&[in_r, out_w]), 0).map_err(|_| msg_at(line!()))?;
     ensure_eq!(hs.len(), 3, "the strings are the third handle");
-    Ok((bytes.to_vec(), hs, in_w, out_r))
+    Ok((bytes.to_vec(), hs.to_vec(), in_w, out_r))
 }
 
 /// A pager's VMO that holds the bytes of the VMO `v` (a client's own pager: the test serves it): `sent` is the VMO as a sender gives it (READ, TRANSFER, INSPECT; none
@@ -58985,32 +59033,36 @@ fn a_server_whose_reply_is_refused_for_quota_answers_quota_and_keeps_the_connect
 fn a_refusal_frame_decodes_in_its_protocol() -> Outcome {
     use rt::service::Frame;
     let (q, m) = (S::Quota, S::NoMemory);
-    let b = Frame::File.refusal(7, q);
+    let b = Frame::File.refusal(7, q).unwrap();
     let f = proto::file::decode_reply(&b).map_err(|_| msg_at(line!()))?;
     ensure_eq!(
         (f.txid, f.status, f.payload.len()),
         (7, proto::file::status::QUOTA, 0),
         "file QUOTA"
     );
-    let b = Frame::File.refusal(7, m);
+    let b = Frame::File.refusal(7, m).unwrap();
     let f = proto::file::decode_reply(&b).map_err(|_| msg_at(line!()))?;
     ensure_eq!((f.txid, f.status), (7, m.code()), "file NO_MEMORY");
     ensure_eq!(
-        proto::net::decode_reply(&Frame::Net.refusal(8, q)).map(|r| (r.0, r.1, r.2.len())),
+        proto::net::decode_reply(&Frame::Net.refusal(8, q).unwrap()).map(|r| (r.0, r.1, r.2.len())),
         Some((8, proto::net::status::QUOTA, 0)),
         "net QUOTA"
     );
     ensure_eq!(
-        proto::net::decode_reply(&Frame::Net.refusal(8, m)).map(|r| (r.0, r.1)),
+        proto::net::decode_reply(&Frame::Net.refusal(8, m).unwrap()).map(|r| (r.0, r.1)),
         Some((8, proto::net::status::NO_MEMORY)),
         "net NO_MEMORY"
     );
     ensure_eq!(
-        proto::random::decode_reply(&Frame::Random.refusal(9, q)).map(|r| (r.0, r.1, r.2.len())),
+        proto::random::decode_reply(&Frame::Random.refusal(9, q).unwrap()).map(|r| (
+            r.0,
+            r.1,
+            r.2.len()
+        )),
         Some((9, proto::random::status::NO_MEMORY, 0)),
         "random"
     );
-    let b = Frame::Memd.refusal(10, m);
+    let b = Frame::Memd.refusal(10, m).unwrap();
     let r = proto::memd::decode_reply(&b).ok_or_else(|| msg_at(line!()))?;
     ensure_eq!(
         (r.txid, r.status, r.payload.len()),
@@ -59018,27 +59070,31 @@ fn a_refusal_frame_decodes_in_its_protocol() -> Outcome {
         "memd"
     );
     ensure_eq!(
-        proto::blk::decode_reply(&Frame::Blk.refusal(11, q)).map(|r| (r.0, r.1, r.2.len())),
+        proto::blk::decode_reply(&Frame::Blk.refusal(11, q).unwrap()).map(|r| (
+            r.0,
+            r.1,
+            r.2.len()
+        )),
         Some((11, proto::blk::Status::NoMemory, 0)),
         "blk"
     );
     ensure_eq!(
-        proto::devmgr::decode_reply(&Frame::Devmgr.refusal(12, q)),
+        proto::devmgr::decode_reply(&Frame::Devmgr.refusal(12, q).unwrap()),
         Some((12, proto::devmgr::Status::Quota)),
         "devmgr QUOTA"
     );
     ensure_eq!(
-        proto::devmgr::decode_reply(&Frame::Devmgr.refusal(12, m)),
+        proto::devmgr::decode_reply(&Frame::Devmgr.refusal(12, m).unwrap()),
         Some((12, proto::devmgr::Status::NoMemory)),
         "devmgr NO_MEMORY"
     );
     ensure_eq!(
-        proto::launch::decode_reply(&Frame::Launch.refusal(13, q)),
+        proto::launch::decode_reply(&Frame::Launch.refusal(13, q).unwrap()),
         Some((13, q.code())),
         "launch"
     );
     ensure_eq!(
-        proto::clock::decode_reply(&Frame::Clock.refusal(14, m)).map(|r| (r.0, r.1)),
+        proto::clock::decode_reply(&Frame::Clock.refusal(14, m).unwrap()).map(|r| (r.0, r.1)),
         Some((14, m.code())),
         "clock"
     );

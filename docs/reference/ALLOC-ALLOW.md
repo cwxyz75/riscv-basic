@@ -61,7 +61,6 @@ A crate a workspace manifest in the closure asks for directly carries `[direct: 
 A crate or a daemon that links alloc today, with the ticket that converts it. The list is the state of the tree when FA2 merged (after FA1 and FA3: `kcore` is not here
 because it left the closure, FA3; `kshared` is alloc-free). A row comes off in the change that converts its crate.
 
-- crate `rt` — FA5 (the runtime's heap, its startup message, its stdio and its service loops)
 - crate `proto` — FA4 (all but `proto::net`), FA10 (`proto::net`)
 - crate `data` — FA4 (FA9 if its conversion is large: `sessiond` serves it)
 - crate `profile` — FA4 (FA9 if its conversion is large)
@@ -69,7 +68,6 @@ because it left the closure, FA3; `kshared` is alloc-free). A row comes off in t
 - crate `doofs` — FA7
 - crate `fsfmt` — FA7
 - crate `auth` — FA8 (with its own ROMix)
-- crate `dns` — FA5 (it moves out of `rt`: client-only)
 - crate `dhcp` — FA10
 - crate `nettcp` — FA11
 - crate `netcore` — FA12
@@ -105,10 +103,10 @@ the word `or_abort` in its files (comments and strings left out). A daemon's cou
 | blkd | 0 |
 | clockd | 0 |
 | consoled | 0 |
-| devd | 0 |
+| devd | 1 |
 | devmgr | 0 |
 | dhcpc | 0 |
-| fsd | 1 |
+| fsd | 2 |
 | init | 5 |
 | launcher | 0 |
 | memd | 0 |
@@ -116,7 +114,7 @@ the word `or_abort` in its files (comments and strings left out). A daemon's cou
 | netd | 0 |
 | netdrv | 0 |
 | netsup | 0 |
-| procd | 0 |
+| procd | 1 |
 | registryd | 0 |
 | rngd | 0 |
 | sessiond | 0 |

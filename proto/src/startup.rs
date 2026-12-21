@@ -936,3 +936,52 @@ fn get_str<'a>(b: &'a [u8], at: &mut usize) -> Result<&'a [u8], StartupError> {
     *at = end;
     Ok(bytes)
 }
+
+/// A startup message and its handles with one more role added (HD4: the debug resource; moved here from `rt::spawn` so that the builder is host-tested under
+/// the failing allocator, FA5): the message and handles as copies **owned by the caller** (room made for all of it first), with `role` naming the handle
+/// `make` gave, **if** the message can be extended (a head that decodes, that has no such role and that still fits) **and** `make` gave one; otherwise
+/// plain copies of what was given. `make` runs last, once everything else that can be refused has been, so a handle it makes is never left over by a
+/// refusal. `NoMemory` if the copies could not be made (nothing is left behind, and `make` has not run).
+pub fn with_role_handle(
+    startup: &[u8],
+    handles: &[u64],
+    role: Role,
+    make: impl FnOnce() -> Option<u64>,
+) -> Result<(FVec<u8>, FVec<u64>), NoMemory> {
+    let plain = || {
+        Ok((
+            FVec::try_from_slice(startup)?,
+            FVec::try_from_slice(handles)?,
+        ))
+    };
+    let mut head = match Startup::decode_head(startup, handles.len()) {
+        Ok(h) => h,
+        Err(StartupError::NoMemory) => return Err(NoMemory),
+        Err(_) => return plain(),
+    };
+    if head.handle_of(role).is_some() {
+        return plain();
+    }
+    // (every refusal first: the room for the handles, the role, the message)
+    let mut hs: FVec<u64> = FVec::try_with_capacity(handles.len().saturating_add(1))?;
+    hs.try_extend_from_slice(handles)?;
+    head.roles
+        .try_push((role, u32::try_from(handles.len()).unwrap_or(u32::MAX)))?;
+    let bytes = if head.strings_handle.is_some() {
+        head.encode_split()?
+    } else {
+        match startup.get(head.head_len..) {
+            Some(strings) => head.encode_inline(strings)?,
+            None => None,
+        }
+    };
+    let Some(bytes) = bytes else {
+        return plain();
+    };
+    let Some(h) = make() else {
+        return plain();
+    };
+    // (room was made: this cannot refuse)
+    falloc::Reserved::reserved(hs.try_push(h));
+    Ok((bytes, hs))
+}

@@ -298,3 +298,20 @@ impl<'a, T> IntoIterator for &'a mut FVec<T> {
         self.0.iter_mut()
     }
 }
+
+/// Taking the elements out one by one gives room back and allocates nothing (FA5: a page of results moved into the whole).
+impl<T> IntoIterator for FVec<T> {
+    type Item = T;
+    type IntoIter = alloc::vec::IntoIter<T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+/// Adopt a `Vec` that already exists: no allocation (the room is the `Vec`'s own), so it cannot refuse. For code that has not yet moved to `falloc` and
+/// hands its buffers to a service that takes an [`FVec`] (the runtime's `Core::reply`); a crate that can name `Vec` is one the dependency check lists.
+impl<T> From<Vec<T>> for FVec<T> {
+    fn from(v: Vec<T>) -> FVec<T> {
+        FVec(v)
+    }
+}

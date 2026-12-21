@@ -16,6 +16,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
+use falloc::OrAbort;
 use proto::file::{self, flags, op, rights as pr, status};
 use proto::startup::Role;
 use rt::pipeline::{Backend, Event};
@@ -517,7 +518,8 @@ pub fn app_main() -> i32 {
         let mut v = rt::fs::Fs::new(h);
         let r = rt::random::Random::connect(&mut v).ok()?;
         let mut b: Backend<Fill> =
-            Backend::new(r.into_channel(), RANDOM_DEPTH, 8 + proto::random::MAX_READ);
+            Backend::new(r.into_channel(), RANDOM_DEPTH, 8 + proto::random::MAX_READ)
+                .or_abort("the random backend");
         match b.call_until(
             |id| proto::random::encode_read(id, 1),
             sys::clock_get() + 300,

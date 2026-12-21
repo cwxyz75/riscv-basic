@@ -31,6 +31,7 @@ extern crate alloc;
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use falloc::OrAbort;
 use proto::file::{self, flags, op, rights as pr, status};
 use proto::startup::Role;
 use rt::abi::signals;
@@ -94,7 +95,7 @@ const SYS_FILES: [(&[u8], SysFile); 5] = [
 ];
 
 struct Entry {
-    args: Vec<u8>,
+    args: falloc::FVec<u8>,
     handle: u64,
     /// Its TERMINATED has been seen (and counted out of `running`, and the handle unbound).
     ended: bool,
@@ -117,7 +118,7 @@ struct Procd {
     memd_figures: Option<proto::memd::Stat>,
     /// Who waits for `memd`'s figures: the connection and its request, handled again when they come. One request to `memd` is
     /// outstanding for all of them.
-    memd_waiters: BTreeMap<u64, (Req, Vec<u8>)>,
+    memd_waiters: BTreeMap<u64, (Req, falloc::FVec<u8>)>,
     ctl: u64,
     /// By pid. There is no count to limit: they come only from the shell (the control channel), one for each process it started, and
     /// each is admitted through the heap's room.
@@ -806,7 +807,7 @@ pub fn app_main() -> i32 {
         job: env.handle(Role::Job),
         memd: env
             .handle(Role::ServiceMemd)
-            .map(|ch| Backend::new(ch, 1, 256)),
+            .map(|ch| Backend::new(ch, 1, 256).or_abort("the memd backend")),
         memd_figures: None,
         memd_waiters: BTreeMap::new(),
         ctl,

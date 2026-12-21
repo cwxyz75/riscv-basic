@@ -1,0 +1,10 @@
+[package]
+name = "resolve"
+version = "0.1.0"
+edition = "2021"
+description = "OS track (FA5): the stub resolver of a client (libc's getaddrinfo, the tools): dns's state machine driven over a UDP endpoint of /svc/net. Moved out of rt so that dns is not in a daemon's dependency closure (nothing in a daemon resolves names). User space only (it runs on rt)"
+
+[dependencies]
+rt = { path = "../rt", features = ["heap"] }
+dns = { path = "../dns" }
+falloc = { path = "../falloc" }

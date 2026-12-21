@@ -1117,7 +1117,7 @@ impl Os {
                     }
                     Err(Status::NoMemory.code())
                 }
-                core::task::Poll::Ready(Ok(())) => Ok(reader.take()),
+                core::task::Poll::Ready(Ok(())) => Ok(reader.take().to_vec()),
                 core::task::Poll::Ready(Err(c)) => Err(c),
             }
         };
@@ -2770,7 +2770,7 @@ impl Host for Os {
         };
         let r = f.read_all();
         f.close();
-        r.map_err(host_err)
+        r.map(|v| v.to_vec()).map_err(host_err)
     }
 
     fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), HostError> {

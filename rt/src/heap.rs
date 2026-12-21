@@ -15,12 +15,10 @@
 //! live in it goes back (`process_unmap`), except one of each, kept for the next request.
 
 use crate::{sys, ThreadBlock, THREAD_BLOCK_MAGIC};
-use alloc::alloc::{GlobalAlloc, Layout};
+use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicU64, Ordering};
 use heapcore::{Central, Env, MapError};
 pub use heapcore::{ThreadCache, CHUNK_PAGES};
-
-extern crate alloc;
 
 const PROT_RW: u64 = 1 | 2;
 const PAGE: usize = 4096;
@@ -277,13 +275,13 @@ fn cache<'a>() -> Option<&'a mut ThreadCache> {
 
 /// The calling thread's file message buffers (`fs`), out of its block; `None` if it keeps none yet, or has no block, or they are
 /// in use by a call further up its stack.
-pub(crate) fn take_buffers() -> Option<alloc::boxed::Box<crate::fs::Buffers>> {
+pub(crate) fn take_buffers() -> Option<falloc::FBox<crate::fs::Buffers>> {
     // SAFETY: only the block's own thread reaches its `buffers`, and holds no reference to them across this.
     block().and_then(|b| unsafe { (*b.buffers.get()).take() })
 }
 
 /// Keep `buffers` for the calling thread's next call (dropped if it has no block to keep them in).
-pub(crate) fn put_buffers(buffers: alloc::boxed::Box<crate::fs::Buffers>) {
+pub(crate) fn put_buffers(buffers: falloc::FBox<crate::fs::Buffers>) {
     if let Some(b) = block() {
         // SAFETY: as in `take_buffers`.
         unsafe { *b.buffers.get() = Some(buffers) };

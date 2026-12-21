@@ -3,12 +3,9 @@
 //! A call interrupted after its server began to read the request fails with [`FsError::Interrupted`], which names the kept call: [`Fs::resume`] waits for its
 //! reply again (CALL3). One interrupted before that answers NOT_DELIVERED (-18): nothing was sent, and the request may be made again.
 
-extern crate alloc;
-
 use crate::rpc;
 use crate::sys;
-use alloc::vec::Vec;
-use falloc::FVec;
+use falloc::{FBox, FVec, NoMemory};
 use proto::file::{self, Reply, Request};
 
 /// The deadline of a call to a file server: none (OD420). A server on this machine answers, or its end of the channel closes (PEER_CLOSED); no backstop
@@ -47,7 +44,7 @@ impl Stat {
 pub struct Answer {
     pub status: i32,
     pub a: u64,
-    pub payload: Vec<u8>,
+    pub payload: FVec<u8>,
     pub handle: Option<u64>,
 }
 
@@ -61,12 +58,12 @@ fn carries_path(op: u16) -> bool {
 }
 
 /// Why a path operation did not complete.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Stopped {
     /// The walk met a symlink after consuming `consumed` components of the path (the link included); `target` is its text.
     Link {
         consumed: usize,
-        target: Vec<u8>,
+        target: FVec<u8>,
     },
     Status(FsError),
 }
@@ -85,20 +82,20 @@ impl Stopped {
 }
 
 /// One directory entry as the client holds it (the wire's [`file::DirEntry`] borrows the reply it was read from).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct DirEntry {
     pub is_dir: bool,
     /// A symbolic link (never also `is_dir`).
     pub is_link: bool,
-    pub name: Vec<u8>,
+    pub name: FVec<u8>,
 }
 
 /// One `QUERY` result as the client holds it (the wire's [`file::QueryHit`] borrows the reply).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct QueryHit {
-    pub key: Vec<u8>,
+    pub key: FVec<u8>,
     pub id: u64,
-    pub path: Vec<u8>,
+    pub path: FVec<u8>,
 }
 
 /// The message buffers of one call. They are the calling thread's own and are kept from call to call (`heap::take_buffers`), so that a
@@ -109,18 +106,53 @@ pub(crate) struct Buffers {
     /// The encoded request (grown to the largest one this thread has sent).
     req: FVec<u8>,
     /// Where the reply lands: [`file::MAX_MESSAGE`] bytes once used.
-    rep: Vec<u8>,
+    rep: FVec<u8>,
 }
 
 /// Where a thread keeps its [`Buffers`] between calls.
-pub(crate) type BufferSlot = Option<alloc::boxed::Box<Buffers>>;
+pub(crate) type BufferSlot = Option<FBox<Buffers>>;
 
 /// Run `f` with the calling thread's buffers (fresh ones for a thread that has none to keep, or for a call inside `f`).
-fn with_buffers<R>(f: impl FnOnce(&mut Buffers) -> R) -> R {
-    let mut b = crate::heap::take_buffers().unwrap_or_default();
+fn with_buffers<R>(f: impl FnOnce(&mut Buffers) -> Result<R, FsError>) -> Result<R, FsError> {
+    with_buffers_or(|| {}, f)
+}
+
+/// [`with_buffers`], running `refused` first when there is no room for the buffers (a caller that holds a handle closes it there).
+fn with_buffers_or<R>(
+    refused: impl FnOnce(),
+    f: impl FnOnce(&mut Buffers) -> Result<R, FsError>,
+) -> Result<R, FsError> {
+    let mut b = match crate::heap::take_buffers() {
+        Some(b) => b,
+        None => match FBox::try_new(Buffers::default()) {
+            Ok(b) => b,
+            Err(e) => {
+                refused();
+                return Err(e.into());
+            }
+        },
+    };
     let r = f(&mut b);
     crate::heap::put_buffers(b);
     r
+}
+
+/// An answer's payload, copied out of the thread's reply buffer; the handle that came with it is closed if there is no room for the copy.
+fn answer_of(reply: Reply<'_>, handle: Option<u64>) -> Result<Answer, FsError> {
+    match FVec::try_from_slice(reply.payload) {
+        Ok(payload) => Ok(Answer {
+            status: reply.status,
+            a: reply.a,
+            payload,
+            handle,
+        }),
+        Err(NoMemory) => {
+            if let Some(h) = handle {
+                sys::handle_close(h);
+            }
+            Err(NoMemory.into())
+        }
+    }
 }
 
 /// How a call on a connection failed: the typed twin of [`rpc::CallError`] (CALL3, OD421). A status converts to and from it (`From`), so a caller that
@@ -162,6 +194,12 @@ impl core::fmt::Display for FsError {
             FsError::Kept(s, id) => write!(f, "{s} (call {id} kept)"),
             FsError::Status(s) => write!(f, "{s}"),
         }
+    }
+}
+
+impl From<NoMemory> for FsError {
+    fn from(_: NoMemory) -> FsError {
+        FsError::Status(abi::status::Status::NoMemory.code())
     }
 }
 
@@ -216,18 +254,13 @@ impl Fs {
     /// interrupt or a failed copy keeps the call again under the id the error names.
     pub fn resume(&mut self, id: u64) -> Result<Answer, FsError> {
         with_buffers(|buffers| {
-            buffers.rep.resize(file::MAX_MESSAGE, 0);
+            buffers.rep.try_resize(file::MAX_MESSAGE, 0)?;
             let mut got = [0u64; 1];
             let r = rpc::resume(self.ch, id, &mut buffers.rep, &mut got, NO_DEADLINE);
             let (len, nh) = finish(r)?;
             let handle = (nh == 1).then_some(got[0]);
             match file::decode_reply(&buffers.rep[..len]) {
-                Ok(reply) => Ok(Answer {
-                    status: reply.status,
-                    a: reply.a,
-                    payload: reply.payload.to_vec(),
-                    handle,
-                }),
+                Ok(reply) => answer_of(reply, handle),
                 Err(_) => {
                     if let Some(h) = handle {
                         sys::handle_close(h);
@@ -250,14 +283,7 @@ impl Fs {
         payload: &[u8],
         send: Option<u64>,
     ) -> Result<Answer, FsError> {
-        self.transact(op, flags, rights, a, b, payload, send, |reply, handle| {
-            Answer {
-                status: reply.status,
-                a: reply.a,
-                payload: reply.payload.to_vec(),
-                handle,
-            }
-        })
+        self.transact(op, flags, rights, a, b, payload, send, answer_of)?
     }
 
     /// Send one request and give the reply, in this thread's buffer, to `take` (which owns the handle that came with it).
@@ -274,7 +300,12 @@ impl Fs {
         take: impl FnOnce(Reply<'_>, Option<u64>) -> R,
     ) -> Result<R, FsError> {
         let txid = self.next_txid();
-        with_buffers(|buffers| {
+        let close_send = || {
+            if let Some(h) = send {
+                sys::handle_close(h);
+            }
+        };
+        with_buffers_or(close_send, |buffers| {
             Request {
                 txid,
                 op,
@@ -299,7 +330,13 @@ impl Fs {
                     abi::status::Status::TooBig.code()
                 }
             })?;
-            buffers.rep.resize(file::MAX_MESSAGE, 0);
+            if buffers.rep.try_resize(file::MAX_MESSAGE, 0).is_err() {
+                // (nothing was sent: the endpoint is still ours, closed here as for any refusal before the send)
+                if let Some(h) = send {
+                    sys::handle_close(h);
+                }
+                return Err(NoMemory.into());
+            }
             let Buffers { req, rep } = buffers;
             let mut got = [0u64; 1];
             // One `channel_call`, once: the kernel gives the reply to this call by the reply id it issued, so a connection that two processes hold after
@@ -531,18 +568,19 @@ impl Fs {
 
     /// Registry: a new connection whose view allows only `names` (each already allowed here).
     pub fn view(&mut self, names: &[&[u8]], rights: u32) -> Result<Fs, FsError> {
+        // (built before the channel: a refusal then has nothing to close)
+        let mut payload: FVec<u8> = FVec::new();
+        for (i, n) in names.iter().enumerate() {
+            if i > 0 {
+                payload.try_push(0)?;
+            }
+            payload.try_extend_from_slice(n)?;
+        }
         let c = sys::channel_create();
         if c.status != 0 {
             return Err(c.status.into());
         }
         let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
-        let mut payload = Vec::new();
-        for (i, n) in names.iter().enumerate() {
-            if i > 0 {
-                payload.push(0);
-            }
-            payload.extend_from_slice(n);
-        }
         match self.call(file::op::VIEW, 0, rights, 0, 0, &payload, Some(theirs)) {
             Ok(r) if r.status == 0 => Ok(Fs::new(mine)),
             Ok(r) => {
@@ -556,7 +594,7 @@ impl Fs {
         }
     }
 
-    pub fn read(&mut self, offset: u64, len: usize) -> Result<Vec<u8>, FsError> {
+    pub fn read(&mut self, offset: u64, len: usize) -> Result<FVec<u8>, FsError> {
         Ok(self
             .simple(file::op::READ, offset, len as u64, &[])?
             .payload)
@@ -581,14 +619,14 @@ impl Fs {
     }
 
     /// The whole file.
-    pub fn read_all(&mut self) -> Result<Vec<u8>, FsError> {
-        let mut out = Vec::new();
+    pub fn read_all(&mut self) -> Result<FVec<u8>, FsError> {
+        let mut out = FVec::new();
         loop {
             let chunk = self.read(out.len() as u64, file::MAX_IO)?;
             if chunk.is_empty() {
                 return Ok(out);
             }
-            out.extend_from_slice(&chunk);
+            out.try_extend_from_slice(&chunk)?;
         }
     }
 
@@ -657,7 +695,7 @@ impl Fs {
     }
 
     /// The target text of the symlink `path` (relative to this directory; the link itself is the last component).
-    pub fn readlink(&mut self, path: &[u8]) -> Result<Vec<u8>, FsError> {
+    pub fn readlink(&mut self, path: &[u8]) -> Result<FVec<u8>, FsError> {
         self.simple(file::op::READLINK, 0, 0, path)
             .map(|a| a.payload)
     }
@@ -688,7 +726,7 @@ impl Fs {
     }
 
     /// The type and value of an attribute.
-    pub fn attr_get(&mut self, name: &[u8]) -> Result<(u8, Vec<u8>), FsError> {
+    pub fn attr_get(&mut self, name: &[u8]) -> Result<(u8, FVec<u8>), FsError> {
         let a = self.simple(file::op::ATTR_GET, 0, 0, name)?;
         Ok((a.a as u8, a.payload))
     }
@@ -698,15 +736,17 @@ impl Fs {
     }
 
     /// The names of all attributes (follows the paging cookie).
-    pub fn attr_list(&mut self) -> Result<Vec<Vec<u8>>, FsError> {
-        let mut all: Vec<Vec<u8>> = Vec::new();
+    pub fn attr_list(&mut self) -> Result<FVec<FVec<u8>>, FsError> {
+        let mut all: FVec<FVec<u8>> = FVec::new();
         loop {
-            let cookie = all.last().cloned().unwrap_or_default();
-            let a = self.simple(file::op::ATTR_LIST, 0, 0, &cookie)?;
+            let cookie = all.last().map_or(&[][..], |c| c.as_slice());
+            let a = self.simple(file::op::ATTR_LIST, 0, 0, cookie)?;
             let names = file::decode_names(&a.payload)
                 .map_err(|_| abi::status::Status::InvalidArgs.code())?;
             let before = all.len();
-            all.extend(names.map(|n| n.to_vec()));
+            for n in names {
+                all.try_push(FVec::try_from_slice(n)?)?;
+            }
             let empty = all.len() == before;
             if a.a == 0 || empty {
                 return Ok(all);
@@ -729,7 +769,7 @@ impl Fs {
     pub fn query(
         &mut self,
         q: &file::Query<'_>,
-    ) -> Result<(Vec<QueryHit>, bool, Option<(Vec<u8>, u64)>), FsError> {
+    ) -> Result<(FVec<QueryHit>, bool, Option<(FVec<u8>, u64)>), FsError> {
         let (flags, payload) = q
             .encode()
             .map_err(|_| abi::status::Status::NoMemory.code())?;
@@ -739,17 +779,22 @@ impl Fs {
         }
         let (hits, resume) = file::decode_hits(a.a, &a.payload)
             .map_err(|_| abi::status::Status::InvalidArgs.code())?;
-        let hits: Vec<QueryHit> = hits
-            .map(|h| QueryHit {
-                key: h.key.to_vec(),
+        let mut found: FVec<QueryHit> = FVec::new();
+        for h in hits {
+            found.try_push(QueryHit {
+                key: FVec::try_from_slice(h.key)?,
                 id: h.id,
-                path: h.path.to_vec(),
-            })
-            .collect();
-        let after = resume
-            .map(|(k, i)| (k.to_vec(), i))
-            .or_else(|| hits.last().map(|h| (h.key.clone(), h.id)));
-        Ok((hits, a.a & file::query_reply::MORE != 0, after))
+                path: FVec::try_from_slice(h.path)?,
+            })?;
+        }
+        let after = match resume {
+            Some((k, i)) => Some((FVec::try_from_slice(k)?, i)),
+            None => match found.last() {
+                Some(h) => Some((h.key.try_clone()?, h.id)),
+                None => None,
+            },
+        };
+        Ok((found, a.a & file::query_reply::MORE != 0, after))
     }
 
     pub fn mkdir(&mut self, name: &[u8]) -> Result<(), FsError> {
@@ -759,16 +804,16 @@ impl Fs {
     /// Move `old` to `new` (paths relative to this directory); an existing file or empty directory
     /// at `new` is replaced.
     pub fn rename(&mut self, old: &[u8], new: &[u8]) -> Result<(), FsError> {
-        let mut both = old.to_vec();
-        both.extend_from_slice(new);
+        let mut both = FVec::try_from_slice(old)?;
+        both.try_extend_from_slice(new)?;
         self.simple(file::op::RENAME, old.len() as u64, 0, &both)
             .map(|_| ())
     }
 
     /// `rename` that does not replace (`flags::EXCLUSIVE` on `RENAME`): `EXISTS` when `new` is taken, and nothing is moved.
     pub fn rename_noreplace(&mut self, old: &[u8], new: &[u8]) -> Result<(), FsError> {
-        let mut both = old.to_vec();
-        both.extend_from_slice(new);
+        let mut both = FVec::try_from_slice(old)?;
+        both.try_extend_from_slice(new)?;
         let r = self.call(
             file::op::RENAME,
             file::flags::EXCLUSIVE,
@@ -792,30 +837,32 @@ impl Fs {
     }
 
     /// All entries of this directory, in name order (follows the paging cookie).
-    pub fn read_dir(&mut self) -> Result<Vec<DirEntry>, FsError> {
-        let mut all: Vec<DirEntry> = Vec::new();
+    pub fn read_dir(&mut self) -> Result<FVec<DirEntry>, FsError> {
+        let mut all: FVec<DirEntry> = FVec::new();
         loop {
-            let cookie: Vec<u8> = all.last().map(|e| e.name.clone()).unwrap_or_default();
-            let page = self.read_dir_page(&cookie, 0)?;
+            let cookie = all.last().map_or(&[][..], |e| e.name.as_slice());
+            let page = self.read_dir_page(cookie, 0)?;
             if page.is_empty() {
                 return Ok(all);
             }
-            all.extend(page);
+            all.try_extend(page)?;
         }
     }
 
     /// The entries after `cookie` (the last name seen; empty for the start) that fit `max` bytes of reply (0: the most a reply
     /// holds); none at the end.
-    pub fn read_dir_page(&mut self, cookie: &[u8], max: usize) -> Result<Vec<DirEntry>, FsError> {
+    pub fn read_dir_page(&mut self, cookie: &[u8], max: usize) -> Result<FVec<DirEntry>, FsError> {
         let a = self.simple(file::op::READDIR, 0, max as u64, cookie)?;
         let entries = file::decode_entries(&a.payload).map_err(|_| FsError::Status(-4))?;
-        Ok(entries
-            .map(|e| DirEntry {
+        let mut out = FVec::new();
+        for e in entries {
+            out.try_push(DirEntry {
                 is_dir: e.is_dir,
                 is_link: e.is_link,
-                name: e.name.to_vec(),
-            })
-            .collect())
+                name: FVec::try_from_slice(e.name)?,
+            })?;
+        }
+        Ok(out)
     }
 
     /// The file's VMO (read-only; a boot-image file's own pages, T307) and the `(offset, length)` of the file in it (the offset is 0 from memfsd).

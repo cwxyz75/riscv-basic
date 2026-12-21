@@ -190,7 +190,7 @@ struct Start {
     image_vmo: u64,
     image: spawn::ImageRef,
     /// The startup message, for the load (it is delivered to the program).
-    startup: Vec<u8>,
+    startup: falloc::FVec<u8>,
     /// The handles the program is given, the request's after the image's; consumed by the load.
     fwd: Vec<u64>,
     strings: Option<Strings>,
@@ -239,7 +239,7 @@ impl Start {
                 offset: 0,
                 len: 0,
             },
-            startup: Vec::new(),
+            startup: falloc::FVec::new(),
             fwd,
             strings: None,
         };

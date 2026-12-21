@@ -224,6 +224,10 @@ dependencies = [
 [[package]]
 name = "dns"
 version = "0.1.0"
+dependencies = [
+ "failalloc",
+ "falloc",
+]
 
 [[package]]
 name = "doofs"
@@ -394,6 +398,7 @@ dependencies = [
  "pcicore",
  "profile",
  "proto",
+ "resolve",
  "rngcore",
  "rt",
  "shell-core",
@@ -687,6 +692,7 @@ dependencies = [
  "pathres",
  "pregex",
  "proto",
+ "resolve",
  "rt",
  "sockshim",
  "waitcore",
@@ -845,6 +851,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
+name = "resolve"
+version = "0.1.0"
+dependencies = [
+ "dns",
+ "falloc",
+ "rt",
+]
+
+[[package]]
 name = "rngcore"
 version = "0.1.0"
 
@@ -853,7 +868,6 @@ name = "rt"
 version = "0.1.0"
 dependencies = [
  "abi",
- "dns",
  "falloc",
  "fsfmt",
  "heapcore",
