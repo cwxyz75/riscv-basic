@@ -7,8 +7,8 @@ horizon: long
 complexity: H
 change_risk: H
 epic: streams
-blocked_by: [STR4, STR5, STR6, STR7, STR9, STR15, STR16]
-refs: [STR0, STR16, OD394, OD395, OD396, FI1, FA7, FS-SPEC, CONCURRENCY]
+blocked_by: [STR4, STR5, STR6, STR7, STR9, STR15, STR17]
+refs: [STR0, STR17, OD394, OD395, OD396, FI1, FA7, FS-SPEC, CONCURRENCY]
 ---
 
 ## Today
@@ -20,8 +20,8 @@ refs: [STR0, STR16, OD394, OD395, OD396, FI1, FA7, FS-SPEC, CONCURRENCY]
 
 ## The change
 
-**Open answers the STR16 shape** (2026-12-21): `OPEN` and `CLONE` of a file answer a duplicate of the file's read or write lender, a view fsd keeps per file
-while a connection needs it (STR16 item 1), and the client makes its stream. fsd makes no stream and no view per open. Build it that way from the start.
+**Open answers the STR17 shape** (2026-12-21): `OPEN` and `CLONE` of a file answer a duplicate of the file's read or write lender, a view fsd keeps per file
+while a connection needs it (STR17 item 1), and the client makes its stream. fsd makes no stream and no view per open. Build it that way from the start.
 
 
 1. **Reservations** in `fsfmt/src/pool.rs`: `reserved: u64`. An ordinary `take` sees `available - kept - reserved`; writeback takes from its own reservation.

@@ -1,5 +1,5 @@
 ---
-id: STR16
+id: STR17
 kind: slice
 title: "The client makes its own stream: OPEN, CLONE and GETVMO answer a duplicate of a view the server keeps per file, so an open costs the server no object and the opener's job pays for its stream"
 area: fs
