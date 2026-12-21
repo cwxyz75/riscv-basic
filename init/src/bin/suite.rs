@@ -37139,6 +37139,29 @@ fn a_client_at_its_limit_cannot_make_memfsd_spend_for_it() -> Outcome {
     Ok(())
 }
 
+/// STR9: an account whose room is all the unused grant of one file is not refused the open of another: the refused open takes the spare back, as a refused write does.
+fn an_open_refused_for_room_takes_the_neighbours_spare() -> Outcome {
+    let (_p, mut root, _bi) = start_memfsd()?;
+    // 33 KiB: a file written one byte is granted 32 KiB, and its holder is 1 KiB
+    let mut acct = root
+        .account(16, 64, 64 * 1024, 33 * 1024, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut tmp = acct
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut a = tmp
+        .open(b"a", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(a.write(0, b"x"), Ok(1), "one byte");
+    let b = tmp
+        .open(b"b", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure!(b.stream != 0, "the open was served, from a's spare grant");
+    a.close();
+    b.close();
+    Ok(())
+}
+
 /// STR9: two shells append to one log at once (`>>` opens with APPEND: each write lands at the end the file has when it is made, so no line is lost to the other shell).
 fn two_shells_append_to_one_log() -> Outcome {
     let rig = start_launcher_rig()?;
@@ -67439,6 +67462,10 @@ pub fn app_main() -> i32 {
         (
             "a_c_program_uses_the_streams_of_its_standard_files",
             a_c_program_uses_the_streams_of_its_standard_files,
+        ),
+        (
+            "an_open_refused_for_room_takes_the_neighbours_spare",
+            an_open_refused_for_room_takes_the_neighbours_spare,
         ),
         (
             "a_client_at_its_limit_cannot_make_memfsd_spend_for_it",

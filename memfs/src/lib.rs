@@ -1594,6 +1594,12 @@ impl<S: Store> Fs<S> {
         Err(refusal)
     }
 
+    /// Would `n` more bytes fit under the acting owner (the account of the connection making the request) and those above it? A request that makes the server
+    /// spend for its client asks first, so an account with no room is refused whatever the file's owner has.
+    pub fn actor_room(&self, n: usize) -> bool {
+        self.actor == NO_OWNER || self.owner_room(self.actor, n)
+    }
+
     /// Charge file `id`'s owner (and the accounts above it) `cost` bytes for the objects that hold the file outside the server, in place of what it was charged
     /// before (a figure that rises is refused with `Quota` if the account has no room, and nothing changes; one that falls is given back). The server sets it
     /// from the count of holders the kernel reports, at each open and when the last holder goes (0).
@@ -1601,7 +1607,8 @@ impl<S: Store> Fs<S> {
         let n = self.node(id)?;
         let (owner, old) = (n.owner, n.hold_cost);
         if cost > old {
-            if !self.owner_room(owner, cost - old) {
+            // (the account of the request has room for the rise as well as the file's)
+            if !self.owner_room(owner, cost - old) || !self.actor_room(cost - old) {
                 return Err(Error::Quota);
             }
             self.owner_charge(owner, cost - old);

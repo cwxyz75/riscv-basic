@@ -606,11 +606,8 @@ impl Backend for Tree {
                     }
                 };
                 // (a view, not a duplicate: what holds it is counted, so the file's unused grant goes back when the last holder leaves)
+                self.charge_holder(node, v)?;
                 self.hold(node)?;
-                if let Err(e) = self.charge_holder(node, v) {
-                    self.rearm(NOHOLD_KEY | u64::from(node));
-                    return Err(e);
-                }
                 let d = sys::vmo_create_view(v, u64::from(rights), 0);
                 self.rearm(NOHOLD_KEY | u64::from(node));
                 if d.status != 0 {
@@ -668,14 +665,19 @@ impl Tree {
     /// less the client's: the account of the file is the account of whoever may open it), and a refusal is the opener's, a plain failure.
     fn charge_holder(&mut self, node: NodeId, maker: u64) -> Result<(), i32> {
         let mut buf = [0u8; rt::abi::info::VmoInfo::BYTES];
-        let outside = if sys::object_get_info(maker, rt::abi::info::VMO, &mut buf).status == 0 {
-            rt::abi::info::VmoInfo::from_bytes(&buf).outside as usize
-        } else {
-            0
-        };
-        self.fs
-            .set_hold_cost(node, (outside + 1) * HOLD_COST)
-            .map_err(|e| err_status(e, 0))
+        let r = sys::object_get_info(maker, rt::abi::info::VMO, &mut buf);
+        if r.status != 0 {
+            return Err(r.status);
+        }
+        let outside = rt::abi::info::VmoInfo::from_bytes(&buf).outside as usize;
+        let mut taken = 0;
+        loop {
+            let r = self.fs.set_hold_cost(node, (outside + 1) * HOLD_COST);
+            match r {
+                Err(Error::Quota) if self.make_room(node, &mut taken) => {}
+                other => return other.map_err(|e| err_status(e, 0)),
+            }
+        }
     }
 
     fn hold(&mut self, node: NodeId) -> Result<(), i32> {
@@ -792,15 +794,11 @@ impl Tree {
         kind: memfs::Kind,
     ) -> Result<u64, i32> {
         let tmp = kind == memfs::Kind::File;
+        let key = NOHOLD_KEY | u64::from(node);
+        // (the charge first: making room for it may let go of this very file if nobody holds it, and the hold is taken after)
+        self.charge_holder(node, maker)?;
         if tmp {
             self.hold(node)?;
-        }
-        let key = NOHOLD_KEY | u64::from(node);
-        if let Err(e) = self.charge_holder(node, maker) {
-            if tmp {
-                self.rearm(key);
-            }
-            return Err(e);
         }
         let v = sys::vmo_create_view(maker, view, 0);
         if v.status != 0 {
@@ -919,6 +917,7 @@ impl Tree {
         }
         self.revoke(node);
         let _ = self.fs.set_hold_cost(node, 0);
+        self.closing.remove(&node);
         self.held.remove(&node);
         self.fs.release(node);
     }
@@ -929,6 +928,9 @@ impl Tree {
     /// one was let go.
     fn reap_closing(&mut self) -> bool {
         let mut any = false;
+        // (a file that something outside still holds stays on the list, for the refusal after its last holder goes before the report of it is taken; these are the files
+        // closed while held, no others)
+        let mut keep: FVec<NodeId> = FVec::new();
         loop {
             let first = self.closing.iter().next().copied();
             let Some(n) = first else {
@@ -943,6 +945,13 @@ impl Tree {
             if unheld && self.held.contains(&n) {
                 self.no_holders(n);
                 any = true;
+            } else if self.held.contains(&n) {
+                let _ = keep.try_push(n);
+            }
+        }
+        for n in keep.iter().copied() {
+            if self.closing.reserve(1).is_ok() {
+                let _ = self.closing.insert_reserved(n);
             }
         }
         any
