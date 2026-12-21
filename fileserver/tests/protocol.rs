@@ -1220,3 +1220,109 @@ fn one_completion_runs_one_of_a_thousand_parked_requests() {
     assert_eq!(f.srv.link.replies.len(), 1);
     assert_eq!(f.srv.parked(), 999);
 }
+
+/// STR9: the reply of `OPEN` and `CLONE` of a regular file carries one stream when the backend has one, with the rights of the connection and the APPEND flag the open asked
+/// for; a directory's, an account's and a server without streams' carry none.
+#[test]
+fn an_open_of_a_file_carries_its_stream() {
+    let mut b = MemBackend::new();
+    b.streams = true;
+    let mut f = Fixture::with(b);
+    let node = |f: &Fixture, c: u64| f.srv.link.conn(c).unwrap().node;
+    let (c, s) = f.open_with_stream(f.root, "file", 0, pr::READ).unwrap();
+    assert_eq!(s, Some(STREAM_BASE + 1));
+    assert_eq!(
+        f.srv.backend.stream_log[0],
+        (node(&f, c), pr::READ, false),
+        "READ only for a reader"
+    );
+    let (c, s) = f
+        .open_with_stream(f.root, "file", fl::APPEND, pr::WRITE)
+        .unwrap();
+    assert_eq!(s, Some(STREAM_BASE + 2));
+    assert_eq!(f.srv.backend.stream_log[1], (node(&f, c), pr::WRITE, true));
+    // a directory carries none, and neither does a symlink's target walk's directory
+    let (_, s) = f
+        .open_with_stream(f.root, "dir", fl::DIRECTORY, pr::READ | pr::ENUMERATE)
+        .unwrap();
+    assert_eq!(s, None, "a directory has no data");
+    // a clone of a file connection carries a stream of its own, with the clone's rights
+    let r = {
+        let ch = f.channel();
+        f.call(f.file_rw, op::CLONE, 0, pr::READ, 0, 0, b"", Some(ch))
+            .unwrap()
+    };
+    assert_eq!((r.status, r.handle), (0, Some(STREAM_BASE + 3)));
+    assert_eq!(f.srv.backend.stream_log[2].1, pr::READ);
+    // the root of an account is no way to a file's data
+    let ch = f.channel();
+    let r = f
+        .call(f.file_rw, op::ACCOUNT, 0, pr::READ, 5, 0, b"", Some(ch))
+        .unwrap();
+    assert_eq!((r.status, r.handle), (0, None));
+    assert_eq!(f.srv.backend.stream_log.len(), 3, "none was asked for");
+}
+
+/// A server that gave a stream answers `READ`, `WRITE` and `APPEND` of its files with NOT_SUPPORTED, and one that gave none serves them (S4-SPEC section 7, 2026-12-20).
+#[test]
+fn a_file_with_a_stream_is_not_read_or_written_by_message() {
+    let mut b = MemBackend::new();
+    b.streams = true;
+    let mut f = Fixture::with(b);
+    let ns = Status::NotSupported.code();
+    for (key, op, a, b, p) in [
+        (f.file_rw, op::READ, 0, 5, &b""[..]),
+        (f.file_rw, op::WRITE, 0, 0, &b"x"[..]),
+        (f.file_rw, op::APPEND, 0, 0, &b"x"[..]),
+    ] {
+        let r = f.call(key, op, 0, 0, a, b, p, None).unwrap();
+        assert_eq!(r.status, ns, "op {op}");
+    }
+    // the rights are still checked first, and the length and the rest stay messages
+    let r = f.call(f.file_r, op::WRITE, 0, 0, 0, 0, b"x", None).unwrap();
+    assert_eq!(r.status, Status::AccessDenied.code());
+    assert_eq!(f.ok(f.file_rw, op::GETSIZE, 0, 0, b"").a, 11);
+    let mut f = Fixture::new();
+    assert_eq!(f.ok(f.file_rw, op::READ, 0, 5, b"").payload, b"hello");
+}
+
+/// A stream is asked for before the connection is made, and a refusal leaves nothing: the file an open made is gone, the endpoint closed, and no stream was kept.
+#[test]
+fn a_refused_stream_fails_the_open_and_undoes_what_it_made() {
+    let mut b = MemBackend::new();
+    b.streams = true;
+    let mut f = Fixture::with(b);
+    f.srv.backend.stream_refusal = Some(Status::NoMemory.code());
+    assert_eq!(
+        f.open(f.root, "made", fl::CREATE, RW),
+        Err(Status::NoMemory.code())
+    );
+    assert_eq!(f.open(f.root, "made", 0, pr::READ), Err(st::NOT_FOUND));
+    assert!(f.srv.backend.stream_log.is_empty());
+    // an endpoint the port cannot serve: the stream that was made for it is closed again
+    let bad = BAD_CHANNEL + 1;
+    let r = f
+        .call(f.root, op::OPEN, fl::CREATE, RW, 0, 0, b"made", Some(bad))
+        .unwrap();
+    assert_eq!((r.status, r.handle), (st::BAD_REQUEST, None));
+    assert!(f.srv.link.closed_handles.contains(&bad));
+    assert!(
+        f.srv.link.closed_handles.contains(&(STREAM_BASE + 1)),
+        "the stream made for a connection that was refused is closed"
+    );
+    assert_eq!(f.open(f.root, "made", 0, pr::READ), Err(st::NOT_FOUND));
+}
+
+/// APPEND is a flag of the stream and means writing: without WRITE the open is refused, as TRUNCATE is, and a file that was made for it is taken away.
+#[test]
+fn an_append_open_needs_write() {
+    let mut b = MemBackend::new();
+    b.streams = true;
+    let mut f = Fixture::with(b);
+    assert_eq!(
+        f.open(f.root, "made", fl::CREATE | fl::APPEND, pr::READ),
+        Err(st::BAD_REQUEST)
+    );
+    assert_eq!(f.open(f.root, "made", 0, pr::READ), Err(st::NOT_FOUND));
+    assert!(f.srv.backend.stream_log.is_empty());
+}

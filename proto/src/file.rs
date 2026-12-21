@@ -67,7 +67,10 @@ pub mod flags {
     /// Do not follow a symlink that is the last component of the path (`OPEN`, `STAT`): act on the link itself (`lstat`,
     /// `O_NOFOLLOW`). Symlinks in the middle of a path are never followed by a server (see `status::SYMLINK`).
     pub const NOFOLLOW: u16 = 16;
-    pub const ALL: u16 = 31;
+    /// `OPEN` and `CLONE` of a regular file (STR9): the stream the reply carries has the APPEND flag (`O_APPEND`: every write is made at the file's end, as one piece), and
+    /// the server that sends none ignores it (its client appends by `op::APPEND`). Needs WRITE on the open, else `BAD_REQUEST`.
+    pub const APPEND: u16 = 32;
+    pub const ALL: u16 = 63;
 }
 
 /// The registry's `OPEN` (slice SD, SD-SPEC.md, OD420). `OPEN`'s `a` word is the registry's own: a file server ignores it.

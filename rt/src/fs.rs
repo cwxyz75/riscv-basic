@@ -234,14 +234,32 @@ fn finish(r: Result<(usize, usize), rpc::CallError>) -> Result<(usize, usize), F
     })
 }
 
+/// One connection to a node, and, for a regular file whose server stores its data by stream (STR9), the **stream** its `OPEN` or `CLONE` reply carried. With a stream, `read`,
+/// `read_into`, `read_all`, `write`, `write_all`, `append` and `size` are system calls on it and send no message; a server that sent none is served by `READ`, `WRITE`, `APPEND` and
+/// `GETSIZE`. `Fs::new` makes a **view** (no stream, nothing owned): a caller that borrows a connection it does not own uses it for directory work; [`Fs::close`] closes both handles.
 pub struct Fs {
     pub ch: u64,
+    /// The file's stream, 0 for none.
+    pub stream: u64,
+}
+
+/// The status of a stream call that moved nothing, as an error; a `Ret` that is a count otherwise.
+fn counted(r: crate::Ret) -> Result<usize, FsError> {
+    if r.status != 0 {
+        return Err(FsError::Status(r.status));
+    }
+    Ok(r.a1)
 }
 
 impl Fs {
     /// Wrap a connection (the channel end the server bound to a node).
     pub fn new(ch: u64) -> Fs {
-        Fs { ch }
+        Fs { ch, stream: 0 }
+    }
+
+    /// A connection with its file's stream (`stream` 0: none).
+    pub fn with_stream(ch: u64, stream: u64) -> Fs {
+        Fs { ch, stream }
     }
 
     fn next_txid(&mut self) -> u32 {
@@ -435,9 +453,12 @@ impl Fs {
         let a = if wait { file::registry::OPEN_WAIT } else { 0 };
         let r = self.call(file::op::OPEN, flags, rights, a, 0, path, Some(theirs));
         match r {
-            Ok(a) if a.status == 0 => Ok(Fs::new(mine)),
+            Ok(a) if a.status == 0 => Ok(Fs::with_stream(mine, a.handle.unwrap_or(0))),
             Ok(a) => {
                 sys::handle_close(mine);
+                if let Some(h) = a.handle {
+                    sys::handle_close(h);
+                }
                 Err(Stopped::of(a))
             }
             Err(e) => {
@@ -455,9 +476,12 @@ impl Fs {
         }
         let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
         match self.call(file::op::CLONE, 0, rights, 0, 0, &[], Some(theirs)) {
-            Ok(a) if a.status == 0 => Ok(Fs::new(mine)),
+            Ok(a) if a.status == 0 => Ok(Fs::with_stream(mine, a.handle.unwrap_or(0))),
             Ok(a) => {
                 sys::handle_close(mine);
+                if let Some(h) = a.handle {
+                    sys::handle_close(h);
+                }
                 Err(a.status.into())
             }
             Err(e) => {
@@ -582,10 +606,17 @@ impl Fs {
         }
         let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
         match self.call(file::op::VIEW, 0, rights, 0, 0, &payload, Some(theirs)) {
-            Ok(r) if r.status == 0 => Ok(Fs::new(mine)),
             Ok(r) => {
-                sys::handle_close(mine);
-                Err(r.status.into())
+                // (a registry's reply carries no handle; one that does is a misbehaving server's, and ours to close)
+                if let Some(h) = r.handle {
+                    sys::handle_close(h);
+                }
+                if r.status == 0 {
+                    Ok(Fs::new(mine))
+                } else {
+                    sys::handle_close(mine);
+                    Err(r.status.into())
+                }
             }
             Err(e) => {
                 sys::handle_close(mine);
@@ -595,6 +626,13 @@ impl Fs {
     }
 
     pub fn read(&mut self, offset: u64, len: usize) -> Result<FVec<u8>, FsError> {
+        if self.stream != 0 {
+            let mut out = FVec::new();
+            out.try_resize(len.min(file::MAX_IO), 0)?;
+            let n = self.read_into(offset, &mut out)?;
+            out.truncate(n);
+            return Ok(out);
+        }
         Ok(self
             .simple(file::op::READ, offset, len as u64, &[])?
             .payload)
@@ -603,6 +641,24 @@ impl Fs {
     /// Read up to `out.len()` bytes at `offset` into `out`, with no allocation: how many (never more than asked: a server's
     /// reply is not trusted to fit).
     pub fn read_into(&mut self, offset: u64, out: &mut [u8]) -> Result<usize, FsError> {
+        if self.stream != 0 {
+            if out.is_empty() {
+                return Ok(0);
+            }
+            // (the offset word that means "the stream's own offset" is a position past every file here: nothing is there)
+            if offset == abi::stream::AT_SEEK {
+                return Ok(0);
+            }
+            // (one call: a short count is the file's end or a source page that was not there; 0 is the end)
+            let n = counted(sys::stream_xfer(
+                self.stream,
+                false,
+                out.as_mut_ptr(),
+                out.len(),
+                offset,
+            ))?;
+            return Ok(n.min(out.len()));
+        }
         let len = out.len() as u64;
         self.transact(file::op::READ, 0, 0, offset, len, &[], None, |r, handle| {
             // (a reply to a read carries no handle; one that does is a misbehaving server's, and ours to close)
@@ -631,6 +687,23 @@ impl Fs {
     }
 
     pub fn write(&mut self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        if self.stream != 0 {
+            if data.is_empty() {
+                return Ok(0);
+            }
+            if offset == abi::stream::AT_SEEK {
+                return Err(FsError::Status(file::status::BAD_REQUEST));
+            }
+            // (a partial success: the count of what went, however short; `offset` is ignored by a stream that has APPEND)
+            let n = counted(sys::stream_xfer(
+                self.stream,
+                true,
+                data.as_ptr() as *mut u8,
+                data.len(),
+                offset,
+            ))?;
+            return Ok(n.min(data.len()));
+        }
         Ok(self.simple(file::op::WRITE, offset, 0, data)?.a as usize)
     }
 
@@ -638,7 +711,12 @@ impl Fs {
     /// nothing asks again.
     pub fn write_all(&mut self, mut offset: u64, mut data: &[u8]) -> Result<(), FsError> {
         while !data.is_empty() {
-            let n = data.len().min(file::MAX_IO);
+            // (a stream takes the whole of it: no message limit, and an append lands in one piece)
+            let n = if self.stream != 0 {
+                data.len()
+            } else {
+                data.len().min(file::MAX_IO)
+            };
             let w = self.write(offset, &data[..n])?;
             if w == 0 || w > n {
                 // (a write that moves no byte, or more than it was given, and says OK breaks the protocol: it is not asked again)
@@ -650,7 +728,20 @@ impl Fs {
         Ok(())
     }
 
+    /// The content size of the file's stream now (the offset is not moved).
+    fn stream_size(&self) -> Result<u64, FsError> {
+        let mut buf = [0u8; abi::info::StreamInfo::BYTES];
+        let r = sys::object_get_info(self.stream, abi::info::STREAM, &mut buf);
+        if r.status != 0 {
+            return Err(FsError::Status(r.status));
+        }
+        Ok(abi::info::StreamInfo::from_bytes(&buf).content_size)
+    }
+
     pub fn size(&mut self) -> Result<u64, FsError> {
+        if self.stream != 0 {
+            return self.stream_size();
+        }
         Ok(self.simple(file::op::GETSIZE, 0, 0, &[])?.a)
     }
 
@@ -891,7 +982,28 @@ impl Fs {
     }
 
     /// Write at most [`file::MAX_IO`] bytes at the file's end as the server finds it: (how many, the offset they went to).
+    ///
+    /// With a stream the write is a stream write with APPEND: the flag is set on the stream if it is not (a stream is the description's: the one
+    /// that appends is the one that asked, and every holder of the stream then appends, as `O_APPEND` does), so that the end is found in the one call that
+    /// writes; the offset reported is the content size after the write less the count, which another append may have moved. A stream opened with
+    /// `flags::APPEND` needs no change.
     pub fn append(&mut self, data: &[u8]) -> Result<(usize, u64), FsError> {
+        if self.stream != 0 {
+            let mut buf = [0u8; abi::info::StreamInfo::BYTES];
+            let r = sys::object_get_info(self.stream, abi::info::STREAM, &mut buf);
+            if r.status != 0 {
+                return Err(FsError::Status(r.status));
+            }
+            if abi::info::StreamInfo::from_bytes(&buf).flags & abi::stream::APPEND == 0 {
+                let r = sys::stream_set_flags(self.stream, abi::stream::APPEND);
+                if r.status != 0 {
+                    return Err(FsError::Status(r.status));
+                }
+            }
+            let n = self.write(0, data)?;
+            let end = self.stream_size()?;
+            return Ok((n, end.saturating_sub(n as u64)));
+        }
         let r = self.simple(file::op::APPEND, 0, 0, data)?;
         let at: [u8; 8] = r
             .payload
@@ -902,6 +1014,9 @@ impl Fs {
     }
 
     pub fn close(self) {
+        if self.stream != 0 {
+            sys::handle_close(self.stream);
+        }
         sys::handle_close(self.ch);
     }
 }

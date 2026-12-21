@@ -474,7 +474,7 @@ int memlimit_test(void) {
 }
 
 /* QDEF2 (OD409): a program's account has no file-bytes limit of its own; a session's quota gives one. `ctest edquot` writes past the limit of
-   the account it was started in (the suite gives it 4 MiB: `ctest_hits_edquot_at_its_accounts_file_bytes`), which is a test of the file
+   the account it was started in (the suite gives it 4 MiB: `a_tmp_file_stops_at_its_accounts_bytes`), which is a test of the file
    server's accounting and not of the shell's table of programs (the table is gone). The lines are the ones the `posix2` step used to print. */
 int edquot_test(void) {
     /* T294 (OD192, OD188): the file server holds each program's account to a quota of file bytes (the `c` the shell gives the program: 4 MiB for ctest, OD197); a write past it is QUOTA to the server's client and EDQUOT to C, not ENOMEM (the machine
@@ -499,7 +499,7 @@ int edquot_test(void) {
             else total += n;
         }
     }
-    CHECK(opened == 4 && err == EDQUOT && total >= 3L * 1024 * 1024 && total <= 4L * 1024 * 1024, "a write past the account's file-bytes quota (4 MiB for ctest) is EDQUOT");
+    CHECK(opened == 4 && err == EDQUOT && total >= 4L * 1024 * 1024 - 32 * 1024 && total <= 4L * 1024 * 1024, "a write past the account's file-bytes quota (4 MiB for ctest) is EDQUOT");
     int gone = 1;
     for (int f = 0; f < 4; f++) {
         close(fd[f]);

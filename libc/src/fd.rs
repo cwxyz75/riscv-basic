@@ -17,6 +17,14 @@
 //! **A file's data (SIO4, OD383).** At the first `read` or `write` a description asks its server for the file's VMO and state page
 //! ([`Direct`]; one without them, `memfsd`'s files and every other server's, goes on by the protocol). From then a read, and a write inside the file's
 //! size, are a system call on the VMO and no message; a write past the size, an append (`APPEND`, one message) and a truncate are the server's.
+//!
+//! **A file with a stream (STR9).** A server that stores a file's data by stream answers `OPEN` with the kernel **stream** as the reply's handle, and the
+//! description keeps it ([`File::stream`]). The stream's own offset is the description's offset, so for such a file there is no [`Pos`], no shared slot and no lock of ours: `read`,
+//! `write`, `writev`, `lseek` and the `O_APPEND` mode (the stream's `APPEND` flag, set at `OPEN`, by `fcntl(F_SETFL)` or by the start of a program with the descriptor)
+//! are system calls on the stream, and the kernel makes each atomic with respect to the offset; `pread` and `pwrite` give the stream an offset and leave its own where it is.
+//! A `fork` shares the offset because the child's handles are the parent's objects (`fork_prepare`, `fork_abort` and `release_all` leave such a file alone), and a program
+//! started with the descriptor gets a duplicate of the same stream ([`stdio_for_child`]). A call that is interrupted goes back to the caller (`EINTR`): none is made again here.
+//! Everything else (`fstat`, `ftruncate`, `fsync`, `mmap`'s VMO) stays a message on the connection. A file whose server sent no stream is the paragraph above, unchanged.
 
 use crate::errno;
 use crate::poll::{Look, Watchers};
@@ -193,6 +201,8 @@ pub struct File {
     pos: Mutex<Pos>,
     /// The file's data: [`UNASKED`], [`NONE`], or the address of a boxed [`Direct`], set once.
     direct: AtomicUsize,
+    /// The stream its server gave (STR9), 0 for none: the description's offset and its append mode are the stream's, and `pos`, `direct` and `append` are not used.
+    stream: u64,
 }
 
 /// [`File::direct`]: not asked for yet, and the server has none to give.
@@ -219,6 +229,7 @@ impl File {
         append: bool,
         readable: bool,
         writable: bool,
+        stream: u64,
     ) -> File {
         File {
             ch,
@@ -228,7 +239,77 @@ impl File {
             append: AtomicBool::new(append),
             pos: Mutex::new(Pos { off, shared: OWN }),
             direct: AtomicUsize::new(UNASKED),
+            stream,
         }
+    }
+
+    /// The stream's state, or the status.
+    fn stream_info(&self) -> Result<rt::abi::info::StreamInfo, i32> {
+        let mut buf = [0u8; rt::abi::info::StreamInfo::BYTES];
+        let r = rt::sys::object_get_info(self.stream, rt::abi::info::STREAM, &mut buf);
+        if r.status != 0 {
+            return Err(stream_err(r.status));
+        }
+        Ok(rt::abi::info::StreamInfo::from_bytes(&buf))
+    }
+
+    /// Fill `out` from `off` (`AT_SEEK`: the stream's own offset, which moves): how much was read, short only at the file's end or where the kernel stopped
+    /// (`Err` only if nothing was read). One call when it is enough; a call that is interrupted is the caller's.
+    fn stream_read(&self, off: u64, out: &mut [u8]) -> Result<usize, i32> {
+        let mut done = 0;
+        while done < out.len() {
+            let rest = &mut out[done..];
+            let at = if off == rt::abi::stream::AT_SEEK {
+                off
+            } else {
+                off + done as u64
+            };
+            let r = rt::sys::stream_xfer(self.stream, false, rest.as_mut_ptr(), rest.len(), at);
+            if r.status != 0 {
+                return if done == 0 {
+                    Err(stream_err(r.status))
+                } else {
+                    Ok(done)
+                };
+            }
+            // (never more than was asked: the count is the kernel's, and short means the end)
+            let k = r.a1.min(rest.len());
+            done += k;
+            if k < rest.len() {
+                break;
+            }
+        }
+        Ok(done)
+    }
+
+    /// Write `data` at `off` (`AT_SEEK`: the stream's own, or the end when it appends): how much was written, whatever the kernel took before it stopped
+    /// (`Err` only if nothing was).
+    fn stream_write(&self, off: u64, data: &[u8]) -> Result<usize, i32> {
+        let mut done = 0;
+        while done < data.len() {
+            let rest = &data[done..];
+            let at = if off == rt::abi::stream::AT_SEEK {
+                off
+            } else {
+                off + done as u64
+            };
+            let r =
+                rt::sys::stream_xfer(self.stream, true, rest.as_ptr() as *mut u8, rest.len(), at);
+            if r.status != 0 {
+                return if done == 0 {
+                    Err(stream_err(r.status))
+                } else {
+                    Ok(done)
+                };
+            }
+            let k = r.a1.min(rest.len());
+            done += k;
+            // (a short count is a partial success: the status that ended it comes with the next call, if the caller makes one)
+            if k < rest.len() {
+                break;
+            }
+        }
+        Ok(done)
     }
 
     /// The file's data, asked for at the first use. Two threads may ask at once: one answer is kept and the other dropped (no lock).
@@ -259,6 +340,9 @@ impl File {
 
     /// Fill `out` from `off`: how much was read, short only at the file's end (`Err` only if nothing was read).
     fn read_data(&self, off: u64, out: &mut [u8]) -> Result<usize, i32> {
+        if self.stream != 0 {
+            return self.stream_read(off, out);
+        }
         let mut done = 0;
         if let Some(d) = self.direct() {
             while done < out.len() {
@@ -283,6 +367,9 @@ impl File {
 
     /// Write `data` at `off`: how much was written (`Err` only if nothing was).
     fn write_data(&self, off: u64, data: &[u8]) -> Result<usize, i32> {
+        if self.stream != 0 {
+            return self.stream_write(off, data);
+        }
         let done = match self.direct() {
             Some(d) if !data.is_empty() => d.write(off, data)?,
             _ => 0,
@@ -305,6 +392,11 @@ impl File {
 
     /// Is every write made at the file's end (`O_APPEND`, or since a program was started with this description)?
     fn appends(&self) -> bool {
+        if self.stream != 0 {
+            return self
+                .stream_info()
+                .is_ok_and(|i| i.flags & rt::abi::stream::APPEND != 0);
+        }
         // (held while the slot is looked at, so that it stays this description's: `release_all` skips a description in use)
         let p = self.pos.lock();
         self.append.load(Ordering::Relaxed)
@@ -314,6 +406,10 @@ impl File {
     /// From now on every write is made at the file's end, by every process that shares the description: a `fork` child that
     /// starts a program with it says so for its parent too ([`stdio_for_child`]).
     fn set_append(&self) {
+        if self.stream != 0 {
+            let _ = self.set_append_mode(true);
+            return;
+        }
         let p = self.pos.lock();
         self.append.store(true, Ordering::Relaxed);
         if p.shared != OWN {
@@ -323,6 +419,29 @@ impl File {
             slot.append.store(1, Ordering::SeqCst);
             slot.unlock();
         }
+    }
+
+    /// `fcntl(F_SETFL)`'s `O_APPEND`: on or off. For a stream it is the stream's `APPEND` flag, which every holder of the stream sees; else this description's mode (off does
+    /// not clear what a `fork` sibling's start of a program set in the shared slot: that mode is for good).
+    fn set_append_mode(&self, on: bool) -> Result<(), i32> {
+        if self.stream != 0 {
+            let r = rt::sys::stream_set_flags(
+                self.stream,
+                if on { rt::abi::stream::APPEND } else { 0 },
+            );
+            return if r.status != 0 {
+                Err(stream_err(r.status))
+            } else {
+                Ok(())
+            };
+        }
+        if on {
+            self.set_append();
+        } else {
+            let _p = self.pos.lock();
+            self.append.store(false, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     /// Run `f` on the offset, atomically with respect to every other use of it: by this process's threads, and by the
@@ -359,6 +478,9 @@ impl Drop for File {
         if d != UNASKED && d != NONE {
             // SAFETY: the box `direct` leaked into the word; nothing refers to the file any more.
             drop(unsafe { Box::from_raw(d as *mut Direct) });
+        }
+        if self.stream != 0 {
+            rt::sys::handle_close(self.stream);
         }
         rt::sys::handle_close(self.ch);
     }
@@ -673,9 +795,23 @@ pub(crate) fn errno_of(status: i32) -> c_int {
         ps::SYMLINK | LOOP => 40, // ELOOP
         ps::BAD_TARGET => 22, // EINVAL: a link target the server refuses
         -3 => 13,           // EACCES
+        -9 => 27,           // EFBIG: TOO_BIG, a stream write past the largest size a file may have
+        -14 => 4,           // EINTR: a stream call that a signal interrupted (no byte had moved)
         -10 => 16, // EBUSY: BAD_STATE, memfsd's refusal of a truncate under a mapping (V4, T16)
         -5 | -15 => 12, // ENOMEM: NO_MEMORY and QUOTA (OD188)
         _ => 5,    // EIO
+    }
+}
+
+/// A kernel status of a stream call, as a status `errno_of` knows: `InvalidArgs` (a seek before the start, past the limit) is the protocol's `BAD_REQUEST`, so `EINVAL`.
+fn stream_err(status: i32) -> i32 {
+    if status == Status::InvalidArgs.code() {
+        ps::BAD_REQUEST
+    } else if status == Status::Quota.code() {
+        // (a write that the file's server refused for want of room in the account's quota, or the server's own job: the grant failed with the kernel's code)
+        ps::QUOTA
+    } else {
+        status
     }
 }
 
@@ -974,7 +1110,8 @@ fn files() -> Vec<Arc<File>> {
         .lock()
         .iter()
         .filter_map(|(_, e)| match e {
-            Entry::File(f) => Some(f.clone()),
+            // (a file with a stream has no offset of ours to share: its handles are the parent's objects in the child)
+            Entry::File(f) if f.stream == 0 => Some(f.clone()),
             _ => None,
         })
         .collect();
@@ -1230,10 +1367,12 @@ fn open_bytes(path: &[u8], flags: c_int) -> c_int {
     if access == O_WRONLY || access == O_RDWR {
         r |= rights::WRITE;
     }
-    if flags & O_APPEND != 0 {
-        r |= rights::READ; // finding the end of the file (GETSIZE) needs it
-    }
+    // (`O_APPEND` asks for no read right: a server that stores by stream appends in the stream's write, and `GETSIZE` and `APPEND` of one that sends no stream
+    // take a writer; the right was added for finding the end by `GETSIZE`, which a writer may do since FS-SPEC)
     let mut f = 0u16;
+    if flags & O_APPEND != 0 && r & rights::WRITE != 0 {
+        f |= pf::APPEND;
+    }
     if flags & O_CREAT != 0 {
         f |= pf::CREATE; // (the directory's own rights decide whether it may create)
     }
@@ -1260,7 +1399,18 @@ fn open_bytes(path: &[u8], flags: c_int) -> c_int {
         Ok((mut fs, abs)) => {
             // an append stream starts at the end (so `ftell` is right before the first write)
             let off = if flags & O_APPEND != 0 {
-                fs.size().unwrap_or(0)
+                if fs.stream != 0 {
+                    // (the stream's own offset: one call, and the length it answers is the stream's)
+                    let r = rt::sys::stream_seek(fs.stream, rt::abi::stream::SEEK_END, 0);
+                    if r.status != 0 {
+                        fs.close();
+                        FDS.lock().cancel(slot);
+                        return fail(stream_err(r.status));
+                    }
+                    0
+                } else {
+                    fs.size().unwrap_or(0)
+                }
             } else {
                 0
             };
@@ -1271,6 +1421,7 @@ fn open_bytes(path: &[u8], flags: c_int) -> c_int {
                 flags & O_APPEND != 0,
                 access != O_WRONLY,
                 access != O_RDONLY,
+                fs.stream,
             );
             FDS.lock().fill(slot, Entry::File(Arc::new(file)));
             slot as c_int
@@ -1469,6 +1620,16 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
             }
             // (all that was asked, up to the file's end, as on Linux: `read_data` makes as many calls as that takes)
             let out = core::slice::from_raw_parts_mut(buf as *mut u8, n);
+            if f.stream != 0 {
+                // (the stream's offset is the description's: no lock of ours)
+                return match f.stream_read(rt::abi::stream::AT_SEEK, out) {
+                    Ok(k) => {
+                        read_probe();
+                        k as isize
+                    }
+                    Err(e) => fail(e) as isize,
+                };
+            }
             f.with_pos(|pos| match f.read_data(*pos, out) {
                 Ok(k) => {
                     *pos += k as u64;
@@ -1531,6 +1692,13 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize
             if !f.writable {
                 errno::set(9);
                 return -1;
+            }
+            if f.stream != 0 {
+                // (at the stream's offset, or at its end when it appends: the kernel decides under its own lock)
+                return match f.stream_write(rt::abi::stream::AT_SEEK, data) {
+                    Ok(k) => k as isize,
+                    Err(e) => fail(e) as isize,
+                };
             }
             f.with_pos_append(|pos, append| {
                 let written = if append {
@@ -1620,6 +1788,35 @@ pub(crate) fn writev_file<'a>(
     if !f.writable {
         errno::set(9);
         return Some(-1);
+    }
+    if f.stream != 0 {
+        // one `stream_writev` for all the parts: atomic with respect to the offset and to an append, and no copy
+        let mut iov: Vec<[u64; 2]> = Vec::new();
+        if iov.try_reserve(n).is_err() {
+            errno::set(12);
+            return Some(-1);
+        }
+        for i in 0..n {
+            let p = part(i);
+            if !p.is_empty() {
+                iov.push([p.as_ptr() as u64, p.len() as u64]);
+            }
+        }
+        if iov.is_empty() {
+            return Some(0);
+        }
+        let args = [
+            rt::abi::stream::ARGS_V1,
+            iov.as_ptr() as u64,
+            iov.len() as u64,
+            rt::abi::stream::AT_SEEK,
+        ];
+        let r = rt::sys::stream_writev(f.stream, args.as_ptr(), rt::abi::stream::ARGS_BYTES);
+        return Some(if r.status != 0 {
+            fail(stream_err(r.status)) as isize
+        } else {
+            r.a1 as isize
+        });
     }
     Some(f.with_pos_append(|pos, append| {
         if append {
@@ -1762,6 +1959,19 @@ pub extern "C" fn lseek(fd: c_int, off: c_long, whence: c_int) -> c_long {
         errno::set(if fd < 3 { 29 } else { 9 }); // ESPIPE / EBADF
         return -1;
     };
+    if f.stream != 0 {
+        if !(SEEK_SET..=SEEK_END).contains(&whence) {
+            errno::set(22);
+            return -1;
+        }
+        // (the kernel's seek: from the stream's own offset or its content size, under its lock)
+        let r = rt::sys::stream_seek(f.stream, whence as u64, off as i64);
+        return if r.status != 0 {
+            fail(stream_err(r.status)) as c_long
+        } else {
+            r.a1 as c_long
+        };
+    }
     f.with_pos(|pos| {
         let base = match whence {
             SEEK_SET => 0,
@@ -1859,7 +2069,10 @@ pub fn dir_entries(path: &[u8]) -> Result<Vec<(Vec<u8>, bool, bool)>, c_int> {
 /// (`STDIN`, `STDOUT` or `STDERR`): `tty` for the terminal the program was started on, `file:<mode>:<offset>` for a file (the
 /// program gets a connection of its own to it: mode bit 1 readable, 2 writable, 3 append), nothing for a socket. A file that is
 /// shared this way is written at its end from then on, by both sides: a writer's position is not shared, and an append is.
-pub fn stdio_for_child(fd: c_int) -> Option<(u64, Option<alloc::string::String>)> {
+///
+/// A file with a stream (STR9) gets, besides its connection, a duplicate of **the same stream** (the third of the answer, 0 for none): the offset and the append mode are
+/// then shared for real, so the file is not made an append file for it and the marker's offset is 0 (the mode says what the program may do, the stream's flags how it writes).
+pub fn stdio_for_child(fd: c_int) -> Option<(u64, Option<alloc::string::String>, u64)> {
     match lookup(fd)? {
         Entry::Stream(s) => {
             let d = rt::sys::handle_duplicate(s.h, rights_for_child(s.h, s.kind));
@@ -1869,24 +2082,44 @@ pub fn stdio_for_child(fd: c_int) -> Option<(u64, Option<alloc::string::String>)
             Some((
                 d.a1 as u64,
                 s.tty.then(|| alloc::string::String::from("tty")),
+                0,
             ))
+        }
+        Entry::File(f) if f.stream != 0 => {
+            let c = conn(f.ch).clone_conn(f.rights()).ok()?;
+            // (the clone of a file with a stream comes with a stream of its own; the child is given this file's, whose offset it shares)
+            if c.stream != 0 {
+                rt::sys::handle_close(c.stream);
+            }
+            let d = rt::sys::handle_duplicate(f.stream, Rights::SAME.0);
+            if d.status != 0 {
+                rt::sys::handle_close(c.ch);
+                return None;
+            }
+            let mode = u8::from(f.readable) << 1 | u8::from(f.writable) << 2;
+            Some((c.ch, Some(alloc::format!("file:{mode}:0")), d.a1 as u64))
         }
         Entry::File(f) => {
             let c = conn(f.ch).clone_conn(f.rights()).ok()?;
+            if c.stream != 0 {
+                rt::sys::handle_close(c.stream);
+            }
             let mode =
                 u8::from(f.readable) << 1 | u8::from(f.writable) << 2 | u8::from(f.writable) << 3;
             if f.writable {
                 f.set_append();
             }
             let off = f.with_pos(|p| *p);
-            Some((c.ch, Some(alloc::format!("file:{mode}:{off}"))))
+            Some((c.ch, Some(alloc::format!("file:{mode}:{off}")), 0))
         }
         _ => None,
     }
 }
 
 /// A started program's standard stream that is a file: replace the socket entry `init_std` made.
-pub fn init_file_std(fd: c_int, handle: u64, mode: u8, off: u64) {
+///
+/// `stream` is the stream the starter gave with it (STR9; 0 for none): the offset and the append mode are its.
+pub fn init_file_std(fd: c_int, handle: u64, mode: u8, off: u64, stream: u64) {
     let Some(slot) = usize::try_from(fd).ok().filter(|&i| i < 3) else {
         return;
     };
@@ -1897,6 +2130,7 @@ pub fn init_file_std(fd: c_int, handle: u64, mode: u8, off: u64) {
         mode & 8 != 0,
         mode & 2 != 0,
         mode & 4 != 0,
+        stream,
     );
     install_at(slot, Entry::File(Arc::new(file)));
 }
@@ -1991,6 +2225,23 @@ pub extern "C" fn fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
         Some(Entry::Socket(s)) => crate::socket::sock_fcntl(&s, cmd, arg as c_int),
         Some(Entry::Stream(s)) => stream_fcntl(&s, cmd, arg as c_int),
         Some(Entry::Special(s)) => s.fcntl(cmd, arg as c_int),
+        Some(Entry::File(f)) => match cmd {
+            // F_GETFL: the access mode the file was opened with, and `O_APPEND` while it appends (the stream's flag, or the description's)
+            3 => {
+                (match (f.readable, f.writable) {
+                    (true, false) => O_RDONLY,
+                    (false, true) => O_WRONLY,
+                    _ => O_RDWR,
+                }) | if f.appends() { O_APPEND } else { 0 }
+            }
+            // F_SETFL: `O_APPEND` on or off (the other status flags are ignored, as before)
+            4 => match f.set_append_mode(arg as c_int & O_APPEND != 0) {
+                Ok(()) => 0,
+                Err(e) => fail(e),
+            },
+            1 | 2 => 0,
+            _ => fail(-4),
+        },
         Some(_) => match cmd {
             1..=4 => 0,
             _ => fail(-4),
@@ -2316,7 +2567,12 @@ pub fn map_source(fd: c_int, shared: bool) -> Result<MapSource, c_int> {
             let mut sync = 0;
             if shared && writable {
                 match conn(f.ch).clone_conn(rights::READ) {
-                    Ok(c) => sync = c.ch,
+                    Ok(c) => {
+                        sync = c.ch;
+                        if c.stream != 0 {
+                            rt::sys::handle_close(c.stream);
+                        }
+                    }
                     Err(s) => {
                         rt::sys::handle_close(vmo);
                         return Err(errno_of(s.status()));
@@ -2340,7 +2596,13 @@ pub fn map_source(fd: c_int, shared: bool) -> Result<MapSource, c_int> {
 pub unsafe extern "C" fn fstat(fd: c_int, out: *mut Stat) -> c_int {
     match lookup(fd) {
         Some(Entry::File(f)) => match conn(f.ch).fstat() {
-            Ok(s) => {
+            Ok(mut s) => {
+                if f.stream != 0 {
+                    // (the stream's content size is the length now, whatever the server's record says)
+                    if let Ok(i) = f.stream_info() {
+                        s.info.size = i.content_size;
+                    }
+                }
                 let abs = f.path.clone().unwrap_or_default();
                 fill_stat(out, &s.info, 0, &abs);
                 0
