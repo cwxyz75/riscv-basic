@@ -68518,6 +68518,10 @@ pub fn app_main() -> i32 {
             stream_tests::a_view_made_after_the_signal_lowers_it,
         ),
         (
+            "a_files_wait_right_is_the_makers_alone_and_a_child_that_can_run_it_is_counted",
+            stream_tests::a_files_wait_right_is_the_makers_alone_and_a_child_that_can_run_it_is_counted,
+        ),
+        (
             "a_content_size_is_byte_exact_and_a_regrowth_reads_zeros",
             stream_tests::a_content_size_is_byte_exact_and_a_regrowth_reads_zeros,
         ),
