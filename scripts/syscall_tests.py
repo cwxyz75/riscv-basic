@@ -21,6 +21,8 @@ SUITES = ["init/src/bin/suite.rs", "init/src/net_tests.rs", "init/src/stream_tes
 HOST_COVERS = {
     # AVR2: the machine cannot make the kernel run out of room for an object or for the room of a result; the host's tests make exactly that (the registry's cap, a failing allocation in turn)
     ("vmo_read_async", "NO_MEMORY"): "host:ksys/tests/aread_calls.rs::vmo_read_async_errors_in_order_and_makes_nothing",
+    # STR2: the note room of a grant is one allocation; the host's failing allocator refuses it (`kcore/tests/grant_alloc.rs`)
+    ("pager_attach_grants", "NO_MEMORY"): "host:kcore/tests/grant_alloc.rs::an_attach_that_cannot_make_its_note_room_changes_nothing",
     ("vmo_read_result", "ACCESS_DENIED"): "host:ksys/tests/aread_calls.rs::a_request_handle_without_read_is_access_denied_and_the_rights_are_wait_and_read",
     ("vmo_read_result", "NO_MEMORY"): "host:ksys/tests/allocfail.rs::every_failing_allocation_is_reported_as_no_memory_and_leaves_the_state_clean",
 }

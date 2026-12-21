@@ -30,7 +30,7 @@ use kcore::ipc::{self, KObj, Kobjs, Quota};
 #[allow(unused_imports)]
 use kcore::job::JobsAt;
 use kcore::object::{ObjId, Registry};
-use kcore::pager::{Outcome, PagerIndex, WaitNode, Woken, BATCH};
+use kcore::pager::{Outcome, PagerIndex, WaitNode, Woken, BATCH, GRANT_KEY};
 use kcore::pagetable::PhysMem;
 use kcore::sched::Tid;
 use kcore::vmofam::MemAccess;
@@ -857,6 +857,21 @@ fn supply_code_mark<M: PhysMem>(
     }
 }
 
+/// The key space (0 for a page's wait, `GRANT_KEY` for a grant's) and the range of `pager_fail`'s kind word `a[5]` (STR2): 0 or READ, or GRANT. A frame of its own (KT13).
+#[inline(never)]
+#[allow(clippy::type_complexity)]
+fn fail_range<M: PhysMem>(
+    caller: Caller<'_>,
+    mem: &mut dyn MemAccess<M>,
+    a: &[u64; 6],
+) -> Result<(PagerRef, kcore::aspace::VmoRef, u64, u64), Status> {
+    match a[5] {
+        0 | abi::pager::READ => range(caller, mem, a),
+        abi::pager::GRANT => grant_range(caller, mem, a),
+        _ => Err(Status::InvalidArgs),
+    }
+}
+
 /// `pager_fail(pager, vmo, offset, length, status)`'s checks (in the caller's section of handles): the waits it ends. The caller ends them with no section
 /// open (`end_waits`): the threads waiting for those pages fail with `status` (a faulting thread takes a PAGER exception, a kernel copy returns it).
 pub fn pager_fail_check<M: PhysMem>(
@@ -864,7 +879,13 @@ pub fn pager_fail_check<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     a: [u64; 6],
 ) -> Result<Ending, Status> {
-    let (pager, vmo, first, count) = range(caller, mem, &a)?;
+    // (STR2: the sixth word is the kind of wait the failure ends: a page's (0, or READ) or a grant's, whose key is the page plus `GRANT_KEY`)
+    let (pager, vmo, first, count) = fail_range(caller, mem, &a)?;
+    let base = if a[5] == abi::pager::GRANT {
+        GRANT_KEY
+    } else {
+        0
+    };
     // (a failure the reader can act on: not OK, and not one of the codes that mean "try again" or "stopped by the caller")
     let status = i32::try_from(a[4] as i64)
         .ok()
@@ -874,8 +895,8 @@ pub fn pager_fail_check<M: PhysMem>(
     Ok(Ending {
         obj: pager.obj,
         vmo,
-        first,
-        end: first.saturating_add(count),
+        first: base.saturating_add(first),
+        end: base.saturating_add(first).saturating_add(count),
         result: kcore::pager::encode(Err(status)),
     })
 }
@@ -1615,6 +1636,21 @@ fn flush_step<M: PhysMem, E: Env + ?Sized>(
     let Some((vmo, page)) = claimed else {
         return FlushStep::Done;
     };
+    if page >= GRANT_KEY {
+        return grant_step(env, mem, p, (vmo, page), run);
+    }
+    read_step(env, mem, p, (vmo, page), run)
+}
+
+/// The step of `flush_step` for a claimed request for a page's contents. A frame of its own (KT13).
+#[inline(never)]
+fn read_step<M: PhysMem, E: Env + ?Sized>(
+    env: &E,
+    mem: &mut dyn MemAccess<M>,
+    p: &mut ipc::PagerObj,
+    (vmo, page): (kcore::aspace::VmoRef, u64),
+    run: u32,
+) -> FlushStep {
     let Some((_, key, _)) = mem.fam(vmo).vmos.pager_of(vmo.id) else {
         // (its VMO is gone: nobody can need the page; the request is dropped as if written)
         env.list(&mut p.waiters, &mut |w| {
@@ -1632,6 +1668,38 @@ fn flush_step<M: PhysMem, E: Env + ?Sized>(
         .max(1);
     let len = u64::from(run).min(room).saturating_mul(4096);
     let msg = request_bytes([key, page.saturating_mul(4096), len, abi::pager::READ, 0]);
+    FlushStep::Write {
+        end: p.end_obj,
+        msg,
+        key: (vmo, page),
+        area_idx: None,
+    }
+}
+
+/// The step of `flush_step` for a claimed grant request (STR2): `page` is the key's page (`GRANT_KEY` plus the first page past the limit) and `run` the pages the waiter needs from there to the
+/// end of its whole write. The message is `(key, byte offset, byte length, GRANT, 0)`, the length **not** clamped to the VMO's pages (a grant is for growth). A VMO that is gone, or
+/// that names no pager any more, needs nothing: the request is dropped as if written. A frame of its own (KT13).
+#[inline(never)]
+fn grant_step<M: PhysMem, E: Env + ?Sized>(
+    env: &E,
+    mem: &mut dyn MemAccess<M>,
+    p: &mut ipc::PagerObj,
+    (vmo, page): (kcore::aspace::VmoRef, u64),
+    run: u32,
+) -> FlushStep {
+    let Some((_, key, _)) = mem.fam(vmo).vmos.granter_of(vmo.id) else {
+        env.list(&mut p.waiters, &mut |w| {
+            let _ = kcore::pager::claim_done(w, (vmo, page), true);
+        });
+        return FlushStep::Again;
+    };
+    let msg = request_bytes([
+        key,
+        page.saturating_sub(GRANT_KEY).saturating_mul(4096),
+        u64::from(run).saturating_mul(4096),
+        abi::pager::GRANT,
+        0,
+    ]);
     FlushStep::Write {
         end: p.end_obj,
         msg,
@@ -2250,6 +2318,189 @@ pub fn pager_send_notice<M: PhysMem, E: Env + ?Sized>(
             true
         }
         None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Grants (STR2, OD394; KERNEL-V1-SPEC amendment of 2026-12-20, item 5)
+
+/// What `pager_grant` and `pager_fail` of kind GRANT need of their arguments: the pager and the file VMO (one whose growth this pager allows), and the byte range as page numbers.
+/// Unlike [`range`] the range may lie past the VMO's size (a grant is for growth), and its length is not capped (raising a limit is O(1); the waits it ends go in batches).
+#[inline(never)]
+#[allow(clippy::type_complexity)]
+fn grant_range<M: PhysMem>(
+    caller: Caller<'_>,
+    mem: &mut dyn MemAccess<M>,
+    a: &[u64; 6],
+) -> Result<(PagerRef, kcore::aspace::VmoRef, u64, u64), Status> {
+    let (pager, vmo) = range_handles(caller, a)?;
+    grant_range_of(mem, pager, vmo, (a[2], a[3]))
+}
+
+/// `grant_range`'s checks of the VMO and the range: whole pages, not empty, inside the user limit, and a VMO this pager allows the growth of. A frame of its own (KT13).
+#[inline(never)]
+#[allow(clippy::type_complexity)]
+fn grant_range_of<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    pager: PagerRef,
+    vmo: kcore::aspace::VmoRef,
+    (offset, length): (u64, u64),
+) -> Result<(PagerRef, kcore::aspace::VmoRef, u64, u64), Status> {
+    if !offset.is_multiple_of(4096) || !length.is_multiple_of(4096) || length == 0 {
+        return Err(Status::InvalidArgs);
+    }
+    let granter = mem.fam(vmo).vmos.granter_of(vmo.id);
+    mem.end();
+    match granter {
+        Some((p, _, _)) if p == pager.id => {}
+        Some(_) => return Err(Status::AccessDenied),
+        None => return Err(Status::InvalidArgs),
+    }
+    offset
+        .checked_add(length)
+        .filter(|&e| e <= abi::user::TOP)
+        .ok_or(Status::InvalidArgs)?;
+    Ok((pager, vmo, offset / 4096, length / 4096))
+}
+
+/// A thread is about to wait for a grant (STR2): **in one hold of the pager's `OBJ`** (P7, as [`pager_wait_begin`]) the pager's life, the VMO's limit still at or below page `need.page`
+/// (read in a section of the family, which comes after `OBJ`) and the link, in the pager's one index under the key `GRANT_KEY + page` (once per key: the first waiter carries its request).
+/// `Present`: the limit moved meanwhile (or the file is gone): look again. The node must have been made with that key. The caller flushes after a `Linked`.
+pub fn grant_wait_begin<M: PhysMem, E: Env + ?Sized>(
+    env: &E,
+    mem: &mut dyn MemAccess<M>,
+    node: &WaitNode,
+    need: PagerNeed,
+    obj: ObjId,
+) -> Begin {
+    let r = ipc::with_pager(env.reg(), obj, |p| {
+        if !p.alive || p.id != u64::from(need.pager) {
+            return Begin::Failed(Status::PeerClosed);
+        }
+        // (the look and the link are one hold of the pager's lock, as `kcore/tests/grant_loom.rs` models; its negative control `fault-grant-link-after-check` links in a second hold)
+        let needed = mem
+            .fam(need.vmo)
+            .vmos
+            .grant_still_needed(need.vmo.id, need.page);
+        mem.end();
+        if !needed {
+            return Begin::Present;
+        }
+        env.list(&mut p.waiters, &mut |w| {
+            let _ = kcore::pager::link(w, WaitIndex::id_of(node));
+        });
+        Begin::Linked
+    });
+    r.unwrap_or(Begin::Failed(Status::PeerClosed))
+}
+
+/// The pager of file VMO `vmo` (its number and its object) for a grant wait: `None` when no pager is named or its object is gone.
+pub fn grant_object<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    vmo: kcore::aspace::VmoRef,
+) -> Option<(u32, ObjId)> {
+    let g = mem.fam(vmo).vmos.granter_of(vmo.id);
+    mem.end();
+    let (p, _, obj) = g?;
+    Some((u32::try_from(p).ok()?, obj?))
+}
+
+/// `pager_attach_grants(pager, vmo, key)`: the checks and the attach, in the caller's section. The pager needs MANAGE and is no swap area's; the VMO needs RESIZE, has a content size,
+/// is an ordinary resizable one and names no pager yet. BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (the handles, the pager's first), BAD_STATE (a swap area's pager, a VMO with no content size or
+/// resizability, one that names a pager already), NOT_SUPPORTED (a VMO that cannot have a content size), NO_MEMORY (the room for the note of its going).
+pub fn pager_attach_grants_in<M: PhysMem>(
+    caller: Caller<'_>,
+    mem: &mut dyn MemAccess<M>,
+    a: [u64; 6],
+) -> Result<(), Status> {
+    let (id, obj) = ipc::pager_ref_of(caller.reg, caller.handles, Handle(a[0]), Rights::MANAGE)?;
+    let vmo = ipc::vmo_of(
+        caller.reg,
+        caller.handles,
+        Handle(a[1]),
+        abi::rights::VmoRights::RESIZE,
+    )?;
+    if mem.ledger().at(|j| j.swap_is_area(id)) {
+        return Err(Status::BadState);
+    }
+    let f = mem.fam(vmo);
+    let r = if !f.vmos.has_file(vmo.id) {
+        Err(Status::BadState)
+    } else {
+        f.vmos
+            .attach_grants(vmo.id, (id, obj), a[2])
+            .map_err(crate::stream::file_status)
+    };
+    mem.end();
+    r
+}
+
+/// `pager_grant(pager, vmo, offset, length) -> limit`: the checks and the raise, in the caller's section; with the waits the new limit covers to end (`Ending`, by the caller, with no section
+/// open). INVALID_ARGS (a range that is not whole pages, empty, or past the user limit; a VMO no pager allows the growth of), ACCESS_DENIED (another pager's), BAD_STATE (`offset` above the
+/// limit: a grant never covers a gap).
+pub fn pager_grant_in<M: PhysMem>(
+    caller: Caller<'_>,
+    mem: &mut dyn MemAccess<M>,
+    a: [u64; 6],
+) -> Result<(u64, Ending), Status> {
+    let (pager, vmo, _, _) = grant_range(caller, mem, &a)?;
+    let f = mem.fam(vmo);
+    let limit = f
+        .vmos
+        .grant_raise(vmo.id, pager.id, a[2], a[3])
+        .map_err(grant_status);
+    mem.end();
+    let limit = limit?;
+    // (every wait of this VMO whose first missing page the new limit covers: keys `GRANT_KEY + 0 .. GRANT_KEY + limit / 4096`)
+    Ok((
+        limit,
+        Ending {
+            obj: pager.obj,
+            vmo,
+            first: GRANT_KEY,
+            end: GRANT_KEY.saturating_add(limit / 4096),
+            result: kcore::pager::encode(Ok(())),
+        },
+    ))
+}
+
+/// `pager_revoke(pager, vmo, offset) -> limit`: the limit lowered to `offset` and no lower than the content size rounded up to a page (it never raises it, and never waits for a writer). Errors
+/// as `pager_grant`'s, and INVALID_ARGS for an `offset` that is not a page's.
+pub fn pager_revoke_in<M: PhysMem>(
+    caller: Caller<'_>,
+    mem: &mut dyn MemAccess<M>,
+    a: [u64; 6],
+) -> Result<u64, Status> {
+    let (pager, vmo) = range_handles(caller, &a)?;
+    if !a[2].is_multiple_of(4096) || a[2] > abi::user::TOP {
+        return Err(Status::InvalidArgs);
+    }
+    let granter = mem.fam(vmo).vmos.granter_of(vmo.id);
+    mem.end();
+    match granter {
+        Some((p, _, _)) if p == pager.id => {}
+        Some(_) => return Err(Status::AccessDenied),
+        None => return Err(Status::InvalidArgs),
+    }
+    let f = mem.fam(vmo);
+    let r = f
+        .vmos
+        .grant_revoke(vmo.id, pager.id, a[2])
+        .map_err(grant_status);
+    mem.end();
+    r
+}
+
+/// The status of a refused grant call's store step.
+fn grant_status(e: VmoError) -> Status {
+    match e {
+        VmoError::Gone => Status::BadHandle,
+        // (no pager names the file)
+        VmoError::NotFile | VmoError::OutOfRange => Status::InvalidArgs,
+        // (another pager's file)
+        VmoError::Granted => Status::AccessDenied,
+        // (`offset` above the limit)
+        _ => Status::BadState,
     }
 }
 

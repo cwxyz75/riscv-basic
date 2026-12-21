@@ -395,3 +395,53 @@ fn a_flusher_turned_away_is_told_to_the_holder_once() {
         "nobody was turned away, and the flag is taken once"
     );
 }
+
+/// STR2: a wait for a grant is keyed `(uid, GRANT_KEY + page)` in the pager's one index, so it never shares a key with a wait for the page of the same number: each carries its own request
+/// (sent once, in the order made), a supply of the pages does not end a grant wait, a grant does not end a wait for a page, and a range of grant keys ends only grant waits.
+/// Mutation check: make the grant wait's key the bare page: the second `link` joins the first's ring (no request of its own), and this test fails.
+#[test]
+fn a_wait_for_a_grant_and_a_wait_for_a_page_never_share_a_key() {
+    use kcore::aspace::VmoRef;
+    use kcore::pager::{ArenaWaiters, GRANT_KEY};
+    let v = VmoRef { id: 7, uid: 7 };
+    let mut w = ArenaWaiters::default();
+    let read = w.make(1, v, 3);
+    let grant = w.make(2, v, GRANT_KEY + 3);
+    let grant2 = w.make(3, v, GRANT_KEY + 3);
+    assert!(
+        pager::link(&mut w, read),
+        "the first waiter of the page carries its request"
+    );
+    assert!(
+        pager::link(&mut w, grant),
+        "the grant wait is the first of its own key and carries a request of its own"
+    );
+    assert!(
+        !pager::link(&mut w, grant2),
+        "a second writer for the same grant joins the first's ring"
+    );
+    pager::check(&w).unwrap();
+    assert_eq!(pager::pending_pages(&w), 2, "two requests are owed");
+    // (the requests go out first come first: the page's, then the grant's)
+    assert_eq!(pager::claim(&mut w), Some((v, 3)));
+    assert!(!pager::claim_done(&mut w, (v, 3), true));
+    assert_eq!(pager::claim(&mut w), Some((v, GRANT_KEY + 3)));
+    assert!(!pager::claim_done(&mut w, (v, GRANT_KEY + 3), true));
+    // (a supply of pages 0..1000 ends the page wait only)
+    let mut out = [pager::Woken::default(); BATCH];
+    assert_eq!(pager::end_pages(&mut w, (7, 0, 1000), 1, &mut out), 1);
+    assert_ne!(w.result(read), 0);
+    assert_eq!(w.result(grant), 0, "a supply does not end a grant wait");
+    assert_eq!(w.result(grant2), 0);
+    // (a grant that covers the pages below 5 ends both writers' waits, and no page wait: there is none left to see it)
+    let again = w.make(4, v, 3);
+    pager::link(&mut w, again);
+    assert_eq!(
+        pager::end_pages(&mut w, (7, GRANT_KEY, GRANT_KEY + 5), 1, &mut out),
+        2
+    );
+    assert_ne!(w.result(grant), 0);
+    assert_ne!(w.result(grant2), 0);
+    assert_eq!(w.result(again), 0, "a grant does not end a wait for a page");
+    pager::check(&w).unwrap();
+}

@@ -62,6 +62,7 @@ fn sections(w: &mut W, off: Option<u64>, n: usize) -> usize {
                     off,
                     data: &data,
                     now: 2,
+                    more: 0,
                 },
                 &mut at,
             )

@@ -860,3 +860,340 @@ pub fn a_stream_write_obeys_the_code_creation_policy() -> Outcome {
     sys::handle_close(j);
     Ok(())
 }
+
+// ---- STR2: grants. A write past the limit a pager allows asks the pager (one GRANT request) and sleeps until it grants a range or fails it.
+
+const GRANT_KEY: u64 = 0x77;
+const GR_PAGE: u64 = 4096;
+
+static GR_STREAM: AtomicU64 = AtomicU64::new(0);
+static GR_BUF: AtomicU64 = AtomicU64::new(0);
+static GR_LEN: AtomicU64 = AtomicU64::new(0);
+static GR_DONE: AtomicU32 = AtomicU32::new(0);
+static GR_STATUS: AtomicU64 = AtomicU64::new(0);
+static GR_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// One `stream_writev` of `GR_LEN` bytes from `GR_BUF` to `GR_STREAM`; its status and count are left in `GR_STATUS` and `GR_COUNT`.
+extern "C" fn grant_writer(_: usize) -> ! {
+    let s = GR_STREAM.load(Ordering::SeqCst);
+    let iov = [GR_BUF.load(Ordering::SeqCst), GR_LEN.load(Ordering::SeqCst)];
+    let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, 0];
+    let r = sys::stream_writev(s, args.as_ptr(), 32);
+    GR_STATUS.store(r.status as i64 as u64, Ordering::SeqCst);
+    GR_COUNT.store(r.a1 as u64, Ordering::SeqCst);
+    GR_DONE.store(1, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// A file of 16 pages with content size `content` and a pager that allows its growth: (pager, request channel, VMO, an APPEND stream). The writer's buffer is `bytes` bytes.
+fn granted(content: u64, bytes: u64) -> Result<(u64, u64, u64, u64), Detail> {
+    let v = file(16, true, content)?;
+    let r = ok(sys::pager_create(), "pager_create")?;
+    let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+    ok(
+        sys::pager_attach_grants(pager, v, GRANT_KEY),
+        "pager_attach_grants",
+    )?;
+    let s = stream(v, ast::WRITE | ast::APPEND)?;
+    GR_STREAM.store(s, Ordering::SeqCst);
+    GR_BUF.store(buf_map(bytes, 0x5a)? as u64, Ordering::SeqCst);
+    GR_LEN.store(bytes, Ordering::SeqCst);
+    GR_DONE.store(0, Ordering::SeqCst);
+    GR_STATUS.store(0, Ordering::SeqCst);
+    GR_COUNT.store(0, Ordering::SeqCst);
+    Ok((pager, ch, v, s))
+}
+
+/// Is a request waiting on `ch` after `ticks`?
+fn request_waiting(ch: u64, ticks: u64) -> bool {
+    sys::object_wait(ch, sig::READABLE, sys::clock_get() + ticks).status == 0
+}
+
+/// A three-page append with a limit of 0: the writer asks once for the whole write, sleeps, and a grant of one page makes it ask for the rest only; when that is granted it writes.
+pub fn a_write_past_the_grant_waits_for_the_server() -> Outcome {
+    let (pager, ch, v, s) = granted(0, 3 * GR_PAGE)?;
+    let t = new_thread(grant_writer, 0)?;
+    let (key, off, len, kind) = pager_request(ch)?;
+    ensure_eq!(
+        (key, off, len, kind),
+        (GRANT_KEY, 0, 3 * GR_PAGE, rt::abi::pager::GRANT),
+        "one GRANT request, for the whole write"
+    );
+    ensure!(!request_waiting(ch, 20), "no second request while it waits");
+    ensure_eq!(GR_DONE.load(Ordering::SeqCst), 0, "the writer waits");
+    ensure_eq!(end_of(s)?, 0, "nothing is written while it waits");
+    let r = ok(sys::pager_grant(pager, v, 0, GR_PAGE), "grant a page")?;
+    ensure_eq!(r.a1 as u64, GR_PAGE, "the limit");
+    let (key, off, len, kind) = pager_request(ch)?;
+    ensure_eq!(
+        (key, off, len, kind),
+        (GRANT_KEY, GR_PAGE, 2 * GR_PAGE, rt::abi::pager::GRANT),
+        "the rest only"
+    );
+    ensure_eq!(GR_DONE.load(Ordering::SeqCst), 0, "still waiting");
+    ensure_eq!(
+        st(sys::pager_grant(pager, v, 2 * GR_PAGE, GR_PAGE)),
+        Some(S::BadState),
+        "a grant that leaves a gap"
+    );
+    ok(
+        sys::pager_grant(pager, v, GR_PAGE, 2 * GR_PAGE),
+        "grant the rest",
+    )?;
+    wait_signal(t, sig::TERMINATED, 2000, "the writer ends")?;
+    sys::handle_close(t);
+    ensure_eq!(
+        (
+            GR_STATUS.load(Ordering::SeqCst),
+            GR_COUNT.load(Ordering::SeqCst)
+        ),
+        (0, 3 * GR_PAGE),
+        "the whole write"
+    );
+    ensure_eq!(end_of(s)?, 3 * GR_PAGE, "the file's size");
+    let rs = stream(v, ast::READ)?;
+    let got = read_all(rs, 3 * GR_PAGE as usize)?;
+    ensure!(
+        got.len() == 3 * GR_PAGE as usize && got.iter().all(|&b| b == 0x5a),
+        "its bytes"
+    );
+    for h in [rs, s, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// A refused range ends the write: with nothing moved, the status the server gave; the next write, inside what was granted, goes through.
+pub fn a_failed_grant_ends_the_write_short() -> Outcome {
+    let (pager, ch, v, s) = granted(0, 3 * GR_PAGE)?;
+    ok(sys::pager_grant(pager, v, 0, GR_PAGE), "grant a page")?;
+    let t = new_thread(grant_writer, 0)?;
+    let (_, off, len, kind) = pager_request(ch)?;
+    ensure_eq!(
+        (off, len, kind),
+        (GR_PAGE, 2 * GR_PAGE, rt::abi::pager::GRANT),
+        "the request"
+    );
+    ensure_eq!(
+        st(sys::pager_fail_kind(
+            pager,
+            v,
+            GR_PAGE,
+            2 * GR_PAGE,
+            S::Quota as i32,
+            7
+        )),
+        Some(S::InvalidArgs),
+        "a kind that is none"
+    );
+    ensure_eq!(GR_DONE.load(Ordering::SeqCst), 0, "still waiting");
+    ensure_eq!(
+        st(sys::pager_fail_kind(
+            pager,
+            v,
+            GR_PAGE,
+            2 * GR_PAGE,
+            S::Quota as i32,
+            rt::abi::pager::GRANT
+        )),
+        Some(S::Ok),
+        "fail the grant"
+    );
+    wait_signal(t, sig::TERMINATED, 2000, "the writer ends")?;
+    sys::handle_close(t);
+    // (the write takes the bytes the limit holds, one page, and ends OK short)
+    ensure_eq!(
+        (
+            GR_STATUS.load(Ordering::SeqCst),
+            GR_COUNT.load(Ordering::SeqCst)
+        ),
+        (0, GR_PAGE),
+        "the bytes under the limit, OK, short"
+    );
+    let count = GR_COUNT.load(Ordering::SeqCst);
+    let size = end_of(s)?;
+    ensure_eq!(size, count, "the file holds what the call reported");
+    ok(sys::pager_revoke(pager, v, 0), "revoke")?;
+    for h in [s, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// The server's death ends the waiting write with PEER_CLOSED, and nothing was written.
+pub fn a_server_that_dies_fails_the_waiting_write() -> Outcome {
+    let (pager, ch, v, s) = granted(0, 2 * GR_PAGE)?;
+    let t = new_thread(grant_writer, 0)?;
+    pager_request(ch)?;
+    ensure_eq!(GR_DONE.load(Ordering::SeqCst), 0, "the writer waits");
+    sys::handle_close(pager);
+    wait_signal(t, sig::TERMINATED, 2000, "the death ends the wait")?;
+    sys::handle_close(t);
+    ensure_eq!(
+        GR_STATUS.load(Ordering::SeqCst) as i64,
+        S::PeerClosed as i64,
+        "PEER_CLOSED"
+    );
+    ensure_eq!(end_of(s)?, 0, "nothing was written");
+    for h in [s, v, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// An interrupt ends the wait INTERRUPTED with nothing moved, and the append hold the writer kept is free: a write inside a grant goes through.
+pub fn an_interrupt_ends_a_wait_for_a_grant() -> Outcome {
+    let (pager, ch, v, s) = granted(0, 2 * GR_PAGE)?;
+    let t = new_thread(grant_writer, 0)?;
+    pager_request(ch)?;
+    ensure_eq!(GR_DONE.load(Ordering::SeqCst), 0, "the writer waits");
+    sys::thread_interrupt(t);
+    wait_signal(t, sig::TERMINATED, 2000, "the interrupt ends the wait")?;
+    sys::handle_close(t);
+    ensure_eq!(
+        GR_STATUS.load(Ordering::SeqCst) as i64,
+        S::Interrupted as i64,
+        "INTERRUPTED"
+    );
+    ensure_eq!(end_of(s)?, 0, "no byte was written");
+    ok(sys::pager_grant(pager, v, 0, GR_PAGE), "grant a page")?;
+    let buf = GR_BUF.load(Ordering::SeqCst);
+    let iov = [buf, 100u64];
+    let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, 0];
+    let r = sys::stream_writev(s, args.as_ptr(), 32);
+    ensure_eq!((r.status, r.a1), (0, 100), "the append hold is free");
+    for h in [s, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// A revoke lowers the limit and never below the content; a grant that would leave a gap above what is left is refused; a revoke ends no wait.
+pub fn a_revoke_then_a_grant_leaves_no_gap() -> Outcome {
+    let (pager, ch, v, s) = granted(100, 100)?;
+    let lim = |r: Ret, what: &str| -> Result<u64, Detail> { Ok(ok(r, what)?.a1 as u64) };
+    ensure_eq!(
+        lim(sys::pager_grant(pager, v, GR_PAGE, 7 * GR_PAGE), "grant")?,
+        8 * GR_PAGE,
+        "the limit after the grant"
+    );
+    ensure_eq!(
+        lim(sys::pager_revoke(pager, v, 3 * GR_PAGE), "revoke")?,
+        3 * GR_PAGE,
+        "the limit after the revoke"
+    );
+    ensure_eq!(
+        lim(sys::pager_revoke(pager, v, 0), "revoke to 0")?,
+        GR_PAGE,
+        "never below the content, rounded up to a page"
+    );
+    ensure_eq!(
+        lim(sys::pager_revoke(pager, v, 9 * GR_PAGE), "revoke up")?,
+        GR_PAGE,
+        "a revoke never raises"
+    );
+    ensure_eq!(
+        st(sys::pager_grant(pager, v, 2 * GR_PAGE, GR_PAGE)),
+        Some(S::BadState),
+        "a gap"
+    );
+    ensure_eq!(
+        lim(
+            sys::pager_grant(pager, v, GR_PAGE, GR_PAGE),
+            "grant from the limit"
+        )?,
+        2 * GR_PAGE,
+        "the limit"
+    );
+    ensure_eq!(
+        st(sys::pager_grant(pager, v, 1, GR_PAGE)),
+        Some(S::InvalidArgs),
+        "an offset that is not a page's"
+    );
+    ensure_eq!(
+        st(sys::pager_revoke(pager, v, 7)),
+        Some(S::InvalidArgs),
+        "an offset that is not a page's"
+    );
+    ensure_eq!(
+        st(sys::pager_attach_grants(pager, v, 5)),
+        Some(S::BadState),
+        "a pager allows its growth already"
+    );
+    ensure_eq!(
+        st(sys::pager_attach_grants(pager, 0xdead_beef, 5)),
+        Some(S::BadHandle),
+        "a stale handle"
+    );
+    ensure_eq!(
+        st(sys::pager_grant(v, v, 0, GR_PAGE)),
+        Some(S::WrongType),
+        "a VMO is no pager"
+    );
+    let plain = vmo(1)?;
+    ensure_eq!(
+        st(sys::pager_grant(pager, plain, 0, GR_PAGE)),
+        Some(S::InvalidArgs),
+        "a VMO no pager allows the growth of"
+    );
+    let bare = ok(
+        sys::vmo_create_flags(2, 0, rt::abi::vmo_flags::RESIZABLE),
+        "a VMO with no content size",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        st(sys::pager_attach_grants(pager, bare, 5)),
+        Some(S::BadState),
+        "no content size"
+    );
+    let other = ok(sys::pager_create(), "a second pager")?;
+    ensure_eq!(
+        st(sys::pager_grant(other.a1 as u64, v, 0, GR_PAGE)),
+        Some(S::AccessDenied),
+        "another pager's file"
+    );
+    for h in [
+        s,
+        v,
+        pager,
+        ch,
+        plain,
+        bare,
+        other.a1 as u64,
+        other.a2 as u64,
+    ] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// A thousand small appends inside one grant send no request; the one that goes past it sends exactly one, however long it then waits.
+pub fn a_thousand_small_appends_inside_one_grant_send_one_request() -> Outcome {
+    let (pager, ch, v, s) = granted(0, GR_PAGE)?;
+    ok(sys::pager_grant(pager, v, 0, GR_PAGE), "grant a page")?;
+    let buf = GR_BUF.load(Ordering::SeqCst);
+    for i in 0..1000 {
+        let iov = [buf, 1u64];
+        let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, 0];
+        let r = sys::stream_writev(s, args.as_ptr(), 32);
+        ensure_eq!((r.status, r.a1), (0, 1), "append {i}");
+    }
+    ensure!(!request_waiting(ch, 20), "a thousand appends sent nothing");
+    let t = new_thread(grant_writer, 0)?;
+    let (key, off, len, kind) = pager_request(ch)?;
+    ensure_eq!(
+        (key, off, len, kind),
+        (GRANT_KEY, GR_PAGE, GR_PAGE, rt::abi::pager::GRANT),
+        "exactly the page the write needs"
+    );
+    ensure!(!request_waiting(ch, 20), "and no second request");
+    ok(sys::pager_grant(pager, v, GR_PAGE, GR_PAGE), "grant it")?;
+    wait_signal(t, sig::TERMINATED, 2000, "the writer ends")?;
+    sys::handle_close(t);
+    ensure_eq!(GR_COUNT.load(Ordering::SeqCst), GR_PAGE, "the write");
+    ensure_eq!(end_of(s)?, 1000 + GR_PAGE, "the file");
+    for h in [s, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
