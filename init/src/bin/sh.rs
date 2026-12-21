@@ -210,7 +210,7 @@ fn refused(what: &str, status: impl Into<i32>) -> HostError {
     let status = status.into();
     HostError::Refused(
         shell_core::refusal_status(status),
-        shell_core::refusal_text(what, status),
+        format!("{}", shell_core::refusal_text(what, status)),
     )
 }
 
@@ -372,29 +372,48 @@ impl Broker {
     }
 }
 
+/// A copy of a program's mounts, or `None` for want of memory.
+fn held_copy(v: &[Held]) -> Option<Vec<Held>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(v.len()).ok()?;
+    for h in v {
+        out.push(h.try_clone().ok()?);
+    }
+    Some(out)
+}
+
 /// Add a namespace entry unless the asking program does not hold it; record it for the new program's own spawn grant.
 fn ns_push(
     startup: &mut Startup,
-    forward: &mut Vec<u64>,
+    forward: &[u64],
     mounts: &mut Vec<Held>,
     allow: Option<&[Held]>,
     (name, source): (&[u8], &[u8]),
     ch: u64,
     writable: bool,
-) {
+) -> Result<(), falloc::NoMemory> {
     if !may_pass_on(allow, name, source, writable) {
         sys::handle_close(ch);
-        return;
+        return Ok(());
     }
-    startup
-        .namespace
-        .push((name.to_vec(), forward.len() as u32));
-    forward.push(ch);
+    // (a refusal closes the handle, and leaves nothing of the entry behind)
+    let (Ok(held_name), Ok(held_source)) = (
+        falloc::FVec::try_from_slice(name),
+        falloc::FVec::try_from_slice(source),
+    ) else {
+        sys::handle_close(ch);
+        return Err(falloc::NoMemory);
+    };
+    if let Err(e) = startup.push_namespace(name, forward.len() as u32) {
+        sys::handle_close(ch);
+        return Err(e);
+    }
     mounts.push(Held {
-        name: name.to_vec(),
+        name: held_name,
         writable,
-        source: source.to_vec(),
+        source: held_source,
     });
+    Ok(())
 }
 
 fn parse_trust(line: &[u8]) -> Option<Trust> {
@@ -740,7 +759,7 @@ impl Os {
     /// `GetMode` and `GetSize`: the console server's answer (its reply carries a value).
     fn control_query(&mut self, what: Control) -> Option<u32> {
         self.txid = self.txid.wrapping_add(1);
-        let msg = ctl::encode(self.txid, what);
+        let msg = ctl::encode(self.txid, what).ok()?;
         let (rb, n) = self.control_call(&msg, &[])?;
         let (_, st, v) = ctl::decode_reply_value(&rb[..n])?;
         (st == 0).then_some(v)
@@ -770,7 +789,10 @@ impl Os {
 
     fn control(&mut self, what: Control, handles: &[u64]) -> bool {
         self.txid = self.txid.wrapping_add(1);
-        let msg = ctl::encode(self.txid, what);
+        let Ok(msg) = ctl::encode(self.txid, what) else {
+            close_all(handles);
+            return false;
+        };
         let Some((rb, n)) = self.control_call(&msg, handles) else {
             return false;
         };
@@ -902,7 +924,10 @@ impl Os {
                 KEY_BROKER | id,
             ) && self.watch(b.sig, signals::READABLE, KEY_SIG | id);
             if watched {
-                self.chains.insert_broker(pid, b);
+                // (no room for the table entry: the broker's handles are closed, as when no room to watch them)
+                if let Err((_, b)) = self.chains.insert_broker(pid, b) {
+                    b.close();
+                }
             } else {
                 b.close();
             }
@@ -934,7 +959,7 @@ impl Os {
 
     /// A started program has ended: whatever it started and left running ends with it (there are no orphans).
     fn end_chain(&mut self, root: u32) {
-        for (id, h) in self.chains.end_chain(root) {
+        while let Some((id, h)) = self.chains.pop_chain(root) {
             sys::process_kill(h, -1);
             sys::handle_close(h);
             self.forget_program(id);
@@ -1138,7 +1163,13 @@ impl Os {
         let ch = self.chains.broker(asker).map_or(u64::MAX, |b| b.ch);
         let txid = proto::file::peek_txid(msg).unwrap_or(0);
         let reply = |status: i32, pid: u32, h: Option<u64>| {
-            let m = proto::spawn::encode_reply(txid, status, pid);
+            let Ok(m) = proto::spawn::encode_reply(txid, status, pid) else {
+                // (no heap for the 16 bytes: the request stays unanswered and its caller times out; a handle is not left)
+                if let Some(x) = h {
+                    sys::handle_close(x);
+                }
+                return;
+            };
             let hv: &[u64] = match &h {
                 Some(x) => core::slice::from_ref(x),
                 None => &[],
@@ -1374,10 +1405,10 @@ impl Os {
         let root = self.chains.broker(asker).map_or(0, |b| b.root);
         // (bytes, not text: a file name given to `xargs` or `find -exec` need not be UTF-8)
         let prog: Vec<u8> = req.prog.to_vec();
-        let argv: Vec<Vec<u8>> = req.args.iter().map(|a| a.to_vec()).collect();
+        let argv: Vec<Vec<u8>> = req.args.clone().map(|a| a.to_vec()).collect();
         let env: Vec<(Vec<u8>, Vec<u8>)> = req
             .env
-            .iter()
+            .clone()
             .filter_map(|e| {
                 let at = e.iter().position(|&b| b == b'=')?;
                 Some((e[..at].to_vec(), e[at + 1..].to_vec()))
@@ -1405,7 +1436,10 @@ impl Os {
             Stdio::Handles([hs[0], hs[1], hs[2]]),
             Some(&mut b),
         );
-        self.chains.insert_broker(asker, b);
+        // (the broker was taken out above, so the table has room for it again; if it has not, the program's broker is closed: it can start no more)
+        if let Err((_, b)) = self.chains.insert_broker(asker, b) {
+            b.close();
+        }
         let tmp = self.new_tmp.take();
         match started {
             Err(e) => {
@@ -1432,7 +1466,19 @@ impl Os {
                         &argv
                     },
                 );
-                self.chains.insert_desc(id, root, ph);
+                if let Err((_, ph)) = self.chains.insert_desc(id, root, ph) {
+                    // (no room to record the program: it is ended and refused, as a start the machine has no room for)
+                    sys::process_kill(ph, -1);
+                    sys::handle_close(ph);
+                    self.forget_program(id);
+                    if let Some(t) = tmp {
+                        if let Some(tf) = self.tmp.as_mut() {
+                            remove_tree(tf, &t, 0);
+                        }
+                    }
+                    reply(Status::NoMemory.code(), 0, None);
+                    return true;
+                }
                 // (a root that has ended meanwhile ends its chain: its binding is disarmed once it has fired)
                 sys::port_rearm(self.port, KEY_PROC | u64::from(root));
                 self.attach_broker(id, root);
@@ -1685,9 +1731,9 @@ impl Os {
     }
 
     /// The path as a root-relative path (no leading slash), resolved lexically against the working directory.
-    fn rel_path(&self, path: &str) -> Vec<u8> {
-        let abs = shell_core::resolve(&self.cwd_path, path.as_bytes());
-        abs[1..].to_vec()
+    fn rel_path(&self, path: &str) -> Result<Vec<u8>, HostError> {
+        let abs = shell_core::resolve(&self.cwd_path, path.as_bytes()).map_err(|_| no_memory())?;
+        Ok(abs.get(1..).unwrap_or_default().to_vec())
     }
 
     fn start(
@@ -1872,7 +1918,14 @@ impl Os {
         mut parent: Option<&mut Broker>,
         accts: &mut Accts,
     ) -> Result<u64, HostError> {
-        let allow: Option<Vec<Held>> = parent.as_ref().map(|p| p.mounts.clone());
+        let allow: Option<Vec<Held>> = match parent.as_ref().map(|p| held_copy(&p.mounts)) {
+            Some(Some(a)) => Some(a),
+            Some(None) => {
+                drop_stdio(stdio);
+                return Err(no_memory());
+            }
+            None => None,
+        };
         let mut mounts: Vec<Held> = Vec::new();
         let name = prog;
         if !shell_core::valid_command_name(name) {
@@ -1948,49 +2001,62 @@ impl Os {
                 return Err(refused($what, $e));
             }};
         }
-        let mut startup = Startup {
-            args: if argv.is_empty() {
-                alloc::vec![prog.to_vec()]
-            } else {
-                argv.to_vec()
-            },
-            roles: alloc::vec![(Role::Stdin, 0), (Role::Stdout, 1), (Role::Stderr, 2)],
-            ..Startup::default()
-        };
+        let mut startup = Startup::default();
+        {
+            let mut built = [(Role::Stdin, 0), (Role::Stdout, 1), (Role::Stderr, 2)]
+                .iter()
+                .all(|&(r, i)| startup.push_role(r, i).is_ok());
+            if argv.is_empty() {
+                built = built && startup.push_arg(prog).is_ok();
+            }
+            for a in argv.iter() {
+                built = built && startup.push_arg(a).is_ok();
+            }
+            if !built {
+                refuse_room!("the program's startup message", Status::NoMemory.code());
+            }
+        }
         // the environment the shell passes (its `$env` binding, A2), then the working directory as a path: the libc's
         // `getcwd`, and `..` that climbs, start from it
         for (k, v) in env {
             // (the program's pid and its parent's are the shell's to say)
             // (the working directory is added below: the startup message holds few strings, and one said twice costs one)
-            if k != b"PID" && k != b"PPID" && k != b"PWD" {
-                startup.env.push([&k[..], b"=", &v[..]].concat());
+            if k != b"PID" && k != b"PPID" && k != b"PWD" && startup.push_var(k, v).is_err() {
+                refuse_room!("the program's environment", Status::NoMemory.code());
             }
         }
-        startup.env.push(format!("PID={pid}").into_bytes());
-        startup
-            .env
-            .push(format!("PPID={}", parent.as_ref().map_or(0, |p| p.pid)).into_bytes());
-        startup.env.push([&b"PWD="[..], &cwd_path].concat());
+        if startup.push_env(format!("PID={pid}").as_bytes()).is_err()
+            || startup
+                .push_env(format!("PPID={}", parent.as_ref().map_or(0, |p| p.pid)).as_bytes())
+                .is_err()
+            || startup.push_var(b"PWD", &cwd_path).is_err()
+        {
+            refuse_room!("the program's environment", Status::NoMemory.code());
+        }
         // which of the standard streams are the terminal (a program tells a tty from a pipe by this)
         if let Stdio::Streams(io) = stdio {
-            if io.stdin == Stream(0) {
-                startup.env.push(b"STDIN=tty".to_vec());
+            if io.stdin == Stream(0) && startup.push_env(b"STDIN=tty").is_err() {
+                refuse_room!("the program's environment", Status::NoMemory.code());
             }
-            if io.stdout == Stream(1) {
-                startup.env.push(b"STDOUT=tty".to_vec());
+            if io.stdout == Stream(1) && startup.push_env(b"STDOUT=tty").is_err() {
+                refuse_room!("the program's environment", Status::NoMemory.code());
             }
         }
         match cwd {
             Ok(c) => {
-                ns_push(
+                if ns_push(
                     &mut startup,
-                    &mut forward,
+                    &forward,
                     &mut mounts,
                     None,
                     (b".", b""),
                     c.ch,
                     false,
-                );
+                )
+                .is_err()
+                {
+                    refuse_room!("a namespace entry", Status::NoMemory.code());
+                }
             }
             Err(e) => {
                 sys::handle_close(vmo);
@@ -2019,15 +2085,19 @@ impl Os {
         };
         match root {
             Some(Ok(r)) => {
-                ns_push(
+                if ns_push(
                     &mut startup,
-                    &mut forward,
+                    &forward,
                     &mut mounts,
                     allow.as_deref(),
                     (b"/", b""),
                     r.ch,
                     false,
-                );
+                )
+                .is_err()
+                {
+                    refuse_room!("a namespace entry", Status::NoMemory.code());
+                }
             }
             Some(Err(e)) => {
                 sys::handle_close(vmo);
@@ -2045,15 +2115,19 @@ impl Os {
         if let Some(d) = self.dev.as_mut() {
             match d.clone_conn(rights::READ | rights::WRITE | rights::ENUMERATE) {
                 Ok(c) => {
-                    ns_push(
+                    if ns_push(
                         &mut startup,
-                        &mut forward,
+                        &forward,
                         &mut mounts,
                         allow.as_deref(),
                         (b"/dev", b""),
                         c.ch,
                         true,
-                    );
+                    )
+                    .is_err()
+                    {
+                        refuse_room!("a namespace entry", Status::NoMemory.code());
+                    }
                 }
                 Err(e) if shell_core::out_of_room(i32::from(e)) => {
                     refuse_room!("a connection to /dev", e)
@@ -2064,15 +2138,19 @@ impl Os {
         if let Some(d) = self.proc_root.as_mut() {
             match d.clone_conn(rights::READ | rights::ENUMERATE) {
                 Ok(c) => {
-                    ns_push(
+                    if ns_push(
                         &mut startup,
-                        &mut forward,
+                        &forward,
                         &mut mounts,
                         allow.as_deref(),
                         (b"/proc", b""),
                         c.ch,
                         false,
-                    );
+                    )
+                    .is_err()
+                    {
+                        refuse_room!("a namespace entry", Status::NoMemory.code());
+                    }
                 }
                 Err(e) if shell_core::out_of_room(i32::from(e)) => {
                     refuse_room!("a connection to /proc", e)
@@ -2093,15 +2171,19 @@ impl Os {
                 Err(_) => None,
             };
             if let Some(c) = opened {
-                ns_push(
+                if ns_push(
                     &mut startup,
-                    &mut forward,
+                    &forward,
                     &mut mounts,
                     allow.as_deref(),
                     (b"/tmp", b""),
                     c.ch,
                     true,
-                );
+                )
+                .is_err()
+                {
+                    refuse_room!("a namespace entry", Status::NoMemory.code());
+                }
             }
         } else if self.tmp.is_some() && may_pass_on(allow.as_deref(), b"/tmp", b"", true) {
             self.jobs += 1;
@@ -2130,15 +2212,19 @@ impl Os {
                 None
             };
             if let Some(c) = opened {
-                ns_push(
+                if ns_push(
                     &mut startup,
-                    &mut forward,
+                    &forward,
                     &mut mounts,
                     allow.as_deref(),
                     (b"/tmp", b""),
                     c.ch,
                     true,
-                );
+                )
+                .is_err()
+                {
+                    refuse_room!("a namespace entry", Status::NoMemory.code());
+                }
                 chain_tmp = Some(name.clone());
                 self.new_tmp = Some(name);
             }
@@ -2158,15 +2244,19 @@ impl Os {
                 }
                 match self.open_grant_in(accts, parent.as_deref_mut(), path, rw) {
                     Ok(f) => {
-                        ns_push(
+                        if ns_push(
                             &mut startup,
-                            &mut forward,
+                            &forward,
                             &mut mounts,
                             allow.as_deref(),
                             (path.as_bytes(), b""),
                             f.ch,
                             writable,
-                        );
+                        )
+                        .is_err()
+                        {
+                            refuse_room!("a namespace entry", Status::NoMemory.code());
+                        }
                     }
                     Err(e) => {
                         sys::handle_close(vmo);
@@ -2208,15 +2298,19 @@ impl Os {
                 // a volume that is not there (no disk, or its server is down for good) is not a reason to refuse to run `ls`:
                 // the program starts without that mount point and its own errors say what is missing
                 if let Some(f) = opened {
-                    ns_push(
+                    if ns_push(
                         &mut startup,
-                        &mut forward,
+                        &forward,
                         &mut mounts,
                         allow.as_deref(),
                         (&mount, &name),
                         f.ch,
                         !ro,
-                    );
+                    )
+                    .is_err()
+                    {
+                        refuse_room!("a namespace entry", Status::NoMemory.code());
+                    }
                 }
             }
         }
@@ -2240,13 +2334,17 @@ impl Os {
                 let sg = sys::channel_create();
                 match sg.status {
                     0 => {
-                        startup
-                            .roles
-                            .push((Role::ServiceSpawn, forward.len() as u32));
+                        if startup
+                            .push_role(Role::ServiceSpawn, forward.len() as u32)
+                            .is_err()
+                            || startup
+                                .push_role(Role::SignalChannel, forward.len() as u32 + 1)
+                                .is_err()
+                        {
+                            close_all(&[mine, theirs, sg.a1 as u64, sg.a2 as u64]);
+                            refuse_room!("the program's roles", Status::NoMemory.code());
+                        }
                         forward.push(theirs);
-                        startup
-                            .roles
-                            .push((Role::SignalChannel, forward.len() as u32));
                         forward.push(sg.a2 as u64);
                         self.pending_broker = Some(Broker {
                             sig: sg.a1 as u64,
@@ -2256,7 +2354,7 @@ impl Os {
                             processes,
                             accts: Accts::none(),
                             cwd_path: cwd_path.clone(),
-                            mounts: mounts.clone(),
+                            mounts: held_copy(&mounts).ok_or_else(no_memory)?,
                             confined: confined.clone(),
                             tmp: chain_tmp.clone(),
                             handles_int: false,
@@ -2633,7 +2731,7 @@ impl Host for Os {
     }
 
     fn read_file(&mut self, path: &str) -> Result<Vec<u8>, HostError> {
-        let rel = self.rel_path(path);
+        let rel = self.rel_path(path)?;
         // `/tmp/...` is the shell's own scratch directory (the parent of the programs' private ones), not part of the image
         let mut f = match rel.strip_prefix(b"tmp/") {
             Some(under) => match self.tmp.as_mut() {
@@ -2773,7 +2871,7 @@ impl Host for Os {
     }
 
     fn list_dir(&mut self, path: &str) -> Result<Vec<(String, bool)>, HostError> {
-        let rel = self.rel_path(path);
+        let rel = self.rel_path(path)?;
         let want = rights::READ | rights::ENUMERATE;
         let mut d = if rel.is_empty() {
             self.root.clone_conn(want)
@@ -2999,8 +3097,10 @@ impl Host for Os {
     fn confine(&mut self, grants: &[(String, String)]) -> Result<(), HostError> {
         let now = self.table();
         for (path, rw) in grants {
-            let abs =
-                String::from_utf8_lossy(&shell_core::resolve(b"/", path.as_bytes())).into_owned();
+            let abs = String::from_utf8_lossy(
+                &shell_core::resolve(b"/", path.as_bytes()).map_err(|_| no_memory())?,
+            )
+            .into_owned();
             // a grant must lie inside the table the shell has now, with no more rights (SHELL-SPEC SHI2); volumes come
             // from the registry connection
             let is_volume = abs.starts_with("/mnt/") && self.registry.is_some();
@@ -3041,7 +3141,7 @@ impl Host for Os {
     }
 
     fn chdir(&mut self, path: &str) -> Result<(), HostError> {
-        let abs = shell_core::resolve(&self.cwd_path, path.as_bytes());
+        let abs = shell_core::resolve(&self.cwd_path, path.as_bytes()).map_err(|_| no_memory())?;
         let rel: &[u8] = &abs[1..]; // without the leading slash
         let want = rights::READ | rights::ENUMERATE;
         let opened = if rel.is_empty() {
@@ -3053,7 +3153,7 @@ impl Host for Os {
             Ok(d) => {
                 let old = core::mem::replace(&mut self.cwd, d);
                 old.close();
-                self.cwd_path = abs;
+                self.cwd_path = abs.to_vec();
                 Ok(())
             }
             Err(e) if e == proto::file::status::NOT_DIRECTORY => {
@@ -3084,7 +3184,7 @@ impl Os {
         } else {
             rights::READ | rights::ENUMERATE
         };
-        let abs = shell_core::resolve(b"/", path.as_bytes());
+        let abs = shell_core::resolve(b"/", path.as_bytes()).map_err(|_| no_memory())?;
         let rel: &[u8] = &abs[1..];
         let map = |e: i32| match e {
             e if e == proto::file::status::NOT_FOUND => HostError::NotFound,
@@ -3105,7 +3205,7 @@ impl Os {
 
     /// Write a file (create or truncate; or append).
     fn store(&mut self, path: &str, bytes: &[u8], append: bool) -> Result<(), HostError> {
-        let rel = self.rel_path(path);
+        let rel = self.rel_path(path)?;
         let fl = if append {
             flags::CREATE
         } else {

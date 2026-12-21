@@ -241,7 +241,7 @@ pub fn encode_list_pci_reply_into(
 pub fn decode_list_pci_reply(b: &[u8]) -> Option<(u32, Status, PciEntries<'_>)> {
     if b.len() == REPLY_LEN {
         let (t, s) = decode_reply(b)?;
-        return (s != Status::Ok).then(|| (t, s, PciEntries { rest: &[] }));
+        return (s != Status::Ok).then_some((t, s, PciEntries { rest: &[] }));
     }
     let n = rd_u32(b, 8)? as usize;
     if n > MAX_PCI_ENTRIES || b.len() != 12 + PCI_ENTRY_LEN * n {
@@ -739,16 +739,13 @@ mod tests {
             encode_open_block(7).unwrap().to_vec(),
             [7, 0, 0, 0, 1, 0, 0, 0]
         );
-        assert_eq!(
-            decode_request(&encode_open_block(7).unwrap().to_vec()),
-            Ok((7, 0))
-        );
+        assert_eq!(decode_request(&encode_open_block(7).unwrap()), Ok((7, 0)));
         assert_eq!(
             encode_open_block_at(7, 3).unwrap().to_vec(),
             [7, 0, 0, 0, 1, 0, 3, 0]
         );
         assert_eq!(
-            decode_request(&encode_open_block_at(7, 3).unwrap().to_vec()),
+            decode_request(&encode_open_block_at(7, 3).unwrap()),
             Ok((7, 3))
         );
         assert_eq!(
@@ -756,7 +753,7 @@ mod tests {
             [7, 0, 0, 0, 2, 0, 0, 0]
         );
         assert_eq!(
-            decode_reply(&encode_reply(9, Status::NoDevice).unwrap().to_vec()),
+            decode_reply(&encode_reply(9, Status::NoDevice).unwrap()),
             Some((9, Status::NoDevice))
         );
     }
@@ -768,15 +765,15 @@ mod tests {
             [7, 0, 0, 0, 5, 0, 1, 0]
         );
         assert_eq!(
-            decode_claim_rtc(&encode_claim_rtc(7, 1).unwrap().to_vec()),
+            decode_claim_rtc(&encode_claim_rtc(7, 1).unwrap()),
             Ok((7, 1))
         );
         assert_eq!(
-            decode_claim_rtc(&encode_claim_rng(7, 1).unwrap().to_vec()),
+            decode_claim_rtc(&encode_claim_rng(7, 1).unwrap()),
             Err(Some(7))
         );
         assert_eq!(
-            decode_claim_rng(&encode_claim_rtc(7, 1).unwrap().to_vec()),
+            decode_claim_rng(&encode_claim_rtc(7, 1).unwrap()),
             Err(Some(7))
         );
         assert_eq!(decode_claim_rtc(&[1, 2]), Err(None));
@@ -790,15 +787,15 @@ mod tests {
             [7, 0, 0, 0, 4, 0, 1, 0]
         );
         assert_eq!(
-            decode_claim_rng(&encode_claim_rng(7, 1).unwrap().to_vec()),
+            decode_claim_rng(&encode_claim_rng(7, 1).unwrap()),
             Ok((7, 1))
         );
         assert_eq!(
-            decode_claim_rng(&encode_claim_net(7, 1).unwrap().to_vec()),
+            decode_claim_rng(&encode_claim_net(7, 1).unwrap()),
             Err(Some(7))
         );
         assert_eq!(
-            decode_claim_net(&encode_claim_rng(7, 1).unwrap().to_vec()),
+            decode_claim_net(&encode_claim_rng(7, 1).unwrap()),
             Err(Some(7))
         );
         assert_eq!(decode_claim_rng(&[1, 2]), Err(None));
@@ -811,16 +808,16 @@ mod tests {
             [7, 0, 0, 0, 3, 0, 1, 0]
         );
         assert_eq!(
-            decode_claim_net(&encode_claim_net(7, 1).unwrap().to_vec()),
+            decode_claim_net(&encode_claim_net(7, 1).unwrap()),
             Ok((7, 1))
         );
         assert_eq!(
-            decode_claim_net(&encode_open_block(7).unwrap().to_vec()),
+            decode_claim_net(&encode_open_block(7).unwrap()),
             Err(Some(7)),
             "another op"
         );
         assert_eq!(
-            decode_request(&encode_claim_net(7, 0).unwrap().to_vec()),
+            decode_request(&encode_claim_net(7, 0).unwrap()),
             Err(Some(7)),
             "OpenBlock refuses it too"
         );
@@ -831,15 +828,15 @@ mod tests {
             [9, 0, 0, 0, 8, 0, 0, 0]
         );
         assert_eq!(
-            decode_reclaim_net(&encode_reclaim_net(9, 2).unwrap().to_vec()),
+            decode_reclaim_net(&encode_reclaim_net(9, 2).unwrap()),
             Ok((9, 2))
         );
         assert_eq!(
-            decode_reclaim_net(&encode_claim_net(9, 2).unwrap().to_vec()),
+            decode_reclaim_net(&encode_claim_net(9, 2).unwrap()),
             Err(Some(9))
         );
         assert_eq!(
-            decode_claim_net(&encode_reclaim_net(9, 2).unwrap().to_vec()),
+            decode_claim_net(&encode_reclaim_net(9, 2).unwrap()),
             Err(Some(9))
         );
         assert_eq!(decode_reclaim_net(&[9, 0, 0, 0, 8, 0, 0]), Err(Some(9)));
@@ -881,19 +878,13 @@ mod tests {
     #[test]
     fn malformed_input_is_an_error_never_a_panic() {
         // Connect: same layout, its own op, index 0
-        assert_eq!(decode_connect(&encode_connect(9).unwrap().to_vec()), Ok(9));
+        assert_eq!(decode_connect(&encode_connect(9).unwrap()), Ok(9));
+        assert_eq!(op_of(&encode_connect(9).unwrap()), Some(OP_CONNECT));
         assert_eq!(
-            op_of(&encode_connect(9).unwrap().to_vec()),
-            Some(OP_CONNECT)
-        );
-        assert_eq!(
-            decode_connect(&encode_open_block_at(9, 0).unwrap().to_vec()),
+            decode_connect(&encode_open_block_at(9, 0).unwrap()),
             Err(Some(9))
         );
-        assert_eq!(
-            decode_request(&encode_connect(9).unwrap().to_vec()),
-            Err(Some(9))
-        );
+        assert_eq!(decode_request(&encode_connect(9).unwrap()), Err(Some(9)));
         let mut bad = encode_connect(9).unwrap().to_vec();
         bad[6] = 1; // a nonzero index
         assert_eq!(decode_connect(&bad), Err(Some(9)));

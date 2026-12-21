@@ -641,7 +641,7 @@ mod tests {
     #[test]
     fn replies_and_signals_round_trip() {
         assert_eq!(
-            decode_reply(&encode_reply(5, -3, 9).unwrap().to_vec()),
+            decode_reply(&encode_reply(5, -3, 9).unwrap()),
             Some((5, -3, 9))
         );
         assert_eq!(decode_reply(&[0; 8]), None);

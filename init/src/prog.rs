@@ -31,7 +31,7 @@ pub fn start() -> Result<Prog, i32> {
 
 impl Prog {
     /// The arguments after the program name.
-    pub fn args(&self) -> &[Vec<u8>] {
+    pub fn args(&self) -> &[falloc::FVec<u8>] {
         self.env.startup.args.get(1..).unwrap_or(&[])
     }
 
@@ -76,7 +76,7 @@ impl Prog {
     }
 
     /// The entries of a directory.
-    pub fn read_dir(&self, path: &[u8]) -> Result<Vec<proto::file::DirEntry>, i32> {
+    pub fn read_dir(&self, path: &[u8]) -> Result<Vec<rt::fs::DirEntry>, i32> {
         let (base, rel) = self.base_for(path).ok_or(-1)?;
         let mut dir = rt::fs::Fs::new(base);
         let want = proto::file::rights::READ | proto::file::rights::ENUMERATE;

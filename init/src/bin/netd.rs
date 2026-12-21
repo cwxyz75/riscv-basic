@@ -15,6 +15,8 @@
 //! from `netsup`, which sends a fresh control channel whenever it restarts the driver).
 #![no_std]
 #![no_main]
+// (the heap-probe API is deprecated by FA4 (OD422); this server converts in its own ticket, FA6-FA13, and keeps the probes until then)
+#![allow(deprecated)]
 
 extern crate alloc;
 
@@ -1120,7 +1122,13 @@ impl Netd {
                 for &h in hs {
                     sys::handle_close(h);
                 }
-                let _ = self.core.send(key, bytes, None);
+                match falloc::FVec::try_from_slice(&bytes) {
+                    Ok(copy) => {
+                        let _ = self.core.send(key, copy, None);
+                    }
+                    // (no heap for the copy of a 64-byte notice: the connection ends and the client asks again)
+                    Err(_) => self.core.close_conn(key),
+                }
                 false
             }
             CookieBegin::InFlight => {
@@ -1138,6 +1146,19 @@ impl Netd {
                     pn::notice::CONNECT_FAILED,
                     cookie,
                     pn::status::QUOTA as u32,
+                );
+                false
+            }
+            // (the heap had no room for the cookie's entry: refused as an account with no room is)
+            CookieBegin::NoMemory => {
+                for &h in hs {
+                    sys::handle_close(h);
+                }
+                self.notice(
+                    key,
+                    pn::notice::CONNECT_FAILED,
+                    cookie,
+                    pn::status::NO_MEMORY as u32,
                 );
                 false
             }

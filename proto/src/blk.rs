@@ -402,10 +402,7 @@ mod tests {
             encode_info(&info).unwrap().to_vec(),
             [0, 0x80, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0]
         );
-        assert_eq!(
-            decode_info(&encode_info(&info).unwrap().to_vec()),
-            Some(info)
-        );
+        assert_eq!(decode_info(&encode_info(&info).unwrap()), Some(info));
     }
 
     #[test]
@@ -420,7 +417,7 @@ mod tests {
         ] {
             let r = Request { txid: 1, op };
             // Info and Flush must have zero sector and count; the others anything
-            assert_eq!(decode_request(&r.encode().unwrap().to_vec()), Ok(r));
+            assert_eq!(decode_request(&r.encode().unwrap()), Ok(r));
         }
     }
 
@@ -560,7 +557,7 @@ mod tests {
                 data_bytes: 0x4_0000,
             },
         };
-        assert_eq!(decode_request(&r.encode().unwrap().to_vec()), Ok(r.clone()));
+        assert_eq!(decode_request(&r.encode().unwrap()), Ok(r.clone()));
         let mut long = r.encode().unwrap().to_vec();
         long.push(0);
         assert!(decode_request(&long).is_err());

@@ -166,7 +166,7 @@ impl<T: Clone> FVec<T> {
     /// there is none: no memory leaves the vector as it was).
     pub fn try_resize(&mut self, n: usize, x: T) -> Result<(), NoMemory> {
         if n > self.0.len() {
-            self.try_reserve(n - self.0.len())?;
+            self.try_reserve(n.saturating_sub(self.0.len()))?;
         }
         self.0.resize(n, x); // (room: no allocation)
         Ok(())
@@ -204,6 +204,12 @@ impl<T> Deref for FVec<T> {
 impl<T> DerefMut for FVec<T> {
     fn deref_mut(&mut self) -> &mut [T] {
         &mut self.0
+    }
+}
+
+impl<T> AsRef<[T]> for FVec<T> {
+    fn as_ref(&self) -> &[T] {
+        &self.0
     }
 }
 

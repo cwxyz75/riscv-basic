@@ -104,7 +104,7 @@ fn found(device: u16, uuid: &str, label: &str) -> Found {
     Found {
         device,
         uuid: parse_uuid(uuid).unwrap(),
-        label: label.into(),
+        label: falloc::FString::try_from_str(label).unwrap(),
     }
 }
 
@@ -112,9 +112,9 @@ fn found(device: u16, uuid: &str, label: &str) -> Found {
 fn names_come_from_the_table_never_from_the_disk() {
     let table = parse(&text(&[&format!("{U1} data ro")])).unwrap();
     // the mapped volume gets its name; one that calls itself `data` but is not mapped gets none
-    let plan = plan(&table, &[found(0, U2, "data"), found(1, U1, "whatever")]);
+    let plan = plan(&table, &[found(0, U2, "data"), found(1, U1, "whatever")]).unwrap();
     assert_eq!(
-        plan[0].1,
+        plan[0],
         Decision::Publish {
             by_uuid: uuid_hex(&parse_uuid(U2).unwrap()),
             name: None,
@@ -123,10 +123,10 @@ fn names_come_from_the_table_never_from_the_disk() {
         }
     );
     assert_eq!(
-        plan[1].1,
+        plan[1],
         Decision::Publish {
             by_uuid: uuid_hex(&parse_uuid(U1).unwrap()),
-            name: Some("data".into()),
+            name: Some(falloc::FString::try_from_str("data").unwrap()),
             readonly: true,
             sub: None
         }
@@ -137,13 +137,12 @@ fn names_come_from_the_table_never_from_the_disk() {
 fn a_cloned_disk_is_refused_and_the_first_keeps_its_names() {
     let table = parse(&text(&[&format!("{U1} data")])).unwrap();
     // attached in either order: whichever comes first wins, the other is refused
-    let a = plan(&table, &[found(0, U1, "x"), found(1, U1, "x")]);
-    assert!(matches!(a[0].1, Decision::Publish { name: Some(_), .. }));
-    assert_eq!(a[1].1, Decision::RefuseDuplicate);
-    let b = plan(&table, &[found(1, U1, "x"), found(0, U1, "x")]);
-    assert_eq!(b[0].0.device, 1);
-    assert!(matches!(b[0].1, Decision::Publish { name: Some(_), .. }));
-    assert_eq!(b[1].1, Decision::RefuseDuplicate);
+    let a = plan(&table, &[found(0, U1, "x"), found(1, U1, "x")]).unwrap();
+    assert!(matches!(a[0], Decision::Publish { name: Some(_), .. }));
+    assert_eq!(a[1], Decision::RefuseDuplicate);
+    let b = plan(&table, &[found(1, U1, "x"), found(0, U1, "x")]).unwrap();
+    assert!(matches!(b[0], Decision::Publish { name: Some(_), .. }));
+    assert_eq!(b[1], Decision::RefuseDuplicate);
 }
 
 /// Whatever the bytes, the parser answers with a table or an error: never a panic, and a table it accepts is consistent.
@@ -199,7 +198,7 @@ fn a_name_may_be_as_long_as_a_registry_name_less_vol() {
     assert_eq!(MAX_NAME, 251);
     let longest = "x".repeat(251);
     let t = parse(&text(&[&format!("{U1} {longest}")])).unwrap();
-    assert_eq!(t[0].name, longest);
+    assert_eq!(t[0].name, longest.as_str());
     assert!(valid_name(&longest));
     assert!(!valid_name(&"x".repeat(252)));
     assert_eq!(

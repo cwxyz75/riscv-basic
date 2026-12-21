@@ -117,7 +117,10 @@ impl<T> Backend<T> {
     /// Send one request and wait for its reply, the whole message, in one `channel_call`: the back end runs it at the caller's
     /// priority (DC1). It ends with the reply or the back end's death, not by a deadline. It is not counted against the limit, and
     /// the replies of outstanding requests stay queued. A reply with handles is refused. `Err` is the status.
-    pub fn call(&mut self, encode: impl FnOnce(u32) -> Result<FVec<u8>, NoMemory>) -> Result<&[u8], i32> {
+    pub fn call(
+        &mut self,
+        encode: impl FnOnce(u32) -> Result<FVec<u8>, NoMemory>,
+    ) -> Result<&[u8], i32> {
         self.call_until(encode, u64::MAX)
     }
 

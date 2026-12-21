@@ -2,13 +2,11 @@
 //! what delay) or give up. The restart *intensity* rule: more than `per_child` restarts of one child within
 //! `per_child_window`, or more than `overall` restarts of all children within `overall_window`, and the supervisor is
 //! `Down` for good. The restart delay grows with the number of recent restarts of that child, so a crash loop does not
-//! spin. `no_std` plus `alloc`, no `unsafe`; time is an opaque nanosecond count the caller passes in.
+//! spin. `no_std`, no `alloc` (the history is a `falloc::FVec`; a history that cannot grow is `Down`), no `unsafe`; time is an opaque nanosecond count the caller passes in.
 #![no_std]
 #![forbid(unsafe_code)]
 
-extern crate alloc;
-
-use alloc::vec::Vec;
+use falloc::FVec;
 
 pub type Time = u64;
 pub const MS: Time = 1_000_000;
@@ -48,13 +46,15 @@ pub enum DownReason {
     ChildIntensity,
     OverallIntensity,
     NoRestart,
+    /// The history of restarts could not grow: a supervisor that cannot count its restarts does not restart (fails closed).
+    NoMemory,
 }
 
 /// The restart history of a set of children.
 pub struct Supervisor {
     policy: Policy,
     /// `(child, time)` of every restart granted, oldest first.
-    restarts: Vec<(usize, Time)>,
+    restarts: FVec<(usize, Time)>,
     down: Option<DownReason>,
 }
 
@@ -62,7 +62,7 @@ impl Supervisor {
     pub fn new(policy: Policy) -> Supervisor {
         Supervisor {
             policy,
-            restarts: Vec::new(),
+            restarts: FVec::new(),
             down: None,
         }
     }
@@ -112,8 +112,19 @@ impl Supervisor {
         }
         // forget history older than the longest window
         let keep = self.policy.per_child_window.max(self.policy.overall_window);
-        self.restarts.retain(|&(_, t)| now.saturating_sub(t) < keep);
-        self.restarts.push((child, now));
+        let mut kept = 0;
+        for i in 0..self.restarts.len() {
+            let entry = self.restarts[i];
+            if now.saturating_sub(entry.1) < keep {
+                self.restarts[kept] = entry;
+                kept += 1;
+            }
+        }
+        self.restarts.truncate(kept);
+        if self.restarts.try_push((child, now)).is_err() {
+            self.down = Some(DownReason::NoMemory);
+            return Action::Down;
+        }
         let delay = self.policy.delays[own.min(self.policy.delays.len() - 1)];
         Action::Restart { delay }
     }

@@ -301,11 +301,39 @@ pub enum Unheld {
     NoRoom,
 }
 
+/// The bytes of a message a server sends: a [`Vec`] (the servers not yet on falloc) or an [`FVec`] (what `proto`'s encoders make).
+pub enum ReplyBytes {
+    Heap(Vec<u8>),
+    Fallible(FVec<u8>),
+}
+
+impl core::ops::Deref for ReplyBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            ReplyBytes::Heap(v) => v,
+            ReplyBytes::Fallible(v) => v,
+        }
+    }
+}
+
+impl From<Vec<u8>> for ReplyBytes {
+    fn from(v: Vec<u8>) -> Self {
+        ReplyBytes::Heap(v)
+    }
+}
+
+impl From<FVec<u8>> for ReplyBytes {
+    fn from(v: FVec<u8>) -> Self {
+        ReplyBytes::Fallible(v)
+    }
+}
+
 /// A reply not yet written: the connection, its channel, the bytes and the handle that goes with them.
 struct Pending {
     key: u64,
     ch: u64,
-    bytes: Vec<u8>,
+    bytes: ReplyBytes,
     handle: Option<u64>,
     /// The reply id of the call this answers (CALL2), 0 for a message written plainly.
     rid: u64,
@@ -455,7 +483,13 @@ impl<C> Core<C> {
     }
 
     /// Remember the notice that answers `cookie` on `key`, and send it there.
-    pub fn send_cookie_notice(&mut self, key: u64, cookie: u32, notice: Vec<u8>) -> Sent {
+    pub fn send_cookie_notice(
+        &mut self,
+        key: u64,
+        cookie: u32,
+        notice: impl Into<ReplyBytes>,
+    ) -> Sent {
+        let notice: ReplyBytes = notice.into();
         self.conns
             .record_cookie(&mut self.accounts, key, cookie, &notice);
         self.send(key, notice, None)
@@ -755,7 +789,7 @@ impl<C> Core<C> {
     ///
     /// A message the kernel refuses for **quota or memory** is not held (no event says that room is back): its handle is closed, and the connection ends
     /// (there is no request to answer with the status).
-    pub fn send(&mut self, key: u64, bytes: Vec<u8>, handle: Option<u64>) -> Sent {
+    pub fn send(&mut self, key: u64, bytes: impl Into<ReplyBytes>, handle: Option<u64>) -> Sent {
         self.send_vec(key, bytes, handle, 0, false)
     }
 
@@ -773,7 +807,7 @@ impl<C> Core<C> {
     ///   ([`Core::refusals_answered`] counts these), so that a server that did something on the strength of the reply being
     ///   delivered (devmgr's claim) can undo it. If that small write is refused too, the connection ends (`Closed`).
     /// - Any other refusal: the handle is closed and the connection ends, which the client sees as PEER_CLOSED.
-    pub fn reply(&mut self, req: Req, bytes: Vec<u8>, handle: Option<u64>) -> Sent {
+    pub fn reply(&mut self, req: Req, bytes: impl Into<ReplyBytes>, handle: Option<u64>) -> Sent {
         self.send_vec(req.key, bytes, handle, req.rid, true)
     }
 
@@ -806,11 +840,12 @@ impl<C> Core<C> {
     fn send_vec(
         &mut self,
         key: u64,
-        bytes: Vec<u8>,
+        bytes: impl Into<ReplyBytes>,
         handle: Option<u64>,
         rid: u64,
         answers: bool,
     ) -> Sent {
+        let bytes: ReplyBytes = bytes.into();
         let close_handle = |h: Option<u64>| {
             if let Some(h) = h {
                 sys::handle_close(h);
@@ -1095,7 +1130,13 @@ impl<C> Core<C> {
     /// reads gets a plain write). It is written at once and is never held: if the call has ended its handles went with the kernel's close, and if the
     /// client has no room or is gone, the handles are closed and the connection ends (a claim reply is only ever the answer to a request just read). A reply the kernel
     /// refuses for quota or memory is answered as [`Core::reply`] answers it.
-    pub fn reply_handles(&mut self, req: Req, bytes: Vec<u8>, handles: Vec<u64>) -> Sent {
+    pub fn reply_handles(
+        &mut self,
+        req: Req,
+        bytes: impl Into<ReplyBytes>,
+        handles: Vec<u64>,
+    ) -> Sent {
+        let bytes: ReplyBytes = bytes.into();
         self.flush();
         let Req { key, rid } = req;
         let Some(slot) = self.conns.get(key) else {
@@ -1203,11 +1244,7 @@ impl<C> Core<C> {
                 if sys::clock_get().saturating_sub(h.since) < self.hold_timeout =>
             {
                 // still no room: keep it, with its first `since`
-                if self
-                    .conns
-                    .rehold(&mut self.accounts, key, h)
-                    .is_err()
-                {
+                if self.conns.rehold(&mut self.accounts, key, h).is_err() {
                     self.close_conn(key);
                 } else {
                     self.watch_held(key, ch);

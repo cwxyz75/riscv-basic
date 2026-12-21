@@ -557,7 +557,7 @@ fn bootimg_entries_start_on_pages_and_the_gaps_are_zero() {
     let table_end = 8 + entries.iter().map(|e| 10 + e.name.len()).sum::<usize>();
     owned[..table_end].fill(true);
     for (e, (name, data)) in entries.iter().zip(files.iter()) {
-        assert_eq!(&e.name[..], *name);
+        assert_eq!(e.name, *name);
         assert_eq!(e.offset % 4096, 0, "{name:?} starts on a page");
         let (start, end) = (e.offset as usize, e.offset as usize + e.size as usize);
         assert_eq!(&img[start..end], *data);
@@ -695,7 +695,7 @@ fn bootimg_fuzz_never_panics() {
         }
         if let Ok(entries) = bootimg::parse(&b) {
             for e in &entries {
-                assert!(bootimg::find(&b, &entries, &e.name).is_some());
+                assert!(bootimg::find(&b, &entries, e.name).is_some());
             }
         }
     }
@@ -890,7 +890,7 @@ fn launch_golden_and_errors() {
     big[24..28].copy_from_slice(&(proto::startup::MAX_BYTES as u32 + 1).to_le_bytes());
     assert_eq!(launch::decode_spawn(&big), Err(LaunchError::BadStartup));
     assert_eq!(
-        launch::decode_reply(&launch::encode_reply(9, -108).unwrap().to_vec()),
+        launch::decode_reply(&launch::encode_reply(9, -108).unwrap()),
         Some((9, -108))
     );
     assert_eq!(launch::decode_reply(&[0u8; 7]), None);
@@ -1355,8 +1355,8 @@ fn query_hit_goldens() {
         bytes,
         hex("08 00 00 00 00 00 00 00 07 cf 03 00 00 00 00 00 00 00 03 00 64 2f 61")
     );
-    assert_eq!(dec_hits(1, &bytes), Ok((vec![h.clone()], None)));
-    let two = [h.clone(), h.clone()];
+    assert_eq!(dec_hits(1, &bytes), Ok((vec![h], None)));
+    let two = [h, h];
     let (bytes, n, _) = file::encode_hits(&two, None, 30).unwrap();
     assert_eq!((n, bytes.len()), (1, 23), "the second hit does not fit");
     assert_eq!(dec_hits(1, &hex("08 00 00")), Err(FrameError::BadLength));
@@ -1384,13 +1384,13 @@ fn query_resume_record_goldens() {
     let resume = Some((&key[..], 9));
     assert_eq!(
         dec_hits(file::query_reply::MORE | file::query_reply::RESUME, &bytes),
-        Ok((vec![h.clone()], resume.clone()))
+        Ok((vec![h], resume))
     );
     // no hit at all: the record alone
     let (bytes, n, wrote) = file::encode_hits(&[], Some((&key, 9)), 100).unwrap();
     assert_eq!((n, wrote), (0, true));
     assert_eq!(bytes, hex("02 00 61 62 09 00 00 00 00 00 00 00"));
-    assert_eq!(dec_hits(3, &bytes), Ok((vec![], resume.clone())));
+    assert_eq!(dec_hits(3, &bytes), Ok((vec![], resume)));
     // without the bit the same bytes are a truncated hit
     assert_eq!(dec_hits(1, &bytes), Err(FrameError::TooShort));
     // the bit and no record
@@ -1404,7 +1404,7 @@ fn query_resume_record_goldens() {
         Err(FrameError::TooShort)
     );
     // not every hit fits (room for the record is kept): no record is sent, and the last hit sent is the cursor
-    let two = [h.clone(), h.clone()];
+    let two = [h, h];
     let (bytes, n, wrote) = file::encode_hits(&two, Some((&key, 9)), 50).unwrap();
     assert_eq!((n, wrote, bytes.len()), (1, false, 23));
     let (bytes, n, wrote) = file::encode_hits(&two, Some((&key, 9)), 35).unwrap();
@@ -1666,7 +1666,7 @@ fn devmgr_list_pci_golden_bytes_and_errors() {
         "nonzero index"
     );
     assert_eq!(
-        decode_list_pci(&encode_claim_pci(7, 0).unwrap().to_vec()),
+        decode_list_pci(&encode_claim_pci(7, 0).unwrap()),
         Err(Some(7))
     );
     let e = [
@@ -1700,11 +1700,11 @@ fn devmgr_list_pci_golden_bytes_and_errors() {
     lying[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
     assert_eq!(dec_list(&lying), None);
     assert_eq!(
-        dec_list(&encode_reply(9, Status::Failed).unwrap().to_vec()),
+        dec_list(&encode_reply(9, Status::Failed).unwrap()),
         Some((9, Status::Failed, vec![]))
     );
     assert_eq!(
-        dec_list(&encode_reply(9, Status::Ok).unwrap().to_vec()),
+        dec_list(&encode_reply(9, Status::Ok).unwrap()),
         None,
         "an Ok is always the long form"
     );
@@ -1736,15 +1736,15 @@ fn devmgr_net_and_rng_claims_golden_bytes() {
         Ok((7, 1))
     );
     assert_eq!(
-        decode_reclaim_net(&encode_claim_pci(7, 1).unwrap().to_vec()),
+        decode_reclaim_net(&encode_claim_pci(7, 1).unwrap()),
         Err(Some(7))
     );
     assert_eq!(
-        decode_claim_pci(&encode_reclaim_net(7, 1).unwrap().to_vec()),
+        decode_claim_pci(&encode_reclaim_net(7, 1).unwrap()),
         Err(Some(7))
     );
     assert_eq!(
-        op_of(&encode_reclaim_net(7, 1).unwrap().to_vec()),
+        op_of(&encode_reclaim_net(7, 1).unwrap()),
         Some(OP_RECLAIM_NET)
     );
     assert_eq!((NET_DMA_QUEUE, NET_DMA_RX, NET_DMA_TX), (0, 1, 2));
@@ -1763,11 +1763,11 @@ fn devmgr_claim_pci_golden_bytes_and_errors() {
     );
     assert_eq!(decode_claim_pci(&hex("07 00 00 00 07 00 28")), Err(Some(7)));
     assert_eq!(
-        decode_claim_pci(&encode_claim_net(7, 0x28).unwrap().to_vec()),
+        decode_claim_pci(&encode_claim_net(7, 0x28).unwrap()),
         Err(Some(7))
     );
     assert_eq!(
-        decode_request(&encode_claim_pci(7, 0).unwrap().to_vec()),
+        decode_request(&encode_claim_pci(7, 0).unwrap()),
         Err(Some(7)),
         "OpenBlock refuses it"
     );
@@ -1863,7 +1863,7 @@ fn devmgr_claim_pci_golden_bytes_and_errors() {
     lying[4] = 3;
     assert_eq!(dec_claim(&lying), None, "a long reply that is not Ok");
     assert_eq!(
-        dec_claim(&encode_reply(9, Status::Refused).unwrap().to_vec()),
+        dec_claim(&encode_reply(9, Status::Refused).unwrap()),
         Some((9, Status::Refused, None))
     );
     // the second message, once bus mastering is on: the plain Ok, which is never a claim reply
@@ -1872,11 +1872,11 @@ fn devmgr_claim_pci_golden_bytes_and_errors() {
     assert_eq!(dec_claim(&started), None);
     assert_eq!(decode_claim_pci_started(&started), Some(9));
     assert_eq!(
-        decode_claim_pci_started(&encode_reply(9, Status::Refused).unwrap().to_vec()),
+        decode_claim_pci_started(&encode_reply(9, Status::Refused).unwrap()),
         None
     );
     assert_eq!(
-        decode_claim_pci_started(&encode_claim_pci_reply(9, &c).unwrap().to_vec()),
+        decode_claim_pci_started(&encode_claim_pci_reply(9, &c).unwrap()),
         None
     );
     // IOL4: the bound is the handles one message carries (the BAR, the domain, the DMA VMOs, the interrupts), by name

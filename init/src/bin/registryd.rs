@@ -13,6 +13,8 @@
 //! still has opens to forward).
 #![no_std]
 #![no_main]
+// (the heap-probe API is deprecated by FA4 (OD422); this server converts in its own ticket, FA6-FA13, and keeps the probes until then)
+#![allow(deprecated)]
 
 extern crate alloc;
 
@@ -58,14 +60,14 @@ struct Registry {
     dir: Directory<u64>,
 }
 
-fn encode_reply(txid: u32, status: i32, a: u64, payload: &[u8]) -> Option<Vec<u8>> {
+fn encode_reply(txid: u32, status: i32, a: u64, payload: &[u8]) -> Option<falloc::FVec<u8>> {
     file::Reply {
         txid,
         status,
         a,
         payload,
     }
-    .try_encode()?
+    .encode()
     .ok()
 }
 
@@ -132,7 +134,7 @@ impl Registry {
     }
 
     /// The forward of an open to a service: an `OPEN` with an empty path and the client's endpoint. `None` if it cannot be encoded (no memory).
-    fn forward_bytes(flags: u16, rights: u32) -> Option<Vec<u8>> {
+    fn forward_bytes(flags: u16, rights: u32) -> Option<falloc::FVec<u8>> {
         file::Request {
             txid: 0,
             op: op::OPEN,
@@ -200,15 +202,10 @@ impl Registry {
             };
             return refuse(self, st);
         }
-        if let Err(e) = self.dir.enqueue(
-            name,
-            ep,
-            req.flags,
-            req.rights,
-            payer,
-            self.core.accounts(),
-            &mut service::HeapRoom,
-        ) {
+        if let Err(e) =
+            self.dir
+                .enqueue(name, ep, req.flags, req.rights, payer, self.core.accounts())
+        {
             sys::port_unbind(self.core.port(), PENDING_KEY | ep);
             let st = match e {
                 svc::Refuse::Quota => status::QUOTA,
@@ -414,22 +411,17 @@ impl Service for Registry {
                 let after = req.payload;
                 // (built entry by entry into one buffer: a heap that cannot hold the page is NO_MEMORY, and the connection lives)
                 let page = file::dir_page(req.b);
-                let (mut out, mut n, mut refused) = (Vec::new(), 0u64, false);
+                let (mut out, mut n, mut refused) = (falloc::FVec::<u8>::new(), 0u64, false);
                 self.dir
                     .visit_after(&view, after, 128, &mut |name| match file::push_entry(
-                        &mut out,
-                        page,
-                        false,
-                        false,
-                        name,
-                        &mut proto::reserve_exact,
+                        &mut out, page, false, false, name,
                     ) {
-                        None => {
+                        Err(_) => {
                             refused = true;
                             false
                         }
-                        Some(false) => false,
-                        Some(true) => {
+                        Ok(false) => false,
+                        Ok(true) => {
                             n += 1;
                             true
                         }
@@ -473,7 +465,7 @@ impl Service for Registry {
                     }
                     names.extend(req.payload.split(|&b| b == 0));
                 }
-                let narrower = match view.restrict_in(&names, &mut service::HeapRoom) {
+                let narrower = match view.restrict(&names) {
                     Ok(v) => Rc::new(v),
                     Err(e) => {
                         sys::handle_close(ep);
@@ -530,13 +522,10 @@ impl Service for Registry {
                     .core
                     .account_of(key)
                     .expect("a request came from a live connection");
-                match self.dir.publish(
-                    req.payload,
-                    ep,
-                    payer,
-                    self.core.accounts(),
-                    &mut service::HeapRoom,
-                ) {
+                match self
+                    .dir
+                    .publish(req.payload, ep, payer, self.core.accounts())
+                {
                     Ok(old) => {
                         if let Some(o) = old {
                             self.name_gone(o);

@@ -122,7 +122,14 @@ fn with_debug(startup: &[u8], handles: &[u64]) -> (alloc::vec::Vec<u8>, alloc::v
     if d.status != 0 {
         return plain();
     }
-    head.roles.push((Role::Debug, handles.len() as u32));
+    if head
+        .roles
+        .try_push((Role::Debug, handles.len() as u32))
+        .is_err()
+    {
+        sys::handle_close(d.a1 as u64);
+        return plain();
+    }
     let bytes = if head.strings_handle.is_some() {
         head.encode_split()
     } else {
@@ -130,12 +137,12 @@ fn with_debug(startup: &[u8], handles: &[u64]) -> (alloc::vec::Vec<u8>, alloc::v
         head.encode_inline(&startup[head.head_len..])
     };
     match bytes {
-        Some(bytes) => {
+        Ok(Some(bytes)) => {
             let mut hs = handles.to_vec();
             hs.push(d.a1 as u64);
-            (bytes, hs)
+            (bytes.to_vec(), hs)
         }
-        None => {
+        _ => {
             sys::handle_close(d.a1 as u64);
             plain()
         }
@@ -627,7 +634,8 @@ impl ImageRef {
 /// The boot image's entry `name`, from the VMO `bi` that holds the image: the table is read (its first 128 KiB, or the whole image if it is smaller) and
 /// parsed, and the entry's extent is returned; nothing of the entry itself is read.
 pub fn boot_entry(bi: u64, name: &[u8]) -> Option<ImageRef> {
-    let entries = boot_entries(bi)?;
+    let table = boot_entries(bi)?;
+    let entries = table.entries()?;
     let e = entries.iter().find(|e| e.name == name)?;
     Some(ImageRef {
         vmo: bi,
@@ -638,18 +646,36 @@ pub fn boot_entry(bi: u64, name: &[u8]) -> Option<ImageRef> {
 
 /// The table of the boot image in the VMO `bi`: a prefix of 64 KiB is read and parsed, and the prefix doubles while the table does not fit in it (the image has
 /// no cap on its entries, KLIM4), up to the image's size. Nothing of the entries' bytes is read.
-pub fn boot_entries(bi: u64) -> Option<Vec<proto::bootimg::Entry>> {
+pub fn boot_entries(bi: u64) -> Option<BootTable> {
     let total = sys::vmo_size(bi).a1 as u64;
     let mut take = total.min(64 * 1024);
     loop {
         let prefix = read_bytes(bi, 0, take)?;
         match proto::bootimg::parse_prefix(&prefix, total as usize) {
-            Ok(entries) => return Some(entries),
+            Ok(_) => {
+                return Some(BootTable {
+                    prefix,
+                    total: total as usize,
+                })
+            }
             Err(proto::bootimg::BootImageError::Truncated) if take < total => {
                 take = take.saturating_mul(2).min(total);
             }
             Err(_) => return None,
         }
+    }
+}
+
+/// The bytes of a boot image's table (a prefix of the image): its entries borrow them ([`BootTable::entries`]).
+pub struct BootTable {
+    prefix: Vec<u8>,
+    total: usize,
+}
+
+impl BootTable {
+    /// The entries of the table (checked when the table was read; `None` only if the heap refuses the list).
+    pub fn entries(&self) -> Option<falloc::FVec<proto::bootimg::Entry<'_>>> {
+        proto::bootimg::parse_prefix(&self.prefix, self.total).ok()
     }
 }
 

@@ -15,9 +15,9 @@ use crate::sync::{Mutex, MutexGuard};
 use crate::sys;
 use abi::signals;
 use abi::status::Status;
-use falloc::Reserved;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use falloc::Reserved;
 use proto::net::{self as pn, EpEvent, Info, Request};
 
 /// The largest reply of the stack's service channel: `GetArp` with a full neighbour table (16,388 bytes; `GetStats` is about 1,200 and cannot

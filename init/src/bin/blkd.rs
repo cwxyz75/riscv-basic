@@ -652,7 +652,7 @@ pub fn app_main() -> i32 {
         .startup
         .args
         .get(1)
-        .and_then(|a| devmgr::decode_claim_arg(a))
+        .and_then(|a| devmgr::decode_claim_arg(a).ok())
     else {
         return 3;
     };
@@ -793,8 +793,8 @@ fn try_box<T>(v: T) -> Result<Box<T>, T> {
 }
 
 /// A reply built without an abort (`proto::blk::try_encode_reply`): the reply, or the header with NO_MEMORY, or nothing.
-fn reply_bytes(txid: u32, st: Status, body: &[u8]) -> Option<Vec<u8>> {
-    blk::try_encode_reply(txid, st, body, &mut proto::reserve_exact)
+fn reply_bytes(txid: u32, st: Status, body: &[u8]) -> Option<falloc::FVec<u8>> {
+    blk::try_encode_reply(txid, st, body)
 }
 
 impl Service for BlkServer {

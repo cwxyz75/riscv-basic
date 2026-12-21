@@ -108,7 +108,7 @@ fn boot_images_refuse_overlap_and_odd_names() {
         );
     }
     let ok: [(&[u8], &[u8]); 2] = [(b"fixtures/hello.txt", b"1"), (b"init", b"2")];
-    assert!(bootimg::parse(&bootimg::build(&ok).unwrap().to_vec()).is_ok());
+    assert!(bootimg::parse(&bootimg::build(&ok).unwrap()).is_ok());
 }
 
 #[test]
@@ -198,7 +198,7 @@ fn accepted_input_round_trips() {
         let b = mutate(&seed_img, &mut rng);
         if let Ok(entries) = bootimg::parse(&b) {
             for e in &entries {
-                assert!(bootimg::find(&b, &entries, &e.name).is_some());
+                assert!(bootimg::find(&b, &entries, e.name).is_some());
             }
         }
     }

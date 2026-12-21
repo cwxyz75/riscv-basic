@@ -103,20 +103,11 @@ mod tests {
             encode_read(7, 32).unwrap().to_vec(),
             [7, 0, 0, 0, 1, 0, 32, 0]
         );
+        assert_eq!(decode_request(&encode_read(7, 32).unwrap()), Ok((7, 32)));
+        assert_eq!(decode_request(&encode_read(7, 0).unwrap()), Err(Some(7)));
+        assert_eq!(decode_request(&encode_read(7, 4097).unwrap()), Err(Some(7)));
         assert_eq!(
-            decode_request(&encode_read(7, 32).unwrap().to_vec()),
-            Ok((7, 32))
-        );
-        assert_eq!(
-            decode_request(&encode_read(7, 0).unwrap().to_vec()),
-            Err(Some(7))
-        );
-        assert_eq!(
-            decode_request(&encode_read(7, 4097).unwrap().to_vec()),
-            Err(Some(7))
-        );
-        assert_eq!(
-            decode_request(&encode_read(7, 4096).unwrap().to_vec()),
+            decode_request(&encode_read(7, 4096).unwrap()),
             Ok((7, 4096))
         );
         assert_eq!(decode_request(&[1, 2]), Err(None));
@@ -126,11 +117,11 @@ mod tests {
             [7, 0, 0, 0, 2, 0, 32, 0]
         );
         assert_eq!(
-            decode_request(&encode_read_nowait(7, 32).unwrap().to_vec()),
+            decode_request(&encode_read_nowait(7, 32).unwrap()),
             Ok((7, 32))
         );
-        assert!(is_nowait(&encode_read_nowait(7, 32).unwrap().to_vec()));
-        assert!(!is_nowait(&encode_read(7, 32).unwrap().to_vec()));
+        assert!(is_nowait(&encode_read_nowait(7, 32).unwrap()));
+        assert!(!is_nowait(&encode_read(7, 32).unwrap()));
         assert_eq!(decode_request(&[5, 0, 0, 0, 9, 0, 1, 0]), Err(Some(5)));
         let r = encode_reply(9, status::OK, b"abc").unwrap().to_vec();
         assert_eq!(decode_reply(&r), Some((9, 0, &b"abc"[..])));

@@ -1,5 +1,5 @@
 //! The pure half of the shell (S4-SPEC section 8): the line grammar and the lexical path
-//! arithmetic of `cd`/`pwd`. `no_std` + `alloc`, no unsafe, no I/O.
+//! arithmetic of `cd`/`pwd`. `no_std`, allocation through `falloc` only, no unsafe, no I/O.
 //!
 //! Grammar: a line is `stage ('|' stage)*`. Blanks (space, tab) separate words; single or
 //! double quotes group (no escapes, no expansion, no variables, no globbing; a quoted empty
@@ -9,17 +9,15 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-extern crate alloc;
-
 pub mod chains;
 
-use alloc::vec::Vec;
+use falloc::{FVec, NoMemory};
 
 // (A line has no count of stages or words to refuse: both are bounded by the line, which the terminal bounds (`proto::tty::CANON_MAX`), and
 // what reaches a program by the startup message's own limits; each stage is a process of the `apps` job, which its quota bounds.)
 
 /// One stage of a pipeline: the command name followed by its arguments.
-pub type Stage = Vec<Vec<u8>>;
+pub type Stage = FVec<FVec<u8>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParseError {
@@ -27,6 +25,14 @@ pub enum ParseError {
     UnterminatedQuote,
     /// A `|` with no command on one side of it.
     EmptyStage,
+    /// The heap could not hold the parsed line (a refusal, never a partial parse).
+    NoMemory,
+}
+
+impl From<NoMemory> for ParseError {
+    fn from(_: NoMemory) -> ParseError {
+        ParseError::NoMemory
+    }
 }
 
 impl ParseError {
@@ -35,33 +41,32 @@ impl ParseError {
         match self {
             ParseError::UnterminatedQuote => "unterminated quote",
             ParseError::EmptyStage => "empty command in pipeline",
+            ParseError::NoMemory => "no memory",
         }
     }
 }
 
-/// Parse one line (without its newline) into pipeline stages.
-pub fn parse(line: &[u8]) -> Result<Vec<Stage>, ParseError> {
-    let mut stages: Vec<Stage> = Vec::new();
-    let mut words: Stage = Vec::new();
-    let mut cur: Vec<u8> = Vec::new();
+/// Parse one line (without its newline) into pipeline stages. `NoMemory` if the heap cannot hold them (nothing is kept).
+pub fn parse(line: &[u8]) -> Result<FVec<Stage>, ParseError> {
+    let mut stages: FVec<Stage> = FVec::new();
+    let mut words: Stage = FVec::new();
+    let mut cur: FVec<u8> = FVec::new();
     let mut in_word = false; // a word is being built (possibly still empty, if quoted)
     let mut quote: Option<u8> = None;
     let mut seen_pipe = false;
-    let mut i = 0;
-    let end_word = |words: &mut Stage, cur: &mut Vec<u8>, in_word: &mut bool| {
+    fn end_word(words: &mut Stage, cur: &mut FVec<u8>, in_word: &mut bool) -> Result<(), NoMemory> {
         if *in_word {
-            words.push(core::mem::take(cur));
+            words.try_push(core::mem::take(cur))?;
             *in_word = false;
         }
-    };
-    while i < line.len() {
-        let b = line[i];
-        i += 1;
+        Ok(())
+    }
+    for &b in line {
         if let Some(q) = quote {
             if b == q {
                 quote = None;
             } else {
-                cur.push(b);
+                cur.try_push(b)?;
             }
             continue;
         }
@@ -70,18 +75,18 @@ pub fn parse(line: &[u8]) -> Result<Vec<Stage>, ParseError> {
                 quote = Some(b);
                 in_word = true;
             }
-            b' ' | b'\t' => end_word(&mut words, &mut cur, &mut in_word),
+            b' ' | b'\t' => end_word(&mut words, &mut cur, &mut in_word)?,
             b'|' => {
-                end_word(&mut words, &mut cur, &mut in_word);
+                end_word(&mut words, &mut cur, &mut in_word)?;
                 if words.is_empty() {
                     return Err(ParseError::EmptyStage);
                 }
-                stages.push(core::mem::take(&mut words));
+                stages.try_push(core::mem::take(&mut words))?;
                 seen_pipe = true;
             }
             b'#' if !in_word => break, // a comment: the rest of the line is ignored
             _ => {
-                cur.push(b);
+                cur.try_push(b)?;
                 in_word = true;
             }
         }
@@ -89,48 +94,56 @@ pub fn parse(line: &[u8]) -> Result<Vec<Stage>, ParseError> {
     if quote.is_some() {
         return Err(ParseError::UnterminatedQuote);
     }
-    end_word(&mut words, &mut cur, &mut in_word);
+    end_word(&mut words, &mut cur, &mut in_word)?;
     if words.is_empty() {
         if seen_pipe {
             return Err(ParseError::EmptyStage); // `a |`
         }
         return Ok(stages); // an empty or comment-only line
     }
-    stages.push(words);
+    stages.try_push(words)?;
     Ok(stages)
 }
 
 /// Resolve `arg` against the lexical working directory `cwd` (an absolute path without a
 /// trailing slash, `/` for the root). Returns the new absolute path; `..` is resolved lexically and **clamped at the root**
 /// (`/..` is `/`: the chroot rule, USER-VIEW-SPEC section 5). `.` and empty components are ignored; the result has no
-/// trailing slash.
-pub fn resolve(cwd: &[u8], arg: &[u8]) -> Vec<u8> {
-    let mut parts: Vec<&[u8]> = Vec::new();
+/// trailing slash. The result is the one allocation, made at its exact size first (`NoMemory` makes none).
+pub fn resolve(cwd: &[u8], arg: &[u8]) -> Result<FVec<u8>, NoMemory> {
+    // (an upper bound on the answer: every component adds its bytes and one `/`, and the separators between them are fewer than the bound's extra byte; `..` drops the last component by
+    // walking the written bytes back to the last `/`)
+    let mut out: FVec<u8> =
+        FVec::try_with_capacity(cwd.len().saturating_add(arg.len()).saturating_add(1))?;
+    let push = |out: &mut FVec<u8>, c: &[u8]| -> Result<(), NoMemory> {
+        match c {
+            b"" | b"." => Ok(()),
+            b".." => {
+                // (at the root: stays there)
+                let at = out.iter().rposition(|&b| b == b'/').unwrap_or(0);
+                out.truncate(at);
+                Ok(())
+            }
+            _ => {
+                out.try_push(b'/')?;
+                out.try_extend_from_slice(c)
+            }
+        }
+    };
     if arg.first() != Some(&b'/') {
         for c in cwd.split(|&b| b == b'/') {
+            // (the working directory is an absolute path: its components are plain)
             if !c.is_empty() {
-                parts.push(c);
+                push(&mut out, c)?;
             }
         }
     }
     for c in arg.split(|&b| b == b'/') {
-        match c {
-            b"" | b"." => {}
-            b".." => {
-                parts.pop(); // (at the root: stays there)
-            }
-            _ => parts.push(c),
-        }
+        push(&mut out, c)?;
     }
-    if parts.is_empty() {
-        return alloc::vec![b'/'];
+    if out.is_empty() {
+        out.try_push(b'/')?;
     }
-    let mut out = Vec::new();
-    for p in parts {
-        out.push(b'/');
-        out.extend_from_slice(p);
-    }
-    out
+    Ok(out)
 }
 
 /// A command name the shell will look up in `/bin`: non-empty, no `/`.
@@ -151,11 +164,22 @@ pub fn reserved_mount(path: &[u8]) -> bool {
 /// One mount in a program's namespace as the shell remembers it: where it appears, whether it is writable, and what it is
 /// made from. `source` is empty for the mounts the shell makes itself and the volume's registry name for one a policy
 /// granted, so two mounts at the same path over different volumes are different mounts.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Held {
-    pub name: Vec<u8>,
+    pub name: FVec<u8>,
     pub writable: bool,
-    pub source: Vec<u8>,
+    pub source: FVec<u8>,
+}
+
+impl Held {
+    /// A copy, or `NoMemory`.
+    pub fn try_clone(&self) -> Result<Held, NoMemory> {
+        Ok(Held {
+            name: self.name.try_clone()?,
+            writable: self.writable,
+            source: self.source.try_clone()?,
+        })
+    }
 }
 
 /// May a program that holds `held` pass on the mount `name` made from `source` at these rights? (`None` means the shell is
@@ -192,15 +216,27 @@ pub fn refusal_status(status: i32) -> i32 {
     }
 }
 
-/// The words a user is told for a start refused with `status` while `what` was being done.
-pub fn refusal_text(what: &str, status: i32) -> alloc::string::String {
-    use alloc::format;
-    let kind = match refusal_status(status) {
-        s if s == abi::status::Status::NoMemory.code() => "no memory",
-        s if s == proto::file::status::QUOTA => "quota",
-        _ => "could not start",
-    };
-    format!("{kind}: {what} ({status})")
+/// The words a user is told for a start refused with `status` while `what` was being done: `<kind>: <what> (<status>)`, written by `Display` (no allocation).
+pub fn refusal_text(what: &str, status: i32) -> RefusalText<'_> {
+    RefusalText { what, status }
+}
+
+/// See [`refusal_text`].
+#[derive(Clone, Copy, Debug)]
+pub struct RefusalText<'a> {
+    what: &'a str,
+    status: i32,
+}
+
+impl core::fmt::Display for RefusalText<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let kind = match refusal_status(self.status) {
+            s if s == abi::status::Status::NoMemory.code() => "no memory",
+            s if s == proto::file::status::QUOTA => "quota",
+            _ => "could not start",
+        };
+        write!(f, "{kind}: {} ({})", self.what, self.status)
+    }
 }
 
 /// Does a file server's refusal to make a program's account end the start of the program (T294, OD197)? Yes for want of room (`QUOTA`, no
@@ -265,10 +301,10 @@ mod tests {
     fn p(line: &str) -> Result<std::vec::Vec<std::vec::Vec<String>>, ParseError> {
         parse(line.as_bytes()).map(|stages| {
             stages
-                .into_iter()
+                .iter()
                 .map(|s| {
-                    s.into_iter()
-                        .map(|w| String::from_utf8(w).unwrap())
+                    s.iter()
+                        .map(|w| String::from_utf8(w.to_vec()).unwrap())
                         .collect()
                 })
                 .collect()
@@ -424,7 +460,7 @@ mod tests {
     #[test]
     fn every_input_is_handled_without_panicking() {
         // all strings over a small alphabet up to length 6
-        let alphabet = [b'a', b' ', b'|', b'\'', b'"', b'#', b'\t'];
+        let alphabet = *b"a |'\"#\t";
         let mut buf = std::vec::Vec::new();
         fn go(buf: &mut std::vec::Vec<u8>, alphabet: &[u8], depth: usize) {
             let _ = parse(buf);
@@ -441,7 +477,7 @@ mod tests {
     }
 
     fn r(cwd: &str, arg: &str) -> Option<String> {
-        Some(String::from_utf8(resolve(cwd.as_bytes(), arg.as_bytes())).unwrap())
+        Some(String::from_utf8(resolve(cwd.as_bytes(), arg.as_bytes()).unwrap().to_vec()).unwrap())
     }
 
     #[test]
@@ -501,9 +537,9 @@ mod tests {
 
     fn held(name: &str, w: bool, src: &str) -> Held {
         Held {
-            name: name.into(),
+            name: FVec::try_from_slice(name.as_bytes()).unwrap(),
             writable: w,
-            source: src.into(),
+            source: FVec::try_from_slice(src.as_bytes()).unwrap(),
         }
     }
 

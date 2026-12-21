@@ -11,6 +11,7 @@ name = "oslibc"
 abi = { path = "../abi" }
 cfmt = { path = "../cfmt" }
 proto = { path = "../proto" }
+falloc = { path = "../falloc" }
 rt = { path = "../rt", features = ["heap"] }
 kcore = { path = "../kcore" }
 waitcore = { path = "../waitcore" }

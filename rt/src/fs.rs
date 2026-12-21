@@ -8,7 +8,8 @@ extern crate alloc;
 use crate::rpc;
 use crate::sys;
 use alloc::vec::Vec;
-use proto::file::{self, DirEntry, Reply, Request};
+use falloc::FVec;
+use proto::file::{self, Reply, Request};
 
 /// The deadline of a call to a file server: none (OD420). A server on this machine answers, or its end of the channel closes (PEER_CLOSED); no backstop
 /// of ours stands in for either, and a program that wants a deadline gives one to the service it calls, not to this client.
@@ -83,13 +84,30 @@ impl Stopped {
     }
 }
 
+/// One directory entry as the client holds it (the wire's [`file::DirEntry`] borrows the reply it was read from).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntry {
+    pub is_dir: bool,
+    /// A symbolic link (never also `is_dir`).
+    pub is_link: bool,
+    pub name: Vec<u8>,
+}
+
+/// One `QUERY` result as the client holds it (the wire's [`file::QueryHit`] borrows the reply).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryHit {
+    pub key: Vec<u8>,
+    pub id: u64,
+    pub path: Vec<u8>,
+}
+
 /// The message buffers of one call. They are the calling thread's own and are kept from call to call (`heap::take_buffers`), so that a
 /// file read or write allocates nothing and so takes no lock the process shares in the allocator (LSC2): both are of a size the
 /// allocator serves under its central lock.
 #[derive(Default)]
 pub(crate) struct Buffers {
     /// The encoded request (grown to the largest one this thread has sent).
-    req: Vec<u8>,
+    req: FVec<u8>,
     /// Where the reply lands: [`file::MAX_MESSAGE`] bytes once used.
     rep: Vec<u8>,
 }
@@ -267,12 +285,14 @@ impl Fs {
                 payload,
             }
             .encode_into(&mut buffers.req)
-            .map_err(|_| {
+            .map_err(|e| {
                 // nothing was sent: the endpoint we meant to send is still ours (closed here, as for any refusal before the send)
                 if let Some(h) = send {
                     sys::handle_close(h);
                 }
-                if carries_path(op) {
+                if e == file::FrameError::NoMemory {
+                    abi::status::Status::NoMemory.code()
+                } else if carries_path(op) {
                     // a path (or a pair) that does not fit one request: an over-long expansion reaches the caller as ENAMETOOLONG (IOL1)
                     file::status::NAME_TOO_LONG
                 } else {
@@ -645,7 +665,8 @@ impl Fs {
     /// Make a symlink `path` (relative to this directory) pointing at `target` (needs `CREATE`; the server refuses an absolute
     /// target or one that climbs above this connection's root).
     pub fn symlink(&mut self, path: &[u8], target: &[u8]) -> Result<(), FsError> {
-        let (a, payload) = file::encode_symlink(path, target);
+        let (a, payload) =
+            file::encode_symlink(path, target).map_err(|_| abi::status::Status::NoMemory.code())?;
         let r = self.call(file::op::SYMLINK, 0, 0, a, 0, &payload, None)?;
         if r.status == 0 {
             Ok(())
@@ -661,13 +682,9 @@ impl Fs {
 
     /// Set attribute `name` of this connection's node (`ty`: 0 bytes, 1 text, 2 u64, 3 i64; the value as on the wire).
     pub fn attr_set(&mut self, ty: u8, name: &[u8], value: &[u8]) -> Result<(), FsError> {
-        self.simple(
-            file::op::ATTR_SET,
-            0,
-            0,
-            &file::encode_attr_set(ty, name, value),
-        )
-        .map(|_| ())
+        let payload = file::encode_attr_set(ty, name, value)
+            .map_err(|_| abi::status::Status::NoMemory.code())?;
+        self.simple(file::op::ATTR_SET, 0, 0, &payload).map(|_| ())
     }
 
     /// The type and value of an attribute.
@@ -688,8 +705,9 @@ impl Fs {
             let a = self.simple(file::op::ATTR_LIST, 0, 0, &cookie)?;
             let names = file::decode_names(&a.payload)
                 .map_err(|_| abi::status::Status::InvalidArgs.code())?;
-            let empty = names.is_empty();
-            all.extend(names);
+            let before = all.len();
+            all.extend(names.map(|n| n.to_vec()));
+            let empty = all.len() == before;
             if a.a == 0 || empty {
                 return Ok(all);
             }
@@ -698,13 +716,10 @@ impl Fs {
 
     /// Create an index on a user attribute (this connection is a directory).
     pub fn make_index(&mut self, ty: u8, name: &[u8]) -> Result<(), FsError> {
-        self.simple(
-            file::op::MAKE_INDEX,
-            0,
-            0,
-            &file::encode_make_index(ty, name),
-        )
-        .map(|_| ())
+        let payload =
+            file::encode_make_index(ty, name).map_err(|_| abi::status::Status::NoMemory.code())?;
+        self.simple(file::op::MAKE_INDEX, 0, 0, &payload)
+            .map(|_| ())
     }
 
     /// One page of a query below this directory: the hits, whether there are more, and where to ask again: the `(key, id)` to send as
@@ -714,15 +729,26 @@ impl Fs {
     pub fn query(
         &mut self,
         q: &file::Query<'_>,
-    ) -> Result<(Vec<file::QueryHit>, bool, Option<(Vec<u8>, u64)>), FsError> {
-        let (flags, payload) = q.encode();
+    ) -> Result<(Vec<QueryHit>, bool, Option<(Vec<u8>, u64)>), FsError> {
+        let (flags, payload) = q
+            .encode()
+            .map_err(|_| abi::status::Status::NoMemory.code())?;
         let a = self.call(file::op::QUERY, 0, 0, q.max, flags, &payload, None)?;
         if a.status != 0 {
             return Err(a.status.into());
         }
         let (hits, resume) = file::decode_hits(a.a, &a.payload)
             .map_err(|_| abi::status::Status::InvalidArgs.code())?;
-        let after = resume.or_else(|| hits.last().map(|h| (h.key.clone(), h.id)));
+        let hits: Vec<QueryHit> = hits
+            .map(|h| QueryHit {
+                key: h.key.to_vec(),
+                id: h.id,
+                path: h.path.to_vec(),
+            })
+            .collect();
+        let after = resume
+            .map(|(k, i)| (k.to_vec(), i))
+            .or_else(|| hits.last().map(|h| (h.key.clone(), h.id)));
         Ok((hits, a.a & file::query_reply::MORE != 0, after))
     }
 
@@ -782,7 +808,14 @@ impl Fs {
     /// holds); none at the end.
     pub fn read_dir_page(&mut self, cookie: &[u8], max: usize) -> Result<Vec<DirEntry>, FsError> {
         let a = self.simple(file::op::READDIR, 0, max as u64, cookie)?;
-        file::decode_entries(&a.payload).map_err(|_| FsError::Status(-4))
+        let entries = file::decode_entries(&a.payload).map_err(|_| FsError::Status(-4))?;
+        Ok(entries
+            .map(|e| DirEntry {
+                is_dir: e.is_dir,
+                is_link: e.is_link,
+                name: e.name.to_vec(),
+            })
+            .collect())
     }
 
     /// The file's VMO (read-only; a boot-image file's own pages, T307) and the `(offset, length)` of the file in it (the offset is 0 from memfsd).

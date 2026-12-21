@@ -27,6 +27,29 @@ type Test = (&'static str, fn() -> Outcome);
 const BAD: u64 = 0x7777_0001; // a handle value nobody was ever given
 const KERNEL_ADDR: usize = 0xffff_ffff_8020_0000;
 
+/// A startup message from vectors (what the tests build): each string is made with a fallible call and a refusal fails the test.
+fn startup_of_vecs(
+    args: Vec<Vec<u8>>,
+    env: Vec<Vec<u8>>,
+    namespace: Vec<(Vec<u8>, u32)>,
+    roles: Vec<(Role, u32)>,
+) -> Startup {
+    let mut s = Startup::default();
+    for a in &args {
+        s.push_arg(a).unwrap();
+    }
+    for e in &env {
+        s.push_env(e).unwrap();
+    }
+    for (p, i) in &namespace {
+        s.push_namespace(p, *i).unwrap();
+    }
+    for &(r, i) in &roles {
+        s.push_role(r, i).unwrap();
+    }
+    s
+}
+
 fn st(r: Ret) -> Option<S> {
     r.status()
 }
@@ -16938,7 +16961,7 @@ fn memd_call(
     payload: &[u8],
     hs: &[u64],
 ) -> Result<(i32, Vec<u8>), Detail> {
-    let req = proto::memd::encode_request(txid, op, payload);
+    let req = proto::memd::encode_request(txid, op, payload).unwrap();
     ensure_eq!(
         st(sys::channel_write(
             ch,
@@ -17009,15 +17032,17 @@ impl MemdRig {
         sys::handle_close(root);
         let (ctl, ctl_theirs) = channel()?;
         let (attach, attach_theirs) = channel()?;
-        let s = Startup {
-            args: vec![b"memd".to_vec()],
-            roles: vec![
+        let s = Startup::with(
+            &[b"memd"],
+            &[],
+            &[],
+            &[
                 (Role::Resource, 0),
                 (Role::MemdControl, 1),
                 (Role::MemdAttach, 2),
             ],
-            ..Startup::default()
-        };
+        )
+        .unwrap();
         let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
         let proc = image
             .spawn_in(&bytes, &[res, ctl_theirs, attach_theirs], job)
@@ -17132,15 +17157,13 @@ fn start_committer(job: u64, pages: u64) -> Result<(u64, u64), Detail> {
     let out_w_child = weaker(out_w, Rights::WRITE.0 | Rights::WAIT.0 | Rights::TRANSFER.0)?;
     sys::handle_close(in_r);
     sys::handle_close(out_w);
-    let s = Startup {
-        args: vec![
-            b"hello".to_vec(),
-            b"commit".to_vec(),
-            format!("{pages}").into_bytes(),
-        ],
-        roles: vec![(Role::Stdin, 0), (Role::Stdout, 1)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"hello", b"commit", &format!("{pages}").into_bytes()],
+        &[],
+        &[],
+        &[(Role::Stdin, 0), (Role::Stdout, 1)],
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn_in(&bytes, &[in_r_child, out_w_child], job)
@@ -19728,7 +19751,9 @@ impl FakeDisk {
                 sector_size: 512,
                 read_only: false,
                 max_io: blk::CHANNEL_IO_SECTORS,
-            }),
+            })
+            .unwrap()
+            .to_vec(),
             blk::Op::Flush => Vec::new(),
             blk::Op::Read { sector, count } => {
                 if FAKE_HOLD.load(Ordering::SeqCst) {
@@ -19737,14 +19762,17 @@ impl FakeDisk {
                     return true;
                 }
                 let Some(data) = self.read(sector, count) else {
-                    self.reply(rid, &blk::encode_reply(req.txid, blk::Status::IoError, &[]));
+                    self.reply(
+                        rid,
+                        &blk::encode_reply(req.txid, blk::Status::IoError, &[]).unwrap(),
+                    );
                     return true;
                 };
                 data
             }
             blk::Op::Write { sector, data, .. } => {
                 let st = self.write(sector, data);
-                self.reply(rid, &blk::encode_reply(req.txid, st, &[]));
+                self.reply(rid, &blk::encode_reply(req.txid, st, &[]).unwrap());
                 return true;
             }
             blk::Op::Attach { data_bytes } => {
@@ -19759,7 +19787,7 @@ impl FakeDisk {
                 }
                 *ring = Some(new);
                 let body = blk::MAX_IO_SECTORS.to_le_bytes();
-                let reply = blk::encode_reply(req.txid, blk::Status::Ok, &body);
+                let reply = blk::encode_reply(req.txid, blk::Status::Ok, &body).unwrap();
                 // (the reply carries the ring's handle: a refused reply other than CALLER_GONE leaves it ours)
                 let st = rt::service::answer(self.ch, rid, &reply, &[theirs]).status;
                 if st != 0 && st != S::CallerGone.code() {
@@ -19768,7 +19796,10 @@ impl FakeDisk {
                 return true;
             }
         };
-        self.reply(rid, &blk::encode_reply(req.txid, blk::Status::Ok, &body));
+        self.reply(
+            rid,
+            &blk::encode_reply(req.txid, blk::Status::Ok, &body).unwrap(),
+        );
         true
     }
 
@@ -19858,7 +19889,7 @@ impl FakeDisk {
                                     let data = self.read(sector, count).unwrap_or_default();
                                     self.reply(
                                         rid,
-                                        &blk::encode_reply(txid, blk::Status::Ok, &data),
+                                        &blk::encode_reply(txid, blk::Status::Ok, &data).unwrap(),
                                     );
                                 }
                             }
@@ -20017,11 +20048,13 @@ fn fsd_on(blk: u64) -> Result<(u64, Fs, u64), Detail> {
         len,
     };
     let (mine, theirs) = channel()?;
-    let s = Startup {
-        args: vec![b"fsd".to_vec()],
-        roles: vec![(Role::ServiceFs, 0), (Role::BlockDevice, 1)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"fsd"],
+        &[],
+        &[],
+        &[(Role::ServiceFs, 0), (Role::BlockDevice, 1)],
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let root = root_job()?;
     let fj = job(root, u64::MAX, u64::MAX, u64::MAX);
@@ -20317,16 +20350,18 @@ fn proc_meminfo_shows_commit_cache_and_swap() -> Outcome {
         "duplicate",
     )?
     .a1 as u64;
-    let s = Startup {
-        args: vec![b"procd".to_vec()],
-        roles: vec![
+    let s = Startup::with(
+        &[b"procd"],
+        &[],
+        &[],
+        &[
             (Role::ServiceFs, 0),
             (Role::Job, 1),
             (Role::ServiceProc, 2),
             (Role::ServiceMemd, 3),
         ],
-        ..Startup::default()
-    };
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let pd = image
         .spawn_in(&bytes, &[root_theirs, jh, ctl_theirs, for_procd], sess)
@@ -20428,11 +20463,7 @@ fn procd_lists_more_than_256_programs() -> Outcome {
             offset: off,
             len,
         };
-        let s = Startup {
-            args: vec![name.to_vec()],
-            roles,
-            ..Startup::default()
-        };
+        let s = Startup::with(&[name], &[], &[], &roles).unwrap();
         let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
         image.spawn(&bytes, hs).map_err(|e| {
             let mut d = Detail::new();
@@ -20575,11 +20606,7 @@ fn a_foreground_set_larger_than_one_message_is_ended_by_ctrl_c() -> Outcome {
             offset: off,
             len,
         };
-        let s = Startup {
-            args: vec![name.to_vec()],
-            roles,
-            ..Startup::default()
-        };
+        let s = Startup::with(&[name], &[], &[], &roles).unwrap();
         let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
         image.spawn(&bytes, hs).map_err(|e| {
             let mut d = Detail::new();
@@ -20617,7 +20644,7 @@ fn a_foreground_set_larger_than_one_message_is_ended_by_ctrl_c() -> Outcome {
         for &i in of {
             hs.push(weaker(children[i as usize], rights)?);
         }
-        let req = pc::encode(txid, what);
+        let req = pc::encode(txid, what).unwrap();
         ensure_eq!(
             st(sys::channel_write(
                 ctl,
@@ -20712,11 +20739,7 @@ fn spawn_boot_program(name: &[u8], roles: Vec<(Role, u32)>, hs: &[u64]) -> Resul
         offset: off,
         len,
     };
-    let s = Startup {
-        args: vec![name.to_vec()],
-        roles,
-        ..Startup::default()
-    };
+    let s = Startup::with(&[name], &[], &[], &roles).unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     image.spawn(&bytes, hs).map_err(|e| {
         let mut d = Detail::new();
@@ -20938,7 +20961,7 @@ fn a_hangup_ends_the_console_when_the_foreground_has_ended() -> Outcome {
             procs.0.push(c);
             kids.push(c);
         }
-        let req = pc::encode(7000, pc::Control::SetForeground);
+        let req = pc::encode(7000, pc::Control::SetForeground).unwrap();
         let hs: Vec<u64> = kids
             .iter()
             .map(|&k| weaker(k, rights))
@@ -20965,7 +20988,7 @@ fn a_hangup_ends_the_console_when_the_foreground_has_ended() -> Outcome {
         Ok((consoled, ctl, term, kids))
     };
     let hangup = |term: u64| -> Outcome {
-        let m = pc::term::encode(7001, pc::term::OP_HANGUP);
+        let m = pc::term::encode(7001, pc::term::OP_HANGUP).unwrap();
         ensure_eq!(
             st(sys::channel_write(
                 term,
@@ -33537,12 +33560,10 @@ fn programs_are_refused_unless_their_abi_fits() -> Outcome {
         (0, major as usize, minor as usize),
         "sys_abi_version"
     );
-    let startup = Startup {
-        args: vec![b"hello".to_vec()],
-        ..Startup::default()
-    }
-    .encode_inline()
-    .map_err(|_| msg_at(line!()))?;
+    let startup = Startup::with(&[b"hello"], &[], &[], &[])
+        .unwrap()
+        .encode_inline()
+        .map_err(|_| msg_at(line!()))?;
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     sys::handle_close(root);
@@ -33667,12 +33688,12 @@ fn start_hello(args: &[&[u8]]) -> Result<(u64, u64, u64), Detail> {
     let out_w_child = weaker(out_w, Rights::WRITE.0 | Rights::WAIT.0 | Rights::TRANSFER.0)?;
     sys::handle_close(in_r);
     sys::handle_close(out_w);
-    let s = Startup {
-        args: args.iter().map(|a| a.to_vec()).collect(),
-        env: vec![],
-        namespace: vec![],
-        roles: vec![(Role::Stdin, 0), (Role::Stdout, 1)],
-    };
+    let s = startup_of_vecs(
+        args.iter().map(|a| a.to_vec()).collect(),
+        vec![],
+        vec![],
+        vec![(Role::Stdin, 0), (Role::Stdout, 1)],
+    );
     send_startup(mine, &s, &[in_r_child, out_w_child])?;
     Ok((p, in_w, out_r))
 }
@@ -33781,12 +33802,12 @@ fn hello_hogs_in_a_job(mode: &[u8], touch: bool, pages: u64) -> Result<(u64, u64
     if touch {
         args.push(b"touch".to_vec());
     }
-    let s = Startup {
+    let s = startup_of_vecs(
         args,
-        env: vec![],
-        namespace: vec![],
-        roles: vec![(Role::Stdin, 0), (Role::Stdout, 1)],
-    };
+        vec![],
+        vec![],
+        vec![(Role::Stdin, 0), (Role::Stdout, 1)],
+    );
     send_startup(mine, &s, &[in_r, out_w])?;
     wait_ended(p, 120_000)?;
     let blocks = sys::process_exit_code(p).a1 as i64;
@@ -33868,12 +33889,13 @@ fn an_rt_programs_allocator_is_refused_at_its_jobs_limit_not_a_fault() -> Outcom
     let (p, mine) = launch_image_in(image, 0, j)?;
     let (in_w, in_r) = socket()?;
     let (out_r, out_w) = socket()?;
-    let s = Startup {
-        args: vec![b"hello".to_vec(), b"hog".to_vec(), b"touch".to_vec()],
-        env: vec![],
-        namespace: vec![],
-        roles: vec![(Role::Stdin, 0), (Role::Stdout, 1)],
-    };
+    let s = Startup::with(
+        &[b"hello", b"hog", b"touch"],
+        &[],
+        &[],
+        &[(Role::Stdin, 0), (Role::Stdout, 1)],
+    )
+    .unwrap();
     send_startup(mine, &s, &[in_r, out_w])?;
     wait_ended(p, 30_000)?;
     let blocks = sys::process_exit_code(p).a1 as i64;
@@ -34151,11 +34173,13 @@ fn start_launcher_with_jobs_limited(
         "dup the programs' job",
     )?
     .a1 as u64;
-    let s = Startup {
-        args: vec![b"launcher".to_vec()],
-        roles: vec![(Role::ServiceLaunch, 0), (Role::Job, 1)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"launcher"],
+        &[],
+        &[],
+        &[(Role::ServiceLaunch, 0), (Role::Job, 1)],
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn(&bytes, &[theirs, theirs_jobs])
@@ -34198,15 +34222,17 @@ fn start_launcher_rig() -> Result<LauncherRig, Detail> {
         "dup the programs' job",
     )?
     .a1 as u64;
-    let s = Startup {
-        args: vec![b"launcher".to_vec()],
-        roles: vec![
+    let s = Startup::with(
+        &[b"launcher"],
+        &[],
+        &[],
+        &[
             (Role::ServiceLaunch, 0),
             (Role::Job, 1),
             (Role::ServiceLaunchSecond, 2),
         ],
-        ..Startup::default()
-    };
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let lp = image
         .spawn_in(&bytes, &[theirs, theirs_jobs, theirs2], own)
@@ -34348,13 +34374,14 @@ fn hello_startup(args: &[&[u8]]) -> Result<(Vec<u8>, u64, u64, u64, u64), Detail
     let out_w_child = weaker(out_w, Rights::WRITE.0 | Rights::WAIT.0 | Rights::TRANSFER.0)?;
     sys::handle_close(in_r);
     sys::handle_close(out_w);
-    let s = Startup {
-        args: args.iter().map(|a| a.to_vec()).collect(),
-        roles: vec![(Role::Stdin, 0), (Role::Stdout, 1)],
-        ..Startup::default()
-    };
+    let s = startup_of_vecs(
+        args.iter().map(|a| a.to_vec()).collect(),
+        vec![],
+        vec![],
+        vec![(Role::Stdin, 0), (Role::Stdout, 1)],
+    );
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-    Ok((bytes, in_w, in_r_child, out_r, out_w_child))
+    Ok((bytes.to_vec(), in_w, in_r_child, out_r, out_w_child))
 }
 
 fn launcher_spawns_a_program_from_the_boot_image() -> Outcome {
@@ -34676,12 +34703,12 @@ fn start_memfsd_env(job: Option<u64>, env: &[&str]) -> Result<(u64, Fs, u64), De
     };
     let (mine, theirs) = channel()?;
     let image_dup = ok(sys::handle_duplicate(bi, Rights::SAME.0), "dup")?.a1 as u64;
-    let s = Startup {
-        args: vec![b"memfsd".to_vec()],
-        env: env.iter().map(|e| e.as_bytes().to_vec()).collect(),
-        roles: vec![(Role::ServiceFs, 0), (Role::BootImage, 1)],
-        ..Startup::default()
-    };
+    let s = startup_of_vecs(
+        vec![b"memfsd".to_vec()],
+        env.iter().map(|e| e.as_bytes().to_vec()).collect(),
+        vec![],
+        vec![(Role::ServiceFs, 0), (Role::BootImage, 1)],
+    );
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let spawned = match job {
         Some(j) => image.spawn_in(&bytes, &[theirs, image_dup], j),
@@ -34695,7 +34722,7 @@ fn start_memfsd_env(job: Option<u64>, env: &[&str]) -> Result<(u64, Fs, u64), De
     Ok((p, Fs::new(mine), bi))
 }
 
-fn names(es: &[proto::file::DirEntry]) -> Vec<Vec<u8>> {
+fn names(es: &[rt::fs::DirEntry]) -> Vec<Vec<u8>> {
     es.iter().map(|e| e.name.clone()).collect()
 }
 
@@ -35003,7 +35030,7 @@ fn memfsd_takes_symlinks_up_to_4095_bytes() -> Outcome {
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
     let make = |tmp: &mut Fs, name: &[u8], target: &[u8]| -> Result<i32, Detail> {
-        let (a, payload) = proto::file::encode_symlink(name, target);
+        let (a, payload) = proto::file::encode_symlink(name, target).unwrap();
         Ok(tmp
             .call(pop::SYMLINK, 0, 0, a, 0, &payload, None)
             .map_err(|e| msg_e(e, line!()))?
@@ -35479,11 +35506,7 @@ fn start_registry() -> Result<(u64, Fs), Detail> {
         len,
     };
     let (mine, theirs) = channel()?;
-    let s = Startup {
-        args: vec![b"registryd".to_vec()],
-        roles: vec![(Role::ServiceRegistry, 0)],
-        ..Startup::default()
-    };
+    let s = Startup::with(&[b"registryd"], &[], &[], &[(Role::ServiceRegistry, 0)]).unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn(&bytes, &[theirs]).map(track).map_err(|e| {
         let mut d = Detail::new();
@@ -35700,7 +35723,7 @@ extern "C" fn worker_toy_clock(arg: usize) -> ! {
         let Ok(txid) = proto::clock::decode_request(&buf[..r.a1]) else {
             break;
         };
-        let rep = proto::clock::encode_reply(txid, 0, 42, proto::clock::quality::SYNCED);
+        let rep = proto::clock::encode_reply(txid, 0, 42, proto::clock::quality::SYNCED).unwrap();
         sys::channel_write(ep, rep.as_ptr(), rep.len(), core::ptr::null(), 0);
         answered += 1;
     }
@@ -36172,12 +36195,13 @@ fn start_account_probe(lch: u64, bi: u64, txid: u32, dir: &mut Fs) -> Result<Acc
     let out_w_child = weaker(out_w, Rights::WRITE.0 | Rights::WAIT.0 | Rights::TRANSFER.0)?;
     sys::handle_close(in_r);
     sys::handle_close(out_w);
-    let s = Startup {
-        args: vec![b"probe".to_vec(), b"accounts".to_vec()],
-        namespace: vec![(b".".to_vec(), 2)],
-        roles: vec![(Role::Stdin, 0), (Role::Stdout, 1)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"probe", b"accounts"],
+        &[],
+        &[(b".", 2)],
+        &[(Role::Stdin, 0), (Role::Stdout, 1)],
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let (status, proc) = ask_launcher(
         lch,
@@ -36732,12 +36756,13 @@ fn ctest_hits_edquot_at_its_accounts_file_bytes() -> Outcome {
     let slash = root.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
     let (out_mine, out_theirs) = socket()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
-    let s = Startup {
-        args: vec![b"ctest".to_vec(), b"edquot".to_vec()],
-        namespace: vec![(b"/".to_vec(), 1), (b"/tmp".to_vec(), 2)],
-        roles: vec![(Role::Stdout, 0)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"ctest", b"edquot"],
+        &[],
+        &[(b"/", 1), (b"/tmp", 2)],
+        &[(Role::Stdout, 0)],
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let (status, proc) = ask_launcher(
         lch,
@@ -37251,6 +37276,7 @@ fn clone_request(txid: u32) -> Vec<u8> {
     }
     .encode()
     .unwrap()
+    .to_vec()
 }
 
 fn memfsd_refuses_both_ends_of_one_channel() -> Outcome {
@@ -39249,7 +39275,7 @@ impl Drop for BlkDriver {
 fn devmgr_connect(ch: u64, txid: u32) -> Result<u64, Detail> {
     use proto::devmgr as dm;
     let (c, theirs) = channel()?;
-    let req = dm::encode_connect(txid);
+    let req = dm::encode_connect(txid).unwrap();
     let w = sys::channel_write(ch, req.as_ptr(), req.len(), [theirs].as_ptr(), 1);
     if st(w) != Some(S::Ok) {
         sys::handle_close(c);
@@ -39359,12 +39385,9 @@ impl BlkRig {
                     ));
                 }
                 roles.push((Role::ServiceBlk, hs.len() as u32));
-                let arg = proto::devmgr::encode_claim_arg(&claim).ok_or_else(|| msg_at(line!()))?;
-                let s = Startup {
-                    args: vec![b"blkd".to_vec(), arg],
-                    roles,
-                    ..Startup::default()
-                };
+                let arg = proto::devmgr::encode_claim_arg(&claim).map_err(|_| msg_at(line!()))?;
+                let s =
+                    startup_of_vecs(vec![b"blkd".to_vec(), arg.to_vec()], vec![], vec![], roles);
                 s.encode_inline().map_err(|_| msg_at(line!()))
             })();
             let bytes = match claimed {
@@ -39451,7 +39474,7 @@ fn blk_raw(ch: u64, bytes: &[u8]) -> Result<Vec<u8>, Detail> {
 }
 
 fn blk_call(ch: u64, txid: u32, op: blk::Op<'_>) -> Result<(blk::Status, Vec<u8>), Detail> {
-    let reply = blk_raw(ch, &blk::Request { txid, op }.encode())?;
+    let reply = blk_raw(ch, &blk::Request { txid, op }.encode().unwrap())?;
     let (t, status, body) = blk::decode_reply(&reply).ok_or_else(|| msg_at(line!()))?;
     ensure_eq!(t, txid, "the reply answers this transaction");
     Ok((status, body.to_vec()))
@@ -39654,7 +39677,8 @@ fn blk_round_trip() -> Outcome {
             data: &[0u8; 1024],
         },
     }
-    .encode();
+    .encode()
+    .unwrap();
     short_write.truncate(short_write.len() - 1);
     let r = blk_raw(ch, &short_write)?;
     ensure_eq!(
@@ -39674,7 +39698,8 @@ fn blk_round_trip() -> Outcome {
                 data: &big,
             },
         }
-        .encode(),
+        .encode()
+        .unwrap(),
     )?;
     ensure_eq!(
         blk::decode_reply(&r).map(|(t, s, _)| (t, s)),
@@ -39758,7 +39783,8 @@ fn blk_attach_by_hand(ch: u64, txid: u32, hs: &[u64]) -> Result<(blk::Status, u6
             data_bytes: fsfmt::BLOCK as u32,
         },
     }
-    .encode();
+    .encode()
+    .unwrap();
     ensure_eq!(
         st(sys::channel_write(
             ch,
@@ -39915,7 +39941,8 @@ fn blk_send_write(ch: u64, txid: u32, sector: u64, data: &[u8]) -> Outcome {
             data,
         },
     }
-    .encode();
+    .encode()
+    .unwrap();
     ensure_eq!(
         st(sys::channel_write(
             ch,
@@ -40351,7 +40378,8 @@ fn blk_reports_read_only_io_errors_and_timeouts() -> Outcome {
                     count: 16,
                 },
             }
-            .encode();
+            .encode()
+            .unwrap();
             ensure_eq!(
                 sysst(sys::channel_write(
                     d.ch,
@@ -42226,10 +42254,7 @@ fn every_driver_job_has_finite_io_limits() -> Outcome {
             (
                 1,
                 PCI_RNG_RID,
-                virtio::VectorMap {
-                    config: virtio::NO_VECTOR,
-                    queues: vec![0],
-                },
+                virtio::VectorMap::new(virtio::NO_VECTOR, &[0]).unwrap(),
             ),
         ] {
             let b = claim_and_bring_up(mgr, 10 + k as u32, rid, k, &vectors)?;
@@ -42288,7 +42313,8 @@ fn dma_survives_a_dead_supervisor() -> Outcome {
                 count: 16,
             },
         }
-        .encode();
+        .encode()
+        .unwrap();
         ensure_eq!(
             st(sys::channel_write(
                 d.ch,
@@ -43059,12 +43085,13 @@ fn c_transcript_matches_the_host() -> Outcome {
     let dot = root
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
-    let s = Startup {
-        args: vec![b"ctest".to_vec()],
-        namespace: vec![(b"/".to_vec(), 1), (b".".to_vec(), 2)],
-        roles: vec![(Role::Stdout, 0)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"ctest"],
+        &[],
+        &[(b"/", 1), (b".", 2)],
+        &[(Role::Stdout, 0)],
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn(&bytes, &[out_theirs, slash.ch, dot.ch])
@@ -43121,12 +43148,13 @@ fn lua_script_matches_the_host_build() -> Outcome {
     let dot = root
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
-    let s = Startup {
-        args: vec![b"lua".to_vec(), b"/etc/lua/s7.lua".to_vec()],
-        namespace: vec![(b"/".to_vec(), 2), (b".".to_vec(), 3)],
-        roles: vec![(Role::Stdout, 0), (Role::Stderr, 1)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"lua", b"/etc/lua/s7.lua"],
+        &[],
+        &[(b"/", 2), (b".", 3)],
+        &[(Role::Stdout, 0), (Role::Stderr, 1)],
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn(&bytes, &[out_theirs, err_theirs, slash.ch, dot.ch])
@@ -43206,18 +43234,18 @@ fn run_lua_upstream(file: &str) -> Outcome {
         .map_err(|e| msg_e(e, line!()))?;
     let setup = b"package.path='/etc/lua-tests/?.lua' _port=true _soft=true _nomsg=true";
     let path = alloc::format!("/etc/lua-tests/{file}.lua");
-    let s = Startup {
-        args: vec![
+    let s = startup_of_vecs(
+        vec![
             b"lua".to_vec(),
             b"-e".to_vec(),
             setup.to_vec(),
             path.into_bytes(),
         ],
         // (the upstream tests expect a PATH, though this OS has nothing to run through one)
-        env: vec![b"PATH=/bin".to_vec()],
-        namespace: vec![(b"/".to_vec(), 2), (b".".to_vec(), 3)],
-        roles: vec![(Role::Stdout, 0), (Role::Stderr, 1)],
-    };
+        vec![b"PATH=/bin".to_vec()],
+        vec![(b"/".to_vec(), 2), (b".".to_vec(), 3)],
+        vec![(Role::Stdout, 0), (Role::Stderr, 1)],
+    );
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn(&bytes, &[out_theirs, err_theirs, slash.ch, dot.ch])
@@ -43315,12 +43343,13 @@ fn run_basic_golden(
 ) -> Result<Vec<u8>, Detail> {
     let (out_mine, out_theirs) = socket()?;
     let ro = root.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
-    let s = Startup {
-        args: vec![b"basic".to_vec(), b"--golden".to_vec(), name.to_vec()],
-        namespace: vec![(b"/".to_vec(), 1)],
-        roles: vec![(Role::Stdout, 0)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"basic", b"--golden", name],
+        &[],
+        &[(b"/", 1)],
+        &[(Role::Stdout, 0)],
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn(&bytes, &[out_theirs, ro.ch]).map_err(|e| {
         let mut d = Detail::new();
@@ -43414,7 +43443,7 @@ fn devmgr_open_at(
     txid: u32,
     index: u16,
 ) -> Result<(proto::devmgr::Status, Option<u64>), Detail> {
-    let req = proto::devmgr::encode_open_block_at(txid, index);
+    let req = proto::devmgr::encode_open_block_at(txid, index).unwrap();
     ensure_eq!(
         st(sys::channel_write(
             ch,
@@ -43558,7 +43587,7 @@ fn devmgr_starts_blkd_for_the_disk() -> Outcome {
     {
         use proto::devmgr as dm;
         let (c2, c2_theirs) = channel()?;
-        let req = dm::encode_connect(40);
+        let req = dm::encode_connect(40).unwrap();
         let hs = [c2_theirs];
         ensure_eq!(
             st(sys::channel_write(
@@ -43587,7 +43616,7 @@ fn devmgr_starts_blkd_for_the_disk() -> Outcome {
             "the second client is served"
         );
         // Connect without its handle, and OpenBlock with one, are refused
-        let bare = dm::encode_connect(42);
+        let bare = dm::encode_connect(42).unwrap();
         sys::channel_write(c2, bare.as_ptr(), bare.len(), core::ptr::null(), 0);
         let w = sys::object_wait(c2, sig::READABLE, sys::clock_get() + 5000);
         ensure_eq!(st(w), Some(S::Ok), "answered");
@@ -43626,7 +43655,7 @@ fn devmgr_starts_blkd_for_the_disk() -> Outcome {
 
 /// `ListPci` on `ch`: the manager's entries.
 fn pci_list(ch: u64, txid: u32) -> Result<Vec<proto::devmgr::PciEntry>, Detail> {
-    let req = proto::devmgr::encode_list_pci(txid);
+    let req = proto::devmgr::encode_list_pci(txid).unwrap();
     ensure_eq!(
         st(sys::channel_write(
             ch,
@@ -43649,7 +43678,7 @@ fn pci_list(ch: u64, txid: u32) -> Result<Vec<proto::devmgr::PciEntry>, Detail> 
     let (t, status, entries) =
         proto::devmgr::decode_list_pci_reply(&buf[..r.a1]).ok_or_else(|| msg_at(line!()))?;
     ensure_eq!((t, status), (txid, proto::devmgr::Status::Ok), "the list");
-    Ok(entries)
+    Ok(entries.collect())
 }
 
 /// `ClaimPci` of `rid` on `ch`, carrying `job` if any: (the status, the claim, the handles).
@@ -43666,7 +43695,7 @@ fn pci_claim(
     ),
     Detail,
 > {
-    let req = proto::devmgr::encode_claim_pci(txid, rid);
+    let req = proto::devmgr::encode_claim_pci(txid, rid).unwrap();
     let hs: Vec<u64> = job.into_iter().collect();
     ensure_eq!(
         st(sys::channel_write(
@@ -43689,7 +43718,7 @@ fn pci_claim(
     let r = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), got.as_mut_ptr(), got.len());
     ensure_eq!(st(r), Some(S::Ok), "read the claim's reply");
     let (t, status, claim) =
-        proto::devmgr::decode_claim_pci_reply(&buf[..r.a1]).ok_or_else(|| msg_at(line!()))?;
+        proto::devmgr::decode_claim_pci_reply(&buf[..r.a1]).map_err(|_| msg_at(line!()))?;
     ensure_eq!(t, txid, "the reply answers this transaction");
     let hs = got[..r.a2].to_vec();
     ensure_eq!(
@@ -43815,7 +43844,7 @@ fn pci_devices_are_found_and_claimed() -> Outcome {
         // a second client, whose connection will hold the claim
         let (c2, c2_theirs) = channel()?;
         held.push(c2);
-        let req = dm::encode_connect(2);
+        let req = dm::encode_connect(2).unwrap();
         let hs = [c2_theirs];
         ensure_eq!(
             st(sys::channel_write(
@@ -43952,7 +43981,7 @@ fn pci_devices_are_found_and_claimed() -> Outcome {
         ensure_eq!(s, D::Ok, "the network function is claimed");
         let net = net.ok_or_else(|| msg_at(line!()))?;
         ensure_eq!(
-            (net.dma_pages.clone(), net.irqs.clone()),
+            (net.dma_pages.to_vec(), net.irqs.to_vec()),
             (
                 vec![2, 64, 64],
                 vec![
@@ -44125,16 +44154,18 @@ fn spawn_devmgr(res: u64, bi: u64, theirs: u64, mj: u64, drivers: u64) -> Result
         dup(drivers, "dup the drivers' job")?,
         theirs,
     ];
-    let s = Startup {
-        args: vec![b"devmgr".to_vec()],
-        roles: vec![
+    let s = Startup::with(
+        &[b"devmgr"],
+        &[],
+        &[],
+        &[
             (Role::Resource, 0),
             (Role::BootImage, 1),
             (Role::Job, 2),
             (Role::ServiceDevmgr, 3),
         ],
-        ..Startup::default()
-    };
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     image.spawn_in(&bytes, &hs, mj).map_err(|e| {
         let mut d = Detail::new();
@@ -44169,11 +44200,13 @@ fn spawn_fsd(blk_ch: u64) -> Result<(u64, Fs), Detail> {
         len,
     };
     let (mine, theirs) = channel()?;
-    let s = Startup {
-        args: vec![b"fsd".to_vec()],
-        roles: vec![(Role::ServiceFs, 0), (Role::BlockDevice, 1)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"fsd"],
+        &[],
+        &[],
+        &[(Role::ServiceFs, 0), (Role::BlockDevice, 1)],
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn(&bytes, &[theirs, blk_ch])
@@ -44283,12 +44316,12 @@ impl DiskRig {
             roles.push((Role::ServiceMemd, 2));
             hs.push(m);
         }
-        let s = Startup {
-            args: vec![b"fsd".to_vec()],
-            env: env.iter().map(|e| e.as_bytes().to_vec()).collect(),
+        let s = startup_of_vecs(
+            vec![b"fsd".to_vec()],
+            env.iter().map(|e| e.as_bytes().to_vec()).collect(),
+            vec![],
             roles,
-            ..Startup::default()
-        };
+        );
         let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
         let fj = job(parent, u64::MAX, u64::MAX, u64::MAX)?;
         let p = image.spawn_in(&bytes, &hs, fj).map(track).map_err(|e| {
@@ -44978,12 +45011,13 @@ fn a_cached_read_of_a_file_by_the_c_library_is_one_system_call() -> Outcome {
     let (out_mine, out_theirs) = socket()?;
     let (in_mine, in_theirs) = socket()?;
     let dot = root.clone_conn(RW_DIR).map_err(|e| msg_e(e, line!()))?;
-    let s = Startup {
-        args: vec![b"ctest".to_vec(), b"onecall".to_vec(), b".".to_vec()],
-        namespace: vec![(b".".to_vec(), 0)],
-        roles: vec![(Role::Stdout, 1), (Role::Stdin, 2)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"ctest", b"onecall", b"."],
+        &[],
+        &[(b".", 0)],
+        &[(Role::Stdout, 1), (Role::Stdin, 2)],
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let c = image
         .spawn(&bytes, &[dot.ch, out_theirs, in_theirs])
@@ -45830,11 +45864,7 @@ fn start_clockd(bi: u64, job_h: u64, devmgr_ch: u64) -> Result<(Fs, Vec<u64>), D
         len,
     };
     let (reg_mine, reg_theirs) = channel()?;
-    let s = Startup {
-        args: vec![b"registryd".to_vec()],
-        roles: vec![(Role::ServiceRegistry, 0)],
-        ..Startup::default()
-    };
+    let s = Startup::with(&[b"registryd"], &[], &[], &[(Role::ServiceRegistry, 0)]).unwrap();
     let reg = image
         .spawn_in(
             &s.encode_inline().map_err(|_| msg_at(line!()))?,
@@ -45850,11 +45880,13 @@ fn start_clockd(bi: u64, job_h: u64, devmgr_ch: u64) -> Result<(Fs, Vec<u64>), D
         offset: off,
         len,
     };
-    let s = Startup {
-        args: vec![b"clockd".to_vec()],
-        roles: vec![(Role::ServiceDevmgr, 0), (Role::ServiceRegistry, 1)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"clockd"],
+        &[],
+        &[],
+        &[(Role::ServiceDevmgr, 0), (Role::ServiceRegistry, 1)],
+    )
+    .unwrap();
     let clockd = image
         .spawn_in(
             &s.encode_inline().map_err(|_| msg_at(line!()))?,
@@ -45983,11 +46015,7 @@ fn start_volmgr_rig_with(res: u64, bi: u64, stand_in: bool) -> Result<VolmgrRig,
         len,
     };
     let (reg_mine, reg_theirs) = channel()?;
-    let s = Startup {
-        args: vec![b"registryd".to_vec()],
-        roles: vec![(Role::ServiceRegistry, 0)],
-        ..Startup::default()
-    };
+    let s = Startup::with(&[b"registryd"], &[], &[], &[(Role::ServiceRegistry, 0)]).unwrap();
     image
         .spawn_in(
             &s.encode_inline().map_err(|_| msg_at(line!()))?,
@@ -45999,7 +46027,7 @@ fn start_volmgr_rig_with(res: u64, bi: u64, stand_in: bool) -> Result<VolmgrRig,
     let publish = root.clone_conn(prt::ALL).map_err(|e| msg_e(e, line!()))?;
     // the clock service, as a second client of the device manager, so that the volume server can stamp files with wall time
     let (cd_dm, cd_theirs) = channel()?;
-    let req = proto::devmgr::encode_connect(1);
+    let req = proto::devmgr::encode_connect(1).unwrap();
     ensure_eq!(
         st(sys::channel_write(
             dm_mine,
@@ -46029,11 +46057,13 @@ fn start_volmgr_rig_with(res: u64, bi: u64, stand_in: bool) -> Result<VolmgrRig,
         offset: off,
         len,
     };
-    let s = Startup {
-        args: vec![b"clockd".to_vec()],
-        roles: vec![(Role::ServiceDevmgr, 0), (Role::ServiceRegistry, 1)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"clockd"],
+        &[],
+        &[],
+        &[(Role::ServiceDevmgr, 0), (Role::ServiceRegistry, 1)],
+    )
+    .unwrap();
     cimage
         .spawn_in(
             &s.encode_inline().map_err(|_| msg_at(line!()))?,
@@ -46054,15 +46084,17 @@ fn start_volmgr_rig_with(res: u64, bi: u64, stand_in: bool) -> Result<VolmgrRig,
         offset: off,
         len,
     };
-    let s = Startup {
-        args: vec![b"volmgr".to_vec()],
-        roles: vec![
+    let s = Startup::with(
+        &[b"volmgr"],
+        &[],
+        &[],
+        &[
             (Role::ServiceDevmgr, 0),
             (Role::ServiceRegistry, 1),
             (Role::BootImage, 2),
         ],
-        ..Startup::default()
-    };
+    )
+    .unwrap();
     image
         .spawn_in(
             &s.encode_inline().map_err(|_| msg_at(line!()))?,
@@ -46187,13 +46219,13 @@ impl DevmgrStandIn {
             *n += 1;
             match policy(index, *n) {
                 StandIn::Busy => {
-                    let rep = dm::encode_reply(txid, dm::Status::Busy);
+                    let rep = dm::encode_reply(txid, dm::Status::Busy).unwrap();
                     sys::channel_write(self.ours, rep.as_ptr(), rep.len(), core::ptr::null(), 0);
                 }
                 StandIn::Dead => {
                     let (gone, given) = channel()?;
                     sys::handle_close(gone);
-                    let rep = dm::encode_reply(txid, dm::Status::Ok);
+                    let rep = dm::encode_reply(txid, dm::Status::Ok).unwrap();
                     sys::channel_write(self.ours, rep.as_ptr(), rep.len(), &given, 1);
                 }
                 StandIn::Pass => {
@@ -46701,7 +46733,7 @@ fn symlinks_are_followed_by_the_client_not_the_server() -> Outcome {
     }
     let (p, mut root) = spawn_fsd(blk)?;
     let link = |root: &mut Fs, path: &[u8], target: &[u8]| -> Result<(), Detail> {
-        let (a, payload) = proto::file::encode_symlink(path, target);
+        let (a, payload) = proto::file::encode_symlink(path, target).unwrap();
         let r = root
             .call(pop::SYMLINK, 0, 0, a, 0, &payload, None)
             .map_err(|e| msg_e(e, line!()))?;
@@ -46720,7 +46752,7 @@ fn symlinks_are_followed_by_the_client_not_the_server() -> Outcome {
     link(&mut root, b"loop1", b"loop2")?;
     link(&mut root, b"loop2", b"loop1")?;
     // the server refuses a target that climbs above the connection root, or is absolute (FS-SPEC 9.1)
-    let (a, payload) = proto::file::encode_symlink(b"d/esc", b"../../d/f");
+    let (a, payload) = proto::file::encode_symlink(b"d/esc", b"../../d/f").unwrap();
     let r = root
         .call(pop::SYMLINK, 0, 0, a, 0, &payload, None)
         .map_err(|e| msg_e(e, line!()))?;
@@ -46857,14 +46889,15 @@ fn urandom_probe_answered(random: u64) -> Result<(), Detail> {
     ensure_eq!(r.status, 0, "the first call");
     let (id, len) = proto::random::decode_request(&b[..r.a1]).map_err(|_| msg_at(line!()))?;
     ensure_eq!(len, 1, "devd's first call asks for one byte");
-    let m = proto::random::encode_reply(id, proto::random::status::OK, &[0]);
+    let m = proto::random::encode_reply(id, proto::random::status::OK, &[0]).unwrap();
     let w = rt::service::answer(random, r.a3 as u64, &m, &[]);
     ensure_eq!(w.status, 0, "the answer to the first call");
     Ok(())
 }
 
 fn urandom_answer(random: u64, asked: (u32, usize), byte: u8) -> Result<(), Detail> {
-    let m = proto::random::encode_reply(asked.0, proto::random::status::OK, &vec![byte; asked.1]);
+    let m = proto::random::encode_reply(asked.0, proto::random::status::OK, &vec![byte; asked.1])
+        .unwrap();
     let w = sys::channel_write(random, m.as_ptr(), m.len(), core::ptr::null(), 0);
     ensure_eq!(w.status, 0, "the fake's answer");
     Ok(())
@@ -46916,11 +46949,13 @@ fn devd_urandom_does_not_stall_its_other_clients() -> Outcome {
     };
     let (mine, theirs) = channel()?;
     let (registry, devds_registry) = channel()?;
-    let s = Startup {
-        args: vec![b"devd".to_vec()],
-        roles: vec![(Role::ServiceFs, 0), (Role::ServiceRegistry, 1)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"devd"],
+        &[],
+        &[],
+        &[(Role::ServiceFs, 0), (Role::ServiceRegistry, 1)],
+    )
+    .unwrap();
     let p = image
         .spawn(
             &s.encode_inline().map_err(|_| msg_at(line!()))?,
@@ -47029,11 +47064,13 @@ fn devd_queues_random_reads_past_the_backend_and_skips_the_gone() -> Outcome {
     };
     let (mine, theirs) = channel()?;
     let (registry, devds_registry) = channel()?;
-    let s = Startup {
-        args: vec![b"devd".to_vec()],
-        roles: vec![(Role::ServiceFs, 0), (Role::ServiceRegistry, 1)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"devd"],
+        &[],
+        &[],
+        &[(Role::ServiceFs, 0), (Role::ServiceRegistry, 1)],
+    )
+    .unwrap();
     let p = image
         .spawn(
             &s.encode_inline().map_err(|_| msg_at(line!()))?,
@@ -47143,11 +47180,7 @@ fn devd_serves_null_and_zero() -> Outcome {
         len,
     };
     let (mine, theirs) = channel()?;
-    let s = Startup {
-        args: vec![b"devd".to_vec()],
-        roles: vec![(Role::ServiceFs, 0)],
-        ..Startup::default()
-    };
+    let s = Startup::with(&[b"devd"], &[], &[], &[(Role::ServiceFs, 0)]).unwrap();
     let p = image
         .spawn(&s.encode_inline().map_err(|_| msg_at(line!()))?, &[theirs])
         .map(track)
@@ -48610,7 +48643,7 @@ struct PciFn {
 /// A hand-driven function's MSI-X capability, its BARs (as `pcicore` sizes them) and where each BAR is mapped here.
 struct PciMsix {
     m: pcicore::Msix,
-    bars: Vec<pcicore::Bar>,
+    bars: falloc::FVec<pcicore::Bar>,
     maps: Vec<(u8, u64)>,
     /// Where its configuration page is mapped here, and the physical address of its lowest BAR, mapped here at `bars_va`.
     cfg: u64,
@@ -48729,7 +48762,9 @@ const PCI_MEM32_LEN: u64 = 0x4000_0000;
 /// that a hand-driven function and `devmgr`'s functions never decode overlapping windows: enumerate, size, assign, program every
 /// function's BARs (each function is left with decoding off) and return the assignment and what `pcicore` made of each function.
 #[allow(clippy::type_complexity)]
-fn pci_bus_program(res: u64) -> Result<(Vec<pcicore::Assignment>, Vec<pcicore::Function>), Detail> {
+fn pci_bus_program(
+    res: u64,
+) -> Result<(falloc::FVec<pcicore::Assignment>, Vec<pcicore::Function>), Detail> {
     let me = ok(sys::process_self(), "process_self")?.a1 as u64;
     let ecam = sys::vmo_create_physical(res, PCI_ECAM, PCI_BUS_BYTES);
     if st(ecam) != Some(S::Ok) {
@@ -48814,7 +48849,7 @@ fn pci_bus_program(res: u64) -> Result<(Vec<pcicore::Assignment>, Vec<pcicore::F
         Ok(a) => Ok((a, funcs)),
         Err(e) => {
             ensure!(false, "bus 0's BARs do not fit the 32-bit window: {e:?}");
-            Ok((Vec::new(), Vec::new()))
+            Ok((falloc::FVec::new(), Vec::new()))
         }
     }
 }
@@ -48897,7 +48932,6 @@ fn pci_fn_map(
     let f = funcs
         .iter()
         .find(|f| f.bdf == bdf)
-        .cloned()
         .ok_or_else(|| msg_at(line!()))?;
     let (Some((_, l)), Some(msix)) = (f.virtio, f.msix) else {
         ensure!(
@@ -48917,7 +48951,7 @@ fn pci_fn_map(
         device: l.device.map(|d| (va(l.bar, d.offset), d.len)),
         msix: Some(PciMsix {
             m: msix,
-            bars: f.bars,
+            bars: f.bars.try_clone().map_err(|_| msg_at(line!()))?,
             maps,
             cfg: at.cfg,
             lo,
@@ -52603,7 +52637,10 @@ fn claim_and_bring_up(
     let base = CLAIM_VA + k * CLAIM_STRIDE;
     let up = (|| {
         ensure_eq!(s, proto::devmgr::Status::Ok, "the claim of {rid:#x}");
-        let c = c.clone().ok_or_else(|| msg_at(line!()))?;
+        let c = c
+            .as_ref()
+            .and_then(|c| c.try_clone().ok())
+            .ok_or_else(|| msg_at(line!()))?;
         let (bar, dom, rings, data) = (hs[0], hs[1], hs[2], hs[3]);
         let me = ok(sys::process_self(), "process_self")?.a1 as u64;
         let m = sys::process_map(me, bar, base, 0, c.bar_bytes, PF_R | PF_W);
@@ -52749,10 +52786,7 @@ const BLK1_PATTERN: (u64, u64) = (7, 3);
 const BLK2_PATTERN: (u64, u64) = (11, 5);
 /// Block: the configuration change on entry 0, queue 0 on entry 1 (the class plan of `pcicore::claim`).
 fn blk_vectors() -> virtio::VectorMap {
-    virtio::VectorMap {
-        config: 0,
-        queues: vec![1],
-    }
+    virtio::VectorMap::new(0, &[1]).unwrap()
 }
 
 /// Run `body` with `devmgr` started (its service channel) and the root resource; the manager ends when the channel closes, which
@@ -53071,15 +53105,12 @@ fn pci_driver_cannot_forge_through_devmgr() -> Outcome {
             1,
             PCI_RNG_RID,
             0,
-            &virtio::VectorMap {
-                config: virtio::NO_VECTOR,
-                queues: vec![0],
-            },
+            &virtio::VectorMap::new(virtio::NO_VECTOR, &[0]).unwrap(),
         )?;
         let r = (|| {
             use proto::devmgr::PciIrq;
             ensure_eq!(
-                (x.c.dma_pages.clone(), x.c.irqs.clone()),
+                (x.c.dma_pages.to_vec(), x.c.irqs.to_vec()),
                 (vec![1, 1], vec![PciIrq { entry: 1, what: 0 }]),
                 "the entropy class: two DMA pages, queue 0 on entry 1"
             );
@@ -57003,7 +57034,7 @@ fn serve_spawns(
                         0
                     }
                 };
-                let m = proto::spawn::encode_reply(txid, status, 0);
+                let m = proto::spawn::encode_reply(txid, status, 0).unwrap();
                 // (the program calls: its reply goes to its call by the reply id the read gave, CALL2)
                 ensure_eq!(
                     rt::service::answer(ch, r.a3 as u64, &m, &[]).status,
@@ -57015,12 +57046,12 @@ fn serve_spawns(
             _ => return Err(msg_at(line!())),
         };
         ensure_eq!(r.a2, nhs, "three streams");
-        let s = Startup {
-            args: req.args.iter().map(|a| a.to_vec()).collect(),
-            env: req.env.iter().map(|a| a.to_vec()).collect(),
-            roles: vec![(Role::Stdin, 0), (Role::Stdout, 1), (Role::Stderr, 2)],
-            ..Startup::default()
-        };
+        let s = startup_of_vecs(
+            req.args.clone().map(|a| a.to_vec()).collect(),
+            req.env.clone().map(|a| a.to_vec()).collect(),
+            vec![],
+            vec![(Role::Stdin, 0), (Role::Stdout, 1), (Role::Stderr, 2)],
+        );
         // (strings over the inline limit go in a VMO charged to the child's job, as the shell does)
         let (bytes, give) = rt::startup::pack(&s, hs[..proto::spawn::HANDLES].to_vec(), j)
             .map_err(|_| msg_at(line!()))?;
@@ -57030,11 +57061,11 @@ fn serve_spawns(
             d
         })?;
         // (`exitsame` children all get one pid: two number spaces, a shell's and `fork`'s, can give the same)
-        let pid = match req.args.get(2) {
-            Some(&a) if a == b"exitsame" => 77,
+        let pid = match req.args.clone().nth(2) {
+            Some(a) if a == b"exitsame" => 77,
             _ => sys::koids(p).a1 as u32,
         };
-        let m = proto::spawn::encode_reply(req.txid, 0, pid);
+        let m = proto::spawn::encode_reply(req.txid, 0, pid).unwrap();
         ensure_eq!(
             rt::service::answer(ch, r.a3 as u64, &m, &[p]).status,
             0,
@@ -57098,15 +57129,16 @@ fn split_hello_request() -> Result<(Vec<u8>, Vec<u64>, u64, u64), Detail> {
         b"t".to_vec(),
     ];
     args.extend((0..4000).map(|_| b"0123456789".to_vec()));
-    let st = Startup {
+    let st = startup_of_vecs(
         args,
-        roles: vec![(Role::Stdin, 0), (Role::Stdout, 1)],
-        ..Startup::default()
-    };
+        vec![],
+        vec![],
+        vec![(Role::Stdin, 0), (Role::Stdout, 1)],
+    );
     let (_b, in_w, in_r, out_r, out_w) = hello_startup(&[b"x"])?;
     let (bytes, hs) = rt::startup::pack(&st, vec![in_r, out_w], 0).map_err(|_| msg_at(line!()))?;
     ensure_eq!(hs.len(), 3, "the strings are the third handle");
-    Ok((bytes, hs, in_w, out_r))
+    Ok((bytes.to_vec(), hs, in_w, out_r))
 }
 
 /// A pager's VMO that holds the bytes of the VMO `v` (a client's own pager: the test serves it): `sent` is the VMO as a sender gives it (READ, TRANSFER, INSPECT; none
@@ -57446,15 +57478,17 @@ fn the_shell_charges_the_program_that_asked() -> Outcome {
     let sj = job(rj, u64::MAX, u64::MAX, u64::MAX)?;
     sys::handle_close(rj);
     let (tty, tty_theirs) = socket()?;
-    let s = Startup {
-        args: vec![b"sh".to_vec()],
-        roles: vec![
+    let s = Startup::with(
+        &[b"sh"],
+        &[],
+        &[],
+        &[
             (Role::Tty, 0),
             (Role::ServiceFs, 1),
             (Role::ServiceLaunch, 2),
         ],
-        ..Startup::default()
-    };
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let shell = image
         .spawn_in(&bytes, &[tty_theirs, root.ch, rig.ch], sj)
@@ -57605,15 +57639,17 @@ fn sh_reports_no_memory_when_it_cannot_watch_a_pipe() -> Outcome {
     let sj = stream_proto::ipc_job(rj, 256 * 1024)?;
     sys::handle_close(rj);
     let (tty, tty_theirs) = socket()?;
-    let s = Startup {
-        args: vec![b"sh".to_vec()],
-        roles: vec![
+    let s = Startup::with(
+        &[b"sh"],
+        &[],
+        &[],
+        &[
             (Role::Tty, 0),
             (Role::ServiceFs, 1),
             (Role::ServiceLaunch, 2),
         ],
-        ..Startup::default()
-    };
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let shell = image
         .spawn_in(&bytes, &[tty_theirs, root.ch, rig.ch], sj)
@@ -57874,12 +57910,13 @@ fn a_c_program_polls_1000_pipes_at_a_constant_cost() -> Outcome {
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
     let (out_mine, out_theirs) = socket()?;
-    let s = Startup {
-        args: vec![b"ctest".to_vec(), b"pollmany".to_vec()],
-        namespace: vec![(b".".to_vec(), 1)],
-        roles: vec![(Role::Stdout, 0)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"ctest", b"pollmany"],
+        &[],
+        &[(b".", 1)],
+        &[(Role::Stdout, 0)],
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn_in(&bytes, &[out_theirs, dot.ch], j)
@@ -57981,11 +58018,12 @@ fn started_run_in(
     } else {
         sys::handle_close(sig_theirs);
     }
-    let s = Startup {
-        args: args.iter().map(|a| a.to_vec()).collect(),
+    let s = startup_of_vecs(
+        args.iter().map(|a| a.to_vec()).collect(),
+        vec![],
+        vec![],
         roles,
-        ..Startup::default()
-    };
+    );
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     // (a failure anywhere in the run ends both jobs, and so the program and every child it started, closes what the run still held and waits for the teardown: a
     // test that failed and left them alive kept the machine's memory, and every test after it met a full machine. `a_c_program_waits_for_200_children_by_events`
@@ -58066,10 +58104,7 @@ fn a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault() -> Outcome {
     };
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, image_footprint(image)? + 2048)?;
-    let s = Startup {
-        args: vec![b"ctest".to_vec(), b"memlimit".to_vec()],
-        ..Startup::default()
-    };
+    let s = Startup::with(&[b"ctest", b"memlimit"], &[], &[], &[]).unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn_in(&bytes, &[], j).map_err(|e| {
         let mut d = Detail::new();
@@ -58129,10 +58164,7 @@ fn a_c_programs_mmap_is_enomem_at_its_jobs_limit() -> Outcome {
     };
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, image_footprint(image)? + 512)?;
-    let s = Startup {
-        args: vec![b"ctest".to_vec(), b"mapfull".to_vec()],
-        ..Startup::default()
-    };
+    let s = Startup::with(&[b"ctest", b"mapfull"], &[], &[], &[]).unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn_in(&bytes, &[], j).map_err(|e| {
         let mut d = Detail::new();
@@ -58168,10 +58200,7 @@ fn a_c_program_names_its_threads() -> Outcome {
         offset: off,
         len,
     };
-    let s = Startup {
-        args: vec![b"ctest".to_vec(), b"names".to_vec()],
-        ..Startup::default()
-    };
+    let s = Startup::with(&[b"ctest", b"names"], &[], &[], &[]).unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn(&bytes, &[]).map_err(|e| {
         let mut d = Detail::new();
@@ -58395,10 +58424,7 @@ fn partial_munmap_gives_the_pages_back() -> Outcome {
     };
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, image_footprint(image)? + 2048)?;
-    let s = Startup {
-        args: vec![b"ctest".to_vec(), b"trim".to_vec()],
-        ..Startup::default()
-    };
+    let s = Startup::with(&[b"ctest", b"trim"], &[], &[], &[]).unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn_in(&bytes, &[], j).map_err(|e| {
         let mut d = Detail::new();
@@ -58467,15 +58493,13 @@ fn ctest_fork_case_in(
     let tmp = fsroot
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
-    let s = Startup {
-        args: vec![b"ctest".to_vec(), b"fork".to_vec(), which.to_vec()],
-        namespace: vec![
-            (b"/".to_vec(), 0),
-            (b".".to_vec(), 1),
-            (b"/tmp".to_vec(), 2),
-        ],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"ctest", b"fork", which],
+        &[],
+        &[(b"/", 0), (b".", 1), (b"/tmp", 2)],
+        &[],
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn_in(&bytes, &[slash.ch, dot.ch, tmp.ch], j)
@@ -59569,12 +59593,7 @@ fn via_launcher(
         forward.push(slash.ch);
         forward.push(dot.ch);
     }
-    let s = Startup {
-        args,
-        namespace,
-        roles: vec![(Role::Stdout, 0)],
-        ..Startup::default()
-    };
+    let s = startup_of_vecs(args, vec![], namespace, vec![(Role::Stdout, 0)]);
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let (status, proc) = ask_launcher_for(ch, bi, 1, off, len, &bytes, &forward, processes)?;
     ensure_eq!(status, 0, "the launcher started the program");
@@ -59796,11 +59815,13 @@ fn a_shell_call_waits_past_30_seconds_for_its_reply() -> Outcome {
     let root = root_job()?;
     let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let (shell, theirs) = channel()?;
-    let s = Startup {
-        args: vec![b"ctest".to_vec(), b"fork".to_vec(), b"shellwait".to_vec()],
-        roles: vec![(Role::ServiceSpawn, 0)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"ctest", b"fork", b"shellwait"],
+        &[],
+        &[],
+        &[(Role::ServiceSpawn, 0)],
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image.spawn_in(&bytes, &[theirs], j).map_err(|e| {
         let mut d = Detail::new();
@@ -59829,7 +59850,7 @@ fn a_shell_call_waits_past_30_seconds_for_its_reply() -> Outcome {
             alive,
             "the program gave up its call before the shell answered"
         );
-        let m = proto::spawn::encode_reply(txid, 0, 0);
+        let m = proto::spawn::encode_reply(txid, 0, 0).unwrap();
         ensure_eq!(
             rt::service::answer(shell, rd.a3 as u64, &m, &[]).status,
             0,
@@ -59898,12 +59919,13 @@ fn open_posix_fork_cases_match_the_host() -> Outcome {
     let dot = fsroot
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
-    let s = Startup {
-        args: vec![b"ctest".to_vec(), b"pts".to_vec(), b"fork".to_vec()],
-        namespace: vec![(b"/".to_vec(), 1), (b".".to_vec(), 2)],
-        roles: vec![(Role::Stdout, 0)],
-        ..Startup::default()
-    };
+    let s = Startup::with(
+        &[b"ctest", b"pts", b"fork"],
+        &[],
+        &[(b"/", 1), (b".", 2)],
+        &[(Role::Stdout, 0)],
+    )
+    .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let p = image
         .spawn_in(&bytes, &[out_theirs, slash.ch, dot.ch], j)

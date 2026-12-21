@@ -353,6 +353,7 @@ dependencies = [
  "clockmodel",
  "dhcp",
  "doofs",
+ "falloc",
  "fsfmt",
  "http1",
  "ish",
@@ -575,6 +576,8 @@ dependencies = [
 name = "mounts"
 version = "0.1.0"
 dependencies = [
+ "failalloc",
+ "falloc",
  "names",
 ]
 
@@ -641,6 +644,7 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "cfmt",
+ "falloc",
  "fdtable",
  "kcore",
  "libm",
@@ -676,6 +680,10 @@ dependencies = [
 [[package]]
 name = "pcicore"
 version = "0.1.0"
+dependencies = [
+ "failalloc",
+ "falloc",
+]
 
 [[package]]
 name = "pin-project-lite"
@@ -887,6 +895,8 @@ name = "shell-core"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "failalloc",
+ "falloc",
  "proto",
  "svc",
 ]
@@ -968,6 +978,10 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "supervise"
 version = "0.1.0"
+dependencies = [
+ "failalloc",
+ "falloc",
+]
 
 [[package]]
 name = "svc"
@@ -1120,6 +1134,10 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "virtio"
 version = "0.1.0"
+dependencies = [
+ "failalloc",
+ "falloc",
+]
 
 [[package]]
 name = "waitcore"

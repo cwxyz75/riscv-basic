@@ -68,6 +68,7 @@ fn the_error_of_a_refused_open_is_no_memory() {
     assert!(refusals > 0);
 }
 
+#[allow(clippy::type_complexity)]
 fn conn_state(t: &ConnTable<u32>, a: &Accounts) -> (usize, Vec<u64>, (usize, (u32, u32, u32))) {
     (t.len(), t.keys().collect(), books(a))
 }
@@ -126,10 +127,7 @@ fn a_hold_and_a_rehold_are_all_or_nothing() {
     assert_eq!(s.refusals, 0, "{s:?}");
 }
 
-fn dir_state(
-    d: &Directory<u32>,
-    a: &Accounts,
-) -> (usize, usize, usize, (usize, (u32, u32, u32)), bool) {
+fn dir_state(d: &Directory<u32>, a: &Accounts) -> AcctState {
     (
         d.len(),
         d.pending_total(),
@@ -202,7 +200,7 @@ fn an_enqueue_is_all_or_nothing() {
 #[test]
 fn a_view_is_built_whole_or_not_at_all() {
     let s = sweep_eq(
-        || View::all(),
+        View::all,
         |v| v.restrict(&[b"abc", b"de", b"fgh"]).map(|_| ()),
         |v| v.is_all(),
     );
@@ -302,7 +300,7 @@ fn a_wait_queue_entry_is_charged_only_if_it_is_queued() {
 #[test]
 fn a_posted_accept_is_kept_whole_or_not_at_all() {
     let s = sweep_eq(
-        || PostedSet::<u32>::new(),
+        PostedSet::<u32>::new,
         |p| {
             let c = p.fresh_cookie();
             p.insert(c, 5)
@@ -315,7 +313,7 @@ fn a_posted_accept_is_kept_whole_or_not_at_all() {
 #[test]
 fn a_listener_slot_for_deliveries_is_kept_whole_or_not_at_all() {
     let s = sweep_eq(
-        || DeliveryWatch::new(),
+        DeliveryWatch::new,
         |w| {
             if w.reserve_slot() {
                 Ok(())
@@ -336,3 +334,5 @@ fn account_ids_in_a_sweep_stay_distinct() {
     let y = a.open(ROOT, Limits::NONE).unwrap();
     assert_ne!(x, y);
 }
+
+type AcctState = (usize, usize, usize, (usize, (u32, u32, u32)), bool);

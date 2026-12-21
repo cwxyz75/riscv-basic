@@ -83,7 +83,7 @@ mod tests {
     #[test]
     fn requests_and_replies_round_trip() {
         assert_eq!(encode_now(7).unwrap().to_vec(), [7, 0, 0, 0, 1, 0, 0, 0]);
-        assert_eq!(decode_request(&encode_now(7).unwrap().to_vec()), Ok(7));
+        assert_eq!(decode_request(&encode_now(7).unwrap()), Ok(7));
         assert_eq!(decode_request(&[5, 0, 0, 0, 9, 0, 0, 0]), Err(Some(5)));
         assert_eq!(decode_request(&[5, 0, 0, 0, 1, 0, 1, 0]), Err(Some(5)));
         assert_eq!(decode_request(&[1, 2]), Err(None));

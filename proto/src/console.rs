@@ -346,10 +346,7 @@ mod tests {
 
     #[test]
     fn reply_round_trip() {
-        assert_eq!(
-            decode_reply(&encode_reply(5, -3).unwrap().to_vec()),
-            Some((5, -3))
-        );
+        assert_eq!(decode_reply(&encode_reply(5, -3).unwrap()), Some((5, -3)));
         assert_eq!(decode_reply(&[0; 7]), None);
         assert_eq!(decode_reply(&[0; 9]), None);
     }
@@ -365,10 +362,7 @@ mod tests {
             [3, 0, 0, 0, 3, 0, 7, 0]
         );
         assert_eq!(
-            decode(
-                &encode(3, Control::SetMode(mode::CBREAK)).unwrap().to_vec(),
-                0
-            ),
+            decode(&encode(3, Control::SetMode(mode::CBREAK)).unwrap(), 0),
             Ok((3, Control::SetMode(6)))
         );
         assert_eq!(
@@ -400,15 +394,15 @@ mod tests {
             ))
         );
         assert_eq!(
-            decode(&encode(7, Control::GetSize).unwrap().to_vec(), 0),
+            decode(&encode(7, Control::GetSize).unwrap(), 0),
             Ok((7, Control::GetSize))
         );
         assert_eq!(
-            decode(&encode(8, Control::GetMode).unwrap().to_vec(), 0),
+            decode(&encode(8, Control::GetMode).unwrap(), 0),
             Ok((8, Control::GetMode))
         );
         assert_eq!(
-            decode(&encode(9, Control::QuerySize).unwrap().to_vec(), 0),
+            decode(&encode(9, Control::QuerySize).unwrap(), 0),
             Ok((9, Control::QuerySize))
         );
     }
@@ -422,24 +416,20 @@ mod tests {
         );
         assert_eq!(
             decode(
-                &encode(1, Control::SetSize { cols: 0, rows: 5 })
-                    .unwrap()
-                    .to_vec(),
+                &encode(1, Control::SetSize { cols: 0, rows: 5 }).unwrap(),
                 0
             ),
             Err(ControlError::BadOp)
         );
         assert_eq!(
             decode(
-                &encode(1, Control::SetSize { cols: 5, rows: 0 })
-                    .unwrap()
-                    .to_vec(),
+                &encode(1, Control::SetSize { cols: 5, rows: 0 }).unwrap(),
                 0
             ),
             Err(ControlError::BadOp)
         );
         assert_eq!(
-            decode(&encode(1, Control::GetSize).unwrap().to_vec(), 1),
+            decode(&encode(1, Control::GetSize).unwrap(), 1),
             Err(ControlError::BadHandles)
         );
         let full = encode(1, Control::SetSize { cols: 5, rows: 5 })
@@ -511,7 +501,7 @@ mod tests {
             }
         }
         assert_eq!(
-            decode_event(&encode_reply(5, 0).unwrap().to_vec()),
+            decode_event(&encode_reply(5, 0).unwrap()),
             None,
             "a reply is not an event"
         );
