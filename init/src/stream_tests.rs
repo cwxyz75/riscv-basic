@@ -479,7 +479,8 @@ pub fn a_write_that_fails_midway_reports_what_it_wrote() -> Outcome {
         (0, 96),
         "a write short at the end of a VMO that cannot grow"
     );
-    let r = sys::stream_writev(fs, args.as_ptr(), 32);
+    let at_end = [ast::ARGS_V1, iov.as_ptr() as u64, 1, 4096];
+    let r = sys::stream_writev(fs, at_end.as_ptr(), 32);
     ensure_eq!(
         st(r),
         Some(S::InvalidArgs),
