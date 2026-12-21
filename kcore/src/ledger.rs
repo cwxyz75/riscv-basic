@@ -1126,7 +1126,9 @@ impl Ledger {
 
     /// Move `n` of `r` that is charged to `from` onto `to`, in one step that counts no job twice (STR5, OD394): the jobs from `to` up to, **not including**, the lowest job above
     /// both (their common ancestor) are charged, all or nothing and with the limits of those levels, and then the jobs from `from` up to it are credited. The common ancestor and
-    /// everything above it, the machine's commit among them, are not touched (they hold the page before and after), so `charge` then `credit` is not the same: it would count the
+    /// everything above it, the machine's commit among them, are not touched by the direct move (they hold the page before and after; the stocked move's miss-fill charges the receiver's whole chain by a batch,
+    /// as a charge's miss does, so for that moment a charger under a nearly full ancestor can be refused for the batch in flight, which no drain reaches: the move itself is never refused for it, since a
+    /// refused fill goes on to the direct move), so `charge` then `credit` is not the same: it would count the
     /// shared ancestors twice for a moment and refuse a move near a limit that the move does not pass. `Exceeded` when a level below the common ancestor would pass its limit
     /// (after the drain every refusal makes, as `charge`'s), `NoSuchJob` for a job that is not live; nothing changes on an error. The harts' stock is used first, as a charge's
     /// is (`transfer_stocked`: no shared counter is written when the hart's cell covers the move); the counters below the common ancestor are written directly when it does not.

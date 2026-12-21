@@ -705,7 +705,9 @@ pub trait JobsAt {
     fn step_point(&mut self) {}
     /// The ledger's counters for a change that **only moves** a charge between jobs or a use count and changes no frame and no commit (STR5: a store's fault that makes a clean page of a pager's
     /// VMO the storing job's, `Jobs::transfer`; the block of payers' bytes): reached **with no gate** in the kernel, so that a fault takes no `JOBS` for it (OD224 (2), OD231: a fault on
-    /// committed memory takes neither `JOBS` nor `FRAME`). The frame ledger's audit reads the root's totals, which such a change never moves. The default is `ledger()` (the host).
+    /// committed memory takes neither `JOBS` nor `FRAME`). What keeps the frame ledger's audit exact is not that the totals do not move (a stock fill moves the root's pages counter by a batch, a payer
+    /// block's charge its kernel bytes, a release may free a job's record) but that the caller is inside a family's section, **interrupts off**, which the audit's `quiesce` never stops in the middle: call it
+    /// only there. The default is `ledger()` (the host).
     fn counters(&mut self) -> &Jobs {
         self.ledger()
     }
