@@ -271,7 +271,7 @@ Write each test first and watch it fail against STR1's code where it can fail.
    leave ends it.) None of them locks the node of a waiter other than the one involved.
 4. **Suite (QEMU), at one hart:** two tests in `init/src/stream_tests.rs`, sampling the holder's effective priority with `object_get_info`
    THREAD, as `a_low_holder_runs_at_the_third_waiters_priority` does:
-   - `a_waiter_behind_the_first_raised_by_a_donation_raises_the_holder`. H (5) appends 1 MiB. F (5) queues. W (5) holds stream `s`'s seek
+   - `a_waiter_behind_the_first_raised_by_a_donation_raises_the_holder`. H (5) appends 24 MiB (twenty-four 1 MiB buffers of one call: long enough to be seen at one hart; the test's wording, as `a_low_holder_runs_at_the_third_waiters_priority` has it). F (5) queues. W (5) holds stream `s`'s seek
      hold (an `AT_SEEK` append) and queues second. X (40) calls on `s`. **H is seen at 40.**
    - `a_waiter_behind_the_first_raised_by_thread_set_sched_raises_the_holder`. As above with no X: the test raises W to 40 with
      `thread_set_sched` on W's handle. H is seen at 40, and back at 5 once W is set to 5 again before its turn.
@@ -291,8 +291,7 @@ Write each test first and watch it fail against STR1's code where it can fail.
      `OBJ` (`hold.rs:5`): it is under the family's `VMO` (`stream.rs:44-60`, `file.rs:1046`).
    - The **DN1-DN3** row: the graph's nodes are threads and hold nodes; a hold node has base 0 and one out-edge, to its holder.
    - SYSCALLS.md's stream paragraph (`:991`): the same change to "the holder runs at the best priority waiting".
-   - **ABI:** no call's registers, statuses or layout change, so the ABI version does not move. The engineer checks this against
-     SYSCALLS.md's written rule for the version pair, and says so in the PR.
+   - **ABI:** no call's registers, statuses or layout change, so the ABI version does not move for them. The review's leak check adds `debug_stat` 413 (live hold nodes), an additive selector: a minor bump, ABI 27.11 (27.10 went to T389; 27.9 was never used).
 7. **Existing checks stay green:** `hold_model.rs` (its assertions on which thread lends move to the hold node), `donate_model.rs`,
    `donate_concurrency.rs` and its `fault-donate-*` controls, `donate_noalloc.rs` (the hold operations allocate nothing under `PI`),
    `stream_model.rs`, `stream_work.rs`, `stream_allocfail.rs` (which now sweeps the node's allocation too), `record_bytes.rs` (with the

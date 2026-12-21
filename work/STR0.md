@@ -102,7 +102,7 @@ File and line references are to commit 1c1cfc87 (2026-12-20); find the named fun
   - T388 (a tidy with no blocker) starts whenever an engineer slot is free.
 - **`work.py ready`** hides a ticket whose blockers have merged but are not closed yet (they close at the epic's smoke): check the merged PRs as well.
 
-**ABI sequence on the epic.** 27.8 STR6 (merged); 27.9 STR14 (a new `debug_stat` selector, minor). Then each ticket takes its bump when it
+**ABI sequence on the epic.** 27.8 STR6 (merged); 27.10 T389 (merged first); 27.11 STR14 (a new `debug_stat` selector, minor; 27.9 was never used). Then each ticket takes its bump when it
 merges, in landing order: a ticket that changes or removes a meaning takes the next major (N.0, so of STR15 and STR16 the first to merge is
 28.0 and the second N+1.0); a relaxation (a refusal that now succeeds, an argument accepted that was refused) is a minor bump of the major in
 force (the owner, 2026-12-21: T389, STR23); a ticket with no kernel change takes none (T390 if its fix changes no answer, STR17, STR19).

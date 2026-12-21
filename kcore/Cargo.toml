@@ -22,6 +22,8 @@ fault-tables-keep-chain = []
 fault-prio-max-ever = []
 # STR1's negative control (`hold_loom`, loom and shuttle, must fail with it): a release that hands the hold to nobody (the holder lets go, the first waiter is never granted: a lost wake).
 fault-hold-release-wakes-nobody = []
+# STR14's negative control (`hold_prio_loom`, loom and shuttle, must fail with it): a hold node's edge is moved (ended and made again) without a new generation, so a walk in flight along the old edge writes into the old holder.
+fault-hold-node-stale-retarget = []
 # STR6's negative controls (`dirty_wait`, loom and shuttle, must fail with each): a writer looks at the count before it raises the word the credits read (a lost wake), and a wake that wakes every writer
 # whatever came back (the count of wakes exceeds the pages).
 fault-dirty-link-after-look = []

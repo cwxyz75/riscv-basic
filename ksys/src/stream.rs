@@ -94,12 +94,14 @@ fn stream_finish<M: PhysMem>(
     if a[2] > abi::user::TOP {
         return Err(Status::InvalidArgs);
     }
+    // (STR14: the seek hold's node in the donation graph is made before the section that publishes the stream's record, and is the record's from then on)
+    let node = mem.hold_nodes().make().ok_or(Status::NoMemory)?;
     let key = stream_key(
         mem,
         vmo,
         flags,
         a[2],
-        view.then_some(Hold { exec: false, write }),
+        (view.then_some(Hold { exec: false, write }), node),
     )?;
     // (the stream's rights are the ones its flags give: READ and WRITE only as made, INSPECT, and the right to hand it on)
     let rights = (Rights::STREAM.0 & !(Rights::READ.0 | Rights::WRITE.0)) | need;
@@ -143,11 +145,15 @@ fn stream_key<M: PhysMem>(
     vmo: VmoRef,
     flags: u64,
     seek: u64,
-    counted: Option<Hold>,
+    (counted, node): (Option<Hold>, kcore::sched::Tid),
 ) -> Result<u64, Status> {
     let f = mem.fam(vmo);
-    f.vmos.retain(vmo.id).map_err(|_| Status::BadHandle)?;
-    match f.vmos.stream_new(vmo.id, flags as u32, seek) {
+    if f.vmos.retain(vmo.id).is_err() {
+        mem.end();
+        mem.hold_nodes().retire(node);
+        return Err(Status::BadHandle);
+    }
+    match f.vmos.stream_new(vmo.id, flags as u32, seek, node) {
         Ok(k) => {
             // (STR7: counted in the section that makes the stream's record, which only a file VMO has)
             if let Some(h) = counted {
@@ -160,6 +166,8 @@ fn stream_key<M: PhysMem>(
             let f = mem.fam(vmo);
             let _ = f.vmos.release(f.mm, f.jobs, vmo.id);
             mem.end();
+            // (the node was not taken into a record)
+            mem.hold_nodes().retire(node);
             Err(match e {
                 // (no content size: the VMO is ordinary memory a server has not said how long it is)
                 VmoError::NotFile => Status::BadState,
@@ -173,7 +181,7 @@ fn stream_key<M: PhysMem>(
 #[inline(never)]
 fn stream_undo<M: PhysMem>(mem: &mut dyn MemAccess<M>, body: ipc::StreamObj) {
     let f = mem.fam(body.vmo);
-    let _ = f.vmos.stream_remove(body.vmo.id, body.key);
+    let removed = f.vmos.stream_remove(body.vmo.id, body.key);
     if body.view {
         f.vmos.file_out_drop(
             body.vmo.id,
@@ -185,6 +193,12 @@ fn stream_undo<M: PhysMem>(mem: &mut dyn MemAccess<M>, body: ipc::StreamObj) {
     }
     let _ = f.vmos.release(f.mm, f.jobs, body.vmo.id);
     mem.end();
+    // (the record's node goes after the section that took the record out)
+    if let kcore::aspace::StreamRemoved::Gone(node) = removed {
+        if node != 0 {
+            mem.hold_nodes().retire(node);
+        }
+    }
 }
 
 /// The stream a handle names, with no right needed (`stream_seek` and `stream_set_flags` change the stream's own words, which every handle to it shares): BAD_HANDLE, WRONG_TYPE.

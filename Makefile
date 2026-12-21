@@ -474,6 +474,23 @@ os-models-objects-ttab:
 	RUSTFLAGS="--cfg loom" cargo test -p klock --release --test ttab_concurrency --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ttab-free-early was not caught by ttab_concurrency' cargo test -p klock --release --features fault-ttab-free-early --test ttab_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ttab-publish-relaxed was not caught by ttab_concurrency' cargo test -p klock --release --features fault-ttab-publish-relaxed --test ttab_concurrency --target-dir target/neg-loom
+	# STR14: the table of hold nodes (`holdtab_concurrency`: a lookup racing a retire, a slot's reuse by its owner after a remote free) and what a hold lends with walks in flight
+	# (`hold_loom`, `hold_prio_loom`), each under loom and shuttle, with its controls (a node given back without the epoch, a slot reused with the same generation, a release that
+	# wakes nobody, a hold node's edge ended and made again with no new generation)
+	RUSTFLAGS="--cfg loom" cargo test -p klock --release --test holdtab_concurrency --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-holdtab-free-early was not caught by holdtab_concurrency' cargo test -p klock --release --features fault-holdtab-free-early --test holdtab_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-holdtab-reuse-same-generation was not caught by holdtab_concurrency' cargo test -p klock --release --features fault-holdtab-reuse-same-generation --test holdtab_concurrency --target-dir target/neg-loom
+	# (the remote stack's two orders, a release at the push and an acquire at the owner's swap: weak memory, so loom only, as `fault-ttab-publish-relaxed`)
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-holdtab-push-relaxed was not caught by holdtab_concurrency' cargo test -p klock --release --features fault-holdtab-push-relaxed --test holdtab_concurrency --target-dir target/neg-loom
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test hold_loom --test hold_prio_loom --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-hold-release-wakes-nobody was not caught by hold_loom' cargo test -p kcore --release --features fault-hold-release-wakes-nobody --test hold_loom --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-hold-node-stale-retarget was not caught by hold_prio_loom' cargo test -p kcore --release --features fault-hold-node-stale-retarget --test hold_prio_loom --target-dir target/neg-loom
+	RUSTFLAGS="--cfg shuttle" cargo test -p klock --release --test holdtab_concurrency --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-holdtab-free-early was not caught by holdtab_concurrency (shuttle)' cargo test -p klock --release --features fault-holdtab-free-early --test holdtab_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-holdtab-reuse-same-generation was not caught by holdtab_concurrency (shuttle)' cargo test -p klock --release --features fault-holdtab-reuse-same-generation --test holdtab_concurrency --target-dir target/neg-shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test hold_loom --test hold_prio_loom --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-hold-release-wakes-nobody was not caught by hold_loom (shuttle)' cargo test -p kcore --release --features fault-hold-release-wakes-nobody --test hold_loom --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-hold-node-stale-retarget was not caught by hold_prio_loom (shuttle)' cargo test -p kcore --release --features fault-hold-node-stale-retarget --test hold_prio_loom --target-dir target/neg-shuttle
 	# OSP5: creation and the last close with no OBJ0 on several harts (makers and a looker; a hot creation's payer against the close of its job's last handle and a
 	# job_create; lock-free admission beside the full path's admission, creation and promise; a hot creation racing a sweep's start), and its two negative controls
 	# (the payer resolved with no use of the job kept; no room kept for the full path's admissions)
@@ -768,7 +785,7 @@ os-models-shuttle-runs-hot:
 # minutes). Every file in ksys/tests/ and iommucore/tests/ is in exactly one MIRI_KSYS_n or MIRI_IOMMU_n (`make docs-check`
 # refuses a file in none or in two).
 MIRI_KSYS_1 := code_policy grant_calls writeback_wait_calls trap_calls iodomain_calls create_calls exception_calls job_calls job_walk_cost family_walk_cost pager_calls pager_events swap_flush place_anywhere narrow_calls rights_table fence_lend spaceop_lend stale_ends tag_reuse
-MIRI_KSYS_2 := fuzz proc_calls read_commit ipc_calls spawn_calls start_calls vmo_calls wait_calls allocfail aread_calls aread_model
+MIRI_KSYS_2 := hold_node_balance fuzz proc_calls read_commit ipc_calls spawn_calls start_calls vmo_calls wait_calls allocfail aread_calls aread_model
 MIRI_KSYS_3 := iodomain_free_slices collector_model thread_set_model shootdown_model io_frames record_bytes family_calls reclaim_calls nonpaged_calls info_calls proc_table rounds aread_steps aread_concurrency
 MIRI_IOMMU_3 := msi_model vectors accessors sim_bringup store_order
 MIRI_IOMMU_4 := iopt_model queues ddt_model

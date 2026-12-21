@@ -20,6 +20,8 @@ struct W {
     vmos: Vmos,
     jobs: Jobs,
     id: VmoRef,
+    /// The hold nodes the records are given (a host test of the byte calls has no donation graph: `UnlinkedNodes`' numbers, none the same).
+    nodes: kcore::hold::UnlinkedNodes,
 }
 
 impl W {
@@ -42,10 +44,12 @@ impl W {
             vmos,
             jobs,
             id,
+            nodes: Default::default(),
         }
     }
     fn set_size(&mut self, bytes: u64) -> Result<(), VmoError> {
         let mut at = FileAt::NEW;
+        at.set_node(kcore::hold::HoldNodes::make(&mut self.nodes).unwrap());
         loop {
             if self.vmos.set_content_size_step(
                 &mut self.mm,
@@ -152,9 +156,11 @@ fn run(seed: u64, resizable: bool) {
         cap: if resizable { None } else { Some(pages * PAGE) },
     };
     w.set_size(first).unwrap();
+    let n0 = kcore::hold::HoldNodes::make(&mut w.nodes).unwrap();
+    let n1 = kcore::hold::HoldNodes::make(&mut w.nodes).unwrap();
     let keys = [
-        w.vmos.stream_new(w.id.id, 3, 0).unwrap(),
-        w.vmos.stream_new(w.id.id, 3, 0).unwrap(),
+        w.vmos.stream_new(w.id.id, 3, 0, n0).unwrap(),
+        w.vmos.stream_new(w.id.id, 3, 0, n1).unwrap(),
     ];
     for step in 0..300 {
         let ctx = format!("seed {seed} step {step}");
@@ -301,6 +307,7 @@ fn a_write_into_a_reserve_vmo_commits_the_pages_it_covers() {
         vmos,
         jobs,
         id,
+        nodes: Default::default(),
     };
     w.set_size(0).unwrap();
     let (n, at) = w.write(None, &[7u8; 6000]).unwrap();
@@ -403,6 +410,7 @@ fn a_growth_past_the_jobs_pages_is_a_quota_refusal_that_changes_nothing() {
         vmos,
         jobs,
         id,
+        nodes: Default::default(),
     };
     w.set_size(10).unwrap();
     assert_eq!(w.set_size(8 * PAGE), Err(VmoError::Quota));

@@ -32,7 +32,7 @@ impl W {
         let mut vmos = Vmos::new();
         vmos.reserve_one().unwrap();
         let pv = vmos
-            .create_pager_file_in(&mut jobs, job, (7, None), 1, (0, 1), vmos.host_uids(1))
+            .create_pager_file_in(&mut jobs, job, (7, None), 1, (0, 1), vmos.host_uids(1), 0)
             .unwrap();
         W {
             mm: Mm {

@@ -2518,6 +2518,8 @@ pub enum Owed {
     Gone(u64, ObjId),
     /// A file whose last holder outside its maker ended (STR7): the VMO and its maker's object, whose level NO_HOLDERS is to be settled.
     Holders(kcore::aspace::VmoRef, ObjId),
+    /// The hold node of a file record that went with its VMO (STR14), to retire outside every section.
+    Retired(kcore::sched::Tid),
     Dirty(kcore::aspace::DirtyNotice, Option<ObjId>),
     /// A family was queued but nothing is owed now (a notice that was written or shrunk away meanwhile).
     Nothing,
@@ -2527,7 +2529,9 @@ pub enum Owed {
 /// go with it**), else a dirty notice. `None` when no family is queued.
 pub fn pager_take_owed<M: PhysMem>(mem: &mut dyn MemAccess<M>) -> Option<Owed> {
     let f = mem.notices()?;
-    let owed = if let Some((uid, pager)) = f.vmos.take_gone() {
+    let owed = if let Some(node) = f.vmos.take_retired() {
+        Owed::Retired(node)
+    } else if let Some((uid, pager)) = f.vmos.take_gone() {
         Owed::Gone(uid, pager)
     } else if let Some((vmo, maker)) = f.vmos.take_holders() {
         Owed::Holders(vmo, maker)
@@ -2552,6 +2556,7 @@ pub fn pager_tell<M: PhysMem, E: Env + ?Sized>(
     match owed {
         Owed::Gone(uid, pager) => pager_vmo_gone(env, uid, pager),
         Owed::Holders(vmo, maker) => holders_settle(env, mem, vmo, maker),
+        Owed::Retired(node) => mem.hold_nodes().retire(node),
         Owed::Nothing => {}
         Owed::Dirty(n, obj) => {
             let end = obj.and_then(|o| {

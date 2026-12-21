@@ -464,15 +464,13 @@ fn pager_vmo_make<M: PhysMem>(
     pager: (u64, kcore::object::ObjId),
 ) -> Result<VmoRef, Status> {
     let uid = c.mem.uids(1)?;
-    let mut f = c.mem.fresh()?;
+    if a[3] & abi::vmo_flags::FILE != 0 {
+        return file_vmo_with_node(a, c, job, (pager, uid));
+    }
+    let f = c.mem.fresh()?;
     f.vmos.reserve_one()?;
     // (the room for the note of this VMO's going: its free, by any path, never allocates)
     f.vmos.reserve_pager_note()?;
-    if a[3] & abi::vmo_flags::FILE != 0 {
-        // (STR3: a file VMO: the largest size, and the content size `bytes`, made before the VMO so that a refusal makes nothing)
-        let now = c.timer.now;
-        return file_vmo_make(&mut f, (a[1], a[2], a[3]), (pager, job, now), uid);
-    }
     let id = f.vmos.create_pager_in(
         f.jobs,
         a[2] / 4096,
@@ -487,13 +485,49 @@ fn pager_vmo_make<M: PhysMem>(
     Ok(id)
 }
 
+/// `pager_create_vmo`'s file VMO with its record's hold node: the node is made before the section that publishes the record (STR14), and retired if the VMO is not made. A frame of its own (KT13).
+#[inline(never)]
+fn file_vmo_with_node<M: PhysMem>(
+    a: &[u64; 6],
+    c: &mut Ctx<'_, M>,
+    job: kcore::job::JobId,
+    (pager, uid): ((u64, kcore::object::ObjId), u64),
+) -> Result<VmoRef, Status> {
+    let node = c.mem.hold_nodes().make().ok_or(Status::NoMemory)?;
+    let r = file_vmo_in_fresh(a, c, job, (pager, uid), node);
+    if r.is_err() {
+        // (outside every section: the epoch's retire may reclaim)
+        c.mem.end();
+        c.mem.hold_nodes().retire(node);
+    }
+    r
+}
+
+/// `pager_create_vmo`'s file VMO in a fresh family, given the hold node made for its record. A frame of its own (KT13).
+#[inline(never)]
+fn file_vmo_in_fresh<M: PhysMem>(
+    a: &[u64; 6],
+    c: &mut Ctx<'_, M>,
+    job: kcore::job::JobId,
+    (pager, uid): ((u64, kcore::object::ObjId), u64),
+    node: kcore::sched::Tid,
+) -> Result<VmoRef, Status> {
+    let now = c.timer.now;
+    let mut f = c.mem.fresh()?;
+    f.vmos.reserve_one()?;
+    // (the room for the note of this VMO's going: its free, by any path, never allocates)
+    f.vmos.reserve_pager_note()?;
+    // (STR3: a file VMO: the largest size, and the content size `bytes`, made before the VMO so that a refusal makes nothing)
+    file_vmo_make(&mut f, (a[1], a[2], a[3]), (pager, job, now), (uid, node))
+}
+
 /// The file VMO of `pager_create_vmo` (`(key, content size, flags)`), in the fresh family `f` (STR3, STR4: with `TRAP_DIRTY` no page of it goes dirty without the server's grant). A frame of its own (KT13).
 #[inline(never)]
 fn file_vmo_make<M: PhysMem>(
     f: &mut kcore::vmofam::Sec<'_, M>,
     (key, bytes, flags): (u64, u64, u64),
     (pager, job, now): ((u64, kcore::object::ObjId), kcore::job::JobId, u64),
-    uid: u64,
+    (uid, node): (u64, kcore::sched::Tid),
 ) -> Result<VmoRef, Status> {
     let made = f
         .vmos
@@ -504,6 +538,7 @@ fn file_vmo_make<M: PhysMem>(
             key,
             (bytes, now),
             uid,
+            node,
         )
         .map_err(|e| match e {
             kcore::aspace::VmoError::OutOfRange => Status::InvalidArgs,

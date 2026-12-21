@@ -593,6 +593,8 @@ impl JobsAt for Ledger {
 /// How code reaches the families, the ledger and the frames (`MemAccess`): one section at a time, family first. Not `Send`; not kept across a
 /// switch or an access that can fault (a fault takes the same locks). Dropping it ends the section.
 pub struct Session {
+    /// The donation graph's hold nodes (STR14): the kernel's table, reached through a zero-sized handle.
+    nodes: crate::thread::HoldNodeTable,
     open: Option<Open>,
     jobs: Ledger,
     kas: Option<Held<'static, AddressSpace>>,
@@ -634,6 +636,7 @@ impl Session {
 
     fn with(call: bool, with_kas: bool) -> Session {
         Session {
+            nodes: crate::thread::HoldNodeTable,
             open: None,
             jobs: Ledger {
                 gate: None,
@@ -1163,6 +1166,10 @@ impl Session {
 }
 
 impl MemAccess<DirectMap> for Session {
+    fn hold_nodes(&mut self) -> &mut dyn kcore::hold::HoldNodes {
+        &mut self.nodes
+    }
+
     fn fam_keyed(&mut self, r: VmoRef, key: u64) -> Sec<'_, DirectMap> {
         let id = r.id;
         let same = self.open.as_ref().is_some_and(|o| {

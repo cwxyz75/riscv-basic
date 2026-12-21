@@ -68,13 +68,16 @@ fn with_hold<R>(
 #[inline(never)]
 fn acquire(w: Which) -> Got {
     let me = thread::current();
-    let prio = thread::effective_priority_of(me).unwrap_or(0);
-    let node = HoldWaiter::new(me, prio);
+    let node = HoldWaiter::new(me);
+    let mut refused = 0u32;
     let entered = irq::off(|| {
         with_hold(w, |st, q| {
-            thread::pi_op(|g, sink| st.acquire(q, g, WaitList::id_of(&node), me, sink))
+            thread::pi_op(|g, sink| {
+                st.acquire(q, g, WaitList::id_of(&node), me, sink, &mut refused)
+            })
         })
     });
+    count_refused(refused);
     match entered {
         None => return Got::Gone,
         Some(Acquired::Held) => return Got::Held,
@@ -96,6 +99,7 @@ fn acquire(w: Which) -> Got {
         }
     }
     // (leave: a node the hand-over took off is the waiter's own; one still linked is taken off under the family's lock. A hold whose record is gone was abolished, which marked the node)
+    let mut refused = 0u32;
     let left = irq::off(|| {
         with_hold(w, |st, q| {
             // (a node the hold's end took off and marked gone is no longer linked: nothing to leave)
@@ -103,13 +107,16 @@ fn acquire(w: Which) -> Got {
                 return Left::Gone;
             }
             let granted = node.is_granted();
-            if thread::pi_op(|g, sink| st.leave(q, g, WaitList::id_of(&node), granted, sink)) {
+            if thread::pi_op(|g, sink| {
+                st.leave(q, g, WaitList::id_of(&node), granted, sink, &mut refused)
+            }) {
                 Left::Off
             } else {
                 Left::Handed
             }
         })
     });
+    count_refused(refused);
     match left {
         // (still linked, and now off the list)
         Some(Left::Off) => {
@@ -128,6 +135,14 @@ fn acquire(w: Which) -> Got {
     }
 }
 
+/// The lends a hold's operations found the graph refuse (a cycle, a chain too long: `kcore::hold::counted`) are counted as every refused donation is (`DONATIONS_REFUSED`,
+/// SCHED-SMP-SPEC 4.8): the waiter stays queued and is served in its turn.
+fn count_refused(n: u32) {
+    if n != 0 {
+        thread::DONATIONS_REFUSED.fetch_add(u64::from(n), core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// How a waiter's leave found its node.
 enum Left {
     Off,
@@ -139,12 +154,14 @@ enum Left {
 #[inline(never)]
 fn release(w: Which) {
     let me = thread::current();
+    let mut refused = 0u32;
     let next = irq::off(|| {
         with_hold(w, |st, q| {
-            thread::pi_op(|g, sink| st.release(q, g, me, sink))
+            thread::pi_op(|g, sink| st.release(q, g, me, sink, &mut refused))
         })
     })
     .flatten();
+    count_refused(refused);
     if let Some(t) = next {
         super::wake::wake_id(t);
     }
@@ -154,7 +171,7 @@ fn release(w: Which) {
 /// the stream's record leaves the file's map, and the VMO reference the stream held goes back.
 #[inline(never)]
 pub(super) fn stream_destroyed(s: ipc::StreamObj) {
-    loop {
+    let node = loop {
         loop {
             let mut out: [Tid; 16] = [0; 16];
             let n = irq::off(|| {
@@ -170,9 +187,13 @@ pub(super) fn stream_destroyed(s: ipc::StreamObj) {
                 break;
             }
         }
-        if remove_stream(s) {
-            break;
+        if let kcore::aspace::StreamRemoved::Gone(node) = remove_stream(s) {
+            break node;
         }
+    };
+    // (STR14: the record's hold node goes after the section in which the record went out, with no lock held; it was marked gone in the first batch of the abolish)
+    if node != 0 {
+        kcore::hold::HoldNodes::retire(&mut thread::HoldNodeTable, node);
     }
     // (STR7: a stream made from a view gives its share of the file's counts back in the section that gives its reference back)
     crate::vmofam::release_vmo_held(
@@ -184,9 +205,9 @@ pub(super) fn stream_destroyed(s: ipc::StreamObj) {
     );
 }
 
-/// Take stream `s` out of its file: whether it had no waiter left. A frame of its own (KT13).
+/// Take stream `s` out of its file: whether it had no waiter left, and its hold node if so. A frame of its own (KT13).
 #[inline(never)]
-fn remove_stream(s: ipc::StreamObj) -> bool {
+fn remove_stream(s: ipc::StreamObj) -> kcore::aspace::StreamRemoved {
     let mut mem = crate::vmofam::Session::call();
     let gone = mem.fam(s.vmo).vmos.stream_remove(s.vmo.id, s.key);
     mem.end();
@@ -1268,18 +1289,42 @@ fn grant_wake(id: kcore::aspace::VmoRef) {
 /// The steps of [`set_size_call`]. A frame of its own (KT13).
 #[inline(never)]
 fn set_size_steps(id: kcore::aspace::VmoRef, bytes: u64) -> Result<(), Status> {
-    let mut at = FileAt::NEW;
-    let now = thread::now_ns();
-    run_steps(false, |m| {
-        let f = m.mem.fam(id);
-        f.vmos
-            .set_content_size_step(f.mm, f.jobs, id.id, bytes, now, &mut at)
-            .map(|done| done.then_some(()))
-            .map_err(ksys::stream::file_status)
-    })?;
+    // (STR14: the first content size makes the file's record, and the record's append hold needs its node in the donation graph: the section that finds the record to be made says so,
+    // the node is made outside it and the section runs again. A call on a VMO that has its record takes no section for it. A node the steps did not use is retired after them)
+    let cut = set_size_run(id, bytes)?;
     // (STR3: the first section of a cut of a file a pager serves lowered the length at once and took the VMO's hold (`Holder::range`); the pages past the new end go now, in batches under
     // that hold, dirty ones too, with a switch point between two, as a shrink's do. The hold is let go whatever the batches came to, and the waits for pages that are gone end)
-    cut_pages(id, at.cut_range())
+    cut_pages(id, cut)
+}
+
+/// The sections of a content size, with the hold node for a record they may make: the range of pages a cut has still to drop. A frame of its own (KT13: the call's state is large).
+#[inline(never)]
+fn set_size_run(id: kcore::aspace::VmoRef, bytes: u64) -> Result<Option<(u64, u64)>, Status> {
+    let mut at = FileAt::NEW;
+    at.wants_node();
+    let now = thread::now_ns();
+    let r = run_steps(false, |m| {
+        let r = {
+            let f = m.mem.fam(id);
+            f.vmos
+                .set_content_size_step(f.mm, f.jobs, id.id, bytes, now, &mut at)
+                .map(|done| done.then_some(()))
+                .map_err(ksys::stream::file_status)
+        };
+        // (a node asked for is made outside the family's section; the step asked before it changed anything, so a refusal changes nothing)
+        if at.wants_a_node() {
+            m.mem.end();
+            at.provide_node(&mut thread::HoldNodeTable)
+                .map_err(ksys::stream::file_status)?;
+        }
+        r
+    });
+    let unused = at.unused_node();
+    if unused != 0 {
+        kcore::hold::HoldNodes::retire(&mut thread::HoldNodeTable, unused);
+    }
+    r?;
+    Ok(at.cut_range())
 }
 
 /// The batches of a cut (STR3), when the first section began one: the pages `[first, end)` of the file go, the hold is let go whatever came of them. A frame of its own (KT13).

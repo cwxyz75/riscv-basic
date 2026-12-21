@@ -222,7 +222,7 @@ fn pi_slot(tid: Tid, base: Prio) -> Box<PiSlot> {
     unsafe {
         core::ptr::addr_of_mut!((*p).node).write(klock::Spin::new(
             klock::Class::Pi,
-            tid as u32,
+            pi_instance(tid),
             kcore::donate::DonateNode::new(base),
         ));
         core::ptr::addr_of_mut!((*p).side).write(kcore::donate::Side::new(base));
@@ -239,7 +239,7 @@ fn futex_node() -> Box<kcore::futex::FutexNode> {
 
 /// The record's slot is the thread's own from its insert: its id (the lock's instance) and its base priority, set in place before the record is visible.
 fn pi_reset(pi: &mut PiSlot, tid: Tid, base: Prio) {
-    pi.node.set_instance(tid as u32);
+    pi.node.set_instance(pi_instance(tid));
     *pi.node.get_mut() = kcore::donate::DonateNode::new(base);
     pi.side = kcore::donate::Side::new(base);
 }
@@ -826,6 +826,20 @@ pub fn init(boot_prio: Prio) {
     )));
     TAB.store(
         table as *const ThreadTable as *mut ThreadTable,
+        Ordering::Release,
+    );
+    // (STR14: the table of the donation graph's hold nodes: each hart makes its own, room for as many as the objects backstop allows twice over, a file's and a stream's for
+    // every object that could be one)
+    let hold_max = kcore::limits::Backstops::for_ram(
+        crate::kmem::stats().memory_frames.saturating_mul(4096),
+        crate::kstack::max_slots() as usize,
+    )
+    .objects
+    .saturating_mul(2);
+    let hold_table: &'static HoldTable =
+        Box::leak(Box::new(HoldTable::new(harts, hold_max, KernelRetire)));
+    HOLDS.store(
+        hold_table as *const HoldTable as *mut HoldTable,
         Ordering::Release,
     );
     let sched = KSched::over(KRqs {
@@ -2667,7 +2681,119 @@ impl KGraph {
 impl kcore::donate::Graph for KGraph {
     type M = klock::Spin<kcore::donate::DonateNode, crate::lockcheck::Machine>;
     fn slot(&self, tid: Tid) -> Option<&PiSlot> {
+        // (STR14: a tagged id is a hold's node and is found only in the table of hold nodes, by a lookup of its number under the epoch; the thread table never answers for it,
+        // and an id is never a node's address, so a forged one finds nothing)
+        if kcore::donate::is_hold(tid) {
+            return holds()
+                .get(tid & !kcore::donate::HOLD_TAG, &self.pin)
+                .map(|b| &**b);
+        }
         tab().get(tid, &self.pin).map(|r| &*r.pi)
+    }
+}
+
+/// The instance of the `PI` lock of every hold's node (STR14): one reserved number, the highest, so that an edge's two locks, a thread's and a hold's, are taken thread first
+/// (the checker compares instances strictly ascending). Two hold nodes are never locked together, and a thread's instance is [`pi_instance`], which is never this one.
+const HOLD_NODE_INSTANCE: u32 = u32::MAX;
+
+/// The `PI` lock's instance of thread `tid`: the id as a `u32`, **saturated at [`klock::PI_SATURATED_INSTANCE`]**, one below [`HOLD_NODE_INSTANCE`], so that no thread's instance equals a
+/// hold node's whatever the id (thread ids stop at `kcore::sched::MAX_TID`, 2^62 - 1). Monotone in the id: two threads of ids from `u32::MAX - 1` up share the saturated instance, and
+/// the order check accepts that one equality for `PI` (the donation graph orders the pair on the full id).
+const fn pi_instance(tid: Tid) -> u32 {
+    if tid >= klock::PI_SATURATED_INSTANCE as Tid {
+        klock::PI_SATURATED_INSTANCE
+    } else {
+        tid as u32
+    }
+}
+
+/// The table of the donation graph's hold nodes (STR14): `klock::holdtab`, found by an index and a generation in the node's id, read under the epoch with no lock
+/// (`KGraph::slot`), made and retired with **no lock** (a hart's own slots and a remote stack for the slots others free) by `HoldNodeTable::make` and `retire`, which the
+/// calls that make and drop a stream's or a file's record run outside the family's section.
+type HoldTable =
+    klock::holdtab::HoldTab<kcore::fbox::FBox<PiSlot>, crate::lockcheck::Machine, KernelRetire>;
+
+static HOLDS: core::sync::atomic::AtomicPtr<HoldTable> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// The table of hold nodes (set once by `init`).
+#[allow(clippy::expect_used)] // INVARIANT: set by `init` before the first use (boot order)
+fn holds() -> &'static HoldTable {
+    // SAFETY: the pointer is null or came from a leaked `Box<HoldTable>` in `init`, which is never freed.
+    unsafe { HOLDS.load(Ordering::Acquire).as_ref() }.expect("thread::init was not called")
+}
+
+/// Hold nodes made and not retired (`debug_stat`, and the leak baseline of the suite).
+pub fn hold_nodes_live() -> usize {
+    holds().live()
+}
+
+// STR14: a hold's node, as the allocator charges it, is paid by the record it belongs to (`kcore::job::HOLD_NODE_BYTES`, part of `VMO_RECORD_BYTES` and `STREAM_RECORD_BYTES`): its slot
+// in the graph (a box of its own) and its record in the table of nodes, to the byte of the allocator's classes.
+const _: () = assert!(
+    kcore::job::charged_bytes(core::mem::size_of::<PiSlot>() as u64)
+        + kcore::job::charged_bytes(
+            klock::holdtab::node_bytes::<kcore::fbox::FBox<PiSlot>>() as u64
+        )
+        == kcore::job::HOLD_NODE_BYTES
+);
+
+/// The lock and body of a hold node, written to `p` (a frame of its own: KT13).
+///
+/// # Safety
+/// `p` points to room for one such lock, not yet holding a value.
+#[inline(never)]
+unsafe fn hold_write_node(
+    p: *mut klock::Spin<kcore::donate::DonateNode, crate::lockcheck::Machine>,
+) {
+    // SAFETY: the caller's contract.
+    unsafe {
+        p.write(klock::Spin::new(
+            klock::Class::Pi,
+            HOLD_NODE_INSTANCE,
+            kcore::donate::DonateNode::new(0),
+        ));
+    }
+}
+
+/// A hold node's slot (a node with base priority 0 and its one reserved lock instance), made **in place** in a box that can say no (the slot is 432 bytes: built whole by value it
+/// would be on the stack three times over, KT13, and `stream_create` runs on a syscall's stack), or `None` without memory.
+#[inline(never)]
+fn hold_slot() -> Option<kcore::fbox::FBox<PiSlot>> {
+    let mut v: Vec<PiSlot> = Vec::new();
+    v.try_reserve_exact(1).ok()?;
+    let p = v.as_mut_ptr();
+    // SAFETY: `p` points to room for one `PiSlot` (just reserved); each field is written once, through `addr_of_mut!` (no reference to uninitialised memory), by a function of
+    // its own (the node is the large part: a frame each, KT13), and the length is set only when both are.
+    unsafe {
+        hold_write_node(core::ptr::addr_of_mut!((*p).node));
+        core::ptr::addr_of_mut!((*p).side).write(kcore::donate::Side::new(0));
+        v.set_len(1);
+    }
+    let b: Box<[PiSlot; 1]> = v.into_boxed_slice().try_into().ok()?;
+    Some(kcore::fbox::FBox::from_box(b))
+}
+
+/// What the kernel gives `kcore` to make and retire hold nodes (`kcore::hold::HoldNodes`): used outside every section.
+pub struct HoldNodeTable;
+
+impl kcore::hold::HoldNodes for HoldNodeTable {
+    fn make(&mut self) -> Option<Tid> {
+        let slot = hold_slot()?;
+        // (this hart's own slots: no lock, no global counter; the id is the hart, the slot's generation and its index)
+        holds().make(slot).map(kcore::donate::hold_id)
+    }
+
+    fn retire(&mut self, id: Tid) {
+        // (marked gone first: no edge is made to or from it, and a walk that reaches it stops. Its edges were ended by the record's owner)
+        irq::off(|| kcore::donate::leaving(&KGraph::new(), id));
+        // (the slot is emptied and freed; the node goes through the epoch, freed once no walk can stand on it. No lock. In a read section, as a lookup: the slot's node is read to
+        // check its id, and the id is the record's own, ended once)
+        let ended = irq::off(|| {
+            let pin = klock::kdomain::pin();
+            holds().remove(id & !kcore::donate::HOLD_TAG, &pin)
+        });
+        debug_assert!(ended, "a hold node retired that was not live (or twice)");
     }
 }
 
@@ -2675,6 +2801,10 @@ impl kcore::donate::Graph for KGraph {
 /// have moved it since, and its own apply may come before or after this one: each reads the mirror after it wrote, and goes again if it moved, so the last
 /// write is the current value), and a reschedule where one is owed. Interrupts off; no `PI` lock is held (the walk let go of the node before it told).
 fn pi_apply(g: &KGraph, c: kcore::donate::Change) {
+    // (STR14: a hold's node is not a thread: it has no run queue, port filing or futex mark; what it lends reaches the holder by the walk's next step)
+    if kcore::donate::is_hold(c.tid) {
+        return;
+    }
     let mut eff = c.eff;
     loop {
         let _ = sched().set_effective_on(hart(), c.tid, eff);
