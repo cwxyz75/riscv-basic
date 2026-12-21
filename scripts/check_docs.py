@@ -471,7 +471,7 @@ def check_tiers():
         out += check_ci_qemu(wf, read(f".github/workflows/{wf}"), rules)
     if "matrix:" in ci:
         out.append("ci.yml: the merge gate has a build matrix; that belongs in soak.yml")
-    # the commit hook: format, docs check, clippy; never a test or a boot
+    # the commit hook: format, docs check, alloc check (FA2), clippy; never a test or a boot
     try:
         hook = read("scripts/hooks/pre-commit")
     except FileNotFoundError:
@@ -480,10 +480,10 @@ def check_tiers():
     if hook is not None:
         code = "\n".join(l for l in hook.splitlines() if not l.lstrip().startswith("#"))
         if re.search(r"cargo\s+(?:\S+\s+)*test|nextest|miri", code) or BOOTS_RE.search(code):
-            out.append("scripts/hooks/pre-commit runs tests; the commit hook is format, docs check and clippy only (TESTING.md)")
+            out.append("scripts/hooks/pre-commit runs tests; the commit hook is format, docs check, alloc check and clippy only (TESTING.md)")
         for t in re.findall(r"make (?:-\w+ )*([a-z][\w-]*)", code):
-            if t not in ("fmt-check", "docs-check", "lint", "fmt"):
-                out.append(f"scripts/hooks/pre-commit runs `make {t}`; the commit hook is format, docs check and clippy only (TESTING.md)")
+            if t not in ("fmt-check", "docs-check", "alloc-check", "lint", "fmt"):
+                out.append(f"scripts/hooks/pre-commit runs `make {t}`; the commit hook is format, docs check, alloc check and clippy only (TESTING.md)")
     for t in soak:
         names = SOAK_SPLIT.get(t, []) + [t]
         if not any(re.search(rf"(?<![\w-]){re.escape(n)}(?![\w-])", soakyml) for n in names):

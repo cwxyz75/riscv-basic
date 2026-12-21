@@ -15,7 +15,7 @@ DISK_FLAGS    := -global virtio-mmio.force-legacy=false -drive file=$(DISK),if=n
 
 
 .PHONY: os-boot-test-sbi-console os-boot-test-entropy os-boot-test-loadaddr os-latency os-bench os-boot-test-overflow fetch-third-party libc-gap
-.PHONY: os-models-fence-hview os-models-loom-core os-models-loom-waits os-models-loom-observers os-count-neg os-models-ledger os-models-machine os-models-jobs-swap os-models-objects os-models-objects-slots os-models-objects-ptab os-models-objects-inflight os-models-objects-sweep os-ktest-window-neg os-boot-neg-avr6 os-boot-avr2 os-boot-avr3 os-boot-avr45 os-ktest-loader-neg os-ktest-big-threads soak-piece overnight-piece lint-host os-aarch64-check os-models os-models-loom os-models-shuttle os-models-shuttle-controls os-models-host-controls os-models-host-controls-rest os-models-shuttle-runs os-models-shuttle-runs-hot os-models-futex os-models-futex-model os-models-futex-requeue os-models-aread os-models-pager-swap os-models-port-waits os-models-shuttle-controls-2 os-models-host-controls-2 os-models-futex-requeue-2 os-models-aread-host os-models-loom-observers-controls os-models-objects-ttab feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main kernel-fail lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-2 os-ktest-4 os-ktest-4-swap os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg os-ktest-exhaust os-ktest-exhaust-neg os-ktest-counters-end kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b os-boot-test-smoke-c docs-check os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check os-boot-test-smoke-d os-ktest-4-2 os-ktest-4-swap-2 os-ktest-release-2 os-ktest-release-content-2 os-ktest-shuffle-2 os-ktest-small-2
+.PHONY: os-models-fence-hview os-models-loom-core os-models-loom-waits os-models-loom-observers os-count-neg os-models-ledger os-models-machine os-models-jobs-swap os-models-objects os-models-objects-slots os-models-objects-ptab os-models-objects-inflight os-models-objects-sweep os-ktest-window-neg os-boot-neg-avr6 os-boot-avr2 os-boot-avr3 os-boot-avr45 os-ktest-loader-neg os-ktest-big-threads soak-piece overnight-piece lint-host os-aarch64-check os-models os-models-loom os-models-shuttle os-models-shuttle-controls os-models-host-controls os-models-host-controls-rest os-models-shuttle-runs os-models-shuttle-runs-hot os-models-futex os-models-futex-model os-models-futex-requeue os-models-aread os-models-pager-swap os-models-port-waits os-models-shuttle-controls-2 os-models-host-controls-2 os-models-futex-requeue-2 os-models-aread-host os-models-loom-observers-controls os-models-objects-ttab feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main kernel-fail lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-2 os-ktest-4 os-ktest-4-swap os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg os-ktest-exhaust os-ktest-exhaust-neg os-ktest-counters-end kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b os-boot-test-smoke-c docs-check alloc-check os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check os-boot-test-smoke-d os-ktest-4-2 os-ktest-4-swap-2 os-ktest-release-2 os-ktest-release-content-2 os-ktest-shuffle-2 os-ktest-small-2
 
 help:
 	@echo "make test       host tests for the home-computer crates (no QEMU needed)"
@@ -28,7 +28,8 @@ help:
 	@echo "make os-test     OS track: host tests, plus loom and shuttle (os-miri adds Miri)"
 	@echo "make kernel      OS track: build the kernel (with the user programs)"
 	@echo "make os-boot-test OS track: boot the kernel headlessly, check its structured output"
-	@echo "make hooks      install the commit hook (format, docs check, clippy); once per clone"
+	@echo "make hooks      install the commit hook (format, docs check, alloc check, clippy); once per clone"
+	@echo "make alloc-check the daemons' dependency closure links no alloc beyond docs/reference/ALLOC-ALLOW.md (FA2)"
 	@echo "make feature    the feature gate: what CI runs on a pull request into an epic branch (builds only: no tests, no QEMU)"
 	@echo "make check      the epic gate (smoke): what CI runs on a pull request into main"
 
@@ -60,6 +61,8 @@ lint-target:
 	# (user space's clippy is the pinned nightly's: `--no-deps`, so that the crates every build shares are linted once, by the host lint's stable clippy, and a newer nightly's new lints do not
 	# fail them here; rt, oslibc and init, which only user space builds, are linted by the nightly's clippy)
 	scripts/user_cargo.sh clippy --no-deps -p rt -p oslibc -p init -- -D warnings
+	# (FA2: the daemons are a package of their own; the same clippy, from inside `daemons/`)
+	scripts/user_cargo.sh -C daemons clippy --no-deps -p daemons -- -D warnings
 	cd kernel && cargo clippy -- -D warnings
 	# SFU2: the latency trace's code is linted on every pull request too (a stack-frame lint in `latency::report` was found only by hand, KSC1)
 	cd kernel && cargo clippy --features latency-trace --target-dir ../target/clippy-latency -- -D warnings
@@ -1295,6 +1298,8 @@ libc-gap: fetch-third-party
 # Contract-document checks (work item T55): known-stale statements and the decision log's bookkeeping.
 docs-check:
 	python3 scripts/check_docs.py
+	# FA2 (OD422): the check's own self-test (the check itself is the `alloc-check` target: the hook and the feature gate run it)
+	python3 -I scripts/alloc_check.py --self-test
 	# LA2 (OD326 (3)): the take sites of the covered lock classes may not grow (docs/reference/LOCK-ALLOW.md), and the checker's own tests
 	python3 -I scripts/lock_census.py sites
 	python3 -I scripts/lock_census.py --self-test
@@ -1319,7 +1324,7 @@ docs-check:
 build: kernel-main home-kernel
 	python3 scripts/check_vector_codegen.py
 
-# The commit hook (scripts/hooks/pre-commit): format, the docs check and clippy, on every commit; no tests. Once per clone
+# The commit hook (scripts/hooks/pre-commit): format, the docs check, the alloc check and clippy, on every commit; no tests. Once per clone
 # (worktrees share the setting).
 hooks:
 	git config core.hooksPath scripts/hooks
@@ -1330,11 +1335,16 @@ hooks:
 epic-bisect:
 	sh scripts/epic_bisect.sh $(or $(TARGET),os-ktest-4)
 
+# FA2 (OD422, docs/reference/ALLOC-ALLOW.md): the daemons' dependency closure links no alloc, apart from the not-yet list; no third-party crate that
+# the whitelist does not name. Manifests and Cargo.lock only: no build, no network, well under a second. The commit hook, the feature gate and CI's `alloc check` run it.
+alloc-check:
+	python3 -I scripts/alloc_check.py
+
 # Tier 0, the feature gate (OD144, OD405, TESTING.md): what a pull request into an epic branch must pass. Format, the docs check, clippy,
 # and a build of everything with warnings as errors in CI: the host crates' tests (built, not run), the OS kernel with its user programs, the
 # home kernel, the optimised system image, the kernel against the AArch64 stub. No test runs and nothing starts QEMU (the docs check refuses both).
 # CI runs it (the `host` and `build` jobs); it is not a local routine.
-FEATURE_TARGETS := fmt-check docs-check lint compile-tests os-aarch64-check build os-release
+FEATURE_TARGETS := fmt-check docs-check alloc-check lint compile-tests os-aarch64-check build os-release
 feature: $(FEATURE_TARGETS)
 
 # Tier 1, the epic gate (OD144, OD405, TESTING.md): what an epic branch must pass before it merges into main. The feature gate, the host tests and

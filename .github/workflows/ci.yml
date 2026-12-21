@@ -26,6 +26,7 @@ on:
       - '!work/**/*.md'
       - '!*.md'
       - '!home/*.md'
+      - 'docs/reference/ALLOC-ALLOW.md'
       - 'docs/reference/LOCK-ALLOW.md'
       - 'docs/reference/SYSCALLS.md'
   pull_request:
@@ -67,8 +68,13 @@ jobs:
         with:
           fetch-depth: 0  # the append-only check of docs/records compares with origin/main
       - run: python3 scripts/check_docs.py
+      # FA2 (OD422, docs/reference/ALLOC-ALLOW.md): the daemons' closure links no alloc beyond the not-yet list, and holds no third-party crate the whitelist does
+      # not name. Python only (manifests and Cargo.lock), so it never skips: an edit of the list is a documentation change, and it is what the check reads.
+      - name: The alloc check (the daemons' dependency closure)
+        run: make alloc-check
       - run: python3 scripts/work.py check
       - run: python3 scripts/check_docs.py --self-test
+      - run: python3 -I scripts/alloc_check.py --self-test
       - run: python3 scripts/ci_changes.py --self-test
 
   # CI's QEMU (TEST-TOOLS.md, "CI's QEMU"): the release pinned in .github/actions/install-qemu/build-qemu.sh, built from its tarball

@@ -11,14 +11,13 @@ extern crate alloc;
 
 #[path = "../netblob.rs"]
 mod netblob;
-#[path = "../prog.rs"]
-mod prog;
 
 use alloc::format;
 use dhcp::{Action, Client, Lease};
 use proto::startup::Role;
 use rt::fs::Fs;
 use rt::net::{Net, NetError, Udp};
+use rt::startup;
 use rt::sys;
 
 const BLOB_VA: u64 = 0x540_0000;
@@ -77,11 +76,12 @@ fn apply(
 
 #[no_mangle]
 pub fn app_main() -> i32 {
-    let p = match prog::start() {
-        Ok(p) => p,
-        Err(c) => return c,
+    let env = match startup::read() {
+        Ok(e) => e,
+        Err(startup::EnvError::NoMessage) => return startup::EXIT_NO_STARTUP,
+        Err(_) => return startup::EXIT_BAD_STARTUP,
     };
-    let (Some(svc), Some(blob_vmo)) = (p.env.namespace(b"/svc"), p.env.handle(Role::NetConfigBlob))
+    let (Some(svc), Some(blob_vmo)) = (env.namespace(b"/svc"), env.handle(Role::NetConfigBlob))
     else {
         return 3;
     };
