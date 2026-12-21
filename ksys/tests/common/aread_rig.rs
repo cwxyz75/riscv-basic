@@ -152,6 +152,7 @@ impl W {
                 0x5a,
                 (content, 1),
                 self.vmos.host_uids(1),
+                0,
             )
             .unwrap();
         (id.id, self.vmo_handle(id.id, Rights::PAGER_VMO))
@@ -407,6 +408,9 @@ pub struct EndsTheWalk<'a, M: kcore::pagetable::PhysMem> {
 }
 
 impl<M: kcore::pagetable::PhysMem> kcore::vmofam::MemAccess<M> for EndsTheWalk<'_, M> {
+    fn hold_nodes(&mut self) -> &mut dyn kcore::hold::HoldNodes {
+        self.inner.hold_nodes()
+    }
     fn fam_keyed(&mut self, r: kcore::aspace::VmoRef, key: u64) -> kcore::vmofam::Sec<'_, M> {
         self.opened += 1;
         if self.opened == 2 {

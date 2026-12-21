@@ -735,6 +735,7 @@ fn a_vmo_write_into_a_pager_file_is_paid_by_the_callers_job_and_refused_with_quo
             1,
             (4096, 1),
             w.vmos.host_uids(1),
+            0,
         )
         .unwrap();
     assert!(w.vmos.set_writer_pays(pv.id));

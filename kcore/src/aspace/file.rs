@@ -136,6 +136,13 @@ pub struct FileAt {
     seen: u64,
     read: ReadAt,
     n: usize,
+    /// The hold node (STR14) the file record this call may make is given: made by the caller before the section (`HoldNodes::make`), taken by the step that makes the record; one left
+    /// is the caller's to retire. 0: none (a store with no donation graph: the hold lends nothing).
+    node: NodeSlot,
+    /// The caller has no node yet and wants one if the call turns out to make the file's record (`FileAt::wants_node`): the first size sets `needs_node` and answers `Ok(false)` (the
+    /// section's budget ended in effect), the caller makes the node outside the section and calls again. A call that has the file's record already never asks.
+    node_on_demand: bool,
+    needs_node: bool,
     /// The pager refused the growth the write asked for (STR2): the write takes what the limit holds and ends short, where it would otherwise ask again.
     denied: bool,
     /// The range a refused section asked a grant for, in pages (the frame of a section is budgeted: 8 bytes, not 16): the limit it found, and the end of the whole write rounded up
@@ -160,6 +167,17 @@ impl core::fmt::Debug for FileAt {
     }
 }
 
+/// The hold node a call may give the file record it makes (see `FileAt::node`).
+#[derive(Clone, Copy, Debug)]
+struct NodeSlot(crate::sched::Tid);
+
+impl NodeSlot {
+    /// Take the node out (0 afterwards).
+    fn take(&mut self) -> crate::sched::Tid {
+        core::mem::take(&mut self.0)
+    }
+}
+
 impl FileAt {
     /// A call that has not begun.
     pub const NEW: FileAt = FileAt {
@@ -173,11 +191,49 @@ impl FileAt {
         read: ReadAt::NEW,
         n: usize::MAX,
         denied: false,
+        node: NodeSlot(0),
+        node_on_demand: false,
+        needs_node: false,
         need: (0, 0),
         more: 0,
         view: false,
         actor: 0,
     };
+
+    /// Set by the caller before the first section: a call whose first content size, if it is one, gives its file record the hold node `node` (STR14).
+    pub fn set_node(&mut self, node: crate::sched::Tid) {
+        self.node = NodeSlot(node);
+    }
+
+    /// Set by the caller instead of [`FileAt::set_node`]: it makes the node only if the call needs one (the first content size of a VMO that has no record), when the step has
+    /// said so ([`FileAt::take_needs_node`]); every other call takes no section for it (STR14).
+    pub fn wants_node(&mut self) {
+        self.node_on_demand = true;
+    }
+
+    /// The step that found the file's record to be made, with no node to give it, answered `Ok(false)` for the node: true once (the caller makes it, `set_node`, and calls again).
+    pub fn take_needs_node(&mut self) -> bool {
+        core::mem::take(&mut self.needs_node)
+    }
+
+    /// Whether the last section asked for a node (not yet taken: [`FileAt::provide_node`] takes it).
+    pub fn wants_a_node(&self) -> bool {
+        self.needs_node
+    }
+
+    /// After a section that answered `Ok(false)`: if it asked for a node ([`FileAt::take_needs_node`]), make one with `nodes` (outside every section) and give it to the call;
+    /// `NoMemory` if there is none (nothing was changed: the step asked before it did anything). The kernel's `set_size_run` and the host tests' driver both call this.
+    pub fn provide_node(&mut self, nodes: &mut dyn crate::hold::HoldNodes) -> Result<(), VmoError> {
+        if self.take_needs_node() {
+            self.node = NodeSlot(nodes.make().ok_or(VmoError::NoMemory)?);
+        }
+        Ok(())
+    }
+
+    /// The hold node the call was given and the step did not use (the caller retires it), or 0.
+    pub fn unused_node(&self) -> crate::sched::Tid {
+        self.node.0
+    }
 
     /// The range of bytes the section that answered `NeedGrant` asks the pager to allow: from the limit it found to the end of the whole write, rounded up to a page.
     pub fn grant_need(&self) -> (u64, u64) {
@@ -313,6 +369,28 @@ impl Vmos {
         self.range_begin(jobs, id, old, old, Some(new)).map(|_| ())
     }
 
+    /// The first content size: the file's record (a frame of its own, KT13).
+    #[inline(never)]
+    fn first_size(
+        &mut self,
+        id: u64,
+        bytes: u64,
+        now: u64,
+        at: &mut FileAt,
+    ) -> Result<bool, VmoError> {
+        // (STR7: the room for the note this file's last outside holder's end leaves, made before the record: a hold's end never allocates)
+        self.reserve_file_note()?;
+        // (the node is the record's only once the record is stored: until then it stays in `at`, and whatever refuses leaves it with the caller, who retires it)
+        let rec = new_file(bytes, now, at.node.0)?;
+        let Some(mut v) = Self::vmo_in(&mut self.slots, id) else {
+            return Err(VmoError::Gone);
+        };
+        v.file = Some(rec);
+        at.node.take();
+        self.file_recs = self.file_recs.saturating_add(1);
+        Ok(true)
+    }
+
     /// One section of `vmo_set_content_size(id, bytes)`: `Ok(true)` when the size is set, `Ok(false)` when the section's budget ended (call again, with the same `at`).
     /// The first size a VMO is given **adopts what the VMO holds** (a server writes a file's bytes, then says how long it is): nothing is zeroed. A later growth zeroes
     /// what the old end left, in this section (`NeedPager`: the page holding the old end is out on swap, and the need is posted).
@@ -326,6 +404,12 @@ impl Vmos {
         at: &mut FileAt,
     ) -> Result<bool, VmoError> {
         self.file_check(id)?;
+        // (STR14: a first size with no node to give the record asks for one **before anything changes**: the caller makes it outside the section, and a refusal for memory (NO_MEMORY)
+        // leaves the VMO as it was, its size too)
+        if at.node_on_demand && at.node.0 == 0 && self.file_content(id).is_none() {
+            at.needs_node = true;
+            return Ok(false);
+        }
         let pager = self.is_file_pager(id);
         // (STR3: a cut's drop of pages is under way: the length does not move, up or down, until it ends, or a growth would show pages the cut has still to drop, or a later slice
         // would drop pages the growth wrote. The caller waits for the hold's end as for any hold of the VMO)
@@ -334,14 +418,7 @@ impl Vmos {
         }
         self.file_room(jobs, id, bytes)?;
         let Some(old) = self.file_content(id).map(|c| c.0) else {
-            // (STR7: the room for the note this file's last outside holder's end leaves, made before the record: a hold's end never allocates)
-            self.reserve_file_note()?;
-            let rec = new_file(bytes, now)?;
-            if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
-                v.file = Some(rec);
-                self.file_recs = self.file_recs.saturating_add(1);
-            }
-            return Ok(true);
+            return self.first_size(id, bytes, now, at);
         };
         if pager && bytes < old {
             return self.cut_begin(mm, jobs, id, (old, bytes), now, at);
@@ -963,9 +1040,16 @@ impl Vmos {
         Ok(f.limit)
     }
 
-    /// A new stream over VMO `id`, which has a content size (`NotFile` if not): its key. `flags` are `abi::stream`'s; the seek offset starts at `seek`. `NoMemory`, nothing made.
-    pub fn stream_new(&mut self, id: u64, flags: u32, seek: u64) -> Result<u64, VmoError> {
-        let rec = new_stream(flags, seek)?;
+    /// A new stream over VMO `id`, which has a content size (`NotFile` if not): its key. `flags` are `abi::stream`'s; the seek offset starts at `seek`; `node` is the seek hold's node in the
+    /// donation graph (made by the caller before the section, [`crate::hold::HoldNodes::make`]; on an error it is the caller's to retire). `NoMemory`, nothing made.
+    pub fn stream_new(
+        &mut self,
+        id: u64,
+        flags: u32,
+        seek: u64,
+        node: crate::sched::Tid,
+    ) -> Result<u64, VmoError> {
+        let rec = new_stream(flags, seek, node)?;
         let mut v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
         let f = v.file.as_deref_mut().ok_or(VmoError::NotFile)?;
         let key = f.next_key;
@@ -1055,26 +1139,40 @@ impl Vmos {
         Some(f(st, head))
     }
 
-    /// Take stream `key` out of the file (its object is destroyed): `true` if it had no waiter left (the caller drained them with `HoldState::abolish` first; a stream
-    /// with waiters stays, and the caller drains again). Never allocates.
-    pub fn stream_remove(&mut self, id: u64, key: u64) -> bool {
+    /// Take stream `key` out of the file (its object is destroyed): [`StreamRemoved::Waiting`] if it has waiters left (the caller drained them with `HoldState::abolish` first; the
+    /// stream stays, and the caller drains again), else the stream's hold node, which is the caller's to retire **after** the section (`HoldNodes::retire`). Never allocates.
+    pub fn stream_remove(&mut self, id: u64, key: u64) -> StreamRemoved {
         let Some(mut v) = Self::vmo_in(&mut self.slots, id) else {
-            return true;
+            return StreamRemoved::Gone(0);
         };
         let Some(f) = v.file.as_deref_mut() else {
-            return true;
+            return StreamRemoved::Gone(0);
         };
         if f.streams.get(&key).is_some_and(|s| s.hold.st.waiting() > 0) {
-            return false;
+            return StreamRemoved::Waiting;
         }
+        let node = f.streams.get(&key).map_or(0, |s| s.hold.st.node());
         f.streams.remove(&key);
-        true
+        StreamRemoved::Gone(node)
     }
+}
+
+/// What taking a stream out of its file came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamRemoved {
+    /// Threads still wait for the stream's hold: it stays.
+    Waiting,
+    /// The stream is out of the file (or was not there): its hold node, to retire (0: none).
+    Gone(crate::sched::Tid),
 }
 
 /// A file record with content size `content`, built in the box's own room (the value is large: it is made once the room is had and not carried through the caller's frame, KT13).
 #[inline(never)]
-pub(super) fn new_file(content: u64, now: u64) -> Result<crate::fbox::FBox<FileRec>, VmoError> {
+pub(super) fn new_file(
+    content: u64,
+    now: u64,
+    node: crate::sched::Tid,
+) -> Result<crate::fbox::FBox<FileRec>, VmoError> {
     crate::fbox::FBox::try_new_with(move || FileRec {
         content,
         limit: u64::MAX,
@@ -1083,7 +1181,7 @@ pub(super) fn new_file(content: u64, now: u64) -> Result<crate::fbox::FBox<FileR
         writer_pays: false,
         modified_ns: now,
         gen: 0,
-        append: crate::hold::HoldRec::new(),
+        append: crate::hold::HoldRec::new(node),
         streams: crate::fmap::FMap::default(),
         next_key: 1,
         server: None,
@@ -1097,11 +1195,15 @@ pub(super) fn new_file(content: u64, now: u64) -> Result<crate::fbox::FBox<FileR
 
 /// A stream record, built in its box's room as [`new_file`]'s is.
 #[inline(never)]
-fn new_stream(flags: u32, seek: u64) -> Result<crate::fbox::FBox<StreamRec>, VmoError> {
+fn new_stream(
+    flags: u32,
+    seek: u64,
+    node: crate::sched::Tid,
+) -> Result<crate::fbox::FBox<StreamRec>, VmoError> {
     crate::fbox::FBox::try_new_with(move || StreamRec {
         flags,
         seek,
-        hold: crate::hold::HoldRec::new(),
+        hold: crate::hold::HoldRec::new(node),
     })
     .map_err(|_| VmoError::NoMemory)
 }
@@ -1114,7 +1216,31 @@ impl Vmos {
         let want = (self.file_recs as usize).saturating_add(1);
         self.released
             .try_reserve_exact(want)
+            .map_err(|_| VmoError::NoMemory)?;
+        self.retired
+            .try_reserve_exact(want)
             .map_err(|_| VmoError::NoMemory)
+    }
+
+    /// The hold node of a file record that went is left to be retired by the memory worker after the family's section (`take_retired`). The room is there (`reserve_file_note`).
+    pub(super) fn node_retired(&mut self, node: crate::sched::Tid) {
+        if node == 0 {
+            return;
+        }
+        if self.retired.len() == self.retired.capacity() && self.retired.try_reserve(1).is_err() {
+            // (not reached in the kernel: the file's record made the room; a node whose room was not made leaks, which is a bounded loss of one record's node)
+            debug_assert!(
+                false,
+                "a file's hold node has no room to be retired: its record made it"
+            );
+            return;
+        }
+        self.retired.push(node);
+    }
+
+    /// The next hold node of a file record that went, to retire after the family's section (`HoldNodes::retire`).
+    pub fn take_retired(&mut self) -> Option<crate::sched::Tid> {
+        self.retired.pop()
     }
 
     /// The file's counts of VMO `id`: (`outside`, `exec_out`, `write_out`), `None` for a VMO that is gone or has no content size.

@@ -96,7 +96,7 @@ fn world() -> W {
     vmos.reserve_one().unwrap();
     let uid = vmos.host_uids(1);
     let v = vmos
-        .create_pager_file_in(&mut jobs, who[0], (pid, Some(pobj)), KEY, (PAGE, 1), uid)
+        .create_pager_file_in(&mut jobs, who[0], (pid, Some(pobj)), KEY, (PAGE, 1), uid, 0)
         .unwrap();
     assert!(vmos.set_writer_pays(v.id));
     let src = vmos.create(&mut jobs, 1).id;

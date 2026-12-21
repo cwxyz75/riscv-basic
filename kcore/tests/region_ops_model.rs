@@ -902,6 +902,9 @@ struct Probe<'a> {
 }
 
 impl kcore::vmofam::MemAccess<FakeMem> for Probe<'_> {
+    fn hold_nodes(&mut self) -> &mut dyn kcore::hold::HoldNodes {
+        self.inner.hold_nodes()
+    }
     fn fam_keyed(&mut self, r: kcore::aspace::VmoRef, key: u64) -> kcore::vmofam::Sec<'_, FakeMem> {
         let switch = self.last != Some(r.id);
         self.last = Some(r.id);

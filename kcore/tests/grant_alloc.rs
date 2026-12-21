@@ -68,7 +68,15 @@ fn a_trapped_grant_that_cannot_build_its_leaf_grants_nothing_and_charges_nothing
     let j = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     vmos.reserve_one().unwrap();
     let id = vmos
-        .create_pager_file_in(&mut jobs, j, (7, None), 1, (8 * 4096, 1), vmos.host_uids(1))
+        .create_pager_file_in(
+            &mut jobs,
+            j,
+            (7, None),
+            1,
+            (8 * 4096, 1),
+            vmos.host_uids(1),
+            0,
+        )
         .unwrap()
         .id;
     assert!(vmos.set_trap_dirty(id));

@@ -1161,6 +1161,8 @@ fn view_counter(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
         406 => Some(kcore::swap::entry_state()),
         // (OLF3) the preemption points between two slices of the teardowns' handle drains since boot
         379 => Some(super::lifecycle::DRAIN_POINTS.load(Ordering::Relaxed)),
+        // (STR14) 413: the hold nodes of the donation graph made and not retired (a file's append hold, a stream's seek hold: one each, made with the record and retired after it)
+        413 => Some(crate::thread::hold_nodes_live() as u64),
         // (KLIM8, T278) 387: the processes on their way out that the leak report lists now (one line each)
         387 => Some(super::dying::listed() as u64),
         // (KLIM8) 388: the most processes on the dying record at once; 389: the processes recorded since boot

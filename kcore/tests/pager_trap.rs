@@ -55,6 +55,7 @@ fn build(pages: u64, mapped: bool) -> W {
             0x77,
             (pages * PAGE, 3),
             vmos.host_uids(1),
+            0,
         )
         .unwrap();
     assert!(vmos.set_trap_dirty(pv.id));

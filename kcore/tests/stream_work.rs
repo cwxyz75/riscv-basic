@@ -17,6 +17,7 @@ struct W {
     vmos: Vmos,
     jobs: Jobs,
     id: VmoRef,
+    nodes: kcore::hold::UnlinkedNodes,
 }
 
 fn world() -> W {
@@ -36,8 +37,10 @@ fn world() -> W {
         vmos,
         jobs,
         id,
+        nodes: Default::default(),
     };
     let mut at = FileAt::NEW;
+    at.set_node(kcore::hold::HoldNodes::make(&mut w.nodes).unwrap());
     while !w
         .vmos
         .set_content_size_step(&mut w.mm, &mut w.jobs, id.id, 0, 1, &mut at)
@@ -104,7 +107,10 @@ fn a_streams_calls_do_not_depend_on_how_many_streams_the_vmo_has() {
     for streams in [1usize, 10_000] {
         let mut w = world();
         let keys: Vec<u64> = (0..streams)
-            .map(|_| w.vmos.stream_new(w.id.id, 3, 0).unwrap())
+            .map(|_| {
+                let node = kcore::hold::HoldNodes::make(&mut w.nodes).unwrap();
+                w.vmos.stream_new(w.id.id, 3, 0, node).unwrap()
+            })
             .collect();
         let mid = keys[keys.len() / 2];
         let before = kcore::fmap::visits();
@@ -143,12 +149,14 @@ fn the_last_close_of_a_files_holders_does_not_depend_on_how_many_files_there_are
             db: FrameDb::new(4000, 200_000),
             mem: FakeMem::default(),
         };
+        let mut nodes = kcore::hold::UnlinkedNodes::default();
         let mut make = |vmos: &mut Vmos, n: u64| -> VmoRef {
             vmos.reserve_one().unwrap();
             let id = vmos
                 .create_in(&mut jobs, 1, job, vmos.host_uids(1))
                 .unwrap();
             let mut at = FileAt::NEW;
+            at.set_node(kcore::hold::HoldNodes::make(&mut nodes).unwrap());
             while !vmos
                 .set_content_size_step(&mut mm, &mut jobs, id.id, 0, 1, &mut at)
                 .unwrap()

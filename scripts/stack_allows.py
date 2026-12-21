@@ -31,6 +31,9 @@ BOOT = {
     # IOL5: the route table and the identity table, made once at boot (`aia::init`; the tests' worlds), and their audits (the host tests' oracles, built only with `count-visits`)
     # AVR1: the pager index's whole-structure check, a host test's oracle (behind `std-cells`, which the kernel never turns on)
     ("kcore/src/pager.rs", "check"),
+    # STR14: the store of VMO families, made once at boot (`Vmos` is by value in it), and the host graph's hold node, built for a test (a slot on the stack, then moved to the heap)
+    ("kcore/src/vmofam.rs", "with_index_bits"),
+    ("kcore/src/donate.rs", "try_make_hold"),
     ("kcore/src/iovec.rs", "new"),
     ("kcore/src/iovec.rs", "audit"),
     ("kcore/src/msiid.rs", "with_routes"),
