@@ -75,7 +75,8 @@ File and line references are to commit 1c1cfc87 (2026-12-20); find the named fun
 | STR13 | Real `fcntl` and `flock` locks | STR9 |
 | STR14 | Kernel: a hold is a node of the donation graph, so a queued waiter's change of priority reaches its holder (D23 rule B, OD444) | STR1 |
 | STR15 | Kernel: the file maker is claimed explicitly (a FILE VMO's handle from creation, `vmo_create_maker` for an ordinary VMO and for adoption); `vmo_set_content_size` claims nothing | — |
-| STR17 | The client makes its own stream: `OPEN`, `CLONE` and `GETVMO` answer a duplicate of a view the server keeps per file (memfsd, procd); the holders' charge to the file's account goes | STR9, STR12, STR15 |
+| STR16 | Kernel: a file's gap pages are the kernel's zeros. A watermark per file and a mark per page the pager holds above it; no request for a hole, no stale bytes after a cut | STR6 |
+| STR17 | The client makes its own stream: `OPEN`, `CLONE` and `GETVMO` answer a duplicate of a view the server keeps per file (memfsd, procd), and the per-holder charge to the file's account goes | STR9, STR12, STR15 |
 
 **Order.** STR1, then STR2, STR3 and STR7 in parallel with STR8; STR4, STR5, STR6 in turn. STR9 lands before fsd, so the stream calls meet
 real programs before the dirty trap exists.
