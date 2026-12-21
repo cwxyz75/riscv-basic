@@ -25,6 +25,10 @@ HOST_COVERS = {
     ("pager_attach_grants", "NO_MEMORY"): "host:kcore/tests/grant_alloc.rs::an_attach_that_cannot_make_its_note_room_changes_nothing",
     ("vmo_read_result", "ACCESS_DENIED"): "host:ksys/tests/aread_calls.rs::a_request_handle_without_read_is_access_denied_and_the_rights_are_wait_and_read",
     ("vmo_read_result", "NO_MEMORY"): "host:ksys/tests/allocfail.rs::every_failing_allocation_is_reported_as_no_memory_and_leaves_the_state_clean",
+    # STR1: the records and the growth of the content size's calls are failed in turn on the host (the kernel's heap for a transfer's vector is out of its reach); QUOTA of a growth
+    ("stream_create", "NO_MEMORY"): "host:kcore/tests/stream_allocfail.rs::a_stream_is_made_or_refused_with_nothing_changed",
+    ("vmo_set_content_size", "NO_MEMORY"): "host:kcore/tests/stream_allocfail.rs::the_first_content_size_is_made_or_refused_with_nothing_changed",
+    ("stream_writev", "NO_MEMORY"): "host:kcore/tests/stream_allocfail.rs::a_growing_write_is_made_or_refused_with_nothing_changed",
 }
 
 

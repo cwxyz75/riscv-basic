@@ -25,6 +25,9 @@ pub struct FileRec {
     pub(super) granter: Option<PagerTag>,
     /// When the content last changed, on the monotonic clock in nanoseconds.
     pub modified_ns: u64,
+    /// Bumped at every change of `content` (wrapping): a call's cursor over a gap is for one value of it, so a shrink and a regrowth to the same size between two sections
+    /// throws the cursor away (`FileAt::gap_for`).
+    pub gen: u64,
     /// The append hold (`kcore::hold`): one writer at a time advances the end.
     pub append: crate::hold::HoldRec,
     /// The streams made over the VMO, by key: each one's seek offset, append flag and seek hold (`StreamRec`), in the family's heap under the family's lock, so that a thread
@@ -67,7 +70,7 @@ pub struct FileAt {
     committed: bool,
     anchor: u64,
     gap: u64,
-    /// The content size the gap's cursor and the tail's plan were made for: another one (a shrink between two sections) throws them away.
+    /// The generation of the content (`FileRec::gen`) the gap's cursor and the tail's plan were made for: another one (a shrink between two sections) throws them away.
     seen: u64,
     read: ReadAt,
     n: usize,
@@ -133,13 +136,13 @@ impl FileAt {
         self.seen = u64::MAX;
     }
 
-    /// The gap's cursor and the tail's plans are for content size `content`: if they were made for another, begin them again.
-    fn gap_for(&mut self, content: u64) {
-        if self.seen != content {
+    /// The gap's cursor and the tail's plans are for generation `gen` of the content: if they were made for another, begin them again.
+    fn gap_for(&mut self, gen: u64) {
+        if self.seen != gen {
             self.plan = PlanAt::NEW;
             self.tail = PlanAt::NEW;
             self.gap = 0;
-            self.seen = content;
+            self.seen = gen;
         }
     }
 }
@@ -157,6 +160,13 @@ impl Vmos {
         })
     }
 
+    /// The generation of VMO `id`'s content (0 for a VMO with none).
+    fn file_gen(&self, id: u64) -> u64 {
+        self.vmo(id)
+            .and_then(|v| v.file.as_deref())
+            .map_or(0, |f| f.gen)
+    }
+
     /// Does VMO `id` have a content size?
     pub fn has_file(&self, id: u64) -> bool {
         self.vmo(id).is_some_and(|v| v.file.is_some())
@@ -169,6 +179,11 @@ impl Vmos {
             return Err(VmoError::Device);
         }
         if v.kind != VmoKind::Plain || v.pager.is_some() || v.large || v.hidden {
+            return Err(VmoError::NotFile);
+        }
+        // (a RESERVE child's window onto a parent is credited page by page when it is cut, which a content size does not do; and a pager above the VMO would keep a hold across
+        // another process's page: neither is a file)
+        if v.pager_above || (v.reserve && v.parent.is_some()) {
             return Err(VmoError::NotFile);
         }
         if v.read_only {
@@ -236,6 +251,7 @@ impl Vmos {
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
             if let Some(f) = v.file.as_deref_mut() {
                 f.content = bytes;
+                f.gen = f.gen.wrapping_add(1);
                 f.modified_ns = now;
                 // (the server's own growth asks nobody: it raises the limit with it, ST4)
                 if f.granter.is_some() {
@@ -258,7 +274,7 @@ impl Vmos {
         (from, to): (u64, u64),
         at: &mut FileAt,
     ) -> Result<bool, VmoError> {
-        at.gap_for(from);
+        at.gap_for(self.file_gen(id));
         // (a tail the parent shows and the VMO does not hold: written zero through the ordinary write, which copies the page, before the frame-wise zeroing below)
         let tail_page = from / PAGE_SIZE;
         if from % PAGE_SIZE != 0 && self.shows_parent_at(id, tail_page) {
@@ -491,7 +507,7 @@ impl Vmos {
     ) -> Result<Option<(usize, u64)>, VmoError> {
         let n = data.len();
         if off > content {
-            at.gap_for(content);
+            at.gap_for(self.file_gen(id));
         }
         // (the tail the old end left, when the write begins past it: a page out on swap is waited for, one the parent shows is written zero, before the write's plan)
         if off > content && !self.tail_ready(mm, jobs, id, (content, off), at)? {
@@ -527,6 +543,7 @@ impl Vmos {
                 }
                 if let Some(f) = v.file.as_deref_mut() {
                     f.content = f.content.max(end);
+                    f.gen = f.gen.wrapping_add(1);
                     f.modified_ns = now;
                 }
             }
@@ -839,6 +856,7 @@ fn new_file(content: u64, now: u64) -> Result<crate::fbox::FBox<FileRec>, VmoErr
         limit: u64::MAX,
         granter: None,
         modified_ns: now,
+        gen: 0,
         append: crate::hold::HoldRec::new(),
         streams: crate::fmap::FMap::default(),
         next_key: 1,

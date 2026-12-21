@@ -479,7 +479,8 @@ pub fn a_write_that_fails_midway_reports_what_it_wrote() -> Outcome {
         (0, 96),
         "a write short at the end of a VMO that cannot grow"
     );
-    let r = sys::stream_writev(fs, args.as_ptr(), 32);
+    let at_end = [ast::ARGS_V1, iov.as_ptr() as u64, 1, 4096];
+    let r = sys::stream_writev(fs, at_end.as_ptr(), 32);
     ensure_eq!(
         st(r),
         Some(S::InvalidArgs),
@@ -721,19 +722,19 @@ pub fn an_appender_whose_source_page_never_comes_stops_nobody() -> Outcome {
 
 static PRIO_DONE: AtomicU32 = AtomicU32::new(0);
 
-/// The holder: priority 5, one append of 8 MiB (eight buffers of the same 1 MiB).
+/// The holder: priority 5, one append of 24 MiB (twenty-four buffers of the same 1 MiB: long enough to be seen at one hart).
 extern "C" fn low_holder(_: usize) -> ! {
     let _ = sys::thread_set_sched(0, 5, 0);
     let s = APP_STREAM.load(Ordering::SeqCst);
     let buf = APP_BUF.load(Ordering::SeqCst);
-    let mut iov = [0u64; 16];
-    for i in 0..8 {
+    let mut iov = [0u64; 48];
+    for i in 0..24 {
         iov[2 * i] = buf;
         iov[2 * i + 1] = 1 << 20;
     }
-    let args = [ast::ARGS_V1, iov.as_ptr() as u64, 8, 0];
+    let args = [ast::ARGS_V1, iov.as_ptr() as u64, 24, 0];
     let r = sys::stream_writev(s, args.as_ptr(), 32);
-    if r.status != 0 || r.a1 != 8 << 20 {
+    if r.status != 0 || r.a1 != 24 << 20 {
         APP_ERR.store(1, Ordering::SeqCst);
     }
     PRIO_DONE.store(1, Ordering::SeqCst);
@@ -760,6 +761,8 @@ extern "C" fn waiter(_: usize) -> ! {
 /// A holder at priority 5 runs at the priority of the best of three waiters (10, 15 and 40, the best the third to come): the lend goes through the first waiter's one edge at the best
 /// priority waiting, and the holder is seen at 40 while the others wait.
 pub fn a_low_holder_runs_at_the_third_waiters_priority() -> Outcome {
+    // (above every waiter, so that at one hart the sampling goes on while the holder runs)
+    let _ = sys::thread_set_sched(0, 60, 0);
     let v = file(1, true, 0)?;
     APP_BUF.store(buf_map(1 << 20, b'L')? as u64, Ordering::SeqCst);
     APP_ERR.store(0, Ordering::SeqCst);
@@ -792,6 +795,7 @@ pub fn a_low_holder_runs_at_the_third_waiters_priority() -> Outcome {
         wait_signal(t, sig::TERMINATED, 60_000, "a waiter ended")?;
         sys::handle_close(t);
     }
+    let _ = sys::thread_set_sched(0, 10, 0);
     ensure_eq!(APP_ERR.load(Ordering::SeqCst), 0, "a call failed");
     ensure!(
         peak >= 40,
@@ -1195,5 +1199,123 @@ pub fn a_thousand_small_appends_inside_one_grant_send_one_request() -> Outcome {
     for h in [s, v, pager, ch] {
         sys::handle_close(h);
     }
+    Ok(())
+}
+
+/// QUOTA at the stream calls: a stream's record is charged to the job it names, and a resizable VMO's growth to the job the VMO was made in; each refusal changes nothing
+/// (`stream_create`, `stream_writev` and `vmo_set_content_size`).
+pub fn a_stream_refusal_for_quota_changes_nothing() -> Outcome {
+    let root = root_job()?;
+    // (a job with room for the VMO and its first content size, measured in one without a limit, and not 16 bytes more)
+    let scratch = job(root, u64::MAX, u64::MAX, 64)?;
+    let probe = ok(
+        sys::vmo_create_flags(1, scratch, rt::abi::vmo_flags::RESIZABLE),
+        "a VMO in the scratch job",
+    )?
+    .a1 as u64;
+    ok(sys::vmo_set_content_size(probe, 0), "its content size")?;
+    let used = job_use(scratch, R::KernelBytes)?.0;
+    let tight = job_kb(root, u64::MAX, u64::MAX, 64, used + 16)?;
+    let v = ok(
+        sys::vmo_create_flags(1, tight, rt::abi::vmo_flags::RESIZABLE),
+        "a VMO in the tight job",
+    )?
+    .a1 as u64;
+    ok(sys::vmo_set_content_size(v, 0), "its content size")?;
+    ensure_eq!(
+        st(sys::stream_create(v, ast::READ | ast::WRITE, 0, tight)),
+        Some(S::Quota),
+        "a stream the job cannot pay for"
+    );
+    // (a job with two pages: the VMO is one, and a growth to three is refused)
+    let two = job_kb(root, u64::MAX, u64::MAX, 2, u64::MAX)?;
+    let g = ok(
+        sys::vmo_create_flags(1, two, rt::abi::vmo_flags::RESIZABLE),
+        "a VMO in the two-page job",
+    )?
+    .a1 as u64;
+    ok(sys::vmo_set_content_size(g, 10), "its content size")?;
+    ensure_eq!(
+        st(sys::vmo_set_content_size(g, 3 * 4096)),
+        Some(S::Quota),
+        "a growth the job cannot pay for"
+    );
+    let s = stream(g, ast::READ | ast::WRITE)?;
+    let buf = buf_map(3 * 4096, 7)?;
+    let iov = [buf as u64, 3 * 4096u64];
+    let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, 0];
+    ensure_eq!(
+        st(sys::stream_writev(s, args.as_ptr(), 32)),
+        Some(S::Quota),
+        "a write that must grow the VMO past its job's pages"
+    );
+    ensure_eq!(end_of(s)?, 10, "nothing was written");
+    Ok(())
+}
+
+/// A read that waits for the stream's seek hold and is interrupted answers INTERRUPTED with nothing moved, and the hold goes on to the next reader.
+pub fn a_read_waiting_for_the_seek_hold_is_interrupted() -> Outcome {
+    // (inside the test, so that the suite's table of calls and statuses reads the reader with it)
+    static RD_ERR: AtomicU32 = AtomicU32::new(0);
+    static RD_INTR: AtomicU32 = AtomicU32::new(0);
+
+    // Read 256 KiB from the stream's own offset, again and again from the start.
+    extern "C" fn reads_big(_: usize) -> ! {
+        let s = APP_STREAM.load(Ordering::SeqCst);
+        let buf = APP_BUF.load(Ordering::SeqCst);
+        for _ in 0..24 {
+            sys::stream_seek(s, ast::SEEK_SET, 0);
+            let iov = [buf, 256 * 1024u64];
+            let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, AT];
+            match st(sys::stream_readv(s, args.as_ptr(), 32)) {
+                Some(S::Ok) => {}
+                Some(S::Interrupted) => {
+                    RD_INTR.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => RD_ERR.store(1, Ordering::SeqCst),
+            }
+        }
+        sys::thread_exit(0)
+    }
+
+    let v = file(64, false, 256 * 1024)?;
+    APP_BUF.store(buf_map(256 * 1024, 0)? as u64, Ordering::SeqCst);
+    APP_STREAM.store(stream(v, ast::READ)?, Ordering::SeqCst);
+    RD_ERR.store(0, Ordering::SeqCst);
+    RD_INTR.store(0, Ordering::SeqCst);
+    let mut ts = [0u64; 3];
+    for t in ts.iter_mut() {
+        *t = new_thread(reads_big, 0)?;
+    }
+    for _ in 0..200 {
+        for &t in &ts {
+            sys::thread_interrupt(t);
+        }
+        nap(1)?;
+    }
+    for &t in &ts {
+        wait_signal(t, sig::TERMINATED, 60_000, "a reader ended")?;
+        sys::handle_close(t);
+    }
+    ensure_eq!(
+        RD_ERR.load(Ordering::SeqCst),
+        0,
+        "a read answered a status other than OK or INTERRUPTED"
+    );
+    ensure!(
+        RD_INTR.load(Ordering::SeqCst) > 0,
+        "no read was interrupted while it waited for the hold"
+    );
+    let s = APP_STREAM.load(Ordering::SeqCst);
+    let buf = APP_BUF.load(Ordering::SeqCst);
+    sys::stream_seek(s, ast::SEEK_SET, 0);
+    let iov = [buf, 4096u64];
+    let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, AT];
+    let r = sys::stream_readv(s, args.as_ptr(), 32);
+    ensure_eq!(
+        (r.status, r.a1),
+        (0, 4096),
+        "the hold is free after the interrupts"
+    );
     Ok(())
 }

@@ -68558,6 +68558,14 @@ pub fn app_main() -> i32 {
             stream_tests::a_thousand_small_appends_inside_one_grant_send_one_request,
         ),
         (
+            "a_stream_refusal_for_quota_changes_nothing",
+            stream_tests::a_stream_refusal_for_quota_changes_nothing,
+        ),
+        (
+            "a_read_waiting_for_the_seek_hold_is_interrupted",
+            stream_tests::a_read_waiting_for_the_seek_hold_is_interrupted,
+        ),
+        (
             "a_read_request_ends_with_a_shrunk_vmo",
             a_read_request_ends_with_a_shrunk_vmo,
         ),

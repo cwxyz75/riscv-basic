@@ -330,3 +330,87 @@ fn a_shrink_between_the_sections_of_a_gap_leaves_no_old_byte_to_reappear() {
     assert!(got[..PAGE as usize].iter().all(|&b| b == 0xaa));
     assert!(got[PAGE as usize..].iter().all(|&b| b == 0));
 }
+
+#[test]
+fn a_shrink_and_a_regrowth_to_the_same_size_between_the_sections_of_a_gap_leaves_no_old_byte() {
+    // (a growth from `a` whose gap is cleared over several sections, and between two of them the size goes up, bytes are stored past `a`, and it comes back to `a`: the content size is
+    // `a` again, and only the generation says the cursor is stale)
+    let a = 10 * PAGE;
+    let mut w = W::new(100, true);
+    w.vmos
+        .write(
+            &mut w.mm,
+            &mut w.jobs,
+            w.id.id,
+            0,
+            &vec![0xaa; 100 * PAGE as usize],
+        )
+        .unwrap();
+    w.set_size(a).unwrap();
+    let mut at = FileAt::NEW;
+    let done = w
+        .vmos
+        .set_content_size_step(&mut w.mm, &mut w.jobs, w.id.id, 100 * PAGE, 7, &mut at)
+        .unwrap();
+    assert!(!done, "the gap is more than a section's budget");
+    w.set_size(30 * PAGE).unwrap();
+    w.vmos
+        .write(
+            &mut w.mm,
+            &mut w.jobs,
+            w.id.id,
+            a,
+            &vec![0xbb; 20 * PAGE as usize],
+        )
+        .unwrap();
+    w.set_size(a).unwrap();
+    while !w
+        .vmos
+        .set_content_size_step(&mut w.mm, &mut w.jobs, w.id.id, 100 * PAGE, 7, &mut at)
+        .unwrap()
+    {}
+    let got = w.read(0, 100 * PAGE as usize);
+    assert!(got[..a as usize].iter().all(|&b| b == 0xaa));
+    assert!(
+        got[a as usize..].iter().all(|&b| b == 0),
+        "the bytes stored past the old end while the growth was under way read as zeros"
+    );
+}
+
+#[test]
+fn a_growth_past_the_jobs_pages_is_a_quota_refusal_that_changes_nothing() {
+    let mut jobs = Jobs::new();
+    let job = jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                pages: 3,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    let mut vmos = Vmos::new();
+    vmos.reserve_one().unwrap();
+    let id = vmos
+        .create_in(&mut jobs, 1, job, vmos.host_uids(1))
+        .unwrap();
+    vmos.set_resizable(id.id);
+    let mut w = W {
+        mm: Mm {
+            db: FrameDb::new(4000, 60_000),
+            mem: FakeMem::default(),
+        },
+        vmos,
+        jobs,
+        id,
+    };
+    w.set_size(10).unwrap();
+    assert_eq!(w.set_size(8 * PAGE), Err(VmoError::Quota));
+    assert_eq!(
+        w.write(Some(0), &vec![1u8; 8 * PAGE as usize]).unwrap_err(),
+        VmoError::Quota
+    );
+    assert_eq!(w.vmos.file_content(w.id.id).map(|c| c.0), Some(10));
+    // (what fits is still written)
+    assert_eq!(w.write(Some(0), &[1u8; 100]).unwrap().0, 100);
+}
