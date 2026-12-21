@@ -402,7 +402,7 @@ impl Procd {
                 let mut n = 0;
                 if let Some(from) = proto::procfs::static_from(&names, cookie) {
                     for name in &names[from..] {
-                        match file::push_entry(&mut out, page_bytes, false, false, name) {
+                        match file::push_entry(&mut out, page_bytes, false, false, 0, name) {
                             Err(_) => return None,
                             Ok(false) => break,
                             Ok(true) => n += 1,
@@ -729,6 +729,9 @@ impl Procd {
                     mode: if t.is_dir() { 0o555 } else { 0o444 },
                     uid: file::ABSENT,
                     gid: file::ABSENT,
+                    // (this server's nodes carry no id: a client names them by path)
+                    ino: 0,
+                    dev: 0,
                 };
                 self.send(rq, txid, 0, 0, &info.to_bytes());
             }

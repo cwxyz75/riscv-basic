@@ -432,6 +432,7 @@ unsafe fn build(
     if r.status != 0 {
         return Err(aborted(mem_errno(r.status)));
     }
+    crate::fd::fork_release();
     Ok(pid)
 }
 

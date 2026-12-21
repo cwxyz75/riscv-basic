@@ -5,6 +5,6 @@
 #define LOCK_EX 2
 #define LOCK_NB 4
 #define LOCK_UN 8
-/* Advisory locks do nothing here: the file servers do not share a file between programs with a lock (always succeeds). */
+/* Whole-file locks held by the open file description (a dup, a fork child and a started program share it); EWOULDBLOCK with LOCK_NB, EINTR from a signal. */
 int flock(int fd, int operation);
 #endif

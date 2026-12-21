@@ -830,6 +830,8 @@ int rwlock_test(void);
 #define RUN_RWLOCK(argc, argv) ((argc) > 1 && strcmp((argv)[1], "rwlock") == 0)
 int files_test(const char *dir);
 #define RUN_FILES(argc, argv) ((argc) > 1 && strcmp((argv)[1], "files") == 0)
+int locks_test(const char *which, const char *dir);
+#define RUN_LOCKS(argc, argv) ((argc) > 2 && strcmp((argv)[1], "locks") == 0)
 int stdstreams_test(void);
 #define RUN_STDSTREAMS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "stdstreams") == 0)
 int onecall_test(const char *dir);
@@ -887,6 +889,8 @@ static int rwlock_test(void) { return 0; }
 #define RUN_RWLOCK(argc, argv) 0
 static int files_test(const char *dir) { (void)dir; return 0; }
 #define RUN_FILES(argc, argv) 0
+static int locks_test(const char *which, const char *dir) { (void)which; (void)dir; return 0; }
+#define RUN_LOCKS(argc, argv) 0
 static int stdstreams_test(void) { return 0; }
 #define RUN_STDSTREAMS(argc, argv) 0
 static int onecall_test(const char *dir) { (void)dir; return 0; }
@@ -973,6 +977,7 @@ int main(int argc, char **argv) {
     if (RUN_LIMITS(argc, argv)) return limits_test(argc, argv);
     if (RUN_RWLOCK(argc, argv)) return rwlock_test();
     if (RUN_FILES(argc, argv)) return files_test(argc > 2 ? argv[2] : "/tmp");
+    if (RUN_LOCKS(argc, argv)) return locks_test(argv[2], argc > 3 ? argv[3] : "/tmp");
     if (RUN_ONECALL(argc, argv)) return onecall_test(argv[2]);
     if (RUN_ARGS(argc, argv)) return args_test(argc, argv);
     if (RUN_CHILDREN(argc, argv)) return children_test(argc, argv);

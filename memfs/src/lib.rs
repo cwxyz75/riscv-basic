@@ -2340,6 +2340,17 @@ impl<S: Store> Fs<S> {
         max: usize,
         mut visit: impl FnMut(&'a [u8], Kind) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        self.read_dir_visit_ids(dir, after, max, |name, kind, _| visit(name, kind))
+    }
+
+    /// [`Fs::read_dir_visit`] that also gives each entry's node.
+    pub fn read_dir_visit_ids<'a>(
+        &'a self,
+        dir: NodeId,
+        after: Option<&[u8]>,
+        max: usize,
+        mut visit: impl FnMut(&'a [u8], Kind, NodeId) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let Data::Dir(m) = &self.node(dir)?.data else {
             return Err(Error::NotDirectory);
         };
@@ -2348,12 +2359,12 @@ impl<S: Store> Fs<S> {
                 let range = m
                     .range::<[u8], _>((core::ops::Bound::Excluded(a), core::ops::Bound::Unbounded));
                 for (name, id) in range.take(max) {
-                    visit(name, self.kind(*id)?)?;
+                    visit(name, self.kind(*id)?, *id)?;
                 }
             }
             None => {
                 for (name, id) in m.iter().take(max) {
-                    visit(name, self.kind(*id)?)?;
+                    visit(name, self.kind(*id)?, *id)?;
                 }
             }
         }

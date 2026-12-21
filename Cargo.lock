@@ -266,12 +266,21 @@ name = "fdtable"
 version = "0.1.0"
 
 [[package]]
+name = "filelock"
+version = "0.1.0"
+dependencies = [
+ "failalloc",
+ "falloc",
+]
+
+[[package]]
 name = "fileserver"
 version = "0.1.0"
 dependencies = [
  "abi",
  "failalloc",
  "falloc",
+ "filelock",
  "memfs",
  "proto",
  "rt",

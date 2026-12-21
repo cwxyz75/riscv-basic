@@ -629,6 +629,20 @@ impl<D: Device> Fs<D> {
         after: Option<&[u8]>,
         max: usize,
     ) -> R<Vec<(Vec<u8>, Kind)>> {
+        Ok(self
+            .read_dir_ids(dir, after, max)?
+            .into_iter()
+            .map(|(name, kind, _)| (name, kind))
+            .collect())
+    }
+
+    /// [`Fs::read_dir`], each entry with its node (the id `stat` says).
+    pub fn read_dir_ids(
+        &mut self,
+        dir: NodeId,
+        after: Option<&[u8]>,
+        max: usize,
+    ) -> R<Vec<(Vec<u8>, Kind, NodeId)>> {
         if self.inode(dir)?.kind != Kind::Dir {
             return Err(Error::NotDirectory.into());
         }
@@ -646,7 +660,7 @@ impl<D: Device> Fs<D> {
         let mut out = Vec::new();
         for (k, v) in ents {
             let child = u64_of(&v)?;
-            out.push((k[9..].to_vec(), self.inode(child)?.kind));
+            out.push((k[9..].to_vec(), self.inode(child)?.kind, child));
         }
         Ok(out)
     }
