@@ -192,6 +192,10 @@ impl JobsAt for SecJobs<'_> {
         self.inner.ledger()
     }
 
+    fn counters(&mut self) -> &Jobs {
+        self.inner.counters()
+    }
+
     fn heads(&self) -> &crate::jobhead::JobHeads {
         self.inner.heads()
     }

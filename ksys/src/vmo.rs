@@ -427,11 +427,15 @@ fn pager_create_vmo<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     let file = a[3] & abi::vmo_flags::FILE != 0;
     if (!file && (a[2] == 0 || !a[2].is_multiple_of(4096)))
         || a[2] > abi::user::TOP
-        || a[3] & !(abi::vmo_flags::RESIZABLE | abi::vmo_flags::FILE | abi::vmo_flags::TRAP_DIRTY)
+        || a[3]
+            & !(abi::vmo_flags::RESIZABLE
+                | abi::vmo_flags::FILE
+                | abi::vmo_flags::TRAP_DIRTY
+                | abi::vmo_flags::WRITER_PAYS)
             != 0
         || (file && a[3] & abi::vmo_flags::RESIZABLE != 0)
         // (STR4: TRAP_DIRTY is a flag of a file VMO)
-        || (!file && a[3] & abi::vmo_flags::TRAP_DIRTY != 0)
+        || (!file && a[3] & (abi::vmo_flags::TRAP_DIRTY | abi::vmo_flags::WRITER_PAYS) != 0)
     {
         return fail(Status::InvalidArgs);
     }
@@ -508,6 +512,10 @@ fn file_vmo_make<M: PhysMem>(
     // (STR4: a page of this VMO goes dirty only with the server's grant)
     if flags & abi::vmo_flags::TRAP_DIRTY != 0 {
         f.vmos.set_trap_dirty(made.id);
+    }
+    // (STR5: the writer of a page pays for it only in a VMO made with the flag)
+    if flags & abi::vmo_flags::WRITER_PAYS != 0 {
+        f.vmos.set_writer_pays(made.id);
     }
     Ok(made)
 }
@@ -794,7 +802,7 @@ fn vmo_rw_in<M: PhysMem>(
     if writing {
         let data = copy_from_user_in(aspace, mem, buf, len)?;
         write_claim(mem, id, job)?;
-        vmo_write_bytes(mem, id, offset, &data, view)
+        vmo_write_bytes(mem, id, offset, &data, (view, job))
     } else {
         vmo_read_out((aspace, mem), id, (offset, buf, len))
     }
@@ -827,13 +835,15 @@ fn vmo_write_bytes<M: PhysMem>(
     id: VmoRef,
     offset: u64,
     data: &[u8],
-    view: bool,
+    (view, job): (bool, JobId),
 ) -> Result<(), Status> {
     // (the plan of the write is sliced, VID4: a slice that spends its budget ends the section, and the next opens by the VmoRef; the apply is one section, and its effect is
     // what an unsliced write at that moment would have done)
     let mut at = kcore::aspace::PlanAt::NEW;
     // (STR4: through a view of a trapped VMO the apply finds each page dirty or granted, or refuses with the need of the grant)
     at.set_trap(view);
+    // (STR5: the caller's job pays for the pages of a pager's VMO the write makes dirty)
+    at.set_actor(job);
     loop {
         let f = mem.fam(id);
         if f.vmos

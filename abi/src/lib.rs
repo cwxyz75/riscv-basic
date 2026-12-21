@@ -544,6 +544,11 @@ pub mod vmo_flags {
     /// of the VMO (a stream or `vmo_write`), a store through a mapping and a kernel copy into one wait for the grant, which the first use spends; the server's own writes through the handle `pager_create_vmo` returned
     /// need none. A failed grant ends the write short or fails it, and a mapped store is an exception of kind PAGER. `futex_lock_pi` of a shared word in such a VMO is NOT_SUPPORTED.
     pub const TRAP_DIRTY: u64 = 16;
+    /// `pager_create_vmo` only, with FILE (STR5, OD394, ABI 27.7): **the writer pays**. A page of the VMO that a process of another job than the VMO's makes (a write that grows the file) or
+    /// dirties (a write through a view, a store through a mapping, a kernel copy) is charged to that process's job and not to the VMO's (the server's), and goes back to the VMO's job when
+    /// the page is clean again (`pager_writeback_done`, whose second result register `a2` counts the pages it could not give back). A writer with no room is refused QUOTA. Without the
+    /// flag the VMO's job pays for every page, as before 27.7.
+    pub const WRITER_PAYS: u64 = 32;
 }
 
 /// Flags for `vmo_create_child` (its fifth argument, MM8): exactly one of SNAPSHOT and PRIVATE, and PRIVATE may carry WRITABLE.
@@ -1140,7 +1145,8 @@ pub mod signals {
     pub const RESUMED: u32 = 1 << 7;
     /// A job has no process left in it or in any job below it, and the teardown of every one that was there has credited what it was
     /// charged (level: falls when a process is created in the job or below it; T308, OD214). Signal bits are per object kind: this one is
-    /// a job's.
+    /// a job's. **It does not say that the job's page usage is gone** (STR5, OD394: the writer pays): the pages of a pager's file VMO that a process of the job
+    /// dirtied stay charged to the job until the server writes them back or drops them, and may outlive the job's processes.
     pub const NO_PROCESSES: u32 = 1 << 8;
     /// A memory-pressure object's level (T320, OD236 (4)): exactly one of the three is set, the level the machine's free memory is at. Signal bits are
     /// per object kind: these are a pressure object's.

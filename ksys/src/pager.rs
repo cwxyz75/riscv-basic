@@ -2328,27 +2328,59 @@ pub fn pager_writeback_start<M: PhysMem>(
 }
 
 /// `pager_writeback_done(pager, vmo, offset, length) -> pages` (T317; Zircon's `ZX_PAGER_OP_WRITEBACK_END`): every page of the window still in
-/// transit is clean. A page written since the begin is dirty and stays so. Returns how many became clean.
+/// transit is clean. A page written since the begin is dirty and stays so. Returns how many became clean (`pager_writeback_done_counts` also says how many are unpaid, STR5).
 pub fn pager_writeback_done<M: PhysMem>(
     us: &mut UserState,
     mem: &mut dyn MemAccess<M>,
     me: u64,
     a: [u64; 6],
 ) -> Result<u64, Status> {
-    pager_writeback_done_in(Caller::of(us, me)?, mem, a)
+    pager_writeback_done_in(Caller::of(us, me)?, mem, a).map(|(cleaned, _)| cleaned)
 }
 
-/// `pager_writeback_done` over a call's caller (OMM3: no `OBJ0`).
+/// `pager_writeback_done` over a call's caller (OMM3: no `OBJ0`): the pages that became clean and the pages that are clean and still a writer's (STR5: the charge of a clean page returns to
+/// the VMO's job, and a job with no room leaves the page with the job that dirtied it, counted here, for the pager to drop). The window is worked **in pieces of at most
+/// `kcore::aspace::REPAY_PAGES` pages, each in a section of its own** (KW1: the moves of a charge are made for each page, and the lock is let go between the pieces). A piece that meets the
+/// walk of a `pager_writeback_begin` (`Busy`) ends the call with the refusal and the whole call is made again by the caller; what an earlier piece did stays done, and its counts are not
+/// part of the answer then, which is then the counts of the pages the second attempt made clean or found unpaid.
 pub fn pager_writeback_done_in<M: PhysMem>(
     caller: Caller<'_>,
     mem: &mut dyn MemAccess<M>,
     a: [u64; 6],
-) -> Result<u64, Status> {
+) -> Result<(u64, u64), Status> {
     let (_, vmo, first, count) = range(caller, mem, &a)?;
-    mem.fam(vmo)
+    let (mut cleaned, mut unpaid, mut at) = (0u64, 0u64, 0u64);
+    while at < count {
+        let n = count.saturating_sub(at).min(kcore::aspace::REPAY_PAGES);
+        let (c, u) = writeback_done_piece(mem, vmo, (first.saturating_add(at), n))?;
+        cleaned = cleaned.saturating_add(c);
+        unpaid = unpaid.saturating_add(u);
+        at = at.saturating_add(n);
+        if at < count {
+            mem.end();
+        }
+    }
+    Ok((cleaned, unpaid))
+}
+
+/// One piece of `pager_writeback_done_in`'s window, in one section: the pages still in transit made clean, and the charge of the clean ones that a writer pays for given back to the
+/// VMO's job (`Vmos::writeback_repay`). A frame of its own (KT13).
+#[inline(never)]
+fn writeback_done_piece<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    vmo: kcore::aspace::VmoRef,
+    (page, n): (u64, u64),
+) -> Result<(u64, u64), Status> {
+    let f = mem.fam(vmo);
+    let cleaned = f
         .vmos
-        .writeback_done(vmo.id, first, count)
-        .map_err(map_vmo_error)
+        .writeback_done(vmo.id, page, n)
+        .map_err(map_vmo_error)?;
+    let unpaid = f
+        .vmos
+        .writeback_repay(f.jobs, vmo.id, page, n)
+        .map_err(map_vmo_error)?;
+    Ok((cleaned, unpaid))
 }
 
 /// Tell the pagers whose VMOs went dirty (T317): for each VMO that owes a notice, a request of kind WRITEBACK on its pager's channel: the VMO's key,

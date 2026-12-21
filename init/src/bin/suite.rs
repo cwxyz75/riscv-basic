@@ -69230,6 +69230,38 @@ pub fn app_main() -> i32 {
             stream_tests::a_vmo_write_through_a_view_waits_for_the_servers_grant,
         ),
         (
+            "a_writer_pays_for_the_pages_it_dirties",
+            stream_tests::a_writer_pays_for_the_pages_it_dirties,
+        ),
+        (
+            "a_second_writer_of_a_dirty_page_pays_nothing",
+            stream_tests::a_second_writer_of_a_dirty_page_pays_nothing,
+        ),
+        (
+            "a_clean_page_is_the_servers_again",
+            stream_tests::a_clean_page_is_the_servers_again,
+        ),
+        (
+            "a_server_at_its_limit_leaves_clean_pages_with_their_payer_and_drops_them",
+            stream_tests::a_server_at_its_limit_leaves_clean_pages_with_their_payer_and_drops_them,
+        ),
+        (
+            "a_dead_writers_pages_are_credited_when_they_are_written_back",
+            stream_tests::a_dead_writers_pages_are_credited_when_they_are_written_back,
+        ),
+        (
+            "an_unpaid_page_dirtied_by_a_second_job_leaves_the_first",
+            stream_tests::an_unpaid_page_dirtied_by_a_second_job_leaves_the_first,
+        ),
+        (
+            "a_file_without_writer_pays_stays_the_servers_to_pay",
+            stream_tests::a_file_without_writer_pays_stays_the_servers_to_pay,
+        ),
+        (
+            "a_store_through_a_mapping_is_paid_by_the_storing_job",
+            stream_tests::a_store_through_a_mapping_is_paid_by_the_storing_job,
+        ),
+        (
             "a_grant_ahead_of_many_pages_is_one_call_and_lets_writes_through",
             stream_tests::a_grant_ahead_of_many_pages_is_one_call_and_lets_writes_through,
         ),

@@ -144,11 +144,12 @@ impl Entry {
 
 /// A leaf's 64 slots, all `NONE`, or `None` when there is no memory (nothing is allocated then). The room is reserved exactly, so the box is
 /// the vector's own allocation (no shrink, which could not fail softly).
-fn new_slots() -> Option<alloc::boxed::Box<[u64]>> {
+fn new_slots() -> Option<alloc::boxed::Box<[u64; CHUNK as usize]>> {
     let mut v: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
     v.try_reserve_exact(CHUNK as usize).ok()?;
     v.resize(CHUNK as usize, NONE);
-    Some(v.into_boxed_slice())
+    // (the box of a slice of exactly 64 is the array's: no copy, and a thin pointer, so that a leaf with its block of payers is the 56 bytes it was, STR5)
+    alloc::boxed::Box::<[u64; CHUNK as usize]>::try_from(v.into_boxed_slice()).ok()
 }
 
 /// The state of a page of a pager's VMO (T317, KERNEL-V1-SPEC 4.4 as amended): **clean** when it is supplied, **dirty** once something wrote it
@@ -168,7 +169,7 @@ pub enum PageState {
 #[derive(Debug)]
 struct Leaf {
     /// (a boxed slice filled in place, not a boxed array: the array would be built on the stack first, half a KiB, KT13)
-    slots: alloc::boxed::Box<[u64]>,
+    slots: alloc::boxed::Box<[u64; CHUNK as usize]>,
     used: u8,
     /// Bit `i` is set when the page in slot `i` is dirty (T317). Only a frame has a bit.
     dirty: u64,
@@ -182,6 +183,31 @@ struct Leaf {
     /// spends the bit; a cut, the server's own decommit and `pager_revoke` clear it; a kernel reclaim of the clean page leaves it (the server is not told of a reclaim). Unlike the other masks it
     /// belongs to the slot, not to a frame: a bit may be set where the slot holds nothing, and a leaf that holds a bit is not freed.
     granted: u64,
+    /// Who pays for each page's frame, when it is not the VMO's job (STR5, OD394: the writer pays): entry `i` is for the page in slot `i`, 0 for the VMO's job and otherwise the **index of the job plus one**. Made when the first
+    /// page of the leaf is charged to a writer, and dropped, with its charge, when the last nonzero entry goes (`payers` counts them): a leaf with no payer but the VMO's job holds nothing here. A nonzero entry is
+    /// only ever for a slot that holds a frame.
+    payer: Option<PayerBlock>,
+    /// How many entries of `payer` are not 0.
+    payers: u8,
+    /// The job (index plus one) whose kernel bytes the block was charged to, and that holds a use of it while the block lives: given back when the block goes (`take_payer`, `drop_empty_block`). 0 with no block.
+    owner: u32,
+}
+
+// (a leaf with its block of payers is as big as it was: a map's chunk of leaves is one 512-byte class, which the slab's tests and the promise's sums count on)
+const _: () = assert!(core::mem::size_of::<(u64, Leaf)>() == 64);
+
+/// A leaf's block of payers (STR5): 64 entries of a `u32`, `PAYER_BYTES` of the kernel heap.
+pub type PayerBlock = falloc::FBox<[u32; CHUNK as usize]>;
+
+/// What a leaf's block of payers costs the kernel heap, as the allocator charges it (the job of the page that makes the block pays it in kernel bytes).
+pub const PAYER_BYTES: u64 = crate::job::charged_bytes(CHUNK * 4);
+
+/// What the removal of the payer of a page gave up (`PageMap::take_payer`): the job (index plus one) that paid for the page, and the owner (index plus one) of the block, when this was its
+/// last entry and the block went with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unpaid {
+    pub payer: u32,
+    pub owner: Option<u32>,
 }
 
 impl Leaf {
@@ -520,6 +546,9 @@ impl PageMap {
                         transit: 0,
                         recent: 0,
                         granted: 0,
+                        payer: None,
+                        payers: 0,
+                        owner: 0,
                     },
                 )
                 .reserved();
@@ -648,6 +677,9 @@ impl PageMap {
                     transit: 0,
                     recent: 0,
                     granted: 0,
+                    payer: None,
+                    payers: 0,
+                    owner: 0,
                 },
             )
             .reserved();
@@ -682,7 +714,7 @@ impl PageMap {
                 let gone = leaf.granted & Self::window(key, first, end);
                 leaf.granted &= !gone;
                 n += u64::from(gone.count_ones());
-                free = leaf.used == 0 && leaf.granted == 0;
+                free = leaf.used == 0 && leaf.granted == 0 && leaf.payers == 0;
             }
             if free && self.leaves.len() as u64 > keep {
                 self.leaves.remove(&key);
@@ -1148,7 +1180,10 @@ impl PageMap {
         }
         leaf.used -= 1;
         self.len |= CHANGED;
-        let gone = leaf.used == 0 && leaf.granted == 0 && self.leaves.len() as u64 > keep;
+        let gone = leaf.used == 0
+            && leaf.granted == 0
+            && leaf.payers == 0
+            && self.leaves.len() as u64 > keep;
         if is_frame(v) {
             self.len -= 1;
         } else if is_swap(v) {
@@ -1171,7 +1206,7 @@ impl PageMap {
         {
             let empty = self.leaves.get_mut(&key).is_none_or(|l| {
                 l.granted = 0;
-                l.used == 0
+                l.used == 0 && l.payers == 0
             });
             if empty {
                 self.leaves.remove(&key);
@@ -1200,12 +1235,164 @@ impl PageMap {
         leaf.used -= 1;
         self.len |= CHANGED;
         // (STR4: the frame goes and the page's grant stays; a leaf that holds a grant is not freed)
-        let gone = leaf.used == 0 && leaf.granted == 0 && self.leaves.len() as u64 > keep;
+        let gone = leaf.used == 0
+            && leaf.granted == 0
+            && leaf.payers == 0
+            && self.leaves.len() as u64 > keep;
         self.len -= 1;
         if gone {
             self.leaves.remove(&key);
         }
         Some(v)
+    }
+
+    /// The payer of the page at `page` (STR5): 0 for the VMO's job, else the index of a job plus one. Never allocates.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK
+    pub fn payer(&self, page: u64) -> u32 {
+        self.leaves
+            .get(&(page / CHUNK))
+            .and_then(|l| l.payer.as_ref())
+            .map_or(0, |b| b[(page % CHUNK) as usize])
+    }
+
+    /// Does the leaf that holds `page` have a block of payers?
+    pub fn has_payer_block(&self, page: u64) -> bool {
+        self.leaves
+            .get(&(page / CHUNK))
+            .is_some_and(|l| l.payer.is_some())
+    }
+
+    /// Give the leaf of `page` a block of payers, owned by job `owner` (index plus one: the job that was charged the block's bytes). The block comes back (`Err`) when the leaf is not there or has
+    /// one. Never allocates.
+    pub fn install_payer_block(
+        &mut self,
+        page: u64,
+        block: PayerBlock,
+        owner: u32,
+    ) -> Result<(), PayerBlock> {
+        match self.leaves.get_mut(&(page / CHUNK)) {
+            Some(leaf) if leaf.payer.is_none() => {
+                leaf.payer = Some(block);
+                leaf.payers = 0;
+                leaf.owner = owner;
+                Ok(())
+            }
+            _ => Err(block),
+        }
+    }
+
+    /// Set the payer of the page at `page`, which holds a frame, to `who` (0: the VMO's job; else a job's index plus one); returns the entry it had. A nonzero entry needs the leaf's block
+    /// (`install_payer_block`): without one, or for a slot with no frame, nothing is set and 0 is returned (the caller made the block first). Setting 0 leaves an empty block in place, which
+    /// `drop_empty_block` takes. Never allocates.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK; payers is at most 64 and counts the nonzero entries
+    pub fn set_payer(&mut self, page: u64, who: u32) -> u32 {
+        let Some(leaf) = self.leaves.get_mut(&(page / CHUNK)) else {
+            return 0;
+        };
+        let slot = (page % CHUNK) as usize;
+        if !is_frame(leaf.slots[slot]) {
+            return 0;
+        }
+        let Some(block) = leaf.payer.as_mut() else {
+            debug_assert!(who == 0, "a payer set in a leaf with no block");
+            return 0;
+        };
+        let was = block[slot];
+        block[slot] = who;
+        if was == 0 && who != 0 {
+            leaf.payers += 1;
+        } else if was != 0 && who == 0 {
+            leaf.payers -= 1;
+        }
+        was
+    }
+
+    /// The block of the leaf that holds `page`, if it is empty (no nonzero entry): taken, and its owner (index plus one) returned for the caller to credit (the block's bytes and its use of the job).
+    /// Never allocates.
+    pub fn drop_empty_block(&mut self, page: u64) -> Option<u32> {
+        let leaf = self.leaves.get_mut(&(page / CHUNK))?;
+        if leaf.payers != 0 || leaf.payer.is_none() {
+            return None;
+        }
+        leaf.payer = None;
+        Some(core::mem::take(&mut leaf.owner))
+    }
+
+    /// The page at `page` is going: its payer entry, if it is not 0, is cleared and returned (the caller credits that job one page and gives back its use), with the block's owner when this was
+    /// the block's last entry and the block went with it. `None` for a page the VMO's job pays for. **Every removal of a frame of a VMO that has a pager takes this first**, so that a leaf is
+    /// never freed holding a block. Never allocates.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK; payers counts the nonzero entries and is at least 1 when one is cleared
+    pub fn take_payer(&mut self, page: u64) -> Option<Unpaid> {
+        let leaf = self.leaves.get_mut(&(page / CHUNK))?;
+        let block = leaf.payer.as_mut()?;
+        let slot = (page % CHUNK) as usize;
+        let payer = core::mem::take(&mut block[slot]);
+        if payer == 0 {
+            return None;
+        }
+        leaf.payers -= 1;
+        let owner = if leaf.payers == 0 {
+            leaf.payer = None;
+            Some(core::mem::take(&mut leaf.owner))
+        } else {
+            None
+        };
+        Some(Unpaid { payer, owner })
+    }
+
+    /// The first page at or after `from` and before `end` whose payer is not 0, and the payer. The cost is the leaves that hold a block up to it (a leaf with none is passed at once).
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: slot indices are below CHUNK; a leaf number is a page number / CHUNK
+    pub fn next_payer(&self, from: u64, end: u64) -> Option<(u64, u32)> {
+        if from >= end {
+            return None;
+        }
+        for (&key, leaf) in self.leaves.range(from / CHUNK..=(end - 1) / CHUNK) {
+            let Some(block) = leaf.payer.as_ref() else {
+                continue;
+            };
+            let w = Self::window(key, from, end);
+            for slot in 0..CHUNK as usize {
+                if w >> slot & 1 != 0 && block[slot] != 0 {
+                    return Some((key * CHUNK + slot as u64, block[slot]));
+                }
+            }
+        }
+        None
+    }
+
+    /// How many pages of the map are paid for by a job other than the VMO's (a leak check, and the audit's term), and how many blocks of payers it holds. One walk of the leaves.
+    pub fn payer_counts(&self) -> (u64, u64) {
+        self.leaves.values().fold((0u64, 0u64), |(p, b), l| {
+            (
+                p.saturating_add(u64::from(l.payers)),
+                b.saturating_add(u64::from(l.payer.is_some())),
+            )
+        })
+    }
+
+    /// How many blocks of payers were charged to the job `owner` (its index plus one): the kernel bytes the map holds for it besides its leaves (an audit's term).
+    pub fn payer_blocks_of(&self, owner: u32) -> u64 {
+        self.leaves
+            .values()
+            .filter(|l| l.payer.is_some() && l.owner == owner)
+            .count() as u64
+    }
+
+    /// Every payer entry, and every block, is given up and the blocks dropped (a map that goes whole: `Vmos::free_committed`): `each` is called with the payer (index plus one) of every
+    /// page with one, and `block` with the owner of every block. The leaves and their pages stay for the drain that follows. No allocation.
+    pub fn drain_payers(&mut self, mut each: impl FnMut(u32), mut block: impl FnMut(u32)) {
+        for leaf in self.leaves.values_mut() {
+            let Some(b) = leaf.payer.take() else {
+                continue;
+            };
+            for &who in b.iter() {
+                if who != 0 {
+                    each(who);
+                }
+            }
+            leaf.payers = 0;
+            block(core::mem::take(&mut leaf.owner));
+        }
     }
 
     /// Free the empty leaves (those a removal kept, `clear_keeping`) numbered `from` and above: a shrink's, past its new end, where no page can
@@ -1219,7 +1406,7 @@ impl PageMap {
             let Some(key) = self
                 .leaves
                 .range(at..)
-                .find(|(_, l)| l.used == 0 && l.granted == 0)
+                .find(|(_, l)| l.used == 0 && l.granted == 0 && l.payers == 0)
                 .map(|(&k, _)| k)
             else {
                 return gone;

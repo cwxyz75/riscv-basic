@@ -703,6 +703,14 @@ pub trait JobsAt {
     /// A preemption point between two steps of a walk over the job table (KLIM1, KW1: a step looks at [`JOB_WALK_BUDGET`] slots): the kernel's lets go of the
     /// ledger's gate if this holds it and passes `irq::window()`; the caller holds no lock and no gate of its own. The default does nothing (the host).
     fn step_point(&mut self) {}
+    /// The ledger's counters for a change that **only moves** a charge between jobs or a use count and changes no frame and no commit (STR5: a store's fault that makes a clean page of a pager's
+    /// VMO the storing job's, `Jobs::transfer`; the block of payers' bytes): reached **with no gate** in the kernel, so that a fault takes no `JOBS` for it (OD224 (2), OD231: a fault on
+    /// committed memory takes neither `JOBS` nor `FRAME`). What keeps the frame ledger's audit exact is not that the totals do not move (a stock fill moves the root's pages counter by a batch, a payer
+    /// block's charge its kernel bytes, a release may free a job's record) but that the caller is inside a family's section, **interrupts off**, which the audit's `quiesce` never stops in the middle: call it
+    /// only there. The default is `ledger()` (the host).
+    fn counters(&mut self) -> &Jobs {
+        self.ledger()
+    }
     /// Run `f` on the ledger (one bracket of the frame ledger's audit around it in the kernel, when the caller is not in one already). `f` takes no
     /// object's lock.
     fn with(&mut self, f: &mut dyn FnMut(&Jobs)) {
@@ -2539,6 +2547,21 @@ impl Jobs {
             self.0.ledger.note_charge(h);
             Ok(())
         })
+    }
+
+    /// [`charge`](Jobs::charge) of a resource that is not pages, **not counted** as a charge made in a fault (`charges_on`, OD224 (2)): the one kernel allocation a store's fault may make, the block of
+    /// payers a writer pays for (STR5), is charged by it. Nothing else may use it.
+    pub fn charge_unnoted(&self, id: JobId, r: Resource, n: u64) -> Result<(), JobError> {
+        debug_assert!(r != Resource::Pages && r != Resource::Threads);
+        self.on_hart(|h| self.0.ledger.charge(h, id, r, n))
+    }
+
+    /// Move `pages` pages charged to `from` onto `to` (STR5, OD394: the writer pays): `to` and the jobs above it up to, not including, the lowest job above both are charged, and
+    /// then `from`'s side is credited; the common ancestor, everything above it and the machine's commit are not touched, because the pages stay committed. All or nothing: `Exceeded`
+    /// (QUOTA) when a level below the common ancestor would pass its limit, and nothing changes. No lock. It is not a charge in the sense of a fault's (`charges_on`): the page was
+    /// charged already, and only its payer changes.
+    pub fn transfer(&self, from: JobId, to: JobId, pages: u64) -> Result<(), JobError> {
+        self.on_hart(|h| self.0.ledger.transfer(h, from, to, Resource::Pages, pages))
     }
 
     /// Charge `frames` frames of kernel memory a job holds (its threads' kernel stacks, its processes' page tables: OD152) to `id`: their bytes

@@ -25,6 +25,8 @@ pub struct FileRec {
     /// The VMO was made with `TRAP_DIRTY` (STR4): a page of it goes from clean to dirty, or comes into being by growth, only with a grant, through a view, a mapping or a kernel copy.
     /// Set once, by `Vmos::set_trap_dirty`, in the call that made the VMO.
     trap: bool,
+    /// The VMO was made with `WRITER_PAYS` (STR5): the job of the process that makes or dirties a page pays for it (`Vmos::pay_core`, `file_pages_charge`). Set once, by `Vmos::set_writer_pays`.
+    writer_pays: bool,
     /// When the content last changed, on the monotonic clock in nanoseconds.
     pub modified_ns: u64,
     /// Bumped at every change of `content` (wrapping): a call's cursor over a gap is for one value of it, so a shrink and a regrowth to the same size between two sections
@@ -143,6 +145,8 @@ pub struct FileAt {
     more: u64,
     /// The write goes through a **view** (STR4): a file VMO made with `TRAP_DIRTY` needs a grant for each page it makes dirty. A write through the server's own object needs none.
     view: bool,
+    /// The job that makes the write (STR5), as an index plus one, 0 for none: it pays for the pages of a pager's file the write makes dirty or makes.
+    actor: u32,
 }
 
 impl core::fmt::Debug for FileAt {
@@ -172,6 +176,7 @@ impl FileAt {
         need: (0, 0),
         more: 0,
         view: false,
+        actor: 0,
     };
 
     /// The range of bytes the section that answered `NeedGrant` asks the pager to allow: from the limit it found to the end of the whole write, rounded up to a page.
@@ -186,6 +191,11 @@ impl FileAt {
     /// (`Holder::range`, which the step took) and ends it with `Vmos::range_end`. Kept in the word a refused grant uses, which a call that cuts never reads.
     pub fn cut_range(&self) -> Option<(u64, u64)> {
         (self.need.0 < self.need.1).then_some((u64::from(self.need.0), u64::from(self.need.1)))
+    }
+
+    /// The write is made by a process of `job` (STR5): the writer of a page pays for it (`Vmos::pay_core`). Set by the caller before the first section.
+    pub fn set_actor(&mut self, job: JobId) {
+        self.actor = job.index().saturating_add(1);
     }
 
     /// The call goes through a view (STR4): its writes to a file VMO made with `TRAP_DIRTY` wait for the server's grant of each page they dirty. Set by the caller before the first section.
@@ -440,6 +450,7 @@ impl Vmos {
         if from % PAGE_SIZE != 0 && self.shows_parent_at(id, tail_page) {
             let n = ((PAGE_SIZE - from % PAGE_SIZE).min(to - from)) as usize;
             let zeros = ZEROS.get(..n).unwrap_or(&[]);
+            at.tail.actor = at.actor;
             if !self.write_step_any(mm, jobs, id, from, zeros, &mut at.tail)? {
                 return Ok(false);
             }
@@ -693,6 +704,7 @@ impl Vmos {
         }
         // (STR4: the pages a write through a view dirties are the server's to have granted: `write_prepare` found them so in this section, and the apply looks again)
         at.plan.set_trap(at.view);
+        at.plan.actor = at.actor;
         if !self.write_step_any(mm, jobs, id, off, data, &mut at.plan)? {
             return Ok(None);
         }
@@ -780,6 +792,7 @@ impl Vmos {
         if self.shows_parent_at(id, page) {
             let n = ((PAGE_SIZE - content % PAGE_SIZE).min(off - content)) as usize;
             let zeros = ZEROS.get(..n).unwrap_or(&[]);
+            at.tail.actor = at.actor;
             if !self.write_step_any(mm, jobs, id, content, zeros, &mut at.tail)? {
                 return Ok(false);
             }
@@ -1067,6 +1080,7 @@ pub(super) fn new_file(content: u64, now: u64) -> Result<crate::fbox::FBox<FileR
         limit: u64::MAX,
         granter: None,
         trap: false,
+        writer_pays: false,
         modified_ns: now,
         gen: 0,
         append: crate::hold::HoldRec::new(),
@@ -1259,6 +1273,11 @@ impl Vmo {
         self.file.as_deref().is_some_and(|f| f.trap)
     }
 
+    /// The job that pays for the pages a write by `actor` makes or dirties: `actor` for a VMO made with `WRITER_PAYS`, and none otherwise (the VMO's own job pays, as before STR5).
+    pub(super) fn writer(&self, actor: Option<JobId>) -> Option<JobId> {
+        actor.filter(|_| self.file.as_deref().is_some_and(|f| f.writer_pays))
+    }
+
     /// Grant the pages `first .. end` of this VMO, which lie in the leaf of `first`: the leaf is made first when it is not there, charged to the VMO's job as a leaf of the index is (`Quota`,
     /// `NoMemory`, nothing changed), and its bits are set. A leaf that holds a grant is not freed when its last page goes. Returns the pages the step covers. A frame of its own (KT13).
     #[inline(never)]
@@ -1288,6 +1307,23 @@ impl Vmo {
 }
 
 impl Vmos {
+    /// Make file VMO `id` one whose writers pay (`pager_create_vmo` with `WRITER_PAYS`, in the call that made it, before any page exists): `false` if it is not a file VMO a pager made.
+    pub fn set_writer_pays(&mut self, id: u64) -> bool {
+        let Some(mut v) = Self::vmo_in(&mut self.slots, id) else {
+            return false;
+        };
+        if !v.is_file_pager() {
+            return false;
+        }
+        match v.file.as_deref_mut() {
+            Some(f) => {
+                f.writer_pays = true;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Is VMO `id` a file VMO made with `TRAP_DIRTY`?
     pub fn is_trapped(&self, id: u64) -> bool {
         self.vmo(id).is_some_and(Vmo::trapped)
