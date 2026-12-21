@@ -85,7 +85,8 @@ fn acquire(w: Which) -> Got {
         aspace.as_ref().is_some_and(|a| a.ending() & 1 != 0) || super::lifecycle::interrupted_now()
     };
     loop {
-        let _ = thread::wait_prepared(
+        // (no stop for a `thread_suspend`: a thread parked here would be handed the hold and keep it until resumed, and nothing a caller controls may keep a hold)
+        let _ = thread::wait_unstopping(
             || node.is_granted() || stop(),
             || thread::Registered::Yes,
             u64::MAX,
@@ -192,6 +193,9 @@ enum Waited {
     Again,
     /// A kill ended the wait: the call is over.
     Killed,
+    /// A holder will not wait for this (a page another process's pager owes, the caller's own space operation): the call ends with what it has, or, with nothing moved, lets go
+    /// of its holds first.
+    Short,
     /// The wait ended with this status (the pager's failure, an interrupt).
     Status(Status),
 }
@@ -199,7 +203,7 @@ enum Waited {
 /// Wait for the need the refused section posted (the pager need of this thread's record), with no lock held: the page of the VMO's own pager or of a swap area, a walk's fence, a
 /// bounded look's preemption point. The kinds are `trap::need_restart`'s, and each is ended by the event it names (a supply, a walk's end, a kill, an interrupt).
 #[inline(never)]
-fn wait_need() -> Waited {
+fn wait_need(holding: bool) -> Waited {
     let Some(need) = crate::vmofam::take_need() else {
         // (a refusal with no need: not a state a section leaves; the call ends rather than loops)
         return Waited::Status(Status::BadState);
@@ -218,6 +222,10 @@ fn wait_need() -> Waited {
             Waited::Again
         }
         kcore::aspace::NeedKind::SpaceOp { pid, token } => {
+            // (a hold is not kept for the caller's own address-space operation, which a suspension of it may stretch: the call ends short)
+            if holding {
+                return Waited::Short;
+            }
             match super::spaceop::wait(pid, token, true) {
                 super::spaceop::Waited::Remake => Waited::Again,
                 super::spaceop::Waited::Interrupted => Waited::Status(Status::Interrupted),
@@ -226,22 +234,40 @@ fn wait_need() -> Waited {
             }
         }
         kcore::aspace::NeedKind::Fence => {
-            if super::fence::wait(need) {
+            // (a holder's wait is not a stop point, as a walk's is not)
+            let ended = if holding {
+                super::fence::wait_holding(need)
+            } else {
+                super::fence::wait(need)
+            };
+            if ended {
                 Waited::Again
             } else {
                 Waited::Killed
             }
         }
-        kcore::aspace::NeedKind::Page => match super::waits::pager_wait(need, true) {
-            Ok(()) => {
-                if super::lifecycle::killed_now().is_some() {
-                    Waited::Killed
-                } else {
-                    Waited::Again
-                }
-            }
-            Err(status) => Waited::Status(status),
-        },
+        kcore::aspace::NeedKind::Page => page_wait(need, holding),
+    }
+}
+
+/// The wait for a page. A holder waits only for the kernel's own swap, with no stop point; a page another process's pager owes ends the call short (`Waited::Short`).
+#[inline(never)]
+fn page_wait(need: kcore::aspace::PagerNeed, holding: bool) -> Waited {
+    let r = if holding {
+        let own = need.pager != kcore::aspace::LOOK_PAGER
+            && need.pager != kcore::aspace::FENCE_PAGER
+            && kcore::swap::area_obj(u64::from(need.pager)).is_some();
+        if !own {
+            return Waited::Short;
+        }
+        super::pagers::pager_wait_page_as(need, true, false)
+    } else {
+        super::waits::pager_wait(need, true)
+    };
+    match r {
+        Ok(()) if super::lifecycle::killed_now().is_some() => Waited::Killed,
+        Ok(()) => Waited::Again,
+        Err(status) => Waited::Status(status),
     }
 }
 
@@ -249,15 +275,16 @@ fn wait_need() -> Waited {
 /// ended (a preemption point, then again), a refusal that is a need is waited for, and any other status ends it. A killed thread's call ends with `Interrupted`, which nobody reads.
 #[inline(never)]
 fn run_steps<T>(
+    holding: bool,
     mut step: impl FnMut(&mut ksys::MemCtx<'_, kmem::DirectMap>) -> Result<Option<T>, Status>,
 ) -> Result<T, Status> {
     loop {
         match super::calls::mem_section(false, &mut step) {
             Ok(Some(done)) => return Ok(done),
             Ok(None) => irq::window(),
-            Err(e) if e == ksys::refuse() => match wait_need() {
+            Err(e) if e == ksys::refuse() => match wait_need(holding) {
                 Waited::Again => {}
-                Waited::Killed => return Err(Status::Interrupted),
+                Waited::Killed | Waited::Short => return Err(Status::Interrupted),
                 Waited::Status(s) => return Err(s),
             },
             Err(e) => return Err(e),
@@ -330,9 +357,9 @@ fn waiting<T>(mut f: impl FnMut() -> Result<T, UserErr>) -> Result<T, Status> {
             Err(UserErr::Need(n)) => {
                 // (the need was taken from the session: put it where `wait_need` looks)
                 crate::vmofam::put_need(n);
-                match wait_need() {
+                match wait_need(false) {
                     Waited::Again => {}
-                    Waited::Killed => return Err(Status::Interrupted),
+                    Waited::Killed | Waited::Short => return Err(Status::Interrupted),
                     Waited::Status(s) => return Err(s),
                 }
             }
@@ -350,7 +377,7 @@ fn read_iov(
     count: usize,
 ) -> Result<(Vec<Iov>, u64), Status> {
     let mut iov: Vec<Iov> = Vec::new();
-    iov.try_reserve_exact(count).map_err(|_| Status::NoMemory)?;
+    crate::heap::transient(|| iov.try_reserve_exact(count)).map_err(|_| Status::NoMemory)?;
     let mut total = 0u64;
     if count > 0 {
         let raw = waiting(|| user_in(cell, ptr, count.saturating_mul(abi::stream::IOV_BYTES)))?;
@@ -681,7 +708,7 @@ fn write_chunks(
         }
         buf.clear();
         let target = (vec.total).min(abi::stream::CHUNK as u64) as usize;
-        let more = gather(cell, &mut vec, target, &mut buf);
+        let more = gather_later(cell, &mut vec, target, &mut buf);
         if buf.is_empty() {
             break;
         }
@@ -708,13 +735,30 @@ fn write_chunk(
 ) -> Result<(usize, u64), Status> {
     let mut at = FileAt::NEW;
     let now = thread::now_ns();
-    run_steps(|m| {
+    // (the call's holds are held: a wait in the chunk is no stop point)
+    run_steps(true, |m| {
         ksys::write_claim(m.mem, st.vmo, job)?;
         let f = m.mem.fam(st.vmo);
         f.vmos
             .file_write_step(f.mm, f.jobs, st.vmo.id, Put { off, data, now }, &mut at)
             .map_err(ksys::stream::file_status)
     })
+}
+
+/// [`gather`] for a later chunk, with the holds held: a need that is only a point to pass is waited for and the copy goes on; a page that is not there ends it (`Some`).
+#[inline(never)]
+fn gather_later(
+    cell: &klock::aslock::AsCell,
+    vec: &mut Vector,
+    target: usize,
+    out: &mut Vec<u8>,
+) -> Option<UserErr> {
+    loop {
+        match gather(cell, vec, target, out) {
+            Some(UserErr::Need(n)) if soft_need(n, true) => {}
+            other => return other,
+        }
+    }
 }
 
 /// [`gather`], the need a page a pager owes leaves waited for (nothing has happened yet).
@@ -731,9 +775,9 @@ fn gather_waiting(
             Some(UserErr::Status(s)) => return Err(s),
             Some(UserErr::Need(n)) => {
                 crate::vmofam::put_need(n);
-                match wait_need() {
+                match wait_need(false) {
                     Waited::Again => {}
-                    Waited::Killed => return Err(Status::Interrupted),
+                    Waited::Killed | Waited::Short => return Err(Status::Interrupted),
                     Waited::Status(s) => return Err(s),
                 }
             }
@@ -741,7 +785,17 @@ fn gather_waiting(
     }
 }
 
-/// A read: the seek hold if the call uses the stream's offset, then chunks of at most 64 KiB, each one section, copied out to the vector. A frame of its own (KT13).
+/// How a read's chunks ended.
+enum ReadEnd {
+    /// The bytes moved and the place the last one ended.
+    Done(u64, u64),
+    /// Nothing has moved, and the caller's buffer needs a page the call would not wait for with its hold held: the hold is let go, the need waited for, and the read begun again.
+    Blocked(kcore::aspace::PagerNeed),
+    Failed(Status),
+}
+
+/// A read: the seek hold if the call uses the stream's offset, then chunks of at most 64 KiB, each one section, copied out to the vector. A call that has moved nothing and finds its
+/// buffer needs a page is not kept in the hold for it: it lets go, waits, and begins again (an event waited for, not time). A frame of its own (KT13).
 #[inline(never)]
 fn read_call(
     cell: &klock::aslock::AsCell,
@@ -754,37 +808,53 @@ fn read_call(
         return Err(Status::InvalidArgs);
     }
     view(st)?;
-    if use_seek {
-        let got = acquire(Which::Stream(st.vmo, st.key));
-        if got != Got::Held {
-            return Err(held_status(got));
-        }
-    }
-    let start = if use_seek {
-        view(st).map(|v| v.1)
-    } else {
-        Ok(offset)
-    };
-    let r = start.and_then(|start| read_chunks(cell, st, &mut vec, start));
-    if use_seek {
-        if let Ok((n, end)) = r {
-            if n > 0 {
-                set_seek(st, end);
+    loop {
+        if use_seek {
+            let got = acquire(Which::Stream(st.vmo, st.key));
+            if got != Got::Held {
+                return Err(held_status(got));
             }
         }
-        release(Which::Stream(st.vmo, st.key));
+        let start = if use_seek {
+            view(st).map(|v| v.1)
+        } else {
+            Ok(offset)
+        };
+        let r = match start {
+            Ok(start) => read_chunks(cell, st, &mut vec, (start, use_seek)),
+            Err(e) => ReadEnd::Failed(e),
+        };
+        if use_seek {
+            if let ReadEnd::Done(n, end) = r {
+                if n > 0 {
+                    set_seek(st, end);
+                }
+            }
+            release(Which::Stream(st.vmo, st.key));
+        }
+        match r {
+            ReadEnd::Done(n, _) => return Ok(n),
+            ReadEnd::Failed(e) => return Err(e),
+            ReadEnd::Blocked(need) => {
+                crate::vmofam::put_need(need);
+                match wait_need(false) {
+                    Waited::Again => {}
+                    Waited::Killed | Waited::Short => return Err(Status::Interrupted),
+                    Waited::Status(s) => return Err(s),
+                }
+            }
+        }
     }
-    r.map(|(n, _)| n)
 }
 
-/// The chunks of a read: the bytes moved and where the last one ended. An error only if nothing moved. A frame of its own (KT13).
+/// The chunks of a read. An error only if nothing moved. A frame of its own (KT13).
 #[inline(never)]
 fn read_chunks(
     cell: &klock::aslock::AsCell,
     st: ipc::StreamObj,
     vec: &mut Vector,
-    start: u64,
-) -> Result<(u64, u64), Status> {
+    (start, holding): (u64, bool),
+) -> ReadEnd {
     let mut moved = 0u64;
     let mut at = start;
     let mut buf: Vec<u8> = Vec::new();
@@ -794,18 +864,28 @@ fn read_chunks(
         buf.clear();
         if crate::heap::transient(|| buf.try_reserve_exact(want)).is_err() {
             return if moved == 0 {
-                Err(Status::NoMemory)
+                ReadEnd::Failed(Status::NoMemory)
             } else {
-                Ok((moved, at))
+                ReadEnd::Done(moved, at)
             };
         }
         buf.resize(want, 0);
-        let got = match read_chunk(st, at, &mut buf) {
+        let got = match read_chunk(st, at, &mut buf, holding) {
             Ok(n) => n,
-            Err(e) => return if moved == 0 { Err(e) } else { Ok((moved, at)) },
+            Err(e) => {
+                return if moved == 0 {
+                    ReadEnd::Failed(e)
+                } else {
+                    ReadEnd::Done(moved, at)
+                }
+            }
         };
         let data = buf.get(..got).unwrap_or(&[]);
-        let delivered = deliver(cell, vec, data, moved == 0)?;
+        let delivered = match deliver(cell, vec, data, (moved == 0, holding)) {
+            Ok(n) => n,
+            Err(Delivery::Need(n)) => return ReadEnd::Blocked(n),
+            Err(Delivery::Status(s)) => return ReadEnd::Failed(s),
+        };
         moved = moved.saturating_add(delivered as u64);
         at = at.saturating_add(delivered as u64);
         // (end of the file, or a destination that stopped the copy)
@@ -817,43 +897,97 @@ fn read_chunks(
             break;
         }
     }
-    Ok((moved, at))
+    ReadEnd::Done(moved, at)
 }
 
-/// The chunk's bytes copied to the vector. While no byte has reached the caller, a page the caller's buffer needs from a pager is waited for; after, it ends the copy short. The bytes
+/// Why a copy out gave nothing.
+enum Delivery {
+    Status(Status),
+    /// A need the call will not wait for with its hold held (nothing has moved).
+    Need(kcore::aspace::PagerNeed),
+}
+
+/// The chunk's bytes copied to the vector. While no byte has reached the caller, a page the caller's buffer needs from a pager is waited for (a holder gives the need back instead, to wait
+/// without its hold); after, a need that is a point to pass (a walk's end, a look's budget) is waited for and the copy goes on, and a page that is not there ends the copy short. The bytes
 /// that reached the caller.
 #[inline(never)]
 fn deliver(
     cell: &klock::aslock::AsCell,
     vec: &mut Vector,
     data: &[u8],
-    nothing_yet: bool,
-) -> Result<usize, Status> {
+    (nothing_yet, holding): (bool, bool),
+) -> Result<usize, Delivery> {
     let mut done = 0usize;
     loop {
         let (n, stopped) = scatter(cell, vec, data.get(done..).unwrap_or(&[]));
         done = done.saturating_add(n);
         match stopped {
             None => return Ok(done),
-            Some(UserErr::Need(need)) if nothing_yet && done == 0 => {
-                crate::vmofam::put_need(need);
-                match wait_need() {
-                    Waited::Again => {}
-                    Waited::Killed => return Err(Status::Interrupted),
-                    Waited::Status(s) => return Err(s),
+            Some(UserErr::Need(need)) => {
+                if soft_need(need, holding) {
+                    continue;
                 }
+                if nothing_yet && done == 0 {
+                    if holding {
+                        return Err(Delivery::Need(need));
+                    }
+                    crate::vmofam::put_need(need);
+                    match wait_need(false) {
+                        Waited::Again => continue,
+                        Waited::Killed | Waited::Short => {
+                            return Err(Delivery::Status(Status::Interrupted))
+                        }
+                        Waited::Status(s) => return Err(Delivery::Status(s)),
+                    }
+                }
+                return Ok(done);
             }
-            Some(UserErr::Status(s)) if nothing_yet && done == 0 => return Err(s),
-            Some(_) => return Ok(done),
+            Some(UserErr::Status(s)) if nothing_yet && done == 0 => {
+                return Err(Delivery::Status(s))
+            }
+            Some(UserErr::Status(_)) => return Ok(done),
         }
+    }
+}
+
+/// A need that only asks for a point to pass (a settle, a stale mark, a bounded look's budget, a walk's fence): waited for as a holder waits (no stop point) and the copy goes on.
+/// `false`: the need is a page or an operation the call would not wait for here (or the thread was killed), and the copy ends. A look left behind by a kill is abandoned.
+#[inline(never)]
+fn soft_need(need: kcore::aspace::PagerNeed, holding: bool) -> bool {
+    match need.kind() {
+        kcore::aspace::NeedKind::Settle { .. } | kcore::aspace::NeedKind::Stale => {
+            irq::window();
+            true
+        }
+        kcore::aspace::NeedKind::Look => {
+            irq::window();
+            if super::lifecycle::killed_now().is_some() {
+                super::calls::look_abandon(need.vmo, need.page);
+                return false;
+            }
+            true
+        }
+        kcore::aspace::NeedKind::Fence => {
+            if holding {
+                super::fence::wait_holding(need)
+            } else {
+                super::fence::wait(need)
+            }
+        }
+        _ => false,
     }
 }
 
 /// One chunk of a read, in the sections of the VMO's family: the bytes read. A frame of its own (KT13).
 #[inline(never)]
-fn read_chunk(st: ipc::StreamObj, off: u64, out: &mut [u8]) -> Result<usize, Status> {
+fn read_chunk(
+    st: ipc::StreamObj,
+    off: u64,
+    out: &mut [u8],
+    holding: bool,
+) -> Result<usize, Status> {
     let mut at = FileAt::NEW;
-    run_steps(|m| {
+    run_steps(holding, |m| {
         let f = m.mem.fam(st.vmo);
         f.vmos
             .file_read_step(f.mm, st.vmo.id, off, out, &mut at)
@@ -894,7 +1028,7 @@ pub(super) fn set_size_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply 
 fn set_size_steps(id: kcore::aspace::VmoRef, bytes: u64) -> Result<(), Status> {
     let mut at = FileAt::NEW;
     let now = thread::now_ns();
-    run_steps(|m| {
+    run_steps(false, |m| {
         let f = m.mem.fam(id);
         f.vmos
             .set_content_size_step(f.mm, f.jobs, id.id, bytes, now, &mut at)

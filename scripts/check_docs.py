@@ -862,7 +862,7 @@ NOFAIL = {
 # kernel panics at one outside such a scope): a new one needs a row and a reason, so a table that grows as one block cannot hide in one.
 TRANSIENT = {
     "kernel/src/user/loader.rs": (1, "a static-PIE segment's copy for its relocations, as long as the segment"),
-    "kernel/src/user/stream.rs": (2, "a stream transfer's chunk, at most 64 KiB (`abi::stream::CHUNK`): the gathered bytes of a write and the bytes a read holds before they are copied out, made once for the call"),
+    "kernel/src/user/stream.rs": (3, "a stream transfer's chunk, at most 64 KiB (`abi::stream::CHUNK`): the gathered bytes of a write and the bytes a read holds before they are copied out, made once for the call"),
     "kernel/src/user/trap.rs": (2, "a user buffer copied in in pieces (as long as the call asked), and the device tree's scrubbed copy"),
     "kernel/src/selftest.rs": (1, "the 8 MiB run of the large-allocation self-test"),
     "kernel/src/user/mod.rs": (1, "the epoch domain's per-hart bags (OSP3), made once at boot and never grown: one fixed ring of 4096 items per hart"),

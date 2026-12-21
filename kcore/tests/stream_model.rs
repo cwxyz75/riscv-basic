@@ -278,3 +278,50 @@ fn a_regrown_file_shows_zeros_in_the_tail_of_its_old_last_page() {
         "the bytes the shrink forgot read as zeros"
     );
 }
+
+#[test]
+fn a_write_into_a_reserve_vmo_commits_the_pages_it_covers() {
+    let mut jobs = Jobs::new();
+    let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let mut vmos = Vmos::new();
+    vmos.reserve_one().unwrap();
+    let id = vmos
+        .create_with(&mut jobs, 4, job, true, vmos.host_uids(1))
+        .unwrap();
+    let mut w = W {
+        mm: Mm {
+            db: FrameDb::new(4000, 60_000),
+            mem: FakeMem::default(),
+        },
+        vmos,
+        jobs,
+        id,
+    };
+    w.set_size(0).unwrap();
+    let (n, at) = w.write(None, &[7u8; 6000]).unwrap();
+    assert_eq!((n, at), (6000, 0));
+    assert_eq!(w.read(0, 6000), vec![7u8; 6000]);
+    assert_eq!(w.vmos.committed_pages(w.id.id), Some(2));
+}
+
+#[test]
+fn a_shrink_between_the_sections_of_a_gap_leaves_no_old_byte_to_reappear() {
+    // (a growth whose gap is cleared in several sections, and a shrink in between: the cursor of the first is thrown away)
+    let mut w = W::new(64, true);
+    w.vmos
+        .write(
+            &mut w.mm,
+            &mut w.jobs,
+            w.id.id,
+            0,
+            &vec![0xaa; 40 * PAGE as usize],
+        )
+        .unwrap();
+    w.set_size(40 * PAGE).unwrap();
+    w.set_size(PAGE).unwrap();
+    // (a regrowth: everything past the first page reads zero, whatever the frames held)
+    w.set_size(60 * PAGE).unwrap();
+    let got = w.read(0, 60 * PAGE as usize);
+    assert!(got[..PAGE as usize].iter().all(|&b| b == 0xaa));
+    assert!(got[PAGE as usize..].iter().all(|&b| b == 0));
+}

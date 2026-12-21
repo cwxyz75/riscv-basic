@@ -57,8 +57,13 @@ pub struct Put<'a> {
 pub struct FileAt {
     plan: PlanAt,
     tail: PlanAt,
+    /// The plan of the commit of the pages a write covers, in a RESERVE VMO, and whether it is done.
+    commit: PlanAt,
+    committed: bool,
     anchor: u64,
     gap: u64,
+    /// The content size the gap's cursor and the tail's plan were made for: another one (a shrink between two sections) throws them away.
+    seen: u64,
     read: ReadAt,
     n: usize,
 }
@@ -68,8 +73,11 @@ impl FileAt {
     pub const NEW: FileAt = FileAt {
         plan: PlanAt::NEW,
         tail: PlanAt::NEW,
+        commit: PlanAt::NEW,
+        committed: false,
         anchor: u64::MAX,
         gap: 0,
+        seen: u64::MAX,
         read: ReadAt::NEW,
         n: usize::MAX,
     };
@@ -78,18 +86,35 @@ impl FileAt {
     fn restart(&mut self, anchor: u64) {
         self.plan = PlanAt::NEW;
         self.tail = PlanAt::NEW;
+        self.commit = PlanAt::NEW;
+        self.committed = false;
         self.anchor = anchor;
         self.gap = 0;
+        self.seen = u64::MAX;
+    }
+
+    /// The gap's cursor and the tail's plans are for content size `content`: if they were made for another, begin them again.
+    fn gap_for(&mut self, content: u64) {
+        if self.seen != content {
+            self.plan = PlanAt::NEW;
+            self.tail = PlanAt::NEW;
+            self.gap = 0;
+            self.seen = content;
+        }
     }
 }
 
 impl Vmos {
     /// The content size and the time of the last change of VMO `id` (`None`: the VMO is gone, or has no content size).
     pub fn file_content(&self, id: u64) -> Option<(u64, u64)> {
-        self.vmo(id)?
-            .file
-            .as_deref()
-            .map(|f| (f.content, f.modified_ns))
+        let v = self.vmo(id)?;
+        // (clamped to the size: a shrink under way has cut the size and cuts the content when it ends)
+        v.file.as_deref().map(|f| {
+            (
+                f.content.min(v.pages.saturating_mul(PAGE_SIZE)),
+                f.modified_ns,
+            )
+        })
     }
 
     /// Does VMO `id` have a content size?
@@ -189,6 +214,7 @@ impl Vmos {
         (from, to): (u64, u64),
         at: &mut FileAt,
     ) -> Result<bool, VmoError> {
+        at.gap_for(from);
         // (a tail the parent shows and the VMO does not hold: written zero through the ordinary write, which copies the page, before the frame-wise zeroing below)
         let tail_page = from / PAGE_SIZE;
         if from % PAGE_SIZE != 0 && self.shows_parent_at(id, tail_page) {
@@ -362,6 +388,7 @@ impl Vmos {
     }
 
     /// The plan and the apply of a stream write whose bytes fit (`write_prepare`): `Ok(None)` when a slice's budget ended. A frame of its own (KT13).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: off + n was checked against the user limit by `write_prepare`
     #[inline(never)]
     fn write_file_apply<M: PhysMem>(
         &mut self,
@@ -372,8 +399,14 @@ impl Vmos {
         at: &mut FileAt,
     ) -> Result<Option<(usize, u64)>, VmoError> {
         let n = data.len();
+        if off > content {
+            at.gap_for(content);
+        }
         // (the tail the old end left, when the write begins past it: a page out on swap is waited for, one the parent shows is written zero, before the write's plan)
         if off > content && !self.tail_ready(mm, jobs, id, (content, off), at)? {
+            return Ok(None);
+        }
+        if !self.reserve_ready(mm, jobs, id, (off, n), at)? {
             return Ok(None);
         }
         if !self.write_step(mm, jobs, id, off, data, &mut at.plan)? {
@@ -407,6 +440,30 @@ impl Vmos {
                 }
             }
         }
+    }
+
+    /// Before a write into a RESERVE VMO: the pages it covers are committed, and charged, in the write's own sections (nobody committed them before, and a write is not refused for it).
+    /// `Ok(false)`: the commit's budget ended. A frame of its own (KT13).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: off + n was checked against the user limit
+    #[inline(never)]
+    fn reserve_ready<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        (off, n): (u64, usize),
+        at: &mut FileAt,
+    ) -> Result<bool, VmoError> {
+        if at.committed || !self.vmo(id).is_some_and(|v| v.reserve) {
+            return Ok(true);
+        }
+        let first = off / PAGE_SIZE;
+        let pages = (off + n as u64).div_ceil(PAGE_SIZE) - first;
+        if !self.commit_step(mm, jobs, id, (first, pages), false, &mut at.commit)? {
+            return Ok(false);
+        }
+        at.committed = true;
+        Ok(true)
     }
 
     /// Before a write past the end: the page that holds the old end is ready to be zeroed in place: a page out on swap is waited for (`NeedPager`), a page the parent shows is

@@ -1337,6 +1337,14 @@ impl Vmo {
     }
 
     /// The index leaves charged to the job now: what the index holds, and never fewer than the floor paid at the call that made the node.
+    /// The content size is cut to the VMO's size (STR1: a shrink that ran to its end).
+    fn cut_content(&mut self) {
+        let size = self.pages.saturating_mul(PAGE_SIZE);
+        if let Some(f) = self.file.as_deref_mut() {
+            f.content = f.content.min(size);
+        }
+    }
+
     fn leaves_charged(&self) -> u64 {
         (self.committed.leaf_count() as u64).max(self.leaf_floor)
     }
@@ -9685,9 +9693,12 @@ impl Vmos {
             }
             v.pages = new;
             v.set_inherit(v.inherit.min(new));
-            // (STR1: the content is never longer than the VMO; a shrink cuts it, in the hold that cuts the size)
-            if let Some(f) = v.file.as_deref_mut() {
-                f.content = f.content.min(new.saturating_mul(PAGE_SIZE));
+            // (STR1: the content is never longer than the VMO; a shrink with no steps cuts it in the hold that cuts the size, one with steps when it ends, `range_end`: a shrink
+            // that is rolled back leaves it alone, and the file calls read it clamped to the size meanwhile, `Vmos::file_content`)
+            if first >= end {
+                if let Some(f) = v.file.as_deref_mut() {
+                    f.content = f.content.min(new.saturating_mul(PAGE_SIZE));
+                }
             }
         }
         if first < end {
@@ -10153,6 +10164,7 @@ impl Vmos {
                     v.pages = pages;
                     v.set_inherit(inherit);
                 } else {
+                    v.cut_content();
                     // a shrink that ran to its end gives back the pages and the index leaves the tail was charged for: the leaves a removal
                     // kept, empty, past the new end go (counted before, so each is credited), and the floor is cut to the leaves the VMO can
                     // still have (a RESERVE VMO's, which a SNAPSHOT may have raised, to no fewer than it holds), so it promises none it cannot
