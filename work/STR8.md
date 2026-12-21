@@ -7,7 +7,7 @@ horizon: long
 complexity: M
 change_risk: M
 epic: streams
-blocked_by: [FA5]
+blocked_by: []
 refs: [STR0, T114, FA6, FA7, S4-SPEC]
 ---
 
