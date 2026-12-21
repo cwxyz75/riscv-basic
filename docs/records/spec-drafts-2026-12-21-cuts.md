@@ -1,7 +1,13 @@
-# Draft spec amendment: a file can always be cut, 2026-12-21 (for the owner's review)
+# Spec amendment: a file can always be cut, 2026-12-21 (approved; appended by STR24)
 
-The owner decided the rule on 2026-12-21 (OD449). **This text is not approved and is in no spec.** Once it is approved, STR24's pull request appends it to KERNEL-V1-SPEC, word for word, with its approval paragraph. It is kept apart
-from `spec-drafts-2026-12-21.md`, whose text the owner has approved (OD447).
+**Approved by the owner on 2026-12-21** ("Approve it"; OD450). The rule is OD449. The approval covers the text below and no other change to a spec.
+
+STR24's pull request appends it to the end of KERNEL-V1-SPEC, word for word. It drops "*draft; STR24*" from the heading, writes "**user-approved**" in its place, and puts this paragraph under it:
+
+> **This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-21** ("Approve it"), on the text in `docs/records/spec-drafts-2026-12-21-cuts.md` (OD450). The approval covers that text and no
+> other. An agent may not amend a spec without it.
+
+If building the ticket shows that the text is wrong, stop on that part and ask: do not adjust the text.
 
 ## KERNEL-V1-SPEC
 
