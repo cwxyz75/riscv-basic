@@ -1280,16 +1280,20 @@ impl Vmos {
 
     /// The maker's object was destroyed (the caller saw `vmo_obj::SERVER` in its body, which only the object that claimed the file carries): the file has none, and no note is posted from now
     /// on. Done from the object's cleanup, with no lock held. **`server` is cleared only by the destruction of the object it names** (SERVER is set only by a claim, a claim needs `server` to be `None`,
-    /// so a destroyed object with SERVER is the current maker: ST5), which is why no object is named. A note already queued stays: `pending` is the queue's, not the maker's (the next maker is served by it).
+    /// so a destroyed object with SERVER is the current maker: ST5), which is why no object need be named (the hot close names it, for a debug assertion). A note already queued stays: `pending` is the queue's, not the maker's (the next maker is served by it).
     ///
     /// Negative control `fault-holders-unclaim-clears-pending` (the model's "never two notes for one file" must fail with it): the unclaim clears `pending` as it did before STR15.
-    pub fn file_unclaim(&mut self, id: u64) {
+    pub fn file_unclaim(&mut self, id: u64, obj: Option<crate::object::ObjId>) {
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
             if let Some(f) = v.file.as_deref_mut() {
                 debug_assert!(
                     f.server.is_some(),
                     "a maker's object went and the file has none"
                 );
+                // (the hot close knows the object that went: it is the one the file names; the cold cleanup does not carry it)
+                if let Some(o) = obj {
+                    debug_assert_eq!(f.server, Some(o), "the object that went is not the maker");
+                }
                 f.server = None;
                 if cfg!(feature = "fault-holders-unclaim-clears-pending") {
                     f.pending = false;

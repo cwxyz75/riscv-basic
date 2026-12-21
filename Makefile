@@ -209,6 +209,7 @@ os-models-futex-model:
 	@scripts/neg_control.sh 'fault-futex-bitset-ignored was not caught by futex_model' cargo test -p kcore --features fault-futex-bitset-ignored --test futex_model --target-dir target/neg-futex
 	# STR15: an unclaim that clears the note's bit leaves two notes for one file (`vmofamily_model`'s claim, death and re-claim steps)
 	@scripts/neg_control.sh 'fault-holders-unclaim-clears-pending was not caught by vmofamily_model' cargo test -p kcore --features fault-holders-unclaim-clears-pending --test vmofamily_model --target-dir target/neg-holders
+	@scripts/neg_control.sh 'fault-holders-claim-no-read was not caught by vmofamily_model' cargo test -p kcore --features fault-holders-claim-no-read --test vmofamily_model --target-dir target/neg-holders
 	@scripts/neg_control.sh 'fault-futex-requeue-no-bucket was not caught by futex_model' cargo test -p kcore --features fault-futex-requeue-no-bucket --test futex_model --target-dir target/neg-futex
 	@scripts/neg_control.sh 'fault-pi-handover-loses-owner was not caught by pifutex_model' cargo test -p kcore --features fault-pi-handover-loses-owner --test pifutex_model --target-dir target/neg-futex
 	@scripts/neg_control.sh 'fault-pi-no-levels was not caught by pifutex_model' cargo test -p kcore --features fault-pi-no-levels --test pifutex_model --target-dir target/neg-futex

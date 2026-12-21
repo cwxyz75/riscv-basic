@@ -135,23 +135,26 @@ impl Vmos for SysVmos {
         sys::handle_close(v);
     }
 
-    fn attach_stream(&mut self, v: &mut u64, key: u64, len: usize) -> Result<(), StoreError> {
+    fn attach_stream(&mut self, v: &u64, key: u64, len: usize) -> Result<(), StoreError> {
         let r = sys::vmo_set_content_size(*v, len as u64);
         if r.status != 0 {
             return Err(store_status(r.status));
         }
-        // (STR15: a size claims nothing. The file's maker is a new object that is claimed explicitly, and it has WAIT: the level NO_HOLDERS is on its handle. Made before the grants are attached, so that a refusal
-        // leaves the VMO as it was and a later open can try again)
+        let r = sys::pager_attach_grants(self.pager, *v, key);
+        if r.status != 0 {
+            return Err(store_status(r.status));
+        }
+        Ok(())
+    }
+
+    fn claim_stream(&mut self, v: &mut u64, key: u64) -> Result<(), StoreError> {
+        // (STR15: a size claims nothing. The file's maker is a new object that is claimed explicitly, and it has WAIT: the level NO_HOLDERS is on its handle. Nothing is replaced until every step has
+        // succeeded, and the grants stay the VMO's, so a refusal here leaves the file as it was and the next open claims again)
         let m = sys::vmo_create_maker(*v, 0);
         if m.status != 0 {
             return Err(store_status(m.status));
         }
         let maker = m.a1 as u64;
-        let r = sys::pager_attach_grants(self.pager, maker, key);
-        if r.status != 0 {
-            sys::handle_close(maker);
-            return Err(store_status(r.status));
-        }
         // (the level is up while nobody holds the file: the first report is that, and the oneshot is armed again at every open)
         let b = sys::port_bind_flags(
             self.port,
@@ -164,7 +167,7 @@ impl Vmos for SysVmos {
             sys::handle_close(maker);
             return Err(StoreError::NoMemory);
         }
-        // (every step has succeeded: the maker is the server's handle to the file from here on, and the handle it was made from goes)
+        // (the maker is the server's handle to the file from here on, and the handle it was made from goes)
         let old = core::mem::replace(v, maker);
         sys::handle_close(old);
         Ok(())

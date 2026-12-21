@@ -225,7 +225,7 @@ fn a_note_queued_under_a_dead_maker_serves_the_next_one() {
     // (the last holder goes: a note is queued for the maker; then the maker's object is destroyed with the note still queued)
     vmos.file_out_drop(id.id, Hold::NONE);
     assert_eq!(vmos.file_notes_queued(id.id), 1);
-    vmos.file_unclaim(id.id);
+    vmos.file_unclaim(id.id, None);
     assert_eq!(vmos.file_server(id.id), None);
     assert_eq!(
         vmos.file_notes_queued(id.id),
@@ -263,7 +263,7 @@ fn a_note_queued_under_a_dead_maker_serves_the_next_one() {
     assert!(vmos.file_out_add(id.id, Hold::NONE));
     vmos.file_out_drop(id.id, Hold::NONE);
     assert_eq!(vmos.file_notes_queued(id.id), 1);
-    vmos.file_unclaim(id.id);
+    vmos.file_unclaim(id.id, None);
     assert!(
         vmos.take_holders().is_none(),
         "no maker: the note is passed over"

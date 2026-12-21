@@ -2084,8 +2084,10 @@ pub fn a_file_is_re_adopted_after_its_maker_dies() -> Outcome {
     Ok(())
 }
 
-/// A FILE VMO's maker object is its only non-view object (duplicates and transfers name it; views are VIEW and have no RESIZE of their own to give): when the last handle of it goes, nobody can claim the file.
-/// A view with every right it can have is refused ACCESS_DENIED and nothing changes.
+/// What a program can show of "a FILE VMO cannot be re-adopted": the maker's object is the file's only non-view object (`pager_create_vmo` made it; duplicates and transfers name it; `vmo_create_view` makes
+/// views, which are VIEW), so once its last handle is closed (here: ours, and the copy a never-started child held, which dies with the child) the only handles left are views, and a view with every right it
+/// can have is refused ACCESS_DENIED by `vmo_create_maker` with nothing changed. This does **not** show that the file's maker is gone (the ABI cannot observe that): the death itself is the host test
+/// `after_the_makers_death_only_a_non_view_object_can_claim_the_file` (`ksys/tests/create_calls.rs`), which checks `file_server == None` and the refusal of a claim through a view.
 pub fn a_file_vmo_cannot_be_re_adopted() -> Outcome {
     let (_pager, _ch, v) = file_pager(100)?;
     let p = proc_create()?;

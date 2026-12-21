@@ -1255,6 +1255,6 @@ fn a_replace_through_a_view_counts_its_region_and_is_refused_when_the_views_clos
     assert_eq!(vmos.file_counts(id), Some((0, 0, 0)));
     assert!(vmos.take_holders().is_none(), "no second note");
     a.destroy(&mut mm, &mut vmos, &mut jobs);
-    vmos.file_unclaim(id);
+    vmos.file_unclaim(id, Some(maker));
     vmos.release(&mut mm, &mut jobs, id).unwrap();
 }

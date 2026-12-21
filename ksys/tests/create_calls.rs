@@ -386,7 +386,7 @@ mod payer {
     /// The machine of one case: process 1 (the caller, in job `a`), process 2 (in job `b`, with code to run), the handles the cases pass.
     pub struct R {
         us: UserState,
-        vmos: Vmos,
+        pub vmos: Vmos,
         pub jobs: Jobs,
         mm: Mm<FakeMem>,
         kernel: PageTable,
@@ -836,6 +836,99 @@ mod payer {
             )
             .unwrap()
             .0
+        }
+
+        /// An object on the VMO `vr` made with no handle (the call's `vmo_object_make`, holding one reference it takes here), not claimed.
+        pub fn make_unpublished(&mut self, vr: kcore::aspace::VmoRef) -> kcore::object::ObjId {
+            let p = self.us.shared.procs.get(&1).unwrap();
+            self.vmos.retain(vr.id).unwrap();
+            ipc::vmo_object_make(
+                &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
+                p.handles.held_mut(),
+                vr,
+                &mut q(&mut self.jobs, JobId::ROOT),
+            )
+            .unwrap()
+        }
+
+        /// `ksys::stream::claim` of an unpublished object.
+        pub fn claim_object(
+            &mut self,
+            vr: kcore::aspace::VmoRef,
+            obj: kcore::object::ObjId,
+        ) -> Result<(), Status> {
+            let mut mem = kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
+            ksys::stream::claim(
+                &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
+                &mut mem,
+                vr,
+                obj,
+            )
+        }
+
+        /// The flags of the VMO object `obj`.
+        pub fn flags_of(&mut self, obj: kcore::object::ObjId) -> u8 {
+            let mut seen = 0;
+            ipc::vmo_flags_settled(
+                &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec).view(),
+                obj,
+                |fl| {
+                    seen = *fl;
+                    false
+                },
+            );
+            seen
+        }
+
+        /// What the kernel does when a handle-less object is released (`Kobjs::release`, then the cleanup of its body: `vmofam::release_vmo_object`).
+        pub fn release_unpublished(&mut self, obj: kcore::object::ObjId) {
+            let mut objs = kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec);
+            objs.release(obj);
+            for body in objs.take_cleanups() {
+                if let ipc::KObj::Vmo(id, flags) = body {
+                    if flags & ipc::vmo_obj::SERVER != 0 {
+                        self.vmos.file_unclaim(id.id, Some(obj));
+                    }
+                    let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id.id);
+                }
+            }
+        }
+
+        /// A new object on the VMO `vr` with exactly `flags` and a handle carrying `rights` (a test's way to every flag combination; the VMO gets a reference).
+        pub fn object_with_flags(
+            &mut self,
+            vr: kcore::aspace::VmoRef,
+            flags: u8,
+            rights: Rights,
+        ) -> u64 {
+            self.vmos.retain(vr.id).unwrap();
+            let p = self.us.shared.procs.get(&1).unwrap();
+            ipc::vmo_object_create_flags(
+                &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
+                p.handles.held_mut(),
+                (vr, flags),
+                rights,
+                &mut q(&mut self.jobs, JobId::ROOT),
+            )
+            .unwrap()
+            .0
+        }
+
+        /// The signals the object behind handle `h` asserts.
+        pub fn signals_of(&self, h: u64) -> u32 {
+            ipc::signals_of_object(&self.us.shared.reg, self.behind(h).1).unwrap()
+        }
+
+        /// `event_signal` on handle `h`.
+        pub fn event_signal_on(&mut self, h: u64, clear: u32, set: u32) -> Result<(), Status> {
+            let p = self.us.shared.procs.get(&1).unwrap();
+            ipc::event_signal(
+                &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
+                &p.handles,
+                abi::Handle(h),
+                clear,
+                set,
+            )
         }
 
         /// A VMO of `pages` pages with no content size (not a file), and a handle to it.
@@ -1951,4 +2044,118 @@ fn the_makers_handle_keeps_commit_of_a_reserve_source() {
     let src = r.other_object(file, full, false);
     let maker = r.create_maker(src, 0).unwrap();
     assert_eq!(r.rights_of(maker), Rights(full.0 | Rights::WAIT.0));
+}
+
+/// The lost-race path of `vmo_create_maker` (`maker_made`: the claim is refused after the object was made and charged): two objects made on one file with no maker, both claimed, the second is
+/// BAD_STATE; releasing it (with the cleanup the kernel's graveyard does) leaves every count where it was before the second object: the job's charge, the object count, the VMO's references, the
+/// file's maker and its counts, and the first maker's flags.
+#[test]
+fn a_claim_that_lost_the_race_unmakes_its_object_and_changes_nothing() {
+    let mut r = R::new(0, 0);
+    let file = r.file;
+    let vr = r.behind(file).0;
+    let first = r.make_unpublished(vr);
+    let second = r.make_unpublished(vr);
+    r.claim_object(vr, first).unwrap();
+    let state = |r: &mut R| {
+        (
+            r.fingerprint(),
+            r.vmos.refs(vr.id),
+            r.vmos.file_server(vr.id),
+            r.vmos.file_counts(vr.id),
+            r.flags_of(first),
+        )
+    };
+    // (everything but the second object: the reference it holds and its charge are the ones the release must give back)
+    let with_second = state(&mut r);
+    assert_eq!(r.claim_object(vr, second), Err(Status::BadState));
+    assert_eq!(
+        state(&mut r),
+        with_second,
+        "a refused claim changes nothing"
+    );
+    assert_eq!(
+        r.vmos.file_server(vr.id),
+        Some(first),
+        "the maker is the first"
+    );
+    assert_eq!(r.flags_of(second), 0, "no SERVER, no level");
+    r.release_unpublished(second);
+    let after = state(&mut r);
+    assert_eq!(after.1, with_second.1.map(|n| n - 1), "its reference went");
+    assert!(
+        after.0 .1 + 1 == with_second.0 .1,
+        "its object went: {:?} {:?}",
+        after.0,
+        with_second.0
+    );
+    assert_eq!(
+        (after.2, after.3, after.4),
+        (with_second.2, with_second.3, with_second.4)
+    );
+    assert_eq!(r.vmos.file_server(vr.id), Some(first));
+}
+
+/// The argument that a maker's handle may carry WAIT (ST5): a VMO object **raises only NO_HOLDERS**, whatever its flags, so a handle with WAIT shows that one bit and nothing else; and no VMO handle
+/// can set a signal (`event_signal` is for events: WRONG_TYPE), so no one but the kernel changes it.
+#[test]
+fn a_vmo_object_raises_only_no_holders_and_no_handle_sets_a_signal() {
+    use ipc::vmo_obj::{EXEC, NO_HOLDERS, SERVER, VIEW, WRITE};
+    let mut r = R::new(0, 0);
+    let file = r.file;
+    let vr = r.behind(file).0;
+    let rights = Rights(Rights::VMO.0 | Rights::WAIT.0 | Rights::SIGNAL.0);
+    for flags in 0..32u8 {
+        assert_eq!(flags & !(VIEW | EXEC | WRITE | SERVER | NO_HOLDERS), 0);
+        let h = r.object_with_flags(vr, flags, rights);
+        let sig = r.signals_of(h);
+        assert_eq!(
+            sig & !abi::signals::NO_HOLDERS,
+            0,
+            "flags {flags:#x}: a VMO object raises only NO_HOLDERS (got {sig:#x})"
+        );
+        assert_eq!(sig != 0, flags & NO_HOLDERS != 0, "flags {flags:#x}");
+        for (clear, set) in [(0, 1), (0, abi::signals::NO_HOLDERS), (u32::MAX, 0)] {
+            assert_eq!(
+                r.event_signal_on(h, clear, set),
+                Err(Status::WrongType),
+                "flags {flags:#x}: event_signal on a VMO handle"
+            );
+        }
+    }
+}
+
+/// A maker's death leaves the file with **no** maker, and the only objects that could claim it again are non-view objects of the same VMO: a claim through a **view** is refused (BAD_STATE, nothing
+/// changed) whether or not the file has a maker, so a FILE VMO (whose maker is its only non-view object, the view being all `vmo_create_view` makes) cannot be re-adopted. (The ABI cannot observe
+/// `server == None`; the suite's `a_file_vmo_cannot_be_re_adopted` shows what a program can.)
+#[test]
+fn after_the_makers_death_only_a_non_view_object_can_claim_the_file() {
+    let mut r = R::new(0, 0);
+    let file = r.file;
+    let vr = r.behind(file).0;
+    let maker = r.make_unpublished(vr);
+    r.claim_object(vr, maker).unwrap();
+    assert_eq!(r.vmos.file_server(vr.id), Some(maker));
+    r.release_unpublished(maker);
+    assert_eq!(r.vmos.file_server(vr.id), None, "the file has no maker");
+    assert_eq!(r.vmos.file_claimable(vr.id), Some(true));
+    // a view-flagged object (counted, as `vmo_create_view` counts it): the claim is refused and the file is untouched
+    let vh = r.other_object(file, Rights::VMO, true);
+    let view = r.behind(vh).1;
+    let before = (r.fingerprint(), r.vmos.file_counts(vr.id), r.flags_of(view));
+    assert_eq!(r.claim_object(vr, view), Err(Status::BadState));
+    assert_eq!(r.vmos.file_server(vr.id), None, "still no maker");
+    assert_eq!(
+        (r.fingerprint(), r.vmos.file_counts(vr.id), r.flags_of(view)),
+        before
+    );
+    // a new non-view object claims it at once, reading the view's count (one holder outside: the level stays down)
+    let next = r.make_unpublished(vr);
+    r.claim_object(vr, next).unwrap();
+    assert_eq!(r.vmos.file_server(vr.id), Some(next));
+    assert_eq!(
+        r.flags_of(next),
+        ipc::vmo_obj::SERVER,
+        "one outside: no level"
+    );
 }

@@ -1223,8 +1223,8 @@ fn a_loggers_walk_names_the_spaces_that_lost_a_translation() {
 /// **STR15: the claim, the maker's death and the re-claim are steps too**, checked against a reference that keeps the maker, the note's bit and the level (the flags of the maker's object, settled as
 /// the kernel settles them). A claim succeeds exactly when the reference has no maker (the VMO has a content size from the start); `file_server` is the reference's maker after every step; a file
 /// never has two notes queued, whatever the sequence of deaths and claims (half the seeds leave the notes queued until a step drains them, so a note outlives its maker); and after the notes are
-/// drained the level of the current maker is up exactly when the count is 0. (A claim **through a view** never succeeds: that is `ksys::stream::claim`'s refusal of an object with VIEW, tested on the host in
-/// `ksys/tests/pager_calls.rs`, with the call's own checks.) Negative control `fault-holders-unclaim-clears-pending` (an unclaim that clears the note's bit) must fail it with two notes for one file.
+/// drained the level of the current maker is up exactly when the count is 0. (A claim **through a view** is not a step: `ksys::stream::claim` refuses an object with VIEW (BAD_STATE; no call reaches it, since
+/// `create_maker_in` refuses a view with ACCESS_DENIED first, `ksys/tests/create_calls.rs`), tested there on the host with `after_the_makers_death_only_a_non_view_object_can_claim_the_file`.) Negative control `fault-holders-unclaim-clears-pending` (an unclaim that clears the note's bit) must fail it with two notes for one file.
 #[test]
 fn a_files_outside_counts_equal_a_recount_of_its_holders() {
     use kcore::aspace::{FileAt, Hold};
@@ -1373,8 +1373,8 @@ fn a_files_outside_counts_equal_a_recount_of_its_holders() {
                 }
                 11 if step > 20 => {
                     // the maker's object is destroyed: the file has none, a note already queued stays
-                    if maker.take().is_some() {
-                        vmos.file_unclaim(file.id);
+                    if let Some(m) = maker.take() {
+                        vmos.file_unclaim(file.id, Some(m));
                     }
                 }
                 12 if step > 20 => {
@@ -1415,6 +1415,12 @@ fn a_files_outside_counts_equal_a_recount_of_its_holders() {
                 vmos.file_counts(file.id),
                 Some((out, ex, wr)),
                 "{ctx}: the counts against a recount of the holders"
+            );
+            // (a hold's end never allocates: the notes queued never exceed the room made with the file's record)
+            let (queued, room) = vmos.file_notes_room();
+            assert!(
+                queued <= room,
+                "{ctx}: {queued} notes queued, room for {room}"
             );
             // (an add that raises the count from 0 settles the maker's level, as `vmo_create_view` does)
             if before == 0 && out > 0 && maker.is_some() {
@@ -1473,8 +1479,8 @@ fn a_files_outside_counts_equal_a_recount_of_its_holders() {
             Some((0, 0, 0)),
             "seed {seed}: all given back"
         );
-        if maker.is_some() {
-            vmos.file_unclaim(file.id);
+        if let Some(m) = maker {
+            vmos.file_unclaim(file.id, Some(m));
         }
         assert!(vmos.take_holders().is_none());
         vmos.release(&mut mm, &mut jobs, file.id).unwrap();

@@ -2864,7 +2864,7 @@ pub fn timer_create(
 #[derive(Default)]
 pub struct Closed {
     pub credit: Option<(JobId, usize, u64)>,
-    pub vmo: Option<(crate::aspace::VmoRef, u8)>,
+    pub vmo: Option<(crate::aspace::VmoRef, u8, ObjId)>,
     gone: Option<crate::object::Destroyed<KObj>>,
 }
 
@@ -2909,7 +2909,7 @@ pub fn close(
             if let Some(d) = out.gone.as_ref() {
                 out.credit = d.credit;
                 out.vmo = match d.body {
-                    KObj::Vmo(id, f) => Some((id, f)),
+                    KObj::Vmo(id, f) => Some((id, f, d.id)),
                     _ => None,
                 };
             }
