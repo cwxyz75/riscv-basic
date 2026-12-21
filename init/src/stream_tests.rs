@@ -1803,6 +1803,74 @@ pub fn a_killed_clients_holds_are_given_back() -> Outcome {
     Ok(())
 }
 
+/// T390: a PRIVATE writable copy of a view, forked (`process_clone_region` SNAPSHOT puts a hidden node over the copy and hangs the fork's region under it): the file's maker hears
+/// NO_HOLDERS once, whichever of the two ends first. The copy is counted until its last reference goes, and the fork's region (a SNAPSHOT of a counted copy) shows the file's pages
+/// too, so it is counted as long as it lives: the count is 2 while both live, 1 after the first of them ends, and 0 after the second, with the level up.
+fn a_forked_private_mapping_case(parent_first: bool) -> Outcome {
+    let v = claimed_file(2, true, 8192)?;
+    let w = view(v)?;
+    let c = ok(
+        sys::vmo_create_child(w, 0, 8192, 0, rt::abi::child_flags::PRIVATE),
+        "a PRIVATE copy of a view",
+    )?
+    .a1 as u64;
+    let at = ok(
+        sys::process_map_anywhere(me()?, c, 0, 8192, PF_R | PF_W),
+        "map the copy",
+    )?
+    .a1 as u64;
+    ok(sys::vmo_write(c, 0, [7u8].as_ptr(), 1), "write the copy")?;
+    sys::handle_close(w);
+    ensure_eq!(counts(v)?.0, 1, "the copy holds the file");
+    // (the fork: the child process gets a SNAPSHOT of the region)
+    let p = proc_create()?;
+    ok(
+        sys::process_clone_region(me()?, p, at, rt::abi::clone_mode::SNAPSHOT),
+        "fork the region",
+    )?;
+    ensure_eq!(
+        counts(v)?.0,
+        2,
+        "the fork's region is counted as well as the copy"
+    );
+    ensure!(!level(v), "the file is held");
+    let end_copy = |at: u64| -> Outcome {
+        sys::handle_close(c);
+        ok(sys::process_unmap(me()?, at), "unmap the copy")?;
+        Ok(())
+    };
+    let end_fork = || -> Outcome {
+        ok(sys::process_kill(p, 5), "end the fork")?;
+        wait_ended(p, 20_000)?;
+        sys::handle_close(p);
+        Ok(())
+    };
+    if parent_first {
+        end_copy(at)?;
+        ensure_eq!(counts(v)?.0, 1, "the fork holds the file after its parent");
+        ensure!(!level(v), "the fork still holds the file");
+        end_fork()?;
+    } else {
+        end_fork()?;
+        ensure_eq!(counts(v)?.0, 1, "the copy holds the file after the fork");
+        ensure!(!level(v), "the copy still holds the file");
+        end_copy(at)?;
+    }
+    hears(v, "the last of the copy and the fork went")?;
+    ensure_eq!(
+        counts(v)?,
+        (0, 0, 0),
+        "every count was given back (parent first: {parent_first})"
+    );
+    Ok(())
+}
+
+/// T390: see `a_forked_private_mapping_case`: the parent first (which leaked the count) and the child first.
+pub fn a_forked_private_mapping_lets_the_file_go() -> Outcome {
+    a_forked_private_mapping_case(true)?;
+    a_forked_private_mapping_case(false)
+}
+
 /// A view made after the signal lowers it: the maker has heard the last go and not closed yet; a new view takes the level down at once, before the call returns, and the maker's wait is
 /// armed again (it hears the second last close, and the level it saw before is not a stale one).
 pub fn a_view_made_after_the_signal_lowers_it() -> Outcome {

@@ -1002,8 +1002,19 @@ fn note_writable_gone(
 /// A VMO's parent: the node it inherits unwritten pages from, and where its page 0 sits in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Link {
-    id: u64,
+    /// The parent's id: never 0 (an id's low bits are its slot + 1), so that `Option<Link>` has a niche and a VMO's slot keeps its size (KT13; held by the size assertion on `Vmo` below the region's).
+    id: core::num::NonZeroU64,
     offset: u64,
+}
+
+impl Link {
+    /// The link to node `id`, page 0 of this node at `offset` in it. `None` for id 0, which no node has (an id's low bits are its slot + 1).
+    fn new(id: u64, offset: u64) -> Option<Link> {
+        Some(Link {
+            id: core::num::NonZeroU64::new(id)?,
+            offset,
+        })
+    }
 }
 
 /// A VMO borrowed for change (`Vmos::vmo_in`): it derefs to the record, and when it is dropped it bumps the family's shape counter (`SlotTable::shape`) if the
@@ -1328,10 +1339,12 @@ struct Vmo {
     /// A file VMO's content size, its time of change and its append hold (STR1, `file.rs`): made the first time a content size is set; `None` is a VMO with none, which
     /// behaves as before. A heap cell the VMO's record pays for (`job::VMO_RECORD_BYTES`), so the slot keeps its size.
     file: Option<crate::fbox::FBox<FileRec>>,
-    /// A PRIVATE child made from a view of a file VMO (STR7): the file's `outside` counts it, from its attach until its last reference goes (`Vmos::child_outside`; its source is its
-    /// parent). A bit in the padding beside the other bools.
-    out_counted: bool,
-    /// With `out_counted`: the child's handle was made with EXECUTE, so the file's `exec_out` counts it too (it can run the file's bytes through a mapping of it, which is no view's region).
+    /// The file VMO whose `outside` counts this VMO (STR7, T390): a PRIVATE child made from a view of it (`Vmos::child_outside`), from its attach until its last reference goes, and a
+    /// SNAPSHOT of a counted VMO (`child_attach`: it shows the file's pages through the hidden node the SNAPSHOT put over the copy). The copy **names** the file and does not find it
+    /// through its parent, which a SNAPSHOT makes a hidden node with no file record. The file cannot go while the copy is there (the chain of links holds a reference on each node
+    /// above it, and a merge keeps the link to the file), so its id is never another VMO's. `None`: not counted. Its niche keeps the slot's size.
+    out_file: Option<core::num::NonZeroU64>,
+    /// With `out_file`: the handle the copy was made from had EXECUTE, so the file's `exec_out` counts it too (it can run the file's bytes through a mapping of it, which is no view's region).
     out_exec: bool,
 }
 
@@ -1382,7 +1395,10 @@ impl CopyWindow {
         n: 0,
         page: [0; SHALLOW_COPY_PAGES as usize],
         frame: 0,
-        link: Link { id: 0, offset: 0 },
+        link: Link {
+            id: core::num::NonZeroU64::MIN,
+            offset: 0,
+        },
     };
 }
 
@@ -4022,13 +4038,13 @@ impl Vmos {
             let seat = v.place;
             let parent_base = cur.base.saturating_sub(l.offset);
             let next = self
-                .vmo(l.id)
+                .vmo(l.id.get())
                 .and_then(|p| p.children.from(seat, true))
                 .map(|(_, s)| s);
             if let Some(s) = next {
                 return self.pre_enter(root, cur, s, parent_base);
             }
-            self.stand(root, cur, l.id, parent_base, true);
+            self.stand(root, cur, l.id.get(), parent_base, true);
         }
     }
 
@@ -4145,7 +4161,7 @@ impl Vmos {
         let Some(pl) = v.parent else {
             return;
         };
-        let Some(pv) = self.vmo(pl.id) else {
+        let Some(pv) = self.vmo(pl.id.get()) else {
             return;
         };
         let par_base = base.saturating_sub(pl.offset);
@@ -4153,13 +4169,13 @@ impl Vmos {
         // that is left alone, and the child takes its seat, unwalked. A plain node's seat can be taken only by a node made since the walk began, which shows
         // the changed state)
         cur.anchor = Anc {
-            id: pl.id,
+            id: pl.id.get(),
             uid: pv.uid,
             base: par_base,
             seat: v.place,
         };
         cur.after = [!(v.hidden && !up); 2];
-        if pl.id == root.id || !pv.hidden {
+        if pl.id.get() == root.id || !pv.hidden {
             return;
         }
         // (a hidden parent merges into its other child when this one goes, and the child takes its seat: go on from the grandparent at the parent's seat, unless the
@@ -4167,10 +4183,10 @@ impl Vmos {
         // after its seat)
         let rest = pv.children.from(v.place, true).is_some();
         if let Some(gl) = pv.parent {
-            if let Some(gv) = self.vmo(gl.id) {
+            if let Some(gv) = self.vmo(gl.id.get()) {
                 cur.via = (pv.uid, v.place);
                 cur.anchor = Anc {
-                    id: gl.id,
+                    id: gl.id.get(),
                     uid: gv.uid,
                     base: par_base.saturating_sub(gl.offset),
                     seat: pv.place,
@@ -4510,7 +4526,7 @@ impl Vmos {
                 return false;
             }
             links = links.saturating_add(1);
-            at = l.id;
+            at = l.id.get();
         }
         self.note_exec_view(id);
         true
@@ -4520,14 +4536,14 @@ impl Vmos {
     /// under the code-creation policy writes them any more. Refuses nothing. Called by `claim_code_exec`, and at the executable mappings the policy does not cover (a job
     /// outside it, which may have mapped a child executable before a job it shares ancestors with was put under the policy). A chain deeper than the bound is marked to the bound.
     pub fn note_exec_view(&mut self, id: u64) {
-        let mut at = self.vmo(id).and_then(|v| v.parent).map(|l| l.id);
+        let mut at = self.vmo(id).and_then(|v| v.parent).map(|l| l.id.get());
         let mut links = 0u64;
         while let Some(a) = at.filter(|_| links < crate::mapwalk::WALK_BUDGET) {
             let Some(mut v) = Self::vmo_in(&mut self.slots, a) else {
                 break;
             };
             v.exec_view = true;
-            at = v.parent.map(|l| l.id);
+            at = v.parent.map(|l| l.id.get());
             links = links.saturating_add(1);
         }
     }
@@ -4554,7 +4570,7 @@ impl Vmos {
         }
         let ordinary_parent = v
             .parent
-            .and_then(|l| self.vmo(l.id))
+            .and_then(|l| self.vmo(l.id.get()))
             .is_some_and(|p| !p.hidden && p.kind == VmoKind::Plain);
         if v.kind != VmoKind::Plain || v.hidden || v.large || v.tracked() || !ordinary_parent {
             return Err(VmoError::NotCopyable);
@@ -4924,7 +4940,7 @@ impl Vmos {
             pend: Pend::None,
             name: None,
             file: None,
-            out_counted: false,
+            out_file: None,
             out_exec: false,
         })
     }
@@ -4978,7 +4994,7 @@ impl Vmos {
             pend: Pend::None,
             name: None,
             file: None,
-            out_counted: false,
+            out_file: None,
             out_exec: false,
         })
     }
@@ -5374,7 +5390,7 @@ impl Vmos {
             return Some(ChainStep::More);
         }
         *budget = budget.saturating_sub(1);
-        at.node = link.id;
+        at.node = link.id.get();
         at.page = next;
         at.own = false;
         None
@@ -5405,7 +5421,7 @@ impl Vmos {
             return Some(ChainStep::More);
         }
         *budget = budget.saturating_sub(1);
-        at.node = link.id;
+        at.node = link.id.get();
         at.page = at.page.saturating_add(link.offset);
         at.own = false;
         None
@@ -6849,7 +6865,7 @@ impl Vmos {
         let Some(op) = page.checked_add(l.offset) else {
             return Takeover::No;
         };
-        let Some(o) = self.vmo(l.id) else {
+        let Some(o) = self.vmo(l.id.get()) else {
             return Takeover::No;
         };
         if !o.hidden || o.job != v.job || !matches!(o.committed.entry(op), Entry::Frame(_)) {
@@ -6886,7 +6902,7 @@ impl Vmos {
                 break;
             }
         }
-        Takeover::Source(l.id, op)
+        Takeover::Source(l.id.get(), op)
     }
 
     /// The parent links above VMO `id`, counted up to `cap` (`None`: the VMO is gone): a reading for a test (`debug_stat` 396, VID5), bounded by `cap` reads of a
@@ -6896,7 +6912,7 @@ impl Vmos {
         let mut n = 0;
         while n < cap {
             let Some(l) = at.parent else { break };
-            at = self.vmo(l.id)?;
+            at = self.vmo(l.id.get())?;
             n = n.saturating_add(1);
         }
         Some(n)
@@ -6909,7 +6925,7 @@ impl Vmos {
 
     /// The node VMO `id` inherits from (after a SNAPSHOT of it, the hidden node that holds its pages), if any.
     pub fn parent_of(&self, id: u64) -> Option<u64> {
-        self.vmo(id).and_then(|v| v.parent).map(|l| l.id)
+        self.vmo(id).and_then(|v| v.parent).map(|l| l.id.get())
     }
 
     /// Does the VMO inherit pages from another (it is a child or the source of a SNAPSHOT)?
@@ -6978,7 +6994,7 @@ impl Vmos {
         // (no entry of its own, holes included: a hole shadows what the node it hangs under shows)
         if v.committed.next_entry_at_or_after(0).is_some()
             || end > v.inherit
-            || !self.vmo(l.id)?.hidden
+            || !self.vmo(l.id.get())?.hidden
         {
             return None;
         }
@@ -7005,7 +7021,7 @@ impl Vmos {
             || v.pager_above
             || v.holder.range
             || end > v.inherit
-            || !self.vmo(l.id)?.hidden
+            || !self.vmo(l.id.get())?.hidden
         {
             return None;
         }
@@ -7168,7 +7184,7 @@ impl Vmos {
         if i != w.n {
             return None;
         }
-        let mut h = Self::vmo_in(&mut self.slots, w.link.id)?;
+        let mut h = Self::vmo_in(&mut self.slots, w.link.id.get())?;
         h.children.reserve(1).ok()?;
         Some(w.link)
     }
@@ -7182,7 +7198,7 @@ impl Vmos {
         let Some((place, job, pend)) = self.vmo(child).map(|c| (c.uid, c.job, c.pend)) else {
             return;
         };
-        if let Some(mut h) = Self::vmo_in(&mut self.slots, l.id) {
+        if let Some(mut h) = Self::vmo_in(&mut self.slots, l.id.get()) {
             // (room was made by `shallow_plan`: the insert does not allocate)
             h.children.insert(place, child).reserved();
             h.refs = h.refs.saturating_add(1);
@@ -7489,7 +7505,7 @@ impl Vmos {
                     .vmo(source)
                     .and_then(|v| v.parent)
                     .ok_or(VmoError::Gone)?;
-                let mut hv = Self::vmo_in(&mut self.slots, h.id).ok_or(VmoError::Gone)?;
+                let mut hv = Self::vmo_in(&mut self.slots, h.id.get()).ok_or(VmoError::Gone)?;
                 hv.children.reserve(1).map_err(no_memory)?;
             }
             // (a new node's own two children are held inline; a reuse the attach may find needed instead takes its slot in the attach's own hold, `settle_shape`)
@@ -7502,7 +7518,9 @@ impl Vmos {
     #[inline(never)]
     fn held_parent(&self, source: u64) -> Option<u64> {
         let l = self.vmo(source)?.parent?;
-        self.vmo(l.id).filter(|p| Self::held_off(p)).map(|_| l.id)
+        self.vmo(l.id.get())
+            .filter(|p| Self::held_off(p))
+            .map(|_| l.id.get())
     }
 
     /// The child `child_prepare` makes, placed: not yet part of the family.
@@ -7552,7 +7570,7 @@ impl Vmos {
             pend: Pend::None,
             name: None,
             file: None,
-            out_counted: false,
+            out_file: None,
             out_exec: false,
         })
     }
@@ -7637,7 +7655,7 @@ impl Vmos {
             return Err(self.held_refused(h));
         }
         if let Some(l) = self.snapshot_reuse(source, offset, pages) {
-            let mut h = Self::vmo_in(&mut self.slots, l.id).ok_or(VmoError::Gone)?;
+            let mut h = Self::vmo_in(&mut self.slots, l.id.get()).ok_or(VmoError::Gone)?;
             return h.children.reserve(1).map_err(|_| VmoError::NoMemory);
         }
         // (a shallow plan pays nothing for a node: `snapshot_shallow` gives back what was paid)
@@ -7680,7 +7698,11 @@ impl Vmos {
                     v.children.insert(place, child).reserved();
                     v.refs = v.refs.saturating_add(1);
                 }
-                Link { id: source, offset }
+                // (a source that is no node: the caller found it)
+                let Some(l) = Link::new(source, offset) else {
+                    return;
+                };
+                l
             }
             ChildMode::Snapshot => {
                 let Some(l) = self.snapshot_link(jobs, (child, source), (offset, pages)) else {
@@ -7700,6 +7722,10 @@ impl Vmos {
             c.set_inherit(pages);
             c.pager_above = pager_above;
         }
+        if mode == ChildMode::Snapshot {
+            // (T390: a SNAPSHOT of a copy counted in a file shows the file's pages, so it is counted in the same file)
+            self.snapshot_outside(child, source);
+        }
     }
 
     /// The link a SNAPSHOT child gets: under the source's own hidden parent when it can be reused (`snapshot_reuse`), under it with copies of the source's few own pages
@@ -7713,7 +7739,7 @@ impl Vmos {
     ) -> Option<Link> {
         if let Some(l) = self.snapshot_reuse(source, offset, pages) {
             let place = self.vmo(child).map_or(0, |c| c.uid);
-            if let Some(mut h) = Self::vmo_in(&mut self.slots, l.id) {
+            if let Some(mut h) = Self::vmo_in(&mut self.slots, l.id.get()) {
                 h.children.insert(place, child).reserved();
                 h.refs = h.refs.saturating_add(1);
             }
@@ -7731,7 +7757,7 @@ impl Vmos {
                 "a staged child reached the hidden path (`child_settle` goes first)"
             );
             let hidden = self.snapshot_hidden(jobs, child, source)?;
-            Some(Link { id: hidden, offset })
+            Link::new(hidden, offset)
         }
     }
 
@@ -7782,15 +7808,12 @@ impl Vmos {
             // (the hidden node takes the source's seat among its siblings, `place_hidden` having given it the source's place: a walk's cursor that is at a sibling
             // before the seat finds the node there, and one that is in the source's subtree goes on to the siblings after the seat)
             let place = self.vmo(source).map_or(0, |v| v.place);
-            if let Some(mut p) = Self::vmo_in(&mut self.slots, l.id) {
+            if let Some(mut p) = Self::vmo_in(&mut self.slots, l.id.get()) {
                 p.children.replace(place, hidden);
             }
         }
         if let Some(mut v) = Self::vmo_in(&mut self.slots, source) {
-            v.set_parent(Some(Link {
-                id: hidden,
-                offset: 0,
-            }));
+            v.set_parent(Link::new(hidden, 0));
             v.had_parent = true;
             v.set_inherit(pages);
         }
@@ -7908,7 +7931,7 @@ impl Vmos {
         let (_, c) = pv.children.first()?;
         let cv = self.vmo(c)?;
         let link = cv.parent?;
-        if link.id != p || cv.job != pv.job {
+        if link.id.get() != p || cv.job != pv.job {
             return None;
         }
         Some((c, pv.job, pv.parent, pv.inherit, link.offset, cv.inherit))
@@ -8057,7 +8080,7 @@ impl Vmos {
             }
         }
         if let Some(l) = pparent {
-            if let Some(mut pp) = Self::vmo_in(&mut self.slots, l.id) {
+            if let Some(mut pp) = Self::vmo_in(&mut self.slots, l.id.get()) {
                 pp.children.replace(seat, c);
             }
         }
@@ -8418,7 +8441,7 @@ impl Vmos {
             }
             self.audit_children(v, id)?;
             if let Some(l) = v.parent {
-                let pv = self.vmo(l.id).ok_or("a parent that does not exist")?;
+                let pv = self.vmo(l.id.get()).ok_or("a parent that does not exist")?;
                 if pv.children.get(v.place) != Some(id) {
                     return Err("a parent that does not list its child");
                 }
@@ -8445,7 +8468,7 @@ impl Vmos {
             let Some(cv) = self.vmo(c) else {
                 return core::ops::ControlFlow::Break("a child that does not exist");
             };
-            if cv.parent.map(|l| l.id) != Some(id) {
+            if cv.parent.map(|l| l.id.get()) != Some(id) {
                 return core::ops::ControlFlow::Break("a child that does not name its parent");
             }
             if cv.place != place {
@@ -8620,7 +8643,7 @@ impl Vmos {
         };
         let (file_node, source, exec) = (
             v.file.as_deref().map(|f| f.append.st.node()),
-            v.out_counted.then_some(v.parent).flatten(),
+            v.out_file,
             v.out_exec,
         );
         if let Some(node) = file_node {
@@ -8628,7 +8651,11 @@ impl Vmos {
             self.node_retired(node);
         }
         if let Some(src) = source {
-            self.file_out_drop(src.id, Hold { exec, write: false });
+            debug_assert!(
+                self.vmo(src.get()).is_some_and(|f| f.file.is_some()),
+                "the file of a counted copy is gone or has no record"
+            );
+            self.file_out_drop(src.get(), Hold { exec, write: false });
         }
     }
 
@@ -8657,13 +8684,13 @@ impl Vmos {
     #[inline(never)]
     fn leave_parent(&mut self, parent: Option<Link>, place: u64, child: u64) -> Option<u64> {
         let l = parent?;
-        if let Some(mut p) = Self::vmo_in(&mut self.slots, l.id) {
+        if let Some(mut p) = Self::vmo_in(&mut self.slots, l.id.get()) {
             // (the seat is the child's own: a seat another node took, a merge's, is not removed)
             if p.children.get(place) == Some(child) {
                 p.children.remove(place);
             }
         }
-        Some(l.id)
+        Some(l.id.get())
     }
 
     /// What a VMO that goes gives back besides its pages: `credit_unattached`, and the large pages of a LARGE one (T318). A frame of its own (KT13).
@@ -10423,7 +10450,7 @@ impl Vmos {
         let start = match parent {
             Some(l) if !windowed => pg
                 .checked_add(l.offset)
-                .and_then(|up| self.chain_start(l.id, up, None)),
+                .and_then(|up| self.chain_start(l.id.get(), up, None)),
             _ => self.chain_start(id, pg, None),
         };
         if let Some(start) = start {
@@ -11601,6 +11628,8 @@ impl PermBits {
 
 // (a region holds its VMO's `VmoRef`, id and uid (OD415), so it is 64 bytes, not the 56 it was, and `REGION_RECORD_BYTES` follows from the types: 408 to 664, the size class of a chunk of its map moved)
 const _: () = assert!(core::mem::size_of::<Region>() <= 64);
+// (a VMO's slot keeps its size, KT13: `out_file` and the `Option<Link>` niche made room for the file a private copy is counted in, T390; `record_bytes` holds the charge)
+const _: () = assert!(core::mem::size_of::<Vmo>() <= 376);
 
 struct Region {
     pages: u64,
