@@ -79,6 +79,7 @@ File and line references are to commit 1c1cfc87 (2026-12-20); find the named fun
 | STR17 | The client makes its own stream: `OPEN`, `CLONE` and `GETVMO` answer a duplicate of a view the server keeps per file (memfsd, procd), and the per-holder charge to the file's account goes | STR9, STR12, STR15 |
 | STR18 | Kernel: every VMO has a content size from its creation (a child's is the exact length asked for); the file record is made when first needed; streams on any VMO `vmo_read` reads (`docs/records/vmo-content-size-uniform-2026-12-21.md`) | STR15 |
 | STR19 | memfsd's boot-image files: the read lender is a view of an exact-length read-only child, and the copies go; procd makes its snapshot at its length | STR15, STR17, STR18 |
+| T388 | Intermittent: the quota session's bomb phase returns -1002 with no thread phase (tidy, epic streams; reproduce first, then fix) | none |
 
 **Order.** STR1, then STR2, STR3 and STR7 in parallel with STR8; STR4, STR5, STR6 in turn. STR9 lands before fsd, so the stream calls meet
 real programs before the dirty trap exists.
