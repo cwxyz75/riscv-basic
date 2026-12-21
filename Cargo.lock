@@ -971,6 +971,8 @@ name = "svc"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "failalloc",
+ "falloc",
  "kcore",
  "names",
 ]

@@ -5,75 +5,33 @@
 //! connection's account; and a hold older than the timeout ends the connection.
 
 use crate::cookies::{CookieBegin, CookieTable};
-use crate::room::Room;
 use crate::{AccountId, Accounts, Refuse};
-use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::vec::Vec;
+use falloc::{FMap, FSet, FVec, NoMemory, Reserved};
 
 /// A reply waiting for room in the client's queue.
 #[derive(Debug)]
 pub struct Held {
-    pub bytes: Vec<u8>,
+    pub bytes: FVec<u8>,
     /// A handle travelling with the reply (the runtime closes it if the reply is dropped).
     pub handle: Option<u64>,
     /// When it was first held (the runtime's clock), for the timeout.
     pub since: u64,
 }
 
-/// The bytes the heap must be able to take for a node of an ordered map or set that holds one more entry of `entry` bytes: the whole
-/// node a lone entry may need (11 entries and 12 edges, and its header).
-pub(crate) const fn node_bytes(entry: usize) -> usize {
-    16 + 11 * entry + 12 * 8
+/// What one entry of an `FMap` or `FSet` whose entries (key and value together) are `entry` bytes holds of the heap at most: its share of the chunks
+/// (`falloc::fmap`: a map of `n` entries keeps at most `4n / CHUNK + 1` chunks, each of `CHUNK` entries, and a slot of the outer list that at most doubles).
+/// What a map holds whatever its size (its first chunk, the spare it keeps) is not an entry's: it is part of the record that owns the map.
+pub const fn fmap_entry_bytes(entry: usize) -> usize {
+    let per_chunk = falloc::fmap::chunk_block_bytes(entry) + falloc::fmap::OUTER_SLOT_BYTES;
+    per_chunk.div_ceil(falloc::fmap::CHUNK_SHARE)
 }
 
-/// What admitting one connection of state `C` costs the server's heap: the table's slot (the whole node a lone entry may need), its
-/// place in the connection index, and a `u64` set of the server's own (the runtime keeps the channel ids of its connections in one). A
-/// `const` with a host test of its bound (`tests/conns.rs`).
+/// What admitting one connection of state `C` costs the server's heap: its entry in the table, in the index by account, and in a `u64` set of the
+/// server's own (the runtime keeps the channel ids of its connections in one). A `const` with a host test of its bound (`tests/conns.rs`).
 pub const fn conn_bytes<C>() -> usize {
-    node_bytes(8 + core::mem::size_of::<Conn<C>>()) + node_bytes(16) + node_bytes(8)
-}
-
-/// What one insert into a B-tree of `len` entries may allocate, when one entry costs `one` bytes (the figure of [`conn_bytes`] or
-/// [`node_bytes`]): a tree of `n` entries is at least half full below the root (a node has 5 to 11 entries, so 6 to 12 edges), so its
-/// height is at most `ceil(log6 n) + 1`, and one insert splits at most one node per level and adds a root, so at most `height + 1` new
-/// nodes (QDEF2 review, finding 6; D20). The runtime asks its heap for this much before an insert, because `BTreeMap` cannot report a
-/// refused allocation: a server needs no slack beyond it.
-pub const fn split_bytes(len: usize, one: usize) -> usize {
-    one.saturating_mul(chain_count(len))
-}
-
-/// The nodes of one tree one insert into `len` entries may allocate: the height's worth of splits and a root.
-pub const fn chain_count(len: usize) -> usize {
-    let n = len as u64 + 1;
-    let (mut h, mut reach) = (1usize, 6u64);
-    while reach < n {
-        reach = reach.saturating_mul(6);
-        h += 1;
-    }
-    h + 2
-}
-
-/// Ask `room` for what one insert of an entry of `entry` bytes into an ordered map or set of `len` entries allocates: [`chain_count`]
-/// nodes of [`node_bytes`] size, held at once (D20: the real layouts, so that a probe that passes is an insert that succeeds).
-pub fn tree_ask(room: &mut dyn Room, entry: usize, len: usize) -> bool {
-    ask_nodes(room, entry, chain_count(len))
-}
-
-/// Ask `room` for `count` nodes of a tree of entries of `entry` bytes: half of them leaves (a leaf has no edges, so it is a smaller block,
-/// of another class, and it is the first node an empty tree makes and the bottom of every split) and the rest internal nodes.
-pub fn ask_nodes(room: &mut dyn Room, entry: usize, count: usize) -> bool {
-    let leaves = count.div_ceil(2).max(1);
-    room.room_blocks(16 + 11 * entry, leaves)
-        && room.room_blocks(node_bytes(entry), count.saturating_sub(leaves))
-}
-
-/// Ask `room` for what admitting one connection of state `C` into a table of `len` connections allocates: for each of the three
-/// trees of [`conn_bytes`], [`chain_count`] nodes of its node size, as blocks held at once.
-pub fn ask_conn<C>(room: &mut dyn Room, len: usize) -> bool {
-    let n = chain_count(len);
-    ask_nodes(room, 8 + core::mem::size_of::<Conn<C>>(), n)
-        && ask_nodes(room, 16, n)
-        && ask_nodes(room, 8, n)
+    fmap_entry_bytes(8 + core::mem::size_of::<Conn<C>>())
+        + fmap_entry_bytes(16)
+        + fmap_entry_bytes(8)
 }
 
 struct Conn<C> {
@@ -88,14 +46,14 @@ struct Conn<C> {
 
 /// The connections of one server, keyed by the number the port binding reports.
 pub struct ConnTable<C> {
-    map: BTreeMap<u64, Conn<C>>,
+    map: FMap<u64, Conn<C>>,
     next: u64,
     /// The held replies, by (when first held, connection): the loop asks for the oldest on every wakeup, so the answer is the first entry, not a
     /// scan of every connection (T192). Kept in step with each `Conn::held` by `hold`, `take_held`, `rehold` and `remove`.
-    holds: BTreeSet<(u64, u64)>,
+    holds: FSet<(u64, u64)>,
     /// The connections by account, `(account, key)`: reaping asks for those of one account's subtree, never all of them. Kept in step with
     /// `map` by `insert` and `remove` (as `holds` is).
-    by_acct: BTreeSet<(AccountId, u64)>,
+    by_acct: FSet<(AccountId, u64)>,
 }
 
 impl<C> Default for ConnTable<C> {
@@ -107,10 +65,10 @@ impl<C> Default for ConnTable<C> {
 impl<C> ConnTable<C> {
     pub fn new() -> ConnTable<C> {
         ConnTable {
-            map: BTreeMap::new(),
+            map: FMap::new(),
             next: 1,
-            holds: BTreeSet::new(),
-            by_acct: BTreeSet::new(),
+            holds: FSet::new(),
+            by_acct: FSet::new(),
         }
     }
 
@@ -122,34 +80,40 @@ impl<C> ConnTable<C> {
         self.map.is_empty()
     }
 
-    /// Add a connection owned by `account` (charged one connection, along the chain), if the heap can grow by [`conn_bytes`] (`NoMemory`
-    /// otherwise, and nothing changes). The key is never reused while the server runs, so a stale port event cannot name a newer
-    /// connection.
+    /// Make the room for one more connection (the table's and the index's), or `NoMemory`: nothing else changes. `insert` makes it too (a second
+    /// call finds it made); a server that must answer before it accepts a handle makes it first.
+    pub fn reserve_one(&mut self) -> Result<(), NoMemory> {
+        self.map.reserve(1)?;
+        self.by_acct.reserve(1)
+    }
+
+    /// Add a connection owned by `account` (charged one connection, along the chain), if the tables can take it (`NoMemory` otherwise, and
+    /// nothing changes). The key is never reused while the server runs, so a stale port event cannot name a
+    /// newer connection.
     pub fn insert(
         &mut self,
         accounts: &mut Accounts,
-        room: &mut dyn Room,
         account: AccountId,
         state: C,
     ) -> Result<u64, Refuse> {
         accounts.can_charge_conn(account)?;
-        if !ask_conn::<C>(room, self.map.len()) {
-            return Err(Refuse::NoMemory);
-        }
+        self.reserve_one()?;
         accounts.charge_conn(account)?;
         let key = self.next;
         self.next += 1;
-        self.by_acct.insert((account, key));
-        self.map.insert(
-            key,
-            Conn {
-                state,
-                account,
-                held: None,
-                cookies: CookieTable::new(),
-                watch_unheld: false,
-            },
-        );
+        self.by_acct.insert_reserved((account, key)).reserved();
+        self.map
+            .insert_reserved(
+                key,
+                Conn {
+                    state,
+                    account,
+                    held: None,
+                    cookies: CookieTable::new(),
+                    watch_unheld: false,
+                },
+            )
+            .reserved();
         Ok(key)
     }
 
@@ -245,9 +209,8 @@ impl<C> ConnTable<C> {
     pub fn hold(
         &mut self,
         accounts: &mut Accounts,
-        room: &mut dyn Room,
         key: u64,
-        bytes: Vec<u8>,
+        bytes: FVec<u8>,
         handle: Option<u64>,
         now: u64,
     ) -> Result<(), Refuse> {
@@ -258,16 +221,14 @@ impl<C> ConnTable<C> {
         let n = u32::try_from(bytes.len()).map_err(|_| Refuse::Quota)?;
         accounts.can_charge_held(c.account, n)?;
         // (the bytes are already the server's: holding them grows only the set of holds)
-        if !tree_ask(&mut *room, 16, self.holds.len()) {
-            return Err(Refuse::NoMemory);
-        }
+        self.holds.reserve(1)?;
         accounts.charge_held(c.account, n)?;
         c.held = Some(Held {
             bytes,
             handle,
             since: now,
         });
-        self.holds.insert((now, key));
+        self.holds.insert_reserved((now, key)).reserved();
         Ok(())
     }
 
@@ -282,59 +243,66 @@ impl<C> ConnTable<C> {
     }
 
     /// Put a reply back that `take_held` returned and could not be sent, keeping its first `since`.
-    pub fn rehold(
-        &mut self,
-        accounts: &mut Accounts,
-        room: &mut dyn Room,
-        key: u64,
-        held: Held,
-    ) -> Result<(), Refuse> {
+    pub fn rehold(&mut self, accounts: &mut Accounts, key: u64, held: Held) -> Result<(), Refuse> {
         let c = self.map.get_mut(&key).ok_or(Refuse::NoSuchConn)?;
         let n = held.bytes.len() as u32;
         accounts.can_charge_held(c.account, n)?;
-        // (the set of holds grows by a node; the bytes are the server's already)
-        if !tree_ask(&mut *room, 16, self.holds.len()) {
-            return Err(Refuse::NoMemory);
-        }
+        // (the set of holds grows by an entry; the bytes are the server's already)
+        self.holds.reserve(1)?;
         accounts.charge_held(c.account, n)?;
-        self.holds.insert((held.since, key));
+        self.holds.insert_reserved((held.since, key)).reserved();
         c.held = Some(held);
         Ok(())
     }
 
     /// Keys with a held reply, oldest first.
-    pub fn held_keys(&self) -> Vec<u64> {
-        self.holds.iter().map(|&(_, k)| k).collect()
+    pub fn held_keys(&self) -> impl Iterator<Item = u64> + '_ {
+        self.holds.iter().map(|&(_, k)| k)
     }
 
     /// When the oldest hold times out (its `since` plus `timeout`), if any reply is held: the loop's deadline for ending connections whose client never reads.
     pub fn next_expiry(&self, timeout: u64) -> Option<u64> {
         self.holds
-            .first()
+            .iter()
+            .next()
             .map(|&(since, _)| since.saturating_add(timeout))
     }
 
-    /// Keys whose hold is older than `timeout` at `now`: these connections end. Only the holds are looked at, oldest first (nothing when none is held).
-    pub fn expired(&self, now: u64, timeout: u64) -> Vec<u64> {
+    /// The key whose hold is the oldest and is older than `timeout` at `now`, if there is one: the connection to end next. Only the first hold is looked at
+    /// (nothing when none is held). A caller ends connections with `while let Some(k) = first_expired(..) { .. remove(k) }`: no list is made, so ending them
+    /// allocates nothing.
+    pub fn first_expired(&self, now: u64, timeout: u64) -> Option<u64> {
         self.holds
             .iter()
-            .take_while(|&&(since, _)| now.saturating_sub(since) >= timeout)
+            .next()
+            .filter(|&&(since, _)| now.saturating_sub(since) >= timeout)
             .map(|&(_, k)| k)
-            .collect()
     }
 
-    /// The keys of the connections of `top` and every account below it: only that subtree is walked (its accounts, and the index
-    /// entries of each), never the server's other connections.
-    pub fn keys_within(&self, accounts: &Accounts, top: AccountId) -> Vec<u64> {
-        let mut out = Vec::new();
+    /// The key of one connection of `top` or an account below it, if any: only that subtree is walked (its accounts, and the index entries of each),
+    /// never the server's other connections. A caller that ends them all removes the one it is given and asks again.
+    pub fn any_within(&self, accounts: &Accounts, top: AccountId) -> Option<u64> {
         for a in accounts.subtree(top) {
-            out.extend(self.by_acct.range((a, 0)..=(a, u64::MAX)).map(|&(_, k)| k));
+            if let Some(&(_, k)) = self.by_acct.range((a, 0)..=(a, u64::MAX)).next() {
+                return Some(k);
+            }
         }
-        out
+        None
+    }
+
+    /// The keys of the connections of `top` and every account below it, in the order of the subtree walk: only that subtree is walked.
+    pub fn keys_within<'a>(
+        &'a self,
+        accounts: &'a Accounts,
+        top: AccountId,
+    ) -> impl Iterator<Item = u64> + 'a {
+        accounts
+            .subtree(top)
+            .flat_map(move |a| self.by_acct.range((a, 0)..=(a, u64::MAX)).map(|&(_, k)| k))
     }
 
     /// All keys.
-    pub fn keys(&self) -> Vec<u64> {
-        self.map.keys().copied().collect()
+    pub fn keys(&self) -> impl Iterator<Item = u64> + '_ {
+        self.map.keys().copied()
     }
 }

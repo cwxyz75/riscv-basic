@@ -4,7 +4,12 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use falloc::{FVec, NoMemory};
 use svc::pipeline::{Event, Link, Pipeline, Recv, Refused, SendError};
+
+fn fv<T: Clone>(xs: &[T]) -> FVec<T> {
+    FVec::try_from_slice(xs).unwrap()
+}
 
 type Msg = (Vec<u8>, Vec<u64>);
 
@@ -67,7 +72,7 @@ impl Link for Chan {
     fn recv(&mut self) -> Recv {
         let mut w = self.0.borrow_mut();
         match w.replies.pop_front() {
-            Some((b, h)) => Recv::Msg(b, h),
+            Some((b, h)) => Recv::Msg(fv(&b), fv(&h)),
             None if w.dead => Recv::Closed,
             None => Recv::Empty,
         }
@@ -79,8 +84,8 @@ impl Link for Chan {
 }
 
 /// A request whose payload is `tag`, under the id the pipeline gives.
-fn request(tag: u32) -> impl FnOnce(u32) -> Vec<u8> {
-    move |txid| [txid.to_le_bytes(), tag.to_le_bytes()].concat()
+fn request(tag: u32) -> impl FnOnce(u32) -> Result<FVec<u8>, NoMemory> {
+    move |txid| FVec::try_from_slice(&[txid.to_le_bytes(), tag.to_le_bytes()].concat())
 }
 
 fn submit(p: &mut Pipeline<u32>, c: &mut Chan, tag: u32) {
@@ -208,8 +213,8 @@ fn replies_nobody_asked_for_are_dropped_and_their_handles_closed() {
         got,
         vec![Event::Reply {
             token: 1,
-            bytes: [&txid.to_le_bytes()[..], b"mine"].concat(),
-            handles: vec![11],
+            bytes: fv(&[&txid.to_le_bytes()[..], b"mine"].concat()),
+            handles: fv(&[11]),
         }]
     );
     assert_eq!(c.0.borrow().closed_handles, vec![7, 8, 9, 10, 12]);

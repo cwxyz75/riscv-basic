@@ -156,6 +156,16 @@ impl<T> FVec<T> {
 }
 
 impl<T: Clone> FVec<T> {
+    /// Make the vector `n` elements long: cut it to `n`, or add copies of `x` up to `n` (room for all of them first, so that no element is added if
+    /// there is none: no memory leaves the vector as it was).
+    pub fn try_resize(&mut self, n: usize, x: T) -> Result<(), NoMemory> {
+        if n > self.0.len() {
+            self.try_reserve(n - self.0.len())?;
+        }
+        self.0.resize(n, x); // (room: no allocation)
+        Ok(())
+    }
+
     /// Add a copy of every element of `xs`, or none (no memory: the vector is as it was).
     pub fn try_extend_from_slice(&mut self, xs: &[T]) -> Result<(), NoMemory> {
         self.try_reserve(xs.len())?;

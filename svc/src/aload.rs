@@ -1,5 +1,5 @@
 //! Building a process from an ELF image, as a state machine that can be **resumed** (AVR3, OD416, S4-SPEC amendment of 2026-12-16 item 4): the pure half of
-//! `rt::spawn`. `no_std` + `alloc`, `forbid(unsafe_code)`; everything the kernel is asked is asked through [`Env`], so that the host tests run it against a fake that
+//! `rt::spawn`. `no_std`, `forbid(unsafe_code)`; everything the kernel is asked is asked through [`Env`], so that the host tests run it against a fake that
 //! counts what is made and what is given back.
 //!
 //! Two drivers share one set of steps (what the one-shot loader does between two reads of the image):
@@ -15,12 +15,10 @@
 //! machine and the one-shot loader accept and refuse the same images with the same error, by the same code. A piece is read a window at a time, the window doubling
 //! (16 KiB up to 1 MiB) as misses go on, so the parses a load makes are logarithmic in the image's tables, not one per window.
 
-extern crate alloc;
-
 use abi::rights::ProcessRights;
 use abi::user::STACK_TOP;
-use alloc::vec::Vec;
 use core::cell::Cell;
+use falloc::FVec;
 use kcore::elf::{self, Source};
 
 /// Why a spawn failed.
@@ -324,11 +322,10 @@ pub fn map_sync<E: Env, S: Source + ?Sized>(
     job: u64,
 ) -> Result<(u64, u64), SpawnError> {
     let at = place(env, proc, parsed, job)?;
-    let mut piece: Vec<u8> = Vec::new();
-    if piece.try_reserve_exact(COPY_PIECE).is_err() {
+    let mut piece: FVec<u8> = FVec::new();
+    if piece.try_reserve_exact(COPY_PIECE).is_err() || piece.try_resize(COPY_PIECE, 0).is_err() {
         return Err(SpawnError::TooBig);
     }
-    piece.resize(COPY_PIECE, 0);
     for seg in &parsed.segments {
         let (vmo, pages, lead) = make_segment(env, seg, &at, job)?;
         if let Err(e) = copy_segment(env, image, seg, (vmo, lead), &mut piece) {
@@ -390,7 +387,7 @@ pub fn spawn_sync<E: Env, S: Source + ?Sized>(
 pub struct Resident {
     len: u64,
     /// `(start, bytes)`, sorted by start, disjoint.
-    chunks: Vec<(u64, Vec<u8>)>,
+    chunks: FVec<(u64, FVec<u8>)>,
     missing: Cell<Option<u64>>,
 }
 
@@ -398,7 +395,7 @@ impl Resident {
     pub fn new(len: u64) -> Resident {
         Resident {
             len,
-            chunks: Vec::new(),
+            chunks: FVec::new(),
             missing: Cell::new(None),
         }
     }
@@ -415,13 +412,9 @@ impl Resident {
     }
 
     /// Hold `bytes` read from `offset` (inside a gap: see [`Resident::gap_end`]). `false` if the room for it cannot be had.
-    fn insert(&mut self, offset: u64, bytes: Vec<u8>) -> bool {
-        if self.chunks.try_reserve(1).is_err() {
-            return false;
-        }
+    fn insert(&mut self, offset: u64, bytes: FVec<u8>) -> bool {
         let i = self.chunks.partition_point(|(s, _)| *s < offset);
-        self.chunks.insert(i, (offset, bytes));
-        true
+        self.chunks.try_insert(i, (offset, bytes)).is_ok()
     }
 }
 
@@ -501,7 +494,7 @@ pub enum Fed {
     /// The first call.
     Start,
     /// The bytes of a [`Sink::Vec`] read.
-    Vec(Vec<u8>),
+    Vec(FVec<u8>),
     /// A [`Sink::Vmo`] read is in the VMO.
     Vmo,
     /// The read failed with this status (a pager that failed or died, a VMO that shrank, a refusal of room): the image could not be read, as a [`Source`]'s `false`.
@@ -531,9 +524,9 @@ enum Phase {
 pub struct Machine {
     phase: Phase,
     job: u64,
-    startup: Vec<u8>,
+    startup: FVec<u8>,
     /// The handles that move into the child's message (ours until `moved`).
-    handles: Vec<u64>,
+    handles: FVec<u64>,
     moved: bool,
     resident: Resident,
     held: u64,
@@ -550,7 +543,7 @@ pub struct Machine {
 
 impl Machine {
     /// A spawn of the `len`-byte image with `startup` and `handles` (owned: they are consumed in every case).
-    pub fn new(len: u64, job: u64, startup: Vec<u8>, handles: Vec<u64>) -> Machine {
+    pub fn new(len: u64, job: u64, startup: FVec<u8>, handles: FVec<u64>) -> Machine {
         Machine {
             phase: Phase::Parse,
             job,

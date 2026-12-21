@@ -11,8 +11,7 @@
 //! arrives (before anything is done) and given back when the entry goes. Pure: no I/O.
 
 use crate::{AccountId, Accounts};
-use alloc::collections::BTreeMap;
-use alloc::vec::Vec;
+use falloc::{FMap, Reserved};
 
 /// The answered cookies a table keeps.
 pub const MAX_ANSWERED: usize = 16;
@@ -22,12 +21,38 @@ pub const ENTRY_BYTES: u32 = 32;
 /// acts, and a request is refused (`Quota`) rather than answered and then forgotten.
 pub const RESERVE: u32 = 64;
 
+/// A notice kept for a replay: at most [`RESERVE`] bytes, held inline (a replay allocates nothing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Notice {
+    len: u8,
+    buf: [u8; RESERVE as usize],
+}
+
+impl Notice {
+    /// The notice, or `None` if it is longer than [`RESERVE`].
+    pub fn new(bytes: &[u8]) -> Option<Notice> {
+        let mut buf = [0u8; RESERVE as usize];
+        buf.get_mut(..bytes.len())?.copy_from_slice(bytes);
+        Some(Notice {
+            len: bytes.len() as u8,
+            buf,
+        })
+    }
+}
+
+impl core::ops::Deref for Notice {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.buf.get(..self.len as usize).unwrap_or(&[])
+    }
+}
+
 #[derive(Debug)]
 enum State {
     /// The first request was acted on; its notice has not been sent.
     Pending,
     /// The notice that answered it.
-    Done(Vec<u8>),
+    Done(Notice),
 }
 
 #[derive(Debug)]
@@ -43,7 +68,9 @@ pub enum CookieBegin {
     /// A new cookie: act on the request (it is pending now).
     New,
     /// Already answered: send these bytes (the first notice) again; close the request's handles and do nothing else.
-    Replay(Vec<u8>),
+    Replay(Notice),
+    /// The table could not make the room for the entry: refuse the request without acting on it (nothing changed).
+    NoMemory,
     /// Still pending: close the request's handles and do nothing; the first request's notice answers both.
     InFlight,
     /// The account has no room for the entry: refuse the request without acting on it.
@@ -54,9 +81,9 @@ pub enum CookieBegin {
 #[derive(Debug, Default)]
 pub struct CookieTable {
     /// Each cookie's entry: a lookup, however many are pending.
-    entries: BTreeMap<u32, Entry>,
+    entries: FMap<u32, Entry>,
     /// The answered cookies by the order they began: the oldest is the first row.
-    answered: BTreeMap<u64, u32>,
+    answered: FMap<u64, u32>,
     next_seq: u64,
 }
 
@@ -80,8 +107,10 @@ impl CookieTable {
     }
 
     fn drop_oldest_answered(&mut self, accounts: &mut Accounts, account: AccountId) -> bool {
-        match self.answered.pop_first() {
-            Some((_, cookie)) => {
+        let oldest = self.answered.first_key_value().map(|(s, c)| (*s, *c));
+        match oldest {
+            Some((seq, cookie)) => {
+                self.answered.remove(&seq);
                 self.entries.remove(&cookie);
                 accounts.release_held(account, ENTRY_BYTES + RESERVE);
                 true
@@ -99,9 +128,13 @@ impl CookieTable {
     ) -> CookieBegin {
         if let Some(e) = self.entries.get(&cookie) {
             return match &e.state {
-                State::Done(bytes) => CookieBegin::Replay(bytes.clone()),
+                State::Done(bytes) => CookieBegin::Replay(*bytes),
                 State::Pending => CookieBegin::InFlight,
             };
+        }
+        // (the entry's room is made before anything is dropped or charged: a refusal changes nothing)
+        if self.entries.reserve(1).is_err() {
+            return CookieBegin::NoMemory;
         }
         while self.answered.len() >= MAX_ANSWERED {
             self.drop_oldest_answered(accounts, account);
@@ -116,13 +149,15 @@ impl CookieTable {
         }
         let seq = self.next_seq;
         self.next_seq += 1;
-        self.entries.insert(
-            cookie,
-            Entry {
-                seq,
-                state: State::Pending,
-            },
-        );
+        self.entries
+            .insert_reserved(
+                cookie,
+                Entry {
+                    seq,
+                    state: State::Pending,
+                },
+            )
+            .reserved();
         CookieBegin::New
     }
 
@@ -141,15 +176,17 @@ impl CookieTable {
         if !matches!(e.state, State::Pending) {
             return;
         }
-        let mut bytes = Vec::new();
-        if notice.len() > RESERVE as usize || bytes.try_reserve_exact(notice.len()).is_err() {
+        // (a notice larger than the reserve, or a table that cannot make the room for the answered row, is not remembered: the entry goes)
+        let seq = e.seq;
+        let kept = Notice::new(notice).filter(|_| self.answered.try_insert(seq, cookie).is_ok());
+        let Some(kept) = kept else {
             self.entries.remove(&cookie);
             accounts.release_held(account, ENTRY_BYTES + RESERVE);
             return;
+        };
+        if let Some(e) = self.entries.get_mut(&cookie) {
+            e.state = State::Done(kept);
         }
-        bytes.extend_from_slice(notice);
-        e.state = State::Done(bytes);
-        self.answered.insert(e.seq, cookie);
     }
 
     /// Forget a **pending** `cookie` (its request ended without a notice: a posted accept whose channel the client closed). An
