@@ -2090,6 +2090,32 @@ pub fn pager_shrunk<M: PhysMem>(
     }
 }
 
+/// A cut of a trapped file ended (STR4): the grant waits for the pages from its new end up end with the result a grant gives, so each waiter looks again and finds the end (a fault takes its
+/// PAGER exception, a copy INVALID_ARGS, a write that grows asks again): the waits of `pager_shrunk`'s range are for contents, these are in the grant keys. `None` for a file that is not trapped.
+pub fn pager_shrunk_grants<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    vmo: kcore::aspace::VmoRef,
+) -> Option<Ending> {
+    let vmos = &mem.fam(vmo).vmos;
+    if !vmos.is_trapped(vmo.id) {
+        return None;
+    }
+    match (
+        vmos.pager_of(vmo.id),
+        vmos.file_end_pages(vmo.id),
+        vmos.pages(vmo.id),
+    ) {
+        (Some((_, _, Some(obj))), Some(first), Some(end)) => Some(Ending {
+            obj,
+            vmo,
+            first: GRANT_KEY.saturating_add(first),
+            end: GRANT_KEY.saturating_add(end),
+            result: kcore::pager::encode(Ok(())),
+        }),
+        _ => None,
+    }
+}
+
 /// A pager VMO went (its last reference dropped, by whatever path: the destruction of its object, an unmap, a process's end, the cascade of a child's close; `Vmos::release_last`
 /// queued the note, `take_gone`): the waits for any page of it (a thread's, a read request's) end BAD_HANDLE (KERNEL-V1-SPEC 4.4 and the second amendment, item 8): nothing is
 /// left that could supply the page. After the family's section, under the pager's `OBJ` alone, a range of the pager's index (`end_waits`).
@@ -2579,6 +2605,10 @@ fn grant_trapped<M: PhysMem>(
     (pager, vmo): (PagerRef, kcore::aspace::VmoRef),
     (first, count): (u64, u64),
 ) -> Result<(u64, Ending, bool), Status> {
+    // (KW1, AC7: a call names at most `MAX_PAGER_RANGE_PAGES` pages, the kernel's loop of steps is bounded by it)
+    if count > abi::limits::MAX_PAGER_RANGE_PAGES {
+        return Err(Status::TooBig);
+    }
     let f = mem.fam(vmo);
     let r = f
         .vmos
@@ -2736,23 +2766,34 @@ pub fn pager_writeback_fail_in<M: PhysMem>(
     a: [u64; 6],
 ) -> Result<(u64, Ending), Status> {
     let (pager, vmo, first, count) = range(caller, mem, &a)?;
-    let n = mem
-        .fam(vmo)
-        .vmos
-        .writeback_fail(vmo.id, first, count)
-        .map_err(map_vmo_error);
-    mem.end();
-    let n = n?;
+    let (n, lo, hi) = fail_span(mem, vmo, (first, count))?;
+    // (only the waits of the pages that became dirty end: the others still need their grant)
     Ok((
         n,
         Ending {
             obj: pager.obj,
             vmo,
-            first: GRANT_KEY.saturating_add(first),
-            end: GRANT_KEY.saturating_add(first).saturating_add(count),
+            first: GRANT_KEY.saturating_add(lo),
+            end: GRANT_KEY.saturating_add(hi),
             result: kcore::pager::encode(Ok(())),
         },
     ))
+}
+
+/// The section of `pager_writeback_fail`: the pages in transit are dirty again; how many, and the span that holds them. A frame of its own (KT13).
+#[inline(never)]
+fn fail_span<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    vmo: kcore::aspace::VmoRef,
+    (first, count): (u64, u64),
+) -> Result<(u64, u64, u64), Status> {
+    let r = mem
+        .fam(vmo)
+        .vmos
+        .writeback_fail_span(vmo.id, first, count)
+        .map_err(map_vmo_error);
+    mem.end();
+    r
 }
 
 /// The status of a refused grant call's store step.

@@ -3,7 +3,10 @@
 //!
 //! * **No page goes dirty without a grant it spends.** A store finds the page dirty already (nothing to spend), or granted (the bit is spent by the store), or asks (the page stays as it was): a store
 //!   that made a clean page or one in transit dirty with no grant to spend is a violation. A store in transit needs a **new** grant, because the old block is already on its way out.
-//! * A failed writeback leaves the page dirty (not clean, not in transit) and keeps nothing else: the grants the pager gave are exactly the ones the stores spent plus those still held.
+//! * A failed writeback leaves no page in transit (the page is dirty again, or a store made it so meanwhile).
+//!
+//! The model takes one mutex per operation, as the family's lock is one section of the kernel: the look at the grant and the dirtying are one section (`pager_page`), which is what is modelled; the
+//! look-and-link of a grant wait is `grant_loom.rs`'s.
 //!
 //! Negative control (must FAIL): `--features fault-trap-transit-keeps-grant`, a store to a page in transit is admitted as if the old grant were still its own.
 //!
@@ -101,13 +104,8 @@ fn model(with_fail: bool) {
     storer.join().unwrap();
     granter.join().unwrap();
     let g = fam.lock().unwrap();
-    // the grants the pager gave are the ones spent by the stores and those still held
-    let spent = g.given - g.map.granted_count().min(g.given);
-    assert!(spent <= g.given);
-    match g.map.state(0) {
-        Some(PageState::Dirty) | Some(PageState::Clean) | Some(PageState::Transit) => {}
-        None => panic!("the page lost its frame"),
-    }
+    // (what is left is checked where the stores are: `store` asserts that every page it made dirty from another state spent a grant)
+    assert!(g.map.state(0).is_some(), "the page lost its frame");
     if with_fail {
         assert_ne!(
             g.map.state(0),

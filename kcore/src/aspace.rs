@@ -1172,6 +1172,8 @@ struct Holder {
     walk: u8,
     /// A chunked decommit, shrink or drop is under way.
     range: bool,
+    /// The range call is the kernel's reclaim of clean pages (STR4): the grants of the pages it takes stay (the server's promise is about the page, not its frame).
+    reclaim: bool,
 }
 
 impl Holder {
@@ -1181,6 +1183,7 @@ impl Holder {
         tid: 0,
         walk: 0,
         range: false,
+        reclaim: false,
     };
 
     /// Is something holding the VMO off (a call that would race it waits)?
@@ -1588,7 +1591,9 @@ impl Vmo {
     /// Remove whatever the index holds at `page` (a frame or a hole).
     fn clear_page(&mut self, jobs: &mut dyn JobsAt, page: u64) -> Entry {
         let before = self.committed.leaf_count();
-        let e = self.committed.clear_keeping(page, self.keep());
+        let e = self
+            .committed
+            .clear_keeping(page, self.keep(), self.holder.reclaim);
         self.credit_leaves(jobs, before);
         e
     }
@@ -1664,7 +1669,7 @@ impl Vmo {
         let first = at;
         let r = self.clear_span(jobs, at, end, out, keep_unclean, pinned);
         // (STR4: a decommit or a cut takes the grants of the pages it covered, those of pages the VMO holds nothing for too)
-        if self.trapped() {
+        if self.trapped() && !self.holder.reclaim {
             let (stop, _, _) = r;
             let before = self.committed.leaf_count();
             let keep = self.keep();
@@ -6394,6 +6399,15 @@ impl Vmos {
         }
     }
 
+    /// The range call that holds VMO `id` is the kernel's reclaim of clean pages (STR4): the grants of the pages it takes stay.
+    pub fn set_range_reclaim(&mut self, id: u64) {
+        if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
+            if v.holder.range {
+                v.holder.reclaim = true;
+            }
+        }
+    }
+
     /// The thread idle-pass holder `tid` 0: VMO `id`'s range call is run by a thread that cannot be lent to (the idle hart's reclaim pass: it is never switched
     /// out in the middle of the pass, so it ends within `IDLE_STEPS` and a waiter sleeps without lending, NR2).
     pub fn set_range_unlendable(&mut self, id: u64) {
@@ -6688,7 +6702,7 @@ impl Vmos {
                     if hole {
                         let before = v.committed.leaf_count();
                         let keep = v.keep();
-                        let _ = v.committed.clear_keeping(page, keep);
+                        let _ = v.committed.clear_keeping(page, keep, false);
                         v.credit_leaves(jobs, before);
                     }
                     if v.reserve && v.charge > 0 {
@@ -8624,6 +8638,8 @@ impl Vmos {
             return self.dying_head != 0;
         };
         let leaves = (d.committed.leaf_count() as u64).max(d.leaf_floor);
+        // (STR4: nobody will store to a dying VMO: its grants go, and the leaves that held only them are credited below with the others)
+        d.committed.drop_grants();
         // (the ledger first, T311: the frames go back while it is held, so the audit, which takes it, does not see them gone from the leaf while
         // the family still counts them; a DMA VMO's are counted as DMA, not as the family's published frames, until the section's end)
         let _ = jobs.ledger();
@@ -10606,7 +10622,7 @@ impl Vmos {
     }
 
     /// Run the steps of a call `range_begin` started to the end (nothing to unmap: the caller did it, or the VMO is not mapped).
-    fn range_run<M: PhysMem>(
+    pub fn range_run<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
         jobs: &mut dyn JobsAt,

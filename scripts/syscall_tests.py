@@ -32,6 +32,9 @@ HOST_COVERS = {
     ("vmo_create_view", "NO_MEMORY"): "host:kcore/tests/object_room.rs::the_object_cap_refuses_a_view_and_makes_nothing",
     # STR4: the trapped file's `pager_revoke` reads a length (the suite has the wrapper `pager_revoke_range`, which this check does not know for `pager_revoke`)
     ("pager_revoke", "TOO_BIG"): "host:ksys/tests/trap_calls.rs::the_revoke_of_a_trapped_file_reads_a_length_and_answers_the_bytes_taken_back",
+    # STR4: the leaf of a trapped file's grant is refused by the job's kernel-byte limit, and by a failing allocation, on the host
+    ("pager_grant", "QUOTA"): "host:ksys/tests/trap_calls.rs::a_grant_with_no_quota_for_its_leaf_is_refused_and_grants_nothing",
+    ("pager_grant", "NO_MEMORY"): "host:kcore/tests/grant_alloc.rs::a_trapped_grant_that_cannot_build_its_leaf_grants_nothing_and_charges_nothing",
     ("stream_writev", "NO_MEMORY"): "host:kcore/tests/stream_allocfail.rs::a_growing_write_is_made_or_refused_with_nothing_changed",
 }
 

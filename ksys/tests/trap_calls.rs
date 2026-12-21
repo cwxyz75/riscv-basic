@@ -319,7 +319,14 @@ fn writeback_fail_ends_the_grant_waits_of_the_pages() {
     w.dirty(id, 3);
     assert_eq!(w.vmos.writeback_begin(id, 0, 8), Ok(1));
     assert_eq!(w.wait_page(10, id, 3), Ok(true));
+    // a writer to a clean page in the same window still needs its grant: the failure does not end its wait
+    assert_eq!(w.wait_page(12, id, 6), Ok(true));
     assert_eq!(w.wb_fail(vh, 0, 8 * PAGE), Ok(1));
+    assert_eq!(
+        w.result_of(12),
+        None,
+        "a page that did not become dirty is still asked for"
+    );
     assert_eq!(
         w.result_of(10),
         Some(Ok(())),
@@ -409,4 +416,23 @@ fn a_grant_with_no_quota_for_its_leaf_is_refused_and_grants_nothing() {
         0,
         "a refusal grants nothing and leaves no leaf"
     );
+}
+
+#[test]
+fn a_grant_of_more_pages_than_a_range_call_allows_is_too_big() {
+    let mut w = world();
+    let (id, vh) = w.trapped(4);
+    let a = [
+        w.pager,
+        vh,
+        0,
+        (abi::limits::MAX_PAGER_RANGE_PAGES + 1) * PAGE,
+        0,
+        0,
+    ];
+    assert!(matches!(
+        w.call(|c, m| pager_grant_in(c, m, a)),
+        Err(Status::TooBig)
+    ));
+    assert_eq!(w.vmos.granted_pages(id), 0, "nothing was granted");
 }

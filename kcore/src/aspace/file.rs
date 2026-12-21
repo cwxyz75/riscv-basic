@@ -367,11 +367,11 @@ impl Vmos {
     ) -> Result<bool, VmoError> {
         let holder = self.section_thread();
         let (first, end) = (bytes.div_ceil(PAGE_SIZE), old.div_ceil(PAGE_SIZE));
-        // (STR4: the grants ahead of the end go with the cut: its range reaches the last page that holds one)
+        // (STR4: the grants ahead of the old end go with the cut: its range reaches the last page that holds one; the pages below it are in the range already)
         let ahead = self
             .vmo(id)
             .filter(|v| v.trapped())
-            .map_or(0, |v| v.committed.grant_end(first));
+            .map_or(0, |v| v.committed.grant_end(end));
         let end = end.max(ahead);
         if self.vmo(id).is_some_and(Self::held_off) {
             return Err(self.held_refused(id));
@@ -1413,6 +1413,17 @@ impl Vmos {
 
     /// `pager_writeback_fail` (STR4): the pages of `first .. first + count` of the pager's VMO `id` that are in transit are dirty again, keeping the reservation they spent. Returns how many.
     pub fn writeback_fail(&mut self, id: u64, first: u64, count: u64) -> Result<u64, VmoError> {
+        self.writeback_fail_span(id, first, count)
+            .map(|(n, _, _)| n)
+    }
+
+    /// [`Vmos::writeback_fail`] with the smallest span of pages that became dirty again (`lo .. hi`), the waits for a grant of which end.
+    pub fn writeback_fail_span(
+        &mut self,
+        id: u64,
+        first: u64,
+        count: u64,
+    ) -> Result<(u64, u64, u64), VmoError> {
         let mut v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
         let end = Self::pager_window(&v, first, count)?;
         Ok(v.committed.fail_writeback(first, end))

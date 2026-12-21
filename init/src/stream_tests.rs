@@ -2305,7 +2305,7 @@ pub fn a_refused_grant_faults_a_mapped_store() -> Outcome {
             v,
             3 * TD_PAGE,
             TD_PAGE,
-            S::Quota as i32
+            S::PeerClosed as i32
         )),
         Some(S::Ok),
         "refuse the grant"
@@ -2319,7 +2319,7 @@ pub fn a_refused_grant_faults_a_mapped_store() -> Outcome {
     ensure_eq!(addr, TD_MAP + 3 * TD_PAGE, "at the page");
     ensure_eq!(
         cause,
-        S::Quota.code() as i64 as u64,
+        S::PeerClosed.code() as i64 as u64,
         "with the server's status as the cause"
     );
     ensure_eq!(fp_dirty(pager, v, 4)?.2.len(), 0, "the page stayed clean");
@@ -2599,6 +2599,158 @@ pub fn a_failed_writeback_leaves_the_page_dirty_and_ends_the_grant_wait() -> Out
         fp_dirty(pager, v, 4)?.2,
         vec![(0, TD_PAGE)],
         "the page is dirty and listed"
+    );
+    for h in [s, vw, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// A PI lock word is written by the kernel where nothing may wait, so a shared one in a file whose dirtying needs the server's grant is refused: NOT_SUPPORTED, nothing changed, no request sent.
+pub fn a_pi_lock_on_a_shared_word_in_a_trapped_file_is_not_supported() -> Outcome {
+    let me = me()?;
+    let (pager, ch, v) = trap_file()?;
+    let vw = view(v)?;
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            vw,
+            TD_MAP,
+            0,
+            4 * TD_PAGE,
+            PF_R | PF_W
+        )),
+        Some(S::Ok),
+        "map the view"
+    );
+    let word = (TD_MAP + TD_PAGE + 64) as *const u64;
+    ensure_eq!(
+        st(sys::futex_lock_pi_flags(
+            word,
+            sys::clock_get() + 100,
+            rt::abi::futex_flags::SHARED
+        )),
+        Some(S::NotSupported),
+        "a shared PI lock in a trapped file"
+    );
+    fp_no_request(ch, "the refused lock")?;
+    ensure_eq!(fp_dirty(pager, v, 4)?.2.len(), 0, "nothing was written");
+    sys::process_unmap_range(me, TD_MAP, 4 * TD_PAGE);
+    for h in [vw, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+static TD_VOFF: AtomicU64 = AtomicU64::new(0);
+static TD_VH: AtomicU64 = AtomicU64::new(0);
+
+/// A thread that does one `vmo_write` of 8 bytes at `TD_VOFF` through the handle `TD_VH`.
+extern "C" fn td_vmo_writer(_: usize) -> ! {
+    let r = sys::vmo_write(
+        TD_VH.load(Ordering::SeqCst),
+        TD_VOFF.load(Ordering::SeqCst),
+        [0x6bu8; 8].as_ptr(),
+        8,
+    );
+    TD_STATUS.store(r.status as i64 as u64, Ordering::SeqCst);
+    TD_DONE.store(1, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// `vmo_write` through a **view** of a trapped file waits for the grant (the page stays clean and the call has no effect meanwhile) and goes through after it.
+pub fn a_vmo_write_through_a_view_waits_for_the_servers_grant() -> Outcome {
+    let (pager, ch, v) = trap_file()?;
+    let vw = view(v)?;
+    TD_VH.store(vw, Ordering::SeqCst);
+    TD_VOFF.store(2 * TD_PAGE + 8, Ordering::SeqCst);
+    TD_DONE.store(0, Ordering::SeqCst);
+    TD_STATUS.store(u64::MAX, Ordering::SeqCst);
+    let t = new_thread(td_vmo_writer, 0)?;
+    let (key, off, len, kind) = pager_request(ch)?;
+    ensure_eq!(
+        (key, off, len, kind),
+        (TD_KEY, 2 * TD_PAGE, TD_PAGE, rt::abi::pager::GRANT),
+        "one GRANT request"
+    );
+    ensure_eq!(TD_DONE.load(Ordering::SeqCst), 0, "the writer waits");
+    ensure_eq!(fp_dirty(pager, v, 4)?.2.len(), 0, "and has written nothing");
+    ok(
+        sys::pager_grant(pager, v, 2 * TD_PAGE, TD_PAGE),
+        "grant the page",
+    )?;
+    wait_signal(t, sig::TERMINATED, 2000, "the write goes through")?;
+    sys::handle_close(t);
+    ensure_eq!(TD_STATUS.load(Ordering::SeqCst), 0, "OK");
+    ensure_eq!(
+        fp_dirty(pager, v, 4)?.2,
+        vec![(2 * TD_PAGE, TD_PAGE)],
+        "dirty"
+    );
+    // the server's own handle needs none
+    ok(
+        sys::vmo_write(v, 0, [1u8; 4].as_ptr(), 4),
+        "the server's own write",
+    )?;
+    fp_no_request(ch, "the server's own write")?;
+    for h in [vw, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// One `pager_grant` of many pages is one call (the kernel runs it a leaf at a time and answers the sum); the writes it allows send no request, and the revoke answers the bytes still unspent. A range of
+/// more than `MAX_PAGER_RANGE_PAGES` is TOO_BIG.
+pub fn a_grant_ahead_of_many_pages_is_one_call_and_lets_writes_through() -> Outcome {
+    let (pager, ch, v) = trap_file()?;
+    let vw = view(v)?;
+    let pages = 300u64;
+    let r = ok(
+        sys::pager_grant(pager, v, 0, pages * TD_PAGE),
+        "grant 300 pages",
+    )?;
+    ensure_eq!(
+        r.a1 as u64,
+        pages * TD_PAGE,
+        "the bytes granted, over five leaves"
+    );
+    ensure_eq!(
+        st(sys::pager_grant(
+            pager,
+            v,
+            0,
+            (rt::abi::limits::MAX_PAGER_RANGE_PAGES + 1) * TD_PAGE
+        )),
+        Some(S::TooBig),
+        "more than a range call allows"
+    );
+    // a write over the four pages the file holds goes through with no request
+    let s = stream(vw, ast::WRITE)?;
+    FP_S.store(s, Ordering::SeqCst);
+    FP_BUF.store(buf_map(4 * TD_PAGE, 0x5a)? as u64, Ordering::SeqCst);
+    FP_LEN.store(4 * TD_PAGE, Ordering::SeqCst);
+    FP_OFF.store(0, Ordering::SeqCst);
+    FP_DONE.store(0, Ordering::SeqCst);
+    let t = new_thread(fp_writer, 0)?;
+    wait_signal(t, sig::TERMINATED, 2000, "the write goes through")?;
+    sys::handle_close(t);
+    ensure_eq!(
+        (
+            FP_STATUS.load(Ordering::SeqCst),
+            FP_COUNT.load(Ordering::SeqCst)
+        ),
+        (0, 4 * TD_PAGE),
+        "the whole write"
+    );
+    fp_no_request(ch, "a write inside the grant")?;
+    let r = ok(
+        sys::pager_revoke_range(pager, v, 0, pages * TD_PAGE),
+        "revoke the rest",
+    )?;
+    ensure_eq!(
+        r.a1 as u64,
+        (pages - 4) * TD_PAGE,
+        "the bytes of grant the four pages did not spend"
     );
     for h in [s, vw, v, pager, ch] {
         sys::handle_close(h);

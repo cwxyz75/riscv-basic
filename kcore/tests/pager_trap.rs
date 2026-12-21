@@ -33,6 +33,11 @@ struct W {
 
 /// A trapped file VMO of `pages` pages of content, all supplied (clean), mapped read-write at `BASE`.
 fn world(pages: u64) -> W {
+    build(pages, true)
+}
+
+/// [`world`], with the file mapped or not.
+fn build(pages: u64, mapped: bool) -> W {
     let mut mm = Mm {
         db: FrameDb::new(4000, 3000),
         mem: FakeMem::default(),
@@ -65,8 +70,10 @@ fn world(pages: u64) -> W {
     for p in 0..pages {
         w.supply(p, 0x11);
     }
-    w.a.map_region(&mut w.vmos, BASE, pages, pv, 0, Perms::RW)
-        .unwrap();
+    if mapped {
+        w.a.map_region(&mut w.vmos, BASE, pages, pv, 0, Perms::RW)
+            .unwrap();
+    }
     w
 }
 
@@ -395,4 +402,94 @@ fn a_vmo_write_through_a_view_posts_the_need_of_the_grant_and_has_no_effect() {
         .unwrap()
     {}
     assert_eq!(w.vmos.page_state(w.pv.id, 1), Some(PageState::Dirty));
+}
+
+/// The kernel's reclaim drops clean frames with a decommit's steps; the grants of the pages it takes (and those of its neighbours in the span) stay.
+#[test]
+fn the_kernels_reclaim_of_clean_frames_leaves_the_grants() {
+    let mut w = world(4);
+    w.grant(0, 4);
+    assert_eq!(w.vmos.granted_pages(w.pv.id), 4);
+    assert_eq!(
+        w.vmos.range_begin(&mut w.jobs, w.pv.id, 1, 3, None),
+        Ok(true)
+    );
+    w.vmos.set_range_reclaim(w.pv.id);
+    w.vmos.range_run(&mut w.mm, &mut w.jobs, w.pv.id).unwrap();
+    assert_eq!(w.vmos.committed_pages(w.pv.id), Some(2), "two frames went");
+    assert_eq!(
+        w.vmos.granted_pages(w.pv.id),
+        4,
+        "and every grant stayed: the next store asks for the contents, not a second grant"
+    );
+    // a store to a reclaimed page needs the contents (the grant is there)
+    match w.store(1) {
+        Err(FaultError::NeedPager(n)) => {
+            assert_eq!(n.page, 1, "the page's contents, not the grant key")
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A trapped file that dies with a grant ahead of its pages gives every leaf back, those that held only a grant too.
+#[test]
+fn a_dying_file_with_a_grant_ahead_credits_every_leaf() {
+    // (the same file with no grant is the control: what the job holds when it is gone)
+    let end = |pages: u64, grant: bool| {
+        let mut w = build(pages, false);
+        if grant {
+            w.grant(500, 501);
+            assert!(w.jobs.usage(w.job).unwrap().get(Resource::KernelBytes) > 0);
+        }
+        w.vmos.release(&mut w.mm, &mut w.jobs, w.pv.id).unwrap();
+        w.vmos.drain_all(&mut w.mm, &mut w.jobs);
+        w.jobs.usage(w.job).unwrap().get(Resource::KernelBytes)
+    };
+    for pages in [4u64, 100] {
+        assert_eq!(
+            end(pages, true),
+            end(pages, false),
+            "{pages} pages: the job is credited for the leaf that held only a grant"
+        );
+    }
+}
+
+#[test]
+fn a_write_to_a_dirty_page_spends_no_grant() {
+    let mut w = world(4);
+    w.grant(0, 1);
+    w.put(true, 0, &[1]).unwrap();
+    assert_eq!(
+        w.vmos.granted_pages(w.pv.id),
+        0,
+        "the clean page's grant was spent"
+    );
+    w.grant(0, 1);
+    w.put(true, 0, &[2]).unwrap();
+    assert_eq!(
+        w.vmos.granted_pages(w.pv.id),
+        1,
+        "a page dirty already keeps the grant it was given"
+    );
+}
+
+#[test]
+fn a_cut_below_the_pages_a_grant_waits_for_ends_with_the_range() {
+    // the grants ahead of the old end go with the cut, found from the old end
+    let mut w = world(4);
+    w.grant(300, 301);
+    let mut at = FileAt::NEW;
+    while !w
+        .vmos
+        .set_content_size_step(&mut w.mm, &mut w.jobs, w.pv.id, PAGE, 11, &mut at)
+        .unwrap()
+    {}
+    if let Some((first, end)) = at.cut_range() {
+        assert!(end > 300, "the cut's range reaches the grant ahead");
+        w.a.unmap_vmo_pages(&mut w.mm, w.pv, first, end - first);
+        w.vmos
+            .file_cut_run(&mut w.mm, &mut w.jobs, w.pv.id)
+            .unwrap();
+    }
+    assert_eq!(w.vmos.granted_pages(w.pv.id), 0);
 }

@@ -68582,6 +68582,18 @@ pub fn app_main() -> i32 {
             stream_tests::a_failed_writeback_leaves_the_page_dirty_and_ends_the_grant_wait,
         ),
         (
+            "a_pi_lock_on_a_shared_word_in_a_trapped_file_is_not_supported",
+            stream_tests::a_pi_lock_on_a_shared_word_in_a_trapped_file_is_not_supported,
+        ),
+        (
+            "a_vmo_write_through_a_view_waits_for_the_servers_grant",
+            stream_tests::a_vmo_write_through_a_view_waits_for_the_servers_grant,
+        ),
+        (
+            "a_grant_ahead_of_many_pages_is_one_call_and_lets_writes_through",
+            stream_tests::a_grant_ahead_of_many_pages_is_one_call_and_lets_writes_through,
+        ),
+        (
             "a_write_past_the_grant_waits_for_the_server",
             stream_tests::a_write_past_the_grant_waits_for_the_server,
         ),

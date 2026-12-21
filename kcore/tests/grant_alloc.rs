@@ -58,3 +58,50 @@ fn an_attach_that_cannot_make_its_note_room_changes_nothing() {
     }
     assert!(n > 1, "the attach allocates: the test saw a failure");
 }
+
+/// STR4: the leaf a grant of a trapped file builds is the only allocation of `pager_grant`; with it failing the call answers `NoMemory`, charges nothing and grants nothing, and with memory it succeeds. Evidence
+/// for the `NO_MEMORY` row of `pager_grant`.
+#[test]
+fn a_trapped_grant_that_cannot_build_its_leaf_grants_nothing_and_charges_nothing() {
+    let mut jobs = Jobs::new();
+    let mut vmos = Vmos::new();
+    let j = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    vmos.reserve_one().unwrap();
+    let id = vmos
+        .create_pager_file_in(&mut jobs, j, (7, None), 1, (8 * 4096, 1), vmos.host_uids(1))
+        .unwrap()
+        .id;
+    assert!(vmos.set_trap_dirty(id));
+    let held = |jobs: &Jobs| {
+        jobs.usage(j)
+            .unwrap()
+            .get(kcore::job::Resource::KernelBytes)
+    };
+    let base = held(&jobs);
+    let mut n = 1;
+    loop {
+        failalloc::start(n);
+        failalloc::arm();
+        let r = vmos.trap_grant(&mut jobs, id, 7, (300, 301));
+        let reached = failalloc::disarm() >= n;
+        failalloc::start(0);
+        match r {
+            Err(VmoError::NoMemory) => {
+                assert_eq!(vmos.granted_pages(id), 0, "failure {n}: nothing granted");
+                assert_eq!(held(&jobs), base, "failure {n}: nothing charged");
+            }
+            Ok(1) => {
+                assert!(
+                    !reached,
+                    "a grant that reached the failing allocation succeeded"
+                );
+                assert_eq!(vmos.granted_pages(id), 1);
+                break;
+            }
+            other => panic!("failure {n}: {other:?}"),
+        }
+        n += 1;
+        assert!(n < 50);
+    }
+    assert!(n > 1, "the grant allocates: the test saw a failure");
+}

@@ -670,7 +670,21 @@ fn end_cut_waits(call: ksys::RangeCall) -> bool {
     if let (Some(e), Some(mut env)) = (early, super::pagers::KernelEnv::new()) {
         ksys::pager::end_waits(&mut env, &e);
     }
+    if done {
+        end_cut_grant_waits(call);
+    }
     done
+}
+
+/// STR4: a cut of a trapped file also ends the waits for a grant of the pages from its new end up (they look again and find the end). A frame of its own (KT13).
+#[inline(never)]
+fn end_cut_grant_waits(call: ksys::RangeCall) {
+    let grants = mem_section(false, |m| {
+        ksys::pager::pager_shrunk_grants(&mut *m.mem, call.id)
+    });
+    if let (Some(e), Some(mut env)) = (grants, super::pagers::KernelEnv::new()) {
+        ksys::pager::end_waits(&mut env, &e);
+    }
 }
 
 /// The end of `vmo_range_call` (whether the call kept pages of a pager's VMO that were dirty): the VMO is no longer busy; for a shrink that ran to its end, the pages it took from a pager's VMO are not there to be

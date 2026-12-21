@@ -167,6 +167,8 @@ pub fn reclaim_begin<M: PhysMem>(
     let f = c.mem_mut().fam(step.pick.vmo);
     match f.vmos.range_begin(f.jobs, step.pick.vmo.id, a, b, None) {
         Ok(true) => {
+            // (STR4: the grants of a trapped file's pages stay when the kernel drops its clean frames)
+            f.vmos.set_range_reclaim(step.pick.vmo.id);
             if idle {
                 f.vmos.set_range_unlendable(step.pick.vmo.id);
             }

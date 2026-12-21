@@ -590,8 +590,10 @@ impl PageMap {
         leaf.dirty |= bit;
         leaf.transit &= !bit;
         leaf.recent |= bit; // (a page that was written was used)
-                            // (STR4: going dirty spends the page's grant, whoever wrote it)
-        leaf.granted &= !bit;
+                            // (STR4: going dirty from clean or in transit spends the page's grant, whoever wrote it; a write to a page dirty already spends nothing)
+        if !was {
+            leaf.granted &= !bit;
+        }
         !was
     }
 
@@ -690,8 +692,8 @@ impl PageMap {
         n
     }
 
-    /// The page after the last page at or above `from` that holds a grant (0 if none): a cut's range reaches it, so that the grants ahead of the end go with it. It looks at the leaves from
-    /// `from` on only, which in a file VMO are the grants ahead of the file's end and nothing else (a page past the end is the kernel's), so the look is as long as what the server granted ahead.
+    /// The page after the last page at or above `from` that holds a grant (0 if none): a cut's range reaches it, so that the grants ahead of the file's old end go with it (the caller's `from` is that
+    /// end). It looks at the leaves from `from` on only, which are the grants ahead of the end and the kernel's own growth pages, so the look is as long as what the server granted ahead.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a bit index is below 64; a leaf number is a page number / CHUNK
     pub fn grant_end(&self, from: u64) -> u64 {
         self.leaves
@@ -703,24 +705,32 @@ impl PageMap {
             })
     }
 
-    /// Every page of `first .. end` that is in transit is dirty again (STR4, `pager_writeback_fail`): it keeps the reservation it spent. Returns how many. Never allocates.
+    /// Every page of `first .. end` that is in transit is dirty again (STR4, `pager_writeback_fail`): it keeps the reservation it spent. Returns how many, and the smallest span
+    /// `lo .. hi` that holds them (`lo == hi` when none). Never allocates.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `begin_writeback`
-    pub fn fail_writeback(&mut self, first: u64, end: u64) -> u64 {
+    pub fn fail_writeback(&mut self, first: u64, end: u64) -> (u64, u64, u64) {
         if first >= end {
-            return 0;
+            return (0, 0, 0);
         }
-        let mut n = 0u64;
+        let (mut n, mut lo, mut hi) = (0u64, u64::MAX, 0u64);
         let mut at = first / CHUNK;
         while let Some(key) = self.next_leaf(at, (end - 1) / CHUNK) {
             if let Some(leaf) = self.leaves.get_mut(&key) {
                 let moved = leaf.transit & Self::window(key, first, end);
                 leaf.transit &= !moved;
                 leaf.dirty |= moved;
-                n += u64::from(moved.count_ones());
+                if moved != 0 {
+                    n += u64::from(moved.count_ones());
+                    lo = lo.min(key * CHUNK + u64::from(moved.trailing_zeros()));
+                    hi = hi.max(key * CHUNK + u64::from(64 - moved.leading_zeros()));
+                }
             }
             at = key + 1;
         }
-        n
+        if n == 0 {
+            return (0, 0, 0);
+        }
+        (n, lo, hi)
     }
 
     /// How many pages of the map hold a grant (a leak check).
@@ -1113,14 +1123,14 @@ impl PageMap {
     /// Remove whatever the map says about `page`, a frame or a hole, and return it. A leaf left empty is freed (`leaf_count` falls). Never
     /// allocates.
     pub fn clear(&mut self, page: u64) -> Entry {
-        self.clear_keeping(page, 0)
+        self.clear_keeping(page, 0, false)
     }
 
     /// `clear`, except that a leaf left empty stays, empty, in the map while the map holds no more than `keep` leaves (OD229: a VMO keeps
     /// the leaves of its floor once built, as a page table outlives the pages of a committed range, so a removal never makes it promise a leaf
     /// again). Never allocates.
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK; len is at least 1 when a frame is removed; used is at least 1 when a slot is not NONE
-    pub fn clear_keeping(&mut self, page: u64, keep: u64) -> Entry {
+    pub fn clear_keeping(&mut self, page: u64, keep: u64, keep_grant: bool) -> Entry {
         let key = page / CHUNK;
         let Some(leaf) = self.leaves.get_mut(&key) else {
             return Entry::None;
@@ -1132,8 +1142,10 @@ impl PageMap {
         }
         *slot = NONE;
         leaf.forget((page % CHUNK) as usize);
-        // (STR4: removing the entry takes the page's grant with it: a decommit, a cut, a drop of the page; a reclaim of a clean frame is `remove_keeping`, which leaves it)
-        leaf.granted &= !(1u64 << (page % CHUNK));
+        // (STR4: removing the entry takes the page's grant with it: a decommit, a cut, a drop of the page; the kernel's reclaim of a clean frame (`keep_grant`) leaves it)
+        if !keep_grant {
+            leaf.granted &= !(1u64 << (page % CHUNK));
+        }
         leaf.used -= 1;
         self.len |= CHANGED;
         let gone = leaf.used == 0 && leaf.granted == 0 && self.leaves.len() as u64 > keep;
@@ -1146,6 +1158,26 @@ impl PageMap {
             self.leaves.remove(&key);
         }
         Self::decode(v)
+    }
+
+    /// Take every grant back, and free the leaves that held nothing else (a dying VMO's: nobody will ever store to it). Never allocates.
+    pub fn drop_grants(&mut self) {
+        let mut from = 0u64;
+        while let Some(key) = self
+            .leaves
+            .range(from..)
+            .find(|(_, l)| l.granted != 0)
+            .map(|(k, _)| *k)
+        {
+            let empty = self.leaves.get_mut(&key).is_none_or(|l| {
+                l.granted = 0;
+                l.used == 0
+            });
+            if empty {
+                self.leaves.remove(&key);
+            }
+            from = key.saturating_add(1);
+        }
     }
 
     /// Remove the frame at `page` (a hole stays). Never allocates.
