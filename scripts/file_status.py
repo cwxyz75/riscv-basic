@@ -1,6 +1,6 @@
 """The file-protocol status check (T298, OD206): every status of `proto::file::status` is a row of docs/reference/FILE-STATUS.md, a row's
 number is the constant's, a row names no status the crate lacks, the errno of a row is the one libc's `errno_of` gives, and the servers
-of a row are the file-protocol servers of init/src/bin that name the constant.
+of a row are the file-protocol servers of daemons/src/bin that name the constant.
 
 `python3 scripts/file_status.py --self-test` plants each fault in a copy of the inputs and checks that it is reported.
 """
@@ -50,7 +50,7 @@ def libc_errnos(src):
 def server_uses(name, root):
     out = []
     for s in SERVERS:
-        p = "init/src/bin/%s.rs" % s
+        p = "daemons/src/bin/%s.rs" % s
         if os.path.exists(os.path.join(root, p)) and re.search(r"\bstatus::%s\b" % name, read(p, root)):
             out.append(s)
     return out
@@ -93,7 +93,7 @@ def self_test():
     """Plant each fault in a scratch copy of the inputs; the check must report it (and nothing on the clean copy)."""
     import shutil
     import tempfile
-    files = [DOC, PROTO, LIBC] + ["init/src/bin/%s.rs" % s for s in SERVERS]
+    files = [DOC, PROTO, LIBC] + ["daemons/src/bin/%s.rs" % s for s in SERVERS]
     faults = [
         ("a status missing from the document", DOC, "| -117 | `NO_SPACE`", "| -117 | `NO_SPACE_X`", "NO_SPACE"),
         ("a wrong number", DOC, "| -105 | `NAME_TOO_LONG`", "| -999 | `NAME_TOO_LONG`", "listed as -999"),

@@ -1,0 +1,41 @@
+# Applies when cargo is run from inside daemons/ (`scripts/user_cargo.sh` does this): the daemons (FA2) are built the way `init/`'s programs are
+# (see `init/.cargo/config.toml`): on the pinned nightly of `daemons/rust-toolchain.toml` (the same pin as `init/`'s), for our own target,
+# `targets/riscv64gc-unknown-riscv-os.json`, with `-Z build-std`, into the same target directory, so that the boot image's `<name>` programs sit where they
+# always did (`target/user/<target>/<profile>/`).
+#
+# The target carries what this file used to: the RVA23U64 profile's mandatory extensions beyond rv64gc (OD127; PL3), the bit-manipulation set, Zicond,
+# Zcb, the cache-block instructions, the pause hint, Zkt, Zimop, Zcmop and Zawrs, and, since the nightly allows them (OD405's gap is closed), V, Zvbb
+# and Zfa; hardware double-precision floating point (lp64d); `relocation-model = pic`, PT_GNU_RELRO and packed relative relocations. The cache-block
+# instructions work because the kernel sets `senvcfg` on every hart.
+#
+# User space has its own target directory, so that the stable build of the host's crates and the nightly build of the same crates never share
+# build-script outputs (the kernel's `build.rs` reads the programs from `target/user/<target>/<profile>`).
+[build]
+target = "../targets/riscv64gc-unknown-riscv-os.json"
+target-dir = "../target/user"
+
+[unstable]
+build-std = ["core", "alloc", "compiler_builtins"]
+build-std-features = ["compiler-builtins-mem"]
+json-target-spec = true
+
+# A debug-profile `core` at opt-level 0 with debug info would threaten the launcher's 4 MiB image limit (and be slow): the standard
+# library is built optimised and without debug info in every profile.
+[profile.dev.package.core]
+opt-level = 2
+debug = 0
+[profile.dev.package.alloc]
+opt-level = 2
+debug = 0
+[profile.dev.package.compiler_builtins]
+opt-level = 2
+debug = 0
+[profile.release.package.core]
+opt-level = 2
+debug = 0
+[profile.release.package.alloc]
+opt-level = 2
+debug = 0
+[profile.release.package.compiler_builtins]
+opt-level = 2
+debug = 0

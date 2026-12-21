@@ -1,0 +1,31 @@
+[package]
+name = "daemons"
+version = "0.1.0"
+edition = "2021"
+description = "OS track: the system's daemons (init, sessiond, registryd, launcher, procd, memd, memfsd, fsd, volmgr, blkd, devmgr, devd, netd, netdrv, netsup, dhcpc, clockd, rngd, consoled, authd), a package of their own so that their dependency closure is exact (FA2, OD422)"
+
+# FA2: only what the daemons use. `scripts/alloc_check.py` computes this package's closure from the manifests and `Cargo.lock` and refuses a crate that
+# links `alloc` (unless `docs/reference/ALLOC-ALLOW.md` lists it as not yet converted) and a third-party crate that file does not whitelist.
+# `kcore` is not here (FA3): a daemon that needs the loaders' or the tree's code takes it from `kshared`.
+[dependencies]
+abi = { path = "../abi" }
+proto = { path = "../proto" }
+svc = { path = "../svc" }
+rt = { path = "../rt", features = ["heap"] }
+kshared = { path = "../kshared" }
+pcicore = { path = "../pcicore" }
+virtio = { path = "../virtio" }
+memfs = { path = "../memfs" }
+doofs = { path = "../doofs" }
+fsfmt = { path = "../fsfmt" }
+clockmodel = { path = "../clockmodel" }
+mounts = { path = "../mounts" }
+shell-core = { path = "../shell-core" }
+profile = { path = "../profile" }
+auth = { path = "../auth" }
+netring = { path = "../netring" }
+netwire = { path = "../netwire" }
+netcore = { path = "../netcore" }
+dhcp = { path = "../dhcp" }
+supervise = { path = "../supervise" }
+rngcore = { path = "../rngcore" }

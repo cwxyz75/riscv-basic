@@ -6,7 +6,7 @@ negative statuses of SYSCALLS.md are a separate range, -1 to -99), its name, wha
 where the two differ this one is right (S4-SPEC, amendment of 2026-11-30). `make docs-check` holds it to the code
 (`scripts/file_status.py`): every constant of `proto::file::status` is a row, a row's number is the constant's, a row for a constant
 the crate does not have is an error, the errno of a row is the one `errno_of` gives (`EIO` for a status it has no arm for), and the
-servers of a row are exactly the servers of `init/src/bin` that speak the file protocol and name the constant.
+servers of a row are exactly the servers of `daemons/src/bin` that speak the file protocol and name the constant.
 
 The "Returned by" column lists the servers of the file protocol; `consoled` and the shell's spawn channel also send some of these values on their own protocols and are deliberately not listed.
 

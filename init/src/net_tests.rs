@@ -4,7 +4,8 @@
 use super::*;
 use netring::{ctl, msg, stat, state, Entry, Pool, Ring, RingId, Slot};
 
-#[path = "netshm.rs"]
+// (FA2: the daemons own this file; the suite includes it from there)
+#[path = "../../daemons/src/netshm.rs"]
 mod netshm;
 use netshm::Shm;
 
