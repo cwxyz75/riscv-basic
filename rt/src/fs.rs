@@ -645,6 +645,10 @@ impl Fs {
             if out.is_empty() {
                 return Ok(0);
             }
+            // (the offset word that means "the stream's own offset" is a position past every file here: nothing is there)
+            if offset == abi::stream::AT_SEEK {
+                return Ok(0);
+            }
             // (one call: a short count is the file's end or a source page that was not there; 0 is the end)
             let n = counted(sys::stream_xfer(
                 self.stream,
@@ -686,6 +690,9 @@ impl Fs {
         if self.stream != 0 {
             if data.is_empty() {
                 return Ok(0);
+            }
+            if offset == abi::stream::AT_SEEK {
+                return Err(FsError::Status(file::status::BAD_REQUEST));
             }
             // (a partial success: the count of what went, however short; `offset` is ignored by a stream that has APPEND)
             let n = counted(sys::stream_xfer(

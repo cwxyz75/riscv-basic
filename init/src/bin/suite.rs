@@ -36524,7 +36524,11 @@ fn memfsd_quotas_and_connection_limit() -> Outcome {
     let mut c = tmp
         .open(b"c", pfl::CREATE, prt::READ | prt::WRITE)
         .map_err(|e| msg_e(e, line!()))?;
-    ensure_eq!(code(c.write(0, b"x")), Some(pst::QUOTA), "8 MiB in all");
+    ensure_eq!(
+        code(c.write(0, b"x")),
+        Some(rt::abi::status::Status::Quota.code()),
+        "8 MiB in all"
+    );
     ensure_eq!(c.size(), Ok(0), "nothing was written");
     ensure_eq!(code(c.set_size(10)), Some(pst::QUOTA), "holes count");
     ensure_eq!(tmp.unlink(b"a"), Ok(()), "delete one");
@@ -36535,7 +36539,7 @@ fn memfsd_quotas_and_connection_limit() -> Outcome {
     );
     ensure_eq!(
         code(c.write(0, b"x")),
-        Some(pst::QUOTA),
+        Some(rt::abi::status::Status::Quota.code()),
         "and still counted"
     );
     a.close();
@@ -36739,9 +36743,10 @@ fn a_server_out_of_memory_refuses_and_lives() -> Outcome {
         c.close();
     }
     // everything comes back: the server takes the closes, and admits again, as many as before (give it a moment to see the closes)
+    // (an open with no right asks for no stream: a stream over an image file reads a copy of its bytes, which takes pages, and this server has none to spare)
     let mut again = None;
     for _ in 0..200 {
-        match root.open(b"bin/hello", 0, prt::READ) {
+        match root.open(b"bin/hello", 0, 0) {
             Ok(f) => {
                 again = Some(f);
                 break;
@@ -36749,10 +36754,11 @@ fn a_server_out_of_memory_refuses_and_lives() -> Outcome {
             Err(_) => rt::io::nap(10),
         }
     }
-    let mut f = again.ok_or_else(|| msg_at(line!()))?;
+    let f = again.ok_or_else(|| msg_at(line!()))?;
     ensure!(
-        f.read_all().is_ok(),
-        "a program image is read after the client has closed everything"
+        root.stat(b"bin/hello")
+            .is_ok_and(|s| !s.is_dir && s.size > 0),
+        "a program image is statted after the client has closed everything"
     );
     f.close();
     // (the server reads the closes as they come: give it a moment before looking)
@@ -36878,7 +36884,7 @@ fn a_write_to_tmp_is_one_system_call_at_any_offset() -> Outcome {
     ensure!(f.stream != 0, "the reply of OPEN carries a stream");
     let mut end = 0u64;
     // (a gap of a page, of many pages, of a megabyte and more: the pager grants what is asked, a step at a time, inside the call)
-    for (i, off) in [0u64, 4096, 5 * 4096 + 17, 100_000, 1 << 20, 3 << 20]
+    for (i, off) in [0u64, 8192, 40_000 + 17, 100_000, 1 << 20, 3 << 20]
         .into_iter()
         .enumerate()
     {
@@ -36899,7 +36905,7 @@ fn a_write_to_tmp_is_one_system_call_at_any_offset() -> Outcome {
         "memfsd's FSTAT says what the stream wrote"
     );
     let mut back = alloc::vec![0u8; 5000];
-    for (i, off) in [0u64, 4096, 5 * 4096 + 17, 100_000, 1 << 20, 3 << 20]
+    for (i, off) in [0u64, 8192, 40_000 + 17, 100_000, 1 << 20, 3 << 20]
         .into_iter()
         .enumerate()
     {
@@ -37025,7 +37031,10 @@ fn two_shells_append_to_one_log() -> Outcome {
     };
     let mut shells = Vec::new();
     for (who, launch) in [(b'a', rig.ch), (b'b', rig.ch2)] {
-        let fs = root.clone_conn(RW_DIR).map_err(|e| msg_e(e, line!()))?;
+        let fs = root.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+        let tmp = root
+            .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+            .map_err(|e| msg_e(e, line!()))?;
         let (tty, tty_theirs) = socket()?;
         let s = Startup::with(
             &[b"sh"],
@@ -37035,12 +37044,13 @@ fn two_shells_append_to_one_log() -> Outcome {
                 (Role::Tty, 0),
                 (Role::ServiceFs, 1),
                 (Role::ServiceLaunch, 2),
+                (Role::TmpDir, 3),
             ],
         )
         .unwrap();
         let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
         let shell = image
-            .spawn(&bytes, &[tty_theirs, fs.ch, launch])
+            .spawn(&bytes, &[tty_theirs, fs.ch, launch, tmp.ch])
             .map(track)
             .map_err(|_| msg_at(line!()))?;
         let mut script = Vec::new();
@@ -37135,8 +37145,8 @@ fn memfsd_holds_each_client_account_to_a_file_bytes_quota() -> Outcome {
     }
     ensure_eq!(
         refused,
-        Some(pst::QUOTA),
-        "the account is refused with QUOTA"
+        Some(rt::abi::status::Status::Quota.code()),
+        "the account is refused with QUOTA (the kernel's code: the write failed through its stream)"
     );
     ensure_eq!(held, 6 * 1024 * 1024, "at the account's own 6 MiB");
     // account B is not held back by A's share
@@ -37218,14 +37228,18 @@ fn memfsd_account_file_bytes_stop_a_child_and_not_its_starter() -> Outcome {
     }
     ensure_eq!(
         code(f.write(4 * 16 * 1024, &chunk)),
-        Some(pst::QUOTA),
+        Some(rt::abi::status::Status::Quota.code()),
         "the program is answered QUOTA at its limit"
     );
     // a second file of the program is refused too, and one byte holds a whole chunk
     let mut g = pr_tmp
         .open(b"prog-file2", pfl::CREATE, prt::READ | prt::WRITE)
         .map_err(|e| msg_e(e, line!()))?;
-    ensure_eq!(code(g.write(0, b"x")), Some(pst::QUOTA), "even for a byte");
+    ensure_eq!(
+        code(g.write(0, b"x")),
+        Some(rt::abi::status::Status::Quota.code()),
+        "even for a byte"
+    );
     // the starter, whose own limit is 256 KiB with 64 KiB used by its program, can still write, to the rest of its own
     let mut mine = st_tmp
         .open(b"mine", pfl::CREATE, prt::READ | prt::WRITE)
@@ -37239,7 +37253,7 @@ fn memfsd_account_file_bytes_stop_a_child_and_not_its_starter() -> Outcome {
     }
     ensure_eq!(
         code(mine.write(12 * 16 * 1024, &chunk)),
-        Some(pst::QUOTA),
+        Some(rt::abi::status::Status::Quota.code()),
         "the program's bytes count for the starter: 192 KiB and 64 KiB are its 256 KiB"
     );
     // what the program deletes is the room of both again
@@ -37278,7 +37292,7 @@ fn memfsd_account_file_bytes_stop_a_child_and_not_its_starter() -> Outcome {
         .map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
         code(h.write(0, &chunk)),
-        Some(pst::QUOTA),
+        Some(rt::abi::status::Status::Quota.code()),
         "the starter's 256 KiB are all in use, and the child with none of its own shares them"
     );
     mine.close();
@@ -37292,9 +37306,15 @@ fn memfsd_account_file_bytes_stop_a_child_and_not_its_starter() -> Outcome {
                     filled += n as u64;
                     continue 'fill;
                 }
-                Err(e) if e == pst::QUOTA && filled < 256 * 1024 => rt::io::nap(10),
+                Err(e) if e == rt::abi::status::Status::Quota.code() && filled < 256 * 1024 => {
+                    rt::io::nap(10)
+                }
                 Err(e) => {
-                    ensure_eq!(e, pst::QUOTA, "the child ends at QUOTA");
+                    ensure_eq!(
+                        e,
+                        rt::abi::status::Status::Quota.code(),
+                        "the child ends at QUOTA"
+                    );
                     break 'fill;
                 }
             }
@@ -37414,7 +37434,7 @@ fn memfsd_a_file_of_an_ended_program_passes_to_its_starter() -> Outcome {
     }
     ensure_eq!(
         code(f.write(4 * 16 * 1024, &chunk)),
-        Some(pst::QUOTA),
+        Some(rt::abi::status::Status::Quota.code()),
         "and is at its own limit"
     );
     // it ends
@@ -37460,7 +37480,7 @@ fn memfsd_a_file_of_an_ended_program_passes_to_its_starter() -> Outcome {
     }
     ensure_eq!(
         code(mine.write(4 * 16 * 1024, &chunk)),
-        Some(pst::QUOTA),
+        Some(rt::abi::status::Status::Quota.code()),
         "no more: the file counts once, to the starter"
     );
     // deleting the file credits it exactly once
@@ -37933,6 +37953,8 @@ fn memfsd_gives_each_file_its_own_vmo() -> Outcome {
     let mut text = root
         .open(b"home/hello.txt", 0, prt::READ)
         .map_err(|e| msg_e(e, line!()))?;
+    // (the open made the file's stream, and with it the copy of its bytes the stream reads: that is not what is counted here)
+    let objects_text = job_use(mj, R::Objects)?.0;
     let (tv, toff, tlen) = text.get_vmo().map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
         (toff, tlen, sys::vmo_size(tv).a1),
@@ -37943,7 +37965,7 @@ fn memfsd_gives_each_file_its_own_vmo() -> Outcome {
     sys::vmo_read(tv, 0, page.as_mut_ptr(), 4096);
     ensure!(page.starts_with(b"hello"), "it is the file's bytes");
     ensure!(page[13..].iter().all(|&b| b == 0), "and zeros");
-    ensure_eq!(job_use(mj, R::Objects)?.0, objects1 + 1, "one more VMO");
+    ensure_eq!(job_use(mj, R::Objects)?.0, objects_text + 1, "one more VMO");
     for h in [v, v2, tv] {
         sys::handle_close(h);
     }

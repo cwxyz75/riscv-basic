@@ -231,6 +231,18 @@ fn err_status(e: Error, name_len: usize) -> i32 {
     }
 }
 
+/// The status a refused grant fails the write with: the kernel takes only its own codes (not the file protocol's), and the C library says `EDQUOT` for the quota's and
+/// `EFBIG` for the largest file's, as it did for the protocol's status of the same refusals.
+fn grant_status(e: Error) -> i32 {
+    match e {
+        Error::Quota => Status::Quota.code(),
+        Error::TooBig => Status::TooBig.code(),
+        Error::NoMemory => Status::NoMemory.code(),
+        Error::ReadOnly => Status::AccessDenied.code(),
+        _ => Status::BadState.code(),
+    }
+}
+
 fn no_memory(_: falloc::NoMemory) -> i32 {
     Status::NoMemory.code()
 }
@@ -812,6 +824,10 @@ impl Tree {
         let r = loop {
             match self.fs.grant(node, offset, length) {
                 Err(Error::Quota) if taken < 1024 => {
+                    // (a file nobody holds any more whose report has not been taken yet: its bytes and its grant are the account's again)
+                    if self.reap_unheld() {
+                        continue;
+                    }
                     let Some(victim) = self.fs.spare_victim(node) else {
                         break Err(Error::Quota);
                     };
@@ -833,7 +849,7 @@ impl Tree {
                 g.status
             }
             Ok(_) => Status::BadState.code(),
-            Err(e) => err_status(e, 0),
+            Err(e) => grant_status(e),
         };
         let _ = sys::pager_fail_grant(self.pager, v, offset, length, done);
     }
@@ -857,6 +873,26 @@ impl Tree {
         self.revoke(node);
         self.held.remove(&node);
         self.fs.release(node);
+    }
+
+    /// Let go of every /tmp file that nobody outside holds any more, whether or not the report of its last holder going has been taken: a refusal for want of room
+    /// looks here first, so that what a client closed and removed is the account's again by the time it is refused. `true` if there was one.
+    fn reap_unheld(&mut self) -> bool {
+        let mut any = false;
+        loop {
+            let found = self.held.iter().copied().find(|&n| {
+                self.vmo_of(n).is_some_and(|v| {
+                    let mut buf = [0u8; rt::abi::info::VmoInfo::BYTES];
+                    sys::object_get_info(v, rt::abi::info::VMO, &mut buf).status == 0
+                        && rt::abi::info::VmoInfo::from_bytes(&buf).outside == 0
+                })
+            });
+            let Some(n) = found else {
+                return any;
+            };
+            self.no_holders(n);
+            any = true;
+        }
     }
 
     /// The last holder of the copy of boot-image file `node` has gone: the copy goes.

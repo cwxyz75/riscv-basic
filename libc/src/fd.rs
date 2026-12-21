@@ -807,6 +807,9 @@ pub(crate) fn errno_of(status: i32) -> c_int {
 fn stream_err(status: i32) -> i32 {
     if status == Status::InvalidArgs.code() {
         ps::BAD_REQUEST
+    } else if status == Status::Quota.code() {
+        // (a write that the file's server refused for want of room in the account's quota, or the server's own job: the grant failed with the kernel's code)
+        ps::QUOTA
     } else {
         status
     }
