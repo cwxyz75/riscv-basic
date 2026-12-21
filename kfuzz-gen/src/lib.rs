@@ -25,6 +25,8 @@ pub enum Kind {
     Job,
     /// The root resource (the host harness holds one; the guest program does not, so its device calls only meet the handle errors).
     Resource,
+    /// A stream over a file VMO (STR1).
+    Stream,
     /// A device domain (IOMMU6).
     IoDomain,
     /// An interrupt object of the kind vector (IOMMU7).
@@ -136,6 +138,7 @@ impl Model {
             nr::EVENT_CREATE => self.add(a1.unwrap_or(0), Kind::Event),
             nr::PORT_CREATE => self.add(a1.unwrap_or(0), Kind::Port),
             nr::VMO_CREATE => self.add(a1.unwrap_or(0), Kind::Vmo),
+            nr::STREAM_CREATE => self.add(a1.unwrap_or(0), Kind::Stream),
             nr::JOB_CREATE => self.add(a1.unwrap_or(0), Kind::Job),
             nr::IODOMAIN_CREATE => self.add(a1.unwrap_or(0), Kind::IoDomain),
             nr::IODOMAIN_GRANT_VECTOR => self.add(a1.unwrap_or(0), Kind::Interrupt),
@@ -236,6 +239,13 @@ pub const CALLS: &[usize] = &[
     nr::VMO_WRITE,
     nr::VMO_READ_ASYNC,
     nr::VMO_COMMIT,
+    // (STR1: the kernel's own calls, which the host's syscall layer does not handle and answers as it answers any call it does not know; the guest fuzzer reaches them)
+    nr::VMO_SET_CONTENT_SIZE,
+    nr::STREAM_CREATE,
+    nr::STREAM_READV,
+    nr::STREAM_WRITEV,
+    nr::STREAM_SEEK,
+    nr::STREAM_SET_FLAGS,
     nr::JOB_CREATE,
     nr::JOB_SET_LIMITS,
     nr::RESOURCE_SWAP,
@@ -259,7 +269,15 @@ fn wants(n: usize) -> Option<Kind> {
         nr::SOCKET_WRITE | nr::SOCKET_READ | nr::SOCKET_SHUTDOWN => Kind::Socket,
         nr::EVENT_SIGNAL => Kind::Event,
         nr::PORT_BIND | nr::PORT_REARM | nr::PORT_UNBIND | nr::PORT_QUEUE => Kind::Port,
-        nr::VMO_READ | nr::VMO_WRITE | nr::VMO_READ_ASYNC | nr::VMO_COMMIT => Kind::Vmo,
+        nr::VMO_READ
+        | nr::VMO_WRITE
+        | nr::VMO_READ_ASYNC
+        | nr::VMO_COMMIT
+        | nr::VMO_SET_CONTENT_SIZE
+        | nr::STREAM_CREATE => Kind::Vmo,
+        nr::STREAM_READV | nr::STREAM_WRITEV | nr::STREAM_SEEK | nr::STREAM_SET_FLAGS => {
+            Kind::Stream
+        }
         nr::JOB_CREATE | nr::JOB_SET_LIMITS => Kind::Job,
         nr::VMO_CREATE_DMA_IN | nr::IODOMAIN_CREATE | nr::RESOURCE_SWAP => Kind::Resource,
         nr::IODOMAIN_MAP
@@ -562,6 +580,36 @@ impl Gen {
                     c.pokes
                         .push((at, (0..len).map(|i| (i ^ 0x5a) as u8).collect()));
                 }
+            }
+            nr::VMO_SET_CONTENT_SIZE => c.args = [handle, self.below(3 * 4096), 0, 0, 0, 0],
+            nr::STREAM_CREATE => c.args = [handle, self.below(8), self.below(100), 0, 0, 0],
+            nr::STREAM_SEEK => {
+                c.args = [
+                    handle,
+                    self.below(3),
+                    self.below(200).wrapping_sub(50),
+                    0,
+                    0,
+                    0,
+                ]
+            }
+            nr::STREAM_SET_FLAGS => c.args = [handle, self.below(2) * 4, 0, 0, 0, 0],
+            nr::STREAM_READV | nr::STREAM_WRITEV => {
+                // (the record, then one vector entry just after it, then the bytes)
+                let len = self.below(129);
+                let rec = self.ptr(48);
+                let buf = self.ptr(len.max(1));
+                let offset = if self.below(2) == 0 {
+                    u64::MAX
+                } else {
+                    self.below(200)
+                };
+                let mut bytes = Vec::new();
+                for w in [1u64, rec.wrapping_add(32), 1, offset, buf, len] {
+                    bytes.extend_from_slice(&w.to_le_bytes());
+                }
+                c.pokes.push((rec, bytes));
+                c.args = [handle, rec, 32, 0, 0, 0];
             }
             nr::VMO_READ_ASYNC => c.args = [handle, self.below(8192), self.below(70), 0, 0, 0],
             nr::VMO_COMMIT => {

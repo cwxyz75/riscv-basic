@@ -1356,7 +1356,10 @@ impl Vmo {
     fn cut_content(&mut self) {
         let size = self.pages.saturating_mul(PAGE_SIZE);
         if let Some(f) = self.file.as_deref_mut() {
-            f.content = f.content.min(size);
+            if f.content > size {
+                f.content = size;
+                f.gen = f.gen.wrapping_add(1);
+            }
         }
     }
 
@@ -9711,9 +9714,7 @@ impl Vmos {
             // (STR1: the content is never longer than the VMO; a shrink with no steps cuts it in the hold that cuts the size, one with steps when it ends, `range_end`: a shrink
             // that is rolled back leaves it alone, and the file calls read it clamped to the size meanwhile, `Vmos::file_content`)
             if first >= end {
-                if let Some(f) = v.file.as_deref_mut() {
-                    f.content = f.content.min(new.saturating_mul(PAGE_SIZE));
-                }
+                v.cut_content();
             }
         }
         if first < end {

@@ -755,7 +755,7 @@ fn gather_later(
 ) -> Option<UserErr> {
     loop {
         match gather(cell, vec, target, out) {
-            Some(UserErr::Need(n)) if soft_need(n, true) => {}
+            Some(UserErr::Need(n)) if soft_need(n, true) == Soft::Pass => {}
             other => return other,
         }
     }
@@ -772,6 +772,8 @@ fn gather_waiting(
     loop {
         match gather(cell, vec, target, out) {
             None => return Ok(()),
+            // (a bad buffer after good ones: the good bytes are the write, and the call ends with them: partial success)
+            Some(UserErr::Status(_)) if !out.is_empty() => return Ok(()),
             Some(UserErr::Status(s)) => return Err(s),
             Some(UserErr::Need(n)) => {
                 crate::vmofam::put_need(n);
@@ -924,8 +926,13 @@ fn deliver(
         match stopped {
             None => return Ok(done),
             Some(UserErr::Need(need)) => {
-                if soft_need(need, holding) {
-                    continue;
+                match soft_need(need, holding) {
+                    Soft::Pass => continue,
+                    Soft::Killed if nothing_yet && done == 0 => {
+                        return Err(Delivery::Status(Status::Interrupted))
+                    }
+                    Soft::Killed => return Ok(done),
+                    Soft::Not => {}
                 }
                 if nothing_yet && done == 0 {
                     if holding {
@@ -953,29 +960,45 @@ fn deliver(
 /// A need that only asks for a point to pass (a settle, a stale mark, a bounded look's budget, a walk's fence): waited for as a holder waits (no stop point) and the copy goes on.
 /// `false`: the need is a page or an operation the call would not wait for here (or the thread was killed), and the copy ends. A look left behind by a kill is abandoned.
 #[inline(never)]
-fn soft_need(need: kcore::aspace::PagerNeed, holding: bool) -> bool {
+fn soft_need(need: kcore::aspace::PagerNeed, holding: bool) -> Soft {
     match need.kind() {
         kcore::aspace::NeedKind::Settle { .. } | kcore::aspace::NeedKind::Stale => {
             irq::window();
-            true
+            Soft::Pass
         }
         kcore::aspace::NeedKind::Look => {
             irq::window();
             if super::lifecycle::killed_now().is_some() {
                 super::calls::look_abandon(need.vmo, need.page);
-                return false;
+                return Soft::Killed;
             }
-            true
+            Soft::Pass
         }
         kcore::aspace::NeedKind::Fence => {
-            if holding {
+            let ended = if holding {
                 super::fence::wait_holding(need)
             } else {
                 super::fence::wait(need)
+            };
+            if ended {
+                Soft::Pass
+            } else {
+                Soft::Killed
             }
         }
-        _ => false,
+        _ => Soft::Not,
     }
+}
+
+/// What [`soft_need`] did with a need.
+#[derive(PartialEq, Eq)]
+enum Soft {
+    /// The point was passed: the copy goes on.
+    Pass,
+    /// The need is a page or an operation the call does not wait for here.
+    Not,
+    /// The thread was killed (a look it left is abandoned already): the call is over.
+    Killed,
 }
 
 /// One chunk of a read, in the sections of the VMO's family: the bytes read. A frame of its own (KT13).
