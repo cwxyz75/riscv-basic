@@ -40,7 +40,7 @@ thread_local! {
 fn add(d: i64) {
     let _ = HELD.try_with(|h| h.set(h.get() + d));
 }
-/// One measurement at a time (`common::EXEMPT` is global).
+/// One measurement at a time (`common::EXEMPT` is the thread's own).
 static ONE: Mutex<()> = Mutex::new(());
 
 struct Counting;

@@ -29,8 +29,8 @@ pub const MAX_RESERVE: usize = 4;
 
 /// The geometry an entry's heap share is priced from (the pricing itself is the owner's policy: the kernel's is `kcore::fmap::entry_bytes`, by its
 /// allocator's size classes). A map of `n` entries keeps at most `4n / CHUNK + 1` chunks (`remove` merges neighbours that fit in half a chunk; a
-/// split leaves two halves), each a block of [`chunk_block_bytes`]`(entry)` bytes and, in the outer vector (which at most doubles: `reserve` and
-/// `trim` keep its room within twice the chunks and `MAX_RESERVE`), [`OUTER_SLOT_BYTES`]. So an entry's share is `(price(chunk_block_bytes(entry))
+/// split leaves two halves), each a block of [`chunk_block_bytes`]`(entry)` bytes and, in the outer vector (which at most doubles: `trim` keeps its room within twice the chunks, `MAX_RESERVE`
+/// and one slot for each spare chunk; the spare chunks themselves are the room reserved and not yet used, see `kcore::fmap::entry_bytes`), [`OUTER_SLOT_BYTES`]. So an entry's share is `(price(chunk_block_bytes(entry))
 /// + OUTER_SLOT_BYTES).div_ceil(CHUNK_SHARE)`.
 pub const fn chunk_block_bytes(entry: usize) -> usize {
     CHUNK * entry
@@ -225,13 +225,13 @@ impl<K: Ord, V> FMap<K, V> {
             self.len += 1;
             return Ok(None);
         };
-        let at = self.chunks[ci].binary_search_by(|e| e.0.cmp(&k));
-        match at {
-            Ok(i) => Ok(Some(core::mem::replace(&mut self.chunks[ci][i].1, v))),
+        let chunk = &mut self.chunks[ci];
+        match chunk.binary_search_by(|e| e.0.cmp(&k)) {
+            Ok(i) => Ok(Some(core::mem::replace(&mut chunk[i].1, v))),
             Err(i) => {
-                if self.chunks[ci].len() < CHUNK {
+                if chunk.len() < CHUNK {
+                    chunk.insert(i, (k, v)); // (room in the chunk: no allocation)
                     self.len += 1;
-                    self.chunks[ci].insert(i, (k, v)); // (room in the chunk: no allocation)
                     return Ok(None);
                 }
                 // split: the upper half goes to a spare chunk placed after this one
