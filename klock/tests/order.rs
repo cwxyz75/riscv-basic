@@ -38,7 +38,7 @@ const TWO: [Class; 7] = [
 const REENTRANT: [Class; 1] = [Class::Uart];
 /// The order of SCHED-SMP-SPEC 3.3 as amended (the old global lock removed, ODL2; IOMMU between KSTACK and FRAME, IOMMU-SPEC 11.1; PALLOC after HEAP, T271), written
 /// out: the oracle's order, not `Class`'s.
-const ORDER: [Class; 29] = [
+const ORDER: [Class; 30] = [
     Class::Collector,
     Class::Ht,
     Class::Proc,
@@ -68,6 +68,8 @@ const ORDER: [Class; 29] = [
     Class::Entropy,
     Class::Uart,
     Class::SlotList,
+    // (STR14: the hold nodes' table, taken alone)
+    Class::HoldNodes,
 ];
 /// How many of a two-at-a-time class one hart may hold: three stack locks (T224), two of the others (the address spaces too: AS1, T335).
 fn most(c: Class) -> usize {
@@ -122,7 +124,7 @@ fn every_ordered_pair_matches_the_table() {
             }
         }
     }
-    assert_eq!(pairs, 29 * 29 * 9);
+    assert_eq!(pairs, 30 * 30 * 9);
     // and the class's own answers are the table's
     for &c in &Class::ALL {
         assert_eq!(c.allows_two(), TWO.contains(&c), "{c:?} allows two");
@@ -262,9 +264,9 @@ fn a_chain_is_checked_against_everything_held() {
         h.check(c, 0).unwrap();
         h.push(c, 0);
     }
-    // anything earlier than the top is refused, and so is anything not above it (the one class after UART is the leaf `SlotList`, OSP5)
+    // anything earlier than the top is refused, and so is anything not above it (the classes after UART are the leaf `SlotList`, OSP5, and `HoldNodes`, STR14, which is taken with nothing held)
     for &c in &Class::ALL {
-        if c != Class::Uart && c != Class::SlotList {
+        if c != Class::Uart && c != Class::SlotList && c != Class::HoldNodes {
             assert!(h.check(c, 0).is_err(), "{c:?} under a held UART");
         }
     }
@@ -603,13 +605,14 @@ fn the_slot_growth_lock_and_the_collectors_lock_are_where_their_users_stand() {
 fn the_slot_list_is_a_leaf_taken_under_anything_and_nothing_under_it() {
     // a cache's refill or drain takes it from wherever a creating or destroying call stands, the growth lock and the memory leaves included
     assert_eq!(Class::SlotList as usize, 29);
+    // (STR14: `HoldNodes` is after it in number, and is taken alone, with nothing held: it is no exception to the rule below, which is about what is held)
     assert_eq!(
         *Class::ALL.last().unwrap(),
-        Class::SlotList,
+        Class::HoldNodes,
         "the last class"
     );
     for &c in &Class::ALL {
-        if c == Class::SlotList {
+        if c == Class::SlotList || c == Class::HoldNodes {
             continue;
         }
         assert!(

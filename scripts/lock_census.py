@@ -187,8 +187,8 @@ def read_allow(root):
 # check
 # ---------------------------------------------------------------------------------------------------------------------------------------------------------
 
-# The classes the census has that the list does not cover (one instance per object, process, hart, bucket, family).
-PER_INSTANCE = ("HT", "PROC", "PROCS", "THREAD", "PI", "OBJ", "PORTQ", "TIMERQ", "CPUTIMERS", "AS", "FUTEX", "VMO", "RQ", "JOB", "IRQSRC", "IODOM")
+# The classes the census has that the list does not cover (one instance per object, process, hart, bucket, family; `HOLDNODES`, STR14: one per shard of the hold nodes' table (four a hart), taken alone for the make or retire of one stream or file record: a node's own, never a shared list or a global lock).
+PER_INSTANCE = ("HT", "PROC", "PROCS", "THREAD", "PI", "OBJ", "PORTQ", "TIMERQ", "CPUTIMERS", "AS", "FUTEX", "VMO", "RQ", "JOB", "IRQSRC", "IODOM", "HOLDNODES")
 
 
 def unlisted(boots, allowed):

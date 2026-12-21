@@ -829,9 +829,10 @@ pub fn init(boot_prio: Prio) {
         Ordering::Release,
     );
     // (STR14: the table of the donation graph's hold nodes, the same shape: four shards per hart)
-    let hold_table: &'static HoldTable = Box::leak(Box::new(HoldTable::new(
+    let hold_table: &'static HoldTable = Box::leak(Box::new(HoldTable::with_class(
         harts.saturating_mul(4).next_power_of_two(),
         KernelRetire,
+        klock::Class::HoldNodes,
     )));
     HOLDS.store(
         hold_table as *const HoldTable as *mut HoldTable,
@@ -2691,7 +2692,7 @@ impl kcore::donate::Graph for KGraph {
 const HOLD_NODE_INSTANCE: u32 = u32::MAX;
 
 /// The table of the donation graph's hold nodes (STR14): a `klock::ttab` table of boxed slots, read under the epoch with no lock (`KGraph::slot`), written under a lock per
-/// shard (class `TT`, as the thread table's: its writers take it alone, outside every section, and take nothing under it) by `HoldNodeTable::make` and `retire`, which the
+/// shard (class `HOLDNODES`, its own: its writers take it alone, outside every section, and take nothing under it) by `HoldNodeTable::make` and `retire`, which the
 /// calls that make and drop a stream's or a file's record run outside the family's section. A node's id is the hart that made it and that hart's count, never given again.
 type HoldTable = Table<kcore::fbox::FBox<PiSlot>, crate::lockcheck::Machine, KernelRetire>;
 
