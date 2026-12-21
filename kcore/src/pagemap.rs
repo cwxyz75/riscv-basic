@@ -683,11 +683,16 @@ impl PageMap {
         let Some(leaf) = self.leaves.get_mut(&(page / CHUNK)) else {
             return;
         };
+        let bit = 1u64 << (page % CHUNK);
+        let in_transit = leaf.transit & bit != 0;
         let slot = &mut leaf.slots[(page % CHUNK) as usize];
         let v = *slot;
         if is_frame(v) {
             if let Some(old) = mark_of(v) {
                 *slot = marked(pfn_of(v), old.min(z));
+            } else if in_transit && z < Z_WHOLE {
+                // (a page in transit: the pager may have copied it already, and keeps the old bytes past `z`: the writeback's end must not take its copy for whole)
+                *slot = marked(pfn_of(v), z);
             }
         } else if is_owed(v) {
             *slot = OWED_TAG | u64::from(((v & !OWED_TAG) as u16).min(z));
@@ -1127,7 +1132,7 @@ impl PageMap {
     }
 
     /// Begin a writeback of the pages `first .. end`: each dirty page is in transit now. Returns how many changed. Never allocates.
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the key range is the leaves the page range touches
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the key range is the leaves the page range touches; a set bit of a 64-bit mask is a slot index
     pub fn begin_writeback(&mut self, first: u64, end: u64) -> u64 {
         if first >= end {
             return 0;
@@ -1140,6 +1145,15 @@ impl PageMap {
                 leaf.dirty &= !moved;
                 leaf.transit |= moved;
                 n += u64::from(moved.count_ones());
+                // (STR16: the pager copies the page as it is now, whole: what a mark said of an older copy is not about this one)
+                let mut m = moved;
+                while m != 0 {
+                    let slot = &mut leaf.slots[m.trailing_zeros() as usize];
+                    if is_frame(*slot) {
+                        *slot = pfn_of(*slot);
+                    }
+                    m &= m - 1;
+                }
             }
             at = key + 1;
         }

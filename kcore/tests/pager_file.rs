@@ -1008,3 +1008,60 @@ fn an_owed_slot_keeps_its_leaf_charged_and_a_rise_or_a_cut_gives_it_back() {
     assert_eq!(bytes(&w), base, "no frame and no mark: the leaf went back");
     assert_eq!(w.pages_used(), 0);
 }
+
+#[test]
+fn a_commit_over_a_hole_charges_its_pages_and_releases_them() {
+    let mut w = world(PAGE, 0);
+    w.set_content(10 * PAGE).unwrap();
+    assert_eq!(w.vmos.commit(&mut w.mm, &mut w.jobs, w.pv.id, 2, 4), Ok(()));
+    assert_eq!(w.vmos.take_need(), None);
+    assert_eq!(w.vmos.committed_pages(w.pv.id), Some(4));
+    assert_eq!(w.pages_used(), 4, "the pages are the job's");
+    assert_eq!(w.decommit(2, 4), Ok(4));
+    assert_eq!(w.pages_used(), 0);
+    w.vmos
+        .commit(&mut w.mm, &mut w.jobs, w.pv.id, 5, 2)
+        .unwrap();
+    w.vmos.release(&mut w.mm, &mut w.jobs, w.pv.id).unwrap();
+    while w
+        .vmos
+        .drain_dying(&mut w.mm, &mut w.jobs, kcore::aspace::RANGE_STEP)
+    {}
+    assert_eq!(w.pages_used(), 0, "released with the VMO");
+}
+
+#[test]
+fn a_cut_and_regrowth_while_a_page_is_being_written_back_does_not_make_the_old_copy_whole() {
+    let mut w = world(4 * PAGE, 0);
+    for p in 0..4 {
+        w.supply(p, 0x11);
+    }
+    // page 1 is written whole (dirty), the pager begins its writeback and copies it
+    w.put(Some(PAGE), &vec![0x99u8; PAGE as usize]).unwrap();
+    w.vmos.writeback_begin(w.pv.id, 1, 1).unwrap();
+    w.a.write_protect_vmo_range(&mut w.mm, w.pv, 1, 1);
+    let disk = w.read(w.pv.id, PAGE, PAGE as usize).unwrap();
+    // the file is cut inside page 1 and grown again while the copy is out
+    w.set_content(PAGE + 100).unwrap();
+    w.set_content(3 * PAGE).unwrap();
+    w.vmos.writeback_done(&mut w.jobs, w.pv.id, 1, 1).unwrap();
+    w.decommit(1, 1).unwrap();
+    assert_eq!(w.read(w.pv.id, PAGE, 8), Err(VmoError::NeedPager));
+    assert_eq!(w.vmos.take_need(), Some(w.need(1)));
+    // the pager serves its copy (the old bytes whole)
+    let src = w.vmos.create(&mut w.jobs, 1).id;
+    w.vmos.write(&mut w.mm, &mut w.jobs, src, 0, &disk).unwrap();
+    assert_eq!(
+        w.vmos.supply(&mut w.mm, &mut w.jobs, w.pv.id, 1, 1, src, 0),
+        Ok(1)
+    );
+    let got = w.read(w.pv.id, PAGE, 2 * PAGE as usize).unwrap();
+    assert!(
+        got[..100].iter().all(|&b| b == 0x99),
+        "the bytes below the cut are the file's"
+    );
+    assert!(
+        got[100..].iter().all(|&b| b == 0),
+        "the bytes past the cut are zeros, not the pager's old copy"
+    );
+}

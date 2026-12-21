@@ -217,7 +217,7 @@ impl W {
     }
 
     /// The pager's writeback: the dirty runs are listed; of each run, now and then, none; else begun, the frames copied to the disk, and ended whole or page by page in any order.
-    fn writeback(&mut self, rng: &mut Rng) {
+    fn writeback(&mut self, rng: &mut Rng, model: &mut Vec<u8>) {
         let end = self.vmos.file_end_pages(self.pv.id).unwrap();
         let mut out = [(0u64, 0u64); 64];
         let (n, _) = self
@@ -225,7 +225,7 @@ impl W {
             .dirty_query(self.pv.id, 0, end.max(1), &mut out)
             .unwrap();
         let wide = rng.chance(30);
-        for &(first, count) in out.iter().take(n) {
+        for (i, &(first, count)) in out.iter().take(n).enumerate() {
             if rng.chance(25) {
                 continue;
             }
@@ -240,6 +240,16 @@ impl W {
                     .unwrap();
                 self.disk.insert(p, page);
                 self.holds.insert(p);
+            }
+            // (the copy is made: a cut or a growth now leaves the pager's copy with the old bytes past it, and the end of the writeback must not take it for whole)
+            if i + 1 == n && rng.chance(35) {
+                // (a cut, then a regrowth: the bytes in between are zeros, whatever the pager's copy shows)
+                let s = size(rng);
+                self.set_content(s);
+                model.resize(s as usize, 0);
+                let s = s + rng.below(2 * PAGE);
+                self.set_content(s);
+                model.resize(s as usize, 0);
             }
             if wide {
                 // (ended by one call over the whole file, below)
@@ -347,7 +357,7 @@ fn run(seed: u64) {
                 model.resize(s as usize, 0);
             }
             8 => {
-                w.writeback(&mut rng);
+                w.writeback(&mut rng, &mut model);
             }
             9 => {
                 // the kernel's reclaim and the server's decommit of pages (a dirty page is kept: BAD_STATE in the call)
@@ -437,7 +447,9 @@ fn run(seed: u64) {
     let bad = (0..all.len().max(model.len())).find(|&i| all.get(i) != model.get(i));
     assert!(
         bad.is_none(),
-        "seed {seed}: the whole file differs at byte {bad:?}"
+        "seed {seed}: the whole file differs at byte {bad:?}: got {:?}, want {:?}",
+        bad.and_then(|i| all.get(i)),
+        bad.and_then(|i| model.get(i))
     );
     // the child shows the file as it was where the file still is the same, and nothing past the end of the file now
     if let Some((c, then)) = child {
