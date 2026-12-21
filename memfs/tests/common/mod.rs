@@ -10,6 +10,9 @@ pub struct Vmo {
     pub size: usize,
     /// One slot per page: `None` is uncommitted.
     pub pages: Vec<Option<Box<[u8; PAGE]>>>,
+    /// The content size and the pager key of a VMO that streams are made over (`attach_stream`).
+    pub content: Option<usize>,
+    pub key: Option<u64>,
 }
 
 #[derive(Default)]
@@ -45,6 +48,8 @@ impl Vmos for Fake {
         self.vmos.push(Some(Vmo {
             size: bytes,
             pages: (0..bytes / PAGE).map(|_| None).collect(),
+            content: None,
+            key: None,
         }));
         Ok(self.vmos.len() - 1)
     }
@@ -127,6 +132,26 @@ impl Vmos for Fake {
 
     fn close(&mut self, v: usize) {
         assert!(self.vmos[v].take().is_some(), "closed twice");
+    }
+
+    fn attach_stream(&mut self, v: &usize, key: u64, len: usize) -> Result<(), StoreError> {
+        let vmo = self.vmos[*v].as_mut().expect("a closed VMO");
+        assert!(vmo.content.is_none(), "attached twice");
+        assert!(len <= vmo.size, "a content size past the VMO");
+        vmo.content = Some(len);
+        vmo.key = Some(key);
+        Ok(())
+    }
+
+    fn set_content_size(&mut self, v: &usize, len: usize) -> Result<(), StoreError> {
+        let vmo = self.vmos[*v].as_mut().expect("a closed VMO");
+        assert!(
+            vmo.content.is_some(),
+            "a content size for a VMO of no stream"
+        );
+        assert!(len <= vmo.size, "a content size past the VMO");
+        vmo.content = Some(len);
+        Ok(())
     }
 }
 

@@ -1657,6 +1657,34 @@ impl<S: Store> Fs<S> {
         Ok(r)
     }
 
+    /// Give `f` the store and the record and length of regular file `id` and let it make or find the store's object (STR9: a stream's VMO). Unlike
+    /// [`Fs::share_file`] it charges nothing and pins nothing: the file's charge is what its length and its grant say.
+    pub fn open_file<R>(
+        &mut self,
+        id: NodeId,
+        f: impl FnOnce(&mut S, &mut S::File, usize) -> Result<R, StoreError>,
+    ) -> Result<R, Error> {
+        let Some(Some(node)) = self.nodes.get_mut(id as usize) else {
+            return Err(Error::NotFound);
+        };
+        match &mut node.data {
+            Data::File { len, file } => f(&mut self.store, file, *len).map_err(store_error),
+            Data::Dir(_) => Err(Error::IsDirectory),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// The store's record of regular file `id`.
+    pub fn file_record(&self, id: NodeId) -> Option<&S::File> {
+        match self.nodes.get(id as usize)? {
+            Some(Node {
+                data: Data::File { file, .. },
+                ..
+            }) => Some(file),
+            _ => None,
+        }
+    }
+
     /// The store itself (a server's own view of what it holds).
     pub fn store(&self) -> &S {
         &self.store

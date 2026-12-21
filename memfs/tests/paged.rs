@@ -298,3 +298,49 @@ fn a_file_whose_vmo_has_a_child_still_grows_when_the_vmo_is_larger_than_it_needs
     fs.set_size(f, pages(5) as u64).unwrap();
     check_paged_invariants(&fs, "grown under a child");
 }
+
+#[test]
+fn a_streamed_file_has_its_vmo_from_the_open_and_its_content_size_follows_the_length() {
+    let mut fs = paged_fs();
+    let f = file(&mut fs, b"f");
+    // an open makes the VMO of an empty file, charges nothing (a stream pins no chunk) and names the pager's key
+    fs.open_file(f, |st, file, len| st.open_stream(file, len, 77).map(|_| ()))
+        .unwrap();
+    assert_eq!(fs.store().vmos.live(), 1);
+    assert_eq!(fs.owner_usage(ROOT_OWNER).unwrap().0, 0);
+    let content = |fs: &PagedFs| {
+        let mut r = None;
+        fs.for_each_file(|_, _, f| {
+            r = fs
+                .store()
+                .vmo(f)
+                .map(|h| fs.store().vmos.vmos[*h].as_ref().unwrap().content)
+        });
+        r
+    };
+    assert_eq!(content(&fs), Some(Some(0)));
+    // a second open of the same file is the same VMO, attached once
+    fs.open_file(f, |st, file, len| st.open_stream(file, len, 77).map(|_| ()))
+        .unwrap();
+    assert_eq!(fs.store().vmos.live(), 1);
+    fs.set_size(f, 5000).unwrap();
+    assert_eq!(content(&fs), Some(Some(5000)));
+    fs.set_size(f, 10).unwrap();
+    assert_eq!(content(&fs), Some(Some(10)));
+    fs.set_size(f, 0).unwrap();
+    assert_eq!(content(&fs), Some(Some(0)));
+    assert_eq!(
+        fs.store().vmos.live(),
+        1,
+        "a streamed empty file keeps its VMO"
+    );
+    // a refused shrink (a stranger maps the tail) leaves the content size where it was
+    fs.set_size(f, 3 * 4096).unwrap();
+    fs.store_mut().vmos.stranger_maps = true;
+    assert_eq!(fs.set_size(f, 4096), Err(Error::Busy));
+    assert_eq!(content(&fs), Some(Some(3 * 4096)));
+    check_paged_invariants(&fs, "streamed");
+    fs.store_mut().vmos.stranger_maps = false;
+    fs.unlink(ROOT, b"f").unwrap();
+    assert_eq!(fs.store().vmos.live(), 0);
+}
