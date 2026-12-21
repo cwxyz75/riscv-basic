@@ -76,12 +76,14 @@ pub(crate) fn init(n: usize) {
         .try_reserve(n)
         .expect("memory for the dying-process record");
     for _ in 0..n {
-        table.push(Slot {
-            pid: AtomicU64::new(0),
-            since: AtomicU64::new(0),
-            taken: AtomicU64::new(0),
-            stage: AtomicU64::new(0),
-        });
+        table
+            .try_push(Slot {
+                pid: AtomicU64::new(0),
+                since: AtomicU64::new(0),
+                taken: AtomicU64::new(0),
+                stage: AtomicU64::new(0),
+            })
+            .expect("room was reserved");
     }
     let old = RECORD.swap(
         alloc::boxed::Box::into_raw(alloc::boxed::Box::new(table)),

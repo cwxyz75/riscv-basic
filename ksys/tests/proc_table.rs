@@ -11,7 +11,6 @@ fn process(pid: u64, job: u32) -> Process {
         ksys::ProcParts {
             aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, AddressSpace::vacant())),
             handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(pid, 8))
-                .ok()
                 .expect("a handle table"),
             job: JobId::from_index(job),
             obj: None,
@@ -24,7 +23,7 @@ fn process(pid: u64, job: u32) -> Process {
 }
 
 fn boxed(p: Process) -> kcore::fbox::FBox<Process> {
-    kcore::fbox::FBox::try_new(p).ok().expect("a record")
+    kcore::fbox::FBox::try_new(p).expect("a record")
 }
 
 struct Rng(u64);

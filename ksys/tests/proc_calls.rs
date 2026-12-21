@@ -124,7 +124,6 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId, pid: u64) -> Pr
         ksys::ProcParts {
             aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, space)),
             handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
-                .ok()
                 .expect("a handle table"),
             job,
             obj: None,
@@ -813,7 +812,7 @@ fn memory_pressure_create_needs_the_resource_and_the_object_shows_the_level() {
     assert_eq!(sig(&w, h), abi::signals::PRESSURE_LOW);
     let n = w.objs.cx().take_notify();
     assert_eq!(
-        n.threads.to_vec(),
+        n.threads.try_to_vec().unwrap(),
         vec![77],
         "the change woke the observer of the object"
     );
@@ -4346,7 +4345,6 @@ fn big_table(w: &mut W, pid: u64) {
     w.procs.get_mut(&pid).unwrap().handles = kcore::fbox::FBox::try_new(
         klock::htcell::HtCell::standalone(0, kcore::handle::MAX_SLOTS),
     )
-    .ok()
     .expect("a handle table");
 }
 

@@ -255,7 +255,6 @@ fn build_and_start(cx: &mut CallCx, image: &[u8], arg: u64) -> Result<(u64, Tid)
         cell.handle_growth().clone(),
         cell.handle_dir().clone(),
     ))
-    .ok()
     .expect("memory for the first process's handle table");
     let process = Process::new(
         ksys::ProcParts {

@@ -15,6 +15,7 @@
 
 use crate::chunkvec::ChunkVec;
 use alloc::vec::Vec;
+use falloc::Reserved;
 
 /// The free slots that are never trimmed: a burst of thread exits and creations reuses them with no map and no shootdown.
 pub const KEEP_MIN: usize = 64;
@@ -245,7 +246,7 @@ impl SlotSet {
                 }
                 Mapped::NoFrames | Mapped::NoTables => {
                     // (no allocation: the slot was just popped)
-                    self.unmapped.push(slot);
+                    self.unmapped.try_push(slot).reserved();
                     Err(Refused::NoMemory)
                 }
             };
@@ -275,7 +276,7 @@ impl SlotSet {
             Mapped::NoFrames => {
                 // (its tables were built and stay: the slot is made, with no frames)
                 self.next = slot.saturating_add(1);
-                self.unmapped.push(slot);
+                self.unmapped.try_push(slot).reserved();
                 Err(Refused::NoMemory)
             }
             Mapped::NoTables => Err(Refused::NoMemory),
@@ -289,7 +290,7 @@ impl SlotSet {
             self.free.len() < self.free.capacity(),
             "the free list has room for every slot made"
         );
-        self.free.push((slot, poisoned));
+        self.free.try_push((slot, poisoned)).reserved();
     }
 
     /// How many free slots stay mapped: [`KEEP_MIN`], or a quarter of the stacks in use if that is more (a machine running many threads keeps a
@@ -347,7 +348,7 @@ impl SlotSet {
             self.unmapped.len() < self.unmapped.capacity(),
             "the unmapped list has room for every slot made"
         );
-        self.unmapped.push(slot);
+        self.unmapped.try_push(slot).reserved();
     }
 
     /// Unmap every slot of `batch`, one flush for all of them, then the frames back and the slots onto the unmapped list (or onto none:
@@ -366,7 +367,7 @@ impl SlotSet {
                 self.unmapped.len() < self.unmapped.capacity(),
                 "the unmapped list has room for every slot made"
             );
-            self.unmapped.push(slot);
+            self.unmapped.try_push(slot).reserved();
         }
         self.mapped = self
             .mapped

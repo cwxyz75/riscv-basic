@@ -16,6 +16,7 @@ use core::sync::atomic::{
     AtomicBool, AtomicU64, AtomicU8, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release, SeqCst},
 };
+use falloc::Reserved;
 
 /// The object count above which `needs_sweep` is true until the first sweep.
 pub(crate) const SWEEP_MIN: usize = 256;
@@ -2646,10 +2647,12 @@ impl<T: Object> Registry<T> {
 
     /// The number of live objects: the leak counter of the tests.
     /// Every live object's id (for tests and audits; O(slots); in blocks of the stated order, OD227 point 7).
+    #[allow(clippy::panic)] // INVARIANT: the tests' and audits' view: out of memory is a panic, as the infallible pushes it replaces; the kernel's report is `try_live_ids`
     pub fn live_ids(&self) -> ChunkVec<ObjId> {
-        (0..self.cells.len())
-            .filter_map(|i| self.live_at(i))
-            .collect()
+        match self.try_live_ids() {
+            Some(v) => v,
+            None => panic!("Registry::live_ids: out of memory"),
+        }
     }
 
     /// [`Registry::live_ids`] that is refused rather than aborting: `None` when the heap has no room for the list (a report built on a machine with no memory left
@@ -2659,7 +2662,7 @@ impl<T: Object> Registry<T> {
         for i in 0..self.cells.len() {
             if let Some(id) = self.live_at(i) {
                 out.try_reserve(1).ok()?;
-                out.push(id);
+                out.try_push(id).reserved();
             }
         }
         Some(out)
@@ -3944,7 +3947,7 @@ impl<'a, T: Object> ObjsCx<'a, T> {
             let mut one = None;
             let step = self.dying_step(RELEASE_UNITS, &mut one);
             if let Some(o) = one {
-                out.push(o);
+                out.try_push(o).reserved();
             }
             if !step.more {
                 break;

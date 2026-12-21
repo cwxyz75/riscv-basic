@@ -17,6 +17,7 @@ use crate::object::{Barrier, ObjId, Object};
 use abi::rights::Rights;
 use abi::status::Status;
 use abi::Handle;
+use falloc::Reserved;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Entry {
@@ -255,8 +256,8 @@ impl HandleTable {
     /// its run of frames; T254).
     pub fn slot_bytes(&self) -> u64 {
         self.slots
-            .heap_bytes()
-            .saturating_add(self.free.heap_bytes())
+            .heap_bytes_with(crate::job::charged_bytes)
+            .saturating_add(self.free.heap_bytes_with(crate::job::charged_bytes))
             .saturating_add(self.dir.as_ref().map_or(0, |d| d.bytes()))
     }
 
@@ -393,10 +394,12 @@ impl HandleTable {
                 self.growth
                     .events
                     .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-                self.slots.push(Slot {
-                    gen: self.first_gen,
-                    entry,
-                });
+                self.slots
+                    .try_push(Slot {
+                        gen: self.first_gen,
+                        entry,
+                    })
+                    .reserved();
                 self.slots.len() - 1
             }
         };
@@ -487,7 +490,7 @@ impl HandleTable {
         // A slot that has gone through every generation is retired: reusing it would wrap the
         // generation round to values stale handles still hold.
         if s.gen < GENERATIONS {
-            self.free.push(slot as u32);
+            self.free.try_push(slot as u32).reserved();
         }
         let next = s.gen;
         self.live -= 1;
@@ -760,7 +763,7 @@ impl HandleTable {
             gen
         }
         .max(self.first_gen);
-        self.slots.push(Slot { gen, entry: keep });
+        self.slots.try_push(Slot { gen, entry: keep }).reserved();
         match keep {
             Some(e) => {
                 reg.shade(e.obj);
@@ -769,7 +772,7 @@ impl HandleTable {
             }
             None => {
                 if gen < GENERATIONS {
-                    self.free.push(i as u32);
+                    self.free.try_push(i as u32).reserved();
                 }
                 self.publish_clear(i, gen);
             }
@@ -887,7 +890,7 @@ impl HandleTable {
         }
         s.gen = (s.gen & !RESERVED) + 1;
         if s.gen < GENERATIONS {
-            self.free.push(slot as u32);
+            self.free.try_push(slot as u32).reserved();
         }
         let next = s.gen;
         self.live -= 1;
@@ -946,7 +949,7 @@ impl HandleTable {
         );
         s.gen += 1;
         if s.gen < GENERATIONS {
-            self.free.push(slot as u32);
+            self.free.try_push(slot as u32).reserved();
         }
         let next = s.gen;
         self.live -= 1;
@@ -1083,16 +1086,20 @@ mod tests {
         let mut reg = own_reg.cx();
         let mut t = HandleTable::new(64).with_slot_cap(8);
         // slot 0 is free but on its last generation; every other slot is retired
-        t.slots.push(Slot {
-            gen: GENERATIONS - 1,
-            entry: None,
-        });
-        t.free.push(0);
-        for _ in 1..8 {
-            t.slots.push(Slot {
-                gen: GENERATIONS,
+        t.slots
+            .try_push(Slot {
+                gen: GENERATIONS - 1,
                 entry: None,
-            });
+            })
+            .unwrap();
+        t.free.try_push(0).unwrap();
+        for _ in 1..8 {
+            t.slots
+                .try_push(Slot {
+                    gen: GENERATIONS,
+                    entry: None,
+                })
+                .unwrap();
         }
         assert_eq!(t.room(), 1, "one usable slot, far below the limit");
         let h = event_create(&mut reg, &mut t).unwrap();

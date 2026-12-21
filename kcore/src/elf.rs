@@ -646,11 +646,11 @@ fn check_relocations<S: Source + ?Sized>(
                 return Err(ElfError::Relocation);
             }
             // (a table too big for the caller's memory is a refusal, not an abort: the table is client data of any size)
-            out.try_reserve(1).map_err(|_| ElfError::Relocation)?;
-            out.push(Reloc {
+            out.try_push(Reloc {
                 offset: r_off,
                 addend,
-            });
+            })
+            .map_err(|_| ElfError::Relocation)?;
         }
     }
     sort_relocs(&mut out);
@@ -683,11 +683,11 @@ fn push_packed(
         return Err(ElfError::Relocation);
     }
     // (a table too big for the caller's memory is a refusal, not an abort: the table is client data of any size)
-    out.try_reserve(1).map_err(|_| ElfError::Relocation)?;
-    out.push(Reloc {
+    out.try_push(Reloc {
         offset: word,
         addend: 0,
-    });
+    })
+    .map_err(|_| ElfError::Relocation)?;
     *last = Some(word);
     Ok(())
 }

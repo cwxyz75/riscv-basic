@@ -65,7 +65,6 @@ pub fn blank(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> ksys::Proc
                 ),
             )),
             handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
-                .ok()
                 .expect("a handle table"),
             job,
             obj: None,

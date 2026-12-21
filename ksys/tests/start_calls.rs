@@ -26,7 +26,6 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> Process {
                 AddressSpace::new(PageTable::new_with_kernel_half(mm, kernel).unwrap()),
             )),
             handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
-                .ok()
                 .expect("a handle table"),
             job,
             obj: None,
@@ -1204,6 +1203,8 @@ fn a_start_reads_its_record_holding_the_callers_space_then_holds_the_targets_alo
         vec![2],
         "the rest holds the target's space alone"
     );
+    // (the room for the first thread in the process's sets: the caller of `process_start` makes this call first, `insert_reserved` allocates nothing)
+    ksys::process_start_reserve(w.us.shared.procs.get(&2).unwrap()).unwrap();
     let mut sp = ksys::process_start(
         &mut w.us,
         &mut target,

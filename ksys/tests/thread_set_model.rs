@@ -18,7 +18,6 @@ fn process(pid: u64, aspace: AddressSpace) -> Process {
         ksys::ProcParts {
             aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, aspace)),
             handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
-                .ok()
                 .expect("a handle table"),
             job: JobId::ROOT,
             obj: None,
@@ -165,7 +164,8 @@ fn a_set_that_keeps_an_ended_thread_is_seen() {
         .unwrap()
         .lock()
         .live_tids
-        .insert_reserved(100); // the stale entry
+        .insert_reserved(100)
+        .unwrap(); // the stale entry
     let reference = BTreeMap::from([(1u64, BTreeSet::from([101u64]))]);
     agree(&us, &reference, "mutant");
 }

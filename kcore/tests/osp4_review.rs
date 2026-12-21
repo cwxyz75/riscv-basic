@@ -169,7 +169,7 @@ fn a_registration_whose_predicate_already_holds_is_not_made() {
     );
     event_signal(&mut reg, &t, ev, 0, 1 << 25).unwrap();
     let n = reg.take_notify();
-    assert_eq!(n.threads.to_vec(), vec![1]);
+    assert_eq!(n.threads.try_to_vec().unwrap(), vec![1]);
     reg.recycle_notify(n);
     let _ = Rights::NONE;
 }

@@ -1,0 +1,16 @@
+[package]
+name = "falloc"
+version = "0.1.0"
+edition = "2021"
+description = "OS track (FA1, OD422): the fallible-allocation types (FMap, FSet, FBox, ChunkVec, FVec, FString, try_format!) and the one NoMemory; the only crate in a daemon's closure that links alloc"
+
+[dependencies]
+
+[features]
+# KLIM6: `falloc::fmap::visits()` counts the entries an iteration of an `FMap` steps over (a lookup by key steps over none), so that a test can show that a call
+# which promises an index does not walk a map. Host tests only; the kernel never turns it on (`kcore` forwards it).
+count-visits = []
+
+[dev-dependencies]
+failalloc = { path = "../failalloc" }
+falloc = { path = ".", features = ["count-visits"] }
