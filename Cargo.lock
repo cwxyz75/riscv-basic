@@ -723,6 +723,8 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "console",
+ "failalloc",
+ "falloc",
  "names",
  "netcore",
  "svc",

@@ -24,32 +24,16 @@ impl Rng {
 #[test]
 fn startup_refuses_ambiguous_namespaces_and_nul() {
     let enc = |s: &Startup| s.encode().map(|e| e.inline().unwrap());
-    let dup = Startup {
-        namespace: vec![(b".".to_vec(), 0), (b".".to_vec(), 1)],
-        ..Startup::default()
-    };
+    let dup = Startup::with(&[], &[], &[(b".", 0), (b".", 1)], &[]).unwrap();
     assert_eq!(enc(&dup), Err(StartupError::BadNamespace));
-    let odd = Startup {
-        namespace: vec![(b"../x".to_vec(), 0)],
-        ..Startup::default()
-    };
+    let odd = Startup::with(&[], &[], &[(b"../x", 0)], &[]).unwrap();
     assert_eq!(enc(&odd), Err(StartupError::BadNamespace));
-    let empty = Startup {
-        namespace: vec![(b"".to_vec(), 0)],
-        ..Startup::default()
-    };
+    let empty = Startup::with(&[], &[], &[(b"", 0)], &[]).unwrap();
     assert_eq!(enc(&empty), Err(StartupError::BadNamespace));
-    let nul = Startup {
-        args: vec![b"a\0b".to_vec()],
-        ..Startup::default()
-    };
+    let nul = Startup::with(&[b"a\0b"], &[], &[], &[]).unwrap();
     assert_eq!(enc(&nul), Err(StartupError::NulInString));
     // the decoder refuses the same bytes even if a hostile encoder produced them
-    let good = Startup {
-        namespace: vec![(b".".to_vec(), 0), (b"/".to_vec(), 1)],
-        roles: vec![(Role::Stdin, 2)],
-        ..Startup::default()
-    };
+    let good = Startup::with(&[], &[], &[(b".", 0), (b"/", 1)], &[(Role::Stdin, 2)]).unwrap();
     let mut bytes = good.encode().unwrap().inline().unwrap();
     assert_eq!(Startup::decode(&bytes, 3).unwrap(), good);
     let at = bytes.iter().position(|&b| b == b'/').unwrap();
@@ -59,10 +43,7 @@ fn startup_refuses_ambiguous_namespaces_and_nul() {
 
 #[test]
 fn startup_refuses_handles_nobody_refers_to() {
-    let s = Startup {
-        roles: vec![(Role::Stdin, 0)],
-        ..Startup::default()
-    };
+    let s = Startup::with(&[], &[], &[], &[(Role::Stdin, 0)]).unwrap();
     let bytes = s.encode().unwrap().inline().unwrap();
     assert!(Startup::decode(&bytes, 1).is_ok());
     assert_eq!(
@@ -77,21 +58,11 @@ fn startup_refuses_handles_nobody_refers_to() {
 
 #[test]
 fn the_startup_encoder_is_the_decoders_dual() {
-    let dup_role = Startup {
-        roles: vec![(Role::Stdin, 0), (Role::Stdin, 1)],
-        ..Startup::default()
-    };
+    let dup_role = Startup::with(&[], &[], &[], &[(Role::Stdin, 0), (Role::Stdin, 1)]).unwrap();
     assert_eq!(dup_role.encode(), Err(StartupError::DuplicateRole));
-    let dup_idx = Startup {
-        roles: vec![(Role::Stdin, 0), (Role::Stdout, 0)],
-        ..Startup::default()
-    };
+    let dup_idx = Startup::with(&[], &[], &[], &[(Role::Stdin, 0), (Role::Stdout, 0)]).unwrap();
     assert_eq!(dup_idx.encode(), Err(StartupError::DuplicateHandle));
-    let ns_vs_role = Startup {
-        namespace: vec![(b".".to_vec(), 0)],
-        roles: vec![(Role::Stdin, 0)],
-        ..Startup::default()
-    };
+    let ns_vs_role = Startup::with(&[], &[], &[(b".", 0)], &[(Role::Stdin, 0)]).unwrap();
     assert_eq!(ns_vs_role.encode(), Err(StartupError::DuplicateHandle));
 }
 
@@ -106,22 +77,18 @@ fn startup_golden_with_environment_pins_the_order() {
         .split_whitespace()
         .map(|b| u8::from_str_radix(b, 16).unwrap())
         .collect();
-    let s = Startup {
-        args: vec![b"a".to_vec()],
-        env: vec![b"E=1".to_vec()],
-        namespace: vec![],
-        roles: vec![(Role::Stdout, 0)],
-    };
+    let s = Startup::with(&[b"a"], &[b"E=1"], &[], &[(Role::Stdout, 0)]).unwrap();
     assert_eq!(s.encode().unwrap().inline().unwrap(), want);
     let d = Startup::decode(&want, 1).unwrap();
-    assert_eq!(d.args, vec![b"a".to_vec()]);
-    assert_eq!(d.env, vec![b"E=1".to_vec()]);
+    assert_eq!((d.args.len(), d.env.len()), (1, 1));
+    assert_eq!(d.args[0], b"a");
+    assert_eq!(d.env[0], b"E=1");
 }
 
 #[test]
 fn boot_images_refuse_overlap_and_odd_names() {
     let files: [(&[u8], &[u8]); 2] = [(b"a", b"hi"), (b"bc", b"xyz")];
-    let mut img = bootimg::build(&files).unwrap();
+    let mut img = bootimg::build(&files).unwrap().to_vec();
     img[23..27].copy_from_slice(&0x1000u32.to_le_bytes()); // "bc" now shares "a"'s extent
     assert_eq!(bootimg::parse(&img), Err(BootImageError::Overlap));
     for bad in [
@@ -141,7 +108,7 @@ fn boot_images_refuse_overlap_and_odd_names() {
         );
     }
     let ok: [(&[u8], &[u8]); 2] = [(b"fixtures/hello.txt", b"1"), (b"init", b"2")];
-    assert!(bootimg::parse(&bootimg::build(&ok).unwrap()).is_ok());
+    assert!(bootimg::parse(&bootimg::build(&ok).unwrap().to_vec()).is_ok());
 }
 
 #[test]
@@ -207,7 +174,9 @@ fn accepted_input_round_trips() {
     }
     .encode()
     .unwrap();
-    let seed_img = bootimg::build(&[(b"a", b"hi"), (b"bc/d", b"xyz")]).unwrap();
+    let seed_img = bootimg::build(&[(b"a", b"hi"), (b"bc/d", b"xyz")])
+        .unwrap()
+        .to_vec();
     for _ in 0..30_000 {
         let mutate = |seed: &[u8], rng: &mut Rng| {
             let mut b = seed.to_vec();
@@ -268,21 +237,12 @@ fn startup_namespace_prefixes_are_checked_paths() {
         assert!(!valid_prefix(bad), "{:?}", bad);
     }
     // a message with a /svc entry round-trips, and 245 entries are more handles than a launch request carries
-    let s = Startup {
-        namespace: vec![
-            (b"/".to_vec(), 0),
-            (b"/svc".to_vec(), 1),
-            (b"/dev".to_vec(), 2),
-        ],
-        ..Startup::default()
-    };
+    let s = Startup::with(&[], &[], &[(b"/", 0), (b"/svc", 1), (b"/dev", 2)], &[]).unwrap();
     let bytes = s.encode().unwrap().inline().unwrap();
     assert_eq!(Startup::decode(&bytes, 3).unwrap(), s);
-    let many = Startup {
-        namespace: (0..253)
-            .map(|i| (format!("/n{i}").into_bytes(), i))
-            .collect(),
-        ..Startup::default()
-    };
+    let mut many = Startup::default();
+    for i in 0..253 {
+        many.push_namespace(format!("/n{i}").as_bytes(), i).unwrap();
+    }
     assert_eq!(many.encode(), Err(StartupError::TooBig));
 }

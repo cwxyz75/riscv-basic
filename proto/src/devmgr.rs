@@ -13,8 +13,8 @@
 //! job that pays (carried with the request, or, for `ClaimRng`, the job the connection is bound to), its reply names no address, and
 //! bus mastering comes on only after it, announced by a second message.
 
-use crate::{rd_u16, rd_u32};
-use alloc::vec::Vec;
+use crate::{new_buf, rd_u16, rd_u32, Enc};
+use falloc::{FVec, NoMemory};
 
 pub const OP_OPEN_BLOCK: u16 = 1;
 /// Connect another client: the request carries one handle, the new client's end of a channel, and the manager
@@ -153,6 +153,32 @@ pub const PCI_REFUSED: u16 = 16;
 /// It is claimed now.
 pub const PCI_CLAIMED: u16 = 32;
 
+/// Why a reply was not built: it could not be said in this protocol (too many functions, handles or interrupts), or the heap refused its room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncodeError {
+    Invalid,
+    NoMemory,
+}
+
+impl From<NoMemory> for EncodeError {
+    fn from(_: NoMemory) -> EncodeError {
+        EncodeError::NoMemory
+    }
+}
+
+/// Why a reply was not read: it is not a reply of this protocol, or the heap refused the room for what it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodeError {
+    Malformed,
+    NoMemory,
+}
+
+impl From<NoMemory> for DecodeError {
+    fn from(_: NoMemory) -> DecodeError {
+        DecodeError::NoMemory
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PciEntry {
     pub rid: u16,
@@ -162,12 +188,15 @@ pub struct PciEntry {
     pub class: u32,
 }
 
-pub fn encode_list_pci(txid: u32) -> Vec<u8> {
-    let mut b = Vec::with_capacity(REQUEST_LEN);
-    b.extend_from_slice(&txid.to_le_bytes());
-    b.extend_from_slice(&OP_LIST_PCI.to_le_bytes());
-    b.extend_from_slice(&0u16.to_le_bytes());
-    b
+pub fn encode_list_pci(txid: u32) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_list_pci_into(out, txid))
+}
+
+/// [`encode_list_pci`] into a buffer the caller keeps (appended to; `NoMemory` leaves it as it was).
+pub fn encode_list_pci_into(out: &mut FVec<u8>, txid: u32) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, REQUEST_LEN)?;
+    e.u32(txid).u16(OP_LIST_PCI).u16(0);
+    e.done()
 }
 
 /// `Ok(txid)` for a well-formed `ListPci` request.
@@ -179,58 +208,84 @@ pub fn decode_list_pci(b: &[u8]) -> Result<u32, Option<u32>> {
     txid.ok_or(None)
 }
 
-/// A `ListPci` reply; `None` if there are more than [`MAX_PCI_ENTRIES`].
-pub fn encode_list_pci_reply(txid: u32, entries: &[PciEntry]) -> Option<Vec<u8>> {
-    if entries.len() > MAX_PCI_ENTRIES {
-        return None;
-    }
-    let mut b = Vec::with_capacity(12 + PCI_ENTRY_LEN * entries.len());
-    b.extend_from_slice(&txid.to_le_bytes());
-    b.extend_from_slice(&(Status::Ok as i32).to_le_bytes());
-    b.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-    for e in entries {
-        for v in [e.rid, e.vendor, e.device, e.flags] {
-            b.extend_from_slice(&v.to_le_bytes());
-        }
-        b.extend_from_slice(&e.class.to_le_bytes());
-    }
-    Some(b)
+/// A `ListPci` reply; `Invalid` if there are more than [`MAX_PCI_ENTRIES`].
+pub fn encode_list_pci_reply(txid: u32, entries: &[PciEntry]) -> Result<FVec<u8>, EncodeError> {
+    let mut out = FVec::new();
+    encode_list_pci_reply_into(&mut out, txid, entries)?;
+    Ok(out)
 }
 
-/// A `ListPci` reply, or the plain error reply (with no entries): an `Ok` is always the long form, an error always the short one.
-pub fn decode_list_pci_reply(b: &[u8]) -> Option<(u32, Status, Vec<PciEntry>)> {
+/// [`encode_list_pci_reply`] into a buffer the caller keeps (appended to; a refusal leaves it as it was).
+pub fn encode_list_pci_reply_into(
+    out: &mut FVec<u8>,
+    txid: u32,
+    entries: &[PciEntry],
+) -> Result<(), EncodeError> {
+    if entries.len() > MAX_PCI_ENTRIES {
+        return Err(EncodeError::Invalid);
+    }
+    let mut b = Enc::new(out, 12 + PCI_ENTRY_LEN * entries.len())?;
+    b.u32(txid).i32(Status::Ok as i32).u32(entries.len() as u32);
+    for e in entries {
+        b.u16(e.rid)
+            .u16(e.vendor)
+            .u16(e.device)
+            .u16(e.flags)
+            .u32(e.class);
+    }
+    Ok(b.done()?)
+}
+
+/// A `ListPci` reply, or the plain error reply (with no entries): an `Ok` is always the long form, an error always the short one. The entries are
+/// read from the bytes ([`PciEntries`]): nothing is allocated.
+pub fn decode_list_pci_reply(b: &[u8]) -> Option<(u32, Status, PciEntries<'_>)> {
     if b.len() == REPLY_LEN {
         let (t, s) = decode_reply(b)?;
-        return (s != Status::Ok).then(|| (t, s, Vec::new()));
+        return (s != Status::Ok).then(|| (t, s, PciEntries { rest: &[] }));
     }
     let n = rd_u32(b, 8)? as usize;
     if n > MAX_PCI_ENTRIES || b.len() != 12 + PCI_ENTRY_LEN * n {
         return None;
     }
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let at = 12 + PCI_ENTRY_LEN * i;
-        out.push(PciEntry {
-            rid: rd_u16(b, at)?,
-            vendor: rd_u16(b, at + 2)?,
-            device: rd_u16(b, at + 4)?,
-            flags: rd_u16(b, at + 6)?,
-            class: rd_u32(b, at + 8)?,
-        });
-    }
     let status = Status::from_i32(rd_u32(b, 4)? as i32)?;
     if status != Status::Ok {
         return None;
     }
-    Some((rd_u32(b, 0)?, status, out))
+    Some((rd_u32(b, 0)?, status, PciEntries { rest: &b[12..] }))
 }
 
-pub fn encode_claim_pci(txid: u32, rid: u16) -> Vec<u8> {
-    let mut b = Vec::with_capacity(REQUEST_LEN);
-    b.extend_from_slice(&txid.to_le_bytes());
-    b.extend_from_slice(&OP_CLAIM_PCI.to_le_bytes());
-    b.extend_from_slice(&rid.to_le_bytes());
-    b
+/// The functions of a `ListPci` reply (the length was checked when the reply was decoded).
+#[derive(Debug, Clone)]
+pub struct PciEntries<'a> {
+    rest: &'a [u8],
+}
+
+impl Iterator for PciEntries<'_> {
+    type Item = PciEntry;
+
+    fn next(&mut self) -> Option<PciEntry> {
+        let b = self.rest;
+        let e = PciEntry {
+            rid: rd_u16(b, 0)?,
+            vendor: rd_u16(b, 2)?,
+            device: rd_u16(b, 4)?,
+            flags: rd_u16(b, 6)?,
+            class: rd_u32(b, 8)?,
+        };
+        self.rest = b.get(PCI_ENTRY_LEN..)?;
+        Some(e)
+    }
+}
+
+pub fn encode_claim_pci(txid: u32, rid: u16) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_claim_pci_into(out, txid, rid))
+}
+
+/// [`encode_claim_pci`] into a buffer the caller keeps (appended to; `NoMemory` leaves it as it was).
+pub fn encode_claim_pci_into(out: &mut FVec<u8>, txid: u32, rid: u16) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, REQUEST_LEN)?;
+    e.u32(txid).u16(OP_CLAIM_PCI).u16(rid);
+    e.done()
 }
 
 /// `Ok((txid, rid))` for a well-formed `ClaimPci` request.
@@ -286,7 +341,7 @@ fn irqs_consistent(irqs: &[PciIrq]) -> bool {
 }
 
 /// What a driver is handed with its handles (IOMMU-SPEC 9). Offsets are inside the BAR VMO.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct PciClaim {
     pub vendor: u16,
     pub device: u16,
@@ -298,12 +353,28 @@ pub struct PciClaim {
     pub isr: (u32, u32),
     pub device_cfg: (u32, u32),
     /// The pages of each DMA VMO, in handle order.
-    pub dma_pages: Vec<u32>,
+    pub dma_pages: FVec<u32>,
     /// What each interrupt handle is for, in handle order (after the DMA VMOs).
-    pub irqs: Vec<PciIrq>,
+    pub irqs: FVec<PciIrq>,
 }
 
 impl PciClaim {
+    /// A copy, or `NoMemory`.
+    pub fn try_clone(&self) -> Result<PciClaim, NoMemory> {
+        Ok(PciClaim {
+            vendor: self.vendor,
+            device: self.device,
+            bar_bytes: self.bar_bytes,
+            common: self.common,
+            notify: self.notify,
+            notify_multiplier: self.notify_multiplier,
+            isr: self.isr,
+            device_cfg: self.device_cfg,
+            dma_pages: self.dma_pages.try_clone()?,
+            irqs: self.irqs.try_clone()?,
+        })
+    }
+
     /// The handles the reply carries: the BAR VMO, the domain, the DMA VMOs, the interrupts.
     pub fn handles(&self) -> usize {
         2 + self.dma_pages.len() + self.irqs.len()
@@ -318,95 +389,123 @@ impl PciClaim {
     }
 }
 
-/// `None` if the claim's handles (the BAR, the domain, the DMA VMOs and the interrupts: [`PciClaim::handles`]) are more than one message
+/// `Invalid` if the claim's handles (the BAR, the domain, the DMA VMOs and the interrupts: [`PciClaim::handles`]) are more than one message
 /// carries (`abi::limits::MAX_MSG_HANDLES`), or its interrupts are not consistent.
-pub fn encode_claim_pci_reply(txid: u32, c: &PciClaim) -> Option<Vec<u8>> {
-    if c.handles() > abi::limits::MAX_MSG_HANDLES || !irqs_consistent(&c.irqs) {
-        return None;
-    }
-    let mut b =
-        Vec::with_capacity(PCI_CLAIM_FIXED_LEN + 4 * c.dma_pages.len() + 4 + 4 * c.irqs.len());
-    b.extend_from_slice(&txid.to_le_bytes());
-    b.extend_from_slice(&(Status::Ok as i32).to_le_bytes());
-    b.extend_from_slice(&c.vendor.to_le_bytes());
-    b.extend_from_slice(&c.device.to_le_bytes());
-    b.extend_from_slice(&c.bar_bytes.to_le_bytes());
-    for (o, l) in [c.common, c.notify] {
-        b.extend_from_slice(&o.to_le_bytes());
-        b.extend_from_slice(&l.to_le_bytes());
-    }
-    b.extend_from_slice(&c.notify_multiplier.to_le_bytes());
-    for (o, l) in [c.isr, c.device_cfg] {
-        b.extend_from_slice(&o.to_le_bytes());
-        b.extend_from_slice(&l.to_le_bytes());
-    }
-    b.extend_from_slice(&(c.dma_pages.len() as u32).to_le_bytes());
-    for p in &c.dma_pages {
-        b.extend_from_slice(&p.to_le_bytes());
-    }
-    b.extend_from_slice(&(c.irqs.len() as u32).to_le_bytes());
-    for i in &c.irqs {
-        b.extend_from_slice(&i.entry.to_le_bytes());
-        b.extend_from_slice(&i.what.to_le_bytes());
-    }
-    Some(b)
+pub fn encode_claim_pci_reply(txid: u32, c: &PciClaim) -> Result<FVec<u8>, EncodeError> {
+    let mut out = FVec::new();
+    encode_claim_pci_reply_into(&mut out, txid, c)?;
+    Ok(out)
 }
 
-/// A `ClaimPci` reply, or the plain error reply (`None` claim): an `Ok` is always the long form, an error always the short one.
-pub fn decode_claim_pci_reply(b: &[u8]) -> Option<(u32, Status, Option<PciClaim>)> {
-    if b.len() == REPLY_LEN {
-        let (t, s) = decode_reply(b)?;
-        return (s != Status::Ok).then_some((t, s, None));
+/// [`encode_claim_pci_reply`] into a buffer the caller keeps (appended to; a refusal leaves it as it was).
+pub fn encode_claim_pci_reply_into(
+    out: &mut FVec<u8>,
+    txid: u32,
+    c: &PciClaim,
+) -> Result<(), EncodeError> {
+    if c.handles() > abi::limits::MAX_MSG_HANDLES || !irqs_consistent(&c.irqs) {
+        return Err(EncodeError::Invalid);
     }
-    let n = rd_u32(b, 56)? as usize;
+    let mut b = Enc::new(
+        out,
+        PCI_CLAIM_FIXED_LEN + 4 * c.dma_pages.len() + 4 + 4 * c.irqs.len(),
+    )?;
+    b.u32(txid)
+        .i32(Status::Ok as i32)
+        .u16(c.vendor)
+        .u16(c.device)
+        .u64(c.bar_bytes);
+    for (o, l) in [c.common, c.notify] {
+        b.u32(o).u32(l);
+    }
+    b.u32(c.notify_multiplier);
+    for (o, l) in [c.isr, c.device_cfg] {
+        b.u32(o).u32(l);
+    }
+    b.u32(c.dma_pages.len() as u32);
+    for p in &c.dma_pages {
+        b.u32(*p);
+    }
+    b.u32(c.irqs.len() as u32);
+    for i in &c.irqs {
+        b.u16(i.entry).u16(i.what);
+    }
+    Ok(b.done()?)
+}
+
+/// A `ClaimPci` reply, or the plain error reply (`None` claim): an `Ok` is always the long form, an error always the short one. `Malformed` is a
+/// message that is not one; `NoMemory` is the heap refusing the room for the claim's lists (nothing is kept).
+pub fn decode_claim_pci_reply(b: &[u8]) -> Result<(u32, Status, Option<PciClaim>), DecodeError> {
+    if b.len() == REPLY_LEN {
+        let (t, s) = decode_reply(b).ok_or(DecodeError::Malformed)?;
+        return if s != Status::Ok {
+            Ok((t, s, None))
+        } else {
+            Err(DecodeError::Malformed)
+        };
+    }
+    let bad = DecodeError::Malformed;
+    let n = rd_u32(b, 56).ok_or(bad)? as usize;
     // (the counts are checked against the handles one message carries before anything is sized from them)
     if n > abi::limits::MAX_MSG_HANDLES {
-        return None;
+        return Err(bad);
     }
     let at_irqs = PCI_CLAIM_FIXED_LEN + 4 * n;
-    let m = rd_u32(b, at_irqs)? as usize;
+    let m = rd_u32(b, at_irqs).ok_or(bad)? as usize;
     if m > abi::limits::MAX_MSG_HANDLES
         || 2 + n + m > abi::limits::MAX_MSG_HANDLES
         || b.len() != at_irqs + 4 + 4 * m
     {
-        return None;
+        return Err(bad);
     }
     let pair = |at: usize| Some((rd_u32(b, at)?, rd_u32(b, at + 4)?));
-    let mut dma_pages = Vec::with_capacity(n);
-    for i in 0..n {
-        dma_pages.push(rd_u32(b, PCI_CLAIM_FIXED_LEN + 4 * i)?);
+    // (everything is read and checked before the first allocation: a malformed reply costs none)
+    let status = Status::from_i32(rd_u32(b, 4).ok_or(bad)? as i32).ok_or(bad)?;
+    if status != Status::Ok {
+        return Err(bad);
     }
-    let mut irqs = Vec::with_capacity(m);
-    for i in 0..m {
+    let rec = |i: usize| {
         let at = at_irqs + 4 + 4 * i;
-        irqs.push(PciIrq {
+        Some(PciIrq {
             entry: rd_u16(b, at)?,
             what: rd_u16(b, at + 2)?,
-        });
+        })
+    };
+    for i in 0..m {
+        let r = rec(i).ok_or(bad)?;
+        // (the same rule as `irqs_consistent`, without a vector)
+        if r.entry != irq_entry(r.what) || (0..i).any(|j| rec(j).is_some_and(|o| o.what == r.what))
+        {
+            return Err(bad);
+        }
     }
-    if !irqs_consistent(&irqs) {
-        return None;
-    }
-    let status = Status::from_i32(rd_u32(b, 4)? as i32)?;
-    if status != Status::Ok {
-        return None;
-    }
-    Some((
-        rd_u32(b, 0)?,
-        status,
-        Some(PciClaim {
-            vendor: rd_u16(b, 8)?,
-            device: rd_u16(b, 10)?,
-            bar_bytes: u64::from(rd_u32(b, 12)?) | (u64::from(rd_u32(b, 16)?) << 32),
-            common: pair(20)?,
-            notify: pair(28)?,
-            notify_multiplier: rd_u32(b, 36)?,
-            isr: pair(40)?,
-            device_cfg: pair(48)?,
-            dma_pages,
-            irqs,
-        }),
-    ))
+    let txid = rd_u32(b, 0).ok_or(bad)?;
+    let claim = PciClaim {
+        vendor: rd_u16(b, 8).ok_or(bad)?,
+        device: rd_u16(b, 10).ok_or(bad)?,
+        bar_bytes: u64::from(rd_u32(b, 12).ok_or(bad)?)
+            | (u64::from(rd_u32(b, 16).ok_or(bad)?) << 32),
+        common: pair(20).ok_or(bad)?,
+        notify: pair(28).ok_or(bad)?,
+        notify_multiplier: rd_u32(b, 36).ok_or(bad)?,
+        isr: pair(40).ok_or(bad)?,
+        device_cfg: pair(48).ok_or(bad)?,
+        dma_pages: {
+            let mut v = FVec::try_with_capacity(n)?;
+            for i in 0..n {
+                v.try_push(rd_u32(b, PCI_CLAIM_FIXED_LEN + 4 * i).ok_or(bad)?)?;
+            }
+            v
+        },
+        irqs: {
+            let mut v = FVec::try_with_capacity(m)?;
+            for i in 0..m {
+                v.try_push(rec(i).ok_or(bad)?)?;
+            }
+            v
+        },
+    };
+    Ok((txid, status, Some(claim)))
 }
 
 /// The message that follows a successful `ClaimPci` reply once bus mastering is on: its `txid`, or `None` if `b` is not that.
@@ -419,58 +518,71 @@ pub fn decode_claim_pci_started(b: &[u8]) -> Option<u32> {
 
 /// A claim as a driver's startup argument (IOMMU10): the bytes of its `ClaimPci` reply (txid 0) in lower-case hexadecimal, since a
 /// startup argument holds no NUL byte. It carries the layout of the virtio structures inside the BAR VMO, the DMA VMOs' sizes and what
-/// each interrupt is for: offsets and sizes only, never an address. `None` where the reply could not be encoded.
-pub fn encode_claim_arg(c: &PciClaim) -> Option<Vec<u8>> {
+/// each interrupt is for: offsets and sizes only, never an address. `Invalid` where the reply could not be encoded.
+pub fn encode_claim_arg(c: &PciClaim) -> Result<FVec<u8>, EncodeError> {
     let b = encode_claim_pci_reply(0, c)?;
     let hex = b"0123456789abcdef";
-    Some(
-        b.iter()
-            .flat_map(|&x| [hex[usize::from(x >> 4)], hex[usize::from(x & 15)]])
-            .collect(),
-    )
+    let mut out = FVec::try_with_capacity(2 * b.len())?;
+    for &x in b.iter() {
+        out.try_push(hex[usize::from(x >> 4)])?;
+        out.try_push(hex[usize::from(x & 15)])?;
+    }
+    Ok(out)
 }
 
-/// The claim a driver's startup argument carries ([`encode_claim_arg`]), or `None` for anything else.
-pub fn decode_claim_arg(a: &[u8]) -> Option<PciClaim> {
+/// The claim a driver's startup argument carries ([`encode_claim_arg`]); `Malformed` for anything else.
+pub fn decode_claim_arg(a: &[u8]) -> Result<PciClaim, DecodeError> {
     if !a.len().is_multiple_of(2) {
-        return None;
+        return Err(DecodeError::Malformed);
     }
     let nib = |c: u8| match c {
         b'0'..=b'9' => Some(c - b'0'),
         b'a'..=b'f' => Some(c - b'a' + 10),
         _ => None,
     };
-    let mut b = Vec::with_capacity(a.len() / 2);
+    let mut b = FVec::try_with_capacity(a.len() / 2)?;
     for [hi, lo] in a.as_chunks::<2>().0 {
-        b.push((nib(*hi)? << 4) | nib(*lo)?);
+        let byte = (nib(*hi).ok_or(DecodeError::Malformed)? << 4)
+            | nib(*lo).ok_or(DecodeError::Malformed)?;
+        b.try_push(byte)?;
     }
     match decode_claim_pci_reply(&b)? {
-        (0, Status::Ok, Some(c)) => Some(c),
-        _ => None,
+        (0, Status::Ok, Some(c)) => Ok(c),
+        _ => Err(DecodeError::Malformed),
     }
 }
 
 /// Ask for the first block device.
-pub fn encode_open_block(txid: u32) -> Vec<u8> {
+pub fn encode_open_block(txid: u32) -> Result<FVec<u8>, NoMemory> {
     encode_open_block_at(txid, 0)
 }
 
 /// Ask for the block device number `index` (lowest slot address first).
-pub fn encode_open_block_at(txid: u32, index: u16) -> Vec<u8> {
-    let mut b = Vec::with_capacity(REQUEST_LEN);
-    b.extend_from_slice(&txid.to_le_bytes());
-    b.extend_from_slice(&OP_OPEN_BLOCK.to_le_bytes());
-    b.extend_from_slice(&index.to_le_bytes());
-    b
+pub fn encode_open_block_at(txid: u32, index: u16) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_open_block_at_into(out, txid, index))
+}
+
+/// [`encode_open_block_at`] into a buffer the caller keeps (appended to; `NoMemory` leaves it as it was).
+pub fn encode_open_block_at_into(
+    out: &mut FVec<u8>,
+    txid: u32,
+    index: u16,
+) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, REQUEST_LEN)?;
+    e.u32(txid).u16(OP_OPEN_BLOCK).u16(index);
+    e.done()
 }
 
 /// A `Connect` request (the client's endpoint travels with it).
-pub fn encode_connect(txid: u32) -> Vec<u8> {
-    let mut b = Vec::with_capacity(REQUEST_LEN);
-    b.extend_from_slice(&txid.to_le_bytes());
-    b.extend_from_slice(&OP_CONNECT.to_le_bytes());
-    b.extend_from_slice(&0u16.to_le_bytes());
-    b
+pub fn encode_connect(txid: u32) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_connect_into(out, txid))
+}
+
+/// [`encode_connect`] into a buffer the caller keeps (appended to; `NoMemory` leaves it as it was).
+pub fn encode_connect_into(out: &mut FVec<u8>, txid: u32) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, REQUEST_LEN)?;
+    e.u32(txid).u16(OP_CONNECT).u16(0);
+    e.done()
 }
 
 /// The operation of a request, if the message is long enough to have one.
@@ -500,12 +612,15 @@ pub fn decode_request(b: &[u8]) -> Result<(u32, u16), Option<u32>> {
 }
 
 /// Ask for entropy function number `index` (the request carries the paying job: [`OP_CLAIM_RNG`]).
-pub fn encode_claim_rng(txid: u32, index: u16) -> Vec<u8> {
-    let mut b = Vec::with_capacity(REQUEST_LEN);
-    b.extend_from_slice(&txid.to_le_bytes());
-    b.extend_from_slice(&OP_CLAIM_RNG.to_le_bytes());
-    b.extend_from_slice(&index.to_le_bytes());
-    b
+pub fn encode_claim_rng(txid: u32, index: u16) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_claim_rng_into(out, txid, index))
+}
+
+/// [`encode_claim_rng`] into a buffer the caller keeps (appended to; `NoMemory` leaves it as it was).
+pub fn encode_claim_rng_into(out: &mut FVec<u8>, txid: u32, index: u16) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, REQUEST_LEN)?;
+    e.u32(txid).u16(OP_CLAIM_RNG).u16(index);
+    e.done()
 }
 
 pub fn decode_claim_rng(b: &[u8]) -> Result<(u32, u16), Option<u32>> {
@@ -519,12 +634,15 @@ pub fn decode_claim_rng(b: &[u8]) -> Result<(u32, u16), Option<u32>> {
     }
 }
 
-pub fn encode_claim_rtc(txid: u32, index: u16) -> Vec<u8> {
-    let mut b = Vec::with_capacity(REQUEST_LEN);
-    b.extend_from_slice(&txid.to_le_bytes());
-    b.extend_from_slice(&OP_CLAIM_RTC.to_le_bytes());
-    b.extend_from_slice(&index.to_le_bytes());
-    b
+pub fn encode_claim_rtc(txid: u32, index: u16) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_claim_rtc_into(out, txid, index))
+}
+
+/// [`encode_claim_rtc`] into a buffer the caller keeps (appended to; `NoMemory` leaves it as it was).
+pub fn encode_claim_rtc_into(out: &mut FVec<u8>, txid: u32, index: u16) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, REQUEST_LEN)?;
+    e.u32(txid).u16(OP_CLAIM_RTC).u16(index);
+    e.done()
 }
 
 pub fn decode_claim_rtc(b: &[u8]) -> Result<(u32, u16), Option<u32>> {
@@ -539,12 +657,15 @@ pub fn decode_claim_rtc(b: &[u8]) -> Result<(u32, u16), Option<u32>> {
 }
 
 /// Ask for network function number `index` (the request carries the paying job: [`OP_CLAIM_NET`]).
-pub fn encode_claim_net(txid: u32, index: u16) -> Vec<u8> {
-    let mut b = Vec::with_capacity(REQUEST_LEN);
-    b.extend_from_slice(&txid.to_le_bytes());
-    b.extend_from_slice(&OP_CLAIM_NET.to_le_bytes());
-    b.extend_from_slice(&index.to_le_bytes());
-    b
+pub fn encode_claim_net(txid: u32, index: u16) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_claim_net_into(out, txid, index))
+}
+
+/// [`encode_claim_net`] into a buffer the caller keeps (appended to; `NoMemory` leaves it as it was).
+pub fn encode_claim_net_into(out: &mut FVec<u8>, txid: u32, index: u16) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, REQUEST_LEN)?;
+    e.u32(txid).u16(OP_CLAIM_NET).u16(index);
+    e.done()
 }
 
 /// `Ok((txid, index))` for a well-formed `ClaimNet` request; `Err(txid if there was one)` otherwise.
@@ -560,12 +681,15 @@ pub fn decode_claim_net(b: &[u8]) -> Result<(u32, u16), Option<u32>> {
 }
 
 /// Re-claim network function number `index` ([`OP_RECLAIM_NET`]; the request carries the claim's job).
-pub fn encode_reclaim_net(txid: u32, index: u16) -> Vec<u8> {
-    let mut b = Vec::with_capacity(REQUEST_LEN);
-    b.extend_from_slice(&txid.to_le_bytes());
-    b.extend_from_slice(&OP_RECLAIM_NET.to_le_bytes());
-    b.extend_from_slice(&index.to_le_bytes());
-    b
+pub fn encode_reclaim_net(txid: u32, index: u16) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_reclaim_net_into(out, txid, index))
+}
+
+/// [`encode_reclaim_net`] into a buffer the caller keeps (appended to; `NoMemory` leaves it as it was).
+pub fn encode_reclaim_net_into(out: &mut FVec<u8>, txid: u32, index: u16) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, REQUEST_LEN)?;
+    e.u32(txid).u16(OP_RECLAIM_NET).u16(index);
+    e.done()
 }
 
 /// `Ok((txid, index))` for a well-formed `ReclaimNet` request; `Err(txid if there was one)` otherwise.
@@ -580,8 +704,14 @@ pub fn decode_reclaim_net(b: &[u8]) -> Result<(u32, u16), Option<u32>> {
     }
 }
 
-pub fn encode_reply(txid: u32, status: Status) -> Vec<u8> {
-    reply_bytes(txid, status).to_vec()
+pub fn encode_reply(txid: u32, status: Status) -> Result<FVec<u8>, NoMemory> {
+    FVec::try_from_slice(&reply_bytes(txid, status))
+}
+
+/// [`encode_reply`] into a buffer the caller keeps (appended to; `NoMemory` leaves it as it was).
+pub fn encode_reply_into(out: &mut FVec<u8>, txid: u32, status: Status) -> Result<(), NoMemory> {
+    out.try_reserve_exact(REPLY_LEN)?;
+    out.try_extend_from_slice(&reply_bytes(txid, status))
 }
 
 /// The bytes of [`encode_reply`], with no allocation.
@@ -605,56 +735,113 @@ mod tests {
 
     #[test]
     fn golden_and_round_trip() {
-        assert_eq!(encode_open_block(7), [7, 0, 0, 0, 1, 0, 0, 0]);
-        assert_eq!(decode_request(&encode_open_block(7)), Ok((7, 0)));
-        assert_eq!(encode_open_block_at(7, 3), [7, 0, 0, 0, 1, 0, 3, 0]);
-        assert_eq!(decode_request(&encode_open_block_at(7, 3)), Ok((7, 3)));
-        assert_eq!(encode_reply(7, Status::Busy), [7, 0, 0, 0, 2, 0, 0, 0]);
         assert_eq!(
-            decode_reply(&encode_reply(9, Status::NoDevice)),
+            encode_open_block(7).unwrap().to_vec(),
+            [7, 0, 0, 0, 1, 0, 0, 0]
+        );
+        assert_eq!(
+            decode_request(&encode_open_block(7).unwrap().to_vec()),
+            Ok((7, 0))
+        );
+        assert_eq!(
+            encode_open_block_at(7, 3).unwrap().to_vec(),
+            [7, 0, 0, 0, 1, 0, 3, 0]
+        );
+        assert_eq!(
+            decode_request(&encode_open_block_at(7, 3).unwrap().to_vec()),
+            Ok((7, 3))
+        );
+        assert_eq!(
+            encode_reply(7, Status::Busy).unwrap().to_vec(),
+            [7, 0, 0, 0, 2, 0, 0, 0]
+        );
+        assert_eq!(
+            decode_reply(&encode_reply(9, Status::NoDevice).unwrap().to_vec()),
             Some((9, Status::NoDevice))
         );
     }
 
     #[test]
     fn claim_rtc_golden_and_round_trip() {
-        assert_eq!(encode_claim_rtc(7, 1), [7, 0, 0, 0, 5, 0, 1, 0]);
-        assert_eq!(decode_claim_rtc(&encode_claim_rtc(7, 1)), Ok((7, 1)));
-        assert_eq!(decode_claim_rtc(&encode_claim_rng(7, 1)), Err(Some(7)));
-        assert_eq!(decode_claim_rng(&encode_claim_rtc(7, 1)), Err(Some(7)));
+        assert_eq!(
+            encode_claim_rtc(7, 1).unwrap().to_vec(),
+            [7, 0, 0, 0, 5, 0, 1, 0]
+        );
+        assert_eq!(
+            decode_claim_rtc(&encode_claim_rtc(7, 1).unwrap().to_vec()),
+            Ok((7, 1))
+        );
+        assert_eq!(
+            decode_claim_rtc(&encode_claim_rng(7, 1).unwrap().to_vec()),
+            Err(Some(7))
+        );
+        assert_eq!(
+            decode_claim_rng(&encode_claim_rtc(7, 1).unwrap().to_vec()),
+            Err(Some(7))
+        );
         assert_eq!(decode_claim_rtc(&[1, 2]), Err(None));
         assert_eq!(decode_claim_rtc(&[1, 0, 0, 0, 5, 0]), Err(Some(1)));
     }
 
     #[test]
     fn claim_rng_golden_and_round_trip() {
-        assert_eq!(encode_claim_rng(7, 1), [7, 0, 0, 0, 4, 0, 1, 0]);
-        assert_eq!(decode_claim_rng(&encode_claim_rng(7, 1)), Ok((7, 1)));
-        assert_eq!(decode_claim_rng(&encode_claim_net(7, 1)), Err(Some(7)));
-        assert_eq!(decode_claim_net(&encode_claim_rng(7, 1)), Err(Some(7)));
+        assert_eq!(
+            encode_claim_rng(7, 1).unwrap().to_vec(),
+            [7, 0, 0, 0, 4, 0, 1, 0]
+        );
+        assert_eq!(
+            decode_claim_rng(&encode_claim_rng(7, 1).unwrap().to_vec()),
+            Ok((7, 1))
+        );
+        assert_eq!(
+            decode_claim_rng(&encode_claim_net(7, 1).unwrap().to_vec()),
+            Err(Some(7))
+        );
+        assert_eq!(
+            decode_claim_net(&encode_claim_rng(7, 1).unwrap().to_vec()),
+            Err(Some(7))
+        );
         assert_eq!(decode_claim_rng(&[1, 2]), Err(None));
     }
 
     #[test]
     fn claim_net_and_reclaim_golden_and_round_trip() {
-        assert_eq!(encode_claim_net(7, 1), [7, 0, 0, 0, 3, 0, 1, 0]);
-        assert_eq!(decode_claim_net(&encode_claim_net(7, 1)), Ok((7, 1)));
         assert_eq!(
-            decode_claim_net(&encode_open_block(7)),
+            encode_claim_net(7, 1).unwrap().to_vec(),
+            [7, 0, 0, 0, 3, 0, 1, 0]
+        );
+        assert_eq!(
+            decode_claim_net(&encode_claim_net(7, 1).unwrap().to_vec()),
+            Ok((7, 1))
+        );
+        assert_eq!(
+            decode_claim_net(&encode_open_block(7).unwrap().to_vec()),
             Err(Some(7)),
             "another op"
         );
         assert_eq!(
-            decode_request(&encode_claim_net(7, 0)),
+            decode_request(&encode_claim_net(7, 0).unwrap().to_vec()),
             Err(Some(7)),
             "OpenBlock refuses it too"
         );
         assert_eq!(decode_claim_net(&[1, 2]), Err(None));
         assert_eq!(decode_claim_net(&[5, 0, 0, 0, 3, 0, 0, 0, 0]), Err(Some(5)));
-        assert_eq!(encode_reclaim_net(9, 0), [9, 0, 0, 0, 8, 0, 0, 0]);
-        assert_eq!(decode_reclaim_net(&encode_reclaim_net(9, 2)), Ok((9, 2)));
-        assert_eq!(decode_reclaim_net(&encode_claim_net(9, 2)), Err(Some(9)));
-        assert_eq!(decode_claim_net(&encode_reclaim_net(9, 2)), Err(Some(9)));
+        assert_eq!(
+            encode_reclaim_net(9, 0).unwrap().to_vec(),
+            [9, 0, 0, 0, 8, 0, 0, 0]
+        );
+        assert_eq!(
+            decode_reclaim_net(&encode_reclaim_net(9, 2).unwrap().to_vec()),
+            Ok((9, 2))
+        );
+        assert_eq!(
+            decode_reclaim_net(&encode_claim_net(9, 2).unwrap().to_vec()),
+            Err(Some(9))
+        );
+        assert_eq!(
+            decode_claim_net(&encode_reclaim_net(9, 2).unwrap().to_vec()),
+            Err(Some(9))
+        );
         assert_eq!(decode_reclaim_net(&[9, 0, 0, 0, 8, 0, 0]), Err(Some(9)));
         assert_eq!(decode_reclaim_net(&[9, 0]), Err(None));
         // the reply of a re-claim is a claim with no DMA VMO: the BAR, the domain and the interrupts
@@ -667,20 +854,21 @@ mod tests {
             notify_multiplier: 4,
             isr: (0x1000, 1),
             device_cfg: (0x2000, 0x20),
-            dma_pages: alloc::vec![],
-            irqs: alloc::vec![
+            dma_pages: FVec::new(),
+            irqs: FVec::try_collect([
                 PciIrq {
                     entry: 0,
-                    what: IRQ_CONFIG
+                    what: IRQ_CONFIG,
                 },
                 PciIrq { entry: 1, what: 0 },
                 PciIrq { entry: 2, what: 1 },
-            ],
+            ])
+            .unwrap(),
         };
         let r = encode_claim_pci_reply(9, &c).unwrap();
         assert_eq!(
             decode_claim_pci_reply(&r),
-            Some((9, Status::Ok, Some(c.clone())))
+            Ok((9, Status::Ok, Some(c.try_clone().unwrap())))
         );
         assert_eq!(c.handles(), 5);
         assert_eq!(
@@ -693,11 +881,20 @@ mod tests {
     #[test]
     fn malformed_input_is_an_error_never_a_panic() {
         // Connect: same layout, its own op, index 0
-        assert_eq!(decode_connect(&encode_connect(9)), Ok(9));
-        assert_eq!(op_of(&encode_connect(9)), Some(OP_CONNECT));
-        assert_eq!(decode_connect(&encode_open_block_at(9, 0)), Err(Some(9)));
-        assert_eq!(decode_request(&encode_connect(9)), Err(Some(9)));
-        let mut bad = encode_connect(9);
+        assert_eq!(decode_connect(&encode_connect(9).unwrap().to_vec()), Ok(9));
+        assert_eq!(
+            op_of(&encode_connect(9).unwrap().to_vec()),
+            Some(OP_CONNECT)
+        );
+        assert_eq!(
+            decode_connect(&encode_open_block_at(9, 0).unwrap().to_vec()),
+            Err(Some(9))
+        );
+        assert_eq!(
+            decode_request(&encode_connect(9).unwrap().to_vec()),
+            Err(Some(9))
+        );
+        let mut bad = encode_connect(9).unwrap().to_vec();
         bad[6] = 1; // a nonzero index
         assert_eq!(decode_connect(&bad), Err(Some(9)));
         assert_eq!(decode_connect(&[]), Err(None));

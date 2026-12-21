@@ -1,8 +1,9 @@
 //! The console control protocol (S4-SPEC section 8): the shell registers the foreground job
 //! (`KILL|WAIT|TRANSFER` process handles) so Ctrl-C can end it.
 
+use crate::{new_buf, Enc};
 use crate::{rd_u16, rd_u32};
-use alloc::vec::Vec;
+use falloc::{FVec, NoMemory};
 
 pub const OP_SET_FOREGROUND: u16 = 1;
 pub const OP_CLEAR_FOREGROUND: u16 = 2;
@@ -68,9 +69,12 @@ pub enum ControlError {
     BadHandles,
 }
 
-pub fn encode(txid: u32, c: Control) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(&txid.to_le_bytes());
+pub fn encode(txid: u32, c: Control) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_into(out, txid, c))
+}
+
+/// [`encode`] into a buffer the caller keeps (appended to; `NoMemory` leaves it as it was).
+pub fn encode_into(out: &mut FVec<u8>, txid: u32, c: Control) -> Result<(), NoMemory> {
     let (op, arg) = match c {
         Control::SetForeground => (OP_SET_FOREGROUND, 0),
         Control::AddForeground => (OP_ADD_FOREGROUND, 0),
@@ -82,13 +86,13 @@ pub fn encode(txid: u32, c: Control) -> Vec<u8> {
         Control::GetSize => (OP_GET_SIZE, 0),
         Control::QuerySize => (OP_QUERY_SIZE, 0),
     };
-    out.extend_from_slice(&op.to_le_bytes());
-    out.extend_from_slice(&arg.to_le_bytes());
+    let size = matches!(c, Control::SetSize { .. });
+    let mut e = Enc::new(out, 8 + if size { 4 } else { 0 })?;
+    e.u32(txid).u16(op).u16(arg);
     if let Control::SetSize { cols, rows } = c {
-        out.extend_from_slice(&cols.to_le_bytes());
-        out.extend_from_slice(&rows.to_le_bytes());
+        e.u16(cols).u16(rows);
     }
-    out
+    e.done()
 }
 
 /// Decode a control message that arrived with `nhandles` handles.
@@ -151,8 +155,14 @@ pub fn decode(b: &[u8], nhandles: usize) -> Result<(u32, Control), ControlError>
 }
 
 /// The server's reply to a control message: `txid:u32, status:i32` (0 = done).
-pub fn encode_reply(txid: u32, status: i32) -> Vec<u8> {
-    reply_bytes(txid, status).to_vec()
+pub fn encode_reply(txid: u32, status: i32) -> Result<FVec<u8>, NoMemory> {
+    FVec::try_from_slice(&reply_bytes(txid, status))
+}
+
+/// [`encode_reply`] into a buffer the caller keeps (appended to; `NoMemory` leaves it as it was).
+pub fn encode_reply_into(out: &mut FVec<u8>, txid: u32, status: i32) -> Result<(), NoMemory> {
+    out.try_reserve_exact(8)?;
+    out.try_extend_from_slice(&reply_bytes(txid, status))
 }
 
 /// The bytes of [`encode_reply`], with no allocation.
@@ -171,8 +181,19 @@ pub fn decode_reply(b: &[u8]) -> Option<(u32, i32)> {
 }
 
 /// The reply to `GetMode` and `GetSize`: `txid:u32, status:i32, value:u32`.
-pub fn encode_reply_value(txid: u32, status: i32, value: u32) -> Vec<u8> {
-    reply_value_bytes(txid, status, value).to_vec()
+pub fn encode_reply_value(txid: u32, status: i32, value: u32) -> Result<FVec<u8>, NoMemory> {
+    FVec::try_from_slice(&reply_value_bytes(txid, status, value))
+}
+
+/// [`encode_reply_value`] into a buffer the caller keeps (appended to; `NoMemory` leaves it as it was).
+pub fn encode_reply_value_into(
+    out: &mut FVec<u8>,
+    txid: u32,
+    status: i32,
+    value: u32,
+) -> Result<(), NoMemory> {
+    out.try_reserve_exact(12)?;
+    out.try_extend_from_slice(&reply_value_bytes(txid, status, value))
 }
 
 /// The bytes of [`encode_reply_value`], with no allocation.
@@ -215,7 +236,12 @@ pub enum Event {
     JobStop,
 }
 
-pub fn encode_event(e: Event) -> Vec<u8> {
+pub fn encode_event(e: Event) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_event_into(out, e))
+}
+
+/// [`encode_event`] into a buffer the caller keeps (appended to; `NoMemory` leaves it as it was).
+pub fn encode_event_into(out: &mut FVec<u8>, e: Event) -> Result<(), NoMemory> {
     let (kind, a, b) = match e {
         Event::Resize { cols, rows } => (1u16, cols, rows),
         Event::Interrupt => (2, 0, 0),
@@ -224,12 +250,9 @@ pub fn encode_event(e: Event) -> Vec<u8> {
         Event::JobQuit => (5, 0, 0),
         Event::JobStop => (6, 0, 0),
     };
-    let mut out = Vec::new();
-    out.extend_from_slice(&EVENT_TXID.to_le_bytes());
-    out.extend_from_slice(&kind.to_le_bytes());
-    out.extend_from_slice(&a.to_le_bytes());
-    out.extend_from_slice(&b.to_le_bytes());
-    out
+    let mut w = Enc::new(out, 10)?;
+    w.u32(EVENT_TXID).u16(kind).u16(a).u16(b);
+    w.done()
 }
 
 /// `None` for anything that is not an event (a reply, a malformed message).
@@ -255,7 +278,7 @@ mod tests {
 
     #[test]
     fn control_round_trip_and_handle_counts() {
-        let m = encode(7, Control::SetForeground);
+        let m = encode(7, Control::SetForeground).unwrap().to_vec();
         assert_eq!(decode(&m, 1), Ok((7, Control::SetForeground)));
         assert_eq!(decode(&m, MAX_JOBS), Ok((7, Control::SetForeground)));
         assert_eq!(decode(&m, 0), Err(ControlError::BadHandles));
@@ -271,23 +294,23 @@ mod tests {
             Err(ControlError::BadHandles)
         );
         // `AddForeground` has the encoding of `SetForeground` and its own operation
-        let add = encode(8, Control::AddForeground);
+        let add = encode(8, Control::AddForeground).unwrap().to_vec();
         assert_eq!(add[4..6], OP_ADD_FOREGROUND.to_le_bytes());
         assert_eq!(decode(&add, 1), Ok((8, Control::AddForeground)));
         assert_eq!(decode(&add, MAX_JOBS), Ok((8, Control::AddForeground)));
         assert_eq!(decode(&add, 0), Err(ControlError::BadHandles));
         assert_eq!(decode(&add, MAX_JOBS + 1), Err(ControlError::BadHandles));
-        let hold = encode(11, Control::HoldForeground);
+        let hold = encode(11, Control::HoldForeground).unwrap().to_vec();
         assert_eq!(decode(&hold, 0), Ok((11, Control::HoldForeground)));
         assert_eq!(decode(&hold, 1), Err(ControlError::BadHandles));
-        let c = encode(9, Control::ClearForeground);
+        let c = encode(9, Control::ClearForeground).unwrap().to_vec();
         assert_eq!(decode(&c, 0), Ok((9, Control::ClearForeground)));
         assert_eq!(decode(&c, 1), Err(ControlError::BadHandles));
     }
 
     #[test]
     fn malformed_control_messages_are_errors() {
-        let m = encode(1, Control::SetForeground);
+        let m = encode(1, Control::SetForeground).unwrap().to_vec();
         for n in 0..m.len() {
             assert_eq!(decode(&m[..n], 1), Err(ControlError::TooShort));
         }
@@ -304,7 +327,9 @@ mod tests {
 
     #[test]
     fn decode_never_panics_on_any_mutation() {
-        let base = encode(0x0102_0304, Control::SetForeground);
+        let base = encode(0x0102_0304, Control::SetForeground)
+            .unwrap()
+            .to_vec();
         for i in 0..base.len() {
             for v in 0..=255u8 {
                 let mut m = base.clone();
@@ -321,7 +346,10 @@ mod tests {
 
     #[test]
     fn reply_round_trip() {
-        assert_eq!(decode_reply(&encode_reply(5, -3)), Some((5, -3)));
+        assert_eq!(
+            decode_reply(&encode_reply(5, -3).unwrap().to_vec()),
+            Some((5, -3))
+        );
         assert_eq!(decode_reply(&[0; 7]), None);
         assert_eq!(decode_reply(&[0; 9]), None);
     }
@@ -329,26 +357,37 @@ mod tests {
     #[test]
     fn the_terminal_controls_round_trip_with_goldens() {
         assert_eq!(
-            encode(3, Control::SetMode(mode::RAW)),
+            encode(3, Control::SetMode(mode::RAW)).unwrap().to_vec(),
             [3, 0, 0, 0, 3, 0, 0, 0]
         );
         assert_eq!(
-            encode(3, Control::SetMode(mode::COOKED)),
+            encode(3, Control::SetMode(mode::COOKED)).unwrap().to_vec(),
             [3, 0, 0, 0, 3, 0, 7, 0]
         );
         assert_eq!(
-            decode(&encode(3, Control::SetMode(mode::CBREAK)), 0),
+            decode(
+                &encode(3, Control::SetMode(mode::CBREAK)).unwrap().to_vec(),
+                0
+            ),
             Ok((3, Control::SetMode(6)))
         );
-        assert_eq!(encode(4, Control::GetMode), [4, 0, 0, 0, 4, 0, 0, 0]);
-        assert_eq!(encode(5, Control::QuerySize), [5, 0, 0, 0, 7, 0, 0, 0]);
+        assert_eq!(
+            encode(4, Control::GetMode).unwrap().to_vec(),
+            [4, 0, 0, 0, 4, 0, 0, 0]
+        );
+        assert_eq!(
+            encode(5, Control::QuerySize).unwrap().to_vec(),
+            [5, 0, 0, 0, 7, 0, 0, 0]
+        );
         let m = encode(
             6,
             Control::SetSize {
                 cols: 132,
                 rows: 43,
             },
-        );
+        )
+        .unwrap()
+        .to_vec();
         assert_eq!(m, [6, 0, 0, 0, 5, 0, 0, 0, 132, 0, 43, 0]);
         assert_eq!(
             decode(&m, 0),
@@ -361,15 +400,15 @@ mod tests {
             ))
         );
         assert_eq!(
-            decode(&encode(7, Control::GetSize), 0),
+            decode(&encode(7, Control::GetSize).unwrap().to_vec(), 0),
             Ok((7, Control::GetSize))
         );
         assert_eq!(
-            decode(&encode(8, Control::GetMode), 0),
+            decode(&encode(8, Control::GetMode).unwrap().to_vec(), 0),
             Ok((8, Control::GetMode))
         );
         assert_eq!(
-            decode(&encode(9, Control::QuerySize), 0),
+            decode(&encode(9, Control::QuerySize).unwrap().to_vec(), 0),
             Ok((9, Control::QuerySize))
         );
     }
@@ -382,18 +421,30 @@ mod tests {
             Err(ControlError::BadOp)
         );
         assert_eq!(
-            decode(&encode(1, Control::SetSize { cols: 0, rows: 5 }), 0),
+            decode(
+                &encode(1, Control::SetSize { cols: 0, rows: 5 })
+                    .unwrap()
+                    .to_vec(),
+                0
+            ),
             Err(ControlError::BadOp)
         );
         assert_eq!(
-            decode(&encode(1, Control::SetSize { cols: 5, rows: 0 }), 0),
+            decode(
+                &encode(1, Control::SetSize { cols: 5, rows: 0 })
+                    .unwrap()
+                    .to_vec(),
+                0
+            ),
             Err(ControlError::BadOp)
         );
         assert_eq!(
-            decode(&encode(1, Control::GetSize), 1),
+            decode(&encode(1, Control::GetSize).unwrap().to_vec(), 1),
             Err(ControlError::BadHandles)
         );
-        let full = encode(1, Control::SetSize { cols: 5, rows: 5 });
+        let full = encode(1, Control::SetSize { cols: 5, rows: 5 })
+            .unwrap()
+            .to_vec();
         for n in 0..full.len() {
             assert!(decode(&full[..n], 0).is_err(), "{n}");
         }
@@ -410,7 +461,7 @@ mod tests {
 
     #[test]
     fn value_replies_and_events() {
-        let r = encode_reply_value(5, 0, 80 | 24 << 16);
+        let r = encode_reply_value(5, 0, 80 | 24 << 16).unwrap().to_vec();
         assert_eq!(r, [5, 0, 0, 0, 0, 0, 0, 0, 80, 0, 24, 0]);
         assert_eq!(decode_reply_value(&r), Some((5, 0, 80 | 24 << 16)));
         assert_eq!(decode_reply_value(&r[..8]), None);
@@ -423,16 +474,21 @@ mod tests {
         let rs = encode_event(Event::Resize {
             cols: 100,
             rows: 30,
-        });
+        })
+        .unwrap()
+        .to_vec();
         assert_eq!(rs, [0xff, 0xff, 0xff, 0xff, 1, 0, 100, 0, 30, 0]);
-        let (i, h) = (encode_event(Event::Interrupt), encode_event(Event::Hangup));
+        let (i, h) = (
+            encode_event(Event::Interrupt).unwrap().to_vec(),
+            encode_event(Event::Hangup).unwrap().to_vec(),
+        );
         assert_eq!(i, [0xff, 0xff, 0xff, 0xff, 2, 0, 0, 0, 0, 0]);
         assert_eq!(h, [0xff, 0xff, 0xff, 0xff, 3, 0, 0, 0, 0, 0]);
-        let j = encode_event(Event::JobInterrupt);
+        let j = encode_event(Event::JobInterrupt).unwrap().to_vec();
         assert_eq!(j, [0xff, 0xff, 0xff, 0xff, 4, 0, 0, 0, 0, 0]);
-        let q = encode_event(Event::JobQuit);
+        let q = encode_event(Event::JobQuit).unwrap().to_vec();
         assert_eq!(q, [0xff, 0xff, 0xff, 0xff, 5, 0, 0, 0, 0, 0]);
-        let z = encode_event(Event::JobStop);
+        let z = encode_event(Event::JobStop).unwrap().to_vec();
         assert_eq!(z, [0xff, 0xff, 0xff, 0xff, 6, 0, 0, 0, 0, 0]);
         assert_ne!(i, h);
         for (b, e) in [
@@ -455,7 +511,7 @@ mod tests {
             }
         }
         assert_eq!(
-            decode_event(&encode_reply(5, 0)),
+            decode_event(&encode_reply(5, 0).unwrap().to_vec()),
             None,
             "a reply is not an event"
         );
@@ -475,7 +531,8 @@ mod tests {
 /// test harness) attaches a new byte socket, lets go of the current one, or reports that its user hung up. A backend that
 /// merely closes its socket is a **detach**; only `HANGUP` ends the session.
 pub mod term {
-    use alloc::vec::Vec;
+    use crate::{new_buf, Enc};
+    use falloc::{FVec, NoMemory};
 
     /// Attach the socket in the message's handle as the terminal's backend (the previous one, if any, is closed). The new
     /// backend is first sent the terminal's recent output, the screen state it missed.
@@ -486,12 +543,15 @@ pub mod term {
     /// timer); when the owner lets go of the control channel first, what is left is killed and the terminal ends.
     pub const OP_HANGUP: u16 = 3;
 
-    pub fn encode(txid: u32, op: u16) -> Vec<u8> {
-        let mut v = Vec::with_capacity(8);
-        v.extend_from_slice(&txid.to_le_bytes());
-        v.extend_from_slice(&op.to_le_bytes());
-        v.extend_from_slice(&0u16.to_le_bytes());
-        v
+    pub fn encode(txid: u32, op: u16) -> Result<FVec<u8>, NoMemory> {
+        new_buf(|out| encode_into(out, txid, op))
+    }
+
+    /// [`encode`] into a buffer the caller keeps (appended to; `NoMemory` leaves it as it was).
+    pub fn encode_into(out: &mut FVec<u8>, txid: u32, op: u16) -> Result<(), NoMemory> {
+        let mut e = Enc::new(out, 8)?;
+        e.u32(txid).u16(op).u16(0);
+        e.done()
     }
 
     /// `(txid, op)` of a request carrying `nhandles` handles (one for an attach, none otherwise).

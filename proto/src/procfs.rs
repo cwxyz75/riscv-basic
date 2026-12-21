@@ -1,45 +1,16 @@
 //! One page of `/proc`'s root directory (QDEF3): the pids after a cookie, in order, then the system files, read from an indexed map
-//! without formatting or sorting the rest. `procd` keeps its entries in a `BTreeMap` by pid; a listing of `N` pids is read in pages
-//! of the client's size, each costing the page, not `N`.
-use crate::file::DirEntry;
-use alloc::collections::BTreeMap;
-use alloc::vec::Vec;
-use core::ops::Bound::{Excluded, Unbounded};
+//! without formatting or sorting the rest. `procd` keeps its entries in a map by pid; a listing of `N` pids is read in pages
+//! of the client's size, each costing the page, not `N`. The map is any index that can give the pids after one in order (`pids_after`).
+use core::ops::Bound::{self, Excluded, Unbounded};
+use falloc::FVec;
 
 /// The names of the system files under `/proc`, in the order they are listed (after every pid).
 pub const SYS_NAMES: [&[u8]; 5] = [b"meminfo", b"cpuinfo", b"uptime", b"loadavg", b"threads"];
 
-/// One page: the entries and how many map entries and system-file names were visited to make it (for the step-count test).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Page {
-    pub entries: Vec<DirEntry>,
-    pub visits: u64,
-}
-
-/// The entries of `/proc` after `cookie` (the last name the client saw; empty: from the start), at most `max` of them: the pids of
-/// `pids` above the cookie's number, then the system files. A cookie that is a number (a process that may have ended since) is
-/// followed by the larger pids and every system file; the name of a system file by the system files after it; any other cookie by
-/// nothing.
-pub fn root_page<E>(pids: &BTreeMap<u32, E>, cookie: &[u8], max: usize) -> Page {
-    let mut page = Page {
-        entries: Vec::new(),
-        visits: 0,
-    };
-    page.visits = root_visit(pids, cookie, max, &mut |is_dir, name| {
-        page.entries.push(DirEntry {
-            is_dir,
-            is_link: false,
-            name: name.to_vec(),
-        });
-        true
-    });
-    page
-}
-
-/// Call `f(is_dir, name)` for the entries [`root_page`] lists, in order, until `f` answers `false` or `max` have been given; returns how many map
+/// Call `f(is_dir, name)` for the root's entries, in order, until `f` answers `false` or `max` have been given; returns how many map
 /// entries and system-file names were visited. No allocation: a pid's name is formatted in a stack buffer.
-pub fn root_visit<E>(
-    pids: &BTreeMap<u32, E>,
+pub fn root_visit<I: Iterator<Item = u32>>(
+    pids_after: impl Fn(Bound<u32>) -> I,
     cookie: &[u8],
     max: usize,
     f: &mut dyn FnMut(bool, &[u8]) -> bool,
@@ -67,7 +38,7 @@ pub fn root_visit<E>(
         }
     };
     if let Some(from) = pids_from {
-        for (&p, _) in pids.range((from, Unbounded)) {
+        for p in pids_after(from) {
             if given >= max {
                 return visits;
             }
@@ -102,40 +73,36 @@ pub fn root_visit<E>(
     visits
 }
 
-/// The encoded page of `/proc`'s root after `cookie` (`file::encode_entries` of [`root_page`] for at most `page_bytes`), built entry by entry
-/// with `reserve` and no vector of entries: `None` if a reservation is refused (the caller answers NO_MEMORY), else the bytes and the count.
-pub fn try_root_listing<E>(
-    pids: &BTreeMap<u32, E>,
+/// The encoded page of `/proc`'s root after `cookie` (`file::encode_entries` of the root's entries for at most `page_bytes`), built entry by entry
+/// with no vector of entries: `Err` if a reservation is refused (the caller answers NO_MEMORY), else the bytes and the count.
+pub fn try_root_listing<I: Iterator<Item = u32>>(
+    pids_after: impl Fn(Bound<u32>) -> I,
     cookie: &[u8],
     page_bytes: usize,
-    reserve: crate::Reserve<'_>,
-) -> Option<(Vec<u8>, usize)> {
-    let mut out = Vec::new();
+) -> Result<(FVec<u8>, usize), falloc::NoMemory> {
+    let mut out = FVec::new();
     let (mut n, mut refused) = (0usize, false);
     root_visit(
-        pids,
+        pids_after,
         cookie,
         page_bytes / 4,
-        &mut |is_dir, name| match crate::file::push_entry(
-            &mut out,
-            page_bytes,
-            is_dir,
-            false,
-            name,
-            &mut *reserve,
-        ) {
-            None => {
+        &mut |is_dir, name| match crate::file::push_entry(&mut out, page_bytes, is_dir, false, name)
+        {
+            Err(_) => {
                 refused = true;
                 false
             }
-            Some(false) => false,
-            Some(true) => {
+            Ok(false) => false,
+            Ok(true) => {
                 n += 1;
                 true
             }
         },
     );
-    (!refused).then_some((out, n))
+    if refused {
+        return Err(falloc::NoMemory);
+    }
+    Ok((out, n))
 }
 
 /// Where a listing of the fixed `names` (none of them a number) resumes after `cookie`: from the start for an empty cookie or a number, after
@@ -156,8 +123,31 @@ pub fn static_from(names: &[&[u8]], cookie: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file::DirEntry;
+    use alloc::collections::BTreeMap;
     use alloc::format;
     use alloc::string::String;
+    use alloc::vec::Vec;
+
+    /// One page, as the entries and the visits it took (the test's own: the server builds the bytes without a list of entries).
+    struct Page {
+        entries: Vec<(bool, Vec<u8>)>,
+        visits: u64,
+    }
+
+    fn root_page<E>(pids: &BTreeMap<u32, E>, cookie: &[u8], max: usize) -> Page {
+        let mut entries = Vec::new();
+        let visits = root_visit(
+            |from| pids.range((from, Unbounded)).map(|(k, _)| *k),
+            cookie,
+            max,
+            &mut |is_dir, name| {
+                entries.push((is_dir, name.to_vec()));
+                true
+            },
+        );
+        Page { entries, visits }
+    }
 
     fn map(n: u32) -> BTreeMap<u32, ()> {
         // (every third pid is gone, as ended programs leave gaps)
@@ -171,7 +161,7 @@ mod tests {
     fn names(p: &Page) -> Vec<String> {
         p.entries
             .iter()
-            .map(|e| String::from_utf8(e.name.clone()).unwrap())
+            .map(|e| String::from_utf8(e.1.clone()).unwrap())
             .collect()
     }
 
@@ -196,7 +186,7 @@ mod tests {
                     break;
                 }
                 assert!(p.visits <= 65);
-                cookie = p.entries.last().unwrap().name.clone();
+                cookie = p.entries.last().unwrap().1.clone();
                 got.extend(names(&p));
             }
             let mut want: Vec<String> = pids.keys().map(|p| format!("{p}")).collect();
@@ -230,5 +220,20 @@ mod tests {
             root_page(&pids, b"99999999999", 100).entries.len(),
             SYS_NAMES.len()
         );
+    }
+
+    #[test]
+    fn the_listing_is_the_framed_entries() {
+        let pids = map(10);
+        let (bytes, n) = try_root_listing(
+            |from| pids.range((from, Unbounded)).map(|(k, _)| *k),
+            b"",
+            4096,
+        )
+        .unwrap();
+        assert_eq!(n, 10 + SYS_NAMES.len());
+        let got: Vec<DirEntry<'_>> = crate::file::decode_entries(&bytes).unwrap().collect();
+        assert_eq!(got.len(), n);
+        assert!(got[0].is_dir && !got[n - 1].is_dir);
     }
 }

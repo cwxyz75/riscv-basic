@@ -1,7 +1,7 @@
 //! The random service (`/svc/random`, S9 step 5): ask for bytes, get bytes from a generator seeded by the entropy device.
 //! Request: `txid u32 | op u16 | n u16`. Reply: `txid u32 | status i32 | bytes`.
-use crate::{rd_u16, rd_u32};
-use alloc::vec::Vec;
+use crate::{new_buf, rd_u16, rd_u32, Enc};
+use falloc::{FVec, NoMemory};
 
 /// Read, and wait for the generator to be seeded if it is not yet: the answer comes when the seed does (NR13). `NOT_SEEDED` answers it only when the generator
 /// can never be seeded (no entropy device, or it failed).
@@ -24,21 +24,29 @@ pub mod status {
     pub const NO_MEMORY: i32 = 3;
 }
 
-pub fn encode_read(txid: u32, n: u16) -> Vec<u8> {
-    encode(txid, OP_READ, n)
+pub fn encode_read(txid: u32, n: u16) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_read_into(out, txid, n))
+}
+
+/// [`encode_read`] into a buffer the caller keeps (appended to; `NoMemory` leaves it as it was).
+pub fn encode_read_into(out: &mut FVec<u8>, txid: u32, n: u16) -> Result<(), NoMemory> {
+    encode(out, txid, OP_READ, n)
 }
 
 /// [`encode_read`] that does not wait for the seed.
-pub fn encode_read_nowait(txid: u32, n: u16) -> Vec<u8> {
-    encode(txid, OP_READ_NOWAIT, n)
+pub fn encode_read_nowait(txid: u32, n: u16) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_read_nowait_into(out, txid, n))
 }
 
-fn encode(txid: u32, op: u16, n: u16) -> Vec<u8> {
-    let mut b = Vec::with_capacity(REQUEST_LEN);
-    b.extend_from_slice(&txid.to_le_bytes());
-    b.extend_from_slice(&op.to_le_bytes());
-    b.extend_from_slice(&n.to_le_bytes());
-    b
+/// [`encode_read_nowait`] into a buffer the caller keeps.
+pub fn encode_read_nowait_into(out: &mut FVec<u8>, txid: u32, n: u16) -> Result<(), NoMemory> {
+    encode(out, txid, OP_READ_NOWAIT, n)
+}
+
+fn encode(out: &mut FVec<u8>, txid: u32, op: u16, n: u16) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, REQUEST_LEN)?;
+    e.u32(txid).u16(op).u16(n);
+    e.done()
 }
 
 /// `Ok((txid, n))`; `Err(Some(txid))` for a malformed request that had one.
@@ -58,24 +66,27 @@ pub fn is_nowait(b: &[u8]) -> bool {
     rd_u16(b, 4) == Some(OP_READ_NOWAIT)
 }
 
-pub fn encode_reply(txid: u32, status: i32, bytes: &[u8]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(8 + bytes.len());
-    b.extend_from_slice(&txid.to_le_bytes());
-    b.extend_from_slice(&status.to_le_bytes());
-    b.extend_from_slice(bytes);
-    b
+pub fn encode_reply(txid: u32, status: i32, bytes: &[u8]) -> Result<FVec<u8>, NoMemory> {
+    new_buf(|out| encode_reply_into(out, txid, status, bytes))
 }
 
-/// [`encode_reply`] without an abort: the reply, else the header alone with `NO_MEMORY`, else `None` (the caller ends the connection).
-pub fn try_encode_reply(
+/// [`encode_reply`] into a buffer the caller keeps (appended to; `NoMemory` leaves it as it was).
+pub fn encode_reply_into(
+    out: &mut FVec<u8>,
     txid: u32,
     status: i32,
     bytes: &[u8],
-    reserve: crate::Reserve<'_>,
-) -> Option<Vec<u8>> {
-    let t = txid.to_le_bytes();
-    crate::build(&[&t, &status.to_le_bytes(), bytes], reserve)
-        .or_else(|| crate::build(&[&t, &status::NO_MEMORY.to_le_bytes()], reserve))
+) -> Result<(), NoMemory> {
+    let mut e = Enc::new(out, 8 + bytes.len())?;
+    e.u32(txid).i32(status).bytes(bytes);
+    e.done()
+}
+
+/// [`encode_reply`] without an abort: the reply, else the header alone with `NO_MEMORY`, else `None` (the caller ends the connection).
+pub fn try_encode_reply(txid: u32, status: i32, bytes: &[u8]) -> Option<FVec<u8>> {
+    encode_reply(txid, status, bytes)
+        .or_else(|_| encode_reply(txid, status::NO_MEMORY, &[]))
+        .ok()
 }
 
 pub fn decode_reply(b: &[u8]) -> Option<(u32, i32, &[u8])> {
@@ -88,26 +99,47 @@ mod tests {
 
     #[test]
     fn requests_and_replies_round_trip() {
-        assert_eq!(encode_read(7, 32), [7, 0, 0, 0, 1, 0, 32, 0]);
-        assert_eq!(decode_request(&encode_read(7, 32)), Ok((7, 32)));
-        assert_eq!(decode_request(&encode_read(7, 0)), Err(Some(7)));
-        assert_eq!(decode_request(&encode_read(7, 4097)), Err(Some(7)));
-        assert_eq!(decode_request(&encode_read(7, 4096)), Ok((7, 4096)));
+        assert_eq!(
+            encode_read(7, 32).unwrap().to_vec(),
+            [7, 0, 0, 0, 1, 0, 32, 0]
+        );
+        assert_eq!(
+            decode_request(&encode_read(7, 32).unwrap().to_vec()),
+            Ok((7, 32))
+        );
+        assert_eq!(
+            decode_request(&encode_read(7, 0).unwrap().to_vec()),
+            Err(Some(7))
+        );
+        assert_eq!(
+            decode_request(&encode_read(7, 4097).unwrap().to_vec()),
+            Err(Some(7))
+        );
+        assert_eq!(
+            decode_request(&encode_read(7, 4096).unwrap().to_vec()),
+            Ok((7, 4096))
+        );
         assert_eq!(decode_request(&[1, 2]), Err(None));
         // (NR13: the read that does not wait is an op of its own)
-        assert_eq!(encode_read_nowait(7, 32), [7, 0, 0, 0, 2, 0, 32, 0]);
-        assert_eq!(decode_request(&encode_read_nowait(7, 32)), Ok((7, 32)));
-        assert!(is_nowait(&encode_read_nowait(7, 32)));
-        assert!(!is_nowait(&encode_read(7, 32)));
+        assert_eq!(
+            encode_read_nowait(7, 32).unwrap().to_vec(),
+            [7, 0, 0, 0, 2, 0, 32, 0]
+        );
+        assert_eq!(
+            decode_request(&encode_read_nowait(7, 32).unwrap().to_vec()),
+            Ok((7, 32))
+        );
+        assert!(is_nowait(&encode_read_nowait(7, 32).unwrap().to_vec()));
+        assert!(!is_nowait(&encode_read(7, 32).unwrap().to_vec()));
         assert_eq!(decode_request(&[5, 0, 0, 0, 9, 0, 1, 0]), Err(Some(5)));
-        let r = encode_reply(9, status::OK, b"abc");
+        let r = encode_reply(9, status::OK, b"abc").unwrap().to_vec();
         assert_eq!(decode_reply(&r), Some((9, 0, &b"abc"[..])));
         assert_eq!(decode_reply(&r[..7]), None);
     }
 
     #[test]
     fn every_truncation_is_refused_not_misread() {
-        let m = encode_read(1, 10);
+        let m = encode_read(1, 10).unwrap().to_vec();
         for n in 0..m.len() {
             assert!(decode_request(&m[..n]).is_err());
         }

@@ -40,8 +40,14 @@ use core::borrow::Borrow;
 use core::ops::{Deref, DerefMut};
 
 /// A growable array that can say no. See the module comment.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct FVec<T>(Vec<T>);
+
+impl<T> Default for FVec<T> {
+    fn default() -> FVec<T> {
+        FVec::new()
+    }
+}
 
 impl<T> FVec<T> {
     pub const fn new() -> FVec<T> {
@@ -218,6 +224,37 @@ impl<T: Eq> Eq for FVec<T> {}
 impl<T: PartialEq> PartialEq<[T]> for FVec<T> {
     fn eq(&self, o: &[T]) -> bool {
         self.0.as_slice() == o
+    }
+}
+
+/// Comparison with the plain forms a test or a decoder holds (`==` against an array, a slice or a `Vec` is a read, not an allocation).
+impl<T: PartialEq, const N: usize> PartialEq<[T; N]> for FVec<T> {
+    fn eq(&self, o: &[T; N]) -> bool {
+        self.0.as_slice() == o.as_slice()
+    }
+}
+
+impl<T: PartialEq, const N: usize> PartialEq<&[T; N]> for FVec<T> {
+    fn eq(&self, o: &&[T; N]) -> bool {
+        self.0.as_slice() == o.as_slice()
+    }
+}
+
+impl<T: PartialEq> PartialEq<&[T]> for FVec<T> {
+    fn eq(&self, o: &&[T]) -> bool {
+        self.0.as_slice() == *o
+    }
+}
+
+impl<T: PartialEq> PartialEq<Vec<T>> for FVec<T> {
+    fn eq(&self, o: &Vec<T>) -> bool {
+        self.0 == *o
+    }
+}
+
+impl<T: PartialEq> PartialEq<FVec<T>> for Vec<T> {
+    fn eq(&self, o: &FVec<T>) -> bool {
+        *self == o.0
     }
 }
 
