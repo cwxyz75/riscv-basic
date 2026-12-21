@@ -1337,7 +1337,22 @@ impl Vmo {
     }
 
     /// The index leaves charged to the job now: what the index holds, and never fewer than the floor paid at the call that made the node.
+    /// A shrink that stopped short goes back to `(pages, inherit)`; the pages its steps already took (`progress`, the cursor, is past the new size) read as zeros, so the content is
+    /// cut where they began (STR1). A frame of its own (KT13).
+    #[inline(never)]
+    fn roll_back_shrink(&mut self, progress: u64) {
+        let Some((pages, inherit)) = self.restore.take() else {
+            return;
+        };
+        if progress > self.pages {
+            self.cut_content();
+        }
+        self.pages = pages;
+        self.set_inherit(inherit);
+    }
+
     /// The content size is cut to the VMO's size (STR1: a shrink that ran to its end).
+    #[inline(never)]
     fn cut_content(&mut self) {
         let size = self.pages.saturating_mul(PAGE_SIZE);
         if let Some(f) = self.file.as_deref_mut() {
@@ -10154,16 +10169,16 @@ impl Vmos {
         let mut kept = false;
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
             held = v.holder.range;
+            let progress = v.holder.at;
             if held {
                 v.holder = Holder::NONE;
                 v.ended = v.ended.wrapping_add(1);
             }
             kept = core::mem::take(&mut v.kept);
-            if let Some((pages, inherit)) = v.restore.take() {
-                if !finished {
-                    v.pages = pages;
-                    v.set_inherit(inherit);
-                } else {
+            if !finished {
+                v.roll_back_shrink(progress);
+            } else if v.restore.take().is_some() {
+                {
                     v.cut_content();
                     // a shrink that ran to its end gives back the pages and the index leaves the tail was charged for: the leaves a removal
                     // kept, empty, past the new end go (counted before, so each is credited), and the floor is cut to the leaves the VMO can

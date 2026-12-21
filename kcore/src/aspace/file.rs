@@ -550,9 +550,15 @@ impl Vmos {
 
     /// The stream `key` of VMO `id`: its flags, its seek offset and the content size (`None`: the stream or the VMO is gone).
     pub fn stream_view(&self, id: u64, key: u64) -> Option<(u32, u64, u64)> {
-        let f = self.vmo(id)?.file.as_deref()?;
+        let v = self.vmo(id)?;
+        let f = v.file.as_deref()?;
         let s = f.streams.get(&key)?;
-        Some((s.flags, s.seek, f.content))
+        // (clamped to the size, as `file_content` is: a shrink under way has cut the size)
+        Some((
+            s.flags,
+            s.seek,
+            f.content.min(v.pages.saturating_mul(PAGE_SIZE)),
+        ))
     }
 
     /// Set the append flag of stream `key` (`on`), and nothing else of its flags. Whether the stream is there.
@@ -581,8 +587,9 @@ impl Vmos {
         delta: i64,
     ) -> Result<u64, VmoError> {
         let mut v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
+        let size = v.pages.saturating_mul(PAGE_SIZE);
         let f = v.file.as_deref_mut().ok_or(VmoError::Gone)?;
-        let content = f.content;
+        let content = f.content.min(size);
         let s = f.streams.get_mut(&key).ok_or(VmoError::Gone)?;
         let base = match whence {
             abi::stream::SEEK_SET => 0,

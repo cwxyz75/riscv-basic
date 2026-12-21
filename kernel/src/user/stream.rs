@@ -250,17 +250,17 @@ fn wait_need(holding: bool) -> Waited {
     }
 }
 
-/// The wait for a page. A holder waits only for the kernel's own swap, with no stop point; a page another process's pager owes ends the call short (`Waited::Short`).
+/// The wait for a page a section needs (a page of the VMO's own swap or of a pager above it). A holder's wait is no stop point (a suspended thread must not keep a hold); the pages of
+/// the caller's own buffers are never waited for under a hold (`deliver` and `gather_later` give them back).
 #[inline(never)]
 fn page_wait(need: kcore::aspace::PagerNeed, holding: bool) -> Waited {
     let r = if holding {
-        let own = need.pager != kcore::aspace::LOOK_PAGER
-            && need.pager != kcore::aspace::FENCE_PAGER
-            && kcore::swap::area_obj(u64::from(need.pager)).is_some();
-        if !own {
-            return Waited::Short;
+        match need.pager {
+            kcore::aspace::LOOK_PAGER | kcore::aspace::FENCE_PAGER => {
+                super::waits::pager_wait(need, true)
+            }
+            _ => super::pagers::pager_wait_page_as(need, true, false),
         }
-        super::pagers::pager_wait_page_as(need, true, false)
     } else {
         super::waits::pager_wait(need, true)
     };
