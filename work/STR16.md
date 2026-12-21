@@ -235,6 +235,9 @@ argument misses, stop and add a shuttle model with its negative control.
 - **STR15** (the file maker claimed explicitly) changes `create_pager_file_in` and `FileRec`'s maker fields. That is a textual overlap
   with this ticket's `held` field and its initialisation, and there is no overlap in logic. Whichever lands second merges the other's
   `FileRec`.
+- **STR18** (every VMO has a content size, `content` moves from `FileRec` to `Vmo`, and FILE becomes a flag on the VMO) is a textual
+  overlap: `held` stays in `FileRec`, which a FILE VMO makes at creation; this ticket reads `v.content` and the FILE flag once STR18 has
+  landed. No overlap in logic.
 - **STR10** (fsd on streams) is the first real server of `FILE` VMOs. It should be written against this contract: a pager need not, and
   cannot, supply gap pages, and the kernel zeroes past-end bytes. The planner recommends that STR10 come after STR16. That is the
   coordinator's call; this ticket does not change STR10.

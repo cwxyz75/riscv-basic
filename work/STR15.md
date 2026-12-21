@@ -284,6 +284,11 @@ The gap-pages watermark ticket also touches `FileRec`. This ticket adds no field
 The two touch different words, but the implementer who lands second merges `file.rs`, the `record_bytes.rs` room check and ST5/ST-rows
 with care. STR14 (hold priority, rule B) does not touch these words.
 
+**STR18** (every VMO has a content size from creation; `docs/records/vmo-content-size-uniform-2026-12-21.md`) removes the error
+"BAD_STATE: the VMO has no content size" of `vmo_create_maker` and the sentence "A server handed a VMO first gives it a content size if
+it has none"; the claim makes the file record with STR18's `file_rec_ensure` if none exists. The boot image's row reads "not claimable
+(no RESIZE)". STR18 is blocked by this ticket, which lands first: STR18 then removes them. The logic is unchanged.
+
 ### Owner's answers (2026-12-21)
 
 1. **ABI: follow the written rule.** Removing the implicit claim and `vmo_create`'s WAIT changes existing meanings: **28.0**, as the ticket recommends.
