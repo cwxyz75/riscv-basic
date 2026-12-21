@@ -1299,6 +1299,8 @@ struct Vmo {
     /// A PRIVATE child made from a view of a file VMO (STR7): the file's `outside` counts it, from its attach until its last reference goes (`Vmos::child_outside`; its source is its
     /// parent). A bit in the padding beside the other bools.
     out_counted: bool,
+    /// With `out_counted`: the child's handle was made with EXECUTE, so the file's `exec_out` counts it too (it can run the file's bytes through a mapping of it, which is no view's region).
+    out_exec: bool,
 }
 
 /// `Vmo::walk`: the source of a `pager_supply` under way (T305 B): its pages are holes between the supply's phases, which run in two families'
@@ -4796,6 +4798,7 @@ impl Vmos {
             name: None,
             file: None,
             out_counted: false,
+            out_exec: false,
         })
     }
 
@@ -4849,6 +4852,7 @@ impl Vmos {
             name: None,
             file: None,
             out_counted: false,
+            out_exec: false,
         })
     }
 
@@ -7382,6 +7386,7 @@ impl Vmos {
             name: None,
             file: None,
             out_counted: false,
+            out_exec: false,
         })
     }
 
@@ -8442,15 +8447,16 @@ impl Vmos {
         let Some(v) = self.slots.get(slot_i).and_then(|s| s.vmo.as_ref()) else {
             return;
         };
-        let (had_file, source) = (
+        let (had_file, source, exec) = (
             v.file.is_some(),
             v.out_counted.then_some(v.parent).flatten(),
+            v.out_exec,
         );
         if had_file {
             self.file_recs = self.file_recs.saturating_sub(1);
         }
         if let Some(src) = source {
-            self.file_out_drop(src.id, Hold::NONE);
+            self.file_out_drop(src.id, Hold { exec, write: false });
         }
     }
 

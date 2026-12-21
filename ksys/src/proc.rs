@@ -3644,7 +3644,7 @@ fn child_publish<M: PhysMem, X: Machine>(
     // child is attached: nothing reaches the child before)
     let obj = child_object(objs, caller.held_mut(), &mut **mem, payer, (id, child))?;
     // (STR7: a PRIVATE child made from a view is a holder outside the file's maker, until its last reference goes)
-    let viewed = source_is_view(objs, caller, source);
+    let viewed = source_is_view(objs, caller, source, rights);
     child_attach_in(
         &mut **mem,
         objs,
@@ -3660,9 +3660,14 @@ fn child_publish<M: PhysMem, X: Machine>(
     Ok(handle.0)
 }
 
-/// Whether handle `source` names a view (STR7). A frame of its own (KT13).
+/// Whether handle `source` names a view (STR7), and if it does, whether the child made from it (its handle's `rights`) can execute. A frame of its own (KT13).
 #[inline(never)]
-fn source_is_view(objs: &Kobjs, handles: &klock::htcell::HtCell, source: u64) -> bool {
+fn source_is_view(
+    objs: &Kobjs,
+    handles: &klock::htcell::HtCell,
+    source: u64,
+    rights: Rights,
+) -> Option<bool> {
     ipc::vmo_flags_of(
         objs.registry_for_call(),
         handles,
@@ -3670,6 +3675,7 @@ fn source_is_view(objs: &Kobjs, handles: &klock::htcell::HtCell, source: u64) ->
         Rights::NONE,
     )
     .is_ok_and(|(_, f)| f & ipc::vmo_obj::VIEW != 0)
+    .then_some(rights.has(VmoRights::EXECUTE))
 }
 
 /// `child_publish`'s attach of the prepared child, in a hold of the family (a frame of its own: KT13). The section was ended for the object: the
@@ -3682,7 +3688,7 @@ fn child_attach_in<M: PhysMem>(
     objs: &mut Kobjs,
     obj: kcore::object::ObjId,
     (id, child, first, pages): (kcore::aspace::VmoRef, kcore::aspace::VmoRef, u64, u64),
-    (mode, viewed): (kcore::aspace::ChildMode, bool),
+    (mode, viewed): (kcore::aspace::ChildMode, Option<bool>),
 ) -> Result<(), Status> {
     let f = mem.fam(id);
     if mode == kcore::aspace::ChildMode::Snapshot {
@@ -3731,8 +3737,9 @@ fn child_attach_in<M: PhysMem>(
     }
     if mode == kcore::aspace::ChildMode::Snapshot {
         f.vmos.snapshot_fence(id.id, child.id);
-    } else if viewed {
-        f.vmos.child_outside(child.id, id.id);
+    } else if let Some(exec) = viewed {
+        // (counted with the EXECUTE the child's handle was made with: it can run the file's bytes, and the file's maker reads `exec_out`)
+        f.vmos.child_outside(child.id, id.id, exec);
     }
     Ok(())
 }

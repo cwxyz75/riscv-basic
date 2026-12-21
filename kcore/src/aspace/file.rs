@@ -68,7 +68,7 @@ pub struct Hold {
 }
 
 impl Hold {
-    /// A holder that can neither execute nor write (a PRIVATE child, a read request).
+    /// A holder that can neither execute nor write (a read request).
     pub const NONE: Hold = Hold {
         exec: false,
         write: false,
@@ -77,7 +77,6 @@ impl Hold {
 
 impl Vmo {
     /// A region entry of this VMO changed from `old` to `new` (either may be none): the file's counts follow the entries that were made from a view (STR7). Nothing for a VMO with no file record.
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: each count is bounded by the holders, which the object and region limits bound far below u32::MAX; the decrements follow an increment
     pub(super) fn view_counts(&mut self, old: Option<MapRef>, new: Option<MapRef>) {
         let Some(f) = self.file.as_deref_mut() else {
             return;
@@ -1117,7 +1116,6 @@ impl Vmos {
 
     /// One more holder outside the maker (STR7: a view, a stream made from a view, a read request made from one): counted, with `exec_out` and `write_out` as `h` says. `false` (nothing
     /// counted) for a VMO that is gone or has no content size: a view of one is refused (`BAD_STATE`).
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: bounded by the holders, as `view_counts`
     pub fn file_out_add(&mut self, id: u64, h: Hold) -> bool {
         let Some(mut v) = Self::vmo_in(&mut self.slots, id) else {
             return false;
@@ -1204,16 +1202,17 @@ impl Vmos {
 
     /// A PRIVATE child `child` of file `source` was made from a view (STR7): the file's `outside` counts it until the child's last reference goes. `false` (nothing counted) if `source` has no file
     /// record, or the child is not there or is counted already.
-    pub fn child_outside(&mut self, child: u64, source: u64) -> bool {
+    pub fn child_outside(&mut self, child: u64, source: u64, exec: bool) -> bool {
         if !self.vmo(source).is_some_and(|v| v.file.is_some()) {
             return false;
         }
         match Self::vmo_in(&mut self.slots, child) {
             Some(mut c) if !c.out_counted && c.parent.is_some_and(|l| l.id == source) => {
                 c.out_counted = true;
+                c.out_exec = exec;
             }
             _ => return false,
         }
-        self.file_out_add(source, Hold::NONE)
+        self.file_out_add(source, Hold { exec, write: false })
     }
 }

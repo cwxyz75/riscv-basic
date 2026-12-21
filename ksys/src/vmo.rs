@@ -143,9 +143,9 @@ fn vmo_create<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
         c.mem,
         payer,
         if reserve {
-            Rights(Rights::VMO.0 | VmoRights::COMMIT.bits())
+            Rights(Rights::VMO_MADE.0 | VmoRights::COMMIT.bits())
         } else {
-            Rights::VMO
+            Rights::VMO_MADE
         },
     );
     let mut quota = ipc::Quota::new(c.mem.ledger(), payer);
@@ -187,9 +187,9 @@ pub fn vmo_create_store<M: PhysMem>(
         mem,
         payer,
         if reserve {
-            Rights(Rights::VMO.0 | VmoRights::COMMIT.bits())
+            Rights(Rights::VMO_MADE.0 | VmoRights::COMMIT.bits())
         } else {
-            Rights::VMO
+            Rights::VMO_MADE
         },
     );
     Ok((id, rights))

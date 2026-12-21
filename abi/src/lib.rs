@@ -344,19 +344,21 @@ pub mod rights {
                 | Self::INSPECT.0
                 | Self::SET_NAME.0,
         );
-        /// A VMO: the VMO rights without COMMIT and DMA, with WAIT for NO_HOLDERS of a file's maker (STR7) (those are given by the call that makes the handle).
+        /// A VMO: the VMO rights without COMMIT, DMA and WAIT (those are given by the call that makes the handle: `VMO_MADE`'s WAIT, for NO_HOLDERS (STR7)).
         pub const VMO: Rights = Rights(
             Self::DUPLICATE.0
                 | Self::TRANSFER.0
                 | Self::READ.0
                 | Self::WRITE.0
-                | Self::WAIT.0
                 | Self::INSPECT.0
                 | Self::SET_NAME.0
                 | VmoRights::EXECUTE.bits()
                 | VmoRights::MAP.bits()
                 | VmoRights::RESIZE.bits(),
         );
+        /// The handle `vmo_create` returns (the maker's): a VMO's, with WAIT, the right to wait for the signal NO_HOLDERS of a file's maker (STR7). Only `vmo_create` gives it; a child, a view, a
+        /// received or a kernel-made VMO's handle never has it, and rights only shrink, so no handle gains it.
+        pub const VMO_MADE: Rights = Rights(Self::VMO.0 | Self::WAIT.0);
         /// A process, as `process_create` and `process_start`'s parent see it: every process right, and no MANAGE.
         pub const PROCESS: Rights = Rights(
             Self::DUPLICATE.0
