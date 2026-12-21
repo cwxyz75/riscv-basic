@@ -585,3 +585,72 @@ fn a_clients_pwrite_with_a_gap_on_a_trapped_file_dirties_no_page_without_a_grant
     );
     assert_eq!(w.vmos.unclean_pages(w.pv.id), 1);
 }
+
+/// A ledger that counts the brackets of a stack's growth, which the zero-fill arm opens around its charges (STR16).
+struct Counting<'a> {
+    jobs: &'a mut Jobs,
+    begins: u64,
+}
+
+impl kcore::job::JobsAt for Counting<'_> {
+    fn ledger(&mut self) -> &Jobs {
+        self.jobs
+    }
+    fn heads(&self) -> &kcore::jobhead::JobHeads {
+        self.jobs.heads()
+    }
+    fn machine(&self) -> &kcore::machine::Machine {
+        self.jobs.machine()
+    }
+    fn processes(&self, id: JobId) -> u64 {
+        self.jobs.processes(id)
+    }
+    fn growth_begin(&mut self) -> u64 {
+        self.begins += 1;
+        0
+    }
+}
+
+/// STR16 review F6: a store that only waits for its grant makes nothing, so it does not open the growth bracket (which takes the ledger's gate in the kernel and is counted in `debug_stat` 264);
+/// the store that makes the page does.
+///
+/// Mutation check: open the bracket in `zero_fill_page` before `zero_fill_grant` and the first count is 1.
+#[test]
+fn a_store_that_waits_for_its_grant_does_not_enter_the_ledgers_gate() {
+    let mut w = build(2, false);
+    w.set_content(10 * PAGE);
+    w.a.map_region(&mut w.vmos, BASE, 10, w.pv, 0, Perms::RW)
+        .unwrap();
+    let want = w.grant_need(6);
+    let mut c = Counting {
+        jobs: &mut w.jobs,
+        begins: 0,
+    };
+    let r = w.a.handle_fault(
+        &mut w.mm,
+        &mut w.vmos,
+        &mut c,
+        BASE + 6 * PAGE,
+        Access::Write,
+    );
+    assert_eq!(r, Err(FaultError::NeedPager(want)));
+    assert_eq!(c.begins, 0, "a wait for the grant opens no bracket");
+    let begins = c.begins;
+    w.grant(6, 7);
+    let mut c = Counting {
+        jobs: &mut w.jobs,
+        begins,
+    };
+    let r = w.a.handle_fault(
+        &mut w.mm,
+        &mut w.vmos,
+        &mut c,
+        BASE + 6 * PAGE,
+        Access::Write,
+    );
+    assert_eq!(r, Ok(()));
+    assert_eq!(
+        c.begins, 1,
+        "the store that makes the page brackets its charges"
+    );
+}
