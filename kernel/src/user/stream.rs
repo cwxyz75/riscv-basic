@@ -678,10 +678,12 @@ fn write_chunks(
     let mut moved = 0u64;
     let mut end = start;
     let mut at = start;
+    // (what the whole write has after the chunk in `buf`: a grant is asked up to the end of it)
+    let mut rest = vec.total.saturating_sub(buf.len() as u64);
     loop {
         let want = buf.len();
         let off = if appending { None } else { Some(at) };
-        match write_chunk(st, job, off, &buf) {
+        match write_chunk(st, job, off, (&buf, rest)) {
             Ok((n, wrote_at)) => {
                 moved = moved.saturating_add(n as u64);
                 end = wrote_at.saturating_add(n as u64);
@@ -706,16 +708,12 @@ fn write_chunks(
         if super::lifecycle::killed_now().is_some() || super::lifecycle::take_interrupt() {
             break;
         }
-        buf.clear();
-        let target = (vec.total).min(abi::stream::CHUNK as u64) as usize;
-        let more = gather_later(cell, &mut vec, target, &mut buf);
-        if buf.is_empty() {
+        let Some(short) = refill(cell, &mut vec, &mut buf, &mut rest) else {
             break;
-        }
-        if more.is_some() {
+        };
+        if short {
             // (a source page that is not there: this chunk is the last, and the call ends with what it has; no wait with a hold held)
-            if let Ok((n, w)) = write_chunk(st, job, if appending { None } else { Some(at) }, &buf)
-            {
+            if let Some((n, w)) = write_last(st, job, (appending, at), (&buf, rest)) {
                 moved = moved.saturating_add(n as u64);
                 end = w.saturating_add(n as u64);
             }
@@ -725,24 +723,151 @@ fn write_chunks(
     Ok((moved, end))
 }
 
-/// One chunk of a write, in the sections of the VMO's family, with the code-creation policy's claim (T384) in the first: the bytes written and where. A frame of its own (KT13).
+/// The next chunk of a write copied into `buf` with the holds held (`write_chunks`): `None` when there is nothing more to write, `Some(true)` when a source page is not there (the chunk is the
+/// last), and `rest` lowered by the chunk. A frame of its own (KT13).
+#[inline(never)]
+fn refill(
+    cell: &klock::aslock::AsCell,
+    vec: &mut Vector,
+    buf: &mut Vec<u8>,
+    rest: &mut u64,
+) -> Option<bool> {
+    buf.clear();
+    let target = (vec.total).min(abi::stream::CHUNK as u64) as usize;
+    let more = gather_later(cell, vec, target, buf);
+    if buf.is_empty() {
+        return None;
+    }
+    *rest = rest.saturating_sub(buf.len() as u64);
+    Some(more.is_some())
+}
+
+/// The last chunk of a call whose source ran out of pages (`write_chunks`): written as any chunk is (it may wait for a grant), and what it wrote, if anything. A frame of its own (KT13).
+#[inline(never)]
+fn write_last(
+    st: ipc::StreamObj,
+    job: JobId,
+    (appending, at): (bool, u64),
+    (buf, more): (&[u8], u64),
+) -> Option<(usize, u64)> {
+    write_chunk(
+        st,
+        job,
+        if appending { None } else { Some(at) },
+        (buf, more),
+    )
+    .ok()
+}
+
+/// What one pass of a chunk's sections ended with.
+enum Wrote {
+    /// The bytes written and where.
+    Done(usize, u64),
+    /// The chunk ends past the file's limit and the file's pager has not allowed it: wait for a grant (STR2).
+    Grant,
+}
+
+/// One chunk of a write, in the sections of the VMO's family, with the code-creation policy's claim (T384) in the first: the bytes written and where. `more` is what the whole write has left
+/// after this chunk, which a grant is asked up to (one request for `[limit, end of the whole write)`). A chunk that ends past the limit of a file whose growth a pager allows **asks the pager and
+/// waits**, holding the append hold and no lock, until it grants, fails the range, dies, or the thread is interrupted or killed; a failed range lets the chunk write what the limit holds and
+/// end short (the status, if none fits). A frame of its own (KT13).
 #[inline(never)]
 fn write_chunk(
     st: ipc::StreamObj,
     job: JobId,
     off: Option<u64>,
-    data: &[u8],
+    (data, more): (&[u8], u64),
 ) -> Result<(usize, u64), Status> {
     let mut at = FileAt::NEW;
+    chunk_rounds(st, job, (off, data, more), &mut at)
+}
+
+/// `write_chunk`'s loop over the rounds of a chunk, `at` being the call's place in it. A frame of its own (KT13).
+#[inline(never)]
+fn chunk_rounds(
+    st: ipc::StreamObj,
+    job: JobId,
+    (off, data, more): (Option<u64>, &[u8], u64),
+    at: &mut FileAt,
+) -> Result<(usize, u64), Status> {
+    let mut refused: Option<Status> = None;
+    loop {
+        match chunk_round(st, job, (off, data, more), at)? {
+            Wrote::Done(n, wrote_at) => return Ok((n, wrote_at)),
+            Wrote::Grant => granted(st, at, &mut refused)?,
+        }
+        if super::lifecycle::killed_now().is_some() {
+            return Err(Status::Interrupted);
+        }
+    }
+}
+
+/// The sections of one chunk until it is written or needs a grant (`write_chunk`'s loop body). A frame of its own (KT13).
+#[inline(never)]
+fn chunk_round(
+    st: ipc::StreamObj,
+    job: JobId,
+    (off, data, more): (Option<u64>, &[u8], u64),
+    at: &mut FileAt,
+) -> Result<Wrote, Status> {
     let now = thread::now_ns();
     // (the call's holds are held: a wait in the chunk is no stop point)
     run_steps(true, |m| {
         ksys::write_claim(m.mem, st.vmo, job)?;
         let f = m.mem.fam(st.vmo);
-        f.vmos
-            .file_write_step(f.mm, f.jobs, st.vmo.id, Put { off, data, now }, &mut at)
-            .map_err(ksys::stream::file_status)
+        match f.vmos.file_write_step(
+            f.mm,
+            f.jobs,
+            st.vmo.id,
+            Put {
+                off,
+                data,
+                now,
+                more,
+            },
+            at,
+        ) {
+            Ok(Some((n, wrote_at))) => Ok(Some(Wrote::Done(n, wrote_at))),
+            Ok(None) => Ok(None),
+            Err(kcore::aspace::VmoError::NeedGrant) => Ok(Some(Wrote::Grant)),
+            Err(e) => Err(ksys::stream::file_status(e)),
+        }
     })
+}
+
+/// After a section answered `NeedGrant`: wait for the pager, and say what the write does next: `Ok` to try the section again (a grant, or the pager refused the range and the section now takes what
+/// fits: `at` and `refused` say so), `Err` when the call ends with that status (interrupted or killed; or the refusal came again with not one byte fitting). A frame of its own (KT13).
+#[inline(never)]
+fn granted(
+    st: ipc::StreamObj,
+    at: &mut FileAt,
+    refused: &mut Option<Status>,
+) -> Result<(), Status> {
+    // (the pager refused the range and not one byte fits under the limit: the call's status)
+    if let Some(s) = *refused {
+        return Err(s);
+    }
+    match grant_wait(st.vmo, at.grant_need()) {
+        Waited::Again => {}
+        Waited::Killed | Waited::Short => return Err(Status::Interrupted),
+        Waited::Status(Status::Interrupted) => return Err(Status::Interrupted),
+        Waited::Status(s) => {
+            *refused = Some(s);
+            at.deny_grant();
+        }
+    }
+    Ok(())
+}
+
+/// Wait for the pager of file VMO `vmo` to allow growth over bytes `[from, to)` (STR2): the thread holds the call's append hold and no lock, and is not stopped by a suspension. Ended by a
+/// grant that covers the page at `from`, a failure of that range, the pager's death, a kill or an interrupt; no deadline.
+#[inline(never)]
+fn grant_wait(vmo: kcore::aspace::VmoRef, (from, to): (u64, u64)) -> Waited {
+    match super::pagers::pager_wait_grant(vmo, (from, to)) {
+        Ok(()) if super::lifecycle::killed_now().is_some() => Waited::Killed,
+        Ok(()) => Waited::Again,
+        Err(status) => Waited::Status(status),
+    }
 }
 
 /// [`gather`] for a later chunk, with the holds held: a need that is only a point to pass is waited for and the copy goes on; a page that is not there ends it (`Some`).
@@ -1039,10 +1164,23 @@ pub(super) fn set_size_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply 
         return bad(e);
     }
     let r = set_size_steps(id, a[1]);
+    if r.is_ok() {
+        grant_wake(id);
+    }
     crate::vmofam::release_vmo(id);
     match r {
         Ok(()) => Ok((None, None)),
         Err(e) => bad(e),
+    }
+}
+
+/// The server's own growth raised the limit: the writers waiting for a grant the new limit covers go on (STR2). A frame of its own (KT13).
+#[inline(never)]
+fn grant_wake(id: kcore::aspace::VmoRef) {
+    let mut mem = crate::vmofam::Session::local();
+    let e = ksys::pager::grant_ending_of(&mut mem, id);
+    if let (Some(e), Some(mut env)) = (e, super::pagers::KernelEnv::new()) {
+        ksys::pager::end_waits(&mut env, &e);
     }
 }
 

@@ -22,6 +22,9 @@ fault-tables-keep-chain = []
 fault-prio-max-ever = []
 # STR1's negative control (`hold_loom`, loom and shuttle, must fail with it): a release that hands the hold to nobody (the holder lets go, the first waiter is never granted: a lost wake).
 fault-hold-release-wakes-nobody = []
+# STR2's negative control (`grant_loom`, loom and shuttle, must fail with it): a writer waiting for a grant looks at the file's limit in one hold of the pager's lock and links in another (a
+# grant that raised the limit and ended the waits between the two leaves it linked for ever: a lost wake).
+fault-grant-link-after-check = []
 # OSP4: `kcore::stdcells`, a store of registry slots over the standard library's mutexes, for the host tests (`Registry::new()`, `Kobjs::new()`).
 # The crate's own tests turn it on through the dev-dependency on itself below; the kernel never does.
 std-cells = []

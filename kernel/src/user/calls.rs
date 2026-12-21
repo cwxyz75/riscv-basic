@@ -48,6 +48,8 @@ fn mem_pager_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Reply 
         nr::PAGER_CREATE => pager_create_call(cx, a),
         nr::PAGER_SUPPLY => pager_supply_call(cx, a),
         nr::PAGER_FAIL => pager_fail_call(cx, a),
+        nr::PAGER_ATTACH_GRANTS | nr::PAGER_REVOKE => pager_grant_word_call(cx, n, a),
+        nr::PAGER_GRANT => pager_grant_call(cx, a),
         nr::SWAP_ATTACH => swap_attach_call(cx, a),
         nr::SWAP_DONE => swap_done_call(cx, a),
         nr::PAGER_QUERY_DIRTY => pager_query_dirty_call(cx, a),
@@ -2084,6 +2086,42 @@ pub(super) fn pager_fail_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Repl
         ksys::pager::end_waits(&mut env, &e);
     }
     Ok((None, None))
+}
+
+/// `pager_attach_grants(pager, vmo, key)` and `pager_revoke(pager, vmo, offset) -> limit` (STR2), with no `OBJ0` (OMM3): one section of the family each, no wake owed (a revoke never
+/// ends a wait: it lowers a limit). A frame of its own (KT13).
+#[inline(never)]
+pub(super) fn pager_grant_word_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Reply {
+    call_section(cx, (false, Sp::None), |c| {
+        let ksys::CallCtx {
+            objs, handles, mem, ..
+        } = c;
+        let caller = pager_caller(objs, *handles)?;
+        if n == nr::PAGER_REVOKE {
+            ksys::pager::pager_revoke_in(caller, &mut **mem, a).map(|l| (Some(l), None))
+        } else {
+            ksys::pager::pager_attach_grants_in(caller, &mut **mem, a).map(|()| (None, None))
+        }
+    })
+    .map_err(|e| (e, None, None))
+}
+
+/// `pager_grant(pager, vmo, offset, length) -> limit` (STR2), with no `OBJ0` (OMM3): the limit raised in one section of the file's family, then the waits the new limit covers end under the
+/// pager's `OBJ` alone (P7: the limit moved first, so a waiter that looked before is linked before the scan, one that looks after sees the limit). A frame of its own (KT13).
+#[inline(never)]
+pub(super) fn pager_grant_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
+    let (limit, e) = call_section(cx, (false, Sp::None), |c| {
+        let ksys::CallCtx {
+            objs, handles, mem, ..
+        } = c;
+        let caller = pager_caller(objs, *handles)?;
+        ksys::pager::pager_grant_in(caller, &mut **mem, a)
+    })
+    .map_err(|e| (e, None, None))?;
+    if let Some(mut env) = super::pagers::KernelEnv::new() {
+        ksys::pager::end_waits(&mut env, &e);
+    }
+    Ok((Some(limit), None))
 }
 
 /// `swap_attach(swap, pager, window, window_pages, slots, scope)` (T324, OD254): register a pager as a swap area. Every family is marked due for the swap-out

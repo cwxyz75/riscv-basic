@@ -1600,6 +1600,12 @@ pub mod syscall {
         PAGER_WRITEBACK_DONE = 108,
         /// `pager_writeback_begin(pager, vmo, offset, length) -> pages`: the dirty pages are in transit and write-protected (T317).
         PAGER_WRITEBACK_BEGIN = 109,
+        /// `pager_attach_grants(pager, vmo, key)` (STR2, OD394, ABI 27.3): an ordinary resizable file VMO (it has a content size) names the pager that allows its growth: it gets a limit, and a stream write past the limit asks the pager.
+        PAGER_ATTACH_GRANTS = 56,
+        /// `pager_grant(pager, vmo, offset, length) -> limit` (STR2, ABI 27.3): allow the file to grow to `offset + length` (whole pages; `offset` at or below the limit). Returns the new limit.
+        PAGER_GRANT = 124,
+        /// `pager_revoke(pager, vmo, offset) -> limit` (STR2, ABI 27.3): take back the grant above `offset` that is not in use (never below the content size). Returns the new limit.
+        PAGER_REVOKE = 28,
         SOCKET_CREATE = 70,
         SOCKET_WRITE = 71,
         SOCKET_READ = 72,
@@ -1703,6 +1709,9 @@ pub mod pager {
     /// Write these pages back (T317): the VMO has gone dirty. Offset and length are the first run of dirty pages; a hint, sent when the first
     /// page goes dirty since the pager last asked (`pager_query_dirty` of the whole VMO), never queued: the pager also asks on its own interval.
     pub const WRITEBACK: u64 = 2;
+    /// Grant (STR2, ABI 27.3): a stream write needs the file to be allowed to grow past its limit. Offset is the limit (the first byte not yet allowed) and length the bytes
+    /// the write needs from there, to the end of the whole write; the server answers with `pager_grant` (at least the page at the offset), or `pager_fail` of kind GRANT.
+    pub const GRANT: u64 = 3;
 }
 
 /// The user address space (SYSCALLS.md, "User address space and process start").
