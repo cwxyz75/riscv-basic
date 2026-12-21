@@ -127,8 +127,8 @@ type Move = (u32, u64, u64);
 
 impl Vmos {
     /// STR5: the writer `actor` pays for the pages `first .. first + n` it is about to dirty in pager's VMO `id` (`n` is the plan's length, or 1 for a store's page): each page the plan made
-    /// is recorded as the writer's, and each clean page whose payer is not the writer is moved to it, in runs of one payer. **Nothing is changed when the first move is refused** (`Quota`);
-    /// when a later run is, the runs before it stay with the writer, recorded, as clean pages the writer pays for (their charge is kept exactly, and the next writeback or a drop gives it back).
+    /// is recorded as the writer's, and each clean page whose payer is not the writer is moved to it, in runs of one payer. **Nothing is changed when a move is refused** (`Quota`): the runs before it are given back;
+    /// only if giving one back is refused too (its old payer's job filled up meanwhile) do it and the runs before it stay with the writer, recorded, as clean pages (the next writeback or a drop gives them back).
     /// `NoMemory` for a block that cannot be made, also before any move. A VMO that is not a pager's, or a write with no actor, costs nothing. In the section that applies the plan,
     /// so no other job's write, writeback or cut comes between the look and the move.
     #[inline(never)]
