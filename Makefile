@@ -34,10 +34,10 @@ help:
 
 # The host tests' binaries, built and not run: the feature gate compiles only (OD405); `test` runs them in the epic gate.
 compile-tests:
-	cargo test --no-run -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p waitcore -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 -p libsys
+	cargo test --no-run -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p kshared -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p waitcore -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 -p libsys
 
 test:
-	cargo test -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p waitcore -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 -p libsys
+	cargo test -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p kshared -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p waitcore -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 -p libsys
 	# (the release half of falloc's `insert_reserved` contract: with no debug assertions a missed reserve is `Err(NoMemory)`, which the debug build panics on)
 	cargo test -p falloc --release --test insert_reserved
 	python3 home/scripts/verify_demo_images.py
@@ -53,7 +53,7 @@ fmt-check:
 lint: lint-host lint-target
 
 lint-host:
-	cargo clippy -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p waitcore -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 --all-targets -- -D warnings
+	cargo clippy -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p kshared -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p waitcore -p doofs -p doofs-tools -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 --all-targets -- -D warnings
 
 lint-target:
 	cd home/kernel && cargo clippy -- -D warnings
@@ -343,9 +343,9 @@ os-models-loom-core:
 	RUSTFLAGS="--cfg loom" cargo test -p netring --release --test doorbell_concurrency --target-dir target/loom
 	# SIO1: `rt::ring`'s doorbells under loom (no lost doorbell, no record lost or doubled, backpressure), and its two negative controls (the flag read before
 	# the publish; a sleeper that does not look again)
-	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test ring_concurrency --target-dir target/loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ring-flag-early was not caught by ring_concurrency (loom)' cargo test -p kcore --release --features fault-ring-flag-early --test ring_concurrency --target-dir target/neg-loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ring-no-recheck was not caught by ring_concurrency (loom)' cargo test -p kcore --release --features fault-ring-no-recheck --test ring_concurrency --target-dir target/neg-loom
+	RUSTFLAGS="--cfg loom" cargo test -p kshared --release --test ring_concurrency --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ring-flag-early was not caught by ring_concurrency (loom)' cargo test -p kshared --release --features fault-ring-flag-early --test ring_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ring-no-recheck was not caught by ring_concurrency (loom)' cargo test -p kshared --release --features fault-ring-no-recheck --test ring_concurrency --target-dir target/neg-loom
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test latch_concurrency --target-dir target/loom
 	# JBO1: a job's direct count and its object's structure reference (creations racing ends and the last closes), and its negative control (the 0 -> 1 step that looks, adds, and retains after)
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test job_head_concurrency --target-dir target/loom
@@ -550,7 +550,8 @@ os-models-machine:
 # `rt::ring` with its two controls. The union of the three targets is what the two jobs ran.
 os-models-jobs-swap:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test job_closed_stack --test job_listed_index --test swapmap_loom --target-dir target/loom
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test swapmap_concurrency --test job_unlink_consumers --test ring_concurrency --target-dir target/shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test swapmap_concurrency --test job_unlink_consumers --target-dir target/shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kshared --release --test ring_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-closed-relaxed was not caught by job_closed_stack (loom)' cargo test -p kcore --release --features fault-closed-relaxed --test job_closed_stack --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-closed-clear-late was not caught by job_closed_stack (loom)' cargo test -p kcore --release --features fault-closed-clear-late --test job_closed_stack --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-listed-stays was not caught by job_listed_index (loom)' cargo test -p kcore --release --features fault-listed-stays --test job_listed_index --target-dir target/neg-loom
@@ -558,8 +559,8 @@ os-models-jobs-swap:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-swapmap-sub-then-empty was not caught by swapmap_concurrency (shuttle)' cargo test -p kcore --release --features fault-swapmap-sub-then-empty --test swapmap_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-swap-summary-before-leaf was not caught by swapmap_concurrency (shuttle)' cargo test -p kcore --release --features fault-swap-summary-before-leaf --test swapmap_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-unlink-shared-consume was not caught by job_unlink_consumers (shuttle)' cargo test -p kcore --release --features fault-unlink-shared-consume --test job_unlink_consumers --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ring-flag-early was not caught by ring_concurrency (shuttle)' cargo test -p kcore --release --features fault-ring-flag-early --test ring_concurrency --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ring-no-recheck was not caught by ring_concurrency (shuttle)' cargo test -p kcore --release --features fault-ring-no-recheck --test ring_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ring-flag-early was not caught by ring_concurrency (shuttle)' cargo test -p kshared --release --features fault-ring-flag-early --test ring_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ring-no-recheck was not caught by ring_concurrency (shuttle)' cargo test -p kshared --release --features fault-ring-no-recheck --test ring_concurrency --target-dir target/neg-shuttle
 
 # Host negative controls that the `host (controls)` job runs (no model checker, so no job of the models is needed; a job of their own since 2026-12-19: as a step of `host (rest)` they met its 10 minutes, run 50483247698): the ones `os-models-objects-slots` and
 # `os-models-loom-observers` gave up at their 10 minutes (2026-12-13; TESTING.md, Budgets).
@@ -759,7 +760,7 @@ os-miri-2:
 	# (the allocation-failure sweep starts child processes of itself, which Miri cannot do; the host run and `os-allocfail` cover it)
 	cargo +$(MIRI_TOOLCHAIN) miri test -p ksys $(addprefix --test ,$(MIRI_KSYS_2)) --target-dir target/miri -- --skip every_failing_allocation_is_reported_as_no_memory_and_leaves_the_state_clean
 os-miri-3:
-	cargo +$(MIRI_TOOLCHAIN) miri test -p abi -p kcore --lib --test frame_model --target-dir target/miri
+	cargo +$(MIRI_TOOLCHAIN) miri test -p abi -p kcore -p kshared --lib --test frame_model --target-dir target/miri
 	cargo +$(MIRI_TOOLCHAIN) miri test -p ksys --lib $(addprefix --test ,$(MIRI_KSYS_3)) --target-dir target/miri
 	cargo +$(MIRI_TOOLCHAIN) miri test -p ksys --doc --target-dir target/miri
 	cargo +$(MIRI_TOOLCHAIN) miri test -p klock --target-dir target/miri
@@ -1412,6 +1413,7 @@ ifeq ($(PKG),)
 	python3 scripts/mutants.py pcicore
 	python3 scripts/mutants.py virtio
 	python3 scripts/mutants.py kcore
+	python3 scripts/mutants.py kshared
 else
 	python3 scripts/mutants.py $(PKG) $(if $(SHARD),--shard $(SHARD),)
 endif
@@ -1421,7 +1423,7 @@ endif
 # artifact in CI). Not a gate. (0.6.16 cannot read the coverage data of rustc 1.100 and reports 0 percent everywhere: found by the first overnight
 # run, 2026-11-21; with 0.9.2 the host tests of the four crates cover 90.4 percent of regions and 91.3 percent of lines.)
 os-coverage:
-	cargo llvm-cov -p kcore -p klock -p abi -p ksys -p iommucore --summary-only
+	cargo llvm-cov -p kcore -p kshared -p klock -p abi -p ksys -p iommucore --summary-only
 	cargo llvm-cov report --html --output-dir target/cov
 
 # KT8: the host fuzzer of the syscall layer (`ksys/tests/fuzz.rs`, sequences from `kfuzz-gen`, audits after every call) over many seeds. A failing

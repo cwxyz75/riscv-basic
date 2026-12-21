@@ -12,8 +12,8 @@ svc = { path = "../svc", optional = true }
 falloc = { path = "../falloc" }
 dns = { path = "../dns", optional = true }
 fsfmt = { path = "../fsfmt", optional = true }
-# (T287: `sync::Semaphore` is `kcore::usync`, the protocol the host model checks, so every program has it)
-kcore = { path = "../kcore" }
+# (T287: `sync::Semaphore` is `kshared::usync`, the protocol the host model checks, so every program has it)
+kshared = { path = "../kshared" }
 heapcore = { path = "../heapcore", optional = true }
 
 [features]

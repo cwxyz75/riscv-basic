@@ -261,7 +261,7 @@ pub fn decode_info(body: &[u8]) -> Option<Info> {
 }
 
 /// The ring transport (SIO3): what both sides agree on. The VMO holds the submission ring at byte 0, the completion ring at
-/// [`ring::CQ_OFFSET`] (both `kcore::ring` single-producer shapes of [`ring::ENTRIES`] records) and the data at [`ring::DATA_OFFSET`].
+/// [`ring::CQ_OFFSET`] (both `kshared::ring` single-producer shapes of [`ring::ENTRIES`] records) and the data at [`ring::DATA_OFFSET`].
 /// The client has at most [`ring::ENTRIES`] requests outstanding, so the completion ring of an honest client never fills. Completions
 /// may come in any order; the `id` says which request.
 pub mod ring {

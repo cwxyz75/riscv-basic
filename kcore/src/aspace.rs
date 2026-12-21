@@ -15,7 +15,7 @@ use crate::frame::{Pfn, PAGE_SIZE};
 use crate::job::{JobId, JobsAt, Resource};
 pub use crate::pagemap::PageState;
 use crate::pagemap::{Entry, PageMap};
-use crate::pagetable::{MapError, PageTable, PageTableFormat, Perms, PhysMem, Sv39};
+use crate::pagetable::{MapError, PageTable, PageTableFormat, Perms, PermsCheck, PhysMem, Sv39};
 use crate::vmofam::Sec;
 use crate::Mm;
 use falloc::Reserved;

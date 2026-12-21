@@ -9,6 +9,7 @@ proto = { path = "../proto" }
 falloc = { path = "../falloc" }
 svc = { path = "../svc" }
 kcore = { path = "../kcore" }
+kshared = { path = "../kshared" }
 pcicore = { path = "../pcicore" }
 virtio = { path = "../virtio" }
 oslibc = { path = "../libc" }

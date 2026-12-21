@@ -2554,7 +2554,7 @@ extern "C" fn covered_starter(_: usize) -> ! {
 }
 
 /// One round with a process started while its exception channel is installed: its first thread's fault reaches the channel.
-fn covered_start_round(image: &kcore::elf::Image, bytes: &[u8]) -> Outcome {
+fn covered_start_round(image: &kshared::elf::Image, bytes: &[u8]) -> Outcome {
     let p = proc_create()?;
     let (entry, stack_top) =
         rt::spawn::map_image(p, image, bytes, 0).map_err(|_| detail("map the image"))?;
@@ -2604,7 +2604,7 @@ fn a_thread_spawned_during_a_process_channel_install_is_covered() -> Outcome {
     let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
     let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
     let parsed =
-        kcore::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
+        kshared::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     for _ in 0..ROUNDS {
         covered_spawn_round()?;
         covered_start_round(&parsed, &bytes)?;
@@ -12380,7 +12380,7 @@ fn launch_image_with(
     let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
     let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
     let parsed =
-        kcore::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
+        kshared::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     let proc = if job == 0 {
         proc_create()?
     } else {
@@ -15925,7 +15925,7 @@ fn a_fork_with_100000_handles_works() -> Outcome {
     let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
     let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
     let parsed =
-        kcore::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
+        kshared::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     let t = proc_create()?;
     let (entry, stack_top) = rt::spawn::map_image(t, &parsed, &bytes, 0)
         .map_err(|_| detail("map the image into the clone"))?;
@@ -33578,7 +33578,7 @@ fn programs_are_refused_unless_their_abi_fits() -> Outcome {
     };
     let before = counts()?;
     let parsed =
-        kcore::elf::parse(&image).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
+        kshared::elf::parse(&image).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     // (the patched fields: the major word at 20 of the note, the minor word at 24, the type at 8)
     for (what, field, bytes) in [
         ("major + 1", 20usize, major.wrapping_add(1).to_le_bytes()),
@@ -42658,7 +42658,7 @@ static SUM: AtomicU64 = AtomicU64::new(0);
 static COUNT: AtomicU32 = AtomicU32::new(0);
 const ITEMS: u64 = 2500;
 
-// ---- rt::ring (SIO1): the VMO mapping and the two doorbells, which only the machine shows (the protocol is kcore::ring's host tests) ----
+// ---- rt::ring (SIO1): the VMO mapping and the two doorbells, which only the machine shows (the protocol is kshared::ring's host tests) ----
 
 use rt::ring::{self, Bell, Consumer, FutexBell, Mapping, PortBell, Producer, Shape};
 
@@ -55343,7 +55343,7 @@ fn a_cloned_shared_region_shares_its_futex() -> Outcome {
     let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
     let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
     let parsed =
-        kcore::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
+        kshared::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     let (v, base) = shared_page()?;
     let t = proc_create()?;
     // (KLIM4: the clone comes first. The image of a static-PIE and its 8 MiB stack are placed in the child by the kernel, which under `aslr=off` takes the
@@ -56961,7 +56961,7 @@ fn image_footprint(image: rt::spawn::ImageRef) -> Result<u64, Detail> {
     let src = rt::spawn::VmoSource::new(image.vmo, image.offset, image.len)
         .ok_or_else(|| detail("read the image"))?;
     let parsed =
-        kcore::elf::parse_source(&src).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
+        kshared::elf::parse_source(&src).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     let mut pages = abi::user::STACK_COMMIT_INITIAL;
     for seg in &parsed.segments {
         let (first, end) = seg.pages();
@@ -60680,7 +60680,7 @@ fn a_cloned_process_is_started_with_no_bootstrap_and_holds_its_parents_handle_va
     let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
     let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
     let parsed =
-        kcore::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
+        kshared::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
     let t = proc_create()?;
     let (entry, stack_top) = rt::spawn::map_image(t, &parsed, &bytes, 0)
         .map_err(|_| detail("map the image into the clone"))?;

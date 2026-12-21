@@ -1,9 +1,9 @@
-//! AC1b: `kcore::elf::abi_note` reads the ABI version pair from a program's `PT_NOTE`. Hand-built images for the accepted note and every way a note
+//! AC1b: `kshared::elf::abi_note` reads the ABI version pair from a program's `PT_NOTE`. Hand-built images for the accepted note and every way a note
 //! can be wrong, and a mutation fuzz showing it never panics (INVARIANTS M7).
 mod common;
 use abi::version::{self, note, NOTE_BYTES};
 use common::{Rng, SEEDS};
-use kcore::elf::*;
+use kshared::elf::*;
 
 /// One program header: type, flags, file offset, file size.
 struct Ph(u32, u32, u64, u64);
@@ -359,4 +359,35 @@ fn note_segments_that_overlap_are_refused() {
         .collect();
     let b = image(&phs, &notes);
     assert!(matches!(abi_note(&b), Err(NoteError::Malformed)));
+}
+
+// ---- FA3: the note reader's one allocation (its window) is refused: `NoteError::NoMemory`, and `abi_fits` is then false ----
+
+#[global_allocator]
+static ALLOC: failalloc::Failing = failalloc::Failing;
+
+#[test]
+fn a_refused_window_is_no_memory_and_does_not_fit() {
+    let img = with_notes(&note(version::MAJOR, version::MINOR));
+    assert_eq!(abi_note(&img), Ok((version::MAJOR, version::MINOR)));
+    let s = failalloc::sweep(
+        || (),
+        |_| abi_note(&img),
+        |_| (),
+        |n, _, _, e| {
+            assert_eq!(
+                *e,
+                NoteError::NoMemory,
+                "allocation {n}: a refusal is NoMemory"
+            )
+        },
+    );
+    assert!(s.refusals > 0 && s.points >= 1, "{s:?}");
+    failalloc::start(1);
+    failalloc::arm();
+    let fits = abi_fits(&img, (version::MAJOR, version::MINOR));
+    failalloc::disarm();
+    failalloc::start(0);
+    assert!(!fits, "a program whose note could not be read does not fit");
+    assert!(abi_fits(&img, (version::MAJOR, version::MINOR)));
 }

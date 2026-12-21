@@ -18,7 +18,7 @@
 //! **The ring** (SIO3): a client that attaches (`OP_ATTACH`) gives two events and gets back a VMO holding a submission ring, a completion ring and
 //! its data (OD380, OD383). Its submissions are served in order, a ring's worth at a time between the channels; the data is
 //! copied between the ring's VMO and the data buffer. A ring lends this process no priority. Nothing in the VMO is trusted
-//! (`kcore::ring`, `blk::ring::Entry::judge`): a ring that breaks the protocol ends its connection. **The VMO is this process's own** (OD383):
+//! (`kshared::ring`, `blk::ring::Entry::judge`): a ring that breaks the protocol ends its connection. **The VMO is this process's own** (OD383):
 //! made and committed here, charged to the driver's job, and handed to the client without RESIZE, so nothing the client can do takes a page from
 //! under this process or makes a touch of one wait (a client's own VMO could have been a pager's, or a child of one). A new one is made at every
 //! attach, so that a holder of an earlier one sees nothing of the next; a connection attaches `blk::MAX_ATTACHES` times at most.
