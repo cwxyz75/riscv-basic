@@ -57,7 +57,10 @@ def check_quota_session(s):
     ipc = re.findall(rb'"ipchog: queued (\d+) KiB","ipchog: made (\d+) events"' , text)
     if len(ipc) != 2 or ipc[0] != ipc[1] or not 1 <= int(ipc[0][0]) <= 4096 or int(ipc[0][1]) < 1:
         fail(s, f"ipchog: wanted the same queued and event figures twice, queued at no more than 4096 KiB, got {ipc}")
-    if text.count(b"alice's secret") != 2:
+    pf = re.findall(rb'procfd: refused at (\d+) \S+: Disk quota exceeded', text)
+    if len(pf) != 1 or not 2 <= int(pf[0]) <= 300:
+        fail(s, f"procfd: wanted one program refused by its /proc account with the quota message at 2 to 300 files, got {pf} in {text[-400:]!r}")
+    if text.count(b"alice's secret") != 3:
         fail(s, "a pipeline did not work right after ipchog")
 
 
