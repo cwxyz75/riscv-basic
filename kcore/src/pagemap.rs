@@ -1012,6 +1012,11 @@ impl PageMap {
         (runs.written, runs.total)
     }
 
+    /// Is any page in transit (written back and not yet confirmed)? A walk of the leaves; never allocates.
+    pub fn has_transit(&self) -> bool {
+        self.leaves.values().any(|l| l.transit != 0)
+    }
+
     /// The first run of dirty pages (not those in transit) inside `first .. end`, as (first page, pages), stopping at the end of that run: the cost is
     /// the leaves up to it, not the whole window (the notice to a pager). Never allocates.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: first < end, so end - 1 does not wrap; a run lies inside the window

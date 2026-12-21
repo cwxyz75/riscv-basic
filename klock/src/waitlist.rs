@@ -13,6 +13,7 @@
 //! The model checks are `tests/waitlist.rs` (loom; and Miri on the host: a node freed as soon as its owner sees its result).
 use core::marker::PhantomData;
 use core::ptr::NonNull;
+use kcore::dirty::{DQueue, DirtyWaiter};
 use kcore::fence::{FenceSleeper, Sleepers};
 use kcore::hold::{HoldWaiter, Queue};
 use kcore::pager::{Field, ListNode, PagerIndex, WaitHead, WaitNode, Waiters};
@@ -119,6 +120,24 @@ impl<'h, N: ListNode> WaitList<'h, N> {
         self.head.first = a;
     }
 
+    /// Link `id` (on no list) as the first, in a list that keeps its last node too (`link_back` and this are both used: the dirty waiters of STR6).
+    pub fn link_first(&mut self, id: NodeRef<N>) {
+        let a = id.as_ptr().expose_provenance();
+        let first = self.head.first;
+        {
+            let n = self.at(id);
+            debug_assert!(!n.is_linked(), "a node linked twice");
+            n.set_prev(0);
+            n.set_next(first);
+            n.set_linked(true);
+        }
+        match Self::from_addr(first) {
+            Some(f) => self.at(f).set_prev(a),
+            None => self.head.last = a,
+        }
+        self.head.first = a;
+    }
+
     /// Unlink `id` (linked on this list).
     pub fn unlink_node(&mut self, id: NodeRef<N>) {
         let (prev, next) = {
@@ -169,6 +188,41 @@ impl Queue for WaitList<'_, HoldWaiter> {
 
     fn abolish(&mut self, id: Self::Id) {
         self.at(id).set_gone();
+    }
+}
+
+/// The writers waiting at a job's level (STR6, `kcore::dirty`): first come first served, a writer woken that finds the room taken relinked at the front. The head is the job's own
+/// (`JobBody::dirty_waiters`), under the job's lock.
+impl DQueue for WaitList<'_, DirtyWaiter> {
+    type Id = NodeRef<DirtyWaiter>;
+
+    fn first(&self) -> Option<Self::Id> {
+        self.head_node()
+    }
+
+    fn who(&self, id: Self::Id) -> Tid {
+        self.at(id).tid()
+    }
+
+    fn link_back(&mut self, id: Self::Id) {
+        WaitList::link_back(self, id);
+    }
+
+    fn link_front(&mut self, id: Self::Id) {
+        self.link_first(id);
+    }
+
+    fn unlink(&mut self, id: Self::Id) {
+        self.unlink_node(id);
+    }
+
+    fn linked(&self, id: Self::Id) -> bool {
+        self.at(id).is_linked()
+    }
+
+    fn mark_woken(&mut self, id: Self::Id) {
+        // (the last touch: the waiter may free the node as soon as it reads this)
+        self.at(id).set_woken();
     }
 }
 

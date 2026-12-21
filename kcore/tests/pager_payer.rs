@@ -178,6 +178,23 @@ fn check(w: &W, t: &Table, ctx: &str) {
         let want = t.values().filter(|&&x| x == j).count() as u64;
         assert_eq!(w.pages(j), want, "{ctx}: job {j} pays for its pages");
     }
+    // (STR6: the count of pages a writer pays for, per job and in the root above them, and the entry of the VMO that holds them)
+    for j in 1..3 {
+        let want = t.values().filter(|&&x| x == j).count() as u64;
+        assert_eq!(w.jobs.dirty_paid(w.who[j]), want, "{ctx}: job {j}'s count");
+        let held: u64 = w.jobs.dirty_entries(w.who[j]).iter().map(|e| e.1).sum();
+        assert_eq!(held, want, "{ctx}: job {j}'s entries");
+    }
+    assert_eq!(
+        w.jobs.dirty_paid(w.who[0]),
+        0,
+        "{ctx}: the server's own pages are no count"
+    );
+    assert_eq!(
+        w.jobs.dirty_paid(JobId::ROOT),
+        t.values().filter(|&&x| x != 0).count() as u64,
+        "{ctx}: the root's count is the sum"
+    );
     let present = (0..w.end().max(1) + 8)
         .filter(|&p| w.state(p).is_some())
         .count();
@@ -623,4 +640,91 @@ fn a_write_refused_at_its_second_run_leaves_the_ledger_as_it_was() {
     assert_eq!((w.pages(0), w.pages(1), w.bytes(1)), before);
     assert_eq!(w.vmos.payer_counts(w.pv.id), Some((0, 0)));
     assert_eq!(w.vmos.payer_of(w.pv.id, 0), Some(w.who[0]));
+}
+
+/// STR6: the count of a job's dirty pages moves with the pages (a write, a writeback, a cut), the entry of the VMO goes with the last page, and the "has dirty" list of the parent follows the count.
+#[test]
+fn the_dirty_count_follows_the_pages_and_the_entry_goes_with_the_last() {
+    let mut w = clean_file([Limits::UNLIMITED; 3], 4);
+    assert_eq!(w.jobs.dirty_paid(JobId::ROOT), 0);
+    assert_eq!(w.jobs.dirty_pick(JobId::ROOT), None);
+    w.put(1, Some(0), &[1]).unwrap();
+    w.put(2, Some(PAGE), &[1]).unwrap();
+    w.put(2, Some(2 * PAGE), &[1]).unwrap();
+    assert_eq!(
+        (w.jobs.dirty_paid(w.who[1]), w.jobs.dirty_paid(w.who[2])),
+        (1, 2)
+    );
+    assert_eq!(w.jobs.dirty_paid(JobId::ROOT), 3);
+    // a wait at the root finds a VMO below it, in either sibling
+    let (place, uid) = w
+        .jobs
+        .dirty_pick(JobId::ROOT)
+        .expect("pages below the root");
+    assert_eq!(place, w.pv.id);
+    assert!(uid != 0);
+    assert!(
+        w.jobs.dirty_pick(w.who[0]).is_none(),
+        "the server has none under it"
+    );
+    assert_eq!(w.jobs.dirty_pick(w.who[1]).map(|x| x.0), Some(w.pv.id));
+    // written back: the pages go back to the server, the counts and entries go, the parent's list drops them
+    w.writeback();
+    for j in 0..3 {
+        assert_eq!(
+            w.jobs.dirty_paid(w.who[j]),
+            0,
+            "job {j} after the writeback"
+        );
+        assert!(
+            w.jobs.dirty_entries(w.who[j]).is_empty(),
+            "no entry left for {j}"
+        );
+    }
+    assert_eq!(w.jobs.dirty_paid(JobId::ROOT), 0);
+    assert_eq!(
+        w.jobs.dirty_pick(JobId::ROOT),
+        None,
+        "the has-dirty list is empty"
+    );
+}
+
+/// STR6: a writer refused at a job's limit is told which job refused (`Jobs::take_refusal`), whether that is its own job or one above it, and a descent from that job finds the dirty pages of a sibling
+/// below it; with none below it, the descent finds nothing (the write then fails at once).
+#[test]
+fn a_refusal_names_the_level_and_the_descent_finds_a_sibling_subtree() {
+    let mut w = clean_file([Limits::UNLIMITED; 3], 4);
+    w.put(2, Some(0), &[1]).unwrap();
+    // the root has room for what is charged now and no more: writer 1's new page is refused at the root
+    let now = w.jobs.usage(JobId::ROOT).unwrap().get(Resource::Pages);
+    w.jobs
+        .set_limits(
+            JobId::ROOT,
+            Limits {
+                pages: now,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    let _ = w.jobs.take_refusal();
+    assert_eq!(w.put(1, None, &[1; 100]), Err(VmoError::Quota));
+    assert_eq!(w.jobs.take_refusal(), Some(JobId::ROOT));
+    assert_eq!(w.jobs.take_refusal(), None, "taken once");
+    // the dirty page of the sibling is what a wait at the root asks to have written
+    assert_eq!(w.jobs.dirty_pick(JobId::ROOT).map(|x| x.0), Some(w.pv.id));
+    // and its own limit: refused at its own job
+    w.jobs.set_limits(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    w.jobs
+        .set_limits(
+            w.who[1],
+            Limits {
+                pages: 0,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    assert_eq!(w.put(1, Some(PAGE), &[1]), Err(VmoError::Quota));
+    assert_eq!(w.jobs.take_refusal(), Some(w.who[1]));
+    assert_eq!(w.jobs.dirty_pick(w.who[1]), None, "nothing dirty below it");
+    assert_eq!(w.jobs.dirty_paid(w.who[1]), 0);
 }

@@ -1644,6 +1644,8 @@ pub mod syscall {
         PAGER_REVOKE = 28,
         /// `pager_fail_grant(pager, vmo, offset, length, status)` (STR2, ABI 27.3): the stream writes waiting for a grant over the range fail with `status` (`pager_fail`'s twin for the other kind of wait; `pager_fail` ignores its sixth register as it always did).
         PAGER_FAIL_GRANT = 29,
+        /// `pager_fail_writeback(pager, vmo, offset, length, status)` (STR6, ABI 27.8): the pager cannot write these pages back for good (the disk is gone): the stream writes waiting for pages of the VMO to be written back (a job at its limit waits for its own dirty pages: `stream_writev`) fail with `status`. `pager_writeback_fail`'s twin for a failure that will not pass.
+        PAGER_FAIL_WRITEBACK = 19,
         SOCKET_CREATE = 70,
         SOCKET_WRITE = 71,
         SOCKET_READ = 72,

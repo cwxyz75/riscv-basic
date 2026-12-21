@@ -53,6 +53,7 @@ pub use falloc::fbox;
 pub use kshared::elf;
 pub use kshared::ring;
 pub use kshared::usync;
+pub mod dirty;
 pub mod fcache;
 pub mod fdt;
 pub mod fence;

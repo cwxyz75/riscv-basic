@@ -30,7 +30,7 @@ use kcore::ipc::{self, KObj, Kobjs, Quota};
 #[allow(unused_imports)]
 use kcore::job::JobsAt;
 use kcore::object::{ObjId, Registry};
-use kcore::pager::{Outcome, PagerIndex, WaitNode, Woken, BATCH, GRANT_KEY};
+use kcore::pager::{Outcome, PagerIndex, WaitNode, Woken, BATCH, GRANT_KEY, WRITEBACK_KEY};
 use kcore::pagetable::PhysMem;
 use kcore::sched::Tid;
 use kcore::vmofam::MemAccess;
@@ -877,7 +877,8 @@ fn fail_range<M: PhysMem>(
     // (the handles first, whatever the kind: the documented order)
     range_handles(caller, a)?;
     match a[5] {
-        0 | abi::pager::READ => range(caller, mem, a),
+        // (STR6: a write-back's failure names the pages the pager could not write: the range of a read's)
+        0 | abi::pager::READ | abi::pager::WRITEBACK => range(caller, mem, a),
         abi::pager::GRANT => grant_range(caller, mem, a),
         _ => Err(Status::InvalidArgs),
     }
@@ -896,6 +897,12 @@ pub fn pager_fail_check<M: PhysMem>(
         GRANT_KEY
     } else {
         0
+    };
+    // (STR6: a permanent failure of a write-back ends the waits of the writers that asked for it, all of the VMO's: one key, whatever the range)
+    let (first, count, base) = if a[5] == abi::pager::WRITEBACK {
+        (0, 1, WRITEBACK_KEY)
+    } else {
+        (first, count, base)
     };
     // (a failure the reader can act on: not OK, and not one of the codes that mean "try again" or "stopped by the caller")
     let status = i32::try_from(a[4] as i64)
@@ -1650,6 +1657,9 @@ fn flush_step<M: PhysMem, E: Env + ?Sized>(
     if page >= GRANT_KEY {
         return grant_step(env, mem, p, (vmo, page), run);
     }
+    if page >= WRITEBACK_KEY {
+        return writeback_step(env, mem, p, (vmo, page));
+    }
     read_step(env, mem, p, (vmo, page), run)
 }
 
@@ -1717,6 +1727,82 @@ fn grant_step<M: PhysMem, E: Env + ?Sized>(
         key: (vmo, page),
         area_idx: None,
     }
+}
+
+/// The step of `flush_step` for a claimed request of a writer's wait for **write-back** (STR6): the message is `(key, byte offset, byte length, WRITEBACK, 0)` for the VMO's first dirty run, the
+/// request a pager's dirty notice is. A VMO that is gone, or has no dirty page now (the pager wrote them meanwhile), needs nothing: the request is dropped as if written, and the writer's
+/// wait ends with the credits of the pages coming back. A frame of its own (KT13).
+#[inline(never)]
+fn writeback_step<M: PhysMem, E: Env + ?Sized>(
+    env: &E,
+    mem: &mut dyn MemAccess<M>,
+    p: &mut ipc::PagerObj,
+    (vmo, page): (kcore::aspace::VmoRef, u64),
+) -> FlushStep {
+    let f = mem.fam(vmo);
+    let ask = f.vmos.writeback_ask(vmo.id);
+    let key = f.vmos.pager_of(vmo.id).map(|t| t.1);
+    if let (Some(kcore::aspace::WbAsk::Dirty(first, pages)), Some(key)) = (ask, key) {
+        let msg = request_bytes([
+            key,
+            first.saturating_mul(4096),
+            pages.saturating_mul(4096),
+            abi::pager::WRITEBACK,
+            0,
+        ]);
+        return FlushStep::Write {
+            end: p.end_obj,
+            msg,
+            key: (vmo, page),
+            area_idx: None,
+        };
+    }
+    env.list(&mut p.waiters, &mut |w| {
+        let _ = kcore::pager::claim_done(w, (vmo, page), true);
+    });
+    FlushStep::Again
+}
+
+/// The pager of file VMO `vmo` (its number and its object) for a writer's wait for write-back (STR6): `None` when no pager is named or its object is gone.
+pub fn writeback_object<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    vmo: kcore::aspace::VmoRef,
+) -> Option<(u32, ObjId)> {
+    let g = mem.fam(vmo).vmos.pager_of(vmo.id);
+    mem.end();
+    let (p, _, obj) = g?;
+    Some((u32::try_from(p).ok()?, obj?))
+}
+
+/// A writer is about to wait for pages of VMO `need.vmo` to be written back (STR6): **in one hold of the pager's `OBJ`** (as [`grant_wait_begin`]) the pager's life, what a write-back of the VMO has to
+/// give (its dirty pages, or pages in transit that are on their way back: read in a section of the family, which comes after `OBJ`) and the link, in the pager's one index under the key
+/// `WRITEBACK_KEY` (once per VMO: the first waiter carries its request, which a full channel does not lose). `Present`: **the VMO has nothing dirty or in transit** (or is gone): a write-back
+/// has nothing to give back, and the writer does not wait for one. The caller flushes after a `Linked`.
+pub fn writeback_wait_begin<M: PhysMem, E: Env + ?Sized>(
+    env: &E,
+    mem: &mut dyn MemAccess<M>,
+    node: &WaitNode,
+    need: PagerNeed,
+    obj: ObjId,
+) -> Begin {
+    let r = ipc::with_pager(env.reg(), obj, |p| {
+        if !p.alive || p.id != u64::from(need.pager) {
+            return Begin::Failed(Status::PeerClosed);
+        }
+        if p.area.is_some() {
+            return Begin::Failed(Status::BadState);
+        }
+        let ask = mem.fam(need.vmo).vmos.writeback_ask(need.vmo.id);
+        mem.end();
+        if matches!(ask, None | Some(kcore::aspace::WbAsk::Nothing)) {
+            return Begin::Present;
+        }
+        env.list(&mut p.waiters, &mut |w| {
+            let _ = kcore::pager::link(w, WaitIndex::id_of(node));
+        });
+        Begin::Linked
+    });
+    r.unwrap_or(Begin::Failed(Status::PeerClosed))
 }
 
 /// A swap area's step of `pager_flush` (T324), under its pager's `OBJ`: the oldest window request not written is claimed for the write (lowest window page

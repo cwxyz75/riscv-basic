@@ -49,6 +49,7 @@ fn mem_pager_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Reply 
         nr::PAGER_SUPPLY => pager_supply_call(cx, a),
         nr::PAGER_FAIL => pager_fail_call(cx, a, 0),
         nr::PAGER_FAIL_GRANT => pager_fail_call(cx, a, abi::pager::GRANT),
+        nr::PAGER_FAIL_WRITEBACK => pager_fail_call(cx, a, abi::pager::WRITEBACK),
         nr::PAGER_ATTACH_GRANTS | nr::PAGER_REVOKE => pager_grant_word_call(cx, n, a),
         nr::PAGER_GRANT => pager_grant_call(cx, a),
         nr::SWAP_ATTACH => swap_attach_call(cx, a),

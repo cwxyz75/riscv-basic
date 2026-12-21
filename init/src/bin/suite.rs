@@ -69030,6 +69030,26 @@ pub fn app_main() -> i32 {
             stream_tests::a_store_through_a_mapping_is_paid_by_the_storing_job,
         ),
         (
+            "a_writer_of_file_b_waits_for_file_a_under_another_pager",
+            stream_tests::a_writer_of_file_b_waits_for_file_a_under_another_pager,
+        ),
+        (
+            "a_writer_at_its_limit_continues_when_its_pages_are_written",
+            stream_tests::a_writer_at_its_limit_continues_when_its_pages_are_written,
+        ),
+        (
+            "a_writer_at_its_limit_with_nothing_dirty_fails_at_once",
+            stream_tests::a_writer_at_its_limit_with_nothing_dirty_fails_at_once,
+        ),
+        (
+            "a_writer_at_its_limit_does_not_hold_up_another_jobs_append",
+            stream_tests::a_writer_at_its_limit_does_not_hold_up_another_jobs_append,
+        ),
+        (
+            "a_failed_disk_ends_the_wait",
+            stream_tests::a_failed_disk_ends_the_wait,
+        ),
+        (
             "a_grant_ahead_of_many_pages_is_one_call_and_lets_writes_through",
             stream_tests::a_grant_ahead_of_many_pages_is_one_call_and_lets_writes_through,
         ),
