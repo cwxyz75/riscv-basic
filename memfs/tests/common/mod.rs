@@ -13,6 +13,8 @@ pub struct Vmo {
     /// The content size and the pager key of a VMO that streams are made over (`attach_stream`).
     pub content: Option<usize>,
     pub key: Option<u64>,
+    /// The file's maker is claimed (`claim_stream`: `vmo_create_maker`, STR15): once, and a size alone does not claim.
+    pub maker: bool,
 }
 
 #[derive(Default)]
@@ -25,6 +27,10 @@ pub struct Fake {
     pub commits: usize,
     /// A child of the VMOs exists (T326): a growth is fine, a shrink is refused.
     pub has_child: bool,
+    /// The next this many `claim_stream` calls are refused (the kernel refuses the claim or the bind), after step one has attached its grants.
+    pub fail_claims: usize,
+    /// `claim_stream` calls made.
+    pub claims: usize,
 }
 
 impl Fake {
@@ -50,6 +56,7 @@ impl Vmos for Fake {
             pages: (0..bytes / PAGE).map(|_| None).collect(),
             content: None,
             key: None,
+            maker: false,
         }));
         Ok(self.vmos.len() - 1)
     }
@@ -140,6 +147,19 @@ impl Vmos for Fake {
         assert!(len <= vmo.size, "a content size past the VMO");
         vmo.content = Some(len);
         vmo.key = Some(key);
+        Ok(())
+    }
+
+    fn claim_stream(&mut self, v: &mut usize, _key: u64) -> Result<(), StoreError> {
+        self.claims += 1;
+        if self.fail_claims > 0 {
+            self.fail_claims -= 1;
+            return Err(StoreError::NoMemory);
+        }
+        let vmo = self.vmos[*v].as_mut().expect("a closed VMO");
+        assert!(vmo.content.is_some(), "claimed before its size");
+        assert!(!vmo.maker, "claimed twice");
+        vmo.maker = true;
         Ok(())
     }
 

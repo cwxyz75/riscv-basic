@@ -228,7 +228,7 @@ pub(super) fn destroyed(obj: ipc::KObj) {
 fn destroyed_other(obj: ipc::KObj) {
     match obj {
         // the object's reference on its VMO goes; a region that still maps it keeps it alive (L15)
-        ipc::KObj::Vmo(id, flags) => crate::vmofam::release_vmo_object(id, flags),
+        ipc::KObj::Vmo(id, flags) => crate::vmofam::release_vmo_object(id, flags, None),
         // (a kill cannot be refused, and allocates nothing: an unstarted process's teardown has its sweep's room from `process_create`, T257)
         ipc::KObj::Process(p) if p.kill_on_close && !p.terminated => request_kill(p.pid, -2000),
         // the last handle of a device domain (IOMMU-SPEC 4.5): its destruction begins (6.3 step 1, under `IOMMU`) and is completed

@@ -33,6 +33,9 @@ fault-dirty-defer-drop = []
 fault-holders-no-recheck = []
 # STR7's second negative control (`holders_loom`, must fail with it): a holder derived from a view is added without looking at the count, so it can raise the count from 0 with no settle.
 fault-holders-derived-unchecked = []
+# STR15's negative controls: `holders_loom` must fail with the first (a claim that raises the level without reading the count); `vmofamily_model` must fail with the second (an unclaim that clears the note's bit: two notes for one file).
+fault-holders-claim-no-read = []
+fault-holders-unclaim-clears-pending = []
 # STR2's negative control (`grant_loom`, loom and shuttle, must fail with it): a writer waiting for a grant looks at the file's limit in one hold of the pager's lock and links in another (a
 # grant that raised the limit and ended the waits between the two leaves it linked for ever: a lost wake).
 fault-grant-link-after-check = []

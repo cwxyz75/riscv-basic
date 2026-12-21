@@ -344,3 +344,52 @@ fn a_streamed_file_has_its_vmo_from_the_open_and_its_content_size_follows_the_le
     fs.unlink(ROOT, b"f").unwrap();
     assert_eq!(fs.store().vmos.live(), 0);
 }
+
+/// STR15 (a review finding): a claim that fails after the grants were attached (the kernel refuses the maker or the bind) leaves the file openable. The grants are attached once, the claim is made again at the
+/// next open and then once only, and the failure of a VMO the open itself made closes it and leaves nothing for the retry to trip over.
+#[test]
+fn a_failed_claim_is_retried_at_the_next_open_with_the_grants_attached_once() {
+    let mut fs = paged_fs();
+    // (a file that has a VMO already, as a `share` makes it: the open keeps it on a failure, so the retry meets what the failure left)
+    let f = file(&mut fs, b"f");
+    fs.write(f, 0, b"hello").unwrap();
+    fs.share_file(f, |st, file, len| st.share(file, len).copied())
+        .unwrap();
+    let before = fs.store().vmos.live();
+    fs.store_mut().vmos.fail_claims = 1;
+    let open = |fs: &mut PagedFs| {
+        fs.open_file(f, |st, file, len| st.open_stream(file, len, 77).map(|_| ()))
+    };
+    assert!(open(&mut fs).is_err(), "the claim is refused");
+    assert_eq!(fs.store().vmos.live(), before, "the file keeps its VMO");
+    assert_eq!(fs.store().vmos.claims, 1);
+    // the retry: the grants are not attached again (the fake panics on a second attach), the claim is made and holds
+    open(&mut fs).unwrap();
+    assert_eq!(fs.store().vmos.claims, 2);
+    let mut claimed = 0;
+    fs.for_each_file(|_, _, file| {
+        let h = fs.store().vmo(file).unwrap();
+        claimed += usize::from(fs.store().vmos.vmos[*h].as_ref().unwrap().maker);
+    });
+    assert_eq!(claimed, 1, "one maker");
+    // streamed: a third open claims nothing more
+    open(&mut fs).unwrap();
+    assert_eq!(fs.store().vmos.claims, 2);
+
+    // a file whose VMO the open makes: a refusal closes it, and the retry makes a new one and attaches its grants afresh
+    let g = file(&mut fs, b"g");
+    let live = fs.store().vmos.live();
+    fs.store_mut().vmos.fail_claims = 1;
+    let open_g = |fs: &mut PagedFs| {
+        fs.open_file(g, |st, file, len| st.open_stream(file, len, 78).map(|_| ()))
+    };
+    assert!(open_g(&mut fs).is_err());
+    assert_eq!(
+        fs.store().vmos.live(),
+        live,
+        "the VMO the open made is closed"
+    );
+    open_g(&mut fs).unwrap();
+    assert_eq!(fs.store().vmos.live(), live + 1);
+    check_paged_invariants(&fs, "retried claim");
+}

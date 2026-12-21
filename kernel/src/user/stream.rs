@@ -1245,7 +1245,7 @@ fn read_chunk(
 /// old end's that is out on swap waited for between. A frame of its own (KT13).
 #[inline(never)]
 pub(super) fn set_size_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
-    let (id, obj, flags) = {
+    let id = {
         let (objs, caller) = cx.split();
         let was = irq::save_and_disable();
         let r = {
@@ -1267,11 +1267,8 @@ pub(super) fn set_size_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply 
     }
     crate::vmofam::release_vmo(id);
     match r {
-        Ok(()) => {
-            // (STR7: the first size an object that is not a view sets makes it the maker of the file, which carries NO_HOLDERS)
-            super::calls::claim_maker_call(cx, (id, obj, flags));
-            Ok((None, None))
-        }
+        // (STR15: a size claims nothing: the maker is claimed by `pager_create_vmo` with FILE and `vmo_create_maker`)
+        Ok(()) => Ok((None, None)),
         Err(e) => bad(e),
     }
 }
