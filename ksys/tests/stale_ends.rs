@@ -162,6 +162,10 @@ fn a_clone_attach_releases_the_childs_reference_when_the_source_went() {
     let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
     ksys::attach_clone_child(&mut mem, ch, &region);
     drop(mem);
+    assert!(
+        !vmos.is_file_copy(ch.id),
+        "a clone of a region that no File made is no copy of a file"
+    );
     assert_eq!(
         vmos.totals().live,
         live - 1,
@@ -210,4 +214,42 @@ fn a_released_root_stays_addressable_while_a_node_below_it_lives() {
         None,
         "with its last child gone the root goes: nothing is below it"
     );
+}
+
+/// STR24 (review N2): a SNAPSHOT clone of a region made through a File (`viewed`) is marked as a copy of the file (`FB_COPY`), so its mappings are passed over by the stranger look as a File's are.
+#[test]
+fn a_clone_of_a_viewed_region_is_made_through_a_file() {
+    let (mut mm, mut vmos, mut jobs) = (mm(), Vmos::new(), Jobs::new());
+    let src = vmos.create(&mut jobs, 4);
+    vmos.write(&mut mm, &mut jobs, src.id, 0, &[1]).unwrap();
+    vmos.reserve_n(2).unwrap();
+    let ch = vmos
+        .child_prepare_as(
+            &mut jobs,
+            src.id,
+            0,
+            4,
+            JobId::ROOT,
+            ChildMode::Snapshot,
+            true,
+            vmos.host_uids(2),
+        )
+        .unwrap();
+    let region = RegionInfo {
+        start: 0x4000_0000,
+        pages: 4,
+        vmo: src,
+        koid: 0,
+        vmo_page: 0,
+        perms: Perms::RW.user(),
+        max_perms: Perms::RW.user(),
+        grows: false,
+        written: false,
+        viewed: true,
+    };
+    vmos.retain(ch.id).unwrap(); // (the region's own reference)
+    let mut mem = Single::new(&mut mm, &mut vmos, &mut jobs);
+    ksys::attach_clone_child(&mut mem, ch, &region);
+    drop(mem);
+    assert!(vmos.is_file_copy(ch.id), "the clone is a copy of the file");
 }

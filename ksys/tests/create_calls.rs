@@ -2268,6 +2268,9 @@ fn a_file_is_taken_only_by_the_calls_that_name_it() {
         ),
         Err(Status::WrongType)
     );
+    // (STR24: a copy, and a copy of a copy, which no `file_create` counted, are made through a File: the kernel marks both, so a stranger's mapping of either holds no cut off)
+    assert!(r.vmos.is_file_copy(r.behind(c).0.id), "a copy");
+    assert!(r.vmos.is_file_copy(r.behind(cc).0.id), "a copy of a copy");
 }
 
 /// The documented ABI table names, for every call whose first memory argument is `vmo`, whether it is "vmo" (a VMO only) or "vmo or file" (either), and `file_copy`'s source is "file": the rows

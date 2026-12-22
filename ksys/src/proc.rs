@@ -4461,6 +4461,10 @@ pub fn attach_clone_child<M: PhysMem>(
         region.pages,
         kcore::aspace::ChildMode::Snapshot,
     );
+    // (STR24: a SNAPSHOT of a region made through a File is marked as a copy of the file, as a copy's SNAPSHOT is, so that its mappings are judged as a File's are by the stranger look. Its climb ends in the hidden node it hangs under, beside the file's own node, so a touch past the file's end through it reads the snapshot's point-in-time pages, not the PAGER exception: D27's second question)
+    if region.viewed {
+        vmos.file_copy_mark(ch.id);
+    }
     let _ = vmos.release(mm, jobs, ch.id);
     // (the fence goes up in the hold that attached the child, as `child_publish`'s)
     vmos.snapshot_fence(region.vmo.id, ch.id);

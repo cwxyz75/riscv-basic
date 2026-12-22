@@ -5952,7 +5952,7 @@ impl Vmos {
         })
     }
 
-    /// The access is through a File: a mapping made through one (`viewed`, the fault's region) or one of a private copy of a File or of a SNAPSHOT of one (the node it began at has an `out_file`).
+    /// The access is through a File: a mapping made through one (`viewed`, the fault's region) or one of a private copy of a File or of a SNAPSHOT of one (the node it began at has `FB_COPY`).
     #[inline(never)]
     fn through_file(&self, (viewed, start): (bool, u64)) -> bool {
         viewed || self.vmo(start).is_some_and(|v| v.fbits & FB_COPY != 0)

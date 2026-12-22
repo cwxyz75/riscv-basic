@@ -1629,6 +1629,11 @@ impl Vmos {
         }
     }
 
+    /// Was VMO `id` made through a File (a private copy of one, or a SNAPSHOT of a copy or of a viewed region: `FB_COPY`)?
+    pub fn is_file_copy(&self, id: u64) -> bool {
+        self.vmo(id).is_some_and(|v| v.fbits & super::FB_COPY != 0)
+    }
+
     /// A SNAPSHOT `child` of `source` was attached (T390): if `source` is counted in a file (a private copy made from a view, or a SNAPSHOT of one), the child shows the file's pages
     /// too, so it is counted in the same file with the same EXECUTE bit, in the hold that attaches it. No walk, no lock, no allocation: the copy names its file. A merge of the hidden
     /// node counts nothing and changes no count.
