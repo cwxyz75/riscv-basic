@@ -1639,12 +1639,23 @@ pub fn end_pin_probe() -> bool {
     join(tid)
 }
 
-/// A user thread's kernel stack, made before the call that creates the thread changes anything (KT9, T177: running out of stack memory is
-/// `NO_MEMORY` for `thread_spawn` and `process_start`, with nothing done). Dropping it frees the stack.
-pub struct PreparedThread(crate::kstack::KStack);
+/// A user thread's kernel stack and its spare FP and vector records, made before the call that creates the thread changes anything (KT9, T177, T388: running out
+/// of stack or register-state memory is `NO_MEMORY` for `thread_spawn` and `process_start`, with nothing done, and the thread's first use of either unit
+/// allocates nothing). Dropping it frees them.
+pub struct PreparedThread(kcore::fbox::FBox<Prepared>);
+
+/// What a `PreparedThread` holds (in a box of its own: the value is passed down the spawn's frames, KT13).
+struct Prepared {
+    stack: crate::kstack::KStack,
+    spares: crate::fp::Spares,
+}
 
 pub fn prepare_user_thread() -> Option<PreparedThread> {
-    crate::kstack::alloc_for_user().map(PreparedThread)
+    let stack = crate::kstack::alloc_for_user()?;
+    let spares = crate::fp::make_spares()?;
+    kcore::fbox::FBox::try_new(Prepared { stack, spares })
+        .ok()
+        .map(PreparedThread)
 }
 
 /// Spawn a detached thread that may run on any hart, on the stack `prepare_user_thread` made.
@@ -1655,14 +1666,19 @@ pub fn spawn_prepared(
     entry: fn(usize),
     arg: usize,
     pin: Option<usize>,
-    (clock, part): (
+    (clock, mut part): (
         kcore::cpuclock::ClockTag,
         Option<kcore::fbox::FBox<ksys::UserPart>>,
     ),
 ) -> Tid {
-    // (class N from here: the stack was the room that could be refused)
+    // (class N from here: the stack and the register-state records were the room that could be refused)
     heap::nofail(|| {
-        let mut thread = kthread_on(p.0, name, entry, arg, true);
+        let Prepared { stack, spares } = p.0.into_inner();
+        // (before the record is published, nobody else can see the part: the spares go in with no lock)
+        if let Some(part) = part.as_deref_mut() {
+            part.set_spares(spares.fp, spares.vec);
+        }
+        let mut thread = kthread_on(stack, name, entry, arg, true);
         // (TTB3, P6: the user part goes into the record **before** it is published, complete: the record is in the table with it before the thread can run)
         if part.is_some() {
             USER_PARTS.fetch_add(1, Ordering::AcqRel);

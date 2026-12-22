@@ -213,6 +213,13 @@ pub mod fp {
     pub fn thread_gone(tid: u64) {
         unimplemented!()
     }
+    pub struct Spares {
+        pub fp: kcore::fbox::FBox<kcore::fp::FpThread>,
+        pub vec: kcore::fbox::FBox<kcore::fp::VecThread>,
+    }
+    pub fn make_spares() -> Option<Spares> {
+        unimplemented!()
+    }
     pub fn vector_vlenb() -> Option<usize> {
         unimplemented!()
     }
@@ -220,12 +227,7 @@ pub mod fp {
     pub fn read_fp(t: &ksys::UThread, out: &mut alloc::vec::Vec<u8>) {
         unimplemented!()
     }
-    pub fn write_fp(
-        t: &mut ksys::UThread,
-        tid: u64,
-        job: Option<kcore::job::JobId>,
-        w: &[u64; 33],
-    ) -> bool {
+    pub fn write_fp(t: &mut ksys::UThread, tid: u64, w: &[u64; 33]) -> bool {
         unimplemented!()
     }
     pub fn vec_state_len() -> usize {
@@ -237,12 +239,7 @@ pub mod fp {
     pub fn vec_regs(bytes: &[u8]) -> Option<kcore::fp::VecRegs> {
         unimplemented!()
     }
-    pub fn write_vec(
-        t: &mut ksys::UThread,
-        tid: u64,
-        job: Option<kcore::job::JobId>,
-        regs: kcore::fp::VecRegs,
-    ) -> bool {
+    pub fn write_vec(t: &mut ksys::UThread, tid: u64, regs: &kcore::fp::VecRegs) -> bool {
         unimplemented!()
     }
     pub fn apply_written(tid: u64, frame: &mut TrapFrame, fp: bool, vec: bool) {

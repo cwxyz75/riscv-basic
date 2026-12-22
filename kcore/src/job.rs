@@ -42,6 +42,21 @@ pub const UNLIMITED: u64 = u64::MAX;
 /// Held by `ksys/tests/record_bytes.rs` (a counting allocator, with the threads pinned, the worst case of the run queue's index, T339: 4096 fails it at 32 threads, which held 5852 each since TTB2) and, on the machine, by the suite's
 /// `kernel_records_are_charged_for_what_they_hold` (T254).
 pub const THREAD_RECORD_BYTES: u64 = 6720;
+/// What a thread's FP and vector register state costs (`fp::FP_STATE_BYTES` and `fp::vec_state_bytes(vlenb)`), charged with the thread when it is made and given back
+/// when it ends, so that a thread's first use of either unit never meets a limit (T388): a job at its limit refuses the thread (QUOTA) and does not kill a thread that
+/// is already running. The machine's vector register length is known only at boot: the kernel sets this once, before the first user thread (`set_thread_state_bytes`);
+/// the host builds leave it at 0.
+static THREAD_STATE_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Set what a thread's register state is charged (boot, once, before any user thread is made).
+pub fn set_thread_state_bytes(bytes: u64) {
+    THREAD_STATE_BYTES.store(bytes, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// What a thread's register state is charged with the thread (`set_thread_state_bytes`).
+pub fn thread_state_bytes() -> u64 {
+    THREAD_STATE_BYTES.load(core::sync::atomic::Ordering::Relaxed)
+}
 /// The part of `THREAD_RECORD_BYTES` the kernel crate holds itself and the host cannot build: the thread's entry in the kernel's thread table
 /// (its record in the thread table, the thread's slot in the donation graph (TTB2) and its boxed context). `kernel/src/thread.rs` asserts at compile time that the
 /// parts fit (`klock::ttab::node_bytes`, `charged_bytes`); `ksys/tests/record_bytes.rs` adds it to what the host measures.

@@ -4,7 +4,7 @@
 //! switched on only inside `HartUnit`'s and `VecHartUnit`'s save and load, and every trap from user mode switches both off
 //! again after saving what the user left in them. A user thread starts with both off; its first FP or vector
 //! instruction traps as an illegal instruction and `first_use` enables the right unit (told apart by the instruction `stval` holds, or tried in
-//! turn when it does not). A thread's saved state and what it was charged are fields of its own record's user part (`ksys::UThread`), under its `THREAD`
+//! turn when it does not). A thread's saved state is a field of its own record's user part (`ksys::UThread`), under its `THREAD`
 //! lock (OLF2); a hart's bookkeeping is in its `PerHart`, written by that hart alone with interrupts off; the token counters are atomics. No path here
 //! takes a lock over all harts, and none holds two `THREAD` locks. A thread whose state is already in this hart's registers (the hart's *claim*, T166)
 //! returns to user mode with no lock at all, and `light_save` saves dirty state on the lock-free trap paths.
@@ -14,7 +14,6 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use kcore::fbox::FBox;
 use kcore::fp::{FpHart, FpRegs, FpThread, Fs, Held, StateUnit, Tokens, VecRegs, VecThread};
-use kcore::job::JobId;
 use ksys::{PartDir, UThread, UserPart};
 
 /// `sstatus.FS` (bits 14:13): Off 0, Initial 1, Clean 2, Dirty 3.
@@ -41,6 +40,8 @@ pub fn init_boot_hart() {
         "vlenb {n} is not a vector register length"
     );
     VLENB.store(n, core::sync::atomic::Ordering::Relaxed);
+    // (a thread's register state is paid for with the thread, so that a first use never meets a limit: T388)
+    kcore::job::set_thread_state_bytes(kcore::fp::FP_STATE_BYTES + kcore::fp::vec_state_bytes(n));
 }
 
 /// Enable `cbo.zero`, `cbo.clean`, `cbo.flush` and `cbo.inval` for user mode on this hart; the boot stops if a bit does not stick (PL3).
@@ -675,15 +676,13 @@ fn return_to_user_with(frame: &mut TrapFrame) {
 pub fn first_use(frame: &mut TrapFrame) -> bool {
     if kcore::fp::is_vector_insn(frame.stval) {
         // (a vector-FP instruction such as `vfadd.vv` is a vector instruction that is also the thread's first FP use, with the vector unit already on)
-        return match vec_first_use(frame) {
-            Some(on) => on || fp_first_use(frame),
-            None => false, // (the job is at its kernel-memory limit: the instruction faults; the FP unit is not tried)
-        };
+        return vec_first_use(frame) || fp_first_use(frame);
     }
-    fp_first_use(frame) || (frame.stval == 0 && vec_first_use(frame).unwrap_or(false))
+    fp_first_use(frame) || (frame.stval == 0 && vec_first_use(frame))
 }
 
-/// The first FP use: the record made and charged, the zero state enabled, loaded and claimed, in **one hold** of the thread's own lock (P22 of LA6).
+/// The first FP use: the spare record made with the thread becomes its state (nothing is allocated here, T388), the zero state is enabled, loaded and
+/// claimed, in **one hold** of the thread's own lock (P22 of LA6). False for a thread whose unit is on already (a real illegal instruction).
 #[inline(never)]
 fn fp_first_use(frame: &mut TrapFrame) -> bool {
     if frame.sstatus & FS_MASK != 0 {
@@ -693,90 +692,92 @@ fn fp_first_use(frame: &mut TrapFrame) -> bool {
         return false;
     };
     let tid = crate::thread::current();
-    let job = crate::user::job_of_own(part);
-    let Ok(rec) = FBox::try_new(FpThread::new()) else {
-        return false;
-    };
     let mut g = part.lock();
     let g: &mut UThread = &mut g;
     if g.fp.is_some() {
         return false;
     }
-    // (the state is the job's kernel memory: a job at its limit cannot give a thread more; the instruction then faults like any illegal one)
-    if !charge_state(&mut g.fp_charge, job, kcore::fp::FP_STATE_BYTES) {
+    let Some(mut rec) = g.fp_spare.take() else {
+        return false;
+    };
+    if !rec.enable_spare(&TOKENS) {
+        // (a spare always has its block: nothing to do but keep the record, to be freed with the thread's others, not under this lock)
+        g.fp_spare = Some(rec);
         return false;
     }
     let t = g.fp.insert(rec);
     RECORDS.fetch_add(1, Ordering::Relaxed);
-    t.enable(&TOKENS);
     return_unit(Some(&mut **t), tid, true, false, &mut HartUnit);
     frame.sstatus = (frame.sstatus & !FS_MASK) | FS_CLEAN;
     publish_bufs(g, tid);
     true
 }
 
-/// `Some(enabled)`, or `None` when the job could not be charged for the state. As `fp_first_use`.
+/// The first vector use, as `fp_first_use`.
 #[inline(never)]
-fn vec_first_use(frame: &mut TrapFrame) -> Option<bool> {
+fn vec_first_use(frame: &mut TrapFrame) -> bool {
     if frame.sstatus & VS_MASK != 0 {
-        return Some(false);
+        return false;
     }
     let Some(part) = crate::thread::own_part() else {
-        return Some(false);
+        return false;
     };
     let tid = crate::thread::current();
-    let job = crate::user::job_of_own(part);
-    let rec = FBox::try_new(VecThread::new()).ok()?;
-    let zero = VecRegs::zero(vlenb());
     let mut g = part.lock();
     let g: &mut UThread = &mut g;
     if g.vec.is_some() {
-        return Some(false);
+        return false;
     }
-    if !charge_state(&mut g.vec_charge, job, kcore::fp::vec_state_bytes(vlenb())) {
-        return None;
+    let Some(mut rec) = g.vec_spare.take() else {
+        return false;
+    };
+    if !rec.enable_spare(&VTOKENS) {
+        g.vec_spare = Some(rec);
+        return false;
     }
     let t = g.vec.insert(rec);
     RECORDS.fetch_add(1, Ordering::Relaxed);
-    t.enable_with(&VTOKENS, zero);
     return_unit(Some(&mut **t), tid, false, false, &mut VecHartUnit);
     frame.sstatus = (frame.sstatus & !VS_MASK) | VS_CLEAN;
     publish_bufs(g, tid);
-    Some(true)
-}
-
-/// Charge `bytes` of register state to the job `job` of a user thread, once (a thread already charged pays nothing more); `false` when the job is at its
-/// kernel-memory limit. Kernel threads are not charged. Under the thread's lock; the ledger's charge takes no lock (LGS3).
-///
-/// `job` is the thread's job (`None` for a kernel thread), named by the caller (KT14: this function opens no state).
-fn charge_state(book: &mut Option<(JobId, u64)>, job: Option<JobId>, bytes: u64) -> bool {
-    if book.is_some() {
-        return true;
-    }
-    let Some(job) = job else {
-        return true;
-    };
-    let mut j_g = crate::kmem::jobs();
-    let j = j_g.parts();
-    if j.jobs
-        .charge(job, kcore::job::Resource::KernelBytes, bytes)
-        .is_err()
-    {
-        return false;
-    }
-    j.jobs.retain(job);
-    *book = Some((job, bytes));
     true
 }
 
-/// Give back what `charge_state` charged.
-fn credit_state(book: Option<(JobId, u64)>) {
-    if let Some((job, bytes)) = book {
-        let mut j_g = crate::kmem::jobs();
-        let j = j_g.parts();
-        j.jobs.credit(job, kcore::job::Resource::KernelBytes, bytes);
-        j.jobs.release(job);
-    }
+/// The spare FP and vector records of a thread about to be made: each record with its block of zeroed registers, allocated now, before the call that makes the
+/// thread changes or charges anything (KT9; T388), so that the thread's first use of either unit allocates nothing. `None` when there is no memory (the call
+/// answers NO_MEMORY with nothing done). Each is a frame of its own (KT13).
+pub fn make_spares() -> Option<Spares> {
+    let fp = make_fp_spare()?;
+    let vec = make_vec_spare()?;
+    Some(Spares { fp, vec })
+}
+
+/// A thread's spare FP and vector records (`make_spares`).
+pub struct Spares {
+    pub fp: FBox<FpThread>,
+    pub vec: FBox<VecThread>,
+}
+
+#[inline(never)]
+fn make_fp_spare() -> Option<FBox<FpThread>> {
+    let block = FBox::try_new(FpRegs::ZERO).ok()?;
+    FBox::try_new(FpThread::with_spare(block)).ok()
+}
+
+#[inline(never)]
+fn make_vec_spare() -> Option<FBox<VecThread>> {
+    let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    v.try_reserve_exact(vlenb().saturating_mul(32)).ok()?;
+    v.resize(vlenb().saturating_mul(32), 0);
+    let block = FBox::try_new(VecRegs {
+        v,
+        vstart: 0,
+        vcsr: 0,
+        vl: 0,
+        vtype: 0,
+    })
+    .ok()?;
+    FBox::try_new(VecThread::with_spare(block)).ok()
 }
 
 /// A thread's FP state behind its own lock (`kcore::fp::Held`); a thread with none is an empty one.
@@ -819,20 +820,17 @@ fn take_state(tid: u64, part: &ksys::UserPart) {
     // (a claim must not outlive the state it names: `retire` drops it and takes the registers in one hold)
     let regs = kcore::fp::retire(&FpCells, &FpOf(part), tid);
     let vregs = kcore::fp::retire(&VecCells, &VecOf(part), tid);
-    let (rec, vrec, charge, vcharge) = {
+    let (rec, vrec, spares) = {
         let mut g = part.lock();
         (
             g.fp.take(),
             g.vec.take(),
-            g.fp_charge.take(),
-            g.vec_charge.take(),
+            (g.fp_spare.take(), g.vec_spare.take()),
         )
     };
     let n = usize::from(rec.is_some()) + usize::from(vrec.is_some());
     RECORDS.fetch_sub(n, Ordering::Relaxed);
-    drop((regs, vregs, rec, vrec)); // (freed with no lock held)
-    credit_state(charge);
-    credit_state(vcharge);
+    drop((regs, vregs, rec, vrec, spares)); // (freed with no lock held)
 }
 
 /// (the end-of-range boot, T261 A5) Have the FP and the vector token counters handed out their last token (`kcore::fp::Tokens::exhausted`)?
@@ -872,38 +870,34 @@ pub fn read_fp(t: &UThread, out: &mut alloc::vec::Vec<u8>) {
 /// The length of the FP state of `read_fp`: f0 to f31 and fcsr.
 pub const FP_STATE_LEN: usize = 33 * 8;
 
-/// Write the thread's FP state (the layout of `read_fp`; `fcsr` keeps its 8 defined bits). Allocates the state for a thread that has none,
-/// charged to its job. `t` is the thread's locked part (`tid`'s). The return to user mode of the thread loads the state (`apply_written`; a thread that
-/// has not run gets it at its first entry, `mark_present`). False when the job cannot be charged or there is no memory for the record.
-pub fn write_fp(t: &mut UThread, tid: u64, job: Option<JobId>, w: &[u64; 33]) -> bool {
+/// Write the thread's FP state (the layout of `read_fp`; `fcsr` keeps its 8 defined bits). Allocates nothing: a thread that has none takes the spare made with it
+/// (paid for with the thread). `t` is the thread's locked part (`tid`'s). The return to user mode of the thread loads the state (`apply_written`; a thread that
+/// has not run gets it at its first entry, `mark_present`). False only for a thread with no spare record (none is made without).
+pub fn write_fp(t: &mut UThread, tid: u64, w: &[u64; 33]) -> bool {
     debug_assert!(
         crate::lockcheck::thread_held(tid),
         "a write without the thread's lock"
     );
-    let rec = match t.fp {
-        Some(_) => None,
-        None => match FBox::try_new(FpThread::new()) {
-            Ok(rec) => Some(rec),
-            Err(_) => return false,
-        },
-    };
-    if !charge_state(&mut t.fp_charge, job, kcore::fp::FP_STATE_BYTES) {
-        return false;
-    }
-    // (the claim goes: the hart that holds the old registers loads the new ones at the thread's next return there)
-    kcore::fp::drop_claim(&FpCells, tid);
-    if let Some(rec) = rec {
+    // (the spare record made with the thread becomes the thread's: nothing is allocated, T388)
+    let made = t.fp.is_none();
+    if made {
+        let Some(rec) = t.fp_spare.take() else {
+            return false;
+        };
         t.fp = Some(rec);
         RECORDS.fetch_add(1, Ordering::Relaxed);
     }
-    if let Some(u) = t.fp.as_deref_mut() {
-        u.replace_regs_with(&TOKENS, |r| {
-            r.f.copy_from_slice(&w[..32]);
-            r.fcsr = (w[32] & 0xff) as u32;
-        });
-    }
+    // (the claim goes: the hart that holds the old registers loads the new ones at the thread's next return there)
+    kcore::fp::drop_claim(&FpCells, tid);
+    let Some(u) = t.fp.as_deref_mut() else {
+        return false;
+    };
+    let ok = u.write_regs(&TOKENS, |r| {
+        r.f.copy_from_slice(&w[..32]);
+        r.fcsr = (w[32] & 0xff) as u32;
+    });
     publish_bufs(t, tid);
-    true
+    ok
 }
 
 /// The length of the vector state of `read_vec`: 32 bytes of CSRs, then v0 to v31.
@@ -946,32 +940,36 @@ pub fn vec_regs(bytes: &[u8]) -> Option<VecRegs> {
     })
 }
 
-/// Write the thread's vector state. As `write_fp`.
-pub fn write_vec(t: &mut UThread, tid: u64, job: Option<JobId>, regs: VecRegs) -> bool {
+/// Write the thread's vector state. As `write_fp`; `regs` must be a whole register file of this machine (`vec_regs` of `vec_state_len` bytes), else false.
+pub fn write_vec(t: &mut UThread, tid: u64, regs: &VecRegs) -> bool {
     debug_assert!(
         crate::lockcheck::thread_held(tid),
         "a write without the thread's lock"
     );
-    let rec = match t.vec {
-        Some(_) => None,
-        None => match FBox::try_new(VecThread::new()) {
-            Ok(rec) => Some(rec),
-            Err(_) => return false,
-        },
-    };
-    if !charge_state(&mut t.vec_charge, job, kcore::fp::vec_state_bytes(vlenb())) {
+    if regs.v.len() != vlenb().saturating_mul(32) {
         return false;
     }
-    kcore::fp::drop_claim(&VecCells, tid);
-    if let Some(rec) = rec {
+    let made = t.vec.is_none();
+    if made {
+        let Some(rec) = t.vec_spare.take() else {
+            return false;
+        };
         t.vec = Some(rec);
         RECORDS.fetch_add(1, Ordering::Relaxed);
     }
-    if let Some(u) = t.vec.as_deref_mut() {
-        u.replace_regs(&VTOKENS, regs);
-    }
+    kcore::fp::drop_claim(&VecCells, tid);
+    let Some(u) = t.vec.as_deref_mut() else {
+        return false;
+    };
+    let ok = u.write_regs(&VTOKENS, |r| {
+        r.v.copy_from_slice(&regs.v);
+        r.vstart = regs.vstart;
+        r.vcsr = regs.vcsr;
+        r.vl = regs.vl;
+        r.vtype = regs.vtype;
+    });
     publish_bufs(t, tid);
-    true
+    ok
 }
 
 /// A thread's FP or vector state was written while it was parked: its frame says Initial so the return to user mode loads it (the thread does
