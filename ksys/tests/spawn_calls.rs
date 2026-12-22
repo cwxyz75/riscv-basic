@@ -900,6 +900,74 @@ fn a_thread_record_is_charged_as_kernel_bytes_all_or_nothing() {
     assert_eq!(jobs.usage(j).unwrap().get(Resource::KernelBytes), 0);
 }
 
+/// T388: a thread's register state is charged with the thread (the record, the stack and the state, all or nothing) and given back with it: a job with room for
+/// everything but the state refuses the thread and moves nothing; with the state's room the thread is charged exactly its three parts, and the credit
+/// puts every count back. (The state's amount is passed in: the kernel's is a boot-time static, `kcore::job::thread_state_bytes`, 0 on the host.)
+#[test]
+fn a_threads_register_state_is_charged_with_the_thread_and_credited_back() {
+    use kcore::job::{Jobs, Payer, THREAD_RECORD_BYTES};
+    let state = 1_472u64;
+    let mut jobs = Jobs::new();
+    let stack = ksys::KSTACK_PAGES * 4096;
+    let j = jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                kernel_bytes: stack + THREAD_RECORD_BYTES + state - 1,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    assert!(
+        ksys::charge_thread_sized(&mut jobs, Payer::unpoliced(j), state).is_err(),
+        "a byte short of the state"
+    );
+    let u = jobs.usage(j).unwrap();
+    assert_eq!(
+        (
+            u.threads,
+            u.get(Resource::KernelBytes),
+            jobs.kernel_frames()
+        ),
+        (0, 0, 0),
+        "nothing moved"
+    );
+    assert!(
+        ksys::charge_thread_sized(&mut jobs, Payer::unpoliced(j), 0).is_ok(),
+        "the same job takes a thread with no state"
+    );
+    ksys::credit_thread_sized(&mut jobs, j, 0);
+    jobs.set_limits(
+        j,
+        Limits {
+            kernel_bytes: stack + THREAD_RECORD_BYTES + state,
+            ..Limits::UNLIMITED
+        },
+    )
+    .unwrap();
+    ksys::charge_thread_sized(&mut jobs, Payer::unpoliced(j), state).unwrap();
+    assert_eq!(
+        jobs.usage(j).unwrap().get(Resource::KernelBytes),
+        stack + THREAD_RECORD_BYTES + state,
+        "record, stack and state"
+    );
+    assert!(
+        ksys::charge_thread_sized(&mut jobs, Payer::unpoliced(j), state).is_err(),
+        "no room for a second"
+    );
+    ksys::credit_thread_sized(&mut jobs, j, state);
+    let u = jobs.usage(j).unwrap();
+    assert_eq!(
+        (
+            u.threads,
+            u.get(Resource::KernelBytes),
+            jobs.kernel_frames()
+        ),
+        (0, 0, 0),
+        "the credit puts every count back"
+    );
+}
+
 /// Every live spawned stack of process 2, registered (as the kernel's spawner does in the same section), with its guard: (start, end, guard).
 fn live_stacks(w: &W) -> Vec<(u64, u64, u64)> {
     w.us.procs[&2]

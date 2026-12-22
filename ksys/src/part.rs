@@ -55,6 +55,10 @@ pub struct UThread {
     /// The thread's saved FP state, made at its first use of the unit (or a `thread_write_state`), and its vector state (OLF2).
     pub fp: Option<FBox<kcore::fp::FpThread>>,
     pub vec: Option<FBox<kcore::fp::VecThread>>,
+    /// The records the first use (or a debugger's first write) of each unit takes for `fp` and `vec`, made with the thread before anything is charged or changed
+    /// (T388, KT9: the first use allocates nothing, so it is never refused for want of memory). A record moves from here to `fp` or `vec` at the first use.
+    pub fp_spare: Option<FBox<kcore::fp::FpThread>>,
+    pub vec_spare: Option<FBox<kcore::fp::VecThread>>,
     /// The `channel_call`s the thread keeps (parked) for `channel_call_resume`, at most four (CALL3, OD421). Only the thread itself changes it (a park, a resume, its exit), under
     /// this lock, which comes before `OBJ`.
     pub calls: Option<kcore::fbox::FBox<kcore::parkedset::ParkedSet>>,
@@ -166,6 +170,13 @@ impl UserPart {
             kept: core::sync::atomic::AtomicU64::new(0),
             state: Spin::new(Class::Thread, 0, t),
         }
+    }
+
+    /// The thread's spare FP and vector records (`UThread::fp_spare`), put in before the record is published.
+    pub fn set_spares(&mut self, fp: FBox<kcore::fp::FpThread>, vec: FBox<kcore::fp::VecThread>) {
+        let t = self.state.get_mut();
+        t.fp_spare = Some(fp);
+        t.vec_spare = Some(vec);
     }
 
     /// The record is being published under `tid`: the lock's instance is the thread id, and a spawned thread's `a1` is its tid. Before anyone else can see it.

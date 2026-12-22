@@ -116,27 +116,31 @@ pub fn total_threads(us: &Shared) -> usize {
 /// charge takes the [`Payer`] the THREAD policy admitted (T329) and asks the policy again first (`Denied`, ACCESS_DENIED, nothing charged), so a thread is
 /// never charged to a job that denies threads.
 pub fn charge_thread(jobs: &mut dyn JobsAt, payer: Payer) -> Result<(), JobError> {
+    charge_thread_sized(jobs, payer, kcore::job::thread_state_bytes())
+}
+
+/// `charge_thread` with the register state's bytes named (the host's oracle for a non-zero state: the kernel's is `kcore::job::thread_state_bytes`).
+pub fn charge_thread_sized(
+    jobs: &mut dyn JobsAt,
+    payer: Payer,
+    state: u64,
+) -> Result<(), JobError> {
     jobs.at(|jobs| {
         let job = payer.job();
         jobs.policy(job, payer.kinds())?;
         // (one charge of the three, the commit moved once: LGS2, `Jobs::charge_thread`)
-        jobs.charge_thread(
-            job,
-            THREAD_RECORD_BYTES.saturating_add(kcore::job::thread_state_bytes()),
-            KSTACK_PAGES,
-        )
+        jobs.charge_thread(job, THREAD_RECORD_BYTES.saturating_add(state), KSTACK_PAGES)
     })
 }
 
 /// Give back what `charge_thread` took (J2: once, when the thread ends).
 pub fn credit_thread(jobs: &mut dyn JobsAt, job: JobId) {
-    jobs.at(|jobs| {
-        jobs.credit_thread(
-            job,
-            THREAD_RECORD_BYTES.saturating_add(kcore::job::thread_state_bytes()),
-            KSTACK_PAGES,
-        )
-    })
+    credit_thread_sized(jobs, job, kcore::job::thread_state_bytes())
+}
+
+/// `credit_thread` for a thread charged with [`charge_thread_sized`].
+pub fn credit_thread_sized(jobs: &mut dyn JobsAt, job: JobId, state: u64) {
+    jobs.at(|jobs| jobs.credit_thread(job, THREAD_RECORD_BYTES.saturating_add(state), KSTACK_PAGES))
 }
 
 /// The base priority a new thread starts at (SCHED-SMP-SPEC 4.9): `want`, clamped to the job's `max_prio`. Every job's maximum is 1 to 63 (OD185:

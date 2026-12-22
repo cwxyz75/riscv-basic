@@ -2548,7 +2548,7 @@ fn write_fp_state(tid: Tid, data: &[u8]) -> Result<(), Status> {
                 t.pending_regs_entry()?;
             }
             if !crate::fp::write_fp(t, tid, &g) {
-                return Err(Status::Quota);
+                return Err(Status::NoMemory);
             }
             if ran {
                 if let Ok(p) = t.pending_regs_entry() {
@@ -2563,7 +2563,7 @@ fn write_fp_state(tid: Tid, data: &[u8]) -> Result<(), Status> {
 /// A VECTOR write (as `write_fp_state`; the registers are made before the lock).
 #[inline(never)]
 fn write_vec_state(tid: Tid, data: &[u8]) -> Result<(), Status> {
-    let regs = crate::fp::vec_regs(data).ok_or(Status::Quota)?;
+    let regs = crate::fp::vec_regs(data).ok_or(Status::NoMemory)?;
     super::shared()
         .with_thread(tid, |t| {
             writable(t)?;
@@ -2571,8 +2571,8 @@ fn write_vec_state(tid: Tid, data: &[u8]) -> Result<(), Status> {
             if ran {
                 t.pending_regs_entry()?;
             }
-            if !crate::fp::write_vec(t, tid, regs) {
-                return Err(Status::Quota);
+            if !crate::fp::write_vec(t, tid, &regs) {
+                return Err(Status::NoMemory);
             }
             if ran {
                 if let Ok(p) = t.pending_regs_entry() {

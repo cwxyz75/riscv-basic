@@ -292,7 +292,7 @@ fn end_threads(s: &mut ksys::ProcCx<'_>, p: &Process) {
     // (the set is taken out whole, moved, not copied: the process is out of the table, and nothing else reaches the set)
     let tids = take_tids(p);
     for tid in tids.iter() {
-        // (the register state of a thread that never ran, written by a debugger, goes back to its job; a thread that ran dropped its own on its way out)
+        // (the register state records of a thread that never ran, spare or written by a debugger, are freed; a thread that ran dropped its own on its way out; the job gets the state back with the thread, `credit_thread`)
         crate::fp::thread_gone(*tid);
         // (its exception room goes back to its job: T257)
         let tobj = s

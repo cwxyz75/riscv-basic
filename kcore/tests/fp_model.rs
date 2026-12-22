@@ -226,3 +226,35 @@ fn a_stale_hart_reloads_after_the_thread_ran_elsewhere() {
     ha.return_to_user(&t, &mut a);
     assert_eq!(a.regs.f[0], 2);
 }
+
+/// T388: the first use takes the block made with the thread (no allocation): zeros, under a token; a second use is refused (a real illegal instruction); a
+/// debugger's write fills the state in place under a new token, and takes the spare for a thread that never used the unit; a record with no spare and no state
+/// refuses both.
+#[test]
+fn a_spare_block_is_the_first_state_and_a_write_fills_it_in_place() {
+    use kcore::fbox::FBox;
+    let tokens = Tokens::starting_at(0);
+    let spare = || FpThread::with_spare(FBox::try_new(FpRegs::ZERO).unwrap());
+
+    let mut t = spare();
+    assert!(t.has_spare() && !t.enabled());
+    assert!(t.enable_spare(&tokens));
+    assert!(t.enabled() && !t.has_spare());
+    assert_eq!(t.regs(), Some(&FpRegs::ZERO));
+    let (ptr, first) = (t.regs_ptr(), t.token());
+    assert!(!t.enable_spare(&tokens), "a second first use is refused");
+    assert!(t.write_regs(&tokens, |r| r.f[3] = 7));
+    assert_eq!(t.regs_ptr(), ptr, "written in place");
+    assert_ne!(t.token(), first, "under a new token");
+    assert_eq!(t.regs().unwrap().f[3], 7);
+
+    let mut w = spare();
+    assert!(w.write_regs(&tokens, |r| r.fcsr = 0x61));
+    assert!(w.enabled() && !w.has_spare());
+    assert_eq!(w.regs().unwrap().fcsr, 0x61);
+
+    let mut none = FpThread::new();
+    assert!(!none.enable_spare(&tokens));
+    assert!(!none.write_regs(&tokens, |_| ()));
+    assert!(!none.enabled());
+}

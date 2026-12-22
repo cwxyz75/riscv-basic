@@ -26,7 +26,7 @@
 //! `channel_call` pair does) loads its saved copy **with no lock** ([`claim_quiet`]: its copy is current, every trap from user mode saved what it dirtied,
 //! and no other hart can touch it while it runs), so the token is no longer what a return goes by; it stays as the record of what the locked paths did.
 
-use alloc::boxed::Box;
+use crate::fbox::FBox;
 
 /// The architectural FP state of one thread: `f0`-`f31` (as raw 64-bit patterns) and `fcsr`.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -170,7 +170,9 @@ pub const NO_TOKEN: u64 = 0;
 
 /// The state of one unit for a thread.
 pub struct UnitThread<R> {
-    state: Option<(Box<R>, u64)>,
+    state: Option<(FBox<R>, u64)>,
+    /// The block the first use (or a debugger's first write) takes for `state`, made with the thread (T388: a first use allocates nothing, so it cannot be refused for want of memory).
+    spare: Option<FBox<R>>,
     /// The hart whose register file holds this thread's latest state, if any (the kernel's lock-free return path keeps a claim on that hart).
     holder: Option<usize>,
 }
@@ -179,6 +181,7 @@ impl<R> Default for UnitThread<R> {
     fn default() -> Self {
         UnitThread {
             state: None,
+            spare: None,
             holder: None,
         }
     }
@@ -189,8 +192,8 @@ pub type FpThread = UnitThread<FpRegs>;
 /// The vector state of a thread.
 pub type VecThread = UnitThread<VecRegs>;
 
-/// The kernel heap one thread's FP state holds, charged to its job as kernel bytes at its first use of the unit (MM5; T254 by the allocator's
-/// classes): its registers in a box and its record ([`FpThread`]) in one. What the thread's own record holds of it (two pointers and the two charges) is
+/// The kernel heap one thread's FP state holds, charged to its job as kernel bytes with the thread (T388; MM5, T254 by the allocator's
+/// classes) and made with it: its registers in a box and its record ([`FpThread`]) in one. What the thread's own record holds of it (two pointers) is
 /// part of the thread. `kcore/tests/record_bytes.rs` makes them with a counting allocator.
 pub const FP_STATE_BYTES: u64 = crate::job::charged_bytes(core::mem::size_of::<FpRegs>() as u64)
     + crate::job::charged_bytes(core::mem::size_of::<FpThread>() as u64);
@@ -207,6 +210,50 @@ pub const fn vec_state_bytes(vlenb: usize) -> u64 {
 impl<R> UnitThread<R> {
     pub fn new() -> UnitThread<R> {
         UnitThread::default()
+    }
+
+    /// A record with no state yet whose first state will be `block` (zeroed by the caller): the thread's record, made with the thread.
+    pub fn with_spare(block: FBox<R>) -> UnitThread<R> {
+        UnitThread {
+            spare: Some(block),
+            ..UnitThread::default()
+        }
+    }
+
+    /// Does the record hold the block a first use takes?
+    pub fn has_spare(&self) -> bool {
+        self.spare.is_some()
+    }
+
+    /// The first use of the unit, with nothing allocated: the spare block becomes the thread's state, as it was made (zeroed), under a new token.
+    /// False if the thread has state already (then an illegal instruction with the unit enabled is a real one) or the record has no spare.
+    pub fn enable_spare(&mut self, tokens: &Tokens) -> bool {
+        if self.state.is_some() {
+            return false;
+        }
+        let Some(block) = self.spare.take() else {
+            return false;
+        };
+        self.state = Some((block, tokens.next()));
+        true
+    }
+
+    /// A debugger's write (EX1) with nothing allocated: `fill` rewrites the whole state in place (the spare block is taken for a thread with none), under a
+    /// new token (so every hart that holds the old copy reloads) and with no holder. False when the thread has no state and no spare.
+    pub fn write_regs(&mut self, tokens: &Tokens, fill: impl FnOnce(&mut R)) -> bool {
+        let (regs, token) = match self.state.as_mut() {
+            Some(s) => s,
+            None => {
+                let Some(block) = self.spare.take() else {
+                    return false;
+                };
+                self.state.insert((block, NO_TOKEN))
+            }
+        };
+        fill(regs);
+        *token = tokens.next();
+        self.holder = None;
+        true
     }
 
     /// The hart that holds the thread's latest state in its registers, as the kernel last recorded it.
@@ -244,7 +291,10 @@ impl<R> UnitThread<R> {
         if self.state.is_some() {
             return false;
         }
-        self.state = Some((Box::new(zero), tokens.next()));
+        let Ok(block) = FBox::try_new(zero) else {
+            return false;
+        };
+        self.state = Some((block, tokens.next()));
         true
     }
 }
@@ -253,15 +303,19 @@ impl<R> UnitThread<R> {
     /// Replace the saved registers (a debugger's write, EX1): the thread has state from now on, under a new token (so every hart that holds the
     /// old copy reloads) and with no holder.
     pub fn replace_regs(&mut self, tokens: &Tokens, regs: R) {
-        self.state = Some((Box::new(regs), tokens.next()));
-        self.holder = None;
+        if let Ok(block) = FBox::try_new(regs) {
+            self.state = Some((block, tokens.next()));
+            self.holder = None;
+        }
     }
 }
 
 impl UnitThread<FpRegs> {
     /// `replace_regs` with the registers written in their box by `fill` (from zeros): no copy of the register file on the caller's stack (KT13).
     pub fn replace_regs_with(&mut self, tokens: &Tokens, fill: impl FnOnce(&mut FpRegs)) {
-        let mut regs = Box::new(FpRegs::ZERO);
+        let Ok(mut regs) = FBox::try_new(FpRegs::ZERO) else {
+            return;
+        };
         fill(&mut regs);
         self.state = Some((regs, tokens.next()));
         self.holder = None;
@@ -446,7 +500,7 @@ pub trait Held<R> {
 
 /// Thread `tid` ends: its claim is dropped and its saved registers are taken out of the record, in one hold of its lock (so whoever finds the claim
 /// under that lock finds the registers). The registers are returned, to be freed with no lock. Only for a thread that is on no hart.
-pub fn retire<R, C: ClaimCells>(cells: &C, rec: &impl Held<R>, tid: u64) -> Option<Box<R>> {
+pub fn retire<R, C: ClaimCells>(cells: &C, rec: &impl Held<R>, tid: u64) -> Option<FBox<R>> {
     if cfg!(feature = "fault-fp-free-before-unclaim") {
         // (the negative control: the box is gone, and another holder of the lock can come in, while the claim still names it)
         let gone = rec.hold(|t| t.state.take());

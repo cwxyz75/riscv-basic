@@ -24339,7 +24339,7 @@ fn a_fault_is_delivered_while_the_job_is_at_its_kernel_byte_limit() -> Outcome {
     // the child says it is ready, waits for a message on its bootstrap channel, then takes an illegal instruction (its room was made when it
     // started: covered)
     let (p, mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 144, j)?;
-    // (its start-up charges some kernel bytes lazily, its vector state at its first vector instruction among them: the limit is set once the
+    // (its start-up charges some kernel bytes lazily, a page or a leaf of a page index: the limit is set once the
     // child has said it is ready and its use has stopped moving, and checked to be its use after it is set, not after a nap that a loaded
     // machine can outlast, red smoke 46568123135)
     let used = match child_ready(p, mine).and_then(|()| pin_kernel_bytes(j)) {
@@ -63077,6 +63077,24 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
         );
         return Err(d);
     }
+    // T388: a debugger's write of FP state to this thread, in a job with no room left, allocates and charges nothing (its state was paid for with it)
+    let mut fpw = [0u64; 33];
+    fpw[1] = 0x1234_5678;
+    ensure_eq!(
+        st(sys::thread_write_state(
+            t,
+            FPK,
+            fpw.as_ptr() as *const u8,
+            264
+        )),
+        Some(S::Ok),
+        "FP state written to a thread of a job at its limit"
+    );
+    ensure_eq!(
+        job_use(j, R::KernelBytes)?.0,
+        used + cost,
+        "and charged nothing"
+    );
     // ending the process credits the stack back (everything settles to zero)
     let k = sys::process_kill(p, 3);
     if k.status != 0 {
