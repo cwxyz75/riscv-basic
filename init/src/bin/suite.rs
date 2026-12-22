@@ -40974,9 +40974,9 @@ fn a_file_mapped_by_another_job_can_be_truncated() -> Outcome {
 /// STR24, one body: a file of six pages is mapped through a File by two processes of another job (one has read every page, the other none), then cut to two pages and a little. A touch of the
 /// last page that holds content reads (zeros after the end), and a touch of any page after it, load or store, is the PAGER exception, whether the page had been touched before or not.
 /// (The pages past the end of a cut file are reached only by a mapping that existed before the cut: a stranger's `process_map` of pages nobody holds is V1's refusal.)
-fn touches_past_the_end_of(f: &mut Fs) -> Outcome {
-    // an empty file: one page that can be mapped, whose content is 0: a touch of it is the same exception
-    {
+fn touches_past_the_end_of(f: &mut Fs, disk: bool) -> Outcome {
+    // an empty file: one page, whose content is 0: a touch of it is the same exception. (On /tmp a stranger cannot map it at all: the page is a RESERVE VMO's, uncommitted, and V1 refuses the map; a disk file's page is a pager's)
+    if disk {
         let mut e = f
             .clone_conn(prt::READ | prt::WRITE)
             .map_err(|e| msg_e(e, line!()))?;
@@ -41047,7 +41047,7 @@ fn a_touch_past_the_end_of_a_file_is_one_fault_everywhere() -> Outcome {
         let mut f = tmp
             .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
             .map_err(|e| msg_e(e, line!()))?;
-        touches_past_the_end_of(&mut f)?;
+        touches_past_the_end_of(&mut f, false)?;
         f.close();
         tmp.close();
         root.close();
@@ -41062,7 +41062,7 @@ fn a_touch_past_the_end_of_a_file_is_one_fault_everywhere() -> Outcome {
     let mut f = root
         .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
         .map_err(|e| msg_e(e, line!()))?;
-    touches_past_the_end_of(&mut f)?;
+    touches_past_the_end_of(&mut f, true)?;
     f.close();
     root.close();
     rig.fsd_gone(p, fj)?;
