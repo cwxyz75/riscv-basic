@@ -669,6 +669,9 @@ impl Cache {
                     // (clean pages that a writer still pays for are dropped at once, which credits the writer; the next touch asks again)
                     let _ = p.decommit(node, a, n);
                     self.forget_range(node, a, a + n);
+                } else {
+                    // (clean pages the kernel holds: the table lists them, so that a trim can drop them and `memd` is told what the cache holds)
+                    self.note_resident(node, a, a + n);
                 }
             }
         }
@@ -677,6 +680,23 @@ impl Cache {
         }
         self.stats.writebacks += back.cleaned;
         Ok((back, left))
+    }
+
+    /// Put the pages `first..end` of `node` on the table (the kernel holds them, clean).
+    fn note_resident(&mut self, node: NodeId, first: u64, end: u64) {
+        let Some(e) = self.files.get_mut(&node) else {
+            return;
+        };
+        for q in first..end {
+            self.tick += 1;
+            let list = lru_pick(&self.writable, &mut self.ro_lru, &mut self.lru, node);
+            if let Some(old) = e.held.insert(q, self.tick) {
+                list.remove(&old);
+            } else {
+                self.resident += 1;
+            }
+            list.insert(self.tick, (node, q));
+        }
     }
 
     /// Take the pages `first..end` of `node` off the table (they were decommitted).

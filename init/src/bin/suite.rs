@@ -20545,6 +20545,8 @@ fn fsd_trims_its_cache_on_low() -> Outcome {
         .map_err(|e| msg_e(e, line!()))?;
     let data = fsd_pattern(64 * 4096);
     f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    // (the pages are the writer's own and dirty until they are written back: after the sync they are clean, the writer's charge is dropped, and the reads below are what the cache holds)
+    ensure_eq!(f.sync(), Ok(()), "the file is written back");
     let (v, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
         vmo_bytes(v, 0, data.len())?,
@@ -46783,11 +46785,11 @@ fn a_disk_file_reads_the_same_through_read_and_a_mapping() -> Outcome {
         (0, data.len() as u64),
         "the file at offset 0, its length"
     );
-    // (a disk file's pager VMO has no FILE flag until STR22: the File shows the VMO's size, the file rounded up to a page)
+    // (a disk file's VMO is a FILE VMO since STR10: the File shows the content size, the file's length)
     ensure_eq!(
         file_size(v)?,
-        (data.len() as u64).div_ceil(4096) * 4096,
-        "a File shows the VMO's size"
+        data.len() as u64,
+        "a File shows the content size"
     );
     ensure_eq!(
         st(sys::vmo_write(v, 0, b"x".as_ptr(), 1)),
@@ -46888,8 +46890,8 @@ fn a_disk_file_reads_the_same_through_read_and_a_mapping() -> Outcome {
     data.extend_from_slice(&[7u8; 10]);
     ensure_eq!(
         file_size(v)?,
-        (data.len() as u64).div_ceil(4096) * 4096,
-        "the File follows the file (to its page: STR22)"
+        data.len() as u64,
+        "the File follows the file (its content size)"
     );
     ensure_eq!(
         vmo_bytes(v, 6 * 4096, data.len() - 6 * 4096)?,
@@ -47040,8 +47042,8 @@ fn a_store_through_a_shared_mapping_reaches_the_disk() -> Outcome {
     ensure_eq!((off, len), (0, data.len() as u64), "the file at offset 0");
     ensure_eq!(
         file_size(wv)?,
-        len.div_ceil(4096) * 4096,
-        "its VMO's size (the file rounded up to a page: STR22)"
+        len,
+        "its VMO's size (the file's length: a FILE VMO)"
     );
     // a read-only connection's handle maps read-only; a writable one's maps writable
     let mut ro = f.clone_conn(prt::READ).map_err(|e| msg_e(e, line!()))?;
@@ -47763,6 +47765,12 @@ fn killing_fsd_fails_the_mapped_reader_with_a_pager_fault() -> Outcome {
         .map_err(|e| msg_e(e, line!()))?;
     let data = fsd_pattern(4 * 4096);
     f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    // (STR10: a page that was written is dirty and the kernel's own until it is written back: a new server that finds the file on the volume has supplied no page of it)
+    ensure_eq!(f.sync(), Ok(()), "the file is on the volume");
+    let (p, mut root, fj) = fsd_after_a_kill(&mut rig, p, fj, vec![f, root])?;
+    let mut f = root
+        .open(b"f", 0, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
     let (v, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
     let m = start_mapper(v)?;
     ensure_eq!(
@@ -47785,6 +47793,229 @@ fn killing_fsd_fails_the_mapped_reader_with_a_pager_fault() -> Outcome {
     );
     // (STR20: a File has no kernel copy, `vmo_read` is WRONG_TYPE; the mapped toucher above is the observation)
     m.end();
+    sys::handle_close(v);
+    f.close();
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// STR10: a full volume is `NO_SPACE` at the write that does not fit, never later: the blocks of a page are promised before the page may go dirty, so what
+/// was accepted is on the volume (`sync` is `Ok`, the bytes read back), and the space is there again when the file goes.
+fn a_full_disk_is_enospc_at_the_write_never_after_it() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdfull10")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let mut f = root
+        .open(b"fill", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let chunk = fsd_pattern(32 * 1024);
+    let (mut off, mut end) = (0u64, None);
+    // (the disk is 6 MiB: well before 8 MiB the volume says it is full)
+    while off < 8 << 20 {
+        match f.write(off, &chunk) {
+            Ok(n) => off += n as u64,
+            Err(e) => {
+                end = Some(e.status());
+                break;
+            }
+        }
+    }
+    ensure_eq!(
+        end,
+        Some(S::NoSpace as i32),
+        "a full volume is NO_SPACE at the write"
+    );
+    ensure!(off >= 1 << 20, "a good part of the disk was written: {off}");
+    // everything that was accepted is on the volume: the sync does not fail, and the bytes are the file's
+    ensure_eq!(f.sync(), Ok(()), "what the writes accepted is written back");
+    let mut want = Vec::new();
+    while (want.len() as u64) < off {
+        want.extend_from_slice(&chunk);
+    }
+    want.truncate(off as usize);
+    ensure_eq!(
+        plain(f.read_all()),
+        Ok(want),
+        "the file is what the accepted writes made it"
+    );
+    f.close();
+    ensure_eq!(root.unlink(b"fill"), Ok(()), "the file goes");
+    let mut g = root
+        .open(b"again", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        g.write(0, &chunk),
+        Ok(chunk.len()),
+        "and the space is free again"
+    );
+    ensure_eq!(g.sync(), Ok(()), "and written");
+    g.close();
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// STR10: a write over the dirty budget is refused **at once** with BUDGET (never waited for: OD451), and goes through once the writeback has made room. `fsd` runs with `DIRTY_PAGES=64`
+/// (a limit of 128 pages); a file of 400 pages is written in calls of 200 pages. A call that is refused returns at once (no call takes a second), the test then asks the server to write back (`sync`:
+/// the library's `MakeRoom` does this in the next part) and writes the call again; the file is whole after the last sync, and the budget refused at least once.
+fn a_write_over_the_dirty_limit_is_refused_at_once_and_goes_through_after_the_writeback() -> Outcome
+{
+    let Some(mut rig) = DiskRig::start("fsdbudget")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&["DIRTY_PAGES=64"])?;
+    let mut f = root
+        .open(b"big", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let data = fsd_pattern(400 * 4096 + 77);
+    let (mut off, mut shorts, mut stuck) = (0usize, 0u32, 0u32);
+    while off < data.len() {
+        let end = (off + 200 * 4096).min(data.len());
+        let t0 = sys::clock_get();
+        let r = f.write(off as u64, &data[off..end]);
+        ensure!(
+            sys::clock_get() < t0 + 1000,
+            "a call takes no second, refused or not: {} ms",
+            sys::clock_get() - t0
+        );
+        match r {
+            Ok(n) if n > 0 => {
+                // (a write is looked at whole before its first byte: the part the limit leaves is written and the rest is refused at once, so the call is short)
+                shorts += u32::from(off + n < end);
+                stuck = 0;
+                off += n;
+            }
+            Ok(_) => return Err(msg_at(line!())),
+            Err(e) if e.status() == S::Budget as i32 || e.status() == S::NoSpace as i32 => {
+                // (nothing moved: the writeback makes room, and the same call is made again; twice in a row after a sync is a failure)
+                stuck += 1;
+                ensure!(
+                    stuck < 3,
+                    "a call that moves nothing after a sync: {}",
+                    e.status()
+                );
+                ensure_eq!(f.sync(), Ok(()), "the writeback makes room");
+            }
+            Err(e) => return Err(msg_e(e, line!())),
+        }
+    }
+    ensure!(shorts >= 1, "a call was cut short by the dirty limit");
+    ensure_eq!(f.sync(), Ok(()), "the file is written back");
+    ensure_eq!(plain(f.read_all()), Ok(data.clone()), "the file is whole");
+    let (v, _, len) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(len, data.len() as u64, "its length");
+    ensure_eq!(
+        vmo_bytes(v, 399 * 4096, 4096 + 77)?,
+        data[399 * 4096..],
+        "and through its mapping"
+    );
+    sys::handle_close(v);
+    f.close();
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// STR10 (the let-go): when the last holder of a file's VMO has gone, `fsd` writes the file back and lets go of the VMO and its lenders, and the file is as it was written when it is
+/// opened again. `fsd` keeps no count of holders: the kernel says (NO_HOLDERS), so the objects of its job fall back to what they were before the file was opened.
+fn fsd_lets_go_of_a_file_when_its_last_mapping_goes() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdletgo")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let data = fsd_pattern(6 * 4096 + 5);
+    // one round: a file written, mapped and stored through, and everything let go; (the count of objects while it was held, and the count after the let-go)
+    let round = |name: &[u8], root: &mut Fs| -> Result<(u64, u64), Detail> {
+        let mut f = root
+            .open(name, pfl::CREATE, prt::READ | prt::WRITE)
+            .map_err(|e| msg_e(e, line!()))?;
+        f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+        let (v, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+        let m = start_mapper(v)?;
+        ensure_eq!(m.cmd(b'W', 5, 0x42)?, Some(1), "a store through a mapping");
+        let held = job_use(fj, R::Objects)?.0;
+        m.end();
+        sys::handle_close(v);
+        f.close();
+        Ok((held, 0))
+    };
+    // the first round makes what `fsd` keeps for any file (the pager and its channel); the second is measured against what the first left
+    let _ = round(b"warm", &mut root)?;
+    rt::io::nap(300);
+    let before = job_use(fj, R::Objects)?.0;
+    let (held, _) = round(b"f", &mut root)?;
+    ensure!(
+        held > before,
+        "a file that is held costs fsd objects: {held} against {before}"
+    );
+    let until = sys::clock_get() + 3000;
+    let mut now = job_use(fj, R::Objects)?.0;
+    // (the mapper's end and the closes are events of the kernel's; what `fsd` does at NO_HOLDERS has none a test can wait for but the count of its objects)
+    while now > before && sys::clock_get() < until {
+        rt::io::nap(5);
+        now = job_use(fj, R::Objects)?.0;
+    }
+    ensure!(
+        now <= before,
+        "fsd let go: {now} objects, {before} before the file and {held} while it was held"
+    );
+    let mut want = data.clone();
+    want[5] = 0x42;
+    let mut f = root
+        .open(b"f", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        plain(f.read_all()),
+        Ok(want),
+        "the file is as it was written, the mapped store too"
+    );
+    f.close();
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// STR10: a cut file never shows the old blocks: a file cut short and grown again reads zeros where the old bytes were, by a read and by a mapping, whether the cut was written back or not.
+fn a_cut_file_never_shows_old_blocks() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdcut")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let mut f = root
+        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let data = fsd_pattern(8 * 4096);
+    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(f.sync(), Ok(()), "written back");
+    // cut inside a page, grow: the rest of that page and the pages after are zeros
+    ensure_eq!(f.set_size(4096 + 100), Ok(()), "cut inside a page");
+    ensure_eq!(f.set_size(8 * 4096), Ok(()), "grown again");
+    let mut want = data[..4096 + 100].to_vec();
+    want.resize(8 * 4096, 0);
+    ensure_eq!(
+        plain(f.read_all()),
+        Ok(want.clone()),
+        "a read shows zeros past the cut"
+    );
+    let (v, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(vmo_bytes(v, 0, 8 * 4096)?, want, "so does a mapping");
+    // cut to nothing and grow again before any writeback of the cut
+    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(f.set_size(0), Ok(()), "cut to nothing");
+    ensure_eq!(f.set_size(3 * 4096), Ok(()), "grown");
+    ensure_eq!(
+        vmo_bytes(v, 0, 3 * 4096)?,
+        alloc::vec![0u8; 3 * 4096],
+        "a mapping shows zeros"
+    );
+    ensure_eq!(f.sync(), Ok(()), "written back");
+    ensure_eq!(
+        plain(f.read_all()),
+        Ok(alloc::vec![0u8; 3 * 4096]),
+        "and a read shows zeros after the writeback"
+    );
     sys::handle_close(v);
     f.close();
     root.close();
@@ -71331,6 +71562,22 @@ pub fn app_main() -> i32 {
         (
             "fsd_cache_is_bounded_by_its_job",
             fsd_cache_is_bounded_by_its_job,
+        ),
+        (
+            "a_full_disk_is_enospc_at_the_write_never_after_it",
+            a_full_disk_is_enospc_at_the_write_never_after_it,
+        ),
+        (
+            "a_write_over_the_dirty_limit_is_refused_at_once_and_goes_through_after_the_writeback",
+            a_write_over_the_dirty_limit_is_refused_at_once_and_goes_through_after_the_writeback,
+        ),
+        (
+            "fsd_lets_go_of_a_file_when_its_last_mapping_goes",
+            fsd_lets_go_of_a_file_when_its_last_mapping_goes,
+        ),
+        (
+            "a_cut_file_never_shows_old_blocks",
+            a_cut_file_never_shows_old_blocks,
         ),
         (
             "fsd_maps_more_than_1024_files",

@@ -102,6 +102,11 @@ pub struct Grants {
     held: VecDeque<Held>,
     /// A writeback pass is under way: a fault's request over the limit is held.
     writing: bool,
+    /// `serve_held` is running a held request again: a request that finds the limit reached does not start a writeback of its own then (the pass it waited for has ended).
+    serving: bool,
+    /// The file a request is for while it is served: its own spare grants are not taken back to make room for it (a write larger than the room looks at the whole of itself before its first byte, so the grants of its
+    /// first part are what it waits to use, and a server that took them back would be asked for them again, for ever).
+    keep: Option<NodeId>,
     /// Files a step failed on in this pass.
     failed: BTreeSet<NodeId>,
     stats: GrantStats,
@@ -120,6 +125,8 @@ impl Grants {
             stamp: 0,
             held: VecDeque::new(),
             writing: false,
+            serving: false,
+            keep: None,
             failed: BTreeSet::new(),
             stats: GrantStats::default(),
         }
@@ -199,7 +206,8 @@ impl Grants {
     ) -> u32 {
         let mut visited = 0;
         while !done(self, fs) {
-            let Some((&st, &node)) = self.spare.iter().next() else {
+            let keep = self.keep;
+            let Some((&st, &node)) = self.spare.iter().find(|(_, n)| Some(**n) != keep) else {
                 break;
             };
             self.spare.remove(&st);
@@ -265,7 +273,7 @@ impl Grants {
             if let Ok(r) = fs.reserve_pages(pages) {
                 return Some(r);
             }
-            if self.spare.is_empty() {
+            if !self.spare.values().any(|n| Some(*n) != self.keep) {
                 break;
             }
             // one spare file at a time, until a promise fits or none is left
@@ -275,7 +283,12 @@ impl Grants {
         // (the blocks promised to what is dirty are the volume's room too: write the oldest records back, one at a time, until a promise fits. What a transaction spends it takes from its own promise, and
         // the rest of it is free at once)
         let mut tried = BTreeSet::new();
-        while let Some(node) = self.order.values().copied().find(|n| !tried.contains(n)) {
+        while let Some(node) = self
+            .order
+            .values()
+            .copied()
+            .find(|n| !tried.contains(n) && Some(*n) != self.keep)
+        {
             tried.insert(node);
             if let Step::Done(..) = self.write_record(p, cache, fs, node, wall) {
                 if let Ok(r) = fs.reserve_pages(pages) {
@@ -310,8 +323,26 @@ impl Grants {
         fault: bool,
     ) -> Answer {
         self.stats.requests += 1;
+        self.keep = Some(node);
+        let answer = self.request_for(p, cache, fs, wall, node, offset, length, fault);
+        self.keep = None;
+        answer
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn request_for<P: Pages, D: Device>(
+        &mut self,
+        p: &mut P,
+        cache: &mut Cache,
+        fs: &mut Fs<D>,
+        wall: u64,
+        node: NodeId,
+        offset: u64,
+        length: u64,
+        fault: bool,
+    ) -> Answer {
         let (first, asked) = (offset / PAGE, length.div_ceil(PAGE).max(1));
-        if self.total >= self.budget && !self.writing {
+        if self.total >= self.budget && !self.writing && !self.serving {
             self.writing = true;
         }
         let limit = self.budget.saturating_mul(2);
@@ -447,7 +478,9 @@ impl Grants {
                 break;
             }
             self.held.pop_front();
+            self.serving = true;
             self.request(p, cache, fs, wall, h.node, h.offset, h.length, true);
+            self.serving = false;
         }
     }
 
@@ -459,16 +492,33 @@ impl Grants {
         fs: &mut Fs<D>,
         wall: u64,
     ) -> Step {
-        let Some(node) = self
-            .order
-            .values()
-            .copied()
-            .find(|n| !self.failed.contains(n))
-        else {
+        // (only a record with a dirty page is written by a pass: a grant nothing has been stored under is a spare, which is taken back when room is needed (`take_spares`), and writing it
+        // would take the grant away from the writer that has just been given it, before it has stored a page: it would ask again, be granted again, and the two would go on for ever)
+        let mut pick = None;
+        for node in self.order.values().copied() {
+            if self.failed.contains(&node) {
+                continue;
+            }
+            let Some(recs) = self.files.get(&node) else {
+                continue;
+            };
+            let at = recs.iter().position(|r| {
+                p.dirty(node, r.first, r.pages)
+                    .is_ok_and(|l| !l.runs.is_empty())
+            });
+            if let Some(i) = at {
+                pick = Some((node, i));
+                break;
+            }
+        }
+        let Some((node, i)) = pick else {
             self.writing = false;
             self.serve_held(p, cache, fs, wall);
             return Step::Idle;
         };
+        if let Some(recs) = self.files.get_mut(&node) {
+            recs.swap(0, i);
+        }
         let r = self.write_record(p, cache, fs, node, wall);
         if let Step::Failed(..) = r {
             self.failed.insert(node);

@@ -1153,3 +1153,153 @@ fn a_forgotten_file_gives_its_promises_back() {
     g.forget(&mut f, id);
     assert_eq!((f.reserved(), g.dirty_pages(), g.dirty_files()), (0, 0, 0));
 }
+
+/// The livelock of the first boot of the budget test: a grant made at the budget started a pass at once, the pass took the grant back before the writer had stored a page, the
+/// writer asked again, and so for ever (one hart: the server never gave the writer the turn it needed). A pass writes only a record that has a dirty page; a grant nothing has been
+/// stored under is a spare, which the budget takes back only when it needs the room.
+#[test]
+fn a_pass_does_not_take_back_a_grant_nothing_was_stored_under() {
+    let mut f = fs(4000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    let id = open_file(&mut c, &mut k, &mut f, "a");
+    // the first call asks for 16 pages and is granted 64 (a record): the budget is reached by the grant alone
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, 0, id, 0, 16 * PAGE, false),
+        Answer::Granted(64)
+    );
+    assert!(g.wants_writeback(), "the budget is reached");
+    let revokes = k.revokes;
+    g.begin_pass();
+    assert!(
+        matches!(g.step(&mut k, &mut c, &mut f, 0), Step::Idle),
+        "nothing is dirty: the pass has nothing to write"
+    );
+    assert_eq!(
+        k.revokes, revokes,
+        "and the writer's grant is still its own"
+    );
+    // the writer stores one page: the next pass writes that record, and the rest of the grant is taken back with it
+    assert!(k.write(id, 0, &[7u8; PAGE as usize]));
+    g.begin_pass();
+    assert!(matches!(g.step(&mut k, &mut c, &mut f, 0), Step::Done(..)));
+    assert!(k.revokes > revokes, "the rest of the record was revoked");
+}
+
+/// A fault at the limit is held while a pass is under way and granted when the pass ends, even when every writeback of it failed: the writeback is what it waited for, and it was tried. It
+/// is never refused.
+#[test]
+fn a_fault_at_the_limit_with_every_writeback_failing_is_granted_when_the_pass_ends() {
+    let mut f = fs(4000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    let id = open_file(&mut c, &mut k, &mut f, "a");
+    let page = vec![1u8; PAGE as usize];
+    for p in 0..128u64 {
+        app_write(&mut g, &mut k, &mut c, &mut f, id, p * PAGE, &page).unwrap();
+    }
+    k.refuse_reads = true;
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, 0, id, 300 * PAGE, PAGE, true),
+        Answer::Held
+    );
+    let steps = pass(&mut g, &mut k, &mut c, &mut f);
+    assert!(
+        steps.iter().all(|s| matches!(s, Step::Failed(..))),
+        "{steps:?}"
+    );
+    assert_eq!(g.held(), 0, "the fault was served when the pass ended");
+    assert!(k.grant_failures.is_empty(), "and nothing was failed");
+    assert!(k.vmos[&id].granted.contains(&300), "its page is granted");
+}
+
+/// The second livelock of the first boots: a write of 200 pages (the kernel looks at the whole of a write before its first byte) was granted 128, asked for the rest at the limit, and the server took its
+/// own first 128 grants back as spares to make room: the write asked for them again, for ever. The grants of the file a request is for are not taken back to make room for it: the rest is refused at
+/// once, the write goes short with the part it holds the leave for, and the part is written.
+#[test]
+fn a_write_larger_than_the_limit_keeps_its_first_part_and_is_refused_the_rest() {
+    let mut f = fs(4000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    let id = open_file(&mut c, &mut k, &mut f, "a");
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, 0, id, 0, 200 * PAGE, false),
+        Answer::Granted(128)
+    );
+    let revokes = k.revokes;
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, 0, id, 128 * PAGE, 72 * PAGE, false),
+        Answer::Refused(status::BUDGET)
+    );
+    assert_eq!(k.revokes, revokes, "the first part is still granted");
+    assert!((0..128u64).all(|p| k.vmos[&id].granted.contains(&p)));
+    // the write goes short, stores the part, and a pass writes it; the rest is asked for again and granted
+    for p in 0..128u64 {
+        assert!(k.write(id, p * PAGE, &[9u8; PAGE as usize]));
+    }
+    pass(&mut g, &mut k, &mut c, &mut f);
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, 0, id, 128 * PAGE, 72 * PAGE, false),
+        Answer::Granted(72)
+    );
+}
+
+/// The suite's budget test on the host: 400 pages in calls of 200 on a volume of 1,536 blocks (6 MiB) with a budget of 64 pages, the kernel's way (a call looks at the whole of itself, asks for the
+/// first page without leave to its end, and writes the part it holds leave for when the rest is refused: BUDGET, or NO_SPACE when only one promise fits), and the caller's (a `sync` when a call
+/// moved nothing). A call that moves nothing after a `sync` is a failure: the volume has room.
+#[test]
+fn big_calls_go_through_on_a_small_volume_with_a_syncs_help() {
+    let mut f = fs(1536);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    let id = open_file(&mut c, &mut k, &mut f, "a");
+    let (mut off, mut shorts, mut stuck) = (0u64, 0u32, 0);
+    while off < 400 {
+        let end = (off + 200).min(400);
+        loop {
+            let first = (off..end).find(|p| {
+                !k.vmos[&id].granted.contains(p) && k.vmos[&id].state.get(p) != Some(&St::Dirty)
+            });
+            let Some(first) = first else { break };
+            match g.request(
+                &mut k,
+                &mut c,
+                &mut f,
+                0,
+                id,
+                first * PAGE,
+                (end - first) * PAGE,
+                false,
+            ) {
+                Answer::Granted(_) => {}
+                Answer::Refused(st) => {
+                    assert!(st == status::BUDGET || st == status::NO_SPACE, "{st}");
+                    break;
+                }
+                Answer::Held => panic!("held"),
+            }
+        }
+        // the part with leave is stored
+        let mut n = 0;
+        for p in off..end {
+            if !k.write(id, p * PAGE, &[3u8; PAGE as usize]) {
+                break;
+            }
+            n += 1;
+        }
+        if n == 0 {
+            stuck += 1;
+            assert!(
+                stuck < 3,
+                "a call that moves nothing after a sync: the volume has room"
+            );
+            g.flush_file(&mut k, &mut c, &mut f, id, 0).unwrap();
+            f.commit().unwrap();
+        } else {
+            stuck = 0;
+            shorts += u32::from(off + n < end);
+        }
+        off += n;
+        // (a pass between calls, as the server's loop runs one)
+        pass(&mut g, &mut k, &mut c, &mut f);
+    }
+    assert!(shorts >= 1, "a call was cut short by the limit");
+    g.flush_file(&mut k, &mut c, &mut f, id, 0).unwrap();
+    assert_eq!(f.size(id).unwrap(), 400 * PAGE);
+}

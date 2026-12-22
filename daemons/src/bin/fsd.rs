@@ -10,7 +10,7 @@
 //! stream in its own job (`rt::fs`, libc); `GETVMO` answers a duplicate too. The file's bytes go through the streams: `READ`, `WRITE` and `APPEND` of a file are NOT_SUPPORTED, and `DataVmo` is
 //! (the state page and `rt::direct` go with STR11). `fsd` supplies each page of the file's blocks when a client first touches it and never touches a page of its own VMOs that may be absent. The
 //! cache has no cap and no count of files of its own (IOL3, OD410): the pages are charged to the job that dirtied them (WRITER_PAYS) or to `fsd`'s, and the job's limit, `memd`'s trims and the
-//! kernel's reclaim of clean pager pages bound it. (`CACHE_PAGES=<n>` is a test setting: a cap.) The logic is `doofs::cache` and `doofs::grants`; this file is the kernel half (`Kernel`) and the wiring.
+//! kernel's reclaim of clean pager pages bound it. (`CACHE_PAGES=<n>` and `DIRTY_PAGES=<n>` are test settings: a cap, and the dirty budget in pages.) The logic is `doofs::cache` and `doofs::grants`; this file is the kernel half (`Kernel`) and the wiring.
 //!
 //! **Leave to dirty pages and writeback (STR10).** No page goes dirty unless `fsd` granted it, and **the blocks are promised before the grant** (`Fs::reserve_pages`: a full disk is `NO_SPACE`
 //! at the write, never after it). A request for leave (GRANT) is served by `doofs::grants`: `max(asked, 64 pages)` in records of at most 64 pages, one promise each; spare grants come back first
@@ -19,6 +19,11 @@
 //! **A pass writes one record at a time, one transaction a record** (`Cache::write_back`: revoke the rest of the grant, `pager_query_dirty`, `Fs::write_runs`, `pager_writeback_done`), and the loop
 //! serves its requests between records. A record the file system refuses puts its pages back (`pager_writeback_fail`), keeps its promise, and is tried again at the next pass and at `sync`, which
 //! answers the error. The size and time of a file are the kernel's until written back (`STAT` and `FSTAT` flush nothing), and a query takes the dirty files' figures into their inodes first.
+//!
+//! **Why this cannot deadlock.** The server never touches a page of its own VMOs that may be absent (it reads a file's bytes from `doofs` and supplies copies), never waits for a client, and never waits for a
+//! page that only a client's store or `fsd`'s own answer can make: a pass of writeback writes one record a turn and the loop serves its requests between records, a fault that waits for room is served when the
+//! pass ends (never refused), and a call is refused at once (BUDGET) rather than held, so a writer that waits for `fsd` waits for a disk read or write that is under way and no more. `rt::direct` (the
+//! `DataVmo` of STR11's deletions) is not served any more: files go through streams.
 //!
 //! **Let-go (STR10).** When the last holder of a file's VMO has gone (NO_HOLDERS on the maker) its pages are written back and the VMO, the lenders and the node are let go: the kernel says when,
 //! `fsd` keeps no count of holders and no list of mappers.
@@ -1660,7 +1665,12 @@ pub fn app_main() -> i32 {
             lenders: BTreeMap::new(),
         },
         // (a tenth of the machine's memory may be dirty or promised for this volume: STR10)
-        grants: Grants::new(machine.ram_pages / DIRTY_BUDGET_RAM_DIV),
+        grants: Grants::new(
+            env.var(b"DIRTY_PAGES")
+                .and_then(|v| core::str::from_utf8(v).ok())
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(machine.ram_pages / DIRTY_BUDGET_RAM_DIV),
+        ),
         pass: false,
         failing: BTreeSet::new(),
         last_error: 0,
