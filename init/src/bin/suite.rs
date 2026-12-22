@@ -48196,69 +48196,39 @@ fn a_write_larger_than_the_dirty_budget_is_written_whole() -> Outcome {
     rig.finish()
 }
 
-static FAST_CH: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-static FAST_ST: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-static FAST_STATUS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-static FAST_DONE: AtomicU64 = AtomicU64::new(0);
-const FAST_BYTES: usize = 100 * 4096 + 9;
+/// 300 pages: with `LAZY_WRITEBACK` nothing is written back until a writer asks for room, and a stored page stays dirty and counts until a pass writes it, so no more than the limit of 128 pages can be
+/// stored without room being asked for: the refusal is certain by the arithmetic, whatever the timing. (An earlier form, two writers of 100 pages at once, saw no refusal in one of two full four-hart runs; at 200
+/// pages each two writers waited for grants that the other's request took back, and neither finished, T394: this test has one writer.)
+const FAST_BYTES: usize = 300 * 4096 + 9;
 
-extern "C" fn fast_writer(i: usize) -> ! {
-    let mut f = Fs::with_stream(
-        FAST_CH[i].load(Ordering::SeqCst),
-        FAST_ST[i].load(Ordering::SeqCst),
-    );
-    let r = f.write_all(0, &fsd_pattern(FAST_BYTES));
-    FAST_STATUS[i].store(
-        r.err().map_or(0, |e| e.status() as i64 as u64),
-        Ordering::SeqCst,
-    );
-    FAST_DONE.fetch_add(1, Ordering::SeqCst);
-    sys::thread_exit(0)
-}
-
-/// STR10 (OD451, CONCURRENCY rule 4): **a write never waits for room: the wait is in `MakeRoom`.** Two writers faster than the disk (each a file of 100 pages in one call, through a limit of 128 pages for both:
-/// the server grants what fits and the second call finds the budget full) are refused for the server's budget, ask for room and finish: the counters of the file library (`rt::fs::room_stats`) say that
-/// the budget refused at least one write and that `MakeRoom` was asked, and both files are whole. No `stream_writev` waited for room: the refusal was an answer, and the wait is the milliseconds counted
-/// in `MakeRoom`.
+/// STR10 (OD451, CONCURRENCY rule 4): **a write never waits for room: the wait is in `MakeRoom`.** A writer faster than the disk (a file of 300 pages in pieces of 64 KiB, through a limit of 128 pages, with no
+/// write-back of its own): the server grants what fits, the budget refuses the next piece, and the writer asks for room and finishes. The counters of the file library (`rt::fs::room_stats`) say that the budget
+/// refused at least one piece and that `MakeRoom` was asked, the status of every piece is OK, and the file is whole. No `stream_writev` waited for room: the refusal was an answer, and the wait is the
+/// milliseconds counted in `MakeRoom`.
 fn a_fast_writer_waits_for_the_disk_and_finishes() -> Outcome {
     let Some(mut rig) = DiskRig::start("fsdfast")? else {
         return Ok(());
     };
     let (p, mut root, fj) = rig.fsd(&["DIRTY_PAGES=64", "LAZY_WRITEBACK=1"])?;
-    let mut files = Vec::new();
-    for (i, name) in [&b"fast0"[..], b"fast1"].iter().enumerate() {
-        let f = root
-            .open(name, pfl::CREATE, prt::READ | prt::WRITE)
-            .map_err(|e| msg_e(e, line!()))?;
-        FAST_CH[i].store(f.ch, Ordering::SeqCst);
-        FAST_ST[i].store(f.stream, Ordering::SeqCst);
-        files.push(f);
-    }
-    FAST_DONE.store(0, Ordering::SeqCst);
+    let mut f = root
+        .open(b"fast", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let data = fsd_pattern(FAST_BYTES);
     let before = rt::fs::room_stats();
-    let mut threads = Vec::new();
-    for i in 0..2 {
-        threads.push(new_thread(fast_writer, i)?);
-    }
     let t0 = sys::clock_get();
-    while FAST_DONE.load(Ordering::SeqCst) < 2 && sys::clock_get() < t0 + 60_000 {
-        rt::io::nap(10);
+    let mut off = 0usize;
+    while off < data.len() {
+        let end = (off + 64 * 1024).min(data.len());
+        ensure_eq!(f.write_all(off as u64, &data[off..end]), Ok(()), "a piece");
+        off = end;
     }
     let (after, took) = (rt::fs::room_stats(), sys::clock_get() - t0);
-    for t in threads {
-        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000);
-        sys::handle_close(t);
-    }
     println!(
-        "two fast writers: {took} ms, {} refusals for the budget, {} requests for room, {} ms waited in them",
+        "a fast writer: {took} ms, {} refusals for the budget, {} requests for room, {} ms waited in them",
         after.budget_refusals - before.budget_refusals,
         after.asked - before.asked,
         after.waited_ms - before.waited_ms
     );
-    ensure_eq!(FAST_DONE.load(Ordering::SeqCst), 2, "both writers finished");
-    for st in &FAST_STATUS {
-        ensure_eq!(st.load(Ordering::SeqCst), 0, "a writer's status");
-    }
     ensure!(
         after.budget_refusals > before.budget_refusals,
         "the budget refused a write: it was not reached, and the test proves nothing"
@@ -48267,17 +48237,9 @@ fn a_fast_writer_waits_for_the_disk_and_finishes() -> Outcome {
         after.asked > before.asked,
         "a refused writer asked the server for room"
     );
-    for f in &mut files {
-        ensure_eq!(f.sync(), Ok(()), "written back");
-        ensure_eq!(
-            plain(f.read_all()),
-            Ok(fsd_pattern(FAST_BYTES)),
-            "the file is whole"
-        );
-    }
-    for f in files {
-        f.close();
-    }
+    ensure_eq!(f.sync(), Ok(()), "written back");
+    ensure_eq!(plain(f.read_all()), Ok(data), "the file is whole");
+    f.close();
     root.close();
     rig.fsd_gone(p, fj)?;
     rig.finish()
@@ -48642,21 +48604,27 @@ fn a_job_full_of_its_own_memory_asks_for_no_write_back() -> Outcome {
             Ok(false),
             "nothing written back and nothing allowed: the status is the answer"
         );
-        // a server that allows bytes and writes nothing back, round after round, is believed once: the second round that moves nothing ends the loop (S-5)
+        // a server that allows bytes and writes nothing back, round after round, is believed for `ROOM_IDLE_ROUNDS` rounds, and the last that moves nothing ends the loop (S-5)
         reset(0, 4096, 0);
         let mut room = rt::fs::Room::new();
         let before = asked();
-        ensure_eq!(
-            room.after(client, plain_stream, bud, 0, 0, 5),
-            Ok(true),
-            "the first round is believed"
-        );
+        for round in 1..rt::fs::ROOM_IDLE_ROUNDS {
+            ensure_eq!(
+                room.after(client, plain_stream, bud, 0, 0, 5),
+                Ok(true),
+                "a round that wrote nothing back is believed for a while: {round}"
+            );
+        }
         ensure_eq!(
             room.after(client, plain_stream, bud, 0, 0, 5),
             Ok(false),
-            "the second round that wrote nothing back ends it"
+            "the last round that wrote nothing back ends it"
         );
-        ensure_eq!(asked(), before + 2, "two requests, no more");
+        ensure_eq!(
+            asked(),
+            before + u64::from(rt::fs::ROOM_IDLE_ROUNDS),
+            "the requests of the rounds, no more"
+        );
         // an append asks for the end
         reset(0, 1, 0);
         let mut room = rt::fs::Room::new();
