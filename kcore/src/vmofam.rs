@@ -1203,31 +1203,56 @@ pub fn supply_step<M: PhysMem>(
         Err(e) => return SupplyStep::Done(Err((cur.done, e))),
     };
     cur.done += got;
+    supply_stopped(mem, ((dst, dpage), (src, spage), count), cur.done, err)
+}
+
+/// What a batch that moved pages up to `done` comes to, with the error it stopped at (a frame of its own: KT13).
+#[inline(never)]
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: done <= count
+fn supply_stopped<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    ((dst, dpage), (src, spage), count): ((VmoRef, u64), (VmoRef, u64), u64),
+    done: u64,
+    err: Option<VmoError>,
+) -> SupplyStep {
     match err {
         // (a page that came back meanwhile is nothing to wait for: the next step moves it)
         Some(VmoError::NeedPager)
-            if post_swap_wait(mem, src, (spage + cur.done, count - cur.done)) =>
+            if post_swap_wait(mem, (dst, dpage + done), (src, spage + done), count - done) =>
         {
             SupplyStep::Swap
         }
         Some(VmoError::NeedPager) => SupplyStep::More,
-        Some(VmoError::Busy) if cur.done > 0 => SupplyStep::Held,
-        Some(e) => SupplyStep::Done(Err((cur.done, e))),
-        None if cur.done >= count => SupplyStep::Done(Ok(())),
+        Some(VmoError::Busy) if done > 0 => SupplyStep::Held,
+        Some(e) => SupplyStep::Done(Err((done, e))),
+        None if done >= count => SupplyStep::Done(Ok(())),
         None => SupplyStep::More,
     }
 }
 
-/// The need of a supply that met a source page out on swap the destination lacks (`Vmos::post_supply_swap_need`): page `page` of `src`, `left` pages still to move
+/// The need of a supply that met a source page out on swap the destination lacks (`Vmos::post_supply_swap_need`): page `spage` of `src`, `left` pages still to move
 /// from it. Whether one was posted. A frame of its own (KT13).
 #[inline(never)]
 fn post_swap_wait<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
-    src: VmoRef,
-    (page, left): (u64, u64),
+    (dst, dpage): (VmoRef, u64),
+    (src, spage): (VmoRef, u64),
+    left: u64,
 ) -> bool {
-    mem.fam(src).vmos.post_supply_swap_need(src.id, page, left)
+    // (the run the swap area may read ahead: the pages the destination lacks, in a row from this one, at most `SWAP_READ_AHEAD` and no more than the supply has left; the two
+    // families are looked at one after the other)
+    let run = mem
+        .fam(dst)
+        .vmos
+        .dest_missing_run(dst.id, dpage, left.min(SWAP_READ_AHEAD));
+    mem.fam(src)
+        .vmos
+        .post_supply_swap_need(src.id, spage, run.max(1))
 }
+
+/// The most pages of the run a supply's wait for a source page out on swap asks the swap area to read (the page waited for and those after it that the destination lacks, T389): the
+/// work of the area's read-ahead under its locks is bounded by it.
+pub const SWAP_READ_AHEAD: u64 = 64;
 
 /// The batch of [`supply_step`]: the frames of its `n` pages in this frame, its phases each in its own (KT13).
 #[inline(never)]

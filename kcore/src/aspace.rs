@@ -7092,6 +7092,17 @@ impl Vmos {
         })
     }
 
+    /// The pages from `dpage` of the pager VMO `dst` that the destination lacks, in a row, at most `max` (T389: the run a supply's swap read asks the swap area to read ahead,
+    /// which stops at a page the destination has: it is not read back for nothing). A bounded look (at most `max` pages, each O(1)). A frame of its own (KT13).
+    #[inline(never)]
+    pub fn dest_missing_run(&self, dst: u64, dpage: u64, max: u64) -> u64 {
+        let mut n = 0;
+        while n < max && !self.dest_has_page(dst, dpage.saturating_add(n)) {
+            n = n.saturating_add(1);
+        }
+        n
+    }
+
     /// One page of `supply_in`: frame `pfn` becomes page `page` of the pager VMO `dst` (charged to `djob`): whether it did (`false`: the page was supplied already, or **is not the pager's to
     /// supply**: the source keeps its page and nothing is charged). A frame of its own (KT13).
     ///

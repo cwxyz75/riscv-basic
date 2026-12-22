@@ -1880,23 +1880,25 @@ fn supply_begin(
 /// supply is in progress) and goes at the end, whatever the end was (a kill included): the threads it held off are woken, and their lends to this thread go. A
 /// frame of its own (KT13).
 #[inline(never)]
-fn supply_finish(call: &ksys::pager::SupplyCall) -> Result<(), Status> {
-    let mut prog = ksys::pager::SupplyProgress::default();
+fn supply_finish(
+    call: &ksys::pager::SupplyCall,
+    prog: &mut ksys::pager::SupplyProgress,
+) -> SupplyFlow {
     let r = loop {
-        let outcome = supply_steps(call, &mut prog);
+        let outcome = supply_steps(call, prog);
         // (the need the refusal posted is taken before the waits end: ending them may run other processes' steps on this thread)
         let need = if outcome == ksys::pager::SupplyOutcome::Wait {
             crate::vmofam::take_need()
         } else {
             None
         };
-        if let Some(ending) = ksys::pager::pager_supply_ending(call, &mut prog) {
+        if let Some(ending) = ksys::pager::pager_supply_ending(call, prog) {
             if let Some(mut env) = super::pagers::KernelEnv::new() {
                 ksys::pager::end_waits(&mut env, &ending);
             }
         }
         match outcome {
-            ksys::pager::SupplyOutcome::More => supply_pause_hook(&prog),
+            ksys::pager::SupplyOutcome::More => supply_pause_hook(prog),
             ksys::pager::SupplyOutcome::Wait => {
                 // (no need: the destination went, and the next step answers BAD_HANDLE. The wait does not stop for a suspension: this thread holds the source's
                 // mark, and is killed out of it)
@@ -1909,13 +1911,9 @@ fn supply_finish(call: &ksys::pager::SupplyCall) -> Result<(), Status> {
                             break Err(Status::Interrupted);
                         }
                     }
-                    // (T389: the next source page is out on swap and the destination lacks it: wait for the swap read as any call waits for a page it needs, with no lock held and
-                    // holding the source's mark (the source's page is read back in the mark's hold: nothing swaps it out meanwhile). The area's death, a failed read and
-                    // a starved read end the call with their statuses; the pages moved stay moved)
+                    // (T389: the next source page is out on swap and the destination lacks it: the caller waits for the swap read, a frame shallower than this one)
                     Some(need) if need.kind() == kcore::aspace::NeedKind::Page => {
-                        if let Err(e) = supply_wait_swap(need) {
-                            break Err(e);
-                        }
+                        return SupplyFlow::Swap(need);
                     }
                     _ => {}
                 }
@@ -1923,10 +1921,22 @@ fn supply_finish(call: &ksys::pager::SupplyCall) -> Result<(), Status> {
             ksys::pager::SupplyOutcome::Done(r) => break r,
         }
     };
+    SupplyFlow::Done(r)
+}
+
+/// What `supply_finish` came to (T389).
+enum SupplyFlow {
+    /// The supply is over, with the call's answer (`supply_over` follows).
+    Done(Result<(), Status>),
+    /// The next source page is out on swap and the destination lacks it: wait for its swap read with this need, then call `supply_finish` again (it goes on from the pages moved).
+    Swap(kcore::aspace::PagerNeed),
+}
+
+/// The end of a supply, whatever it came to: the source's mark goes, the threads it held off are woken and their lends to this thread go. A frame of its own (KT13).
+#[inline(never)]
+fn supply_over(call: &ksys::pager::SupplyCall) {
     mem_section(false, |m| ksys::pager::pager_supply_end(&mut *m.mem, call));
-    // (the source's mark is down: the threads it held off are woken, and their lends to this thread go)
     super::fence::ended(&[call.source()]);
-    r
 }
 
 /// The wait of `supply_finish` for a source page's swap read (T389): `Ok` when the page is back (or its wait is no longer needed), the answer of the wait otherwise;
@@ -2065,7 +2075,21 @@ pub(super) fn pager_supply_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Re
         return bad(e);
     }
     walk_run(call.walk);
-    match supply_finish(&call) {
+    let mut prog = ksys::pager::SupplyProgress::default();
+    // (T389: a source page out on swap is waited for here, between two parts of the supply, holding the source's mark: nothing swaps it out meanwhile. The area's death, a failed read
+    // and a starved read end the call with their statuses, a kill or an interrupt with INTERRUPTED; the pages moved stay moved. A suspension does not stop the wait: the thread holds the mark)
+    let r = loop {
+        match supply_finish(&call, &mut prog) {
+            SupplyFlow::Done(r) => break r,
+            SupplyFlow::Swap(need) => {
+                if let Err(e) = supply_wait_swap(need) {
+                    break Err(e);
+                }
+            }
+        }
+    };
+    supply_over(&call);
+    match r {
         Ok(()) => Ok((None, None)),
         Err(e) => bad(e),
     }
