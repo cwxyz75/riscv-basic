@@ -3,7 +3,9 @@
 
 #![allow(dead_code)]
 
-use fileserver::{Backend, Conn, Kind, Outcome, QueryOut, Req, Sent, Server, Token, Transport};
+use fileserver::{
+    Backend, Conn, Kind, Lent, Outcome, QueryOut, Req, Sent, Server, Token, Transport,
+};
 use proto::file::{self, op, rights as pr, status, StatInfo};
 use std::collections::{BTreeMap, BTreeSet};
 use svc::{AccountId, Accounts, Limits, Refuse};
@@ -15,6 +17,14 @@ pub const VOLUME: u64 = 0x5eed;
 
 /// The runtime's `Core`, as far as the handler uses it. Channels numbered `BAD_CHANNEL` and above are not a channel end the port can watch.
 pub const BAD_CHANNEL: u64 = 1 << 40;
+
+/// Run `f` with the model's own allocations exempt from a test's failing allocator (the model is not the code under test).
+pub fn exempt<R>(f: impl FnOnce() -> R) -> R {
+    failalloc::EXEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let r = f();
+    failalloc::EXEMPT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    r
+}
 
 pub struct Model {
     pub accounts: Accounts,
@@ -97,7 +107,7 @@ impl Transport<Conn<u32, ()>> for Model {
         self.accounts.charge_conn(account)?;
         let key = self.next_key;
         self.next_key += 1;
-        self.conns.insert(key, (account, conn));
+        exempt(|| self.conns.insert(key, (account, conn)));
         self.last_key = key;
         Ok(key)
     }
@@ -106,7 +116,7 @@ impl Transport<Conn<u32, ()>> for Model {
         if let Some((a, c)) = self.conns.remove(&key) {
             self.accounts.release_conn(a);
             self.accounts.reap(a);
-            self.closed.push(c);
+            exempt(|| self.closed.push(c));
         }
         self.parked_keys.remove(&key);
     }
@@ -124,8 +134,10 @@ impl Transport<Conn<u32, ()>> for Model {
     }
 
     fn close_handle(&mut self, handle: u64) {
-        self.closed_handles.insert(handle);
-        self.close_log.push(handle);
+        exempt(|| {
+            self.closed_handles.insert(handle);
+            self.close_log.push(handle);
+        });
     }
 
     fn notify(&mut self, handle: u64) -> bool {
@@ -209,6 +221,13 @@ pub struct MemBackend {
     /// Refuse the next `open_data` with this status.
     pub stream_refusal: Option<i32>,
     pub stream_log: Vec<(u32, u32, bool)>,
+    /// The model of the lenders (STR17): per node, the connections counted at its read and its write lender, the lenders made and closed (a lender is made when its
+    /// count rises from 0 and closed when it falls to 0), and the handles that were answered.
+    pub lent: BTreeMap<u32, [u32; 2]>,
+    pub lenders_made: u32,
+    pub lenders_closed: u32,
+    /// Refuse an `open_data` that would make a new lender with this status (the server's job at its limit).
+    pub lender_refusal: Option<i32>,
 }
 
 /// The first handle number `open_data` hands out (a made-up number: the model has no kernel).
@@ -230,7 +249,47 @@ impl MemBackend {
             streams: false,
             stream_refusal: None,
             stream_log: Vec::new(),
+            lent: BTreeMap::new(),
+            lenders_made: 0,
+            lenders_closed: 0,
+            lender_refusal: None,
         }
+    }
+
+    fn lend(&mut self, node: u32, l: Lent) -> Result<(), i32> {
+        let i = match l {
+            Lent::None => return Ok(()),
+            Lent::Read => 0,
+            Lent::Write => 1,
+        };
+        if self.lent.get(&node).map_or(0, |c| c[i]) == 0 {
+            if let Some(st) = self.lender_refusal.take() {
+                return Err(st);
+            }
+            self.lenders_made += 1;
+        }
+        let c = exempt(|| self.lent.entry(node).or_insert([0, 0]));
+        c[i] += 1;
+        Ok(())
+    }
+
+    fn unlend_one(&mut self, node: u32, l: Lent) {
+        let i = match l {
+            Lent::None => return,
+            Lent::Read => 0,
+            Lent::Write => 1,
+        };
+        let c = exempt(|| self.lent.entry(node).or_insert([0, 0]));
+        assert!(c[i] > 0, "a lender's count never falls below 0");
+        c[i] -= 1;
+        if c[i] == 0 {
+            self.lenders_closed += 1;
+        }
+    }
+
+    /// The connections counted at `node`'s (read, write) lender.
+    pub fn lent_counts(&self, node: u32) -> (u32, u32) {
+        self.lent.get(&node).map_or((0, 0), |c| (c[0], c[1]))
     }
 
     fn live(&self) -> Result<(), i32> {
@@ -277,7 +336,7 @@ impl Backend for MemBackend {
     }
 
     fn changed(&mut self, node: u32) {
-        self.changed.push(node);
+        exempt(|| self.changed.push(node));
     }
 
     fn child_ext(&mut self, _parent: &(), _account_file_bytes: Option<u32>) -> Result<(), i32> {
@@ -290,7 +349,9 @@ impl Backend for MemBackend {
 
     fn conn_closed(&mut self, conn: Conn<u32, ()>) {
         self.closed_conns += 1;
-        self.fs.release(conn.node);
+        self.unlend_one(conn.node, conn.lent);
+        // (the tree is the model's: its own allocations are not the handler's)
+        exempt(|| self.fs.release(conn.node));
     }
 
     fn open_data(
@@ -299,15 +360,27 @@ impl Backend for MemBackend {
         node: u32,
         rights: u32,
         append: bool,
-    ) -> Result<Option<u64>, i32> {
+    ) -> Result<Option<(u64, Lent)>, i32> {
         if let Some(st) = self.stream_refusal.take() {
             return Err(st);
         }
         if !self.streams {
             return Ok(None);
         }
-        self.stream_log.push((node, rights, append));
-        Ok(Some(STREAM_BASE + self.stream_log.len() as u64))
+        let lent = if rights & pr::WRITE != 0 {
+            Lent::Write
+        } else if rights & pr::READ != 0 {
+            Lent::Read
+        } else {
+            return Ok(None);
+        };
+        self.lend(node, lent)?;
+        exempt(|| self.stream_log.push((node, rights, append)));
+        Ok(Some((STREAM_BASE + self.stream_log.len() as u64, lent)))
+    }
+
+    fn unlend(&mut self, node: u32, lent: Lent) {
+        self.unlend_one(node, lent);
     }
 
     fn by_stream(&mut self, _node: u32) -> bool {
@@ -473,7 +546,7 @@ impl Backend for MemBackend {
         Ok((at, n))
     }
 
-    fn get_vmo(&mut self, node: u32, _conn_rights: u32) -> Result<(u64, u64), i32> {
+    fn get_vmo(&mut self, node: u32, _conn_rights: u32, _lent: Lent) -> Result<(u64, u64), i32> {
         match self.fs.kind(node) {
             Ok(memfs::Kind::File) => Ok((VMO_HANDLE, self.fs.size(node).unwrap_or(0))),
             Ok(_) => Err(status::BAD_REQUEST),

@@ -142,6 +142,66 @@ fn spawn_child(p: &prog::Prog) -> i32 {
     status
 }
 
+/// `probe opens <name> <count> <r|rw>` (STR17): the client's half of an open. Say `ready`, wait for a byte on STDIN, then open `name` (in the working directory) up to `count` times,
+/// keeping the **stream** each open made (in this program's own job: that is where an open's object is) and closing the connection at once, so that the server's connection limit is
+/// never what stops it. Say `opened <n> refused <status>` (the status that stopped it, 0 if none did), then hold the streams until STDIN closes.
+fn opens(p: &prog::Prog) -> i32 {
+    let arg = |i: usize| p.args().get(i).map(|a| &a[..]);
+    let (Some(name), Some(count), Some(mode)) = (arg(1), arg(2), arg(3)) else {
+        return 2;
+    };
+    let count: usize = core::str::from_utf8(count)
+        .ok()
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    let want = if mode == b"rw" {
+        rights::READ | rights::WRITE
+    } else {
+        rights::READ
+    };
+    let Some(cwd) = p.env.namespace(b".") else {
+        return 1;
+    };
+    let mut dir = Fs::new(cwd);
+    if let Err(c) = p.out(b"ready\n") {
+        return c;
+    }
+    if let Some(stdin) = p.stdin {
+        let mut b = [0u8; 1];
+        if rt::io::read(stdin, &mut b) != Ok(1) {
+            return 3;
+        }
+    }
+    let mut streams = alloc::vec::Vec::new();
+    let end = loop {
+        if streams.len() >= count {
+            break 0;
+        }
+        match dir.open(name, 0, want) {
+            Ok(f) => {
+                streams.push(f.stream);
+                sys::handle_close(f.ch);
+            }
+            Err(e) => break e.status(),
+        }
+    };
+    if let Err(c) = p.out(format!("opened {} refused {}\n", streams.len(), end).as_bytes()) {
+        return c;
+    }
+    if let Some(stdin) = p.stdin {
+        let mut b = [0u8; 8];
+        while let Ok(n) = rt::io::read(stdin, &mut b) {
+            if n == 0 {
+                break;
+            }
+        }
+    }
+    for s in streams {
+        sys::handle_close(s);
+    }
+    0
+}
+
 fn accounts(p: &prog::Prog) -> i32 {
     match p.args().get(1).map(|a| &a[..]) {
         Some(b"once") => return accounts_once(p, false),
@@ -190,6 +250,9 @@ pub fn app_main() -> i32 {
     // account's limit, whatever the server's pool is.
     if p.args().first().map(|a| &a[..]) == Some(&b"accounts"[..]) {
         return accounts(&p);
+    }
+    if p.args().first().map(|a| &a[..]) == Some(&b"opens"[..]) {
+        return opens(&p);
     }
     let Some(cwd) = p.env.namespace(b".") else {
         return match p.out(b"probe: no working directory\n") {

@@ -326,3 +326,13 @@ Each test is written first and watched failing on the STR9 shape.
   - No smoke, no soak.
 - **Review:** Opus, since there is no kernel or rights change. If the lender's count or the close-and-hold order gains new wait logic, an
   Opus re-review of that fix diff.
+
+## Implementation notes (engineer, 2026-12-21)
+
+- **Where the lender state lives:** `memfs::Lenders<H>` in each `PagedFile` (counts, handles, the number made since the last NO_HOLDERS); `fileserver::Lent` marks the lender a connection is counted at (`Conn.lent`), and `Backend::open_data` returns it, `Backend::unlend` gives it back (on the connection's close, and when an open is refused after the connection was counted). memfsd closes a lender at a count of 0.
+- **Deviation from the test list:** `memfs/tests/owners.rs::the_holders_of_a_file_are_charged_to_its_account` is not lost. `set_hold_cost` stays for the lenders' 1 KiB charge, so the test was renamed `the_lenders_of_a_file_are_charged_to_its_account` and now counts lenders.
+- **Boot-image files:** one read lender over the `image_copy`, made at the first open and kept for good, with no count and no charge (their connections are `Lent::None`; the lenders are bounded by the image's files). `GETVMO` of an image file answers a duplicate of it; the old `file_vmo` child is gone.
+- **procd:** the reply is the File itself (READ|INSPECT|TRANSFER, made at the open) and the client makes the stream. `held_bytes` adds the File's 1 KiB object (`FILE_OBJECT_BYTES`), so `many_open_proc_files_meet_the_openers_account` now gives its account 3 x (4096 + 1024) and `memfsd_gives_each_file_its_own_vmo` counts no object for a `GETVMO` (the lender is made at the open).
+- **Client:** `rt::fs::stream_from_reply(h, rights, append)` makes the stream and closes `h` whatever happens; a refusal is the kernel's `Quota`/`NoMemory` (libc: ENOMEM through `errno_of`), after which `open_stop_with` closes the connection. The server's created or truncated file stays so (as when a client dies after the reply).
+- **Not built, by the ticket's own order:** exec / TEXT_BUSY through the write lender is DL4's. STR19 item 5 (memfsd `file_vmo` page rounding) is STR19's.
+- **Docs:** INVARIANTS J7 rewritten for the lenders; FILE-STATUS has the plain-failure entry; `proto/src/file.rs` documents the reply; the S4-SPEC amendment of 2026-12-21 (OD445) is appended word for word from the approved draft.

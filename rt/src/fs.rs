@@ -238,7 +238,35 @@ fn finish(r: Result<(usize, usize), rpc::CallError>) -> Result<(usize, usize), F
     })
 }
 
-/// One connection to a node, and, for a regular file whose server stores its data by stream (STR9), the **stream** its `OPEN` or `CLONE` reply carried. With a stream, `read`,
+/// The stream a client makes from the handle an `OPEN` or `CLONE` reply carried (STR17): a File of the file's VMO, a duplicate of the server's lender. The stream is made **in the caller's own job**
+/// (job 0), so what an open makes is charged to the opener and the server spends nothing for it beyond the duplicate; `flags` is READ if `rights` has READ, WRITE if it has WRITE, and APPEND if
+/// `append` (the open's flag, which the server checked needs WRITE). The handle is closed whatever the answer: the stream keeps the File alive, and `GETVMO` asks again. `Ok(0)` for a connection
+/// with neither READ nor WRITE (the server sends none then, and a handle that came is closed). The error is the kernel's status of `stream_create` (`QUOTA`, `NO_MEMORY`).
+pub fn stream_from_reply(h: u64, rights: u32, append: bool) -> Result<u64, i32> {
+    let mut f = 0;
+    if rights & file::rights::READ != 0 {
+        f |= abi::stream::READ;
+    }
+    if rights & file::rights::WRITE != 0 {
+        f |= abi::stream::WRITE;
+        if append {
+            f |= abi::stream::APPEND;
+        }
+    }
+    if f == 0 {
+        sys::handle_close(h);
+        return Ok(0);
+    }
+    let r = sys::stream_create(h, f, 0, 0);
+    sys::handle_close(h);
+    if r.status != 0 {
+        return Err(r.status);
+    }
+    Ok(r.a1 as u64)
+}
+
+/// One connection to a node, and, for a regular file whose server stores its data by stream (STR9), the **stream** its client made from what the `OPEN` or `CLONE` reply carried (STR17: a File,
+/// from which `open` and `clone_conn` make the stream in the caller's own job). With a stream, `read`,
 /// `read_into`, `read_all`, `write`, `write_all`, `append` and `size` are system calls on it and send no message; a server that sent none is served by `READ`, `WRITE`, `APPEND` and
 /// `GETSIZE`. `Fs::new` makes a **view** (no stream, nothing owned): a caller that borrows a connection it does not own uses it for directory work; [`Fs::close`] closes both handles.
 pub struct Fs {
@@ -264,6 +292,14 @@ impl Fs {
     /// A connection with its file's stream (`stream` 0: none).
     pub fn with_stream(ch: u64, stream: u64) -> Fs {
         Fs { ch, stream }
+    }
+
+    /// The stream of the handle a reply carried (`None`: the server sent none, and the client reads and writes by message): see [`stream_from_reply`].
+    fn stream_of(handle: Option<u64>, rights: u32, append: bool) -> Result<u64, i32> {
+        match handle {
+            Some(h) => stream_from_reply(h, rights, append),
+            None => Ok(0),
+        }
     }
 
     fn next_txid(&mut self) -> u32 {
@@ -457,7 +493,16 @@ impl Fs {
         let a = if wait { file::registry::OPEN_WAIT } else { 0 };
         let r = self.call(file::op::OPEN, flags, rights, a, 0, path, Some(theirs));
         match r {
-            Ok(a) if a.status == 0 => Ok(Fs::with_stream(mine, a.handle.unwrap_or(0))),
+            Ok(a) if a.status == 0 => {
+                match Self::stream_of(a.handle, rights, flags & file::flags::APPEND != 0) {
+                    Ok(stream) => Ok(Fs::with_stream(mine, stream)),
+                    Err(e) => {
+                        // (the connection goes: the server counts it at its lender until it hears of the close, and the open fails with the stream's status)
+                        sys::handle_close(mine);
+                        Err(Stopped::Status(FsError::Status(e)))
+                    }
+                }
+            }
             Ok(a) => {
                 sys::handle_close(mine);
                 if let Some(h) = a.handle {
@@ -480,7 +525,13 @@ impl Fs {
         }
         let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
         match self.call(file::op::CLONE, 0, rights, 0, 0, &[], Some(theirs)) {
-            Ok(a) if a.status == 0 => Ok(Fs::with_stream(mine, a.handle.unwrap_or(0))),
+            Ok(a) if a.status == 0 => match Self::stream_of(a.handle, rights, false) {
+                Ok(stream) => Ok(Fs::with_stream(mine, stream)),
+                Err(e) => {
+                    sys::handle_close(mine);
+                    Err(FsError::Status(e))
+                }
+            },
             Ok(a) => {
                 sys::handle_close(mine);
                 if let Some(h) = a.handle {
@@ -1050,7 +1101,7 @@ impl Fs {
         Ok(out)
     }
 
-    /// The file's VMO (read-only; a boot-image file's own pages, T307) and the `(offset, length)` of the file in it (the offset is 0 from memfsd).
+    /// A File of the file's VMO (read-only unless the connection may write; a boot-image file's own bytes, T307): a duplicate of the server's lender (STR17), and the `(offset, length)` of the file in it (the offset is 0 from memfsd).
     pub fn get_vmo(&mut self) -> Result<(u64, u64, u64), FsError> {
         let a = self.call(file::op::GETVMO, 0, 0, 0, 0, &[], None)?;
         if a.status != 0 {

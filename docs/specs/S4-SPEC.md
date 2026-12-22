@@ -706,3 +706,16 @@ It adds to section 7 and to the amendment of 2026-12-17 (second), executing a fi
 4. **Renaming and removing are not refused.** An installer writes a new file and renames it over the old; programs that are running keep the file they started from.
 5. **Shared libraries follow the same rule,** since they are mapped the same way.
 6. **Statuses.** `TEXT_BUSY` is listed in FILE-STATUS (the amendment of 2026-11-30).
+
+## Amendment 2026-12-21: opening a file hands out a File (OD445) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-21** ("Approve the drafts"), on the text in `docs/records/spec-drafts-2026-12-21.md` (OD447). The approval covers that text and no other. An agent may not amend a spec without it.
+
+This takes the place of the text the owner approved for STR17 on 2026-12-21, which said "a view of the file". The change is the word and what follows from it.
+
+1. The reply to an `Open` of a regular file carries one handle: a **File** (KERNEL-V1-SPEC, the amendment of 2026-12-21) with READ if the connection has READ and WRITE if it has WRITE. The client
+   makes its stream from it, in its own job. A file of the boot image has a File with READ only.
+2. In the amendment of 2026-12-01, `GetVmo` answers "with a handle to **the file's own VMO**": that becomes "with a **File** over the file's own VMO". Its rights are as that amendment gives them. The operation
+   keeps its name.
+3. In the sixth amendment of 2026-12-20, "a view" becomes "a File", and item 3's "The server keeps no count of its own, since it hears of a closed connection later and a stream may outlive its
+   connection" becomes "The server counts its writable connections through the write File it keeps for them".
