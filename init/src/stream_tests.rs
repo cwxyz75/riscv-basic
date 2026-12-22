@@ -670,7 +670,7 @@ pub fn an_appender_whose_source_page_never_comes_stops_nobody() -> Outcome {
     let (pager, chan) = (pg.a1 as u64, pg.a2 as u64);
     let pvm = ok(sys::pager_create_vmo(pager, 7, 4096, 0), "a pager's VMO")?.a1 as u64;
     let at = ok(
-        sys::process_map_anywhere(me()?, pvm, 0, 4096, PF_R),
+        sys::process_map_anywhere(me()?, pvm, 0, 4096, PF_R | MW),
         "map it",
     )?
     .a1 as u64;
@@ -1778,7 +1778,7 @@ pub fn a_mapping_alone_keeps_a_file_held() -> Outcome {
     let v = claimed_file(2, true, 4096)?;
     let w = view(v)?;
     let at = ok(
-        sys::process_map_anywhere(me()?, w, 0, 4096, PF_R | PF_W),
+        sys::process_map_anywhere(me()?, w, 0, 4096, PF_R | PF_W | MW),
         "map through the view",
     )?
     .a1 as u64;
@@ -1792,7 +1792,7 @@ pub fn a_mapping_alone_keeps_a_file_held() -> Outcome {
     // (part of it unmapped: a split is one region more, and both halves are counted until the rest goes)
     let w2 = view(v)?;
     let at2 = ok(
-        sys::process_map_anywhere(me()?, w2, 0, 2 * 4096, PF_R),
+        sys::process_map_anywhere(me()?, w2, 0, 2 * 4096, PF_R | MW),
         "a read-only mapping of two pages through another view",
     )?
     .a1 as u64;
@@ -1815,7 +1815,7 @@ pub fn a_mapping_alone_keeps_a_file_held() -> Outcome {
     hears(v, "the last mapping went")?;
     // (a mapping through the maker's own object is not outside)
     let own = ok(
-        sys::process_map_anywhere(me()?, v, 0, 4096, PF_R),
+        sys::process_map_anywhere(me()?, v, 0, 4096, PF_R | MW),
         "map through the maker's own object",
     )?
     .a1 as u64;
@@ -1832,7 +1832,7 @@ pub fn a_killed_clients_holds_are_given_back() -> Outcome {
     let a = view(v)?;
     let s = stream(a, ast::READ)?;
     let m = ok(
-        sys::process_map_anywhere(me()?, a, 0, 4096, PF_R),
+        sys::process_map_anywhere(me()?, a, 0, 4096, PF_R | MW),
         "map through a view",
     )?
     .a1 as u64;
@@ -1874,7 +1874,7 @@ fn a_forked_private_mapping_case(parent_first: bool) -> Outcome {
     )?
     .a1 as u64;
     let at = ok(
-        sys::process_map_anywhere(me()?, c, 0, 8192, PF_R | PF_W),
+        sys::process_map_anywhere(me()?, c, 0, 8192, PF_R | PF_W | MW),
         "map the copy",
     )?
     .a1 as u64;
@@ -2640,7 +2640,14 @@ pub fn a_file_mapped_privately_can_be_cut() -> Outcome {
     let fv = view(v)?;
     let child = ok(sys::file_copy(fv, 0, 4 * FP_PAGE, 0, 0), "a private copy")?.a1 as u64;
     ensure_eq!(
-        st(sys::process_map(me, v, PG_MAP, 0, 4 * FP_PAGE, PF_R | PF_W)),
+        st(sys::process_map(
+            me,
+            v,
+            PG_MAP,
+            0,
+            4 * FP_PAGE,
+            PF_R | PF_W | MW
+        )),
         Some(S::Ok),
         "map the file"
     );
@@ -2652,7 +2659,7 @@ pub fn a_file_mapped_privately_can_be_cut() -> Outcome {
             PG_MAP + 8 * FP_PAGE,
             0,
             4 * FP_PAGE,
-            PF_R
+            PF_R | MW
         )),
         Some(S::Ok),
         "map the child"
@@ -2771,7 +2778,7 @@ pub fn a_pager_that_keeps_old_bytes_cannot_show_them_after_a_cut_and_regrowth() 
     ensure!(got.iter().all(|&b| b == 0), "vmo_read shows zeros");
     // a mapped load, a byte in every page past the cut
     let at = ok(
-        sys::process_map_anywhere(me()?, v, 0, 8 * FP_PAGE, PF_R),
+        sys::process_map_anywhere(me()?, v, 0, 8 * FP_PAGE, PF_R | MW),
         "map the file",
     )?
     .a1 as u64;
@@ -2848,7 +2855,7 @@ pub fn a_hole_of_a_gibibyte_reads_zeros_with_no_request() -> Outcome {
         "only the supplied page: the reads made nothing"
     );
     let at = ok(
-        sys::process_map_anywhere(me()?, v, 512 << 20, FP_PAGE, PF_R),
+        sys::process_map_anywhere(me()?, v, 512 << 20, FP_PAGE, PF_R | MW),
         "map a hole page",
     )?
     .a1 as u64;
@@ -2894,7 +2901,7 @@ pub fn a_store_into_a_hole_waits_for_the_grant_and_the_writer_pays() -> Outcome 
     )?;
     let vw = view(v)?;
     let at = ok(
-        sys::process_map_anywhere(me()?, vw, 0, 8 * TD_PAGE, PF_R | PF_W),
+        sys::process_map_anywhere(me()?, vw, 0, 8 * TD_PAGE, PF_R | PF_W | MW),
         "map the view",
     )?
     .a1 as u64;
@@ -3219,7 +3226,7 @@ pub fn a_store_to_a_clean_page_waits_for_the_servers_grant() -> Outcome {
             TD_MAP,
             0,
             4 * TD_PAGE,
-            PF_R | PF_W
+            PF_R | PF_W | MW
         )),
         Some(S::Ok),
         "map the view"
@@ -3296,7 +3303,7 @@ pub fn a_refused_grant_faults_a_mapped_store() -> Outcome {
             TD_MAP,
             0,
             4 * TD_PAGE,
-            PF_R | PF_W
+            PF_R | PF_W | MW
         )),
         Some(S::Ok),
         "map the view"
@@ -3464,7 +3471,7 @@ pub fn a_system_call_writing_into_a_mapped_file_waits_before_it_has_effects() ->
             TD_MAP,
             0,
             4 * TD_PAGE,
-            PF_R | PF_W
+            PF_R | PF_W | MW
         )),
         Some(S::Ok),
         "map the view"
@@ -3640,7 +3647,7 @@ pub fn a_pi_lock_on_a_shared_word_in_a_trapped_file_is_not_supported() -> Outcom
             TD_MAP,
             0,
             4 * TD_PAGE,
-            PF_R | PF_W
+            PF_R | PF_W | MW
         )),
         Some(S::Ok),
         "map the view"
@@ -3986,7 +3993,7 @@ pub fn a_store_through_a_mapping_is_paid_by_the_storing_job() -> Outcome {
     let server = wp_job(root, 64)?;
     let (pager, ch, v) = wp_file(server)?;
     let at = ok(
-        sys::process_map_anywhere(me()?, v, 0, FP_PAGE, PF_R | PF_W),
+        sys::process_map_anywhere(me()?, v, 0, FP_PAGE, PF_R | PF_W | MW),
         "map the file",
     )?
     .a1 as u64;
@@ -4965,7 +4972,7 @@ pub fn a_file_refuses_every_vmo_call() -> Outcome {
     }
     // what takes a File: a mapping, a stream, a read request, a private copy
     let at = ok(
-        sys::process_map_anywhere(me()?, f, 0, 4096, PF_R),
+        sys::process_map_anywhere(me()?, f, 0, 4096, PF_R | MW),
         "map a File",
     )?
     .a1 as u64;
@@ -5079,7 +5086,7 @@ pub fn a_private_copy_of_a_file_is_a_file() -> Outcome {
     );
     // written through its mapping, and private
     let at = ok(
-        sys::process_map_anywhere(me()?, c, 0, 8192, PF_R | PF_W),
+        sys::process_map_anywhere(me()?, c, 0, 8192, PF_R | PF_W | MW),
         "map the copy",
     )?
     .a1 as u64;
@@ -5325,6 +5332,320 @@ pub fn a_disk_file_that_grew_is_read_and_mapped_to_its_end() -> Outcome {
         "and a mapping reaches it"
     );
     for h in [rq, f, v] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+// ---- STR21: a wait on another program is asked for (`map_flags::MAY_WAIT`) and the VMO topic says what a VMO is ----
+
+/// A pager's VMO of one page, made with `flags` (FILE or not), no page supplied: (pager, request channel, VMO).
+fn one_page_pager_vmo(flags: u64) -> Result<(u64, u64, u64), Detail> {
+    let r = ok(sys::pager_create(), "pager_create")?;
+    let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+    let v = ok(
+        sys::pager_create_vmo(pager, FP_KEY, FP_PAGE, flags),
+        "pager_create_vmo",
+    )?
+    .a1 as u64;
+    Ok((pager, ch, v))
+}
+
+/// A server that is sent a client's pager memory is told, at once, that mapping it is a wait it must ask for: the client's pager never answers, so a call that waited would never end. The same for a File over it,
+/// a copy of the File and a copy of the copy (a private copy shows the file's pages it has not written). With the flag each maps, and a touch reads what the pager supplied.
+pub fn a_server_that_maps_a_clients_pager_memory_is_told_not_stopped() -> Outcome {
+    for (what, vflags) in [
+        ("a file VMO", rt::abi::vmo_flags::FILE),
+        ("a pager's VMO without FILE", 0),
+    ] {
+        let (pager, ch, v) = one_page_pager_vmo(vflags)?;
+        let f = view(v)?;
+        let c = ok(sys::file_copy(f, 0, 4096, 0, 0), "a copy")?.a1 as u64;
+        let cc = ok(sys::file_copy(c, 0, 4096, 0, 0), "a copy of the copy")?.a1 as u64;
+        let all = [
+            ("the VMO", v),
+            ("a File", f),
+            ("a copy", c),
+            ("its copy", cc),
+        ];
+        let outside_before = file_info(f)?.outside;
+        for (name, h) in all {
+            ensure_eq!(
+                st(sys::process_map_anywhere(me()?, h, 0, 4096, PF_R)),
+                Some(S::NotSupported),
+                "{what}: {name} is refused without MAY_WAIT, and the call returns (the pager never answered)"
+            );
+            // (a copy made with no rights flag is read-only: its writable map is refused for its rights, which come first)
+            if name == "the VMO" || name == "a File" {
+                ensure_eq!(
+                    st(sys::process_map_anywhere(me()?, h, 0, 4096, PF_R | PF_W)),
+                    Some(S::NotSupported),
+                    "{what}: {name}, writable"
+                );
+            }
+        }
+        ensure_eq!(
+            file_info(f)?.outside,
+            outside_before,
+            "{what}: a refused mapping is counted nowhere"
+        );
+        fp_no_request(ch, "a refused mapping asks the pager nothing")?;
+        fp_supply(pager, v, 0, 0x5a)?;
+        for (name, h) in all {
+            let at = ok(
+                sys::process_map_anywhere(me()?, h, 0, 4096, PF_R | MW),
+                "map with MAY_WAIT",
+            )?
+            .a1 as u64;
+            // SAFETY: `at` is the start of a one-page read mapping just made, of a page the pager supplied.
+            let b = unsafe { core::ptr::read_volatile(at as *const u8) };
+            ensure_eq!(b, 0x5a, "{what}: {name} shows the supplied page");
+            ok(sys::process_unmap(me()?, at), "unmap")?;
+        }
+        for h in [cc, c, f, v, pager, ch] {
+            sys::handle_close(h);
+        }
+    }
+    // (a plain VMO maps with the flag as without it: the flag asks for nothing it does not need)
+    let p = vmo(1)?;
+    for flags in [PF_R, PF_R | MW] {
+        let at = ok(
+            sys::process_map_anywhere(me()?, p, 0, 4096, flags),
+            "map plain memory",
+        )?
+        .a1 as u64;
+        ok(sys::process_unmap(me()?, at), "unmap")?;
+    }
+    sys::handle_close(p);
+    Ok(())
+}
+
+/// A File is mapped only with MAY_WAIT, whatever backs it: over ordinary memory, a copy of it and a copy of the copy are refused without it and map with it, the VMO under it maps as ever, a handle without MAP is
+/// refused for its rights first, and a refusal changes nothing (the file's holders are the same after it).
+pub fn a_file_over_ordinary_memory_is_mapped_only_with_may_wait() -> Outcome {
+    let v = claimed_file(1, true, 100)?;
+    let f = view(v)?;
+    let c = ok(sys::file_copy(f, 0, 4096, 0, 0), "a copy")?.a1 as u64;
+    let cc = ok(sys::file_copy(c, 0, 4096, 0, 0), "a copy of the copy")?.a1 as u64;
+    let before = counts(v)?;
+    for (name, h) in [("a File", f), ("a copy", c), ("a copy of the copy", cc)] {
+        ensure_eq!(
+            st(sys::process_map_anywhere(me()?, h, 0, 4096, PF_R)),
+            Some(S::NotSupported),
+            "{name} without MAY_WAIT"
+        );
+        ensure_eq!(
+            st(sys::process_map(
+                me()?,
+                h,
+                0x5c0_0000,
+                0,
+                4096,
+                PF_R | rt::abi::map_flags::REPLACE
+            )),
+            Some(S::NotSupported),
+            "{name} with REPLACE and without MAY_WAIT"
+        );
+    }
+    ensure_eq!(counts(v)?, before, "a refusal counts nothing");
+    for (name, h) in [("a File", f), ("a copy", c), ("a copy of the copy", cc)] {
+        let at = ok(
+            sys::process_map_anywhere(me()?, h, 0, 4096, PF_R | MW),
+            "map with MAY_WAIT",
+        )?
+        .a1 as u64;
+        ok(sys::process_unmap(me()?, at), name)?;
+    }
+    let at = ok(
+        sys::process_map_anywhere(me()?, v, 0, 4096, PF_R),
+        "the VMO under it maps with no flag",
+    )?
+    .a1 as u64;
+    ok(sys::process_unmap(me()?, at), "unmap the VMO")?;
+    // the rights come first: a File with no MAP is ACCESS_DENIED whether or not the flag is there
+    let nomap = ok(
+        sys::handle_duplicate(f, Rights::READ.0 | Rights::DUPLICATE.0),
+        "a File without MAP",
+    )?
+    .a1 as u64;
+    for flags in [PF_R, PF_R | MW] {
+        ensure_eq!(
+            st(sys::process_map_anywhere(me()?, nomap, 0, 4096, flags)),
+            Some(S::AccessDenied),
+            "a File with no MAP right"
+        );
+    }
+    // (the flag is a bit of its own: a call with a bit that means nothing is still INVALID_ARGS)
+    ensure_eq!(
+        st(sys::process_map_anywhere(
+            me()?,
+            f,
+            0,
+            4096,
+            PF_R | MW | (1 << 20)
+        )),
+        Some(S::InvalidArgs),
+        "an unknown bit"
+    );
+    for h in [nomap, cc, c, f, v] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// What `object_get_info` says a VMO is: one row for every way to make one (the bits of `abi::info::vmo_info_flags`), and the PAGER bit of the FILE topic for a File over a pager's VMO and its copies.
+pub fn the_vmo_topic_names_every_kind() -> Outcome {
+    use rt::abi::info::vmo_info_flags as bit;
+    use rt::abi::rights::VmoRights;
+    let flags = |h: u64| -> Result<u64, Detail> { Ok(vmo_info(h)?.flags) };
+    let mut rows: Vec<(&str, u64, u64)> = Vec::new();
+    let plain = vmo(1)?;
+    rows.push(("vmo_create", flags(plain)?, 0));
+    let resizable = ok(
+        sys::vmo_create_flags(1, 0, rt::abi::vmo_flags::RESIZABLE),
+        "resizable",
+    )?
+    .a1 as u64;
+    rows.push(("RESIZABLE", flags(resizable)?, bit::RESIZABLE));
+    let reserve = ok(
+        sys::vmo_create_flags(1, 0, rt::abi::vmo_flags::RESERVE),
+        "reserve",
+    )?
+    .a1 as u64;
+    rows.push(("RESERVE", flags(reserve)?, bit::RESERVE));
+    // a child of every kind
+    let writable = ok(
+        sys::vmo_create_child(plain, 0, 4096, 0, rt::abi::child_flags::PRIVATE),
+        "a private child",
+    )?
+    .a1 as u64;
+    rows.push(("a PRIVATE child", flags(writable)?, bit::CHILD));
+    let snap = ok(
+        sys::vmo_create_child(plain, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT),
+        "a snapshot child",
+    )?
+    .a1 as u64;
+    rows.push(("a SNAPSHOT child", flags(snap)?, bit::CHILD));
+    // (the source of a SNAPSHOT hangs under a hidden node and is not a child)
+    rows.push(("the source of a SNAPSHOT", flags(plain)?, 0));
+    let nowrite = ok(
+        sys::handle_duplicate(
+            plain,
+            Rights::READ.0 | VmoRights::MAP.bits() | Rights::DUPLICATE.0,
+        ),
+        "a handle without WRITE",
+    )?
+    .a1 as u64;
+    let ro = ok(
+        sys::vmo_create_child(nowrite, 0, 4096, 0, rt::abi::child_flags::PRIVATE),
+        "a child of a handle without WRITE",
+    )?
+    .a1 as u64;
+    rows.push(("a read-only child", flags(ro)?, bit::CHILD | bit::READ_ONLY));
+    let sealed = ok(
+        sys::vmo_create_child(
+            plain,
+            0,
+            4096,
+            0,
+            rt::abi::child_flags::PRIVATE | rt::abi::child_flags::WRITABLE,
+        ),
+        "a child to seal",
+    )?
+    .a1 as u64;
+    ok(sys::vmo_seal(sealed), "seal")?;
+    rows.push((
+        "a sealed child",
+        flags(sealed)?,
+        bit::CHILD | bit::READ_ONLY,
+    ));
+    // the maker of a file
+    let beside = file(1, false, 100)?;
+    let maker = ok(sys::vmo_create_maker(beside, 0), "vmo_create_maker")?.a1 as u64;
+    rows.push(("vmo_create_maker", flags(maker)?, bit::MAKER));
+    rows.push(("the plain handle beside it", flags(beside)?, 0));
+    // pagers' VMOs
+    let (p1, _c1, fv) = one_page_pager_vmo(rt::abi::vmo_flags::FILE)?;
+    rows.push(("a pager's FILE VMO", flags(fv)?, bit::PAGER | bit::MAKER));
+    let (p2, _c2, pv) = one_page_pager_vmo(0)?;
+    rows.push(("a pager's VMO", flags(pv)?, bit::PAGER));
+    let r = ok(sys::pager_create(), "pager_create")?;
+    let (p3, _c3) = (r.a1 as u64, r.a2 as u64);
+    let tv = ok(
+        sys::pager_create_vmo(
+            p3,
+            FP_KEY,
+            FP_PAGE,
+            rt::abi::vmo_flags::FILE
+                | rt::abi::vmo_flags::TRAP_DIRTY
+                | rt::abi::vmo_flags::WRITER_PAYS,
+        ),
+        "a file VMO with TRAP_DIRTY and WRITER_PAYS",
+    )?
+    .a1 as u64;
+    rows.push((
+        "FILE, TRAP_DIRTY, WRITER_PAYS",
+        flags(tv)?,
+        bit::PAGER | bit::MAKER | bit::GRANT_LIMITED | bit::WRITER_PAYS,
+    ));
+    // a pager that allows the growth of an ordinary VMO
+    let grown = ok(
+        sys::vmo_create_flags(1, 0, rt::abi::vmo_flags::RESIZABLE),
+        "a resizable VMO",
+    )?
+    .a1 as u64;
+    ok(
+        sys::pager_attach_grants(p3, grown, 5),
+        "pager_attach_grants",
+    )?;
+    rows.push((
+        "pager_attach_grants",
+        flags(grown)?,
+        bit::RESIZABLE | bit::GRANT_LIMITED,
+    ));
+    // device memory and a DMA buffer
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+    let phys = ok(
+        sys::vmo_create_physical_in(res, RTC_PA, 4096, 0),
+        "vmo_create_physical",
+    )?
+    .a1 as u64;
+    rows.push(("vmo_create_physical", flags(phys)?, bit::PHYSICAL));
+    let dma = ok(sys::vmo_create_dma_in(res, 1, 0), "vmo_create_dma_in")?.a1 as u64;
+    rows.push(("vmo_create_dma_in", flags(dma)?, bit::DMA));
+    for (what, got, want) in &rows {
+        ensure_eq!(*got, *want, "the VMO topic's flags of {what}");
+    }
+    // the bits that are DSC4's are never set here
+    ensure!(
+        rows.iter().all(|(_, got, _)| got >> 32 == 0),
+        "no bit above 31: the seals' room is empty"
+    );
+    // the FILE topic: a File over a pager's VMO and its copies say PAGER; over ordinary memory they do not
+    let ff = view(fv)?;
+    let fc = ok(sys::file_copy(ff, 0, 4096, 0, 0), "a copy")?.a1 as u64;
+    ensure_eq!(
+        file_info(ff)?.flags,
+        rt::abi::info::file_flags::PAGER,
+        "a File over a pager's VMO"
+    );
+    ensure_eq!(
+        file_info(fc)?.flags,
+        rt::abi::info::file_flags::PAGER | rt::abi::info::file_flags::COPY,
+        "and its copy"
+    );
+    let ordinary = view(maker)?;
+    let oc = ok(sys::file_copy(ordinary, 0, 4096, 0, 0), "a copy")?.a1 as u64;
+    ensure_eq!(file_info(ordinary)?.flags, 0, "a File over ordinary memory");
+    ensure_eq!(
+        file_info(oc)?.flags,
+        rt::abi::info::file_flags::COPY,
+        "and its copy"
+    );
+    for h in [
+        oc, ordinary, fc, ff, dma, beside, phys, grown, tv, pv, fv, maker, sealed, ro, nowrite,
+        snap, writable, reserve, resizable, plain, p1, p2, p3,
+    ] {
         sys::handle_close(h);
     }
     Ok(())

@@ -3383,10 +3383,12 @@ fn file_mapper() -> i32 {
     let size = (rt::sys::bytes_held(v).a1 as u64).div_ceil(4096).max(1) * 4096;
     let me = rt::sys::process_self().a1 as u64;
     let mut writable = 1u8;
-    let mut m = rt::sys::process_map_anywhere(me, v, 0, size, 3);
+    // (STR21: a File is mapped by a caller that asks for a mapping whose touch may wait for the file's server)
+    let wait = rt::abi::map_flags::MAY_WAIT;
+    let mut m = rt::sys::process_map_anywhere(me, v, 0, size, 3 | wait);
     if m.status != 0 {
         writable = 0;
-        m = rt::sys::process_map_anywhere(me, v, 0, size, 1);
+        m = rt::sys::process_map_anywhere(me, v, 0, size, 1 | wait);
     }
     if m.status != 0 {
         return 2;

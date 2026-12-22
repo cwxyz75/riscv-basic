@@ -601,6 +601,10 @@ pub mod map_flags {
     /// commits the 16 pages that hold it (`user::STACK_GROW_PAGES`, clipped to the mapping) and charges the VMO's job, as `vmo_commit` does, instead of ending the
     /// process; a refusal ends it with `arch::fault::STACK_OVERFLOW`. The one kind of touch that charges. Not with REPLACE.
     pub const GROWSDOWN: u64 = 32;
+    /// The caller asks for a mapping whose touch may wait for another program (STR21, OD445, ABI 33.0): **`process_map` of a File, and of a VMO a user pager supplies, is refused with NOT_SUPPORTED
+    /// without it**, whatever backs the File (a `/tmp` file included, so that a program does not work on one and fail on the other). Decided once, at the call: a mapping that was made stays, a fault never
+    /// asks, and `process_clone_region` and `process_protect` ask nothing. Any other mapping may carry it and means nothing by it.
+    pub const MAY_WAIT: u64 = 64;
     /// Reserved (HD5, KERNEL-V1-SPEC 7.5): a shadow-stack mapping. Named so that adding the mechanism changes nothing that exists; refused with
     /// NOT_SUPPORTED.
     pub const SHADOW_STACK: u64 = 1 << 8;
@@ -861,12 +865,40 @@ pub mod info {
         }
     }
 
+    /// The bits of [`VmoInfo::flags`] (STR21, OD445, ABI 33.0): what the VMO **is**, each a field of its record. The first three are `vmo_create`'s flags ([`crate::vmo_flags`]) as they always were; the
+    /// rest say what changes how a call on the VMO answers, so that a program that was sent one can ask before it touches it. **Bits 32 to 39 are DSC4's, for the seals** (SHRINK, GROW, WRITE, SEAL of
+    /// `vmo_seal`), so that what a VMO is and what is promised about it are read together; no bit here uses them, and bits 40 and up are free.
+    pub mod vmo_info_flags {
+        /// The size may change (`vmo_set_size`): `vmo_flags::RESIZABLE`.
+        pub const RESIZABLE: u64 = 1;
+        /// Made with RESERVE: `vmo_flags::RESERVE`.
+        pub const RESERVE: u64 = 2;
+        /// Made with LARGE: `vmo_flags::LARGE`.
+        pub const LARGE: u64 = 4;
+        /// A **user pager supplies its pages** (`pager_create_vmo`): `process_map` of it needs `map_flags::MAY_WAIT`, and `vmo_read` and a touch of a mapping can wait for the pager's answer.
+        pub const PAGER: u64 = 8;
+        /// A pager's VMO made with `vmo_flags::WRITER_PAYS`.
+        pub const WRITER_PAYS: u64 = 16;
+        /// A pager allows the VMO's growth by grants (`pager_grant`: a pager's own VMO made with TRAP_DIRTY, or one `pager_attach_grants` named a granter for).
+        pub const GRANT_LIMITED: u64 = 32;
+        /// A child made from a handle without WRITE, or a private child that was sealed: no handle to it can write it.
+        pub const READ_ONLY: u64 = 64;
+        /// Made by `vmo_create_child` (a PRIVATE or SNAPSHOT child), whatever it has become since.
+        pub const CHILD: u64 = 128;
+        /// Made by `vmo_create_physical`: device memory.
+        pub const PHYSICAL: u64 = 256;
+        /// Made by `vmo_create_dma_in`: memory a device may be given.
+        pub const DMA: u64 = 512;
+        /// **This handle's object** is the file's maker (`pager_create_vmo` with FILE, or `vmo_create_maker`): the VMO handle a server holds, and not another handle on the VMO.
+        pub const MAKER: u64 = 1024;
+    }
+
     record! {
         /// VMO (needs INSPECT).
         VmoInfo {
             /// The size in bytes (whole pages).
             size,
-            /// The `vmo_create` flags the VMO has: `vmo_flags::RESIZABLE`, `RESERVE`, `LARGE`.
+            /// What the VMO is: [`vmo_info_flags`] (`vmo_create`'s RESIZABLE, RESERVE and LARGE, as before, and from ABI 33.0 PAGER, WRITER_PAYS, GRANT_LIMITED, READ_ONLY, CHILD, PHYSICAL, DMA and MAKER).
             flags,
             /// The pages committed in the VMO itself (a child's own pages, not those it sees through an ancestor): a count the store keeps, so reading it
             /// costs nothing.
@@ -932,6 +964,8 @@ pub mod info {
     pub mod file_flags {
         /// A private copy (`file_copy`): written through a mapping only, and a page nobody has written is still the server's.
         pub const COPY: u64 = 1;
+        /// A user pager supplies the file's pages (STR21, ABI 33.0): the VMO under it is a pager's, so a touch of a mapping of it can wait for that pager. (A File needs `map_flags::MAY_WAIT` to be mapped whatever backs it.)
+        pub const PAGER: u64 = 2;
     }
 
     record! {

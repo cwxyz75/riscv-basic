@@ -1452,6 +1452,62 @@ def no_retry_self_test():
     return 4
 
 
+# STR21 (OD445): every place that passes `MAY_WAIT` to `process_map` (a mapping whose touch may stop the caller's thread until another program acts: a File, or a user pager's VMO),
+# outside the kernel's own tests, and why. **No server passes it to map, into its own address space, a handle a client sent**: a server reads a client's file with a read request or
+# a stream, so `daemons/` names it nowhere unless it is listed here. (The launcher will map a client's program into the *new process* and never touch that mapping, DL4: it is added here
+# with that ticket.) A use not on the list fails the docs check.
+MAY_WAIT_USES = {
+    "libc/src/compat.rs": "`mmap` of a file maps a File (a copy of it for a private mapping): the program asked for the file's memory, and a touch that waits for the file's server is its own wait",
+    "init/src/bin/crash.rs": "`file_mapper`, the test program a File is handed to: a client mapping its own copy of a File, to be killed or have its server die under it",
+}
+MAY_WAIT_SCANNED = ("daemons", "libc", "rt", "svc", "init/src/bin")
+# the suite and the stream tests are the kernel's tests: they map Files and pagers' VMOs on purpose, in the process that runs them
+MAY_WAIT_TESTS = ("init/src/bin/suite.rs", "init/src/stream_tests.rs", "init/src/net_tests.rs")
+
+
+def may_wait_problems(files):
+    """STR21: `files` maps a path to its text. A file under a scanned directory that names `MAY_WAIT` and is not in `MAY_WAIT_USES` (and is not one of the suite's own sources) is a problem."""
+    out = []
+    for name, text in sorted(files.items()):
+        if name in MAY_WAIT_TESTS or name in MAY_WAIT_USES:
+            continue
+        if not any(name == d or name.startswith(d + "/") for d in MAY_WAIT_SCANNED):
+            continue
+        for n, line in enumerate(text.splitlines(), 1):
+            if "MAY_WAIT" in line:
+                out.append(f"{name}:{n}: passes MAY_WAIT to a mapping and is not in scripts/check_docs.py MAY_WAIT_USES with its reason (STR21): {line.strip()[:80]}")
+    return out
+
+
+def check_may_wait():
+    files = {}
+    for top, dirs, names in os.walk(ROOT):
+        dirs[:] = [d for d in dirs if d not in ("target", ".git", "node_modules", "third_party")]
+        for n in names:
+            if n.endswith(".rs"):
+                path = os.path.join(top, n)
+                rel = os.path.relpath(path, ROOT)
+                if any(rel == d or rel.startswith(d + "/") for d in MAY_WAIT_SCANNED):
+                    with open(path, encoding="utf-8") as f:
+                        files[rel] = f.read()
+    problems = may_wait_problems(files)
+    for name in MAY_WAIT_USES:
+        if "MAY_WAIT" not in files.get(name, ""):
+            problems.append(f"{name}: listed in MAY_WAIT_USES but passes no MAY_WAIT: take it off the list")
+    return problems
+
+
+def may_wait_self_test():
+    """A planted use in a daemon is refused, a listed one and a suite's pass."""
+    assert may_wait_problems({"daemons/src/bin/fsd.rs": "map(abi::map_flags::MAY_WAIT)"}), "a daemon's use is refused"
+    assert may_wait_problems({"rt/src/new.rs": "x | MAY_WAIT"}), "an unlisted library use is refused"
+    assert not may_wait_problems({"libc/src/compat.rs": "x | MAY_WAIT"}), "a listed use passes"
+    assert not may_wait_problems({"init/src/bin/suite.rs": "const MW: u64 = MAY_WAIT;"}), "the suite passes"
+    assert not may_wait_problems({"daemons/src/bin/fsd.rs": "no flag here"}), "no use passes"
+    assert check_may_wait() == [], f"the real tree: {check_may_wait()}"
+    return 5
+
+
 def main():
     problems = []
     for name, phrase, why in STALE:
@@ -1487,7 +1543,7 @@ def main():
     problems += check_layout() + check_links() + check_specs() + check_records_append_only()
 
     problems += ci_changes_problems(read(".github/workflows/ci.yml")) + ci_changes_allowlist_problems()
-    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_work_classes() + check_display_names() + check_file_status() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals() + negative_control_problems(read("Makefile")) + check_boot_kthreads() + check_obj_access() + check_ht_around() + check_no_retry()
+    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_work_classes() + check_display_names() + check_file_status() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals() + negative_control_problems(read("Makefile")) + check_boot_kthreads() + check_obj_access() + check_ht_around() + check_no_retry() + check_may_wait()
     if problems:
         print("docs check FAILED:")
         for p in problems:
@@ -1510,5 +1566,6 @@ if __name__ == "__main__":
         print(f"negative-control rule self-test passed ({negative_control_self_test()} planted faults refused)")
         print(f"boot-thread rule self-test passed ({boot_kthread_self_test()} planted cases)")
         print(f"object-access rule self-test passed ({obj_access_self_test()} planted cases)")
+        print(f"MAY_WAIT rule self-test passed ({may_wait_self_test()} planted cases)")
         sys.exit(dispatch_self_test())
     sys.exit(main())
