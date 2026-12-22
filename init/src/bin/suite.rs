@@ -48094,7 +48094,7 @@ fn fsd_keeps_files_across_a_restart() -> Outcome {
     Ok(())
 }
 
-/// OD188 follow-up: a full volume is `NO_SPACE` (the library says ENOSPC), never `QUOTA` (an account's or a job's limit, EDQUOT).
+/// OD188 follow-up: a full volume is `NO_SPACE` (the library says ENOSPC), never `QUOTA` (an account's or a job's limit, EDQUOT). Since STR10 the status is the kernel's (-19, `Status::NoSpace`: a stream write is refused at the grant).
 fn fsd_a_full_volume_is_no_space_and_the_space_comes_back() -> Outcome {
     let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     if !pci_disks_present()? {
@@ -48128,7 +48128,7 @@ fn fsd_a_full_volume_is_no_space_and_the_space_comes_back() -> Outcome {
     }
     ensure_eq!(
         end,
-        Some(pst::NO_SPACE),
+        Some(S::NoSpace as i32),
         "a full volume is NO_SPACE, not QUOTA"
     );
     ensure!(off > 0, "some of it was written");
