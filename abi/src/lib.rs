@@ -427,7 +427,7 @@ pub mod rights {
         /// A pager (MM9): create its VMOs, supply and fail their pages (MANAGE).
         pub const PAGER: Rights = Rights(Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::MANAGE.0);
         /// The handle `pager_create_vmo` returns (STR15, STR22): the VMO rights **without TRANSFER**, and WAIT, the right to wait for the signal NO_HOLDERS. It cannot be sent in a message, and nor can a duplicate
-        /// (`handle_duplicate` cannot add a right), so no program holds a pager's VMO that another made. The object is the file's maker from its creation, and this is the only handle to a **new** object (made by
+        /// (`handle_duplicate` cannot add a right), so no program is sent a pager's VMO (`process_clone_handles` into a process of the same job copies it, as it copies any handle with DUPLICATE: that is no message, and the caller need not be its holder). The object is the file's maker from its creation, and this is the only handle to a **new** object (made by
         /// the call, handed to its caller alone) that has WAIT by default; the other is the handle `vmo_create_maker` returns (the source's rights and WAIT).
         pub const PAGER_FILE: Rights = Rights((Self::VMO.0 & !Self::TRANSFER.0) | Self::WAIT.0);
         pub const THREAD: Rights = Rights(

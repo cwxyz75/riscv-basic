@@ -1780,6 +1780,76 @@ fn the_dirty_query_of_a_file_vmo_has_a_header_with_the_size_and_the_time() {
     assert_eq!(r, Ok((0, 0)));
 }
 
+/// STR22 (the checks of `query_args` come before the query): a `pager_query_dirty` refused for its buffer changes nothing, **the pager's notice is not re-armed by it** (the query re-arms it), with no entries asked
+/// as with some; a good query re-arms it (the control).
+#[test]
+fn a_refused_dirty_query_does_not_rearm_the_pagers_notice() {
+    use kcore::aspace::Access;
+    use kcore::pagetable::Perms;
+    let mut w = world();
+    let (src, sh) = w.source(3, 9);
+    let (pv, vh) = w.file_pager_vmo(5, 3 * 4096);
+    w.grant(pv, 0, 3);
+    w.supply(vh, 0, 3 * 4096, sh, 0).unwrap();
+    let _ = src;
+    let user_rw = Perms {
+        user: true,
+        ..Perms::RW
+    };
+    let vr_pv = w.vmos.vr(pv);
+    let buf = w.vmos.create(&mut w.jobs, 1).id;
+    let vr_buf = w.vmos.vr(buf);
+    {
+        let a = w.us.shared.procs.get(&1).unwrap().aspace.held_mut();
+        a.map_region(&mut w.vmos, 0x50_0000, 3, vr_pv, 0, user_rw)
+            .unwrap();
+        a.map_region(&mut w.vmos, 0x40_0000, 1, vr_buf, 0, user_rw)
+            .unwrap();
+        a.handle_fault(
+            &mut w.mm,
+            &mut w.vmos,
+            &mut w.jobs,
+            0x40_0000,
+            Access::Write,
+        )
+        .unwrap();
+    }
+    let store = |w: &mut W, page: u64| {
+        let a = w.us.shared.procs.get(&1).unwrap().aspace.held_mut();
+        a.handle_fault(
+            &mut w.mm,
+            &mut w.vmos,
+            &mut w.jobs,
+            0x50_0000 + page * 4096,
+            Access::Write,
+        )
+        .unwrap();
+        pager_send_notices(
+            &mut w.env,
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        );
+    };
+    store(&mut w, 0);
+    assert_eq!(w.requests().len(), 1, "told of the first dirty page");
+    // refused for the buffer, no entries and some: nothing changes, the notice stays spent
+    for entries in [0u64, 4] {
+        assert!(w
+            .query_dirty([w.pager, vh, 0, 3 * 4096, 0x7000_0000, entries])
+            .is_err());
+    }
+    store(&mut w, 1);
+    assert!(
+        w.requests().is_empty(),
+        "a refused query did not re-arm the notice"
+    );
+    // a good query does
+    assert!(w
+        .query_dirty([w.pager, vh, 0, 3 * 4096, 0x40_0000, 4])
+        .is_ok());
+    store(&mut w, 2);
+    assert_eq!(w.requests().len(), 1, "a good query re-arms it");
+}
+
 /// Take page `p` of VMO `id` out to swap slot `slot`, as the swap-out path does (the frame is freed here).
 fn swap_page_out(w: &mut W, id: u64, p: u64, slot: u64) {
     let pfn = w

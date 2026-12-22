@@ -490,7 +490,8 @@ fn maker_claimed<M: PhysMem>(
 }
 
 /// The rights of a File made over `vmo` from a handle that holds `have`, `asked` as `file_rights` takes it. (STR22: a pager's VMO handle has no TRANSFER, so that no program is sent one; a File over it may be sent: the file
-/// server's clients are handed Files, so its File may carry TRANSFER whatever the maker's handle lacks: INVARIANTS H3.) Takes the file's family for the look and ends the section. A frame of its own (KT13).
+/// server's clients are handed Files, so its File may carry TRANSFER whatever the maker's handle lacks: INVARIANTS H3. The widening is for a pager's VMO alone: an ordinary VMO's handle that lacks TRANSFER makes a File that lacks it.)
+/// A handle that has TRANSFER needs no look. Otherwise takes the file's family for the look and ends the section. A frame of its own (KT13).
 #[inline(never)]
 fn file_rights_over<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
@@ -498,6 +499,9 @@ fn file_rights_over<M: PhysMem>(
     have: Rights,
     asked: u64,
 ) -> Result<Rights, Status> {
+    if have.contains(Rights::TRANSFER) {
+        return file_rights(have, asked);
+    }
     let is_pager = mem.fam(vmo).vmos.is_pager(vmo.id);
     mem.end();
     let have = if is_pager {
@@ -510,7 +514,7 @@ fn file_rights_over<M: PhysMem>(
 
 /// `file_create(vmo, rights, job) -> file` (STR7, OD396; STR20, OD445): a File over the same VMO, its handle carrying `rights` (`Rights::SAME`: the source's, narrowed to what a File may carry), charged to `job` as one object and no page.
 /// BAD_HANDLE, WRONG_TYPE (a File is no source: duplicate the File, or make it from the VMO), ACCESS_DENIED (the handle lacks DUPLICATE; or `rights` are not a subset of the handle's: a File never has a right its source handle
-/// lacked, EXECUTE included, as a duplicate has none), INVALID_ARGS (a bit no File carries: COMMIT, RESIZE, WAIT, DMA and the rest of what a VMO has), the job's errors (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED, QUOTA), QUOTA, NO_MEMORY
+/// lacked, EXECUTE included, as a duplicate has none, **but for TRANSFER on a pager's VMO**: that handle has none, and its Files may: INVARIANTS H3), INVALID_ARGS (a bit no File carries: COMMIT, RESIZE, WAIT, DMA and the rest of what a VMO has), the job's errors (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED, QUOTA), QUOTA, NO_MEMORY
 /// (the room for the file's record, made here if the VMO has none: STR18). The File is counted in the file's `outside` (and `exec_out`, `write_out` as its rights say) from the section that makes it until its object's destruction;
 /// if it is the first, the maker's level NO_HOLDERS falls in this call, before it returns.
 #[inline(never)]

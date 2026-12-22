@@ -2048,6 +2048,36 @@ fn pager_create_vmo_takes_only_writer_pays_and_its_handle_cannot_be_sent() {
     }
 }
 
+/// STR22 (H3's one more widening): a File over a **pager's** VMO may carry TRANSFER though the maker's handle has none (a server sends Files, never the VMO), and `SAME` gives it;
+/// the widening is for the pager's VMO alone: a handle to an ordinary VMO that lacks TRANSFER makes no File that has it (naming TRANSFER is ACCESS_DENIED, `SAME` yields none).
+#[test]
+fn a_file_over_a_pagers_vmo_may_be_sent_but_over_an_ordinary_vmo_only_if_its_handle_may() {
+    let mut r = R::new(0, 0);
+    let transfer = u64::from(Rights::TRANSFER.0);
+    let same = u64::from(Rights::SAME.0);
+    let pv = r.pager_vmo(100, 0).unwrap();
+    assert!(!r.rights_of(pv).contains(Rights::TRANSFER));
+    let f = r
+        .create_view(pv, transfer | u64::from(Rights::READ.0))
+        .unwrap();
+    assert!(r.rights_of(f).contains(Rights::TRANSFER), "named");
+    let f = r.create_view(pv, same).unwrap();
+    assert!(r.rights_of(f).contains(Rights::TRANSFER), "SAME");
+    // (an ordinary VMO, its handle narrowed to lack TRANSFER)
+    let plain = r.plain_vmo(1);
+    let narrow = r.other_object(plain, Rights(Rights::VMO.0 & !Rights::TRANSFER.0), false);
+    assert_eq!(
+        r.create_view(narrow, transfer | u64::from(Rights::READ.0)),
+        Err(Status::AccessDenied),
+        "naming TRANSFER the handle lacks"
+    );
+    let f = r.create_view(narrow, same).unwrap();
+    assert!(!r.rights_of(f).contains(Rights::TRANSFER), "SAME: none");
+    // (and the one with TRANSFER makes a File with it)
+    let f = r.create_view(plain, same).unwrap();
+    assert!(r.rights_of(f).contains(Rights::TRANSFER));
+}
+
 /// `vmo_create_maker`: the errors in order, nothing made on any of them, the claim, and the handle's rights (the source's and WAIT, COMMIT kept for a RESERVE source).
 #[test]
 fn vmo_create_maker_claims_a_file_with_the_sources_rights_and_wait() {

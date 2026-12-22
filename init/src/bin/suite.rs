@@ -27744,6 +27744,8 @@ fn nr3_kill_run() -> Outcome {
             0,
             "the message to the supplier"
         );
+        // (the role is the low 16 bits of the argument; the handle's value, which is 32 bits, is above them)
+        ensure!(ct < 1 << 32, "the channel end's value fits above the role");
         let arg = 3010 | ct << 16;
         let image = IMAGE.load(Ordering::Relaxed);
         let size = ok(sys::bytes_held(image), "the image's size")?.a1 as u64;
@@ -60954,8 +60956,9 @@ fn a_start_on_the_other_connection(rig: &LauncherRig, txid: u32) -> Outcome {
 /// The launcher takes a split startup (4,000 arguments: its strings are over the inline limit) and the program is given every one and finds the handle it came in
 /// closed (`hello`'s `args child` asks the kernel about the value). The same request with a VMO of the sender's **own pager**, none of whose pages is supplied, is
 /// *accepted*: the launcher asks the pager (the test sees the request) and answers nothing while the page is missing, **a second start on another connection is
-/// answered meanwhile**, and when the pager supplies the page the first starts and is given every argument. (STR22: what the sender gives is a File over its pager's VMO, which can be sent. The case of an image that is a pager's VMO is gone: see the STR22 report.) The direct start with such a VMO as its strings is gone: the VMO cannot be sent, and a File is not read by a spawner's `vmo_read`. (Formerly: a program started directly with such a VMO as its strings waits for the pages itself and
-/// is given them all.)
+/// answered meanwhile**, and when the pager supplies the page the first starts and is given every argument.
+/// (STR22: what the sender gives is a File over its pager's VMO, which can be sent; the same for an image that is such a File. A program started directly with a pager's VMO as its strings is gone:
+/// that VMO cannot be sent, and a spawner reads strings with `vmo_read`.)
 fn a_strings_vmo_is_legal_tender_whatever_backs_it() -> Outcome {
     let rig = start_launcher_rig()?;
     let (ch, bi) = (rig.ch, rig.bi);

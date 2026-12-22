@@ -1459,7 +1459,7 @@ OLD_FILE_PATHS = re.compile(r"\bFileState\b|\bop::APPEND\b|\bop::DATA_VMO\b|\brt
 OLD_FILE_PATHS_SKIP = ("target", ".git", "node_modules", "third_party", "records", "specs", "work")
 # STR22 (OD445): a pager's VMO is a file, and the kinds that were not are gone: the flags of `pager_create_vmo` that chose them (`vmo_flags::FILE`, `TRAP_DIRTY`), the handle's rights of the plain kind
 # (`Rights::PAGER_VMO`) and the kernel's branches and calls that told the kinds apart. Scanned and skipped as the paths above.
-OLD_PAGER_KINDS = re.compile(r"\bTRAP_DIRTY\b|\bvmo_flags::FILE\b|\bPAGER_VMO\b|\bis_file_pager\b|\bis_trapped\b|\bset_trap_dirty\b")
+OLD_PAGER_KINDS = re.compile(r"\bTRAP_DIRTY\b|\bvmo_flags::FILE\b|\bPAGER_VMO\b|\bis_file_pager\b|\bis_trapped\b|\bset_trap_dirty\b|\bFB_PAGER\b|\bvmos\.file_extent\(|\.trapped\(\)")
 
 
 def old_file_paths(files):
@@ -1470,7 +1470,7 @@ def old_file_paths(files):
             if OLD_FILE_PATHS.search(line):
                 out.append(f"{name}:{n}: names a file path STR11 deleted (FileState, op::APPEND, op::DATA_VMO, rt::direct): {line.strip()[:80]}")
             if OLD_PAGER_KINDS.search(line):
-                out.append(f"{name}:{n}: names a kind of pager VMO that STR22 deleted (TRAP_DIRTY, vmo_flags::FILE, PAGER_VMO, is_file_pager, is_trapped, set_trap_dirty): {line.strip()[:80]}")
+                out.append(f"{name}:{n}: names a kind of pager VMO that STR22 deleted (TRAP_DIRTY, vmo_flags::FILE, PAGER_VMO, is_file_pager, is_trapped, set_trap_dirty, FB_PAGER, Vmos::file_extent, Vmo::trapped): {line.strip()[:80]}")
     return out
 
 
