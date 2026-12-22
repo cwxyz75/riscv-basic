@@ -31,6 +31,11 @@ use kcore::fp::{
 use std::cell::RefCell;
 
 /// One thread's record behind its own lock (the kernel's `THREAD`): borrowed for a hold.
+/// A thread record with its spare block made, as the kernel makes it with the thread (T388).
+fn fresh() -> FpThread {
+    FpThread::with_spare(kcore::fbox::FBox::try_new(FpRegs::ZERO).unwrap())
+}
+
 struct Record<'a>(RefCell<&'a mut FpThread>);
 impl Held<FpRegs> for Record<'_> {
     fn hold<X>(&self, f: impl FnOnce(&mut FpThread) -> X) -> X {
@@ -126,7 +131,7 @@ fn run_from(seed: u64, nh: usize, nt: usize, steps: usize, first: u64) {
         })
         .collect();
     let mut harts: Vec<FpHart> = (0..nh).map(|_| FpHart::new()).collect();
-    let mut ts: Vec<FpThread> = (0..nt).map(|_| FpThread::new()).collect();
+    let mut ts: Vec<FpThread> = (0..nt).map(|_| fresh()).collect();
     let mut alive = vec![true; nt];
     let mut want: Vec<Option<FpRegs>> = vec![None; nt];
     let mut frame = vec![Lazy::Off; nt];
@@ -209,7 +214,7 @@ fn run_from(seed: u64, nh: usize, nt: usize, steps: usize, first: u64) {
             6 | 7 => {
                 if let Some(t) = cur[h] {
                     if want[t].is_none() {
-                        assert!(ts[t].enable(&tokens));
+                        assert!(ts[t].enable_spare(&tokens));
                         want[t] = Some(FpRegs::ZERO);
                         frame[t] = Lazy::Initial;
                         ret(
@@ -240,7 +245,7 @@ fn run_from(seed: u64, nh: usize, nt: usize, steps: usize, first: u64) {
                 if alive[t] && want[t].is_some() && !on_some_hart(&cur, t) {
                     drop_claim(&cells, tid(t));
                     let r = garbage(&mut rng);
-                    ts[t].replace_regs(&tokens, r.clone());
+                    assert!(ts[t].write_regs(&tokens, |regs| *regs = r.clone()));
                     want[t] = Some(r);
                     frame[t] = Lazy::Initial;
                 }
@@ -411,8 +416,8 @@ fn a_thread_alone_on_its_hart_loads_once_and_returns_without_the_lock() {
         loads: 0,
     };
     let mut harts = [FpHart::new()];
-    let mut t = FpThread::new();
-    t.enable(&tokens);
+    let mut t = fresh();
+    t.enable_spare(&tokens);
     // first return: Initial, the lock is owed, one load
     assert!(!quiet_return(&cells, 0, 1, Lazy::Initial));
     assert_eq!(harts[0].return_to_user(&t, &mut unit), Fs::Clean);
@@ -439,9 +444,9 @@ fn another_threads_claim_is_not_cleared_by_a_stale_holder() {
         },
     ];
     let mut harts = [FpHart::new(), FpHart::new()];
-    let (mut a, mut b) = (FpThread::new(), FpThread::new());
-    a.enable(&tokens);
-    b.enable(&tokens);
+    let (mut a, mut b) = (fresh(), fresh());
+    a.enable_spare(&tokens);
+    b.enable_spare(&tokens);
     // A claims hart 0, then B takes hart 0 over (A's holder is stale), then A runs on hart 1
     harts[0].return_to_user(&a, &mut u[0]);
     claim(&cells, &mut a, &harts[0], 1, 0);
@@ -468,11 +473,11 @@ fn two_threads_taking_turns_on_one_hart_load_with_no_lock() {
         loads: 0,
     };
     let mut harts = [FpHart::new()];
-    let mut ts = [FpThread::new(), FpThread::new()];
+    let mut ts = [fresh(), fresh()];
     let mut want = [FpRegs::ZERO, FpRegs::ZERO];
     let mut locked = 0u32;
     for t in &mut ts {
-        assert!(t.enable(&tokens));
+        assert!(t.enable_spare(&tokens));
     }
     for round in 0..50u64 {
         for i in 0..2usize {

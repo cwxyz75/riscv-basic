@@ -20,7 +20,7 @@ use alloc::vec::Vec;
 #[cfg(any(test, feature = "model"))]
 use core::cell::Cell;
 
-pub use store::{ChunkStore, PagedFile, PagedStore, Store, StoreError, Vmos, CHUNK, PAGE};
+pub use store::{ChunkStore, Lenders, PagedFile, PagedStore, Store, StoreError, Vmos, CHUNK, PAGE};
 
 pub type NodeId = u32;
 
@@ -1734,6 +1734,17 @@ impl<S: Store> Fs<S> {
     /// The store's record of regular file `id`.
     pub fn file_record(&self, id: NodeId) -> Option<&S::File> {
         match self.nodes.get(id as usize)? {
+            Some(Node {
+                data: Data::File { file, .. },
+                ..
+            }) => Some(file),
+            _ => None,
+        }
+    }
+
+    /// The store's record of regular file `id`, to change (STR17: the lenders' counts).
+    pub fn file_record_mut(&mut self, id: NodeId) -> Option<&mut S::File> {
+        match self.nodes.get_mut(id as usize)? {
             Some(Node {
                 data: Data::File { file, .. },
                 ..

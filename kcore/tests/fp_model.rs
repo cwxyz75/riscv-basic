@@ -5,6 +5,11 @@
 
 use kcore::fp::{FpHart, FpRegs, FpThread, Fs, StateUnit, Tokens};
 
+/// A thread record with its spare block made, as the kernel makes it with the thread (T388).
+fn fresh() -> FpThread {
+    FpThread::with_spare(kcore::fbox::FBox::try_new(FpRegs::ZERO).unwrap())
+}
+
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -65,7 +70,7 @@ fn run_model_from(seed: u64, harts: usize, threads: usize, steps: usize, first: 
     let tokens = Tokens::starting_at(first);
     let mut units: Vec<Unit> = (0..harts).map(|_| Unit::new(&mut rng)).collect();
     let mut hs: Vec<FpHart> = (0..harts).map(|_| FpHart::new()).collect();
-    let mut ts: Vec<FpThread> = (0..threads).map(|_| FpThread::new()).collect();
+    let mut ts: Vec<FpThread> = (0..threads).map(|_| fresh()).collect();
     // the reference: what each enabled thread's registers must be
     let mut want: Vec<Option<FpRegs>> = vec![None; threads];
     for _ in 0..steps {
@@ -90,8 +95,8 @@ fn run_model_from(seed: u64, harts: usize, threads: usize, steps: usize, first: 
         let mut dirty = false;
         // ... first use: an illegal-instruction trap enables it (from zeros), then it retries
         if want[t].is_none() && rng.below(3) == 0 {
-            assert!(ts[t].enable(&tokens));
-            assert!(!ts[t].enable(&tokens), "a second enable is refused");
+            assert!(ts[t].enable_spare(&tokens));
+            assert!(!ts[t].enable_spare(&tokens), "a second enable is refused");
             want[t] = Some(FpRegs::ZERO);
             let fs = hs[h].return_to_user(&ts[t], &mut units[h]);
             assert_eq!(fs, Fs::Clean);
@@ -153,13 +158,13 @@ fn threads_keep_their_own_state_across_the_end_of_the_token_counter() {
         run_model_from(seed * 104729, 4, 6, 600, u64::MAX - 3);
     }
     let t = Tokens::starting_at(u64::MAX - 1);
-    let mut th = FpThread::new();
+    let mut th = fresh();
     assert!(!t.exhausted());
-    th.enable(&t);
+    th.enable_spare(&t);
     assert_eq!(th.token(), Some(u64::MAX), "the last value is issued once");
     assert!(t.exhausted());
-    let mut th2 = FpThread::new();
-    th2.enable(&t);
+    let mut th2 = fresh();
+    th2.enable_spare(&t);
     assert_eq!(th2.token(), Some(kcore::fp::NO_TOKEN), "then no token");
     let mut rng = Rng(3);
     let mut unit = Unit::new(&mut rng);
@@ -180,8 +185,8 @@ fn a_hart_that_already_holds_the_state_does_not_reload_it() {
     let tokens = Tokens::new();
     let mut unit = Unit::new(&mut rng);
     let mut hart = FpHart::new();
-    let mut t = FpThread::new();
-    t.enable(&tokens);
+    let mut t = fresh();
+    t.enable_spare(&tokens);
     assert_eq!(hart.return_to_user(&t, &mut unit), Fs::Clean);
     assert_eq!(unit.loads, 1);
     // a syscall and back with no FP use: nothing to save, nothing to load
@@ -202,7 +207,7 @@ fn dirty_state_for_a_thread_that_never_enabled_fp_is_a_bug_and_is_reported() {
     let tokens = Tokens::new();
     let mut unit = Unit::new(&mut rng);
     let mut hart = FpHart::new();
-    let mut t = FpThread::new();
+    let mut t = fresh();
     assert!(!hart.trap_entry(&mut t, true, &tokens, &mut unit));
 }
 
@@ -213,8 +218,8 @@ fn a_stale_hart_reloads_after_the_thread_ran_elsewhere() {
     let mut a = Unit::new(&mut rng);
     let mut b = Unit::new(&mut rng);
     let (mut ha, mut hb) = (FpHart::new(), FpHart::new());
-    let mut t = FpThread::new();
-    t.enable(&tokens);
+    let mut t = fresh();
+    t.enable_spare(&tokens);
     ha.return_to_user(&t, &mut a);
     a.regs.f[0] = 1;
     ha.trap_entry(&mut t, true, &tokens, &mut a);
@@ -225,4 +230,38 @@ fn a_stale_hart_reloads_after_the_thread_ran_elsewhere() {
     // back on hart A, whose registers still hold the old value: it must reload
     ha.return_to_user(&t, &mut a);
     assert_eq!(a.regs.f[0], 2);
+}
+
+/// T388: the first use takes the block made with the thread (no allocation): zeros, under a token; a second use is refused (a real illegal instruction); a
+/// debugger's write fills the state in place under a new token, and takes the spare for a thread that never used the unit; a record with no spare and no state
+/// refuses both.
+#[test]
+fn a_spare_block_is_the_first_state_and_a_write_fills_it_in_place() {
+    use kcore::fbox::FBox;
+    let tokens = Tokens::starting_at(0);
+    let spare = || FpThread::with_spare(FBox::try_new(FpRegs::ZERO).unwrap());
+
+    let mut t = spare();
+    assert!(t.has_spare() && !t.enabled());
+    assert!(t.enable_spare(&tokens));
+    assert!(t.enabled() && !t.has_spare());
+    assert_eq!(t.regs(), Some(&FpRegs::ZERO));
+    let (ptr, first) = (t.regs_ptr(), t.token());
+    assert!(!t.enable_spare(&tokens), "a second first use is refused");
+    t.set_holder(Some(1));
+    assert!(t.write_regs(&tokens, |r| r.f[3] = 7));
+    assert_eq!(t.holder(), None, "no hart holds the written state");
+    assert_eq!(t.regs_ptr(), ptr, "written in place");
+    assert_ne!(t.token(), first, "under a new token");
+    assert_eq!(t.regs().unwrap().f[3], 7);
+
+    let mut w = spare();
+    assert!(w.write_regs(&tokens, |r| r.fcsr = 0x61));
+    assert!(w.enabled() && !w.has_spare());
+    assert_eq!(w.regs().unwrap().fcsr, 0x61);
+
+    let mut none = FpThread::new();
+    assert!(!none.enable_spare(&tokens));
+    assert!(!none.write_regs(&tokens, |_| ()));
+    assert!(!none.enabled());
 }

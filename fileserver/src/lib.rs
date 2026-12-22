@@ -75,6 +75,20 @@ pub enum Role {
     LockOwner,
 }
 
+/// What a connection holds of its file's lender (STR17): the server keeps up to two Files of a file's VMO, a **read** lender and a **write** lender, and each
+/// connection with READ or WRITE is counted at the one it was answered a duplicate of (the write lender if it has WRITE, else the read lender). The backend
+/// raises the count when it answers `open_data` and lowers it when the connection ends (`conn_closed`) or the open fails after that (`unlend`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Lent {
+    /// No lender: a directory, the root of an account, a connection with neither READ nor WRITE, a server that lends nothing.
+    #[default]
+    None,
+    /// Counted at the file's read lender.
+    Read,
+    /// Counted at the file's write lender.
+    Write,
+}
+
 /// What a connection is bound to. `ext` is the backend's own per-connection state (who pays, where a read goes on).
 pub struct Conn<N, E> {
     pub node: N,
@@ -86,6 +100,8 @@ pub struct Conn<N, E> {
     pub role: Role,
     /// A lock owner's: the koid of the server's end of its channel, which `LOCK_RIGHTS` names it by (0 for any other connection).
     pub koid: u64,
+    /// The lender this connection is counted at (STR17), given back to the backend at `conn_closed`.
+    pub lent: Lent,
 }
 
 impl<N, E> Conn<N, E> {
@@ -100,6 +116,7 @@ impl<N, E> Conn<N, E> {
             lid: 0,
             role: Role::Node,
             koid: 0,
+            lent: Lent::None,
         }
     }
 }
@@ -275,21 +292,32 @@ pub trait Backend {
     fn sync(&mut self, _node: Self::Node) -> Result<(), i32> {
         Ok(())
     }
-    /// A handle to the file's VMO that reads and maps (writes, for a connection that may): and the file's length.
-    fn get_vmo(&mut self, node: Self::Node, conn_rights: u32) -> Result<(u64, u64), i32>;
-    /// The stream for a regular file that was just opened or cloned (STR9, the reply of `OPEN` and `CLONE` carries it): `rights` are the connection's, `append` says the open
-    /// asked for APPEND. `Ok(None)`: this server stores no data in a way a stream can name (the client reads and writes by message). A refusal fails the open before any
-    /// connection is made, and the handle is given back to the handler's reply (closed there if the reply cannot go). Called once per open, with the effects of an open
-    /// that must not be done twice: never in an attempt that will be run again.
+    /// A File over the file's VMO that reads and maps (writes, for a connection that may): and the file's length. `lent` is the lender the connection is counted at
+    /// (`open_data`): a server that keeps lenders answers a duplicate of that one, so that the call makes no object (STR17).
+    fn get_vmo(
+        &mut self,
+        node: Self::Node,
+        conn_rights: u32,
+        lent: Lent,
+    ) -> Result<(u64, u64), i32>;
+    /// What the reply of `OPEN` and `CLONE` carries for a regular file that was just opened or cloned (STR17): **the handle the client makes its stream from**, a duplicate
+    /// of the file's lender (a File of its VMO) with READ if the connection has READ and WRITE if it has WRITE, and the lender the connection is counted at. `rights` are the
+    /// connection's, `append` says the open asked for APPEND (a flag of the stream, which the client sets). The client makes the stream, in its own job, and closes the handle:
+    /// the server makes no object for the open and holds no job of the client's. `Ok(None)`: this server stores no data in a way a stream can name (the client reads and
+    /// writes by message). A refusal fails the open before any connection is made. The backend has raised the lender's count when it answers: the handler gives it back
+    /// through [`Backend::unlend`] if the open fails after that, and through [`Backend::conn_closed`] (the connection's `lent`) when the connection ends. Called once per open,
+    /// with the effects of an open that must not be done twice: never in an attempt that will be run again.
     fn open_data(
         &mut self,
         _ext: &Self::Ext,
         _node: Self::Node,
         _rights: u32,
         _append: bool,
-    ) -> Result<Option<u64>, i32> {
+    ) -> Result<Option<(u64, Lent)>, i32> {
         Ok(None)
     }
+    /// An open that [`Backend::open_data`] answered did not make its connection (or truncated and failed): the lender's count goes back down, as `conn_closed` does.
+    fn unlend(&mut self, _node: Self::Node, _lent: Lent) {}
     /// Has this server given (or does it give) streams for `node`? If so `READ`, `WRITE` and `APPEND` of it answer NOT_SUPPORTED (S4-SPEC section 7, as amended 2026-12-20).
     fn by_stream(&mut self, _node: Self::Node) -> bool {
         false
@@ -520,9 +548,29 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                 lid: self.next_lid,
                 role: Role::Node,
                 koid: 0,
+                lent: Lent::None,
             },
         )?;
         self.backend.conn_added(node);
+        Ok(key)
+    }
+
+    /// `add_conn` for a connection counted at `lent` (an open that `open_data` answered): the connection keeps it for `conn_closed`.
+    #[allow(clippy::too_many_arguments)]
+    fn add_conn_lent(
+        &mut self,
+        account: AccountId,
+        ch: u64,
+        node: B::Node,
+        rights: u32,
+        is_dir: bool,
+        ext: B::Ext,
+        lent: Lent,
+    ) -> Result<u64, Refuse> {
+        let key = self.add_conn(account, ch, node, rights, is_dir, ext)?;
+        if let Some(c) = self.link.conn_mut(key) {
+            c.lent = lent;
+        }
         Ok(key)
     }
 
@@ -784,7 +832,8 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         };
         // (file times are the time of the change, not of the last open; what this request creates belongs to the connection's owner)
         self.backend.start_request(&c.ext);
-        let (is_dir, conn_rights, node, role, lid) = (c.is_dir, c.rights, c.node, c.role, c.lid);
+        let (is_dir, conn_rights, node, role, lid, lent) =
+            (c.is_dir, c.rights, c.node, c.role, c.lid, c.lent);
         let Ok(req) = file::decode_request(msg) else {
             // (nothing was read; ending a connection is not done twice)
             let _ = self.backend.before_reply();
@@ -1139,7 +1188,7 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                 if !need(pr::READ) {
                     return self.fail(rq, txid, denied);
                 }
-                match self.backend.get_vmo(node, conn_rights) {
+                match self.backend.get_vmo(node, conn_rights, lent) {
                     Ok((h, len)) => self.send(rq, txid, 0, 0, &len.to_le_bytes(), Some(h)),
                     Err(st) => self.fail(rq, txid, st),
                 }
@@ -1622,8 +1671,8 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         }
     }
 
-    /// Open (or clone, with an empty `path`) a node and bind `endpoint` to it. Returns the kind byte (1 file, 2 directory, 3 symlink) and the file's stream, if the
-    /// backend gave one (STR9), or a status.
+    /// Open (or clone, with an empty `path`) a node and bind `endpoint` to it. Returns the kind byte (1 file, 2 directory, 3 symlink) and the handle the client makes its
+    /// stream from, if the backend gave one (STR17), or a status.
     /// `account_file_bytes` is `Some` for an `ACCOUNT` request.
     #[allow(clippy::too_many_arguments)]
     fn open(
@@ -1747,24 +1796,27 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         if fl & flags::APPEND != 0 && (is_dir || want & pr::WRITE == 0) {
             return Err(self.undo(dir, path, created_new, status::BAD_REQUEST));
         }
-        // The file's stream (STR9), made before the connection so that a refusal leaves nothing to end; the effects of an open that must not be done twice come after
-        // this check, as the connection's does.
+        // The handle the client makes its stream from (STR17), answered before the connection so that a refusal leaves nothing to end; the effects of an open that must not be
+        // done twice come after this check, as the connection's does. A lender counted for it is given back if the connection is not made.
         let mut stream = None;
+        let mut lent = Lent::None;
         if with_stream && kind == Kind::File && self.backend.before_reply() == Outcome::Proceed {
             match self
                 .backend
                 .open_data(&ext, target, want, fl & flags::APPEND != 0)
             {
-                Ok(h) => stream = h,
+                Ok(Some((h, l))) => (stream, lent) = (Some(h), l),
+                Ok(None) => {}
                 Err(st) => return Err(self.undo(dir, path, created_new, st)),
             }
         }
-        let key = match self.add_conn(account, endpoint, target, want, is_dir, ext) {
+        let key = match self.add_conn_lent(account, endpoint, target, want, is_dir, ext, lent) {
             Ok(key) => key,
             Err(e) => {
                 if let Some(h) = stream {
                     self.link.close_handle(h);
                 }
+                self.backend.unlend(target, lent);
                 return Err(match e {
                     Refuse::NoMemory => self.undo(dir, path, created_new, no_memory()),
                     Refuse::Quota => self.undo(dir, path, created_new, status::QUOTA),
