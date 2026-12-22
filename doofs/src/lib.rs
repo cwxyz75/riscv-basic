@@ -75,7 +75,23 @@ pub struct Reservation {
     pages: u64,
 }
 
+impl Drop for Reservation {
+    /// A promise that is dropped with blocks in it keeps them out of reach until the volume is mounted again: a bug in the server (in a debug build, a panic). Give it back with `Fs::release_promise`,
+    /// spend it with `Fs::write_runs`, or, when its blocks were drawn from outside it on purpose (a test), [`Reservation::forget`] it.
+    fn drop(&mut self) {
+        debug_assert!(
+            self.blocks == 0,
+            "a Reservation of {} blocks was dropped, not released or spent",
+            self.blocks
+        );
+    }
+}
+
 impl Reservation {
+    /// Drop the promise without giving its blocks back (a test that drew them itself, or one that means to leak): the one deliberate way out besides `release_promise` and `write_runs`.
+    pub fn forget(mut self) {
+        self.blocks = 0;
+    }
     /// The blocks the promise holds.
     pub fn blocks(&self) -> u64 {
         self.blocks
@@ -1130,9 +1146,16 @@ impl<D: Device> Fs<D> {
         self.reserve_pages_at(pages, depth)
     }
 
-    /// `reserve_pages` for a server that kept the tree's depth from an earlier look (the depth is read once, not for every grant): a depth that is too small is made up when the transaction
-    /// runs (`write_runs` prices again), so a stale one is never wrong, only dearer then.
+    /// `reserve_pages` for a server that kept the tree's depth from an earlier look: **never below the tree's depth now** (a stale low figure would make the top-up at the transaction, and a
+    /// `NoSpace` after the store, reachable with little growth), so it only ever costs the read it was meant to save.
     pub fn reserve_pages_at(&mut self, pages: u64, depth: u64) -> R<Reservation> {
+        let now = self.vol.tree.depth(&mut self.vol.pool)?;
+        self.reserve_pages_priced(pages, depth.max(now))
+    }
+
+    /// `reserve_pages_at` with the depth taken as given, **for tests of the top-up** (a promise priced for a tree shallower than it is): a server never calls it.
+    #[doc(hidden)]
+    pub fn reserve_pages_priced(&mut self, pages: u64, depth: u64) -> R<Reservation> {
         if pages == 0 || pages > MAX_RUN_PAGES {
             return Err(Error::Invalid.into());
         }
@@ -1146,8 +1169,14 @@ impl<D: Device> Fs<D> {
     }
 
     /// Give a promise back (its pages were cut, its file went, its grant was taken back, or what was left of it after a transaction).
-    pub fn release_promise(&mut self, r: Reservation) -> R<()> {
-        Ok(self.vol.pool.unreserve_blocks(r.blocks)?)
+    pub fn release_promise(&mut self, mut r: Reservation) -> R<()> {
+        let blocks = core::mem::take(&mut r.blocks);
+        let out = self.vol.pool.unreserve_blocks(blocks);
+        if out.is_err() {
+            // (a double release: nothing was held, and nothing is left to lose)
+            r.blocks = 0;
+        }
+        Ok(out?)
     }
 
     /// Blocks promised and not yet spent (for the tests, and for the status the server keeps).

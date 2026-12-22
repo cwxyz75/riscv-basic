@@ -153,3 +153,96 @@ fn a_flipped_bit_is_caught_by_the_check_field() {
     pool.dev.raw_mut(victim).unwrap()[100] ^= 1;
     assert!(t.verify(&mut pool).is_err());
 }
+
+// ---- STR10 review: the `+ keys` term of `meta_blocks` ----
+
+mod split_bound {
+    use fsfmt::device::MemDevice;
+    use fsfmt::pool::Pool;
+    use fsfmt::tree::{meta_blocks, Tree, FANOUT};
+
+    /// The bound with its `+ keys` term dropped (what a rewrite of every level's nodes costs, no split's extra node).
+    fn no_split_term(keys: u64, depth: u64) -> u64 {
+        let (mut t, mut n) = (2u64, 1u64);
+        for _ in 0..depth.max(1) {
+            t += n.min(keys);
+            n = n.saturating_mul(FANOUT);
+        }
+        t
+    }
+
+    fn key(i: u64, sub: u8, klen: usize) -> Vec<u8> {
+        let mut k = vec![0u8; klen];
+        k[..8].copy_from_slice(&i.to_be_bytes());
+        k[8] = sub;
+        k
+    }
+
+    fn build(n: u64, klen: usize, vlen: usize, fills: u8) -> (Pool<MemDevice>, Tree) {
+        let mut p = Pool::new(MemDevice::new(400_000), 7, 1);
+        let mut t = Tree::new();
+        for sub in 0..=fills {
+            for i in 0..n {
+                t.insert(&mut p, &key(i, sub * 10, klen), &vec![1u8; vlen])
+                    .unwrap();
+            }
+            t.commit(&mut p);
+        }
+        (p, t)
+    }
+
+    /// The fewest blocks a promise must hold for one transaction of `k` inserts into the tree to take none beyond it, found by search: (depth before, depth after, blocks needed).
+    fn need(n: u64, klen: usize, vlen: usize, fills: u8, k: u64) -> (u64, u64, u64) {
+        let (mut p, t) = build(n, klen, vlen, fills);
+        let depth = t.depth(&mut p).unwrap();
+        let (mut lo, mut hi, mut after) = (0u64, 20_000u64, 0);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let (mut p2, mut t2) = build(n, klen, vlen, fills);
+            p2.reserve_blocks(mid).unwrap();
+            let before = p2.overruns();
+            p2.begin_draw(mid).unwrap();
+            p2.begin();
+            for j in 0..k {
+                t2.insert(&mut p2, &key(j, 5, klen), &vec![2u8; vlen])
+                    .unwrap();
+            }
+            p2.end();
+            p2.end_draw();
+            after = t2.depth(&mut p2).unwrap();
+            if p2.overruns() == before {
+                hi = mid
+            } else {
+                lo = mid + 1
+            }
+        }
+        (depth, after, lo)
+    }
+
+    /// A transaction of 70 large entries into a tree of full leaves splits every level (the tree went two levels deeper in the probe): the blocks it takes are covered by `meta_blocks(70, depth + 1)`
+    /// and **are more than the bound without its `+ keys` term**, so the term is not dead.
+    #[test]
+    fn meta_blocks_covers_a_run_that_splits_every_level() {
+        let (mut beyond_no_split, mut deepened) = (0, 0);
+        for &(klen, vlen) in &[(9usize, 1100usize), (20, 1100)] {
+            for &n in &[70u64, 80, 90, 100] {
+                for &fills in &[0u8, 1, 2] {
+                    let (d, after, needed) = need(n, klen, vlen, fills, 70);
+                    deepened += u32::from(after > d);
+                    let bound = meta_blocks(70, d + 1);
+                    assert!(
+                        needed <= bound,
+                        "needed {needed} over bound {bound} (depth {d})"
+                    );
+                    if needed > no_split_term(70, d + 1) {
+                        beyond_no_split += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            beyond_no_split > 0 && deepened > 0,
+            "some transaction takes more than the bound without the `+ keys` term, so the term is needed"
+        );
+    }
+}
