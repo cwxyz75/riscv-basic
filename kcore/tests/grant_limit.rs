@@ -47,7 +47,7 @@ impl W {
         };
         w.set_size(content).unwrap();
         w.vmos
-            .attach_grants(w.id.id, (1, ObjId::NONE), (77, &mut 0))
+            .attach_grants(w.id.id, (1, ObjId::NONE), (77, &mut 1))
             .unwrap();
         w
     }
@@ -159,7 +159,7 @@ fn attaching_gives_the_limit_the_content_rounded_up_to_a_page() {
 fn a_second_attach_is_refused_and_every_vmo_has_a_content_size_to_attach_over() {
     let mut w = W::new(2, 10);
     assert_eq!(
-        w.vmos.attach_grants(w.id.id, (2, ObjId::NONE), (1, &mut 0)),
+        w.vmos.attach_grants(w.id.id, (2, ObjId::NONE), (1, &mut 1)),
         Err(VmoError::Granted)
     );
     // (STR18: a VMO nobody ever gave a content size has one, its length, and attaches: the file's record is made by the attach)
@@ -172,7 +172,7 @@ fn a_second_attach_is_refused_and_every_vmo_has_a_content_size_to_attach_over() 
     w.vmos.set_resizable(bare.id);
     assert!(!w.vmos.has_file(bare.id));
     assert_eq!(
-        w.vmos.attach_grants(bare.id, (1, ObjId::NONE), (1, &mut 0)),
+        w.vmos.attach_grants(bare.id, (1, ObjId::NONE), (1, &mut 1)),
         Ok(())
     );
     assert!(w.vmos.has_file(bare.id));
@@ -435,7 +435,7 @@ fn with_a_granter_a_write_into_a_reserve_vmo_commits_inside_the_grant_and_withou
         "no granter, no COMMIT"
     );
     w.vmos
-        .attach_grants(w.id.id, (1, ObjId::NONE), (77, &mut 0))
+        .attach_grants(w.id.id, (1, ObjId::NONE), (77, &mut 1))
         .unwrap();
     w.vmos.grant_raise(w.id.id, 1, 0, 2 * PAGE).unwrap();
     // (a stream made before the granter existed does not become one that commits)

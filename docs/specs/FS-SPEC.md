@@ -339,3 +339,10 @@ It changes section 7.
    - "re-reading never moves the answer backwards for a client that already saw a later time (it slews ...)" is replaced by item 2: the time goes backwards only at a step, and every step raises the event. The `clockmodel` crate's properties hold between steps.
 
 5. **Checked by:** the page under the schedule explorers (a reader never mixes two generations); the turning of an absolute time over a step, as a pure function with tests on the host.
+
+## Amendment 2026-12-21: a writer at its limit asks for its pages to be written (OD451) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-21** ("Approve the drafts"), on the text in `docs/records/spec-drafts-2026-12-21-waits.md` (OD452). The approval covers that text and no other. An agent may not amend a spec without it.
+
+In the amendment of 2026-12-20 (F5), "So a program that writes faster than the disk meets its own job's limit, and waits there for its own pages to be written" becomes: "So a program that writes faster than the disk meets its own job's limit. Its write is refused, and
+the file library asks `fsd` to write pages back and tries again."

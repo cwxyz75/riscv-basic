@@ -1853,26 +1853,6 @@ pub mod sys {
             ],
         )
     }
-    /// The writes waiting for the pager to write pages of the VMO back fail with `status`: the pager cannot, for good (a write that has already moved bytes ends with them; STR6).
-    pub fn pager_fail_writeback(
-        pager: u64,
-        vmo: u64,
-        offset: u64,
-        length: u64,
-        status: i32,
-    ) -> Ret {
-        syscall(
-            PAGER_FAIL_WRITEBACK,
-            [
-                pager as usize,
-                vmo as usize,
-                offset as usize,
-                length as usize,
-                status as isize as usize,
-                0,
-            ],
-        )
-    }
     /// The stream writes waiting for a grant over the range fail with `status` (a write that has already moved bytes ends with them; STR2).
     pub fn pager_fail_grant(pager: u64, vmo: u64, offset: u64, length: u64, status: i32) -> Ret {
         syscall(

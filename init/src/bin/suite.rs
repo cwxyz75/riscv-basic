@@ -70372,40 +70372,12 @@ pub fn app_main() -> i32 {
             stream_tests::a_store_through_a_mapping_is_paid_by_the_storing_job,
         ),
         (
-            "a_writer_of_file_b_waits_for_file_a_under_another_pager",
-            stream_tests::a_writer_of_file_b_waits_for_file_a_under_another_pager,
+            "a_write_at_the_limit_answers_at_once_and_says_if_unwritten_pages_hold_the_room",
+            stream_tests::a_write_at_the_limit_answers_at_once_and_says_if_unwritten_pages_hold_the_room,
         ),
         (
-            "a_writer_at_its_limit_continues_when_its_pages_are_written",
-            stream_tests::a_writer_at_its_limit_continues_when_its_pages_are_written,
-        ),
-        (
-            "a_writer_at_its_limit_with_nothing_dirty_fails_at_once",
-            stream_tests::a_writer_at_its_limit_with_nothing_dirty_fails_at_once,
-        ),
-        (
-            "a_writer_at_its_limit_does_not_hold_up_another_jobs_append",
-            stream_tests::a_writer_at_its_limit_does_not_hold_up_another_jobs_append,
-        ),
-        (
-            "a_failed_disk_ends_the_wait",
-            stream_tests::a_failed_disk_ends_the_wait,
-        ),
-        (
-            "a_waiting_writer_ends_with_a_kill_or_the_pagers_death",
-            stream_tests::a_waiting_writer_ends_with_a_kill_or_the_pagers_death,
-        ),
-        (
-            "a_write_back_that_gives_no_room_ends_the_wait_with_quota",
-            stream_tests::a_write_back_that_gives_no_room_ends_the_wait_with_quota,
-        ),
-        (
-            "an_interrupt_ends_a_writers_wait_for_write_back",
-            stream_tests::an_interrupt_ends_a_writers_wait_for_write_back,
-        ),
-        (
-            "the_destruction_of_the_file_a_writer_waits_for_ends_the_wait",
-            stream_tests::the_destruction_of_the_file_a_writer_waits_for_ends_the_wait,
+            "a_write_refused_above_the_writers_job_counts_the_pages_below_the_level",
+            stream_tests::a_write_refused_above_the_writers_job_counts_the_pages_below_the_level,
         ),
         (
             "a_write_that_has_written_returns_the_short_count_and_does_not_wait",

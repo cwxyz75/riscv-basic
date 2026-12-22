@@ -865,7 +865,7 @@ mod payer {
                 &mut mem,
                 vr,
                 obj,
-                &mut 0,
+                &mut 1,
             )
         }
 
@@ -1474,7 +1474,6 @@ fn makes(call: &str) -> Option<Makes> {
         | "pager_grant"
         | "pager_revoke"
         | "pager_fail_grant"
-        | "pager_fail_writeback"
         // (STR4: the pager's writeback failure makes no object)
         | "pager_writeback_fail"
         | "vmo_seal"

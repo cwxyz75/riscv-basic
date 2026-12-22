@@ -113,7 +113,7 @@ fn a_streams_calls_do_not_depend_on_how_many_streams_the_vmo_has() {
         let keys: Vec<u64> = (0..streams)
             .map(|_| {
                 let node = kcore::hold::HoldNodes::make(&mut w.nodes).unwrap();
-                w.vmos.stream_new(w.id.id, (3, 0), (node, &mut 0)).unwrap()
+                w.vmos.stream_new(w.id.id, (3, 0), (node, &mut 1)).unwrap()
             })
             .collect();
         let mid = keys[keys.len() / 2];
@@ -229,9 +229,9 @@ fn a_note_queued_under_a_dead_maker_serves_the_next_one() {
     // (a size claims nothing; the maker is the first claim, which reads the count its own section sees)
     assert_eq!(vmos.file_server(id.id), None);
     assert!(vmos.file_out_add(id.id, Hold::NONE));
-    assert_eq!(vmos.file_claim(id.id, a, &mut 0), Ok(Some(1)));
+    assert_eq!(vmos.file_claim(id.id, a, &mut 1), Ok(Some(1)));
     assert_eq!(
-        vmos.file_claim(id.id, b, &mut 0),
+        vmos.file_claim(id.id, b, &mut 1),
         Ok(None),
         "one maker a file"
     );
@@ -246,7 +246,7 @@ fn a_note_queued_under_a_dead_maker_serves_the_next_one() {
         "the unclaim leaves the note"
     );
     // (a new maker claims, reads 0 and is up at once; a holder comes and goes: no second note, the first still serves)
-    assert_eq!(vmos.file_claim(id.id, b, &mut 0), Ok(Some(0)));
+    assert_eq!(vmos.file_claim(id.id, b, &mut 1), Ok(Some(0)));
     let mut flags = 0u8;
     kcore::holders::claim(&mut flags, 0);
     assert_ne!(flags & vmo_obj::NO_HOLDERS, 0);
@@ -281,7 +281,7 @@ fn a_note_queued_under_a_dead_maker_serves_the_next_one() {
         vmos.take_holders().is_none(),
         "no maker: the note is passed over"
     );
-    assert_eq!(vmos.file_claim(id.id, a, &mut 0), Ok(Some(0)));
+    assert_eq!(vmos.file_claim(id.id, a, &mut 1), Ok(Some(0)));
     assert!(vmos.file_out_add(id.id, Hold::NONE));
     vmos.file_out_drop(id.id, Hold::NONE);
     assert_eq!(

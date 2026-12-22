@@ -136,21 +136,6 @@ pub fn queue_notices() {
     MEMORY.queue(&NOTICE_WORK);
 }
 
-/// The wakes of the writers that wait for their own dirty pages to be written back (STR6): queued by a section's end after the family's lock, when a credit of pages a writer paid for found a job's
-/// level with a writer waiting (`kcore::dirty::take_owed`). Its run takes each level off the stack of those owed a wake, the writers off its list first come first served (as many as pages came
-/// back), and wakes them with no lock held (`user::dirtywait::wake_owed`). Not helpable: nobody waits on its completion (the writers wait for the credits, which are already made).
-static DIRTY_WORK: Item = Item::new(run_dirty_wakes);
-
-fn run_dirty_wakes(_: *const Item) -> Unit {
-    crate::user::dirtywait::wake_owed();
-    Unit::Done
-}
-
-/// Leave the wakes of the writers waiting for write-back to the memory worker. Legal in any context: no lock, no allocation.
-pub fn queue_dirty_wakes() {
-    MEMORY.queue(&DIRTY_WORK);
-}
-
 /// `SWAP_STARVED` (AVR6, OD417): a read of a page out on swap found no frame with no write in flight, in a flush that was no waiter's thread (a swap pager's answer, the
 /// pager's read of its channel). Its run is one swap-out pass and then the flush of every area marked starved (`user::pagers::starved_unit`): a write the pass queued is
 /// answered by the swap pager, whose answer flushes the areas; with none to queue, the reads that find no frame are ended NO_MEMORY. Once at a time like every item

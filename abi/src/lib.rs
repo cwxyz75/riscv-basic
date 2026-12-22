@@ -1643,14 +1643,13 @@ pub mod syscall {
         /// `pager_query_dirty`; the waits for a grant of those pages end (the page is dirty: they need none). Returns how many pages became dirty again.
         PAGER_WRITEBACK_FAIL = 18,
         PAGER_ATTACH_GRANTS = 56,
-        /// `pager_grant(pager, vmo, offset, length) -> bytes` (STR2, ABI 27.3; STR18, ABI 30.0): allow the file to grow to `offset + length` (whole pages; `offset` at or below the limit). Returns the bytes granted (the limit's rise).
+        /// `pager_grant(pager, vmo, offset, length) -> bytes` (STR2, ABI 27.3; STR18, ABI 31.0): allow the file to grow to `offset + length` (whole pages; `offset` at or below the limit). Returns the bytes granted (the limit's rise).
         PAGER_GRANT = 124,
-        /// `pager_revoke(pager, vmo, offset, length) -> bytes` (STR2, ABI 27.3; STR18, ABI 30.0): take back the grant over the range that is not in use (a file with a limit: the range must reach the limit and the limit never falls below the content size). Returns the bytes taken back.
+        /// `pager_revoke(pager, vmo, offset, length) -> bytes` (STR2, ABI 27.3; STR18, ABI 31.0): take back the grant over the range that is not in use (a file with a limit: the range must reach the limit and the limit never falls below the content size). Returns the bytes taken back.
         PAGER_REVOKE = 28,
         /// `pager_fail_grant(pager, vmo, offset, length, status)` (STR2, ABI 27.3): the stream writes waiting for a grant over the range fail with `status` (`pager_fail`'s twin for the other kind of wait; `pager_fail` ignores its sixth register as it always did).
         PAGER_FAIL_GRANT = 29,
-        /// `pager_fail_writeback(pager, vmo, offset, length, status)` (STR6, ABI 27.8): the pager cannot write these pages back for good (the disk is gone): the stream writes waiting for pages of the VMO to be written back (a job at its limit waits for its own dirty pages: `stream_writev`) fail with `status`. `pager_writeback_fail`'s twin for a failure that will not pass.
-        PAGER_FAIL_WRITEBACK = 19,
+        // (19 was `pager_fail_writeback` (STR6, ABI 27.8), which STR25 removed with the wait it ended (OD451, ABI 30.0): the number is never reused)
         SOCKET_CREATE = 70,
         SOCKET_WRITE = 71,
         SOCKET_READ = 72,

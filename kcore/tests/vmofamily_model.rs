@@ -1452,7 +1452,7 @@ fn a_files_outside_counts_equal_a_recount_of_its_holders() {
                     // a claim by a new object (twice in a row, as 10 does after 9, is refused): it succeeds exactly when the reference has no maker, and answers the count its own section read
                     next_obj += 1;
                     let obj = ObjId::from_words([next_obj, 0]).unwrap();
-                    let r = vmos.file_claim(file.id, obj, &mut 0);
+                    let r = vmos.file_claim(file.id, obj, &mut 1);
                     if maker.is_none() {
                         assert_eq!(
                             r,
