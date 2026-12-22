@@ -1,7 +1,7 @@
 //! The memory filesystem server (S4c, S4-SPEC section 7): speaks the file protocol over channels,
 //! one connection per open node, on top of the pure `memfs` crate. The boot image supplies
 //! `/bin`, `/etc` and `/home` (read-only, backed by the image VMO); `/tmp` is the one writable
-//! directory. A file of `/tmp` is a VMO of its own (T16: `memfs::PagedStore`); the boot image's files are copies of their bytes (`image_copy`). What a client gets of a file, on
+//! directory. A file of `/tmp` is a VMO of its own (T16: `memfs::PagedStore`); the boot image's files are children of the image's VMO (`image_lender`). What a client gets of a file, on
 //! `Open`, `Clone` and `GetVmo`, is a duplicate of a **lender**, a File of the file's VMO that the server keeps for as long as a connection needs it (STR17): the client makes its own
 //! stream from it, in its own job. Single-threaded: one port, every connection bound.
 #![no_std]
@@ -209,7 +209,7 @@ type FConn = fileserver::Conn<NodeId, Ext>;
 struct Tree {
     fs: Fs,
     image_vmo: u64,
-    /// The read lender of each boot-image file a client has opened or asked for (STR17, T307): a File over the file's copy (`image_copies`), made at the first open and kept (an image file has
+    /// The read lender of each boot-image file a client has opened or asked for (STR17, T307): a File over a read-only child of the image at the file's exact length, made at the first open and kept (an image file has
     /// no NO_HOLDERS to wait for, so one lender for good, and no more than the number of image files: the bound of what a client can make the server spend on them). It is that
     /// file's bytes only, so a client allowed to read one file learns nothing of another.
     image_lenders: FMap<NodeId, u64>,
@@ -220,10 +220,6 @@ struct Tree {
     /// The /tmp files somebody outside holds (a stream, a mapping, a view): each holds a reference to its node, so a file whose last name is gone keeps its VMO and its
     /// pager key meaningful while a writer may ask for a grant. Taken off, with the file's unused grant revoked, when the last holder goes.
     held: FSet<NodeId>,
-    /// The copy of the bytes of each boot-image file a stream was asked for (the image's VMO has no content size and its children cannot take one: a child's
-    /// handle has RESIZE only if the source handle had it): made at the first open and kept, so that an open makes no copy once the file has one. The copies
-    /// together are no more than the image: the bound of what a client can make the server spend on them, whoever it is.
-    image_copies: FMap<NodeId, u64>,
     /// The held /tmp files whose connection has closed since the last refusal for want of room: the only files whose last holder may have gone with the report
     /// of it (NO_HOLDERS) not yet taken, so a refusal looks at these, once each, and at no other file.
     closing: FSet<NodeId>,
@@ -524,7 +520,7 @@ impl Backend for Tree {
 
     /// What the reply of an open of a file carries (STR17): a duplicate of the file's lender, a File of its VMO with READ if the connection has READ and WRITE if it has WRITE (and
     /// MAP, INSPECT, DUPLICATE and TRANSFER), from which the client makes its stream in its own job. A /tmp file has a read lender and a write lender, made at the first open of their kind and kept
-    /// while a connection is counted at them; a boot-image file has one read lender, over the copy of its bytes (`image_copy`), kept for good. The server makes no object for an open once the
+    /// while a connection is counted at them; a boot-image file has one read lender, over a child of the image (`image_lender`), kept for good. The server makes no object for an open once the
     /// lender exists: one `handle_duplicate`.
     fn open_data(
         &mut self,
@@ -807,14 +803,38 @@ impl Tree {
         Ok(h)
     }
 
-    /// The read lender of boot-image file `node`: a File over the copy of its bytes, made at the first open and kept.
+    /// The read lender of boot-image file `node` (STR19): a File over a private child of the image's VMO at the file's **exact** length, made at the first open and kept. Nothing is copied
+    /// (the child shares the image's pages and is charged none), and its content size is the length (STR18), so a stream a client makes from a duplicate of the lender, or from the File
+    /// `GETVMO` answers, ends at the file's last byte. What a client can see is the child's whole last page: a mapping and `vmo_read` show the bytes past the file, which are the image's
+    /// zero padding (`proto::bootimg` starts every file on a page and zeros the rest of its last page; `init`, `sessiond` and `authd` check it). An empty file is a page of its own with
+    /// content size 0. The one map of an image file's lender is `image_lenders`: `GETVMO` and the stream share it.
     fn image_lender(&mut self, node: NodeId) -> Result<u64, i32> {
         if let Some(&l) = self.image_lenders.get(&node) {
             return Ok(l);
         }
         self.image_lenders.reserve(1).map_err(no_memory)?;
-        let copy = self.image_copy(node)?;
-        let v = sys::file_create(copy, u64::from(Self::lender_rights(true, false)), 0);
+        let (off, len) = self.fs.image_extent(node).unwrap_or((0, 0));
+        let made = if len == 0 {
+            let m = sys::vmo_create(1);
+            if m.status == 0 {
+                // (a page of its own, whose content size is 0: set on this handle, which has RESIZE, before the File narrows what a client gets)
+                let c = sys::vmo_set_content_size(m.a1 as u64, 0);
+                if c.status != 0 {
+                    sys::handle_close(m.a1 as u64);
+                    return Err(c.status);
+                }
+            }
+            m
+        } else {
+            sys::vmo_create_child(self.image_vmo, off, len, 0, rt::abi::child_flags::PRIVATE)
+        };
+        if made.status != 0 {
+            return Err(made.status);
+        }
+        let child = made.a1 as u64;
+        let v = sys::file_create(child, u64::from(Self::lender_rights(true, false)), 0);
+        // (the File holds the child: the server's own handle to it is of no more use)
+        sys::handle_close(child);
         if v.status != 0 {
             return Err(v.status);
         }
@@ -901,46 +921,6 @@ impl Tree {
                 st.open_stream(file, len, u64::from(node)).copied()
             })
             .map_err(|e| err_status(e, 0))
-    }
-
-    /// The copy of the bytes of boot-image file `node` that its streams are made over: a VMO of its own with the content size the file has (the image's
-    /// children cannot take one), made at the first open and kept.
-    fn image_copy(&mut self, node: NodeId) -> Result<u64, i32> {
-        if let Some(&v) = self.image_copies.get(&node) {
-            return Ok(v);
-        }
-        self.image_copies.reserve(1).map_err(no_memory)?;
-        let (off, len) = self.fs.image_extent(node).unwrap_or((0, 0));
-        let made = sys::vmo_create_bytes(page(len as usize).max(4096) as u64, 0, 0);
-        if made.status != 0 {
-            return Err(made.status);
-        }
-        let v = made.a1 as u64;
-        let fail = |v: u64, status: i32| {
-            sys::handle_close(v);
-            Err(status)
-        };
-        let mut buf = [0u8; 4096];
-        let mut at = 0u64;
-        while at < len {
-            let n = (len - at).min(buf.len() as u64) as usize;
-            let r = sys::vmo_read(self.image_vmo, off + at, buf.as_mut_ptr(), n);
-            if r.status != 0 {
-                return fail(v, r.status);
-            }
-            let w = sys::vmo_write(v, at, buf.as_ptr(), n);
-            if w.status != 0 {
-                return fail(v, w.status);
-            }
-            at += n as u64;
-        }
-        let c = sys::vmo_set_content_size(v, len);
-        if c.status != 0 {
-            return fail(v, c.status);
-        }
-        // (room was made above: this cannot refuse)
-        self.image_copies.insert_reserved(node, v).reserved();
-        Ok(v)
     }
 
     /// The requests the kernel has written on the pager's channel (a bounded batch per wake-up: what is left reports again): a stream write past a file's limit
@@ -1253,7 +1233,6 @@ pub fn app_main() -> i32 {
                 requests,
                 port: p.a1 as u64,
                 held: FSet::new(),
-                image_copies: FMap::new(),
                 closing: FSet::new(),
                 volume: sys::koids(pager).a1 as u64,
             },

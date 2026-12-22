@@ -37498,7 +37498,7 @@ fn a_server_out_of_memory_refuses_and_lives() -> Outcome {
         c.close();
     }
     // everything comes back: the server takes the closes, and admits again, as many as before (give it a moment to see the closes)
-    // (an open with no right asks for no stream: a stream over an image file reads a copy of its bytes, which takes pages, and this server has none to spare)
+    // (an open with no right asks for no stream: an open that asks for a stream makes the image file's lender, an object, and this server has none to spare)
     let mut again = None;
     for _ in 0..200 {
         match root.open(b"bin/hello", 0, 0) {
@@ -37818,6 +37818,109 @@ fn cat_of_an_image_file_sends_no_read_message() -> Outcome {
         .ok_or_else(|| detail("read the file from the image"))?;
     ensure_eq!(got.len(), want.len(), "every byte arrives");
     ensure!(got == want, "and they are the file's");
+    Ok(())
+}
+
+/// STR19: a file of the boot image is streamed without a copy. The three largest files of `bin/` whose length is not a whole number of pages are opened and read to their end through
+/// the stream the client makes; the bytes are the image's, and they are the bytes of the File `GETVMO` gives (whose content size is the file's exact length). A stream made from that File
+/// ends at the length too, so the image's zero padding in the last page is no file content (a mapping and `vmo_read` show it, a stream does not). memfsd's job holds no pages for them:
+/// the pages of the job before and after are the oracle for "no copy" (a copy costs the files' pages, and a child at the page-rounded length fails the length checks).
+fn a_boot_image_file_is_streamed_without_a_copy() -> Outcome {
+    let rootj = root_job()?;
+    let mj = job(rootj, 1, 16, 32 * 1024)?;
+    let (_p, mut root, bi) = start_memfsd_in(Some(mj))?;
+    let size = sys::vmo_size(bi).a1;
+    let prefix = rt::spawn::read_bytes(bi, 0, (size as u64).min(128 * 1024))
+        .ok_or_else(|| detail("read the boot image table"))?;
+    let entries = bootimg::parse_prefix(&prefix, size).map_err(|_| msg_at(line!()))?;
+    let mut big: Vec<(Vec<u8>, u64, u64)> = entries
+        .iter()
+        .filter(|e| e.name.starts_with(b"bin/") && e.size >= 64 * 1024 && e.size % 4096 != 0)
+        .map(|e| (e.name.to_vec(), u64::from(e.offset), u64::from(e.size)))
+        .collect();
+    big.sort_by_key(|b| core::cmp::Reverse(b.2));
+    big.truncate(3);
+    ensure_eq!(
+        big.len(),
+        3,
+        "three image files under bin/ of 64 KiB or more with an unaligned length"
+    );
+    let pages: u64 = big.iter().map(|b| b.2.div_ceil(4096)).sum();
+    let mut slash = root.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+    // (a small file first: what memfsd allocates for its first lender is in the baseline)
+    let warm = slash
+        .open(b"bin/hello", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    warm.close();
+    let base = job_use(mj, R::Pages)?.0;
+    for (name, off, len) in &big {
+        let want = rt::spawn::read_bytes(bi, *off, *len)
+            .ok_or_else(|| detail("read the file from the image"))?;
+        let mut f = slash
+            .open(name, 0, prt::READ)
+            .map_err(|e| msg_e(e, line!()))?;
+        ensure!(f.stream != 0, "an image file's open carries a stream");
+        let mut buf = alloc::vec![0u8; 64 * 1024];
+        let mut read_to_end = |stream: u64| -> Result<Vec<u8>, Detail> {
+            let mut got: Vec<u8> = Vec::new();
+            loop {
+                let r =
+                    sys::stream_xfer(stream, false, buf.as_mut_ptr(), buf.len(), got.len() as u64);
+                ensure_eq!(r.status, 0, "a stream read");
+                if r.a1 == 0 {
+                    return Ok(got);
+                }
+                got.extend_from_slice(&buf[..r.a1 as usize]);
+            }
+        };
+        let got = read_to_end(f.stream)?;
+        ensure_eq!(
+            got.len() as u64,
+            *len,
+            "the stream ends at the file's length"
+        );
+        ensure!(got == want, "and the bytes are the file's");
+        // GETVMO: the same bytes, a content size of the exact length, and a stream made from it ends there
+        let (h, _, vlen) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+        ensure_eq!(vlen, *len, "GETVMO says the length");
+        ensure_eq!(
+            file_size(h)?,
+            *len,
+            "the File's content size is the file's length"
+        );
+        ensure!(
+            vmo_bytes(h, 0, *len as usize)? == want,
+            "GETVMO's File holds the file"
+        );
+        // (past the length, in the last page, the image's zero padding: a mapping shows it whole)
+        let tail = vmo_bytes(h, len.div_ceil(4096) * 4096 - 1, 1)?;
+        ensure_eq!(
+            tail[0],
+            0,
+            "the last page's bytes past the file are the image's zeros"
+        );
+        let s = ok(
+            sys::stream_create(h, rt::abi::stream::READ, 0, 0),
+            "a stream over GETVMO's File",
+        )?
+        .a1 as u64;
+        let again = read_to_end(s)?;
+        ensure_eq!(
+            again.len() as u64,
+            *len,
+            "a stream made from GETVMO's File ends at the file's length, not at the page"
+        );
+        ensure!(again == want, "with the file's bytes");
+        sys::handle_close(s);
+        sys::handle_close(h);
+        f.close();
+    }
+    let after = job_use(mj, R::Pages)?.0;
+    ensure!(
+        after < base + rt::heap::CHUNK_PAGES as u64 + 16
+            && pages > 2 * (rt::heap::CHUNK_PAGES as u64 + 16),
+        "memfsd's job holds no copy of {pages} pages ({base} before, {after} after)"
+    );
     Ok(())
 }
 
@@ -39518,7 +39621,7 @@ fn memfsd_gives_each_file_its_own_vmo() -> Outcome {
     let mut text = root
         .open(b"home/hello.txt", 0, prt::READ)
         .map_err(|e| msg_e(e, line!()))?;
-    // (the open made the file's stream, and with it the copy of its bytes the stream reads: that is not what is counted here)
+    // (the open made the file's lender, an object: that is not what is counted here)
     let objects_text = job_use(mj, R::Objects)?.0;
     let (tv, toff, tlen) = text.get_vmo().map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
@@ -69449,6 +69552,10 @@ pub fn app_main() -> i32 {
         (
             "cat_of_an_image_file_sends_no_read_message",
             cat_of_an_image_file_sends_no_read_message,
+        ),
+        (
+            "a_boot_image_file_is_streamed_without_a_copy",
+            a_boot_image_file_is_streamed_without_a_copy,
         ),
         ("two_shells_append_to_one_log", two_shells_append_to_one_log),
         (
