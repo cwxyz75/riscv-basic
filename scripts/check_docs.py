@@ -1453,29 +1453,43 @@ def no_retry_self_test():
 
 
 # STR21 (OD445): every place that passes `MAY_WAIT` to `process_map` (a mapping whose touch may stop the caller's thread until another program acts: a File, or a user pager's VMO),
-# outside the kernel's own tests, and why. **No server passes it to map, into its own address space, a handle a client sent**: a server reads a client's file with a read request or
-# a stream, so `daemons/` names it nowhere unless it is listed here. (The launcher will map a client's program into the *new process* and never touch that mapping, DL4: it is added here
-# with that ticket.) A use not on the list fails the docs check.
+# outside the kernel's own crates and tests, by file, with the number of lines that name it and why. **No server passes it to map, into its own address space, a handle a client
+# sent**: a server reads a client's file with a read request or a stream, so `daemons/` names it nowhere. A new use, or a count that is not the listed one, fails the docs check.
 MAY_WAIT_USES = {
-    "libc/src/compat.rs": "`mmap` of a file maps a File (a copy of it for a private mapping): the program asked for the file's memory, and a touch that waits for the file's server is its own wait",
-    "init/src/bin/crash.rs": "the suite's test programs: `file_mapper` (a client mapping a File it was handed) and the MM9 pager reader (maps a pager's VMO and touches it to wait for the pager): each is a client that means to wait",
+    "libc/src/compat.rs": (2, "`mmap` of a file maps a File (a copy of it for a private mapping) and `mprotect` to writable maps a private copy of one: the program asked for the file's memory, and a touch that waits for the file's server is its own wait"),
+    "init/src/bin/crash.rs": (2, "the suite's test programs: `file_mapper` (a client mapping a File it was handed) and the MM9 pager reader (maps a pager's VMO and touches it to wait for the pager): each is a client that means to wait"),
 }
-MAY_WAIT_SCANNED = ("daemons", "libc", "rt", "svc", "init/src/bin")
-# the suite and the stream tests are the kernel's tests: they map Files and pagers' VMOs on purpose, in the process that runs them
-MAY_WAIT_TESTS = ("init/src/bin/suite.rs", "init/src/stream_tests.rs", "init/src/net_tests.rs")
+# crates the check does not scan: the ABI's own definition, the kernel's crates (they name the flag to refuse it)
+MAY_WAIT_SKIP_DIRS = ("abi", "kcore", "ksys", "kernel", "target", "third_party", ".git", "node_modules")
+# the kernel tests' own sources (the suite and the stream tests map Files and pagers' VMOs on purpose, in the process that runs them), and any `tests/` directory
+MAY_WAIT_TEST_FILES = ("init/src/bin/suite.rs", "init/src/stream_tests.rs")
+
+
+def may_wait_scanned(name):
+    parts = name.split("/")
+    return (name.endswith(".rs") and parts[0] not in MAY_WAIT_SKIP_DIRS and "tests" not in parts[:-1]
+            and name not in MAY_WAIT_TEST_FILES)
 
 
 def may_wait_problems(files):
-    """STR21: `files` maps a path to its text. A file under a scanned directory that names `MAY_WAIT` and is not in `MAY_WAIT_USES` (and is not one of the suite's own sources) is a problem."""
+    """STR21: `files` maps a path to its text. Every scanned file (all `.rs` of the workspace but the skipped crates and the tests) that names `MAY_WAIT` on a line that is not a comment must be in
+    `MAY_WAIT_USES` with exactly that many lines; a listed file that names it on another number of lines (or not at all) is a problem too."""
     out = []
+    seen = {}
     for name, text in sorted(files.items()):
-        if name in MAY_WAIT_TESTS or name in MAY_WAIT_USES:
+        if not may_wait_scanned(name):
             continue
-        if not any(name == d or name.startswith(d + "/") for d in MAY_WAIT_SCANNED):
-            continue
-        for n, line in enumerate(text.splitlines(), 1):
-            if "MAY_WAIT" in line:
-                out.append(f"{name}:{n}: passes MAY_WAIT to a mapping and is not in scripts/check_docs.py MAY_WAIT_USES with its reason (STR21): {line.strip()[:80]}")
+        n = sum(1 for line in text.splitlines() if "MAY_WAIT" in line and not line.lstrip().startswith("//"))
+        if n:
+            seen[name] = n
+    for name, n in sorted(seen.items()):
+        if name not in MAY_WAIT_USES:
+            out.append(f"{name}: names MAY_WAIT on {n} line(s) and is not in scripts/check_docs.py MAY_WAIT_USES with its reason (STR21)")
+        elif MAY_WAIT_USES[name][0] != n:
+            out.append(f"{name}: names MAY_WAIT on {n} line(s), the list says {MAY_WAIT_USES[name][0]} (STR21): a new use needs its reason on the list")
+    for name in MAY_WAIT_USES:
+        if name not in seen:
+            out.append(f"{name}: listed in MAY_WAIT_USES but passes no MAY_WAIT: take it off the list")
     return out
 
 
@@ -1486,26 +1500,29 @@ def check_may_wait():
         for n in names:
             if n.endswith(".rs"):
                 path = os.path.join(top, n)
-                rel = os.path.relpath(path, ROOT)
-                if any(rel == d or rel.startswith(d + "/") for d in MAY_WAIT_SCANNED):
+                rel = os.path.relpath(path, ROOT).replace(os.sep, "/")
+                if may_wait_scanned(rel):
                     with open(path, encoding="utf-8") as f:
                         files[rel] = f.read()
-    problems = may_wait_problems(files)
-    for name in MAY_WAIT_USES:
-        if "MAY_WAIT" not in files.get(name, ""):
-            problems.append(f"{name}: listed in MAY_WAIT_USES but passes no MAY_WAIT: take it off the list")
-    return problems
+    return may_wait_problems(files)
 
 
 def may_wait_self_test():
-    """A planted use in a daemon is refused, a listed one and a suite's pass."""
-    assert may_wait_problems({"daemons/src/bin/fsd.rs": "map(abi::map_flags::MAY_WAIT)"}), "a daemon's use is refused"
-    assert may_wait_problems({"rt/src/new.rs": "x | MAY_WAIT"}), "an unlisted library use is refused"
-    assert not may_wait_problems({"libc/src/compat.rs": "x | MAY_WAIT"}), "a listed use passes"
-    assert not may_wait_problems({"init/src/bin/suite.rs": "const MW: u64 = MAY_WAIT;"}), "the suite passes"
-    assert not may_wait_problems({"daemons/src/bin/fsd.rs": "no flag here"}), "no use passes"
+    """Planted uses: a daemon's, an unlisted library's, a new crate's, a wrong count and a stale entry are refused; the listed uses, the kernel's crates, a tests/ directory and the suite pass."""
+    one = {"libc/src/compat.rs": "a MAY_WAIT\nb MAY_WAIT", "init/src/bin/crash.rs": "MAY_WAIT\nMAY_WAIT"}
+    assert not may_wait_problems(one), "the listed uses pass"
+    assert may_wait_problems({**one, "daemons/src/bin/fsd.rs": "map(abi::map_flags::MAY_WAIT)"}), "a daemon's use is refused"
+    assert may_wait_problems({**one, "rt/src/new.rs": "x | MAY_WAIT"}), "an unlisted library use is refused"
+    assert may_wait_problems({**one, "newcrate/src/lib.rs": "x | MAY_WAIT"}), "a crate that does not exist yet is scanned"
+    assert may_wait_problems({**one, "shell/src/main.rs": "x | MAY_WAIT"}), "a program's use is refused"
+    assert may_wait_problems({**one, "libc/src/compat.rs": "a MAY_WAIT\nb MAY_WAIT\nc MAY_WAIT"}), "a third use in a listed file is refused"
+    assert may_wait_problems({"libc/src/compat.rs": "a MAY_WAIT\nb MAY_WAIT"}), "a stale entry is refused"
+    for ok_name in ("ksys/src/proc.rs", "kcore/src/ipc.rs", "abi/src/lib.rs", "kernel/src/x.rs", "ksys/tests/a.rs", "daemons/tests/a.rs",
+                    "init/src/bin/suite.rs", "init/src/stream_tests.rs"):
+        assert not may_wait_problems({**one, ok_name: "MAY_WAIT"}), f"{ok_name} is not scanned"
+    assert not may_wait_problems({**one, "daemons/src/x.rs": "// MAY_WAIT is not passed here"}), "a comment is not a use"
     assert check_may_wait() == [], f"the real tree: {check_may_wait()}"
-    return 5
+    return 12
 
 
 def main():

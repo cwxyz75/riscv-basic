@@ -2876,25 +2876,36 @@ pub fn place_anywhere(
     search(from).or_else(|| search(LO)).map(fit)
 }
 
+/// The VMO or File a `process_map` handle names, and whether it is a File (STR21: the one resolution that says which). A frame of its own (KT13).
+#[inline(never)]
+fn resolve_vmo_or_file(
+    objs: &kcore::object::Registry<kcore::ipc::KObj>,
+    caller: &klock::htcell::HtCell,
+    vh: Handle,
+) -> Result<(ipc::ObjRef, Option<(kcore::aspace::VmoRef, bool)>), Status> {
+    ipc::resolve_with(objs, caller, vh, None, Rights::NONE, |o| match o {
+        ipc::KObj::Vmo(id, _) => Some((*id, false)),
+        ipc::KObj::File(id, _) => Some((*id, true)),
+        _ => None,
+    })
+}
+
 fn resolve_map_args(
     objs: &kcore::object::Registry<kcore::ipc::KObj>,
     caller: &klock::htcell::HtCell,
     ph: Handle,
     vh: Handle,
     flags: u64,
-) -> Result<(u64, kcore::aspace::VmoRef, Perms), Status> {
+) -> Result<(u64, kcore::aspace::VmoRef, Perms, bool), Status> {
     // (both handles are looked at first, so that BAD_HANDLE for either comes before WRONG_TYPE for either)
     let (pe, tpid) = ipc::resolve_with(objs, caller, ph, None, Rights::NONE, |o| match o {
         ipc::KObj::Process(p) => Some(p.pid),
         _ => None,
     })?;
     // (STR20: a VMO or a File; a File's rights are numbered as a VMO's, so `VmoRights::MAP` and `EXECUTE` below are its MAP and EXECUTE)
-    let (ve, vid) = ipc::resolve_with(objs, caller, vh, None, Rights::NONE, |o| match o {
-        ipc::KObj::Vmo(id, _) | ipc::KObj::File(id, _) => Some(*id),
-        _ => None,
-    })?;
+    let (ve, vid) = resolve_vmo_or_file(objs, caller, vh)?;
     let tpid = tpid.ok_or(Status::WrongType)?;
-    let vid = vid.ok_or(Status::WrongType)?;
+    let (vid, file) = vid.ok_or(Status::WrongType)?;
     let mut need = VmoRights::MAP | Rights::READ;
     if flags & PF_W != 0 {
         need = need | Rights::WRITE;
@@ -2913,7 +2924,7 @@ fn resolve_map_args(
         exec: ve.rights.has(VmoRights::EXECUTE),
         user: true,
     };
-    Ok((tpid, vid, max))
+    Ok((tpid, vid, max, file))
 }
 
 /// `None`: `n` is not one of these calls. Each call is a frame of its own (KT13): this one only routes.
@@ -3215,8 +3226,9 @@ fn map_handles(
     a: &[u64; 6],
 ) -> Result<(u64, kcore::aspace::VmoRef, Perms, JobId, MapObj), Status> {
     let caller = handles.ok_or(Status::BadState)?;
-    let (tpid, vid, max_perms) = resolve_map_args(objs, caller, Handle(a[0]), Handle(a[1]), a[5])?;
-    Ok((tpid, vid, max_perms, job, map_koid(objs, caller, a)))
+    let (tpid, vid, max_perms, file) =
+        resolve_map_args(objs, caller, Handle(a[0]), Handle(a[1]), a[5])?;
+    Ok((tpid, vid, max_perms, job, map_koid(objs, caller, a, file)))
 }
 
 /// The koid of the VMO object the caller's handle `a[1]` names (`Region::koid`, T208): what `process_map_info` reports of the mapping `process_map` makes. The
@@ -3226,6 +3238,7 @@ fn map_koid(
     objs: &kcore::object::Registry<kcore::ipc::KObj>,
     handles: &klock::htcell::HtCell,
     a: &[u64; 6],
+    file: bool,
 ) -> MapObj {
     let koid = ipc::resolve(objs, handles, Handle(a[1]), None, Rights::NONE)
         .ok()
@@ -3234,7 +3247,6 @@ fn map_koid(
     // (STR7, STR20: a mapping made through a File that `file_create` made is counted in the file's `outside`; a private copy's own mappings are not counted in its file)
     let held = ipc::vmo_or_file_of(objs, handles, Handle(a[1]), Rights::NONE);
     let viewed = held.as_ref().is_ok_and(|h| h.counted());
-    let file = held.as_ref().is_ok_and(|h| h.file);
     MapObj { koid, viewed, file }
 }
 

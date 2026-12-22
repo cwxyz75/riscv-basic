@@ -5513,6 +5513,16 @@ pub fn the_vmo_topic_names_every_kind() -> Outcome {
     )?
     .a1 as u64;
     rows.push(("RESERVE", flags(reserve)?, bit::RESERVE));
+    let large = ok(
+        sys::vmo_create_bytes(
+            rt::abi::vmo_flags::LARGE_BLOCK_BYTES,
+            0,
+            rt::abi::vmo_flags::LARGE,
+        ),
+        "a LARGE VMO",
+    )?
+    .a1 as u64;
+    rows.push(("LARGE", flags(large)?, bit::LARGE));
     // a child of every kind
     let writable = ok(
         sys::vmo_create_child(plain, 0, 4096, 0, rt::abi::child_flags::PRIVATE),
@@ -5564,11 +5574,24 @@ pub fn the_vmo_topic_names_every_kind() -> Outcome {
     let maker = ok(sys::vmo_create_maker(beside, 0), "vmo_create_maker")?.a1 as u64;
     rows.push(("vmo_create_maker", flags(maker)?, bit::MAKER));
     rows.push(("the plain handle beside it", flags(beside)?, 0));
+    // (MAKER is the handle's object, not the memory's: a duplicate of the maker's handle is the maker's too, and the other handle on the memory is not)
+    let maker_dup = ok(
+        sys::handle_duplicate(maker, Rights::SAME.0),
+        "a duplicate of the maker",
+    )?
+    .a1 as u64;
+    rows.push(("a duplicate of the maker", flags(maker_dup)?, bit::MAKER));
     // pagers' VMOs
     let (p1, _c1, fv) = one_page_pager_vmo(rt::abi::vmo_flags::FILE)?;
     rows.push(("a pager's FILE VMO", flags(fv)?, bit::PAGER | bit::MAKER));
     let (p2, _c2, pv) = one_page_pager_vmo(0)?;
     rows.push(("a pager's VMO", flags(pv)?, bit::PAGER));
+    let (p4, _c4, rv) = one_page_pager_vmo(rt::abi::vmo_flags::RESIZABLE)?;
+    rows.push((
+        "a RESIZABLE pager's VMO",
+        flags(rv)?,
+        bit::PAGER | bit::RESIZABLE,
+    ));
     let r = ok(sys::pager_create(), "pager_create")?;
     let (p3, _c3) = (r.a1 as u64, r.a2 as u64);
     let tv = ok(
@@ -5643,8 +5666,8 @@ pub fn the_vmo_topic_names_every_kind() -> Outcome {
         "and its copy"
     );
     for h in [
-        oc, ordinary, fc, ff, dma, beside, phys, grown, tv, pv, fv, maker, sealed, ro, nowrite,
-        snap, writable, reserve, resizable, plain, p1, p2, p3,
+        oc, ordinary, fc, ff, dma, maker_dup, large, rv, p4, beside, phys, grown, tv, pv, fv,
+        maker, sealed, ro, nowrite, snap, writable, reserve, resizable, plain, p1, p2, p3,
     ] {
         sys::handle_close(h);
     }

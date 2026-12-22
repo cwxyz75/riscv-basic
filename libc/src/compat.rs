@@ -1188,7 +1188,7 @@ fn make_writable(maps: &mut Table, me: u64, lo: usize, hi: usize) -> Result<(), 
                 | Rights::DUPLICATE.0
                 | Rights::INSPECT.0,
         )?;
-        let (done, st) = replace(me, child.0, a, 0, b - a, 1);
+        let (done, st) = replace(me, child.0, a, 0, b - a, 1 | rt::abi::map_flags::MAY_WAIT);
         if done > 0 {
             cut(maps, &mut gone, &mut rel, a, a + done);
             maps.insert(Piece {

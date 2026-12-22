@@ -3187,7 +3187,8 @@ fn futex_peer() -> i32 {
         return 1;
     }
     let v = got[0];
-    // (STR20: what a client is handed is a File, which shows its content's length: the pages that hold it are mapped, at least one)
+    // (STR20: what is handed here may be a File, which shows its content's length: the pages that hold it are mapped, at least one. STR21: the sender's flags byte is the mapping's
+    // flags, and carries `MAY_WAIT` when it sends a File or a pager's VMO: this program does not decide that by itself)
     let size = (rt::sys::bytes_held(v).a1 as u64).div_ceil(4096).max(1) * 4096;
     let me = rt::sys::process_self().a1 as u64;
     let m = rt::sys::process_map_anywhere(me, v, 0, size, u64::from(b[0]));
