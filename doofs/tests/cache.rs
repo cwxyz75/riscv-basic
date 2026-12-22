@@ -738,7 +738,7 @@ fn app_write(
             .find(|p| !v.granted.contains(p) && v.state.get(p) != Some(&St::Dirty))
             .unwrap();
         let rest = offset + bytes.len() as u64 - first * PAGE;
-        match g.request(k, c, f, Some(k.clock), node, first * PAGE, rest, false) {
+        match g.request(k, c, f, 0, node, first * PAGE, rest, false) {
             Answer::Granted(_) => {}
             Answer::Refused(st) => return Err(st),
             Answer::Held => panic!("a call's request is never held"),
@@ -751,7 +751,7 @@ fn pass(g: &mut Grants, k: &mut Kernel, c: &mut Cache, f: &mut Fs<MemDevice>) ->
     g.begin_pass();
     let mut out = Vec::new();
     loop {
-        match g.step(k, c, f, Some(k.clock)) {
+        match g.step(k, c, f, 0) {
             Step::Idle => break,
             s => out.push(s),
         }
@@ -772,7 +772,7 @@ fn a_page_goes_dirty_only_with_a_grant_and_a_grant_is_a_run_at_least() {
     let id = open_file(&mut c, &mut k, &mut f, "a");
     assert!(!k.write(id, 0, b"x"), "no leave, no dirty page");
     assert_eq!(
-        g.request(&mut k, &mut c, &mut f, None, id, 0, 1, false),
+        g.request(&mut k, &mut c, &mut f, 0, id, 0, 1, false),
         Answer::Granted(64)
     );
     assert_eq!(
@@ -785,7 +785,7 @@ fn a_page_goes_dirty_only_with_a_grant_and_a_grant_is_a_run_at_least() {
     // a write of 300 pages asks for what it wants, up to the most one request is granted
     let id2 = open_file(&mut c, &mut k, &mut f, "b");
     assert_eq!(
-        g.request(&mut k, &mut c, &mut f, None, id2, 0, 300 * PAGE, false),
+        g.request(&mut k, &mut c, &mut f, 0, id2, 0, 300 * PAGE, false),
         Answer::Granted(256)
     );
     assert!(f.reserved() > 0, "blocks are promised");
@@ -963,7 +963,7 @@ fn a_refused_writeback_puts_the_pages_back_dirty_keeps_the_promise_and_is_tried_
     assert_eq!(f.reserved(), held, "the promise is whole");
     assert_eq!(f.size(id).unwrap(), 0);
     assert!(
-        g.flush_file(&mut k, &mut c, &mut f, id, None).is_err(),
+        g.flush_file(&mut k, &mut c, &mut f, id, 0).is_err(),
         "sync answers the error"
     );
     // the cause goes: the next pass writes it
@@ -1019,17 +1019,17 @@ fn spare_grants_come_back_before_a_refusal_for_the_budget_or_for_space() {
         .collect();
     // two files take 128 pages of grant each hold nothing dirty: the limit (2 x 64)
     assert_eq!(
-        g.request(&mut k, &mut c, &mut f, None, ids[0], 0, PAGE, false),
+        g.request(&mut k, &mut c, &mut f, 0, ids[0], 0, PAGE, false),
         Answer::Granted(64)
     );
     assert_eq!(
-        g.request(&mut k, &mut c, &mut f, None, ids[1], 0, PAGE, false),
+        g.request(&mut k, &mut c, &mut f, 0, ids[1], 0, PAGE, false),
         Answer::Granted(64)
     );
     assert_eq!(g.dirty_pages(), 128);
     // the third finds the limit: the oldest spare is taken back, and the request is granted
     assert_eq!(
-        g.request(&mut k, &mut c, &mut f, None, ids[2], 0, PAGE, false),
+        g.request(&mut k, &mut c, &mut f, 0, ids[2], 0, PAGE, false),
         Answer::Granted(64)
     );
     assert!(k.revokes >= 1);
@@ -1049,7 +1049,7 @@ fn over_the_limit_a_call_is_refused_at_once_with_budget_and_a_fault_is_held_not_
     }
     assert!(g.wants_writeback());
     assert_eq!(
-        g.request(&mut k, &mut c, &mut f, None, id, 128 * PAGE, PAGE, false),
+        g.request(&mut k, &mut c, &mut f, 0, id, 128 * PAGE, PAGE, false),
         Answer::Refused(status::BUDGET)
     );
     assert_eq!(
@@ -1059,14 +1059,14 @@ fn over_the_limit_a_call_is_refused_at_once_with_budget_and_a_fault_is_held_not_
     );
     // a fault's request is held while a writeback is under way, and never refused
     assert_eq!(
-        g.request(&mut k, &mut c, &mut f, None, id, 130 * PAGE, PAGE, true),
+        g.request(&mut k, &mut c, &mut f, 0, id, 130 * PAGE, PAGE, true),
         Answer::Held
     );
     assert_eq!(g.held(), 1);
     assert_eq!(k.grant_failures.len(), 1, "a held fault is not failed");
     // a call for the page a fault waits on is granted its page even over the limit (the refusal would end the fault too)
     assert_eq!(
-        g.request(&mut k, &mut c, &mut f, None, id, 130 * PAGE, PAGE, false),
+        g.request(&mut k, &mut c, &mut f, 0, id, 130 * PAGE, PAGE, false),
         Answer::Granted(1)
     );
     // the writeback makes room: the held request is served at the end of the pass
@@ -1090,7 +1090,7 @@ fn a_fault_is_granted_over_the_limit_when_no_writeback_is_there_to_wait_for() {
     pass(&mut g, &mut k, &mut c, &mut f);
     // the pass is over and the files are clean: a fault is granted at once
     assert_eq!(
-        g.request(&mut k, &mut c, &mut f, None, id, 200 * PAGE, PAGE, true),
+        g.request(&mut k, &mut c, &mut f, 0, id, 200 * PAGE, PAGE, true),
         Answer::Granted(64)
     );
 }
@@ -1126,7 +1126,7 @@ fn a_cut_and_a_growth_are_the_files_and_the_vmos_together() {
     let id = open_file(&mut c, &mut k, &mut f, "a");
     let data = pattern(3 * PAGE as usize, 2);
     app_write(&mut g, &mut k, &mut c, &mut f, id, 0, &data).unwrap();
-    g.flush_file(&mut k, &mut c, &mut f, id, None).unwrap();
+    g.flush_file(&mut k, &mut c, &mut f, id, 0).unwrap();
     c.set_size(&mut k, &mut f, id, PAGE + 10).unwrap();
     assert_eq!(k.vmos[&id].content, PAGE + 10);
     assert_eq!(f.size(id).unwrap(), PAGE + 10);

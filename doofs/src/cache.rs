@@ -594,7 +594,7 @@ impl Cache {
         node: NodeId,
         (page, count): (u64, u64),
         promise: Reservation,
-        time: Option<u64>,
+        wall: u64,
     ) -> Result<(Back, Reservation), (OpError, Reservation)> {
         if !self.files.contains_key(&node) {
             return Ok((Back::default(), promise));
@@ -647,8 +647,9 @@ impl Cache {
             }
         }
         let runs: Vec<(u64, &[u8])> = data.iter().map(|(o, d)| (*o, d.as_slice())).collect();
-        if let Some(t) = time {
-            fs.set_time(t);
+        if list.modified_ns != 0 {
+            // (the file's time is the kernel's time of the change, on the wall clock `wall` is the offset to)
+            fs.set_time(list.modified_ns.saturating_add(wall));
         }
         let (written, left) = match fs.write_runs(node, &runs, promise) {
             Ok(r) => r,

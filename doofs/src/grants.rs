@@ -257,7 +257,7 @@ impl Grants {
         p: &mut P,
         cache: &mut Cache,
         fs: &mut Fs<D>,
-        time: Option<u64>,
+        wall: u64,
         pages: u64,
         committed: &mut bool,
     ) -> Option<Reservation> {
@@ -277,7 +277,7 @@ impl Grants {
         let mut tried = BTreeSet::new();
         while let Some(node) = self.order.values().copied().find(|n| !tried.contains(n)) {
             tried.insert(node);
-            if let Step::Done(..) = self.write_record(p, cache, fs, node, time) {
+            if let Step::Done(..) = self.write_record(p, cache, fs, node, wall) {
                 if let Ok(r) = fs.reserve_pages(pages) {
                     return Some(r);
                 }
@@ -303,7 +303,7 @@ impl Grants {
         p: &mut P,
         cache: &mut Cache,
         fs: &mut Fs<D>,
-        time: Option<u64>,
+        wall: u64,
         node: NodeId,
         offset: u64,
         length: u64,
@@ -351,7 +351,7 @@ impl Grants {
             }
         }
         let want = asked.clamp(MAX_RUN_PAGES, MAX_GRANT_PAGES).min(room.max(1));
-        self.grant(p, cache, fs, time, node, first, asked, want)
+        self.grant(p, cache, fs, wall, node, first, asked, want)
     }
 
     /// Promise blocks for `want` pages from `first` in records of at most 64, and grant them.
@@ -361,7 +361,7 @@ impl Grants {
         p: &mut P,
         cache: &mut Cache,
         fs: &mut Fs<D>,
-        time: Option<u64>,
+        wall: u64,
         node: NodeId,
         first: u64,
         asked: u64,
@@ -372,13 +372,13 @@ impl Grants {
         let mut got = 0;
         while got < want {
             let c = (want - got).min(MAX_RUN_PAGES);
-            let r = match self.promise(p, cache, fs, time, c, &mut committed) {
+            let r = match self.promise(p, cache, fs, wall, c, &mut committed) {
                 Some(r) => Some(r),
                 None => {
                     // (only what was asked fits: a record for that, when the run would have gone beyond it)
                     let rest = asked.saturating_sub(got);
                     if rest > 0 && rest < c {
-                        self.promise(p, cache, fs, time, rest, &mut committed)
+                        self.promise(p, cache, fs, wall, rest, &mut committed)
                     } else {
                         None
                     }
@@ -439,7 +439,7 @@ impl Grants {
         p: &mut P,
         cache: &mut Cache,
         fs: &mut Fs<D>,
-        time: Option<u64>,
+        wall: u64,
     ) {
         while let Some(h) = self.held.front().copied() {
             let limit = self.budget.saturating_mul(2);
@@ -447,7 +447,7 @@ impl Grants {
                 break;
             }
             self.held.pop_front();
-            self.request(p, cache, fs, time, h.node, h.offset, h.length, true);
+            self.request(p, cache, fs, wall, h.node, h.offset, h.length, true);
         }
     }
 
@@ -457,7 +457,7 @@ impl Grants {
         p: &mut P,
         cache: &mut Cache,
         fs: &mut Fs<D>,
-        time: Option<u64>,
+        wall: u64,
     ) -> Step {
         let Some(node) = self
             .order
@@ -466,15 +466,15 @@ impl Grants {
             .find(|n| !self.failed.contains(n))
         else {
             self.writing = false;
-            self.serve_held(p, cache, fs, time);
+            self.serve_held(p, cache, fs, wall);
             return Step::Idle;
         };
-        let r = self.write_record(p, cache, fs, node, time);
+        let r = self.write_record(p, cache, fs, node, wall);
         if let Step::Failed(..) = r {
             self.failed.insert(node);
             self.stats.steps_failed += 1;
         }
-        self.serve_held(p, cache, fs, time);
+        self.serve_held(p, cache, fs, wall);
         r
     }
 
@@ -485,7 +485,7 @@ impl Grants {
         cache: &mut Cache,
         fs: &mut Fs<D>,
         node: NodeId,
-        time: Option<u64>,
+        wall: u64,
     ) -> Step {
         let Some(recs) = self.files.get_mut(&node) else {
             self.untouch(node);
@@ -509,7 +509,7 @@ impl Grants {
             recs.remove(0);
             return Step::Idle;
         };
-        match cache.write_back(p, fs, node, (first, pages), promise, time) {
+        match cache.write_back(p, fs, node, (first, pages), promise, wall) {
             Ok((back, left)) => {
                 let _ = fs.release_promise(left);
                 let recs = self.files.get_mut(&node);
@@ -544,12 +544,12 @@ impl Grants {
         cache: &mut Cache,
         fs: &mut Fs<D>,
         node: NodeId,
-        time: Option<u64>,
+        wall: u64,
     ) -> Result<(), OpError> {
         let mut err = None;
         let n = self.files.get(&node).map_or(0, |r| r.len());
         for _ in 0..n {
-            match self.write_record(p, cache, fs, node, time) {
+            match self.write_record(p, cache, fs, node, wall) {
                 Step::Failed(_, e) => {
                     err.get_or_insert(e);
                     // (the failed record is first still: the next is tried by turning it to the back)
@@ -562,7 +562,7 @@ impl Grants {
                 Step::Idle => break,
             }
         }
-        self.serve_held(p, cache, fs, time);
+        self.serve_held(p, cache, fs, wall);
         match err {
             None => Ok(()),
             Some(e) => Err(e),
@@ -575,12 +575,12 @@ impl Grants {
         p: &mut P,
         cache: &mut Cache,
         fs: &mut Fs<D>,
-        time: Option<u64>,
+        wall: u64,
     ) -> Result<(), OpError> {
         self.begin_pass();
         let mut err = None;
         loop {
-            match self.step(p, cache, fs, time) {
+            match self.step(p, cache, fs, wall) {
                 Step::Idle => break,
                 Step::Failed(_, e) => {
                     err.get_or_insert(e);
@@ -589,7 +589,7 @@ impl Grants {
             }
         }
         self.writing = false;
-        self.serve_held(p, cache, fs, time);
+        self.serve_held(p, cache, fs, wall);
         match err {
             None => Ok(()),
             Some(e) => Err(e),
