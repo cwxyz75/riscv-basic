@@ -517,7 +517,120 @@ static int shellwait(void) {
     return kill(12345, SIGUSR1) == 0 ? 0 : 1;
 }
 
-int fork_test(const char *which) {
+/* STR23 (OD446): `fork` of a process with a writable private mapping of a file, over a disk file and over a /tmp file alike (the suite runs it on both): it worked over /tmp and was ENOMEM over a
+ * disk file. The child is a SNAPSHOT of the private copy: the pages the copy has written are fixed for both, a page neither has written is still the file's and follows it for both. */
+static int privfile_make(const char *dir, const char *name, char *path, size_t n) {
+    snprintf(path, n, "%s/%s", dir, name);
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return -1;
+    char page[4096];
+    for (int k = 0; k < 4; k++) {
+        memset(page, 'A' + k, sizeof page);
+        if (write(fd, page, sizeof page) != (ssize_t)sizeof page) return -1;
+    }
+    return fd;
+}
+
+/* Map, write, fork; neither side sees the other's later writes; a page nobody wrote follows the file for both (the parent writes the file after the fork); the parent lets go of its copy first and the
+ * child still reads, and writes, every page; and the file's last holder going is the file server's to hear (the suite looks at it: the file is unlinked at the end). */
+static int privatefile(const char *dir) {
+    char path[256];
+    int fd = privfile_make(dir, "forkpriv.dat", path, sizeof path);
+    if (fd < 0) return 1;
+    char *m = mmap(NULL, 4 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    if (m == MAP_FAILED) return 2;
+    m[0] = 'P'; /* page 0 is the copy's own now; the file's says 'A' */
+    if (m[2 * 4096] != 'C') return 3; /* page 2 is the file's: read */
+    int toc[2], top[2];
+    if (pipe(toc) || pipe(top)) return 4;
+    pid_t p = fork();
+    if (p < 0) return 5; /* ENOMEM over a disk file before STR23 */
+    if (p == 0) {
+        int bad = 0;
+        if (m[0] != 'P' || m[4096] != 'B' || m[2 * 4096] != 'C' || m[3 * 4096] != 'D') bad = 1; /* as at the fork */
+        m[1] = 'c';
+        m[4096 + 1] = 'd'; /* the child's own writes: pages 0 and 1 */
+        char c = 'r';
+        write(top[1], &c, 1);
+        read(toc[0], &c, 1); /* the parent has written its own, and the file; and has let go of its copy */
+        if (m[1] != 'c' || m[2] != 'A' || m[4096 + 1] != 'd' || m[4096 + 2] != 'B') bad = 2; /* the parent's writes are not the child's */
+        if (m[3 * 4096] != 'Z') bad = 3; /* a page nobody wrote follows the file: the parent's write to the file */
+        if (m[2 * 4096] != 'C') bad = 4;
+        m[2 * 4096 + 5] = 'k'; /* a page the child had not written, written now: its own, and the rest of the page is the file's */
+        if (m[2 * 4096] != 'C' || m[2 * 4096 + 5] != 'k') bad = 5;
+        _exit(bad);
+    }
+    char c;
+    read(top[0], &c, 1);
+    if (m[1] != 'A' || m[4096 + 1] != 'B') return 6; /* the child's writes are not ours */
+    m[2] = 'p';
+    m[4096 + 2] = 'q';
+    if (pwrite(fd, "Z", 1, 3 * 4096) != 1) return 7;
+    if (m[2] != 'p' || m[4096 + 2] != 'q' || m[3 * 4096] != 'Z') return 8; /* ours, and the file's page 3 as the file has it now */
+    if (munmap(m, 4 * 4096) != 0) return 9; /* the parent lets go of its copy first: the child holds the file */
+    write(toc[1], &c, 1);
+    int code = wait_code(p);
+    if (code != 0) return 100 + code;
+    /* a second fork of a mapping, and the one after: no layer is lost or added by what is read */
+    char *n = mmap(NULL, 4 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    if (n == MAP_FAILED) return 10;
+    n[4096] = 'N';
+    for (int i = 0; i < 3; i++) {
+        p = fork();
+        if (p < 0) return 11;
+        if (p == 0) _exit(n[4096] == 'N' && n[0] == 'A' && n[3 * 4096] == 'Z' ? 0 : 1);
+        n[4096 + 1] = (char)('1' + i);
+        if (wait_code(p) != 0) return 12;
+    }
+    close(fd);
+    if (unlink(path) != 0) return 13;
+    return n[4096] == 'N' && n[4096 + 1] == '3' ? 0 : 14;
+}
+
+/* A cut under the pair: the file is cut to one page and grown again while a private copy of it is mapped by the parent and a SNAPSHOT of it by the child (every page read before: the translations are the file's
+ * frames). What each wrote stays its own; what neither wrote reads zeros after the growth, in both, whatever the pages held before. */
+static int privatecut(const char *dir) {
+    char path[256];
+    int fd = privfile_make(dir, "forkcut.dat", path, sizeof path);
+    if (fd < 0) return 1;
+    char *m = mmap(NULL, 4 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    if (m == MAP_FAILED) return 2;
+    m[4096] = 'P'; /* page 1 is the copy's own */
+    if (m[0] != 'A' || m[2 * 4096] != 'C' || m[3 * 4096] != 'D') return 3; /* read: the translations are the file's frames */
+    int toc[2], top[2];
+    if (pipe(toc) || pipe(top)) return 4;
+    pid_t p = fork();
+    if (p < 0) return 5;
+    if (p == 0) {
+        char c = 'r';
+        write(top[1], &c, 1);
+        read(toc[0], &c, 1); /* the file was cut to a page and grown again */
+        int bad = 0;
+        if (m[0] != 'A') bad = 1; /* the page inside the cut: the file's */
+        if (m[4096] != 'P') bad = 2; /* the copy's own page, as at the fork */
+        if (m[2 * 4096] != 0 || m[3 * 4096 + 77] != 0) bad = 3; /* gone with the cut, zeros after the growth */
+        m[2 * 4096] = 'k';
+        if (m[2 * 4096] != 'k') bad = 4;
+        _exit(bad);
+    }
+    char c;
+    read(top[0], &c, 1);
+    if (ftruncate(fd, 4096) != 0) return 6;
+    if (ftruncate(fd, 4 * 4096) != 0) return 7;
+    if (m[0] != 'A' || m[4096] != 'P') return 8;
+    if (m[2 * 4096] != 0 || m[3 * 4096 + 77] != 0) return 9;
+    write(toc[1], &c, 1);
+    int code = wait_code(p);
+    if (code != 0) return 100 + code;
+    if (m[2 * 4096] != 0) return 10; /* the child's write was its own */
+    close(fd);
+    unlink(path);
+    return 0;
+}
+
+int fork_test(const char *which, const char *dir) {
+    if (!strcmp(which, "privatefile")) return privatefile(dir);
+    if (!strcmp(which, "privatecut")) return privatecut(dir);
     if (!strcmp(which, "threads")) return threadbomb();
     if (!strcmp(which, "refused")) return refused();
     if (!strcmp(which, "bomb")) return bomb();

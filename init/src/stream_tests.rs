@@ -1932,6 +1932,66 @@ pub fn a_forked_private_mapping_lets_the_file_go() -> Outcome {
     a_forked_private_mapping_case(false)
 }
 
+/// STR23 (OD446): a hundred forks of a process whose private mapping of a file (a pager above it) is written between the forks do not deepen the chain: the copy's chain stays at most two links
+/// deep (the shallow plan takes a source that is the copy's own, as it does over anonymous memory; a pager above the copy no longer makes each fork a layer), every region of every fork is counted as a holder
+/// of the file, and the file's maker hears NO_HOLDERS once, after the last of the copy and the forks is gone.
+pub fn a_hundred_forks_do_not_deepen_the_chain() -> Outcome {
+    const FORKS: usize = 100;
+    let (pager, _ch, v) = file_pager(4 * FP_PAGE)?;
+    for page in 0..4 {
+        fp_supply(pager, v, page, 0x40 + page as u8)?;
+    }
+    let w = view(v)?;
+    let c = ok(
+        sys::file_copy(w, 0, 4 * FP_PAGE, 0, rt::abi::file_copy_flags::WRITABLE),
+        "a private copy of a file with a pager",
+    )?
+    .a1 as u64;
+    sys::handle_close(w);
+    let at = ok(
+        sys::process_map_anywhere(me()?, c, 0, 4 * FP_PAGE, PF_R | PF_W),
+        "map the copy",
+    )?
+    .a1 as u64;
+    let me = me()?;
+    let mut kids = Vec::with_capacity(FORKS);
+    let mut deepest = 0;
+    for i in 0..FORKS {
+        // (the parent writes a page between forks: the first page, then the others in turn; the copy's own pages are fixed by each SNAPSHOT)
+        // SAFETY: `at` is the start of the 4-page writable mapping made above.
+        unsafe { core::ptr::write_volatile((at + (i as u64 % 4) * FP_PAGE) as *mut u8, i as u8) };
+        let p = proc_create()?;
+        ok(
+            sys::process_clone_region(me, p, at, rt::abi::clone_mode::SNAPSHOT),
+            "fork the region",
+        )?;
+        kids.push(p);
+        deepest = deepest.max(sys::debug_stat2(396, c));
+    }
+    println!("a hundred forks: the copy's chain was at most {deepest} link(s) deep");
+    ensure!(
+        deepest <= 2,
+        "the copy's chain was {deepest} links deep after {FORKS} forks of a mapping with a pager above it"
+    );
+    ensure_eq!(
+        counts(v)?.0,
+        FORKS as u64 + 1,
+        "the copy and every fork's region hold the file"
+    );
+    ensure!(!level(v), "the file is held");
+    for p in kids {
+        ok(sys::process_kill(p, 5), "end a fork")?;
+        wait_ended(p, 20_000)?;
+        sys::handle_close(p);
+    }
+    ensure_eq!(counts(v)?.0, 1, "the copy alone holds the file");
+    ok(sys::process_unmap(me, at), "unmap the copy")?;
+    sys::handle_close(c);
+    hears(v, "the last of the copy and the forks went")?;
+    ensure_eq!(counts(v)?, (0, 0, 0), "every count was given back");
+    Ok(())
+}
+
 /// A view made after the signal lowers it: the maker has heard the last go and not closed yet; a new view takes the level down at once, before the call returns, and the maker's wait is
 /// armed again (it hears the second last close, and the level it saw before is not a stale one).
 pub fn a_view_made_after_the_signal_lowers_it() -> Outcome {

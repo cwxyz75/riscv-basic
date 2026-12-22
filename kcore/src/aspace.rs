@@ -1300,8 +1300,10 @@ struct Vmo {
     /// Made by `pager_create_vmo` (MM9): the pager, the key its requests carry and the pager's object (OMM1: a wait finds the pager's lock by it, with
     /// no table from number to object). A page nobody has supplied is not zero: it is asked for. Packed (`PagerTag`): the record keeps its size (KT13).
     pager: Option<PagerTag>,
-    /// Some node above this one has a pager (VID4, OD418 (2)): set when the link is made (`child_attach`: the source's pager, or the source's own bit), and never changes (a
-    /// SNAPSHOT is refused over a pager's chain, and a merge takes out a node that has none), so `pager_in_chain` is one read, not a climb.
+    /// Some node above this one has a pager (VID4, OD418 (2); STR23): set when the link is made, and never changes, so `pager_in_chain` is one read, not a climb. **A node takes its
+    /// parent's pager and its parent's own bit**: a PRIVATE child (`child_attach`: the source's pager, or the source's own bit), a SNAPSHOT's child (the source has no pager, a SNAPSHOT
+    /// of a pager's own VMO being refused, so the source's own bit), and **the hidden node a SNAPSHOT puts over its source** (`place_hidden`: it takes the source's place under the
+    /// source's parent, so the source's bit). A merge takes out a node whose bit is its child's already. `audit_families` holds every node's bit to its parent's.
     pager_above: bool,
     /// The regions that map this VMO (T207 ML1): (the address space's owner id, the region's base) to what the region maps. Kept by `AddressSpace`
     /// under its own lock and the VMO store's, so a holder of either sees its side stable. `refs` counts one reference for each entry.
@@ -7366,8 +7368,8 @@ impl Vmos {
 
     /// The shallow SNAPSHOT's plan (VID5, OD418 (4)): when a SNAPSHOT of `offset .. offset + pages` of `source` can give the child copies of the source's own pages in
     /// the window and hang it under the source's hidden parent, with no new hidden node, the window's own entries and the link the child gets. It applies when the
-    /// source's parent is a hidden node, the window is inside what the source inherits, the source is not (and has no pager above it: the SNAPSHOT is refused
-    /// then anyway) a pager's, and the source's own entries in the window (**counted by the index's ordered iteration over the window, stopping at 17**: no scan of
+    /// source's parent is a hidden node, the window is inside what the source inherits, the source is not a pager's (a copy with a pager above it is not refused: STR23, so that
+    /// a second `fork` of a private file mapping adds no layer), and the source's own entries in the window (**counted by the index's ordered iteration over the window, stopping at 17**: no scan of
     /// the index) number at most `SHALLOW_COPY_PAGES`, none of them out on swap or in transit to it (a copy of such a page would need a read, or the frame
     /// may leave). A hole is an own entry too (it shadows the page the node shows): the child gets one. A frame of its own (KT13).
     #[inline(never)]
@@ -7378,7 +7380,6 @@ impl Vmos {
         if v.kind != VmoKind::Plain
             || v.large
             || v.pager.is_some()
-            || v.pager_above
             || v.holder.range
             || end > v.inherit
             || !self.vmo(l.id.get())?.hidden
@@ -7850,9 +7851,10 @@ impl Vmos {
         if mode == ChildMode::Snapshot && src.job != job {
             return Err(VmoError::JobMismatch);
         }
-        // (a SNAPSHOT would move the pager VMO's pages into a hidden node the pager cannot reach: only a PRIVATE child, which asks the parent's
-        // pager for what it inherits)
-        if mode == ChildMode::Snapshot && (src.pager.is_some() || self.pager_in_chain(source)) {
+        // (a SNAPSHOT of a pager's own VMO would move the pager's pages into a hidden node the pager cannot reach: only a PRIVATE child, which asks the parent's
+        // pager for what it inherits. A SNAPSHOT of a private copy of a file moves the copy's own pages and nothing the pager holds: STR23, OD446. The pages the copy has not
+        // written stay in the pager's VMO, and follow it for both, as a copy of a /tmp file's do)
+        if mode == ChildMode::Snapshot && src.pager.is_some() {
             return Err(VmoError::NotCopyable);
         }
         // (no limit on the depth of the chain: every walk up it is sliced or bounded by the family's nodes, VID4, OD418)
@@ -8087,11 +8089,11 @@ impl Vmos {
                 l
             }
         };
-        // (a PRIVATE child of a node with a pager, or below one, has a pager above it; a SNAPSHOT is refused over one: `child_check`)
-        let pager_above = mode == ChildMode::Private
-            && self
-                .vmo(source)
-                .is_some_and(|v| v.pager.is_some() || v.pager_above);
+        // (a child of a node with a pager, or below one, has a pager above it: a PRIVATE child of the pager's VMO or of a copy, and a SNAPSHOT of a copy, which `child_check` allows
+        // below a pager but never of the pager's own VMO. The hidden node it hangs under took the same bit in `place_hidden`)
+        let pager_above = self
+            .vmo(source)
+            .is_some_and(|v| v.pager.is_some() || v.pager_above);
         if let Some(mut c) = Self::vmo_in(&mut self.slots, child) {
             c.set_parent(Some(link));
             c.had_parent = true;
@@ -8256,6 +8258,8 @@ impl Vmos {
         (floor, charge): (u64, u64),
         uid: u64,
     ) -> u64 {
+        // (STR23: the node takes the source's place under the source's parent, so a pager above the source is above the node, and the bit is the source's)
+        let pager_above = self.vmo(source).is_some_and(|v| v.pager_above);
         let Some((job, pages, parent, inherit, seat, committed)) = self.hidden_take(source) else {
             return 0; // (not reached: the caller found the source)
         };
@@ -8276,6 +8280,7 @@ impl Vmos {
             h.place = seat;
             h.children = children;
             h.hidden = true;
+            h.pager_above = pager_above;
             h.had_parent = parent.is_some();
             h.set_inherit(inherit);
         }
@@ -8831,6 +8836,16 @@ impl Vmos {
                 if pv.children.get(v.place) != Some(id) {
                     return Err("a parent that does not list its child");
                 }
+                // (STR23: a node's pager bit is its parent's pager or its parent's own bit, a hidden node's included: nothing under a pager forgets it)
+                if v.pager_above != (pv.pager.is_some() || pv.pager_above) {
+                    return Err("a node's pager bit does not follow its parent's");
+                }
+            } else if v.pager_above {
+                return Err("a root with a pager above it");
+            }
+            // (STR16: the marks of what a pager holds are on the file's own index only: a hidden node holds the pages a copy wrote, which are never the pager's)
+            if v.hidden && Self::marks_on(v) {
+                return Err("a hidden node holds a mark of a pager");
             }
             if !self.reaches_root(id) {
                 return Err("a chain that does not reach a root within the family's nodes");
@@ -8845,6 +8860,19 @@ impl Vmos {
             }
         }
         self.audit_copy_log()
+    }
+
+    /// Does any entry of `v`'s index carry a pager's mark (`PAGER_HAS` on a frame) or stand for a page the pager holds (`Entry::Owed`)? (An audit: it walks the index.) A frame of its own (KT13).
+    #[inline(never)]
+    fn marks_on(v: &Vmo) -> bool {
+        let mut at = 0u64;
+        while let Some((page, entry)) = v.committed.next_entry_at_or_after(at) {
+            if matches!(entry, Entry::Owed(_)) || v.committed.mark(page).is_some() {
+                return true;
+            }
+            at = page.saturating_add(1);
+        }
+        false
     }
 
     /// Each child of `v` (id `id`) exists, names `v` as its parent and is at its own place. A frame of its own (KT13).
