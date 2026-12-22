@@ -1,5 +1,5 @@
 //! `fsd`'s page cache (T316; OS-ARCHITECTURE sections 6.3 and 12, the FS-SPEC amendment of 2026-12-01, OD212, OD234): one pager VMO per file
-//! that has been given out (`GetVmo`), whose pages `fsd` supplies from the file's blocks when a reader (a mapping in a client, or a kernel copy
+//! that has been given out (`GETVMO`: a lender's duplicate), whose pages `fsd` supplies from the file's blocks when a reader (a mapping in a client, or a kernel copy
 //! into one) touches a page nobody has supplied. This module is the pure half: what is resident, what a request, a write, a truncate and the cap
 //! do to it, behind two narrow traits (the kernel's pager calls, and the file's bytes) so that a host model can stand in for both.
 //!
@@ -29,16 +29,15 @@
 //!   bounds the cache is the job's limit (whatever its ancestors allow), `memd`'s trims ([`Cache::trim_to`]) and the kernel's reclaim of clean pager
 //!   pages. A cap is a test setting (`Cache::new(Some(n))`): the oldest supplied pages are decommitted after every request to stay within it (a
 //!   later touch is a request), a dirty page is skipped (the next writeback cleans it). There is no count of files either.
-//! * **A supply the job refuses drops clean pages and is tried once more** (`QUOTA` or `NO_MEMORY`): the oldest clean pages of the files that were
-//!   never given out with WRITE (`ro_lru`: they cannot be dirty), then the rest (`lru`), at most `n + `[`RETRY_TRIM`]` tries (a bound on one
+//! * **A supply the job refuses drops clean pages and is tried once more** (`QUOTA` or `NO_MEMORY`): the oldest clean pages
+//!   in the order they were supplied (a page the kernel keeps, dirty or in transit, is kept and goes to the newest end), at most `n + `[`RETRY_TRIM`]` tries (a bound on one
 //!   fault's work, however many dirty pages the cache holds), never the pages asked for; no wait, no loop.
-//! * **The commit writes back the files that may be dirty** (`maybe_dirty`: a notice, a read of a writable file, a protocol write), not every
-//!   file with a writable VMO; a lost notice is covered by a sweep of all of them ([`Cache::sweep_all`]).
+//! * **The files that may be dirty are the server's list of grants** (`doofs::grants`: every dirty page has a grant), not a list of this module's: a commit or a `sync` writes back that list.
 //! * **What is resident is a subset of what this table says**: whatever the kernel holds, the table lists, so an invalidation reaches every
 //!   page that could be stale.
 
 use crate::{Fs, FsError, NodeId, Reservation};
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 use fsfmt::Device;
@@ -198,20 +197,6 @@ pub fn pages_for(len: u64) -> u64 {
 /// Stamp to (file, page): the oldest first.
 type Lru = BTreeMap<u64, (NodeId, u64)>;
 
-/// The list a page of `node` is on: the pages of a file that was given out with WRITE are on `rw`, every other file's on `ro`.
-fn lru_pick<'a>(
-    writable: &BTreeSet<NodeId>,
-    ro: &'a mut Lru,
-    rw: &'a mut Lru,
-    node: NodeId,
-) -> &'a mut Lru {
-    if writable.contains(&node) {
-        rw
-    } else {
-        ro
-    }
-}
-
 pub struct Cache {
     /// The most resident pages, if there is a cap (a test setting): none is the usual.
     cap: Option<usize>,
@@ -219,17 +204,8 @@ pub struct Cache {
     tick: u64,
     resident: usize,
     files: BTreeMap<NodeId, Entry>,
-    /// The files whose VMO has been given out with WRITE: the only ones that can have a dirty page.
-    writable: BTreeSet<NodeId>,
-    /// The pages of the files that were never given out with WRITE (they cannot be dirty), oldest first.
-    ro_lru: Lru,
-    /// The pages of the files in `writable`, oldest first. A page is on exactly one of the two.
+    /// The pages the table says are resident, oldest first.
     lru: Lru,
-    /// The writable files that may have a dirty page: the only ones a writeback looks at. A node is put in by a notice, a read of the file, or a
-    /// change by the server's own write ([`Self::note_dirty`]); a writeback that finds no dirty page takes it out.
-    maybe_dirty: BTreeSet<NodeId>,
-    /// A notice may have been lost: the next `writeback_all` looks at every writable file once.
-    sweep: bool,
     stats: Stats,
 }
 
@@ -242,11 +218,7 @@ impl Cache {
             tick: 0,
             resident: 0,
             files: BTreeMap::new(),
-            writable: BTreeSet::new(),
-            ro_lru: BTreeMap::new(),
             lru: BTreeMap::new(),
-            maybe_dirty: BTreeSet::new(),
-            sweep: false,
             stats: Stats::default(),
         }
     }
@@ -279,41 +251,6 @@ impl Cache {
 
     pub fn files(&self) -> usize {
         self.files.len()
-    }
-
-    /// A handle of `node`'s VMO that may write has been (or is about to be) given out: its pages can go dirty, so a writeback looks at them.
-    pub fn set_writable(&mut self, node: NodeId) {
-        if !self.files.contains_key(&node) {
-            return;
-        }
-        if self.writable.insert(node) {
-            // (its resident pages can be dirty from now on: they go to the list of the files that may have dirty pages, keeping their stamps. They
-            // come back only when the VMO is closed)
-            if let Some(e) = self.files.get(&node) {
-                for (&page, &stamp) in &e.held {
-                    self.ro_lru.remove(&stamp);
-                    self.lru.insert(stamp, (node, page));
-                }
-            }
-        }
-    }
-
-    /// `node`'s VMO may have a dirty page (a WRITEBACK notice for it, a read of it by a client, a change the server itself made to it): the next
-    /// writeback looks. Nothing for a file whose VMO was never given out with WRITE.
-    pub fn note_dirty(&mut self, node: NodeId) {
-        if self.writable.contains(&node) {
-            self.maybe_dirty.insert(node);
-        }
-    }
-
-    /// A notice may have been lost (the pager's channel was full): the next `writeback_all` looks at every file whose VMO can be dirty, once.
-    pub fn sweep_all(&mut self) {
-        self.sweep = true;
-    }
-
-    /// Can `node`'s VMO have a dirty page?
-    pub fn is_writable(&self, node: NodeId) -> bool {
-        self.writable.contains(&node)
     }
 
     /// Does `node` have a VMO?
@@ -359,11 +296,9 @@ impl Cache {
             return;
         };
         for (_, stamp) in e.held {
-            lru_pick(&self.writable, &mut self.ro_lru, &mut self.lru, node).remove(&stamp);
+            self.lru.remove(&stamp);
             self.resident -= 1;
         }
-        self.writable.remove(&node);
-        self.maybe_dirty.remove(&node);
     }
 
     /// The file system has `len` bytes of `node` now (a writeback grew it): a request for a page below that is served from the file.
@@ -493,7 +428,7 @@ impl Cache {
         for q in page..page + n {
             self.stats.supplies += 1;
             self.tick += 1;
-            let list = lru_pick(&self.writable, &mut self.ro_lru, &mut self.lru, node);
+            let list = &mut self.lru;
             if let Some(old) = e.held.insert(q, self.tick) {
                 // (the kernel had dropped it)
                 list.remove(&old);
@@ -525,7 +460,7 @@ impl Cache {
         before - self.resident
     }
 
-    /// Decommit pages, the oldest of the files that cannot have a dirty page first, then the oldest of the rest, until at most `target` are resident or
+    /// Decommit pages, the oldest first, until at most `target` are resident or
     /// `budget` pages were tried (a page tried and not dropped goes to the newest end of its list, and each page is tried once at most). `keep`: the
     /// pages `first..end` of a file, which are not dropped.
     fn trim_down<P: Pages>(
@@ -540,12 +475,14 @@ impl Cache {
         let mut tries = budget;
         while self.resident > target && tries > 0 {
             tries -= 1;
-            let old = |l: &Lru| l.first_key_value().is_some_and(|(&st, _)| st <= start);
-            let ro = old(&self.ro_lru);
-            if !ro && !old(&self.lru) {
+            if !self
+                .lru
+                .first_key_value()
+                .is_some_and(|(&st, _)| st <= start)
+            {
                 break;
             }
-            let list = if ro { &mut self.ro_lru } else { &mut self.lru };
+            let list = &mut self.lru;
             let Some((&stamp, &(node, page))) = list.iter().next() else {
                 break;
             };
@@ -554,8 +491,7 @@ impl Cache {
             if kept || p.decommit(node, page, 1).is_err() {
                 // (it stays in the table: dropping it would let a stale page hide from the next invalidation)
                 self.tick += 1;
-                let list = if ro { &mut self.ro_lru } else { &mut self.lru };
-                list.insert(self.tick, (node, page));
+                self.lru.insert(self.tick, (node, page));
                 if let Some(e) = self.files.get_mut(&node) {
                     e.held.insert(page, self.tick);
                 }
@@ -689,7 +625,7 @@ impl Cache {
         };
         for q in first..end {
             self.tick += 1;
-            let list = lru_pick(&self.writable, &mut self.ro_lru, &mut self.lru, node);
+            let list = &mut self.lru;
             if let Some(old) = e.held.insert(q, self.tick) {
                 list.remove(&old);
             } else {
@@ -707,7 +643,7 @@ impl Cache {
         let gone: Vec<u64> = e.held.range(first..end).map(|(&pg, _)| pg).collect();
         for q in gone {
             if let Some(stamp) = e.held.remove(&q) {
-                lru_pick(&self.writable, &mut self.ro_lru, &mut self.lru, node).remove(&stamp);
+                self.lru.remove(&stamp);
                 self.resident -= 1;
             }
         }

@@ -11,7 +11,9 @@
 //! * **The dirty budget** (a tenth of RAM for the volume; the figure is the server's): at the budget the server is to write back at once ([`Grants::wants_writeback`]). At twice the budget, after
 //!   the spare grants were taken back, a request with 0 (a stream write) is granted as far as the budget allows and the rest refused at once with `BUDGET` (the library asks the server to make
 //!   room, 2b), except that **a request with 0 for a page a held fault waits on is granted its page** (the grant satisfies the fault; `pager_fail_grant` ends every waiter of the page, so a refusal
-//!   would kill a mapped store), and a fault's request (1) is **held**, in the one queue, while a writeback is under way, and granted when it ends: a fault is never refused for the budget.
+//!   would kill a mapped store), and a fault's request (1) is **held**, in the one queue, while a writeback is under way, and granted when it ends: a request that says it is a fault is never refused for the budget. **Not
+//!   guaranteed:** a fault that joins a key a call asked for first (or a call that joins one before its request was written) reaches the server as a call (0), and a refusal then ends it too; the kernel
+//!   does not tell the server (`work/STR10.md`, "Open: a refusal and a fault that joined").
 //! * **Writeback is a record at a time** ([`Grants::step`]): the record's unspent pages are revoked, the dirty pages of its range written in one transaction (`Cache::write_back`) and the promise's
 //!   rest given back. The server yields between steps. A step that fails (`NO_SPACE`, a device error) leaves the pages dirty (`pager_writeback_fail`), the promise whole and the record where it was: the
 //!   file stays on the list, a later step and `sync` try again, and `sync` answers the error.
@@ -260,6 +262,7 @@ impl Grants {
     }
 
     /// Promise blocks for `pages` pages (at most 64), taking spare grants back and committing once if short. `commit` says whether a commit was made already for this request.
+    #[allow(clippy::too_many_arguments)]
     fn promise<P: Pages, D: Device>(
         &mut self,
         p: &mut P,
@@ -268,12 +271,13 @@ impl Grants {
         wall: u64,
         pages: u64,
         committed: &mut bool,
+        own_only: bool,
     ) -> Option<Reservation> {
         loop {
             if let Ok(r) = fs.reserve_pages(pages) {
                 return Some(r);
             }
-            if !self.spare.values().any(|n| Some(*n) != self.keep) {
+            if own_only || !self.spare.values().any(|n| Some(*n) != self.keep) {
                 break;
             }
             // one spare file at a time, until a promise fits or none is left
@@ -283,7 +287,12 @@ impl Grants {
         // (the blocks promised to what is dirty are the volume's room too: write the oldest records back, one at a time, until a promise fits. What a transaction spends it takes from its own promise, and
         // the rest of it is free at once)
         let mut tried = BTreeSet::new();
-        while let Some(node) = self.order.values().copied().find(|n| !tried.contains(n)) {
+        while let Some(node) = self
+            .order
+            .values()
+            .copied()
+            .find(|n| !tried.contains(n) && (!own_only || Some(*n) == self.keep))
+        {
             tried.insert(node);
             if Some(node) == self.keep {
                 // (the file the request is for: only a record every page of which is dirty is written, since its writeback takes back no grant the writer is waiting to use)
@@ -304,7 +313,7 @@ impl Grants {
                 }
             }
         }
-        if !*committed {
+        if !own_only && !*committed {
             *committed = true;
             self.stats.commits += 1;
             if fs.commit().is_ok() {
@@ -379,18 +388,162 @@ impl Grants {
                 // (no writeback is under way to wait for: a fault is never refused for the budget)
                 room = 1;
                 self.stats.over_budget_for_a_fault += 1;
-            } else if held_here {
-                // (a fault waits on this page: the refusal would end it too)
-                room = 1;
-                self.stats.over_budget_for_a_fault += 1;
             } else {
-                self.stats.refused_budget += 1;
-                p.fail_grant(node, first, asked.min(MAX_GRANT_PAGES), status::BUDGET);
-                return Answer::Refused(status::BUDGET);
+                return self.refuse_for_budget(p, cache, fs, wall, node, first, asked);
             }
         }
         let want = asked.clamp(MAX_RUN_PAGES, MAX_GRANT_PAGES).min(room.max(1));
         self.grant(p, cache, fs, wall, node, first, asked, want)
+    }
+
+    /// The pages of `first..first + asked` that a held fault waits on, as `(start, end)` ranges in order (a refusal of them would end the fault, which is never refused for the budget).
+    fn held_ranges(&self, node: NodeId, first: u64, asked: u64) -> Vec<(u64, u64)> {
+        let end = first + asked;
+        let mut out: Vec<(u64, u64)> = self
+            .held
+            .iter()
+            .filter(|h| h.node == node)
+            .map(|h| {
+                (
+                    h.offset / PAGE,
+                    (h.offset + h.length)
+                        .div_ceil(PAGE)
+                        .max(h.offset / PAGE + 1),
+                )
+            })
+            .filter(|&(a, b)| a < end && b > first)
+            .map(|(a, b)| (a.max(first), b.min(end)))
+            .collect();
+        out.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::new();
+        for (a, b) in out {
+            match merged.last_mut() {
+                Some(l) if a <= l.1 => l.1 = l.1.max(b),
+                _ => merged.push((a, b)),
+            }
+        }
+        merged
+    }
+
+    /// A call over the limit is refused at once with `BUDGET`, except for the pages a held fault waits on: those are granted (the grant satisfies the fault, and a refusal of the range would end it
+    /// too) and the fault's request is dropped from the queue.
+    #[allow(clippy::too_many_arguments)]
+    fn refuse_for_budget<P: Pages, D: Device>(
+        &mut self,
+        p: &mut P,
+        cache: &mut Cache,
+        fs: &mut Fs<D>,
+        wall: u64,
+        node: NodeId,
+        first: u64,
+        asked: u64,
+    ) -> Answer {
+        let asked = asked.min(MAX_GRANT_PAGES);
+        let end = first + asked;
+        let mut at = first;
+        let mut refused = false;
+        let mut granted = 0;
+        for (a, b) in self.held_ranges(node, first, asked) {
+            if at < a {
+                self.stats.refused_budget += 1;
+                refused = true;
+                p.fail_grant(node, at, a - at, status::BUDGET);
+            }
+            self.stats.over_budget_for_a_fault += 1;
+            if let Answer::Granted(n) = self.grant(p, cache, fs, wall, node, a, b - a, b - a) {
+                granted += n;
+            }
+            // (granted, or refused for space and the fault failed with it: the request is answered either way)
+            self.held
+                .retain(|h| h.node != node || h.offset / PAGE >= b || h.offset / PAGE < a);
+            at = b;
+        }
+        if at < end {
+            self.stats.refused_budget += 1;
+            refused = true;
+            p.fail_grant(node, at, end - at, status::BUDGET);
+        }
+        if refused {
+            Answer::Refused(status::BUDGET)
+        } else {
+            Answer::Granted(granted)
+        }
+    }
+
+    /// Write back the taken-back records of `node` whose window meets `first..first + count`, before a grant is made there: a record's writeback writes the whole of its window, and the pages of
+    /// the new grant would be dirty in it beyond its (smaller) promise.
+    #[allow(clippy::too_many_arguments)]
+    fn settle<P: Pages, D: Device>(
+        &mut self,
+        p: &mut P,
+        cache: &mut Cache,
+        fs: &mut Fs<D>,
+        wall: u64,
+        node: NodeId,
+        first: u64,
+        count: u64,
+    ) -> Result<(), i32> {
+        loop {
+            let Some(i) = self.files.get(&node).and_then(|recs| {
+                recs.iter()
+                    .position(|r| r.revoked && r.first < first + count && first < r.first + r.pages)
+            }) else {
+                return Ok(());
+            };
+            if let Step::Failed(..) = self.write_record_at(p, cache, fs, node, i, wall) {
+                return Err(status::NO_SPACE);
+            }
+        }
+    }
+
+    /// A promise for up to `c` pages of which `need` are asked for: the largest that a plain reservation gives (`c`, `c / 2`, ... one page); if that is fewer than `need`, room is made once for `need` (spares
+    /// taken back, the oldest records written, one commit) and, if even that fails, what a plain reservation gives is all there is (`heavy_failed` is then set, and the rest of the grant makes no more room).
+    #[allow(clippy::too_many_arguments)]
+    fn reserve_for<P: Pages, D: Device>(
+        &mut self,
+        p: &mut P,
+        cache: &mut Cache,
+        fs: &mut Fs<D>,
+        wall: u64,
+        c: u64,
+        need: u64,
+        committed: &mut bool,
+        heavy_failed: &mut bool,
+    ) -> Option<Reservation> {
+        fn largest<D: Device>(fs: &mut Fs<D>, c: u64) -> Option<Reservation> {
+            let mut n = c;
+            while n >= 1 {
+                if let Ok(r) = fs.reserve_pages(n) {
+                    return Some(r);
+                }
+                n /= 2;
+            }
+            None
+        }
+        let best = largest(fs, c);
+        if best.as_ref().is_some_and(|r| r.pages() >= c) || *heavy_failed {
+            return best;
+        }
+        let short = best.as_ref().map_or(0, |r| r.pages());
+        if short >= need {
+            // (the pages asked for are there; the rest of the run is speculation, made room for only out of the writer's own records (no other file's grant is taken back, no other file is
+            // written, no commit): a record of a few pages costs the volume nearly what a run does, so a writer on a nearly full volume would be given records of a page for ever)
+            if let Some(r) = best {
+                let _ = fs.release_promise(r);
+            }
+            if let Some(r) = self.promise(p, cache, fs, wall, c, committed, true) {
+                return Some(r);
+            }
+            return largest(fs, c);
+        }
+        if let Some(r) = best {
+            let _ = fs.release_promise(r);
+        }
+        if let Some(r) = self.promise(p, cache, fs, wall, need, committed, false) {
+            return Some(r);
+        }
+        *heavy_failed = true;
+        largest(fs, c)
     }
 
     /// Promise blocks for `want` pages from `first` in records of at most 64, and grant them.
@@ -406,23 +559,34 @@ impl Grants {
         asked: u64,
         want: u64,
     ) -> Answer {
+        // (a taken-back record of the file whose window the grant meets is written first)
+        if let Err(st) = self.settle(p, cache, fs, wall, node, first, want) {
+            self.stats.refused_space += 1;
+            p.fail_grant(node, first, asked.min(MAX_GRANT_PAGES), st);
+            return Answer::Refused(st);
+        }
         let mut committed = false;
+        let mut heavy_failed = false;
         let mut made: Vec<(u64, u64, Reservation)> = Vec::new();
         let mut got = 0;
         while got < want {
             let c = (want - got).min(MAX_RUN_PAGES);
-            let mut r = self.promise(p, cache, fs, wall, c, &mut committed);
-            // (what fits: a promise for fewer pages costs fewer blocks, so a volume that has no room for a run of 64 still takes a smaller one, down to a page, before the grant is refused for space.
-            // Only what was asked comes first: a record for that, when the run would have gone beyond it)
-            let rest = asked.saturating_sub(got);
-            if r.is_none() && rest > 0 && rest < c {
-                r = self.promise(p, cache, fs, wall, rest, &mut committed);
-            }
-            let mut half = c / 2;
-            while r.is_none() && half >= 1 {
-                r = self.promise(p, cache, fs, wall, half, &mut committed);
-                half /= 2;
-            }
+            // (the pages asked for are made room for, by taking spares back and writing back; the pages beyond them are speculation and are granted only if a plain promise fits)
+            let need = asked.saturating_sub(got).min(c);
+            let r = if need == 0 {
+                fs.reserve_pages(c).ok()
+            } else {
+                self.reserve_for(
+                    p,
+                    cache,
+                    fs,
+                    wall,
+                    c,
+                    need,
+                    &mut committed,
+                    &mut heavy_failed,
+                )
+            };
             let Some(r) = r else { break };
             let n = r.pages();
             made.push((first + got, n, r));
@@ -449,6 +613,14 @@ impl Grants {
             }
         };
         let granted = (bytes / PAGE).min(got);
+        if granted == 0 {
+            for (_, _, r) in made {
+                let _ = fs.release_promise(r);
+            }
+            self.stats.refused_space += 1;
+            p.fail_grant(node, first, asked.min(MAX_GRANT_PAGES), status::NO_SPACE);
+            return Answer::Refused(status::NO_SPACE);
+        }
         let mut left = granted;
         let recs = self.files.entry(node).or_default();
         for (at, n, r) in made {
@@ -468,6 +640,10 @@ impl Grants {
             });
         }
         self.stats.granted_pages += granted;
+        // (a fault that waited on a page the grant covers is satisfied by it)
+        self.held.retain(|h| {
+            h.node != node || h.offset / PAGE < first || h.offset / PAGE >= first + granted
+        });
         self.touch(node);
         Answer::Granted(granted)
     }
@@ -503,6 +679,7 @@ impl Grants {
         // (only a record with a dirty page is written by a pass: a grant nothing has been stored under is a spare, which is taken back when room is needed (`take_spares`), and writing it
         // would take the grant away from the writer that has just been given it, before it has stored a page: it would ask again, be granted again, and the two would go on for ever)
         let mut pick = None;
+        let mut reap: Vec<(NodeId, usize)> = Vec::new();
         for node in self.order.values().copied() {
             if self.failed.contains(&node) {
                 continue;
@@ -510,15 +687,52 @@ impl Grants {
             let Some(recs) = self.files.get(&node) else {
                 continue;
             };
-            let at = recs.iter().position(|r| {
-                p.dirty(node, r.first, r.pages)
-                    .is_ok_and(|l| !l.runs.is_empty())
-            });
+            let mut at = None;
+            for (i, r) in recs.iter().enumerate() {
+                let dirty = p
+                    .dirty(node, r.first, r.pages)
+                    .is_ok_and(|l| !l.runs.is_empty());
+                if dirty {
+                    at = Some(i);
+                    break;
+                }
+                if r.revoked {
+                    // (taken back and nothing of it dirty, however it came to be clean: nothing is left to write, and its promise and its count are given back)
+                    reap.push((node, i));
+                }
+            }
             if let Some(i) = at {
                 pick = Some((node, i));
                 break;
             }
         }
+        // (from the back, so that the indexes hold)
+        for (node, i) in reap.into_iter().rev() {
+            let Some(recs) = self.files.get_mut(&node) else {
+                continue;
+            };
+            if i >= recs.len() {
+                continue;
+            }
+            let r = recs.remove(i);
+            self.total -= r.counted.min(self.total);
+            if let Some(pr) = r.promise {
+                let _ = fs.release_promise(pr);
+            }
+            if recs.is_empty() {
+                self.files.remove(&node);
+                self.untouch(node);
+            }
+        }
+        // (a picked record's index is its place before the reaping: look it up again)
+        let pick = pick.and_then(|(node, _)| {
+            let recs = self.files.get(&node)?;
+            let i = recs.iter().position(|r| {
+                p.dirty(node, r.first, r.pages)
+                    .is_ok_and(|l| !l.runs.is_empty())
+            })?;
+            Some((node, i))
+        });
         let Some((node, i)) = pick else {
             self.writing = false;
             self.serve_held(p, cache, fs, wall);
@@ -545,13 +759,28 @@ impl Grants {
         node: NodeId,
         wall: u64,
     ) -> Step {
+        self.write_record_at(p, cache, fs, node, 0, wall)
+    }
+
+    /// The `i`th record of `node`, written back.
+    fn write_record_at<P: Pages, D: Device>(
+        &mut self,
+        p: &mut P,
+        cache: &mut Cache,
+        fs: &mut Fs<D>,
+        node: NodeId,
+        i: usize,
+        wall: u64,
+    ) -> Step {
         let Some(recs) = self.files.get_mut(&node) else {
             self.untouch(node);
             return Step::Idle;
         };
-        let Some(rec) = recs.first_mut() else {
-            self.files.remove(&node);
-            self.untouch(node);
+        let Some(rec) = recs.get_mut(i) else {
+            if recs.is_empty() {
+                self.files.remove(&node);
+                self.untouch(node);
+            }
             return Step::Idle;
         };
         let (first, pages) = (rec.first, rec.pages);
@@ -564,7 +793,12 @@ impl Grants {
             rec.revoked = true;
         }
         let Some(promise) = rec.promise.take() else {
-            recs.remove(0);
+            let r = recs.remove(i);
+            self.total -= r.counted.min(self.total);
+            if recs.is_empty() {
+                self.files.remove(&node);
+                self.untouch(node);
+            }
             return Step::Idle;
         };
         match cache.write_back(p, fs, node, (first, pages), promise, wall) {
@@ -572,9 +806,9 @@ impl Grants {
                 let _ = fs.release_promise(left);
                 let recs = self.files.get_mut(&node);
                 if let Some(recs) = recs {
-                    if !recs.is_empty() {
-                        let r = recs.remove(0);
-                        self.total -= r.counted;
+                    if i < recs.len() {
+                        let r = recs.remove(i);
+                        self.total -= r.counted.min(self.total);
                     }
                     if recs.is_empty() {
                         self.files.remove(&node);
@@ -585,7 +819,7 @@ impl Grants {
                 Step::Done(node, back)
             }
             Err((e, promise)) => {
-                if let Some(rec) = self.files.get_mut(&node).and_then(|r| r.first_mut()) {
+                if let Some(rec) = self.files.get_mut(&node).and_then(|r| r.get_mut(i)) {
                     rec.promise = Some(promise);
                 }
                 // (the file goes to the back of the line: the others are written first)
@@ -595,7 +829,7 @@ impl Grants {
         }
     }
 
-    /// Write back every record of `node` (`sync` of one file, the let-go of the last holder). The first error, after the others were tried.
+    /// Write back every record of `node` (`sync` of one file, the let-go of the last holder, the cut). The first error, after the others were tried. `serve`: the held faults are served after it.
     pub fn flush_file<P: Pages, D: Device>(
         &mut self,
         p: &mut P,
@@ -603,6 +837,7 @@ impl Grants {
         fs: &mut Fs<D>,
         node: NodeId,
         wall: u64,
+        serve: bool,
     ) -> Result<(), OpError> {
         let mut err = None;
         let n = self.files.get(&node).map_or(0, |r| r.len());
@@ -620,7 +855,9 @@ impl Grants {
                 Step::Idle => break,
             }
         }
-        self.serve_held(p, cache, fs, wall);
+        if serve {
+            self.serve_held(p, cache, fs, wall);
+        }
         match err {
             None => Ok(()),
             Some(e) => Err(e),

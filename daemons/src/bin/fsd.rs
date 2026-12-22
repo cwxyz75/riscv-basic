@@ -22,7 +22,7 @@
 //!
 //! **Why this cannot deadlock.** The server never touches a page of its own VMOs that may be absent (it reads a file's bytes from `doofs` and supplies copies), never waits for a client, and never waits for a
 //! page that only a client's store or `fsd`'s own answer can make: a pass of writeback writes one record a turn and the loop serves its requests between records, a fault that waits for room is served when the
-//! pass ends (never refused), and a call is refused at once (BUDGET) rather than held, so a writer that waits for `fsd` waits for a disk read or write that is under way and no more. `rt::direct` (the
+//! pass ends (a request that says it is a fault is never refused for the budget), and a call is refused at once (BUDGET) rather than held, so a writer that waits for `fsd` waits for a disk read or write that is under way and no more. `rt::direct` (the
 //! `DataVmo` of STR11's deletions) is not served any more: files go through streams.
 //!
 //! **Let-go (STR10).** When the last holder of a file's VMO has gone (NO_HOLDERS on the maker) its pages are written back and the VMO, the lenders and the node are let go: the kernel says when,
@@ -414,6 +414,10 @@ struct Volume {
     /// One request outstanding at most; its token is the tick it was sent at.
     clock: Option<Backend<u64>>,
     wall_offset: u64,
+    /// The offset has been taken from the clock service (once).
+    wall_set: bool,
+    /// A leak of promise blocks was said.
+    leak_said: bool,
     next_wall_sync: u64,
     /// The memory policy (T322): a pager that registered with `memd` trims its cache when asked.
     memd: Option<Memd>,
@@ -743,7 +747,7 @@ impl Volume {
     /// A request for leave: the checks are `doofs::grants`' (the blocks are promised first, spare grants come back, the budget, a fault is held and a call refused); this answers the kernel and
     /// notes that there is something to write.
     fn grant_request(&mut self, node: u64, offset: u64, length: u64, fault: bool) {
-        // (the commit waits for the disk if the volume must be asked; a reply kept back goes first, the request that missed is not run twice: a grant is not a client's request)
+        // (a grant is not a client's request: it is answered here, and a commit or a writeback it makes is waited for here, with the replies kept back going when the loop is back to them)
         if !self.cache.has(node) {
             return;
         }
@@ -790,8 +794,8 @@ impl Volume {
             .step(&mut self.kernel, &mut self.cache, &mut self.fs, wall)
         {
             Step::Done(node, _) => {
-                self.failing.remove(&node);
                 self.changed();
+                self.retry_let_go(node);
                 true
             }
             Step::Failed(node, e) => {
@@ -970,9 +974,14 @@ impl Volume {
         }
         self.stamp();
         let wall = self.wall();
-        let r = self
-            .grants
-            .flush_file(&mut self.kernel, &mut self.cache, &mut self.fs, node, wall);
+        let r = self.grants.flush_file(
+            &mut self.kernel,
+            &mut self.cache,
+            &mut self.fs,
+            node,
+            wall,
+            true,
+        );
         if r.is_err() && self.fs.links(node) != Ok(0) {
             // (the pages are the file's only copy: it stays, and the next pass tries again)
             self.failing.insert(node);
@@ -982,7 +991,11 @@ impl Volume {
         self.failing.remove(&node);
         self.grants.forget(&mut self.fs, node);
         if let Some(ls) = self.kernel.lenders.remove(&node) {
-            let _ = ls;
+            for write in [false, true] {
+                if let Some(&h) = ls.handle(write) {
+                    sys::handle_close(h);
+                }
+            }
         }
         self.cache.close(node);
         if let Some(v) = self.kernel.vmos.remove(&node) {
@@ -1075,8 +1088,11 @@ impl Volume {
         if let Some((_, proto::clock::status::OK, nanos, quality)) =
             proto::clock::decode_reply(reply)
         {
-            if quality != proto::clock::quality::UNSET {
+            // (taken once: the kernel keeps a file's time on its own clock, and the wall time of a change must be the same whenever it is asked for, so the offset that converts it is not moved by a later
+            // answer (a stat of an open file would move by the drift every thirty seconds). A later answer is not applied; the clock's drift over a run is not corrected in file times.)
+            if quality != proto::clock::quality::UNSET && !self.wall_set {
                 self.wall_offset = nanos.saturating_sub(sent.saturating_mul(1_000_000));
+                self.wall_set = true;
             }
         }
     }
@@ -1110,9 +1126,11 @@ impl Volume {
             .flush_all(&mut self.kernel, &mut self.cache, &mut self.fs, wall)
         {
             Ok(()) => {
-                self.failing.clear();
                 self.last_error = 0;
                 self.changed();
+                for node in core::mem::take(&mut self.failing) {
+                    self.no_holders(node);
+                }
                 0
             }
             Err(e) => {
@@ -1123,20 +1141,42 @@ impl Volume {
         }
     }
 
-    /// `flush` for one file.
-    fn flush_file(&mut self, node: NodeId) -> i32 {
+    /// `flush` for one file. `serve`: the held faults are served after it (not before a cut: a page granted just before the file is cut would be lost with it).
+    fn flush_file(&mut self, node: NodeId, serve: bool) -> i32 {
         self.stamp();
         let wall = self.wall();
-        match self
-            .grants
-            .flush_file(&mut self.kernel, &mut self.cache, &mut self.fs, node, wall)
-        {
+        match self.grants.flush_file(
+            &mut self.kernel,
+            &mut self.cache,
+            &mut self.fs,
+            node,
+            wall,
+            serve,
+        ) {
             Ok(()) => {
-                self.failing.remove(&node);
                 self.changed();
+                self.retry_let_go(node);
                 0
             }
             Err(e) => op_status(e),
+        }
+    }
+
+    /// A writeback of `node` succeeded: if it had failed before it may be a file whose last holder went and whose let-go was put off for it (`no_holders`), and the let-go is tried again (the report of
+    /// NO_HOLDERS is one-shot and was spent).
+    fn retry_let_go(&mut self, node: NodeId) {
+        if self.failing.remove(&node) {
+            self.no_holders(node);
+        }
+    }
+
+    /// A promise dropped with blocks in it is a bug: it is said on the debug line, once (and stops a debug build, which is what the boots run).
+    fn check_promises(&mut self) {
+        let leaked = doofs::leaked_promise_blocks();
+        if leaked != 0 && !self.leak_said {
+            self.leak_said = true;
+            let _ = sys::debug_write(b"fsd: promise blocks were leaked\n");
+            debug_assert_eq!(leaked, 0, "fsd leaked promise blocks");
         }
     }
 
@@ -1145,6 +1185,8 @@ impl Volume {
         let wb = self.flush();
         match self.fs.commit() {
             Ok(()) => {
+                // (the tripwire of the promises: every one is given back or spent; a dropped one keeps its blocks out of reach for good)
+                self.check_promises();
                 // (a writeback that failed leaves its pages dirty: the next interval tries again)
                 self.dirty_since = if wb == 0 {
                     None
@@ -1353,7 +1395,7 @@ impl FileBackend for Volume {
                 return Err(status::IO_ERROR);
             }
             // (the file's dirty pages go first: a cut loses nothing the disk should have, and what the file system sizes is what the file is)
-            let st = self.flush_file(node);
+            let st = self.flush_file(node, false);
             if st != 0 {
                 return Err(st);
             }
@@ -1424,7 +1466,7 @@ impl FileBackend for Volume {
         }
         // (the sync of a file is that file's pages and the commit; the sync of a directory, the root's included, is the volume's: every file that may be dirty, `Sync` of the protocol)
         let wb = if matches!(self.fs.kind(node), Ok(Kind::File)) {
-            self.flush_file(node)
+            self.flush_file(node, true)
         } else {
             self.flush()
         };
@@ -1681,6 +1723,8 @@ pub fn app_main() -> i32 {
         dirty_since: None,
         clock,
         wall_offset: 0,
+        wall_set: false,
+        leak_said: false,
         next_wall_sync: 0,
         memd: None,
         base: ROOT,

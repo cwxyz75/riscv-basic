@@ -20493,6 +20493,63 @@ fn a_cache_miss_does_not_stall_other_clients() -> Outcome {
     Ok(())
 }
 
+/// A read of a file whose pages are there is one system call (STR10 keeps what the cached read of the old `rt::direct` pinned): after the file is written back and read once, a hundred reads of a page
+/// each are a hundred `stream_readv` entries and no more (a few calls of others on the machine fall in the window), and read-write calls to the server are not made.
+fn a_cached_read_of_a_file_is_one_stream_readv() -> Outcome {
+    /// The entries of system call `number` so far, the whole machine's (`debug_stat` 353; `u64::MAX`: the census is off).
+    fn entries(number: usize) -> u64 {
+        let r = rt::syscall(
+            rt::abi::syscall::DEBUG_STAT,
+            [rt::debug::handle() as usize, 353, number, 0, 0, 0],
+        );
+        if r.status == 0 {
+            r.a1 as u64
+        } else {
+            u64::MAX
+        }
+    }
+    const READS: u64 = 100;
+    let Some(mut rig) = DiskRig::start("fsdone")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let mut f = root
+        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let data = fsd_pattern(4 * 4096 + 100);
+    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(f.sync(), Ok(()), "written back");
+    // (one read of the whole file: its pages are in the VMO)
+    ensure_eq!(plain(f.read_all()), Ok(data.clone()), "the file's bytes");
+    let (readv, call) = (
+        rt::abi::syscall::STREAM_READV,
+        rt::abi::syscall::CHANNEL_CALL,
+    );
+    if entries(readv) != u64::MAX {
+        let mut page = [0u8; 4096];
+        let before = (entries(readv), entries(call));
+        for i in 0..READS {
+            let n = f
+                .read_into((i % 4) * 4096, &mut page)
+                .map_err(|e| msg_e(e, line!()))?;
+            ensure_eq!(n, 4096, "a page of the cached file");
+            ensure!(
+                page[..] == data[((i % 4) * 4096) as usize..][..4096],
+                "its bytes"
+            );
+        }
+        let rose = (entries(readv) - before.0, entries(call) - before.1);
+        ensure!(
+            rose.0 >= READS && rose.0 < READS + 16 && rose.1 < 8,
+            "{READS} reads made {rose:?} stream_readv and channel_call entries"
+        );
+    }
+    f.close();
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
 /// T322 (OD252): when memory runs short (LOW) `fsd` trims its page cache. The cache holds 64 pages of a file it read; the pressure level goes to LOW; `memd`
 /// asks the pager, which gives pages back (the oldest clean ones, down to half): its job's usage falls, the scope's figures (the cache pages, the pages
 /// released) say so, and a later read of the file is served again with the same bytes.
@@ -47528,7 +47585,11 @@ fn a_full_disk_is_enospc_at_the_write_never_after_it() -> Outcome {
         Ok(want),
         "the file is what the accepted writes made it"
     );
-    ensure!(off >= 1 << 20, "a good part of the disk was written: {off}");
+    println!("a full disk: {off} bytes of a 6 MiB volume written before the refusal");
+    ensure!(
+        off >= 4 << 20,
+        "most of the disk was written before the refusal (5.6 of 6.3 MB measured): {off}"
+    );
     f.close();
     ensure_eq!(root.unlink(b"fill"), Ok(()), "the file goes");
     let mut g = root
@@ -47577,7 +47638,7 @@ fn a_write_over_the_dirty_limit_is_refused_at_once_and_goes_through_after_the_wr
                 off += n;
             }
             Ok(_) => return Err(msg_at(line!())),
-            Err(e) if e.status() == S::Budget as i32 || e.status() == S::NoSpace as i32 => {
+            Err(e) if e.status() == S::Budget as i32 => {
                 // (nothing moved: the writeback makes room, and the same call is made again; twice in a row after a sync is a failure)
                 stuck += 1;
                 ensure!(
@@ -47623,11 +47684,17 @@ fn fsd_lets_go_of_a_file_when_its_last_mapping_goes() -> Outcome {
         f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
         let (v, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
         let m = start_mapper(v)?;
-        ensure_eq!(m.cmd(b'W', 5, 0x42)?, Some(1), "a store through a mapping");
-        let held = job_use(fj, R::Objects)?.0;
-        m.end();
+        // (the connection and our handle go first: the mapping is the last holder, and the store through it is made after that)
         sys::handle_close(v);
         f.close();
+        rt::io::nap(50);
+        ensure_eq!(
+            m.cmd(b'W', 5, 0x42)?,
+            Some(1),
+            "a store through a mapping that is the last holder"
+        );
+        let held = job_use(fj, R::Objects)?.0;
+        m.end();
         Ok((held, 0))
     };
     // the first round makes what `fsd` keeps for any file (the pager and its channel); the second is measured against what the first left
@@ -70284,6 +70351,10 @@ pub fn app_main() -> i32 {
         (
             "memd_connection_classes_are_enforced",
             memd_connection_classes_are_enforced,
+        ),
+        (
+            "a_cached_read_of_a_file_is_one_stream_readv",
+            a_cached_read_of_a_file_is_one_stream_readv,
         ),
         (
             "fsd_trims_its_cache_on_low",
