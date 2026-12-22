@@ -806,11 +806,13 @@ pub(crate) fn errno_of(status: i32) -> c_int {
         ps::LOCK_BUSY => 11, // EAGAIN: a lock another process holds
         ps::LOCK_LIMIT => 37, // ENOLCK: the process holds or waits for as many locks as one may
         -3 => 13,           // EACCES
-        -9 => 27,           // EFBIG: TOO_BIG, a stream write past the largest size a file may have
-        -14 => 4,           // EINTR: a stream call that a signal interrupted (no byte had moved)
-        -10 => 16, // EBUSY: BAD_STATE, memfsd's refusal of a truncate under a mapping (V4, T16)
+        -19 => 28,          // ENOSPC: NoSpace, a stream write that a full volume refused (STR10)
+        -20 => 105, // ENOBUFS: Budget, a write the server's own budget of unwritten data refused (STR10)
+        -9 => 27,   // EFBIG: TOO_BIG, a stream write past the largest size a file may have
+        -14 => 4,   // EINTR: a stream call that a signal interrupted (no byte had moved)
+        -10 => 16,  // EBUSY: BAD_STATE, memfsd's refusal of a truncate under a mapping (V4, T16)
         -5 | -15 => 12, // ENOMEM: NO_MEMORY and QUOTA (OD188)
-        _ => 5,    // EIO
+        _ => 5,     // EIO
     }
 }
 
