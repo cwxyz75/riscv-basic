@@ -487,10 +487,11 @@ fn a_budget_refusal_ends_the_call_that_joined_a_fault_and_the_fault_is_asked_aga
     assert_eq!(pager_leftovers(&mut w.env).0, 0);
 }
 
-/// A fault alone that the server refuses for its budget breaks the server's promise (a request that says fault is never refused for it): it ends with the status, nothing is asked again, and a
-/// server that always refuses cannot make the kernel ask in a loop. The reverse (a call that made the key, a fault joined) is asked again as a fault as well.
+/// A fault is never ended by a refusal for the budget (B-2): a fault alone whose request said fault stays and nothing is asked again; a key a call made and a fault joined, whose call left before the
+/// refusal, is asked again once as a fault; and a key a call made and a fault joined is asked again as a fault when the call is refused. Every other status still ends every waiter.
 #[test]
-fn a_fault_alone_is_ended_by_a_budget_refusal_and_a_key_a_call_made_asks_its_fault_again() {
+fn a_fault_is_never_ended_by_a_budget_refusal_and_is_asked_again_only_when_the_last_request_said_call(
+) {
     let mut w = world();
     let (id, vh) = granted_file(&mut w, 16, 0);
     let mut at = client();
@@ -501,8 +502,11 @@ fn a_fault_alone_is_ended_by_a_budget_refusal_and_a_key_a_call_made_asks_its_fau
     w.wait_for_grant_as(30, id, at.grant_need(), true).unwrap();
     assert_eq!(w.requests().len(), 1);
     assert_eq!(w.fail(vh, 0, PAGE, Status::Budget, GRANT), Ok(()));
-    assert_eq!(w.result_of(30), Some(Err(Status::Budget)));
-    assert!(w.requests().is_empty(), "nothing is asked again");
+    assert_eq!(w.result_of(30), None, "the fault waits on");
+    assert!(
+        w.requests().is_empty(),
+        "nothing is asked again: a server that refuses a fault loops nothing"
+    );
     // (a call made the key, a fault joined it)
     w.wait_for_grant_as(31, id, at.grant_need(), false).unwrap();
     assert_eq!(w.requests(), vec![[KEY, 0, PAGE, GRANT, 0]]);
@@ -512,9 +516,14 @@ fn a_fault_alone_is_ended_by_a_budget_refusal_and_a_key_a_call_made_asks_its_fau
     assert_eq!(w.result_of(31), Some(Err(Status::Budget)));
     assert_eq!(w.result_of(32), None);
     assert_eq!(w.requests(), vec![[KEY, 0, PAGE, GRANT, 1]]);
+    // (a second refusal, of the request that said fault, ends nothing)
+    assert_eq!(w.fail(vh, 0, PAGE, Status::Budget, GRANT), Ok(()));
+    assert_eq!(w.result_of(32), None);
+    assert!(w.requests().is_empty());
     // (every other status still ends every waiter, fault or call)
     assert_eq!(w.fail(vh, 0, PAGE, Status::NoSpace, GRANT), Ok(()));
     assert_eq!(w.result_of(32), Some(Err(Status::NoSpace)));
+    assert_eq!(w.result_of(30), Some(Err(Status::NoSpace)));
 }
 
 #[test]

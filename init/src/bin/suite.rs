@@ -72188,6 +72188,10 @@ pub fn app_main() -> i32 {
             stream_tests::a_store_to_a_clean_page_waits_for_the_servers_grant,
         ),
         (
+            "a_budget_refusal_ends_the_write_and_never_the_mapped_store_that_waits_for_the_same_page",
+            stream_tests::a_budget_refusal_ends_the_write_and_never_the_mapped_store_that_waits_for_the_same_page,
+        ),
+        (
             "a_refused_grant_faults_a_mapped_store",
             stream_tests::a_refused_grant_faults_a_mapped_store,
         ),

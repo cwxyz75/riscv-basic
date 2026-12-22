@@ -149,6 +149,8 @@ fn the_last_word_of_every_key_a_call_waits_on_is_0_over_400000_random_steps() {
         let mut linked: Vec<(usize, bool, (u64, u64))> = vec![];
         let mut last: HashMap<(u64, u64), bool> = HashMap::new();
         let mut writes: HashMap<(u64, u64), u32> = HashMap::new();
+        // (calls that waited on each live key, in its life: the bound of the writes it sees)
+        let mut calls_seen: HashMap<(u64, u64), u32> = HashMap::new();
         // the claim the server holds: (vmo, page, the word it is writing)
         let mut held: Option<(VmoRef, u64, bool)> = None;
         // (the key of the claim in flight was emptied meanwhile: its entry is gone, and a key born again is another entry's)
@@ -172,6 +174,9 @@ fn the_last_word_of_every_key_a_call_waits_on_is_0_over_400000_random_steps() {
                     }
                     if held.is_some_and(|h| (h.0.uid, h.1) == key && h.2) && !fault {
                         steps_with_join_while_sending += 1;
+                    }
+                    if !fault {
+                        *calls_seen.entry(key).or_default() += 1;
                     }
                     pager::link(&mut w, id);
                     log.push(format!("{step} link {id} {key:?} fault={fault}"));
@@ -211,10 +216,11 @@ fn the_last_word_of_every_key_a_call_waits_on_is_0_over_400000_random_steps() {
                             last.insert((v.uid, page), word);
                             *writes.entry((v.uid, page)).or_default() += 1;
                         }
+                        // (a request written with 0 is also written again, with 1, when a refusal for the budget ended its calls and left faults: `ASK_AGAIN`)
                         // (the answer of `claim_done`: the request is written again whenever a fault's word was written and a call waits on the key; also, harmlessly, when the call that joined has
                         // left since, the flag being the entry's and not the call's: the server then answers a request with 0 for a key only faults wait on)
                         assert!(
-                            (!again || (word && written && alive))
+                            (!again || (word && written && alive) || (!word && written && alive))
                                 && (again || !(word && written && alive && call_waits)),
                             "seed {seed:#x} step {step}: claim_done said {again} (word {word}, written {written}, alive {alive}, call waits {call_waits})\n{}",
                             log[log.len().saturating_sub(40)..].join("\n")
@@ -227,6 +233,37 @@ fn the_last_word_of_every_key_a_call_waits_on_is_0_over_400000_random_steps() {
                     while pager::end_pages(&mut w, (key.0, key.1, key.1 + 1), 1, &mut out)
                         == pager::BATCH
                     {}
+                }
+                94..=96 => {
+                    // (a refusal for the server's budget over one or two pages: no fault is ended by it, whatever the passes)
+                    let key = keys[next(4) as usize];
+                    let end = key.1 + 1 + next(2);
+                    let faults: Vec<usize> = linked
+                        .iter()
+                        .filter(|l| {
+                            l.1 && w.linked(l.0)
+                                && l.2 .0 == key.0
+                                && l.2 .1 >= key.1
+                                && l.2 .1 < end
+                        })
+                        .map(|l| l.0)
+                        .collect();
+                    loop {
+                        let mut out = [pager::Woken::default(); pager::BATCH];
+                        let (_, more) =
+                            pager::end_calls_pages(&mut w, (key.0, key.1, end), 22, &mut out);
+                        if !more {
+                            break;
+                        }
+                    }
+                    for f in faults {
+                        assert!(
+                            w.linked(f) && w.result(f) == 0,
+                            "seed {seed:#x} step {step}: a refusal for the budget ended fault {f}\n{}",
+                            log[log.len().saturating_sub(40)..].join("\n")
+                        );
+                    }
+                    log.push(format!("{step} end_calls {key:?}..{end}"));
                 }
                 92..=93 => {
                     let mut out = [pager::Woken::default(); pager::BATCH];
@@ -266,8 +303,10 @@ fn the_last_word_of_every_key_a_call_waits_on_is_0_over_400000_random_steps() {
             }
             last.retain(|k, _| live.contains(k));
             writes.retain(|k, _| live.contains(k));
+            calls_seen.retain(|k, _| live.contains(k));
             for (k, n) in &writes {
-                assert!(*n <= 2, "seed {seed:#x} step {step}: the request of {k:?} was written {n} times in one life\n{}", log[log.len().saturating_sub(90)..].join("\n"));
+                let bound = 1 + 2 * calls_seen.get(k).copied().unwrap_or(0);
+                assert!(*n <= bound, "seed {seed:#x} step {step}: the request of {k:?} was written {n} times in one life (bound {bound})\n{}", log[log.len().saturating_sub(90)..].join("\n"));
             }
             pager::check(&w).unwrap_or_else(|e| panic!("seed {seed:#x} step {step}: {e}"));
         }
@@ -333,14 +372,15 @@ fn a_key_a_call_made_and_a_fault_joined_is_asked_again_as_a_fault_after_the_call
 }
 
 #[test]
-fn a_fault_alone_is_ended_with_the_status_as_before_and_nothing_is_asked_again() {
+fn a_fault_whose_request_said_fault_is_not_ended_by_a_refusal_for_the_budget() {
+    // (a server that refuses a fault's own request for its budget leaves the fault waiting, like one that never answers: no loop, no kill)
     let mut w = ArenaWaiters::default();
     let f = w.make_fault(1, vmo(1), 8);
     pager::link(&mut w, f);
-    drain(&mut w);
-    assert_eq!(end_calls(&mut w, (1, 8)), 1);
-    assert_eq!(w.result(f), BUDGET);
-    assert!(!pager::has_unsent(&w));
+    assert_eq!(drain(&mut w), vec![((1, 8), true)]);
+    assert_eq!(end_calls(&mut w, (1, 8)), 0);
+    assert!(w.linked(f) && w.result(f) == 0, "the fault waits on");
+    assert!(!pager::has_unsent(&w), "and nothing is asked again");
     pager::check(&w).unwrap();
 }
 
@@ -427,4 +467,114 @@ fn exactly_a_batch_of_calls_leaves_the_fault_waiting() {
         "the fault is not ended by a second pass"
     );
     assert_eq!(drain(&mut w), vec![((1, 8), true)]);
+}
+
+fn end_range(w: &mut ArenaWaiters, uid: u64, first: u64, end: u64) -> usize {
+    let mut total = 0;
+    loop {
+        let mut out = [pager::Woken::default(); pager::BATCH];
+        let (n, more) = pager::end_calls_pages(w, (uid, first, end), BUDGET, &mut out);
+        total += n;
+        if !more {
+            return total;
+        }
+    }
+}
+
+#[test]
+fn a_second_pass_of_one_refusal_does_not_end_the_fault_the_first_spared() {
+    // (B-1: page 8 has a fault and a call, page 9 has a batch of calls: the first pass ends page 8's call, asks its fault again, fills the batch on page 9 and comes again)
+    let mut w = ArenaWaiters::default();
+    let f = w.make_fault(1, vmo(1), 8);
+    pager::link(&mut w, f);
+    drain(&mut w);
+    let c8 = w.make(2, vmo(1), 8);
+    pager::link(&mut w, c8);
+    drain(&mut w);
+    let c9: Vec<usize> = (0..pager::BATCH as u64)
+        .map(|t| w.make(10 + t, vmo(1), 9))
+        .collect();
+    for &c in &c9 {
+        pager::link(&mut w, c);
+    }
+    drain(&mut w);
+    assert_eq!(end_range(&mut w, 1, 8, 10), 1 + c9.len());
+    assert!(!w.linked(c8) && c9.iter().all(|&c| !w.linked(c)));
+    assert!(
+        w.linked(f) && w.result(f) == 0,
+        "the fault was spared by every pass"
+    );
+    assert_eq!(drain(&mut w), vec![((1, 8), true)], "and asked for once");
+    pager::check(&w).unwrap();
+}
+
+#[test]
+fn a_fault_is_not_ended_when_the_call_that_made_the_word_0_request_has_left() {
+    // (B-2: a call makes the key, a fault joins, the request goes out with 0, the call is interrupted, the server refuses the request for its budget)
+    let mut w = ArenaWaiters::default();
+    let c = w.make(1, vmo(1), 8);
+    let f = w.make_fault(2, vmo(1), 8);
+    pager::link(&mut w, c);
+    pager::link(&mut w, f);
+    assert_eq!(drain(&mut w), vec![((1, 8), false)]);
+    pager::cancel(&mut w, c);
+    assert_eq!(end_range(&mut w, 1, 8, 9), 0);
+    assert!(w.linked(f) && w.result(f) == 0, "the fault waits on");
+    assert_eq!(
+        drain(&mut w),
+        vec![((1, 8), true)],
+        "its page is asked for as a fault's, once"
+    );
+    // (and a second refusal, of that request, ends nothing and asks nothing)
+    assert_eq!(end_range(&mut w, 1, 8, 9), 0);
+    assert!(w.linked(f) && !pager::has_unsent(&w));
+    pager::check(&w).unwrap();
+}
+
+#[test]
+fn the_refusal_of_a_gone_request_does_not_touch_the_fault_of_a_key_born_after_it() {
+    // (B-2: a call alone, its request written with 0, the call leaves and the entry goes; a fault makes a new entry and its request says fault; the old request is refused)
+    let mut w = ArenaWaiters::default();
+    let c = w.make(1, vmo(1), 8);
+    pager::link(&mut w, c);
+    drain(&mut w);
+    pager::cancel(&mut w, c);
+    let f = w.make_fault(2, vmo(1), 8);
+    pager::link(&mut w, f);
+    assert_eq!(drain(&mut w), vec![((1, 8), true)]);
+    assert_eq!(end_range(&mut w, 1, 8, 9), 0);
+    assert!(w.linked(f) && w.result(f) == 0);
+    assert!(
+        !pager::has_unsent(&w),
+        "the server has a request with 1 already"
+    );
+    // (the same with the new request not yet written)
+    let g = w.make_fault(3, vmo(1), 9);
+    pager::link(&mut w, g);
+    assert_eq!(end_range(&mut w, 1, 9, 10), 0);
+    assert!(w.linked(g));
+    assert_eq!(drain(&mut w), vec![((1, 9), true)]);
+    pager::check(&w).unwrap();
+}
+
+#[test]
+fn a_call_that_joins_while_the_key_is_being_written_again_keeps_its_bit() {
+    // (B-3: the request is being written as a call's, the refusal ends the call and marks the key to be asked again, a new call joins, the writer is done)
+    let mut w = ArenaWaiters::default();
+    let f = w.make_fault(1, vmo(1), 8);
+    let c = w.make(2, vmo(1), 8);
+    pager::link(&mut w, f);
+    pager::link(&mut w, c);
+    let (v, page) = pager::claim(&mut w).unwrap();
+    assert!(!pager::sending_fault(&w));
+    assert_eq!(end_range(&mut w, 1, 8, 9), 1);
+    let c2 = w.make(3, vmo(1), 8);
+    pager::link(&mut w, c2);
+    assert!(pager::claim_done(&mut w, (v, page), true));
+    assert_eq!(
+        drain(&mut w),
+        vec![((1, 8), false)],
+        "a call waits on the key: the request is written with 0, not 1"
+    );
+    pager::check(&w).unwrap();
 }
