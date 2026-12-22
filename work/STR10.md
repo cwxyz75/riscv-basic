@@ -8,7 +8,7 @@ complexity: H
 change_risk: H
 epic: streams
 blocked_by: [STR4, STR5, STR6, STR7, STR9, STR15, STR16, STR17, STR18, STR20, STR25, STR26, T389]
-refs: [STR0, STR17, OD394, OD395, OD396, FI1, FA7, OD451, FS-SPEC, S4-SPEC, CONCURRENCY]
+refs: [STR0, STR17, OD394, OD395, OD396, FI1, FA7, OD451, FS-SPEC, S4-SPEC, CONCURRENCY, OD454]
 ---
 
 ## Today
@@ -55,7 +55,7 @@ while a connection needs it (STR17 item 1), and the client makes its stream. fsd
       - **QUOTA with `a2` 1** (STR25): `MakeRoom` with QUOTA **once**, then the write again. A second QUOTA is the program's. More rounds would only write back other programs' pages;
       - QUOTA with `a2` 0, or a stream with no connection to ask on: the status goes to the program.
       - an append asks for "the end", since only the server knows where that will be.
-      The wait is a `channel_call`: it lends priority, and a signal or the server's death ends it.
+      The wait is a `channel_call`: it lends priority, and the server's death or the program's ends it. **A signal's handler runs during it and does not end it** (OD454; SGN2 builds that): the call is resumed, and the write goes on.
     - *memfsd* answers at once that nothing was waiting.
     - **What is accepted:** pages held by another file server are not written back for this one, and at a job's own limit a sibling can take the room first. Both are QUOTA, plainly.
 
