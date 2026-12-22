@@ -292,6 +292,24 @@ pub trait Backend {
     fn sync(&mut self, _node: Self::Node) -> Result<(), i32> {
         Ok(())
     }
+    /// `MAKE_ROOM` (STR10, OD451): make a write of `length` bytes from `offset` ([`file::room::AT_END`]: the file's end) possible; `why` is [`file::room::BUDGET`] or [`file::room::QUOTA`]. `Now`: the answer, at
+    /// once (a server with nothing waiting: everything is allowed and nothing was written back). `Later`: the backend keeps `rq` and `txid` and answers through [`Server::room_done`] when it has made
+    /// room, serving others meanwhile. Called once per request, never in an attempt that will be run again.
+    #[allow(clippy::too_many_arguments)]
+    fn make_room(
+        &mut self,
+        _node: Self::Node,
+        _rq: Req,
+        _txid: u32,
+        _offset: u64,
+        length: u64,
+        _why: u16,
+    ) -> Result<Room, i32> {
+        Ok(Room::Now(file::room::Answer {
+            allowed: length,
+            written: 0,
+        }))
+    }
     /// A File over the file's VMO that reads and maps (writes, for a connection that may): and the file's length. `lent` is the lender the connection is counted at
     /// (`open_data`): a server that keeps lenders answers a duplicate of that one, so that the call makes no object (STR17).
     fn get_vmo(
@@ -377,6 +395,15 @@ pub trait Backend {
     ) -> Result<(), i32> {
         Err(Status::NotSupported.code())
     }
+}
+
+/// What [`Backend::make_room`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Room {
+    /// The answer, to send now.
+    Now(file::room::Answer),
+    /// The backend kept the request: it answers through [`Server::room_done`].
+    Later,
 }
 
 /// A request kept while the backend waits for its storage.
@@ -603,6 +630,17 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         while let Some(c) = self.link.pop_closed() {
             self.release_locks(&c);
             self.backend.conn_closed(c);
+        }
+    }
+
+    /// The answer of a `MAKE_ROOM` the backend kept ([`Room::Later`]): the figures, or the status that ended it. A connection that has gone is not answered.
+    pub fn room_done(&mut self, rq: Req, txid: u32, r: Result<file::room::Answer, i32>) {
+        match r {
+            Ok(a) => {
+                let (allowed, written) = a.encode();
+                self.send(rq, txid, 0, allowed, &written, None);
+            }
+            Err(st) => self.fail(rq, txid, st),
         }
     }
 
@@ -1196,6 +1234,23 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
             op::SYNC => {
                 let r = self.backend.sync(node);
                 self.send(rq, txid, r.err().unwrap_or(0), 0, &[], None);
+            }
+            op::MAKE_ROOM => {
+                // (a connection with WRITE; `why` is one of the two the protocol defines)
+                if !need(pr::WRITE) {
+                    return self.fail(rq, txid, denied);
+                }
+                if req.flags != file::room::BUDGET && req.flags != file::room::QUOTA {
+                    return self.fail(rq, txid, status::BAD_REQUEST);
+                }
+                match self
+                    .backend
+                    .make_room(node, rq, txid, req.a, req.b, req.flags)
+                {
+                    Ok(Room::Now(a)) => self.room_done(rq, txid, Ok(a)),
+                    Ok(Room::Later) => {}
+                    Err(st) => self.fail(rq, txid, st),
+                }
             }
             op::SYMLINK => {
                 if !need(pr::CREATE) {

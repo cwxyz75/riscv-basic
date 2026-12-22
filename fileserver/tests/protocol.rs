@@ -611,6 +611,34 @@ fn table() -> Vec<Case> {
         row("getvmo needs READ", FileW, op::GETVMO).err(DENIED),
         row("sync on a directory", Root, op::SYNC),
         row("sync on a file", FileRw, op::SYNC),
+        // ---- MakeRoom (STR10): a server with nothing waiting allows everything and wrote nothing back ----
+        row("make_room for the budget", FileRw, op::MAKE_ROOM)
+            .flags(file::room::BUDGET)
+            .a(0)
+            .b(8192)
+            .gives_a(8192)
+            .gives(&[0; 8]),
+        row("make_room for the quota of an append", FileW, op::MAKE_ROOM)
+            .flags(file::room::QUOTA)
+            .a(file::room::AT_END)
+            .b(100)
+            .gives_a(100)
+            .gives(&[0; 8]),
+        row("make_room needs WRITE", FileR, op::MAKE_ROOM)
+            .flags(file::room::BUDGET)
+            .b(1)
+            .err(DENIED),
+        row("make_room with a why no one defines", FileRw, op::MAKE_ROOM)
+            .flags(4)
+            .b(1)
+            .err(st::BAD_REQUEST),
+        row("make_room with no why", FileRw, op::MAKE_ROOM)
+            .b(1)
+            .err(st::BAD_REQUEST),
+        row("make_room on a directory", Root, op::MAKE_ROOM)
+            .flags(file::room::BUDGET)
+            .b(1)
+            .err(st::IS_DIRECTORY),
         // ---- Symlink, Readlink ----
         row("symlink", Root, op::SYMLINK).p(P::Link("ln", "file")),
         row("symlink in a directory", Root, op::SYMLINK).p(P::Link("dir/ln", "inner")),

@@ -275,6 +275,79 @@ pub struct Fs {
     pub stream: u64,
 }
 
+/// What the file library does when a stream write that moved nothing is refused (STR10, OD451; S4-SPEC section 7, as amended 2026-12-21 (second), item 4): it asks the file's server to
+/// make room (`MAKE_ROOM`) when the refusal says that it can help, and writes again. **One `Room` for each write call**; a program never sees the request.
+///
+/// * the server's own budget refused it (`BUDGET`): `MAKE_ROOM` with why BUDGET, then write again. It goes on while the server answers that bytes are allowed or were written back (each pass of
+///   it moved the server's dirty data on), and stops with the status when nothing was written back and nothing is allowed;
+/// * the job's limit refused it (`QUOTA`) with the kernel's `a2` 1 (writing back could help): `MAKE_ROOM` with why QUOTA **once**, then write again. A second QUOTA, or one with `a2` 0, is the program's;
+/// * a stream with no connection to ask on (`ch` 0), and every other status, is the program's.
+///
+/// The request is a `channel_call`, which lends this thread's priority to the server's, and a signal's handler runs during it without ending it (OD454; until SGN2 an interrupt ends it with
+/// INTERRUPTED, which is the call's status with nothing moved). The wait is here, never in the write: `stream_writev` itself never waits for room.
+pub struct Room {
+    quota_asked: bool,
+}
+
+impl Default for Room {
+    fn default() -> Room {
+        Room::new()
+    }
+}
+
+impl Room {
+    pub fn new() -> Room {
+        Room { quota_asked: false }
+    }
+
+    /// A write on `stream` (made from the file whose connection is `ch`, 0: none) at `offset` (`AT_SEEK`: the stream's own) of `len` bytes was refused with `status` (`a2`: the kernel's second word) and
+    /// moved nothing. `Ok(true)`: the server made room, write again. `Ok(false)`: nothing to ask, or it can do no more: the refusal's own status is the answer. `Err(status)`: the request failed (a dead disk,
+    /// a full volume, an interrupt): that is the answer.
+    pub fn after(
+        &mut self,
+        ch: u64,
+        stream: u64,
+        status: i32,
+        a2: usize,
+        offset: u64,
+        len: usize,
+    ) -> Result<bool, i32> {
+        use abi::status::Status;
+        let why = if status == Status::Budget.code() {
+            file::room::BUDGET
+        } else if status == Status::Quota.code() && a2 == 1 && !self.quota_asked {
+            self.quota_asked = true;
+            file::room::QUOTA
+        } else {
+            return Ok(false);
+        };
+        if ch == 0 {
+            return Ok(false);
+        }
+        // (an append asks for "the end"; a write at the stream's own offset asks for where that is)
+        let mut at = offset;
+        let mut info = [0u8; abi::info::StreamInfo::BYTES];
+        if sys::object_get_info(stream, abi::info::STREAM, &mut info).status == 0 {
+            let i = abi::info::StreamInfo::from_bytes(&info);
+            if i.flags & abi::stream::APPEND != 0 {
+                at = file::room::AT_END;
+            } else if offset == abi::stream::AT_SEEK {
+                at = i.seek;
+            }
+        } else if offset == abi::stream::AT_SEEK {
+            at = file::room::AT_END;
+        }
+        let a = Fs::new(ch)
+            .make_room(at, len as u64, why)
+            .map_err(|e| match e {
+                FsError::Status(s) => s,
+                _ => file::status::IO_ERROR,
+            })?;
+        // (BUDGET goes on only while the server moved something: bytes allowed, or bytes written back; a QUOTA that was asked gets its one write again whatever the answer)
+        Ok(why == file::room::QUOTA || a.allowed > 0 || a.written > 0)
+    }
+}
+
 /// The status of a stream call that moved nothing, as an error; a `Ret` that is a count otherwise.
 fn counted(r: crate::Ret) -> Result<usize, FsError> {
     if r.status != 0 {
@@ -766,14 +839,25 @@ impl Fs {
                 return Err(FsError::Status(file::status::BAD_REQUEST));
             }
             // (a partial success: the count of what went, however short; `offset` is ignored by a stream that has APPEND)
-            let n = counted(sys::stream_xfer(
-                self.stream,
-                true,
-                data.as_ptr() as *mut u8,
-                data.len(),
-                offset,
-            ))?;
-            return Ok(n.min(data.len()));
+            let mut room = Room::new();
+            loop {
+                let r = sys::stream_xfer(
+                    self.stream,
+                    true,
+                    data.as_ptr() as *mut u8,
+                    data.len(),
+                    offset,
+                );
+                if r.status == 0 {
+                    return Ok(r.a1.min(data.len()));
+                }
+                // (a write that moved nothing and was refused for the server's budget, or at the job's limit with the server able to help: the server is asked to make room, and the write is made again)
+                match room.after(self.ch, self.stream, r.status, r.a2, offset, data.len()) {
+                    Ok(true) => {}
+                    Ok(false) => return Err(FsError::Status(r.status)),
+                    Err(st) => return Err(FsError::Status(st)),
+                }
+            }
         }
         Ok(self.simple(file::op::WRITE, offset, 0, data)?.a as usize)
     }
@@ -807,6 +891,22 @@ impl Fs {
             return Err(FsError::Status(r.status));
         }
         Ok(abi::info::StreamInfo::from_bytes(&buf).content_size)
+    }
+
+    /// `MAKE_ROOM` (STR10): ask the server to make a write of `length` bytes from `offset` ([`file::room::AT_END`]: the end) possible, for `why` ([`file::room::BUDGET`] or [`file::room::QUOTA`]). The reply
+    /// comes when the server has written back what it needed to: how many bytes from the start of the range are allowed, and how many were written back. A `channel_call`: it lends this thread's priority.
+    pub fn make_room(
+        &mut self,
+        offset: u64,
+        length: u64,
+        why: u16,
+    ) -> Result<file::room::Answer, FsError> {
+        let a = self.call(file::op::MAKE_ROOM, why, 0, offset, length, &[], None)?;
+        if a.status != 0 {
+            return Err(a.status.into());
+        }
+        file::room::Answer::decode(a.a, &a.payload)
+            .map_err(|_| FsError::Status(file::status::IO_ERROR))
     }
 
     pub fn size(&mut self) -> Result<u64, FsError> {

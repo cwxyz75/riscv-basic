@@ -55,7 +55,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use doofs::bcache::{CachedDevice, Disk, Sink, Suspended, Wait};
 use doofs::cache::{Cache, Cleaned, DirtyList, OpError, PagerError, Pages, PAGE};
-use doofs::grants::{Answer, Grants, Step};
+use doofs::grants::{Answer, Grants, RoomDone, RoomError, Step, Why};
 use doofs::{AttrType, Fs, FsError, NodeId, Term, ROOT};
 use falloc::OrAbort;
 use fileserver::Backend as FileBackend;
@@ -349,6 +349,15 @@ impl Pages for Kernel {
 }
 
 /// The status of a refused write or truncate: the file system's, or the kernel's own (a page it would not drop).
+/// A finished `MakeRoom`: the figures of its reply, or the status that ended it.
+fn room_result(r: Result<(u64, u64), RoomError>) -> Result<file::room::Answer, i32> {
+    match r {
+        Ok((allowed, written)) => Ok(file::room::Answer { allowed, written }),
+        Err(RoomError::Op(e)) => Err(op_status(e)),
+        Err(RoomError::Status(st)) => Err(st),
+    }
+}
+
 fn op_status(e: OpError) -> i32 {
     match e {
         OpError::Fs(e) => fstat(e, 0),
@@ -418,6 +427,11 @@ struct Volume {
     wall_set: bool,
     /// A leak of promise blocks was said.
     leak_said: bool,
+    /// The `MakeRoom` requests that wait (STR10, OD451): the reply is kept under a tag, and given when `doofs::grants` has made room. The reply is parked as a slow read's is: the loop serves others between records.
+    rooms: BTreeMap<u64, (fileserver::Req, u32)>,
+    next_room: u64,
+    /// `MakeRoom` requests finished while another was being served, not yet answered.
+    finished: Vec<RoomDone>,
     next_wall_sync: u64,
     /// The memory policy (T322): a pager that registered with `memd` trims its cache when asked.
     memd: Option<Memd>,
@@ -586,11 +600,25 @@ impl Service for Fsd {
             self.srv.link.flush();
             self.srv.backend.pass_step();
         }
+        self.answer_rooms();
         self.run_ready();
     }
 }
 
 impl Fsd {
+    /// Answer the `MakeRoom` requests that are finished (`doofs::grants` finishes them as the queue is served: after a record, at the end of a pass, by a `sync`).
+    fn answer_rooms(&mut self) {
+        let v = &mut self.srv.backend;
+        let mut done = core::mem::take(&mut v.finished);
+        done.extend(v.grants.take_done());
+        for d in done {
+            let Some((rq, txid)) = self.srv.backend.rooms.remove(&d.tag) else {
+                continue;
+            };
+            self.srv.room_done(rq, txid, room_result(d.result));
+        }
+    }
+
     /// Run again what waited for a block that is here now.
     fn run_ready(&mut self) {
         // (each turn takes one; a request run `MAX_RESTARTS` times does not come back)
@@ -1491,6 +1519,74 @@ impl FileBackend for Volume {
         }
     }
 
+    /// `MakeRoom` (STR10, OD451; S4-SPEC section 7 as amended 2026-12-21 (second)): the writer was refused for the budget or is at its job's limit, and asks for its pages to be written back. The request joins the
+    /// queue of `doofs::grants` (behind the held faults that came first) and is answered when room is made: the pass writes a record each turn of the loop and the others are served between records.
+    /// **Why this cannot deadlock** (the caller waits in a `channel_call`, which lends its priority to this thread): see `doofs::grants`; here, the reply is parked and nothing of this thread waits for the client.
+    fn make_room(
+        &mut self,
+        node: NodeId,
+        rq: fileserver::Req,
+        txid: u32,
+        offset: u64,
+        length: u64,
+        why: u16,
+    ) -> Result<fileserver::Room, i32> {
+        // (waits for the disk, and is not run twice)
+        if !self.fs.device_mut().commit_point() {
+            return Err(status::IO_ERROR);
+        }
+        let nothing = fileserver::Room::Now(file::room::Answer {
+            allowed: length,
+            written: 0,
+        });
+        if !self.cache.has(node) {
+            // (no page of this file was ever held: nothing of it is waiting)
+            return Ok(nothing);
+        }
+        self.stamp();
+        let wall = self.wall();
+        self.next_room += 1;
+        let tag = self.next_room;
+        let at = (offset != file::room::AT_END).then_some(offset);
+        let why = if why == file::room::QUOTA {
+            Why::Quota
+        } else {
+            Why::Budget
+        };
+        self.grants.make_room(
+            &mut self.kernel,
+            &mut self.cache,
+            &mut self.fs,
+            wall,
+            tag,
+            node,
+            (at, length),
+            why,
+        );
+        if self.grants.wants_writeback() && !self.pass {
+            self.begin_pass();
+        }
+        // (answered at once if nothing was waiting or room was there; else the reply is kept)
+        let mut mine = None;
+        for d in self.grants.take_done() {
+            if d.tag == tag {
+                mine = Some(d);
+            } else {
+                self.finished.push(d);
+            }
+        }
+        match mine {
+            Some(d) => match room_result(d.result) {
+                Ok(a) => Ok(fileserver::Room::Now(a)),
+                Err(st) => Err(st),
+            },
+            None => {
+                self.rooms.insert(tag, (rq, txid));
+                Ok(fileserver::Room::Later)
+            }
+        }
+    }
+
     fn get_vmo(&mut self, node: NodeId, conn_rights: u32, lent: Lent) -> Result<(u64, u64), i32> {
         // A regular file has a VMO; a directory or a symlink has no bytes to map. The File is a duplicate of the connection's own lender, so that `GETVMO` costs no object (STR20).
         match self.fs.kind(node) {
@@ -1627,6 +1723,15 @@ pub fn app_main() -> i32 {
         env.var(b"QUIET") == Some(&b"1"[..]),
         core::sync::atomic::Ordering::Relaxed,
     );
+    // (OD395: the pager's priority ceiling, first thing; a launch whose job caps below it is told of, and goes on at the job's maximum)
+    if let Err(st) = sys::raise_to_pager_ceiling() {
+        if !QUIET.load(core::sync::atomic::Ordering::Relaxed) {
+            rt::println!(
+                "fsd: priority {} refused (status {st}): this launch's job caps lower, so a busy program may hold a page-in off the hart",
+                sys::PAGER_CEILING
+            );
+        }
+    }
     let Some(blk_ch) = env.handle(Role::BlockDevice) else {
         why!(3, "no block channel");
     };
@@ -1728,6 +1833,9 @@ pub fn app_main() -> i32 {
         wall_offset: 0,
         wall_set: false,
         leak_said: false,
+        rooms: BTreeMap::new(),
+        next_room: 0,
+        finished: Vec::new(),
         next_wall_sync: 0,
         memd: None,
         base: ROOT,

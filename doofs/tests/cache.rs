@@ -8,7 +8,7 @@ use doofs::cache::{
     Cache, Cleaned, DirtyList, OpError, PagerError, Pages, Served, Source, KEPT, OUT_OF_RANGE,
     PAGE, PENDING,
 };
-use doofs::grants::{status, Answer, Grants, Step};
+use doofs::grants::{status, Answer, Grants, RoomDone, RoomError, Step, Why};
 use doofs::{Fs, NodeId, Reservation, ROOT};
 use fsfmt::{mkfs, mount, MemDevice};
 use memfs::Limits;
@@ -224,7 +224,8 @@ impl Pages for Kernel {
         }
         let v = &self.vmos[&node];
         Ok(DirtyList {
-            content_size: v.content,
+            // (as `fsd`'s: a query of no page reads nothing, the header with it)
+            content_size: if count == 0 { 0 } else { v.content },
             modified_ns: v.modified,
             runs,
         })
@@ -1840,4 +1841,296 @@ fn a_partial_grant_for_two_merged_held_faults_leaves_the_second_held() {
     for d in drawn {
         f.release_promise(d).unwrap();
     }
+}
+
+// ---- MakeRoom (STR10, OD451): the writer that was refused asks the server to write back, and the server answers when room is made ----
+
+/// A file filled to the limit of a server of budget 64 (128 pages dirty, every record written by its transaction one at a time).
+fn at_the_limit(f: &mut Fs<MemDevice>, k: &mut Kernel, c: &mut Cache, g: &mut Grants) -> NodeId {
+    let id = open_file(c, k, f, "a");
+    let page = vec![1u8; PAGE as usize];
+    for p in 0..128u64 {
+        app_write(g, k, c, f, id, p * PAGE, &page).unwrap();
+    }
+    id
+}
+
+/// Steps of the pass, one at a time, until `done` says so or the pass is over; what `MakeRoom` finished, with the kernel as it was when each was finished.
+fn steps_until_done(
+    g: &mut Grants,
+    k: &mut Kernel,
+    c: &mut Cache,
+    f: &mut Fs<MemDevice>,
+) -> (Vec<RoomDone>, usize) {
+    g.begin_pass();
+    let mut steps = 0;
+    loop {
+        let r = g.step(k, c, f, 0);
+        if r != Step::Idle {
+            steps += 1;
+        }
+        let done = g.take_done();
+        if !done.is_empty() || r == Step::Idle {
+            return (done, steps);
+        }
+    }
+}
+
+#[test]
+fn make_room_for_the_budget_writes_back_one_run_and_grants_before_it_answers() {
+    let mut f = fs(4000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    let id = at_the_limit(&mut f, &mut k, &mut c, &mut g);
+    // the write of 5 pages was refused for the budget
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, 0, id, 128 * PAGE, 5 * PAGE, false),
+        Answer::Refused(status::BUDGET)
+    );
+    let dirty_before = k.dirty_pages(id).len();
+    g.make_room(
+        &mut k,
+        &mut c,
+        &mut f,
+        0,
+        7,
+        id,
+        (Some(128 * PAGE), 5 * PAGE),
+        Why::Budget,
+    );
+    assert_eq!(g.rooms(), 1);
+    assert!(g.take_done().is_empty(), "it waits for the pass");
+    assert!(g.wants_writeback(), "and asks for one");
+    let (done, steps) = steps_until_done(&mut g, &mut k, &mut c, &mut f);
+    assert_eq!(steps, 1, "one record was enough");
+    assert_eq!(done.len(), 1);
+    let (allowed, written) = done[0].result.unwrap();
+    assert_eq!(done[0].tag, 7);
+    assert_eq!(allowed, 5 * PAGE, "all of the range fits now");
+    assert!(
+        written >= 64 * PAGE,
+        "a record of the pages was written back: {written}"
+    );
+    // (granted before the answer: the pages are in the kernel's grants as the answer is taken)
+    assert!((128..133).all(|p| k.vmos[&id].granted.contains(&p)));
+    assert_eq!(
+        k.dirty_pages(id).len() as u64,
+        dirty_before as u64 - written / PAGE,
+        "only what it wrote went"
+    );
+    assert!(
+        !k.dirty_pages(id).is_empty(),
+        "the rest of the dirty pages was left alone"
+    );
+    assert_eq!(g.rooms(), 0);
+}
+
+#[test]
+fn an_append_asks_the_end_of_a_file_that_has_grown() {
+    // (the end is the content size, which the kernel reports with any query of at least a page: a request for room at the end of a file of 64 pages is granted from page 64, not from 0)
+    let mut f = fs(4000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    let id = open_file(&mut c, &mut k, &mut f, "a");
+    let page = vec![1u8; PAGE as usize];
+    for p in 0..64u64 {
+        app_write(&mut g, &mut k, &mut c, &mut f, id, p * PAGE, &page).unwrap();
+    }
+    g.make_room(
+        &mut k,
+        &mut c,
+        &mut f,
+        0,
+        1,
+        id,
+        (None, 4 * PAGE),
+        Why::Budget,
+    );
+    assert_eq!(g.take_done().len(), 1);
+    assert!(
+        k.vmos[&id].granted.contains(&64),
+        "granted at the end of the file"
+    );
+}
+
+#[test]
+fn make_room_with_nothing_dirty_is_answered_at_once() {
+    let mut f = fs(4000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    let id = open_file(&mut c, &mut k, &mut f, "a");
+    g.make_room(
+        &mut k,
+        &mut c,
+        &mut f,
+        0,
+        1,
+        id,
+        (Some(0), 3 * PAGE),
+        Why::Quota,
+    );
+    g.make_room(
+        &mut k,
+        &mut c,
+        &mut f,
+        0,
+        2,
+        id,
+        (Some(0), 3 * PAGE),
+        Why::Budget,
+    );
+    let done = g.take_done();
+    assert_eq!(done.len(), 2);
+    assert_eq!(done[0].result, Ok((3 * PAGE, 0)));
+    assert_eq!(done[1].result, Ok((3 * PAGE, 0)), "granted: there is room");
+    assert!(k.vmos[&id].granted.contains(&0));
+    assert_eq!(g.rooms(), 0);
+}
+
+#[test]
+fn make_room_for_the_quota_writes_back_all_that_was_dirty_when_it_came_and_no_more() {
+    let mut f = fs(4000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(256));
+    let a = open_file(&mut c, &mut k, &mut f, "a");
+    let b = open_file(&mut c, &mut k, &mut f, "b");
+    let page = vec![1u8; PAGE as usize];
+    for p in 0..100u64 {
+        app_write(&mut g, &mut k, &mut c, &mut f, a, p * PAGE, &page).unwrap();
+    }
+    g.make_room(
+        &mut k,
+        &mut c,
+        &mut f,
+        0,
+        9,
+        a,
+        (Some(100 * PAGE), PAGE),
+        Why::Quota,
+    );
+    // a steady writer dirties more after the request came
+    for p in 0..70u64 {
+        app_write(&mut g, &mut k, &mut c, &mut f, b, p * PAGE, &page).unwrap();
+    }
+    let (done, _) = steps_until_done(&mut g, &mut k, &mut c, &mut f);
+    assert_eq!(done.len(), 1);
+    let (allowed, written) = done[0].result.unwrap();
+    assert_eq!(allowed, PAGE);
+    assert_eq!(written, 100 * PAGE, "all of a's, nothing of b's");
+    assert!(k.dirty_pages(a).is_empty());
+    assert_eq!(
+        k.dirty_pages(b).len(),
+        70,
+        "what came after is not waited for"
+    );
+}
+
+#[test]
+fn a_room_waits_behind_the_fault_that_came_before_it_and_both_are_served_at_the_end() {
+    let mut f = fs(4000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    let id = at_the_limit(&mut f, &mut k, &mut c, &mut g);
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, 0, id, 300 * PAGE, PAGE, true),
+        Answer::Held
+    );
+    g.make_room(
+        &mut k,
+        &mut c,
+        &mut f,
+        0,
+        3,
+        id,
+        (Some(400 * PAGE), PAGE),
+        Why::Budget,
+    );
+    assert_eq!(
+        (g.held(), g.rooms()),
+        (1, 1),
+        "one queue: the fault, then the room"
+    );
+    assert!(g.take_done().is_empty());
+    let (done, _) = steps_until_done(&mut g, &mut k, &mut c, &mut f);
+    assert_eq!(done.len(), 1);
+    assert_eq!(g.held(), 0, "the fault was served first");
+    assert!(k.vmos[&id].granted.contains(&300) && k.vmos[&id].granted.contains(&400));
+}
+
+#[test]
+fn a_dead_disk_ends_make_room_with_its_error() {
+    let mut f = fs(4000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    let id = at_the_limit(&mut f, &mut k, &mut c, &mut g);
+    k.refuse_reads = true;
+    for (tag, why) in [(1u64, Why::Budget), (2, Why::Quota)] {
+        g.make_room(
+            &mut k,
+            &mut c,
+            &mut f,
+            0,
+            tag,
+            id,
+            (Some(500 * PAGE), PAGE),
+            why,
+        );
+    }
+    let mut done = Vec::new();
+    g.begin_pass();
+    while g.step(&mut k, &mut c, &mut f, 0) != Step::Idle {
+        done.extend(g.take_done());
+    }
+    done.extend(g.take_done());
+    assert_eq!(done.len(), 2, "neither is left waiting: {done:?}");
+    for d in &done {
+        assert!(
+            matches!(d.result, Err(RoomError::Op(_))),
+            "the error of the writeback: {d:?}"
+        );
+    }
+    assert_eq!(g.rooms(), 0);
+}
+
+#[test]
+fn an_append_asks_for_the_end_as_it_is_when_the_request_is_looked_at() {
+    let mut f = fs(4000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    let id = at_the_limit(&mut f, &mut k, &mut c, &mut g);
+    g.make_room(
+        &mut k,
+        &mut c,
+        &mut f,
+        0,
+        4,
+        id,
+        (None, 2 * PAGE),
+        Why::Budget,
+    );
+    let (done, _) = steps_until_done(&mut g, &mut k, &mut c, &mut f);
+    assert_eq!(done[0].result.unwrap().0, 2 * PAGE);
+    // the file is 128 pages long: its end is page 128
+    assert!(k.vmos[&id].granted.contains(&128) && k.vmos[&id].granted.contains(&129));
+}
+
+#[test]
+fn a_writer_that_asks_for_room_and_never_writes_pins_nothing() {
+    let mut f = fs(4000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    let a = at_the_limit(&mut f, &mut k, &mut c, &mut g);
+    g.make_room(
+        &mut k,
+        &mut c,
+        &mut f,
+        0,
+        1,
+        a,
+        (Some(128 * PAGE), 64 * PAGE),
+        Why::Budget,
+    );
+    let (done, _) = steps_until_done(&mut g, &mut k, &mut c, &mut f);
+    assert!(done[0].result.unwrap().0 > 0);
+    // (it was granted and wrote nothing: the grants are spares; another file's writer at the limit gets room by taking them back)
+    let b = open_file(&mut c, &mut k, &mut f, "b");
+    let page = vec![2u8; PAGE as usize];
+    let granted_a = k.granted(a);
+    assert!(granted_a > 0);
+    for p in 0..32u64 {
+        app_write(&mut g, &mut k, &mut c, &mut f, b, p * PAGE, &page).unwrap();
+    }
+    assert!(k.granted(a) < granted_a, "a's spare grants were taken back");
 }

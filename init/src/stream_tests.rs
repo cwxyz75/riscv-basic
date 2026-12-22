@@ -6610,3 +6610,74 @@ pub fn a_grant_taken_back_while_a_write_waits_for_pages_is_asked_as_a_write_and_
     }
     Ok(())
 }
+
+/// OD445 (finding F5 of `docs/records/ipc-vmo-review-2026-12-21.md`; a measurement, **it sets no bar**): bytes a second of a cached stream read of 4 MiB in pieces of 64 KiB, against a plain copy of the same memory
+/// (a mapping of the VMO read by `copy_nonoverlapping`), in this boot's own kernel. A stream read goes through a kernel buffer that is zeroed twice (`kernel/src/user/stream.rs`, `kernel/src/heap.rs`); the
+/// figures are printed so that D22 has them. Fails only if the bytes read are not the bytes there.
+pub fn a_cached_stream_read_is_measured_against_a_plain_copy() -> Outcome {
+    const BYTES: usize = 4 << 20;
+    const PIECE: usize = 64 << 10;
+    let v = file(BYTES as u64 / 4096, false, BYTES as u64)?;
+    let src = ok(
+        sys::process_map_anywhere(me()?, v, 0, BYTES as u64, PF_R | PF_W),
+        "map the file",
+    )?
+    .a1 as usize as *mut u8;
+    // SAFETY: `src` is a read-write mapping of `BYTES` bytes made just above.
+    unsafe {
+        for i in 0..BYTES {
+            src.add(i).write((i * 7 + i / 251) as u8);
+        }
+    }
+    let dst = buf_map(BYTES as u64, 0)?;
+    let s = stream(v, ast::READ)?;
+    // (warm: every page is committed and mapped before the clock starts, for both)
+    let mut best_stream = u64::MAX;
+    let mut best_copy = u64::MAX;
+    for _ in 0..5 {
+        let t0 = sys::clock_ns();
+        let mut at = 0;
+        while at < BYTES {
+            let r = sys::stream_xfer(s, false, unsafe { dst.add(at) }, PIECE, at as u64);
+            ensure_eq!(r.status, 0, "stream_readv");
+            ensure_eq!(r.a1, PIECE, "the whole piece");
+            at += PIECE;
+        }
+        best_stream = best_stream.min(sys::clock_ns() - t0);
+        // SAFETY: both are mappings of `BYTES` bytes; `src` was filled above and `dst` is the caller's own buffer.
+        let ok_bytes = unsafe {
+            core::slice::from_raw_parts(dst, BYTES) == core::slice::from_raw_parts(src, BYTES)
+        };
+        ensure!(ok_bytes, "the stream read the file's bytes");
+        let t1 = sys::clock_ns();
+        let mut at = 0;
+        while at < BYTES {
+            // SAFETY: both ranges lie inside the two mappings.
+            unsafe { core::ptr::copy_nonoverlapping(src.add(at), dst.add(at), PIECE) };
+            at += PIECE;
+        }
+        best_copy = best_copy.min(sys::clock_ns() - t1);
+    }
+    let mbs = |ns: u64| (BYTES as u64 * 1000) / ns.max(1);
+    println!(
+        "OD445 cached read of 4 MiB in 64 KiB pieces: stream_readv {} MB/s ({} us), plain copy of the same memory {} MB/s ({} us), stream takes {}% of the copy's time",
+        mbs(best_stream),
+        best_stream / 1000,
+        mbs(best_copy),
+        best_copy / 1000,
+        best_stream * 100 / best_copy.max(1)
+    );
+    sys::debug_write(
+        alloc::format!(
+            "OD445 cached read of 4 MiB in 64 KiB pieces: stream_readv {} MB/s ({} us), plain copy {} MB/s ({} us)\n",
+            mbs(best_stream),
+            best_stream / 1000,
+            mbs(best_copy),
+            best_copy / 1000
+        )
+        .as_bytes(),
+    );
+    sys::handle_close(s);
+    sys::handle_close(v);
+    Ok(())
+}

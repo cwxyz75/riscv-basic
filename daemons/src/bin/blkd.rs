@@ -643,6 +643,13 @@ fn bring_up(
 
 #[no_mangle]
 pub fn app_main() -> i32 {
+    // (OD395: the pager's priority ceiling, first thing; a launch whose job caps below it is told of, and goes on at the job's maximum)
+    if let Err(st) = rt::sys::raise_to_pager_ceiling() {
+        rt::println!(
+            "blkd: priority {} refused (status {st}): this launch's job caps lower, so a busy program may hold a request off the hart",
+            rt::sys::PAGER_CEILING
+        );
+    }
     let env = match startup::read() {
         Ok(e) => e,
         Err(startup::EnvError::NoMessage) => return EXIT_NO_STARTUP,

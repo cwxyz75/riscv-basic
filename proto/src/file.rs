@@ -188,6 +188,12 @@ pub mod op {
     /// descriptors'). The endpoint is a duplicate of the client's end of the owner's channel: holding it is the proof that the owner is the caller's. The server closes it.
     /// `BAD_REQUEST` if it is not the peer of an owner of this file. Sent on a file connection with READ or WRITE.
     pub const LOCK_RIGHTS: u16 = 37;
+    /// Ask the server to make a write of a range possible (`MakeRoom`, STR10, OD451; S4-SPEC section 7, as amended 2026-12-21 (second)). Valid on a connection with WRITE. `a` is the range's offset
+    /// ([`super::room::AT_END`]: "the end", for an append: the server uses the file's end as it is when it allows the range), `b` its length in bytes, and `flags` **why** ([`super::room::BUDGET`]: the
+    /// server's own budget refused the write; [`super::room::QUOTA`]: the writer's job is at its limit). The reply comes when the server has made room (it serves others meanwhile): its `a` is how
+    /// many bytes from the start of the range are now allowed, and its payload eight bytes, how many bytes were written back ([`super::room::Answer`]). A server with nothing waiting answers at once
+    /// (`memfsd`: everything is allowed, nothing was written back). The file library makes the request, and only when a refusal said that it can help; a program never does.
+    pub const MAKE_ROOM: u16 = 38;
 
     /// How many handles a request with this op carries (`None`: unknown op).
     pub fn handles(op: u16) -> Option<usize> {
@@ -198,7 +204,7 @@ pub mod op {
             READDIR | MKDIR | UNLINK | RENAME | STAT | READ | WRITE | GETSIZE | SETSIZE | FSTAT
             | GETVMO | UNPUBLISH | ATTR_SET | ATTR_GET | ATTR_REMOVE | ATTR_LIST | MAKE_INDEX
             | QUERY | SYMLINK | READLINK | SYNC | DATA_VMO | APPEND | LOCK | UNLOCK | TESTLOCK
-            | LOCK_CANCEL => Some(0),
+            | LOCK_CANCEL | MAKE_ROOM => Some(0),
             _ => None,
         }
     }
@@ -338,6 +344,42 @@ pub mod status {
     pub const LOCK_BUSY: i32 = -121;
     /// An owner holds, or waits for, as many locks as a server keeps for one (STR13): the library says `ENOLCK`.
     pub const LOCK_LIMIT: i32 = -122;
+}
+
+/// The operands of `MAKE_ROOM` (STR10, OD451).
+pub mod room {
+    use super::{rd_u64, FrameError};
+
+    /// `why` (the request's `flags`): the server's own budget of unwritten data refused the write. The server writes back, a run at a time, what was waiting when the request arrived, until it can
+    /// allow bytes of the range from its start or nothing of that is left, and allows them before it answers.
+    pub const BUDGET: u16 = 1;
+    /// `why`: the writer's job is at its limit. The server writes back everything that was waiting when the request arrived.
+    pub const QUOTA: u16 = 2;
+    /// The request's offset for an append: the file's end as the server finds it.
+    pub const AT_END: u64 = u64::MAX;
+
+    /// What a `MAKE_ROOM` reply says.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Answer {
+        /// Bytes from the start of the range that the server allows now (it has granted them).
+        pub allowed: u64,
+        /// Bytes written back while the request waited.
+        pub written: u64,
+    }
+
+    impl Answer {
+        /// The reply's `a` and payload.
+        pub fn encode(self) -> (u64, [u8; 8]) {
+            (self.allowed, self.written.to_le_bytes())
+        }
+
+        pub fn decode(a: u64, payload: &[u8]) -> Result<Answer, FrameError> {
+            Ok(Answer {
+                allowed: a,
+                written: rd_u64(payload, 0).ok_or(FrameError::TooShort)?,
+            })
+        }
+    }
 }
 
 /// The operands of the lock operations (STR13).

@@ -2,6 +2,7 @@
 //! exit code, and keep running. The behaviour is chosen by the start argument in `a0`.
 #![no_std]
 #![no_main]
+extern crate alloc;
 
 use core::arch::asm;
 #[path = "../storm_pattern.rs"]
@@ -95,6 +96,56 @@ pub fn app_main() -> i32 {
                 };
                 let answer = w.status.to_le_bytes();
                 rt::sys::channel_write(rt::BOOTSTRAP, answer.as_ptr(), 4, core::ptr::null(), 0);
+            }
+        }
+        88 => {
+            // STR10: a writer of a file that a file server serves, in a job with a limit of its own: it says it is ready; the first message (`F`) carries the file's connection and its stream, which it
+            // keeps as an `Fs`; each `W` and eight bytes (little-endian) is a length, written from offset 0 in pieces of 64 KiB with the file library's `write_all` (which asks the server to
+            // make room when the job's limit or the server's budget refuses a piece), and the answer is the status of the write, as four bytes, then the milliseconds it took, as eight
+            rt::sys::channel_write(rt::BOOTSTRAP, b"r".as_ptr(), 1, core::ptr::null(), 0);
+            let mut fs = rt::fs::Fs::new(0);
+            loop {
+                rt::sys::object_wait(
+                    rt::BOOTSTRAP,
+                    rt::abi::signals::READABLE | rt::abi::signals::PEER_CLOSED,
+                    u64::MAX,
+                );
+                let (mut msg, mut got) = ([0u8; 9], [0u64; 2]);
+                let r =
+                    rt::sys::channel_read(rt::BOOTSTRAP, msg.as_mut_ptr(), 9, got.as_mut_ptr(), 2);
+                if r.status != 0 {
+                    return 100;
+                }
+                if msg[0] == b'F' && r.a2 == 2 {
+                    fs = rt::fs::Fs::with_stream(got[0], got[1]);
+                    continue;
+                }
+                if msg[0] == b'W' && r.a1 == 9 {
+                    let n = u64::from_le_bytes(msg[1..9].try_into().unwrap_or([0; 8])) as usize;
+                    let t0 = rt::sys::clock_get();
+                    let mut buf = alloc::vec![0u8; 64 * 1024];
+                    let mut off = 0usize;
+                    let mut status = 0i32;
+                    while off < n {
+                        let k = (n - off).min(buf.len());
+                        for (j, b) in buf[..k].iter_mut().enumerate() {
+                            let i = off + j;
+                            *b = (i * 13 + i / 251) as u8;
+                        }
+                        if let Err(e) = fs.write_all(off as u64, &buf[..k]) {
+                            status = match e {
+                                rt::fs::FsError::Status(s) => s,
+                                _ => -1,
+                            };
+                            break;
+                        }
+                        off += k;
+                    }
+                    let answer = status.to_le_bytes();
+                    rt::sys::channel_write(rt::BOOTSTRAP, answer.as_ptr(), 4, core::ptr::null(), 0);
+                    let ms = (rt::sys::clock_get() - t0).to_le_bytes();
+                    rt::sys::channel_write(rt::BOOTSTRAP, ms.as_ptr(), 8, core::ptr::null(), 0);
+                }
             }
         }
         5 => {
