@@ -219,6 +219,8 @@ pub trait Vmos {
 /// what is there, V1: a RESERVE VMO is mapped only over committed pages); every byte of the committed pages at or past `len` is zero.
 pub struct PagedFile<H> {
     vmo: Option<H>,
+    /// The file's lenders (STR17): the Files of its VMO that the server answers duplicates of, and the connections counted at each.
+    lenders: Lenders<H>,
     /// A handle to the VMO has been handed out (`share`): it is kept (a client's mapping must stay the file) while the file lives.
     shared: bool,
     /// Streams can be made over the VMO (`PagedStore::open_stream`): its grants are asked of this server's pager and its maker is claimed.
@@ -227,7 +229,114 @@ pub struct PagedFile<H> {
     granted: bool,
 }
 
+/// The lenders of a file (STR17): up to two Files of its VMO that the server keeps for as long as a connection needs them, a **read** lender and a **write** lender (index 0 and
+/// 1). An `OPEN` or a `CLONE` answers a duplicate of the lender of the connection's kind, so that an open makes no object of the server's: the lender is made at the first open of
+/// its kind and closed when the last connection counted at it has ended. This is the state only: a lender is a handle the server's code makes (`put`) and closes (what `unlend`
+/// gives back); nothing here allocates.
+///
+/// `made` is the count of lenders made since the last time the file had no holder outside (`reset_made`): the account of the file is charged for each (`Fs::set_hold_cost`), because
+/// the kernel counts objects and a client that keeps a duplicate keeps its lender's object alive after the server has closed its handle, so the number of objects the server made
+/// for the file is not the number it holds.
+pub struct Lenders<H> {
+    handle: [Option<H>; 2],
+    count: [u32; 2],
+    made: u32,
+}
+
+impl<H> Lenders<H> {
+    pub const fn new() -> Lenders<H> {
+        Lenders {
+            handle: [None, None],
+            count: [0, 0],
+            made: 0,
+        }
+    }
+
+    fn at(write: bool) -> usize {
+        usize::from(write)
+    }
+
+    /// The server's handle to the read (`write` false) or write lender, if it has one.
+    pub fn handle(&self, write: bool) -> Option<&H> {
+        self.handle[Self::at(write)].as_ref()
+    }
+
+    /// The connections counted at the lender.
+    pub fn count(&self, write: bool) -> u32 {
+        self.count[Self::at(write)]
+    }
+
+    /// The lenders made since the last `reset_made`.
+    pub fn made(&self) -> u32 {
+        self.made
+    }
+
+    /// Does the file keep a lender now?
+    pub fn any(&self) -> bool {
+        self.handle.iter().any(Option::is_some)
+    }
+
+    /// A new lender `h` (the kind has none: a lender is put once and closed before the next), with no connection counted at it yet.
+    pub fn put(&mut self, write: bool, h: H) {
+        let i = Self::at(write);
+        debug_assert!(self.handle[i].is_none() && self.count[i] == 0);
+        self.handle[i] = Some(h);
+        self.made += 1;
+    }
+
+    /// A connection is counted at the lender (which exists).
+    pub fn lend(&mut self, write: bool) {
+        let i = Self::at(write);
+        debug_assert!(self.handle[i].is_some());
+        self.count[i] += 1;
+    }
+
+    /// A connection counted at the lender has ended: the count falls, and the lender's handle is given back for the server to close when it was the last.
+    pub fn unlend(&mut self, write: bool) -> Option<H> {
+        let i = Self::at(write);
+        debug_assert!(self.count[i] > 0);
+        self.count[i] = self.count[i].saturating_sub(1);
+        if self.count[i] == 0 {
+            self.handle[i].take()
+        } else {
+            None
+        }
+    }
+
+    /// Take back the lender made and not counted by anybody (an open that made it failed after): `unlend` for a count that was never raised.
+    pub fn drop_unused(&mut self, write: bool) -> Option<H> {
+        let i = Self::at(write);
+        if self.count[i] == 0 {
+            self.made = self.made.saturating_sub(1);
+            self.handle[i].take()
+        } else {
+            None
+        }
+    }
+
+    /// Every old lender is gone (the last holder outside has left): the account's charge for them is returned.
+    pub fn reset_made(&mut self) {
+        self.made = 0;
+    }
+}
+
+impl<H> Default for Lenders<H> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<H> PagedFile<H> {
+    /// The file's lenders (STR17).
+    pub fn lenders(&self) -> &Lenders<H> {
+        &self.lenders
+    }
+
+    /// The file's lenders, to change.
+    pub fn lenders_mut(&mut self) -> &mut Lenders<H> {
+        &mut self.lenders
+    }
+
     /// Has the file's VMO a pager for its growth and a maker (can streams be made over it)?
     pub fn is_streamed(&self) -> bool {
         self.streamed
@@ -314,6 +423,7 @@ impl<V: Vmos> Store for PagedStore<V> {
     fn new_file(&mut self) -> PagedFile<V::Vmo> {
         PagedFile {
             vmo: None,
+            lenders: Lenders::new(),
             shared: false,
             streamed: false,
             granted: false,
@@ -365,6 +475,10 @@ impl<V: Vmos> Store for PagedStore<V> {
     }
 
     fn discard(&mut self, f: PagedFile<V::Vmo>, _len: usize) {
+        // (the lenders first: they are Files of the VMO, and a node is let go only when none is kept (STR17), but a file whose last connection went mid-way keeps none to leak)
+        for h in f.lenders.handle.into_iter().flatten() {
+            self.vmos.close(h);
+        }
         if let Some(v) = f.vmo {
             self.vmos.close(v);
         }

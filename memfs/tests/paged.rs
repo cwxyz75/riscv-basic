@@ -431,3 +431,54 @@ fn a_file_grown_by_messages_has_its_content_size_from_its_creation_and_then_stre
     fs.set_size(f, 9500).unwrap();
     check_paged_invariants(&fs, "grown over a stored byte");
 }
+
+/// STR17: a file's lenders are kept in its own record: made at the first open of their kind, counted by the connections, closed when the last count goes, and
+/// whatever a node still keeps goes with it. `made` is what the account is charged for until the file's next NO_HOLDERS.
+#[test]
+fn a_files_lenders_are_counted_closed_at_zero_and_discarded_with_the_node() {
+    use memfs::Vmos;
+    let mut fs = paged_fs();
+    let f = file(&mut fs, b"f");
+    fs.open_file(f, |st, file, len| st.open_stream(file, len, 77).map(|_| ()))
+        .unwrap();
+    // (the fake's handles stand for the Files the server makes: one more of its objects each)
+    let make = |fs: &mut PagedFs| fs.store_mut().vmos.create(4096, 0).unwrap();
+    let (r, w) = (make(&mut fs), make(&mut fs));
+    assert_eq!(fs.store().vmos.live(), 3);
+    {
+        let l = fs.file_record_mut(f).unwrap().lenders_mut();
+        assert!(!l.any());
+        l.put(false, r);
+        l.lend(false);
+        l.lend(false);
+        l.put(true, w);
+        l.lend(true);
+        assert_eq!((l.count(false), l.count(true), l.made()), (2, 1, 2));
+        assert_eq!(l.handle(false), Some(&r));
+        // a count that falls but not to 0 keeps the lender
+        assert_eq!(l.unlend(false), None);
+        assert_eq!(l.handle(false), Some(&r));
+        // the last gives the handle back for the server to close, and the lender is gone
+        assert_eq!(l.unlend(false), Some(r));
+        assert_eq!(l.handle(false), None);
+        assert_eq!(
+            (l.count(false), l.made()),
+            (0, 2),
+            "made counts until the reset"
+        );
+        l.reset_made();
+        assert_eq!(l.made(), 0);
+        // a lender made and never counted is taken back whole
+        let r2 = 99;
+        l.put(false, r2);
+        assert_eq!(l.made(), 1);
+        assert_eq!(l.drop_unused(false), Some(r2));
+        assert_eq!(l.made(), 0);
+        // one that has a connection is not
+        assert_eq!(l.drop_unused(true), None);
+    }
+    fs.store_mut().vmos.close(r);
+    // the node goes with the lender it still keeps: nothing is leaked
+    fs.unlink(ROOT, b"f").unwrap();
+    assert_eq!(fs.store().vmos.live(), 0);
+}

@@ -18,9 +18,10 @@
 //! ```
 //!
 //! **A file is rendered once, at its open (STR12, OD394).** `OPEN` (and `CLONE`) of a file renders its text, writes it into a VMO of its own with the text's
-//! length as its content size, and replies with a read-only **stream** over a view of it: the client reads, seeks and asks the size through the stream, so a file read
-//! in pieces is one moment's rendering, and `READ` and `GETSIZE` are not messages this server answers. The VMO is charged to the opener's account (`held_bytes`,
-//! rounded up to the pages it takes) and goes, and the charge with it, when the kernel says nothing outside holds it (`NO_HOLDERS`). `FSTAT` says the size of the
+//! length as its content size, and replies with a **File** of it (READ, INSPECT, TRANSFER; STR17): the client makes its read-only stream from it, in its own job, and reads,
+//! seeks and asks the size through the stream, so a file read in pieces is one moment's rendering, and `READ` and `GETSIZE` are not messages this server answers. The VMO and its File are
+//! this server's, per open by nature (a rendering is made for each open), and are charged to the opener's account (`held_bytes`, rounded up to the pages the VMO takes, and the File's
+//! object) and go, and the charge with it, when the kernel says nothing outside holds it (`NO_HOLDERS`). `FSTAT` says the size of the
 //! rendering the connection was opened on; `STAT` by path says 0 and renders nothing, as Linux's `/proc` does.
 //!
 //! The shell sends, on the control channel, `A<pid:u32 LE><arguments NUL-separated>` with a duplicate of the process handle,
@@ -57,6 +58,8 @@ const PAGE_KB: u64 = 4;
 /// Port keys of the snapshots' VMOs, bound for NO_HOLDERS: the tag with the snapshot's number in the low bits (the top bit set, as every key that is no connection's, and bit 61: `CTL_KEY`, `MEMD_KEY` and `ENTRY_KEY` have none of these together).
 const SNAP_KEY: u64 = 1 << 63 | 1 << 61;
 const PAGE: usize = 4096;
+/// What the File of a rendering is charged to the opener's account beside the VMO's pages (`held_bytes`, STR17): the one more object of this server's job that an open makes.
+const FILE_OBJECT_BYTES: usize = 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PidFile {
@@ -451,7 +454,7 @@ impl Procd {
         self.send_with(rq, txid, st, a, payload, None)
     }
 
-    /// `send`, with a handle for the client (a stream): closed here if the reply cannot be made.
+    /// `send`, with a handle for the client (a File): closed here if the reply cannot be made.
     fn send_with(
         &mut self,
         rq: Req,
@@ -520,16 +523,17 @@ impl Procd {
         }
     }
 
-    /// The rendering of `target`, made once for a connection `account` opens: written into a VMO, charged to `account`, and given as a read-only stream over a view
-    /// of it. The length and the stream. A shortage (heap, the account's `held_bytes`, the machine) is a plain failure with nothing left behind.
+    /// The rendering of `target`, made once for a connection `account` opens: written into a VMO, charged to `account`, and given as a File of it with READ, INSPECT and TRANSFER, from which the
+    /// client makes its read-only stream in its own job (STR17). The File is made at open, so it is counted from its making: the level of NO_HOLDERS is down before the reply, and a reader can never
+    /// meet a freed rendering. The length, the File and the rendering's id. A shortage (heap, the account's `held_bytes`, the machine) is a plain failure with nothing left behind.
     fn snapshot(&mut self, target: Node, account: AccountId) -> Result<(u64, u64, u64), i32> {
         let nomem = rt::abi::status::Status::NoMemory.code();
         let Some(text) = self.render(target) else {
             return Err(nomem);
         };
         let len = text.len();
-        // (a VMO has at least a page, and the account pays for the pages the file takes)
-        let bytes = len.div_ceil(PAGE).max(1) * PAGE;
+        // (a VMO has at least a page, and the account pays for the pages the file takes and for the File that lends them: the one object of this server's job besides the VMO's)
+        let bytes = len.div_ceil(PAGE).max(1) * PAGE + FILE_OBJECT_BYTES;
         let charged = u32::try_from(bytes).map_err(|_| nomem)?;
         self.snaps.reserve(1).map_err(|_| nomem)?;
         let mut charge = self.core.accounts().charge_held(account, charged);
@@ -543,7 +547,7 @@ impl Procd {
             Err(svc::Refuse::NoMemory) => return Err(nomem),
             Err(_) => return Err(status::BAD_REQUEST),
         }
-        match self.make_snapshot(&text, bytes) {
+        match self.make_snapshot(&text) {
             Ok((vmo, stream)) => {
                 let id = self.next_snap;
                 self.next_snap += 1;
@@ -558,7 +562,7 @@ impl Procd {
                         },
                     )
                     .reserved();
-                // (bound last: the level of NO_HOLDERS is down while the stream holds the file, and the report comes once, when its last holder leaves)
+                // (bound last: the level of NO_HOLDERS is down while the File lives, from its making, and the report comes once, when its last holder leaves)
                 let b = sys::port_bind_flags(
                     self.core.port(),
                     vmo,
@@ -582,9 +586,10 @@ impl Procd {
         }
     }
 
-    /// A VMO of `bytes` holding `text` with its length as the content size, and a read-only stream over a view of it: the VMO's maker handle and the stream.
-    fn make_snapshot(&mut self, text: &[u8], bytes: usize) -> Result<(u64, u64), i32> {
+    /// A VMO holding `text` with its length as the content size, and a File of it that reads: the VMO's maker handle and the File (READ, INSPECT, TRANSFER).
+    fn make_snapshot(&mut self, text: &[u8]) -> Result<(u64, u64), i32> {
         use rt::abi::rights::Rights;
+        let bytes = text.len().div_ceil(PAGE).max(1) * PAGE;
         let made = sys::vmo_create_bytes(bytes as u64, 0, 0);
         if made.status != 0 {
             return Err(made.status);
@@ -615,16 +620,15 @@ impl Procd {
             sys::handle_close(vmo);
             Err(st)
         };
-        let view = sys::file_create(vmo, u64::from(Rights::READ.0 | Rights::INSPECT.0), 0);
-        if view.status != 0 {
-            return fail(view.status);
+        let file = sys::file_create(
+            vmo,
+            u64::from(Rights::READ.0 | Rights::INSPECT.0 | Rights::TRANSFER.0),
+            0,
+        );
+        if file.status != 0 {
+            return fail(file.status);
         }
-        let st = sys::stream_create(view.a1 as u64, rt::abi::stream::READ, 0, 0);
-        sys::handle_close(view.a1 as u64);
-        if st.status != 0 {
-            return fail(st.status);
-        }
-        Ok((vmo, st.a1 as u64))
+        Ok((vmo, file.a1 as u64))
     }
 
     /// Admit an entry for `pid` with the process handle `h`: a pid already known, a heap without room for it and a handle the port cannot
@@ -906,7 +910,7 @@ impl Procd {
                         }
                     }
                     Err(e) => {
-                        // (the stream goes with the reply that is not sent: its last holder leaving frees the rendering)
+                        // (the File goes with the reply that is not sent: its last holder leaving frees the rendering)
                         close_handle(stream);
                         sys::handle_close(ep);
                         return self.send(rq, txid, refused(e), 0, &[]);

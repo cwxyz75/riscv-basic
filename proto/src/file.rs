@@ -67,8 +67,9 @@ pub mod flags {
     /// Do not follow a symlink that is the last component of the path (`OPEN`, `STAT`): act on the link itself (`lstat`,
     /// `O_NOFOLLOW`). Symlinks in the middle of a path are never followed by a server (see `status::SYMLINK`).
     pub const NOFOLLOW: u16 = 16;
-    /// `OPEN` and `CLONE` of a regular file (STR9): the stream the reply carries has the APPEND flag (`O_APPEND`: every write is made at the file's end, as one piece), and
-    /// the server that sends none ignores it (its client appends by `op::APPEND`). Needs WRITE on the open, else `BAD_REQUEST`.
+    /// `OPEN` and `CLONE` of a regular file (STR9, STR17): the stream the client makes from the handle the reply carries has the APPEND flag (`O_APPEND`: every write is made at the file's end,
+    /// as one piece), and the server that sends none ignores it (its client appends by `op::APPEND`). **The flag is the stream's, and the client sets it** when it makes the stream: the server
+    /// only checks that the open has WRITE, else `BAD_REQUEST`.
     pub const APPEND: u16 = 32;
     pub const ALL: u16 = 63;
 }
@@ -85,6 +86,11 @@ pub mod registry {
 
 /// Operations.
 pub mod op {
+    /// **What the reply of `OPEN` and `CLONE` carries (STR17, S4-SPEC amendment of 2026-12-21).** For a regular file whose server stores its data, one handle: a **File** (a duplicate of the
+    /// file's lender, which the server keeps per file) with READ if the connection has READ and WRITE if it has WRITE, and MAP, INSPECT, DUPLICATE and TRANSFER. A file of the boot image has a File
+    /// with READ only. The **client makes its stream from it, in its own job** (`stream_create(file, flags, 0, 0)`, then closes the handle), so what an open makes is charged to the opener and the
+    /// server spends a handle duplicate. A directory, the root of an account and a connection with neither READ nor WRITE carry none, and a server with no stored data (`devd`) sends none: its
+    /// client reads and writes by message. `GETVMO` answers a duplicate of the same lender.
     pub const OPEN: u16 = 1;
     pub const CLONE: u16 = 2;
     /// Like `CLONE`, but the new connection is the root of a **new account** with the limits in the request

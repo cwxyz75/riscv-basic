@@ -2110,11 +2110,8 @@ pub fn stdio_for_child(fd: c_int) -> Option<(u64, Option<alloc::string::String>,
             ))
         }
         Entry::File(f) if f.stream != 0 => {
-            let c = conn(f.ch).clone_conn(f.rights()).ok()?;
-            // (the clone of a file with a stream comes with a stream of its own; the child is given this file's, whose offset it shares)
-            if c.stream != 0 {
-                rt::sys::handle_close(c.stream);
-            }
+            let c = conn(f.ch).clone_conn_bare(f.rights()).ok()?;
+            // (the clone is the connection only, with no stream made for it; the child is given this file's stream, whose offset it shares)
             let d = rt::sys::handle_duplicate(f.stream, Rights::SAME.0);
             if d.status != 0 {
                 rt::sys::handle_close(c.ch);
@@ -2124,10 +2121,7 @@ pub fn stdio_for_child(fd: c_int) -> Option<(u64, Option<alloc::string::String>,
             Some((c.ch, Some(alloc::format!("file:{mode}:0")), d.a1 as u64))
         }
         Entry::File(f) => {
-            let c = conn(f.ch).clone_conn(f.rights()).ok()?;
-            if c.stream != 0 {
-                rt::sys::handle_close(c.stream);
-            }
+            let c = conn(f.ch).clone_conn_bare(f.rights()).ok()?;
             let mode =
                 u8::from(f.readable) << 1 | u8::from(f.writable) << 2 | u8::from(f.writable) << 3;
             if f.writable {
@@ -2587,12 +2581,9 @@ pub fn map_source(fd: c_int, shared: bool) -> Result<MapSource, c_int> {
         Ok((vmo, off, len)) => {
             let mut sync = 0;
             if shared && writable {
-                match conn(f.ch).clone_conn(rights::READ) {
+                match conn(f.ch).clone_conn_bare(rights::READ) {
                     Ok(c) => {
                         sync = c.ch;
-                        if c.stream != 0 {
-                            rt::sys::handle_close(c.stream);
-                        }
                     }
                     Err(s) => {
                         rt::sys::handle_close(vmo);

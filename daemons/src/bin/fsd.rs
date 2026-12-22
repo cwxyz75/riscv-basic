@@ -57,6 +57,7 @@ use doofs::cache::{Cache, OpError, PagerError, Pages, PAGE};
 use doofs::{AttrType, Fs, FsError, NodeId, Term, ROOT};
 use falloc::OrAbort;
 use fileserver::Backend as FileBackend;
+use fileserver::Lent;
 use fsfmt::{DevError, Device, BLOCK};
 use memfs::{Error, Kind};
 use proto::file::{self, op, rights as pr, status, FileState};
@@ -1408,7 +1409,7 @@ impl FileBackend for Volume {
         }
     }
 
-    fn get_vmo(&mut self, node: NodeId, conn_rights: u32) -> Result<(u64, u64), i32> {
+    fn get_vmo(&mut self, node: NodeId, conn_rights: u32, _lent: Lent) -> Result<(u64, u64), i32> {
         // A regular file has a VMO (the page cache, T316); a directory or a symlink has no bytes to map.
         let len = match (self.fs.kind(node), self.fs.size(node)) {
             (Ok(Kind::File), Ok(len)) => len,
