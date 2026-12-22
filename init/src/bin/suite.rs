@@ -63080,13 +63080,24 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
     // T388: a debugger's write of FP state to this thread, in a job with no room left, allocates and charges nothing (its state was paid for with it)
     let mut fpw = [0u64; 33];
     fpw[1] = 0x1234_5678;
-    ensure_eq!(
-        st(sys::thread_write_state(
+    // (the thread is made in a stopped process and has not run: it is stopped and parked once it is suspended and has parked at its first entry, which the
+    // writes wait for)
+    let _ = sys::thread_suspend(t);
+    let mut wrote = None;
+    for _ in 0..200 {
+        wrote = st(sys::thread_write_state(
             t,
             FPK,
             fpw.as_ptr() as *const u8,
-            264
-        )),
+            264,
+        ));
+        if wrote != Some(S::BadState) {
+            break;
+        }
+        nap(5)?;
+    }
+    ensure_eq!(
+        wrote,
         Some(S::Ok),
         "FP state written to a thread of a job at its limit"
     );
