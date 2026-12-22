@@ -1305,3 +1305,12 @@ It adds to sections 3.5, 4.3 and 4.4, and replaces the sentences it names.
      "Handles it gives to clients are **views**, made by `vmo_create_view`, and those do" becomes "What it gives to clients are **Files**, made by `file_create`, and writes through those do". Item 7: "view"
      becomes "File".
    - The amendment of 2026-12-19 (the code-creation policy): "PRIVATE child" includes a private copy.
+
+## Amendment 2026-12-21 (fifth): a snapshot of a private copy of a file (OD446) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-21** ("Approve the drafts"), on the text in `docs/records/spec-drafts-2026-12-21.md` (OD447). The approval covers that text and no other. An agent may not amend a spec without it.
+
+It adds to section 4.3's SNAPSHOT child.
+
+1. A SNAPSHOT of a private copy of a file fixes the pages the copy has written. A page neither has written is still the file's, and follows it, for both. This holds whether or not a pager supplies the file.
+2. It is made by `process_clone_region` only, for `fork`. A SNAPSHOT of a pager's own VMO is refused, as before.

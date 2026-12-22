@@ -615,7 +615,13 @@ static int privatecut(const char *dir) {
     }
     char c;
     read(top[0], &c, 1);
-    if (ftruncate(fd, 4096) != 0) return 6;
+    if (ftruncate(fd, 4096) != 0) { /* a memory file with mappings does not shrink (an ordinary VMO with children, SYSCALLS vmo_set_size): the cut is the disk file's to show */
+        kill(p, SIGKILL);
+        wait_code(p);
+        close(fd);
+        unlink(path);
+        return 77;
+    }
     if (ftruncate(fd, 4 * 4096) != 0) return 7;
     if (m[0] != 'A' || m[4096] != 'P') return 8;
     if (m[2 * 4096] != 0 || m[3 * 4096 + 77] != 0) return 9;

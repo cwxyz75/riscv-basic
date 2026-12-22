@@ -60773,10 +60773,10 @@ fn fork_with_a_private_file_mapping() -> Outcome {
 /// (every page read first); what each wrote stays its own and what neither wrote reads zeros after the growth, in both. On /tmp and on a disk file.
 fn a_cut_under_a_forked_private_mapping() -> Outcome {
     let code = ctest_fork_case(b"privatecut", u64::MAX)?;
-    ensure_eq!(
-        code,
-        0,
-        "ctest fork privatecut on /tmp exits 0 (5: the fork was refused, 8/9: the parent's pages after the cut, 100 plus a code: the child's check; 10: the child's write reached us; -1001: a fault)"
+    // (77: the memory file server's file does not shrink while it is mapped, as for any VMO with children: nothing under the fork to cut there, and the disk file's run below is the test)
+    ensure!(
+        code == 0 || code == 77,
+        "ctest fork privatecut on /tmp exits 0 or 77 (got {code}) (5: the fork was refused, 8/9: the parent's pages after the cut, 100 plus a code: the child's check; 10: the child's write reached us; -1001: a fault)"
     );
     ctest_cases_on_fsd("forkcut", b"fork", &[b"privatecut"])
 }
