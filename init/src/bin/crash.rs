@@ -490,7 +490,18 @@ pub fn app_main() -> i32 {
             }
             let me = rt::sys::process_self().a1 as u64;
             const BASE: usize = 0x560_0000;
-            if rt::sys::process_map(me, h[0], BASE as u64, 0, 16 * 4096, 3).status != 0 {
+            // (STR21: the VMO is a pager's, and this reader means to wait for the pager)
+            if rt::sys::process_map(
+                me,
+                h[0],
+                BASE as u64,
+                0,
+                16 * 4096,
+                3 | rt::abi::map_flags::MAY_WAIT,
+            )
+            .status
+                != 0
+            {
                 return -2;
             }
             // SAFETY: the 16 pages are mapped read-write in this process; the read waits for the pager to supply page 3.

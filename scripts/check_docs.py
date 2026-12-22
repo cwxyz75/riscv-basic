@@ -1458,7 +1458,7 @@ def no_retry_self_test():
 # with that ticket.) A use not on the list fails the docs check.
 MAY_WAIT_USES = {
     "libc/src/compat.rs": "`mmap` of a file maps a File (a copy of it for a private mapping): the program asked for the file's memory, and a touch that waits for the file's server is its own wait",
-    "init/src/bin/crash.rs": "`file_mapper`, the test program a File is handed to: a client mapping its own copy of a File, to be killed or have its server die under it",
+    "init/src/bin/crash.rs": "the suite's test programs: `file_mapper` (a client mapping a File it was handed) and the MM9 pager reader (maps a pager's VMO and touches it to wait for the pager): each is a client that means to wait",
 }
 MAY_WAIT_SCANNED = ("daemons", "libc", "rt", "svc", "init/src/bin")
 # the suite and the stream tests are the kernel's tests: they map Files and pagers' VMOs on purpose, in the process that runs them
