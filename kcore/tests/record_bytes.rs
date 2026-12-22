@@ -453,8 +453,10 @@ fn a_threads_fp_and_vector_state_pay_for_what_they_hold() {
         let mut states: Vec<Box<FpThread>> = Vec::with_capacity(n as usize);
         let h0 = held();
         for _ in 0..n {
-            let mut t = Box::new(FpThread::new());
-            assert!(t.enable_with(&tokens, FpRegs::ZERO));
+            let mut t = Box::new(FpThread::with_spare(
+                kcore::fbox::FBox::try_new(FpRegs::ZERO).unwrap(),
+            ));
+            assert!(t.enable_spare(&tokens));
             states.push(t);
         }
         let heap = held() - h0;
@@ -468,8 +470,10 @@ fn a_threads_fp_and_vector_state_pay_for_what_they_hold() {
             let mut states: Vec<Box<VecThread>> = Vec::with_capacity(n as usize);
             let h0 = held();
             for _ in 0..n {
-                let mut t = Box::new(VecThread::new());
-                assert!(t.enable_with(&tokens, VecRegs::zero(vlenb)));
+                let mut t = Box::new(VecThread::with_spare(
+                    kcore::fbox::FBox::try_new(VecRegs::zero(vlenb)).unwrap(),
+                ));
+                assert!(t.enable_spare(&tokens));
                 states.push(t);
             }
             let heap = held() - h0;

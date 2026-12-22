@@ -284,47 +284,6 @@ impl<R> UnitThread<R> {
     pub fn regs(&self) -> Option<&R> {
         self.state.as_ref().map(|(r, _)| &**r)
     }
-
-    /// The first use of the unit: start from `zero`, a zeroed register file. Returns false if already enabled (then
-    /// an illegal instruction with the unit enabled is a real one).
-    pub fn enable_with(&mut self, tokens: &Tokens, zero: R) -> bool {
-        if self.state.is_some() {
-            return false;
-        }
-        let Ok(block) = FBox::try_new(zero) else {
-            return false;
-        };
-        self.state = Some((block, tokens.next()));
-        true
-    }
-}
-
-impl<R> UnitThread<R> {
-    /// Replace the saved registers (a debugger's write, EX1): the thread has state from now on, under a new token (so every hart that holds the
-    /// old copy reloads) and with no holder.
-    pub fn replace_regs(&mut self, tokens: &Tokens, regs: R) {
-        if let Ok(block) = FBox::try_new(regs) {
-            self.state = Some((block, tokens.next()));
-            self.holder = None;
-        }
-    }
-}
-
-impl UnitThread<FpRegs> {
-    /// `replace_regs` with the registers written in their box by `fill` (from zeros): no copy of the register file on the caller's stack (KT13).
-    pub fn replace_regs_with(&mut self, tokens: &Tokens, fill: impl FnOnce(&mut FpRegs)) {
-        let Ok(mut regs) = FBox::try_new(FpRegs::ZERO) else {
-            return;
-        };
-        fill(&mut regs);
-        self.state = Some((regs, tokens.next()));
-        self.holder = None;
-    }
-
-    /// The first FP use: start from a zeroed register file.
-    pub fn enable(&mut self, tokens: &Tokens) -> bool {
-        self.enable_with(tokens, FpRegs::ZERO)
-    }
 }
 
 /// One hart's FP bookkeeping: the token of the state its registers currently hold (0: none known). Written by its own hart only.

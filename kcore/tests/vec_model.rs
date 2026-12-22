@@ -57,12 +57,17 @@ impl StateUnit for Unit {
     }
 }
 
+/// A thread record with its spare block made, as the kernel makes it with the thread (T388).
+fn fresh(vlenb: usize) -> VecThread {
+    VecThread::with_spare(kcore::fbox::FBox::try_new(VecRegs::zero(vlenb)).unwrap())
+}
+
 fn run_model(seed: u64, harts: usize, threads: usize, steps: usize, vlenb: usize) -> (u32, u32) {
     let mut rng = Rng(seed);
     let tokens = Tokens::new();
     let mut units: Vec<Unit> = (0..harts).map(|_| Unit::new(&mut rng, vlenb)).collect();
     let mut hs: Vec<FpHart> = (0..harts).map(|_| FpHart::new()).collect();
-    let mut ts: Vec<VecThread> = (0..threads).map(|_| VecThread::new()).collect();
+    let mut ts: Vec<VecThread> = (0..threads).map(|_| fresh(vlenb)).collect();
     let mut want: Vec<Option<VecRegs>> = vec![None; threads];
     for _ in 0..steps {
         let t = rng.below(threads as u64) as usize;
@@ -84,11 +89,8 @@ fn run_model(seed: u64, harts: usize, threads: usize, steps: usize, vlenb: usize
         }
         let mut dirty = false;
         if want[t].is_none() && rng.below(3) == 0 {
-            assert!(ts[t].enable_with(&tokens, VecRegs::zero(vlenb)));
-            assert!(
-                !ts[t].enable_with(&tokens, VecRegs::zero(vlenb)),
-                "a second enable is refused"
-            );
+            assert!(ts[t].enable_spare(&tokens));
+            assert!(!ts[t].enable_spare(&tokens), "a second enable is refused");
             want[t] = Some(VecRegs::zero(vlenb));
             let vs = hs[h].return_to_user(&ts[t], &mut units[h]);
             assert_eq!(vs, Fs::Clean);
@@ -153,8 +155,8 @@ fn a_hart_that_already_holds_the_vector_state_does_not_reload_it() {
     let tokens = Tokens::new();
     let mut unit = Unit::new(&mut rng, 16);
     let mut hart = FpHart::new();
-    let mut t = VecThread::new();
-    t.enable_with(&tokens, VecRegs::zero(16));
+    let mut t = fresh(16);
+    t.enable_spare(&tokens);
     assert_eq!(hart.return_to_user(&t, &mut unit), Fs::Clean);
     assert_eq!(unit.loads, 1);
     assert!(hart.trap_entry(&mut t, false, &tokens, &mut unit));
@@ -172,7 +174,7 @@ fn dirty_vector_state_for_a_thread_that_never_enabled_it_is_a_bug_and_is_reporte
     let mut rng = Rng(9);
     let tokens = Tokens::new();
     let mut unit = Unit::new(&mut rng, 16);
-    let mut t = VecThread::new();
+    let mut t = fresh(16);
     assert!(!FpHart::new().trap_entry(&mut t, true, &tokens, &mut unit));
 }
 

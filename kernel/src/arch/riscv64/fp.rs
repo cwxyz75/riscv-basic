@@ -701,6 +701,8 @@ fn fp_first_use(frame: &mut TrapFrame) -> bool {
         return false;
     };
     if !rec.enable_spare(&TOKENS) {
+        // (a spare always has its block: nothing to do but keep the record, to be freed with the thread's others, not under this lock)
+        g.fp_spare = Some(rec);
         return false;
     }
     let t = g.fp.insert(rec);
@@ -730,6 +732,7 @@ fn vec_first_use(frame: &mut TrapFrame) -> bool {
         return false;
     };
     if !rec.enable_spare(&VTOKENS) {
+        g.vec_spare = Some(rec);
         return false;
     }
     let t = g.vec.insert(rec);

@@ -1457,19 +1457,8 @@ pub fn spawn_boot_clocked(
     entry: fn(usize),
     arg: usize,
     clock: kcore::cpuclock::ClockTag,
-    mut part: Option<kcore::fbox::FBox<ksys::UserPart>>,
+    part: Option<kcore::fbox::FBox<ksys::UserPart>>,
 ) -> Tid {
-    // (T388: the first thread's register-state records, as `spawn_prepared` puts in a spawned thread's; boot, so no room is a failure to start, as in the loader)
-    if let Some(p) = part.as_deref_mut() {
-        let spares = crate::fp::make_spares();
-        assert!(
-            spares.is_some(),
-            "boot: no memory for the first thread's register state"
-        );
-        if let Some(spares) = spares {
-            p.set_spares(spares.fp, spares.vec);
-        }
-    }
     let mut thread = new_boot_kthread(kind, name, entry, arg);
     if part.is_some() {
         USER_PARTS.fetch_add(1, Ordering::AcqRel);
