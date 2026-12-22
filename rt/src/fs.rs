@@ -279,7 +279,7 @@ pub struct Fs {
 /// make room (`MAKE_ROOM`) when the refusal says that it can help, and writes again. **One `Room` for each write call**; a program never sees the request.
 ///
 /// * the server's own budget refused it (`BUDGET`): `MAKE_ROOM` with why BUDGET, then write again. It goes on while the server answers that bytes are allowed or were written back (each pass of
-///   it moved the server's dirty data on), and stops with the status when nothing was written back and nothing is allowed, **or when two rounds in a row wrote nothing back and the write was refused again
+///   it moved the server's dirty data on), and stops with the status when nothing was written back and nothing is allowed, **or when `ROOM_IDLE_ROUNDS` (16) rounds in a row wrote nothing back and the write was refused again
 ///   (a server that says "allowed" and grants nothing is not believed for ever)**;
 /// * the job's limit refused it (`QUOTA`) with the kernel's `a2` 1 (writing back could help): `MAKE_ROOM` with why QUOTA **once**, then write again. A second QUOTA, or one with `a2` 0, is the program's;
 /// * a stream with no connection to ask on (`ch` 0), and every other status, is the program's.
@@ -291,6 +291,9 @@ pub struct Room {
     /// Rounds in a row that the server answered and wrote nothing back (S-5: the write that followed each was refused again, or `after` would not have been asked again).
     idle: u32,
 }
+
+/// The rounds of `MAKE_ROOM` in a row, for one write, that may write nothing back before the refusal is the answer (a server that allows and writes nothing is not believed for ever).
+pub const ROOM_IDLE_ROUNDS: u32 = 16;
 
 /// What this process's [`Room`]s have done (STR10; the tests read it, and so can a program that wants to know): writes refused for the server's budget (`BUDGET`) or the job's limit (`QUOTA`) that
 /// moved nothing, `MAKE_ROOM` requests made, and the milliseconds spent waiting in them.
@@ -386,10 +389,11 @@ impl Room {
         // (an interrupted request is INTERRUPTED with its kept call's id, as for every call of this library: `Fs::resume` takes it; nothing interrupts one until SGN2 (OD454))
         let a = a?;
         // (BUDGET goes on only while the server moved something: bytes allowed, or bytes written back; a QUOTA that was asked gets its one write again whatever the answer)
-        // (a server that says "allowed" and writes nothing, round after round, while the write is refused again, is not to be believed for ever: two rounds in a row that moved nothing end it, and the
-        // write's own status is the answer, S-5)
+        // (a server that says "allowed" and writes nothing, round after round, while the write is refused again, is not to be believed for ever: `ROOM_IDLE_ROUNDS` rounds in a row that moved nothing end it, and the
+        // write's own status is the answer, S-5; **not two**: with another writer at the same server, a round's grant may be taken back as a spare by that writer's request before this one writes, and written 0 is then no sign of a liar: two writers of 200 pages through a limit of 128 got BUDGET back under that bound)
         self.idle = if a.written == 0 { self.idle + 1 } else { 0 };
-        Ok(why == file::room::QUOTA || ((a.allowed > 0 || a.written > 0) && self.idle < 2))
+        Ok(why == file::room::QUOTA
+            || ((a.allowed > 0 || a.written > 0) && self.idle < ROOM_IDLE_ROUNDS))
     }
 }
 
