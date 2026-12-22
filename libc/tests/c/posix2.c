@@ -478,20 +478,26 @@ int memlimit_test(void) {
    are whole beside it), and reads every byte back. */
 static unsigned char big_at(long i) { return (unsigned char)(i * 7 + i / 4096 + 1); }
 
+/* (the buffers are the heap's, not the program's: a static one of 1.25 MiB is in every fork of every other `ctest` run, `a_fork_bomb_stops_at_the_allowance`) */
 static int big_reads_back(int fd, long from, long n, long head) {
-    static unsigned char in[64 * 1024];
-    for (long at = 0; at < n; at += (long)sizeof in) {
-        long k = n - at < (long)sizeof in ? n - at : (long)sizeof in;
-        if (pread(fd, in, (size_t)k, from + at) != k) return 0;
-        for (long i = 0; i < k; i++)
-            if (in[i] != big_at(at + i + head)) return 0;
+    enum { PIECE = 64 * 1024 };
+    unsigned char *in = malloc(PIECE);
+    if (!in) return 0;
+    int ok = 1;
+    for (long at = 0; at < n && ok; at += PIECE) {
+        long k = n - at < PIECE ? n - at : PIECE;
+        if (pread(fd, in, (size_t)k, from + at) != k) ok = 0;
+        for (long i = 0; ok && i < k; i++)
+            if (in[i] != big_at(at + i + head)) ok = 0;
     }
-    return 1;
+    free(in);
+    return ok;
 }
 
 int bigwrite_test(void) {
     enum { N = 1280 * 1024 };
-    static unsigned char out[N];
+    unsigned char *out = malloc(N);
+    if (!out) return 1;
     for (long i = 0; i < N; i++) out[i] = big_at(i);
     int fd = open("/tmp/big-pwrite", O_RDWR | O_CREAT | O_TRUNC, 0644);
     struct stat st;
@@ -513,6 +519,7 @@ int bigwrite_test(void) {
     CHECK(pread(fd, tail, 4, N + 4) == 4 && memcmp(tail, "tail", 4) == 0, "the last one is at the end");
     close(fd);
     unlink("/tmp/big-append");
+    free(out);
     printf("bigwrite: %d failures\n", failures);
     return failures;
 }
