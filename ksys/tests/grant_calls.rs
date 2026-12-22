@@ -487,8 +487,9 @@ fn a_budget_refusal_ends_the_call_that_joined_a_fault_and_the_fault_is_asked_aga
     assert_eq!(pager_leftovers(&mut w.env).0, 0);
 }
 
-/// A fault is never ended by a refusal for the budget (B-2): a fault alone whose request said fault stays and nothing is asked again; a key a call made and a fault joined, whose call left before the
-/// refusal, is asked again once as a fault; and a key a call made and a fault joined is asked again as a fault when the call is refused. Every other status still ends every waiter.
+/// A fault is never ended by a refusal for the budget (B-2): a fault alone whose request said fault stays and nothing is asked again; a call that joins that fault's key (the request is written again with
+/// word 0) and a fault that joins after it: the refusal ends the call and asks for the page again as a fault's, once; a second refusal, of that request, ends nothing; every other status ends every waiter.
+/// (A call that **left** before the refusal, and the full batch, are in `kcore/tests/pager_grant_word.rs`: the interrupt of a wait is not driven at this level.)
 #[test]
 fn a_fault_is_never_ended_by_a_budget_refusal_and_is_asked_again_only_when_the_last_request_said_call(
 ) {
@@ -507,7 +508,7 @@ fn a_fault_is_never_ended_by_a_budget_refusal_and_is_asked_again_only_when_the_l
         w.requests().is_empty(),
         "nothing is asked again: a server that refuses a fault loops nothing"
     );
-    // (a call made the key, a fault joined it)
+    // (fault 30 made the key and still waits; call 31 joins it, so the request is written again with word 0; fault 32 joins after)
     w.wait_for_grant_as(31, id, at.grant_need(), false).unwrap();
     assert_eq!(w.requests(), vec![[KEY, 0, PAGE, GRANT, 0]]);
     w.wait_for_grant_as(32, id, at.grant_need(), true).unwrap();

@@ -157,6 +157,7 @@ fn the_last_word_of_every_key_a_call_waits_on_is_0_over_400000_random_steps() {
         let mut held_dead = false;
         let mut tid = 0u64;
         let mut log: Vec<String> = vec![];
+        let mut refused: HashSet<(u64, u64)> = HashSet::new();
         let keys = [(1u64, 0u64), (1, 1), (2, 0), (2, 1)];
         for step in 0..100_000 {
             match next(100) {
@@ -176,6 +177,7 @@ fn the_last_word_of_every_key_a_call_waits_on_is_0_over_400000_random_steps() {
                         steps_with_join_while_sending += 1;
                     }
                     if !fault {
+                        refused.remove(&key);
                         *calls_seen.entry(key).or_default() += 1;
                     }
                     pager::link(&mut w, id);
@@ -264,10 +266,68 @@ fn the_last_word_of_every_key_a_call_waits_on_is_0_over_400000_random_steps() {
                         );
                     }
                     log.push(format!("{step} end_calls {key:?}..{end}"));
+                    for k in keys
+                        .iter()
+                        .filter(|k| k.0 == key.0 && k.1 >= key.1 && k.1 < end)
+                    {
+                        let f = linked.iter().any(|l| l.2 == *k && l.1 && w.linked(l.0));
+                        let c = linked.iter().any(|l| l.2 == *k && !l.1 && w.linked(l.0));
+                        assert!(!c, "a call left after end_calls");
+                        if f {
+                            refused.insert(*k);
+                        }
+                    }
                 }
                 92..=93 => {
                     let mut out = [pager::Woken::default(); pager::BATCH];
                     while pager::end_all(&mut w, 1, &mut out) == pager::BATCH {}
+                }
+                97 => {
+                    // (a full batch: more calls than one hold of `end_calls_pages` ends, on one key, with a fault that joins in the middle; then the refusal, looped as the caller does)
+                    let key = keys[next(4) as usize];
+                    let n = pager::BATCH as u64 + 2 + next(8);
+                    let fault_at = next(n);
+                    for i in 0..n {
+                        let fault = i == fault_at;
+                        tid += 1;
+                        let id = if fault {
+                            w.make_fault(tid, vmo(key.0), key.1)
+                        } else {
+                            w.make(tid, vmo(key.0), key.1)
+                        };
+                        if !linked.iter().any(|l| l.2 == key && w.linked(l.0)) {
+                            births += 1;
+                        }
+                        if !fault {
+                            refused.remove(&key);
+                            *calls_seen.entry(key).or_default() += 1;
+                        }
+                        pager::link(&mut w, id);
+                        linked.push((id, fault, key));
+                    }
+                    log.push(format!("{step} link {n} on {key:?}, a fault at {fault_at}"));
+                    let mut rounds = 0;
+                    loop {
+                        let mut out = [pager::Woken::default(); pager::BATCH];
+                        let (_, more) =
+                            pager::end_calls_pages(&mut w, (key.0, key.1, key.1 + 1), 22, &mut out);
+                        rounds += 1;
+                        if !more {
+                            break;
+                        }
+                    }
+                    assert!(
+                        rounds >= 2,
+                        "{n} calls fill a batch and the caller is told to go on"
+                    );
+                    assert!(
+                        !linked.iter().any(|l| l.2 == key && !l.1 && w.linked(l.0)),
+                        "seed {seed:#x} step {step}: a call is left after the last batch\n{}",
+                        log[log.len().saturating_sub(40)..].join("\n")
+                    );
+                    if linked.iter().any(|l| l.2 == key && l.1 && w.linked(l.0)) {
+                        refused.insert(key);
+                    }
                 }
                 _ => {
                     // (a quiescent point: the claim is finished, everything unsent is written; then the check)
@@ -283,6 +343,9 @@ fn the_last_word_of_every_key_a_call_waits_on_is_0_over_400000_random_steps() {
                         last.insert(k, fault);
                         *writes.entry(k).or_default() += 1;
                         resends += u64::from(writes[&k] == 2);
+                    }
+                    for k in &refused {
+                        assert_eq!(last.get(k), Some(&true), "seed {seed:#x} step {step}: refused fault-only key {k:?} last word not 1\n{}", log[log.len().saturating_sub(60)..].join("\n"));
                     }
                     for &(id, fault, key) in &linked {
                         if w.linked(id) && !fault {
@@ -304,6 +367,7 @@ fn the_last_word_of_every_key_a_call_waits_on_is_0_over_400000_random_steps() {
             last.retain(|k, _| live.contains(k));
             writes.retain(|k, _| live.contains(k));
             calls_seen.retain(|k, _| live.contains(k));
+            refused.retain(|k| live.contains(k));
             for (k, n) in &writes {
                 let bound = 1 + 2 * calls_seen.get(k).copied().unwrap_or(0);
                 assert!(*n <= bound, "seed {seed:#x} step {step}: the request of {k:?} was written {n} times in one life (bound {bound})\n{}", log[log.len().saturating_sub(90)..].join("\n"));

@@ -1165,7 +1165,7 @@ pub fn end_pages<W: Waiters + ?Sized>(
 /// * the last request written said call (word 0) and nothing is unsent: the key is asked again, as a fault's, **once** (the request is unsent now; written with 1, the next refusal finds it said fault);
 /// * a request is being written with 0: [`ASK_AGAIN`] is set, and the writer's [`claim_done`] writes it again.
 ///
-/// **Bounded**: a request is written again only for a key whose last written word was 0, and a key's word becomes 0 only when a call joins it; so a key sees at most two writes for each call that waited
+/// **Bounded**: a request is written again only for a key whose last written word was 0, and a key's word becomes 0 only when a call is written for it (a call that joins a key a fault made, a call that makes the key, or the request handed over to a call at the head: each is a call that waited, `c` below); so a key sees at most two writes for each call that waited
 /// on it plus its first. O(log n + waiters visited): the waiters of the keys in range.
 pub fn end_calls_pages<W: Waiters + ?Sized>(
     w: &mut W,
