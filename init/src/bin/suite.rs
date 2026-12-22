@@ -69553,6 +69553,11 @@ fn many_processes_and_the_calls_that_once_locked_every_space() -> Outcome {
         "a page in transit is not dirty"
     );
     // a store through a mapping after the begin: the walk took write away from every mapper, so it faults, and the page is dirty again
+    // (STR22: a pager's VMO is a file: the page is in transit, so the store waits for a fresh grant, which a pager that answers nothing gives beforehand)
+    ok(
+        sys::pager_grant(pager, pv, 0, 4096),
+        "grant the page again for the store",
+    )?;
     // SAFETY: `mine_pv` is this process's read-write mapping of the pager's page, which is committed (supplied above).
     unsafe { core::ptr::write_volatile(mine_pv as *mut u8, 0x42) };
     ensure_eq!(
