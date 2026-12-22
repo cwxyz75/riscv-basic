@@ -519,12 +519,28 @@ impl Fs {
 
     /// A new connection to the same node with equal or fewer `rights`.
     pub fn clone_conn(&mut self, rights: u32) -> Result<Fs, FsError> {
+        self.clone_conn_with(rights, true)
+    }
+
+    /// Like `clone_conn`, for a caller that wants the connection only (its `stream` is 0): the handle the reply carries is closed, no stream is made, so a process at its object
+    /// limit is not newly refused for a stream it would close at once.
+    pub fn clone_conn_bare(&mut self, rights: u32) -> Result<Fs, FsError> {
+        self.clone_conn_with(rights, false)
+    }
+
+    fn clone_conn_with(&mut self, rights: u32, streamed: bool) -> Result<Fs, FsError> {
         let c = sys::channel_create();
         if c.status != 0 {
             return Err(c.status.into());
         }
         let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
         match self.call(file::op::CLONE, 0, rights, 0, 0, &[], Some(theirs)) {
+            Ok(a) if a.status == 0 && !streamed => {
+                if let Some(h) = a.handle {
+                    sys::handle_close(h);
+                }
+                Ok(Fs::with_stream(mine, 0))
+            }
             Ok(a) if a.status == 0 => match Self::stream_of(a.handle, rights, false) {
                 Ok(stream) => Ok(Fs::with_stream(mine, stream)),
                 Err(e) => {

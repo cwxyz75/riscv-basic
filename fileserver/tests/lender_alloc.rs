@@ -9,11 +9,23 @@ use proto::file::{op, rights as pr};
 #[global_allocator]
 static A: failalloc::Failing = failalloc::Failing;
 
-fn encode(op: u16, rights: u32, path: &str) -> Vec<u8> {
+/// What goes wrong after the lender is counted (the allocation sweep reaches the handler's own allocations only: the model's connection table is exempt from it).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Late {
+    /// Nothing but the sweep.
+    No,
+    /// The connection cannot be made: the server's heap (`NoMemory`) or the account's room (`Quota`).
+    AddNoMemory,
+    AddQuota,
+    /// An open with TRUNCATE whose `set_size` fails, after the connection is made.
+    SetSize,
+}
+
+fn encode(op: u16, flags: u16, rights: u32, path: &str) -> Vec<u8> {
     proto::file::Request {
         txid: 3,
         op,
-        flags: 0,
+        flags,
         rights,
         a: 0,
         b: 0,
@@ -34,15 +46,26 @@ fn world() -> Fixture {
 
 /// One `OPEN` (or `CLONE`) of `file` with `rights` with the `n`-th allocation of the handler refused (and all after it, with `persist`); the outcome is checked against the
 /// state: a refused open made no connection and no count, and an answered one made the connection and exactly one count at the lender its rights name.
-fn run(n: usize, persist: bool, clone: bool, rights: u32) -> (usize, bool) {
+fn run(n: usize, persist: bool, clone: bool, rights: u32, late: Late) -> (usize, bool, u32) {
     let mut f = world();
     let node = f.srv.link.conn(f.file_rw).unwrap().node;
     let from = if clone { f.file_rw } else { f.root };
-    let msg = if clone {
-        encode(op::CLONE, rights, "")
+    let flags = if late == Late::SetSize {
+        proto::file::flags::TRUNCATE
     } else {
-        encode(op::OPEN, rights, "file")
+        0
     };
+    let msg = if clone {
+        encode(op::CLONE, 0, rights, "")
+    } else {
+        encode(op::OPEN, flags, rights, "file")
+    };
+    match late {
+        Late::AddNoMemory => f.srv.link.add_refusal = Some(svc::Refuse::NoMemory),
+        Late::AddQuota => f.srv.link.add_refusal = Some(svc::Refuse::Quota),
+        Late::SetSize => f.srv.backend.set_size_refusal = Some(proto::file::status::NO_SPACE),
+        Late::No => {}
+    }
     let ch = f.channel();
     let before: Vec<u64> = f.srv.link.conns.keys().copied().collect();
     f.srv.link.replies.clear();
@@ -75,6 +98,20 @@ fn run(n: usize, persist: bool, clone: bool, rights: u32) -> (usize, bool) {
         (1, 0)
     };
     let ok = matches!(answered, Some((0, Some(_))));
+    if late != Late::No {
+        // the refusal is the one the test made: a plain status, no handle and no connection, and nothing counted (a TRUNCATE open that fails after its connection ends it)
+        assert!(
+            matches!(answered, Some((st, None)) if st != 0),
+            "{late:?}: a plain status, n = {n}, got {answered:?}"
+        );
+        assert!(fresh.is_empty(), "{late:?}: no connection, n = {n}");
+        assert_eq!(f.srv.backend.lent_counts(node), (0, 0), "{late:?}: n = {n}");
+        assert_eq!(
+            f.srv.backend.lenders_made, f.srv.backend.lenders_closed,
+            "{late:?}: the lenders made are the lenders closed, n = {n}"
+        );
+        return (made, false, f.srv.backend.lenders_made);
+    }
     if ok {
         assert_eq!(fresh.len(), 1, "n = {n}");
     }
@@ -118,11 +155,12 @@ fn run(n: usize, persist: bool, clone: bool, rights: u32) -> (usize, bool) {
         "n = {n}: the lenders made are the lenders closed"
     );
     assert_eq!(f.srv.backend.lent_counts(node), (0, 0), "n = {n}");
-    (made, ok)
+    (made, ok, f.srv.backend.lenders_made)
 }
 
 #[test]
 fn every_refused_allocation_of_an_open_is_a_plain_status_with_the_counts_balanced() {
+    let mut refused_after_a_lender = 0;
     for clone in [false, true] {
         for rights in [pr::READ, pr::READ | pr::WRITE] {
             let mut refused = 0;
@@ -130,9 +168,10 @@ fn every_refused_allocation_of_an_open_is_a_plain_status_with_the_counts_balance
             loop {
                 let mut reached = false;
                 for persist in [false, true] {
-                    let (made, ok) = run(n, persist, clone, rights);
+                    let (made, ok, lenders) = run(n, persist, clone, rights, Late::No);
                     reached |= made >= n;
                     refused += usize::from(!ok);
+                    refused_after_a_lender += usize::from(!ok && lenders > 0);
                 }
                 if !reached {
                     break;
@@ -145,4 +184,31 @@ fn every_refused_allocation_of_an_open_is_a_plain_status_with_the_counts_balance
             );
         }
     }
+    assert!(
+        refused_after_a_lender > 0,
+        "the sweep refused an open after its lender was counted"
+    );
+}
+
+/// The connection cannot be made after the backend counted it at a lender (`NoMemory` or `Quota` from the transport), and a truncate that fails after the connection is made:
+/// the lender's count is given back in each, for `OPEN` and for `CLONE`, for both lenders.
+#[test]
+fn an_open_refused_after_its_lender_was_counted_gives_the_count_back() {
+    for clone in [false, true] {
+        for rights in [pr::READ, pr::READ | pr::WRITE] {
+            for late in [Late::AddNoMemory, Late::AddQuota] {
+                let (_, ok, lenders) = run(usize::MAX, false, clone, rights, late);
+                assert!(!ok && lenders > 0, "{late:?}: a lender was made and let go");
+            }
+        }
+    }
+    // (a CLONE names its node and has no path: TRUNCATE applies to an OPEN only)
+    let (_, ok, lenders) = run(
+        usize::MAX,
+        false,
+        false,
+        pr::READ | pr::WRITE,
+        Late::SetSize,
+    );
+    assert!(!ok && lenders > 0, "a failed truncate gives its count back");
 }

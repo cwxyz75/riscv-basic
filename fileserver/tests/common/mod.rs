@@ -44,6 +44,8 @@ pub struct Model {
     pub parked_keys: BTreeSet<u64>,
     pub last_key: u64,
     next_key: u64,
+    /// Refuse the next `try_add_conn` with this (the connection cannot be made: the server's heap or the account's room).
+    pub add_refusal: Option<Refuse>,
 }
 
 impl Model {
@@ -62,6 +64,7 @@ impl Model {
             parked_keys: BTreeSet::new(),
             last_key: 0,
             next_key: 1,
+            add_refusal: None,
         }
     }
 }
@@ -103,6 +106,9 @@ impl Transport<Conn<u32, ()>> for Model {
     ) -> Result<u64, Refuse> {
         if ch >= BAD_CHANNEL {
             return Err(Refuse::Invalid);
+        }
+        if let Some(r) = self.add_refusal.take() {
+            return Err(r);
         }
         self.accounts.charge_conn(account)?;
         let key = self.next_key;
@@ -228,6 +234,8 @@ pub struct MemBackend {
     pub lenders_closed: u32,
     /// Refuse an `open_data` that would make a new lender with this status (the server's job at its limit).
     pub lender_refusal: Option<i32>,
+    /// Refuse the next `set_size` with this status (a truncate that fails after the connection is made).
+    pub set_size_refusal: Option<i32>,
 }
 
 /// The first handle number `open_data` hands out (a made-up number: the model has no kernel).
@@ -253,6 +261,7 @@ impl MemBackend {
             lenders_made: 0,
             lenders_closed: 0,
             lender_refusal: None,
+            set_size_refusal: None,
         }
     }
 
@@ -507,6 +516,9 @@ impl Backend for MemBackend {
 
     fn set_size(&mut self, node: u32, size: u64) -> Result<(), i32> {
         self.live()?;
+        if let Some(st) = self.set_size_refusal.take() {
+            return Err(st);
+        }
         self.fs.set_size(node, size).map_err(|e| err_status(e, 0))
     }
 

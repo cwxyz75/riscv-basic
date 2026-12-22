@@ -800,6 +800,7 @@ impl Tree {
             Some(f) => f.lenders_mut().put(write, h),
             None => {
                 sys::handle_close(h);
+                undo(self);
                 return Err(status::BAD_REQUEST);
             }
         }

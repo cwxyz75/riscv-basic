@@ -154,6 +154,11 @@ fn opens(p: &prog::Prog) -> i32 {
         .ok()
         .and_then(|c| c.parse().ok())
         .unwrap_or(0);
+    // a name that begins `t:` is opened with TRUNCATE (the server's part of an open that is then refused its stream is seen in the file's size)
+    let (name, flags) = match name.strip_prefix(b"t:") {
+        Some(n) => (n, proto::file::flags::TRUNCATE),
+        None => (name, 0),
+    };
     let want = if mode == b"rw" {
         rights::READ | rights::WRITE
     } else {
@@ -177,7 +182,7 @@ fn opens(p: &prog::Prog) -> i32 {
         if streams.len() >= count {
             break 0;
         }
-        match dir.open(name, 0, want) {
+        match dir.open(name, flags, want) {
             Ok(f) => {
                 streams.push(f.stream);
                 sys::handle_close(f.ch);

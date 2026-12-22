@@ -38102,6 +38102,8 @@ fn an_open_is_charged_to_the_openers_job() -> Outcome {
         let (mobjects, mkb) = (job_use(mj, R::Objects)?.0, job_use(mj, R::KernelBytes)?.0);
         let (n, refused) = opens_probe_go(&p)?;
         ensure_eq!((n, refused), (OPENS, 0), "{what}: every open was served");
+        // (the server's end of the last connection is charged to the client until memfsd takes the close: the figure is waited for, not read once)
+        usage_settles(cj, R::Objects, objects + OPENS as u64, 10_000)?;
         let (objects2, kb2) = (job_use(cj, R::Objects)?.0, job_use(cj, R::KernelBytes)?.0);
         ensure_eq!(
             objects2 - objects,
@@ -38112,6 +38114,8 @@ fn an_open_is_charged_to_the_openers_job() -> Outcome {
             kb2 > kb && (kb2 - kb) % OPENS as u64 == 0,
             "{what}: and its kernel bytes rose by the same stream each time ({kb} to {kb2})"
         );
+        usage_settles(mj, R::Objects, mobjects, 10_000)?;
+        usage_settles(mj, R::KernelBytes, mkb, 10_000)?;
         ensure_eq!(
             (job_use(mj, R::Objects)?.0, job_use(mj, R::KernelBytes)?.0),
             (mobjects, mkb),
@@ -38161,6 +38165,8 @@ fn a_client_at_its_job_limit_cannot_make_a_server_spend_by_opening() -> Outcome 
         refused == S::Quota.code() || refused == S::NoMemory.code(),
         "by its own job's refusal of the stream: {refused}"
     );
+    usage_settles(mj, R::Objects, before.0, 10_000)?;
+    usage_settles(mj, R::KernelBytes, before.1, 10_000)?;
     ensure_eq!(
         (job_use(mj, R::Objects)?.0, job_use(mj, R::KernelBytes)?.0),
         before,
@@ -38198,23 +38204,22 @@ fn a_server_out_of_memory_still_answers_open() -> Outcome {
         .open(b"a", 0, prt::READ | prt::WRITE)
         .map_err(|e| msg_e(e, line!()))?;
     ensure!(again.stream != 0, "an open whose lender exists is served");
-    let read_only = tmp.open(b"a", 0, prt::READ);
-    // (a is held by a writer's lender only: its read lender needs a new object, and is refused plainly)
-    match read_only {
-        Ok(f) => f.close(),
-        Err(e) => ensure!(
-            [S::Quota.code(), S::NoMemory.code(), pst::QUOTA].contains(&e.status()),
-            "a plain refusal for room: {}",
-            e.status()
-        ),
-    }
-    match tmp.open(b"b", 0, prt::READ | prt::WRITE) {
-        Ok(f) => f.close(),
-        Err(e) => ensure!(
-            [S::Quota.code(), S::NoMemory.code(), pst::QUOTA].contains(&e.status()),
-            "an open that needs a new lender is refused plainly: {}",
-            e.status()
-        ),
+    // (a has a write lender only: a read-only open needs a new lender, made from the server's own job, which takes no more objects; b has none)
+    for (what, name, rights) in [
+        ("a read-only open of a", &b"a"[..], prt::READ),
+        ("a writable open of b", &b"b"[..], prt::READ | prt::WRITE),
+    ] {
+        match tmp.open(name, 0, rights) {
+            Ok(f) => {
+                f.close();
+                return Err(msg_at(line!()));
+            }
+            Err(e) => ensure!(
+                [S::Quota.code(), S::NoMemory.code(), pst::QUOTA].contains(&e.status()),
+                "{what} that needs a new lender is refused with a plain status: {}",
+                e.status()
+            ),
+        }
     }
     ensure!(tmp.stat(b"a").is_ok(), "memfsd answers the next request");
     ensure!(
@@ -38316,11 +38321,16 @@ fn a_writable_open_counts_a_writer_before_the_client_makes_its_stream() -> Outco
         rt::abi::info::kind::FILE,
         "the handle is a File"
     );
-    // a read-only open of a file nobody writes counts no writer, and the stream made from the duplicate is the client's own
+    // a read-only open of the same file is answered from the read lender: one more holder, and no more writers than the file had
     let (c2, h2) = raw_open(&mut tmp, b"w", 0, prt::READ).map_err(|e| msg_e(e, line!()))?;
     let h2 = h2.ok_or_else(|| msg_at(line!()))?;
     let r = sys::file_record(h2).map_err(|r| detail_of("FILE topic", r))?;
-    ensure!(r.outside >= 1, "the read lender is a holder");
+    ensure!(
+        r.outside >= 2,
+        "the read lender is a holder of its own ({})",
+        r.outside
+    );
+    ensure_eq!(r.write_out, i.write_out, "and not a writer");
     for x in [c, c2, h, h2] {
         sys::handle_close(x);
     }
@@ -38350,6 +38360,8 @@ fn an_unlinked_file_opened_and_not_yet_streamed_keeps_its_data() -> Outcome {
     sys::handle_close(c);
     // (memfsd has taken the close when the account's room is all there again)
     account_room_is(&mut tmp, room)?;
+    // (what this shows is that the duplicate is a File over the file's VMO, which the bytes live in whatever the server does with its node; that the server also keeps the node,
+    // and the file's charge, while the duplicate lives is `a_kept_handle_keeps_an_unlinked_file_held_and_charged`)
     let s = rt::fs::stream_from_reply(h, prt::READ, false).map_err(|e| msg_e(e, line!()))?;
     let mut g = Fs::with_stream(0, s);
     let got = g.read_all().map_err(|e| msg_e(e, line!()))?;
@@ -38416,31 +38428,46 @@ fn a_kept_handle_keeps_an_unlinked_file_held_and_charged() -> Outcome {
 fn an_open_whose_stream_is_refused_leaves_the_server_balanced() -> Outcome {
     let rootj = root_job()?;
     let (_p, mut root, bi) = start_memfsd()?;
+    // room for the file (a chunk, and the grant a writer's lender asks for) and the lenders' charges (a smaller figure would make the server's own QUOTA of the open, not the client's refusal of its stream)
     let mut acct = root
-        .account(16, 32, 64 * 1024, 1536, RW_DIR)
+        .account(16, 32, 64 * 1024, 32 * 1024 + 2048, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
     let mut tmp = acct
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
-    let f = tmp
+    let mut f = tmp
         .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
         .map_err(|e| msg_e(e, line!()))?;
-    let room = account_room(&mut tmp)?;
-    // a second duplicate, taken before: it reads the file's writers through the open that fails
-    let (c0, d2) =
-        raw_open(&mut tmp, b"f", 0, prt::READ | prt::WRITE).map_err(|e| msg_e(e, line!()))?;
+    f.write_all(0, b"data").map_err(|e| msg_e(e, line!()))?;
+    f.close();
+    // a READ duplicate, kept: the file's holders and writers are read through it. With the writer's connection closed the file has no writer (the write lender goes at its last connection).
+    let (c0, d2) = raw_open(&mut tmp, b"f", 0, prt::READ).map_err(|e| msg_e(e, line!()))?;
     let d2 = d2.ok_or_else(|| msg_at(line!()))?;
     sys::handle_close(c0);
+    let room = account_room(&mut tmp)?;
+    let writers_are = |want: u64| -> Outcome {
+        let until = sys::clock_get() + 20_000;
+        loop {
+            let w = sys::file_record(d2)
+                .map_err(|r| detail_of("FILE topic", r))?
+                .write_out;
+            if w == want {
+                return Ok(());
+            }
+            ensure!(
+                sys::clock_get() < until,
+                "the file has {w} writers, wanted {want}: the server has not taken the closes"
+            );
+            rt::io::nap(5);
+        }
+    };
+    writers_are(0)?;
     account_room_is(&mut tmp, room)?;
-    let writers = sys::file_record(d2)
-        .map_err(|r| detail_of("FILE topic", r))?
-        .write_out;
-    // the client: a child whose job is at its limit after the channel is made
+    // the client: a child whose job is at its limit after the channel is made (a channel is two objects, the stream the third)
     let cj = job(rootj, 1, 16, u64::MAX)?;
-    let p = start_opens_probe(bi, cj, &mut tmp, RW_DIR, "f", 5, "rw")?;
+    let p = start_opens_probe(bi, cj, &mut tmp, RW_DIR, "t:f", 5, "rw")?;
     let mut limits = OPEN_LIMITS;
-    // one object more than it holds: the channel of the open is made, the stream is not
-    limits[4] = job_use(cj, R::Objects)?.0 + 1;
+    limits[4] = job_use(cj, R::Objects)?.0 + 2;
     ensure_eq!(
         st(sys::job_set_limits(cj, &limits)),
         Some(S::Ok),
@@ -38453,16 +38480,15 @@ fn an_open_whose_stream_is_refused_leaves_the_server_balanced() -> Outcome {
         "the open fails with the kernel's refusal of the stream (rt says QUOTA; libc's errno_of says ENOMEM): {refused}"
     );
     end_opens_probe(p)?;
-    // the server is balanced: the connection is closed, and the lender's count with it
-    account_room_is(&mut tmp, room)?;
+    // the server saw the open and did its part (the TRUNCATE is made and stays so), so the refusal was of the stream and not of the channel
     ensure_eq!(
-        sys::file_record(d2)
-            .map_err(|r| detail_of("FILE topic", r))?
-            .write_out,
-        writers,
-        "the writers are what they were, once memfsd has taken the close"
+        tmp.stat(b"f").map_err(|e| msg_e(e, line!()))?.size,
+        0,
+        "the server took the open: the file was cut"
     );
-    f.close();
+    // the server is balanced: the connection is closed, the write lender's count with it, and the lender with its last connection
+    writers_are(0)?;
+    account_room_is(&mut tmp, room)?;
     sys::handle_close(d2);
     Ok(())
 }
@@ -38519,18 +38545,19 @@ fn a_duplicate_has_no_commit_resize_or_wait() -> Outcome {
         ("vmo_set_size", sys::vmo_set_size(h, 8192)),
         ("vmo_set_content_size", sys::vmo_set_content_size(h, 1)),
         ("vmo_create_maker", sys::vmo_create_maker(h, 0)),
-        (
-            "port_bind of NO_HOLDERS",
-            sys::port_bind(port, h, signals::NO_HOLDERS, 1),
-        ),
     ];
     for (what, r) in calls {
-        ensure!(
-            matches!(st(r), Some(S::WrongType) | Some(S::AccessDenied)),
-            "{what} on the duplicate is refused, got {:?}",
-            st(r)
+        ensure_eq!(
+            st(r),
+            Some(S::WrongType),
+            "{what} on the duplicate is a vmo_ call on a File"
         );
     }
+    ensure_eq!(
+        st(sys::port_bind(port, h, signals::NO_HOLDERS, 1)),
+        Some(S::AccessDenied),
+        "NO_HOLDERS is not a signal a duplicate carries (it has no WAIT)"
+    );
     // what a File takes is a stream of the client's own
     let s = ok(
         sys::stream_create(h, rt::abi::stream::READ | rt::abi::stream::WRITE, 0, 0),
