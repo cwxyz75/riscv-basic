@@ -543,7 +543,7 @@ pub fn sweep_epoch() -> u64 {
 }
 
 /// The kinds of kernel object a leak report counts, by [`kind_index`] (the last: a handle whose object is gone).
-const KIND_NAMES: [&str; 20] = [
+const KIND_NAMES: [&str; 21] = [
     "channel",
     "event",
     "vmo",
@@ -563,11 +563,12 @@ const KIND_NAMES: [&str; 20] = [
     "timer",
     "readreq",
     "stream",
+    "file",
     "gone",
 ];
 
 /// [`KIND_NAMES`]'s index for a handle whose object is gone.
-const KIND_GONE: usize = 19;
+const KIND_GONE: usize = 20;
 
 /// Run `f` over the registry and the process table with **no `OBJ0`**, interrupts off and inside an epoch read section (the rule on
 /// `ksys::ProcTable`): what the two diagnostic reports read. The stall report runs on a hart's idle loop, which takes no lock of the kernel's state for them

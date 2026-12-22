@@ -1046,8 +1046,12 @@ impl PortObj {
 pub enum KObj {
     Channel(Channel),
     Event(Event),
-    /// A memory object, by `VmoRef` (the id in the VMO store and the VMO's uid: OD415), and its flags (`vmo_obj`, STR7: a view, what it is counted as, the file's maker, the level NO_HOLDERS).
+    /// A memory object, by `VmoRef` (the id in the VMO store and the VMO's uid: OD415), and its flags (`vmo_obj`: the file's maker, the level NO_HOLDERS). **A VMO is memory** (STR20): its holder reads, writes,
+    /// maps and resizes it with the `vmo_` calls, as its rights allow.
     Vmo(crate::aspace::VmoRef, u8),
+    /// A **File** (STR20, OD445): what a file server lets others hold of a file's VMO, or a private copy of one (`file_copy`). A second object on the same VMO, with the flags of `file_obj` (what it is counted as, what it
+    /// can do, whether it is a copy). It is mapped, streamed, copied and read by request; every `vmo_` call on it is WRONG_TYPE.
+    File(crate::aspace::VmoRef, u8),
     Process(ProcessObj),
     Thread(ThreadObj),
     /// A thread's fault, offered to a handler (EX2).
@@ -1081,14 +1085,20 @@ pub enum KObj {
     Stream(StreamObj),
 }
 
-/// The flags of a VMO object (`KObj::Vmo`, STR7, OD396).
-pub mod vmo_obj {
-    /// Made by `vmo_create_view`: what it holds is outside the maker's (the file's `outside` counts it).
-    pub const VIEW: u8 = 1;
-    /// A view made with EXECUTE (counted in `exec_out`).
+/// The flags of a File object (`KObj::File`, STR20, OD445). The bits are disjoint from [`vmo_obj`]'s, so that the one release of an object's reference (`vmofam::release_vmo_object`) reads either kind's flags.
+pub mod file_obj {
+    /// Made by `file_create`: what it holds is outside the maker's (the file's `outside` counts it). A copy (`file_copy`) is not counted in its own file: it is counted, as a PRIVATE child, in the file it was made from.
+    pub const COUNTED: u8 = 1;
+    /// A File made with EXECUTE (counted in `exec_out`).
     pub const EXEC: u8 = 2;
-    /// A view made with WRITE (counted in `write_out`).
+    /// A File made with WRITE (counted in `write_out`).
     pub const WRITE: u8 = 4;
+    /// A private copy (`file_copy`): the FILE topic's COPY. Its writes are its holder's own, through a mapping only.
+    pub const COPY: u8 = 32;
+}
+
+/// The flags of a VMO object (`KObj::Vmo`, STR7, OD396): the file's maker, and its level.
+pub mod vmo_obj {
     /// The file's maker's object (`FileRec::server`): it carries the level NO_HOLDERS.
     pub const SERVER: u8 = 8;
     /// NO_HOLDERS is up (only on a SERVER object): the file's `outside` was 0 when it was last settled.
@@ -1096,22 +1106,25 @@ pub mod vmo_obj {
 }
 
 /// The body of a stream's object (STR1): the VMO it holds one reference on, and the key of its record in that VMO's file (`Vmos::stream_new`). The object's destruction
-/// ends the stream's waiters and takes the record out (`kernel::user::hold::stream_destroyed`) and gives the VMO reference back. `view` (STR7): made from a view, so the VMO's
-/// `outside` counts it (and `write_out` if it can write); its destruction gives the count back in the section that gives the reference back.
+/// ends the stream's waiters and takes the record out (`kernel::user::hold::stream_destroyed`) and gives the VMO reference back. `view` (STR7): made from a File that `file_create` made, so the VMO's
+/// `outside` counts it (and `write_out` if it can write); its destruction gives the count back in the section that gives the reference back. `file` (STR20): made from a **File** (a copy included), the side of the
+/// server's clients: its writes are bound by the server's grants (a stream made from a VMO handle is the server's own side: it asks no grant and raises the limit).
 #[derive(Debug, Clone, Copy)]
 pub struct StreamObj {
     pub vmo: crate::aspace::VmoRef,
     pub key: u64,
     pub view: bool,
     pub write: bool,
+    /// Made from a File (STR20): see above.
+    pub file: bool,
     /// The handle the stream was made from had COMMIT (STR18, item 11, OD445): a write through it may commit and charge the pages of a RESERVE VMO nobody has committed. A stream made without it cannot spend
-    /// the creator's quota (INVARIANTS V3), unless the file had a granter at the stream's making (`granted`: the server's grant bounds the write).
+    /// the creator's quota (INVARIANTS V3), unless it was made from a File of a file that had a granter (`granted`: the server's grant bounds the write).
     pub commit: bool,
     /// The handle the stream was made from had RESIZE (STR18, review item 1): a write through it may grow a RESIZABLE VMO that has no granter, which charges the VMO's creator for the pages it gains (as
-    /// `vmo_set_size` does). A stream made without it takes only the bytes that fit in the size the VMO has, unless the file has a granter (the server's grant bounds the growth).
+    /// `vmo_set_size` does). A stream made without it takes only the bytes that fit in the size the VMO has, unless it is made from a File of a file that has a granter (the server's grant bounds the growth).
     pub resize: bool,
-    /// The file had a granter when the stream was made (STR18, review item 2): only such a stream may commit a RESERVE VMO's pages without COMMIT, the server's grant bounding the write. A granter attached later
-    /// does not widen a stream that exists (a holder of RESIZE and WRITE can attach its own: STR20 narrows "has a granter" to a stream made from a File, the server's own handle).
+    /// The stream was made from a File of a file that had a granter at the time (STR18, review item 2; STR20 narrows it to a File): only such a stream may commit a RESERVE VMO's pages without COMMIT, the server's grant
+    /// bounding the write. A granter attached later does not widen a stream that exists, and a stream made from a VMO handle (whose holder with RESIZE and WRITE may attach a granter of its own) never has it.
     pub granted: bool,
 }
 
@@ -1147,6 +1160,7 @@ impl KObj {
             KObj::Timer(_) => 16,
             KObj::ReadRequest(_) => 17,
             KObj::Stream(_) => 18,
+            KObj::File(..) => 19,
         }
     }
 
@@ -1174,6 +1188,7 @@ impl KObj {
             KObj::Swap => kind::SWAP,
             KObj::ReadRequest(_) => kind::READ_REQUEST,
             KObj::Stream(_) => kind::STREAM,
+            KObj::File(..) => kind::FILE,
         }
     }
 }
@@ -1232,6 +1247,7 @@ impl Object for KObj {
         match self {
             KObj::Timer(_) => TimerRights::MASK.bits(),
             KObj::Vmo(..) => VmoRights::MASK.bits(),
+            KObj::File(..) => abi::rights::FileRights::MASK.bits(),
             KObj::Process(_) => ProcessRights::MASK.bits(),
             KObj::Job(_) => JobRights::MASK.bits(),
             KObj::IoDomain(_) => DomainRights::MASK.bits(),
@@ -1252,9 +1268,12 @@ impl Object for KObj {
     /// interrupt, a domain, an exception, a pager, a thread: the graveyard, a kill, a tracked list) or that the kernel holds for itself.
     fn hot_destroyable(&self) -> bool {
         match self {
-            KObj::Channel(_) | KObj::Socket(_) | KObj::Event(_) | KObj::Port(_) | KObj::Vmo(..) => {
-                true
-            }
+            KObj::Channel(_)
+            | KObj::Socket(_)
+            | KObj::Event(_)
+            | KObj::Port(_)
+            | KObj::Vmo(..)
+            | KObj::File(..) => true,
             KObj::Timer(t) => !t.timer.on_cpu_clock(),
             _ => false,
         }
@@ -1452,6 +1471,7 @@ impl Object for KObj {
         matches!(
             self,
             KObj::Vmo(..)
+                | KObj::File(..)
                 | KObj::Process(_)
                 | KObj::Job(_)
                 | KObj::Interrupt(_)
@@ -1491,7 +1511,7 @@ impl Object for KObj {
 
     fn record_bytes(&self) -> u64 {
         match self {
-            KObj::Vmo(..) => crate::job::VMO_RECORD_BYTES,
+            KObj::Vmo(..) | KObj::File(..) => crate::job::VMO_RECORD_BYTES,
             KObj::Stream(_) => crate::job::STREAM_RECORD_BYTES,
             // (KLIM1: the job's slot of the directory, twice over, and its place in its parent's list, charged with the job's object)
             KObj::Job(j) => job_record_bytes(j.id),
@@ -4326,6 +4346,7 @@ fn signal_word(o: &KObj, peer: Option<&KObj>) -> u32 {
             }
         }
         KObj::Stream(_)
+        | KObj::File(..)
         | KObj::Resource
         | KObj::Debug
         | KObj::Swap
@@ -6315,10 +6336,13 @@ pub fn vmo_object_create_with(
     rights: Rights,
     q: &mut Quota,
 ) -> Result<Handle, Status> {
-    vmo_object_create_flags(reg, table, (id, 0), rights, q)
+    create_room(reg, table, 1)?;
+    q.objects_with(reg, 1, crate::job::VMO_RECORD_BYTES, abi::deny::VMO)?;
+    let obj = q.make(reg, KObj::Vmo(id, 0));
+    Ok(table.insert(reg, obj, rights).expect("room was checked"))
 }
 
-/// [`vmo_object_create_with`] for an object with flags (`vmo_obj`: a view of STR7).
+/// A VMO object with exactly `flags` (`vmo_obj`) and a handle carrying `rights`: how a test makes every flag combination (a call makes an object with none: the maker's SERVER is set by the claim).
 #[allow(clippy::expect_used)] // INVARIANT: the table's room was checked at the top
 pub fn vmo_object_create_flags(
     reg: &mut Kobjs,
@@ -6331,6 +6355,32 @@ pub fn vmo_object_create_flags(
     q.objects_with(reg, 1, crate::job::VMO_RECORD_BYTES, abi::deny::VMO)?;
     let obj = q.make(reg, KObj::Vmo(id, flags));
     Ok(table.insert(reg, obj, rights).expect("room was checked"))
+}
+
+/// A File object over VMO `id` with `flags` (`file_obj`) and a handle carrying exactly `rights` (`file_create`, STR20): charged as one object and no page. The reference on the VMO is the caller's to have taken.
+#[allow(clippy::expect_used)] // INVARIANT: the table's room was checked at the top
+pub fn file_object_create(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    (id, flags): (crate::aspace::VmoRef, u8),
+    rights: Rights,
+    q: &mut Quota,
+) -> Result<Handle, Status> {
+    let obj = file_object_make(reg, table, (id, flags), q)?;
+    Ok(table.insert(reg, obj, rights).expect("room was kept"))
+}
+
+/// [`file_object_create`] in two steps, as [`vmo_object_make`] is for a VMO (`file_copy` finishes the copy in its family's section between the two): the object made and charged, with room kept in `table` for its
+/// handle ([`object_publish`]). Nothing is made on an error.
+pub fn file_object_make(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    (id, flags): (crate::aspace::VmoRef, u8),
+    q: &mut Quota,
+) -> Result<ObjId, Status> {
+    create_room(reg, table, 1)?;
+    q.objects_with(reg, 1, crate::job::VMO_RECORD_BYTES, abi::deny::VMO)?;
+    Ok(q.make(reg, KObj::File(id, flags)))
 }
 
 /// Job `id`'s one object (JBO1, OD336 (1)), made for a job that has none (`job_create`'s new job; the root job's is made once at boot with no handle,
@@ -7539,7 +7589,7 @@ pub fn vmo_of(
     )
 }
 
-/// [`vmo_of`], and the object's flags (`vmo_obj`): whether the handle names a view (STR7).
+/// [`vmo_of`], and the object's flags (`vmo_obj`).
 pub fn vmo_flags_of(
     reg: &Registry<KObj>,
     table: &dyn Lookup,
@@ -7559,7 +7609,88 @@ pub fn vmo_flags_of(
     )
 }
 
-/// [`vmo_of`], the object's id and its flags, and the handle's rights (STR7: the claim of a file's maker, `vmo_create_view`'s source).
+/// What a handle that names a VMO **or a File** holds (STR20): the VMO, the object's id and flags, the handle's rights, and which of the two it is.
+#[derive(Debug, Clone, Copy)]
+pub struct Held {
+    pub vmo: crate::aspace::VmoRef,
+    pub obj: ObjId,
+    /// The object's flags: `vmo_obj`'s for a VMO, `file_obj`'s for a File.
+    pub flags: u8,
+    pub rights: Rights,
+    pub file: bool,
+}
+
+impl Held {
+    /// A File that `file_create` made (counted in its file's `outside`), as opposed to a private copy or a VMO.
+    pub fn counted(&self) -> bool {
+        self.file && self.flags & file_obj::COUNTED != 0
+    }
+
+    /// A private copy of a File (`file_copy`).
+    pub fn copy(&self) -> bool {
+        self.file && self.flags & file_obj::COPY != 0
+    }
+}
+
+/// The VMO behind a handle that names a **VMO or a File**, with `need`: BAD_HANDLE, WRONG_TYPE (any other kind), then ACCESS_DENIED. The one resolver of the calls that take either (`process_map`, `stream_create`,
+/// `vmo_read_async`, STR20); every other call that takes a memory handle uses [`vmo_of`] and its kin, and answers WRONG_TYPE for a File.
+#[inline(never)]
+pub fn vmo_or_file_of(
+    reg: &Registry<KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+    need: Rights,
+) -> Result<Held, Status> {
+    let (r, held) = resolve_with_id(reg, table, h, None, Rights::NONE, |o, id| match o {
+        KObj::Vmo(v, f) => Ok((*v, id, *f, false)),
+        KObj::File(v, f) => Ok((*v, id, *f, true)),
+        _ => Err(Status::WrongType),
+    })?;
+    let (vmo, obj, flags, file) = held?;
+    if !r.rights.contains(need) {
+        return Err(Status::AccessDenied);
+    }
+    Ok(Held {
+        vmo,
+        obj,
+        flags,
+        rights: r.rights,
+        file,
+    })
+}
+
+/// The VMO behind a handle that names a **File** and nothing else, with `need`: BAD_HANDLE, WRONG_TYPE (a VMO included), ACCESS_DENIED. The object's id and flags and the handle's rights with it (`file_create`'s
+/// answer to a source that is a File is WRONG_TYPE, `file_copy`'s source).
+#[inline(never)]
+pub fn file_object_of(
+    reg: &Registry<KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+    need: Rights,
+) -> Result<Held, Status> {
+    let (r, held) =
+        resolve_with_id(
+            reg,
+            table,
+            h,
+            Some(abi::info::kind::FILE),
+            need,
+            |o, id| match o {
+                KObj::File(v, f) => Ok((*v, id, *f)),
+                _ => Err(Status::WrongType),
+            },
+        )?;
+    let (vmo, obj, flags) = held?;
+    Ok(Held {
+        vmo,
+        obj,
+        flags,
+        rights: r.rights,
+        file: true,
+    })
+}
+
+/// [`vmo_of`], the object's id and its flags, and the handle's rights (STR7: the claim of a file's maker, `file_create`'s source: a VMO and nothing else).
 pub fn vmo_object_of(
     reg: &Registry<KObj>,
     table: &dyn Lookup,

@@ -102,6 +102,13 @@ impl W {
     }
 }
 
+/// A write of a client of the file's server (STR20: a stream made from a File): the grants bind it. `FileAt::NEW` is the server's own side, which asks nobody and raises the limit.
+fn client() -> FileAt {
+    let mut at = FileAt::NEW;
+    at.set_view(true);
+    at
+}
+
 fn up(n: u64) -> u64 {
     n.div_ceil(PAGE) * PAGE
 }
@@ -184,11 +191,11 @@ fn a_write_inside_the_limit_asks_nobody_and_one_past_it_asks_for_the_rest_of_the
     let mut w = W::new(8, 100);
     assert_eq!(w.limit(), PAGE);
     // (inside: 100 + 900 bytes end at 1000, below the limit)
-    let mut at = FileAt::NEW;
+    let mut at = client();
     assert_eq!(w.write(None, &[5; 900], 0, &mut at), Ok((900, 100)));
     // (past: an append of 5000 bytes of which 3000 come later: the request is for [limit, 1000 + 5000 + 3000))
     let (content, size) = (w.content(), w.pages());
-    let mut at = FileAt::NEW;
+    let mut at = client();
     assert_eq!(
         w.write(None, &[6; 5000], 3000, &mut at),
         Err(VmoError::NeedGrant)
@@ -208,10 +215,32 @@ fn a_write_inside_the_limit_asks_nobody_and_one_past_it_asks_for_the_rest_of_the
     assert_eq!(w.content(), 6000);
 }
 
+/// STR20 (item 8): the server's own side (a stream made from a VMO handle: `FileAt::NEW`) asks nobody and raises the limit with what it writes; the same write from a client's side (a File) asks for the rest.
+/// The negative control is the client half: were the limit not raised, or the client let through, one of the two asserts fails.
+#[test]
+fn the_servers_own_write_asks_nobody_and_raises_the_limit() {
+    let mut w = W::new(8, 100);
+    assert_eq!(w.limit(), PAGE);
+    // the client's append of 6000 bytes is refused at the limit
+    let mut at = client();
+    assert_eq!(
+        w.write(None, &[1; 6000], 0, &mut at),
+        Err(VmoError::NeedGrant)
+    );
+    // the server's own goes through, and the limit follows it up to the page the content ends in
+    let mut at = FileAt::NEW;
+    assert_eq!(w.write(None, &[2; 6000], 0, &mut at), Ok((6000, 100)));
+    assert_eq!(w.content(), 6100);
+    assert_eq!(w.limit(), up(6100), "the limit rose with the write");
+    // so a client's write inside the new limit asks nobody
+    let mut at = client();
+    assert_eq!(w.write(None, &[3; 500], 0, &mut at), Ok((500, 6100)));
+}
+
 #[test]
 fn a_refused_write_takes_what_the_limit_holds_and_asks_no_more() {
     let mut w = W::new(8, 100);
-    let mut at = FileAt::NEW;
+    let mut at = client();
     // (an append of 6000 from 100: the limit is 4096)
     assert_eq!(
         w.write(None, &[9; 6000], 0, &mut at),
@@ -224,7 +253,7 @@ fn a_refused_write_takes_what_the_limit_holds_and_asks_no_more() {
     );
     assert_eq!(w.content(), PAGE);
     // (the next chunk finds not one byte that fits: the call's status is the pager's)
-    let mut at = FileAt::NEW;
+    let mut at = client();
     at.deny_grant();
     assert_eq!(
         w.write(None, &[9; 10], 0, &mut at),
@@ -332,7 +361,7 @@ fn run(seed: u64) {
                 let data: Vec<u8> = (0..n).map(|_| 1 + rng.below(255) as u8).collect();
                 let start = off.unwrap_or(m.content);
                 let end = start + n as u64;
-                let mut at = FileAt::NEW;
+                let mut at = client();
                 let r = w.write(off, &data, more, &mut at);
                 if end <= m.limit {
                     assert_eq!(r, Ok((n, start)), "{ctx}: a write inside the limit");
@@ -427,7 +456,7 @@ fn with_a_granter_a_write_into_a_reserve_vmo_commits_inside_the_grant_and_withou
         id,
     };
     w.set_size(0).unwrap();
-    let mut at = FileAt::NEW;
+    let mut at = client();
     at.set_rights(false, false);
     assert_eq!(
         w.write(Some(0), &[1u8; 100], 0, &mut at),
@@ -439,7 +468,7 @@ fn with_a_granter_a_write_into_a_reserve_vmo_commits_inside_the_grant_and_withou
         .unwrap();
     w.vmos.grant_raise(w.id.id, 1, 0, 2 * PAGE).unwrap();
     // (a stream made before the granter existed does not become one that commits)
-    let mut at = FileAt::NEW;
+    let mut at = client();
     at.set_rights(false, false);
     assert_eq!(
         w.write(Some(0), &[1u8; 100], 0, &mut at),
@@ -447,12 +476,12 @@ fn with_a_granter_a_write_into_a_reserve_vmo_commits_inside_the_grant_and_withou
     );
     // (one made after: `granted`)
     assert!(w.vmos.file_has_granter(w.id.id));
-    let mut at = FileAt::NEW;
+    let mut at = client();
     at.set_rights(true, false);
     assert_eq!(w.write(Some(0), &[1u8; 100], 0, &mut at), Ok((100, 0)));
     assert_eq!(w.vmos.committed_pages(w.id.id), Some(1));
     // (past the grant it asks, and nothing is committed or grown by the asking)
-    let mut at = FileAt::NEW;
+    let mut at = client();
     at.set_rights(true, false);
     assert_eq!(
         w.write(Some(0), &vec![1u8; 5 * PAGE as usize], 0, &mut at),

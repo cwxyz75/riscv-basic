@@ -615,7 +615,7 @@ impl Procd {
             sys::handle_close(vmo);
             Err(st)
         };
-        let view = sys::vmo_create_view(vmo, u64::from(Rights::READ.0 | Rights::INSPECT.0), 0);
+        let view = sys::file_create(vmo, u64::from(Rights::READ.0 | Rights::INSPECT.0), 0);
         if view.status != 0 {
             return fail(view.status);
         }

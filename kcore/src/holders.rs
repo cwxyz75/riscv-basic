@@ -3,7 +3,7 @@
 //! A file VMO counts the holders outside its maker (`FileRec::outside`, under the VMO's family's lock). The maker's own object shows the level `NO_HOLDERS` while the count is 0. The count and
 //! the level are under two locks (the family's `VMO` and the object's `OBJ`, which is taken first and may not be taken under the other), so the level is **settled**: under the maker's `OBJ`, the
 //! count is read (a section of the family, inside the take) and the level is made to match. Whoever changes the count towards 0 leaves a note (`Vmos::file_note`, answered by the memory
-//! worker) and whoever raises it from 0 (`vmo_create_view`, the only call that can: every other holder is made from a view, which is itself one) settles itself, after its own section. So the
+//! worker) and whoever raises it from 0 (`file_create`, the only call that can: every other holder is made from a view, which is itself one) settles itself, after its own section. So the
 //! last to change the count has a settle that follows its change, and a settle reads the count under `OBJ`: the level ends true to the count however they interleave (`tests/holders_loom.rs`).
 //! **The claim** (STR15: `pager_create_vmo` with FILE and `vmo_create_maker`, the only places a file gets a maker) is one more participant: it sets `server` and reads the count in one section of the
 //! family, under the new maker's `OBJ`, and settles from that count ([`claim`]).

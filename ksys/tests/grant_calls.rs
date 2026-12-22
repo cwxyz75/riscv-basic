@@ -74,6 +74,13 @@ fn new_process(mm: &mut Mm<FakeMem>, kernel: &PageTable, pid: u64) -> Process {
     )
 }
 
+/// A write of a client of the file's server (STR20: a stream made from a File): the grants bind it.
+fn client() -> FileAt {
+    let mut at = FileAt::NEW;
+    at.set_view(true);
+    at
+}
+
 fn world() -> W {
     let mut mm = Mm {
         db: FrameDb::new(3000, 400),
@@ -290,7 +297,7 @@ fn a_write_inside_the_limit_sends_nothing_and_one_past_it_sends_exactly_one_requ
     let (id, vh) = granted_file(&mut w, 16, 100);
     assert_eq!(w.limit(id), PAGE);
     // (inside the limit: no wait, no message)
-    let mut at = FileAt::NEW;
+    let mut at = client();
     assert_eq!(w.write(id, None, 900, 0, &mut at), Ok(Some((900, 100))));
     assert_eq!(
         w.requests(),
@@ -299,12 +306,12 @@ fn a_write_inside_the_limit_sends_nothing_and_one_past_it_sends_exactly_one_requ
     );
     // (a thousand small appends inside one grant: still nothing)
     for _ in 0..3 {
-        let mut at = FileAt::NEW;
+        let mut at = client();
         assert!(w.write(id, None, 10, 0, &mut at).unwrap().is_some());
     }
     assert!(w.requests().is_empty());
     // (past it: an append of 5000 with 3000 of the call to come asks once for [limit, end of the whole write))
-    let mut at = FileAt::NEW;
+    let mut at = client();
     assert_eq!(
         w.write(id, None, 5000, 3000, &mut at),
         Err(VmoError::NeedGrant)
@@ -313,7 +320,7 @@ fn a_write_inside_the_limit_sends_nothing_and_one_past_it_sends_exactly_one_requ
     assert_eq!(need, (PAGE, (1030u64 + 5000 + 3000).div_ceil(PAGE) * PAGE));
     assert_eq!(w.wait_for_grant(10, id, need), Ok(true));
     // (a second writer wants the same page: no second request)
-    let mut at2 = FileAt::NEW;
+    let mut at2 = client();
     assert_eq!(
         w.write(id, Some(4090), 100, 0, &mut at2),
         Err(VmoError::NeedGrant)
@@ -353,7 +360,7 @@ fn a_partial_grant_ends_the_wait_short_and_the_second_request_is_for_the_rest() 
     let mut w = world();
     let (id, vh) = granted_file(&mut w, 16, 0);
     assert_eq!(w.limit(id), 0);
-    let mut at = FileAt::NEW;
+    let mut at = client();
     assert_eq!(
         w.write(id, None, 3 * PAGE as usize, 0, &mut at),
         Err(VmoError::NeedGrant)
@@ -387,7 +394,7 @@ fn a_failed_grant_ends_the_write_with_the_bytes_already_granted_or_the_status() 
     let (id, vh) = granted_file(&mut w, 16, 0);
     assert_eq!(w.grant(vh, 0, 2 * PAGE), Ok(2 * PAGE));
     // (a write of 5 pages from 0: the limit is 2 pages)
-    let mut at = FileAt::NEW;
+    let mut at = client();
     assert_eq!(
         w.write(id, None, 5 * PAGE as usize, 0, &mut at),
         Err(VmoError::NeedGrant)
@@ -413,7 +420,7 @@ fn a_failed_grant_ends_the_write_with_the_bytes_already_granted_or_the_status() 
         Ok(Some((2 * PAGE as usize, 0)))
     );
     // (with none granted at all, the next one has no byte to write: the status is the call's)
-    let mut at = FileAt::NEW;
+    let mut at = client();
     at.deny_grant();
     assert_eq!(w.write(id, None, 100, 0, &mut at), Err(VmoError::NeedGrant));
 }
@@ -422,7 +429,7 @@ fn a_failed_grant_ends_the_write_with_the_bytes_already_granted_or_the_status() 
 fn the_death_of_the_pager_ends_the_wait_and_a_later_wait_is_refused() {
     let mut w = world();
     let (id, _vh) = granted_file(&mut w, 4, 0);
-    let mut at = FileAt::NEW;
+    let mut at = client();
     assert_eq!(w.write(id, None, 10, 0, &mut at), Err(VmoError::NeedGrant));
     w.wait_for_grant(10, id, at.grant_need()).unwrap();
     {
@@ -472,7 +479,7 @@ fn a_revoke_returns_the_unused_grant_and_a_grant_leaves_no_gap() {
     assert_eq!(w.limit(id), PAGE);
     assert_eq!(w.grant(vh, PAGE, PAGE), Ok(PAGE));
     // (a revoke never waits for a writer, and does not end one: its limit is for the next section to see)
-    let mut at = FileAt::NEW;
+    let mut at = client();
     assert_eq!(
         w.write(id, Some(2 * PAGE), 10, 0, &mut at),
         Err(VmoError::NeedGrant)
@@ -555,11 +562,11 @@ fn the_calls_check_their_arguments() {
 fn the_servers_own_growth_ends_the_waits_its_new_limit_covers() {
     let mut w = world();
     let (id, _vh) = granted_file(&mut w, 16, 0);
-    let mut at = FileAt::NEW;
+    let mut at = client();
     assert_eq!(w.write(id, None, 100, 0, &mut at), Err(VmoError::NeedGrant));
     assert_eq!(w.wait_for_grant(10, id, at.grant_need()), Ok(true));
     // (the server sets the content size itself, which raises the limit: its waiters must go on, as after `pager_grant`)
-    let mut at2 = FileAt::NEW;
+    let mut at2 = client();
     while !w
         .vmos
         .set_content_size_step(&mut w.mm, &mut w.jobs, id, 2 * PAGE, 1, &mut at2)
@@ -581,8 +588,20 @@ fn the_servers_own_growth_ends_the_waits_its_new_limit_covers() {
 fn a_stream_records_whether_the_file_had_a_granter_when_it_was_made() {
     let mut w = world();
     let (id, vh) = w.file(16, 100);
-    let sh = Handle(vh);
-    let make = |w: &mut W| -> ipc::StreamObj {
+    // (STR20: `granted` is the File side's alone: a stream made from the VMO handle is the server's own and has no granter to commit for it)
+    let file = {
+        let ksys::UserState { shared, sec, .. } = &mut w.us;
+        let p = shared.procs.get(&1).unwrap();
+        let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        ksys::stream::create_file_in(
+            &mut kcore::ipc::Kobjs::new(&shared.reg, sec),
+            (&p.handles, JobId::ROOT),
+            &mut mem,
+            &[vh, u64::from(Rights::SAME.0), 0, 0, 0, 0],
+        )
+        .expect("a File")
+    };
+    let make = |w: &mut W, from: u64| -> ipc::StreamObj {
         let r = {
             let ksys::UserState { shared, sec, .. } = &mut w.us;
             let p = shared.procs.get(&1).unwrap();
@@ -591,7 +610,7 @@ fn a_stream_records_whether_the_file_had_a_granter_when_it_was_made() {
                 &mut kcore::ipc::Kobjs::new(&shared.reg, sec),
                 (&p.handles, JobId::ROOT),
                 &mut mem,
-                &[sh.0, abi::stream::WRITE, 0, 0, 0, 0],
+                &[from, abi::stream::WRITE, 0, 0, 0, 0],
             )
         };
         let h = r.expect("a stream");
@@ -601,11 +620,19 @@ fn a_stream_records_whether_the_file_had_a_granter_when_it_was_made() {
             .expect("the stream")
     };
     assert!(!w.vmos.file_has_granter(id));
-    let before = make(&mut w);
+    let before = make(&mut w, file.0);
     assert!(!before.granted, "no granter yet");
     w.attach(vh, KEY).unwrap();
     assert!(w.vmos.file_has_granter(id));
-    let after = make(&mut w);
-    assert!(after.granted, "a granter at the making");
+    let after = make(&mut w, file.0);
+    assert!(
+        after.granted && after.file,
+        "a granter at the making, from a File"
+    );
     assert!(!before.granted, "a stream made before keeps what it saw");
+    let own = make(&mut w, vh);
+    assert!(
+        !own.granted && !own.file,
+        "a stream made from the VMO handle is the server's own: no granter, whatever the file has"
+    );
 }

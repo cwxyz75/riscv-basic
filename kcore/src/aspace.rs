@@ -5902,6 +5902,12 @@ impl Vmos {
             .is_some_and(|v| v.pager.is_some() || v.pager_above)
     }
 
+    /// Does VMO `id` have a pager, or one above it (STR20)? What `vmo_create_child` refuses for a VMO (NOT_SUPPORTED): no handle of type VMO names memory with a pager above it, and a copy of
+    /// such memory is a File (`file_copy`). A bit and a field, no climb.
+    pub fn pager_reaches(&self, id: u64) -> bool {
+        self.pager_in_chain(id)
+    }
+
     /// The page a pager must supply that the last failed access needed (taken: the kernel asks for it once).
     pub fn take_need(&mut self) -> Option<PagerNeed> {
         self.flag(&PAGER_NEED_PENDING, false);

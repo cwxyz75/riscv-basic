@@ -140,7 +140,8 @@ pub struct FileAt {
     need: (u32, u32),
     /// The bytes of the whole write that come after the section's own (`Put::more`), set by each section before it asks the pager's allowance.
     more: u64,
-    /// The write goes through a **view** (STR4): a file VMO made with `TRAP_DIRTY` needs a grant for each page it makes dirty. A write through the server's own object needs none.
+    /// The write goes through a **File** (STR4, STR20): the server's grants bind it (the limit of a file whose growth a pager allows, and each page of a file VMO made with `TRAP_DIRTY`). A write through a VMO handle, the server's
+    /// own, needs none and raises the limit.
     view: bool,
     /// The job that makes the write (STR5), as an index plus one, 0 for none: it pays for the pages of a pager's file the write makes dirty or makes.
     actor: u32,
@@ -201,7 +202,7 @@ impl FileAt {
         self.actor = job.index().saturating_add(1);
     }
 
-    /// The call goes through a view (STR4): its writes to a file VMO made with `TRAP_DIRTY` wait for the server's grant of each page they dirty. Set by the caller before the first section.
+    /// The call goes through a File (STR4, STR20): its writes are bound by the server's grants (the limit, and each page of a file VMO made with `TRAP_DIRTY`). Set by the caller before the first section.
     pub fn set_view(&mut self, view: bool) {
         self.view = view;
     }
@@ -250,6 +251,17 @@ impl Vmos {
             v.content.min(v.pages.saturating_mul(PAGE_SIZE)),
             v.modified_ns,
         ))
+    }
+
+    /// The end of the file a **File** shows, and when it changed (STR20): the content size of every VMO, except a pager's VMO made without FILE, whose size the server moves with `vmo_set_size` and whose content size
+    /// does not follow (fsd makes such VMOs until STR10): that file ends at the VMO's size, so a file that grew is read and mapped to its end. A read request on a File and the FILE topic read it (until STR22).
+    pub fn file_extent(&self, id: u64) -> Option<(u64, u64)> {
+        let v = self.vmo(id)?;
+        let size = v.pages.saturating_mul(PAGE_SIZE);
+        if v.pager.is_some() && !v.file_flag {
+            return Some((size, v.modified_ns));
+        }
+        Some((v.content.min(size), v.modified_ns))
     }
 
     /// The generation of VMO `id`'s content (0 for a VMO that is gone).
@@ -632,7 +644,11 @@ impl Vmos {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `off + len` was checked against the user limit by the caller
     #[inline(never)]
     fn grant_gate(&self, id: u64, (off, len): (u64, usize), at: &mut FileAt) -> Option<usize> {
-        if at.view && self.is_trapped(id) {
+        // (STR20, item 8: the grants bind what is written through a **File**. A stream made from a VMO handle is the server's own side: it asks no grant, and raises the limit with the length, `write_done`)
+        if !at.view {
+            return Some(len);
+        }
+        if self.is_trapped(id) {
             return self.trap_gate(id, (off, len), at);
         }
         let limit = self.file_limit(id).unwrap_or(u64::MAX);
@@ -689,7 +705,8 @@ impl Vmos {
         let Some(v) = self.vmo(id) else {
             return false;
         };
-        let granter = v.file.as_deref().is_some_and(|f| f.granter.is_some());
+        // (STR20: a stream made from a File of a file with a granter grows it within the server's grant (the gate above bounded `len`); a stream made from a VMO handle only if the handle has RESIZE)
+        let granter = at.view && v.file.as_deref().is_some_and(|f| f.granter.is_some());
         (at.may_resize || granter) && !(v.reserve && !at.may_commit)
     }
 
@@ -800,7 +817,7 @@ impl Vmos {
             at.plan = PlanAt::NEW;
             return Ok(None);
         }
-        self.write_done(id, (content, off, n), now);
+        self.write_done(id, (content, off, n), (now, !at.view));
         at.restart(u64::MAX);
         Ok(Some((n, off)))
     }
@@ -809,7 +826,12 @@ impl Vmos {
     /// its own (KT13).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: off + n was checked against the user limit
     #[inline(never)]
-    fn write_done(&mut self, id: u64, (content, off, n): (u64, u64, usize), now: u64) {
+    fn write_done(
+        &mut self,
+        id: u64,
+        (content, off, n): (u64, u64, usize),
+        (now, raise): (u64, bool),
+    ) {
         let end = off + n as u64;
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
             let first_whole = content.div_ceil(PAGE_SIZE);
@@ -818,6 +840,14 @@ impl Vmos {
             }
             let content = v.content.max(end);
             v.move_content(content, now);
+            // (STR20, item 8: the server's own write asks nobody: it raises the limit of a file whose growth a pager allows with it, as `vmo_set_content_size` does, ST4)
+            if raise {
+                if let Some(f) = v.file.as_deref_mut() {
+                    if f.granter.is_some() {
+                        f.limit = f.limit.max(content.next_multiple_of(PAGE_SIZE));
+                    }
+                }
+            }
         }
     }
 

@@ -126,6 +126,8 @@ pub mod rights {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         pub enum Vmo {}
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum File {}
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         pub enum Process {}
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         pub enum Job {}
@@ -140,6 +142,7 @@ pub mod rights {
     pub struct KindRights<K>(u32, PhantomData<K>);
 
     pub type VmoRights = KindRights<kind::Vmo>;
+    pub type FileRights = KindRights<kind::File>;
     pub type ProcessRights = KindRights<kind::Process>;
     pub type JobRights = KindRights<kind::Job>;
     pub type DomainRights = KindRights<kind::Domain>;
@@ -184,6 +187,15 @@ pub mod rights {
             .union(Self::RESIZE)
             .union(Self::COMMIT)
             .union(Self::DMA);
+    }
+
+    impl FileRights {
+        /// Map the File executable (`process_map` with `PF_X`). The same bit as [`VmoRights::EXECUTE`] (STR20: a File's rights are numbered as a VMO's, so a program names a right once).
+        pub const EXECUTE: FileRights = Self::bit(0);
+        /// Map the File into an address space (`process_map`).
+        pub const MAP: FileRights = Self::bit(1);
+        /// Every File right of its own kind. A File never has RESIZE, COMMIT or DMA (STR20): `file_create` refuses them with INVALID_ARGS.
+        pub const MASK: FileRights = Self::EXECUTE.union(Self::MAP);
     }
 
     impl ProcessRights {
@@ -355,6 +367,16 @@ pub mod rights {
                 | VmoRights::EXECUTE.bits()
                 | VmoRights::MAP.bits()
                 | VmoRights::RESIZE.bits(),
+        );
+        /// A File (STR20): READ, WRITE, EXECUTE, MAP, INSPECT, DUPLICATE and TRANSFER. Never COMMIT, RESIZE, WAIT or SET_NAME: a File is what a file server lets others hold, and it is not memory they run.
+        pub const FILE: Rights = Rights(
+            Self::DUPLICATE.0
+                | Self::TRANSFER.0
+                | Self::READ.0
+                | Self::WRITE.0
+                | Self::INSPECT.0
+                | FileRights::EXECUTE.bits()
+                | FileRights::MAP.bits(),
         );
         /// A process, as `process_create` and `process_start`'s parent see it: every process right, and no MANAGE.
         pub const PROCESS: Rights = Rights(
@@ -562,6 +584,12 @@ pub mod child_flags {
     pub const WRITABLE: u64 = 4;
 }
 
+/// Flags of `file_copy` (STR20, ABI 32.0). A copy is always private; the one flag is the one `vmo_create_child` has for a PRIVATE child.
+pub mod file_copy_flags {
+    /// The copy is writable (through a mapping only) whatever the source File's WRITE, charged its whole size when it is made, its writes private to it (NT's `FILE_MAP_COPY`, OD235 (2)).
+    pub const WRITABLE: u64 = 1;
+}
+
 /// Flags of `process_map` beyond the permissions (R 1, W 2, X 4): MM7.
 pub mod map_flags {
     /// The kernel picks a free place at random (`vaddr` must be 0); the address is returned in `a1`.
@@ -725,8 +753,10 @@ pub mod info {
     pub const READ_REQUEST: u64 = 9;
     /// A stream (STR1, ABI 27.2): [`StreamInfo`]. Needs INSPECT, which the stream's handle carries.
     pub const STREAM: u64 = 10;
+    /// A File (STR20, ABI 32.0): [`FileInfo`]. Needs INSPECT. The VMO topic on a File is WRONG_TYPE.
+    pub const FILE: u64 = 11;
     /// One more than the largest topic: a topic at or above it is INVALID_ARGS.
-    pub const TOPICS: u64 = 11;
+    pub const TOPICS: u64 = 12;
 
     /// The kind of object a handle names (HANDLE_BASIC's `kind`). The numbers are the ABI's (a new kind is a new number, a minor bump).
     pub mod kind {
@@ -751,6 +781,8 @@ pub mod info {
         pub const READ_REQUEST: u64 = 18;
         /// A stream (STR1, OD394).
         pub const STREAM: u64 = 19;
+        /// A File (STR20, ABI 32.0): what a file server lets others hold of a file's VMO, and any private copy of one.
+        pub const FILE: u64 = 20;
     }
 
     /// A process's or a thread's `state` (PROCESS and THREAD).
@@ -864,7 +896,42 @@ pub mod info {
             seek,
             /// The content size of its VMO now.
             content_size,
+            /// Which side the stream is on (STR20, ABI 32.0; a trailing word): [`stream_side::FILE`] when it was made from a File (counted in the file's `outside`, and its writes bound by the server's grants),
+            /// [`stream_side::VMO`] when it was made from a VMO handle (the server's own side: it asks no grant and raises the limit).
+            side,
         }
+    }
+
+    /// The values of [`StreamInfo::side`].
+    pub mod stream_side {
+        /// Made from a VMO handle.
+        pub const VMO: u64 = 0;
+        /// Made from a File.
+        pub const FILE: u64 = 1;
+    }
+
+    record! {
+        /// FILE (STR20, ABI 32.0; needs INSPECT): a look at a File, and at the file it names. Every field is a read of the VMO's record.
+        FileInfo {
+            /// [`file_flags`]: COPY for a private copy made by `file_copy`.
+            flags,
+            /// The content size in bytes: the file's length. A File over a pager's VMO made without FILE, whose size the server moves with `vmo_set_size`, reports the VMO's size, as a read request on it ends there (until STR22).
+            content_size,
+            /// When the content last changed, on the monotonic clock in nanoseconds.
+            modified_ns,
+            /// The holders outside the file's maker (STR7): Files, streams made from a File, regions mapped through a File, private copies and pending read requests.
+            outside,
+            /// How many of those can execute.
+            exec_out,
+            /// How many of those can write.
+            write_out,
+        }
+    }
+
+    /// The bits of [`FileInfo::flags`].
+    pub mod file_flags {
+        /// A private copy (`file_copy`): written through a mapping only, and a page nobody has written is still the server's.
+        pub const COPY: u64 = 1;
     }
 
     record! {
@@ -1117,6 +1184,7 @@ pub mod info {
     const _: () = assert!(
         HandleBasic::BYTES <= MAX_BYTES
             && VmoInfo::BYTES <= MAX_BYTES
+            && FileInfo::BYTES <= MAX_BYTES
             && ProcessInfo::BYTES <= MAX_BYTES
             && ThreadInfo::BYTES <= MAX_BYTES
     );
@@ -1160,7 +1228,7 @@ pub mod signals {
     pub const SIGNALED: u32 = 1 << 12;
     /// A file VMO's maker's own handle: nothing outside the maker holds the file (STR7, OD396; KERNEL-V1-SPEC amendment of 2026-12-20, item 7). A level: up while no view, stream, mapping,
     /// PRIVATE child or read request made from a view of the VMO is alive, and so up from the claim (`pager_create_vmo` with FILE, which claims at creation, or `vmo_create_maker`, STR15)
-    /// until `vmo_create_view` makes the first view. Signal bits are per object kind: this one is a VMO object's.
+    /// until `file_create` makes the first File. Signal bits are per object kind: this one is a VMO object's.
     pub const NO_HOLDERS: u32 = 1 << 13;
     /// User signals: bits 24 to 31, changed only by `event_signal`.
     pub const USER_MASK: u32 = 0xff00_0000;
@@ -1554,10 +1622,12 @@ pub mod syscall {
         VMO_READ_RESULT = 45,
         /// `vmo_set_content_size(vmo, bytes)` (STR1, OD394, ABI 27.2): set the byte-exact content size of a file VMO (RESIZE). Growing makes the bytes between the old end and the new zeros.
         VMO_SET_CONTENT_SIZE = 92,
-        /// `vmo_create_view(vmo, rights, job) -> view` (STR7, OD396, ABI 27.3): a second object on the same VMO, its handle carrying `rights` (at most the handle's own; EXECUTE only if it has it), charged to `job` (0:
-        /// the caller's own) as one object and no page. What the view and the streams, mappings, PRIVATE children and read requests made from it hold is **outside**: the kernel counts it, and raises NO_HOLDERS
-        /// on the maker's own object while none is left.
-        VMO_CREATE_VIEW = 17,
+        /// `file_create(vmo, rights, job) -> file` (STR20, ABI 32.0; `vmo_create_view` of STR7 until then, OD396, OD445): a **File** over a VMO (never over a File), its handle carrying `rights` (at most the source handle's own, and only READ, WRITE, EXECUTE,
+        /// MAP, INSPECT, DUPLICATE and TRANSFER: never COMMIT, RESIZE or WAIT), charged to `job` (0: the caller's own) as one object and no page. What the File and the streams, mappings, private copies and read requests made from it hold
+        /// is **outside**: the kernel counts it, and raises NO_HOLDERS on the maker's own object while none is left.
+        FILE_CREATE = 17,
+        /// `file_copy(file, offset, bytes, job, flags) -> file` (STR20, ABI 32.0): a private copy of a File, itself a File (`vmo_create_child` with PRIVATE, and its flag WRITABLE, did this for a view). Written through a mapping only.
+        FILE_COPY = 14,
         /// `vmo_create_maker(vmo, job) -> maker` (STR15, ABI 28.0): a new object on a VMO that has a content size, made the file's maker (RESIZE and DUPLICATE; refused for a view or a file that has a maker), its handle
         /// carrying the source's rights and WAIT, charged to `job` (0: the caller's own) as one object and no page. How an ordinary VMO is claimed, and how a server adopts a VMO it did not make.
         VMO_CREATE_MAKER = 3,

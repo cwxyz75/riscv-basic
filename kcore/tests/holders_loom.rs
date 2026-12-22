@@ -1,6 +1,6 @@
 //! STR7: the level NO_HOLDERS of a file's maker, settled under two locks (the maker's `OBJ`, then the family's `VMO` inside it), under loom and shuttle. The rules are
 //! `kcore::holders::settle`'s and the notes' (`Vmos::file_note`): whoever drops the count to 0 posts a note (the memory worker settles it, later, from the count read under `OBJ`);
-//! whoever raises it from 0 (`vmo_create_view`) settles itself after its own section.
+//! whoever raises it from 0 (`file_create`) settles itself after its own section.
 //!
 //! One file with a holder outside its maker (count 1, the level down). The **closer** ends it (count 0, one note); the **creator** makes a view (0 to 1, settles); the **worker**
 //! runs the note after the closer is done, while the creator may be anywhere. Checked at the end of every run: the level is up exactly when the count is 0.
@@ -70,7 +70,7 @@ fn run() {
                 *n += 1;
                 *n == 1
             };
-            // (`vmo_create_view`: the only call that raises the count from 0 settles itself, after its section)
+            // (`file_create`: the only call that raises the count from 0 settles itself, after its section)
             if was_zero {
                 settled(&w, false);
             }
@@ -347,7 +347,7 @@ fn run_claim_view() {
     let creator = {
         let w = w.clone();
         thread::spawn(move || {
-            // (`vmo_create_view`: counted in its section, which says whether a maker is there; the maker's level is settled after it)
+            // (`file_create`: counted in its section, which says whether a maker is there; the maker's level is settled after it)
             let maker = {
                 let mut f = w.family.lock().unwrap();
                 f.outside += 1;

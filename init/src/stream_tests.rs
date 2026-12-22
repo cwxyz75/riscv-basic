@@ -52,6 +52,16 @@ fn vmo_info(v: u64) -> Result<rt::abi::info::VmoInfo, Detail> {
     Ok(rt::abi::info::VmoInfo::from_bytes(&buf))
 }
 
+/// The FILE topic of `f` (STR20).
+fn file_info(f: u64) -> Result<rt::abi::info::FileInfo, Detail> {
+    let mut buf = [0u8; rt::abi::info::FileInfo::BYTES];
+    ok(
+        sys::object_get_info(f, rt::abi::info::FILE, &mut buf),
+        "the FILE topic",
+    )?;
+    Ok(rt::abi::info::FileInfo::from_bytes(&buf))
+}
+
 /// Read `n` bytes from the start of `s`'s file.
 fn read_all(s: u64, n: usize) -> Result<Vec<u8>, Detail> {
     let mut out = vec![0u8; n];
@@ -954,7 +964,7 @@ pub fn a_waiter_behind_the_first_raised_by_thread_set_sched_raises_the_holder() 
 }
 
 /// STR14: every file and every stream has one hold node in the donation graph, made with its record and retired after the record goes: the kernel's count of live nodes
-/// (`debug_stat` 413) is what it was before after files and streams were made and closed, by the paths that make a node (`stream_create`, `vmo_create_view`, `pager_create_vmo` with FILE) and the ones that
+/// (`debug_stat` 413) is what it was before after files and streams were made and closed, by the paths that make a node (`stream_create`, `file_create`, `pager_create_vmo` with FILE) and the ones that
 /// refuse (a WRITE stream over a pager's VMO, a second size). A node a path forgot to retire is a number that stays up.
 pub fn hold_nodes_are_made_and_retired_with_their_records() -> Outcome {
     let live = || sys::debug_stat(413);
@@ -1100,7 +1110,10 @@ fn granted(content: u64, bytes: u64) -> Result<(u64, u64, u64, u64), Detail> {
         sys::pager_attach_grants(pager, v, GRANT_KEY),
         "pager_attach_grants",
     )?;
-    let s = stream(v, ast::WRITE | ast::APPEND)?;
+    // (STR20: the writer is a client's: a stream made from a File meets the limit; one made from the VMO handle is the server's own and raises it)
+    let f = view(v)?;
+    let s = stream(f, ast::WRITE | ast::APPEND)?;
+    sys::handle_close(f);
     GR_STREAM.store(s, Ordering::SeqCst);
     GR_BUF.store(buf_map(bytes, 0x5a)? as u64, Ordering::SeqCst);
     GR_LEN.store(bytes, Ordering::SeqCst);
@@ -1644,7 +1657,7 @@ pub fn a_read_waiting_for_the_seek_hold_is_interrupted() -> Outcome {
     Ok(())
 }
 
-// ---- STR7: what a file's maker hears of its holders (`vmo_create_view`, NO_HOLDERS) ----
+// ---- STR7: what a file's maker hears of its holders (`file_create`, NO_HOLDERS) ----
 
 /// A file claimed explicitly (STR15): [`file`], then `vmo_create_maker`: the maker's handle (the source's rights and WAIT, the level NO_HOLDERS on it), with the plain handle closed. A size claims nothing.
 fn claimed_file(pages: u64, resizable: bool, size: u64) -> Result<u64, Detail> {
@@ -1654,11 +1667,11 @@ fn claimed_file(pages: u64, resizable: bool, size: u64) -> Result<u64, Detail> {
     Ok(m)
 }
 
-/// A view of `v` with the source's rights, charged to the caller's job.
+/// A File over `v` with the source's rights (as far as a File may have them), charged to the caller's job.
 fn view(v: u64) -> Result<u64, Detail> {
     Ok(ok(
-        sys::vmo_create_view(v, u64::from(Rights::SAME.0), 0),
-        "vmo_create_view",
+        sys::file_create(v, u64::from(Rights::SAME.0), 0),
+        "file_create",
     )?
     .a1 as u64)
 }
@@ -1680,6 +1693,16 @@ fn hears(v: u64, what: &str) -> Outcome {
 
 /// The three counts of the VMO topic: (`outside`, `exec_out`, `write_out`).
 fn counts(v: u64) -> Result<(u64, u64, u64), Detail> {
+    // (STR20: a File answers the FILE topic, with the same three counts; the VMO topic on a File is WRONG_TYPE)
+    if st(sys::object_get_info(
+        v,
+        rt::abi::info::VMO,
+        &mut [0u8; rt::abi::info::VmoInfo::BYTES],
+    )) == Some(S::WrongType)
+    {
+        let i = file_info(v)?;
+        return Ok((i.outside, i.exec_out, i.write_out));
+    }
     let i = vmo_info(v)?;
     Ok((i.outside, i.exec_out, i.write_out))
 }
@@ -1704,7 +1727,7 @@ pub fn a_file_server_hears_when_the_last_client_handle_goes() -> Outcome {
     );
     // (a read-only view: counted, not as a writer)
     let ro = ok(
-        sys::vmo_create_view(
+        sys::file_create(
             v,
             u64::from(Rights::READ.0 | Rights::DUPLICATE.0 | Rights::INSPECT.0),
             0,
@@ -1723,8 +1746,8 @@ pub fn a_file_server_hears_when_the_last_client_handle_goes() -> Outcome {
     let own = stream(v, ast::READ)?;
     ensure_eq!(counts(v)?.0, 3, "the maker's own stream is not counted");
     let child = ok(
-        sys::vmo_create_child(ro, 0, 4096, 0, rt::abi::child_flags::PRIVATE),
-        "a PRIVATE child of a view",
+        sys::file_copy(ro, 0, 4096, 0, 0),
+        "a private copy of a File",
     )?
     .a1 as u64;
     ensure_eq!(counts(v)?.0, 4, "a PRIVATE child of a view is counted");
@@ -1846,8 +1869,8 @@ fn a_forked_private_mapping_case(parent_first: bool) -> Outcome {
     let v = claimed_file(2, true, 8192)?;
     let w = view(v)?;
     let c = ok(
-        sys::vmo_create_child(w, 0, 8192, 0, rt::abi::child_flags::PRIVATE),
-        "a PRIVATE copy of a view",
+        sys::file_copy(w, 0, 8192, 0, rt::abi::file_copy_flags::WRITABLE),
+        "a private copy of a File",
     )?
     .a1 as u64;
     let at = ok(
@@ -1855,7 +1878,9 @@ fn a_forked_private_mapping_case(parent_first: bool) -> Outcome {
         "map the copy",
     )?
     .a1 as u64;
-    ok(sys::vmo_write(c, 0, [7u8].as_ptr(), 1), "write the copy")?;
+    // (STR20: a copy is a File, written through its mapping only)
+    // SAFETY: `at` is the start of the 8192-byte writable mapping made just above.
+    unsafe { core::ptr::write_volatile(at as *mut u8, 7) };
     sys::handle_close(w);
     ensure_eq!(counts(v)?.0, 1, "the copy holds the file");
     // (the fork: the child process gets a SNAPSHOT of the region)
@@ -1935,33 +1960,29 @@ pub fn a_view_made_after_the_signal_lowers_it() -> Outcome {
     Ok(())
 }
 
-/// `vmo_create_view`'s argument checks, in the order of SYSCALLS.md.
-pub fn vmo_create_view_checks_its_arguments() -> Outcome {
+/// `file_create`'s argument checks, in the order of SYSCALLS.md.
+pub fn file_create_checks_its_arguments() -> Outcome {
     let v = claimed_file(1, true, 100)?;
     ensure_eq!(
-        st(sys::vmo_create_view(
-            0xdead_0000,
-            u64::from(Rights::SAME.0),
-            0
-        )),
+        st(sys::file_create(0xdead_0000, u64::from(Rights::SAME.0), 0)),
         Some(S::BadHandle),
         "a handle that is not there"
     );
     let e = event()?;
     ensure_eq!(
-        st(sys::vmo_create_view(e, u64::from(Rights::SAME.0), 0)),
+        st(sys::file_create(e, u64::from(Rights::SAME.0), 0)),
         Some(S::WrongType),
         "an event"
     );
     let plain = weaker(v, Rights::READ.0 | Rights::WRITE.0)?;
     ensure_eq!(
-        st(sys::vmo_create_view(plain, u64::from(Rights::SAME.0), 0)),
+        st(sys::file_create(plain, u64::from(Rights::SAME.0), 0)),
         Some(S::AccessDenied),
         "a handle with no DUPLICATE"
     );
     let ro = weaker(v, Rights::READ.0 | Rights::DUPLICATE.0)?;
     ensure_eq!(
-        st(sys::vmo_create_view(
+        st(sys::file_create(
             ro,
             u64::from(Rights::READ.0 | Rights::WRITE.0),
             0
@@ -1970,14 +1991,14 @@ pub fn vmo_create_view_checks_its_arguments() -> Outcome {
         "rights the handle lacks"
     );
     ensure_eq!(
-        st(sys::vmo_create_view(v, 1 << 21, 0)),
+        st(sys::file_create(v, 1 << 21, 0)),
         Some(S::InvalidArgs),
         "a bit no VMO handle has"
     );
     let bare = ok(sys::vmo_create(1), "a VMO with no content size")?.a1 as u64;
     // (STR18: every VMO has a content size, so a plain VMO takes a view: its file record is made by the call)
     let plain_view = ok(
-        sys::vmo_create_view(bare, u64::from(Rights::SAME.0), 0),
+        sys::file_create(bare, u64::from(Rights::SAME.0), 0),
         "a view of a plain VMO",
     )?
     .a1 as u64;
@@ -1985,7 +2006,7 @@ pub fn vmo_create_view_checks_its_arguments() -> Outcome {
     let root = root_job()?;
     let tight = job_kb(root, u64::MAX, u64::MAX, 64, 16)?;
     ensure_eq!(
-        st(sys::vmo_create_view(v, u64::from(Rights::SAME.0), tight)),
+        st(sys::file_create(v, u64::from(Rights::SAME.0), tight)),
         Some(S::Quota),
         "a job that cannot pay for the object"
     );
@@ -2037,15 +2058,11 @@ pub fn a_files_wait_right_is_the_makers_alone_and_a_child_that_can_run_it_is_cou
         Some(S::AccessDenied),
         "a duplicate without WAIT cannot wait"
     );
-    let child = ok(
-        sys::vmo_create_child(w, 0, 4096, 0, rt::abi::child_flags::PRIVATE),
-        "a PRIVATE child of a view",
-    )?
-    .a1 as u64;
+    let child = ok(sys::file_copy(w, 0, 4096, 0, 0), "a private copy of a File")?.a1 as u64;
     ensure_eq!(
         st(sys::object_wait(child, sig::NO_HOLDERS, 0)),
         Some(S::AccessDenied),
-        "a child's handle never has WAIT"
+        "a copy's handle never has WAIT"
     );
     ensure_eq!(
         counts(v)?,
@@ -2210,8 +2227,8 @@ pub fn a_file_vmo_cannot_be_re_adopted() -> Outcome {
     sys::handle_close(p);
     ensure_eq!(
         st(sys::vmo_create_maker(a, 0)),
-        Some(S::AccessDenied),
-        "a view is never a maker, whatever rights it has"
+        Some(S::WrongType),
+        "a File is never a maker, whatever rights it has"
     );
     ensure_eq!(
         counts(a)?.0,
@@ -2251,8 +2268,8 @@ pub fn vmo_create_maker_checks_its_arguments() -> Outcome {
     let w = view(v)?;
     ensure_eq!(
         st(sys::vmo_create_maker(w, 0)),
-        Some(S::AccessDenied),
-        "a view with RESIZE and DUPLICATE both"
+        Some(S::WrongType),
+        "a File with DUPLICATE (it never has RESIZE)"
     );
     sys::handle_close(w);
     // (the job's errors come before the state's: this VMO has no content size)
@@ -2619,11 +2636,9 @@ pub fn a_file_mapped_privately_can_be_cut() -> Outcome {
         Some(S::Ok),
         "dirty page 3"
     );
-    let child = ok(
-        sys::vmo_create_child(v, 0, 4 * FP_PAGE, 0, rt::abi::child_flags::PRIVATE),
-        "a PRIVATE child",
-    )?
-    .a1 as u64;
+    // (STR20: the private copy is of a File over the file, a File itself: it is read through its mapping)
+    let fv = view(v)?;
+    let child = ok(sys::file_copy(fv, 0, 4 * FP_PAGE, 0, 0), "a private copy")?.a1 as u64;
     ensure_eq!(
         st(sys::process_map(me, v, PG_MAP, 0, 4 * FP_PAGE, PF_R | PF_W)),
         Some(S::Ok),
@@ -2668,32 +2683,24 @@ pub fn a_file_mapped_privately_can_be_cut() -> Outcome {
         "the dirty page past the new end went with the rest"
     );
     fp_no_request(ch, "a cut asks the pager for nothing")?;
-    // what is past the new end is no page of the file for the child or the mapping, and what is inside it is as it was
+    // what is past the new end is no page of the file for the mapping, and what is inside it is as it was (a copy is a File: no `vmo_read` of it; its page 0 is read through its mapping, STR20)
     let mut b = [0u8; 4];
-    ensure_eq!(
-        st(sys::vmo_read(child, 3 * FP_PAGE, b.as_mut_ptr(), 4)),
-        Some(S::InvalidArgs),
-        "the child past the new end"
-    );
     ensure_eq!(
         st(sys::vmo_read(v, 0, b.as_mut_ptr(), 4)),
         Some(S::Ok),
         "the file below the cut"
     );
     ensure_eq!(b, [0x11u8; 4], "is as it was");
-    ensure_eq!(
-        st(sys::vmo_read(child, 0, b.as_mut_ptr(), 4)),
-        Some(S::Ok),
-        "and the child's"
-    );
-    ensure_eq!(b, [0x11u8; 4], "too");
+    // SAFETY: the copy's mapping is readable over its first page, which the pager supplied.
+    let first = unsafe { core::ptr::read_volatile((PG_MAP + 8 * FP_PAGE) as *const u8) };
+    ensure_eq!(first, 0x11, "and the copy's, through its mapping");
     ensure_eq!(st(sys::process_unmap(me, PG_MAP)), Some(S::Ok), "unmap");
     ensure_eq!(
         st(sys::process_unmap(me, PG_MAP + 8 * FP_PAGE)),
         Some(S::Ok),
         "unmap the child"
     );
-    for h in [child, v, pager, ch] {
+    for h in [child, fv, v, pager, ch] {
         sys::handle_close(h);
     }
     Ok(())
@@ -3657,63 +3664,6 @@ pub fn a_pi_lock_on_a_shared_word_in_a_trapped_file_is_not_supported() -> Outcom
     Ok(())
 }
 
-static TD_VOFF: AtomicU64 = AtomicU64::new(0);
-static TD_VH: AtomicU64 = AtomicU64::new(0);
-
-/// A thread that does one `vmo_write` of 8 bytes at `TD_VOFF` through the handle `TD_VH`.
-extern "C" fn td_vmo_writer(_: usize) -> ! {
-    let r = sys::vmo_write(
-        TD_VH.load(Ordering::SeqCst),
-        TD_VOFF.load(Ordering::SeqCst),
-        [0x6bu8; 8].as_ptr(),
-        8,
-    );
-    TD_STATUS.store(r.status as i64 as u64, Ordering::SeqCst);
-    TD_DONE.store(1, Ordering::SeqCst);
-    sys::thread_exit(0)
-}
-
-/// `vmo_write` through a **view** of a trapped file waits for the grant (the page stays clean and the call has no effect meanwhile) and goes through after it.
-pub fn a_vmo_write_through_a_view_waits_for_the_servers_grant() -> Outcome {
-    let (pager, ch, v) = trap_file()?;
-    let vw = view(v)?;
-    TD_VH.store(vw, Ordering::SeqCst);
-    TD_VOFF.store(2 * TD_PAGE + 8, Ordering::SeqCst);
-    TD_DONE.store(0, Ordering::SeqCst);
-    TD_STATUS.store(u64::MAX, Ordering::SeqCst);
-    let t = new_thread(td_vmo_writer, 0)?;
-    let (key, off, len, kind) = pager_request(ch)?;
-    ensure_eq!(
-        (key, off, len, kind),
-        (TD_KEY, 2 * TD_PAGE, TD_PAGE, rt::abi::pager::GRANT),
-        "one GRANT request"
-    );
-    ensure_eq!(TD_DONE.load(Ordering::SeqCst), 0, "the writer waits");
-    ensure_eq!(fp_dirty(pager, v, 4)?.2.len(), 0, "and has written nothing");
-    ok(
-        sys::pager_grant(pager, v, 2 * TD_PAGE, TD_PAGE),
-        "grant the page",
-    )?;
-    wait_signal(t, sig::TERMINATED, 2000, "the write goes through")?;
-    sys::handle_close(t);
-    ensure_eq!(TD_STATUS.load(Ordering::SeqCst), 0, "OK");
-    ensure_eq!(
-        fp_dirty(pager, v, 4)?.2,
-        vec![(2 * TD_PAGE, TD_PAGE)],
-        "dirty"
-    );
-    // the server's own handle needs none
-    ok(
-        sys::vmo_write(v, 0, [1u8; 4].as_ptr(), 4),
-        "the server's own write",
-    )?;
-    fp_no_request(ch, "the server's own write")?;
-    for h in [vw, v, pager, ch] {
-        sys::handle_close(h);
-    }
-    Ok(())
-}
-
 /// One `pager_grant` of many pages is one call (the kernel runs it a leaf at a time and answers the sum); the writes it allows send no request, and the revoke answers the bytes still unspent. A range of
 /// more than `MAX_PAGER_RANGE_PAGES` is TOO_BIG.
 pub fn a_grant_ahead_of_many_pages_is_one_call_and_lets_writes_through() -> Outcome {
@@ -4369,7 +4319,7 @@ pub fn a_fresh_vmo_streams_its_bytes() -> Outcome {
     ensure_eq!(end_of(s)?, 5000, "the end of the file");
     // (a view and a granter need no size first either)
     let view = ok(
-        sys::vmo_create_view(v, u64::from(Rights::VMO.0), 0),
+        sys::file_create(v, u64::from(Rights::FILE.0), 0),
         "a view of a plain VMO",
     )?
     .a1 as u64;
@@ -4638,21 +4588,34 @@ pub fn a_stream_read_waits_for_a_page_of_a_pagers_vmo_and_of_its_child() -> Outc
     fp_supply(pager, v, 0, 0x11)?;
     let s = stream(v, ast::READ)?;
     s18_blocked_read(s, (pager, ch), v, (1, 8192, 0x22))?;
-    // (a child of it: a pager above, and its length not a whole number of pages)
+    // (STR20: a private copy of it is a File's copy, never a VMO's child: a pager above it, and its length not a whole number of pages)
+    ensure_eq!(
+        st(sys::vmo_create_child(
+            v,
+            0,
+            8000,
+            0,
+            rt::abi::child_flags::PRIVATE
+        )),
+        Some(S::NotSupported),
+        "no VMO's child has a pager above it"
+    );
+    let fv = view(v)?;
     let c = ok(
-        sys::vmo_create_child(v, 0, 8000, 0, rt::abi::child_flags::PRIVATE),
-        "a child of a pager's VMO",
+        sys::file_copy(fv, 0, 8000, 0, 0),
+        "a copy of a File over a pager's VMO",
     )?
     .a1 as u64;
-    ensure_eq!(vmo_info(c)?.content_size, 8000, "the child's own length");
+    ensure_eq!(file_info(c)?.content_size, 8000, "the copy's own length");
     let v2 = ok(
         sys::pager_create_vmo(pager, 4, 2 * 4096, 0),
         "a second pager's VMO",
     )?
     .a1 as u64;
+    let fv2 = view(v2)?;
     let c2 = ok(
-        sys::vmo_create_child(v2, 0, 8000, 0, rt::abi::child_flags::PRIVATE),
-        "a child of the second",
+        sys::file_copy(fv2, 0, 8000, 0, 0),
+        "a copy of a File over the second",
     )?
     .a1 as u64;
     let s2 = stream(c2, ast::READ)?;
@@ -4685,11 +4648,23 @@ pub fn a_stream_read_waits_for_a_page_of_a_pagers_vmo_and_of_its_child() -> Outc
         8000,
         "the child's own length"
     );
+    // (a copy that is not writable has no WRITE to make a stream with: ACCESS_DENIED; a writable one has, and a stream write over any copy is NOT_SUPPORTED)
     ensure_eq!(
         st(sys::stream_create(c2, ast::WRITE, 0, 0)),
-        Some(S::NotSupported),
-        "no WRITE stream over a child with a pager above it"
+        Some(S::AccessDenied),
+        "no WRITE stream over a copy that is not writable"
     );
+    let w2 = ok(
+        sys::file_copy(fv2, 0, 8000, 0, rt::abi::file_copy_flags::WRITABLE),
+        "a writable copy",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        st(sys::stream_create(w2, ast::WRITE, 0, 0)),
+        Some(S::NotSupported),
+        "no WRITE stream over a copy with a pager above it"
+    );
+    sys::handle_close(w2);
     for h in [s, s2, c, c2, v, v2, pager, ch] {
         sys::handle_close(h);
     }
@@ -4899,13 +4874,16 @@ pub fn a_stream_made_after_a_granter_commits_inside_the_grant() -> Outcome {
         v,
         Rights::VMO.0 & !rt::abi::rights::VmoRights::COMMIT.bits(),
     )?;
-    let before = stream(nocommit, ast::WRITE)?;
+    // (STR20: the granter binds the streams made from a File; one made from a VMO handle is the server's own and has none)
+    let nf = view(nocommit)?;
+    let before = stream(nf, ast::WRITE)?;
     let r = ok(sys::pager_create(), "pager_create")?;
     let (pager, ch) = (r.a1 as u64, r.a2 as u64);
     ok(sys::pager_attach_grants(pager, v, 5), "attach the granter")?;
     let r = ok(sys::pager_grant(pager, v, 0, 2 * 4096), "grant two pages")?;
     ensure_eq!(r.a1, 2 * 4096, "two pages granted");
-    let after = stream(nocommit, ast::WRITE)?;
+    let after = stream(nf, ast::WRITE)?;
+    let own = stream(nocommit, ast::WRITE)?;
     let buf = buf_map(4096, 0x66)? as u64;
     let iov = [buf, 100u64];
     let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, 0];
@@ -4915,6 +4893,11 @@ pub fn a_stream_made_after_a_granter_commits_inside_the_grant() -> Outcome {
         "a stream made before the granter, with no COMMIT: refused"
     );
     ensure_eq!(vmo_info(v)?.committed_pages, 0, "nothing committed");
+    ensure_eq!(
+        st(sys::stream_writev(own, args.as_ptr(), 32)),
+        Some(S::BadState),
+        "a stream made from a VMO handle has no granter to commit for it, however the file's grants stand"
+    );
     let r = sys::stream_writev(after, args.as_ptr(), 32);
     ensure_eq!(
         (r.status, r.a1),
@@ -4922,7 +4905,426 @@ pub fn a_stream_made_after_a_granter_commits_inside_the_grant() -> Outcome {
         "a stream made after it writes inside the grant"
     );
     ensure_eq!(vmo_info(v)?.committed_pages, 1, "and commits the page");
-    for h in [before, after, nocommit, v, pager, ch] {
+    for h in [before, after, own, nf, nocommit, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+// ---- STR20: a File is an object of its own (OD445) ----
+
+/// The kind of the object behind `h` (HANDLE_BASIC).
+fn kind_of(h: u64) -> Result<u64, Detail> {
+    Ok(rt::sys::handle_basic(h)
+        .map_err(|r| msg_e(r.status, line!()))?
+        .kind)
+}
+
+/// Every `vmo_` call answers WRONG_TYPE for a File (the checks in the resolver: before the right, before the arguments), and the four calls that take one succeed.
+pub fn a_file_refuses_every_vmo_call() -> Outcome {
+    let v = file(2, true, 5000)?;
+    let f = view(v)?;
+    ensure_eq!(kind_of(f)?, rt::abi::info::kind::FILE, "kind 20");
+    ensure_eq!(file_info(f)?.content_size, 5000, "the FILE topic");
+    let r = ok(sys::pager_create(), "pager_create")?;
+    let (pg, pch) = (r.a1 as u64, r.a2 as u64);
+    let mut b = [0u8; 8];
+    let mut topic = [0u8; rt::abi::info::VmoInfo::BYTES];
+    let private = rt::abi::child_flags::PRIVATE;
+    let calls = [
+        ("vmo_read", sys::vmo_read(f, 0, b.as_mut_ptr(), 8)),
+        ("vmo_write", sys::vmo_write(f, 0, b.as_ptr(), 8)),
+        ("vmo_commit", sys::vmo_commit(f, 0, 4096)),
+        ("vmo_decommit", sys::vmo_decommit(f, 0, 4096)),
+        ("vmo_set_size", sys::vmo_set_size(f, 4096)),
+        ("vmo_set_content_size", sys::vmo_set_content_size(f, 10)),
+        (
+            "vmo_create_child",
+            sys::vmo_create_child(f, 0, 4096, 0, private),
+        ),
+        (
+            "vmo_create_child (SNAPSHOT)",
+            sys::vmo_create_child(f, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT),
+        ),
+        ("vmo_seal", sys::vmo_seal(f)),
+        ("vmo_create_maker", sys::vmo_create_maker(f, 0)),
+        (
+            "file_create (a File is made from a VMO only)",
+            sys::file_create(f, u64::from(Rights::SAME.0), 0),
+        ),
+        ("pager_attach_grants", sys::pager_attach_grants(pg, f, 5)),
+        ("pager_grant", sys::pager_grant(pg, f, 0, 4096)),
+        ("pager_revoke", sys::pager_revoke(pg, f, 0, 4096)),
+        (
+            "the VMO topic",
+            sys::object_get_info(f, rt::abi::info::VMO, &mut topic),
+        ),
+    ];
+    for (what, r) in calls {
+        ensure_eq!(st(r), Some(S::WrongType), "{what} on a File");
+    }
+    // what takes a File: a mapping, a stream, a read request, a private copy
+    let at = ok(
+        sys::process_map_anywhere(me()?, f, 0, 4096, PF_R),
+        "map a File",
+    )?
+    .a1 as u64;
+    ok(sys::process_unmap(me()?, at), "unmap")?;
+    let s = stream(f, ast::READ)?;
+    let rq = ok(sys::vmo_read_async(f, 0, 8, 0), "a read request on a File")?.a1 as u64;
+    let c = ok(sys::file_copy(f, 0, 4096, 0, 0), "a private copy of a File")?.a1 as u64;
+    for h in [c, rq, s, f, v, pg, pch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// A File is made from a VMO and never from a File: `file_create` on a File is WRONG_TYPE, on the VMO it is made, and its rights are the source's narrowed to what a File may carry.
+pub fn a_file_cannot_be_made_from_a_file() -> Outcome {
+    let v = claimed_file(1, true, 100)?;
+    let f = view(v)?;
+    ensure_eq!(
+        st(sys::file_create(f, u64::from(Rights::SAME.0), 0)),
+        Some(S::WrongType),
+        "a File as the source"
+    );
+    ensure_eq!(
+        st(sys::file_create(0xdead_0000, u64::from(Rights::SAME.0), 0)),
+        Some(S::BadHandle),
+        "BAD_HANDLE comes first"
+    );
+    let dup = ok(
+        sys::handle_duplicate(f, Rights::SAME.0),
+        "a duplicate of a File",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        kind_of(dup)?,
+        rt::abi::info::kind::FILE,
+        "a duplicate is a File"
+    );
+    for h in [dup, f, v] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// A File never carries COMMIT, RESIZE or WAIT: `file_create` with one of them is INVALID_ARGS, and `Rights::SAME` from a maker's handle (which has all three) drops them.
+pub fn a_file_never_carries_commit_resize_or_wait() -> Outcome {
+    use rt::abi::rights::VmoRights;
+    let v = claimed_file(1, true, 100)?;
+    let never = VmoRights::COMMIT.bits() | VmoRights::RESIZE.bits() | Rights::WAIT.0;
+    let have = rt::sys::handle_basic(v)
+        .map_err(|r| msg_e(r.status, line!()))?
+        .rights as u32;
+    ensure!(
+        have & Rights::WAIT.0 != 0 && have & VmoRights::RESIZE.bits() != 0,
+        "the maker's handle has them"
+    );
+    let f = view(v)?;
+    let got = rt::sys::handle_basic(f)
+        .map_err(|r| msg_e(r.status, line!()))?
+        .rights as u32;
+    ensure_eq!(got & never, 0, "SAME drops what a File may not have");
+    ensure!(got & Rights::READ.0 != 0, "and keeps the rest");
+    for bit in [
+        VmoRights::COMMIT.bits(),
+        VmoRights::RESIZE.bits(),
+        Rights::WAIT.0,
+    ] {
+        ensure_eq!(
+            st(sys::file_create(v, u64::from(Rights::READ.0 | bit), 0)),
+            Some(S::InvalidArgs),
+            "a File with bit {bit:#x}"
+        );
+    }
+    for h in [f, v] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// A private copy of a File is a File (of a plain VMO's, and a pager's): kind 20, every `vmo_` call WRONG_TYPE, written through a mapping only and private, refused a WRITE stream, a copy of a
+/// copy is one too, and the arguments are checked.
+pub fn a_private_copy_of_a_file_is_a_file() -> Outcome {
+    let v = file(2, true, 8192)?;
+    ok(sys::vmo_write(v, 0, [0x31u8; 8192].as_ptr(), 8192), "fill")?;
+    let f = view(v)?;
+    let c = ok(
+        sys::file_copy(f, 0, 8192, 0, rt::abi::file_copy_flags::WRITABLE),
+        "a writable copy",
+    )?
+    .a1 as u64;
+    ensure_eq!(kind_of(c)?, rt::abi::info::kind::FILE, "a copy is a File");
+    ensure_eq!(
+        file_info(c)?.flags,
+        rt::abi::info::file_flags::COPY,
+        "marked a copy"
+    );
+    let mut b = [0u8; 1];
+    ensure_eq!(
+        st(sys::vmo_read(c, 0, b.as_mut_ptr(), 1)),
+        Some(S::WrongType),
+        "no vmo_read of a copy"
+    );
+    ensure_eq!(
+        st(sys::vmo_seal(c)),
+        Some(S::WrongType),
+        "no seal of a copy"
+    );
+    ensure_eq!(
+        st(sys::vmo_write(c, 0, b.as_ptr(), 1)),
+        Some(S::WrongType),
+        "no vmo_write of a copy"
+    );
+    // written through its mapping, and private
+    let at = ok(
+        sys::process_map_anywhere(me()?, c, 0, 8192, PF_R | PF_W),
+        "map the copy",
+    )?
+    .a1 as u64;
+    // SAFETY: `at` is the start of the 8192-byte writable mapping just made.
+    unsafe { core::ptr::write_volatile(at as *mut u8, 0x77) };
+    ensure_eq!(vmo_bytes(f, 0, 1)?[0], 0x31, "the file never saw it");
+    ensure_eq!(vmo_bytes(c, 0, 1)?[0], 0x77, "the copy holds it");
+    ensure_eq!(
+        vmo_bytes(c, 4096, 1)?[0],
+        0x31,
+        "and the file's page it never wrote"
+    );
+    let mut one = [0u8; 1];
+    ensure_eq!(
+        st(sys::vmo_read(v, 0, one.as_mut_ptr(), 1)),
+        Some(S::Ok),
+        "the VMO"
+    );
+    ensure_eq!(one[0], 0x31, "is as it was");
+    // a stream over a copy reads and is never written
+    ensure_eq!(
+        st(sys::stream_create(c, ast::WRITE, 0, 0)),
+        Some(S::NotSupported),
+        "a WRITE stream over a copy"
+    );
+    let s = stream(c, ast::READ)?;
+    ensure_eq!(read_all(s, 1)?[0], 0x77, "a READ stream reads the copy");
+    // a copy of a copy
+    let c2 = ok(sys::file_copy(c, 0, 4096, 0, 0), "a copy of a copy")?.a1 as u64;
+    ensure_eq!(kind_of(c2)?, rt::abi::info::kind::FILE, "a File too");
+    ensure_eq!(vmo_bytes(c2, 0, 1)?[0], 0x77, "it sees what the copy wrote");
+    // the arguments
+    ensure_eq!(
+        st(sys::file_copy(v, 0, 4096, 0, 0)),
+        Some(S::WrongType),
+        "a VMO is no source"
+    );
+    ensure_eq!(
+        st(sys::file_copy(f, 1, 4096, 0, 0)),
+        Some(S::InvalidArgs),
+        "an offset that is not a page's"
+    );
+    ensure_eq!(
+        st(sys::file_copy(f, 0, 4096, 0, 2)),
+        Some(S::InvalidArgs),
+        "a flag that is not one"
+    );
+    ensure_eq!(
+        st(sys::file_copy(0xdead_0000, 0, 4096, 0, 0)),
+        Some(S::BadHandle),
+        "a stale handle"
+    );
+    // a copy is charged to the job it names: a job with no pages cannot pay for a writable one, and nothing is made
+    let nopages = job_kb(root_job()?, u64::MAX, u64::MAX, 0, u64::MAX)?;
+    let objects = objects_of(nopages)?;
+    ensure_eq!(
+        st(sys::file_copy(
+            f,
+            0,
+            8192,
+            nopages,
+            rt::abi::file_copy_flags::WRITABLE
+        )),
+        Some(S::Quota),
+        "a job that cannot pay for the copy"
+    );
+    ensure_eq!(objects_of(nopages)?, objects, "nothing was made");
+    sys::handle_close(nopages);
+    sys::process_unmap(me()?, at);
+    for h in [c2, s, c, f, v] {
+        sys::handle_close(h);
+    }
+    // a File over a pager's VMO is copied too
+    let (pager, ch, pv) = file_pager(2 * FP_PAGE)?;
+    let pf = view(pv)?;
+    let pc = ok(
+        sys::file_copy(pf, 0, 2 * FP_PAGE, 0, 0),
+        "a copy of a pager's File",
+    )?
+    .a1 as u64;
+    ensure_eq!(kind_of(pc)?, rt::abi::info::kind::FILE, "a File");
+    for h in [pc, pf, pv, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// No VMO has a pager above it: `vmo_create_child` of a pager's VMO (FILE or not) is NOT_SUPPORTED, PRIVATE and SNAPSHOT alike, and of a child of an ordinary VMO it is made.
+pub fn a_vmo_never_has_a_pager_above_it() -> Outcome {
+    let (pager, ch, v) = file_pager(2 * FP_PAGE)?;
+    let plain_pv = ok(
+        sys::pager_create_vmo(pager, 9, 2 * FP_PAGE, 0),
+        "a pager's VMO that is no file",
+    )?
+    .a1 as u64;
+    for (what, h) in [("a FILE VMO", v), ("a pager's VMO", plain_pv)] {
+        for (how, flags) in [
+            ("PRIVATE", rt::abi::child_flags::PRIVATE),
+            ("SNAPSHOT", rt::abi::child_flags::SNAPSHOT),
+        ] {
+            ensure_eq!(
+                st(sys::vmo_create_child(h, 0, FP_PAGE, 0, flags)),
+                Some(S::NotSupported),
+                "{how} child of {what}"
+            );
+        }
+    }
+    let o = vmo(2)?;
+    let c = ok(
+        sys::vmo_create_child(o, 0, 4096, 0, rt::abi::child_flags::PRIVATE),
+        "a child of an ordinary VMO",
+    )?
+    .a1 as u64;
+    let cc = ok(
+        sys::vmo_create_child(c, 0, 4096, 0, rt::abi::child_flags::PRIVATE),
+        "and a child of that",
+    )?
+    .a1 as u64;
+    for h in [cc, c, o, plain_pv, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// A stream made from a VMO handle is the server's own side: it asks no grant and raises the limit with what it writes, while the File's side (`granted`) meets it.
+pub fn a_stream_made_from_the_vmo_raises_the_limit_and_asks_nobody() -> Outcome {
+    let v = file(16, true, 0)?;
+    let r = ok(sys::pager_create(), "pager_create")?;
+    let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+    ok(
+        sys::pager_attach_grants(pager, v, GRANT_KEY),
+        "pager_attach_grants",
+    )?;
+    ensure_eq!(vmo_info(v)?.limit, 0, "no byte granted");
+    let s = stream(v, ast::WRITE | ast::APPEND)?;
+    let buf = buf_map(3 * 4096, 0x5a)?;
+    let w = sys::stream_xfer(s, true, buf, 3 * 4096, AT);
+    ensure_eq!(
+        (w.status, w.a1),
+        (0, 3 * 4096),
+        "the server's own write goes"
+    );
+    fp_no_request(ch, "the server's own stream asks nobody")?;
+    ensure_eq!(vmo_info(v)?.content_size, 3 * 4096, "the content grew");
+    ensure!(
+        vmo_info(v)?.limit >= 3 * 4096,
+        "and the limit with it: {}",
+        vmo_info(v)?.limit
+    );
+    for h in [s, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// A read request on a File ends at the file's last byte: of an ordinary file's VMO and a FILE pager's (whose pages the pager supplies).
+pub fn a_read_request_on_a_file_stops_at_its_last_byte() -> Outcome {
+    let v = file(2, true, 100)?;
+    ok(sys::vmo_write(v, 0, [0x42u8; 100].as_ptr(), 100), "fill")?;
+    let f = view(v)?;
+    let rq = ok(sys::vmo_read_async(f, 0, 4096, 0), "a read request")?.a1 as u64;
+    wait_signal(rq, sig::READABLE, 2000, "the request completes")?;
+    let (_, outcome, actual, bytes) = rr_result(rq, 4096);
+    ensure_eq!((outcome, actual), (0, 100), "ends at the last byte");
+    ensure!(bytes.iter().all(|&b| b == 0x42), "with the file's bytes");
+    sys::handle_close(rq);
+    // a FILE pager's
+    let (pager, ch, pv) = file_pager(100)?;
+    let pf = view(pv)?;
+    let rq = ok(
+        sys::vmo_read_async(pf, 0, 4096, 0),
+        "a request on a pager's File",
+    )?
+    .a1 as u64;
+    let (_, off, _, kind) = pager_request(ch)?;
+    ensure_eq!((off, kind), (0, rt::abi::pager::READ), "the pager is asked");
+    fp_supply(pager, pv, 0, 0x11)?;
+    wait_signal(rq, sig::READABLE, 2000, "the request completes")?;
+    let (_, outcome, actual, _) = rr_result(rq, 4096);
+    ensure_eq!((outcome, actual), (0, 100), "ends at the last byte");
+    for h in [rq, pf, pv, pager, ch, f, v] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// STR20: what a File may do: it is mapped, a stream is made from it, a private copy is made from it and a read request reads it (the four calls that take one).
+pub fn a_file_is_mapped_streamed_copied_and_read_by_request() -> Outcome {
+    let v = file(1, true, 3000)?;
+    let data: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8 + 1).collect();
+    ok(sys::vmo_write(v, 0, data.as_ptr(), data.len()), "fill")?;
+    let f = view(v)?;
+    // mapped
+    ensure_eq!(
+        vmo_bytes(f, 0, 3000)?,
+        data,
+        "a mapping of the File shows the bytes"
+    );
+    // streamed
+    let s = stream(f, ast::READ)?;
+    ensure_eq!(
+        read_all(s, 4000)?,
+        data,
+        "a stream made from the File reads them and stops at the end"
+    );
+    // copied
+    let c = ok(sys::file_copy(f, 0, 4096, 0, 0), "a copy")?.a1 as u64;
+    ensure_eq!(vmo_bytes(c, 0, 3000)?, data, "a copy shows them");
+    // read by request
+    let rq = ok(sys::vmo_read_async(f, 0, 4096, 0), "a read request")?.a1 as u64;
+    wait_signal(rq, sig::READABLE, 2000, "the request completes")?;
+    let (_, outcome, actual, bytes) = rr_result(rq, 4096);
+    ensure_eq!((outcome, actual), (0, 3000), "ends at the last byte");
+    ensure_eq!(&bytes[..3000], &data[..], "with the file's bytes");
+    for h in [rq, c, s, f, v] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// A file that grew after its File was made is read and mapped to its new end (the File shows the file's content, not the size it was made at).
+pub fn a_disk_file_that_grew_is_read_and_mapped_to_its_end() -> Outcome {
+    let v = file(2, true, 100)?;
+    let f = view(v)?;
+    ensure_eq!(file_info(f)?.content_size, 100, "made at 100 bytes");
+    ok(
+        sys::vmo_set_content_size(v, 5000),
+        "the server grows the file",
+    )?;
+    ok(sys::vmo_write(v, 0, [0x42u8; 5000].as_ptr(), 5000), "fill")?;
+    ensure_eq!(file_info(f)?.content_size, 5000, "the File shows it");
+    let rq = ok(
+        sys::vmo_read_async(f, 4096, 4096, 0),
+        "a read at the new tail",
+    )?
+    .a1 as u64;
+    wait_signal(rq, sig::READABLE, 2000, "the request completes")?;
+    let (_, outcome, actual, _) = rr_result(rq, 4096);
+    ensure_eq!((outcome, actual), (0, 5000 - 4096), "ends at the new end");
+    ensure_eq!(
+        vmo_bytes(f, 4096, 904)?,
+        vec![0x42u8; 904],
+        "and a mapping reaches it"
+    );
+    for h in [rq, f, v] {
         sys::handle_close(h);
     }
     Ok(())

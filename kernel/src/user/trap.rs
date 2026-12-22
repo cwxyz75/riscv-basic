@@ -395,23 +395,21 @@ fn asid_generation() -> u64 {
 
 /// Resolve the VMO handle `h` of the calling thread with `need` (P1, Q-b12, OMM3): the caller's table looked up with **no lock** in one epoch read section (the
 /// registry's slot cells, OD276), interrupts off for its length. The call is linearised here: a close that completed before the lookup answers BAD_HANDLE, one
-/// that completes after does not stop the call (a VMO's id is never valid again once it is gone: the copy answers BAD_HANDLE then). Also whether the handle names a **view**
-/// (STR4: a write through a view of a VMO made with `TRAP_DIRTY` waits for the server's grant).
+/// that completes after does not stop the call (a VMO's id is never valid again once it is gone: the copy answers BAD_HANDLE then). A File is no VMO: WRONG_TYPE (STR20).
 #[inline(never)]
-fn vmo_resolve_view(
+fn vmo_resolve(
     cx: &mut super::call::CallCx,
     h: u64,
     need: Rights,
-) -> Result<(kcore::aspace::VmoRef, bool), ReplyErr> {
+) -> Result<kcore::aspace::VmoRef, ReplyErr> {
     let (objs, caller) = cx.split();
     let was = crate::irq::save_and_disable();
     let r = {
         let _pin = klock::kdomain::pin();
-        ipc::vmo_flags_of(objs.registry_for_call(), caller.handles, Handle(h), need)
+        ipc::vmo_of(objs.registry_for_call(), caller.handles, Handle(h), need)
     };
     crate::irq::restore(was);
-    r.map(|(id, f)| (id, f & ipc::vmo_obj::VIEW != 0))
-        .map_err(|e| (e, None, None))
+    r.map_err(|e| (e, None, None))
 }
 
 /// `vmo_resolve` with no right required, and the handle's rights (for `vmo_commit`, whose right depends on the VMO's kind: `ksys::commit_right`).
@@ -577,9 +575,9 @@ fn copy_deferred(d: &ksys::Deferred) -> Result<(), Status> {
 #[inline(never)]
 fn vmo_rw_call(cx: &mut super::call::CallCx, writing: bool, a: [u64; 6]) -> Reply {
     let need = if writing { Rights::WRITE } else { Rights::READ };
-    let (id, view) = vmo_resolve_view(cx, a[0], need)?;
+    let id = vmo_resolve(cx, a[0], need)?;
     let job = cx.job;
-    let (r, pager) = vmo_rw_locked(writing, (id, job, view), cx.aspace(), a);
+    let (r, pager) = vmo_rw_locked(writing, (id, job), cx.aspace(), a);
     put_need_back(pager);
     r
 }
@@ -683,13 +681,13 @@ fn read_result_copy(
 #[inline(never)]
 fn vmo_rw_locked(
     writing: bool,
-    (id, job, view): (kcore::aspace::VmoRef, kcore::job::JobId, bool),
+    (id, job): (kcore::aspace::VmoRef, kcore::job::JobId),
     aspace: &alloc::sync::Arc<klock::aslock::AsCell>,
     a: [u64; 6],
 ) -> (Reply, Option<kcore::aspace::PagerNeed>) {
     let _as = klock::aslock::AsCell::hold(aspace);
     let mut mem = crate::vmofam::Session::local();
-    let r = ksys::vmo_rw_view(writing, aspace.held_mut(), &mut mem, (id, job, view), a);
+    let r = ksys::vmo_rw_resolved(writing, aspace.held_mut(), &mut mem, (id, job), a);
     (r, mem.take_need())
 }
 
@@ -2575,7 +2573,8 @@ pub(super) fn mem_route(n: usize, a: &[u64; 6]) -> bool {
         | nr::VMO_READ_RESULT
         | nr::VMO_SET_CONTENT_SIZE
         | nr::STREAM_CREATE
-        | nr::VMO_CREATE_VIEW
+        | nr::FILE_CREATE
+        | nr::FILE_COPY
         | nr::VMO_CREATE_MAKER
         | nr::STREAM_READV
         | nr::STREAM_WRITEV
@@ -2619,7 +2618,7 @@ fn commit_pages(n: usize, a: [u64; 6]) -> Option<u64> {
         nr::FUTEX_WAIT | nr::FUTEX_LOCK_PI | nr::FUTEX_UNLOCK_PI | nr::FUTEX_REQUEUE => 1,
         nr::VMO_CREATE if a[2] & abi::vmo_flags::LARGE == 0 => a[0],
         nr::VMO_COMMIT => a[2],
-        nr::VMO_CREATE_CHILD => a[2],
+        nr::VMO_CREATE_CHILD | nr::FILE_COPY => a[2],
         nr::VMO_SET_SIZE => a[1],
         // (T324: a kernel copy that faults a page in under a machine out of frames; it rewrites or rereads the same bytes if it is tried again)
         nr::VMO_WRITE | nr::VMO_READ if kcore::swap::on() => a[3],
@@ -2764,6 +2763,7 @@ fn syscall_special(
         | nr::VMO_DECOMMIT
         | nr::VMO_SET_SIZE
         | nr::VMO_CREATE_CHILD
+        | nr::FILE_COPY
         | nr::VMO_SEAL
         | nr::PROCESS_CLONE_REGION
         | nr::PROCESS_CLONE_HANDLES
@@ -2820,7 +2820,7 @@ fn direct_call(n: usize, a: [u64; 6], cx: Option<&mut super::call::CallCx>) -> O
         // (STR1: streams and the content size, with no `OBJ0`: the family's sections and the holds of `stream.rs`)
         (nr::VMO_SET_CONTENT_SIZE, Some(cx)) => super::stream::set_size_call(cx, a),
         (nr::STREAM_CREATE, Some(cx)) => super::calls::stream_create_call(cx, a),
-        (nr::VMO_CREATE_VIEW, Some(cx)) => super::calls::vmo_create_view_call(cx, a),
+        (nr::FILE_CREATE, Some(cx)) => super::calls::file_create_call(cx, a),
         (nr::VMO_CREATE_MAKER, Some(cx)) => super::calls::vmo_create_maker_call(cx, a),
         (nr::STREAM_READV | nr::STREAM_WRITEV, Some(cx)) => {
             super::stream::xfer_call(cx, n == nr::STREAM_WRITEV, a)

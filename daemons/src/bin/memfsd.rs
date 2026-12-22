@@ -616,7 +616,8 @@ impl Backend for Tree {
                 let (off, len) = self.fs.image_extent(node).unwrap_or((0, 0));
                 // The file's own VMO, read-only: the file starts at offset 0 of it.
                 let v = self.file_vmo(node, off, len)?;
-                let d = sys::handle_duplicate(v, FILE_VMO_RIGHTS);
+                // (STR20: what a client holds of a file's VMO is a File, whatever backs it: a plain duplicate of the image's VMO would be memory the client could `vmo_read`, and no `file_copy` source)
+                let d = sys::file_create(v, u64::from(FILE_VMO_RIGHTS), 0);
                 if d.status != 0 {
                     return Err(d.status);
                 }
@@ -638,7 +639,7 @@ impl Backend for Tree {
                 // (a view, not a duplicate: what holds it is counted, so the file's unused grant goes back when the last holder leaves)
                 self.charge_holder(node, v)?;
                 self.hold(node)?;
-                let d = sys::vmo_create_view(v, u64::from(rights), 0);
+                let d = sys::file_create(v, u64::from(rights), 0);
                 self.rearm(NOHOLD_KEY | u64::from(node));
                 if d.status != 0 {
                     return Err(d.status);
@@ -844,7 +845,7 @@ impl Tree {
         if tmp {
             self.hold(node)?;
         }
-        let v = sys::vmo_create_view(maker, view, 0);
+        let v = sys::file_create(maker, view, 0);
         if v.status != 0 {
             if tmp {
                 self.rearm(key);
