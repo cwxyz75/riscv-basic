@@ -603,13 +603,6 @@ impl Backend for Tree {
             .map_err(|e| err_status(e, 0))
     }
 
-    fn append(&mut self, node: NodeId, data: &[u8]) -> Result<(u64, usize), i32> {
-        let e = |e| err_status(e, 0);
-        let at = self.fs.size(node).map_err(e)?;
-        let n = self.fs.write(node, at, data).map_err(e)?;
-        Ok((at, n))
-    }
-
     fn get_vmo(&mut self, node: NodeId, conn_rights: u32, lent: Lent) -> Result<(u64, u64), i32> {
         // The File's rights: WRITE only on a connection that may write (Q-PXM Q3). A file of the boot image is read-only whatever the connection says.
         let write = conn_rights & pr::WRITE == pr::WRITE;

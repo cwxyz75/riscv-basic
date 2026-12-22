@@ -1491,7 +1491,6 @@ pub extern "C" fn dup(fd: c_int) -> c_int {
 #[no_mangle]
 pub extern "C" fn _exit(code: c_int) -> ! {
     crate::spawn::vfork_child_exit(code);
-    crate::fd::release_all();
     rt::sys::exit(code)
 }
 

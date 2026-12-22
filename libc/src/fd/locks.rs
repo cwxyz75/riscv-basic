@@ -17,6 +17,7 @@
 //! A descriptor that is not a file (a pipe, a socket, an epoll set) takes the call as it always did: granted, nothing held.
 
 use super::*;
+use core::sync::atomic::AtomicUsize;
 use rt::abi::signals::{PEER_CLOSED, READABLE};
 
 const F_RDLCK: i16 = 0;

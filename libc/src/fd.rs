@@ -7,40 +7,33 @@
 //! **The table and the descriptions (LSC2, OD373).** A descriptor is a reference to an open file description ([`Entry`]: a
 //! stream, a [`File`] or a socket), counted; `dup`, `vfork` and `fork` share it. **[`FDS`] is taken only to look an entry up,
 //! clone it, insert or remove it**: never across a system call that can block or a request to a server, and an entry is never
-//! dropped under it (the last drop closes handles and may talk to a server). A file's position is under the description's own
-//! lock, held across the server's answer (a `read` or `write` is atomic with respect to the offset); after a `fork` it is in a
-//! page the processes share, under a robust process-shared mutex there. `pread`, `pwrite`, `fstat` and the other calls that do
-//! not use the position take no lock: each is a request of its own, with its own transaction id ([`conn`]). The lock order is
-//! the table, or the description and then its shared slot; neither is taken while the other is held, but by `release_all`,
-//! which only tries.
+//! dropped under it (the last drop closes handles and may talk to a server). `pread`, `pwrite`, `fstat` and the other calls that do
+//! not use the position take no lock: each is a request of its own, with its own transaction id ([`conn`]).
 //!
-//! **A file's data (SIO4, OD383).** At the first `read` or `write` a description asks its server for the file's VMO and state page
-//! ([`Direct`]; one without them, `memfsd`'s files and every other server's, goes on by the protocol). From then a read, and a write inside the file's
-//! size, are a system call on the VMO and no message; a write past the size, an append (`APPEND`, one message) and a truncate are the server's.
-//!
-//! **A file with a stream (STR9).** A server that stores a file's data by stream answers `OPEN` with the kernel **stream** as the reply's handle, and the
-//! description keeps it ([`File::stream`]). The stream's own offset is the description's offset, so for such a file there is no [`Pos`], no shared slot and no lock of ours: `read`,
+//! **A file with a stream (STR9, STR17).** A server that stores a file's data answers `OPEN` with a handle the client makes the kernel **stream** from, and the
+//! description keeps it ([`File::stream`]). The stream's own offset is the description's offset, so for such a file there is no offset of ours and no lock of ours: `read`,
 //! `write`, `writev`, `lseek` and the `O_APPEND` mode (the stream's `APPEND` flag, set at `OPEN`, by `fcntl(F_SETFL)` or by the start of a program with the descriptor)
 //! are system calls on the stream, and the kernel makes each atomic with respect to the offset; `pread` and `pwrite` give the stream an offset and leave its own where it is.
-//! A `fork` shares the offset because the child's handles are the parent's objects (`fork_prepare`, `fork_abort` and `release_all` leave such a file alone), and a program
+//! A `fork` shares the offset because the child's handles are the parent's objects, and a program
 //! started with the descriptor gets a duplicate of the same stream ([`stdio_for_child`]). A call that is interrupted goes back to the caller (`EINTR`): none is made again here.
-//! Everything else (`fstat`, `ftruncate`, `fsync`, `mmap`'s VMO) stays a message on the connection. A file whose server sent no stream is the paragraph above, unchanged.
+//! Everything else (`fstat`, `ftruncate`, `fsync`, `mmap`'s VMO) stays a message on the connection.
+//!
+//! **A file with no stream** (a server with no stored data: `devd`'s `/dev/null`, `/dev/zero` and `/dev/urandom`) is read and written by message (`READ`, `WRITE`) at an offset this
+//! description keeps under its own lock, held across the server's answer. That offset is this process's own: a `fork` child has a copy, as it has of the rest of the description.
+//! An append (`O_APPEND`) asks the server for the file's size and writes there.
 
 pub(crate) mod locks;
 
 use crate::errno;
 use crate::poll::{Look, Watchers};
-use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_long, c_void};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use fdtable::Table;
 use proto::file::{flags as pf, rights, status as ps, MAX_IO};
 use rt::abi::rights::Rights;
 use rt::abi::status::Status;
-use rt::direct::Direct;
 use rt::fs::Fs;
 use rt::sync::Mutex;
 use sockshim::{Kind, Local};
@@ -199,29 +192,13 @@ pub struct File {
     path: Option<pathres::Comps>,
     readable: bool,
     writable: bool,
+    /// `O_APPEND` of a file with no stream (a file with one has the stream's flag).
     append: AtomicBool,
-    pos: Mutex<Pos>,
-    /// The file's data: [`UNASKED`], [`NONE`], or the address of a boxed [`Direct`], set once.
-    direct: AtomicUsize,
-    /// The stream its server gave (STR9), 0 for none: the description's offset and its append mode are the stream's, and `pos`, `direct` and `append` are not used.
+    /// The offset of a file with no stream, under the description's lock (held across the server's answer).
+    pos: Mutex<u64>,
+    /// The stream its server gave (STR9), 0 for none: the description's offset and its append mode are the stream's, and `pos` and `append` are not used.
     stream: u64,
 }
-
-/// [`File::direct`]: not asked for yet, and the server has none to give.
-const UNASKED: usize = 0;
-const NONE: usize = 1;
-
-/// Where a description's offset is.
-struct Pos {
-    /// The offset, while it is this process's own.
-    off: u64,
-    /// Once the description has been through a `fork`: the slot of the shared description that holds the offset (S11-FORK);
-    /// [`OWN`] before.
-    shared: u32,
-}
-
-/// Not a slot of the shared descriptions.
-const OWN: u32 = u32::MAX;
 
 impl File {
     fn new(
@@ -239,8 +216,7 @@ impl File {
             readable,
             writable,
             append: AtomicBool::new(append),
-            pos: Mutex::new(Pos { off, shared: OWN }),
-            direct: AtomicUsize::new(UNASKED),
+            pos: Mutex::new(off),
             stream,
         }
     }
@@ -330,57 +306,12 @@ impl File {
         Ok(done)
     }
 
-    /// The file's data, asked for at the first use. Two threads may ask at once: one answer is kept and the other dropped (no lock).
-    fn direct(&self) -> Option<&Direct> {
-        let mut at = self.direct.load(Ordering::Acquire);
-        if at == UNASKED {
-            let got = Direct::attach(&mut conn(self.ch))
-                .map_or(NONE, |d| Box::into_raw(Box::new(d)) as usize);
-            at = match self.direct.compare_exchange(
-                UNASKED,
-                got,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => got,
-                Err(theirs) => {
-                    if got != NONE {
-                        // SAFETY: the box just made, which nobody else was told of.
-                        drop(unsafe { Box::from_raw(got as *mut Direct) });
-                    }
-                    theirs
-                }
-            };
-        }
-        // SAFETY: a value that is neither is a box leaked into the word, freed only by `drop` (which has the only reference to the file).
-        (at != NONE).then(|| unsafe { &*(at as *const Direct) })
-    }
-
     /// Fill `out` from `off`: how much was read, short only at the file's end (`Err` only if nothing was read).
     fn read_data(&self, off: u64, out: &mut [u8]) -> Result<usize, i32> {
         if self.stream != 0 {
             return self.stream_read(off, out);
         }
-        let mut done = 0;
-        if let Some(d) = self.direct() {
-            while done < out.len() {
-                match d.read(off + done as u64, &mut out[done..]) {
-                    Ok(Some(0)) => return Ok(done),
-                    Ok(Some(k)) => done += k,
-                    Ok(None) => break,
-                    Err(e) if done == 0 => return Err(e),
-                    Err(_) => return Ok(done),
-                }
-            }
-            if done == out.len() {
-                return Ok(done);
-            }
-        }
-        match read_at(self.ch, off + done as u64, &mut out[done..]) {
-            Ok(k) => Ok(done + k),
-            Err(e) if done == 0 => Err(e),
-            Err(_) => Ok(done),
-        }
+        read_at(self.ch, off, out)
     }
 
     /// Write `data` at `off`: how much was written (`Err` only if nothing was).
@@ -388,18 +319,7 @@ impl File {
         if self.stream != 0 {
             return self.stream_write(off, data);
         }
-        let done = match self.direct() {
-            Some(d) if !data.is_empty() => d.write(off, data)?,
-            _ => 0,
-        };
-        if done == data.len() {
-            return Ok(done);
-        }
-        match write_at(self.ch, off + done as u64, &data[done..]) {
-            Ok(k) => Ok(done + k),
-            Err(e) if done == 0 => Err(e),
-            Err(_) => Ok(done),
-        }
+        write_at(self.ch, off, data)
     }
 
     /// The rights this description was opened with.
@@ -415,32 +335,19 @@ impl File {
                 .stream_info()
                 .is_ok_and(|i| i.flags & rt::abi::stream::APPEND != 0);
         }
-        // (held while the slot is looked at, so that it stays this description's: `release_all` skips a description in use)
-        let p = self.pos.lock();
         self.append.load(Ordering::Relaxed)
-            || (p.shared != OWN && shared_slot(p.shared).append.load(Ordering::SeqCst) != 0)
     }
 
-    /// From now on every write is made at the file's end, by every process that shares the description: a `fork` child that
-    /// starts a program with it says so for its parent too ([`stdio_for_child`]).
+    /// From now on every write is made at the file's end.
     fn set_append(&self) {
         if self.stream != 0 {
             let _ = self.set_append_mode(true);
             return;
         }
-        let p = self.pos.lock();
         self.append.store(true, Ordering::Relaxed);
-        if p.shared != OWN {
-            let slot = shared_slot(p.shared);
-            // (under the slot's lock: a sharer's write that is under way keeps the mode it began with)
-            slot.lock();
-            slot.append.store(1, Ordering::SeqCst);
-            slot.unlock();
-        }
     }
 
-    /// `fcntl(F_SETFL)`'s `O_APPEND`: on or off. For a stream it is the stream's `APPEND` flag, which every holder of the stream sees; else this description's mode (off does
-    /// not clear what a `fork` sibling's start of a program set in the shared slot: that mode is for good).
+    /// `fcntl(F_SETFL)`'s `O_APPEND`: on or off. For a stream it is the stream's `APPEND` flag, which every holder of the stream sees; else this description's mode.
     fn set_append_mode(&self, on: bool) -> Result<(), i32> {
         if self.stream != 0 {
             let r = rt::sys::stream_set_flags(
@@ -453,17 +360,12 @@ impl File {
                 Ok(())
             };
         }
-        if on {
-            self.set_append();
-        } else {
-            let _p = self.pos.lock();
-            self.append.store(false, Ordering::Relaxed);
-        }
+        let _p = self.pos.lock();
+        self.append.store(on, Ordering::Relaxed);
         Ok(())
     }
 
-    /// Run `f` on the offset, atomically with respect to every other use of it: by this process's threads, and by the
-    /// processes that share the description.
+    /// Run `f` on the offset of a file with no stream, atomically with respect to every other use of it by this process's threads.
     fn with_pos<R>(&self, f: impl FnOnce(&mut u64) -> R) -> R {
         self.with_pos_append(|off, _| f(off))
     }
@@ -472,31 +374,13 @@ impl File {
     fn with_pos_append<R>(&self, f: impl FnOnce(&mut u64, bool) -> R) -> R {
         let mut p = self.pos.lock();
         let append = self.append.load(Ordering::Relaxed);
-        if p.shared == OWN {
-            return f(&mut p.off, append);
-        }
-        let slot = shared_slot(p.shared);
-        slot.lock();
-        let mut off = slot.off.load(Ordering::SeqCst);
-        let r = f(&mut off, append || slot.append.load(Ordering::SeqCst) != 0);
-        slot.off.store(off, Ordering::SeqCst);
-        slot.unlock();
-        r
+        f(&mut p, append)
     }
 }
 
 impl Drop for File {
-    /// The description goes: its hold on the shared description is given up (the slot is free at the last), then its connection closes.
+    /// The description goes: its stream, then its connection, close.
     fn drop(&mut self) {
-        let shared = self.pos.lock().shared;
-        if shared != OWN {
-            drop_hold(shared, true);
-        }
-        let d = *self.direct.get_mut();
-        if d != UNASKED && d != NONE {
-            // SAFETY: the box `direct` leaked into the word; nothing refers to the file any more.
-            drop(unsafe { Box::from_raw(d as *mut Direct) });
-        }
         if self.stream != 0 {
             rt::sys::handle_close(self.stream);
         }
@@ -845,325 +729,12 @@ fn fail(status: impl Into<i32>) -> c_int {
     -1
 }
 
-// ---- open file descriptions shared by a `fork` (S11-FORK) ----
+// ---- `fork` ----
 
-/// Slots in one chunk of shared descriptions, chunk pointers in a page of the directory, and pages in the directory: 64 x 512 x 256 = 8,388,608
-/// slots, eight times the hard limit on descriptors (OD408).
-const PER_CHUNK: usize = 256;
-const DIR_PTRS: usize = 4096 / core::mem::size_of::<usize>();
-const DIR_PAGES: usize = 64;
-const CHUNKS: usize = DIR_PAGES * DIR_PTRS;
-
-/// One open file description's state that a `fork` parent and child share: its offset and the lock that makes a use of it
-/// atomic, and how many processes hold it (0: the slot is free).
-#[repr(C)]
-struct Slot {
-    refs: AtomicU32,
-    /// Not 0 once a sharer started a program with the description: every write is at the end from then on ([`File::set_append`]).
-    append: AtomicU32,
-    off: AtomicU64,
-    /// A robust process-shared mutex: a process that dies holding it does not strand the others.
-    lock: UnsafeCell<crate::thread::Mutex_>,
-}
-
-// SAFETY: `lock` is reached only through the `pthread_mutex_*` calls, which are made for concurrent use; the rest is atomic.
-unsafe impl Sync for Slot {}
-
-/// The start of a chunk, in its own shared mapping: how many of its slots are taken (a hint for the search: the bits are the truth) and which.
-/// A fresh zeroed chunk is all free. A slot's bit is set before its `refs` is 1 and cleared after its `refs` went to 0.
-#[repr(C, align(8))]
-struct Header {
-    used: AtomicU32,
-    taken: [AtomicU64; PER_CHUNK / 64],
-}
-
-const HEADER_BYTES: usize = 64;
-const _: () = assert!(core::mem::size_of::<Header>() <= HEADER_BYTES);
-const CHUNK_BYTES: usize =
-    (HEADER_BYTES + PER_CHUNK * core::mem::size_of::<Slot>()).next_multiple_of(4096);
-
-/// The directory of chunks: each entry a page (an anonymous private mapping of `DIR_PTRS` chunk pointers) made on demand, 0 for one not made.
-/// A chunk is an anonymous mapping that `fork` maps into the child shared, not copied; 0 for one not made. A child has a copy of the directory
-/// (its pages are private memory) that names the same chunks its parent had, and what either makes later is its own (and its children's).
-static DIR: [AtomicUsize; DIR_PAGES] = [const { AtomicUsize::new(0) }; DIR_PAGES];
-
-/// The slots given back by this process (taken after a `File`'s `pos` lock at most, never under `FDS` or a slot's lock, and only ever tried:
-/// `claim_slot`, `drop_hold`), newest last: each is tried first by the next claim (another process of the family may have taken it,
-/// which the slot's bit says). A refused `try_reserve` forgets the slot, which the wrap of the search finds again.
-static FREED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-
-/// The chunk of the last claim (the search starts there).
-static HINT: AtomicUsize = AtomicUsize::new(0);
-
-impl Slot {
-    fn lock(&self) {
-        // SAFETY: the mutex was made by `claim_slot` before the slot's index was stored anywhere.
-        unsafe {
-            match crate::thread::pthread_mutex_lock(self.lock.get()) {
-                0 => {}
-                // (EOWNERDEAD: a process was killed inside a call; the offset is one word, so there is nothing to repair)
-                130 => {
-                    crate::thread::pthread_mutex_consistent(self.lock.get());
-                }
-                // (going on without the lock would let two processes' calls run over each other with nobody told)
-                e => panic!("a shared file offset's lock was refused: errno {e}"),
-            }
-        }
-    }
-
-    fn unlock(&self) {
-        // SAFETY: as in `lock`; the caller holds it.
-        unsafe {
-            crate::thread::pthread_mutex_unlock(self.lock.get());
-        }
-    }
-}
-
-/// Chunk `c`'s header and slots, if it is made.
-fn chunk(c: usize) -> Option<(&'static Header, &'static [Slot])> {
-    let page = DIR[c / DIR_PTRS].load(Ordering::Acquire);
-    if page == 0 {
-        return None;
-    }
-    // SAFETY: a directory page is a mapping of `DIR_PTRS` zeroed words (valid `AtomicUsize`s) that is never unmapped.
-    let base =
-        unsafe { &*(page as *const [AtomicUsize; DIR_PTRS]) }[c % DIR_PTRS].load(Ordering::Acquire);
-    if base == 0 {
-        return None;
-    }
-    // SAFETY: a chunk is a mapping of `CHUNK_BYTES` zeroed bytes (a valid `Header` and `Slot` array after it) that is never unmapped.
-    unsafe {
-        Some((
-            &*(base as *const Header),
-            core::slice::from_raw_parts((base + HEADER_BYTES) as *const Slot, PER_CHUNK),
-        ))
-    }
-}
-
-fn shared_slot(i: u32) -> &'static Slot {
-    let i = i as usize;
-    let (_, slots) = chunk(i / PER_CHUNK).expect("a slot is in a chunk that was made");
-    &slots[i % PER_CHUNK]
-}
-
-/// An anonymous mapping of `bytes` zeroed bytes (made shared with a child by `fork` or not: that is `fork`'s say).
-fn map_zeroed(bytes: usize) -> Option<usize> {
-    let me = crate::compat::my_process()?;
-    let v = rt::sys::vmo_create((bytes / 4096) as u64);
-    if v.status != 0 {
-        return None;
-    }
-    let m = rt::sys::process_map_anywhere(me, v.a1 as u64, 0, bytes as u64, 3);
-    rt::sys::handle_close(v.a1 as u64);
-    (m.status == 0).then_some(m.a1 as usize)
-}
-
-/// Publish the mapping `new` as the word `at` if it is still 0: the word's value, with `new` unmapped if another thread was first.
-fn publish(at: &AtomicUsize, new: usize, bytes: usize) -> usize {
-    match at.compare_exchange(0, new, Ordering::AcqRel, Ordering::Acquire) {
-        Ok(_) => new,
-        Err(winner) => {
-            // (another thread made it meanwhile: theirs is the chunk)
-            if let Some(me) = crate::compat::my_process() {
-                rt::sys::process_unmap_range(me, new as u64, bytes as u64);
-            }
-            winner
-        }
-    }
-}
-
-/// Chunk `c`, made if it is not there (and the directory page that holds it): `false` when memory is refused.
-fn make_chunk(c: usize) -> bool {
-    if chunk(c).is_some() {
-        return true;
-    }
-    let dir = &DIR[c / DIR_PTRS];
-    let mut page = dir.load(Ordering::Acquire);
-    if page == 0 {
-        let Some(new) = map_zeroed(4096) else {
-            return false;
-        };
-        page = publish(dir, new, 4096);
-    }
-    // SAFETY: as in `chunk`.
-    let entry = &unsafe { &*(page as *const [AtomicUsize; DIR_PTRS]) }[c % DIR_PTRS];
-    let Some(new) = map_zeroed(CHUNK_BYTES) else {
-        return false;
-    };
-    publish(entry, new, CHUNK_BYTES);
-    true
-}
-
-/// The pool of shared descriptions as `fdtable::claim` searches it.
-struct Pool;
-
-impl fdtable::Chunks for Pool {
-    fn per_chunk(&self) -> usize {
-        PER_CHUNK
-    }
-    fn chunks(&self) -> usize {
-        CHUNKS
-    }
-    fn made(&self, c: usize) -> bool {
-        chunk(c).is_some()
-    }
-    fn used(&self, c: usize) -> usize {
-        chunk(c).map_or(PER_CHUNK, |(h, _)| h.used.load(Ordering::Relaxed) as usize)
-    }
-    fn try_in(&self, c: usize) -> Option<usize> {
-        let (h, _) = chunk(c)?;
-        for (w, word) in h.taken.iter().enumerate() {
-            let mut cur = word.load(Ordering::Relaxed);
-            while cur != !0 {
-                let bit = (!cur).trailing_zeros();
-                let was = word.fetch_or(1 << bit, Ordering::SeqCst);
-                if was & (1 << bit) == 0 {
-                    h.used.fetch_add(1, Ordering::SeqCst);
-                    return Some(w * 64 + bit as usize);
-                }
-                // (another process took that bit first: the next clear one)
-                cur = was | (1 << bit);
-            }
-        }
-        None
-    }
-    fn try_slot(&self, i: usize) -> bool {
-        let Some((h, _)) = chunk(i / PER_CHUNK) else {
-            return false;
-        };
-        let k = i % PER_CHUNK;
-        let was = h.taken[k / 64].fetch_or(1 << (k % 64), Ordering::SeqCst);
-        if was & (1 << (k % 64)) != 0 {
-            return false;
-        }
-        h.used.fetch_add(1, Ordering::SeqCst);
-        true
-    }
-    fn make(&self, c: usize) -> bool {
-        make_chunk(c)
-    }
-}
-
-/// A free slot, taken (one hold: the caller's), its offset `off` and its lock new.
-fn claim_slot(off: u64) -> Option<u32> {
-    let i = fdtable::claim(&Pool, &HINT, || {
-        FREED
-            .try_lock()
-            .and_then(|mut f| f.pop())
-            .map(|i| i as usize)
-    })? as u32;
-    let s = shared_slot(i);
-    s.refs.store(1, Ordering::SeqCst);
-    s.off.store(off, Ordering::SeqCst);
-    s.append.store(0, Ordering::SeqCst);
-    // SAFETY: the slot was free and is ours; nobody else knows its index before the `fork` this is for. The attribute is a
-    // local made by its own calls.
-    unsafe {
-        let mut a = core::mem::MaybeUninit::<crate::thread::MutexAttr>::uninit();
-        crate::thread::pthread_mutexattr_init(a.as_mut_ptr());
-        crate::thread::pthread_mutexattr_setpshared(a.as_mut_ptr(), 1);
-        crate::thread::pthread_mutexattr_setrobust(a.as_mut_ptr(), 1);
-        crate::thread::pthread_mutex_init(s.lock.get(), a.as_ptr());
-    }
-    Some(i)
-}
-
-/// Test hooks for `ctest limits` (the shell session's account refuses more than a few open files, so the pool is driven directly): claim a
-/// shared-description slot (its index, or -1), and give one back (as the last holder's drop does).
-#[no_mangle]
-pub extern "C" fn __os_desc_claim() -> core::ffi::c_long {
-    claim_slot(0).map_or(-1, |i| i as core::ffi::c_long)
-}
-
-#[no_mangle]
-pub extern "C" fn __os_desc_release(slot: core::ffi::c_long) {
-    if slot >= 0 {
-        drop_hold(slot as u32, true);
-    }
-}
-
-/// A holder gives up its hold on slot `i`: at the last, the slot is free (its bit goes, after its count is 0) and is remembered for the next
-/// claim of this process.
-fn drop_hold(i: u32, remember: bool) {
-    let s = shared_slot(i);
-    if s.refs.fetch_sub(1, Ordering::SeqCst) != 1 {
-        return;
-    }
-    let (h, _) = chunk(i as usize / PER_CHUNK).expect("a slot is in a chunk that was made");
-    let k = i as usize % PER_CHUNK;
-    h.taken[k / 64].fetch_and(!(1 << (k % 64)), Ordering::SeqCst);
-    // (saturating: a count a killed process left short never wraps and hides the chunk)
-    let _ = h
-        .used
-        .try_update(Ordering::SeqCst, Ordering::SeqCst, |u| u.checked_sub(1));
-    // (only tried: `_exit` and a signal handler reach here, which must not wait on a lock the interrupted thread may hold; a slot not
-    // remembered is found again by the search's wrap)
-    if remember {
-        if let Some(mut freed) = FREED.try_lock() {
-            if freed.try_reserve(1).is_ok() {
-                freed.push(i);
-            }
-        }
-    }
-}
-
-/// The bases of the chunks of shared descriptions this process has, sorted (`fork` maps those into the child as the same memory). `None`:
-/// memory is refused.
-pub fn description_chunks() -> Option<Vec<u64>> {
-    let mut all: Vec<u64> = Vec::new();
-    for page in DIR.iter() {
-        let page = page.load(Ordering::Acquire);
-        if page == 0 {
-            continue;
-        }
-        // SAFETY: as in `chunk`.
-        for e in unsafe { &*(page as *const [AtomicUsize; DIR_PTRS]) } {
-            let base = e.load(Ordering::Acquire);
-            if base != 0 {
-                all.try_reserve(1).ok()?;
-                all.push(base as u64);
-            }
-        }
-    }
-    all.sort_unstable();
-    Some(all)
-}
-
-/// Every open file description, each once however many descriptors share it.
-fn files() -> Vec<Arc<File>> {
-    let mut all: Vec<Arc<File>> = FDS
-        .lock()
-        .iter()
-        .filter_map(|(_, e)| match e {
-            // (a file with a stream has no offset of ours to share: its handles are the parent's objects in the child)
-            Entry::File(f) if f.stream == 0 => Some(f.clone()),
-            _ => None,
-        })
-        .collect();
-    all.sort_unstable_by_key(|f| Arc::as_ptr(f) as usize);
-    all.dedup_by(|a, b| Arc::ptr_eq(a, b));
-    all
-}
-
-/// Before a `fork` takes its snapshot: every open file's offset moves into a shared description (chunks are made as needed), and the child's hold
-/// on each is counted. `Err(errno)` with nothing the child needs undone; `fork_abort` takes the counts back if the child is not made after this.
-pub fn fork_prepare() -> Result<(), c_int> {
-    share_the_count()?;
-    let files = files();
-    for f in &files {
-        let mut p = f.pos.lock();
-        if p.shared == OWN {
-            p.shared = claim_slot(p.off).ok_or(12)?;
-        }
-    }
-    for f in &files {
-        shared_slot(f.pos.lock().shared)
-            .refs
-            .fetch_add(1, Ordering::SeqCst);
-    }
-    // (the lock owners are held still from here to the child's start, so that the child's copy of them is whole: `fork_release` or `fork_abort` lets go)
+/// Before a `fork` takes its snapshot: the lock owners are held still from here to the child's start, so that the child's copy of them is whole (`fork_release` or
+/// `fork_abort` lets go). A file's offset needs nothing: a file with a stream has the stream's, whose handles the child has too.
+pub fn fork_prepare() {
     locks::fork_hold();
-    Ok(())
 }
 
 /// The child was made: the lock owners the parent held across the snapshot are free.
@@ -1171,34 +742,9 @@ pub fn fork_release() {
     locks::fork_release();
 }
 
-/// The child was not made: the counts `fork_prepare` took for it go back.
+/// The child was not made: the lock owners are free.
 pub fn fork_abort() {
     locks::fork_release();
-    for f in files() {
-        let shared = f.pos.lock().shared;
-        if shared != OWN {
-            drop_hold(shared, true);
-        }
-    }
-}
-
-/// The process ends: its hold on every shared description is given up (the slots are free at the last holder; a process that is killed, or
-/// that ends while another of its threads is inside a call on the description, leaks its holds, which costs a slot and nothing else).
-pub fn release_all() {
-    for f in files() {
-        if let Some(mut p) = f.pos.try_lock() {
-            if p.shared != OWN {
-                let held = p.shared;
-                let slot = shared_slot(held);
-                p.off = slot.off.load(Ordering::SeqCst);
-                if slot.append.load(Ordering::SeqCst) != 0 {
-                    f.append.store(true, Ordering::Relaxed);
-                }
-                p.shared = OWN;
-                drop_hold(held, false); // (ending: nothing to remember the slot for)
-            }
-        }
-    }
 }
 
 /// In a `fork` child: sockets are not inherited (their state is a connection to the stack with buffers of this process's own); the descriptors go and
@@ -1249,47 +795,20 @@ fn conn(ch: u64) -> Fs {
 
 /// What is queued with the servers for file data calls (a write's request, a read's reply, a directory's page) is charged to the
 /// program's job, whose allowance for queued bytes (192 KiB, which also pays for its pipes and sockets) refuses what is over it. So
-/// a data message is sized by what else is in flight: it takes what is free of [`DATA_BUDGET`], and never less than
+/// a data message (a directory's page, a read or write of a file with no stream) is sized by what else is in flight: it takes what is free of [`DATA_BUDGET`], and never less than
 /// [`DATA_FLOOR`]. No call waits for another's sake, and with the job's 128 threads all inside one the sum is about
-/// 160 KiB. A call that was given less than it asked for is made again for the rest ([`read_at`], [`write_at`]). An append is
-/// the exception: it cannot be made again for the rest, so it is never cut ([`append_at_end`]), and many long ones at once
-/// can be over the job's allowance and be refused.
+/// 160 KiB. The budget is the process's own (STR11: a `fork` child no longer shares the count): a family of processes in one job that all read a device or a directory at once may together ask more than the job's allowance, and a message the job refuses is a plain failure (NR1). A call that was given less than it asked for is made again for the rest ([`read_at`], [`write_at`]).
 const DATA_BUDGET: usize = 64 * 1024;
 const DATA_FLOOR: usize = 512;
 /// What a message in flight costs beside its data (the kernel's and the protocol's headers, both ways).
 const DATA_OVERHEAD: usize = 256;
 
-/// The bytes in flight (a count, not a lock): this process's own word until it first forks, and from then on a word it shares with
-/// every process forked from it, which are all in one job ([`share_the_count`]). A process killed inside a call leaves its share
-/// counted: the others' messages get smaller, down to the floor.
-static DATA_LOCAL: AtomicU64 = AtomicU64::new(0);
-static DATA_SHARED: AtomicUsize = AtomicUsize::new(0);
-
-fn data_queued() -> &'static AtomicU64 {
-    match DATA_SHARED.load(Ordering::Acquire) {
-        0 => &DATA_LOCAL,
-        // SAFETY: the address of a word in a chunk of shared slots, which is never unmapped.
-        p => unsafe { &*(p as *const AtomicU64) },
-    }
-}
-
-/// Before a `fork` (the process has one thread, so nothing of its own is in flight): move the count into a slot the child shares.
-fn share_the_count() -> Result<(), c_int> {
-    if DATA_SHARED.load(Ordering::Acquire) == 0 {
-        // (from nothing: a call still counting in this process's word, a `fork` from a signal's handler inside it, gives its
-        // share back to that word and must not be in the shared one)
-        let i = claim_slot(0).ok_or(12)?;
-        DATA_SHARED.store(
-            &shared_slot(i).off as *const AtomicU64 as usize,
-            Ordering::Release,
-        );
-    }
-    Ok(())
-}
+/// The bytes in flight (a count, not a lock): this process's own. (A `fork` child has a copy of the word and counts from there; the budget only sizes messages.)
+static DATA_QUEUED: AtomicU64 = AtomicU64::new(0);
 
 /// Make one data message of at most `want` bytes, never cut below `floor` of them: `call` is told how many, which is returned with its answer.
 fn transfer<R>(want: usize, floor: usize, call: impl FnOnce(usize) -> R) -> (R, usize) {
-    let queued = data_queued();
+    let queued = &DATA_QUEUED;
     let mut used = queued.load(Ordering::Relaxed);
     let (take, cost) = loop {
         let free = DATA_BUDGET.saturating_sub(used as usize + DATA_OVERHEAD);
@@ -1402,8 +921,8 @@ fn open_bytes(path: &[u8], flags: c_int) -> c_int {
     if access == O_WRONLY || access == O_RDWR {
         r |= rights::WRITE;
     }
-    // (`O_APPEND` asks for no read right: a server that stores by stream appends in the stream's write, and `GETSIZE` and `APPEND` of one that sends no stream
-    // take a writer; the right was added for finding the end by `GETSIZE`, which a writer may do since FS-SPEC)
+    // (`O_APPEND` asks for no read right: a server that stores by stream appends in the stream's write, and `GETSIZE` of one that sends no stream
+    // takes a writer; the right was added for finding the end by `GETSIZE`, which a writer may do since FS-SPEC)
     let mut f = 0u16;
     if flags & O_APPEND != 0 && r & rights::WRITE != 0 {
         f |= pf::APPEND;
@@ -1739,7 +1258,7 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize
             }
             f.with_pos_append(|pos, append| {
                 let written = if append {
-                    append_at_end(f.ch, data)
+                    write_at_end(f.ch, data)
                 } else {
                     f.write_data(*pos, data).map(|k| (k, *pos + k as u64))
                 };
@@ -1917,7 +1436,7 @@ pub(crate) fn writev_file<'a>(
                 }
                 all.extend_from_slice(p);
             }
-            return match append_at_end(f.ch, &all) {
+            return match write_at_end(f.ch, &all) {
                 Ok((k, end)) => {
                     *pos = end;
                     k as isize
@@ -1947,25 +1466,13 @@ pub(crate) fn writev_file<'a>(
     }))
 }
 
-/// `O_APPEND`: the server writes at the end as it finds it, so that no other process's write falls between. (how much, the offset after it).
-/// One `write` is one `APPEND`, whatever else is in flight: the piece is never cut to fit [`DATA_BUDGET`], and a second piece is never sent, so
-/// nobody's append lands inside it. A message holds [`MAX_IO`] bytes: a longer write says that many went (a short count). What the job's
-/// allowance for queued bytes will not take is refused, and nothing is written. A server with no `APPEND` is asked for the size and written to
-/// (two requests).
-fn append_at_end(ch: u64, data: &[u8]) -> Result<(usize, u64), i32> {
+/// `O_APPEND` of a file with no stream: the server is asked for the size, and the data is written there (how much, the offset after it). A server that has no stored data has
+/// nothing for another process's write to fall inside.
+fn write_at_end(ch: u64, data: &[u8]) -> Result<(usize, u64), i32> {
     let n = data.len().min(MAX_IO);
-    // (an empty write moves the offset to the end too)
-    let (r, _) = transfer(n, n, |n| conn(ch).append(&data[..n]));
-    match r {
-        // (never more than was sent: a server's count is not trusted)
-        Ok((k, at)) => Ok((k.min(n), at.saturating_add(k.min(n) as u64))),
-        Err(e) if e == ps::BAD_REQUEST || e == rt::abi::status::Status::NotSupported.code() => {
-            let at = conn(ch).size()?;
-            let k = write_at(ch, at, &data[..n])?;
-            Ok((k, at + k as u64))
-        }
-        Err(e) => Err(e.into()),
-    }
+    let at = conn(ch).size()?;
+    let k = write_at(ch, at, &data[..n])?;
+    Ok((k, at + k as u64))
 }
 
 /// `pread`: read at `off` of a file without moving the descriptor's offset (`ESPIPE` for a stream or a socket).

@@ -283,58 +283,52 @@ static void descriptors(void) {
     CHECK(crossed, "a file descriptor past 65536 shares its offset across a fork");
 }
 
-/* the shared descriptions (the pool a `fork` shares the offsets of open files in, 256 to a chunk): the library's test hooks claim and give back
- * slots directly, since the shell session's account refuses more than a few open files */
-#ifndef STANDALONE
-long __os_desc_claim(void);
-void __os_desc_release(long slot);
-#endif
+/* the open descriptions: the table counts them. 300 pipes make 600 of them, all different, and the count of descriptors that are open says so; it falls when they close, and a `dup` is
+ * another descriptor of the same description (the library once had a pool of shared descriptions with a test hook of its own: STR11 deleted it, and the count is the table's) */
+#define DESCRIPTIONS 600
 
-#define SLOTS 600
+static int open_ones(void) {
+    int n = 0;
+    for (int fd = 0; fd < 2100; fd++)
+        if (fcntl(fd, F_GETFD) != -1) n++;
+    return n;
+}
 
 static void descriptions(void) {
-#ifdef STANDALONE
-    CHECK(1, "600 shared descriptions are claimed across three chunks, all different");
-    CHECK(1, "a slot this process freed is claimed first, in a forked child too");
-    CHECK(1, "and the parent then gets another: a slot taken by one process is taken for both");
-#else
-    /* (the first `fork` of a process claims a slot for the shared data count, from the freed list: fork once first, so that the slot freed
-     * below is the one the child is to find) */
-    pid_t warm = fork();
-    if (warm == 0) _exit(0);
-    if (warm > 0) waitpid(warm, NULL, 0);
-    static long got[SLOTS];
-    int ok = 1;
-    long lo = 1L << 40, hi = -1;
-    for (int i = 0; i < SLOTS; i++) {
-        got[i] = __os_desc_claim();
-        if (got[i] < 0) ok = 0;
-        if (got[i] < lo) lo = got[i];
-        if (got[i] > hi) hi = got[i];
-        for (int j = 0; j < i; j++)
-            if (got[j] == got[i]) ok = 0;
+    static int fds[DESCRIPTIONS];
+    int base = open_ones();
+    int made = 1;
+    for (int i = 0; i < DESCRIPTIONS; i += 2) {
+        int p[2];
+        if (pipe(p) != 0) {
+            made = 0;
+            break;
+        }
+        fds[i] = p[0];
+        fds[i + 1] = p[1];
     }
-    CHECK(ok && hi - lo >= 512, "600 shared descriptions are claimed across three chunks, all different");
-    long freed = got[300];
-    __os_desc_release(freed);
-    int p[2];
-    long child = -1, again = -1;
-    int made = pipe(p) == 0;
-    pid_t pid = made ? fork() : -1;
-    if (pid == 0) {
-        long c = __os_desc_claim();
-        _exit(write(p[1], &c, sizeof c) == (ssize_t)sizeof c ? 0 : 1);
+    int ok = made;
+    for (int i = 0; ok && i < DESCRIPTIONS; i += 2) {
+        char c = (char)('a' + (i / 2) % 26);
+        ok = write(fds[i + 1], &c, 1) == 1;
     }
-    int st = 0;
-    int waited = pid > 0 && waitpid(pid, &st, 0) == pid && st == 0 && read(p[0], &child, sizeof child) == (ssize_t)sizeof child;
-    CHECK(waited && child == freed, "a slot this process freed is claimed first, in a forked child too");
-    again = __os_desc_claim();
-    CHECK(again >= 0 && again != freed, "and the parent then gets another: a slot taken by one process is taken for both");
-    /* (got[300] was taken by the child, which leaked its hold: the parent's release is the last one) */
-    for (int i = 0; i < SLOTS; i++)
-        if (i != 300 || child == freed) __os_desc_release(got[i]);
-    __os_desc_release(again);
-#endif
+    for (int i = 0; ok && i < DESCRIPTIONS; i += 2) {
+        char c = 0;
+        ok = read(fds[i], &c, 1) == 1 && c == (char)('a' + (i / 2) % 26);
+        /* (and nothing more: the other 299 pipes' bytes are not here) */
+        if (ok) ok = fcntl(fds[i], F_SETFL, O_NONBLOCK) == 0 && read(fds[i], &c, 1) == -1 && errno == EAGAIN;
+    }
+    CHECK(ok, "300 pipes make 600 open descriptions, all different: a byte written to one end is read at its own other end only");
+    CHECK(open_ones() == base + DESCRIPTIONS, "the table counts the 600 as open");
+    for (int i = 1; i < DESCRIPTIONS; i += 2) close(fds[i]);
+    CHECK(open_ones() == base + DESCRIPTIONS / 2, "and 300 fewer once the write ends are closed");
+    int d = dup(fds[0]);
+    int counted = d >= 0 && open_ones() == base + DESCRIPTIONS / 2 + 1;
+    close(fds[0]);
+    CHECK(counted && open_ones() == base + DESCRIPTIONS / 2 && fcntl(d, F_GETFL) != -1, "a dup is one more descriptor of the same description, which outlives the first one's close");
+    for (int i = 2; i < DESCRIPTIONS; i += 2) close(fds[i]);
+    close(d);
+    CHECK(open_ones() == base, "every descriptor closed, the count is where it began");
 }
 
 /* a function with a 4 KiB local array, 1,536 deep: 6 MiB of the 8 MiB main stack (the library no longer makes a stack of its own for `main`) */

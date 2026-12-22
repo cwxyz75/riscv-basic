@@ -547,16 +547,6 @@ impl Backend for MemBackend {
             .map_err(|e| err_status(e, 0))
     }
 
-    fn append(&mut self, node: u32, data: &[u8]) -> Result<(u64, usize), i32> {
-        self.live()?;
-        let at = self.fs.size(node).map_err(|e| err_status(e, 0))?;
-        let n = self
-            .fs
-            .write(node, at, data)
-            .map_err(|e| err_status(e, 0))?;
-        Ok((at, n))
-    }
-
     fn get_vmo(&mut self, node: u32, _conn_rights: u32, _lent: Lent) -> Result<(u64, u64), i32> {
         match self.fs.kind(node) {
             Ok(memfs::Kind::File) => Ok((VMO_HANDLE, self.fs.size(node).unwrap_or(0))),

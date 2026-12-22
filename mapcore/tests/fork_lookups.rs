@@ -1,7 +1,7 @@
 //! The lookups `fork` makes for each region (LLIM4): they answer as the old linear scans did, and cost O(log) comparisons a region (at two
 //! sizes: about 10 times the work for 10 times the regions, not 100 times).
 
-use mapcore::fork::{is_chunk, made_for, piece_at, private_vmos, remapped};
+use mapcore::fork::{made_for, piece_at, private_vmos, remapped};
 use mapcore::{Kind, Piece, PAGE};
 
 struct Rng(u64);
@@ -86,8 +86,6 @@ fn run(r: usize) -> u64 {
         assert_eq!(c, any);
     }
     let made: Vec<(u64, u64)> = vmos.drain(..).map(|(v, _)| (v, v + 1_000_000)).collect();
-    let mut chunks: Vec<u64> = (0..1000u64).map(|i| 0x1000_0000 + i * 0x4000).collect();
-    chunks.sort_unstable();
     let mut steps = 0u64;
     for i in 0..r {
         // a region's base: the start of a piece, or somewhere inside, or in a gap
@@ -95,15 +93,6 @@ fn run(r: usize) -> u64 {
         let at = p.base as u64 + rng.below(p.len as u64 + 2 * PAGE as u64);
         let want = old_find(&pieces, at);
         assert_eq!(piece_at(&pieces, at, &mut steps), want, "at {at:#x}");
-        let probe = if i % 2 == 0 {
-            chunks[i % chunks.len()]
-        } else {
-            at
-        };
-        assert_eq!(
-            is_chunk(&chunks, probe, &mut steps),
-            chunks.contains(&probe)
-        );
         let v = p.vmo;
         let old_made = made
             .iter()
@@ -117,7 +106,6 @@ fn run(r: usize) -> u64 {
                 .map(|&(_, n)| n)
         );
     }
-    assert!(!is_chunk(&chunks, 0, &mut steps));
     steps
 }
 
@@ -127,8 +115,8 @@ fn the_lookups_cost_a_logarithm_a_region() {
     for r in [1_000usize, 10_000] {
         let steps = run(r);
         let log = |n: f64| n.log2().ceil() as u64 + 1;
-        // a region does one search of each of the four tables: at most (log2 chunks + log2 R + 4) comparisons in all,
-        let bound = r as u64 * (log(1000.0) + log(r as f64) + 4 + 2 * log(r as f64 / 2.0));
+        // a region does one search of each of the tables: at most (log2 R + 4) comparisons in all, and two of the made VMOs' (half as many)
+        let bound = r as u64 * (log(r as f64) + 4 + 2 * log(r as f64 / 2.0));
         assert!(
             steps <= bound,
             "{steps} comparisons for {r} regions, bound {bound}"

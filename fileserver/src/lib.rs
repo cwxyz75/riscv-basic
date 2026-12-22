@@ -286,8 +286,6 @@ pub trait Backend {
     /// A read of `n` bytes at `offset` was answered.
     fn after_read(&mut self, _ext: &mut Self::Ext, _node: Self::Node, _offset: u64, _n: u64) {}
     fn write(&mut self, node: Self::Node, offset: u64, data: &[u8]) -> Result<usize, i32>;
-    /// Write `data` at the end the file has when the server gets to it: where it went, and how many bytes.
-    fn append(&mut self, node: Self::Node, data: &[u8]) -> Result<(u64, usize), i32>;
     /// Make everything so far durable (memory has nothing to commit).
     fn sync(&mut self, _node: Self::Node) -> Result<(), i32> {
         Ok(())
@@ -336,19 +334,9 @@ pub trait Backend {
     }
     /// An open that [`Backend::open_data`] answered did not make its connection (or truncated and failed): the lender's count goes back down, as `conn_closed` does.
     fn unlend(&mut self, _node: Self::Node, _lent: Lent) {}
-    /// Has this server given (or does it give) streams for `node`? If so `READ`, `WRITE` and `APPEND` of it answer NOT_SUPPORTED (S4-SPEC section 7, as amended 2026-12-20).
+    /// Has this server given (or does it give) streams for `node`? If so `READ` and `WRITE` of it answer NOT_SUPPORTED (S4-SPEC section 7, as amended 2026-12-20).
     fn by_stream(&mut self, _node: Self::Node) -> bool {
         false
-    }
-    /// `DataVmo` (`which` 0 the file's VMO, 1 its state page).
-    fn data_vmo(
-        &mut self,
-        _ext: &mut Self::Ext,
-        _node: Self::Node,
-        _conn_rights: u32,
-        _which: u64,
-    ) -> Result<u64, i32> {
-        Err(Status::NotSupported.code())
     }
 
     // ---- attributes and queries (a server without them says NOT_SUPPORTED) ----
@@ -1139,19 +1127,6 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                     Err(e) => self.fail(rq, txid, e),
                 }
             }
-            op::APPEND => {
-                self.backend.changed(node);
-                if !need(pr::WRITE) {
-                    return self.fail(rq, txid, denied);
-                }
-                if self.backend.by_stream(node) {
-                    return self.fail(rq, txid, Status::NotSupported.code());
-                }
-                match self.backend.append(node, req.payload) {
-                    Ok((at, n)) => self.send(rq, txid, 0, n as u64, &at.to_le_bytes(), None),
-                    Err(e) => self.fail(rq, txid, e),
-                }
-            }
             op::LOCK_OWNER
             | op::LOCK
             | op::LOCK_WAIT
@@ -1159,15 +1134,6 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
             | op::TESTLOCK
             | op::LOCK_CANCEL
             | op::LOCK_RIGHTS => self.lock_op(rq, &req, endpoint, (node, conn_rights, role, lid)),
-            op::DATA_VMO => {
-                let Some(c) = self.link.conn_mut(key) else {
-                    return;
-                };
-                match self.backend.data_vmo(&mut c.ext, node, conn_rights, req.a) {
-                    Ok(h) => self.send(rq, txid, 0, 0, &[], Some(h)),
-                    Err(st) => self.fail(rq, txid, st),
-                }
-            }
             op::ATTR_SET => {
                 if !need(pr::WRITE) {
                     return self.fail(rq, txid, denied);

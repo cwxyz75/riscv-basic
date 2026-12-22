@@ -39,14 +39,6 @@ fn partition<M: Meter>(n: usize, m: &mut M, before: impl Fn(usize) -> bool) -> u
     lo
 }
 
-/// Is `base` the base of a chunk of shared descriptions? `chunks` is the sorted list of their bases.
-pub fn is_chunk<M: Meter>(chunks: &[u64], base: u64, m: &mut M) -> bool {
-    base != 0 && {
-        let i = partition(chunks.len(), m, |i| chunks[i] < base);
-        i < chunks.len() && chunks[i] == base
-    }
-}
-
 /// The piece that holds address `at`; `pieces` are in address order and do not overlap.
 pub fn piece_at<'a, M: Meter>(pieces: &'a [Piece], at: u64, m: &mut M) -> Option<&'a Piece> {
     let i = partition(pieces.len(), m, |i| pieces[i].base as u64 <= at);

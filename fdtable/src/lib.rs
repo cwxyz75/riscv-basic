@@ -13,7 +13,6 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Clone, Debug)]
 enum Slot<T> {
@@ -303,80 +302,6 @@ impl<T> Default for Table<T> {
     fn default() -> Self {
         Table::new()
     }
-}
-
-/// A pool of slots in chunks of [`Chunks::per_chunk`], shared with other processes, that [`claim`] takes a slot from (LLIM4, OD408).
-/// The chunks made are a prefix of the pool (a process makes them in order).
-pub trait Chunks {
-    /// Slots in a chunk.
-    fn per_chunk(&self) -> usize;
-    /// Chunks the pool can have.
-    fn chunks(&self) -> usize;
-    /// Is chunk `c` made?
-    fn made(&self, c: usize) -> bool;
-    /// Slots taken in made chunk `c`: one load (a hint: a slot freed or taken at this moment is counted a little late).
-    fn used(&self, c: usize) -> usize;
-    /// Take a free slot of made chunk `c` (atomically: other processes take from it too): its index in the chunk.
-    fn try_in(&self, c: usize) -> Option<usize>;
-    /// Take slot `i` of the pool if it is free (atomically).
-    fn try_slot(&self, i: usize) -> bool;
-    /// Make chunk `c`; `false` if it cannot be made.
-    fn make(&self, c: usize) -> bool;
-}
-
-/// Take a free slot of the pool: its index, or `None` when every slot is taken (the pool is full, whatever memory is free for a chunk).
-/// `freed` gives the slots this process has given back, newest first (`None` when there are none): each is tried by itself, as another
-/// process of the family may have taken it since. After them the search starts at `hint`, the chunk of the last claim (stored back):
-/// the chunk is tried by its bitmap; a later made chunk costs one load of its count and is tried only if it has room; the first chunk
-/// not made is made, in preference to a wrap, and claimed from; and only when every made chunk from the hint on is full (or a chunk
-/// cannot be made) does the search wrap to chunk 0 and read one count a chunk, for the slots other processes freed. So a stream of
-/// claims costs one try each, and a claim never probes a slot of a full chunk.
-pub fn claim<P: Chunks>(
-    pool: &P,
-    hint: &AtomicUsize,
-    mut freed: impl FnMut() -> Option<usize>,
-) -> Option<usize> {
-    while let Some(i) = freed() {
-        if pool.try_slot(i) {
-            return Some(i);
-        }
-    }
-    let (per, chunks) = (pool.per_chunk(), pool.chunks());
-    let start = hint.load(Ordering::Relaxed).min(chunks.saturating_sub(1));
-    let got = |c: usize, k: usize| {
-        hint.store(c, Ordering::Relaxed);
-        Some(c * per + k)
-    };
-    let mut c = start;
-    // (the hint's chunk first, with no count read: it is the one with room in the common case)
-    if pool.made(c) {
-        if let Some(k) = pool.try_in(c) {
-            return got(c, k);
-        }
-        c += 1;
-    }
-    while c < chunks {
-        if !pool.made(c) {
-            if !pool.make(c) {
-                break;
-            }
-        } else if pool.used(c) >= per {
-            c += 1;
-            continue;
-        }
-        if let Some(k) = pool.try_in(c) {
-            return got(c, k);
-        }
-        c += 1;
-    }
-    for c in 0..start.min(chunks) {
-        if pool.made(c) && pool.used(c) < per {
-            if let Some(k) = pool.try_in(c) {
-                return got(c, k);
-            }
-        }
-    }
-    None
 }
 
 /// Small integer ids with no count (OD406, OD408): the C library's thread keys. `take` gives the lowest freed id, or the next one

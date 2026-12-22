@@ -267,7 +267,7 @@ pub fn stream_from_reply(h: u64, rights: u32, append: bool) -> Result<u64, i32> 
 
 /// One connection to a node, and, for a regular file whose server stores its data by stream (STR9), the **stream** its client made from what the `OPEN` or `CLONE` reply carried (STR17: a File,
 /// from which `open` and `clone_conn` make the stream in the caller's own job). With a stream, `read`,
-/// `read_into`, `read_all`, `write`, `write_all`, `append` and `size` are system calls on it and send no message; a server that sent none is served by `READ`, `WRITE`, `APPEND` and
+/// `read_into`, `read_all`, `write`, `write_all` and `size` are system calls on it and send no message; a server that sent none is served by `READ`, `WRITE` and
 /// `GETSIZE`. `Fs::new` makes a **view** (no stream, nothing owned): a caller that borrows a connection it does not own uses it for directory work; [`Fs::close`] closes both handles.
 pub struct Fs {
     pub ch: u64,
@@ -1272,51 +1272,15 @@ impl Fs {
             return Err(a.status.into());
         }
         let h = a.handle.ok_or(FsError::Status(-4))?;
-        if a.payload.len() != 8 {
+        // (STR11: what a file server may give is a File; a plain VMO of its own is refused, so no client holds a server's VMO)
+        let is_file = sys::handle_basic(h).is_ok_and(|b| b.kind == abi::info::kind::FILE);
+        if !is_file || a.payload.len() != 8 {
             sys::handle_close(h);
             return Err(FsError::Status(-4));
         }
         let mut len = [0u8; 8];
         len.copy_from_slice(&a.payload);
         Ok((h, a.a, u64::from_le_bytes(len)))
-    }
-
-    /// A handle to the file's data (`which` 0) or to its state page (1): [`crate::direct::Direct`] is what uses them.
-    pub fn data_vmo(&mut self, which: u64) -> Result<u64, FsError> {
-        let r = self.simple(file::op::DATA_VMO, which, 0, &[])?;
-        r.handle.ok_or(FsError::Status(-4))
-    }
-
-    /// Write at most [`file::MAX_IO`] bytes at the file's end as the server finds it: (how many, the offset they went to).
-    ///
-    /// With a stream the write is a stream write with APPEND: the flag is set on the stream if it is not (a stream is the description's: the one
-    /// that appends is the one that asked, and every holder of the stream then appends, as `O_APPEND` does), so that the end is found in the one call that
-    /// writes; the offset reported is the content size after the write less the count, which another append may have moved. A stream opened with
-    /// `flags::APPEND` needs no change.
-    pub fn append(&mut self, data: &[u8]) -> Result<(usize, u64), FsError> {
-        if self.stream != 0 {
-            let mut buf = [0u8; abi::info::StreamInfo::BYTES];
-            let r = sys::object_get_info(self.stream, abi::info::STREAM, &mut buf);
-            if r.status != 0 {
-                return Err(FsError::Status(r.status));
-            }
-            if abi::info::StreamInfo::from_bytes(&buf).flags & abi::stream::APPEND == 0 {
-                let r = sys::stream_set_flags(self.stream, abi::stream::APPEND);
-                if r.status != 0 {
-                    return Err(FsError::Status(r.status));
-                }
-            }
-            let n = self.write(0, data)?;
-            let end = self.stream_size()?;
-            return Ok((n, end.saturating_sub(n as u64)));
-        }
-        let r = self.simple(file::op::APPEND, 0, 0, data)?;
-        let at: [u8; 8] = r
-            .payload
-            .as_slice()
-            .try_into()
-            .map_err(|_| FsError::Status(-4))?;
-        Ok((r.a as usize, u64::from_le_bytes(at)))
     }
 
     pub fn close(self) {
