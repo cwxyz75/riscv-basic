@@ -47607,7 +47607,7 @@ fn a_full_disk_is_enospc_at_the_write_never_after_it() -> Outcome {
     rig.finish()
 }
 
-/// STR10 (OD451): a write larger than the dirty budget is written whole. `fsd` runs with `DIRTY_PAGES=64` (a limit of 128 pages dirty or granted); a file of 400 pages is written by **one call of the
+/// STR10 (OD451): a write larger than the dirty budget is written whole. `fsd` runs with `DIRTY_PAGES=64` (a limit of 128 pages dirty or granted, the least a server has: a promise of a 64-page run costs about 560 blocks, so two of them are most of the rig's 6 MiB volume of 1536 blocks, and the files of these tests are sized to fit beside them); a file of 260 pages is written by **one call of the
 /// file library**, with no `sync` of the test's: the kernel refuses what is over the limit at once (BUDGET), the library asks the server to make room (`MakeRoom`) and writes again, and the file is whole.
 /// (The 2a form of this test called `sync` itself, because the library had no way to ask.)
 fn a_write_larger_than_the_dirty_budget_is_written_whole() -> Outcome {
@@ -47618,7 +47618,7 @@ fn a_write_larger_than_the_dirty_budget_is_written_whole() -> Outcome {
     let mut f = root
         .open(b"big", pfl::CREATE, prt::READ | prt::WRITE)
         .map_err(|e| msg_e(e, line!()))?;
-    let data = fsd_pattern(400 * 4096 + 77);
+    let data = fsd_pattern(260 * 4096 + 77);
     let t0 = sys::clock_get();
     ensure_eq!(
         f.write_all(0, &data),
@@ -47636,8 +47636,8 @@ fn a_write_larger_than_the_dirty_budget_is_written_whole() -> Outcome {
     let (v, _, len) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(len, data.len() as u64, "its length");
     ensure_eq!(
-        vmo_bytes(v, 399 * 4096, 4096 + 77)?,
-        data[399 * 4096..],
+        vmo_bytes(v, 259 * 4096, 4096 + 77)?,
+        data[259 * 4096..],
         "and through its mapping"
     );
     sys::handle_close(v);
@@ -47647,17 +47647,17 @@ fn a_write_larger_than_the_dirty_budget_is_written_whole() -> Outcome {
     rig.finish()
 }
 
-/// STR10 (OD451, CONCURRENCY rule 4): **a write never waits for room: the wait is in `MakeRoom`.** A writer faster than the disk (800 pages through a limit of 16, in writes of 64 pages) makes every `stream_writev` of its own,
+/// STR10 (OD451, CONCURRENCY rule 4): **a write never waits for room: the wait is in `MakeRoom`.** A writer faster than the disk (400 pages through a limit of 128 pages, in writes of 64 pages) makes every `stream_writev` of its own,
 /// by hand, and asks for room itself when one is refused with BUDGET: the longest `stream_writev` takes a few milliseconds whatever the disk does, the waits are the `MakeRoom` calls, and the file is whole.
 fn a_fast_writer_waits_for_the_disk_and_finishes() -> Outcome {
     let Some(mut rig) = DiskRig::start("fsdfast")? else {
         return Ok(());
     };
-    let (p, mut root, fj) = rig.fsd(&["DIRTY_PAGES=8"])?;
+    let (p, mut root, fj) = rig.fsd(&["DIRTY_PAGES=64"])?;
     let mut f = root
         .open(b"fast", pfl::CREATE, prt::READ | prt::WRITE)
         .map_err(|e| msg_e(e, line!()))?;
-    let data = fsd_pattern(800 * 4096);
+    let data = fsd_pattern(400 * 4096);
     let (mut worst_write, mut rooms, mut room_ms) = (0u64, 0u32, 0u64);
     // (first, by hand: fill the budget (16 pages of leave) and ask for room at once. The server has dirty pages to write back and nothing fits, so the answer waits for the disk: the wait is in this call)
     {
@@ -47881,7 +47881,7 @@ fn a_writer_at_its_jobs_limit_copies_a_file_larger_than_the_limit() -> Outcome {
     rig.finish()
 }
 
-/// STR10 (OD451): a steady writer does not starve another of room. A thread writes without end through a limit of 128 pages (and so asks for room again and again) while a child asks for 128 pages of its
+/// STR10 (OD451): a steady writer does not starve another of room. A thread writes without end through a limit of 128 pages (and so asks for room again and again) while a child asks for 100 pages of its
 /// own file: each request writes back only what was dirty **when it came**, so the child's wait is bounded however busy the writer is, and it ends while the steady writer is still at it.
 fn a_steady_writer_does_not_starve_another_of_room() -> Outcome {
     let Some(mut rig) = DiskRig::start("fsdsteady")? else {
@@ -47913,7 +47913,7 @@ fn a_steady_writer_does_not_starve_another_of_room() -> Outcome {
         Some(S::Ok),
         "hand the child its file"
     );
-    let n = 128 * 4096usize;
+    let n = 100 * 4096usize;
     let mut msg = [0u8; 9];
     msg[0] = b'W';
     msg[1..9].copy_from_slice(&(n as u64).to_le_bytes());
@@ -47928,11 +47928,11 @@ fn a_steady_writer_does_not_starve_another_of_room() -> Outcome {
         Some(S::Ok),
         "ask for the other file"
     );
-    // (the steady writer: 64 KiB at a time over the first 2 MiB of its file, again and again, until the child has its answer)
+    // (the steady writer: 64 KiB at a time over the first 512 KiB of its file, again and again, until the child has its answer)
     let chunk = fsd_pattern(64 * 1024);
     let (t0, mut i, mut answered) = (sys::clock_get(), 0u64, false);
     while sys::clock_get() < t0 + 30_000 {
-        a.write_all((i % 32) * 64 * 1024, &chunk)
+        a.write_all((i % 8) * 64 * 1024, &chunk)
             .map_err(|e| msg_e(e, line!()))?;
         i += 1;
         let mut probe = [0u8; 4];
@@ -47944,7 +47944,7 @@ fn a_steady_writer_does_not_starve_another_of_room() -> Outcome {
         }
     }
     println!(
-        "a steady writer made {i} writes of 64 KiB while another had 128 pages written: {} ms",
+        "a steady writer made {i} writes of 64 KiB while another had 100 pages written: {} ms",
         sys::clock_get() - t0
     );
     ensure!(
@@ -48157,7 +48157,7 @@ fn a_job_full_of_its_own_memory_asks_for_no_write_back() -> Outcome {
     r
 }
 
-/// STR10 (OD451): an append that the budget refused is asked about "the end" and tried again, and **lands once**: a file opened with APPEND is written by two appends of 300 pages each through a limit of 128, and
+/// STR10 (OD451): an append that the budget refused is asked about "the end" and tried again, and **lands once**: a file opened with APPEND is written by two appends (140 pages, then 10) through a limit of 128, and
 /// the file is the first followed by the second, with no byte twice and none missing.
 fn an_append_refused_by_the_budget_is_tried_again_and_lands_once() -> Outcome {
     let Some(mut rig) = DiskRig::start("fsdappend")? else {
@@ -48167,8 +48167,9 @@ fn an_append_refused_by_the_budget_is_tried_again_and_lands_once() -> Outcome {
     let mut f = root
         .open(b"log", pfl::CREATE | pfl::APPEND, prt::READ | prt::WRITE)
         .map_err(|e| msg_e(e, line!()))?;
-    let data = fsd_pattern(600 * 4096 + 5);
-    let cut = 300 * 4096 + 1;
+    // (two appends of 150 pages through a limit of 128: the first is over it)
+    let data = fsd_pattern(150 * 4096 + 5);
+    let cut = 140 * 4096 + 1;
     ensure_eq!(f.write_all(0, &data[..cut]), Ok(()), "the first append");
     ensure_eq!(f.write_all(0, &data[cut..]), Ok(()), "the second append");
     ensure_eq!(
