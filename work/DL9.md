@@ -8,7 +8,7 @@ complexity: M
 change_risk: L
 epic: dynlink
 blocked_by: [DL7, DL8]
-refs: [DL0, DL1, DL8, OD423, OD128, D21, FZ1]
+refs: [DL0, DL1, DL8, OD423, OD128, D21, FZ1, OD454]
 ---
 
 **Why.** This is DL1's original acceptance check: "a dynamically linked program that keeps running across a change of a server protocol
@@ -25,7 +25,7 @@ it does not know about". It is what makes `libos.so` the program-facing boundary
    - Building the variant pair is a feature on `memfsd` and `libos` (`proto-variant`), used only by this test's build. It is not in the normal image.
 2. **The sharing measurement.**
    - `N_instances_share_their_images`: 20 instances of one program and of a program using `libos.so`.
-   - Through `object_get_info`, the text and rodata of the program and of `libos.so` are the same VMOs in all 20, and the job's charge for instances 2-20 is their private pages only.
+   - By the charges, as in DL4 (each start has a File of its own, so koids differ): the job's charge for instances 2-20 is their private pages only, and the charge of the owners of the program's and `libos.so`'s file VMOs does not rise after the first.
    - Record the numbers in the PR, alongside D21's original measurement.
 3. **Close.** `work.py done` for D21, DL0-DL9, in the epic's closing commit. FZ1's `blocked_by` loses DL0.
 

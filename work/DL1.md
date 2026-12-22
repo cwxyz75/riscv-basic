@@ -8,7 +8,7 @@ complexity: H
 change_risk: H
 epic: dynlink
 blocked_by: [DL4, DL5, DL6]
-refs: [DL0, DL4, DL5, DL6, OD423, OD128, OD141, KERNEL-V1-SPEC, USER-VIEW-SPEC, AC1b, MM8, MM9, S11-MMAP]
+refs: [DL0, DL4, DL5, DL6, OD423, OD128, OD141, KERNEL-V1-SPEC, USER-VIEW-SPEC, AC1b, MM8, MM9, S11-MMAP, OD454]
 ---
 
 **History.** This item was "a dynamic loader and a dynamically linked C library (follow-on, after the freeze)", blocked by FZ1 (OD141).
@@ -36,12 +36,12 @@ know about) is DL9.
 1. **Starting a dynamic program.**
    - The spawner (`rt::spawn`, the launcher, the shell) reads the program's `PT_INTERP`, which names `libos.so`.
    - It maps **`libos.so`**, a static PIE, shared exactly as DL4 maps any image, and starts the process at libos's entry.
-   - It passes the **program's executable VMO** and the **loader-service channel** as two new startup roles (`ProgramImage`, `LoaderService`).
+   - It passes the **program's File with EXECUTE** (STR20; in early boot, the boot-image VMO) and the **loader-service channel** as two new startup roles (`ProgramImage`, `LoaderService`).
    - A static program starts as today.
 2. **libos's entry:**
    1. relocates itself (RELR, before any relocated data is touched);
    2. sets up its own TLS and TCB (DL5);
-   3. maps the program from `ProgramImage` (DL4's plan);
+   3. maps the program from `ProgramImage` (DL4's plan), with `MAY_WAIT` (STR21), as every image the loader maps: a File is refused without it. The wait is this process's own. **Take a File or a VMO**, by STR20's helper for the length: early boot hands out the boot-image VMO;
    4. loads the `DT_NEEDED` closure through the loader service;
    5. lays out static TLS;
    6. relocates every module;
@@ -51,7 +51,7 @@ know about) is DL9.
    9. calls the program's entry with the startup state.
    - **`fini_array` runs at `exit`.**
 3. **The loader service.** A channel protocol (`proto::ldsvc`):
-   - `Load(name) -> executable VMO handle`, or NOT_FOUND;
+   - `Load(name) -> a File with EXECUTE` (in early boot, the boot-image VMO with an offset and a length), or NOT_FOUND;
    - `Clone() -> new channel`, so a process can pass one on.
    - The spawner chooses the service, so **a child loads exactly what its launcher allows**, and a sandbox needs no `/lib`.
    - Implementations:

@@ -8,7 +8,7 @@ complexity: M
 change_risk: M
 epic: dynlink
 blocked_by: [SGN0]
-refs: [DL0, DL2, DL3, OD423, OD242, D21, S4-SPEC, MM8, MM9]
+refs: [DL0, DL2, DL3, OD423, OD242, D21, S4-SPEC, MM8, MM9, OD454]
 ---
 
 ## Today (research of 2026-12-17)
@@ -72,7 +72,7 @@ Nothing is shared between two instances. This is D21.
 - **Suite (OD426):** `a_running_programs_file_refuses_a_writer`, `a_file_open_for_writing_refuses_to_run`, `a_running_program_can_be_replaced_by_rename`, `the_file_can_be_written_when_the_last_instance_ends`, `a_program_written_closed_and_run_a_thousand_times_is_never_busy`.
 
 - **Suite:**
-  - `two_instances_of_a_program_share_their_text`: spawn the same program twice, and check through `object_get_info` on each process's mappings that text and rodata map the **same VMO** (same koid), while RELRO and data are VMOs of each process's own. Also check that the job's charge for the second instance excludes the shared pages.
+  - `two_instances_of_a_program_share_their_text`: spawn the same program twice, and check by the charges that text and rodata are shared: the second start charges its job for RELRO, data and its other private memory and for no page of text or rodata, and the charge of the file VMO's owner does not rise. **Do not compare koids** (OD454): the exec form makes a File for each request, so `process_map_info` shows two koids over one VMO.
   - `a_file_without_x_cannot_be_spawned`: the exec form is refused, and spawn reports it.
   - `a_relro_page_cannot_be_written`: a store to RELRO after start faults, and `process_protect` to writable is ACCESS_DENIED.
   - `a_start_from_a_silent_pager_stops_nobody`: a client gives the launcher a program whose pager never answers; another client's start goes on.
