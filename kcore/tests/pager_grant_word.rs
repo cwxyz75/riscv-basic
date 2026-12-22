@@ -280,3 +280,151 @@ fn the_last_word_of_every_key_a_call_waits_on_is_0_over_400000_random_steps() {
     );
     assert!(resends > 300, "{resends} second writes");
 }
+
+// ---- STR10, B3: a refusal for the server's budget ends the calls that wait on a key, not its faults ----
+
+const BUDGET: u32 = 22; // (an encoded failure result: any value above 1 says "failed")
+
+fn end_calls(w: &mut ArenaWaiters, key: (u64, u64)) -> usize {
+    let mut total = 0;
+    loop {
+        let mut out = [pager::Woken::default(); pager::BATCH];
+        let (n, more) = pager::end_calls_pages(w, (key.0, key.1, key.1 + 1), BUDGET, &mut out);
+        total += n;
+        if !more {
+            return total;
+        }
+    }
+}
+
+#[test]
+fn a_fault_that_a_call_joined_stays_when_the_call_is_refused_for_the_budget_and_is_asked_again_as_a_fault(
+) {
+    let mut w = ArenaWaiters::default();
+    let f = w.make_fault(1, vmo(1), 8);
+    pager::link(&mut w, f);
+    assert_eq!(drain(&mut w), vec![((1, 8), true)]);
+    // (a call joins: the server sees a second request, with 0, and refuses it for its budget)
+    let c = w.make(2, vmo(1), 8);
+    pager::link(&mut w, c);
+    assert_eq!(drain(&mut w), vec![((1, 8), false)]);
+    assert_eq!(end_calls(&mut w, (1, 8)), 1);
+    assert_eq!(w.result(c), BUDGET, "the call is ended with the status");
+    assert!(w.linked(f), "the fault is still waiting");
+    assert_eq!(w.result(f), 0);
+    // (its page is asked for again, as a fault's, once)
+    assert_eq!(drain(&mut w), vec![((1, 8), true)]);
+    assert!(!pager::has_unsent(&w));
+    pager::check(&w).unwrap();
+}
+
+#[test]
+fn a_key_a_call_made_and_a_fault_joined_is_asked_again_as_a_fault_after_the_call_is_refused() {
+    let mut w = ArenaWaiters::default();
+    let c = w.make(1, vmo(1), 3);
+    let f = w.make_fault(2, vmo(1), 3);
+    pager::link(&mut w, c);
+    pager::link(&mut w, f);
+    assert_eq!(drain(&mut w), vec![((1, 3), false)]);
+    assert_eq!(end_calls(&mut w, (1, 3)), 1);
+    assert!(w.linked(f) && !w.linked(c));
+    assert_eq!(drain(&mut w), vec![((1, 3), true)]);
+    pager::check(&w).unwrap();
+}
+
+#[test]
+fn a_fault_alone_is_ended_with_the_status_as_before_and_nothing_is_asked_again() {
+    let mut w = ArenaWaiters::default();
+    let f = w.make_fault(1, vmo(1), 8);
+    pager::link(&mut w, f);
+    drain(&mut w);
+    assert_eq!(end_calls(&mut w, (1, 8)), 1);
+    assert_eq!(w.result(f), BUDGET);
+    assert!(!pager::has_unsent(&w));
+    pager::check(&w).unwrap();
+}
+
+#[test]
+fn calls_alone_are_all_ended_and_nothing_is_asked_again() {
+    let mut w = ArenaWaiters::default();
+    let ids: Vec<usize> = (1..=3).map(|t| w.make(t, vmo(1), 4)).collect();
+    for &i in &ids {
+        pager::link(&mut w, i);
+    }
+    drain(&mut w);
+    assert_eq!(end_calls(&mut w, (1, 4)), 3);
+    assert!(ids.iter().all(|&i| w.result(i) == BUDGET));
+    assert!(!pager::has_unsent(&w));
+    pager::check(&w).unwrap();
+}
+
+#[test]
+fn a_request_being_written_when_the_call_is_refused_is_written_again_as_a_fault_when_its_writer_is_done(
+) {
+    let mut w = ArenaWaiters::default();
+    let f = w.make_fault(1, vmo(1), 8);
+    let c = w.make(2, vmo(1), 8);
+    pager::link(&mut w, f);
+    pager::link(&mut w, c);
+    // (the request is being written, as a call's)
+    let (v, page) = pager::claim(&mut w).unwrap();
+    assert!(!pager::sending_fault(&w));
+    assert_eq!(end_calls(&mut w, (1, 8)), 1);
+    assert!(
+        pager::claim_done(&mut w, (v, page), true),
+        "the writer looks again"
+    );
+    assert_eq!(drain(&mut w), vec![((1, 8), true)]);
+    pager::check(&w).unwrap();
+}
+
+#[test]
+fn a_request_still_unsent_when_the_call_is_refused_is_written_once_as_a_fault() {
+    let mut w = ArenaWaiters::default();
+    let f = w.make_fault(1, vmo(1), 8);
+    let c = w.make(2, vmo(1), 8);
+    pager::link(&mut w, f);
+    pager::link(&mut w, c);
+    assert_eq!(end_calls(&mut w, (1, 8)), 1);
+    assert_eq!(drain(&mut w), vec![((1, 8), true)]);
+}
+
+#[test]
+fn more_calls_than_a_batch_are_all_ended_and_the_fault_is_asked_again_once() {
+    let mut w = ArenaWaiters::default();
+    let f = w.make_fault(1, vmo(1), 8);
+    pager::link(&mut w, f);
+    drain(&mut w);
+    let calls: Vec<usize> = (0..pager::BATCH as u64 * 2 + 1)
+        .map(|t| w.make(10 + t, vmo(1), 8))
+        .collect();
+    for &c in &calls {
+        pager::link(&mut w, c);
+    }
+    drain(&mut w);
+    assert_eq!(end_calls(&mut w, (1, 8)), calls.len());
+    assert!(calls.iter().all(|&c| w.result(c) == BUDGET));
+    assert!(w.linked(f));
+    assert_eq!(drain(&mut w), vec![((1, 8), true)]);
+    pager::check(&w).unwrap();
+}
+
+#[test]
+fn exactly_a_batch_of_calls_leaves_the_fault_waiting() {
+    let mut w = ArenaWaiters::default();
+    let f = w.make_fault(1, vmo(1), 8);
+    pager::link(&mut w, f);
+    let calls: Vec<usize> = (0..pager::BATCH as u64)
+        .map(|t| w.make(10 + t, vmo(1), 8))
+        .collect();
+    for &c in &calls {
+        pager::link(&mut w, c);
+    }
+    drain(&mut w);
+    assert_eq!(end_calls(&mut w, (1, 8)), calls.len());
+    assert!(
+        w.linked(f) && w.result(f) == 0,
+        "the fault is not ended by a second pass"
+    );
+    assert_eq!(drain(&mut w), vec![((1, 8), true)]);
+}

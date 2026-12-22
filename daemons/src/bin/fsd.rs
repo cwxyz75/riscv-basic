@@ -22,7 +22,7 @@
 //!
 //! **Why this cannot deadlock.** The server never touches a page of its own VMOs that may be absent (it reads a file's bytes from `doofs` and supplies copies), never waits for a client, and never waits for a
 //! page that only a client's store or `fsd`'s own answer can make: a pass of writeback writes one record a turn and the loop serves its requests between records, a fault that waits for room is served when the
-//! pass ends (a request that says it is a fault is never refused for the budget), and a call is refused at once (BUDGET) rather than held, so a writer that waits for `fsd` waits for a disk read or write that is under way and no more. `rt::direct` (the
+//! pass ends (a request that says it is a fault is never refused for the budget; a refusal of a call ends only calls, and the kernel asks again for a fault that joined its key, STR10 B3), and a call is refused at once (BUDGET) rather than held, so a writer that waits for `fsd` waits for a disk read or write that is under way and no more. `rt::direct` (the
 //! `DataVmo` of STR11's deletions) is not served any more: files go through streams.
 //!
 //! **Let-go (STR10).** When the last holder of a file's VMO has gone (NO_HOLDERS on the maker) its pages are written back and the VMO, the lenders and the node are let go: the kernel says when,

@@ -495,6 +495,8 @@ pub struct Ending {
     pub first: u64,
     pub end: u64,
     pub result: u32,
+    /// Only the waits of calls end (STR10, B3: a `Budget` refusal of a grant): a fault's stays and its page is asked for again, as a fault's.
+    pub calls_only: bool,
 }
 
 /// Wake the threads among the waits that ended and run the steps of the requests (no lock held).
@@ -532,7 +534,11 @@ pub fn end_waits<E: Env + ?Sized>(env: &mut E, e: &Ending) {
     end_matching(
         env,
         e.obj,
-        Sel::Pages(e.vmo.uid, e.first, e.end),
+        if e.calls_only {
+            Sel::Calls(e.vmo.uid, e.first, e.end)
+        } else {
+            Sel::Pages(e.vmo.uid, e.first, e.end)
+        },
         (e.result, false),
     );
 }
@@ -541,6 +547,8 @@ pub fn end_waits<E: Env + ?Sized>(env: &mut E, e: &Ending) {
 #[derive(Debug, Clone, Copy)]
 enum Sel {
     Pages(u64, u64, u64),
+    /// The call waiters of the pages (STR10, B3): the faults stay.
+    Calls(u64, u64, u64),
     All,
 }
 
@@ -550,26 +558,36 @@ enum Sel {
 fn end_matching<E: Env + ?Sized>(env: &mut E, obj: ObjId, sel: Sel, (result, slice): (u32, bool)) {
     loop {
         let mut out = [Woken::default(); BATCH];
-        let n = {
+        let (n, again) = {
             let env_r: &E = env;
             ipc::with_pager(env_r.reg(), obj, |p| {
-                let mut n = 0usize;
+                let (mut n, mut again) = (0usize, false);
                 env_r.list(&mut p.waiters, &mut |w| {
                     n = match sel {
                         Sel::Pages(u, a, b) => {
                             kcore::pager::end_pages(w, (u, a, b), result, &mut out)
                         }
+                        Sel::Calls(u, a, b) => {
+                            // (the batch is full with waiters left, or it is not: a batch of exactly `BATCH` that left nothing is the end)
+                            let (k, more) =
+                                kcore::pager::end_calls_pages(w, (u, a, b), result, &mut out);
+                            again = more;
+                            k
+                        }
                         Sel::All => kcore::pager::end_all(w, result, &mut out),
+                    };
+                    if !matches!(sel, Sel::Calls(..)) {
+                        again = n == BATCH;
                     }
                 });
-                n
+                (n, again)
             })
-            .unwrap_or(0)
+            .unwrap_or((0, false))
         };
         if let Some(t) = out.get(..n).filter(|t| !t.is_empty()) {
             wake_ended(env, t);
         }
-        if n < BATCH {
+        if !again {
             return;
         }
         if slice {
@@ -751,6 +769,7 @@ pub fn pager_supply_ending(call: &SupplyCall, prog: &mut SupplyProgress) -> Opti
         first: call.first.saturating_add(prog.ended),
         end: call.first.saturating_add(moved),
         result: kcore::pager::encode(Ok(())),
+        calls_only: false,
     });
     prog.ended = moved;
     ending
@@ -782,6 +801,7 @@ pub fn pager_supply_finish<M: PhysMem>(
         first: call.first,
         end: call.first.saturating_add(prog.cur.done),
         result: kcore::pager::encode(Ok(())),
+        calls_only: false,
     };
     (ending, r)
 }
@@ -912,6 +932,8 @@ pub fn pager_fail_check<M: PhysMem>(
         first: base.saturating_add(first),
         end: base.saturating_add(first).saturating_add(count),
         result: kcore::pager::encode(Err(status)),
+        // (STR10, B3: the server's own budget refuses a stream write, which is told to ask later; a fault cannot be told, and stays)
+        calls_only: base != 0 && status == Status::Budget,
     })
 }
 
@@ -926,7 +948,21 @@ pub fn pager_fail<M: PhysMem, E: Env + ?Sized>(
     let e = pager_fail_check(Caller::of(us, me)?, mem, a)?;
     mem.end();
     end_waits(env, &e);
+    flush_after_fail(env, mem, &e);
     Ok(())
+}
+
+/// After a refusal that ended only the calls of a key (`Ending::calls_only`), the faults that stayed have their page asked for again: the request is unsent, and is written to the pager's channel
+/// now, as a wait's own flush does (nobody else is coming to write it). With no lock held, after `end_waits`. Nothing for any other refusal.
+pub fn flush_after_fail<M: PhysMem, E: Env + ?Sized>(
+    env: &mut E,
+    mem: &mut dyn MemAccess<M>,
+    e: &Ending,
+) {
+    if e.calls_only {
+        pager_flush(env, mem, e.obj);
+        mem.end();
+    }
 }
 
 /// The last handle to a pager was closed (`p` is the destroyed object's body, the caller's: no lock reaches it any more): it is dead (`alive` false
@@ -2133,6 +2169,7 @@ pub fn pager_shrunk<M: PhysMem>(
                 first,
                 end,
                 result: kcore::pager::encode(Ok(())),
+                calls_only: false,
             }),
             _ => None,
         };
@@ -2144,6 +2181,7 @@ pub fn pager_shrunk<M: PhysMem>(
             first: size,
             end: u64::MAX,
             result: kcore::pager::encode(Err(Status::InvalidArgs)),
+            calls_only: false,
         }),
         _ => None,
     }
@@ -2170,6 +2208,7 @@ pub fn pager_shrunk_grants<M: PhysMem>(
             first: GRANT_KEY.saturating_add(first),
             end: GRANT_KEY.saturating_add(end),
             result: kcore::pager::encode(Ok(())),
+            calls_only: false,
         }),
         _ => None,
     }
@@ -2191,6 +2230,7 @@ pub fn pager_vmo_gone<E: Env + ?Sized>(env: &mut E, uid: u64, pager: ObjId) {
             first: 0,
             end: u64::MAX,
             result: kcore::pager::encode(Err(Status::BadHandle)),
+            calls_only: false,
         },
     );
 }
@@ -2734,6 +2774,7 @@ fn grant_trapped<M: PhysMem>(
             first: GRANT_KEY.saturating_add(first),
             end: GRANT_KEY.saturating_add(first).saturating_add(pages),
             result: kcore::pager::encode(Ok(())),
+            calls_only: false,
         },
         true,
     ))
@@ -2762,6 +2803,7 @@ fn grant_limit<M: PhysMem>(
             first: GRANT_KEY,
             end: GRANT_KEY.saturating_add(limit / 4096),
             result: kcore::pager::encode(Ok(())),
+            calls_only: false,
         },
         false,
     ))
@@ -2790,6 +2832,7 @@ pub fn grant_ending_of<M: PhysMem>(
         first: GRANT_KEY,
         end: GRANT_KEY.saturating_add(limit? / 4096),
         result: kcore::pager::encode(Ok(())),
+        calls_only: false,
     })
 }
 
@@ -2885,6 +2928,7 @@ pub fn pager_writeback_fail_in<M: PhysMem>(
             first: GRANT_KEY.saturating_add(lo),
             end: GRANT_KEY.saturating_add(hi),
             result: kcore::pager::encode(Ok(())),
+            calls_only: false,
         },
     ))
 }

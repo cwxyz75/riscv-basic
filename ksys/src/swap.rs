@@ -474,6 +474,7 @@ pub fn swap_answer<M: PhysMem, E: Env + ?Sized>(
                 first: page,
                 end: page.saturating_add(1),
                 result,
+                calls_only: false,
             },
         ),
         Answered::Nothing => {}
@@ -553,6 +554,7 @@ pub fn swap_slots_taken<M: PhysMem, E: Env + ?Sized>(
                     first,
                     end,
                     result: kcore::pager::encode(Ok(())),
+                    calls_only: false,
                 },
             );
             // (negative control `fault-decommit-no-flush`: the waiters behind the ended ones have no event)
@@ -624,6 +626,7 @@ pub fn wake_room<E: Env + ?Sized>(env: &mut E) {
                     first: 0,
                     end: u64::MAX,
                     result: kcore::pager::encode(Ok(())),
+                    calls_only: false,
                 },
             );
         }

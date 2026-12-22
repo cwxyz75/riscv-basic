@@ -214,11 +214,17 @@ impl W {
 
     /// The write's wait for a grant as `pager_wait_grant` begins it: the node linked in the pager's hold under the key `GRANT_KEY + page`, then the flush. `Ok(true)`: linked and waiting;
     /// `Ok(false)`: the limit moved already; `Err`: the pager is gone.
-    fn wait_for_grant(
+    fn wait_for_grant(&mut self, tid: u64, id: u64, range: (u64, u64)) -> Result<bool, Status> {
+        self.wait_for_grant_as(tid, id, range, false)
+    }
+
+    /// As [`W::wait_for_grant`], the wait of a fault (`fault`: the fifth word of its request is 1) or of a call.
+    fn wait_for_grant_as(
         &mut self,
         tid: u64,
         id: u64,
         (from, to): (u64, u64),
+        fault: bool,
     ) -> Result<bool, Status> {
         let vmo = self.vmos.vr(id);
         let page = from / PAGE;
@@ -233,6 +239,7 @@ impl W {
         };
         let mut node = Box::new(WaitNode::new(tid, vmo, GRANT_KEY + page));
         node.set_run(pages);
+        node.set_fault(fault);
         match grant_wait_begin(&self.env, &mut mem, &node, need, obj) {
             Begin::Linked => {}
             Begin::Present => return Ok(false),
@@ -445,6 +452,69 @@ fn a_failed_grant_may_say_no_space_or_budget() {
     assert_eq!(Status::from_code(-19), Some(Status::NoSpace));
     assert_eq!(Status::from_code(-20), Some(Status::Budget));
     assert_eq!(Status::from_code(-21), None);
+}
+
+/// STR10, B3 (the owner's decision of 2026-12-22): the server's refusal for its budget ends the **calls** that wait for a page, and a **fault** that waits for it (one the call joined, or the reverse)
+/// stays: its page is asked for again as a fault's (the fifth word 1), and the grant that answers that ends it as if nothing had happened.
+#[test]
+fn a_budget_refusal_ends_the_call_that_joined_a_fault_and_the_fault_is_asked_again_and_granted() {
+    let mut w = world();
+    let (id, vh) = granted_file(&mut w, 16, 0);
+    let mut at = client();
+    assert_eq!(
+        w.write(id, None, PAGE as usize, 0, &mut at),
+        Err(VmoError::NeedGrant)
+    );
+    // (a fault waits for the page; a stream write joins it: the server sees the fault's request, then one with 0)
+    w.wait_for_grant_as(20, id, at.grant_need(), true).unwrap();
+    assert_eq!(w.requests(), vec![[KEY, 0, PAGE, GRANT, 1]]);
+    w.wait_for_grant_as(21, id, at.grant_need(), false).unwrap();
+    assert_eq!(w.requests(), vec![[KEY, 0, PAGE, GRANT, 0]]);
+    // (the server refuses it for its budget)
+    assert_eq!(w.fail(vh, 0, PAGE, Status::Budget, GRANT), Ok(()));
+    assert_eq!(
+        w.result_of(21),
+        Some(Err(Status::Budget)),
+        "the call is ended with the status"
+    );
+    assert_eq!(w.result_of(20), None, "the fault still waits");
+    // (and is asked for again, once, as a fault)
+    assert_eq!(w.requests(), vec![[KEY, 0, PAGE, GRANT, 1]]);
+    assert!(w.requests().is_empty());
+    // (the server grants it: the fault is done)
+    assert_eq!(w.grant(vh, 0, PAGE), Ok(PAGE));
+    assert_eq!(w.result_of(20), Some(Ok(())));
+    assert_eq!(pager_leftovers(&mut w.env).0, 0);
+}
+
+/// A fault alone that the server refuses for its budget breaks the server's promise (a request that says fault is never refused for it): it ends with the status, nothing is asked again, and a
+/// server that always refuses cannot make the kernel ask in a loop. The reverse (a call that made the key, a fault joined) is asked again as a fault as well.
+#[test]
+fn a_fault_alone_is_ended_by_a_budget_refusal_and_a_key_a_call_made_asks_its_fault_again() {
+    let mut w = world();
+    let (id, vh) = granted_file(&mut w, 16, 0);
+    let mut at = client();
+    assert_eq!(
+        w.write(id, None, PAGE as usize, 0, &mut at),
+        Err(VmoError::NeedGrant)
+    );
+    w.wait_for_grant_as(30, id, at.grant_need(), true).unwrap();
+    assert_eq!(w.requests().len(), 1);
+    assert_eq!(w.fail(vh, 0, PAGE, Status::Budget, GRANT), Ok(()));
+    assert_eq!(w.result_of(30), Some(Err(Status::Budget)));
+    assert!(w.requests().is_empty(), "nothing is asked again");
+    // (a call made the key, a fault joined it)
+    w.wait_for_grant_as(31, id, at.grant_need(), false).unwrap();
+    assert_eq!(w.requests(), vec![[KEY, 0, PAGE, GRANT, 0]]);
+    w.wait_for_grant_as(32, id, at.grant_need(), true).unwrap();
+    assert!(w.requests().is_empty());
+    assert_eq!(w.fail(vh, 0, PAGE, Status::Budget, GRANT), Ok(()));
+    assert_eq!(w.result_of(31), Some(Err(Status::Budget)));
+    assert_eq!(w.result_of(32), None);
+    assert_eq!(w.requests(), vec![[KEY, 0, PAGE, GRANT, 1]]);
+    // (every other status still ends every waiter, fault or call)
+    assert_eq!(w.fail(vh, 0, PAGE, Status::NoSpace, GRANT), Ok(()));
+    assert_eq!(w.result_of(32), Some(Err(Status::NoSpace)));
 }
 
 #[test]

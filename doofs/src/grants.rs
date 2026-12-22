@@ -10,10 +10,8 @@
 //!   (a full disk is a refusal at the write, never after it).
 //! * **The dirty budget** (a tenth of RAM for the volume; the figure is the server's): at the budget the server is to write back at once ([`Grants::wants_writeback`]). At twice the budget, after
 //!   the spare grants were taken back, a request with 0 (a stream write) is granted as far as the budget allows and the rest refused at once with `BUDGET` (the library asks the server to make
-//!   room, 2b), except that **a request with 0 for a page a held fault waits on is granted its page** (the grant satisfies the fault; `pager_fail_grant` ends every waiter of the page, so a refusal
-//!   would kill a mapped store), and a fault's request (1) is **held**, in the one queue, while a writeback is under way, and granted when it ends: a request that says it is a fault is never refused for the budget. **Not
-//!   guaranteed:** a fault that joins a key a call asked for first (or a call that joins one before its request was written) reaches the server as a call (0), and a refusal then ends it too; the kernel
-//!   does not tell the server (`work/STR10.md`, "Open: a refusal and a fault that joined").
+//!   room, 2b), except that **a request with 0 for a page a held fault waits on is granted its page** (the grant satisfies the fault, and spares the kernel a second request: a refusal with `BUDGET` ends only the calls that wait for a page, B3), and a fault's request (1) is **held**, in the one queue, while a writeback is under way, and granted when it ends: a request that says it is a fault is never refused for the budget. A
+//!   fault that joins a key a call asked for first (or a call that joins one before its request was written) reaches the server as a call (0): the refusal of the call ends the call only, and the kernel asks again for the fault, as a fault (STR10, B3).
 //! * **Writeback is a record at a time** ([`Grants::step`]): the record's unspent pages are revoked, the dirty pages of its range written in one transaction (`Cache::write_back`) and the promise's
 //!   rest given back. The server yields between steps. A step that fails (`NO_SPACE`, a device error) leaves the pages dirty (`pager_writeback_fail`), the promise whole and the record where it was: the
 //!   file stays on the list, a later step and `sync` try again, and `sync` answers the error.

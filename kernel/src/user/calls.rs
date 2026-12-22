@@ -2193,6 +2193,11 @@ pub(super) fn pager_fail_call(cx: &mut super::call::CallCx, mut a: [u64; 6], kin
     // (OMM1: the waits end under the pager's `OBJ` alone, after the call's section)
     if let Some(mut env) = super::pagers::KernelEnv::new() {
         ksys::pager::end_waits(&mut env, &e);
+        // (STR10, B3: the faults a refusal left waiting are asked for again, on the channel before this call returns)
+        if e.calls_only {
+            let mut mem = crate::vmofam::Session::local();
+            ksys::pager::flush_after_fail(&mut env, &mut mem, &e);
+        }
     }
     Ok((None, None))
 }
