@@ -88,12 +88,32 @@ pub const KEPT: i32 = BAD_STATE;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PagerError(pub i32);
 
-/// The kernel half, as `fsd` uses it: the calls on one file's pager VMO. Nothing here touches a page that may be absent.
+/// What `pager_query_dirty` says of a file VMO (STR3): the kernel's size and time of the file (what a stream write or a mapped store made it, not yet in the file system) and the runs of dirty pages
+/// asked about.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DirtyList {
+    /// The content size now: the file's length as every reader of the VMO sees it.
+    pub content_size: u64,
+    /// The time of the last change, in nanoseconds (the kernel's clock as the server's: the time it was changed, not written back).
+    pub modified_ns: u64,
+    /// The dirty pages in the window, as runs `(first page, pages)` in order.
+    pub runs: Vec<(u64, u64)>,
+}
+
+/// What `pager_writeback_done` says: the pages made clean, and the clean pages of the window that a job other than the VMO's still pays for (`unpaid`: the server drops them at once, as the writer's
+/// charge is the writer's until then).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Cleaned {
+    pub clean: u64,
+    pub unpaid: u64,
+}
+
+/// The kernel half, as `fsd` uses it: the calls on one file's VMO (a FILE VMO the server is the pager of, with `TRAP_DIRTY`: STR3, STR4). Nothing here touches a page that may be absent.
 pub trait Pages {
-    /// Make the VMO of `node`, `pages` pages (at least one), RESIZABLE, none supplied (`pager_create_vmo`, the key the node id).
-    fn create(&mut self, node: NodeId, pages: u64) -> Result<(), PagerError>;
-    /// Make the VMO `pages` pages (`vmo_set_size`): the pages past the new end are dropped whatever their state.
-    fn resize(&mut self, node: NodeId, pages: u64) -> Result<(), PagerError>;
+    /// Make the VMO of `node`, `bytes` bytes of content (FILE | TRAP_DIRTY | WRITER_PAYS, the key the node id), none supplied (`pager_create_vmo`).
+    fn create(&mut self, node: NodeId, bytes: u64) -> Result<(), PagerError>;
+    /// The file is `bytes` long now (`vmo_set_content_size`): a cut drops the pages past it, whatever their state, and a growth is a hole the kernel fills with zeros.
+    fn set_content_size(&mut self, node: NodeId, bytes: u64) -> Result<(), PagerError>;
     /// Move `data` (whole pages, at least one) in as the pages from `page` on (`pager_supply`, one call for the run).
     fn supply(&mut self, node: NodeId, page: u64, data: &[u8]) -> Result<(), PagerError>;
     /// The pager cannot supply `page`: its waiters fail with `status` (`pager_fail`).
@@ -101,22 +121,23 @@ pub trait Pages {
     /// Drop `count` pages from `page` on: the next touch asks again (`vmo_decommit`). The clean pages go; a dirty page or one in transit stays,
     /// and the call answers `KEPT` (the pager's only copy of its bytes).
     fn decommit(&mut self, node: NodeId, page: u64, count: u64) -> Result<(), PagerError>;
-    /// The dirty pages in `count` pages from `page`, as runs `(first page, pages)` in order (`pager_query_dirty`).
-    fn dirty_runs(
-        &mut self,
-        node: NodeId,
-        page: u64,
-        count: u64,
-    ) -> Result<Vec<(u64, u64)>, PagerError>;
+    /// The file's size and time, and the dirty pages in `count` pages from `page` (`pager_query_dirty`).
+    fn dirty(&mut self, node: NodeId, page: u64, count: u64) -> Result<DirtyList, PagerError>;
     /// Put the dirty pages in the window in transit, and take write away from every mapping of them before returning
     /// (`pager_writeback_begin`). Returns how many.
     fn writeback_begin(&mut self, node: NodeId, page: u64, count: u64) -> Result<u64, PagerError>;
-    /// The pages of the window still in transit are clean (`pager_writeback_done`); one stored to since is dirty again. Returns how many.
-    fn writeback_done(&mut self, node: NodeId, page: u64, count: u64) -> Result<u64, PagerError>;
+    /// The pages of the window still in transit are clean (`pager_writeback_done`); one stored to since is dirty again.
+    fn writeback_done(&mut self, node: NodeId, page: u64, count: u64) -> Result<Cleaned, PagerError>;
+    /// The writeback failed: the pages of the window still in transit are dirty again, with the grant they had (`pager_writeback_fail`). Returns how many.
+    fn writeback_fail(&mut self, node: NodeId, page: u64, count: u64) -> Result<u64, PagerError>;
     /// The bytes of a page that is dirty or in transit (`vmo_read`: the page is there, the kernel keeps it).
     fn read_page(&mut self, node: NodeId, page: u64) -> Result<Vec<u8>, PagerError>;
-    /// Store `data` at byte `offset` of a page that is dirty or in transit (`vmo_write`: the page becomes dirty).
-    fn write_bytes(&mut self, node: NodeId, offset: u64, data: &[u8]) -> Result<(), PagerError>;
+    /// Leave for `count` pages from `page` (`pager_grant`): a write may dirty them. Returns the bytes granted.
+    fn grant(&mut self, node: NodeId, page: u64, count: u64) -> Result<u64, PagerError>;
+    /// Take the unspent grants of the window back (`pager_revoke`). Returns the bytes taken back.
+    fn revoke(&mut self, node: NodeId, page: u64, count: u64) -> Result<u64, PagerError>;
+    /// The writes waiting for leave over the pages fail with `status` (`pager_fail_grant`: a kernel status).
+    fn fail_grant(&mut self, node: NodeId, page: u64, count: u64, status: i32);
 }
 
 /// The file's bytes, from the file system (`Fs::read`): up to `len` at `offset`, fewer at the end of the file. The error is the status to fail a
