@@ -116,7 +116,10 @@ impl Transport<Conn<u32, ()>> for Model {
     }
 
     fn reply(&mut self, rq: Req, bytes: FVec<u8>, handle: Option<u64>) -> Sent {
+        // (the model's own copy is not the code under test's: a test that fails the handler's allocations leaves it alone)
+        failalloc::EXEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.replies.push((rq, bytes.to_vec(), handle));
+        failalloc::EXEMPT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         Sent::Sent
     }
 
