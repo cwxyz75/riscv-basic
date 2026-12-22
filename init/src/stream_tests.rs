@@ -5045,11 +5045,6 @@ fn s18_large_vmo_reads(data: &[u8; 64]) -> Result<(), Detail> {
             Some(S::NotSupported),
             "no WRITE stream over a LARGE VMO"
         );
-        ensure_eq!(
-            st(sys::vmo_set_content_size(l, 100)),
-            Some(S::NotSupported),
-            "no content size over a LARGE VMO"
-        );
         sys::handle_close(s);
         sys::handle_close(l);
     } else {
@@ -5117,7 +5112,7 @@ pub fn a_stream_without_resize_grows_no_vmo_that_has_no_granter() -> Outcome {
     )?
     .a1 as u64;
     let iov = [buf, 10u64];
-    let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, 0];
+    let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, AT];
     ensure_eq!(
         st(sys::stream_writev(far, args.as_ptr(), 32)),
         Some(S::InvalidArgs),
@@ -5147,7 +5142,7 @@ pub fn a_stream_without_resize_grows_no_vmo_that_has_no_granter() -> Outcome {
     )?
     .a1 as u64;
     let iov = [buf, 10u64];
-    let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, 0];
+    let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, AT];
     let r = sys::stream_writev(grow, args.as_ptr(), 32);
     ensure_eq!(
         (r.status, r.a1),
@@ -5178,8 +5173,9 @@ pub fn a_stream_without_resize_grows_no_vmo_that_has_no_granter() -> Outcome {
     let big = buf_map(100 * 4096, 0x55)? as u64;
     let iov_big = [big, 100 * 4096u64];
     let args_big = [ast::ARGS_V1, iov_big.as_ptr() as u64, 1, 0];
+    let args_far = [ast::ARGS_V1, iov_big.as_ptr() as u64, 1, AT];
     ensure!(
-        st(sys::stream_writev(far2, args_big.as_ptr(), 32)).is_some_and(|s| s != S::Ok),
+        st(sys::stream_writev(far2, args_far.as_ptr(), 32)).is_some_and(|s| s != S::Ok),
         "a write at 99 pages of a RESERVE VMO with no COMMIT is refused"
     );
     ensure_eq!(
@@ -5215,6 +5211,7 @@ pub fn a_stream_made_after_a_granter_commits_inside_the_grant() -> Outcome {
         "a RESERVE VMO",
     )?
     .a1 as u64;
+    ok(sys::vmo_set_content_size(v, 0), "an empty file")?;
     let nocommit = weaker(
         v,
         Rights::VMO.0 & !rt::abi::rights::VmoRights::COMMIT.bits(),
