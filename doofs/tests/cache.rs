@@ -51,6 +51,8 @@ pub struct Kernel {
     pub wasted: u64,
     pub failed: Vec<(NodeId, u64, i32)>,
     pub refuse_decommit: bool,
+    /// Every `dirty` query fails (a kernel that cannot be asked).
+    pub fail_dirty: bool,
     pub decommits: u64,
     /// The next supplies the job refuses, each with this status (nothing moves).
     pub refuse_supplies: Vec<i32>,
@@ -213,6 +215,9 @@ impl Pages for Kernel {
         }
     }
     fn dirty(&mut self, node: NodeId, page: u64, count: u64) -> Result<DirtyList, PagerError> {
+        if self.fail_dirty {
+            return Err(PagerError(-4));
+        }
         let mut runs: Vec<(u64, u64)> = Vec::new();
         for p in page..page + count {
             if self.state(node, p) == Some(St::Dirty) {
@@ -2101,10 +2106,127 @@ fn an_append_asks_for_the_end_as_it_is_when_the_request_is_looked_at() {
         (None, 2 * PAGE),
         Why::Budget,
     );
+    assert_eq!(g.rooms(), 1, "the request waits for the writeback");
+    // (the file grows between the request's arrival and its service: the end is the one when it is looked at)
+    k.vmos.get_mut(&id).unwrap().content += 10 * PAGE;
     let (done, _) = steps_until_done(&mut g, &mut k, &mut c, &mut f);
     assert_eq!(done[0].result.unwrap().0, 2 * PAGE);
-    // the file is 128 pages long: its end is page 128
-    assert!(k.vmos[&id].granted.contains(&128) && k.vmos[&id].granted.contains(&129));
+    // the file was 128 pages long at arrival and 138 when the request was served: its end is page 138
+    assert!(k.vmos[&id].granted.contains(&138) && k.vmos[&id].granted.contains(&139));
+    assert!(!k.vmos[&id].granted.contains(&128));
+}
+
+#[test]
+fn an_append_whose_end_cannot_be_read_is_refused_and_not_granted_at_page_0() {
+    let mut f = fs(4000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    let id = at_the_limit(&mut f, &mut k, &mut c, &mut g);
+    g.make_room(
+        &mut k,
+        &mut c,
+        &mut f,
+        0,
+        4,
+        id,
+        (None, 2 * PAGE),
+        Why::Budget,
+    );
+    assert_eq!(g.rooms(), 1);
+    k.fail_dirty = true;
+    g.begin_pass();
+    let _ = g.step(&mut k, &mut c, &mut f, 0);
+    let done = g.take_done();
+    assert_eq!(done.len(), 1);
+    assert!(
+        matches!(done[0].result, Err(RoomError::Query)),
+        "{:?}",
+        done[0].result
+    );
+    assert!(!k.vmos[&id].granted.contains(&0) || k.vmos[&id].granted.len() == 128);
+}
+
+#[test]
+fn a_room_that_waits_is_finished_when_its_file_goes() {
+    // (S-2: the server's record of the request and the client's call would wait for ever)
+    let mut f = fs(4000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    let id = at_the_limit(&mut f, &mut k, &mut c, &mut g);
+    g.make_room(
+        &mut k,
+        &mut c,
+        &mut f,
+        0,
+        9,
+        id,
+        (Some(128 * PAGE), PAGE),
+        Why::Budget,
+    );
+    assert_eq!(g.rooms(), 1);
+    g.forget(&mut f, id);
+    assert_eq!(g.rooms(), 0);
+    let done = g.take_done();
+    assert_eq!(done.len(), 1, "the request is answered");
+    assert_eq!((done[0].tag, done[0].result), (9, Err(RoomError::Gone)));
+}
+
+#[test]
+fn a_failed_pass_does_not_leave_its_error_for_the_next_one() {
+    let mut f = fs(4000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    let id = at_the_limit(&mut f, &mut k, &mut c, &mut g);
+    k.refuse_reads = true;
+    g.begin_pass();
+    while g.step(&mut k, &mut c, &mut f, 0) != Step::Idle {}
+    assert!(g.last_failure().is_some());
+    g.begin_pass();
+    assert!(g.last_failure().is_none(), "a new pass starts clean");
+    let _ = id;
+}
+
+#[test]
+fn a_room_is_refused_for_space_only_when_what_it_named_is_all_written() {
+    // (S-4: on a volume of any size, `MakeRoom` that ends with NO_SPACE ends it with nothing dirty left of the records it named: the writeback that would free blocks was waited for)
+    let mut tried = 0;
+    for size in (200..1400).step_by(7) {
+        let mut f = fs(size);
+        let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+        let id = open_file(&mut c, &mut k, &mut f, "a");
+        let page = vec![1u8; PAGE as usize];
+        let mut wrote = 0;
+        for p in 0..128u64 {
+            if app_write(&mut g, &mut k, &mut c, &mut f, id, p * PAGE, &page).is_err() {
+                break;
+            }
+            wrote += 1;
+        }
+        if wrote == 0 {
+            continue;
+        }
+        tried += 1;
+        g.make_room(
+            &mut k,
+            &mut c,
+            &mut f,
+            0,
+            1,
+            id,
+            (None, 8 * PAGE),
+            Why::Budget,
+        );
+        let (done, _) = steps_until_done(&mut g, &mut k, &mut c, &mut f);
+        let done = if done.is_empty() { g.take_done() } else { done };
+        for d in done {
+            if let Err(RoomError::Status(st)) = d.result {
+                assert_eq!(st, -19);
+                assert!(
+                    k.dirty_pages(id).is_empty(),
+                    "size {size}: refused for space with {} pages still dirty",
+                    k.dirty_pages(id).len()
+                );
+            }
+        }
+    }
+    assert!(tried > 20);
 }
 
 #[test]

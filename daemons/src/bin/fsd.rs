@@ -10,7 +10,7 @@
 //! stream in its own job (`rt::fs`, libc); `GETVMO` answers a duplicate too. The file's bytes go through the streams: `READ`, `WRITE` and `APPEND` of a file are NOT_SUPPORTED, and `DataVmo` is
 //! (the state page and `rt::direct` go with STR11). `fsd` supplies each page of the file's blocks when a client first touches it and never touches a page of its own VMOs that may be absent. The
 //! cache has no cap and no count of files of its own (IOL3, OD410): the pages are charged to the job that dirtied them (WRITER_PAYS) or to `fsd`'s, and the job's limit, `memd`'s trims and the
-//! kernel's reclaim of clean pager pages bound it. (`CACHE_PAGES=<n>` and `DIRTY_PAGES=<n>` are test settings: a cap, and the dirty budget in pages.) The logic is `doofs::cache` and `doofs::grants`; this file is the kernel half (`Kernel`) and the wiring.
+//! kernel's reclaim of clean pager pages bound it. (`CACHE_PAGES=<n>`, `DIRTY_PAGES=<n>` and `LAZY_WRITEBACK=1` are test settings: a cap, the dirty budget in pages, and no write-back started by the budget or the clock alone, so that a test meets the budget at the start of a call.) The logic is `doofs::cache` and `doofs::grants`; this file is the kernel half (`Kernel`) and the wiring.
 //!
 //! **Leave to dirty pages and writeback (STR10).** No page goes dirty unless `fsd` granted it, and **the blocks are promised before the grant** (`Fs::reserve_pages`: a full disk is `NO_SPACE`
 //! at the write, never after it). A request for leave (GRANT) is served by `doofs::grants`: `max(asked, 64 pages)` in records of at most 64 pages, one promise each; spare grants come back first
@@ -50,6 +50,9 @@ macro_rules! why {
 }
 
 extern crate alloc;
+
+/// The exit code of a server that could not take the pager's priority ceiling (OD395).
+const EXIT_NO_CEILING: i32 = 60;
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
@@ -354,7 +357,15 @@ fn room_result(r: Result<(u64, u64), RoomError>) -> Result<file::room::Answer, i
     match r {
         Ok((allowed, written)) => Ok(file::room::Answer { allowed, written }),
         Err(RoomError::Op(e)) => Err(op_status(e)),
-        Err(RoomError::Status(st)) => Err(st),
+        // (the kernel's statuses that a grant carries are this list's on the wire: FILE-STATUS)
+        Err(RoomError::Status(st)) if st == doofs::grants::status::NO_SPACE => {
+            Err(file::status::NO_SPACE)
+        }
+        Err(RoomError::Status(st)) if st == doofs::grants::status::QUOTA => {
+            Err(file::status::QUOTA)
+        }
+        Err(RoomError::Status(_) | RoomError::Query) => Err(status::IO_ERROR),
+        Err(RoomError::Gone) => Err(status::NOT_FOUND),
     }
 }
 
@@ -573,7 +584,10 @@ impl Service for Fsd {
             // (or a writeback pass under way: one record at each turn, so that the requests are served between runs)
             return Some(0);
         }
-        let commit = v.dirty_since.map(|t| t + COMMIT_INTERVAL);
+        let commit = v
+            .dirty_since
+            .filter(|_| !v.grants.lazy())
+            .map(|t| t + COMMIT_INTERVAL);
         let report = v
             .memd
             .as_ref()
@@ -587,7 +601,12 @@ impl Service for Fsd {
 
     fn tick(&mut self) {
         self.report_to_memd(false);
-        if let Some(t) = self.srv.backend.dirty_since {
+        if let Some(t) = self
+            .srv
+            .backend
+            .dirty_since
+            .filter(|_| !self.srv.backend.grants.lazy())
+        {
             if sys::clock_get() >= t + COMMIT_INTERVAL {
                 // (a commit waits for the disk: a reply kept back goes first)
                 self.srv.link.flush();
@@ -1714,6 +1733,15 @@ impl FileBackend for Volume {
 
 #[no_mangle]
 pub fn app_main() -> i32 {
+    // (OD395: the pager's priority ceiling, first thing, before anything is read. No job of a launch caps below 21 (a session's is 31, the launcher's programs' 20 is below
+    // them; `volmgr` and `devmgr` start this server and `blkd` in the session's jobs), so a refusal is a fault of the setup: the server says so, on the console whatever `QUIET` says, and stops)
+    if let Err(st) = sys::raise_to_pager_ceiling() {
+        rt::println!(
+            "fsd: exit {EXIT_NO_CEILING}: thread_set_sched(0, {}, 0) refused (status {st}): a page-in would wait behind busy programs",
+            sys::PAGER_CEILING
+        );
+        return EXIT_NO_CEILING;
+    }
     let env = match startup::read() {
         Ok(e) => e,
         Err(startup::EnvError::NoMessage) => return EXIT_NO_STARTUP,
@@ -1723,15 +1751,6 @@ pub fn app_main() -> i32 {
         env.var(b"QUIET") == Some(&b"1"[..]),
         core::sync::atomic::Ordering::Relaxed,
     );
-    // (OD395: the pager's priority ceiling, first thing; a launch whose job caps below it is told of, and goes on at the job's maximum)
-    if let Err(st) = sys::raise_to_pager_ceiling() {
-        if !QUIET.load(core::sync::atomic::Ordering::Relaxed) {
-            rt::println!(
-                "fsd: priority {} refused (status {st}): this launch's job caps lower, so a busy program may hold a page-in off the hart",
-                sys::PAGER_CEILING
-            );
-        }
-    }
     let Some(blk_ch) = env.handle(Role::BlockDevice) else {
         why!(3, "no block channel");
     };
@@ -1802,7 +1821,7 @@ pub fn app_main() -> i32 {
     {
         return 7;
     }
-    let volume = Volume {
+    let mut volume = Volume {
         fs,
         port,
         suspended: Suspended::default(),
@@ -1845,6 +1864,9 @@ pub fn app_main() -> i32 {
             pr::ALL
         },
     };
+    volume
+        .grants
+        .set_lazy(env.var(b"LAZY_WRITEBACK") == Some(&b"1"[..]));
     let core = Core::new(
         port,
         POOL,

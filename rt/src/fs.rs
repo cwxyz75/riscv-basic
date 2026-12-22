@@ -279,7 +279,8 @@ pub struct Fs {
 /// make room (`MAKE_ROOM`) when the refusal says that it can help, and writes again. **One `Room` for each write call**; a program never sees the request.
 ///
 /// * the server's own budget refused it (`BUDGET`): `MAKE_ROOM` with why BUDGET, then write again. It goes on while the server answers that bytes are allowed or were written back (each pass of
-///   it moved the server's dirty data on), and stops with the status when nothing was written back and nothing is allowed;
+///   it moved the server's dirty data on), and stops with the status when nothing was written back and nothing is allowed, **or when two rounds in a row wrote nothing back and the write was refused again
+///   (a server that says "allowed" and grants nothing is not believed for ever)**;
 /// * the job's limit refused it (`QUOTA`) with the kernel's `a2` 1 (writing back could help): `MAKE_ROOM` with why QUOTA **once**, then write again. A second QUOTA, or one with `a2` 0, is the program's;
 /// * a stream with no connection to ask on (`ch` 0), and every other status, is the program's.
 ///
@@ -287,6 +288,34 @@ pub struct Fs {
 /// INTERRUPTED, which is the call's status with nothing moved). The wait is here, never in the write: `stream_writev` itself never waits for room.
 pub struct Room {
     quota_asked: bool,
+    /// Rounds in a row that the server answered and wrote nothing back (S-5: the write that followed each was refused again, or `after` would not have been asked again).
+    idle: u32,
+}
+
+/// What this process's [`Room`]s have done (STR10; the tests read it, and so can a program that wants to know): writes refused for the server's budget (`BUDGET`) or the job's limit (`QUOTA`) that
+/// moved nothing, `MAKE_ROOM` requests made, and the milliseconds spent waiting in them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RoomStats {
+    pub budget_refusals: u64,
+    pub quota_refusals: u64,
+    pub asked: u64,
+    pub waited_ms: u64,
+}
+
+static BUDGET_REFUSALS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static QUOTA_REFUSALS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static ROOMS_ASKED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static ROOM_WAITED_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The counters of this process's [`Room`]s.
+pub fn room_stats() -> RoomStats {
+    use core::sync::atomic::Ordering::Relaxed;
+    RoomStats {
+        budget_refusals: BUDGET_REFUSALS.load(Relaxed),
+        quota_refusals: QUOTA_REFUSALS.load(Relaxed),
+        asked: ROOMS_ASKED.load(Relaxed),
+        waited_ms: ROOM_WAITED_MS.load(Relaxed),
+    }
 }
 
 impl Default for Room {
@@ -297,12 +326,14 @@ impl Default for Room {
 
 impl Room {
     pub fn new() -> Room {
-        Room { quota_asked: false }
+        Room {
+            quota_asked: false,
+            idle: 0,
+        }
     }
 
     /// A write on `stream` (made from the file whose connection is `ch`, 0: none) at `offset` (`AT_SEEK`: the stream's own) of `len` bytes was refused with `status` (`a2`: the kernel's second word) and
-    /// moved nothing. `Ok(true)`: the server made room, write again. `Ok(false)`: nothing to ask, or it can do no more: the refusal's own status is the answer. `Err(status)`: the request failed (a dead disk,
-    /// a full volume, an interrupt): that is the answer.
+    /// moved nothing. `Ok(true)`: the server made room, write again. `Ok(false)`: nothing to ask, or it can do no more: the refusal's own status is the answer. `Err(e)`: the request failed (a dead disk, a full volume, an interrupt, which names its kept call): that is the answer.
     pub fn after(
         &mut self,
         ch: u64,
@@ -311,8 +342,16 @@ impl Room {
         a2: usize,
         offset: u64,
         len: usize,
-    ) -> Result<bool, i32> {
+    ) -> Result<bool, FsError> {
         use abi::status::Status;
+        {
+            use core::sync::atomic::Ordering::Relaxed;
+            if status == Status::Budget.code() {
+                BUDGET_REFUSALS.fetch_add(1, Relaxed);
+            } else if status == Status::Quota.code() {
+                QUOTA_REFUSALS.fetch_add(1, Relaxed);
+            }
+        }
         let why = if status == Status::Budget.code() {
             file::room::BUDGET
         } else if status == Status::Quota.code() && a2 == 1 && !self.quota_asked {
@@ -337,14 +376,20 @@ impl Room {
         } else if offset == abi::stream::AT_SEEK {
             at = file::room::AT_END;
         }
-        let a = Fs::new(ch)
-            .make_room(at, len as u64, why)
-            .map_err(|e| match e {
-                FsError::Status(s) => s,
-                _ => file::status::IO_ERROR,
-            })?;
+        let t0 = sys::clock_get();
+        ROOMS_ASKED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let a = Fs::new(ch).make_room(at, len as u64, why);
+        ROOM_WAITED_MS.fetch_add(
+            sys::clock_get().saturating_sub(t0),
+            core::sync::atomic::Ordering::Relaxed,
+        );
+        // (an interrupted request is INTERRUPTED with its kept call's id, as for every call of this library: `Fs::resume` takes it; nothing interrupts one until SGN2 (OD454))
+        let a = a?;
         // (BUDGET goes on only while the server moved something: bytes allowed, or bytes written back; a QUOTA that was asked gets its one write again whatever the answer)
-        Ok(why == file::room::QUOTA || a.allowed > 0 || a.written > 0)
+        // (a server that says "allowed" and writes nothing, round after round, while the write is refused again, is not to be believed for ever: two rounds in a row that moved nothing end it, and the
+        // write's own status is the answer, S-5)
+        self.idle = if a.written == 0 { self.idle + 1 } else { 0 };
+        Ok(why == file::room::QUOTA || ((a.allowed > 0 || a.written > 0) && self.idle < 2))
     }
 }
 
@@ -855,7 +900,7 @@ impl Fs {
                 match room.after(self.ch, self.stream, r.status, r.a2, offset, data.len()) {
                     Ok(true) => {}
                     Ok(false) => return Err(FsError::Status(r.status)),
-                    Err(st) => return Err(FsError::Status(st)),
+                    Err(e) => return Err(e),
                 }
             }
         }

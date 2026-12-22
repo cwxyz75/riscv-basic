@@ -101,7 +101,7 @@ pub fn app_main() -> i32 {
         88 => {
             // STR10: a writer of a file that a file server serves, in a job with a limit of its own: it says it is ready; the first message (`F`) carries the file's connection and its stream, which it
             // keeps as an `Fs`; each `W` and eight bytes (little-endian) is a length, written from offset 0 in pieces of 64 KiB with the file library's `write_all` (which asks the server to
-            // make room when the job's limit or the server's budget refuses a piece), and the answer is the status of the write, as four bytes, then the milliseconds it took, as eight
+            // make room when the job's limit or the server's budget refuses a piece), and the answer is the status of the write, as four bytes, then the milliseconds it took, as eight, then `rt::fs::room_stats` (four words)
             rt::sys::channel_write(rt::BOOTSTRAP, b"r".as_ptr(), 1, core::ptr::null(), 0);
             let mut fs = rt::fs::Fs::new(0);
             loop {
@@ -145,6 +145,21 @@ pub fn app_main() -> i32 {
                     rt::sys::channel_write(rt::BOOTSTRAP, answer.as_ptr(), 4, core::ptr::null(), 0);
                     let ms = (rt::sys::clock_get() - t0).to_le_bytes();
                     rt::sys::channel_write(rt::BOOTSTRAP, ms.as_ptr(), 8, core::ptr::null(), 0);
+                    // (then what this process's rooms did: refusals for the budget and for the limit, requests made, ms waited in them)
+                    let st = rt::fs::room_stats();
+                    let mut words = [0u8; 32];
+                    for (i, v) in [
+                        st.budget_refusals,
+                        st.quota_refusals,
+                        st.asked,
+                        st.waited_ms,
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        words[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+                    }
+                    rt::sys::channel_write(rt::BOOTSTRAP, words.as_ptr(), 32, core::ptr::null(), 0);
                 }
             }
         }

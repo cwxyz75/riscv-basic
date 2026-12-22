@@ -305,9 +305,9 @@ impl File {
                 match room.after(self.ch, self.stream, r.status, r.a2, at, rest.len()) {
                     Ok(true) => continue,
                     Ok(false) => {}
-                    Err(st) => {
+                    Err(e) => {
                         return if done == 0 {
-                            Err(stream_err(st))
+                            Err(stream_err(e.status()))
                         } else {
                             Ok(done)
                         }
@@ -1885,9 +1885,9 @@ pub(crate) fn writev_file<'a>(
                 ) {
                     Ok(true) => continue,
                     Ok(false) => {}
-                    Err(st) => {
+                    Err(e) => {
                         if done == 0 {
-                            return Some(fail(stream_err(st)) as isize);
+                            return Some(fail(stream_err(e.status())) as isize);
                         }
                         break;
                     }
