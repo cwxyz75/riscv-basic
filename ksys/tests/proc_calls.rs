@@ -4857,7 +4857,10 @@ fn a_stranger_maps_a_pagers_vmo_and_the_pager_decommits_under_it() {
         Status::BadState,
         "a RESERVE VMO is still held to V1"
     );
-    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 4 * 4096, R]);
+    w.ok(
+        nr::PROCESS_MAP,
+        [ph, v, VA, 0, 4 * 4096, R | abi::map_flags::MAY_WAIT],
+    );
     // the pager supplies two pages; the stranger reads one
     let other = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let src = w
@@ -4902,7 +4905,10 @@ fn a_stranger_maps_a_pagers_vmo_and_the_pager_decommits_under_it() {
     assert_eq!(used(&w, reader), reader_pages);
     // the same through `process_clone_region` SHARE: a region of process 1 (also a stranger to the VMO's job) cloned into process 2
     w.ok(nr::PROCESS_UNMAP, [ph, VA, 0, 0, 0, 0]);
-    w.ok(nr::PROCESS_MAP, [ph1, v, VA, 0, 4 * 4096, R]);
+    w.ok(
+        nr::PROCESS_MAP,
+        [ph1, v, VA, 0, 4 * 4096, R | abi::map_flags::MAY_WAIT],
+    );
     w.ok(
         nr::PROCESS_CLONE_REGION,
         [ph1, ph, VA, abi::clone_mode::SHARE, 0, 0],
@@ -5336,7 +5342,10 @@ fn a_pagers_vmo_is_shrunk_under_a_strangers_mapping_but_an_ordinary_one_is_not()
         .unwrap()
         .0
     };
-    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 4 * 4096, R]);
+    w.ok(
+        nr::PROCESS_MAP,
+        [ph, v, VA, 0, 4 * 4096, R | abi::map_flags::MAY_WAIT],
+    );
     let src = w
         .vmos
         .create_in(&mut w.jobs, 4, owner, w.vmos.host_uids(1))

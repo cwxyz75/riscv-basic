@@ -989,6 +989,8 @@ fn map_file(
         kind: Kind::Hole,
         committed: true,
     };
+    // (STR21: a File is mapped only by a caller that asks for a mapping whose touch may wait for the file's server; `mmap` of a file is that, whatever backs the file, so that a program does not work on `/tmp` and fail on the disk)
+    let pf_file = pf | rt::abi::map_flags::MAY_WAIT;
     let errno = |st| file_errno(st, pf, shared, src.writable);
     // MAP_FIXED over a range that reaches past the file: the file's part replaces first and the placeholder after it, each step atomic, so that
     // no stretch of what was there is ever left as the placeholder while the file's part is refused
@@ -999,7 +1001,7 @@ fn map_file(
             return Err(12); // (before anything is replaced)
         }
         let hv = Own(v.a1 as u64);
-        let (done, st) = replace(me, fv.0, addr, fvoff as usize, avail, pf);
+        let (done, st) = replace(me, fv.0, addr, fvoff as usize, avail, pf_file);
         if done > 0 {
             cut(&mut maps, &mut gone, &mut rel, addr, addr + done);
             maps.insert(file_piece(addr, done));
@@ -1062,7 +1064,7 @@ fn map_file(
             0,
             fvoff,
             size as u64,
-            pf | rt::abi::map_flags::ANYWHERE,
+            pf_file | rt::abi::map_flags::ANYWHERE,
         );
         if r.status != 0 {
             return Err(errno(r.status));
@@ -1072,7 +1074,7 @@ fn map_file(
         keep.take();
         return Ok(base);
     }
-    let (done, st) = replace(me, fv.0, base, fvoff as usize, avail, pf);
+    let (done, st) = replace(me, fv.0, base, fvoff as usize, avail, pf_file);
     if done > 0 {
         cut(&mut maps, &mut gone, &mut rel, base, base + done);
         maps.insert(file_piece(base, done));
@@ -1186,7 +1188,7 @@ fn make_writable(maps: &mut Table, me: u64, lo: usize, hi: usize) -> Result<(), 
                 | Rights::DUPLICATE.0
                 | Rights::INSPECT.0,
         )?;
-        let (done, st) = replace(me, child.0, a, 0, b - a, 1);
+        let (done, st) = replace(me, child.0, a, 0, b - a, 1 | rt::abi::map_flags::MAY_WAIT);
         if done > 0 {
             cut(maps, &mut gone, &mut rel, a, a + done);
             maps.insert(Piece {

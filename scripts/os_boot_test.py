@@ -1043,7 +1043,7 @@ SWAP_HEAVY = ["committed_memory_beyond_ram_survives_on_swap", "swapd_death_fails
               # (T389: `pager_supply` from a source out on swap)
               "a_supply_from_a_swapped_source_waits_for_the_swap_read", "a_supply_from_a_swapped_source_fails_with_the_swap_reads_failure", "a_supply_from_a_swapped_source_ends_with_the_swap_areas_death", "a_supply_from_a_swapped_source_ends_when_the_supplier_is_interrupted", "a_supply_does_not_read_a_swapped_source_page_the_destination_has",
               # (AVR2: the read requests' two swap tests)
-              "a_read_request_reads_swapped_pages_with_no_thread_waiting", "a_read_request_with_no_frame_and_nothing_in_flight_ends_no_memory"]
+              "a_swapped_page_needs_no_flag", "a_read_request_reads_swapped_pages_with_no_thread_waiting", "a_read_request_with_no_frame_and_nothing_in_flight_ends_no_memory"]
 # The five heavy lifecycle tests (80 to 95 s of guest time on a slow runner; TESTING.md, Budgets): they run in the swap half of the four-hart boot, not the noswap half,
 # and in smoke shard `b`, not `a`, so that neither of the jobs that ran them meets its 10 minutes. The same list is in `init/src/bin/suite.rs`.
 LIFECYCLE_HEAVY = [
