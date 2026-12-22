@@ -1007,11 +1007,16 @@ fn family_stat(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> Option<u64> {
             .and_then(crate::vmofam::spins_of)
             .unwrap_or(u64::MAX),
         249 => crate::vmofam::family_count() as u64,
-        // (VID5) 396: the parent links above the VMO of the caller's handle `a2`, at most `ksys::LINKS_STAT_MAX` (all ones for a handle that is not a VMO's): how deep a forking
-        // parent's chain is. A section of the VMO's family, after the objects' locks
-        396 => ipc::vmo_of(objs, p.handles, Handle(a[2]), Rights::NONE)
-            .map(|id| ksys::vmo_links(&mut crate::vmofam::Session::local(), id))
-            .unwrap_or(u64::MAX),
+        // (VID5) 396: the parent links above the VMO of the caller's handle `a2` (a File's too, STR23: the copy a fork's chain hangs from), at most `ksys::LINKS_STAT_MAX` (all ones for a
+        // handle that is not a VMO's or a File's): how deep a forking parent's chain is. A section of the VMO's family, after the objects' locks
+        396 => ipc::vmo_or_file_of(
+            objs.registry_for_call(),
+            p.handles,
+            Handle(a[2]),
+            Rights::NONE,
+        )
+        .map(|h| ksys::vmo_links(&mut crate::vmofam::Session::local(), h.vmo))
+        .unwrap_or(u64::MAX),
         250 => crate::vmofam::cell_count(),
         _ => return None,
     })
