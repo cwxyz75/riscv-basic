@@ -840,7 +840,7 @@ impl Vmos {
             }
             let content = v.content.max(end);
             v.move_content(content, now);
-            // (STR20, item 8: the server's own write asks nobody: it raises the limit of a file whose growth a pager allows with it, as `vmo_set_content_size` does, ST4)
+            // (STR20, item 8: the server's own write asks nobody: it raises the limit of a file whose growth a pager allows with it, as `vmo_set_content_size` does, ST4. No grant wait needs ending: a growing write holds the file's append hold, and a writer waiting for a grant holds it too, so the server's write cannot start while one waits)
             if raise {
                 if let Some(f) = v.file.as_deref_mut() {
                     if f.granter.is_some() {

@@ -381,7 +381,7 @@ pub struct RegionInfo {
     pub grows: bool,
     /// The mapping has been writable at some time (DL3: a clone of it keeps the fact, and a job under the code-creation policy cannot raise it to execute).
     pub written: bool,
-    /// The mapping was made from a view of its VMO (STR7): a clone of it that shares the VMO is counted as outside the file's maker too.
+    /// The mapping was made from a File of its VMO (STR7): a clone of it that shares the VMO is counted as outside the file's maker too.
     pub viewed: bool,
 }
 
@@ -778,7 +778,7 @@ pub struct PlanAt {
     rs: Resume,
     shape: u64,
     pages: alloc::vec::Vec<Planned>,
-    /// The write goes through a view (STR4): it may dirty a page of a VMO made with `TRAP_DIRTY` only if the page is dirty already or granted (checked in the section that applies it).
+    /// The write goes through a File (STR4): it may dirty a page of a VMO made with `TRAP_DIRTY` only if the page is dirty already or granted (checked in the section that applies it).
     trap: bool,
     /// The job whose write this is, as an index plus one (0: none, STR5): it pays for the pages of a pager's VMO that the write makes dirty or makes, and nobody does when there is none.
     actor: u32,
@@ -815,7 +815,7 @@ impl PlanAt {
         self.actor.checked_sub(1).map(JobId::from_index)
     }
 
-    /// The write goes through a view of the VMO (STR4): a page of a VMO made with `TRAP_DIRTY` must be granted for it to go dirty. A write through the server's own object is not trapped.
+    /// The write goes through a File of the VMO (STR4): a page of a VMO made with `TRAP_DIRTY` must be granted for it to go dirty. A write through the server's own object is not trapped.
     pub fn set_trap(&mut self, trap: bool) {
         self.trap = trap;
     }
@@ -1369,7 +1369,7 @@ struct Vmo {
     content_gen: u32,
     /// Made by `pager_create_vmo` with FILE (STR18, U7): the size is `TOP`, the end of content bounds faults and supplies (`file_end`, ST6), and `vmo_set_size` is refused.
     file_flag: bool,
-    /// The file VMO whose `outside` counts this VMO (STR7, T390): a PRIVATE child made from a view of it (`Vmos::child_outside`), from its attach until its last reference goes, and a
+    /// The file VMO whose `outside` counts this VMO (STR7, T390): a PRIVATE child made from a File of it (`Vmos::child_outside`), from its attach until its last reference goes, and a
     /// SNAPSHOT of a counted VMO (`child_attach`: it shows the file's pages through the hidden node the SNAPSHOT put over the copy). The copy **names** the file and does not find it
     /// through its parent, which a SNAPSHOT makes a hidden node with no file record. The file cannot go while the copy is there (the chain of links holds a reference on each node
     /// above it, and a merge keeps the link to the file), so its id is never another VMO's. `None`: not counted. Its niche keeps the slot's size.
@@ -2091,7 +2091,7 @@ pub struct MapRef {
 impl MapRef {
     const WRITABLE: u64 = 1 << 63;
     const EXECUTABLE: u64 = 1 << 62;
-    /// Made from a view (STR7): the file's `outside` counts this region.
+    /// Made from a File (STR7): the file's `outside` counts this region.
     const VIEWED: u64 = 1 << 61;
     const FLAGS: u64 = Self::WRITABLE | Self::EXECUTABLE | Self::VIEWED;
 
@@ -2124,7 +2124,7 @@ impl MapRef {
         }
     }
 
-    /// The same window, made from a view or not (STR7).
+    /// The same window, made from a File or not (STR7).
     pub const fn with_view(self, viewed: bool) -> MapRef {
         MapRef {
             pages_and_write: (self.pages_and_write & !Self::VIEWED)
@@ -2133,7 +2133,7 @@ impl MapRef {
         }
     }
 
-    /// Was the region made from a view of its VMO (STR7)?
+    /// Was the region made from a File of its VMO (STR7)?
     pub const fn viewed(&self) -> bool {
         self.pages_and_write & Self::VIEWED != 0
     }
@@ -3811,7 +3811,7 @@ impl Vmos {
         }
     }
 
-    /// The region at `key` was made from a view of VMO `id` (STR7): the file's `outside` counts it, and `exec_out` and `write_out` if it can execute or write. `false` (and nothing counted) for
+    /// The region at `key` was made from a File of VMO `id` (STR7): the file's `outside` counts it, and `exec_out` and `write_out` if it can execute or write. `false` (and nothing counted) for
     /// a VMO with no file record or an entry already counted or not there: the region is then not marked as viewed either.
     pub fn maps_set_view(&mut self, id: u64, key: (u64, u64)) -> bool {
         let Some(mut v) = Self::vmo_in(&mut self.slots, id) else {
@@ -5897,15 +5897,9 @@ impl Vmos {
     }
 
     /// Does some node above `id` (inclusive) have a pager? A bit (`Vmo::pager_above`, set when a link is made: a node's chain never changes its pagers), no climb.
-    fn pager_in_chain(&self, id: u64) -> bool {
+    pub fn pager_in_chain(&self, id: u64) -> bool {
         self.vmo(id)
             .is_some_and(|v| v.pager.is_some() || v.pager_above)
-    }
-
-    /// Does VMO `id` have a pager, or one above it (STR20)? What `vmo_create_child` refuses for a VMO (NOT_SUPPORTED): no handle of type VMO names memory with a pager above it, and a copy of
-    /// such memory is a File (`file_copy`). A bit and a field, no climb.
-    pub fn pager_reaches(&self, id: u64) -> bool {
-        self.pager_in_chain(id)
     }
 
     /// The page a pager must supply that the last failed access needed (taken: the kernel asks for it once).
@@ -9029,7 +9023,7 @@ impl Vmos {
         Ok(self.leave_parent(parent, place, cur))
     }
 
-    /// The VMO in slot `slot_i`, which is going, had a file record, or is a PRIVATE child made from a view of its source (STR7: `source` has one outside holder fewer, and its maker is told if it was the last).
+    /// The VMO in slot `slot_i`, which is going, had a file record, or is a PRIVATE child made from a File of its source (STR7: `source` has one outside holder fewer, and its maker is told if it was the last).
     #[inline(never)]
     fn file_released(&mut self, slot_i: usize) {
         let Some(v) = self.slots.get(slot_i).and_then(|s| s.vmo.as_ref()) else {
@@ -9324,7 +9318,7 @@ impl Vmos {
         if !self.plan_range(id, (first, end), PlanFor::Write, at)? {
             return Ok(false);
         }
-        // (STR4: in the section that applies the plan, a write through a view of a trapped VMO finds every page it dirties dirty or granted: the server's grant is spent by the write, and a
+        // (STR4: in the section that applies the plan, a write through a File of a trapped VMO finds every page it dirties dirty or granted: the server's grant is spent by the write, and a
         // revoke cannot come between this look and the marks below)
         if at.trap && self.trap_wants(id, (first, end)) {
             return Err(VmoError::NeedPager);
@@ -11652,7 +11646,7 @@ impl Vmos {
         }
     }
 
-    /// Does a write through a view over pages `first .. end` of VMO `id` need a grant it does not have? The need of the first such page is posted for the `pages` the write covers from it.
+    /// Does a write through a File over pages `first .. end` of VMO `id` need a grant it does not have? The need of the first such page is posted for the `pages` the write covers from it.
     /// `false` for a VMO that is not trapped. A frame of its own (KT13).
     #[inline(never)]
     fn trap_wants(&mut self, id: u64, (first, end): (u64, u64)) -> bool {
@@ -12307,7 +12301,7 @@ impl Shape {
     fn same_kind(self, other: Shape) -> bool {
         (self.0 | 4 | 8) == (other.0 | 4 | 8)
     }
-    /// Set in the fifth bit when the region was made from a view of its VMO (STR7): the file's `outside` counts it, so a merge needs both halves to agree (it is part of the kind).
+    /// Set in the fifth bit when the region was made from a File of its VMO (STR7): the file's `outside` counts it, so a merge needs both halves to agree (it is part of the kind).
     fn viewed(self) -> bool {
         self.0 & 16 != 0
     }
@@ -13037,8 +13031,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
         }
     }
 
-    /// A mapping made from a view is refused when the file of VMO `id` shows no holder outside its maker (STR7: the view's close came first and its last holder was told to the maker; a holder
-    /// derived from a view is not added to a file that shows none, the count being read in the section that adds it): the reference the swap took is given back. Whether it was refused.
+    /// A mapping made from a File is refused when the file of VMO `id` shows no holder outside its maker (STR7: the view's close came first and its last holder was told to the maker; a holder
+    /// derived from a File is not added to a file that shows none, the count being read in the section that adds it): the reference the swap took is given back. Whether it was refused.
     #[inline(never)]
     fn view_refused<M: PhysMem>(&mut self, sec: &mut crate::vmofam::Sec<'_, M>, id: u64) -> bool {
         if sec.vmos.file_outside(id).unwrap_or(0) != 0 {
@@ -13049,7 +13043,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         true
     }
 
-    /// Mark the region at `start` as made from a view of its VMO (STR7): the file's `outside` counts it (and `exec_out`, `write_out` as its permissions say) until the region goes, and a clone
+    /// Mark the region at `start` as made from a File of its VMO (STR7): the file's `outside` counts it (and `exec_out`, `write_out` as its permissions say) until the region goes, and a clone
     /// of it that shares the VMO is counted too. Called with the space's lock held, right after the region was made and before any merge (a merge needs both halves to agree). `false`
     /// (nothing changed, nothing counted) when no region starts there or its VMO has no content size.
     pub fn set_viewed(&mut self, vmos: &mut Vmos, start: u64) -> bool {

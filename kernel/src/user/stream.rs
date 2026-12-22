@@ -195,7 +195,7 @@ pub(super) fn stream_destroyed(s: ipc::StreamObj) {
     if node != 0 {
         kcore::hold::HoldNodes::retire(&mut thread::HoldNodeTable, node);
     }
-    // (STR7: a stream made from a view gives its share of the file's counts back in the section that gives its reference back)
+    // (STR7: a stream made from a File gives its share of the file's counts back in the section that gives its reference back)
     crate::vmofam::release_vmo_held(
         s.vmo,
         s.view.then_some(kcore::aspace::Hold {

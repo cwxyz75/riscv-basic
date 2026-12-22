@@ -562,12 +562,12 @@ pub mod vmo_flags {
     /// need not be a multiple of a page) and no RESIZABLE: it grows and shrinks by its content size alone (`vmo_set_content_size`, a stream write), and `vmo_set_size` of it is
     /// ACCESS_DENIED. A touch at or past the end of the last page that holds content fails at once and the pager is asked for nothing. Alone: not with RESIZABLE.
     pub const FILE: u64 = 8;
-    /// `pager_create_vmo` only, with FILE (STR4, OD394, ABI 27.6): **a page goes from clean to dirty, or comes into being by growth, only if the server has granted it** (`pager_grant`). A write through a view
+    /// `pager_create_vmo` only, with FILE (STR4, OD394, ABI 27.6): **a page goes from clean to dirty, or comes into being by growth, only if the server has granted it** (`pager_grant`). A write through a File
     /// of the VMO (a stream or `vmo_write`), a store through a mapping and a kernel copy into one wait for the grant, which the first use spends; the server's own writes through the handle `pager_create_vmo` returned
     /// need none. A failed grant ends the write short or fails it, and a mapped store is an exception of kind PAGER. `futex_lock_pi` of a shared word in such a VMO is NOT_SUPPORTED.
     pub const TRAP_DIRTY: u64 = 16;
     /// `pager_create_vmo` only, with FILE (STR5, OD394, ABI 27.7): **the writer pays**. A page of the VMO that a process of another job than the VMO's makes (a write that grows the file) or
-    /// dirties (a write through a view, a store through a mapping, a kernel copy) is charged to that process's job and not to the VMO's (the server's), and goes back to the VMO's job when
+    /// dirties (a write through a File, a store through a mapping, a kernel copy) is charged to that process's job and not to the VMO's (the server's), and goes back to the VMO's job when
     /// the page is clean again (`pager_writeback_done`, whose second result register `a2` counts the pages it could not give back). A writer with no room is refused QUOTA. Without the
     /// flag the VMO's job pays for every page, as before 27.7.
     pub const WRITER_PAYS: u64 = 32;
@@ -875,12 +875,12 @@ pub mod info {
             content_size,
             /// When its content last changed, on the monotonic clock in nanoseconds (its creation time until it changes, for a VMO made by `vmo_create`, `vmo_create_child` or `pager_create_vmo` with FILE and for the kernel's own; 0 until the first change for a LARGE, DMA, physical or non-FILE pager VMO).
             modified_ns,
-            /// The holders outside the maker (STR7): views, streams made from a view, regions mapped through a view, PRIVATE children made from a view and pending read requests made
-            /// from a view. 0 for a VMO nothing has made a file record for (STR18).
+            /// The holders outside the maker (STR7): Files, streams made from a File, regions mapped through a File, PRIVATE children made from a File and pending read requests made
+            /// from a File. 0 for a VMO nothing has made a file record for (STR18).
             outside,
-            /// How many of those can execute: views made with EXECUTE and executable regions mapped through a view (STR7). Exact as of the close that ended the last one.
+            /// How many of those can execute: Files made with EXECUTE and executable regions mapped through a File (STR7). Exact as of the close that ended the last one.
             exec_out,
-            /// How many of those can write: views, streams and regions that allow WRITE (STR7). Exact as of the close that ended the last one.
+            /// How many of those can write: Files, streams and regions that allow WRITE (STR7). Exact as of the close that ended the last one.
             write_out,
             /// How far the VMO may grow, in bytes, as the pager that allows its growth has granted (`pager_grant`, STR2; STR18): whole pages, never below the content size; `u64::MAX` where no pager does.
             limit,
@@ -1226,8 +1226,8 @@ pub mod signals {
     /// A timer's expiry has been seen and not taken (OF1; level: up from the first expiry until `timer_take`, `timer_set` or `timer_cancel`). Signal bits are per
     /// object kind: this one is a timer's.
     pub const SIGNALED: u32 = 1 << 12;
-    /// A file VMO's maker's own handle: nothing outside the maker holds the file (STR7, OD396; KERNEL-V1-SPEC amendment of 2026-12-20, item 7). A level: up while no view, stream, mapping,
-    /// PRIVATE child or read request made from a view of the VMO is alive, and so up from the claim (`pager_create_vmo` with FILE, which claims at creation, or `vmo_create_maker`, STR15)
+    /// A file VMO's maker's own handle: nothing outside the maker holds the file (STR7, OD396; KERNEL-V1-SPEC amendment of 2026-12-20, item 7). A level: up while no File, stream, mapping,
+    /// PRIVATE child or read request made from a File of the VMO is alive, and so up from the claim (`pager_create_vmo` with FILE, which claims at creation, or `vmo_create_maker`, STR15)
     /// until `file_create` makes the first File. Signal bits are per object kind: this one is a VMO object's.
     pub const NO_HOLDERS: u32 = 1 << 13;
     /// User signals: bits 24 to 31, changed only by `event_signal`.

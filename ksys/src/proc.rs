@@ -3873,7 +3873,7 @@ fn child_resolve<M: PhysMem>(
         return Ok(ipc::file_object_of(objs, caller, Handle(vh), Rights::READ)?.vmo);
     }
     let id = ipc::vmo_of(objs, caller, Handle(vh), Rights::READ)?;
-    let reaches = mem.fam(id).vmos.pager_reaches(id.id);
+    let reaches = mem.fam(id).vmos.pager_in_chain(id.id);
     mem.end();
     if reaches {
         return Err(Status::NotSupported);

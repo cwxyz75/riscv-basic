@@ -1825,7 +1825,7 @@ pub fn a_mapping_alone_keeps_a_file_held() -> Outcome {
     Ok(())
 }
 
-/// A killed client's holds are given back: a never-started process is given a copy of the table, with views, a stream and a mapping through a view in it; it is killed, and the maker hears
+/// A killed client's holds are given back: a never-started process is given a copy of the table, with Files, a stream and a mapping through a File in it; it is killed, and the maker hears
 /// it once the teardown has closed them.
 pub fn a_killed_clients_holds_are_given_back() -> Outcome {
     let v = claimed_file(1, true, 100)?;
@@ -1862,7 +1862,7 @@ pub fn a_killed_clients_holds_are_given_back() -> Outcome {
     Ok(())
 }
 
-/// T390: a PRIVATE writable copy of a view, forked (`process_clone_region` SNAPSHOT puts a hidden node over the copy and hangs the fork's region under it): the file's maker hears
+/// T390: a PRIVATE writable copy of a File, forked (`process_clone_region` SNAPSHOT puts a hidden node over the copy and hangs the fork's region under it): the file's maker hears
 /// NO_HOLDERS once, whichever of the two ends first. The copy is counted until its last reference goes, and the fork's region (a SNAPSHOT of a counted copy) shows the file's pages
 /// too, so it is counted as long as it lives: the count is 2 while both live, 1 after the first of them ends, and 0 after the second, with the level up.
 fn a_forked_private_mapping_case(parent_first: bool) -> Outcome {
@@ -2016,7 +2016,7 @@ pub fn file_create_checks_its_arguments() -> Outcome {
 }
 
 /// The handles that can wait for NO_HOLDERS are the two a maker is made with (STR15): the one `pager_create_vmo` with FILE returns and the one `vmo_create_maker` returns. The handle `vmo_create` returns cannot
-/// (ACCESS_DENIED), nor can a pager VMO's without FILE, a child's, a view's made with fewer rights or a duplicate narrowed below WAIT. And a PRIVATE child of a view that was made with EXECUTE counts in
+/// (ACCESS_DENIED), nor can a pager VMO's without FILE, a child's, a File's made with fewer rights or a duplicate narrowed below WAIT. And a PRIVATE child of a File that was made with EXECUTE counts in
 /// `exec_out` until its last reference goes, so a server never reads "nothing runs from the file" while a child that can run it lives (the view that made it is closed first).
 pub fn a_files_wait_right_is_the_makers_alone_and_a_child_that_can_run_it_is_counted() -> Outcome {
     let plain = file(2, true, 4096)?;
@@ -2107,7 +2107,7 @@ pub fn a_file_vmo_made_at_its_final_size_hears_no_holders() -> Outcome {
         sys::handle_close(a);
         hears(v, "the last view closed")?;
     }
-    // (a second claim of it is refused: it is claimed already, and no other non-view object of it exists)
+    // (a second claim of it is refused: it is claimed already, and no other non-File object of it exists)
     ensure_eq!(
         st(sys::vmo_create_maker(v, 0)),
         Some(S::BadState),
@@ -2176,7 +2176,7 @@ pub fn a_server_adopts_a_file_it_did_not_make() -> Outcome {
     Ok(())
 }
 
-/// A maker's death is the destruction of its object, which a kill reaches before TERMINATED: after it the file has no maker, and a claim from another non-view object (the creator's own `vmo_create`
+/// A maker's death is the destruction of its object, which a kill reaches before TERMINATED: after it the file has no maker, and a claim from another non-File object (the creator's own `vmo_create`
 /// handle) re-adopts it **at once**: no BAD_STATE, the level down over the view that is out, up again at its close. The maker's only handle is in a child that was never started; the view is out
 /// in the test.
 pub fn a_file_is_re_adopted_after_its_maker_dies() -> Outcome {
@@ -2207,10 +2207,10 @@ pub fn a_file_is_re_adopted_after_its_maker_dies() -> Outcome {
     Ok(())
 }
 
-/// What a program can show of "a FILE VMO cannot be re-adopted": the maker's object is the file's only non-view object (`pager_create_vmo` made it; duplicates and transfers name it; `vmo_create_view` makes
-/// views, which are VIEW), so once its last handle is closed (here: ours, and the copy a never-started child held, which dies with the child) the only handles left are views, and a view with every right it
+/// What a program can show of "a FILE VMO cannot be re-adopted": the maker's object is the file's only non-File object (`pager_create_vmo` made it; duplicates and transfers name it; `vmo_create_view` makes
+/// Files, which are VIEW), so once its last handle is closed (here: ours, and the copy a never-started child held, which dies with the child) the only handles left are Files, and a view with every right it
 /// can have is refused ACCESS_DENIED by `vmo_create_maker` with nothing changed. This does **not** show that the file's maker is gone (the ABI cannot observe that): the death itself is the host test
-/// `after_the_makers_death_only_a_non_view_object_can_claim_the_file` (`ksys/tests/create_calls.rs`), which checks `file_server == None` and the refusal of a claim through a view.
+/// `after_the_makers_death_only_a_non_view_object_can_claim_the_file` (`ksys/tests/create_calls.rs`), which checks `file_server == None` and the refusal of a claim through a File.
 pub fn a_file_vmo_cannot_be_re_adopted() -> Outcome {
     let (_pager, _ch, v) = file_pager(100)?;
     let p = proc_create()?;
@@ -3359,7 +3359,7 @@ pub fn a_refused_grant_faults_a_mapped_store() -> Outcome {
     Ok(())
 }
 
-/// A stream write through a view of a trapped file waits for the grant; a refusal ends it with the server's status, nothing moved.
+/// A stream write through a File of a trapped file waits for the grant; a refusal ends it with the server's status, nothing moved.
 pub fn a_refused_grant_is_no_space_at_the_write() -> Outcome {
     let (pager, ch, v) = trap_file()?;
     let vw = view(v)?;

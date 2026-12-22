@@ -2569,7 +2569,7 @@ pub fn vmo_object_create(
     vmo_object_create_flags(v, table, room, (id, 0, rights), payer, jobs)
 }
 
-/// [`vmo_object_create`] for an object with flags (`ipc::vmo_obj`: a view of STR7).
+/// [`vmo_object_create`] for a VMO object with flags (`ipc::vmo_obj`).
 pub fn vmo_object_create_flags(
     v: &mut View<'_, KObj>,
     table: &mut HandleTable,

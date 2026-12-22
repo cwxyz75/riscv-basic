@@ -2314,14 +2314,50 @@ fn the_syscalls_table_names_the_calls_that_take_a_file() {
         assert_eq!(arg0_kind(n).as_deref(), Some("vmo"), "{n}");
     }
     assert_eq!(arg0_kind("file_copy").as_deref(), Some("file"), "file_copy");
-    // every VMO_* and FILE_* call has a row
+    // every call that takes a memory handle says which kind: a row whose arguments name a `vmo` or a `file` is "vmo" unless it is one of the three that take either and `file_copy`
+    for (n, _) in rows.iter().filter(|(n, _)| {
+        n.chars()
+            .all(|c| c.is_ascii_lowercase() || c == '_' || c.is_ascii_digit())
+    }) {
+        if let Some(k) = arg0_kind(n) {
+            // (a pager's call says "file VMO" or "VMO": a VMO)
+            let k = if k.ends_with("VMO") || k.ends_with("vmo") {
+                "vmo".to_string()
+            } else {
+                k
+            };
+            let want = match *n {
+                "process_map" | "stream_create" | "vmo_read_async" => "vmo or file",
+                "file_copy" => "file",
+                _ => "vmo",
+            };
+            assert_eq!(k, want, "{n}: the kind its row names");
+        }
+    }
+    // the pager calls and `swap_attach` name a VMO only
+    for n in [
+        "pager_create_vmo",
+        "pager_supply",
+        "pager_attach_grants",
+        "pager_grant",
+        "pager_revoke",
+        "pager_query_dirty",
+        "swap_attach",
+    ] {
+        assert!(rows.iter().any(|(r, _)| *r == n), "{n} has a row");
+    }
+    // every `VMO_*` and `FILE_*` number of `abi::syscall` has a row (a new call cannot forget to choose)
+    let mut seen = 0;
     for l in abi_src.lines() {
         let l = l.trim();
-        for p in ["pub const VMO_", "pub const FILE_"] {
-            if let Some(rest) = l.strip_prefix(p) {
-                let name = rest.split(':').next().unwrap().to_ascii_lowercase();
-                let full = format!("{}{}", p["pub const ".len()..].to_ascii_lowercase(), name);
-                if rest.contains("usize") {
+        for p in ["VMO_", "FILE_"] {
+            if let Some((name, num)) = l.split_once(" = ") {
+                if name.starts_with(p)
+                    && name.chars().all(|c| c.is_ascii_uppercase() || c == '_')
+                    && num.trim_end_matches(',').parse::<usize>().is_ok()
+                {
+                    seen += 1;
+                    let full = name.to_ascii_lowercase();
                     assert!(
                         rows.iter().any(|(n, _)| *n == full),
                         "{full} has no row in the table of SYSCALLS.md"
@@ -2330,4 +2366,8 @@ fn the_syscalls_table_names_the_calls_that_take_a_file() {
             }
         }
     }
+    assert!(
+        seen >= 10,
+        "the call numbers of the abi were found ({seen})"
+    );
 }
