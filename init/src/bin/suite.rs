@@ -48219,11 +48219,14 @@ fn two_writers_over_the_limit_both_finish() -> Outcome {
     }
     let (after, took) = (rt::fs::room_stats(), sys::clock_get() - t0);
     let done = TWO_DONE.load(Ordering::SeqCst);
-    println!(
-        "two writers: {took} ms, {done} done, {} refusals for the budget, {} requests for room",
+    let line = format!(
+        "two writers: {took} ms, {done} done, {} refusals for the budget, {} requests for room, {} ms waited in them\n",
         after.budget_refusals - before.budget_refusals,
-        after.asked - before.asked
+        after.asked - before.asked,
+        after.waited_ms - before.waited_ms
     );
+    sys::debug_write(line.as_bytes());
+    println!("{line}");
     if done == 2 {
         for t in threads {
             sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000);
