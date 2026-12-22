@@ -3176,7 +3176,8 @@ fn futex_peer() -> i32 {
         return 1;
     }
     let v = got[0];
-    let size = rt::sys::vmo_size(v).a1 as u64;
+    // (STR20: what a client is handed is a File, which shows its content's length: the pages that hold it are mapped, at least one)
+    let size = (rt::sys::bytes_held(v).a1 as u64).div_ceil(4096).max(1) * 4096;
     let me = rt::sys::process_self().a1 as u64;
     let m = rt::sys::process_map_anywhere(me, v, 0, size, u64::from(b[0]));
     if m.status != 0 {
@@ -3378,7 +3379,8 @@ fn file_mapper() -> i32 {
         return 1;
     }
     let v = got[0];
-    let size = rt::sys::vmo_size(v).a1 as u64;
+    // (STR20: what a client is handed is a File, which shows its content's length: the pages that hold it are mapped, at least one)
+    let size = (rt::sys::bytes_held(v).a1 as u64).div_ceil(4096).max(1) * 4096;
     let me = rt::sys::process_self().a1 as u64;
     let mut writable = 1u8;
     let mut m = rt::sys::process_map_anywhere(me, v, 0, size, 3);

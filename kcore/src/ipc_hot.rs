@@ -2569,7 +2569,7 @@ pub fn vmo_object_create(
     vmo_object_create_flags(v, table, room, (id, 0, rights), payer, jobs)
 }
 
-/// [`vmo_object_create`] for an object with flags (`ipc::vmo_obj`: a view of STR7).
+/// [`vmo_object_create`] for a VMO object with flags (`ipc::vmo_obj`).
 pub fn vmo_object_create_flags(
     v: &mut View<'_, KObj>,
     table: &mut HandleTable,
@@ -2909,7 +2909,7 @@ pub fn close(
             if let Some(d) = out.gone.as_ref() {
                 out.credit = d.credit;
                 out.vmo = match d.body {
-                    KObj::Vmo(id, f) => Some((id, f, d.id)),
+                    KObj::Vmo(id, f) | KObj::File(id, f) => Some((id, f, d.id)),
                     _ => None,
                 };
             }

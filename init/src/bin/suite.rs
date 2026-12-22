@@ -2601,7 +2601,7 @@ fn a_thread_spawned_during_a_process_channel_install_is_covered() -> Outcome {
     const ROUNDS: usize = 20;
     let image = IMAGE.load(Ordering::Relaxed);
     ensure!(image != 0, "no image was fetched");
-    let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
+    let size = ok(sys::bytes_held(image), "the image's size")?.a1 as u64;
     let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
     let parsed =
         kshared::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
@@ -12332,11 +12332,10 @@ fn fetch_the_program_image() -> Outcome {
         "the reply carries a handle (call: status, nbytes, nhandles)"
     );
     let image = got[0];
-    let size = sys::vmo_size(image).a1;
+    let size = sys::bytes_held(image).a1;
     ensure!(size > 1000, "the image VMO is {size} bytes");
-    let mut head = [0u8; 4];
-    sys::vmo_read(image, 0, head.as_mut_ptr(), 4);
-    ensure_eq!(&head, b"\x7fELF", "it holds an ELF file");
+    let head = rt::spawn::read_bytes(image, 0, 4).ok_or_else(|| detail("read the image's head"))?;
+    ensure_eq!(&head[..], b"\x7fELF", "it holds an ELF file");
     IMAGE.store(image, Ordering::Relaxed);
     Ok(())
 }
@@ -12377,7 +12376,7 @@ fn launch_image_with(
 ) -> Result<(u64, u64), Detail> {
     ensure!(image != 0, "no image was fetched");
     // (the image is read whole and parsed by the runtime's loader, which places a static-PIE, relocates it and maps its stack: HD2)
-    let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
+    let size = ok(sys::bytes_held(image), "the image's size")?.a1 as u64;
     let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
     let parsed =
         kshared::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
@@ -15937,7 +15936,7 @@ fn a_fork_with_100000_handles_works() -> Outcome {
     const HANDLES: usize = 100_000;
     ensure!(IMAGE.load(Ordering::Relaxed) != 0, "no image was fetched");
     let image = IMAGE.load(Ordering::Relaxed);
-    let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
+    let size = ok(sys::bytes_held(image), "the image's size")?.a1 as u64;
     let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
     let parsed =
         kshared::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
@@ -27952,7 +27951,7 @@ fn pager_calls_check_their_arguments() -> Outcome {
         "pager_writeback_done at the limit"
     );
     sys::handle_close(big);
-    // a SNAPSHOT of a pager's VMO is refused; a PRIVATE child is made (it asks the parent's pager for what it inherits)
+    // a SNAPSHOT of a pager's VMO is refused, and so is a PRIVATE child (STR20: no child of a VMO with a pager above it); a private copy of a File over it is made (it asks the parent's pager for what it inherits)
     ensure_eq!(
         st(sys::vmo_create_child(
             v,
@@ -27964,12 +27963,24 @@ fn pager_calls_check_their_arguments() -> Outcome {
         Some(S::NotSupported),
         "no SNAPSHOT of a pager's VMO"
     );
-    let c = ok(
-        sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::PRIVATE),
-        "a PRIVATE child",
+    ensure_eq!(
+        st(sys::vmo_create_child(
+            v,
+            0,
+            4096,
+            0,
+            rt::abi::child_flags::PRIVATE
+        )),
+        Some(S::NotSupported),
+        "no PRIVATE child of a pager's VMO"
+    );
+    let fv = ok(
+        sys::file_create(v, u64::from(Rights::SAME.0), 0),
+        "a File over it",
     )?
     .a1 as u64;
-    for h in [c, ro, plain, src, weak, v, pager, ch] {
+    let c = ok(sys::file_copy(fv, 0, 4096, 0, 0), "a private copy")?.a1 as u64;
+    for h in [c, fv, ro, plain, src, weak, v, pager, ch] {
         sys::handle_close(h);
     }
     Ok(())
@@ -30614,18 +30625,11 @@ fn child_entry(p: u64) -> Result<u64, Detail> {
 /// in a segment of their own before the text, so the text is not at link address 0).
 fn link_entry() -> Result<(u64, u64), Detail> {
     let image = IMAGE.load(Ordering::Relaxed);
-    let mut eh = [0u8; 64];
-    ok(
-        sys::vmo_read(image, 0, eh.as_mut_ptr(), 64),
-        "read the ELF header",
-    )?;
+    let eh = rt::spawn::read_bytes(image, 0, 64).ok_or_else(|| detail("read the ELF header"))?;
     let (entry, phoff, phnum) = (le(&eh, 24, 8), le(&eh, 32, 8), le(&eh, 56, 2));
     for i in 0..phnum {
-        let mut ph = [0u8; 56];
-        ok(
-            sys::vmo_read(image, phoff + 56 * i, ph.as_mut_ptr(), 56),
-            "read a program header",
-        )?;
+        let ph = rt::spawn::read_bytes(image, phoff + 56 * i, 56)
+            .ok_or_else(|| detail("read a program header"))?;
         let (kind, flags, vaddr, memsz) =
             (le(&ph, 0, 4), le(&ph, 4, 4), le(&ph, 16, 8), le(&ph, 40, 8));
         if kind == 1 && flags & 1 != 0 && vaddr <= entry && entry < vaddr + memsz {
@@ -34538,7 +34542,7 @@ fn the_heap_gives_memory_back_when_it_is_freed() -> Outcome {
 fn hello_hogs_in_a_job(mode: &[u8], touch: bool, pages: u64) -> Result<(u64, u64), Detail> {
     let image = HELLO_IMAGE.load(Ordering::Relaxed);
     ensure!(image != 0, "no image was fetched");
-    let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
+    let size = ok(sys::bytes_held(image), "the image's size")?.a1 as u64;
     let footprint = image_footprint(rt::spawn::ImageRef {
         vmo: image,
         offset: 0,
@@ -34624,7 +34628,7 @@ fn runtime_heap_stops_at_its_jobs_limit_after_giving_memory_back() -> Outcome {
 fn an_rt_programs_allocator_is_refused_at_its_jobs_limit_not_a_fault() -> Outcome {
     let image = HELLO_IMAGE.load(Ordering::Relaxed);
     ensure!(image != 0, "no image was fetched");
-    let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
+    let size = ok(sys::bytes_held(image), "the image's size")?.a1 as u64;
     let root = root_job()?;
     let j = job_kb(
         root,
@@ -34827,7 +34831,7 @@ fn fetch_boot_image_vmo() -> Result<u64, Detail> {
     );
     println!(
         "suite: the boot image ({} KiB) came in {took} ms",
-        sys::vmo_size(got[0]).a1 / 1024
+        sys::bytes_held(got[0]).a1 / 1024
     );
     Ok(got[0])
 }
@@ -38759,11 +38763,11 @@ fn memfsd_hands_out_programs_the_launcher_can_run() -> Outcome {
         .map_err(|e| msg_e(e, line!()))?;
     let (vmo, off, len) = prog.get_vmo().map_err(|e| msg_e(e, line!()))?;
     ensure!(len > 1000, "the program is {len} bytes");
-    // the VMO handle is read-only
+    // (STR20: what a server gives is a File: no `vmo_write` of it at all)
     ensure_eq!(
         st(sys::vmo_write(vmo, 0, b"X".as_ptr(), 1)),
-        Some(S::AccessDenied),
-        "the image handle is read-only"
+        Some(S::WrongType),
+        "the image handle is a File, not a VMO"
     );
     let (bytes, in_w, in_r, out_r, out_w) = hello_startup(&[b"hello", b"from", b"memfsd"])?;
     let (status, proc) = ask_launcher(lch, vmo, 1, off, len, &bytes, &[in_r, out_w])?;
@@ -38785,9 +38789,8 @@ fn memfsd_hands_out_programs_the_launcher_can_run() -> Outcome {
         13,
         "every boot-image file has a VMO extent, fixtures included"
     );
-    let mut word = [0u8; 5];
-    sys::vmo_read(fv, foff, word.as_mut_ptr(), 5);
-    ensure_eq!(&word, b"hello", "and it is the file's bytes");
+    let word = vmo_bytes(fv, foff, 5)?;
+    ensure_eq!(&word[..], b"hello", "and it is the file's bytes");
     let mut tmp = root
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
@@ -38823,59 +38826,46 @@ fn memfsd_gives_each_file_its_own_vmo() -> Outcome {
     let (objects0, pages0) = (job_use(mj, R::Objects)?.0, job_use(mj, R::Pages)?.0);
     let (v, off, len) = prog.get_vmo().map_err(|e| msg_e(e, line!()))?;
     ensure_eq!((off, len), (0, hlen), "the file is at offset 0 of its VMO");
-    let size = sys::vmo_size(v).a1 as u64;
-    ensure_eq!(
-        size,
-        hlen.div_ceil(4096) * 4096,
-        "the file rounded up to a page, not the image"
-    );
+    // (STR20: a File shows the file's length; the VMO under it is the file rounded up to a page, which a read through a mapping shows)
+    ensure_eq!(file_size(v)?, hlen, "the File's content is the file");
+    let size = hlen.div_ceil(4096) * 4096;
     let (objects1, pages1) = (job_use(mj, R::Objects)?.0, job_use(mj, R::Pages)?.0);
-    ensure_eq!(objects1, objects0 + 1, "memfsd made one VMO");
+    ensure_eq!(
+        objects1,
+        objects0 + 2,
+        "memfsd made one VMO and a File over it"
+    );
     ensure_eq!(
         pages1,
         pages0,
         "and it costs memfsd no pages (a read-only child, OD213 (9))"
     );
     // the whole VMO: the file's bytes, then zeros
-    let mut whole = vec![0u8; size as usize];
-    for (i, chunk) in whole.chunks_mut(32 * 1024).enumerate() {
-        ensure_eq!(
-            st(sys::vmo_read(
-                v,
-                (i * 32 * 1024) as u64,
-                chunk.as_mut_ptr(),
-                chunk.len()
-            )),
-            Some(S::Ok),
-            "read the VMO"
-        );
-    }
+    let whole = vmo_bytes(v, 0, size as usize)?;
     let file = rt::spawn::read_bytes(bi, hoff, hlen).ok_or_else(|| msg_at(line!()))?;
     ensure!(whole[..hlen as usize] == file[..], "the VMO holds the file");
     ensure!(
         whole[hlen as usize..].iter().all(|&b| b == 0),
         "and zeros after it, none of another file's bytes"
     );
-    let mut one = [0u8; 1];
-    ensure_eq!(
-        st(sys::vmo_read(v, size, one.as_mut_ptr(), 1)),
-        Some(S::InvalidArgs),
+    ensure!(
+        st(sys::process_map_anywhere(me()?, v, size, 4096, PF_R)) != Some(S::Ok),
         "nothing past the file's pages"
     );
     ensure_eq!(
         st(sys::vmo_write(v, 0, b"X".as_ptr(), 1)),
-        Some(S::AccessDenied),
-        "read-only"
+        Some(S::WrongType),
+        "no vmo_ call takes a File"
     );
     // a second request duplicates the VMO memfsd made
     let (v2, _, _) = prog.get_vmo().map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
         job_use(mj, R::Objects)?.0,
-        objects1,
-        "a second GETVMO of the file makes no new VMO"
+        objects1 + 1,
+        "a second GETVMO of the file makes no new VMO, only a File over it"
     );
     ensure_eq!(job_use(mj, R::Pages)?.0, pages0, "nor any page");
-    ensure_eq!(sys::vmo_size(v2).a1 as u64, size, "the same VMO");
+    ensure_eq!(file_size(v2)?, hlen, "the same file");
     // another file has another VMO, with its bytes only
     let mut text = root
         .open(b"home/hello.txt", 0, prt::READ)
@@ -38884,15 +38874,18 @@ fn memfsd_gives_each_file_its_own_vmo() -> Outcome {
     let objects_text = job_use(mj, R::Objects)?.0;
     let (tv, toff, tlen) = text.get_vmo().map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
-        (toff, tlen, sys::vmo_size(tv).a1),
-        (0, 13, 4096),
-        "a page of its own"
+        (toff, tlen, file_size(tv)?),
+        (0, 13, 13),
+        "the file's own length"
     );
-    let mut page = vec![0u8; 4096];
-    sys::vmo_read(tv, 0, page.as_mut_ptr(), 4096);
+    let page = vmo_bytes(tv, 0, 4096)?;
     ensure!(page.starts_with(b"hello"), "it is the file's bytes");
     ensure!(page[13..].iter().all(|&b| b == 0), "and zeros");
-    ensure_eq!(job_use(mj, R::Objects)?.0, objects_text + 1, "one more VMO");
+    ensure_eq!(
+        job_use(mj, R::Objects)?.0,
+        objects_text + 2,
+        "one more VMO and a File over it"
+    );
     for h in [v, v2, tv] {
         sys::handle_close(h);
     }
@@ -39046,7 +39039,11 @@ fn a_file_reads_the_same_through_read_write_and_a_shared_mapping() -> Outcome {
     }
     let (v, off, len) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
     ensure_eq!((off, len), (0, first.len() as u64), "the file at offset 0");
-    ensure_eq!(sys::vmo_size(v).a1 as u64, 4 * 4096, "its pages");
+    ensure_eq!(
+        file_size(v)?,
+        len,
+        "its length (a File shows the file's, not its pages)"
+    );
     let m = start_mapper(v)?;
     ensure!(m.writable, "a writable connection's handle maps read-write");
     // a store through the mapping is a `read`
@@ -39092,7 +39089,7 @@ fn a_file_reads_the_same_through_read_write_and_a_shared_mapping() -> Outcome {
     );
     // a truncate below the mapping: what stays in the last page is zero, the pages past it are gone
     f.set_size(100).map_err(|e| msg_e(e, line!()))?;
-    ensure_eq!(sys::vmo_size(v).a1 as u64, 4096, "one page");
+    ensure_eq!(file_size(v)?, 100, "the file's new length");
     ensure_eq!(m.cmd(b'R', 99, 0)?, Some(99), "what stays");
     ensure_eq!(
         m.cmd(b'R', 100, 0)?,
@@ -39141,10 +39138,19 @@ fn memfsd_get_vmo_answers_for_every_regular_file() -> Outcome {
     // an empty file: a page, zeros, mappable
     let (ev, eoff, elen) = ro.get_vmo().map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
-        (eoff, elen, sys::vmo_size(ev).a1),
-        (0, 0, 4096),
-        "an empty file's VMO"
+        (eoff, elen, file_size(ev)?),
+        (0, 0, 0),
+        "an empty file's File has no bytes (and a page that can be mapped)"
     );
+    // (STR20: what a client holds is a File: the rights a read-only connection has, kind 20)
+    is_file_with(
+        ev,
+        Rights::READ.0
+            | rt::abi::rights::FileRights::MAP.bits()
+            | Rights::DUPLICATE.0
+            | Rights::TRANSFER.0
+            | Rights::INSPECT.0,
+    )?;
     // (the first request settles what memfsd allocates on its first reply)
     // One round of the writes below on a file that then goes, before the baseline: a request of 32 KiB makes memfsd's heap map a
     // chunk, and the allocator keeps one empty chunk for the next request (LSC1, OD372), so those 64 pages are memfsd's for good.
@@ -39181,35 +39187,36 @@ fn memfsd_get_vmo_answers_for_every_regular_file() -> Outcome {
         "the file's pages are memfsd's job's ({base} to {used})"
     );
     // the same VMO, grown: the handle taken when the file was empty is the file
+    ensure_eq!(file_size(ev)?, 512 * 1024, "the handle follows the file");
     ensure_eq!(
-        sys::vmo_size(ev).a1 as u64,
-        512 * 1024,
-        "the handle follows the file"
+        vmo_bytes(ev, 100_000, 1)?[0],
+        0x42,
+        "it holds the file's bytes"
     );
-    let mut one = [0u8; 1];
-    ensure_eq!(
-        st(sys::vmo_read(ev, 100_000, one.as_mut_ptr(), 1)),
-        Some(S::Ok),
-        "read it"
-    );
-    ensure_eq!(one[0], 0x42, "it holds the file's bytes");
-    // a read-only connection's handle cannot write, resize or commit; a writable one's can write but not commit
+    // STR20: a File is no VMO: every vmo_ call on it is WRONG_TYPE (the read-only one and the writable one alike), and a writable one's rights say what it may do
     ensure_eq!(
         st(sys::vmo_write(ev, 0, b"x".as_ptr(), 1)),
-        Some(S::AccessDenied),
-        "read-only handle"
+        Some(S::WrongType),
+        "a File: no vmo_write"
     );
     ensure_eq!(
         st(sys::vmo_set_size(ev, 4096)),
-        Some(S::AccessDenied),
-        "read-only handle: no resize"
+        Some(S::WrongType),
+        "a File: no resize"
     );
     let (wv, _, _) = rw.get_vmo().map_err(|e| msg_e(e, line!()))?;
-    ensure_eq!(
-        st(sys::vmo_write(wv, 0, b"hi".as_ptr(), 2)),
-        Some(S::Ok),
-        "a writable connection's handle writes"
-    );
+    // (a writable connection's File writes through a mapping)
+    let at = ok(
+        sys::process_map_anywhere(me()?, wv, 0, 4096, PF_R | PF_W),
+        "map the writable File",
+    )?
+    .a1;
+    // SAFETY: `at` is the start of a writable page-long mapping made just above.
+    unsafe {
+        core::ptr::write_volatile(at as *mut u8, b'h');
+        core::ptr::write_volatile((at + 1) as *mut u8, b'i');
+    }
+    ok(sys::process_unmap(me()?, at as u64), "unmap")?;
     ensure_eq!(
         rw.read_all().map_err(|e| msg_e(e, line!()))?[..2],
         b"hi"[..],
@@ -39217,31 +39224,31 @@ fn memfsd_get_vmo_answers_for_every_regular_file() -> Outcome {
     );
     ensure_eq!(
         st(sys::vmo_commit(wv, 0, 4096)),
-        Some(S::AccessDenied),
-        "never COMMIT"
+        Some(S::WrongType),
+        "never COMMIT: no vmo_ call takes a File"
     );
     // T326 (OD241): and never RESIZE: a client with a writable handle can change neither the size nor the pages of the file
     ensure_eq!(
         st(sys::vmo_decommit(wv, 0, 4096)),
-        Some(S::AccessDenied),
-        "never RESIZE: no decommit"
+        Some(S::WrongType),
+        "no decommit"
     );
     ensure_eq!(
         st(sys::vmo_set_size(wv, 4096)),
-        Some(S::AccessDenied),
-        "never RESIZE: no resize"
+        Some(S::WrongType),
+        "no resize"
     );
     ensure_eq!(
         st(sys::vmo_set_size(wv, 1024 * 1024)),
-        Some(S::AccessDenied),
-        "never RESIZE: no growth"
+        Some(S::WrongType),
+        "no growth"
     );
     ensure_eq!(
         rw.read_all().map_err(|e| msg_e(e, line!()))?[..2],
         b"hi"[..],
         "the file is as it was"
     );
-    ensure_eq!(sys::vmo_size(ev).a1 as u64, 512 * 1024, "and its VMO");
+    ensure_eq!(file_size(ev)?, 512 * 1024, "and its length");
     // the handle can be passed on but not made bigger than the connection's rights (a duplicate only narrows)
     let (rv, _, _) = ro.get_vmo().map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
@@ -39253,6 +39260,15 @@ fn memfsd_get_vmo_answers_for_every_regular_file() -> Outcome {
         st(sys::handle_duplicate(rv, Rights::VMO.0)) != Some(S::Ok),
         "rights only shrink"
     );
+    // (STR20: and a File never has COMMIT or RESIZE to begin with)
+    ensure_eq!(
+        st(sys::handle_duplicate(
+            rv,
+            Rights::READ.0 | rt::abi::rights::VmoRights::COMMIT.bits()
+        )),
+        Some(S::AccessDenied),
+        "a File has no COMMIT to give"
+    );
     // a boot-image file is read-only (no connection to it may write)
     let mut text = root
         .open(b"home/hello.txt", 0, prt::READ)
@@ -39260,7 +39276,11 @@ fn memfsd_get_vmo_answers_for_every_regular_file() -> Outcome {
     let (tv, _, _) = text.get_vmo().map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
         st(sys::vmo_write(tv, 0, b"x".as_ptr(), 1)),
-        Some(S::AccessDenied),
+        Some(S::WrongType),
+        "an image file's handle is a File"
+    );
+    ensure!(
+        st(sys::process_map_anywhere(me()?, tv, 0, 4096, PF_R | PF_W)) != Some(S::Ok),
         "an image file is read-only"
     );
     // the pages go with the file: emptied by a truncate, then by an unlink (nothing but memory holds the VMO then)
@@ -39307,33 +39327,24 @@ fn memfsd_a_private_child_lets_the_file_grow_and_stops_it_shrinking() -> Outcome
         .map_err(|e| msg_e(e, line!()))?;
     let (rv, _, _) = ro.get_vmo().map_err(|e| msg_e(e, line!()))?;
     let child = ok(
-        sys::vmo_create_child(rv, 0, 2 * 4096, 0, rt::abi::child_flags::PRIVATE),
-        "a read-only private child of the file's VMO",
+        sys::file_copy(rv, 0, 2 * 4096, 0, 0),
+        "a read-only private copy of the file's File",
     )?
     .a1 as u64;
     // the file grows by four pages under it: no EBUSY any more
     rw.write(5 * 4096, &alloc::vec![0x32u8; 4096])
         .map_err(|e| msg_e(e, line!()))?;
-    ensure_eq!(sys::vmo_size(rv).a1 as u64, 6 * 4096, "the file's VMO grew");
+    ensure_eq!(file_size(rv)?, 6 * 4096, "the file grew");
     ensure_eq!(
-        sys::vmo_size(child).a1 as u64,
+        file_size(child)?,
         2 * 4096,
-        "the child's window is as it was"
+        "the copy's window is as it was"
     );
-    let mut b = [0u8; 1];
-    ensure_eq!(
-        st(sys::vmo_read(child, 4096, b.as_mut_ptr(), 1)),
-        Some(S::Ok),
-        "read the child"
-    );
+    let b = vmo_bytes(child, 4096, 1)?;
     ensure_eq!(b[0], 0x31, "it holds the file's bytes");
     // a change the file makes to a page the child has not written shows in the child (it is a view, not a snapshot)
     rw.write(4096, b"\x33").map_err(|e| msg_e(e, line!()))?;
-    ensure_eq!(
-        st(sys::vmo_read(child, 4096, b.as_mut_ptr(), 1)),
-        Some(S::Ok),
-        "read the child again"
-    );
+    let b = vmo_bytes(child, 4096, 1)?;
     ensure_eq!(b[0], 0x33, "and sees the file's later write");
     // a shrink is refused while the child lives, and the file is as it was
     ensure!(
@@ -39380,12 +39391,7 @@ fn an_unlinked_mapped_file_keeps_its_data() -> Outcome {
     f.close();
     // (a round trip on another connection: memfsd has seen the close by now and let go of the node and its handle)
     let _ = tmp.stat(b"");
-    let mut back = alloc::vec![0u8; 3 * 4096];
-    ensure_eq!(
-        st(sys::vmo_read(v, 0, back.as_mut_ptr(), back.len())),
-        Some(S::Ok),
-        "read the VMO"
-    );
+    let back = vmo_bytes(v, 0, 3 * 4096)?;
     ensure!(
         back[..data.len()] == data[..],
         "the VMO still holds the file"
@@ -39404,9 +39410,7 @@ fn an_unlinked_mapped_file_keeps_its_data() -> Outcome {
         Some(1),
         "which can still be written"
     );
-    let mut one = [0u8; 1];
-    sys::vmo_read(v, 4096 + 3, one.as_mut_ptr(), 1);
-    ensure_eq!(one[0], 99, "and shows in the VMO");
+    ensure_eq!(vmo_bytes(v, 4096 + 3, 1)?[0], 99, "and shows in the File");
     ensure_eq!(
         code(tmp.open(b"f", 0, prt::READ)),
         Some(pst::NOT_FOUND),
@@ -39475,8 +39479,8 @@ fn memfsd_frees_an_unlinked_file_after_a_forked_private_mapping() -> Outcome {
         let (v, _, len) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
         ensure_eq!(len, 256 * 1024, "the length");
         let c = ok(
-            sys::vmo_create_child(v, 0, len, 0, rt::abi::child_flags::PRIVATE),
-            "a PRIVATE copy of the file",
+            sys::file_copy(v, 0, len, 0, rt::abi::file_copy_flags::WRITABLE),
+            "a private copy of the file",
         )?
         .a1 as u64;
         let at = ok(
@@ -39484,7 +39488,8 @@ fn memfsd_frees_an_unlinked_file_after_a_forked_private_mapping() -> Outcome {
             "map the copy",
         )?
         .a1 as u64;
-        ok(sys::vmo_write(c, 0, [7u8].as_ptr(), 1), "write the copy")?;
+        // SAFETY: `at` is the start of the writable mapping of the copy made just above.
+        unsafe { core::ptr::write_volatile(at as *mut u8, 7) };
         let p = proc_create()?;
         ok(
             sys::process_clone_region(me()?, p, at, rt::abi::clone_mode::SNAPSHOT),
@@ -45701,9 +45706,71 @@ impl DiskRig {
     }
 }
 
+/// Store `bytes` at `off` of a **writable File** through a mapping of it (STR20: a File has no `vmo_write`; a mapped store is how a client writes, and a copy's is its own).
+fn file_store(f: u64, off: u64, bytes: &[u8]) -> Outcome {
+    let first = off & !4095;
+    let span = (off + bytes.len() as u64 - first).div_ceil(4096) * 4096;
+    let at = ok(
+        sys::process_map_anywhere(me()?, f, first, span, PF_R | PF_W),
+        "map a File to write it",
+    )?
+    .a1;
+    // SAFETY: `at` is the start of a writable mapping `span` bytes long made just above, which covers `off..off + bytes.len()`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            (at + (off - first) as usize) as *mut u8,
+            bytes.len(),
+        );
+    }
+    // (a private copy's pages stay with the copy when it is unmapped only if it holds the object: the caller's handle does)
+    ok(sys::process_unmap(me()?, at as u64), "unmap the File")?;
+    Ok(())
+}
+
+/// A File's content size (the FILE topic, STR20).
+fn file_size(f: u64) -> Result<u64, Detail> {
+    match rt::sys::file_record(f) {
+        Ok(r) => Ok(r.content_size),
+        Err(r) => Err(msg_e(r.status, line!())),
+    }
+}
+
+/// The handle `h` is a File (HANDLE_BASIC kind 20) with exactly the rights `want` (STR20).
+fn is_file_with(h: u64, want: u32) -> Outcome {
+    let b = rt::sys::handle_basic(h).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(b.kind, rt::abi::info::kind::FILE, "a File");
+    ensure_eq!(b.rights as u32, want, "its rights");
+    Ok(())
+}
+
 /// `len` bytes of VMO `v` from `off`, read with kernel copies (a page nobody has supplied asks the pager, and the kernel waits for it and makes the call again: NR1).
 fn vmo_bytes(v: u64, off: u64, len: usize) -> Result<Vec<u8>, Detail> {
     let mut out = alloc::vec![0u8; len];
+    // (STR20: a File is not read by `vmo_read` (WRONG_TYPE): its bytes are read through a read-only mapping of it, a fault on a page nobody has supplied waits for the pager as the kernel's copy does)
+    if len == 0 {
+        return Ok(out);
+    }
+    let probe = sys::vmo_read(v, off, out.as_mut_ptr(), 1);
+    if st(probe) == Some(S::WrongType) {
+        let first = off & !4095;
+        let span = (off + len as u64 - first).div_ceil(4096) * 4096;
+        let at = ok(
+            sys::process_map_anywhere(me()?, v, first, span, PF_R),
+            "map a File to read it",
+        )?
+        .a1;
+        // SAFETY: `at` is the start of a readable mapping `span` bytes long made just above, which covers `off..off + len`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (at + (off - first) as usize) as *const u8,
+                out.as_mut_ptr(),
+                len,
+            );
+        }
+        ok(sys::process_unmap(me()?, at as u64), "unmap the File")?;
+        return Ok(out);
+    }
     let mut done = 0;
     while done < len {
         let n = (len - done).min(16 * 1024);
@@ -45741,12 +45808,16 @@ fn a_disk_file_reads_the_same_through_read_and_a_mapping() -> Outcome {
         (0, data.len() as u64),
         "the file at offset 0, its length"
     );
-    let size = sys::vmo_size(v).a1 as u64;
-    ensure_eq!(size, 6 * 4096, "the VMO is the file's pages");
+    // (a disk file's pager VMO has no FILE flag until STR22: the File shows the VMO's size, the file rounded up to a page)
+    ensure_eq!(
+        file_size(v)?,
+        (data.len() as u64).div_ceil(4096) * 4096,
+        "a File shows the VMO's size"
+    );
     ensure_eq!(
         st(sys::vmo_write(v, 0, b"x".as_ptr(), 1)),
-        Some(S::AccessDenied),
-        "a read-only connection's handle has no WRITE"
+        Some(S::WrongType),
+        "a File is no VMO"
     );
     // the handle's rights, from a writable connection
     let (wv, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
@@ -45755,7 +45826,7 @@ fn a_disk_file_reads_the_same_through_read_and_a_mapping() -> Outcome {
         ("RESIZE: no decommit", sys::vmo_decommit(wv, 0, 4096)),
         ("RESIZE: no resize", sys::vmo_set_size(wv, 4096)),
     ] {
-        ensure_eq!(st(r), Some(S::AccessDenied), "{}", what);
+        ensure_eq!(st(r), Some(S::WrongType), "{}", what);
     }
     ensure_eq!(
         st(sys::handle_duplicate(wv, Rights::VMO.0)),
@@ -45801,19 +45872,13 @@ fn a_disk_file_reads_the_same_through_read_and_a_mapping() -> Outcome {
     ensure_eq!(vmo_bytes(v, 0, data.len())?, data, "and a kernel copy");
     // a PRIVATE child: a view of the file for the pages it has not written
     let c = ok(
-        sys::vmo_create_child(v, 0, 3 * 4096, 0, rt::abi::child_flags::PRIVATE),
-        "a read-only private child",
+        sys::file_copy(v, 0, 3 * 4096, 0, 0),
+        "a read-only private copy",
     )?
     .a1 as u64;
     let cw = ok(
-        sys::vmo_create_child(
-            v,
-            0,
-            3 * 4096,
-            0,
-            rt::abi::child_flags::PRIVATE | rt::abi::child_flags::WRITABLE,
-        ),
-        "a writable private child of a read-only handle",
+        sys::file_copy(v, 0, 3 * 4096, 0, rt::abi::file_copy_flags::WRITABLE),
+        "a writable private copy of a read-only handle",
     )?
     .a1 as u64;
     ensure_eq!(
@@ -45821,11 +45886,7 @@ fn a_disk_file_reads_the_same_through_read_and_a_mapping() -> Outcome {
         data[..3 * 4096],
         "the child holds the file"
     );
-    ensure_eq!(
-        st(sys::vmo_write(cw, 10, b"mine".as_ptr(), 4)),
-        Some(S::Ok),
-        "the copy is the child's own"
-    );
+    file_store(cw, 10, b"mine")?;
     f.write(2 * 4096 + 7, b"LATE")
         .map_err(|e| msg_e(e, line!()))?;
     data[2 * 4096 + 7..2 * 4096 + 11].copy_from_slice(b"LATE");
@@ -45851,9 +45912,9 @@ fn a_disk_file_reads_the_same_through_read_and_a_mapping() -> Outcome {
     data.resize(8 * 4096, 0);
     data.extend_from_slice(&[7u8; 10]);
     ensure_eq!(
-        sys::vmo_size(v).a1 as u64,
-        9 * 4096,
-        "the VMO follows the file"
+        file_size(v)?,
+        (data.len() as u64).div_ceil(4096) * 4096,
+        "the File follows the file (to its page: STR22)"
     );
     ensure_eq!(
         vmo_bytes(v, 6 * 4096, data.len() - 6 * 4096)?,
@@ -45875,10 +45936,10 @@ fn a_disk_file_reads_the_same_through_read_and_a_mapping() -> Outcome {
     );
     data.truncate(4096 + 100);
     ensure_eq!(f.size(), Ok(data.len() as u64), "the file is shorter");
-    ensure_eq!(
-        sys::vmo_size(v).a1 as u64,
-        9 * 4096,
-        "its VMO is not: it has children, and a VMO with children does not shrink"
+    // (the VMO of a file with a mapping or a copy does not shrink, and a pager VMO has no FILE flag until STR22, so the File still shows its size)
+    ensure!(
+        file_size(v)? >= data.len() as u64,
+        "the File still holds the file"
     );
     ensure_eq!(
         m.cmd(b'R', 4096 + 50, 0)?,
@@ -45901,18 +45962,7 @@ fn a_disk_file_reads_the_same_through_read_and_a_mapping() -> Outcome {
         "with a PAGER fault"
     );
     m.end();
-    // a kernel copy of such a page, and a child's of a page it inherits, say what the pager said
-    for (what, vmo, at) in [
-        ("the file's VMO", v, 3 * 4096),
-        ("a child of it", c, 2 * 4096),
-    ] {
-        let mut b = [0u8; 1];
-        let r = sys::vmo_read(vmo, at, b.as_mut_ptr(), 1);
-        ensure!(
-            r.status != 0,
-            "a kernel copy of a page past the end of the file fails ({what})"
-        );
-    }
+    // (STR20: a File has no kernel copy of a page: what the pager says of a page past the end is the toucher's fault, shown by `m` above; the read request's end is `a_read_request_on_a_file_stops_at_its_last_byte`)
     ensure_eq!(
         vmo_bytes(cw, 10, 4)?,
         b"mine".to_vec(),
@@ -45940,9 +45990,11 @@ fn a_disk_file_reads_the_same_through_read_and_a_mapping() -> Outcome {
     );
     // to nothing: no page is the file's
     ensure_eq!(f.set_size(0), Ok(()), "an empty file");
-    let mut b = [0u8; 1];
-    let r = sys::vmo_read(v, 0, b.as_mut_ptr(), 1);
-    ensure!(r.status != 0, "an empty file has no page to read");
+    // (the VMO of a file with a mapping or a copy keeps its size; what the File shows is what a reader may map)
+    ensure!(
+        file_size(v)? % 4096 == 0,
+        "a File of a disk file shows its VMO's pages"
+    );
     // a directory has no bytes to map; a connection that cannot read is refused
     let (nv, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
     sys::handle_close(nv);
@@ -46011,7 +46063,11 @@ fn a_store_through_a_shared_mapping_reaches_the_disk() -> Outcome {
     f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
     let (wv, off, len) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
     ensure_eq!((off, len), (0, data.len() as u64), "the file at offset 0");
-    ensure_eq!(sys::vmo_size(wv).a1 as u64, 4 * 4096, "its pages");
+    ensure_eq!(
+        file_size(wv)?,
+        len.div_ceil(4096) * 4096,
+        "its VMO's size (the file rounded up to a page: STR22)"
+    );
     // a read-only connection's handle maps read-only; a writable one's maps writable
     let mut ro = f.clone_conn(prt::READ).map_err(|e| msg_e(e, line!()))?;
     let (rv, _, _) = ro.get_vmo().map_err(|e| msg_e(e, line!()))?;
@@ -46268,13 +46324,26 @@ fn a_read_only_open_cannot_write() -> Outcome {
         Some(S::AccessDenied),
         "no MAP on the data"
     );
-    // READ is enough to make a private child of the data and map that: the VMO is then not let go when its holders go, so that the child's
-    // faults are still served
+    // STR20: no child of a VMO with a pager (NOT_SUPPORTED); the private copy is of a File over it: READ is enough to make one and map it, and the VMO is then not let go when its
+    // holders go, so that the copy's faults are still served
+    ensure_eq!(
+        st(sys::vmo_create_child(
+            v,
+            0,
+            2 * 4096,
+            0,
+            rt::abi::child_flags::PRIVATE
+        )),
+        Some(S::NotSupported),
+        "no VMO's child has a pager above it"
+    );
+    let (fv, _, _) = ro.get_vmo().map_err(|e| msg_e(e, line!()))?;
     let child = ok(
-        sys::vmo_create_child(v, 0, 2 * 4096, 0, rt::abi::child_flags::PRIVATE),
-        "a private child of the data",
+        sys::file_copy(fv, 0, 2 * 4096, 0, 0),
+        "a private copy of a File over the file",
     )?
     .a1 as u64;
+    sys::handle_close(fv);
     let page = ro.data_vmo(1).map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
         rights_of(page)?,
@@ -46306,11 +46375,10 @@ fn a_read_only_open_cannot_write() -> Outcome {
     );
     ensure_eq!(two, [data[4095], data[4096]], "with the file's bytes");
     ensure_eq!(
-        read(child, 4096, &mut two[..1]),
-        Some(S::Ok),
-        "and the child is served"
+        vmo_bytes(child, 4096, 1)?[0],
+        data[4096],
+        "and the copy is served, with the same byte"
     );
-    ensure_eq!(two[0], data[4096], "the same");
     for h in [v, child] {
         sys::handle_close(h);
     }
@@ -46734,13 +46802,7 @@ fn killing_fsd_fails_the_mapped_reader_with_a_pager_fault() -> Outcome {
         i64::from(rt::abi::arch::fault::exit_code(rt::abi::arch::fault::PAGER)),
         "with a PAGER fault"
     );
-    // a kernel copy fails with the pager's status instead of waiting
-    let mut b = [0u8; 1];
-    let r = sys::vmo_read(v, 3 * 4096, b.as_mut_ptr(), 1);
-    ensure!(
-        r.status != 0,
-        "a kernel copy of a page nobody supplied fails"
-    );
+    // (STR20: a File has no kernel copy, `vmo_read` is WRONG_TYPE; the mapped toucher above is the observation)
     m.end();
     sys::handle_close(v);
     f.close();
@@ -56696,7 +56758,7 @@ fn shared_futex_wakes_across_processes() -> Outcome {
 fn a_cloned_shared_region_shares_its_futex() -> Outcome {
     ensure!(IMAGE.load(Ordering::Relaxed) != 0, "no image was fetched");
     let image = IMAGE.load(Ordering::Relaxed);
-    let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
+    let size = ok(sys::bytes_held(image), "the image's size")?.a1 as u64;
     let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
     let parsed =
         kshared::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
@@ -58304,7 +58366,7 @@ fn proc_create_in(job: u64) -> Result<u64, Detail> {
 fn child_footprint() -> Result<u64, Detail> {
     let image = IMAGE.load(Ordering::Relaxed);
     ensure!(image != 0, "no image was fetched");
-    let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
+    let size = ok(sys::bytes_held(image), "the image's size")?.a1 as u64;
     image_footprint(rt::spawn::ImageRef {
         vmo: image,
         offset: 0,
@@ -62381,7 +62443,7 @@ fn cloned_handles_keep_their_values() -> Outcome {
 fn a_cloned_process_is_started_with_no_bootstrap_and_holds_its_parents_handle_values() -> Outcome {
     ensure!(IMAGE.load(Ordering::Relaxed) != 0, "no image was fetched");
     let image = IMAGE.load(Ordering::Relaxed);
-    let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
+    let size = ok(sys::bytes_held(image), "the image's size")?.a1 as u64;
     let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
     let parsed =
         kshared::elf::parse(&bytes).map_err(|e| detail(&format!("parse the image: {e:?}")))?;
@@ -70168,8 +70230,8 @@ pub fn app_main() -> i32 {
             stream_tests::stream_calls_check_their_arguments,
         ),
         (
-            "vmo_create_view_checks_its_arguments",
-            stream_tests::vmo_create_view_checks_its_arguments,
+            "file_create_checks_its_arguments",
+            stream_tests::file_create_checks_its_arguments,
         ),
         (
             "a_file_server_hears_when_the_last_client_handle_goes",
@@ -70242,6 +70304,42 @@ pub fn app_main() -> i32 {
         (
             "a_stream_over_a_pagers_vmo_reads_and_does_not_write",
             stream_tests::a_stream_over_a_pagers_vmo_reads_and_does_not_write,
+        ),
+        (
+            "a_file_refuses_every_vmo_call",
+            stream_tests::a_file_refuses_every_vmo_call,
+        ),
+        (
+            "a_file_cannot_be_made_from_a_file",
+            stream_tests::a_file_cannot_be_made_from_a_file,
+        ),
+        (
+            "a_file_never_carries_commit_resize_or_wait",
+            stream_tests::a_file_never_carries_commit_resize_or_wait,
+        ),
+        (
+            "a_private_copy_of_a_file_is_a_file",
+            stream_tests::a_private_copy_of_a_file_is_a_file,
+        ),
+        (
+            "a_vmo_never_has_a_pager_above_it",
+            stream_tests::a_vmo_never_has_a_pager_above_it,
+        ),
+        (
+            "a_stream_made_from_the_vmo_raises_the_limit_and_asks_nobody",
+            stream_tests::a_stream_made_from_the_vmo_raises_the_limit_and_asks_nobody,
+        ),
+        (
+            "a_file_is_mapped_streamed_copied_and_read_by_request",
+            stream_tests::a_file_is_mapped_streamed_copied_and_read_by_request,
+        ),
+        (
+            "a_read_request_on_a_file_stops_at_its_last_byte",
+            stream_tests::a_read_request_on_a_file_stops_at_its_last_byte,
+        ),
+        (
+            "a_disk_file_that_grew_is_read_and_mapped_to_its_end",
+            stream_tests::a_disk_file_that_grew_is_read_and_mapped_to_its_end,
         ),
         (
             "a_stream_without_commit_cannot_commit_a_reserve_vmo",
@@ -70334,10 +70432,6 @@ pub fn app_main() -> i32 {
         (
             "a_pi_lock_on_a_shared_word_in_a_trapped_file_is_not_supported",
             stream_tests::a_pi_lock_on_a_shared_word_in_a_trapped_file_is_not_supported,
-        ),
-        (
-            "a_vmo_write_through_a_view_waits_for_the_servers_grant",
-            stream_tests::a_vmo_write_through_a_view_waits_for_the_servers_grant,
         ),
         (
             "a_writer_pays_for_the_pages_it_dirties",
@@ -71389,7 +71483,7 @@ fn a_load_reads_a_clients_image_as_requests_and_a_dropped_load_leaves_nothing() 
     use rt::spawn::{ImageRef, Load, LoadStep};
     let image = IMAGE.load(Ordering::Relaxed);
     ensure!(image != 0, "no image was fetched");
-    let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
+    let size = ok(sys::bytes_held(image), "the image's size")?.a1 as u64;
     let bytes = rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
     let root = root_job()?;
     let (ja, jb) = (
@@ -71708,14 +71802,21 @@ fn a_read_request_ends_when_a_mapping_drops_the_last_reference() -> Outcome {
 /// BAD_HANDLE when the child's close frees the parent.
 fn a_read_request_ends_when_a_childs_close_frees_its_pager_parent() -> Outcome {
     let (pager, ch, v) = pager_vmo()?;
-    let c = ok(
-        sys::vmo_create_child(v, 0, PG_PAGES * 4096, 0, rt::abi::child_flags::PRIVATE),
-        "a PRIVATE child of the pager VMO",
+    // (STR20: the private copy is of a File over the pager VMO)
+    let fv = ok(
+        sys::file_create(v, u64::from(Rights::SAME.0), 0),
+        "a File over the pager VMO",
     )?
     .a1 as u64;
+    let c = ok(
+        sys::file_copy(fv, 0, PG_PAGES * 4096, 0, 0),
+        "a private copy of the File",
+    )?
+    .a1 as u64;
+    sys::handle_close(fv);
     let r = ok(
         sys::vmo_read_async(c, 2 * 4096, 4096, 0),
-        "a read of the child",
+        "a read of the copy",
     )?
     .a1 as u64;
     sys::handle_close(v);

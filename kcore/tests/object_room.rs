@@ -251,10 +251,10 @@ fn a_promised_object_counts_against_the_cap_until_it_is_made_or_given_back() {
     );
 }
 
-/// STR7: `vmo_create_view`'s object is made by `vmo_object_create_flags`: at the object cap it is refused NO_MEMORY and makes nothing (the call undoes the count it took before).
+/// STR7 (a VMO object with flags, kept for the tests; `file_create`/`file_copy` make Files, below): at the object cap it is refused NO_MEMORY and makes nothing (the call undoes the count it took before).
 #[test]
-fn the_object_cap_refuses_a_view_and_makes_nothing() {
-    use kcore::ipc::{vmo_obj, vmo_object_create_flags, KObj};
+fn the_object_cap_refuses_a_file_and_makes_nothing() {
+    use kcore::ipc::{file_obj, file_object_create, KObj};
     let mut own_reg = kcore::ipc::KOwned::new();
     let mut reg = own_reg.cx();
     for i in 0..abi::limits::MAX_OBJECTS as u64 {
@@ -264,11 +264,36 @@ fn the_object_cap_refuses_a_view_and_makes_nothing() {
     let mut jobs = Jobs::new();
     let mut q = Quota::uncharged(&mut jobs);
     assert_eq!(
-        vmo_object_create_flags(
+        file_object_create(
             &mut reg,
             &mut t,
-            (kcore::aspace::VmoRef { id: 1, uid: 1 }, vmo_obj::VIEW),
+            (kcore::aspace::VmoRef { id: 1, uid: 1 }, file_obj::COUNTED),
             Rights::READ,
+            &mut q
+        ),
+        Err(Status::NoMemory)
+    );
+    assert_eq!(reg.live(), abi::limits::MAX_OBJECTS, "nothing was made");
+    assert_eq!(t.len(), 0, "and no handle either");
+}
+
+/// STR20: `file_copy`'s object is made by `file_object_make` (no handle yet): at the object cap it is refused NO_MEMORY and makes nothing, and the table has no handle for it either.
+#[test]
+fn the_object_cap_refuses_a_copy_and_makes_nothing() {
+    use kcore::ipc::{file_obj, file_object_make, KObj};
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
+    for i in 0..abi::limits::MAX_OBJECTS as u64 {
+        reg.create(KObj::Vmo(kcore::aspace::VmoRef { id: i, uid: i }, 0));
+    }
+    let mut t = HandleTable::new(8);
+    let mut jobs = Jobs::new();
+    let mut q = Quota::uncharged(&mut jobs);
+    assert_eq!(
+        file_object_make(
+            &mut reg,
+            &mut t,
+            (kcore::aspace::VmoRef { id: 1, uid: 1 }, file_obj::COPY),
             &mut q
         ),
         Err(Status::NoMemory)

@@ -40,11 +40,11 @@ pub fn file_status(e: VmoError) -> Status {
     }
 }
 
-/// `stream_create(vmo, flags, seek, job) -> stream`: the checks in the order of SYSCALLS.md (INVALID_ARGS for flags the call does not know or neither READ nor WRITE; then the VMO's
-/// handle: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED for READ or WRITE the flags ask for and the handle lacks; then the job: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED for no MANAGE or a creation
+/// `stream_create(vmo, flags, seek, job) -> stream`: the checks in the order of SYSCALLS.md (INVALID_ARGS for flags the call does not know or neither READ nor WRITE; then the handle, **a VMO or a File** (STR20):
+/// BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED for READ or WRITE the flags ask for and the handle lacks; then the job: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED for no MANAGE or a creation
 /// policy that denies streams; INVALID_ARGS for a seek offset past the user limit; NOT_SUPPORTED for a VMO the stream's rights cannot be served on: **the read gate** (a stream with READ only: device
-/// memory) and **the write gate** (a stream with WRITE: device, DMA and LARGE VMOs, a pager's VMO that is not a file, one with a pager above it, a RESERVE child; STR18)), then QUOTA, then
-/// NO_MEMORY. Every VMO has a content size and the file's record is made here if it has none. **Nothing of the stream is left on an error**: the VMO's reference and the stream's record go back; the file's record, once made, stays until the VMO dies (it is bounded, one per VMO, and paid by
+/// memory) and **the write gate** (a stream with WRITE: device, DMA and LARGE VMOs, a pager's VMO that is not a file, one with a pager above it, a RESERVE child; STR18; and a **private copy** of a File, which is
+/// written through a mapping only, STR20)), then QUOTA, then NO_MEMORY. Every VMO has a content size and the file's record is made here if it has none. **Nothing of the stream is left on an error**: the VMO's reference and the stream's record go back; the file's record, once made, stays until the VMO dies (it is bounded, one per VMO, and paid by
 /// the VMO's own record). The stream holds one reference on the VMO.
 #[inline(never)]
 pub fn create_in<M: PhysMem>(
@@ -64,14 +64,15 @@ pub fn create_in<M: PhysMem>(
     if flags & abi::stream::WRITE != 0 {
         need |= Rights::WRITE.0;
     }
-    let (vmo, _, obj_flags, have) = ipc::vmo_object_of(
+    let held = ipc::vmo_or_file_of(
         objs.registry_for_call(),
         handles,
         Handle(a[0]),
         Rights(need),
     )?;
-    // (STR18, item 11: the stream commits a RESERVE VMO's pages only if the handle it is made from has COMMIT, or the file had a granter when it was made; review item 1: it grows a resizable VMO that has no
-    // granter only if the handle has RESIZE)
+    let (vmo, have) = (held.vmo, held.rights);
+    // (STR18, item 11: the stream commits a RESERVE VMO's pages only if the handle it is made from has COMMIT, or it is made from a File of a file that had a granter; review item 1: it grows a resizable VMO that has no
+    // granter only if the handle has RESIZE. A File has neither right)
     let commit = have.has(VmoRights::COMMIT);
     let resize = have.has(VmoRights::RESIZE);
     let payer = crate::payer_admit(
@@ -85,7 +86,12 @@ pub fn create_in<M: PhysMem>(
         objs,
         handles,
         mem,
-        (vmo, obj_flags, need, (commit, resize)),
+        (
+            vmo,
+            (held.counted(), held.file, held.copy()),
+            need,
+            (commit, resize),
+        ),
         (a, payer),
     )
 }
@@ -96,15 +102,23 @@ fn stream_finish<M: PhysMem>(
     objs: &mut Kobjs,
     handles: &klock::htcell::HtCell,
     mem: &mut dyn MemAccess<M>,
-    (vmo, obj_flags, need, (commit, resize)): (VmoRef, u8, u32, (bool, bool)),
+    (vmo, (view, file, copy), need, (commit, resize)): (
+        VmoRef,
+        (bool, bool, bool),
+        u32,
+        (bool, bool),
+    ),
     (a, payer): (&[u64; 6], kcore::job::Payer),
 ) -> Result<Handle, Status> {
     let flags = a[1];
-    // (STR7: a stream made from a view is a holder outside the file's maker, counted from its making to its destruction)
-    let view = obj_flags & ipc::vmo_obj::VIEW != 0;
+    // (STR7: a stream made from a File that `file_create` made is a holder outside the file's maker, counted from its making to its destruction. STR20: `file`: made from any File, the side the server's grants bind)
     let write = flags & abi::stream::WRITE != 0;
     if a[2] > abi::user::TOP {
         return Err(Status::InvalidArgs);
+    }
+    // (STR20: a private copy is written through a mapping only, whatever backs it)
+    if write && copy {
+        return Err(Status::NotSupported);
     }
     // (the gate first: a VMO the stream cannot be served on is NOT_SUPPORTED, whatever the room for its records (STR18, review item 10))
     stream_gate(mem, vmo, write)?;
@@ -135,16 +149,20 @@ fn stream_finish<M: PhysMem>(
         handles,
         mem,
         (
-            (vmo, key, view, write),
-            (commit, resize, granted),
+            (vmo, key, (view, file), write),
+            (commit, resize, granted && file),
             Rights(rights),
         ),
         payer,
     )
 }
 
-/// What `make_in` is given of a stream: the VMO, the record's key, whether it was made from a view and whether it writes; the three rights it remembers (`commit`, `resize`, `granted`); and its handle's rights.
-type StreamParts = ((VmoRef, u64, bool, bool), (bool, bool, bool), Rights);
+/// What `make_in` is given of a stream: the VMO, the record's key, whether it was made from a counted File and from any File, and whether it writes; the three rights it remembers (`commit`, `resize`, `granted`); and its handle's rights.
+type StreamParts = (
+    (VmoRef, u64, (bool, bool), bool),
+    (bool, bool, bool),
+    Rights,
+);
 
 /// The end of [`create_in`], after every check and the record's making: the charge's quota, then the object and its handle; on a refusal the record and the VMO's reference go back.
 /// A frame of its own (KT13).
@@ -153,7 +171,7 @@ fn make_in<M: PhysMem>(
     objs: &mut Kobjs,
     handles: &klock::htcell::HtCell,
     mem: &mut dyn MemAccess<M>,
-    ((vmo, key, view, write), (commit, resize, granted), rights): StreamParts,
+    ((vmo, key, (view, file), write), (commit, resize, granted), rights): StreamParts,
     payer: kcore::job::Payer,
 ) -> Result<Handle, Status> {
     let body = ipc::StreamObj {
@@ -161,6 +179,7 @@ fn make_in<M: PhysMem>(
         key,
         view,
         write,
+        file,
         commit,
         resize,
         granted,
@@ -350,7 +369,7 @@ pub fn claim<M: PhysMem>(
 ) -> Result<(), Status> {
     let mut claimed = Err(Status::BadState);
     ipc::vmo_flags_settled(&mut objs.view(), obj, |fl| {
-        if *fl & (ipc::vmo_obj::VIEW | ipc::vmo_obj::SERVER) != 0 {
+        if *fl & ipc::vmo_obj::SERVER != 0 {
             return false;
         }
         let n = mem.fam(vmo).vmos.file_claim(vmo.id, obj, node);
@@ -371,7 +390,7 @@ pub fn claim<M: PhysMem>(
 }
 
 /// `vmo_create_maker(vmo, job) -> maker` (STR15): a new object on the same VMO, made the file's maker, its handle carrying the source's rights and WAIT, charged to `job` (0: the caller's own) as one object and no
-/// page; it holds one reference on the VMO. BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (no RESIZE or no DUPLICATE; a view), the job's errors (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED, QUOTA), BAD_STATE (the file has a maker whose object is not destroyed), QUOTA, NO_MEMORY. Nothing is made on an error. In order: the handle and the job; the pre-check in one section of the family (so the BAD_STATE
+/// page; it holds one reference on the VMO. BAD_HANDLE, WRONG_TYPE (a File: a File is never a maker, STR20), ACCESS_DENIED (no RESIZE or no DUPLICATE), the job's errors (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED, QUOTA), BAD_STATE (the file has a maker whose object is not destroyed), QUOTA, NO_MEMORY. Nothing is made on an error. In order: the handle and the job; the pre-check in one section of the family (so the BAD_STATE
 /// comes before any charge); the object, made with no handle (`vmo_object_make`); the claim, which looks again (a claim that lost a race unmakes the object and answers BAD_STATE); the handle's publication.
 #[inline(never)]
 pub fn create_maker_in<M: PhysMem>(
@@ -380,16 +399,13 @@ pub fn create_maker_in<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     a: &[u64; 6],
 ) -> Result<Handle, Status> {
-    let (vmo, _, flags, have) = ipc::vmo_object_of(
+    // (a File is outside by definition and is never a maker, whatever rights it was given: the resolver of a VMO answers WRONG_TYPE for one)
+    let (vmo, _, _, have) = ipc::vmo_object_of(
         objs.registry_for_call(),
         handles,
         Handle(a[0]),
         VmoRights::RESIZE | Rights::DUPLICATE,
     )?;
-    // (a view is outside by definition and is never a maker, whatever rights it was given)
-    if flags & ipc::vmo_obj::VIEW != 0 {
-        return Err(Status::AccessDenied);
-    }
     let payer = crate::payer_admit(
         objs.registry_for_call(),
         handles,
@@ -473,12 +489,13 @@ fn maker_claimed<M: PhysMem>(
     Ok(ipc::object_publish(objs, handles.held_mut(), obj, rights))
 }
 
-/// `vmo_create_view(vmo, rights, job) -> view` (STR7, OD396): a second object on the same VMO, its handle carrying `rights` (`Rights::SAME`: the source's), charged to `job` as one object and no page.
-/// BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (the handle lacks DUPLICATE; or `rights` are not a subset of the handle's: a view never has a right its source handle lacked, EXECUTE included, as a
-/// duplicate has none), INVALID_ARGS (a bit no VMO handle has), the job's errors (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED, QUOTA), QUOTA, NO_MEMORY (the room for the file's record, made here if the VMO has none: STR18). The view is counted in the file's `outside` (and `exec_out`, `write_out` as its rights say) from the section that makes it until its object's destruction; if it is the first, the maker's
-/// level NO_HOLDERS falls in this call, before it returns.
+/// `file_create(vmo, rights, job) -> file` (STR7, OD396; STR20, OD445): a File over the same VMO, its handle carrying `rights` (`Rights::SAME`: the source's, narrowed to what a File may carry), charged to `job` as one object and no page.
+/// BAD_HANDLE, WRONG_TYPE (a File is no source: duplicate the File, or make it from the VMO), ACCESS_DENIED (the handle lacks DUPLICATE; or `rights` are not a subset of the handle's: a File never has a right its source handle
+/// lacked, EXECUTE included, as a duplicate has none), INVALID_ARGS (a bit no File carries: COMMIT, RESIZE, WAIT, DMA and the rest of what a VMO has), the job's errors (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED, QUOTA), QUOTA, NO_MEMORY
+/// (the room for the file's record, made here if the VMO has none: STR18). The File is counted in the file's `outside` (and `exec_out`, `write_out` as its rights say) from the section that makes it until its object's destruction;
+/// if it is the first, the maker's level NO_HOLDERS falls in this call, before it returns.
 #[inline(never)]
-pub fn create_view_in<M: PhysMem>(
+pub fn create_file_in<M: PhysMem>(
     objs: &mut Kobjs,
     (handles, job): (&klock::htcell::HtCell, JobId),
     mem: &mut dyn MemAccess<M>,
@@ -490,7 +507,7 @@ pub fn create_view_in<M: PhysMem>(
         Handle(a[0]),
         Rights::DUPLICATE,
     )?;
-    let rights = view_rights(have, a[1])?;
+    let rights = file_rights(have, a[1])?;
     let payer = crate::payer_admit(
         objs.registry_for_call(),
         handles,
@@ -498,20 +515,20 @@ pub fn create_view_in<M: PhysMem>(
         mem.ledger(),
         (a[2], abi::deny::VMO),
     )?;
-    let mut flags = ipc::vmo_obj::VIEW;
-    if rights.has(VmoRights::EXECUTE) {
-        flags |= ipc::vmo_obj::EXEC;
+    let mut flags = ipc::file_obj::COUNTED;
+    if rights.has(abi::rights::FileRights::EXECUTE) {
+        flags |= ipc::file_obj::EXEC;
     }
     if rights.contains(Rights::WRITE) {
-        flags |= ipc::vmo_obj::WRITE;
+        flags |= ipc::file_obj::WRITE;
     }
-    let server = view_counted(mem, vmo, flags)?;
-    view_made(objs, handles, mem, (vmo, flags, server), (rights, payer))
+    let server = file_counted(mem, vmo, flags)?;
+    file_made(objs, handles, mem, (vmo, flags, server), (rights, payer))
 }
 
-/// `create_view_in`'s end, with the view counted: the object and its handle, then the level; on a refusal the count and the reference go back. A frame of its own (KT13).
+/// `create_file_in`'s end, with the File counted: the object and its handle, then the level; on a refusal the count and the reference go back. A frame of its own (KT13).
 #[inline(never)]
-fn view_made<M: PhysMem>(
+fn file_made<M: PhysMem>(
     objs: &mut Kobjs,
     handles: &klock::htcell::HtCell,
     mem: &mut dyn MemAccess<M>,
@@ -519,13 +536,12 @@ fn view_made<M: PhysMem>(
     (rights, payer): (Rights, kcore::job::Payer),
 ) -> Result<Handle, Status> {
     let mut quota = Quota::new(mem.ledger(), payer);
-    let made =
-        ipc::vmo_object_create_flags(objs, handles.held_mut(), (vmo, flags), rights, &mut quota);
+    let made = ipc::file_object_create(objs, handles.held_mut(), (vmo, flags), rights, &mut quota);
     if made.is_err() {
-        view_undo(mem, vmo, flags);
+        file_undo(mem, vmo, flags);
         return made;
     }
-    // (the first view takes the level down, in this call: under the maker's `OBJ`, from the count read there. A maker that is gone, or none, has no level)
+    // (the first File takes the level down, in this call: under the maker's `OBJ`, from the count read there. A maker that is gone, or none, has no level)
     if let Some(obj) = server {
         ipc::vmo_flags_settled(&mut objs.view(), obj, |fl| {
             let n = mem.fam(vmo).vmos.file_outside(vmo.id);
@@ -536,14 +552,15 @@ fn view_made<M: PhysMem>(
     made
 }
 
-/// The rights of a view from the source handle's `have` and the `want` of the call: `Rights::SAME`, or a subset of `have` that a VMO handle may carry.
-fn view_rights(have: Rights, want: u64) -> Result<Rights, Status> {
+/// The rights of a File from the source handle's `have` and the `want` of the call: `Rights::SAME` (the source's, narrowed to what a File may carry), or a subset of `have` that a File may carry (`Rights::FILE`).
+fn file_rights(have: Rights, want: u64) -> Result<Rights, Status> {
     let want = u32::try_from(want).map_err(|_| Status::InvalidArgs)?;
     let want = Rights(want);
     if want == Rights::SAME {
-        return Ok(have);
+        return Ok(Rights(have.0 & Rights::FILE.0));
     }
-    if !want.is_valid_for(VmoRights::MASK.bits()) {
+    // (a bit no File has, COMMIT, RESIZE, WAIT and the rest, is INVALID_ARGS, before the source handle is looked at again)
+    if want.0 & !Rights::FILE.0 != 0 {
         return Err(Status::InvalidArgs);
     }
     if !want.is_subset_of(have) {
@@ -552,10 +569,10 @@ fn view_rights(have: Rights, want: u64) -> Result<Rights, Status> {
     Ok(want)
 }
 
-/// The view's reference on the VMO and its place in the file's counts, in one section of the VMO's family (the file's record is made there if the VMO has none, with a node made before the section:
+/// The File's reference on the VMO and its place in the file's counts, in one section of the VMO's family (the file's record is made there if the VMO has none, with a node made before the section:
 /// STR18; NO_MEMORY changes nothing); the object of the file's maker, if it has one. A frame of its own (KT13).
 #[inline(never)]
-fn view_counted<M: PhysMem>(
+fn file_counted<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     vmo: VmoRef,
     flags: u8,
@@ -568,8 +585,8 @@ fn view_counted<M: PhysMem>(
         return Err(Status::BadHandle);
     }
     let hold = Hold {
-        exec: flags & ipc::vmo_obj::EXEC != 0,
-        write: flags & ipc::vmo_obj::WRITE != 0,
+        exec: flags & ipc::file_obj::EXEC != 0,
+        write: flags & ipc::file_obj::WRITE != 0,
     };
     match f.vmos.file_rec_ensure(vmo.id, &mut node) {
         Ok(_) => {}
@@ -589,15 +606,15 @@ fn view_counted<M: PhysMem>(
     Ok(server)
 }
 
-/// A view whose object could not be made: its reference and its place in the counts go back. A frame of its own (KT13).
+/// A File whose object could not be made: its reference and its place in the counts go back. A frame of its own (KT13).
 #[inline(never)]
-fn view_undo<M: PhysMem>(mem: &mut dyn MemAccess<M>, vmo: VmoRef, flags: u8) {
+fn file_undo<M: PhysMem>(mem: &mut dyn MemAccess<M>, vmo: VmoRef, flags: u8) {
     let f = mem.fam(vmo);
     f.vmos.file_out_drop(
         vmo.id,
         Hold {
-            exec: flags & ipc::vmo_obj::EXEC != 0,
-            write: flags & ipc::vmo_obj::WRITE != 0,
+            exec: flags & ipc::file_obj::EXEC != 0,
+            write: flags & ipc::file_obj::WRITE != 0,
         },
     );
     let _ = f.vmos.release(f.mm, f.jobs, vmo.id);

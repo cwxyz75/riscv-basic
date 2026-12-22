@@ -147,6 +147,7 @@ fn build<M: PhysMem, X: Machine>(
     match checked(h, topic, c, &mut w)? {
         Target::Done => {}
         Target::Vmo(id) => vmo(id, c, &mut w)?,
+        Target::File(id, flags) => file(id, flags, c, &mut w)?,
         Target::Stream(st) => stream(st, c, &mut w)?,
         Target::Job(id) => job(id, c, &mut w)?,
     }
@@ -168,6 +169,7 @@ fn checked<M: PhysMem, X: Machine>(
                 (topic, &*obj),
                 (info::HANDLE_BASIC, _)
                     | (info::VMO, KObj::Vmo(..))
+                    | (info::FILE, KObj::File(..))
                     | (info::PROCESS, KObj::Process(_))
                     | (info::THREAD, KObj::Thread(_))
                     | (info::JOB, KObj::Job(_))
@@ -236,6 +238,7 @@ fn checked<M: PhysMem, X: Machine>(
                 Ok(Target::Done)
             }
             KObj::Vmo(id, _) => Ok(Target::Vmo(*id)),
+            KObj::File(id, f) => Ok(Target::File(*id, *f)),
             KObj::Stream(st) => Ok(Target::Stream(*st)),
             KObj::Job(j) => Ok(Target::Job(j.id)),
             // (not reached: `kind_fits` above)
@@ -248,6 +251,8 @@ fn checked<M: PhysMem, X: Machine>(
 enum Target {
     Done,
     Vmo(VmoRef),
+    /// A File: the VMO and the object's flags (`file_obj`).
+    File(VmoRef, u8),
     Stream(ipc::StreamObj),
     Job(JobId),
 }
@@ -285,7 +290,32 @@ fn vmo<M: PhysMem, X: Machine>(
     Ok(())
 }
 
-/// The STREAM topic (`abi::info::StreamInfo`): the stream's flags and seek offset and its VMO's content size, read in one section of the VMO's family.
+/// The FILE topic (`abi::info::FileInfo`, STR20): the object's flags, and what the store keeps of the file (each a field of its record: no walk). The content size is the file's end as a read request and a mapping see it
+/// (`Vmos::file_extent`: a pager's VMO made without FILE ends at the VMO's size, until STR22).
+#[inline(never)]
+fn file<M: PhysMem, X: Machine>(
+    id: VmoRef,
+    flags: u8,
+    c: &mut InfoCtx<'_, M, X>,
+    w: &mut Words<'_>,
+) -> Result<(), Status> {
+    let vmos = c.mem.fam(id).vmos;
+    let (content, modified) = vmos.file_extent(id.id).ok_or(Status::BadHandle)?;
+    w.push(if flags & ipc::file_obj::COPY != 0 {
+        info::file_flags::COPY
+    } else {
+        0
+    });
+    w.push(content);
+    w.push(modified);
+    let (outside, exec_out, write_out) = vmos.file_counts(id.id).unwrap_or((0, 0, 0));
+    w.push(u64::from(outside));
+    w.push(u64::from(exec_out));
+    w.push(u64::from(write_out));
+    Ok(())
+}
+
+/// The STREAM topic (`abi::info::StreamInfo`): the stream's flags and seek offset and its VMO's content size, read in one section of the VMO's family, and which side it is on (STR20).
 #[inline(never)]
 fn stream<M: PhysMem, X: Machine>(
     st: ipc::StreamObj,
@@ -301,6 +331,11 @@ fn stream<M: PhysMem, X: Machine>(
     w.push(u64::from(flags));
     w.push(seek);
     w.push(content);
+    w.push(if st.file {
+        info::stream_side::FILE
+    } else {
+        info::stream_side::VMO
+    });
     Ok(())
 }
 

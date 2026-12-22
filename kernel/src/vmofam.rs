@@ -1681,8 +1681,8 @@ pub fn release_vmo(id: VmoRef) {
     let _ = f.vmos.release(f.mm, f.jobs, id.id);
 }
 
-/// Let the reference of a VMO object with `flags` (`ipc::vmo_obj`) go, **in the section that ends what the object counted** (STR7): a view's share of the file's `outside`, `exec_out` and
-/// `write_out` falls before the call that closed it returns, and the maker's object (SERVER) leaves the file without one. A frame of its own (KT13).
+/// Let the reference of a VMO or File object with `flags` (`ipc::vmo_obj`, `ipc::file_obj`: disjoint bits) go, **in the section that ends what the object counted** (STR7, STR20): a File's share of the file's `outside`,
+/// `exec_out` and `write_out` falls before the call that closed it returns, and the maker's object (SERVER) leaves the file without one. A frame of its own (KT13).
 #[inline(never)]
 pub fn release_vmo_object(id: VmoRef, flags: u8, obj: Option<kcore::object::ObjId>) {
     let mut mem = Session::call();
@@ -1690,12 +1690,12 @@ pub fn release_vmo_object(id: VmoRef, flags: u8, obj: Option<kcore::object::ObjI
     if flags & ipc::vmo_obj::SERVER != 0 {
         f.vmos.file_unclaim(id.id, obj);
     }
-    if flags & ipc::vmo_obj::VIEW != 0 {
+    if flags & ipc::file_obj::COUNTED != 0 {
         f.vmos.file_out_drop(
             id.id,
             Hold {
-                exec: flags & ipc::vmo_obj::EXEC != 0,
-                write: flags & ipc::vmo_obj::WRITE != 0,
+                exec: flags & ipc::file_obj::EXEC != 0,
+                write: flags & ipc::file_obj::WRITE != 0,
             },
         );
     }

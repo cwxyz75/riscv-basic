@@ -28,7 +28,7 @@ pub(super) fn process_call(n: usize, a: [u64; 6], cx: Option<&mut super::call::C
 #[inline(never)]
 fn mem_process_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Reply {
     match n {
-        nr::RESOURCE_SWAP | nr::PROCESS_SYNC_ICACHE | nr::VMO_CREATE_CHILD => {
+        nr::RESOURCE_SWAP | nr::PROCESS_SYNC_ICACHE | nr::VMO_CREATE_CHILD | nr::FILE_COPY => {
             mem_table_call(cx, n, a)
         }
         nr::PROCESS_MAP | nr::PROCESS_CLONE_REGION => process_map_call(cx, n, a),
@@ -1556,7 +1556,7 @@ fn mem_table_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Reply 
 #[inline(never)]
 fn mem_table_run(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> (Reply, bool) {
     // (`resource_swap` holds it too: the paying job's handle is looked up and charged in one hold, so no close of it frees the job between, OMM3)
-    let inserts = matches!(n, nr::VMO_CREATE_CHILD | nr::RESOURCE_SWAP);
+    let inserts = matches!(n, nr::VMO_CREATE_CHILD | nr::FILE_COPY | nr::RESOURCE_SWAP);
     let mut walk = None;
     let (r, stale) = call_section(cx, (inserts, Sp::Call(n, &a)), |c| {
         let r = ksys::mem_call(n, a, c).unwrap_or_else(|| bad(Status::BadSyscall));
@@ -1807,13 +1807,13 @@ pub(super) fn vmo_create_maker_call(cx: &mut super::call::CallCx, a: [u64; 6]) -
     Ok((Some(made.0), None))
 }
 
-/// `vmo_create_view(vmo, rights, job) -> view` (STR7, OD396), with no `OBJ0` (OMM3): the view's place in the file's counts and its reference in one section of the VMO's family, then its object and
+/// `file_create(vmo, rights, job) -> file` (STR7, OD396; STR20), with no `OBJ0` (OMM3): the File's place in the file's counts and its reference in one section of the VMO's family, then its object and
 /// handle in one section of the caller's `HT` (nothing made on an error), then the maker's level settled under its `OBJ`. A frame of its own (KT13).
 #[inline(never)]
-pub(super) fn vmo_create_view_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
+pub(super) fn file_create_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
     let made = call_section(cx, (true, Sp::None), |c| {
         let handles = c.handles.ok_or(Status::BadState)?;
-        ksys::stream::create_view_in(&mut c.objs, (handles, c.job), &mut *c.mem, &a)
+        ksys::stream::create_file_in(&mut c.objs, (handles, c.job), &mut *c.mem, &a)
     })
     .map_err(|e| (e, None, None))?;
     Ok((Some(made.0), None))

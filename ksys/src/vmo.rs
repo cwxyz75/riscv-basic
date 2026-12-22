@@ -725,12 +725,12 @@ pub fn commit_right(vmos: &kcore::aspace::Vmos, id: u64) -> Option<Rights> {
 fn vmo_rw<M: PhysMem>(n: usize, a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     let writing = n == nr::VMO_WRITE;
     let need = if writing { Rights::WRITE } else { Rights::READ };
-    let (id, flags) = match ipc::vmo_flags_of(&c.objs, &c.handles, Handle(a[0]), need) {
+    // (STR20: a File is no VMO: WRONG_TYPE)
+    let id = match ipc::vmo_of(&c.objs, &c.handles, Handle(a[0]), need) {
         Ok(x) => x,
         Err(e) => return fail(e),
     };
-    let view = flags & ipc::vmo_obj::VIEW != 0;
-    vmo_rw_view(writing, c.aspace, &mut *c.mem, (id, c.job, view), *a)
+    vmo_rw_resolved(writing, c.aspace, &mut *c.mem, (id, c.job), *a)
 }
 
 /// The most parent links `debug_stat` 396 counts.
@@ -813,19 +813,8 @@ pub fn vmo_rw_resolved<M: PhysMem>(
     (id, job): (VmoRef, JobId),
     a: [u64; 6],
 ) -> Reply {
-    vmo_rw_view(writing, aspace, mem, (id, job, false), a)
-}
-
-/// [`vmo_rw_resolved`] for a handle that may name a **view** (STR4): a `vmo_write` through a view of a VMO made with `TRAP_DIRTY` waits for the server's grant of each page it dirties (the write is
-/// refused with `refuse()` and its need posted, then made again, as a page nobody has supplied is; a refused grant is the call's status). Through the server's own object it needs none.
-pub fn vmo_rw_view<M: PhysMem>(
-    writing: bool,
-    aspace: &mut dyn kcore::usercopy::SpaceAt,
-    mem: &mut dyn MemAccess<M>,
-    (id, job, view): (VmoRef, JobId, bool),
-    a: [u64; 6],
-) -> Reply {
-    match vmo_rw_in(writing, (aspace, mem), (id, job, view), &a) {
+    // (STR20: a `vmo_write` is the holder's own memory, never a File's: it waits for no grant. What a client writes of a file goes through a stream or a mapping)
+    match vmo_rw_in(writing, (aspace, mem), (id, job), &a) {
         Ok(()) => Ok((None, None)),
         Err(e) => fail(e),
     }
@@ -869,7 +858,7 @@ fn rw_range<M: PhysMem>(
 fn vmo_rw_in<M: PhysMem>(
     writing: bool,
     (aspace, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
-    (id, job, view): (VmoRef, JobId, bool),
+    (id, job): (VmoRef, JobId),
     a: &[u64; 6],
 ) -> Result<(), Status> {
     let (offset, buf, len) = (a[1], a[2], a[3]);
@@ -877,7 +866,7 @@ fn vmo_rw_in<M: PhysMem>(
     if writing {
         let data = copy_from_user_in(aspace, mem, buf, len)?;
         write_claim(mem, id, job)?;
-        vmo_write_bytes(mem, id, offset, &data, (view, job))
+        vmo_write_bytes(mem, id, offset, &data, job)
     } else {
         vmo_read_out((aspace, mem), id, (offset, buf, len))
     }
@@ -910,13 +899,11 @@ fn vmo_write_bytes<M: PhysMem>(
     id: VmoRef,
     offset: u64,
     data: &[u8],
-    (view, job): (bool, JobId),
+    job: JobId,
 ) -> Result<(), Status> {
     // (the plan of the write is sliced, VID4: a slice that spends its budget ends the section, and the next opens by the VmoRef; the apply is one section, and its effect is
     // what an unsliced write at that moment would have done)
     let mut at = kcore::aspace::PlanAt::NEW;
-    // (STR4: through a view of a trapped VMO the apply finds each page dirty or granted, or refuses with the need of the grant)
-    at.set_trap(view);
     // (STR5: the caller's job pays for the pages of a pager's VMO the write makes dirty)
     at.set_actor(job);
     loop {

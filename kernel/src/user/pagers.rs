@@ -225,7 +225,7 @@ pub(crate) fn read_request_first_step(addr: usize) {
     }
 }
 
-/// The last handle of a read request went and its object is destroyed: the close of AR1, and the end of what a request made from a view counted in the file's `outside` (STR7: read
+/// The last handle of a read request went and its object is destroyed: the close of AR1, and the end of what a request made from a File counted in the file's `outside` (STR7: read
 /// **before** the close, while the record is alive: after it a step may free it). No lock held. A frame of its own (KT13).
 #[inline(never)]
 pub(crate) fn read_request_closed(addr: usize) {

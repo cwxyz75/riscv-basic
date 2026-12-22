@@ -2886,8 +2886,9 @@ fn resolve_map_args(
         ipc::KObj::Process(p) => Some(p.pid),
         _ => None,
     })?;
+    // (STR20: a VMO or a File; a File's rights are numbered as a VMO's, so `VmoRights::MAP` and `EXECUTE` below are its MAP and EXECUTE)
     let (ve, vid) = ipc::resolve_with(objs, caller, vh, None, Rights::NONE, |o| match o {
-        ipc::KObj::Vmo(id, _) => Some(*id),
+        ipc::KObj::Vmo(id, _) | ipc::KObj::File(id, _) => Some(*id),
         _ => None,
     })?;
     let tpid = tpid.ok_or(Status::WrongType)?;
@@ -2936,6 +2937,7 @@ pub fn is_mem_call(n: usize) -> bool {
             | nr::PROCESS_MAP_INFO
             | nr::PROCESS_SYNC_ICACHE
             | nr::VMO_CREATE_CHILD
+            | nr::FILE_COPY
             | nr::VMO_SEAL
             | nr::VMO_DECOMMIT
             | nr::VMO_SET_SIZE
@@ -3003,7 +3005,7 @@ fn mem_call_in<M: PhysMem, X: Machine>(
     c.end();
     let r = match n {
         nr::PROCESS_MAP => process_map(a, c, prebuilt),
-        nr::VMO_CREATE_CHILD => vmo_create_child(a, c),
+        nr::VMO_CREATE_CHILD | nr::FILE_COPY => vmo_create_child(n, a, c),
         nr::PROCESS_CLONE_REGION => process_clone_region(a, c, prebuilt),
         nr::PROCESS_MAP_INFO => process_map_info(a, c),
         nr::PROCESS_SYNC_ICACHE => process_sync_icache(a, c),
@@ -3227,8 +3229,9 @@ fn map_koid(
         .ok()
         .and_then(|r| objs.koid(r.id))
         .unwrap_or(0);
-    let viewed = ipc::vmo_flags_of(objs, handles, Handle(a[1]), Rights::NONE)
-        .is_ok_and(|(_, f)| f & ipc::vmo_obj::VIEW != 0);
+    // (STR7, STR20: a mapping made through a File that `file_create` made is counted in the file's `outside`; a private copy's own mappings are not counted in its file)
+    let viewed =
+        ipc::vmo_or_file_of(objs, handles, Handle(a[1]), Rights::NONE).is_ok_and(|h| h.counted());
     MapObj { koid, viewed }
 }
 
@@ -3492,6 +3495,18 @@ fn child_mode_of(flags: u64) -> Result<(kcore::aspace::ChildMode, bool), Status>
     }
 }
 
+/// The `flags` of `file_copy` (STR20): none, or WRITABLE; the mode is PRIVATE and whether the copy is writable whatever the File handle's WRITE. INVALID_ARGS for any other bit.
+#[inline(never)]
+fn file_copy_mode(flags: u64) -> Result<(kcore::aspace::ChildMode, bool), Status> {
+    if flags & !abi::file_copy_flags::WRITABLE != 0 {
+        return Err(Status::InvalidArgs);
+    }
+    Ok((
+        kcore::aspace::ChildMode::Private,
+        flags & abi::file_copy_flags::WRITABLE != 0,
+    ))
+}
+
 /// The prepare step of `vmo_create_child`: the child's record and its charge, the source untouched (a frame of its own: KT13).
 #[inline(never)]
 fn child_prepare<M: PhysMem, X: Machine>(
@@ -3527,16 +3542,23 @@ fn child_prepare<M: PhysMem, X: Machine>(
     Ok(child)
 }
 
-/// `proc_call`'s `nr::VMO_CREATE_CHILD` (a frame of its own: KT13).
+/// `proc_call`'s `nr::VMO_CREATE_CHILD` and `nr::FILE_COPY` (a frame of its own: KT13). The two are one call over two kinds (STR20): `vmo_create_child` makes a child of a **VMO** (never of one with a pager, or one above it) and
+/// answers a VMO; `file_copy` makes a private copy of a **File** and answers a File.
 #[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
 // INVARIANT: vaddr + length and offset + length were checked with checked_add against the user limit and the VMO's size; room in the handle table was checked before the insert of another view of the process
 #[inline(never)]
 fn vmo_create_child<M: PhysMem, X: Machine>(
+    n: usize,
     a: &[u64; 6],
     c: &mut CallCtx<'_, M, X>,
 ) -> Result<(Option<u64>, Option<u64>), Status> {
     let (offset, bytes, job_handle, flags) = (a[1], a[2], a[3], a[4]);
-    let (mode, force_writable) = child_mode_of(flags)?;
+    let file = n == nr::FILE_COPY;
+    let (mode, force_writable) = if file {
+        file_copy_mode(flags)?
+    } else {
+        child_mode_of(flags)?
+    };
     // (STR18: the offset is whole pages; the length need not be: the child has `ceil(bytes / 4096)` pages and its content size is `bytes`)
     if !offset.is_multiple_of(4096) || bytes == 0 {
         return Err(Status::InvalidArgs);
@@ -3547,15 +3569,25 @@ fn vmo_create_child<M: PhysMem, X: Machine>(
         c.procs,
         &mut *c.mem,
         (a[0], job_handle),
-        mode,
+        (mode, file),
     )?;
     // (OD235 (2): PRIVATE with WRITABLE is a private copy that can be written whatever the source handle's WRITE, charged its whole size now, as NT's
     // `FILE_MAP_COPY` commits a copy-on-write view of a section opened for read; its writes copy into it and never reach the source: COW1)
-    let writable = writable || force_writable;
+    // (STR20: a copy is writable only when WRITABLE asks, whatever the File handle's WRITE: the flag is the whole answer)
+    let writable = if file {
+        force_writable
+    } else {
+        writable || force_writable
+    };
     // everything that can fail comes before the source changes: the handle's room, the quota, the bookkeeping (a child is of its source's family)
     let uid = child_uid_room(&mut *c.mem, id, mode)?;
-    child_finish(c, (id, payer, uid), (offset, bytes), (mode, writable, a[0]))
-        .map(|handle| (Some(handle), None))
+    child_finish(
+        c,
+        (id, payer, uid),
+        (offset, bytes),
+        (mode, writable, (a[0], file)),
+    )
+    .map(|handle| (Some(handle), None))
 }
 
 /// The child's uid (and a SNAPSHOT's hidden node's after it), taken before any section (`MemAccess::uids`, CNT1), and the room for two VMOs in the source's
@@ -3581,7 +3613,7 @@ fn child_finish<M: PhysMem, X: Machine>(
     c: &mut CallCtx<'_, M, X>,
     (id, payer, uid): (kcore::aspace::VmoRef, kcore::job::Payer, u64),
     (offset, bytes): (u64, u64),
-    (mode, writable, source): (kcore::aspace::ChildMode, bool, u64),
+    (mode, writable, source): (kcore::aspace::ChildMode, bool, (u64, bool)),
 ) -> Result<u64, Status> {
     let job = payer.job();
     // (OD213 (9): a child made from a handle without WRITE is never writable, and is not charged its size, unless PRIVATE | WRITABLE asked for
@@ -3611,8 +3643,9 @@ fn child_finish<M: PhysMem, X: Machine>(
 /// was never in the source, loses it too when its job's code-creation policy says it may not make executable memory, `abi::deny::MAKE_EXEC`; a read-only child can
 /// hold only the source's bytes, which receiving does not change). A frame of its own (KT13).
 #[inline(never)]
-fn child_rights(src: Rights, writable: bool, may_make_exec: bool) -> Rights {
-    let mut rights = Rights::VMO.0;
+fn child_rights(src: Rights, (writable, file): (bool, bool), may_make_exec: bool) -> Rights {
+    // (STR20: a private copy of a File is a File: its rights are a File's, never COMMIT or RESIZE)
+    let mut rights = if file { Rights::FILE.0 } else { Rights::VMO.0 };
     if !writable {
         rights &= !(Rights::WRITE.0 | VmoRights::COMMIT.bits() | VmoRights::RESIZE.bits());
     }
@@ -3633,7 +3666,7 @@ fn child_publish<M: PhysMem, X: Machine>(
     payer: kcore::job::Payer,
     child: kcore::aspace::VmoRef,
     (id, first, pages): (kcore::aspace::VmoRef, u64, u64),
-    (mode, writable, source): (kcore::aspace::ChildMode, bool, u64),
+    (mode, writable, (source, file)): (kcore::aspace::ChildMode, bool, (u64, bool)),
 ) -> Result<u64, Status> {
     let CallCtx {
         objs, handles, mem, ..
@@ -3642,14 +3675,14 @@ fn child_publish<M: PhysMem, X: Machine>(
     let may_make_exec = mem.ledger().at(|j| j.may_make_exec(payer.job()));
     let rights = child_rights(
         ipc::resolve_entry(caller, Handle(source), Rights::NONE).map_or(Rights::NONE, |e| e.rights),
-        writable,
+        (writable, file),
         may_make_exec,
     );
     // (the object is made with the family's section ended (OSP4 part 2: `OBJ` before `VMO` and the ledger's gate), and its handle published only once the
     // child is attached: nothing reaches the child before)
-    let obj = child_object(objs, caller.held_mut(), &mut **mem, payer, (id, child))?;
-    // (STR7: a PRIVATE child made from a view is a holder outside the file's maker, until its last reference goes)
-    let viewed = source_is_view(objs, caller, source, rights);
+    let obj = child_object(objs, caller.held_mut(), &mut **mem, payer, (child, file))?;
+    // (STR7, STR20: a private copy made from a File that `file_create` made is a holder outside the file's maker, until its last reference goes)
+    let viewed = source_is_counted(objs, caller, source, rights);
     child_attach_in(
         &mut **mem,
         objs,
@@ -3665,21 +3698,21 @@ fn child_publish<M: PhysMem, X: Machine>(
     Ok(handle.0)
 }
 
-/// Whether handle `source` names a view (STR7), and if it does, whether the child made from it (its handle's `rights`) can execute. A frame of its own (KT13).
+/// Whether handle `source` names a File that `file_create` made (STR7, STR20), and if it does, whether the copy made from it (its handle's `rights`) can execute. A frame of its own (KT13).
 #[inline(never)]
-fn source_is_view(
+fn source_is_counted(
     objs: &Kobjs,
     handles: &klock::htcell::HtCell,
     source: u64,
     rights: Rights,
 ) -> Option<bool> {
-    ipc::vmo_flags_of(
+    ipc::vmo_or_file_of(
         objs.registry_for_call(),
         handles,
         Handle(source),
         Rights::NONE,
     )
-    .is_ok_and(|(_, f)| f & ipc::vmo_obj::VIEW != 0)
+    .is_ok_and(|h| h.counted())
     .then_some(rights.has(VmoRights::EXECUTE))
 }
 
@@ -3757,15 +3790,17 @@ fn child_object<M: PhysMem>(
     table: &mut kcore::handle::HandleTable,
     mem: &mut dyn MemAccess<M>,
     payer: kcore::job::Payer,
-    (_id, child): (kcore::aspace::VmoRef, kcore::aspace::VmoRef),
+    (child, file): (kcore::aspace::VmoRef, bool),
 ) -> Result<kcore::object::ObjId, Status> {
     mem.end();
-    match ipc::vmo_object_make(
-        objs,
-        table,
-        child,
-        &mut ipc::Quota::new(mem.ledger(), payer),
-    ) {
+    let mut quota = ipc::Quota::new(mem.ledger(), payer);
+    // (STR20: a private copy of a File is a File; a child of a VMO is a VMO)
+    let made = if file {
+        ipc::file_object_make(objs, table, (child, ipc::file_obj::COPY), &mut quota)
+    } else {
+        ipc::vmo_object_make(objs, table, child, &mut quota)
+    };
+    match made {
         Ok(o) => Ok(o),
         Err(x) => {
             // (a prepared child holds no reference on its source: the source may be gone, the child is what is released)
@@ -3825,6 +3860,42 @@ fn vmo_seal_all<M: PhysMem, X: Machine>(c: &mut impl AsCall<M, X>, a: [u64; 6]) 
     Ok((None, None))
 }
 
+/// [`child_source`]'s source: `vmo_create_child` takes a VMO and `file_copy` a File, and the other kind is WRONG_TYPE (STR20). No handle of type VMO names memory with a pager above it: a VMO with a pager, or one
+/// above it, is copied by a File, which the server makes first. A frame of its own (KT13).
+#[inline(never)]
+fn child_resolve<M: PhysMem>(
+    objs: &kcore::object::Registry<kcore::ipc::KObj>,
+    caller: &klock::htcell::HtCell,
+    mem: &mut dyn MemAccess<M>,
+    (vh, file): (u64, bool),
+) -> Result<kcore::aspace::VmoRef, Status> {
+    if file {
+        return Ok(ipc::file_object_of(objs, caller, Handle(vh), Rights::READ)?.vmo);
+    }
+    let id = ipc::vmo_of(objs, caller, Handle(vh), Rights::READ)?;
+    let reaches = mem.fam(id).vmos.pager_in_chain(id.id);
+    mem.end();
+    if reaches {
+        return Err(Status::NotSupported);
+    }
+    Ok(id)
+}
+
+/// A SNAPSHOT's source is in the job the child is charged to, and no process of another job maps it (V1). A frame of its own (KT13).
+#[inline(never)]
+fn snapshot_source_check<M: PhysMem>(
+    procs: &dyn crate::Procs,
+    mem: &mut dyn MemAccess<M>,
+    (id, job): (kcore::aspace::VmoRef, JobId),
+) -> Result<(), Status> {
+    let vmos = &mut *mem.fam(id).vmos;
+    let vmo_job = vmos.job_of(id.id).ok_or(Status::BadHandle)?;
+    if vmo_job != job {
+        return Err(Status::AccessDenied);
+    }
+    stranger_verdict(procs, vmos, id, (0, u64::MAX), vmo_job)
+}
+
 /// `vmo_create_child`'s source VMO (READ) and the job the child is charged to (MANAGE; the caller's own for handle 0), with the caller's job and
 /// whether the source handle has WRITE (a child made from a handle without it is read-only, OD213 (9)). A
 /// SNAPSHOT's pages never change payer (COW2), and are refused while a process of another job maps the source (V1: that mapping was made on the
@@ -3836,19 +3907,14 @@ fn child_source<M: PhysMem>(
     procs: &dyn crate::Procs,
     mem: &mut dyn MemAccess<M>,
     (vh, job_handle): (u64, u64),
-    mode: kcore::aspace::ChildMode,
+    (mode, file): (kcore::aspace::ChildMode, bool),
 ) -> Result<(kcore::aspace::VmoRef, kcore::job::Payer, bool), Status> {
     let caller = handles.ok_or(Status::BadState)?;
-    let id = ipc::vmo_of(objs, caller, Handle(vh), Rights::READ)?;
+    let id = child_resolve(objs, caller, mem, (vh, file))?;
     let writable = ipc::resolve_entry(caller, Handle(vh), Rights::WRITE).is_ok();
     let job = ipc::payer_of(objs, caller, own_job, job_handle)?;
     if mode == kcore::aspace::ChildMode::Snapshot {
-        let vmos = &mut *mem.fam(id).vmos;
-        let vmo_job = vmos.job_of(id.id).ok_or(Status::BadHandle)?;
-        if vmo_job != job {
-            return Err(Status::AccessDenied);
-        }
-        stranger_verdict(procs, vmos, id, (0, u64::MAX), vmo_job)?;
+        snapshot_source_check(procs, mem, (id, job))?;
     }
     // (AC4: the job's creation policy, at the charge: the child's memory and its object are charged to the job the call names, the object through the payer, T329)
     let payer = mem

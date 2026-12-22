@@ -1527,7 +1527,7 @@ fn a_files_outside_counts_equal_a_recount_of_its_holders() {
                 queued <= room,
                 "{ctx}: {queued} notes queued, room for {room}"
             );
-            // (an add that raises the count from 0 settles the maker's level, as `vmo_create_view` does)
+            // (an add that raises the count from 0 settles the maker's level, as `file_create` does)
             if before == 0 && out > 0 && maker.is_some() {
                 kcore::holders::settle(&mut flags, || Some(out), false);
             }

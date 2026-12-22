@@ -21,9 +21,10 @@ pub struct VmoSource {
 }
 
 impl VmoSource {
-    /// The `len` bytes of `vmo` from `offset`; `None` if they are not inside the VMO (or the VMO cannot be asked its size).
+    /// The `len` bytes of `vmo` from `offset`; `None` if they are not inside the VMO or File (or it cannot be asked its size: `sys::bytes_held`, STR20). The extent check takes either; the reads below are `vmo_read`s,
+    /// which are a VMO's (a File's image is read with read requests: `Load`, the launcher's).
     pub fn new(vmo: u64, offset: u64, len: u64) -> Option<VmoSource> {
-        let size = sys::vmo_size(vmo);
+        let size = sys::bytes_held(vmo);
         if size.status != 0 || offset.checked_add(len)? > size.a1 as u64 {
             return None;
         }
@@ -463,7 +464,7 @@ impl Load {
             Err(e)
         };
         // (as `VmoSource::new`: the extent must be inside the VMO)
-        let size = sys::vmo_size(image.vmo);
+        let size = sys::bytes_held(image.vmo);
         if size.status != 0
             || image
                 .offset

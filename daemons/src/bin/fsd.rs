@@ -103,8 +103,7 @@ const FULL_CHANNEL: u32 = 128;
 const AHEAD_BLOCKS: u64 = 32;
 /// The pages the page cache supplies ahead of a file read in order.
 const AHEAD_PAGES: u64 = 16;
-/// The rights of the handle `GetVmo` gives a read-only connection: read and map the file's pages, pass the handle on. Never COMMIT or RESIZE (a
-/// pager's handle has RESIZE and the server keeps its own).
+/// The rights of the File `GetVmo` gives a read-only connection: read and map the file's pages, pass the handle on. A File never has COMMIT or RESIZE (STR20).
 const FILE_VMO_RIGHTS: u32 = Rights::READ.0
     | VmoRights::MAP.bits()
     | Rights::DUPLICATE.0
@@ -828,12 +827,17 @@ impl Volume {
             .ok_or(Status::BadState.code())
     }
 
-    /// A handle to `node`'s VMO with `rights`; with WRITE among them the cache looks at its pages at every writeback.
-    fn give_vmo(&mut self, node: NodeId, vmo: u64, rights: u32) -> Result<u64, i32> {
+    /// A handle to `node`'s VMO with `rights`; with WRITE among them the cache looks at its pages at every writeback. `file`: a **File** over the VMO (`GetVmo`, STR20: what a client holds of a file's VMO is a File, and fsd keeps
+    /// the VMO); otherwise a duplicate (`DataVmo`, which `rt::direct` reads and writes by handle until STR11 deletes it).
+    fn give_vmo(&mut self, node: NodeId, vmo: u64, rights: u32, file: bool) -> Result<u64, i32> {
         if rights & Rights::WRITE.0 != 0 {
             self.cache.set_writable(node);
         }
-        let d = sys::handle_duplicate(vmo, rights);
+        let d = if file {
+            sys::file_create(vmo, u64::from(rights), 0)
+        } else {
+            sys::handle_duplicate(vmo, rights)
+        };
         if d.status != 0 {
             return Err(d.status);
         }
@@ -856,7 +860,7 @@ impl Volume {
         } else {
             FILE_VMO_RIGHTS
         };
-        self.give_vmo(node, vmo, rights)
+        self.give_vmo(node, vmo, rights, true)
     }
 
     /// `DataVmo` on the connection with state `c`: `which` 0 the file's VMO (never mapped by its holder), 1 the state page. The connection is counted as a
@@ -898,7 +902,7 @@ impl Volume {
                 if store {
                     rights |= Rights::WRITE.0;
                 }
-                self.give_vmo(node, vmo, rights)
+                self.give_vmo(node, vmo, rights, false)
             }
             _ => {
                 let d = sys::handle_duplicate(

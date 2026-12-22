@@ -367,15 +367,19 @@ fn aging_and_dropping_reach_every_mapping_of_a_page_including_a_private_childs()
             mem: &mut w.fams.access(&mut w.mm, &mut w.jobs),
             machine: &mut w.tlb,
         };
-        proc_call(
-            nr::VMO_CREATE_CHILD,
-            [vh, 0, 64 * 4096, 0, abi::child_flags::PRIVATE, 0],
-            &mut c,
+        // (STR20: a private copy is of a File over the pager's VMO)
+        let file = ksys::stream::create_file_in(
+            &mut c.objs,
+            (&c.procs.get(&1).unwrap().handles, JobId::ROOT),
+            c.mem,
+            &[vh, u64::from(Rights::SAME.0), 0, 0, 0, 0],
         )
-        .expect("handled")
-        .expect("a private child")
-        .0
-        .unwrap()
+        .expect("a File");
+        proc_call(nr::FILE_COPY, [file.0, 0, 64 * 4096, 0, 0, 0], &mut c)
+            .expect("handled")
+            .expect("a private child")
+            .0
+            .unwrap()
     };
     w.map(1, vh, VA, 64);
     w.map(2, vh, VA, 64);

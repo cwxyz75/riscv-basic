@@ -845,8 +845,8 @@ fn file_errno(st: i32, pf: u64, shared: bool, writable: bool) -> c_int {
     mem_errno(st)
 }
 
-/// A file (S11-MMAP): `GetVmo` on the descriptor's connection, then `MAP_SHARED` maps the file's VMO itself and `MAP_PRIVATE` a PRIVATE child of
-/// it (`PRIVATE | WRITABLE` when `PROT_WRITE` is asked, charged whole to the caller's job at the call; without it a read-only child of a read-only
+/// A file (S11-MMAP): `GetVmo` on the descriptor's connection (a **File**, STR20), then `MAP_SHARED` maps the File itself and `MAP_PRIVATE` a private copy of
+/// it (`file_copy`, WRITABLE when `PROT_WRITE` is asked, charged whole to the caller's job at the call; without it a read-only child of a read-only
 /// handle, which costs nothing, and the library keeps a read-only handle to the file's VMO (`src`) so an `mprotect` that adds write access can
 /// map a writable child in its place). The VMO handles are closed once the range is mapped: the mapping keeps them alive.
 ///
@@ -879,7 +879,7 @@ fn map_file(
     if !src.off.is_multiple_of(PAGE as u64) {
         return Err(19);
     }
-    let vsz = rt::sys::vmo_size(h.0);
+    let vsz = rt::sys::bytes_held(h.0);
     if vsz.status != 0 {
         return Err(19);
     }
@@ -916,12 +916,12 @@ fn map_file(
             }
             fvoff = at_file;
         } else if pf & 2 != 0 {
-            let c = rt::sys::vmo_create_child(
+            let c = rt::sys::file_copy(
                 h.0,
                 at_file,
                 avail as u64,
                 0,
-                rt::abi::child_flags::PRIVATE | rt::abi::child_flags::WRITABLE,
+                rt::abi::file_copy_flags::WRITABLE,
             );
             if c.status != 0 {
                 return Err(mem_errno(c.status));
@@ -948,13 +948,7 @@ fn map_file(
                 return Err(mem_errno(d.status));
             }
             keep = Own(d.a1 as u64);
-            let c = rt::sys::vmo_create_child(
-                keep.0,
-                at_file,
-                avail as u64,
-                0,
-                rt::abi::child_flags::PRIVATE,
-            );
+            let c = rt::sys::file_copy(keep.0, at_file, avail as u64, 0, 0);
             if c.status != 0 {
                 return Err(mem_errno(c.status));
             }
@@ -1173,12 +1167,12 @@ fn make_writable(maps: &mut Table, me: u64, lo: usize, hi: usize) -> Result<(), 
         let Some((mut gone, mut rel)) = cut_room(maps, a, b) else {
             return Err(12);
         };
-        let c = rt::sys::vmo_create_child(
+        let c = rt::sys::file_copy(
             p.src,
             p.off + (a - p.base) as u64,
             (b - a) as u64,
             0,
-            rt::abi::child_flags::PRIVATE | rt::abi::child_flags::WRITABLE,
+            rt::abi::file_copy_flags::WRITABLE,
         );
         if c.status != 0 {
             return Err(mem_errno(c.status));

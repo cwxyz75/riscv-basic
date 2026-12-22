@@ -405,6 +405,8 @@ mod payer {
         source: u64,
         /// A handle to a VMO that has a content size (a file), the source of `stream_create`, `vmo_create_view` and `vmo_create_maker` (STR15: it has no maker).
         pub file: u64,
+        /// A File over `file` that nothing counts (STR20).
+        pub filef: u64,
         process2: u64,
         /// A handle to process 3, in job B, made and not started, with code at `CODE` (for `process_start`).
         process3: u64,
@@ -422,7 +424,8 @@ mod payer {
         ("vmo_create", abi::deny::VMO),
         ("vmo_create_large", abi::deny::VMO),
         ("vmo_create_child", abi::deny::VMO),
-        ("vmo_create_view", abi::deny::VMO),
+        ("file_create", abi::deny::VMO),
+        ("file_copy", abi::deny::VMO),
         ("vmo_create_maker", abi::deny::VMO),
         ("stream_create", abi::deny::STREAM),
         ("vmo_create_physical", abi::deny::VMO),
@@ -548,6 +551,7 @@ mod payer {
                 pager: 0,
                 source: 0,
                 file: 0,
+                filef: 0,
                 process2: 0,
                 process3: 0,
                 windows: &WINDOWS,
@@ -596,6 +600,17 @@ mod payer {
                 &mut kcore::ipc::Kobjs::new(&r.us.shared.reg, &mut r.us.sec),
                 p.handles.held_mut(),
                 fid,
+                &mut q(&mut r.jobs, JobId::ROOT),
+            )
+            .unwrap()
+            .0;
+            // (STR20: a File over it that nothing counts, the source of `file_copy`)
+            r.vmos.retain(fid.id).unwrap();
+            r.filef = ipc::file_object_create(
+                &mut kcore::ipc::Kobjs::new(&r.us.shared.reg, &mut r.us.sec),
+                p.handles.held_mut(),
+                (fid, 0),
+                Rights::FILE,
                 &mut q(&mut r.jobs, JobId::ROOT),
             )
             .unwrap()
@@ -719,6 +734,35 @@ mod payer {
             .map_err(|e| e.0)
         }
 
+        /// A call of the process and memory calls (`ksys::proc_call`: `vmo_create_child`, `file_copy`) with process 1's context: its first result.
+        pub fn proc_n(&mut self, n: usize, a: [u64; 6]) -> Result<u64, Status> {
+            let mut held = ksys::Spaces::every(&self.us.shared.procs).unwrap();
+            let UserState {
+                shared,
+                sec: objs_sec,
+                ..
+            } = &mut self.us;
+            let ksys::Shared {
+                reg: objs_reg,
+                procs,
+                ..
+            } = &**shared;
+            let objs = kcore::ipc::Kobjs::new(objs_reg, objs_sec);
+            let mut m = kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
+            let mut c = PCtx {
+                objs,
+                procs,
+                spaces: &mut held,
+                me: 1,
+                mem: &mut m,
+                machine: &mut NoTlb,
+            };
+            match ksys::proc_call(n, a, &mut c).expect("handled") {
+                Ok((h, _)) => Ok(h.expect("a handle")),
+                Err((st, _, _)) => Err(st),
+            }
+        }
+
         /// STR15: a call of the VMO calls (`ksys::vmo_call`) with process 1's context: its first result.
         pub fn vmo_call(&mut self, n: usize, a: [u64; 6]) -> Result<u64, Status> {
             let UserState {
@@ -767,11 +811,11 @@ mod payer {
             .map(|h| h.0)
         }
 
-        /// `vmo_create_view(h, rights, 0)`: a view's handle.
+        /// `file_create(h, rights, 0)`: a File's handle.
         pub fn create_view(&mut self, h: u64, rights: u64) -> Result<u64, Status> {
             let p = self.us.shared.procs.get(&1).unwrap();
             let mut mem = kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
-            ksys::stream::create_view_in(
+            ksys::stream::create_file_in(
                 &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
                 (&p.handles, self.a),
                 &mut mem,
@@ -797,14 +841,14 @@ mod payer {
         /// The VMO, the object and the flags behind handle `h`.
         pub fn behind(&self, h: u64) -> (kcore::aspace::VmoRef, kcore::object::ObjId, u8) {
             let p = self.us.shared.procs.get(&1).unwrap();
-            let (v, o, f, _) = ipc::vmo_object_of(
+            let k = ipc::vmo_or_file_of(
                 &self.us.shared.reg,
                 &p.handles,
                 abi::Handle(h),
                 Rights::NONE,
             )
             .unwrap();
-            (v, o, f)
+            (k.vmo, k.obj, k.flags)
         }
 
         /// The object of the maker of the file behind `h`.
@@ -829,13 +873,23 @@ mod payer {
                 assert!(self.vmos.file_out_add(id.id, kcore::aspace::Hold::NONE));
             }
             self.vmos.retain(id.id).unwrap();
-            ipc::vmo_object_create_flags(
-                &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
-                p.handles.held_mut(),
-                (id, if view { ipc::vmo_obj::VIEW } else { 0 }),
-                rights,
-                &mut q(&mut self.jobs, JobId::ROOT),
-            )
+            if view {
+                ipc::file_object_create(
+                    &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
+                    p.handles.held_mut(),
+                    (id, ipc::file_obj::COUNTED),
+                    rights,
+                    &mut q(&mut self.jobs, JobId::ROOT),
+                )
+            } else {
+                ipc::vmo_object_create_flags(
+                    &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
+                    p.handles.held_mut(),
+                    (id, 0),
+                    rights,
+                    &mut q(&mut self.jobs, JobId::ROOT),
+                )
+            }
             .unwrap()
             .0
         }
@@ -1045,10 +1099,13 @@ mod payer {
                     status(ksys::vmo_call(n, a, &mut c).or_else(|| ksys::job_call(n, a, &mut c)))
                 }
                 "vmo_create_child"
+                | "file_copy"
                 | "memory_pressure_create"
                 | "resource_swap"
                 | "process_self" => {
+                    let file_h = self.filef;
                     let (n, a) = match name {
+                        "file_copy" => (nr::FILE_COPY, [file_h, 0, 4096, job, 0, 0]),
                         "vmo_create_child" => (
                             nr::VMO_CREATE_CHILD,
                             [self.source, 0, 4096, job, abi::child_flags::PRIVATE, 0],
@@ -1096,11 +1153,11 @@ mod payer {
                     )
                     .map(|_| ())
                 }
-                "vmo_create_view" => {
+                "file_create" => {
                     let p = self.us.shared.procs.get(&1).unwrap();
                     let mut mem =
                         kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
-                    ksys::stream::create_view_in(
+                    ksys::stream::create_file_in(
                         &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
                         (&p.handles, self.a),
                         &mut mem,
@@ -1421,7 +1478,7 @@ fn makes(call: &str) -> Option<Makes> {
             Kind(d::VMO)
         }
         // (STR7: a view is a second object on a file's VMO, charged as one; STR1: a stream is an object of its own kind)
-        "vmo_create_view" | "vmo_create_maker" => Kind(d::VMO),
+        "file_create" | "file_copy" | "vmo_create_maker" => Kind(d::VMO),
         "stream_create" => Kind(d::STREAM),
         "process_create" => Kind(d::PROCESS),
         // (AVR2: the read request is the one object that has a kind of its own and no creating call in the dispatcher's tables: the kernel's call makes it with `ksys::aread::create_in`)
@@ -1681,7 +1738,7 @@ fn every_creating_call_is_refused_by_a_job_that_denies_its_kind() {
         unknown.is_empty(),
         "calls of abi::syscall::TABLE that `makes` does not classify (a creating call needs a kind and a runner here): {unknown:?}"
     );
-    assert_eq!(creating, 26, "the creating calls");
+    assert_eq!(creating, 27, "the creating calls");
 }
 
 /// The code lines (a comment, whole or trailing, taken off) of every `.rs` file under `dirs` (relative to the workspace), by path relative to the workspace.
@@ -1960,16 +2017,16 @@ fn vmo_create_maker_claims_a_file_with_the_sources_rights_and_wait() {
         false,
     );
     let no_dup = r.other_object(file, Rights(Rights::VMO.0 & !Rights::DUPLICATE.0), false);
-    let view = r.other_object(file, Rights::VMO, true);
-    for (label, h) in [
-        ("no RESIZE", no_resize),
-        ("no DUPLICATE", no_dup),
-        ("a view", view),
-    ] {
+    let view = r.other_object(file, Rights::FILE, true);
+    for (label, h) in [("no RESIZE", no_resize), ("no DUPLICATE", no_dup)] {
         let before = ro(&r);
         assert_eq!(r.create_maker(h, 0), Err(Status::AccessDenied), "{label}");
         assert_eq!(ro(&r), before, "{label}: nothing made");
     }
+    // (STR20: a File is not a VMO: the claim of one is WRONG_TYPE, and nothing is made)
+    let before = ro(&r);
+    assert_eq!(r.create_maker(view, 0), Err(Status::WrongType), "a File");
+    assert_eq!(ro(&r), before, "a File: nothing made");
     // the job's errors come before the state's
     let plain = r.plain_vmo(1);
     let (b_plain, stale) = (r.b_plain, r.stale);
@@ -2032,8 +2089,8 @@ fn vmo_create_maker_claims_a_file_with_the_sources_rights_and_wait() {
     assert!(!r.level_of(maker));
     assert_eq!(
         r.create_maker(v, 0),
-        Err(Status::AccessDenied),
-        "a view is never a maker"
+        Err(Status::WrongType),
+        "a File is never a maker"
     );
 }
 
@@ -2102,13 +2159,12 @@ fn a_claim_that_lost_the_race_unmakes_its_object_and_changes_nothing() {
 /// can set a signal (`event_signal` is for events: WRONG_TYPE), so no one but the kernel changes it.
 #[test]
 fn a_vmo_object_raises_only_no_holders_and_no_handle_sets_a_signal() {
-    use ipc::vmo_obj::{EXEC, NO_HOLDERS, SERVER, VIEW, WRITE};
+    use ipc::vmo_obj::{NO_HOLDERS, SERVER};
     let mut r = R::new(0, 0);
     let file = r.file;
     let vr = r.behind(file).0;
     let rights = Rights(Rights::VMO.0 | Rights::WAIT.0 | Rights::SIGNAL.0);
-    for flags in 0..32u8 {
-        assert_eq!(flags & !(VIEW | EXEC | WRITE | SERVER | NO_HOLDERS), 0);
+    for flags in [0, SERVER, NO_HOLDERS, SERVER | NO_HOLDERS] {
         let h = r.object_with_flags(vr, flags, rights);
         let sig = r.signals_of(h);
         assert_eq!(
@@ -2141,16 +2197,12 @@ fn after_the_makers_death_only_a_non_view_object_can_claim_the_file() {
     r.release_unpublished(maker);
     assert_eq!(r.vmos.file_server(vr.id), None, "the file has no maker");
     assert_eq!(r.vmos.file_claimable(vr.id), Some(true));
-    // a view-flagged object (counted, as `vmo_create_view` counts it): the claim is refused and the file is untouched
-    let vh = r.other_object(file, Rights::VMO, true);
-    let view = r.behind(vh).1;
-    let before = (r.fingerprint(), r.vmos.file_counts(vr.id), r.flags_of(view));
-    assert_eq!(r.claim_object(vr, view), Err(Status::BadState));
+    // a File (counted, as `file_create` counts it) cannot be handed to the claim call at all (WRONG_TYPE): the file is untouched
+    let vh = r.other_object(file, Rights::FILE, true);
+    let before = (r.fingerprint(), r.vmos.file_counts(vr.id));
+    assert_eq!(r.create_maker(vh, 0), Err(Status::WrongType));
     assert_eq!(r.vmos.file_server(vr.id), None, "still no maker");
-    assert_eq!(
-        (r.fingerprint(), r.vmos.file_counts(vr.id), r.flags_of(view)),
-        before
-    );
+    assert_eq!((r.fingerprint(), r.vmos.file_counts(vr.id)), before);
     // a new non-view object claims it at once, reading the view's count (one holder outside: the level stays down)
     let next = r.make_unpublished(vr);
     r.claim_object(vr, next).unwrap();
@@ -2159,5 +2211,163 @@ fn after_the_makers_death_only_a_non_view_object_can_claim_the_file() {
         r.flags_of(next),
         ipc::vmo_obj::SERVER,
         "one outside: no level"
+    );
+}
+
+/// STR20: a File is taken only by the calls that name it (`process_map`, `stream_create`, `vmo_read_async`, `file_copy`); `file_create`, `vmo_create_maker` and `vmo_create_child` refuse it WRONG_TYPE and make
+/// nothing; `file_copy` refuses a VMO the same way. Every row of `SYSCALLS.md` is checked against this by `the_syscalls_table_names_the_calls_that_take_a_file` (below).
+#[test]
+fn a_file_is_taken_only_by_the_calls_that_name_it() {
+    let mut r = R::new(0, 0);
+    let (file, f) = (r.file, r.filef);
+    let before = r.fingerprint();
+    assert_eq!(
+        r.create_view(f, Rights::SAME.0.into()),
+        Err(Status::WrongType)
+    );
+    assert_eq!(r.create_maker(f, 0), Err(Status::WrongType));
+    assert_eq!(
+        r.proc_n(
+            abi::syscall::VMO_CREATE_CHILD,
+            [f, 0, 4096, 0, abi::child_flags::PRIVATE, 0]
+        ),
+        Err(Status::WrongType)
+    );
+    assert_eq!(
+        r.proc_n(abi::syscall::FILE_COPY, [file, 0, 4096, 0, 0, 0]),
+        Err(Status::WrongType),
+        "a VMO is no source of a copy"
+    );
+    assert_eq!(r.fingerprint(), before, "nothing was made by a refusal");
+    let c = r
+        .proc_n(abi::syscall::FILE_COPY, [f, 0, 4096, 0, 0, 0])
+        .unwrap();
+    assert_eq!(r.fingerprint().1, before.1 + 1, "a copy is one object");
+    let rights = r.rights_of(c);
+    assert!(
+        !rights.contains(Rights::WRITE),
+        "a copy made without WRITABLE has no WRITE: {rights:?}"
+    );
+    // a File of a File's copy is a copy again, and a File's copy never is a VMO's child
+    let cc = r
+        .proc_n(abi::syscall::FILE_COPY, [c, 0, 4096, 0, 0, 0])
+        .unwrap();
+    assert_eq!(
+        r.proc_n(
+            abi::syscall::VMO_CREATE_CHILD,
+            [cc, 0, 4096, 0, abi::child_flags::PRIVATE, 0]
+        ),
+        Err(Status::WrongType)
+    );
+}
+
+/// The documented ABI table names, for every call whose first memory argument is `vmo`, whether it is "vmo" (a VMO only) or "vmo or file" (either), and `file_copy`'s source is "file": the rows
+/// are what the dispatcher's resolvers do (`a_file_is_taken_only_by_the_calls_that_name_it` and the suite's `a_file_refuses_every_vmo_call`), so a call that began to accept a File without its row
+/// changing, or a row that claims it, fails here. Every `nr` constant named `VMO_*` or `FILE_*` must have a row.
+#[test]
+fn the_syscalls_table_names_the_calls_that_take_a_file() {
+    let doc = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../docs/reference/SYSCALLS.md"
+    ))
+    .expect("SYSCALLS.md");
+    let abi_src =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../abi/src/lib.rs"))
+            .expect("abi");
+    // the rows of the table "The functions: arguments and results": `| name | args | results | cost |`
+    let rows: Vec<(&str, &str)> = doc
+        .lines()
+        .filter(|l| l.starts_with("| ") && l.matches('|').count() >= 4)
+        .filter_map(|l| {
+            let mut c = l.split('|').skip(1);
+            Some((c.next()?.trim(), c.next()?.trim()))
+        })
+        .collect();
+    let arg0_kind = |name: &str| -> Option<String> {
+        let (_, args) = rows.iter().find(|(n, _)| *n == name)?;
+        let a = args
+            .split(", `a")
+            .map(|p| p.trim_start_matches("`a"))
+            .find(|p| p.contains(" vmo") || p.contains(" file"))?;
+        let word = a.split_once(' ')?.1;
+        let end = word.find(['(', ',']).unwrap_or(word.len());
+        Some(word[..end].trim().to_string())
+    };
+    let takes_file = ["process_map", "stream_create", "vmo_read_async"];
+    let vmo_only = [
+        "vmo_read",
+        "vmo_write",
+        "vmo_commit",
+        "vmo_decommit",
+        "vmo_set_size",
+        "vmo_set_content_size",
+        "vmo_create_child",
+        "vmo_seal",
+        "vmo_create_maker",
+        "file_create",
+        "iodomain_map",
+    ];
+    for n in takes_file {
+        assert_eq!(arg0_kind(n).as_deref(), Some("vmo or file"), "{n}");
+    }
+    for n in vmo_only {
+        assert_eq!(arg0_kind(n).as_deref(), Some("vmo"), "{n}");
+    }
+    assert_eq!(arg0_kind("file_copy").as_deref(), Some("file"), "file_copy");
+    // every call that takes a memory handle says which kind: a row whose arguments name a `vmo` or a `file` is "vmo" unless it is one of the three that take either and `file_copy`
+    for (n, _) in rows.iter().filter(|(n, _)| {
+        n.chars()
+            .all(|c| c.is_ascii_lowercase() || c == '_' || c.is_ascii_digit())
+    }) {
+        if let Some(k) = arg0_kind(n) {
+            // (a pager's call says "file VMO" or "VMO": a VMO)
+            let k = if k.ends_with("VMO") || k.ends_with("vmo") {
+                "vmo".to_string()
+            } else {
+                k
+            };
+            let want = match *n {
+                "process_map" | "stream_create" | "vmo_read_async" => "vmo or file",
+                "file_copy" => "file",
+                _ => "vmo",
+            };
+            assert_eq!(k, want, "{n}: the kind its row names");
+        }
+    }
+    // the pager calls and `swap_attach` name a VMO only
+    for n in [
+        "pager_create_vmo",
+        "pager_supply",
+        "pager_attach_grants",
+        "pager_grant",
+        "pager_revoke",
+        "pager_query_dirty",
+        "swap_attach",
+    ] {
+        assert!(rows.iter().any(|(r, _)| *r == n), "{n} has a row");
+    }
+    // every `VMO_*` and `FILE_*` number of `abi::syscall` has a row (a new call cannot forget to choose)
+    let mut seen = 0;
+    for l in abi_src.lines() {
+        let l = l.trim();
+        for p in ["VMO_", "FILE_"] {
+            if let Some((name, num)) = l.split_once(" = ") {
+                if name.starts_with(p)
+                    && name.chars().all(|c| c.is_ascii_uppercase() || c == '_')
+                    && num.trim_end_matches(',').parse::<usize>().is_ok()
+                {
+                    seen += 1;
+                    let full = name.to_ascii_lowercase();
+                    assert!(
+                        rows.iter().any(|(n, _)| *n == full),
+                        "{full} has no row in the table of SYSCALLS.md"
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        seen >= 10,
+        "the call numbers of the abi were found ({seen})"
     );
 }

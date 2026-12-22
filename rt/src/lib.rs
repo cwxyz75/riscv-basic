@@ -747,6 +747,20 @@ pub mod sys {
     pub fn vmo_record(h: u64) -> Result<abi::info::VmoInfo, Ret> {
         record(h, abi::info::VMO).map(|b| abi::info::VmoInfo::from_bytes(&b))
     }
+    /// The FILE topic (INSPECT, STR20): a File's flags, content size, time of change and holders.
+    pub fn file_record(h: u64) -> Result<abi::info::FileInfo, Ret> {
+        record(h, abi::info::FILE).map(|b| abi::info::FileInfo::from_bytes(&b))
+    }
+    /// How many bytes this **VMO or File** holds (`a1`; STR20), for code that takes either (the launcher, `rt::spawn`, libc's `mmap`): a VMO's size (whole pages), a File's content size (the file's length).
+    pub fn bytes_held(h: u64) -> Ret {
+        match vmo_record(h) {
+            Ok(r) => ok(r.size, 0),
+            Err(e) if e.status == abi::status::Status::WrongType as i32 => {
+                file_record(h).map_or_else(|e| e, |r| ok(r.content_size, 0))
+            }
+            Err(e) => e,
+        }
+    }
     /// The PROCESS topic (INSPECT).
     pub fn process_record(h: u64) -> Result<abi::info::ProcessInfo, Ret> {
         record(h, abi::info::PROCESS).map(|b| abi::info::ProcessInfo::from_bytes(&b))
@@ -903,11 +917,27 @@ pub mod sys {
             [vmo as usize, bytes as usize, 0, 0, 0, 0],
         )
     }
-    /// `vmo_create_view(vmo, rights, job) -> view` (STR7, ABI 27.3): a second object on the same VMO, its rights narrowed like a duplicate's; what the file's maker counts as held outside it. `job` 0 is the caller's own.
-    pub fn vmo_create_view(vmo: u64, rights: u64, job: u64) -> Ret {
+    /// `file_create(vmo, rights, job) -> file` (STR20, ABI 32.0; `vmo_create_view` before): a **File** over `vmo` (a VMO, never a File), its rights narrowed like a duplicate's and only READ, WRITE, EXECUTE, MAP, INSPECT, DUPLICATE and
+    /// TRANSFER; what the file's maker counts as held outside it. `job` 0 is the caller's own.
+    pub fn file_create(vmo: u64, rights: u64, job: u64) -> Ret {
         syscall(
-            VMO_CREATE_VIEW,
+            FILE_CREATE,
             [vmo as usize, rights as usize, job as usize, 0, 0, 0],
+        )
+    }
+    /// `file_copy(file, offset, bytes, job, flags) -> file` (STR20, ABI 32.0): a private copy of `bytes` bytes of a File from `offset`, itself a File, charged to `job` (0: the caller's own); `flags` is 0 or
+    /// `abi::file_copy_flags::WRITABLE`. Written through a mapping only.
+    pub fn file_copy(file: u64, offset: u64, bytes: u64, job: u64, flags: u64) -> Ret {
+        syscall(
+            FILE_COPY,
+            [
+                file as usize,
+                offset as usize,
+                bytes as usize,
+                job as usize,
+                flags as usize,
+                0,
+            ],
         )
     }
     /// `vmo_create_maker(vmo, job) -> maker` (STR15, ABI 28.0): a new object on a VMO that has a content size, made the file's maker (RESIZE and DUPLICATE on `vmo`): its handle has the source's rights and WAIT, so its

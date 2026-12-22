@@ -195,7 +195,7 @@ pub(super) fn stream_destroyed(s: ipc::StreamObj) {
     if node != 0 {
         kcore::hold::HoldNodes::retire(&mut thread::HoldNodeTable, node);
     }
-    // (STR7: a stream made from a view gives its share of the file's counts back in the section that gives its reference back)
+    // (STR7: a stream made from a File gives its share of the file's counts back in the section that gives its reference back)
     crate::vmofam::release_vmo_held(
         s.vmo,
         s.view.then_some(kcore::aspace::Hold {
@@ -863,9 +863,9 @@ fn write_chunk(
     (data, more): (&[u8], u64),
 ) -> Result<(usize, u64), Stop> {
     let mut at = FileAt::NEW;
-    // (STR4: through a view of a trapped file each page the write dirties needs the server's grant; through the server's own object none does)
-    at.set_view(st.view);
-    // (STR18, item 11: a stream made without COMMIT, when the file had no granter, commits no page of a RESERVE VMO; review item 1: one made without RESIZE grows no VMO that has no granter)
+    // (STR4, STR20: through a File the server's grants bind the write: the limit, and each page of a trapped file it dirties; a stream made from a VMO handle is the server's own side: it asks nobody and raises the limit)
+    at.set_view(st.file);
+    // (STR18, item 11: a stream made without COMMIT, from a File of a file that had no granter, commits no page of a RESERVE VMO; review item 1: one made without RESIZE grows no VMO that has no granter)
     at.set_rights(st.commit || st.granted, st.resize);
     // (STR5: the writer pays for the pages of a pager's file it makes dirty or makes)
     at.set_actor(job);

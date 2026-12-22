@@ -1281,3 +1281,27 @@ It changes the amendment of 2026-12-20 (streams).
    pager never makes a call wait for room: it answers a call's request for leave at once, with all of it, a part from the start or a refusal. It may leave a fault's while it makes room."
 3. **Item 2**, "Those that wait are served in order", becomes: "Those that wait for their turn are served in order; a write that has to wait for the file server gives up its turn first". An append that is granted whole is still one piece. One that is granted in part
    ends short, and is one piece as far as it went.
+
+## Amendment 2026-12-21: a File is an object of its own (OD445) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-21** ("Approve the drafts"), on the text in `docs/records/spec-drafts-2026-12-21.md` (OD447). The approval covers that text and no other. An agent may not amend a spec without it.
+
+It adds to sections 3.5, 4.3 and 4.4, and replaces the sentences it names.
+
+1. **A File** is a kernel object: what a file server lets others hold of a file's VMO. `file_create(vmo, rights, job) -> file` makes one from a VMO, never from a File. It never carries
+   COMMIT, RESIZE or WAIT.
+2. A File can be mapped, a stream can be made from it, a private copy can be made from it, and a read request can read it. **No other call moves its bytes**: every other call that takes a
+   VMO answers WRONG_TYPE for a File.
+3. **A private copy of a File is a File**, made by `file_copy(file, offset, bytes, job, flags)`. Its writes are its holder's own, and a page nobody has written is still the server's. It is written
+   through a mapping only. `vmo_create_child` makes children of ordinary memory only.
+4. A read request on a File ends at its content size.
+5. **Grants bind what is written through a File.** A stream made from a VMO is on the server's side: it needs no grant and raises the limit, as item 5 of the amendment of 2026-12-20 (streams) says of the
+   server's own writes.
+6. `object_get_info` reports a File's content size, the time it last changed, its holders, and whether it is a private copy, in a topic of its own. A stream's topic says whether it was made from a File.
+7. **What this changes in earlier text:**
+   - Section 4.3, PRIVATE child: "Allowed across jobs and on pager-backed parents" becomes "Allowed across jobs. A private copy of a file is made with `file_copy`, and may have a pager's VMO as its
+     parent". The rest of that bullet holds for both.
+   - The amendment of 2026-12-20 (streams). Item 2: `stream_create` takes a VMO or a File. Item 4: in "while the VMO has children" and "A child keeps the pages it owns", the children are private copies. Item 5:
+     "Handles it gives to clients are **views**, made by `vmo_create_view`, and those do" becomes "What it gives to clients are **Files**, made by `file_create`, and writes through those do". Item 7: "view"
+     becomes "File".
+   - The amendment of 2026-12-19 (the code-creation policy): "PRIVATE child" includes a private copy.
