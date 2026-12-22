@@ -215,7 +215,7 @@ struct Leaf {
     /// clears it (a second chance, as a clock's reference bit); a clean page whose bit is clear when the sweep comes is the next to be dropped. Only a
     /// frame has a bit.
     recent: u64,
-    /// Bit `i` is set when the server has **granted** page `i` (STR4, OD394): the page may go from clean to dirty, or come into being by growth, once, in a VMO made with `TRAP_DIRTY`. Going dirty
+    /// Bit `i` is set when the server has **granted** page `i` (STR4, OD394): the page may go from clean to dirty, or come into being by growth, once, in a pager's VMO. Going dirty
     /// spends the bit; a cut, the server's own decommit and `pager_revoke` clear it; a kernel reclaim of the clean page leaves it (the server is not told of a reclaim). Unlike the other masks it
     /// belongs to the slot, not to a frame: a bit may be set where the slot holds nothing, and a leaf that holds a bit is not freed.
     granted: u64,
@@ -834,7 +834,7 @@ impl PageMap {
         !was
     }
 
-    /// May the page at `page` become dirty now (STR4)? It is dirty already, or the server granted it: a store to a page of a VMO made with `TRAP_DIRTY` needs this. A page in transit is not dirty:
+    /// May the page at `page` become dirty now (STR4)? It is dirty already, or the server granted it: a store to a page of a pager's VMO needs this. A page in transit is not dirty:
     /// a store to it needs a new grant, since a file system that never overwrites a block has the old one on its way out.
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the slot index is below CHUNK
     pub fn admits_dirty(&self, page: u64) -> bool {

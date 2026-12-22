@@ -265,9 +265,13 @@ fn ask_with_pager_strings(spawn: u64) -> Result<Held, i32> {
     let pg = rt::sys::pager_create();
     let (pager, pch) = (pg.a1 as u64, pg.a2 as u64);
     let pv = rt::sys::pager_create_vmo(pager, 377, pages * 4096, 0).a1 as u64;
-    let sent =
-        rt::sys::handle_duplicate(pv, Rights::READ.0 | Rights::TRANSFER.0 | Rights::INSPECT.0).a1
-            as u64;
+    // (STR22: a pager's VMO cannot be sent: what this program gives the shell is a File over it)
+    let sent = rt::sys::file_create(
+        pv,
+        u64::from(Rights::READ.0 | Rights::TRANSFER.0 | Rights::INSPECT.0),
+        0,
+    )
+    .a1 as u64;
     let (a_in_w, a_in_r) = pair(());
     let (a_out_r, a_out_w) = pair(());
     if !send_spawn(spawn, 2, &refs, [a_in_r, a_out_w, a_out_w], Some(sent)) {
@@ -475,9 +479,13 @@ fn shell_pager_gone(spawn: u64, stdout: u64) -> i32 {
     let pg = rt::sys::pager_create();
     let (pager, pch) = (pg.a1 as u64, pg.a2 as u64);
     let pv = rt::sys::pager_create_vmo(pager, 377, 65536, 0).a1 as u64;
-    let sent =
-        rt::sys::handle_duplicate(pv, Rights::READ.0 | Rights::TRANSFER.0 | Rights::INSPECT.0).a1
-            as u64;
+    // (STR22: a pager's VMO cannot be sent: what this program gives the shell is a File over it)
+    let sent = rt::sys::file_create(
+        pv,
+        u64::from(Rights::READ.0 | Rights::TRANSFER.0 | Rights::INSPECT.0),
+        0,
+    )
+    .a1 as u64;
     let s = rt::sys::socket_create();
     let o = rt::sys::socket_create();
     if !send_spawn(

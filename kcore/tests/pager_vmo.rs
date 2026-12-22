@@ -23,6 +23,20 @@ use kcore::Mm;
 
 const BASE: u64 = 0xffff_ffd0_0000_0000;
 
+/// A pager's VMO (STR22: a file VMO, of the largest size, with `pages` pages of content and the dirty trap): the pager is `pager`, the key `key`.
+fn pager_vmo(
+    vmos: &mut Vmos,
+    jobs: &mut Jobs,
+    job: JobId,
+    (pager, key): (u64, u64),
+    pages: u64,
+) -> kcore::aspace::VmoRef {
+    vmos.reserve_one().unwrap();
+    let uid = vmos.host_uids(1);
+    vmos.create_pager_file_in(jobs, job, (pager, None), key, (pages * 4096, 1), uid, 0)
+        .unwrap()
+}
+
 fn world() -> (Mm<FakeMem>, Vmos, Jobs, AddressSpace) {
     let mut mm = Mm {
         db: FrameDb::new(2000, 300),
@@ -36,7 +50,7 @@ fn world() -> (Mm<FakeMem>, Vmos, Jobs, AddressSpace) {
 fn an_absent_page_is_asked_for_and_a_supply_moves_the_frames_and_the_charge() {
     let (mut mm, mut vmos, mut jobs, mut a) = world();
     let mine = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let pv = vmos.create_pager_in(&mut jobs, 4, mine, (7, None), 0xabc, vmos.host_uids(1));
+    let pv = pager_vmo(&mut vmos, &mut jobs, mine, (7, 0xabc), 4);
     assert_eq!(vmos.pager_of(pv.id), Some((7, 0xabc, None)));
     a.map_region(&mut vmos, BASE, 4, pv, 0, Perms::RW).unwrap();
     // a fault, a kernel read and a kernel write all name the page
@@ -122,7 +136,7 @@ fn an_absent_page_is_asked_for_and_a_supply_moves_the_frames_and_the_charge() {
 #[test]
 fn a_supply_refuses_what_is_not_the_sources_to_give() {
     let (mut mm, mut vmos, mut jobs, mut a) = world();
-    let pv = vmos.create_pager_in(&mut jobs, 4, JobId::ROOT, (1, None), 1, vmos.host_uids(1));
+    let pv = pager_vmo(&mut vmos, &mut jobs, JobId::ROOT, (1, 1), 4);
     let src = vmos.create(&mut jobs, 2).id;
     // nothing committed in the source
     assert_eq!(
@@ -143,7 +157,15 @@ fn a_supply_refuses_what_is_not_the_sources_to_give() {
     a.unmap_region(&mut mm, &mut vmos, &mut jobs, BASE).unwrap();
     // ranges, and a destination that is not a pager's
     assert_eq!(
-        vmos.supply(&mut mm, &mut jobs, pv.id, 3, 2, src, 0),
+        vmos.supply(
+            &mut mm,
+            &mut jobs,
+            pv.id,
+            abi::user::TOP / 4096 - 1,
+            2,
+            src,
+            0
+        ),
         Err((0, VmoError::OutOfRange))
     );
     let plain = vmos.create(&mut jobs, 2).id;
@@ -179,7 +201,7 @@ fn a_supply_refuses_what_is_not_the_sources_to_give() {
 #[test]
 fn a_private_child_asks_the_parents_pager_and_a_snapshot_is_refused() {
     let (mut mm, mut vmos, mut jobs, mut a) = world();
-    let pv = vmos.create_pager_in(&mut jobs, 4, JobId::ROOT, (9, None), 5, vmos.host_uids(1));
+    let pv = pager_vmo(&mut vmos, &mut jobs, JobId::ROOT, (9, 5), 4);
     assert!(matches!(
         child(&mut vmos, &mut jobs, pv.id, 0, 4, ChildMode::Snapshot),
         Err(VmoError::NotCopyable)
@@ -243,16 +265,11 @@ use kcore::pagemap::PageState;
 /// A pager's VMO of `pages` pages, mapped read-write at `BASE`, with nothing supplied.
 fn dirty_world(pages: u64) -> (Mm<FakeMem>, Vmos, Jobs, AddressSpace, u64) {
     let (mm, mut vmos, mut jobs, mut a) = world();
-    let pv = vmos.create_pager_in(
-        &mut jobs,
-        pages,
-        JobId::ROOT,
-        (7, None),
-        0x77,
-        vmos.host_uids(1),
-    );
+    let pv = pager_vmo(&mut vmos, &mut jobs, JobId::ROOT, (7, 0x77), pages);
     a.map_region(&mut vmos, BASE, pages, pv, 0, Perms::RW)
         .unwrap();
+    // (STR22: a pager's VMO is a file with the dirty trap: a store goes dirty only with the server's grant, which these tests give for every page up front)
+    vmos.trap_grant(&mut jobs, pv.id, 7, (0, pages)).unwrap();
     (mm, vmos, jobs, a, pv.id)
 }
 
@@ -406,7 +423,8 @@ fn a_writeback_begin_takes_write_away_and_a_store_meanwhile_is_dirty_again() {
         Ok((0, 0)),
         "a page in transit is not dirty"
     );
-    // a store to page 1 (it faults: the translation lacks write) and a `vmo_write` to page 2 meanwhile
+    // a store to page 1 (it faults: the translation lacks write; the page's grant was spent when it went dirty, so the server grants it again) and a `vmo_write` to page 2 meanwhile
+    vmos.trap_grant(&mut jobs, pv, 7, (1, 2)).unwrap();
     a.handle_fault(&mut mm, &mut vmos, &mut jobs, BASE + 4096, Access::Write)
         .unwrap();
     vmos.write(&mut mm, &mut jobs, pv, 2 * 4096, &[5]).unwrap();
@@ -423,7 +441,9 @@ fn a_writeback_begin_takes_write_away_and_a_store_meanwhile_is_dirty_again() {
     assert_eq!(vmos.writeback_done(&mut jobs, pv, 0, 4), Ok(0));
     assert_eq!(vmos.writeback_begin(pv, 0, 1), Ok(0));
     // out of range, and not a pager's VMO
-    assert!(vmos.writeback_begin(pv, 3, 2).is_err());
+    assert!(vmos
+        .writeback_begin(pv, abi::user::TOP / 4096 - 1, 2)
+        .is_err());
     let plain = vmos.create(&mut jobs, 1).id;
     assert!(vmos.writeback_begin(plain, 0, 1).is_err());
 }
@@ -483,6 +503,8 @@ fn the_states_follow_a_reference_model_under_random_stores_writes_begins_and_don
                             "seed {seed} step {step}: PG2, a writable translation of a page that is not dirty"
                         );
                     } else {
+                        // (the server grants the page first: a grant is spent by the page going dirty, STR22)
+                        vmos.trap_grant(&mut jobs, pv, 7, (p, p + 1)).unwrap();
                         let r = a.handle_fault(&mut mm, &mut vmos, &mut jobs, va, Access::Write);
                         if model[p as usize] == M::Absent {
                             assert!(r.is_err(), "seed {seed} step {step}");
@@ -611,10 +633,10 @@ fn a_private_child_of_a_pager_vmo_still_copies_on_write() {
     );
 }
 
+/// (STR22: a pager's VMO has the largest size for its whole life, so there is no shrink by `vmo_set_size` to test: the cut of a file's content size is `file_cut.rs`'s and `pager_file.rs`'s.)
 #[test]
-fn a_decommit_keeps_unclean_pages_and_a_shrink_drops_what_is_past_the_end() {
+fn a_decommit_keeps_unclean_pages() {
     let (mut mm, mut vmos, mut jobs, _a, pv) = dirty_world(6);
-    vmos.set_resizable(pv);
     for p in 0..6 {
         supply_one(&mut mm, &mut vmos, &mut jobs, pv, p, 0x44);
     }
@@ -627,18 +649,6 @@ fn a_decommit_keeps_unclean_pages_and_a_shrink_drops_what_is_past_the_end() {
     assert_eq!(vmos.page_state(pv, 1), Some(PageState::Dirty));
     assert_eq!(vmos.page_state(pv, 0), None, "the clean ones went");
     assert_eq!(vmos.unclean_pages(pv), 1);
-    // a shrink drops the pages past the new end whatever their state: the size is the file's, and what is past it is gone
-    assert_eq!(vmos.set_size(&mut mm, &mut jobs, pv, 1), Ok(()));
-    assert_eq!(vmos.pages(pv), Some(1));
-    assert_eq!(
-        vmos.unclean_pages(pv),
-        0,
-        "the dirty page past the end is gone with the rest"
-    );
-    // growth adds absent pages
-    assert_eq!(vmos.set_size(&mut mm, &mut jobs, pv, 5), Ok(()));
-    assert_eq!(vmos.pages(pv), Some(5));
-    assert_eq!(vmos.page_state(pv, 3), None);
 }
 
 #[test]
@@ -671,14 +681,7 @@ fn the_first_dirty_run_stops_at_its_end_across_leaves() {
 #[test]
 fn a_call_over_absent_pages_posts_the_run_it_needs() {
     let (mut mm, mut vmos, mut jobs, mut a) = world();
-    let pv = vmos.create_pager_in(
-        &mut jobs,
-        8,
-        JobId::ROOT,
-        (7, None),
-        0xabc,
-        vmos.host_uids(1),
-    );
+    let pv = pager_vmo(&mut vmos, &mut jobs, JobId::ROOT, (7, 0xabc), 8);
     let run = |first: u64, pages: u32| PagerNeed {
         pager: 7,
         vmo: pv,

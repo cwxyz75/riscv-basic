@@ -99,6 +99,15 @@ impl World {
             .unwrap();
     }
 
+    /// The pages the calls below range over: a VMO's size, or for a pager's VMO (STR22: a file, of the largest size) the pages of its content.
+    fn span(&self, id: u64) -> u64 {
+        if self.vmos.is_pager(id) {
+            self.vmos.file_end_pages(id).unwrap()
+        } else {
+            self.vmos.pages(id).unwrap()
+        }
+    }
+
     fn usage(&self, j: usize) -> u64 {
         self.jobs
             .usage(self.job_ids[j])
@@ -152,7 +161,7 @@ impl World {
     /// Write every page that is charged for. None of them may be refused.
     fn touch_all(&mut self, ctx: &str) {
         for m in self.members.clone() {
-            let pages = self.vmos.pages(m.id).unwrap();
+            let pages = self.span(m.id);
             for p in 0..pages {
                 if m.tracked && !self.vmos.is_committed(m.id, p, 1) {
                     continue;
@@ -218,7 +227,7 @@ fn the_commit_ledger_holds_through_random_calls_and_no_touch_is_refused() {
                 3 | 4 if n > 0 => {
                     // commit a range
                     let m = w.members[rng.below(n) as usize].clone();
-                    let pages = w.vmos.pages(m.id).unwrap();
+                    let pages = w.span(m.id);
                     let first = rng.below(pages);
                     let len = 1 + rng.below((pages - first).min(24));
                     if let Err(e) = w.vmos.commit(&mut w.mm, &mut w.jobs, m.id, first, len) {
@@ -230,7 +239,7 @@ fn the_commit_ledger_holds_through_random_calls_and_no_touch_is_refused() {
                 5..=7 if n > 0 => {
                     // a touch of a page that is charged for
                     let m = w.members[rng.below(n) as usize].clone();
-                    let pages = w.vmos.pages(m.id).unwrap();
+                    let pages = w.span(m.id);
                     let p = rng.below(pages);
                     if m.tracked && !w.vmos.is_committed(m.id, p, 1) {
                         // (a touch of an uncommitted page of a RESERVE VMO is not backed: it ends the process, not a case here)
@@ -244,7 +253,7 @@ fn the_commit_ledger_holds_through_random_calls_and_no_touch_is_refused() {
                 8 if n > 0 => {
                     // a child
                     let m = w.members[rng.below(n) as usize].clone();
-                    let pages = w.vmos.pages(m.id).unwrap();
+                    let pages = w.span(m.id);
                     let off = rng.below(pages);
                     let len = 1 + rng.below(pages - off);
                     let mode = if rng.chance(50) {
@@ -281,7 +290,7 @@ fn the_commit_ledger_holds_through_random_calls_and_no_touch_is_refused() {
                 9 if n > 0 => {
                     // decommit a range
                     let m = w.members[rng.below(n) as usize].clone();
-                    let pages = w.vmos.pages(m.id).unwrap();
+                    let pages = w.span(m.id);
                     let first = rng.below(pages);
                     let len = 1 + rng.below(pages - first);
                     match w.vmos.decommit(&mut w.mm, &mut w.jobs, m.id, first, len) {
@@ -322,17 +331,22 @@ fn the_commit_ledger_holds_through_random_calls_and_no_touch_is_refused() {
                 11 if n > 0 => {
                     // a pager VMO is supplied pages of a committed member
                     let src = w.members[rng.below(n) as usize].clone();
-                    let sp = w.vmos.pages(src.id).unwrap();
+                    let sp = w.span(src.id);
                     let at = rng.below(sp);
                     let j = rng.below(2) as usize;
-                    let pv = w.vmos.create_pager_in(
-                        &mut w.jobs,
-                        4,
-                        w.job_ids[j],
-                        (9, None),
-                        seed,
-                        w.vmos.host_uids(1),
-                    );
+                    w.vmos.reserve_one().unwrap();
+                    let pv = w
+                        .vmos
+                        .create_pager_file_in(
+                            &mut w.jobs,
+                            w.job_ids[j],
+                            (9, None),
+                            seed,
+                            (4 * 4096, 1),
+                            w.vmos.host_uids(1),
+                            0,
+                        )
+                        .unwrap();
                     w.members.push(Member {
                         id: pv.id,
                         job: j,

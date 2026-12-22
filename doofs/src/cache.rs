@@ -6,7 +6,7 @@
 //! **The rules it keeps** (each is a test in `doofs/tests/cache.rs`):
 //!
 //! * **A page the disk lacks is never dropped.** A page is *clean* (a copy of what the file's blocks hold) or *dirty* (a stream write or a store through a mapping made it newer than the
-//!   disk: the kernel keeps it and says so, PG2). Since STR10 the VMO is a **file VMO with `TRAP_DIRTY`** (STR3, STR4): a page goes dirty only with the server's grant, so every dirty page has
+//!   disk: the kernel keeps it and says so, PG2). Since STR10 the VMO is a **file VMO with the dirty trap** (STR3, STR4): a page goes dirty only with the server's grant, so every dirty page has
 //!   blocks promised for it (`Fs::reserve_pages`, `doofs::grants`), and `write_back` writes the dirty pages of one grant in **one transaction** (`Fs::write_runs`, the file system's own
 //!   copy-on-write commit: the power-cut harness and `fsck.doofs` do not know the cache exists), then makes them clean. The size and the time of the file are the kernel's until then
 //!   (`pager_query_dirty`'s header). A write that the file system refuses puts its pages back dirty (`pager_writeback_fail`): nothing is lost and nothing is dropped.
@@ -101,9 +101,9 @@ pub struct Cleaned {
     pub unpaid: u64,
 }
 
-/// The kernel half, as `fsd` uses it: the calls on one file's VMO (a FILE VMO the server is the pager of, with `TRAP_DIRTY`: STR3, STR4). Nothing here touches a page that may be absent.
+/// The kernel half, as `fsd` uses it: the calls on one file's VMO (a file VMO the server is the pager of, whose pages go dirty only with a grant: STR3, STR4, STR22). Nothing here touches a page that may be absent.
 pub trait Pages {
-    /// Make the VMO of `node`, `bytes` bytes of content (FILE | TRAP_DIRTY | WRITER_PAYS, the key the node id), none supplied (`pager_create_vmo`).
+    /// Make the VMO of `node`, `bytes` bytes of content (WRITER_PAYS, the key the node id), none supplied (`pager_create_vmo`).
     fn create(&mut self, node: NodeId, bytes: u64) -> Result<(), PagerError>;
     /// The file is `bytes` long now (`vmo_set_content_size`): a cut drops the pages past it, whatever their state, and a growth is a hole the kernel fills with zeros.
     fn set_content_size(&mut self, node: NodeId, bytes: u64) -> Result<(), PagerError>;

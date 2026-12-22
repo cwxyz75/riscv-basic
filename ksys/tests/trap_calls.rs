@@ -1,4 +1,4 @@
-//! STR4: the dirty trap's calls on the host: `pager_grant` of a file VMO made with TRAP_DIRTY (one leaf a step, the bytes granted, the leaf charged to the VMO's job), `pager_revoke`'s range form,
+//! STR4: the dirty trap's calls on the host: `pager_grant` of a pager's VMO (a file VMO with the dirty trap, STR22: one leaf a step, the bytes granted, the leaf charged to the VMO's job), `pager_revoke`'s range form,
 //! `pager_writeback_fail` (in-transit pages dirty again, the waits for a grant of them ended), and the grant wait of a store or write (`GRANT_KEY + page`, ended by the grant of that page).
 //!
 //! Mutation check: make `pager_writeback_fail_in` end no waits (return an `Ending` over an empty range): `writeback_fail_ends_the_grant_waits_of_the_pages` fails.
@@ -214,7 +214,6 @@ impl W {
             )
             .unwrap()
             .id;
-        assert!(self.vmos.set_trap_dirty(id));
         (id, self.vmo_handle(id, Rights::VMO))
     }
     /// Page `page` of the file is supplied and written by the server's own handle: dirty.

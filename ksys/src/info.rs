@@ -308,7 +308,7 @@ fn vmo<M: PhysMem, X: Machine>(
 }
 
 /// The FILE topic (`abi::info::FileInfo`, STR20): the object's flags, and what the store keeps of the file (each a field of its record: no walk). The content size is the file's end as a read request and a mapping see it
-/// (`Vmos::file_extent`: a pager's VMO made without FILE ends at the VMO's size, until STR22).
+/// (`Vmos::file_content`).
 #[inline(never)]
 fn file<M: PhysMem, X: Machine>(
     id: VmoRef,
@@ -317,7 +317,7 @@ fn file<M: PhysMem, X: Machine>(
     w: &mut Words<'_>,
 ) -> Result<(), Status> {
     let vmos = c.mem.fam(id).vmos;
-    let (content, modified) = vmos.file_extent(id.id).ok_or(Status::BadHandle)?;
+    let (content, modified) = vmos.file_content(id.id).ok_or(Status::BadHandle)?;
     // (STR21: PAGER is the chain's, so a private copy of a file a user pager supplies says so too)
     w.push(
         if flags & ipc::file_obj::COPY != 0 {

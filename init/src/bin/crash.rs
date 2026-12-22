@@ -287,21 +287,19 @@ pub fn app_main() -> i32 {
                 core::hint::spin_loop();
             }
         }
-        3010 => {
-            // NR3: a supplier with a pager of its own to supply (the suite's): it says it is ready, takes `[pager, destination, source]` in one message and supplies
-            // 4 MiB (1024 pages) from the source to the destination, answering with the call's status as its exit code (the suite kills it while it waits)
-            rt::sys::channel_write(rt::BOOTSTRAP, b"r".as_ptr(), 1, core::ptr::null(), 0);
-            rt::sys::object_wait(
-                rt::BOOTSTRAP,
-                rt::abi::signals::READABLE | rt::abi::signals::PEER_CLOSED,
-                u64::MAX,
-            );
-            let (mut byte, mut got) = ([0u8; 1], [0u64; 3]);
-            let r = rt::sys::channel_read(rt::BOOTSTRAP, byte.as_mut_ptr(), 1, got.as_mut_ptr(), 3);
-            if r.status != 0 || r.a2 != 3 {
+        arg if arg & 0xffff == 3010 => {
+            // NR3: a supplier with a pager of its own to supply (the suite's): 4 MiB (1024 pages) from the source to the destination, answering with the call's status as its exit code
+            // (the suite kills it while it waits). STR22: a pager's VMO cannot be sent, so the suite made this process and cloned its handle table into it
+            // (`process_clone_handles`, started with NO_BOOTSTRAP: the same values): the argument above the role is the value of a channel's end, with a message of the values `[pager, destination, source]`
+            let ch = (arg >> 16) as u64;
+            let mut msg = [0u8; 24];
+            let r = rt::sys::channel_read(ch, msg.as_mut_ptr(), 24, core::ptr::null_mut(), 0);
+            if r.status != 0 {
                 return 100;
             }
-            return rt::sys::pager_supply(got[0], got[1], 0, 1024 * 4096, got[2], 0).status;
+            let word =
+                |i: usize| u64::from_le_bytes(msg[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+            return rt::sys::pager_supply(word(0), word(1), 0, 1024 * 4096, word(2), 0).status;
         }
         80 => {
             // spin calling `clock_get` (L12c: a hart running this should take no big kernel lock for it)

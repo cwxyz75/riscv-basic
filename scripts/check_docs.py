@@ -1457,6 +1457,9 @@ def no_retry_self_test():
 # specs (`docs/records`, `work`, `docs/specs`) are history and are not, and this script names the words to look for.
 OLD_FILE_PATHS = re.compile(r"\bFileState\b|\bop::APPEND\b|\bop::DATA_VMO\b|\brt::direct\b")
 OLD_FILE_PATHS_SKIP = ("target", ".git", "node_modules", "third_party", "records", "specs", "work")
+# STR22 (OD445): a pager's VMO is a file, and the kinds that were not are gone: the flags of `pager_create_vmo` that chose them (`vmo_flags::FILE`, `TRAP_DIRTY`), the handle's rights of the plain kind
+# (`Rights::PAGER_VMO`) and the kernel's branches and calls that told the kinds apart. Scanned and skipped as the paths above.
+OLD_PAGER_KINDS = re.compile(r"\bTRAP_DIRTY\b|\bvmo_flags::FILE\b|\bPAGER_VMO\b|\bis_file_pager\b|\bis_trapped\b|\bset_trap_dirty\b")
 
 
 def old_file_paths(files):
@@ -1466,6 +1469,8 @@ def old_file_paths(files):
         for n, line in enumerate(text.splitlines(), 1):
             if OLD_FILE_PATHS.search(line):
                 out.append(f"{name}:{n}: names a file path STR11 deleted (FileState, op::APPEND, op::DATA_VMO, rt::direct): {line.strip()[:80]}")
+            if OLD_PAGER_KINDS.search(line):
+                out.append(f"{name}:{n}: names a kind of pager VMO that STR22 deleted (TRAP_DIRTY, vmo_flags::FILE, PAGER_VMO, is_file_pager, is_trapped, set_trap_dirty): {line.strip()[:80]}")
     return out
 
 
@@ -1489,8 +1494,12 @@ def old_file_paths_self_test():
         assert old_file_paths({"a.rs": bad}), f"not refused: {bad}"
     for good in ("pop::APPEND", "let direct = 1;", "flags::APPEND", "rt::directory", "FileStateless"):
         assert not old_file_paths({"a.rs": good}), f"refused: {good}"
+    for bad in ("flags: vmo_flags::FILE | vmo_flags::TRAP_DIRTY", "Rights::PAGER_VMO", "vmos.is_file_pager(id)", "vmos.set_trap_dirty(id)", "x.is_trapped(1)"):
+        assert old_file_paths({"a.rs": bad}), f"not refused: {bad}"
+    for good in ("vmo_flags::WRITER_PAYS", "Rights::PAGER_FILE", "TRAP_DIRTY_ISNT", "info::file_flags::PAGER", "the dirty trap"):
+        assert not old_file_paths({"a.rs": good}), f"refused: {good}"
     assert check_old_file_paths() == [], f"the real tree: {check_old_file_paths()}"
-    return 4
+    return 9
 
 
 # STR21 (OD445): every place that passes `MAY_WAIT` to `process_map` (a mapping whose touch may stop the caller's thread until another program acts: a File, or a user pager's VMO),

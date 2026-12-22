@@ -1,4 +1,4 @@
-//! STR4: the dirty trap (`TRAP_DIRTY`) of a file VMO a pager made: a page goes from clean to dirty, or comes into being by growth, only if the server granted it, and going dirty spends the grant.
+//! STR4: the dirty trap of a pager's VMO: a page goes from clean to dirty, or comes into being by growth, only if the server granted it, and going dirty spends the grant.
 //! Host tests of the page map and the VMO layer: a store through a mapping and a write through a view ask for a grant (key `GRANT_KEY + page`); a grant ahead lets any number of stores through with no
 //! request; a store while in transit asks again; a failed writeback leaves the page dirty and listed; a grant survives a reclaim of its clean page and the store then asks for the contents, not a second
 //! grant; a revoke frees the leaves it emptied and credits them. The loom/shuttle model is `trap_concurrency.rs`.
@@ -58,7 +58,6 @@ fn build(pages: u64, mapped: bool) -> W {
             0,
         )
         .unwrap();
-    assert!(vmos.set_trap_dirty(pv.id));
     let mut w = W {
         mm,
         vmos,

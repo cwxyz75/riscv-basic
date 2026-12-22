@@ -1975,12 +1975,12 @@ fn process_create_takes_its_objects_with_no_memory_lock_held() {
 
 // ---- STR15: the file maker is claimed explicitly ----------------------------------------------------------------------------------------------------
 
-/// `pager_create_vmo` with FILE makes the object, claims the file and then publishes the handle: when the call returns, the file's maker is that object and the level is up (the count is 0), with no
-/// `vmo_set_content_size` ever. Its handle can wait (WAIT, on a new object handed to its caller alone). Without FILE: no WAIT and no claim.
+/// `pager_create_vmo` makes the object, claims the file and then publishes the handle: when the call returns, the file's maker is that object and the level is up (the count is 0), with no
+/// `vmo_set_content_size` ever. Its handle can wait (WAIT, on a new object handed to its caller alone) and cannot be sent (no TRANSFER, STR22).
 #[test]
 fn a_file_vmo_is_claimed_at_creation_and_its_handle_can_wait() {
     let mut r = R::new(0, 0);
-    let h = r.pager_vmo(100, abi::vmo_flags::FILE).unwrap();
+    let h = r.pager_vmo(100, 0).unwrap();
     assert_eq!(r.rights_of(h), Rights::PAGER_FILE);
     assert!(r.rights_of(h).contains(Rights::WAIT));
     let (_, obj, flags) = r.behind(h);
@@ -2002,12 +2002,50 @@ fn a_file_vmo_is_claimed_at_creation_and_its_handle_can_wait() {
         Some(obj),
         "the view's file has the same maker"
     );
-    // a pager VMO that is not a file: the old rights, no claim, no file record
-    let plain = r.pager_vmo(4096, 0).unwrap();
-    assert_eq!(r.rights_of(plain), Rights::PAGER_VMO);
-    assert!(!r.rights_of(plain).contains(Rights::WAIT));
-    assert_eq!(r.maker_of(plain), None);
-    assert_eq!(r.behind(plain).2, 0);
+}
+
+/// STR22: every VMO `pager_create_vmo` makes is a file VMO, and its one flag is WRITER_PAYS. The bits of the variants that went (RESIZABLE 1, the file bit 8, the dirty-trap bit 16) and any other bit are
+/// INVALID_ARGS, alone and with WRITER_PAYS, and **nothing is made** (no object, no handle, no charge); flags 0 and WRITER_PAYS succeed and the handle has `Rights::PAGER_FILE`, which has no TRANSFER.
+#[test]
+fn pager_create_vmo_takes_only_writer_pays_and_its_handle_cannot_be_sent() {
+    let mut r = R::new(0, 0);
+    let before = r.fingerprint();
+    // (RESIZABLE, then the bits of FILE and the dirty trap by value: the names are gone from the ABI; then an unassigned bit and the top bit)
+    for bad in [1u64, 8, 16, 1 | 8 | 16, 4, 64, 1 << 20, 1 << 63] {
+        for with_payer in [0, abi::vmo_flags::WRITER_PAYS] {
+            assert_eq!(
+                r.pager_vmo(100, bad | with_payer),
+                Err(Status::InvalidArgs),
+                "flags {:#x}",
+                bad | with_payer
+            );
+            assert_eq!(
+                r.fingerprint(),
+                before,
+                "flags {:#x}: nothing made",
+                bad | with_payer
+            );
+        }
+    }
+    // (the content size past the user limit is INVALID_ARGS too, and makes nothing)
+    assert_eq!(r.pager_vmo(abi::user::TOP + 1, 0), Err(Status::InvalidArgs));
+    assert_eq!(r.fingerprint(), before);
+    for flags in [0, abi::vmo_flags::WRITER_PAYS] {
+        let h = r.pager_vmo(100, flags).unwrap();
+        let rights = r.rights_of(h);
+        assert_eq!(rights, Rights::PAGER_FILE, "flags {flags:#x}");
+        assert!(!rights.contains(Rights::TRANSFER), "it cannot be sent");
+        assert!(rights.contains(Rights::DUPLICATE) && rights.contains(Rights::WAIT));
+        // (a file VMO: the largest size, the content size the call named, the writer pays as asked)
+        let (vmo, ..) = r.behind(h);
+        assert_eq!(r.vmos.pages(vmo.id), Some(abi::user::TOP / 4096));
+        assert_eq!(r.vmos.file_content(vmo.id).map(|c| c.0), Some(100));
+        assert_eq!(
+            r.vmos.is_writer_pays(vmo.id),
+            flags == abi::vmo_flags::WRITER_PAYS
+        );
+        assert!(r.vmos.is_pager(vmo.id));
+    }
 }
 
 /// `vmo_create_maker`: the errors in order, nothing made on any of them, the claim, and the handle's rights (the source's and WAIT, COMMIT kept for a RESERVE source).
@@ -2056,8 +2094,8 @@ fn vmo_create_maker_claims_a_file_with_the_sources_rights_and_wait() {
         "the claim made the record and the maker"
     );
     let _ = maker_plain;
-    // a FILE VMO is claimed at creation: a second claim is BAD_STATE
-    let pf = r.pager_vmo(100, abi::vmo_flags::FILE).unwrap();
+    // a pager's VMO is claimed at creation: a second claim is BAD_STATE
+    let pf = r.pager_vmo(100, 0).unwrap();
     let before = ro(&r);
     assert_eq!(r.create_maker(pf, 0), Err(Status::BadState));
     assert_eq!(ro(&r), before, "a claimed file: nothing made");
@@ -2413,16 +2451,7 @@ fn only_a_file_or_a_pagers_own_vmo_can_wait_and_the_map_asks_for_it() {
                 0 => r
                     .vmo_call(nr::VMO_CREATE, [4096, 0, 0, 0, 0, 0])
                     .map(|v| (v, false)),
-                1 => r
-                    .pager_vmo(
-                        4096,
-                        if next(2) == 0 {
-                            abi::vmo_flags::FILE
-                        } else {
-                            0
-                        },
-                    )
-                    .map(|v| (v, false)),
+                1 => r.pager_vmo(4096, 0).map(|v| (v, false)),
                 2 => r.create_view(h, Rights::SAME.0.into()).map(|v| (v, true)),
                 3 => r
                     .proc_n(nr::FILE_COPY, [h, 0, 4096, 0, 0, 0])

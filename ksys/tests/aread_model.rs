@@ -1,18 +1,17 @@
 //! AVR2 (OD416): the seeded model of read requests. Requests, supplies, failures, closes and steps in a random order over one pager VMO, against a reference that holds the VMO as a
-//! byte array per page with a present bit; then one **end**: nothing, a shrink of the VMO (the waits for the pages it took end INVALID_ARGS), or the pager's death (every wait ends
+//! byte array per page with a present bit; then one **end**: nothing, a cut of the file (STR22: the waits for the pages it took end, and the read ends short at the new end), or the pager's death (every wait ends
 //! PEER_CLOSED), or the VMO's destruction (every request not complete ends BAD_HANDLE). The bytes and outcomes agree with the reference; a request not complete waits for the first page of its range that is not supplied; every request is freed exactly once
 //! and the ledger returns to where it began. 300 seeds (replay one: `SEED=n cargo test -p ksys --test aread_model`).
 //! The tests run one at a time (they read the counters of `kcore::aread::stats`).
 use abi::status::Status;
-use ksys::pager::{end_waits, pager_shrunk};
 
 mod common;
 use common::aread_rig::*;
 
-/// Every completed read is the reference's bytes or a status a failure, the shrink or the death gave; a request not complete waits for the first page of its range that is not
+/// Every completed read is the reference's bytes or a status a failure or the death gave (or short at a cut's end); a request not complete waits for the first page of its range that is not
 /// supplied; at the end every request is freed once and the ledger is where it began.
 #[test]
-fn a_seeded_model_of_requests_supplies_failures_closes_shrinks_and_deaths() {
+fn a_seeded_model_of_requests_supplies_failures_closes_cuts_and_deaths() {
     if let Ok(s) = std::env::var("SEED") {
         return model(s.parse().unwrap());
     }
@@ -32,7 +31,6 @@ fn model(seed: u64) {
     let mut w = world();
     const PAGES: u64 = 6;
     let (vmo, vh) = w.pager_vmo(PAGES);
-    w.vmos.set_resizable(vmo);
     let srcs: Vec<u64> = (0..PAGES).map(|p| w.anon(1, 0x40 + p as u8).1).collect();
     let u0 = w.rusage();
     let rj = w.rj.1;
@@ -81,18 +79,11 @@ fn model(seed: u64) {
             }
         }
     }
-    // the end: nothing, a shrink to `keep` pages, the pager's death, or the VMO's destruction
+    // the end: nothing, a cut of the file to `keep` pages, the pager's death, or the VMO's destruction
     let end = rnd(4);
     let keep = 1 + rnd(PAGES - 1);
     match end {
-        1 => {
-            w.vmos.set_size(&mut w.mm, &mut w.jobs, vmo, keep).unwrap();
-            let vr = w.vmos_ref(vmo);
-            let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
-            let e = pager_shrunk(&mut mem, vr).unwrap();
-            drop(mem);
-            end_waits(&mut w.env, &e);
-        }
+        1 => w.cut(vmo, keep * PAGE),
         2 => w.destroy_pager(),
         3 => {
             // (half the seeds: a second reference, a region's, outlives the creator's: the first release ends nothing, the last, whichever path drops it, does)
@@ -114,13 +105,7 @@ fn model(seed: u64) {
             let r = w.result(h, len).unwrap();
             let code = |s: Status| s.code() as i64 as u64;
             if r.outcome == code(Status::InvalidArgs) {
-                assert_eq!(end, 1, "seed {seed}: INVALID_ARGS without a shrink");
-                // (a step that read beyond the new size, or a wait for a page the shrink took)
-                assert!(
-                    off + len > keep * PAGE,
-                    "seed {seed}: ended by the shrink with its range inside {keep} pages"
-                );
-                assert_eq!(r.actual, 0);
+                panic!("seed {seed}: INVALID_ARGS: a cut ends a read short, it fails none");
             } else if r.outcome == code(Status::BadHandle) {
                 assert_eq!(
                     end, 3,
@@ -132,8 +117,9 @@ fn model(seed: u64) {
                 assert!(first_missing.is_some(), "seed {seed}");
                 assert_eq!(r.actual, 0);
             } else if r.outcome == 0 {
+                // (OK with a page missing only past a cut's new end: the read ended short there)
                 assert!(
-                    first_missing.is_none(),
+                    first_missing.is_none_or(|p| end == 1 && p >= keep),
                     "seed {seed}: complete OK with a page missing"
                 );
                 for (i, b) in r.bytes.iter().enumerate() {

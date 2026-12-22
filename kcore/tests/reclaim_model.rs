@@ -58,7 +58,18 @@ fn world() -> W {
     let mut vmos = Vmos::new();
     let mut jobs = Jobs::new();
     let mine = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let pv = vmos.create_pager_in(&mut jobs, N, mine, (7, None), 0x77, vmos.host_uids(1));
+    vmos.reserve_one().unwrap();
+    let pv = vmos
+        .create_pager_file_in(
+            &mut jobs,
+            mine,
+            (7, None),
+            0x77,
+            (N * 4096, 1),
+            vmos.host_uids(1),
+            0,
+        )
+        .unwrap();
     a.map_region(&mut vmos, BASE, N, pv, 0, Perms::RW).unwrap();
     let src = vmos.create(&mut jobs, N).id;
     let frames0 = mm.db.free_count() as i64 + a.table().table_frames(&mm.mem, false) as i64;
@@ -357,6 +368,8 @@ fn the_sweep_follows_a_reference_clock_and_never_drops_what_it_must_not() {
                             .translate(&w.mm, va)
                             .is_some_and(|t| t.perms.write);
                     if !through {
+                        // (STR22: a pager's VMO is a file with the dirty trap: the server grants the page, and the store spends the grant)
+                        w.vmos.trap_grant(&mut w.jobs, w.pv, 7, (p, p + 1)).unwrap();
                         let r = w.a.handle_fault(
                             &mut w.mm,
                             &mut w.vmos,

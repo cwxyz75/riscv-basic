@@ -1796,14 +1796,18 @@ fn pager_setup(w: &mut UW) {
         )
         .unwrap()
     };
-    let vmo = w.vmos.create_pager_in(
-        &mut w.jobs,
-        8,
-        JobId::ROOT,
-        (id, Some(pobj)),
-        0x77,
-        w.vmos.host_uids(1),
-    );
+    let vmo = w
+        .vmos
+        .create_pager_file_in(
+            &mut w.jobs,
+            JobId::ROOT,
+            (id, Some(pobj)),
+            0x77,
+            (8 * 4096, 1),
+            w.vmos.host_uids(1),
+            0,
+        )
+        .unwrap();
     let src = w.vmos.create(&mut w.jobs, 2).id;
     w.vmos
         .write(&mut w.mm, &mut w.jobs, src, 0, &[0x42; 2 * 4096])
@@ -1820,7 +1824,7 @@ fn pager_setup(w: &mut UW) {
         .unwrap()
         .0
     };
-    let vh = handle(w, vmo, Rights::PAGER_VMO);
+    let vh = handle(w, vmo, Rights::PAGER_FILE);
     let sh = handle(w, w.vmos.vr(src), Rights::VMO);
     let mut env = ksys::pager::HostEnv::new(&w.us, &w.jobs);
     for (tid, page) in [(10, 3), (11, 4)] {

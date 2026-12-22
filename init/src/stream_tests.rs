@@ -236,12 +236,6 @@ pub fn stream_calls_check_their_arguments() -> Outcome {
     );
     // vmo_set_content_size
     let nosize = weaker(v, Rights::DUPLICATE.0 | Rights::READ.0 | Rights::WRITE.0)?;
-    let rg = ok(sys::pager_create(), "pager_create")?;
-    let pvm = ok(
-        sys::pager_create_vmo(rg.a1 as u64, 1, 4096, 0),
-        "a pager's VMO",
-    )?
-    .a1 as u64;
     for (what, h, bytes, want) in [
         ("a stale VMO", stale, 10, S::BadHandle),
         ("an event", ev, 10, S::WrongType),
@@ -253,7 +247,6 @@ pub fn stream_calls_check_their_arguments() -> Outcome {
             S::InvalidArgs,
         ),
         ("a size past the user limit", v, TOP + 1, S::InvalidArgs),
-        ("a pager's VMO", pvm, 10, S::NotSupported),
     ] {
         ensure_eq!(
             st(sys::vmo_set_content_size(h, bytes)),
@@ -964,15 +957,18 @@ pub fn a_waiter_behind_the_first_raised_by_thread_set_sched_raises_the_holder() 
 }
 
 /// STR14: every file and every stream has one hold node in the donation graph, made with its record and retired after the record goes: the kernel's count of live nodes
-/// (`debug_stat` 413) is what it was before after files and streams were made and closed, by the paths that make a node (`stream_create`, `file_create`, `pager_create_vmo` with FILE) and the ones that
-/// refuse (a WRITE stream over a pager's VMO, a second size). A node a path forgot to retire is a number that stays up.
+/// (`debug_stat` 413) is what it was before after files and streams were made and closed, by the paths that make a node (`stream_create`, `file_create`, `pager_create_vmo`) and the ones that
+/// refuse (a WRITE stream over a private copy of a RESERVE VMO, a second size). A node a path forgot to retire is a number that stays up.
 pub fn hold_nodes_are_made_and_retired_with_their_records() -> Outcome {
     let live = || sys::debug_stat(413);
     let mut open = Vec::new();
     let pg = ok(sys::pager_create(), "pager_create")?;
+    // (STR22: a pager's VMO is a file and takes a WRITE stream; memory that does not is a LARGE VMO)
+    let base0 = live();
+    let reserve = vmo(1)?;
     let refused = ok(
-        sys::pager_create_vmo(pg.a1 as u64, 1, 4096, 0),
-        "a pager's VMO",
+        sys::vmo_create_flags(512, 0, rt::abi::vmo_flags::LARGE),
+        "a LARGE VMO",
     )?
     .a1 as u64;
     let base = live();
@@ -983,34 +979,45 @@ pub fn hold_nodes_are_made_and_retired_with_their_records() -> Outcome {
         open.push(v);
         open.push(s);
         open.push(s2);
-        // (refused: a WRITE stream over a pager's VMO (STR18: the gate), and the nodes made for it are given back at once)
+        // (a pager's VMO: a file, with its maker's record and node)
+        open.push(
+            ok(
+                sys::pager_create_vmo(pg.a1 as u64, 1, 4096, 0),
+                "a pager's VMO",
+            )?
+            .a1 as u64,
+        );
+        // (refused: a WRITE stream over a LARGE VMO (STR18: the gate), and the nodes made for it are given back at once)
         ensure!(
             sys::stream_create(refused, ast::WRITE, 0, 0).status != 0,
-            "a WRITE stream over a pager's VMO is refused"
+            "a WRITE stream over a LARGE VMO is refused"
         );
         // (refused: a content size is set once as a first size; a second is a change, which makes no record)
         ok(sys::vmo_set_content_size(v, 10), "a second content size")?;
     }
-    // (6 files, 12 streams: 18 nodes, each made with its record)
+    // (6 files, 12 streams, 6 pager's files: 24 nodes, each made with its record)
     ensure_eq!(
         live(),
-        base + 18,
+        base + 24,
         "a node for each file and each stream, none for the refused"
     );
     for h in open {
         sys::handle_close(h);
     }
+    sys::handle_close(refused);
+    sys::handle_close(reserve);
     // (the records go with their objects, by the kernel's deferred work: the nodes follow)
     let until = sys::clock_get() + 30_000;
-    while live() != base && sys::clock_get() < until {
+    // (at most what there was before: the nodes of an earlier test's objects may be retired meanwhile)
+    while live() > base0 && sys::clock_get() < until {
         nap(5)?;
     }
-    ensure_eq!(
+    ensure!(
+        live() <= base0,
+        "every hold node was retired after its record went: {} live, {} before",
         live(),
-        base,
-        "every hold node was retired after its record went"
+        base0
     );
-    sys::handle_close(refused);
     sys::handle_close(pg.a1 as u64);
     sys::handle_close(pg.a2 as u64);
     Ok(())
@@ -2290,8 +2297,8 @@ pub fn file_create_checks_its_arguments() -> Outcome {
     Ok(())
 }
 
-/// The handles that can wait for NO_HOLDERS are the two a maker is made with (STR15): the one `pager_create_vmo` with FILE returns and the one `vmo_create_maker` returns. The handle `vmo_create` returns cannot
-/// (ACCESS_DENIED), nor can a pager VMO's without FILE, a child's, a File's made with fewer rights or a duplicate narrowed below WAIT. And a PRIVATE child of a File that was made with EXECUTE counts in
+/// The handles that can wait for NO_HOLDERS are the two a maker is made with (STR15): the one `pager_create_vmo` returns and the one `vmo_create_maker` returns. The handle `vmo_create` returns cannot
+/// (ACCESS_DENIED), nor can a child's, a File's made with fewer rights or a duplicate narrowed below WAIT. And a PRIVATE child of a File that was made with EXECUTE counts in
 /// `exec_out` until its last reference goes, so a server never reads "nothing runs from the file" while a child that can run it lives (the view that made it is closed first).
 pub fn a_files_wait_right_is_the_makers_alone_and_a_child_that_can_run_it_is_counted() -> Outcome {
     let plain = file(2, true, 4096)?;
@@ -2310,21 +2317,11 @@ pub fn a_files_wait_right_is_the_makers_alone_and_a_child_that_can_run_it_is_cou
         Some(S::AccessDenied),
         "and the handle it was made from still cannot"
     );
-    // (the handle of a FILE pager VMO can wait; a pager VMO that is no file has the old rights)
-    let (pager, _ch, fv) = file_pager(100)?;
+    // (the handle of a pager's VMO, a file, can wait: every one is a file's maker, STR22)
+    let (_pager, _ch, fv) = file_pager(100)?;
     ensure!(
         st(sys::object_wait(fv, sig::NO_HOLDERS, 0)) != Some(S::AccessDenied),
-        "the handle pager_create_vmo returns with FILE can wait"
-    );
-    let nf = ok(
-        sys::pager_create_vmo(pager, FP_KEY + 1, 4096, 0),
-        "pager_create_vmo without FILE",
-    )?
-    .a1 as u64;
-    ensure_eq!(
-        st(sys::object_wait(nf, sig::NO_HOLDERS, 0)),
-        Some(S::AccessDenied),
-        "a pager VMO that is no file has no WAIT"
+        "the handle pager_create_vmo returns can wait"
     );
     let w = view(v)?;
     let narrow = weaker(v, Rights::READ.0 | Rights::DUPLICATE.0 | Rights::INSPECT.0)?;
@@ -2625,7 +2622,7 @@ pub fn setting_a_size_claims_nothing() -> Outcome {
     Ok(())
 }
 
-// ---- STR3: file VMOs a pager made (`pager_create_vmo` with FILE): the end of the file, the old tail page, the cut.
+// ---- STR3: file VMOs a pager made (`pager_create_vmo`): the end of the file, the old tail page, the cut.
 
 const FP_KEY: u64 = 0x33;
 const FP_PAGE: u64 = 4096;
@@ -2635,8 +2632,8 @@ fn file_pager(content: u64) -> Result<(u64, u64, u64), Detail> {
     let r = ok(sys::pager_create(), "pager_create")?;
     let (pager, ch) = (r.a1 as u64, r.a2 as u64);
     let v = ok(
-        sys::pager_create_vmo(pager, FP_KEY, content, rt::abi::vmo_flags::FILE),
-        "pager_create_vmo FILE",
+        sys::pager_create_vmo(pager, FP_KEY, content, 0),
+        "pager_create_vmo",
     )?
     .a1 as u64;
     Ok((pager, ch, v))
@@ -2742,18 +2739,8 @@ pub fn a_load_past_the_end_of_a_mapped_file_faults() -> Outcome {
         Some(S::AccessDenied),
         "no call changes it"
     );
-    // (the call's own checks: FILE is not with RESIZABLE, `bytes` is at most the largest size, an unknown bit is refused; 0 bytes is a file of no content)
-    let fl = rt::abi::vmo_flags::FILE;
-    ensure_eq!(
-        st(sys::pager_create_vmo(
-            pager,
-            FP_KEY,
-            FP_PAGE,
-            fl | rt::abi::vmo_flags::RESIZABLE
-        )),
-        Some(S::InvalidArgs),
-        "FILE with RESIZABLE"
-    );
+    // (the call's own checks: `bytes` is at most the largest size, an unknown bit is refused; 0 bytes is a file of no content; the removed flags are `a_pagers_vmo_is_always_a_file`'s)
+    let fl = 0;
     ensure_eq!(
         st(sys::pager_create_vmo(pager, FP_KEY, (1 << 38) + 1, fl)),
         Some(S::InvalidArgs),
@@ -3149,7 +3136,7 @@ pub fn a_hole_of_a_gibibyte_reads_zeros_with_no_request() -> Outcome {
     Ok(())
 }
 
-/// STR16: a mapped store into a hole of a `TRAP_DIRTY | WRITER_PAYS` file asks the server for the GRANT (never a READ), the storing job is charged one page and the server's job none, and
+/// STR16: a mapped store into a hole of a `WRITER_PAYS` file asks the server for the GRANT (never a READ), the storing job is charged one page and the server's job none, and
 /// the charge goes back to the server's job at `pager_writeback_done`.
 pub fn a_store_into_a_hole_waits_for_the_grant_and_the_writer_pays() -> Outcome {
     let root = root_job()?;
@@ -3161,9 +3148,7 @@ pub fn a_store_into_a_hole_waits_for_the_grant_and_the_writer_pays() -> Outcome 
             pager,
             TD_KEY,
             TD_PAGE,
-            rt::abi::vmo_flags::FILE
-                | rt::abi::vmo_flags::TRAP_DIRTY
-                | rt::abi::vmo_flags::WRITER_PAYS,
+            rt::abi::vmo_flags::WRITER_PAYS,
             server,
         ),
         "a trapped file in the server's job",
@@ -3435,7 +3420,7 @@ pub fn a_reader_waiting_for_a_page_that_is_cut_ends() -> Outcome {
     Ok(())
 }
 
-// ---- STR4: the dirty trap (`pager_create_vmo` with FILE | TRAP_DIRTY): a page goes dirty only with the server's grant.
+// ---- STR4: the dirty trap (every file a pager makes): a page goes dirty only with the server's grant.
 
 const TD_KEY: u64 = 0x44;
 const TD_PAGE: u64 = 4096;
@@ -3451,13 +3436,8 @@ fn trap_file() -> Result<(u64, u64, u64), Detail> {
     let r = ok(sys::pager_create(), "pager_create")?;
     let (pager, ch) = (r.a1 as u64, r.a2 as u64);
     let v = ok(
-        sys::pager_create_vmo(
-            pager,
-            TD_KEY,
-            4 * TD_PAGE,
-            rt::abi::vmo_flags::FILE | rt::abi::vmo_flags::TRAP_DIRTY,
-        ),
-        "pager_create_vmo FILE | TRAP_DIRTY",
+        sys::pager_create_vmo(pager, TD_KEY, 4 * TD_PAGE, 0),
+        "pager_create_vmo",
     )?
     .a1 as u64;
     for p in 0..4 {
@@ -4034,10 +4014,7 @@ fn wp_limit(j: u64, pages: u64) -> Outcome {
 
 /// A file of one page charged to `server`, supplied (clean), with its pager: (pager, request channel, VMO).
 fn wp_file(server: u64) -> Result<(u64, u64, u64), Detail> {
-    wp_file_with(
-        server,
-        rt::abi::vmo_flags::FILE | rt::abi::vmo_flags::WRITER_PAYS,
-    )
+    wp_file_with(server, rt::abi::vmo_flags::WRITER_PAYS)
 }
 
 /// `wp_file` of a VMO made with `flags`.
@@ -4060,13 +4037,15 @@ fn wp_writer(j: u64) -> Result<(u64, u64), Detail> {
     Ok((p, mine))
 }
 
-/// The writer writes one byte into `v` (handing it the handle the first time): the status of its `vmo_write`.
-fn wp_write(mine: u64, v: Option<u64>) -> Result<i32, Detail> {
-    let dup = match v {
-        Some(v) => Some(ok(sys::handle_duplicate(v, Rights::SAME.0), "duplicate")?.a1 as u64),
-        None => None,
-    };
-    ensure_eq!(policy_child_send(mine, dup), 0, "ask the writer");
+/// The writer writes one byte into `v`: the server hands it a WRITE stream made from its own handle (STR22: a pager's VMO cannot be sent, and the server's own side asks no grant), and it
+/// writes with `stream_writev` at offset 0: the status of its write.
+fn wp_write(mine: u64, v: u64) -> Result<i32, Detail> {
+    let s = stream(v, ast::WRITE)?;
+    ensure_eq!(
+        sys::channel_write(mine, b"s".as_ptr(), 1, &s, 1).status,
+        0,
+        "ask the writer"
+    );
     policy_child_answer(mine, "the writer's answer")
 }
 
@@ -4097,7 +4076,7 @@ pub fn a_writer_pays_for_the_pages_it_dirties() -> Outcome {
     let (p, mine) = wp_writer(writer)?;
     let (s0, w0) = (wp_pages(server)?, wp_pages(writer)?);
     ensure_eq!(s0, 1, "the server's job holds the supplied page");
-    ensure_eq!(wp_write(mine, Some(v))?, 0, "the write");
+    ensure_eq!(wp_write(mine, v)?, 0, "the write");
     ensure_eq!(
         (wp_pages(server)?, wp_pages(writer)?),
         (s0 - 1, w0 + 1),
@@ -4115,10 +4094,10 @@ pub fn a_writer_pays_for_the_pages_it_dirties() -> Outcome {
 pub fn a_file_without_writer_pays_stays_the_servers_to_pay() -> Outcome {
     let root = root_job()?;
     let (server, writer) = (wp_job(root, 64)?, wp_job(root, 256)?);
-    let (pager, ch, v) = wp_file_with(server, rt::abi::vmo_flags::FILE)?;
+    let (pager, ch, v) = wp_file_with(server, 0)?;
     let (p, mine) = wp_writer(writer)?;
     let (s0, w0) = (wp_pages(server)?, wp_pages(writer)?);
-    ensure_eq!(wp_write(mine, Some(v))?, 0, "the write");
+    ensure_eq!(wp_write(mine, v)?, 0, "the write");
     ensure_eq!(
         (wp_pages(server)?, wp_pages(writer)?),
         (s0, w0),
@@ -4138,8 +4117,8 @@ pub fn a_second_writer_of_a_dirty_page_pays_nothing() -> Outcome {
     let (p1, m1) = wp_writer(w1)?;
     let (p2, m2) = wp_writer(w2)?;
     let (a0, b0) = (wp_pages(w1)?, wp_pages(w2)?);
-    ensure_eq!(wp_write(m1, Some(v))?, 0, "the first writer");
-    ensure_eq!(wp_write(m2, Some(v))?, 0, "the second writer");
+    ensure_eq!(wp_write(m1, v)?, 0, "the first writer");
+    ensure_eq!(wp_write(m2, v)?, 0, "the second writer");
     ensure_eq!(
         (wp_pages(w1)?, wp_pages(w2)?, wp_pages(server)?),
         (a0 + 1, b0, 0),
@@ -4160,7 +4139,7 @@ pub fn a_clean_page_is_the_servers_again() -> Outcome {
     let (pager, ch, v) = wp_file(server)?;
     let (p, mine) = wp_writer(writer)?;
     let w0 = wp_pages(writer)?;
-    ensure_eq!(wp_write(mine, Some(v))?, 0, "the write");
+    ensure_eq!(wp_write(mine, v)?, 0, "the write");
     ensure_eq!(wp_pages(writer)?, w0 + 1, "the writer pays");
     ensure_eq!(wp_writeback(pager, v)?, (1, 0), "one clean, none unpaid");
     ensure_eq!(
@@ -4181,7 +4160,7 @@ pub fn a_server_at_its_limit_leaves_clean_pages_with_their_payer_and_drops_them(
     let (pager, ch, v) = wp_file(server)?;
     let (p, mine) = wp_writer(writer)?;
     let w0 = wp_pages(writer)?;
-    ensure_eq!(wp_write(mine, Some(v))?, 0, "the write");
+    ensure_eq!(wp_write(mine, v)?, 0, "the write");
     // (the server's job is at its limit: nothing more fits)
     wp_limit(server, 0)?;
     ensure_eq!(
@@ -4213,7 +4192,7 @@ pub fn a_dead_writers_pages_are_credited_when_they_are_written_back() -> Outcome
     let (server, writer) = (wp_job(root, 64)?, wp_job(root, 256)?);
     let (pager, ch, v) = wp_file(server)?;
     let (p, mine) = wp_writer(writer)?;
-    ensure_eq!(wp_write(mine, Some(v))?, 0, "the write");
+    ensure_eq!(wp_write(mine, v)?, 0, "the write");
     ok(sys::process_kill(p, 3), "kill the writer")?;
     wait_ended(p, 3000)?;
     sys::handle_close(p);
@@ -4239,7 +4218,7 @@ pub fn an_unpaid_page_dirtied_by_a_second_job_leaves_the_first() -> Outcome {
     let (p1, m1) = wp_writer(w1)?;
     let (p2, m2) = wp_writer(w2)?;
     let (a0, b0) = (wp_pages(w1)?, wp_pages(w2)?);
-    ensure_eq!(wp_write(m1, Some(v))?, 0, "the first writer");
+    ensure_eq!(wp_write(m1, v)?, 0, "the first writer");
     wp_limit(server, 0)?;
     ensure_eq!(
         wp_writeback(pager, v)?,
@@ -4247,7 +4226,7 @@ pub fn an_unpaid_page_dirtied_by_a_second_job_leaves_the_first() -> Outcome {
         "unpaid: the server has no room"
     );
     ensure_eq!(wp_pages(w1)?, a0 + 1, "the first writer still pays");
-    ensure_eq!(wp_write(m2, Some(v))?, 0, "the second writer");
+    ensure_eq!(wp_write(m2, v)?, 0, "the second writer");
     ensure_eq!(
         (wp_pages(w1)?, wp_pages(w2)?),
         (a0, b0 + 1),
@@ -4273,6 +4252,8 @@ pub fn a_store_through_a_mapping_is_paid_by_the_storing_job() -> Outcome {
     )?
     .a1 as u64;
     ensure_eq!(wp_pages(server)?, 1, "the server holds the page");
+    // (STR22: the store waits for the pager's leave: given for the page)
+    ok(sys::pager_grant(pager, v, 0, FP_PAGE), "leave for the page")?;
     // (read it first: the table is built, and the store is a fault on a mapped, clean page)
     // SAFETY: the page was just mapped readable and nothing else uses it.
     let _ = unsafe { core::ptr::read_volatile(at as *const u8) };
@@ -4303,13 +4284,7 @@ const WD_KEY_A: u64 = 0x61;
 /// A file of one page with `key` made by `pager` for `server`, supplied (clean, the server's to pay for), with a stream over it: (VMO, stream).
 fn wd_file_on(pager: u64, key: u64, server: u64, flags: u64) -> Result<(u64, u64), Detail> {
     let v = ok(
-        sys::pager_create_vmo_in(
-            pager,
-            key,
-            FP_PAGE,
-            rt::abi::vmo_flags::FILE | rt::abi::vmo_flags::WRITER_PAYS,
-            server,
-        ),
+        sys::pager_create_vmo_in(pager, key, FP_PAGE, rt::abi::vmo_flags::WRITER_PAYS, server),
         "pager_create_vmo in the server's job",
     )?
     .a1 as u64;
@@ -4719,8 +4694,9 @@ pub fn a_first_growth_of_the_content_reads_zeros() -> Outcome {
     Ok(())
 }
 
-/// STR18: a READ stream is refused only for a device VMO; a WRITE stream is refused for the kinds `vmo_set_content_size` refuses. A pager's VMO (no FILE) reads: its pages are supplied.
-pub fn a_stream_over_a_pagers_vmo_reads_and_does_not_write() -> Outcome {
+/// STR18, STR22: a pager's VMO is a file, so a READ stream over it reads the supplied pages and a WRITE stream over it is its server's own side (no grant is asked, which the server's own handle needs none for); the
+/// content size can be set; and a granter cannot be named for it (its own pager grants) nor for a memory that is no file (a private copy of a RESERVE VMO).
+pub fn a_stream_over_a_pagers_vmo_is_the_servers_own_side() -> Outcome {
     let r = ok(sys::pager_create(), "pager_create")?;
     let (pager, ch) = (r.a1 as u64, r.a2 as u64);
     let v = ok(sys::pager_create_vmo(pager, 3, 4096, 0), "a pager's VMO")?.a1 as u64;
@@ -4731,22 +4707,22 @@ pub fn a_stream_over_a_pagers_vmo_reads_and_does_not_write() -> Outcome {
         vec![0x37u8; 4096],
         "the stream reads the supplied page"
     );
-    ensure_eq!(
-        st(sys::stream_create(v, ast::WRITE, 0, 0)),
-        Some(S::NotSupported),
-        "a WRITE stream over a pager's VMO"
-    );
-    ensure_eq!(
-        st(sys::vmo_set_content_size(v, 10)),
-        Some(S::NotSupported),
-        "a content size over a pager's VMO"
-    );
+    let w = ok(
+        sys::stream_create(v, ast::WRITE, 0, 0),
+        "a WRITE stream over a pager's VMO",
+    )?
+    .a1 as u64;
+    ok(
+        sys::vmo_set_content_size(v, 10),
+        "a content size over a pager's VMO",
+    )?;
+    ensure_eq!(vmo_info(v)?.content_size, 10, "the content size is set");
     ensure_eq!(
         st(sys::pager_attach_grants(pager, v, 5)),
-        Some(S::NotSupported),
-        "a granter over a pager's VMO"
+        Some(S::BadState),
+        "a granter over a pager's VMO: its size never changes, so no pager's growth is allowed by another"
     );
-    for h in [s, v, pager, ch] {
+    for h in [w, s, v, pager, ch] {
         sys::handle_close(h);
     }
     Ok(())
@@ -5449,15 +5425,10 @@ pub fn a_private_copy_of_a_file_is_a_file() -> Outcome {
     Ok(())
 }
 
-/// No VMO has a pager above it: `vmo_create_child` of a pager's VMO (FILE or not) is NOT_SUPPORTED, PRIVATE and SNAPSHOT alike, and of a child of an ordinary VMO it is made.
+/// No VMO has a pager above it: `vmo_create_child` of a pager's VMO is NOT_SUPPORTED, PRIVATE and SNAPSHOT alike, and of a child of an ordinary VMO it is made.
 pub fn a_vmo_never_has_a_pager_above_it() -> Outcome {
     let (pager, ch, v) = file_pager(2 * FP_PAGE)?;
-    let plain_pv = ok(
-        sys::pager_create_vmo(pager, 9, 2 * FP_PAGE, 0),
-        "a pager's VMO that is no file",
-    )?
-    .a1 as u64;
-    for (what, h) in [("a FILE VMO", v), ("a pager's VMO", plain_pv)] {
+    for (what, h) in [("a pager's VMO", v)] {
         for (how, flags) in [
             ("PRIVATE", rt::abi::child_flags::PRIVATE),
             ("SNAPSHOT", rt::abi::child_flags::SNAPSHOT),
@@ -5480,7 +5451,7 @@ pub fn a_vmo_never_has_a_pager_above_it() -> Outcome {
         "and a child of that",
     )?
     .a1 as u64;
-    for h in [cc, c, o, plain_pv, v, pager, ch] {
+    for h in [cc, c, o, v, pager, ch] {
         sys::handle_close(h);
     }
     Ok(())
@@ -5614,7 +5585,7 @@ pub fn a_disk_file_that_grew_is_read_and_mapped_to_its_end() -> Outcome {
 
 // ---- STR21: a wait on another program is asked for (`map_flags::MAY_WAIT`) and the VMO topic says what a VMO is ----
 
-/// A pager's VMO of one page, made with `flags` (FILE or not), no page supplied: (pager, request channel, VMO).
+/// A pager's VMO of one page of content, made with `flags` (WRITER_PAYS or 0), no page supplied: (pager, request channel, VMO).
 fn one_page_pager_vmo(flags: u64) -> Result<(u64, u64, u64), Detail> {
     let r = ok(sys::pager_create(), "pager_create")?;
     let (pager, ch) = (r.a1 as u64, r.a2 as u64);
@@ -5629,10 +5600,7 @@ fn one_page_pager_vmo(flags: u64) -> Result<(u64, u64, u64), Detail> {
 /// A server that is sent a client's pager memory is told, at once, that mapping it is a wait it must ask for: the client's pager never answers, so a call that waited would never end. The same for a File over it,
 /// a copy of the File and a copy of the copy (a private copy shows the file's pages it has not written). With the flag each maps, and a touch reads what the pager supplied.
 pub fn a_server_that_maps_a_clients_pager_memory_is_told_not_stopped() -> Outcome {
-    for (what, vflags) in [
-        ("a file VMO", rt::abi::vmo_flags::FILE),
-        ("a pager's VMO without FILE", 0),
-    ] {
+    for (what, vflags) in [("a pager's VMO", 0)] {
         let (pager, ch, v) = one_page_pager_vmo(vflags)?;
         let f = view(v)?;
         let c = ok(sys::file_copy(f, 0, 4096, 0, 0), "a copy")?.a1 as u64;
@@ -5857,32 +5825,21 @@ pub fn the_vmo_topic_names_every_kind() -> Outcome {
     .a1 as u64;
     rows.push(("a duplicate of the maker", flags(maker_dup)?, bit::MAKER));
     // pagers' VMOs
-    let (p1, _c1, fv) = one_page_pager_vmo(rt::abi::vmo_flags::FILE)?;
-    rows.push(("a pager's FILE VMO", flags(fv)?, bit::PAGER | bit::MAKER));
-    let (p2, _c2, pv) = one_page_pager_vmo(0)?;
-    rows.push(("a pager's VMO", flags(pv)?, bit::PAGER));
-    let (p4, _c4, rv) = one_page_pager_vmo(rt::abi::vmo_flags::RESIZABLE)?;
+    let (p1, _c1, fv) = one_page_pager_vmo(0)?;
     rows.push((
-        "a RESIZABLE pager's VMO",
-        flags(rv)?,
-        bit::PAGER | bit::RESIZABLE,
+        "a pager's VMO",
+        flags(fv)?,
+        bit::PAGER | bit::MAKER | bit::GRANT_LIMITED,
     ));
     let r = ok(sys::pager_create(), "pager_create")?;
     let (p3, _c3) = (r.a1 as u64, r.a2 as u64);
     let tv = ok(
-        sys::pager_create_vmo(
-            p3,
-            FP_KEY,
-            FP_PAGE,
-            rt::abi::vmo_flags::FILE
-                | rt::abi::vmo_flags::TRAP_DIRTY
-                | rt::abi::vmo_flags::WRITER_PAYS,
-        ),
-        "a file VMO with TRAP_DIRTY and WRITER_PAYS",
+        sys::pager_create_vmo(p3, FP_KEY, FP_PAGE, rt::abi::vmo_flags::WRITER_PAYS),
+        "a pager's VMO with WRITER_PAYS",
     )?
     .a1 as u64;
     rows.push((
-        "FILE, TRAP_DIRTY, WRITER_PAYS",
+        "a pager's VMO with WRITER_PAYS",
         flags(tv)?,
         bit::PAGER | bit::MAKER | bit::GRANT_LIMITED | bit::WRITER_PAYS,
     ));
@@ -5941,8 +5898,8 @@ pub fn the_vmo_topic_names_every_kind() -> Outcome {
         "and its copy"
     );
     for h in [
-        oc, ordinary, fc, ff, dma, maker_dup, large, rv, p4, beside, phys, grown, tv, pv, fv,
-        maker, sealed, ro, nowrite, snap, writable, reserve, resizable, plain, p1, p2, p3,
+        oc, ordinary, fc, ff, dma, maker_dup, large, beside, phys, grown, tv, fv, maker, sealed,
+        ro, nowrite, snap, writable, reserve, resizable, plain, p1, p3,
     ] {
         sys::handle_close(h);
     }
@@ -6341,7 +6298,7 @@ pub fn a_reader_waiting_for_the_disk_does_not_hold_the_offset() -> Outcome {
     Ok(())
 }
 
-/// The request for leave says who asks: a stream write's has 0 in its fifth word, a mapped store's, whose page is not granted (a file made with `TRAP_DIRTY`), has 1.
+/// The request for leave says who asks: a stream write's has 0 in its fifth word, a mapped store's, whose page is not granted (a pager's file), has 1.
 pub fn a_request_for_leave_says_whether_a_fault_or_a_write_asked() -> Outcome {
     let (pager, ch, v) = s26_file(0)?;
     let a = s26_client(v)?;
@@ -6408,18 +6365,13 @@ pub fn a_request_for_leave_says_whether_a_fault_or_a_write_asked() -> Outcome {
     Ok(())
 }
 
-/// A write larger than a chunk to a file made with `TRAP_DIRTY` is looked at whole, a leaf of the grant bits at a time: with the first 18 pages granted and a write of 20 pages (80 KiB, so two chunks), the first page without leave is
+/// A write larger than a chunk to a pager's file is looked at whole, a leaf of the grant bits at a time: with the first 18 pages granted and a write of 20 pages (80 KiB, so two chunks), the first page without leave is
 /// found before any byte is written: the request is for pages 18 to 20, and no page is dirty while it waits. (Before STR26 the first chunk was written and the call waited at the second, holding the hold.)
 pub fn a_write_to_a_trapped_file_is_looked_at_whole_before_its_first_byte() -> Outcome {
     let r = ok(sys::pager_create(), "pager_create")?;
     let (pager, ch) = (r.a1 as u64, r.a2 as u64);
     let v = ok(
-        sys::pager_create_vmo(
-            pager,
-            0x29,
-            32 * S26_PAGE,
-            rt::abi::vmo_flags::FILE | rt::abi::vmo_flags::TRAP_DIRTY,
-        ),
+        sys::pager_create_vmo(pager, 0x29, 32 * S26_PAGE, 0),
         "a trapped file",
     )?
     .a1 as u64;
@@ -6535,12 +6487,7 @@ pub fn a_grant_taken_back_while_a_write_waits_for_pages_is_asked_as_a_write_and_
     let r = ok(sys::pager_create(), "pager_create")?;
     let (pager, ch) = (r.a1 as u64, r.a2 as u64);
     let v = ok(
-        sys::pager_create_vmo(
-            pager,
-            0x2f,
-            4 * S26_PAGE,
-            rt::abi::vmo_flags::FILE | rt::abi::vmo_flags::TRAP_DIRTY,
-        ),
+        sys::pager_create_vmo(pager, 0x2f, 4 * S26_PAGE, 0),
         "a trapped file",
     )?
     .a1 as u64;
@@ -6791,6 +6738,175 @@ pub fn a_budget_refusal_ends_the_write_and_never_the_mapped_store_that_waits_for
     sys::handle_close(store);
     sys::process_unmap_range(me, TD_MAP, 4 * TD_PAGE);
     for h in [ech, s, vw, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+// ---- STR22: a pager's VMO is a file ----
+
+/// STR22: every VMO `pager_create_vmo` makes is a file VMO whose only flag is WRITER_PAYS. The bits of the flags that went (1, 8 and 16: resizable, file and dirty trap), each alone, with WRITER_PAYS added, and an
+/// unknown bit are INVALID_ARGS and leave nothing: the job's objects and pages are what they were. 0 and WRITER_PAYS make a file VMO (the largest size, the call's bytes as content size, the maker's handle).
+pub fn a_pagers_vmo_is_always_a_file() -> Outcome {
+    const GONE: [(&str, u64); 3] = [
+        ("the resizable bit", 1),
+        ("the old file bit", 8),
+        ("the old dirty-trap bit", 16),
+    ];
+    let root = root_job()?;
+    let server = wp_job(root, 64)?;
+    let r = ok(sys::pager_create(), "pager_create")?;
+    let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+    let wp = rt::abi::vmo_flags::WRITER_PAYS;
+    let (objects, pages) = (objects_of(server)?, wp_pages(server)?);
+    let mut flags = Vec::new();
+    for (name, bit) in GONE {
+        flags.push((name, bit));
+        flags.push((name, bit | wp));
+    }
+    flags.push(("an unknown bit", 1 << 20));
+    flags.push(("an unknown bit with WRITER_PAYS", (1 << 20) | wp));
+    for (name, f) in flags {
+        ensure_eq!(
+            st(sys::pager_create_vmo_in(pager, FP_KEY, FP_PAGE, f, server)),
+            Some(S::InvalidArgs),
+            "{name} (flags {f:#x})"
+        );
+    }
+    ensure_eq!(
+        (objects_of(server)?, wp_pages(server)?),
+        (objects, pages),
+        "the refused calls made nothing"
+    );
+    for (what, f) in [("no flag", 0), ("WRITER_PAYS", wp)] {
+        let v = ok(
+            sys::pager_create_vmo_in(pager, FP_KEY, 3 * FP_PAGE + 5, f, server),
+            what,
+        )?
+        .a1 as u64;
+        ensure_eq!(
+            sys::vmo_size(v).a1 as u64,
+            1 << 38,
+            "{what}: the largest size"
+        );
+        ensure_eq!(
+            vmo_info(v)?.content_size,
+            3 * FP_PAGE + 5,
+            "{what}: the call's bytes are the content size"
+        );
+        ensure_eq!(
+            st(sys::vmo_set_size(v, 4 * FP_PAGE)),
+            Some(S::AccessDenied),
+            "{what}: no call changes the size"
+        );
+        sys::handle_close(v);
+    }
+    for h in [pager, ch, server] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// STR22: the handle `pager_create_vmo` returns has no TRANSFER, nor has any duplicate of it, so no program can be sent a pager's VMO: `channel_write` and `channel_call` are ACCESS_DENIED for the handle and for a
+/// duplicate, `handle_duplicate` and `handle_replace` cannot add the right, and nothing is queued. A File made from it can be sent, and so can a stream: what the server's clients are given.
+pub fn a_pagers_vmo_cannot_be_sent() -> Outcome {
+    let (pager, pch, v) = file_pager(FP_PAGE)?;
+    let c = ok(sys::channel_create(), "channel_create")?;
+    let (a, b) = (c.a1 as u64, c.a2 as u64);
+    let dup = ok(
+        sys::handle_duplicate(
+            v,
+            Rights::DUPLICATE.0 | Rights::READ.0 | Rights::WRITE.0 | Rights::INSPECT.0,
+        ),
+        "a duplicate",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        st(sys::handle_duplicate(
+            v,
+            Rights::DUPLICATE.0 | Rights::READ.0 | Rights::TRANSFER.0
+        )),
+        Some(S::AccessDenied),
+        "a duplicate cannot add TRANSFER"
+    );
+    ensure_eq!(
+        st(sys::handle_duplicate(
+            dup,
+            Rights::DUPLICATE.0 | Rights::TRANSFER.0
+        )),
+        Some(S::AccessDenied),
+        "nor a duplicate of a duplicate"
+    );
+    ensure_eq!(
+        st(sys::handle_replace(
+            dup,
+            Rights::READ.0 | Rights::TRANSFER.0
+        )),
+        Some(S::AccessDenied),
+        "nor can a replace"
+    );
+    let mut req = [0u8; 8];
+    for (what, h) in [("the handle", v), ("a duplicate", dup)] {
+        ensure_eq!(
+            st(sys::channel_write(a, b"x".as_ptr(), 1, &h, 1)),
+            Some(S::AccessDenied),
+            "channel_write of {what}"
+        );
+        let hs = [h];
+        let mut rep = [0u8; 8];
+        let args = rt::CallArgs {
+            req_bytes: b"x".as_ptr() as u64,
+            req_handles: hs.as_ptr() as u64,
+            req_nbytes: 1,
+            req_nhandles: 1,
+            rep_bytes: rep.as_mut_ptr() as u64,
+            rep_handles: 0,
+            rep_max_bytes: 8,
+            rep_max_handles: 0,
+            deadline: 0,
+        };
+        ensure_eq!(
+            st(sys::channel_call(a, &args)),
+            Some(S::AccessDenied),
+            "channel_call of {what}"
+        );
+    }
+    ensure_eq!(
+        st(sys::channel_read(
+            b,
+            req.as_mut_ptr(),
+            8,
+            core::ptr::null_mut(),
+            0
+        )),
+        Some(S::ShouldWait),
+        "nothing was queued by the refused sends"
+    );
+    // (the handles are still there: a refused send closes nothing)
+    ensure_eq!(
+        vmo_info(v)?.content_size,
+        FP_PAGE,
+        "the handle is still good"
+    );
+    ensure_eq!(
+        vmo_info(dup)?.content_size,
+        FP_PAGE,
+        "and so is the duplicate"
+    );
+    // what the server gives its clients can be sent: a File over the VMO (from the maker's handle, which has no TRANSFER) and a stream
+    let f = view(v)?;
+    let s = stream(v, ast::READ)?;
+    for (what, h) in [("a File", f), ("a stream", s)] {
+        ok(sys::channel_write(a, b"x".as_ptr(), 1, &h, 1), what)?;
+        let mut got = [0u64; 1];
+        let r = ok(
+            sys::channel_read(b, req.as_mut_ptr(), 8, got.as_mut_ptr(), 1),
+            "receive it",
+        )?;
+        ensure_eq!(r.a2, 1, "{what} arrived");
+        sys::handle_close(got[0]);
+    }
+    for h in [dup, a, b, v, pager, pch] {
         sys::handle_close(h);
     }
     Ok(())

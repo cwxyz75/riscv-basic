@@ -3,7 +3,7 @@
 //! not ordinary memory refused `NotFile`, a read-only child `ReadOnly`, device memory `Device`), `set_content_size_step` and `attach_grants` (the write gate); a view and a claim have no gate
 //! (SYSCALLS: "views and makers are not gated"; STR20 decides).
 //!
-//! The kinds: a plain VMO, a RESIZABLE one, a RESERVE one, a private child, a read-only child, a RESERVE VMO a snapshot was taken of (its "RESERVE child" shape), a pager's VMO that is not a file, a file VMO a pager made, a child of a pager's
+//! The kinds: a plain VMO, a RESIZABLE one, a RESERVE one, a private child, a read-only child, a RESERVE VMO a snapshot was taken of (its "RESERVE child" shape), a file VMO a pager made, a child of a pager's
 //! VMO (a pager above it), a LARGE VMO, a DMA VMO and device memory. (A hidden node has no handle.)
 mod common;
 use common::FakeMem;
@@ -198,18 +198,7 @@ fn every_kind_answers_the_two_gates_the_same_way_in_every_call() {
         "a RESERVE VMO under a snapshot"
     );
 
-    // a pager's VMO that is not a file, a file a pager made, and a child of the first (a pager above it)
-    let mut w = W::new();
-    w.vmos.reserve_one().unwrap();
-    let _ = w.vmos.reserve_pager_note();
-    let p = w
-        .vmos
-        .create_pager_in(&mut w.jobs, 4, w.job, (1, None), 7, w.vmos.host_uids(1));
-    assert_eq!(
-        probe(&mut w, p),
-        refused(VmoError::NotFile),
-        "a pager's VMO without FILE"
-    );
+    // a file a pager made (every pager's VMO is one, STR22), and a child of it (a pager above it)
     let mut w = W::new();
     w.vmos.reserve_one().unwrap();
     let node = 9;
@@ -233,10 +222,18 @@ fn every_kind_answers_the_two_gates_the_same_way_in_every_call() {
     );
     let mut w = W::new();
     w.vmos.reserve_one().unwrap();
-    let _ = w.vmos.reserve_pager_note();
     let p = w
         .vmos
-        .create_pager_in(&mut w.jobs, 4, w.job, (1, None), 7, w.vmos.host_uids(1));
+        .create_pager_file_in(
+            &mut w.jobs,
+            w.job,
+            (1, None),
+            7,
+            (4 * 4096, 5),
+            w.vmos.host_uids(1),
+            9,
+        )
+        .unwrap();
     let c = w.child(p, true);
     assert_eq!(
         probe(&mut w, c),
