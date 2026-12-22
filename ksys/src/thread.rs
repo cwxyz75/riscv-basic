@@ -112,7 +112,7 @@ pub fn total_threads(us: &Shared) -> usize {
 
 /// What one more thread costs a job (slice T, T1, OD152): a thread slot, the frames of its kernel stack as kernel bytes that also take the
 /// machine's commit (`Jobs::charge_frames`), and its records as kernel bytes (`THREAD_RECORD_BYTES`), billed to the job that owns the thread for
-/// as long as it lives. All or nothing (J1): `Exceeded` (QUOTA) for a limit of the job or an ancestor, `NoCommit` (NO_MEMORY) for the machine's. The
+/// as long as it lives, and the thread's FP and vector register state with them (`kcore::job::thread_state_bytes`, T388). All or nothing (J1): `Exceeded` (QUOTA) for a limit of the job or an ancestor, `NoCommit` (NO_MEMORY) for the machine's. The
 /// charge takes the [`Payer`] the THREAD policy admitted (T329) and asks the policy again first (`Denied`, ACCESS_DENIED, nothing charged), so a thread is
 /// never charged to a job that denies threads.
 pub fn charge_thread(jobs: &mut dyn JobsAt, payer: Payer) -> Result<(), JobError> {
@@ -120,13 +120,23 @@ pub fn charge_thread(jobs: &mut dyn JobsAt, payer: Payer) -> Result<(), JobError
         let job = payer.job();
         jobs.policy(job, payer.kinds())?;
         // (one charge of the three, the commit moved once: LGS2, `Jobs::charge_thread`)
-        jobs.charge_thread(job, THREAD_RECORD_BYTES, KSTACK_PAGES)
+        jobs.charge_thread(
+            job,
+            THREAD_RECORD_BYTES.saturating_add(kcore::job::thread_state_bytes()),
+            KSTACK_PAGES,
+        )
     })
 }
 
 /// Give back what `charge_thread` took (J2: once, when the thread ends).
 pub fn credit_thread(jobs: &mut dyn JobsAt, job: JobId) {
-    jobs.at(|jobs| jobs.credit_thread(job, THREAD_RECORD_BYTES, KSTACK_PAGES))
+    jobs.at(|jobs| {
+        jobs.credit_thread(
+            job,
+            THREAD_RECORD_BYTES.saturating_add(kcore::job::thread_state_bytes()),
+            KSTACK_PAGES,
+        )
+    })
 }
 
 /// The base priority a new thread starts at (SCHED-SMP-SPEC 4.9): `want`, clamped to the job's `max_prio`. Every job's maximum is 1 to 63 (OD185:

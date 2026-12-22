@@ -1103,12 +1103,6 @@ pub(super) fn take_interrupt() -> bool {
     thread::take_interrupt_own()
 }
 
-/// The job of the user thread whose part is `part`, the calling one (`None`: its process is gone): who pays for the register state the kernel keeps for
-/// it (MM5). No lock.
-pub(crate) fn job_of_own(part: &ksys::UserPart) -> Option<JobId> {
-    with_process(part.pid(), |p| p.job)
-}
-
 /// `settle_handle_table` for a call that runs with no `OBJ0` (ORG4, A8): the caller's table cell and job from the call's context, the growth settled under its `HT`.
 #[inline(never)]
 pub(super) fn settle_handle_cell(

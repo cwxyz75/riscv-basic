@@ -2468,7 +2468,7 @@ fn words_to_bytes(words: &[u64]) -> Result<alloc::vec::Vec<u8>, Status> {
 #[inline(never)]
 fn state_write(me: u64, tid: Tid, kind: u64, buf: u64, len: usize) -> Reply {
     use abi::thread_state as ts;
-    // (the memory locks are held for the copy only: writing FP or vector state charges the job)
+    // (the memory locks are held for the copy only)
     let data = match copy_state_in(me, buf, len) {
         Ok(data) => data,
         Err(e) => return bad(e),
@@ -2477,22 +2477,16 @@ fn state_write(me: u64, tid: Tid, kind: u64, buf: u64, len: usize) -> Reply {
     // A thread that has not run is written through its starting image. One that has is parked at the return to user mode holding a `&mut` to its
     // own frame, so nobody else writes the frame: the write is left for it (`pending_regs`) and it applies it itself when it wakes.
     // (P16, TTB3: the check that the thread is stopped and parked, the write, and the flag are one hold of the target's lock: `thread_resume` and the thread's own
-    // unpark take the same lock, so the thread cannot run between them. The job that pays for FP and vector state is looked up before)
+    // unpark take the same lock, so the thread cannot run between them. The register state is paid for with the thread, T388)
     let r = match kind {
         ts::GENERAL => write_general(tid, &data),
-        ts::FP => write_fp_state(tid, job_of(tid), &data),
-        _ => write_vec_state(tid, job_of(tid), &data),
+        ts::FP => write_fp_state(tid, &data),
+        _ => write_vec_state(tid, &data),
     };
     match r {
         Ok(()) => Ok((None, None)),
         Err(e) => bad(e),
     }
-}
-
-/// The job of user thread `tid` (who pays for register state written to it), found with no lock.
-fn job_of(tid: Tid) -> Option<kcore::job::JobId> {
-    let pid = super::shared().pid_of(tid)?;
-    super::with_process(pid, |p| p.job)
 }
 
 /// The bytes of `thread_write_state` copied from the caller's buffer, under its address-space lock and the memory locks.
@@ -2544,7 +2538,7 @@ fn write_general(tid: Tid, data: &[u8]) -> Result<(), Status> {
 
 /// An FP write (the record of a thread that ran is made first, at an R point), all under the target's lock.
 #[inline(never)]
-fn write_fp_state(tid: Tid, job: Option<kcore::job::JobId>, data: &[u8]) -> Result<(), Status> {
+fn write_fp_state(tid: Tid, data: &[u8]) -> Result<(), Status> {
     let g: [u64; 33] = le_array(data);
     super::shared()
         .with_thread(tid, |t| {
@@ -2553,7 +2547,7 @@ fn write_fp_state(tid: Tid, job: Option<kcore::job::JobId>, data: &[u8]) -> Resu
             if ran {
                 t.pending_regs_entry()?;
             }
-            if !crate::fp::write_fp(t, tid, job, &g) {
+            if !crate::fp::write_fp(t, tid, &g) {
                 return Err(Status::Quota);
             }
             if ran {
@@ -2568,7 +2562,7 @@ fn write_fp_state(tid: Tid, job: Option<kcore::job::JobId>, data: &[u8]) -> Resu
 
 /// A VECTOR write (as `write_fp_state`; the registers are made before the lock).
 #[inline(never)]
-fn write_vec_state(tid: Tid, job: Option<kcore::job::JobId>, data: &[u8]) -> Result<(), Status> {
+fn write_vec_state(tid: Tid, data: &[u8]) -> Result<(), Status> {
     let regs = crate::fp::vec_regs(data).ok_or(Status::Quota)?;
     super::shared()
         .with_thread(tid, |t| {
@@ -2577,7 +2571,7 @@ fn write_vec_state(tid: Tid, job: Option<kcore::job::JobId>, data: &[u8]) -> Res
             if ran {
                 t.pending_regs_entry()?;
             }
-            if !crate::fp::write_vec(t, tid, job, regs) {
+            if !crate::fp::write_vec(t, tid, regs) {
                 return Err(Status::Quota);
             }
             if ran {

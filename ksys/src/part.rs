@@ -55,9 +55,6 @@ pub struct UThread {
     /// The thread's saved FP state, made at its first use of the unit (or a `thread_write_state`), and its vector state (OLF2).
     pub fp: Option<FBox<kcore::fp::FpThread>>,
     pub vec: Option<FBox<kcore::fp::VecThread>>,
-    /// What each was charged to its job's kernel bytes (MM5): credited when the thread ends.
-    pub fp_charge: Option<(kcore::job::JobId, u64)>,
-    pub vec_charge: Option<(kcore::job::JobId, u64)>,
     /// The `channel_call`s the thread keeps (parked) for `channel_call_resume`, at most four (CALL3, OD421). Only the thread itself changes it (a park, a resume, its exit), under
     /// this lock, which comes before `OBJ`.
     pub calls: Option<kcore::fbox::FBox<kcore::parkedset::ParkedSet>>,

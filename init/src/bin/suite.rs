@@ -62937,6 +62937,12 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
     // (and its object body, AC4: charged to the thread's job)
     let cost =
         kcore::job::THREAD_RECORD_BYTES + rt::abi::layout::KSTACK_BYTES + kcore::ipc::OBJECT_BYTES;
+    // (T388: and its FP and vector register state, charged with it so that its first use of either unit never meets the limit: a thread made with room
+    // for everything but that state is refused, not made and killed at its first vector instruction)
+    let vlenb: usize;
+    // SAFETY: reads the vector length register; the first use of the vector unit traps and the kernel enables it (VS1).
+    unsafe { core::arch::asm!("csrr {}, vlenb", out(reg) vlenb) };
+    let state = kcore::fp::FP_STATE_BYTES + kcore::fp::vec_state_bytes(vlenb);
     let limits = |kb: u64| {
         [
             u64::MAX,
@@ -62970,6 +62976,22 @@ fn thread_stacks_are_charged_to_the_job_and_credited_back() -> Outcome {
         1,
         "and no thread slot either (the main thread only)"
     );
+    ensure_eq!(
+        st(sys::job_set_limits(j, &limits(used + cost))),
+        Some(S::Ok),
+        "room for everything but the register state"
+    );
+    ensure_eq!(
+        st(sys::thread_on_stack(p, entry, base + 4 * 4096, 16)),
+        Some(S::Quota),
+        "a thread whose register state does not fit the job (T388)"
+    );
+    ensure_eq!(
+        job_use(j, R::KernelBytes)?.0,
+        used,
+        "nothing charged by that refusal"
+    );
+    let cost = cost + state;
     ensure_eq!(
         st(sys::job_set_limits(j, &limits(used + cost))),
         Some(S::Ok),
