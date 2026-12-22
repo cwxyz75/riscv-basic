@@ -60819,7 +60819,24 @@ fn ctest_locks_case(which: &[u8]) -> Result<i64, Detail> {
 /// numbers and the paged files are fsd's): the same program, the same host oracle, `/tmp` a directory of an `fsd` volume of the disk rig (a machine with no disk
 /// has no rig: the test is then not run). Each case in a job of its own, on one volume.
 fn record_locks_through_fsd_match_the_host() -> Outcome {
-    let Some(mut rig) = DiskRig::start("fsdlocks")? else {
+    ctest_cases_on_fsd(
+        "fsdlocks",
+        b"locks",
+        &[
+            &b"overlap"[..],
+            b"close",
+            b"flock",
+            b"exit",
+            b"killed",
+            b"identity",
+        ],
+    )
+}
+
+/// `ctest <topic> <case> /tmp` for each case, in a job of its own each, with `/tmp` a directory of an `fsd` volume of the disk rig (a machine with no disk has no
+/// rig: the test is then not run). Each case must exit 0.
+fn ctest_cases_on_fsd(label: &str, topic: &[u8], cases: &[&[u8]]) -> Outcome {
+    let Some(mut rig) = DiskRig::start(label)? else {
         return Ok(());
     };
     let (fsd, mut root, fj) = rig.fsd(&[])?;
@@ -60831,14 +60848,7 @@ fn record_locks_through_fsd_match_the_host() -> Outcome {
         offset: off,
         len,
     };
-    for case in [
-        &b"overlap"[..],
-        b"close",
-        b"flock",
-        b"exit",
-        b"killed",
-        b"identity",
-    ] {
+    for &case in cases {
         let rootj = root_job()?;
         let j = job(rootj, u64::MAX, u64::MAX, u64::MAX);
         sys::handle_close(rootj);
@@ -60850,7 +60860,7 @@ fn record_locks_through_fsd_match_the_host() -> Outcome {
         let tmp = root
             .open(b"t", pfl::DIRECTORY, RW_DIR)
             .map_err(|e| msg_e(e, line!()))?;
-        let args: [&[u8]; 4] = [b"ctest", b"locks", case, b"/tmp"];
+        let args: [&[u8]; 4] = [b"ctest", topic, case, b"/tmp"];
         let s = Startup::with(&args, &[], &[(b"/", 0), (b".", 1), (b"/tmp", 2)], &[]).unwrap();
         let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
         let p = image
@@ -60870,7 +60880,8 @@ fn record_locks_through_fsd_match_the_host() -> Outcome {
             let _ = core::fmt::Write::write_fmt(
                 &mut d,
                 format_args!(
-                    "ctest locks {} on fsd exits 0: got {code}",
+                    "ctest {} {} on fsd exits 0: got {code}",
+                    String::from_utf8_lossy(topic),
                     String::from_utf8_lossy(case)
                 ),
             );
@@ -60975,6 +60986,32 @@ fn fork_shares_file_offsets() -> Outcome {
         "ctest fork offsets exits 0 (4/7/9: a child's check failed, 5: the child's read did not move our offset, 8: its seek did not, 10: its close closed ours)"
     );
     Ok(())
+}
+
+/// STR23 (OD446): `fork` of a process with a writable private mapping of a file, over a /tmp file and over a disk file served by `fsd` alike (the disk half is not run on a machine
+/// with no disk): map, write, fork; neither side sees the other's later writes; a page nobody wrote follows the file for both; the parent lets go first and the child still reads and writes; a
+/// second mapping forked three times. The file is unlinked at the end.
+fn fork_with_a_private_file_mapping() -> Outcome {
+    let code = ctest_fork_case(b"privatefile", u64::MAX)?;
+    ensure_eq!(
+        code,
+        0,
+        "ctest fork privatefile on /tmp exits 0 (5: the fork was refused, 6/8: a write crossed the fork, 7: pwrite, 100 plus a code: the child's check; 12: a later fork's child; 14: the last read; -1001: a fault)"
+    );
+    ctest_cases_on_fsd("forkpriv", b"fork", &[b"privatefile"])
+}
+
+/// STR23 (OD446): a cut of the file under a private mapping that is forked: the file is cut to a page and grown again while the parent maps a private copy and the child a SNAPSHOT of it
+/// (every page read first); what each wrote stays its own and what neither wrote reads zeros after the growth, in both. On /tmp and on a disk file.
+fn a_cut_under_a_forked_private_mapping() -> Outcome {
+    let code = ctest_fork_case(b"privatecut", u64::MAX)?;
+    // (77: the memory file server's file does not shrink while it is mapped, as for any VMO with children: nothing under the fork to cut there, and the disk file's run below is the test)
+    ensure_eq!(
+        code,
+        77,
+        "ctest fork privatecut on /tmp exits 77 (the file does not shrink: EBUSY; STR24 flips this) (5: the fork was refused, 8/9: the parent's pages after the cut, 100 plus a code: the child's check; 10: the child's write reached us; -1001: a fault)"
+    );
+    ctest_cases_on_fsd("forkcut", b"fork", &[b"privatecut"])
 }
 
 /// CALL4, CALL3 (OD421, OD379): an interrupted file call. Interrupted before the server read the request, it is withdrawn: NOT_DELIVERED, nothing kept, nothing
@@ -70124,6 +70161,14 @@ pub fn app_main() -> i32 {
             fork_shares_file_offsets,
         ),
         (
+            "fork_with_a_private_file_mapping",
+            fork_with_a_private_file_mapping,
+        ),
+        (
+            "a_cut_under_a_forked_private_mapping",
+            a_cut_under_a_forked_private_mapping,
+        ),
+        (
             "an_interrupted_file_call_resumes",
             an_interrupted_file_call_resumes,
         ),
@@ -71249,6 +71294,18 @@ pub fn app_main() -> i32 {
             stream_tests::a_forked_private_mapping_lets_the_file_go,
         ),
         (
+            "a_hundred_forks_do_not_deepen_the_chain",
+            stream_tests::a_hundred_forks_do_not_deepen_the_chain,
+        ),
+        (
+            "an_unwritten_page_of_a_forked_copy_comes_from_the_pager_after_a_reclaim",
+            stream_tests::an_unwritten_page_of_a_forked_copy_comes_from_the_pager_after_a_reclaim,
+        ),
+        (
+            "a_forked_private_mapping_over_a_pagers_file_lets_it_go",
+            stream_tests::a_forked_private_mapping_over_a_pagers_file_lets_it_go,
+        ),
+        (
             "a_view_made_after_the_signal_lowers_it",
             stream_tests::a_view_made_after_the_signal_lowers_it,
         ),
@@ -71515,6 +71572,10 @@ pub fn app_main() -> i32 {
         (
             "a_servers_own_stream_write_ends_a_wait_for_a_grant",
             stream_tests::a_servers_own_stream_write_ends_a_wait_for_a_grant,
+        ),
+        (
+            "a_grant_taken_back_while_a_write_waits_for_pages_is_asked_as_a_write_and_a_refusal_ends_it_short",
+            stream_tests::a_grant_taken_back_while_a_write_waits_for_pages_is_asked_as_a_write_and_a_refusal_ends_it_short,
         ),
         (
             "a_request_for_leave_says_whether_a_fault_or_a_write_asked",

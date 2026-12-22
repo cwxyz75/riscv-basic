@@ -72,6 +72,12 @@ struct W {
 
 impl W {
     fn new(seed: u64) -> W {
+        W::with_root(seed, false)
+    }
+
+    /// A world whose root is an ordinary VMO, or (`pager`, STR23) a **pager's**: its pages are supplied, and the family below it is copies of it and SNAPSHOTs of the copies, hidden nodes
+    /// under a pager (the root itself is never a SNAPSHOT's source: `NotCopyable`).
+    fn with_root(seed: u64, pager: bool) -> W {
         let mm = Mm {
             db: FrameDb::new(4000, 40_000),
             mem: FakeMem::default(),
@@ -80,9 +86,12 @@ impl W {
         let mut jobs = Jobs::new();
         let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
         vmos.reserve_one().unwrap();
-        let root = vmos
-            .create_in(&mut jobs, ROOT_PAGES, job, vmos.host_uids(1))
-            .unwrap();
+        let root = if pager {
+            vmos.create_pager_in(&mut jobs, ROOT_PAGES, job, (7, None), 1, vmos.host_uids(1))
+        } else {
+            vmos.create_in(&mut jobs, ROOT_PAGES, job, vmos.host_uids(1))
+                .unwrap()
+        };
         W {
             mm,
             vmos,
@@ -739,6 +748,28 @@ fn owner_major_next(
 
 /// Space 0 maps the whole root and writes every page of it: a read through a child then maps the root's own frame.
 fn commit_root(w: &mut W) {
+    // (a pager's root: its pages are supplied from a source of the pager's own, so that the faults below find them)
+    if w.vmos.is_pager(w.root) {
+        w.vmos.reserve_one().unwrap();
+        let src = w
+            .vmos
+            .create_in(&mut w.jobs, ROOT_PAGES, w.job, w.vmos.host_uids(1))
+            .unwrap();
+        w.vmos
+            .write(
+                &mut w.mm,
+                &mut w.jobs,
+                src.id,
+                0,
+                &vec![0x5a; (ROOT_PAGES * PAGE) as usize],
+            )
+            .unwrap();
+        let r = w
+            .vmos
+            .supply(&mut w.mm, &mut w.jobs, w.root, 0, ROOT_PAGES, src.id, 0);
+        assert_eq!(r, Ok(ROOT_PAGES));
+        let _ = w.vmos.release(&mut w.mm, &mut w.jobs, src.id);
+    }
     let mut a = AddressSpace::new(PageTable::new(&mut w.mm).unwrap());
     a.set_owner_fresh(w.next_owner);
     let vr_root = w.vmos.vr(w.root);
@@ -763,7 +794,13 @@ fn commit_root(w: &mut W) {
 }
 
 fn run(seed: u64, walker: Walker) -> Result<(), String> {
-    let mut w = W::new(seed);
+    run_in(seed, walker, false)
+}
+
+/// `run` over a family whose root is a pager's VMO when `pager` (STR23): the walks of a reclaim, a cut, a swap-out of a hidden node and aging, from the file down through copies and the hidden
+/// nodes of SNAPSHOTs of them.
+fn run_in(seed: u64, walker: Walker, pager: bool) -> Result<(), String> {
+    let mut w = W::with_root(seed, pager);
     commit_root(&mut w);
     for _ in 0..30 {
         w.op();
@@ -820,6 +857,57 @@ fn the_walker_visits_every_owner_of_every_node_and_leaves_nothing_stale() {
     assert!(
         live >= SEEDS as usize / 4,
         "only {live} swap-outs ended in transit after a visit"
+    );
+}
+
+/// STR23: the same walks over a family whose root is a pager's VMO. A hidden node (a SNAPSHOT of a copy of the file) has no mapping and may shadow a page of the file; the walk from the
+/// file (a reclaim's, a cut's, a decommit's) passes through it to the mappings of its children, and a swap-out of a page of the node itself walks the same.
+#[test]
+fn the_walker_visits_every_owner_of_every_node_under_a_pager_and_leaves_nothing_stale() {
+    let before = LIVE_SWAPS.with(|c| c.get());
+    for seed in 0..SEEDS {
+        if let Err(e) = run_in(seed, Walker::Real, true) {
+            panic!("{e}");
+        }
+    }
+    let live = LIVE_SWAPS.with(|c| c.get()) - before;
+    eprintln!("under a pager: swap-outs with a live stale check: {live} in {SEEDS} seeds");
+    assert!(
+        live >= SEEDS as usize / 8,
+        "only {live} swap-outs ended in transit after a visit"
+    );
+}
+
+/// The pager-rooted model reaches what it is for: hidden nodes under the pager's VMO (a SNAPSHOT of a copy of it), with mappers below them, in a tenth of the seeds at least; and the
+/// control that stops at the first owner is caught there too.
+#[test]
+fn the_pager_rooted_model_reaches_hidden_nodes_under_the_pager() {
+    let (mut hidden, mut mapped) = (0, 0);
+    for seed in 0..SEEDS {
+        let mut w = W::with_root(seed, true);
+        commit_root(&mut w);
+        for _ in 0..60 {
+            w.op();
+        }
+        let h = w.hidden();
+        hidden += usize::from(!h.is_empty());
+        mapped += usize::from(h.iter().any(|&t| !w.meeting(t, 0, ROOT_PAGES).is_empty()));
+        for &t in &h {
+            assert!(
+                w.vmos.pager_in_chain(t),
+                "a hidden node under a pager has its bit"
+            );
+        }
+    }
+    eprintln!("under a pager: hidden nodes in {hidden} of {SEEDS} seeds, with mappers in {mapped}");
+    assert!(hidden >= SEEDS as usize / 4 && mapped >= SEEDS as usize / 10);
+    let n = (0..SEEDS)
+        .filter(|&s| run_in(s, Walker::StopAtFirst, true).is_err())
+        .count();
+    eprintln!("under a pager: StopAtFirst caught on {n} of {SEEDS} seeds");
+    assert!(
+        n >= SEEDS as usize / 10,
+        "the control went unnoticed under a pager"
     );
 }
 

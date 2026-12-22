@@ -1836,6 +1836,10 @@ pub(crate) fn writev_file<'a>(
             let mut skip = done;
             let mut rest: Vec<[u64; 2]> = Vec::new();
             if rest.try_reserve(iov.len()).is_err() {
+                if done == 0 {
+                    errno::set(12);
+                    return Some(-1);
+                }
                 break;
             }
             for p in &iov {

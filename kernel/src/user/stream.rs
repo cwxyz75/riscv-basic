@@ -280,8 +280,9 @@ fn wait_need(holding: bool) -> Waited {
             }
         }
         kcore::aspace::NeedKind::Page => {
-            // (STR26: nothing is held across a wait for a server: the need goes back, and the caller lets go first)
-            if holding {
+            // (STR26: nothing is held across a wait for a server: the need goes back, and the caller lets go first. A need for a grant (a trapped file's page whose grant was taken back) goes back whether or not the call holds a hold:
+            // the stream write's own wait for it is `page_blocked`'s, which asks as a write (the fifth word 0) and keeps a refusal)
+            if holding || need.page >= kcore::pager::GRANT_KEY {
                 crate::vmofam::put_need(need);
                 return Waited::Blocked;
             }
