@@ -1303,3 +1303,65 @@ fn big_calls_go_through_on_a_small_volume_with_a_syncs_help() {
     g.flush_file(&mut k, &mut c, &mut f, id, 0).unwrap();
     assert_eq!(f.size(id).unwrap(), 400 * PAGE);
 }
+
+/// A volume with no room for a promise of 64 pages still takes smaller grants: the writer is refused for space only when not even a page can be promised, so a volume is filled well past what
+/// 64-page promises would allow (a promise of 64 pages costs several hundred blocks on a volume of 1,536).
+#[test]
+fn a_small_volume_is_filled_by_smaller_grants_before_it_is_refused() {
+    let mut f = fs(1536);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(10_000));
+    let id = open_file(&mut c, &mut k, &mut f, "a");
+    let page = vec![5u8; PAGE as usize];
+    let mut pages = 0u64;
+    loop {
+        match app_write(&mut g, &mut k, &mut c, &mut f, id, pages * PAGE, &page) {
+            Ok(()) => pages += 1,
+            Err(st) => {
+                assert_eq!(st, status::NO_SPACE);
+                break;
+            }
+        }
+        if pages.is_multiple_of(16) {
+            pass(&mut g, &mut k, &mut c, &mut f);
+        }
+        assert!(pages < 1536);
+    }
+    assert!(
+        pages >= 850,
+        "{pages} pages of 1,536 blocks before the refusal"
+    );
+    g.flush_file(&mut k, &mut c, &mut f, id, 0).unwrap();
+    f.commit().unwrap();
+    assert_eq!(
+        f.size(id).unwrap(),
+        pages * PAGE,
+        "what was accepted is on the volume"
+    );
+}
+
+/// The same with no pass of writeback between the calls (the server's commit interval is 2 s: a writer fills a small volume well inside it): the grants of the file's own written pages are written back to
+/// free their promises when a promise does not fit, and the volume is not refused at a sixth of its blocks.
+#[test]
+fn a_small_volume_is_filled_by_one_writer_with_no_pass_between_its_calls() {
+    let mut f = fs(1536);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(10_000));
+    let id = open_file(&mut c, &mut k, &mut f, "a");
+    let page = vec![5u8; PAGE as usize];
+    let mut pages = 0u64;
+    loop {
+        match app_write(&mut g, &mut k, &mut c, &mut f, id, pages * PAGE, &page) {
+            Ok(()) => pages += 1,
+            Err(st) => {
+                assert_eq!(st, status::NO_SPACE);
+                break;
+            }
+        }
+        assert!(pages < 1536);
+    }
+    assert!(
+        pages >= 850,
+        "{pages} pages of 1,536 blocks before the refusal"
+    );
+    g.flush_file(&mut k, &mut c, &mut f, id, 0).unwrap();
+    assert_eq!(f.size(id).unwrap(), pages * PAGE);
+}

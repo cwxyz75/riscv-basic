@@ -283,13 +283,21 @@ impl Grants {
         // (the blocks promised to what is dirty are the volume's room too: write the oldest records back, one at a time, until a promise fits. What a transaction spends it takes from its own promise, and
         // the rest of it is free at once)
         let mut tried = BTreeSet::new();
-        while let Some(node) = self
-            .order
-            .values()
-            .copied()
-            .find(|n| !tried.contains(n) && Some(*n) != self.keep)
-        {
+        while let Some(node) = self.order.values().copied().find(|n| !tried.contains(n)) {
             tried.insert(node);
+            if Some(node) == self.keep {
+                // (the file the request is for: only a record every page of which is dirty is written, since its writeback takes back no grant the writer is waiting to use)
+                let at = self.files.get(&node).and_then(|recs| {
+                    recs.iter().position(|r| {
+                        p.dirty(node, r.first, r.pages)
+                            .is_ok_and(|l| l.runs.len() == 1 && l.runs[0] == (r.first, r.pages))
+                    })
+                });
+                let Some(i) = at else { continue };
+                if let Some(recs) = self.files.get_mut(&node) {
+                    recs.swap(0, i);
+                }
+            }
             if let Step::Done(..) = self.write_record(p, cache, fs, node, wall) {
                 if let Ok(r) = fs.reserve_pages(pages) {
                     return Some(r);
@@ -403,18 +411,18 @@ impl Grants {
         let mut got = 0;
         while got < want {
             let c = (want - got).min(MAX_RUN_PAGES);
-            let r = match self.promise(p, cache, fs, wall, c, &mut committed) {
-                Some(r) => Some(r),
-                None => {
-                    // (only what was asked fits: a record for that, when the run would have gone beyond it)
-                    let rest = asked.saturating_sub(got);
-                    if rest > 0 && rest < c {
-                        self.promise(p, cache, fs, wall, rest, &mut committed)
-                    } else {
-                        None
-                    }
-                }
-            };
+            let mut r = self.promise(p, cache, fs, wall, c, &mut committed);
+            // (what fits: a promise for fewer pages costs fewer blocks, so a volume that has no room for a run of 64 still takes a smaller one, down to a page, before the grant is refused for space.
+            // Only what was asked comes first: a record for that, when the run would have gone beyond it)
+            let rest = asked.saturating_sub(got);
+            if r.is_none() && rest > 0 && rest < c {
+                r = self.promise(p, cache, fs, wall, rest, &mut committed);
+            }
+            let mut half = c / 2;
+            while r.is_none() && half >= 1 {
+                r = self.promise(p, cache, fs, wall, half, &mut committed);
+                half /= 2;
+            }
             let Some(r) = r else { break };
             let n = r.pages();
             made.push((first + got, n, r));
