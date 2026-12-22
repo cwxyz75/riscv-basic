@@ -6684,15 +6684,24 @@ pub fn a_cached_stream_read_is_measured_against_a_plain_copy() -> Outcome {
 
 /// The fifth word of the request at the head of `ch` (1: a fault's, 0: a call's), after checking its kind and offset.
 fn grant_word(ch: u64, offset: u64) -> Result<u64, Detail> {
-    let r = sys::object_wait(ch, sig::READABLE, sys::clock_get() + 2000);
-    ensure_eq!(r.status, 0, "a request arrives");
     let mut b = [0u8; 40];
-    let r = ok(
-        sys::channel_read(ch, b.as_mut_ptr(), 40, core::ptr::null_mut(), 0),
-        "read the request",
-    )?;
-    ensure_eq!(r.a1, 40, "40 bytes");
-    let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+    let w = |b: &[u8; 40], i: usize| {
+        u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]))
+    };
+    // (a WRITEBACK hint, sent when a page goes dirty, may come between: it is not what is looked at here, and is read past)
+    loop {
+        let r = sys::object_wait(ch, sig::READABLE, sys::clock_get() + 2000);
+        ensure_eq!(r.status, 0, "a request arrives");
+        let r = ok(
+            sys::channel_read(ch, b.as_mut_ptr(), 40, core::ptr::null_mut(), 0),
+            "read the request",
+        )?;
+        ensure_eq!(r.a1, 40, "40 bytes");
+        if w(&b, 3) != rt::abi::pager::WRITEBACK {
+            break;
+        }
+    }
+    let w = |i: usize| w(&b, i);
     ensure_eq!(
         (w(1), w(3)),
         (offset, rt::abi::pager::GRANT),
