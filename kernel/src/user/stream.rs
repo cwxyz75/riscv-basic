@@ -587,14 +587,36 @@ pub(super) fn xfer_call(cx: &mut super::call::CallCx, writing: bool, a: [u64; 6]
     }
     let job = cx.job;
     let r = if writing {
-        write_call(cell, (st, job), vec, offset)
+        write_reply(cell, (st, job), vec, offset)
     } else {
-        read_call(cell, st, vec, offset)
+        read_reply(cell, st, vec, offset)
     };
     crate::vmofam::release_vmo(st.vmo);
-    match r {
+    r
+}
+
+/// A read's answer: the count, or the status. A frame of its own (KT13).
+#[inline(never)]
+fn read_reply(cell: &klock::aslock::AsCell, st: ipc::StreamObj, vec: Vector, offset: u64) -> Reply {
+    match read_call(cell, st, vec, offset) {
         Ok(n) => Ok((Some(n), None)),
         Err(e) => bad(e),
+    }
+}
+
+/// A write's answer: the count, or the status; QUOTA at a job's limit with nothing moved carries the answer's `a2` (STR25: 1 if pages not written back yet are paid for at or below the job that
+/// refused, else 0). A frame of its own (KT13).
+#[inline(never)]
+fn write_reply(
+    cell: &klock::aslock::AsCell,
+    (st, job): (ipc::StreamObj, JobId),
+    vec: Vector,
+    offset: u64,
+) -> Reply {
+    match write_call(cell, (st, job), vec, offset) {
+        Ok(n) => Ok((Some(n), None)),
+        Err(Stop::Quota(a2)) => Err((Status::Quota, None, Some(a2))),
+        Err(Stop::Status(e)) => bad(e),
     }
 }
 
@@ -642,11 +664,11 @@ fn write_prepare(
     Ok(flags)
 }
 
-/// Why a chunk of a write did not go: a status, or (STR6) the job at whose limit a writer of a file made with `WRITER_PAYS` was refused, which the call waits at once it has let go of its holds. One word
-/// like `Status`, carried by the `Err` of the chunks' results (so that no frame of the chain has a parameter for it: KT13).
+/// Why a chunk of a write did not go: a status, or (STR25) QUOTA at a job's limit with the answer's `a2`: 1 if pages of a file that are not written back yet are paid for by the job that refused or
+/// one below it, else 0. One word like `Status`, carried by the `Err` of the chunks' results (so that no frame of the chain has a parameter for it: KT13). The kernel waits for nothing (OD451).
 enum Stop {
     Status(Status),
-    Full(JobId),
+    Quota(u64),
 }
 
 impl From<Status> for Stop {
@@ -663,40 +685,30 @@ fn write_call(
     (st, job): (ipc::StreamObj, JobId),
     mut vec: Vector,
     offset: u64,
-) -> Result<u64, Status> {
+) -> Result<u64, Stop> {
     let use_seek = offset == abi::stream::AT_SEEK;
     let mut buf: Vec<u8> = Vec::new();
     let flags = write_prepare(cell, st, (&mut vec, &mut buf), offset)?;
     if vec.total == 0 {
         return Ok(0);
     }
-    let mut wait = super::dirtywait::DirtyWait::new();
-    loop {
-        // (the seek hold first, the append hold second: the order every call takes them in)
-        if use_seek {
-            let got = acquire(Which::Stream(st.vmo, st.key));
-            if got != Got::Held {
-                return Err(held_status(got));
-            }
-        }
-        let r = write_appending(
-            cell,
-            (st, job),
-            (flags, offset, use_seek),
-            (&mut vec, &mut buf),
-        );
-        if use_seek {
-            release(Which::Stream(st.vmo, st.key));
-        }
-        match r {
-            Err(Stop::Full(level)) => match wait.refused(level) {
-                super::dirtywait::Next::Retry => {}
-                super::dirtywait::Next::Fail(s) => return Err(s),
-            },
-            Err(Stop::Status(s)) => return Err(s),
-            Ok(n) => return Ok(n),
+    // (the seek hold first, the append hold second: the order every call takes them in)
+    if use_seek {
+        let got = acquire(Which::Stream(st.vmo, st.key));
+        if got != Got::Held {
+            return Err(held_status(got).into());
         }
     }
+    let r = write_appending(
+        cell,
+        (st, job),
+        (flags, offset, use_seek),
+        (&mut vec, &mut buf),
+    );
+    if use_seek {
+        release(Which::Stream(st.vmo, st.key));
+    }
+    r
 }
 
 /// The append hold of a write, if it needs it (an append, or a write that ends past the content size when it starts), and the chunks. A frame of its own (KT13).
@@ -817,7 +829,7 @@ fn write_last(
     (appending, at): (bool, u64),
     (buf, more): (&[u8], u64),
 ) -> Option<(usize, u64)> {
-    // (the chunk after the first: bytes have moved, so a refusal ends the call short and no wait is made: the level is not told)
+    // (the chunk after the first: bytes have moved, so a refusal ends the call short)
     write_chunk(
         st,
         job,
@@ -833,8 +845,8 @@ enum Wrote {
     Done(usize, u64),
     /// The chunk ends past the file's limit and the file's pager has not allowed it: wait for a grant (STR2).
     Grant,
-    /// The pages the write pays for were refused by this job's limit (STR6): the call lets go of its holds and waits there for its own dirty pages to be written back.
-    Full(JobId),
+    /// The pages the write pays for were refused by a job's limit (STR25): QUOTA at once, and `a2` of the answer (1 if pages not written back yet are paid for at or below the job that refused).
+    Refused(u64),
 }
 
 /// One chunk of a write, in the sections of the VMO's family, with the code-creation policy's claim (T384) in the first: the bytes written and where. `more` is what the whole write has left
@@ -869,8 +881,7 @@ fn chunk_rounds(
         match chunk_round(st, job, (off, data, more), at)? {
             Wrote::Done(n, wrote_at) => return Ok((n, wrote_at)),
             Wrote::Grant => granted(st, at, &mut refused)?,
-            // (STR6: the job that refused is the call's to wait at, once it has let go of its holds)
-            Wrote::Full(level) => return Err(Stop::Full(level)),
+            Wrote::Refused(a2) => return Err(Stop::Quota(a2)),
         }
         if super::lifecycle::killed_now().is_some() {
             return Err(Status::Interrupted.into());
@@ -884,16 +895,15 @@ fn refusal_dropped(f: &mut kcore::vmofam::Sec<'_, kmem::DirectMap>) {
     let _ = f.jobs.counters().take_refusal();
 }
 
-/// A section's charge was refused (`Quota`): the job that refused it, if the writer of a file made with `WRITER_PAYS` waits there, else a plain QUOTA (STR6). A frame of its own (KT13).
+/// A section's charge was refused (`Quota`): the answer's `a2`, whether the job that refused (the ledger noted it on this hart) or one below it pays for a page of a file that is not written back yet
+/// (`Jobs::dirty_paid`, one load). A refusal that no job's limit made (kernel bytes, the machine's commit) has no level and says 0. A frame of its own (KT13).
 #[inline(never)]
-fn quota_wrote(
-    f: &mut kcore::vmofam::Sec<'_, kmem::DirectMap>,
-    (vmo, job): (u64, JobId),
-) -> Result<Option<Wrote>, Status> {
-    match f.jobs.counters().take_refusal() {
-        Some(level) if f.vmos.writer_waits(vmo, job) => Ok(Some(Wrote::Full(level))),
-        _ => Err(Status::Quota),
-    }
+fn quota_refused(f: &mut kcore::vmofam::Sec<'_, kmem::DirectMap>) -> Wrote {
+    let a2 = match f.jobs.counters().take_refusal() {
+        Some(level) => u64::from(f.jobs.counters().dirty_paid(level) > 0),
+        None => 0,
+    };
+    Wrote::Refused(a2)
 }
 
 /// The sections of one chunk until it is written or needs a grant (`write_chunk`'s loop body). A frame of its own (KT13).
@@ -926,8 +936,8 @@ fn chunk_round(
             Ok(Some((n, wrote_at))) => Ok(Some(Wrote::Done(n, wrote_at))),
             Ok(None) => Ok(None),
             Err(kcore::aspace::VmoError::NeedGrant) => Ok(Some(Wrote::Grant)),
-            // (STR6: pages a writer pays for, refused at a job's limit: the writer of a file made with WRITER_PAYS waits there; the server's own job and every other refusal is a plain QUOTA)
-            Err(kcore::aspace::VmoError::Quota) => quota_wrote(&mut f, (st.vmo.id, job)),
+            // (STR25: refused at a limit: QUOTA at once, and whether pages not written back yet hold the room)
+            Err(kcore::aspace::VmoError::Quota) => Ok(Some(quota_refused(&mut f))),
             Err(e) => Err(ksys::stream::file_status(e)),
         }
     })

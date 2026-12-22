@@ -431,12 +431,6 @@ pub struct JobBody {
     /// Moves every time the job's scheduling limits are set or lowered ([`Jobs::set_sched`], OLF4, P28): a priority set against a maximum read
     /// with an older generation is looked at again. Under the job's lock, with the limits.
     sched_gen: u64,
-    /// STR6: the file VMOs that hold pages this job **itself** pays for (a page of a pager's VMO whose payer is this job and not the VMO's), by the VMO's uid: its place (to name it) and how
-    /// many such pages it holds. One entry per (VMO, payer), made before the first page is recorded (`Jobs::dirty_attach`, which may refuse: NO_MEMORY, nothing changed) and gone with the
-    /// last. Under this job's lock; what the wait looks in for a VMO to ask a writeback of.
-    dirty_vmos: crate::fmap::FMap<u64, (u64, u64)>,
-    /// STR6: the writers waiting at this level for their own dirty pages to be written back (the head of a list of nodes on their stacks, `crate::dirty::DirtyWaiter`).
-    dirty_waiters: crate::pager::WaitHead,
 }
 
 impl JobBody {
@@ -449,8 +443,6 @@ impl JobBody {
             pagers: crate::fmap::FSet::new(),
             children: crate::fmap::FSet::new(),
             sched_gen: 0,
-            dirty_vmos: crate::fmap::FMap::new(),
-            dirty_waiters: crate::pager::WaitHead::new(),
         }
     }
 }
@@ -593,11 +585,8 @@ struct Hot {
     /// The parent the dead job's slot is to be taken out of (its index plus one), kept by `free_record` since the head's own `parent` is reset with the
     /// record. Only meaningful while the slot is on the unlink stack.
     unlink_parent: AtomicU32,
-    /// STR6: the job's counts for the wait for its dirty pages (`crate::dirty::Level`): its subtree's pages of pager's files it pays for, its writers waiting, the pages credited and not yet woken for.
+    /// STR6: the job's count of the dirty pages it pays for (`crate::dirty::Level`): its subtree's pages of pager's files it pays for.
     lvl: crate::dirty::Level,
-    /// STR6: the next level on the stack of levels owed a wake (`Jobs::dirty_wake_pop`), and whether this one is on it.
-    dwake_next: AtomicU32,
-    dqueued: AtomicBool,
 }
 
 impl Hot {
@@ -612,8 +601,6 @@ impl Hot {
             unlink_next: AtomicU32::new(UNLINK_NIL),
             unlink_parent: AtomicU32::new(0),
             lvl: crate::dirty::Level::new(),
-            dwake_next: AtomicU32::new(UNLINK_NIL),
-            dqueued: AtomicBool::new(false),
         }
     }
 }
@@ -698,9 +685,6 @@ struct Tree {
     /// pushed again finds the count moved and tries again (no ABA). A slot's link is read before the compare-and-swap that proves it still the head's: the
     /// slots' memory is never freed, so the read is of live memory. No lock, flag or busy bit: a consumer holds the one slot it popped and nothing else.
     unlink: AtomicU64,
-    /// STR6: the stack of levels owed a wake of their writers (`Jobs::dirty_wake_pop`), in the unlink stack's form: `(pops << 32) | first slot`, [`UNLINK_NIL`] in the low half for none. A credit that
-    /// leaves a level with waiters pushes it (once at a time, `Hot::dqueued`); the kernel's memory worker pops and wakes.
-    dwake: AtomicU64,
 }
 
 pub use crate::swapmap::SWAP_AREAS_MAX;
@@ -1036,7 +1020,6 @@ impl Jobs {
             machine,
             heads,
             unlink: AtomicU64::new(u64::from(UNLINK_NIL)),
-            dwake: AtomicU64::new(u64::from(UNLINK_NIL)),
         }))
     }
 

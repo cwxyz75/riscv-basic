@@ -46,14 +46,6 @@ pub fn app_main() -> i32 {
         87 => {
             // T384: a program whose job gets the code-creation policy (`MAKE_EXEC`) after it started: it says it is ready, and for every message it is sent (the first
             // carries a VMO handle, which it keeps) it writes one byte into that VMO with `vmo_write` and answers the call's status as four bytes
-            // (STR6: the pages the `i` message's thread will use are touched now, before the writer's job is put at its limit: a stack page faulted in later is a charge the job has no room for)
-            // SAFETY: `STACK` is this program's own static, used only as the stack of the one thread `i` starts, which has not been started; a volatile write of one byte at each page of it.
-            unsafe {
-                let base = core::ptr::addr_of_mut!(STACK) as *mut u8;
-                core::ptr::write_volatile(base, 0);
-                core::ptr::write_volatile(base.add(4096), 0);
-                core::ptr::write_volatile(base.add(8191), 0);
-            }
             rt::sys::channel_write(rt::BOOTSTRAP, b"r".as_ptr(), 1, core::ptr::null(), 0);
             let mut vmo = 0u64;
             loop {
@@ -71,8 +63,7 @@ pub fn app_main() -> i32 {
                 if r.a2 == 1 {
                     vmo = got[0];
                 }
-                // (STR6: `S` writes 68 KiB (a chunk and a page) through the stream and answers the status, then the count it moved as eight bytes; `i` does the one-byte write on a second thread, and `k` interrupts that
-                // thread: a write that waits is ended by an interrupt, and the answer is its status)
+                // (STR6: `S` writes 68 KiB (a chunk and a page) through the stream and answers the status, then the count it moved as eight bytes)
                 if byte[0] == b'S' {
                     let w = rt::sys::stream_xfer(
                         vmo,
@@ -87,14 +78,13 @@ pub fn app_main() -> i32 {
                     rt::sys::channel_write(rt::BOOTSTRAP, count.as_ptr(), 8, core::ptr::null(), 0);
                     continue;
                 }
-                if byte[0] == b'i' {
-                    WD_VMO.store(vmo, core::sync::atomic::Ordering::SeqCst);
-                    let t = spawn(wd_writer, 0);
-                    WD_THREAD.store(t, core::sync::atomic::Ordering::SeqCst);
-                    continue;
-                }
-                if byte[0] == b'k' {
-                    rt::sys::thread_interrupt(WD_THREAD.load(core::sync::atomic::Ordering::SeqCst));
+                // (STR25: `q` is `s` that answers the status and then `a2`, the one bit of the refusal, as eight bytes)
+                if byte[0] == b'q' {
+                    let w = rt::sys::stream_xfer(vmo, true, b"w".as_ptr() as *mut u8, 1, 0);
+                    let answer = w.status.to_le_bytes();
+                    rt::sys::channel_write(rt::BOOTSTRAP, answer.as_ptr(), 4, core::ptr::null(), 0);
+                    let a2 = (w.a2 as u64).to_le_bytes();
+                    rt::sys::channel_write(rt::BOOTSTRAP, a2.as_ptr(), 8, core::ptr::null(), 0);
                     continue;
                 }
                 // (STR1: a message whose byte is `s` is written to the handle as a stream, with `stream_writev`, at offset 0)
@@ -1371,23 +1361,6 @@ struct Stack([u8; 8192]);
 static mut STACK: Stack = Stack([0; 8192]);
 
 static mut WD_BUF: [u8; 69632] = [0x5a; 69632];
-static WD_VMO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-static WD_THREAD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-/// STR6 (role 87, message `i`): the one-byte stream write on a thread of its own, so that the first thread can interrupt it; its status is the answer.
-extern "C" fn wd_writer(_: usize) -> ! {
-    let byte = *b"w";
-    let w = rt::sys::stream_xfer(
-        WD_VMO.load(core::sync::atomic::Ordering::SeqCst),
-        true,
-        byte.as_ptr() as *mut u8,
-        1,
-        0,
-    );
-    let answer = w.status.to_le_bytes();
-    rt::sys::channel_write(rt::BOOTSTRAP, answer.as_ptr(), 4, core::ptr::null(), 0);
-    rt::sys::thread_exit(0)
-}
 
 /// Start a second thread running `f(arg)` on a static stack; returns its thread handle.
 fn spawn(f: extern "C" fn(usize) -> !, arg: usize) -> u64 {

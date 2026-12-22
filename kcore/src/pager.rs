@@ -48,17 +48,6 @@ pub type Outcome = Result<(), Status>;
 /// (The pager object is sized to its largest body: a second head for the grants would not fit its cell, and one index with disjoint keys has the same rules.)
 pub const GRANT_KEY: u64 = 1 << 62;
 
-/// The base of the keys of writers' waits for **write-back** (STR6): a stream write refused at a job's limit asks the pager of a file VMO whose dirty pages its job (or one below it) pays for to write
-/// them back, and the request is a node in the pager's index under `(VMO uid, writeback_key(thread))`: **one entry for each waiting thread**, so that each carries a request of its own (the index's
-/// unsent list, as a grant's and a page's: a full channel does not lose it) and no waiter's request depends on another's staying. Between a page's keys (below 2^26) and a grant's
-/// (`GRANT_KEY` and up): the three never share a key; a range `WRITEBACK_KEY .. GRANT_KEY` is every writer's wait.
-pub const WRITEBACK_KEY: u64 = 1 << 61;
-
-/// The key of thread `tid`'s wait for write-back (STR6): `WRITEBACK_KEY` and the thread's id.
-pub fn writeback_key(tid: u64) -> u64 {
-    WRITEBACK_KEY.saturating_add(tid & ((1 << 40) - 1))
-}
-
 /// A node's request: none (a later waiter of a page already asked for, or a request written).
 pub const REQ_NONE: u8 = 0;
 /// A node's request: not written yet (the oldest waiter of its page, or one a cancel passed it to).
