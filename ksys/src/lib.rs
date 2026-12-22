@@ -69,19 +69,19 @@ pub use lifecycle::{
 pub use part::HostParts;
 pub use part::{Locked, PartDir, PendingRegs, UThread, UserPart};
 pub use proc::{
-    attach_clone_child, clone_handles_begin, clone_handles_cancel, clone_handles_step, is_mem_call,
-    lib_map, lib_unmap, map_info_begin, map_info_count, map_info_finish, mem_call, place_anywhere,
-    proc_call, proc_call_prebuilt, process_op_end, process_protect_begin, process_protect_end,
-    process_protect_step, process_replace_abort, process_replace_begin, process_replace_end,
-    process_replace_step, process_unmap_begin, process_unmap_end, process_unmap_end_step,
-    process_unmap_step, put_process, tables_current, tables_prepare, tables_step, tables_undo_step,
-    uncommitted_gap, visit_in, visit_owner, visit_with, vmo_range_begin, vmo_range_finish,
-    vmo_range_next_owner, vmo_range_take, vmo_range_unmap_in, vmo_range_unmap_owner,
-    vmo_seal_start, AsCall, CallCtx, CloneRun, LibRange, LibSeg, Machine, MapInfoCall, NoMap, PCtx,
-    PlanCheck, ProcGuard, ProcInner, ProcParts, ProcRec, ProcRoom, ProcShared, ProcState,
-    ProcTable, Process, ProtectCall, RangeBatch, RangeCall, RemovedProc, ReplaceCall, Shoot,
-    SpawnStack, StartMap, TablePlan, UnmapCall, MAP_INFO_SLICE_LEAVES, PROC_SHARDS_PER_HART,
-    TABLE_CHUNK_PAGES, UNMAP_STEP_PTES,
+    attach_clone_child, clone_handles_begin, clone_handles_cancel, clone_handles_step,
+    cut_strangers, is_mem_call, lib_map, lib_unmap, map_info_begin, map_info_count,
+    map_info_finish, mem_call, place_anywhere, proc_call, proc_call_prebuilt, process_op_end,
+    process_protect_begin, process_protect_end, process_protect_step, process_replace_abort,
+    process_replace_begin, process_replace_end, process_replace_step, process_unmap_begin,
+    process_unmap_end, process_unmap_end_step, process_unmap_step, put_process, tables_current,
+    tables_prepare, tables_step, tables_undo_step, uncommitted_gap, visit_in, visit_owner,
+    visit_with, vmo_range_begin, vmo_range_finish, vmo_range_next_owner, vmo_range_take,
+    vmo_range_unmap_in, vmo_range_unmap_owner, vmo_seal_start, AsCall, CallCtx, CloneRun, LibRange,
+    LibSeg, Machine, MapInfoCall, NoMap, PCtx, PlanCheck, ProcGuard, ProcInner, ProcParts, ProcRec,
+    ProcRoom, ProcShared, ProcState, ProcTable, Process, ProtectCall, RangeBatch, RangeCall,
+    RemovedProc, ReplaceCall, Shoot, SpawnStack, StartMap, TablePlan, UnmapCall,
+    MAP_INFO_SLICE_LEAVES, PROC_SHARDS_PER_HART, TABLE_CHUNK_PAGES, UNMAP_STEP_PTES,
 };
 pub use rounds::{
     map_rounds, map_section, map_section_with, spawn_rounds, MapEnd, MapOps, MapRound, SpawnOps,

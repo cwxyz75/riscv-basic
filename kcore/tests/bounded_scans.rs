@@ -156,6 +156,7 @@ fn the_stranger_check_in_steps_of_any_budget_answers_as_the_whole_one() {
                 first,
                 pages,
                 job: ja,
+                plain: false,
             };
             for budget in [1usize, 2, 7, STRANGER_BUDGET] {
                 let mut cur = StrangerCursor::default();
@@ -188,6 +189,7 @@ fn the_stranger_check_of_a_large_family_is_kept_between_calls_and_each_call_is_b
         first: 0,
         pages: 16,
         job: ja,
+        plain: false,
     };
     let mut calls = 0usize;
     let got = loop {
@@ -237,6 +239,7 @@ fn a_stranger_look_costs_units_a_node_and_no_call_more_than_its_budget_at_two_si
             first: 0,
             pages: 16,
             job: ja,
+            plain: false,
         };
         let mut cur = StrangerCursor::default();
         let (mut worst, mut last) = (0u64, 0u64);
@@ -301,6 +304,7 @@ fn key_of(root: kcore::aspace::VmoRef, ja: JobId, first: u64) -> StrangerKey {
         first,
         pages: 1,
         job: ja,
+        plain: false,
     }
 }
 
@@ -448,6 +452,7 @@ fn a_merge_behind_the_cursor_that_grows_over_an_unreached_entry_is_found() {
         first: 5,
         pages: 1,
         job: ja,
+        plain: false,
     };
     let mut cur = StrangerCursor::default();
     // (the first call of a budget of 1 enters the node and passes its first entry, which does not show the window, and stops)

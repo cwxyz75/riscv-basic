@@ -1010,7 +1010,7 @@ fn range_strangers(
     // (OD234, T317: a pager's VMO may be decommitted or shrunk under a stranger's mapping: the next touch of a page that is still inside is a request
     // to the pager, charged to nobody, and a touch past the new end is a fault, as a file's mapping past its end is, V4's pager exemption)
     if !vmos.is_pager(id.id) && (resizing || vmos.is_tracked(id.id)) {
-        return stranger_verdict(procs, vmos, id, (first, count), vmo_job);
+        return stranger_verdict(procs, vmos, id, (first, count), (vmo_job, false));
     }
     Ok(())
 }
@@ -1023,13 +1023,14 @@ pub(crate) fn stranger_verdict(
     vmos: &mut Vmos,
     id: kcore::aspace::VmoRef,
     (first, pages): (u64, u64),
-    job: JobId,
+    (job, plain): (JobId, bool),
 ) -> Result<(), Status> {
     let key = kcore::aspace::StrangerKey {
         id,
         first,
         pages,
         job,
+        plain,
     };
     // (P5, OMM3: each owner's job from its process's header, an epoch read with no lock, inside the family's lock: a pin is no lock and is in no order. A
     // process gone meanwhile maps nothing now, PT2: skipped)
@@ -1039,6 +1040,24 @@ pub(crate) fn stranger_verdict(
         kcore::aspace::Strangers::More => Err(crate::refuse()),
         kcore::aspace::Strangers::NoRoom => Err(Status::NoMemory),
     }
+}
+
+/// STR24: the V4 look of a cut of a file's content size (`vmo_set_content_size` to fewer bytes): a mapping of the VMO itself by a process of another job refuses it, BAD_STATE, and nothing has changed; a mapping
+/// made through a File does not (`StrangerKey::plain`: V4 does not hold a file's cut off for what a File shows, whose touch past the new end is the file's fault). **The bounded look of every other check**
+/// (`stranger_verdict`: a refusal that is the look's need when its budget ends, and the call is made again). Nothing to look at, for a VMO no File was made from, a pager's file and a cut that takes no
+/// page: `Ok`. Called in the section that begins the cut, under the family's lock, so no mapping is made between the look and the new length. A frame of its own (KT13).
+#[inline(never)]
+pub fn cut_strangers(
+    procs: &dyn crate::Procs,
+    vmos: &mut Vmos,
+    id: kcore::aspace::VmoRef,
+    bytes: u64,
+) -> Result<(), Status> {
+    let Some(window) = vmos.cut_window(id.id, bytes) else {
+        return Ok(());
+    };
+    let job = vmos.job_of(id.id).ok_or(Status::BadHandle)?;
+    stranger_verdict(procs, vmos, id, window, (job, true))
 }
 
 /// One batch of a chunked decommit or shrink, in the three parts the kernel runs under different locks (T207 PR 3d): `vmo_range_take` (A: the frames
@@ -3918,7 +3937,7 @@ fn snapshot_source_check<M: PhysMem>(
     if vmo_job != job {
         return Err(Status::AccessDenied);
     }
-    stranger_verdict(procs, vmos, id, (0, u64::MAX), vmo_job)
+    stranger_verdict(procs, vmos, id, (0, u64::MAX), (vmo_job, false))
 }
 
 /// `vmo_create_child`'s source VMO (READ) and the job the child is charged to (MANAGE; the caller's own for handle 0), with the caller's job and
@@ -4664,7 +4683,7 @@ fn clone_v1<M: PhysMem>(
         // (the stranger look is the call's own: a plan that asked it too would finish it and restart it in the next step, so it is not left to run out of budget over and
         // over, NR9; every other refusal is decided before any table is built, as `map_plan_held` does for a map)
         if look {
-            stranger_verdict(procs, vmos, vid, (0, u64::MAX), vmo_job)?;
+            stranger_verdict(procs, vmos, vid, (0, u64::MAX), (vmo_job, false))?;
         }
     } else if vmo_job != caller_job
         && vmo_job != target_job

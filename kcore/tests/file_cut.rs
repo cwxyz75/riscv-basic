@@ -1,0 +1,432 @@
+//! STR24: a cut of the content size of **any file's VMO** (a VMO a File was made from, `Vmos::file_mark`, with or without a maker and whatever backs it) is one thing: the length moves first, the pages past it
+//! go with every mapping of them (private copies keep what they own), the VMO's size in pages stays; a touch at or past the end of the last page that holds content, through a mapping of a File or of a private
+//! copy of one, is `FaultError::PastEnd` (the PAGER exception) whatever backs the file; V4 still binds a mapping of the VMO itself by a stranger and no other; and a growth afterwards reads zeros.
+//!
+//! The model runs an ordinary file (RESERVE, as memfsd's, and not) against a byte vector, with a File's mapping in another job and a private copy that wrote a page of its own: after every step the bytes, the
+//! pages held and the job's charge are the reference's, and a touch is `PastEnd` exactly past the last page that holds content.
+//!
+//! Mutation checks (run by hand, the results in the PR): (1) `set_content_size_step` cuts only a pager's file (`is_filed` -> `is_file_pager`): every test here that cuts fails; (2) `found_past_end` judges by the VMO's
+//! pages (`file_end` without `FB_FILED`): `a_touch_past_the_end...` and the model fail; (3) `cut_strangers` skipped (`cut_window` always `None`): `a_mapping_of_the_vmo_itself_by_a_stranger_binds_a_cut` fails.
+mod common;
+use common::{FakeMem, Rng, SEEDS};
+use kcore::aspace::{Access, AddressSpace, ChildMode, FaultError, FileAt, VmoError, VmoRef, Vmos};
+use kcore::frame::FrameDb;
+use kcore::job::{JobId, Jobs, Limits, Resource};
+use kcore::pagetable::{PageTable, Perms};
+use kcore::Mm;
+
+const PAGE: u64 = 4096;
+const BASE: u64 = 0xffff_ffd0_0000_0000;
+const PAGES: u64 = 16;
+
+struct W {
+    mm: Mm<FakeMem>,
+    vmos: Vmos,
+    jobs: Jobs,
+    /// The file server's job, which owns the VMO; the owner 7 of its own mappings.
+    job: JobId,
+    /// A client's job, and the owner 9 of its mappings.
+    other: JobId,
+    id: VmoRef,
+    /// The client's space: a File's mapping of the whole VMO (`viewed`).
+    b: AddressSpace,
+    reserve: bool,
+}
+
+fn world(reserve: bool, content: u64, file: bool) -> W {
+    let mut mm = Mm {
+        db: FrameDb::new(4000, 3000),
+        mem: FakeMem::default(),
+    };
+    let mut jobs = Jobs::new();
+    let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let other = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let mut vmos = Vmos::new();
+    vmos.reserve_one().unwrap();
+    let id = vmos
+        .create_with(&mut jobs, PAGES, job, reserve, vmos.host_uids(1))
+        .unwrap();
+    vmos.set_resizable(id.id);
+    let mut node = 0;
+    let mut nodes = kcore::hold::UnlinkedNodes::default();
+    node = kcore::hold::HoldNodes::make(&mut nodes).unwrap_or(node);
+    vmos.file_rec_ensure(id.id, &mut node).unwrap();
+    if file {
+        vmos.file_mark(id.id);
+    }
+    let mut b = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+    b.set_owner_fresh(9);
+    b.map_region(&mut vmos, BASE, PAGES, id, 0, Perms::RW)
+        .unwrap();
+    if file {
+        assert!(b.set_viewed(&mut vmos, BASE));
+    }
+    let mut w = W {
+        mm,
+        vmos,
+        jobs,
+        job,
+        other,
+        id,
+        b,
+        reserve,
+    };
+    w.set_content(content).unwrap();
+    w
+}
+
+impl W {
+    fn job_of(&self) -> impl Fn(u64) -> Option<JobId> {
+        let (job, other) = (self.job, self.other);
+        move |o| match o {
+            7 => Some(job),
+            9 => Some(other),
+            _ => None,
+        }
+    }
+    fn charged(&self) -> u64 {
+        self.jobs.usage(self.job).unwrap().get(Resource::Pages)
+    }
+    fn held(&self) -> u64 {
+        self.vmos.committed_pages(self.id.id).unwrap()
+    }
+    /// `vmo_set_content_size` as the kernel runs it: V4's look for a mapping of the VMO itself (`ksys::cut_strangers`), the sections, then the drop of the pages a cut leaves, the mappings cleared first.
+    fn set_content(&mut self, bytes: u64) -> Result<(), VmoError> {
+        if let Some((first, pages)) = self.vmos.cut_window(self.id.id, bytes) {
+            let job_of = self.job_of();
+            if self
+                .vmos
+                .maps_other_job_plain(self.id.id, (first, pages), self.job, &job_of)
+            {
+                return Err(VmoError::HasChildren); // (the kernel's BAD_STATE)
+            }
+        }
+        let mut at = FileAt::NEW;
+        while !self.vmos.set_content_size_step(
+            &mut self.mm,
+            &mut self.jobs,
+            self.id.id,
+            bytes,
+            5,
+            &mut at,
+        )? {}
+        if let Some((first, end)) = at.cut_range() {
+            self.b
+                .unmap_vmo_pages(&mut self.mm, self.id, first, end - first);
+            self.vmos
+                .file_cut_run(&mut self.mm, &mut self.jobs, self.id.id)?;
+        }
+        Ok(())
+    }
+    fn len(&self) -> u64 {
+        self.vmos.file_content(self.id.id).unwrap().0
+    }
+    /// Write `data` at `off` as memfs does: grow first (the gap is zeros), commit a RESERVE VMO's pages, write.
+    fn put(&mut self, off: u64, data: &[u8]) {
+        let end = off + data.len() as u64;
+        if end > self.len() {
+            self.set_content(end).unwrap();
+        }
+        if self.reserve {
+            let (f, l) = (off / PAGE, end.div_ceil(PAGE));
+            self.vmos
+                .commit(&mut self.mm, &mut self.jobs, self.id.id, f, l - f)
+                .unwrap();
+        }
+        self.vmos
+            .write(&mut self.mm, &mut self.jobs, self.id.id, off, data)
+            .unwrap();
+    }
+    fn read(&mut self, off: u64, n: usize) -> Vec<u8> {
+        let mut out = vec![0u8; n];
+        self.vmos
+            .read(&mut self.mm, self.id.id, off, &mut out)
+            .unwrap();
+        out
+    }
+    /// A touch through the client's File mapping.
+    fn touch(&mut self, page: u64, access: Access) -> Result<(), FaultError> {
+        self.b
+            .handle_fault(
+                &mut self.mm,
+                &mut self.vmos,
+                &mut self.jobs,
+                BASE + page * PAGE,
+                access,
+            )
+            .map(|_| ())
+    }
+}
+
+#[test]
+fn a_touch_past_the_end_of_a_file_is_one_fault_whatever_backs_it() {
+    for reserve in [false, true] {
+        let mut w = world(reserve, 5000, true);
+        w.put(0, &[7u8; 5000]);
+        // the page that holds the end, and the one before it, are the file's; a page past the last one that holds content is a fault, read or write
+        assert_eq!(w.touch(1, Access::Read), Ok(()), "reserve {reserve}");
+        for access in [Access::Read, Access::Write] {
+            for p in [2, 3, PAGES - 1] {
+                assert_eq!(
+                    w.touch(p, access),
+                    Err(FaultError::PastEnd),
+                    "page {p}, reserve {reserve}"
+                );
+            }
+        }
+        // the file grows into the page: it is the file's, zeros
+        w.set_content(3 * PAGE).unwrap();
+        if !reserve {
+            assert_eq!(w.touch(2, Access::Read), Ok(()));
+        }
+        // a VMO no File was made from reads zeros to the end of its pages, as it did
+        let mut v = world(reserve, 5000, false);
+        if !reserve {
+            assert_eq!(v.touch(9, Access::Read), Ok(()), "not a file's VMO");
+        }
+    }
+}
+
+#[test]
+fn a_cut_of_a_file_takes_the_pages_past_it_under_a_mapping_through_a_file() {
+    for reserve in [false, true] {
+        let mut w = world(reserve, 0, true);
+        let data: Vec<u8> = (0..8 * PAGE as usize + 100)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        w.put(0, &data);
+        for p in 0..9 {
+            if !reserve || w.vmos.committed_pages(w.id.id).unwrap() > p {
+                w.touch(p, Access::Read).unwrap();
+            }
+        }
+        let held = w.held();
+        assert_eq!(held, 9, "reserve {reserve}");
+        // the client (another job) has the whole file mapped: the cut works
+        w.set_content(2 * PAGE + 10).unwrap();
+        assert_eq!(w.len(), 2 * PAGE + 10);
+        assert_eq!(w.held(), 3, "the pages past the new end went");
+        if reserve {
+            assert_eq!(w.charged(), 3, "a RESERVE VMO's charge went with them");
+        }
+        assert_eq!(
+            w.touch(2, Access::Read),
+            Ok(()),
+            "the page that holds the end is the file's"
+        );
+        assert_eq!(w.touch(3, Access::Read), Err(FaultError::PastEnd));
+        assert_eq!(w.touch(8, Access::Write), Err(FaultError::PastEnd));
+        assert_eq!(
+            w.vmos.pages(w.id.id),
+            Some(PAGES),
+            "the size in pages does not move"
+        );
+        // the tail of the last page was zeroed, and a growth afterwards reads zeros over everything cut
+        assert_eq!(w.read(2 * PAGE + 10, 8), vec![0u8; 8]);
+        w.set_content(9 * PAGE).unwrap();
+        assert_eq!(w.read(2 * PAGE + 10, 1000), vec![0u8; 1000]);
+        assert_eq!(
+            w.read(5 * PAGE, 64),
+            vec![0u8; 64],
+            "the pages it took read zeros"
+        );
+        assert_eq!(w.read(0, 100), data[..100].to_vec(), "what stayed");
+    }
+}
+
+#[test]
+fn a_mapping_of_the_vmo_itself_by_a_stranger_binds_a_cut() {
+    let mut w = world(true, 0, true);
+    w.put(0, &[3u8; 6 * PAGE as usize]);
+    // the client maps the VMO itself (not through a File): another job's mapping of pages that would go refuses the cut, and nothing changes
+    let mut c = AddressSpace::new(PageTable::new(&mut w.mm).unwrap());
+    c.set_owner_fresh(9);
+    c.map_region(&mut w.vmos, BASE, 6, w.id, 0, Perms::R)
+        .unwrap();
+    let before = (w.len(), w.held());
+    assert_eq!(w.set_content(PAGE), Err(VmoError::HasChildren));
+    assert_eq!((w.len(), w.held()), before, "nothing changed");
+    // one that maps only pages that stay does not (and the File's mapping alone, the client's `w.b` of the whole file, `viewed`, does not bind it either)
+    let mut w = world(true, 0, true);
+    w.put(0, &[3u8; 6 * PAGE as usize]);
+    let mut d = AddressSpace::new(PageTable::new(&mut w.mm).unwrap());
+    d.set_owner_fresh(9);
+    d.map_region(&mut w.vmos, BASE, 2, w.id, 0, Perms::R)
+        .unwrap();
+    assert_eq!(w.set_content(2 * PAGE), Ok(()));
+    assert_eq!(w.held(), 2);
+    assert_eq!(
+        w.set_content(PAGE),
+        Err(VmoError::HasChildren),
+        "page 1 is mapped by the stranger's own mapping"
+    );
+}
+
+#[test]
+fn a_vmo_no_file_was_made_from_keeps_its_pages_at_a_cut_of_its_content() {
+    let mut w = world(false, 0, false);
+    w.put(0, &[9u8; 4 * PAGE as usize]);
+    w.set_content(PAGE).unwrap();
+    assert_eq!(w.len(), PAGE);
+    assert_eq!(w.held(), 4, "a content size that moves a number, as before");
+    assert_eq!(w.vmos.cut_window(w.id.id, 0), None, "V4 has no look at it");
+}
+
+#[test]
+fn a_private_copy_keeps_the_pages_it_owns_and_fails_past_the_end() {
+    for reserve in [false, true] {
+        let mut w = world(reserve, 0, true);
+        w.put(0, &[0x31u8; 6 * PAGE as usize]);
+        let c = w
+            .vmos
+            .child_prepare(
+                &mut w.jobs,
+                w.id.id,
+                0,
+                6,
+                w.other,
+                ChildMode::Private,
+                w.vmos.host_uids(2),
+            )
+            .unwrap();
+        w.vmos
+            .child_attach(&mut w.jobs, c.id, w.id.id, 0, 6, ChildMode::Private);
+        // (the copy is a File: made by `file_copy`, counted in its file; a mapping of it is not counted, and not `viewed`)
+        assert!(w.vmos.child_outside(c.id, w.id.id, false));
+        let mut a = AddressSpace::new(PageTable::new(&mut w.mm).unwrap());
+        a.set_owner_fresh(11);
+        a.map_region(&mut w.vmos, BASE, 6, c, 0, Perms::RW).unwrap();
+        // (a stranger's mapping of the copy does not bind the cut of the file)
+        assert!(!w
+            .vmos
+            .maps_other_job_plain(w.id.id, (2, 4), w.job, &|o| Some(if o == 11 {
+                w.other
+            } else {
+                w.job
+            })));
+        // the copy writes page 4 and reads page 1
+        let touch = |w: &mut W, a: &mut AddressSpace, p: u64, acc: Access| {
+            a.handle_fault(&mut w.mm, &mut w.vmos, &mut w.jobs, BASE + p * PAGE, acc)
+                .map(|_| ())
+        };
+        assert_eq!(touch(&mut w, &mut a, 4, Access::Write), Ok(()));
+        assert_eq!(touch(&mut w, &mut a, 1, Access::Read), Ok(()));
+        // the cut: with a child and the mappings of the copy and of the client, it works
+        w.set_content(2 * PAGE).unwrap();
+        a.unmap_vmo_pages(&mut w.mm, c, 2, 4);
+        assert_eq!(
+            touch(&mut w, &mut a, 1, Access::Read),
+            Ok(()),
+            "inside: the file's"
+        );
+        assert_eq!(
+            touch(&mut w, &mut a, 3, Access::Read),
+            Err(FaultError::PastEnd),
+            "a page the copy does not own, past the end"
+        );
+        assert_eq!(
+            touch(&mut w, &mut a, 4, Access::Read),
+            Ok(()),
+            "the page the copy wrote stays its own"
+        );
+        // the file grows again: the copy's page is still its own, and what it never wrote reads zeros
+        w.set_content(6 * PAGE).unwrap();
+        assert_eq!(w.read(2 * PAGE, 16), vec![0u8; 16]);
+        assert_eq!(w.read(5 * PAGE, 16), vec![0u8; 16]);
+    }
+}
+
+#[test]
+fn a_file_cut_model() {
+    for seed in 0..SEEDS {
+        for reserve in [false, true] {
+            let mut rng = Rng::new(seed);
+            let mut w = world(reserve, 0, true);
+            let mut model: Vec<u8> = Vec::new();
+            let max = (PAGES - 1) * PAGE;
+            for step in 0..120 {
+                match rng.below(5) {
+                    // a write, past the end too (the gap is zeros)
+                    0 | 1 => {
+                        let off = rng.below(max - 600);
+                        let n = 1 + rng.below(600) as usize;
+                        let fill = 1 + rng.below(250) as u8;
+                        let data = vec![fill; n];
+                        w.put(off, &data);
+                        let end = off as usize + n;
+                        if model.len() < end {
+                            model.resize(end, 0);
+                        }
+                        model[off as usize..end].copy_from_slice(&data);
+                    }
+                    // a cut, inside a page or on one
+                    2 => {
+                        let to = rng.below(model.len() as u64 + 1);
+                        w.set_content(to).unwrap();
+                        model.truncate(to as usize);
+                    }
+                    // a growth by size alone
+                    3 => {
+                        let to = (model.len() as u64 + rng.below(3 * PAGE)).min(max);
+                        w.set_content(to).unwrap();
+                        model.resize(to as usize, 0);
+                    }
+                    // a touch of any page through the File
+                    _ => {
+                        let p = rng.below(PAGES);
+                        let inside = p < (model.len() as u64).div_ceil(PAGE);
+                        let r = w.touch(p, Access::Read);
+                        if inside {
+                            assert!(
+                                r == Ok(()) || (reserve && r != Err(FaultError::PastEnd)),
+                                "seed {seed} step {step}: page {p} is inside: {r:?}"
+                            );
+                        } else {
+                            assert_eq!(
+                                r,
+                                Err(FaultError::PastEnd),
+                                "seed {seed} step {step}: page {p} is past the end"
+                            );
+                        }
+                    }
+                }
+                assert_eq!(
+                    w.len(),
+                    model.len() as u64,
+                    "seed {seed} step {step}: the length"
+                );
+                assert_eq!(
+                    w.read(0, model.len()),
+                    model,
+                    "seed {seed} step {step} reserve {reserve}: the bytes"
+                );
+                assert!(
+                    w.held() <= (model.len() as u64).div_ceil(PAGE),
+                    "seed {seed} step {step}: a page past the end is held ({} pages for {} bytes)",
+                    w.held(),
+                    model.len()
+                );
+                if reserve {
+                    assert_eq!(w.charged(), w.held(), "seed {seed} step {step}: the charge");
+                }
+            }
+            // the end: everything comes back
+            let W {
+                mut mm,
+                mut vmos,
+                mut jobs,
+                job,
+                id,
+                b,
+                ..
+            } = w;
+            b.destroy(&mut mm, &mut vmos, &mut jobs);
+            let _ = vmos.release(&mut mm, &mut jobs, id.id);
+            assert_eq!(
+                jobs.usage(job).unwrap().get(Resource::Pages),
+                0,
+                "seed {seed}"
+            );
+        }
+    }
+}

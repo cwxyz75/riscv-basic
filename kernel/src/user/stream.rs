@@ -1508,6 +1508,9 @@ fn set_size_run(id: kcore::aspace::VmoRef, bytes: u64) -> Result<Option<(u64, u6
     let now = thread::now_ns();
     run_steps(false, |m| {
         let f = m.mem.fam(id);
+        // (STR24: V4 binds a cut of a file's content size against a mapping of the VMO itself by a stranger, and no other: the look is in the section that begins the cut, so that no mapping
+        // is made between the look and the new length. Its refusal when the look's budget ends is the look's need, which `run_steps` waits for and begins again)
+        ksys::cut_strangers(&super::Index, &mut *f.vmos, id, bytes)?;
         f.vmos
             .set_content_size_step(f.mm, f.jobs, id.id, bytes, now, &mut at)
             .map(|done| done.then_some(()))
