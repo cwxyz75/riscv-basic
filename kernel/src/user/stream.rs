@@ -237,6 +237,13 @@ enum Waited {
 /// bounded look's preemption point. The kinds are `trap::need_restart`'s, and each is ended by the event it names (a supply, a walk's end, a kill, an interrupt).
 #[inline(never)]
 fn wait_need(holding: bool) -> Waited {
+    wait_need_as(holding, holding)
+}
+
+/// [`wait_need`], where `back` says that a need for a server's page is handed back (`Waited::Blocked`) and not waited for in place: a call that holds a hold, and a chunk of a write (its wait is made by `write_call`, a few frames up the stack, where it is short of the
+/// kernel stack's budget: STR26).
+#[inline(never)]
+fn wait_need_as(holding: bool, back: bool) -> Waited {
     let Some(need) = crate::vmofam::take_need() else {
         // (a refusal with no need: not a state a section leaves; the call ends rather than loops)
         return Waited::Status(Status::BadState);
@@ -280,9 +287,8 @@ fn wait_need(holding: bool) -> Waited {
             }
         }
         kcore::aspace::NeedKind::Page => {
-            // (STR26: nothing is held across a wait for a server: the need goes back, and the caller lets go first. A need for a grant (a trapped file's page whose grant was taken back) goes back whether or not the call holds a hold:
-            // the stream write's own wait for it is `page_blocked`'s, which asks as a write (the fifth word 0) and keeps a refusal)
-            if holding || need.page >= kcore::pager::GRANT_KEY {
+            // (STR26: nothing is held across a wait for a server: the need goes back, and the caller lets go first)
+            if back {
                 crate::vmofam::put_need(need);
                 return Waited::Blocked;
             }
@@ -308,13 +314,22 @@ fn page_wait(need: kcore::aspace::PagerNeed) -> Waited {
 #[inline(never)]
 fn run_steps<T>(
     holding: bool,
+    step: impl FnMut(&mut ksys::MemCtx<'_, kmem::DirectMap>) -> Result<Option<T>, Status>,
+) -> Result<T, Status> {
+    run_steps_as((holding, holding), step)
+}
+
+/// [`run_steps`] with `back` apart from `holding` (see [`wait_need_as`]).
+#[inline(never)]
+fn run_steps_as<T>(
+    (holding, back): (bool, bool),
     mut step: impl FnMut(&mut ksys::MemCtx<'_, kmem::DirectMap>) -> Result<Option<T>, Status>,
 ) -> Result<T, Status> {
     loop {
         match super::calls::mem_section(false, &mut step) {
             Ok(Some(done)) => return Ok(done),
             Ok(None) => irq::window(),
-            Err(e) if e == ksys::refuse() => match wait_need(holding) {
+            Err(e) if e == ksys::refuse() => match wait_need_as(holding, back) {
                 Waited::Again => {}
                 Waited::Killed | Waited::Short => return Err(Status::Interrupted),
                 Waited::Status(s) => return Err(s),
@@ -1020,7 +1035,7 @@ enum Wrote {
     Done(usize, u64, bool),
     /// The chunk ends past the file's limit, or in a page of a trapped file, that the pager has not allowed: the range to ask for is in `at` (STR2).
     Grant(u32, u32),
-    /// A page a server owes is needed, and the call holds a hold (STR26): the need is in the thread's record.
+    /// A page a server owes is needed (STR26): the need is in the thread's record, and the wait is the call's, made holding nothing, a few frames up.
     Page,
     /// The pages the write pays for were refused by a job's limit (STR25): QUOTA at once, and `a2` of the answer (1 if pages not written back yet are paid for at or below the job that refused).
     Refused(u64),
@@ -1099,7 +1114,7 @@ fn chunk_round(
     let now = thread::now_ns();
     // (the call's holds are held: a wait in the chunk is no stop point, and a wait for a server is not made: STR26)
     let holding = at.holding();
-    let stepped = run_steps(holding, |m| {
+    let stepped = run_steps_as((holding, true), |m| {
         ksys::write_claim(m.mem, st.vmo, job)?;
         let mut f = m.mem.fam(st.vmo);
         // (STR6: the job that refuses this section's charge is noted on the hart; one an earlier section left is dropped first)

@@ -6528,7 +6528,8 @@ pub fn a_servers_own_stream_write_ends_a_wait_for_a_grant() -> Outcome {
 /// (the fifth word 0, not a fault's 1) and keeps a refusal: it writes what the granted page holds and ends short (STR26, review F1). **Not watched failing**: the look at the grant (`grant_gate`) and the
 /// check that finds a page ungranted in the plan's section (`trap_wants`) are one section, so a revoke cannot come between them and the write's own wait for a grant is always `Wrote::Grant`; the one
 /// path that made the request with a fault's word, a grant need met by `chunk_round` with no hold, is closed anyway (`wait_need` hands every need for a grant back to `page_blocked`), and this test
-/// pins the answer the reviewer asked for on the path a revoke can reach.
+/// pins the answer the reviewer asked for on the path a revoke can reach. It did fail once, on something else: a write that holds no hold waited for the pages' contents *in place* inside `chunk_round`, and the
+/// writer thread's kernel stack reached 8264 bytes (budget 8192, `kernel_stack_budget`); every wait for a server's page in a chunk is now the call's, made a few frames up (`wait_need_as`).
 pub fn a_grant_taken_back_while_a_write_waits_for_pages_is_asked_as_a_write_and_a_refusal_ends_it_short(
 ) -> Outcome {
     let r = ok(sys::pager_create(), "pager_create")?;
