@@ -719,3 +719,17 @@ This takes the place of the text the owner approved for STR17 on 2026-12-21, whi
    keeps its name.
 3. In the sixth amendment of 2026-12-20, "a view" becomes "a File", and item 3's "The server keeps no count of its own, since it hears of a closed connection later and a stream may outlive its
    connection" becomes "The server counts its writable connections through the write File it keeps for them".
+
+## Amendment 2026-12-21 (second): `MakeRoom` (OD451) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-21** ("Approve the drafts"), on the text in `docs/records/spec-drafts-2026-12-21-waits.md` (OD452). The approval covers that text and no other. An agent may not amend a spec without it.
+
+It adds to section 7.
+
+1. **`MakeRoom(offset, length, why)`** on a connection with WRITE asks the server to make a write of that range possible. For an append the offset is "the end", and the server uses the file's end as it is when it allows the range.
+   - `why` **BUDGET**: the server's own budget refused the write. It writes back what was waiting when the request arrived, a run at a time, until it can allow bytes of the range from its start or nothing of that is left. It allows them before it answers.
+   - `why` **QUOTA**: the writer's job is at its limit. The server writes back everything that was waiting when the request arrived.
+   - It serves others meanwhile. These requests, and the requests of faults it has left waiting, are one queue, served in the order they came.
+2. The answer says how much was written back, and how many bytes from the start of the range are now allowed. A server with nothing waiting answers at once.
+3. A write that the server refuses for its own budget has a status of its own, listed in FILE-STATUS, so that a full disk and a busy one are told apart.
+4. The file library makes this request, not the program. It makes it only when the refusal said that it can help.
