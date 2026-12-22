@@ -60774,9 +60774,10 @@ fn fork_with_a_private_file_mapping() -> Outcome {
 fn a_cut_under_a_forked_private_mapping() -> Outcome {
     let code = ctest_fork_case(b"privatecut", u64::MAX)?;
     // (77: the memory file server's file does not shrink while it is mapped, as for any VMO with children: nothing under the fork to cut there, and the disk file's run below is the test)
-    ensure!(
-        code == 0 || code == 77,
-        "ctest fork privatecut on /tmp exits 0 or 77 (got {code}) (5: the fork was refused, 8/9: the parent's pages after the cut, 100 plus a code: the child's check; 10: the child's write reached us; -1001: a fault)"
+    ensure_eq!(
+        code,
+        77,
+        "ctest fork privatecut on /tmp exits 77 (the file does not shrink: EBUSY; STR24 flips this) (5: the fork was refused, 8/9: the parent's pages after the cut, 100 plus a code: the child's check; 10: the child's write reached us; -1001: a fault)"
     );
     ctest_cases_on_fsd("forkcut", b"fork", &[b"privatecut"])
 }
@@ -71023,6 +71024,14 @@ pub fn app_main() -> i32 {
         (
             "a_hundred_forks_do_not_deepen_the_chain",
             stream_tests::a_hundred_forks_do_not_deepen_the_chain,
+        ),
+        (
+            "an_unwritten_page_of_a_forked_copy_comes_from_the_pager_after_a_reclaim",
+            stream_tests::an_unwritten_page_of_a_forked_copy_comes_from_the_pager_after_a_reclaim,
+        ),
+        (
+            "a_forked_private_mapping_over_a_pagers_file_lets_it_go",
+            stream_tests::a_forked_private_mapping_over_a_pagers_file_lets_it_go,
         ),
         (
             "a_view_made_after_the_signal_lowers_it",

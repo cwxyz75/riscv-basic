@@ -532,7 +532,7 @@ static int privfile_make(const char *dir, const char *name, char *path, size_t n
 }
 
 /* Map, write, fork; neither side sees the other's later writes; a page nobody wrote follows the file for both (the parent writes the file after the fork); the parent lets go of its copy first and the
- * child still reads, and writes, every page; and the file's last holder going is the file server's to hear (the suite looks at it: the file is unlinked at the end). */
+ * child still reads, and writes, every page; and the file is unlinked at the end. (What the file's maker hears of its holders, with the parent first and with the child first, is `a_forked_private_mapping_over_a_pagers_file_lets_it_go`, which runs the same fork by `process_clone_region`.) */
 static int privatefile(const char *dir) {
     char path[256];
     int fd = privfile_make(dir, "forkpriv.dat", path, sizeof path);
@@ -603,6 +603,7 @@ static int privatecut(const char *dir) {
     if (p < 0) return 5;
     if (p == 0) {
         char c = 'r';
+        if (m[0] != 'A' || m[2 * 4096] != 'C' || m[3 * 4096] != 'D') _exit(10); /* the pages the cut will take, read first: translations of the file's frames */
         write(top[1], &c, 1);
         read(toc[0], &c, 1); /* the file was cut to a page and grown again */
         int bad = 0;
@@ -615,7 +616,9 @@ static int privatecut(const char *dir) {
     }
     char c;
     read(top[0], &c, 1);
-    if (ftruncate(fd, 4096) != 0) { /* a memory file with mappings does not shrink (an ordinary VMO with children, SYSCALLS vmo_set_size): the cut is the disk file's to show */
+    errno = 0;
+    if (ftruncate(fd, 4096) != 0) { /* a memory file with mappings does not shrink (an ordinary VMO with children, SYSCALLS vmo_set_size: BAD_STATE, EBUSY): the cut is the disk file's to show. STR24 makes the two one, and this must then change */
+        if (errno != EBUSY) return 6;
         kill(p, SIGKILL);
         wait_code(p);
         close(fd);

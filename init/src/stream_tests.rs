@@ -1992,6 +1992,221 @@ pub fn a_hundred_forks_do_not_deepen_the_chain() -> Outcome {
     Ok(())
 }
 
+/// The pages of the file the fork tests use: the parent writes more than 16 of them.
+const FK_PAGES: u64 = 20;
+static FK_AT: AtomicU64 = AtomicU64::new(0);
+static FK_VAL: AtomicU64 = AtomicU64::new(0);
+static FK_DONE: AtomicU32 = AtomicU32::new(0);
+
+/// One load of the byte at `FK_AT` (a page that may be nobody's: the fault waits for the pager), the value left in `FK_VAL`.
+extern "C" fn fk_loader(_: usize) -> ! {
+    // SAFETY: the test cloned a mapping over this address into this process and keeps it until the thread has ended.
+    let b = unsafe { core::ptr::read_volatile(FK_AT.load(Ordering::SeqCst) as *const u8) };
+    FK_VAL.store(u64::from(b), Ordering::SeqCst);
+    FK_DONE.store(1, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// The fork of a private copy of a pager's file, with a running process as the parent: a File of four pages (page `p` supplied with `0x40 + p`) made a writable private copy of, the copy
+/// mapped by a `mapper` process (the parent; it writes page 1), and the mapper's region cloned by SNAPSHOT into this process (the child, which can read its own memory: a fault in it
+/// waits for the pager, whose requests this thread answers). Returns (maker handle of the file, pager, request channel, the mapper, the child's address).
+fn fork_of_a_pagers_copy() -> Result<(u64, u64, u64, Mapper, u64), Detail> {
+    // (the mapper is a program of the image the suite fetches first; a boot narrowed to this test fetches it here)
+    if IMAGE.load(Ordering::Relaxed) == 0 {
+        fetch_the_program_image()?;
+    }
+    let (pager, ch, v) = file_pager(FK_PAGES * FP_PAGE)?;
+    for page in 0..FK_PAGES {
+        fp_supply(pager, v, page, 0x40 + page as u8)?;
+    }
+    let w = view(v)?;
+    let c = ok(
+        sys::file_copy(
+            w,
+            0,
+            FK_PAGES * FP_PAGE,
+            0,
+            rt::abi::file_copy_flags::WRITABLE,
+        ),
+        "a private copy of a file with a pager",
+    )?
+    .a1 as u64;
+    sys::handle_close(w);
+    let m = start_mapper(c)?;
+    sys::handle_close(c);
+    ensure!(m.writable, "the mapper maps the copy writable");
+    // (the mapper's mapping of the copy: the region of four pages, read-write)
+    let mut base = 0;
+    let mut at = 0;
+    for _ in 0..4096 {
+        let mut rec = [0u64; 8];
+        let r = sys::process_map_info(m.proc, at, &mut rec);
+        if r.status != 0 || rec[1] == 0 {
+            break;
+        }
+        if rec[1] == FK_PAGES * FP_PAGE && rec[2] & 3 == 3 {
+            ensure_eq!(base, 0, "one region of the copy's size in the mapper");
+            base = rec[0];
+        }
+        if r.a1 == 0 {
+            break;
+        }
+        at = r.a1 as u64;
+    }
+    ensure!(base != 0, "the mapper's mapping of the copy was found");
+    ensure_eq!(m.cmd(b'R', 0, 0)?, Some(0x40), "the mapper reads page 0");
+    ensure_eq!(
+        m.cmd(b'W', FP_PAGE + 1, 0x77)?,
+        Some(1),
+        "the mapper writes page 1"
+    );
+    // (pages 3 to the last: with page 1, more than 16 pages of the copy's own, so the fork makes a hidden node over the copy and does not take the shallow plan)
+    for page in 3..FK_PAGES {
+        ensure_eq!(
+            m.cmd(b'W', page * FP_PAGE, 0x60)?,
+            Some(1),
+            "the mapper writes a page of its own"
+        );
+    }
+    ensure_eq!(counts(v)?.0, 1, "the copy holds the file");
+    ok(
+        sys::process_clone_region(m.proc, me()?, base, rt::abi::clone_mode::SNAPSHOT),
+        "fork the mapper's region into this process",
+    )?;
+    ensure_eq!(
+        counts(v)?.0,
+        2,
+        "the fork's region is counted as well as the copy"
+    );
+    ensure!(!level(v), "the file is held");
+    Ok((v, pager, ch, m, base))
+}
+
+/// The byte at `at` of the fork's region, read as a thread of this process (the fault of a page nobody holds waits for the pager).
+fn fk_byte(at: u64) -> Result<u8, Detail> {
+    FK_AT.store(at, Ordering::SeqCst);
+    FK_DONE.store(0, Ordering::SeqCst);
+    let t = new_thread(fk_loader, 0)?;
+    wait_signal(t, sig::TERMINATED, 3000, "the loader ends")?;
+    sys::handle_close(t);
+    ensure_eq!(FK_DONE.load(Ordering::SeqCst), 1, "the load finished");
+    Ok(FK_VAL.load(Ordering::SeqCst) as u8)
+}
+
+/// STR23 (the ticket's "an unwritten page read after a reclaim comes from the pager"): a fork of a private copy of a pager's file; the server's decommit (the deterministic stand-in for a
+/// reclaim, as in `a_written_back_page_above_a_hole_is_asked_for_again_after_a_decommit`) takes page 2, which neither the copy nor the fork has written; the fork reads it: the pager is asked once, for
+/// that page, and what it supplies is what the fork reads, and the parent's next read of it asks nothing more. The page each wrote is its own (the parent's page 1 is not the fork's).
+pub fn an_unwritten_page_of_a_forked_copy_comes_from_the_pager_after_a_reclaim() -> Outcome {
+    let (v, pager, ch, m, base) = fork_of_a_pagers_copy()?;
+    let end = |m: Mapper| {
+        sys::process_kill(m.proc, 5);
+        let _ = wait_ended(m.proc, 20_000);
+    };
+    ensure_eq!(
+        fk_byte(base + FP_PAGE + 1)?,
+        0x77,
+        "the fork sees the parent's write to page 1 made before the fork"
+    );
+    ensure_eq!(
+        m.cmd(b'W', FP_PAGE + 2, 0x55)?,
+        Some(1),
+        "the parent writes page 1 again"
+    );
+    ensure_eq!(
+        fk_byte(base + FP_PAGE + 2)?,
+        0x41,
+        "the fork does not see the parent's write made after it (the file's byte)"
+    );
+    ensure_eq!(fk_byte(base)?, 0x40, "the fork reads page 0, the file's");
+    ok(
+        sys::vmo_decommit(v, 2 * FP_PAGE, FP_PAGE),
+        "the server's decommit of page 2",
+    )?;
+    fp_no_request(ch, "the decommit asks nothing")?;
+    FK_AT.store(base + 2 * FP_PAGE, Ordering::SeqCst);
+    FK_DONE.store(0, Ordering::SeqCst);
+    let t = new_thread(fk_loader, 0)?;
+    let (key, off, len, kind) = pager_request(ch)?;
+    ensure_eq!(
+        (key, off, len, kind),
+        (FP_KEY, 2 * FP_PAGE, FP_PAGE, rt::abi::pager::READ),
+        "one READ, for the page nobody wrote"
+    );
+    fp_supply(pager, v, 2, 0x99)?;
+    wait_signal(t, sig::TERMINATED, 3000, "the fork's read ends")?;
+    sys::handle_close(t);
+    ensure_eq!(
+        FK_VAL.load(Ordering::SeqCst),
+        0x99,
+        "the fork reads what the pager supplied"
+    );
+    ensure_eq!(
+        m.cmd(b'R', 2 * FP_PAGE, 0)?,
+        Some(0x99),
+        "the parent reads the same page: the file's"
+    );
+    fp_no_request(ch, "and nothing more was asked")?;
+    ensure_eq!(
+        m.cmd(b'R', FP_PAGE + 1, 0)?,
+        Some(0x77),
+        "the parent's own page is its own"
+    );
+    end(m);
+    ok(sys::process_unmap(me()?, base), "unmap the fork's region")?;
+    hears(v, "the last of the copy and the fork went")?;
+    ensure_eq!(counts(v)?, (0, 0, 0), "every count was given back");
+    for h in [v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// STR23 (the ticket's "the parent exits first and the child still reads; then the server hears NO_HOLDERS once"): the same fork over a pager's file, ended in each order. The first end leaves the
+/// count at 1 and the level down, the survivor still reads its pages, and the file's maker hears NO_HOLDERS after the last, with every count back.
+fn a_forked_private_mapping_over_a_pagers_file_case(parent_first: bool) -> Outcome {
+    let (v, pager, ch, m, base) = fork_of_a_pagers_copy()?;
+    if parent_first {
+        sys::process_kill(m.proc, 5);
+        wait_ended(m.proc, 20_000)?;
+        ensure_eq!(counts(v)?.0, 1, "the fork holds the file after its parent");
+        ensure!(!level(v), "the fork still holds the file");
+        ensure_eq!(
+            fk_byte(base + 2 * FP_PAGE + 3)?,
+            0x42,
+            "the fork reads a page of the file after the parent has gone"
+        );
+        ok(sys::process_unmap(me()?, base), "end the fork's region")?;
+    } else {
+        ok(sys::process_unmap(me()?, base), "end the fork's region")?;
+        ensure_eq!(counts(v)?.0, 1, "the copy holds the file after the fork");
+        ensure!(!level(v), "the copy still holds the file");
+        ensure_eq!(
+            m.cmd(b'R', 2 * FP_PAGE + 3, 0)?,
+            Some(0x42),
+            "the parent reads a page of the file after the fork has gone"
+        );
+        sys::process_kill(m.proc, 5);
+        wait_ended(m.proc, 20_000)?;
+    }
+    hears(v, "the last of the copy and the fork went")?;
+    ensure_eq!(
+        counts(v)?,
+        (0, 0, 0),
+        "every count was given back (parent first: {parent_first})"
+    );
+    fp_no_request(ch, "no request in all of it")?;
+    for h in [v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// STR23: see `a_forked_private_mapping_over_a_pagers_file_case`: the parent first and the child first.
+pub fn a_forked_private_mapping_over_a_pagers_file_lets_it_go() -> Outcome {
+    a_forked_private_mapping_over_a_pagers_file_case(true)?;
+    a_forked_private_mapping_over_a_pagers_file_case(false)
+}
+
 /// A view made after the signal lowers it: the maker has heard the last go and not closed yet; a new view takes the level down at once, before the call returns, and the maker's wait is
 /// armed again (it hears the second last close, and the level it saw before is not a stale one).
 pub fn a_view_made_after_the_signal_lowers_it() -> Outcome {

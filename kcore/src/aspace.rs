@@ -8843,9 +8843,9 @@ impl Vmos {
             } else if v.pager_above {
                 return Err("a root with a pager above it");
             }
-            // (STR16: the marks of what a pager holds are on the file's own index only: a hidden node holds the pages a copy wrote, which are never the pager's)
-            if v.hidden && Self::marks_on(v) {
-                return Err("a hidden node holds a mark of a pager");
+            // (STR16: the marks of what a pager holds are on the pager's own VMO only: a copy, hidden or not, holds the pages it wrote, which are never the pager's)
+            if v.pager.is_none() && Self::marks_on(v) {
+                return Err("a node with no pager of its own holds a mark of a pager");
             }
             if !self.reaches_root(id) {
                 return Err("a chain that does not reach a root within the family's nodes");
