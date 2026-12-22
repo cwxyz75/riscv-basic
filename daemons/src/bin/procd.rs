@@ -586,11 +586,13 @@ impl Procd {
         }
     }
 
-    /// A VMO holding `text` with its length as the content size, and a File of it that reads: the VMO's maker handle and the File (READ, INSPECT, TRANSFER).
+    /// A VMO holding `text` with its length as the content size, and a File of it that reads: the VMO's maker handle and the File (READ, INSPECT, TRANSFER). The VMO is made at the text's own
+    /// length (STR18: its content size is that length from its creation, and the pages after the text's last byte are zeros), so nothing sets a size; an empty rendering is one page of its
+    /// own, whose content size is cut to 0.
     fn make_snapshot(&mut self, text: &[u8]) -> Result<(u64, u64), i32> {
         use rt::abi::rights::Rights;
-        let bytes = text.len().div_ceil(PAGE).max(1) * PAGE;
-        let made = sys::vmo_create_bytes(bytes as u64, 0, 0);
+        let made =
+            sys::vmo_create_bytes(if text.is_empty() { PAGE } else { text.len() } as u64, 0, 0);
         if made.status != 0 {
             return Err(made.status);
         }
@@ -599,15 +601,16 @@ impl Procd {
             sys::handle_close(vmo);
             Err(st)
         };
-        if !text.is_empty() {
+        if text.is_empty() {
+            let c = sys::vmo_set_content_size(vmo, 0);
+            if c.status != 0 {
+                return fail(c.status);
+            }
+        } else {
             let w = sys::vmo_write(vmo, 0, text.as_ptr(), text.len());
             if w.status != 0 {
                 return fail(w.status);
             }
-        }
-        let c = sys::vmo_set_content_size(vmo, text.len() as u64);
-        if c.status != 0 {
-            return fail(c.status);
         }
         // (STR15: a size claims nothing: the snapshot is claimed by an object of its own, which has WAIT, and the level NO_HOLDERS is on its handle; it takes the plain handle's place)
         let m = sys::vmo_create_maker(vmo, 0);

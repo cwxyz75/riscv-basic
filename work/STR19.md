@@ -66,3 +66,10 @@ Nothing walks, nothing allocates under a lock, and nothing waits. The copy, a lo
 - **Suite:** the STR9 image tests and `cat` of a 1 MiB image file pass, and STR9's count still holds (no READ message).
 - **Suite:** STR12's `/proc` tests pass unchanged (`ps`, `free`, `nproc` in the shell test).
 - `memfs` and `fileserver` host tests pass. Default review.
+
+## Built (the pull request)
+
+- The ticket's text names `file_vmo` and `file_vmos`; STR17 had already replaced them. The read lender of an image file is `image_lender` (`image_lenders` is its one map, shared by the
+  stream and `GETVMO`): a READ File over a private child of the image at the file's exact length, the empty file a page of its own with content size 0. `image_copy` and `image_copies` are gone.
+- procd's `make_snapshot` makes the VMO at the text's length (a page, cut to 0, for an empty rendering) and sets no size; it already claimed with `vmo_create_maker` (STR15).
+- The acceptance test is `a_boot_image_file_is_streamed_without_a_copy` (in `init/ktests.txt`).
