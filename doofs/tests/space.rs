@@ -388,6 +388,15 @@ fn a_promise_is_spent_by_one_transaction_and_a_spent_one_is_refused() {
     assert_eq!(f.reserved(), 0);
 }
 
+/// A promise dropped with blocks in it leaks them until the next mount: a debug build says so loudly (STR10 review).
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "was dropped, not released or spent")]
+fn a_promise_that_is_dropped_is_a_bug_a_debug_build_stops_on() {
+    let mut f = fs(4096);
+    let _lost = f.reserve_pages(4).unwrap();
+}
+
 #[test]
 fn a_promise_given_back_twice_is_an_error_and_changes_nothing() {
     let mut f = fs(400);
@@ -404,7 +413,7 @@ fn a_promise_given_back_twice_is_an_error_and_changes_nothing() {
         f.vol.pool.begin_draw(1),
         Err(fsfmt::pool::PoolError::Promise)
     );
-    let _ = p; // (its blocks were drawn from outside it: giving it back would be a double release)
+    p.forget(); // (its blocks were drawn from outside it: giving it back would be a double release)
 }
 
 #[test]
@@ -463,7 +472,7 @@ fn a_promise_is_priced_again_when_it_runs_and_a_tree_that_deepened_is_topped_up_
     // (a promise made when the tree was one level deep, for a tree that has grown since: long names make it deep)
     let mut f = fs(9000);
     let a = f.create_file(0, b"a").unwrap();
-    let stale = f.reserve_pages_at(4, 0).unwrap();
+    let stale = f.reserve_pages_priced(4, 0).unwrap();
     let priced = stale.blocks();
     let mut i = 0;
     while f.vol.tree.depth(&mut f.vol.pool).unwrap() < 3 {
@@ -485,7 +494,7 @@ fn a_promise_is_priced_again_when_it_runs_and_a_tree_that_deepened_is_topped_up_
     assert_eq!(f.reserved(), 0);
     // (with none: the volume is filled first; the run is refused whole, nothing is written and the promise is intact)
     let b = f.create_file(0, b"b").unwrap();
-    let stale = f.reserve_pages_at(4, 0).unwrap();
+    let stale = f.reserve_pages_priced(4, 0).unwrap();
     let mut at = 0;
     fill_ordinary(&mut f, b, &mut at);
     let size = f.size(a).unwrap();
@@ -528,5 +537,5 @@ fn a_transaction_that_takes_more_than_its_share_is_counted() {
     let left = f.vol.pool.end_draw();
     assert_eq!(left, 0);
     assert!(f.overruns() > 0);
-    let _ = p; // (its blocks were drawn from outside it: giving it back would be a double release)
+    p.forget(); // (its blocks were drawn from outside it: giving it back would be a double release)
 }

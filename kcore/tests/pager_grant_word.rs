@@ -170,7 +170,7 @@ fn the_last_word_of_every_key_a_call_waits_on_is_0_over_400000_random_steps() {
                     if !linked.iter().any(|l| l.2 == key && w.linked(l.0)) {
                         births += 1;
                     }
-                    if held.is_some_and(|h| (h.0.uid, h.1) == key) && !fault {
+                    if held.is_some_and(|h| (h.0.uid, h.1) == key && h.2) && !fault {
                         steps_with_join_while_sending += 1;
                     }
                     pager::link(&mut w, id);
@@ -197,6 +197,9 @@ fn the_last_word_of_every_key_a_call_waits_on_is_0_over_400000_random_steps() {
                 67..=84 => {
                     if let Some((v, page, word)) = held.take() {
                         let written = next(4) != 0;
+                        let call_waits = linked
+                            .iter()
+                            .any(|l| l.2 == (v.uid, page) && !l.1 && w.linked(l.0));
                         let again = pager::claim_done(&mut w, (v, page), written);
                         log.push(format!(
                             "{step} done {:?} written={written} again={again}",
@@ -208,7 +211,14 @@ fn the_last_word_of_every_key_a_call_waits_on_is_0_over_400000_random_steps() {
                             last.insert((v.uid, page), word);
                             *writes.entry((v.uid, page)).or_default() += 1;
                         }
-                        let _ = again;
+                        // (the answer of `claim_done`: the request is written again whenever a fault's word was written and a call waits on the key; also, harmlessly, when the call that joined has
+                        // left since, the flag being the entry's and not the call's: the server then answers a request with 0 for a key only faults wait on)
+                        assert!(
+                            (!again || (word && written && alive))
+                                && (again || !(word && written && alive && call_waits)),
+                            "seed {seed:#x} step {step}: claim_done said {again} (word {word}, written {written}, alive {alive}, call waits {call_waits})\n{}",
+                            log[log.len().saturating_sub(40)..].join("\n")
+                        );
                     }
                 }
                 85..=91 => {
@@ -229,11 +239,13 @@ fn the_last_word_of_every_key_a_call_waits_on_is_0_over_400000_random_steps() {
                         if !held_dead {
                             last.insert((v.uid, page), word);
                             *writes.entry((v.uid, page)).or_default() += 1;
+                            resends += u64::from(writes[&(v.uid, page)] == 2);
                         }
                     }
                     while let Some((k, fault)) = write_next(&mut w, true) {
                         last.insert(k, fault);
                         *writes.entry(k).or_default() += 1;
+                        resends += u64::from(writes[&k] == 2);
                     }
                     for &(id, fault, key) in &linked {
                         if w.linked(id) && !fault {
@@ -256,7 +268,6 @@ fn the_last_word_of_every_key_a_call_waits_on_is_0_over_400000_random_steps() {
             writes.retain(|k, _| live.contains(k));
             for (k, n) in &writes {
                 assert!(*n <= 2, "seed {seed:#x} step {step}: the request of {k:?} was written {n} times in one life\n{}", log[log.len().saturating_sub(90)..].join("\n"));
-                resends += u64::from(*n == 2);
             }
             pager::check(&w).unwrap_or_else(|e| panic!("seed {seed:#x} step {step}: {e}"));
         }
