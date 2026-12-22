@@ -536,14 +536,9 @@ fn table() -> Vec<Case> {
             .a(0)
             .pay("x")
             .err(DENIED),
-        row("append", FileRw, op::APPEND)
-            .pay("!")
-            .gives_a(1)
-            .gives(&ELEVEN),
-        row("append needs WRITE", FileR, op::APPEND)
-            .pay("!")
-            .err(DENIED),
-        row("data_vmo is not supported here", FileRw, op::DATA_VMO).err(NOT_SUPPORTED),
+        // (29 and 30, DATA_VMO and APPEND, are no operations: STR11)
+        row("the old data_vmo number is no operation", FileRw, 29).err(st::BAD_REQUEST),
+        row("the old append number is no operation", FileRw, 30).err(st::BAD_REQUEST),
         // ---- attributes ----
         row("attr_set", FileRw, op::ATTR_SET).p(P::Attr(2, "x", &[1, 0, 0, 0, 0, 0, 0, 0])),
         row("attr_set on a directory connection", Root, op::ATTR_SET).p(P::Attr(1, "x", b"text")),
@@ -774,12 +769,11 @@ fn every_operation_right_and_error() {
 // ---- sequences ----
 
 #[test]
-fn what_is_written_is_read_back_and_appended() {
+fn what_is_written_is_read_back_and_cut() {
     let mut f = Fixture::new();
     let c = f.open(f.root, "made", fl::CREATE, RW).unwrap();
     assert_eq!(f.ok(c, op::WRITE, 0, 0, b"abc").a, 3);
-    let r = f.ok(c, op::APPEND, 0, 0, b"def");
-    assert_eq!((r.a, r.payload), (3, 3u64.to_le_bytes().to_vec()));
+    assert_eq!(f.ok(c, op::WRITE, 3, 0, b"def").a, 3);
     assert_eq!(f.ok(c, op::READ, 0, 100, b"").payload, b"abcdef");
     assert_eq!(f.ok(c, op::GETSIZE, 0, 0, b"").a, 6);
     f.ok(c, op::SETSIZE, 2, 0, b"");
@@ -1291,7 +1285,7 @@ fn an_open_of_a_file_carries_its_stream() {
     assert_eq!(f.srv.backend.stream_log.len(), 3, "none was asked for");
 }
 
-/// A server that gave a stream answers `READ`, `WRITE` and `APPEND` of its files with NOT_SUPPORTED, and one that gave none serves them (S4-SPEC section 7, 2026-12-20).
+/// A server that gave a stream answers `READ` and `WRITE` of its files with NOT_SUPPORTED, and one that gave none serves them (S4-SPEC section 7, 2026-12-20).
 #[test]
 fn a_file_with_a_stream_is_not_read_or_written_by_message() {
     let mut b = MemBackend::new();
@@ -1301,7 +1295,6 @@ fn a_file_with_a_stream_is_not_read_or_written_by_message() {
     for (key, op, a, b, p) in [
         (f.file_rw, op::READ, 0, 5, &b""[..]),
         (f.file_rw, op::WRITE, 0, 0, &b"x"[..]),
-        (f.file_rw, op::APPEND, 0, 0, &b"x"[..]),
     ] {
         let r = f.call(key, op, 0, 0, a, b, p, None).unwrap();
         assert_eq!(r.status, ns, "op {op}");

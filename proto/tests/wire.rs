@@ -1527,9 +1527,9 @@ fn the_new_operations_have_numbers_handle_counts_and_kinds() {
     );
     assert_eq!(file::status::IO_ERROR, -114);
     assert_eq!(file::status::NO_SPACE, -117);
-    assert_eq!((op::DATA_VMO, op::APPEND), (29, 30));
-    for o in [op::DATA_VMO, op::APPEND] {
-        assert_eq!(op::handles(o), Some(0));
+    // (29 and 30 were DATA_VMO and APPEND, deleted by STR11: the numbers name no operation and are not reused)
+    for o in [29, 30] {
+        assert_eq!(op::handles(o), None);
         assert!(!op::is_directory_op(o));
     }
     assert_eq!(
@@ -2098,20 +2098,6 @@ fn account_file_bytes_payload_is_empty_or_eight_bytes() {
 }
 
 #[test]
-fn a_file_state_counts_cuts_and_keeps_the_size() {
-    use proto::file::FileState;
-    let s = FileState::new(0, 0).resized(10_000);
-    assert_eq!((s.cuts(), s.size()), (0, 10_000));
-    let s = s.resized(10_000);
-    assert_eq!((s.cuts(), s.size()), (0, 10_000));
-    let s = s.resized(3);
-    assert_eq!((s.cuts(), s.size()), (1, 3));
-    // a cut and a growth back to the old size is not the old state
-    assert_ne!(s.resized(10_000), FileState::new(0, 10_000));
-    assert_eq!(s.resized(10_000).cuts(), 1);
-}
-
-#[test]
 fn a_spawn_head_that_claims_more_than_arg_max_is_refused_before_any_read() {
     // (the strings are in a VMO the shell has not read yet: a head of 1,048,576 empty strings would make it read 4 MiB and allocate 16 MiB)
     let mut head = Vec::new();
@@ -2313,21 +2299,6 @@ fn a_hostile_strings_block_is_accepted_whole_or_refused_and_never_panics() {
         }
         let _ = sh.with_strings(&b);
     }
-}
-
-#[test]
-fn the_run_a_server_says_is_what_its_cache_can_hold() {
-    use proto::file::{run_pages, run_pages_for, MAX_RUN_PAGES};
-    assert_eq!(run_pages_for(None), MAX_RUN_PAGES);
-    assert_eq!(run_pages_for(Some(8)), 4);
-    assert_eq!(run_pages_for(Some(1)), 1);
-    assert_eq!(run_pages_for(Some(1000)), MAX_RUN_PAGES);
-    // a page nobody wrote is one page; a word over a call's longest is the longest
-    assert_eq!(
-        (run_pages(0), run_pages(5), run_pages(99)),
-        (1, 5, MAX_RUN_PAGES)
-    );
-    assert_eq!(MAX_RUN_PAGES * 4096, abi::limits::MAX_MSG_BYTES as u64);
 }
 
 #[test]

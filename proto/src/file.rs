@@ -68,7 +68,7 @@ pub mod flags {
     /// `O_NOFOLLOW`). Symlinks in the middle of a path are never followed by a server (see `status::SYMLINK`).
     pub const NOFOLLOW: u16 = 16;
     /// `OPEN` and `CLONE` of a regular file (STR9, STR17): the stream the client makes from the handle the reply carries has the APPEND flag (`O_APPEND`: every write is made at the file's end,
-    /// as one piece), and the server that sends none ignores it (its client appends by `op::APPEND`). **The flag is the stream's, and the client sets it** when it makes the stream: the server
+    /// as one piece), and the server that sends none ignores it (its client finds the end by `GETSIZE`). **The flag is the stream's, and the client sets it** when it makes the stream: the server
     /// only checks that the open has WRITE, else `BAD_REQUEST`.
     pub const APPEND: u16 = 32;
     pub const ALL: u16 = 63;
@@ -147,14 +147,7 @@ pub mod op {
     /// Make everything written so far durable (`fsync`/`sync`): the reply comes when the volume has committed. Valid on a
     /// connection of either kind; a server with nothing to flush answers Ok.
     pub const SYNC: u16 = 28;
-    /// The file's data, held by the client (SIO4, OD383): one handle in the reply. `a` 0: the file's pager VMO, with READ if the connection has
-    /// `rights::READ`, WRITE if it has `rights::WRITE` and the node is not read-only, DUPLICATE and TRANSFER; never MAP, RESIZE or COMMIT. `a` 1: the
-    /// file's state page (one page; [`super::FileState`]), READ, MAP and TRANSFER. Needs either right. A server with no such thing answers
-    /// NOT_SUPPORTED, and the client goes on with `READ` and `WRITE`.
-    pub const DATA_VMO: u16 = 29;
-    /// Write the payload at the file's end as it is when the server gets to it (`O_APPEND`: the server's one loop is what makes it atomic between
-    /// processes). The reply's `a` is how much was written, its payload the eight bytes of the offset it was written at.
-    pub const APPEND: u16 = 30;
+    // 29 and 30 were `DATA_VMO` (the file's pager VMO and state page, held by the client: SIO4) and `APPEND` (a write at the file's end by message): STR11 deleted both, and the numbers are not reused.
     // Advisory locks of a file (STR13; S4-SPEC section 7, as amended 2026-12-20, item 6). A server of regular files keeps two kinds that do not see each other: the
     // **whole-file** locks of `flock`, which belong to the file connection a `LOCK` is sent on, and the **range** locks of `fcntl`, which belong to an *owner*: the
     // connection `LOCK_OWNER` made, which a process keeps one of for each file and sends its range locks on, so that they go when it closes it (by its own act or
@@ -203,8 +196,8 @@ pub mod op {
             }
             READDIR | MKDIR | UNLINK | RENAME | STAT | READ | WRITE | GETSIZE | SETSIZE | FSTAT
             | GETVMO | UNPUBLISH | ATTR_SET | ATTR_GET | ATTR_REMOVE | ATTR_LIST | MAKE_INDEX
-            | QUERY | SYMLINK | READLINK | SYNC | DATA_VMO | APPEND | LOCK | UNLOCK | TESTLOCK
-            | LOCK_CANCEL | MAKE_ROOM => Some(0),
+            | QUERY | SYMLINK | READLINK | SYNC | LOCK | UNLOCK | TESTLOCK | LOCK_CANCEL
+            | MAKE_ROOM => Some(0),
             _ => None,
         }
     }
@@ -236,57 +229,6 @@ pub mod op {
                 | READLINK
         )
     }
-}
-
-/// The word at the start of a file's state page (`op::DATA_VMO`, `a` 1), which the server alone writes: the file's size in the low 40 bits and, above
-/// them, a count of the times the file has been cut. A client reads it with acquire ordering. The server publishes a cut **before** it changes the
-/// file's pages and a growth **after**, so a reader that finds the same cut count before and after a `vmo_read` of bytes below the size it saw has
-/// read the file's bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FileState(pub u64);
-
-impl FileState {
-    const SIZE_BITS: u32 = 40;
-    const SIZE_MASK: u64 = (1 << Self::SIZE_BITS) - 1;
-    /// The longest file a state can say: a longer one has no data handle.
-    pub const MAX_SIZE: u64 = Self::SIZE_MASK;
-
-    pub fn new(cuts: u64, size: u64) -> FileState {
-        FileState((cuts << Self::SIZE_BITS) | size.min(Self::SIZE_MASK))
-    }
-
-    pub fn size(self) -> u64 {
-        self.0 & Self::SIZE_MASK
-    }
-
-    pub fn cuts(self) -> u64 {
-        self.0 >> Self::SIZE_BITS
-    }
-
-    /// The state once the file is `size` long: one more cut if that is shorter.
-    #[must_use]
-    pub fn resized(self, size: u64) -> FileState {
-        FileState::new(self.cuts() + u64::from(size < self.size()), size)
-    }
-}
-
-/// The second word of a file's state page (at byte 8; the server alone writes it, once, when it makes the page): the most pages one `vmo_read` or `vmo_write` of the
-/// file's data may cover, which the server sets from its cache (no cap: [`MAX_RUN_PAGES`], a call's longest; a cap `n` (a test setting): `n / 2`, at least 1). A
-/// call needs all of its pages resident at once (the kernel copies what is there and, at the first page a pager owes, waits and makes the call again from its start),
-/// so a call over more pages than the cache can hold would be made again for ever; a client keeps its calls within this word. 0 (a page that was never
-/// written, or a server that says nothing) is one page.
-pub const RUN_PAGES_AT: u64 = 8;
-/// The most pages a call can cover (`MAX_MSG_BYTES` / the page).
-pub const MAX_RUN_PAGES: u64 = 16;
-
-/// The run word a server with a cache of at most `cap` pages (`None`: no cap) says (see [`RUN_PAGES_AT`]).
-pub fn run_pages_for(cap: Option<usize>) -> u64 {
-    cap.map_or(MAX_RUN_PAGES, |n| (n as u64 / 2).clamp(1, MAX_RUN_PAGES))
-}
-
-/// The most pages a call covers, from the run word of the state page.
-pub fn run_pages(word: u64) -> u64 {
-    word.clamp(1, MAX_RUN_PAGES)
 }
 
 /// The `c` of an `Account` request (OD197): its payload is empty (0, no file-bytes limit of its own) or eight little-endian bytes; anything

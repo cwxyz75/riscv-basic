@@ -155,6 +155,69 @@ static int offsets(void) {
     return 0;
 }
 
+/* STR11: a program started with a descriptor as its standard output (`posix_spawn`; the suite serves the start and runs this program again as `fork spawnchild`) shares
+ * the open file description: its output continues the parent's offset, and the parent's goes on from where the child's ended. `self` is this program's name. */
+static int spawnoffset(const char *self) {
+    int fd = open("spawn-offset.txt", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return 1;
+    if (write(fd, "abc", 3) != 3) return 2;
+    int was_in = dup(0), was_out = dup(1); /* (the suite gives no standard streams at all) */
+    if (dup2(fd, 0) != 0 || dup2(fd, 1) != 1) return 3;
+    char *av[] = {(char *)self, "fork", "spawnchild", NULL};
+    pid_t p = -1;
+    int r = posix_spawn(&p, self, NULL, NULL, av, environ);
+    if (was_in >= 0) { dup2(was_in, 0); close(was_in); } else close(0);
+    if (was_out >= 0) { dup2(was_out, 1); close(was_out); } else close(1);
+    if (r) return 4;
+    if (wait_code(p) != 0) return 5;
+    if (lseek(fd, 0, SEEK_CUR) != 6) return 6; /* the child's three bytes moved our offset */
+    if (write(fd, "ghi", 3) != 3) return 7;
+    char b[9];
+    if (pread(fd, b, 9, 0) != 9 || memcmp(b, "abcdefghi", 9)) return 8;
+    close(fd);
+    unlink("spawn-offset.txt");
+    return 0;
+}
+
+/* (the started program of `spawnoffset`: its standard output is the parent's file) */
+static int spawnchild(void) {
+    return write(1, "def", 3) == 3 ? 0 : 1;
+}
+
+/* STR11: a process killed while it writes leaves the description it shares with its parent whole: every byte it wrote moved the one offset, the parent's next write
+ * follows the last of them, and nothing is left for the suite to find in the job (the offset is the stream's, not a page the processes keep). */
+static int killedwriting(void) {
+    int fd = open("killed-writing.txt", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    int up[2];
+    if (fd < 0 || pipe(up)) return 1;
+    pid_t p = fork();
+    if (p < 0) return 2;
+    if (p == 0) {
+        char buf[100];
+        memset(buf, 'x', sizeof buf);
+        if (write(fd, buf, sizeof buf) != (ssize_t)sizeof buf || write(up[1], "r", 1) != 1) _exit(1);
+        for (;;) {
+            if (write(fd, "x", 1) != 1) _exit(2);
+        }
+    }
+    char c;
+    if (read(up[0], &c, 1) != 1) return 3; /* it is writing */
+    if (kill(p, SIGKILL)) return 4;
+    int st;
+    if (waitpid(p, &st, 0) != p || !WIFSIGNALED(st) || WTERMSIG(st) != SIGKILL) return 5;
+    struct stat sb;
+    off_t at = lseek(fd, 0, SEEK_CUR);
+    if (fstat(fd, &sb) || at < 101 || sb.st_size != at) return 6; /* every byte it wrote moved the one offset, none past it */
+    if (write(fd, "Z", 1) != 1) return 7;
+    if (lseek(fd, 0, SEEK_CUR) != at + 1) return 8;
+    char z;
+    if (pread(fd, &z, 1, at) != 1 || z != 'Z') return 9;
+    if (pread(fd, &z, 1, at - 1) != 1 || z != 'x') return 10;
+    close(fd);
+    unlink("killed-writing.txt");
+    return 0;
+}
+
 /* A child that is killed (blocked in a read, or running) goes without a trace: the suite looks at the job afterwards. */
 static int killed(void) {
     int fds[2];
@@ -638,6 +701,9 @@ static int privatecut(const char *dir) {
 }
 
 int fork_test(const char *which, const char *dir) {
+    if (!strcmp(which, "spawnoffset")) return spawnoffset("ctest");
+    if (!strcmp(which, "spawnchild")) return spawnchild();
+    if (!strcmp(which, "killedwriting")) return killedwriting();
     if (!strcmp(which, "privatefile")) return privatefile(dir);
     if (!strcmp(which, "privatecut")) return privatecut(dir);
     if (!strcmp(which, "threads")) return threadbomb();

@@ -1452,6 +1452,47 @@ def no_retry_self_test():
     return 4
 
 
+# STR11: the file paths that STR10 made dead are gone and stay gone: the client-held file data of SIO4 (`rt::direct`, its `FileState` page, `op::DATA_VMO`) and the
+# append by message (`op::APPEND`: an append is the stream's `APPEND` flag). The reference documents and every source file are scanned; the decision log, the work items and the
+# specs (`docs/records`, `work`, `docs/specs`) are history and are not, and this script names the words to look for.
+OLD_FILE_PATHS = re.compile(r"\bFileState\b|\bop::APPEND\b|\bop::DATA_VMO\b|\brt::direct\b")
+OLD_FILE_PATHS_SKIP = ("target", ".git", "node_modules", "third_party", "records", "specs", "work")
+
+
+def old_file_paths(files):
+    """`files` maps a path to its text. Returns one problem per line that names a deleted file path."""
+    out = []
+    for name, text in sorted(files.items()):
+        for n, line in enumerate(text.splitlines(), 1):
+            if OLD_FILE_PATHS.search(line):
+                out.append(f"{name}:{n}: names a file path STR11 deleted (FileState, op::APPEND, op::DATA_VMO, rt::direct): {line.strip()[:80]}")
+    return out
+
+
+def check_old_file_paths():
+    files = {}
+    for top, dirs, names in os.walk(ROOT):
+        dirs[:] = [d for d in dirs if d not in OLD_FILE_PATHS_SKIP]
+        for n in names:
+            path = os.path.join(top, n)
+            rel = os.path.relpath(path, ROOT)
+            if rel == os.path.join("scripts", "check_docs.py") or not n.endswith((".rs", ".c", ".h", ".md", ".py", ".tsv", ".txt")):
+                continue
+            with open(path, encoding="utf-8", errors="replace") as f:
+                files[rel] = f.read()
+    return old_file_paths(files)
+
+
+def old_file_paths_self_test():
+    """Planted lines: each deleted name is refused, and the names that only look like them pass."""
+    for bad in ("use rt::direct::Direct;", "proto::file::FileState::new(0, 0)", "file::op::APPEND", "op::DATA_VMO => {}"):
+        assert old_file_paths({"a.rs": bad}), f"not refused: {bad}"
+    for good in ("pop::APPEND", "let direct = 1;", "flags::APPEND", "rt::directory", "FileStateless"):
+        assert not old_file_paths({"a.rs": good}), f"refused: {good}"
+    assert check_old_file_paths() == [], f"the real tree: {check_old_file_paths()}"
+    return 4
+
+
 # STR21 (OD445): every place that passes `MAY_WAIT` to `process_map` (a mapping whose touch may stop the caller's thread until another program acts: a File, or a user pager's VMO),
 # outside the kernel's own crates and tests, by file, with the number of lines that name it and why. **No server passes it to map, into its own address space, a handle a client
 # sent**: a server reads a client's file with a read request or a stream, so `daemons/` names it nowhere. A new use, or a count that is not the listed one, fails the docs check.
@@ -1560,7 +1601,7 @@ def main():
     problems += check_layout() + check_links() + check_specs() + check_records_append_only()
 
     problems += ci_changes_problems(read(".github/workflows/ci.yml")) + ci_changes_allowlist_problems()
-    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_work_classes() + check_display_names() + check_file_status() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals() + negative_control_problems(read("Makefile")) + check_boot_kthreads() + check_obj_access() + check_ht_around() + check_no_retry() + check_may_wait()
+    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_work_classes() + check_display_names() + check_file_status() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals() + negative_control_problems(read("Makefile")) + check_boot_kthreads() + check_obj_access() + check_ht_around() + check_no_retry() + check_may_wait() + check_old_file_paths()
     if problems:
         print("docs check FAILED:")
         for p in problems:
@@ -1583,6 +1624,7 @@ if __name__ == "__main__":
         print(f"negative-control rule self-test passed ({negative_control_self_test()} planted faults refused)")
         print(f"boot-thread rule self-test passed ({boot_kthread_self_test()} planted cases)")
         print(f"object-access rule self-test passed ({obj_access_self_test()} planted cases)")
+        print(f"old-file-paths rule self-test passed ({old_file_paths_self_test()} planted cases)")
         print(f"MAY_WAIT rule self-test passed ({may_wait_self_test()} planted cases)")
         sys.exit(dispatch_self_test())
     sys.exit(main())

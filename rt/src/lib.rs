@@ -18,7 +18,6 @@ pub mod aread;
 pub mod blk;
 #[cfg(feature = "heap")]
 pub mod clock;
-pub mod direct;
 #[cfg(feature = "heap")]
 pub mod fs;
 #[cfg(feature = "heap")]

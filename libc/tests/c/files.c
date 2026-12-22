@@ -137,8 +137,7 @@ static int child(int inherited) {
 
 /* SIO4's acceptance, through the C library: `ONECALL_READS` calls of `read`, 4 KiB each, of a cached file. The suite counts the machine's
  * system calls between the first line of output and the second, with this process waiting on its input on both sides of them.
- * Unused since STR10: the suite test that ran it (`a_cached_read_of_a_file_by_the_c_library_is_one_system_call`) went with `rt::direct`; STR11, which
- * rebuilds the library's read over mappings, brings it back. */
+ * (`a_cached_read_of_a_file_by_the_c_library_is_one_system_call` counts the machine's `stream_readv` entries: one a read.) */
 enum { ONECALL_READS = 256 };
 
 int onecall_test(const char *dir) {

@@ -3305,7 +3305,7 @@ impl Os {
     fn store(&mut self, path: &str, bytes: &[u8], append: bool) -> Result<(), HostError> {
         let rel = self.rel_path(path)?;
         // (`>>`: the stream a server that stores by stream sends has APPEND from the open, so the end is found by the write that lands there, in one call; a server that
-        // sends none is asked for the length and written to, as before)
+        // sends none is asked for the length and written to)
         let fl = if append {
             flags::CREATE | flags::APPEND
         } else {
@@ -3322,15 +3322,8 @@ impl Os {
         let mut f = tmp.open(&under, fl, rights::WRITE).map_err(host_err)?;
         // (a stream with APPEND ignores the offset)
         let r = if append && f.stream == 0 {
-            // (no stream: the server's own APPEND finds the end and writes there)
-            let mut r = Ok(());
-            for piece in bytes.chunks(proto::file::MAX_IO) {
-                if let Err(e) = f.append(piece) {
-                    r = Err(e);
-                    break;
-                }
-            }
-            r
+            // (no stream: the end is the server's size now)
+            f.size().and_then(|end| f.write_all(end, bytes))
         } else {
             f.write_all(0, bytes)
         };
