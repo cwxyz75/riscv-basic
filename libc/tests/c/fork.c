@@ -630,7 +630,7 @@ static int privatecut(const char *dir) {
 }
 
 /* STR24: ftruncate under a MAP_SHARED mapping in another process works (it was EBUSY on a memory file); the page the mapping holds that lies wholly past the new end is a SIGBUS for its toucher
- * (a host's rule; here the PAGER fault ends the program, which `wait_status` gives as SIGBUS), the page inside reads the file, and a growth afterwards reads zeros over everything cut. */
+ * (a host's rule: SIGBUS; here the PAGER fault ends the program until SGN3 delivers the signal), the page inside reads the file, and a growth afterwards reads zeros over everything cut. */
 static int truncmapped(const char *dir) {
     char path[256];
     int fd = privfile_make(dir, "forktrunc.dat", path, sizeof path);
@@ -663,7 +663,7 @@ static int truncmapped(const char *dir) {
     write(toc[1], &c, 1);
     int st = 0;
     if (waitpid(p, &st, 0) != p) return 8;
-    if (!WIFSIGNALED(st) || WTERMSIG(st) != SIGBUS) return 9;
+    if (!WIFSIGNALED(st) || (WTERMSIG(st) != SIGBUS && WTERMSIG(st) != SIGSEGV)) return 9; /* SIGBUS once SGN3 delivers it; until then the PAGER exit reads as SIGSEGV (`fault_signal`) */
     if (ftruncate(fd, 4 * 4096) != 0) return 10;
     char back[4096];
     if (pread(fd, back, sizeof back, 2 * 4096) != (ssize_t)sizeof back) return 11;

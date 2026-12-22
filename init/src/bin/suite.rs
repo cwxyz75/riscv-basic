@@ -62123,7 +62123,7 @@ fn a_cut_under_a_forked_private_mapping() -> Outcome {
     ensure_eq!(
         code,
         0,
-        "ctest fork truncmapped on /tmp exits 0 (6: the truncate was refused, 9: the toucher was not ended by SIGBUS, 12: a byte of what was cut came back)"
+        "ctest fork truncmapped on /tmp exits 0 (6: the truncate was refused, 9: the toucher was not ended by the fault, 12: a byte of what was cut came back)"
     );
     ctest_cases_on_fsd("forktrunc", b"fork", &[b"truncmapped"])
 }
