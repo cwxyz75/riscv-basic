@@ -192,7 +192,6 @@ pub fn err_status(e: memfs::Error, name_len: usize) -> i32 {
         E::NoIndex => status::NO_INDEX,
         E::BadValue => status::BAD_VALUE,
         E::BadTarget => status::BAD_TARGET,
-        E::Busy => abi::status::Status::BadState.code(),
     }
 }
 

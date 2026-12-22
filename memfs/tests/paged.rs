@@ -225,23 +225,40 @@ fn a_commit_the_job_cannot_pay_changes_nothing() {
 }
 
 #[test]
-fn a_truncate_under_a_strangers_mapping_is_busy_and_changes_nothing() {
+fn a_truncate_is_one_cut_of_the_content_size_and_is_never_refused() {
+    // STR24: the store cuts with `set_content_size` alone: the VMO keeps its size, the pages past the end go (the kernel's rule, whatever maps the file), nothing is refused
     let mut fs = paged_fs();
     let f = file(&mut fs, b"f");
     fs.write(f, 0, &vec![7u8; pages(3)]).unwrap();
-    let before = fs.owner_usage(ROOT_OWNER).unwrap().0;
-    fs.store_mut().vmos.stranger_maps = true;
-    assert_eq!(fs.set_size(f, 10), Err(Error::Busy));
-    assert_eq!(fs.size(f), Ok(pages(3) as u64));
-    assert_eq!(fs.owner_usage(ROOT_OWNER).unwrap().0, before);
-    assert_eq!(fs.read(f, 0, pages(3)), Ok(vec![7u8; pages(3)]));
-    check_paged_invariants(&fs, "refused shrink");
-    // growing under a mapping is fine (nothing is taken away)
-    fs.set_size(f, pages(4) as u64).unwrap();
-    fs.store_mut().vmos.stranger_maps = false;
+    let before = fs
+        .store()
+        .vmos
+        .vmos
+        .iter()
+        .flatten()
+        .map(|v| v.size)
+        .max()
+        .unwrap();
     fs.set_size(f, 10).unwrap();
-    check_paged_invariants(&fs, "after the mapping went");
+    assert_eq!(fs.size(f), Ok(10));
     assert_eq!(fs.store().vmos.committed_pages(), 1);
+    let after = fs
+        .store()
+        .vmos
+        .vmos
+        .iter()
+        .flatten()
+        .map(|v| v.size)
+        .max()
+        .unwrap();
+    assert_eq!(after, before, "the VMO's size in pages does not move");
+    check_paged_invariants(&fs, "after the cut");
+    // a growth afterwards reads zeros over everything cut, in the last page too
+    fs.set_size(f, pages(4) as u64).unwrap();
+    let all = fs.read(f, 0, pages(4)).unwrap();
+    assert!(all[..10].iter().all(|&b| b == 7));
+    assert!(all[10..].iter().all(|&b| b == 0));
+    check_paged_invariants(&fs, "after the growth");
 }
 
 #[test]
@@ -334,13 +351,11 @@ fn a_streamed_file_has_its_vmo_from_the_open_and_its_content_size_follows_the_le
         1,
         "a streamed empty file keeps its VMO"
     );
-    // a refused shrink (a stranger maps the tail) leaves the content size where it was
+    // a cut moves the content size with the length, whatever maps the file (STR24)
     fs.set_size(f, 3 * 4096).unwrap();
-    fs.store_mut().vmos.stranger_maps = true;
-    assert_eq!(fs.set_size(f, 4096), Err(Error::Busy));
-    assert_eq!(content(&fs), Some(3 * 4096));
+    fs.set_size(f, 4096).unwrap();
+    assert_eq!(content(&fs), Some(4096));
     check_paged_invariants(&fs, "streamed");
-    fs.store_mut().vmos.stranger_maps = false;
     fs.unlink(ROOT, b"f").unwrap();
     assert_eq!(fs.store().vmos.live(), 0);
 }

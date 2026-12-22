@@ -53,12 +53,8 @@ struct SysVmos {
     port: u64,
 }
 
-fn store_status(status: i32) -> StoreError {
-    if status == Status::BadState.code() {
-        StoreError::Busy
-    } else {
-        StoreError::NoMemory
-    }
+fn store_status(_status: i32) -> StoreError {
+    StoreError::NoMemory
 }
 
 impl Vmos for SysVmos {
@@ -250,8 +246,6 @@ fn err_status(e: Error, name_len: usize) -> i32 {
         Error::NoIndex => status::NO_INDEX,
         Error::BadValue => status::BAD_VALUE,
         Error::BadTarget => status::BAD_TARGET,
-        // a shrink under a client's mapping of the file (V4): refused, as NT refuses to truncate a file with a mapped view
-        Error::Busy => Status::BadState.code(),
     }
 }
 

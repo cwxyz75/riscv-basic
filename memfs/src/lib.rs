@@ -361,8 +361,6 @@ pub enum Error {
     BadValue,
     /// A symlink target that is malformed, absolute, or could climb above the connection root.
     BadTarget,
-    /// A shrink the store refuses because a process holds the tail of the file mapped (NT's `STATUS_USER_MAPPED_FILE`, T16).
-    Busy,
     /// The heap (or the creating job's quota) refused memory the operation needed (OD409 (7)): not a `Limits` figure, which is `Quota`.
     NoMemory,
 }
@@ -495,7 +493,6 @@ fn node_size<F>(n: &Node<F>) -> u64 {
 fn store_error(e: StoreError) -> Error {
     match e {
         StoreError::NoMemory => Error::NoMemory,
-        StoreError::Busy => Error::Busy,
     }
 }
 
@@ -1397,7 +1394,7 @@ impl<S: Store> Fs<S> {
         Ok(())
     }
 
-    /// Shorten the file to `size` (at most its length): the store first (it may refuse, `Busy`), then the counts.
+    /// Shorten the file to `size` (at most its length): the store first (it may refuse for want of memory), then the counts.
     fn shrink_to(&mut self, id: NodeId, size: usize) -> Result<(), Error> {
         let Some(Some(node)) = self.nodes.get_mut(id as usize) else {
             return Err(Error::NotFound);
