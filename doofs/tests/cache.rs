@@ -6,9 +6,10 @@
 //! in `docs/reference/TEST-TOOLS.md`.
 
 use doofs::cache::{
-    pages_for, Cache, OpError, PagerError, Pages, Patch, Served, Source, KEPT, OUT_OF_RANGE, PAGE,
-    PENDING,
+    Cache, Cleaned, DirtyList, OpError, PagerError, Pages, Served, Source, KEPT, OUT_OF_RANGE,
+    PAGE, PENDING,
 };
+use doofs::grants::{status, Answer, Grants, Step};
 use doofs::{Fs, NodeId, ROOT};
 use fsfmt::{mkfs, mount, MemDevice};
 use memfs::Limits;
@@ -32,56 +33,55 @@ fn fs(blocks: u64) -> Fs<MemDevice> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum St {
+pub enum St {
     Clean,
     Dirty,
     Transit,
 }
 
-/// What the kernel does with a pager's VMO, by its rules: a page is there once supplied (a supply of a page already there is left as it is and
-/// counted), a touch of a missing page is a request once however often it is made, a store through a mapping makes a page dirty, a writeback's
-/// begin puts dirty pages in transit and its done makes the ones still in transit clean, a decommit drops the clean pages and keeps the others
-/// (answering `KEPT`), a resize drops what is past the new end. A pager's VMO here is RESIZABLE.
+/// What the kernel does with a file VMO a pager made with `TRAP_DIRTY` (STR3, STR4), by its rules: a page is there once supplied (a supply of a page already there is left as it is and counted), a touch
+/// of a missing page below the content size is a request once however often it is made, a page goes dirty only if it is granted (the grant is spent), a writeback's begin puts dirty pages in transit and
+/// its done makes the ones still in transit clean, a decommit drops the clean pages and keeps the others (answering `KEPT`), `pager_revoke` takes back the grants that are not spent, and a cut of the
+/// content size drops what is past the new end.
 #[derive(Default)]
-struct Kernel {
-    vmos: BTreeMap<NodeId, Vmo>,
-    pending: BTreeSet<(NodeId, u64)>,
-    queue: Vec<(NodeId, u64)>,
-    supplies: u64,
-    wasted: u64,
-    failed: Vec<(NodeId, u64, i32)>,
-    refuse_decommit: bool,
-    /// A store that lands right after the next read of that page (the page is in transit: it goes dirty again): (node, page, offset in it, byte).
-    race_after_read: Option<(NodeId, u64, usize, u8)>,
-    /// A store that lands just before the next decommit of that page (after the writeback, before the invalidation).
-    race_before_decommit: Option<(NodeId, u64, usize, u8)>,
-    /// The files a page of which went dirty by a store since the pager last heard: the kernel's WRITEBACK notices (IOL3: the server notes the file when it
-    /// reads them off its channel, `Cache::note_dirty`).
-    notices: BTreeSet<NodeId>,
-    /// The race that happened, for the model.
-    fired: Option<(NodeId, u64, usize, u8)>,
-    begins: u64,
-    /// IOL3: the calls the visit counts are taken from.
-    decommits: u64,
-    dirty_queries: u64,
+pub struct Kernel {
+    pub vmos: BTreeMap<NodeId, Vmo>,
+    pub pending: BTreeSet<(NodeId, u64)>,
+    pub queue: Vec<(NodeId, u64)>,
+    pub supplies: u64,
+    pub wasted: u64,
+    pub failed: Vec<(NodeId, u64, i32)>,
+    pub refuse_decommit: bool,
+    pub decommits: u64,
     /// The next supplies the job refuses, each with this status (nothing moves).
-    refuse_supplies: Vec<i32>,
-    /// A child of the VMO exists (a private mapping): the kernel refuses to shrink it.
-    has_child: bool,
-    /// A child has existed at some time (the VMO may be longer than the file until a change finds it free to shrink).
-    ever_child: bool,
+    pub refuse_supplies: Vec<i32>,
+    /// The time the kernel says the file was last changed.
+    pub clock: u64,
+    /// Pages of each done that a writer is still said to pay for.
+    pub unpaid: u64,
+    /// The calls made, in order, for the tests that look at them.
+    pub log: Vec<String>,
+    /// `pager_fail_grant`s: (node, page, count, status).
+    pub grant_failures: Vec<(NodeId, u64, u64, i32)>,
+    pub begins: u64,
+    pub fails: u64,
+    pub revokes: u64,
+    /// The next writeback's `read_page` fails.
+    pub refuse_reads: bool,
 }
 
 #[derive(Default)]
-struct Vmo {
-    pages: u64,
-    data: BTreeMap<u64, Vec<u8>>,
-    state: BTreeMap<u64, St>,
+pub struct Vmo {
+    pub content: u64,
+    pub modified: u64,
+    pub data: BTreeMap<u64, Vec<u8>>,
+    pub state: BTreeMap<u64, St>,
+    pub granted: BTreeSet<u64>,
 }
 
 impl Kernel {
-    /// A reader touches `page`: its bytes if it is there, else a request (once) and `None`.
-    fn touch(&mut self, node: NodeId, page: u64) -> Option<Vec<u8>> {
+    /// A reader touches `page`: its bytes if it is there (or a hole's zeros), else a request (once) and `None`.
+    pub fn touch(&mut self, node: NodeId, page: u64) -> Option<Vec<u8>> {
         let v = self.vmos.get(&node).unwrap();
         if let Some(d) = v.data.get(&page) {
             return Some(d.clone());
@@ -92,7 +92,7 @@ impl Kernel {
         None
     }
     /// The kernel drops a clean page without telling anyone (OD236). A dirty page is never dropped.
-    fn drop_page(&mut self, node: NodeId, page: u64) {
+    pub fn drop_page(&mut self, node: NodeId, page: u64) {
         if let Some(v) = self.vmos.get_mut(&node) {
             if v.state.get(&page) == Some(&St::Clean) {
                 v.data.remove(&page);
@@ -100,19 +100,33 @@ impl Kernel {
             }
         }
     }
-    /// A store through a mapping of a page that is there: its bytes change and the page is dirty.
-    fn store(&mut self, node: NodeId, page: u64, off: usize, byte: u8) {
+    /// A stream write of `bytes` at `offset`: every page it touches must be granted (the caller asked the server first), the content size grows with it, and the pages are dirty. Pages not there are
+    /// zeros (a hole, or the kernel's zeros) with the bytes put in. Returns `false` (nothing written) if a page lacks leave.
+    pub fn write(&mut self, node: NodeId, offset: u64, bytes: &[u8]) -> bool {
         let v = self.vmos.get_mut(&node).unwrap();
-        v.data
-            .get_mut(&page)
-            .expect("a store to a page that is there")[off] = byte;
-        v.state.insert(page, St::Dirty);
-        self.notices.insert(node);
+        let (first, last) = (offset / PAGE, (offset + bytes.len() as u64).div_ceil(PAGE));
+        if (first..last).any(|p| !v.granted.contains(&p) && v.state.get(&p) != Some(&St::Dirty)) {
+            return false;
+        }
+        for p in first..last {
+            let page = v.data.entry(p).or_insert_with(|| vec![0u8; PAGE as usize]);
+            let (lo, hi) = (
+                (p * PAGE).max(offset),
+                ((p + 1) * PAGE).min(offset + bytes.len() as u64),
+            );
+            page[(lo - p * PAGE) as usize..(hi - p * PAGE) as usize]
+                .copy_from_slice(&bytes[(lo - offset) as usize..(hi - offset) as usize]);
+            v.state.insert(p, St::Dirty);
+            v.granted.remove(&p);
+        }
+        v.content = v.content.max(offset + bytes.len() as u64);
+        v.modified = self.clock;
+        true
     }
-    fn state(&self, node: NodeId, page: u64) -> Option<St> {
+    pub fn state(&self, node: NodeId, page: u64) -> Option<St> {
         self.vmos[&node].state.get(&page).copied()
     }
-    fn dirty_pages(&self, node: NodeId) -> Vec<u64> {
+    pub fn dirty_pages(&self, node: NodeId) -> Vec<u64> {
         self.vmos
             .get(&node)
             .into_iter()
@@ -121,29 +135,37 @@ impl Kernel {
             .map(|(&p, _)| p)
             .collect()
     }
+    pub fn granted(&self, node: NodeId) -> usize {
+        self.vmos[&node].granted.len()
+    }
 }
 
 impl Pages for Kernel {
-    fn create(&mut self, node: NodeId, pages: u64) -> Result<(), PagerError> {
-        assert!(pages >= 1, "a VMO has a page at least");
+    fn create(&mut self, node: NodeId, bytes: u64) -> Result<(), PagerError> {
         self.vmos.insert(
             node,
             Vmo {
-                pages,
+                content: bytes,
                 ..Vmo::default()
             },
         );
         Ok(())
     }
-    fn resize(&mut self, node: NodeId, pages: u64) -> Result<(), PagerError> {
-        assert!(pages >= 1, "a VMO has a page at least");
+    fn set_content_size(&mut self, node: NodeId, bytes: u64) -> Result<(), PagerError> {
         let v = self.vmos.get_mut(&node).unwrap();
-        if self.has_child && pages < v.pages {
-            return Err(PagerError(doofs::cache::BAD_STATE));
+        let end = bytes.div_ceil(PAGE);
+        v.content = bytes;
+        v.data.retain(|&p, _| p < end);
+        v.state.retain(|&p, _| p < end);
+        v.granted.retain(|&p| p < end);
+        // (the bytes of the page that holds the new end, past it, are zeros)
+        if !bytes.is_multiple_of(PAGE) {
+            if let Some(d) = v.data.get_mut(&(bytes / PAGE)) {
+                for b in &mut d[(bytes % PAGE) as usize..] {
+                    *b = 0;
+                }
+            }
         }
-        v.pages = pages;
-        v.data.retain(|&p, _| p < pages);
-        v.state.retain(|&p, _| p < pages);
         Ok(())
     }
     fn supply(&mut self, node: NodeId, page: u64, data: &[u8]) -> Result<(), PagerError> {
@@ -153,7 +175,6 @@ impl Pages for Kernel {
         assert!(!data.is_empty() && (data.len() as u64).is_multiple_of(PAGE));
         let v = self.vmos.get_mut(&node).unwrap();
         for (page, data) in (page..).zip(data.chunks(PAGE as usize)) {
-            assert!(page < v.pages, "a supply inside the VMO");
             match v.data.entry(page) {
                 std::collections::btree_map::Entry::Occupied(_) => self.wasted += 1,
                 std::collections::btree_map::Entry::Vacant(e) => {
@@ -175,13 +196,6 @@ impl Pages for Kernel {
         if self.refuse_decommit {
             return Err(PagerError(-1));
         }
-        if let Some((n, p, off, byte)) = self.race_before_decommit {
-            if n == node && p >= page && p < page + count && self.vmos[&n].data.contains_key(&p) {
-                self.race_before_decommit = None;
-                self.store(n, p, off, byte);
-                self.fired = Some((n, p, off, byte));
-            }
-        }
         let v = self.vmos.get_mut(&node).unwrap();
         let mut kept = false;
         for p in page..page + count {
@@ -199,14 +213,7 @@ impl Pages for Kernel {
             Ok(())
         }
     }
-    fn dirty_runs(
-        &mut self,
-        node: NodeId,
-        page: u64,
-        count: u64,
-    ) -> Result<Vec<(u64, u64)>, PagerError> {
-        self.dirty_queries += 1;
-        assert!(page + count <= self.vmos[&node].pages, "inside the VMO");
+    fn dirty(&mut self, node: NodeId, page: u64, count: u64) -> Result<DirtyList, PagerError> {
         let mut runs: Vec<(u64, u64)> = Vec::new();
         for p in page..page + count {
             if self.state(node, p) == Some(St::Dirty) {
@@ -216,7 +223,12 @@ impl Pages for Kernel {
                 }
             }
         }
-        Ok(runs)
+        let v = &self.vmos[&node];
+        Ok(DirtyList {
+            content_size: v.content,
+            modified_ns: v.modified,
+            runs,
+        })
     }
     fn writeback_begin(&mut self, node: NodeId, page: u64, count: u64) -> Result<u64, PagerError> {
         self.begins += 1;
@@ -230,7 +242,12 @@ impl Pages for Kernel {
         }
         Ok(n)
     }
-    fn writeback_done(&mut self, node: NodeId, page: u64, count: u64) -> Result<u64, PagerError> {
+    fn writeback_done(
+        &mut self,
+        node: NodeId,
+        page: u64,
+        count: u64,
+    ) -> Result<Cleaned, PagerError> {
         let v = self.vmos.get_mut(&node).unwrap();
         let mut n = 0;
         for p in page..page + count {
@@ -239,50 +256,56 @@ impl Pages for Kernel {
                 n += 1;
             }
         }
+        Ok(Cleaned {
+            clean: n,
+            unpaid: self.unpaid.min(n),
+        })
+    }
+    fn writeback_fail(&mut self, node: NodeId, page: u64, count: u64) -> Result<u64, PagerError> {
+        self.fails += 1;
+        let v = self.vmos.get_mut(&node).unwrap();
+        let mut n = 0;
+        for p in page..page + count {
+            if v.state.get(&p) == Some(&St::Transit) {
+                v.state.insert(p, St::Dirty);
+                n += 1;
+            }
+        }
         Ok(n)
     }
     fn read_page(&mut self, node: NodeId, page: u64) -> Result<Vec<u8>, PagerError> {
+        if self.refuse_reads {
+            return Err(PagerError(-1));
+        }
         let st = self.state(node, page);
         assert!(
             matches!(st, Some(St::Dirty | St::Transit)),
             "fsd reads only a page the kernel keeps, not page {page} ({st:?})"
         );
-        let d = self.vmos[&node].data[&page].clone();
-        if let Some((n, p, off, byte)) = self.race_after_read {
-            if (n, p) == (node, page) {
-                self.race_after_read = None;
-                self.store(n, p, off, byte);
-                self.fired = Some((n, p, off, byte));
+        Ok(self.vmos[&node].data[&page].clone())
+    }
+    fn grant(&mut self, node: NodeId, page: u64, count: u64) -> Result<u64, PagerError> {
+        self.log.push(format!("grant {node} {page} {count}"));
+        let v = self.vmos.get_mut(&node).unwrap();
+        for p in page..page + count {
+            if v.state.get(&p) != Some(&St::Dirty) {
+                v.granted.insert(p);
             }
         }
-        Ok(d)
+        Ok(count * PAGE)
     }
-    fn write_bytes(&mut self, node: NodeId, offset: u64, data: &[u8]) -> Result<(), PagerError> {
-        let page = offset / PAGE;
-        let st = self.state(node, page);
-        assert!(
-            matches!(st, Some(St::Dirty | St::Transit)),
-            "fsd stores only into a page the kernel keeps, not page {page} ({st:?})"
-        );
-        let at = (offset % PAGE) as usize;
-        assert!(at + data.len() <= PAGE as usize, "inside one page");
+    fn revoke(&mut self, node: NodeId, page: u64, count: u64) -> Result<u64, PagerError> {
+        self.revokes += 1;
         let v = self.vmos.get_mut(&node).unwrap();
-        v.data.get_mut(&page).unwrap()[at..at + data.len()].copy_from_slice(data);
-        v.state.insert(page, St::Dirty);
-        Ok(())
+        let mut n = 0;
+        for p in page..page + count {
+            n += u64::from(v.granted.remove(&p));
+        }
+        Ok(n * PAGE)
     }
-}
-
-/// The server's commit: it has read the kernel's notices off the pager's channel (`note_dirty` for each), then `writeback_all`.
-fn hear_and_writeback_all(
-    c: &mut Cache,
-    k: &mut Kernel,
-    f: &mut Fs<MemDevice>,
-) -> Result<u64, OpError> {
-    for n in std::mem::take(&mut k.notices) {
-        c.note_dirty(n);
+    fn fail_grant(&mut self, node: NodeId, page: u64, count: u64, status: i32) {
+        self.grant_failures.push((node, page, count, status));
     }
-    c.writeback_all(k, f)
 }
 
 /// A reader of `page`: touches, lets the cache serve what was asked, touches again.
@@ -412,236 +435,20 @@ fn an_empty_file_has_no_page_until_it_has_bytes() {
     let mut k = Kernel::default();
     let mut c = Cache::new(Some(8));
     c.open(&mut k, id, 0).unwrap();
-    assert_eq!(k.vmos[&id].pages, 1, "a VMO has a page at least");
+    assert_eq!(k.vmos[&id].content, 0);
     assert_eq!(c.pages(id), Some(0));
     // a touch of page 0 of an empty file is a fault (a PAGER fault in the toucher), not a page of zeros
     assert_eq!(read_page(&mut c, &mut k, &mut f, id, 0), None);
     assert_eq!(k.failed, vec![(id, 0, OUT_OF_RANGE)]);
-    // the file gains bytes: the page is there
-    assert_eq!(c.write(&mut k, &mut f, id, 0, b"hello"), Ok(5));
+    // the file gains bytes (a writeback of a stream write made them the file's): the page is there
+    f.write(id, 0, b"hello").unwrap();
+    c.grown(id, 5);
+    k.vmos.get_mut(&id).unwrap().content = 5;
     assert_eq!(c.pages(id), Some(1));
     k.failed.clear();
     let p = read_page(&mut c, &mut k, &mut f, id, 0).unwrap();
     assert_eq!(&p[..5], b"hello");
     assert!(p[5..].iter().all(|&b| b == 0));
-}
-
-#[test]
-fn a_read_after_a_write_sees_the_new_bytes_through_the_mapping() {
-    let (mut f, id, mut data) = setup(12_000);
-    let mut k = Kernel::default();
-    let mut c = Cache::new(Some(100));
-    c.open(&mut k, id, 12_000).unwrap();
-    for page in 0..3 {
-        read_page(&mut c, &mut k, &mut f, id, page).unwrap();
-    }
-    // a write across the pages 0 and 1, inside the file
-    let w = vec![0xee; 5000];
-    assert_eq!(c.write(&mut k, &mut f, id, 3000, &w), Ok(5000));
-    data[3000..8000].copy_from_slice(&w);
-    assert_eq!(
-        c.held(id),
-        vec![2],
-        "the pages it touched were dropped, the others stay"
-    );
-    for page in 0..3 {
-        assert_eq!(
-            read_page(&mut c, &mut k, &mut f, id, page),
-            Some(expect(&data, page))
-        );
-    }
-    assert_eq!(all(&mut f, id), data, "and the file says the same");
-    // a write that grows the file: the VMO grows with it and the old last page is rewritten
-    let tail = vec![0x11; 9000];
-    assert_eq!(c.write(&mut k, &mut f, id, 11_000, &tail), Ok(9000));
-    data.resize(11_000, 0);
-    data.extend_from_slice(&tail);
-    assert_eq!(c.pages(id), Some(pages_for(data.len() as u64)));
-    assert_eq!(k.vmos[&id].pages, pages_for(data.len() as u64));
-    for page in 0..pages_for(data.len() as u64) {
-        assert_eq!(
-            read_page(&mut c, &mut k, &mut f, id, page),
-            Some(expect(&data, page)),
-            "page {page}"
-        );
-    }
-    // a write past the end leaves a gap of zeros that the cache shows as zeros
-    assert_eq!(c.write(&mut k, &mut f, id, 30_000, b"z"), Ok(1));
-    data.resize(30_000, 0);
-    data.push(b'z');
-    for page in 0..pages_for(data.len() as u64) {
-        assert_eq!(
-            read_page(&mut c, &mut k, &mut f, id, page),
-            Some(expect(&data, page)),
-            "page {page}"
-        );
-    }
-    assert_eq!(k.wasted, 0, "no page was supplied twice");
-}
-
-#[test]
-fn a_write_drops_exactly_the_pages_it_touches() {
-    let (mut f, id, _) = setup(5 * 4096);
-    let mut k = Kernel::default();
-    let mut c = Cache::new(Some(100));
-    c.open(&mut k, id, 5 * 4096).unwrap();
-    for page in 0..5 {
-        read_page(&mut c, &mut k, &mut f, id, page).unwrap();
-    }
-    // a whole page, aligned: its neighbours stay
-    assert_eq!(c.write(&mut k, &mut f, id, 4096, &[1; 4096]), Ok(4096));
-    assert_eq!(c.held(id), vec![0, 2, 3, 4]);
-    // one byte on each side of a page boundary: both pages go
-    assert_eq!(c.write(&mut k, &mut f, id, 3 * 4096 - 1, &[2; 2]), Ok(2));
-    assert_eq!(c.held(id), vec![0, 4]);
-    // the last byte of a page: just that page
-    for page in 0..5 {
-        read_page(&mut c, &mut k, &mut f, id, page).unwrap();
-    }
-    assert_eq!(c.write(&mut k, &mut f, id, 2 * 4096 - 1, &[3]), Ok(1));
-    assert_eq!(c.held(id), vec![0, 2, 3, 4]);
-}
-
-#[test]
-fn a_shrink_inside_a_page_drops_its_tail_and_a_growth_reads_zeros() {
-    let (mut f, id, mut data) = setup(10_000);
-    let mut k = Kernel::default();
-    let mut c = Cache::new(Some(100));
-    c.open(&mut k, id, 10_000).unwrap();
-    for page in 0..3 {
-        read_page(&mut c, &mut k, &mut f, id, page).unwrap();
-    }
-    assert_eq!(c.set_size(&mut k, &mut f, id, 5000), Ok(()));
-    data.truncate(5000);
-    assert_eq!(c.pages(id), Some(2));
-    assert_eq!(k.vmos[&id].pages, 2, "the VMO was shrunk with the file");
-    assert_eq!(
-        c.held(id),
-        vec![0],
-        "the page that held the tail was dropped with the pages past it"
-    );
-    assert_eq!(
-        read_page(&mut c, &mut k, &mut f, id, 1),
-        Some(expect(&data, 1))
-    );
-    // a touch past the new end is a fault
-    assert_eq!(read_page(&mut c, &mut k, &mut f, id, 2), None);
-    assert_eq!(k.failed, vec![(id, 2, OUT_OF_RANGE)]);
-    k.failed.clear();
-    // growing again: the part that was cut reads as zeros, not as what was there
-    assert_eq!(c.set_size(&mut k, &mut f, id, 9000), Ok(()));
-    data.resize(9000, 0);
-    assert_eq!(k.vmos[&id].pages, 3);
-    for page in 0..3 {
-        assert_eq!(
-            read_page(&mut c, &mut k, &mut f, id, page),
-            Some(expect(&data, page)),
-            "page {page}"
-        );
-    }
-    // to nothing: no pages (the VMO keeps one), and a touch is a fault
-    assert_eq!(c.set_size(&mut k, &mut f, id, 0), Ok(()));
-    assert_eq!(c.held(id), Vec::<u64>::new());
-    assert_eq!(k.vmos[&id].pages, 1);
-    assert_eq!(read_page(&mut c, &mut k, &mut f, id, 0), None);
-}
-
-#[test]
-fn the_vmo_follows_the_files_size_whatever_the_file_does() {
-    let (mut f, id, _) = setup(10_000);
-    let mut k = Kernel::default();
-    let mut c = Cache::new(Some(100));
-    c.open(&mut k, id, 10_000).unwrap();
-    assert_eq!(k.vmos[&id].pages, 3);
-    for (len, pages, vmo) in [
-        (100u64, 1u64, 1u64),
-        (20_000, 5, 5),
-        (0, 0, 1),
-        (200 * PAGE, 200, 200),
-        (PAGE, 1, 1),
-    ] {
-        assert_eq!(c.set_size(&mut k, &mut f, id, len), Ok(()));
-        assert_eq!(c.pages(id), Some(pages));
-        assert_eq!(c.vmo_pages(id), Some(vmo));
-        assert_eq!(k.vmos[&id].pages, vmo, "length {len}");
-    }
-    // a file longer than any before has a VMO as long as it needs: there is no capacity
-    let big = f.create_file(ROOT, b"big").unwrap();
-    f.set_size(big, 1000 * PAGE).unwrap();
-    assert_eq!(c.open(&mut k, big, 1000 * PAGE), Ok(()));
-    assert_eq!(k.vmos[&big].pages, 1000);
-}
-
-#[test]
-fn a_truncate_under_a_child_keeps_the_vmo_and_a_later_change_shrinks_it() {
-    let (mut f, id, mut data) = setup(5 * 4096 + 100);
-    let mut k = Kernel::default();
-    let mut c = Cache::new(Some(100));
-    c.open(&mut k, id, data.len() as u64).unwrap();
-    for page in 0..6 {
-        read_page(&mut c, &mut k, &mut f, id, page).unwrap();
-    }
-    k.has_child = true; // a private mapping of the file
-    assert_eq!(
-        c.set_size(&mut k, &mut f, id, 4096 + 100),
-        Ok(()),
-        "not an error"
-    );
-    data.truncate(4096 + 100);
-    assert_eq!(k.vmos[&id].pages, 6, "the kernel kept the VMO's length");
-    assert_eq!(c.vmo_pages(id), Some(6));
-    assert_eq!(c.pages(id), Some(2));
-    assert_eq!(
-        c.held(id),
-        vec![0],
-        "the pages the cut touched are gone: the tail page and every one past it"
-    );
-    assert_eq!(
-        k.vmos[&id].data.keys().copied().collect::<Vec<_>>(),
-        vec![0],
-        "in the kernel too"
-    );
-    // a touch past the file's end, inside the VMO, is a request that is failed (a mapper's PAGER fault)
-    assert_eq!(read_page(&mut c, &mut k, &mut f, id, 3), None);
-    assert_eq!(k.failed, vec![(id, 3, OUT_OF_RANGE)]);
-    k.failed.clear();
-    // the file grows again inside the VMO: no resize, and the new bytes are zeros
-    assert_eq!(c.set_size(&mut k, &mut f, id, 3 * 4096), Ok(()));
-    data.resize(3 * 4096, 0);
-    assert_eq!(k.vmos[&id].pages, 6);
-    for page in 0..3 {
-        assert_eq!(
-            read_page(&mut c, &mut k, &mut f, id, page),
-            Some(expect(&data, page)),
-            "page {page}"
-        );
-    }
-    // the child is gone: the next change that cuts the file shrinks the VMO
-    k.has_child = false;
-    assert_eq!(c.set_size(&mut k, &mut f, id, 4096), Ok(()));
-    assert_eq!(k.vmos[&id].pages, 1);
-    assert_eq!(c.vmo_pages(id), Some(1));
-}
-
-#[test]
-fn a_write_the_file_system_refuses_changes_nothing() {
-    let mut f = fs(100); // a small disk
-    let id = f.create_file(ROOT, b"f").unwrap();
-    f.write(id, 0, &[1; 100]).unwrap();
-    let mut k = Kernel::default();
-    let mut c = Cache::new(Some(100));
-    c.open(&mut k, id, 100).unwrap();
-    read_page(&mut c, &mut k, &mut f, id, 0).unwrap();
-    // far more than the disk holds
-    let r = c.write(&mut k, &mut f, id, 0, &vec![2u8; 1 << 20]);
-    assert!(matches!(r, Err(OpError::Fs(_))), "{r:?}");
-    assert_eq!(f.size(id), Ok(100));
-    assert_eq!(c.pages(id), Some(1));
-    assert_eq!(c.held(id), vec![0], "the page is still the file's");
-    assert_eq!(
-        read_page(&mut c, &mut k, &mut f, id, 0),
-        Some(expect(&[1; 100], 0))
-    );
 }
 
 #[test]
@@ -673,42 +480,6 @@ fn only_the_oldest_pages_are_dropped_to_stay_within_the_cap() {
 }
 
 #[test]
-fn a_trim_to_a_target_drops_the_oldest_clean_pages_and_keeps_the_dirty_ones() {
-    // T322: `memd` asks a pager to trim; the pager drops down to a target, never below what the kernel keeps
-    let (mut f, id, data) = setup(20 * 4096);
-    let mut k = Kernel::default();
-    let mut c = Cache::new(Some(100));
-    c.open(&mut k, id, 20 * 4096).unwrap();
-    for page in 0..20 {
-        assert_eq!(
-            read_page(&mut c, &mut k, &mut f, id, page),
-            Some(expect(&data, page))
-        );
-    }
-    assert_eq!(c.resident(), 20);
-    c.trim_to(&mut k, 10);
-    assert_eq!(c.resident(), 10);
-    assert_eq!(c.held(id), (10..20).collect::<Vec<_>>(), "the oldest went");
-    assert_eq!(k.vmos[&id].data.len(), 10, "and the kernel's count agrees");
-    // a target above what is held changes nothing
-    c.trim_to(&mut k, 50);
-    assert_eq!(c.resident(), 10);
-    // a dirty page stays whatever the target: the rest go
-    c.set_writable(id);
-    k.store(id, 15, 0, 0xee);
-    c.trim_to(&mut k, 0);
-    assert_eq!(c.held(id), vec![15], "only the dirty page is left");
-    assert_eq!(c.resident(), 1);
-    assert_eq!(k.state(id, 15), Some(St::Dirty));
-    // the cap itself is untouched, and what was dropped is asked for again
-    assert_eq!(c.cap(), Some(100));
-    assert_eq!(
-        read_page(&mut c, &mut k, &mut f, id, 3),
-        Some(expect(&data, 3))
-    );
-}
-
-#[test]
 fn the_cap_is_shared_by_every_file() {
     let mut f = fs(2000);
     let mut k = Kernel::default();
@@ -734,31 +505,6 @@ fn the_cap_is_shared_by_every_file() {
             }
         }
     }
-}
-
-#[test]
-fn a_page_the_kernel_dropped_is_asked_for_again_and_supplied_again() {
-    let (mut f, id, data) = setup(8192);
-    let mut k = Kernel::default();
-    let mut c = Cache::new(Some(10));
-    c.open(&mut k, id, 8192).unwrap();
-    read_page(&mut c, &mut k, &mut f, id, 0).unwrap();
-    k.drop_page(id, 0); // under pressure the kernel drops it (OD236)
-    assert_eq!(
-        c.held(id),
-        vec![0],
-        "the table still lists it: it is a superset"
-    );
-    assert_eq!(
-        read_page(&mut c, &mut k, &mut f, id, 0),
-        Some(expect(&data, 0))
-    );
-    assert_eq!((k.supplies, k.wasted), (2, 0));
-    assert_eq!(c.resident(), 1, "and it is counted once");
-    // a write finds it listed and drops it, kernel or no kernel
-    k.drop_page(id, 0);
-    assert_eq!(c.write(&mut k, &mut f, id, 0, b"new"), Ok(3));
-    assert_eq!(c.held(id), Vec::<u64>::new());
 }
 
 #[test]
@@ -872,641 +618,6 @@ fn a_request_whose_bytes_are_on_their_way_is_neither_supplied_nor_failed() {
 
 // ---- T317: dirty pages ----
 
-#[test]
-fn a_store_through_a_mapping_reaches_the_file_on_writeback_and_not_before() {
-    let (mut f, id, mut data) = setup(10_000);
-    let mut k = Kernel::default();
-    let mut c = Cache::new(Some(100));
-    c.open(&mut k, id, 10_000).unwrap();
-    for page in 0..3 {
-        read_page(&mut c, &mut k, &mut f, id, page).unwrap();
-    }
-    assert_eq!(c.writeback(&mut k, &mut f, id), Ok(0), "nothing is dirty");
-    assert_eq!(k.begins, 0, "and the kernel is not asked to begin");
-    // a store in page 0, and one past the end of the file in the last page (a mapper may: it is not the file's)
-    k.store(id, 0, 5, 0xa5);
-    k.store(id, 2, 3000, 0xc7);
-    data[5] = 0xa5;
-    assert_ne!(all(&mut f, id), data, "the file does not have them yet");
-    assert_eq!(c.writeback(&mut k, &mut f, id), Ok(2));
-    assert_eq!(
-        all(&mut f, id),
-        data,
-        "now it does, to its length and no more"
-    );
-    assert_eq!(f.size(id), Ok(10_000));
-    for page in 0..3 {
-        assert_eq!(k.state(id, page), Some(St::Clean), "page {page}");
-    }
-    assert_eq!(c.stats().writebacks, 2);
-    // one begin call for each run: pages 0 and 2 are two
-    assert_eq!(k.begins, 2);
-    assert_eq!(c.writeback(&mut k, &mut f, id), Ok(0), "and they are clean");
-    // the clean pages may be dropped now
-    assert_eq!(k.decommit(id, 0, 3), Ok(()));
-    assert_eq!(
-        read_page(&mut c, &mut k, &mut f, id, 0),
-        Some(expect(&data, 0))
-    );
-}
-
-#[test]
-fn a_store_during_a_writeback_is_written_again() {
-    let (mut f, id, mut data) = setup(3 * 4096);
-    let mut k = Kernel::default();
-    let mut c = Cache::new(Some(100));
-    c.open(&mut k, id, 3 * 4096).unwrap();
-    for page in 0..3 {
-        read_page(&mut c, &mut k, &mut f, id, page).unwrap();
-    }
-    k.store(id, 1, 10, 0x11);
-    data[4096 + 10] = 0x11;
-    // a store lands just after the pager read page 1 (the page is in transit: the mapping lost write, so this is a fault that makes it dirty again)
-    k.race_after_read = Some((id, 1, 20, 0x22));
-    assert_eq!(
-        c.writeback(&mut k, &mut f, id),
-        Ok(0),
-        "done cleaned nothing: the page was stored to"
-    );
-    assert!(k.fired.is_some());
-    assert_eq!(k.state(id, 1), Some(St::Dirty), "so it is dirty still");
-    assert_eq!(
-        f.read(id, 4096 + 20, 1).unwrap(),
-        vec![data[4096 + 20]],
-        "the second store is not on the disk"
-    );
-    // the second writeback writes it
-    data[4096 + 20] = 0x22;
-    assert_eq!(c.writeback(&mut k, &mut f, id), Ok(1));
-    assert_eq!(all(&mut f, id), data);
-    assert_eq!(k.state(id, 1), Some(St::Clean));
-}
-
-#[test]
-fn a_dirty_page_is_never_evicted_and_a_writeback_makes_it_evictable() {
-    let (mut f, id, data) = setup(10 * 4096);
-    let mut k = Kernel::default();
-    let mut c = Cache::new(Some(3));
-    c.open(&mut k, id, 10 * 4096).unwrap();
-    read_page(&mut c, &mut k, &mut f, id, 0).unwrap();
-    k.store(id, 0, 1, 0x99);
-    for page in 1..10 {
-        read_page(&mut c, &mut k, &mut f, id, page).unwrap();
-        assert!(
-            k.vmos[&id].data.contains_key(&0),
-            "page 0 is the oldest and dirty: still there after page {page}"
-        );
-    }
-    assert!(
-        c.resident() <= 3,
-        "the others were dropped to make room: {}",
-        c.resident()
-    );
-    assert!(c.held(id).contains(&0));
-    // the cache is not over its cap by more than the dirty pages
-    assert_eq!(c.writeback(&mut k, &mut f, id), Ok(1));
-    let mut want = data.clone();
-    want[1] = 0x99;
-    assert_eq!(all(&mut f, id), want);
-    // read on: now it is the oldest clean page and goes
-    for page in 1..10 {
-        read_page(&mut c, &mut k, &mut f, id, page).unwrap();
-    }
-    assert!(!c.held(id).contains(&0), "page 0 was evicted once clean");
-    assert!(c.resident() <= 3);
-}
-
-#[test]
-fn a_protocol_write_keeps_what_a_mapping_stored_elsewhere_in_the_page() {
-    let (mut f, id, mut data) = setup(2 * 4096);
-    let mut k = Kernel::default();
-    let mut c = Cache::new(Some(100));
-    c.open(&mut k, id, 2 * 4096).unwrap();
-    read_page(&mut c, &mut k, &mut f, id, 0).unwrap();
-    k.store(id, 0, 100, 0x77);
-    data[100] = 0x77;
-    // a write to the same page, elsewhere: the store is written back first, and the write does not lose it
-    assert_eq!(c.write(&mut k, &mut f, id, 2000, &[9; 10]), Ok(10));
-    data[2000..2010].copy_from_slice(&[9; 10]);
-    assert_eq!(all(&mut f, id), data);
-    assert_eq!(c.held(id), Vec::<u64>::new(), "the clean page was dropped");
-    assert_eq!(
-        read_page(&mut c, &mut k, &mut f, id, 0),
-        Some(expect(&data, 0))
-    );
-    // a truncate does the same
-    read_page(&mut c, &mut k, &mut f, id, 1).unwrap();
-    k.store(id, 1, 50, 0x55);
-    data[4096 + 50] = 0x55;
-    assert_eq!(c.set_size(&mut k, &mut f, id, 4096 + 200), Ok(()));
-    data.truncate(4096 + 200);
-    assert_eq!(all(&mut f, id), data);
-}
-
-#[test]
-fn a_store_that_lands_between_the_writeback_and_the_invalidation_is_kept_with_the_write() {
-    let (mut f, id, mut data) = setup(2 * 4096);
-    let mut k = Kernel::default();
-    let mut c = Cache::new(Some(100));
-    c.open(&mut k, id, 2 * 4096).unwrap();
-    read_page(&mut c, &mut k, &mut f, id, 0).unwrap();
-    // the store is outside the written range: it survives, and the write is in the page too
-    k.race_before_decommit = Some((id, 0, 3000, 0x31));
-    assert_eq!(c.write(&mut k, &mut f, id, 10, &[8; 20]), Ok(20));
-    assert!(k.fired.is_some(), "the store landed");
-    data[10..30].copy_from_slice(&[8; 20]);
-    data[3000] = 0x31;
-    assert_eq!(
-        c.held(id),
-        vec![0],
-        "the page the kernel keeps is still listed"
-    );
-    let page = k.touch(id, 0).unwrap();
-    assert_eq!(page, expect(&data, 0), "it shows the write and the store");
-    assert_eq!(k.state(id, 0), Some(St::Dirty));
-    assert_eq!(c.writeback(&mut k, &mut f, id), Ok(1));
-    assert_eq!(all(&mut f, id), data, "and the next writeback has both");
-    // a store that overlaps the write: the write is the later of the two
-    k.fired = None;
-    k.race_before_decommit = Some((id, 0, 12, 0x44));
-    assert_eq!(c.write(&mut k, &mut f, id, 10, &[7; 20]), Ok(20));
-    data[10..30].copy_from_slice(&[7; 20]);
-    assert_eq!(k.touch(id, 0).unwrap(), expect(&data, 0));
-    assert_eq!(c.writeback(&mut k, &mut f, id), Ok(1));
-    assert_eq!(all(&mut f, id), data);
-}
-
-#[test]
-fn a_shrink_discards_the_stores_past_the_new_end_and_a_growth_reads_zeros_there() {
-    let (mut f, id, mut data) = setup(3 * 4096);
-    let mut k = Kernel::default();
-    let mut c = Cache::new(Some(100));
-    c.open(&mut k, id, 3 * 4096).unwrap();
-    for page in 0..3 {
-        read_page(&mut c, &mut k, &mut f, id, page).unwrap();
-    }
-    // a store in the last page (to be cut), and one past the new end in the page that holds the new end, after the writeback
-    k.store(id, 2, 7, 0xee);
-    k.race_before_decommit = Some((id, 1, 3000, 0xdd));
-    assert_eq!(c.set_size(&mut k, &mut f, id, 4096 + 100), Ok(()));
-    data.truncate(4096 + 100);
-    assert_eq!(k.vmos[&id].pages, 2);
-    assert!(k.fired.is_some());
-    assert_eq!(all(&mut f, id), data);
-    // the dirty tail page has zeros past the new end (the store there was discarded by the truncate), and the store before it survives
-    let tail = k.touch(id, 1).expect("the kept page is there");
-    assert!(
-        tail[100..].iter().all(|&b| b == 0),
-        "nothing past the end of the file"
-    );
-    // growing again: nothing a mapper stored there shows
-    assert_eq!(c.set_size(&mut k, &mut f, id, 3 * 4096), Ok(()));
-    data.resize(3 * 4096, 0);
-    for page in 0..3 {
-        assert_eq!(
-            read_page(&mut c, &mut k, &mut f, id, page),
-            Some(expect(&data, page)),
-            "page {page}"
-        );
-    }
-}
-
-#[test]
-fn a_store_past_the_end_of_the_file_does_not_show_after_the_file_grows() {
-    let (mut f, id, mut data) = setup(100);
-    let mut k = Kernel::default();
-    let mut c = Cache::new(Some(100));
-    c.open(&mut k, id, 100).unwrap();
-    read_page(&mut c, &mut k, &mut f, id, 0).unwrap();
-    k.store(id, 0, 2000, 0x66); // past the end of the file, in its last page
-    assert_eq!(c.set_size(&mut k, &mut f, id, 3000), Ok(()));
-    data.resize(3000, 0);
-    assert_eq!(all(&mut f, id), data);
-    assert_eq!(
-        read_page(&mut c, &mut k, &mut f, id, 0),
-        Some(expect(&data, 0)),
-        "the byte past the old end is zero, as the file says"
-    );
-}
-
-#[test]
-fn a_page_the_file_system_will_not_take_stays_dirty_and_the_rest_are_written() {
-    // a disk too small for a file that was made sparse and then stored into
-    let mut f = fs(100);
-    let id = f.create_file(ROOT, b"f").unwrap();
-    f.set_size(id, 150 * PAGE).unwrap();
-    let mut k = Kernel::default();
-    let mut c = Cache::new(Some(100));
-    c.open(&mut k, id, 150 * PAGE).unwrap();
-    for page in 0..150 {
-        read_page(&mut c, &mut k, &mut f, id, page)
-            .unwrap_or_else(|| panic!("page {page}: {:?}", k.failed));
-        k.store(id, page, 0, page as u8 + 1);
-    }
-    let r = c.writeback(&mut k, &mut f, id);
-    assert!(matches!(r, Err(OpError::Fs(_))), "{r:?}");
-    let left = k.dirty_pages(id);
-    assert!(
-        !left.is_empty() && left.len() < 150,
-        "some were written, the rest stay dirty: {left:?}"
-    );
-    for p in &left {
-        assert_eq!(k.state(id, *p), Some(St::Dirty), "page {p} is dirty again");
-    }
-    for page in 0..150u64 {
-        if !left.contains(&page) {
-            assert_eq!(f.read(id, page * PAGE, 1).unwrap(), vec![page as u8 + 1]);
-        }
-    }
-    // the dirty pages were not dropped
-    assert_eq!(k.decommit(id, 0, 150), Err(PagerError(KEPT)));
-    for p in &left {
-        assert!(k.vmos[&id].data.contains_key(p));
-    }
-}
-
-#[test]
-fn a_patch_has_zeros_around_the_data() {
-    let p = Patch {
-        offset: 5,
-        data: &[1, 2, 3],
-    };
-    assert_eq!(p.bytes(3, 10), vec![0, 0, 1, 2, 3, 0, 0]);
-    assert_eq!(p.bytes(6, 7), vec![2]);
-    assert_eq!(Patch::ZEROS.bytes(0, 4), vec![0; 4]);
-}
-
-/// A small generator (no dependencies): the test is the same on every run.
-struct Rng(u64);
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n.max(1)
-    }
-}
-
-/// Every page the kernel holds is listed by the table, and is what a mapping shows (`view`: the file's bytes with the stores made through mappings);
-/// a page that is not dirty is what the file holds now (nothing the disk lacks is hidden in a clean page); the table is within the cap but for
-/// the dirty pages; the VMO is the file's size; nothing was supplied that was already there; after a writeback the file is the view.
-fn check(
-    c: &Cache,
-    k: &Kernel,
-    f: &mut Fs<MemDevice>,
-    view: &BTreeMap<NodeId, Vec<u8>>,
-    ctx: &str,
-) {
-    let mut resident = 0;
-    let mut dirty = 0;
-    for (&node, v) in &k.vmos {
-        let listed = c.held(node);
-        let disk = all(f, node);
-        let len = view[&node].len() as u64;
-        for (&p, d) in &v.data {
-            assert!(
-                listed.contains(&p),
-                "{ctx}: node {node} page {p} is in the kernel and not in the table"
-            );
-            assert_eq!(
-                d,
-                &expect(&view[&node], p),
-                "{ctx}: node {node} page {p} is not what a mapping shows"
-            );
-            if v.state[&p] == St::Clean {
-                assert_eq!(
-                    d,
-                    &expect(&disk, p),
-                    "{ctx}: node {node} page {p} is clean and not what the file holds"
-                );
-            } else {
-                dirty += 1;
-            }
-            assert_ne!(
-                v.state[&p],
-                St::Transit,
-                "{ctx}: a page left in transit by a call that returned"
-            );
-        }
-        assert!(
-            v.pages >= pages_for(len).max(1),
-            "{ctx}: the VMO is shorter than the file"
-        );
-        assert_eq!(
-            c.vmo_pages(node),
-            Some(v.pages),
-            "{ctx}: the table knows the VMO's size"
-        );
-        if !k.ever_child {
-            assert_eq!(
-                v.pages,
-                pages_for(len).max(1),
-                "{ctx}: with no child the VMO is the file's size"
-            );
-        }
-        assert_eq!(
-            c.pages(node),
-            Some(pages_for(len)),
-            "{ctx}: the table's pages are the file's"
-        );
-        assert!(
-            v.data
-                .keys()
-                .all(|&p| p < pages_for(len) || v.state[&p] != St::Clean),
-            "{ctx}: a clean page past the end of the file is in the kernel"
-        );
-        // a page the kernel does not hold, or holds clean, is the view's on the disk too
-        for p in 0..pages_for(len) {
-            if v.state.get(&p).copied().unwrap_or(St::Clean) == St::Clean {
-                assert_eq!(
-                    expect(&disk, p),
-                    expect(&view[&node], p),
-                    "{ctx}: node {node} page {p} is clean and the file lacks what the mapping shows"
-                );
-            }
-        }
-        resident += listed.len();
-    }
-    for (&node, r) in view {
-        if !k.vmos.contains_key(&node) {
-            assert_eq!(&all(f, node), r, "{ctx}: a file with no VMO is the view");
-        }
-    }
-    assert_eq!(c.resident(), resident, "{ctx}: the count is the table's");
-    assert!(
-        c.resident() <= c.cap().unwrap() + dirty,
-        "{ctx}: over the cap by more than the dirty pages"
-    );
-    assert_eq!(
-        k.wasted, 0,
-        "{ctx}: a page was supplied that was already there"
-    );
-}
-
-#[test]
-fn random_operations_keep_every_page_clean_or_dirty_and_nothing_lost() {
-    for seed in 1..=24u64 {
-        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        let mut f = fs(4000);
-        let mut k = Kernel::default();
-        let cap = 3 + rng.below(8) as usize;
-        let mut c = Cache::new(Some(cap));
-        let mut view: BTreeMap<NodeId, Vec<u8>> = BTreeMap::new();
-        let mut nodes = Vec::new();
-        for i in 0..3u8 {
-            let id = f.create_file(ROOT, &[b'a' + i]).unwrap();
-            let d = pattern(rng.below(20_000) as usize, i);
-            f.write(id, 0, &d).unwrap();
-            view.insert(id, d);
-            nodes.push(id);
-        }
-        for step in 0..300 {
-            let node = nodes[rng.below(3) as usize];
-            let len = view[&node].len() as u64;
-            let ctx = format!("seed {seed} step {step}");
-            match rng.below(15) {
-                0 | 1 => {
-                    // a write, in or past the file, sometimes with a store landing before the invalidation
-                    let off = rng.below(len + 6000);
-                    let n = 1 + rng.below(9000) as usize;
-                    let d = pattern(n, step as u8);
-                    let race = if c.has(node) && len > 0 && rng.below(3) == 0 {
-                        let pos = rng.below(len);
-                        let r = (
-                            node,
-                            pos / PAGE,
-                            (pos % PAGE) as usize,
-                            0xd0 + (step as u8 & 15),
-                        );
-                        k.race_before_decommit = Some(r);
-                        k.fired = None;
-                        Some(r)
-                    } else {
-                        None
-                    };
-                    assert_eq!(c.write(&mut k, &mut f, node, off, &d), Ok(n), "{ctx}");
-                    let r = view.get_mut(&node).unwrap();
-                    if let (Some(_), Some((_, p, o, b))) = (race, k.fired.take()) {
-                        // the store came first, then the write overwrote what it overlaps
-                        r[(p * PAGE) as usize + o] = b;
-                    }
-                    k.race_before_decommit = None;
-                    if r.len() < off as usize + n {
-                        r.resize(off as usize + n, 0);
-                    }
-                    r[off as usize..off as usize + n].copy_from_slice(&d);
-                }
-                2 => {
-                    let size = rng.below(30_000);
-                    let race = if c.has(node) && len > 0 && rng.below(3) == 0 {
-                        let pos = rng.below(len);
-                        k.race_before_decommit =
-                            Some((node, pos / PAGE, (pos % PAGE) as usize, 0xe0));
-                        k.fired = None;
-                        true
-                    } else {
-                        false
-                    };
-                    assert_eq!(c.set_size(&mut k, &mut f, node, size), Ok(()), "{ctx}");
-                    let r = view.get_mut(&node).unwrap();
-                    if let (true, Some((_, p, o, b))) = (race, k.fired.take()) {
-                        r[(p * PAGE) as usize + o] = b;
-                    }
-                    k.race_before_decommit = None;
-                    r.resize(size as usize, 0);
-                }
-                3..=5 => {
-                    if c.has(node) {
-                        // (a page or two past the end too: a fault)
-                        let have = pages_for(view[&node].len() as u64);
-                        let page = rng.below(have + 2);
-                        k.failed.clear();
-                        let got = read_page(&mut c, &mut k, &mut f, node, page);
-                        if page < have {
-                            assert_eq!(got, Some(expect(&view[&node], page)), "{ctx}: page {page}");
-                        } else {
-                            assert_eq!(got, None, "{ctx}: page {page} is past the end");
-                            assert_eq!(k.failed, vec![(node, page, OUT_OF_RANGE)], "{ctx}");
-                        }
-                    }
-                }
-                6 | 7 => {
-                    // a store through a mapping, to a page that is there, inside the file
-                    if let Some(v) = k.vmos.get(&node) {
-                        let there: Vec<u64> = v.data.keys().copied().collect();
-                        if !there.is_empty() && len > 0 {
-                            let p = there[rng.below(there.len() as u64) as usize];
-                            let hi = (len - p * PAGE).min(PAGE);
-                            let off = rng.below(hi);
-                            let b = 1 + rng.below(255) as u8;
-                            k.store(node, p, off as usize, b);
-                            view.get_mut(&node).unwrap()[(p * PAGE + off) as usize] = b;
-                        }
-                    }
-                }
-                8 => {
-                    // the kernel reclaims a clean page of its own accord
-                    if let Some(v) = k.vmos.get(&node) {
-                        if !v.data.is_empty() {
-                            let p = *v
-                                .data
-                                .keys()
-                                .nth(rng.below(v.data.len() as u64) as usize)
-                                .unwrap();
-                            k.drop_page(node, p);
-                        }
-                    }
-                }
-                9 | 10 => {
-                    // a writeback, with a store landing after the pager read a page (in transit, so dirty again)
-                    let mut raced = false;
-                    if let Some(&p) = k.dirty_pages(node).first() {
-                        if rng.below(2) == 0 {
-                            let hi = (len.saturating_sub(p * PAGE)).min(PAGE);
-                            if hi > 0 {
-                                let off = rng.below(hi);
-                                k.race_after_read = Some((node, p, off as usize, 0xf1));
-                                k.fired = None;
-                                raced = true;
-                            }
-                        }
-                    }
-                    let r = c.writeback(&mut k, &mut f, node);
-                    assert!(r.is_ok(), "{ctx}: {r:?}");
-                    k.race_after_read = None;
-                    if raced {
-                        if let Some((_, p, o, b)) = k.fired.take() {
-                            view.get_mut(&node).unwrap()[(p * PAGE) as usize + o] = b;
-                        }
-                    }
-                }
-                11 => {
-                    let r = hear_and_writeback_all(&mut c, &mut k, &mut f);
-                    assert!(r.is_ok(), "{ctx}: {r:?}");
-                    // (no race here: after it, every page is clean or was never dirty)
-                    for (&n, v) in &view {
-                        if k.vmos.contains_key(&n) {
-                            assert!(k.dirty_pages(n).is_empty(), "{ctx}");
-                            assert_eq!(&all(&mut f, n), v, "{ctx}: the file is the view");
-                        }
-                    }
-                }
-                13 => {
-                    // a private mapping of a file comes and goes (the kernel will not shrink a VMO that has a child)
-                    k.has_child = !k.has_child;
-                    k.ever_child |= k.has_child;
-                }
-                12 if !c.has(node) => {
-                    c.open(&mut k, node, len).unwrap();
-                    c.set_writable(node);
-                }
-                _ => {}
-            }
-            check(&c, &k, &mut f, &view, &ctx);
-        }
-        // at the end a writeback makes the file the view, and the file system is whole
-        hear_and_writeback_all(&mut c, &mut k, &mut f).unwrap();
-        for (&node, r) in &view {
-            assert_eq!(&all(&mut f, node), r, "seed {seed}");
-        }
-        assert_eq!(
-            doofs::fsck::check_fs(&mut f),
-            Vec::<String>::new(),
-            "seed {seed}"
-        );
-    }
-}
-
-#[test]
-fn a_failed_invalidation_is_reported_and_leaves_the_page_listed() {
-    let (mut f, id, _) = setup(4096);
-    let mut k = Kernel::default();
-    let mut c = Cache::new(Some(8));
-    c.open(&mut k, id, 4096).unwrap();
-    read_page(&mut c, &mut k, &mut f, id, 0).unwrap();
-    k.refuse_decommit = true;
-    let r = c.write(&mut k, &mut f, id, 0, b"x");
-    assert_eq!(r, Err(OpError::Pager(PagerError(-1))));
-    assert_eq!(
-        c.held(id),
-        vec![0],
-        "still listed, so a later write drops it"
-    );
-    k.refuse_decommit = false;
-    assert_eq!(c.write(&mut k, &mut f, id, 1, b"y"), Ok(1));
-    assert_eq!(c.held(id), Vec::<u64>::new());
-}
-
-/// SIO4: a file nobody holds any more is let go: its pages are dropped, its VMO is cut to a page, its place in the file limit is free.
-#[test]
-fn closing_a_file_drops_its_pages_and_frees_its_place() {
-    let (mut fs, id, _) = setup(3 * PAGE as usize);
-    let (mut k, mut c) = (Kernel::default(), Cache::new(Some(64)));
-    c.open(&mut k, id, 3 * PAGE).unwrap();
-    for page in 0..3 {
-        assert_eq!(c.serve(&mut k, &mut fs, id, page), Served::Done);
-    }
-    c.set_writable(id);
-    assert_eq!(c.resident(), 3);
-    assert!(c.close(&mut k, id));
-    assert_eq!((c.resident(), c.files()), (0, 0));
-    assert!(!c.has(id) && !c.is_writable(id));
-    assert_eq!(k.vmos[&id].pages, 1);
-    assert!(
-        k.vmos[&id].data.is_empty(),
-        "somebody who kept a handle keeps nothing"
-    );
-    assert_eq!(c.open(&mut k, id, 3 * PAGE), Ok(()), "the place is free");
-    c.close(&mut k, id);
-    c.close(&mut k, id);
-}
-
-/// SIO4: a child of the VMO keeps it: a private mapping's faults ask this pager, so nothing goes while the child lives, a VMO of one page included.
-#[test]
-fn closing_a_file_with_a_child_keeps_it() {
-    for pages in [1, 3] {
-        let (mut fs, id, _) = setup((pages * PAGE) as usize);
-        let (mut k, mut c) = (Kernel::default(), Cache::new(Some(64)));
-        c.open(&mut k, id, pages * PAGE).unwrap();
-        for page in 0..pages {
-            assert_eq!(c.serve(&mut k, &mut fs, id, page), Served::Done);
-        }
-        k.has_child = true;
-        assert!(!c.close(&mut k, id), "{pages} pages");
-        assert!(c.has(id));
-        assert_eq!(c.resident(), pages as usize);
-        assert_eq!(k.vmos[&id].data.len(), pages as usize);
-        k.has_child = false;
-        assert!(c.close(&mut k, id));
-        assert_eq!((c.resident(), c.files()), (0, 0));
-    }
-}
-
-/// SIO4: a page stored to since the writeback keeps the VMO, at its length; an unlinked file's dirty pages may be given up.
-#[test]
-fn closing_a_file_keeps_a_dirty_page_until_it_is_given_up() {
-    let (mut fs, id, _) = setup(3 * PAGE as usize);
-    let (mut k, mut c) = (Kernel::default(), Cache::new(Some(64)));
-    c.open(&mut k, id, 3 * PAGE).unwrap();
-    c.set_writable(id);
-    assert_eq!(c.serve(&mut k, &mut fs, id, 0), Served::Done);
-    for page in [0, 1] {
-        assert_eq!(c.serve(&mut k, &mut fs, id, page), Served::Done);
-        k.store(id, page, 1, 0x5a);
-        assert!(!c.close(&mut k, id), "page {page}");
-        assert!(c.has(id));
-        assert_eq!(k.vmos[&id].pages, 3);
-        assert_eq!(k.vmos[&id].data[&page][1], 0x5a, "nothing was dropped");
-        c.discard(&mut k, id);
-        assert!(c.close(&mut k, id));
-        assert!(k.vmos[&id].data.is_empty());
-        assert_eq!(c.open(&mut k, id, 3 * PAGE), Ok(()));
-    }
-}
-
 // ------------------------------------------------------------------------------------------------ IOL3: no cap, a refused supply, the files that may be dirty
 
 /// Serve `pages` pages of `node` from page 0, in runs of one supply.
@@ -1583,173 +694,6 @@ fn a_refused_supply_drops_the_oldest_clean_page_and_is_served() {
 }
 
 #[test]
-fn a_refused_supply_with_dirty_pages_only_fails_the_request_and_drops_no_dirty_page() {
-    let mut f = fs(400);
-    let mut k = Kernel::default();
-    let mut c = Cache::new(None);
-    let (a, b) = (sparse(&mut f, "a", 8), sparse(&mut f, "b", 8));
-    c.open(&mut k, a, 8 * PAGE).unwrap();
-    c.open(&mut k, b, 8 * PAGE).unwrap();
-    fill(&mut c, &mut k, &mut f, a, 8);
-    c.set_writable(a);
-    for p in 0..8 {
-        k.store(a, p, 0, 1);
-    }
-    k.refuse_supplies = vec![QUOTA];
-    assert_eq!(c.serve(&mut k, &mut f, b, 0), Served::Done);
-    assert_eq!(k.failed, vec![(b, 0, QUOTA)], "the request fails");
-    assert_eq!(c.resident(), 8);
-    assert_eq!(k.dirty_pages(a).len(), 8, "no dirty page was dropped");
-    // the commit interval cleans them, and the next request is served by the retry
-    hear_and_writeback_all(&mut c, &mut k, &mut f).unwrap();
-    k.failed.clear();
-    k.refuse_supplies = vec![QUOTA];
-    assert_eq!(c.serve(&mut k, &mut f, b, 0), Served::Done);
-    assert!(k.failed.is_empty() && k.vmos[&b].data.contains_key(&0));
-}
-
-/// The visit count at two sizes: a refused supply makes at most `n + RETRY_TRIM` decommits however many dirty pages the cache holds, and the clean
-/// page of a read-only file is the one dropped, so the request is served.
-#[test]
-fn a_refused_supply_tries_a_bounded_number_of_pages_at_any_size() {
-    let mut counts = Vec::new();
-    for dirty in [1_000u64, 10_000] {
-        let mut f = fs(dirty * 2 + 400);
-        let mut k = Kernel::default();
-        let mut c = Cache::new(None);
-        let (w, ro, other) = (
-            sparse(&mut f, "w", dirty),
-            sparse(&mut f, "ro", 4),
-            sparse(&mut f, "other", 4),
-        );
-        for (id, pages) in [(w, dirty), (ro, 4), (other, 4)] {
-            c.open(&mut k, id, pages * PAGE).unwrap();
-        }
-        c.set_writable(other); // (its clean pages are on the list with the dirty ones)
-        fill(&mut c, &mut k, &mut f, w, dirty);
-        c.set_writable(w);
-        for p in 0..dirty {
-            k.store(w, p, 0, 1);
-        }
-        // the read-only file's page is the newest of them all
-        fill(&mut c, &mut k, &mut f, ro, 1);
-        k.refuse_supplies = vec![QUOTA];
-        let before = k.decommits;
-        assert_eq!(c.serve(&mut k, &mut f, other, 0), Served::Done);
-        let made = k.decommits - before;
-        assert!(k.failed.is_empty(), "served at {dirty} dirty pages");
-        assert!(
-            !k.vmos[&ro].data.contains_key(&0),
-            "the read-only file's page went"
-        );
-        assert!(
-            // (n + RETRY_TRIM: the trim's tries and the give-backs together)
-            made <= 1 + doofs::cache::RETRY_TRIM as u64,
-            "{made} decommits at {dirty}"
-        );
-        // with the read-only page gone, only dirty pages are left: the request fails at once, after at most n + 64 tries
-        k.refuse_supplies = vec![QUOTA];
-        let before = k.decommits;
-        assert_eq!(c.serve(&mut k, &mut f, other, 1), Served::Done);
-        let made = k.decommits - before;
-        assert_eq!(k.failed.len(), 1, "the page fails at {dirty} dirty pages");
-        assert!(
-            // (n + RETRY_TRIM: the trim's tries and the give-backs together)
-            made <= 1 + doofs::cache::RETRY_TRIM as u64,
-            "{made} decommits at {dirty}"
-        );
-        counts.push(made);
-    }
-    assert_eq!(
-        counts[0], counts[1],
-        "the same work at both sizes: {counts:?}"
-    );
-}
-
-#[test]
-fn a_file_given_out_with_write_moves_its_pages_to_the_list_that_may_be_dirty() {
-    let mut f = fs(100);
-    let mut k = Kernel::default();
-    let mut c = Cache::new(None);
-    let (a, b) = (sparse(&mut f, "a", 4), sparse(&mut f, "b", 4));
-    c.open(&mut k, a, 4 * PAGE).unwrap();
-    c.open(&mut k, b, 4 * PAGE).unwrap();
-    fill(&mut c, &mut k, &mut f, a, 4);
-    fill(&mut c, &mut k, &mut f, b, 4);
-    c.set_writable(a); // (its handle may store from now on)
-    c.set_writable(a); // (and again: once)
-    k.store(a, 0, 0, 1);
-    // memd's trim: the read-only file's pages first, whatever their age, then the rest; the dirty page stays
-    assert_eq!(c.trim_to(&mut k, 2), 6, "two are left");
-    assert_eq!(c.held(b), Vec::<u64>::new());
-    // (the dirty page 0 is tried first, is kept, and goes to the newest end; the clean 1 and 2 go)
-    assert_eq!(c.held(a), vec![0, 3]);
-    assert_eq!(k.dirty_pages(a), vec![0]);
-}
-
-#[test]
-fn writeback_all_looks_only_at_the_files_that_may_be_dirty() {
-    let mut counts = Vec::new();
-    for files in [110u32, 1_100] {
-        let mut f = fs(200);
-        let mut k = Kernel::default();
-        let mut c = Cache::new(None);
-        let real = f.create_file(ROOT, b"real").unwrap();
-        f.write(real, 0, &pattern(2 * PAGE as usize, 1)).unwrap();
-        c.open(&mut k, real, 2 * PAGE).unwrap();
-        c.set_writable(real);
-        // many more files whose VMOs may be written and have never been
-        for i in 0..files as u64 {
-            let node = 100_000 + i;
-            c.open(&mut k, node, PAGE).unwrap();
-            c.set_writable(node);
-        }
-        // nothing is noted: nothing is looked at
-        let before = k.dirty_queries;
-        c.writeback_all(&mut k, &mut f).unwrap();
-        assert_eq!(k.dirty_queries - before, 0, "no file may be dirty");
-        // a notice for one
-        fill(&mut c, &mut k, &mut f, real, 2);
-        k.store(real, 1, 3, 0xaa);
-        let before = k.dirty_queries;
-        assert_eq!(hear_and_writeback_all(&mut c, &mut k, &mut f), Ok(1));
-        let one = k.dirty_queries - before;
-        assert_eq!(one, 1, "one look at {files} files");
-        assert_eq!(all(&mut f, real)[PAGE as usize + 3], 0xaa);
-        // (it found dirty pages, so it stays; the next look finds none and takes it out)
-        let before = k.dirty_queries;
-        c.writeback_all(&mut k, &mut f).unwrap();
-        assert_eq!(k.dirty_queries - before, 1);
-        let before = k.dirty_queries;
-        c.writeback_all(&mut k, &mut f).unwrap();
-        assert_eq!(
-            k.dirty_queries - before,
-            0,
-            "it left the set once it was clean"
-        );
-        // a lost notice: the sweep looks at every file once
-        k.store(real, 0, 0, 0xbb);
-        k.notices.clear(); // (lost)
-        c.sweep_all();
-        let before = k.dirty_queries;
-        assert_eq!(c.writeback_all(&mut k, &mut f), Ok(1), "the sweep found it");
-        assert_eq!(
-            k.dirty_queries - before,
-            files as u64 + 1,
-            "every writable file, once"
-        );
-        // and not again
-        k.store(real, 0, 0, 0xcc);
-        c.note_dirty(real);
-        let before = k.dirty_queries;
-        c.writeback_all(&mut k, &mut f).unwrap();
-        assert_eq!(k.dirty_queries - before, 1, "back to the one");
-        counts.push(one);
-    }
-    assert_eq!(counts[0], counts[1]);
-}
-
-#[test]
 fn a_refused_read_ahead_run_is_served_without_its_ahead_and_drops_nothing() {
     let mut f = fs(400);
     let mut k = Kernel::default();
@@ -1767,4 +711,445 @@ fn a_refused_read_ahead_run_is_served_without_its_ahead_and_drops_nothing() {
         0,
         "nothing was dropped for a read ahead"
     );
+}
+
+// ------------------------------------------------------------------------------------------------ STR10: grants, writeback in runs, the budget
+
+fn file(f: &mut Fs<MemDevice>, name: &str) -> NodeId {
+    f.create_file(ROOT, name.as_bytes()).unwrap()
+}
+
+/// A stream write of `len` bytes at `offset` the way the kernel does it: the pages lacking leave ask the server first (a request with 0), then the bytes go in.
+fn app_write(
+    g: &mut Grants,
+    k: &mut Kernel,
+    c: &mut Cache,
+    f: &mut Fs<MemDevice>,
+    node: NodeId,
+    offset: u64,
+    bytes: &[u8],
+) -> Result<(), i32> {
+    for _ in 0..8 {
+        if k.write(node, offset, bytes) {
+            return Ok(());
+        }
+        let v = &k.vmos[&node];
+        let first = (offset / PAGE..(offset + bytes.len() as u64).div_ceil(PAGE))
+            .find(|p| !v.granted.contains(p) && v.state.get(p) != Some(&St::Dirty))
+            .unwrap();
+        let rest = offset + bytes.len() as u64 - first * PAGE;
+        match g.request(k, c, f, Some(k.clock), node, first * PAGE, rest, false) {
+            Answer::Granted(_) => {}
+            Answer::Refused(st) => return Err(st),
+            Answer::Held => panic!("a call's request is never held"),
+        }
+    }
+    panic!("a write that was granted never went in")
+}
+
+fn pass(g: &mut Grants, k: &mut Kernel, c: &mut Cache, f: &mut Fs<MemDevice>) -> Vec<Step> {
+    g.begin_pass();
+    let mut out = Vec::new();
+    loop {
+        match g.step(k, c, f, Some(k.clock)) {
+            Step::Idle => break,
+            s => out.push(s),
+        }
+    }
+    out
+}
+
+fn open_file(c: &mut Cache, k: &mut Kernel, f: &mut Fs<MemDevice>, name: &str) -> NodeId {
+    let id = file(f, name);
+    c.open(k, id, 0).unwrap();
+    id
+}
+
+#[test]
+fn a_page_goes_dirty_only_with_a_grant_and_a_grant_is_a_run_at_least() {
+    let mut f = fs(4000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(10_000));
+    let id = open_file(&mut c, &mut k, &mut f, "a");
+    assert!(!k.write(id, 0, b"x"), "no leave, no dirty page");
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, None, id, 0, 1, false),
+        Answer::Granted(64)
+    );
+    assert_eq!(
+        k.log,
+        vec![format!("grant {id} 0 64")],
+        "a byte asks for a run's worth, one call"
+    );
+    assert!(k.write(id, 0, b"x"));
+    assert_eq!(k.dirty_pages(id), vec![0]);
+    // a write of 300 pages asks for what it wants, up to the most one request is granted
+    let id2 = open_file(&mut c, &mut k, &mut f, "b");
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, None, id2, 0, 300 * PAGE, false),
+        Answer::Granted(256)
+    );
+    assert!(f.reserved() > 0, "blocks are promised");
+}
+
+#[test]
+fn a_grant_is_written_back_in_one_transaction_with_the_kernels_size_and_time() {
+    let mut f = fs(4000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(10_000));
+    let id = open_file(&mut c, &mut k, &mut f, "a");
+    k.clock = 777;
+    let data = pattern(10 * PAGE as usize - 100, 5);
+    app_write(&mut g, &mut k, &mut c, &mut f, id, 0, &data).unwrap();
+    assert_eq!(
+        c.figures(&mut k, id).unwrap().unwrap(),
+        (data.len() as u64, 777),
+        "the kernel's figures before any writeback"
+    );
+    assert_eq!(
+        f.size(id).unwrap(),
+        0,
+        "the file system has not heard of it"
+    );
+    let steps = pass(&mut g, &mut k, &mut c, &mut f);
+    assert_eq!(steps.len(), 1, "one grant, one step: {steps:?}");
+    let Step::Done(n, back) = &steps[0] else {
+        panic!("{steps:?}")
+    };
+    assert_eq!(
+        (*n, back.transactions, back.cleaned, back.bytes),
+        (id, 1, 10, data.len() as u64)
+    );
+    assert_eq!(
+        all(&mut f, id),
+        data,
+        "the bytes, and not a byte of the last page's padding"
+    );
+    assert_eq!(f.size(id).unwrap(), data.len() as u64);
+    assert_eq!(f.mtime(id).unwrap(), 777, "the time is the kernel's");
+    assert_eq!(
+        (f.reserved(), f.overruns()),
+        (0, 0),
+        "the promise is spent and what was left is back"
+    );
+    assert!(k.dirty_pages(id).is_empty() && !g.is_dirty(id));
+    assert_eq!(g.dirty_pages(), 0);
+}
+
+#[test]
+fn the_unspent_pages_of_a_grant_are_taken_back_before_its_writeback() {
+    let mut f = fs(4000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(10_000));
+    let id = open_file(&mut c, &mut k, &mut f, "a");
+    app_write(&mut g, &mut k, &mut c, &mut f, id, 0, b"hello").unwrap();
+    assert_eq!(k.granted(id), 63);
+    pass(&mut g, &mut k, &mut c, &mut f);
+    assert_eq!(
+        k.granted(id),
+        0,
+        "revoked: no page can go dirty behind the promise's back"
+    );
+    assert!(!k.write(id, PAGE, b"x"));
+}
+
+#[test]
+fn ten_thousand_dirty_pages_of_ten_files_are_written_in_at_most_a_run_a_transaction() {
+    let mut f = fs(40_000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(1 << 30));
+    let ids: Vec<NodeId> = (0..10)
+        .map(|i| open_file(&mut c, &mut k, &mut f, &format!("f{i}")))
+        .collect();
+    let page = vec![0xABu8; PAGE as usize];
+    for &id in &ids {
+        for p in 0..1000u64 {
+            app_write(&mut g, &mut k, &mut c, &mut f, id, p * PAGE, &page).unwrap();
+        }
+    }
+    // (the writes meet the volume's room on the way, and the oldest records are written back to make it: the pages are written in runs all the same)
+    let steps = pass(&mut g, &mut k, &mut c, &mut f);
+    for s in &steps {
+        let Step::Done(_, b) = s else { panic!("{s:?}") };
+        assert!(b.cleaned <= 64, "a step writes at most a run: {b:?}");
+    }
+    let txns = g.stats().transactions;
+    assert!(
+        txns <= 10_000 / 64 + 10,
+        "{txns} transactions for 10,000 pages"
+    );
+    assert!(txns >= 10_000 / 64, "{txns}: whole runs");
+    for &id in &ids {
+        assert_eq!(f.size(id).unwrap(), 1000 * PAGE);
+        assert!(k.dirty_pages(id).is_empty());
+    }
+    assert_eq!((f.reserved(), f.overruns()), (0, 0));
+}
+
+#[test]
+fn a_thousand_files_of_one_byte_are_all_granted_while_blocks_are_free_and_none_is_held_over() {
+    // a pool that holds a thousand runs' promises (64 pages each) nowhere near: the spare grants of the files already written to come back first, and a promise shrinks to the pages spent
+    let mut f = fs(6000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(1 << 30));
+    let ids: Vec<NodeId> = (0..1000)
+        .map(|i| open_file(&mut c, &mut k, &mut f, &format!("f{i}")))
+        .collect();
+    for (i, &id) in ids.iter().enumerate() {
+        app_write(&mut g, &mut k, &mut c, &mut f, id, 0, &[1u8])
+            .unwrap_or_else(|st| panic!("file {i} refused with {st}: blocks were free"));
+    }
+    assert!(
+        g.stats().revoked_files > 0,
+        "the spare grants were taken back to make room"
+    );
+    assert_eq!(g.held(), 0, "nothing is held with nothing in flight");
+    pass(&mut g, &mut k, &mut c, &mut f);
+    for &id in &ids {
+        assert_eq!(all(&mut f, id), vec![1u8]);
+    }
+    assert_eq!((f.reserved(), f.overruns()), (0, 0));
+}
+
+#[test]
+fn a_full_disk_refuses_the_grant_with_no_space_at_the_write_and_never_after_it() {
+    let mut f = fs(1200);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(1 << 30));
+    let id = open_file(&mut c, &mut k, &mut f, "a");
+    let mut written = 0u64;
+    let data = vec![9u8; PAGE as usize];
+    loop {
+        match app_write(&mut g, &mut k, &mut c, &mut f, id, written * PAGE, &data) {
+            Ok(()) => written += 1,
+            Err(st) => {
+                assert_eq!(st, status::NO_SPACE, "the refusal is NO_SPACE");
+                break;
+            }
+        }
+        assert!(written < 5000, "the disk never filled");
+    }
+    assert!(written > 10, "{written} pages fit");
+    assert_eq!(k.grant_failures.last().map(|x| x.3), Some(status::NO_SPACE));
+    // everything that was accepted reaches the disk, with nothing refused after the fact
+    let steps = pass(&mut g, &mut k, &mut c, &mut f);
+    assert!(
+        steps.iter().all(|s| matches!(s, Step::Done(..))),
+        "{steps:?}"
+    );
+    assert_eq!(f.size(id).unwrap(), written * PAGE);
+    assert_eq!(f.overruns(), 0);
+}
+
+#[test]
+fn a_refused_writeback_puts_the_pages_back_dirty_keeps_the_promise_and_is_tried_again() {
+    let mut f = fs(4000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(1 << 30));
+    let id = open_file(&mut c, &mut k, &mut f, "a");
+    app_write(
+        &mut g,
+        &mut k,
+        &mut c,
+        &mut f,
+        id,
+        0,
+        &pattern(3 * PAGE as usize, 1),
+    )
+    .unwrap();
+    let held = f.reserved();
+    k.refuse_reads = true;
+    let steps = pass(&mut g, &mut k, &mut c, &mut f);
+    assert!(matches!(steps[..], [Step::Failed(..)]), "{steps:?}");
+    assert_eq!(
+        k.dirty_pages(id),
+        vec![0, 1, 2],
+        "dirty again, with nothing lost"
+    );
+    assert!(g.is_dirty(id), "the file stays on the list");
+    assert_eq!(f.reserved(), held, "the promise is whole");
+    assert_eq!(f.size(id).unwrap(), 0);
+    assert!(
+        g.flush_file(&mut k, &mut c, &mut f, id, None).is_err(),
+        "sync answers the error"
+    );
+    // the cause goes: the next pass writes it
+    k.refuse_reads = false;
+    let steps = pass(&mut g, &mut k, &mut c, &mut f);
+    assert!(matches!(steps[..], [Step::Done(..)]), "{steps:?}");
+    assert_eq!(all(&mut f, id), pattern(3 * PAGE as usize, 1));
+    assert_eq!(f.reserved(), 0);
+}
+
+#[test]
+fn a_write_the_file_system_refuses_leaves_the_pages_dirty_and_the_promise_whole() {
+    let mut d = MemDevice::new(4000);
+    mkfs(&mut d, [9; 16], "cache").unwrap();
+    let mut f = Fs::open(
+        mount(d).unwrap(),
+        Limits {
+            max_bytes: PAGE as usize,
+            ..limits()
+        },
+    )
+    .unwrap();
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(1 << 30));
+    let id = open_file(&mut c, &mut k, &mut f, "a");
+    app_write(
+        &mut g,
+        &mut k,
+        &mut c,
+        &mut f,
+        id,
+        0,
+        &pattern(3 * PAGE as usize, 1),
+    )
+    .unwrap();
+    let held = f.reserved();
+    let steps = pass(&mut g, &mut k, &mut c, &mut f);
+    assert!(
+        matches!(&steps[..], [Step::Failed(_, OpError::Fs(_))]),
+        "{steps:?}"
+    );
+    assert_eq!(k.dirty_pages(id), vec![0, 1, 2]);
+    assert_eq!(f.reserved(), held);
+    assert_eq!(f.size(id).unwrap(), 0, "nothing changed in the file system");
+    assert_eq!(k.fails, 1, "pager_writeback_fail");
+}
+
+#[test]
+fn spare_grants_come_back_before_a_refusal_for_the_budget_or_for_space() {
+    let mut f = fs(4000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    let ids: Vec<NodeId> = (0..3)
+        .map(|i| open_file(&mut c, &mut k, &mut f, &format!("f{i}")))
+        .collect();
+    // two files take 128 pages of grant each hold nothing dirty: the limit (2 x 64)
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, None, ids[0], 0, PAGE, false),
+        Answer::Granted(64)
+    );
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, None, ids[1], 0, PAGE, false),
+        Answer::Granted(64)
+    );
+    assert_eq!(g.dirty_pages(), 128);
+    // the third finds the limit: the oldest spare is taken back, and the request is granted
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, None, ids[2], 0, PAGE, false),
+        Answer::Granted(64)
+    );
+    assert!(k.revokes >= 1);
+    assert_eq!(k.granted(ids[0]), 0, "the oldest file's spare went");
+    assert!(g.dirty_pages() <= 128);
+}
+
+#[test]
+fn over_the_limit_a_call_is_refused_at_once_with_budget_and_a_fault_is_held_not_refused() {
+    let mut f = fs(4000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    let id = open_file(&mut c, &mut k, &mut f, "a");
+    let page = vec![1u8; PAGE as usize];
+    // 128 pages dirty: the limit, with no spare grant left to take back
+    for p in 0..128u64 {
+        app_write(&mut g, &mut k, &mut c, &mut f, id, p * PAGE, &page).unwrap();
+    }
+    assert!(g.wants_writeback());
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, None, id, 128 * PAGE, PAGE, false),
+        Answer::Refused(status::BUDGET)
+    );
+    assert_eq!(
+        k.grant_failures.last().map(|x| x.3),
+        Some(status::BUDGET),
+        "pager_fail_grant with the new status"
+    );
+    // a fault's request is held while a writeback is under way, and never refused
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, None, id, 130 * PAGE, PAGE, true),
+        Answer::Held
+    );
+    assert_eq!(g.held(), 1);
+    assert_eq!(k.grant_failures.len(), 1, "a held fault is not failed");
+    // a call for the page a fault waits on is granted its page even over the limit (the refusal would end the fault too)
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, None, id, 130 * PAGE, PAGE, false),
+        Answer::Granted(1)
+    );
+    // the writeback makes room: the held request is served at the end of the pass
+    let steps = pass(&mut g, &mut k, &mut c, &mut f);
+    assert!(
+        steps.iter().all(|s| matches!(s, Step::Done(..))),
+        "{steps:?}"
+    );
+    assert_eq!(g.held(), 0, "the fault was served when the pass ended");
+}
+
+#[test]
+fn a_fault_is_granted_over_the_limit_when_no_writeback_is_there_to_wait_for() {
+    let mut f = fs(4000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    let id = open_file(&mut c, &mut k, &mut f, "a");
+    let page = vec![1u8; PAGE as usize];
+    for p in 0..128u64 {
+        app_write(&mut g, &mut k, &mut c, &mut f, id, p * PAGE, &page).unwrap();
+    }
+    pass(&mut g, &mut k, &mut c, &mut f);
+    // the pass is over and the files are clean: a fault is granted at once
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, None, id, 200 * PAGE, PAGE, true),
+        Answer::Granted(64)
+    );
+}
+
+#[test]
+fn clean_pages_a_writer_still_pays_for_are_dropped_at_once() {
+    let mut f = fs(4000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(1 << 30));
+    let id = open_file(&mut c, &mut k, &mut f, "a");
+    app_write(
+        &mut g,
+        &mut k,
+        &mut c,
+        &mut f,
+        id,
+        0,
+        &pattern(2 * PAGE as usize, 1),
+    )
+    .unwrap();
+    k.unpaid = 2;
+    pass(&mut g, &mut k, &mut c, &mut f);
+    assert!(
+        k.vmos[&id].data.is_empty(),
+        "decommitted at once: the writer is credited"
+    );
+    assert!(k.decommits >= 1);
+}
+
+#[test]
+fn a_cut_and_a_growth_are_the_files_and_the_vmos_together() {
+    let mut f = fs(4000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(1 << 30));
+    let id = open_file(&mut c, &mut k, &mut f, "a");
+    let data = pattern(3 * PAGE as usize, 2);
+    app_write(&mut g, &mut k, &mut c, &mut f, id, 0, &data).unwrap();
+    g.flush_file(&mut k, &mut c, &mut f, id, None).unwrap();
+    c.set_size(&mut k, &mut f, id, PAGE + 10).unwrap();
+    assert_eq!(k.vmos[&id].content, PAGE + 10);
+    assert_eq!(f.size(id).unwrap(), PAGE + 10);
+    c.set_size(&mut k, &mut f, id, 3 * PAGE).unwrap();
+    let want = {
+        let mut v = data[..PAGE as usize + 10].to_vec();
+        v.resize(3 * PAGE as usize, 0);
+        v
+    };
+    assert_eq!(all(&mut f, id), want, "the file reads zeros past the cut");
+    for p in 0..3 {
+        let got = read_page(&mut c, &mut k, &mut f, id, p).unwrap();
+        assert_eq!(got, expect(&want, p), "page {p} is what the file holds");
+    }
+}
+
+#[test]
+fn a_forgotten_file_gives_its_promises_back() {
+    let mut f = fs(4000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(1 << 30));
+    let id = open_file(&mut c, &mut k, &mut f, "a");
+    app_write(&mut g, &mut k, &mut c, &mut f, id, 0, b"x").unwrap();
+    assert!(f.reserved() > 0);
+    g.forget(&mut f, id);
+    assert_eq!((f.reserved(), g.dirty_pages(), g.dirty_files()), (0, 0, 0));
 }

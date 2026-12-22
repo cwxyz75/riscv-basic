@@ -10,7 +10,7 @@ use fsfmt::{check, mkfs, mount, DevError, Device, MemDevice, BLOCK};
 use memfs::{AttrType, Kind, Limits, Term};
 use std::collections::BTreeMap;
 
-const BLOCKS: u64 = 120;
+const BLOCKS: u64 = 700;
 
 #[derive(Clone)]
 enum Op {
@@ -45,6 +45,8 @@ enum W {
     Create(&'static str),
     Mkdir(&'static str),
     Write(&'static str, u64, usize, u8),
+    /// STR10: a writeback of a grant: `bytes` bytes of the byte at page `page`, in one transaction with a promise (`Fs::write_runs`); the oracle writes the same bytes.
+    Runs(&'static str, u64, usize, u8),
     Truncate(&'static str, u64),
     Rename(&'static str, &'static str),
     Unlink(&'static str),
@@ -68,6 +70,8 @@ fn all_ops() -> Vec<W> {
         Mkdir("m"),
         Write("g", 0, 5000, 0x11),
         Write("d/f", 4000, 300, 0x22),
+        Runs("g", 1, 9000, 0x55),
+        Runs("d/f", 0, 3 * 4096, 0x66),
         Truncate("d/f", 100),
         Truncate("g", 9000),
         Rename("g", "h"),
@@ -277,6 +281,11 @@ fn apply_m(m: &mut memfs::Fs, w: &W) {
                 let _ = m.write(id, *off, &payload(*len, *b));
             }
         }
+        W::Runs(p, page, len, b) => {
+            if let Some(id) = walk(m, p) {
+                let _ = m.write(id, page * 4096, &payload(*len, *b));
+            }
+        }
         W::Truncate(p, s) => {
             if let Some(id) = walk(m, p) {
                 let _ = m.set_size(id, *s);
@@ -349,6 +358,21 @@ fn apply_d<X: Device>(f: &mut Fs<X>, w: &W) {
         W::Write(p, off, len, b) => {
             if let Some(id) = walk(f, p) {
                 let _ = f.write(id, *off, &payload(*len, *b));
+            }
+        }
+        W::Runs(p, page, len, b) => {
+            if let Some(id) = walk(f, p) {
+                let data = payload(*len, *b);
+                let promise = f
+                    .reserve_pages((*len as u64).div_ceil(4096))
+                    .expect("a promise on this volume");
+                match f.write_runs(id, &[(page * 4096, &data[..])], promise) {
+                    Ok((_, left)) => f.release_promise(left).unwrap(),
+                    Err((e, left)) => {
+                        f.release_promise(left).unwrap();
+                        panic!("a writeback of a grant is refused: {e:?}");
+                    }
+                }
             }
         }
         W::Truncate(p, s) => {

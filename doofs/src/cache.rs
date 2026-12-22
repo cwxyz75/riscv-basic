@@ -5,32 +5,26 @@
 //!
 //! **The rules it keeps** (each is a test in `doofs/tests/cache.rs`):
 //!
-//! * **A page the disk lacks is never dropped.** A page is *clean* (a copy
-//!   of what the file's blocks hold) or *dirty* (a store through a shared writable mapping, or a `vmo_write`, made it newer than the disk: T317;
-//!   the kernel keeps it and says so, PG2). `fsd` writes the dirty pages back (`writeback`: begin, read each page, `Fs::write`, done) on its
-//!   commit interval, on `Sync` and `fsync`, before a read of the file (so `read` sees what a mapping stored), before a protocol write or a
-//!   truncate, and at the end; a page stored to meanwhile is dirty again and is written again. A protocol write goes to the file system first
-//!   (`Fs::write`: the same blocks, the same quota, `NO_SPACE` at the call, the same commit as before: the power-cut harness and `fsck.doofs`
-//!   do not know the cache exists) and then **invalidates** the pages it touched (`vmo_decommit`: the next touch is a request again, served from
-//!   the new blocks). A page that went dirty between the writeback and the invalidation (the kernel keeps it and answers BAD_STATE) is not
-//!   dropped: the new bytes are stored into it, so it shows the write and the store both.
+//! * **A page the disk lacks is never dropped.** A page is *clean* (a copy of what the file's blocks hold) or *dirty* (a stream write or a store through a mapping made it newer than the
+//!   disk: the kernel keeps it and says so, PG2). Since STR10 the VMO is a **file VMO with `TRAP_DIRTY`** (STR3, STR4): a page goes dirty only with the server's grant, so every dirty page has
+//!   blocks promised for it (`Fs::reserve_pages`, `doofs::grants`), and `write_back` writes the dirty pages of one grant in **one transaction** (`Fs::write_runs`, the file system's own
+//!   copy-on-write commit: the power-cut harness and `fsck.doofs` do not know the cache exists), then makes them clean. The size and the time of the file are the kernel's until then
+//!   (`pager_query_dirty`'s header). A write that the file system refuses puts its pages back dirty (`pager_writeback_fail`): nothing is lost and nothing is dropped.
+//!   There is no write through the cache and no invalidation: a client's bytes go into the VMO through its stream, and nothing else writes to the file's blocks.
+//! * **A cut is the server's call** (`Cache::set_size`: the file system's size, then `vmo_set_content_size`): the kernel drops the pages past it and the page that held the old end is dropped here.
 //! * **`fsd` never touches a page of its own VMOs that may be absent.** A thread that touches an unsupplied page of a VMO it is the pager of waits
 //!   for itself. `fsd` is one thread, and the kernel may drop a clean page of a pager's VMO at any time (OD236), so it cannot know a clean page
 //!   is there: it reads a file's bytes from the file system (`Source`) and never through its VMO. What it does to a VMO is supply (a page moved
 //!   in from an anonymous VMO), decommit, fail and resize, none of which touches a page; the one exception is a dirty page, which the kernel
-//!   never drops (`read_page` for the writeback, `write_bytes` to keep a page that went dirty during an invalidation).
+//!   never drops (`read_page` for the writeback).
 //! * **A page is supplied when it is asked for, once per request** (the kernel asks once however many threads wait), zero padded past the end
 //!   of the file. A request for a page this table thinks is resident means the kernel dropped it: it is supplied again. Neighbours go in **runs**
 //!   of one supply (SIO3): all the pages a request names, and, for a file read in order, up to [`Cache::with_read_ahead`]'s pages that are not
 //!   yet resident.
 //! * **A request whose bytes are still on their way is not answered** (SIO3, [`Served::Pending`]): nothing is supplied or failed, and the caller
 //!   asks again.
-//! * **The VMO follows the file's length** (OD248: a pager's VMO may be RESIZABLE): it is the file's pages rounded up, at least one (a VMO cannot
-//!   be empty), grown by a write or a truncate that lengthens the file and shrunk by one that cuts it (the pages past the end go, whatever their
-//!   state: the bytes past the end of a file are not the file's). A VMO with a child (a private mapping of the file) cannot shrink, the kernel
-//!   says BAD_STATE: it keeps its pages until a later change finds it free to, and the pages the cut touches are dropped as for any change. A request for a page wholly past the end of the file is failed (a mapper's
-//!   PAGER fault, as Linux's SIGBUS past the end of a truncated file); a page that holds the end of the file is zero past it, which a growth
-//!   keeps true by invalidating the page that held the old tail.
+//! * **The VMO's content size is the file's length** (STR3): the kernel keeps it, a stream write grows it, a request for a page at or past it is never made, and a page above the watermark is the
+//!   kernel's zeros. A request for a page the file system does not have yet (below the content size, a growth not written back) is failed.
 //! * **The cache has no cap of its own** (IOL3, OD410; Linux's page cache, and the creator pays, OD212): the pages are charged to `fsd`'s job, so what
 //!   bounds the cache is the job's limit (whatever its ancestors allow), `memd`'s trims ([`Cache::trim_to`]) and the kernel's reclaim of clean pager
 //!   pages. A cap is a test setting (`Cache::new(Some(n))`): the oldest supplied pages are decommitted after every request to stay within it (a
@@ -43,7 +37,7 @@
 //! * **What is resident is a subset of what this table says**: whatever the kernel holds, the table lists, so an invalidation reaches every
 //!   page that could be stale.
 
-use crate::{Fs, FsError, NodeId};
+use crate::{Fs, FsError, NodeId, Reservation};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -127,7 +121,12 @@ pub trait Pages {
     /// (`pager_writeback_begin`). Returns how many.
     fn writeback_begin(&mut self, node: NodeId, page: u64, count: u64) -> Result<u64, PagerError>;
     /// The pages of the window still in transit are clean (`pager_writeback_done`); one stored to since is dirty again.
-    fn writeback_done(&mut self, node: NodeId, page: u64, count: u64) -> Result<Cleaned, PagerError>;
+    fn writeback_done(
+        &mut self,
+        node: NodeId,
+        page: u64,
+        count: u64,
+    ) -> Result<Cleaned, PagerError>;
     /// The writeback failed: the pages of the window still in transit are dirty again, with the grant they had (`pager_writeback_fail`). Returns how many.
     fn writeback_fail(&mut self, node: NodeId, page: u64, count: u64) -> Result<u64, PagerError>;
     /// The bytes of a page that is dirty or in transit (`vmo_read`: the page is there, the kernel keeps it).
@@ -183,10 +182,8 @@ pub struct Stats {
 }
 
 struct Entry {
-    /// The pages the file has now: its length rounded up. A request for a page at or past this fails.
+    /// The pages the file has in the file system now: its length rounded up. A request for a page at or past this fails (the kernel asks for none above the file's watermark).
     pages: u64,
-    /// The pages of the VMO (`pages`, at least one; behind it only after a resize the kernel refused).
-    vmo_pages: u64,
     /// The pages supplied (or possibly supplied), each with the stamp of its supply.
     held: BTreeMap<u64, u64>,
     /// The page after the last run served: a request there reads ahead.
@@ -196,35 +193,6 @@ struct Entry {
 /// The pages a file of `len` bytes has: its length rounded up (an empty file has none).
 pub fn pages_for(len: u64) -> u64 {
     len.div_ceil(PAGE)
-}
-
-/// What the bytes of a changed range now are: `data` at `offset`, zeros anywhere else (a write's gap, a growth).
-pub struct Patch<'a> {
-    pub offset: u64,
-    pub data: &'a [u8],
-}
-
-impl Patch<'_> {
-    /// Zeros (a truncate).
-    pub const ZEROS: Patch<'static> = Patch {
-        offset: 0,
-        data: &[],
-    };
-
-    /// The new bytes of `[from, to)`.
-    pub fn bytes(&self, from: u64, to: u64) -> Vec<u8> {
-        let mut v = vec![0u8; (to - from) as usize];
-        let (lo, hi) = (
-            from.max(self.offset),
-            to.min(self.offset + self.data.len() as u64),
-        );
-        if lo < hi {
-            v[(lo - from) as usize..(hi - from) as usize].copy_from_slice(
-                &self.data[(lo - self.offset) as usize..(hi - self.offset) as usize],
-            );
-        }
-        v
-    }
 }
 
 /// Stamp to (file, page): the oldest first.
@@ -358,11 +326,6 @@ impl Cache {
         self.files.get(&node).map(|e| e.pages)
     }
 
-    /// The pages of `node`'s VMO (None without one).
-    pub fn vmo_pages(&self, node: NodeId) -> Option<u64> {
-        self.files.get(&node).map(|e| e.vmo_pages)
-    }
-
     /// The pages of `node` the table says are resident, in order.
     pub fn held(&self, node: NodeId) -> Vec<u64> {
         self.files
@@ -377,13 +340,11 @@ impl Cache {
         if self.files.contains_key(&node) {
             return Ok(());
         }
-        let vmo_pages = pages_for(len).max(1);
-        p.create(node, vmo_pages)?;
+        p.create(node, len)?;
         self.files.insert(
             node,
             Entry {
                 pages: pages_for(len),
-                vmo_pages,
                 held: BTreeMap::new(),
                 next: 0,
             },
@@ -391,185 +352,24 @@ impl Cache {
         Ok(())
     }
 
-    /// Let `node`'s VMO go, if it can go leaving nothing behind: cut to one page, that page dropped (somebody who kept a handle keeps nothing). `true`:
-    /// it is forgotten, and the caller closes its handle. `false`: it stays, with its handle, because something still hangs on it: a child (a holder
-    /// of READ may make a private one and map it, and its faults ask this pager; a VMO with a child does not shrink), or a page stored to since the
-    /// writeback. The caller has written the dirty pages back. `true` for a file with no VMO.
-    pub fn close<P: Pages>(&mut self, p: &mut P, node: NodeId) -> bool {
-        let Some(e) = self.files.get_mut(&node) else {
-            return true;
+    /// Forget `node`'s VMO: nobody holds the file (the kernel said NO_HOLDERS) and its dirty pages were written back, so the caller closes its handle and the kernel drops the pages with the VMO
+    /// (STR10: no shrink and no probe). Nothing for a file with no VMO.
+    pub fn close(&mut self, node: NodeId) {
+        let Some(e) = self.files.remove(&node) else {
+            return;
         };
-        let was = e.vmo_pages;
-        // (a shrink drops a page whatever its state, so what was stored to since the writeback is looked for first)
-        if !p.dirty_runs(node, 0, was).is_ok_and(|runs| runs.is_empty()) {
-            return false;
-        }
-        // (the kernel is asked about children by a shrink, so a VMO of one page is grown first)
-        if was == 1 {
-            if p.resize(node, 2).is_err() {
-                return false;
-            }
-            e.vmo_pages = 2;
-        }
-        if p.resize(node, 1).is_err() {
-            return false;
-        }
-        // (the pages past the first went, whatever their state)
-        e.vmo_pages = 1;
-        let gone: Vec<u64> = e.held.range(1..).map(|(&pg, _)| pg).collect();
-        for pg in gone {
-            if let Some(stamp) = e.held.remove(&pg) {
-                lru_pick(&self.writable, &mut self.ro_lru, &mut self.lru, node).remove(&stamp);
-                self.resident -= 1;
-            }
-        }
-        if p.decommit(node, 0, 1).is_err() {
-            // (page 0 went dirty since the writeback: it stays, and the VMO is its old length again)
-            if p.resize(node, was).is_ok() {
-                e.vmo_pages = was;
-            }
-            return false;
-        }
-        if let Some(stamp) = e.held.remove(&0) {
+        for (_, stamp) in e.held {
             lru_pick(&self.writable, &mut self.ro_lru, &mut self.lru, node).remove(&stamp);
             self.resident -= 1;
         }
-        self.files.remove(&node);
         self.writable.remove(&node);
         self.maybe_dirty.remove(&node);
-        true
     }
 
-    /// Give up `node`'s dirty pages: they are marked clean and never written. For a file nobody can read again (unlinked, and nobody holds it) whose
-    /// writeback the file system would not take.
-    pub fn discard<P: Pages>(&mut self, p: &mut P, node: NodeId) {
-        if let Some(e) = self.files.get(&node) {
-            let pages = e.vmo_pages;
-            let _ = p.writeback_begin(node, 0, pages);
-            let _ = p.writeback_done(node, 0, pages);
-        }
-    }
-
-    /// After the file system changed the bytes `[from, to)` of `node` (a write, a truncate, a growth: `from` is the old end of the file when the
-    /// file grew, so that the page that held the old tail, zero past it, is supplied again) and left the file `new_len` long: size the VMO to the
-    /// file, drop the pages the range touches so the next touch asks and is served the new bytes, and note how many pages the file has. A page the
-    /// kernel keeps (it went dirty since the writeback before the change) is given `patch`'s bytes for the range instead. Nothing for a file with
-    /// no VMO.
-    pub fn changed<P: Pages>(
-        &mut self,
-        p: &mut P,
-        node: NodeId,
-        (from, to): (u64, u64),
-        new_len: u64,
-        patch: &Patch,
-    ) -> Result<(), PagerError> {
-        let Some(e) = self.files.get_mut(&node) else {
-            return Ok(());
-        };
-        if self.writable.contains(&node) {
-            // (a page the kernel kept, dirty, is given the new bytes and stays dirty: the next writeback looks)
-            self.maybe_dirty.insert(node);
-        }
-        e.pages = pages_for(new_len);
-        let want = e.pages.max(1);
-        let mut result = Ok(());
-        if want > e.vmo_pages {
-            p.resize(node, want)?;
-            e.vmo_pages = want;
-        } else if want < e.vmo_pages {
-            match p.resize(node, want) {
-                Ok(()) => {
-                    // (the pages past the new end went, whatever their state)
-                    e.vmo_pages = want;
-                    let cut: Vec<u64> = e.held.range(want..).map(|(&pg, _)| pg).collect();
-                    for q in cut {
-                        if let Some(stamp) = e.held.remove(&q) {
-                            lru_pick(&self.writable, &mut self.ro_lru, &mut self.lru, node)
-                                .remove(&stamp);
-                            self.resident -= 1;
-                            self.stats.invalidations += 1;
-                        }
-                    }
-                }
-                // a child (a private mapping of the file) may still read the pages that would go: the VMO keeps its length, the file's length says
-                // which pages are there (a request past it is failed: a mapper's PAGER fault), and the pages the cut touches are dropped below
-                Err(PagerError(BAD_STATE)) => {}
-                Err(err) => result = Err(err),
-            }
-        }
-        debug_assert!(to > from, "a range of bytes that changed");
-        let first = from / PAGE;
-        let last = to.div_ceil(PAGE).min(e.vmo_pages); // (exclusive)
-        let hit: Vec<u64> = e.held.range(first..last).map(|(&pg, _)| pg).collect();
-        let mut at = 0;
-        while at < hit.len() {
-            // one call for a run of neighbours
-            let mut end = at + 1;
-            while end < hit.len() && hit[end] == hit[end - 1] + 1 {
-                end += 1;
-            }
-            let (pg, count) = (hit[at], (end - at) as u64);
-            let dropped = match p.decommit(node, pg, count) {
-                Ok(()) => hit[at..end].to_vec(),
-                Err(PagerError(KEPT)) => {
-                    // the clean ones went; a dirty one stays and gets the new bytes
-                    match Self::keep_dirty(p, node, (pg, count), (from, to), patch) {
-                        Ok(gone) => gone,
-                        Err((gone, err)) => {
-                            result = Err(err);
-                            gone
-                        }
-                    }
-                }
-                Err(err) => {
-                    result = Err(err);
-                    Vec::new()
-                }
-            };
-            for q in dropped {
-                if let Some(stamp) = e.held.remove(&q) {
-                    lru_pick(&self.writable, &mut self.ro_lru, &mut self.lru, node).remove(&stamp);
-                    self.resident -= 1;
-                    self.stats.invalidations += 1;
-                }
-            }
-            at = end;
-        }
-        result
-    }
-
-    /// A decommit of `run` answered `KEPT`: the clean pages are gone and the dirty ones stay. Store the new bytes of `range` into each dirty page,
-    /// and decommit the others one by one. The pages that are gone, or the ones that are and the error of the rest.
-    #[allow(clippy::type_complexity)]
-    fn keep_dirty<P: Pages>(
-        p: &mut P,
-        node: NodeId,
-        (pg, count): (u64, u64),
-        (from, to): (u64, u64),
-        patch: &Patch,
-    ) -> Result<Vec<u64>, (Vec<u64>, PagerError)> {
-        let dirty = p.dirty_runs(node, pg, count).map_err(|e| (Vec::new(), e))?;
-        let is_dirty = |q: u64| dirty.iter().any(|&(a, n)| q >= a && q < a + n);
-        let mut gone = Vec::new();
-        let mut err = None;
-        for q in pg..pg + count {
-            if is_dirty(q) {
-                let (lo, hi) = (from.max(q * PAGE), to.min((q + 1) * PAGE));
-                if lo < hi {
-                    if let Err(e) = p.write_bytes(node, lo, &patch.bytes(lo, hi)) {
-                        err = Some(e);
-                    }
-                }
-            } else {
-                match p.decommit(node, q, 1) {
-                    Ok(()) => gone.push(q),
-                    Err(e) => err = Some(e),
-                }
-            }
-        }
-        match err {
-            None => Ok(gone),
-            Some(e) => Err((gone, e)),
+    /// The file system has `len` bytes of `node` now (a writeback grew it): a request for a page below that is served from the file.
+    pub fn grown(&mut self, node: NodeId, len: u64) {
+        if let Some(e) = self.files.get_mut(&node) {
+            e.pages = pages_for(len);
         }
     }
 
@@ -769,164 +569,132 @@ impl Cache {
         }
     }
 
-    /// Write `node`'s dirty pages back to the file: each page in the runs the kernel lists goes in transit (a store meanwhile faults and makes
-    /// it dirty again), is read, and is written to the file system up to the file's length; the pages written are then made clean. A page the
-    /// file system would not take is stored back (so it is dirty again) and the error is returned after the rest were written. Returns the pages
-    /// cleaned. Nothing for a file with no VMO.
-    pub fn writeback<D: Device, P: Pages>(
+    /// The kernel's size and time of `node`'s file, as they are now: what a stream write or a mapped store made them, not yet in the file system (`pager_query_dirty`'s header; STAT, FSTAT and
+    /// the figures a query takes into the inode answer from it). `None` for a file with no VMO.
+    pub fn figures<P: Pages>(
+        &mut self,
+        p: &mut P,
+        node: NodeId,
+    ) -> Option<Result<(u64, u64), PagerError>> {
+        if !self.files.contains_key(&node) {
+            return None;
+        }
+        Some(p.dirty(node, 0, 1).map(|l| (l.content_size, l.modified_ns)))
+    }
+
+    /// One writeback transaction (STR10): the dirty pages in the window of `count` pages from `page` (the pages of one grant, at most [`MAX_RUN_PAGES`] of them) are put in transit, read, and written to
+    /// the file in **one** transaction with the blocks of `promise` (`Fs::write_runs`), then made clean. The caller has taken the grant's unspent pages back (`Pages::revoke`), so what the kernel lists is
+    /// what stays to be written. The bytes past the content size are not the file's and are not written. Returns what was done and what is left of the promise (the caller gives it back). On
+    /// an error the pages are dirty again (`writeback_fail`), nothing changed in the file system, and the promise comes back whole: `Err((error, promise))`.
+    #[allow(clippy::type_complexity)]
+    pub fn write_back<D: Device, P: Pages>(
         &mut self,
         p: &mut P,
         fs: &mut Fs<D>,
         node: NodeId,
-    ) -> Result<u64, OpError> {
-        let Some(e) = self.files.get(&node) else {
-            return Ok(0);
-        };
-        let runs = p.dirty_runs(node, 0, e.vmo_pages).map_err(OpError::Pager)?;
-        if runs.is_empty() {
-            // (nothing dirty, and the look reached the VMO's end, which makes the kernel announce the next page to go dirty: the file leaves the set)
-            self.maybe_dirty.remove(&node);
-            return Ok(0);
+        (page, count): (u64, u64),
+        promise: Reservation,
+        time: Option<u64>,
+    ) -> Result<(Back, Reservation), (OpError, Reservation)> {
+        if !self.files.contains_key(&node) {
+            return Ok((Back::default(), promise));
         }
-        let len = fs.size(node).map_err(OpError::Fs)?;
+        let list = match p.dirty(node, page, count) {
+            Ok(l) => l,
+            Err(e) => return Err((OpError::Pager(e), promise)),
+        };
+        let size = list.content_size;
+        let mut back = Back {
+            size,
+            modified_ns: list.modified_ns,
+            ..Back::default()
+        };
+        if list.runs.is_empty() {
+            return Ok((back, promise));
+        }
         // (from here the kernel's page states change: an operation that has missed a block must not start)
         if !fs.vol.pool.dev.commit_point() {
-            return Err(OpError::Fs(FsError::Io));
+            return Err((OpError::Fs(FsError::Io), promise));
         }
-        let mut cleaned = 0;
-        let mut failure = None;
-        for (page, count) in runs {
-            p.writeback_begin(node, page, count)
-                .map_err(OpError::Pager)?;
-            let mut written = Vec::new();
-            for pg in page..page + count {
-                match Self::write_page(p, fs, node, pg, len) {
-                    Ok(()) => written.push(pg),
-                    Err(err) => {
-                        failure.get_or_insert(err);
-                    }
-                }
+        let mut begun: Vec<(u64, u64)> = Vec::new();
+        let mut data: Vec<(u64, Vec<u8>)> = Vec::new();
+        let undo = |p: &mut P, begun: &[(u64, u64)]| {
+            for &(a, n) in begun {
+                let _ = p.writeback_fail(node, a, n);
             }
-            // one call for each run of pages that reached the file
-            let mut at = 0;
-            while at < written.len() {
-                let mut end = at + 1;
-                while end < written.len() && written[end] == written[end - 1] + 1 {
-                    end += 1;
-                }
-                match p.writeback_done(node, written[at], (end - at) as u64) {
-                    Ok(n) => cleaned += n,
-                    Err(err) => {
-                        failure.get_or_insert(OpError::Pager(err));
-                    }
-                }
-                at = end;
-            }
-            // a page wholly past the end of the file (a VMO that a child kept long, and a store after the cut) holds nothing of the file: now
-            // clean, it goes
-            for &pg in written.iter().filter(|&&pg| pg * PAGE >= len) {
-                if p.decommit(node, pg, 1).is_ok() {
-                    if let Some(stamp) = self.files.get_mut(&node).and_then(|e| e.held.remove(&pg))
-                    {
-                        lru_pick(&self.writable, &mut self.ro_lru, &mut self.lru, node)
-                            .remove(&stamp);
-                        self.resident -= 1;
-                    }
-                }
-            }
-        }
-        self.stats.writebacks += cleaned;
-        match failure {
-            None => Ok(cleaned),
-            Some(err) => Err(err),
-        }
-    }
-
-    /// One page of a writeback: its bytes to the file (up to `len`: what a mapper stored past the end of the file is not the file's); if the file
-    /// system refuses, the page is stored back so it is dirty again.
-    fn write_page<D: Device, P: Pages>(
-        p: &mut P,
-        fs: &mut Fs<D>,
-        node: NodeId,
-        pg: u64,
-        len: u64,
-    ) -> Result<(), OpError> {
-        let data = p.read_page(node, pg).map_err(OpError::Pager)?;
-        let n = len.saturating_sub(pg * PAGE).min(PAGE) as usize;
-        if n == 0 {
-            return Ok(());
-        }
-        let err = match fs.write(node, pg * PAGE, &data[..n.min(data.len())]) {
-            Ok(w) if w == n => return Ok(()),
-            Ok(_) => OpError::Fs(FsError::NoSpace),
-            Err(e) => OpError::Fs(e),
         };
-        // (there is no way to say "dirty again" without bytes: the page's own are stored back)
-        p.write_bytes(node, pg * PAGE, &data)
-            .map_err(OpError::Pager)?;
-        Err(err)
-    }
-
-    /// `writeback` for every file whose VMO may have dirty pages (the commit interval, `Sync`, the end): the files of `maybe_dirty`, or every file
-    /// that can be dirty once after [`Self::sweep_all`]. The first error, after every file was tried.
-    pub fn writeback_all<D: Device, P: Pages>(
-        &mut self,
-        p: &mut P,
-        fs: &mut Fs<D>,
-    ) -> Result<u64, OpError> {
-        let nodes: Vec<NodeId> = if core::mem::take(&mut self.sweep) {
-            self.writable.iter().copied().collect()
-        } else {
-            self.maybe_dirty.iter().copied().collect()
+        for &(a, n) in &list.runs {
+            if let Err(e) = p.writeback_begin(node, a, n) {
+                undo(p, &begun);
+                return Err((OpError::Pager(e), promise));
+            }
+            begun.push((a, n));
+            let mut bytes = Vec::new();
+            for pg in a..a + n {
+                match p.read_page(node, pg) {
+                    Ok(d) => bytes.extend_from_slice(&d),
+                    Err(e) => {
+                        undo(p, &begun);
+                        return Err((OpError::Pager(e), promise));
+                    }
+                }
+            }
+            // (the last page holds the end of the file: the bytes past it are not the file's, so the size stays what the file is)
+            let keep = size.saturating_sub(a * PAGE).min(n * PAGE) as usize;
+            bytes.truncate(keep);
+            if !bytes.is_empty() {
+                data.push((a * PAGE, bytes));
+            }
+        }
+        let runs: Vec<(u64, &[u8])> = data.iter().map(|(o, d)| (*o, d.as_slice())).collect();
+        if let Some(t) = time {
+            fs.set_time(t);
+        }
+        let (written, left) = match fs.write_runs(node, &runs, promise) {
+            Ok(r) => r,
+            Err((e, promise)) => {
+                undo(p, &begun);
+                return Err((OpError::Fs(e), promise));
+            }
         };
-        let mut cleaned = 0;
-        let mut failure = None;
-        for node in nodes {
-            match self.writeback(p, fs, node) {
-                Ok(n) => cleaned += n,
-                Err(err) => {
-                    failure.get_or_insert(err);
+        back.bytes = written as u64;
+        back.transactions = u64::from(!runs.is_empty());
+        for &(a, n) in &begun {
+            // (a refused `done` leaves the pages in transit, which the next writeback's `begin` takes again: the file has the bytes)
+            if let Ok(c) = p.writeback_done(node, a, n) {
+                back.cleaned += c.clean;
+                back.unpaid += c.unpaid;
+                if c.unpaid > 0 {
+                    // (clean pages that a writer still pays for are dropped at once, which credits the writer; the next touch asks again)
+                    let _ = p.decommit(node, a, n);
+                    self.forget_range(node, a, a + n);
                 }
             }
         }
-        match failure {
-            None => Ok(cleaned),
-            Some(err) => Err(err),
+        if let Some(e) = self.files.get_mut(&node) {
+            e.pages = e.pages.max(pages_for(size));
+        }
+        self.stats.writebacks += back.cleaned;
+        Ok((back, left))
+    }
+
+    /// Take the pages `first..end` of `node` off the table (they were decommitted).
+    fn forget_range(&mut self, node: NodeId, first: u64, end: u64) {
+        let Some(e) = self.files.get_mut(&node) else {
+            return;
+        };
+        let gone: Vec<u64> = e.held.range(first..end).map(|(&pg, _)| pg).collect();
+        for q in gone {
+            if let Some(stamp) = e.held.remove(&q) {
+                lru_pick(&self.writable, &mut self.ro_lru, &mut self.lru, node).remove(&stamp);
+                self.resident -= 1;
+            }
         }
     }
 
-    /// `Fs::write` through the cache: the file's dirty pages are written back first (so the write lands on the newest bytes, and a page is not
-    /// dropped that the disk lacks), then the file system writes (blocks, quota and `NO_SPACE` as before), then the pages the write touched are
-    /// invalidated. A file with no VMO costs the file system's write and nothing else.
-    pub fn write<D: Device, P: Pages>(
-        &mut self,
-        p: &mut P,
-        fs: &mut Fs<D>,
-        node: NodeId,
-        offset: u64,
-        data: &[u8],
-    ) -> Result<usize, OpError> {
-        if !self.has(node) {
-            return fs.write(node, offset, data).map_err(OpError::Fs);
-        }
-        self.writeback(p, fs, node)?;
-        let old = fs.size(node).map_err(OpError::Fs)?;
-        let n = fs.write(node, offset, data).map_err(OpError::Fs)?;
-        if n > 0 {
-            let len = fs.size(node).map_err(OpError::Fs)?;
-            let patch = Patch {
-                offset,
-                data: &data[..n],
-            };
-            // (a write past the end leaves a gap of zeros, and the page that held the old tail is zero past it no longer)
-            self.changed(p, node, (offset.min(old), offset + n as u64), len, &patch)
-                .map_err(OpError::Pager)?;
-        }
-        Ok(n)
-    }
-
-    /// `Fs::set_size` through the cache: the dirty pages are written back, the file system's, then the VMO is sized to the file and the pages
-    /// that held the old tail (a shrink) or the page that held it (a growth) are dropped.
+    /// `Fs::set_size` through the cache (a `SetSize` of the protocol, a truncating open): the caller has written the file's dirty pages back, so a cut loses nothing the disk should have. The file system
+    /// sets the size and the VMO's content size follows (the kernel drops the pages past a cut, ends reads past it, and a growth is a hole of zeros); the pages from the one that held the old end are dropped
+    /// so that what is supplied again is zero past the new end.
     pub fn set_size<D: Device, P: Pages>(
         &mut self,
         p: &mut P,
@@ -937,13 +705,36 @@ impl Cache {
         if !self.has(node) {
             return fs.set_size(node, size).map_err(OpError::Fs);
         }
-        self.writeback(p, fs, node)?;
         let old = fs.size(node).map_err(OpError::Fs)?;
         fs.set_size(node, size).map_err(OpError::Fs)?;
-        if size != old {
-            self.changed(p, node, (size.min(old), size.max(old)), size, &Patch::ZEROS)
-                .map_err(OpError::Pager)?;
+        if let Some(e) = self.files.get_mut(&node) {
+            e.pages = pages_for(size);
+        }
+        p.set_content_size(node, size).map_err(OpError::Pager)?;
+        let from = size.min(old) / PAGE;
+        let last = pages_for(size.max(old));
+        if last > from {
+            let _ = p.decommit(node, from, last - from);
+            self.forget_range(node, from, last);
         }
         Ok(())
     }
+}
+
+/// The most pages one writeback transaction writes: a grant's run (STR10).
+pub const MAX_RUN_PAGES: u64 = crate::MAX_RUN_PAGES;
+
+/// What one [`Cache::write_back`] did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Back {
+    /// The kernel's size and time of the file when the pages were listed.
+    pub size: u64,
+    pub modified_ns: u64,
+    /// Bytes written to the file, and pages made clean.
+    pub bytes: u64,
+    pub cleaned: u64,
+    /// Clean pages a writer still paid for, dropped.
+    pub unpaid: u64,
+    /// Transactions made (0 or 1).
+    pub transactions: u64,
 }

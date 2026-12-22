@@ -388,13 +388,15 @@ fn a_promise_is_spent_by_one_transaction_and_a_spent_one_is_refused() {
     assert_eq!(f.reserved(), 0);
 }
 
-/// A promise dropped with blocks in it leaks them until the next mount: a debug build says so loudly (STR10 review).
-#[cfg(debug_assertions)]
+/// A promise dropped with blocks in it leaks them until the next mount: it is counted, and the server prints the count at its end (STR10 review).
 #[test]
-#[should_panic(expected = "was dropped, not released or spent")]
-fn a_promise_that_is_dropped_is_a_bug_a_debug_build_stops_on() {
+fn a_promise_that_is_dropped_is_counted_as_leaked() {
     let mut f = fs(4096);
-    let _lost = f.reserve_pages(4).unwrap();
+    let before = doofs::leaked_promise_blocks();
+    let lost = f.reserve_pages(4).unwrap();
+    let blocks = lost.blocks();
+    drop(lost);
+    assert_eq!(doofs::leaked_promise_blocks() - before, blocks);
 }
 
 #[test]
