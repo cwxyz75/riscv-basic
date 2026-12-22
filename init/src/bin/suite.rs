@@ -19024,6 +19024,63 @@ fn a_supply_from_a_swapped_source_ends_with_the_swap_areas_death() -> Outcome {
     })
 }
 
+/// T389: an interrupt ends the supply's wait for a swap read: the supplier waits for a read the test does not answer, `thread_interrupt` ends the call INTERRUPTED, and the
+/// source's mark is down (`vmo_decommit` of the source, which a supply in progress holds off, succeeds at once).
+fn a_supply_from_a_swapped_source_ends_when_the_supplier_is_interrupted() -> Outcome {
+    av_rig(&[2], |rig| {
+        let (pager, ch, pv, first) = av_supply_setup(rig, 4)?;
+        let t = av_spawn(av_supplier, 1)?;
+        AV_GO[1].store(1, Ordering::SeqCst);
+        ensure!(
+            rig.wait_serving_writes(20_000, &|r| r
+                .pending
+                .iter()
+                .any(|q| q.kind == rt::abi::swap::READ)),
+            "a read was asked for (and is not answered)"
+        );
+        ensure_eq!(AV_DONE[1].load(Ordering::SeqCst), 0, "the supply waits");
+        ok(sys::thread_interrupt(t), "interrupt the supplier")?;
+        let until = sys::clock_get() + 20_000;
+        while AV_DONE[1].load(Ordering::SeqCst) == 0 {
+            rig.poll();
+            while let Some(i) = rig.find(rt::abi::swap::WRITE, None) {
+                ensure_eq!(st(rig.answer(i, 0)), Some(S::Ok), "answer a write");
+            }
+            sys::thread_yield();
+            ensure!(sys::clock_get() < until, "the supply did not end");
+        }
+        wait_signal(t, sig::TERMINATED, 5000, "the supplier ended")?;
+        sys::handle_close(t);
+        ensure_eq!(
+            AV_RES[1].load(Ordering::SeqCst) as i64,
+            S::Interrupted.code() as i64,
+            "the supply ends INTERRUPTED"
+        );
+        // (the mark went down: a call that changes the source is not held off by a supply that is over)
+        ok(
+            sys::vmo_decommit(AV_VMO.load(Ordering::SeqCst), (first + 3) * 4096, 4096),
+            "decommit of the source's page, after the supply (INTERRUPTED left nothing marked)",
+        )?;
+        // (and nothing moved: a supply of the page decommitted is a plain BAD_STATE, no wait)
+        ensure_eq!(
+            st(sys::pager_supply(
+                pager,
+                pv,
+                3 * 4096,
+                4096,
+                AV_VMO.load(Ordering::SeqCst),
+                (first + 3) * 4096
+            )),
+            Some(S::BadState),
+            "the decommitted page is no source"
+        );
+        for h in [pv, ch, pager] {
+            sys::handle_close(h);
+        }
+        Ok(())
+    })
+}
+
 /// T389: a source page out on swap whose destination page is supplied already is **not read back**: the supply is Ok at once, no read is asked for, and the source keeps
 /// the page on swap.
 fn a_supply_does_not_read_a_swapped_source_page_the_destination_has() -> Outcome {
@@ -69128,6 +69185,10 @@ pub fn app_main() -> i32 {
             a_supply_from_a_swapped_source_fails_with_the_swap_reads_failure,
         ),
         (
+            "a_supply_from_a_swapped_source_ends_when_the_supplier_is_interrupted",
+            a_supply_from_a_swapped_source_ends_when_the_supplier_is_interrupted,
+        ),
+        (
             "a_supply_from_a_swapped_source_ends_with_the_swap_areas_death",
             a_supply_from_a_swapped_source_ends_with_the_swap_areas_death,
         ),
@@ -70429,7 +70490,7 @@ pub fn app_main() -> i32 {
     // The four-hart debug kernel-only boot (`make os-ktest-4`) runs as two boots as well (`kpart=noswap`, 3: every Kernel test but the heavy swap tests and `LIFECYCLE_HEAVY`; `kpart=swap`, 4:
     // those alone): the one boot ran at the edge of its 10-minute job (red smoke 47617627701). Any other boot runs them with the rest.
     // (OMM4's `passes_take_no_global_lock` attaches a swap area too, and runs with them, and so do AVR6's four tests of the swap reads' waits, which attach areas of their own)
-    const SWAP_HEAVY: [&str; 18] = [
+    const SWAP_HEAVY: [&str; 19] = [
         "committed_memory_beyond_ram_survives_on_swap",
         "swapd_death_fails_only_the_pages_on_swap",
         "a_fork_child_on_swap_sees_its_snapshot",
@@ -70445,6 +70506,7 @@ pub fn app_main() -> i32 {
         "a_supply_from_a_swapped_source_waits_for_the_swap_read",
         "a_supply_from_a_swapped_source_fails_with_the_swap_reads_failure",
         "a_supply_from_a_swapped_source_ends_with_the_swap_areas_death",
+        "a_supply_from_a_swapped_source_ends_when_the_supplier_is_interrupted",
         "a_supply_does_not_read_a_swapped_source_page_the_destination_has",
         "a_read_request_reads_swapped_pages_with_no_thread_waiting",
         "a_read_request_with_no_frame_and_nothing_in_flight_ends_no_memory",

@@ -1819,12 +1819,18 @@ fn area_read_step<M: PhysMem, E: Env + ?Sized>(
     }
 }
 
-/// The most pages after the first that `read_ahead` looks at: a bounded look (KW1), the window's size at its largest, a few times over for the pages that are not out on swap.
-const READ_AHEAD_LOOK: u64 = 4 * kcore::swap::WINDOW_MAX as u64;
+/// The most pages after the first that `read_ahead` looks at: a bounded look (KW1, CONCURRENCY rule on bounded sections: it runs under the area's `OBJ` and one family's `VMO`), one
+/// less than the run a supply asks for (`kcore::vmofam::SWAP_READ_AHEAD`, the pages its destination lacks), each page O(1) work.
+const READ_AHEAD_LOOK: u64 = kcore::vmofam::SWAP_READ_AHEAD - 1;
+/// The frames the machine must have free for `read_ahead` to take one: the reads it begins are for pages no thread waits for (they sit in a marked source and cannot go to swap
+/// again until the supply ends), so they are never taken from a machine that is short (a waiter's own read is: it is no read-ahead).
+const READ_AHEAD_FRAME_FLOOR: usize = 32;
 
-/// The reads of the pages after `page` of a run of `run` that a waiter needs (T389: `pager_supply`'s source), begun as `read_begin` begins the first: the pages of
-/// `vmo` that are out on this area's slots and have no read in flight. It stops at the first page that finds no window page, no frame or a dead area (the waiter's
-/// own read has marked starvation if it must: these are not waited for, and the call asks for what is left when it goes on). A frame of its own (KT13).
+/// The reads of the pages after `page` of a run of `run` that a waiter needs (T389: `pager_supply`'s source, whose run is the pages its destination lacks), begun as `read_begin`
+/// begins the first: the pages of `vmo` that are out on this area's slots and have no read in flight. It never takes more than half the window (the other half is for the reads
+/// threads wait for, and for writes) nor a frame the machine has not `READ_AHEAD_FRAME_FLOOR` more of, and it stops at the first page that finds no window page, no frame or a
+/// dead area (the waiter's own read has marked starvation if it must: these are not waited for, and the call asks for what is left when it goes on). At most `READ_AHEAD_LOOK`
+/// pages are looked at. A frame of its own (KT13).
 #[inline(never)]
 fn read_ahead<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
@@ -1839,7 +1845,11 @@ fn read_ahead<M: PhysMem>(
     let last = u64::from(run)
         .min(READ_AHEAD_LOOK.saturating_add(1))
         .saturating_sub(1);
+    let share = (area.window_len() / 2).max(2);
     for k in 1..=last {
+        if area.reads_in_flight() >= share || mem.mm().db.free_count() < READ_AHEAD_FRAME_FLOOR {
+            return;
+        }
         let need = PagerNeed {
             pager,
             vmo,

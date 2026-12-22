@@ -447,6 +447,14 @@ impl Area {
         self.io.iter().position(Option::is_none)
     }
 
+    /// How many reads are in flight on the window (T389: the read-ahead keeps a share of the window for the reads that threads wait for).
+    pub fn reads_in_flight(&self) -> usize {
+        self.io
+            .iter()
+            .filter(|s| s.is_some_and(|i| i.kind == Kind::Read))
+            .count()
+    }
+
     /// The window's frame for index `idx`.
     pub fn window_pfn(&self, idx: usize) -> Option<Pfn> {
         self.window.get(idx).copied()
