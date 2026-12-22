@@ -376,6 +376,36 @@ pub struct Server<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> {
     next_lid: u64,
     /// The lock owners by the koid of the server's end of their channel, for `LOCK_RIGHTS`: value is the connection's key.
     owner_keys: FMap<u64, u64>,
+    /// A reply buffer made ahead (OOM1): every small reply (a status, a `STAT`) is built in it, so that a server whose heap is full still answers what keeps
+    /// nothing. Refilled after each use when the heap has room, and before the next.
+    spare: Option<FVec<u8>>,
+}
+
+/// The size of the spare reply buffer: the biggest reply it serves is a `STAT`'s (header and attributes).
+const SPARE_REPLY: usize = file::REPLY_HEADER + file::STAT_PAYLOAD;
+
+/// How many path components a `STAT` keeps on the stack (a longer path takes the heap, and is refused for want of it like any request that needs memory).
+const STACK_COMPONENTS: usize = 16;
+
+/// The validated components of `path`, kept on the stack when there are at most [`STACK_COMPONENTS`] of them, and given to `f`.
+fn with_components<'p, R>(path: &'p [u8], f: impl FnOnce(Result<&[&'p [u8]], i32>) -> R) -> R {
+    let parts = match file::split_path(path) {
+        Ok(p) => p,
+        Err(e) => return f(Err(file::path_status(e))),
+    };
+    if parts.len() > STACK_COMPONENTS {
+        return match components(path) {
+            Ok(list) => f(Ok(&list)),
+            Err(e) => f(Err(e)),
+        };
+    }
+    let mut stack: [&[u8]; STACK_COMPONENTS] = [&[]; STACK_COMPONENTS];
+    let mut n = 0;
+    for c in parts {
+        stack[n] = c;
+        n += 1;
+    }
+    f(Ok(&stack[..n]))
 }
 
 /// What the lock tables tell the transport: a granted request's waiter is written and closed, a request that ends otherwise has its endpoint closed.
@@ -444,6 +474,7 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
             flocks: Locks::new(lock::OWNER_LIMIT, false),
             next_lid: 0,
             owner_keys: FMap::new(),
+            spare: FVec::try_with_capacity(SPARE_REPLY).ok(),
         }
     }
 
@@ -631,17 +662,37 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         payload: &[u8],
         handle: Option<u64>,
     ) {
+        self.send_with(rq, txid, status, a, payload, handle, false);
+    }
+
+    /// [`Server::send`]; `use_spare`: the reply (at most [`SPARE_REPLY`] bytes) is built in the buffer kept ahead, for a request a full heap still answers.
+    #[allow(clippy::too_many_arguments)]
+    fn send_with(
+        &mut self,
+        rq: Req,
+        txid: u32,
+        status: i32,
+        a: u64,
+        payload: &[u8],
+        handle: Option<u64>,
+        use_spare: bool,
+    ) {
+        debug_assert!(!use_spare || file::REPLY_HEADER + payload.len() <= SPARE_REPLY);
         if self.backend.before_reply() == Outcome::Suspend {
             self.close_ep(handle);
             return;
         }
-        let built = file::Reply {
+        let reply = file::Reply {
             txid,
             status,
             a,
             payload,
-        }
-        .encode();
+        };
+        let built = if use_spare {
+            self.small_reply(&reply)
+        } else {
+            reply.encode()
+        };
         let Ok(bytes) = built else {
             // out of memory (or a payload that cannot be a reply): drop the connection
             self.close_ep(handle);
@@ -651,6 +702,19 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         if self.link.reply(rq, bytes, handle) == Sent::Closed {
             self.release_closed();
         }
+    }
+
+    /// A reply that fits the spare buffer, built in it (no allocation if it is there); the spare is made again for the next one if the heap has room.
+    fn small_reply(&mut self, reply: &file::Reply<'_>) -> Result<FVec<u8>, file::FrameError> {
+        let mut out = match self.spare.take() {
+            Some(v) => v,
+            None => FVec::try_with_capacity(SPARE_REPLY).map_err(|_| file::FrameError::NoMemory)?,
+        };
+        out.clear();
+        reply.encode_into(&mut out)?;
+        // (the buffer just taken is on its way out; the one for the next reply is made when the heap has room, and else on the next call)
+        self.spare = FVec::try_with_capacity(SPARE_REPLY).ok();
+        Ok(out)
     }
 
     fn fail(&mut self, rq: Req, txid: u32, st: i32) {
@@ -920,13 +984,19 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                 let target = if req.payload.is_empty() {
                     Ok(node)
                 } else {
-                    match components(req.payload) {
+                    let walked = with_components(req.payload, |comps| match comps {
                         Ok(comps) => {
-                            if self.link_on_path(node, &comps, req.flags & flags::NOFOLLOW == 0) {
-                                return self.send_status(rq, txid, status::SYMLINK);
+                            if self.link_on_path(node, comps, req.flags & flags::NOFOLLOW == 0) {
+                                Err(status::SYMLINK)
+                            } else {
+                                Ok(self.backend.walk(node, comps))
                             }
-                            self.backend.walk(node, &comps)
                         }
+                        Err(e) => Err(e),
+                    });
+                    match walked {
+                        Ok(t) => t,
+                        Err(status::SYMLINK) => return self.send_status(rq, txid, status::SYMLINK),
                         Err(e) => return self.fail(rq, txid, e),
                     }
                 };
@@ -1411,9 +1481,10 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
     }
 
     fn stat_reply(&mut self, rq: Req, txid: u32, target: Result<B::Node, i32>) {
+        // (a `STAT` keeps nothing: it is answered from the spare reply buffer, so a server with a full heap still answers it, OOM1)
         match target.and_then(|id| self.backend.stat(id)) {
-            Ok(s) => self.send(rq, txid, 0, s.size, &s.to_bytes(), None),
-            Err(e) => self.fail(rq, txid, e),
+            Ok(s) => self.send_with(rq, txid, 0, s.size, &s.to_bytes(), None, true),
+            Err(e) => self.send_with(rq, txid, e, 0, &[], None, true),
         }
     }
 
