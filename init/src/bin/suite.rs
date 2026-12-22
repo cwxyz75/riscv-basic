@@ -40569,7 +40569,7 @@ fn memfsd_get_vmo_answers_for_every_regular_file() -> Outcome {
 /// T326 (OD241, the child rule): a read-only client's PRIVATE child of a file's VMO does not stop the file from growing (a child's window is fixed when it
 /// is made, so a growth gives it nothing new; NT extends a file with views open), sees the file's later changes to the pages it has not written, and
 /// no longer stops it from shrinking (STR24: a cut is the content size's, the copy keeps the pages it owns and its window is as it was).
-fn memfsd_a_private_child_lets_the_file_grow_and_stops_it_shrinking() -> Outcome {
+fn memfsd_a_private_child_lets_the_file_grow_and_be_cut() -> Outcome {
     let (_p, mut root, _bi) = start_memfsd()?;
     let mut tmp = root
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
@@ -40828,8 +40828,15 @@ fn cut_a_file_under_other_jobs_mappings(f: &mut Fs) -> Outcome {
     .a1 as u64;
     let (s1, s2) = (start_mapper(v)?, start_mapper(v)?);
     let c1 = start_mapper(copy)?;
+    // a copy of the copy (`file_copy` takes a copy as its source: it is counted in no file, and a stranger's mapping of it holds nothing off all the same)
+    let copy2 = ok(
+        sys::file_copy(copy, 0, len, 0, rt::abi::file_copy_flags::WRITABLE),
+        "a copy of the copy",
+    )?
+    .a1 as u64;
+    let c2 = start_mapper(copy2)?;
     // every page is read first: the translations are the file's frames, which the cut must take with it
-    for m in [&s1, &s2, &c1] {
+    for m in [&s1, &s2, &c1, &c2] {
         for p in 0..6u64 {
             let at = p * 4096 + 1;
             ensure_eq!(
@@ -40857,6 +40864,12 @@ fn cut_a_file_under_other_jobs_mappings(f: &mut Fs) -> Outcome {
         s1.cmd(b'R', 4096 + 10, 0)?,
         Some(0),
         "and the rest of the last page is zeros"
+    );
+    // a store through the mapping past the end, inside the last page: gone when the file grows again (checked below)
+    ensure_eq!(
+        s1.cmd(b'W', 4096 + 500, 0x77)?,
+        Some(1),
+        "a store past the end"
     );
     // a gone page, shared: the PAGER exception, whichever page and whoever touches it
     ensure_eq!(
@@ -40892,9 +40905,16 @@ fn cut_a_file_under_other_jobs_mappings(f: &mut Fs) -> Outcome {
         "a page the copy does not own is gone"
     );
     ensure_eq!(c1.exit_code()?, pager_exit(), "with the same exception");
-    for m in [s1, s2, c1] {
+    ensure_eq!(
+        c2.cmd(b'R', 5 * 4096, 0)?,
+        None,
+        "a touch through a copy of a copy is the same fault"
+    );
+    ensure_eq!(c2.exit_code()?, pager_exit(), "with the same exception");
+    for m in [s1, s2, c1, c2] {
         m.end();
     }
+    sys::handle_close(copy2);
     // a growth afterwards reads zeros over everything cut
     f.set_size(6 * 4096).map_err(|e| msg_e(e, line!()))?;
     let all = f.read_all().map_err(|e| msg_e(e, line!()))?;
@@ -40937,6 +40957,7 @@ fn a_file_mapped_by_another_job_can_be_truncated() -> Outcome {
     sys::handle_close(mj);
     sys::handle_close(rootj);
     let Some(mut rig) = DiskRig::start("fsdcut")? else {
+        println!("suite: no disk, the disk half of fsdcut is skipped");
         return Ok(());
     };
     let (p, mut root, fj) = rig.fsd(&[])?;
@@ -40954,6 +40975,20 @@ fn a_file_mapped_by_another_job_can_be_truncated() -> Outcome {
 /// last page that holds content reads (zeros after the end), and a touch of any page after it, load or store, is the PAGER exception, whether the page had been touched before or not.
 /// (The pages past the end of a cut file are reached only by a mapping that existed before the cut: a stranger's `process_map` of pages nobody holds is V1's refusal.)
 fn touches_past_the_end_of(f: &mut Fs) -> Outcome {
+    // an empty file: one page that can be mapped, whose content is 0: a touch of it is the same exception
+    {
+        let mut e = f
+            .clone_conn(prt::READ | prt::WRITE)
+            .map_err(|e| msg_e(e, line!()))?;
+        let (ev, _, elen) = e.get_vmo().map_err(|e| msg_e(e, line!()))?;
+        ensure_eq!(elen, 0, "an empty file");
+        let m = start_mapper(ev)?;
+        ensure_eq!(m.cmd(b'R', 0, 0)?, None, "a touch of an empty file's page");
+        ensure_eq!(m.exit_code()?, pager_exit(), "is the same exception");
+        m.end();
+        sys::handle_close(ev);
+        e.close();
+    }
     f.write_all(0, &alloc::vec![9u8; 6 * 4096])
         .map_err(|e| msg_e(e, line!()))?;
     let (v, _, len) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
@@ -40996,9 +41031,11 @@ fn touches_past_the_end_of(f: &mut Fs) -> Outcome {
     Ok(())
 }
 
-/// STR24: a touch past the end of a file is one fault wherever the file lives: on /tmp and on a disk file (`touches_past_the_end_of`, one body). A file of the boot image and a `/proc`
-/// rendering have no page past their content to touch (a File over a child of the image, and a VMO `procd` makes at the text's own length, hold only the pages that hold content: they
-/// are the same rule and are not run here), and a mapping of the VMO itself reads zeros to the end of its pages as it did (`kcore/tests/file_cut.rs`).
+/// STR24: a touch past the end of a file is one fault wherever the file lives: on /tmp and on a disk file (`touches_past_the_end_of`, one body: a cut file under existing mappings, and an empty file's
+/// one page). **Not run, plainly (a deviation from the ticket's list):** a non-empty file of the boot image and a non-empty `/proc` rendering, which hold only the pages that hold content (a stranger's
+/// `process_map` of other pages is V1's refusal, and nothing cuts them); and an **empty** boot-image or `/proc` file, whose one page has content size 0 and is now filed too, so a touch of its page 0
+/// is the same PAGER exception (memfsd's `image_lender`, procd's `make_snapshot`): the rule is the one run here for an empty /tmp file. A mapping of the VMO itself reads zeros to the end of its pages as before
+/// (`kcore/tests/file_cut.rs`).
 fn a_touch_past_the_end_of_a_file_is_one_fault_everywhere() -> Outcome {
     {
         let rootj = root_job()?;
@@ -41018,6 +41055,7 @@ fn a_touch_past_the_end_of_a_file_is_one_fault_everywhere() -> Outcome {
         sys::handle_close(rootj);
     }
     let Some(mut rig) = DiskRig::start("fsdend")? else {
+        println!("suite: no disk, the disk half of fsdend is skipped");
         return Ok(());
     };
     let (p, mut root, fj) = rig.fsd(&[])?;
@@ -71153,8 +71191,8 @@ pub fn app_main() -> i32 {
             a_file_is_mapped_only_with_may_wait,
         ),
         (
-            "memfsd_a_private_child_lets_the_file_grow_and_stops_it_shrinking",
-            memfsd_a_private_child_lets_the_file_grow_and_stops_it_shrinking,
+            "memfsd_a_private_child_lets_the_file_grow_and_be_cut",
+            memfsd_a_private_child_lets_the_file_grow_and_be_cut,
         ),
         (
             "a_file_reads_the_same_through_read_write_and_a_shared_mapping",

@@ -223,6 +223,8 @@ fn a_cut_of_a_file_takes_the_pages_past_it_under_a_mapping_through_a_file() {
             Some(PAGES),
             "the size in pages does not move"
         );
+        // (calls on a VMO handle are as before: a filed VMO a pager did not make is bounded by its pages, not its content: `vmo_read` and `vmo_write` by handle reach the pages past the end)
+        assert_eq!(w.vmos.file_end_pages(w.id.id), Some(PAGES));
         // the tail of the last page was zeroed, and a growth afterwards reads zeros over everything cut
         assert_eq!(w.read(2 * PAGE + 10, 8), vec![0u8; 8]);
         w.set_content(9 * PAGE).unwrap();
@@ -298,7 +300,8 @@ fn a_private_copy_keeps_the_pages_it_owns_and_fails_past_the_end() {
         let mut a = AddressSpace::new(PageTable::new(&mut w.mm).unwrap());
         a.set_owner_fresh(11);
         a.map_region(&mut w.vmos, BASE, 6, c, 0, Perms::RW).unwrap();
-        // (a stranger's mapping of the copy does not bind the cut of the file)
+        w.vmos.file_copy_mark(c.id); // (what `file_copy` does)
+                                     // (a stranger's mapping of the copy does not bind the cut of the file)
         assert!(!w
             .vmos
             .maps_other_job_plain(w.id.id, (2, 4), w.job, &|o| Some(if o == 11 {
@@ -380,7 +383,7 @@ fn a_file_cut_model() {
                         let r = w.touch(p, Access::Read);
                         if inside {
                             assert!(
-                                r == Ok(()) || (reserve && r != Err(FaultError::PastEnd)),
+                                r == Ok(()) || (reserve && r == Err(FaultError::Uncommitted)),
                                 "seed {seed} step {step}: page {p} is inside: {r:?}"
                             );
                         } else {
@@ -461,9 +464,18 @@ fn a_growing_write_is_held_off_while_a_cut_runs() {
             },
             &mut wa,
         );
-        assert!(
-            r.is_err(),
-            "reserve {reserve}: the write waits for the hold: {r:?}"
+        assert_eq!(
+            r.err(),
+            Some(VmoError::Busy),
+            "reserve {reserve}: the write waits for the hold"
+        );
+        // a growth by size alone waits too
+        let mut ga = FileAt::NEW;
+        assert_eq!(
+            w.vmos
+                .set_content_size_step(&mut w.mm, &mut w.jobs, w.id.id, 8 * PAGE, 2, &mut ga),
+            Err(VmoError::Busy),
+            "reserve {reserve}: a growth by size waits for the hold"
         );
         w.vmos
             .file_cut_run(&mut w.mm, &mut w.jobs, w.id.id)
@@ -512,4 +524,98 @@ fn a_file_made_of_a_child_of_a_pagers_vmo_still_asks_the_pager() {
         matches!(r, Err(FaultError::NeedPager { .. })),
         "the pager is asked, not zeros: {r:?}"
     );
+}
+
+/// STR24 (review B1): a copy of a copy of a File (`file_copy` takes a copy as its source) and a SNAPSHOT of a copy are made through a File though they are counted in no file: a stranger's mapping of one
+/// does not hold off the cut (it would be a denial of every truncate), and a touch through one past the end is the PAGER exception.
+#[test]
+fn a_copy_of_a_copy_and_a_snapshot_of_one_are_made_through_a_file() {
+    for snapshot in [false, true] {
+        let mut w = world(true, 0, true);
+        w.put(0, &[0x31u8; 6 * PAGE as usize]);
+        let mk = |w: &mut W, src: u64, mode: ChildMode, uid: u64| {
+            let c = w
+                .vmos
+                .child_prepare(&mut w.jobs, src, 0, 6, w.other, mode, w.vmos.host_uids(uid))
+                .unwrap();
+            w.vmos.child_attach(&mut w.jobs, c.id, src, 0, 6, mode);
+            c
+        };
+        let fid = w.id.id;
+        let c1 = mk(&mut w, fid, ChildMode::Private, 2);
+        assert!(w.vmos.child_outside(c1.id, w.id.id, false));
+        w.vmos.file_copy_mark(c1.id); // (what `file_copy` does)
+                                      // a copy of the copy: counted in nothing (its source is no File `file_create` made)
+        let c2 = if snapshot {
+            mk(&mut w, c1.id, ChildMode::Snapshot, 3)
+        } else {
+            let c = mk(&mut w, c1.id, ChildMode::Private, 3);
+            w.vmos.file_copy_mark(c.id);
+            c
+        };
+        let mut a = AddressSpace::new(PageTable::new(&mut w.mm).unwrap());
+        a.set_owner_fresh(11);
+        a.map_region(&mut w.vmos, BASE, 6, c2, 0, Perms::RW)
+            .unwrap();
+        let (j, o) = (w.job, w.other);
+        let job_of = move |x: u64| Some(if x == 11 { o } else { j });
+        assert!(
+            !w.vmos.maps_other_job_plain(w.id.id, (1, 5), w.job, &job_of),
+            "snapshot {snapshot}: a stranger's mapping of a copy of a copy holds nothing off"
+        );
+        w.set_content(PAGE + 10).unwrap();
+        let r = a.handle_fault(
+            &mut w.mm,
+            &mut w.vmos,
+            &mut w.jobs,
+            BASE + 3 * PAGE,
+            Access::Read,
+        );
+        assert_eq!(
+            r.map(|_| ()),
+            Err(FaultError::PastEnd),
+            "snapshot {snapshot}"
+        );
+    }
+}
+
+/// STR24 (review S4): a mapping of the VMO itself reads zeros past the end of a file's VMO (it is judged by the VMO's pages, as before), a page a store through it left past the end is dropped by the
+/// next cut (`cut_reach`), and what was stored past the end, in the last page or beyond, reads zeros after a growth.
+#[test]
+fn a_mapping_of_the_vmo_itself_is_not_judged_by_the_end_and_what_it_stores_past_it_is_cut() {
+    let mut w = world(false, 0, true);
+    w.put(0, &[5u8; 2 * PAGE as usize]);
+    let mut d = AddressSpace::new(PageTable::new(&mut w.mm).unwrap());
+    d.set_owner_fresh(7);
+    d.map_region(&mut w.vmos, BASE, PAGES, w.id, 0, Perms::RW)
+        .unwrap();
+    w.set_content(PAGE + 10).unwrap();
+    // (a mapping of the VMO itself: not a File's, so a page past the end is zeros, and a store makes it)
+    for p in [4u64, 9] {
+        let r = d.handle_fault(
+            &mut w.mm,
+            &mut w.vmos,
+            &mut w.jobs,
+            BASE + p * PAGE,
+            Access::Write,
+        );
+        assert_eq!(r.map(|_| ()), Ok(()), "page {p} of the VMO itself");
+    }
+    // (the stores themselves, at the level of a kernel copy: bytes past the end in the last page and in a page past it)
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, w.id.id, PAGE + 100, &[0xAB; 50])
+        .unwrap();
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, w.id.id, 4 * PAGE + 7, &[0xCD; 20])
+        .unwrap();
+    assert!(w.held() >= 3, "pages past the end are held: {}", w.held());
+    // the next cut takes every one of them (the range reaches the last page the VMO holds)
+    w.set_content(PAGE - 5).unwrap();
+    assert_eq!(w.held(), 1, "nothing is held past the new end");
+    w.set_content(8 * PAGE).unwrap();
+    assert_eq!(
+        w.read(PAGE - 5, 5 * PAGE as usize)[..],
+        vec![0u8; 5 * PAGE as usize][..]
+    );
+    assert_eq!(w.read(4 * PAGE, 64), vec![0u8; 64]);
 }

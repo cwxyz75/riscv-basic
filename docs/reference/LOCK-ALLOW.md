@@ -48,6 +48,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 - **`VMO_READ_ASYNC` has `SLOTGROW` and `SLOTLIST` rows from the call's first run (AVR2)**: it makes an object (the read request) and so takes a slot from the hart's cache, which refills from the shared list and grows the table by a chunk when the list is empty (the same take `VMO_CREATE` makes; seen in the targeted four-hart boot of the request tests: 156 takes of each in 10,352 entries, where the quota test made 10,000 requests). `exception 1`, as every creating call's; the call takes no other covered lock.
 - **`PROCESS_CLONE_REGION` had no `SLOTGROW` and `SLOTLIST` rows** (the combined epic libc-limits' gate, run 49976775856, smoke a: 1 take of each in 2,906 entries of the path; `klock::slotpool::grow_one`). A grow-down stack's clone makes a RESERVE VMO for the gap below the cloned part (`ksys::proc::clone_do`, `clone_grown`, `clone_fresh_reserve`, then `vmofam::new_family`, `Famtab::reserve`, `SlotPool::take`; KLIM4, #1141): a new family takes a tag from the hart's cache, and a refill that finds the shared list empty grows the table by a chunk, so the growth lands on whichever creating call asks when the table is full (the SNAPSHOT child itself is made in its source's family and takes no tag). By the rule above, rows were owed from KLIM4 on: a take the code already made and no run had reached, `exception 1`. The epic did not add it: `klock/src/slotpool.rs`, `clone_fresh_reserve` and `clone_source` are unchanged (its changes in `ksys/src/proc.rs` are the table rounds of T372, and one RETRY check at the top of `clone_do` that returns before anything is created; its only change in `klock` is one line of `aslock.rs`).
 - **`FILE_CREATE` had no `SLOTGROW` and `SLOTLIST` rows** (STR10 part 2a, the one-hart boot of the slice that holds `a_read_only_open_cannot_write`: 1 take of each in 2 entries of the path; `klock::slotpool::grow_one`). `fsd` makes a File for each lender it keeps (`file_create` of the file's maker, STR17's shape, as `memfsd` does); a File is an object, so the call takes a slot from the hart's cache, whose refill finds the shared list empty when the table is full and grows it by a chunk (the same take `VMO_CREATE` and every other creating call makes). By the rule above, rows were owed from STR17 on: a take the code already made and no run had reached (`memfsd`'s lenders are made at the first open of a file, in boots whose tables had room), `exception 1`. `klock/src/slotpool.rs` and `ksys` are unchanged by STR10.
+- **`STREAM_CREATE`, `FILE_COPY` and `VMO_CREATE_MAKER` had no `SLOTGROW` and `SLOTLIST` rows** (STR24, found by the one-hart boot of the slice that holds `a_cut_under_a_forked_private_mapping`: `STREAM_CREATE`, 1 take of each in 4 entries of the path; `klock::slotpool::grow_one`; the other two are the same take by the same rule, `FILE_COPY` making a File and `VMO_CREATE_MAKER` an object, and no run had reached them). A stream, a File and a maker are objects, so each call takes a slot from the hart's cache, whose refill grows the shared list by a chunk when the table is full (the take `VMO_CREATE` and every other creating call makes), `exception 1`. Nothing in STR24 adds the take; `klock/src/slotpool.rs` is unchanged.
 - **`switch_reap`** (a path of its own, `census::path::SWITCH_REAP`): the work a context switch does after it, on whichever thread resumed: `thread::switch_done` (the scheduler's home lookup, `home_of`, a lock-free read since TTB1) and `thread::reap_prev`, which frees the detached thread the hart replaced (`reap_if_dead`, `drop_reaped`, the drop of its `KThread`). Run 47968164690 of the epic PR #910 charged the reap to the path of the resumed thread (`KSTACK` on `PROCESS_CREATE`, `PROCESS_UNMAP` and `PROCESS_EXIT` in three jobs), so a take of the switch looked like a take of a system call. Its takes, by reading the code: `TT`, one shard's lock, only where a detached thread that has exited is removed (`reap_thread`: the check that asks whether there is one is an epoch read of the thread's record and takes none, TTB1, OD315 (8)); since MLK4 `Drop for KStack` gives the slot to the hart's cache and takes no `KSTACK` (a drain of a full cache is the refill column). The blocks it frees are small (a thread's table node and context are under the heap's 2048-byte slab limit, `slab::MAX_SMALL`: `KERNEL_THREAD_BYTES` is 1024 for both), so they go to the hart's magazine and `HEAP` and `PALLOC` are taken only in a drain, which is the refill column. The `TT` row stays as the reap's own take (OD315 (8)); the `KSTACK` row went with `MLK4`.
 - **`call_tail_drain`** (**deleted in OMM4**: the drain and the notices are the memory worker's, below; the record of the path follows) (a path of its own, `census::path::CALL_TAIL_DRAIN`): the deferred work at the tail of a call or fault, which is other calls' work run on whichever call is current: since ODV1 only the memory's, in `calls::cow_sync` `drain_dying` (the pages of VMOs that other calls closed, `vmofam::drain_step`) and `send_notices` (the pagers' dirty hints). `copy_sync` is the thread's own copies and stays on the call's path. Run 47968164690 (the epic PR #910) found these takes on call paths (`IOMMU` and `AIA` on `VMO_READ`, `VMOSTORE` on `JOB_CREATE`; the `VMOSTORE` takes on `IODOMAIN_GRANT_VECTOR` are the call's own, below). Rows by class, with the site: `OBJ0` (gone with ODV3: `Kenv`'s sections in `iommu.rs` run over the call's context, `user::DevCx`, and take the caller's table and each object's own lock), `AIA` (`Kenv::irq`, `irq_iommu`: `aia::with_irq`), `IOMMU` (`Kenv::locked`, `LazyIommu`, the `STATE.lock()` that ends `drain`), `VMOSTORE` (`Kenv::obj`, `mem`: `vmofam::Session::call`; `vmofam::drain_step`'s `STORE.lock()`), `FRAME` (`Kenv::frame`, `iommu`, the sessions' tails: its rows went with MLK1, which made the frame operations a lock-free view, `kmem::frame_ops`), `HEAP` (`heap::at_jobs` under every `kmem::jobs` and `heap::at_section_end` at a session's end: since LGS2, OD341, neither takes `HEAP`, `debug_stat` 354; the rows went with `MLK4`), `PALLOC` (the frames those and the drain give back: `kmem::set_heap_drawn`, `frame_free_sole`), and `TT` (`thread::pick_next`: a switch inside the drain, at the end of the outermost `bkl::section` of a legacy call or at `Kenv::relax`'s `irq::window`). `HEAP`, `PALLOC` and `TT` were seen by a local one-hart kernel-only boot of this change (150, 625 and 46 takes on 237 entries) before the rows were written; the rest are from reading the code, as the epic's first list was not (so they are the first to prune in LA7). They go with OD326 (the drain under `OBJ0`) or the class's item. The take pre-dates the epic (IOMMU6, IOMMU7).
 - **`device_worker`** (a path of its own, `census::path::DEVICE_WORKER`, the kernel thread `device_worker` of `kernel/src/deferred.rs`; ODV1, obj0-registry, OD337 (2)): the work the device-domain side leaves for nobody to wait for, run on a kernel thread of its own instead of on the tail of whichever call is current: the destructions a handle close or a teardown began (steps 2 to 4 of IOMMU-SPEC 6.3), the moves a hart's evacuation began, the revokes a close began and the charges of freed vectors (`iommu::device_unit`, in units: 4 domains, 64 moves, 16 revokes). It takes `AIA` (`aia::with_irq`: the vector table), `IOMMU` (the store and the registers) and the frame and ledger gates inside them, and **never `OBJ0`** (its `IrqCtx` has no objects; TERMINATED is raised through the object slots' view, one take of the object's own lock). It replaces the rows of `AIA` and `IOMMU` on `call_tail_drain` (exception 3, as `iodomain_create` and the other device calls: an IOMMU's command queue). The memory worker (`memory_worker`) has its `VMOSTORE` row since OMM4 (below); the teardown worker (`teardown_worker`, OLF3) has its path and thread and no rows yet.
@@ -198,6 +199,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | SLOTGROW | `CHANNEL_CREATE` | exception 1 |
 | SLOTGROW | `EVENT_CREATE` | exception 1 |
 | SLOTGROW | `EXCEPTION_RESUME` | exception 1 |
+| SLOTGROW | `FILE_COPY` | exception 1 |
 | SLOTGROW | `FILE_CREATE` | exception 1 |
 | SLOTGROW | `INTERRUPT_CREATE` | exception 1 |
 | SLOTGROW | `IODOMAIN_CREATE` | exception 1 |
@@ -219,11 +221,13 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | SLOTGROW | `RESOURCE_DTB` | exception 1 |
 | SLOTGROW | `RESOURCE_SWAP` | exception 1 |
 | SLOTGROW | `SOCKET_CREATE` | exception 1 |
+| SLOTGROW | `STREAM_CREATE` | exception 1 |
 | SLOTGROW | `THREAD_SPAWN` | exception 1 |
 | SLOTGROW | `TIMER_CREATE` | exception 1 |
 | SLOTGROW | `VMO_CREATE` | exception 1 |
 | SLOTGROW | `VMO_CREATE_CHILD` | exception 1 |
 | SLOTGROW | `VMO_CREATE_DMA_IN` | exception 1 |
+| SLOTGROW | `VMO_CREATE_MAKER` | exception 1 |
 | SLOTGROW | `VMO_CREATE_PHYSICAL` | exception 1 |
 | SLOTGROW | `VMO_READ_ASYNC` | exception 1 |
 | SLOTGROW | `boot` | exception 1 |
@@ -249,6 +253,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | SLOTLIST | `CHANNEL_CREATE` | exception 1 |
 | SLOTLIST | `EVENT_CREATE` | exception 1 |
 | SLOTLIST | `EXCEPTION_RESUME` | exception 1 |
+| SLOTLIST | `FILE_COPY` | exception 1 |
 | SLOTLIST | `FILE_CREATE` | exception 1 |
 | SLOTLIST | `INTERRUPT_CREATE` | exception 1 |
 | SLOTLIST | `IODOMAIN_CREATE` | exception 1 |
@@ -270,11 +275,13 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | SLOTLIST | `RESOURCE_DTB` | exception 1 |
 | SLOTLIST | `RESOURCE_SWAP` | exception 1 |
 | SLOTLIST | `SOCKET_CREATE` | exception 1 |
+| SLOTLIST | `STREAM_CREATE` | exception 1 |
 | SLOTLIST | `THREAD_SPAWN` | exception 1 |
 | SLOTLIST | `TIMER_CREATE` | exception 1 |
 | SLOTLIST | `VMO_CREATE` | exception 1 |
 | SLOTLIST | `VMO_CREATE_CHILD` | exception 1 |
 | SLOTLIST | `VMO_CREATE_DMA_IN` | exception 1 |
+| SLOTLIST | `VMO_CREATE_MAKER` | exception 1 |
 | SLOTLIST | `VMO_CREATE_PHYSICAL` | exception 1 |
 | SLOTLIST | `VMO_READ_ASYNC` | exception 1 |
 | SLOTLIST | `boot` | exception 1 |

@@ -1410,6 +1410,8 @@ const FB_PAGER: u8 = 1;
 const FB_FILED: u8 = 2;
 /// `Vmo::fbits`: the VMO has a pager or a File has been made from it: the climb notes the first such node.
 const FB_NOTED: u8 = 4;
+/// A private copy of a File (`file_copy`), or a SNAPSHOT of one (STR24): a node whose mappings were made through a File, whether or not the copy is counted in its file (a copy of a copy is not).
+const FB_COPY: u8 = 8;
 
 /// `Vmo::walk`: the source of a `pager_supply` under way (T305 B): its pages are holes between the supply's phases, which run in two families'
 /// sections with the family's lock let go between them, so a `commit` is refused (`Busy`) until `supply_end`; and since T335 slice C the walk that
@@ -2686,7 +2688,7 @@ impl StrangerKey {
     /// Does mapping `m` of node `v` count for this look, with the window `lo .. hi` of the node?
     #[inline(never)]
     fn counts(&self, m: &MapRef, v: &Vmo, (lo, hi): (u64, u64)) -> bool {
-        m.shows(lo, hi) && !(self.plain && (m.viewed() || v.out_file.is_some()))
+        m.shows(lo, hi) && !(self.plain && (m.viewed() || v.fbits & FB_COPY != 0))
     }
 }
 
@@ -5953,7 +5955,7 @@ impl Vmos {
     /// The access is through a File: a mapping made through one (`viewed`, the fault's region) or one of a private copy of a File or of a SNAPSHOT of one (the node it began at has an `out_file`).
     #[inline(never)]
     fn through_file(&self, (viewed, start): (bool, u64)) -> bool {
-        viewed || self.vmo(start).is_some_and(|v| v.out_file.is_some())
+        viewed || self.vmo(start).is_some_and(|v| v.fbits & FB_COPY != 0)
     }
 
     /// STR3, STR24: did the climb end at a page of a file's VMO that is at or past the end of the file, whatever it found there (nothing, a hole, a frame left past the end by a cut)?
@@ -5980,7 +5982,14 @@ impl Vmos {
 
     /// The first page that holds no content of VMO `id` (`Vmo::file_end`: the VMO's size in pages for one with no content size), `None` if the VMO is gone.
     pub fn file_end_pages(&self, id: u64) -> Option<u64> {
-        self.vmo(id).map(Vmo::file_end)
+        // (STR24: calls on a VMO handle are as before for a filed VMO a pager did not make: its pages are its range, not its content; only a pager's file ends at its content)
+        self.vmo(id).map(|v| {
+            if v.is_file_pager() {
+                v.file_end()
+            } else {
+                v.pages
+            }
+        })
     }
 
     /// Is VMO `id` a file VMO a pager made (`pager_create_vmo` with `FILE`)?

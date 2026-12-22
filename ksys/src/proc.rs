@@ -3732,7 +3732,7 @@ fn child_publish<M: PhysMem, X: Machine>(
         objs,
         obj,
         (id, child, first, pages),
-        (mode, viewed),
+        (mode, viewed, file),
     )?;
     mem.end();
     let handle = ipc::object_publish(objs, caller.held_mut(), obj, rights);
@@ -3770,7 +3770,7 @@ fn child_attach_in<M: PhysMem>(
     objs: &mut Kobjs,
     obj: kcore::object::ObjId,
     (id, child, first, pages): (kcore::aspace::VmoRef, kcore::aspace::VmoRef, u64, u64),
-    (mode, viewed): (kcore::aspace::ChildMode, Option<bool>),
+    (mode, viewed, file): (kcore::aspace::ChildMode, Option<bool>, bool),
 ) -> Result<(), Status> {
     let f = mem.fam(id);
     if mode == kcore::aspace::ChildMode::Snapshot {
@@ -3816,6 +3816,10 @@ fn child_attach_in<M: PhysMem>(
             | kcore::aspace::VmoError::Granted
             | kcore::aspace::VmoError::Unclean => Status::BadState,
         });
+    }
+    if file {
+        // (STR24: a private copy of a File, counted or not: a copy of a copy is no holder of the file's count, and its mappings are made through a File all the same)
+        f.vmos.file_copy_mark(child.id);
     }
     if mode == kcore::aspace::ChildMode::Snapshot {
         f.vmos.snapshot_fence(id.id, child.id);

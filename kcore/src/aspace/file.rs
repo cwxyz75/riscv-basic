@@ -1622,10 +1622,24 @@ impl Vmos {
         self.file_out_add(source, Hold { exec, write: false })
     }
 
+    /// `child` is a private copy of a File (`file_copy`): its mappings were made through a File whatever the count says (STR24). Set once, in the hold that attaches it, never cleared.
+    pub fn file_copy_mark(&mut self, child: u64) {
+        if let Some(mut c) = Self::vmo_in(&mut self.slots, child) {
+            c.fbits |= super::FB_COPY;
+        }
+    }
+
     /// A SNAPSHOT `child` of `source` was attached (T390): if `source` is counted in a file (a private copy made from a view, or a SNAPSHOT of one), the child shows the file's pages
     /// too, so it is counted in the same file with the same EXECUTE bit, in the hold that attaches it. No walk, no lock, no allocation: the copy names its file. A merge of the hidden
     /// node counts nothing and changes no count.
     pub(super) fn snapshot_outside(&mut self, child: u64, source: u64) {
+        // (STR24: a SNAPSHOT of a copy of a File is a copy, counted or not)
+        if self
+            .vmo(source)
+            .is_some_and(|v| v.fbits & super::FB_COPY != 0)
+        {
+            self.file_copy_mark(child);
+        }
         let Some((file, exec)) = self
             .vmo(source)
             .and_then(|v| v.out_file.map(|f| (f, v.out_exec)))

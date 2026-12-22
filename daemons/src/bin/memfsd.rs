@@ -53,6 +53,7 @@ struct SysVmos {
     port: u64,
 }
 
+/// (STR24: every refusal of the kernel is `NoMemory` to the store. The one that was `Busy`, a cut under a mapping, is no more: a cut is refused (BAD_STATE) only for a stranger's mapping of the VMO itself, which nobody is handed for a file, and memfs relies on the kernel's cut taking the pages of a VMO a File was made from: memfsd makes the lender, a File, in the open that makes the VMO)
 fn store_status(_status: i32) -> StoreError {
     StoreError::NoMemory
 }
