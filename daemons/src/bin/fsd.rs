@@ -1155,7 +1155,10 @@ impl Volume {
         ) {
             Ok(()) => {
                 self.changed();
-                self.retry_let_go(node);
+                // (not inside a cut: the let-go would close the file's VMO and node under the call that is cutting it; the next writeback that succeeds for it tries again)
+                if serve {
+                    self.retry_let_go(node);
+                }
                 0
             }
             Err(e) => op_status(e),

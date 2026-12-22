@@ -159,6 +159,13 @@ impl Grants {
     pub fn held(&self) -> usize {
         self.held.len()
     }
+    /// The first page of each request held, with its file.
+    pub fn held_pages(&self) -> Vec<(NodeId, u64)> {
+        self.held
+            .iter()
+            .map(|h| (h.node, h.offset / PAGE))
+            .collect()
+    }
     /// Is a writeback pass under way?
     pub fn writing(&self) -> bool {
         self.writing
@@ -442,6 +449,7 @@ impl Grants {
         let end = first + asked;
         let mut at = first;
         let mut refused = false;
+        let mut last = status::BUDGET;
         let mut granted = 0;
         for (a, b) in self.held_ranges(node, first, asked) {
             if at < a {
@@ -450,12 +458,19 @@ impl Grants {
                 p.fail_grant(node, at, a - at, status::BUDGET);
             }
             self.stats.over_budget_for_a_fault += 1;
-            if let Answer::Granted(n) = self.grant(p, cache, fs, wall, node, a, b - a, b - a) {
-                granted += n;
+            match self.grant(p, cache, fs, wall, node, a, b - a, b - a) {
+                // (`grant` drops the held requests of the pages it granted; the rest of the range, if the volume had room for part of it, stays held: a fault is not refused, and it is served
+                // when the writeback ends)
+                Answer::Granted(n) => granted += n,
+                Answer::Refused(st) => {
+                    // (refused for space: `grant` failed the range, the faults in it with it, and their requests are no longer wanted)
+                    self.held
+                        .retain(|h| h.node != node || h.offset / PAGE >= b || h.offset / PAGE < a);
+                    refused = true;
+                    last = st;
+                }
+                Answer::Held => {}
             }
-            // (granted, or refused for space and the fault failed with it: the request is answered either way)
-            self.held
-                .retain(|h| h.node != node || h.offset / PAGE >= b || h.offset / PAGE < a);
             at = b;
         }
         if at < end {
@@ -464,14 +479,15 @@ impl Grants {
             p.fail_grant(node, at, end - at, status::BUDGET);
         }
         if refused {
-            Answer::Refused(status::BUDGET)
+            Answer::Refused(last)
         } else {
             Answer::Granted(granted)
         }
     }
 
     /// Write back the taken-back records of `node` whose window meets `first..first + count`, before a grant is made there: a record's writeback writes the whole of its window, and the pages of
-    /// the new grant would be dirty in it beyond its (smaller) promise.
+    /// the new grant would be dirty in it beyond its (smaller) promise. **Its bound:** a grant is at most 256 pages, so it meets at most five records of 64 (and a few of smaller ones), and each is one
+    /// transaction: up to about five transactions are made before the request is answered. It is done for correctness, not for room, and only for the file the request is for.
     #[allow(clippy::too_many_arguments)]
     fn settle<P: Pages, D: Device>(
         &mut self,
@@ -490,13 +506,18 @@ impl Grants {
             }) else {
                 return Ok(());
             };
-            if let Step::Failed(..) = self.write_record_at(p, cache, fs, node, i, wall) {
-                return Err(status::NO_SPACE);
+            if let Step::Failed(_, e) = self.write_record_at(p, cache, fs, node, i, wall) {
+                // (the kernel's own refusal passes through; the file system's, a full volume or a device that failed, is NO_SPACE: the kernel has no status for the device, and the writer is refused its grant either way)
+                return Err(match e {
+                    OpError::Pager(error) => error.0,
+                    OpError::Fs(_) => status::NO_SPACE,
+                });
             }
         }
     }
 
-    /// A promise for up to `c` pages of which `need` are asked for: the largest that a plain reservation gives (`c`, `c / 2`, ... one page); if that is fewer than `need`, room is made once for `need` (spares
+    /// A promise for up to `c` pages of which `need` are asked for (**own-only room**, for the pages beyond `need`: at most the writer's own full records, one transaction each, the records of one file, which
+    /// the loop in `promise` walks once; no other file is touched): the largest that a plain reservation gives (`c`, `c / 2`, ... one page); if that is fewer than `need`, room is made once for `need` (spares
     /// taken back, the oldest records written, one commit) and, if even that fails, what a plain reservation gives is all there is (`heavy_failed` is then set, and the rest of the grant makes no more room).
     #[allow(clippy::too_many_arguments)]
     fn reserve_for<P: Pages, D: Device>(
@@ -689,10 +710,11 @@ impl Grants {
             };
             let mut at = None;
             for (i, r) in recs.iter().enumerate() {
-                let dirty = p
-                    .dirty(node, r.first, r.pages)
-                    .is_ok_and(|l| !l.runs.is_empty());
-                if dirty {
+                // (an error is not a clean record: the kernel call can fail for more than a VMO that is gone (a refused query), and a record whose state is not known is neither written nor dropped)
+                let Ok(l) = p.dirty(node, r.first, r.pages) else {
+                    continue;
+                };
+                if !l.runs.is_empty() {
                     at = Some(i);
                     break;
                 }
@@ -715,6 +737,10 @@ impl Grants {
                 continue;
             }
             let r = recs.remove(i);
+            debug_assert!(
+                r.counted <= self.total,
+                "a record counts more than the total"
+            );
             self.total -= r.counted.min(self.total);
             if let Some(pr) = r.promise {
                 let _ = fs.release_promise(pr);
@@ -794,6 +820,10 @@ impl Grants {
         }
         let Some(promise) = rec.promise.take() else {
             let r = recs.remove(i);
+            debug_assert!(
+                r.counted <= self.total,
+                "a record counts more than the total"
+            );
             self.total -= r.counted.min(self.total);
             if recs.is_empty() {
                 self.files.remove(&node);
@@ -808,6 +838,10 @@ impl Grants {
                 if let Some(recs) = recs {
                     if i < recs.len() {
                         let r = recs.remove(i);
+                        debug_assert!(
+                            r.counted <= self.total,
+                            "a record counts more than the total"
+                        );
                         self.total -= r.counted.min(self.total);
                     }
                     if recs.is_empty() {
@@ -895,6 +929,10 @@ impl Grants {
     pub fn forget<D: Device>(&mut self, fs: &mut Fs<D>, node: NodeId) {
         if let Some(recs) = self.files.remove(&node) {
             for r in recs {
+                debug_assert!(
+                    r.counted <= self.total,
+                    "a record counts more than the total"
+                );
                 self.total -= r.counted.min(self.total);
                 if let Some(pr) = r.promise {
                     let _ = fs.release_promise(pr);

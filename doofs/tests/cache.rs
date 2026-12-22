@@ -9,7 +9,7 @@ use doofs::cache::{
     PAGE, PENDING,
 };
 use doofs::grants::{status, Answer, Grants, Step};
-use doofs::{Fs, NodeId, ROOT};
+use doofs::{Fs, NodeId, Reservation, ROOT};
 use fsfmt::{mkfs, mount, MemDevice};
 use memfs::Limits;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1477,8 +1477,8 @@ fn a_taken_back_record_with_no_dirty_page_is_dropped_with_its_promise() {
 
 /// S5: a random run of writes, faults, passes (whole and part), single-file writebacks and cuts over three files and a small budget (so that the spare grants are taken back, records shrink and new grants land in
 /// the windows of shrunk ones), checking after every operation that the count of pages that may be dirty covers every page the kernel holds granted or dirty, that no record was ever written beyond its promise
-/// (no step fails: there is room on the volume), and, when everything is written, that the count, the promises, the list of files and the held faults are all empty. It found, on the first version, the two
-/// records that were never written (B1) and the ones never dropped (S1).
+/// (no step fails: there is room on the volume), that no failed grant covers the page a fault is held for, and, when everything is written, that the count, the promises, the list of files and the held faults are
+/// all empty. It finds the records that were never written (B1: it fails without `settle`); the records never dropped (S1) have a test of their own, which this one does not replace.
 #[test]
 fn a_random_run_keeps_the_count_the_promises_and_the_writeback_whole() {
     for seed in 1..=40u64 {
@@ -1494,6 +1494,7 @@ fn a_random_run_keeps_the_count_the_promises_and_the_writeback_whole() {
         let ids: Vec<NodeId> = (0..3)
             .map(|i| open_file(&mut c, &mut k, &mut f, &format!("f{i}")))
             .collect();
+        let seen = std::cell::RefCell::new((0usize, Vec::<(NodeId, u64)>::new()));
         let check = |g: &Grants, k: &Kernel, what: &str| {
             let covered: u64 = ids
                 .iter()
@@ -1514,6 +1515,17 @@ fn a_random_run_keeps_the_count_the_promises_and_the_writeback_whole() {
                 "seed {seed}, {what}: the count {} does not cover {covered} granted or dirty pages",
                 g.dirty_pages()
             );
+            // no refusal of the kernel covers a page a fault was held for before the operation
+            let mut seen = seen.borrow_mut();
+            for &(node, page) in &seen.1 {
+                assert!(
+                    k.grant_failures[seen.0..]
+                        .iter()
+                        .all(|&(n, at, count, _)| n != node || page < at || page >= at + count),
+                    "seed {seed}, {what}: a failed grant covers the page {page} a fault is held for"
+                );
+            }
+            *seen = (k.grant_failures.len(), g.held_pages());
         };
         for step in 0..300 {
             let id = ids[next(3) as usize];
@@ -1762,4 +1774,70 @@ fn a_call_is_refused_at_once_while_a_fault_is_held_for_another_key() {
             .all(|x| x.1 + x.2 <= 130 || x.1 > 130),
         "and nothing was failed on its page"
     );
+}
+
+// ------------------------------------------------------------------------------------------------ the re-review of the fix
+
+/// S-a: two held faults on neighbouring pages are one range for a call that meets them; on a nearly full volume the grant of the range may be a part of it, and the fault the part does not cover stays
+/// held (it is neither dropped from the queue nor failed): it is granted when the writeback ends.
+#[test]
+fn a_partial_grant_for_two_merged_held_faults_leaves_the_second_held() {
+    let mut f = fs(2000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    let id = open_file(&mut c, &mut k, &mut f, "a");
+    let page = vec![1u8; PAGE as usize];
+    for p in 0..128u64 {
+        app_write(&mut g, &mut k, &mut c, &mut f, id, p * PAGE, &page).unwrap();
+    }
+    // no writeback can make room (every one fails), and the blocks are drawn until a promise of two pages fails and one of a page fits (a promise of a page is 53 blocks here, of two 61)
+    k.refuse_reads = true;
+    let mut drawn: Vec<Reservation> = Vec::new();
+    while let Ok(r) = f.reserve_pages(2) {
+        drawn.push(r);
+    }
+    // (what is left is under 61: each exchange of a promise of two pages for one of a page leaves 8 more, until one page fits and two do not)
+    for _ in 0..100 {
+        if let Ok(one) = f.reserve_pages(1) {
+            f.release_promise(one).unwrap();
+            break;
+        }
+        f.release_promise(drawn.remove(0)).unwrap();
+        drawn.push(f.reserve_pages(1).unwrap());
+    }
+    assert!(f.reserve_pages(2).is_err());
+    let probe = f
+        .reserve_pages(1)
+        .expect("one page still fits when two do not");
+    f.release_promise(probe).unwrap();
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, 0, id, 130 * PAGE, PAGE, true),
+        Answer::Held
+    );
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, 0, id, 131 * PAGE, PAGE, true),
+        Answer::Held
+    );
+    assert_eq!(g.held(), 2);
+    let r = g.request(&mut k, &mut c, &mut f, 0, id, 128 * PAGE, 5 * PAGE, false);
+    assert_eq!(
+        r,
+        Answer::Refused(status::BUDGET),
+        "the pages no fault waits on are refused"
+    );
+    let granted = &k.vmos[&id].granted;
+    assert!(
+        granted.contains(&130) && !granted.contains(&131),
+        "{granted:?}"
+    );
+    assert_eq!(g.held(), 1, "the fault of page 131 is still held");
+    for &(n, at, count, _) in &k.grant_failures {
+        assert!(
+            n != id || at + count <= 131 || at > 131,
+            "a failure of {at}..{} covers the held fault",
+            at + count
+        );
+    }
+    for d in drawn {
+        f.release_promise(d).unwrap();
+    }
 }
