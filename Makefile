@@ -255,6 +255,7 @@ os-models-pager-swap:
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-trap-transit-keeps-grant was not caught by trap_concurrency (loom)' cargo test -p kcore --release --features fault-trap-transit-keeps-grant --test trap_concurrency --target-dir target/neg-loom
 	@scripts/neg_control.sh 'fault-pager-range-from-first was not caught by pager_index' cargo test -p kcore --release --features fault-pager-range-from-first --test pager_index --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-pager-no-handover was not caught by pager_index' cargo test -p kcore --release --features fault-pager-no-handover --test pager_index --target-dir target/neg-host
+	@scripts/neg_control.sh 'fault-pager-no-resend was not caught by pager_grant_word' cargo test -p kcore --release --features fault-pager-no-resend --test pager_grant_word --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-pager-no-flush-after-read was not caught by pager_events' cargo test -p ksys --features fault-pager-no-flush-after-read --test pager_events --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-pager-no-again was not caught by pager_events' cargo test -p ksys --features fault-pager-no-again --test pager_events --target-dir target/neg-host
 	@scripts/neg_control.sh 'fault-pager-refused-sticky was not caught by pager_events' cargo test -p ksys --features fault-pager-refused-sticky --test pager_events --target-dir target/neg-host

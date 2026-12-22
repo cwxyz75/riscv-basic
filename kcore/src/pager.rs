@@ -94,7 +94,8 @@ pub enum Field {
     /// The list of the entries whose request is unsent, first come first: the next and the previous entry (an entry whose request is unsent only).
     UNext,
     UPrev,
-    /// 1: a red tree node.
+    /// An entry's flags (a tree node's): bit 0 is 1 for a red node; [`CALL_WAITS`] and [`SENT_AS_FAULT`] say what the fifth word of its GRANT request is (STR10). They share the word so that a record stays
+    /// as small as it was (KT13: a pager wait's frame), and a hand-over of the entry (`tree_replace`) carries them with the colour.
     Red,
     /// 1: this waiter is its page's entry, the node in the tree.
     InTree,
@@ -104,6 +105,13 @@ pub enum Field {
 
 /// The number of [`Field`]s.
 pub const FIELDS: usize = 10;
+
+/// [`Field::Red`] bit: a call (a stream write, not a fault) waits on this key, now or since the entry was made. Sticky for as long as the entry lives: a request that says "a call waits" for a key a call has left is
+/// the safe side (the server answers a call's request at once).
+pub const CALL_WAITS: usize = 2;
+/// [`Field::Red`] bit: the request last written (or being written) for this key said fault (its fifth word was 1). A call that joins a key with this bit set makes the entry's request unsent again, so that the server
+/// sees a second request with 0: a server that leaves a fault's request while it makes room must not leave the one a kernel call waits on (OD451).
+pub const SENT_AS_FAULT: usize = 4;
 
 /// One waiting thread's record: on its own stack for the length of its wait (`pager_wait`), linked into its pager's index and unlinked only under the
 /// pager's `OBJ`, and never freed while linked (the waiter's exit always unlinks it, or finds it unlinked by an ender: its result is set). The index's words
@@ -518,12 +526,13 @@ fn key_of<W: Waiters + ?Sized>(w: &W, id: usize) -> Key {
 }
 
 fn red<W: Waiters + ?Sized>(w: &W, id: usize) -> bool {
-    id != 0 && w.get(id, Field::Red) != 0
+    id != 0 && w.get(id, Field::Red) & 1 != 0
 }
 
 fn set_red<W: Waiters + ?Sized>(w: &mut W, id: usize, on: bool) {
     if id != 0 {
-        w.set(id, Field::Red, usize::from(on));
+        let flags = w.get(id, Field::Red) & !1;
+        w.set(id, Field::Red, flags | usize::from(on));
     }
 }
 
@@ -857,6 +866,21 @@ pub fn link<W: Waiters + ?Sized>(w: &mut W, id: usize) -> bool {
             w.set(id, Field::RingPrev, tail);
             w.set(id, Field::RingNext, cur);
             w.set(cur, Field::RingPrev, id);
+            // (a call joins a key: the word of its request says so; one already written as a fault's is written again, so the server sees a call waiting)
+            if !w.fault(id) {
+                let c = w.get(cur, Field::Red);
+                if c & CALL_WAITS == 0 {
+                    w.set(cur, Field::Red, c | CALL_WAITS);
+                }
+                // (written as a fault's: written again, now with 0. One on its way is written again when its writer is done: `claim_done`)
+                if c & SENT_AS_FAULT != 0
+                    && w.get(cur, Field::Req) == usize::from(REQ_NONE)
+                    && !cfg!(feature = "fault-pager-no-resend")
+                {
+                    w.set(cur, Field::Red, c & 1 | CALL_WAITS);
+                    unsent_push(w, cur, false);
+                }
+            }
             return false;
         }
         parent = cur;
@@ -951,6 +975,14 @@ pub fn claim<W: Waiters + ?Sized>(w: &mut W) -> Option<(VmoRef, u64)> {
         w.set(e, Field::Req, usize::from(REQ_SENDING));
         w.head_mut().sending = e;
         w.head_mut().claimed = true;
+        // (the request's fifth word: fault only while no call waits on the key, from the first waiter's own fault)
+        let c = w.get(e, Field::Red);
+        let fault = w.fault(e) && c & CALL_WAITS == 0;
+        w.set(
+            e,
+            Field::Red,
+            c & (1 | CALL_WAITS) | if fault { SENT_AS_FAULT } else { 0 },
+        );
     }
     Some((v, p))
 }
@@ -979,7 +1011,7 @@ pub fn sending_run<W: Waiters + ?Sized>(w: &W) -> u32 {
 /// Did a fault make the wait whose request [`claim`] took (STR26, item 5)? False with no claim held.
 pub fn sending_fault<W: Waiters + ?Sized>(w: &W) -> bool {
     let id = w.head().sending;
-    id != 0 && w.fault(id)
+    id != 0 && w.get(id, Field::Red) & SENT_AS_FAULT != 0
 }
 
 /// The best priority among the waiters linked now (AVR6, F3; [`PagerIndex::prios`]).
@@ -1023,6 +1055,14 @@ pub fn claim_done<W: Waiters + ?Sized>(w: &mut W, key: (VmoRef, u64), written: b
     }
     if written {
         w.set(s, Field::Req, usize::from(REQ_NONE));
+        // (a call joined the key while its request, written as a fault's, was on its way: it is written again, with 0)
+        let c = w.get(s, Field::Red);
+        if c & CALL_WAITS != 0 && c & SENT_AS_FAULT != 0 && !cfg!(feature = "fault-pager-no-resend")
+        {
+            w.set(s, Field::Red, c & 1 | CALL_WAITS);
+            unsent_push(w, s, false);
+            return true;
+        }
     } else {
         unsent_push(w, s, true);
     }
@@ -1346,6 +1386,8 @@ mod host {
         pub words: [usize; FIELDS],
         pub result: u32,
         pub linked: bool,
+        /// A fault's wait (see [`Waiters::fault`]).
+        pub fault: bool,
     }
 
     /// An arena of records and an index head, the host tests' [`Waiters`] (an oracle's world, and the model checks'): record `i` is named `i + 1`. It counts the
@@ -1370,8 +1412,16 @@ mod host {
                 words: [0; FIELDS],
                 result: 0,
                 linked: false,
+                fault: false,
             });
             self.recs.len()
+        }
+
+        /// A record as [`ArenaWaiters::make`] makes it, for a fault's wait.
+        pub fn make_fault(&mut self, tid: Tid, vmo: VmoRef, page: u64) -> usize {
+            let id = self.make(tid, vmo, page);
+            self.recs[id - 1].fault = true;
+            id
         }
 
         /// The result word of record `id`.
@@ -1428,6 +1478,10 @@ mod host {
             self.touch(id);
             let r = &self.recs[id - 1];
             (r.tid, r.vmo, r.page)
+        }
+        fn fault(&self, id: usize) -> bool {
+            self.touch(id);
+            self.recs[id - 1].fault
         }
         fn mark_linked(&mut self, id: usize, on: bool) {
             self.touch(id);
