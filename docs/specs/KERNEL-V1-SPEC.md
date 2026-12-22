@@ -1268,7 +1268,7 @@ It changes section 3.6. OD432 corrects OD391: signals need this one kernel chang
 
 7. **Checked by** (section 8): a reference model of the two counts under random suspends, resumes, interrupts, waits and wakes; the schedule explorers on a suspend, an interrupt and a wake that race at the head of a wait.
 
-## Amendment 2026-12-21 (eighth): a call never waits for room (OD451) — **user-approved**
+## Amendment 2026-12-21 (fifth): a call never waits for room (OD451) — **user-approved**
 
 **This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-21** ("Approve the drafts"), on the text in `docs/records/spec-drafts-2026-12-21-waits.md` (OD452). The approval covers that text and no other. An agent may not amend a spec without it.
 
