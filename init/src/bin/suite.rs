@@ -20364,45 +20364,6 @@ fn fsd_on(blk: u64) -> Result<(u64, Fs, u64), Detail> {
     Ok((p, Fs::new(mine), fj))
 }
 
-/// Send one `READ` of `len` bytes at 0 on a file connection, without waiting.
-fn send_read(ch: u64, txid: u32, len: usize) -> Outcome {
-    let req = proto::file::Request {
-        txid,
-        op: proto::file::op::READ,
-        flags: 0,
-        rights: 0,
-        a: 0,
-        b: len as u64,
-        payload: &[],
-    };
-    let bytes = req.encode().map_err(|_| msg_at(line!()))?;
-    ensure_eq!(
-        st(sys::channel_write(
-            ch,
-            bytes.as_ptr(),
-            bytes.len(),
-            core::ptr::null(),
-            0
-        )),
-        Some(S::Ok),
-        "send a read"
-    );
-    Ok(())
-}
-
-/// The reply to [`send_read`], which must be there within `ms` and hold `want`.
-fn expect_read(ch: u64, txid: u32, want: &[u8], ms: u64, what: &str) -> Outcome {
-    let w = sys::object_wait(ch, sig::READABLE, sys::clock_get() + ms);
-    ensure_eq!(st(w), Some(S::Ok), "{}", what);
-    let mut rb = alloc::vec![0u8; proto::file::MAX_MESSAGE];
-    let r = sys::channel_read(ch, rb.as_mut_ptr(), rb.len(), core::ptr::null_mut(), 0);
-    ensure_eq!(st(r), Some(S::Ok), "{}", what);
-    let reply = proto::file::decode_reply(&rb[..r.a1]).map_err(|_| msg_at(line!()))?;
-    ensure_eq!((reply.txid, reply.status), (txid, 0), "{}", what);
-    ensure!(reply.payload == want, "{what}: the file's bytes");
-    Ok(())
-}
-
 /// OD380: a side asleep on a ring is woken when the other process (here: the server's end of the channel) goes. The fake server
 /// takes a read from the ring, waits until the reader sleeps, and closes its channel.
 fn a_ring_wait_ends_when_the_peer_dies() -> Outcome {
@@ -20445,9 +20406,9 @@ impl Drop for FakeGuard {
     }
 }
 
-/// SIO3: a cache miss stalls only the request that needs the block. Client A reads a file `fsd` has not cached; the block server
-/// keeps that read. Client B reads a cached file a hundred times, and every one of its reads is answered while A's is still
-/// outstanding: by order, not by time (the 5 s bound only says that a reply did not come at all).
+/// SIO3: a cache miss stalls only the request that needs the block. Client A touches a page of a file whose blocks `fsd` has not cached (the page fault is the pager's request); the block server keeps
+/// that read. Client B's calls (a hundred `fstat`s of its own file, and a first page of it that it faulted before the hold) are all answered while A's touch is still outstanding: by order, not by time
+/// (the 5 s bound only says that a reply did not come at all).
 fn a_cache_miss_does_not_stall_other_clients() -> Outcome {
     let mut mem = fsfmt::MemDevice::new(1024);
     fsfmt::mkfs(&mut mem, FSD_UUID, "fake").map_err(|_| msg_at(line!()))?;
@@ -20475,16 +20436,22 @@ fn a_cache_miss_does_not_stall_other_clients() -> Outcome {
     let (fake, blk) = Fake::start(mem)?;
     let (p, mut root, fj) = fsd_on(blk)?;
     let guard = FakeGuard(p, fake.wake);
-    let a = root
+    let mut a = root
         .open(b"a", 0, prt::READ)
         .map_err(|e| msg_e(e, line!()))?;
-    let b = root
+    let mut b = root
         .open(b"b", 0, prt::READ)
         .map_err(|e| msg_e(e, line!()))?;
-    send_read(b.ch, 1, b_data.len())?;
-    expect_read(b.ch, 1, &b_data, 10_000, "B's first read")?;
+    let (av, _, _) = a.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    let (bv, _, _) = b.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    let (ma, mb) = (start_mapper(av)?, start_mapper(bv)?);
+    ensure_eq!(
+        mb.cmd(b'R', 5, 0)?,
+        Some(b_data[5]),
+        "B's first touch is served (the disk is not held yet)"
+    );
     FAKE_HOLD.store(true, Ordering::SeqCst);
-    send_read(a.ch, 2, a_data.len())?;
+    ma.cmd_send(b'R', 5, 0)?;
     let mut waited = 0;
     while FAKE_HELD.load(Ordering::SeqCst) == 0 {
         ensure!(waited < 10_000, "fsd asked the disk for A's file");
@@ -20492,23 +20459,28 @@ fn a_cache_miss_does_not_stall_other_clients() -> Outcome {
         waited += 1;
     }
     for i in 0..100 {
-        send_read(b.ch, 10 + i, b_data.len())?;
-        expect_read(
-            b.ch,
-            10 + i,
-            &b_data,
-            5_000,
-            "B's read did not complete while A's is outstanding",
-        )?;
+        let t0 = sys::clock_get();
+        let r = b.fstat();
+        ensure!(
+            r.is_ok() && sys::clock_get() < t0 + 5_000,
+            "B's call {i} did not complete while A's touch is outstanding: {:?}",
+            r.err()
+        );
     }
     ensure_eq!(
-        sys::object_signals(a.ch).a1 as u32 & sig::READABLE,
+        sys::object_signals(ma.ch).a1 as u32 & sig::READABLE,
         0,
-        "A's read is still outstanding"
+        "A's touch is still outstanding"
     );
     fake.release();
-    expect_read(a.ch, 2, &a_data, 10_000, "A's read, once the disk answers")?;
-    for h in [a.ch, b.ch, root.ch] {
+    ensure_eq!(
+        ma.answer(10_000)?,
+        Some(a_data[5]),
+        "A's touch, once the disk answers"
+    );
+    ma.end();
+    mb.end();
+    for h in [av, bv, a.ch, b.ch, root.ch] {
         sys::handle_close(h);
     }
     wait_ended(p, 10_000)?;
@@ -39902,6 +39874,12 @@ fn start_mapper(vmo: u64) -> Result<Mapper, Detail> {
 impl Mapper {
     /// One command (`b'R'` load, `b'W'` store): the answer, or `None` when the mapper was ended by the touch (a fault).
     fn cmd(&self, op: u8, offset: u64, value: u8) -> Result<Option<u8>, Detail> {
+        self.cmd_send(op, offset, value)?;
+        self.answer(3000)
+    }
+
+    /// Send a command and go on: the answer is [`Mapper::answer`]'s.
+    fn cmd_send(&self, op: u8, offset: u64, value: u8) -> Outcome {
         let mut c = [0u8; 10];
         c[0] = op;
         c[1..9].copy_from_slice(&offset.to_le_bytes());
@@ -39917,7 +39895,12 @@ impl Mapper {
             Some(S::Ok),
             "send the mapper a command"
         );
-        let until = sys::clock_get() + 3000;
+        Ok(())
+    }
+
+    /// The answer to the last command, waited for up to `ms`: the byte, or `None` when the mapper was ended by the touch (a fault).
+    fn answer(&self, ms: u64) -> Result<Option<u8>, Detail> {
+        let until = sys::clock_get() + ms;
         loop {
             let sigs = sys::object_signals(self.ch).a1 as u32;
             if sigs & sig::READABLE != 0 {

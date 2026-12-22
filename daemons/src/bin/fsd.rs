@@ -1422,8 +1422,12 @@ impl FileBackend for Volume {
         if !self.fs.device_mut().commit_point() {
             return Err(status::IO_ERROR);
         }
-        let st = self.flush_file(node);
-        let wb = if st != 0 { st } else { 0 };
+        // (the sync of a file is that file's pages and the commit; the sync of a directory, the root's included, is the volume's: every file that may be dirty, `Sync` of the protocol)
+        let wb = if matches!(self.fs.kind(node), Ok(Kind::File)) {
+            self.flush_file(node)
+        } else {
+            self.flush()
+        };
         match self.fs.commit() {
             Ok(()) => {
                 if wb == 0 && self.failing.is_empty() && self.grants.dirty_files() == 0 {
