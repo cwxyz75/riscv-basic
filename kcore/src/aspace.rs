@@ -5665,7 +5665,8 @@ impl Vmos {
     ) -> Option<ChainStep> {
         let mut next = at.page;
         if by_entry {
-            if at.pager.0 == 0 && v.fbits & FB_NOTED != 0 {
+            // (a pager's node is the one that is noted when the climb meets it, over a filed node below it: a File made of a child of a pager's VMO must still ask the pager)
+            if v.fbits & FB_NOTED != 0 && (at.pager.0 == 0 || v.pager.is_some()) {
                 at.pager = (at.node, at.page);
             }
             match v.committed.entry(at.page) {

@@ -872,9 +872,9 @@ impl Vmos {
         // (STR3: a write that ends past the length waits for a cut's drop of pages to end, by the fence wait, before it moves the length: a later slice of the cut would drop the pages it
         // wrote, or the cut's reader would see pages the cut has still to drop. A write inside the length waits for nothing)
         if end > content
-            && self
-                .vmo(id)
-                .is_some_and(|v| v.is_file_pager() && v.holder.range)
+            && self.vmo(id).is_some_and(|v| {
+                v.fbits & (super::FB_PAGER | super::FB_FILED) != 0 && v.holder.range
+            })
         {
             return Err(self.held_refused(id));
         }

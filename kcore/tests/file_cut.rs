@@ -9,7 +9,9 @@
 //! pages (`file_end` without `FB_FILED`): `a_touch_past_the_end...` and the model fail; (3) `cut_strangers` skipped (`cut_window` always `None`): `a_mapping_of_the_vmo_itself_by_a_stranger_binds_a_cut` fails.
 mod common;
 use common::{FakeMem, Rng, SEEDS};
-use kcore::aspace::{Access, AddressSpace, ChildMode, FaultError, FileAt, VmoError, VmoRef, Vmos};
+use kcore::aspace::{
+    Access, AddressSpace, ChildMode, FaultError, FileAt, Put, VmoError, VmoRef, Vmos,
+};
 use kcore::frame::FrameDb;
 use kcore::job::{JobId, Jobs, Limits, Resource};
 use kcore::pagetable::{PageTable, Perms};
@@ -429,4 +431,85 @@ fn a_file_cut_model() {
             );
         }
     }
+}
+
+/// STR24 (review): a stream write that grows the file while a cut's drop is under way (between its sections) is held off, for an ordinary file as for a pager's: it must not be acknowledged and then lose its bytes
+/// to the cut's later slices.
+#[test]
+fn a_growing_write_is_held_off_while_a_cut_runs() {
+    for reserve in [false, true] {
+        let mut w = world(reserve, 0, true);
+        w.put(0, &[7u8; 6 * PAGE as usize]);
+        let mut at = FileAt::NEW;
+        w.vmos
+            .set_content_size_step(&mut w.mm, &mut w.jobs, w.id.id, PAGE, 2, &mut at)
+            .unwrap();
+        assert!(
+            at.cut_range().is_some(),
+            "the cut's first section is done and its drop is still to run"
+        );
+        let mut wa = FileAt::NEW;
+        let r = w.vmos.file_write_step(
+            &mut w.mm,
+            &mut w.jobs,
+            w.id.id,
+            Put {
+                off: None,
+                data: &[9u8; 3 * PAGE as usize],
+                now: 3,
+                more: 0,
+            },
+            &mut wa,
+        );
+        assert!(
+            r.is_err(),
+            "reserve {reserve}: the write waits for the hold: {r:?}"
+        );
+        w.vmos
+            .file_cut_run(&mut w.mm, &mut w.jobs, w.id.id)
+            .unwrap();
+        assert_eq!(w.len(), PAGE);
+    }
+}
+
+/// STR24 (review): a File made of a child of a pager's VMO still asks the pager for a page it has not supplied (the climb notes the pager's node, not the filed child's).
+#[test]
+fn a_file_made_of_a_child_of_a_pagers_vmo_still_asks_the_pager() {
+    let mut w = world(false, 0, false);
+    let p = w
+        .vmos
+        .create_pager_in(&mut w.jobs, 8, w.job, (9, None), 1, w.vmos.host_uids(3));
+    let c = w
+        .vmos
+        .child_prepare(
+            &mut w.jobs,
+            p.id,
+            0,
+            8,
+            w.job,
+            ChildMode::Private,
+            w.vmos.host_uids(4),
+        )
+        .unwrap();
+    w.vmos
+        .child_attach(&mut w.jobs, c.id, p.id, 0, 8, ChildMode::Private);
+    let mut node = 0;
+    let mut nodes = kcore::hold::UnlinkedNodes::default();
+    node = kcore::hold::HoldNodes::make(&mut nodes).unwrap_or(node);
+    w.vmos.file_rec_ensure(c.id, &mut node).unwrap();
+    w.vmos.file_mark(c.id);
+    let mut a = AddressSpace::new(PageTable::new(&mut w.mm).unwrap());
+    a.set_owner_fresh(7);
+    a.map_region(&mut w.vmos, BASE, 8, c, 0, Perms::RW).unwrap();
+    let r = a.handle_fault(
+        &mut w.mm,
+        &mut w.vmos,
+        &mut w.jobs,
+        BASE + 2 * PAGE,
+        Access::Read,
+    );
+    assert!(
+        matches!(r, Err(FaultError::NeedPager { .. })),
+        "the pager is asked, not zeros: {r:?}"
+    );
 }
