@@ -707,7 +707,6 @@ pub(crate) fn errno_of(status: i32) -> c_int {
         -20 => 105, // ENOBUFS: Budget, a write the server's own budget of unwritten data refused (STR10)
         -9 => 27,   // EFBIG: TOO_BIG, a stream write past the largest size a file may have
         -14 => 4,   // EINTR: a stream call that a signal interrupted (no byte had moved)
-        -10 => 16,  // EBUSY: BAD_STATE, memfsd's refusal of a truncate under a mapping (V4, T16)
         -5 | -15 => 12, // ENOMEM: NO_MEMORY and QUOTA (OD188)
         _ => 5,     // EIO
     }

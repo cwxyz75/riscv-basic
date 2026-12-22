@@ -907,10 +907,10 @@ def main():
     import posix_tests
     mm = [l.encode() for l in posix_tests.mmap_expected()]
     step(b"ctest mmap\n", [b"$ ctest mmap"] + mm, "mmap: files private and shared, mprotect, msync, MAP_FIXED over a mapping, two processes")
-    step(b"ctest mmap resize\n", [b"$ ctest mmap resize", b"grow under a shared mapping: ok", b"grow under a private mapping: ok", b"shrink under a private mapping: EBUSY",
+    step(b"ctest mmap resize\n", [b"$ ctest mmap resize", b"grow under a shared mapping: ok", b"grow under a private mapping: ok", b"shrink under a private mapping: ok",
           b"errors: a directory EISDIR, an offset that overflows EOVERFLOW",
           b"exec: mmap ENOTSUP, mprotect of a private mapping EACCES, of a read-only private one EACCES", b"grow after it is unmapped: ok", b"shrink after it is unmapped: ok"],
-         "mmap: neither kind of mapping stops its file from growing; a private one stops it shrinking until it is unmapped (Q-PXM-RESIZE's child case, T326)")
+         "mmap: neither kind of mapping stops its file from growing; nor does either stop it from shrinking (STR24: a cut is the content size's, ABI 36.0)")
     # a file on the disk volume (T316): fsd's page cache is a pager VMO per file; read-only and private mappings, coherent with read and write
     disk_exp = open(os.path.join(here_c, "mmap_disk.expected"), "rb").read().splitlines()
     step(b"ctest mmap disk /mnt/store\n", [b"$ ctest mmap disk /mnt/store"] + disk_exp, "mmap of a disk file: read-only and private mappings follow read, write and truncate (fsd's page cache, T316)")

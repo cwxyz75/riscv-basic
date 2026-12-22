@@ -13,9 +13,6 @@ use alloc::vec::Vec;
 pub enum StoreError {
     /// No memory, or the creating job's quota (becomes `Error::Quota`).
     NoMemory,
-    /// A shrink the kernel refuses because a process of another job has the tail mapped (V4; becomes `Error::Busy`, NT's
-    /// `STATUS_USER_MAPPED_FILE`).
-    Busy,
 }
 
 /// The bytes of the files of one `Fs`. The tree holds each file's length and passes it to every call, so a store need not keep it; a store
@@ -183,10 +180,8 @@ pub trait Vmos {
     /// Its size in bytes now.
     fn size(&self, v: &Self::Vmo) -> usize;
     /// Give back the committed pages of `[offset, offset + len)` (whole pages): they read as zeros, a RESERVE VMO's charge goes with them.
-    /// Refused (`Busy`) while a process of another job has any of the range mapped.
     fn decommit(&mut self, v: &Self::Vmo, offset: usize, len: usize) -> Result<(), StoreError>;
-    /// Resize it (whole pages, not 0). Growing charges nothing and commits nothing; a shrink drops the pages past the end (and may be
-    /// `Busy`: a stranger has part of the tail mapped).
+    /// Resize it (whole pages, not 0). Growing charges nothing and commits nothing; a shrink drops the pages past the end (the store uses it to put a growth back; a file is cut with `set_content_size`, STR24).
     fn set_size(&mut self, v: &Self::Vmo, bytes: usize) -> Result<(), StoreError>;
     /// Commit `[offset, offset + len)` (pages): all or nothing.
     fn commit(&mut self, v: &Self::Vmo, offset: usize, len: usize) -> Result<(), StoreError>;
@@ -546,31 +541,11 @@ impl<V: Vmos> PagedStore<V> {
             }
             return Ok(());
         }
-        let v = f.vmo.as_ref().ok_or(StoreError::NoMemory)?;
-        if new_len == 0 {
-            // A shared file keeps its VMO but no page: the decommit comes first, and the kernel refuses it whole (`Busy`) while a stranger
-            // has any of it mapped (V4); once it is done the file is empty whatever the resize says (a VMO that is larger than a page,
-            // because it has children, holds nothing).
-            let have = self.vmos.size(v);
-            self.vmos.decommit(v, 0, have)?;
-            let _ = self.vmos.set_size(v, PAGE);
-            return Ok(());
-        }
-        if pages_change {
-            // (the kernel drops the pages past the new end, and refuses with `Busy` if a stranger maps part of them)
-            self.vmos.set_size(v, size)?;
-        }
-        // The pages that stay but are now partly or wholly past the end must read as zeros when the file grows again. (These pages are
-        // committed and the handle has WRITE, so the write has nowhere to fail.)
-        let zero_to = round_up(len).min(size);
-        if zero_to > new_len {
-            let zeros = [0u8; PAGE];
-            let mut at = new_len;
-            while at < zero_to {
-                let n = (zero_to - at).min(PAGE);
-                let _ = self.vmos.write(v, at, &zeros[..n]);
-                at += n;
-            }
+        // (STR24: a file's VMO is cut with its content size alone, which `resize` says next for every file: the kernel lowers the length first and drops the pages past it, a private copy keeps the ones it owns, the VMO's size
+        // does not move, a RESERVE VMO's charge goes with its pages, and the bytes of the last page past the new end read zeros when the file grows again. Nothing is refused for a mapping: no stranger's view holds a cut off.
+        // A shared file keeps its VMO, empty.)
+        if f.vmo.is_none() {
+            return Err(StoreError::NoMemory);
         }
         Ok(())
     }

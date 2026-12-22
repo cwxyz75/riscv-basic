@@ -40268,8 +40268,7 @@ impl Mapper {
 /// T16: a file in memory is its own VMO, so a process that maps it shared, `read` and `write` see one thing. Another process maps the file
 /// (`GetVmo` on a writable connection: read-write handle) and stores through the mapping; `read` shows the store; a `write` shows in the mapping; a
 /// file that grows is still the same VMO (bigger); a truncate below the mapping leaves the part inside the VMO's last page zero and makes a touch past the
-/// VMO's end a fault that ends the toucher (SYSCALLS `vmo_set_size`; here the mapper and memfsd share a job, so the shrink is not refused for V4, which
-/// `a_truncate_under_another_jobs_mapping_is_refused` shows).
+/// last page's end a PAGER exception that ends the toucher (STR24: the cut is the content size's alone, so the VMO keeps its pages and the file's end is where a touch fails).
 fn a_file_reads_the_same_through_read_write_and_a_shared_mapping() -> Outcome {
     let (_p, mut root, _bi) = start_memfsd()?;
     let mut tmp = root
@@ -40361,7 +40360,11 @@ fn a_file_reads_the_same_through_read_write_and_a_shared_mapping() -> Outcome {
         None,
         "a touch past the VMO's end ends the toucher"
     );
-    ensure_eq!(m.exit_code()?, -1001, "with a page fault");
+    ensure_eq!(
+        m.exit_code()?,
+        i64::from(rt::abi::arch::fault::exit_code(rt::abi::arch::fault::PAGER)),
+        "with the file's PAGER exception (STR24: a touch past the end of a file is one fault, whatever backs it)"
+    );
     m.end();
     sys::handle_close(v);
     Ok(())
@@ -40565,8 +40568,8 @@ fn memfsd_get_vmo_answers_for_every_regular_file() -> Outcome {
 
 /// T326 (OD241, the child rule): a read-only client's PRIVATE child of a file's VMO does not stop the file from growing (a child's window is fixed when it
 /// is made, so a growth gives it nothing new; NT extends a file with views open), sees the file's later changes to the pages it has not written, and
-/// does stop it from shrinking (the child may still read the pages that would go) until the child is gone.
-fn memfsd_a_private_child_lets_the_file_grow_and_stops_it_shrinking() -> Outcome {
+/// no longer stops it from shrinking (STR24: a cut is the content size's, the copy keeps the pages it owns and its window is as it was).
+fn memfsd_a_private_child_lets_the_file_grow_and_be_cut() -> Outcome {
     let (_p, mut root, _bi) = start_memfsd()?;
     let mut tmp = root
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
@@ -40583,7 +40586,7 @@ fn memfsd_a_private_child_lets_the_file_grow_and_stops_it_shrinking() -> Outcome
         "a read-only private copy of the file's File",
     )?
     .a1 as u64;
-    // the file grows by four pages under it: no EBUSY any more
+    // the file grows by four pages under it
     rw.write(5 * 4096, &alloc::vec![0x32u8; 4096])
         .map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(file_size(rv)?, 6 * 4096, "the file grew");
@@ -40598,23 +40601,24 @@ fn memfsd_a_private_child_lets_the_file_grow_and_stops_it_shrinking() -> Outcome
     rw.write(4096, b"\x33").map_err(|e| msg_e(e, line!()))?;
     let b = vmo_bytes(child, 4096, 1)?;
     ensure_eq!(b[0], 0x33, "and sees the file's later write");
-    // a shrink is refused while the child lives, and the file is as it was
-    ensure!(
-        rw.set_size(4096).is_err(),
-        "a truncate under a private child is refused"
-    );
-    ensure_eq!(
-        rw.read_all().map_err(|e| msg_e(e, line!()))?.len(),
-        6 * 4096,
-        "the file is as it was"
-    );
-    sys::handle_close(child);
+    // a shrink works while the child lives (STR24): the file is cut, and the copy's window is as it was
     rw.set_size(4096).map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
         rw.read_all().map_err(|e| msg_e(e, line!()))?.len(),
         4096,
-        "and shrinks once the child is gone"
+        "a truncate under a private child is done"
     );
+    ensure_eq!(
+        file_size(child)?,
+        2 * 4096,
+        "the copy's window is as it was"
+    );
+    ensure_eq!(
+        vmo_bytes(child, 0, 1)?[0],
+        0x31,
+        "and the page inside reads"
+    );
+    sys::handle_close(child);
     sys::handle_close(rv);
     ro.close();
     rw.close();
@@ -40805,53 +40809,327 @@ fn memfsd_frees_an_unlinked_file_after_a_forked_private_mapping() -> Outcome {
     Ok(())
 }
 
-/// T16 (V4, NT's `STATUS_USER_MAPPED_FILE`): when the mapper is in another job than memfsd, a truncate that would take pages it has mapped is
-/// refused, and changes nothing: the file keeps its length and bytes, and the mapper is not ended. Growing is allowed; a truncate of what nobody maps is.
-fn a_truncate_under_another_jobs_mapping_is_refused() -> Outcome {
+/// The exit code of a process ended by the file's PAGER exception (STR24: a touch of a page past a file's end, whatever backs the file).
+fn pager_exit() -> i64 {
+    i64::from(rt::abi::arch::fault::exit_code(rt::abi::arch::fault::PAGER))
+}
+
+/// STR24, one body for every file server: a file that another job has mapped, shared by two processes and as a private copy, is cut. The cut works (no refusal); a touch of a gone page is the
+/// PAGER exception in both kinds of mapping; a page inside reads; the private copy keeps the page it wrote; a growth afterwards reads zeros over everything cut, in the last page too.
+fn cut_a_file_under_other_jobs_mappings(f: &mut Fs) -> Outcome {
+    let data: Vec<u8> = (0..6 * 4096usize).map(|i| (i % 250) as u8 + 1).collect();
+    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    let (v, _, len) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(len, data.len() as u64, "the file's length");
+    let copy = ok(
+        sys::file_copy(v, 0, len, 0, rt::abi::file_copy_flags::WRITABLE),
+        "a private copy of the file",
+    )?
+    .a1 as u64;
+    let (s1, s2) = (start_mapper(v)?, start_mapper(v)?);
+    let c1 = start_mapper(copy)?;
+    // a copy of the copy (`file_copy` takes a copy as its source: it is counted in no file, and a stranger's mapping of it holds nothing off all the same)
+    let copy2 = ok(
+        sys::file_copy(copy, 0, len, 0, rt::abi::file_copy_flags::WRITABLE),
+        "a copy of the copy",
+    )?
+    .a1 as u64;
+    let c2 = start_mapper(copy2)?;
+    // every page is read first: the translations are the file's frames, which the cut must take with it
+    for m in [&s1, &s2, &c1, &c2] {
+        for p in 0..6u64 {
+            let at = p * 4096 + 1;
+            ensure_eq!(
+                m.cmd(b'R', at, 0)?,
+                Some(data[at as usize]),
+                "a load of page {p} before the cut"
+            );
+        }
+    }
+    // the private copy writes page 4: its own from now on
+    ensure_eq!(
+        c1.cmd(b'W', 4 * 4096 + 2, 0xEE)?,
+        Some(1),
+        "the copy's store"
+    );
+    // the cut: another job maps the file, and the truncate is not refused
+    f.set_size(4096 + 10).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(f.size(), Ok(4096 + 10), "the new length");
+    ensure_eq!(
+        s1.cmd(b'R', 4096 + 3, 0)?,
+        Some(data[4096 + 3]),
+        "a page inside reads"
+    );
+    ensure_eq!(
+        s1.cmd(b'R', 4096 + 10, 0)?,
+        Some(0),
+        "and the rest of the last page is zeros"
+    );
+    // a store through the mapping past the end, inside the last page: gone when the file grows again (checked below)
+    ensure_eq!(
+        s1.cmd(b'W', 4096 + 500, 0x77)?,
+        Some(1),
+        "a store past the end"
+    );
+    // a gone page, shared: the PAGER exception, whichever page and whoever touches it
+    ensure_eq!(
+        s1.cmd(b'R', 3 * 4096, 0)?,
+        None,
+        "a touch of a gone page ends the toucher"
+    );
+    ensure_eq!(
+        s1.exit_code()?,
+        pager_exit(),
+        "with the file's PAGER exception"
+    );
+    ensure_eq!(
+        s2.cmd(b'W', 5 * 4096, 7)?,
+        None,
+        "a store to a gone page too"
+    );
+    ensure_eq!(s2.exit_code()?, pager_exit(), "with the same exception");
+    // the private copy: the page it wrote is its own, a page it did not write and the file lost is the same exception
+    ensure_eq!(
+        c1.cmd(b'R', 4 * 4096 + 2, 0)?,
+        Some(0xEE),
+        "the copy keeps the page it wrote"
+    );
+    ensure_eq!(
+        c1.cmd(b'R', 4096 + 4, 0)?,
+        Some(data[4096 + 4]),
+        "and the page inside"
+    );
+    ensure_eq!(
+        c1.cmd(b'R', 3 * 4096, 0)?,
+        None,
+        "a page the copy does not own is gone"
+    );
+    ensure_eq!(c1.exit_code()?, pager_exit(), "with the same exception");
+    ensure_eq!(
+        c2.cmd(b'R', 5 * 4096, 0)?,
+        None,
+        "a touch through a copy of a copy is the same fault"
+    );
+    ensure_eq!(c2.exit_code()?, pager_exit(), "with the same exception");
+    for m in [s1, s2, c1, c2] {
+        m.end();
+    }
+    sys::handle_close(copy2);
+    // a growth afterwards reads zeros over everything cut
+    f.set_size(6 * 4096).map_err(|e| msg_e(e, line!()))?;
+    let all = f.read_all().map_err(|e| msg_e(e, line!()))?;
+    ensure!(all[..4096 + 10] == data[..4096 + 10], "what stayed");
+    ensure!(
+        all[4096 + 10..].iter().all(|&b| b == 0),
+        "zeros over everything cut, in the last page too"
+    );
+    let m = start_mapper(v)?;
+    ensure_eq!(
+        m.cmd(b'R', 2 * 4096 + 5, 0)?,
+        Some(0),
+        "a new mapping reads zeros"
+    );
+    ensure_eq!(m.cmd(b'R', 4096 + 20, 0)?, Some(0), "in the last page too");
+    m.end();
+    sys::handle_close(copy);
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// STR24 (it replaces `a_truncate_under_another_jobs_mapping_is_refused`, T16): when the mappers are in another job than the file server, a truncate of a file that they map through a File,
+/// shared and as a private copy, is done, on /tmp and on a disk file with one body (`cut_a_file_under_other_jobs_mappings`).
+fn a_file_mapped_by_another_job_can_be_truncated() -> Outcome {
     let rootj = root_job()?;
     let mj = job(rootj, 1, 16, 8192)?;
-    let (_p, mut root, _bi) = start_memfsd_in(Some(mj))?;
-    let mut tmp = root
-        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
-        .map_err(|e| msg_e(e, line!()))?;
-    let mut f = tmp
-        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
-        .map_err(|e| msg_e(e, line!()))?;
-    f.write(0, &alloc::vec![7u8; 3 * 4096])
-        .map_err(|e| msg_e(e, line!()))?;
-    let (v, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
-    let m = start_mapper(v)?; // (a child of ours: in our job, not memfsd's)
-    ensure_eq!(m.cmd(b'R', 2 * 4096, 0)?, Some(7), "the mapping works");
-    let busy = S::BadState.code();
-    ensure_eq!(
-        code(f.set_size(100)),
-        Some(busy),
-        "a truncate under the mapping is refused"
-    );
-    ensure_eq!(f.size(), Ok(3 * 4096), "the length is as it was");
-    ensure_eq!(
-        f.read(2 * 4096, 4).map_err(|e| msg_e(e, line!()))?,
-        vec![7u8; 4],
-        "and the bytes"
-    );
-    ensure_eq!(code(f.write(0, b"ok")), None, "writing is fine");
-    ensure_eq!(m.cmd(b'R', 1, 0)?, Some(b'k'), "and shows in the mapping");
-    f.set_size(5 * 4096).map_err(|e| msg_e(e, line!()))?;
-    ensure_eq!(
-        m.cmd(b'R', 2 * 4096, 0)?,
-        Some(7),
-        "growing takes nothing away"
-    );
-    m.end();
-    sys::handle_close(v);
-    // (the mapper is gone: the file can be cut)
-    f.set_size(100).map_err(|e| msg_e(e, line!()))?;
-    ensure_eq!(f.size(), Ok(100), "a truncate nobody maps is done");
-    f.close();
-    tmp.close();
-    root.close();
+    {
+        let (_p, mut root, _bi) = start_memfsd_in(Some(mj))?;
+        let mut tmp = root
+            .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+            .map_err(|e| msg_e(e, line!()))?;
+        let mut f = tmp
+            .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+            .map_err(|e| msg_e(e, line!()))?;
+        cut_a_file_under_other_jobs_mappings(&mut f)?;
+        f.close();
+        tmp.close();
+        root.close();
+    }
     sys::handle_close(mj);
     sys::handle_close(rootj);
+    let Some(mut rig) = DiskRig::start("fsdcut")? else {
+        println!("suite: no disk, the disk half of fsdcut is skipped");
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let mut f = root
+        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    cut_a_file_under_other_jobs_mappings(&mut f)?;
+    f.close();
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// STR24, one body: a file of six pages is mapped through a File by two processes of another job (one has read every page, the other none), then cut to two pages and a little. A touch of the
+/// last page that holds content reads (zeros after the end), and a touch of any page after it, load or store, is the PAGER exception, whether the page had been touched before or not.
+/// (The pages past the end of a cut file are reached only by a mapping that existed before the cut: a stranger's `process_map` of pages nobody holds is V1's refusal.)
+fn touches_past_the_end_of(f: &mut Fs, disk: bool) -> Outcome {
+    // an empty file: one page, whose content is 0: a touch of it is the same exception. (On /tmp a stranger cannot map it at all: the page is a RESERVE VMO's, uncommitted, and V1 refuses the map; a disk file's page is a pager's)
+    if disk {
+        let mut e = f
+            .clone_conn(prt::READ | prt::WRITE)
+            .map_err(|e| msg_e(e, line!()))?;
+        let (ev, _, elen) = e.get_vmo().map_err(|e| msg_e(e, line!()))?;
+        ensure_eq!(elen, 0, "an empty file");
+        let m = start_mapper(ev)?;
+        ensure_eq!(m.cmd(b'R', 0, 0)?, None, "a touch of an empty file's page");
+        ensure_eq!(m.exit_code()?, pager_exit(), "is the same exception");
+        m.end();
+        sys::handle_close(ev);
+        e.close();
+    }
+    f.write_all(0, &alloc::vec![9u8; 6 * 4096])
+        .map_err(|e| msg_e(e, line!()))?;
+    let (v, _, len) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(len, 6 * 4096, "the length");
+    let (m1, m2) = (start_mapper(v)?, start_mapper(v)?);
+    for p in 0..6u64 {
+        ensure_eq!(
+            m1.cmd(b'R', p * 4096, 0)?,
+            Some(9),
+            "a load of page {p} before the cut"
+        );
+    }
+    f.set_size(2 * 4096 + 5).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(file_size(v)?, 2 * 4096 + 5, "the length");
+    ensure_eq!(
+        m1.cmd(b'R', 2 * 4096 + 4, 0)?,
+        Some(9),
+        "the last page that holds content"
+    );
+    ensure_eq!(
+        m1.cmd(b'R', 2 * 4096 + 5, 0)?,
+        Some(0),
+        "reads zeros after the end"
+    );
+    ensure_eq!(
+        m1.cmd(b'R', 3 * 4096, 0)?,
+        None,
+        "a load past the end (a page it had read)"
+    );
+    ensure_eq!(m1.exit_code()?, pager_exit(), "is the PAGER exception");
+    ensure_eq!(
+        m2.cmd(b'W', 4 * 4096 + 8, 1)?,
+        None,
+        "a store past the end (a page it never touched)"
+    );
+    ensure_eq!(m2.exit_code()?, pager_exit(), "is the same one");
+    m1.end();
+    m2.end();
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// STR24: a touch past the end of a file is one fault wherever the file lives: on /tmp and on a disk file (`touches_past_the_end_of`, one body: a cut file under existing mappings, and an empty file's
+/// one page). **Not run, plainly (a deviation from the ticket's list):** a non-empty file of the boot image and a non-empty `/proc` rendering, which hold only the pages that hold content (a stranger's
+/// `process_map` of other pages is V1's refusal, and nothing cuts them); and an **empty** boot-image or `/proc` file, whose one page has content size 0 and is now filed too, so a touch of its page 0
+/// is the same PAGER exception (memfsd's `image_lender`, procd's `make_snapshot`): the rule is the one run here for an empty /tmp file. A mapping of the VMO itself reads zeros to the end of its pages as before
+/// (`kcore/tests/file_cut.rs`).
+fn a_touch_past_the_end_of_a_file_is_one_fault_everywhere() -> Outcome {
+    {
+        let rootj = root_job()?;
+        let mj = job(rootj, 1, 16, 8192)?;
+        let (_p, mut root, _bi) = start_memfsd_in(Some(mj))?;
+        let mut tmp = root
+            .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+            .map_err(|e| msg_e(e, line!()))?;
+        let mut f = tmp
+            .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+            .map_err(|e| msg_e(e, line!()))?;
+        touches_past_the_end_of(&mut f, false)?;
+        f.close();
+        tmp.close();
+        root.close();
+        sys::handle_close(mj);
+        sys::handle_close(rootj);
+    }
+    let Some(mut rig) = DiskRig::start("fsdend")? else {
+        println!("suite: no disk, the disk half of fsdend is skipped");
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let mut f = root
+        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    touches_past_the_end_of(&mut f, true)?;
+    f.close();
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// STR24 (V4 still binds the VMO itself): a stranger's mapping of a **VMO** (not a File) over pages that would go refuses the shrink of its content size with BAD_STATE and changes nothing, however
+/// the VMO is made a file's (a File made from it); a mapping of the pages that stay does not; and the File's own mapping by the stranger (the other tests) does not either.
+fn a_vmo_mapped_by_a_stranger_still_cannot_be_shrunk() -> Outcome {
+    let rootj = root_job()?;
+    let vj = job(rootj, 1, 16, 8192)?;
+    // the VMO is made in a job of its own, and the mapper (a child of ours) is another job's
+    let made = ok(
+        sys::vmo_create_bytes(4 * 4096, vj, rt::abi::vmo_flags::RESIZABLE),
+        "an ordinary resizable VMO in another job",
+    )?;
+    let vmo = made.a1 as u64;
+    ok(sys::vmo_commit(vmo, 0, 4 * 4096), "commit its pages")?;
+    ok(
+        sys::vmo_write(vmo, 0, [5u8; 4 * 4096].as_ptr(), 4 * 4096),
+        "fill it",
+    )?;
+    ok(sys::vmo_set_content_size(vmo, 4 * 4096), "its content size")?;
+    let file = ok(
+        sys::file_create(
+            vmo,
+            u64::from(Rights::READ.0 | Rights::INSPECT.0 | rt::abi::rights::FileRights::MAP.bits()),
+            0,
+        ),
+        "a File of it",
+    )?
+    .a1 as u64;
+    // (the mapper maps the VMO itself: a duplicate of the VMO handle, not the File)
+    let m = start_mapper(vmo)?;
+    ensure_eq!(
+        m.cmd(b'R', 2 * 4096, 0)?,
+        Some(5),
+        "the stranger's mapping works"
+    );
+    ensure_eq!(
+        st(sys::vmo_set_content_size(vmo, 4096)),
+        Some(S::BadState),
+        "a cut under a stranger's mapping of the VMO itself is refused"
+    );
+    let mut b = [0u8; 1];
+    ok(
+        sys::vmo_read(vmo, 3 * 4096, b.as_mut_ptr(), 1),
+        "read the last page",
+    )?;
+    ensure_eq!(b[0], 5, "nothing changed");
+    // a cut that leaves the mapped pages alone is fine; a growth is
+    ensure_eq!(
+        st(sys::vmo_set_content_size(vmo, 4 * 4096 - 1)),
+        Some(S::Ok),
+        "inside the last page"
+    );
+    m.end();
+    // the mapper is gone: the cut is done, and the File reads it
+    ensure_eq!(
+        st(sys::vmo_set_content_size(vmo, 4096)),
+        Some(S::Ok),
+        "the cut"
+    );
+    ensure_eq!(file_size(file)?, 4096, "the File's content size");
+    for h in [file, vmo, vj, rootj] {
+        sys::handle_close(h);
+    }
     Ok(())
 }
 
@@ -62225,13 +62503,21 @@ fn fork_with_a_private_file_mapping() -> Outcome {
 /// (every page read first); what each wrote stays its own and what neither wrote reads zeros after the growth, in both. On /tmp and on a disk file.
 fn a_cut_under_a_forked_private_mapping() -> Outcome {
     let code = ctest_fork_case(b"privatecut", u64::MAX)?;
-    // (77: the memory file server's file does not shrink while it is mapped, as for any VMO with children: nothing under the fork to cut there, and the disk file's run below is the test)
+    // (STR24: the memory file server's file is cut under the mappings as the disk's is: no EBUSY, no 77)
     ensure_eq!(
         code,
-        77,
-        "ctest fork privatecut on /tmp exits 77 (the file does not shrink: EBUSY; STR24 flips this) (5: the fork was refused, 8/9: the parent's pages after the cut, 100 plus a code: the child's check; 10: the child's write reached us; -1001: a fault)"
+        0,
+        "ctest fork privatecut on /tmp exits 0 (5: the fork was refused, 6: the truncate was refused, 8/9: the parent's pages after the cut, 100 plus a code: the child's check; 10: the child's write reached us; -1001: a fault)"
     );
-    ctest_cases_on_fsd("forkcut", b"fork", &[b"privatecut"])
+    ctest_cases_on_fsd("forkcut", b"fork", &[b"privatecut"])?;
+    // a truncate under a MAP_SHARED mapping in another process: the toucher of a page past the new end is ended by the PAGER exception (SIGBUS), and a growth reads zeros
+    let code = ctest_fork_case(b"truncmapped", u64::MAX)?;
+    ensure_eq!(
+        code,
+        0,
+        "ctest fork truncmapped on /tmp exits 0 (6: the truncate was refused, 9: the toucher was not ended by the fault, 12: a byte of what was cut came back)"
+    );
+    ctest_cases_on_fsd("forktrunc", b"fork", &[b"truncmapped"])
 }
 
 /// CALL4, CALL3 (OD421, OD379): an interrupted file call. Interrupted before the server read the request, it is withdrawn: NOT_DELIVERED, nothing kept, nothing
@@ -70905,8 +71191,8 @@ pub fn app_main() -> i32 {
             a_file_is_mapped_only_with_may_wait,
         ),
         (
-            "memfsd_a_private_child_lets_the_file_grow_and_stops_it_shrinking",
-            memfsd_a_private_child_lets_the_file_grow_and_stops_it_shrinking,
+            "memfsd_a_private_child_lets_the_file_grow_and_be_cut",
+            memfsd_a_private_child_lets_the_file_grow_and_be_cut,
         ),
         (
             "a_file_reads_the_same_through_read_write_and_a_shared_mapping",
@@ -70921,8 +71207,16 @@ pub fn app_main() -> i32 {
             memfsd_frees_an_unlinked_file_after_a_forked_private_mapping,
         ),
         (
-            "a_truncate_under_another_jobs_mapping_is_refused",
-            a_truncate_under_another_jobs_mapping_is_refused,
+            "a_file_mapped_by_another_job_can_be_truncated",
+            a_file_mapped_by_another_job_can_be_truncated,
+        ),
+        (
+            "a_touch_past_the_end_of_a_file_is_one_fault_everywhere",
+            a_touch_past_the_end_of_a_file_is_one_fault_everywhere,
+        ),
+        (
+            "a_vmo_mapped_by_a_stranger_still_cannot_be_shrunk",
+            a_vmo_mapped_by_a_stranger_still_cannot_be_shrunk,
         ),
         (
             "memfsd_listing_pages_and_a_slow_client_stalls_only_itself",

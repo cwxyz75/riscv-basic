@@ -679,15 +679,7 @@ static int privatecut(const char *dir) {
     }
     char c;
     read(top[0], &c, 1);
-    errno = 0;
-    if (ftruncate(fd, 4096) != 0) { /* a memory file with mappings does not shrink (an ordinary VMO with children, SYSCALLS vmo_set_size: BAD_STATE, EBUSY): the cut is the disk file's to show. STR24 makes the two one, and this must then change */
-        if (errno != EBUSY) return 6;
-        kill(p, SIGKILL);
-        wait_code(p);
-        close(fd);
-        unlink(path);
-        return 77;
-    }
+    if (ftruncate(fd, 4096) != 0) return 6; /* STR24: a file is cut under any mapping, on /tmp as on a disk */
     if (ftruncate(fd, 4 * 4096) != 0) return 7;
     if (m[0] != 'A' || m[4096] != 'P') return 8;
     if (m[2 * 4096] != 0 || m[3 * 4096 + 77] != 0) return 9;
@@ -700,12 +692,58 @@ static int privatecut(const char *dir) {
     return 0;
 }
 
+/* STR24: ftruncate under a MAP_SHARED mapping in another process works (it was EBUSY on a memory file); the page the mapping holds that lies wholly past the new end is a SIGBUS for its toucher
+ * (a host's rule: SIGBUS; here the PAGER fault ends the program until SGN3 delivers the signal), the page inside reads the file, and a growth afterwards reads zeros over everything cut. */
+static int truncmapped(const char *dir) {
+    char path[256];
+    int fd = privfile_make(dir, "forktrunc.dat", path, sizeof path);
+    if (fd < 0) return 1;
+    int toc[2], top[2];
+    if (pipe(toc) || pipe(top)) return 4;
+    pid_t p = fork();
+    if (p < 0) return 5;
+    if (p == 0) {
+        char *m = mmap(NULL, 4 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (m == MAP_FAILED) _exit(2);
+        if (m[0] != 'A' || m[2 * 4096] != 'C' || m[3 * 4096] != 'D') _exit(3); /* every page read first: translations of the file's frames */
+        char c = 'r';
+        write(top[1], &c, 1);
+        read(toc[0], &c, 1); /* the file was cut to a page */
+        if (m[0] != 'A') _exit(4); /* the page that holds the end: the file's */
+        c = 'k';
+        write(top[1], &c, 1);
+        read(toc[0], &c, 1);
+        volatile char sink = m[2 * 4096]; /* a page wholly past the end: SIGBUS */
+        (void)sink;
+        _exit(0);
+    }
+    char c;
+    read(top[0], &c, 1);
+    if (ftruncate(fd, 4096) != 0) return 6;
+    write(toc[1], &c, 1);
+    read(top[0], &c, 1);
+    if (c != 'k') return 7;
+    write(toc[1], &c, 1);
+    int st = 0;
+    if (waitpid(p, &st, 0) != p) return 8;
+    if (!WIFSIGNALED(st) || (WTERMSIG(st) != SIGBUS && WTERMSIG(st) != SIGSEGV)) return 9; /* SIGBUS once SGN3 delivers it; until then the PAGER exit reads as SIGSEGV (`fault_signal`) */
+    if (ftruncate(fd, 4 * 4096) != 0) return 10;
+    char back[4096];
+    if (pread(fd, back, sizeof back, 2 * 4096) != (ssize_t)sizeof back) return 11;
+    for (int i = 0; i < 4096; i++)
+        if (back[i] != 0) return 12; /* zeros over everything cut */
+    close(fd);
+    unlink(path);
+    return 0;
+}
+
 int fork_test(const char *which, const char *dir) {
     if (!strcmp(which, "spawnoffset")) return spawnoffset("ctest");
     if (!strcmp(which, "spawnchild")) return spawnchild();
     if (!strcmp(which, "killedwriting")) return killedwriting();
     if (!strcmp(which, "privatefile")) return privatefile(dir);
     if (!strcmp(which, "privatecut")) return privatecut(dir);
+    if (!strcmp(which, "truncmapped")) return truncmapped(dir);
     if (!strcmp(which, "threads")) return threadbomb();
     if (!strcmp(which, "refused")) return refused();
     if (!strcmp(which, "bomb")) return bomb();

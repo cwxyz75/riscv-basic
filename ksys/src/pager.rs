@@ -852,7 +852,7 @@ fn supply_sides<M: PhysMem>(
     let s = f.vmos.supply_side(src.id, sfirst, count);
     let src_job = f.vmos.job_of(src.id).ok_or(Status::BadHandle)?;
     // (the stranger check, a bounded look: a refusal when its budget ends, nothing changed, KW1)
-    crate::proc::stranger_verdict(procs, &mut *f.vmos, src, (sfirst, count), src_job)?;
+    crate::proc::stranger_verdict(procs, &mut *f.vmos, src, (sfirst, count), (src_job, false))?;
     if let Err(e) = kcore::aspace::supply_judge(d, first, s, sfirst, count) {
         // (NR2: a side a range call or a walk holds: the call waits for that hold to end, lending the holder its priority, and is made again; the
         // destination's side first, as the judge reads them. The posting is a hold of the family of its own, and posts even if the hold ended between: the join then answers at once and the call is made again, `post_for_call`)

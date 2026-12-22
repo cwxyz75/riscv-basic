@@ -599,6 +599,8 @@ fn file_counted<M: PhysMem>(
     }
     let counted = f.vmos.file_out_add(vmo.id, hold);
     debug_assert!(counted, "the file's record was just made");
+    // (STR24: a File is being made from the VMO: from here it is a file's VMO, for good, a fact `file_mark` sets once in this section and nothing clears)
+    f.vmos.file_mark(vmo.id);
     let server = f.vmos.file_server(vmo.id);
     mem.end();
     // (a record another call made meanwhile leaves this one's node unused)

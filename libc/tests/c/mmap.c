@@ -304,8 +304,8 @@ static void more(const char *self, const char *path) {
 
 /* What a mapping does to the file that is mapped (`ctest mmap resize`; not part of the host transcript, the host has no such limit): neither a shared
  * nor a PRIVATE mapping stops the file from growing (the kernel lets a VMO with children grow: a child's window is fixed when it is made; T326), a
- * PRIVATE one stops it from shrinking for as long as it lives (`EBUSY`, as a stranger's mapping does: the child may still read the pages that would
- * go), and the file shrinks once it is unmapped. The shell test pins what is printed. */
+ * PRIVATE one does not stop it from shrinking either (STR24: a cut is the content size's alone, the copy keeps the pages it owns), and the file shrinks once
+ * it is unmapped. The shell test pins what is printed. */
 static int resize_test(void) {
     PG = sysconf(_SC_PAGESIZE);
     const char *path = "/tmp/s11mmap_r";

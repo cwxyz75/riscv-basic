@@ -298,7 +298,7 @@ impl Vmos {
     pub fn file_extent(&self, id: u64) -> Option<(u64, u64)> {
         let v = self.vmo(id)?;
         let size = v.pages.saturating_mul(PAGE_SIZE);
-        if v.pager.is_some() && !v.file_flag {
+        if v.pager.is_some() && v.fbits & FB_PAGER == 0 {
             return Some((size, v.modified_ns));
         }
         Some((v.content.min(size), v.modified_ns))
@@ -359,6 +359,20 @@ impl Vmos {
         }
     }
 
+    /// A File has been made from VMO `id` (`file_create`, STR24): the fact that it is a file's VMO, **set once and never cleared** (the VMO's pages past its content size are the file's to cut, and a File's
+    /// touch at or past the end of its last page is a fault). Called in the section that counts the File. Nothing happens for a VMO that is gone. The climb's note (`FB_NOTED`) is set with it.
+    pub fn file_mark(&mut self, id: u64) {
+        if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
+            v.fbits |= FB_FILED | FB_NOTED;
+        }
+    }
+
+    /// Has a File been made from VMO `id` (`Vmos::file_mark`), or is it a file VMO a pager made?
+    pub fn is_filed(&self, id: u64) -> bool {
+        self.vmo(id)
+            .is_some_and(|v| v.fbits & (FB_PAGER | FB_FILED) != 0)
+    }
+
     /// Does the file of VMO `id` have a granter (a pager that allows its growth, STR2)? A stream records it when it is made (`StreamObj::granted`).
     pub fn file_has_granter(&self, id: u64) -> bool {
         self.vmo(id)
@@ -384,7 +398,11 @@ impl Vmos {
             return Err(VmoError::Device);
         }
         // (a pager's VMO is a file only if the pager made it with FILE (STR3); any other pager's VMO cannot be written or grown by a stream)
-        if v.kind != VmoKind::Plain || (v.pager.is_some() && !v.file_flag) || v.large || v.hidden {
+        if v.kind != VmoKind::Plain
+            || (v.pager.is_some() && v.fbits & FB_PAGER == 0)
+            || v.large
+            || v.hidden
+        {
             return Err(VmoError::NotFile);
         }
         // (a RESERVE child's window onto a parent is credited page by page when it is cut, which a content size does not do; and a pager above the VMO would keep a hold across
@@ -430,6 +448,18 @@ impl Vmos {
         self.range_begin(jobs, id, old, old, Some(new)).map(|_| ())
     }
 
+    /// STR24: the pages a cut of VMO `id`'s content size to `bytes` would take, `(first page, pages)`, **when V4 binds it**: a VMO a File has been made from that no pager supplies, cut to fewer bytes than it
+    /// holds, with pages to go. A mapping of the VMO itself by a process of another job refuses it (BAD_STATE, nothing changed); a mapping made through a File does not (`StrangerKey::plain`). `None`: nothing
+    /// for V4 to look at (the VMO is a pager's file, which is cut under every mapping, or not a file's, whose content size moves a number, or the cut takes no whole page).
+    pub fn cut_window(&self, id: u64, bytes: u64) -> Option<(u64, u64)> {
+        let v = self.vmo(id)?;
+        if v.fbits & FB_FILED == 0 || v.fbits & FB_PAGER != 0 || bytes >= v.content {
+            return None;
+        }
+        let (first, end) = (bytes.div_ceil(PAGE_SIZE), v.pages);
+        (first < end).then(|| (first, end.saturating_sub(first)))
+    }
+
     /// One section of `vmo_set_content_size(id, bytes)`: `Ok(true)` when the size is set, `Ok(false)` when the section's budget ended (call again, with the same `at`).
     /// **Every growth zeroes from the old end** (STR18, U4: there is no adoption: every VMO has a content size from its creation, so a server that writes bytes and then says how long they are
     /// makes the VMO at that length or writes through a stream): what the old end left, in this section (`NeedPager`: the page holding the old end is out on swap, and the need is posted).
@@ -444,7 +474,8 @@ impl Vmos {
         at: &mut FileAt,
     ) -> Result<bool, VmoError> {
         self.file_check(id)?;
-        let pager = self.is_file_pager(id);
+        // (STR24: a cut is one thing for every file: one a pager made and any VMO a File was made from)
+        let pager = self.is_filed(id);
         // (STR3: a cut's drop of pages is under way: the length does not move, up or down, until it ends, or a growth would show pages the cut has still to drop, or a later slice
         // would drop pages the growth wrote. The caller waits for the hold's end as for any hold of the VMO)
         if pager && self.vmo(id).is_some_and(|v| v.holder.range) {
@@ -470,6 +501,24 @@ impl Vmos {
         Ok(true)
     }
 
+    /// The last page (exclusive) a cut of VMO `id` reaches, from `end`, the page after the old end's: the grants ahead of the old end go with the cut of a trapped file (STR4: its range reaches the last page that
+    /// holds one), and **a VMO no pager made** has its range reach its last page when it holds any page at or past `end` (STR24: a store through a mapping of the VMO itself can leave one, and a cut leaves none of
+    /// the file's pages past its new end; one entry look, and the steps skip what is not there). A frame of its own (KT13).
+    #[inline(never)]
+    fn cut_reach(&self, id: u64, end: u64) -> u64 {
+        let Some(v) = self.vmo(id) else { return end };
+        let ahead = if v.trapped() {
+            v.committed.grant_end(end)
+        } else {
+            0
+        };
+        let end = end.max(ahead);
+        if v.fbits & FB_PAGER == 0 && v.committed.next_entry_at_or_after(end).is_some() {
+            return end.max(v.pages);
+        }
+        end
+    }
+
     /// The first section of a cut of a file VMO a pager made, from `old` bytes to `bytes` (STR3): the length is lowered in this section, so a reader is short at once and a touch of a
     /// page past the new end fails; if whole pages are past it, the VMO is held as a range call holds it (`Holder::range`, the pages `[first, end)` still to go, marked as a shrink so
     /// that dirty pages and pinned ones go too) and the range is left in `at` for the call to run. The size in pages is not touched. `Busy` (the fence's need posted) while another
@@ -486,12 +535,7 @@ impl Vmos {
     ) -> Result<bool, VmoError> {
         let holder = self.section_thread();
         let (first, end) = (bytes.div_ceil(PAGE_SIZE), old.div_ceil(PAGE_SIZE));
-        // (STR4: the grants ahead of the old end go with the cut: its range reaches the last page that holds one; the pages below it are in the range already)
-        let ahead = self
-            .vmo(id)
-            .filter(|v| v.trapped())
-            .map_or(0, |v| v.committed.grant_end(end));
-        let end = end.max(ahead);
+        let end = self.cut_reach(id, end);
         if self.vmo(id).is_some_and(Self::held_off) {
             return Err(self.held_refused(id));
         }
@@ -828,9 +872,9 @@ impl Vmos {
         // (STR3: a write that ends past the length waits for a cut's drop of pages to end, by the fence wait, before it moves the length: a later slice of the cut would drop the pages it
         // wrote, or the cut's reader would see pages the cut has still to drop. A write inside the length waits for nothing)
         if end > content
-            && self
-                .vmo(id)
-                .is_some_and(|v| v.is_file_pager() && v.holder.range)
+            && self.vmo(id).is_some_and(|v| {
+                v.fbits & (super::FB_PAGER | super::FB_FILED) != 0 && v.holder.range
+            })
         {
             return Err(self.held_refused(id));
         }
@@ -1578,10 +1622,29 @@ impl Vmos {
         self.file_out_add(source, Hold { exec, write: false })
     }
 
+    /// `child` is a private copy of a File (`file_copy`): its mappings were made through a File whatever the count says (STR24). Set once, in the hold that attaches it, never cleared.
+    pub fn file_copy_mark(&mut self, child: u64) {
+        if let Some(mut c) = Self::vmo_in(&mut self.slots, child) {
+            c.fbits |= super::FB_COPY;
+        }
+    }
+
+    /// Was VMO `id` made through a File (a private copy of one, or a SNAPSHOT of a copy or of a viewed region: `FB_COPY`)?
+    pub fn is_file_copy(&self, id: u64) -> bool {
+        self.vmo(id).is_some_and(|v| v.fbits & super::FB_COPY != 0)
+    }
+
     /// A SNAPSHOT `child` of `source` was attached (T390): if `source` is counted in a file (a private copy made from a view, or a SNAPSHOT of one), the child shows the file's pages
     /// too, so it is counted in the same file with the same EXECUTE bit, in the hold that attaches it. No walk, no lock, no allocation: the copy names its file. A merge of the hidden
     /// node counts nothing and changes no count.
     pub(super) fn snapshot_outside(&mut self, child: u64, source: u64) {
+        // (STR24: a SNAPSHOT of a copy of a File is a copy, counted or not)
+        if self
+            .vmo(source)
+            .is_some_and(|v| v.fbits & super::FB_COPY != 0)
+        {
+            self.file_copy_mark(child);
+        }
         let Some((file, exec)) = self
             .vmo(source)
             .and_then(|v| v.out_file.map(|f| (f, v.out_exec)))
