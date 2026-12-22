@@ -8,7 +8,7 @@
 mod common;
 use abi::status::Status;
 use common::*;
-use fileserver::Transport;
+use fileserver::{Lent, Transport};
 use proto::file::{self, flags as fl, op, rights as pr, status as st};
 
 #[derive(Clone, Copy, Debug)]
@@ -1325,4 +1325,176 @@ fn an_append_open_needs_write() {
     );
     assert_eq!(f.open(f.root, "made", 0, pr::READ), Err(st::NOT_FOUND));
     assert!(f.srv.backend.stream_log.is_empty());
+}
+
+/// STR17: the handle an open answers is the lender's duplicate, and the connection is counted at the lender it was answered from: the write lender for a connection with WRITE,
+/// the read lender for one with only READ. A directory, the root of an account and a connection with neither right are counted at none.
+#[test]
+fn an_open_counts_its_connection_at_the_lender_it_was_answered_from() {
+    let mut b = MemBackend::new();
+    b.streams = true;
+    let mut f = Fixture::with(b);
+    let file = f.srv.link.conn(f.file_rw).unwrap().node;
+    let lent = |f: &Fixture, c: u64| f.srv.link.conn(c).unwrap().lent;
+    let (r, s) = f.open_with_stream(f.root, "file", 0, pr::READ).unwrap();
+    assert!(s.is_some());
+    assert_eq!(lent(&f, r), Lent::Read);
+    let (w, _) = f
+        .open_with_stream(f.root, "file", 0, pr::READ | pr::WRITE)
+        .unwrap();
+    assert_eq!(lent(&f, w), Lent::Write, "WRITE wins");
+    let (wo, _) = f.open_with_stream(f.root, "file", 0, pr::WRITE).unwrap();
+    assert_eq!(lent(&f, wo), Lent::Write);
+    assert_eq!(f.srv.backend.lent_counts(file), (1, 2));
+    assert_eq!(f.srv.backend.lenders_made, 2, "one lender of each kind");
+    // a clone is counted at the lender its own rights say
+    let ch = f.channel();
+    let r2 = f
+        .call(w, op::CLONE, 0, pr::READ, 0, 0, b"", Some(ch))
+        .unwrap();
+    assert_eq!(r2.status, 0);
+    assert!(r2.handle.is_some());
+    assert_eq!(f.srv.backend.lent_counts(file), (2, 2));
+    // a directory, an account's root and a file connection with no right of data are counted at none
+    let (d, s) = f
+        .open_with_stream(f.root, "dir", fl::DIRECTORY, pr::READ | pr::ENUMERATE)
+        .unwrap();
+    assert_eq!((s, lent(&f, d)), (None, Lent::None));
+    let (n, s) = f.open_with_stream(f.root, "file", 0, 0).unwrap();
+    assert_eq!((s, lent(&f, n)), (None, Lent::None));
+    assert_eq!(f.srv.backend.lent_counts(file), (2, 2));
+    // closing gives each back, and a lender is closed exactly when its count reaches 0
+    f.srv.close_conn(w);
+    assert_eq!(f.srv.backend.lent_counts(file), (2, 1));
+    assert_eq!(f.srv.backend.lenders_closed, 0);
+    f.srv.close_conn(wo);
+    assert_eq!(f.srv.backend.lent_counts(file), (2, 0));
+    assert_eq!(
+        f.srv.backend.lenders_closed, 1,
+        "the write lender went with its last connection"
+    );
+    f.srv.close_conn(r);
+    assert_eq!(
+        f.srv.backend.lenders_closed, 1,
+        "the read lender has a connection left"
+    );
+}
+
+/// STR17: the count of each lender over a long random run of opens, clones and closes equals a recount of the live connections, and a lender is closed exactly when its
+/// count falls to 0 (the lenders made less those closed are the lenders with a count).
+#[test]
+fn the_lenders_counts_over_random_opens_and_closes_equal_a_recount() {
+    let mut b = MemBackend::new();
+    b.streams = true;
+    let mut f = Fixture::with(b);
+    let file = f.srv.link.conn(f.file_rw).unwrap().node;
+    let other = f.srv.link.conn(f.ro).unwrap().node;
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut live: Vec<u64> = Vec::new();
+    for _ in 0..3000 {
+        match next() % 5 {
+            0 | 1 => {
+                let rights = [pr::READ, pr::WRITE, pr::READ | pr::WRITE, 0][(next() % 4) as usize];
+                let name = if next() % 4 == 0 { "ro" } else { "file" };
+                let rights = if name == "ro" {
+                    rights & pr::READ
+                } else {
+                    rights
+                };
+                if let Ok((c, _)) = f.open_with_stream(f.root, name, 0, rights) {
+                    live.push(c);
+                }
+            }
+            2 if !live.is_empty() => {
+                let from = live[(next() as usize) % live.len()];
+                let conn = f.srv.link.conn(from).unwrap();
+                let (have, is_dir) = (conn.rights, conn.is_dir);
+                if !is_dir {
+                    let rights = have & [pr::READ, pr::WRITE, pr::ALL][(next() % 3) as usize];
+                    let ch = f.channel();
+                    let r = f
+                        .call(from, op::CLONE, 0, rights, 0, 0, b"", Some(ch))
+                        .unwrap();
+                    if r.status == 0 {
+                        live.push(f.srv.link.last_key);
+                    }
+                }
+            }
+            _ if !live.is_empty() => {
+                let i = (next() as usize) % live.len();
+                f.srv.close_conn(live.swap_remove(i));
+            }
+            _ => {}
+        }
+        for node in [file, other] {
+            let (mut r, mut w) = (0, 0);
+            for c in &live {
+                let c = f.srv.link.conn(*c).unwrap();
+                if c.node == node {
+                    match c.lent {
+                        Lent::Read => r += 1,
+                        Lent::Write => w += 1,
+                        Lent::None => {}
+                    }
+                }
+            }
+            assert_eq!(f.srv.backend.lent_counts(node), (r, w), "a recount");
+        }
+        let counted = f
+            .srv
+            .backend
+            .lent
+            .values()
+            .flat_map(|c| c.iter())
+            .filter(|n| **n > 0)
+            .count() as u32;
+        assert_eq!(
+            f.srv.backend.lenders_made - f.srv.backend.lenders_closed,
+            counted,
+            "a lender is closed exactly when its count reaches 0"
+        );
+    }
+}
+
+/// STR17: an open that is refused after the lender was counted gives it back (a connection the port cannot watch, and a lender the server cannot make), and a refusal at the
+/// lender fails the open plainly with nothing made.
+#[test]
+fn a_refused_open_leaves_the_lenders_as_they_were() {
+    let mut b = MemBackend::new();
+    b.streams = true;
+    let mut f = Fixture::with(b);
+    let file = f.srv.link.conn(f.file_rw).unwrap().node;
+    // the endpoint the port cannot serve: the lender counted for it goes back and the made lender is closed
+    let bad = BAD_CHANNEL + 1;
+    let r = f
+        .call(
+            f.root,
+            op::OPEN,
+            0,
+            pr::READ | pr::WRITE,
+            0,
+            0,
+            b"file",
+            Some(bad),
+        )
+        .unwrap();
+    assert_eq!((r.status, r.handle), (st::BAD_REQUEST, None));
+    assert_eq!(f.srv.backend.lent_counts(file), (0, 0));
+    assert_eq!(f.srv.backend.lenders_made, f.srv.backend.lenders_closed);
+    // a server that cannot make its lender: a plain status, no connection, no count
+    f.srv.backend.lender_refusal = Some(Status::NoMemory.code());
+    assert_eq!(
+        f.open(f.root, "file", 0, pr::READ),
+        Err(Status::NoMemory.code())
+    );
+    assert_eq!(f.srv.backend.lent_counts(file), (0, 0));
+    // and the next open is served
+    assert!(f.open(f.root, "file", 0, pr::READ).is_ok());
+    assert_eq!(f.srv.backend.lent_counts(file), (1, 0));
 }

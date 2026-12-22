@@ -638,9 +638,10 @@ mod grants {
         );
     }
 
-    /// The objects that hold a file outside the server are charged to the file's account, a refusal changes nothing, and they are given back with the node.
+    /// The lenders a file's server has made (STR17) are charged to the file's account until its next NO_HOLDERS (`set_hold_cost`), a refusal changes nothing, and what is charged is
+    /// given back with the node.
     #[test]
-    fn the_holders_of_a_file_are_charged_to_its_account() {
+    fn the_lenders_of_a_file_are_charged_to_its_account() {
         let mut fs = small();
         let a = fs.owner_open(ROOT_OWNER, 4 * REAL_CHUNK).unwrap();
         fs.set_actor(a);

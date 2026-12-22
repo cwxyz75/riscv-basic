@@ -1,8 +1,9 @@
 //! The memory filesystem server (S4c, S4-SPEC section 7): speaks the file protocol over channels,
 //! one connection per open node, on top of the pure `memfs` crate. The boot image supplies
 //! `/bin`, `/etc` and `/home` (read-only, backed by the image VMO); `/tmp` is the one writable
-//! directory. A file of `/tmp` is a VMO of its own (T16: `memfs::PagedStore`, `GetVmo` hands out the file itself); the boot image's files are
-//! read-only children of the image's VMO. Single-threaded: one port, every connection bound.
+//! directory. A file of `/tmp` is a VMO of its own (T16: `memfs::PagedStore`); the boot image's files are copies of their bytes (`image_copy`). What a client gets of a file, on
+//! `Open`, `Clone` and `GetVmo`, is a duplicate of a **lender**, a File of the file's VMO that the server keeps for as long as a connection needs it (STR17): the client makes its own
+//! stream from it, in its own job. Single-threaded: one port, every connection bound.
 #![no_std]
 #![no_main]
 
@@ -10,7 +11,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use falloc::{FMap, FSet, FVec, Reserved};
-use fileserver::{Backend, Kind};
+use fileserver::{Backend, Kind, Lent};
 use memfs::{AttrType, Error, Limits, NodeId, PagedStore, StoreError, Vmos, ROOT};
 use proto::file::{self, rights as pr, status};
 use proto::startup::Role;
@@ -26,22 +27,22 @@ use svc::Limits as Limits2;
 /// account (a profile's quota share, or none) the limit of that client. The files' bytes have no limit of the root account's own (QDEF1): memfs's own
 /// limits (`memfs::Limits`, IOL7) are the one ceiling on all files together.
 const POOL: Limits2 = Limits2::NONE;
-/// The rights of a boot-image file's VMO, and of every handle to it memfsd hands out: read and map it, pass it on.
+/// The rights of a lender (a File of a file's VMO) and of every duplicate of it that a read-only connection gets: read and map it, pass it on, and read its size (`object_get_info`'s FILE topic,
+/// AC5). A connection that may write gets WRITE too (Q-PXM Q3), so a shared writable mapping is possible. A File never has COMMIT, RESIZE or WAIT (STR20): a client cannot take the file's
+/// pages or change its size, memfsd does that with its own handle, on `SetSize` (T326, OD241).
 const FILE_VMO_RIGHTS: u32 = Rights::READ.0
     | VmoRights::MAP.bits()
     | Rights::DUPLICATE.0
     | Rights::TRANSFER.0
-    | Rights::INSPECT.0; // (the VMO's size, which a mapper reads: `object_get_info`'s VMO topic, AC5)
-/// The rights of the handle a client gets to a file's VMO from a connection that may write it (Q-PXM Q3): the read-only rights and WRITE, so a
-/// shared writable mapping is possible. Never COMMIT (a commit spends memfsd's job's pages) and never RESIZE (T326, OD241: the client cannot take the
-/// file's pages with `vmo_decommit` or change its size with `vmo_set_size`; memfsd does that with its own handle, on `SetSize`).
-const FILE_VMO_RIGHTS_WRITE: u32 = FILE_VMO_RIGHTS | Rights::WRITE.0;
+    | Rights::INSPECT.0;
 
 /// The keys of the port that are not a connection's: the pager's request channel, and (with a node's number in the low bits) the last holder of a /tmp file's
 /// VMO going (`NO_HOLDERS` on the maker's handle), and of the copy made for a boot-image file's streams.
 const PAGER_KEY: u64 = 1 << 63;
-/// What each object that holds a file outside the server is charged to the file's account (`Fs::set_hold_cost`): a view, a stream and its record.
-const HOLD_COST: usize = 1024;
+/// What each lender the server makes for a file is charged to the file's account (`Fs::set_hold_cost`, STR17), until the file's next NO_HOLDERS: the kernel counts objects, and a client
+/// that keeps the duplicate of a lender keeps its object alive after the server has closed its own handle, so a loop of opens that keep the duplicate and close the connection would
+/// make an object of the server's job for each, unseen. The charge bounds that loop by the account of the file.
+const LENDER_COST: usize = 1024;
 const NOHOLD_KEY: u64 = 1 << 63 | 1 << 62;
 const KEY_NODE: u64 = u32::MAX as u64;
 
@@ -208,11 +209,10 @@ type FConn = fileserver::Conn<NodeId, Ext>;
 struct Tree {
     fs: Fs,
     image_vmo: u64,
-    /// The VMO of each boot-image file a client has asked for (T307, T29): made on the first `GETVMO` of the file and duplicated
-    /// for every later one. Each is that file's pages only (a read-only PRIVATE child of the image, which starts every file on a page and pads it
-    /// with zeros), so a client allowed to read one file learns nothing of another. They are memfsd's (OD212: the creator pays), and cost it no
-    /// pages: a child made from a handle without WRITE is not charged its size (OD213 (9)), only its record.
-    file_vmos: FMap<NodeId, u64>,
+    /// The read lender of each boot-image file a client has opened or asked for (STR17, T307): a File over the file's copy (`image_copies`), made at the first open and kept (an image file has
+    /// no NO_HOLDERS to wait for, so one lender for good, and no more than the number of image files: the bound of what a client can make the server spend on them). It is that
+    /// file's bytes only, so a client allowed to read one file learns nothing of another.
+    image_lenders: FMap<NodeId, u64>,
     /// The pager of the /tmp files' growth and its request channel (the port's `PAGER_KEY`), and the port.
     pager: u64,
     requests: u64,
@@ -357,6 +357,8 @@ impl Backend for Tree {
     }
 
     fn conn_closed(&mut self, conn: FConn) {
+        // (the lender's count falls first: the lender is closed at its last connection, and the node is looked at for NO_HOLDERS after)
+        self.unlend(conn.node, conn.lent);
         if self.held.contains(&conn.node) && self.closing.reserve(1).is_ok() {
             let _ = self.closing.insert_reserved(conn.node);
         }
@@ -520,38 +522,53 @@ impl Backend for Tree {
         )
     }
 
-    /// The stream of a file connection (STR9): a stream over a view of the file's VMO with the rights the open asked for. A /tmp file's VMO is its own (the
-    /// maker's handle is memfsd's), a boot-image file's is a copy of its bytes (`image_copy`) and only readable. The node is held while anybody outside holds the file.
+    /// What the reply of an open of a file carries (STR17): a duplicate of the file's lender, a File of its VMO with READ if the connection has READ and WRITE if it has WRITE (and
+    /// MAP, INSPECT, DUPLICATE and TRANSFER), from which the client makes its stream in its own job. A /tmp file has a read lender and a write lender, made at the first open of their kind and kept
+    /// while a connection is counted at them; a boot-image file has one read lender, over the copy of its bytes (`image_copy`), kept for good. The server makes no object for an open once the
+    /// lender exists: one `handle_duplicate`.
     fn open_data(
         &mut self,
         _ext: &Ext,
         node: NodeId,
         rights: u32,
-        append: bool,
-    ) -> Result<Option<u64>, i32> {
+        _append: bool,
+    ) -> Result<Option<(u64, Lent)>, i32> {
         let (read, write) = (rights & pr::READ != 0, rights & pr::WRITE != 0);
         if !read && !write {
             return Ok(None);
         }
-        let kind = self.fs.kind(node).map_err(|e| err_status(e, 0))?;
-        let (maker, can_write) = match kind {
-            memfs::Kind::File => (self.file_stream_vmo(node)?, write),
-            memfs::Kind::Image => (self.image_copy(node)?, false),
-            _ => return Ok(None),
-        };
-        let view = (can_write)
-            .then_some(Rights::WRITE.0)
-            .into_iter()
-            .chain(read.then_some(Rights::READ.0))
-            .fold(Rights::INSPECT.0, |a, b| a | b);
-        let flags = (u64::from(read) * rt::abi::stream::READ)
-            | (u64::from(can_write) * rt::abi::stream::WRITE)
-            | (u64::from(can_write && append) * rt::abi::stream::APPEND);
-        if flags & (rt::abi::stream::READ | rt::abi::stream::WRITE) == 0 {
-            return Ok(None);
+        match self.fs.kind(node).map_err(|e| err_status(e, 0))? {
+            memfs::Kind::File => {
+                let d = self.dup_tmp_lender(node, read, write)?;
+                Ok(Some((d, if write { Lent::Write } else { Lent::Read })))
+            }
+            memfs::Kind::Image => {
+                // (a file of the boot image is read only whatever the connection says, and no connection is counted: its lender is kept)
+                let l = self.image_lender(node)?;
+                let d = self.dup(l, Self::lender_rights(read, false))?;
+                Ok(Some((d, Lent::None)))
+            }
+            _ => Ok(None),
         }
-        let stream = self.stream_over(maker, u64::from(view), flags, node, kind)?;
-        Ok(Some(stream))
+    }
+
+    fn unlend(&mut self, node: NodeId, lent: Lent) {
+        let write = match lent {
+            Lent::None => return,
+            Lent::Read => false,
+            Lent::Write => true,
+        };
+        let gone = self
+            .fs
+            .file_record_mut(node)
+            .and_then(|f| f.lenders_mut().unlend(write));
+        if let Some(h) = gone {
+            // (a client that still holds a duplicate keeps the File alive: the file stays held, and its writer counted, until the client lets go)
+            sys::handle_close(h);
+            if self.held.contains(&node) && self.closing.reserve(1).is_ok() {
+                let _ = self.closing.insert_reserved(node);
+            }
+        }
     }
 
     fn read(
@@ -603,48 +620,45 @@ impl Backend for Tree {
         Ok((at, n))
     }
 
-    fn get_vmo(&mut self, node: NodeId, conn_rights: u32) -> Result<(u64, u64), i32> {
-        // The handle's rights: WRITE only on a connection that may write (Q-PXM Q3). A file of the boot image is read-only
-        // whatever the connection says.
-        let rights = if conn_rights & pr::WRITE == pr::WRITE {
-            FILE_VMO_RIGHTS_WRITE
-        } else {
-            FILE_VMO_RIGHTS
-        };
+    fn get_vmo(&mut self, node: NodeId, conn_rights: u32, lent: Lent) -> Result<(u64, u64), i32> {
+        // The File's rights: WRITE only on a connection that may write (Q-PXM Q3). A file of the boot image is read-only whatever the connection says.
+        let write = conn_rights & pr::WRITE == pr::WRITE;
         match self.fs.kind(node) {
             Ok(memfs::Kind::Image) => {
-                let (off, len) = self.fs.image_extent(node).unwrap_or((0, 0));
-                // The file's own VMO, read-only: the file starts at offset 0 of it.
-                let v = self.file_vmo(node, off, len)?;
-                // (STR20: what a client holds of a file's VMO is a File, whatever backs it: a plain duplicate of the image's VMO would be memory the client could `vmo_read`, and no `file_copy` source)
-                let d = sys::file_create(v, u64::from(FILE_VMO_RIGHTS), 0);
-                if d.status != 0 {
-                    return Err(d.status);
-                }
-                Ok((d.a1 as u64, len))
+                let (_, len) = self.fs.image_extent(node).unwrap_or((0, 0));
+                // (STR20: what a client holds of a file's VMO is a File, whatever backs it: the lender of the file's copy, which `GETVMO` duplicates and no object is made)
+                let l = self.image_lender(node)?;
+                let d = self.dup(l, Self::lender_rights(true, false))?;
+                Ok((d, len))
             }
             Ok(memfs::Kind::File) => {
-                // A file in memory is its own VMO (T16): made at the first request (or the first byte), kept while the file lives, so
-                // what a mapping shows, `read` and `write` are one thing. The server's handle is the only one with COMMIT.
+                // A connection that holds no lender (it was made without READ or WRITE) has nothing to duplicate.
+                let kind = match lent {
+                    Lent::None => return Err(Status::AccessDenied.code()),
+                    Lent::Read => false,
+                    Lent::Write => true,
+                };
+                // A file in memory is its own VMO (T16): shared at the first request, kept while the file lives, so what a mapping shows, `read` and `write` are one thing (the
+                // file is pinned, charged at least a chunk, from here). The server's handle is the only one with COMMIT.
                 self.file_stream_vmo(node)?;
                 let mut taken = 0;
-                let (v, len) = loop {
+                let len = loop {
                     match self.fs.share_file(node, |st, file, len| {
-                        st.share(file, len).map(|v| (*v, len as u64))
+                        st.share(file, len).map(|_| len as u64)
                     }) {
                         Err(Error::Quota) if self.make_room(node, &mut taken) => {}
                         other => break other.map_err(|e| err_status(e, 0))?,
                     }
                 };
-                // (a view, not a duplicate: what holds it is counted, so the file's unused grant goes back when the last holder leaves)
-                self.charge_holder(node, v)?;
-                self.hold(node)?;
-                let d = sys::file_create(v, u64::from(rights), 0);
-                self.rearm(NOHOLD_KEY | u64::from(node));
-                if d.status != 0 {
-                    return Err(d.status);
-                }
-                Ok((d.a1 as u64, len))
+                // (a duplicate of the connection's own lender, not a new File: the lender counts as a holder from its making, so the file's unused grant goes back when the last
+                // holder leaves, and `GETVMO` costs the server no object)
+                let l = self
+                    .fs
+                    .file_record(node)
+                    .and_then(|f| f.lenders().handle(kind).copied())
+                    .ok_or(Status::BadState.code())?;
+                let d = self.dup(l, Self::lender_rights(true, write))?;
+                Ok((d, len))
             }
             // a directory or a symlink has no bytes to map
             Ok(_) => Err(status::BAD_REQUEST),
@@ -690,25 +704,125 @@ impl Tree {
         let _ = sys::port_rearm(self.port, key);
     }
 
-    /// Keep /tmp file `node` for as long as anybody outside holds its VMO: a reference to the node, taken once.
-    /// The account whose file `node` is pays for the objects that hold it outside the server: one more than the kernel counts now (`outside` of the VMO `maker`), each at
-    /// `HOLD_COST`. The server's job is where the objects are made (it has no handle to a client's job with the right to charge it, and the charge is no
-    /// less the client's: the account of the file is the account of whoever may open it), and a refusal is the opener's, a plain failure.
-    fn charge_holder(&mut self, node: NodeId, maker: u64) -> Result<(), i32> {
-        let mut buf = [0u8; rt::abi::info::VmoInfo::BYTES];
-        let r = sys::object_get_info(maker, rt::abi::info::VMO, &mut buf);
-        if r.status != 0 {
-            return Err(r.status);
-        }
-        let outside = rt::abi::info::VmoInfo::from_bytes(&buf).outside as usize;
+    /// The account whose file `node` is pays for the lenders the server has made for it since its last NO_HOLDERS (`made`, and `extra` more, a lender about to be made): each at
+    /// `LENDER_COST`. The charge is the file's account's and not the opener's (the server holds no job of a client's, and a lender is the server's one object per kind of
+    /// open, not one per open); a refusal is the opener's, a plain failure, and changes nothing.
+    fn charge_lenders(&mut self, node: NodeId, extra: usize) -> Result<(), i32> {
         let mut taken = 0;
         loop {
-            let r = self.fs.set_hold_cost(node, (outside + 1) * HOLD_COST);
-            match r {
+            // (read afresh: making room may let go of other files, and of this one if nobody holds it)
+            let made = self
+                .fs
+                .file_record(node)
+                .map_or(0, |f| f.lenders().made() as usize);
+            match self.fs.set_hold_cost(node, (made + extra) * LENDER_COST) {
                 Err(Error::Quota) if self.make_room(node, &mut taken) => {}
                 other => return other.map_err(|e| err_status(e, 0)),
             }
         }
+    }
+
+    /// The rights of a duplicate of a lender for a connection: READ if it reads, WRITE if it writes and the lender is the write lender, and always MAP, INSPECT, DUPLICATE and
+    /// TRANSFER (never COMMIT, RESIZE or WAIT: a File has none).
+    fn lender_rights(read: bool, write: bool) -> u32 {
+        let base = FILE_VMO_RIGHTS & !Rights::READ.0;
+        base | (u32::from(read) * Rights::READ.0) | (u32::from(write) * Rights::WRITE.0)
+    }
+
+    /// A duplicate of lender `l` with `rights`: the handle the client is answered. The only call an open makes once the lender exists.
+    fn dup(&mut self, l: u64, rights: u32) -> Result<u64, i32> {
+        let d = sys::handle_duplicate(l, rights);
+        if d.status != 0 {
+            return Err(d.status);
+        }
+        Ok(d.a1 as u64)
+    }
+
+    /// The duplicate an open of /tmp file `node` is answered, and the connection's count at its lender (the write lender if the connection writes, else the read lender), made if
+    /// the file has none of that kind. Nothing is counted if any step fails.
+    fn dup_tmp_lender(&mut self, node: NodeId, read: bool, write: bool) -> Result<u64, i32> {
+        let maker = self.file_stream_vmo(node)?;
+        let existing = self
+            .fs
+            .file_record(node)
+            .and_then(|f| f.lenders().handle(write).copied());
+        let (l, fresh) = match existing {
+            Some(l) => (l, false),
+            None => (self.make_lender(node, maker, write)?, true),
+        };
+        match self.dup(l, Self::lender_rights(read, write)) {
+            Ok(d) => {
+                if let Some(f) = self.fs.file_record_mut(node) {
+                    f.lenders_mut().lend(write);
+                }
+                Ok(d)
+            }
+            Err(e) => {
+                if fresh {
+                    // (a lender nobody was counted at is taken back whole, and its charge with it)
+                    let h = self
+                        .fs
+                        .file_record_mut(node)
+                        .and_then(|f| f.lenders_mut().drop_unused(write));
+                    if let Some(h) = h {
+                        sys::handle_close(h);
+                    }
+                    let _ = self.charge_lenders(node, 0);
+                    self.rearm(NOHOLD_KEY | u64::from(node));
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Make the lender of kind `write` of /tmp file `node` from its maker: a File with the rights of a connection of that kind, charged to the file's account until the next
+    /// NO_HOLDERS, and the node held from here (a lender is a holder outside the server, so the kernel's `outside` is at least 1 while it lives and NO_HOLDERS cannot rise). The write
+    /// lender counts in `write_out` from its making until it and every duplicate of it are gone, so a writer is counted from the moment the server answered the open.
+    fn make_lender(&mut self, node: NodeId, maker: u64, write: bool) -> Result<u64, i32> {
+        // (the charge first: making room for it may let go of this very file if nobody holds it, and the hold is taken after)
+        self.charge_lenders(node, 1)?;
+        let undo = |t: &mut Tree| {
+            let _ = t.charge_lenders(node, 0);
+        };
+        if let Err(e) = self.hold(node) {
+            undo(self);
+            return Err(e);
+        }
+        let v = sys::file_create(maker, u64::from(Self::lender_rights(true, write)), 0);
+        // (the binding is oneshot: armed again now that something was made from the VMO, and quiet while the lender lives)
+        self.rearm(NOHOLD_KEY | u64::from(node));
+        if v.status != 0 {
+            undo(self);
+            return Err(v.status);
+        }
+        let h = v.a1 as u64;
+        match self.fs.file_record_mut(node) {
+            Some(f) => f.lenders_mut().put(write, h),
+            None => {
+                sys::handle_close(h);
+                undo(self);
+                return Err(status::BAD_REQUEST);
+            }
+        }
+        Ok(h)
+    }
+
+    /// The read lender of boot-image file `node`: a File over the copy of its bytes, made at the first open and kept.
+    fn image_lender(&mut self, node: NodeId) -> Result<u64, i32> {
+        if let Some(&l) = self.image_lenders.get(&node) {
+            return Ok(l);
+        }
+        self.image_lenders.reserve(1).map_err(no_memory)?;
+        let copy = self.image_copy(node)?;
+        let v = sys::file_create(copy, u64::from(Self::lender_rights(true, false)), 0);
+        if v.status != 0 {
+            return Err(v.status);
+        }
+        // (room was made above: this cannot refuse)
+        self.image_lenders
+            .insert_reserved(node, v.a1 as u64)
+            .reserved();
+        Ok(v.a1 as u64)
     }
 
     fn hold(&mut self, node: NodeId) -> Result<(), i32> {
@@ -829,40 +943,6 @@ impl Tree {
         Ok(v)
     }
 
-    /// A stream with `flags` over a view of `maker` with the rights `view`.
-    fn stream_over(
-        &mut self,
-        maker: u64,
-        view: u64,
-        flags: u64,
-        node: NodeId,
-        kind: memfs::Kind,
-    ) -> Result<u64, i32> {
-        let tmp = kind == memfs::Kind::File;
-        let key = NOHOLD_KEY | u64::from(node);
-        // (the charge first: making room for it may let go of this very file if nobody holds it, and the hold is taken after)
-        self.charge_holder(node, maker)?;
-        if tmp {
-            self.hold(node)?;
-        }
-        let v = sys::file_create(maker, view, 0);
-        if v.status != 0 {
-            if tmp {
-                self.rearm(key);
-            }
-            return Err(v.status);
-        }
-        let st = sys::stream_create(v.a1 as u64, flags, 0, 0);
-        sys::handle_close(v.a1 as u64);
-        if tmp {
-            self.rearm(key);
-        }
-        if st.status != 0 {
-            return Err(st.status);
-        }
-        Ok(st.a1 as u64)
-    }
-
     /// The requests the kernel has written on the pager's channel (a bounded batch per wake-up: what is left reports again): a stream write past a file's limit
     /// asks for a grant.
     fn page_requests(&mut self) {
@@ -958,6 +1038,10 @@ impl Tree {
             return;
         }
         self.revoke(node);
+        // (every lender is gone: the kernel's level says nobody holds the file, and the server's handles were closed with their last connection)
+        if let Some(f) = self.fs.file_record_mut(node) {
+            f.lenders_mut().reset_made();
+        }
         let _ = self.fs.set_hold_cost(node, 0);
         self.closing.remove(&node);
         self.held.remove(&node);
@@ -997,44 +1081,6 @@ impl Tree {
             }
         }
         any
-    }
-
-    /// The VMO of image file `node` (its data at `off`, `len` bytes, in the image): the one made earlier, or a new read-only PRIVATE child of the
-    /// image over the file's pages (`proto::bootimg` starts every file on a page and zeros the rest of its last page: the kernel builds the image, and
-    /// `init`, `sessiond` and `authd` check the padding with `parse`; memfsd reads only the table), narrowed to
-    /// `FILE_VMO_RIGHTS`; an empty file's is one zero page of its own (a child cannot be empty, and the page of the image at an empty file's offset
-    /// is the next file's). The error is the status to answer.
-    fn file_vmo(&mut self, node: NodeId, off: u64, len: u64) -> Result<u64, i32> {
-        if let Some(&v) = self.file_vmos.get(&node) {
-            return Ok(v);
-        }
-        if self.file_vmos.reserve(1).is_err() {
-            return Err(status::QUOTA);
-        }
-        let made = if len == 0 {
-            sys::vmo_create(1)
-        } else {
-            sys::vmo_create_child(
-                self.image_vmo,
-                off,
-                len.div_ceil(4096).saturating_mul(4096),
-                0,
-                rt::abi::child_flags::PRIVATE,
-            )
-        };
-        if made.status != 0 {
-            return Err(made.status);
-        }
-        let r = sys::handle_replace(made.a1 as u64, FILE_VMO_RIGHTS);
-        if r.status != 0 {
-            // (the handle is invalid after a replace that got past its checks; closing it covers one that did not)
-            sys::handle_close(made.a1 as u64);
-            return Err(r.status);
-        }
-        let v = r.a1 as u64;
-        // (room was made above: this cannot refuse)
-        self.file_vmos.insert_reserved(node, v).reserved();
-        Ok(v)
     }
 }
 
@@ -1202,7 +1248,7 @@ pub fn app_main() -> i32 {
             Tree {
                 fs,
                 image_vmo,
-                file_vmos: FMap::new(),
+                image_lenders: FMap::new(),
                 pager,
                 requests,
                 port: p.a1 as u64,
