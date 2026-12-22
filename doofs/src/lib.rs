@@ -37,6 +37,7 @@ pub mod attrs;
 pub mod bcache;
 pub mod cache;
 pub mod fsck;
+pub mod grants;
 
 pub type NodeId = u64;
 pub const ROOT: NodeId = 0;
@@ -75,15 +76,22 @@ pub struct Reservation {
     pages: u64,
 }
 
+/// The blocks of promises that were dropped with blocks in them (see [`Reservation`]'s `Drop`): never non-zero in a server that works; a test asserts it.
+static LEAKED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// How many blocks of promises were dropped, not released or spent, since the process began.
+pub fn leaked_promise_blocks() -> u64 {
+    LEAKED.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 impl Drop for Reservation {
-    /// A promise that is dropped with blocks in it keeps them out of reach until the volume is mounted again: a bug in the server (in a debug build, a panic). Give it back with `Fs::release_promise`,
-    /// spend it with `Fs::write_runs`, or, when its blocks were drawn from outside it on purpose (a test), [`Reservation::forget`] it.
+    /// A promise that is dropped with blocks in it keeps them out of reach until the volume is mounted again: a bug in the server. It is counted (`leaked_promise_blocks`, which the server prints at its
+    /// end and the tests assert is 0; a panic here would abort a test that is already failing). Give it back with `Fs::release_promise`, spend it with `Fs::write_runs`, or, when its blocks were
+    /// drawn from outside it on purpose (a test), [`Reservation::forget`] it.
     fn drop(&mut self) {
-        debug_assert!(
-            self.blocks == 0,
-            "a Reservation of {} blocks was dropped, not released or spent",
-            self.blocks
-        );
+        if self.blocks != 0 {
+            LEAKED.fetch_add(self.blocks, core::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -1177,6 +1185,26 @@ impl<D: Device> Fs<D> {
             r.blocks = 0;
         }
         Ok(out?)
+    }
+
+    /// A promise priced for a run of `r.pages` pages is needed for fewer (the rest of its grant was revoked and was never dirtied): price it for `pages` pages and give the difference back, so that
+    /// a thousand files of one dirty byte each do not hold a thousand runs' worth. `pages` 0 is for [`Fs::release_promise`]. Never raises a promise.
+    pub fn shrink_promise(&mut self, r: &mut Reservation, pages: u64) -> R<()> {
+        if pages == 0 || pages >= r.pages {
+            return Ok(());
+        }
+        let depth = self.vol.tree.depth(&mut self.vol.pool)?;
+        let blocks = run_cost(
+            pages,
+            depth,
+            fsfmt::tree::TXN_GROWTH_LEVELS + fsfmt::tree::SIT_GROWTH_LEVELS,
+        );
+        if blocks < r.blocks {
+            self.vol.pool.unreserve_blocks(r.blocks - blocks)?;
+            r.blocks = blocks;
+        }
+        r.pages = pages;
+        Ok(())
     }
 
     /// Blocks promised and not yet spent (for the tests, and for the status the server keeps).

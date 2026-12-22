@@ -487,11 +487,31 @@ fn run(seed: u64, steps: usize) {
                 let id = p.pick(&mut r);
                 let off = [0, 0, 1, 100, 4095, 4096, 4097, 9000, 20000, 24000][r.below(10)];
                 let bytes = data(&mut r);
-                same(
-                    &what,
-                    p.m.write(id, off, &bytes),
-                    p.d.write(p.did(id), off, &bytes),
-                );
+                if r.below(3) == 0 {
+                    // STR10: the bytes arrive as a writeback of a grant (whole pages from a page boundary, one transaction with a promise), and the size comes with them
+                    let off = off / 4096 * 4096;
+                    let promise =
+                        p.d.reserve_pages((bytes.len() as u64).div_ceil(4096).max(1))
+                            .unwrap();
+                    let d = match p.d.write_runs(p.did(id), &[(off, &bytes[..])], promise) {
+                        Ok((n, left)) => {
+                            p.d.release_promise(left).unwrap();
+                            Ok(n)
+                        }
+                        Err((e, left)) => {
+                            p.d.release_promise(left).unwrap();
+                            Err(e)
+                        }
+                    };
+                    seen("write_runs".into());
+                    same(&what, p.m.write(id, off, &bytes), d);
+                } else {
+                    same(
+                        &what,
+                        p.m.write(id, off, &bytes),
+                        p.d.write(p.did(id), off, &bytes),
+                    );
+                }
             }
             15..=16 => {
                 let id = p.pick(&mut r);

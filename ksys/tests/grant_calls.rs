@@ -425,6 +425,28 @@ fn a_failed_grant_ends_the_write_with_the_bytes_already_granted_or_the_status() 
     assert_eq!(w.write(id, None, 100, 0, &mut at), Err(VmoError::NeedGrant));
 }
 
+/// STR10 (ABI 35.1): a server tells a full volume (`NoSpace`) from its own budget of unwritten data (`Budget`) and from a limit (`Quota`): `pager_fail_grant` takes both,
+/// and the waiting write ends with the very status, so the library can give ENOSPC, ENOBUFS and EDQUOT.
+#[test]
+fn a_failed_grant_may_say_no_space_or_budget() {
+    for (n, status) in [(10u64, Status::NoSpace), (11, Status::Budget)] {
+        let mut w = world();
+        let (id, vh) = granted_file(&mut w, 16, 0);
+        let mut at = client();
+        assert_eq!(
+            w.write(id, None, PAGE as usize, 0, &mut at),
+            Err(VmoError::NeedGrant)
+        );
+        w.wait_for_grant(n, id, at.grant_need()).unwrap();
+        assert_eq!(w.fail(vh, 0, PAGE, status, GRANT), Ok(()));
+        assert_eq!(w.result_of(n), Some(Err(status)));
+    }
+    // (the codes are the ones the library maps)
+    assert_eq!(Status::from_code(-19), Some(Status::NoSpace));
+    assert_eq!(Status::from_code(-20), Some(Status::Budget));
+    assert_eq!(Status::from_code(-21), None);
+}
+
 #[test]
 fn the_death_of_the_pager_ends_the_wait_and_a_later_wait_is_refused() {
     let mut w = world();

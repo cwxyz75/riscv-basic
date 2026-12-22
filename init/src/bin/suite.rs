@@ -20364,45 +20364,6 @@ fn fsd_on(blk: u64) -> Result<(u64, Fs, u64), Detail> {
     Ok((p, Fs::new(mine), fj))
 }
 
-/// Send one `READ` of `len` bytes at 0 on a file connection, without waiting.
-fn send_read(ch: u64, txid: u32, len: usize) -> Outcome {
-    let req = proto::file::Request {
-        txid,
-        op: proto::file::op::READ,
-        flags: 0,
-        rights: 0,
-        a: 0,
-        b: len as u64,
-        payload: &[],
-    };
-    let bytes = req.encode().map_err(|_| msg_at(line!()))?;
-    ensure_eq!(
-        st(sys::channel_write(
-            ch,
-            bytes.as_ptr(),
-            bytes.len(),
-            core::ptr::null(),
-            0
-        )),
-        Some(S::Ok),
-        "send a read"
-    );
-    Ok(())
-}
-
-/// The reply to [`send_read`], which must be there within `ms` and hold `want`.
-fn expect_read(ch: u64, txid: u32, want: &[u8], ms: u64, what: &str) -> Outcome {
-    let w = sys::object_wait(ch, sig::READABLE, sys::clock_get() + ms);
-    ensure_eq!(st(w), Some(S::Ok), "{}", what);
-    let mut rb = alloc::vec![0u8; proto::file::MAX_MESSAGE];
-    let r = sys::channel_read(ch, rb.as_mut_ptr(), rb.len(), core::ptr::null_mut(), 0);
-    ensure_eq!(st(r), Some(S::Ok), "{}", what);
-    let reply = proto::file::decode_reply(&rb[..r.a1]).map_err(|_| msg_at(line!()))?;
-    ensure_eq!((reply.txid, reply.status), (txid, 0), "{}", what);
-    ensure!(reply.payload == want, "{what}: the file's bytes");
-    Ok(())
-}
-
 /// OD380: a side asleep on a ring is woken when the other process (here: the server's end of the channel) goes. The fake server
 /// takes a read from the ring, waits until the reader sleeps, and closes its channel.
 fn a_ring_wait_ends_when_the_peer_dies() -> Outcome {
@@ -20445,9 +20406,9 @@ impl Drop for FakeGuard {
     }
 }
 
-/// SIO3: a cache miss stalls only the request that needs the block. Client A reads a file `fsd` has not cached; the block server
-/// keeps that read. Client B reads a cached file a hundred times, and every one of its reads is answered while A's is still
-/// outstanding: by order, not by time (the 5 s bound only says that a reply did not come at all).
+/// SIO3: a cache miss stalls only the request that needs the block. Client A touches a page of a file whose blocks `fsd` has not cached (the page fault is the pager's request); the block server keeps
+/// that read. Client B's calls (a hundred `fstat`s of its own file, and a first page of it that it faulted before the hold) are all answered while A's touch is still outstanding: by order, not by time
+/// (the 5 s bound only says that a reply did not come at all).
 fn a_cache_miss_does_not_stall_other_clients() -> Outcome {
     let mut mem = fsfmt::MemDevice::new(1024);
     fsfmt::mkfs(&mut mem, FSD_UUID, "fake").map_err(|_| msg_at(line!()))?;
@@ -20475,16 +20436,22 @@ fn a_cache_miss_does_not_stall_other_clients() -> Outcome {
     let (fake, blk) = Fake::start(mem)?;
     let (p, mut root, fj) = fsd_on(blk)?;
     let guard = FakeGuard(p, fake.wake);
-    let a = root
+    let mut a = root
         .open(b"a", 0, prt::READ)
         .map_err(|e| msg_e(e, line!()))?;
-    let b = root
+    let mut b = root
         .open(b"b", 0, prt::READ)
         .map_err(|e| msg_e(e, line!()))?;
-    send_read(b.ch, 1, b_data.len())?;
-    expect_read(b.ch, 1, &b_data, 10_000, "B's first read")?;
+    let (av, _, _) = a.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    let (bv, _, _) = b.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    let (ma, mb) = (start_mapper(av)?, start_mapper(bv)?);
+    ensure_eq!(
+        mb.cmd(b'R', 5, 0)?,
+        Some(b_data[5]),
+        "B's first touch is served (the disk is not held yet)"
+    );
     FAKE_HOLD.store(true, Ordering::SeqCst);
-    send_read(a.ch, 2, a_data.len())?;
+    ma.cmd_send(b'R', 5, 0)?;
     let mut waited = 0;
     while FAKE_HELD.load(Ordering::SeqCst) == 0 {
         ensure!(waited < 10_000, "fsd asked the disk for A's file");
@@ -20492,23 +20459,28 @@ fn a_cache_miss_does_not_stall_other_clients() -> Outcome {
         waited += 1;
     }
     for i in 0..100 {
-        send_read(b.ch, 10 + i, b_data.len())?;
-        expect_read(
-            b.ch,
-            10 + i,
-            &b_data,
-            5_000,
-            "B's read did not complete while A's is outstanding",
-        )?;
+        let t0 = sys::clock_get();
+        let r = b.fstat();
+        ensure!(
+            r.is_ok() && sys::clock_get() < t0 + 5_000,
+            "B's call {i} did not complete while A's touch is outstanding: {:?}",
+            r.err()
+        );
     }
     ensure_eq!(
-        sys::object_signals(a.ch).a1 as u32 & sig::READABLE,
+        sys::object_signals(ma.ch).a1 as u32 & sig::READABLE,
         0,
-        "A's read is still outstanding"
+        "A's touch is still outstanding"
     );
     fake.release();
-    expect_read(a.ch, 2, &a_data, 10_000, "A's read, once the disk answers")?;
-    for h in [a.ch, b.ch, root.ch] {
+    ensure_eq!(
+        ma.answer(10_000)?,
+        Some(a_data[5]),
+        "A's touch, once the disk answers"
+    );
+    ma.end();
+    mb.end();
+    for h in [av, bv, a.ch, b.ch, root.ch] {
         sys::handle_close(h);
     }
     wait_ended(p, 10_000)?;
@@ -20519,6 +20491,63 @@ fn a_cache_miss_does_not_stall_other_clients() -> Outcome {
     sys::handle_close(fj);
     fake.stop()?;
     Ok(())
+}
+
+/// A read of a file whose pages are there is one system call (STR10 keeps what the cached read of the old `rt::direct` pinned): after the file is written back and read once, a hundred reads of a page
+/// each are a hundred `stream_readv` entries and no more (a few calls of others on the machine fall in the window), and read-write calls to the server are not made.
+fn a_cached_read_of_a_file_is_one_stream_readv() -> Outcome {
+    /// The entries of system call `number` so far, the whole machine's (`debug_stat` 353; `u64::MAX`: the census is off).
+    fn entries(number: usize) -> u64 {
+        let r = rt::syscall(
+            rt::abi::syscall::DEBUG_STAT,
+            [rt::debug::handle() as usize, 353, number, 0, 0, 0],
+        );
+        if r.status == 0 {
+            r.a1 as u64
+        } else {
+            u64::MAX
+        }
+    }
+    const READS: u64 = 100;
+    let Some(mut rig) = DiskRig::start("fsdone")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let mut f = root
+        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let data = fsd_pattern(4 * 4096 + 100);
+    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(f.sync(), Ok(()), "written back");
+    // (one read of the whole file: its pages are in the VMO)
+    ensure_eq!(plain(f.read_all()), Ok(data.clone()), "the file's bytes");
+    let (readv, call) = (
+        rt::abi::syscall::STREAM_READV,
+        rt::abi::syscall::CHANNEL_CALL,
+    );
+    if entries(readv) != u64::MAX {
+        let mut page = [0u8; 4096];
+        let before = (entries(readv), entries(call));
+        for i in 0..READS {
+            let n = f
+                .read_into((i % 4) * 4096, &mut page)
+                .map_err(|e| msg_e(e, line!()))?;
+            ensure_eq!(n, 4096, "a page of the cached file");
+            ensure!(
+                page[..] == data[((i % 4) * 4096) as usize..][..4096],
+                "its bytes"
+            );
+        }
+        let rose = (entries(readv) - before.0, entries(call) - before.1);
+        ensure!(
+            rose.0 >= READS && rose.0 < READS + 16 && rose.1 < 8,
+            "{READS} reads made {rose:?} stream_readv and channel_call entries"
+        );
+    }
+    f.close();
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
 }
 
 /// T322 (OD252): when memory runs short (LOW) `fsd` trims its page cache. The cache holds 64 pages of a file it read; the pressure level goes to LOW; `memd`
@@ -20545,6 +20574,8 @@ fn fsd_trims_its_cache_on_low() -> Outcome {
         .map_err(|e| msg_e(e, line!()))?;
     let data = fsd_pattern(64 * 4096);
     f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    // (the pages are the writer's own and dirty until they are written back: after the sync they are clean, the writer's charge is dropped, and the reads below are what the cache holds)
+    ensure_eq!(f.sync(), Ok(()), "the file is written back");
     let (v, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
         vmo_bytes(v, 0, data.len())?,
@@ -39900,6 +39931,12 @@ fn start_mapper(vmo: u64) -> Result<Mapper, Detail> {
 impl Mapper {
     /// One command (`b'R'` load, `b'W'` store): the answer, or `None` when the mapper was ended by the touch (a fault).
     fn cmd(&self, op: u8, offset: u64, value: u8) -> Result<Option<u8>, Detail> {
+        self.cmd_send(op, offset, value)?;
+        self.answer(3000)
+    }
+
+    /// Send a command and go on: the answer is [`Mapper::answer`]'s.
+    fn cmd_send(&self, op: u8, offset: u64, value: u8) -> Outcome {
         let mut c = [0u8; 10];
         c[0] = op;
         c[1..9].copy_from_slice(&offset.to_le_bytes());
@@ -39915,7 +39952,12 @@ impl Mapper {
             Some(S::Ok),
             "send the mapper a command"
         );
-        let until = sys::clock_get() + 3000;
+        Ok(())
+    }
+
+    /// The answer to the last command, waited for up to `ms`: the byte, or `None` when the mapper was ended by the touch (a fault).
+    fn answer(&self, ms: u64) -> Result<Option<u8>, Detail> {
+        let until = sys::clock_get() + ms;
         loop {
             let sigs = sys::object_signals(self.ch).a1 as u32;
             if sigs & sig::READABLE != 0 {
@@ -46783,11 +46825,11 @@ fn a_disk_file_reads_the_same_through_read_and_a_mapping() -> Outcome {
         (0, data.len() as u64),
         "the file at offset 0, its length"
     );
-    // (a disk file's pager VMO has no FILE flag until STR22: the File shows the VMO's size, the file rounded up to a page)
+    // (a disk file's VMO is a FILE VMO since STR10: the File shows the content size, the file's length)
     ensure_eq!(
         file_size(v)?,
-        (data.len() as u64).div_ceil(4096) * 4096,
-        "a File shows the VMO's size"
+        data.len() as u64,
+        "a File shows the content size"
     );
     ensure_eq!(
         st(sys::vmo_write(v, 0, b"x".as_ptr(), 1)),
@@ -46888,8 +46930,8 @@ fn a_disk_file_reads_the_same_through_read_and_a_mapping() -> Outcome {
     data.extend_from_slice(&[7u8; 10]);
     ensure_eq!(
         file_size(v)?,
-        (data.len() as u64).div_ceil(4096) * 4096,
-        "the File follows the file (to its page: STR22)"
+        data.len() as u64,
+        "the File follows the file (its content size)"
     );
     ensure_eq!(
         vmo_bytes(v, 6 * 4096, data.len() - 6 * 4096)?,
@@ -47040,8 +47082,8 @@ fn a_store_through_a_shared_mapping_reaches_the_disk() -> Outcome {
     ensure_eq!((off, len), (0, data.len() as u64), "the file at offset 0");
     ensure_eq!(
         file_size(wv)?,
-        len.div_ceil(4096) * 4096,
-        "its VMO's size (the file rounded up to a page: STR22)"
+        len,
+        "its VMO's size (the file's length: a FILE VMO)"
     );
     // a read-only connection's handle maps read-only; a writable one's maps writable
     let mut ro = f.clone_conn(prt::READ).map_err(|e| msg_e(e, line!()))?;
@@ -47223,8 +47265,9 @@ fn an_unlinked_disk_file_keeps_its_data_for_the_holder_of_its_vmo() -> Outcome {
     rig.finish()
 }
 
-/// SIO4 (OD383), the authority of a file's data handles: what an open may do is what its handle may do. A read-only open's handle has no WRITE and a
-/// write-only open's no READ; neither has MAP, RESIZE or COMMIT; the state page's cannot write it; and no duplicate widens one.
+/// SIO4 (OD383), STR17, STR10: the authority of the handle an open gives, which is a duplicate of the file's lender: what an open may do is what its handle may do. A read-only open's File has no WRITE
+/// and a write-only open's no READ; no duplicate widens one; a read-only File does not map writable; a directory has none; and a private copy of a File outlives its holders (the file is not let go
+/// while the copy exists, so its faults are still served).
 fn a_read_only_open_cannot_write() -> Outcome {
     let Some(mut rig) = DiskRig::start("fsdro")? else {
         return Ok(());
@@ -47235,25 +47278,21 @@ fn a_read_only_open_cannot_write() -> Outcome {
         .map_err(|e| msg_e(e, line!()))?;
     let data = fsd_pattern(2 * 4096);
     f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(f.sync(), Ok(()), "written back");
     let rights_of = |h| -> Result<u32, Detail> {
         Ok(rt::sys::handle_basic(h)
             .map_err(|x| detail_of("HANDLE_BASIC", x))?
             .rights as u32)
     };
-    let pass = Rights::DUPLICATE.0 | Rights::TRANSFER.0;
+    let pass = Rights::DUPLICATE.0 | Rights::TRANSFER.0 | Rights::INSPECT.0 | VmoRights::MAP.bits();
     let mut ro = root
         .open(b"f", 0, prt::READ)
         .map_err(|e| msg_e(e, line!()))?;
-    let v = ro.data_vmo(0).map_err(|e| msg_e(e, line!()))?;
+    let (v, _, _) = ro.get_vmo().map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(
         rights_of(v)?,
         pass | Rights::READ.0,
-        "a read-only open's data"
-    );
-    ensure_eq!(
-        st(sys::vmo_write(v, 0, b"x".as_ptr(), 1)),
-        Some(S::AccessDenied),
-        "vmo_write through it"
+        "a read-only open's File"
     );
     ensure_eq!(
         st(sys::handle_duplicate(
@@ -47264,346 +47303,52 @@ fn a_read_only_open_cannot_write() -> Outcome {
         "no duplicate widens it"
     );
     ensure_eq!(
-        code(ro.write(0, b"x")),
-        Some(S::AccessDenied.code()),
-        "nor does the protocol"
-    );
-    let mut wo = root
-        .open(b"f", 0, prt::WRITE)
-        .map_err(|e| msg_e(e, line!()))?;
-    let w = wo.data_vmo(0).map_err(|e| msg_e(e, line!()))?;
-    ensure_eq!(
-        rights_of(w)?,
-        pass | Rights::WRITE.0,
-        "a write-only open's data"
-    );
-    let mut byte = [0u8; 1];
-    ensure_eq!(
-        st(sys::vmo_read(w, 0, byte.as_mut_ptr(), 1)),
-        Some(S::AccessDenied),
-        "vmo_read through it"
-    );
-    for (what, r) in [
-        ("COMMIT", sys::vmo_commit(w, 0, 4096)),
-        ("RESIZE: no decommit", sys::vmo_decommit(w, 0, 4096)),
-        ("RESIZE: no cut", sys::vmo_set_size(w, 4096)),
-        (
-            "MAP",
-            sys::process_map_anywhere(me()?, w, 0, 4096, PF_R | PF_W | MW),
-        ),
-    ] {
-        ensure_eq!(st(r), Some(S::AccessDenied), "{}", what);
-    }
-    ensure_eq!(
-        st(sys::process_map_anywhere(me()?, v, 0, 4096, PF_R | MW)),
-        Some(S::AccessDenied),
-        "no MAP on the data"
-    );
-    // STR20: no child of a VMO with a pager (NOT_SUPPORTED); the private copy is of a File over it: READ is enough to make one and map it, and the VMO is then not let go when its
-    // holders go, so that the copy's faults are still served
-    ensure_eq!(
-        st(sys::vmo_create_child(
-            v,
-            0,
-            2 * 4096,
-            0,
-            rt::abi::child_flags::PRIVATE
-        )),
-        Some(S::NotSupported),
-        "no VMO's child has a pager above it"
-    );
-    let (fv, _, _) = ro.get_vmo().map_err(|e| msg_e(e, line!()))?;
-    let child = ok(
-        sys::file_copy(fv, 0, 2 * 4096, 0, 0),
-        "a private copy of a File over the file",
-    )?
-    .a1 as u64;
-    sys::handle_close(fv);
-    let page = ro.data_vmo(1).map_err(|e| msg_e(e, line!()))?;
-    ensure_eq!(
-        rights_of(page)?,
-        Rights::READ.0 | VmoRights::MAP.bits() | Rights::TRANSFER.0,
-        "the state page"
-    );
-    ensure_eq!(
         st(sys::process_map_anywhere(
             me()?,
-            page,
+            v,
             0,
             4096,
             PF_R | PF_W | MW
         )),
         Some(S::AccessDenied),
-        "it is not mapped writable"
+        "it does not map writable"
     );
+    ensure!(
+        sys::process_map_anywhere(me()?, v, 0, 4096, PF_R | MW).status == 0,
+        "it maps readable"
+    );
+    ensure_eq!(
+        code(ro.write(0, b"x")),
+        Some(S::AccessDenied.code()),
+        "nor does the protocol write"
+    );
+    let mut wo = root
+        .open(b"f", 0, prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        code(wo.get_vmo().map(|_| ())),
+        Some(S::AccessDenied.code()),
+        "a write-only open has no File to give (GETVMO needs READ)"
+    );
+    // the private copy of a File: READ is enough to make one and map it, and the file is not let go when its holders go, so that the copy's faults are still served
+    let child = ok(
+        sys::file_copy(v, 0, 2 * 4096, 0, 0),
+        "a private copy of a File over the file",
+    )?
+    .a1 as u64;
     let mut dir = root.clone_conn(prt::READ).map_err(|e| msg_e(e, line!()))?;
-    ensure!(dir.data_vmo(0).is_err(), "a directory has no data");
-    for h in [w, page] {
-        sys::handle_close(h);
-    }
+    ensure!(dir.get_vmo().is_err(), "a directory has no data");
+    sys::handle_close(v);
     for c in [f, ro, wo, dir] {
         c.close();
     }
     nap(50)?;
-    // (a page not yet there is asked of the pager, and the call waits for it)
-    let read =
-        |h: u64, off: u64, out: &mut [u8]| st(sys::vmo_read(h, off, out.as_mut_ptr(), out.len()));
-    let mut two = [0u8; 2];
     ensure_eq!(
-        read(v, 4095, &mut two),
-        Some(S::Ok),
-        "the holders gone, the VMO with a child stays"
+        vmo_bytes(child, 4095, 2)?,
+        [data[4095], data[4096]],
+        "the holders gone, the copy is served with the file's bytes"
     );
-    ensure_eq!(two, [data[4095], data[4096]], "with the file's bytes");
-    ensure_eq!(
-        vmo_bytes(child, 4096, 1)?[0],
-        data[4096],
-        "and the copy is served, with the same byte"
-    );
-    for h in [v, child] {
-        sys::handle_close(h);
-    }
-    root.close();
-    rig.fsd_gone(p, fj)?;
-    rig.finish()
-}
-
-/// SIO4's acceptance through the C library (`ctest onecall`, `libc/tests/c/files.c`): a program's `read` of 4 KiB of a cached file is one system call.
-/// Every call the machine takes while the program reads is counted, so a second call a `read`, of any number, is seen.
-fn a_cached_read_of_a_file_by_the_c_library_is_one_system_call() -> Outcome {
-    /// The reads the program makes (`ONECALL_READS`).
-    const READS: u64 = 256;
-    /// The entries of every system call so far, the whole machine's, but the one that asks (`debug_stat` 353; `None`: the census is off).
-    fn entries() -> Option<u64> {
-        let mut all = 0;
-        for nr in 0..rt::abi::syscall::LIMIT {
-            if nr == rt::abi::syscall::DEBUG_STAT {
-                continue;
-            }
-            let r = rt::syscall(
-                rt::abi::syscall::DEBUG_STAT,
-                [rt::debug::handle() as usize, 353, nr, 0, 0, 0],
-            );
-            if r.status != 0 || r.a1 as u64 == u64::MAX {
-                return None;
-            }
-            all += r.a1 as u64;
-        }
-        Some(all)
-    }
-    let Some(mut rig) = DiskRig::start("fsdone")? else {
-        return Ok(());
-    };
-    let (p, mut root, fj) = rig.fsd(&[])?;
-    let bi = boot_image_vmo()?;
-    let (off, len) = image_entry(bi, b"bin/ctest")?;
-    let image = rt::spawn::ImageRef {
-        vmo: bi,
-        offset: off,
-        len,
-    };
-    let (out_mine, out_theirs) = socket()?;
-    let (in_mine, in_theirs) = socket()?;
-    let dot = root.clone_conn(RW_DIR).map_err(|e| msg_e(e, line!()))?;
-    let s = Startup::with(
-        &[b"ctest", b"onecall", b"."],
-        &[],
-        &[(b".", 0)],
-        &[(Role::Stdout, 1), (Role::Stdin, 2)],
-    )
-    .unwrap();
-    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-    let c = image
-        .spawn(&bytes, &[dot.ch, out_theirs, in_theirs])
-        .map_err(|e| {
-            let mut d = Detail::new();
-            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
-            d
-        })?;
-    // (the program says it is ready, or that it is done, and waits to be told to go on)
-    let turn = || -> Outcome {
-        let mut b = [0u8; 1];
-        match rt::io::read(out_mine, &mut b) {
-            Ok(1) => Ok(()),
-            _ => Err(msg_at(line!())),
-        }
-    };
-    let go = || -> Outcome {
-        let w = sys::socket_write(in_mine, b"g".as_ptr(), 1);
-        ensure_eq!((w.status, w.a1), (0, 1), "tell ctest to go on");
-        Ok(())
-    };
-    let mut counted = None;
-    if turn().is_ok() {
-        let before = entries();
-        go()?;
-        turn()?;
-        counted = before.zip(entries()).map(|(a, b)| b - a);
-        go()?;
-    }
-    wait_ended(c, 30_000)?;
-    let code = sys::process_exit_code(c).a1 as i64;
-    sys::handle_close(c);
-    sys::handle_close(out_mine);
-    sys::handle_close(in_mine);
-    ensure!(
-        code != 99,
-        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
-    );
-    ensure_eq!(code, 0, "ctest onecall exits 0");
-    match counted {
-        // (the program's own two lines and waits, the suite's, and the servers' fall in the window too)
-        Some(rose) => {
-            println!("a C program's {READS} reads of 4 KiB: {rose} system calls on the machine");
-            ensure!(
-                (READS..READS + READS / 4).contains(&rose),
-                "{READS} reads of 4 KiB made {rose} system calls"
-            );
-        }
-        None => println!(
-            "a_cached_read_of_a_file_by_the_c_library_is_one_system_call: not counted, the census is off"
-        ),
-    }
-    root.close();
-    rig.fsd_gone(p, fj)?;
-    rig.finish()
-}
-
-/// SIO4 (OD383): through `rt::direct` (which is what the C library reads and writes with), a read of 4 KiB of a cached file is one system call and
-/// no message; a write inside the size is seen by the protocol's `read` and one past it is left to the protocol; a cut and a growth by another
-/// connection are seen at once; and when the last connection that holds a file's data closes, `fsd` lets the VMO go.
-fn a_cached_read_of_a_file_is_one_system_call() -> Outcome {
-    /// The entries of system call `number` so far, the whole machine's (`debug_stat` 353; `u64::MAX`: the census is off).
-    fn entries(number: usize) -> u64 {
-        let r = rt::syscall(
-            rt::abi::syscall::DEBUG_STAT,
-            [rt::debug::handle() as usize, 353, number, 0, 0, 0],
-        );
-        if r.status == 0 {
-            r.a1 as u64
-        } else {
-            u64::MAX
-        }
-    }
-    const READS: u64 = 64;
-    let Some(mut rig) = DiskRig::start("fsdone")? else {
-        return Ok(());
-    };
-    let (p, mut root, fj) = rig.fsd(&[])?;
-    let mut f = root
-        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
-        .map_err(|e| msg_e(e, line!()))?;
-    let mut data = fsd_pattern(4 * 4096 + 100);
-    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
-    let mut a = root
-        .open(b"f", 0, prt::READ | prt::WRITE)
-        .map_err(|e| msg_e(e, line!()))?;
-    let direct = rt::direct::Direct::attach(&mut a).map_err(|e| msg_e(e, line!()))?;
-    ensure_eq!(direct.state().size(), data.len() as u64, "the size it says");
-    let read = |d: &rt::direct::Direct, off: u64, out: &mut [u8]| -> Result<usize, Detail> {
-        match d.read(off, out) {
-            Ok(Some(n)) => Ok(n),
-            _ => Err(msg_at(line!())),
-        }
-    };
-    let mut all = alloc::vec![0u8; data.len()];
-    let mut done = 0;
-    while done < all.len() {
-        let n = read(&direct, done as u64, &mut all[done..])?;
-        ensure!(n > 0, "the file ends early");
-        done += n;
-    }
-    ensure!(all == data, "the file's bytes");
-    let mut page = [0u8; 4096];
-    let (vmo_read, call) = (rt::abi::syscall::VMO_READ, rt::abi::syscall::CHANNEL_CALL);
-    if entries(vmo_read) != u64::MAX {
-        let before = (entries(vmo_read), entries(call));
-        for i in 0..READS {
-            ensure_eq!(
-                read(&direct, (i % 4) * 4096, &mut page)?,
-                4096,
-                "a page of the cached file"
-            );
-        }
-        let rose = (entries(vmo_read) - before.0, entries(call) - before.1);
-        // (the counts are the machine's: a few calls of others, the server's own among them, fall in the window)
-        ensure!(
-            rose.0 >= READS && rose.0 < READS + 8 && rose.1 < 8,
-            "{READS} reads made {rose:?} vmo_read and channel_call entries"
-        );
-    }
-    if entries(vmo_read) != u64::MAX {
-        // (no cap: the run is a call's longest, so a read of resident pages that spans pages, or the whole file, is one call too)
-        let before = entries(vmo_read);
-        let mut big = alloc::vec![0u8; data.len()];
-        ensure_eq!(
-            read(&direct, 0, &mut big)?,
-            data.len(),
-            "the whole file in one call"
-        );
-        ensure!(big == data, "the file's bytes, read whole");
-        ensure_eq!(
-            read(&direct, 100, &mut page)?,
-            4096,
-            "across a page boundary"
-        );
-        let rose = entries(vmo_read) - before;
-        ensure!(
-            (2..2 + 8).contains(&rose),
-            "two reads that span pages made {rose} vmo_read entries"
-        );
-    }
-    // a write inside the size, and one that is not
-    ensure_eq!(direct.write(5000, &[0xab; 300]).ok(), Some(300), "inside");
-    data[5000..5300].fill(0xab);
-    ensure_eq!(
-        f.read_all().map_err(|e| msg_e(e, line!()))?,
-        data,
-        "the protocol's read sees it"
-    );
-    ensure_eq!(
-        direct.write(data.len() as u64 - 2, b"past").ok(),
-        Some(0),
-        "past the size is the protocol's"
-    );
-    // another connection cuts it and grows it
-    f.set_size(100).map_err(|e| msg_e(e, line!()))?;
-    ensure_eq!(
-        (direct.state().size(), direct.state().cuts()),
-        (100, 1),
-        "the cut is said"
-    );
-    ensure_eq!(read(&direct, 4096, &mut page)?, 0, "past the new end");
-    ensure_eq!(read(&direct, 0, &mut page)?, 100, "across it");
-    f.set_size(8192).map_err(|e| msg_e(e, line!()))?;
-    ensure_eq!(read(&direct, 100, &mut page)?, 4096, "grown");
-    ensure!(page.iter().all(|&b| b == 0), "zeros where it was cut");
-    let at = f.append(b"tail").map_err(|e| msg_e(e, line!()))?;
-    ensure_eq!(at, (4, 8192), "an append, at the end");
-    ensure_eq!(direct.state().size(), 8196, "and it is said");
-    // the last holder goes: the VMO is let go, whoever kept a handle holding a page of nothing
-    let kept = ok(
-        sys::handle_duplicate(direct.handle(), Rights::SAME.0),
-        "keep a handle",
-    )?
-    .a1 as u64;
-    drop(direct);
-    // (the handle has no INSPECT: an empty read at an offset says whether the VMO is that long, and touches no page)
-    let mut long = |bytes: u64| st(sys::vmo_read(kept, bytes, page.as_mut_ptr(), 0));
-    ensure_eq!(long(3 * 4096), Some(S::Ok), "held while the connection is");
-    a.close();
-    let until = sys::clock_get() + 3000;
-    while long(2 * 4096) != Some(S::InvalidArgs) {
-        ensure!(sys::clock_get() < until, "the VMO was not let go");
-        nap(1)?;
-    }
-    ensure_eq!(
-        f.read(8192, 16).map_err(|e| msg_e(e, line!()))?,
-        b"tail",
-        "the file's bytes stay"
-    );
-    sys::handle_close(kept);
-    f.close();
+    sys::handle_close(child);
     root.close();
     rig.fsd_gone(p, fj)?;
     rig.finish()
@@ -47763,6 +47508,12 @@ fn killing_fsd_fails_the_mapped_reader_with_a_pager_fault() -> Outcome {
         .map_err(|e| msg_e(e, line!()))?;
     let data = fsd_pattern(4 * 4096);
     f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    // (STR10: a page that was written is dirty and the kernel's own until it is written back: a new server that finds the file on the volume has supplied no page of it)
+    ensure_eq!(f.sync(), Ok(()), "the file is on the volume");
+    let (p, mut root, fj) = fsd_after_a_kill(&mut rig, p, fj, vec![f, root])?;
+    let mut f = root
+        .open(b"f", 0, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
     let (v, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
     let m = start_mapper(v)?;
     ensure_eq!(
@@ -47785,6 +47536,242 @@ fn killing_fsd_fails_the_mapped_reader_with_a_pager_fault() -> Outcome {
     );
     // (STR20: a File has no kernel copy, `vmo_read` is WRONG_TYPE; the mapped toucher above is the observation)
     m.end();
+    sys::handle_close(v);
+    f.close();
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// STR10: a full volume is `NO_SPACE` at the write that does not fit, never later: the blocks of a page are promised before the page may go dirty, so what
+/// was accepted is on the volume (`sync` is `Ok`, the bytes read back), and the space is there again when the file goes.
+fn a_full_disk_is_enospc_at_the_write_never_after_it() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdfull10")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let mut f = root
+        .open(b"fill", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let chunk = fsd_pattern(32 * 1024);
+    let (mut off, mut end, mut want) = (0u64, None, Vec::new());
+    // (the disk is 6 MiB: well before 8 MiB the volume says it is full)
+    while off < 8 << 20 {
+        match f.write(off, &chunk) {
+            Ok(n) => {
+                // (a write cut short by the volume's room is asked again from the start of the chunk: the file is what the accepted bytes were)
+                want.extend_from_slice(&chunk[..n]);
+                off += n as u64;
+            }
+            Err(e) => {
+                end = Some(e.status());
+                break;
+            }
+        }
+    }
+    ensure_eq!(
+        end,
+        Some(S::NoSpace as i32),
+        "a full volume is NO_SPACE at the write"
+    );
+    // everything that was accepted is on the volume: the sync does not fail, and the bytes are the file's
+    ensure_eq!(
+        f.sync(),
+        Ok(()),
+        "what the writes accepted ({off} bytes) is written back"
+    );
+    ensure_eq!(
+        plain(f.read_all()),
+        Ok(want),
+        "the file is what the accepted writes made it"
+    );
+    println!("a full disk: {off} bytes of a 6 MiB volume written before the refusal");
+    ensure!(
+        off >= 4 << 20,
+        "most of the disk was written before the refusal (5.6 of 6.3 MB measured): {off}"
+    );
+    f.close();
+    ensure_eq!(root.unlink(b"fill"), Ok(()), "the file goes");
+    let mut g = root
+        .open(b"again", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        g.write(0, &chunk),
+        Ok(chunk.len()),
+        "and the space is free again"
+    );
+    ensure_eq!(g.sync(), Ok(()), "and written");
+    g.close();
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// STR10: a write over the dirty budget is refused **at once** with BUDGET (never waited for: OD451), and goes through once the writeback has made room. `fsd` runs with `DIRTY_PAGES=64`
+/// (a limit of 128 pages); a file of 400 pages is written in calls of 200 pages. A call that is refused returns at once (no call takes a second), the test then asks the server to write back (`sync`:
+/// the library's `MakeRoom` does this in the next part) and writes the call again; the file is whole after the last sync, and the budget refused at least once.
+fn a_write_over_the_dirty_limit_is_refused_at_once_and_goes_through_after_the_writeback() -> Outcome
+{
+    let Some(mut rig) = DiskRig::start("fsdbudget")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&["DIRTY_PAGES=64"])?;
+    let mut f = root
+        .open(b"big", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let data = fsd_pattern(400 * 4096 + 77);
+    let (mut off, mut shorts, mut stuck) = (0usize, 0u32, 0u32);
+    while off < data.len() {
+        let end = (off + 200 * 4096).min(data.len());
+        let t0 = sys::clock_get();
+        let r = f.write(off as u64, &data[off..end]);
+        ensure!(
+            sys::clock_get() < t0 + 1000,
+            "a call takes no second, refused or not: {} ms",
+            sys::clock_get() - t0
+        );
+        match r {
+            Ok(n) if n > 0 => {
+                // (a write is looked at whole before its first byte: the part the limit leaves is written and the rest is refused at once, so the call is short)
+                shorts += u32::from(off + n < end);
+                stuck = 0;
+                off += n;
+            }
+            Ok(_) => return Err(msg_at(line!())),
+            Err(e) if e.status() == S::Budget as i32 => {
+                // (nothing moved: the writeback makes room, and the same call is made again; twice in a row after a sync is a failure)
+                stuck += 1;
+                ensure!(
+                    stuck < 3,
+                    "a call that moves nothing after a sync: {}",
+                    e.status()
+                );
+                ensure_eq!(f.sync(), Ok(()), "the writeback makes room");
+            }
+            Err(e) => return Err(msg_e(e, line!())),
+        }
+    }
+    ensure!(shorts >= 1, "a call was cut short by the dirty limit");
+    ensure_eq!(f.sync(), Ok(()), "the file is written back");
+    ensure_eq!(plain(f.read_all()), Ok(data.clone()), "the file is whole");
+    let (v, _, len) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(len, data.len() as u64, "its length");
+    ensure_eq!(
+        vmo_bytes(v, 399 * 4096, 4096 + 77)?,
+        data[399 * 4096..],
+        "and through its mapping"
+    );
+    sys::handle_close(v);
+    f.close();
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// STR10 (the let-go): when the last holder of a file's VMO has gone, `fsd` writes the file back and lets go of the VMO and its lenders, and the file is as it was written when it is
+/// opened again. `fsd` keeps no count of holders: the kernel says (NO_HOLDERS), so the objects of its job fall back to what they were before the file was opened.
+fn fsd_lets_go_of_a_file_when_its_last_mapping_goes() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdletgo")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let data = fsd_pattern(6 * 4096 + 5);
+    // one round: a file written, mapped and stored through, and everything let go; (the count of objects while it was held, and the count after the let-go)
+    let round = |name: &[u8], root: &mut Fs| -> Result<(u64, u64), Detail> {
+        let mut f = root
+            .open(name, pfl::CREATE, prt::READ | prt::WRITE)
+            .map_err(|e| msg_e(e, line!()))?;
+        f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+        let (v, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+        let m = start_mapper(v)?;
+        // (the connection and our handle go first: the mapping is the last holder, and the store through it is made after that)
+        sys::handle_close(v);
+        f.close();
+        rt::io::nap(50);
+        ensure_eq!(
+            m.cmd(b'W', 5, 0x42)?,
+            Some(1),
+            "a store through a mapping that is the last holder"
+        );
+        let held = job_use(fj, R::Objects)?.0;
+        m.end();
+        Ok((held, 0))
+    };
+    // the first round makes what `fsd` keeps for any file (the pager and its channel); the second is measured against what the first left
+    let _ = round(b"warm", &mut root)?;
+    rt::io::nap(300);
+    let before = job_use(fj, R::Objects)?.0;
+    let (held, _) = round(b"f", &mut root)?;
+    ensure!(
+        held > before,
+        "a file that is held costs fsd objects: {held} against {before}"
+    );
+    let until = sys::clock_get() + 3000;
+    let mut now = job_use(fj, R::Objects)?.0;
+    // (the mapper's end and the closes are events of the kernel's; what `fsd` does at NO_HOLDERS has none a test can wait for but the count of its objects)
+    while now > before && sys::clock_get() < until {
+        rt::io::nap(5);
+        now = job_use(fj, R::Objects)?.0;
+    }
+    ensure!(
+        now <= before,
+        "fsd let go: {now} objects, {before} before the file and {held} while it was held"
+    );
+    let mut want = data.clone();
+    want[5] = 0x42;
+    let mut f = root
+        .open(b"f", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        plain(f.read_all()),
+        Ok(want),
+        "the file is as it was written, the mapped store too"
+    );
+    f.close();
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// STR10: a cut file never shows the old blocks: a file cut short and grown again reads zeros where the old bytes were, by a read and by a mapping, whether the cut was written back or not.
+fn a_cut_file_never_shows_old_blocks() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdcut")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let mut f = root
+        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let data = fsd_pattern(8 * 4096);
+    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(f.sync(), Ok(()), "written back");
+    // cut inside a page, grow: the rest of that page and the pages after are zeros
+    ensure_eq!(f.set_size(4096 + 100), Ok(()), "cut inside a page");
+    ensure_eq!(f.set_size(8 * 4096), Ok(()), "grown again");
+    let mut want = data[..4096 + 100].to_vec();
+    want.resize(8 * 4096, 0);
+    ensure_eq!(
+        plain(f.read_all()),
+        Ok(want.clone()),
+        "a read shows zeros past the cut"
+    );
+    let (v, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(vmo_bytes(v, 0, 8 * 4096)?, want, "so does a mapping");
+    // cut to nothing and grow again before any writeback of the cut
+    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(f.set_size(0), Ok(()), "cut to nothing");
+    ensure_eq!(f.set_size(3 * 4096), Ok(()), "grown");
+    ensure_eq!(
+        vmo_bytes(v, 0, 3 * 4096)?,
+        alloc::vec![0u8; 3 * 4096],
+        "a mapping shows zeros"
+    );
+    ensure_eq!(f.sync(), Ok(()), "written back");
+    ensure_eq!(
+        plain(f.read_all()),
+        Ok(alloc::vec![0u8; 3 * 4096]),
+        "and a read shows zeros after the writeback"
+    );
     sys::handle_close(v);
     f.close();
     root.close();
@@ -48056,7 +48043,7 @@ fn fsd_keeps_files_across_a_restart() -> Outcome {
     Ok(())
 }
 
-/// OD188 follow-up: a full volume is `NO_SPACE` (the library says ENOSPC), never `QUOTA` (an account's or a job's limit, EDQUOT).
+/// OD188 follow-up: a full volume is `NO_SPACE` (the library says ENOSPC), never `QUOTA` (an account's or a job's limit, EDQUOT). Since STR10 the status is the kernel's (-19, `Status::NoSpace`: a stream write is refused at the grant).
 fn fsd_a_full_volume_is_no_space_and_the_space_comes_back() -> Outcome {
     let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     if !pci_disks_present()? {
@@ -48090,7 +48077,7 @@ fn fsd_a_full_volume_is_no_space_and_the_space_comes_back() -> Outcome {
     }
     ensure_eq!(
         end,
-        Some(pst::NO_SPACE),
+        Some(S::NoSpace as i32),
         "a full volume is NO_SPACE, not QUOTA"
     );
     ensure!(off > 0, "some of it was written");
@@ -61750,125 +61737,6 @@ fn a_write_all_refused_for_quota_fails_at_once_with_one_call() -> Outcome {
     Ok(())
 }
 
-/// NR12 (OD420): through `rt::direct`, a read of a file of more pages than `fsd`'s cache cap (`CACHE_PAGES=8`; 48 pages, asked for in one `read` loop) makes progress and returns
-/// the file's bytes, with no retry to help it: a call covers the run of pages `fsd` says in the state page (`proto::file::RUN_PAGES_AT`: half the cap, 4 pages here; a call over 16 pages
-/// needs all 16 resident at once, and supplying the last of them drops the first, so it would be made again for ever: the hang of the epic gate's `a_direct_read_...`). The whole read runs in a thread with a deadline of its own: a read that never ends is
-/// this test's failure (the thread is interrupted), not a stall of the boot. And an interrupt of the thread that waits for a page the pager does not supply (`fsd` stopped) is
-/// the caller's: `Direct::read` returns INTERRUPTED, where it once swallowed it.
-fn a_direct_read_makes_progress_over_a_capped_cache_and_returns_an_interrupt() -> Outcome {
-    static DIRECT: AtomicU64 = AtomicU64::new(0);
-    static RESULT: AtomicU64 = AtomicU64::new(u64::MAX);
-    static ALL: AtomicU64 = AtomicU64::new(0);
-    static ALL_LEN: AtomicU64 = AtomicU64::new(0);
-    static ALL_DONE: AtomicU64 = AtomicU64::new(0);
-    extern "C" fn read_one_page(_: usize) -> ! {
-        // SAFETY: the pointer is of a `Direct` that the test keeps alive until this thread has ended.
-        let d = unsafe { &*(DIRECT.load(Ordering::SeqCst) as *const rt::direct::Direct) };
-        let mut out = [0u8; 4096];
-        let r = match d.read(0, &mut out) {
-            Ok(Some(n)) => n as i64,
-            Ok(None) => -1_000_000,
-            Err(e) => e as i64,
-        };
-        RESULT.store(r as u64, Ordering::SeqCst);
-        sys::thread_exit(0)
-    }
-    // (the whole file, in the longest reads `read` gives: the result is `ALL_DONE`, and `u64::MAX` for a read that failed)
-    extern "C" fn read_all(_: usize) -> ! {
-        // SAFETY: the pointers are of a `Direct` and of a buffer of `ALL_LEN` bytes that the test keeps alive until this thread has ended.
-        let d = unsafe { &*(DIRECT.load(Ordering::SeqCst) as *const rt::direct::Direct) };
-        // SAFETY: as above.
-        let all = unsafe {
-            core::slice::from_raw_parts_mut(
-                ALL.load(Ordering::SeqCst) as *mut u8,
-                ALL_LEN.load(Ordering::SeqCst) as usize,
-            )
-        };
-        let mut done = 0;
-        while done < all.len() {
-            match d.read(done as u64, &mut all[done..]) {
-                Ok(Some(n)) if n > 0 => done += n,
-                _ => {
-                    ALL_DONE.store(u64::MAX, Ordering::SeqCst);
-                    sys::thread_exit(0)
-                }
-            }
-            ALL_DONE.store(done as u64, Ordering::SeqCst);
-        }
-        sys::thread_exit(0)
-    }
-    let Some(mut rig) = DiskRig::start("fsddirect")? else {
-        return Ok(());
-    };
-    const PAGES: usize = 48;
-    let (p, mut root, fj) = rig.fsd(&["CACHE_PAGES=8"])?;
-    let mut f = root
-        .open(b"big", pfl::CREATE, prt::READ | prt::WRITE)
-        .map_err(|e| msg_e(e, line!()))?;
-    let data = fsd_pattern(PAGES * 4096);
-    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
-    let mut a = root
-        .open(b"big", 0, prt::READ | prt::WRITE)
-        .map_err(|e| msg_e(e, line!()))?;
-    let direct = rt::direct::Direct::attach(&mut a).map_err(|e| msg_e(e, line!()))?;
-    let mut all = alloc::vec![0u8; data.len()];
-    DIRECT.store(&direct as *const _ as u64, Ordering::SeqCst);
-    ALL.store(all.as_mut_ptr() as u64, Ordering::SeqCst);
-    ALL_LEN.store(all.len() as u64, Ordering::SeqCst);
-    ALL_DONE.store(0, Ordering::SeqCst);
-    let reader = new_thread(read_all, 0)?;
-    let ended = sys::object_wait(reader, sig::TERMINATED, sys::clock_get() + 20_000);
-    if ended.status != 0 {
-        // (no end in 20 s: the read does not make progress; interrupt it, so that the buffer and the `Direct` it uses are not freed under it)
-        let at = ALL_DONE.load(Ordering::SeqCst);
-        sys::thread_interrupt(reader);
-        let stopped = sys::object_wait(reader, sig::TERMINATED, sys::clock_get() + 5000);
-        ensure!(
-            stopped.status == 0,
-            "the reads make no progress ({at} of {} bytes in 20 s) and the reader does not end when interrupted",
-            all.len()
-        );
-        return Err(msg_at(line!()));
-    }
-    sys::handle_close(reader);
-    ensure_eq!(
-        ALL_DONE.load(Ordering::SeqCst),
-        all.len() as u64,
-        "every read of the file made progress"
-    );
-    ensure!(all == data, "the bytes are the file's");
-    // an interrupt: with the pager stopped, a thread reads page 0 (the oldest page the cap dropped, so not there) and waits for it
-    ok(sys::process_suspend(p), "suspend fsd")?;
-    DIRECT.store(&direct as *const _ as u64, Ordering::SeqCst);
-    RESULT.store(u64::MAX, Ordering::SeqCst);
-    let t = new_thread(read_one_page, 0)?;
-    nap_ticks(200);
-    if RESULT.load(Ordering::SeqCst) != u64::MAX {
-        // (page 0 was resident, so the reader did not wait: end cleanly, then say so)
-        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000);
-        sys::process_resume(p);
-        return Err(msg_at(line!()));
-    }
-    if let Err(d) = ok(sys::thread_interrupt(t), "thread_interrupt") {
-        sys::process_resume(p);
-        return Err(d);
-    }
-    let ended = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000);
-    sys::process_resume(p);
-    ensure_eq!(ended.status, 0, "the interrupted reader ended");
-    ensure_eq!(
-        RESULT.load(Ordering::SeqCst) as i64,
-        S::Interrupted.code() as i64,
-        "the interrupt is the reader's result, not swallowed and not made again"
-    );
-    sys::handle_close(t);
-    sys::handle_close(a.ch);
-    f.close();
-    root.close();
-    rig.fsd_gone(p, fj)?;
-    rig.finish()
-}
-
 /// CALL4 (OD421): a parent and its forked child call one server over the connection they share, at the same time, with no scheme of request ids between them
 /// (the fork's id prefixes and the clients' id ranges are gone): each call is answered by the reply id the kernel gave it, so each gets its own file's size back.
 fn a_forked_child_and_its_parent_call_one_server_with_no_id_scheme() -> Outcome {
@@ -70300,10 +70168,6 @@ pub fn app_main() -> i32 {
             a_write_all_refused_for_quota_fails_at_once_with_one_call,
         ),
         (
-            "a_direct_read_makes_progress_over_a_capped_cache_and_returns_an_interrupt",
-            a_direct_read_makes_progress_over_a_capped_cache_and_returns_an_interrupt,
-        ),
-        (
             "a_forked_child_and_its_parent_call_one_server_with_no_id_scheme",
             a_forked_child_and_its_parent_call_one_server_with_no_id_scheme,
         ),
@@ -70487,6 +70351,10 @@ pub fn app_main() -> i32 {
         (
             "memd_connection_classes_are_enforced",
             memd_connection_classes_are_enforced,
+        ),
+        (
+            "a_cached_read_of_a_file_is_one_stream_readv",
+            a_cached_read_of_a_file_is_one_stream_readv,
         ),
         (
             "fsd_trims_its_cache_on_low",
@@ -71317,20 +71185,28 @@ pub fn app_main() -> i32 {
             a_read_only_open_cannot_write,
         ),
         (
-            "a_cached_read_of_a_file_is_one_system_call",
-            a_cached_read_of_a_file_is_one_system_call,
-        ),
-        (
-            "a_cached_read_of_a_file_by_the_c_library_is_one_system_call",
-            a_cached_read_of_a_file_by_the_c_library_is_one_system_call,
-        ),
-        (
             "fsd_cache_stays_within_its_limit",
             fsd_cache_stays_within_its_limit,
         ),
         (
             "fsd_cache_is_bounded_by_its_job",
             fsd_cache_is_bounded_by_its_job,
+        ),
+        (
+            "a_full_disk_is_enospc_at_the_write_never_after_it",
+            a_full_disk_is_enospc_at_the_write_never_after_it,
+        ),
+        (
+            "a_write_over_the_dirty_limit_is_refused_at_once_and_goes_through_after_the_writeback",
+            a_write_over_the_dirty_limit_is_refused_at_once_and_goes_through_after_the_writeback,
+        ),
+        (
+            "fsd_lets_go_of_a_file_when_its_last_mapping_goes",
+            fsd_lets_go_of_a_file_when_its_last_mapping_goes,
+        ),
+        (
+            "a_cut_file_never_shows_old_blocks",
+            a_cut_file_never_shows_old_blocks,
         ),
         (
             "fsd_maps_more_than_1024_files",

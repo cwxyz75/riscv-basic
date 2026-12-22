@@ -63,6 +63,13 @@ pub mod status {
         /// A `channel_call` was interrupted before the server read its request: the kernel took the request back out of the server's queue and its handles back into
         /// the caller's table, in the slots they left. **Nothing happened**, so the call may be made again (OD421, CALL3). -18.
         NotDelivered = -18,
+        /// A file server's volume has no room left for the write (a full disk; STR10, ABI 35.1): what `pager_fail_grant` says when the server cannot give the pages
+        /// even after taking back what it had spared. The library's `ENOSPC`. A server's own memory or an account's limit is `Quota`. -19.
+        NoSpace = -19,
+        /// A file server refused a write for **its own budget** of unwritten data, not for want of room on the volume (STR10, OD451, ABI 35.1): the file library makes a
+        /// `MakeRoom` request and tries again, so a program sees this status only from a server it has no connection to. Told apart from `NoSpace`, so that a
+        /// full disk and a busy one are not the same error. The library's `ENOBUFS`. -20.
+        Budget = -20,
     }
 
     impl Status {
@@ -90,6 +97,8 @@ pub mod status {
                 -15 => Status::Quota,
                 -17 => Status::CallerGone,
                 -18 => Status::NotDelivered,
+                -19 => Status::NoSpace,
+                -20 => Status::Budget,
                 _ => return None,
             })
         }
