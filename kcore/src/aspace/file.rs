@@ -1645,6 +1645,12 @@ impl Vmo {
 }
 
 impl Vmos {
+    /// Was VMO `id` made with `WRITER_PAYS` (STR21, the VMO topic's WRITER_PAYS)?
+    pub fn is_writer_pays(&self, id: u64) -> bool {
+        self.vmo(id)
+            .is_some_and(|v| v.file.as_deref().is_some_and(|f| f.writer_pays))
+    }
+
     /// Make file VMO `id` one whose writers pay (`pager_create_vmo` with `WRITER_PAYS`, in the call that made it, before any page exists): `false` if it is not a file VMO a pager made.
     pub fn set_writer_pays(&mut self, id: u64) -> bool {
         let Some(mut v) = Self::vmo_in(&mut self.slots, id) else {

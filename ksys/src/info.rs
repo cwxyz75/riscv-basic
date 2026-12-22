@@ -146,7 +146,7 @@ fn build<M: PhysMem, X: Machine>(
     // (the topics that read the memory locks' state, the VMO store and the ledger, after the others)
     match checked(h, topic, c, &mut w)? {
         Target::Done => {}
-        Target::Vmo(id) => vmo(id, c, &mut w)?,
+        Target::Vmo(id, obj) => vmo(id, obj, c, &mut w)?,
         Target::File(id, flags) => file(id, flags, c, &mut w)?,
         Target::Stream(st) => stream(st, c, &mut w)?,
         Target::Job(id) => job(id, c, &mut w)?,
@@ -237,7 +237,7 @@ fn checked<M: PhysMem, X: Machine>(
                 w.push(rq.node.key().1);
                 Ok(Target::Done)
             }
-            KObj::Vmo(id, _) => Ok(Target::Vmo(*id)),
+            KObj::Vmo(id, f) => Ok(Target::Vmo(*id, *f)),
             KObj::File(id, f) => Ok(Target::File(*id, *f)),
             KObj::Stream(st) => Ok(Target::Stream(*st)),
             KObj::Job(j) => Ok(Target::Job(j.id)),
@@ -250,29 +250,46 @@ fn checked<M: PhysMem, X: Machine>(
 /// What `build` found the handle names: a record already written, or the object whose record needs the memory locks' state.
 enum Target {
     Done,
-    Vmo(VmoRef),
+    /// A VMO and the object's flags (`vmo_obj`: SERVER marks the file's maker's own object).
+    Vmo(VmoRef, u8),
     /// A File: the VMO and the object's flags (`file_obj`).
     File(VmoRef, u8),
     Stream(ipc::StreamObj),
     Job(JobId),
 }
 
+/// What the VMO is (STR21, `abi::info::vmo_info_flags`): each bit one field of its record, read in the section the topic already takes; the bits 32 to 39 are DSC4's seals.
+/// `obj` is the handle's object flags (the MAKER bit is the handle's, not the VMO's).
+#[inline(never)]
+fn vmo_flags(vmos: &kcore::aspace::Vmos, id: u64, obj: u8) -> u64 {
+    use abi::info::vmo_info_flags as f;
+    let flag = |on: bool, bit: u64| if on { bit } else { 0 };
+    let kind = vmos.kind(id);
+    flag(vmos.is_resizable(id), f::RESIZABLE)
+        | flag(vmos.is_reserve(id), f::RESERVE)
+        | flag(vmos.is_large(id), f::LARGE)
+        | flag(vmos.is_pager(id), f::PAGER)
+        | flag(vmos.is_writer_pays(id), f::WRITER_PAYS)
+        | flag(vmos.granter_of(id).is_some(), f::GRANT_LIMITED)
+        | flag(vmos.is_read_only(id), f::READ_ONLY)
+        | flag(vmos.is_child(id), f::CHILD)
+        | flag(kind == Some(kcore::aspace::VmoKind::Device), f::PHYSICAL)
+        | flag(kind == Some(kcore::aspace::VmoKind::Dma), f::DMA)
+        | flag(obj & ipc::vmo_obj::SERVER != 0, f::MAKER)
+}
+
 /// The VMO topic (`abi::info::VmoInfo`): what the store keeps of VMO `id` (each a field of its record: no walk).
 #[inline(never)]
 fn vmo<M: PhysMem, X: Machine>(
     id: VmoRef,
+    obj: u8,
     c: &mut InfoCtx<'_, M, X>,
     w: &mut Words<'_>,
 ) -> Result<(), Status> {
     let vmos = c.mem.fam(id).vmos;
     let pages = vmos.pages(id.id).ok_or(Status::BadHandle)?;
-    let flag = |on: bool, bit: u64| if on { bit } else { 0 };
     w.push(pages.saturating_mul(4096));
-    w.push(
-        flag(vmos.is_resizable(id.id), abi::vmo_flags::RESIZABLE)
-            | flag(vmos.is_reserve(id.id), abi::vmo_flags::RESERVE)
-            | flag(vmos.is_large(id.id), abi::vmo_flags::LARGE),
-    );
+    w.push(vmo_flags(vmos, id.id, obj));
     w.push(vmos.committed_pages(id.id).unwrap_or(0));
     // (STR18: every VMO has a content size and a time of change)
     let (content, modified) = vmos
@@ -301,11 +318,18 @@ fn file<M: PhysMem, X: Machine>(
 ) -> Result<(), Status> {
     let vmos = c.mem.fam(id).vmos;
     let (content, modified) = vmos.file_extent(id.id).ok_or(Status::BadHandle)?;
-    w.push(if flags & ipc::file_obj::COPY != 0 {
-        info::file_flags::COPY
-    } else {
-        0
-    });
+    // (STR21: PAGER is the chain's, so a private copy of a file a user pager supplies says so too)
+    w.push(
+        if flags & ipc::file_obj::COPY != 0 {
+            info::file_flags::COPY
+        } else {
+            0
+        } | if vmos.pager_in_chain(id.id) {
+            info::file_flags::PAGER
+        } else {
+            0
+        },
+    );
     w.push(content);
     w.push(modified);
     let (outside, exec_out, write_out) = vmos.file_counts(id.id).unwrap_or((0, 0, 0));

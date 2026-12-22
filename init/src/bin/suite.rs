@@ -3022,7 +3022,7 @@ impl MemRig {
         let (me, at) = (self.me, self.at);
         want(
             "process_map",
-            sys::process_map(me, self.v, at, 0, 4 * 4096, PF_R | PF_W),
+            sys::process_map(me, self.v, at, 0, 4 * 4096, PF_R | PF_W | MW),
         )?;
         want("process_protect", sys::process_protect(me, at, 4096, PF_R))?;
         let mut rec = [0u64; 8];
@@ -3339,7 +3339,7 @@ fn pager_faults_take_no_global_lock() -> Outcome {
                 PF_FAULT_MAP,
                 0,
                 2 * PF_FAULT_PAGES * 4096,
-                PF_R | PF_W
+                PF_R | PF_W | MW
             )),
             Some(S::Ok),
             "map the pager's VMO"
@@ -11903,6 +11903,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 const PF_R: u64 = 1;
 const PF_W: u64 = 2;
 const PF_X: u64 = 4;
+/// `process_map`'s flag that asks for a mapping whose touch may wait for another program (STR21, `map_flags::MAY_WAIT`): needed for a File and for a pager's VMO.
+const MW: u64 = rt::abi::map_flags::MAY_WAIT;
 const TOP: u64 = 0x40_0000_0000;
 
 /// The handle of the program image VMO the kernel-side helper sent us (0 until fetched).
@@ -14200,7 +14202,7 @@ fn kw1_mappers(v: u64, flags: u64) -> Result<Vec<u64>, Detail> {
     for _ in 0..KW1_MAPPERS {
         let p = proc_create()?;
         procs.push(p);
-        map_anywhere(p, v, 4096, flags, "a mapper maps the page")?;
+        map_anywhere(p, v, 4096, flags | MW, "a mapper maps the page")?;
     }
     Ok(procs)
 }
@@ -25105,7 +25107,7 @@ fn a_put_back_message_wakes_a_second_reader_to_take_it() -> Outcome {
             NR8_MAP,
             0,
             pages * 4096,
-            PF_R | PF_W
+            PF_R | PF_W | MW
         )),
         Some(S::Ok),
         "map the pager's VMO"
@@ -25243,7 +25245,7 @@ fn a_kernel_call_that_meets_an_absent_page_is_made_again_by_the_kernel() -> Outc
             NR1_MAP,
             0,
             PG_PAGES * 4096,
-            PF_R | PF_W
+            PF_R | PF_W | MW
         )),
         Some(S::Ok),
         "map the pager's VMO"
@@ -25502,7 +25504,7 @@ fn a_channel_call_with_its_reply_buffer_in_an_absent_page_waits_inside_the_call(
             NR1_MAP,
             0,
             PG_PAGES * 4096,
-            PF_R | PF_W
+            PF_R | PF_W | MW
         )),
         Some(S::Ok),
         "map the pager's VMO"
@@ -25602,7 +25604,7 @@ fn a_thread_spawn_with_its_record_in_an_absent_page_is_made_again_by_the_kernel(
             NR1_MAP,
             0,
             PG_PAGES * 4096,
-            PF_R | PF_W
+            PF_R | PF_W | MW
         )),
         Some(S::Ok),
         "map the pager's VMO"
@@ -25641,7 +25643,7 @@ fn a_channel_reply_wait_with_its_packet_buffer_in_an_absent_page_waits_inside_th
             NR1_MAP,
             0,
             PG_PAGES * 4096,
-            PF_R | PF_W
+            PF_R | PF_W | MW
         )),
         Some(S::Ok),
         "map the pager's VMO"
@@ -25883,7 +25885,7 @@ fn a_pager_failure_is_a_pager_exception_and_a_supplied_page_lets_it_retry() -> O
             PG_MAP,
             0,
             PG_PAGES * 4096,
-            PF_R | PF_W
+            PF_R | PF_W | MW
         )),
         Some(S::Ok),
         "map the pager's VMO"
@@ -25977,7 +25979,7 @@ fn pager_request_once_per_page_on_four_harts() -> Outcome {
             PG_MAP,
             0,
             PG_PAGES * 4096,
-            PF_R | PF_W
+            PF_R | PF_W | MW
         )),
         Some(S::Ok),
         "map the pager's VMO"
@@ -26092,7 +26094,7 @@ fn a_dead_pagers_waiters_are_answered_at_its_close() -> Outcome {
             PG_MAP,
             0,
             PG_PAGES * 4096,
-            PF_R | PF_W
+            PF_R | PF_W | MW
         )),
         Some(S::Ok),
         "map the pager's VMO"
@@ -26173,7 +26175,7 @@ fn a_dead_pagers_waiters_are_answered_at_its_close() -> Outcome {
             PG_MAP,
             0,
             PG_PAGES * 4096,
-            PF_R | PF_W | rt::abi::map_flags::REPLACE
+            PF_R | PF_W | rt::abi::map_flags::REPLACE | MW
         )),
         Some(S::Ok),
         "replace the mapping"
@@ -26470,7 +26472,7 @@ fn notices_run_off_the_call_tail() -> Outcome {
                 NOTICE_MAP,
                 0,
                 NOTICE_PAGES * 4096,
-                PF_R | PF_W
+                PF_R | PF_W | MW
             )),
             Some(S::Ok),
             "map the pager's VMO"
@@ -26674,7 +26676,7 @@ fn a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it() 
             PG_MAP,
             0,
             PG_PAGES * 4096,
-            PF_R | PF_W
+            PF_R | PF_W | MW
         )),
         Some(S::Ok),
         "map the pager's VMO read-write"
@@ -26919,7 +26921,7 @@ fn reclaim_rig_of(pages: u64, body: impl FnOnce(&RcRig) -> Outcome) -> Outcome {
     PG_BAD.store(0, Ordering::SeqCst);
     PG_NOTICES.store(0, Ordering::SeqCst);
     let server = new_thread(pg_server, 0);
-    let mapped = sys::process_map(me, v, PG_MAP, 0, pages * 4096, PF_R | PF_W);
+    let mapped = sys::process_map(me, v, PG_MAP, 0, pages * 4096, PF_R | PF_W | MW);
     let r = match (&server, st(mapped)) {
         (Ok(_), Some(S::Ok)) => (|| -> Outcome {
             reclaim_settle();
@@ -27219,7 +27221,7 @@ fn nr3_run(kind: u64, checked: u64) -> Result<bool, Detail> {
             NR3_MAP,
             0,
             NR3_PAGES * 4096,
-            PF_R | PF_W
+            PF_R | PF_W | MW
         )),
         Some(S::Ok),
         "map the pager's VMO"
@@ -27395,7 +27397,7 @@ fn nr3_rig(kind: u64, dst_pages: u64) -> Result<(u64, u64, u64, u64), Detail> {
             NR3_MAP,
             0,
             dst_pages * 4096,
-            PF_R | PF_W
+            PF_R | PF_W | MW
         )),
         Some(S::Ok),
         "map the pager's VMO"
@@ -39713,7 +39715,7 @@ fn memfsd_gives_each_file_its_own_vmo() -> Outcome {
         "and zeros after it, none of another file's bytes"
     );
     ensure!(
-        st(sys::process_map_anywhere(me()?, v, size, 4096, PF_R)) != Some(S::Ok),
+        st(sys::process_map_anywhere(me()?, v, size, 4096, PF_R | MW)) != Some(S::Ok),
         "nothing past the file's pages"
     );
     ensure_eq!(
@@ -40071,7 +40073,7 @@ fn memfsd_get_vmo_answers_for_every_regular_file() -> Outcome {
     let (wv, _, _) = rw.get_vmo().map_err(|e| msg_e(e, line!()))?;
     // (a writable connection's File writes through a mapping)
     let at = ok(
-        sys::process_map_anywhere(me()?, wv, 0, 4096, PF_R | PF_W),
+        sys::process_map_anywhere(me()?, wv, 0, 4096, PF_R | PF_W | MW),
         "map the writable File",
     )?
     .a1;
@@ -40144,7 +40146,13 @@ fn memfsd_get_vmo_answers_for_every_regular_file() -> Outcome {
         "an image file's handle is a File"
     );
     ensure!(
-        st(sys::process_map_anywhere(me()?, tv, 0, 4096, PF_R | PF_W)) != Some(S::Ok),
+        st(sys::process_map_anywhere(
+            me()?,
+            tv,
+            0,
+            4096,
+            PF_R | PF_W | MW
+        )) != Some(S::Ok),
         "an image file is read-only"
     );
     // the pages go with the file: emptied by a truncate, then by an unlink (nothing but memory holds the VMO then)
@@ -40348,7 +40356,7 @@ fn memfsd_frees_an_unlinked_file_after_a_forked_private_mapping() -> Outcome {
         )?
         .a1 as u64;
         let at = ok(
-            sys::process_map_anywhere(me()?, c, 0, len, PF_R | PF_W),
+            sys::process_map_anywhere(me()?, c, 0, len, PF_R | PF_W | MW),
             "map the copy",
         )?
         .a1 as u64;
@@ -46575,7 +46583,7 @@ fn file_store(f: u64, off: u64, bytes: &[u8]) -> Outcome {
     let first = off & !4095;
     let span = (off + bytes.len() as u64 - first).div_ceil(4096) * 4096;
     let at = ok(
-        sys::process_map_anywhere(me()?, f, first, span, PF_R | PF_W),
+        sys::process_map_anywhere(me()?, f, first, span, PF_R | PF_W | MW),
         "map a File to write it",
     )?
     .a1;
@@ -46620,7 +46628,7 @@ fn vmo_bytes(v: u64, off: u64, len: usize) -> Result<Vec<u8>, Detail> {
         let first = off & !4095;
         let span = (off + len as u64 - first).div_ceil(4096) * 4096;
         let at = ok(
-            sys::process_map_anywhere(me()?, v, first, span, PF_R),
+            sys::process_map_anywhere(me()?, v, first, span, PF_R | MW),
             "map a File to read it",
         )?
         .a1;
@@ -47178,13 +47186,13 @@ fn a_read_only_open_cannot_write() -> Outcome {
         ("RESIZE: no cut", sys::vmo_set_size(w, 4096)),
         (
             "MAP",
-            sys::process_map_anywhere(me()?, w, 0, 4096, PF_R | PF_W),
+            sys::process_map_anywhere(me()?, w, 0, 4096, PF_R | PF_W | MW),
         ),
     ] {
         ensure_eq!(st(r), Some(S::AccessDenied), "{}", what);
     }
     ensure_eq!(
-        st(sys::process_map_anywhere(me()?, v, 0, 4096, PF_R)),
+        st(sys::process_map_anywhere(me()?, v, 0, 4096, PF_R | MW)),
         Some(S::AccessDenied),
         "no MAP on the data"
     );
@@ -47215,7 +47223,13 @@ fn a_read_only_open_cannot_write() -> Outcome {
         "the state page"
     );
     ensure_eq!(
-        st(sys::process_map_anywhere(me()?, page, 0, 4096, PF_R | PF_W)),
+        st(sys::process_map_anywhere(
+            me()?,
+            page,
+            0,
+            4096,
+            PF_R | PF_W | MW
+        )),
         Some(S::AccessDenied),
         "it is not mapped writable"
     );
@@ -67939,7 +67953,7 @@ fn many_processes_and_the_calls_that_once_locked_every_space() -> Outcome {
             p,
             shared,
             4096,
-            PF_R | PF_W,
+            PF_R | PF_W | MW,
             "a process maps the shared page",
         )?;
         let c = ok(
@@ -67948,7 +67962,7 @@ fn many_processes_and_the_calls_that_once_locked_every_space() -> Outcome {
         )?
         .a1 as u64;
         held.0.push(c);
-        let b = map_anywhere(p, c, 4096, PF_R, "a process maps its private child")?;
+        let b = map_anywhere(p, c, 4096, PF_R | MW, "a process maps its private child")?;
         procs.push((p, a, b, c));
         if i % 512 == 511 {
             progress(T, format_args!("{} processes", i + 1));
@@ -67964,7 +67978,13 @@ fn many_processes_and_the_calls_that_once_locked_every_space() -> Outcome {
     for &(p, a, _, _) in &[first, last] {
         let extra = vmo(1)?;
         held.0.push(extra);
-        let at = map_anywhere(p, extra, 4096, PF_R | PF_W, "map a page into a process")?;
+        let at = map_anywhere(
+            p,
+            extra,
+            4096,
+            PF_R | PF_W | MW,
+            "map a page into a process",
+        )?;
         ensure_eq!(
             map_base(p, at)?,
             at,
@@ -68008,8 +68028,14 @@ fn many_processes_and_the_calls_that_once_locked_every_space() -> Outcome {
     );
     ensure_eq!(map_base(t2, first.1)?, first.1, "the snapshot is mapped");
     // (this process maps the shared page and the first private child too: its own translations show what the walks did)
-    let mine_shared = map_anywhere(me()?, shared, 4096, PF_R | PF_W, "map the shared page here")?;
-    let mine_child = map_anywhere(me()?, first.3, 4096, PF_R, "map a private child here")?;
+    let mine_shared = map_anywhere(
+        me()?,
+        shared,
+        4096,
+        PF_R | PF_W | MW,
+        "map the shared page here",
+    )?;
+    let mine_child = map_anywhere(me()?, first.3, 4096, PF_R | MW, "map a private child here")?;
     // SAFETY: both pages were just mapped here, readable.
     let (s0, c0) = unsafe {
         (
@@ -68083,10 +68109,22 @@ fn many_processes_and_the_calls_that_once_locked_every_space() -> Outcome {
     let (pager, ch, pv) = pager_vmo()?;
     held.0.extend([pager, ch, pv]);
     for &(p, ..) in &procs {
-        map_anywhere(p, pv, 4096, PF_R | PF_W, "a process maps the pager's page")?;
+        map_anywhere(
+            p,
+            pv,
+            4096,
+            PF_R | PF_W | MW,
+            "a process maps the pager's page",
+        )?;
     }
     // (this process maps the page too, writable: the store after the begin below goes through its own translation)
-    let mine_pv = map_anywhere(me()?, pv, 4096, PF_R | PF_W, "map the pager's page here")?;
+    let mine_pv = map_anywhere(
+        me()?,
+        pv,
+        4096,
+        PF_R | PF_W | MW,
+        "map the pager's page here",
+    )?;
     let src = vmo(1)?;
     held.0.push(src);
     ok(sys::vmo_write(src, 0, [3u8].as_ptr(), 1), "fill the source")?;
@@ -69721,6 +69759,10 @@ pub fn app_main() -> i32 {
             memfsd_get_vmo_answers_for_every_regular_file,
         ),
         (
+            "a_file_is_mapped_only_with_may_wait",
+            a_file_is_mapped_only_with_may_wait,
+        ),
+        (
             "memfsd_a_private_child_lets_the_file_grow_and_stops_it_shrinking",
             memfsd_a_private_child_lets_the_file_grow_and_stops_it_shrinking,
         ),
@@ -70261,6 +70303,10 @@ pub fn app_main() -> i32 {
         (
             "a_supply_does_not_read_a_swapped_source_page_the_destination_has",
             a_supply_does_not_read_a_swapped_source_page_the_destination_has,
+        ),
+        (
+            "a_swapped_page_needs_no_flag",
+            a_swapped_page_needs_no_flag,
         ),
         (
             "a_read_request_reads_swapped_pages_with_no_thread_waiting",
@@ -71279,6 +71325,18 @@ pub fn app_main() -> i32 {
             stream_tests::a_vmo_never_has_a_pager_above_it,
         ),
         (
+            "a_server_that_maps_a_clients_pager_memory_is_told_not_stopped",
+            stream_tests::a_server_that_maps_a_clients_pager_memory_is_told_not_stopped,
+        ),
+        (
+            "a_file_over_ordinary_memory_is_mapped_only_with_may_wait",
+            stream_tests::a_file_over_ordinary_memory_is_mapped_only_with_may_wait,
+        ),
+        (
+            "the_vmo_topic_names_every_kind",
+            stream_tests::the_vmo_topic_names_every_kind,
+        ),
+        (
             "a_stream_made_from_the_vmo_raises_the_limit_and_asks_nobody",
             stream_tests::a_stream_made_from_the_vmo_raises_the_limit_and_asks_nobody,
         ),
@@ -71652,7 +71710,7 @@ pub fn app_main() -> i32 {
     // The four-hart debug kernel-only boot (`make os-ktest-4`) runs as two boots as well (`kpart=noswap`, 3: every Kernel test but the heavy swap tests and `LIFECYCLE_HEAVY`; `kpart=swap`, 4:
     // those alone): the one boot ran at the edge of its 10-minute job (red smoke 47617627701). Any other boot runs them with the rest.
     // (OMM4's `passes_take_no_global_lock` attaches a swap area too, and runs with them, and so do AVR6's four tests of the swap reads' waits, which attach areas of their own)
-    const SWAP_HEAVY: [&str; 19] = [
+    const SWAP_HEAVY: [&str; 20] = [
         "committed_memory_beyond_ram_survives_on_swap",
         "swapd_death_fails_only_the_pages_on_swap",
         "a_fork_child_on_swap_sees_its_snapshot",
@@ -71670,6 +71728,7 @@ pub fn app_main() -> i32 {
         "a_supply_from_a_swapped_source_ends_with_the_swap_areas_death",
         "a_supply_from_a_swapped_source_ends_when_the_supplier_is_interrupted",
         "a_supply_does_not_read_a_swapped_source_page_the_destination_has",
+        "a_swapped_page_needs_no_flag",
         "a_read_request_reads_swapped_pages_with_no_thread_waiting",
         "a_read_request_with_no_frame_and_nothing_in_flight_ends_no_memory",
     ];
@@ -72757,7 +72816,7 @@ fn a_read_request_ends_with_a_destroyed_vmo() -> Outcome {
 fn a_read_request_ends_when_a_mapping_drops_the_last_reference() -> Outcome {
     let (pager, ch, v) = pager_vmo()?;
     let me = ok(sys::process_self(), "process_self")?.a1 as u64;
-    let at = map_anywhere(me, v, PG_PAGES * 4096, PF_R, "the pager VMO")?;
+    let at = map_anywhere(me, v, PG_PAGES * 4096, PF_R | MW, "the pager VMO")?;
     let r = ok(sys::vmo_read_async(v, 2 * 4096, 4096, 0), "a read")?.a1 as u64;
     sys::handle_close(v);
     ensure!(
@@ -72930,6 +72989,93 @@ fn a_read_request_reads_swapped_pages_with_no_thread_waiting() -> Outcome {
             reg0,
             rr_stat(RR_REGISTERED)
         );
+        Ok(())
+    })
+}
+
+/// STR21 (OD445): a File is mapped only with MAY_WAIT, whatever backs it: a file of `/tmp` (memory memfsd owns) and a file of the disk (a pager's memory) are told alike. Each refuses a mapping without the
+/// flag, maps with it and shows the file's bytes, and so does a private copy of it.
+fn a_file_is_mapped_only_with_may_wait() -> Outcome {
+    fn check(v: u64, what: &str) -> Outcome {
+        let me = me()?;
+        let c = ok(sys::file_copy(v, 0, 4096, 0, 0), "a private copy")?.a1 as u64;
+        for (name, h) in [("the File", v), ("its copy", c)] {
+            ensure_eq!(
+                st(sys::process_map_anywhere(me, h, 0, 4096, PF_R)),
+                Some(S::NotSupported),
+                "{what}: {name} needs MAY_WAIT"
+            );
+            let at = ok(
+                sys::process_map_anywhere(me, h, 0, 4096, PF_R | MW),
+                "map with MAY_WAIT",
+            )?
+            .a1 as u64;
+            // SAFETY: `at` is the start of a one-page read mapping just made.
+            let b = unsafe { core::ptr::read_volatile(at as *const u8) };
+            ensure_eq!(b, b'h', "{what}: {name} shows the file's first byte");
+            ok(sys::process_unmap(me, at), "unmap")?;
+        }
+        sys::handle_close(c);
+        Ok(())
+    }
+    let rootj = root_job()?;
+    let mj = job(rootj, 1, 16, 8192)?;
+    let (_p, mut root, _bi) = start_memfsd_in(Some(mj))?;
+    let mut tmp = root
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut f = tmp
+        .open(b"f", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    f.write_all(0, b"hello").map_err(|e| msg_e(e, line!()))?;
+    let (v, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    check(v, "/tmp")?;
+    sys::handle_close(v);
+    f.close();
+    // the boot image: a file memfsd serves over a read-only child of the image
+    let mut text = root
+        .open(b"home/hello.txt", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    let (tv, _, _) = text.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        st(sys::process_map_anywhere(me()?, tv, 0, 4096, PF_R)),
+        Some(S::NotSupported),
+        "an image file's File needs MAY_WAIT"
+    );
+    sys::handle_close(tv);
+    // the disk (a pager's memory), where there is one
+    if let Some(mut rig) = DiskRig::start("maywait")? {
+        let (_p, mut fs, _fj) = rig.fsd(&[])?;
+        let mut f = fs
+            .open(b"file", pfl::CREATE, prt::READ | prt::WRITE)
+            .map_err(|e| msg_e(e, line!()))?;
+        f.write_all(0, b"hello").map_err(|e| msg_e(e, line!()))?;
+        let (v, _, _) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
+        check(v, "the disk")?;
+        sys::handle_close(v);
+        f.close();
+    }
+    Ok(())
+}
+
+/// A swapped-out page is the system's own wait, not a user pager's: a VMO whose pages are out on swap is mapped with no flag (STR21, OD445), and the mapping is as any other.
+fn a_swapped_page_needs_no_flag() -> Outcome {
+    av_rig(&[2], |rig| {
+        let (v, _pages) = av_fill_vmo(rig, false)?;
+        av_free_frames(rig, v, 64)?;
+        let want = av_on_swap(rig, None, 4);
+        ensure_eq!(want.len(), 4, "four pages are out on swap");
+        let me = me()?;
+        for &p in &want {
+            let at = ok(
+                sys::process_map_anywhere(me, v, p * 4096, 4096, PF_R),
+                "map a swapped page with no flag",
+            )?
+            .a1 as u64;
+            // (not touched: the rig keeps the machine at its frame floor, where a touch of a swapped page waits for a frame that only a pass of the machine's own makes, as the
+            // other swap tests set up on purpose; the call being asked for is the map, and the swap's reads are those tests')
+            ok(sys::process_unmap(me, at), "unmap")?;
+        }
         Ok(())
     })
 }
