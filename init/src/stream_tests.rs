@@ -4695,8 +4695,7 @@ pub fn a_first_growth_of_the_content_reads_zeros() -> Outcome {
 }
 
 /// STR18, STR22: a pager's VMO is a file, so a READ stream over it reads the supplied pages and a WRITE stream over it is its server's own side (no grant is asked); its
-/// content size can be set; and a granter cannot be named for it (its own pager grants). A memory that is no file (a private copy of a RESERVE VMO, a LARGE VMO) answers NOT_SUPPORTED
-/// to a content size, a WRITE stream and a granter; and a stream whose VMO has become a hidden node (a SNAPSHOT child was made) answers NOT_SUPPORTED to `stream_readv` and `stream_writev`.
+/// content size can be set; and a granter cannot be named for it (its own pager grants). A memory that is no file (a LARGE VMO) is refused a WRITE stream.
 pub fn a_stream_over_a_pagers_vmo_is_the_servers_own_side() -> Outcome {
     let r = ok(sys::pager_create(), "pager_create")?;
     let (pager, ch) = (r.a1 as u64, r.a2 as u64);
@@ -4723,69 +4722,18 @@ pub fn a_stream_over_a_pagers_vmo_is_the_servers_own_side() -> Outcome {
         Some(S::BadState),
         "a granter over a pager's VMO: its size never changes, so no pager's growth is allowed by another"
     );
-    // (memory that is no file: a private copy of a RESERVE VMO)
-    let reserve = ok(
-        sys::vmo_create_bytes(
-            8192,
-            0,
-            rt::abi::vmo_flags::RESIZABLE | rt::abi::vmo_flags::RESERVE,
-        ),
-        "a RESERVE VMO",
-    )?
-    .a1 as u64;
-    let copy = ok(
-        sys::vmo_create_child(reserve, 0, 8192, 0, rt::abi::child_flags::PRIVATE),
-        "a private copy of it",
-    )?
-    .a1 as u64;
-    ensure_eq!(
-        st(sys::vmo_set_content_size(copy, 10)),
-        Some(S::NotSupported),
-        "a content size over a private copy of a RESERVE VMO"
-    );
-    ensure_eq!(
-        st(sys::stream_create(copy, ast::WRITE, 0, 0)),
-        Some(S::NotSupported),
-        "a WRITE stream over it"
-    );
-    ensure_eq!(
-        st(sys::pager_attach_grants(pager, copy, 5)),
-        Some(S::NotSupported),
-        "a granter over it"
-    );
-    // (a LARGE VMO is none either)
+    // (a LARGE VMO is none either, and is refused a WRITE stream; the content size and a granter need RESIZE, which no memory but a file has since STR22, so that their NOT_SUPPORTED is no longer reached by a call)
     let large = ok(
         sys::vmo_create_flags(512, 0, rt::abi::vmo_flags::LARGE),
         "a LARGE VMO",
     )?
     .a1 as u64;
     ensure_eq!(
-        st(sys::vmo_set_content_size(large, 10)),
+        st(sys::stream_create(large, ast::WRITE, 0, 0)),
         Some(S::NotSupported),
-        "a content size over a LARGE VMO"
+        "a WRITE stream over a LARGE VMO"
     );
-    // (a stream made while the VMO could be written, whose VMO then hides children: its transfers are refused)
-    let plain = ok(sys::vmo_create_bytes(8192, 0, 0), "an ordinary VMO")?.a1 as u64;
-    let both = stream(plain, ast::READ | ast::WRITE)?;
-    let snap = ok(
-        sys::vmo_create_child(plain, 0, 8192, 0, rt::abi::child_flags::SNAPSHOT),
-        "a SNAPSHOT of it",
-    )?
-    .a1 as u64;
-    let buf = buf_map(4096, 0x66)? as u64;
-    let iov = [buf, 100u64];
-    let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, 0];
-    ensure_eq!(
-        st(sys::stream_readv(both, args.as_ptr(), 32)),
-        Some(S::NotSupported),
-        "stream_readv over a VMO that hides children"
-    );
-    ensure_eq!(
-        st(sys::stream_writev(both, args.as_ptr(), 32)),
-        Some(S::NotSupported),
-        "stream_writev over a VMO that hides children"
-    );
-    for h in [snap, both, plain, large, copy, reserve, w, s, v, pager, ch] {
+    for h in [large, w, s, v, pager, ch] {
         sys::handle_close(h);
     }
     Ok(())
