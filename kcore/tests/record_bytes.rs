@@ -660,7 +660,7 @@ fn a_queue_drained_by_hot_reads_gives_its_room_back() {
     );
 }
 
-/// STR1: a VMO with a content size holds its file record (the VMO's own charge, `VMO_RECORD_BYTES`, which covers it), and each stream of it a record in the file's map
+/// STR1, STR18: a VMO whose file record was made (by its first stream) holds it (the VMO's own charge, `VMO_RECORD_BYTES`, which covers it), and each stream of it a record in the file's map
 /// (what `STREAM_RECORD_BYTES` charges with the stream's object).
 #[test]
 fn a_file_vmo_and_its_streams_pay_for_what_they_hold() {
@@ -676,11 +676,12 @@ fn a_file_vmo_and_its_streams_pay_for_what_they_hold() {
         let mut nodes = kcore::hold::UnlinkedNodes::default();
         let mut node = || kcore::hold::HoldNodes::make(&mut nodes).unwrap();
         let mut at = FileAt::NEW;
-        at.set_node(node());
         assert!(vmos
             .set_content_size_step(&mut mm, &mut jobs, warm, 10, 1, &mut at)
             .unwrap());
-        let _ = vmos.stream_new(warm, 3, 0, node()).unwrap();
+        // (STR18: the first stream makes the file's record, with the node made before the section)
+        let mut rec = node();
+        let _ = vmos.stream_new(warm, (3, 0), (node(), &mut rec)).unwrap();
         let mut ids = Vec::new();
         let (h0, k0) = (held(), kernel_bytes(&jobs));
         for _ in 0..n {
@@ -688,12 +689,12 @@ fn a_file_vmo_and_its_streams_pay_for_what_they_hold() {
             let id = vmos.create(&mut jobs, 1).id;
             vmos.set_name(id, a_name()).unwrap();
             let mut at = FileAt::NEW;
-            at.set_node(node());
             assert!(vmos
                 .set_content_size_step(&mut mm, &mut jobs, id, 10, 1, &mut at)
                 .unwrap());
-            vmos.stream_new(id, 3, 0, node()).unwrap();
-            vmos.stream_new(id, 3, 0, node()).unwrap();
+            let mut rec = node();
+            vmos.stream_new(id, (3, 0), (node(), &mut rec)).unwrap();
+            vmos.stream_new(id, (3, 0), (node(), &mut rec)).unwrap();
             ids.push(id);
         }
         let heap = held() - h0;

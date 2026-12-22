@@ -178,8 +178,8 @@ fn round_up(n: usize) -> usize {
 pub trait Vmos {
     type Vmo;
 
-    /// A VMO of `bytes` (a whole number of pages, not 0) with nothing committed.
-    fn create(&mut self, bytes: usize) -> Result<Self::Vmo, StoreError>;
+    /// A VMO of `bytes` (a whole number of pages, not 0) with nothing committed, **whose content size is `len`** (STR18: every VMO has one from its creation, and the file's length is it: `len <= bytes`).
+    fn create(&mut self, bytes: usize, len: usize) -> Result<Self::Vmo, StoreError>;
     /// Its size in bytes now.
     fn size(&self, v: &Self::Vmo) -> usize;
     /// Give back the committed pages of `[offset, offset + len)` (whole pages): they read as zeros, a RESERVE VMO's charge goes with them.
@@ -194,10 +194,10 @@ pub trait Vmos {
     fn write(&mut self, v: &Self::Vmo, offset: usize, data: &[u8]) -> Result<(), StoreError>;
     /// The file is gone: drop the server's handle (mappings and clients' handles keep the pages).
     fn close(&mut self, v: Self::Vmo);
-    /// Make the VMO a file that streams can be made over (STR9), step one: its content size is `len` (a first size adopts what the VMO holds), and its growth past its
-    /// pages asks the server's pager, with `key` in the request. Not called twice for one VMO **that it succeeded for** (`PagedFile::granted`): after a failure the next open calls it again, so it
+    /// Make the VMO a file that streams can be made over (STR9), step one: its growth past its pages asks the server's pager, with `key` in the request. **It sets no size** (STR18: the content size is the file's
+    /// length from the VMO's creation, and every resize says the new one: `set_content_size`). Not called twice for one VMO **that it succeeded for** (`PagedFile::granted`): after a failure the next open calls it again, so it
     /// must leave nothing attached when it fails. The default does nothing (a store without streams).
-    fn attach_stream(&mut self, _v: &Self::Vmo, _key: u64, _len: usize) -> Result<(), StoreError> {
+    fn attach_stream(&mut self, _v: &Self::Vmo, _key: u64) -> Result<(), StoreError> {
         Ok(())
     }
     /// Step two (STR15): **the file's maker.** The store claims the file with `vmo_create_maker` and puts the maker's handle in `v`'s place, closing the handle it replaces, and arms the report of the last
@@ -206,7 +206,8 @@ pub trait Vmos {
     fn claim_stream(&mut self, _v: &mut Self::Vmo, _key: u64) -> Result<(), StoreError> {
         Ok(())
     }
-    /// The file's length changed (the server's own `SetSize`): say so to the VMO's content size. Only called for a VMO `attach_stream` was called for.
+    /// The file's length changed (the server's own `SetSize`): say so to the VMO's content size (STR18: for **every** file that has a VMO, streamed or not, so that its content size is its length
+    /// whenever a stream or a mapper looks). A growth is zeroed from the old end by the kernel, in the last page too.
     fn set_content_size(&mut self, _v: &Self::Vmo, _len: usize) -> Result<(), StoreError> {
         Ok(())
     }
@@ -220,14 +221,14 @@ pub struct PagedFile<H> {
     vmo: Option<H>,
     /// A handle to the VMO has been handed out (`share`): it is kept (a client's mapping must stay the file) while the file lives.
     shared: bool,
-    /// Streams can be made over the VMO (`PagedStore::open_stream`): its content size is the file's length, which the server's resizes keep up.
+    /// Streams can be made over the VMO (`PagedStore::open_stream`): its grants are asked of this server's pager and its maker is claimed.
     streamed: bool,
-    /// Step one of the stream's making (`Vmos::attach_stream`: the content size and the grants) has succeeded for the VMO and is not made again, whether or not step two (`claim_stream`) has.
+    /// Step one of the stream's making (`Vmos::attach_stream`: the grants) has succeeded for the VMO and is not made again, whether or not step two (`claim_stream`) has.
     granted: bool,
 }
 
 impl<H> PagedFile<H> {
-    /// Has the file's VMO a content size and a pager for its growth?
+    /// Has the file's VMO a pager for its growth and a maker (can streams be made over it)?
     pub fn is_streamed(&self) -> bool {
         self.streamed
     }
@@ -256,15 +257,14 @@ impl<V: Vmos> PagedStore<V> {
         len: usize,
     ) -> Result<&'a V::Vmo, StoreError> {
         if f.vmo.is_none() {
-            f.vmo = Some(self.vmos.create(round_up(len).max(PAGE))?);
+            f.vmo = Some(self.vmos.create(round_up(len).max(PAGE), len)?);
         }
         f.shared = true;
         Ok(f.vmo.as_ref().expect("made above"))
     }
 
-    /// The file's VMO, made if it has none yet, with a content size and the grants of its growth asked of the server's pager under `key` (STR9): what streams
-    /// are made over. The VMO is kept as `share` keeps it, and from here on the file's resizes say the new length to its content size. `len` is the file's
-    /// length, which the VMO must hold if it exists (the caller has looked at the VMO's content size first).
+    /// The file's VMO, made if it has none yet, with the grants of its growth asked of the server's pager under `key` (STR9) and its maker claimed (STR15): what streams
+    /// are made over. The VMO is kept as `share` keeps it. `len` is the file's length, which is the VMO's content size from its creation (STR18).
     pub fn open_stream<'a>(
         &mut self,
         f: &'a mut PagedFile<V::Vmo>,
@@ -273,7 +273,7 @@ impl<V: Vmos> PagedStore<V> {
     ) -> Result<&'a V::Vmo, StoreError> {
         let made = f.vmo.is_none();
         if made {
-            f.vmo = Some(self.vmos.create(round_up(len).max(PAGE))?);
+            f.vmo = Some(self.vmos.create(round_up(len).max(PAGE), len)?);
         }
         if !f.streamed {
             let v = f.vmo.as_mut().expect("made above");
@@ -281,7 +281,7 @@ impl<V: Vmos> PagedStore<V> {
             let r = if f.granted {
                 Ok(())
             } else {
-                self.vmos.attach_stream(v, key, len)
+                self.vmos.attach_stream(v, key)
             };
             let r = r.and_then(|()| {
                 f.granted = true;
@@ -357,11 +357,9 @@ impl<V: Vmos> Store for PagedStore<V> {
             return Ok(());
         }
         self.resize_pages(f, len, new_len)?;
-        // (the pages are as the invariant says: a streamed file's content size is its length)
-        if f.streamed {
-            if let Some(v) = f.vmo.as_ref() {
-                self.vmos.set_content_size(v, new_len)?;
-            }
+        // (STR18: every file's content size is its length, from the VMO's creation: a streamed file's, and one only messages and mappings have touched, which a stream is made over later)
+        if let Some(v) = f.vmo.as_ref() {
+            self.vmos.set_content_size(v, new_len)?;
         }
         Ok(())
     }
@@ -392,7 +390,8 @@ impl<V: Vmos> PagedStore<V> {
             let made = f.vmo.is_none();
             let mut old_size = None;
             if made {
-                f.vmo = Some(self.vmos.create(size)?);
+                // (made at the length the file has: the kernel's growth to `new_len` follows, which zeroes from there)
+                f.vmo = Some(self.vmos.create(size, len)?);
             } else if pages_change {
                 let v = f.vmo.as_ref().expect("checked");
                 let have = self.vmos.size(v);
@@ -422,15 +421,8 @@ impl<V: Vmos> PagedStore<V> {
                     return Err(e);
                 }
             }
-            // What lies in the last page past the old end is zero as the invariant says, unless a client stored there through a mapping
-            // (it may write the whole page): the file grows over it, so clear it now, as a POSIX file system does.
-            let tail = round_up(len);
-            // (a streamed file's growth is the kernel's: `vmo_set_content_size` clears from the old end in one step, and a write to the stream since the length was
-            // read here must not be wiped by this one)
-            if len > 0 && tail > len && !f.streamed {
-                let zeros = [0u8; PAGE];
-                let _ = self.vmos.write(v, len, &zeros[..tail - len]);
-            }
+            // (What lies in the last page past the old end is zero as the invariant says, even if a client stored there through a mapping (it may write the whole page): the file grows over it,
+            // and `vmo_set_content_size`, which `resize` calls next for every file, clears from the old end in one step, as a POSIX file system does (STR18).)
             return Ok(());
         }
         // Shrink. A file nobody was handed a handle to goes when it is emptied; the pages are the file's alone.

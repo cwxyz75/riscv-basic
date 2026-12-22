@@ -317,7 +317,7 @@ fn a_file_made_by_a_pager_has_a_node_until_its_vmo_goes() {
     assert_eq!(w.nodes.made, w.nodes.retired);
 }
 
-/// `stream_create`: a stream has its node from its record's making; a VMO with no content size refuses it and the node goes back; no memory for the node makes nothing.
+/// `stream_create`: a stream has its node from its record's making; a plain VMO makes its record with the stream; no memory for the node makes nothing.
 #[test]
 fn a_stream_has_a_node_and_a_refused_one_gives_it_back() {
     let mut w = world();
@@ -333,10 +333,81 @@ fn a_stream_has_a_node_and_a_refused_one_gives_it_back() {
     assert_eq!(w.nodes.made, before.0 + 1, "the stream's node");
     assert_eq!(w.nodes.live.len(), base + 1);
     let _ = s;
-    // (a VMO with no content size: the stream's record is refused after its node was made, and the node goes back)
+    // (STR18: a VMO made by vmo_create has a content size too: a stream over it makes its record, with the record's node, and nothing goes back)
     let plain = w.plain_handle();
-    let (made, retired) = (w.nodes.made, w.nodes.retired);
-    assert_eq!(w.stream(plain).map(|_| ()), Err(Status::BadState));
-    assert_eq!((w.nodes.made, w.nodes.retired), (made + 1, retired + 1));
-    assert_eq!(w.nodes.live.len(), base + 1, "the live stream's node alone");
+    let (made, retired, live) = (w.nodes.made, w.nodes.retired, w.nodes.live.len());
+    let ps = w.stream(plain).unwrap();
+    let _ = ps;
+    assert!(w.nodes.made > made, "the record's node and the stream's");
+    assert_eq!(w.nodes.retired, retired, "none given back");
+    assert_eq!((w.nodes.live.len() - live) as u64, w.nodes.made - made);
+}
+
+/// STR18 (review round 2): a stream refused after the call made the file's record leaves the record, and **only** the record: it stays until the VMO dies (one per VMO, bounded), and no node leaks. The
+/// stream's own node goes back at once; the record's node is the one live node, and it is retired exactly once, when the VMO's last reference goes and the memory worker settles.
+#[test]
+fn a_refused_stream_leaves_the_record_it_made_and_no_node_leaks() {
+    let mut w = world();
+    let plain = w.plain_handle();
+    let v = w.vmo_ref(plain);
+    let tight = w
+        .jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                objects: 0,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    assert!(!w.vmos.has_file(v.id), "a plain VMO has no record");
+    let (made, retired, live) = (w.nodes.made, w.nodes.retired, w.nodes.live.len());
+    for round in 0..2 {
+        let r = {
+            let UserState { shared, sec, .. } = &mut w.us;
+            let p = shared.procs.get(&1).unwrap();
+            let mut mem = Acc {
+                inner: Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+                nodes: &mut w.nodes,
+            };
+            ksys::stream::create_in(
+                &mut kcore::ipc::Kobjs::new(&shared.reg, sec),
+                (&p.handles, tight),
+                &mut mem,
+                &[plain, abi::stream::READ, 0, 0, 0, 0],
+            )
+        };
+        assert_eq!(r.map(|_| ()), Err(Status::Quota), "the object is refused");
+        assert!(
+            w.vmos.has_file(v.id),
+            "the record stays (round {round}): one per VMO until it dies"
+        );
+        assert_eq!(
+            w.nodes.live.len(),
+            live + 1,
+            "the record's node is the only one live (round {round}): the refused stream's went back"
+        );
+        assert_eq!(
+            w.nodes.made - made,
+            w.nodes.retired - retired + 1,
+            "made = retired + the record's node (round {round})"
+        );
+    }
+    // (a stream that is made uses that record and its own node only)
+    let s = w.stream(plain).unwrap();
+    let _ = s;
+    assert_eq!(
+        w.nodes.live.len(),
+        live + 2,
+        "the record's and the stream's"
+    );
+    // (the VMO's death retires the record's node, once)
+    w.drop_vmo(v);
+    w.drop_vmo(v);
+    w.settle();
+    assert_eq!(
+        w.nodes.made - made,
+        w.nodes.retired - retired + 1,
+        "the stream's node is still its own (its handle is open); the record's is retired"
+    );
 }

@@ -121,10 +121,17 @@ pub trait MemAccess<M: PhysMem> {
     /// Who makes and retires the donation graph's hold nodes (STR14, [`crate::hold::HoldNodes`]): used **outside** a family's section (`end` first). The kernel's is its table of
     /// nodes. An accessor of a host test that has no donation graph names a [`crate::hold::UnlinkedNodes`] of its own (every implementation says what its nodes are).
     fn hold_nodes(&mut self) -> &mut dyn crate::hold::HoldNodes;
+    /// The monotonic time now in nanoseconds, for the time of change a VMO is made with (STR18, U2: one read of the clock, no lock and no shared word); 0 for an accessor with no clock (a host test's).
+    fn now_ns(&self) -> u64 {
+        0
+    }
 }
 
 /// A borrowed accessor is one too (a context's `mem` reached through `&mut` of the context).
 impl<M: PhysMem, T: MemAccess<M> + ?Sized> MemAccess<M> for &mut T {
+    fn now_ns(&self) -> u64 {
+        (**self).now_ns()
+    }
     fn hold_nodes(&mut self) -> &mut dyn crate::hold::HoldNodes {
         (**self).hold_nodes()
     }

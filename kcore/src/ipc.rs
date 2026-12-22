@@ -1104,6 +1104,15 @@ pub struct StreamObj {
     pub key: u64,
     pub view: bool,
     pub write: bool,
+    /// The handle the stream was made from had COMMIT (STR18, item 11, OD445): a write through it may commit and charge the pages of a RESERVE VMO nobody has committed. A stream made without it cannot spend
+    /// the creator's quota (INVARIANTS V3), unless the file had a granter at the stream's making (`granted`: the server's grant bounds the write).
+    pub commit: bool,
+    /// The handle the stream was made from had RESIZE (STR18, review item 1): a write through it may grow a RESIZABLE VMO that has no granter, which charges the VMO's creator for the pages it gains (as
+    /// `vmo_set_size` does). A stream made without it takes only the bytes that fit in the size the VMO has, unless the file has a granter (the server's grant bounds the growth).
+    pub resize: bool,
+    /// The file had a granter when the stream was made (STR18, review item 2): only such a stream may commit a RESERVE VMO's pages without COMMIT, the server's grant bounding the write. A granter attached later
+    /// does not widen a stream that exists (a holder of RESIZE and WRITE can attach its own: STR20 narrows "has a granter" to a stream made from a File, the server's own handle).
+    pub granted: bool,
 }
 
 /// The body of a read request's object: the record is not owned by it (a step in another thread may outlive the object's destruction, AR1).

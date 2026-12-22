@@ -46,7 +46,9 @@ impl W {
             id,
         };
         w.set_size(content).unwrap();
-        w.vmos.attach_grants(w.id.id, (1, ObjId::NONE), 77).unwrap();
+        w.vmos
+            .attach_grants(w.id.id, (1, ObjId::NONE), (77, &mut 1))
+            .unwrap();
         w
     }
     fn set_size(&mut self, bytes: u64) -> Result<(), VmoError> {
@@ -154,13 +156,13 @@ fn attaching_gives_the_limit_the_content_rounded_up_to_a_page() {
 }
 
 #[test]
-fn a_second_attach_is_refused_and_so_is_one_without_a_content_size() {
+fn a_second_attach_is_refused_and_every_vmo_has_a_content_size_to_attach_over() {
     let mut w = W::new(2, 10);
     assert_eq!(
-        w.vmos.attach_grants(w.id.id, (2, ObjId::NONE), 1),
+        w.vmos.attach_grants(w.id.id, (2, ObjId::NONE), (1, &mut 1)),
         Err(VmoError::Granted)
     );
-    // (a VMO that was never given a content size)
+    // (STR18: a VMO nobody ever gave a content size has one, its length, and attaches: the file's record is made by the attach)
     w.vmos.reserve_one().unwrap();
     let job = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let bare = w
@@ -168,10 +170,13 @@ fn a_second_attach_is_refused_and_so_is_one_without_a_content_size() {
         .create_in(&mut w.jobs, 1, job, w.vmos.host_uids(1))
         .unwrap();
     w.vmos.set_resizable(bare.id);
+    assert!(!w.vmos.has_file(bare.id));
     assert_eq!(
-        w.vmos.attach_grants(bare.id, (1, ObjId::NONE), 1),
-        Err(VmoError::NotFile)
+        w.vmos.attach_grants(bare.id, (1, ObjId::NONE), (1, &mut 1)),
+        Ok(())
     );
+    assert!(w.vmos.has_file(bare.id));
+    assert_eq!(w.vmos.file_limit(bare.id), Some(PAGE));
 }
 
 #[test]
@@ -195,7 +200,10 @@ fn a_write_inside_the_limit_asks_nobody_and_one_past_it_asks_for_the_rest_of_the
         "a refused section changes nothing"
     );
     // (the grant covers it all: the same call goes through)
-    assert_eq!(w.vmos.grant_raise(w.id.id, 1, PAGE, 3 * PAGE), Ok(4 * PAGE));
+    assert_eq!(
+        w.vmos.grant_raise(w.id.id, 1, PAGE, 3 * PAGE),
+        Ok((PAGE, 4 * PAGE))
+    );
     assert_eq!(w.write(None, &[6; 5000], 3000, &mut at), Ok((5000, 1000)));
     assert_eq!(w.content(), 6000);
 }
@@ -236,18 +244,45 @@ fn a_grant_never_covers_a_gap_and_a_revoke_never_goes_below_the_content() {
         w.vmos.grant_raise(w.id.id, 2, PAGE, PAGE),
         Err(VmoError::Granted)
     );
-    assert_eq!(w.vmos.grant_raise(w.id.id, 1, PAGE, 5 * PAGE), Ok(6 * PAGE));
+    assert_eq!(
+        w.vmos.grant_raise(w.id.id, 1, PAGE, 5 * PAGE),
+        Ok((PAGE, 6 * PAGE))
+    );
     // (a grant inside the limit changes nothing)
-    assert_eq!(w.vmos.grant_raise(w.id.id, 1, 0, PAGE), Ok(6 * PAGE));
+    assert_eq!(
+        w.vmos.grant_raise(w.id.id, 1, 0, PAGE),
+        Ok((6 * PAGE, 6 * PAGE))
+    );
+    // (a revoke whose range does not reach the limit would leave a hole: refused, nothing changed)
+    assert_eq!(
+        w.vmos.grant_revoke(w.id.id, 1, (2 * PAGE, PAGE)),
+        Err(VmoError::OutOfRange)
+    );
+    assert_eq!(w.limit(), 6 * PAGE);
     // (revoke to 2 pages: the unused grant goes back; below the content it cannot go)
-    assert_eq!(w.vmos.grant_revoke(w.id.id, 1, 2 * PAGE), Ok(2 * PAGE));
-    assert_eq!(w.vmos.grant_revoke(w.id.id, 1, 0), Ok(PAGE));
+    assert_eq!(
+        w.vmos.grant_revoke(w.id.id, 1, (2 * PAGE, 4 * PAGE)),
+        Ok((6 * PAGE, 2 * PAGE))
+    );
+    assert_eq!(
+        w.vmos.grant_revoke(w.id.id, 1, (0, 2 * PAGE)),
+        Ok((2 * PAGE, PAGE))
+    );
     assert_eq!(w.limit(), PAGE, "content 100 is in the first page");
     // (a revoke never raises)
-    assert_eq!(w.vmos.grant_revoke(w.id.id, 1, 5 * PAGE), Ok(PAGE));
+    assert_eq!(
+        w.vmos.grant_revoke(w.id.id, 1, (5 * PAGE, PAGE)),
+        Ok((PAGE, PAGE))
+    );
     // (a revoke then a grant leaves no gap: the grant must start at or below what is left)
-    assert_eq!(w.vmos.grant_raise(w.id.id, 1, PAGE, PAGE), Ok(2 * PAGE));
-    assert_eq!(w.vmos.grant_revoke(w.id.id, 1, PAGE), Ok(PAGE));
+    assert_eq!(
+        w.vmos.grant_raise(w.id.id, 1, PAGE, PAGE),
+        Ok((PAGE, 2 * PAGE))
+    );
+    assert_eq!(
+        w.vmos.grant_revoke(w.id.id, 1, (PAGE, PAGE)),
+        Ok((2 * PAGE, PAGE))
+    );
     assert_eq!(
         w.vmos.grant_raise(w.id.id, 1, 2 * PAGE, PAGE),
         Err(VmoError::NotSuppliable)
@@ -262,7 +297,10 @@ fn the_servers_own_size_raises_the_limit_with_it() {
     // (a shrink leaves the grant, which the server takes back)
     w.set_size(10).unwrap();
     assert_eq!(w.limit(), 4 * PAGE);
-    assert_eq!(w.vmos.grant_revoke(w.id.id, 1, 0), Ok(PAGE));
+    assert_eq!(
+        w.vmos.grant_revoke(w.id.id, 1, (0, 4 * PAGE)),
+        Ok((4 * PAGE, PAGE))
+    );
 }
 
 /// The reference: the content size and the limit.
@@ -328,18 +366,22 @@ fn run(seed: u64) {
                 if offset > m.limit {
                     assert_eq!(r, Err(VmoError::NotSuppliable), "{ctx}: a gap");
                 } else {
+                    let old = m.limit;
                     m.limit = m.limit.max(offset + len);
-                    assert_eq!(r, Ok(m.limit), "{ctx}: grant");
+                    assert_eq!(r, Ok((old, m.limit)), "{ctx}: grant");
                 }
             }
             4 => {
                 let offset = rng.below(m.limit + PAGE) / PAGE * PAGE;
-                m.limit = m.limit.min(offset.max(up(m.content)));
-                assert_eq!(
-                    w.vmos.grant_revoke(w.id.id, 1, offset),
-                    Ok(m.limit),
-                    "{ctx}: revoke"
-                );
+                let len = (1 + rng.below(5)) * PAGE;
+                let old = m.limit;
+                let r = w.vmos.grant_revoke(w.id.id, 1, (offset, len));
+                if offset + len < m.limit {
+                    assert_eq!(r, Err(VmoError::OutOfRange), "{ctx}: a hole");
+                } else {
+                    m.limit = m.limit.min(offset.max(up(m.content)));
+                    assert_eq!(r, Ok((old, m.limit)), "{ctx}: revoke");
+                }
             }
             _ => {
                 let to = rng.below(m.limit + 3 * PAGE);
@@ -360,4 +402,61 @@ fn the_limit_follows_the_reference_and_content_never_passes_it() {
     for seed in 0..SEEDS {
         run(seed);
     }
+}
+
+#[test]
+fn with_a_granter_a_write_into_a_reserve_vmo_commits_inside_the_grant_and_without_one_it_does_not()
+{
+    // (STR18, items 2 and 11: a stream made when the file had a granter (`granted`) writes inside the grant and commits the pages it covers, charged to the VMO's creator whose server allowed it; a stream
+    // made without COMMIT when there was none, and that attaches no granter of its own, is refused `NotCommitted`; a write past the grant asks the pager)
+    let mut jobs = Jobs::new();
+    let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let mut vmos = Vmos::new();
+    vmos.reserve_one().unwrap();
+    let id = vmos
+        .create_with(&mut jobs, 8, job, true, vmos.host_uids(1))
+        .unwrap();
+    vmos.set_resizable(id.id);
+    let mut w = W {
+        mm: Mm {
+            db: FrameDb::new(4000, 60_000),
+            mem: FakeMem::default(),
+        },
+        vmos,
+        jobs,
+        id,
+    };
+    w.set_size(0).unwrap();
+    let mut at = FileAt::NEW;
+    at.set_rights(false, false);
+    assert_eq!(
+        w.write(Some(0), &[1u8; 100], 0, &mut at),
+        Err(VmoError::NotCommitted),
+        "no granter, no COMMIT"
+    );
+    w.vmos
+        .attach_grants(w.id.id, (1, ObjId::NONE), (77, &mut 1))
+        .unwrap();
+    w.vmos.grant_raise(w.id.id, 1, 0, 2 * PAGE).unwrap();
+    // (a stream made before the granter existed does not become one that commits)
+    let mut at = FileAt::NEW;
+    at.set_rights(false, false);
+    assert_eq!(
+        w.write(Some(0), &[1u8; 100], 0, &mut at),
+        Err(VmoError::NotCommitted)
+    );
+    // (one made after: `granted`)
+    assert!(w.vmos.file_has_granter(w.id.id));
+    let mut at = FileAt::NEW;
+    at.set_rights(true, false);
+    assert_eq!(w.write(Some(0), &[1u8; 100], 0, &mut at), Ok((100, 0)));
+    assert_eq!(w.vmos.committed_pages(w.id.id), Some(1));
+    // (past the grant it asks, and nothing is committed or grown by the asking)
+    let mut at = FileAt::NEW;
+    at.set_rights(true, false);
+    assert_eq!(
+        w.write(Some(0), &vec![1u8; 5 * PAGE as usize], 0, &mut at),
+        Err(VmoError::NeedGrant)
+    );
+    assert_eq!(w.vmos.committed_pages(w.id.id), Some(1));
 }

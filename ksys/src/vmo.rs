@@ -129,7 +129,7 @@ fn vmo_create<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     let reserve = a[2] & abi::vmo_flags::RESERVE != 0;
     let id = match vmo_create_made(
         c.mem,
-        (pages, job),
+        (pages, a[0], job),
         (reserve, a[2] & abi::vmo_flags::RESIZABLE != 0),
     ) {
         Ok(id) => id,
@@ -179,7 +179,7 @@ pub fn vmo_create_store<M: PhysMem>(
     let reserve = a[2] & abi::vmo_flags::RESERVE != 0;
     let id = vmo_create_made(
         mem,
-        (a[0].div_ceil(4096), payer.job()),
+        (a[0].div_ceil(4096), a[0], payer.job()),
         (reserve, a[2] & abi::vmo_flags::RESIZABLE != 0),
     )?;
     mem.end();
@@ -381,16 +381,21 @@ pub fn vmo_create_large_abort<M: PhysMem>(mem: &mut dyn MemAccess<M>, make: Larg
 #[inline(never)]
 fn vmo_create_made<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
-    (pages, job): (u64, kcore::job::JobId),
+    (pages, bytes, job): (u64, u64, kcore::job::JobId),
     (reserve, resizable): (bool, bool),
 ) -> Result<VmoRef, Status> {
     // (the uid first: a refusal of it changes nothing, as `reserve_one`'s does not)
     let uid = mem.uids(1)?;
+    // (STR18, U2: its content size is the byte count it is made with, and its time of change the time it is made: one read of the clock)
+    let now = mem.now_ns();
     let f = mem.fresh()?;
     f.vmos.reserve_one()?;
     // (OD192) an ordinary VMO is charged its whole size now, and fails with QUOTA (a job's limit) or NO_MEMORY (the machine's commit limit),
     // changing nothing; a RESERVE one is charged nothing until `vmo_commit`
-    let id = match f.vmos.create_with(f.jobs, pages, job, reserve, uid) {
+    let id = match f
+        .vmos
+        .create_born(f.jobs, (pages, bytes, now), (job, reserve), uid)
+    {
         Ok(id) => id,
         Err(kcore::aspace::VmoError::Quota) => return Err(Status::Quota),
         Err(_) => return Err(Status::NoMemory),
@@ -480,7 +485,7 @@ fn vmo_publish_maker<M: PhysMem>(
             return fail(e);
         }
     };
-    if let Err(e) = crate::stream::claim(&mut c.objs, &mut *c.mem, id, obj) {
+    if let Err(e) = crate::stream::claim(&mut c.objs, &mut *c.mem, id, obj, &mut 0) {
         // (not reached: a new record, no maker, no handle to the object)
         debug_assert!(false, "the claim of a new file was refused");
         c.objs.release(obj);

@@ -896,7 +896,7 @@ pub mod sys {
             ],
         )
     }
-    /// `vmo_set_content_size(vmo, bytes)` (STR1, ABI 27.2): the byte-exact content size of a file VMO (RESIZE on the handle). The first size adopts what the VMO holds; a growth reads as zeros.
+    /// `vmo_set_content_size(vmo, bytes)` (STR1, ABI 27.2): the byte-exact content size of a VMO (RESIZE on the handle; every VMO has one from its creation, STR18). Nothing is adopted from what the VMO holds; a growth reads as zeros from the old end.
     pub fn vmo_set_content_size(vmo: u64, bytes: u64) -> Ret {
         syscall(
             VMO_SET_CONTENT_SIZE,
@@ -1867,14 +1867,14 @@ pub mod sys {
             ],
         )
     }
-    /// Name `pager` as the grantor of `vmo`'s growth, with `key` in its GRANT requests (STR2): the file VMO (resizable, with a content size) gets a limit, and a stream write past it asks the pager.
+    /// Name `pager` as the grantor of `vmo`'s growth, with `key` in its GRANT requests (STR2): the file VMO (resizable) gets a limit, and a stream write past it asks the pager.
     pub fn pager_attach_grants(pager: u64, vmo: u64, key: u64) -> Ret {
         syscall(
             PAGER_ATTACH_GRANTS,
             [pager as usize, vmo as usize, key as usize, 0, 0, 0],
         )
     }
-    /// Allow the file `vmo` to grow over `offset .. offset + length` (whole pages, `offset` at or below the limit): returns the new limit (a1); the writes waiting for it go on (STR2).
+    /// Allow the file `vmo` to grow over `offset .. offset + length` (whole pages, `offset` at or below the limit): returns the bytes granted (a1: the new limit less the old one for a file with a limit, the pages of a trapped file's range; STR18); the writes waiting for it go on (STR2).
     pub fn pager_grant(pager: u64, vmo: u64, offset: u64, length: u64) -> Ret {
         syscall(
             PAGER_GRANT,
@@ -1888,9 +1888,10 @@ pub mod sys {
             ],
         )
     }
-    /// Take back the grants a file VMO made with `TRAP_DIRTY` has over `offset .. offset + length` that nobody has spent (whole pages, at most `MAX_PAGER_RANGE_PAGES`): returns the bytes of grant taken
-    /// back (a1), never waits (STR4).
-    pub fn pager_revoke_range(pager: u64, vmo: u64, offset: u64, length: u64) -> Ret {
+    /// Take back the grant of `vmo` over `offset .. offset + length` that nobody has spent (whole pages, `length` not 0; STR18: one meaning for every file): a file with a limit gives back its grant
+    /// above `offset` (the range must reach the limit, and the limit never falls below the content size, rounded to a page), a file made with `TRAP_DIRTY` the grants of the range (at most
+    /// `MAX_PAGER_RANGE_PAGES`). Returns the bytes of grant taken back (a1), never waits (STR2, STR4).
+    pub fn pager_revoke(pager: u64, vmo: u64, offset: u64, length: u64) -> Ret {
         syscall(
             PAGER_REVOKE,
             [
@@ -1901,13 +1902,6 @@ pub mod sys {
                 0,
                 0,
             ],
-        )
-    }
-    /// Take back the grant of `vmo` above `offset` (whole pages; never below the content size): returns the new limit (a1), never waits (STR2).
-    pub fn pager_revoke(pager: u64, vmo: u64, offset: u64) -> Ret {
-        syscall(
-            PAGER_REVOKE,
-            [pager as usize, vmo as usize, offset as usize, 0, 0, 0],
         )
     }
     /// The runs of dirty pages of `vmo` (a pager's) inside `offset .. offset + length`, written to `buffer` as `entries` pairs of little-endian words
