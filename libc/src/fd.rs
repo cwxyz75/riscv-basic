@@ -290,6 +290,8 @@ impl File {
     /// allows at once is one.
     fn stream_write(&self, off: u64, data: &[u8]) -> Result<usize, i32> {
         let mut done = 0;
+        // (STR10: a write the server's budget refused, or the job's limit with the server able to help, asks the server to make room and is made again: `rt::fs::Room`)
+        let mut room = rt::fs::Room::new();
         while done < data.len() {
             let rest = &data[done..];
             let at = if off == rt::abi::stream::AT_SEEK {
@@ -300,6 +302,17 @@ impl File {
             let r =
                 rt::sys::stream_xfer(self.stream, true, rest.as_ptr() as *mut u8, rest.len(), at);
             if r.status != 0 {
+                match room.after(self.ch, self.stream, r.status, r.a2, at, rest.len()) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(e) => {
+                        return if done == 0 {
+                            Err(stream_err(e.status()))
+                        } else {
+                            Ok(done)
+                        }
+                    }
+                }
                 return if done == 0 {
                     Err(stream_err(r.status))
                 } else {
@@ -1833,6 +1846,8 @@ pub(crate) fn writev_file<'a>(
         // (STR26, item 6: it goes on after a short count, as `stream_write` does, until all is written or a call moves nothing or fails: the kernel ends a write short where the server gave its leave in part)
         let total: u64 = iov.iter().map(|p| p[1]).sum();
         let mut done = 0u64;
+        // (STR10: asks the server to make room after a refusal that says it can, and writes again, as `stream_write` does)
+        let mut room = rt::fs::Room::new();
         while done < total {
             // (the parts that are left: the first of them cut at what went)
             let mut skip = done;
@@ -1860,6 +1875,23 @@ pub(crate) fn writev_file<'a>(
             ];
             let r = rt::sys::stream_writev(f.stream, args.as_ptr(), rt::abi::stream::ARGS_BYTES);
             if r.status != 0 {
+                match room.after(
+                    f.ch,
+                    f.stream,
+                    r.status,
+                    r.a2,
+                    rt::abi::stream::AT_SEEK,
+                    (total - done) as usize,
+                ) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(e) => {
+                        if done == 0 {
+                            return Some(fail(stream_err(e.status())) as isize);
+                        }
+                        break;
+                    }
+                }
                 if done == 0 {
                     return Some(fail(stream_err(r.status)) as isize);
                 }

@@ -10,10 +10,15 @@
 //!   (a full disk is a refusal at the write, never after it).
 //! * **The dirty budget** (a tenth of RAM for the volume; the figure is the server's): at the budget the server is to write back at once ([`Grants::wants_writeback`]). At twice the budget, after
 //!   the spare grants were taken back, a request with 0 (a stream write) is granted as far as the budget allows and the rest refused at once with `BUDGET` (the library asks the server to make
-//!   room, 2b), except that **a request with 0 for a page a held fault waits on is granted its page** (the grant satisfies the fault; `pager_fail_grant` ends every waiter of the page, so a refusal
-//!   would kill a mapped store), and a fault's request (1) is **held**, in the one queue, while a writeback is under way, and granted when it ends: a request that says it is a fault is never refused for the budget. **Not
-//!   guaranteed:** a fault that joins a key a call asked for first (or a call that joins one before its request was written) reaches the server as a call (0), and a refusal then ends it too; the kernel
-//!   does not tell the server (`work/STR10.md`, "Open: a refusal and a fault that joined").
+//!   room, 2b), except that **a request with 0 for a page a held fault waits on is granted its page** (the grant satisfies the fault, and spares the kernel a second request: a refusal with `BUDGET` ends only the calls that wait for a page, B3), and a fault's request (1) is **held**, in the one queue, while a writeback is under way, and granted when it ends: a request that says it is a fault is never refused for the budget. A
+//!   fault that joins a key a call asked for first (or a call that joins one before its request was written) reaches the server as a call (0): the refusal of the call ends the call only, and the kernel asks again for the fault, as a fault (STR10, B3).
+//! * **`MakeRoom`** ([`Grants::make_room`], OD451; S4-SPEC section 7 as amended 2026-12-21 (second)): a writer that was refused (`BUDGET`) or is at its job's limit (`QUOTA`) asks the server to write back.
+//!   The request waits **in the one queue with the held faults**, served in the order it came (the reply is parked: `fsd` answers others between records). `BUDGET`: it writes back, a record
+//!   at a time, what was dirty **when the request arrived** until some of the range fits the budget, **grants that part before it answers**, or until none of that is left (then it allows nothing). `QUOTA`: it writes
+//!   back **all** that was dirty when it arrived and allows the range. **Why it cannot deadlock** (the writer waits in a `channel_call`, which lends its priority): the server never waits for a
+//!   client (no request of a client is a precondition of a record's writeback), a record is written by the pass whatever any writer does with its own grants (spare grants are taken back first,
+//!   so a writer that asks and never writes pins nothing), each request writes only what was dirty at its arrival (so a steady writer cannot keep it waiting for ever), and a failing disk ends it
+//!   with the error (host test `a_dead_disk_ends_make_room_with_its_error`, `doofs/tests/cache.rs`; the suite has no test of it: the rig's disk does not fail on demand). **Order is the guarantee a writer has of the room it was given**: the grant is made before the answer, but it is a spare until its writer stores a page, and a heavy writer's request that finds the budget full takes spares back (that writer is then refused and asks again, in its turn): `MakeRoom` promises first-come order and progress, not that the grant survives. The pages held by another file server are not written back for this one, and at a job's own limit a sibling can take the room first: both accepted.
 //! * **Writeback is a record at a time** ([`Grants::step`]): the record's unspent pages are revoked, the dirty pages of its range written in one transaction (`Cache::write_back`) and the promise's
 //!   rest given back. The server yields between steps. A step that fails (`NO_SPACE`, a device error) leaves the pages dirty (`pager_writeback_fail`), the promise whole and the record where it was: the
 //!   file stays on the list, a later step and `sync` try again, and `sync` answers the error.
@@ -24,6 +29,9 @@ use crate::{Fs, NodeId, Reservation, MAX_RUN_PAGES};
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use fsfmt::Device;
+
+/// The most records a `MakeRoom` looks at (one `dirty` query each) when it arrives.
+pub const ARRIVAL_SCAN: usize = 256;
 
 /// The most pages one request is granted (a write wanting more asks again for the rest).
 pub const MAX_GRANT_PAGES: u64 = 256;
@@ -59,6 +67,8 @@ pub enum Step {
 
 /// One grant of at most 64 pages with its promise.
 struct Rec {
+    /// A number no other record has had (`MakeRoom` names the records that were dirty when it arrived).
+    id: u64,
     first: u64,
     pages: u64,
     /// The pages of it that may be dirty (not taken back).
@@ -69,10 +79,61 @@ struct Rec {
 
 /// A fault's request kept until the writeback ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Held {
+struct FaultHeld {
     node: NodeId,
     offset: u64,
     length: u64,
+}
+
+/// Why a writer asks for room (`MakeRoom`'s `why`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    /// The server's own dirty budget refused the write.
+    Budget,
+    /// The writer's job is at its limit.
+    Quota,
+}
+
+/// What ended a `MakeRoom` badly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoomError {
+    /// A writeback failed (the disk, the file system) and nothing more can be tried.
+    Op(OpError),
+    /// A status of the kernel's or the server's own (`NO_SPACE` for a refused promise).
+    Status(i32),
+    /// The file went (unlinked and closed) while the request waited.
+    Gone,
+    /// The file's end, which an append asks for, could not be read from the kernel: nothing is granted at a guess.
+    Query,
+}
+
+/// A finished `MakeRoom`: the caller's tag, and the bytes of the range from its start that are allowed (granted already) and the bytes written back while it waited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoomDone {
+    pub tag: u64,
+    pub result: Result<(u64, u64), RoomError>,
+}
+
+/// A `MakeRoom` request waiting in the queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RoomReq {
+    tag: u64,
+    node: NodeId,
+    /// The range's first byte (`None`: the file's end as it is when the request is looked at) and its length.
+    offset: Option<u64>,
+    length: u64,
+    why: Why,
+    /// The records that were dirty when the request arrived (their ids): it waits until none of them is left.
+    pending: BTreeSet<u64>,
+    /// `written_bytes` when it arrived.
+    written_from: u64,
+}
+
+/// What waits in the queue: a fault's request, held while a writeback is under way, or a writer's `MakeRoom`. One queue, served in the order they came.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Held {
+    Fault(FaultHeld),
+    Room(RoomReq),
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +170,15 @@ pub struct Grants {
     /// The file a request is for while it is served: its own spare grants are not taken back to make room for it (a write larger than the room looks at the whole of itself before its first byte, so the grants of its
     /// first part are what it waits to use, and a server that took them back would be asked for them again, for ever).
     keep: Option<NodeId>,
+    /// A test setting: the budget alone starts no pass (a pass starts when a `MakeRoom` is waiting or the server is asked to sync), so that a writer meets the budget full at the start of a call, always.
+    lazy: bool,
+    /// The next record's id, and the bytes written back so far (`MakeRoom` says how many while it waited).
+    next_id: u64,
+    written_bytes: u64,
+    /// The last writeback that failed in this pass (what a `MakeRoom` waiting for a record that cannot be written ends with).
+    last_failure: Option<OpError>,
+    /// `MakeRoom` requests that are finished and not yet taken ([`Grants::take_done`]).
+    done: Vec<RoomDone>,
     /// Files a step failed on in this pass.
     failed: BTreeSet<NodeId>,
     stats: GrantStats,
@@ -129,6 +199,11 @@ impl Grants {
             writing: false,
             serving: false,
             keep: None,
+            lazy: false,
+            next_id: 0,
+            written_bytes: 0,
+            last_failure: None,
+            done: Vec::new(),
             failed: BTreeSet::new(),
             stats: GrantStats::default(),
         }
@@ -157,22 +232,49 @@ impl Grants {
     }
     /// The requests held.
     pub fn held(&self) -> usize {
-        self.held.len()
+        self.held
+            .iter()
+            .filter(|h| matches!(h, Held::Fault(_)))
+            .count()
     }
-    /// The first page of each request held, with its file.
+    /// The `MakeRoom` requests waiting.
+    pub fn rooms(&self) -> usize {
+        self.held
+            .iter()
+            .filter(|h| matches!(h, Held::Room(_)))
+            .count()
+    }
+    /// The first page of each fault's request held, with its file.
     pub fn held_pages(&self) -> Vec<(NodeId, u64)> {
         self.held
             .iter()
-            .map(|h| (h.node, h.offset / PAGE))
+            .filter_map(|h| match h {
+                Held::Fault(h) => Some((h.node, h.offset / PAGE)),
+                Held::Room(_) => None,
+            })
             .collect()
     }
     /// Is a writeback pass under way?
     pub fn writing(&self) -> bool {
         self.writing
     }
+    /// Test setting (`fsd`'s `LAZY_WRITEBACK=1`): the budget alone starts no pass.
+    pub fn set_lazy(&mut self, on: bool) {
+        self.lazy = on;
+    }
+
+    /// Is the budget alone not to start a pass (the test setting)?
+    pub fn lazy(&self) -> bool {
+        self.lazy
+    }
+
     /// At or over the budget: the server writes back at once.
     pub fn wants_writeback(&self) -> bool {
-        self.total >= self.budget
+        (self.total >= self.budget && !self.lazy)
+            || self
+                .held
+                .iter()
+                .any(|h| matches!(h, Held::Room(r) if !r.pending.is_empty()))
     }
 
     fn touch(&mut self, node: NodeId) {
@@ -202,6 +304,8 @@ impl Grants {
     /// Begin a pass of the writeback: what failed in the last one is tried again.
     pub fn begin_pass(&mut self) {
         self.failed.clear();
+        // (what failed in the last pass is not the reason of this one's)
+        self.last_failure = None;
         self.writing = !self.files.is_empty();
     }
 
@@ -366,7 +470,7 @@ impl Grants {
         fault: bool,
     ) -> Answer {
         let (first, asked) = (offset / PAGE, length.div_ceil(PAGE).max(1));
-        if self.total >= self.budget && !self.writing && !self.serving {
+        if self.total >= self.budget && !self.writing && !self.serving && !self.lazy {
             self.writing = true;
         }
         let limit = self.budget.saturating_mul(2);
@@ -376,16 +480,16 @@ impl Grants {
         let held_here = self
             .held
             .iter()
-            .any(|h| h.node == node && h.offset / PAGE == first);
+            .any(|h| matches!(h, Held::Fault(h) if h.node == node && h.offset / PAGE == first));
         let mut room = limit.saturating_sub(self.total);
         if room == 0 {
             if fault {
                 if self.writing && !held_here {
-                    self.held.push_back(Held {
+                    self.held.push_back(Held::Fault(FaultHeld {
                         node,
                         offset,
                         length,
-                    });
+                    }));
                     self.stats.held += 1;
                     return Answer::Held;
                 }
@@ -409,6 +513,10 @@ impl Grants {
         let mut out: Vec<(u64, u64)> = self
             .held
             .iter()
+            .filter_map(|h| match h {
+                Held::Fault(h) => Some(h),
+                Held::Room(_) => None,
+            })
             .filter(|h| h.node == node)
             .map(|h| {
                 (
@@ -464,8 +572,12 @@ impl Grants {
                 Answer::Granted(n) => granted += n,
                 Answer::Refused(st) => {
                     // (refused for space: `grant` failed the range, the faults in it with it, and their requests are no longer wanted)
-                    self.held
-                        .retain(|h| h.node != node || h.offset / PAGE >= b || h.offset / PAGE < a);
+                    self.held.retain(|h| match h {
+                        Held::Fault(h) => {
+                            h.node != node || h.offset / PAGE >= b || h.offset / PAGE < a
+                        }
+                        Held::Room(_) => true,
+                    });
                     refused = true;
                     last = st;
                 }
@@ -652,7 +764,9 @@ impl Grants {
             let used = n.min(left);
             left -= used;
             self.total += used;
+            self.next_id += 1;
             recs.push(Rec {
+                id: self.next_id,
                 first: at,
                 pages: used,
                 counted: used,
@@ -662,14 +776,17 @@ impl Grants {
         }
         self.stats.granted_pages += granted;
         // (a fault that waited on a page the grant covers is satisfied by it)
-        self.held.retain(|h| {
-            h.node != node || h.offset / PAGE < first || h.offset / PAGE >= first + granted
+        self.held.retain(|h| match h {
+            Held::Fault(h) => {
+                h.node != node || h.offset / PAGE < first || h.offset / PAGE >= first + granted
+            }
+            Held::Room(_) => true,
         });
         self.touch(node);
         Answer::Granted(granted)
     }
 
-    /// Serve the held requests again in the order they came, after a step (the room a writeback made) or at the end of a pass (when nothing is waited for any more). Stops at the first still held.
+    /// Serve the queue again in the order it came, after a step (the room a writeback made) or at the end of a pass (when nothing is waited for any more). Stops at the first still waiting.
     pub fn serve_held<P: Pages, D: Device>(
         &mut self,
         p: &mut P,
@@ -677,16 +794,184 @@ impl Grants {
         fs: &mut Fs<D>,
         wall: u64,
     ) {
-        while let Some(h) = self.held.front().copied() {
-            let limit = self.budget.saturating_mul(2);
-            if self.total >= limit && self.writing {
-                break;
+        self.serve_queue(p, cache, fs, wall, false);
+    }
+
+    /// [`Grants::serve_held`]; `idle`: the pass has nothing left to try, so a request that waits for a record that cannot be written ends with the error.
+    fn serve_queue<P: Pages, D: Device>(
+        &mut self,
+        p: &mut P,
+        cache: &mut Cache,
+        fs: &mut Fs<D>,
+        wall: u64,
+        idle: bool,
+    ) {
+        while let Some(h) = self.held.front().cloned() {
+            match h {
+                Held::Fault(h) => {
+                    let limit = self.budget.saturating_mul(2);
+                    if self.total >= limit && self.writing {
+                        break;
+                    }
+                    self.held.pop_front();
+                    self.serving = true;
+                    self.request(p, cache, fs, wall, h.node, h.offset, h.length, true);
+                    self.serving = false;
+                }
+                Held::Room(r) => match self.serve_room(p, cache, fs, wall, &r, idle) {
+                    Some(result) => {
+                        self.held.pop_front();
+                        let written = self.written_bytes.saturating_sub(r.written_from);
+                        self.done.push(RoomDone {
+                            tag: r.tag,
+                            result: result.map(|allowed| (allowed, written)),
+                        });
+                    }
+                    None => break,
+                },
             }
-            self.held.pop_front();
-            self.serving = true;
-            self.request(p, cache, fs, wall, h.node, h.offset, h.length, true);
-            self.serving = false;
         }
+    }
+
+    /// `MakeRoom` (OD451): the writer of `length` bytes from `offset` (`None`: the file's end) of `node`, refused for `why`, asks the server to make room. It is queued behind what came before it and
+    /// answered (see [`Grants::take_done`]) when the room is made, which may be at once. `BUDGET`: what was dirty when it arrived is written back, a record at a time by the pass, until some of the
+    /// range fits the budget (that part is **granted before the answer**) or none of it is left; `QUOTA`: all that was dirty when it arrived. **Its bound:** one scan of the records at arrival (one
+    /// `dirty` query each), then at most the records it named are written, and no record made after it arrived is waited for.
+    #[allow(clippy::too_many_arguments)]
+    pub fn make_room<P: Pages, D: Device>(
+        &mut self,
+        p: &mut P,
+        cache: &mut Cache,
+        fs: &mut Fs<D>,
+        wall: u64,
+        tag: u64,
+        node: NodeId,
+        (offset, length): (Option<u64>, u64),
+        why: Why,
+    ) {
+        let mut pending = BTreeSet::new();
+        // (**bounded**: at most `ARRIVAL_SCAN` records are looked at, the oldest files' first, the order the pass writes them in; a record beyond them is not waited for: its room is made by the pass in due
+        // course, and the answer stays right, for it says only what was allowed)
+        let mut looked = 0usize;
+        'scan: for n in self.order.values() {
+            let Some(recs) = self.files.get(n) else {
+                continue;
+            };
+            for r in recs {
+                if looked >= ARRIVAL_SCAN {
+                    break 'scan;
+                }
+                looked += 1;
+                // (a record whose state is not known is neither waited for nor written: as the pass treats it)
+                if p.dirty(*n, r.first, r.pages)
+                    .is_ok_and(|l| !l.runs.is_empty())
+                {
+                    pending.insert(r.id);
+                }
+            }
+        }
+        self.held.push_back(Held::Room(RoomReq {
+            tag,
+            node,
+            offset,
+            length,
+            why,
+            pending,
+            written_from: self.written_bytes,
+        }));
+        self.serve_queue(p, cache, fs, wall, false);
+    }
+
+    /// The error of the last writeback step that failed in this pass, if any.
+    pub fn last_failure(&self) -> Option<OpError> {
+        self.last_failure
+    }
+
+    /// The `MakeRoom` requests that are finished, in the order they finished.
+    pub fn take_done(&mut self) -> Vec<RoomDone> {
+        core::mem::take(&mut self.done)
+    }
+
+    /// Is a record of `r.pending` still there (not written back, not given up)? With `dirty_only`, one that has no dirty page any more (it was cleaned some other way) does not count.
+    fn pending_left<P: Pages>(&self, p: &mut P, r: &RoomReq, dirty_only: bool) -> bool {
+        if r.pending.is_empty() {
+            return false;
+        }
+        for (n, recs) in &self.files {
+            for x in recs {
+                if r.pending.contains(&x.id)
+                    && (!dirty_only
+                        || p.dirty(*n, x.first, x.pages)
+                            .map_or(true, |l| !l.runs.is_empty()))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Look at the request at the front of the queue: `Some(allowed bytes)` or the error that ends it, `None` while it waits for the pass.
+    fn serve_room<P: Pages, D: Device>(
+        &mut self,
+        p: &mut P,
+        cache: &mut Cache,
+        fs: &mut Fs<D>,
+        wall: u64,
+        r: &RoomReq,
+        idle: bool,
+    ) -> Option<Result<u64, RoomError>> {
+        let left = self.pending_left(p, r, idle);
+        let (start, length) = match r.offset {
+            Some(o) => (o, r.length),
+            // (the end as it is now; a kernel that cannot say refuses the request, and nothing is granted at page 0)
+            None => match p.dirty(r.node, 0, 1) {
+                Ok(l) => (l.content_size, r.length),
+                Err(_) => return Some(Err(RoomError::Query)),
+            },
+        };
+        if r.why == Why::Quota {
+            if !left {
+                return Some(Ok(length));
+            }
+            return idle.then(|| Err(self.failure()));
+        }
+        // BUDGET: some of the range fits, or nothing of the dirty data of the arrival is left to write back, or the pass has nothing more to try
+        let (first, in_page) = (start / PAGE, start % PAGE);
+        let asked = (in_page + length).div_ceil(PAGE).clamp(1, MAX_GRANT_PAGES);
+        let limit = self.budget.saturating_mul(2);
+        self.keep = Some(r.node);
+        if self.total >= limit {
+            self.take_spares(p, fs, |g, _| g.total < limit);
+        }
+        let room = limit.saturating_sub(self.total);
+        let out = if room > 0 {
+            let want = asked.clamp(MAX_RUN_PAGES, MAX_GRANT_PAGES).min(room);
+            self.serving = true;
+            let a = self.grant(p, cache, fs, wall, r.node, first, asked, want);
+            self.serving = false;
+            match a {
+                Answer::Granted(n) => Some(Ok((n * PAGE).saturating_sub(in_page).min(length))),
+                // (refused for space while records it named are still to be written: what they free is waited for, the pass is running; at its end the refusal stands)
+                Answer::Refused(st) if st == status::NO_SPACE && left && !idle => None,
+                Answer::Refused(st) => Some(Err(RoomError::Status(st))),
+                Answer::Held => None,
+            }
+        } else if !left {
+            Some(Ok(0))
+        } else if idle {
+            Some(Err(self.failure()))
+        } else {
+            None
+        };
+        self.keep = None;
+        out
+    }
+
+    /// What a request ends with when the pass is over and a record it waited for is still there: the last writeback's error.
+    fn failure(&self) -> RoomError {
+        self.last_failure
+            .map_or(RoomError::Status(status::NO_SPACE), RoomError::Op)
     }
 
     /// One step of the writeback: the oldest grant's record of the oldest file not failed in this pass. The server yields between steps.
@@ -761,7 +1046,8 @@ impl Grants {
         });
         let Some((node, i)) = pick else {
             self.writing = false;
-            self.serve_held(p, cache, fs, wall);
+            // (nothing is left to try in this pass: a `MakeRoom` that still waits for a record waits for one that cannot be written, and ends with the error)
+            self.serve_queue(p, cache, fs, wall, true);
             return Step::Idle;
         };
         if let Some(recs) = self.files.get_mut(&node) {
@@ -850,6 +1136,7 @@ impl Grants {
                     }
                 }
                 self.stats.transactions += back.transactions;
+                self.written_bytes += back.bytes;
                 Step::Done(node, back)
             }
             Err((e, promise)) => {
@@ -858,6 +1145,7 @@ impl Grants {
                 }
                 // (the file goes to the back of the line: the others are written first)
                 self.touch(node);
+                self.last_failure = Some(e);
                 Step::Failed(node, e)
             }
         }
@@ -918,7 +1206,7 @@ impl Grants {
             }
         }
         self.writing = false;
-        self.serve_held(p, cache, fs, wall);
+        self.serve_queue(p, cache, fs, wall, true);
         match err {
             None => Ok(()),
             Some(e) => Err(e),
@@ -940,6 +1228,22 @@ impl Grants {
             }
         }
         self.untouch(node);
-        self.held.retain(|h| h.node != node);
+        let mut gone = Vec::new();
+        self.held.retain(|h| match h {
+            Held::Fault(h) => h.node != node,
+            Held::Room(r) => {
+                if r.node == node {
+                    gone.push(r.tag);
+                }
+                r.node != node
+            }
+        });
+        // (a request that waited for this file is answered, or the server's record of it and the client's call would wait for ever)
+        for tag in gone {
+            self.done.push(RoomDone {
+                tag,
+                result: Err(RoomError::Gone),
+            });
+        }
     }
 }

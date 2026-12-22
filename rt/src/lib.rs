@@ -1449,6 +1449,17 @@ pub mod sys {
             [thread as usize, priority as usize, flags as usize, 0, 0, 0],
         )
     }
+    /// The priority a pager (`fsd`, `blkd`) runs at (OD395, CONCURRENCY rule 3): beyond the 20 that a launched program's job allows, so that no program the launcher started can keep a page-in or a grant from running.
+    pub const PAGER_CEILING: u8 = 21;
+    /// Raise the calling thread to [`PAGER_CEILING`] (the first thing a pager's `main` does). `Err(status)` where the job caps below it (ACCESS_DENIED): the caller says so and goes on at the job's maximum.
+    pub fn raise_to_pager_ceiling() -> Result<(), i32> {
+        let r = thread_set_sched(0, PAGER_CEILING, 0);
+        if r.status == 0 {
+            Ok(())
+        } else {
+            Err(r.status)
+        }
+    }
     /// Set a thread's timer slack alone (`thread_set_sched` with `SLACK` and priority 0: the base priority and the round-robin bit are kept), in nanoseconds with no
     /// maximum, applied from its next sleep; 0 sets what the thread was made with (its creator's slack); `u64::MAX` is INVALID_ARGS. `thread` 0 is the caller.
     pub fn thread_set_slack(thread: u64, slack: u64) -> Ret {

@@ -770,7 +770,7 @@ fn file_framing_errors() {
         );
     }
     assert_eq!(op::handles(op::LOCK_RIGHTS), Some(1));
-    assert_eq!(op::handles(38), None);
+    assert_eq!(op::handles(39), None);
     assert_eq!(file::op::handles(99), None);
 }
 
@@ -1544,7 +1544,31 @@ fn the_new_operations_have_numbers_handle_counts_and_kinds() {
         ),
         (31, 32, 33, 34, 35, 36, 37)
     );
-    assert_eq!(op::handles(38), None, "38 is not defined");
+    // (MAKE_ROOM, STR10: 38, no handle, valid on a file connection, and its reply carries the two figures)
+    assert_eq!(op::MAKE_ROOM, 38);
+    assert_eq!(op::handles(op::MAKE_ROOM), Some(0));
+    assert!(!op::is_directory_op(op::MAKE_ROOM));
+    assert_eq!((file::room::BUDGET, file::room::QUOTA), (1, 2));
+    const {
+        assert!(
+            file::room::BUDGET & !file::flags::ALL == 0
+                && file::room::QUOTA & !file::flags::ALL == 0
+        )
+    };
+    let (a, p) = file::room::Answer {
+        allowed: 8192,
+        written: 3,
+    }
+    .encode();
+    assert_eq!(
+        file::room::Answer::decode(a, &p),
+        Ok(file::room::Answer {
+            allowed: 8192,
+            written: 3
+        })
+    );
+    assert!(file::room::Answer::decode(0, &p[..7]).is_err());
+    assert_eq!(op::handles(39), None, "39 is not defined");
     assert_eq!(
         [
             file::status::NO_ATTR,

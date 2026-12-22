@@ -6610,3 +6610,188 @@ pub fn a_grant_taken_back_while_a_write_waits_for_pages_is_asked_as_a_write_and_
     }
     Ok(())
 }
+
+/// OD445 (finding F5 of `docs/records/ipc-vmo-review-2026-12-21.md`; a measurement, **it sets no bar**): bytes a second of a cached stream read of 4 MiB in pieces of 64 KiB, against a plain copy of the same memory
+/// (a mapping of the VMO read by `copy_nonoverlapping`), in this boot's own kernel. A stream read goes through a kernel buffer that is zeroed twice (`kernel/src/user/stream.rs`, `kernel/src/heap.rs`); the
+/// figures are printed so that D22 has them. Fails only if the bytes read are not the bytes there.
+pub fn a_cached_stream_read_is_measured_against_a_plain_copy() -> Outcome {
+    const BYTES: usize = 4 << 20;
+    const PIECE: usize = 64 << 10;
+    let v = file(BYTES as u64 / 4096, false, BYTES as u64)?;
+    let src = ok(
+        sys::process_map_anywhere(me()?, v, 0, BYTES as u64, PF_R | PF_W),
+        "map the file",
+    )?
+    .a1 as usize as *mut u8;
+    // SAFETY: `src` is a read-write mapping of `BYTES` bytes made just above.
+    unsafe {
+        for i in 0..BYTES {
+            src.add(i).write((i * 7 + i / 251) as u8);
+        }
+    }
+    let dst = buf_map(BYTES as u64, 0)?;
+    let s = stream(v, ast::READ)?;
+    // (warm: every page is committed and mapped before the clock starts, for both)
+    let mut best_stream = u64::MAX;
+    let mut best_copy = u64::MAX;
+    for _ in 0..5 {
+        let t0 = sys::clock_ns();
+        let mut at = 0;
+        while at < BYTES {
+            let r = sys::stream_xfer(s, false, unsafe { dst.add(at) }, PIECE, at as u64);
+            ensure_eq!(r.status, 0, "stream_readv");
+            ensure_eq!(r.a1, PIECE, "the whole piece");
+            at += PIECE;
+        }
+        best_stream = best_stream.min(sys::clock_ns() - t0);
+        // SAFETY: both are mappings of `BYTES` bytes; `src` was filled above and `dst` is the caller's own buffer.
+        let ok_bytes = unsafe {
+            core::slice::from_raw_parts(dst, BYTES) == core::slice::from_raw_parts(src, BYTES)
+        };
+        ensure!(ok_bytes, "the stream read the file's bytes");
+        let t1 = sys::clock_ns();
+        let mut at = 0;
+        while at < BYTES {
+            // SAFETY: both ranges lie inside the two mappings.
+            unsafe { core::ptr::copy_nonoverlapping(src.add(at), dst.add(at), PIECE) };
+            at += PIECE;
+        }
+        best_copy = best_copy.min(sys::clock_ns() - t1);
+    }
+    let mbs = |ns: u64| (BYTES as u64 * 1000) / ns.max(1);
+    println!(
+        "OD445 cached read of 4 MiB in 64 KiB pieces: stream_readv {} MB/s ({} us), plain copy of the same memory {} MB/s ({} us), stream takes {}% of the copy's time",
+        mbs(best_stream),
+        best_stream / 1000,
+        mbs(best_copy),
+        best_copy / 1000,
+        best_stream * 100 / best_copy.max(1)
+    );
+    sys::debug_write(
+        alloc::format!(
+            "OD445 cached read of 4 MiB in 64 KiB pieces: stream_readv {} MB/s ({} us), plain copy {} MB/s ({} us)\n",
+            mbs(best_stream),
+            best_stream / 1000,
+            mbs(best_copy),
+            best_copy / 1000
+        )
+        .as_bytes(),
+    );
+    sys::handle_close(s);
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// The fifth word of the request at the head of `ch` (1: a fault's, 0: a call's), after checking its kind and offset.
+fn grant_word(ch: u64, offset: u64) -> Result<u64, Detail> {
+    let mut b = [0u8; 40];
+    let w = |b: &[u8; 40], i: usize| {
+        u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]))
+    };
+    // (a WRITEBACK hint, sent when a page goes dirty, may come between: it is not what is looked at here, and is read past)
+    loop {
+        let r = sys::object_wait(ch, sig::READABLE, sys::clock_get() + 2000);
+        ensure_eq!(r.status, 0, "a request arrives");
+        let r = ok(
+            sys::channel_read(ch, b.as_mut_ptr(), 40, core::ptr::null_mut(), 0),
+            "read the request",
+        )?;
+        ensure_eq!(r.a1, 40, "40 bytes");
+        if w(&b, 3) != rt::abi::pager::WRITEBACK {
+            break;
+        }
+    }
+    let w = |i: usize| w(&b, i);
+    ensure_eq!(
+        (w(1), w(3)),
+        (offset, rt::abi::pager::GRANT),
+        "a GRANT request for the page"
+    );
+    Ok(w(4))
+}
+
+/// STR10, B3, end to end: a refusal for the server's budget (`BUDGET`) ends the **stream write** that waits for a page and never the **mapped store** that waits for it too. A store makes the request (word
+/// 1), a write joins it (a second request, word 0); the server refuses that one with BUDGET: the write ends with BUDGET, the store is still waiting, no exception is raised, and the page is asked for
+/// again with word 1; a grant lets the store through. A store alone whose request (word 1) is refused for the budget waits on as well: nothing is asked again and no exception comes.
+pub fn a_budget_refusal_ends_the_write_and_never_the_mapped_store_that_waits_for_the_same_page(
+) -> Outcome {
+    let me = me()?;
+    let (pager, ch, v) = trap_file()?;
+    let vw = view(v)?;
+    let s = stream(vw, ast::WRITE)?;
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            vw,
+            TD_MAP,
+            0,
+            4 * TD_PAGE,
+            PF_R | PF_W | MW
+        )),
+        Some(S::Ok),
+        "map the view"
+    );
+    let ech = ok(sys::process_exception_channel(me), "the exception channel")?.a1 as u64;
+    TD_ADDR.store(TD_MAP + TD_PAGE, Ordering::SeqCst);
+    TD_DONE.store(0, Ordering::SeqCst);
+    let store = new_thread(td_storer, 0)?;
+    ensure_eq!(grant_word(ch, TD_PAGE)?, 1, "a store asks as a fault");
+    FP_OFF.store(TD_PAGE, Ordering::SeqCst);
+    FP_S.store(s, Ordering::SeqCst);
+    FP_BUF.store(buf_map(100, 0x5a)? as u64, Ordering::SeqCst);
+    FP_LEN.store(100, Ordering::SeqCst);
+    FP_DONE.store(0, Ordering::SeqCst);
+    let write = new_thread(fp_writer, 0)?;
+    ensure_eq!(
+        grant_word(ch, TD_PAGE)?,
+        0,
+        "a write that joined asks again, as a call"
+    );
+    ok(
+        sys::pager_fail_grant(pager, v, TD_PAGE, TD_PAGE, S::Budget as i32),
+        "refuse for the budget",
+    )?;
+    wait_signal(write, sig::TERMINATED, 2000, "the write ends")?;
+    sys::handle_close(write);
+    ensure_eq!(
+        FP_STATUS.load(Ordering::SeqCst),
+        S::Budget.code() as i64 as u64,
+        "with the server's status"
+    );
+    ensure_eq!(TD_DONE.load(Ordering::SeqCst), 0, "the store waits on");
+    ensure!(!request_waiting(ech, 50), "and no exception was raised");
+    ensure_eq!(
+        grant_word(ch, TD_PAGE)?,
+        1,
+        "the page is asked for again, as a fault's"
+    );
+    ok(sys::pager_grant(pager, v, TD_PAGE, TD_PAGE), "grant it")?;
+    wait_signal(store, sig::TERMINATED, 2000, "the store goes through")?;
+    sys::handle_close(store);
+    // a store alone, refused for the budget by a server that broke its promise: it waits, nothing is asked again
+    TD_ADDR.store(TD_MAP + 2 * TD_PAGE, Ordering::SeqCst);
+    TD_DONE.store(0, Ordering::SeqCst);
+    let store = new_thread(td_storer, 0)?;
+    ensure_eq!(grant_word(ch, 2 * TD_PAGE)?, 1, "a store asks as a fault");
+    ok(
+        sys::pager_fail_grant(pager, v, 2 * TD_PAGE, TD_PAGE, S::Budget as i32),
+        "refuse it for the budget",
+    )?;
+    fp_no_request(
+        ch,
+        "after a refusal of a fault's own request for the budget",
+    )?;
+    ensure!(!request_waiting(ech, 50), "no exception was raised");
+    ensure_eq!(TD_DONE.load(Ordering::SeqCst), 0, "the store waits on");
+    ok(
+        sys::pager_grant(pager, v, 2 * TD_PAGE, TD_PAGE),
+        "grant it after all",
+    )?;
+    wait_signal(store, sig::TERMINATED, 2000, "the store goes through")?;
+    sys::handle_close(store);
+    sys::process_unmap_range(me, TD_MAP, 4 * TD_PAGE);
+    for h in [ech, s, vw, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}

@@ -47607,62 +47607,838 @@ fn a_full_disk_is_enospc_at_the_write_never_after_it() -> Outcome {
     rig.finish()
 }
 
-/// STR10: a write over the dirty budget is refused **at once** with BUDGET (never waited for: OD451), and goes through once the writeback has made room. `fsd` runs with `DIRTY_PAGES=64`
-/// (a limit of 128 pages); a file of 400 pages is written in calls of 200 pages. A call that is refused returns at once (no call takes a second), the test then asks the server to write back (`sync`:
-/// the library's `MakeRoom` does this in the next part) and writes the call again; the file is whole after the last sync, and the budget refused at least once.
-fn a_write_over_the_dirty_limit_is_refused_at_once_and_goes_through_after_the_writeback() -> Outcome
-{
+/// STR10 (OD451): a write larger than the dirty budget is written whole. `fsd` runs with `DIRTY_PAGES=64` (a limit of 128 pages dirty or granted, the least a server has: a promise of a 64-page run costs about 560 blocks, so two of them are most of the rig's 6 MiB volume of 1536 blocks, and the files of these tests are sized to fit beside them); a file of 260 pages is written by **one call of the
+/// file library**, with no `sync` of the test's: the kernel refuses what is over the limit at once (BUDGET), the library asks the server to make room (`MakeRoom`) and writes again, and the file is whole.
+/// (The 2a form of this test called `sync` itself, because the library had no way to ask.)
+fn a_write_larger_than_the_dirty_budget_is_written_whole() -> Outcome {
     let Some(mut rig) = DiskRig::start("fsdbudget")? else {
         return Ok(());
     };
-    let (p, mut root, fj) = rig.fsd(&["DIRTY_PAGES=64"])?;
+    let (p, mut root, fj) = rig.fsd(&["DIRTY_PAGES=64", "LAZY_WRITEBACK=1"])?;
     let mut f = root
         .open(b"big", pfl::CREATE, prt::READ | prt::WRITE)
         .map_err(|e| msg_e(e, line!()))?;
-    let data = fsd_pattern(400 * 4096 + 77);
-    let (mut off, mut shorts, mut stuck) = (0usize, 0u32, 0u32);
-    while off < data.len() {
-        let end = (off + 200 * 4096).min(data.len());
-        let t0 = sys::clock_get();
-        let r = f.write(off as u64, &data[off..end]);
-        ensure!(
-            sys::clock_get() < t0 + 1000,
-            "a call takes no second, refused or not: {} ms",
-            sys::clock_get() - t0
-        );
-        match r {
-            Ok(n) if n > 0 => {
-                // (a write is looked at whole before its first byte: the part the limit leaves is written and the rest is refused at once, so the call is short)
-                shorts += u32::from(off + n < end);
-                stuck = 0;
-                off += n;
-            }
-            Ok(_) => return Err(msg_at(line!())),
-            Err(e) if e.status() == S::Budget as i32 => {
-                // (nothing moved: the writeback makes room, and the same call is made again; twice in a row after a sync is a failure)
-                stuck += 1;
-                ensure!(
-                    stuck < 3,
-                    "a call that moves nothing after a sync: {}",
-                    e.status()
-                );
-                ensure_eq!(f.sync(), Ok(()), "the writeback makes room");
-            }
-            Err(e) => return Err(msg_e(e, line!())),
-        }
-    }
-    ensure!(shorts >= 1, "a call was cut short by the dirty limit");
-    ensure_eq!(f.sync(), Ok(()), "the file is written back");
+    let data = fsd_pattern(260 * 4096 + 77);
+    let t0 = sys::clock_get();
+    let before = rt::fs::room_stats();
+    ensure_eq!(
+        f.write_all(0, &data),
+        Ok(()),
+        "the whole write is made, though it is over the limit"
+    );
+    let after = rt::fs::room_stats();
+    ensure!(
+        after.budget_refusals > before.budget_refusals && after.asked > before.asked,
+        "the budget refused the write and the library asked for room ({before:?} then {after:?})"
+    );
+    println!(
+        "a write of {} bytes over a limit of 128 pages: {} ms",
+        data.len(),
+        sys::clock_get() - t0
+    );
+    // (what the writes accepted is the file as it is, before any sync)
     ensure_eq!(plain(f.read_all()), Ok(data.clone()), "the file is whole");
+    ensure_eq!(f.sync(), Ok(()), "the file is written back");
     let (v, _, len) = f.get_vmo().map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(len, data.len() as u64, "its length");
     ensure_eq!(
-        vmo_bytes(v, 399 * 4096, 4096 + 77)?,
-        data[399 * 4096..],
+        vmo_bytes(v, 259 * 4096, 4096 + 77)?,
+        data[259 * 4096..],
         "and through its mapping"
     );
     sys::handle_close(v);
     f.close();
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+static FAST_CH: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static FAST_ST: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static FAST_STATUS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static FAST_DONE: AtomicU64 = AtomicU64::new(0);
+const FAST_BYTES: usize = 100 * 4096 + 9;
+
+extern "C" fn fast_writer(i: usize) -> ! {
+    let mut f = Fs::with_stream(
+        FAST_CH[i].load(Ordering::SeqCst),
+        FAST_ST[i].load(Ordering::SeqCst),
+    );
+    let r = f.write_all(0, &fsd_pattern(FAST_BYTES));
+    FAST_STATUS[i].store(
+        r.err().map_or(0, |e| e.status() as i64 as u64),
+        Ordering::SeqCst,
+    );
+    FAST_DONE.fetch_add(1, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// STR10 (OD451, CONCURRENCY rule 4): **a write never waits for room: the wait is in `MakeRoom`.** Two writers faster than the disk (each a file of 100 pages in one call, through a limit of 128 pages for both:
+/// the server grants what fits and the second call finds the budget full) are refused for the server's budget, ask for room and finish: the counters of the file library (`rt::fs::room_stats`) say that
+/// the budget refused at least one write and that `MakeRoom` was asked, and both files are whole. No `stream_writev` waited for room: the refusal was an answer, and the wait is the milliseconds counted
+/// in `MakeRoom`.
+fn a_fast_writer_waits_for_the_disk_and_finishes() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdfast")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&["DIRTY_PAGES=64", "LAZY_WRITEBACK=1"])?;
+    let mut files = Vec::new();
+    for (i, name) in [&b"fast0"[..], b"fast1"].iter().enumerate() {
+        let f = root
+            .open(name, pfl::CREATE, prt::READ | prt::WRITE)
+            .map_err(|e| msg_e(e, line!()))?;
+        FAST_CH[i].store(f.ch, Ordering::SeqCst);
+        FAST_ST[i].store(f.stream, Ordering::SeqCst);
+        files.push(f);
+    }
+    FAST_DONE.store(0, Ordering::SeqCst);
+    let before = rt::fs::room_stats();
+    let mut threads = Vec::new();
+    for i in 0..2 {
+        threads.push(new_thread(fast_writer, i)?);
+    }
+    let t0 = sys::clock_get();
+    while FAST_DONE.load(Ordering::SeqCst) < 2 && sys::clock_get() < t0 + 60_000 {
+        rt::io::nap(10);
+    }
+    let (after, took) = (rt::fs::room_stats(), sys::clock_get() - t0);
+    for t in threads {
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000);
+        sys::handle_close(t);
+    }
+    println!(
+        "two fast writers: {took} ms, {} refusals for the budget, {} requests for room, {} ms waited in them",
+        after.budget_refusals - before.budget_refusals,
+        after.asked - before.asked,
+        after.waited_ms - before.waited_ms
+    );
+    ensure_eq!(FAST_DONE.load(Ordering::SeqCst), 2, "both writers finished");
+    for st in &FAST_STATUS {
+        ensure_eq!(st.load(Ordering::SeqCst), 0, "a writer's status");
+    }
+    ensure!(
+        after.budget_refusals > before.budget_refusals,
+        "the budget refused a write: it was not reached, and the test proves nothing"
+    );
+    ensure!(
+        after.asked > before.asked,
+        "a refused writer asked the server for room"
+    );
+    for f in &mut files {
+        ensure_eq!(f.sync(), Ok(()), "written back");
+        ensure_eq!(
+            plain(f.read_all()),
+            Ok(fsd_pattern(FAST_BYTES)),
+            "the file is whole"
+        );
+    }
+    for f in files {
+        f.close();
+    }
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// STR10: a store through a mapping to a file on a full disk is refused for **space** (the grant fails with NO_SPACE) and ends the process with a PAGER exception (the exit a bus error is, until SGN3
+/// makes it a signal: STR24's C test looks at the same exit). The page was written before the disk filled, so what is refused is the leave to dirty it.
+fn a_mapped_store_on_a_full_disk_is_sigbus() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdsigbus")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let mut small = root
+        .open(b"small", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    small
+        .write_all(0, &fsd_pattern(4096))
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(small.sync(), Ok(()), "the small file is on the volume");
+    let mut fill = root
+        .open(b"fill", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let (mut off, mut size) = (0u64, 32 * 1024usize);
+    let chunk = fsd_pattern(32 * 1024);
+    // (32 KiB at a time, then a page at a time, until not a page of the volume is promised to anyone)
+    while off < 8 << 20 {
+        match fill.write(off, &chunk[..size]) {
+            Ok(n) => off += n as u64,
+            Err(e) if e.status() == S::NoSpace as i32 && size > 4096 => size = 4096,
+            Err(e) if e.status() == S::NoSpace as i32 => break,
+            Err(e) => return Err(msg_e(e, line!())),
+        }
+    }
+    ensure_eq!(fill.sync(), Ok(()), "the filler is written back");
+    let (v, _, _) = small.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    let m = start_mapper(v)?;
+    sys::handle_close(v);
+    ensure_eq!(
+        m.cmd(b'W', 5, 0x42)?,
+        None,
+        "a store on a full disk ends the process"
+    );
+    ensure_eq!(
+        m.exit_code()?,
+        i64::from(rt::abi::arch::fault::exit_code(rt::abi::arch::fault::PAGER)),
+        "with a PAGER exception"
+    );
+    m.end();
+    small.close();
+    fill.close();
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// STR10: the writer's job pays for the pages it dirties until they are written back, so a writer at its job's limit with a file in flight asks `fsd` to write back (`MakeRoom` with QUOTA, once)
+/// and goes on: a child in a job whose limit is about a hundred pages above its own copies a file of 512 pages through the file library, and the copy is whole. (`writer 88` of `crash`.)
+fn a_writer_at_its_jobs_limit_copies_a_file_larger_than_the_limit() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdquota")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let mut f = root
+        .open(b"copy", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let rootj = root_job()?;
+    let wj = job_kb(rootj, u64::MAX, u64::MAX, u64::MAX, u64::MAX)?;
+    let (w, mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 88, wj)?;
+    child_ready(w, mine)?;
+    let used = job_use(wj, R::Pages)?.0;
+    let mut l = OPEN_LIMITS;
+    l[2] = used + 100;
+    l[6] = u64::MAX;
+    ensure_eq!(
+        st(sys::job_set_limits_with(wj, &rt::sys::JobLimits::new(l))),
+        Some(S::Ok),
+        "the writer's page limit is 100 pages above what it holds"
+    );
+    let hs = [
+        ok(
+            sys::handle_duplicate(f.ch, Rights::SAME.0),
+            "dup the connection",
+        )?
+        .a1 as u64,
+        ok(
+            sys::handle_duplicate(f.stream, Rights::SAME.0),
+            "dup the stream",
+        )?
+        .a1 as u64,
+    ];
+    ensure_eq!(
+        st(sys::channel_write(mine, b"F".as_ptr(), 1, hs.as_ptr(), 2)),
+        Some(S::Ok),
+        "hand the writer the file"
+    );
+    let n = 512 * 4096usize;
+    let mut msg = [0u8; 9];
+    msg[0] = b'W';
+    msg[1..9].copy_from_slice(&(n as u64).to_le_bytes());
+    ensure_eq!(
+        st(sys::channel_write(
+            mine,
+            msg.as_ptr(),
+            9,
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "ask for the copy"
+    );
+    wait_signal(mine, sig::READABLE, 60_000, "the writer's answer")?;
+    let mut status = [0u8; 4];
+    ok(
+        sys::channel_read(mine, status.as_mut_ptr(), 4, core::ptr::null_mut(), 0),
+        "read the status",
+    )?;
+    let (took_ms, room) = writer_figures(mine)?;
+    // (the status is the real check: a write the library could not make room for would be refused QUOTA)
+    ensure_eq!(
+        i32::from_le_bytes(status),
+        0,
+        "the copy was made at the job's limit"
+    );
+    ensure!(
+        room[1] > 0 && room[2] > 0,
+        "the job's limit refused the writer and it asked for room: {room:?}"
+    );
+    println!(
+        "a writer at its job's limit: 2 MiB through ~100 pages in {} ms",
+        took_ms
+    );
+    // (this one holds by the limit itself, the kernel's: it is not what proves the copy)
+    ensure!(
+        job_use(wj, R::Pages)?.0 <= used + 100,
+        "the writer stayed within its limit"
+    );
+    ensure_eq!(f.sync(), Ok(()), "written back");
+    ensure_eq!(plain(f.read_all()), Ok(fsd_pattern(n)), "the copy is whole");
+    ok(sys::process_kill(w, 3), "end the writer")?;
+    wait_ended(w, 3000)?;
+    for h in [w, mine, wj, rootj] {
+        sys::handle_close(h);
+    }
+    f.close();
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// STR10 (OD451): a steady writer does not starve another of room. A thread writes without end through a limit of 128 pages (and so asks for room again and again) while a child asks for 100 pages of its
+/// own file: each request writes back only what was dirty **when it came**, so the child's wait is bounded however busy the writer is, and it ends while the steady writer is still at it.
+fn a_steady_writer_does_not_starve_another_of_room() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdsteady")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&["DIRTY_PAGES=64", "LAZY_WRITEBACK=1"])?;
+    let mut a = root
+        .open(b"steady", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut b = root
+        .open(b"other", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let (w, mine) = launch(88)?;
+    child_ready(w, mine)?;
+    let hs = [
+        ok(
+            sys::handle_duplicate(b.ch, Rights::SAME.0),
+            "dup the connection",
+        )?
+        .a1 as u64,
+        ok(
+            sys::handle_duplicate(b.stream, Rights::SAME.0),
+            "dup the stream",
+        )?
+        .a1 as u64,
+    ];
+    ensure_eq!(
+        st(sys::channel_write(mine, b"F".as_ptr(), 1, hs.as_ptr(), 2)),
+        Some(S::Ok),
+        "hand the child its file"
+    );
+    let n = 100 * 4096usize;
+    let mut msg = [0u8; 9];
+    msg[0] = b'W';
+    msg[1..9].copy_from_slice(&(n as u64).to_le_bytes());
+    ensure_eq!(
+        st(sys::channel_write(
+            mine,
+            msg.as_ptr(),
+            9,
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "ask for the other file"
+    );
+    // (the steady writer: 64 KiB at a time over the first 512 KiB of its file, again and again, until the child has its answer)
+    let chunk = fsd_pattern(64 * 1024);
+    let (t0, mut i, mut answered) = (sys::clock_get(), 0u64, false);
+    while sys::clock_get() < t0 + 30_000 {
+        a.write_all((i % 8) * 64 * 1024, &chunk)
+            .map_err(|e| msg_e(e, line!()))?;
+        i += 1;
+        let mut probe = [0u8; 4];
+        let r = sys::channel_read(mine, probe.as_mut_ptr(), 4, core::ptr::null_mut(), 0);
+        if r.status == 0 {
+            ensure_eq!(i32::from_le_bytes(probe), 0, "the other writer's status");
+            answered = true;
+            break;
+        }
+    }
+    println!(
+        "a steady writer made {i} writes of 64 KiB while another had 100 pages written: {} ms",
+        sys::clock_get() - t0
+    );
+    ensure!(
+        answered,
+        "the other writer was never answered in 30 s: it is starved of room"
+    );
+    ensure!(i >= 2, "and the steady writer was at it all that time");
+    // (the other writer was refused for the budget and asked for room: that is what it waited in)
+    let (_, room) = writer_figures(mine)?;
+    ensure!(
+        room[0] > 0 && room[2] > 0,
+        "the other writer met the budget and asked for room: {room:?}"
+    );
+    ensure_eq!(b.sync(), Ok(()), "written back");
+    ensure_eq!(
+        plain(b.read_all()),
+        Ok(fsd_pattern(n)),
+        "the other file is whole"
+    );
+    ok(sys::process_kill(w, 3), "end the child")?;
+    wait_ended(w, 3000)?;
+    for h in [w, mine] {
+        sys::handle_close(h);
+    }
+    a.close();
+    b.close();
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// What the file library asks of a file server when a write is refused (STR10; `rt::fs::Room`), against a server of the test's own that counts the `MAKE_ROOM` requests it gets: it asks only when the
+/// refusal says that room can be made (BUDGET always; QUOTA only with `a2` 1, and once for a write), never for a job that is full of its own memory (QUOTA with `a2` 0), never for another status and never
+/// on a stream with no connection; it asks "the end" for an append and the stream's own offset otherwise; it writes again while the server wrote back or allows bytes, and stops with the status where it
+/// did neither; and what the server says that ends the request is the answer (a dead disk: its error).
+fn a_job_full_of_its_own_memory_asks_for_no_write_back() -> Outcome {
+    static CH: AtomicU64 = AtomicU64::new(0);
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    static WHY: AtomicU64 = AtomicU64::new(0);
+    static AT: AtomicU64 = AtomicU64::new(0);
+    static LEN: AtomicU64 = AtomicU64::new(0);
+    // (what the server answers: its status, then the bytes it allows and the bytes it wrote back)
+    static STATUS: AtomicU64 = AtomicU64::new(0);
+    static ALLOWED: AtomicU64 = AtomicU64::new(0);
+    static WRITTEN: AtomicU64 = AtomicU64::new(0);
+    extern "C" fn serve(_: usize) -> ! {
+        let ch = CH.load(Ordering::SeqCst);
+        let mut buf = alloc::vec![0u8; proto::file::MAX_MESSAGE];
+        loop {
+            sys::object_wait(ch, sig::READABLE | sig::PEER_CLOSED, u64::MAX);
+            let r = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0);
+            if r.status != 0 {
+                break;
+            }
+            let rid = r.a3 as u64;
+            let Ok(req) = proto::file::decode_request(&buf[..r.a1]) else {
+                break;
+            };
+            let (status, a, payload) = if req.op == proto::file::op::MAKE_ROOM {
+                ASKED.fetch_add(1, Ordering::SeqCst);
+                WHY.store(u64::from(req.flags), Ordering::SeqCst);
+                AT.store(req.a, Ordering::SeqCst);
+                LEN.store(req.b, Ordering::SeqCst);
+                (
+                    STATUS.load(Ordering::SeqCst) as i64 as i32,
+                    ALLOWED.load(Ordering::SeqCst),
+                    WRITTEN.load(Ordering::SeqCst).to_le_bytes(),
+                )
+            } else {
+                (proto::file::status::BAD_REQUEST, 0, [0u8; 8])
+            };
+            let reply = proto::file::Reply {
+                txid: req.txid,
+                status,
+                a,
+                payload: &payload,
+            }
+            .encode()
+            .unwrap();
+            rt::service::answer(ch, rid, &reply, &[]);
+        }
+        sys::handle_close(ch);
+        sys::thread_exit(0)
+    }
+    let (client, server) = channel()?;
+    CH.store(server, Ordering::SeqCst);
+    let t = new_thread(serve, 0)?;
+    // (a stream over a VMO, with and without APPEND, whose seek is at 8192)
+    let v = vmo(4)?;
+    let plain_stream = ok(
+        sys::stream_create(v, rt::abi::stream::READ | rt::abi::stream::WRITE, 0, 0),
+        "a stream",
+    )?
+    .a1 as u64;
+    let append_stream = ok(
+        sys::stream_create(
+            v,
+            rt::abi::stream::READ | rt::abi::stream::WRITE | rt::abi::stream::APPEND,
+            0,
+            0,
+        ),
+        "an append stream",
+    )?
+    .a1 as u64;
+    ok(
+        sys::stream_seek(plain_stream, rt::abi::stream::SEEK_SET, 8192),
+        "put the stream's offset at 8192",
+    )?;
+    let (bud, quo) = (S::Budget as i32, S::Quota as i32);
+    let r = (|| -> Outcome {
+        let asked = || ASKED.load(Ordering::SeqCst);
+        let reset = |status: i32, allowed: u64, written: u64| {
+            STATUS.store(status as i64 as u64, Ordering::SeqCst);
+            ALLOWED.store(allowed, Ordering::SeqCst);
+            WRITTEN.store(written, Ordering::SeqCst);
+        };
+        // BUDGET: asked at the stream's own offset; written again if the server allowed or wrote something, the status if it did neither
+        reset(0, 4096, 0);
+        let mut room = rt::fs::Room::new();
+        ensure_eq!(
+            room.after(client, plain_stream, bud, 0, rt::abi::stream::AT_SEEK, 100),
+            Ok(true),
+            "bytes allowed: write again"
+        );
+        ensure_eq!(
+            (
+                asked(),
+                WHY.load(Ordering::SeqCst),
+                AT.load(Ordering::SeqCst),
+                LEN.load(Ordering::SeqCst)
+            ),
+            (1, u64::from(proto::file::room::BUDGET), 8192, 100),
+            "asked once, for BUDGET, at the stream's offset, for the length of the write"
+        );
+        reset(0, 0, 4096);
+        ensure_eq!(
+            room.after(client, plain_stream, bud, 0, 12288, 5),
+            Ok(true),
+            "bytes written back: write again"
+        );
+        ensure_eq!(
+            AT.load(Ordering::SeqCst),
+            12288,
+            "at the offset the write had"
+        );
+        reset(0, 0, 0);
+        ensure_eq!(
+            room.after(client, plain_stream, bud, 0, 0, 5),
+            Ok(false),
+            "nothing written back and nothing allowed: the status is the answer"
+        );
+        // a server that allows bytes and writes nothing back, round after round, is believed once: the second round that moves nothing ends the loop (S-5)
+        reset(0, 4096, 0);
+        let mut room = rt::fs::Room::new();
+        let before = asked();
+        ensure_eq!(
+            room.after(client, plain_stream, bud, 0, 0, 5),
+            Ok(true),
+            "the first round is believed"
+        );
+        ensure_eq!(
+            room.after(client, plain_stream, bud, 0, 0, 5),
+            Ok(false),
+            "the second round that wrote nothing back ends it"
+        );
+        ensure_eq!(asked(), before + 2, "two requests, no more");
+        // an append asks for the end
+        reset(0, 1, 0);
+        let mut room = rt::fs::Room::new();
+        ensure_eq!(
+            room.after(client, append_stream, bud, 0, 0, 5),
+            Ok(true),
+            "an append"
+        );
+        ensure_eq!(
+            AT.load(Ordering::SeqCst),
+            proto::file::room::AT_END,
+            "an append asks for the end"
+        );
+        // the server's own error is the answer (a dead disk)
+        reset(proto::file::status::NO_SPACE, 0, 0);
+        ensure_eq!(
+            room.after(client, plain_stream, bud, 0, 0, 5),
+            Err(rt::fs::FsError::Status(proto::file::status::NO_SPACE)),
+            "a dead disk ends the request with its error"
+        );
+        // QUOTA: once, and only when it says that writing back could help
+        reset(0, 4096, 8192);
+        let before = asked();
+        let mut room = rt::fs::Room::new();
+        ensure_eq!(
+            room.after(client, plain_stream, quo, 0, 0, 5),
+            Ok(false),
+            "a job full of its own memory (a2 0) asks for no write-back"
+        );
+        ensure_eq!(asked(), before, "nothing was sent");
+        ensure_eq!(
+            room.after(client, plain_stream, quo, 1, 0, 5),
+            Ok(true),
+            "QUOTA with a2 1 asks"
+        );
+        ensure_eq!(
+            (asked(), WHY.load(Ordering::SeqCst)),
+            (before + 1, u64::from(proto::file::room::QUOTA)),
+            "once, for QUOTA"
+        );
+        ensure_eq!(
+            room.after(client, plain_stream, quo, 1, 0, 5),
+            Ok(false),
+            "a second QUOTA is the program's"
+        );
+        ensure_eq!(asked(), before + 1, "and asks nothing");
+        // no connection to ask on, and a status that room cannot help
+        ensure_eq!(
+            rt::fs::Room::new().after(0, plain_stream, bud, 0, 0, 5),
+            Ok(false),
+            "no connection"
+        );
+        ensure_eq!(
+            rt::fs::Room::new().after(client, plain_stream, S::NoSpace as i32, 0, 0, 5),
+            Ok(false),
+            "a full volume is not helped by room"
+        );
+        ensure_eq!(asked(), before + 1, "nothing more was sent");
+        Ok(())
+    })();
+    for h in [client, v, plain_stream, append_stream] {
+        sys::handle_close(h);
+    }
+    sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000);
+    sys::handle_close(t);
+    r
+}
+
+/// STR10 (OD451): an append that the budget refused is asked about "the end" and tried again, and **lands once**: a file opened with APPEND is written by two appends (140 pages, then 10) through a limit of 128, and
+/// the file is the first followed by the second, with no byte twice and none missing.
+fn an_append_refused_by_the_budget_is_tried_again_and_lands_once() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdappend")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&["DIRTY_PAGES=64", "LAZY_WRITEBACK=1"])?;
+    let mut f = root
+        .open(b"log", pfl::CREATE | pfl::APPEND, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    // (two appends of 150 pages through a limit of 128: the first is over it)
+    let data = fsd_pattern(150 * 4096 + 5);
+    let cut = 140 * 4096 + 1;
+    let before = rt::fs::room_stats();
+    ensure_eq!(f.write_all(0, &data[..cut]), Ok(()), "the first append");
+    ensure_eq!(f.write_all(0, &data[cut..]), Ok(()), "the second append");
+    let after = rt::fs::room_stats();
+    ensure!(
+        after.budget_refusals > before.budget_refusals && after.asked > before.asked,
+        "the budget refused an append and the library asked for the end ({before:?} then {after:?})"
+    );
+    ensure_eq!(
+        f.size(),
+        Ok(data.len() as u64),
+        "the file is as long as the two"
+    );
+    ensure_eq!(f.sync(), Ok(()), "written back");
+    ensure_eq!(
+        plain(f.read_all()),
+        Ok(data),
+        "each byte landed once, in order"
+    );
+    f.close();
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// What a mode-88 writer of `crash` says after a `W`: the milliseconds it took and its `rt::fs::room_stats` (budget refusals, quota refusals, requests made, ms waited); the status was read before.
+fn writer_figures(mine: u64) -> Result<(u64, [u64; 4]), Detail> {
+    let (mut ms, mut words) = ([0u8; 8], [0u8; 32]);
+    wait_signal(mine, sig::READABLE, 5000, "the writer's time")?;
+    ok(
+        sys::channel_read(mine, ms.as_mut_ptr(), 8, core::ptr::null_mut(), 0),
+        "read the time",
+    )?;
+    wait_signal(mine, sig::READABLE, 5000, "the writer's room figures")?;
+    ok(
+        sys::channel_read(mine, words.as_mut_ptr(), 32, core::ptr::null_mut(), 0),
+        "read the room figures",
+    )?;
+    let w = |i: usize| u64::from_le_bytes(words[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+    Ok((u64::from_le_bytes(ms), [w(0), w(1), w(2), w(3)]))
+}
+
+static COLD_STREAM: AtomicU64 = AtomicU64::new(0);
+static COLD_DONE: AtomicU64 = AtomicU64::new(0);
+static COLD_MS: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn read_the_cold_file(_: usize) -> ! {
+    let s = COLD_STREAM.load(Ordering::SeqCst);
+    let t0 = sys::clock_get();
+    let mut buf = alloc::vec![0u8; 64 * 1024];
+    let mut at = 0u64;
+    loop {
+        let r = sys::stream_xfer(s, false, buf.as_mut_ptr(), buf.len(), at);
+        if r.status != 0 || r.a1 == 0 {
+            break;
+        }
+        at += r.a1 as u64;
+    }
+    COLD_MS.store(sys::clock_get() - t0, Ordering::SeqCst);
+    COLD_DONE.store(at.max(1), Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// OD445 (finding F6 of `docs/records/ipc-vmo-review-2026-12-21.md`; a measurement, **it sets no bar**): the time one `stream_writev` of a page waits for its grant while another thread reads 2 MiB of a
+/// file that is not cached (one `fsd` thread and one `blkd` request serve both). Printed: the figures of 256 writes with the disk idle, then of the writes made while the read runs.
+fn a_writer_is_measured_while_another_reads_uncached_data() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdod445")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let mut cold = root
+        .open(b"cold", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    cold.write_all(0, &fsd_pattern(2 << 20))
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(cold.sync(), Ok(()), "the cold file is on the volume");
+    cold.close();
+    // (the let-go drops the file's pages with its VMO: what is read next comes from the disk)
+    rt::io::nap(500);
+    let cold = root
+        .open(b"cold", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    let w = root
+        .open(b"w", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let page = fsd_pattern(4096);
+    let mut times: Vec<u64> = Vec::new();
+    let put = |w: &Fs, at: u64, times: &mut Vec<u64>| -> Outcome {
+        let t0 = sys::clock_ns();
+        let r = sys::stream_xfer(w.stream, true, page.as_ptr() as *mut u8, 4096, at);
+        times.push(sys::clock_ns() - t0);
+        ensure_eq!(r.status, 0, "a page is written");
+        Ok(())
+    };
+    for i in 0..256u64 {
+        put(&w, (i % 64) * 4096, &mut times)?;
+    }
+    let figures = |t: &mut Vec<u64>| -> (u64, u64, u64, usize) {
+        t.sort_unstable();
+        let n = t.len();
+        (
+            t.iter().sum::<u64>() / n as u64 / 1000,
+            t[n * 99 / 100] / 1000,
+            t[n - 1] / 1000,
+            n,
+        )
+    };
+    let idle = figures(&mut times);
+    times.clear();
+    COLD_STREAM.store(cold.stream, Ordering::SeqCst);
+    COLD_DONE.store(0, Ordering::SeqCst);
+    let t = new_thread(read_the_cold_file, 0)?;
+    let mut i = 256u64;
+    let t0 = sys::clock_get();
+    while COLD_DONE.load(Ordering::SeqCst) == 0 && sys::clock_get() < t0 + 60_000 && i < 1024 {
+        put(&w, (i % 64) * 4096, &mut times)?;
+        i += 1;
+    }
+    sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 60_000);
+    sys::handle_close(t);
+    ensure!(COLD_DONE.load(Ordering::SeqCst) != 0, "the reader finished");
+    let read_ms = COLD_MS.load(Ordering::SeqCst);
+    ensure!(!times.is_empty(), "writes were made while the read ran");
+    let busy = figures(&mut times);
+    let line = format!(
+        "OD445 a one-page write, mostly to pages already granted (so not a grant wait), while 2 MiB of an uncached file is read (the read took {read_ms} ms; the writer's loop is capped at 768 writes): idle mean {} us, p99 {} us, max {} us over {}; with the read mean {} us, p99 {} us, max {} us over {}\n",
+        idle.0, idle.1, idle.2, idle.3, busy.0, busy.1, busy.2, busy.3
+    );
+    sys::debug_write(line.as_bytes());
+    println!("{line}");
+    cold.close();
+    w.close();
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+static SPIN_STOP: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn spin_at_20(_: usize) -> ! {
+    // (what a launched program can do at most: the highest priority its job allows)
+    let _ = sys::thread_set_sched(0, 20, 0);
+    while SPIN_STOP.load(Ordering::Relaxed) == 0 {
+        core::hint::spin_loop();
+    }
+    sys::thread_exit(0)
+}
+
+/// STR10 (OD395): `fsd` runs at 21, beyond what a launched program can reach (20), so a busy program does not hold up a page-in. A file is written and let go (its pages go with its VMO); then every hart
+/// is kept busy by threads at 20 while a thread of the test at 30 maps the file and touches pages that `fsd` has to read in: they are in within two seconds. (With `fsd` at its start priority the touch
+/// waits for as long as the spinners run.)
+static TOUCH_SUM: AtomicU64 = AtomicU64::new(0);
+static TOUCH_AT: AtomicU64 = AtomicU64::new(0);
+static TOUCH_DONE: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn touch_sixteen_pages(_: usize) -> ! {
+    let at = TOUCH_AT.load(Ordering::SeqCst) as usize;
+    let mut sum = 0u64;
+    for page in 0..16usize {
+        // SAFETY: `at` is a read mapping of 16 pages the test made and keeps until this thread has ended (or the test failed and left it); a missing page is read in by the file's server.
+        sum += u64::from(unsafe { core::ptr::read_volatile((at + page * 4096) as *const u8) });
+    }
+    TOUCH_SUM.store(sum, Ordering::SeqCst);
+    TOUCH_DONE.store(1, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+fn a_busy_program_at_20_does_not_hold_up_a_page_in() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdceiling")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let data = fsd_pattern(16 * 4096);
+    let mut f = root
+        .open(b"cold", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(f.sync(), Ok(()), "written");
+    f.close();
+    // (the let-go drops the pages with the VMO: what is touched next is read from the disk)
+    rt::io::nap(500);
+    let mut g = root
+        .open(b"cold", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    let (v, _, _) = g.get_vmo().map_err(|e| msg_e(e, line!()))?;
+    let at = ok(
+        sys::process_map_anywhere(me()?, v, 0, 16 * 4096, PF_R | MW),
+        "map the file",
+    )?
+    .a1;
+    let me_t = rt::sys::thread_sched(0);
+    let was = if me_t.status == 0 {
+        (me_t.a1 & 0xff) as u8
+    } else {
+        10
+    };
+    // (above the spinners before they are made: a thread at `was` would not run again to make the rest, nor to stop them. Whatever happens after, the spinners are stopped and the priority is given back)
+    let raised = sys::thread_set_sched(0, 30, 0);
+    let mut spinners = Vec::new();
+    let mut touched = None;
+    let r = (|| -> Outcome {
+        ok(raised, "raise the test thread to 30")?;
+        SPIN_STOP.store(0, Ordering::SeqCst);
+        for _ in 0..8 {
+            spinners.push(new_thread(spin_at_20, 0)?);
+        }
+        // (a helper touches the pages, so that a page-in that never comes is a failure at the deadline and not a hang of the suite)
+        TOUCH_AT.store(at as u64, Ordering::SeqCst);
+        TOUCH_DONE.store(0, Ordering::SeqCst);
+        let t0 = sys::clock_get();
+        let t = new_thread(touch_sixteen_pages, 0)?;
+        touched = Some(t);
+        let w = sys::object_wait(t, sig::TERMINATED, t0 + 3000);
+        let took = sys::clock_get() - t0;
+        println!("sixteen cold pages with every hart busy at 20: {took} ms");
+        ensure!(
+            w.status == 0 && TOUCH_DONE.load(Ordering::SeqCst) == 1,
+            "a page-in waited for the busy programs: not done after {took} ms"
+        );
+        Ok(())
+    })();
+    // (clean up in every case: the spinners stop, the thread is what it was, the helper is waited for once the spinners are gone)
+    SPIN_STOP.store(1, Ordering::SeqCst);
+    if raised.status == 0 {
+        let _ = sys::thread_set_sched(0, was, 0);
+    }
+    for t in spinners {
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000);
+        sys::handle_close(t);
+    }
+    if let Some(t) = touched {
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000);
+        sys::handle_close(t);
+    }
+    r?;
+    let want: u64 = (0..16).map(|p| u64::from(data[p * 4096])).sum();
+    ensure_eq!(
+        TOUCH_SUM.load(Ordering::SeqCst),
+        want,
+        "the bytes read in are the file's"
+    );
+    ok(sys::process_unmap(me()?, at as u64), "unmap")?;
+    sys::handle_close(v);
+    g.close();
     root.close();
     rig.fsd_gone(p, fj)?;
     rig.finish()
@@ -71197,8 +71973,44 @@ pub fn app_main() -> i32 {
             a_full_disk_is_enospc_at_the_write_never_after_it,
         ),
         (
-            "a_write_over_the_dirty_limit_is_refused_at_once_and_goes_through_after_the_writeback",
-            a_write_over_the_dirty_limit_is_refused_at_once_and_goes_through_after_the_writeback,
+            "a_write_larger_than_the_dirty_budget_is_written_whole",
+            a_write_larger_than_the_dirty_budget_is_written_whole,
+        ),
+        (
+            "a_fast_writer_waits_for_the_disk_and_finishes",
+            a_fast_writer_waits_for_the_disk_and_finishes,
+        ),
+        (
+            "a_mapped_store_on_a_full_disk_is_sigbus",
+            a_mapped_store_on_a_full_disk_is_sigbus,
+        ),
+        (
+            "a_writer_at_its_jobs_limit_copies_a_file_larger_than_the_limit",
+            a_writer_at_its_jobs_limit_copies_a_file_larger_than_the_limit,
+        ),
+        (
+            "a_steady_writer_does_not_starve_another_of_room",
+            a_steady_writer_does_not_starve_another_of_room,
+        ),
+        (
+            "a_job_full_of_its_own_memory_asks_for_no_write_back",
+            a_job_full_of_its_own_memory_asks_for_no_write_back,
+        ),
+        (
+            "an_append_refused_by_the_budget_is_tried_again_and_lands_once",
+            an_append_refused_by_the_budget_is_tried_again_and_lands_once,
+        ),
+        (
+            "a_writer_is_measured_while_another_reads_uncached_data",
+            a_writer_is_measured_while_another_reads_uncached_data,
+        ),
+        (
+            "a_cached_stream_read_is_measured_against_a_plain_copy",
+            stream_tests::a_cached_stream_read_is_measured_against_a_plain_copy,
+        ),
+        (
+            "a_busy_program_at_20_does_not_hold_up_a_page_in",
+            a_busy_program_at_20_does_not_hold_up_a_page_in,
         ),
         (
             "fsd_lets_go_of_a_file_when_its_last_mapping_goes",
@@ -71459,6 +72271,10 @@ pub fn app_main() -> i32 {
         (
             "a_store_to_a_clean_page_waits_for_the_servers_grant",
             stream_tests::a_store_to_a_clean_page_waits_for_the_servers_grant,
+        ),
+        (
+            "a_budget_refusal_ends_the_write_and_never_the_mapped_store_that_waits_for_the_same_page",
+            stream_tests::a_budget_refusal_ends_the_write_and_never_the_mapped_store_that_waits_for_the_same_page,
         ),
         (
             "a_refused_grant_faults_a_mapped_store",

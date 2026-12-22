@@ -112,6 +112,9 @@ pub const CALL_WAITS: usize = 2;
 /// [`Field::Red`] bit: the request last written (or being written) for this key said fault (its fifth word was 1). A call that joins a key with this bit set makes the entry's request unsent again, so that the server
 /// sees a second request with 0: a server that leaves a fault's request while it makes room must not leave the one a kernel call waits on (OD451).
 pub const SENT_AS_FAULT: usize = 4;
+/// [`Field::Red`] bit: the key's request is being written (it is [`REQ_SENDING`]) and a refusal that ended its call waiters (`end_calls_pages`) left faults waiting: when its writer is done the request is written
+/// again, as a fault's (STR10, B3). Set only while a request is being written; [`claim`] clears it (also from an entry left unsent by a [`claim_done`] that did not write it).
+pub const ASK_AGAIN: usize = 8;
 
 /// One waiting thread's record: on its own stack for the length of its wait (`pager_wait`), linked into its pager's index and unlinked only under the
 /// pager's `OBJ`, and never freed while linked (the waiter's exit always unlinks it, or finds it unlinked by an ender: its result is set). The index's words
@@ -1057,6 +1060,13 @@ pub fn claim_done<W: Waiters + ?Sized>(w: &mut W, key: (VmoRef, u64), written: b
         w.set(s, Field::Req, usize::from(REQ_NONE));
         // (a call joined the key while its request, written as a fault's, was on its way: it is written again, with 0)
         let c = w.get(s, Field::Red);
+        if c & ASK_AGAIN != 0 {
+            // (a refusal ended the key's call waiters and left faults: the key is asked again, as a fault's)
+            // (a call that joined meanwhile keeps its bit: the key is written again with 0 for it)
+            w.set(s, Field::Red, c & (1 | CALL_WAITS));
+            unsent_push(w, s, false);
+            return true;
+        }
         if c & CALL_WAITS != 0 && c & SENT_AS_FAULT != 0 && !cfg!(feature = "fault-pager-no-resend")
         {
             w.set(s, Field::Red, c & 1 | CALL_WAITS);
@@ -1143,6 +1153,79 @@ pub fn end_pages<W: Waiters + ?Sized>(
     out: &mut [Woken; BATCH],
 ) -> usize {
     end_range(w, ((uid, first), Some((uid, end))), result, out)
+}
+
+/// End up to [`BATCH`] **call** waits for pages `first .. end` of the VMO whose uid is `uid`, with `result`, and **no fault's, ever** (STR10, B3: what a refusal for the server's budget does, `Budget`:
+/// a stream write is told to try again later, but a fault cannot be, so it stays). Returns how many were ended and whether calls are left in the range (the batch was full): the caller comes again,
+/// and a key the pass before left is looked at again with the same result, so **a pass is idempotent on a key it has finished**.
+///
+/// A key whose calls are all gone and which a fault waits on is looked at for the server's last request (`SENT_AS_FAULT`, the request's state):
+/// * the last request written said fault (word 1), or a request is unsent (it will be written as the key stands, with the word the waiters give): **nothing is asked**; the server has or will read a
+///   request with 1. A server that refuses a fault's request for its budget leaves the fault waiting, like one that never answers (no loop, no kill);
+/// * the last request written said call (word 0) and nothing is unsent: the key is asked again, as a fault's, **once** (the request is unsent now; written with 1, the next refusal finds it said fault);
+/// * a request is being written with 0: [`ASK_AGAIN`] is set, and the writer's [`claim_done`] writes it again.
+///
+/// **Bounded**: a request is written again only for a key whose last written word was 0, and a key's word becomes 0 only when a call is written for it (a call that joins a key a fault made, a call that makes the key, or the request handed over to a call at the head: each is a call that waited, `c` below); so a key sees at most two writes for each call that waited
+/// on it plus its first. O(log n + waiters visited): the waiters of the keys in range.
+pub fn end_calls_pages<W: Waiters + ?Sized>(
+    w: &mut W,
+    (uid, first, end): (u64, u64, u64),
+    result: u32,
+    out: &mut [Woken; BATCH],
+) -> (usize, bool) {
+    let mut n = 0usize;
+    let mut e = lower_bound(w, (uid, first));
+    while e != 0 && key_of(w, e) < (uid, end) {
+        let next = successor(w, e);
+        let key = key_of(w, e);
+        let tail = w.get(e, Field::RingPrev);
+        let mut cur = e;
+        let mut faults = 0usize;
+        loop {
+            let more = w.get(cur, Field::RingNext);
+            if w.fault(cur) {
+                faults = faults.saturating_add(1);
+            } else {
+                if n >= BATCH {
+                    // (calls of this key are left: the caller comes again; the faults are looked at when the last call has ended)
+                    return (n, true);
+                }
+                let (tid, _, _) = w.info(cur);
+                let req = w.req(cur);
+                unlink(w, cur);
+                w.end(cur, result);
+                if let Some(slot) = out.get_mut(n) {
+                    *slot = Woken { tid, req };
+                }
+                n = n.saturating_add(1);
+            }
+            if cur == tail {
+                break;
+            }
+            cur = more;
+        }
+        if faults > 0 {
+            let ent = find(w, key);
+            if ent != 0 {
+                let c = w.get(ent, Field::Red);
+                let sent_fault = c & SENT_AS_FAULT != 0;
+                let c = c & !CALL_WAITS;
+                match u8::try_from(w.get(ent, Field::Req)).unwrap_or(REQ_NONE) {
+                    REQ_SENDING => {
+                        w.set(ent, Field::Red, if sent_fault { c } else { c | ASK_AGAIN })
+                    }
+                    REQ_UNSENT => w.set(ent, Field::Red, c),
+                    _ if sent_fault => w.set(ent, Field::Red, c),
+                    _ => {
+                        w.set(ent, Field::Red, c & 1);
+                        unsent_push(w, ent, false);
+                    }
+                }
+            }
+        }
+        e = next;
+    }
+    (n, false)
 }
 
 /// End up to [`BATCH`] waits of any page (the pager's death or destruction: the first entry each time).

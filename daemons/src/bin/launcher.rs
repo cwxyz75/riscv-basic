@@ -279,7 +279,11 @@ impl Start {
         st.job = j.a1 as u64;
         // Policy (SCHED-SMP-SPEC 4.9): a program runs in the normal band and may raise itself only to 20, with no
         // real-time budget. (Without this every job inherits the root's 63.)
-        let _ = sys::job_set_sched(st.job, PROGRAM_MAX_PRIO, 0, 1024);
+        // (the ceiling of the pager's priority, 21, rests on this cap (OD395): a program whose job could not be capped is not started)
+        let sched = sys::job_set_sched(st.job, PROGRAM_MAX_PRIO, 0, 1024);
+        if sched.status != 0 {
+            return Err(sched.status);
+        }
         // (LLIM3: the strings of a request over the inline limit are in a VMO the sender made, in its own job: they are copied into one of the new program's job, so
         // the program pays for what it was given, and the sender's is closed at once. The copy is a read request a piece at a time, charged to the program's job,
         // whatever backs the sender's VMO (a pager the sender controls, or its own page that went to swap): the launcher waits for none of it)

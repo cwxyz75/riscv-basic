@@ -10,7 +10,7 @@
 //! stream in its own job (`rt::fs`, libc); `GETVMO` answers a duplicate too. The file's bytes go through the streams: `READ`, `WRITE` and `APPEND` of a file are NOT_SUPPORTED, and `DataVmo` is
 //! (the state page and `rt::direct` go with STR11). `fsd` supplies each page of the file's blocks when a client first touches it and never touches a page of its own VMOs that may be absent. The
 //! cache has no cap and no count of files of its own (IOL3, OD410): the pages are charged to the job that dirtied them (WRITER_PAYS) or to `fsd`'s, and the job's limit, `memd`'s trims and the
-//! kernel's reclaim of clean pager pages bound it. (`CACHE_PAGES=<n>` and `DIRTY_PAGES=<n>` are test settings: a cap, and the dirty budget in pages.) The logic is `doofs::cache` and `doofs::grants`; this file is the kernel half (`Kernel`) and the wiring.
+//! kernel's reclaim of clean pager pages bound it. (`CACHE_PAGES=<n>`, `DIRTY_PAGES=<n>` and `LAZY_WRITEBACK=1` are test settings: a cap, the dirty budget in pages, and no write-back started by the budget or the clock alone, so that a test meets the budget at the start of a call.) The logic is `doofs::cache` and `doofs::grants`; this file is the kernel half (`Kernel`) and the wiring.
 //!
 //! **Leave to dirty pages and writeback (STR10).** No page goes dirty unless `fsd` granted it, and **the blocks are promised before the grant** (`Fs::reserve_pages`: a full disk is `NO_SPACE`
 //! at the write, never after it). A request for leave (GRANT) is served by `doofs::grants`: `max(asked, 64 pages)` in records of at most 64 pages, one promise each; spare grants come back first
@@ -22,7 +22,7 @@
 //!
 //! **Why this cannot deadlock.** The server never touches a page of its own VMOs that may be absent (it reads a file's bytes from `doofs` and supplies copies), never waits for a client, and never waits for a
 //! page that only a client's store or `fsd`'s own answer can make: a pass of writeback writes one record a turn and the loop serves its requests between records, a fault that waits for room is served when the
-//! pass ends (a request that says it is a fault is never refused for the budget), and a call is refused at once (BUDGET) rather than held, so a writer that waits for `fsd` waits for a disk read or write that is under way and no more. `rt::direct` (the
+//! pass ends (a request that says it is a fault is never refused for the budget; a refusal of a call ends only calls, and the kernel asks again for a fault that joined its key, STR10 B3), and a call is refused at once (BUDGET) rather than held, so a writer that waits for `fsd` waits for a disk read or write that is under way and no more. `rt::direct` (the
 //! `DataVmo` of STR11's deletions) is not served any more: files go through streams.
 //!
 //! **Let-go (STR10).** When the last holder of a file's VMO has gone (NO_HOLDERS on the maker) its pages are written back and the VMO, the lenders and the node are let go: the kernel says when,
@@ -51,11 +51,14 @@ macro_rules! why {
 
 extern crate alloc;
 
+/// The exit code of a server that could not take the pager's priority ceiling (OD395).
+const EXIT_NO_CEILING: i32 = 60;
+
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use doofs::bcache::{CachedDevice, Disk, Sink, Suspended, Wait};
 use doofs::cache::{Cache, Cleaned, DirtyList, OpError, PagerError, Pages, PAGE};
-use doofs::grants::{Answer, Grants, Step};
+use doofs::grants::{Answer, Grants, RoomDone, RoomError, Step, Why};
 use doofs::{AttrType, Fs, FsError, NodeId, Term, ROOT};
 use falloc::OrAbort;
 use fileserver::Backend as FileBackend;
@@ -349,6 +352,23 @@ impl Pages for Kernel {
 }
 
 /// The status of a refused write or truncate: the file system's, or the kernel's own (a page it would not drop).
+/// A finished `MakeRoom`: the figures of its reply, or the status that ended it.
+fn room_result(r: Result<(u64, u64), RoomError>) -> Result<file::room::Answer, i32> {
+    match r {
+        Ok((allowed, written)) => Ok(file::room::Answer { allowed, written }),
+        Err(RoomError::Op(e)) => Err(op_status(e)),
+        // (the kernel's statuses that a grant carries are this list's on the wire: FILE-STATUS)
+        Err(RoomError::Status(st)) if st == doofs::grants::status::NO_SPACE => {
+            Err(file::status::NO_SPACE)
+        }
+        Err(RoomError::Status(st)) if st == doofs::grants::status::QUOTA => {
+            Err(file::status::QUOTA)
+        }
+        Err(RoomError::Status(_) | RoomError::Query) => Err(status::IO_ERROR),
+        Err(RoomError::Gone) => Err(status::NOT_FOUND),
+    }
+}
+
 fn op_status(e: OpError) -> i32 {
     match e {
         OpError::Fs(e) => fstat(e, 0),
@@ -418,6 +438,11 @@ struct Volume {
     wall_set: bool,
     /// A leak of promise blocks was said.
     leak_said: bool,
+    /// The `MakeRoom` requests that wait (STR10, OD451): the reply is kept under a tag, and given when `doofs::grants` has made room. The reply is parked as a slow read's is: the loop serves others between records.
+    rooms: BTreeMap<u64, (fileserver::Req, u32)>,
+    next_room: u64,
+    /// `MakeRoom` requests finished while another was being served, not yet answered.
+    finished: Vec<RoomDone>,
     next_wall_sync: u64,
     /// The memory policy (T322): a pager that registered with `memd` trims its cache when asked.
     memd: Option<Memd>,
@@ -559,7 +584,10 @@ impl Service for Fsd {
             // (or a writeback pass under way: one record at each turn, so that the requests are served between runs)
             return Some(0);
         }
-        let commit = v.dirty_since.map(|t| t + COMMIT_INTERVAL);
+        let commit = v
+            .dirty_since
+            .filter(|_| !v.grants.lazy())
+            .map(|t| t + COMMIT_INTERVAL);
         let report = v
             .memd
             .as_ref()
@@ -573,7 +601,12 @@ impl Service for Fsd {
 
     fn tick(&mut self) {
         self.report_to_memd(false);
-        if let Some(t) = self.srv.backend.dirty_since {
+        if let Some(t) = self
+            .srv
+            .backend
+            .dirty_since
+            .filter(|_| !self.srv.backend.grants.lazy())
+        {
             if sys::clock_get() >= t + COMMIT_INTERVAL {
                 // (a commit waits for the disk: a reply kept back goes first)
                 self.srv.link.flush();
@@ -586,11 +619,25 @@ impl Service for Fsd {
             self.srv.link.flush();
             self.srv.backend.pass_step();
         }
+        self.answer_rooms();
         self.run_ready();
     }
 }
 
 impl Fsd {
+    /// Answer the `MakeRoom` requests that are finished (`doofs::grants` finishes them as the queue is served: after a record, at the end of a pass, by a `sync`).
+    fn answer_rooms(&mut self) {
+        let v = &mut self.srv.backend;
+        let mut done = core::mem::take(&mut v.finished);
+        done.extend(v.grants.take_done());
+        for d in done {
+            let Some((rq, txid)) = self.srv.backend.rooms.remove(&d.tag) else {
+                continue;
+            };
+            self.srv.room_done(rq, txid, room_result(d.result));
+        }
+    }
+
     /// Run again what waited for a block that is here now.
     fn run_ready(&mut self) {
         // (each turn takes one; a request run `MAX_RESTARTS` times does not come back)
@@ -1491,6 +1538,74 @@ impl FileBackend for Volume {
         }
     }
 
+    /// `MakeRoom` (STR10, OD451; S4-SPEC section 7 as amended 2026-12-21 (second)): the writer was refused for the budget or is at its job's limit, and asks for its pages to be written back. The request joins the
+    /// queue of `doofs::grants` (behind the held faults that came first) and is answered when room is made: the pass writes a record each turn of the loop and the others are served between records.
+    /// **Why this cannot deadlock** (the caller waits in a `channel_call`, which lends its priority to this thread): see `doofs::grants`; here, the reply is parked and nothing of this thread waits for the client.
+    fn make_room(
+        &mut self,
+        node: NodeId,
+        rq: fileserver::Req,
+        txid: u32,
+        offset: u64,
+        length: u64,
+        why: u16,
+    ) -> Result<fileserver::Room, i32> {
+        // (waits for the disk, and is not run twice)
+        if !self.fs.device_mut().commit_point() {
+            return Err(status::IO_ERROR);
+        }
+        let nothing = fileserver::Room::Now(file::room::Answer {
+            allowed: length,
+            written: 0,
+        });
+        if !self.cache.has(node) {
+            // (no page of this file was ever held: nothing of it is waiting)
+            return Ok(nothing);
+        }
+        self.stamp();
+        let wall = self.wall();
+        self.next_room += 1;
+        let tag = self.next_room;
+        let at = (offset != file::room::AT_END).then_some(offset);
+        let why = if why == file::room::QUOTA {
+            Why::Quota
+        } else {
+            Why::Budget
+        };
+        self.grants.make_room(
+            &mut self.kernel,
+            &mut self.cache,
+            &mut self.fs,
+            wall,
+            tag,
+            node,
+            (at, length),
+            why,
+        );
+        if self.grants.wants_writeback() && !self.pass {
+            self.begin_pass();
+        }
+        // (answered at once if nothing was waiting or room was there; else the reply is kept)
+        let mut mine = None;
+        for d in self.grants.take_done() {
+            if d.tag == tag {
+                mine = Some(d);
+            } else {
+                self.finished.push(d);
+            }
+        }
+        match mine {
+            Some(d) => match room_result(d.result) {
+                Ok(a) => Ok(fileserver::Room::Now(a)),
+                Err(st) => Err(st),
+            },
+            None => {
+                self.rooms.insert(tag, (rq, txid));
+                Ok(fileserver::Room::Later)
+            }
+        }
+    }
+
     fn get_vmo(&mut self, node: NodeId, conn_rights: u32, lent: Lent) -> Result<(u64, u64), i32> {
         // A regular file has a VMO; a directory or a symlink has no bytes to map. The File is a duplicate of the connection's own lender, so that `GETVMO` costs no object (STR20).
         match self.fs.kind(node) {
@@ -1618,6 +1733,15 @@ impl FileBackend for Volume {
 
 #[no_mangle]
 pub fn app_main() -> i32 {
+    // (OD395: the pager's priority ceiling, first thing, before anything is read. No job of a launch caps below 21 (a session's is 31, the launcher's programs' 20 is below
+    // them; `volmgr` and `devmgr` start this server and `blkd` in the session's jobs), so a refusal is a fault of the setup: the server says so, on the console whatever `QUIET` says, and stops)
+    if let Err(st) = sys::raise_to_pager_ceiling() {
+        rt::println!(
+            "fsd: exit {EXIT_NO_CEILING}: thread_set_sched(0, {}, 0) refused (status {st}): a page-in would wait behind busy programs",
+            sys::PAGER_CEILING
+        );
+        return EXIT_NO_CEILING;
+    }
     let env = match startup::read() {
         Ok(e) => e,
         Err(startup::EnvError::NoMessage) => return EXIT_NO_STARTUP,
@@ -1697,7 +1821,7 @@ pub fn app_main() -> i32 {
     {
         return 7;
     }
-    let volume = Volume {
+    let mut volume = Volume {
         fs,
         port,
         suspended: Suspended::default(),
@@ -1728,6 +1852,9 @@ pub fn app_main() -> i32 {
         wall_offset: 0,
         wall_set: false,
         leak_said: false,
+        rooms: BTreeMap::new(),
+        next_room: 0,
+        finished: Vec::new(),
         next_wall_sync: 0,
         memd: None,
         base: ROOT,
@@ -1737,6 +1864,9 @@ pub fn app_main() -> i32 {
             pr::ALL
         },
     };
+    volume
+        .grants
+        .set_lazy(env.var(b"LAZY_WRITEBACK") == Some(&b"1"[..]));
     let core = Core::new(
         port,
         POOL,
