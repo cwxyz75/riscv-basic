@@ -814,7 +814,7 @@ int guard_test(int mapped);
 #define RUN_GUARD(argc, argv) ((argc) > 1 && (strcmp((argv)[1], "guard") == 0 || strcmp((argv)[1], "guard2") == 0))
 int trim_test(void);
 #define RUN_TRIM(argc, argv) ((argc) > 1 && strcmp((argv)[1], "trim") == 0)
-int fork_test(const char *which);
+int fork_test(const char *which, const char *dir);
 #define RUN_FORK(argc, argv) ((argc) > 2 && strcmp((argv)[1], "fork") == 0)
 int spawnmany_test(int argc, char **argv);
 #define RUN_SPAWNMANY(argc, argv) ((argc) > 1 && strcmp((argv)[1], "spawnmany") == 0)
@@ -873,7 +873,7 @@ static int guard_test(int mapped) { (void)mapped; return 0; }
 #define RUN_GUARD(argc, argv) 0
 static int trim_test(void) { return 0; }
 #define RUN_TRIM(argc, argv) 0
-static int fork_test(const char *which) { (void)which; return 0; }
+static int fork_test(const char *which, const char *dir) { (void)which; (void)dir; return 0; }
 #define RUN_FORK(argc, argv) 0
 static int spawnmany_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_SPAWNMANY(argc, argv) 0
@@ -969,7 +969,7 @@ int main(int argc, char **argv) {
     if (RUN_NAMES(argc, argv)) return names_test();
     if (RUN_GUARD(argc, argv)) return guard_test(strcmp(argv[1], "guard2") == 0);
     if (RUN_TRIM(argc, argv)) return trim_test();
-    if (RUN_FORK(argc, argv)) return fork_test(argv[2]);
+    if (RUN_FORK(argc, argv)) return fork_test(argv[2], argc > 3 ? argv[3] : ".");
     if (RUN_SPAWNMANY(argc, argv)) return spawnmany_test(argc, argv);
     if (RUN_PSHARED(argc, argv)) return pshared_test();
     if (RUN_MALLOC(argc, argv)) return malloc_test();

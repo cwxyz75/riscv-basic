@@ -1316,3 +1316,12 @@ It adds to sections 3.5 and 4.4, and to item 5 of the amendment of 2026-12-01 th
 2. It is decided at the call. A mapping that was made stays, and its faults ask nothing. The system's own swap is not a user pager.
 3. A stranger may map a File over a pager's VMO that is not fully supplied, with MAY_WAIT. A read-only child of ordinary memory is as before.
 4. `object_get_info` says what a VMO is: whether a pager supplies it, and each property fixed when it was made that changes how a call on it answers.
+
+## Amendment 2026-12-21 (fifth): a snapshot of a private copy of a file (OD446) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-21** ("Approve the drafts"), on the text in `docs/records/spec-drafts-2026-12-21.md` (OD447). The approval covers that text and no other. An agent may not amend a spec without it.
+
+It adds to section 4.3's SNAPSHOT child.
+
+1. A SNAPSHOT of a private copy of a file fixes the pages the copy has written. A page neither has written is still the file's, and follows it, for both. This holds whether or not a pager supplies the file.
+2. It is made by `process_clone_region` only, for `fork`. A SNAPSHOT of a pager's own VMO is refused, as before.

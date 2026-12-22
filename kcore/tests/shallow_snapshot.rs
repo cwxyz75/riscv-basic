@@ -3,7 +3,7 @@
 //! (`child_settle`) and the attach in one hold, the fence, the protect walk, and the fence's end (`snapshot_unfence`), which makes the copies. What is checked here:
 //!
 //! * the plan: 16 own pages copy and 17 take the hidden node; a window with nothing of the source's own in it needs no frame; a page out on swap or in transit, a read-only
-//!   child, a window outside what the source inherits and a source with a pager's chain above it take the hidden node; a refusal of the frames takes it too and leaks nothing;
+//!   child, a window outside what the source inherits take the hidden node (a source with a pager's chain above it does not: STR23, `kcore/tests/pager_snapshot_model.rs`); a refusal of the frames takes it too and leaks nothing;
 //! * the copies: each is the source's page at the end of the protect walk, the source keeps its own frames, the child's pages are its own, a hole in the window is a hole in
 //!   the child, and neither sees the other's later writes (COW1);
 //! * the fence: while it is up the child's pages cannot be read or written and the source cannot be written (`Busy` through the kernel's calls, `Fenced` through a
