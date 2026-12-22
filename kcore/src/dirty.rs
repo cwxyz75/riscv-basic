@@ -1,4 +1,4 @@
-//! The count of dirty file pages a job pays for (STR6, OD394; KERNEL-V1-SPEC amendment of 2026-12-20, item 6, as the amendment of 2026-12-21 (eighth) changes it: OD451).
+//! The count of dirty file pages a job pays for (STR6, OD394; KERNEL-V1-SPEC amendment of 2026-12-20, item 6, as the amendment of 2026-12-21 (fifth) changes it: OD451).
 //!
 //! Every job has a [`Level`]: `paid`, the number of pages of pager's files that the job **and every job below it** pays for (`Jobs::dirty_paid`: a page whose payer is a job other than its VMO's).
 //! So 0 means nothing a writer of this subtree could ask a pager to write back. The count is **not stocked** (a stocked counter reads above 0 with nothing dirty); it moves with the batches of STR5
