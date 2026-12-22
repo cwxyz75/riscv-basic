@@ -342,3 +342,72 @@ fn a_stream_has_a_node_and_a_refused_one_gives_it_back() {
     assert_eq!(w.nodes.retired, retired, "none given back");
     assert_eq!((w.nodes.live.len() - live) as u64, w.nodes.made - made);
 }
+
+/// STR18 (review item 5): a stream or a view that is refused after the call made the file's record (the object's quota) takes the record, and its node, back: a refused call leaves nothing
+/// behind. A record another holder uses stays.
+#[test]
+fn a_refused_stream_or_view_takes_the_record_it_made_back() {
+    let mut w = world();
+    let plain = w.plain_handle();
+    let v = w.vmo_ref(plain);
+    let tight = w
+        .jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                objects: 0,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    assert!(!w.vmos.has_file(v.id), "a plain VMO has no record");
+    let (made, retired, live) = (w.nodes.made, w.nodes.retired, w.nodes.live.len());
+    let r = {
+        let UserState { shared, sec, .. } = &mut w.us;
+        let p = shared.procs.get(&1).unwrap();
+        let mut mem = Acc {
+            inner: Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            nodes: &mut w.nodes,
+        };
+        ksys::stream::create_in(
+            &mut kcore::ipc::Kobjs::new(&shared.reg, sec),
+            (&p.handles, tight),
+            &mut mem,
+            &[plain, abi::stream::READ, 0, 0, 0, 0],
+        )
+    };
+    assert_eq!(r.map(|_| ()), Err(Status::Quota), "the object is refused");
+    assert!(
+        !w.vmos.has_file(v.id),
+        "the record the refused stream made went with it"
+    );
+    assert_eq!(w.nodes.live.len(), live, "no node is left");
+    assert_eq!(
+        w.nodes.made - made,
+        w.nodes.retired - retired,
+        "every node made was retired"
+    );
+    // (a record that a stream already uses stays when a second stream is refused)
+    let s = w.stream(plain).unwrap();
+    let _ = s;
+    assert!(w.vmos.has_file(v.id));
+    let r = {
+        let UserState { shared, sec, .. } = &mut w.us;
+        let p = shared.procs.get(&1).unwrap();
+        let mut mem = Acc {
+            inner: Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            nodes: &mut w.nodes,
+        };
+        ksys::stream::create_in(
+            &mut kcore::ipc::Kobjs::new(&shared.reg, sec),
+            (&p.handles, tight),
+            &mut mem,
+            &[plain, abi::stream::READ, 0, 0, 0, 0],
+        )
+    };
+    assert_eq!(r.map(|_| ()), Err(Status::Quota));
+    assert!(
+        w.vmos.has_file(v.id),
+        "the first stream still has its record"
+    );
+}

@@ -137,7 +137,7 @@ impl Model {
             }
             nr::EVENT_CREATE => self.add(a1.unwrap_or(0), Kind::Event),
             nr::PORT_CREATE => self.add(a1.unwrap_or(0), Kind::Port),
-            nr::VMO_CREATE => self.add(a1.unwrap_or(0), Kind::Vmo),
+            nr::VMO_CREATE | nr::VMO_CREATE_CHILD => self.add(a1.unwrap_or(0), Kind::Vmo),
             nr::STREAM_CREATE => self.add(a1.unwrap_or(0), Kind::Stream),
             nr::JOB_CREATE => self.add(a1.unwrap_or(0), Kind::Job),
             nr::IODOMAIN_CREATE => self.add(a1.unwrap_or(0), Kind::IoDomain),
@@ -235,6 +235,8 @@ pub const CALLS: &[usize] = &[
     nr::PORT_UNBIND,
     nr::PORT_QUEUE,
     nr::VMO_CREATE,
+    // (STR18: a child's length is its own bytes, which need not be a whole number of pages)
+    nr::VMO_CREATE_CHILD,
     nr::VMO_READ,
     nr::VMO_WRITE,
     nr::VMO_READ_ASYNC,
@@ -278,6 +280,7 @@ fn wants(n: usize) -> Option<Kind> {
         | nr::VMO_SET_CONTENT_SIZE
         | nr::VMO_CREATE_VIEW
         | nr::VMO_CREATE_MAKER
+        | nr::VMO_CREATE_CHILD
         | nr::STREAM_CREATE => Kind::Vmo,
         nr::STREAM_READV | nr::STREAM_WRITEV | nr::STREAM_SEEK | nr::STREAM_SET_FLAGS => {
             Kind::Stream
@@ -466,6 +469,16 @@ impl Gen {
                 // (sizes are bytes; one in four makes the VMO resizable)
                 let flags = u64::from(self.below(4) == 0);
                 c.args = [pages * 4096, job, flags, 0, 0, 0];
+            }
+            // (STR18: `vmo_create_child(vmo, offset, bytes, job, flags)`: the offset is a whole number of pages, the length is **any** number of bytes, a page's worth and a few more, aligned one time in four)
+            nr::VMO_CREATE_CHILD => {
+                let bytes = if self.below(4) == 0 {
+                    (1 + self.below(8)) * 4096
+                } else {
+                    1 + self.below(8 * 4096)
+                };
+                let job = self.job(m);
+                c.args = [handle, self.below(4) * 4096, bytes, job, self.below(8), 0];
             }
             // (AC4: every creating call names the job it charges: a job the process holds now and then, else its own)
             nr::CHANNEL_CREATE | nr::SOCKET_CREATE | nr::EVENT_CREATE => {

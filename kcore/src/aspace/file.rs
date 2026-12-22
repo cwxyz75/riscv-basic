@@ -146,6 +146,8 @@ pub struct FileAt {
     actor: u32,
     /// The stream the write goes through was made from a handle with COMMIT (STR18, item 11): its write may commit the pages of a RESERVE VMO that nobody has committed.
     may_commit: bool,
+    /// The stream was made from a handle with RESIZE (STR18, review item 1): its write may grow a resizable VMO that has no granter.
+    may_resize: bool,
 }
 
 impl core::fmt::Debug for FileAt {
@@ -177,6 +179,7 @@ impl FileAt {
         view: false,
         actor: 0,
         may_commit: false,
+        may_resize: false,
     };
 
     /// The range of bytes the section that answered `NeedGrant` asks the pager to allow: from the limit it found to the end of the whole write, rounded up to a page.
@@ -203,9 +206,11 @@ impl FileAt {
         self.view = view;
     }
 
-    /// The stream the call goes through was made from a handle with COMMIT (STR18, item 11, OD445). Set by the caller before the first section.
-    pub fn set_commit(&mut self, commit: bool) {
+    /// The rights of the stream the call goes through (STR18): `commit` (made from a handle with COMMIT, or when the file had a granter: its write may commit a RESERVE VMO's pages, OD445) and `resize` (made
+    /// from a handle with RESIZE: its write may grow a resizable VMO that has no granter). Set by the caller before the first section.
+    pub fn set_rights(&mut self, commit: bool, resize: bool) {
         self.may_commit = commit;
+        self.may_resize = resize;
     }
 
     /// The pager refused what `grant_need` named: the next section writes what the limit holds and ends short (`NeedGrant` again if not one byte fits).
@@ -292,6 +297,31 @@ impl Vmos {
             *node = rec.append.st.node();
             self.file_recs = self.file_recs.saturating_sub(1);
         }
+    }
+
+    /// Does the file of VMO `id` have a granter (a pager that allows its growth, STR2)? A stream records it when it is made (`StreamObj::granted`).
+    pub fn file_has_granter(&self, id: u64) -> bool {
+        self.vmo(id)
+            .is_some_and(|v| v.file.as_deref().is_some_and(|f| f.granter.is_some()))
+    }
+
+    /// Take back the record a refused call made (STR18, review item 5): the call made it in an earlier section (`file_rec_ensure` answered `true`) and its object was then refused. Done in the section that
+    /// takes out what the call added to the record (its stream, its view's count): the record goes only if it is **unused** now (no stream, no maker, no granter, no outside holder, no note queued): another
+    /// call that used it since keeps it. Its node is given back in `node` (to retire after the section). Whether the record went.
+    pub fn file_rec_unmake_unused(&mut self, id: u64, node: &mut crate::sched::Tid) -> bool {
+        let unused = self.vmo(id).is_some_and(|v| {
+            v.file.as_deref().is_some_and(|f| {
+                f.streams.is_empty()
+                    && f.server.is_none()
+                    && f.granter.is_none()
+                    && f.outside == 0
+                    && !f.pending
+            })
+        });
+        if unused {
+            self.file_rec_unmake(id, node);
+        }
+        unused
     }
 
     /// **The read gate** (STR18, U5): what a stream read passes: the VMO is there and is not device memory, which `vmo_read` refuses too. Any other VMO `vmo_read` can read is read through a stream: a
@@ -647,6 +677,14 @@ impl Vmos {
             return Err(VmoError::NeedGrant);
         };
         let end = off + len as u64;
+        // (STR18, review items 1 and 2: the write grows the VMO only if the stream may: it was made from a handle with RESIZE, or the file has a granter (its grant bounded `len` above); and a RESERVE VMO
+        // a stream may not commit is not grown for a write that can only end `NotCommitted`: a refused write leaves nothing grown. Otherwise it takes the bytes that fit)
+        if end > cap && !self.write_may_grow(id, at) {
+            if off < cap {
+                return Ok(len);
+            }
+            return Err(VmoError::OutOfRange);
+        }
         if end > cap {
             match self.file_room(jobs, id, end) {
                 Ok(()) => {}
@@ -655,6 +693,15 @@ impl Vmos {
             }
         }
         Ok(len)
+    }
+
+    /// May the write `at` describes grow VMO `id` past its size (STR18, review items 1 and 2)?
+    fn write_may_grow(&self, id: u64, at: &FileAt) -> bool {
+        let Some(v) = self.vmo(id) else {
+            return false;
+        };
+        let granter = v.file.as_deref().is_some_and(|f| f.granter.is_some());
+        (at.may_resize || granter) && !(v.reserve && !at.may_commit)
     }
 
     /// The checks and the room of a stream write of `len` bytes at `off` (`None`: at the content size), the bytes of the whole write after it in `at.more`: where it begins, how many bytes fit and the
@@ -800,13 +847,10 @@ impl Vmos {
         if at.committed || !self.vmo(id).is_some_and(|v| v.reserve) {
             return Ok(true);
         }
-        // (STR18, item 11, OD445: a stream commits and charges a RESERVE VMO's pages only if the file has a granter (the grant gate ran before anything is charged: the write is inside what the server
-        // allowed), or if it was made from a handle with COMMIT. Otherwise the write goes over the pages that are committed and `NotCommitted` (BAD_STATE, as `vmo_write` answers) ends it at the
+        // (STR18, item 11, OD445: a stream commits and charges a RESERVE VMO's pages only if it was made from a handle with COMMIT or when the file had a granter (`at.may_commit`: the grant gate ran before anything is
+        // charged: the write is inside what the server allowed). Otherwise the write goes over the pages that are committed and `NotCommitted` (BAD_STATE, as `vmo_write` answers) ends it at the
         // first that is not: nothing is charged to the VMO's creator by a holder of WRITE alone, INVARIANTS V3)
-        let granted = self
-            .vmo(id)
-            .is_some_and(|v| v.file.as_deref().is_some_and(|f| f.granter.is_some()));
-        if !at.may_commit && !granted {
+        if !at.may_commit {
             return Ok(true);
         }
         let first = off / PAGE_SIZE;
@@ -1008,6 +1052,15 @@ impl Vmos {
         Ok((old, f.limit))
     }
 
+    /// The gate a stream's flags pass at its creation (`write`: the write gate, `file_check`; otherwise the read gate): nothing is made before it (STR18, review item 10).
+    pub fn stream_gate(&self, id: u64, write: bool) -> Result<(), VmoError> {
+        if write {
+            self.file_check(id).map(|_| ())
+        } else {
+            self.read_gate(id).map(|_| ())
+        }
+    }
+
     /// A new stream over VMO `id` (STR18, U5): its key. `flags` are `abi::stream`'s; the seek offset starts at `seek`; `node` is the seek hold's node in the donation graph (made by the caller before the section,
     /// [`crate::hold::HoldNodes::make`]; on an error it is the caller's to retire), and `rec_node` the node of the file's record, which the caller made only if [`Vmos::has_file`] said there was none: it is
     /// **taken** (0) if the record is made here ([`Vmos::file_rec_ensure`]), and the caller retires what is left. A stream with WRITE passes **the write gate** at its creation (`NotFile`: NOT_SUPPORTED for a
@@ -1018,11 +1071,7 @@ impl Vmos {
         (flags, seek): (u32, u64),
         (node, rec_node): (crate::sched::Tid, &mut crate::sched::Tid),
     ) -> Result<u64, VmoError> {
-        if flags & abi::stream::WRITE as u32 != 0 {
-            self.file_check(id)?;
-        } else {
-            self.read_gate(id)?;
-        }
+        self.stream_gate(id, flags & abi::stream::WRITE as u32 != 0)?;
         let rec = new_stream(flags, seek, node)?;
         let made = self.file_rec_ensure(id, rec_node)?;
         let mut v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;

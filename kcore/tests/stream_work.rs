@@ -56,6 +56,7 @@ fn world() -> W {
 fn sections(w: &mut W, off: Option<u64>, n: usize) -> usize {
     let data = vec![0x5au8; n];
     let mut at = FileAt::NEW;
+    at.set_rights(true, true);
     let mut k = 0;
     loop {
         k += 1;

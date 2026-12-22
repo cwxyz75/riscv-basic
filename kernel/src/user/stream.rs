@@ -851,8 +851,8 @@ fn write_chunk(
     let mut at = FileAt::NEW;
     // (STR4: through a view of a trapped file each page the write dirties needs the server's grant; through the server's own object none does)
     at.set_view(st.view);
-    // (STR18, item 11: a stream made without COMMIT commits no page of a RESERVE VMO)
-    at.set_commit(st.commit);
+    // (STR18, item 11: a stream made without COMMIT, when the file had no granter, commits no page of a RESERVE VMO; review item 1: one made without RESIZE grows no VMO that has no granter)
+    at.set_rights(st.commit || st.granted, st.resize);
     // (STR5: the writer pays for the pages of a pager's file it makes dirty or makes)
     at.set_actor(job);
     chunk_rounds(st, job, (off, data, more), &mut at)

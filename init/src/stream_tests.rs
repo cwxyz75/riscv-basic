@@ -14,7 +14,7 @@ fn file(pages: u64, resizable: bool, size: u64) -> Result<u64, Detail> {
         0
     };
     let v = ok(sys::vmo_create_flags(pages, 0, flags), "vmo_create")?.a1 as u64;
-    ok(sys::vmo_set_content_size(v, size), "the first content size")?;
+    ok(sys::vmo_set_content_size(v, size), "the content size")?;
     Ok(v)
 }
 
@@ -954,7 +954,7 @@ pub fn a_waiter_behind_the_first_raised_by_thread_set_sched_raises_the_holder() 
 }
 
 /// STR14: every file and every stream has one hold node in the donation graph, made with its record and retired after the record goes: the kernel's count of live nodes
-/// (`debug_stat` 413) is what it was before after files and streams were made and closed, by the paths that make a node (the first content size, `stream_create`) and the ones that
+/// (`debug_stat` 413) is what it was before after files and streams were made and closed, by the paths that make a node (`stream_create`, `vmo_create_view`, `pager_create_vmo` with FILE) and the ones that
 /// refuse (a WRITE stream over a pager's VMO, a second size). A node a path forgot to retire is a number that stays up.
 pub fn hold_nodes_are_made_and_retired_with_their_records() -> Outcome {
     let live = || sys::debug_stat(413);
@@ -1530,7 +1530,7 @@ pub fn a_thousand_small_appends_inside_one_grant_send_one_request() -> Outcome {
 /// (`stream_create`, `stream_writev` and `vmo_set_content_size`).
 pub fn a_stream_refusal_for_quota_changes_nothing() -> Outcome {
     let root = root_job()?;
-    // (a job with room for the VMO and its first content size, measured in one without a limit, and not 16 bytes more)
+    // (a job with room for the VMO and its content size, measured in one without a limit, and not 16 bytes more)
     let scratch = job(root, u64::MAX, u64::MAX, 64)?;
     let probe = ok(
         sys::vmo_create_flags(1, scratch, rt::abi::vmo_flags::RESIZABLE),
@@ -4877,6 +4877,372 @@ pub fn a_stream_without_commit_cannot_commit_a_reserve_vmo() -> Outcome {
     );
     ensure_eq!(vmo_info(v)?.committed_pages, 1, "one page committed");
     for h in [s, s2, nocommit, v] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// One stream read of `S18_LEN` bytes at the start of stream `S18_STREAM`; the status and the count are left in `S18_STATUS` and `S18_GOT`.
+extern "C" fn s18_reader(_: usize) -> ! {
+    let r = sys::stream_xfer(
+        S18_STREAM.load(Ordering::SeqCst),
+        false,
+        S18_BUF.load(Ordering::SeqCst) as *mut u8,
+        S18_LEN.load(Ordering::SeqCst) as usize,
+        0,
+    );
+    S18_STATUS.store(r.status as i64 as u64, Ordering::SeqCst);
+    S18_GOT.store(r.a1 as u64, Ordering::SeqCst);
+    S18_DONE.store(1, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+static S18_STREAM: AtomicU64 = AtomicU64::new(0);
+static S18_BUF: AtomicU64 = AtomicU64::new(0);
+static S18_LEN: AtomicU64 = AtomicU64::new(0);
+static S18_STATUS: AtomicU64 = AtomicU64::new(0);
+static S18_GOT: AtomicU64 = AtomicU64::new(0);
+static S18_DONE: AtomicU32 = AtomicU32::new(0);
+
+/// A stream `s` of a VMO whose page `page` nobody has supplied is read by another thread, which asks the pager on `ch` and waits; the caller answers the request for `page` of the VMO `supply_to`
+/// (the pager's VMO that the pages are really in) with `fill`, and the read ends with `len` bytes, every one of them `fill` where the page is. (STR18, review item 3: the read gate lets
+/// these kinds through, and a read that blocks on a page is answered when the pager supplies it.)
+fn s18_blocked_read(
+    s: u64,
+    (pager, ch): (u64, u64),
+    supply_to: u64,
+    (page, len, fill): (u64, u64, u8),
+) -> Outcome {
+    S18_STREAM.store(s, Ordering::SeqCst);
+    S18_BUF.store(buf_map(len, 0)? as u64, Ordering::SeqCst);
+    S18_LEN.store(len, Ordering::SeqCst);
+    S18_DONE.store(0, Ordering::SeqCst);
+    S18_STATUS.store(u64::MAX, Ordering::SeqCst);
+    let t = new_thread(s18_reader, 0)?;
+    let (_, off, _, kind) = pager_request(ch)?;
+    ensure_eq!(
+        (off, kind),
+        (page * 4096, rt::abi::pager::READ),
+        "the read asks for the page"
+    );
+    ensure_eq!(S18_DONE.load(Ordering::SeqCst), 0, "and waits for it");
+    fp_supply(pager, supply_to, page, fill)?;
+    wait_signal(t, sig::TERMINATED, 3000, "the reader ends")?;
+    sys::handle_close(t);
+    ensure_eq!(S18_STATUS.load(Ordering::SeqCst), 0, "the read is OK");
+    ensure_eq!(S18_GOT.load(Ordering::SeqCst), len, "every byte");
+    // SAFETY: the buffer was mapped for `len` bytes by `buf_map` above and the reader has ended.
+    let got = unsafe {
+        core::slice::from_raw_parts(S18_BUF.load(Ordering::SeqCst) as *const u8, len as usize)
+    };
+    ensure!(
+        got[(page * 4096) as usize..].iter().all(|&b| b == fill),
+        "the supplied page's bytes"
+    );
+    Ok(())
+}
+
+/// STR18 (review item 3): a READ stream over a pager's VMO that is not a file, and over a child of a pager's VMO (a pager above it), blocks on a page nobody has supplied until the pager
+/// supplies it, and reads it.
+pub fn a_stream_read_waits_for_a_page_of_a_pagers_vmo_and_of_its_child() -> Outcome {
+    let r = ok(sys::pager_create(), "pager_create")?;
+    let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+    let v = ok(
+        sys::pager_create_vmo(pager, 3, 2 * 4096, 0),
+        "a pager's VMO",
+    )?
+    .a1 as u64;
+    fp_supply(pager, v, 0, 0x11)?;
+    let s = stream(v, ast::READ)?;
+    s18_blocked_read(s, (pager, ch), v, (1, 8192, 0x22))?;
+    // (a child of it: a pager above, and its length not a whole number of pages)
+    let c = ok(
+        sys::vmo_create_child(v, 0, 8000, 0, rt::abi::child_flags::PRIVATE),
+        "a child of a pager's VMO",
+    )?
+    .a1 as u64;
+    ensure_eq!(vmo_info(c)?.content_size, 8000, "the child's own length");
+    let v2 = ok(
+        sys::pager_create_vmo(pager, 4, 2 * 4096, 0),
+        "a second pager's VMO",
+    )?
+    .a1 as u64;
+    let c2 = ok(
+        sys::vmo_create_child(v2, 0, 8000, 0, rt::abi::child_flags::PRIVATE),
+        "a child of the second",
+    )?
+    .a1 as u64;
+    let s2 = stream(c2, ast::READ)?;
+    // (the child's page 0 is the parent's page 0: the read asks the pager for it)
+    S18_STREAM.store(s2, Ordering::SeqCst);
+    S18_BUF.store(buf_map(8000, 0)? as u64, Ordering::SeqCst);
+    S18_LEN.store(8000, Ordering::SeqCst);
+    S18_DONE.store(0, Ordering::SeqCst);
+    let t = new_thread(s18_reader, 0)?;
+    let (_, off, _, kind) = pager_request(ch)?;
+    ensure_eq!(
+        (off, kind),
+        (0, rt::abi::pager::READ),
+        "the child's read asks for its parent's first page"
+    );
+    fp_supply(pager, v2, 0, 0x33)?;
+    // (its second page, asked for next)
+    let (_, off, _, _) = pager_request(ch)?;
+    ensure_eq!(off, 4096, "then the second page");
+    fp_supply(pager, v2, 1, 0x44)?;
+    wait_signal(t, sig::TERMINATED, 3000, "the child's reader ends")?;
+    sys::handle_close(t);
+    ensure_eq!(
+        S18_STATUS.load(Ordering::SeqCst),
+        0,
+        "the child's read is OK"
+    );
+    ensure_eq!(
+        S18_GOT.load(Ordering::SeqCst),
+        8000,
+        "the child's own length"
+    );
+    ensure_eq!(
+        st(sys::stream_create(c2, ast::WRITE, 0, 0)),
+        Some(S::NotSupported),
+        "no WRITE stream over a child with a pager above it"
+    );
+    for h in [s, s2, c, c2, v, v2, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// The LARGE half of `a_stream_reads_a_large_vmo_and_a_dma_vmo_and_not_device_memory` (2 MiB blocks; a machine short of them says NO_MEMORY, and the other cases still run).
+fn s18_large_vmo_reads(data: &[u8; 64]) -> Result<(), Detail> {
+    let l = sys::vmo_create_bytes(2 << 20, 0, rt::abi::vmo_flags::LARGE);
+    if l.status == 0 {
+        let l = l.a1 as u64;
+        ok(
+            sys::vmo_write(l, 4096, data.as_ptr(), 64),
+            "fill the LARGE VMO",
+        )?;
+        ensure_eq!(
+            vmo_info(l)?.content_size,
+            2 << 20,
+            "a LARGE VMO's content size is its size"
+        );
+        let s = stream(l, ast::READ)?;
+        let mut out = [0u8; 4096 + 64];
+        let r = sys::stream_xfer(s, false, out.as_mut_ptr(), out.len(), 0);
+        ensure_eq!(
+            (r.status, r.a1),
+            (0, out.len()),
+            "the stream reads the LARGE VMO"
+        );
+        ensure!(
+            out[..4096].iter().all(|&b| b == 0),
+            "its first page is zeros"
+        );
+        ensure_eq!(&out[4096..], &data[..], "and the bytes it was written");
+        ensure_eq!(
+            st(sys::stream_create(l, ast::WRITE, 0, 0)),
+            Some(S::NotSupported),
+            "no WRITE stream over a LARGE VMO"
+        );
+        ensure_eq!(
+            st(sys::vmo_set_content_size(l, 100)),
+            Some(S::NotSupported),
+            "no content size over a LARGE VMO"
+        );
+        sys::handle_close(s);
+        sys::handle_close(l);
+    } else {
+        ensure_eq!(st(l), Some(S::NoMemory), "a LARGE VMO, or no 2 MiB block");
+    }
+    Ok(())
+}
+
+/// STR18 (review item 3): a READ stream reads a LARGE VMO and a DMA VMO (neither is written by a stream), and is refused device memory.
+pub fn a_stream_reads_a_large_vmo_and_a_dma_vmo_and_not_device_memory() -> Outcome {
+    let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
+    let data = [0x6du8; 64];
+    s18_large_vmo_reads(&data)?;
+    let d = ok(sys::vmo_create_dma_in(res, 1, 0), "a DMA VMO")?.a1 as u64;
+    ok(sys::vmo_write(d, 0, data.as_ptr(), 64), "fill the DMA VMO")?;
+    ensure_eq!(
+        vmo_info(d)?.content_size,
+        4096,
+        "a DMA VMO's content size is its size"
+    );
+    let s = stream(d, ast::READ)?;
+    let mut out = [0u8; 64];
+    let r = sys::stream_xfer(s, false, out.as_mut_ptr(), out.len(), 0);
+    ensure_eq!((r.status, r.a1), (0, 64), "the stream reads the DMA VMO");
+    ensure_eq!(out, data, "its bytes");
+    ensure_eq!(
+        st(sys::stream_create(d, ast::WRITE, 0, 0)),
+        Some(S::NotSupported),
+        "no WRITE stream over a DMA VMO"
+    );
+    sys::handle_close(s);
+    sys::handle_close(d);
+    // (device memory: no stream of either kind)
+    let dev = ok(sys::vmo_create_physical(res, RTC_PA, 4096), "device memory")?.a1 as u64;
+    ensure_eq!(
+        st(sys::stream_create(dev, ast::READ, 0, 0)),
+        Some(S::NotSupported),
+        "no READ stream over device memory"
+    );
+    ensure_eq!(
+        st(sys::stream_create(dev, ast::WRITE, 0, 0)),
+        Some(S::NotSupported),
+        "no WRITE stream over device memory"
+    );
+    sys::handle_close(dev);
+    Ok(())
+}
+
+/// STR18 (review item 1): a stream made from a handle without RESIZE takes only the bytes that fit in the size a RESIZABLE VMO has, when the file has no granter: the VMO is not grown, and its
+/// creator is charged for no page, however far the write reaches.
+pub fn a_stream_without_resize_grows_no_vmo_that_has_no_granter() -> Outcome {
+    let v = ok(
+        sys::vmo_create_flags(1, 0, rt::abi::vmo_flags::RESIZABLE),
+        "a RESIZABLE VMO",
+    )?
+    .a1 as u64;
+    let writer = weaker(
+        v,
+        Rights::VMO.0 & !rt::abi::rights::VmoRights::RESIZE.bits(),
+    )?;
+    let buf = buf_map(2 * 4096, 0x77)? as u64;
+    let far = ok(
+        sys::stream_create(writer, ast::WRITE, 50 * 4096, 0),
+        "a stream at 50 pages",
+    )?
+    .a1 as u64;
+    let iov = [buf, 10u64];
+    let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, 0];
+    ensure_eq!(
+        st(sys::stream_writev(far, args.as_ptr(), 32)),
+        Some(S::InvalidArgs),
+        "ten bytes at 50 pages: none fits"
+    );
+    ensure_eq!(sys::vmo_size(v).a1 as u64, 4096, "the VMO was not grown");
+    // (a write that begins inside takes what fits)
+    let near = stream(writer, ast::WRITE)?;
+    let iov = [buf, 2 * 4096u64];
+    let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, 0];
+    let r = sys::stream_writev(near, args.as_ptr(), 32);
+    ensure_eq!(
+        (r.status, r.a1),
+        (0, 4096),
+        "a write across the end is short"
+    );
+    ensure_eq!(sys::vmo_size(v).a1 as u64, 4096, "still not grown");
+    ensure_eq!(
+        vmo_info(v)?.content_size,
+        4096,
+        "the content size is the page"
+    );
+    // (the handle with RESIZE: the same stream grows it)
+    let grow = ok(
+        sys::stream_create(v, ast::WRITE, 50 * 4096, 0),
+        "a stream at 50 pages with RESIZE",
+    )?
+    .a1 as u64;
+    let iov = [buf, 10u64];
+    let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, 0];
+    let r = sys::stream_writev(grow, args.as_ptr(), 32);
+    ensure_eq!(
+        (r.status, r.a1),
+        (0, 10),
+        "a stream made from a handle with RESIZE grows it"
+    );
+    ensure_eq!(sys::vmo_size(v).a1 as u64, 51 * 4096, "51 pages");
+    // (a RESERVE VMO: a write that is refused for want of COMMIT leaves it as it was, with RESIZE or without)
+    let rv = ok(
+        sys::vmo_create_bytes(
+            4 * 4096,
+            0,
+            rt::abi::vmo_flags::RESIZABLE | rt::abi::vmo_flags::RESERVE,
+        ),
+        "a RESERVE VMO",
+    )?
+    .a1 as u64;
+    let nocommit = weaker(
+        rv,
+        Rights::VMO.0 & !rt::abi::rights::VmoRights::COMMIT.bits(),
+    )?;
+    let far2 = ok(
+        sys::stream_create(nocommit, ast::WRITE, 99 * 4096, 0),
+        "a stream at 99 pages",
+    )?
+    .a1 as u64;
+    let near2 = stream(nocommit, ast::WRITE)?;
+    let big = buf_map(100 * 4096, 0x55)? as u64;
+    let iov_big = [big, 100 * 4096u64];
+    let args_big = [ast::ARGS_V1, iov_big.as_ptr() as u64, 1, 0];
+    ensure!(
+        st(sys::stream_writev(far2, args_big.as_ptr(), 32)).is_some_and(|s| s != S::Ok),
+        "a write at 99 pages of a RESERVE VMO with no COMMIT is refused"
+    );
+    ensure_eq!(
+        st(sys::stream_writev(near2, args_big.as_ptr(), 32)),
+        Some(S::BadState),
+        "a write of 100 pages from the start: the first page is not committed"
+    );
+    ensure_eq!(
+        sys::vmo_size(rv).a1 as u64,
+        4 * 4096,
+        "the RESERVE VMO was not grown by the refused writes"
+    );
+    ensure_eq!(
+        vmo_info(rv)?.committed_pages,
+        0,
+        "and nothing was committed or charged"
+    );
+    for h in [far, near, grow, far2, near2, writer, nocommit, v, rv] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// STR18 (items 2 and 11): with a granter a write into a RESERVE VMO commits inside the grant, for a stream made after the granter was attached; a stream made before it, from a handle without COMMIT, stays
+/// refused (a granter attached later does not widen a stream that exists).
+pub fn a_stream_made_after_a_granter_commits_inside_the_grant() -> Outcome {
+    let v = ok(
+        sys::vmo_create_bytes(
+            4 * 4096,
+            0,
+            rt::abi::vmo_flags::RESIZABLE | rt::abi::vmo_flags::RESERVE,
+        ),
+        "a RESERVE VMO",
+    )?
+    .a1 as u64;
+    let nocommit = weaker(
+        v,
+        Rights::VMO.0 & !rt::abi::rights::VmoRights::COMMIT.bits(),
+    )?;
+    let before = stream(nocommit, ast::WRITE)?;
+    let r = ok(sys::pager_create(), "pager_create")?;
+    let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+    ok(sys::pager_attach_grants(pager, v, 5), "attach the granter")?;
+    let r = ok(sys::pager_grant(pager, v, 0, 2 * 4096), "grant two pages")?;
+    ensure_eq!(r.a1, 2 * 4096, "two pages granted");
+    let after = stream(nocommit, ast::WRITE)?;
+    let buf = buf_map(4096, 0x66)? as u64;
+    let iov = [buf, 100u64];
+    let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, 0];
+    ensure_eq!(
+        st(sys::stream_writev(before, args.as_ptr(), 32)),
+        Some(S::BadState),
+        "a stream made before the granter, with no COMMIT: refused"
+    );
+    ensure_eq!(vmo_info(v)?.committed_pages, 0, "nothing committed");
+    let r = sys::stream_writev(after, args.as_ptr(), 32);
+    ensure_eq!(
+        (r.status, r.a1),
+        (0, 100),
+        "a stream made after it writes inside the grant"
+    );
+    ensure_eq!(vmo_info(v)?.committed_pages, 1, "and commits the page");
+    for h in [before, after, nocommit, v, pager, ch] {
         sys::handle_close(h);
     }
     Ok(())

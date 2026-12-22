@@ -403,3 +403,60 @@ fn the_limit_follows_the_reference_and_content_never_passes_it() {
         run(seed);
     }
 }
+
+#[test]
+fn with_a_granter_a_write_into_a_reserve_vmo_commits_inside_the_grant_and_without_one_it_does_not()
+{
+    // (STR18, items 2 and 11: a stream made when the file had a granter (`granted`) writes inside the grant and commits the pages it covers, charged to the VMO's creator whose server allowed it; a stream
+    // made without COMMIT when there was none, and that attaches no granter of its own, is refused `NotCommitted`; a write past the grant asks the pager)
+    let mut jobs = Jobs::new();
+    let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let mut vmos = Vmos::new();
+    vmos.reserve_one().unwrap();
+    let id = vmos
+        .create_with(&mut jobs, 8, job, true, vmos.host_uids(1))
+        .unwrap();
+    vmos.set_resizable(id.id);
+    let mut w = W {
+        mm: Mm {
+            db: FrameDb::new(4000, 60_000),
+            mem: FakeMem::default(),
+        },
+        vmos,
+        jobs,
+        id,
+    };
+    w.set_size(0).unwrap();
+    let mut at = FileAt::NEW;
+    at.set_rights(false, false);
+    assert_eq!(
+        w.write(Some(0), &[1u8; 100], 0, &mut at),
+        Err(VmoError::NotCommitted),
+        "no granter, no COMMIT"
+    );
+    w.vmos
+        .attach_grants(w.id.id, (1, ObjId::NONE), (77, &mut 0))
+        .unwrap();
+    w.vmos.grant_raise(w.id.id, 1, 0, 2 * PAGE).unwrap();
+    // (a stream made before the granter existed does not become one that commits)
+    let mut at = FileAt::NEW;
+    at.set_rights(false, false);
+    assert_eq!(
+        w.write(Some(0), &[1u8; 100], 0, &mut at),
+        Err(VmoError::NotCommitted)
+    );
+    // (one made after: `granted`)
+    assert!(w.vmos.file_has_granter(w.id.id));
+    let mut at = FileAt::NEW;
+    at.set_rights(true, false);
+    assert_eq!(w.write(Some(0), &[1u8; 100], 0, &mut at), Ok((100, 0)));
+    assert_eq!(w.vmos.committed_pages(w.id.id), Some(1));
+    // (past the grant it asks, and nothing is committed or grown by the asking)
+    let mut at = FileAt::NEW;
+    at.set_rights(true, false);
+    assert_eq!(
+        w.write(Some(0), &vec![1u8; 5 * PAGE as usize], 0, &mut at),
+        Err(VmoError::NeedGrant)
+    );
+    assert_eq!(w.vmos.committed_pages(w.id.id), Some(1));
+}

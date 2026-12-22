@@ -841,7 +841,7 @@ pub mod info {
             committed_pages,
             /// The VMO's content size in bytes: every VMO has one from its creation (STR18), the byte count it was made with, not rounded (`vmo_set_content_size`, a stream write and `vmo_set_size` move it).
             content_size,
-            /// When its content last changed, on the monotonic clock in nanoseconds (its creation time until it changes).
+            /// When its content last changed, on the monotonic clock in nanoseconds (its creation time until it changes, for a VMO made by `vmo_create`, `vmo_create_child` or `pager_create_vmo` with FILE and for the kernel's own; 0 until the first change for a LARGE, DMA, physical or non-FILE pager VMO).
             modified_ns,
             /// The holders outside the maker (STR7): views, streams made from a view, regions mapped through a view, PRIVATE children made from a view and pending read requests made
             /// from a view. 0 for a VMO nothing has made a file record for (STR18).

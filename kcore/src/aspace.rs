@@ -1360,10 +1360,12 @@ struct Vmo {
     /// The VMO's **content size** in bytes (STR18, U1): every VMO has one from its creation, the byte count it was made with (not rounded), at most `pages * PAGE_SIZE` (ST1). Changes only in a
     /// section of the family that also holds the bytes it covers (`move_content`, `cut_content`).
     content: u64,
-    /// When the content last changed, on the monotonic clock in nanoseconds (the creation time at first).
+    /// When the content last changed, on the monotonic clock in nanoseconds (the creation time at first, for a VMO made with a time: `create_born`, `child_born`, a FILE pager's; 0 until the first change for the kinds made
+    /// without one: LARGE, DMA, physical, a non-FILE pager's, a hidden node).
     modified_ns: u64,
     /// Bumped at every change of `content` (wrapping): a call's cursor over a gap is for one value of it, so a shrink and a regrowth to the same size between two sections throws the cursor away
-    /// (`FileAt::gap_for`).
+    /// (`FileAt::gap_for`). A `u32`, where the ticket said a `u64` (the slot's size, KT13): a stale cursor matches only after exactly 2^32 changes of the content between two sections of one call, which
+    /// the call's own budget (a gap is cleared in sections of at most `RANGE_STEP` pages) makes unreachable in practice.
     content_gen: u32,
     /// Made by `pager_create_vmo` with FILE (STR18, U7): the size is `TOP`, the end of content bounds faults and supplies (`file_end`, ST6), and `vmo_set_size` is refused.
     file_flag: bool,

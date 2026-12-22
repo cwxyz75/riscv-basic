@@ -70248,6 +70248,22 @@ pub fn app_main() -> i32 {
             stream_tests::a_stream_without_commit_cannot_commit_a_reserve_vmo,
         ),
         (
+            "a_stream_read_waits_for_a_page_of_a_pagers_vmo_and_of_its_child",
+            stream_tests::a_stream_read_waits_for_a_page_of_a_pagers_vmo_and_of_its_child,
+        ),
+        (
+            "a_stream_reads_a_large_vmo_and_a_dma_vmo_and_not_device_memory",
+            stream_tests::a_stream_reads_a_large_vmo_and_a_dma_vmo_and_not_device_memory,
+        ),
+        (
+            "a_stream_without_resize_grows_no_vmo_that_has_no_granter",
+            stream_tests::a_stream_without_resize_grows_no_vmo_that_has_no_granter,
+        ),
+        (
+            "a_stream_made_after_a_granter_commits_inside_the_grant",
+            stream_tests::a_stream_made_after_a_granter_commits_inside_the_grant,
+        ),
+        (
             "two_processes_append_whole_records",
             stream_tests::two_processes_append_whole_records,
         ),

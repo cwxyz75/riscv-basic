@@ -43,6 +43,10 @@ File and line references are to a7f7312d on `epic/streams`.
    keeps one page and sets 0. procd claims its snapshot with `vmo_create_maker` (STR15 moves that call) and binds NO_HOLDERS on the
    maker, as today it binds it on the handle that set the size (`procd.rs:573-577`).
 4. The memfs fake (`memfs/tests/common/mod.rs`) needs nothing more than STR18 gives it.
+5. **Left for this ticket by STR18 (its review, item 8).** Until this ticket, `file_vmo` (`daemons/src/bin/memfsd.rs`) rounds the child it makes of an image file
+   up to whole pages, so its content size is the pages' bytes, not the file's length: a client that makes a stream from the handle `GETVMO` gives it **reads the image's zero
+   padding past the file's length** as file content (a mapping and `vmo_read` show it already). STR18 leaves it on purpose: the exact length is this ticket's, with the copies' removal.
+   The acceptance below checks that a stream over the child ends at the file's length.
 
 No kernel, ABI or lock change. No spec change: S4-SPEC's 2026-12-20 amendment, item 1 ("A file of the boot image has a stream with READ
 only"), is replaced by the STR17 amendment approved on 2026-12-21 (`docs/records/spec-drafts-2026-12-21.md`, item 1: "A file of the boot image
@@ -56,6 +60,7 @@ Nothing walks, nothing allocates under a lock, and nothing waits. The copy, a lo
 
 - **Suite:** `a_boot_image_file_is_streamed_without_a_copy`.
   - It opens three image files, reads each to its end through the stream, and compares the bytes with `GETVMO`'s child.
+  - It also makes a stream from the handle `GETVMO` gives for an image file whose length is not a whole number of pages and checks that it ends at the length (item 5).
   - It reads memfsd's job's page usage before and after: it must not grow by the files' pages. This is the oracle for "no copy".
   - It must fail on today's code.
 - **Suite:** the STR9 image tests and `cat` of a 1 MiB image file pass, and STR9's count still holds (no READ message).
