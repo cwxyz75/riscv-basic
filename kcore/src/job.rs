@@ -662,7 +662,7 @@ pub struct Jobs(alloc::sync::Arc<Tree>);
 struct Tree {
     ledger: crate::ledger::Ledger,
     /// STR6: for each hart, the job (slot index plus one) that refused the last charge of pages or move of a writer's pages made on it, 0 for none: read and cleared by [`Jobs::take_refusal`] in the same
-    /// non-preemptible stretch (the kernel's section, interrupts off), so that a stream write that is refused knows which level to wait at.
+    /// non-preemptible stretch (the kernel's section, interrupts off), so that a stream write that is refused at a limit can read that job's count for its `a2` (STR25).
     refusal: alloc::boxed::Box<[AtomicU32]>,
     /// Every job's record: the ledger's counters, the hot words, the heads, the CPU accounting and the per-job locks (KLIM1: one directory of chunks that
     /// never move; the ledger, the heads and the CPU table are views of it).
@@ -2583,20 +2583,15 @@ impl Jobs {
         self.on_hart(|h| self.0.ledger.transfer(h, from, to, Resource::Pages, pages))
     }
 
-    /// [`Jobs::transfer`] that also says which job refused (STR6): the level a writer waits at.
-    pub fn transfer_lvl(
-        &self,
-        from: JobId,
-        to: JobId,
-        pages: u64,
-    ) -> Result<(), (JobError, Option<JobId>)> {
+    /// [`Jobs::transfer`] that also notes which job refused (STR6, STR25: [`Jobs::take_refusal`]).
+    pub fn transfer_lvl(&self, from: JobId, to: JobId, pages: u64) -> Result<(), JobError> {
         self.on_hart(|h| {
             self.0
                 .ledger
                 .transfer_lvl(h, from, to, Resource::Pages, pages)
                 .map_err(|(e, at)| {
                     self.note_refusal(h, at);
-                    (e, at.map(JobId))
+                    e
                 })
         })
     }
@@ -2620,19 +2615,19 @@ impl Jobs {
         })
     }
 
-    /// [`Jobs::charge`] of pages that also says which job refused (STR6): the level a writer waits at. `None` for a refusal of the machine's commit (no job's limit: NO_MEMORY, nothing to wait for).
-    pub fn charge_pages_lvl(&self, id: JobId, n: u64) -> Result<(), (JobError, Option<JobId>)> {
+    /// [`Jobs::charge`] of pages that also notes which job refused (STR6, STR25: [`Jobs::take_refusal`]). A refusal of the machine's commit notes none (no job's limit: NO_MEMORY).
+    pub fn charge_pages_lvl(&self, id: JobId, n: u64) -> Result<(), JobError> {
         self.on_hart(|h| {
             self.0
                 .ledger
                 .charge_lvl(h, id, Resource::Pages, n)
                 .map_err(|(e, at)| {
                     self.note_refusal(h, at);
-                    (e, at.map(JobId))
+                    e
                 })?;
             if let Err(e) = self.0.machine.charge(n) {
                 self.0.ledger.credit(h, id, Resource::Pages, n);
-                return Err((e, None));
+                return Err(e);
             }
             self.0.ledger.note_charge(h);
             Ok(())

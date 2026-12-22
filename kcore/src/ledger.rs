@@ -1047,7 +1047,7 @@ impl Ledger {
         self.charge_core(hart, id, r, n).map_err(|(e, _)| e)
     }
 
-    /// [`Ledger::charge`] that also says **which job refused** (STR6: a writer refused at a level waits there for its own pages): the slot index of the lowest job on the chain whose limit the
+    /// [`Ledger::charge`] that also says **which job refused** (STR6, STR25: the level whose count is the answer's `a2`): the slot index of the lowest job on the chain whose limit the
     /// charge would pass, once the drain every refusal makes has left nothing in the cells that could have paid for it. `None` for a job that is not there.
     pub fn charge_lvl(
         &self,

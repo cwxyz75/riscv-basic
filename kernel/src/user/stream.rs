@@ -616,6 +616,8 @@ fn write_reply(
     match write_call(cell, (st, job), vec, offset) {
         Ok(n) => Ok((Some(n), None)),
         Err(Stop::Quota(a2)) => Err((Status::Quota, None, Some(a2))),
+        // (every QUOTA of the call names `a2`, 0 when no limit's count was read: the register is the caller's own argument otherwise)
+        Err(Stop::Status(Status::Quota)) => Err((Status::Quota, None, Some(0))),
         Err(Stop::Status(e)) => bad(e),
     }
 }

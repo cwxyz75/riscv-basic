@@ -2362,6 +2362,8 @@ static FP_BUF: AtomicU64 = AtomicU64::new(0);
 static FP_DONE: AtomicU32 = AtomicU32::new(0);
 static FP_STATUS: AtomicU64 = AtomicU64::new(0);
 static FP_COUNT: AtomicU64 = AtomicU64::new(0);
+/// The `a2` of the same call (STR25: every QUOTA of `stream_writev` names it, 0 unless a limit's count was read).
+static FP_A2: AtomicU64 = AtomicU64::new(0);
 
 /// One `stream_xfer` write of `FP_LEN` bytes of `FP_BUF` at `FP_OFF` on `FP_S`; the status and the count are left in `FP_STATUS` and `FP_COUNT`.
 extern "C" fn fp_writer(_: usize) -> ! {
@@ -2374,6 +2376,7 @@ extern "C" fn fp_writer(_: usize) -> ! {
     );
     FP_STATUS.store(r.status as i64 as u64, Ordering::SeqCst);
     FP_COUNT.store(r.a1 as u64, Ordering::SeqCst);
+    FP_A2.store(r.a2 as u64, Ordering::SeqCst);
     FP_DONE.store(1, Ordering::SeqCst);
     sys::thread_exit(0)
 }
@@ -3338,6 +3341,11 @@ pub fn a_refused_grant_is_no_space_at_the_write() -> Outcome {
         S::Quota.code() as i64 as u64,
         "the server's status (a1 is no count on an error)"
     );
+    ensure_eq!(
+        FP_A2.load(Ordering::SeqCst),
+        0,
+        "a QUOTA the server gave names a2 as 0, not the caller's own argument register (the record's size, 32)"
+    );
     ensure_eq!(fp_dirty(pager, v, 4)?.2.len(), 0, "the page stayed clean");
     // a grant ahead lets the next write through with no request
     ok(sys::pager_grant(pager, v, TD_PAGE, TD_PAGE), "grant ahead")?;
@@ -4051,8 +4059,7 @@ fn wd_ask(mine: u64, s: u64) -> Outcome {
     Ok(())
 }
 
-/// The next request on `ch`, which must be a `WRITEBACK` request for the VMO with `key` and the whole page (a dirty notice and a wait's request are the same message; the tests read the notice first,
-/// in `wd_dirty_a`, so that the request read after a writer was asked to write is the wait's own).
+/// The next request on `ch`, which must be a `WRITEBACK` request for the VMO with `key` and the whole page (the notice that a file went dirty, T317).
 fn wd_request(ch: u64, key: u64) -> Outcome {
     let (k, off, len, kind) = pager_request(ch)?;
     ensure_eq!(
@@ -4097,7 +4104,7 @@ fn wd_dirty_a(server: u64, w: u64) -> Result<WdSetup, Detail> {
         "the first write"
     );
     // (the notice of A's dirty page: the kernel owes one to the pager of every file that goes dirty, and the memory worker sends it, so it **is** the next request, and is read here, not guessed at with a
-    // timed look: the request that follows is the wait's own, the proof that a writer is linked and has asked. The bound of the read is only how long a missing notice is waited for before the test fails)
+    // timed look. The bound of the read is only how long a missing notice is waited for before the test fails)
     wd_request(ch, WD_KEY_A)?;
     let used = wp_pages(w)?;
     Ok(WdSetup {
@@ -4192,30 +4199,39 @@ pub fn a_write_at_the_limit_answers_at_once_and_says_if_unwritten_pages_hold_the
     Ok(())
 }
 
-/// The refusing level may be a job above the writer's: with both writers' jobs under a parent that is full, the answer is QUOTA at once and `a2` is 1 while a file's page one of them paid for is not
-/// written back (the count of the level that refused, the subtree's), though writing it back would give no room there (the page's charge goes to the server's job under the same parent); it is 0 after the
-/// write-back, when none is left.
+/// The refusing level may be a job above the writer's, and its count is the subtree's: with the writer's job and a sibling's under a parent that is full, the writer (who pays for no dirty page) is
+/// answered QUOTA at once and `a2` is 1 while a file's page the **sibling** paid for is not written back, though writing it back would give no room there (the page's charge goes to the server's job
+/// under the same parent); it is 0 after the write-back, when none is left.
+///
+/// Mutation check: read the count of the writer's own job (`Jobs::dirty_paid` of the call's job) instead of the refusing one's and the first answer is 0: the test fails.
 pub fn a_write_refused_above_the_writers_job_counts_the_pages_below_the_level() -> Outcome {
     let root = root_job()?;
     let parent = wp_job(root, 512)?;
-    let (server, w) = (wp_job(parent, 64)?, wp_job(parent, 256)?);
+    let (server, w, sibling) = (
+        wp_job(parent, 64)?,
+        wp_job(parent, 256)?,
+        wp_job(parent, 256)?,
+    );
+    // (the sibling's writer dirties A and pays a page for it)
     let WdSetup {
-        p,
-        mine,
+        p: p2,
+        mine: m2,
         pager,
         ch,
         a,
         sa,
         ..
-    } = wd_dirty_a(server, w)?;
+    } = wd_dirty_a(server, sibling)?;
     let (pager_f, ch_f, f) = wp_file(server)?;
     let sf = stream(f, ast::WRITE | ast::APPEND)?;
+    // (the writer pays for no dirty page; the parent is full from here)
+    let (p, mine) = wp_writer(w)?;
     let used = wp_pages(parent)?;
     wp_limit(parent, used)?;
     ensure_eq!(
         wd_try(mine, sf)?,
         (S::Quota.code(), 1),
-        "QUOTA at once at the parent's limit, with a page below it not written back"
+        "QUOTA at once at the parent's limit, with a page of the sibling's below it not written back"
     );
     ensure!(!request_waiting(ch, 20), "the pager was sent nothing");
     ensure_eq!(wp_writeback(pager, a)?, (1, 0), "A is written back");
@@ -4225,16 +4241,17 @@ pub fn a_write_refused_above_the_writers_job_counts_the_pages_below_the_level() 
         "no room came at the parent, and no page is left to write back"
     );
     ensure_eq!(wp_pages(parent)?, used, "nothing was charged");
-    ok(sys::process_kill(p, 3), "end the writer")?;
-    wait_ended(p, 3000)?;
+    for q in [p, p2] {
+        ok(sys::process_kill(q, 3), "end a writer")?;
+        wait_ended(q, 3000)?;
+    }
     wp_close(&[
-        p, mine, a, sa, f, sf, pager, ch, pager_f, ch_f, server, w, parent,
+        p, mine, p2, m2, a, sa, f, sf, pager, ch, pager_f, ch_f, server, w, sibling, parent,
     ]);
     Ok(())
 }
 
-/// A write that has moved bytes and is then refused at the limit returns the **short count** at once and does not wait, though pages of its own are dirty (a wait is for a write that has moved
-/// nothing: it lets go of its holds only then). The write is a chunk (64 KiB, 16 pages) and one page more; the room is the chunk's pages, so the first chunk goes and the next is refused.
+/// A write that has moved bytes and is then refused at the limit returns the **short count** at once, though pages of its own are dirty. The write is a chunk (64 KiB, 16 pages) and one page more; the room is the chunk's pages, so the first chunk goes and the next is refused.
 pub fn a_write_that_has_written_returns_the_short_count_and_does_not_wait() -> Outcome {
     let root = root_job()?;
     let (server, w) = (wp_job(root, 64)?, wp_job(root, 256)?);

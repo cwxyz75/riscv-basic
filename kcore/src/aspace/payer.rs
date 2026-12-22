@@ -302,7 +302,7 @@ impl Vmos {
             let from = self.vmo(id).ok_or(VmoError::Gone)?.payer_job(cur);
             match jobs.counters().transfer_lvl(from, actor, count) {
                 Ok(()) => done = done.saturating_add(1),
-                Err((e, _)) => {
+                Err(e) => {
                     failed = Some(Self::refusal(e));
                     break;
                 }

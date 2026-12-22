@@ -9435,7 +9435,7 @@ impl Vmos {
         // (STR6: a refusal at a job's limit is noted, for the `a2` of a stream write refused at it: `Jobs::take_refusal`)
         jobs.ledger()
             .charge_pages_lvl(job, fresh)
-            .map_err(|(e, _)| Self::refusal(e))?;
+            .map_err(Self::refusal)?;
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
             v.charge = v.charge.saturating_add(fresh);
         }
