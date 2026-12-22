@@ -1047,7 +1047,7 @@ impl Ledger {
         self.charge_core(hart, id, r, n).map_err(|(e, _)| e)
     }
 
-    /// [`Ledger::charge`] that also says **which job refused** (STR6: a writer refused at a level waits there for its own pages): the slot index of the lowest job on the chain whose limit the
+    /// [`Ledger::charge`] that also says **which job refused** (STR6, STR25: the level whose count is the answer's `a2`): the slot index of the lowest job on the chain whose limit the
     /// charge would pass, once the drain every refusal makes has left nothing in the cells that could have paid for it. `None` for a job that is not there.
     pub fn charge_lvl(
         &self,
@@ -1126,11 +1126,6 @@ impl Ledger {
 
     /// The lowest job that is `a` or above it and `b` or above it, as a slot index (STR5): `None` when either job has no chain to the root (it is gone). A walk of at most
     /// `JOB_DEPTH_MAX + 1` links up each side, so it is bounded by the depth of the tree and not by the number of jobs.
-    /// [`Ledger::common_ancestor`] of two jobs.
-    pub(crate) fn common_ancestor_of(&self, a: JobId, b: JobId) -> Option<u32> {
-        self.common_ancestor(a.index(), b.index())
-    }
-
     fn common_ancestor(&self, a: u32, b: u32) -> Option<u32> {
         let mut above = [u32::MAX; JOB_DEPTH_MAX as usize + 2];
         let mut n = 0usize;

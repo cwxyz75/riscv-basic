@@ -22,7 +22,7 @@ use falloc::Reserved;
 
 mod file;
 mod payer;
-pub use file::{FileAt, FileRec, Hold, Put, StreamRemoved, WbAsk};
+pub use file::{FileAt, FileRec, Hold, Put, StreamRemoved};
 pub use payer::REPAY_PAGES;
 
 /// Pages in a large page (a level-1 leaf of Sv39) and the block of a LARGE VMO (T318, KERNEL-V1-SPEC 4.3 as amended 2026-12-01).
@@ -2209,11 +2209,8 @@ impl VmoSlot {
 /// What is left of a VMO that is being given back in batches: its job (still held), its index and what it was charged.
 struct DyingVmo {
     job: JobId,
-    /// The index leaves paid ahead (`floor`, below 2^30: a VMO has at most 2^26 pages) with the two flags in its top bits (`DYING_CHARGED`, `DYING_DMA`): one word, so that the record stays in its size class
-    /// beside the VMO's uid (STR6: the pages a writer paid for are counted by it until they go).
+    /// The index leaves paid ahead (`floor`, below 2^30: a VMO has at most 2^26 pages) with the two flags in its top bits (`DYING_CHARGED`, `DYING_DMA`): one word.
     floor_flags: u32,
-    /// The VMO's uid.
-    uid: u64,
     committed: PageMap,
     /// The pages still charged for it (the frames' credits as they go, the rest when the last goes).
     charge: u64,
@@ -3606,20 +3603,15 @@ impl Vmos {
         slot_i: usize,
         (charge, floor): (u64, u64),
     ) {
-        let uid = self
-            .slots
-            .get(slot_i)
-            .and_then(|s| s.vmo.as_ref())
-            .map_or(0, |v| v.uid);
         let mut committed = self.take_index(slot_i);
         // (STR5: the pages a writer paid for go back to the writer, and the blocks that recorded them with their bytes; the VMO's own job gets back the rest)
         let mut elsewhere = 0u64;
         {
             let l = jobs.ledger();
-            let mut run = payer::DirtyRun::ending();
+            let mut run = payer::DirtyRun::new();
             committed.drain_payers(
                 |who| {
-                    run.give(l, who, uid);
+                    run.give(l, who);
                     elsewhere = elsewhere.saturating_add(1);
                 },
                 |owner| payer::give_up_block(l, owner),
@@ -9000,7 +8992,6 @@ impl Vmos {
         dma: bool,
         (charge, floor): (u64, u64),
     ) {
-        let uid = self.slots[slot_i].vmo.as_ref().map_or(0, |v| v.uid);
         let committed = self.take_index(slot_i);
         let head = self.dying_head;
         let slot = &mut self.slots[slot_i];
@@ -9012,7 +9003,6 @@ impl Vmos {
         slot.dying = Some(DyingVmo {
             job,
             floor_flags: flags,
-            uid,
             committed,
             charge,
         });
@@ -9051,7 +9041,7 @@ impl Vmos {
         // (the ledger first, T311: the frames go back while it is held, so the audit, which takes it, does not see them gone from the leaf while
         // the family still counts them; a DMA VMO's are counted as DMA, not as the family's published frames, until the section's end)
         let _ = jobs.ledger();
-        let (freed, elsewhere) = Self::drain_pages(&mut d.committed, (mm, jobs), (budget, d.uid));
+        let (freed, elsewhere) = Self::drain_pages(&mut d.committed, (mm, jobs), budget);
         // (the charge goes back as the frames do, so that the machine cannot commit what is still held; a hidden node, which holds the source's frames
         // and is charged nothing, credits none; whatever of the charge no frame was held for goes with the last)
         let now = freed.min(d.charge);
@@ -9099,17 +9089,16 @@ impl Vmos {
     fn drain_pages<M: PhysMem>(
         committed: &mut crate::pagemap::PageMap,
         (mm, jobs): (&mut Mm<M>, &mut dyn JobsAt),
-        (budget, uid): (usize, u64),
+        budget: usize,
     ) -> (u64, u64) {
         let (mut n, mut freed, mut elsewhere) = (0usize, 0u64, 0u64);
-        let mut run = payer::DirtyRun::ending();
+        let mut run = payer::DirtyRun::new();
         while n < budget {
             let Some((pg, _)) = committed.next_entry_at_or_after(0) else {
                 break;
             };
             // (STR5: a page a writer pays for is credited to the writer first)
-            elsewhere =
-                elsewhere.saturating_add(payer::drain_unpay(committed, jobs, (pg, uid), &mut run));
+            elsewhere = elsewhere.saturating_add(payer::drain_unpay(committed, jobs, pg, &mut run));
             match committed.clear(pg) {
                 Entry::Frame(pfn) => {
                     let dropped = mm.db.dec(pfn);
@@ -9443,10 +9432,10 @@ impl Vmos {
         if fresh == 0 {
             return Ok((0, job));
         }
-        // (STR6: a refusal at a job's limit is noted for the wait of a stream write: `Jobs::take_refusal`)
+        // (STR6: a refusal at a job's limit is noted, for the `a2` of a stream write refused at it: `Jobs::take_refusal`)
         jobs.ledger()
             .charge_pages_lvl(job, fresh)
-            .map_err(|(e, _)| Self::refusal(e))?;
+            .map_err(Self::refusal)?;
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
             v.charge = v.charge.saturating_add(fresh);
         }

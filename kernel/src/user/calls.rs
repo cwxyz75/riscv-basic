@@ -49,7 +49,6 @@ fn mem_pager_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Reply 
         nr::PAGER_SUPPLY => pager_supply_call(cx, a),
         nr::PAGER_FAIL => pager_fail_call(cx, a, 0),
         nr::PAGER_FAIL_GRANT => pager_fail_call(cx, a, abi::pager::GRANT),
-        nr::PAGER_FAIL_WRITEBACK => pager_fail_call(cx, a, abi::pager::WRITEBACK),
         nr::PAGER_ATTACH_GRANTS | nr::PAGER_REVOKE => pager_grant_word_call(cx, n, a),
         nr::PAGER_GRANT => pager_grant_call(cx, a),
         nr::SWAP_ATTACH => swap_attach_call(cx, a),
@@ -2167,18 +2166,14 @@ pub(super) fn vmo_seal_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply 
 /// `pager_writeback_done(pager, vmo, offset, length) -> pages, unpaid` (T317, STR5), with no `OBJ0` (OMM3).
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 pub(super) fn pager_writeback_done_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
-    let (n, unpaid, e) = call_section(cx, (false, Sp::None), |c| {
+    let (n, unpaid) = call_section(cx, (false, Sp::None), |c| {
         let ksys::CallCtx {
             objs, handles, mem, ..
         } = c;
         let caller = pager_caller(objs, *handles)?;
-        ksys::pager::pager_writeback_done_end(caller, &mut **mem, a)
+        ksys::pager::pager_writeback_done_in(caller, &mut **mem, a)
     })
     .map_err(|e| (e, None, None))?;
-    if n > 0 {
-        // (STR6: the writers that asked for this VMO's write-back look again, and ask again for what is still dirty: a request is answered once)
-        end_grant_waits(&e);
-    }
     Ok((Some(n), Some(unpaid)))
 }
 
@@ -2281,10 +2276,6 @@ pub(super) fn pager_writeback_fail_call(cx: &mut super::call::CallCx, a: [u64; 6
     })
     .map_err(|e| (e, None, None))?;
     end_grant_waits(&e);
-    if n > 0 {
-        // (STR6: pages are dirty again: the writers that waited for them to be written back look again and ask again)
-        end_grant_waits(&ksys::pager::writeback_waits_ending(&e));
-    }
     Ok((Some(n), None))
 }
 

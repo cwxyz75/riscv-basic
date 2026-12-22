@@ -1267,3 +1267,17 @@ It changes section 3.6. OD432 corrects OD391: signals need this one kernel chang
 6. **Invariants.** No thread runs user code while either count is above 0. A thread with only the AT_USER count above 0 is never parked inside a call. STOPPED_AT_USER is raised only while the thread is stopped at its return. No wait here has a deadline: a stop ends by `thread_resume`, an interrupt, the end of a fault, or the thread's end.
 
 7. **Checked by** (section 8): a reference model of the two counts under random suspends, resumes, interrupts, waits and wakes; the schedule explorers on a suspend, an interrupt and a wake that race at the head of a wait.
+
+## Amendment 2026-12-21 (eighth): a call never waits for room (OD451) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-21** ("Approve the drafts"), on the text in `docs/records/spec-drafts-2026-12-21-waits.md` (OD452). The approval covers that text and no other. An agent may not amend a spec without it.
+
+It changes the amendment of 2026-12-20 (streams).
+
+1. **Item 6, third bullet**, "A writer whose job, or a job above it, is at its limit waits for dirty pages charged below that limit to be written back, whichever file they belong to; one that has already written something ends short instead. With none, the write fails
+   with QUOTA. The wait also ends when the last of them is gone by any path, and when they cannot be written back.", becomes: "A writer whose job, or a job above it, is at its limit is refused with QUOTA at once; one that has already written something ends short. The answer
+   says whether pages of files that are not written back yet are charged below that limit, so that the writer can ask for them to be written. The kernel waits for nothing."
+2. **Item 5** gains: "A write gets leave for the whole of what it writes before it writes any of it, or for as much as the pager allows at once. A transfer holds nothing while it waits for a pager, for leave or for a page. A request says whether a fault or a call made it. A
+   pager never makes a call wait for room: it answers a call's request for leave at once, with all of it, a part from the start or a refusal. It may leave a fault's while it makes room."
+3. **Item 2**, "Those that wait are served in order", becomes: "Those that wait for their turn are served in order; a write that has to wait for the file server gives up its turn first". An append that is granted whole is still one piece. One that is granted in part
+   ends short, and is one piece as far as it went.

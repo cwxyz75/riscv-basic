@@ -24,44 +24,25 @@ fn job_of(entry: u32) -> JobId {
 }
 
 /// The pages of one writer's that a step gives back in a row (STR6): each page's charge is credited at once, and the count of dirty pages the writer pays for ([`Jobs::dirty_sub`]: its chain's
-/// atomics and the wake of a writer waiting) and the use of the job each page held are settled together, once for the run, **after** the credits and **before** the uses are given back (the job is
-/// alive while a page holds one). A run is the same writer and the same VMO; another one settles the run before it.
+/// atomics) and the use of the job each page held are settled together, once for the run, **after** the credits and **before** the uses are given back (the job is alive while a page holds
+/// one). A run is the same writer; another one settles the run before it.
 pub(super) struct DirtyRun {
-    /// The pages are those of a VMO that ends: every writer waiting is woken (`Jobs::dirty_sub_ending`).
-    ending: bool,
     entry: u32,
-    uid: u64,
     n: u64,
 }
 
 impl DirtyRun {
     pub(super) const fn new() -> DirtyRun {
-        DirtyRun {
-            ending: false,
-            entry: 0,
-            uid: 0,
-            n: 0,
-        }
+        DirtyRun { entry: 0, n: 0 }
     }
 
-    /// A run of the pages of a VMO that ends.
-    pub(super) const fn ending() -> DirtyRun {
-        DirtyRun {
-            ending: true,
-            entry: 0,
-            uid: 0,
-            n: 0,
-        }
-    }
-
-    /// A page of VMO `uid` that the writer `entry` (index plus one) paid for goes: its charge is credited to the writer now.
-    pub(super) fn give(&mut self, l: &Jobs, entry: u32, uid: u64) {
-        if self.n > 0 && (self.entry != entry || self.uid != uid) {
+    /// A page that the writer `entry` (index plus one) paid for goes: its charge is credited to the writer now.
+    pub(super) fn give(&mut self, l: &Jobs, entry: u32) {
+        if self.n > 0 && self.entry != entry {
             self.settle(l);
         }
         l.credit(job_of(entry), Resource::Pages, 1);
         self.entry = entry;
-        self.uid = uid;
         self.n = self.n.saturating_add(1);
     }
 
@@ -72,11 +53,7 @@ impl DirtyRun {
             return;
         }
         let j = job_of(self.entry);
-        if self.ending {
-            l.dirty_sub_ending(j, self.uid, n);
-        } else {
-            l.dirty_sub(j, self.uid, n);
-        }
+        l.dirty_sub(j, n);
         for _ in 0..n {
             l.release(j);
         }
@@ -96,9 +73,9 @@ pub(super) fn give_up_block(l: &Jobs, owner: u32) {
     l.release(j);
 }
 
-/// Give back what `PageMap::take_payer` took: the page's charge (into the step's run of the writer's pages, `uid` the VMO's), and the block's when the page held its last entry.
-pub(super) fn give_up_taken(l: &Jobs, run: &mut DirtyRun, u: Unpaid, uid: u64) {
-    run.give(l, u.payer, uid);
+/// Give back what `PageMap::take_payer` took: the page's charge (into the step's run of the writer's pages), and the block's when the page held its last entry.
+pub(super) fn give_up_taken(l: &Jobs, run: &mut DirtyRun, u: Unpaid) {
+    run.give(l, u.payer);
     if let Some(owner) = u.owner {
         give_up_block(l, owner);
     }
@@ -109,12 +86,12 @@ pub(super) fn give_up_taken(l: &Jobs, run: &mut DirtyRun, u: Unpaid, uid: u64) {
 pub(super) fn drain_unpay(
     committed: &mut crate::pagemap::PageMap,
     jobs: &mut dyn JobsAt,
-    (page, uid): (u64, u64),
+    page: u64,
     run: &mut DirtyRun,
 ) -> u64 {
     match committed.take_payer(page) {
         Some(u) => {
-            give_up_taken(jobs.ledger(), run, u, uid);
+            give_up_taken(jobs.ledger(), run, u);
             1
         }
         None => 0,
@@ -130,7 +107,7 @@ impl Vmo {
             return;
         }
         if let Some(u) = self.committed.take_payer(page) {
-            give_up_taken(jobs.ledger(), run, u, self.uid);
+            give_up_taken(jobs.ledger(), run, u);
             // (a step takes at most `RANGE_STEP` pages, so the count is far below the field's range, see the assertion below)
             self.holder.elsewhere = self.holder.elsewhere.saturating_add(1);
         }
@@ -207,45 +184,23 @@ impl Vmos {
             return Ok(());
         };
         let own = v.job == actor;
-        let uid = v.uid;
         let (moves, fresh) = Self::plan_moves(v, (plan, first, n), v.payer_entry(actor))?;
         if moves.is_empty() && !fresh {
             return Ok(());
         }
-        // (the blocks first: a refusal of one leaves no move to undo; STR6: and the writer's entry for this VMO, which the pages recorded below are counted under)
+        // (the blocks first: a refusal of one leaves no move to undo)
         if !own {
-            self.pay_prepare(jobs, id, (plan, first, n), (actor, uid))?;
+            if let Err(e) = self.pay_blocks(jobs, id, (plan, first, n), actor) {
+                self.drop_empty_blocks(jobs, id, (first, n));
+                return Err(e);
+            }
         }
         let done = self.pay_moves(jobs, id, &moves, actor);
         if done.is_ok() && fresh && !own {
             self.pay_fresh(jobs, id, (plan, first, n), actor);
         }
         self.drop_empty_blocks(jobs, id, (first, n));
-        if done.is_err() && !own {
-            // (a refused move that recorded nothing leaves the entry with no pages: it goes)
-            jobs.counters().dirty_detach(actor, uid);
-        }
         done
-    }
-
-    /// The writer's entry for the VMO (STR6: the one step of the count that can be refused, with nothing changed) and the blocks the pages it pays for need; both given back on a refusal. A frame of its own (KT13).
-    #[inline(never)]
-    fn pay_prepare(
-        &mut self,
-        jobs: &mut dyn JobsAt,
-        id: u64,
-        (plan, first, n): (Option<&[Planned]>, u64, usize),
-        (actor, uid): (JobId, u64),
-    ) -> Result<(), VmoError> {
-        jobs.counters()
-            .dirty_attach(actor, uid, id)
-            .map_err(Self::refusal)?;
-        if let Err(e) = self.pay_blocks(jobs, id, (plan, first, n), actor) {
-            self.drop_empty_blocks(jobs, id, (first, n));
-            jobs.counters().dirty_detach(actor, uid);
-            return Err(e);
-        }
-        Ok(())
     }
 
     /// The runs of clean pages that move to the writer whose entry is `to`, and whether the write makes pages the writer pays for (nothing changed).
@@ -347,7 +302,7 @@ impl Vmos {
             let from = self.vmo(id).ok_or(VmoError::Gone)?.payer_job(cur);
             match jobs.counters().transfer_lvl(from, actor, count) {
                 Ok(()) => done = done.saturating_add(1),
-                Err((e, _)) => {
+                Err(e) => {
                     failed = Some(Self::refusal(e));
                     break;
                 }
@@ -379,20 +334,17 @@ impl Vmos {
         moves: &[Move],
         actor: JobId,
     ) -> Result<(), VmoError> {
-        let (to, uid) = {
-            let v = self.vmo(id).ok_or(VmoError::Gone)?;
-            (v.payer_entry(actor), v.uid)
-        };
+        let to = self.vmo(id).ok_or(VmoError::Gone)?.payer_entry(actor);
         for &(cur, page, count) in moves {
             let from = self.vmo(id).ok_or(VmoError::Gone)?.payer_job(cur);
             let mut v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
             let l = jobs.counters();
             // (STR6: the writers' counts move with the run: the new payer's rises, the old one's falls (before the uses its pages held are given back below))
             if to != 0 {
-                l.dirty_add(actor, uid, count);
+                l.dirty_add(actor, count);
             }
             if cur != 0 {
-                l.dirty_sub_to(from, uid, count, Some(actor));
+                l.dirty_sub(from, count);
             }
             for p in page..page.saturating_add(count) {
                 if to != 0 {
@@ -423,7 +375,6 @@ impl Vmos {
     ) {
         let to = actor.index().saturating_add(1);
         let mut recorded = 0u64;
-        let mut uid = 0u64;
         for i in 0..n {
             let page = first.saturating_add(i as u64);
             if !self
@@ -435,12 +386,11 @@ impl Vmos {
             if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
                 jobs.counters().retain(actor);
                 v.committed.set_payer(page, to);
-                uid = v.uid;
                 recorded = recorded.saturating_add(1);
             }
         }
         // (STR6: the pages the write made are counted as the writer's, once)
-        jobs.counters().dirty_add(actor, uid, recorded);
+        jobs.counters().dirty_add(actor, recorded);
     }
 
     /// The empty blocks of the leaves of `first .. first + n` are given back (a block made for pages that did not move after all).
@@ -482,7 +432,7 @@ impl Vmos {
         if count > REPAY_PAGES {
             return Err(VmoError::OutOfRange);
         }
-        let (job, uid) = (v.job, v.uid);
+        let job = v.job;
         let (mut at, mut unpaid) = (first, 0u64);
         loop {
             let Some((page, who, run)) = self.vmo(id).and_then(|v| Self::repay_run(v, at, end))
@@ -503,8 +453,8 @@ impl Vmos {
                 }
             }
             unpaid = unpaid.saturating_add(run.saturating_sub(ok));
-            // (STR6: the writer's count falls by the pages that went back, and a writer waiting for them is owed a wake, before the uses those pages held are given back)
-            jobs.counters().dirty_sub_to(from, uid, ok, Some(job));
+            // (STR6: the writer's count falls by the pages that went back, before the uses those pages held are given back)
+            jobs.counters().dirty_sub(from, ok);
             for p in page..page.saturating_add(ok) {
                 self.repaid(jobs, id, p, from);
             }
