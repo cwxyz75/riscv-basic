@@ -88,6 +88,46 @@ fn cut(sizes: &[usize]) -> usize {
     best
 }
 
+/// The most a node's block can hold of children (an internal node's entries are at least `2 + PTR_LEN` bytes: the first has no bound, the rest at least one byte). The tree's fan-out for [`meta_blocks`].
+pub const FANOUT: u64 = (CAP / (2 + crate::node::PTR_LEN + 1)) as u64;
+
+/// The longest entry a writeback adds to a leaf: an extent (17-byte key, 32-byte value), an inode (9, 40), the counters (1, 24), the built-in indexes' keys (a few tens of bytes, no value).
+pub const ENTRY_MAX: u64 = 4 + 40 + 40;
+
+/// A leaf that a split made holds at least `CAP / 2 - (the largest entry a key may have)` bytes, and so has room for at least this many more entries of `ENTRY_MAX` before it splits again
+/// (`(CAP / 2 - (4 + MAX_KEY + MAX_VALUE)) / ENTRY_MAX`, rounded down; the existing entries may be as large as the format allows, the added ones are not).
+pub const LEAF_SPLIT_EVERY: u64 =
+    (CAP as u64 / 2 - (4 + MAX_KEY as u64 + MAX_VALUE as u64)) / ENTRY_MAX;
+
+/// The same for an internal node: a node that a split made has room for at least this many more children (the bounds in it may be as long as `MAX_KEY`).
+pub const PARENT_SPLIT_EVERY: u64 = (CAP as u64 / 2
+    - (2 + crate::node::PTR_LEN as u64 + MAX_KEY as u64))
+    / (2 + crate::node::PTR_LEN as u64 + 40);
+
+/// The most blocks a transaction that changes `keys` keys of a tree `depth` levels deep (a lone leaf is 1) writes, **net of nothing**: every node it writes counts, and a node it writes twice
+/// counts once (the first is freed at once, `Pool::retire`; the peak is the surviving nodes plus two). It is the cost a writeback reserves for its metadata (STR10), so that it never meets a
+/// full disk: the data blocks of a run are counted by the caller.
+///
+/// *The bound:* each key changes one leaf, and the keys of one call may all be in different leaves, so the leaf level writes at most `keys` leaves for the keys plus one leaf for each
+/// `LEAF_SPLIT_EVERY` entries that split a leaf, and one more. A level `r` from the root has at most `FANOUT^r` nodes, and at most `keys` of them are on a changed path; each leaf
+/// created by a split adds a child to its parent, which splits at most once for each `PARENT_SPLIT_EVERY` of them, and once more. The root may split
+/// once more (the tree grows a level: `+1`), which the depth the caller gives (`depth`, from `Tree::depth`) does not count. The transient peak adds two. Proven by the model test
+/// `random_writeback_under_a_full_reservation_never_meets_no_space` (`doofs/tests/space.rs`): it never reaches the bound on a real tree, and a bound that left a term out would be met.
+pub fn meta_blocks(keys: u64, depth: u64) -> u64 {
+    let depth = depth.max(1);
+    let new_leaves = keys / LEAF_SPLIT_EVERY + 1;
+    // (the leaf level: every changed leaf, and the leaves a split makes)
+    let mut total = keys + new_leaves;
+    // (the levels above it: the nodes on a changed path, and the splits that the new children cause)
+    let mut nodes_at = 1u64;
+    for _ in 0..depth - 1 {
+        total += nodes_at.min(keys) + 1 + new_leaves / PARENT_SPLIT_EVERY + 1;
+        nodes_at = nodes_at.saturating_mul(FANOUT);
+    }
+    // (the root splits once more, the tree grows a level; two nodes alive at once while a path is rewritten)
+    total + 1 + 2
+}
+
 impl Default for Tree {
     fn default() -> Self {
         Self::new()
@@ -111,6 +151,14 @@ impl Tree {
 
     pub fn root(&self) -> Option<Ptr> {
         self.root
+    }
+
+    /// How many levels the tree has (an empty tree and a lone leaf: 1). One read of the root.
+    pub fn depth<D: Device>(&self, pool: &mut Pool<D>) -> Result<u64, TreeError> {
+        match self.root {
+            None => Ok(1),
+            Some(r) => Ok(u64::from(pool.read_node(&r)?.level()) + 1),
+        }
     }
 
     /// Close the open generation: the tree as it is now is the snapshot, retained until `release`.

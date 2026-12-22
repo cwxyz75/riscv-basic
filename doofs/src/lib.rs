@@ -47,6 +47,18 @@ const NODE_OVERHEAD: usize = 96;
 /// Blocks kept back from ordinary writes so that unlink, shrink and release still work on a full volume.
 pub const RESERVE: u64 = 64;
 
+/// The keys a writeback run changes besides its extents: the inode, the built-in size and mtime index keys of it (two removed and two put) and the counters.
+pub const RUN_OTHER_KEYS: u64 = 6;
+
+/// What a run of `pages` pages costs to write back in a tree `depth` levels deep: the data blocks and the metadata (`fsfmt::tree::meta_blocks`; one level more than the tree has, since the tree
+/// may grow one during the run). This is what a grant reserves for the pages (STR10).
+pub fn run_cost(pages: u64, depth: u64) -> u64 {
+    pages.saturating_add(fsfmt::tree::meta_blocks(
+        pages.saturating_add(RUN_OTHER_KEYS),
+        depth.saturating_add(1),
+    ))
+}
+
 /// The bytes of one record of a link target or an attribute value: a tree record stays half a node (OD410 (2)).
 pub const PART: usize = 1024;
 
@@ -1082,6 +1094,44 @@ impl<D: Device> Fs<D> {
             fs.counters.bytes += grow;
             Ok(data.len())
         })
+    }
+
+    /// Reserve the blocks to write back `pages` pages (`run_cost` at the tree's depth) so that the writeback never meets a full disk (STR10): `NoSpace` now, at the grant, or the blocks are
+    /// promised and no ordinary write can take them. Returns the cost, which the caller keeps for `write_run` and gives back with `unreserve` whatever it did not spend.
+    pub fn reserve_run(&mut self, pages: u64) -> R<u64> {
+        let depth = self.vol.tree.depth(&mut self.vol.pool)?;
+        let cost = run_cost(pages, depth);
+        self.vol.pool.reserve_blocks(cost)?;
+        Ok(cost)
+    }
+
+    /// Give back `blocks` reserved blocks not spent.
+    pub fn unreserve(&mut self, blocks: u64) {
+        self.vol.pool.unreserve_blocks(blocks);
+    }
+
+    /// Blocks promised and not yet spent (for the tests, and for the status the server keeps).
+    pub fn reserved(&self) -> u64 {
+        self.vol.pool.reserved()
+    }
+
+    /// `write` as a writeback run does it: one transaction, whose blocks come from `reserved` blocks the caller holds (`reserve_run`). Returns the bytes written and the reserved blocks the
+    /// transaction did not spend (the caller gives them back, or keeps them for the next run); on an error nothing was spent and all of them are returned in the second field of the error's
+    /// pair, which is why the pair is `Err((error, unspent))`.
+    pub fn write_run(
+        &mut self,
+        id: NodeId,
+        offset: u64,
+        data: &[u8],
+        reserved: u64,
+    ) -> Result<(usize, u64), (FsError, u64)> {
+        self.vol.pool.begin_draw(reserved);
+        let r = self.write(id, offset, data);
+        let unspent = self.vol.pool.end_draw();
+        match r {
+            Ok(n) => Ok((n, unspent)),
+            Err(e) => Err((e, unspent)),
+        }
     }
 
     /// Replace `data.len()` bytes at `o` of block `b` (read-modify-write into a fresh block).

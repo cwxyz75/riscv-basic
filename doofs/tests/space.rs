@@ -204,3 +204,191 @@ fn a_volumes_ceilings_come_from_the_volume() {
     let mut f = Fs::open(mount(d).unwrap(), s).unwrap();
     f.create_file(0, b"a").unwrap();
 }
+
+// ------------------------------------------------------------------------------------------------------------------------------
+// STR10: blocks are reserved before a page goes dirty, so that writeback never meets a full disk (`Fs::reserve_run`, `Fs::write_run`, `fsfmt::tree::meta_blocks`).
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+/// Write the scratch file until the ordinary path says the volume is full, and make that durable: what is left is what was promised and what is kept for deleting.
+fn fill_ordinary(f: &mut Fs<MemDevice>, scratch: u64, at: &mut u64) {
+    let chunk = vec![0x5Au8; 4096];
+    loop {
+        match f.write(scratch, *at, &chunk) {
+            Ok(_) => *at += 4096,
+            Err(FsError::NoSpace) => break,
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+}
+
+#[test]
+fn random_writeback_under_a_full_reservation_never_meets_no_space() {
+    for seed in [
+        0x9E37_79B9_7F4A_7C15u64,
+        0xD1B5_4A32_D192_ED03,
+        0x2545_F491_4F6C_DD1D,
+    ] {
+        let mut rng = Rng(seed);
+        let mut f = fs(1200);
+        let files: Vec<u64> = (0..8)
+            .map(|i| f.create_file(0, format!("f{i}").as_bytes()).unwrap())
+            .collect();
+        let mut total_runs = 0;
+        for round in 0..6 {
+            let name = format!("scratch{round}");
+            let scratch = f.create_file(0, name.as_bytes()).unwrap();
+            let mut scratch_at = 0u64;
+            // 1. promise runs (what a grant does), as many as the volume will promise
+            let mut runs: Vec<(u64, u64, u64, u64)> = vec![]; // (file, first page, pages, reserved blocks)
+            loop {
+                let (file, first, pages) = (
+                    files[rng.below(files.len() as u64) as usize],
+                    rng.below(300),
+                    1 + rng.below(64),
+                );
+                match f.reserve_run(pages) {
+                    Ok(cost) => runs.push((file, first, pages, cost)),
+                    Err(FsError::NoSpace) => break,
+                    Err(e) => panic!("{e:?}"),
+                }
+            }
+            assert!(
+                runs.len() >= 2,
+                "seed {seed:#x} round {round}: the volume promised {} runs",
+                runs.len()
+            );
+            // 2. everything else is taken by ordinary writes: nothing promised may be taken (the volume is full for them)
+            fill_ordinary(&mut f, scratch, &mut scratch_at);
+            f.commit().unwrap();
+            // 3. the runs are written back, in another order, on the full volume: none meets NoSpace
+            while !runs.is_empty() {
+                let (file, first, pages, cost) =
+                    runs.swap_remove(rng.below(runs.len() as u64) as usize);
+                let data: Vec<u8> = (0..pages * 4096).map(|i| (i ^ pages) as u8).collect();
+                match f.write_run(file, first * 4096, &data, cost) {
+                    Ok((n, unspent)) => {
+                        assert_eq!(n, data.len());
+                        assert!(unspent <= cost);
+                        f.unreserve(unspent);
+                        total_runs += 1;
+                    }
+                    Err((e, _)) => panic!(
+                        "seed {seed:#x} round {round}: a run of {pages} pages with {cost} blocks reserved met {e:?}"
+                    ),
+                }
+            }
+            assert_eq!(f.reserved(), 0, "every reservation was spent or given back");
+            // 4. delete the scratch file and cut one file, so that the next round starts on another shape of tree
+            f.unlink(0, name.as_bytes()).unwrap();
+            f.commit().unwrap();
+            let victim = files[rng.below(files.len() as u64) as usize];
+            f.set_size(victim, rng.below(40) * 4096).unwrap();
+            f.commit().unwrap();
+        }
+        assert!(total_runs > 12, "{total_runs} runs");
+        let mut vol = f.into_volume();
+        verify_all(&mut vol.pool, vol.last.root, vol.last.gen).unwrap();
+        let rep = check(&mut vol.into_device());
+        assert!(rep.problems.is_empty(), "{:?}", rep.problems);
+    }
+}
+
+#[test]
+fn an_ordinary_write_cannot_take_a_promised_block_and_a_promise_is_given_back_once() {
+    let mut f = fs(400);
+    let a = f.create_file(0, b"a").unwrap();
+    let b = f.create_file(0, b"b").unwrap();
+    let mut at = 0u64;
+    // a run is promised; the ordinary writes then fill the volume and stop short of the promise
+    let cost = f.reserve_run(16).unwrap();
+    assert_eq!(f.reserved(), cost);
+    fill_ordinary(&mut f, b, &mut at);
+    let free_after_fill = f.vol.pool.available();
+    assert!(
+        free_after_fill >= cost,
+        "the promised blocks are still there: {free_after_fill} < {cost}"
+    );
+    // the run is written with what was promised and gives back what it did not spend, once
+    let data = vec![7u8; 16 * 4096];
+    let (n, unspent) = f.write_run(a, 0, &data, cost).unwrap();
+    assert_eq!(n, data.len());
+    assert!(unspent > 0, "the bound is not tight: some of it is left");
+    f.unreserve(unspent);
+    assert_eq!(f.reserved(), 0);
+    // what was given back can be used by ordinary writes again: no more and no less than the blocks free now (less the reserve kept for deleting)
+    let before = f.vol.pool.available();
+    let mut extra = 0;
+    while f.write(b, at, &[1u8; 4096]).is_ok() {
+        at += 4096;
+        extra += 1;
+    }
+    assert!(extra > 0 && extra <= before, "{extra} blocks of {before}");
+    assert_eq!(f.write(b, at, &[1u8; 4096]), Err(FsError::NoSpace));
+}
+
+#[test]
+fn a_run_that_fails_spends_nothing_and_gives_all_of_its_blocks_back() {
+    let mut f = fs(400);
+    let a = f.create_file(0, b"a").unwrap();
+    let cost = f.reserve_run(8).unwrap();
+    // a write that cannot be done (past the file size limit of the volume's ceilings): nothing is spent
+    let r = f.write_run(a, u64::MAX / 2, &[1u8; 4096], cost);
+    let (e, unspent) = r.unwrap_err();
+    assert!(matches!(e, FsError::Fs(_)), "{e:?}");
+    assert_eq!(unspent, cost.min(f.reserved()));
+    f.unreserve(unspent);
+    assert_eq!(f.reserved(), 0);
+}
+
+#[test]
+fn the_cost_of_a_run_grows_with_the_pages_and_with_the_depth_and_covers_what_the_tree_writes() {
+    use fsfmt::tree::meta_blocks;
+    // (a pure function: monotone in both, and never below one path)
+    for depth in 1..6u64 {
+        let mut last = 0;
+        for keys in 1..200u64 {
+            let m = meta_blocks(keys, depth);
+            assert!(m >= last && m >= depth, "keys {keys} depth {depth}: {m}");
+            last = m;
+        }
+        assert!(meta_blocks(10, depth + 1) > meta_blocks(10, depth));
+    }
+    // (and it covers a real write: the blocks a run takes, measured on a tree that has grown a few levels, are at most its cost)
+    let mut f = fs(4000);
+    let files: Vec<u64> = (0..40)
+        .map(|i| f.create_file(0, format!("file-{i:03}").as_bytes()).unwrap())
+        .collect();
+    let mut worst = 0.0f64;
+    for (i, &file) in files.iter().enumerate() {
+        for first in [0u64, 7, 90] {
+            let pages = 1 + (i as u64 * 5 + first) % 40;
+            let cost = f.reserve_run(pages).unwrap();
+            let used_before = f.vol.pool.available();
+            let (_, unspent) = f
+                .write_run(file, first * 4096, &vec![3u8; pages as usize * 4096], cost)
+                .unwrap();
+            f.unreserve(unspent);
+            let spent = cost - unspent;
+            assert!(spent <= cost);
+            // (the volume's free blocks fell by what was spent, and the blocks freed in the transaction came back)
+            assert!(used_before >= f.vol.pool.available());
+            worst = worst.max(spent as f64 / cost as f64);
+        }
+    }
+    assert!(
+        worst < 1.0,
+        "the bound is never reached on a real tree: {worst}"
+    );
+}
