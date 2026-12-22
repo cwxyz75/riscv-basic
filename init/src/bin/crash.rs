@@ -490,7 +490,18 @@ pub fn app_main() -> i32 {
             }
             let me = rt::sys::process_self().a1 as u64;
             const BASE: usize = 0x560_0000;
-            if rt::sys::process_map(me, h[0], BASE as u64, 0, 16 * 4096, 3).status != 0 {
+            // (STR21: the VMO is a pager's, and this reader means to wait for the pager)
+            if rt::sys::process_map(
+                me,
+                h[0],
+                BASE as u64,
+                0,
+                16 * 4096,
+                3 | rt::abi::map_flags::MAY_WAIT,
+            )
+            .status
+                != 0
+            {
                 return -2;
             }
             // SAFETY: the 16 pages are mapped read-write in this process; the read waits for the pager to supply page 3.
@@ -3176,7 +3187,8 @@ fn futex_peer() -> i32 {
         return 1;
     }
     let v = got[0];
-    // (STR20: what a client is handed is a File, which shows its content's length: the pages that hold it are mapped, at least one)
+    // (STR20: what is handed here may be a File, which shows its content's length: the pages that hold it are mapped, at least one. STR21: the sender's flags byte is the mapping's
+    // flags, and carries `MAY_WAIT` when it sends a File or a pager's VMO: this program does not decide that by itself)
     let size = (rt::sys::bytes_held(v).a1 as u64).div_ceil(4096).max(1) * 4096;
     let me = rt::sys::process_self().a1 as u64;
     let m = rt::sys::process_map_anywhere(me, v, 0, size, u64::from(b[0]));
@@ -3383,10 +3395,12 @@ fn file_mapper() -> i32 {
     let size = (rt::sys::bytes_held(v).a1 as u64).div_ceil(4096).max(1) * 4096;
     let me = rt::sys::process_self().a1 as u64;
     let mut writable = 1u8;
-    let mut m = rt::sys::process_map_anywhere(me, v, 0, size, 3);
+    // (STR21: a File is mapped by a caller that asks for a mapping whose touch may wait for the file's server)
+    let wait = rt::abi::map_flags::MAY_WAIT;
+    let mut m = rt::sys::process_map_anywhere(me, v, 0, size, 3 | wait);
     if m.status != 0 {
         writable = 0;
-        m = rt::sys::process_map_anywhere(me, v, 0, size, 1);
+        m = rt::sys::process_map_anywhere(me, v, 0, size, 1 | wait);
     }
     if m.status != 0 {
         return 2;

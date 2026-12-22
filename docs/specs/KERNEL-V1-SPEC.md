@@ -1306,6 +1306,17 @@ It adds to sections 3.5, 4.3 and 4.4, and replaces the sentences it names.
      becomes "File".
    - The amendment of 2026-12-19 (the code-creation policy): "PRIVATE child" includes a private copy.
 
+## Amendment 2026-12-21 (second): a wait on another program is asked for (OD445) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-21** ("Approve the drafts"), on the text in `docs/records/spec-drafts-2026-12-21.md` (OD447). The approval covers that text and no other. An agent may not amend a spec without it.
+
+It adds to sections 3.5 and 4.4, and to item 5 of the amendment of 2026-12-01 that settled OD234 ("A stranger may map a pager's VMO and a read-only child").
+
+1. `process_map` of a File, or of a VMO a user pager supplies, is refused with NOT_SUPPORTED unless the caller passes **MAY_WAIT**.
+2. It is decided at the call. A mapping that was made stays, and its faults ask nothing. The system's own swap is not a user pager.
+3. A stranger may map a File over a pager's VMO that is not fully supplied, with MAY_WAIT. A read-only child of ordinary memory is as before.
+4. `object_get_info` says what a VMO is: whether a pager supplies it, and each property fixed when it was made that changes how a call on it answers.
+
 ## Amendment 2026-12-21 (fifth): a snapshot of a private copy of a file (OD446) — **user-approved**
 
 **This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-21** ("Approve the drafts"), on the text in `docs/records/spec-drafts-2026-12-21.md` (OD447). The approval covers that text and no other. An agent may not amend a spec without it.

@@ -1062,6 +1062,23 @@ impl Drop for VmoMut<'_> {
     }
 }
 
+/// Whether a VMO has had a parent, and whether it was made as a child (`Vmo::had_parent`): never goes back to `Root`, and `Child` is never changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lineage {
+    /// Never had one.
+    Root,
+    /// Has had one, and was not made as a child: the source of a SNAPSHOT hangs under the hidden node, and a hidden node under its source's old parent.
+    Hung,
+    /// Made by `vmo_create_child`, `file_copy` or a clone of a region.
+    Child,
+}
+
+impl Lineage {
+    fn any(self) -> bool {
+        self != Lineage::Root
+    }
+}
+
 /// What backs a VMO.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VmoKind {
@@ -1295,8 +1312,8 @@ struct Vmo {
     inherit: u64,
     /// Made by a SNAPSHOT: holds the source's pages for the source and the child, has no handle and is never mapped or written.
     hidden: bool,
-    /// The VMO has had a parent (it may hold translations of the shared zero frame even after a merge made it a root).
-    had_parent: bool,
+    /// The VMO has had a parent (it may hold translations of the shared zero frame even after a merge made it a root), and whether it was made as a child (STR21, the VMO topic's CHILD). One byte, as the slot has no room for a second (KT13).
+    had_parent: Lineage,
     /// Made by `pager_create_vmo` (MM9): the pager, the key its requests carry and the pager's object (OMM1: a wait finds the pager's lock by it, with
     /// no table from number to object). A page nobody has supplied is not zero: it is asked for. Packed (`PagerTag`): the record keeps its size (KT13).
     pager: Option<PagerTag>,
@@ -5138,7 +5155,7 @@ impl Vmos {
             children: crate::kids::Kids::new(),
             place: uid,
             hidden: false,
-            had_parent: false,
+            had_parent: Lineage::Root,
             pager_above: false,
             maps: crate::fmap::FMap::new(),
             holder: Holder::NONE,
@@ -5196,7 +5213,7 @@ impl Vmos {
             children: crate::kids::Kids::new(),
             place: uid,
             hidden: false,
-            had_parent: false,
+            had_parent: Lineage::Root,
             pager_above: false,
             maps: crate::fmap::FMap::new(),
             holder: Holder::NONE,
@@ -7301,7 +7318,7 @@ impl Vmos {
     /// could be two frames.
     pub fn futex_stable(&self, id: u64) -> bool {
         self.vmo(id).is_some_and(|v| {
-            v.parent.is_none() && v.children.is_empty() && !v.had_parent && !v.hidden
+            v.parent.is_none() && v.children.is_empty() && !v.had_parent.any() && !v.hidden
         })
     }
 
@@ -7921,7 +7938,7 @@ impl Vmos {
             children: crate::kids::Kids::new(),
             place: uid,
             hidden: false,
-            had_parent: false,
+            had_parent: Lineage::Root,
             pager_above: false,
             maps: crate::fmap::FMap::new(),
             holder: Holder::NONE,
@@ -8096,7 +8113,7 @@ impl Vmos {
             .is_some_and(|v| v.pager.is_some() || v.pager_above);
         if let Some(mut c) = Self::vmo_in(&mut self.slots, child) {
             c.set_parent(Some(link));
-            c.had_parent = true;
+            c.had_parent = Lineage::Child;
             c.set_inherit(pages);
             c.pager_above = pager_above;
         }
@@ -8192,7 +8209,9 @@ impl Vmos {
         }
         if let Some(mut v) = Self::vmo_in(&mut self.slots, source) {
             v.set_parent(Link::new(hidden, 0));
-            v.had_parent = true;
+            if v.had_parent == Lineage::Root {
+                v.had_parent = Lineage::Hung;
+            }
             v.set_inherit(pages);
         }
     }
@@ -8281,7 +8300,11 @@ impl Vmos {
             h.children = children;
             h.hidden = true;
             h.pager_above = pager_above;
-            h.had_parent = parent.is_some();
+            h.had_parent = if parent.is_some() {
+                Lineage::Hung
+            } else {
+                Lineage::Root
+            };
             h.set_inherit(inherit);
         }
         id
@@ -10470,6 +10493,11 @@ impl Vmos {
         self.is_committed(id, first, pages)
     }
 
+    /// Was VMO `id` made as a child (`vmo_create_child`, `file_copy`, a clone of a region), and not merely hung under a hidden node as the source of a SNAPSHOT (STR21, the VMO topic's CHILD)?
+    pub fn is_child(&self, id: u64) -> bool {
+        self.vmo(id).is_some_and(|v| v.had_parent == Lineage::Child)
+    }
+
     /// Is the VMO one whose pages a pager supplies (made by `create_pager_in`)?
     pub fn is_pager(&self, id: u64) -> bool {
         self.vmo(id).is_some_and(|v| v.pager.is_some())
@@ -11854,7 +11882,7 @@ impl Vmos {
         (no_hit, inherits): (bool, bool),
         (copies, holder_flushes): (bool, bool),
     ) -> bool {
-        if no_hit && !inherits && !vmo.had_parent {
+        if no_hit && !inherits && !vmo.had_parent.any() {
             !vmo.children.is_empty()
         } else {
             (copies && !holder_flushes && !vmo.maps.is_empty())

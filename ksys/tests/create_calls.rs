@@ -824,6 +824,15 @@ mod payer {
             .map(|h| h.0)
         }
 
+        /// STR21: `process_map` of `h` anywhere into process 2 (a process of job B that nothing runs), `len` bytes from 0 with `flags`: the address.
+        pub fn map_into(&mut self, h: u64, flags: u64) -> Result<u64, Status> {
+            let p2 = self.process2;
+            self.proc_n(
+                nr::PROCESS_MAP,
+                [p2, h, 0, 0, 4096, flags | abi::map_flags::ANYWHERE],
+            )
+        }
+
         /// `pager_create_vmo(pager, 1, bytes, flags, 0)`: the handle (the caller's own pager).
         pub fn pager_vmo(&mut self, bytes: u64, flags: u64) -> Result<u64, Status> {
             let pager = self.pager;
@@ -2369,5 +2378,99 @@ fn the_syscalls_table_names_the_calls_that_take_a_file() {
     assert!(
         seen >= 10,
         "the call numbers of the abi were found ({seen})"
+    );
+}
+
+// ---- STR21: a wait on another program is asked for ----------------------------------------------------------------------------------------------
+
+/// A model over random families of VMOs, Files and copies (through the calls that make them): an object whose chain reaches a user pager is always a File or that pager's own VMO (no VMO handle
+/// names memory with a pager above it), and `process_map` without MAY_WAIT is refused with NOT_SUPPORTED for exactly a File and a pager's VMO, and always works with it. Every handle is checked
+/// after every step. Mutation check (in the PR): let `vmo_create_child` take a pager's VMO and this finds a VMO that waits.
+#[test]
+fn only_a_file_or_a_pagers_own_vmo_can_wait_and_the_map_asks_for_it() {
+    use abi::rights::VmoRights;
+    use abi::syscall as nr;
+    let want = Rights::READ.0 | VmoRights::MAP.bits();
+    let mut refusals = 0u32;
+    let mut maps = 0u32;
+    for seed in 1..=40u64 {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut next = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let mut r = R::new(0, 0);
+        // (handle, is a File)
+        let mut hs: Vec<(u64, bool)> = vec![(r.file, false), (r.filef, true)];
+        for step in 0..24 {
+            let (h, is_file) = hs[next(hs.len() as u64) as usize];
+            let made: Result<(u64, bool), Status> = match next(7) {
+                0 => r
+                    .vmo_call(nr::VMO_CREATE, [4096, 0, 0, 0, 0, 0])
+                    .map(|v| (v, false)),
+                1 => r
+                    .pager_vmo(
+                        4096,
+                        if next(2) == 0 {
+                            abi::vmo_flags::FILE
+                        } else {
+                            0
+                        },
+                    )
+                    .map(|v| (v, false)),
+                2 => r.create_view(h, Rights::SAME.0.into()).map(|v| (v, true)),
+                3 => r
+                    .proc_n(nr::FILE_COPY, [h, 0, 4096, 0, 0, 0])
+                    .map(|v| (v, true)),
+                4 | 5 => {
+                    let mode = if next(2) == 0 {
+                        abi::child_flags::PRIVATE
+                    } else {
+                        abi::child_flags::SNAPSHOT
+                    };
+                    r.proc_n(nr::VMO_CREATE_CHILD, [h, 0, 4096, 0, mode, 0])
+                        .map(|v| (v, false))
+                }
+                _ => Err(Status::InvalidArgs),
+            };
+            if let Ok(m) = made {
+                hs.push(m);
+            }
+            for &(h, is_file) in &hs {
+                let (vmo, _, _) = r.behind(h);
+                let chain = r.vmos.pager_in_chain(vmo.id);
+                let own = r.vmos.is_pager(vmo.id);
+                assert!(
+                    is_file || !chain || own,
+                    "seed {seed} step {step}: a VMO handle {h} names memory with a pager above it"
+                );
+                if r.rights_of(h).0 & want != want {
+                    continue;
+                }
+                let waits = is_file || own;
+                let plain = r.map_into(h, 1);
+                if waits {
+                    assert_eq!(plain, Err(Status::NotSupported), "seed {seed} step {step}: handle {h} (File {is_file}, pager {own}) maps with no flag");
+                    refusals += 1;
+                } else {
+                    assert!(
+                        plain.is_ok(),
+                        "seed {seed} step {step}: handle {h} needs no flag: {plain:?}"
+                    );
+                    maps += 1;
+                }
+                assert!(
+                    r.map_into(h, 1 | abi::map_flags::MAY_WAIT).is_ok(),
+                    "seed {seed} step {step}: handle {h} maps with the flag"
+                );
+            }
+            let _ = is_file;
+        }
+    }
+    assert!(
+        refusals > 200 && maps > 200,
+        "the model saw both: {refusals} refused, {maps} mapped"
     );
 }

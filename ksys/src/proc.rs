@@ -1859,10 +1859,10 @@ fn map_plan_check<M: PhysMem, X: Machine>(
     c: &mut CallCtx<'_, M, X>,
     a: &[u64; 6],
 ) -> Option<(u64, bool, bool)> {
-    let (tpid, vid, _, _, _) = map_handles(&c.objs, (c.handles, c.job), a).ok()?;
+    let (tpid, vid, _, _, koid) = map_handles(&c.objs, (c.handles, c.job), a).ok()?;
     ready_target(c.procs, c.spaces, c.mem.ledger(), tpid).ok()?;
     let vmos = c.mem.fam(vid).vmos;
-    let (anywhere, _) = map_flags(vmos, vid, a).ok()?;
+    let (anywhere, _) = map_flags(vmos, vid, koid.file, a).ok()?;
     Some((tpid, anywhere, vmos.is_large(vid.id)))
 }
 
@@ -2203,6 +2203,8 @@ fn replace_status(x: kcore::aspace::RegionError) -> Status {
 struct MapObj {
     koid: u64,
     viewed: bool,
+    /// The handle names a File (STR20): `process_map` of it needs MAY_WAIT (STR21).
+    file: bool,
 }
 
 /// `process_map`'s checks for a REPLACE (every one `process_map` makes, in its order, for a fixed range: T306), in the section that makes them: the
@@ -2214,7 +2216,7 @@ fn replace_check<M: PhysMem, X: Machine>(
     a: &[u64; 6],
 ) -> Result<(u64, kcore::aspace::VmoRef, Perms, Perms, MapObj), Status> {
     let (tpid, vid, max_perms, caller_job, koid) = map_handles(&c.objs, (c.handles, c.job), a)?;
-    let perms = replace_admitted(c, a, (tpid, vid), caller_job)?;
+    let perms = replace_admitted(c, a, (tpid, vid, koid.file), caller_job)?;
     let max_perms = map_policy(c, (tpid, vid), (perms, max_perms))?;
     Ok((tpid, vid, perms, max_perms, koid))
 }
@@ -2224,11 +2226,11 @@ fn replace_check<M: PhysMem, X: Machine>(
 fn replace_admitted<M: PhysMem, X: Machine>(
     c: &mut CallCtx<'_, M, X>,
     a: &[u64; 6],
-    (tpid, vid): (u64, kcore::aspace::VmoRef),
+    (tpid, vid, file): (u64, kcore::aspace::VmoRef, bool),
     caller_job: kcore::job::JobId,
 ) -> Result<Perms, Status> {
     ready_target(c.procs, c.spaces, c.mem.ledger(), tpid)?;
-    let (_, perms) = map_flags(c.mem.fam(vid).vmos, vid, a)?;
+    let (_, perms) = map_flags(c.mem.fam(vid).vmos, vid, file, a)?;
     let target_job = c.procs.job_of(tpid).ok_or(Status::BadState)?;
     map_admit(&mut *c.mem, caller_job, target_job, (vid, a[3], a[4]))?;
     Ok(perms)
@@ -2874,25 +2876,36 @@ pub fn place_anywhere(
     search(from).or_else(|| search(LO)).map(fit)
 }
 
+/// The VMO or File a `process_map` handle names, and whether it is a File (STR21: the one resolution that says which). A frame of its own (KT13).
+#[inline(never)]
+fn resolve_vmo_or_file(
+    objs: &kcore::object::Registry<kcore::ipc::KObj>,
+    caller: &klock::htcell::HtCell,
+    vh: Handle,
+) -> Result<(ipc::ObjRef, Option<(kcore::aspace::VmoRef, bool)>), Status> {
+    ipc::resolve_with(objs, caller, vh, None, Rights::NONE, |o| match o {
+        ipc::KObj::Vmo(id, _) => Some((*id, false)),
+        ipc::KObj::File(id, _) => Some((*id, true)),
+        _ => None,
+    })
+}
+
 fn resolve_map_args(
     objs: &kcore::object::Registry<kcore::ipc::KObj>,
     caller: &klock::htcell::HtCell,
     ph: Handle,
     vh: Handle,
     flags: u64,
-) -> Result<(u64, kcore::aspace::VmoRef, Perms), Status> {
+) -> Result<(u64, kcore::aspace::VmoRef, Perms, bool), Status> {
     // (both handles are looked at first, so that BAD_HANDLE for either comes before WRONG_TYPE for either)
     let (pe, tpid) = ipc::resolve_with(objs, caller, ph, None, Rights::NONE, |o| match o {
         ipc::KObj::Process(p) => Some(p.pid),
         _ => None,
     })?;
     // (STR20: a VMO or a File; a File's rights are numbered as a VMO's, so `VmoRights::MAP` and `EXECUTE` below are its MAP and EXECUTE)
-    let (ve, vid) = ipc::resolve_with(objs, caller, vh, None, Rights::NONE, |o| match o {
-        ipc::KObj::Vmo(id, _) | ipc::KObj::File(id, _) => Some(*id),
-        _ => None,
-    })?;
+    let (ve, vid) = resolve_vmo_or_file(objs, caller, vh)?;
     let tpid = tpid.ok_or(Status::WrongType)?;
-    let vid = vid.ok_or(Status::WrongType)?;
+    let (vid, file) = vid.ok_or(Status::WrongType)?;
     let mut need = VmoRights::MAP | Rights::READ;
     if flags & PF_W != 0 {
         need = need | Rights::WRITE;
@@ -2911,7 +2924,7 @@ fn resolve_map_args(
         exec: ve.rights.has(VmoRights::EXECUTE),
         user: true,
     };
-    Ok((tpid, vid, max))
+    Ok((tpid, vid, max, file))
 }
 
 /// `None`: `n` is not one of these calls. Each call is a frame of its own (KT13): this one only routes.
@@ -3051,7 +3064,7 @@ fn process_map<M: PhysMem, X: Machine>(
     prebuilt: Option<u32>,
 ) -> Result<(Option<u64>, Option<u64>), Status> {
     let (tpid, vid, max_perms, caller_job, koid) = map_handles(&c.objs, (c.handles, c.job), a)?;
-    let (anywhere, perms, vaddr) = map_where(c, (tpid, vid), a)?;
+    let (anywhere, perms, vaddr) = map_where(c, (tpid, vid, koid.file), a)?;
     map_commit_target(
         c,
         (tpid, caller_job),
@@ -3067,11 +3080,11 @@ fn process_map<M: PhysMem, X: Machine>(
 #[inline(never)]
 fn map_where<M: PhysMem, X: Machine>(
     c: &mut CallCtx<'_, M, X>,
-    (tpid, vid): (u64, kcore::aspace::VmoRef),
+    (tpid, vid, file): (u64, kcore::aspace::VmoRef, bool),
     a: &[u64; 6],
 ) -> Result<(bool, Perms, u64), Status> {
     ready_target(c.procs, c.spaces, c.mem.ledger(), tpid)?;
-    let (anywhere, perms) = map_flags(c.mem.fam(vid).vmos, vid, a)?;
+    let (anywhere, perms) = map_flags(c.mem.fam(vid).vmos, vid, file, a)?;
     let vaddr = map_vaddr(c, tpid, (anywhere, vid), a)?;
     Ok((anywhere, perms, vaddr))
 }
@@ -3213,8 +3226,9 @@ fn map_handles(
     a: &[u64; 6],
 ) -> Result<(u64, kcore::aspace::VmoRef, Perms, JobId, MapObj), Status> {
     let caller = handles.ok_or(Status::BadState)?;
-    let (tpid, vid, max_perms) = resolve_map_args(objs, caller, Handle(a[0]), Handle(a[1]), a[5])?;
-    Ok((tpid, vid, max_perms, job, map_koid(objs, caller, a)))
+    let (tpid, vid, max_perms, file) =
+        resolve_map_args(objs, caller, Handle(a[0]), Handle(a[1]), a[5])?;
+    Ok((tpid, vid, max_perms, job, map_koid(objs, caller, a, file)))
 }
 
 /// The koid of the VMO object the caller's handle `a[1]` names (`Region::koid`, T208): what `process_map_info` reports of the mapping `process_map` makes. The
@@ -3224,15 +3238,16 @@ fn map_koid(
     objs: &kcore::object::Registry<kcore::ipc::KObj>,
     handles: &klock::htcell::HtCell,
     a: &[u64; 6],
+    file: bool,
 ) -> MapObj {
     let koid = ipc::resolve(objs, handles, Handle(a[1]), None, Rights::NONE)
         .ok()
         .and_then(|r| objs.koid(r.id))
         .unwrap_or(0);
     // (STR7, STR20: a mapping made through a File that `file_create` made is counted in the file's `outside`; a private copy's own mappings are not counted in its file)
-    let viewed =
-        ipc::vmo_or_file_of(objs, handles, Handle(a[1]), Rights::NONE).is_ok_and(|h| h.counted());
-    MapObj { koid, viewed }
+    let held = ipc::vmo_or_file_of(objs, handles, Handle(a[1]), Rights::NONE);
+    let viewed = held.as_ref().is_ok_and(|h| h.counted());
+    MapObj { koid, viewed, file }
 }
 
 /// For an ANYWHERE mapping of a LARGE VMO `vid` from byte `offset`: the first page it maps, so that it is placed where its address and its offset
@@ -3285,6 +3300,7 @@ fn map_place<X: Machine>(
 fn map_flags(
     vmos: &Vmos,
     vid: kcore::aspace::VmoRef,
+    file: bool,
     a: &[u64; 6],
 ) -> Result<(bool, Perms), Status> {
     let (vaddr, offset, length, flags) = (a[2], a[3], a[4], a[5]);
@@ -3299,8 +3315,12 @@ fn map_flags(
     let anywhere = flags & abi::map_flags::ANYWHERE != 0;
     let replace = flags & abi::map_flags::REPLACE != 0;
     let growsdown = flags & abi::map_flags::GROWSDOWN != 0;
-    let flags =
-        flags & !(abi::map_flags::ANYWHERE | abi::map_flags::REPLACE | abi::map_flags::GROWSDOWN);
+    let may_wait = flags & abi::map_flags::MAY_WAIT != 0;
+    let flags = flags
+        & !(abi::map_flags::ANYWHERE
+            | abi::map_flags::REPLACE
+            | abi::map_flags::GROWSDOWN
+            | abi::map_flags::MAY_WAIT);
     // (REPLACE names the range it replaces: never with ANYWHERE, T306)
     if anywhere && (vaddr != 0 || replace) {
         return Err(Status::InvalidArgs);
@@ -3330,6 +3350,11 @@ fn map_flags(
         || (!anywhere && in_stack_arena(vaddr, length))
     {
         return Err(Status::InvalidArgs);
+    }
+    // (STR21, OD445: a mapping of a File, or of memory a user pager supplies, may make a touch wait for another program, and is made only by a caller that asked for that. Decided here, once: neither
+    // the type nor `pager` ever changes, a fault asks nothing, and swap is the system's own and no pager of a program. After the handles' rights, before the table and the charge)
+    if !may_wait && (file || vmos.is_pager(vid.id)) {
+        return Err(Status::NotSupported);
     }
     Ok((anywhere, flag_perms(flags)))
 }

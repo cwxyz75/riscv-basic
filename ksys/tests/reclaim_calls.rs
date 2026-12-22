@@ -222,7 +222,15 @@ impl W {
         };
         proc_call(
             nr::PROCESS_MAP,
-            [ph, vh, va, 0, pages * 4096, perms],
+            // (STR21: a pager's VMO is mapped by a caller that asks to wait for the pager)
+            [
+                ph,
+                vh,
+                va,
+                0,
+                pages * 4096,
+                perms | abi::map_flags::MAY_WAIT,
+            ],
             &mut c,
         )
         .expect("handled")
