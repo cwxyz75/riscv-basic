@@ -17,6 +17,8 @@ pub enum PoolError {
     Node(NodeError),
     /// No free block.
     NoSpace,
+    /// More blocks were given back, or drawn from, than are promised: a bug of the caller (a promise given back twice).
+    Promise,
 }
 
 impl From<DevError> for PoolError {
@@ -66,6 +68,9 @@ pub struct Pool<D: Device> {
     reserved: u64,
     /// What the transaction under way may still draw from `reserved` (`begin_draw`).
     draw_left: u64,
+    /// A draw is open (`begin_draw` ... `end_draw`); and how many takes it made after its share was spent.
+    drawing: bool,
+    overruns: u64,
     /// Blocks kept back from ordinary writes so that deleting still works on a full volume.
     reserve: u64,
     /// Inside the deleting paths: the reserve may be used.
@@ -89,6 +94,8 @@ impl<D: Device> Pool<D> {
             txn: None,
             reserved: 0,
             draw_left: 0,
+            drawing: false,
+            overruns: 0,
             reserve: 0,
             use_reserve: false,
             live: BTreeMap::new(),
@@ -111,6 +118,8 @@ impl<D: Device> Pool<D> {
             txn: None,
             reserved: 0,
             draw_left: 0,
+            drawing: false,
+            overruns: 0,
             reserve: 0,
             use_reserve: false,
             live: BTreeMap::new(),
@@ -186,27 +195,45 @@ impl<D: Device> Pool<D> {
         Ok(())
     }
 
-    /// Give back `n` promised blocks that were not used (the pages were cut, the file went, the grant was taken back). More than is promised is a bug of the caller (a promise given back twice):
-    /// debug builds stop, and a release build keeps the total from going below zero.
-    pub fn unreserve_blocks(&mut self, n: u64) {
-        debug_assert!(n <= self.reserved, "a promise of blocks given back twice");
-        self.reserved = self.reserved.saturating_sub(n);
+    /// Give back `n` promised blocks that were not used (the pages were cut, the file went, the grant was taken back). More than is promised is a promise given back twice: **an error**, and nothing changes.
+    pub fn unreserve_blocks(&mut self, n: u64) -> Result<(), PoolError> {
+        if n > self.reserved {
+            return Err(PoolError::Promise);
+        }
+        self.reserved -= n;
+        Ok(())
     }
 
-    /// The transaction that follows (`begin` ... `end`) may take up to `n` blocks from the promised ones: a writeback's own part. The blocks it takes come off `reserved`.
-    pub fn begin_draw(&mut self, n: u64) {
-        self.draw_left = n.min(self.reserved);
+    /// The transaction that follows (`begin` ... `end`) may take up to `n` blocks from the promised ones: **`n` is the caller's own share** of the pool's total (the pool does not know who holds what;
+    /// a caller that names more than is promised in all is refused with `Promise`). The blocks it takes come off `reserved`. A take beyond `n` in the transaction is an ordinary one and counts in
+    /// `overruns`: a writer that prices its transaction right never makes one.
+    pub fn begin_draw(&mut self, n: u64) -> Result<(), PoolError> {
+        if n > self.reserved {
+            return Err(PoolError::Promise);
+        }
+        self.draw_left = n;
+        self.drawing = true;
+        Ok(())
     }
 
-    /// The transaction is over: the promised blocks it did not draw (its caller gives them back with `unreserve_blocks`, or keeps them for the next run).
+    /// The transaction is over: the promised blocks it did not draw (its caller gives them back with `unreserve_blocks`, or keeps them).
     pub fn end_draw(&mut self) -> u64 {
+        self.drawing = false;
         core::mem::take(&mut self.draw_left)
+    }
+
+    /// Takes made by a transaction that was drawing, after its share was spent (the test hook of "no ordinary block was taken").
+    pub fn overruns(&self) -> u64 {
+        self.overruns
     }
 
     fn take(&mut self) -> Result<u64, PoolError> {
         let available = self.available();
         let drawn = self.draw_left > 0 && self.reserved > 0 && self.txn.is_some();
         if !drawn {
+            if self.drawing {
+                self.overruns += 1;
+            }
             // (the deleting paths use the blocks kept for them, never the promised ones)
             let floor = self.reserved + if self.use_reserve { 0 } else { self.reserve };
             if available <= floor {

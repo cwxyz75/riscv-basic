@@ -91,41 +91,41 @@ fn cut(sizes: &[usize]) -> usize {
 /// The most a node's block can hold of children (an internal node's entries are at least `2 + PTR_LEN` bytes: the first has no bound, the rest at least one byte). The tree's fan-out for [`meta_blocks`].
 pub const FANOUT: u64 = (CAP / (2 + crate::node::PTR_LEN + 1)) as u64;
 
-/// The longest entry a writeback adds to a leaf: an extent (17-byte key, 32-byte value), an inode (9, 40), the counters (1, 24), the built-in indexes' keys (a few tens of bytes, no value).
-pub const ENTRY_MAX: u64 = 4 + 40 + 40;
+/// How many levels one transaction of at most 64 pages may add to the tree (a root split adds one; a run's few dozen keys split the root once, and the fan-out is at least 6, so twice needs 36 new
+/// children): what a transaction is priced for beyond the depth it runs at.
+pub const TXN_GROWTH_LEVELS: u64 = 1;
 
-/// A leaf that a split made holds at least `CAP / 2 - (the largest entry a key may have)` bytes, and so has room for at least this many more entries of `ENTRY_MAX` before it splits again
-/// (`(CAP / 2 - (4 + MAX_KEY + MAX_VALUE)) / ENTRY_MAX`, rounded down; the existing entries may be as large as the format allows, the added ones are not).
-pub const LEAF_SPLIT_EVERY: u64 =
-    (CAP as u64 / 2 - (4 + MAX_KEY as u64 + MAX_VALUE as u64)) / ENTRY_MAX;
+/// How many levels the tree may deepen **while a promise sits** (other writers' keys, a grant waiting for its pages to be dirtied), beyond the one the transaction itself may add: what a promise is
+/// priced for beyond the depth it is made at. A tree that deepens by more than this while a promise sits is topped up when its transaction runs, and the transaction is refused whole (`NoSpace`,
+/// nothing written) if the pool cannot promise the difference: the one place the rule is a stated shape and not a proof (2 levels at a fan-out of at least 6 is 36 times the nodes).
+pub const SIT_GROWTH_LEVELS: u64 = 2;
 
-/// The same for an internal node: a node that a split made has room for at least this many more children (the bounds in it may be as long as `MAX_KEY`).
-pub const PARENT_SPLIT_EVERY: u64 = (CAP as u64 / 2
-    - (2 + crate::node::PTR_LEN as u64 + MAX_KEY as u64))
-    / (2 + crate::node::PTR_LEN as u64 + 40);
-
-/// The most blocks a transaction that changes `keys` keys of a tree `depth` levels deep (a lone leaf is 1) writes, **net of nothing**: every node it writes counts, and a node it writes twice
-/// counts once (the first is freed at once, `Pool::retire`; the peak is the surviving nodes plus two). It is the cost a writeback reserves for its metadata (STR10), so that it never meets a
-/// full disk: the data blocks of a run are counted by the caller.
+/// The most blocks a transaction that changes `keys` keys (puts and deletes) of a tree `depth` levels deep (a lone leaf is 1) takes: **gross**, every node it writes counts, and the peak of the
+/// nodes alive at once adds two (a node's new copy is written before its old one is retired, `Pool::retire`). It is the cost a writeback reserves for its metadata (STR10), so that it never meets
+/// a full disk; the data blocks of a run are counted by the caller. Sound term by term, for any tree and any keys (no assumption about how full a node is):
 ///
-/// *The bound:* each key changes one leaf, and the keys of one call may all be in different leaves, so the leaf level writes at most `keys` leaves for the keys plus one leaf for each
-/// `LEAF_SPLIT_EVERY` entries that split a leaf, and one more. A level `r` from the root has at most `FANOUT^r` nodes, and at most `keys` of them are on a changed path; each leaf
-/// created by a split adds a child to its parent, which splits at most once for each `PARENT_SPLIT_EVERY` of them, and once more. The root may split
-/// once more (the tree grows a level: `+1`), which the depth the caller gives (`depth`, from `Tree::depth`) does not count. The transient peak adds two. Proven by the model test
-/// `random_writeback_under_a_full_reservation_never_meets_no_space` (`doofs/tests/space.rs`): it never reaches the bound on a real tree, and a bound that left a term out would be met.
+/// * **Level `r` from the root** (`r` = 0 is the root, `depth - 1` the leaves) has at most `FANOUT^r` nodes, and each of the `keys` operations changes one node of it, so at most
+///   `min(keys, FANOUT^r)` of its nodes are rewritten.
+/// * **Each operation splits at most one node of each level** (an insert that overflows a leaf splits it, and the split overflows its parent only by the one child it adds; a delete's merge writes one
+///   node more for each level it climbs), and a split or a merge writes one node more than a rewrite. So each level writes at most `keys` more.
+/// * The root's own split is the level above it, counted when the caller prices `depth + TXN_GROWTH_LEVELS`.
+///
+/// So the total is `sum over r < depth of (min(keys, FANOUT^r) + keys)`, plus 2. The sum saturates. It is loose (ten blocks a page for a run of 64 pages at depth 5): the ticket's rule is that a
+/// promise is never short, and the slack is the price. Tested against an adversarial tree (full leaves, 255-byte names) in `doofs/tests/space.rs`.
 pub fn meta_blocks(keys: u64, depth: u64) -> u64 {
-    let depth = depth.max(1);
-    let new_leaves = keys / LEAF_SPLIT_EVERY + 1;
-    // (the leaf level: every changed leaf, and the leaves a split makes)
-    let mut total = keys + new_leaves;
-    // (the levels above it: the nodes on a changed path, and the splits that the new children cause)
+    let mut total = 2u64;
     let mut nodes_at = 1u64;
-    for _ in 0..depth - 1 {
-        total += nodes_at.min(keys) + 1 + new_leaves / PARENT_SPLIT_EVERY + 1;
+    let mut left = depth.max(1);
+    while left > 0 {
+        if nodes_at >= keys {
+            // (every level from here has room for all of the keys: the same term for each)
+            return total.saturating_add(left.saturating_mul(keys.saturating_mul(2)));
+        }
+        total = total.saturating_add(nodes_at).saturating_add(keys);
         nodes_at = nodes_at.saturating_mul(FANOUT);
+        left -= 1;
     }
-    // (the root splits once more, the tree grows a level; two nodes alive at once while a path is rewritten)
-    total + 1 + 2
+    total
 }
 
 impl Default for Tree {
@@ -153,7 +153,7 @@ impl Tree {
         self.root
     }
 
-    /// How many levels the tree has (an empty tree and a lone leaf: 1). One read of the root.
+    /// How many levels the tree has (an empty tree and a lone leaf: 1). One read of the root, which the block cache holds: a server asks once for each promise it makes or checks.
     pub fn depth<D: Device>(&self, pool: &mut Pool<D>) -> Result<u64, TreeError> {
         match self.root {
             None => Ok(1),
