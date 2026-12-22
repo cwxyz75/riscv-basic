@@ -1850,7 +1850,7 @@ pub mod swap {
 }
 
 pub mod pager {
-    /// A request: five little-endian words (key, byte offset, byte length, kind, reserved 0).
+    /// A request: five little-endian words (key, byte offset, byte length, kind, who: 0, except that the fifth word of a GRANT is 1 when a fault made the request, STR26).
     pub const REQUEST_BYTES: usize = 40;
     /// Read: supply these pages.
     pub const READ: u64 = 1;
@@ -1860,6 +1860,8 @@ pub mod pager {
     /// Grant (STR2, ABI 27.3): a stream write needs the file to be allowed to grow past its limit. Offset is the limit (the first byte not yet allowed) and length the bytes
     /// the write needs from there, to the end of the whole write; the server answers with `pager_grant` (at least the page at the offset), or `pager_fail_grant`.
     pub const GRANT: u64 = 3;
+    /// The fifth word of a GRANT request when a fault made it (a mapped store, or a kernel copy into a mapped page), not a stream write (STR26, ABI 34.0): a pager never makes a call wait for room, but may leave a fault's request while it makes room.
+    pub const BY_FAULT: u64 = 1;
     /// The header of the buffer `pager_query_dirty` fills for a file VMO (`vmo_flags::FILE`, STR3, ABI 27.5): the content size and `modified_ns`, two little-endian words, before the pairs.
     pub const DIRTY_HEADER_BYTES: usize = 16;
 }

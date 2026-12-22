@@ -255,8 +255,8 @@ impl File {
         Ok(rt::abi::info::StreamInfo::from_bytes(&buf))
     }
 
-    /// Fill `out` from `off` (`AT_SEEK`: the stream's own offset, which moves): how much was read, short only at the file's end or where the kernel stopped
-    /// (`Err` only if nothing was read). One call when it is enough; a call that is interrupted is the caller's.
+    /// Fill `out` from `off` (`AT_SEEK`: the stream's own offset, which moves): how much was read, short only at the file's end (**a call that moves nothing**) or at a failure after bytes
+    /// (`Err` only if nothing was read). **It goes on after a short count** (STR26, item 6's reason): the kernel ends a read short where a page a server owes has to be waited for and bytes have moved, so a short count is not the end. One call when it is enough; a call that is interrupted is the caller's.
     fn stream_read(&self, off: u64, out: &mut [u8]) -> Result<usize, i32> {
         let mut done = 0;
         while done < out.len() {
@@ -274,18 +274,20 @@ impl File {
                     Ok(done)
                 };
             }
-            // (never more than was asked: the count is the kernel's, and short means the end)
+            // (never more than was asked: the count is the kernel's; a call that moves nothing is the end)
             let k = r.a1.min(rest.len());
-            done += k;
-            if k < rest.len() {
+            if k == 0 {
                 break;
             }
+            done += k;
         }
         Ok(done)
     }
 
     /// Write `data` at `off` (`AT_SEEK`: the stream's own, or the end when it appends): how much was written, whatever the kernel took before it stopped
-    /// (`Err` only if nothing was).
+    /// (`Err` only if nothing was). **It goes on after a short write** (STR26, item 6) until all is written or a call moves nothing or fails: the kernel ends a write short where the server gave its leave in part and refused the
+    /// rest, or took it back, and a program that does not look at the count (most do not) would lose the rest. An append that is larger than the server allows at once is then several appends, each whole; one the server
+    /// allows at once is one.
     fn stream_write(&self, off: u64, data: &[u8]) -> Result<usize, i32> {
         let mut done = 0;
         while done < data.len() {
@@ -305,11 +307,12 @@ impl File {
                 };
             }
             let k = r.a1.min(rest.len());
-            done += k;
-            // (a short count is a partial success: the status that ended it comes with the next call, if the caller makes one)
-            if k < rest.len() {
+            // (a call that moved nothing ends it: the same call would answer the same)
+            if k == 0 {
                 break;
             }
+            done += k;
+            // (a short count is a partial success: the status that ended it comes with the next call; a failure of that call after bytes moved is the count)
         }
         Ok(done)
     }
@@ -1825,18 +1828,48 @@ pub(crate) fn writev_file<'a>(
         if iov.is_empty() {
             return Some(0);
         }
-        let args = [
-            rt::abi::stream::ARGS_V1,
-            iov.as_ptr() as u64,
-            iov.len() as u64,
-            rt::abi::stream::AT_SEEK,
-        ];
-        let r = rt::sys::stream_writev(f.stream, args.as_ptr(), rt::abi::stream::ARGS_BYTES);
-        return Some(if r.status != 0 {
-            fail(stream_err(r.status)) as isize
-        } else {
-            r.a1 as isize
-        });
+        // (STR26, item 6: it goes on after a short count, as `stream_write` does, until all is written or a call moves nothing or fails: the kernel ends a write short where the server gave its leave in part)
+        let total: u64 = iov.iter().map(|p| p[1]).sum();
+        let mut done = 0u64;
+        while done < total {
+            // (the parts that are left: the first of them cut at what went)
+            let mut skip = done;
+            let mut rest: Vec<[u64; 2]> = Vec::new();
+            if rest.try_reserve(iov.len()).is_err() {
+                if done == 0 {
+                    errno::set(12);
+                    return Some(-1);
+                }
+                break;
+            }
+            for p in &iov {
+                if skip >= p[1] {
+                    skip -= p[1];
+                } else {
+                    rest.push([p[0] + skip, p[1] - skip]);
+                    skip = 0;
+                }
+            }
+            let args = [
+                rt::abi::stream::ARGS_V1,
+                rest.as_ptr() as u64,
+                rest.len() as u64,
+                rt::abi::stream::AT_SEEK,
+            ];
+            let r = rt::sys::stream_writev(f.stream, args.as_ptr(), rt::abi::stream::ARGS_BYTES);
+            if r.status != 0 {
+                if done == 0 {
+                    return Some(fail(stream_err(r.status)) as isize);
+                }
+                break;
+            }
+            // (a call that moved nothing ends it: the same call would answer the same)
+            if r.a1 == 0 {
+                break;
+            }
+            done += (r.a1 as u64).min(total - done);
+        }
+        return Some(done as isize);
     }
     Some(f.with_pos_append(|pos, append| {
         if append {

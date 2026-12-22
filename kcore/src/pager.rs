@@ -119,6 +119,9 @@ pub struct WaitNode {
     result: AtomicU32,
     /// The run of pages from `page` the waiter's call needs (NR1; 1 for a fault): the length of the request the entry carries, in pages.
     run: u32,
+    /// A fault made the wait (a mapped store, or a kernel copy into a mapped page), not a call's own transfer (STR26, item 5): the fifth word of the GRANT request this node carries. A fault has nobody to
+    /// answer, so the server may leave its request while it makes room; a call's it answers at once.
+    fault: bool,
     words: [AtomicUsize; FIELDS],
     linked: AtomicBool,
     /// The waiter's effective priority when it began its wait (AVR6, F3): what the starved mark of its area carries when its read finds no frame, so that the
@@ -152,6 +155,7 @@ impl WaitNode {
             page: AtomicU64::new(page),
             result: AtomicU32::new(0),
             run: 1,
+            fault: false,
             words: [const { AtomicUsize::new(0) }; FIELDS],
             linked: AtomicBool::new(false),
             prio,
@@ -168,6 +172,16 @@ impl WaitNode {
     /// The run of pages the node's call needs from its page on (1 unless [`WaitNode::set_run`]).
     pub fn run(&self) -> u32 {
         self.run
+    }
+
+    /// The wait is a fault's (STR26, item 5): set before the node is linked.
+    pub fn set_fault(&mut self, fault: bool) {
+        self.fault = fault;
+    }
+
+    /// Did a fault make the wait (false unless [`WaitNode::set_fault`])?
+    pub fn fault(&self) -> bool {
+        self.fault
     }
 
     /// The node of a read request made by thread `tid` at priority `prio` (AVR2): the key is set by [`WaitNode::set_key`] before each registration, and the
@@ -476,6 +490,10 @@ pub trait Waiters {
     /// The run of pages from its page that the record's waiter needs, which its request asks for (NR1; 1 where records carry none).
     fn run(&self, _id: usize) -> u32 {
         1
+    }
+    /// Did a fault make the record's wait (STR26, item 5: the fifth word of a GRANT request; false where records carry none)?
+    fn fault(&self, _id: usize) -> bool {
+        false
     }
     /// Mark the record linked (true) or not (false).
     fn mark_linked(&mut self, id: usize, on: bool);
@@ -956,6 +974,12 @@ pub fn sending_run<W: Waiters + ?Sized>(w: &W) -> u32 {
     } else {
         w.run(id).max(1)
     }
+}
+
+/// Did a fault make the wait whose request [`claim`] took (STR26, item 5)? False with no claim held.
+pub fn sending_fault<W: Waiters + ?Sized>(w: &W) -> bool {
+    let id = w.head().sending;
+    id != 0 && w.fault(id)
 }
 
 /// The best priority among the waiters linked now (AVR6, F3; [`PagerIndex::prios`]).

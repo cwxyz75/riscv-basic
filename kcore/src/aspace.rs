@@ -22,7 +22,7 @@ use falloc::Reserved;
 
 mod file;
 mod payer;
-pub use file::{FileAt, FileRec, Hold, Put, StreamRemoved};
+pub use file::{FileAt, FileRec, Hold, Look, Put, StreamRemoved};
 pub use payer::REPAY_PAGES;
 
 /// Pages in a large page (a level-1 leaf of Sv39) and the block of a LARGE VMO (T318, KERNEL-V1-SPEC 4.3 as amended 2026-12-01).

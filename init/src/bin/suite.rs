@@ -37625,6 +37625,224 @@ fn a_tmp_file_stops_at_its_accounts_bytes() -> Outcome {
     Ok(())
 }
 
+/// STR26 (OD451, item 6): `ctest bigwrite` (`libc/tests/c/posix2.c`) writes 1.25 MiB at an offset (`pwrite`) and as an append (`O_APPEND`) through the C library's `write`, which
+/// goes on after a short count: every byte is written, at the offset and as one piece between two small appends, and reads back.
+fn a_write_larger_than_one_grant_is_written_whole() -> Outcome {
+    let (_p, mut root, _bi) = start_memfsd()?;
+    let (_lp, lch, bi) = start_launcher()?;
+    let mut acct = root
+        .account(u32::MAX, u32::MAX, u32::MAX, 8 << 20, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let tmp = acct
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let slash = root.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+    let (out_mine, out_theirs) = socket()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let s = Startup::with(
+        &[b"ctest", b"bigwrite"],
+        &[],
+        &[(b"/", 1), (b"/tmp", 2)],
+        &[(Role::Stdout, 0)],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let (status, proc) = ask_launcher(
+        lch,
+        bi,
+        1,
+        off,
+        len,
+        &bytes,
+        &[out_theirs, slash.ch, tmp.ch],
+    )?;
+    ensure_eq!(status, 0, "the launcher started ctest");
+    let proc = proc.ok_or_else(|| msg_at(line!()))?;
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match rt::io::read(out_mine, &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+    }
+    wait_ended(proc, 30_000)?;
+    let code = sys::process_exit_code(proc).a1 as i64;
+    sys::handle_close(proc);
+    sys::handle_close(out_mine);
+    ensure!(
+        code != 99,
+        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+    );
+    let text = String::from_utf8_lossy(&got).into_owned();
+    for want in [
+        "ok: a pwrite larger than one grant is written whole",
+        "ok: and the file ends where it should",
+        "ok: and its bytes are all there",
+        "ok: an append larger than one grant is written whole",
+        "ok: the file is as long as the three appends",
+        "ok: the large append is one piece, after the first and before the last",
+        "ok: the last one is at the end",
+        "bigwrite: 0 failures",
+    ] {
+        ensure!(
+            text.lines().any(|l| l == want),
+            "ctest bigwrite did not print {want:?}: {}",
+            text.lines()
+                .filter(|l| !l.starts_with("ok: "))
+                .collect::<Vec<_>>()
+                .join(" | ")
+        );
+    }
+    ensure_eq!(code, 0, "ctest bigwrite exits 0");
+    Ok(())
+}
+
+/// STR26 (OD451, item 6): the C library goes on after a short write. The suite is the server here: it made a file whose growth its pager allows, gave a stream over a File of it to `ctest bigwrite2` as its
+/// standard error, and answers the program's request for leave **in part** (128 KiB of 1.25 MiB), refusing the rest of the next request, and then gives all of the request that comes after. The kernel ends the first
+/// call short (the part, then the status that refused the rest comes with the next call); `write(2, ..)` returns the whole only because the library calls again. Run for a stream that writes at its own offset and for
+/// one that appends. (Watched failing with the library's `stream_write` continuation removed: the count is 128 KiB.)
+fn a_write_larger_than_one_grant_is_written_whole_when_the_server_gives_leave_in_part() -> Outcome {
+    for mode in [&b"STDERR=file:4:0"[..], b"STDERR=file:12:0"] {
+        let n = 1280 * 1024u64;
+        let part = 128 * 1024u64;
+        let (_p, _root, bi) = start_memfsd()?;
+        let v = ok(
+            sys::vmo_create_flags(n.div_ceil(4096) + 16, 0, rt::abi::vmo_flags::RESIZABLE),
+            "vmo_create",
+        )?
+        .a1 as u64;
+        ok(sys::vmo_set_content_size(v, 0), "the content size")?;
+        let r = ok(sys::pager_create(), "pager_create")?;
+        let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+        ok(sys::pager_attach_grants(pager, v, 0x2626), "attach")?;
+        let f = ok(
+            sys::file_create(v, u64::from(Rights::SAME.0), 0),
+            "file_create",
+        )?
+        .a1 as u64;
+        let flags = if mode == b"STDERR=file:12:0" {
+            rt::abi::stream::WRITE | rt::abi::stream::APPEND
+        } else {
+            rt::abi::stream::WRITE
+        };
+        let client = ok(sys::stream_create(f, flags, 0, 0), "stream_create")?.a1 as u64;
+        sys::handle_close(f);
+        let dummy = ok(sys::channel_create(), "channel_create")?;
+        let (out_mine, out_theirs) = socket()?;
+        let (off, len) = image_entry(bi, b"bin/ctest")?;
+        let image = rt::spawn::ImageRef {
+            vmo: bi,
+            offset: off,
+            len,
+        };
+        let s = Startup::with(
+            &[b"ctest", b"bigwrite2"],
+            &[mode],
+            &[],
+            &[
+                (Role::Stdout, 0),
+                (Role::Stderr, 1),
+                (Role::StderrStream, 2),
+            ],
+        )
+        .unwrap();
+        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+        let child = image
+            .spawn(&bytes, &[out_theirs, dummy.a1 as u64, client])
+            .map(track)
+            .map_err(|_| msg_at(line!()))?;
+        // (the first request: the whole write; the answer: the first 128 KiB only)
+        if sys::object_wait(ch, sig::READABLE, sys::clock_get() + 3000).status != 0 {
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            let _ = sys::handle_close(out_theirs);
+            while let Ok(k) = rt::io::read(out_mine, &mut buf) {
+                if k == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..k]);
+            }
+            return Err(detail(&format!(
+                "no first request; ctest said {:?}, exit {}",
+                String::from_utf8_lossy(&got),
+                sys::process_exit_code(child).a1 as i64
+            )));
+        }
+        let (_, o1, l1, k1) = pager_request(ch)?;
+        ensure_eq!(
+            (o1, k1),
+            (0, rt::abi::pager::GRANT),
+            "the first request is for the whole write from the start"
+        );
+        ensure!(l1 >= n, "and for all of it");
+        ok(sys::pager_grant(pager, v, 0, part), "the first 128 KiB")?;
+        // (the kernel begins again and asks for the rest: refused)
+        ensure!(
+            sys::object_wait(ch, sig::READABLE, sys::clock_get() + 3000).status == 0,
+            "the second request arrives"
+        );
+        let (_, o2, l2, _) = pager_request(ch)?;
+        ensure_eq!(o2, part, "the second request is from the limit");
+        ok(
+            sys::pager_fail_grant(pager, v, o2, l2, S::Quota as i32),
+            "refuse the rest",
+        )?;
+        // (the library goes on: the third request, from where the first call ended; granted whole)
+        ensure!(
+            sys::object_wait(ch, sig::READABLE, sys::clock_get() + 3000).status == 0,
+            "the third request arrives"
+        );
+        let (_, o3, l3, _) = pager_request(ch)?;
+        ensure_eq!(
+            o3,
+            part,
+            "the call after the short one asks from the same limit"
+        );
+        ok(sys::pager_grant(pager, v, o3, l3), "the rest")?;
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match rt::io::read(out_mine, &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(k) => got.extend_from_slice(&buf[..k]),
+            }
+        }
+        wait_ended(child, 30_000)?;
+        let code = sys::process_exit_code(child).a1 as i64;
+        sys::handle_close(child);
+        ensure!(
+            code != 99,
+            "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+        );
+        let text = String::from_utf8_lossy(&got).into_owned();
+        ensure!(
+            text.lines()
+                .any(|l| l == "ok: a write the server gives its leave for in part is written whole")
+                && text.lines().any(|l| l == "bigwrite2: 0 failures"),
+            "ctest bigwrite2 said: {}",
+            text.lines().collect::<Vec<_>>().join(" | ")
+        );
+        ensure_eq!(code, 0, "ctest bigwrite2 exits 0");
+        let rd = ok(
+            sys::stream_create(v, rt::abi::stream::READ, 0, 0),
+            "a reader",
+        )?
+        .a1 as u64;
+        let end = ok(
+            sys::stream_seek(rd, rt::abi::stream::SEEK_END, 0),
+            "its end",
+        )?
+        .a1 as u64;
+        ensure_eq!(end, n, "the file is the whole write");
+        sys::handle_close(rd);
+        for h in [out_mine, v, pager, ch] {
+            sys::handle_close(h);
+        }
+    }
+    Ok(())
+}
+
 /// STR9: a write to a file of `/tmp` is one system call at any offset (a stream's write: the VMO is the file, and a write past what the file was allowed to hold asks the
 /// server's pager inside the same call, so the caller sees no second call and no message), whatever the gap before it; a file read back with the same calls has the bytes, the
 /// connection's `READ`, `WRITE` and `APPEND` are refused (a server that gave a stream refuses them), and the length memfsd answers is the one the writes made.
@@ -69579,6 +69797,14 @@ pub fn app_main() -> i32 {
             a_tmp_file_stops_at_its_accounts_bytes,
         ),
         (
+            "a_write_larger_than_one_grant_is_written_whole",
+            a_write_larger_than_one_grant_is_written_whole,
+        ),
+        (
+            "a_write_larger_than_one_grant_is_written_whole_when_the_server_gives_leave_in_part",
+            a_write_larger_than_one_grant_is_written_whole_when_the_server_gives_leave_in_part,
+        ),
+        (
             "a_write_to_tmp_is_one_system_call_at_any_offset",
             a_write_to_tmp_is_one_system_call_at_any_offset,
         ),
@@ -71429,6 +71655,38 @@ pub fn app_main() -> i32 {
         (
             "a_grant_ahead_of_many_pages_is_one_call_and_lets_writes_through",
             stream_tests::a_grant_ahead_of_many_pages_is_one_call_and_lets_writes_through,
+        ),
+        (
+            "an_append_waiting_for_its_grant_holds_up_nobody",
+            stream_tests::an_append_waiting_for_its_grant_holds_up_nobody,
+        ),
+        (
+            "a_large_append_that_needs_a_grant_is_one_piece",
+            stream_tests::a_large_append_that_needs_a_grant_is_one_piece,
+        ),
+        (
+            "a_large_append_among_many_small_ones_finishes",
+            stream_tests::a_large_append_among_many_small_ones_finishes,
+        ),
+        (
+            "a_reader_waiting_for_the_disk_does_not_hold_the_offset",
+            stream_tests::a_reader_waiting_for_the_disk_does_not_hold_the_offset,
+        ),
+        (
+            "a_write_to_a_trapped_file_is_looked_at_whole_before_its_first_byte",
+            stream_tests::a_write_to_a_trapped_file_is_looked_at_whole_before_its_first_byte,
+        ),
+        (
+            "a_servers_own_stream_write_ends_a_wait_for_a_grant",
+            stream_tests::a_servers_own_stream_write_ends_a_wait_for_a_grant,
+        ),
+        (
+            "a_grant_taken_back_while_a_write_waits_for_pages_is_asked_as_a_write_and_a_refusal_ends_it_short",
+            stream_tests::a_grant_taken_back_while_a_write_waits_for_pages_is_asked_as_a_write_and_a_refusal_ends_it_short,
+        ),
+        (
+            "a_request_for_leave_says_whether_a_fault_or_a_write_asked",
+            stream_tests::a_request_for_leave_says_whether_a_fault_or_a_write_asked,
         ),
         (
             "a_write_past_the_grant_waits_for_the_server",

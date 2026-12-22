@@ -1,19 +1,21 @@
 //! Streams (STR1, OD394; KERNEL-V1-SPEC amendment of 2026-12-20): the transfers `stream_readv` and `stream_writev`, the calls that make and move a stream, `vmo_set_content_size`, and
 //! the two holds a transfer may take (a file VMO's **append hold** and a stream's **seek hold**: `kcore::hold`), with **no `OBJ0`** (OMM3).
 //!
-//! **A transfer** loops over chunks of at most `abi::stream::CHUNK` (64 KiB). For a write: the first chunk is copied from the caller with no hold taken (a page a pager owes is
-//! waited for, nothing having happened); the seek hold is taken if the call uses the stream's offset, the append hold if it appends or ends past the content size when it starts;
-//! then each chunk is one section of the VMO's family (`Vmos::file_write_step`: the bytes, the marks and the length together), with an interrupt window between chunks. A later
-//! chunk's source is copied with the holds held and **no wait**: a page that is not there ends the call with the short count, so a caller cannot keep a hold by never supplying
+//! **A transfer** loops over chunks of at most `abi::stream::CHUNK` (64 KiB). For a write: the first chunk is copied from the caller with no hold taken (a page a pager owes is waited for, nothing having happened); the seek hold
+//! is taken if the call uses the stream's offset, the append hold if it appends or ends past the content size when it starts; **the whole write is looked at for the pager's leave before its first byte** (`look_whole`: one
+//! comparison for a file with a limit, a walk of the grant bits for a trapped one); then each chunk is one section of the VMO's family (`Vmos::file_write_step`: the bytes, the marks and the length together), with an
+//! interrupt window between chunks. A later chunk's source is copied with the holds held and **no wait**: a page that is not there ends the call with the short count, so a caller cannot keep a hold by never supplying
 //! memory. A read copies a chunk out of the section's bytes into a kernel buffer and then to the caller's buffers.
 //!
-//! **Partial success** (KERNEL-V1-SPEC amendment, item 3): once a byte has moved, whatever stops the call (a failure, an interrupt, a kill) ends it with OK and the count; with none moved
-//! it answers the status. The call is never made again from its start: a refusal that is a page the VMO's own pager owes, or a walk's fence, is waited for **inside** the loop
-//! (`wait_need`), as `pager_supply_call` does, and the sections' own effects are all or nothing.
+//! **Nothing is held across a wait for a server** (STR26, OD451, CONCURRENCY rule 4). A transfer that has moved nothing and needs leave (a grant) or a page from a server lets go of its holds, waits, and begins again (a new place in the
+//! holds' queues, a new start for an append, the look again; `write_call`, `read_call`); one that has moved something ends short. So an append waiting for its grant holds up nobody, and one that is granted whole is still one piece.
 //!
-//! **The waits** are the holds' (a node on the waiter's stack, linked in the hold's list under the family's lock, woken by the holder's release, first waiter only; the holder runs at the
-//! best priority waiting: `kcore::hold`) and the needs of the VMO's own pages and fences. Each is ended by a named event (a release, a supply, a walk's end, a kill or an interrupt);
-//! none has a deadline or a retry. **A call holds a reference on the VMO** for its length (`retain_vmo`), so the file's record outlives every node linked in it.
+//! **Partial success** (KERNEL-V1-SPEC amendment, item 3): once a byte has moved, whatever stops the call (a failure, an interrupt, a kill) ends it with OK and the count; with none moved it answers the status. The call is never made
+//! again from its start by the kernel after a byte moved: the sections' own effects are all or nothing. A refusal that is a walk's fence or a point to pass is waited for **inside** the loop (`wait_need`): those are the kernel's own work.
+//!
+//! **The waits** are the holds' (a node on the waiter's stack, linked in the hold's list under the family's lock, woken by the holder's release, first waiter only; the holder runs at the best priority waiting: `kcore::hold`), the
+//! kernel's own points (a walk's fence, a bounded look) and, with **no hold taken**, the server's answers (a grant, a page). Each is ended by a named event (a release, a supply, a grant, a walk's end, a kill or an interrupt); none
+//! has a deadline or a retry. **A call holds a reference on the VMO** for its length (`retain_vmo`), so the file's record outlives every node linked in it.
 
 use super::*;
 use kcore::aspace::{FileAt, Put};
@@ -221,17 +223,27 @@ enum Waited {
     Again,
     /// A kill ended the wait: the call is over.
     Killed,
-    /// A holder will not wait for this (a page another process's pager owes, the caller's own space operation): the call ends with what it has, or, with nothing moved, lets go
-    /// of its holds first.
+    /// A holder will not wait for this (the caller's own space operation, which a suspension of the caller may stretch): the call ends. `run_steps` answers INTERRUPTED (nobody reads it: the operation is the calling
+    /// thread's own), and a call that has moved bytes ends with the count.
     Short,
     /// The wait ended with this status (the pager's failure, an interrupt).
     Status(Status),
+    /// A page a pager owes (or a swap area, or a grant) is what the section needs, and the call holds a hold: **nothing was waited for** (STR26, OD451). The need is back in the thread's record. A call that has moved nothing lets go of its
+    /// holds, waits for the need and begins again; one that has moved something ends short.
+    Blocked,
 }
 
 /// Wait for the need the refused section posted (the pager need of this thread's record), with no lock held: the page of the VMO's own pager or of a swap area, a walk's fence, a
 /// bounded look's preemption point. The kinds are `trap::need_restart`'s, and each is ended by the event it names (a supply, a walk's end, a kill, an interrupt).
 #[inline(never)]
 fn wait_need(holding: bool) -> Waited {
+    wait_need_as(holding, holding)
+}
+
+/// [`wait_need`], where `back` says that a need for a server's page is handed back (`Waited::Blocked`) and not waited for in place: a call that holds a hold, and a chunk of a write (its wait is made by `write_call`, a few frames up the stack, where it is short of the
+/// kernel stack's budget: STR26).
+#[inline(never)]
+fn wait_need_as(holding: bool, back: bool) -> Waited {
     let Some(need) = crate::vmofam::take_need() else {
         // (a refusal with no need: not a state a section leaves; the call ends rather than loops)
         return Waited::Status(Status::BadState);
@@ -274,25 +286,21 @@ fn wait_need(holding: bool) -> Waited {
                 Waited::Killed
             }
         }
-        kcore::aspace::NeedKind::Page => page_wait(need, holding),
+        kcore::aspace::NeedKind::Page => {
+            // (STR26: nothing is held across a wait for a server: the need goes back, and the caller lets go first)
+            if back {
+                crate::vmofam::put_need(need);
+                return Waited::Blocked;
+            }
+            page_wait(need)
+        }
     }
 }
 
-/// The wait for a page a section needs (a page of the VMO's own swap or of a pager above it). A holder's wait is no stop point (a suspended thread must not keep a hold); the pages of
-/// the caller's own buffers are never waited for under a hold (`deliver` and `gather_later` give them back).
+/// The wait for a page a section needs (a page of the VMO's own swap or of a pager above it), holding nothing. A stop point: a suspended thread keeps no hold, since it has none.
 #[inline(never)]
-fn page_wait(need: kcore::aspace::PagerNeed, holding: bool) -> Waited {
-    let r = if holding {
-        match need.pager {
-            kcore::aspace::LOOK_PAGER | kcore::aspace::FENCE_PAGER => {
-                super::waits::pager_wait(need, true)
-            }
-            _ => super::pagers::pager_wait_page_as(need, true, false),
-        }
-    } else {
-        super::waits::pager_wait(need, true)
-    };
-    match r {
+fn page_wait(need: kcore::aspace::PagerNeed) -> Waited {
+    match super::waits::pager_wait(need, true) {
         Ok(()) if super::lifecycle::killed_now().is_some() => Waited::Killed,
         Ok(()) => Waited::Again,
         Err(status) => Waited::Status(status),
@@ -301,19 +309,31 @@ fn page_wait(need: kcore::aspace::PagerNeed, holding: bool) -> Waited {
 
 /// Run one section of a file call until it answers: `step` is called in a memory section of the call's session (a pager need goes to the thread's record); `Ok(None)` is a slice that
 /// ended (a preemption point, then again), a refusal that is a need is waited for, and any other status ends it. A killed thread's call ends with `Interrupted`, which nobody reads.
+/// **A call that is `holding` a hold does not wait for a page a server owes** (STR26): the need stays in the thread's record and the answer is the refusal itself, `ksys::refuse()`, which no section of these calls answers
+/// otherwise: the caller lets go of its holds, waits (`wait_need(false)`) and begins again, or, with bytes moved, ends short.
 #[inline(never)]
 fn run_steps<T>(
     holding: bool,
+    step: impl FnMut(&mut ksys::MemCtx<'_, kmem::DirectMap>) -> Result<Option<T>, Status>,
+) -> Result<T, Status> {
+    run_steps_as((holding, holding), step)
+}
+
+/// [`run_steps`] with `back` apart from `holding` (see [`wait_need_as`]).
+#[inline(never)]
+fn run_steps_as<T>(
+    (holding, back): (bool, bool),
     mut step: impl FnMut(&mut ksys::MemCtx<'_, kmem::DirectMap>) -> Result<Option<T>, Status>,
 ) -> Result<T, Status> {
     loop {
         match super::calls::mem_section(false, &mut step) {
             Ok(Some(done)) => return Ok(done),
             Ok(None) => irq::window(),
-            Err(e) if e == ksys::refuse() => match wait_need(holding) {
+            Err(e) if e == ksys::refuse() => match wait_need_as(holding, back) {
                 Waited::Again => {}
                 Waited::Killed | Waited::Short => return Err(Status::Interrupted),
                 Waited::Status(s) => return Err(s),
+                Waited::Blocked => return Err(ksys::refuse()),
             },
             Err(e) => return Err(e),
         }
@@ -389,6 +409,7 @@ fn waiting<T>(mut f: impl FnMut() -> Result<T, UserErr>) -> Result<T, Status> {
                     Waited::Again => {}
                     Waited::Killed | Waited::Short => return Err(Status::Interrupted),
                     Waited::Status(s) => return Err(s),
+                    Waited::Blocked => return Err(Status::BadState),
                 }
             }
         }
@@ -619,6 +640,8 @@ fn write_reply(
         // (every QUOTA of the call names `a2`, 0 when no limit's count was read: the register is the caller's own argument otherwise)
         Err(Stop::Status(Status::Quota)) => Err((Status::Quota, None, Some(0))),
         Err(Stop::Status(e)) => bad(e),
+        // (`write_call` waits for these and begins again: it never answers one)
+        Err(Stop::Grant(..) | Stop::Page) => bad(Status::BadState),
     }
 }
 
@@ -666,11 +689,15 @@ fn write_prepare(
     Ok(flags)
 }
 
-/// Why a chunk of a write did not go: a status, or (STR25) QUOTA at a job's limit with the answer's `a2`: 1 if pages of a file that are not written back yet are paid for by the job that refused or
-/// one below it, else 0. One word like `Status`, carried by the `Err` of the chunks' results (so that no frame of the chain has a parameter for it: KT13). The kernel waits for nothing (OD451).
+/// Why a chunk of a write did not go: a status, QUOTA at a job's limit with the answer's `a2` (STR25: 1 if pages of a file that are not written back yet are paid for by the job that refused or
+/// one below it, else 0), or (STR26) a **wait the write has to make holding nothing**: `Grant(from, to)`, the pages `[from, to)` the pager has not allowed, or `Page`, a page of the file a server owes (its need
+/// is in the thread's record). The last two are answered only when **no byte has moved**: the call lets go of its holds, waits and begins again; with bytes moved they end the call short. One word like
+/// `Status`, carried by the `Err` of the chunks' results (so that no frame of the chain has a parameter for it: KT13). The kernel waits for nothing it holds a hold across (OD451).
 enum Stop {
     Status(Status),
     Quota(u64),
+    Grant(u32, u32),
+    Page,
 }
 
 impl From<Status> for Stop {
@@ -679,8 +706,10 @@ impl From<Status> for Stop {
     }
 }
 
-/// A write, after its vector is read and its stream and VMO are held by the call: the first chunk is copied with nothing held (a page a pager owes is waited for), then the
-/// holds are taken in their order (the stream's seek hold, then the VMO's append hold), and the chunks go one section each. A frame of its own (KT13).
+/// A write, after its vector is read and its stream and VMO are held by the call: the first chunk is copied with nothing held (a page a pager owes is waited for), then, **round by round**, the holds are taken
+/// in their order (the stream's seek hold, then the VMO's append hold), the whole write is looked at for leave, and the chunks go one section each. **A round that has to wait for a server before its first byte (a
+/// grant, a page) lets go of both holds, waits holding nothing, and the call begins again** (STR26, OD451): a new place in each hold's queue, a new start for an append, and the look again; what the pager refused
+/// stays refused (`denied`). A frame of its own (KT13).
 #[inline(never)]
 fn write_call(
     cell: &klock::aslock::AsCell,
@@ -694,32 +723,107 @@ fn write_call(
     if vec.total == 0 {
         return Ok(0);
     }
-    // (the seek hold first, the append hold second: the order every call takes them in)
-    if use_seek {
-        let got = acquire(Which::Stream(st.vmo, st.key));
-        if got != Got::Held {
-            return Err(held_status(got).into());
+    let mut denied: Option<Status> = None;
+    loop {
+        // (the seek hold first, the append hold second: the order every call takes them in)
+        if use_seek {
+            let got = acquire(Which::Stream(st.vmo, st.key));
+            if got != Got::Held {
+                return Err(held_status(got).into());
+            }
+        }
+        let r = write_appending(
+            cell,
+            (st, job),
+            (flags, offset, use_seek),
+            (&mut vec, &mut buf, denied),
+        );
+        if use_seek {
+            release(Which::Stream(st.vmo, st.key));
+        }
+        match r {
+            // (the pager refused the range and not one byte fits: its status is the call's, where it would otherwise be asked again)
+            Err(Stop::Grant(..)) if denied.is_some() => {
+                return Err(denied.map_or(Stop::Page, Stop::Status));
+            }
+            // (nothing is held now)
+            Err(stop @ (Stop::Grant(..) | Stop::Page)) => write_blocked(st, stop, &mut denied)?,
+            done => return done,
+        }
+        if super::lifecycle::killed_now().is_some() {
+            return Err(Status::Interrupted.into());
         }
     }
-    let r = write_appending(
-        cell,
-        (st, job),
-        (flags, offset, use_seek),
-        (&mut vec, &mut buf),
-    );
-    if use_seek {
-        release(Which::Stream(st.vmo, st.key));
-    }
-    r
 }
 
-/// The append hold of a write, if it needs it (an append, or a write that ends past the content size when it starts), and the chunks. A frame of its own (KT13).
+/// The wait of a write that has moved nothing, holding nothing (STR26): for the pager's answer to its request for leave (`Stop::Grant`; a refusal is kept in `denied`: the next round writes what the limit holds and
+/// ends short, or answers the pager's status if not one byte fits), or for a page a server owes (`Stop::Page`). `Ok`: begin again. A frame of its own (KT13).
+#[inline(never)]
+fn write_blocked(st: ipc::StreamObj, stop: Stop, denied: &mut Option<Status>) -> Result<(), Stop> {
+    match stop {
+        Stop::Grant(from, to) => {
+            let range = (
+                u64::from(from).saturating_mul(4096),
+                u64::from(to).saturating_mul(4096),
+            );
+            match grant_wait(st.vmo, range) {
+                Waited::Again => Ok(()),
+                Waited::Killed | Waited::Short | Waited::Status(Status::Interrupted) => {
+                    Err(Status::Interrupted.into())
+                }
+                Waited::Blocked => Err(Status::BadState.into()),
+                Waited::Status(s) => {
+                    *denied = Some(s);
+                    Ok(())
+                }
+            }
+        }
+        Stop::Page => page_blocked(st, denied),
+        other => Err(other),
+    }
+}
+
+/// The wait for a page a write's section needed (`Stop::Page`), holding nothing: the need is in the thread's record. A need for the grant of a page of a trapped file (a grant taken back between the look and the
+/// write) is the pager's answer to a request a stream write makes. A frame of its own (KT13).
+#[inline(never)]
+fn page_blocked(st: ipc::StreamObj, denied: &mut Option<Status>) -> Result<(), Stop> {
+    if let Some(need) = crate::vmofam::take_need() {
+        if need.page >= kcore::pager::GRANT_KEY {
+            let from = need
+                .page
+                .saturating_sub(kcore::pager::GRANT_KEY)
+                .saturating_mul(4096);
+            let to = from.saturating_add(u64::from(need.pages).saturating_mul(4096));
+            return match grant_wait(st.vmo, (from, to)) {
+                Waited::Again => Ok(()),
+                Waited::Killed | Waited::Short | Waited::Status(Status::Interrupted) => {
+                    Err(Status::Interrupted.into())
+                }
+                Waited::Blocked => Err(Status::BadState.into()),
+                // (the pager refused the range: kept, as a refusal of the first request is, item 3)
+                Waited::Status(s) => {
+                    *denied = Some(s);
+                    Ok(())
+                }
+            };
+        }
+        crate::vmofam::put_need(need);
+    }
+    match wait_need(false) {
+        Waited::Again => Ok(()),
+        Waited::Killed | Waited::Short => Err(Status::Interrupted.into()),
+        Waited::Status(s) => Err(s.into()),
+        Waited::Blocked => Err(Status::BadState.into()),
+    }
+}
+
+/// The append hold of a write, if it needs it (an append, or a write that ends past the content size when it starts), and the chunks. The hold is let go before this returns, whatever it returns. A frame of its own (KT13).
 #[inline(never)]
 fn write_appending(
     cell: &klock::aslock::AsCell,
     (st, job): (ipc::StreamObj, JobId),
     (flags, offset, use_seek): (u32, u64, bool),
-    (vec, buf): (&mut Vector, &mut Vec<u8>),
+    (vec, buf, denied): (&mut Vector, &mut Vec<u8>, Option<Status>),
 ) -> Result<u64, Stop> {
     let (_, seek, content) = view(st)?;
     let appending = flags & abi::stream::APPEND as u32 != 0;
@@ -732,7 +836,25 @@ fn write_appending(
             return Err(held_status(got).into());
         }
     }
-    let moved = write_chunks(cell, (st, job), (appending, start), (vec, buf));
+    // (STR26, item 1: a write larger than its first chunk looks at the whole of itself for leave before its first byte, with its holds taken; a write of one chunk is looked at by its own chunk, and one the pager has
+    // refused in part is not asked again)
+    let looked = if denied.is_none() && vec.total > buf.len() as u64 {
+        look_first(st, (appending, start), vec.total)
+    } else {
+        Ok(())
+    };
+    let moved = match looked {
+        Ok(()) => write_chunks(
+            cell,
+            (st, job),
+            (
+                u8::from(appending) | (u8::from(held || use_seek) << 1),
+                start,
+            ),
+            (vec, buf, denied),
+        ),
+        Err(e) => Err(e),
+    };
     if held {
         release(Which::File(st.vmo));
     }
@@ -747,15 +869,71 @@ fn write_appending(
     moved.map(|(n, _)| n)
 }
 
-/// The chunks of a write: each one section of the VMO's family (the bytes, the marks and the length together), a switch point between two, the later chunks' sources copied with
-/// the holds held and no wait. The bytes moved and the place the last one ended; an error only if no byte moved (the partial-success rule). A frame of its own (KT13).
+/// The need a chunk left in the thread's record, which the call will not wait for (the call ends short): dropped. A frame of its own (KT13).
+#[inline(never)]
+fn need_dropped() {
+    let _ = crate::vmofam::take_need();
+}
+
+/// The look at the whole write, as an answer of `write_chunks`: `Err(Stop::Grant)` for the range to ask for. A frame of its own (KT13).
+#[inline(never)]
+fn look_first(st: ipc::StreamObj, (appending, start): (bool, u64), total: u64) -> Result<(), Stop> {
+    match look_whole(st, (appending, start), total)? {
+        Some((from, to)) => Err(Stop::Grant(from, to)),
+        None => Ok(()),
+    }
+}
+
+/// The look at the whole write before its first byte (STR26, item 1; the call's holds are taken): the pages `[from, to)` the pager has not allowed (from the first without leave to the end of the write), or `None`
+/// when every page has leave. `start` is where the write begins (for an append, the content size as the look finds it, the append hold being held). A write of one chunk is not looked at: its chunk's section is the
+/// look. A frame of its own (KT13).
+#[inline(never)]
+fn look_whole(
+    st: ipc::StreamObj,
+    (appending, start): (bool, u64),
+    total: u64,
+) -> Result<Option<(u32, u32)>, Status> {
+    let start = if appending { content_now(st)? } else { start };
+    look_range(st, start, total)
+}
+
+/// The content size of the stream's file now (the append hold is held, so it is where an append begins). A frame of its own (KT13).
+#[inline(never)]
+fn content_now(st: ipc::StreamObj) -> Result<u64, Status> {
+    Ok(view(st)?.2)
+}
+
+/// The steps of the look over `[start, start + total)` (`look_whole`'s body: the cursor is a `FileAt`, which is large). A frame of its own (KT13).
+#[inline(never)]
+fn look_range(st: ipc::StreamObj, start: u64, total: u64) -> Result<Option<(u32, u32)>, Status> {
+    let mut at = FileAt::NEW;
+    at.set_view(st.file);
+    let look = run_steps(true, |m| {
+        let f = m.mem.fam(st.vmo);
+        f.vmos
+            .file_look_step(st.vmo.id, (start, total), &mut at)
+            .map_err(ksys::stream::file_status)
+    })?;
+    Ok(match look {
+        kcore::aspace::Look::Leave => None,
+        kcore::aspace::Look::Ask => Some(at.grant_pages()),
+    })
+}
+
+/// The chunks of a write: first the look at the whole write, then each chunk one section of the VMO's family (the bytes, the marks and the length together), a switch point between two, the later chunks' sources copied with
+/// the holds held and no wait. The bytes moved and the place the last one ended; an error only if no byte moved (the partial-success rule): once a byte has moved, **a chunk that would have to wait for a server (a grant that
+/// was taken back, a page) ends the call short** instead (STR26, item 4). A frame of its own (KT13).
 #[inline(never)]
 fn write_chunks(
     cell: &klock::aslock::AsCell,
     (st, job): (ipc::StreamObj, JobId),
-    (appending, start): (bool, u64),
-    (vec, buf): (&mut Vector, &mut Vec<u8>),
+    (mode, start): (u8, u64),
+    (vec, buf, denied): (&mut Vector, &mut Vec<u8>, Option<Status>),
 ) -> Result<(u64, u64), Stop> {
+    // (`mode`: bit 0 an append, bit 1 the call holds a hold: STR26)
+    let appending = mode & 1 != 0;
+    let flags = u8::from(denied.is_some()) | (mode & 2);
+    // (a write of one chunk is looked at by its own chunk; a refusal the pager gave already is the chunks' to apply)
     let mut moved = 0u64;
     let mut end = start;
     let mut at = start;
@@ -764,7 +942,7 @@ fn write_chunks(
     loop {
         let want = buf.len();
         let off = if appending { None } else { Some(at) };
-        match write_chunk(st, job, off, (buf, rest)) {
+        match write_chunk(st, job, off, (buf, rest, flags)) {
             Ok((n, wrote_at)) => {
                 moved = moved.saturating_add(n as u64);
                 end = wrote_at.saturating_add(n as u64);
@@ -777,6 +955,9 @@ fn write_chunks(
             Err(e) => {
                 if moved == 0 {
                     return Err(e);
+                }
+                if matches!(e, Stop::Page) {
+                    need_dropped();
                 }
                 break;
             }
@@ -794,7 +975,7 @@ fn write_chunks(
         };
         if short {
             // (a source page that is not there: this chunk is the last and the call ends with what it has, so a grant is asked for this chunk alone: nothing after it will be written)
-            if let Some((n, w)) = write_last(st, job, (appending, at), (buf, 0)) {
+            if let Some((n, w)) = write_last(st, job, (appending, at), (buf, flags)) {
                 moved = moved.saturating_add(n as u64);
                 end = w.saturating_add(n as u64);
             }
@@ -823,44 +1004,53 @@ fn refill(
     Some(more.is_some())
 }
 
-/// The last chunk of a call whose source ran out of pages (`write_chunks`): written as any chunk is (it may wait for a grant), and what it wrote, if anything. A frame of its own (KT13).
+/// The last chunk of a call whose source ran out of pages (`write_chunks`): written as any chunk is, and what it wrote, if anything (bytes have moved, so a refusal, or a wait it would have to make, ends the call
+/// short). A frame of its own (KT13).
 #[inline(never)]
 fn write_last(
     st: ipc::StreamObj,
     job: JobId,
     (appending, at): (bool, u64),
-    (buf, more): (&[u8], u64),
+    (buf, flags): (&[u8], u8),
 ) -> Option<(usize, u64)> {
-    // (the chunk after the first: bytes have moved, so a refusal ends the call short)
-    write_chunk(
+    match write_chunk(
         st,
         job,
         if appending { None } else { Some(at) },
-        (buf, more),
-    )
-    .ok()
+        (buf, 0, flags),
+    ) {
+        Ok(done) => Some(done),
+        Err(e) => {
+            if matches!(e, Stop::Page) {
+                need_dropped();
+            }
+            None
+        }
+    }
 }
 
 /// What one pass of a chunk's sections ended with.
 enum Wrote {
-    /// The bytes written and where.
-    Done(usize, u64),
-    /// The chunk ends past the file's limit and the file's pager has not allowed it: wait for a grant (STR2).
-    Grant,
+    /// The bytes written and where, and whether the write raised the file's limit (the server's own side).
+    Done(usize, u64, bool),
+    /// The chunk ends past the file's limit, or in a page of a trapped file, that the pager has not allowed: the range to ask for is in `at` (STR2).
+    Grant(u32, u32),
+    /// A page a server owes is needed (STR26): the need is in the thread's record, and the wait is the call's, made holding nothing, a few frames up.
+    Page,
     /// The pages the write pays for were refused by a job's limit (STR25): QUOTA at once, and `a2` of the answer (1 if pages not written back yet are paid for at or below the job that refused).
     Refused(u64),
 }
 
 /// One chunk of a write, in the sections of the VMO's family, with the code-creation policy's claim (T384) in the first: the bytes written and where. `more` is what the whole write has left
-/// after this chunk, which a grant is asked up to (one request for `[limit, end of the whole write)`). A chunk that ends past the limit of a file whose growth a pager allows **asks the pager and
-/// waits**, holding the append hold and no lock, until it grants, fails the range, dies, or the thread is interrupted or killed; a failed range lets the chunk write what the limit holds and
-/// end short (the status, if none fits). A frame of its own (KT13).
+/// after this chunk, which a grant is asked up to (one request for `[limit, end of the whole write)`). A chunk that ends past the limit of a file whose growth a pager allows **waits for nothing** (STR26):
+/// it answers `Stop::Grant` (the call, if it has moved nothing, lets go of its holds, asks and begins again; with bytes moved it ends short). `denied` says that the pager refused the range: the chunk writes
+/// what the limit holds and ends short, or answers the pager's status if not one byte fits. A frame of its own (KT13).
 #[inline(never)]
 fn write_chunk(
     st: ipc::StreamObj,
     job: JobId,
     off: Option<u64>,
-    (data, more): (&[u8], u64),
+    (data, more, flags): (&[u8], u64, u8),
 ) -> Result<(usize, u64), Stop> {
     let mut at = FileAt::NEW;
     // (STR4, STR20: through a File the server's grants bind the write: the limit, and each page of a trapped file it dirties; a stream made from a VMO handle is the server's own side: it asks nobody and raises the limit)
@@ -869,10 +1059,12 @@ fn write_chunk(
     at.set_rights(st.commit || st.granted, st.resize);
     // (STR5: the writer pays for the pages of a pager's file it makes dirty or makes)
     at.set_actor(job);
+    // (the pager refused the range: write what the limit holds. A call that holds a hold does not wait for a server in the chunk; one that holds nothing waits in place, as before: STR26 item 2)
+    at.set_call(flags & 1 != 0, flags & 2 != 0);
     chunk_rounds(st, job, (off, data, more), &mut at)
 }
 
-/// `write_chunk`'s loop over the rounds of a chunk, `at` being the call's place in it. A frame of its own (KT13).
+/// What the round of a chunk answered, as the call's: the range to ask the pager for stays `Stop::Grant` (the caller that has a refusal of the pager's turns it into its status). A frame of its own (KT13).
 #[inline(never)]
 fn chunk_rounds(
     st: ipc::StreamObj,
@@ -880,16 +1072,17 @@ fn chunk_rounds(
     (off, data, more): (Option<u64>, &[u8], u64),
     at: &mut FileAt,
 ) -> Result<(usize, u64), Stop> {
-    let mut refused: Option<Status> = None;
-    loop {
-        match chunk_round(st, job, (off, data, more), at)? {
-            Wrote::Done(n, wrote_at) => return Ok((n, wrote_at)),
-            Wrote::Grant => granted(st, at, &mut refused)?,
-            Wrote::Refused(a2) => return Err(Stop::Quota(a2)),
+    match chunk_round(st, job, (off, data, more), at)? {
+        Wrote::Done(n, wrote_at, raised) => {
+            // (the server's own write raised the limit: the writers waiting for a grant it covers go on, as after its `vmo_set_content_size`. They hold nothing, so nothing kept this write out)
+            if raised {
+                grant_wake(st.vmo);
+            }
+            Ok((n, wrote_at))
         }
-        if super::lifecycle::killed_now().is_some() {
-            return Err(Status::Interrupted.into());
-        }
+        Wrote::Grant(from, to) => Err(Stop::Grant(from, to)),
+        Wrote::Page => Err(Stop::Page),
+        Wrote::Refused(a2) => Err(Stop::Quota(a2)),
     }
 }
 
@@ -910,7 +1103,7 @@ fn quota_refused(f: &mut kcore::vmofam::Sec<'_, kmem::DirectMap>) -> Wrote {
     Wrote::Refused(a2)
 }
 
-/// The sections of one chunk until it is written or needs a grant (`write_chunk`'s loop body). A frame of its own (KT13).
+/// The sections of one chunk until it is written or has to wait for a server (`write_chunk`'s body), `at` being the call's place in it. A frame of its own (KT13).
 #[inline(never)]
 fn chunk_round(
     st: ipc::StreamObj,
@@ -919,8 +1112,9 @@ fn chunk_round(
     at: &mut FileAt,
 ) -> Result<Wrote, Status> {
     let now = thread::now_ns();
-    // (the call's holds are held: a wait in the chunk is no stop point)
-    run_steps(true, |m| {
+    // (the call's holds are held: a wait in the chunk is no stop point, and a wait for a server is not made: STR26)
+    let holding = at.holding();
+    let stepped = run_steps_as((holding, true), |m| {
         ksys::write_claim(m.mem, st.vmo, job)?;
         let mut f = m.mem.fam(st.vmo);
         // (STR6: the job that refuses this section's charge is noted on the hart; one an earlier section left is dropped first)
@@ -937,42 +1131,26 @@ fn chunk_round(
             },
             at,
         ) {
-            Ok(Some((n, wrote_at))) => Ok(Some(Wrote::Done(n, wrote_at))),
+            Ok(Some((n, wrote_at))) => Ok(Some(Wrote::Done(n, wrote_at, at.limit_raised()))),
             Ok(None) => Ok(None),
-            Err(kcore::aspace::VmoError::NeedGrant) => Ok(Some(Wrote::Grant)),
+            Err(kcore::aspace::VmoError::NeedGrant) => {
+                let (from, to) = at.grant_pages();
+                Ok(Some(Wrote::Grant(from, to)))
+            }
             // (STR25: refused at a limit: QUOTA at once, and whether pages not written back yet hold the room)
             Err(kcore::aspace::VmoError::Quota) => Ok(Some(quota_refused(&mut f))),
             Err(e) => Err(ksys::stream::file_status(e)),
         }
-    })
+    });
+    match stepped {
+        // (STR26: a page a server owes: the need is in the thread's record)
+        Err(e) if e == ksys::refuse() => Ok(Wrote::Page),
+        other => other,
+    }
 }
 
-/// After a section answered `NeedGrant`: wait for the pager, and say what the write does next: `Ok` to try the section again (a grant, or the pager refused the range and the section now takes what
-/// fits: `at` and `refused` say so), `Err` when the call ends with that status (interrupted or killed; or the refusal came again with not one byte fitting). A frame of its own (KT13).
-#[inline(never)]
-fn granted(
-    st: ipc::StreamObj,
-    at: &mut FileAt,
-    refused: &mut Option<Status>,
-) -> Result<(), Status> {
-    // (the pager refused the range and not one byte fits under the limit: the call's status)
-    if let Some(s) = *refused {
-        return Err(s);
-    }
-    match grant_wait(st.vmo, at.grant_need()) {
-        Waited::Again => {}
-        Waited::Killed | Waited::Short => return Err(Status::Interrupted),
-        Waited::Status(Status::Interrupted) => return Err(Status::Interrupted),
-        Waited::Status(s) => {
-            *refused = Some(s);
-            at.deny_grant();
-        }
-    }
-    Ok(())
-}
-
-/// Wait for the pager of file VMO `vmo` to allow growth over bytes `[from, to)` (STR2): the thread holds the call's append hold and no lock, and is not stopped by a suspension. Ended by a
-/// grant that covers the page at `from`, a failure of that range, the pager's death, a kill or an interrupt; no deadline.
+/// Wait for the pager of file VMO `vmo` to allow growth over bytes `[from, to)` (STR2), **holding nothing** (STR26): the call let go of its holds before it came here. Ended by a grant that covers the page at `from`,
+/// a failure of that range, the pager's death, a kill or an interrupt; no deadline.
 #[inline(never)]
 fn grant_wait(vmo: kcore::aspace::VmoRef, (from, to): (u64, u64)) -> Waited {
     match super::pagers::pager_wait_grant(vmo, (from, to)) {
@@ -1018,6 +1196,7 @@ fn gather_waiting(
                     Waited::Again => {}
                     Waited::Killed | Waited::Short => return Err(Status::Interrupted),
                     Waited::Status(s) => return Err(s),
+                    Waited::Blocked => return Err(Status::BadState),
                 }
             }
         }
@@ -1080,6 +1259,7 @@ fn read_call(
                     Waited::Again => {}
                     Waited::Killed | Waited::Short => return Err(Status::Interrupted),
                     Waited::Status(s) => return Err(s),
+                    Waited::Blocked => return Err(Status::BadState),
                 }
             }
         }
@@ -1111,6 +1291,8 @@ fn read_chunks(
         buf.resize(want, 0);
         let got = match read_chunk(st, at, &mut buf, holding) {
             Ok(n) => n,
+            // (STR26: a page a server owes, with the seek hold held: nothing was waited for. Nothing moved: the call lets go and waits; else it ends short)
+            Err(e) if e == ksys::refuse() => return read_blocked(moved, at),
             Err(e) => {
                 return if moved == 0 {
                     ReadEnd::Failed(e)
@@ -1137,6 +1319,18 @@ fn read_chunks(
         }
     }
     ReadEnd::Done(moved, at)
+}
+
+/// A read's chunk met a page a server owes while the call holds the seek hold (STR26): with nothing moved the call gives the need back to be waited for without the hold (`ReadEnd::Blocked`); with bytes moved it ends short
+/// there. A frame of its own (KT13).
+#[inline(never)]
+fn read_blocked(moved: u64, at: u64) -> ReadEnd {
+    let need = crate::vmofam::take_need();
+    match need {
+        Some(n) if moved == 0 => ReadEnd::Blocked(n),
+        _ if moved == 0 => ReadEnd::Failed(Status::BadState),
+        _ => ReadEnd::Done(moved, at),
+    }
 }
 
 /// Why a copy out gave nothing.
@@ -1182,6 +1376,7 @@ fn deliver(
                             return Err(Delivery::Status(Status::Interrupted))
                         }
                         Waited::Status(s) => return Err(Delivery::Status(s)),
+                        Waited::Blocked => return Err(Delivery::Status(Status::BadState)),
                     }
                 }
                 return Ok(done);
@@ -1287,7 +1482,7 @@ pub(super) fn set_size_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply 
     }
 }
 
-/// The server's own growth raised the limit: the writers waiting for a grant the new limit covers go on (STR2). A frame of its own (KT13).
+/// The server's own growth raised the limit: the writers waiting for a grant the new limit covers go on (STR2). It takes the family's section and the pager's lock once per chunk that raised the limit, with or without a waiter (a count would be one more shared word; a chunk that raises the limit is one in a page's worth of the server's writes). A frame of its own (KT13).
 #[inline(never)]
 fn grant_wake(id: kcore::aspace::VmoRef) {
     let mut mem = crate::vmofam::Session::local();

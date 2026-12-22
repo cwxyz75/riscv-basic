@@ -1828,7 +1828,7 @@ pub mod sys {
         syscall(JOB_EXCEPTION_CHANNEL, [job as usize, 0, 0, 0, 0, 0])
     }
     /// A pager (MM9): returns the pager handle (a1) and the user end of the channel the kernel writes its page requests on (a2), each
-    /// `abi::pager::REQUEST_BYTES` bytes: key, byte offset, byte length, kind, 0.
+    /// `abi::pager::REQUEST_BYTES` bytes: key, byte offset, byte length, kind, who (0, except a GRANT a fault made: `abi::pager::BY_FAULT`, STR26).
     pub fn pager_create() -> Ret {
         syscall(PAGER_CREATE, [0; 6])
     }
