@@ -6102,7 +6102,7 @@ pub fn a_request_for_leave_says_whether_a_fault_or_a_write_asked() -> Outcome {
             TD_MAP,
             0,
             4 * TD_PAGE,
-            PF_R | PF_W
+            PF_R | PF_W | MW
         )),
         Some(S::Ok),
         "map the view"
