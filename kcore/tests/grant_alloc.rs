@@ -35,7 +35,7 @@ fn an_attach_that_cannot_make_its_note_room_changes_nothing() {
     loop {
         failalloc::start(n);
         failalloc::arm();
-        let r = vmos.attach_grants(id, (1, ObjId::NONE), (5, &mut 0));
+        let r = vmos.attach_grants(id, (1, ObjId::NONE), (5, &mut 1));
         let reached = failalloc::disarm() >= n;
         failalloc::start(0);
         match r {

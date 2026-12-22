@@ -44,8 +44,8 @@ pub fn file_status(e: VmoError) -> Status {
 /// handle: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED for READ or WRITE the flags ask for and the handle lacks; then the job: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED for no MANAGE or a creation
 /// policy that denies streams; INVALID_ARGS for a seek offset past the user limit; NOT_SUPPORTED for a VMO the stream's rights cannot be served on: **the read gate** (a stream with READ only: device
 /// memory) and **the write gate** (a stream with WRITE: device, DMA and LARGE VMOs, a pager's VMO that is not a file, one with a pager above it, a RESERVE child; STR18)), then QUOTA, then
-/// NO_MEMORY. Every VMO has a content size and the file's record is made here if it has none. **Nothing is made on an error**: the VMO's reference, the stream's record and the file's record go
-/// back. The stream holds one reference on the VMO.
+/// NO_MEMORY. Every VMO has a content size and the file's record is made here if it has none. **Nothing of the stream is left on an error**: the VMO's reference and the stream's record go back; the file's record, once made, stays until the VMO dies (it is bounded, one per VMO, and paid by
+/// the VMO's own record). The stream holds one reference on the VMO.
 #[inline(never)]
 pub fn create_in<M: PhysMem>(
     objs: &mut Kobjs,
@@ -118,7 +118,7 @@ fn stream_finish<M: PhysMem>(
             return Err(Status::NoMemory);
         }
     };
-    let (key, made, granted) = stream_key(
+    let (key, granted) = stream_key(
         mem,
         vmo,
         flags,
@@ -139,7 +139,7 @@ fn stream_finish<M: PhysMem>(
             (commit, resize, granted),
             Rights(rights),
         ),
-        (payer, made),
+        payer,
     )
 }
 
@@ -154,7 +154,7 @@ fn make_in<M: PhysMem>(
     handles: &klock::htcell::HtCell,
     mem: &mut dyn MemAccess<M>,
     ((vmo, key, view, write), (commit, resize, granted), rights): StreamParts,
-    (payer, made): (kcore::job::Payer, bool),
+    payer: kcore::job::Payer,
 ) -> Result<Handle, Status> {
     let body = ipc::StreamObj {
         vmo,
@@ -168,7 +168,7 @@ fn make_in<M: PhysMem>(
     let mut quota = Quota::new(mem.ledger(), payer);
     let obj = ipc::stream_object_create_with(objs, handles.held_mut(), body, rights, &mut quota);
     if obj.is_err() {
-        stream_undo(mem, body, made);
+        stream_undo(mem, body);
     }
     obj
 }
@@ -215,9 +215,8 @@ fn stream_key<M: PhysMem>(
     flags: u64,
     seek: u64,
     (counted, (node, mut rec_node)): (Option<Hold>, (kcore::sched::Tid, kcore::sched::Tid)),
-) -> Result<(u64, bool, bool), Status> {
+) -> Result<(u64, bool), Status> {
     let f = mem.fam(vmo);
-    let had_node = rec_node != 0;
     if f.vmos.retain(vmo.id).is_err() {
         mem.end();
         mem.hold_nodes().retire(node);
@@ -236,10 +235,9 @@ fn stream_key<M: PhysMem>(
             // (the file's granter as of this stream's making, which only this stream's commit rights read: review item 2; the record is this call's if its node was taken)
             let granted = f.vmos.file_has_granter(vmo.id);
             mem.end();
-            let made = had_node && rec_node == 0;
             // (a record another call made meanwhile leaves this one's node unused)
             retire_unused(mem, rec_node);
-            Ok((k, made, granted))
+            Ok((k, granted))
         }
         Err(e) => {
             let f = mem.fam(vmo);
@@ -255,14 +253,9 @@ fn stream_key<M: PhysMem>(
 
 /// A stream whose object could not be made: its record and the VMO's reference go back. A frame of its own (KT13).
 #[inline(never)]
-fn stream_undo<M: PhysMem>(mem: &mut dyn MemAccess<M>, body: ipc::StreamObj, made: bool) {
+fn stream_undo<M: PhysMem>(mem: &mut dyn MemAccess<M>, body: ipc::StreamObj) {
     let f = mem.fam(body.vmo);
     let removed = f.vmos.stream_remove(body.vmo.id, body.key);
-    // (review item 5: the record this call made goes with its stream if nothing else uses it: a refused call leaves nothing behind)
-    let mut rec_node = 0;
-    if made {
-        f.vmos.file_rec_unmake_unused(body.vmo.id, &mut rec_node);
-    }
     if body.view {
         f.vmos.file_out_drop(
             body.vmo.id,
@@ -280,7 +273,6 @@ fn stream_undo<M: PhysMem>(mem: &mut dyn MemAccess<M>, body: ipc::StreamObj, mad
             mem.hold_nodes().retire(node);
         }
     }
-    retire_unused(mem, rec_node);
 }
 
 /// The stream a handle names, with no right needed (`stream_seek` and `stream_set_flags` change the stream's own words, which every handle to it shares): BAD_HANDLE, WRONG_TYPE.
@@ -513,14 +505,8 @@ pub fn create_view_in<M: PhysMem>(
     if rights.contains(Rights::WRITE) {
         flags |= ipc::vmo_obj::WRITE;
     }
-    let (server, made) = view_counted(mem, vmo, flags)?;
-    view_made(
-        objs,
-        handles,
-        mem,
-        (vmo, flags, server),
-        (rights, payer, made),
-    )
+    let server = view_counted(mem, vmo, flags)?;
+    view_made(objs, handles, mem, (vmo, flags, server), (rights, payer))
 }
 
 /// `create_view_in`'s end, with the view counted: the object and its handle, then the level; on a refusal the count and the reference go back. A frame of its own (KT13).
@@ -530,13 +516,13 @@ fn view_made<M: PhysMem>(
     handles: &klock::htcell::HtCell,
     mem: &mut dyn MemAccess<M>,
     (vmo, flags, server): (VmoRef, u8, Option<kcore::object::ObjId>),
-    (rights, payer, rec_made): (Rights, kcore::job::Payer, bool),
+    (rights, payer): (Rights, kcore::job::Payer),
 ) -> Result<Handle, Status> {
     let mut quota = Quota::new(mem.ledger(), payer);
     let made =
         ipc::vmo_object_create_flags(objs, handles.held_mut(), (vmo, flags), rights, &mut quota);
     if made.is_err() {
-        view_undo(mem, vmo, flags, rec_made);
+        view_undo(mem, vmo, flags);
         return made;
     }
     // (the first view takes the level down, in this call: under the maker's `OBJ`, from the count read there. A maker that is gone, or none, has no level)
@@ -573,7 +559,7 @@ fn view_counted<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     vmo: VmoRef,
     flags: u8,
-) -> Result<(Option<kcore::object::ObjId>, bool), Status> {
+) -> Result<Option<kcore::object::ObjId>, Status> {
     let mut node = rec_node_for(mem, vmo)?;
     let f = mem.fam(vmo);
     if f.vmos.retain(vmo.id).is_err() {
@@ -585,27 +571,27 @@ fn view_counted<M: PhysMem>(
         exec: flags & ipc::vmo_obj::EXEC != 0,
         write: flags & ipc::vmo_obj::WRITE != 0,
     };
-    let made = match f.vmos.file_rec_ensure(vmo.id, &mut node) {
-        Ok(m) => m,
+    match f.vmos.file_rec_ensure(vmo.id, &mut node) {
+        Ok(_) => {}
         Err(e) => {
             let _ = f.vmos.release(f.mm, f.jobs, vmo.id);
             mem.end();
             retire_unused(mem, node);
             return Err(file_status(e));
         }
-    };
+    }
     let counted = f.vmos.file_out_add(vmo.id, hold);
     debug_assert!(counted, "the file's record was just made");
     let server = f.vmos.file_server(vmo.id);
     mem.end();
     // (a record another call made meanwhile leaves this one's node unused)
     retire_unused(mem, node);
-    Ok((server, made))
+    Ok(server)
 }
 
 /// A view whose object could not be made: its reference and its place in the counts go back. A frame of its own (KT13).
 #[inline(never)]
-fn view_undo<M: PhysMem>(mem: &mut dyn MemAccess<M>, vmo: VmoRef, flags: u8, rec_made: bool) {
+fn view_undo<M: PhysMem>(mem: &mut dyn MemAccess<M>, vmo: VmoRef, flags: u8) {
     let f = mem.fam(vmo);
     f.vmos.file_out_drop(
         vmo.id,
@@ -614,12 +600,6 @@ fn view_undo<M: PhysMem>(mem: &mut dyn MemAccess<M>, vmo: VmoRef, flags: u8, rec
             write: flags & ipc::vmo_obj::WRITE != 0,
         },
     );
-    // (review item 5: the record this call made goes with its view if nothing else uses it)
-    let mut node = 0;
-    if rec_made {
-        f.vmos.file_rec_unmake_unused(vmo.id, &mut node);
-    }
     let _ = f.vmos.release(f.mm, f.jobs, vmo.id);
     mem.end();
-    retire_unused(mem, node);
 }

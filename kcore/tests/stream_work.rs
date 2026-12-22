@@ -221,7 +221,7 @@ fn a_note_queued_under_a_dead_maker_serves_the_next_one() {
         .unwrap()
     {}
     // (STR18: the file's record is made by the first thing that needs it: here a count of an outside holder, then a claim)
-    vmos.file_rec_ensure(id.id, &mut 0).unwrap();
+    vmos.file_rec_ensure(id.id, &mut 1).unwrap();
     let (a, b) = (
         ObjId::from_words([1, 0]).unwrap(),
         ObjId::from_words([2, 0]).unwrap(),

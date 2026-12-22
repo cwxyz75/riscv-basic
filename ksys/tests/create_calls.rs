@@ -825,7 +825,7 @@ mod payer {
             let p = self.us.shared.procs.get(&1).unwrap();
             if view {
                 // (STR18: the file's record is made by what first needs it: here, the view)
-                self.vmos.file_rec_ensure(id.id, &mut 0).unwrap();
+                self.vmos.file_rec_ensure(id.id, &mut 1).unwrap();
                 assert!(self.vmos.file_out_add(id.id, kcore::aspace::Hold::NONE));
             }
             self.vmos.retain(id.id).unwrap();

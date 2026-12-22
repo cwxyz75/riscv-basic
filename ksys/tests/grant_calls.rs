@@ -573,3 +573,39 @@ fn the_servers_own_growth_ends_the_waits_its_new_limit_covers() {
     end_waits(&mut w.env, &e);
     assert_eq!(w.result_of(10), Some(Ok(())));
 }
+
+/// STR18 (review round 2): a stream records, when it is made, whether the file had a granter (`StreamObj::granted`, which the kernel's write reads as `st.commit || st.granted`): a stream made before
+/// `pager_attach_grants` has `granted` false for good, one made after has it true. The rest (that a write commits inside the grant, and not before) is the suite's
+/// `a_stream_made_after_a_granter_commits_inside_the_grant`.
+#[test]
+fn a_stream_records_whether_the_file_had_a_granter_when_it_was_made() {
+    let mut w = world();
+    let (id, vh) = w.file(16, 100);
+    let sh = Handle(vh);
+    let make = |w: &mut W| -> ipc::StreamObj {
+        let r = {
+            let ksys::UserState { shared, sec, .. } = &mut w.us;
+            let p = shared.procs.get(&1).unwrap();
+            let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+            ksys::stream::create_in(
+                &mut kcore::ipc::Kobjs::new(&shared.reg, sec),
+                (&p.handles, JobId::ROOT),
+                &mut mem,
+                &[sh.0, abi::stream::WRITE, 0, 0, 0, 0],
+            )
+        };
+        let h = r.expect("a stream");
+        let ksys::UserState { shared, sec, .. } = &mut w.us;
+        let p = shared.procs.get(&1).unwrap();
+        ksys::stream::stream_named(&kcore::ipc::Kobjs::new(&shared.reg, sec), &p.handles, h)
+            .expect("the stream")
+    };
+    assert!(!w.vmos.file_has_granter(id));
+    let before = make(&mut w);
+    assert!(!before.granted, "no granter yet");
+    w.attach(vh, KEY).unwrap();
+    assert!(w.vmos.file_has_granter(id));
+    let after = make(&mut w);
+    assert!(after.granted, "a granter at the making");
+    assert!(!before.granted, "a stream made before keeps what it saw");
+}

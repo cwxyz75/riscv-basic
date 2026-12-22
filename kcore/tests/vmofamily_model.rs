@@ -1247,9 +1247,9 @@ fn a_files_outside_counts_equal_a_recount_of_its_holders() {
             .unwrap();
         // (STR18: every VMO has a content size from its creation; the file's record is made by the first thing that needs it: here the model's own, with no node)
         assert_eq!(vmos.file_content(file.id).map(|c| c.0), Some(VPAGES * PAGE));
-        assert_eq!(vmos.file_rec_ensure(file.id, &mut 0), Ok(true));
+        assert_eq!(vmos.file_rec_ensure(file.id, &mut 1), Ok(true));
         assert_eq!(
-            vmos.file_rec_ensure(file.id, &mut 0),
+            vmos.file_rec_ensure(file.id, &mut 1),
             Ok(false),
             "made once"
         );

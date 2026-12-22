@@ -276,6 +276,14 @@ impl Vmos {
         if v.file.is_some() {
             return Ok(false);
         }
+        // (review round 2: a record is never built with no node: a caller that saw `has_file` true and finds no record (it cannot go while the VMO lives, but a caller must not rely on it) gets NO_MEMORY and retries)
+        debug_assert!(
+            *node != 0,
+            "a file's record needs the hold node its caller made"
+        );
+        if *node == 0 {
+            return Err(VmoError::NoMemory);
+        }
         let held = v.content;
         // (STR7: the room for the note this file's last outside holder's end leaves, made before the record: a hold's end never allocates)
         self.reserve_file_note()?;
@@ -303,25 +311,6 @@ impl Vmos {
     pub fn file_has_granter(&self, id: u64) -> bool {
         self.vmo(id)
             .is_some_and(|v| v.file.as_deref().is_some_and(|f| f.granter.is_some()))
-    }
-
-    /// Take back the record a refused call made (STR18, review item 5): the call made it in an earlier section (`file_rec_ensure` answered `true`) and its object was then refused. Done in the section that
-    /// takes out what the call added to the record (its stream, its view's count): the record goes only if it is **unused** now (no stream, no maker, no granter, no outside holder, no note queued): another
-    /// call that used it since keeps it. Its node is given back in `node` (to retire after the section). Whether the record went.
-    pub fn file_rec_unmake_unused(&mut self, id: u64, node: &mut crate::sched::Tid) -> bool {
-        let unused = self.vmo(id).is_some_and(|v| {
-            v.file.as_deref().is_some_and(|f| {
-                f.streams.is_empty()
-                    && f.server.is_none()
-                    && f.granter.is_none()
-                    && f.outside == 0
-                    && !f.pending
-            })
-        });
-        if unused {
-            self.file_rec_unmake(id, node);
-        }
-        unused
     }
 
     /// **The read gate** (STR18, U5): what a stream read passes: the VMO is there and is not device memory, which `vmo_read` refuses too. Any other VMO `vmo_read` can read is read through a stream: a
