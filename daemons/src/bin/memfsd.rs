@@ -63,7 +63,7 @@ fn store_status(status: i32) -> StoreError {
 impl Vmos for SysVmos {
     type Vmo = u64;
 
-    fn create(&mut self, bytes: usize) -> Result<u64, StoreError> {
+    fn create(&mut self, bytes: usize, len: usize) -> Result<u64, StoreError> {
         // (a RESERVE VMO: nothing is charged until its pages are committed, and then to memfsd's job: OD212, the server pays)
         let r = sys::vmo_create_bytes(
             bytes as u64,
@@ -73,7 +73,16 @@ impl Vmos for SysVmos {
         if r.status != 0 {
             return Err(StoreError::NoMemory);
         }
-        Ok(r.a1 as u64)
+        let v = r.a1 as u64;
+        // (STR18: a VMO is made with `bytes` of content, and the file's length is its content size from its creation: a shrink of a VMO nothing has written, which moves a number)
+        if len != bytes {
+            let c = sys::vmo_set_content_size(v, len as u64);
+            if c.status != 0 {
+                sys::handle_close(v);
+                return Err(store_status(c.status));
+            }
+        }
+        Ok(v)
     }
 
     fn size(&self, v: &u64) -> usize {
@@ -135,11 +144,8 @@ impl Vmos for SysVmos {
         sys::handle_close(v);
     }
 
-    fn attach_stream(&mut self, v: &u64, key: u64, len: usize) -> Result<(), StoreError> {
-        let r = sys::vmo_set_content_size(*v, len as u64);
-        if r.status != 0 {
-            return Err(store_status(r.status));
-        }
+    fn attach_stream(&mut self, v: &u64, key: u64) -> Result<(), StoreError> {
+        // (STR18: the content size is the file's length from the VMO's creation, and every resize says the new one: the grants are all this step asks of the kernel)
         let r = sys::pager_attach_grants(self.pager, *v, key);
         if r.status != 0 {
             return Err(store_status(r.status));
@@ -148,7 +154,7 @@ impl Vmos for SysVmos {
     }
 
     fn claim_stream(&mut self, v: &mut u64, key: u64) -> Result<(), StoreError> {
-        // (STR15: a size claims nothing. The file's maker is a new object that is claimed explicitly, and it has WAIT: the level NO_HOLDERS is on its handle. Nothing is replaced until every step has
+        // (STR15: a size claims nothing; STR18: a claim makes the file's record if the VMO has none. The file's maker is a new object that is claimed explicitly, and it has WAIT: the level NO_HOLDERS is on its handle. Nothing is replaced until every step has
         // succeeded, and the grants stay the VMO's, so a refusal here leaves the file as it was and the next open claims again)
         let m = sys::vmo_create_maker(*v, 0);
         if m.status != 0 {
@@ -740,8 +746,18 @@ impl Tree {
         }
     }
 
-    /// Take back what the writers of /tmp file `node` were allowed and have not used: the VMO's limit goes down to its content size (to a page), and the account
-    /// is given the rest back. `false` if the file has no such VMO or the kernel refused.
+    /// The limit of the growth of the VMO `v` as the kernel has it (the VMO topic's `limit`, STR18), `None` if the kernel refused.
+    fn limit_of(v: u64) -> Option<u64> {
+        let mut buf = [0u8; rt::abi::info::VmoInfo::BYTES];
+        if sys::object_get_info(v, rt::abi::info::VMO, &mut buf).status != 0 {
+            return None;
+        }
+        Some(rt::abi::info::VmoInfo::from_bytes(&buf).limit)
+    }
+
+    /// Take back what the writers of /tmp file `node` were allowed and have not used: the range from the file's end (to a page) to the top of the address space is revoked, so the VMO's limit
+    /// goes down to its content size (to a page) and the account is given the rest back. `pager_revoke` answers the bytes taken back (STR18: one meaning for every file); the limit that is left
+    /// is read from the VMO topic. `false` if the file has no such VMO or the kernel refused.
     fn revoke(&mut self, node: NodeId) -> bool {
         let Some(v) = self.vmo_of(node) else {
             return false;
@@ -750,11 +766,15 @@ impl Tree {
         let Some((len, _)) = self.fs.file_extent(node) else {
             return false;
         };
-        let r = sys::pager_revoke(self.pager, v, page(len) as u64);
+        let from = page(len) as u64;
+        let r = sys::pager_revoke(self.pager, v, from, rt::abi::user::TOP - from);
         if r.status != 0 {
             return false;
         }
-        self.fs.set_grant(node, r.a1);
+        let Some(limit) = Self::limit_of(v) else {
+            return false;
+        };
+        self.fs.set_grant(node, limit as usize);
         true
     }
 
@@ -885,11 +905,8 @@ impl Tree {
         let done = match r {
             Ok(limit) if (limit as u64) > offset => {
                 // (the limit now, not the one the request was made at: a revoke since (a neighbour's refused request took this file's spare, or a truncate)
-                // lowered it, and a grant must leave no gap; a revoke at the top of the address space changes nothing and says what the limit is)
-                let at = match sys::pager_revoke(self.pager, v, rt::abi::user::TOP) {
-                    r if r.status == 0 => (r.a1 as u64).min(offset),
-                    _ => offset,
-                };
+                // lowered it, and a grant must leave no gap; the VMO topic says what the limit is, STR18)
+                let at = Self::limit_of(v).map_or(offset, |l| l.min(offset));
                 let g = sys::pager_grant(self.pager, v, at, limit as u64 - at);
                 if g.status == 0 {
                     return;

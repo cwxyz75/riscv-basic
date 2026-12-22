@@ -10,8 +10,8 @@ pub struct Vmo {
     pub size: usize,
     /// One slot per page: `None` is uncommitted.
     pub pages: Vec<Option<Box<[u8; PAGE]>>>,
-    /// The content size and the pager key of a VMO that streams are made over (`attach_stream`).
-    pub content: Option<usize>,
+    /// The content size (STR18: every VMO has one from its creation, `create`'s `len`, never above the size) and the pager key of a VMO that streams are made over (`attach_stream`).
+    pub content: usize,
     pub key: Option<u64>,
     /// The file's maker is claimed (`claim_stream`: `vmo_create_maker`, STR15): once, and a size alone does not claim.
     pub maker: bool,
@@ -49,12 +49,13 @@ impl Fake {
 impl Vmos for Fake {
     type Vmo = usize;
 
-    fn create(&mut self, bytes: usize) -> Result<usize, StoreError> {
+    fn create(&mut self, bytes: usize, len: usize) -> Result<usize, StoreError> {
         assert!(bytes > 0 && bytes.is_multiple_of(PAGE), "create({bytes})");
+        assert!(len <= bytes, "a content size past the VMO");
         self.vmos.push(Some(Vmo {
             size: bytes,
             pages: (0..bytes / PAGE).map(|_| None).collect(),
-            content: None,
+            content: len,
             key: None,
             maker: false,
         }));
@@ -85,6 +86,8 @@ impl Vmos for Fake {
                 return Err(StoreError::Busy);
             }
             vmo.pages.truncate(bytes / PAGE);
+            // (a shrink below the content size cuts it, as the kernel's `vmo_set_size`; a growth leaves it)
+            vmo.content = vmo.content.min(bytes);
         } else {
             vmo.pages.resize_with(bytes / PAGE, || None);
         }
@@ -141,11 +144,9 @@ impl Vmos for Fake {
         assert!(self.vmos[v].take().is_some(), "closed twice");
     }
 
-    fn attach_stream(&mut self, v: &usize, key: u64, len: usize) -> Result<(), StoreError> {
+    fn attach_stream(&mut self, v: &usize, key: u64) -> Result<(), StoreError> {
         let vmo = self.vmos[*v].as_mut().expect("a closed VMO");
-        assert!(vmo.content.is_none(), "attached twice");
-        assert!(len <= vmo.size, "a content size past the VMO");
-        vmo.content = Some(len);
+        assert!(vmo.key.is_none(), "attached twice");
         vmo.key = Some(key);
         Ok(())
     }
@@ -157,7 +158,7 @@ impl Vmos for Fake {
             return Err(StoreError::NoMemory);
         }
         let vmo = self.vmos[*v].as_mut().expect("a closed VMO");
-        assert!(vmo.content.is_some(), "claimed before its size");
+        assert!(vmo.key.is_some(), "claimed before its grants");
         assert!(!vmo.maker, "claimed twice");
         vmo.maker = true;
         Ok(())
@@ -165,12 +166,14 @@ impl Vmos for Fake {
 
     fn set_content_size(&mut self, v: &usize, len: usize) -> Result<(), StoreError> {
         let vmo = self.vmos[*v].as_mut().expect("a closed VMO");
-        assert!(
-            vmo.content.is_some(),
-            "a content size for a VMO of no stream"
-        );
         assert!(len <= vmo.size, "a content size past the VMO");
-        vmo.content = Some(len);
+        // (the kernel's rule, STR18: every growth zeroes from the old end, in the pages the VMO holds, the last page too; no adoption)
+        for at in vmo.content..len {
+            if let Some(page) = vmo.pages.get_mut(at / PAGE).and_then(|p| p.as_mut()) {
+                page[at % PAGE] = 0;
+            }
+        }
+        vmo.content = len;
         Ok(())
     }
 }
@@ -216,6 +219,8 @@ pub fn check_paged_invariants(fs: &PagedFs, ctx: &str) {
                     "{ctx}: empty unshared file {id} keeps a VMO"
                 );
                 assert_eq!(v.size, round_up(len).max(PAGE), "{ctx}: size of {id}");
+                // (STR18: every file's content size is its length, whether or not a stream was ever made over it)
+                assert_eq!(v.content, len, "{ctx}: content size of {id}");
                 let commit = round_up(len);
                 for (i, p) in v.pages.iter().enumerate() {
                     assert_eq!(

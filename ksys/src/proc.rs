@@ -3497,12 +3497,14 @@ fn child_mode_of(flags: u64) -> Result<(kcore::aspace::ChildMode, bool), Status>
 fn child_prepare<M: PhysMem, X: Machine>(
     c: &mut CallCtx<'_, M, X>,
     id: kcore::aspace::VmoRef,
-    (first, pages): (u64, u64),
+    (first, pages, bytes): (u64, u64, u64),
     job: JobId,
     (mode, writable): (kcore::aspace::ChildMode, bool),
     uid: u64,
 ) -> Result<kcore::aspace::VmoRef, Status> {
     use kcore::aspace::VmoError;
+    // (STR18, U2: the child's content size is the exact length asked for, and its time of change the time it is made)
+    let now = c.mem.now_ns();
     let f = c.mem.fam(id);
     let child = f
         .vmos
@@ -3516,6 +3518,7 @@ fn child_prepare<M: PhysMem, X: Machine>(
             VmoError::Busy => crate::refuse(),
             _ => Status::InvalidArgs,
         })?;
+    f.vmos.child_born(child.id, bytes, now);
     // (VID5: the frames a shallow SNAPSHOT copies its source's few own pages into, if it can have them; the attach decides again)
     if mode == kcore::aspace::ChildMode::Snapshot {
         f.vmos
@@ -3534,7 +3537,8 @@ fn vmo_create_child<M: PhysMem, X: Machine>(
 ) -> Result<(Option<u64>, Option<u64>), Status> {
     let (offset, bytes, job_handle, flags) = (a[1], a[2], a[3], a[4]);
     let (mode, force_writable) = child_mode_of(flags)?;
-    if !offset.is_multiple_of(4096) || !bytes.is_multiple_of(4096) || bytes == 0 {
+    // (STR18: the offset is whole pages; the length need not be: the child has `ceil(bytes / 4096)` pages and its content size is `bytes`)
+    if !offset.is_multiple_of(4096) || bytes == 0 {
         return Err(Status::InvalidArgs);
     }
     let (id, payer, writable) = child_source(
@@ -3582,10 +3586,11 @@ fn child_finish<M: PhysMem, X: Machine>(
     let job = payer.job();
     // (OD213 (9): a child made from a handle without WRITE is never writable, and is not charged its size, unless PRIVATE | WRITABLE asked for
     // a writable one: OD235 Q2 (a), T315)
+    let pages = bytes.div_ceil(4096);
     let child = child_prepare(
         c,
         id,
-        (offset / 4096, bytes / 4096),
+        (offset / 4096, pages, bytes),
         job,
         (mode, writable),
         uid,
@@ -3594,7 +3599,7 @@ fn child_finish<M: PhysMem, X: Machine>(
         c,
         payer,
         child,
-        (id, offset / 4096, bytes / 4096),
+        (id, offset / 4096, pages),
         (mode, writable, source),
     )
 }
