@@ -47,6 +47,61 @@ const NODE_OVERHEAD: usize = 96;
 /// Blocks kept back from ordinary writes so that unlink, shrink and release still work on a full volume.
 pub const RESERVE: u64 = 64;
 
+/// The keys a writeback run changes besides its extents: the inode, the built-in size and mtime index keys of it (two removed and two put) and the counters.
+pub const RUN_OTHER_KEYS: u64 = 6;
+
+/// The most pages one promise covers, and one writeback transaction writes (the ticket's run: at most 64 pages, so that a server yields between runs).
+pub const MAX_RUN_PAGES: u64 = 64;
+
+/// What writing back `pages` pages in **one transaction** costs in a tree `depth` levels deep that the transaction may deepen by `growth` levels: the data blocks and the metadata
+/// (`fsfmt::tree::meta_blocks` at `depth + growth`). A promise is priced with `TXN_GROWTH_LEVELS + SIT_GROWTH_LEVELS` (the tree may deepen while it sits), and a transaction that runs is priced again
+/// with `TXN_GROWTH_LEVELS` at the depth of then (STR10).
+pub fn run_cost(pages: u64, depth: u64, growth: u64) -> u64 {
+    pages.saturating_add(fsfmt::tree::meta_blocks(
+        pages.saturating_add(RUN_OTHER_KEYS),
+        depth.saturating_add(growth),
+    ))
+}
+
+/// A promise of blocks for **one** writeback transaction of at most `pages` pages (`Fs::reserve_pages`). **It is spent by one transaction and never spread over several**: the metadata of a
+/// transaction is a cost of the transaction, not of its pages (a run of one page costs several blocks beyond its data block, a run of 64 about three times as many as one), so a promise
+/// priced for 64 pages in one run is not enough for 64 runs of one page, and the blocks an earlier transaction frees go to the free list, where an ordinary write may take them. The server's rule
+/// (`work/STR10.md`): a grant is written back in one transaction for each promise, and what is left of the grant's range after it is revoked and promised again by its next request.
+/// Not `Clone`: it is given back (`Fs::release_promise`) or spent (`Fs::write_runs`), once.
+#[must_use = "a promise that is dropped keeps its blocks out of reach: give it back with Fs::release_promise"]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Reservation {
+    blocks: u64,
+    pages: u64,
+}
+
+impl Drop for Reservation {
+    /// A promise that is dropped with blocks in it keeps them out of reach until the volume is mounted again: a bug in the server (in a debug build, a panic). Give it back with `Fs::release_promise`,
+    /// spend it with `Fs::write_runs`, or, when its blocks were drawn from outside it on purpose (a test), [`Reservation::forget`] it.
+    fn drop(&mut self) {
+        debug_assert!(
+            self.blocks == 0,
+            "a Reservation of {} blocks was dropped, not released or spent",
+            self.blocks
+        );
+    }
+}
+
+impl Reservation {
+    /// Drop the promise without giving its blocks back (a test that drew them itself, or one that means to leak): the one deliberate way out besides `release_promise` and `write_runs`.
+    pub fn forget(mut self) {
+        self.blocks = 0;
+    }
+    /// The blocks the promise holds.
+    pub fn blocks(&self) -> u64 {
+        self.blocks
+    }
+    /// The pages it was priced for.
+    pub fn pages(&self) -> u64 {
+        self.pages
+    }
+}
+
 /// The bytes of one record of a link target or an attribute value: a tree record stays half a node (OD410 (2)).
 pub const PART: usize = 1024;
 
@@ -105,7 +160,7 @@ impl From<PoolError> for FsError {
         match e {
             PoolError::NoSpace => FsError::NoSpace,
             PoolError::Dev(_) => FsError::Io,
-            PoolError::Node(_) => FsError::Corrupt,
+            PoolError::Node(_) | PoolError::Promise => FsError::Corrupt,
         }
     }
 }
@@ -1082,6 +1137,140 @@ impl<D: Device> Fs<D> {
             fs.counters.bytes += grow;
             Ok(data.len())
         })
+    }
+
+    /// Promise the blocks to write back at most `pages` pages (at most `MAX_RUN_PAGES`) in one transaction (`run_cost` at the tree's depth): `NoSpace` now, at the grant, or the blocks are promised
+    /// and no ordinary write can take them (STR10). The tree's depth is read here (one read of the root, which the block cache holds).
+    pub fn reserve_pages(&mut self, pages: u64) -> R<Reservation> {
+        let depth = self.vol.tree.depth(&mut self.vol.pool)?;
+        self.reserve_pages_at(pages, depth)
+    }
+
+    /// `reserve_pages` for a server that kept the tree's depth from an earlier look: **never below the tree's depth now** (a stale low figure would make the top-up at the transaction, and a
+    /// `NoSpace` after the store, reachable with little growth), so it only ever costs the read it was meant to save.
+    pub fn reserve_pages_at(&mut self, pages: u64, depth: u64) -> R<Reservation> {
+        let now = self.vol.tree.depth(&mut self.vol.pool)?;
+        self.reserve_pages_priced(pages, depth.max(now))
+    }
+
+    /// `reserve_pages_at` with the depth taken as given, **for tests of the top-up** (a promise priced for a tree shallower than it is): a server never calls it.
+    #[doc(hidden)]
+    pub fn reserve_pages_priced(&mut self, pages: u64, depth: u64) -> R<Reservation> {
+        if pages == 0 || pages > MAX_RUN_PAGES {
+            return Err(Error::Invalid.into());
+        }
+        let blocks = run_cost(
+            pages,
+            depth,
+            fsfmt::tree::TXN_GROWTH_LEVELS + fsfmt::tree::SIT_GROWTH_LEVELS,
+        );
+        self.vol.pool.reserve_blocks(blocks)?;
+        Ok(Reservation { blocks, pages })
+    }
+
+    /// Give a promise back (its pages were cut, its file went, its grant was taken back, or what was left of it after a transaction).
+    pub fn release_promise(&mut self, mut r: Reservation) -> R<()> {
+        let blocks = core::mem::take(&mut r.blocks);
+        let out = self.vol.pool.unreserve_blocks(blocks);
+        if out.is_err() {
+            // (a double release: nothing was held, and nothing is left to lose)
+            r.blocks = 0;
+        }
+        Ok(out?)
+    }
+
+    /// Blocks promised and not yet spent (for the tests, and for the status the server keeps).
+    pub fn reserved(&self) -> u64 {
+        self.vol.pool.reserved()
+    }
+
+    /// Takes by write-back transactions that went beyond their promise (always 0 for a promise priced by `reserve_pages`).
+    pub fn overruns(&self) -> u64 {
+        self.vol.pool.overruns()
+    }
+
+    /// Write back the dirty pages of one grant: `runs` are `(offset, bytes)` of whole pages (the offset a multiple of the page size; the pages need not be adjacent), written in **one
+    /// transaction** with the blocks of `promise`, which is spent by it. The promise is **priced again** at the tree's depth now (a tree that deepened while the grant sat): if it is short and the
+    /// pool cannot promise the difference, the answer is `NoSpace` and nothing was written. The size and mtime change once, at the end. Returns the bytes written and what is left of the promise
+    /// (the caller gives it back with `release_promise`); on an error nothing changed and the promise comes back whole (`Err((error, promise))`).
+    pub fn write_runs(
+        &mut self,
+        id: NodeId,
+        runs: &[(u64, &[u8])],
+        mut promise: Reservation,
+    ) -> Result<(usize, Reservation), (FsError, Reservation)> {
+        let mut pages = 0u64;
+        let mut end = 0u64;
+        let mut bytes = 0usize;
+        for (o, d) in runs {
+            let e = o.checked_add(d.len() as u64);
+            if o % BLOCK as u64 != 0 || e.is_none() {
+                return Err((Error::BadRange.into(), promise));
+            }
+            pages += (d.len() as u64).div_ceil(BLOCK as u64);
+            end = end.max(e.unwrap_or(0));
+            bytes += d.len();
+        }
+        if pages > promise.pages {
+            return Err((Error::Invalid.into(), promise));
+        }
+        let n = match self.file_for_write(id) {
+            Ok(n) => n,
+            Err(e) => return Err((e, promise)),
+        };
+        if bytes == 0 {
+            return Ok((0, promise));
+        }
+        if end > self.limits.max_file as u64 {
+            return Err((Error::TooBig.into(), promise));
+        }
+        let grow = end.saturating_sub(n.size);
+        if self.counters.bytes + grow > self.limits.max_bytes as u64 {
+            return Err((Error::Quota.into(), promise));
+        }
+        // (priced again, for the tree as it is now)
+        let need = match self.vol.tree.depth(&mut self.vol.pool) {
+            Ok(depth) => run_cost(pages, depth, fsfmt::tree::TXN_GROWTH_LEVELS),
+            Err(e) => return Err((e.into(), promise)),
+        };
+        if need > promise.blocks {
+            if let Err(e) = self.vol.pool.reserve_blocks(need - promise.blocks) {
+                return Err((e.into(), promise));
+            }
+            promise.blocks = need;
+        }
+        if let Err(e) = self.vol.pool.begin_draw(promise.blocks) {
+            return Err((e.into(), promise));
+        }
+        let r = self.txn(|fs| {
+            for (o, d) in runs {
+                let mut at = *o;
+                let mut rest = *d;
+                while !rest.is_empty() {
+                    let (b, off) = (at / BLOCK as u64, (at % BLOCK as u64) as usize);
+                    let take = (BLOCK - off).min(rest.len());
+                    fs.write_block(id, b, off, &rest[..take])?;
+                    at += take as u64;
+                    rest = &rest[take..];
+                }
+            }
+            let mut m = fs.inode(id)?;
+            m.size = m.size.max(end);
+            m.mtime = fs.now;
+            fs.put_inode(id, &m)?;
+            fs.counters.bytes += grow;
+            Ok(())
+        });
+        let left = self.vol.pool.end_draw();
+        promise.blocks = left;
+        match r {
+            // (spent: what is left is for giving back, and no other transaction may lean on it)
+            Ok(()) => {
+                promise.pages = 0;
+                Ok((bytes, promise))
+            }
+            Err(e) => Err((e, promise)),
+        }
     }
 
     /// Replace `data.len()` bytes at `o` of block `b` (read-modify-write into a fresh block).

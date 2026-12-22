@@ -359,6 +359,8 @@ fault-pager-end-before-alive = []
 fault-pager-dead-store = []
 fault-pager-range-from-first = []
 fault-pager-no-handover = []
+# (STR10) `tests/pager_grant_word.rs` must FAIL with `fault-pager-no-resend`: a call that joins a key a fault made does not make the GRANT request be written again with 0.
+fault-pager-no-resend = []
 fault-pager-end-before-move = []
 fault-pager-link-unchecked = []
 fault-pager-no-claim = []

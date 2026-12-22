@@ -1,0 +1,282 @@
+//! STR10 (the acceptance line on the fifth word of a GRANT request; STR26 item 5; OD451): the word says fault only for the first waiter's own fault, and a call that
+//! joins a key a fault made makes the server see a second request with 0, so that a server that leaves a fault's request while it makes room never leaves the one
+//! a kernel call waits on. Over `kcore::pager`'s index (`link`, `claim`, `claim_done`, `cancel`), with fault and call records (`ArenaWaiters::make_fault`).
+//!
+//! 1. Scenarios: a stream write joins a fault-made key (before the request is written, while it is being written, after it was written): the server sees a
+//!    request with 0 at the end, in each. Faults joining faults write nothing again. A call that made the key and a fault that joins: one request, 0.
+//! 2. The model: 100,000 seeded random steps; the server's last word per key is recorded at each write, and at every quiescent point (nothing unsent, no claim
+//!    held) the last word of every key with a linked call is 0. Negative control: `fault-pager-no-resend` must FAIL.
+use kcore::aspace::VmoRef;
+use kcore::pager::{self, ArenaWaiters};
+use std::collections::HashMap;
+
+fn vmo(uid: u64) -> VmoRef {
+    VmoRef { id: uid, uid }
+}
+
+/// A server's view: claim the next request and say its fifth word; `None` when nothing is unsent.
+fn write_next(w: &mut ArenaWaiters, written: bool) -> Option<((u64, u64), bool)> {
+    let (v, page) = pager::claim(w)?;
+    let fault = pager::sending_fault(w);
+    pager::claim_done(w, (v, page), written);
+    Some(((v.uid, page), fault))
+}
+
+fn drain(w: &mut ArenaWaiters) -> Vec<((u64, u64), bool)> {
+    let mut out = vec![];
+    while let Some(r) = write_next(w, true) {
+        out.push(r);
+    }
+    out
+}
+
+#[test]
+fn a_fault_made_key_is_written_with_1_and_a_call_that_joins_it_makes_a_second_request_with_0() {
+    let mut w = ArenaWaiters::default();
+    let f = w.make_fault(1, vmo(1), 64);
+    assert!(pager::link(&mut w, f));
+    // (the request is written: the word is 1)
+    assert_eq!(drain(&mut w), vec![((1, 64), true)]);
+    // (a stream write joins the key: it sends nothing of its own, and the server sees a second request, with 0)
+    let c = w.make(2, vmo(1), 64);
+    assert!(!pager::link(&mut w, c));
+    assert!(pager::has_unsent(&w));
+    assert_eq!(drain(&mut w), vec![((1, 64), false)]);
+    // (a third waiter of either kind writes nothing)
+    let f2 = w.make_fault(3, vmo(1), 64);
+    assert!(!pager::link(&mut w, f2));
+    let c2 = w.make(4, vmo(1), 64);
+    assert!(!pager::link(&mut w, c2));
+    assert!(!pager::has_unsent(&w));
+    pager::check(&w).unwrap();
+}
+
+#[test]
+fn a_call_that_joins_before_the_request_is_written_makes_it_0() {
+    let mut w = ArenaWaiters::default();
+    let f = w.make_fault(1, vmo(1), 8);
+    pager::link(&mut w, f);
+    let c = w.make(2, vmo(1), 8);
+    pager::link(&mut w, c);
+    assert_eq!(drain(&mut w), vec![((1, 8), false)], "one request, with 0");
+}
+
+#[test]
+fn a_call_that_joins_while_the_request_is_being_written_makes_a_second_with_0() {
+    let mut w = ArenaWaiters::default();
+    let f = w.make_fault(1, vmo(1), 8);
+    pager::link(&mut w, f);
+    let (v, page) = pager::claim(&mut w).unwrap();
+    assert!(pager::sending_fault(&w), "the word being written is 1");
+    let c = w.make(2, vmo(1), 8);
+    pager::link(&mut w, c);
+    // (the flusher is told to look again, and finds the request unsent)
+    assert!(pager::claim_done(&mut w, (v, page), true));
+    assert_eq!(drain(&mut w), vec![((1, 8), false)]);
+}
+
+#[test]
+fn a_request_that_was_not_written_is_written_once_with_0_when_a_call_joined() {
+    let mut w = ArenaWaiters::default();
+    let f = w.make_fault(1, vmo(1), 8);
+    pager::link(&mut w, f);
+    assert_eq!(write_next(&mut w, false), Some(((1, 8), true)));
+    let c = w.make(2, vmo(1), 8);
+    pager::link(&mut w, c);
+    assert_eq!(drain(&mut w), vec![((1, 8), false)]);
+}
+
+#[test]
+fn faults_that_join_a_fault_and_a_fault_that_joins_a_call_write_nothing_again() {
+    let mut w = ArenaWaiters::default();
+    let f = w.make_fault(1, vmo(1), 1);
+    pager::link(&mut w, f);
+    assert_eq!(drain(&mut w), vec![((1, 1), true)]);
+    let f2 = w.make_fault(2, vmo(1), 1);
+    pager::link(&mut w, f2);
+    assert!(!pager::has_unsent(&w));
+    // (a key a call made)
+    let c = w.make(3, vmo(1), 2);
+    pager::link(&mut w, c);
+    assert_eq!(drain(&mut w), vec![((1, 2), false)]);
+    let f3 = w.make_fault(4, vmo(1), 2);
+    pager::link(&mut w, f3);
+    assert!(!pager::has_unsent(&w));
+}
+
+#[test]
+fn when_the_first_waiter_leaves_the_next_one_decides_the_word() {
+    let mut w = ArenaWaiters::default();
+    // (a fault, then a fault: the first leaves before the request is written; the word is the second's: a fault's)
+    let a = w.make_fault(1, vmo(1), 5);
+    let b = w.make_fault(2, vmo(1), 5);
+    pager::link(&mut w, a);
+    pager::link(&mut w, b);
+    pager::cancel(&mut w, a);
+    assert_eq!(drain(&mut w), vec![((1, 5), true)]);
+    // (a fault, then a call: the fault leaves, the call is the entry now: its word is 0, also for a request written already)
+    let a = w.make_fault(3, vmo(1), 6);
+    let b = w.make(4, vmo(1), 6);
+    pager::link(&mut w, a);
+    pager::link(&mut w, b);
+    pager::cancel(&mut w, a);
+    assert_eq!(drain(&mut w), vec![((1, 6), false)]);
+    pager::check(&w).unwrap();
+}
+
+/// The model: 4 seeds of 100,000 steps over 4 keys, so that every key is born, written, joined, handed over, cancelled, ended by `end_pages` or `end_all` and born again many times. The server's
+/// claim and its `claim_done` are two steps (a join, a cancel or an end can come between: "being written"). At every quiescent point the server's last word for every key a call waits on is 0, and
+/// a key's entry has been written at most twice in its life (a fault's word, and a call's second one).
+#[test]
+fn the_last_word_of_every_key_a_call_waits_on_is_0_over_400000_random_steps() {
+    use std::collections::HashSet;
+    let (mut steps_with_join_while_sending, mut resends, mut births) = (0u64, 0u64, 0u64);
+    for seed in [
+        0x9E37_79B9_7F4A_7C15u64,
+        0xD1B5_4A32_D192_ED03,
+        0x2545_F491_4F6C_DD1D,
+        0xA076_1D64_78BD_642F,
+    ] {
+        let mut s = seed;
+        let mut next = move |n: u64| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s % n
+        };
+        let mut w = ArenaWaiters::default();
+        // (id, is a fault, key)
+        let mut linked: Vec<(usize, bool, (u64, u64))> = vec![];
+        let mut last: HashMap<(u64, u64), bool> = HashMap::new();
+        let mut writes: HashMap<(u64, u64), u32> = HashMap::new();
+        // the claim the server holds: (vmo, page, the word it is writing)
+        let mut held: Option<(VmoRef, u64, bool)> = None;
+        // (the key of the claim in flight was emptied meanwhile: its entry is gone, and a key born again is another entry's)
+        let mut held_dead = false;
+        let mut tid = 0u64;
+        let mut log: Vec<String> = vec![];
+        let keys = [(1u64, 0u64), (1, 1), (2, 0), (2, 1)];
+        for step in 0..100_000 {
+            match next(100) {
+                0..=29 => {
+                    let key = keys[next(4) as usize];
+                    let fault = next(2) == 0;
+                    tid += 1;
+                    let id = if fault {
+                        w.make_fault(tid, vmo(key.0), key.1)
+                    } else {
+                        w.make(tid, vmo(key.0), key.1)
+                    };
+                    if !linked.iter().any(|l| l.2 == key && w.linked(l.0)) {
+                        births += 1;
+                    }
+                    if held.is_some_and(|h| (h.0.uid, h.1) == key && h.2) && !fault {
+                        steps_with_join_while_sending += 1;
+                    }
+                    pager::link(&mut w, id);
+                    log.push(format!("{step} link {id} {key:?} fault={fault}"));
+                    linked.push((id, fault, key));
+                }
+                30..=54 if !linked.is_empty() => {
+                    let i = next(linked.len() as u64) as usize;
+                    let (id, _, _) = linked.swap_remove(i);
+                    pager::cancel(&mut w, id);
+                    log.push(format!("{step} cancel {id}"));
+                }
+                55..=66 if held.is_none() => {
+                    if let Some((v, page)) = pager::claim(&mut w) {
+                        held = Some((v, page, pager::sending_fault(&w)));
+                        held_dead = false;
+                        log.push(format!(
+                            "{step} claim {:?} word={}",
+                            (v.uid, page),
+                            held.unwrap().2
+                        ));
+                    }
+                }
+                67..=84 => {
+                    if let Some((v, page, word)) = held.take() {
+                        let written = next(4) != 0;
+                        let call_waits = linked
+                            .iter()
+                            .any(|l| l.2 == (v.uid, page) && !l.1 && w.linked(l.0));
+                        let again = pager::claim_done(&mut w, (v, page), written);
+                        log.push(format!(
+                            "{step} done {:?} written={written} again={again}",
+                            (v.uid, page)
+                        ));
+                        // (a request whose key was emptied while it was being written reaches the server all the same, for nobody: not counted)
+                        let alive = !held_dead;
+                        if written && alive {
+                            last.insert((v.uid, page), word);
+                            *writes.entry((v.uid, page)).or_default() += 1;
+                        }
+                        // (the answer of `claim_done`: the request is written again whenever a fault's word was written and a call waits on the key; also, harmlessly, when the call that joined has
+                        // left since, the flag being the entry's and not the call's: the server then answers a request with 0 for a key only faults wait on)
+                        assert!(
+                            (!again || (word && written && alive))
+                                && (again || !(word && written && alive && call_waits)),
+                            "seed {seed:#x} step {step}: claim_done said {again} (word {word}, written {written}, alive {alive}, call waits {call_waits})\n{}",
+                            log[log.len().saturating_sub(40)..].join("\n")
+                        );
+                    }
+                }
+                85..=91 => {
+                    let key = keys[next(4) as usize];
+                    let mut out = [pager::Woken::default(); pager::BATCH];
+                    while pager::end_pages(&mut w, (key.0, key.1, key.1 + 1), 1, &mut out)
+                        == pager::BATCH
+                    {}
+                }
+                92..=93 => {
+                    let mut out = [pager::Woken::default(); pager::BATCH];
+                    while pager::end_all(&mut w, 1, &mut out) == pager::BATCH {}
+                }
+                _ => {
+                    // (a quiescent point: the claim is finished, everything unsent is written; then the check)
+                    if let Some((v, page, word)) = held.take() {
+                        pager::claim_done(&mut w, (v, page), true);
+                        if !held_dead {
+                            last.insert((v.uid, page), word);
+                            *writes.entry((v.uid, page)).or_default() += 1;
+                            resends += u64::from(writes[&(v.uid, page)] == 2);
+                        }
+                    }
+                    while let Some((k, fault)) = write_next(&mut w, true) {
+                        last.insert(k, fault);
+                        *writes.entry(k).or_default() += 1;
+                        resends += u64::from(writes[&k] == 2);
+                    }
+                    for &(id, fault, key) in &linked {
+                        if w.linked(id) && !fault {
+                            assert_eq!(
+                                last.get(&key),
+                                Some(&false),
+                                "seed {seed:#x} step {step}: a call waits on {key:?} and the server's last word is not 0"
+                            );
+                        }
+                    }
+                }
+            }
+            linked.retain(|l| w.linked(l.0));
+            // (a key nobody waits on is dead: what the server was told of it is forgotten, and its entry's life starts again)
+            let live: HashSet<(u64, u64)> = linked.iter().map(|l| l.2).collect();
+            if let Some((v, page, _)) = held {
+                held_dead |= !live.contains(&(v.uid, page));
+            }
+            last.retain(|k, _| live.contains(k));
+            writes.retain(|k, _| live.contains(k));
+            for (k, n) in &writes {
+                assert!(*n <= 2, "seed {seed:#x} step {step}: the request of {k:?} was written {n} times in one life\n{}", log[log.len().saturating_sub(90)..].join("\n"));
+            }
+            pager::check(&w).unwrap_or_else(|e| panic!("seed {seed:#x} step {step}: {e}"));
+        }
+    }
+    // (the model reaches what it is about: keys are born often, calls join a claim in flight, and a second write happens)
+    assert!(births > 4_000, "{births} keys born");
+    assert!(
+        steps_with_join_while_sending > 300,
+        "{steps_with_join_while_sending} joins during a write"
+    );
+    assert!(resends > 300, "{resends} second writes");
+}
