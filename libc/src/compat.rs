@@ -1064,7 +1064,7 @@ fn map_file(
             0,
             fvoff,
             size as u64,
-            pf | rt::abi::map_flags::ANYWHERE,
+            pf_file | rt::abi::map_flags::ANYWHERE,
         );
         if r.status != 0 {
             return Err(errno(r.status));

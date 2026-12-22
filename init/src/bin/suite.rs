@@ -14202,7 +14202,7 @@ fn kw1_mappers(v: u64, flags: u64) -> Result<Vec<u64>, Detail> {
     for _ in 0..KW1_MAPPERS {
         let p = proc_create()?;
         procs.push(p);
-        map_anywhere(p, v, 4096, flags, "a mapper maps the page")?;
+        map_anywhere(p, v, 4096, flags | MW, "a mapper maps the page")?;
     }
     Ok(procs)
 }
