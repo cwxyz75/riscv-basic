@@ -798,7 +798,7 @@ fn conn(ch: u64) -> Fs {
 /// program's job, whose allowance for queued bytes (192 KiB, which also pays for its pipes and sockets) refuses what is over it. So
 /// a data message (a directory's page, a read or write of a file with no stream) is sized by what else is in flight: it takes what is free of [`DATA_BUDGET`], and never less than
 /// [`DATA_FLOOR`]. No call waits for another's sake, and with the job's 128 threads all inside one the sum is about
-/// 160 KiB. A call that was given less than it asked for is made again for the rest ([`read_at`], [`write_at`]).
+/// 160 KiB. The budget is the process's own (STR11: a `fork` child no longer shares the count): a family of processes in one job that all read a device or a directory at once may together ask more than the job's allowance, and a message the job refuses is a plain failure (NR1). A call that was given less than it asked for is made again for the rest ([`read_at`], [`write_at`]).
 const DATA_BUDGET: usize = 64 * 1024;
 const DATA_FLOOR: usize = 512;
 /// What a message in flight costs beside its data (the kernel's and the protocol's headers, both ways).
@@ -922,8 +922,8 @@ fn open_bytes(path: &[u8], flags: c_int) -> c_int {
     if access == O_WRONLY || access == O_RDWR {
         r |= rights::WRITE;
     }
-    // (`O_APPEND` asks for no read right: a server that stores by stream appends in the stream's write, and `GETSIZE` and `APPEND` of one that sends no stream
-    // take a writer; the right was added for finding the end by `GETSIZE`, which a writer may do since FS-SPEC)
+    // (`O_APPEND` asks for no read right: a server that stores by stream appends in the stream's write, and `GETSIZE` of one that sends no stream
+    // takes a writer; the right was added for finding the end by `GETSIZE`, which a writer may do since FS-SPEC)
     let mut f = 0u16;
     if flags & O_APPEND != 0 && r & rights::WRITE != 0 {
         f |= pf::APPEND;

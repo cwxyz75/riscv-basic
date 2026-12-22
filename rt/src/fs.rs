@@ -267,7 +267,7 @@ pub fn stream_from_reply(h: u64, rights: u32, append: bool) -> Result<u64, i32> 
 
 /// One connection to a node, and, for a regular file whose server stores its data by stream (STR9), the **stream** its client made from what the `OPEN` or `CLONE` reply carried (STR17: a File,
 /// from which `open` and `clone_conn` make the stream in the caller's own job). With a stream, `read`,
-/// `read_into`, `read_all`, `write`, `write_all`, `append` and `size` are system calls on it and send no message; a server that sent none is served by `READ`, `WRITE`, `APPEND` and
+/// `read_into`, `read_all`, `write`, `write_all` and `size` are system calls on it and send no message; a server that sent none is served by `READ`, `WRITE` and
 /// `GETSIZE`. `Fs::new` makes a **view** (no stream, nothing owned): a caller that borrows a connection it does not own uses it for directory work; [`Fs::close`] closes both handles.
 pub struct Fs {
     pub ch: u64,
@@ -1272,7 +1272,9 @@ impl Fs {
             return Err(a.status.into());
         }
         let h = a.handle.ok_or(FsError::Status(-4))?;
-        if a.payload.len() != 8 {
+        // (STR11: what a file server may give is a File; a plain VMO of its own is refused, so no client holds a server's VMO)
+        let is_file = sys::handle_basic(h).is_ok_and(|b| b.kind == abi::info::kind::FILE);
+        if !is_file || a.payload.len() != 8 {
             sys::handle_close(h);
             return Err(FsError::Status(-4));
         }

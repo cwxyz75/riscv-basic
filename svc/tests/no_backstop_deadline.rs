@@ -82,17 +82,13 @@ fn rt_net_has_no_default_deadline() {
 }
 
 #[test]
-fn a_stream_read_has_no_retry_cap_and_an_interrupt_is_the_callers() {
+fn a_stream_read_has_no_retry_cap() {
     // (the C library's read and write of a file go through the kernel's stream: a call waits for the pages a server owes it and is made again by the kernel, NR1; what
-    // the library does is go on after a short count, and an interrupt is returned, never counted as another try)
+    // the library does is go on after a short count; that an interrupt is the caller's is the suite's `a_stream_read_makes_progress_over_a_capped_cache_and_returns_an_interrupt`)
     let c = code(LIBC_FD);
     for gone in ["PAGE_RETRIES", "MAX_TRIES", "let mut tries"] {
         assert!(!c.contains(gone), "fd.rs has `{gone}`");
     }
-    assert!(
-        !c.contains("Interrupted.code() {\n                continue"),
-        "INTERRUPTED counts as try again"
-    );
 }
 
 #[test]

@@ -62132,6 +62132,58 @@ fn fork_shares_file_offsets() -> Outcome {
     Ok(())
 }
 
+/// The server of `a_plain_vmo_from_a_file_server_is_refused`: answers every request with success, a length of 4096 and the plain VMO in [`PLAIN_VMO`].
+static PLAIN_VMO: AtomicU64 = AtomicU64::new(0);
+extern "C" fn plain_vmo_server(arg: usize) -> ! {
+    let ch = arg as u64;
+    let mut req = [0u8; 256];
+    loop {
+        sys::object_wait(
+            ch,
+            sig::READABLE | sig::PEER_CLOSED,
+            sys::clock_get() + 20_000,
+        );
+        let r = sys::channel_read(ch, req.as_mut_ptr(), req.len(), core::ptr::null_mut(), 0);
+        if r.status == 0 {
+            let n = r.a1 as usize;
+            if let Ok(q) = proto::file::decode_request(&req[..n]) {
+                let len = 4096u64.to_le_bytes();
+                let rep = proto::file::Reply {
+                    txid: q.txid,
+                    status: 0,
+                    a: 0,
+                    payload: &len,
+                }
+                .encode()
+                .unwrap();
+                let h = [PLAIN_VMO.load(Ordering::SeqCst)];
+                sys::channel_reply(ch, r.a3 as u64, rep.as_ptr(), rep.len(), h.as_ptr(), 1);
+            }
+        } else if st(r) != Some(S::ShouldWait) {
+            break;
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// STR11: no client holds a server's VMO. A file server that answers `GETVMO` with a plain VMO (not a File) is refused by `Fs::get_vmo`, and the handle is closed.
+fn a_plain_vmo_from_a_file_server_is_refused() -> Outcome {
+    let (mine, theirs) = channel()?;
+    let v = vmo(1)?;
+    PLAIN_VMO.store(v, Ordering::SeqCst);
+    let t = new_thread(plain_vmo_server, theirs as usize)?;
+    let mut fs = rt::fs::Fs::new(mine);
+    let r = fs.get_vmo();
+    ensure!(r.is_err(), "a plain VMO from a file server is refused");
+    sys::handle_close(mine);
+    wait_signal(t, sig::TERMINATED, 10_000, "the server ended")?;
+    sys::handle_close(t);
+    sys::handle_close(theirs);
+    // (the VMO the server held is the server's own handle, which it sent: the refusal closed the client's copy only if it was moved; ours stays valid)
+    sys::handle_close(v);
+    Ok(())
+}
+
 /// STR11: a program started with a descriptor as its standard output (`posix_spawn`, the suite serving the start as the shell does, with the file's stream given on) writes
 /// from where the parent's offset is, and the parent writes on from where the child's ended: `ctest fork spawnoffset` (`libc/tests/c/fork.c`). The offset is the stream's; the library keeps none of its own.
 fn a_spawned_childs_output_continues_the_parents_offset() -> Outcome {
@@ -71212,6 +71264,10 @@ pub fn app_main() -> i32 {
         (
             "fork_shares_file_offsets",
             fork_shares_file_offsets,
+        ),
+        (
+            "a_plain_vmo_from_a_file_server_is_refused",
+            a_plain_vmo_from_a_file_server_is_refused,
         ),
         (
             "a_spawned_childs_output_continues_the_parents_offset",
