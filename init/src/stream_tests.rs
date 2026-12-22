@@ -5852,3 +5852,55 @@ pub fn a_write_to_a_trapped_file_is_looked_at_whole_before_its_first_byte() -> O
     }
     Ok(())
 }
+
+/// The server's own stream write (a stream made from the VMO's handle: the server's side, which raises the limit with the length) ends the wait of a client that asked for leave over the same pages: the client
+/// goes on with no `pager_grant`. Nothing holds the server's write out while the client waits (STR26), so the write itself is the wake (`grant_wake`). (Watched failing with the wake removed: the client waits for ever.)
+pub fn a_servers_own_stream_write_ends_a_wait_for_a_grant() -> Outcome {
+    let (pager, ch, v) = s26_file(0)?;
+    let f = view(v)?;
+    let c = stream(f, ast::WRITE)?;
+    sys::handle_close(f);
+    let srv = stream(v, ast::WRITE)?;
+    s26_arm(0, c, (S26_PAGE, 0xCC), (0, 1))?;
+    let t = new_thread(s26_writer, 0)?;
+    let (key, off, len, kind) = pager_request(ch)?;
+    ensure_eq!(
+        (key, off, len, kind),
+        (S26_KEY, 0, S26_PAGE, rt::abi::pager::GRANT),
+        "the client asks for its page"
+    );
+    ensure_eq!(S26_DONE[0].load(Ordering::SeqCst), 0, "and waits");
+    let buf = buf_map(2 * S26_PAGE, 0x55)?;
+    let r = sys::stream_xfer(srv, true, buf, (2 * S26_PAGE) as usize, ast::AT_SEEK);
+    ensure_eq!(
+        (r.status, r.a1 as u64),
+        (0, 2 * S26_PAGE),
+        "the server's own write"
+    );
+    wait_signal(
+        t,
+        sig::TERMINATED,
+        3000,
+        "the server's write ends the client's wait with no pager_grant",
+    )?;
+    sys::handle_close(t);
+    ensure_eq!(
+        (
+            S26_STATUS[0].load(Ordering::SeqCst),
+            S26_COUNT[0].load(Ordering::SeqCst)
+        ),
+        (0, S26_PAGE),
+        "the client's write"
+    );
+    let got = s26_bytes(v)?;
+    ensure_eq!(got.len() as u64, 2 * S26_PAGE, "the file");
+    ensure!(
+        got[..S26_PAGE as usize].iter().all(|&x| x == 0xCC)
+            && got[S26_PAGE as usize..].iter().all(|&x| x == 0x55),
+        "the client's page over the server's"
+    );
+    for h in [c, srv, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}

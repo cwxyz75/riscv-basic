@@ -805,6 +805,8 @@ int posix2_test(void);
 int edquot_test(void);
 #define RUN_EDQUOT(argc, argv) ((argc) > 1 && strcmp((argv)[1], "edquot") == 0)
 int bigwrite_test(void);
+int bigwrite2_test(void);
+#define RUN_BIGWRITE2(argc, argv) ((argc) > 1 && strcmp((argv)[1], "bigwrite2") == 0)
 #define RUN_BIGWRITE(argc, argv) ((argc) > 1 && strcmp((argv)[1], "bigwrite") == 0)
 int memlimit_test(void);
 int mapfull_test(void);
@@ -866,6 +868,8 @@ static int posix2_test(void) { return 0; }
 static int edquot_test(void) { return 0; }
 #define RUN_EDQUOT(argc, argv) 0
 static int bigwrite_test(void) { return 0; }
+static int bigwrite2_test(void) { return 0; }
+#define RUN_BIGWRITE2(argc, argv) 0
 #define RUN_BIGWRITE(argc, argv) 0
 static int memlimit_test(void) { return 0; }
 static int mapfull_test(void) { return 0; }
@@ -968,6 +972,7 @@ int main(int argc, char **argv) {
     if (RUN_POSIX2(argc, argv)) return posix2_test();
     if (RUN_EDQUOT(argc, argv)) return edquot_test();
     if (RUN_BIGWRITE(argc, argv)) return bigwrite_test();
+    if (RUN_BIGWRITE2(argc, argv)) return bigwrite2_test();
     if (RUN_STDSTREAMS(argc, argv)) return stdstreams_test();
     if (RUN_MEMLIMIT(argc, argv)) return memlimit_test();
     if (RUN_MAPFULL(argc, argv)) return mapfull_test();

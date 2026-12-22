@@ -140,6 +140,8 @@ pub struct FileAt {
     need: (u32, u32),
     /// The server's own write raised the limit of a file whose growth a pager allows (STR26): a writer waiting for a grant the new limit covers must go on, and no hold keeps the server's write out while one waits.
     raised: bool,
+    /// The call holds a hold (the stream's seek hold or the file's append hold): carried for the caller's wait policy only (STR26: a call that holds one does not wait for a server).
+    holding: bool,
     /// The page [`Vmos::file_look_step`] has got to in a trapped file's grant bits (`u32::MAX`: not begun).
     look: u32,
     /// The bytes of the whole write that come after the section's own (`Put::more`), set by each section before it asks the pager's allowance.
@@ -182,6 +184,7 @@ impl FileAt {
         need: (0, 0),
         look: u32::MAX,
         raised: false,
+        holding: false,
         more: 0,
         view: false,
         actor: 0,
@@ -201,6 +204,17 @@ impl FileAt {
     /// the server's write out while a client waits for a grant, so the raise is the waiter's wake, as `vmo_set_content_size`'s is).
     pub fn limit_raised(&self) -> bool {
         self.raised
+    }
+
+    /// The pager refused the range (`denied`, as [`FileAt::deny_grant`]), and whether the call holds a hold (STR26: the caller's wait policy, which no section reads).
+    pub fn set_call(&mut self, denied: bool, holding: bool) {
+        self.denied = denied;
+        self.holding = holding;
+    }
+
+    /// Does the call hold a hold ([`FileAt::set_call`])?
+    pub fn holding(&self) -> bool {
+        self.holding
     }
 
     /// The pages `[from, to)` the section that answered `NeedGrant`, or [`Vmos::file_look_step`] with [`Look::Ask`], asks the pager to allow (STR26: whole pages, so a call can carry the range in one word).

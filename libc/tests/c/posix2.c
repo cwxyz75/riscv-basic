@@ -524,6 +524,21 @@ int bigwrite_test(void) {
     return failures;
 }
 
+/* STR26 (item 6): `ctest bigwrite2` writes 1.25 MiB to its standard error, which the suite made a File over a stream of a file the suite serves itself: it gives the leave in part (128 KiB), refuses the rest of the
+   first request, and gives all of it to the next. The kernel ends the first call short, with the part; the C library goes on, so `write` returns the whole. With the library's continuation removed the
+   count is 128 KiB. */
+int bigwrite2_test(void) {
+    enum { N = 1280 * 1024 };
+    unsigned char *out = malloc(N);
+    if (!out) return 1;
+    for (long i = 0; i < N; i++) out[i] = big_at(i);
+    ssize_t n = write(2, out, N);
+    CHECK(n == N, "a write the server gives its leave for in part is written whole");
+    free(out);
+    printf("bigwrite2: %d failures\n", failures);
+    return failures;
+}
+
 /* QDEF2 (OD409): a program's account has no file-bytes limit of its own; a session's quota gives one. `ctest edquot` writes past the limit of
    the account it was started in (the suite gives it 4 MiB: `a_tmp_file_stops_at_its_accounts_bytes`), which is a test of the file
    server's accounting and not of the shell's table of programs (the table is gone). The lines are the ones the `posix2` step used to print. */

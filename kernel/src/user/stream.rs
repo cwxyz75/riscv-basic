@@ -223,8 +223,8 @@ enum Waited {
     Again,
     /// A kill ended the wait: the call is over.
     Killed,
-    /// A holder will not wait for this (a page another process's pager owes, the caller's own space operation): the call ends with what it has, or, with nothing moved, lets go
-    /// of its holds first.
+    /// A holder will not wait for this (the caller's own space operation, which a suspension of the caller may stretch): the call ends. `run_steps` answers INTERRUPTED (nobody reads it: the operation is the calling
+    /// thread's own), and a call that has moved bytes ends with the count.
     Short,
     /// The wait ended with this status (the pager's failure, an interrupt).
     Status(Status),
@@ -762,7 +762,7 @@ fn write_blocked(st: ipc::StreamObj, stop: Stop, denied: &mut Option<Status>) ->
                 }
             }
         }
-        Stop::Page => page_blocked(st),
+        Stop::Page => page_blocked(st, denied),
         other => Err(other),
     }
 }
@@ -770,7 +770,7 @@ fn write_blocked(st: ipc::StreamObj, stop: Stop, denied: &mut Option<Status>) ->
 /// The wait for a page a write's section needed (`Stop::Page`), holding nothing: the need is in the thread's record. A need for the grant of a page of a trapped file (a grant taken back between the look and the
 /// write) is the pager's answer to a request a stream write makes. A frame of its own (KT13).
 #[inline(never)]
-fn page_blocked(st: ipc::StreamObj) -> Result<(), Stop> {
+fn page_blocked(st: ipc::StreamObj, denied: &mut Option<Status>) -> Result<(), Stop> {
     if let Some(need) = crate::vmofam::take_need() {
         if need.page >= kcore::pager::GRANT_KEY {
             let from = need
@@ -784,7 +784,11 @@ fn page_blocked(st: ipc::StreamObj) -> Result<(), Stop> {
                     Err(Status::Interrupted.into())
                 }
                 Waited::Blocked => Err(Status::BadState.into()),
-                Waited::Status(s) => Err(s.into()),
+                // (the pager refused the range: kept, as a refusal of the first request is, item 3)
+                Waited::Status(s) => {
+                    *denied = Some(s);
+                    Ok(())
+                }
             };
         }
         crate::vmofam::put_need(need);
@@ -824,7 +828,15 @@ fn write_appending(
         Ok(())
     };
     let moved = match looked {
-        Ok(()) => write_chunks(cell, (st, job), (appending, start), (vec, buf, denied)),
+        Ok(()) => write_chunks(
+            cell,
+            (st, job),
+            (
+                u8::from(appending) | (u8::from(held || use_seek) << 1),
+                start,
+            ),
+            (vec, buf, denied),
+        ),
         Err(e) => Err(e),
     };
     if held {
@@ -899,9 +911,12 @@ fn look_range(st: ipc::StreamObj, start: u64, total: u64) -> Result<Option<(u32,
 fn write_chunks(
     cell: &klock::aslock::AsCell,
     (st, job): (ipc::StreamObj, JobId),
-    (appending, start): (bool, u64),
+    (mode, start): (u8, u64),
     (vec, buf, denied): (&mut Vector, &mut Vec<u8>, Option<Status>),
 ) -> Result<(u64, u64), Stop> {
+    // (`mode`: bit 0 an append, bit 1 the call holds a hold: STR26)
+    let appending = mode & 1 != 0;
+    let flags = u8::from(denied.is_some()) | (mode & 2);
     // (a write of one chunk is looked at by its own chunk; a refusal the pager gave already is the chunks' to apply)
     let mut moved = 0u64;
     let mut end = start;
@@ -911,7 +926,7 @@ fn write_chunks(
     loop {
         let want = buf.len();
         let off = if appending { None } else { Some(at) };
-        match write_chunk(st, job, off, (buf, rest, denied.is_some())) {
+        match write_chunk(st, job, off, (buf, rest, flags)) {
             Ok((n, wrote_at)) => {
                 moved = moved.saturating_add(n as u64);
                 end = wrote_at.saturating_add(n as u64);
@@ -944,7 +959,7 @@ fn write_chunks(
         };
         if short {
             // (a source page that is not there: this chunk is the last and the call ends with what it has, so a grant is asked for this chunk alone: nothing after it will be written)
-            if let Some((n, w)) = write_last(st, job, (appending, at), (buf, denied.is_some())) {
+            if let Some((n, w)) = write_last(st, job, (appending, at), (buf, flags)) {
                 moved = moved.saturating_add(n as u64);
                 end = w.saturating_add(n as u64);
             }
@@ -980,13 +995,13 @@ fn write_last(
     st: ipc::StreamObj,
     job: JobId,
     (appending, at): (bool, u64),
-    (buf, denied): (&[u8], bool),
+    (buf, flags): (&[u8], u8),
 ) -> Option<(usize, u64)> {
     match write_chunk(
         st,
         job,
         if appending { None } else { Some(at) },
-        (buf, 0, denied),
+        (buf, 0, flags),
     ) {
         Ok(done) => Some(done),
         Err(e) => {
@@ -1019,7 +1034,7 @@ fn write_chunk(
     st: ipc::StreamObj,
     job: JobId,
     off: Option<u64>,
-    (data, more, denied): (&[u8], u64, bool),
+    (data, more, flags): (&[u8], u64, u8),
 ) -> Result<(usize, u64), Stop> {
     let mut at = FileAt::NEW;
     // (STR4, STR20: through a File the server's grants bind the write: the limit, and each page of a trapped file it dirties; a stream made from a VMO handle is the server's own side: it asks nobody and raises the limit)
@@ -1028,9 +1043,8 @@ fn write_chunk(
     at.set_rights(st.commit || st.granted, st.resize);
     // (STR5: the writer pays for the pages of a pager's file it makes dirty or makes)
     at.set_actor(job);
-    if denied {
-        at.deny_grant();
-    }
+    // (the pager refused the range: write what the limit holds. A call that holds a hold does not wait for a server in the chunk; one that holds nothing waits in place, as before: STR26 item 2)
+    at.set_call(flags & 1 != 0, flags & 2 != 0);
     chunk_rounds(st, job, (off, data, more), &mut at)
 }
 
@@ -1083,7 +1097,8 @@ fn chunk_round(
 ) -> Result<Wrote, Status> {
     let now = thread::now_ns();
     // (the call's holds are held: a wait in the chunk is no stop point, and a wait for a server is not made: STR26)
-    let stepped = run_steps(true, |m| {
+    let holding = at.holding();
+    let stepped = run_steps(holding, |m| {
         ksys::write_claim(m.mem, st.vmo, job)?;
         let mut f = m.mem.fam(st.vmo);
         // (STR6: the job that refuses this section's charge is noted on the hart; one an earlier section left is dropped first)
@@ -1451,7 +1466,7 @@ pub(super) fn set_size_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply 
     }
 }
 
-/// The server's own growth raised the limit: the writers waiting for a grant the new limit covers go on (STR2). A frame of its own (KT13).
+/// The server's own growth raised the limit: the writers waiting for a grant the new limit covers go on (STR2). It takes the family's section and the pager's lock once per chunk that raised the limit, with or without a waiter (a count would be one more shared word; a chunk that raises the limit is one in a page's worth of the server's writes). A frame of its own (KT13).
 #[inline(never)]
 fn grant_wake(id: kcore::aspace::VmoRef) {
     let mut mem = crate::vmofam::Session::local();
