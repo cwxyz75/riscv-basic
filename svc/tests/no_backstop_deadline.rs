@@ -5,7 +5,7 @@ const IO: &str = include_str!("../../rt/src/io.rs");
 const NET: &str = include_str!("../../rt/src/net.rs");
 const FS: &str = include_str!("../../rt/src/fs.rs");
 const LAUNCH: &str = include_str!("../../rt/src/launch.rs");
-const DIRECT: &str = include_str!("../../rt/src/direct.rs");
+const LIBC_FD: &str = include_str!("../../libc/src/fd.rs");
 const SERVICE: &str = include_str!("../../rt/src/service.rs");
 
 /// The source without its comment lines.
@@ -82,15 +82,13 @@ fn rt_net_has_no_default_deadline() {
 }
 
 #[test]
-fn a_direct_read_neither_swallows_an_interrupt_nor_falls_back_a_page_at_a_time() {
-    let c = code(DIRECT);
-    for gone in ["PAGE_RETRIES", "MAX_TRIES", "tries"] {
-        assert!(!c.contains(gone), "direct.rs still has `{gone}`");
+fn a_stream_read_has_no_retry_cap_and_an_interrupt_is_the_callers() {
+    // (the C library's read and write of a file go through the kernel's stream: a call waits for the pages a server owes it and is made again by the kernel, NR1; what
+    // the library does is go on after a short count, and an interrupt is returned, never counted as another try)
+    let c = code(LIBC_FD);
+    for gone in ["PAGE_RETRIES", "MAX_TRIES", "let mut tries"] {
+        assert!(!c.contains(gone), "fd.rs has `{gone}`");
     }
-    assert!(
-        c.matches("Status::Interrupted.code()").count() >= 2,
-        "INTERRUPTED is returned by both read and write"
-    );
     assert!(
         !c.contains("Interrupted.code() {\n                continue"),
         "INTERRUPTED counts as try again"

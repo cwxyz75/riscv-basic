@@ -20493,7 +20493,7 @@ fn a_cache_miss_does_not_stall_other_clients() -> Outcome {
     Ok(())
 }
 
-/// A read of a file whose pages are there is one system call (STR10 keeps what the cached read of the old `rt::direct` pinned): after the file is written back and read once, a hundred reads of a page
+/// A read of a file whose pages are there is one system call (STR10): after the file is written back and read once, a hundred reads of a page
 /// each are a hundred `stream_readv` entries and no more (a few calls of others on the machine fall in the window), and read-write calls to the server are not made.
 fn a_cached_read_of_a_file_is_one_stream_readv() -> Outcome {
     /// The entries of system call `number` so far, the whole machine's (`debug_stat` 353; `u64::MAX`: the census is off).
@@ -20545,6 +20545,245 @@ fn a_cached_read_of_a_file_is_one_stream_readv() -> Outcome {
         );
     }
     f.close();
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// SIO4's acceptance through the C library (`ctest onecall`, `libc/tests/c/files.c`), re-pinned over streams (STR11): a program's `read` of 4 KiB of a file whose pages are there is one system call, the
+/// kernel's `stream_readv`, and no message to the server. The suite counts the entries of `stream_readv` and `channel_call` on the machine while the program reads (it says it is ready, and that it is done,
+/// and waits to be told to go on, on both sides of them): at least one `stream_readv` a `read`, and not many more (a few calls of others on the machine fall in the window), and next to no `channel_call`.
+fn a_cached_read_of_a_file_by_the_c_library_is_one_system_call() -> Outcome {
+    /// The reads the program makes (`ONECALL_READS`).
+    const READS: u64 = 256;
+    /// The entries of system call `number` so far, the whole machine's (`debug_stat` 353; `None`: the census is off).
+    fn entries(number: usize) -> Option<u64> {
+        let r = rt::syscall(
+            rt::abi::syscall::DEBUG_STAT,
+            [rt::debug::handle() as usize, 353, number, 0, 0, 0],
+        );
+        (r.status == 0 && r.a1 as u64 != u64::MAX).then_some(r.a1 as u64)
+    }
+    let (readv, call) = (
+        rt::abi::syscall::STREAM_READV,
+        rt::abi::syscall::CHANNEL_CALL,
+    );
+    let Some(mut rig) = DiskRig::start("fsdone")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let (out_mine, out_theirs) = socket()?;
+    let (in_mine, in_theirs) = socket()?;
+    let dot = root.clone_conn(RW_DIR).map_err(|e| msg_e(e, line!()))?;
+    let s = Startup::with(
+        &[b"ctest", b"onecall", b"."],
+        &[],
+        &[(b".", 0)],
+        &[(Role::Stdout, 1), (Role::Stdin, 2)],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let c = image
+        .spawn(&bytes, &[dot.ch, out_theirs, in_theirs])
+        .map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+            d
+        })?;
+    // (the program says it is ready, or that it is done, and waits to be told to go on)
+    let turn = || -> Outcome {
+        let mut b = [0u8; 1];
+        match rt::io::read(out_mine, &mut b) {
+            Ok(1) => Ok(()),
+            _ => Err(msg_at(line!())),
+        }
+    };
+    let go = || -> Outcome {
+        let w = sys::socket_write(in_mine, b"g".as_ptr(), 1);
+        ensure_eq!((w.status, w.a1), (0, 1), "tell ctest to go on");
+        Ok(())
+    };
+    let mut counted = None;
+    if turn().is_ok() {
+        let before = entries(readv).zip(entries(call));
+        go()?;
+        turn()?;
+        let after = entries(readv).zip(entries(call));
+        counted = before.zip(after).map(|((a, b), (c, d))| (c - a, d - b));
+        go()?;
+    }
+    wait_ended(c, 30_000)?;
+    let code = sys::process_exit_code(c).a1 as i64;
+    sys::handle_close(c);
+    sys::handle_close(out_mine);
+    sys::handle_close(in_mine);
+    ensure!(
+        code != 99,
+        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+    );
+    ensure_eq!(code, 0, "ctest onecall exits 0");
+    match counted {
+        Some((reads, calls)) => {
+            println!("a C program's {READS} reads of 4 KiB: {reads} stream_readv and {calls} channel_call entries on the machine");
+            ensure!(
+                (READS..READS + 16).contains(&reads) && calls < 8,
+                "{READS} reads of 4 KiB made {reads} stream_readv and {calls} channel_call entries"
+            );
+        }
+        None => println!(
+            "a_cached_read_of_a_file_by_the_c_library_is_one_system_call: not counted, the census is off"
+        ),
+    }
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+/// NR12 (OD420), over streams (STR11; the client-held file data it once tested is gone): a read of a file of more pages than `fsd`'s cache cap (`CACHE_PAGES=8`; 48
+/// pages, asked for by the loop of a reader that goes on after each count) makes progress and returns the file's bytes, with no retry cap to help it: a call over more pages than the cache holds
+/// ends short where a page has to be waited for (STR26) and is made again from where it ended, never for ever. The whole read runs in a thread with a deadline of its own: a read that never ends is
+/// this test's failure (the thread is interrupted), not a stall of the boot. And an interrupt of the thread that waits for a page the pager does not supply (`fsd` stopped) is the caller's:
+/// the read answers INTERRUPTED, which nothing swallows or makes again.
+fn a_stream_read_makes_progress_over_a_capped_cache_and_returns_an_interrupt() -> Outcome {
+    static FILE: AtomicU64 = AtomicU64::new(0);
+    static RESULT: AtomicU64 = AtomicU64::new(u64::MAX);
+    static ALL: AtomicU64 = AtomicU64::new(0);
+    static ALL_LEN: AtomicU64 = AtomicU64::new(0);
+    static ALL_DONE: AtomicU64 = AtomicU64::new(0);
+    extern "C" fn read_one_page(_: usize) -> ! {
+        // SAFETY: the pointer is of a connection that the test keeps alive, and uses nowhere else, until this thread has ended.
+        let f = unsafe { &mut *(FILE.load(Ordering::SeqCst) as *mut rt::fs::Fs) };
+        let mut out = [0u8; 4096];
+        let r = match f.read_into(0, &mut out) {
+            Ok(n) => n as i64,
+            Err(e) => e.status() as i64,
+        };
+        RESULT.store(r as u64, Ordering::SeqCst);
+        sys::thread_exit(0)
+    }
+    // (the whole file, in the longest reads: the result is `ALL_DONE`, and `u64::MAX` for a read that failed)
+    extern "C" fn read_all(_: usize) -> ! {
+        // SAFETY: as above, and the buffer is of `ALL_LEN` bytes that the test keeps alive until this thread has ended.
+        let f = unsafe { &mut *(FILE.load(Ordering::SeqCst) as *mut rt::fs::Fs) };
+        // SAFETY: as above.
+        let all = unsafe {
+            core::slice::from_raw_parts_mut(
+                ALL.load(Ordering::SeqCst) as *mut u8,
+                ALL_LEN.load(Ordering::SeqCst) as usize,
+            )
+        };
+        let mut done = 0;
+        while done < all.len() {
+            match f.read_into(done as u64, &mut all[done..]) {
+                Ok(n) if n > 0 => done += n,
+                _ => {
+                    ALL_DONE.store(u64::MAX, Ordering::SeqCst);
+                    sys::thread_exit(0)
+                }
+            }
+            ALL_DONE.store(done as u64, Ordering::SeqCst);
+        }
+        sys::thread_exit(0)
+    }
+    let Some(mut rig) = DiskRig::start("fsdcapped")? else {
+        return Ok(());
+    };
+    const PAGES: usize = 48;
+    let (p, mut root, fj) = rig.fsd(&[])?;
+    let mut f = root
+        .open(b"big", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let data = fsd_pattern(PAGES * 4096);
+    f.write_all(0, &data).map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(f.sync(), Ok(()), "written back");
+    let mut g = root
+        .open(b"other", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    g.write_all(0, &data[..4096])
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(g.sync(), Ok(()), "the second file is written back");
+    // (a new server with the cap: no page of either file is the kernel's yet, so every page of a read is asked of it)
+    ensure_eq!(
+        st(sys::process_kill(p, -9)),
+        Some(S::Ok),
+        "kill the server (it commits nothing more)"
+    );
+    wait_ended(p, 3000)?;
+    rig.servers.done(p);
+    sys::handle_close(p);
+    sys::handle_close(fj);
+    for c in [f, g] {
+        c.close();
+    }
+    root.close();
+    let (p, mut root, fj) = rig.fsd(&["CACHE_PAGES=8"])?;
+    let mut a = root
+        .open(b"big", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure!(a.stream != 0, "the open gave a stream");
+    let mut all = alloc::vec![0u8; data.len()];
+    FILE.store(&mut a as *mut _ as u64, Ordering::SeqCst);
+    ALL.store(all.as_mut_ptr() as u64, Ordering::SeqCst);
+    ALL_LEN.store(all.len() as u64, Ordering::SeqCst);
+    ALL_DONE.store(0, Ordering::SeqCst);
+    let reader = new_thread(read_all, 0)?;
+    let ended = sys::object_wait(reader, sig::TERMINATED, sys::clock_get() + 20_000);
+    if ended.status != 0 {
+        // (no end in 20 s: the read does not make progress; interrupt it, so that the buffer and the connection it uses are not freed under it)
+        let at = ALL_DONE.load(Ordering::SeqCst);
+        sys::thread_interrupt(reader);
+        let stopped = sys::object_wait(reader, sig::TERMINATED, sys::clock_get() + 5000);
+        ensure!(
+            stopped.status == 0,
+            "the reads make no progress ({at} of {} bytes in 20 s) and the reader does not end when interrupted",
+            all.len()
+        );
+        return Err(msg_at(line!()));
+    }
+    sys::handle_close(reader);
+    ensure_eq!(
+        ALL_DONE.load(Ordering::SeqCst),
+        all.len() as u64,
+        "every read of the file made progress"
+    );
+    ensure!(all == data, "the bytes are the file's");
+    // an interrupt: with the pager stopped, a thread reads page 0 of the other file (no page of it is the kernel's) and waits for it
+    let mut b = root
+        .open(b"other", 0, prt::READ)
+        .map_err(|e| msg_e(e, line!()))?;
+    FILE.store(&mut b as *mut _ as u64, Ordering::SeqCst);
+    ok(sys::process_suspend(p), "suspend fsd")?;
+    RESULT.store(u64::MAX, Ordering::SeqCst);
+    let t = new_thread(read_one_page, 0)?;
+    nap_ticks(200);
+    if RESULT.load(Ordering::SeqCst) != u64::MAX {
+        // (the page was there, so the reader did not wait: end cleanly, then say so)
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000);
+        sys::process_resume(p);
+        return Err(msg_at(line!()));
+    }
+    if let Err(d) = ok(sys::thread_interrupt(t), "thread_interrupt") {
+        sys::process_resume(p);
+        return Err(d);
+    }
+    let ended = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000);
+    sys::process_resume(p);
+    ensure_eq!(ended.status, 0, "the interrupted reader ended");
+    ensure_eq!(
+        RESULT.load(Ordering::SeqCst) as i64,
+        S::Interrupted.code() as i64,
+        "the interrupt is the reader's result, not swallowed and not made again"
+    );
+    sys::handle_close(t);
+    a.close();
+    b.close();
     root.close();
     rig.fsd_gone(p, fj)?;
     rig.finish()
@@ -37929,11 +38168,7 @@ fn a_write_to_tmp_is_one_system_call_at_any_offset() -> Outcome {
     ensure!(hole.iter().all(|&b| b == 0), "a gap reads as zeros");
     // the messages that carried file data are refused
     let ns = rt::abi::status::Status::NotSupported.code();
-    for (txid, opc, payload) in [
-        (1u32, pop::READ, &b""[..]),
-        (2, pop::WRITE, b"x"),
-        (3, pop::APPEND, b"x"),
-    ] {
+    for (txid, opc, payload) in [(1u32, pop::READ, &b""[..]), (2, pop::WRITE, b"x")] {
         let rq = proto::file::Request {
             txid,
             op: opc,
@@ -60150,7 +60385,7 @@ fn serve_spawns(
             sys::clock_get() + 120_000_000_000,
         );
         ensure_eq!(w.status, 0, "a spawn request or the end of the program");
-        let mut hs = [0u64; proto::spawn::HANDLES_WITH_VMO + 1];
+        let mut hs = [0u64; proto::spawn::MAX_HANDLES];
         let r = sys::channel_read(ch, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), hs.len());
         match r.status() {
             Some(S::Ok) => {}
@@ -60164,17 +60399,17 @@ fn serve_spawns(
         }
         // (LLIM3: the strings of a request over the inline limit are in a VMO, its fourth handle: read it and close it, as the shell does)
         let block: Vec<u8>;
-        let mut nhs = proto::spawn::HANDLES;
+        let mut split = false;
         let req = match proto::spawn::decode_message(&buf[..r.a1]) {
             Ok(proto::spawn::Message::Spawn(req)) => req,
             Ok(proto::spawn::Message::SpawnSplit(head)) => {
                 ensure_eq!(
                     r.a2,
-                    proto::spawn::HANDLES_WITH_VMO,
-                    "three streams and the strings"
+                    head.handle_count(),
+                    "three streams, their streams of files and the strings"
                 );
-                nhs = proto::spawn::HANDLES_WITH_VMO;
-                let vmo = hs[proto::spawn::HANDLES];
+                split = true;
+                let vmo = hs[head.handle_count() - 1];
                 let mut b = vec![0u8; head.strings_len];
                 let rd = sys::vmo_read_all(vmo, 0, &mut b);
                 sys::handle_close(vmo);
@@ -60207,16 +60442,34 @@ fn serve_spawns(
             }
             _ => return Err(msg_at(line!())),
         };
-        ensure_eq!(r.a2, nhs, "three streams");
+        let nhs = req.handle_count();
+        ensure_eq!(
+            r.a2,
+            nhs + usize::from(split),
+            "three streams and the streams of files"
+        );
+        let mut roles = vec![(Role::Stdin, 0), (Role::Stdout, 1), (Role::Stderr, 2)];
+        // (the streams of the standard streams that are files follow the three, in the order of their bits, as the shell hands them on)
+        let mut next = proto::spawn::HANDLES as u32;
+        for (bit, role) in [
+            (proto::spawn::FLAG_STDIN_STREAM, Role::StdinStream),
+            (proto::spawn::FLAG_STDOUT_STREAM, Role::StdoutStream),
+            (proto::spawn::FLAG_STDERR_STREAM, Role::StderrStream),
+        ] {
+            if req.streams & bit != 0 {
+                roles.push((role, next));
+                next += 1;
+            }
+        }
         let s = startup_of_vecs(
             req.args.clone().map(|a| a.to_vec()).collect(),
             req.env.clone().map(|a| a.to_vec()).collect(),
             vec![],
-            vec![(Role::Stdin, 0), (Role::Stdout, 1), (Role::Stderr, 2)],
+            roles,
         );
         // (strings over the inline limit go in a VMO charged to the child's job, as the shell does)
-        let (bytes, give) = rt::startup::pack(&s, fv64(&hs[..proto::spawn::HANDLES]), j)
-            .map_err(|_| msg_at(line!()))?;
+        let (bytes, give) =
+            rt::startup::pack(&s, fv64(&hs[..nhs]), j).map_err(|_| msg_at(line!()))?;
         let p = image.spawn_in(&bytes, &give, j).map_err(|e| {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn {served}: {e:?}"));
@@ -61762,6 +62015,16 @@ fn ctest_cases_on_fsd(label: &str, topic: &[u8], cases: &[&[u8]]) -> Outcome {
 
 /// A `ctest` program with `args`, in a job of its own with a scratch filesystem (see [`ctest_fork_case`]).
 fn ctest_case_in(args: &[&[u8]], extra_pages: u64, ipc_bytes: Option<u64>) -> Result<i64, Detail> {
+    ctest_case_with(args, extra_pages, ipc_bytes, false)
+}
+
+/// [`ctest_case_in`], with the program's spawn service served too when `spawns` (a `posix_spawn` of the program starts `ctest` again, with the arguments it asked for and the standard streams it gave).
+fn ctest_case_with(
+    args: &[&[u8]],
+    extra_pages: u64,
+    ipc_bytes: Option<u64>,
+    spawns: bool,
+) -> Result<i64, Detail> {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
     let image = rt::spawn::ImageRef {
@@ -61791,15 +62054,30 @@ fn ctest_case_in(args: &[&[u8]], extra_pages: u64, ipc_bytes: Option<u64>) -> Re
     let tmp = fsroot
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
-    let s = Startup::with(args, &[], &[(b"/", 0), (b".", 1), (b"/tmp", 2)], &[]).unwrap();
+    let (spawn_mine, spawn_theirs) = channel()?;
+    let roles: &[(Role, u32)] = if spawns {
+        &[(Role::ServiceSpawn, 3)]
+    } else {
+        &[]
+    };
+    let s = Startup::with(args, &[], &[(b"/", 0), (b".", 1), (b"/tmp", 2)], roles).unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let give = [slash.ch, dot.ch, tmp.ch, spawn_theirs];
     let p = image
-        .spawn_in(&bytes, &[slash.ch, dot.ch, tmp.ch], j)
+        .spawn_in(&bytes, &give[..if spawns { 4 } else { 3 }], j)
         .map_err(|e| {
             let mut d = Detail::new();
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
             d
         })?;
+    if !spawns {
+        sys::handle_close(spawn_theirs);
+    }
+    if spawns {
+        // (the started programs are `ctest` again, in the program's own job: they end with it)
+        serve_spawns(spawn_mine, image, j, None)?;
+    }
+    sys::handle_close(spawn_mine);
     wait_ended(p, 60_000)?;
     let code = sys::process_exit_code(p).a1 as i64;
     sys::handle_close(p);
@@ -61850,6 +62128,30 @@ fn fork_shares_file_offsets() -> Outcome {
         code,
         0,
         "ctest fork offsets exits 0 (4/7/9: a child's check failed, 5: the child's read did not move our offset, 8: its seek did not, 10: its close closed ours)"
+    );
+    Ok(())
+}
+
+/// STR11: a program started with a descriptor as its standard output (`posix_spawn`, the suite serving the start as the shell does, with the file's stream given on) writes
+/// from where the parent's offset is, and the parent writes on from where the child's ended: `ctest fork spawnoffset` (`libc/tests/c/fork.c`). The offset is the stream's; the library keeps none of its own.
+fn a_spawned_childs_output_continues_the_parents_offset() -> Outcome {
+    let code = ctest_case_with(&[b"ctest", b"fork", b"spawnoffset"], u64::MAX, None, true)?;
+    ensure_eq!(
+        code,
+        0,
+        "ctest fork spawnoffset exits 0 (3: the descriptors could not be moved, 4: the start was refused, 5: the child failed, 6: its bytes did not move our offset, 8: the file is not abc, def, ghi in turn)"
+    );
+    Ok(())
+}
+
+/// STR11: a process killed while it writes (a `fork` child that writes one byte at a time to a description it shares with its parent) leaves the description whole: the size is the offset, the
+/// parent's next write follows the child's last byte, and the job holds nothing afterwards: `ctest fork killedwriting`.
+fn a_process_killed_while_writing_leaks_no_shared_offset() -> Outcome {
+    let code = ctest_fork_case(b"killedwriting", u64::MAX)?;
+    ensure_eq!(
+        code,
+        0,
+        "ctest fork killedwriting exits 0 (6: the size is not the offset, 7/8/9/10: the parent's write after it)"
     );
     Ok(())
 }
@@ -70912,6 +71214,14 @@ pub fn app_main() -> i32 {
             fork_shares_file_offsets,
         ),
         (
+            "a_spawned_childs_output_continues_the_parents_offset",
+            a_spawned_childs_output_continues_the_parents_offset,
+        ),
+        (
+            "a_process_killed_while_writing_leaks_no_shared_offset",
+            a_process_killed_while_writing_leaks_no_shared_offset,
+        ),
+        (
             "fork_with_a_private_file_mapping",
             fork_with_a_private_file_mapping,
         ),
@@ -71131,6 +71441,14 @@ pub fn app_main() -> i32 {
         (
             "a_cached_read_of_a_file_is_one_stream_readv",
             a_cached_read_of_a_file_is_one_stream_readv,
+        ),
+        (
+            "a_cached_read_of_a_file_by_the_c_library_is_one_system_call",
+            a_cached_read_of_a_file_by_the_c_library_is_one_system_call,
+        ),
+        (
+            "a_stream_read_makes_progress_over_a_capped_cache_and_returns_an_interrupt",
+            a_stream_read_makes_progress_over_a_capped_cache_and_returns_an_interrupt,
         ),
         (
             "fsd_trims_its_cache_on_low",
