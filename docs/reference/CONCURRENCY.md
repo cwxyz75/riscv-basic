@@ -22,7 +22,7 @@ amends it: say so, and do not edit the spec.
    - *Holds nothing:* a call that has done nothing lets go of its holds, waits, and begins again. One that has done something ends short.
    - *The server's half,* which the kernel cannot enforce: a server never makes a call wait for room. It answers a call's request for a grant at once, with the grant, a part of it or a refusal, and a request for a page as soon as the page is read. Only a fault's request
      may be left while the server makes room, because a fault has nobody to give an answer to.
-   - *Not met yet:* the waits after a refusal for memory that T354 lists, swap's among them, which the owner decides there; the bounded waits for the IOMMU's hardware, also T354's; and a stream's holds, until STR26 lands (its pull request deletes this clause).
+   - *Not met yet:* the waits after a refusal for memory that T354 lists, swap's among them, which the owner decides there; and the bounded waits for the IOMMU's hardware, also T354's.
 
 ## Locks
 

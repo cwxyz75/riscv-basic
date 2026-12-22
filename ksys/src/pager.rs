@@ -1643,15 +1643,17 @@ fn flush_step<M: PhysMem, E: Env + ?Sized>(
     }
     let mut claimed = None;
     let mut run = 1u32;
+    let mut fault = false;
     env.list(&mut p.waiters, &mut |w| {
         claimed = kcore::pager::claim(w);
         run = kcore::pager::sending_run(w);
+        fault = kcore::pager::sending_fault(w);
     });
     let Some((vmo, page)) = claimed else {
         return FlushStep::Done;
     };
     if page >= GRANT_KEY {
-        return grant_step(env, mem, p, (vmo, page), run);
+        return grant_step(env, mem, p, (vmo, page), (run, fault));
     }
     read_step(env, mem, p, (vmo, page), run)
 }
@@ -1691,7 +1693,7 @@ fn read_step<M: PhysMem, E: Env + ?Sized>(
 }
 
 /// The step of `flush_step` for a claimed grant request (STR2): `page` is the key's page (`GRANT_KEY` plus the first page past the limit) and `run` the pages the waiter needs from there to the
-/// end of its whole write. The message is `(key, byte offset, byte length, GRANT, 0)`, the length **not** clamped to the VMO's pages (a grant is for growth). A VMO that is gone, or
+/// end of its whole write. The message is `(key, byte offset, byte length, GRANT, who)`, `who` 1 when a fault made the request (a mapped store, or a kernel copy into a mapped page: STR26, item 5) and 0 when a stream write did, the length **not** clamped to the VMO's pages (a grant is for growth). A VMO that is gone, or
 /// that names no pager any more, needs nothing: the request is dropped as if written. A frame of its own (KT13).
 #[inline(never)]
 fn grant_step<M: PhysMem, E: Env + ?Sized>(
@@ -1699,7 +1701,7 @@ fn grant_step<M: PhysMem, E: Env + ?Sized>(
     mem: &mut dyn MemAccess<M>,
     p: &mut ipc::PagerObj,
     (vmo, page): (kcore::aspace::VmoRef, u64),
-    run: u32,
+    (run, fault): (u32, bool),
 ) -> FlushStep {
     let Some((_, key, _)) = mem.fam(vmo).vmos.granter_of(vmo.id) else {
         env.list(&mut p.waiters, &mut |w| {
@@ -1712,7 +1714,7 @@ fn grant_step<M: PhysMem, E: Env + ?Sized>(
         page.saturating_sub(GRANT_KEY).saturating_mul(4096),
         u64::from(run).saturating_mul(4096),
         abi::pager::GRANT,
-        0,
+        if fault { abi::pager::BY_FAULT } else { 0 },
     ]);
     FlushStep::Write {
         end: p.end_obj,

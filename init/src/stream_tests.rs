@@ -5329,3 +5329,526 @@ pub fn a_disk_file_that_grew_is_read_and_mapped_to_its_end() -> Outcome {
     }
     Ok(())
 }
+
+// ---- STR26 (OD451): a stream transfer holds nothing while it waits for a server, and a write gets leave for the whole of itself before its first byte ----
+
+const S26_KEY: u64 = 0x26;
+const S26_PAGE: u64 = 4096;
+/// Writers and readers the tests start at once.
+const S26_N: usize = 5;
+
+static S26_STREAM: [AtomicU64; S26_N] = [const { AtomicU64::new(0) }; S26_N];
+static S26_BUF: [AtomicU64; S26_N] = [const { AtomicU64::new(0) }; S26_N];
+static S26_LEN: [AtomicU64; S26_N] = [const { AtomicU64::new(0) }; S26_N];
+/// How many calls of `S26_LEN` bytes the thread makes, one after the other.
+static S26_CALLS: [AtomicU64; S26_N] = [const { AtomicU64::new(1) }; S26_N];
+/// The first call's offset (`AT_SEEK` for the stream's own).
+static S26_AT: [AtomicU64; S26_N] = [const { AtomicU64::new(0) }; S26_N];
+static S26_STATUS: [AtomicU64; S26_N] = [const { AtomicU64::new(0) }; S26_N];
+static S26_COUNT: [AtomicU64; S26_N] = [const { AtomicU64::new(0) }; S26_N];
+static S26_DONE: [AtomicU32; S26_N] = [const { AtomicU32::new(0) }; S26_N];
+
+/// Thread `i` makes `S26_CALLS[i]` calls of `stream_writev` of `S26_LEN[i]` bytes from `S26_BUF[i]` to `S26_STREAM[i]` (at `S26_AT[i]`), and leaves the status of the first that failed or was short, and the bytes moved.
+extern "C" fn s26_writer(i: usize) -> ! {
+    s26_transfer(i, true)
+}
+
+/// As [`s26_writer`], for `stream_readv`.
+extern "C" fn s26_reader(i: usize) -> ! {
+    s26_transfer(i, false)
+}
+
+fn s26_transfer(i: usize, write: bool) -> ! {
+    let s = S26_STREAM[i].load(Ordering::SeqCst);
+    let (buf, len) = (
+        S26_BUF[i].load(Ordering::SeqCst),
+        S26_LEN[i].load(Ordering::SeqCst),
+    );
+    let mut total = 0u64;
+    let mut status = 0u64;
+    for _ in 0..S26_CALLS[i].load(Ordering::SeqCst) {
+        let r = sys::stream_xfer(
+            s,
+            write,
+            buf as *mut u8,
+            len as usize,
+            S26_AT[i].load(Ordering::SeqCst),
+        );
+        if r.status != 0 {
+            status = r.status as i64 as u64;
+            break;
+        }
+        total += r.a1 as u64;
+        if r.a1 as u64 != len {
+            break;
+        }
+    }
+    S26_COUNT[i].store(total, Ordering::SeqCst);
+    S26_STATUS[i].store(status, Ordering::SeqCst);
+    S26_DONE[i].store(1, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// Make thread slot `i` ready: its stream, `bytes` bytes of `fill` to move at `at`, `calls` times.
+fn s26_arm(
+    i: usize,
+    s: u64,
+    (bytes, fill): (u64, u8),
+    (at, calls): (u64, u64),
+) -> Result<(), Detail> {
+    S26_STREAM[i].store(s, Ordering::SeqCst);
+    S26_BUF[i].store(buf_map(bytes, fill)? as u64, Ordering::SeqCst);
+    S26_LEN[i].store(bytes, Ordering::SeqCst);
+    S26_AT[i].store(at, Ordering::SeqCst);
+    S26_CALLS[i].store(calls, Ordering::SeqCst);
+    S26_STATUS[i].store(0, Ordering::SeqCst);
+    S26_COUNT[i].store(0, Ordering::SeqCst);
+    S26_DONE[i].store(0, Ordering::SeqCst);
+    Ok(())
+}
+
+/// A file of 16 pages, resizable, with content size `content`, whose growth a pager allows: (pager, request channel, VMO).
+fn s26_file(content: u64) -> Result<(u64, u64, u64), Detail> {
+    let v = file(16, true, content)?;
+    let r = ok(sys::pager_create(), "pager_create")?;
+    let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+    ok(
+        sys::pager_attach_grants(pager, v, S26_KEY),
+        "pager_attach_grants",
+    )?;
+    Ok((pager, ch, v))
+}
+
+/// A client's append stream over `v` (STR20: made from a File, so the grants bind it).
+fn s26_client(v: u64) -> Result<u64, Detail> {
+    let f = view(v)?;
+    let s = stream(f, ast::WRITE | ast::APPEND)?;
+    sys::handle_close(f);
+    Ok(s)
+}
+
+/// The file's bytes from the start, read through the server's own stream.
+fn s26_bytes(v: u64) -> Result<Vec<u8>, Detail> {
+    let r = stream(v, ast::READ)?;
+    let n = end_of(r)? as usize;
+    let got = read_all(r, n)?;
+    sys::handle_close(r);
+    Ok(got)
+}
+
+/// An append that waits for the pager's leave holds nothing: the file's append hold is free, so another append that lies inside the limit finishes while the first waits. When the leave comes the first writes
+/// whole, after the second, at the end as it is then. (Watched failing against the kernel before STR26: the second append waited behind the first.)
+pub fn an_append_waiting_for_its_grant_holds_up_nobody() -> Outcome {
+    let (pager, ch, v) = s26_file(0)?;
+    ok(sys::pager_grant(pager, v, 0, S26_PAGE), "the first page")?;
+    let (a, b) = (s26_client(v)?, s26_client(v)?);
+    s26_arm(0, a, (2 * S26_PAGE, 0xAA), (0, 1))?;
+    s26_arm(1, b, (100, 0xBB), (0, 1))?;
+    let t0 = new_thread(s26_writer, 0)?;
+    let (key, off, len, kind) = pager_request(ch)?;
+    ensure_eq!(
+        (key, off, len, kind),
+        (S26_KEY, S26_PAGE, S26_PAGE, rt::abi::pager::GRANT),
+        "the first append asks for the page past the limit"
+    );
+    ensure_eq!(S26_DONE[0].load(Ordering::SeqCst), 0, "and waits");
+    let t1 = new_thread(s26_writer, 1)?;
+    wait_signal(
+        t1,
+        sig::TERMINATED,
+        3000,
+        "an append inside the limit finishes while another waits for its grant",
+    )?;
+    sys::handle_close(t1);
+    ensure_eq!(
+        (
+            S26_STATUS[1].load(Ordering::SeqCst),
+            S26_COUNT[1].load(Ordering::SeqCst)
+        ),
+        (0, 100),
+        "the second append"
+    );
+    ensure_eq!(
+        S26_DONE[0].load(Ordering::SeqCst),
+        0,
+        "the first still waits"
+    );
+    ensure_eq!(end_of(a)?, 100, "and has written nothing");
+    ok(
+        sys::pager_grant(pager, v, S26_PAGE, 2 * S26_PAGE),
+        "the rest",
+    )?;
+    wait_signal(t0, sig::TERMINATED, 3000, "the first append ends")?;
+    sys::handle_close(t0);
+    ensure_eq!(
+        (
+            S26_STATUS[0].load(Ordering::SeqCst),
+            S26_COUNT[0].load(Ordering::SeqCst)
+        ),
+        (0, 2 * S26_PAGE),
+        "the first append wrote whole"
+    );
+    let got = s26_bytes(v)?;
+    ensure_eq!(got.len() as u64, 100 + 2 * S26_PAGE, "the file's size");
+    ensure!(
+        got[..100].iter().all(|&x| x == 0xBB) && got[100..].iter().all(|&x| x == 0xAA),
+        "the second append, then the first whole"
+    );
+    for h in [a, b, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+const S26_RECORD: u64 = 64;
+
+/// A 1 MiB append whose leave ends in the middle of it asks for the rest **before its first byte** and holds nothing meanwhile: records appended by another writer finish, none lands inside the large one, and when the
+/// leave comes the large append is written in one piece. (Watched failing before STR26: the large append wrote its first 512 KiB, then waited holding the hold, with the file already 512 KiB long and the records
+/// waiting. The mutation check, a look at the first chunk only, is in the PR.)
+pub fn a_large_append_that_needs_a_grant_is_one_piece() -> Outcome {
+    const MIB: u64 = 1 << 20;
+    let (pager, ch, v) = s26_file(0)?;
+    ok(sys::pager_grant(pager, v, 0, MIB / 2), "half a MiB")?;
+    let (big, small) = (s26_client(v)?, s26_client(v)?);
+    s26_arm(0, big, (MIB, 0xAA), (0, 1))?;
+    s26_arm(1, small, (S26_RECORD, 0xBB), (0, 20))?;
+    let t0 = new_thread(s26_writer, 0)?;
+    let (key, off, len, kind) = pager_request(ch)?;
+    ensure_eq!(
+        (key, off, len, kind),
+        (S26_KEY, MIB / 2, MIB / 2, rt::abi::pager::GRANT),
+        "the large append asks for the rest of the whole write"
+    );
+    let mirror = s26_bytes(v)?;
+    ensure_eq!(
+        mirror.len(),
+        0,
+        "and has written nothing, though half of it fits"
+    );
+    let t1 = new_thread(s26_writer, 1)?;
+    wait_signal(
+        t1,
+        sig::TERMINATED,
+        5000,
+        "twenty records are appended while the large append waits",
+    )?;
+    sys::handle_close(t1);
+    ensure_eq!(
+        (
+            S26_STATUS[1].load(Ordering::SeqCst),
+            S26_COUNT[1].load(Ordering::SeqCst)
+        ),
+        (0, 20 * S26_RECORD),
+        "all twenty records"
+    );
+    ensure_eq!(
+        S26_DONE[0].load(Ordering::SeqCst),
+        0,
+        "the large append waits"
+    );
+    ok(sys::pager_grant(pager, v, MIB / 2, MIB), "the rest")?;
+    wait_signal(t0, sig::TERMINATED, 20_000, "the large append ends")?;
+    sys::handle_close(t0);
+    ensure_eq!(
+        (
+            S26_STATUS[0].load(Ordering::SeqCst),
+            S26_COUNT[0].load(Ordering::SeqCst)
+        ),
+        (0, MIB),
+        "the whole of it"
+    );
+    let got = s26_bytes(v)?;
+    ensure_eq!(got.len() as u64, MIB + 20 * S26_RECORD, "the file's size");
+    let cut = (20 * S26_RECORD) as usize;
+    ensure!(
+        got[..cut].iter().all(|&x| x == 0xBB),
+        "the records come first, whole"
+    );
+    ensure!(
+        got[cut..].iter().all(|&x| x == 0xAA),
+        "and the large append is one piece after them"
+    );
+    for h in [big, small, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// A large append among many small ones finishes: three writers append 100 records each while a 1 MiB append needs leave, and a server that grants what is asked and a step more answers every request. Every record is whole, the
+/// large append is one piece, and it finishes (the fairness note of the ticket: a writer that waits can be overtaken, and each time somebody's write finished).
+pub fn a_large_append_among_many_small_ones_finishes() -> Outcome {
+    const MIB: u64 = 1 << 20;
+    const STEP: u64 = 64 * 1024;
+    let (pager, ch, v) = s26_file(0)?;
+    let big = s26_client(v)?;
+    s26_arm(0, big, (MIB, 0xAA), (0, 1))?;
+    let mut small = [0u64; 3];
+    for (k, s) in small.iter_mut().enumerate() {
+        *s = s26_client(v)?;
+        s26_arm(1 + k, *s, (S26_RECORD, 1 + k as u8), (0, 100))?;
+    }
+    let mut ts = vec![new_thread(s26_writer, 0)?];
+    for k in 0..3 {
+        ts.push(new_thread(s26_writer, 1 + k)?);
+    }
+    let deadline = sys::clock_get() + 60_000;
+    while (0..4).any(|i| S26_DONE[i].load(Ordering::SeqCst) == 0) {
+        ensure!(sys::clock_get() < deadline, "the writers finish");
+        if request_waiting(ch, 50) {
+            let (_, off, len, kind) = pager_request(ch)?;
+            ensure_eq!(kind, rt::abi::pager::GRANT, "only grants are asked");
+            // (a server that grants what is asked and a step more: `pager_grant` never covers a gap, so from the limit or below it)
+            let at = off.min(vmo_info(v)?.limit);
+            let r = sys::pager_grant(pager, v, at, off + len + STEP - at);
+            ensure!(r.status == 0, "the grant");
+        }
+    }
+    for t in ts {
+        wait_signal(t, sig::TERMINATED, 5000, "a writer ended")?;
+        sys::handle_close(t);
+    }
+    ensure_eq!(
+        (
+            S26_STATUS[0].load(Ordering::SeqCst),
+            S26_COUNT[0].load(Ordering::SeqCst)
+        ),
+        (0, MIB),
+        "the large append wrote all of itself"
+    );
+    for k in 0..3 {
+        ensure_eq!(
+            (
+                S26_STATUS[1 + k].load(Ordering::SeqCst),
+                S26_COUNT[1 + k].load(Ordering::SeqCst)
+            ),
+            (0, 100 * S26_RECORD),
+            "a small writer"
+        );
+    }
+    let got = s26_bytes(v)?;
+    ensure_eq!(got.len() as u64, MIB + 300 * S26_RECORD, "the file's size");
+    let (mut at, mut big_runs, mut recs) = (0usize, 0, [0u32; 3]);
+    while at < got.len() {
+        if got[at] == 0xAA {
+            ensure!(
+                got.len() - at >= MIB as usize
+                    && got[at..at + MIB as usize].iter().all(|&x| x == 0xAA),
+                "the large append is one piece"
+            );
+            at += MIB as usize;
+            big_runs += 1;
+        } else {
+            let rec = &got[at..at + S26_RECORD as usize];
+            ensure!(
+                (1..=3).contains(&rec[0]) && rec.iter().all(|&x| x == rec[0]),
+                "a record is whole"
+            );
+            recs[rec[0] as usize - 1] += 1;
+            at += S26_RECORD as usize;
+        }
+    }
+    ensure_eq!((big_runs, recs), (1, [100, 100, 100]), "every piece once");
+    for h in [big, small[0], small[1], small[2], v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// A read at the stream's offset that waits for a page of the file does not hold the offset: another read of the same stream, which the pager does not owe a page for, finishes meanwhile. (Watched failing before STR26: the second
+/// read waited for the seek hold the first kept while the page was fetched.)
+pub fn a_reader_waiting_for_the_disk_does_not_hold_the_offset() -> Outcome {
+    let r = ok(sys::pager_create(), "pager_create")?;
+    let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+    let v = ok(
+        sys::pager_create_vmo(pager, 0x27, 2 * S26_PAGE, 0),
+        "a pager's VMO",
+    )?
+    .a1 as u64;
+    fp_supply(pager, v, 0, 0x11)?;
+    let s = stream(v, ast::READ)?;
+    ok(
+        sys::stream_seek(s, ast::SEEK_SET, S26_PAGE as i64),
+        "to page 1",
+    )?;
+    s26_arm(0, s, (100, 0), (AT, 1))?;
+    s26_arm(1, s, (100, 0), (AT, 1))?;
+    let t0 = new_thread(s26_reader, 0)?;
+    let (_, off, _, kind) = pager_request(ch)?;
+    ensure_eq!(
+        (off, kind),
+        (S26_PAGE, rt::abi::pager::READ),
+        "the first read asks for page 1"
+    );
+    ensure_eq!(S26_DONE[0].load(Ordering::SeqCst), 0, "and waits for it");
+    // (the stream's offset goes back to page 0, which is there)
+    ok(sys::stream_seek(s, ast::SEEK_SET, 0), "back to page 0")?;
+    let t1 = new_thread(s26_reader, 1)?;
+    wait_signal(
+        t1,
+        sig::TERMINATED,
+        3000,
+        "a read of a page that is there finishes while another waits for the disk",
+    )?;
+    sys::handle_close(t1);
+    ensure_eq!(
+        (
+            S26_STATUS[1].load(Ordering::SeqCst),
+            S26_COUNT[1].load(Ordering::SeqCst)
+        ),
+        (0, 100),
+        "the second read"
+    );
+    // SAFETY: the buffer was mapped for 100 bytes by `s26_arm`, and its reader has ended.
+    let b =
+        unsafe { core::slice::from_raw_parts(S26_BUF[1].load(Ordering::SeqCst) as *const u8, 100) };
+    ensure!(b.iter().all(|&x| x == 0x11), "of page 0's bytes");
+    ensure_eq!(
+        S26_DONE[0].load(Ordering::SeqCst),
+        0,
+        "the first still waits"
+    );
+    fp_supply(pager, v, 1, 0x22)?;
+    wait_signal(t0, sig::TERMINATED, 3000, "the first read ends")?;
+    sys::handle_close(t0);
+    ensure_eq!(
+        S26_STATUS[0].load(Ordering::SeqCst),
+        0,
+        "the first read is OK"
+    );
+    ensure_eq!(S26_COUNT[0].load(Ordering::SeqCst), 100, "and whole");
+    for h in [s, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// The request for leave says who asks: a stream write's has 0 in its fifth word, a mapped store's, whose page is not granted (a file made with `TRAP_DIRTY`), has 1.
+pub fn a_request_for_leave_says_whether_a_fault_or_a_write_asked() -> Outcome {
+    let (pager, ch, v) = s26_file(0)?;
+    let a = s26_client(v)?;
+    s26_arm(0, a, (S26_PAGE, 0xCC), (0, 1))?;
+    let t0 = new_thread(s26_writer, 0)?;
+    let mut b = [0u8; 40];
+    let r = sys::object_wait(ch, sig::READABLE, sys::clock_get() + 1000);
+    ensure_eq!(r.status, 0, "a request arrives");
+    ok(
+        sys::channel_read(ch, b.as_mut_ptr(), 40, core::ptr::null_mut(), 0),
+        "read it",
+    )?;
+    let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+    ensure_eq!(
+        (w(3), w(4)),
+        (rt::abi::pager::GRANT, 0),
+        "a stream write asked: 0"
+    );
+    ok(sys::pager_grant(pager, v, 0, S26_PAGE), "grant")?;
+    wait_signal(t0, sig::TERMINATED, 3000, "the write ends")?;
+    sys::handle_close(t0);
+    for h in [a, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    // (a mapped store to a page the server has not granted: a fault asks)
+    let me = me()?;
+    let (pager, ch, v) = trap_file()?;
+    let vw = view(v)?;
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            vw,
+            TD_MAP,
+            0,
+            4 * TD_PAGE,
+            PF_R | PF_W
+        )),
+        Some(S::Ok),
+        "map the view"
+    );
+    TD_ADDR.store(TD_MAP + TD_PAGE + 8, Ordering::SeqCst);
+    TD_DONE.store(0, Ordering::SeqCst);
+    let t = new_thread(td_storer, 0)?;
+    let mut b = [0u8; 40];
+    let r = sys::object_wait(ch, sig::READABLE, sys::clock_get() + 1000);
+    ensure_eq!(r.status, 0, "a request arrives for the store");
+    ok(
+        sys::channel_read(ch, b.as_mut_ptr(), 40, core::ptr::null_mut(), 0),
+        "read it",
+    )?;
+    let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+    ensure_eq!((w(3), w(4)), (rt::abi::pager::GRANT, 1), "a fault asked: 1");
+    ok(sys::pager_grant(pager, v, TD_PAGE, TD_PAGE), "grant")?;
+    wait_signal(t, sig::TERMINATED, 3000, "the store ends")?;
+    sys::handle_close(t);
+    ensure_eq!(
+        st(sys::process_unmap_range(me, TD_MAP, 4 * TD_PAGE)),
+        Some(S::Ok),
+        "unmap"
+    );
+    for h in [vw, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// A write larger than a chunk to a file made with `TRAP_DIRTY` is looked at whole, a leaf of the grant bits at a time: with the first 18 pages granted and a write of 20 pages (80 KiB, so two chunks), the first page without leave is
+/// found before any byte is written: the request is for pages 18 to 20, and no page is dirty while it waits. (Before STR26 the first chunk was written and the call waited at the second, holding the hold.)
+pub fn a_write_to_a_trapped_file_is_looked_at_whole_before_its_first_byte() -> Outcome {
+    let r = ok(sys::pager_create(), "pager_create")?;
+    let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+    let v = ok(
+        sys::pager_create_vmo(
+            pager,
+            0x29,
+            32 * S26_PAGE,
+            rt::abi::vmo_flags::FILE | rt::abi::vmo_flags::TRAP_DIRTY,
+        ),
+        "a trapped file",
+    )?
+    .a1 as u64;
+    for p in 0..32 {
+        fp_supply(pager, v, p, 0x11)?;
+    }
+    let f = view(v)?;
+    let s = stream(f, ast::WRITE)?;
+    sys::handle_close(f);
+    ok(
+        sys::pager_grant(pager, v, 0, 18 * S26_PAGE),
+        "grant 18 pages",
+    )?;
+    s26_arm(0, s, (20 * S26_PAGE, 0xDD), (0, 1))?;
+    let t = new_thread(s26_writer, 0)?;
+    let (key, off, len, kind) = pager_request(ch)?;
+    ensure_eq!(
+        (key, off, len, kind),
+        (0x29, 18 * S26_PAGE, 2 * S26_PAGE, rt::abi::pager::GRANT),
+        "the first page without leave, to the end of the write"
+    );
+    ensure_eq!(S26_DONE[0].load(Ordering::SeqCst), 0, "the write waits");
+    ensure_eq!(
+        fp_dirty(pager, v, 32)?.2.len(),
+        0,
+        "and no page of it is dirty: it wrote nothing"
+    );
+    ok(
+        sys::pager_grant(pager, v, 18 * S26_PAGE, 2 * S26_PAGE),
+        "grant the rest",
+    )?;
+    wait_signal(t, sig::TERMINATED, 5000, "the write ends")?;
+    sys::handle_close(t);
+    ensure_eq!(
+        (
+            S26_STATUS[0].load(Ordering::SeqCst),
+            S26_COUNT[0].load(Ordering::SeqCst)
+        ),
+        (0, 20 * S26_PAGE),
+        "written whole"
+    );
+    ensure_eq!(
+        fp_dirty(pager, v, 32)?.2,
+        vec![(0, 20 * S26_PAGE)],
+        "twenty dirty pages, in one run"
+    );
+    for h in [s, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}

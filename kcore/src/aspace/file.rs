@@ -138,6 +138,10 @@ pub struct FileAt {
     /// The range a refused section asked a grant for, in pages (the frame of a section is budgeted: 8 bytes, not 16): the limit it found, and the end of the whole write rounded up
     /// (`VmoError::NeedGrant`).
     need: (u32, u32),
+    /// The server's own write raised the limit of a file whose growth a pager allows (STR26): a writer waiting for a grant the new limit covers must go on, and no hold keeps the server's write out while one waits.
+    raised: bool,
+    /// The page [`Vmos::file_look_step`] has got to in a trapped file's grant bits (`u32::MAX`: not begun).
+    look: u32,
     /// The bytes of the whole write that come after the section's own (`Put::more`), set by each section before it asks the pager's allowance.
     more: u64,
     /// The write goes through a **File** (STR4, STR20): the server's grants bind it (the limit of a file whose growth a pager allows, and each page of a file VMO made with `TRAP_DIRTY`). A write through a VMO handle, the server's
@@ -176,6 +180,8 @@ impl FileAt {
         n: usize::MAX,
         denied: false,
         need: (0, 0),
+        look: u32::MAX,
+        raised: false,
         more: 0,
         view: false,
         actor: 0,
@@ -189,6 +195,17 @@ impl FileAt {
             u64::from(self.need.0).saturating_mul(PAGE_SIZE),
             u64::from(self.need.1).saturating_mul(PAGE_SIZE),
         )
+    }
+
+    /// Did a section of this call raise the limit of a file whose growth a pager allows (the server's own write: a stream made from a VMO handle)? The caller then ends the waits for a grant the limit covers (STR26: no hold keeps
+    /// the server's write out while a client waits for a grant, so the raise is the waiter's wake, as `vmo_set_content_size`'s is).
+    pub fn limit_raised(&self) -> bool {
+        self.raised
+    }
+
+    /// The pages `[from, to)` the section that answered `NeedGrant`, or [`Vmos::file_look_step`] with [`Look::Ask`], asks the pager to allow (STR26: whole pages, so a call can carry the range in one word).
+    pub fn grant_pages(&self) -> (u32, u32) {
+        self.need
     }
 
     /// The pages `[first, end)` a cut that `set_content_size_step` began has still to drop (STR3), when it began one: the call then runs the range steps under the VMO's hold
@@ -240,6 +257,15 @@ impl FileAt {
             self.seen = gen;
         }
     }
+}
+
+/// What [`Vmos::file_look_step`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    /// Every page of the range has leave: the write may begin.
+    Leave,
+    /// A page of the range has none: `FileAt::grant_pages` is the range to ask the pager for, from that page to the end of the write.
+    Ask,
 }
 
 impl Vmos {
@@ -667,6 +693,54 @@ impl Vmos {
         Some((limit - off).min(len as u64) as usize)
     }
 
+    /// **STR26, item 1: the look at the whole write, before its first byte.** Does every page of `[off, off + total)` have the pager's leave, the first being asked for if not? A stream write calls this once, with its holds
+    /// taken, when it is larger than its first chunk (a write of one chunk is looked at by that chunk's own section); a write through a VMO handle (the server's own side) needs no leave. A file whose growth a pager allows is
+    /// one comparison with the limit (`grant_gate`, which is the rule of each chunk's section too, so the two never differ); a file made with `TRAP_DIRTY` is a walk of the grant bits, **the pages of one leaf (64) a step**, `Ok(None)`
+    /// meaning that a step ended and the cursor in `at` says where the next begins (the caller passes a preemption point, then calls again with the same arguments and `at`). The range left in `at` for `Look::Ask` is from the first
+    /// page without leave to the end of the write, as the request of a chunk's section would have asked it. Changes nothing of the file.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the end is clamped to the user limit, and a page number times the page size is below it
+    pub fn file_look_step(
+        &self,
+        id: u64,
+        (off, total): (u64, u64),
+        at: &mut FileAt,
+    ) -> Result<Option<Look>, VmoError> {
+        self.file_check(id)?;
+        if total == 0 || !at.view {
+            return Ok(Some(Look::Leave));
+        }
+        let end = off.saturating_add(total).min(abi::user::TOP);
+        if !self.is_trapped(id) {
+            at.more = 0;
+            let len = (end.saturating_sub(off)) as usize;
+            return Ok(Some(match self.grant_gate(id, (off, len), at) {
+                None => Look::Ask,
+                Some(_) => Look::Leave,
+            }));
+        }
+        let last = end.div_ceil(PAGE_SIZE);
+        let cur = if at.look == u32::MAX {
+            off / PAGE_SIZE
+        } else {
+            u64::from(at.look)
+        };
+        let stop = ((cur / GRANT_STEP_PAGES + 1) * GRANT_STEP_PAGES).min(last);
+        if let Some(page) = self.first_ungranted(id, cur, stop) {
+            at.need = (
+                u32::try_from(page).unwrap_or(u32::MAX),
+                u32::try_from(last).unwrap_or(u32::MAX),
+            );
+            at.look = u32::MAX;
+            return Ok(Some(Look::Ask));
+        }
+        if stop >= last {
+            at.look = u32::MAX;
+            return Ok(Some(Look::Leave));
+        }
+        at.look = u32::try_from(stop).unwrap_or(u32::MAX);
+        Ok(None)
+    }
+
     /// The bytes of a write of `len` at `off` the pager lets be written ([`Vmos::grant_gate`], `NeedGrant` when none are yet) and the room for them: a VMO that can be resized grows to hold the
     /// end (`file_room`); `cap` is its size now. A frame of its own (KT13).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `off + len` was checked against the user limit by the caller
@@ -817,13 +891,15 @@ impl Vmos {
             at.plan = PlanAt::NEW;
             return Ok(None);
         }
-        self.write_done(id, (content, off, n), (now, !at.view));
+        if self.write_done(id, (content, off, n), (now, !at.view)) {
+            at.raised = true;
+        }
         at.restart(u64::MAX);
         Ok(Some((n, off)))
     }
 
-    /// The end of a stream write, in the section that wrote its bytes: the length and the time move with them, and a parent's pages the gap covers are no longer shown. A frame of
-    /// its own (KT13).
+    /// The end of a stream write, in the section that wrote its bytes: the length and the time move with them, and a parent's pages the gap covers are no longer shown. Whether the limit of a file whose growth a pager
+    /// allows was raised by it (the server's own write). A frame of its own (KT13).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: off + n was checked against the user limit
     #[inline(never)]
     fn write_done(
@@ -831,8 +907,9 @@ impl Vmos {
         id: u64,
         (content, off, n): (u64, u64, usize),
         (now, raise): (u64, bool),
-    ) {
+    ) -> bool {
         let end = off + n as u64;
+        let mut raised = false;
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
             let first_whole = content.div_ceil(PAGE_SIZE);
             if off > content && v.parent.is_some() && v.inherit > first_whole {
@@ -840,15 +917,19 @@ impl Vmos {
             }
             let content = v.content.max(end);
             v.move_content(content, now);
-            // (STR20, item 8: the server's own write asks nobody: it raises the limit of a file whose growth a pager allows with it, as `vmo_set_content_size` does, ST4. No grant wait needs ending: a growing write holds the file's append hold, and a writer waiting for a grant holds it too, so the server's write cannot start while one waits)
+            // (STR20, item 8: the server's own write asks nobody: it raises the limit of a file whose growth a pager allows with it, as `vmo_set_content_size` does, ST4. STR26: a writer waiting for a grant holds nothing, so
+            // the server's write is not kept out while one waits: the caller ends the waits the new limit covers (`FileAt::limit_raised`), as `vmo_set_content_size`'s caller does)
             if raise {
                 if let Some(f) = v.file.as_deref_mut() {
                     if f.granter.is_some() {
-                        f.limit = f.limit.max(content.next_multiple_of(PAGE_SIZE));
+                        let to = f.limit.max(content.next_multiple_of(PAGE_SIZE));
+                        raised = to != f.limit;
+                        f.limit = to;
                     }
                 }
             }
         }
+        raised
     }
 
     /// Before a write into a RESERVE VMO: the pages it covers are committed, and charged, in the write's own sections (nobody committed them before, and a write is not refused for it).

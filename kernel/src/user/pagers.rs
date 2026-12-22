@@ -352,7 +352,7 @@ pub(super) fn pager_wait_page_as(
             .saturating_sub(kcore::pager::GRANT_KEY)
             .saturating_mul(4096);
         let to = from.saturating_add(u64::from(need.pages).saturating_mul(4096));
-        return pager_wait_grant_as(need.vmo, (from, to), in_call, stops);
+        return pager_wait_grant_as(need.vmo, (from, to), (in_call, stops), true);
     }
     pager_wait_content_as(need, in_call, stops)
 }
@@ -422,24 +422,24 @@ fn pager_wait_content_as(
 /// Wait for the pager of file VMO `vmo` to allow growth over bytes `[from, to)` (STR2): the caller's stream write is past the file's limit. A node on this stack is linked into the pager's index,
 /// under the key `GRANT_KEY + page` so that it is never a wait for a page, in the same hold of the pager's `OBJ` as the look at the limit (P7); the request (`GRANT`, once per key, for the whole
 /// range) is flushed, and the thread sleeps with no lock until a `pager_grant` covers the page at `from`, `pager_fail_grant` ends it with a status, the pager dies (PEER_CLOSED) or its
-/// VMO goes (BAD_HANDLE), or it is killed or interrupted (INTERRUPTED). `Ok` when the limit moved (the caller looks again; a kill also ends it `Ok`). **No deadline**, and no stop for a
-/// suspension: the caller holds the file's append hold, and nothing a caller controls may keep it. The wait holds no lock. A frame of its own (KT13).
+/// VMO goes (BAD_HANDLE), or it is killed or interrupted (INTERRUPTED). `Ok` when the limit moved (the caller looks again; a kill also ends it `Ok`). **No deadline**. Since STR26 the caller holds nothing (it let go of the append hold and the seek hold before it came), so a suspension stops it here as anywhere. The wait holds no lock. A frame of its own (KT13).
 #[inline(never)]
 pub(super) fn pager_wait_grant(
     vmo: kcore::aspace::VmoRef,
     (from, to): (u64, u64),
 ) -> Result<(), Status> {
-    pager_wait_grant_as(vmo, (from, to), true, false)
+    pager_wait_grant_as(vmo, (from, to), (true, true), false)
 }
 
 /// [`pager_wait_grant`] for a caller that may be a **fault** or a copy (STR4): `in_call` says an interrupt ends the wait INTERRUPTED (a fault's wait is ended by a kill only), `stops` that a suspension of the
-/// thread stops it in the wait (false for a thread that holds a stream's holds). A frame of its own (KT13).
+/// thread stops it in the wait (false for a thread that holds a hold, which no caller does for a grant since STR26). `fault` goes in the request's fifth word (STR26, item 5): 1 when a fault or a kernel copy into a mapped page
+/// made the wait, 0 when a stream write did. A frame of its own (KT13).
 #[inline(never)]
 pub(super) fn pager_wait_grant_as(
     vmo: kcore::aspace::VmoRef,
     (from, to): (u64, u64),
-    in_call: bool,
-    stops: bool,
+    (in_call, stops): (bool, bool),
+    fault: bool,
 ) -> Result<(), Status> {
     let Some(mut env) = KernelEnv::new() else {
         return Err(Status::BadState);
@@ -465,6 +465,7 @@ pub(super) fn pager_wait_grant_as(
         wprio,
     );
     node.set_run(pages);
+    node.set_fault(fault);
     match ksys::pager::grant_wait_begin(&env, &mut mem, &node, need, obj) {
         ksys::pager::Begin::Linked => {}
         ksys::pager::Begin::Present => return Ok(()),

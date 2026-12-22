@@ -285,7 +285,9 @@ impl File {
     }
 
     /// Write `data` at `off` (`AT_SEEK`: the stream's own, or the end when it appends): how much was written, whatever the kernel took before it stopped
-    /// (`Err` only if nothing was).
+    /// (`Err` only if nothing was). **It goes on after a short write** (STR26, item 6) until all is written or a call moves nothing or fails: the kernel ends a write short where the server gave its leave in part and refused the
+    /// rest, or took it back, and a program that does not look at the count (most do not) would lose the rest. An append that is larger than the server allows at once is then several appends, each whole; one the server
+    /// allows at once is one.
     fn stream_write(&self, off: u64, data: &[u8]) -> Result<usize, i32> {
         let mut done = 0;
         while done < data.len() {
@@ -305,11 +307,12 @@ impl File {
                 };
             }
             let k = r.a1.min(rest.len());
-            done += k;
-            // (a short count is a partial success: the status that ended it comes with the next call, if the caller makes one)
-            if k < rest.len() {
+            // (a call that moved nothing ends it: the same call would answer the same)
+            if k == 0 {
                 break;
             }
+            done += k;
+            // (a short count is a partial success: the status that ended it comes with the next call; a failure of that call after bytes moved is the count)
         }
         Ok(done)
     }

@@ -473,6 +473,50 @@ int memlimit_test(void) {
     return 0;
 }
 
+/* STR26 (OD451, item 6): a `write` larger than one grant is written whole. A file server grants a file's growth in steps, and the kernel ends a write short where leave is given in part, so the C library goes on after a short count until all is
+   written or a call moves nothing: a program that does not look at the count (nearly all of them) would lose the rest. `ctest bigwrite` writes 1.25 MiB at an offset (`pwrite`) and as an append (`O_APPEND`, between two small appends that
+   are whole beside it), and reads every byte back. */
+static unsigned char big_at(long i) { return (unsigned char)(i * 7 + i / 4096 + 1); }
+
+static int big_reads_back(int fd, long from, long n, long head) {
+    static unsigned char in[64 * 1024];
+    for (long at = 0; at < n; at += (long)sizeof in) {
+        long k = n - at < (long)sizeof in ? n - at : (long)sizeof in;
+        if (pread(fd, in, (size_t)k, from + at) != k) return 0;
+        for (long i = 0; i < k; i++)
+            if (in[i] != big_at(at + i + head)) return 0;
+    }
+    return 1;
+}
+
+int bigwrite_test(void) {
+    enum { N = 1280 * 1024 };
+    static unsigned char out[N];
+    for (long i = 0; i < N; i++) out[i] = big_at(i);
+    int fd = open("/tmp/big-pwrite", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    struct stat st;
+    CHECK(fd >= 0, "a file is made");
+    ssize_t n = pwrite(fd, out, N, 100000);
+    CHECK(n == N, "a pwrite larger than one grant is written whole");
+    CHECK(fstat(fd, &st) == 0 && st.st_size == 100000 + N, "and the file ends where it should");
+    CHECK(big_reads_back(fd, 100000, N, 0), "and its bytes are all there");
+    close(fd);
+    unlink("/tmp/big-pwrite");
+    fd = open("/tmp/big-append", O_RDWR | O_CREAT | O_TRUNC | O_APPEND, 0644);
+    CHECK(fd >= 0 && write(fd, "head", 4) == 4, "an append file is made");
+    n = write(fd, out, N);
+    CHECK(n == N, "an append larger than one grant is written whole");
+    CHECK(write(fd, "tail", 4) == 4, "and an append after it");
+    CHECK(fstat(fd, &st) == 0 && st.st_size == N + 8, "the file is as long as the three appends");
+    CHECK(big_reads_back(fd, 4, N, 0), "the large append is one piece, after the first and before the last");
+    char tail[4];
+    CHECK(pread(fd, tail, 4, N + 4) == 4 && memcmp(tail, "tail", 4) == 0, "the last one is at the end");
+    close(fd);
+    unlink("/tmp/big-append");
+    printf("bigwrite: %d failures\n", failures);
+    return failures;
+}
+
 /* QDEF2 (OD409): a program's account has no file-bytes limit of its own; a session's quota gives one. `ctest edquot` writes past the limit of
    the account it was started in (the suite gives it 4 MiB: `a_tmp_file_stops_at_its_accounts_bytes`), which is a test of the file
    server's accounting and not of the shell's table of programs (the table is gone). The lines are the ones the `posix2` step used to print. */

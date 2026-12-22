@@ -37623,6 +37623,75 @@ fn a_tmp_file_stops_at_its_accounts_bytes() -> Outcome {
     Ok(())
 }
 
+/// STR26 (OD451, item 6): `ctest bigwrite` (`libc/tests/c/posix2.c`) writes 1.25 MiB at an offset (`pwrite`) and as an append (`O_APPEND`) through the C library's `write`, which
+/// goes on after a short count: every byte is written, at the offset and as one piece between two small appends, and reads back.
+fn a_write_larger_than_one_grant_is_written_whole() -> Outcome {
+    let (_p, mut root, _bi) = start_memfsd()?;
+    let (_lp, lch, bi) = start_launcher()?;
+    let mut acct = root
+        .account(u32::MAX, u32::MAX, u32::MAX, 8 << 20, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let tmp = acct
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let slash = root.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+    let (out_mine, out_theirs) = socket()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let s = Startup::with(
+        &[b"ctest", b"bigwrite"],
+        &[],
+        &[(b"/", 1), (b"/tmp", 2)],
+        &[(Role::Stdout, 0)],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let (status, proc) = ask_launcher(
+        lch,
+        bi,
+        1,
+        off,
+        len,
+        &bytes,
+        &[out_theirs, slash.ch, tmp.ch],
+    )?;
+    ensure_eq!(status, 0, "the launcher started ctest");
+    let proc = proc.ok_or_else(|| msg_at(line!()))?;
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match rt::io::read(out_mine, &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+    }
+    wait_ended(proc, 30_000)?;
+    let code = sys::process_exit_code(proc).a1 as i64;
+    sys::handle_close(proc);
+    sys::handle_close(out_mine);
+    ensure!(
+        code != 99,
+        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+    );
+    let text = String::from_utf8_lossy(&got).into_owned();
+    for want in [
+        "ok: a pwrite larger than one grant is written whole",
+        "ok: and the file ends where it should",
+        "ok: and its bytes are all there",
+        "ok: an append larger than one grant is written whole",
+        "ok: the file is as long as the three appends",
+        "ok: the large append is one piece, after the first and before the last",
+        "ok: the last one is at the end",
+        "bigwrite: 0 failures",
+    ] {
+        ensure!(
+            text.lines().any(|l| l == want),
+            "ctest bigwrite did not print {want:?}: {text}"
+        );
+    }
+    ensure_eq!(code, 0, "ctest bigwrite exits 0");
+    Ok(())
+}
+
 /// STR9: a write to a file of `/tmp` is one system call at any offset (a stream's write: the VMO is the file, and a write past what the file was allowed to hold asks the
 /// server's pager inside the same call, so the caller sees no second call and no message), whatever the gap before it; a file read back with the same calls has the bytes, the
 /// connection's `READ`, `WRITE` and `APPEND` are refused (a server that gave a stream refuses them), and the length memfsd answers is the one the writes made.
@@ -69401,6 +69470,10 @@ pub fn app_main() -> i32 {
             a_tmp_file_stops_at_its_accounts_bytes,
         ),
         (
+            "a_write_larger_than_one_grant_is_written_whole",
+            a_write_larger_than_one_grant_is_written_whole,
+        ),
+        (
             "a_write_to_tmp_is_one_system_call_at_any_offset",
             a_write_to_tmp_is_one_system_call_at_any_offset,
         ),
@@ -71207,6 +71280,30 @@ pub fn app_main() -> i32 {
         (
             "a_grant_ahead_of_many_pages_is_one_call_and_lets_writes_through",
             stream_tests::a_grant_ahead_of_many_pages_is_one_call_and_lets_writes_through,
+        ),
+        (
+            "an_append_waiting_for_its_grant_holds_up_nobody",
+            stream_tests::an_append_waiting_for_its_grant_holds_up_nobody,
+        ),
+        (
+            "a_large_append_that_needs_a_grant_is_one_piece",
+            stream_tests::a_large_append_that_needs_a_grant_is_one_piece,
+        ),
+        (
+            "a_large_append_among_many_small_ones_finishes",
+            stream_tests::a_large_append_among_many_small_ones_finishes,
+        ),
+        (
+            "a_reader_waiting_for_the_disk_does_not_hold_the_offset",
+            stream_tests::a_reader_waiting_for_the_disk_does_not_hold_the_offset,
+        ),
+        (
+            "a_write_to_a_trapped_file_is_looked_at_whole_before_its_first_byte",
+            stream_tests::a_write_to_a_trapped_file_is_looked_at_whole_before_its_first_byte,
+        ),
+        (
+            "a_request_for_leave_says_whether_a_fault_or_a_write_asked",
+            stream_tests::a_request_for_leave_says_whether_a_fault_or_a_write_asked,
         ),
         (
             "a_write_past_the_grant_waits_for_the_server",
