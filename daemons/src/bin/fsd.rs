@@ -439,6 +439,8 @@ struct Volume {
     leak_said: bool,
     /// The `MakeRoom` requests that wait (STR10, OD451): the reply is kept under a tag, and given when `doofs::grants` has made room. The reply is parked as a slow read's is: the loop serves others between records.
     rooms: BTreeMap<u64, (fileserver::Req, u32)>,
+    /// The grant requests still to be said on the debug line (`TRACE_GRANTS=1`, a test setting: each request, its answer and the budget's state).
+    trace_left: u32,
     next_room: u64,
     /// `MakeRoom` requests finished while another was being served, not yet answered.
     finished: Vec<RoomDone>,
@@ -796,7 +798,8 @@ impl Volume {
             return;
         }
         let wall = self.wall();
-        match self.grants.request(
+        let before = self.grants.stats();
+        let answer = self.grants.request(
             &mut self.kernel,
             &mut self.cache,
             &mut self.fs,
@@ -805,7 +808,21 @@ impl Volume {
             offset,
             length,
             fault,
-        ) {
+        );
+        if self.trace_left > 0 {
+            self.trace_left -= 1;
+            let st = self.grants.stats();
+            let line = alloc::format!(
+                "fsd grant: node {node} off {offset} len {length} fault {fault} -> {answer:?}; dirty+granted {} of {}; revoked files +{}; refused budget +{}; held {}\n",
+                self.grants.dirty_pages(),
+                self.grants.budget() * 2,
+                st.revoked_files - before.revoked_files,
+                st.refused_budget - before.refused_budget,
+                st.held
+            );
+            let _ = sys::debug_write(line.as_bytes());
+        }
+        match answer {
             Answer::Granted(_) => {
                 self.changed();
             }
@@ -1846,6 +1863,11 @@ pub fn app_main() -> i32 {
         wall_set: false,
         leak_said: false,
         rooms: BTreeMap::new(),
+        trace_left: if env.var(b"TRACE_GRANTS") == Some(&b"1"[..]) {
+            400
+        } else {
+            0
+        },
         next_room: 0,
         finished: Vec::new(),
         next_wall_sync: 0,

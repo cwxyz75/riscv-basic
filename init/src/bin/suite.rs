@@ -48171,6 +48171,85 @@ fn a_write_larger_than_the_dirty_budget_is_written_whole() -> Outcome {
 /// pages each two writers waited for grants that the other's request took back, and neither finished, T394: this test has one writer.)
 const FAST_BYTES: usize = 300 * 4096 + 9;
 
+static TWO_CH: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static TWO_ST: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static TWO_STATUS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static TWO_DONE: AtomicU64 = AtomicU64::new(0);
+const TWO_BYTES: usize = 200 * 4096 + 9;
+
+extern "C" fn two_writer(i: usize) -> ! {
+    let mut f = Fs::with_stream(
+        TWO_CH[i].load(Ordering::SeqCst),
+        TWO_ST[i].load(Ordering::SeqCst),
+    );
+    let r = f.write_all(0, &fsd_pattern(TWO_BYTES));
+    TWO_STATUS[i].store(
+        r.err().map_or(0, |e| e.status() as i64 as u64),
+        Ordering::SeqCst,
+    );
+    TWO_DONE.fetch_add(1, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// T394: **two writers at once, each of a file of 200 pages, through a limit of 128 pages, both finish** (a deadline of 20 s, never an unbounded wait). With `LAZY_WRITEBACK` nothing is written back until
+/// a writer asks for room, so each request finds the limit reached while the other holds grants it has not yet stored a page under: neither may be left waiting for a grant that the other's request took back.
+fn two_writers_over_the_limit_both_finish() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdtwo")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&["DIRTY_PAGES=64", "LAZY_WRITEBACK=1", "TRACE_GRANTS=1"])?;
+    let mut files = Vec::new();
+    for (i, name) in [&b"two0"[..], b"two1"].iter().enumerate() {
+        let f = root
+            .open(name, pfl::CREATE, prt::READ | prt::WRITE)
+            .map_err(|e| msg_e(e, line!()))?;
+        TWO_CH[i].store(f.ch, Ordering::SeqCst);
+        TWO_ST[i].store(f.stream, Ordering::SeqCst);
+        files.push(f);
+    }
+    TWO_DONE.store(0, Ordering::SeqCst);
+    let before = rt::fs::room_stats();
+    let mut threads = Vec::new();
+    for i in 0..2 {
+        threads.push(new_thread(two_writer, i)?);
+    }
+    let t0 = sys::clock_get();
+    while TWO_DONE.load(Ordering::SeqCst) < 2 && sys::clock_get() < t0 + 20_000 {
+        rt::io::nap(10);
+    }
+    let (after, took) = (rt::fs::room_stats(), sys::clock_get() - t0);
+    let done = TWO_DONE.load(Ordering::SeqCst);
+    println!(
+        "two writers: {took} ms, {done} done, {} refusals for the budget, {} requests for room",
+        after.budget_refusals - before.budget_refusals,
+        after.asked - before.asked
+    );
+    if done == 2 {
+        for t in threads {
+            sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000);
+            sys::handle_close(t);
+        }
+    }
+    ensure_eq!(done, 2, "both writers finished");
+    for st in &TWO_STATUS {
+        ensure_eq!(st.load(Ordering::SeqCst), 0, "a writer's status");
+    }
+    for f in &mut files {
+        ensure_eq!(f.sync(), Ok(()), "written back");
+        ensure_eq!(
+            plain(f.read_all()),
+            Ok(fsd_pattern(TWO_BYTES)),
+            "the file is whole"
+        );
+    }
+    for f in files {
+        f.close();
+    }
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
 /// STR10 (OD451, CONCURRENCY rule 4): **a write never waits for room: the wait is in `MakeRoom`.** A writer faster than the disk (a file of 300 pages in pieces of 64 KiB, through a limit of 128 pages, with no
 /// write-back of its own): the server grants what fits, the budget refuses the next piece, and the writer asks for room and finishes. The counters of the file library (`rt::fs::room_stats`) say that the budget
 /// refused at least one piece and that `MakeRoom` was asked, the status of every piece is OK, and the file is whole. No `stream_writev` waited for room: the refusal was an answer, and the wait is the
@@ -72615,6 +72694,10 @@ pub fn app_main() -> i32 {
         (
             "a_fast_writer_waits_for_the_disk_and_finishes",
             a_fast_writer_waits_for_the_disk_and_finishes,
+        ),
+        (
+            "two_writers_over_the_limit_both_finish",
+            two_writers_over_the_limit_both_finish,
         ),
         (
             "a_mapped_store_on_a_full_disk_is_sigbus",
