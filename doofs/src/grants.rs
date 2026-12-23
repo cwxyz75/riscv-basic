@@ -170,6 +170,8 @@ pub struct Grants {
     /// The file a request is for while it is served: its own spare grants are not taken back to make room for it (a write larger than the room looks at the whole of itself before its first byte, so the grants of its
     /// first part are what it waits to use, and a server that took them back would be asked for them again, for ever).
     keep: Option<NodeId>,
+    /// The request being served may take other files' spare grants back: **only a fault's** (T394: a stream write's request never does; see [`Grants::request`]).
+    may_take: bool,
     /// A test setting: the budget alone starts no pass (a pass starts when a `MakeRoom` is waiting or the server is asked to sync), so that a writer meets the budget full at the start of a call, always.
     lazy: bool,
     /// The next record's id, and the bytes written back so far (`MakeRoom` says how many while it waited).
@@ -199,6 +201,7 @@ impl Grants {
             writing: false,
             serving: false,
             keep: None,
+            may_take: false,
             lazy: false,
             next_id: 0,
             written_bytes: 0,
@@ -388,7 +391,7 @@ impl Grants {
             if let Ok(r) = fs.reserve_pages(pages) {
                 return Some(r);
             }
-            if own_only || !self.spare.values().any(|n| Some(*n) != self.keep) {
+            if own_only || !self.may_take || !self.spare.values().any(|n| Some(*n) != self.keep) {
                 break;
             }
             // one spare file at a time, until a promise fits or none is left
@@ -452,7 +455,9 @@ impl Grants {
     ) -> Answer {
         self.stats.requests += 1;
         self.keep = Some(node);
+        self.may_take = fault;
         let answer = self.request_for(p, cache, fs, wall, node, offset, length, fault);
+        self.may_take = false;
         self.keep = None;
         answer
     }
@@ -474,7 +479,7 @@ impl Grants {
             self.writing = true;
         }
         let limit = self.budget.saturating_mul(2);
-        if self.total >= limit {
+        if self.total >= limit && self.may_take {
             self.take_spares(p, fs, |g, _| g.total < limit);
         }
         let held_here = self
@@ -818,17 +823,20 @@ impl Grants {
                     self.request(p, cache, fs, wall, h.node, h.offset, h.length, true);
                     self.serving = false;
                 }
-                Held::Room(r) => match self.serve_room(p, cache, fs, wall, &r, idle) {
-                    Some(result) => {
-                        self.held.pop_front();
-                        let written = self.written_bytes.saturating_sub(r.written_from);
-                        self.done.push(RoomDone {
-                            tag: r.tag,
-                            result: result.map(|allowed| (allowed, written)),
-                        });
+                Held::Room(mut r) => {
+                    self.refresh_pending(p, &mut r, idle);
+                    match self.serve_room(p, cache, fs, wall, &r, idle) {
+                        Some(result) => {
+                            self.held.pop_front();
+                            let written = self.written_bytes.saturating_sub(r.written_from);
+                            self.done.push(RoomDone {
+                                tag: r.tag,
+                                result: result.map(|allowed| (allowed, written)),
+                            });
+                        }
+                        None => break,
                     }
-                    None => break,
-                },
+                }
             }
         }
     }
@@ -911,6 +919,63 @@ impl Grants {
         false
     }
 
+    /// A `MakeRoom` for the budget that finds no room and nothing left of what it named, while records have gone dirty since (the writer whose grant was a spare when it arrived has stored under it now): those
+    /// are what it waits for, and a pass is started for them (T394: with nothing taken back, writeback is the only room there is). One scan, at most `ARRIVAL_SCAN` records.
+    fn refresh_pending<P: Pages>(&mut self, p: &mut P, r: &mut RoomReq, idle: bool) {
+        let limit = self.budget.saturating_mul(2);
+        if r.why != Why::Budget || self.total < limit || self.pending_left(p, r, idle) {
+            return;
+        }
+        let mut pending = BTreeSet::new();
+        let mut looked = 0usize;
+        'scan: for n in self.order.values() {
+            let Some(recs) = self.files.get(n) else {
+                continue;
+            };
+            for x in recs {
+                if looked >= ARRIVAL_SCAN {
+                    break 'scan;
+                }
+                looked += 1;
+                if p.dirty(*n, x.first, x.pages)
+                    .is_ok_and(|l| !l.runs.is_empty())
+                {
+                    pending.insert(x.id);
+                }
+            }
+        }
+        if pending.is_empty() || idle {
+            return;
+        }
+        r.pending = pending.clone();
+        if let Some(Held::Room(f)) = self.held.front_mut() {
+            f.pending = pending;
+        }
+    }
+
+    /// Does a file other than `node` hold a grant that nothing has been stored under (a *fresh spare*)? Its writer has the grant until it stores, asks again or closes the file; a request waits for it
+    /// (`MakeRoom` does) and never takes it back. At most `ARRIVAL_SCAN` records are looked at.
+    fn fresh_spare_of_another<P: Pages>(&self, p: &mut P, node: NodeId) -> bool {
+        let mut looked = 0usize;
+        for n in self.spare.values().filter(|n| **n != node) {
+            let Some(recs) = self.files.get(n) else {
+                continue;
+            };
+            for x in recs.iter().filter(|x| !x.revoked) {
+                if looked >= ARRIVAL_SCAN {
+                    return false;
+                }
+                looked += 1;
+                if p.dirty(*n, x.first, x.pages)
+                    .is_ok_and(|l| l.runs.is_empty())
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Look at the request at the front of the queue: `Some(allowed bytes)` or the error that ends it, `None` while it waits for the pass.
     fn serve_room<P: Pages, D: Device>(
         &mut self,
@@ -941,9 +1006,7 @@ impl Grants {
         let asked = (in_page + length).div_ceil(PAGE).clamp(1, MAX_GRANT_PAGES);
         let limit = self.budget.saturating_mul(2);
         self.keep = Some(r.node);
-        if self.total >= limit {
-            self.take_spares(p, fs, |g, _| g.total < limit);
-        }
+        // (T394: nothing is taken back here: the room is what writeback frees, and a grant that no page was stored under yet is its writer's until it stores, asks again or closes)
         let room = limit.saturating_sub(self.total);
         let out = if room > 0 {
             let want = asked.clamp(MAX_RUN_PAGES, MAX_GRANT_PAGES).min(room);
@@ -958,7 +1021,13 @@ impl Grants {
                 Answer::Held => None,
             }
         } else if !left {
-            Some(Ok(0))
+            // (nothing of what it named is left to write, and the room that is not there is a fresh spare's: its writer stores, asks again or closes, and the request is looked at again then; a pass is no help, so
+            // this waits whether the pass is idle or not)
+            if self.fresh_spare_of_another(p, r.node) {
+                None
+            } else {
+                Some(Ok(0))
+            }
         } else if idle {
             Some(Err(self.failure()))
         } else {

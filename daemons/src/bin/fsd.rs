@@ -610,6 +610,7 @@ impl Service for Fsd {
                 // (a commit waits for the disk: a reply kept back goes first)
                 self.srv.link.flush();
                 self.srv.backend.sync_all();
+                self.srv.backend.serve_rooms();
             }
         }
         let v = &mut self.srv.backend;
@@ -629,6 +630,16 @@ impl Fsd {
         let v = &mut self.srv.backend;
         let mut done = core::mem::take(&mut v.finished);
         done.extend(v.grants.take_done());
+        if v.trace_left > 0 && !done.is_empty() {
+            v.trace_left -= 1;
+            let line = alloc::format!(
+                "fsd room done: {:?}\n",
+                done.iter()
+                    .map(|d| (d.tag, d.result))
+                    .collect::<alloc::vec::Vec<_>>()
+            );
+            let _ = sys::debug_write(line.as_bytes());
+        }
         for d in done {
             let Some((rq, txid)) = self.srv.backend.rooms.remove(&d.tag) else {
                 continue;
@@ -761,7 +772,7 @@ impl Volume {
     }
 
     /// Serve the requests the kernel has written on the pager's channel (a bounded batch per wake-up, so that the connections are not starved): a page nobody supplied (READ) and leave to dirty
-    /// pages (GRANT). The notice that a page went dirty (WRITEBACK) says nothing the grants did not: every dirty page was granted, and a grant has a record.
+    /// pages (GRANT). The notice that a page went dirty (WRITEBACK) says nothing the grants did not (every dirty page was granted, and a grant has a record), but a `MakeRoom` that waits for a grant nothing was stored under looks again at it.
     fn page_requests(&mut self) {
         for _ in 0..16 {
             let mut b = [0u8; rt::abi::pager::REQUEST_BYTES];
@@ -781,7 +792,20 @@ impl Volume {
                 self.page_in(node, offset / PAGE, len / PAGE, 0);
             } else if kind == rt::abi::pager::GRANT {
                 self.grant_request(node, offset, len, who == 1);
+            } else if kind == rt::abi::pager::WRITEBACK {
+                // (a page went dirty: a `MakeRoom` that waited for a grant nothing was stored under looks again, T394)
+                self.serve_rooms();
             }
+        }
+    }
+
+    /// Look again at the `MakeRoom` requests that wait (a grant was answered, a page went dirty, a file went), and start a pass if one of them now waits for a record.
+    fn serve_rooms(&mut self) {
+        let wall = self.wall();
+        self.grants
+            .serve_held(&mut self.kernel, &mut self.cache, &mut self.fs, wall);
+        if self.grants.wants_writeback() && !self.pass {
+            self.begin_pass();
         }
     }
 
@@ -828,9 +852,7 @@ impl Volume {
             }
             Answer::Refused(_) | Answer::Held => {}
         }
-        if self.grants.wants_writeback() && !self.pass {
-            self.begin_pass();
-        }
+        self.serve_rooms();
     }
 
     /// Start a writeback pass: each turn of the loop writes one record, the oldest first.
@@ -854,7 +876,15 @@ impl Volume {
             .grants
             .step(&mut self.kernel, &mut self.cache, &mut self.fs, wall)
         {
-            Step::Done(node, _) => {
+            Step::Done(node, n) => {
+                if self.trace_left > 0 {
+                    self.trace_left -= 1;
+                    let line = alloc::format!(
+                        "fsd pass: wrote node {node} {n:?}; dirty+granted {}\n",
+                        self.grants.dirty_pages()
+                    );
+                    let _ = sys::debug_write(line.as_bytes());
+                }
                 self.changed();
                 self.retry_let_go(node);
                 true
@@ -1051,6 +1081,7 @@ impl Volume {
         }
         self.failing.remove(&node);
         self.grants.forget(&mut self.fs, node);
+        self.serve_rooms();
         if let Some(ls) = self.kernel.lenders.remove(&node) {
             for write in [false, true] {
                 if let Some(&h) = ls.handle(write) {
@@ -1597,7 +1628,17 @@ impl FileBackend for Volume {
         }
         // (answered at once if nothing was waiting or room was there; else the reply is kept)
         let mut mine = None;
-        for d in self.grants.take_done() {
+        let dones = self.grants.take_done();
+        if self.trace_left > 0 {
+            self.trace_left -= 1;
+            let line = alloc::format!(
+                "fsd room: tag {tag} node {node} off {offset} len {length} why {why:?}; dirty+granted {}; answered at once: {:?}\n",
+                self.grants.dirty_pages(),
+                dones.iter().map(|d| (d.tag, d.result.is_ok())).collect::<alloc::vec::Vec<_>>()
+            );
+            let _ = sys::debug_write(line.as_bytes());
+        }
+        for d in dones {
             if d.tag == tag {
                 mine = Some(d);
             } else {
@@ -1864,7 +1905,7 @@ pub fn app_main() -> i32 {
         leak_said: false,
         rooms: BTreeMap::new(),
         trace_left: if env.var(b"TRACE_GRANTS") == Some(&b"1"[..]) {
-            400
+            4000
         } else {
             0
         },
