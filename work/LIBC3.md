@@ -6,7 +6,7 @@ area: libc
 horizon: long
 complexity: M
 change_risk: M
-blocked_by: [STR0]
+blocked_by: []
 refs: [OD235, OD250, OD448, T318, T328, T368, FZ1, KERNEL-V1-SPEC, SYSCALLS]
 ---
 
