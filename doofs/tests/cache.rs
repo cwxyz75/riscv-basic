@@ -69,6 +69,9 @@ pub struct Kernel {
     pub revokes: u64,
     /// The next writeback's `read_page` fails.
     pub refuse_reads: bool,
+    /// Files the pager was told of a dirty page of (the kernel's `told`: re-armed by a query that reaches the end of the file) and the notices owed (a store into a file not told).
+    pub told: BTreeSet<NodeId>,
+    pub notices: Vec<NodeId>,
 }
 
 #[derive(Default)]
@@ -122,6 +125,9 @@ impl Kernel {
         }
         v.content = v.content.max(offset + bytes.len() as u64);
         v.modified = self.clock;
+        if self.told.insert(node) {
+            self.notices.push(node);
+        }
         true
     }
     pub fn state(&self, node: NodeId, page: u64) -> Option<St> {
@@ -226,6 +232,11 @@ impl Pages for Kernel {
                     _ => runs.push((p, 1)),
                 }
             }
+        }
+        let v = &self.vmos[&node];
+        // (a look that reaches the end of the file re-arms the notice of the next store, as the kernel's `dirty_query` does)
+        if count > 0 && (page + count) * PAGE >= v.content {
+            self.told.remove(&node);
         }
         let v = &self.vmos[&node];
         Ok(DirtyList {
@@ -1025,11 +1036,11 @@ fn spare_grants_come_back_before_a_refusal_for_the_budget_or_for_space() {
         .collect();
     // two files take 128 pages of grant each hold nothing dirty: the limit (2 x 64)
     assert_eq!(
-        g.request(&mut k, &mut c, &mut f, 0, ids[0], 0, PAGE, false),
+        g.request(&mut k, &mut c, &mut f, 0, ids[0], 0, 64 * PAGE, false),
         Answer::Granted(64)
     );
     assert_eq!(
-        g.request(&mut k, &mut c, &mut f, 0, ids[1], 0, PAGE, false),
+        g.request(&mut k, &mut c, &mut f, 0, ids[1], 0, 64 * PAGE, false),
         Answer::Granted(64)
     );
     assert_eq!(g.dirty_pages(), 128);
@@ -1040,7 +1051,7 @@ fn spare_grants_come_back_before_a_refusal_for_the_budget_or_for_space() {
     );
     assert_eq!(k.revokes, 0, "a fresh grant is never taken back");
     // the kernel says the first file's grant went unused: it is an ordinary spare, and the third finds the limit: the oldest spare is taken back, and the request is granted
-    g.unused(ids[0], 0, PAGE);
+    g.unused(ids[0], 0, 64 * PAGE);
     assert_eq!(
         g.request(&mut k, &mut c, &mut f, 0, ids[2], 0, PAGE, false),
         Answer::Granted(64)
@@ -1494,7 +1505,7 @@ fn a_taken_back_record_with_no_dirty_page_is_dropped_with_its_promise() {
 /// all empty. It finds the records that were never written (B1: it fails without `settle`); the records never dropped (S1) have a test of their own, which this one does not replace.
 #[test]
 fn a_random_run_keeps_the_count_the_promises_and_the_writeback_whole() {
-    for seed in 1..=40u64 {
+    for seed in 1..=200u64 {
         let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut next = move |n: u64| {
             rng ^= rng << 13;
@@ -2244,7 +2255,7 @@ fn a_room_is_refused_for_space_only_when_what_it_named_is_all_written() {
 }
 
 #[test]
-fn a_room_grant_nobody_stored_under_is_taken_back_once_the_kernel_says_it_went_unused() {
+fn a_room_grant_is_an_ordinary_spare_that_pins_nothing_though_no_notice_follows_it() {
     let mut f = fs(4000);
     let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
     let a = at_the_limit(&mut f, &mut k, &mut c, &mut g);
@@ -2260,18 +2271,11 @@ fn a_room_grant_nobody_stored_under_is_taken_back_once_the_kernel_says_it_went_u
     );
     let (done, _) = steps_until_done(&mut g, &mut k, &mut c, &mut f);
     assert!(done[0].result.unwrap().0 > 0);
-    // (it was granted and wrote nothing: the grant is fresh, and another file's writer at the limit is refused for the budget; once the kernel says the grant went unused it is a spare, and the writer gets
-    // room by taking it back)
+    // (T394, B1: it was granted and wrote nothing, and no notice will follow a room grant: it is an ordinary spare, so another file's writer at the limit gets room by taking it back, with nothing said)
     let b = open_file(&mut c, &mut k, &mut f, "b");
     let page = vec![2u8; PAGE as usize];
     let granted_a = k.granted(a);
     assert!(granted_a > 0);
-    assert_eq!(
-        app_write(&mut g, &mut k, &mut c, &mut f, b, 0, &page),
-        Err(status::BUDGET)
-    );
-    assert_eq!(k.granted(a), granted_a, "nothing took the fresh grant back");
-    g.unused(a, 128 * PAGE, 64 * PAGE);
     for p in 0..32u64 {
         app_write(&mut g, &mut k, &mut c, &mut f, b, p * PAGE, &page).unwrap();
     }
@@ -2290,11 +2294,11 @@ fn a_fresh_grant_is_never_taken_back_whatever_others_ask() {
         .collect();
     // two writers are granted the limit between them and have not stored a byte (a waiter that never runs)
     assert_eq!(
-        g.request(&mut k, &mut c, &mut f, 0, a, 0, 2 * PAGE, false),
+        g.request(&mut k, &mut c, &mut f, 0, a, 0, 64 * PAGE, false),
         Answer::Granted(64)
     );
     assert_eq!(
-        g.request(&mut k, &mut c, &mut f, 0, b, 0, 2 * PAGE, false),
+        g.request(&mut k, &mut c, &mut f, 0, b, 0, 64 * PAGE, false),
         Answer::Granted(64)
     );
     let granted = (k.granted(a), k.granted(b));
@@ -2312,7 +2316,7 @@ fn a_fresh_grant_is_never_taken_back_whatever_others_ask() {
     assert_eq!(k.begins, 0, "nothing was written");
     assert_eq!((k.granted(a), k.granted(b)), granted);
     // the kernel says a's grant went unused: it is an ordinary spare now, taken back for the next request, and b's stays
-    g.unused(a, 0, 2 * PAGE);
+    g.unused(a, 0, 64 * PAGE);
     let r = g.request(&mut k, &mut c, &mut f, 0, others[0], 0, PAGE, false);
     assert!(matches!(r, Answer::Granted(_)), "{r:?}");
     assert_eq!(k.granted(a), 0, "a's grant was taken back");
@@ -2350,7 +2354,7 @@ fn a_room_waits_for_a_fresh_grant_and_is_answered_when_it_goes_unused() {
     let w = open_file(&mut c, &mut k, &mut f, "w");
     for n in [a, b] {
         assert_eq!(
-            g.request(&mut k, &mut c, &mut f, 0, n, 0, 2 * PAGE, false),
+            g.request(&mut k, &mut c, &mut f, 0, n, 0, 64 * PAGE, false),
             Answer::Granted(64)
         );
     }
@@ -2371,7 +2375,7 @@ fn a_room_waits_for_a_fresh_grant_and_is_answered_when_it_goes_unused() {
             "it waits while the grants are fresh"
         );
     }
-    g.unused(a, 0, 2 * PAGE);
+    g.unused(a, 0, 64 * PAGE);
     g.serve_held(&mut k, &mut c, &mut f, 0);
     let done = g.take_done();
     assert_eq!(done.len(), 1);
@@ -2410,4 +2414,238 @@ fn a_room_grant_is_one_record_at_most() {
     let (allowed, _) = done[0].result.unwrap();
     assert!(allowed > 0 && allowed <= 64 * PAGE, "{allowed}");
     assert!(k.granted(w) <= 64);
+}
+
+/// T394, B1: a client that calls `MakeRoom` over and over and never writes holds nothing: the grants it was given are spares, and another file's request is answered by taking them back.
+#[test]
+fn eight_room_calls_that_never_write_pin_nothing_and_another_files_request_is_answered() {
+    let mut f = fs(4000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    let a = open_file(&mut c, &mut k, &mut f, "a");
+    let w = open_file(&mut c, &mut k, &mut f, "w");
+    for tag in 0..8u64 {
+        g.make_room(
+            &mut k,
+            &mut c,
+            &mut f,
+            0,
+            tag,
+            a,
+            (Some(tag * 64 * PAGE), 64 * PAGE),
+            Why::Budget,
+        );
+        let _ = pass(&mut g, &mut k, &mut c, &mut f);
+    }
+    let done = g.take_done();
+    assert_eq!(done.len(), 8, "every room call was answered");
+    assert!(k.granted(a) > 0, "a holds the grants it was given");
+    let r = g.request(&mut k, &mut c, &mut f, 0, w, 0, 64 * PAGE, false);
+    assert!(matches!(r, Answer::Granted(n) if n > 0), "{r:?}");
+    assert!(g.dirty_pages() <= 128);
+}
+
+/// T394, B1: a `MakeRoom` that is parked (waits for a pass) when its client dies is dropped by `forget` and leaves nothing: no record is held for it.
+#[test]
+fn a_room_call_dropped_while_parked_leaves_nothing() {
+    let mut f = fs(4000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    let a = open_file(&mut c, &mut k, &mut f, "a");
+    let w = open_file(&mut c, &mut k, &mut f, "w");
+    let b = open_file(&mut c, &mut k, &mut f, "b");
+    for n in [a, b] {
+        assert_eq!(
+            g.request(&mut k, &mut c, &mut f, 0, n, 0, 64 * PAGE, false),
+            Answer::Granted(64)
+        );
+    }
+    g.make_room(
+        &mut k,
+        &mut c,
+        &mut f,
+        0,
+        7,
+        w,
+        (Some(0), 64 * PAGE),
+        Why::Budget,
+    );
+    assert_eq!(g.rooms(), 1, "parked behind the fresh grants");
+    g.forget(&mut f, w);
+    g.serve_held(&mut k, &mut c, &mut f, 0);
+    let done = g.take_done();
+    assert!(done.iter().all(|d| d.tag == 7), "{} answered", done.len());
+    assert_eq!(g.rooms(), 0);
+    assert_eq!(k.granted(w), 0, "nothing was granted to the parked client");
+}
+
+/// T394, S2: only the pages asked for are fresh: two writers of one byte each, granted a record of 64 pages apiece (the limit is 128), hold one page each, and a third file's request takes the tails back.
+#[test]
+fn two_one_byte_writers_do_not_hold_the_whole_limit() {
+    let mut f = fs(4000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    let ids: Vec<NodeId> = (0..3)
+        .map(|i| open_file(&mut c, &mut k, &mut f, &format!("w{i}")))
+        .collect();
+    for n in &ids[..2] {
+        assert_eq!(
+            g.request(&mut k, &mut c, &mut f, 0, *n, 0, 1, false),
+            Answer::Granted(64)
+        );
+    }
+    assert_eq!(g.dirty_pages(), 128);
+    let r = g.request(&mut k, &mut c, &mut f, 0, ids[2], 0, 64 * PAGE, false);
+    assert!(matches!(r, Answer::Granted(n) if n > 0), "{r:?}");
+    // (the oldest tail went, as far as the room needed, and the asked page stays with its writer)
+    assert_eq!(k.granted(ids[0]), 1);
+    assert!(k.granted(ids[1]) >= 1);
+}
+
+/// T394, S1: a fault is held, never refused or ended, while the shortage is another writer's fresh grant; it is granted when the kernel says that grant went unused.
+#[test]
+fn a_fault_is_held_while_a_fresh_grant_holds_the_room_and_granted_when_it_goes_unused() {
+    let mut f = fs(1536);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(10_000));
+    let a = open_file(&mut c, &mut k, &mut f, "a");
+    let w = open_file(&mut c, &mut k, &mut f, "w");
+    assert!(matches!(
+        g.request(&mut k, &mut c, &mut f, 0, a, 0, 256 * PAGE, false),
+        Answer::Granted(n) if n >= 64
+    ));
+    for _ in 0..50 {
+        assert_eq!(
+            g.request(&mut k, &mut c, &mut f, 0, w, 0, PAGE, true),
+            Answer::Held
+        );
+        g.serve_held(&mut k, &mut c, &mut f, 0);
+    }
+    assert_eq!(g.held(), 1, "one entry: the fault is held once");
+    assert!(k.grant_failures.is_empty(), "no refusal reached the kernel");
+    g.unused(a, 0, 256 * PAGE);
+    g.serve_held(&mut k, &mut c, &mut f, 0);
+    assert_eq!(g.held(), 0);
+    assert!(k.granted(w) > 0, "the fault was granted");
+}
+
+/// T394, S1: a second writer of the same file is refused with `BUDGET`, not `NO_SPACE`, when the blocks are held by the file's own fresh grant.
+#[test]
+fn a_second_writer_of_one_file_meets_budget_not_no_space_over_its_own_fresh_grant() {
+    let mut f = fs(1536);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(10_000));
+    let a = open_file(&mut c, &mut k, &mut f, "a");
+    let Answer::Granted(n) = g.request(&mut k, &mut c, &mut f, 0, a, 0, 256 * PAGE, false) else {
+        panic!("a is granted what fits")
+    };
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, 0, a, 300 * PAGE, 64 * PAGE, false),
+        Answer::Refused(status::BUDGET),
+        "{n} pages are fresh"
+    );
+}
+
+/// T394, S5: a fresh record in the middle of a file that is dirty already: the pager looks at the end of the file when it makes the grant, so the writer's first store is told (the notice is owed).
+#[test]
+fn a_store_into_a_fresh_record_of_a_file_dirty_already_is_told() {
+    let mut f = fs(4000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    let x = open_file(&mut c, &mut k, &mut f, "x");
+    let page = vec![1u8; PAGE as usize];
+    // (the file has 10 pages and the last one is dirty, told)
+    app_write(&mut g, &mut k, &mut c, &mut f, x, 9 * PAGE, &page).unwrap();
+    assert!(k.vmos[&x].content >= 10 * PAGE);
+    k.notices.clear();
+    // (a grant for page 2, in the middle)
+    assert!(matches!(
+        g.request(&mut k, &mut c, &mut f, 0, x, 2 * PAGE, PAGE, false),
+        Answer::Granted(_)
+    ));
+    assert!(k.write(x, 2 * PAGE, &page));
+    assert_eq!(k.notices, vec![x], "the store is told");
+}
+
+/// T394, the volume variant of the suite's two-writer test, on the host: two writers of 300 pages each in pieces of 16 pages through a limit of 128 pages on a volume of 1536 blocks (the rig's 6 MiB), in
+/// random interleavings. A write that is granted part of its range stores that part and ends short, as the kernel's does; a refusal for the budget is a `MakeRoom` that the writer waits for (the passes and the
+/// other writer go on meanwhile) and that is answered in time; no writer is ever told `NO_SPACE`.
+#[test]
+fn two_writers_of_300_pages_on_a_small_volume_are_never_refused_for_space() {
+    for seed in 1..=60u64 {
+        let mut f = fs(1536);
+        let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+        let ids = [
+            open_file(&mut c, &mut k, &mut f, "a"),
+            open_file(&mut c, &mut k, &mut f, "b"),
+        ];
+        let page = vec![3u8; PAGE as usize];
+        let mut next = [0u64; 2];
+        let mut room: [Option<u64>; 2] = [None, None];
+        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut tag = 0u64;
+        let mut guard = 0;
+        while next.iter().any(|n| *n < 300) {
+            guard += 1;
+            assert!(
+                guard < 20_000,
+                "seed {seed}: no progress: next {next:?} room {room:?}"
+            );
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            // (the server: a step of the pass now and then, the queue served, the answers taken)
+            if rng % 3 == 0 {
+                let _ = pass(&mut g, &mut k, &mut c, &mut f);
+            }
+            g.serve_held(&mut k, &mut c, &mut f, 0);
+            for d in g.take_done() {
+                for r in room.iter_mut() {
+                    if *r == Some(d.tag) {
+                        assert!(
+                            d.result.is_ok(),
+                            "seed {seed}: a room call ended with {:?}",
+                            d.result
+                        );
+                        *r = None;
+                    }
+                }
+            }
+            let w = ((rng >> 20) % 2) as usize;
+            if next[w] >= 300 || room[w].is_some() {
+                continue;
+            }
+            // (one piece of up to 16 pages: each page asked for, and stored when it is granted)
+            let mut stored = 0;
+            while stored < 16 && next[w] < 300 {
+                match app_write(
+                    &mut g,
+                    &mut k,
+                    &mut c,
+                    &mut f,
+                    ids[w],
+                    next[w] * PAGE,
+                    &page,
+                ) {
+                    Ok(()) => {
+                        next[w] += 1;
+                        stored += 1;
+                    }
+                    Err(st) if st == status::BUDGET => {
+                        tag += 1;
+                        room[w] = Some(tag);
+                        g.make_room(
+                            &mut k,
+                            &mut c,
+                            &mut f,
+                            0,
+                            tag,
+                            ids[w],
+                            (Some(next[w] * PAGE), 16 * PAGE),
+                            Why::Budget,
+                        );
+                        break;
+                    }
+                    Err(st) => panic!(
+                        "seed {seed}: writer {w} at page {} was refused with {st}",
+                        next[w]
+                    ),
+                }
+            }
+        }
+    }
 }

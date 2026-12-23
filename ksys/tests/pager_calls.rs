@@ -2053,3 +2053,69 @@ fn a_supply_ended_at_a_swap_wait_leaves_the_moved_pages_moved_and_the_rest_with_
     assert_eq!(w.vmos.committed_pages(pv), Some(4));
     assert_eq!(w.woken(), vec![11]);
 }
+
+/// T394 (`abi::pager::UNUSED`, S7): the notice that a grant went unused is sent only if the grant's first page was **not stored into**: an exact look at the page, not a count of bytes. A page nothing
+/// stored into gets exactly one GRANT request (key, range, fifth word 2); one that a store reached gets none.
+#[test]
+fn the_unused_notice_follows_a_grant_whose_first_page_was_not_stored_into_and_no_other() {
+    use kcore::aspace::Access;
+    use kcore::pagetable::Perms;
+    let mut w = world();
+    let (_src, sh) = w.source(4, 7);
+    let (pv, vh) = w.pager_vmo(5, 4);
+    w.supply(vh, 0, 4 * 4096, sh, 0).unwrap();
+    let vr = w.vmos.vr(pv);
+    let send = |w: &mut W, range: (u64, u64)| {
+        let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        ksys::pager::grant_unused(&mut w.env, &mut mem, vr, range)
+    };
+    // (nothing stored: told, once, with the key and the range)
+    assert!(send(&mut w, (0, 2 * 4096)));
+    assert_eq!(
+        w.requests(),
+        vec![[5, 0, 2 * 4096, abi::pager::GRANT, abi::pager::UNUSED]]
+    );
+    // (a store into page 1, not the first page of the range: still unused for a range that begins at page 0)
+    let user_rw = Perms {
+        user: true,
+        ..Perms::RW
+    };
+    {
+        let a = w.us.shared.procs.get(&1).unwrap().aspace.held_mut();
+        a.map_region(&mut w.vmos, 0x50_0000, 4, vr, 0, user_rw)
+            .unwrap();
+        a.handle_fault(
+            &mut w.mm,
+            &mut w.vmos,
+            &mut w.jobs,
+            0x50_0000 + 4096,
+            Access::Write,
+        )
+        .unwrap();
+    }
+    assert!(send(&mut w, (0, 2 * 4096)), "page 0 was not stored into");
+    assert_eq!(w.requests().len(), 1);
+    // (a store into the first page: the grant was used)
+    {
+        let a = w.us.shared.procs.get(&1).unwrap().aspace.held_mut();
+        a.handle_fault(
+            &mut w.mm,
+            &mut w.vmos,
+            &mut w.jobs,
+            0x50_0000,
+            Access::Write,
+        )
+        .unwrap();
+    }
+    assert!(
+        !send(&mut w, (0, 2 * 4096)),
+        "pages 0 and 1 were stored into"
+    );
+    assert!(w.requests().is_empty(), "nothing was sent");
+    // (a range of three pages whose first two were stored into: the notice is for the rest, from page 2, which a write that went in order never reached: the pages after a prefix that was stored)
+    assert!(send(&mut w, (0, 3 * 4096)));
+    assert_eq!(
+        w.requests(),
+        vec![[5, 2 * 4096, 4096, abi::pager::GRANT, abi::pager::UNUSED]]
+    );
+}

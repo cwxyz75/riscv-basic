@@ -741,15 +741,42 @@ fn write_loop(
             Err(stop @ (Stop::Grant(..) | Stop::Page)) => {
                 write_blocked(st, stop, (&mut denied, woken))?;
             }
-            // (a byte was stored: the grant is used. None: the call ends having stored nothing, whatever the status)
-            Ok(n) if n > 0 => {
-                *woken = None;
-                return r;
-            }
             done => return done,
         }
         if super::lifecycle::killed_now().is_some() {
             return Err(Status::Interrupted.into());
+        }
+    }
+}
+
+/// The wait for the grant of `range` (bytes), the request posted: the range joins `woken` before the wait, so that any end of the call (a kill, an interrupt, a short end, an error, a store that never came) leaves
+/// it for the notice that the grant went unused (T394; `grant_unused_after` posts it, and the kernel posts it only if the grant's first page was not stored into). A refusal (`BUDGET` among them) and a wait
+/// that was not made (`Blocked`) are no grant: `woken` is as it was, and nothing is told for them. A frame of its own (KT13).
+#[inline(never)]
+fn wait_for_range(
+    st: ipc::StreamObj,
+    range: (u64, u64),
+    (denied, woken): (&mut Option<Status>, &mut Option<(u64, u64)>),
+) -> Result<(), Stop> {
+    let prev = *woken;
+    *woken = Some(match prev {
+        Some((a, b)) => (a.min(range.0), b.max(range.1)),
+        None => range,
+    });
+    match grant_wait(st.vmo, range) {
+        Waited::Again => Ok(()),
+        Waited::Killed | Waited::Short | Waited::Status(Status::Interrupted) => {
+            Err(Status::Interrupted.into())
+        }
+        Waited::Blocked => {
+            *woken = prev;
+            Err(Status::BadState.into())
+        }
+        // (a refusal, `BUDGET` among them, is no grant: the pager kept it, and `denied` ends the call or is written by the next round)
+        Waited::Status(s) => {
+            *woken = prev;
+            *denied = Some(s);
+            Ok(())
         }
     }
 }
@@ -768,26 +795,7 @@ fn write_blocked(
                 u64::from(from).saturating_mul(4096),
                 u64::from(to).saturating_mul(4096),
             );
-            match grant_wait(st.vmo, range) {
-                Waited::Again => {
-                    *woken = Some(range);
-                    Ok(())
-                }
-                // (a kill ends the wait whether or not a grant came with it: the pager is told, and a grant that never was is nothing to it)
-                Waited::Killed => {
-                    super::pagers::pager_grant_unused(st.vmo, range);
-                    Err(Status::Interrupted.into())
-                }
-                Waited::Short | Waited::Status(Status::Interrupted) => {
-                    Err(Status::Interrupted.into())
-                }
-                Waited::Blocked => Err(Status::BadState.into()),
-                // (a refusal, `BUDGET` among them, is no grant: nothing is told)
-                Waited::Status(s) => {
-                    *denied = Some(s);
-                    Ok(())
-                }
-            }
+            wait_for_range(st, range, (denied, woken))
         }
         Stop::Page => page_blocked(st, (denied, woken)),
         other => Err(other),
@@ -808,25 +816,7 @@ fn page_blocked(
                 .saturating_sub(kcore::pager::GRANT_KEY)
                 .saturating_mul(4096);
             let to = from.saturating_add(u64::from(need.pages).saturating_mul(4096));
-            return match grant_wait(st.vmo, (from, to)) {
-                Waited::Again => {
-                    *woken = Some((from, to));
-                    Ok(())
-                }
-                Waited::Killed => {
-                    super::pagers::pager_grant_unused(st.vmo, (from, to));
-                    Err(Status::Interrupted.into())
-                }
-                Waited::Short | Waited::Status(Status::Interrupted) => {
-                    Err(Status::Interrupted.into())
-                }
-                Waited::Blocked => Err(Status::BadState.into()),
-                // (the pager refused the range: kept, as a refusal of the first request is, item 3)
-                Waited::Status(s) => {
-                    *denied = Some(s);
-                    Ok(())
-                }
-            };
+            return wait_for_range(st, (from, to), (denied, woken));
         }
         crate::vmofam::put_need(need);
     }

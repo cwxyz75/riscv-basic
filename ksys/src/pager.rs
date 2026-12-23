@@ -2638,9 +2638,10 @@ pub fn grant_object<M: PhysMem>(
     Some((u32::try_from(p).ok()?, obj?))
 }
 
-/// The notice that a grant ended a stream write's wait and the write ended without storing into its first page (T394, `abi::pager::UNUSED`): one GRANT request with the fifth word 2 and the range of the
-/// grant, written to the pager's request channel (what a dirty notice does: under the pager's `OBJ`, the channel's lock after it). It waits for nothing and is never queued: a full channel or a dead
-/// pager drops it, and the server then keeps the grant until the file closes. `true` when it was written. A frame of its own (KT13).
+/// The notice that a grant went unused (T394, `abi::pager::UNUSED`): a stream write that waited for the grant of the range `(from, to)` ended (a kill, an interrupt, any end that is not a refusal) and the grant's
+/// pages were not all stored into (`Vmos::page_dirty`, looked at here: an exact check, not a count of bytes; the notice names the range from the first page that was not stored into). One GRANT request with the fifth word 2 and the range, written to the pager's request channel as a dirty
+/// notice is: the pager's `OBJ` is let go (the look at `alive` and the channel is a closure of its own), and the write takes the channel's own lock only. It waits for nothing and is never queued: a full
+/// channel or a dead pager drops it, and the server then keeps the grant until the file closes. The channel's order puts it after the request it answers. `true` when it was written. A frame of its own (KT13).
 #[inline(never)]
 pub fn grant_unused<M: PhysMem, E: Env + ?Sized>(
     env: &mut E,
@@ -2648,8 +2649,23 @@ pub fn grant_unused<M: PhysMem, E: Env + ?Sized>(
     vmo: kcore::aspace::VmoRef,
     (from, to): (u64, u64),
 ) -> bool {
-    let g = mem.fam(vmo).vmos.granter_of(vmo.id);
+    // (the stored pages are a prefix of the range, a write goes in order: the notice is for the rest of it, from the first page that was not stored into; a range that was stored into whole is no notice. At most
+    // 1024 pages are looked at, the rest of a longer range is taken as stored: the server keeps its grant until the file closes)
+    let (g, first) = {
+        let fam = mem.fam(vmo);
+        let start = from / 4096;
+        let last = to.div_ceil(4096).min(start.saturating_add(1024));
+        let mut page = start;
+        while page < last && fam.vmos.page_dirty(vmo.id, page) {
+            page = page.saturating_add(1);
+        }
+        (fam.vmos.granter_of(vmo.id), page)
+    };
     mem.end();
+    if first >= to.div_ceil(4096) || first >= (from / 4096).saturating_add(1024) {
+        return false;
+    }
+    let from = from.max(first.saturating_mul(4096));
     let Some((_, key, Some(obj))) = g else {
         return false;
     };

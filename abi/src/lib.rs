@@ -1862,9 +1862,12 @@ pub mod pager {
     pub const GRANT: u64 = 3;
     /// The fifth word of a GRANT request when a fault made it (a mapped store, or a kernel copy into a mapped page), not a stream write (STR26, ABI 34.0): a pager never makes a call wait for room, but may leave a fault's request while it makes room.
     pub const BY_FAULT: u64 = 1;
-    /// The fifth word of a GRANT request that is a **notice**, not a request (T394, ABI 37.1): a stream write that a `pager_grant` ended the wait of ended without storing into the first page of that grant (killed, interrupted, refused at a job's limit, failed, or
-    /// ended with no byte moved). Offset and length are those of the grant's request; nothing waits for an answer and nothing answers: the server may take the grant back. Sent once, never queued (a full channel drops it), and never after a refusal for `BUDGET`.
+    /// The fifth word of a GRANT request that is a **notice**, not a request (T394, ABI 37.1): a stream write that waited for a grant ended in any way but a refusal, and the first page of the range was not stored into (killed, interrupted, ended short or by an error), or a faulting thread was killed after its grant. Offset and length are those of the grant's request (the hull of the call's waits); nothing waits for an answer and nothing answers: the server may take the grant back. Sent once, never queued (a full channel drops it), after the request on the same channel, and never after a refusal (`BUDGET` among them) or for a VMO that is no pager's own.
     pub const UNUSED: u64 = 2;
+    /// Is a request of kind `kind` with fifth word `who` a **request for a grant** (a GRANT that is not the notice `UNUSED`)? A pager that answers GRANT requests answers only these (T394, S4): the notice has no answer.
+    pub const fn asks_for_grant(kind: u64, who: u64) -> bool {
+        kind == GRANT && who != UNUSED
+    }
     /// The header of the buffer `pager_query_dirty` fills (STR3, ABI 27.5; of every pager's VMO from ABI 37.0, STR22): the content size and `modified_ns`, two little-endian words, before the pairs.
     pub const DIRTY_HEADER_BYTES: usize = 16;
 }

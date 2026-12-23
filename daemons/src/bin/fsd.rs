@@ -9,7 +9,7 @@
 //! a File over the VMO that `fsd` keeps (a read lender and a write lender, made at the first open of their kind and kept while a connection is counted at them), from which the client makes its
 //! stream in its own job (`rt::fs`, libc); `GETVMO` answers a duplicate too. The file's bytes go through the streams: `READ` and `WRITE` of a file are NOT_SUPPORTED (an append is the stream's `APPEND` flag). `fsd` supplies each page of the file's blocks when a client first touches it and never touches a page of its own VMOs that may be absent. The
 //! cache has no cap and no count of files of its own (IOL3, OD410): the pages are charged to the job that dirtied them (WRITER_PAYS) or to `fsd`'s, and the job's limit, `memd`'s trims and the
-//! kernel's reclaim of clean pager pages bound it. (`CACHE_PAGES=<n>`, `DIRTY_PAGES=<n>` and `LAZY_WRITEBACK=1` are test settings: a cap, the dirty budget in pages, and no write-back started by the budget or the clock alone, so that a test meets the budget at the start of a call.) The logic is `doofs::cache` and `doofs::grants`; this file is the kernel half (`Kernel`) and the wiring.
+//! kernel's reclaim of clean pager pages bound it. (`CACHE_PAGES=<n>`, `DIRTY_PAGES=<n>` and `LAZY_WRITEBACK=1` and `GRANT_COUNT_EXIT=1` are test settings: a cap, the dirty budget in pages, no write-back started by the budget or the clock alone, so that a test meets the budget at the start of a call, and the exit code being the count of GRANT requests answered.) The logic is `doofs::cache` and `doofs::grants`; this file is the kernel half (`Kernel`) and the wiring.
 //!
 //! **Leave to dirty pages and writeback (STR10).** No page goes dirty unless `fsd` granted it, and **the blocks are promised before the grant** (`Fs::reserve_pages`: a full disk is `NO_SPACE`
 //! at the write, never after it). A request for leave (GRANT) is served by `doofs::grants`: `max(asked, 64 pages)` in records of at most 64 pages, one promise each; spare grants come back first
@@ -437,8 +437,6 @@ struct Volume {
     leak_said: bool,
     /// The `MakeRoom` requests that wait (STR10, OD451): the reply is kept under a tag, and given when `doofs::grants` has made room. The reply is parked as a slow read's is: the loop serves others between records.
     rooms: BTreeMap<u64, (fileserver::Req, u32)>,
-    /// The grant requests still to be said on the debug line (`TRACE_GRANTS=1`, a test setting: each request, its answer and the budget's state).
-    trace_left: u32,
     next_room: u64,
     /// `MakeRoom` requests finished while another was being served, not yet answered.
     finished: Vec<RoomDone>,
@@ -628,16 +626,6 @@ impl Fsd {
         let v = &mut self.srv.backend;
         let mut done = core::mem::take(&mut v.finished);
         done.extend(v.grants.take_done());
-        if v.trace_left > 0 && !done.is_empty() {
-            v.trace_left -= 1;
-            let line = alloc::format!(
-                "fsd room done: {:?}\n",
-                done.iter()
-                    .map(|d| (d.tag, d.result))
-                    .collect::<alloc::vec::Vec<_>>()
-            );
-            let _ = sys::debug_write(line.as_bytes());
-        }
         for d in done {
             let Some((rq, txid)) = self.srv.backend.rooms.remove(&d.tag) else {
                 continue;
@@ -824,7 +812,6 @@ impl Volume {
             return;
         }
         let wall = self.wall();
-        let before = self.grants.stats();
         let answer = self.grants.request(
             &mut self.kernel,
             &mut self.cache,
@@ -835,19 +822,6 @@ impl Volume {
             length,
             fault,
         );
-        if self.trace_left > 0 {
-            self.trace_left -= 1;
-            let st = self.grants.stats();
-            let line = alloc::format!(
-                "fsd grant: node {node} off {offset} len {length} fault {fault} -> {answer:?}; dirty+granted {} of {}; revoked files +{}; refused budget +{}; held {}\n",
-                self.grants.dirty_pages(),
-                self.grants.budget() * 2,
-                st.revoked_files - before.revoked_files,
-                st.refused_budget - before.refused_budget,
-                st.held
-            );
-            let _ = sys::debug_write(line.as_bytes());
-        }
         match answer {
             Answer::Granted(_) => {
                 self.changed();
@@ -878,15 +852,7 @@ impl Volume {
             .grants
             .step(&mut self.kernel, &mut self.cache, &mut self.fs, wall)
         {
-            Step::Done(node, n) => {
-                if self.trace_left > 0 {
-                    self.trace_left -= 1;
-                    let line = alloc::format!(
-                        "fsd pass: wrote node {node} {n:?}; dirty+granted {}\n",
-                        self.grants.dirty_pages()
-                    );
-                    let _ = sys::debug_write(line.as_bytes());
-                }
+            Step::Done(node, _) => {
                 self.changed();
                 self.retry_let_go(node);
                 true
@@ -1631,15 +1597,6 @@ impl FileBackend for Volume {
         // (answered at once if nothing was waiting or room was there; else the reply is kept)
         let mut mine = None;
         let dones = self.grants.take_done();
-        if self.trace_left > 0 {
-            self.trace_left -= 1;
-            let line = alloc::format!(
-                "fsd room: tag {tag} node {node} off {offset} len {length} why {why:?}; dirty+granted {}; answered at once: {:?}\n",
-                self.grants.dirty_pages(),
-                dones.iter().map(|d| (d.tag, d.result.is_ok())).collect::<alloc::vec::Vec<_>>()
-            );
-            let _ = sys::debug_write(line.as_bytes());
-        }
         for d in dones {
             if d.tag == tag {
                 mine = Some(d);
@@ -1906,11 +1863,6 @@ pub fn app_main() -> i32 {
         wall_set: false,
         leak_said: false,
         rooms: BTreeMap::new(),
-        trace_left: if env.var(b"TRACE_GRANTS") == Some(&b"1"[..]) {
-            4000
-        } else {
-            0
-        },
         next_room: 0,
         finished: Vec::new(),
         next_wall_sync: 0,
@@ -2029,5 +1981,9 @@ pub fn app_main() -> i32 {
     let code = service::run(&mut server);
     // the last client has gone: leave the volume committed (the pages stored through mappings first)
     let _ = server.srv.backend.sync_all();
+    // (`GRANT_COUNT_EXIT=1`, a test setting: the exit code is the number of GRANT requests this server answered, which a test reads to bound them; a notice of an unused grant is not one)
+    if env.var(b"GRANT_COUNT_EXIT") == Some(&b"1"[..]) && code == 0 {
+        return i32::try_from(server.srv.backend.grants.stats().requests).unwrap_or(i32::MAX);
+    }
     code
 }

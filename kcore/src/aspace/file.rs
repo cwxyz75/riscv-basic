@@ -1085,6 +1085,17 @@ impl Vmos {
         tag.map(|t| (t.pager(), t.key, t.obj()))
     }
 
+    /// Has a store reached page `page` of VMO `id` (T394: the notice that a grant went unused is sent only when the grant's first page was **not** stored into)? For a pager's VMO the page is dirty. A VMO that is gone, or
+    /// has no pager of its own (an ordinary file VMO, whose server keeps no fresh grants: it has nothing to be told), counts as used.
+    pub fn page_dirty(&self, id: u64, page: u64) -> bool {
+        self.vmo(id).is_none_or(|v| {
+            !v.has_pager()
+                || v.committed
+                    .first_dirty_run(page, page.saturating_add(1))
+                    .is_some()
+        })
+    }
+
     /// Is a wait for the grant of page `page` of VMO `id` still needed (the look under the pager's `OBJ`, in the family's section, that makes a waiter's link and a grant's raise one event: no lost
     /// wake)? For an ordinary file VMO the limit is still at or below that page; for a pager's own VMO the page is neither dirty nor granted (STR4). A VMO that is gone, or names no pager,
     /// needs nothing.

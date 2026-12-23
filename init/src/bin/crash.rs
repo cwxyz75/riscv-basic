@@ -98,6 +98,27 @@ pub fn app_main() -> i32 {
                 rt::sys::channel_write(rt::BOOTSTRAP, answer.as_ptr(), 4, core::ptr::null(), 0);
             }
         }
+        89 => {
+            // T394: a writer of one call. It says it is ready; the message `B` and eight bytes (a length) carries two handles, a file's stream and a File over a VMO (memory);
+            // it maps the VMO and writes the length from it to offset 0 of the stream in one call: the call asks the server for leave and waits for the grant (the server may be stopped), so a kill finds it there.
+            rt::sys::channel_write(rt::BOOTSTRAP, b"r".as_ptr(), 1, core::ptr::null(), 0);
+            rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::READABLE, u64::MAX);
+            let (mut msg, mut got) = ([0u8; 9], [0u64; 2]);
+            let r = rt::sys::channel_read(rt::BOOTSTRAP, msg.as_mut_ptr(), 9, got.as_mut_ptr(), 2);
+            if r.status != 0 || r.a2 != 2 || msg[0] != b'B' {
+                return -1;
+            }
+            let n = u64::from_le_bytes(msg[1..9].try_into().unwrap_or([0; 8]));
+            let me = rt::sys::process_self().a1 as u64;
+            const BASE: u64 = 0x560_0000;
+            if rt::sys::process_map(me, got[1], BASE, 0, n, 3 | rt::abi::map_flags::MAY_WAIT).status
+                != 0
+            {
+                return -2;
+            }
+            let r = rt::sys::stream_xfer(got[0], true, BASE as *mut u8, n as usize, 0);
+            return r.status;
+        }
         88 => {
             // STR10: a writer of a file that a file server serves, in a job with a limit of its own: it says it is ready; the first message (`F`) carries the file's connection and its stream, which it
             // keeps as an `Fs`; each `W` and eight bytes (little-endian) is a length, written from offset 0 in pieces of 64 KiB with the file library's `write_all` (which asks the server to

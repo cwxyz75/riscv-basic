@@ -6923,10 +6923,17 @@ pub fn a_pagers_vmo_cannot_be_sent() -> Outcome {
     Ok(())
 }
 
+static GRQ_STEP: AtomicU32 = AtomicU32::new(0);
+
 /// One request at the head of `ch` as (offset, length, kind, fifth word), waited for 2 s.
 fn grant_request_at(ch: u64) -> Result<(u64, u64, u64, u64), Detail> {
     let r = sys::object_wait(ch, sig::READABLE, sys::clock_get() + 2000);
-    ensure_eq!(r.status, 0, "a request arrives");
+    ensure_eq!(
+        r.status,
+        0,
+        "a request arrives ({})",
+        GRQ_STEP.load(Ordering::SeqCst)
+    );
     let mut b = [0u8; 40];
     let r = ok(
         sys::channel_read(ch, b.as_mut_ptr(), 40, core::ptr::null_mut(), 0),
@@ -6947,6 +6954,12 @@ pub fn a_write_that_a_grant_woke_and_that_ends_unstored_tells_the_pager() -> Out
     let s = stream(vw, ast::WRITE)?;
     let (child, mine) = launch(88)?;
     child_ready(child, mine)?;
+    // (the child is given `s`: a message moves a handle, and the thread of the later cases writes through this copy)
+    let s_keep = ok(
+        sys::handle_duplicate(s, Rights::SAME.0),
+        "keep a copy of the stream",
+    )?
+    .a1 as u64;
     let hs = [vw2, s];
     ensure_eq!(
         st(sys::channel_write(mine, b"F".as_ptr(), 1, hs.as_ptr(), 2)),
@@ -6983,6 +6996,7 @@ pub fn a_write_that_a_grant_woke_and_that_ends_unstored_tells_the_pager() -> Out
     };
     // (1) a grant, a store: nothing is told
     ask(mine, 0)?;
+    GRQ_STEP.store(1, Ordering::SeqCst);
     let (off, len, kind, who) = grant_request_at(ch)?;
     ensure_eq!(
         (off, kind, who),
@@ -6994,6 +7008,7 @@ pub fn a_write_that_a_grant_woke_and_that_ends_unstored_tells_the_pager() -> Out
     fp_no_request(ch, "after a grant the write stored under")?;
     // (2) a refusal for the budget: nothing is told, the write answers BUDGET
     ask(mine, TD_PAGE)?;
+    GRQ_STEP.store(2, Ordering::SeqCst);
     let (off, len, kind, _) = grant_request_at(ch)?;
     ensure_eq!(kind, rt::abi::pager::GRANT, "a request again");
     ok(
@@ -7005,6 +7020,7 @@ pub fn a_write_that_a_grant_woke_and_that_ends_unstored_tells_the_pager() -> Out
     fp_no_request(ch, "after a refusal for the budget")?;
     // (3) a grant and a kill: the pager is told once
     ask(mine, 2 * TD_PAGE)?;
+    GRQ_STEP.store(3, Ordering::SeqCst);
     let (off, len, kind, _) = grant_request_at(ch)?;
     ensure_eq!(kind, rt::abi::pager::GRANT, "a request a third time");
     ensure_eq!(
@@ -7014,6 +7030,7 @@ pub fn a_write_that_a_grant_woke_and_that_ends_unstored_tells_the_pager() -> Out
     );
     ok(sys::pager_grant(pager, v, off, len.max(TD_PAGE)), "grant")?;
     wait_ended(child, 2000)?;
+    GRQ_STEP.store(4, Ordering::SeqCst);
     let (noff, nlen, nkind, nwho) = grant_request_at(ch)?;
     ensure_eq!(
         (noff, nkind, nwho),
@@ -7022,7 +7039,65 @@ pub fn a_write_that_a_grant_woke_and_that_ends_unstored_tells_the_pager() -> Out
     );
     ensure!(nlen >= TD_PAGE, "with the grant's range ({nlen} bytes)");
     fp_no_request(ch, "after the one notice")?;
-    for h in [s, vw, v, pager, ch, mine] {
+    // (4) an interrupt in the wait: the pager still grants (the answer was on its way), and the notice follows the request on the same channel (B2)
+    FP_S.store(s_keep, Ordering::SeqCst);
+    FP_OFF.store(3 * TD_PAGE, Ordering::SeqCst);
+    FP_LEN.store(1, Ordering::SeqCst);
+    FP_BUF.store(buf_map(1, 0x6c)? as u64, Ordering::SeqCst);
+    FP_DONE.store(0, Ordering::SeqCst);
+    let t = new_thread(fp_writer, 0)?;
+    GRQ_STEP.store(5, Ordering::SeqCst);
+    if !request_waiting(ch, 2000) {
+        ensure!(
+            false,
+            "no request: done {} status {} count {}",
+            FP_DONE.load(Ordering::SeqCst),
+            FP_STATUS.load(Ordering::SeqCst) as i64,
+            FP_COUNT.load(Ordering::SeqCst)
+        );
+    }
+    let (off, len, kind, _) = grant_request_at(ch)?;
+    ensure_eq!(
+        (off, kind),
+        (3 * TD_PAGE, rt::abi::pager::GRANT),
+        "the write asks for its page"
+    );
+    sys::thread_interrupt(t);
+    wait_signal(t, sig::TERMINATED, 2000, "the interrupt ends the wait")?;
+    sys::handle_close(t);
+    ensure_eq!(
+        FP_STATUS.load(Ordering::SeqCst) as i64,
+        S::Interrupted as i64,
+        "INTERRUPTED"
+    );
+    ok(
+        sys::pager_grant(pager, v, off, len.max(TD_PAGE)),
+        "the late grant",
+    )?;
+    GRQ_STEP.store(6, Ordering::SeqCst);
+    let (noff, _, nkind, nwho) = grant_request_at(ch)?;
+    ensure_eq!(
+        (noff, nkind, nwho),
+        (off, rt::abi::pager::GRANT, rt::abi::pager::UNUSED),
+        "an interrupted wait tells the pager too"
+    );
+    fp_no_request(ch, "after the interrupt's notice")?;
+    // (5) a write that stores under its grant tells nothing, whatever it does after (the exact look at the first page, S7)
+    FP_OFF.store(TD_PAGE, Ordering::SeqCst);
+    FP_DONE.store(0, Ordering::SeqCst);
+    let t = new_thread(fp_writer, 0)?;
+    GRQ_STEP.store(7, Ordering::SeqCst);
+    let (off, len, kind, _) = grant_request_at(ch)?;
+    ensure_eq!(kind, rt::abi::pager::GRANT, "a request a fifth time");
+    ok(
+        sys::pager_grant(pager, v, off, len.max(TD_PAGE)),
+        "grant for the store",
+    )?;
+    wait_signal(t, sig::TERMINATED, 2000, "the write ends")?;
+    sys::handle_close(t);
+    ensure_eq!(FP_STATUS.load(Ordering::SeqCst), 0, "stored");
+    fp_no_request(ch, "after a store under the grant")?;
+    for h in [s_keep, vw, v, pager, ch, mine] {
         sys::handle_close(h);
     }
     Ok(())
