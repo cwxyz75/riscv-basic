@@ -190,7 +190,6 @@ pub struct Grants {
     /// A fault was held because the request stopped at its bound with a record to write: a pass is wanted at once, not when the commit tick comes (it is cleared by `begin_pass`).
     write_wanted: bool,
     /// The set a waiting `MakeRoom` is to name from now on (the fresh grants that hold the room now), left by `serve_room` for `serve_queue`, which puts it in the request at the front.
-    renamed: Option<BTreeSet<u64>>,
     /// The last `promise` stopped at its bound with a record still to write: a refusal then is `BUDGET` (the pass writes it), never `NO_SPACE`.
     more_to_write: bool,
 
@@ -231,7 +230,6 @@ impl Grants {
             promise_writes: PROMISE_WRITES,
             req_writes: 0,
             write_wanted: false,
-            renamed: None,
             more_to_write: false,
             took: 0,
             lazy: false,
@@ -1059,12 +1057,6 @@ impl Grants {
                         });
                     }
                     None => {
-                        // (a room that named the fresh grants that hold the room now, in place: it keeps its place in the queue and its arrival's count of bytes written)
-                        if let Some(set) = self.renamed.take() {
-                            if let Some(Held::Room(front)) = self.held.front_mut() {
-                                front.pending = set;
-                            }
-                        }
                         break;
                     }
                 },
@@ -1243,15 +1235,14 @@ impl Grants {
                 {
                     None
                 }
-                // (the records it named are gone and what holds the room now is a fresh grant made after it arrived, or one the arrival's scan did not reach: **the room names them now, in place, and waits
-                // for them** (never an answer of nothing allowed: the writer that was told so would fail, `Room::after`), as it did at its arrival. With no fresh grant to name and a record the bound of the request
+                // (the records it named are gone and what holds the room now is a fresh grant made after it arrived, or one the arrival's scan did not reach: **the room waits for them** (the records it named stay named: they are gone, and the room is looked at again at every event that
+                // changes a fresh grant, the same way) (never an answer of nothing allowed: the writer that was told so would fail, `Room::after`), as it did at its arrival. With no fresh grant to name and a record the bound of the request
                 // left unwritten at the end of the pass, the pass's own error ends it)
                 Answer::Refused(st) if st == status::BUDGET => {
                     let holders = self.fresh_ids(p);
                     if holders.is_empty() {
                         Some(Err(self.failure()))
                     } else {
-                        self.renamed = Some(holders);
                         None
                     }
                 }
@@ -1259,12 +1250,11 @@ impl Grants {
                 Answer::Held => None,
             }
         } else if !left {
-            // (the limit is reached and no record it named is left: a fresh grant that holds the limit is waited for, named now; with none the writer is told nothing was allowed)
+            // (the limit is reached and no record it named is left: a fresh grant that holds the limit is waited for. With none the writer is told nothing was allowed: reachable only when the limit is held by dirty pages of other files made after the arrival; the writer's library goes on if bytes were written back meanwhile (`Room::after`), and fails with the budget's refusal otherwise)
             let holders = self.fresh_ids(p);
             if holders.is_empty() {
                 Some(Ok(0))
             } else {
-                self.renamed = Some(holders);
                 None
             }
         } else if idle && dirty_left {

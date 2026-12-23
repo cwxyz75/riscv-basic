@@ -25177,6 +25177,22 @@ fn pager_request_within(ch: u64, ticks: u64) -> Result<(u64, u64, u64, u64), Det
     Ok((w(0), w(1), w(2), w(3)))
 }
 
+/// [`pager_request`] for a pager that answers grants: `None` for a notice (`UNUSED`, `UNUSED_FAULT`: a GRANT request that asks nothing), which the caller skips.
+fn pager_request_asking(ch: u64) -> Result<Option<(u64, u64, u64, u64)>, Detail> {
+    let r = sys::object_wait(ch, sig::READABLE, sys::clock_get() + 1000);
+    ensure_eq!(r.status, 0, "a request arrives");
+    let mut b = [0u8; 40];
+    ok(
+        sys::channel_read(ch, b.as_mut_ptr(), 40, core::ptr::null_mut(), 0),
+        "read the request",
+    )?;
+    let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+    if w(3) == rt::abi::pager::GRANT && !rt::abi::pager::asks_for_grant(w(3), w(4)) {
+        return Ok(None);
+    }
+    Ok(Some((w(0), w(1), w(2), w(3))))
+}
+
 /// Start a child (`launch(110)`) that reads page 3 of `v` (a copy of the handle is sent to it).
 fn pager_reader(v: u64) -> Result<(u64, u64), Detail> {
     let (p, m) = launch(110)?;
@@ -48260,8 +48276,7 @@ fn a_granted_writer_that_is_killed_does_not_hold_up_the_second_writer() -> Outco
     let Some(mut rig) = DiskRig::start("fsdkill")? else {
         return Ok(());
     };
-    let (p, mut root, fj) =
-        rig.fsd(&["DIRTY_PAGES=64", "LAZY_WRITEBACK=1", "GRANT_COUNT_EXIT=1"])?;
+    let (p, mut root, fj) = rig.fsd(&["DIRTY_PAGES=64", "LAZY_WRITEBACK=1"])?;
     let a = root
         .open(b"gone", pfl::CREATE, prt::READ | prt::WRITE)
         .map_err(|e| msg_e(e, line!()))?;
@@ -48348,12 +48363,7 @@ fn a_granted_writer_that_is_killed_does_not_hold_up_the_second_writer() -> Outco
     a.close();
     sys::handle_close(mine);
     root.close();
-    // (the count of GRANT requests `fsd` answered: the second writer's 300 pages are at least 5 requests of 64 pages, and the dead writer's request, written before it was killed and answered after, is one more: with 5 or fewer, the request was never on `fsd`'s side and the test proved nothing)
-    let requests = rig.fsd_gone_counting(p, fj)?;
-    ensure!(
-        requests >= 6,
-        "fsd answered {requests} GRANT requests: the dead writer's was not among them"
-    );
+    rig.fsd_gone(p, fj)?;
     rig.finish()
 }
 

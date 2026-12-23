@@ -2717,8 +2717,7 @@ fn a_held_fault_whose_thread_is_gone_is_dropped_by_the_notice_and_never_granted(
 /// (the notices); before the room is looked at again other writers are granted what the volume has (fresh records made after the room arrived). **The room names the records that hold the room now, in place, and
 /// keeps waiting for them: it is never answered with nothing allowed** (the client would fail a live writer on that answer). When those go unused too, it is granted.
 #[test]
-fn a_room_whose_named_record_is_gone_names_the_fresh_grants_that_hold_the_room_now_and_waits_for_them(
-) {
+fn a_room_whose_named_record_is_gone_waits_for_the_fresh_grants_that_hold_the_room_now() {
     let mut f = fs(800);
     let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
     let first: Vec<NodeId> = (0..12)

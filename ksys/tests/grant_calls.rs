@@ -487,6 +487,41 @@ fn a_budget_refusal_ends_the_call_that_joined_a_fault_and_the_fault_is_asked_aga
     assert_eq!(pager_leftovers(&mut w.env).0, 0);
 }
 
+/// T394 (round 5, N2): `pager_wait_leave` says whether a waiter that gives up was the last of its key: `Cancelled` while another waiter of the key stays (the entry or a member), `CancelledLast` for the one that leaves
+/// the key empty; a wait the server ended is `Ended`.
+#[test]
+fn a_waiter_that_gives_up_is_cancelled_last_only_when_it_leaves_its_key_empty() {
+    let mut w = world();
+    let (id, vh) = granted_file(&mut w, 16, 0);
+    let mut at = client();
+    assert_eq!(
+        w.write(id, None, PAGE as usize, 0, &mut at),
+        Err(VmoError::NeedGrant)
+    );
+    for tid in [20, 21, 22] {
+        w.wait_for_grant_as(tid, id, at.grant_need(), tid != 22)
+            .unwrap();
+    }
+    let leave = |w: &mut W, tid: u64| {
+        let i = w.nodes.iter().position(|(t, _)| *t == tid).unwrap();
+        let (_, n) = w.nodes.remove(i);
+        pager_wait_leave(&w.env, w.pobj, &n)
+    };
+    // (the entry leaves with two members behind it; a member leaves with one behind; the last leaves the key empty)
+    assert_eq!(leave(&mut w, 20), Leave::Cancelled);
+    assert_eq!(leave(&mut w, 22), Leave::Cancelled);
+    assert_eq!(leave(&mut w, 21), Leave::CancelledLast);
+    // (a wait the server ended)
+    assert_eq!(
+        w.write(id, None, PAGE as usize, 0, &mut at),
+        Err(VmoError::NeedGrant)
+    );
+    w.wait_for_grant_as(23, id, at.grant_need(), true).unwrap();
+    let _ = w.requests();
+    assert_eq!(w.grant(vh, 0, PAGE), Ok(PAGE));
+    assert!(matches!(leave(&mut w, 23), Leave::Ended(_)));
+}
+
 /// A fault is never ended by a refusal for the budget (B-2): a fault alone whose request said fault stays and nothing is asked again; a call that joins that fault's key (the request is written again with
 /// word 0) and a fault that joins after it: the refusal ends the call and asks for the page again as a fault's, once; a second refusal, of that request, ends nothing; every other status ends every waiter.
 /// (A call that **left** before the refusal, and the full batch, are in `kcore/tests/pager_grant_word.rs`: the interrupt of a wait is not driven at this level.)
