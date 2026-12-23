@@ -73183,6 +73183,10 @@ pub fn app_main() -> i32 {
             stream_tests::a_mapped_store_killed_at_its_grant_tells_the_pager,
         ),
         (
+            "a_mapped_store_killed_while_it_waits_tells_the_pager_its_wait_is_gone",
+            stream_tests::a_mapped_store_killed_while_it_waits_tells_the_pager_its_wait_is_gone,
+        ),
+        (
             "a_system_call_interrupted_in_a_copy_into_a_mapped_file_tells_the_pager",
             stream_tests::a_system_call_interrupted_in_a_copy_into_a_mapped_file_tells_the_pager,
         ),

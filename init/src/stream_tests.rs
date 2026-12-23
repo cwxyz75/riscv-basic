@@ -7154,8 +7154,66 @@ pub fn a_mapped_store_killed_at_its_grant_tells_the_pager() -> Outcome {
     let (noff, _, nkind, nwho) = grant_request_at(ch)?;
     ensure_eq!(
         (noff, nkind, nwho),
-        (TD_PAGE, rt::abi::pager::GRANT, rt::abi::pager::UNUSED_FAULT),
+        (TD_PAGE, rt::abi::pager::GRANT, rt::abi::pager::UNUSED),
         "a killed store tells the pager its grant went unused"
+    );
+    fp_no_request(ch, "after the one notice")?;
+    for h in [vw, v, pager, ch, mine, child] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// T394 (round 4, B1): **a mapped store killed while its request waits, the pager not having answered, tells the pager its wait is gone**: the child's store asks (the fifth word 1); the child is killed; it was the last waiter
+/// of its key, so the kernel posts `UNUSED_FAULT` with the key (the page), once, which drops the request a server holds for it; a server that granted after it would have granted a thread that is gone.
+pub fn a_mapped_store_killed_while_it_waits_tells_the_pager_its_wait_is_gone() -> Outcome {
+    let (pager, ch, v) = trap_file()?;
+    let vw = view(v)?;
+    let (child, mine) = launch(90)?;
+    child_ready(child, mine)?;
+    ensure_eq!(
+        st(sys::process_map(
+            child,
+            vw,
+            TD_MAP,
+            0,
+            4 * TD_PAGE,
+            PF_R | PF_W | MW
+        )),
+        Some(S::Ok),
+        "map the file into the child"
+    );
+    ensure_eq!(
+        st(sys::channel_write(
+            mine,
+            b"go".as_ptr(),
+            2,
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "tell the child to store"
+    );
+    GRQ_STEP.store(10, Ordering::SeqCst);
+    let (off, len, kind, who) = grant_request_at(ch)?;
+    ensure_eq!(
+        (off, kind, who),
+        (TD_PAGE, rt::abi::pager::GRANT, rt::abi::pager::BY_FAULT),
+        "the store asks, as a fault"
+    );
+    ensure_eq!(
+        st(sys::process_kill(child, -5)),
+        Some(S::Ok),
+        "kill the child"
+    );
+    let _ = len;
+    wait_ended(child, 2000)?;
+    GRQ_STEP.store(11, Ordering::SeqCst);
+    let (noff, _, nkind, nwho) = grant_request_at(ch)?;
+    ensure_eq!(
+        (noff, nkind, nwho),
+        (TD_PAGE, rt::abi::pager::GRANT, rt::abi::pager::UNUSED_FAULT),
+        "a killed store tells the pager its wait is gone"
     );
     fp_no_request(ch, "after the one notice")?;
     for h in [vw, v, pager, ch, mine, child] {
