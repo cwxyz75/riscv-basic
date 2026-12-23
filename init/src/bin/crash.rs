@@ -303,15 +303,15 @@ pub fn app_main() -> i32 {
                 core::hint::spin_loop();
             }
         }
-        arg if arg & 0xffff == 3010 => {
+        3010 => {
             // NR3: a supplier with a pager of its own to supply (the suite's): 4 MiB (1024 pages) from the source to the destination, answering with the call's status as its exit code
             // (the suite kills it while it waits). STR22: a pager's VMO cannot be sent, so the suite made this process and cloned its handle table into it
-            // (`process_clone_handles`, started with NO_BOOTSTRAP: the same values): the argument above the role is the value of a channel's end, with a message of the values `[pager, destination, source]`
-            let ch = (arg >> 16) as u64;
+            // (`process_clone_handles`, started with NO_BOOTSTRAP: the same values), and mapped a page at `0x7e0_0000` that holds the values `[pager, destination, source]` (a handle's value
+            // is 64 bits, so it cannot ride in the start argument)
             let mut msg = [0u8; 24];
-            let r = rt::sys::channel_read(ch, msg.as_mut_ptr(), 24, core::ptr::null_mut(), 0);
-            if r.status != 0 {
-                return 100;
+            for (i, b) in msg.iter_mut().enumerate() {
+                // SAFETY: the suite mapped a readable page of 4096 bytes there before it started this process.
+                *b = unsafe { core::ptr::read_volatile((0x7e0_0000 + i) as *const u8) };
             }
             let word =
                 |i: usize| u64::from_le_bytes(msg[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
