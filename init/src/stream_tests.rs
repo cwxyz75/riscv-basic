@@ -7102,3 +7102,127 @@ pub fn a_write_that_a_grant_woke_and_that_ends_unstored_tells_the_pager() -> Out
     }
     Ok(())
 }
+
+/// T394 (B1, orphan source a): **a mapped store whose thread is killed while its request waits leaves no grant for nobody**: the child's store faults and asks (the fifth word 1); the child is killed; the pager grants
+/// (the answer was on its way) and then finds the notice (`UNUSED`, the page's range) on the channel, once: a held request for it would have been dropped by it.
+pub fn a_mapped_store_killed_at_its_grant_tells_the_pager() -> Outcome {
+    let (pager, ch, v) = trap_file()?;
+    let vw = view(v)?;
+    let (child, mine) = launch(90)?;
+    child_ready(child, mine)?;
+    ensure_eq!(
+        st(sys::process_map(
+            child,
+            vw,
+            TD_MAP,
+            0,
+            4 * TD_PAGE,
+            PF_R | PF_W | MW
+        )),
+        Some(S::Ok),
+        "map the file into the child"
+    );
+    ensure_eq!(
+        st(sys::channel_write(
+            mine,
+            b"go".as_ptr(),
+            2,
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "tell the child to store"
+    );
+    GRQ_STEP.store(10, Ordering::SeqCst);
+    let (off, len, kind, who) = grant_request_at(ch)?;
+    ensure_eq!(
+        (off, kind, who),
+        (TD_PAGE, rt::abi::pager::GRANT, rt::abi::pager::BY_FAULT),
+        "the store asks, as a fault"
+    );
+    ensure_eq!(
+        st(sys::process_kill(child, -5)),
+        Some(S::Ok),
+        "kill the child"
+    );
+    ok(
+        sys::pager_grant(pager, v, off, len.max(TD_PAGE)),
+        "grant the page",
+    )?;
+    wait_ended(child, 2000)?;
+    GRQ_STEP.store(11, Ordering::SeqCst);
+    let (noff, _, nkind, nwho) = grant_request_at(ch)?;
+    ensure_eq!(
+        (noff, nkind, nwho),
+        (TD_PAGE, rt::abi::pager::GRANT, rt::abi::pager::UNUSED),
+        "a killed store tells the pager its grant went unused"
+    );
+    fp_no_request(ch, "after the one notice")?;
+    for h in [vw, v, pager, ch, mine, child] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// T394 (B1, orphan source c): **a call that copies into a page of a mapped trapped file and is interrupted while it waits for the grant tells the pager**: `channel_read` into a clean page asks (fifth word 1); the
+/// thread is interrupted and the call ends INTERRUPTED with no effect; the pager is told once, with the page's range.
+pub fn a_system_call_interrupted_in_a_copy_into_a_mapped_file_tells_the_pager() -> Outcome {
+    let me = me()?;
+    let (pager, ch, v) = trap_file()?;
+    let vw = view(v)?;
+    ensure_eq!(
+        st(sys::process_map(
+            me,
+            vw,
+            TD_MAP,
+            0,
+            4 * TD_PAGE,
+            PF_R | PF_W | MW
+        )),
+        Some(S::Ok),
+        "map the view"
+    );
+    let c = ok(sys::channel_create(), "channel_create")?;
+    let (a, b) = (c.a1 as u64, c.a2 as u64);
+    ok(
+        sys::channel_write(a, b"hello".as_ptr(), 5, core::ptr::null(), 0),
+        "channel_write",
+    )?;
+    TD_CH.store(b, Ordering::SeqCst);
+    TD_ADDR.store(TD_MAP + 2 * TD_PAGE + 16, Ordering::SeqCst);
+    TD_DONE.store(0, Ordering::SeqCst);
+    TD_STATUS.store(0, Ordering::SeqCst);
+    let t = new_thread(td_reader, 0)?;
+    GRQ_STEP.store(12, Ordering::SeqCst);
+    let (off, len, kind, who) = grant_request_at(ch)?;
+    ensure_eq!(
+        (off, kind, who),
+        (2 * TD_PAGE, rt::abi::pager::GRANT, rt::abi::pager::BY_FAULT),
+        "the call's copy asks for the page it writes"
+    );
+    sys::thread_interrupt(t);
+    wait_signal(t, sig::TERMINATED, 2000, "the interrupt ends the call")?;
+    sys::handle_close(t);
+    ensure_eq!(
+        TD_STATUS.load(Ordering::SeqCst) as i64,
+        S::Interrupted as i64,
+        "INTERRUPTED"
+    );
+    ok(
+        sys::pager_grant(pager, v, off, len.max(TD_PAGE)),
+        "the late grant",
+    )?;
+    GRQ_STEP.store(13, Ordering::SeqCst);
+    let (noff, _, nkind, nwho) = grant_request_at(ch)?;
+    ensure_eq!(
+        (noff, nkind, nwho),
+        (2 * TD_PAGE, rt::abi::pager::GRANT, rt::abi::pager::UNUSED),
+        "an interrupted copy tells the pager its grant went unused"
+    );
+    fp_no_request(ch, "after the one notice")?;
+    sys::process_unmap_range(me, TD_MAP, 4 * TD_PAGE);
+    for h in [a, b, vw, v, pager, ch] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}

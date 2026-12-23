@@ -73173,6 +73173,14 @@ pub fn app_main() -> i32 {
             stream_tests::a_write_that_a_grant_woke_and_that_ends_unstored_tells_the_pager,
         ),
         (
+            "a_mapped_store_killed_at_its_grant_tells_the_pager",
+            stream_tests::a_mapped_store_killed_at_its_grant_tells_the_pager,
+        ),
+        (
+            "a_system_call_interrupted_in_a_copy_into_a_mapped_file_tells_the_pager",
+            stream_tests::a_system_call_interrupted_in_a_copy_into_a_mapped_file_tells_the_pager,
+        ),
+        (
             "a_budget_refusal_ends_the_write_and_never_the_mapped_store_that_waits_for_the_same_page",
             stream_tests::a_budget_refusal_ends_the_write_and_never_the_mapped_store_that_waits_for_the_same_page,
         ),

@@ -98,6 +98,15 @@ pub fn app_main() -> i32 {
                 rt::sys::channel_write(rt::BOOTSTRAP, answer.as_ptr(), 4, core::ptr::null(), 0);
             }
         }
+        90 => {
+            // T394: a thread of one store. It says it is ready; the first message it is sent is the signal: it then stores one byte at 0x5d4_1000, a page of a mapped trapped file that the parent mapped
+            // into it (a clean page: the store faults, asks the server for the grant and waits for it, so a kill finds it there).
+            rt::sys::channel_write(rt::BOOTSTRAP, b"r".as_ptr(), 1, core::ptr::null(), 0);
+            rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::READABLE, u64::MAX);
+            // SAFETY: the parent mapped a page read-write at this address before it sent the signal.
+            unsafe { core::ptr::write_volatile(0x5d4_1000 as *mut u8, 0x5a) };
+            return 0;
+        }
         89 => {
             // T394: a writer of one call. It says it is ready; the message `B` and eight bytes (a length) carries one handle, a file's stream; it writes the length from a buffer of its own heap to offset 0 of the
             // stream in one call: the call asks the server for leave and waits for the grant (the server may be stopped), so a kill finds it there.

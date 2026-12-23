@@ -2678,6 +2678,64 @@ fn a_held_fault_whose_thread_is_gone_is_dropped_by_the_notice_and_never_granted(
     );
 }
 
+/// T394 (B1, a scenario in which the post-arrival rule decides): the shortage is of blocks, not of the limit. Writers hold the volume's room in fresh grants until one is refused (it asks for room and names
+/// those records); every grant goes unused (the notices); before the room is looked at again other writers are granted what the volume has (fresh records made after the room arrived). The room is answered at
+/// once (nothing allowed, the writer asks again) and does not stay parked on them.
+#[test]
+fn a_room_whose_named_record_is_gone_is_answered_while_a_later_fresh_grant_holds_the_room() {
+    let mut f = fs(800);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    let first: Vec<NodeId> = (0..12)
+        .map(|i| open_file(&mut c, &mut k, &mut f, &format!("a{i}")))
+        .collect();
+    let later: Vec<NodeId> = (0..12)
+        .map(|i| open_file(&mut c, &mut k, &mut f, &format!("b{i}")))
+        .collect();
+    let w = open_file(&mut c, &mut k, &mut f, "w");
+    let mut held = Vec::new();
+    for n in &first {
+        match g.request(&mut k, &mut c, &mut f, 0, *n, 0, 64 * PAGE, false) {
+            Answer::Granted(_) => held.push(*n),
+            a => panic!("{a:?}: the volume was not filled"),
+        }
+        // (until one is refused for what the fresh grants hold)
+        if let Answer::Refused(st) = g.request(&mut k, &mut c, &mut f, 0, w, 0, 64 * PAGE, false) {
+            assert_eq!(st, status::BUDGET);
+            break;
+        }
+    }
+    g.make_room(
+        &mut k,
+        &mut c,
+        &mut f,
+        0,
+        1,
+        w,
+        (Some(0), 64 * PAGE),
+        Why::Budget,
+    );
+    assert_eq!(g.rooms(), 1, "it waits for the fresh grants");
+    for n in &held {
+        g.unused(*n, 0, 64 * PAGE);
+    }
+    let mut made = 0;
+    for n in &later {
+        if matches!(
+            g.request(&mut k, &mut c, &mut f, 0, *n, 0, 64 * PAGE, false),
+            Answer::Granted(_)
+        ) {
+            made += 1;
+        }
+    }
+    assert!(made > 0, "no later grant was made");
+    g.serve_held(&mut k, &mut c, &mut f, 0);
+    assert_eq!(
+        g.rooms(),
+        0,
+        "the room does not wait for the grants made after it arrived"
+    );
+}
+
 /// T394 (the review, B1): a room that is waiting does not wait for a fresh record made after it arrived: when what it named is gone and a grant made since holds the room, it is answered at once (nothing allowed, the writer asks again).
 #[test]
 fn a_room_does_not_wait_for_a_fresh_grant_made_after_it_arrived() {
