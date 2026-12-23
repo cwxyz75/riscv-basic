@@ -434,25 +434,35 @@ pub(super) fn pager_wait_grant(
 /// A grant woke a stream write and the write ended without storing into its first page: tell the pager, once (`ksys::pager::grant_unused`; T394). Best effort, holds no lock of its own, waits for nothing.
 /// A frame of its own (KT13).
 #[inline(never)]
-pub(super) fn pager_grant_unused(vmo: kcore::aspace::VmoRef, (from, to): (u64, u64)) {
+pub(super) fn pager_grant_unused(
+    vmo: kcore::aspace::VmoRef,
+    (from, to): (u64, u64),
+    by_fault: bool,
+) {
     let Some(mut env) = KernelEnv::new() else {
         return;
     };
     let mut mem = crate::vmofam::Session::local();
-    let _ = ksys::pager::grant_unused(&mut env, &mut mem, vmo, (from, to));
+    let _ = ksys::pager::grant_unused(&mut env, &mut mem, vmo, (from, to), by_fault);
     mem.end();
 }
 
-/// [`pager_grant_unused`] if the thread is being killed or the call is interrupted (the wait was ended with the grant in hand and the store will not be made by this call). A frame of its own (KT13).
+/// [`pager_grant_unused`] (a range notice) if the thread is being killed or the call is interrupted (the wait was ended with the grant in hand and the store will not be made by this call). A frame of its own (KT13).
 #[inline(never)]
 fn pager_unused_if_ended(vmo: kcore::aspace::VmoRef, range: (u64, u64), in_call: bool) {
     if super::lifecycle::killed_now().is_some() || (in_call && super::lifecycle::interrupted_now())
     {
-        pager_grant_unused(vmo, range);
+        pager_grant_unused(vmo, range, false);
     }
 }
 
-/// [`pager_wait_grant_inner`], and (T394) a fault or a copy into a mapped page whose grant came and whose thread was killed, or whose call was interrupted, before it stored leaves the grant unused, as a stream write's call does: the pager is told. A frame of its own (KT13).
+/// [`pager_wait_grant_inner`], and (T394) the notices of a fault or a copy into a mapped page that ended without storing, as a stream write's call posts its own:
+/// * the wait was **abandoned** (killed, interrupted) and it was the **last waiter of its key**: `UNUSED_FAULT` with the key, which drops the request the server holds for it and no other; with another waiter
+///   left on the key nothing is posted (that waiter is still waiting for the answer);
+/// * the wait ended with a grant and the thread was killed or the call interrupted before it stored: a range `UNUSED`, which only takes the grant out of the fresh ones (it names no key: the server drops no request
+///   for it, so no other waiter's request is touched).
+///
+/// A frame of its own (KT13).
 #[inline(never)]
 pub(super) fn pager_wait_grant_as(
     vmo: kcore::aspace::VmoRef,
@@ -460,14 +470,16 @@ pub(super) fn pager_wait_grant_as(
     flags: (bool, bool),
     fault: bool,
 ) -> Result<(), Status> {
-    let r = pager_wait_grant_inner(vmo, range, flags, fault);
-    // (the request was posted: a wait that ended with the grant in hand and a kill or an interrupt after it, or that was abandoned by an interrupt (`Err(Interrupted)`: the server may grant it later, or hold
-    // it), leaves a grant for nobody: the server is told, and drops a request it holds)
+    let (r, how) = pager_wait_grant_inner(vmo, range, flags, fault);
     if fault {
-        match &r {
-            Ok(()) => pager_unused_if_ended(vmo, range, flags.0),
-            Err(Status::Interrupted) => pager_grant_unused(vmo, range),
-            Err(_) => {}
+        match how {
+            LeftAs::CancelledLast => pager_grant_unused(vmo, range, true),
+            LeftAs::Cancelled => {}
+            LeftAs::Ended => {
+                if r.is_ok() {
+                    pager_unused_if_ended(vmo, range, flags.0);
+                }
+            }
         }
     }
     r
@@ -482,13 +494,13 @@ fn pager_wait_grant_inner(
     (from, to): (u64, u64),
     (in_call, stops): (bool, bool),
     fault: bool,
-) -> Result<(), Status> {
+) -> (Result<(), Status>, LeftAs) {
     let Some(mut env) = KernelEnv::new() else {
-        return Err(Status::BadState);
+        return (Err(Status::BadState), LeftAs::Ended);
     };
     let mut mem = crate::vmofam::Session::local();
     let Some((pager, obj)) = ksys::pager::grant_object(&mut mem, vmo) else {
-        return Err(Status::PeerClosed);
+        return (Err(Status::PeerClosed), LeftAs::Ended);
     };
     let page = from / 4096;
     let pages = u32::try_from(to.saturating_sub(from).div_ceil(4096).max(1)).unwrap_or(u32::MAX);
@@ -510,9 +522,9 @@ fn pager_wait_grant_inner(
     node.set_fault(fault);
     match ksys::pager::grant_wait_begin(&env, &mut mem, &node, need, obj) {
         ksys::pager::Begin::Linked => {}
-        ksys::pager::Begin::Present => return Ok(()),
-        ksys::pager::Begin::Failed(s) => return Err(s),
-        ksys::pager::Begin::Closed => return Err(Status::BadState),
+        ksys::pager::Begin::Present => return (Ok(()), LeftAs::Ended),
+        ksys::pager::Begin::Failed(s) => return (Err(s), LeftAs::Ended),
+        ksys::pager::Begin::Closed => return (Err(Status::BadState), LeftAs::Ended),
     }
     // (the request goes on the channel before the thread sleeps: its reader must see it)
     ksys::pager::pager_flush_as(
@@ -526,7 +538,7 @@ fn pager_wait_grant_inner(
     );
     mem.end();
     sleep_for_grant(&node, in_call, stops);
-    pager_wait_leave(&env, obj, &node, in_call)
+    pager_wait_leave_as(&env, obj, &node, in_call)
 }
 
 /// Sleep until the node has a result, the process is ending, or (`in_call`) the thread is interrupted, or it is killed (`pager_wait_grant_as`); with no stop point unless `stops`. A frame of its own (KT13).
@@ -589,6 +601,17 @@ pub(crate) fn swap_slots_taken(vmo: kcore::aspace::VmoRef, range: (u64, u64)) {
     mem.end();
 }
 
+/// How a wait left the pager's list, as far as the notice of T394 is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeftAs {
+    /// The wait ended with a result (a grant, a refusal, the pager's death).
+    Ended,
+    /// The waiter gave up (killed, interrupted) and another waiter of its key is still linked.
+    Cancelled,
+    /// The waiter gave up and was the last of its key.
+    CancelledLast,
+}
+
 /// The exit of a pager wait: the node's result, or the node taken off its list; one whose pager's object is gone waits (with no lock) for the destroyer to
 /// store its result, which it does for every node of the body (the node must not leave this frame while it may be linked there).
 #[inline(never)]
@@ -598,20 +621,39 @@ fn pager_wait_leave(
     node: &WaitNode,
     in_call: bool,
 ) -> Result<(), Status> {
+    pager_wait_leave_as(env, obj, node, in_call).0
+}
+
+/// [`pager_wait_leave`], and how the node left (a grant wait's notice depends on it). A frame of its own (KT13).
+#[inline(never)]
+fn pager_wait_leave_as(
+    env: &KernelEnv,
+    obj: ObjId,
+    node: &WaitNode,
+    in_call: bool,
+) -> (Result<(), Status>, LeftAs) {
     loop {
         match ksys::pager::pager_wait_leave(env, obj, node) {
-            ksys::pager::Leave::Ended(o) => return o,
+            ksys::pager::Leave::Ended(o) => return (o, LeftAs::Ended),
             // a fault ignores `thread_interrupt` (the flag stays for the next blocking call); a call whose wait was abandoned because it was interrupted or
             // killed reports INTERRUPTED and takes the flag (a wait an ender answered first keeps it)
-            ksys::pager::Leave::Cancelled => {
+            l @ (ksys::pager::Leave::Cancelled | ksys::pager::Leave::CancelledLast) => {
                 let stopped = in_call
                     && (super::lifecycle::killed_now().is_some()
                         || super::lifecycle::take_interrupt());
-                return if stopped {
-                    Err(Status::Interrupted)
+                let how = if l == ksys::pager::Leave::CancelledLast {
+                    LeftAs::CancelledLast
                 } else {
-                    Ok(())
+                    LeftAs::Cancelled
                 };
+                return (
+                    if stopped {
+                        Err(Status::Interrupted)
+                    } else {
+                        Ok(())
+                    },
+                    how,
+                );
             }
             // (the destroyer stores the result of every node of the body and wakes its thread: no deadline)
             ksys::pager::Leave::Gone => {

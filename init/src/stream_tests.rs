@@ -7154,7 +7154,7 @@ pub fn a_mapped_store_killed_at_its_grant_tells_the_pager() -> Outcome {
     let (noff, _, nkind, nwho) = grant_request_at(ch)?;
     ensure_eq!(
         (noff, nkind, nwho),
-        (TD_PAGE, rt::abi::pager::GRANT, rt::abi::pager::UNUSED),
+        (TD_PAGE, rt::abi::pager::GRANT, rt::abi::pager::UNUSED_FAULT),
         "a killed store tells the pager its grant went unused"
     );
     fp_no_request(ch, "after the one notice")?;
@@ -7216,7 +7216,11 @@ pub fn a_system_call_interrupted_in_a_copy_into_a_mapped_file_tells_the_pager() 
     let (noff, _, nkind, nwho) = grant_request_at(ch)?;
     ensure_eq!(
         (noff, nkind, nwho),
-        (2 * TD_PAGE, rt::abi::pager::GRANT, rt::abi::pager::UNUSED),
+        (
+            2 * TD_PAGE,
+            rt::abi::pager::GRANT,
+            rt::abi::pager::UNUSED_FAULT
+        ),
         "an interrupted copy tells the pager its grant went unused"
     );
     fp_no_request(ch, "after the one notice")?;

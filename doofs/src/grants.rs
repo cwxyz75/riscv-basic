@@ -33,7 +33,7 @@ use fsfmt::Device;
 /// The most records a `MakeRoom` looks at (one `dirty` query each) when it arrives.
 pub const ARRIVAL_SCAN: usize = 256;
 
-/// The records one `promise` writes on the request path (a transaction each, with no yield between): the rest is the pass's, and the request is refused for the budget.
+/// The records the promises of **one request** write on the request path in all (a transaction each, with no yield between; both rounds of `promise` share the count, a failed write is not counted but its file is not tried again in the request): the rest is the pass's, and the request is refused for the budget. `settle` writes a few more of the request's own file.
 pub const PROMISE_WRITES: usize = 4;
 
 /// The most pages one request is granted (a write wanting more asks again for the rest).
@@ -183,8 +183,14 @@ pub struct Grants {
     plain: bool,
     /// The pages `[first, first + asked)` of the request being granted: a record of the writer's own file that meets them is not written for room (its writer is about to store there).
     window: (u64, u64),
-    /// How many records one `promise` writes (`PROMISE_WRITES`; a test sets it lower).
+    /// How many records the promises of one request write in all (`PROMISE_WRITES`; a test sets it lower).
     promise_writes: usize,
+    /// The records written for room by the request being granted (a failed write does not count).
+    req_writes: usize,
+    /// A fault was held because the request stopped at its bound with a record to write: a pass is wanted at once, not when the commit tick comes (it is cleared by `begin_pass`).
+    write_wanted: bool,
+    /// The set a waiting `MakeRoom` is to name from now on (the fresh grants that hold the room now), left by `serve_room` for `serve_queue`, which puts it in the request at the front.
+    renamed: Option<BTreeSet<u64>>,
     /// The last `promise` stopped at its bound with a record still to write: a refusal then is `BUDGET` (the pass writes it), never `NO_SPACE`.
     more_to_write: bool,
 
@@ -223,6 +229,9 @@ impl Grants {
             plain: false,
             window: (0, 0),
             promise_writes: PROMISE_WRITES,
+            req_writes: 0,
+            write_wanted: false,
+            renamed: None,
             more_to_write: false,
             took: 0,
             lazy: false,
@@ -301,6 +310,7 @@ impl Grants {
     /// At or over the budget: the server writes back at once.
     pub fn wants_writeback(&self) -> bool {
         (self.total >= self.budget && !self.lazy)
+            || self.write_wanted
             || self
                 .held
                 .iter()
@@ -331,26 +341,32 @@ impl Grants {
         }
     }
 
-    /// Does a fresh record (a grant its writer has not stored under) hold room? Any file's, the request's own too (a second writer of it). At most `ARRIVAL_SCAN` records are looked at.
-    fn fresh_held<P: Pages>(&self, p: &mut P) -> bool {
-        let mut looked = 0usize;
-        for n in self.order.values() {
-            let Some(recs) = self.files.get(n) else {
+    /// The ids of the fresh records (a grant its writer has not stored under) that hold room: any file's, the request's own too (a second writer of it). At most `ARRIVAL_SCAN` records that still hold are named, **and a record that
+    /// turns out to have a dirty page loses its mark here (it does not count towards the bound, and is not queried again)**; a record whose query fails is counted as holding (what is not known is not a full volume).
+    fn fresh_ids<P: Pages>(&mut self, p: &mut P) -> BTreeSet<u64> {
+        let mut out = BTreeSet::new();
+        let nodes: Vec<NodeId> = self.order.values().copied().collect();
+        for n in nodes {
+            let Some(recs) = self.files.get_mut(&n) else {
                 continue;
             };
-            for x in recs.iter().filter(|x| x.fresh > 0 && !x.revoked) {
-                if looked >= ARRIVAL_SCAN {
-                    return false;
+            for x in recs.iter_mut() {
+                if x.fresh == 0 || x.revoked {
+                    continue;
                 }
-                looked += 1;
-                if p.dirty(*n, x.first, x.pages)
-                    .is_ok_and(|l| l.runs.is_empty())
-                {
-                    return true;
+                // (only the records that are still holding count towards the bound: a stored one loses its mark here, once, and is not looked at again)
+                if out.len() >= ARRIVAL_SCAN {
+                    return out;
+                }
+                match p.dirty(n, x.first, x.pages) {
+                    Ok(l) if !l.runs.is_empty() => x.fresh = 0,
+                    _ => {
+                        out.insert(x.id);
+                    }
                 }
             }
         }
-        false
+        out
     }
 
     /// The pager looks at the end of the file (a query whose window reaches it re-arms the kernel's notice of the next page to go dirty: a store into a fresh record of a file that is dirty already is then told).
@@ -363,8 +379,10 @@ impl Grants {
         }
     }
 
-    /// The kernel says a grant of `length` bytes from `offset` of `node` went unused (`abi::pager::UNUSED`: the write that was woken by it ended without storing): the records that meet the range are
-    /// spares like any other from now on. The caller serves the queue again.
+    /// The kernel says a grant of `length` bytes from `offset` of `node` went unused (`abi::pager::UNUSED`: the write that was woken by it ended without storing, or the pages named were not all stored into: the
+    /// kernel's look says *dirty and not in transit*, not who stored): the records that meet the range are spares like any other from now on. **Nothing is dropped from the queue**: the notice names no
+    /// waiter, and a waiter that is still waiting for a held request would wait for ever. A store by another writer into the range un-freshens a record that writer is waiting to use: liveness only (the record is
+    /// taken back, and its writer asks again). The caller serves the queue again.
     pub fn unused(&mut self, node: NodeId, offset: u64, length: u64) {
         let (first, end) = (offset / PAGE, (offset + length).div_ceil(PAGE));
         if let Some(recs) = self.files.get_mut(&node) {
@@ -374,9 +392,15 @@ impl Grants {
                 }
             }
         }
-        // (a fault held for the range whose thread is gone: nobody is left to be granted it, and a grant made for it later would be a fresh record for nobody)
+    }
+
+    /// The kernel says the **last waiter of a key** (a fault's, or a kernel copy's into a mapped page) was abandoned (`abi::pager::UNUSED_FAULT`): as [`Grants::unused`], and the fault held for exactly that key
+    /// (the page `offset` names) is dropped: nobody waits for it, and a grant made for it would be a fresh record for nobody. A fault held for another page is not touched (its thread is waiting).
+    pub fn gone(&mut self, node: NodeId, offset: u64, length: u64) {
+        self.unused(node, offset, length);
+        let key = offset / PAGE;
         self.held.retain(|h| match h {
-            Held::Fault(h) => h.node != node || h.offset / PAGE < first || h.offset / PAGE >= end,
+            Held::Fault(h) => h.node != node || h.offset / PAGE != key,
             Held::Room(_) => true,
         });
     }
@@ -384,6 +408,7 @@ impl Grants {
     /// Begin a pass of the writeback: what failed in the last one is tried again.
     pub fn begin_pass(&mut self) {
         self.failed.clear();
+        self.write_wanted = false;
         // (what failed in the last pass is not the reason of this one's)
         self.last_failure = None;
         self.writing = !self.files.is_empty();
@@ -529,22 +554,21 @@ impl Grants {
         }
         // (the blocks promised to what is dirty are the volume's room too: write the oldest records back, one at a time, until a promise fits. What a transaction spends it takes from its own promise, and
         // the rest of it is free at once)
-        let mut writes = 0usize;
         // (two rounds: first the records that do not meet the pages the request is for; then, as the last resort before `NO_SPACE`, the requesting file's own records that do too, since the rest of what they
-        // hold is a grant the writer can ask for again: a shortage is `NO_SPACE` only when it would remain with every promise given back)
+        // hold is a grant the writer can ask for again: a shortage is `NO_SPACE` only when it would remain with every promise given back. **A file whose write failed is not tried again in the request**, in
+        // either round, and a failed write does not count against the bound: a failing disk is the pass's to report, and ends a `MakeRoom` with its error)
+        let mut failed_here: BTreeSet<NodeId> = BTreeSet::new();
         for last_resort in [false, true] {
             let mut tried = BTreeSet::new();
-            while let Some(node) = self
-                .order
-                .values()
-                .copied()
-                .find(|n| !tried.contains(n) && (!own_only || Some(*n) == self.keep))
-            {
+            while let Some(node) = self.order.values().copied().find(|n| {
+                !tried.contains(n)
+                    && !failed_here.contains(n)
+                    && (!own_only || Some(*n) == self.keep)
+            }) {
                 // (a file is looked at again after a record of it was written: its other records are the room too, and a request on a nearly full volume is met by records of a few pages each, which cost the volume
                 // nearly what a run does; the file is tried for good when it has no record to write, or the write failed)
                 tried.insert(node);
-                // (T394: only a record with a dirty page is written, never one a writer was granted and has stored nothing under (fresh), nor a spare: the first record of the file is not taken as it comes. For the file
-                // the request is for, only a record every page of which is dirty, since its writeback takes back no grant the writer is waiting to use)
+                // (T394: only a record with a dirty page is written, never one a writer was granted and has stored nothing under (fresh), nor a spare: the first record of the file is not taken as it comes)
                 let own = Some(node) == self.keep;
                 let window = self.window;
                 let at = self.files.get(&node).and_then(|recs| {
@@ -564,20 +588,22 @@ impl Grants {
                     })
                 });
                 let Some(i) = at else { continue };
-                if writes >= self.promise_writes {
-                    // (the bound: the rest is written by the pass, which yields between records; the request is refused for the budget, and asks `MakeRoom`)
+                if self.req_writes >= self.promise_writes {
+                    // (the bound, of the whole request: the rest is written by the pass, which yields between records; the request is refused for the budget, and asks `MakeRoom`)
                     self.more_to_write = true;
                     break;
                 }
-                writes += 1;
                 if let Some(recs) = self.files.get_mut(&node) {
                     recs.swap(0, i);
                 }
                 if let Step::Done(..) = self.write_record(p, cache, fs, node, wall) {
+                    self.req_writes += 1;
                     if let Ok(r) = fs.reserve_pages(pages) {
                         return Some(r);
                     }
                     tried.remove(&node);
+                } else {
+                    failed_here.insert(node);
                 }
             }
         }
@@ -853,6 +879,7 @@ impl Grants {
     ) -> Answer {
         self.window = (first, first.saturating_add(asked));
         self.more_to_write = false;
+        self.req_writes = 0;
         // (a taken-back record of the file whose window the grant meets is written first)
         if let Err(st) = self.settle(p, cache, fs, wall, node, first, want) {
             self.stats.refused_space += 1;
@@ -889,12 +916,16 @@ impl Grants {
         if made.is_empty() {
             // (the shortage is another writer's fresh grant, which no path takes back: not a full volume. A stream write is refused for the budget and asks `MakeRoom`, which waits for it; a fault, which
             // cannot wait here, is refused as it was)
-            if self.fresh_held(p) || self.more_to_write {
+            if !self.fresh_ids(p).is_empty() || self.more_to_write {
                 if self.by_fault {
                     // (a fault is held, never refused: it is served again when the writer stores, the kernel says the grant went unused, or the file closes)
                     let held_here = self.held.iter().any(
                         |h| matches!(h, Held::Fault(h) if h.node == node && h.offset / PAGE == first),
                     );
+                    if self.more_to_write {
+                        // (held for a record the request had no more writes for: a pass is wanted now, not when the commit tick comes, which under `LAZY_WRITEBACK` is never)
+                        self.write_wanted = true;
+                    }
                     if !held_here {
                         self.held.push_back(Held::Fault(FaultHeld {
                             node,
@@ -1027,7 +1058,15 @@ impl Grants {
                             result: result.map(|allowed| (allowed, written)),
                         });
                     }
-                    None => break,
+                    None => {
+                        // (a room that named the fresh grants that hold the room now, in place: it keeps its place in the queue and its arrival's count of bytes written)
+                        if let Some(set) = self.renamed.take() {
+                            if let Some(Held::Room(front)) = self.held.front_mut() {
+                                front.pending = set;
+                            }
+                        }
+                        break;
+                    }
                 },
             }
         }
@@ -1199,15 +1238,35 @@ impl Grants {
                 // (refused for space while records it named are still to be written: what they free is waited for, the pass is running; at its end the refusal stands)
                 Answer::Refused(st) if st == status::NO_SPACE && left && !idle => None,
                 // (the room is short of a fresh grant of another writer, which nothing takes back: it waits for that writer, and is looked at again when the writer stores, or the kernel says the grant went unused, or the file closes)
-                Answer::Refused(st) if st == status::BUDGET && (left || self.more_to_write) => None,
-                // (the records it named are gone and what holds the room now is a fresh grant made after it arrived, which it does not wait for: it is answered with nothing allowed, and the writer asks again, with
-                // a new arrival to name what holds the room now; a refusal would fail a writer whose neighbour is about to store)
-                Answer::Refused(st) if st == status::BUDGET => Some(Ok(0)),
+                Answer::Refused(st)
+                    if st == status::BUDGET && (left || (self.more_to_write && !idle)) =>
+                {
+                    None
+                }
+                // (the records it named are gone and what holds the room now is a fresh grant made after it arrived, or one the arrival's scan did not reach: **the room names them now, in place, and waits
+                // for them** (never an answer of nothing allowed: the writer that was told so would fail, `Room::after`), as it did at its arrival. With no fresh grant to name and a record the bound of the request
+                // left unwritten at the end of the pass, the pass's own error ends it)
+                Answer::Refused(st) if st == status::BUDGET => {
+                    let holders = self.fresh_ids(p);
+                    if holders.is_empty() {
+                        Some(Err(self.failure()))
+                    } else {
+                        self.renamed = Some(holders);
+                        None
+                    }
+                }
                 Answer::Refused(st) => Some(Err(RoomError::Status(st))),
                 Answer::Held => None,
             }
         } else if !left {
-            Some(Ok(0))
+            // (the limit is reached and no record it named is left: a fresh grant that holds the limit is waited for, named now; with none the writer is told nothing was allowed)
+            let holders = self.fresh_ids(p);
+            if holders.is_empty() {
+                Some(Ok(0))
+            } else {
+                self.renamed = Some(holders);
+                None
+            }
         } else if idle && dirty_left {
             Some(Err(self.failure()))
         } else {

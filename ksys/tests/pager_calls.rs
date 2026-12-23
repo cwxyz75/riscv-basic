@@ -156,7 +156,7 @@ impl W {
         let n = self.nodes.remove(&tid)?;
         match pager_wait_leave(&self.env, self.pobj, &n) {
             Leave::Ended(o) => Some(o),
-            Leave::Cancelled => None,
+            Leave::Cancelled | Leave::CancelledLast => None,
             Leave::Gone => n.result(),
         }
     }
@@ -2067,7 +2067,7 @@ fn the_unused_notice_follows_a_grant_whose_first_page_was_not_stored_into_and_no
     let vr = w.vmos.vr(pv);
     let send = |w: &mut W, range: (u64, u64)| {
         let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
-        ksys::pager::grant_unused(&mut w.env, &mut mem, vr, range)
+        ksys::pager::grant_unused(&mut w.env, &mut mem, vr, range, false)
     };
     // (nothing stored: told, once, with the key and the range)
     assert!(send(&mut w, (0, 2 * 4096)));
@@ -2151,17 +2151,85 @@ fn the_unused_notice_names_the_first_unstored_page_of_a_range_of_hundreds() {
     }
     let sent = {
         let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
-        ksys::pager::grant_unused(&mut w.env, &mut mem, vr, (0, 200 * 4096))
+        ksys::pager::grant_unused(&mut w.env, &mut mem, vr, (0, 200 * 4096), false)
     };
-    assert!(sent, "the last 50 pages were not stored into");
+    assert!(
+        sent,
+        "the pages past the first 64 are told whatever lies beyond (the notice only un-freshens)"
+    );
     assert_eq!(
         w.requests(),
         vec![[
             5,
-            150 * 4096,
-            50 * 4096,
+            64 * 4096,
+            136 * 4096,
             abi::pager::GRANT,
             abi::pager::UNUSED
+        ]]
+    );
+}
+
+/// T394 (round 4, S3a): the stored pages need not be a prefix. A writer stored pages 0..80 of a range 0..170 and another writer 100..150: the notice is for everything after the first 64 pages (the first 64 all
+/// stored), where a search for a boundary would have converged on page 150 and left an unstored record in 80..100 fresh for ever. Naming stored pages is harmless (the notice only un-freshens).
+/// And the notice of an abandoned fault's wait (`by_fault`) is sent as it is: the key (the first page of the wait) untouched, `UNUSED_FAULT`, whatever the pages hold.
+#[test]
+fn the_unused_notice_after_a_stored_prefix_is_told_from_page_64_whatever_lies_beyond_and_a_fault_notice_carries_its_key(
+) {
+    use kcore::aspace::Access;
+    use kcore::pagetable::Perms;
+    let mut w = world();
+    let (_src, sh) = w.source(170, 7);
+    let (pv, vh) = w.pager_vmo(5, 170);
+    w.supply(vh, 0, 170 * 4096, sh, 0).unwrap();
+    let vr = w.vmos.vr(pv);
+    let user_rw = Perms {
+        user: true,
+        ..Perms::RW
+    };
+    {
+        let a = w.us.shared.procs.get(&1).unwrap().aspace.held_mut();
+        a.map_region(&mut w.vmos, 0x50_0000, 170, vr, 0, user_rw)
+            .unwrap();
+        for page in (0..80u64).chain(100..150) {
+            a.handle_fault(
+                &mut w.mm,
+                &mut w.vmos,
+                &mut w.jobs,
+                0x50_0000 + page * 4096,
+                Access::Write,
+            )
+            .unwrap();
+        }
+    }
+    let sent = {
+        let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        ksys::pager::grant_unused(&mut w.env, &mut mem, vr, (0, 170 * 4096), false)
+    };
+    assert!(sent);
+    assert_eq!(
+        w.requests(),
+        vec![[
+            5,
+            64 * 4096,
+            106 * 4096,
+            abi::pager::GRANT,
+            abi::pager::UNUSED
+        ]]
+    );
+    // (a fault's wait on page 10, which is stored into: the notice is not looked at, and names the key)
+    let sent = {
+        let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        ksys::pager::grant_unused(&mut w.env, &mut mem, vr, (10 * 4096, 11 * 4096), true)
+    };
+    assert!(sent);
+    assert_eq!(
+        w.requests(),
+        vec![[
+            5,
+            10 * 4096,
+            4096,
+            abi::pager::GRANT,
+            abi::pager::UNUSED_FAULT
         ]]
     );
 }

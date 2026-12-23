@@ -48260,7 +48260,8 @@ fn a_granted_writer_that_is_killed_does_not_hold_up_the_second_writer() -> Outco
     let Some(mut rig) = DiskRig::start("fsdkill")? else {
         return Ok(());
     };
-    let (p, mut root, fj) = rig.fsd(&["DIRTY_PAGES=64", "LAZY_WRITEBACK=1"])?;
+    let (p, mut root, fj) =
+        rig.fsd(&["DIRTY_PAGES=64", "LAZY_WRITEBACK=1", "GRANT_COUNT_EXIT=1"])?;
     let a = root
         .open(b"gone", pfl::CREATE, prt::READ | prt::WRITE)
         .map_err(|e| msg_e(e, line!()))?;
@@ -48347,7 +48348,12 @@ fn a_granted_writer_that_is_killed_does_not_hold_up_the_second_writer() -> Outco
     a.close();
     sys::handle_close(mine);
     root.close();
-    rig.fsd_gone(p, fj)?;
+    // (the count of GRANT requests `fsd` answered: the second writer's 300 pages are at least 5 requests of 64 pages, and the dead writer's request, written before it was killed and answered after, is one more: with 5 or fewer, the request was never on `fsd`'s side and the test proved nothing)
+    let requests = rig.fsd_gone_counting(p, fj)?;
+    ensure!(
+        requests >= 6,
+        "fsd answered {requests} GRANT requests: the dead writer's was not among them"
+    );
     rig.finish()
 }
 

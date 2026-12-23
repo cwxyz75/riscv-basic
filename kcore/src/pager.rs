@@ -906,7 +906,7 @@ pub fn link<W: Waiters + ?Sized>(w: &mut W, id: usize) -> bool {
 
 /// Take the linked waiter `id` off the index (no result stored). A request its entry carried (unsent, or sending: a flusher is writing it) passes to the
 /// next waiter of its page, if one; with none, an unsent request is forgotten (nobody needs the page), and a sending one is the flusher's to finish.
-fn unlink<W: Waiters + ?Sized>(w: &mut W, id: usize) {
+fn unlink<W: Waiters + ?Sized>(w: &mut W, id: usize) -> bool {
     w.head_mut().waiters = w.head().waiters.saturating_sub(1);
     let pr = w.prio(id);
     if !cfg!(feature = "fault-prio-max-ever") {
@@ -922,7 +922,7 @@ fn unlink<W: Waiters + ?Sized>(w: &mut W, id: usize) {
         w.set(n, Field::RingPrev, p);
         reset(w, id);
         w.mark_linked(id, false);
-        return;
+        return false;
     }
     let req = w.get(id, Field::Req);
     if n != id {
@@ -950,11 +950,14 @@ fn unlink<W: Waiters + ?Sized>(w: &mut W, id: usize) {
     }
     reset(w, id);
     w.mark_linked(id, false);
+    // (the entry's own leave: `n != id` is a ring with others in it, `n == id` was the last waiter of the key)
+    n == id
 }
 
-/// The waiter `id` gives up (killed or interrupted): it leaves, and a request it carried passes to the next waiter of its page, if one. O(log n).
-pub fn cancel<W: Waiters + ?Sized>(w: &mut W, id: usize) {
-    unlink(w, id);
+/// The waiter `id` gives up (killed or interrupted): it leaves, and a request it carried passes to the next waiter of its page, if one. O(log n). `true` when it was the **last waiter of its key** (no
+/// other waiter of `(vmo, page)` is linked: T394, the notice that a fault's wait ended is posted only then).
+pub fn cancel<W: Waiters + ?Sized>(w: &mut W, id: usize) -> bool {
+    unlink(w, id)
 }
 
 /// The flusher's claim: the first request not written ([`REQ_UNSENT`]) becomes [`REQ_SENDING`], and the pager's claim is taken; the request's `(vmo, page)`

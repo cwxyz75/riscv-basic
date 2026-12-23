@@ -1118,6 +1118,8 @@ pub enum Leave {
     /// The node was taken off the list by its owner: the wait is abandoned (killed or interrupted); a request it carried passed to the next waiter of its
     /// page.
     Cancelled,
+    /// [`Leave::Cancelled`], and no other waiter of the same key (the first page of its wait) is linked: nobody is left waiting for the pager's answer to that request (T394).
+    CancelledLast,
     /// The pager's object is gone (its body is on its way to its destruction, which ends every node it holds): the waiter waits for its result, and must
     /// not let its frame go before (its node may still be linked in that body).
     Gone,
@@ -1134,10 +1136,15 @@ pub fn pager_wait_leave<E: Env + ?Sized>(env: &E, obj: ObjId, node: &WaitNode) -
             return Leave::Ended(o);
         }
         // (not on the index, and no result: never linked; not reached by the kernel, which leaves only after a link)
+        let mut last = false;
         env.list(&mut p.waiters, &mut |w| {
-            let _ = w.remove_own(node);
+            last = w.remove_own_last(node).unwrap_or(false);
         });
-        Leave::Cancelled
+        if last {
+            Leave::CancelledLast
+        } else {
+            Leave::Cancelled
+        }
     });
     match r {
         Some(l) => l,
@@ -2638,38 +2645,34 @@ pub fn grant_object<M: PhysMem>(
     Some((u32::try_from(p).ok()?, obj?))
 }
 
-/// The notice that a grant went unused (T394, `abi::pager::UNUSED`): a stream write that waited for the grant of the range `(from, to)` ended (a kill, an interrupt, any end that is not a refusal) and the grant's
-/// pages were not all stored into (`Vmos::page_dirty`, looked at here: an exact check, not a count of bytes; the notice names the range from the first page that was not stored into). One GRANT request with the fifth word 2 and the range, written to the pager's request channel as a dirty
-/// notice is: the pager's `OBJ` is let go (the look at `alive` and the channel is a closure of its own), and the write takes the channel's own lock only. It waits for nothing and is never queued: a full
+/// The notice that a grant went unused (T394, `abi::pager::UNUSED`, `UNUSED_FAULT`): a stream write that waited for the grant of the range `(from, to)` ended (a kill, an interrupt, any end that is not a refusal) and the
+/// grant's pages were not all stored into (`Vmos::page_dirty`: *dirty and not in transit*, which does not say who stored). One GRANT request with the fifth word `UNUSED` and the range, written to the pager's request
+/// channel as a dirty notice is: the pager's `OBJ` is let go (the look at `alive` and the channel is a closure of its own), and the write takes the channel's own lock only. It waits for nothing and is never queued: a full
 /// channel or a dead pager drops it, and the server then keeps the grant until the file closes. The channel's order puts it after the request it answers. `true` when it was written. A frame of its own (KT13).
+///
+/// **The range** is found by looking at the first 64 pages one by one: the notice names the range from the first of them that was not stored into; when all 64 were, the range is told from the page after them
+/// whatever lies beyond (a store by another writer, anywhere, is not read as a store under this grant: the notice only un-freshens, it takes nothing from anyone, so naming stored pages is harmless); a range of 64
+/// pages or fewer that was stored into whole is no notice. **`by_fault`** (`UNUSED_FAULT`): the wait was a fault's, or a kernel copy's into a mapped page, **abandoned** (killed, or interrupted) with no waiter left on its key; the
+/// notice is sent as it is, with the key (`from`) untrimmed and no look at the pages, and the pager also drops the request it holds for that key (and no other).
 #[inline(never)]
 pub fn grant_unused<M: PhysMem, E: Env + ?Sized>(
     env: &mut E,
     mem: &mut dyn MemAccess<M>,
     vmo: kcore::aspace::VmoRef,
     (from, to): (u64, u64),
+    by_fault: bool,
 ) -> bool {
-    // (the stored pages are a prefix of the range, a write goes in order: the notice is for the rest of it, from the first page that was not stored into, found by a look at the first 64 pages one by one and then a halving search whose steps are the pages looked
-    // at, however long the range is; a range that was stored into whole is no notice. The search is exact for a prefix and, if another writer dirtied pages beyond it, it names some boundary of the range:
-    // the notice is liveness only, it un-freshes a record, it takes nothing from anyone)
     let (g, first) = {
         let fam = mem.fam(vmo);
         let end = to.div_ceil(4096);
-        let (mut lo, mut hi) = (from / 4096, end);
-        // (the first 64 pages one by one, so that a range whose first page was not stored into is told from it, whatever was stored after it; then the halving)
-        let near = lo.saturating_add(64).min(hi);
-        while lo < near && fam.vmos.page_dirty(vmo.id, lo) {
-            lo = lo.saturating_add(1);
-        }
-        if lo < near {
-            hi = lo;
-        }
-        while lo < hi {
-            let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
-            if fam.vmos.page_dirty(vmo.id, mid) {
-                lo = mid.saturating_add(1);
-            } else {
-                hi = mid;
+        let mut lo = from / 4096;
+        if !by_fault {
+            let near = lo.saturating_add(64).min(end);
+            while lo < near && fam.vmos.page_dirty(vmo.id, lo) {
+                lo = lo.saturating_add(1);
+            }
+            if lo >= end {
+                lo = end;
             }
         }
         (fam.vmos.granter_of(vmo.id), lo)
@@ -2678,7 +2681,11 @@ pub fn grant_unused<M: PhysMem, E: Env + ?Sized>(
     if first >= to.div_ceil(4096) {
         return false;
     }
-    let from = from.max(first.saturating_mul(4096));
+    let from = if by_fault {
+        from
+    } else {
+        from.max(first.saturating_mul(4096))
+    };
     let Some((_, key, Some(obj))) = g else {
         return false;
     };
@@ -2688,7 +2695,11 @@ pub fn grant_unused<M: PhysMem, E: Env + ?Sized>(
         from,
         to.saturating_sub(from),
         abi::pager::GRANT,
-        abi::pager::UNUSED,
+        if by_fault {
+            abi::pager::UNUSED_FAULT
+        } else {
+            abi::pager::UNUSED
+        },
     ]);
     end.is_some_and(|e| env.write(e, &msg).is_ok())
 }

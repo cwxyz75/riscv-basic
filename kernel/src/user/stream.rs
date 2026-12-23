@@ -873,7 +873,7 @@ fn write_call(
 #[inline(never)]
 fn grant_unused_after(st: ipc::StreamObj, woken: &mut Option<(u64, u64)>) {
     if let Some(range) = woken.take() {
-        super::pagers::pager_grant_unused(st.vmo, range);
+        super::pagers::pager_grant_unused(st.vmo, range, false);
     }
 }
 

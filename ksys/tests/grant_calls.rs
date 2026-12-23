@@ -756,7 +756,7 @@ fn an_ordinary_file_vmos_server_is_told_nothing_of_an_unused_grant() {
     let vmo = w.vmos.vr(id);
     let sent = {
         let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
-        grant_unused(&mut w.env, &mut mem, vmo, (0, PAGE))
+        grant_unused(&mut w.env, &mut mem, vmo, (0, PAGE), false)
     };
     assert!(!sent);
     assert!(w.requests().is_empty(), "no notice");

@@ -2601,6 +2601,12 @@ fn two_writers_of_500_pages_on_a_small_volume_are_never_refused_for_space() {
                             "seed {seed}: a room call ended with {:?}",
                             d.result
                         );
+                        // (the writer's library goes on only while bytes were allowed or written back, `Room::after`: an answer of (0, 0) fails the write with the budget's refusal)
+                        assert!(
+                            matches!(d.result, Ok((a, w)) if a > 0 || w > 0),
+                            "seed {seed}: a room call was answered with nothing allowed and nothing written: {:?}",
+                            d.result
+                        );
                         *r = None;
                     }
                 }
@@ -2650,6 +2656,35 @@ fn two_writers_of_500_pages_on_a_small_volume_are_never_refused_for_space() {
     }
 }
 
+/// T394 (round 4, B1): a range notice (`UNUSED`: a stream write that ended) drops **no** held request, and a fault notice (`UNUSED_FAULT`) drops the one held for exactly its key and no other: the other faults'
+/// threads are still waiting and must be granted when the room is there (scenario 1: another file's write interrupted; scenario 2: a notice for a key beside the held one).
+#[test]
+fn a_notice_drops_only_the_fault_held_for_its_own_key_and_the_live_waiter_is_granted() {
+    let mut f = fs(1536);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(10_000));
+    let a = open_file(&mut c, &mut k, &mut f, "a");
+    let w = open_file(&mut c, &mut k, &mut f, "w");
+    assert!(matches!(
+        g.request(&mut k, &mut c, &mut f, 0, a, 0, 256 * PAGE, false),
+        Answer::Granted(_)
+    ));
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, 0, w, 5 * PAGE, PAGE, true),
+        Answer::Held
+    );
+    // (scenario 1: a stream write of the same file, waiting 0..16, is interrupted: a range notice over the held page)
+    g.unused(w, 0, 16 * PAGE);
+    assert_eq!(g.held(), 1, "a range notice drops no held request");
+    // (scenario 2: the last waiter of another key of the file is gone: its notice names that key)
+    g.gone(w, 6 * PAGE, PAGE);
+    assert_eq!(g.held(), 1, "a notice for another key drops nothing");
+    // (the writer that held the room is told to have gone: the live waiter is granted)
+    g.unused(a, 0, 256 * PAGE);
+    g.serve_held(&mut k, &mut c, &mut f, 0);
+    assert_eq!(g.held(), 0);
+    assert!(k.granted(w) > 0, "the thread that still waits is granted");
+}
+
 /// T394 (the review, B1a): a fault held in the server whose thread is gone (the kernel's notice for it follows its request) is dropped: no grant is made for it later, which would be a fresh record for nobody.
 #[test]
 fn a_held_fault_whose_thread_is_gone_is_dropped_by_the_notice_and_never_granted() {
@@ -2666,8 +2701,8 @@ fn a_held_fault_whose_thread_is_gone_is_dropped_by_the_notice_and_never_granted(
         Answer::Held
     );
     assert_eq!(g.held(), 1);
-    // (the faulting thread is killed: the notice names the page the fault asked for)
-    g.unused(w, 5 * PAGE, PAGE);
+    // (the faulting thread is killed and it was the last waiter of its key: the notice names the key the fault asked for)
+    g.gone(w, 5 * PAGE, PAGE);
     assert_eq!(g.held(), 0, "the held fault is dropped");
     g.unused(a, 0, 256 * PAGE);
     g.serve_held(&mut k, &mut c, &mut f, 0);
@@ -2678,11 +2713,12 @@ fn a_held_fault_whose_thread_is_gone_is_dropped_by_the_notice_and_never_granted(
     );
 }
 
-/// T394 (B1, a scenario in which the post-arrival rule decides): the shortage is of blocks, not of the limit. Writers hold the volume's room in fresh grants until one is refused (it asks for room and names
-/// those records); every grant goes unused (the notices); before the room is looked at again other writers are granted what the volume has (fresh records made after the room arrived). The room is answered at
-/// once (nothing allowed, the writer asks again) and does not stay parked on them.
+/// T394 (B1 and round 4, B2): the shortage is of blocks, not of the limit. Writers hold the volume's room in fresh grants until one is refused (it asks for room and names those records); every grant goes unused
+/// (the notices); before the room is looked at again other writers are granted what the volume has (fresh records made after the room arrived). **The room names the records that hold the room now, in place, and
+/// keeps waiting for them: it is never answered with nothing allowed** (the client would fail a live writer on that answer). When those go unused too, it is granted.
 #[test]
-fn a_room_whose_named_record_is_gone_is_answered_while_a_later_fresh_grant_holds_the_room() {
+fn a_room_whose_named_record_is_gone_names_the_fresh_grants_that_hold_the_room_now_and_waits_for_them(
+) {
     let mut f = fs(800);
     let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
     let first: Vec<NodeId> = (0..12)
@@ -2718,21 +2754,33 @@ fn a_room_whose_named_record_is_gone_is_answered_while_a_later_fresh_grant_holds
     for n in &held {
         g.unused(*n, 0, 64 * PAGE);
     }
-    let mut made = 0;
+    let mut made = Vec::new();
     for n in &later {
         if matches!(
             g.request(&mut k, &mut c, &mut f, 0, *n, 0, 64 * PAGE, false),
             Answer::Granted(_)
         ) {
-            made += 1;
+            made.push(*n);
         }
     }
-    assert!(made > 0, "no later grant was made");
+    assert!(!made.is_empty(), "no later grant was made");
     g.serve_held(&mut k, &mut c, &mut f, 0);
     assert_eq!(
         g.rooms(),
-        0,
-        "the room does not wait for the grants made after it arrived"
+        1,
+        "the room waits for the grants that hold it now, and is not answered with nothing allowed"
+    );
+    assert!(g.take_done().is_empty());
+    for n in &made {
+        g.unused(*n, 0, 64 * PAGE);
+    }
+    g.serve_held(&mut k, &mut c, &mut f, 0);
+    assert_eq!(g.rooms(), 0, "and is served when they go");
+    let done = g.take_done();
+    assert!(
+        matches!(done[..], [ref d] if matches!(d.result, Ok((n, _)) if n > 0)),
+        "{:?}",
+        done.iter().map(|d| d.result).collect::<Vec<_>>()
     );
 }
 
@@ -2837,6 +2885,96 @@ fn a_writers_own_partly_stored_record_in_the_asked_pages_is_written_as_the_last_
         }
     }
     assert!(bad.is_empty(), "refused for space at {bad:?}");
+}
+
+/// A volume whose writes all fail for a file of more than a page (the quota of the file system's memory stands for a disk that refuses what is written back): `blocks` of room, as `fs`.
+fn failing_fs(blocks: u64) -> Fs<MemDevice> {
+    let mut d = MemDevice::new(blocks);
+    mkfs(&mut d, [9; 16], "cache").unwrap();
+    Fs::open(
+        mount(d).unwrap(),
+        Limits {
+            max_bytes: PAGE as usize,
+            ..limits()
+        },
+    )
+    .unwrap()
+}
+
+/// T394 (round 4, S1): a failing disk does not park a `MakeRoom` for ever. Three files hold dirty pages that cannot be written; a fourth writer is refused, asks for room and names them; the request's own writes
+/// (a failed write is not counted against the bound, and a file whose write failed is not tried again in it) and the pass's both fail; the room ends with the disk's error when the pass has nothing more to try.
+#[test]
+fn a_failing_disk_ends_a_room_with_its_error_and_does_not_park_it_for_ever() {
+    let mut f = failing_fs(700);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    let files: Vec<NodeId> = (0..3)
+        .map(|i| open_file(&mut c, &mut k, &mut f, &format!("d{i}")))
+        .collect();
+    let w = open_file(&mut c, &mut k, &mut f, "w");
+    let page = vec![1u8; PAGE as usize];
+    for n in &files {
+        // (each stores what it was granted, so that its record cannot be written: a file of more than a page is refused)
+        let Answer::Granted(got) = g.request(&mut k, &mut c, &mut f, 0, *n, 0, 20 * PAGE, false)
+        else {
+            panic!("a grant was expected")
+        };
+        for i in 0..got.min(20) {
+            assert!(k.write(*n, i * PAGE, &page));
+        }
+    }
+    let a = g.request(&mut k, &mut c, &mut f, 0, w, 0, 40 * PAGE, false);
+    assert!(
+        !matches!(a, Answer::Granted(_)),
+        "the volume is short and nothing can be written: {a:?}"
+    );
+    g.make_room(
+        &mut k,
+        &mut c,
+        &mut f,
+        0,
+        1,
+        w,
+        (Some(0), 40 * PAGE),
+        Why::Budget,
+    );
+    for _ in 0..3 {
+        let _ = pass(&mut g, &mut k, &mut c, &mut f);
+        g.serve_held(&mut k, &mut c, &mut f, 0);
+    }
+    assert_eq!(g.rooms(), 0, "the room is not parked for ever");
+    let done = g.take_done();
+    assert!(
+        matches!(&done[..], [d] if d.result.is_err()),
+        "it ends with the disk's error: {:?}",
+        done.iter().map(|d| d.result).collect::<Vec<_>>()
+    );
+}
+
+/// T394 (round 4, S2): a fault held because its request stopped at its bound (a record is left to write) wants a pass **now**: under the test setting that stops the commit tick's pass (`LAZY_WRITEBACK`) nothing
+/// else would start one, and the fault would wait for ever.
+#[test]
+fn a_fault_held_for_a_record_the_bound_left_unwritten_wants_a_pass() {
+    let page = vec![1u8; PAGE as usize];
+    let mut f = fs(400);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(10_000));
+    g.set_lazy(true);
+    let x = open_file(&mut c, &mut k, &mut f, "x");
+    let w = open_file(&mut c, &mut k, &mut f, "w");
+    let Answer::Granted(n) = g.request(&mut k, &mut c, &mut f, 0, x, 0, 30 * PAGE, false) else {
+        panic!("a grant was expected")
+    };
+    for i in 0..n.min(30) {
+        assert!(k.write(x, i * PAGE, &page));
+    }
+    g.set_promise_writes(0);
+    assert!(!g.wants_writeback());
+    let a = g.request(&mut k, &mut c, &mut f, 0, w, 100 * PAGE, 30 * PAGE, true);
+    assert_eq!(
+        a,
+        Answer::Held,
+        "the fault is held: a record is left to write"
+    );
+    assert!(g.wants_writeback(), "and a pass is wanted at once");
 }
 
 /// T394 (the review, S2): a request writes at most `promise_writes` records on its own path (a transaction each, no yield), and when it stops at that with records left it is refused for the budget, never `NO_SPACE`:
