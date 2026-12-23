@@ -361,6 +361,34 @@ fn the_revoke_of_a_trapped_file_reads_a_length_and_answers_the_bytes_taken_back(
     );
 }
 
+/// T394 (ABI 38.0): `pager_revoke`'s word 4 is the flags word. `REVOKE_IDLE` makes the revoke idle-only: a file with a stream-write call that has asked for leave answers `SHOULD_WAIT` and keeps its grants; once the call has
+/// ended the same revoke takes them. Any other bit is INVALID_ARGS.
+#[test]
+fn the_idle_only_flag_of_pager_revoke_answers_should_wait_while_a_call_has_asked_and_other_bits_are_refused(
+) {
+    let mut w = world();
+    let (id, vh) = w.trapped(300);
+    w.grant_step(vh, 0, 8 * PAGE).unwrap();
+    let idle = |w: &mut W, vh: u64| {
+        let a = [w.pager, vh, 0, 100 * PAGE, abi::pager::REVOKE_IDLE, 0];
+        w.call(|c, m| pager_revoke_in(c, m, a))
+    };
+    assert!(w.vmos.ask_begin(id));
+    assert_eq!(idle(&mut w, vh), Err(Status::ShouldWait));
+    assert_eq!(w.vmos.granted_pages(id), 8, "a busy answer takes nothing");
+    assert!(w.vmos.ask_end(id), "the call that ends owes the notice");
+    assert_eq!(idle(&mut w, vh), Ok(8 * PAGE));
+    assert_eq!(w.vmos.granted_pages(id), 0);
+    for bad in [2u64, 3, 1 << 63] {
+        let a = [w.pager, vh, 0, PAGE, bad, 0];
+        assert_eq!(
+            w.call(|c, m| pager_revoke_in(c, m, a)),
+            Err(Status::InvalidArgs),
+            "word 4 = {bad}"
+        );
+    }
+}
+
 #[test]
 fn another_pager_s_trapped_file_is_refused() {
     let mut w = world();

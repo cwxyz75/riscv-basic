@@ -9,7 +9,7 @@
 //! a File over the VMO that `fsd` keeps (a read lender and a write lender, made at the first open of their kind and kept while a connection is counted at them), from which the client makes its
 //! stream in its own job (`rt::fs`, libc); `GETVMO` answers a duplicate too. The file's bytes go through the streams: `READ` and `WRITE` of a file are NOT_SUPPORTED (an append is the stream's `APPEND` flag). `fsd` supplies each page of the file's blocks when a client first touches it and never touches a page of its own VMOs that may be absent. The
 //! cache has no cap and no count of files of its own (IOL3, OD410): the pages are charged to the job that dirtied them (WRITER_PAYS) or to `fsd`'s, and the job's limit, `memd`'s trims and the
-//! kernel's reclaim of clean pager pages bound it. (`CACHE_PAGES=<n>`, `DIRTY_PAGES=<n>` and `LAZY_WRITEBACK=1` are test settings: a cap, the dirty budget in pages, and no write-back started by the budget or the clock alone, so that a test meets the budget at the start of a call.) The logic is `doofs::cache` and `doofs::grants`; this file is the kernel half (`Kernel`) and the wiring.
+//! kernel's reclaim of clean pager pages bound it. (`CACHE_PAGES=<n>`, `DIRTY_PAGES=<n>` and `LAZY_WRITEBACK=1` and `GRANT_COUNT_EXIT=1` are test settings: a cap, the dirty budget in pages, no write-back started by the budget or the clock alone, so that a test meets the budget at the start of a call, and the exit code being the count of GRANT requests answered.) The logic is `doofs::cache` and `doofs::grants`; this file is the kernel half (`Kernel`) and the wiring.
 //!
 //! **Leave to dirty pages and writeback (STR10).** No page goes dirty unless `fsd` granted it, and **the blocks are promised before the grant** (`Fs::reserve_pages`: a full disk is `NO_SPACE`
 //! at the write, never after it). A request for leave (GRANT) is served by `doofs::grants`: `max(asked, 64 pages)` in records of at most 64 pages, one promise each; spare grants come back first
@@ -341,6 +341,20 @@ impl Pages for Kernel {
         .map(|r| r.a1 as u64)
     }
 
+    fn revoke_idle(
+        &mut self,
+        node: NodeId,
+        page: u64,
+        count: u64,
+    ) -> Result<Option<u64>, PagerError> {
+        let vmo = self.vmo(node)?;
+        let r = sys::pager_revoke_idle(self.pager, vmo, page * PAGE, count * PAGE);
+        if r.status == Status::ShouldWait.code() {
+            return Ok(None);
+        }
+        kcall(r).map(|r| Some(r.a1 as u64))
+    }
+
     fn fail_grant(&mut self, node: NodeId, page: u64, count: u64, status: i32) {
         if let Some(&vmo) = self.vmos.get(&node) {
             let _ = sys::pager_fail_grant(self.pager, vmo, page * PAGE, count * PAGE, status);
@@ -606,6 +620,7 @@ impl Service for Fsd {
                 // (a commit waits for the disk: a reply kept back goes first)
                 self.srv.link.flush();
                 self.srv.backend.sync_all();
+                self.srv.backend.serve_rooms();
             }
         }
         let v = &mut self.srv.backend;
@@ -757,8 +772,10 @@ impl Volume {
     }
 
     /// Serve the requests the kernel has written on the pager's channel (a bounded batch per wake-up, so that the connections are not starved): a page nobody supplied (READ) and leave to dirty
-    /// pages (GRANT). The notice that a page went dirty (WRITEBACK) says nothing the grants did not: every dirty page was granted, and a grant has a record.
+    /// pages (GRANT). The notice that a page went dirty (WRITEBACK) says nothing the grants did not (every dirty page was granted, and a grant has a record), but a `MakeRoom` that waits for a grant nothing was stored under looks again at it.
     fn page_requests(&mut self) {
+        // (whatever the requests were, the rooms that wait are looked at once when the batch is done: a "look again" notice the kernel could not write is not what a room waits for, T394)
+        let mut woke = false;
         for _ in 0..16 {
             let mut b = [0u8; rt::abi::pager::REQUEST_BYTES];
             let r = sys::channel_read(
@@ -771,13 +788,33 @@ impl Volume {
             if r.status != 0 || r.a1 as usize != b.len() {
                 break;
             }
+            woke = true;
             let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
             let (node, offset, len, kind, who) = (w(0), w(1), w(2), w(3), w(4));
             if kind == rt::abi::pager::READ {
                 self.page_in(node, offset / PAGE, len / PAGE, 0);
+            } else if kind == rt::abi::pager::GRANT && who == rt::abi::pager::UNUSED {
+                // (the "look again" notice, not a request (T394, the pull rule): a file that was busy to the idle-only revoke is idle now, or the notice is late or twice: a room that waits looks again)
+                self.serve_rooms();
             } else if kind == rt::abi::pager::GRANT {
                 self.grant_request(node, offset, len, who == 1);
+            } else if kind == rt::abi::pager::WRITEBACK {
+                // (a page went dirty: a `MakeRoom` that waited for a grant nothing was stored under looks again, T394)
+                self.serve_rooms();
             }
+        }
+        if woke {
+            self.serve_rooms();
+        }
+    }
+
+    /// Look again at the `MakeRoom` requests that wait (a grant was answered, a page went dirty, a file went), and start a pass if one of them now waits for a record.
+    fn serve_rooms(&mut self) {
+        let wall = self.wall();
+        self.grants
+            .serve_held(&mut self.kernel, &mut self.cache, &mut self.fs, wall);
+        if self.grants.wants_writeback() && !self.pass {
+            self.begin_pass();
         }
     }
 
@@ -794,7 +831,7 @@ impl Volume {
             return;
         }
         let wall = self.wall();
-        match self.grants.request(
+        let answer = self.grants.request(
             &mut self.kernel,
             &mut self.cache,
             &mut self.fs,
@@ -803,15 +840,14 @@ impl Volume {
             offset,
             length,
             fault,
-        ) {
+        );
+        match answer {
             Answer::Granted(_) => {
                 self.changed();
             }
             Answer::Refused(_) | Answer::Held => {}
         }
-        if self.grants.wants_writeback() && !self.pass {
-            self.begin_pass();
-        }
+        self.serve_rooms();
     }
 
     /// Start a writeback pass: each turn of the loop writes one record, the oldest first.
@@ -1032,6 +1068,7 @@ impl Volume {
         }
         self.failing.remove(&node);
         self.grants.forget(&mut self.fs, node);
+        self.serve_rooms();
         if let Some(ls) = self.kernel.lenders.remove(&node) {
             for write in [false, true] {
                 if let Some(&h) = ls.handle(write) {
@@ -1578,7 +1615,8 @@ impl FileBackend for Volume {
         }
         // (answered at once if nothing was waiting or room was there; else the reply is kept)
         let mut mine = None;
-        for d in self.grants.take_done() {
+        let dones = self.grants.take_done();
+        for d in dones {
             if d.tag == tag {
                 mine = Some(d);
             } else {
@@ -1962,5 +2000,9 @@ pub fn app_main() -> i32 {
     let code = service::run(&mut server);
     // the last client has gone: leave the volume committed (the pages stored through mappings first)
     let _ = server.srv.backend.sync_all();
+    // (`GRANT_COUNT_EXIT=1`, a test setting: the exit code is the number of GRANT requests this server answered, which a test reads to bound them; a notice of an unused grant is not one)
+    if env.var(b"GRANT_COUNT_EXIT") == Some(&b"1"[..]) && code == 0 {
+        return i32::try_from(server.srv.backend.grants.stats().requests).unwrap_or(i32::MAX);
+    }
     code
 }

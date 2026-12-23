@@ -25000,7 +25000,7 @@ extern "C" fn pg_server(_arg: usize) -> ! {
             continue;
         }
         let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
-        let (key, off, len, kind) = (w(0), w(1), w(2), w(3));
+        let (key, off, len, kind, who) = (w(0), w(1), w(2), w(3), w(4));
         // (T317: a request of kind WRITEBACK says the VMO has dirty pages; the server notes it and serves nothing)
         if key == PG_KEY && kind == rt::abi::pager::WRITEBACK {
             PG_NOTICE_OFF.store(off, Ordering::SeqCst);
@@ -25009,7 +25009,7 @@ extern "C" fn pg_server(_arg: usize) -> ! {
             continue;
         }
         // (STR22: every pager's VMO is a file whose pages go dirty only with a grant: this server allows each write it is asked for)
-        if key == PG_KEY && kind == rt::abi::pager::GRANT {
+        if key == PG_KEY && rt::abi::pager::asks_for_grant(kind, who) {
             let g = sys::pager_grant(
                 PG_PAGER.load(Ordering::SeqCst),
                 PG_VMO.load(Ordering::SeqCst),
@@ -25175,6 +25175,22 @@ fn pager_request_within(ch: u64, ticks: u64) -> Result<(u64, u64, u64, u64), Det
     ensure_eq!(r.a1, 40, "40 bytes");
     let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
     Ok((w(0), w(1), w(2), w(3)))
+}
+
+/// [`pager_request`] for a pager that answers grants: `None` for the look-again notice (`UNUSED`: a GRANT request that asks nothing), which the caller skips.
+fn pager_request_asking(ch: u64) -> Result<Option<(u64, u64, u64, u64)>, Detail> {
+    let r = sys::object_wait(ch, sig::READABLE, sys::clock_get() + 1000);
+    ensure_eq!(r.status, 0, "a request arrives");
+    let mut b = [0u8; 40];
+    ok(
+        sys::channel_read(ch, b.as_mut_ptr(), 40, core::ptr::null_mut(), 0),
+        "read the request",
+    )?;
+    let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+    if w(3) == rt::abi::pager::GRANT && !rt::abi::pager::asks_for_grant(w(3), w(4)) {
+        return Ok(None);
+    }
+    Ok(Some((w(0), w(1), w(2), w(3))))
 }
 
 /// Start a child (`launch(110)`) that reads page 3 of `v` (a copy of the handle is sent to it).
@@ -47246,6 +47262,17 @@ impl DiskRig {
     }
 
     /// `fsd` has gone (it ends once its last connection is closed): let go of it and of its job.
+    /// [`DiskRig::fsd_gone`] for an `fsd` started with `GRANT_COUNT_EXIT=1`: the number of GRANT requests it answered (its exit code).
+    fn fsd_gone_counting(&mut self, p: u64, fj: u64) -> Result<u64, Detail> {
+        wait_ended(p, 5000)?;
+        let n = sys::process_exit_code(p).a1 as i64;
+        self.servers.done(p);
+        sys::handle_close(p);
+        sys::handle_close(fj);
+        ensure!(n >= 0, "fsd's exit code is a count ({n})");
+        Ok(n as u64)
+    }
+
     fn fsd_gone(&mut self, p: u64, fj: u64) -> Outcome {
         wait_ended(p, 5000)?;
         self.servers.done(p);
@@ -48202,6 +48229,240 @@ fn a_write_larger_than_the_dirty_budget_is_written_whole() -> Outcome {
 /// stored without room being asked for: the refusal is certain by the arithmetic, whatever the timing. (An earlier form, two writers of 100 pages at once, saw no refusal in one of two full four-hart runs; at 200
 /// pages each two writers waited for grants that the other's request took back, and neither finished, T394: this test has one writer.)
 const FAST_BYTES: usize = 300 * 4096 + 9;
+
+static TWO_CH: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static TWO_ST: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static TWO_STATUS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static TWO_DONE: AtomicU64 = AtomicU64::new(0);
+/// Pages each of the two writers writes (the test sets it).
+static TWO_PAGES: AtomicU64 = AtomicU64::new(200);
+fn two_bytes() -> usize {
+    TWO_PAGES.load(Ordering::SeqCst) as usize * 4096 + 9
+}
+
+extern "C" fn two_writer(i: usize) -> ! {
+    let mut f = Fs::with_stream(
+        TWO_CH[i].load(Ordering::SeqCst),
+        TWO_ST[i].load(Ordering::SeqCst),
+    );
+    let r = f.write_all(0, &fsd_pattern(two_bytes()));
+    TWO_STATUS[i].store(
+        r.err().map_or(0, |e| e.status() as i64 as u64),
+        Ordering::SeqCst,
+    );
+    TWO_DONE.fetch_add(1, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// T394: **two writers at once, each of a file of 200 pages, through a limit of 128 pages, both finish** (a deadline of 60 s, never an unbounded wait; and the GRANT requests `fsd` answers are bounded, `GRANT_COUNT_EXIT`: a take-back ping-pong makes thousands, the figure here is a few per piece). With `LAZY_WRITEBACK` nothing is written back until
+/// a writer asks for room, so each request finds the limit reached while the other holds grants it has not yet stored a page under: neither may be left waiting for a grant that the other's request took back.
+fn two_writers_over_the_limit_both_finish() -> Outcome {
+    two_writers("fsdtwo", 200, false)
+}
+
+/// T394 (the pull rule): **both requests are queued before `fsd` answers either.** `fsd` is suspended while both writers (200 pages each, through a limit of 128) ask for leave, so each of the two requests is answered
+/// with the other writer's call in progress: the server's idle-only revoke is busy for the other's file (the kernel counts a call from its first request to its return), nothing is taken from under a writer, and
+/// both finish within the same bound of GRANT requests. (The base took the first writer's unspent grant for the second's request and the second's for the first's re-ask.)
+fn two_writers_asking_together_over_the_limit_both_finish() -> Outcome {
+    two_writers("fsdtwoq", 200, true)
+}
+
+/// T394: the same with files of 300 pages each (together 2.4 of the 6 MiB of the volume: the file system needs about half as much again for its journal and its metadata, so the promises for the grants
+/// of a writer's grants and the other's request for room meet the end of the volume). Neither is refused for space while the other's records can still be written or given back, and
+/// the refusal is the budget. 500 pages each was refused for space once in about eight runs at four harts before the last resort in `promise` (STR10) and has not been re-measured since.
+fn two_writers_over_the_limit_and_the_volume_both_finish() -> Outcome {
+    two_writers("fsdtwov", 300, false)
+}
+
+/// T394 (the pull rule): **a writer that was asking and is gone does not hold the others up.** With a limit of 128 pages (`DIRTY_PAGES=64`) a child writes 128 pages in one call to a file of `fsd`, while `fsd` is
+/// suspended: the call asks for leave of the whole 128 pages and waits for the answer. This process kills it there, and lets `fsd` run: `fsd` finds the request (it was written first) and grants it, two records of
+/// 64 pages, the whole limit, to a writer that is gone; the kernel uncounted the call at its exit, so the file is idle and the pager takes the grants back (the idle-only `pager_revoke`). Only then can the second
+/// writer, a file of 300 pages written here in a thread (a deadline of 30 s, never an unbounded wait), be given room (mutation-checked: a kernel that does not uncount a call at its exit makes this test fail at the
+/// deadline). The second file is whole.
+fn a_granted_writer_that_is_killed_does_not_hold_up_the_second_writer() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdkill")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&["DIRTY_PAGES=64", "LAZY_WRITEBACK=1"])?;
+    let a = root
+        .open(b"gone", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let b = root
+        .open(b"stays", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    let n = 128 * 4096u64;
+    let (child, mine) = launch(89)?;
+    child_ready(child, mine)?;
+    let hs = [ok(
+        sys::handle_duplicate(a.stream, Rights::SAME.0),
+        "dup the stream",
+    )?
+    .a1 as u64];
+    let mut msg = [0u8; 9];
+    msg[0] = b'B';
+    msg[1..9].copy_from_slice(&n.to_le_bytes());
+    // (`fsd` stands still while the writer asks: its request waits in the pager's channel, and the kernel's notice will follow it there)
+    ensure_eq!(
+        st(sys::process_suspend(p)),
+        Some(S::Ok),
+        "suspend the file server"
+    );
+    ensure_eq!(
+        st(sys::channel_write(mine, msg.as_ptr(), 9, hs.as_ptr(), 1)),
+        Some(S::Ok),
+        "give the child its file and its buffer"
+    );
+    // (the child's call asks for leave and waits: it cannot end, nothing answers. It has got there when its CPU time stops moving, as `started_and_blocked` has it: it wrote its request, then slept)
+    {
+        let (mut last, mut steady) = (0u64, 0u32);
+        for _ in 0..400 {
+            nap(5)?;
+            let now = sys::process_cpu_ns(child).a1 as u64;
+            if now > 0 && now == last {
+                steady += 1;
+                if steady >= 4 {
+                    break;
+                }
+            } else {
+                steady = 0;
+            }
+            last = now;
+        }
+        ensure!(steady >= 4, "the child never went to sleep in its call");
+    }
+    ensure_eq!(
+        st(sys::process_kill(child, -5)),
+        Some(S::Ok),
+        "kill the writer"
+    );
+    wait_ended(child, 2000)?;
+    ensure_eq!(
+        st(sys::process_resume(p)),
+        Some(S::Ok),
+        "let the file server run"
+    );
+    // (the second writer)
+    TWO_PAGES.store(300, Ordering::SeqCst);
+    TWO_DONE.store(0, Ordering::SeqCst);
+    TWO_CH[0].store(b.ch, Ordering::SeqCst);
+    TWO_ST[0].store(b.stream, Ordering::SeqCst);
+    let t = new_thread(two_writer, 0)?;
+    let t0 = sys::clock_get();
+    while TWO_DONE.load(Ordering::SeqCst) < 1 && sys::clock_get() < t0 + 30_000 {
+        rt::io::nap(10);
+    }
+    ensure_eq!(
+        TWO_DONE.load(Ordering::SeqCst),
+        1,
+        "the second writer finished: the dead writer's grant was given back"
+    );
+    sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000);
+    sys::handle_close(t);
+    ensure_eq!(TWO_STATUS[0].load(Ordering::SeqCst), 0, "its status");
+    let mut b = b;
+    ensure_eq!(b.sync(), Ok(()), "written back");
+    ensure_eq!(
+        plain(b.read_all()),
+        Ok(fsd_pattern(two_bytes())),
+        "the second file is whole"
+    );
+    b.close();
+    a.close();
+    sys::handle_close(mine);
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
+fn two_writers(label: &str, pages: u64, queued: bool) -> Outcome {
+    TWO_PAGES.store(pages, Ordering::SeqCst);
+    let Some(mut rig) = DiskRig::start(label)? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) =
+        rig.fsd(&["DIRTY_PAGES=64", "LAZY_WRITEBACK=1", "GRANT_COUNT_EXIT=1"])?;
+    let mut files = Vec::new();
+    for (i, name) in [&b"two0"[..], b"two1"].iter().enumerate() {
+        let f = root
+            .open(name, pfl::CREATE, prt::READ | prt::WRITE)
+            .map_err(|e| msg_e(e, line!()))?;
+        TWO_CH[i].store(f.ch, Ordering::SeqCst);
+        TWO_ST[i].store(f.stream, Ordering::SeqCst);
+        files.push(f);
+    }
+    TWO_DONE.store(0, Ordering::SeqCst);
+    let before = rt::fs::room_stats();
+    let mut threads = Vec::new();
+    if queued {
+        // (`fsd` stands still while both writers ask: both requests are in its channel before it answers one)
+        ensure_eq!(
+            st(sys::process_suspend(p)),
+            Some(S::Ok),
+            "suspend the file server"
+        );
+    }
+    for i in 0..2 {
+        threads.push(new_thread(two_writer, i)?);
+    }
+    if queued {
+        nap(400)?;
+        ensure_eq!(
+            st(sys::process_resume(p)),
+            Some(S::Ok),
+            "let the file server run"
+        );
+    }
+    let t0 = sys::clock_get();
+    while TWO_DONE.load(Ordering::SeqCst) < 2 && sys::clock_get() < t0 + 60_000 {
+        rt::io::nap(10);
+    }
+    let (after, took) = (rt::fs::room_stats(), sys::clock_get() - t0);
+    let done = TWO_DONE.load(Ordering::SeqCst);
+    let line = format!(
+        "two writers: {took} ms, {done} done, {} refusals for the budget, {} requests for room, {} ms waited in them\n",
+        after.budget_refusals - before.budget_refusals,
+        after.asked - before.asked,
+        after.waited_ms - before.waited_ms
+    );
+    sys::debug_write(line.as_bytes());
+    println!("{line}");
+    if done == 2 {
+        for t in threads {
+            sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000);
+            sys::handle_close(t);
+        }
+    }
+    ensure_eq!(done, 2, "both writers finished");
+    // (the requests are bounded by the pages written, not by a race: each piece is refused at most once and asks room once)
+    let asked = (after.budget_refusals - before.budget_refusals) + (after.asked - before.asked);
+    ensure!(
+        asked <= 2 * pages,
+        "{asked} requests for {pages} pages each: a ping-pong"
+    );
+    for st in &TWO_STATUS {
+        ensure_eq!(st.load(Ordering::SeqCst), 0, "a writer's status");
+    }
+    for f in &mut files {
+        ensure_eq!(f.sync(), Ok(()), "written back");
+        ensure_eq!(
+            plain(f.read_all()),
+            Ok(fsd_pattern(two_bytes())),
+            "the file is whole"
+        );
+    }
+    for f in files {
+        f.close();
+    }
+    root.close();
+    let requests = rig.fsd_gone_counting(p, fj)?;
+    sys::debug_write(format!("two writers: fsd answered {requests} GRANT requests\n").as_bytes());
+    // (each 64 KiB piece of each writer asks at most a few times: the bound is far under what a ping-pong makes)
+    ensure!(
+        requests <= 2 * pages,
+        "fsd answered {requests} GRANT requests for two writers of {pages} pages: a ping-pong"
+    );
+    rig.finish()
+}
 
 /// STR10 (OD451, CONCURRENCY rule 4): **a write never waits for room: the wait is in `MakeRoom`.** A writer faster than the disk (a file of 300 pages in pieces of 64 KiB, through a limit of 128 pages, with no
 /// write-back of its own): the server grants what fits, the budget refuses the next piece, and the writer asks for room and finishes. The counters of the file library (`rt::fs::room_stats`) say that the budget
@@ -72633,6 +72894,22 @@ pub fn app_main() -> i32 {
         (
             "a_fast_writer_waits_for_the_disk_and_finishes",
             a_fast_writer_waits_for_the_disk_and_finishes,
+        ),
+        (
+            "two_writers_over_the_limit_both_finish",
+            two_writers_over_the_limit_both_finish,
+        ),
+        (
+            "a_granted_writer_that_is_killed_does_not_hold_up_the_second_writer",
+            a_granted_writer_that_is_killed_does_not_hold_up_the_second_writer,
+        ),
+        (
+            "two_writers_over_the_limit_and_the_volume_both_finish",
+            two_writers_over_the_limit_and_the_volume_both_finish,
+        ),
+        (
+            "two_writers_asking_together_over_the_limit_both_finish",
+            two_writers_asking_together_over_the_limit_both_finish,
         ),
         (
             "a_mapped_store_on_a_full_disk_is_sigbus",

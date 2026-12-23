@@ -98,6 +98,21 @@ pub fn app_main() -> i32 {
                 rt::sys::channel_write(rt::BOOTSTRAP, answer.as_ptr(), 4, core::ptr::null(), 0);
             }
         }
+        89 => {
+            // T394: a writer of one call. It says it is ready; the message `B` and eight bytes (a length) carries one handle, a file's stream; it writes the length from a buffer of its own heap to offset 0 of the
+            // stream in one call: the call asks the server for leave and waits for the grant (the server may be stopped), so a kill finds it there.
+            rt::sys::channel_write(rt::BOOTSTRAP, b"r".as_ptr(), 1, core::ptr::null(), 0);
+            rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::READABLE, u64::MAX);
+            let (mut msg, mut got) = ([0u8; 9], [0u64; 1]);
+            let r = rt::sys::channel_read(rt::BOOTSTRAP, msg.as_mut_ptr(), 9, got.as_mut_ptr(), 1);
+            if r.status != 0 || r.a2 != 1 || msg[0] != b'B' {
+                return -1;
+            }
+            let n = u64::from_le_bytes(msg[1..9].try_into().unwrap_or([0; 8])) as usize;
+            let buf = alloc::vec![0x5au8; n];
+            let r = rt::sys::stream_xfer(got[0], true, buf.as_ptr() as *mut u8, n, 0);
+            return r.status;
+        }
         88 => {
             // STR10: a writer of a file that a file server serves, in a job with a limit of its own: it says it is ready; the first message (`F`) carries the file's connection and its stream, which it
             // keeps as an `Fs`; each `W` and eight bytes (little-endian) is a length, written from offset 0 in pieces of 64 KiB with the file library's `write_all` (which asks the server to
@@ -122,12 +137,13 @@ pub fn app_main() -> i32 {
                 }
                 if msg[0] == b'W' && r.a1 == 9 {
                     let n = u64::from_le_bytes(msg[1..9].try_into().unwrap_or([0; 8])) as usize;
+                    let start = 0usize;
                     let t0 = rt::sys::clock_get();
                     let mut buf = alloc::vec![0u8; 64 * 1024];
-                    let mut off = 0usize;
+                    let mut off = start;
                     let mut status = 0i32;
-                    while off < n {
-                        let k = (n - off).min(buf.len());
+                    while off < start + n {
+                        let k = (start + n - off).min(buf.len());
                         for (j, b) in buf[..k].iter_mut().enumerate() {
                             let i = off + j;
                             *b = (i * 13 + i / 251) as u8;

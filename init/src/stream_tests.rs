@@ -6182,7 +6182,9 @@ pub fn a_large_append_among_many_small_ones_finishes() -> Outcome {
     while (0..4).any(|i| S26_DONE[i].load(Ordering::SeqCst) == 0) {
         ensure!(sys::clock_get() < deadline, "the writers finish");
         if request_waiting(ch, 50) {
-            let (_, off, len, kind) = pager_request(ch)?;
+            let Some((_, off, len, kind)) = pager_request_asking(ch)? else {
+                continue;
+            };
             ensure_eq!(kind, rt::abi::pager::GRANT, "only grants are asked");
             // (a server that grants what is asked and a step more: `pager_grant` never covers a gap, so from the limit or below it)
             let at = off.min(vmo_info(v)?.limit);
@@ -6529,6 +6531,10 @@ pub fn a_grant_taken_back_while_a_write_waits_for_pages_is_asked_as_a_write_and_
         )?;
         let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
         if w(3) == rt::abi::pager::GRANT {
+            // (a notice asks nothing: skipped)
+            if !rt::abi::pager::asks_for_grant(w(3), w(4)) {
+                continue;
+            }
             word = Some((w(1), w(2), w(4)));
             break;
         }

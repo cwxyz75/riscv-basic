@@ -67,6 +67,15 @@ pub struct Kernel {
     pub begins: u64,
     pub fails: u64,
     pub revokes: u64,
+    /// Files with a stream-write call that has asked for leave and not returned (T394, the pull rule: `ask_begin`, `ask_end`).
+    pub asking: BTreeSet<NodeId>,
+    /// Files an idle-only revoke was refused for: the call that ends last owes the pager a "look again" notice.
+    pub idle_wanted: BTreeSet<NodeId>,
+    /// Busy answers given, and grants taken back from a file with a call in progress (what the pull rule keeps at 0).
+    pub busy_answers: u64,
+    pub taken_while_asking: u64,
+    /// A mutant: the idle-only revoke ignores the calls in progress (what the push design did).
+    pub ignore_busy: bool,
     /// The next writeback's `read_page` fails.
     pub refuse_reads: bool,
 }
@@ -138,6 +147,15 @@ impl Kernel {
     }
     pub fn granted(&self, node: NodeId) -> usize {
         self.vmos[&node].granted.len()
+    }
+    /// A stream-write call of `node` asks for leave (the kernel's `ask_begin`).
+    pub fn ask_begin(&mut self, node: NodeId) {
+        self.asking.insert(node);
+    }
+    /// The call returns (`ask_end`): `true` if the pager is owed the notice (an idle-only revoke was refused meanwhile).
+    pub fn ask_end(&mut self, node: NodeId) -> bool {
+        self.asking.remove(&node);
+        self.idle_wanted.remove(&node)
     }
 }
 
@@ -306,7 +324,24 @@ impl Pages for Kernel {
         for p in page..page + count {
             n += u64::from(v.granted.remove(&p));
         }
+        // (a grant taken from a file with a call in progress, by any path: what the pull rule keeps at 0 in this schedule)
+        if n > 0 && self.asking.contains(&node) {
+            self.taken_while_asking += 1;
+        }
         Ok(n * PAGE)
+    }
+    fn revoke_idle(
+        &mut self,
+        node: NodeId,
+        page: u64,
+        count: u64,
+    ) -> Result<Option<u64>, PagerError> {
+        if self.asking.contains(&node) && !self.ignore_busy {
+            self.idle_wanted.insert(node);
+            self.busy_answers += 1;
+            return Ok(None);
+        }
+        self.revoke(node, page, count).map(Some)
     }
     fn fail_grant(&mut self, node: NodeId, page: u64, count: u64, status: i32) {
         self.grant_failures.push((node, page, count, status));
@@ -2255,4 +2290,502 @@ fn a_writer_that_asks_for_room_and_never_writes_pins_nothing() {
         app_write(&mut g, &mut k, &mut c, &mut f, b, p * PAGE, &page).unwrap();
     }
     assert!(k.granted(a) < granted_a, "a's spare grants were taken back");
+}
+
+/// One writer of the pull rule's schedule test: a state machine of stream-write calls of `CALL_PAGES` pages (look, ask, store), as the kernel does them: a call that lacks leave **counts itself** before its first request
+/// (`Kernel::ask_begin`) and uncounts itself when it returns (`ask_end`: every exit, a refusal included).
+struct Wr {
+    node: NodeId,
+    total: u64,
+    pos: u64,
+    call_end: u64,
+    claimed: bool,
+    state: WState,
+    asked: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WState {
+    Run,
+    Posted,
+    Room(u64),
+}
+
+const CALL_PAGES: u64 = 128;
+
+/// The outcome of one run of the schedule: the rounds it took, and the figures the schedule is judged by.
+struct Disc {
+    rounds: u64,
+    finished: bool,
+    requests: u64,
+    taken_while_asking: u64,
+    busy_answers: u64,
+    asks: u64,
+}
+
+/// The schedule: **fsd answers every queued request before any writer runs**, then the writers run round-robin. Two writers of `total` pages each, in calls of 128 pages, over a limit of 128 pages: the first writer's
+/// grant is a whole limit, which the second's request meets before the first has stored a byte under it. `ignore_busy` is the mutant (the idle-only revoke takes from a file with a call in progress: what a server that
+/// takes back any spare does). A room's answer of nothing allowed and nothing written is a failure of the live writer (`Room::after`).
+fn two_writers_pull_schedule(total: u64, ignore_busy: bool, max_rounds: u64) -> Disc {
+    let mut f = fs(3000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    k.ignore_busy = ignore_busy;
+    let page = vec![5u8; PAGE as usize];
+    let mut wr: Vec<Wr> = ["a", "b"]
+        .iter()
+        .map(|n| Wr {
+            node: open_file(&mut c, &mut k, &mut f, n),
+            total,
+            pos: 0,
+            call_end: 0,
+            claimed: false,
+            state: WState::Run,
+            asked: 0,
+        })
+        .collect();
+    let mut tag = 0u64;
+    let mut rounds = 0;
+    while rounds < max_rounds && wr.iter().any(|w| w.pos < w.total) {
+        rounds += 1;
+        // (the writers run, one step each: store what is granted, or ask)
+        let mut queue: Vec<usize> = Vec::new();
+        let mut notice = false;
+        for (i, w) in wr.iter_mut().enumerate() {
+            if w.state != WState::Run || w.pos >= w.total {
+                continue;
+            }
+            if w.call_end <= w.pos {
+                w.call_end = (w.pos + CALL_PAGES).min(w.total);
+            }
+            while w.pos < w.call_end && k.write(w.node, w.pos * PAGE, &page) {
+                w.pos += 1;
+            }
+            if w.pos == w.call_end {
+                // (the call returns)
+                if w.claimed {
+                    notice |= k.ask_end(w.node);
+                    w.claimed = false;
+                }
+            } else {
+                if !w.claimed {
+                    k.ask_begin(w.node);
+                    w.claimed = true;
+                }
+                w.state = WState::Posted;
+                queue.push(i);
+            }
+        }
+        // (the server: the notice, every queued request, a step of the pass, the queue served, the rooms' answers)
+        if notice {
+            g.serve_held(&mut k, &mut c, &mut f, 0);
+        }
+        for i in queue {
+            let w = &mut wr[i];
+            w.asked += 1;
+            let rest = (w.call_end - w.pos) * PAGE;
+            match g.request(&mut k, &mut c, &mut f, 0, w.node, w.pos * PAGE, rest, false) {
+                Answer::Granted(_) => w.state = WState::Run,
+                Answer::Refused(st) if st == status::BUDGET => {
+                    // (a refusal ends the call: it uncounts itself; the library asks for room)
+                    if w.claimed {
+                        notice |= k.ask_end(w.node);
+                        w.claimed = false;
+                    }
+                    tag += 1;
+                    w.state = WState::Room(tag);
+                    g.make_room(
+                        &mut k,
+                        &mut c,
+                        &mut f,
+                        0,
+                        tag,
+                        w.node,
+                        (Some(w.pos * PAGE), rest),
+                        Why::Budget,
+                    );
+                }
+                other => panic!("writer {i} at page {} was answered {other:?}", w.pos),
+            }
+        }
+        if notice {
+            g.serve_held(&mut k, &mut c, &mut f, 0);
+        }
+        let _ = pass(&mut g, &mut k, &mut c, &mut f);
+        g.serve_held(&mut k, &mut c, &mut f, 0);
+        for d in g.take_done() {
+            for w in wr.iter_mut() {
+                if w.state == WState::Room(d.tag) {
+                    assert!(
+                        matches!(d.result, Ok((a, wb)) if a > 0 || wb > 0),
+                        "a room ended with {:?}: the live writer would fail",
+                        d.result
+                    );
+                    w.state = WState::Run;
+                    w.call_end = w.pos;
+                }
+            }
+        }
+    }
+    Disc {
+        rounds,
+        finished: wr.iter().all(|w| w.pos >= w.total),
+        requests: wr.iter().map(|w| w.asked).sum(),
+        taken_while_asking: k.taken_while_asking,
+        busy_answers: k.busy_answers,
+        asks: g.stats().requests,
+    }
+}
+
+/// T394 (the pull rule): **a regression test of the server's busy handling (`take_spares`, a room's rescan), not the acceptance check: it passes on the server of the base (19 requests against the bound of 40), because the fake kernel does not model the claim's effect on the base's own request pattern; the suite's two-writer tests are the acceptance check.** Under the schedule where the server answers every queued request before any writer runs, two writers over the limit both finish within a small bound of rounds and of
+/// requests, and **nothing is taken back from a file with a call in progress** (the idle-only revoke answered busy at least once, so the schedule does meet the case). The mutant, an idle-only revoke that ignores the
+/// calls in progress (what the push design's server, and the base's, did: any spare is taken), takes a grant from under the writer it was made for: the figure that must stay 0 is not 0, and the writers ask more.
+#[test]
+fn two_writers_over_the_limit_finish_in_a_bounded_number_of_requests_and_no_grant_is_taken_from_a_call_in_progress(
+) {
+    let good = two_writers_pull_schedule(512, false, 400);
+    assert!(good.finished, "both writers finish: {} rounds", good.rounds);
+    assert_eq!(
+        good.taken_while_asking, 0,
+        "nothing taken from a call in progress"
+    );
+    assert!(good.busy_answers > 0, "the schedule met a busy file");
+    // (a request for each record that a writer's call needs, a few more for the refusals: bounded by the pages, with room to spare)
+    assert!(
+        good.requests <= 4 * 512 / CALL_PAGES * 2 + 8,
+        "{} requests for 2 x 512 pages",
+        good.requests
+    );
+    let mutant = two_writers_pull_schedule(512, true, 400);
+    assert!(
+        mutant.taken_while_asking > 0,
+        "the mutant takes a grant from a call that was about to use it"
+    );
+    assert!(
+        !mutant.finished || mutant.requests > good.requests,
+        "the mutant asks more or never finishes: {} against {} requests",
+        mutant.requests,
+        good.requests
+    );
+    let _ = good.asks;
+}
+
+/// A volume whose writes all fail for a file of more than a page (the quota of the file system's memory stands for a disk that refuses what is written back): `blocks` of room, as `fs`.
+fn failing_fs(blocks: u64) -> Fs<MemDevice> {
+    let mut d = MemDevice::new(blocks);
+    mkfs(&mut d, [9; 16], "cache").unwrap();
+    Fs::open(
+        mount(d).unwrap(),
+        Limits {
+            max_bytes: PAGE as usize,
+            ..limits()
+        },
+    )
+    .unwrap()
+}
+
+/// T394 (round 4, S1): a failing disk does not park a `MakeRoom` for ever. Three files hold dirty pages that cannot be written; a fourth writer is refused, asks for room and names them; the request's own writes
+/// (a failed write is not counted against the bound, and a file whose write failed is not tried again in it) and the pass's both fail; the room ends with the disk's error when the pass has nothing more to try.
+#[test]
+fn a_failing_disk_ends_a_room_with_its_error_and_does_not_park_it_for_ever() {
+    let mut f = failing_fs(700);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    let files: Vec<NodeId> = (0..3)
+        .map(|i| open_file(&mut c, &mut k, &mut f, &format!("d{i}")))
+        .collect();
+    let w = open_file(&mut c, &mut k, &mut f, "w");
+    let page = vec![1u8; PAGE as usize];
+    for n in &files {
+        // (each stores what it was granted, so that its record cannot be written: a file of more than a page is refused)
+        let Answer::Granted(got) = g.request(&mut k, &mut c, &mut f, 0, *n, 0, 20 * PAGE, false)
+        else {
+            panic!("a grant was expected")
+        };
+        for i in 0..got.min(20) {
+            assert!(k.write(*n, i * PAGE, &page));
+        }
+    }
+    let a = g.request(&mut k, &mut c, &mut f, 0, w, 0, 40 * PAGE, false);
+    assert!(
+        !matches!(a, Answer::Granted(_)),
+        "the volume is short and nothing can be written: {a:?}"
+    );
+    g.make_room(
+        &mut k,
+        &mut c,
+        &mut f,
+        0,
+        1,
+        w,
+        (Some(0), 40 * PAGE),
+        Why::Budget,
+    );
+    for _ in 0..3 {
+        let _ = pass(&mut g, &mut k, &mut c, &mut f);
+        g.serve_held(&mut k, &mut c, &mut f, 0);
+    }
+    assert_eq!(g.rooms(), 0, "the room is not parked for ever");
+    let done = g.take_done();
+    assert!(
+        matches!(&done[..], [d] if d.result.is_err()),
+        "it ends with the disk's error: {:?}",
+        done.iter().map(|d| d.result).collect::<Vec<_>>()
+    );
+}
+
+/// T394 (round 4, S2): a fault held because its request stopped at its bound (a record is left to write) wants a pass **now**: under the test setting that stops the commit tick's pass (`LAZY_WRITEBACK`) nothing
+/// else would start one, and the fault would wait for ever.
+#[test]
+fn a_fault_held_for_a_record_the_bound_left_unwritten_wants_a_pass() {
+    let page = vec![1u8; PAGE as usize];
+    let mut f = fs(400);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(10_000));
+    g.set_lazy(true);
+    let x = open_file(&mut c, &mut k, &mut f, "x");
+    let w = open_file(&mut c, &mut k, &mut f, "w");
+    let Answer::Granted(n) = g.request(&mut k, &mut c, &mut f, 0, x, 0, 30 * PAGE, false) else {
+        panic!("a grant was expected")
+    };
+    for i in 0..n.min(30) {
+        assert!(k.write(x, i * PAGE, &page));
+    }
+    g.set_promise_writes(0);
+    assert!(!g.wants_writeback());
+    let a = g.request(&mut k, &mut c, &mut f, 0, w, 100 * PAGE, 30 * PAGE, true);
+    assert_eq!(
+        a,
+        Answer::Held,
+        "the fault is held: a record is left to write"
+    );
+    assert!(g.wants_writeback(), "and a pass is wanted at once");
+}
+
+/// T394 (the review, S1): the writer's own partly stored records are written for room, when they do not meet the pages it asks for now: a request on a small volume is never refused while its own file holds the room in
+/// records it has stored into (the old rule, which wrote an own record only when every page of it was dirty, told the writer `NO_SPACE` at 400 blocks with the volume half free).
+#[test]
+fn a_writers_own_partly_stored_records_are_written_for_room_not_refused_as_no_space() {
+    for blocks in (240..900).step_by(20) {
+        let mut f = fs(blocks);
+        let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(10_000));
+        let x = open_file(&mut c, &mut k, &mut f, "x");
+        let page = vec![1u8; PAGE as usize];
+        // (records of up to 64 pages with 16 pages stored in each)
+        for rec in 0..12u64 {
+            let at = rec * 64;
+            let a = g.request(&mut k, &mut c, &mut f, 0, x, at * PAGE, 64 * PAGE, false);
+            let Answer::Granted(n) = a else {
+                panic!("{blocks} blocks, record {rec}: {a:?}, with its own stored records holding the room")
+            };
+            for i in 0..n.min(16) {
+                assert!(k.write(x, (at + i) * PAGE, &page));
+            }
+        }
+    }
+}
+
+/// T394 (the rig, the volume variant): the last resort before `NO_SPACE`: the writer's own partly stored record that lies in the pages it asks for now is written too, when nothing else frees the room (the rig
+/// refused 237 pages from page 64 with a record of pages 16..76 and one of 100..136 holding 1074 of 1536 blocks).
+#[test]
+fn a_writers_own_partly_stored_record_in_the_asked_pages_is_written_as_the_last_resort() {
+    let page = vec![1u8; PAGE as usize];
+    let mut bad = Vec::new();
+    for blocks in (300..900).step_by(10) {
+        let mut f = fs(blocks);
+        let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(10_000));
+        let x = open_file(&mut c, &mut k, &mut f, "x");
+        let Answer::Granted(n) = g.request(&mut k, &mut c, &mut f, 0, x, 0, 64 * PAGE, false)
+        else {
+            continue;
+        };
+        for i in 0..n.min(16) {
+            assert!(k.write(x, i * PAGE, &page));
+        }
+        // (the writer asks again from the first page it has not stored, for as much as it has left)
+        let a = g.request(&mut k, &mut c, &mut f, 0, x, 16 * PAGE, 40 * PAGE, false);
+        if a == Answer::Refused(status::NO_SPACE) {
+            bad.push(blocks);
+        }
+    }
+    assert!(bad.is_empty(), "refused for space at {bad:?}");
+}
+
+/// T394, the volume variant of the suite's two-writer test, on the host: two writers of 500 pages each in pieces of 16 pages through a limit of 128 pages on a volume of 1536 blocks (the rig's 6 MiB), in
+/// random interleavings. A write that is granted part of its range stores that part and ends short, as the kernel's does; a refusal for the budget is a `MakeRoom` that the writer waits for (the passes and the
+/// other writer go on meanwhile) and that is answered in time; no writer is ever told `NO_SPACE`.
+#[test]
+fn two_writers_of_500_pages_on_a_small_volume_are_never_refused_for_space() {
+    for seed in 1..=60u64 {
+        let mut f = fs(1536);
+        let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+        let ids = [
+            open_file(&mut c, &mut k, &mut f, "a"),
+            open_file(&mut c, &mut k, &mut f, "b"),
+        ];
+        let page = vec![3u8; PAGE as usize];
+        let mut next = [0u64; 2];
+        let mut room: [Option<u64>; 2] = [None, None];
+        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut tag = 0u64;
+        let mut guard = 0;
+        while next.iter().any(|n| *n < 500) {
+            guard += 1;
+            assert!(
+                guard < 20_000,
+                "seed {seed}: no progress: next {next:?} room {room:?}"
+            );
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            // (the server: a step of the pass now and then, the queue served, the answers taken)
+            if rng % 3 == 0 {
+                let _ = pass(&mut g, &mut k, &mut c, &mut f);
+            }
+            g.serve_held(&mut k, &mut c, &mut f, 0);
+            for d in g.take_done() {
+                for r in room.iter_mut() {
+                    if *r == Some(d.tag) {
+                        assert!(
+                            d.result.is_ok(),
+                            "seed {seed}: a room call ended with {:?}",
+                            d.result
+                        );
+                        // (the writer's library goes on only while bytes were allowed or written back, `Room::after`: an answer of (0, 0) fails the write with the budget's refusal)
+                        assert!(
+                            matches!(d.result, Ok((a, w)) if a > 0 || w > 0),
+                            "seed {seed}: a room call was answered with nothing allowed and nothing written: {:?}",
+                            d.result
+                        );
+                        *r = None;
+                    }
+                }
+            }
+            let w = ((rng >> 20) % 2) as usize;
+            if next[w] >= 500 || room[w].is_some() {
+                continue;
+            }
+            // (one piece of up to 16 pages: each page asked for, and stored when it is granted)
+            let mut stored = 0;
+            while stored < 16 && next[w] < 500 {
+                match app_write(
+                    &mut g,
+                    &mut k,
+                    &mut c,
+                    &mut f,
+                    ids[w],
+                    next[w] * PAGE,
+                    &page,
+                ) {
+                    Ok(()) => {
+                        next[w] += 1;
+                        stored += 1;
+                    }
+                    Err(st) if st == status::BUDGET => {
+                        tag += 1;
+                        room[w] = Some(tag);
+                        g.make_room(
+                            &mut k,
+                            &mut c,
+                            &mut f,
+                            0,
+                            tag,
+                            ids[w],
+                            (Some(next[w] * PAGE), 16 * PAGE),
+                            Why::Budget,
+                        );
+                        break;
+                    }
+                    Err(st) => panic!(
+                        "seed {seed}: writer {w} at page {} was refused with {st}",
+                        next[w]
+                    ),
+                }
+            }
+        }
+    }
+}
+
+/// T394 (the pull rule): a request that finds the room held by a file with a call in progress is **not told the volume is full**: a call is refused `BUDGET` and a `MakeRoom` parks; nothing is taken
+/// from the busy file (no revoke at all). When the call returns the kernel owes the pager one notice (`ask_end` says so), the pager looks again, and the room is answered with bytes allowed or written (never
+/// nothing and nothing). Without the notice nothing looks again: the room stays parked.
+#[test]
+fn a_room_parked_for_a_busy_file_is_served_when_the_call_returns_and_the_notice_comes() {
+    let mut f = fs(3000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    g.set_lazy(true);
+    let a = open_file(&mut c, &mut k, &mut f, "a");
+    let b = open_file(&mut c, &mut k, &mut f, "b");
+    // (a stream write of 128 pages asks for leave: it counts itself, and is granted the whole limit)
+    k.ask_begin(a);
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, 0, a, 0, 128 * PAGE, false),
+        Answer::Granted(128)
+    );
+    // (another writer's call is refused for the budget and a room parks: the busy file's grant is not taken)
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, 0, b, 0, 64 * PAGE, false),
+        Answer::Refused(status::BUDGET)
+    );
+    g.make_room(
+        &mut k,
+        &mut c,
+        &mut f,
+        0,
+        7,
+        b,
+        (Some(0), 64 * PAGE),
+        Why::Budget,
+    );
+    assert_eq!(g.rooms(), 1);
+    assert_eq!(k.revokes, 0, "nothing taken from a call in progress");
+    assert!(k.busy_answers > 0);
+    let _ = pass(&mut g, &mut k, &mut c, &mut f);
+    assert_eq!(g.rooms(), 1, "nothing looks again without the notice");
+    // (the call stores under its grant and returns: the notice is owed once)
+    for p in 0..128 {
+        assert!(k.write(a, p * PAGE, &vec![9u8; PAGE as usize]));
+    }
+    assert!(k.ask_end(a), "the notice is owed after a busy answer");
+    assert!(!k.ask_end(a), "and only once");
+    // (the pager looks again: the room waits for what is dirty now, writes it, and is answered)
+    for _ in 0..400 {
+        g.serve_held(&mut k, &mut c, &mut f, 0);
+        if g.rooms() == 0 {
+            break;
+        }
+        let _ = pass(&mut g, &mut k, &mut c, &mut f);
+    }
+    let done = g.take_done();
+    assert!(
+        matches!(&done[..], [d] if d.tag == 7 && matches!(d.result, Ok((al, w)) if al > 0 || w > 0)),
+        "{:?}",
+        done.iter().map(|d| d.result).collect::<Vec<_>>()
+    );
+}
+
+/// T394 (round 6, B1): a refusal for the **budget** of a call never removes a held fault. A fault is held at page 10 (the limit is reached, a pass is under way); a call over pages 8..24 of the same file finds the
+/// limit reached and the grant for the held page refused for the budget (the request's bound left a record unwritten: `set_promise_writes(0)`): the kernel's `BUDGET` never ends a fault and asks again only if the key's
+/// last request said call, so a fault the server forgot waits for ever. It stays held; only a refusal for space drops it.
+#[test]
+fn a_refusal_for_the_budget_of_a_call_leaves_the_held_fault_held() {
+    let mut f = fs(1190);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    let a = at_the_limit(&mut f, &mut k, &mut c, &mut g);
+    let w = open_file(&mut c, &mut k, &mut f, "w");
+    g.begin_pass();
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, 0, w, 10 * PAGE, PAGE, true),
+        Answer::Held
+    );
+    g.set_promise_writes(0);
+    let r = g.request(&mut k, &mut c, &mut f, 0, w, 8 * PAGE, 16 * PAGE, false);
+    assert_eq!(
+        r,
+        Answer::Refused(status::BUDGET),
+        "the call is refused for the budget"
+    );
+    assert_eq!(
+        g.held_pages(),
+        vec![(w, 10)],
+        "the fault the kernel still waits for is still held"
+    );
+    let _ = a;
 }

@@ -927,7 +927,8 @@ impl Tree {
                 break;
             }
             let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
-            if w(3) == rt::abi::pager::GRANT {
+            // (T394: the look-again notice is no request: memfsd revokes nothing and answers nothing)
+            if rt::abi::pager::asks_for_grant(w(3), w(4)) {
                 self.grant_request(w(0), w(1), w(2));
             }
         }

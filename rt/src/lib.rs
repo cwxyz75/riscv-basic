@@ -1944,6 +1944,21 @@ pub mod sys {
             ],
         )
     }
+    /// [`pager_revoke`] **idle-only** (T394, the pull rule): if a stream-write call of the file has asked the pager for leave and not returned, nothing is taken back and the status is `SHOULD_WAIT` (busy); the pager is
+    /// owed one `abi::pager::UNUSED` notice when the last such call returns.
+    pub fn pager_revoke_idle(pager: u64, vmo: u64, offset: u64, length: u64) -> Ret {
+        syscall(
+            PAGER_REVOKE,
+            [
+                pager as usize,
+                vmo as usize,
+                offset as usize,
+                length as usize,
+                abi::pager::REVOKE_IDLE as usize,
+                0,
+            ],
+        )
+    }
     /// The runs of dirty pages of `vmo` (a pager's) inside `offset .. offset + length`, written to `buffer` as `entries` pairs of little-endian words
     /// (byte offset, byte length) at most (T317): returns how many were written (a1) and how many there are (a2). A page in transit is not listed.
     pub fn pager_query_dirty(

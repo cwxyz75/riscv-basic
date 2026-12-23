@@ -134,6 +134,14 @@ pub trait Pages {
     fn grant(&mut self, node: NodeId, page: u64, count: u64) -> Result<u64, PagerError>;
     /// Take the unspent grants of the window back (`pager_revoke`). Returns the bytes taken back.
     fn revoke(&mut self, node: NodeId, page: u64, count: u64) -> Result<u64, PagerError>;
+    /// [`Pages::revoke`], **idle-only** (T394, the pull rule: `pager_revoke` with `REVOKE_IDLE`): `Ok(None)` when a stream-write call of the file has asked for leave and not returned (nothing is taken back; the kernel
+    /// owes one "look again" notice when the last such call returns), else the bytes taken back.
+    fn revoke_idle(
+        &mut self,
+        node: NodeId,
+        page: u64,
+        count: u64,
+    ) -> Result<Option<u64>, PagerError>;
     /// The writes waiting for leave over the pages fail with `status` (`pager_fail_grant`: a kernel status).
     fn fail_grant(&mut self, node: NodeId, page: u64, count: u64, status: i32);
 }

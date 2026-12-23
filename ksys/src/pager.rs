@@ -2638,6 +2638,52 @@ pub fn grant_object<M: PhysMem>(
     Some((u32::try_from(p).ok()?, obj?))
 }
 
+/// A stream-write call of file VMO `vmo` begins (`begin`) or ends asking its pager for leave (T394, the pull rule): the count of such calls (`Vmos::ask_begin`, `Vmos::ask_end`) is what the pager's idle-only
+/// `pager_revoke` reads. The call that brings the count to zero after a busy answer owes the pager **one notice** (a GRANT request, fifth word `abi::pager::UNUSED`, no range): it is written to the pager's request
+/// channel as the dirty notice is (the pager's `OBJ` is let go, the channel's own lock only), waits for nothing and is dropped by a full channel or a dead pager (the pager then looks again at its next
+/// event). Returns whether the call was counted (`begin`) or the notice was written (`end`). A frame of its own (KT13).
+#[inline(never)]
+pub fn ask_count<M: PhysMem, E: Env + ?Sized>(
+    env: &mut E,
+    mem: &mut dyn MemAccess<M>,
+    vmo: kcore::aspace::VmoRef,
+    begin: bool,
+) -> bool {
+    let (counted, owes, g) = {
+        let fam = mem.fam(vmo);
+        if begin {
+            (fam.vmos.ask_begin(vmo.id), false, None)
+        } else {
+            let owes = fam.vmos.ask_end(vmo.id);
+            (
+                false,
+                owes,
+                if owes {
+                    fam.vmos.granter_of(vmo.id)
+                } else {
+                    None
+                },
+            )
+        }
+    };
+    mem.end();
+    if begin {
+        return counted;
+    }
+    let Some((_, key, Some(obj))) = g.filter(|_| owes) else {
+        return false;
+    };
+    let end = ipc::with_pager(env.reg(), obj, |p| p.alive.then_some(p.end_obj)).flatten();
+    let msg = request_bytes([key, 0, 0, abi::pager::GRANT, abi::pager::UNUSED]);
+    let sent = end.is_some_and(|e| env.write(e, &msg).is_ok());
+    if !sent {
+        // (the notice is not lost: the mark is set again, and the next call of the file to return owes it. The pager looks at its rooms once at every wake that read a request; the commit tick looks too, but not under `LAZY_WRITEBACK`)
+        mem.fam(vmo).vmos.ask_rearm(vmo.id);
+        mem.end();
+    }
+    sent
+}
+
 /// `pager_attach_grants(pager, vmo, key)`: the checks and the attach, in the caller's section. The pager needs MANAGE and is no swap area's; the VMO needs RESIZE, is an ordinary resizable one
 /// (every VMO has a content size, STR18) and names no pager yet. BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (the handles, the pager's first), BAD_STATE (a swap area's pager, a VMO that is not resizable,
 /// one that names a pager already), NOT_SUPPORTED (a VMO the write gate refuses: a DMA, LARGE or pager's VMO that is not a file, a read-only child...), NO_MEMORY (the room for the note of its going and for
@@ -2829,7 +2875,16 @@ pub fn pager_revoke_in<M: PhysMem>(
     a: [u64; 6],
 ) -> Result<u64, Status> {
     let (pager, vmo) = range_handles(caller, &a)?;
-    revoke_checked(mem, (pager, vmo), (a[2], a[3]))
+    // (word 4: the flags; `REVOKE_IDLE` is the only one)
+    if a[4] & !abi::pager::REVOKE_IDLE != 0 {
+        return Err(Status::InvalidArgs);
+    }
+    revoke_checked(
+        mem,
+        (pager, vmo),
+        (a[2], a[3]),
+        a[4] & abi::pager::REVOKE_IDLE != 0,
+    )
 }
 
 /// `pager_revoke` once the handles are resolved. A frame of its own (KT13).
@@ -2838,6 +2893,7 @@ fn revoke_checked<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     (pager, vmo): (PagerRef, kcore::aspace::VmoRef),
     (offset, length): (u64, u64),
+    idle: bool,
 ) -> Result<u64, Status> {
     if !offset.is_multiple_of(4096) || offset > abi::user::TOP {
         return Err(Status::InvalidArgs);
@@ -2851,7 +2907,11 @@ fn revoke_checked<M: PhysMem>(
     }
     if mem.fam(vmo).vmos.is_pager(vmo.id) {
         mem.end();
-        return revoke_trapped(mem, (pager, vmo), (offset, length));
+        return revoke_trapped(mem, (pager, vmo), (offset, length), idle);
+    }
+    // (the idle-only form is for a pager's own VMO: a file with a limit has no calls that wait for leave on a record of the pager's)
+    if idle {
+        return Err(Status::InvalidArgs);
     }
     if !length.is_multiple_of(4096) || length == 0 {
         return Err(Status::InvalidArgs);
@@ -2871,6 +2931,7 @@ fn revoke_trapped<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     (pager, vmo): (PagerRef, kcore::aspace::VmoRef),
     (offset, length): (u64, u64),
+    idle: bool,
 ) -> Result<u64, Status> {
     if !length.is_multiple_of(4096) || length == 0 {
         return Err(Status::InvalidArgs);
@@ -2883,10 +2944,17 @@ fn revoke_trapped<M: PhysMem>(
         return Err(Status::TooBig);
     }
     let f = mem.fam(vmo);
-    let r = f
-        .vmos
-        .trap_revoke(f.jobs, vmo.id, pager.id, (offset / 4096, end / 4096))
-        .map_err(grant_status);
+    let r = if idle {
+        // (T394, the pull rule: busy while a stream-write call of the file has asked for leave and not returned: nothing is taken back, and `SHOULD_WAIT` says so)
+        f.vmos
+            .trap_revoke_idle(f.jobs, vmo.id, pager.id, (offset / 4096, end / 4096))
+            .map_err(grant_status)
+            .and_then(|n| n.ok_or(Status::ShouldWait))
+    } else {
+        f.vmos
+            .trap_revoke(f.jobs, vmo.id, pager.id, (offset / 4096, end / 4096))
+            .map_err(grant_status)
+    };
     mem.end();
     r.map(|n| n.saturating_mul(4096))
 }

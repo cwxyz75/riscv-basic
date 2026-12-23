@@ -2053,3 +2053,161 @@ fn a_supply_ended_at_a_swap_wait_leaves_the_moved_pages_moved_and_the_rest_with_
     assert_eq!(w.vmos.committed_pages(pv), Some(4));
     assert_eq!(w.woken(), vec![11]);
 }
+
+/// T394 (the pull rule): the count of the calls that have asked for leave and the idle-only revoke. **Busy from the first request to the call's end, however many calls** (the grants stay); the notice is owed
+/// once, only after a busy answer, by the call that brings the count to zero; an idle revoke takes everything; an end with no begin changes nothing (the count saturates, no notice).
+#[test]
+fn the_idle_only_revoke_is_busy_while_a_call_has_asked_and_the_notice_is_owed_once_by_the_last_to_return(
+) {
+    let mut w = world();
+    let (id, _h) = w.pager_vmo(5, 8);
+    let vr = w.vmos.vr(id);
+    let ask = |w: &mut W, begin: bool| {
+        let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        ksys::pager::ask_count(&mut w.env, &mut mem, vr, begin)
+    };
+    let revoke = |w: &mut W| w.vmos.trap_revoke_idle(&mut w.jobs, id, w.pid, (0, 8));
+    // (no call: idle, a revoke takes the whole grant, and a begin and end with no busy answer owe nothing)
+    assert!(ask(&mut w, true));
+    assert!(!ask(&mut w, false), "no busy answer, no notice");
+    assert!(w.requests().is_empty());
+    // (two calls: busy for both, the grants stay; the first to return owes nothing, the last owes the notice)
+    assert!(ask(&mut w, true));
+    assert!(ask(&mut w, true));
+    assert_eq!(w.vmos.asking_of(id), 2);
+    assert_eq!(revoke(&mut w), Ok(None));
+    assert_eq!(w.vmos.granted_pages(id), 8, "nothing taken");
+    assert!(!ask(&mut w, false), "one call is still in progress");
+    assert_eq!(revoke(&mut w), Ok(None));
+    assert!(w.requests().is_empty());
+    assert!(
+        ask(&mut w, false),
+        "the last one returns: the notice is written"
+    );
+    assert_eq!(
+        w.requests(),
+        vec![[5, 0, 0, abi::pager::GRANT, abi::pager::UNUSED]]
+    );
+    // (idle again: the revoke takes it all, and the notice is not owed twice)
+    assert_eq!(w.vmos.asking_of(id), 0);
+    assert!(!ask(&mut w, false), "an end with no begin: nothing");
+    assert_eq!(w.vmos.asking_of(id), 0, "the count never goes below 0");
+    assert!(w.requests().is_empty());
+    assert_eq!(revoke(&mut w), Ok(Some(8)));
+    assert_eq!(w.vmos.granted_pages(id), 0);
+}
+
+/// T394 (round 6, S1): `ask_count`'s end sets the mark again when the notice cannot be written (here the pager has closed its end of the request channel, so the write fails): the call's return reports no notice
+/// sent, and the next call of the file to return owes it. (Mutation-checked: `ask_count` without the `ask_rearm` makes the last assertion fail.)
+#[test]
+fn a_notice_the_write_of_ask_count_could_not_make_is_owed_again() {
+    let mut w = world();
+    let (id, _h) = w.pager_vmo(5, 8);
+    let vr = w.vmos.vr(id);
+    let ask = |w: &mut W, begin: bool| {
+        let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        ksys::pager::ask_count(&mut w.env, &mut mem, vr, begin)
+    };
+    assert!(ask(&mut w, true));
+    assert_eq!(
+        w.vmos.trap_revoke_idle(&mut w.jobs, id, w.pid, (0, 8)),
+        Ok(None)
+    );
+    let p = w.us.shared.procs.get(&1).unwrap();
+    p.handles
+        .held_mut()
+        .close(
+            &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+            Handle(w.chan),
+        )
+        .unwrap();
+    assert!(!ask(&mut w, false), "the notice could not be written");
+    assert_eq!(w.vmos.asking_of(id), 0);
+    assert!(w.vmos.ask_begin(id));
+    assert!(
+        w.vmos.ask_end(id),
+        "the mark was set again: the next call to return owes the notice"
+    );
+}
+
+/// T394 (S2): a notice that could not be written is not lost: `ask_rearm` sets the mark again, so the next call of the file to return owes it (and a rearm of a file nobody asked about is harmless).
+#[test]
+fn a_notice_that_could_not_be_written_is_owed_again_by_the_next_call_to_return() {
+    let mut w = world();
+    let (id, _h) = w.pager_vmo(5, 8);
+    assert!(w.vmos.ask_begin(id));
+    assert_eq!(
+        w.vmos.trap_revoke_idle(&mut w.jobs, id, w.pid, (0, 8)),
+        Ok(None)
+    );
+    assert!(w.vmos.ask_end(id), "owed once");
+    assert!(!w.vmos.ask_end(id), "and not twice");
+    w.vmos.ask_rearm(id);
+    assert!(w.vmos.ask_begin(id));
+    assert!(
+        w.vmos.ask_end(id),
+        "the mark was set again: owed by the next call to return"
+    );
+    assert!(w.vmos.ask_begin(id));
+    assert!(!w.vmos.ask_end(id), "and only once");
+}
+
+/// T394 (the pull rule, no lost wake): a busy answer and the end of the call race under shuttle, **on the real `Vmos`** under one lock standing for the family's: the pager's idle-only revoke and a call's begin and end,
+/// in every order shuttle explores. Whatever the order: **a busy answer is always followed by exactly one notice owed** (the call that answers busy has not returned yet, so its end sees the mark), **an idle answer owes
+/// none**, and the grants are taken exactly when the answer is idle. The negative control is `Vmos::ask_end` that does not look at the mark (the call's return then owes nothing: the room that parked for the busy answer
+/// is never looked at again): the model fails with it (checked by hand with the line changed; recorded in STR10).
+#[test]
+fn a_busy_answer_and_the_end_of_the_call_lose_no_wake_in_every_order() {
+    use shuttle::sync::{Arc as SArc, Mutex as SMutex};
+    struct Fam {
+        w: W,
+        id: u64,
+        pid: u64,
+    }
+    // (the world is not `Send`: the model holds it behind a pointer the test itself owns, used only under the lock)
+    struct Cell(SMutex<Fam>);
+    unsafe impl Send for Cell {}
+    unsafe impl Sync for Cell {}
+    shuttle::check_random(
+        || {
+            let mut w = world();
+            let (id, _h) = w.pager_vmo(5, 8);
+            let pid = w.pid;
+            let fam = SArc::new(Cell(SMutex::new(Fam { w, id, pid })));
+            let (a, b) = (fam.clone(), fam.clone());
+            let call = shuttle::thread::spawn(move || {
+                {
+                    let mut g = a.0.lock().unwrap();
+                    let id = g.id;
+                    g.w.vmos.ask_begin(id);
+                }
+                // (the call's work, between its begin and its end)
+                shuttle::thread::yield_now();
+                let mut g = a.0.lock().unwrap();
+                let id = g.id;
+                g.w.vmos.ask_end(id)
+            });
+            let pager = shuttle::thread::spawn(move || {
+                let mut g = b.0.lock().unwrap();
+                let (id, pid) = (g.id, g.pid);
+                let w = &mut g.w;
+                w.vmos
+                    .trap_revoke_idle(&mut w.jobs, id, pid, (0, 8))
+                    .unwrap()
+            });
+            let owed = call.join().unwrap();
+            let answer = pager.join().unwrap();
+            match answer {
+                None => assert!(
+                    owed,
+                    "a busy answer was given and the call's end owes no notice: a lost wake"
+                ),
+                Some(n) => {
+                    assert_eq!(n, 8, "an idle answer takes the grants");
+                    assert!(!owed, "no busy answer, and a notice is owed");
+                }
+            }
+        },
+        2000,
+    );
+}

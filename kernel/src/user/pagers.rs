@@ -419,6 +419,18 @@ fn pager_wait_content_as(
     pager_wait_leave(&env, obj, &node, in_call)
 }
 
+/// A stream write begins (`begin`) or ends asking its pager for leave (`ksys::pager::ask_count`; T394, the pull rule). Best effort, holds no lock of its own, waits for nothing. A frame of its own (KT13).
+#[inline(never)]
+pub(super) fn pager_ask(vmo: kcore::aspace::VmoRef, begin: bool) -> bool {
+    let Some(mut env) = KernelEnv::new() else {
+        return false;
+    };
+    let mut mem = crate::vmofam::Session::local();
+    let r = ksys::pager::ask_count(&mut env, &mut mem, vmo, begin);
+    mem.end();
+    r
+}
+
 /// Wait for the pager of file VMO `vmo` to allow growth over bytes `[from, to)` (STR2): the caller's stream write is past the file's limit. A node on this stack is linked into the pager's index,
 /// under the key `GRANT_KEY + page` so that it is never a wait for a page, in the same hold of the pager's `OBJ` as the look at the limit (P7); the request (`GRANT`, once per key, for the whole
 /// range) is flushed, and the thread sleeps with no lock until a `pager_grant` covers the page at `from`, `pager_fail_grant` ends it with a status, the pager dies (PEER_CLOSED) or its
