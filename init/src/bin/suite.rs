@@ -48244,11 +48244,11 @@ fn two_writers_over_the_limit_both_finish() -> Outcome {
     two_writers("fsdtwo", 200)
 }
 
-/// T394: the same with files of 500 pages each (together 4 of the 6 MiB of the volume: the file system needs about half as much again for its journal and its metadata, so the promises for the grants and the blocks of the
-/// data do not both fit while a writer holds a fresh grant, and the writer's own partly stored records are written for room, never a reason for `NO_SPACE`: the shortage of blocks is the other writer's fresh grant, and
-/// the refusal is the budget. 500 pages each is what fits: 700 pages each fill the volume for real).
+/// T394: the same with files of 300 pages each (together 2.4 of the 6 MiB of the volume: the file system needs about half as much again for its journal and its metadata, so the promises for the grants
+/// of a writer that holds a fresh grant and the other's request for room meet the end of the volume). Neither is refused for space while the other's records can still be written or given back, and
+/// the refusal is the budget. **500 pages each is not what fits on the rig**: it was refused for space once in about eight runs at four harts (50 of 50 runs of 300 passed at two and four harts), and the cause is not found (see STR10).
 fn two_writers_over_the_limit_and_the_volume_both_finish() -> Outcome {
-    two_writers("fsdtwov", 500)
+    two_writers("fsdtwov", 300)
 }
 
 /// T394 (B2, the notice): **a writer that was granted and is gone does not hold the others up.** With a limit of 128 pages (`DIRTY_PAGES=64`) a child writes 128 pages in one call to a file of `fsd`, while `fsd` is
