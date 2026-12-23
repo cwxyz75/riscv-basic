@@ -7,7 +7,7 @@ horizon: long
 complexity: M
 change_risk: H
 epic: descriptors
-blocked_by: [STR0, STR1, STR3]
+blocked_by: []
 refs: [DSC0, OD423, T384, INVARIANTS, SYSCALLS]
 ---
 
