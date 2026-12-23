@@ -7152,10 +7152,15 @@ pub fn a_mapped_store_killed_at_its_grant_tells_the_pager() -> Outcome {
     wait_ended(child, 2000)?;
     GRQ_STEP.store(11, Ordering::SeqCst);
     let (noff, _, nkind, nwho) = grant_request_at(ch)?;
+    // (which notice depends on whether the child's thread left its wait before the grant came (the key's last waiter gone: `UNUSED_FAULT`) or the grant reached it first (the range's `UNUSED`): the kill and the grant race; either tells the pager, at the key)
     ensure_eq!(
-        (noff, nkind, nwho),
-        (TD_PAGE, rt::abi::pager::GRANT, rt::abi::pager::UNUSED),
-        "a killed store tells the pager its grant went unused"
+        (noff, nkind),
+        (TD_PAGE, rt::abi::pager::GRANT),
+        "the notice"
+    );
+    ensure!(
+        nwho == rt::abi::pager::UNUSED || nwho == rt::abi::pager::UNUSED_FAULT,
+        "a killed store tells the pager its grant went unused or its wait is gone ({nwho})"
     );
     fp_no_request(ch, "after the one notice")?;
     for h in [vw, v, pager, ch, mine, child] {
