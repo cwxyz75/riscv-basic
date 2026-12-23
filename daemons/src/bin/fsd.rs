@@ -1193,6 +1193,22 @@ impl Volume {
         }
     }
 
+    /// A change of the tree that finds the volume full, when what is dirty holds blocks promised to its pages: the dirty pages are written back (which gives the promises back, as a write
+    /// does) and the change is tried once more. A volume that is full with nothing dirty stays full: the second answer is the answer.
+    fn after_writeback<T>(
+        &mut self,
+        mut op: impl FnMut(&mut Self) -> Result<T, FsError>,
+        name_len: usize,
+    ) -> Result<T, i32> {
+        match op(self) {
+            Err(FsError::NoSpace) if self.grants.dirty_pages() > 0 => {
+                self.flush();
+                op(self).map_err(|e| fstat(e, name_len))
+            }
+            r => r.map_err(|e| fstat(e, name_len)),
+        }
+    }
+
     /// Write back everything that is dirty (the commit interval, `sync`, the end): a whole pass, now. They are not durable until the next commit. The first error's status, 0 if none: pages the
     /// file system would not take stay dirty, promised, and are tried again.
     fn flush(&mut self) -> i32 {
@@ -1358,16 +1374,11 @@ impl FileBackend for Volume {
     }
 
     fn create_file(&mut self, dir: NodeId, name: &[u8]) -> Result<NodeId, i32> {
-        self.fs
-            .create_file(dir, name)
-            .map_err(|e| fstat(e, name.len()))
+        self.after_writeback(|s| s.fs.create_file(dir, name), name.len())
     }
 
     fn mkdir(&mut self, dir: NodeId, name: &[u8]) -> Result<(), i32> {
-        self.fs
-            .mkdir(dir, name)
-            .map(|_| ())
-            .map_err(|e| fstat(e, name.len()))
+        self.after_writeback(|s| s.fs.mkdir(dir, name).map(|_| ()), name.len())
     }
 
     fn unlink(&mut self, dir: NodeId, name: &[u8]) -> Result<(), i32> {
@@ -1409,10 +1420,10 @@ impl FileBackend for Volume {
         name: &[u8],
         target: &[u8],
     ) -> Result<(), i32> {
-        self.fs
-            .symlink(dir, name, target, root)
-            .map(|_| ())
-            .map_err(|e| fstat(e, name.len()))
+        self.after_writeback(
+            |s| s.fs.symlink(dir, name, target, root).map(|_| ()),
+            name.len(),
+        )
     }
 
     fn is_readonly(&mut self, node: NodeId) -> bool {
