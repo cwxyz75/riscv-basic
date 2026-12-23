@@ -156,7 +156,7 @@ impl W {
         let n = self.nodes.remove(&tid)?;
         match pager_wait_leave(&self.env, self.pobj, &n) {
             Leave::Ended(o) => Some(o),
-            Leave::Cancelled | Leave::CancelledLast => None,
+            Leave::Cancelled => None,
             Leave::Gone => n.result(),
         }
     }
@@ -2054,182 +2054,105 @@ fn a_supply_ended_at_a_swap_wait_leaves_the_moved_pages_moved_and_the_rest_with_
     assert_eq!(w.woken(), vec![11]);
 }
 
-/// T394 (`abi::pager::UNUSED`, S7): the notice that a grant went unused is sent only if the grant's first page was **not stored into**: an exact look at the page, not a count of bytes. A page nothing
-/// stored into gets exactly one GRANT request (key, range, fifth word 2); one that a store reached gets none.
+/// T394 (the pull rule): the count of the calls that have asked for leave and the idle-only revoke. **Busy from the first request to the call's end, however many calls** (the grants stay); the notice is owed
+/// once, only after a busy answer, by the call that brings the count to zero; an idle revoke takes everything; an end with no begin changes nothing (the count saturates, no notice).
 #[test]
-fn the_unused_notice_follows_a_grant_whose_first_page_was_not_stored_into_and_no_other() {
-    use kcore::aspace::Access;
-    use kcore::pagetable::Perms;
-    let mut w = world();
-    let (_src, sh) = w.source(4, 7);
-    let (pv, vh) = w.pager_vmo(5, 4);
-    w.supply(vh, 0, 4 * 4096, sh, 0).unwrap();
-    let vr = w.vmos.vr(pv);
-    let send = |w: &mut W, range: (u64, u64)| {
-        let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
-        ksys::pager::grant_unused(&mut w.env, &mut mem, vr, range, false)
-    };
-    // (nothing stored: told, once, with the key and the range)
-    assert!(send(&mut w, (0, 2 * 4096)));
-    assert_eq!(
-        w.requests(),
-        vec![[5, 0, 2 * 4096, abi::pager::GRANT, abi::pager::UNUSED]]
-    );
-    // (a store into page 1, not the first page of the range: still unused for a range that begins at page 0)
-    let user_rw = Perms {
-        user: true,
-        ..Perms::RW
-    };
-    {
-        let a = w.us.shared.procs.get(&1).unwrap().aspace.held_mut();
-        a.map_region(&mut w.vmos, 0x50_0000, 4, vr, 0, user_rw)
-            .unwrap();
-        a.handle_fault(
-            &mut w.mm,
-            &mut w.vmos,
-            &mut w.jobs,
-            0x50_0000 + 4096,
-            Access::Write,
-        )
-        .unwrap();
-    }
-    assert!(send(&mut w, (0, 2 * 4096)), "page 0 was not stored into");
-    assert_eq!(w.requests().len(), 1);
-    // (a store into the first page: the grant was used)
-    {
-        let a = w.us.shared.procs.get(&1).unwrap().aspace.held_mut();
-        a.handle_fault(
-            &mut w.mm,
-            &mut w.vmos,
-            &mut w.jobs,
-            0x50_0000,
-            Access::Write,
-        )
-        .unwrap();
-    }
-    assert!(
-        !send(&mut w, (0, 2 * 4096)),
-        "pages 0 and 1 were stored into"
-    );
-    assert!(w.requests().is_empty(), "nothing was sent");
-    // (a range of three pages whose first two were stored into: the notice is for the rest, from page 2, which a write that went in order never reached: the pages after a prefix that was stored)
-    assert!(send(&mut w, (0, 3 * 4096)));
-    assert_eq!(
-        w.requests(),
-        vec![[5, 2 * 4096, 4096, abi::pager::GRANT, abi::pager::UNUSED]]
-    );
-}
-
-/// T394 (the review's B1b): the notice for a long write names the first page that was not stored into, however far it is: a write of 200 pages killed after 150 stored pages is told from page 150 (the first 64 pages are looked at one by one, the rest by halving: no count of pages stops the search and calls the rest stored).
-#[test]
-fn the_unused_notice_names_the_first_unstored_page_of_a_range_of_hundreds() {
-    use kcore::aspace::Access;
-    use kcore::pagetable::Perms;
-    let mut w = world();
-    let (_src, sh) = w.source(200, 7);
-    let (pv, vh) = w.pager_vmo(5, 200);
-    w.supply(vh, 0, 200 * 4096, sh, 0).unwrap();
-    let vr = w.vmos.vr(pv);
-    let user_rw = Perms {
-        user: true,
-        ..Perms::RW
-    };
-    {
-        let a = w.us.shared.procs.get(&1).unwrap().aspace.held_mut();
-        a.map_region(&mut w.vmos, 0x50_0000, 200, vr, 0, user_rw)
-            .unwrap();
-        for page in 0..150u64 {
-            a.handle_fault(
-                &mut w.mm,
-                &mut w.vmos,
-                &mut w.jobs,
-                0x50_0000 + page * 4096,
-                Access::Write,
-            )
-            .unwrap();
-        }
-    }
-    let sent = {
-        let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
-        ksys::pager::grant_unused(&mut w.env, &mut mem, vr, (0, 200 * 4096), false)
-    };
-    assert!(
-        sent,
-        "the pages past the first 64 are told whatever lies beyond (the notice only un-freshens)"
-    );
-    assert_eq!(
-        w.requests(),
-        vec![[
-            5,
-            64 * 4096,
-            136 * 4096,
-            abi::pager::GRANT,
-            abi::pager::UNUSED
-        ]]
-    );
-}
-
-/// T394 (round 4, S3a): the stored pages need not be a prefix. A writer stored pages 0..80 of a range 0..170 and another writer 100..150: the notice is for everything after the first 64 pages (the first 64 all
-/// stored), where a search for a boundary would have converged on page 150 and left an unstored record in 80..100 fresh for ever. Naming stored pages is harmless (the notice only un-freshens).
-/// And the notice of an abandoned fault's wait (`by_fault`) is sent as it is: the key (the first page of the wait) untouched, `UNUSED_FAULT`, whatever the pages hold.
-#[test]
-fn the_unused_notice_after_a_stored_prefix_is_told_from_page_64_whatever_lies_beyond_and_a_fault_notice_carries_its_key(
+fn the_idle_only_revoke_is_busy_while_a_call_has_asked_and_the_notice_is_owed_once_by_the_last_to_return(
 ) {
-    use kcore::aspace::Access;
-    use kcore::pagetable::Perms;
     let mut w = world();
-    let (_src, sh) = w.source(170, 7);
-    let (pv, vh) = w.pager_vmo(5, 170);
-    w.supply(vh, 0, 170 * 4096, sh, 0).unwrap();
-    let vr = w.vmos.vr(pv);
-    let user_rw = Perms {
-        user: true,
-        ..Perms::RW
-    };
-    {
-        let a = w.us.shared.procs.get(&1).unwrap().aspace.held_mut();
-        a.map_region(&mut w.vmos, 0x50_0000, 170, vr, 0, user_rw)
-            .unwrap();
-        for page in (0..80u64).chain(100..150) {
-            a.handle_fault(
-                &mut w.mm,
-                &mut w.vmos,
-                &mut w.jobs,
-                0x50_0000 + page * 4096,
-                Access::Write,
-            )
-            .unwrap();
-        }
-    }
-    let sent = {
+    let (id, _h) = w.pager_vmo(5, 8);
+    let vr = w.vmos.vr(id);
+    let ask = |w: &mut W, begin: bool| {
         let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
-        ksys::pager::grant_unused(&mut w.env, &mut mem, vr, (0, 170 * 4096), false)
+        ksys::pager::ask_count(&mut w.env, &mut mem, vr, begin)
     };
-    assert!(sent);
-    assert_eq!(
-        w.requests(),
-        vec![[
-            5,
-            64 * 4096,
-            106 * 4096,
-            abi::pager::GRANT,
-            abi::pager::UNUSED
-        ]]
+    let revoke = |w: &mut W| w.vmos.trap_revoke_idle(&mut w.jobs, id, w.pid, (0, 8));
+    // (no call: idle, a revoke takes the whole grant, and a begin and end with no busy answer owe nothing)
+    assert!(ask(&mut w, true));
+    assert!(!ask(&mut w, false), "no busy answer, no notice");
+    assert!(w.requests().is_empty());
+    // (two calls: busy for both, the grants stay; the first to return owes nothing, the last owes the notice)
+    assert!(ask(&mut w, true));
+    assert!(ask(&mut w, true));
+    assert_eq!(w.vmos.asking_of(id), 2);
+    assert_eq!(revoke(&mut w), Ok(None));
+    assert_eq!(w.vmos.granted_pages(id), 8, "nothing taken");
+    assert!(!ask(&mut w, false), "one call is still in progress");
+    assert_eq!(revoke(&mut w), Ok(None));
+    assert!(w.requests().is_empty());
+    assert!(
+        ask(&mut w, false),
+        "the last one returns: the notice is written"
     );
-    // (a fault's wait on page 10, which is stored into: the notice is not looked at, and names the key)
-    let sent = {
-        let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
-        ksys::pager::grant_unused(&mut w.env, &mut mem, vr, (10 * 4096, 11 * 4096), true)
-    };
-    assert!(sent);
     assert_eq!(
         w.requests(),
-        vec![[
-            5,
-            10 * 4096,
-            4096,
-            abi::pager::GRANT,
-            abi::pager::UNUSED_FAULT
-        ]]
+        vec![[5, 0, 0, abi::pager::GRANT, abi::pager::UNUSED]]
+    );
+    // (idle again: the revoke takes it all, and the notice is not owed twice)
+    assert_eq!(w.vmos.asking_of(id), 0);
+    assert!(!ask(&mut w, false), "an end with no begin: nothing");
+    assert_eq!(w.vmos.asking_of(id), 0, "the count never goes below 0");
+    assert!(w.requests().is_empty());
+    assert_eq!(revoke(&mut w), Ok(Some(8)));
+    assert_eq!(w.vmos.granted_pages(id), 0);
+}
+
+/// T394 (the pull rule, no lost wake): a busy answer and the end of the call race under shuttle, **on the real `Vmos`** under one lock standing for the family's: the pager's idle-only revoke and a call's begin and end,
+/// in every order shuttle explores. Whatever the order: **a busy answer is always followed by exactly one notice owed** (the call that answers busy has not returned yet, so its end sees the mark), **an idle answer owes
+/// none**, and the grants are taken exactly when the answer is idle. The negative control is `Vmos::ask_end` that does not look at the mark (the call's return then owes nothing: the room that parked for the busy answer
+/// is never looked at again): the model fails with it (checked by hand with the line changed; recorded in STR10).
+#[test]
+fn a_busy_answer_and_the_end_of_the_call_lose_no_wake_in_every_order() {
+    use shuttle::sync::{Arc as SArc, Mutex as SMutex};
+    struct Fam {
+        w: W,
+        id: u64,
+        pid: u64,
+    }
+    // (the world is not `Send`: the model holds it behind a pointer the test itself owns, used only under the lock)
+    struct Cell(SMutex<Fam>);
+    unsafe impl Send for Cell {}
+    unsafe impl Sync for Cell {}
+    shuttle::check_random(
+        || {
+            let mut w = world();
+            let (id, _h) = w.pager_vmo(5, 8);
+            let pid = w.pid;
+            let fam = SArc::new(Cell(SMutex::new(Fam { w, id, pid })));
+            let (a, b) = (fam.clone(), fam.clone());
+            let call = shuttle::thread::spawn(move || {
+                {
+                    let mut g = a.0.lock().unwrap();
+                    let id = g.id;
+                    g.w.vmos.ask_begin(id);
+                }
+                // (the call's work, between its begin and its end)
+                shuttle::thread::yield_now();
+                let mut g = a.0.lock().unwrap();
+                let id = g.id;
+                g.w.vmos.ask_end(id)
+            });
+            let pager = shuttle::thread::spawn(move || {
+                let mut g = b.0.lock().unwrap();
+                let (id, pid) = (g.id, g.pid);
+                let w = &mut g.w;
+                w.vmos
+                    .trap_revoke_idle(&mut w.jobs, id, pid, (0, 8))
+                    .unwrap()
+            });
+            let owed = call.join().unwrap();
+            let answer = pager.join().unwrap();
+            match answer {
+                None => assert!(
+                    owed,
+                    "a busy answer was given and the call's end owes no notice: a lost wake"
+                ),
+                Some(n) => {
+                    assert_eq!(n, 8, "an idle answer takes the grants");
+                    assert!(!owed, "no busy answer, and a notice is owed");
+                }
+            }
+        },
+        2000,
     );
 }

@@ -48257,14 +48257,21 @@ extern "C" fn two_writer(i: usize) -> ! {
 /// T394: **two writers at once, each of a file of 200 pages, through a limit of 128 pages, both finish** (a deadline of 60 s, never an unbounded wait; and the GRANT requests `fsd` answers are bounded, `GRANT_COUNT_EXIT`: a take-back ping-pong makes thousands, the figure here is a few per piece). With `LAZY_WRITEBACK` nothing is written back until
 /// a writer asks for room, so each request finds the limit reached while the other holds grants it has not yet stored a page under: neither may be left waiting for a grant that the other's request took back.
 fn two_writers_over_the_limit_both_finish() -> Outcome {
-    two_writers("fsdtwo", 200)
+    two_writers("fsdtwo", 200, false)
+}
+
+/// T394 (the pull rule): **both requests are queued before `fsd` answers either.** `fsd` is suspended while both writers (200 pages each, through a limit of 128) ask for leave, so each of the two requests is answered
+/// with the other writer's call in progress: the server's idle-only revoke is busy for the other's file (the kernel counts a call from its first request to its return), nothing is taken from under a writer, and
+/// both finish within the same bound of GRANT requests. (The base took the first writer's unspent grant for the second's request and the second's for the first's re-ask.)
+fn two_writers_asking_together_over_the_limit_both_finish() -> Outcome {
+    two_writers("fsdtwoq", 200, true)
 }
 
 /// T394: the same with files of 300 pages each (together 2.4 of the 6 MiB of the volume: the file system needs about half as much again for its journal and its metadata, so the promises for the grants
 /// of a writer that holds a fresh grant and the other's request for room meet the end of the volume). Neither is refused for space while the other's records can still be written or given back, and
 /// the refusal is the budget. 500 pages each was refused for space once in about eight runs at four harts before the last resort in `promise` (STR10) and has not been re-measured since.
 fn two_writers_over_the_limit_and_the_volume_both_finish() -> Outcome {
-    two_writers("fsdtwov", 300)
+    two_writers("fsdtwov", 300, false)
 }
 
 /// T394 (B2, the notice): **a writer that was granted and is gone does not hold the others up.** With a limit of 128 pages (`DIRTY_PAGES=64`) a child writes 128 pages in one call to a file of `fsd`, while `fsd` is
@@ -48367,7 +48374,7 @@ fn a_granted_writer_that_is_killed_does_not_hold_up_the_second_writer() -> Outco
     rig.finish()
 }
 
-fn two_writers(label: &str, pages: u64) -> Outcome {
+fn two_writers(label: &str, pages: u64, queued: bool) -> Outcome {
     TWO_PAGES.store(pages, Ordering::SeqCst);
     let Some(mut rig) = DiskRig::start(label)? else {
         return Ok(());
@@ -48386,8 +48393,24 @@ fn two_writers(label: &str, pages: u64) -> Outcome {
     TWO_DONE.store(0, Ordering::SeqCst);
     let before = rt::fs::room_stats();
     let mut threads = Vec::new();
+    if queued {
+        // (`fsd` stands still while both writers ask: both requests are in its channel before it answers one)
+        ensure_eq!(
+            st(sys::process_suspend(p)),
+            Some(S::Ok),
+            "suspend the file server"
+        );
+    }
     for i in 0..2 {
         threads.push(new_thread(two_writer, i)?);
+    }
+    if queued {
+        nap(400)?;
+        ensure_eq!(
+            st(sys::process_resume(p)),
+            Some(S::Ok),
+            "let the file server run"
+        );
     }
     let t0 = sys::clock_get();
     while TWO_DONE.load(Ordering::SeqCst) < 2 && sys::clock_get() < t0 + 60_000 {
@@ -72885,6 +72908,10 @@ pub fn app_main() -> i32 {
             two_writers_over_the_limit_and_the_volume_both_finish,
         ),
         (
+            "two_writers_asking_together_over_the_limit_both_finish",
+            two_writers_asking_together_over_the_limit_both_finish,
+        ),
+        (
             "a_mapped_store_on_a_full_disk_is_sigbus",
             a_mapped_store_on_a_full_disk_is_sigbus,
         ),
@@ -73183,22 +73210,6 @@ pub fn app_main() -> i32 {
         (
             "a_store_to_a_clean_page_waits_for_the_servers_grant",
             stream_tests::a_store_to_a_clean_page_waits_for_the_servers_grant,
-        ),
-        (
-            "a_write_that_a_grant_woke_and_that_ends_unstored_tells_the_pager",
-            stream_tests::a_write_that_a_grant_woke_and_that_ends_unstored_tells_the_pager,
-        ),
-        (
-            "a_mapped_store_killed_at_its_grant_tells_the_pager",
-            stream_tests::a_mapped_store_killed_at_its_grant_tells_the_pager,
-        ),
-        (
-            "a_mapped_store_killed_while_it_waits_tells_the_pager_its_wait_is_gone",
-            stream_tests::a_mapped_store_killed_while_it_waits_tells_the_pager_its_wait_is_gone,
-        ),
-        (
-            "a_system_call_interrupted_in_a_copy_into_a_mapped_file_tells_the_pager",
-            stream_tests::a_system_call_interrupted_in_a_copy_into_a_mapped_file_tells_the_pager,
         ),
         (
             "a_budget_refusal_ends_the_write_and_never_the_mapped_store_that_waits_for_the_same_page",

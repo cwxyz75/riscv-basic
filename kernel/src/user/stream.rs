@@ -706,6 +706,24 @@ impl From<Status> for Stop {
     }
 }
 
+/// A stream write (`write_loop`) and the count of the calls of its file that have asked for leave (T394, the pull rule): the call counts itself before its first request (`grant_wait`) and **every exit**
+/// (a kill, an interrupt, an error, a short end, a refusal, a full store) uncounts it here, once; the count that reaches zero after the pager's idle-only revoke was refused owes the pager one notice. A frame of
+/// its own (KT13).
+#[inline(never)]
+fn write_call(
+    cell: &klock::aslock::AsCell,
+    (st, job): (ipc::StreamObj, JobId),
+    vec: Vector,
+    offset: u64,
+) -> Result<u64, Stop> {
+    let mut claimed = false;
+    let r = write_loop(cell, (st, job), vec, offset, &mut claimed);
+    if claimed {
+        super::pagers::pager_ask(st.vmo, false);
+    }
+    r
+}
+
 /// A write, after its vector is read and its stream and VMO are held by the call: the first chunk is copied with nothing held (a page a pager owes is waited for), then, **round by round**, the holds are taken
 /// in their order (the stream's seek hold, then the VMO's append hold), the whole write is looked at for leave, and the chunks go one section each. **A round that has to wait for a server before its first byte (a
 /// grant, a page) lets go of both holds, waits holding nothing, and the call begins again** (STR26, OD451): a new place in each hold's queue, a new start for an append, and the look again; what the pager refused
@@ -716,7 +734,7 @@ fn write_loop(
     (st, job): (ipc::StreamObj, JobId),
     mut vec: Vector,
     offset: u64,
-    woken: &mut Option<(u64, u64)>,
+    claimed: &mut bool,
 ) -> Result<u64, Stop> {
     let use_seek = offset == abi::stream::AT_SEEK;
     let mut buf: Vec<u8> = Vec::new();
@@ -726,57 +744,35 @@ fn write_loop(
     }
     let mut denied: Option<Status> = None;
     loop {
-        let r = write_round(
+        // (the seek hold first, the append hold second: the order every call takes them in)
+        if use_seek {
+            let got = acquire(Which::Stream(st.vmo, st.key));
+            if got != Got::Held {
+                return Err(held_status(got).into());
+            }
+        }
+        let r = write_appending(
             cell,
             (st, job),
             (flags, offset, use_seek),
             (&mut vec, &mut buf, denied),
         );
+        if use_seek {
+            release(Which::Stream(st.vmo, st.key));
+        }
         match r {
             // (the pager refused the range and not one byte fits: its status is the call's, where it would otherwise be asked again)
             Err(Stop::Grant(..)) if denied.is_some() => {
                 return Err(denied.map_or(Stop::Page, Stop::Status));
             }
-            // (nothing is held now; a grant that is asked for again is not the one that woke the call: it was taken back, and the pager knows)
+            // (nothing is held now)
             Err(stop @ (Stop::Grant(..) | Stop::Page)) => {
-                write_blocked(st, stop, (&mut denied, woken))?;
+                write_blocked(st, stop, (&mut denied, claimed))?;
             }
             done => return done,
         }
         if super::lifecycle::killed_now().is_some() {
             return Err(Status::Interrupted.into());
-        }
-    }
-}
-
-/// The wait for the grant of `range` (bytes), the request posted: the range joins `woken` before the wait, so that any end of the call (a kill, an interrupt, a short end, an error, a store that never came) leaves
-/// it for the notice that the grant went unused (T394; `grant_unused_after` posts it, and the kernel posts it only if the grant's first page was not stored into). A refusal (`BUDGET` among them) and a wait
-/// that was not made (`Blocked`) are no grant: `woken` is as it was, and nothing is told for them. A frame of its own (KT13).
-#[inline(never)]
-fn wait_for_range(
-    st: ipc::StreamObj,
-    range: (u64, u64),
-    (denied, woken): (&mut Option<Status>, &mut Option<(u64, u64)>),
-) -> Result<(), Stop> {
-    let prev = *woken;
-    *woken = Some(match prev {
-        Some((a, b)) => (a.min(range.0), b.max(range.1)),
-        None => range,
-    });
-    match grant_wait(st.vmo, range) {
-        Waited::Again => Ok(()),
-        Waited::Killed | Waited::Short | Waited::Status(Status::Interrupted) => {
-            Err(Status::Interrupted.into())
-        }
-        Waited::Blocked => {
-            *woken = prev;
-            Err(Status::BadState.into())
-        }
-        // (a refusal, `BUDGET` among them, is no grant: the pager kept it, and `denied` ends the call or is written by the next round)
-        Waited::Status(s) => {
-            *woken = prev;
-            *denied = Some(s);
-            Ok(())
         }
     }
 }
@@ -787,7 +783,7 @@ fn wait_for_range(
 fn write_blocked(
     st: ipc::StreamObj,
     stop: Stop,
-    (denied, woken): (&mut Option<Status>, &mut Option<(u64, u64)>),
+    (denied, claimed): (&mut Option<Status>, &mut bool),
 ) -> Result<(), Stop> {
     match stop {
         Stop::Grant(from, to) => {
@@ -795,9 +791,19 @@ fn write_blocked(
                 u64::from(from).saturating_mul(4096),
                 u64::from(to).saturating_mul(4096),
             );
-            wait_for_range(st, range, (denied, woken))
+            match grant_wait(st.vmo, range, claimed) {
+                Waited::Again => Ok(()),
+                Waited::Killed | Waited::Short | Waited::Status(Status::Interrupted) => {
+                    Err(Status::Interrupted.into())
+                }
+                Waited::Blocked => Err(Status::BadState.into()),
+                Waited::Status(s) => {
+                    *denied = Some(s);
+                    Ok(())
+                }
+            }
         }
-        Stop::Page => page_blocked(st, (denied, woken)),
+        Stop::Page => page_blocked(st, (denied, claimed)),
         other => Err(other),
     }
 }
@@ -807,7 +813,7 @@ fn write_blocked(
 #[inline(never)]
 fn page_blocked(
     st: ipc::StreamObj,
-    (denied, woken): (&mut Option<Status>, &mut Option<(u64, u64)>),
+    (denied, claimed): (&mut Option<Status>, &mut bool),
 ) -> Result<(), Stop> {
     if let Some(need) = crate::vmofam::take_need() {
         if need.page >= kcore::pager::GRANT_KEY {
@@ -816,7 +822,18 @@ fn page_blocked(
                 .saturating_sub(kcore::pager::GRANT_KEY)
                 .saturating_mul(4096);
             let to = from.saturating_add(u64::from(need.pages).saturating_mul(4096));
-            return wait_for_range(st, (from, to), (denied, woken));
+            return match grant_wait(st.vmo, (from, to), claimed) {
+                Waited::Again => Ok(()),
+                Waited::Killed | Waited::Short | Waited::Status(Status::Interrupted) => {
+                    Err(Status::Interrupted.into())
+                }
+                Waited::Blocked => Err(Status::BadState.into()),
+                // (the pager refused the range: kept, as a refusal of the first request is, item 3)
+                Waited::Status(s) => {
+                    *denied = Some(s);
+                    Ok(())
+                }
+            };
         }
         crate::vmofam::put_need(need);
     }
@@ -825,55 +842,6 @@ fn page_blocked(
         Waited::Killed | Waited::Short => Err(Status::Interrupted.into()),
         Waited::Status(s) => Err(s.into()),
         Waited::Blocked => Err(Status::BadState.into()),
-    }
-}
-
-/// One round of a write: the seek hold first, the append hold second (the order every call takes them in), the sections, and both holds let go. A frame of its own (KT13).
-#[inline(never)]
-fn write_round(
-    cell: &klock::aslock::AsCell,
-    (st, job): (ipc::StreamObj, JobId),
-    (flags, offset, use_seek): (u32, u64, bool),
-    (vec, buf, denied): (&mut Vector, &mut Vec<u8>, Option<Status>),
-) -> Result<u64, Stop> {
-    if use_seek {
-        let got = acquire(Which::Stream(st.vmo, st.key));
-        if got != Got::Held {
-            return Err(held_status(got).into());
-        }
-    }
-    let r = write_appending(
-        cell,
-        (st, job),
-        (flags, offset, use_seek),
-        (vec, buf, denied),
-    );
-    if use_seek {
-        release(Which::Stream(st.vmo, st.key));
-    }
-    r
-}
-
-/// A stream write (`write_loop`) that a grant woke and that ends without storing tells the pager the grant is unused, once (T394). A frame of its own (KT13).
-#[inline(never)]
-fn write_call(
-    cell: &klock::aslock::AsCell,
-    (st, job): (ipc::StreamObj, JobId),
-    vec: Vector,
-    offset: u64,
-) -> Result<u64, Stop> {
-    // (the range of the grant that ended the last wait, until a byte is stored)
-    let mut woken: Option<(u64, u64)> = None;
-    let r = write_loop(cell, (st, job), vec, offset, &mut woken);
-    grant_unused_after(st, &mut woken);
-    r
-}
-
-/// The call ends with the grant that woke it unused (T394): tell the pager once and forget the range. A frame of its own (KT13).
-#[inline(never)]
-fn grant_unused_after(st: ipc::StreamObj, woken: &mut Option<(u64, u64)>) {
-    if let Some(range) = woken.take() {
-        super::pagers::pager_grant_unused(st.vmo, range, false);
     }
 }
 
@@ -1212,7 +1180,11 @@ fn chunk_round(
 /// Wait for the pager of file VMO `vmo` to allow growth over bytes `[from, to)` (STR2), **holding nothing** (STR26): the call let go of its holds before it came here. Ended by a grant that covers the page at `from`,
 /// a failure of that range, the pager's death, a kill or an interrupt; no deadline.
 #[inline(never)]
-fn grant_wait(vmo: kcore::aspace::VmoRef, (from, to): (u64, u64)) -> Waited {
+fn grant_wait(vmo: kcore::aspace::VmoRef, (from, to): (u64, u64), claimed: &mut bool) -> Waited {
+    // (the pull rule, T394: from the first request of the call until it returns, the pager's idle-only revoke takes nothing from this file (`Vmos::ask_begin`); counted before the request is posted)
+    if !*claimed {
+        *claimed = super::pagers::pager_ask(vmo, true);
+    }
     match super::pagers::pager_wait_grant(vmo, (from, to)) {
         Ok(()) if super::lifecycle::killed_now().is_some() => Waited::Killed,
         Ok(()) => Waited::Again,

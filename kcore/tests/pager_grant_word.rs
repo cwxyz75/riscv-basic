@@ -124,34 +124,6 @@ fn when_the_first_waiter_leaves_the_next_one_decides_the_word() {
     pager::check(&w).unwrap();
 }
 
-/// T394 (round 4, B1): a waiter that gives up says whether it was the **last waiter of its key**: the notice that a fault's wait ended is posted only then. A joined waiter that leaves, the entry that leaves while
-/// another waiter of the key stays, and the entry or the ring's last member that leaves alone, in every order; a waiter of another key is no other waiter of this one.
-#[test]
-fn a_leaving_waiter_says_whether_it_was_the_last_of_its_key() {
-    let mut w = ArenaWaiters::default();
-    let (a, b, c) = (
-        w.make_fault(1, vmo(1), 5),
-        w.make_fault(2, vmo(1), 5),
-        w.make(3, vmo(1), 5),
-    );
-    let other = w.make_fault(4, vmo(1), 6);
-    for id in [a, b, c, other] {
-        pager::link(&mut w, id);
-    }
-    // (the entry leaves with two others on its key; a ring member leaves with one left; the last one leaves alone; the other key's waiter is alone)
-    assert!(!pager::cancel(&mut w, a), "the entry, two others stay");
-    assert!(!pager::cancel(&mut w, c), "a member, one stays");
-    assert!(pager::cancel(&mut w, b), "the last of the key");
-    assert!(pager::cancel(&mut w, other), "alone on its own key");
-    // (the other order: the members leave first)
-    let (a, b) = (w.make_fault(5, vmo(1), 7), w.make_fault(6, vmo(1), 7));
-    pager::link(&mut w, a);
-    pager::link(&mut w, b);
-    assert!(!pager::cancel(&mut w, b), "a member, the entry stays");
-    assert!(pager::cancel(&mut w, a), "the entry, alone now");
-    pager::check(&w).unwrap();
-}
-
 /// The model: 4 seeds of 100,000 steps over 4 keys, so that every key is born, written, joined, handed over, cancelled, ended by `end_pages` or `end_all` and born again many times. The server's
 /// claim and its `claim_done` are two steps (a join, a cancel or an end can come between: "being written"). At every quiescent point the server's last word for every key a call waits on is 0, and
 /// a key's entry has been written at most twice in its life (a fault's word, and a call's second one).

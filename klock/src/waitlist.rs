@@ -206,14 +206,6 @@ impl<'h> WaitIndex<'h> {
         kcore::pager::cancel(self, Self::id_of(node));
         true
     }
-
-    /// [`WaitIndex::remove_own`], saying whether the waiter was the last of its key: `None` when it was not linked, `Some(true)` when no other waiter of its page is left.
-    pub fn remove_own_last(&mut self, node: &WaitNode) -> Option<bool> {
-        if !node.is_linked() {
-            return None;
-        }
-        Some(kcore::pager::cancel(self, Self::id_of(node)))
-    }
 }
 
 impl Waiters for WaitIndex<'_> {

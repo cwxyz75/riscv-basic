@@ -341,6 +341,20 @@ impl Pages for Kernel {
         .map(|r| r.a1 as u64)
     }
 
+    fn revoke_idle(
+        &mut self,
+        node: NodeId,
+        page: u64,
+        count: u64,
+    ) -> Result<Option<u64>, PagerError> {
+        let vmo = self.vmo(node)?;
+        let r = sys::pager_revoke_idle(self.pager, vmo, page * PAGE, count * PAGE);
+        if r.status == Status::ShouldWait.code() {
+            return Ok(None);
+        }
+        kcall(r).map(|r| Some(r.a1 as u64))
+    }
+
     fn fail_grant(&mut self, node: NodeId, page: u64, count: u64, status: i32) {
         if let Some(&vmo) = self.vmos.get(&node) {
             let _ = sys::pager_fail_grant(self.pager, vmo, page * PAGE, count * PAGE, status);
@@ -777,12 +791,7 @@ impl Volume {
             if kind == rt::abi::pager::READ {
                 self.page_in(node, offset / PAGE, len / PAGE, 0);
             } else if kind == rt::abi::pager::GRANT && who == rt::abi::pager::UNUSED {
-                // (a notice, not a request: the grant went unused (T394); nothing is answered, and no held request is dropped)
-                self.grants.unused(node, offset, len);
-                self.serve_rooms();
-            } else if kind == rt::abi::pager::GRANT && who == rt::abi::pager::UNUSED_FAULT {
-                // (the last waiter of a fault's key was abandoned: the request held for exactly that key goes, and the grants that meet the range are spares)
-                self.grants.gone(node, offset, len);
+                // (the "look again" notice, not a request (T394, the pull rule): a file that was busy to the idle-only revoke is idle now, or the notice is late or twice: a room that waits looks again)
                 self.serve_rooms();
             } else if kind == rt::abi::pager::GRANT {
                 self.grant_request(node, offset, len, who == 1);

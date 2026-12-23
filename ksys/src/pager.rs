@@ -1118,8 +1118,6 @@ pub enum Leave {
     /// The node was taken off the list by its owner: the wait is abandoned (killed or interrupted); a request it carried passed to the next waiter of its
     /// page.
     Cancelled,
-    /// [`Leave::Cancelled`], and no other waiter of the same key (the first page of its wait) is linked: nobody is left waiting for the pager's answer to that request (T394).
-    CancelledLast,
     /// The pager's object is gone (its body is on its way to its destruction, which ends every node it holds): the waiter waits for its result, and must
     /// not let its frame go before (its node may still be linked in that body).
     Gone,
@@ -1136,15 +1134,10 @@ pub fn pager_wait_leave<E: Env + ?Sized>(env: &E, obj: ObjId, node: &WaitNode) -
             return Leave::Ended(o);
         }
         // (not on the index, and no result: never linked; not reached by the kernel, which leaves only after a link)
-        let mut last = false;
         env.list(&mut p.waiters, &mut |w| {
-            last = w.remove_own_last(node).unwrap_or(false);
+            let _ = w.remove_own(node);
         });
-        if last {
-            Leave::CancelledLast
-        } else {
-            Leave::Cancelled
-        }
+        Leave::Cancelled
     });
     match r {
         Some(l) => l,
@@ -2645,62 +2638,43 @@ pub fn grant_object<M: PhysMem>(
     Some((u32::try_from(p).ok()?, obj?))
 }
 
-/// The notice that a grant went unused (T394, `abi::pager::UNUSED`, `UNUSED_FAULT`): a stream write that waited for the grant of the range `(from, to)` ended (a kill, an interrupt, any end that is not a refusal) and the
-/// grant's pages were not all stored into (`Vmos::page_dirty`: *dirty and not in transit*, which does not say who stored). One GRANT request with the fifth word `UNUSED` and the range, written to the pager's request
-/// channel as a dirty notice is: the pager's `OBJ` is let go (the look at `alive` and the channel is a closure of its own), and the write takes the channel's own lock only. It waits for nothing and is never queued: a full
-/// channel or a dead pager drops it, and the server then keeps the grant until the file closes. The channel's order puts it after the request it answers. `true` when it was written. A frame of its own (KT13).
-///
-/// **The range** is found by looking at the first 64 pages one by one: the notice names the range from the first of them that was not stored into; when all 64 were, the range is told from the page after them
-/// whatever lies beyond (a store by another writer, anywhere, is not read as a store under this grant: the notice only un-freshens, it takes nothing from anyone, so naming stored pages is harmless); a range of 64
-/// pages or fewer that was stored into whole is no notice. **`by_fault`** (`UNUSED_FAULT`): the wait was a fault's, or a kernel copy's into a mapped page, **abandoned** (killed, or interrupted) with no waiter left on its key; the
-/// notice is sent as it is, with the key (`from`) untrimmed and no look at the pages, and the pager also drops the request it holds for that key (and no other).
+/// A stream-write call of file VMO `vmo` begins (`begin`) or ends asking its pager for leave (T394, the pull rule): the count of such calls (`Vmos::ask_begin`, `Vmos::ask_end`) is what the pager's idle-only
+/// `pager_revoke` reads. The call that brings the count to zero after a busy answer owes the pager **one notice** (a GRANT request, fifth word `abi::pager::UNUSED`, no range): it is written to the pager's request
+/// channel as the dirty notice is (the pager's `OBJ` is let go, the channel's own lock only), waits for nothing and is dropped by a full channel or a dead pager (the pager then looks again at its next
+/// event). Returns whether the call was counted (`begin`) or the notice was written (`end`). A frame of its own (KT13).
 #[inline(never)]
-pub fn grant_unused<M: PhysMem, E: Env + ?Sized>(
+pub fn ask_count<M: PhysMem, E: Env + ?Sized>(
     env: &mut E,
     mem: &mut dyn MemAccess<M>,
     vmo: kcore::aspace::VmoRef,
-    (from, to): (u64, u64),
-    by_fault: bool,
+    begin: bool,
 ) -> bool {
-    let (g, first) = {
+    let (counted, owes, g) = {
         let fam = mem.fam(vmo);
-        let end = to.div_ceil(4096);
-        let mut lo = from / 4096;
-        if !by_fault {
-            let near = lo.saturating_add(64).min(end);
-            while lo < near && fam.vmos.page_dirty(vmo.id, lo) {
-                lo = lo.saturating_add(1);
-            }
-            if lo >= end {
-                lo = end;
-            }
+        if begin {
+            (fam.vmos.ask_begin(vmo.id), false, None)
+        } else {
+            let owes = fam.vmos.ask_end(vmo.id);
+            (
+                false,
+                owes,
+                if owes {
+                    fam.vmos.granter_of(vmo.id)
+                } else {
+                    None
+                },
+            )
         }
-        (fam.vmos.granter_of(vmo.id), lo)
     };
     mem.end();
-    if first >= to.div_ceil(4096) {
-        return false;
+    if begin {
+        return counted;
     }
-    let from = if by_fault {
-        from
-    } else {
-        from.max(first.saturating_mul(4096))
-    };
-    let Some((_, key, Some(obj))) = g else {
+    let Some((_, key, Some(obj))) = g.filter(|_| owes) else {
         return false;
     };
     let end = ipc::with_pager(env.reg(), obj, |p| p.alive.then_some(p.end_obj)).flatten();
-    let msg = request_bytes([
-        key,
-        from,
-        to.saturating_sub(from),
-        abi::pager::GRANT,
-        if by_fault {
-            abi::pager::UNUSED_FAULT
-        } else {
-            abi::pager::UNUSED
-        },
-    ]);
+    let msg = request_bytes([key, 0, 0, abi::pager::GRANT, abi::pager::UNUSED]);
     end.is_some_and(|e| env.write(e, &msg).is_ok())
 }
 
@@ -2895,7 +2869,16 @@ pub fn pager_revoke_in<M: PhysMem>(
     a: [u64; 6],
 ) -> Result<u64, Status> {
     let (pager, vmo) = range_handles(caller, &a)?;
-    revoke_checked(mem, (pager, vmo), (a[2], a[3]))
+    // (word 4: the flags; `REVOKE_IDLE` is the only one)
+    if a[4] & !abi::pager::REVOKE_IDLE != 0 {
+        return Err(Status::InvalidArgs);
+    }
+    revoke_checked(
+        mem,
+        (pager, vmo),
+        (a[2], a[3]),
+        a[4] & abi::pager::REVOKE_IDLE != 0,
+    )
 }
 
 /// `pager_revoke` once the handles are resolved. A frame of its own (KT13).
@@ -2904,6 +2887,7 @@ fn revoke_checked<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     (pager, vmo): (PagerRef, kcore::aspace::VmoRef),
     (offset, length): (u64, u64),
+    idle: bool,
 ) -> Result<u64, Status> {
     if !offset.is_multiple_of(4096) || offset > abi::user::TOP {
         return Err(Status::InvalidArgs);
@@ -2917,7 +2901,11 @@ fn revoke_checked<M: PhysMem>(
     }
     if mem.fam(vmo).vmos.is_pager(vmo.id) {
         mem.end();
-        return revoke_trapped(mem, (pager, vmo), (offset, length));
+        return revoke_trapped(mem, (pager, vmo), (offset, length), idle);
+    }
+    // (the idle-only form is for a pager's own VMO: a file with a limit has no calls that wait for leave on a record of the pager's)
+    if idle {
+        return Err(Status::InvalidArgs);
     }
     if !length.is_multiple_of(4096) || length == 0 {
         return Err(Status::InvalidArgs);
@@ -2937,6 +2925,7 @@ fn revoke_trapped<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     (pager, vmo): (PagerRef, kcore::aspace::VmoRef),
     (offset, length): (u64, u64),
+    idle: bool,
 ) -> Result<u64, Status> {
     if !length.is_multiple_of(4096) || length == 0 {
         return Err(Status::InvalidArgs);
@@ -2949,10 +2938,17 @@ fn revoke_trapped<M: PhysMem>(
         return Err(Status::TooBig);
     }
     let f = mem.fam(vmo);
-    let r = f
-        .vmos
-        .trap_revoke(f.jobs, vmo.id, pager.id, (offset / 4096, end / 4096))
-        .map_err(grant_status);
+    let r = if idle {
+        // (T394, the pull rule: busy while a stream-write call of the file has asked for leave and not returned: nothing is taken back, and `SHOULD_WAIT` says so)
+        f.vmos
+            .trap_revoke_idle(f.jobs, vmo.id, pager.id, (offset / 4096, end / 4096))
+            .map_err(grant_status)
+            .and_then(|n| n.ok_or(Status::ShouldWait))
+    } else {
+        f.vmos
+            .trap_revoke(f.jobs, vmo.id, pager.id, (offset / 4096, end / 4096))
+            .map_err(grant_status)
+    };
     mem.end();
     r.map(|n| n.saturating_mul(4096))
 }

@@ -1862,13 +1862,16 @@ pub mod pager {
     pub const GRANT: u64 = 3;
     /// The fifth word of a GRANT request when a fault made it (a mapped store, or a kernel copy into a mapped page), not a stream write (STR26, ABI 34.0): a pager never makes a call wait for room, but may leave a fault's request while it makes room.
     pub const BY_FAULT: u64 = 1;
-    /// The fifth word of a GRANT request that is a **notice**, not a request (T394, ABI 37.1): a stream write that waited for a grant ended in any way but a refusal and did not store into all the pages of the range (killed, interrupted, ended short or by an error), or a faulting thread or a kernel copy into a mapped page was killed or interrupted after its grant or while its request waited. Offset is the first page of the range that is not dirty in the pager's VMO (the kernel's look at the dirty bits: *dirty and not in transit*, not who stored; a store by another writer counts the same) and length runs to the end of the hull of the call's waits; a pager takes the records that meet the range out of the fresh ones (a joined waiter's unstored end can un-fresh another writer's record: liveness only) and **drops no held request** (the notice of a wait that ended carries no key a held request could be told by: `UNUSED_FAULT` does). It is not a request: it has no answer.
+    /// The fifth word of a GRANT request that is a **notice**, not a request (T394, ABI 37.1; the pull rule): **"look again"**. It has no offset, no length and no range (both words are 0) and means nothing but this: an
+    /// idle-only `pager_revoke` of the file (`REVOKE_IDLE`) was answered busy, and the last stream-write call of the file that had asked for leave has returned since, so the pager may revoke again. It is not a request
+    /// (it has no answer), it is posted at most once for the busy answer, and a spurious, duplicate or late copy only makes the pager look again: a pager that does not know it ignores it, and `asks_for_grant` says which requests to answer.
     pub const UNUSED: u64 = 2;
-    /// The fifth word of a notice (as `UNUSED`) that **a fault's wait, or a kernel copy's into a mapped page, was abandoned** (killed, interrupted) and that no other waiter was left on its key (T394, ABI 37.1): offset is the key (the first page of the wait, as the request named it) and length the wait's range; a pager drops the request it holds for that key, and no other, and un-freshens the records that meet the range.
-    pub const UNUSED_FAULT: u64 = 3;
+    /// The flag (word 4 of the call) that makes `pager_revoke` **idle-only** (T394, ABI 37.1): if a stream-write call of the file has asked the pager for leave and not yet returned, nothing is taken back, the call
+    /// answers `SHOULD_WAIT` ("busy") and the pager is owed one `UNUSED` notice when the last such call returns. Any other bit of word 4 is INVALID_ARGS.
+    pub const REVOKE_IDLE: u64 = 1;
     /// Is a request of kind `kind` with fifth word `who` a **request for a grant** (a GRANT that is not the notice `UNUSED`)? A pager that answers GRANT requests answers only these (T394, S4): the notice has no answer.
     pub const fn asks_for_grant(kind: u64, who: u64) -> bool {
-        kind == GRANT && who != UNUSED && who != UNUSED_FAULT
+        kind == GRANT && who != UNUSED
     }
     /// The header of the buffer `pager_query_dirty` fills (STR3, ABI 27.5; of every pager's VMO from ABI 37.0, STR22): the content size and `modified_ns`, two little-endian words, before the pairs.
     pub const DIRTY_HEADER_BYTES: usize = 16;

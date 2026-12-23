@@ -46,6 +46,11 @@ pub struct FileRec {
     write_out: u32,
     /// A note for the maker is queued (`Vmos::file_note`): the memory worker clears it and settles the level (`Vmos::take_holders`). One note a file at most.
     pending: bool,
+    /// T394 (the pull rule): the stream-write calls that have asked the pager for leave and not yet returned (`Vmos::ask_begin`, `Vmos::ask_end`). While it is not zero the pager's idle-only revoke takes nothing
+    /// (`Vmos::trap_revoke_idle`): a grant a call is waiting to use is not taken back from under it. Changed under the family's lock only.
+    asking: u32,
+    /// An idle-only revoke was refused because `asking` was not zero: the call that brings the count to zero owes the pager one notice (`Vmos::ask_end`).
+    idle_wanted: bool,
 }
 
 impl core::fmt::Debug for FileRec {
@@ -1085,17 +1090,6 @@ impl Vmos {
         tag.map(|t| (t.pager(), t.key, t.obj()))
     }
 
-    /// Has a store reached page `page` of VMO `id` (T394: the notice that a grant went unused is sent only when the grant's first page was **not** stored into)? For a pager's VMO the page is dirty. A VMO that is gone, or
-    /// has no pager of its own (an ordinary file VMO, whose server keeps no fresh grants: it has nothing to be told), counts as used.
-    pub fn page_dirty(&self, id: u64, page: u64) -> bool {
-        self.vmo(id).is_none_or(|v| {
-            !v.has_pager()
-                || v.committed
-                    .first_dirty_run(page, page.saturating_add(1))
-                    .is_some()
-        })
-    }
-
     /// Is a wait for the grant of page `page` of VMO `id` still needed (the look under the pager's `OBJ`, in the family's section, that makes a waiter's link and a grant's raise one event: no lost
     /// wake)? For an ordinary file VMO the limit is still at or below that page; for a pager's own VMO the page is neither dirty nor granted (STR4). A VMO that is gone, or names no pager,
     /// needs nothing.
@@ -1365,6 +1359,8 @@ pub(super) fn new_file(
         exec_out: 0,
         write_out: 0,
         pending: false,
+        asking: 0,
+        idle_wanted: false,
     })
     .map_err(|_| VmoError::NoMemory)
 }
@@ -1805,6 +1801,74 @@ impl Vmos {
         let n = v.committed.revoke(first, end, keep);
         v.credit_leaves(jobs, before);
         Ok(n)
+    }
+
+    /// `pager_revoke` with the idle-only flag (T394, the pull rule): as [`Vmos::trap_revoke`], **unless a stream-write call of the file has asked for leave and not returned** (`asking`): then nothing is taken back, the file is
+    /// marked (`idle_wanted`) and `Ok(None)` answers "busy". The check and the revoke are one section of the family's lock, so a call that has begun asking is never missed. `Ok(Some(pages))` as `trap_revoke`'s.
+    pub fn trap_revoke_idle(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        pager: u64,
+        (first, end): (u64, u64),
+    ) -> Result<Option<u64>, VmoError> {
+        {
+            let mut v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
+            if !v.has_pager() {
+                return Err(VmoError::NotFile);
+            }
+            if v.pager.is_none_or(|t| t.pager() != pager) {
+                return Err(VmoError::Granted);
+            }
+            if let Some(f) = v.file.as_deref_mut() {
+                if f.asking > 0 {
+                    f.idle_wanted = true;
+                    return Ok(None);
+                }
+            }
+        }
+        self.trap_revoke(jobs, id, pager, (first, end)).map(Some)
+    }
+
+    /// A stream-write call of file VMO `id` is about to ask its pager for leave: count it (T394). `false` when the VMO has no file record (nothing is counted, and `ask_end` is not owed).
+    pub fn ask_begin(&mut self, id: u64) -> bool {
+        let Some(mut v) = Self::vmo_in(&mut self.slots, id) else {
+            return false;
+        };
+        match v.file.as_deref_mut() {
+            Some(f) => {
+                f.asking = f.asking.saturating_add(1);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The call counted by [`Vmos::ask_begin`] returns, by any exit: uncount it. `true` when this brought the count to zero **and** an idle-only revoke was refused meanwhile: the caller owes the pager one
+    /// notice ("look again"), and the mark is cleared. A VMO that is gone owes nothing.
+    pub fn ask_end(&mut self, id: u64) -> bool {
+        let Some(mut v) = Self::vmo_in(&mut self.slots, id) else {
+            return false;
+        };
+        match v.file.as_deref_mut() {
+            Some(f) => {
+                f.asking = f.asking.saturating_sub(1);
+                if f.asking == 0 && f.idle_wanted {
+                    f.idle_wanted = false;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => false,
+        }
+    }
+
+    /// How many calls of file VMO `id` have asked for leave and not returned (T394; a leak check).
+    pub fn asking_of(&self, id: u64) -> u32 {
+        self.vmo(id)
+            .and_then(|v| v.file.as_deref())
+            .map_or(0, |f| f.asking)
     }
 
     /// The first page of `[first, end)` of VMO `id` that may not become dirty (a trapped VMO's: not dirty, not granted), `None` when every one may, or the VMO is not trapped.
