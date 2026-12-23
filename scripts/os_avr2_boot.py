@@ -27,7 +27,7 @@ TESTS = [
     "a_callers_death_cancels_its_requests",
     "a_read_request_ends_with_its_pager",
     "a_read_request_ends_with_a_failed_page",
-    "a_read_request_ends_with_a_shrunk_vmo",
+    "a_read_request_ends_short_with_a_cut_file",
     "a_read_request_ends_with_a_destroyed_vmo",
     "a_read_request_ends_when_a_mapping_drops_the_last_reference",
     "a_read_request_ends_when_a_childs_close_frees_its_pager_parent",

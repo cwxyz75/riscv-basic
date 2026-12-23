@@ -660,7 +660,7 @@ fn range_walk(n: usize, call: ksys::RangeCall, batch: &mut ksys::RangeBatch) {
 fn end_cut_waits(call: ksys::RangeCall) -> bool {
     let early = mem_section(false, |m| {
         let f = m.mem.fam(call.id);
-        if f.vmos.is_file_pager(call.id.id) {
+        if f.vmos.is_pager(call.id.id) {
             ksys::pager::pager_shrunk(&mut *m.mem, call.id)
         } else {
             None
@@ -2223,7 +2223,7 @@ pub(super) fn pager_grant_word_call(cx: &mut super::call::CallCx, n: usize, a: [
 /// `pager_grant(pager, vmo, offset, length) -> limit` (STR2), with no `OBJ0` (OMM3): the limit raised in one section of the file's family, then the waits the new limit covers end under the
 /// pager's `OBJ` alone (P7: the limit moved first, so a waiter that looked before is linked before the scan, one that looks after sees the limit). A frame of its own (KT13).
 ///
-/// **A file VMO made with `TRAP_DIRTY` (STR4)** is granted a leaf's worth of pages a step, each step one section, its waits ended after it, with a preemption point between two (KW1: a range of
+/// **A pager's own VMO (STR4)** is granted a leaf's worth of pages a step, each step one section, its waits ended after it, with a preemption point between two (KW1: a range of
 /// `MAX_PAGER_RANGE_PAGES` pages is 256 steps): the call answers the bytes granted. A step refused after some were granted ends the call with what was granted (the bytes before it stay granted).
 #[inline(never)]
 pub(super) fn pager_grant_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {

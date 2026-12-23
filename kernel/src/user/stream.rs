@@ -1476,7 +1476,7 @@ pub(super) fn set_size_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply 
     }
     crate::vmofam::release_vmo(id);
     match r {
-        // (STR15: a size claims nothing: the maker is claimed by `pager_create_vmo` with FILE and `vmo_create_maker`)
+        // (STR15: a size claims nothing: the maker is claimed by `pager_create_vmo` and `vmo_create_maker`)
         Ok(()) => Ok((None, None)),
         Err(e) => bad(e),
     }

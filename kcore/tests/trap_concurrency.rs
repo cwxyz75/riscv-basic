@@ -1,4 +1,4 @@
-//! STR4: a store to a page of a VMO made with `TRAP_DIRTY` racing the pager's `writeback_begin`, `writeback_done`, `writeback_fail` and grant, under loom and shuttle (over the real `PageMap`,
+//! STR4: a store to a page of a pager's VMO racing the pager's `writeback_begin`, `writeback_done`, `writeback_fail` and grant, under loom and shuttle (over the real `PageMap`,
 //! which keeps the three states and the grant of each page). The invariants, whatever the interleaving:
 //!
 //! * **No page goes dirty without a grant it spends.** A store finds the page dirty already (nothing to spend), or granted (the bit is spent by the store), or asks (the page stays as it was): a store

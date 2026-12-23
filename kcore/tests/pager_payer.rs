@@ -615,6 +615,8 @@ fn a_store_through_a_mapping_is_paid_by_the_job_of_the_space() {
         .unwrap();
     }
     a.set_meter(w.who[2]);
+    // (STR22: a store goes dirty only with the server's grant, which it gave for both pages)
+    w.vmos.trap_grant(&mut w.jobs, w.pv.id, 7, (0, 2)).unwrap();
     a.handle_fault(&mut w.mm, &mut w.vmos, &mut w.jobs, BASE, Access::Write)
         .unwrap();
     assert_eq!(w.state(0), Some(PageState::Dirty));
@@ -796,6 +798,12 @@ fn a_store_into_a_hole_is_paid_by_the_storer_and_goes_back_at_the_writeback() {
     .unwrap();
     assert_eq!((w.pages(0), w.pages(1), w.pages(2)), (1, 0, 0));
     a.set_meter(w.who[2]);
+    // (STR22: the server grants both pages the stores below go dirty in)
+    for p in [1, 3] {
+        w.vmos
+            .trap_grant(&mut w.jobs, w.pv.id, 7, (p, p + 1))
+            .unwrap();
+    }
     // a store to the absent hole page 3: made by the kernel, charged to the storer, dirty, listed
     a.handle_fault(
         &mut w.mm,
@@ -831,7 +839,8 @@ fn a_store_into_a_hole_is_paid_by_the_storer_and_goes_back_at_the_writeback() {
         (2, 0),
         "the charge is the server's again"
     );
-    // a store with no room is the quota's refusal, at once and with no request: nothing changed
+    // a store with no room is the quota's refusal, at once and with no request: nothing changed (the page is granted: the grant is the server's, the room the storer's)
+    w.vmos.trap_grant(&mut w.jobs, w.pv.id, 7, (5, 6)).unwrap();
     w.jobs
         .set_limits(
             w.who[2],

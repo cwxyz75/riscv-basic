@@ -1033,3 +1033,89 @@ fn a_socket_write_refused_for_the_system_budget_is_should_wait_with_bytes_unread
     w.ok(nr::SOCKET_READ, [y, BASE + 0x400, 4, 0, 0, 0]);
     assert!(writable(&mut w, x));
 }
+
+/// STR22: the handle `pager_create_vmo` returns has no TRANSFER (the rights are `Rights::PAGER_FILE`), `handle_duplicate` cannot add it (ACCESS_DENIED), a duplicate has none either, and
+/// `channel_write` of the handle or of a duplicate is ACCESS_DENIED, with the handle still held and nothing queued: a pager's VMO cannot be sent in a message.
+#[test]
+fn a_pagers_vmo_handle_cannot_be_listed_in_a_message_nor_given_the_right_to_be() {
+    let mut w = world();
+    // (`create_calls` runs `pager_create_vmo` and sees `Rights::PAGER_FILE` on what it returns; this world makes the handle with those rights, since it has no pager call)
+    w.vmos.reserve_one().unwrap();
+    let pv = w
+        .vmos
+        .create_pager_file_in(
+            &mut w.jobs,
+            JobId::ROOT,
+            (7, None),
+            1,
+            (4 * 4096, 1),
+            w.vmos.host_uids(1),
+            0,
+        )
+        .unwrap();
+    let vmo = kcore::ipc::vmo_object_create_with(
+        &mut w.objs.cx(),
+        &mut w.handles,
+        pv,
+        Rights::PAGER_FILE,
+        &mut kcore::ipc::Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
+    )
+    .unwrap()
+    .0;
+    let rights = w.basic_record(vmo).unwrap().rights;
+    assert_eq!(rights, u64::from(Rights::PAGER_FILE.0));
+    assert_eq!(rights & u64::from(Rights::TRANSFER.0), 0, "no TRANSFER");
+    // a duplicate cannot add the right: with it asked for, and with SAME (which is what the handle has)
+    assert_eq!(
+        w.err(
+            nr::HANDLE_DUPLICATE,
+            [vmo, u64::from(Rights::TRANSFER.0), 0, 0, 0, 0]
+        ),
+        Status::AccessDenied
+    );
+    assert_eq!(
+        w.err(
+            nr::HANDLE_DUPLICATE,
+            [
+                vmo,
+                u64::from(Rights::PAGER_FILE.0 | Rights::TRANSFER.0),
+                0,
+                0,
+                0,
+                0
+            ]
+        ),
+        Status::AccessDenied
+    );
+    let dup = w
+        .ok(nr::HANDLE_DUPLICATE, [vmo, SAME, 0, 0, 0, 0])
+        .0
+        .unwrap();
+    assert_eq!(w.basic_record(dup).unwrap().rights, rights);
+    let narrow = w.narrow(vmo, Rights(Rights::READ.0 | Rights::DUPLICATE.0));
+    // channel_write: the handle, a duplicate, a narrowed duplicate
+    let (x, y) = w.pair(nr::CHANNEL_CREATE);
+    for (label, h) in [
+        ("the handle", vmo),
+        ("a duplicate", dup),
+        ("a narrowed one", narrow),
+    ] {
+        w.poke(BASE, &h.to_le_bytes());
+        assert_eq!(
+            w.err(nr::CHANNEL_WRITE, [x, BASE, 0, BASE, 1, 0]),
+            Status::AccessDenied,
+            "{label}"
+        );
+        assert!(
+            w.call(nr::OBJECT_SIGNALS, [h, 0, 0, 0, 0, 0])
+                .unwrap()
+                .is_ok(),
+            "{label}: still held"
+        );
+    }
+    // nothing was queued for the peer
+    assert_eq!(
+        w.err(nr::CHANNEL_READ, [y, BASE, 0, BASE + 0x100, 0, 0]),
+        Status::ShouldWait
+    );
+}

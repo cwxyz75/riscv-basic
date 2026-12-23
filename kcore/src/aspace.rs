@@ -113,7 +113,7 @@ pub enum FaultError {
     /// a kernel copy and a call on the VMO wait for the walk's end, lending the walker their priority, and are made again (OD284). Also the access to a page of a
     /// range a REPLACE holds (NR6): the need is the REPLACE's operation (`PagerNeed::space_op`), and the thread waits for its end the same way.
     Fenced,
-    /// The page is at or past the end of the last page that holds content of a file VMO a pager made with FILE (STR3): a touch there fails at once, and the pager is asked for
+    /// The page is at or past the end of the last page that holds content of a pager's VMO (STR3): a touch there fails at once, and the pager is asked for
     /// nothing. A fault is an exception of kind PAGER; a kernel copy answers INVALID_ARGS.
     PastEnd,
 }
@@ -780,7 +780,7 @@ pub struct PlanAt {
     rs: Resume,
     shape: u64,
     pages: alloc::vec::Vec<Planned>,
-    /// The write goes through a File (STR4): it may dirty a page of a VMO made with `TRAP_DIRTY` only if the page is dirty already or granted (checked in the section that applies it).
+    /// The write goes through a File (STR4): it may dirty a page of a pager's VMO only if the page is dirty already or granted (checked in the section that applies it).
     trap: bool,
     /// The job whose write this is, as an index plus one (0: none, STR5): it pays for the pages of a pager's VMO that the write makes dirty or makes, and nobody does when there is none.
     actor: u32,
@@ -817,7 +817,7 @@ impl PlanAt {
         self.actor.checked_sub(1).map(JobId::from_index)
     }
 
-    /// The write goes through a File of the VMO (STR4): a page of a VMO made with `TRAP_DIRTY` must be granted for it to go dirty. A write through the server's own object is not trapped.
+    /// The write goes through a File of the VMO (STR4): a page of a pager's VMO must be granted for it to go dirty. A write through the server's own object is not trapped.
     pub fn set_trap(&mut self, trap: bool) {
         self.trap = trap;
     }
@@ -1382,13 +1382,13 @@ struct Vmo {
     /// section of the family that also holds the bytes it covers (`move_content`, `cut_content`).
     content: u64,
     /// When the content last changed, on the monotonic clock in nanoseconds (the creation time at first, for a VMO made with a time: `create_born`, `child_born`, a FILE pager's; 0 until the first change for the kinds made
-    /// without one: LARGE, DMA, physical, a non-FILE pager's, a hidden node).
+    /// without one: LARGE, DMA, physical, a hidden node).
     modified_ns: u64,
     /// Bumped at every change of `content` (wrapping): a call's cursor over a gap is for one value of it, so a shrink and a regrowth to the same size between two sections throws the cursor away
     /// (`FileAt::gap_for`). A `u32`, where the ticket said a `u64` (the slot's size, KT13): a stale cursor matches only after exactly 2^32 changes of the content between two sections of one call, which
     /// the call's own budget (a gap is cleared in sections of at most `RANGE_STEP` pages) makes unreachable in practice.
     content_gen: u32,
-    /// What kind of file this VMO is, three bits of one byte (the slot keeps its size, KT13). `FB_PAGER`: made by `pager_create_vmo` with FILE (STR18, U7): the size is `TOP`, the end of content bounds faults and
+    /// What kind of file this VMO is, bits of one byte (the slot keeps its size, KT13). A pager's own VMO (`pager`) is a file VMO (STR22): the size is `TOP`, the end of content bounds faults and
     /// supplies (`file_end`, ST6), and `vmo_set_size` is refused. `FB_FILED` (STR24): **a File has been made from this VMO** (`file_create`): set once, by `Vmos::file_mark` in the call that counts the File, and
     /// cleared by nothing, not by the File's end, so a VMO a File was ever made from is a file's VMO for the rest of its life, with or without a maker. It says the content size bounds what a File shows (`file_end`,
     /// `found_past_end`) and that a cut of the content size drops the pages past it (`set_content_size_step`). `FB_NOTED`: the one test of a climb's hop (`hop_entry`): the node has a pager or is a file's VMO
@@ -1404,14 +1404,12 @@ struct Vmo {
     out_exec: bool,
 }
 
-/// `Vmo::fbits`: a file VMO a pager made (`pager_create_vmo` with FILE).
-const FB_PAGER: u8 = 1;
 /// `Vmo::fbits`: a File has been made from the VMO (STR24).
-const FB_FILED: u8 = 2;
+const FB_FILED: u8 = 1;
 /// `Vmo::fbits`: the VMO has a pager or a File has been made from it: the climb notes the first such node.
-const FB_NOTED: u8 = 4;
+const FB_NOTED: u8 = 2;
 /// A private copy of a File (`file_copy`), or a SNAPSHOT of one (STR24): a node whose mappings were made through a File, whether or not the copy is counted in its file (a copy of a copy is not).
-const FB_COPY: u8 = 8;
+const FB_COPY: u8 = 4;
 
 /// `Vmo::walk`: the source of a `pager_supply` under way (T305 B): its pages are holes between the supply's phases, which run in two families'
 /// sections with the family's lock let go between them, so a `commit` is refused (`Busy`) until `supply_end`; and since T335 slice C the walk that
@@ -1555,23 +1553,24 @@ impl Vmo {
     /// The page where the file ends: the first page that holds no content (STR3). A VMO with no `FileRec` ends where it does, at `pages`. A file VMO a pager made (`FILE`) has
     /// the largest size, and a touch at or past this page is no page of the pager's. The one helper every comparison of a pager VMO's pages with its end goes through.
     fn file_end(&self) -> u64 {
-        if self.fbits & (FB_PAGER | FB_FILED) != 0 {
+        if self.has_pager() || self.fbits & FB_FILED != 0 {
             self.content.div_ceil(PAGE_SIZE).min(self.pages)
         } else {
             self.pages
         }
     }
 
-    /// Is this a file VMO a pager made (`pager_create_vmo` with `FILE`): the pager is asked for nothing at or past `file_end`, and the size is the largest for the VMO's whole life.
-    fn is_file_pager(&self) -> bool {
-        self.fbits & FB_PAGER != 0
+    /// Is this a VMO a pager made (`pager_create_vmo`, STR22: every one is a file): the pager is asked for nothing at or past `file_end`, the size is the largest for the VMO's whole life, and a page
+    /// goes dirty only with a grant. The one test for "a pager's own VMO" (not one with a pager above it, `pager_above`).
+    fn has_pager(&self) -> bool {
+        self.pager.is_some()
     }
 
     /// STR16: is `page` of this file VMO a page **the kernel zero-fills**: the slot holds nothing (no frame, hole, swap slot or owed page) and the page starts at or above the watermark `held`, so
     /// the pager holds none of its bytes? The pager is asked nothing for such a page and a supply of it is not taken. `false` for a VMO that is not a file a pager made. One comparison and the slot
     /// the climb read.
     fn zero_filled(&self, page: u64) -> bool {
-        let Some(f) = self.file.as_deref().filter(|_| self.fbits & FB_PAGER != 0) else {
+        let Some(f) = self.file.as_deref().filter(|_| self.has_pager()) else {
             return false;
         };
         page.saturating_mul(PAGE_SIZE) >= f.held
@@ -1594,7 +1593,7 @@ impl Vmo {
     /// answers a lookup by its content size** (`file_end`), so the change is counted by the family's shape like an entry put: a plan or a climb made before it is thrown away.
     fn move_content(&mut self, content: u64, now: u64) {
         // (STR24: the length of a file a File was made from is judged by lookups too)
-        let pager = self.fbits & (FB_PAGER | FB_FILED) != 0;
+        let pager = self.has_pager() || self.fbits & FB_FILED != 0;
         let old = self.content;
         if let Some(f) = self.file.as_deref_mut() {
             // (STR16: the bytes between the old end and the new, and those past a cut, are the kernel's zeros whatever the pager's copy shows: the watermark falls to the smaller of the two
@@ -1873,7 +1872,7 @@ impl Vmo {
         let first = at;
         let r = self.clear_span(jobs, at, end, out, keep_unclean, pinned);
         // (STR4: a decommit or a cut takes the grants of the pages it covered, those of pages the VMO holds nothing for too)
-        if self.trapped() && !self.holder.reclaim {
+        if self.has_pager() && !self.holder.reclaim {
             let (stop, _, _) = r;
             let before = self.committed.leaf_count();
             let keep = self.keep();
@@ -1918,7 +1917,7 @@ impl Vmo {
 
     /// STR16: is `page` of a file VMO a pager made an owed page (the pager holds it, and the kernel has no frame): a decommit or a reclaim passes it by.
     fn owed_page(&self, page: u64) -> bool {
-        self.is_file_pager() && self.committed.owed(page).is_some()
+        self.has_pager() && self.committed.owed(page).is_some()
     }
 
     /// `clear_span_run`'s clear of one page: a frame goes into `out[*n]`; a page out on swap goes with its slot, which goes back to its area (T324); the page was committed, so it is credited like
@@ -1996,7 +1995,7 @@ impl Vmo {
             // (STR5: a page a writer pays for is credited to the writer as it goes, before the leaf that holds the payer can be freed)
             self.unpay(jobs, pg, run);
             // (STR16: after the pin test and the payer, a marked clean frame of a file a pager made is given back and leaves the page owed, in place)
-            if keep_unclean && self.is_file_pager() && self.leave_owed(pg, out, &mut n) {
+            if keep_unclean && self.has_pager() && self.leave_owed(pg, out, &mut n) {
                 entries = entries.saturating_add(1);
                 at = pg.saturating_add(1);
                 continue;
@@ -5934,7 +5933,7 @@ impl Vmos {
         }
         let v = self.vmo(node)?;
         // (STR3: a page at or past the end of a file is no page of the pager's: nothing is asked of it. Every caller that must tell this from "no pager" checks `found_past_end` first)
-        if v.is_file_pager() && page >= v.file_end() {
+        if v.has_pager() && page >= v.file_end() {
             return None;
         }
         // (STR16: an absent page at or above the watermark is the kernel's zeros: the pager is asked nothing for it, and every caller reads `None` as "not the pager's")
@@ -5975,7 +5974,7 @@ impl Vmos {
         };
         node != 0
             && self.vmo(node).is_some_and(|v| {
-                (v.is_file_pager() || (v.fbits & FB_FILED != 0 && self.through_file(via)))
+                (v.has_pager() || (v.fbits & FB_FILED != 0 && self.through_file(via)))
                     && page >= v.file_end()
             })
     }
@@ -5983,18 +5982,8 @@ impl Vmos {
     /// The first page that holds no content of VMO `id` (`Vmo::file_end`: the VMO's size in pages for one with no content size), `None` if the VMO is gone.
     pub fn file_end_pages(&self, id: u64) -> Option<u64> {
         // (STR24: calls on a VMO handle are as before for a filed VMO a pager did not make: its pages are its range, not its content; only a pager's file ends at its content)
-        self.vmo(id).map(|v| {
-            if v.is_file_pager() {
-                v.file_end()
-            } else {
-                v.pages
-            }
-        })
-    }
-
-    /// Is VMO `id` a file VMO a pager made (`pager_create_vmo` with `FILE`)?
-    pub fn is_file_pager(&self, id: u64) -> bool {
-        self.vmo(id).is_some_and(Vmo::is_file_pager)
+        self.vmo(id)
+            .map(|v| if v.has_pager() { v.file_end() } else { v.pages })
     }
 
     /// Does some node above `id` (inclusive) have a pager? A bit (`Vmo::pager_above`, set when a link is made: a node's chain never changes its pagers), no climb.
@@ -6526,7 +6515,7 @@ impl Vmos {
             drop(v);
             return Err(self.held_refused(id));
         }
-        let file = v.is_file_pager();
+        let file = v.has_pager();
         let before = v.committed.leaf_count();
         let mut cleaned = 0u64;
         let mut at = first;
@@ -6564,7 +6553,7 @@ impl Vmos {
         }
     }
 
-    /// A file VMO a pager makes (`pager_create_vmo` with `FILE`, STR3): a pager's VMO of the largest size, `abi::user::TOP`, with a content size `content` (a `FileRec`, made before the
+    /// A file VMO a pager makes (`pager_create_vmo`, STR3, STR22): a pager's VMO of the largest size, `abi::user::TOP`, with a content size `content` (a `FileRec`, made before the
     /// VMO so that a refusal makes nothing: `NoMemory`). The size never changes; the content size does (`vmo_set_content_size`, a stream write), and the pager is asked for nothing at or
     /// past the end of the last page that holds content.
     #[allow(clippy::too_many_arguments)] // (the call's parts, as `create_pager_in` has them, and the record's hold node (STR14); the tests name each)
@@ -6598,7 +6587,7 @@ impl Vmos {
             return Err(VmoError::Gone);
         };
         v.file = Some(rec);
-        v.fbits |= FB_PAGER | FB_NOTED;
+        v.fbits |= FB_NOTED;
         v.content = content;
         v.modified_ns = now;
         self.file_recs = self.file_recs.saturating_add(1);
@@ -6607,7 +6596,7 @@ impl Vmos {
 
     /// A VMO whose pages come from `pager` (MM9): nothing is committed; an access to a page nobody has supplied is a `NeedPager`. The key is what
     /// the pager's requests for it carry; `obj` the pager's object, recorded beside its number (OMM1: a need names it, with no table).
-    pub fn create_pager_in(
+    fn create_pager_in(
         &mut self,
         jobs: &mut dyn JobsAt,
         pages: u64,
@@ -7184,7 +7173,7 @@ impl Vmos {
                 || matches!(v.committed.entry(page), Entry::Swap(_))
                 // (STR3: a page at or past the end of a file a pager made is no page of the file, which a cut may have put there since the request: not taken, the source keeps its page.
                 // STR16: nor is a page the kernel zero-fills)
-                || (v.is_file_pager() && (page >= v.file_end() || v.zero_filled(page)))
+                || (v.has_pager() && (page >= v.file_end() || v.zero_filled(page)))
         })
     }
 
@@ -7220,7 +7209,7 @@ impl Vmos {
         }
         let (from, z) = self
             .vmo(dst)
-            .filter(|v| v.is_file_pager())
+            .filter(|v| v.has_pager())
             .map_or((PAGE_SIZE, None), |v| v.supply_zero_from(page));
         if let Err(e) = jobs.ledger().charge(djob, Resource::Pages, 1) {
             return Err(Self::refusal(e));
@@ -9422,11 +9411,7 @@ impl Vmos {
     ) -> Result<bool, VmoError> {
         // (STR3: only a stream write makes pages past the end of a file a pager made, in the section that moves the length (`write_step_any`): a write by handle is bounded by the end as
         // it is now, in this section, so a cut that came since the call's own check cannot be followed by a page past the new end)
-        if let Some(end) = self
-            .vmo(id)
-            .filter(|v| v.is_file_pager())
-            .map(Vmo::file_end)
-        {
+        if let Some(end) = self.vmo(id).filter(|v| v.has_pager()).map(Vmo::file_end) {
             if offset.saturating_add(data.len() as u64) > end.saturating_mul(PAGE_SIZE) {
                 return Err(VmoError::OutOfRange);
             }
@@ -9677,7 +9662,7 @@ impl Vmos {
         let Some(v) = self.vmo(id) else {
             return Err(VmoError::Gone);
         };
-        if !v.is_file_pager() {
+        if !v.has_pager() {
             return Ok((0, v.job));
         }
         // (STR5: the pages a write grows are the writer's to pay for, `charge(writer, 1)` for each: the server's job is not asked for what a client wrote)
@@ -10474,7 +10459,7 @@ impl Vmos {
         }
         // (a RESERVE VMO: the pages nobody shows a frame for are the ones committed now; one that is inherited is committed already)
         // (STR16: so is a page of a file a pager made that the kernel zero-fills: a page the VMO's job pays for as a zero-filled fault's is)
-        let fresh = if vmo.reserve || vmo.is_file_pager() {
+        let fresh = if vmo.reserve || vmo.has_pager() {
             pages
                 .iter()
                 .filter(|p| {
@@ -11829,7 +11814,7 @@ impl Vmos {
         let pfn = v.committed.get(page)?;
         if write {
             // (STR4: a store, through a mapping or a kernel copy, to a page of a trapped VMO that is neither dirty nor granted waits for the server's grant; the server's own mapping is no exception)
-            if v.trapped() && !v.committed.admits_dirty(page) {
+            if v.has_pager() && !v.committed.admits_dirty(page) {
                 return Some(Err(self.grant_fault(id, page)));
             }
             // (STR5: the job whose store this is pays for the page it makes dirty, before it is dirty: a job with no room for it takes the refusal, QUOTA, and the page stays clean)
@@ -12141,7 +12126,7 @@ impl Vmos {
     #[inline(never)]
     fn zero_fill_grant(&mut self, id: u64, page: u64) -> Result<(), FaultError> {
         let v = self.vmo(id).ok_or(FaultError::VmoGone)?;
-        if v.trapped() && !v.committed.admits_dirty(page) {
+        if v.has_pager() && !v.committed.admits_dirty(page) {
             return Err(self.grant_fault(id, page));
         }
         Ok(())

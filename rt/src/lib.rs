@@ -1842,8 +1842,8 @@ pub mod sys {
     pub fn pager_create() -> Ret {
         syscall(PAGER_CREATE, [0; 6])
     }
-    /// A VMO of `bytes` bytes whose pages `pager` supplies (needs MANAGE on the pager). Its handle has every VMO right but COMMIT; touching a page
-    /// nobody supplied asks the pager for it (the key goes in the request) and waits. `flags` is `abi::vmo_flags::RESIZABLE` or 0 (OD248).
+    /// A **file** VMO of `bytes` bytes of content whose pages `pager` supplies (needs MANAGE on the pager; STR22). Its handle has every VMO right but COMMIT and TRANSFER (it cannot be sent); touching a page
+    /// nobody supplied asks the pager for it (the key goes in the request) and waits; a page goes dirty only with the pager's grant. `flags` is `abi::vmo_flags::WRITER_PAYS` or 0.
     pub fn pager_create_vmo(pager: u64, key: u64, bytes: u64, flags: u64) -> Ret {
         syscall(
             PAGER_CREATE_VMO,
@@ -1929,7 +1929,7 @@ pub mod sys {
         )
     }
     /// Take back the grant of `vmo` over `offset .. offset + length` that nobody has spent (whole pages, `length` not 0; STR18: one meaning for every file): a file with a limit gives back its grant
-    /// above `offset` (the range must reach the limit, and the limit never falls below the content size, rounded to a page), a file made with `TRAP_DIRTY` the grants of the range (at most
+    /// above `offset` (the range must reach the limit, and the limit never falls below the content size, rounded to a page), a pager's file the grants of the range (at most
     /// `MAX_PAGER_RANGE_PAGES`). Returns the bytes of grant taken back (a1), never waits (STR2, STR4).
     pub fn pager_revoke(pager: u64, vmo: u64, offset: u64, length: u64) -> Ret {
         syscall(

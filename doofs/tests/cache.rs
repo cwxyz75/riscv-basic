@@ -1,6 +1,6 @@
 //! `fsd`'s page cache and its grants (T316, T317, STR10; `doofs::cache`, `doofs::grants`) against a fake of the kernel's pager and the real file system on a memory disk: a page supplied once per request
 //! with the file's bytes, only the oldest clean pages dropped to stay within the cap, a page the kernel dropped asked for again, a dirty page never dropped; and the dirty pages of the streams and mappings of a
-//! file VMO with `TRAP_DIRTY`: a page goes dirty only with a grant (blocks promised for it), the grants are written back in one transaction each and in runs, the budget refuses a call and holds a fault, a
+//! file VMO a pager made: a page goes dirty only with a grant (blocks promised for it), the grants are written back in one transaction each and in runs, the budget refuses a call and holds a fault, a
 //! refused writeback leaves the pages dirty and the promise whole. The random run keeps the count, the promises and the list of files whole after every operation; mutation checks are in
 //! `docs/reference/TEST-TOOLS.md`.
 
@@ -38,7 +38,7 @@ pub enum St {
     Transit,
 }
 
-/// What the kernel does with a file VMO a pager made with `TRAP_DIRTY` (STR3, STR4), by its rules: a page is there once supplied (a supply of a page already there is left as it is and counted), a touch
+/// What the kernel does with a pager's file VMO (STR3, STR4), by its rules: a page is there once supplied (a supply of a page already there is left as it is and counted), a touch
 /// of a missing page below the content size is a request once however often it is made, a page goes dirty only if it is granted (the grant is spent), a writeback's begin puts dirty pages in transit and
 /// its done makes the ones still in transit clean, a decommit drops the clean pages and keeps the others (answering `KEPT`), `pager_revoke` takes back the grants that are not spent, and a cut of the
 /// content size drops what is past the new end.

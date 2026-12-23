@@ -1337,3 +1337,15 @@ It adds to sections 3.5 and 4.3, and extends the third bullet of item 4 of the a
 2. **A shrink of plain memory is as before:** it is refused while a process of another job maps the part that would go, or while the VMO has children. That holds for a file's VMO too, against a mapping of the VMO itself and not of a File.
 3. **The end of a file is one thing.** A touch, through a mapping of a File or of a private copy of one, at or past the end of the last page that holds content is an exception of kind PAGER, whatever backs the file. A page a private copy owns is
    its own.
+
+## Amendment 2026-12-21 (third): a pager's VMO is a file (OD445) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval, given in conversation on 2026-12-21** ("Approve the drafts"), on the text in `docs/records/spec-drafts-2026-12-21.md` (OD447). The approval covers that text and no other. An agent may not amend a spec without it.
+
+It withdraws the amendment of 2026-12-02 "a pager's VMO may be RESIZABLE" (OD248). In the amendment of 2026-12-20 (streams) it replaces, in item 4, "takes the flag **FILE**" and "The RESIZABLE flag of the
+amendment of 2026-12-02 stays for other pagers", and in item 5, "made with the flag **TRAP_DIRTY**".
+
+1. Every VMO `pager_create_vmo` makes is a file VMO: the largest size, a content size, and pages that need a grant to become dirty. The flags FILE, TRAP_DIRTY and RESIZABLE go.
+2. Whether the writer pays stays the pager's choice, with a flag.
+3. **No handle to a pager's VMO can be sent in a message:** the one `pager_create_vmo` returns has no TRANSFER, and a duplicate cannot add it. So no `vmo_` call on a VMO that arrived in a message, and no touch of
+   a mapping of it, waits for another program to act. A File, a stream and a read request may.

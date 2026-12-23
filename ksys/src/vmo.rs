@@ -415,9 +415,9 @@ fn pager_vmo_pager<M: PhysMem>(
     ipc::pager_ref_of(&c.objs, &c.handles, Handle(a[0]), Rights::MANAGE)
 }
 
-/// `pager_create_vmo(pager, key, bytes, flags, job)`: a VMO whose pages the pager supplies (MM9); the memory and the object are charged to the job `a[4]` names
-/// (a handle with MANAGE, or 0 for the caller's own, AC4). `flags` is `RESIZABLE` or 0 (OD248, T317): a resizable one can be grown and shrunk with
-/// `vmo_set_size`, by a handle with RESIZE. The handles are checked in argument order (the pager, then the job), then the arguments, then the job's policy.
+/// `pager_create_vmo(pager, key, bytes, flags, job)`: **a file VMO** whose pages the pager supplies (MM9, STR22): the largest size, a content size of `bytes` (which need not be whole pages and may be 0), and pages that go dirty only
+/// with the pager's grant. The memory and the object are charged to the job `a[4]` names (a handle with MANAGE, or 0 for the caller's own, AC4). `flags` is `WRITER_PAYS` or 0; the bits 1, 8 and 16 are INVALID_ARGS.
+/// The handle it returns has no TRANSFER, so it cannot be sent in a message. The handles are checked in argument order (the pager, then the job), then the arguments, then the job's policy.
 #[inline(never)]
 fn pager_create_vmo<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     let pager = match pager_vmo_pager(a, c) {
@@ -428,20 +428,7 @@ fn pager_create_vmo<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
         Ok(j) => j,
         Err(e) => return fail(e),
     };
-    // (STR3: with FILE `bytes` is the content size, which need not be whole pages and may be 0; the VMO's size is the largest and no call changes it, so FILE is not with RESIZABLE)
-    let file = a[3] & abi::vmo_flags::FILE != 0;
-    if (!file && (a[2] == 0 || !a[2].is_multiple_of(4096)))
-        || a[2] > abi::user::TOP
-        || a[3]
-            & !(abi::vmo_flags::RESIZABLE
-                | abi::vmo_flags::FILE
-                | abi::vmo_flags::TRAP_DIRTY
-                | abi::vmo_flags::WRITER_PAYS)
-            != 0
-        || (file && a[3] & abi::vmo_flags::RESIZABLE != 0)
-        // (STR4: TRAP_DIRTY is a flag of a file VMO)
-        || (!file && a[3] & (abi::vmo_flags::TRAP_DIRTY | abi::vmo_flags::WRITER_PAYS) != 0)
-    {
+    if a[2] > abi::user::TOP || a[3] & !abi::vmo_flags::WRITER_PAYS != 0 {
         return fail(Status::InvalidArgs);
     }
     // (T324: a swap area's pager supplies swap pages only: a VMO made over it could never be served)
@@ -456,13 +443,9 @@ fn pager_create_vmo<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
         Ok(id) => id,
         Err(e) => return fail(e),
     };
-    if file {
-        // (STR15: a file VMO's maker is the object this call makes, from its creation, and its handle can wait for NO_HOLDERS)
-        let rights = made_rights(c.mem, payer, Rights::PAGER_FILE);
-        return vmo_publish_maker(c, id, rights, payer);
-    }
-    let rights = made_rights(c.mem, payer, Rights::PAGER_VMO);
-    vmo_publish(c, id, rights, payer)
+    // (STR15: the file's maker is the object this call makes, from its creation, and its handle can wait for NO_HOLDERS; STR22: and cannot be sent)
+    let rights = made_rights(c.mem, payer, Rights::PAGER_FILE);
+    vmo_publish_maker(c, id, rights, payer)
 }
 
 /// [`vmo_publish`] for a new file VMO (STR15): the object is made with no handle, **claims the file** (it is its only object, so the claim cannot be refused: the record is new and has no maker), and only then is its
@@ -495,7 +478,7 @@ fn vmo_publish_maker<M: PhysMem>(
     Ok((Some(h.0), None))
 }
 
-/// `pager_create_vmo`'s VMO in a fresh family (its room made first). A frame of its own (KT13).
+/// `pager_create_vmo`'s VMO: its uid first, then the file VMO with its hold node. A frame of its own (KT13).
 #[inline(never)]
 fn pager_vmo_make<M: PhysMem>(
     a: &[u64; 6],
@@ -504,25 +487,7 @@ fn pager_vmo_make<M: PhysMem>(
     pager: (u64, kcore::object::ObjId),
 ) -> Result<VmoRef, Status> {
     let uid = c.mem.uids(1)?;
-    if a[3] & abi::vmo_flags::FILE != 0 {
-        return file_vmo_with_node(a, c, job, (pager, uid));
-    }
-    let f = c.mem.fresh()?;
-    f.vmos.reserve_one()?;
-    // (the room for the note of this VMO's going: its free, by any path, never allocates)
-    f.vmos.reserve_pager_note()?;
-    let id = f.vmos.create_pager_in(
-        f.jobs,
-        a[2] / 4096,
-        job,
-        (pager.0, Some(pager.1)),
-        a[1],
-        uid,
-    );
-    if a[3] & abi::vmo_flags::RESIZABLE != 0 {
-        f.vmos.set_resizable(id.id);
-    }
-    Ok(id)
+    file_vmo_with_node(a, c, job, (pager, uid))
 }
 
 /// `pager_create_vmo`'s file VMO with its record's hold node: the node is made before the section that publishes the record (STR14), and retired if the VMO is not made. A frame of its own (KT13).
@@ -561,7 +526,7 @@ fn file_vmo_in_fresh<M: PhysMem>(
     file_vmo_make(&mut f, (a[1], a[2], a[3]), (pager, job, now), (uid, node))
 }
 
-/// The file VMO of `pager_create_vmo` (`(key, content size, flags)`), in the fresh family `f` (STR3, STR4: with `TRAP_DIRTY` no page of it goes dirty without the server's grant). A frame of its own (KT13).
+/// The file VMO of `pager_create_vmo` (`(key, content size, flags)`), in the fresh family `f` (STR3, STR4, STR22: no page of it goes dirty without the server's grant). A frame of its own (KT13).
 #[inline(never)]
 fn file_vmo_make<M: PhysMem>(
     f: &mut kcore::vmofam::Sec<'_, M>,
@@ -584,10 +549,6 @@ fn file_vmo_make<M: PhysMem>(
             kcore::aspace::VmoError::OutOfRange => Status::InvalidArgs,
             _ => Status::NoMemory,
         })?;
-    // (STR4: a page of this VMO goes dirty only with the server's grant)
-    if flags & abi::vmo_flags::TRAP_DIRTY != 0 {
-        f.vmos.set_trap_dirty(made.id);
-    }
     // (STR5: the writer of a page pays for it only in a VMO made with the flag)
     if flags & abi::vmo_flags::WRITER_PAYS != 0 {
         f.vmos.set_writer_pays(made.id);

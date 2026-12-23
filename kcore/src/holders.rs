@@ -5,7 +5,7 @@
 //! count is read (a section of the family, inside the take) and the level is made to match. Whoever changes the count towards 0 leaves a note (`Vmos::file_note`, answered by the memory
 //! worker) and whoever raises it from 0 (`file_create`, the only call that can: every other holder is made from a File, which is itself one) settles itself, after its own section. So the
 //! last to change the count has a settle that follows its change, and a settle reads the count under `OBJ`: the level ends true to the count however they interleave (`tests/holders_loom.rs`).
-//! **The claim** (STR15: `pager_create_vmo` with FILE and `vmo_create_maker`, the only places a file gets a maker) is one more participant: it sets `server` and reads the count in one section of the
+//! **The claim** (STR15: `pager_create_vmo` and `vmo_create_maker`, the only places a file gets a maker) is one more participant: it sets `server` and reads the count in one section of the
 //! family, under the new maker's `OBJ`, and settles from that count ([`claim`]).
 
 use crate::ipc::vmo_obj;

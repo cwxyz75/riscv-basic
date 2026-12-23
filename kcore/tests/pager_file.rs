@@ -143,7 +143,7 @@ fn a_file_vmo_has_the_largest_size_and_a_content_size() {
     assert_eq!(w.vmos.pages(w.pv.id), Some(TOP_PAGES));
     assert_eq!(w.vmos.file_content(w.pv.id), Some((5000, 3)));
     assert_eq!(w.vmos.file_end_pages(w.pv.id), Some(2));
-    assert!(w.vmos.is_file_pager(w.pv.id));
+    assert!(w.vmos.is_pager(w.pv.id));
     assert_eq!(
         w.pages_used(),
         0,
@@ -623,7 +623,8 @@ fn a_page_above_the_watermark_reads_zeros_and_asks_nothing() {
     // the page that holds the old end is below the watermark: the pager's, asked for
     assert_eq!(w.read(w.pv.id, 4096, 8), Err(VmoError::NeedPager));
     assert_eq!(w.vmos.take_need(), Some(w.need(1)));
-    // a store through a mapping into another hole: the kernel makes the page, dirty, and the pager is asked nothing
+    // a store through a mapping into another hole: the kernel makes the page, dirty, and the pager is asked nothing for its contents (the server has granted the page: STR22, the dirty trap)
+    w.vmos.trap_grant(&mut w.jobs, w.pv.id, 7, (6, 7)).unwrap();
     assert_eq!(
         w.a.handle_fault(
             &mut w.mm,
@@ -943,6 +944,7 @@ fn a_private_childs_mapping_sees_the_parents_later_store_to_a_hole_page() {
     assert_eq!(first_byte(&mut w, BASE, 5), 0);
     // (the thread that made the page syncs what it logged before it goes on, COW1: the child's translation of the zero frame goes)
     common::sync_every_copy(std::iter::once(&mut w.a), &mut w.mm, &mut w.vmos);
+    w.vmos.trap_grant(&mut w.jobs, w.pv.id, 7, (5, 6)).unwrap();
     w.a.handle_fault(
         &mut w.mm,
         &mut w.vmos,

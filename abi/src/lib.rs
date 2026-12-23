@@ -426,11 +426,10 @@ pub mod rights {
         pub const EXCEPTION: Rights = Rights(Self::TRANSFER.0 | Self::MANAGE.0);
         /// A pager (MM9): create its VMOs, supply and fail their pages (MANAGE).
         pub const PAGER: Rights = Rights(Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::MANAGE.0);
-        /// The VMO of a pager: the VMO rights, without COMMIT (committing would put zeros where the pager's data belongs).
-        pub const PAGER_VMO: Rights = Self::VMO;
-        /// The handle `pager_create_vmo` returns with `vmo_flags::FILE` (STR15): `PAGER_VMO` and WAIT, the right to wait for the signal NO_HOLDERS. The object is the file's maker from its creation,
-        /// and this is the only handle to a **new** object (made by the call, handed to its caller alone) that has WAIT by default; the other is the handle `vmo_create_maker` returns (the source's rights and WAIT).
-        pub const PAGER_FILE: Rights = Rights(Self::PAGER_VMO.0 | Self::WAIT.0);
+        /// The handle `pager_create_vmo` returns (STR15, STR22): the VMO rights **without TRANSFER**, and WAIT, the right to wait for the signal NO_HOLDERS. It cannot be sent in a message, and nor can a duplicate
+        /// (`handle_duplicate` cannot add a right), so no program is sent a pager's VMO (`process_clone_handles` into a process of the same job copies it, as it copies any handle with DUPLICATE: that is no message, and the caller need not be its holder). The object is the file's maker from its creation, and this is the only handle to a **new** object (made by
+        /// the call, handed to its caller alone) that has WAIT by default; the other is the handle `vmo_create_maker` returns (the source's rights and WAIT).
+        pub const PAGER_FILE: Rights = Rights((Self::VMO.0 & !Self::TRANSFER.0) | Self::WAIT.0);
         pub const THREAD: Rights = Rights(
             Self::DUPLICATE.0
                 | Self::TRANSFER.0
@@ -567,15 +566,7 @@ pub mod vmo_flags {
     pub const LARGE: u64 = 4;
     /// The bytes of one large page (a level-1 leaf of Sv39) and the size a LARGE VMO is a multiple of.
     pub const LARGE_BLOCK_BYTES: u64 = 2 << 20;
-    /// `pager_create_vmo` only (STR3, OD394): a **file** VMO. It has the largest size a VMO may have (`abi::user::TOP`) for its whole life, a content size (the call's `bytes`, which
-    /// need not be a multiple of a page) and no RESIZABLE: it grows and shrinks by its content size alone (`vmo_set_content_size`, a stream write), and `vmo_set_size` of it is
-    /// ACCESS_DENIED. A touch at or past the end of the last page that holds content fails at once and the pager is asked for nothing. Alone: not with RESIZABLE.
-    pub const FILE: u64 = 8;
-    /// `pager_create_vmo` only, with FILE (STR4, OD394, ABI 27.6): **a page goes from clean to dirty, or comes into being by growth, only if the server has granted it** (`pager_grant`). A write through a File
-    /// of the VMO (a stream or `vmo_write`), a store through a mapping and a kernel copy into one wait for the grant, which the first use spends; the server's own writes through the handle `pager_create_vmo` returned
-    /// need none. A failed grant ends the write short or fails it, and a mapped store is an exception of kind PAGER. `futex_lock_pi` of a shared word in such a VMO is NOT_SUPPORTED.
-    pub const TRAP_DIRTY: u64 = 16;
-    /// `pager_create_vmo` only, with FILE (STR5, OD394, ABI 27.7): **the writer pays**. A page of the VMO that a process of another job than the VMO's makes (a write that grows the file) or
+    /// `pager_create_vmo` only (STR5, OD394, ABI 27.7; the only flag of that call from ABI 37.0, STR22: every VMO it makes is a file VMO, and the bits 1, 8 and 16 are INVALID_ARGS): **the writer pays**. A page of the VMO that a process of another job than the VMO's makes (a write that grows the file) or
     /// dirties (a write through a File, a store through a mapping, a kernel copy) is charged to that process's job and not to the VMO's (the server's), and goes back to the VMO's job when
     /// the page is clean again (`pager_writeback_done`, whose second result register `a2` counts the pages it could not give back). A writer with no room is refused QUOTA. Without the
     /// flag the VMO's job pays for every page, as before 27.7.
@@ -888,7 +879,7 @@ pub mod info {
         pub const PAGER: u64 = 8;
         /// A pager's VMO made with `vmo_flags::WRITER_PAYS`.
         pub const WRITER_PAYS: u64 = 16;
-        /// A pager allows the VMO's growth by grants (`pager_grant`: a pager's own VMO made with TRAP_DIRTY, or one `pager_attach_grants` named a granter for).
+        /// A pager allows the VMO's growth by grants (`pager_grant`: a pager's own VMO, or one `pager_attach_grants` named a granter for).
         pub const GRANT_LIMITED: u64 = 32;
         /// A child made from a handle without WRITE, or a private child that was sealed: no handle to it can write it.
         pub const READ_ONLY: u64 = 64;
@@ -898,7 +889,7 @@ pub mod info {
         pub const PHYSICAL: u64 = 256;
         /// Made by `vmo_create_dma_in`: memory a device may be given.
         pub const DMA: u64 = 512;
-        /// **This handle's object** is the file's maker (`pager_create_vmo` with FILE, or `vmo_create_maker`): the VMO handle a server holds, and not another handle on the VMO.
+        /// **This handle's object** is the file's maker (`pager_create_vmo`, or `vmo_create_maker`): the VMO handle a server holds, and not another handle on the VMO.
         pub const MAKER: u64 = 1024;
     }
 
@@ -914,7 +905,7 @@ pub mod info {
             committed_pages,
             /// The VMO's content size in bytes: every VMO has one from its creation (STR18), the byte count it was made with, not rounded (`vmo_set_content_size`, a stream write and `vmo_set_size` move it).
             content_size,
-            /// When its content last changed, on the monotonic clock in nanoseconds (its creation time until it changes, for a VMO made by `vmo_create`, `vmo_create_child` or `pager_create_vmo` with FILE and for the kernel's own; 0 until the first change for a LARGE, DMA, physical or non-FILE pager VMO).
+            /// When its content last changed, on the monotonic clock in nanoseconds (its creation time until it changes, for a VMO made by `vmo_create`, `vmo_create_child` or `pager_create_vmo` and for the kernel's own; 0 until the first change for a LARGE, DMA or physical VMO).
             modified_ns,
             /// The holders outside the maker (STR7): Files, streams made from a File, regions mapped through a File, PRIVATE children made from a File and pending read requests made
             /// from a File. 0 for a VMO nothing has made a file record for (STR18).
@@ -956,7 +947,7 @@ pub mod info {
         FileInfo {
             /// [`file_flags`]: COPY for a private copy made by `file_copy`.
             flags,
-            /// The content size in bytes: the file's length. A File over a pager's VMO made without FILE, whose size the server moves with `vmo_set_size`, reports the VMO's size, as a read request on it ends there (until STR22).
+            /// The content size in bytes: the file's length.
             content_size,
             /// When the content last changed, on the monotonic clock in nanoseconds.
             modified_ns,
@@ -1270,7 +1261,7 @@ pub mod signals {
     /// object kind: this one is a timer's.
     pub const SIGNALED: u32 = 1 << 12;
     /// A file VMO's maker's own handle: nothing outside the maker holds the file (STR7, OD396; KERNEL-V1-SPEC amendment of 2026-12-20, item 7). A level: up while no File, stream, mapping,
-    /// PRIVATE child or read request made from a File of the VMO is alive, and so up from the claim (`pager_create_vmo` with FILE, which claims at creation, or `vmo_create_maker`, STR15)
+    /// PRIVATE child or read request made from a File of the VMO is alive, and so up from the claim (`pager_create_vmo`, which claims at creation, or `vmo_create_maker`, STR15)
     /// until `file_create` makes the first File. Signal bits are per object kind: this one is a VMO object's.
     pub const NO_HOLDERS: u32 = 1 << 13;
     /// User signals: bits 24 to 31, changed only by `event_signal`.
@@ -1739,7 +1730,7 @@ pub mod syscall {
         EXCEPTION_RESUME = 97,
         /// `pager_create() -> (pager, channel)` (MM9).
         PAGER_CREATE = 103,
-        /// `pager_create_vmo(pager, key, bytes, flags) -> vmo`; `flags` is `vmo_flags::RESIZABLE` or 0 (OD248).
+        /// `pager_create_vmo(pager, key, bytes, flags, job) -> vmo` (STR22, ABI 37.0): a **file** VMO (the largest size, a content size of `bytes`, pages that go dirty only with the pager's grant); `flags` is `vmo_flags::WRITER_PAYS` or 0.
         PAGER_CREATE_VMO = 104,
         /// `pager_supply(pager, vmo, offset, length, source, source_offset)`.
         PAGER_SUPPLY = 105,
@@ -1871,7 +1862,7 @@ pub mod pager {
     pub const GRANT: u64 = 3;
     /// The fifth word of a GRANT request when a fault made it (a mapped store, or a kernel copy into a mapped page), not a stream write (STR26, ABI 34.0): a pager never makes a call wait for room, but may leave a fault's request while it makes room.
     pub const BY_FAULT: u64 = 1;
-    /// The header of the buffer `pager_query_dirty` fills for a file VMO (`vmo_flags::FILE`, STR3, ABI 27.5): the content size and `modified_ns`, two little-endian words, before the pairs.
+    /// The header of the buffer `pager_query_dirty` fills (STR3, ABI 27.5; of every pager's VMO from ABI 37.0, STR22): the content size and `modified_ns`, two little-endian words, before the pairs.
     pub const DIRTY_HEADER_BYTES: usize = 16;
 }
 

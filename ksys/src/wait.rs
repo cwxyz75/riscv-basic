@@ -575,10 +575,10 @@ pub fn futex_pi_resolve<M: PhysMem>(
     })
 }
 
-/// Is the VMO a shared PI word lies in one made with `TRAP_DIRTY` (STR4)? A frame of its own (KT13).
+/// Is the VMO a shared PI word lies in a pager's own (STR4)? A frame of its own (KT13).
 #[inline(never)]
 fn pi_word_trapped<M: PhysMem>(mem: &mut dyn MemAccess<M>, vmo: kcore::aspace::VmoRef) -> bool {
-    let trapped = mem.fam(vmo).vmos.is_trapped(vmo.id);
+    let trapped = mem.fam(vmo).vmos.is_pager(vmo.id);
     mem.end();
     trapped
 }

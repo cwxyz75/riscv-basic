@@ -130,18 +130,11 @@ impl W {
         .unwrap()
         .0
     }
+    /// A pager's VMO (a file VMO, STR22) of `pages` pages of content, and a handle to it.
     pub fn pager_vmo(&mut self, pages: u64) -> (u64, u64) {
-        let id = self.vmos.create_pager_in(
-            &mut self.jobs,
-            pages,
-            JobId::ROOT,
-            (self.pid, Some(self.pobj)),
-            0x5a,
-            self.vmos.host_uids(1),
-        );
-        (id.id, self.vmo_handle(id.id, Rights::PAGER_VMO))
+        self.file_pager_vmo(pages * PAGE)
     }
-    /// A file VMO a pager made (FILE, STR3) of `content` bytes, and a handle to it.
+    /// A pager's VMO (a file VMO: STR3, STR22) of `content` bytes, and a handle to it.
     pub fn file_pager_vmo(&mut self, content: u64) -> (u64, u64) {
         let id = self
             .vmos
@@ -155,7 +148,28 @@ impl W {
                 0,
             )
             .unwrap();
-        (id.id, self.vmo_handle(id.id, Rights::PAGER_VMO))
+        (id.id, self.vmo_handle(id.id, Rights::PAGER_FILE))
+    }
+    /// A cut of the pager's VMO `vmo` to `bytes` of content (`vmo_set_content_size`, STR22: the only way its end moves), with the drop of the pages past it, and the waits it ends
+    /// (`pager_shrunk`) ended: the pager's waiters look again and find the end.
+    pub fn cut(&mut self, vmo: u64, bytes: u64) {
+        use kcore::aspace::FileAt;
+        let mut at = FileAt::NEW;
+        while !self
+            .vmos
+            .set_content_size_step(&mut self.mm, &mut self.jobs, vmo, bytes, 7, &mut at)
+            .unwrap()
+        {}
+        if at.cut_range().is_some() {
+            self.vmos
+                .file_cut_run(&mut self.mm, &mut self.jobs, vmo)
+                .unwrap();
+        }
+        let vr = self.vmos.vr(vmo);
+        let mut mem = kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
+        let e = ksys::pager::pager_shrunk(&mut mem, vr).unwrap();
+        drop(mem);
+        ksys::pager::end_waits(&mut self.env, &e);
     }
     /// An anonymous VMO of `pages` pages, page `i` filled with `fill + i`.
     pub fn anon(&mut self, pages: u64, fill: u8) -> (u64, u64) {

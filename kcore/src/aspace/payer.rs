@@ -379,7 +379,7 @@ impl Vmos {
             let page = first.saturating_add(i as u64);
             if !self
                 .vmo(id)
-                .is_some_and(|v| v.is_file_pager() && kind_at(v, plan, (first, i)) == Kind::Fresh)
+                .is_some_and(|v| v.has_pager() && kind_at(v, plan, (first, i)) == Kind::Fresh)
             {
                 continue;
             }

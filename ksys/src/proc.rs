@@ -994,9 +994,10 @@ fn range_start<M: PhysMem>(
 }
 
 /// V1 (INVARIANTS): a process of another job than the VMO's holds its mapping on the promise that touching it never ends it; taking pages from
-/// under such a mapping would break that when a touch past a new end, or of a page of a RESERVE or pager's VMO that goes, is a fault. An ordinary
+/// under such a mapping would break that when a touch past a new end, or of a page of a RESERVE VMO that goes, is a fault. An ordinary
 /// VMO that is only decommitted is paid for whole and keeps its charge (its pages read as zeros and fault in again), so the promise holds without
-/// the check (OD192), and a pager's VMO that is only decommitted makes the next touch a request to the pager, charged to nobody (OD234). The holder's
+/// the check (OD192), and a pager's VMO that is only decommitted makes the next touch a request to the pager, charged to nobody (OD234). A pager's VMO
+/// is never resized (STR22: it has the largest size for its whole life, so `resizing` is never true for one, and OD248's exemption of its resize is gone). The holder's
 /// own job may take pages back; a stranger's mapping stops the call. A frame of its own (KT13).
 #[inline(never)]
 fn range_strangers(
@@ -1007,9 +1008,8 @@ fn range_strangers(
     resizing: bool,
 ) -> Result<(), Status> {
     let vmo_job = vmos.job_of(id.id).ok_or(Status::BadHandle)?;
-    // (OD234, T317: a pager's VMO may be decommitted or shrunk under a stranger's mapping: the next touch of a page that is still inside is a request
-    // to the pager, charged to nobody, and a touch past the new end is a fault, as a file's mapping past its end is, V4's pager exemption)
-    if !vmos.is_pager(id.id) && (resizing || vmos.is_tracked(id.id)) {
+    // (OD234, T317: a pager's VMO may be decommitted under a stranger's mapping: the next touch of a page is a request to the pager, charged to nobody; a resize is no pager's)
+    if resizing || (!vmos.is_pager(id.id) && vmos.is_tracked(id.id)) {
         return stranger_verdict(procs, vmos, id, (first, count), (vmo_job, false));
     }
     Ok(())
