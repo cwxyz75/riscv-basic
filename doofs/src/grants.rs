@@ -182,6 +182,8 @@ pub struct Grants {
     busy: bool,
     /// What the room at the front of the queue is to be set to when `serve_room` leaves it parked: its new `pending` (a rescan was done) and whether it parked for a busy file (it will rescan next).
     room_next: Option<(BTreeSet<u64>, bool)>,
+    /// The files found busy to the idle-only revoke in this request (or this look at a room): not asked again before the next one.
+    busy_files: BTreeSet<u64>,
     /// The pages `[first, first + asked)` of the request being granted: a record of the writer's own file that meets them is not written for room (its writer is about to store there).
     window: (u64, u64),
     /// How many records the promises of one request write in all (`PROMISE_WRITES`; a test sets it lower).
@@ -227,6 +229,7 @@ impl Grants {
             by_fault: false,
             busy: false,
             room_next: None,
+            busy_files: BTreeSet::new(),
             window: (0, 0),
             promise_writes: PROMISE_WRITES,
             req_writes: 0,
@@ -362,11 +365,9 @@ impl Grants {
         let mut kept: BTreeSet<u64> = BTreeSet::new();
         while !done(self, fs) {
             let keep = self.keep;
-            let Some((&st, &node)) = self
-                .spare
-                .iter()
-                .find(|(st, n)| Some(**n) != keep && !kept.contains(*st))
-            else {
+            let Some((&st, &node)) = self.spare.iter().find(|(st, n)| {
+                Some(**n) != keep && !kept.contains(*st) && !self.busy_files.contains(*n)
+            }) else {
                 break;
             };
             let Some(recs) = self.files.get_mut(&node) else {
@@ -423,6 +424,8 @@ impl Grants {
             }
             if busy_here {
                 self.busy = true;
+                // (found busy once in this request: not asked again by a later round of it, one query a file a request)
+                self.busy_files.insert(node);
             }
             if recs.is_empty() {
                 self.files.remove(&node);
@@ -543,6 +546,7 @@ impl Grants {
     ) -> Answer {
         self.stats.requests += 1;
         self.busy = false;
+        self.busy_files.clear();
         self.keep = Some(node);
         self.by_fault = fault;
         let answer = self.request_for(p, cache, fs, wall, node, offset, length, fault);
@@ -665,13 +669,17 @@ impl Grants {
                 // when the writeback ends)
                 Answer::Granted(n) => granted += n,
                 Answer::Refused(st) => {
-                    // (refused for space: `grant` failed the range, the faults in it with it, and their requests are no longer wanted)
-                    self.held.retain(|h| match h {
-                        Held::Fault(h) => {
-                            h.node != node || h.offset / PAGE >= b || h.offset / PAGE < a
-                        }
-                        Held::Room(_) => true,
-                    });
+                    // (refused for space: `grant` failed the range, the faults in it with it, and their requests are no longer wanted. **A refusal for the budget (a busy file, a record left to write) drops
+                    // nothing**: the kernel's `BUDGET` never ends a fault and asks again for it only if the key's last request said call, so a fault the server forgot would wait for ever; it stays held and is
+                    // served when the writeback ends or the file is idle)
+                    if st != status::BUDGET {
+                        self.held.retain(|h| match h {
+                            Held::Fault(h) => {
+                                h.node != node || h.offset / PAGE >= b || h.offset / PAGE < a
+                            }
+                            Held::Room(_) => true,
+                        });
+                    }
                     refused = true;
                     last = st;
                 }
@@ -1079,6 +1087,7 @@ impl Grants {
         let dirty_left = self.pending_left(p, r, idle);
         let left = dirty_left;
         self.busy = false;
+        self.busy_files.clear();
         let (start, length) = match r.offset {
             Some(o) => (o, r.length),
             // (the end as it is now; a kernel that cannot say refuses the request, and nothing is granted at page 0)

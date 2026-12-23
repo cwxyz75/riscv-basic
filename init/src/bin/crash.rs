@@ -98,15 +98,6 @@ pub fn app_main() -> i32 {
                 rt::sys::channel_write(rt::BOOTSTRAP, answer.as_ptr(), 4, core::ptr::null(), 0);
             }
         }
-        90 => {
-            // T394: a thread of one store. It says it is ready; the first message it is sent is the signal: it then stores one byte at 0x5d4_1000, a page of a mapped trapped file that the parent mapped
-            // into it (a clean page: the store faults, asks the server for the grant and waits for it, so a kill finds it there).
-            rt::sys::channel_write(rt::BOOTSTRAP, b"r".as_ptr(), 1, core::ptr::null(), 0);
-            rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::READABLE, u64::MAX);
-            // SAFETY: the parent mapped a page read-write at this address before it sent the signal.
-            unsafe { core::ptr::write_volatile(0x5d4_1000 as *mut u8, 0x5a) };
-            return 0;
-        }
         89 => {
             // T394: a writer of one call. It says it is ready; the message `B` and eight bytes (a length) carries one handle, a file's stream; it writes the length from a buffer of its own heap to offset 0 of the
             // stream in one call: the call asks the server for leave and waits for the grant (the server may be stopped), so a kill finds it there.
@@ -134,9 +125,9 @@ pub fn app_main() -> i32 {
                     rt::abi::signals::READABLE | rt::abi::signals::PEER_CLOSED,
                     u64::MAX,
                 );
-                let (mut msg, mut got) = ([0u8; 17], [0u64; 2]);
+                let (mut msg, mut got) = ([0u8; 9], [0u64; 2]);
                 let r =
-                    rt::sys::channel_read(rt::BOOTSTRAP, msg.as_mut_ptr(), 17, got.as_mut_ptr(), 2);
+                    rt::sys::channel_read(rt::BOOTSTRAP, msg.as_mut_ptr(), 9, got.as_mut_ptr(), 2);
                 if r.status != 0 {
                     return 100;
                 }
@@ -144,14 +135,9 @@ pub fn app_main() -> i32 {
                     fs = rt::fs::Fs::with_stream(got[0], got[1]);
                     continue;
                 }
-                if msg[0] == b'W' && (r.a1 == 9 || r.a1 == 17) {
+                if msg[0] == b'W' && r.a1 == 9 {
                     let n = u64::from_le_bytes(msg[1..9].try_into().unwrap_or([0; 8])) as usize;
-                    // (a message of 17 bytes names the offset to write from, T394)
-                    let start = if r.a1 == 17 {
-                        u64::from_le_bytes(msg[9..17].try_into().unwrap_or([0; 8])) as usize
-                    } else {
-                        0
-                    };
+                    let start = 0usize;
                     let t0 = rt::sys::clock_get();
                     let mut buf = alloc::vec![0u8; 64 * 1024];
                     let mut off = start;

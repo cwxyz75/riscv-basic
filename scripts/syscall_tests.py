@@ -34,6 +34,8 @@ HOST_COVERS = {
     # STR15: the maker's object is refused at the registry's cap too, and the reference the call took is given back
     ("vmo_create_maker", "NO_MEMORY"): "host:kcore/tests/object_room.rs::the_object_cap_refuses_a_maker_and_makes_nothing",
     # STR4: the trapped file's `pager_revoke` reads a length (the suite has the wrapper `pager_revoke_range`, which this check does not know for `pager_revoke`)
+    # T394: the idle-only flag answers SHOULD_WAIT while a call has asked for leave, which the suite cannot hold still (the host's test counts the call by hand)
+    ("pager_revoke", "SHOULD_WAIT"): "host:ksys/tests/trap_calls.rs::the_idle_only_flag_of_pager_revoke_answers_should_wait_while_a_call_has_asked_and_other_bits_are_refused",
     ("pager_revoke", "TOO_BIG"): "host:ksys/tests/trap_calls.rs::the_revoke_of_a_trapped_file_reads_a_length_and_answers_the_bytes_taken_back",
     # STR4: the leaf of a trapped file's grant is refused by the job's kernel-byte limit, and by a failing allocation, on the host
     ("pager_grant", "QUOTA"): "host:ksys/tests/trap_calls.rs::a_grant_with_no_quota_for_its_leaf_is_refused_and_grants_nothing",

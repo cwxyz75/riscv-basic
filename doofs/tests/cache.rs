@@ -324,6 +324,10 @@ impl Pages for Kernel {
         for p in page..page + count {
             n += u64::from(v.granted.remove(&p));
         }
+        // (a grant taken from a file with a call in progress, by any path: what the pull rule keeps at 0 in this schedule)
+        if n > 0 && self.asking.contains(&node) {
+            self.taken_while_asking += 1;
+        }
         Ok(n * PAGE)
     }
     fn revoke_idle(
@@ -332,13 +336,10 @@ impl Pages for Kernel {
         page: u64,
         count: u64,
     ) -> Result<Option<u64>, PagerError> {
-        if self.asking.contains(&node) {
-            if !self.ignore_busy {
-                self.idle_wanted.insert(node);
-                self.busy_answers += 1;
-                return Ok(None);
-            }
-            self.taken_while_asking += 1;
+        if self.asking.contains(&node) && !self.ignore_busy {
+            self.idle_wanted.insert(node);
+            self.busy_answers += 1;
+            return Ok(None);
         }
         self.revoke(node, page, count).map(Some)
     }
@@ -2291,7 +2292,7 @@ fn a_writer_that_asks_for_room_and_never_writes_pins_nothing() {
     assert!(k.granted(a) < granted_a, "a's spare grants were taken back");
 }
 
-/// One writer of the pull rule's discriminator: a state machine of stream-write calls of `CALL_PAGES` pages (look, ask, store), as the kernel does them: a call that lacks leave **counts itself** before its first request
+/// One writer of the pull rule's schedule test: a state machine of stream-write calls of `CALL_PAGES` pages (look, ask, store), as the kernel does them: a call that lacks leave **counts itself** before its first request
 /// (`Kernel::ask_begin`) and uncounts itself when it returns (`ask_end`: every exit, a refusal included).
 struct Wr {
     node: NodeId,
@@ -2312,7 +2313,7 @@ enum WState {
 
 const CALL_PAGES: u64 = 128;
 
-/// The outcome of one run of the discriminator: the rounds it took, and the figures the schedule is judged by.
+/// The outcome of one run of the schedule: the rounds it took, and the figures the schedule is judged by.
 struct Disc {
     rounds: u64,
     finished: bool,
@@ -2435,7 +2436,7 @@ fn two_writers_pull_schedule(total: u64, ignore_busy: bool, max_rounds: u64) -> 
     }
 }
 
-/// T394 (the pull rule): **the discriminator.** Under the schedule where the server answers every queued request before any writer runs, two writers over the limit both finish within a small bound of rounds and of
+/// T394 (the pull rule): **a regression test of the server's busy handling (`take_spares`, a room's rescan), not the acceptance check: it passes on the server of the base (19 requests against the bound of 40), because the fake kernel does not model the claim's effect on the base's own request pattern; the suite's two-writer tests are the acceptance check.** Under the schedule where the server answers every queued request before any writer runs, two writers over the limit both finish within a small bound of rounds and of
 /// requests, and **nothing is taken back from a file with a call in progress** (the idle-only revoke answered busy at least once, so the schedule does meet the case). The mutant, an idle-only revoke that ignores the
 /// calls in progress (what the push design's server, and the base's, did: any spare is taken), takes a grant from under the writer it was made for: the figure that must stay 0 is not 0, and the writers ask more.
 #[test]
@@ -2758,4 +2759,33 @@ fn a_room_parked_for_a_busy_file_is_served_when_the_call_returns_and_the_notice_
         "{:?}",
         done.iter().map(|d| d.result).collect::<Vec<_>>()
     );
+}
+
+/// T394 (round 6, B1): a refusal for the **budget** of a call never removes a held fault. A fault is held at page 10 (the limit is reached, a pass is under way); a call over pages 8..24 of the same file finds the
+/// limit reached and the grant for the held page refused for the budget (the request's bound left a record unwritten: `set_promise_writes(0)`): the kernel's `BUDGET` never ends a fault and asks again only if the key's
+/// last request said call, so a fault the server forgot waits for ever. It stays held; only a refusal for space drops it.
+#[test]
+fn a_refusal_for_the_budget_of_a_call_leaves_the_held_fault_held() {
+    let mut f = fs(1190);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    let a = at_the_limit(&mut f, &mut k, &mut c, &mut g);
+    let w = open_file(&mut c, &mut k, &mut f, "w");
+    g.begin_pass();
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, 0, w, 10 * PAGE, PAGE, true),
+        Answer::Held
+    );
+    g.set_promise_writes(0);
+    let r = g.request(&mut k, &mut c, &mut f, 0, w, 8 * PAGE, 16 * PAGE, false);
+    assert_eq!(
+        r,
+        Answer::Refused(status::BUDGET),
+        "the call is refused for the budget"
+    );
+    assert_eq!(
+        g.held_pages(),
+        vec![(w, 10)],
+        "the fault the kernel still waits for is still held"
+    );
+    let _ = a;
 }

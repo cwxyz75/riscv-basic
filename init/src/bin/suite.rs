@@ -25177,7 +25177,7 @@ fn pager_request_within(ch: u64, ticks: u64) -> Result<(u64, u64, u64, u64), Det
     Ok((w(0), w(1), w(2), w(3)))
 }
 
-/// [`pager_request`] for a pager that answers grants: `None` for a notice (`UNUSED`, `UNUSED_FAULT`: a GRANT request that asks nothing), which the caller skips.
+/// [`pager_request`] for a pager that answers grants: `None` for the look-again notice (`UNUSED`: a GRANT request that asks nothing), which the caller skips.
 fn pager_request_asking(ch: u64) -> Result<Option<(u64, u64, u64, u64)>, Detail> {
     let r = sys::object_wait(ch, sig::READABLE, sys::clock_get() + 1000);
     ensure_eq!(r.status, 0, "a request arrives");
@@ -48268,17 +48268,17 @@ fn two_writers_asking_together_over_the_limit_both_finish() -> Outcome {
 }
 
 /// T394: the same with files of 300 pages each (together 2.4 of the 6 MiB of the volume: the file system needs about half as much again for its journal and its metadata, so the promises for the grants
-/// of a writer that holds a fresh grant and the other's request for room meet the end of the volume). Neither is refused for space while the other's records can still be written or given back, and
+/// of a writer's grants and the other's request for room meet the end of the volume). Neither is refused for space while the other's records can still be written or given back, and
 /// the refusal is the budget. 500 pages each was refused for space once in about eight runs at four harts before the last resort in `promise` (STR10) and has not been re-measured since.
 fn two_writers_over_the_limit_and_the_volume_both_finish() -> Outcome {
     two_writers("fsdtwov", 300, false)
 }
 
-/// T394 (B2, the notice): **a writer that was granted and is gone does not hold the others up.** With a limit of 128 pages (`DIRTY_PAGES=64`) a child writes 128 pages in one call to a file of `fsd`, while `fsd` is
-/// suspended: the call asks for leave of the whole 128 pages and waits for the answer. This process kills it there, and lets `fsd` run: `fsd` finds the request (it was written first) and grants it, two fresh
-/// records of 64 pages, the whole limit, to a writer that is gone, and then finds the kernel's notice that the grant went unused (a GRANT request whose fifth word is 2). Only then can the second writer, a file of
-/// 300 pages written here in a thread (a deadline of 30 s, never an unbounded wait), be given room: **without the notice its `MakeRoom` waits for the dead writer's fresh grant for ever** (mutation-checked: a kernel
-/// that sends no notice makes this test fail at the deadline). The second file is whole.
+/// T394 (the pull rule): **a writer that was asking and is gone does not hold the others up.** With a limit of 128 pages (`DIRTY_PAGES=64`) a child writes 128 pages in one call to a file of `fsd`, while `fsd` is
+/// suspended: the call asks for leave of the whole 128 pages and waits for the answer. This process kills it there, and lets `fsd` run: `fsd` finds the request (it was written first) and grants it, two records of
+/// 64 pages, the whole limit, to a writer that is gone; the kernel uncounted the call at its exit, so the file is idle and the pager takes the grants back (the idle-only `pager_revoke`). Only then can the second
+/// writer, a file of 300 pages written here in a thread (a deadline of 30 s, never an unbounded wait), be given room (mutation-checked: a kernel that does not uncount a call at its exit makes this test fail at the
+/// deadline). The second file is whole.
 fn a_granted_writer_that_is_killed_does_not_hold_up_the_second_writer() -> Outcome {
     let Some(mut rig) = DiskRig::start("fsdkill")? else {
         return Ok(());

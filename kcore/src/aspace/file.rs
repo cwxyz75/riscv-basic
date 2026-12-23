@@ -1864,6 +1864,15 @@ impl Vmos {
         }
     }
 
+    /// The notice [`Vmos::ask_end`] owed could not be written (a full channel, a dead pager): the mark is set again, so that the next call of the file to return owes it (T394).
+    pub fn ask_rearm(&mut self, id: u64) {
+        if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
+            if let Some(f) = v.file.as_deref_mut() {
+                f.idle_wanted = true;
+            }
+        }
+    }
+
     /// How many calls of file VMO `id` have asked for leave and not returned (T394; a leak check).
     pub fn asking_of(&self, id: u64) -> u32 {
         self.vmo(id)

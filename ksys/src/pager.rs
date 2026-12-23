@@ -2675,7 +2675,13 @@ pub fn ask_count<M: PhysMem, E: Env + ?Sized>(
     };
     let end = ipc::with_pager(env.reg(), obj, |p| p.alive.then_some(p.end_obj)).flatten();
     let msg = request_bytes([key, 0, 0, abi::pager::GRANT, abi::pager::UNUSED]);
-    end.is_some_and(|e| env.write(e, &msg).is_ok())
+    let sent = end.is_some_and(|e| env.write(e, &msg).is_ok());
+    if !sent {
+        // (the notice is not lost: the mark is set again, and the next call of the file to return owes it. The pager looks at its rooms at every wake and at the commit tick as well)
+        mem.fam(vmo).vmos.ask_rearm(vmo.id);
+        mem.end();
+    }
+    sent
 }
 
 /// `pager_attach_grants(pager, vmo, key)`: the checks and the attach, in the caller's section. The pager needs MANAGE and is no swap area's; the VMO needs RESIZE, is an ordinary resizable one

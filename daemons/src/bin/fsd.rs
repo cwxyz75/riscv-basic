@@ -774,6 +774,8 @@ impl Volume {
     /// Serve the requests the kernel has written on the pager's channel (a bounded batch per wake-up, so that the connections are not starved): a page nobody supplied (READ) and leave to dirty
     /// pages (GRANT). The notice that a page went dirty (WRITEBACK) says nothing the grants did not (every dirty page was granted, and a grant has a record), but a `MakeRoom` that waits for a grant nothing was stored under looks again at it.
     fn page_requests(&mut self) {
+        // (whatever the requests were, the rooms that wait are looked at once when the batch is done: a "look again" notice the kernel could not write is not what a room waits for, T394)
+        let mut woke = false;
         for _ in 0..16 {
             let mut b = [0u8; rt::abi::pager::REQUEST_BYTES];
             let r = sys::channel_read(
@@ -786,6 +788,7 @@ impl Volume {
             if r.status != 0 || r.a1 as usize != b.len() {
                 break;
             }
+            woke = true;
             let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
             let (node, offset, len, kind, who) = (w(0), w(1), w(2), w(3), w(4));
             if kind == rt::abi::pager::READ {
@@ -799,6 +802,9 @@ impl Volume {
                 // (a page went dirty: a `MakeRoom` that waited for a grant nothing was stored under looks again, T394)
                 self.serve_rooms();
             }
+        }
+        if woke {
+            self.serve_rooms();
         }
     }
 

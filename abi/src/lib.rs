@@ -1862,11 +1862,11 @@ pub mod pager {
     pub const GRANT: u64 = 3;
     /// The fifth word of a GRANT request when a fault made it (a mapped store, or a kernel copy into a mapped page), not a stream write (STR26, ABI 34.0): a pager never makes a call wait for room, but may leave a fault's request while it makes room.
     pub const BY_FAULT: u64 = 1;
-    /// The fifth word of a GRANT request that is a **notice**, not a request (T394, ABI 37.1; the pull rule): **"look again"**. It has no offset, no length and no range (both words are 0) and means nothing but this: an
+    /// The fifth word of a GRANT request that is a **notice**, not a request (T394, ABI 38.0; the pull rule): **"look again"**. It has no offset, no length and no range (both words are 0) and means nothing but this: an
     /// idle-only `pager_revoke` of the file (`REVOKE_IDLE`) was answered busy, and the last stream-write call of the file that had asked for leave has returned since, so the pager may revoke again. It is not a request
     /// (it has no answer), it is posted at most once for the busy answer, and a spurious, duplicate or late copy only makes the pager look again: a pager that does not know it ignores it, and `asks_for_grant` says which requests to answer.
     pub const UNUSED: u64 = 2;
-    /// The flag (word 4 of the call) that makes `pager_revoke` **idle-only** (T394, ABI 37.1): if a stream-write call of the file has asked the pager for leave and not yet returned, nothing is taken back, the call
+    /// The flag (word 4 of the call) that makes `pager_revoke` **idle-only** (T394, ABI 38.0): if a stream-write call of the file has asked the pager for leave and not yet returned, nothing is taken back, the call
     /// answers `SHOULD_WAIT` ("busy") and the pager is owed one `UNUSED` notice when the last such call returns. Any other bit of word 4 is INVALID_ARGS.
     pub const REVOKE_IDLE: u64 = 1;
     /// Is a request of kind `kind` with fifth word `who` a **request for a grant** (a GRANT that is not the notice `UNUSED`)? A pager that answers GRANT requests answers only these (T394, S4): the notice has no answer.

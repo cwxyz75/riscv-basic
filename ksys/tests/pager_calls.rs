@@ -2097,6 +2097,28 @@ fn the_idle_only_revoke_is_busy_while_a_call_has_asked_and_the_notice_is_owed_on
     assert_eq!(w.vmos.granted_pages(id), 0);
 }
 
+/// T394 (S2): a notice that could not be written is not lost: `ask_rearm` sets the mark again, so the next call of the file to return owes it (and a rearm of a file nobody asked about is harmless).
+#[test]
+fn a_notice_that_could_not_be_written_is_owed_again_by_the_next_call_to_return() {
+    let mut w = world();
+    let (id, _h) = w.pager_vmo(5, 8);
+    assert!(w.vmos.ask_begin(id));
+    assert_eq!(
+        w.vmos.trap_revoke_idle(&mut w.jobs, id, w.pid, (0, 8)),
+        Ok(None)
+    );
+    assert!(w.vmos.ask_end(id), "owed once");
+    assert!(!w.vmos.ask_end(id), "and not twice");
+    w.vmos.ask_rearm(id);
+    assert!(w.vmos.ask_begin(id));
+    assert!(
+        w.vmos.ask_end(id),
+        "the mark was set again: owed by the next call to return"
+    );
+    assert!(w.vmos.ask_begin(id));
+    assert!(!w.vmos.ask_end(id), "and only once");
+}
+
 /// T394 (the pull rule, no lost wake): a busy answer and the end of the call race under shuttle, **on the real `Vmos`** under one lock standing for the family's: the pager's idle-only revoke and a call's begin and end,
 /// in every order shuttle explores. Whatever the order: **a busy answer is always followed by exactly one notice owed** (the call that answers busy has not returned yet, so its end sees the mark), **an idle answer owes
 /// none**, and the grants are taken exactly when the answer is idle. The negative control is `Vmos::ask_end` that does not look at the mark (the call's return then owes nothing: the room that parked for the busy answer

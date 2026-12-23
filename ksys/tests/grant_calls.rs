@@ -660,6 +660,21 @@ fn the_calls_check_their_arguments() {
     );
 }
 
+/// T394 (ABI 38.0): the idle-only flag of `pager_revoke` is for a file the pager traps (a file with no limit): for a file **with a limit** it is INVALID_ARGS, as is any other bit of word 4.
+#[test]
+fn the_idle_only_flag_of_pager_revoke_is_refused_for_a_file_with_a_limit() {
+    let mut w = world();
+    let (_id, vh) = granted_file(&mut w, 16, 0);
+    for flags in [abi::pager::REVOKE_IDLE, 2] {
+        let a = [w.pager, vh, 0, 4 * PAGE, flags, 0];
+        assert_eq!(
+            w.call(|c, m| pager_revoke_in(c, m, a)),
+            Err(Status::InvalidArgs),
+            "word 4 = {flags}"
+        );
+    }
+}
+
 #[test]
 fn the_servers_own_growth_ends_the_waits_its_new_limit_covers() {
     let mut w = world();
