@@ -87,7 +87,21 @@ impl W {
         let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
         vmos.reserve_one().unwrap();
         let root = if pager {
-            vmos.create_pager_in(&mut jobs, ROOT_PAGES, job, (7, None), 1, vmos.host_uids(1))
+            // (STR22: a pager's VMO is a file: its content is the root's pages, and the server has granted every page, so a store is no request)
+            let r = vmos
+                .create_pager_file_in(
+                    &mut jobs,
+                    job,
+                    (7, None),
+                    1,
+                    (ROOT_PAGES * PAGE, 1),
+                    vmos.host_uids(1),
+                    0,
+                )
+                .unwrap();
+            vmos.trap_grant(&mut jobs, r.id, 7, (0, ROOT_PAGES))
+                .unwrap();
+            r
         } else {
             vmos.create_in(&mut jobs, ROOT_PAGES, job, vmos.host_uids(1))
                 .unwrap()
@@ -1744,14 +1758,18 @@ impl W {
             )
             .unwrap();
         self.vmos.reserve_one().unwrap();
-        let dst = self.vmos.create_pager_in(
-            &mut self.jobs,
-            size,
-            self.job,
-            (7, None),
-            0x77,
-            self.vmos.host_uids(1),
-        );
+        let dst = self
+            .vmos
+            .create_pager_file_in(
+                &mut self.jobs,
+                self.job,
+                (7, None),
+                0x77,
+                (size * PAGE, 1),
+                self.vmos.host_uids(1),
+                0,
+            )
+            .unwrap();
         let (n, write) = (1 + self.rng.below(3) as usize, self.rng.chance(50));
         self.mappers((src.id, size), n, write);
         self.vmos
@@ -1816,14 +1834,22 @@ impl W {
             )
             .unwrap();
         self.vmos.reserve_one().unwrap();
-        let pv = self.vmos.create_pager_in(
-            &mut self.jobs,
-            size,
-            self.job,
-            (7, None),
-            0x78,
-            self.vmos.host_uids(1),
-        );
+        let pv = self
+            .vmos
+            .create_pager_file_in(
+                &mut self.jobs,
+                self.job,
+                (7, None),
+                0x78,
+                (size * PAGE, 1),
+                self.vmos.host_uids(1),
+                0,
+            )
+            .unwrap();
+        // (STR22: the stores of the mappers below go dirty only with the server's grant)
+        self.vmos
+            .trap_grant(&mut self.jobs, pv.id, 7, (0, size))
+            .unwrap();
         self.vmos
             .supply(&mut self.mm, &mut self.jobs, pv.id, 0, size, src.id, 0)
             .map_err(|e| format!("supply: {e:?}"))?;

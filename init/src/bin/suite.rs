@@ -3075,7 +3075,8 @@ impl MemRig {
             "pager_fail",
             sys::pager_fail(self.pager, self.pv, 4096, 4096, S::PeerClosed as i32),
         )?;
-        let mut runs = [0u8; 64];
+        // (the header of the answer, 16 bytes, and four runs of 16)
+        let mut runs = [0u8; 80];
         want(
             "pager_query_dirty",
             sys::pager_query_dirty(self.pager, self.pv, 0, 4 * 4096, runs.as_mut_ptr(), 4),
@@ -25007,6 +25008,19 @@ extern "C" fn pg_server(_arg: usize) -> ! {
             PG_NOTICES.fetch_add(1, Ordering::SeqCst);
             continue;
         }
+        // (STR22: every pager's VMO is a file whose pages go dirty only with a grant: this server allows each write it is asked for)
+        if key == PG_KEY && kind == rt::abi::pager::GRANT {
+            let g = sys::pager_grant(
+                PG_PAGER.load(Ordering::SeqCst),
+                PG_VMO.load(Ordering::SeqCst),
+                off,
+                len,
+            );
+            if g.status != 0 {
+                PG_BAD.fetch_add(1, Ordering::SeqCst);
+            }
+            continue;
+        }
         // (NR1: a call over several absent pages asks for the run in one request: a multiple of a page, up to the VMO)
         if key != PG_KEY
             || kind != rt::abi::pager::READ
@@ -25056,6 +25070,11 @@ fn pager_vmo_of(pages: u64) -> Result<(u64, u64, u64), Detail> {
         "pager_create_vmo",
     )?
     .a1 as u64;
+    // (STR22: a pager's VMO is a file: a store through a mapping, or a kernel write into one, waits for the pager's grant. These tests have no thread to answer one, and ask about reads and the pages supplied: the whole range is granted at once)
+    ok(
+        sys::pager_grant(pager, v, 0, pages * 4096),
+        "grant the whole range",
+    )?;
     Ok((pager, ch, v))
 }
 
@@ -25161,9 +25180,10 @@ fn pager_request_within(ch: u64, ticks: u64) -> Result<(u64, u64, u64, u64), Det
 /// Start a child (`launch(110)`) that reads page 3 of `v` (a copy of the handle is sent to it).
 fn pager_reader(v: u64) -> Result<(u64, u64), Detail> {
     let (p, m) = launch(110)?;
+    // (STR22: what a pager's client is given is a File over the VMO: the VMO's own handle cannot be sent)
     let dup = ok(
-        sys::handle_duplicate(v, Rights::SAME.0),
-        "duplicate the VMO",
+        sys::file_create(v, u64::from(Rights::SAME.0), 0),
+        "a File over the VMO",
     )?
     .a1 as u64;
     ensure_eq!(
@@ -25177,7 +25197,11 @@ fn pager_reader(v: u64) -> Result<(u64, u64), Detail> {
 /// MM9: a pager thread serves a 16-page VMO; a reader in another process and a kernel copy in this one both see the pattern.
 fn a_pager_serves_a_vmo_to_a_reader_in_another_process() -> Outcome {
     let (pager, ch, v) = pager_vmo()?;
-    ensure_eq!(sys::vmo_size(v).a1 as u64, PG_PAGES * 4096, "its size");
+    ensure_eq!(
+        sys::vmo_size(v).a1 as u64,
+        rt::abi::user::TOP,
+        "its size: the largest"
+    );
     ensure_eq!(
         st(sys::vmo_commit(v, 0, 4096)),
         Some(S::AccessDenied),
@@ -26752,7 +26776,7 @@ fn notices_run_off_the_call_tail() -> Outcome {
             let b = unsafe { core::ptr::read_volatile((NOTICE_MAP + p * 4096) as *const u8) };
             ensure_eq!(u64::from(b), (p + 1) & 0xff, "page {p} as supplied");
         }
-        let mut dirty = [0u8; 16 * 16];
+        let mut dirty = [0u8; 16 + 16 * 16];
         let (mut least, mut entries, mut stores) = ([u64::MAX; 5], 0u64, 0u64);
         // (the least of up to three windows, each with ORG5's noise beside it: a window may meet a take that is not the faults' or the calls' own)
         for window in 1..=3u32 {
@@ -26916,12 +26940,13 @@ fn passes_take_no_global_lock() -> Outcome {
 
 /// The runs `pager_query_dirty` lists for the whole of `v`: (actual, avail, first run's byte offset and length).
 fn dirty_runs_of(pager: u64, v: u64) -> Result<(u64, u64, u64, u64), Detail> {
-    let mut out = [0u64; 4];
+    // (STR22: the buffer begins with the header, the content size and the time of change, two words, and then the runs)
+    let mut out = [0u64; 6];
     let r = ok(
         sys::pager_query_dirty(pager, v, 0, PG_PAGES * 4096, out.as_mut_ptr().cast(), 2),
         "pager_query_dirty",
     )?;
-    Ok((r.a1 as u64, r.a2 as u64, out[0], out[1]))
+    Ok((r.a1 as u64, r.a2 as u64, out[2], out[3]))
 }
 
 /// T317: a store through a mapping of a pager's VMO makes the page dirty (the page is mapped read-only until then: the store takes a fault, which the
@@ -27060,30 +27085,17 @@ fn a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it() 
         st(sys::pager_writeback_begin(
             pager,
             v,
-            0,
-            (PG_PAGES + 1) * 4096
+            rt::abi::user::TOP,
+            4096
         )),
         Some(S::InvalidArgs),
-        "past the end"
+        "past the end (of the largest size)"
     );
-    // a RESIZABLE pager VMO is resized (the one without the flag is not); a shrink drops the pages past the end
-    let r = ok(
-        sys::pager_create_vmo(pager, PG_KEY + 1, 8 * 4096, rt::abi::vmo_flags::RESIZABLE),
-        "a resizable pager VMO",
-    )?;
-    let rv = r.a1 as u64;
-    ensure_eq!(
-        st(sys::vmo_set_size(rv, 2 * 4096)),
-        Some(S::Ok),
-        "shrink it"
-    );
-    ensure_eq!(sys::vmo_size(rv).a1 as u64, 2 * 4096, "its size");
-    ensure_eq!(st(sys::vmo_set_size(rv, 5 * 4096)), Some(S::Ok), "grow it");
-    ensure_eq!(sys::vmo_size(rv).a1 as u64, 5 * 4096, "its size");
+    // (STR22: a pager's VMO is a file of the largest size, and no call changes its size)
     ensure_eq!(
         st(sys::vmo_set_size(v, 4096)),
         Some(S::AccessDenied),
-        "one made without RESIZABLE keeps its size"
+        "a pager's VMO keeps its size"
     );
     ensure_eq!(
         st(sys::pager_create_vmo(pager, PG_KEY, 4096, 2)),
@@ -27102,7 +27114,7 @@ fn a_store_through_a_mapping_makes_a_pager_page_dirty_and_writeback_cleans_it() 
         "every request was well formed"
     );
     ensure_eq!(st(sys::process_unmap(me, PG_MAP)), Some(S::Ok), "unmap");
-    for h in [v, mine, rv, pager, ch] {
+    for h in [v, mine, pager, ch] {
         sys::handle_close(h);
     }
     Ok(())
@@ -27294,12 +27306,12 @@ fn reclaim_served(n: u32) -> Outcome {
 
 /// The dirty pages of the rig's VMO: (runs, offset of the first, length of it); the tests' dirty pages are one run.
 fn reclaim_dirty(r: &RcRig) -> Result<(u64, u64, u64), Detail> {
-    let mut out = [0u64; 4];
+    let mut out = [0u64; 6];
     let q = ok(
         sys::pager_query_dirty(r.pager, r.v, 0, r.pages * 4096, out.as_mut_ptr().cast(), 2),
         "pager_query_dirty",
     )?;
-    Ok((q.a2 as u64, out[0], out[1]))
+    Ok((q.a2 as u64, out[2], out[3]))
 }
 
 /// T321 (OD153, OD251, NT's standby list given back before an allocation fails): a machine whose memory is held by a pager's clean pages does not refuse a
@@ -27709,7 +27721,8 @@ fn nr3_wait_touch(what: &str) -> Outcome {
     Ok(())
 }
 
-/// One run of the kill test: a child process supplies 4 MiB with its own handles (`crash` role 3010), paused by the hook after the first batch; a thread of ours is held
+/// One run of the kill test: a child process supplies 4 MiB with its own handles (`crash` role 3010: STR22, no pager's VMO can be sent, so the child is made by us and given a
+/// copy of our table by `process_clone_handles` before it starts, and told in a message the numbers of the three handles it uses), paused by the hook after the first batch; a thread of ours is held
 /// off by the supply's mark on the source; the holder starts, the child is released and killed once it has waited for the holder, which is stopped at the walk hook so that the wait is certain: the kill must end it
 /// (`debug_stat` 427 rises); every end checks that the held-off thread came out (the source's sleepers woken, with the mark down), no sleeper is left linked, the pages
 /// moved stay supplied.
@@ -27718,26 +27731,35 @@ fn nr3_kill_run() -> Outcome {
     let (pager, ch, v, src) = nr3_rig(3, NR3_PAGES)?;
     let mut threads = Vec::new();
     let walks = sys::debug_stat(436);
+    let (cm, ct) = channel()?;
     let run = (|| -> Outcome {
-        let (p, mine) = launch(3010)?;
-        child_ready(p, mine)?;
-        let theirs = [
-            ok(
-                sys::handle_duplicate(pager, Rights::SAME.0),
-                "duplicate the pager",
-            )?
-            .a1 as u64,
-            ok(
-                sys::handle_duplicate(v, Rights::SAME.0),
-                "duplicate the VMO",
-            )?
-            .a1 as u64,
-            ok(
-                sys::handle_duplicate(src, Rights::SAME.0),
-                "duplicate the source",
-            )?
-            .a1 as u64,
-        ];
+        // (a child made by hand: its table is a clone of ours, so it is started with no bootstrap; the handles' values are the same in it. A message on a pair of channels, both ends
+        // cloned, tells it the three values: the argument carries the value of the end it reads)
+        let mut msg = [0u8; 24];
+        for (i, h) in [pager, v, src].into_iter().enumerate() {
+            msg[i * 8..i * 8 + 8].copy_from_slice(&h.to_le_bytes());
+        }
+        ensure_eq!(
+            sys::channel_write(cm, msg.as_ptr(), 24, core::ptr::null(), 0).status,
+            0,
+            "the message to the supplier"
+        );
+        // (the role is the low 16 bits of the argument; the handle's value, which is 32 bits, is above them)
+        ensure!(ct < 1 << 32, "the channel end's value fits above the role");
+        let arg = 3010 | ct << 16;
+        let image = IMAGE.load(Ordering::Relaxed);
+        let size = ok(sys::bytes_held(image), "the image's size")?.a1 as u64;
+        let bytes =
+            rt::spawn::read_bytes(image, 0, size).ok_or_else(|| detail("read the image"))?;
+        let parsed = kshared::elf::parse(&bytes).map_err(|_| detail("parse the image"))?;
+        let p = proc_create()?;
+        let (entry, stack_top) =
+            rt::spawn::map_image(p, &parsed, &bytes, 0).map_err(|_| detail("map the image"))?;
+        ensure_eq!(
+            st(sys::process_clone_handles(me, p)),
+            Some(S::Ok),
+            "clone our handles"
+        );
         let (paused, waits, killed) = (
             sys::debug_stat(424),
             sys::debug_stat(426),
@@ -27745,9 +27767,16 @@ fn nr3_kill_run() -> Outcome {
         );
         sys::debug_stat(428);
         ensure_eq!(
-            sys::channel_write(mine, b"x".as_ptr(), 1, theirs.as_ptr(), 3).status,
-            0,
-            "send the handles"
+            st(sys::process_start_features(
+                p,
+                entry,
+                stack_top,
+                0,
+                arg,
+                rt::abi::start_features::NO_BOOTSTRAP
+            )),
+            Some(S::Ok),
+            "start the supplier"
         );
         let hooked = nr3_wait_stat(424, paused, "");
         ensure!(
@@ -27783,7 +27812,6 @@ fn nr3_kill_run() -> Outcome {
         );
         wait_ended(p, 20_000)?;
         sys::handle_close(p);
-        sys::handle_close(mine);
         nr3_wait_touch("the thread the supply held off on its source was never woken after the supplier was killed (the mark stayed up, or its wake was lost)")?;
         // (the mark is down: a second look at the source is not held off)
         NR3_TOUCH.store(u64::MAX, Ordering::SeqCst);
@@ -27810,7 +27838,7 @@ fn nr3_kill_run() -> Outcome {
     }
     // (the supply may have moved nothing but its first batch: what moved stays, what did not stays with the source)
     let _ = sys::process_unmap(me, NR3_MAP);
-    for h in [src, v, pager, ch] {
+    for h in [src, v, pager, ch, cm, ct] {
         sys::handle_close(h);
     }
     run
@@ -28132,15 +28160,19 @@ fn pager_calls_check_their_arguments() -> Outcome {
         Some(S::AccessDenied),
         "no MANAGE"
     );
+    // (STR22: a pager's VMO is a file, whose content size is its bytes: zero is an empty file and a part of a page is a file of that length)
+    for bytes in [0, 100] {
+        let f = ok(
+            sys::pager_create_vmo(pager, 1, bytes, 0),
+            "a file of few bytes",
+        )?
+        .a1 as u64;
+        sys::handle_close(f);
+    }
     ensure_eq!(
-        st(sys::pager_create_vmo(pager, 1, 0, 0)),
+        st(sys::pager_create_vmo(pager, 1, rt::abi::user::TOP + 1, 0)),
         Some(S::InvalidArgs),
-        "zero bytes"
-    );
-    ensure_eq!(
-        st(sys::pager_create_vmo(pager, 1, 100, 0)),
-        Some(S::InvalidArgs),
-        "not a whole page"
+        "a content size above the largest size"
     );
     let src = vmo(1)?;
     let plain = vmo(1)?;
@@ -60885,7 +60917,7 @@ fn split_hello_request() -> Result<(Vec<u8>, Vec<u64>, u64, u64), Detail> {
     Ok((bytes.to_vec(), hs.to_vec(), in_w, out_r))
 }
 
-/// A pager's VMO that holds the bytes of the VMO `v` (a client's own pager: the test serves it): `sent` is the VMO as a sender gives it (READ, TRANSFER, INSPECT; none
+/// A pager's VMO that holds the bytes of the VMO `v` (a client's own pager: the test serves it): `sent` is a File over it as a sender gives it (READ, TRANSFER, INSPECT; none
 /// of its pages supplied).
 fn pager_copy_of(v: u64) -> Result<PagerCopy, Detail> {
     let n = ok(sys::vmo_size(v), "the strings' size")?.a1 as u64;
@@ -60905,9 +60937,16 @@ fn pager_copy_of_bytes(bytes: &[u8], key: u64) -> Result<PagerCopy, Detail> {
         "the pager's VMO",
     )?
     .a1 as u64;
+    // (STR22: a pager's VMO cannot be sent: what a sender gives is a File over it, READ, TRANSFER and INSPECT)
     let sent = ok(
-        sys::handle_duplicate(pv, Rights::READ.0 | Rights::TRANSFER.0 | Rights::INSPECT.0),
-        "the dup a sender gives",
+        sys::file_create(
+            pv,
+            u64::from(
+                Rights::READ.0 | Rights::TRANSFER.0 | Rights::INSPECT.0 | Rights::DUPLICATE.0,
+            ),
+            0,
+        ),
+        "the File a sender gives",
     )?
     .a1 as u64;
     Ok(PagerCopy {
@@ -60930,7 +60969,8 @@ struct PagerCopy {
 
 /// Supply the pages of the pager's VMO `v` (as `pager_copy_of` made it) from page `first` to its end, from `src` (the frames move: a page is supplied once).
 fn supply_from(pager: u64, v: u64, src: u64, first: u64) -> Outcome {
-    let n = ok(sys::vmo_size(v), "the pager VMO's size")?.a1 as u64;
+    // (the source has as many pages as the file has content: a pager's VMO has the largest size)
+    let n = ok(sys::vmo_size(src), "the source's size")?.a1 as u64;
     let end = n.div_ceil(4096) * 4096;
     ok(
         {
@@ -60998,9 +61038,9 @@ fn a_start_on_the_other_connection(rig: &LauncherRig, txid: u32) -> Outcome {
 /// The launcher takes a split startup (4,000 arguments: its strings are over the inline limit) and the program is given every one and finds the handle it came in
 /// closed (`hello`'s `args child` asks the kernel about the value). The same request with a VMO of the sender's **own pager**, none of whose pages is supplied, is
 /// *accepted*: the launcher asks the pager (the test sees the request) and answers nothing while the page is missing, **a second start on another connection is
-/// answered meanwhile**, and when the pager supplies the page the first starts and is given every argument. The same for an image that is a pager VMO of the test's
-/// with its pages unsupplied. And a program started directly with such a VMO as its strings (a parent that hands a child a pager's VMO) waits for the pages itself and
-/// is given them all.
+/// answered meanwhile**, and when the pager supplies the page the first starts and is given every argument.
+/// (STR22: what the sender gives is a File over its pager's VMO, which can be sent; the same for an image that is such a File. A program started directly with a pager's VMO as its strings is gone:
+/// that VMO cannot be sent, and a spawner reads strings with `vmo_read`.)
 fn a_strings_vmo_is_legal_tender_whatever_backs_it() -> Outcome {
     let rig = start_launcher_rig()?;
     let (ch, bi) = (rig.ch, rig.bi);
@@ -61040,7 +61080,7 @@ fn a_strings_vmo_is_legal_tender_whatever_backs_it() -> Outcome {
     let (status, proc) = launcher_reply(ch, 2, 10_000)?;
     ensure_eq!(status, 0, "the launcher started it when the pager answered");
     hello_took_every_argument(in_w, out_r, proc.ok_or_else(|| msg_at(line!()))?)?;
-    // the image in a pager VMO of the test's: the same
+    // the image in a File over a pager's VMO of the test's: the same (STR22: the VMO itself cannot be sent, a File over it can)
     let mut image = vec![0u8; len as usize];
     ensure_eq!(sys::vmo_read_all(bi, off, &mut image), 0, "the image read");
     let PagerCopy {
@@ -61050,9 +61090,8 @@ fn a_strings_vmo_is_legal_tender_whatever_backs_it() -> Outcome {
         own: ipv,
         src: isrc,
     } = pager_copy_of_bytes(&image, 378)?;
-    sys::handle_close(isent);
     let (bytes, hs, in_w, out_r) = split_hello_request()?;
-    send_launcher(ch, ipv, 3, 0, len, &bytes, &hs, 0)?;
+    send_launcher(ch, isent, 3, 0, len, &bytes, &hs, 0)?;
     let (key, _at, _n, kind) = pager_request_within(ipch, 30_000)?;
     ensure_eq!(
         (key, kind),
@@ -61074,34 +61113,8 @@ fn a_strings_vmo_is_legal_tender_whatever_backs_it() -> Outcome {
         "the launcher started it when the image's pager answered"
     );
     hello_took_every_argument(in_w, out_r, proc.ok_or_else(|| msg_at(line!()))?)?;
-    // a program started with a pager's VMO for its strings: its first page is supplied first (the spawner's label reads it), the rest while the program waits
-    let (bytes, mut hs, in_w, out_r) = split_hello_request()?;
-    let PagerCopy {
-        pager: pg2,
-        requests: pch2,
-        sent: sent2,
-        own: pv2,
-        src: src2,
-    } = pager_copy_of(hs[2])?;
-    sys::handle_close(hs[2]);
-    hs[2] = sent2;
-    ok(
-        sys::pager_supply(pg2, pv2, 0, 4096, src2, 0),
-        "the first page",
-    )?;
-    let image = rt::spawn::ImageRef {
-        vmo: bi,
-        offset: off,
-        len,
-    };
-    let proc = image
-        .spawn_exact(&bytes, &hs, 0)
-        .map_err(|_| msg_at(line!()))?;
-    let (key, at, _n, _kind) = pager_request_within(pch2, 30_000)?;
-    ensure_eq!((key, at), (377, 4096), "the program asks for the next page");
-    supply_from(pg2, pv2, src2, 1)?;
-    hello_took_every_argument(in_w, out_r, proc)?;
-    for h in [src, src2, isrc, pg, pg2, ipg, pch, pch2, ipch, pv, pv2, ipv] {
+    sys::handle_close(isent);
+    for h in [src, pg, pch, pv, isrc, ipg, ipch, ipv] {
         sys::handle_close(h);
     }
     Ok(())
@@ -69625,6 +69638,11 @@ fn many_processes_and_the_calls_that_once_locked_every_space() -> Outcome {
         "a page in transit is not dirty"
     );
     // a store through a mapping after the begin: the walk took write away from every mapper, so it faults, and the page is dirty again
+    // (STR22: a pager's VMO is a file: the page is in transit, so the store waits for a fresh grant, which a pager that answers nothing gives beforehand)
+    ok(
+        sys::pager_grant(pager, pv, 0, 4096),
+        "grant the page again for the store",
+    )?;
     // SAFETY: `mine_pv` is this process's read-write mapping of the pager's page, which is committed (supplied above).
     unsafe { core::ptr::write_volatile(mine_pv as *mut u8, 0x42) };
     ensure_eq!(
@@ -72863,6 +72881,14 @@ pub fn app_main() -> i32 {
             stream_tests::a_content_size_is_byte_exact_and_a_regrowth_reads_zeros,
         ),
         (
+            "a_pagers_vmo_is_always_a_file",
+            stream_tests::a_pagers_vmo_is_always_a_file,
+        ),
+        (
+            "a_pagers_vmo_cannot_be_sent",
+            stream_tests::a_pagers_vmo_cannot_be_sent,
+        ),
+        (
             "a_fresh_vmo_streams_its_bytes",
             stream_tests::a_fresh_vmo_streams_its_bytes,
         ),
@@ -72875,8 +72901,8 @@ pub fn app_main() -> i32 {
             stream_tests::a_first_growth_of_the_content_reads_zeros,
         ),
         (
-            "a_stream_over_a_pagers_vmo_reads_and_does_not_write",
-            stream_tests::a_stream_over_a_pagers_vmo_reads_and_does_not_write,
+            "a_stream_over_a_pagers_vmo_is_the_servers_own_side",
+            stream_tests::a_stream_over_a_pagers_vmo_is_the_servers_own_side,
         ),
         (
             "a_file_refuses_every_vmo_call",
@@ -73187,8 +73213,8 @@ pub fn app_main() -> i32 {
             stream_tests::a_read_waiting_for_the_seek_hold_is_interrupted,
         ),
         (
-            "a_read_request_ends_with_a_shrunk_vmo",
-            a_read_request_ends_with_a_shrunk_vmo,
+            "a_read_request_ends_short_with_a_cut_file",
+            a_read_request_ends_short_with_a_cut_file,
         ),
         (
             "a_read_request_ends_with_a_destroyed_vmo",
@@ -74254,7 +74280,11 @@ fn a_callers_death_cancels_its_requests() -> Outcome {
     let (pager, ch, v) = pager_vmo()?;
     let freed0 = rr_stat(RR_FREED);
     let (p, m) = launch_image_in(IMAGE.load(Ordering::Relaxed), 9110, j)?;
-    let dup = ok(sys::handle_duplicate(v, Rights::SAME.0), "duplicate")?.a1 as u64;
+    let dup = ok(
+        sys::file_create(v, u64::from(Rights::SAME.0), 0),
+        "a File over the VMO",
+    )?
+    .a1 as u64;
     ensure_eq!(
         st(sys::channel_write(m, b"v".as_ptr(), 1, &dup, 1)),
         Some(S::Ok),
@@ -74332,18 +74362,14 @@ fn a_read_request_ends_with_a_failed_page() -> Outcome {
     Ok(())
 }
 
-/// A request waiting on a page a shrink takes ends INVALID_ARGS (`vmo_set_size`: the range is gone), whatever else the VMO still holds.
-fn a_read_request_ends_with_a_shrunk_vmo() -> Outcome {
+/// A request waiting on a page a cut takes (STR22: a pager's VMO is a file, and its content size is what changes) ends short, whatever else the file still holds: the read of page 8
+/// answers OK with no byte once the content size is 4 pages.
+fn a_read_request_ends_short_with_a_cut_file() -> Outcome {
     let r = ok(sys::pager_create(), "pager_create")?;
     let (pager, ch) = (r.a1 as u64, r.a2 as u64);
     let v = ok(
-        sys::pager_create_vmo(
-            pager,
-            PG_KEY,
-            PG_PAGES * 4096,
-            rt::abi::vmo_flags::RESIZABLE,
-        ),
-        "a resizable pager VMO",
+        sys::pager_create_vmo(pager, PG_KEY, PG_PAGES * 4096, 0),
+        "a pager VMO",
     )?
     .a1 as u64;
     let r2 = ok(sys::vmo_read_async(v, 8 * 4096, 4096, 0), "a read")?.a1 as u64;
@@ -74352,14 +74378,14 @@ fn a_read_request_ends_with_a_shrunk_vmo() -> Outcome {
         "waiting for page 8"
     );
     ensure_eq!(
-        st(sys::vmo_set_size(v, 4 * 4096)),
+        st(sys::vmo_set_content_size(v, 4 * 4096)),
         Some(S::Ok),
-        "shrink the VMO"
+        "cut the file"
     );
-    wait_signal(r2, sig::READABLE, 2000, "the shrink ends the read")?;
+    wait_signal(r2, sig::READABLE, 2000, "the cut ends the read")?;
     let (r, outcome, actual, bytes) = rr_result(r2, 4096);
     ensure_eq!(st(r), Some(S::Ok), "the result call");
-    ensure_eq!(outcome, S::InvalidArgs as i32 as i64, "INVALID_ARGS");
+    ensure_eq!(outcome, 0, "OK, short");
     ensure_eq!(actual, 0, "no byte");
     ensure!(bytes.is_empty(), "and returns none");
     for h in [r2, v, pager, ch] {

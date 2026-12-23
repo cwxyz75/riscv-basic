@@ -4,7 +4,7 @@
 //! `Sync` and when its last client has gone. Single-threaded: one port, every connection bound. The file protocol's
 //! request handling is `fileserver`'s (STR8), shared with `memfsd`; this file is the disk backend.
 //!
-//! **A file is a File over a VMO fsd is the pager of (STR10; STR3, STR4, STR17).** `fsd` is the pager (`pager_create`) of one file VMO per file that is held: made with FILE | TRAP_DIRTY |
+//! **A file is a File over a VMO fsd is the pager of (STR10; STR3, STR4, STR17).** `fsd` is the pager (`pager_create`) of one file VMO per file that is held: made with
 //! WRITER_PAYS at the first open, its content size the file's length, `fsd`'s own handle the file's **maker** (NO_HOLDERS is bound on it). An open of a file answers a duplicate of a **lender**,
 //! a File over the VMO that `fsd` keeps (a read lender and a write lender, made at the first open of their kind and kept while a connection is counted at them), from which the client makes its
 //! stream in its own job (`rt::fs`, libc); `GETVMO` answers a duplicate too. The file's bytes go through the streams: `READ` and `WRITE` of a file are NOT_SUPPORTED (an append is the stream's `APPEND` flag). `fsd` supplies each page of the file's blocks when a client first touches it and never touches a page of its own VMOs that may be absent. The
@@ -174,14 +174,12 @@ const RANGE: u64 = rt::abi::limits::MAX_PAGER_RANGE_PAGES;
 
 impl Pages for Kernel {
     fn create(&mut self, node: NodeId, bytes: u64) -> Result<(), PagerError> {
-        // (a file VMO with the dirty trap and the writer paying: STR3, STR4, STR5; the call makes the VMO's maker, which is claimed for it)
+        // (a file VMO, whose pages go dirty only with a grant (STR3, STR4, STR22), with the writer paying (STR5); the call makes the VMO's maker, which is claimed for it)
         let r = kcall(sys::pager_create_vmo(
             self.pager,
             node,
             bytes,
-            rt::abi::vmo_flags::FILE
-                | rt::abi::vmo_flags::TRAP_DIRTY
-                | rt::abi::vmo_flags::WRITER_PAYS,
+            rt::abi::vmo_flags::WRITER_PAYS,
         ))?;
         self.vmos.insert(node, r.a1 as u64);
         Ok(())

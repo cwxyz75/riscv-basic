@@ -217,18 +217,23 @@ impl W {
         .unwrap()
         .0
     }
+    /// A pager's VMO (a file VMO, STR22) with `pages` pages of content, **every page granted** (the server answered the grants a store would ask for), and a handle to it.
     fn pager_vmo(&mut self, key: u64, pages: u64) -> (u64, u64) {
-        let id = self.vmos.create_pager_in(
-            &mut self.jobs,
-            pages,
-            JobId::ROOT,
-            (self.pid, Some(self.pobj)),
-            key,
-            self.vmos.host_uids(1),
-        );
-        (id.id, self.vmo_handle(id.id, Rights::PAGER_VMO))
+        let (id, h) = self.file_pager_vmo(key, pages * 4096);
+        self.grant(id, 0, pages);
+        (id, h)
     }
-    /// A file VMO a pager made (FILE) with content size `content`, and a handle with the pager VMO's rights.
+    /// `pager_grant` of pages `first .. first + pages` of VMO `id`, step by step as the call does.
+    fn grant(&mut self, id: u64, first: u64, pages: u64) {
+        let (mut at, end) = (first, first + pages);
+        while at < end {
+            at += self
+                .vmos
+                .trap_grant(&mut self.jobs, id, self.pid, (at, end))
+                .unwrap();
+        }
+    }
+    /// A pager's VMO (a file VMO: STR3, STR22) with content size `content`, and a handle with its rights.
     fn file_pager_vmo(&mut self, key: u64, content: u64) -> (u64, u64) {
         let id = self
             .vmos
@@ -242,7 +247,7 @@ impl W {
                 0,
             )
             .unwrap();
-        (id.id, self.vmo_handle(id.id, Rights::PAGER_VMO))
+        (id.id, self.vmo_handle(id.id, Rights::PAGER_FILE))
     }
     /// An anonymous VMO of `pages` committed pages that hold `fill`.
     fn source(&mut self, pages: u64, fill: u8) -> (u64, u64) {
@@ -619,8 +624,10 @@ fn supply_checks_its_arguments_in_order() {
         Err(Status::InvalidArgs),
         "not a pager's VMO"
     );
+    // (STR22: the VMO's size is the largest, so "past its end" is past that; the file's end is the content size, past which a supply is not taken but is no error)
+    let last = abi::user::TOP - 4096;
     assert_eq!(
-        s(&mut w, pg, vh, 3 * 4096, 2 * 4096, sh, 0),
+        s(&mut w, pg, vh, last, 2 * 4096, sh, 0),
         Err(Status::InvalidArgs),
         "past its end"
     );
@@ -698,9 +705,9 @@ fn a_supply_fences_the_harts_of_the_spaces_that_mapped_the_source() {
 
 /// T317: the dirty calls. A store makes a page dirty and the pager is told once; `pager_query_dirty` writes the runs to the caller's buffer;
 /// `pager_writeback_begin` write-protects every mapping and fences the harts of the spaces that held a dirty page (and only those); `done` makes the
-/// pages clean; a shrink ends the waits for the pages it took.
+/// pages clean; a cut of the file ends the waits for the pages it took.
 #[test]
-fn the_dirty_calls_tell_the_pager_list_the_runs_fence_the_harts_and_end_the_waits_of_a_shrink() {
+fn the_dirty_calls_tell_the_pager_list_the_runs_fence_the_harts_and_end_the_waits_of_a_cut() {
     use kcore::aspace::Access;
     use kcore::pagetable::Perms;
     let mut w = world();
@@ -710,7 +717,6 @@ fn the_dirty_calls_tell_the_pager_list_the_runs_fence_the_harts_and_end_the_wait
     let (src, sh) = w.source(4, 7);
     let _ = src;
     let (pv, vh) = w.pager_vmo(5, 4);
-    w.vmos.set_resizable(pv);
     w.supply(vh, 0, 4 * 4096, sh, 0).unwrap();
     let user_rw = Perms {
         user: true,
@@ -778,13 +784,14 @@ fn the_dirty_calls_tell_the_pager_list_the_runs_fence_the_harts_and_end_the_wait
     }
     let r = w.query_dirty([w.pager, vh, 0, 4 * 4096, 0x40_0000, 8]);
     assert_eq!(r, Ok((1, 1)));
-    let mut got = [0u8; 16];
+    let mut got = [0u8; 32];
     w.vmos.read(&mut w.mm, buf, 0, &mut got).unwrap();
     let words: Vec<u64> = got
         .chunks(8)
         .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
         .collect();
-    assert_eq!(words, vec![4096, 8192]);
+    // (STR22: every pager's VMO is a file: the header first, the content size and the time of the last change, then the run)
+    assert_eq!(words, vec![4 * 4096, 42, 4096, 8192]);
     // refused: a buffer that is not the caller's memory (nothing is changed), a VMO that is not this pager's range, an empty or unaligned range
     assert!(w
         .query_dirty([w.pager, vh, 0, 4 * 4096, 0x7000_0000, 8])
@@ -798,9 +805,9 @@ fn the_dirty_calls_tell_the_pager_list_the_runs_fence_the_harts_and_end_the_wait
         Err(Status::InvalidArgs)
     );
     assert_eq!(
-        w.writeback_begin([w.pager, vh, 0, 5 * 4096, 0, 0]),
+        w.writeback_begin([w.pager, vh, abi::user::TOP - 4096, 2 * 4096, 0, 0]),
         Err(Status::InvalidArgs),
-        "past the end"
+        "past the end of the VMO (its size is the largest, STR22)"
     );
     // begin: two pages go in transit; the harts of each space that held a writable translation of them are fenced, one flush for each
     w.tlb.asked.clear();
@@ -813,6 +820,8 @@ fn the_dirty_calls_tell_the_pager_list_the_runs_fence_the_harts_and_end_the_wait
     assert_eq!(again, Ok(0));
     assert!(w.tlb.asked.is_empty());
     // a store in process 1 now faults (write was taken away) and makes page 1 dirty again; done cleans the other one only
+    // (STR22: a page in transit that is stored to goes dirty again only with a new grant: the server answers it)
+    w.grant(pv, 1, 1);
     w.us.shared
         .procs
         .get(&1)
@@ -831,24 +840,32 @@ fn the_dirty_calls_tell_the_pager_list_the_runs_fence_the_harts_and_end_the_wait
         pager_writeback_done(&mut w.us, mem!(w), 1, [w.pager, vh, 0, 4 * 4096, 0, 0]),
         Ok(1)
     );
-    // a shrink to two pages: the thread waiting for page 3 (a pager's page that cannot be supplied now) ends with a status
-    let (_, vh2) = w.pager_vmo(6, 4);
-    let id2 = w.vmos.create_pager_in(
-        &mut w.jobs,
-        4,
-        JobId::ROOT,
-        (w.pid, Some(w.pobj)),
-        6,
-        w.vmos.host_uids(1),
-    );
-    w.vmos.set_resizable(id2.id);
-    w.begin(9, id2.id, 3).unwrap();
+    // a cut of the file to two pages: the thread waiting for page 3 (a pager's page that cannot be supplied now) ends, and finds the end of the file for itself
+    let (id2, vh2) = w.pager_vmo(6, 4);
+    w.begin(9, id2, 3).unwrap();
     assert_eq!(w.requests().len(), 1);
-    w.vmos.set_size(&mut w.mm, &mut w.jobs, id2.id, 2).unwrap();
-    let e = pager_shrunk(mem!(w), id2).expect("a pager's VMO");
+    {
+        use kcore::aspace::FileAt;
+        let mut at = FileAt::NEW;
+        while !w
+            .vmos
+            .set_content_size_step(&mut w.mm, &mut w.jobs, id2, 2 * 4096, 7, &mut at)
+            .unwrap()
+        {}
+        assert_eq!(at.cut_range(), Some((2, 4)));
+        w.vmos
+            .file_cut_run(&mut w.mm, &mut w.jobs, id2)
+            .expect("the cut's drop of pages");
+    }
+    let vr2 = w.vmos.vr(id2);
+    let e = pager_shrunk(mem!(w), vr2).expect("a pager's VMO");
     end_waits(&mut w.env, &e);
     assert_eq!(w.woken(), vec![9]);
-    assert_eq!(w.end(9), Some(Err(Status::InvalidArgs)));
+    assert_eq!(
+        w.end(9),
+        Some(Ok(())),
+        "the waiter looks again and finds the end"
+    );
     let _ = vh2;
 }
 
@@ -893,13 +910,13 @@ fn the_range_calls_refuse_a_range_over_their_limit_before_any_effect() {
         pager_writeback_done(&mut w.us, mem!(w), 1, [pg, vh, 0, over, 0, 0]),
         Err(Status::TooBig)
     );
-    // (past the VMO's end is INVALID_ARGS whatever the size)
+    // (past the VMO's end, the largest size, is INVALID_ARGS whatever the length)
     assert_eq!(
         pager_writeback_done(
             &mut w.us,
             mem!(w),
             1,
-            [pg, vh, 4096, (cap + 2) * 4096, 0, 0]
+            [pg, vh, abi::user::TOP - 4096, (cap + 2) * 4096, 0, 0]
         ),
         Err(Status::InvalidArgs)
     );
@@ -1557,33 +1574,41 @@ fn a_supply_held_off_part_way_waits_and_resumes_from_where_it_stopped() {
     assert!(buf.iter().all(|&b| b == 7), "every page reads back right");
 }
 
-/// NR3 (host): a destination that shrank below the range while the supply waited: the pages past the end are not supplied and the call answers what a fresh
-/// supply of them would (`InvalidArgs`, the range outside the VMO); the pages moved before stay supplied.
+/// NR3 (host; STR22: a pager's VMO is cut by its content size, its size never moves): a destination whose file was cut below the range while the supply waited: the pages past the new
+/// end are not supplied and the call answers what a fresh supply of them does, and the pages moved before stay supplied.
 #[test]
-fn a_supply_held_off_part_way_by_a_shrink_answers_what_a_fresh_supply_does() {
+fn a_supply_held_off_part_way_by_a_cut_answers_what_a_fresh_supply_does() {
+    use kcore::aspace::FileAt;
     let mut w = world();
     let (_, sh) = w.source(96, 7);
     let (pv, vh) = w.pager_vmo(5, 96);
     let mut run = SupplyRun::begin(&mut w, vh, sh, 96);
     assert_eq!(run.step(&mut w), SupplyOutcome::More);
-    w.vmos.set_resizable(pv);
-    assert_eq!(
-        w.vmos.range_begin(&mut w.jobs, pv, 40, 96, Some(40)),
-        Ok(true)
-    );
+    let mut at = FileAt::NEW;
+    while !w
+        .vmos
+        .set_content_size_step(&mut w.mm, &mut w.jobs, pv, 40 * 4096, 7, &mut at)
+        .unwrap()
+    {}
+    assert_eq!(at.cut_range(), Some((40, 96)));
     assert_eq!(run.step(&mut w), SupplyOutcome::Wait);
-    w.vmos.range_end(&mut w.mm, &mut w.jobs, pv, true);
-    assert_eq!(
-        run.step(&mut w),
-        SupplyOutcome::Done(Err(Status::InvalidArgs))
-    );
+    w.vmos
+        .file_cut_run(&mut w.mm, &mut w.jobs, pv)
+        .expect("the cut's drop of pages");
+    let mut done = run.step(&mut w);
+    for _ in 0..8 {
+        if matches!(done, SupplyOutcome::Done(_)) {
+            break;
+        }
+        done = run.step(&mut w);
+    }
+    assert_eq!(done, SupplyOutcome::Done(Ok(())), "{done:?}");
     run.end(&mut w);
     assert_eq!(
         w.vmos.committed_pages(pv),
-        Some(32),
-        "the pages moved stay supplied"
+        Some(40),
+        "the file's end is where the cut put it: no page past it is supplied, the ones before stay"
     );
-    assert_endings_tile(&run.endings, 32);
 }
 
 /// NR3 (host): a destination held off before any page moved is not a wait inside the call: the supply is refused with nothing changed, its need posted, and
@@ -1684,8 +1709,8 @@ fn the_workers_settle_raises_no_holders_only_while_nothing_holds_the_file() {
     assert!(!level(&w), "a holder that came back keeps the level down");
 }
 
-/// STR3: the answer of `pager_query_dirty` for a file VMO begins with a header of `abi::pager::DIRTY_HEADER_BYTES` bytes, the content size and `modified_ns`, before the pairs; the buffer is
-/// checked for the header even with no entries; a VMO that is not a file has no header.
+/// STR3, STR22: the answer of `pager_query_dirty` begins with a header of `abi::pager::DIRTY_HEADER_BYTES` bytes, the content size and `modified_ns`, before the pairs, for every pager's VMO (each is a file); the
+/// buffer is checked for the header even with no entries, so a buffer too short for it is refused.
 #[test]
 fn the_dirty_query_of_a_file_vmo_has_a_header_with_the_size_and_the_time() {
     use kcore::aspace::Access;
@@ -1693,6 +1718,7 @@ fn the_dirty_query_of_a_file_vmo_has_a_header_with_the_size_and_the_time() {
     let mut w = world();
     let (src, sh) = w.source(1, 9);
     let (pv, vh) = w.file_pager_vmo(5, 6000);
+    w.grant(pv, 0, 2);
     w.supply(vh, 0, 4096, sh, 0).unwrap();
     let _ = src;
     let user_rw = Perms {
@@ -1743,9 +1769,85 @@ fn the_dirty_query_of_a_file_vmo_has_a_header_with_the_size_and_the_time() {
     assert!(w
         .query_dirty([w.pager, vh, 0, 2 * 4096, 0x7000_0000, 0])
         .is_err());
+    // a buffer whose last 8 bytes are the page's, with no entries asked: the header does not fit, so it is refused and nothing is written (the page's `buf` mapping ends there)
+    let words_before = words(&mut w, 2);
+    assert!(w
+        .query_dirty([w.pager, vh, 0, 2 * 4096, 0x40_0000 + 4096 - 8, 0])
+        .is_err());
+    assert_eq!(words(&mut w, 2), words_before);
     // a window past the end of the file but inside the VMO is fine (the whole VMO is 2^26 pages)
     let r = w.query_dirty([w.pager, vh, 100 * 4096, 4096, 0x40_0000, 1]);
     assert_eq!(r, Ok((0, 0)));
+}
+
+/// STR22 (the checks of `query_args` come before the query): a `pager_query_dirty` refused for its buffer changes nothing, **the pager's notice is not re-armed by it** (the query re-arms it), with no entries asked
+/// as with some; a good query re-arms it (the control).
+#[test]
+fn a_refused_dirty_query_does_not_rearm_the_pagers_notice() {
+    use kcore::aspace::Access;
+    use kcore::pagetable::Perms;
+    let mut w = world();
+    let (src, sh) = w.source(3, 9);
+    let (pv, vh) = w.file_pager_vmo(5, 3 * 4096);
+    w.grant(pv, 0, 3);
+    w.supply(vh, 0, 3 * 4096, sh, 0).unwrap();
+    let _ = src;
+    let user_rw = Perms {
+        user: true,
+        ..Perms::RW
+    };
+    let vr_pv = w.vmos.vr(pv);
+    let buf = w.vmos.create(&mut w.jobs, 1).id;
+    let vr_buf = w.vmos.vr(buf);
+    {
+        let a = w.us.shared.procs.get(&1).unwrap().aspace.held_mut();
+        a.map_region(&mut w.vmos, 0x50_0000, 3, vr_pv, 0, user_rw)
+            .unwrap();
+        a.map_region(&mut w.vmos, 0x40_0000, 1, vr_buf, 0, user_rw)
+            .unwrap();
+        a.handle_fault(
+            &mut w.mm,
+            &mut w.vmos,
+            &mut w.jobs,
+            0x40_0000,
+            Access::Write,
+        )
+        .unwrap();
+    }
+    let store = |w: &mut W, page: u64| {
+        let a = w.us.shared.procs.get(&1).unwrap().aspace.held_mut();
+        a.handle_fault(
+            &mut w.mm,
+            &mut w.vmos,
+            &mut w.jobs,
+            0x50_0000 + page * 4096,
+            Access::Write,
+        )
+        .unwrap();
+        pager_send_notices(
+            &mut w.env,
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        );
+    };
+    store(&mut w, 0);
+    assert_eq!(w.requests().len(), 1, "told of the first dirty page");
+    // refused for the buffer, no entries and some: nothing changes, the notice stays spent
+    for entries in [0u64, 4] {
+        assert!(w
+            .query_dirty([w.pager, vh, 0, 3 * 4096, 0x7000_0000, entries])
+            .is_err());
+    }
+    store(&mut w, 1);
+    assert!(
+        w.requests().is_empty(),
+        "a refused query did not re-arm the notice"
+    );
+    // a good query does
+    assert!(w
+        .query_dirty([w.pager, vh, 0, 3 * 4096, 0x40_0000, 4])
+        .is_ok());
+    store(&mut w, 2);
+    assert_eq!(w.requests().len(), 1, "a good query re-arms it");
 }
 
 /// Take page `p` of VMO `id` out to swap slot `slot`, as the swap-out path does (the frame is freed here).

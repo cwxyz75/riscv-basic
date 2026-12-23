@@ -347,7 +347,7 @@ fn read_run<M: PhysMem>(
                 });
             }
             // (STR3: a cut of the file moved the end under the read: what it read before is its answer)
-            Err(VmoError::OutOfRange) if f.vmos.is_file_pager(id.id) => {
+            Err(VmoError::OutOfRange) if f.vmos.is_pager(id.id) => {
                 return cut_short(mem, rq, cursor.saturating_add(at.done().min(run.n)));
             }
             Err(e) => {
@@ -399,8 +399,7 @@ fn cut_short<M: PhysMem>(mem: &mut dyn MemAccess<M>, rq: &ReadReq, cursor: usize
     Some(Got::Done)
 }
 
-/// The bytes of a run of `n` from byte `from` that the file holds, and whether that is fewer than `n`. A read request on a **File** ends at the file's content size, whatever backs it (STR20; a pager's VMO
-/// made without FILE ends at the VMO's size, `Vmos::file_extent`); on a VMO handle it is `n`, except for a file VMO a pager made (STR3), which ends at its content size. A frame of its own (KT13).
+/// The bytes of a run of `n` from byte `from` that the file holds, and whether that is fewer than `n`. A read request on a **File** ends at the file's content size, whatever backs it (STR20); on a VMO handle it is `n`, except for a pager's VMO (STR3, STR22), which ends at its content size. A frame of its own (KT13).
 #[inline(never)]
 fn file_room(
     vmos: &kcore::aspace::Vmos,
@@ -408,10 +407,10 @@ fn file_room(
     from: u64,
     (n, file): (usize, bool),
 ) -> (usize, bool) {
-    if !file && !vmos.is_file_pager(id) {
+    if !file && !vmos.is_pager(id) {
         return (n, false);
     }
-    let content = vmos.file_extent(id).map_or(0, |c| c.0);
+    let content = vmos.file_content(id).map_or(0, |c| c.0);
     let room = usize::try_from(content.saturating_sub(from)).unwrap_or(usize::MAX);
     (room.min(n), room < n)
 }

@@ -2145,56 +2145,42 @@ fn describe_text(
     let _ = write!(out, "] ");
 }
 
-/// A range call (a decommit or a shrink) on VMO `vmo` ran to its end (T317), under the family's section: if it is a pager's, the waits for a page at or
-/// past its size (a shrink took it: it is not there to be supplied) are to end with a status (they take the PAGER exception, a kernel copy returns it).
-/// A decommit has nothing to end (no wait is ever registered past the end), so this is a lookup for it. The caller ends the family's section, then the
-/// waits (`end_waits`: the pager's `OBJ` is never taken inside a family's `VMO`).
+/// A cut of a pager's VMO (STR3) ended, under the family's section: the waits for a page from the file's new end up to its size (a cut took it: it is not there to be supplied) are to end with a status, each waiter looks
+/// again and finds the end for itself (a fault takes its PAGER exception, a kernel copy INVALID_ARGS, a stream read is short, a read request answers short, a growing write plans again). `None` for a VMO no pager made (a
+/// pager's VMO has the largest size, which no call changes, so a decommit has nothing to end: no wait is ever registered past the end). The caller ends the family's section, then the waits (`end_waits`: the pager's `OBJ` is never taken inside a family's `VMO`).
 pub fn pager_shrunk<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     vmo: kcore::aspace::VmoRef,
 ) -> Option<Ending> {
     let vmos = &mem.fam(vmo).vmos;
-    // (STR3: a file VMO ends at its last page that holds content, not at its size, which is the largest: a cut ends the waits for the pages it took, from the new end, up to the size
-    // (the keys above it are the grants'), and with the result a supply gives: each waiter looks again and finds the end for itself (a fault takes its PAGER exception, a kernel copy
-    // INVALID_ARGS, a stream read is short, a read request answers short, a growing write plans again))
-    if vmos.is_file_pager(vmo.id) {
-        return match (
-            vmos.pager_of(vmo.id),
-            vmos.file_end_pages(vmo.id),
-            vmos.pages(vmo.id),
-        ) {
-            (Some((_, _, Some(obj))), Some(first), Some(end)) => Some(Ending {
-                obj,
-                vmo,
-                first,
-                end,
-                result: kcore::pager::encode(Ok(())),
-                calls_only: false,
-            }),
-            _ => None,
-        };
+    if !vmos.is_pager(vmo.id) {
+        return None;
     }
-    match (vmos.pager_of(vmo.id), vmos.pages(vmo.id)) {
-        (Some((_, _, Some(obj))), Some(size)) => Some(Ending {
+    match (
+        vmos.pager_of(vmo.id),
+        vmos.file_end_pages(vmo.id),
+        vmos.pages(vmo.id),
+    ) {
+        (Some((_, _, Some(obj))), Some(first), Some(end)) => Some(Ending {
             obj,
             vmo,
-            first: size,
-            end: u64::MAX,
-            result: kcore::pager::encode(Err(Status::InvalidArgs)),
+            first,
+            end,
+            result: kcore::pager::encode(Ok(())),
             calls_only: false,
         }),
         _ => None,
     }
 }
 
-/// A cut of a trapped file ended (STR4): the grant waits for the pages from its new end up end with the result a grant gives, so each waiter looks again and finds the end (a fault takes its
-/// PAGER exception, a copy INVALID_ARGS, a write that grows asks again): the waits of `pager_shrunk`'s range are for contents, these are in the grant keys. `None` for a file that is not trapped.
+/// A cut of a pager's file ended (STR4): the grant waits for the pages from its new end up end with the result a grant gives, so each waiter looks again and finds the end (a fault takes its
+/// PAGER exception, a copy INVALID_ARGS, a write that grows asks again): the waits of `pager_shrunk`'s range are for contents, these are in the grant keys. `None` for a VMO no pager made.
 pub fn pager_shrunk_grants<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     vmo: kcore::aspace::VmoRef,
 ) -> Option<Ending> {
     let vmos = &mem.fam(vmo).vmos;
-    if !vmos.is_trapped(vmo.id) {
+    if !vmos.is_pager(vmo.id) {
         return None;
     }
     match (
@@ -2251,7 +2237,7 @@ pub fn holders_settle<M: PhysMem, E: Env + ?Sized>(
     });
 }
 
-/// The bytes of the header a file VMO's `pager_query_dirty` answer begins with (STR3): the content size and the time it last changed, two little-endian words.
+/// The bytes of the header a pager's VMO's `pager_query_dirty` answer begins with (STR3): the content size and the time it last changed, two little-endian words.
 const DIRTY_HEADER_BYTES: usize = abi::pager::DIRTY_HEADER_BYTES;
 
 /// The most dirty runs one `pager_query_dirty` reports: a larger buffer is used up to this (`avail` says how many there were, and a narrower window
@@ -2295,7 +2281,7 @@ pub fn pager_query_dirty_in<M: PhysMem>(
     let (bytes, actual, avail) = dirty_fetch(caller, space, mem, &a)?;
     // (the family's section ends before the copy: M17)
     mem.end();
-    // (STR3: a file VMO's answer begins with a header, so the buffer is written even when no run is dirty)
+    // (STR3, STR22: the answer begins with a header, so the buffer is written even when no run is dirty)
     if !bytes.is_empty() {
         kcore::usercopy::copy_to_user_verified_in(space, mem, a[4], &bytes)?;
     }
@@ -2313,27 +2299,22 @@ fn query_args<M: PhysMem>(
 ) -> Result<(kcore::aspace::VmoRef, u64, u64, usize), Status> {
     let (_, vmo, first, count) = range(caller, mem, a)?;
     let entries = a[5].min(MAX_DIRTY_RANGES) as usize;
-    // (STR3: a file VMO's answer has the header of `DIRTY_HEADER_BYTES` before its runs, which the buffer must hold even for no runs)
-    let header = if mem.fam(vmo).vmos.is_file_pager(vmo.id) {
-        DIRTY_HEADER_BYTES
-    } else {
-        0
-    };
-    if entries > 0 || header > 0 {
-        kcore::usercopy::verify_writable_in(
-            space,
-            mem,
-            a[4],
-            entries.saturating_mul(16).saturating_add(header),
-        )?;
-    }
+    // (STR3, STR22: the answer of every pager's VMO, a file, has the header of `DIRTY_HEADER_BYTES` before its runs, which the buffer must hold even for no runs)
+    kcore::usercopy::verify_writable_in(
+        space,
+        mem,
+        a[4],
+        entries
+            .saturating_mul(16)
+            .saturating_add(DIRTY_HEADER_BYTES),
+    )?;
     Ok((vmo, first, count, entries))
 }
 
-/// The header of a file VMO's `pager_query_dirty` answer (STR3): the content size and `modified_ns`, little-endian; `None` for any other VMO. A frame of its own (KT13).
+/// The header of a pager's VMO's `pager_query_dirty` answer (STR3): the content size and `modified_ns`, little-endian; `None` for a VMO that is gone. A frame of its own (KT13).
 #[inline(never)]
 fn dirty_header(vmos: &kcore::aspace::Vmos, id: u64) -> Option<[u8; DIRTY_HEADER_BYTES]> {
-    let (content, modified) = vmos.file_content(id).filter(|_| vmos.is_file_pager(id))?;
+    let (content, modified) = vmos.file_content(id)?;
     let mut h = [0u8; DIRTY_HEADER_BYTES];
     h[..8].copy_from_slice(&content.to_le_bytes());
     h[8..].copy_from_slice(&modified.to_le_bytes());
@@ -2361,7 +2342,7 @@ fn dirty_runs_bytes<M: PhysMem>(
         .vmos
         .dirty_query(vmo.id, first, count, &mut runs)
         .map_err(map_vmo_error)?;
-    // (STR3: a file VMO's server learns of a growth with the pages that made it: the content size and when it last changed, read in the section that lists the runs)
+    // (STR3: a pager's server learns of a growth with the pages that made it: the content size and when it last changed, read in the section that lists the runs)
     if let Some(header) = dirty_header(f.vmos, vmo.id) {
         bytes.extend_from_slice(&header);
     }
@@ -2729,7 +2710,7 @@ fn attach_grants_file<M: PhysMem>(
 /// open). INVALID_ARGS (a range that is not whole pages, empty, or past the user limit; a VMO no pager allows the growth of), ACCESS_DENIED (another pager's), BAD_STATE (`offset` above the
 /// limit: a grant never covers a gap).
 ///
-/// **A file VMO made with `TRAP_DIRTY` (STR4)** is granted a leaf's worth of pages at a time: this call does **one step** (the pages from `offset` to the end of its leaf, or of the range) and answers the
+/// **A pager's own VMO (STR4)** is granted a leaf's worth of pages at a time: this call does **one step** (the pages from `offset` to the end of its leaf, or of the range) and answers the
 /// bytes the step covers and `true`; the caller (the kernel's call) runs it again for the rest, with a preemption point between steps, and answers the sum. The waits to end are those of the step's pages.
 pub fn pager_grant_in<M: PhysMem>(
     caller: Caller<'_>,
@@ -2737,7 +2718,7 @@ pub fn pager_grant_in<M: PhysMem>(
     a: [u64; 6],
 ) -> Result<(u64, Ending, bool), Status> {
     let (pager, vmo, first, count) = grant_range(caller, mem, &a)?;
-    if mem.fam(vmo).vmos.is_trapped(vmo.id) {
+    if mem.fam(vmo).vmos.is_pager(vmo.id) {
         return grant_trapped(mem, (pager, vmo), (first, count));
     }
     grant_limit(mem, (pager, vmo), (a[2], a[3]))
@@ -2818,7 +2799,7 @@ pub fn grant_ending_of<M: PhysMem>(
 ) -> Option<Ending> {
     let f = mem.fam(vmo);
     // (STR4: a trapped VMO has no limit: a grant of a page ends the waits for that page, and the server's growth ends none)
-    let trapped = f.vmos.is_trapped(vmo.id);
+    let trapped = f.vmos.is_pager(vmo.id);
     let granter = f.vmos.granter_of(vmo.id);
     let limit = f.vmos.file_limit(vmo.id);
     mem.end();
@@ -2840,7 +2821,7 @@ pub fn grant_ending_of<M: PhysMem>(
 /// (a limit): the range must reach the limit (`offset + length >= limit`, INVALID_ARGS otherwise: a limit has no hole), the limit falls to `offset` and no lower than the content size rounded up to a page (it never
 /// raises it, and never waits for a writer), and the call answers the old limit less the new. Errors as `pager_grant`'s, and INVALID_ARGS for an `offset` that is not a page's.
 ///
-/// **A file VMO made with `TRAP_DIRTY` (STR4)**: at most `MAX_PAGER_RANGE_PAGES` pages (TOO_BIG): the grants of those pages that nobody has spent are taken back, and the call answers how many bytes
+/// **A pager's own VMO (STR4)**: at most `MAX_PAGER_RANGE_PAGES` pages (TOO_BIG): the grants of those pages that nobody has spent are taken back, and the call answers how many bytes
 /// of grant it took back.
 pub fn pager_revoke_in<M: PhysMem>(
     caller: Caller<'_>,
@@ -2868,7 +2849,7 @@ fn revoke_checked<M: PhysMem>(
         Some(_) => return Err(Status::AccessDenied),
         None => return Err(Status::InvalidArgs),
     }
-    if mem.fam(vmo).vmos.is_trapped(vmo.id) {
+    if mem.fam(vmo).vmos.is_pager(vmo.id) {
         mem.end();
         return revoke_trapped(mem, (pager, vmo), (offset, length));
     }

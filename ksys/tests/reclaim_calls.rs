@@ -156,14 +156,19 @@ impl W {
         let (id, src) = {
             let mut acc = self.fams.access(&mut self.mm, &mut self.jobs);
             let f = acc.fresh().unwrap();
-            let id = f.vmos.create_pager_in(
-                f.jobs,
-                pages,
-                job,
-                (pref.0, Some(pref.1)),
-                key,
-                f.vmos.host_uids(1),
-            );
+            // (STR22: a file VMO whose content is `pages` pages)
+            let id = f
+                .vmos
+                .create_pager_file_in(
+                    f.jobs,
+                    job,
+                    (pref.0, Some(pref.1)),
+                    key,
+                    (pages * 4096, 1),
+                    f.vmos.host_uids(1),
+                    0,
+                )
+                .unwrap();
             let f = acc.fresh().unwrap();
             let src = f
                 .vmos
@@ -183,7 +188,7 @@ impl W {
         };
         self.srcs.push(src);
         let (vh, sh) = (
-            self.handle(id.id, Rights::PAGER_VMO),
+            self.handle(id.id, Rights::PAGER_FILE),
             self.handle(src, Rights::VMO),
         );
         (id.id, vh, sh)

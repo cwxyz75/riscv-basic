@@ -84,7 +84,6 @@ fn a_trapped_grant_that_cannot_build_its_leaf_grants_nothing_and_charges_nothing
         )
         .unwrap()
         .id;
-    assert!(vmos.set_trap_dirty(id));
     let held = |jobs: &Jobs| {
         jobs.usage(j)
             .unwrap()

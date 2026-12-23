@@ -233,13 +233,12 @@ fn a_read_of_unsupplied_pages_waits_page_by_page_and_the_supply_steps_it() {
     let _ = vmo;
 }
 
-/// A page the pager failed ends the read with the status; a dead pager ends it PEER_CLOSED; a VMO shrunk below the range ends it INVALID_ARGS; and each is the whole
-/// outcome (`actual` 0).
+/// A page the pager failed ends the read with the status; a dead pager ends it PEER_CLOSED; a file cut below the range ends it short at the new end (STR22: a pager's VMO is cut by its content
+/// size, and a read request ends at the file's end); and each is the whole outcome.
 #[test]
-fn a_failed_page_a_dead_pager_and_a_shrunk_vmo_end_the_read_with_their_status() {
+fn a_failed_page_a_dead_pager_and_a_cut_file_end_the_read_with_their_status() {
     let mut w = world();
     let (vmo, vh) = w.pager_vmo(8);
-    w.vmos.set_resizable(vmo);
     let a = w.read_async([vh, 0, 2 * PAGE, 0, 0, 0]).unwrap();
     let b = w.read_async([vh, 5 * PAGE, PAGE, 0, 0, 0]).unwrap();
     let c = w.read_async([vh, 6 * PAGE, PAGE, 0, 0, 0]).unwrap();
@@ -250,24 +249,17 @@ fn a_failed_page_a_dead_pager_and_a_shrunk_vmo_end_the_read_with_their_status() 
         (r.outcome, r.actual),
         (Status::TimedOut.code() as i64 as u64, 0)
     );
-    // (the VMO shrinks under the wait of `b`)
-    {
-        w.vmos.set_size(&mut w.mm, &mut w.jobs, vmo, 4).unwrap();
-        let vr = w.vmos_ref(vmo);
-        let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
-        let e = pager_shrunk(&mut mem, vr).unwrap();
-        drop(mem);
-        end_waits(&mut w.env, &e);
-    }
+    // (the file is cut under the waits of `b` and `c`)
+    w.cut(vmo, 4 * PAGE);
     w.run_steps(|_| 0);
-    assert_eq!(
-        w.result(b, PAGE).unwrap().outcome,
-        Status::InvalidArgs.code() as i64 as u64
-    );
-    assert_eq!(
-        w.result(c, PAGE).unwrap().outcome,
-        Status::InvalidArgs.code() as i64 as u64
-    );
+    for h in [b, c] {
+        let r = w.result(h, PAGE).unwrap();
+        assert_eq!(
+            (r.outcome, r.actual),
+            (0, 0),
+            "short at the new end: nothing of it is left"
+        );
+    }
     // (a request that waits when its pager dies)
     let d = w.read_async([vh, 2 * PAGE, PAGE, 0, 0, 0]).unwrap();
     assert_eq!(w.result(d, PAGE).unwrap_err(), Status::ShouldWait);

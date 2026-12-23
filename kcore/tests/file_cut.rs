@@ -5,7 +5,7 @@
 //! The model runs an ordinary file (RESERVE, as memfsd's, and not) against a byte vector, with a File's mapping in another job and a private copy that wrote a page of its own: after every step the bytes, the
 //! pages held and the job's charge are the reference's, and a touch is `PastEnd` exactly past the last page that holds content.
 //!
-//! Mutation checks (run by hand, the results in the PR): (1) `set_content_size_step` cuts only a pager's file (`is_filed` -> `is_file_pager`): every test here that cuts fails; (2) `found_past_end` judges by the VMO's
+//! Mutation checks (run by hand, the results in the PR): (1) `set_content_size_step` cuts only a pager's file (`is_filed` -> `is_pager`): every test here that cuts fails; (2) `found_past_end` judges by the VMO's
 //! pages (`file_end` without `FB_FILED`): `a_touch_past_the_end...` and the model fail; (3) `cut_strangers` skipped (`cut_window` always `None`): `a_mapping_of_the_vmo_itself_by_a_stranger_binds_a_cut` fails.
 mod common;
 use common::{FakeMem, Rng, SEEDS};
@@ -488,9 +488,19 @@ fn a_growing_write_is_held_off_while_a_cut_runs() {
 #[test]
 fn a_file_made_of_a_child_of_a_pagers_vmo_still_asks_the_pager() {
     let mut w = world(false, 0, false);
+    w.vmos.reserve_one().unwrap();
     let p = w
         .vmos
-        .create_pager_in(&mut w.jobs, 8, w.job, (9, None), 1, w.vmos.host_uids(3));
+        .create_pager_file_in(
+            &mut w.jobs,
+            w.job,
+            (9, None),
+            1,
+            (8 * PAGE, 1),
+            w.vmos.host_uids(3),
+            0,
+        )
+        .unwrap();
     let c = w
         .vmos
         .child_prepare(

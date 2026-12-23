@@ -188,6 +188,14 @@ impl W {
                 access,
             ) {
                 Ok(_) => return Ok(()),
+                // (STR22: a store goes dirty only with the server's grant: the pager grants the page the store named, and the store is made again)
+                Err(FaultError::NeedPager(need)) if need.page >= kcore::pager::GRANT_KEY => {
+                    let _ = self.vmos.take_need();
+                    let page = need.page - kcore::pager::GRANT_KEY;
+                    self.vmos
+                        .trap_grant(&mut self.jobs, self.pv.id, 7, (page, page + 1))
+                        .unwrap();
+                }
                 Err(FaultError::NeedPager(_)) => self.serve(),
                 Err(e) => return Err(e),
             }

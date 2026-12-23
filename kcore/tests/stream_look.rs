@@ -77,7 +77,6 @@ fn trapped(pages: u64) -> (Vmos, Jobs, u64) {
         )
         .unwrap()
         .id;
-    assert!(vmos.set_trap_dirty(id));
     (vmos, jobs, id)
 }
 

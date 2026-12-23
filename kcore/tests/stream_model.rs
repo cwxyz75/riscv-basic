@@ -247,7 +247,7 @@ fn run(seed: u64, kind: Kind) {
         first,
         "{seed}: the content size is what the VMO was made with"
     );
-    assert!(!w.vmos.is_file_pager(w.id.id), "{seed}: no pager");
+    assert!(!w.vmos.is_pager(w.id.id), "{seed}: no pager");
     let n0 = kcore::hold::HoldNodes::make(&mut w.nodes).unwrap();
     let n1 = kcore::hold::HoldNodes::make(&mut w.nodes).unwrap();
     let mut rec = kcore::hold::HoldNodes::make(&mut w.nodes).unwrap();

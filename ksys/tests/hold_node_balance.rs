@@ -1,5 +1,5 @@
 //! STR14 (the review): every hold node a call makes is retired, on every path. A counting `HoldNodes` stands behind the memory accessor of the calls that make nodes (`stream_create`,
-//! `pager_create_vmo` with FILE); each case ends with the nodes made equal to the nodes retired plus the nodes the records still hold, and the node of a file record that went with its
+//! `pager_create_vmo`); each case ends with the nodes made equal to the nodes retired plus the nodes the records still hold, and the node of a file record that went with its
 //! VMO comes back as `Owed::Retired`, which the memory worker's `pager_tell` retires.
 //!
 //! Mutation check: drop the `retire` of the `NotFile` refusal in `stream_key` (or of `file_vmo_with_node`'s error) and the matching case fails.
@@ -273,34 +273,28 @@ impl W {
     }
 }
 
-/// `pager_create_vmo` FILE: a call that is refused makes no node; one that is made has one, until its VMO goes, and the memory worker's settle retires it (`Owed::Retired`).
+/// `pager_create_vmo`: a call that is refused makes no node; one that is made has one, until its VMO goes, and the memory worker's settle retires it (`Owed::Retired`).
 #[test]
 fn a_file_made_by_a_pager_has_a_node_until_its_vmo_goes() {
     let mut w = world();
-    // (refused before the node: a file is not resizable)
-    assert_eq!(
-        w.pager_vmo(100, abi::vmo_flags::FILE | abi::vmo_flags::RESIZABLE),
-        Err(Status::InvalidArgs)
-    );
+    // (refused before the node: the bits of the variants STR22 removed, RESIZABLE, 8 and 16))
+    for bit in [abi::vmo_flags::RESIZABLE, 8, 16] {
+        assert_eq!(w.pager_vmo(100, bit), Err(Status::InvalidArgs));
+    }
     assert_eq!((w.nodes.made, w.nodes.retired), (0, 0));
     // (no memory for the node: nothing is made)
     w.nodes.refuse = Some(0);
-    assert_eq!(
-        w.pager_vmo(100, abi::vmo_flags::FILE),
-        Err(Status::NoMemory)
-    );
+    assert_eq!(w.pager_vmo(100, 0), Err(Status::NoMemory));
     assert_eq!((w.nodes.made, w.nodes.retired), (0, 0));
     w.nodes.refuse = None;
-    // (a content size past the user limit: the node was made, the record was not, and the node goes back)
-    assert!(w
-        .pager_vmo(abi::user::TOP + 1, abi::vmo_flags::FILE)
-        .is_err());
+    // (a content size past the user limit: refused before the node is made, STR22)
+    assert_eq!(w.pager_vmo(abi::user::TOP + 1, 0), Err(Status::InvalidArgs));
     assert_eq!(
         w.nodes.made, w.nodes.retired,
         "a refused file gives its node back"
     );
     assert!(w.nodes.live.is_empty());
-    let h = w.pager_vmo(100, abi::vmo_flags::FILE).unwrap();
+    let h = w.pager_vmo(100, 0).unwrap();
     assert_eq!(w.nodes.live.len(), 1, "the file's record has its node");
     let v = w.vmo_ref(h);
     w.drop_vmo(v);
@@ -321,7 +315,7 @@ fn a_file_made_by_a_pager_has_a_node_until_its_vmo_goes() {
 #[test]
 fn a_stream_has_a_node_and_a_refused_one_gives_it_back() {
     let mut w = world();
-    let file = w.pager_vmo(100, abi::vmo_flags::FILE).unwrap();
+    let file = w.pager_vmo(100, 0).unwrap();
     let base = w.nodes.live.len();
     // (no memory for the stream's node: nothing is made)
     w.nodes.refuse = Some(0);
