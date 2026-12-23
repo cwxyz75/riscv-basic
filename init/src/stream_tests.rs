@@ -6922,3 +6922,108 @@ pub fn a_pagers_vmo_cannot_be_sent() -> Outcome {
     }
     Ok(())
 }
+
+/// One request at the head of `ch` as (offset, length, kind, fifth word), waited for 2 s.
+fn grant_request_at(ch: u64) -> Result<(u64, u64, u64, u64), Detail> {
+    let r = sys::object_wait(ch, sig::READABLE, sys::clock_get() + 2000);
+    ensure_eq!(r.status, 0, "a request arrives");
+    let mut b = [0u8; 40];
+    let r = ok(
+        sys::channel_read(ch, b.as_mut_ptr(), 40, core::ptr::null_mut(), 0),
+        "read the request",
+    )?;
+    ensure_eq!(r.a1, 40, "40 bytes");
+    let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+    Ok((w(1), w(2), w(3), w(4)))
+}
+
+/// T394 (`abi::pager::UNUSED`): **a stream write that a grant woke and that ends without storing tells the pager, once**; one that stores tells it nothing, and neither does one a `BUDGET` refusal ended.
+/// A child (`crash` mode 88) writes through a stream of a trapped file whose pager is the test: (1) the pager grants, the write stores, and no further request comes; (2) the pager refuses for the
+/// budget, and none comes; (3) the pager grants and the child is killed in the same moment: the next request is a GRANT with the fifth word 2 and the grant's range, and then there is no other.
+pub fn a_write_that_a_grant_woke_and_that_ends_unstored_tells_the_pager() -> Outcome {
+    let (pager, ch, v) = trap_file()?;
+    let vw = view(v)?;
+    let vw2 = view(v)?;
+    let s = stream(vw, ast::WRITE)?;
+    let (child, mine) = launch(88)?;
+    child_ready(child, mine)?;
+    let hs = [vw2, s];
+    ensure_eq!(
+        st(sys::channel_write(mine, b"F".as_ptr(), 1, hs.as_ptr(), 2)),
+        Some(S::Ok),
+        "hand the child its file"
+    );
+    let ask = |mine: u64, at: u64| -> Result<(), Detail> {
+        let mut msg = [0u8; 17];
+        msg[0] = b'W';
+        msg[1..9].copy_from_slice(&100u64.to_le_bytes());
+        msg[9..17].copy_from_slice(&at.to_le_bytes());
+        ensure_eq!(
+            st(sys::channel_write(
+                mine,
+                msg.as_ptr(),
+                17,
+                core::ptr::null(),
+                0
+            )),
+            Some(S::Ok),
+            "ask the child to write"
+        );
+        Ok(())
+    };
+    let answer = |mine: u64| -> Result<i32, Detail> {
+        wait_signal(mine, sig::READABLE, 5000, "the child's status")?;
+        let mut status = [0u8; 4];
+        ok(
+            sys::channel_read(mine, status.as_mut_ptr(), 4, core::ptr::null_mut(), 0),
+            "read the status",
+        )?;
+        writer_figures(mine)?;
+        Ok(i32::from_le_bytes(status))
+    };
+    // (1) a grant, a store: nothing is told
+    ask(mine, 0)?;
+    let (off, len, kind, who) = grant_request_at(ch)?;
+    ensure_eq!(
+        (off, kind, who),
+        (0, rt::abi::pager::GRANT, 0),
+        "a write asks for its first page"
+    );
+    ok(sys::pager_grant(pager, v, off, len.max(TD_PAGE)), "grant")?;
+    ensure_eq!(answer(mine)?, 0, "the write went through");
+    fp_no_request(ch, "after a grant the write stored under")?;
+    // (2) a refusal for the budget: nothing is told, the write answers BUDGET
+    ask(mine, TD_PAGE)?;
+    let (off, len, kind, _) = grant_request_at(ch)?;
+    ensure_eq!(kind, rt::abi::pager::GRANT, "a request again");
+    ok(
+        sys::pager_fail_grant(pager, v, off, len.max(TD_PAGE), S::Budget as i32),
+        "refuse for the budget",
+    )?;
+    // (the write ends with an error, not stored: the child asks a connection that is no file's for room, and the library gives up)
+    ensure!(answer(mine)? != 0, "the write did not go through");
+    fp_no_request(ch, "after a refusal for the budget")?;
+    // (3) a grant and a kill: the pager is told once
+    ask(mine, 2 * TD_PAGE)?;
+    let (off, len, kind, _) = grant_request_at(ch)?;
+    ensure_eq!(kind, rt::abi::pager::GRANT, "a request a third time");
+    ensure_eq!(
+        st(sys::process_kill(child, -5)),
+        Some(S::Ok),
+        "kill the writer"
+    );
+    ok(sys::pager_grant(pager, v, off, len.max(TD_PAGE)), "grant")?;
+    wait_ended(child, 2000)?;
+    let (noff, nlen, nkind, nwho) = grant_request_at(ch)?;
+    ensure_eq!(
+        (noff, nkind, nwho),
+        (off, rt::abi::pager::GRANT, rt::abi::pager::UNUSED),
+        "the pager is told the grant went unused"
+    );
+    ensure!(nlen >= TD_PAGE, "with the grant's range ({nlen} bytes)");
+    fp_no_request(ch, "after the one notice")?;
+    for h in [s, vw, v, pager, ch, mine] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}

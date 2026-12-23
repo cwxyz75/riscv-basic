@@ -2638,6 +2638,32 @@ pub fn grant_object<M: PhysMem>(
     Some((u32::try_from(p).ok()?, obj?))
 }
 
+/// The notice that a grant ended a stream write's wait and the write ended without storing into its first page (T394, `abi::pager::UNUSED`): one GRANT request with the fifth word 2 and the range of the
+/// grant, written to the pager's request channel (what a dirty notice does: under the pager's `OBJ`, the channel's lock after it). It waits for nothing and is never queued: a full channel or a dead
+/// pager drops it, and the server then keeps the grant until the file closes. `true` when it was written. A frame of its own (KT13).
+#[inline(never)]
+pub fn grant_unused<M: PhysMem, E: Env + ?Sized>(
+    env: &mut E,
+    mem: &mut dyn MemAccess<M>,
+    vmo: kcore::aspace::VmoRef,
+    (from, to): (u64, u64),
+) -> bool {
+    let g = mem.fam(vmo).vmos.granter_of(vmo.id);
+    mem.end();
+    let Some((_, key, Some(obj))) = g else {
+        return false;
+    };
+    let end = ipc::with_pager(env.reg(), obj, |p| p.alive.then_some(p.end_obj)).flatten();
+    let msg = request_bytes([
+        key,
+        from,
+        to.saturating_sub(from),
+        abi::pager::GRANT,
+        abi::pager::UNUSED,
+    ]);
+    end.is_some_and(|e| env.write(e, &msg).is_ok())
+}
+
 /// `pager_attach_grants(pager, vmo, key)`: the checks and the attach, in the caller's section. The pager needs MANAGE and is no swap area's; the VMO needs RESIZE, is an ordinary resizable one
 /// (every VMO has a content size, STR18) and names no pager yet. BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (the handles, the pager's first), BAD_STATE (a swap area's pager, a VMO that is not resizable,
 /// one that names a pager already), NOT_SUPPORTED (a VMO the write gate refuses: a DMA, LARGE or pager's VMO that is not a file, a read-only child...), NO_MEMORY (the room for the note of its going and for

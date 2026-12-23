@@ -738,3 +738,31 @@ fn a_stream_records_whether_the_file_had_a_granter_when_it_was_made() {
         "a stream made from the VMO handle is the server's own: no granter, whatever the file has"
     );
 }
+
+/// T394 (`abi::pager::UNUSED`): the notice a woken write that stored nothing sends is one GRANT request of the grant's key, offset and length with the fifth word 2, written to the pager's channel with no
+/// waiter queued; a pager that is gone gets none.
+#[test]
+fn the_unused_notice_is_one_request_with_the_fifth_word_two_and_queues_no_waiter() {
+    let mut w = world();
+    let (id, vh) = granted_file(&mut w, 16, 0);
+    let mut at = client();
+    assert_eq!(
+        w.write(id, None, PAGE as usize, 0, &mut at),
+        Err(VmoError::NeedGrant)
+    );
+    w.wait_for_grant(10, id, at.grant_need()).unwrap();
+    assert_eq!(w.requests(), vec![[KEY, 0, PAGE, GRANT, 0]]);
+    assert_eq!(w.grant(vh, 0, PAGE), Ok(PAGE));
+    let vmo = w.vmos.vr(id);
+    let sent = {
+        let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        grant_unused(&mut w.env, &mut mem, vmo, (0, PAGE))
+    };
+    assert!(sent);
+    assert_eq!(
+        w.requests(),
+        vec![[KEY, 0, PAGE, GRANT, abi::pager::UNUSED]],
+        "one notice, no other request"
+    );
+    assert_eq!(pager_leftovers(&mut w.env).0, 0, "no waiter was queued");
+}

@@ -1033,7 +1033,14 @@ fn spare_grants_come_back_before_a_refusal_for_the_budget_or_for_space() {
         Answer::Granted(64)
     );
     assert_eq!(g.dirty_pages(), 128);
-    // the third finds the limit: the oldest spare is taken back, and the request is granted
+    // (T394: both grants are fresh, made for the pages asked and nothing stored under them: no request takes them back)
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, 0, ids[2], 0, PAGE, false),
+        Answer::Refused(status::BUDGET)
+    );
+    assert_eq!(k.revokes, 0, "a fresh grant is never taken back");
+    // the kernel says the first file's grant went unused: it is an ordinary spare, and the third finds the limit: the oldest spare is taken back, and the request is granted
+    g.unused(ids[0], 0, PAGE);
     assert_eq!(
         g.request(&mut k, &mut c, &mut f, 0, ids[2], 0, PAGE, false),
         Answer::Granted(64)
@@ -1744,7 +1751,14 @@ fn spare_grants_come_back_before_a_refusal_for_space() {
     };
     assert!(n >= 64, "{n} pages");
     let revokes = k.revokes;
-    // b finds no block to promise: a's spare comes back, and b is granted
+    // b finds no block to promise: a's grant is fresh (T394), so nothing comes back and b is refused for the budget, not for space
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, 0, b, 0, 64 * PAGE, false),
+        Answer::Refused(status::BUDGET)
+    );
+    assert_eq!(k.revokes, revokes);
+    // the kernel says it went unused: a's spare comes back, and b is granted
+    g.unused(a, 0, 256 * PAGE);
     let r = g.request(&mut k, &mut c, &mut f, 0, b, 0, 64 * PAGE, false);
     assert!(matches!(r, Answer::Granted(m) if m >= 64), "{r:?}");
     assert!(k.revokes > revokes, "a's grants were taken back");
@@ -2230,7 +2244,7 @@ fn a_room_is_refused_for_space_only_when_what_it_named_is_all_written() {
 }
 
 #[test]
-fn a_writer_that_asks_for_room_and_never_writes_pins_nothing() {
+fn a_room_grant_nobody_stored_under_is_taken_back_once_the_kernel_says_it_went_unused() {
     let mut f = fs(4000);
     let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
     let a = at_the_limit(&mut f, &mut k, &mut c, &mut g);
@@ -2246,13 +2260,154 @@ fn a_writer_that_asks_for_room_and_never_writes_pins_nothing() {
     );
     let (done, _) = steps_until_done(&mut g, &mut k, &mut c, &mut f);
     assert!(done[0].result.unwrap().0 > 0);
-    // (it was granted and wrote nothing: the grants are spares; another file's writer at the limit gets room by taking them back)
+    // (it was granted and wrote nothing: the grant is fresh, and another file's writer at the limit is refused for the budget; once the kernel says the grant went unused it is a spare, and the writer gets
+    // room by taking it back)
     let b = open_file(&mut c, &mut k, &mut f, "b");
     let page = vec![2u8; PAGE as usize];
     let granted_a = k.granted(a);
     assert!(granted_a > 0);
+    assert_eq!(
+        app_write(&mut g, &mut k, &mut c, &mut f, b, 0, &page),
+        Err(status::BUDGET)
+    );
+    assert_eq!(k.granted(a), granted_a, "nothing took the fresh grant back");
+    g.unused(a, 128 * PAGE, 64 * PAGE);
     for p in 0..32u64 {
         app_write(&mut g, &mut k, &mut c, &mut f, b, p * PAGE, &page).unwrap();
     }
     assert!(k.granted(a) < granted_a, "a's spare grants were taken back");
+}
+
+/// T394: a grant made for the pages a write asked for is **fresh**: whatever other writers ask, nothing takes it back, and nothing writes it, until a page is seen dirty in it, the kernel says it went unused, or the file closes.
+#[test]
+fn a_fresh_grant_is_never_taken_back_whatever_others_ask() {
+    let mut f = fs(4000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    let a = open_file(&mut c, &mut k, &mut f, "a");
+    let b = open_file(&mut c, &mut k, &mut f, "b");
+    let others: Vec<NodeId> = (0..4)
+        .map(|i| open_file(&mut c, &mut k, &mut f, &format!("o{i}")))
+        .collect();
+    // two writers are granted the limit between them and have not stored a byte (a waiter that never runs)
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, 0, a, 0, 2 * PAGE, false),
+        Answer::Granted(64)
+    );
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, 0, b, 0, 2 * PAGE, false),
+        Answer::Granted(64)
+    );
+    let granted = (k.granted(a), k.granted(b));
+    for i in 0..10_000u64 {
+        let o = others[(i % 4) as usize];
+        let r = g.request(&mut k, &mut c, &mut f, 0, o, (i % 7) * PAGE, PAGE, false);
+        assert_eq!(r, Answer::Refused(status::BUDGET), "request {i}");
+        g.begin_pass();
+        assert!(
+            g.step(&mut k, &mut c, &mut f, 0) == Step::Idle,
+            "a pass writes no fresh record"
+        );
+    }
+    assert_eq!(k.revokes, 0, "nothing was taken back");
+    assert_eq!(k.begins, 0, "nothing was written");
+    assert_eq!((k.granted(a), k.granted(b)), granted);
+    // the kernel says a's grant went unused: it is an ordinary spare now, taken back for the next request, and b's stays
+    g.unused(a, 0, 2 * PAGE);
+    let r = g.request(&mut k, &mut c, &mut f, 0, others[0], 0, PAGE, false);
+    assert!(matches!(r, Answer::Granted(_)), "{r:?}");
+    assert_eq!(k.granted(a), 0, "a's grant was taken back");
+    assert_eq!(k.granted(b), granted.1, "b's fresh grant is still there");
+}
+
+/// T394: a request that finds the volume short of blocks that another writer's fresh grant holds is refused for the budget (it asks `MakeRoom`), not for space, and no record is written to make room.
+#[test]
+fn a_shortage_of_blocks_that_a_fresh_grant_holds_is_the_budget_and_writes_nothing() {
+    let mut f = fs(1536);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(10_000));
+    let a = open_file(&mut c, &mut k, &mut f, "a");
+    let b = open_file(&mut c, &mut k, &mut f, "b");
+    assert!(matches!(
+        g.request(&mut k, &mut c, &mut f, 0, a, 0, 256 * PAGE, false),
+        Answer::Granted(n) if n >= 64
+    ));
+    for _ in 0..100 {
+        assert_eq!(
+            g.request(&mut k, &mut c, &mut f, 0, b, 0, 64 * PAGE, false),
+            Answer::Refused(status::BUDGET)
+        );
+    }
+    assert_eq!((k.revokes, k.begins), (0, 0));
+}
+
+/// T394: a `MakeRoom` that finds the room held by another writer's fresh grant waits (it names that record), is not ended by a pass that has nothing to write, and is answered, with one record at most,
+/// when the kernel says the grant went unused.
+#[test]
+fn a_room_waits_for_a_fresh_grant_and_is_answered_when_it_goes_unused() {
+    let mut f = fs(4000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    let a = open_file(&mut c, &mut k, &mut f, "a");
+    let b = open_file(&mut c, &mut k, &mut f, "b");
+    let w = open_file(&mut c, &mut k, &mut f, "w");
+    for n in [a, b] {
+        assert_eq!(
+            g.request(&mut k, &mut c, &mut f, 0, n, 0, 2 * PAGE, false),
+            Answer::Granted(64)
+        );
+    }
+    g.make_room(
+        &mut k,
+        &mut c,
+        &mut f,
+        0,
+        7,
+        w,
+        (Some(0), 200 * PAGE),
+        Why::Budget,
+    );
+    for _ in 0..3 {
+        let _ = pass(&mut g, &mut k, &mut c, &mut f);
+        assert!(
+            g.take_done().is_empty(),
+            "it waits while the grants are fresh"
+        );
+    }
+    g.unused(a, 0, 2 * PAGE);
+    g.serve_held(&mut k, &mut c, &mut f, 0);
+    let done = g.take_done();
+    assert_eq!(done.len(), 1);
+    let (allowed, _) = done[0].result.unwrap();
+    assert!(
+        allowed > 0 && allowed <= 64 * PAGE,
+        "{allowed}: one record at most"
+    );
+    assert_eq!(k.granted(b), 64, "b's fresh grant was not touched");
+}
+
+/// T394: a `MakeRoom` grant is one record at most, however much room there is and however much was asked.
+#[test]
+fn a_room_grant_is_one_record_at_most() {
+    let mut f = fs(4000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(128));
+    let a = open_file(&mut c, &mut k, &mut f, "a");
+    let w = open_file(&mut c, &mut k, &mut f, "w");
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, 0, a, 0, 2 * PAGE, false),
+        Answer::Granted(64)
+    );
+    g.make_room(
+        &mut k,
+        &mut c,
+        &mut f,
+        0,
+        7,
+        w,
+        (Some(0), 200 * PAGE),
+        Why::Budget,
+    );
+    g.serve_held(&mut k, &mut c, &mut f, 0);
+    let done = g.take_done();
+    assert_eq!(done.len(), 1);
+    let (allowed, _) = done[0].result.unwrap();
+    assert!(allowed > 0 && allowed <= 64 * PAGE, "{allowed}");
+    assert!(k.granted(w) <= 64);
 }

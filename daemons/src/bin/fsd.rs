@@ -788,6 +788,10 @@ impl Volume {
             let (node, offset, len, kind, who) = (w(0), w(1), w(2), w(3), w(4));
             if kind == rt::abi::pager::READ {
                 self.page_in(node, offset / PAGE, len / PAGE, 0);
+            } else if kind == rt::abi::pager::GRANT && who == rt::abi::pager::UNUSED {
+                // (a notice, not a request: the grant went unused (T394); nothing is answered)
+                self.grants.unused(node, offset, len);
+                self.serve_rooms();
             } else if kind == rt::abi::pager::GRANT {
                 self.grant_request(node, offset, len, who == 1);
             } else if kind == rt::abi::pager::WRITEBACK {

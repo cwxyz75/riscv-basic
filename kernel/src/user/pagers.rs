@@ -431,11 +431,46 @@ pub(super) fn pager_wait_grant(
     pager_wait_grant_as(vmo, (from, to), (true, true), false)
 }
 
+/// A grant woke a stream write and the write ended without storing into its first page: tell the pager, once (`ksys::pager::grant_unused`; T394). Best effort, holds no lock of its own, waits for nothing.
+/// A frame of its own (KT13).
+#[inline(never)]
+pub(super) fn pager_grant_unused(vmo: kcore::aspace::VmoRef, (from, to): (u64, u64)) {
+    let Some(mut env) = KernelEnv::new() else {
+        return;
+    };
+    let mut mem = crate::vmofam::Session::local();
+    let _ = ksys::pager::grant_unused(&mut env, &mut mem, vmo, (from, to));
+    mem.end();
+}
+
+/// [`pager_grant_unused`] if the thread is being killed. A frame of its own (KT13).
+#[inline(never)]
+fn pager_unused_if_killed(vmo: kcore::aspace::VmoRef, range: (u64, u64)) {
+    if super::lifecycle::killed_now().is_some() {
+        pager_grant_unused(vmo, range);
+    }
+}
+
+/// [`pager_wait_grant_inner`], and (T394) a fault whose grant came and whose thread was killed before it stored leaves the grant unused, as a stream write's call does: the pager is told. A frame of its own (KT13).
+#[inline(never)]
+pub(super) fn pager_wait_grant_as(
+    vmo: kcore::aspace::VmoRef,
+    range: (u64, u64),
+    flags: (bool, bool),
+    fault: bool,
+) -> Result<(), Status> {
+    let r = pager_wait_grant_inner(vmo, range, flags, fault);
+    if fault && r.is_ok() {
+        pager_unused_if_killed(vmo, range);
+    }
+    r
+}
+
 /// [`pager_wait_grant`] for a caller that may be a **fault** or a copy (STR4): `in_call` says an interrupt ends the wait INTERRUPTED (a fault's wait is ended by a kill only), `stops` that a suspension of the
 /// thread stops it in the wait (false for a thread that holds a hold, which no caller does for a grant since STR26). `fault` goes in the request's fifth word (STR26, item 5): 1 when a fault or a kernel copy into a mapped page
 /// made the wait, 0 when a stream write did. A frame of its own (KT13).
 #[inline(never)]
-pub(super) fn pager_wait_grant_as(
+fn pager_wait_grant_inner(
     vmo: kcore::aspace::VmoRef,
     (from, to): (u64, u64),
     (in_call, stops): (bool, bool),
