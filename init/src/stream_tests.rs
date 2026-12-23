@@ -2014,6 +2014,50 @@ extern "C" fn fk_loader(_: usize) -> ! {
     sys::thread_exit(0)
 }
 
+/// Make the next mapping of `len` bytes that the kernel places in `mapper` (a fresh process, which maps where the first fit says under `aslr=off`) land where this process has none:
+/// a clone puts a region at the same address in the target, and this process (many tests old) has regions in the low places that a fresh process has free (red smoke of epic/streams,
+/// `process_clone_region` INVALID_ARGS, one-hart `aslr=off`). A probe of `len` bytes is mapped in `mapper`: where it falls on one of ours it stays, as a filler that pushes the first
+/// fit up (the mapper's end frees it), and the first that is clear is unmapped again, so the mapper's own mapping is what lands there. With random placement the first probe is clear.
+fn clear_of_this_process(mapper: u64, len: u64) -> Outcome {
+    let mut mine = Vec::new();
+    let mut at = 0;
+    for _ in 0..4096 {
+        let mut rec = [0u64; 8];
+        let r = sys::process_map_info(me()?, at, &mut rec);
+        if r.status != 0 || rec[1] == 0 {
+            break;
+        }
+        mine.push((rec[0], rec[0] + rec[1]));
+        if r.a1 == 0 {
+            break;
+        }
+        at = r.a1 as u64;
+    }
+    let filler = ok(
+        sys::vmo_create(len / 4096),
+        "a filler for the mapper's space",
+    )?
+    .a1 as u64;
+    for _ in 0..256 {
+        let probe = ok(
+            sys::process_map_anywhere(mapper, filler, 0, len, PF_R),
+            "a probe of the mapper's space",
+        )?
+        .a1 as u64;
+        if mine
+            .iter()
+            .all(|&(lo, hi)| hi <= probe || probe + len <= lo)
+        {
+            ok(sys::process_unmap(mapper, probe), "free the clear place")?;
+            sys::handle_close(filler);
+            return Ok(());
+        }
+    }
+    Err(detail(
+        "a place in the mapper's space that this process does not use",
+    ))
+}
+
 /// The fork of a private copy of a pager's file, with a running process as the parent: a File of four pages (page `p` supplied with `0x40 + p`) made a writable private copy of, the copy
 /// mapped by a `mapper` process (the parent; it writes page 1), and the mapper's region cloned by SNAPSHOT into this process (the child, which can read its own memory: a fault in it
 /// waits for the pager, whose requests this thread answers). Returns (maker handle of the file, pager, request channel, the mapper, the child's address).
@@ -2039,7 +2083,9 @@ fn fork_of_a_pagers_copy() -> Result<(u64, u64, u64, Mapper, u64), Detail> {
     )?
     .a1 as u64;
     sys::handle_close(w);
-    let m = start_mapper(c)?;
+    let m = start_mapper_after(c, &|mapper| {
+        clear_of_this_process(mapper, FK_PAGES * FP_PAGE)
+    })?;
     sys::handle_close(c);
     ensure!(m.writable, "the mapper maps the copy writable");
     // (the mapper's mapping of the copy: the region of four pages, read-write)
