@@ -18880,6 +18880,52 @@ extern "C" fn av_supplier(arg: usize) -> ! {
     sys::thread_exit(0)
 }
 
+/// The pager of `a_supply_from_a_swapped_source_waits_for_the_swap_read`'s destination (the readback of the supplied pages): the machine is short of memory by design, and a clean page of a
+/// pager's VMO is what its reclaim drops first, so a page the supply moved in can be gone by the time the test reads it, and a read of it asks the pager, which nobody served: the test
+/// hung there (T392's stall: the rig's windows stood with their writes unanswered because the one thread that answers them was in `vmo_read`). The server answers a request with the word
+/// the source page had (`first + page + 1`), and counts what it served.
+static AV_DST_PAGER: AtomicU64 = AtomicU64::new(0);
+static AV_DST_CH: AtomicU64 = AtomicU64::new(0);
+static AV_DST_VMO: AtomicU64 = AtomicU64::new(0);
+static AV_DST_FIRST: AtomicU64 = AtomicU64::new(0);
+static AV_DST_STOP: AtomicU32 = AtomicU32::new(0);
+static AV_DST_SERVED: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn av_dst_server(_arg: usize) -> ! {
+    while AV_DST_STOP.load(Ordering::SeqCst) == 0 {
+        let ch = AV_DST_CH.load(Ordering::SeqCst);
+        if sys::object_wait(ch, sig::READABLE, sys::clock_get() + 20).status != 0 {
+            continue;
+        }
+        let mut b = [0u8; 40];
+        let r = sys::channel_read(ch, b.as_mut_ptr(), 40, core::ptr::null_mut(), 0);
+        if r.status != 0 || r.a1 != 40 {
+            continue;
+        }
+        let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+        let (off, len, kind) = (w(1), w(2), w(3));
+        if kind != rt::abi::pager::READ || len == 0 || len % 4096 != 0 || off % 4096 != 0 {
+            continue;
+        }
+        for pg in off / 4096..(off + len) / 4096 {
+            let Ok(src) = vmo(1) else { continue };
+            let word = (AV_DST_FIRST.load(Ordering::SeqCst) + pg + 1).to_le_bytes();
+            let _ = sys::vmo_write(src, 0, word.as_ptr(), 8);
+            let _ = sys::pager_supply(
+                AV_DST_PAGER.load(Ordering::SeqCst),
+                AV_DST_VMO.load(Ordering::SeqCst),
+                pg * 4096,
+                4096,
+                src,
+                0,
+            );
+            sys::handle_close(src);
+            AV_DST_SERVED.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    sys::thread_exit(0)
+}
+
 /// T389 setup: the rig's VMO filled (page `p` is the word `p + 1`), some frames given back for the reads, a run of `n` pages that are all out on swap, and a pager with a
 /// VMO of `n` pages to supply into. Returns (the pager, its channel, the pager VMO, the run's first page).
 fn av_supply_setup(rig: &mut AvRig, n: u64) -> Result<(u64, u64, u64, u64), Detail> {
@@ -18939,18 +18985,37 @@ fn a_supply_from_a_swapped_source_waits_for_the_swap_read() -> Outcome {
         wait_signal(t, sig::TERMINATED, 5000, "the supplier ended")?;
         sys::handle_close(t);
         ensure_eq!(AV_RES[1].load(Ordering::SeqCst), 0, "the supply is Ok");
-        for k in 0..4u64 {
-            let mut buf = [0u64; 512];
-            ok(
-                sys::vmo_read(pv, k * 4096, buf.as_mut_ptr() as *mut u8, 4096),
-                "read the supplied page",
-            )?;
-            ensure_eq!(
-                buf[0],
-                first + k + 1,
-                "the supplied page is the source's word"
-            );
+        // (the readback is served by a pager of its own: see `av_dst_server`)
+        for (a, x) in [
+            (&AV_DST_PAGER, pager),
+            (&AV_DST_CH, ch),
+            (&AV_DST_VMO, pv),
+            (&AV_DST_FIRST, first),
+            (&AV_DST_SERVED, 0),
+        ] {
+            a.store(x, Ordering::SeqCst);
         }
+        AV_DST_STOP.store(0, Ordering::SeqCst);
+        let server = new_thread(av_dst_server, 0)?;
+        let read = (|| -> Outcome {
+            for k in 0..4u64 {
+                let mut buf = [0u64; 512];
+                ok(
+                    sys::vmo_read(pv, k * 4096, buf.as_mut_ptr() as *mut u8, 4096),
+                    "read the supplied page",
+                )?;
+                ensure_eq!(
+                    buf[0],
+                    first + k + 1,
+                    "the supplied page is the source's word"
+                );
+            }
+            Ok(())
+        })();
+        AV_DST_STOP.store(1, Ordering::SeqCst);
+        sys::object_wait(server, sig::TERMINATED, sys::clock_get() + 5000);
+        sys::handle_close(server);
+        read?;
         for h in [pv, ch, pager] {
             sys::handle_close(h);
         }
@@ -27435,6 +27500,8 @@ fn a_memory_pressure_drop_holds_off_the_calls_that_would_race_it() -> Outcome {
 /// The pages of the NR3 supply (4 MiB: thirty-two batches), its mapping in the test's space, and the pager objects the threads share.
 const NR3_PAGES: u64 = 1024;
 const NR3_MAP: u64 = 0x900_0000;
+/// Where the supplier of `nr3_kill_run` finds the three handle values it uses (a page of a VMO mapped into it).
+const NR3_ARGS: u64 = 0x7e0_0000;
 static NR3_PAGER: AtomicU64 = AtomicU64::new(0);
 static NR3_V: AtomicU64 = AtomicU64::new(0);
 static NR3_SRC: AtomicU64 = AtomicU64::new(0);
@@ -27747,22 +27814,21 @@ fn nr3_kill_run() -> Outcome {
     let (pager, ch, v, src) = nr3_rig(3, NR3_PAGES)?;
     let mut threads = Vec::new();
     let walks = sys::debug_stat(436);
-    let (cm, ct) = channel()?;
+    let args = vmo(1)?;
     let run = (|| -> Outcome {
-        // (a child made by hand: its table is a clone of ours, so it is started with no bootstrap; the handles' values are the same in it. A message on a pair of channels, both ends
-        // cloned, tells it the three values: the argument carries the value of the end it reads)
+        // (a child made by hand: its table is a clone of ours, so it is started with no bootstrap; the handles' values are the same in it. A handle's value is 64 bits wide (its
+        // generation is in the high half, and a boot that starts the generations near their wrap has them all above 32 bits), so the three values do not go in the start argument, nor
+        // does the value of an end to read them from: they are in a page of a VMO mapped into the child at `NR3_ARGS`)
         let mut msg = [0u8; 24];
         for (i, h) in [pager, v, src].into_iter().enumerate() {
             msg[i * 8..i * 8 + 8].copy_from_slice(&h.to_le_bytes());
         }
         ensure_eq!(
-            sys::channel_write(cm, msg.as_ptr(), 24, core::ptr::null(), 0).status,
+            sys::vmo_write_all(args, 0, &msg),
             0,
-            "the message to the supplier"
+            "write the values the supplier needs"
         );
-        // (the role is the low 16 bits of the argument; the handle's value, which is 32 bits, is above them)
-        ensure!(ct < 1 << 32, "the channel end's value fits above the role");
-        let arg = 3010 | ct << 16;
+        let arg = 3010;
         let image = IMAGE.load(Ordering::Relaxed);
         let size = ok(sys::bytes_held(image), "the image's size")?.a1 as u64;
         let bytes =
@@ -27771,6 +27837,11 @@ fn nr3_kill_run() -> Outcome {
         let p = proc_create()?;
         let (entry, stack_top) =
             rt::spawn::map_image(p, &parsed, &bytes, 0).map_err(|_| detail("map the image"))?;
+        ensure_eq!(
+            st(sys::process_map(p, args, NR3_ARGS, 0, 4096, PF_R)),
+            Some(S::Ok),
+            "map the values into the supplier"
+        );
         ensure_eq!(
             st(sys::process_clone_handles(me, p)),
             Some(S::Ok),
@@ -27854,7 +27925,7 @@ fn nr3_kill_run() -> Outcome {
     }
     // (the supply may have moved nothing but its first batch: what moved stays, what did not stays with the source)
     let _ = sys::process_unmap(me, NR3_MAP);
-    for h in [src, v, pager, ch, cm, ct] {
+    for h in [src, v, pager, ch, args] {
         sys::handle_close(h);
     }
     run
@@ -48035,9 +48106,21 @@ fn fsd_cache_is_bounded_by_its_job() -> Outcome {
         "fsd's job held {high} pages with a limit of {} and a file of {PAGES}",
         base + ROOM
     );
+    // (the limit is lifted before the last client goes: `fsd`'s last act is to write back what is still dirty, one run of the file in a buffer of its own, and under the limit that was a
+    // panic of the allocator, which this test did not see. The bound above is what the test is about)
+    ok(
+        sys::job_set_limits(fj, &OPEN_LIMITS),
+        "lift the job's limit",
+    )?;
     sys::handle_close(v);
     f.close();
     root.close();
+    wait_ended(p, 5000)?;
+    ensure_eq!(
+        sys::process_exit_code(p).a1 as i64,
+        0,
+        "fsd ends cleanly (the writeback of its last pages is not refused its memory)"
+    );
     rig.fsd_gone(p, fj)?;
     rig.finish()
 }
