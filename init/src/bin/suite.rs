@@ -40189,7 +40189,13 @@ struct Mapper {
 }
 
 fn start_mapper(vmo: u64) -> Result<Mapper, Detail> {
+    start_mapper_after(vmo, &|_| Ok(()))
+}
+
+/// [`start_mapper`], calling `before(process)` once the mapper is built and before it is sent the file (to make room in its space: it maps the file where the kernel chooses).
+fn start_mapper_after(vmo: u64, before: &dyn Fn(u64) -> Outcome) -> Result<Mapper, Detail> {
     let (proc, ch) = launch(146)?;
+    before(proc)?;
     let d = ok(
         sys::handle_duplicate(vmo, Rights::SAME.0),
         "duplicate the file's VMO",
