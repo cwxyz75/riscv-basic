@@ -2097,6 +2097,39 @@ fn the_idle_only_revoke_is_busy_while_a_call_has_asked_and_the_notice_is_owed_on
     assert_eq!(w.vmos.granted_pages(id), 0);
 }
 
+/// T394 (round 6, S1): `ask_count`'s end sets the mark again when the notice cannot be written (here the pager has closed its end of the request channel, so the write fails): the call's return reports no notice
+/// sent, and the next call of the file to return owes it. (Mutation-checked: `ask_count` without the `ask_rearm` makes the last assertion fail.)
+#[test]
+fn a_notice_the_write_of_ask_count_could_not_make_is_owed_again() {
+    let mut w = world();
+    let (id, _h) = w.pager_vmo(5, 8);
+    let vr = w.vmos.vr(id);
+    let ask = |w: &mut W, begin: bool| {
+        let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        ksys::pager::ask_count(&mut w.env, &mut mem, vr, begin)
+    };
+    assert!(ask(&mut w, true));
+    assert_eq!(
+        w.vmos.trap_revoke_idle(&mut w.jobs, id, w.pid, (0, 8)),
+        Ok(None)
+    );
+    let p = w.us.shared.procs.get(&1).unwrap();
+    p.handles
+        .held_mut()
+        .close(
+            &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
+            Handle(w.chan),
+        )
+        .unwrap();
+    assert!(!ask(&mut w, false), "the notice could not be written");
+    assert_eq!(w.vmos.asking_of(id), 0);
+    assert!(w.vmos.ask_begin(id));
+    assert!(
+        w.vmos.ask_end(id),
+        "the mark was set again: the next call to return owes the notice"
+    );
+}
+
 /// T394 (S2): a notice that could not be written is not lost: `ask_rearm` sets the mark again, so the next call of the file to return owes it (and a rearm of a file nobody asked about is harmless).
 #[test]
 fn a_notice_that_could_not_be_written_is_owed_again_by_the_next_call_to_return() {

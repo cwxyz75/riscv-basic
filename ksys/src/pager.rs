@@ -2677,7 +2677,7 @@ pub fn ask_count<M: PhysMem, E: Env + ?Sized>(
     let msg = request_bytes([key, 0, 0, abi::pager::GRANT, abi::pager::UNUSED]);
     let sent = end.is_some_and(|e| env.write(e, &msg).is_ok());
     if !sent {
-        // (the notice is not lost: the mark is set again, and the next call of the file to return owes it. The pager looks at its rooms at every wake and at the commit tick as well)
+        // (the notice is not lost: the mark is set again, and the next call of the file to return owes it. The pager looks at its rooms once at every wake that read a request; the commit tick looks too, but not under `LAZY_WRITEBACK`)
         mem.fam(vmo).vmos.ask_rearm(vmo.id);
         mem.end();
     }

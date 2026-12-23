@@ -424,7 +424,7 @@ impl Grants {
             }
             if busy_here {
                 self.busy = true;
-                // (found busy once in this request: not asked again by a later round of it, one query a file a request)
+                // (found busy once in this request: not asked again by a later round of it; an economy, not pinned by a test)
                 self.busy_files.insert(node);
             }
             if recs.is_empty() {
@@ -1011,7 +1011,7 @@ impl Grants {
         self.serve_queue(p, cache, fs, wall, false);
     }
 
-    /// The ids of the records that have a dirty page now, **bounded**, as a `MakeRoom` names them at its arrival (and again when a room that parked for a busy file is looked at after the file went idle).
+    /// The ids of the records that have a dirty page now, **bounded**, as a `MakeRoom` names them at its arrival (and again, whenever a room that parked for a busy file is looked at: at every look while a file is busy, not only after it went idle).
     fn dirty_ids<P: Pages>(&self, p: &mut P) -> BTreeSet<u64> {
         let mut pending = BTreeSet::new();
         // (**bounded**: at most `ARRIVAL_SCAN` records are looked at, the oldest files' first, the order the pass writes them in; a record beyond them is not waited for: its room is made by the pass in due
