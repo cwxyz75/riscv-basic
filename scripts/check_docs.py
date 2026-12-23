@@ -1507,7 +1507,7 @@ def old_file_paths_self_test():
 # sent**: a server reads a client's file with a read request or a stream, so `daemons/` names it nowhere. A new use, or a count that is not the listed one, fails the docs check.
 MAY_WAIT_USES = {
     "libc/src/compat.rs": (2, "`mmap` of a file maps a File (a copy of it for a private mapping) and `mprotect` to writable maps a private copy of one: the program asked for the file's memory, and a touch that waits for the file's server is its own wait"),
-    "init/src/bin/crash.rs": (3, "the suite's test programs: `file_mapper` (a client mapping a File it was handed), the MM9 pager reader (maps a pager's VMO and touches it to wait for the pager) and the T394 one-call writer (maps a File over memory and writes from it to a file's stream): each is a client that means to wait"),
+    "init/src/bin/crash.rs": (2, "the suite's test programs: `file_mapper` (a client mapping a File it was handed) and the MM9 pager reader (maps a pager's VMO and touches it to wait for the pager): each is a client that means to wait"),
 }
 # crates the check does not scan: the ABI's own definition, the kernel's crates (they name the flag to refuse it)
 MAY_WAIT_SKIP_DIRS = ("abi", "kcore", "ksys", "kernel", "target", "third_party", ".git", "node_modules")
@@ -1559,7 +1559,7 @@ def check_may_wait():
 
 def may_wait_self_test():
     """Planted uses: a daemon's, an unlisted library's, a new crate's, a wrong count and a stale entry are refused; the listed uses, the kernel's crates, a tests/ directory and the suite pass."""
-    one = {"libc/src/compat.rs": "a MAY_WAIT\nb MAY_WAIT", "init/src/bin/crash.rs": "MAY_WAIT\nMAY_WAIT\nMAY_WAIT"}
+    one = {"libc/src/compat.rs": "a MAY_WAIT\nb MAY_WAIT", "init/src/bin/crash.rs": "MAY_WAIT\nMAY_WAIT"}
     assert not may_wait_problems(one), "the listed uses pass"
     assert may_wait_problems({**one, "daemons/src/bin/fsd.rs": "map(abi::map_flags::MAY_WAIT)"}), "a daemon's use is refused"
     assert may_wait_problems({**one, "rt/src/new.rs": "x | MAY_WAIT"}), "an unlisted library use is refused"

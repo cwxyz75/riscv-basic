@@ -2561,11 +2561,11 @@ fn a_store_into_a_fresh_record_of_a_file_dirty_already_is_told() {
     assert_eq!(k.notices, vec![x], "the store is told");
 }
 
-/// T394, the volume variant of the suite's two-writer test, on the host: two writers of 300 pages each in pieces of 16 pages through a limit of 128 pages on a volume of 1536 blocks (the rig's 6 MiB), in
+/// T394, the volume variant of the suite's two-writer test, on the host: two writers of 500 pages each in pieces of 16 pages through a limit of 128 pages on a volume of 1536 blocks (the rig's 6 MiB), in
 /// random interleavings. A write that is granted part of its range stores that part and ends short, as the kernel's does; a refusal for the budget is a `MakeRoom` that the writer waits for (the passes and the
 /// other writer go on meanwhile) and that is answered in time; no writer is ever told `NO_SPACE`.
 #[test]
-fn two_writers_of_300_pages_on_a_small_volume_are_never_refused_for_space() {
+fn two_writers_of_500_pages_on_a_small_volume_are_never_refused_for_space() {
     for seed in 1..=60u64 {
         let mut f = fs(1536);
         let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
@@ -2579,7 +2579,7 @@ fn two_writers_of_300_pages_on_a_small_volume_are_never_refused_for_space() {
         let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut tag = 0u64;
         let mut guard = 0;
-        while next.iter().any(|n| *n < 300) {
+        while next.iter().any(|n| *n < 500) {
             guard += 1;
             assert!(
                 guard < 20_000,
@@ -2606,12 +2606,12 @@ fn two_writers_of_300_pages_on_a_small_volume_are_never_refused_for_space() {
                 }
             }
             let w = ((rng >> 20) % 2) as usize;
-            if next[w] >= 300 || room[w].is_some() {
+            if next[w] >= 500 || room[w].is_some() {
                 continue;
             }
             // (one piece of up to 16 pages: each page asked for, and stored when it is granted)
             let mut stored = 0;
-            while stored < 16 && next[w] < 300 {
+            while stored < 16 && next[w] < 500 {
                 match app_write(
                     &mut g,
                     &mut k,
@@ -2648,4 +2648,206 @@ fn two_writers_of_300_pages_on_a_small_volume_are_never_refused_for_space() {
             }
         }
     }
+}
+
+/// T394 (the review, B1a): a fault held in the server whose thread is gone (the kernel's notice for it follows its request) is dropped: no grant is made for it later, which would be a fresh record for nobody.
+#[test]
+fn a_held_fault_whose_thread_is_gone_is_dropped_by_the_notice_and_never_granted() {
+    let mut f = fs(1536);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(10_000));
+    let a = open_file(&mut c, &mut k, &mut f, "a");
+    let w = open_file(&mut c, &mut k, &mut f, "w");
+    assert!(matches!(
+        g.request(&mut k, &mut c, &mut f, 0, a, 0, 256 * PAGE, false),
+        Answer::Granted(_)
+    ));
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, 0, w, 5 * PAGE, PAGE, true),
+        Answer::Held
+    );
+    assert_eq!(g.held(), 1);
+    // (the faulting thread is killed: the notice names the page the fault asked for)
+    g.unused(w, 5 * PAGE, PAGE);
+    assert_eq!(g.held(), 0, "the held fault is dropped");
+    g.unused(a, 0, 256 * PAGE);
+    g.serve_held(&mut k, &mut c, &mut f, 0);
+    assert_eq!(
+        k.granted(w),
+        0,
+        "nothing is granted for a thread that is gone"
+    );
+}
+
+/// T394 (the review, B1): a room that is waiting does not wait for a fresh record made after it arrived: when what it named is gone and a grant made since holds the room, it is answered at once (nothing allowed, the writer asks again).
+#[test]
+fn a_room_does_not_wait_for_a_fresh_grant_made_after_it_arrived() {
+    let mut f = fs(1536);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(32));
+    let z = open_file(&mut c, &mut k, &mut f, "z");
+    let a = open_file(&mut c, &mut k, &mut f, "a");
+    let w = open_file(&mut c, &mut k, &mut f, "w");
+    let page = vec![1u8; PAGE as usize];
+    // (z fills the limit with dirty pages, w is refused and asks for room: it names z's record)
+    let mut at = 0;
+    while app_write(&mut g, &mut k, &mut c, &mut f, z, at * PAGE, &page).is_ok() {
+        at += 1;
+        assert!(at < 1000);
+    }
+    assert!(matches!(
+        g.request(&mut k, &mut c, &mut f, 0, w, 0, 8 * PAGE, false),
+        Answer::Refused(st) if st == status::BUDGET
+    ));
+    g.make_room(
+        &mut k,
+        &mut c,
+        &mut f,
+        0,
+        1,
+        w,
+        (Some(0), 8 * PAGE),
+        Why::Budget,
+    );
+    assert_eq!(g.rooms(), 1, "it waits for z's records");
+    // (the pass writes z's records, and before the room is looked at again a grant is made for a writer that never stores: an orphan)
+    g.begin_pass();
+    loop {
+        match g.step(&mut k, &mut c, &mut f, 0) {
+            Step::Idle => break,
+            _ => {
+                if g.rooms() == 1 && g.stats().granted_pages > 0 && k.granted(a) == 0 {
+                    // (the first record is written: the orphan arrives)
+                    let _ = g.request(&mut k, &mut c, &mut f, 0, a, 0, 256 * PAGE, false);
+                }
+            }
+        }
+    }
+    g.serve_held(&mut k, &mut c, &mut f, 0);
+    assert_eq!(g.rooms(), 0, "the room is not parked on the orphan");
+    let done = g.take_done();
+    assert_eq!(done.len(), 1);
+    assert!(
+        matches!(&done[0].result, Ok(_) | Err(RoomError::Status(_))),
+        "{:?}",
+        done[0].result
+    );
+}
+
+/// T394 (the review, S1): the writer's own partly stored records are written for room, when they do not meet the pages it asks for now: a request on a small volume is never refused while its own file holds the room in
+/// records it has stored into (the old rule, which wrote an own record only when every page of it was dirty, told the writer `NO_SPACE` at 400 blocks with the volume half free).
+#[test]
+fn a_writers_own_partly_stored_records_are_written_for_room_not_refused_as_no_space() {
+    for blocks in (240..900).step_by(20) {
+        let mut f = fs(blocks);
+        let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(10_000));
+        let x = open_file(&mut c, &mut k, &mut f, "x");
+        let page = vec![1u8; PAGE as usize];
+        // (records of up to 64 pages with 16 pages stored in each)
+        for rec in 0..12u64 {
+            let at = rec * 64;
+            let a = g.request(&mut k, &mut c, &mut f, 0, x, at * PAGE, 64 * PAGE, false);
+            let Answer::Granted(n) = a else {
+                panic!("{blocks} blocks, record {rec}: {a:?}, with its own stored records holding the room")
+            };
+            for i in 0..n.min(16) {
+                assert!(k.write(x, (at + i) * PAGE, &page));
+            }
+        }
+    }
+}
+
+/// T394 (the review, S2): a request writes at most `promise_writes` records on its own path (a transaction each, no yield), and when it stops at that with records left it is refused for the budget, never `NO_SPACE`:
+/// the pass, which yields between records, writes the rest. With the bound at none a request that the file system cannot promise for is `BUDGET`, and with the bound as it is the same request is granted.
+#[test]
+fn a_request_stopped_at_its_bound_is_refused_for_the_budget_and_not_for_space() {
+    let page = vec![1u8; PAGE as usize];
+    let run = |writes: usize| {
+        let mut f = fs(400);
+        let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(10_000));
+        let x = open_file(&mut c, &mut k, &mut f, "x");
+        g.set_promise_writes(writes);
+        let a = g.request(&mut k, &mut c, &mut f, 0, x, 0, 64 * PAGE, false);
+        let Answer::Granted(n) = a else {
+            panic!("{a:?}")
+        };
+        for i in 0..n.min(16) {
+            assert!(k.write(x, i * PAGE, &page));
+        }
+        let before = g.stats().transactions;
+        let a = g.request(&mut k, &mut c, &mut f, 0, x, 64 * PAGE, 64 * PAGE, false);
+        (a, g.stats().transactions - before)
+    };
+    let (a, wrote) = run(0);
+    assert_eq!(a, Answer::Refused(status::BUDGET), "stopped at the bound");
+    assert_eq!(wrote, 0);
+    let (a, wrote) = run(doofs::grants::PROMISE_WRITES);
+    assert!(matches!(a, Answer::Granted(_)), "{a:?}");
+    assert!(wrote <= doofs::grants::PROMISE_WRITES as u64 + 1, "{wrote}");
+}
+
+/// T394 (the review, S3): a dirty query that fails says nothing about a fresh record: the tail trim is not made on it.
+#[test]
+fn a_failing_dirty_query_does_not_trim_a_fresh_records_tail() {
+    let mut f = fs(4000);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(64));
+    let ids: Vec<NodeId> = (0..3)
+        .map(|i| open_file(&mut c, &mut k, &mut f, &format!("w{i}")))
+        .collect();
+    // (two one-byte requests: a record of 64 pages each, one page of it asked for, 63 of spare tail; the limit of 128 is reached)
+    for n in &ids[..2] {
+        assert_eq!(
+            g.request(&mut k, &mut c, &mut f, 0, *n, 0, 1, false),
+            Answer::Granted(64)
+        );
+    }
+    let before = (k.granted(ids[0]), k.granted(ids[1]));
+    k.fail_dirty = true;
+    let r = g.request(&mut k, &mut c, &mut f, 0, ids[2], 0, 64 * PAGE, false);
+    k.fail_dirty = false;
+    assert!(
+        !matches!(r, Answer::Granted(_)),
+        "nothing was taken back, so nothing is granted: {r:?}"
+    );
+    assert_eq!(
+        (k.granted(ids[0]), k.granted(ids[1])),
+        before,
+        "the tails were not taken back on a failed query"
+    );
+}
+
+/// T394 (the review, S5): a held fault that is served again and held again goes back to the front as it was: the queue behind it (a `MakeRoom`) is not reordered.
+#[test]
+fn a_fault_held_again_keeps_the_front_of_the_queue() {
+    let mut f = fs(1536);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(10_000));
+    let a = open_file(&mut c, &mut k, &mut f, "a");
+    let w = open_file(&mut c, &mut k, &mut f, "w");
+    let v = open_file(&mut c, &mut k, &mut f, "v");
+    assert!(matches!(
+        g.request(&mut k, &mut c, &mut f, 0, a, 0, 256 * PAGE, false),
+        Answer::Granted(_)
+    ));
+    assert_eq!(
+        g.request(&mut k, &mut c, &mut f, 0, w, 0, PAGE, true),
+        Answer::Held
+    );
+    g.make_room(
+        &mut k,
+        &mut c,
+        &mut f,
+        0,
+        7,
+        v,
+        (Some(0), PAGE),
+        Why::Budget,
+    );
+    for _ in 0..5 {
+        g.serve_held(&mut k, &mut c, &mut f, 0);
+        assert_eq!((g.held(), g.rooms()), (1, 1), "the queue is as it was");
+        assert!(g.take_done().is_empty(), "the room behind the fault waits");
+    }
+    assert_eq!(g.held_pages(), vec![(w, 0)]);
+    g.unused(a, 0, 256 * PAGE);
+    g.serve_held(&mut k, &mut c, &mut f, 0);
+    assert_eq!((g.held(), g.rooms()), (0, 0));
+    assert!(k.granted(w) > 0);
 }

@@ -2119,3 +2119,49 @@ fn the_unused_notice_follows_a_grant_whose_first_page_was_not_stored_into_and_no
         vec![[5, 2 * 4096, 4096, abi::pager::GRANT, abi::pager::UNUSED]]
     );
 }
+
+/// T394 (the review's B1b): the notice for a long write names the first page that was not stored into, however far it is: a write of 200 pages killed after 150 stored pages is told from page 150 (the first 64 pages are looked at one by one, the rest by halving: no count of pages stops the search and calls the rest stored).
+#[test]
+fn the_unused_notice_names_the_first_unstored_page_of_a_range_of_hundreds() {
+    use kcore::aspace::Access;
+    use kcore::pagetable::Perms;
+    let mut w = world();
+    let (_src, sh) = w.source(200, 7);
+    let (pv, vh) = w.pager_vmo(5, 200);
+    w.supply(vh, 0, 200 * 4096, sh, 0).unwrap();
+    let vr = w.vmos.vr(pv);
+    let user_rw = Perms {
+        user: true,
+        ..Perms::RW
+    };
+    {
+        let a = w.us.shared.procs.get(&1).unwrap().aspace.held_mut();
+        a.map_region(&mut w.vmos, 0x50_0000, 200, vr, 0, user_rw)
+            .unwrap();
+        for page in 0..150u64 {
+            a.handle_fault(
+                &mut w.mm,
+                &mut w.vmos,
+                &mut w.jobs,
+                0x50_0000 + page * 4096,
+                Access::Write,
+            )
+            .unwrap();
+        }
+    }
+    let sent = {
+        let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        ksys::pager::grant_unused(&mut w.env, &mut mem, vr, (0, 200 * 4096))
+    };
+    assert!(sent, "the last 50 pages were not stored into");
+    assert_eq!(
+        w.requests(),
+        vec![[
+            5,
+            150 * 4096,
+            50 * 4096,
+            abi::pager::GRANT,
+            abi::pager::UNUSED
+        ]]
+    );
+}

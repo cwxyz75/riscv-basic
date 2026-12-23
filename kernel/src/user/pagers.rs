@@ -443,15 +443,16 @@ pub(super) fn pager_grant_unused(vmo: kcore::aspace::VmoRef, (from, to): (u64, u
     mem.end();
 }
 
-/// [`pager_grant_unused`] if the thread is being killed. A frame of its own (KT13).
+/// [`pager_grant_unused`] if the thread is being killed or the call is interrupted (the wait was ended with the grant in hand and the store will not be made by this call). A frame of its own (KT13).
 #[inline(never)]
-fn pager_unused_if_killed(vmo: kcore::aspace::VmoRef, range: (u64, u64)) {
-    if super::lifecycle::killed_now().is_some() {
+fn pager_unused_if_ended(vmo: kcore::aspace::VmoRef, range: (u64, u64), in_call: bool) {
+    if super::lifecycle::killed_now().is_some() || (in_call && super::lifecycle::interrupted_now())
+    {
         pager_grant_unused(vmo, range);
     }
 }
 
-/// [`pager_wait_grant_inner`], and (T394) a fault whose grant came and whose thread was killed before it stored leaves the grant unused, as a stream write's call does: the pager is told. A frame of its own (KT13).
+/// [`pager_wait_grant_inner`], and (T394) a fault or a copy into a mapped page whose grant came and whose thread was killed, or whose call was interrupted, before it stored leaves the grant unused, as a stream write's call does: the pager is told. A frame of its own (KT13).
 #[inline(never)]
 pub(super) fn pager_wait_grant_as(
     vmo: kcore::aspace::VmoRef,
@@ -460,8 +461,14 @@ pub(super) fn pager_wait_grant_as(
     fault: bool,
 ) -> Result<(), Status> {
     let r = pager_wait_grant_inner(vmo, range, flags, fault);
-    if fault && r.is_ok() {
-        pager_unused_if_killed(vmo, range);
+    // (the request was posted: a wait that ended with the grant in hand and a kill or an interrupt after it, or that was abandoned by an interrupt (`Err(Interrupted)`: the server may grant it later, or hold
+    // it), leaves a grant for nobody: the server is told, and drops a request it holds)
+    if fault {
+        match &r {
+            Ok(()) => pager_unused_if_ended(vmo, range, flags.0),
+            Err(Status::Interrupted) => pager_grant_unused(vmo, range),
+            Err(_) => {}
+        }
     }
     r
 }

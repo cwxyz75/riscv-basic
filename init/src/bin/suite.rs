@@ -48244,11 +48244,11 @@ fn two_writers_over_the_limit_both_finish() -> Outcome {
     two_writers("fsdtwo", 200)
 }
 
-/// T394: the same with files of 300 pages each (together 2.4 of the 6 MiB of the volume: a page promised costs the volume about ten blocks on a volume this small, so the promises for the grants and the blocks of the data
-/// do not both fit while a writer holds a fresh grant: the shortage of blocks is the other writer's fresh grant, and the refusal is the budget, never `NO_SPACE`. Files of 400 pages each came to a `NO_SPACE` in about one run in
-/// ten, at two and four harts: a volume that has no room left for the promise of its writer's own records, which no one else holds, is told `NO_SPACE`, and told right: STR10 residual 4).
+/// T394: the same with files of 500 pages each (together 4 of the 6 MiB of the volume: the file system needs about half as much again for its journal and its metadata, so the promises for the grants and the blocks of the
+/// data do not both fit while a writer holds a fresh grant, and the writer's own partly stored records are written for room, never a reason for `NO_SPACE`: the shortage of blocks is the other writer's fresh grant, and
+/// the refusal is the budget. 500 pages each is what fits: 700 pages each fill the volume for real).
 fn two_writers_over_the_limit_and_the_volume_both_finish() -> Outcome {
-    two_writers("fsdtwov", 300)
+    two_writers("fsdtwov", 500)
 }
 
 /// T394 (B2, the notice): **a writer that was granted and is gone does not hold the others up.** With a limit of 128 pages (`DIRTY_PAGES=64`) a child writes 128 pages in one call to a file of `fsd`, while `fsd` is
@@ -48267,24 +48267,14 @@ fn a_granted_writer_that_is_killed_does_not_hold_up_the_second_writer() -> Outco
     let b = root
         .open(b"stays", pfl::CREATE, prt::READ | prt::WRITE)
         .map_err(|e| msg_e(e, line!()))?;
-    // (the buffer: 128 pages of memory, which the writer reads from, a File over it)
     let n = 128 * 4096u64;
-    let v = ok(sys::vmo_create(128), "vmo_create")?.a1 as u64;
-    let file = ok(
-        sys::file_create(v, u64::from(Rights::SAME.0), 0),
-        "a File over the VMO",
-    )?
-    .a1 as u64;
     let (child, mine) = launch(89)?;
     child_ready(child, mine)?;
-    let hs = [
-        ok(
-            sys::handle_duplicate(a.stream, Rights::SAME.0),
-            "dup the stream",
-        )?
-        .a1 as u64,
-        file,
-    ];
+    let hs = [ok(
+        sys::handle_duplicate(a.stream, Rights::SAME.0),
+        "dup the stream",
+    )?
+    .a1 as u64];
     let mut msg = [0u8; 9];
     msg[0] = b'B';
     msg[1..9].copy_from_slice(&n.to_le_bytes());
@@ -48295,12 +48285,28 @@ fn a_granted_writer_that_is_killed_does_not_hold_up_the_second_writer() -> Outco
         "suspend the file server"
     );
     ensure_eq!(
-        st(sys::channel_write(mine, msg.as_ptr(), 9, hs.as_ptr(), 2)),
+        st(sys::channel_write(mine, msg.as_ptr(), 9, hs.as_ptr(), 1)),
         Some(S::Ok),
         "give the child its file and its buffer"
     );
-    // (the child's call is asked for leave and waits: it cannot end, nothing answers; a moment for it to get there)
-    rt::io::nap(300);
+    // (the child's call asks for leave and waits: it cannot end, nothing answers. It has got there when its CPU time stops moving, as `started_and_blocked` has it: it wrote its request, then slept)
+    {
+        let (mut last, mut steady) = (0u64, 0u32);
+        for _ in 0..400 {
+            nap(5)?;
+            let now = sys::process_cpu_ns(child).a1 as u64;
+            if now > 0 && now == last {
+                steady += 1;
+                if steady >= 4 {
+                    break;
+                }
+            } else {
+                steady = 0;
+            }
+            last = now;
+        }
+        ensure!(steady >= 4, "the child never went to sleep in its call");
+    }
     ensure_eq!(
         st(sys::process_kill(child, -5)),
         Some(S::Ok),
@@ -48339,9 +48345,7 @@ fn a_granted_writer_that_is_killed_does_not_hold_up_the_second_writer() -> Outco
     );
     b.close();
     a.close();
-    for h in [v, mine] {
-        sys::handle_close(h);
-    }
+    sys::handle_close(mine);
     root.close();
     rig.fsd_gone(p, fj)?;
     rig.finish()

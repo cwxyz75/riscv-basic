@@ -2649,20 +2649,33 @@ pub fn grant_unused<M: PhysMem, E: Env + ?Sized>(
     vmo: kcore::aspace::VmoRef,
     (from, to): (u64, u64),
 ) -> bool {
-    // (the stored pages are a prefix of the range, a write goes in order: the notice is for the rest of it, from the first page that was not stored into; a range that was stored into whole is no notice. At most
-    // 1024 pages are looked at, the rest of a longer range is taken as stored: the server keeps its grant until the file closes)
+    // (the stored pages are a prefix of the range, a write goes in order: the notice is for the rest of it, from the first page that was not stored into, found by a look at the first 64 pages one by one and then a halving search whose steps are the pages looked
+    // at, however long the range is; a range that was stored into whole is no notice. The search is exact for a prefix and, if another writer dirtied pages beyond it, it names some boundary of the range:
+    // the notice is liveness only, it un-freshes a record, it takes nothing from anyone)
     let (g, first) = {
         let fam = mem.fam(vmo);
-        let start = from / 4096;
-        let last = to.div_ceil(4096).min(start.saturating_add(1024));
-        let mut page = start;
-        while page < last && fam.vmos.page_dirty(vmo.id, page) {
-            page = page.saturating_add(1);
+        let end = to.div_ceil(4096);
+        let (mut lo, mut hi) = (from / 4096, end);
+        // (the first 64 pages one by one, so that a range whose first page was not stored into is told from it, whatever was stored after it; then the halving)
+        let near = lo.saturating_add(64).min(hi);
+        while lo < near && fam.vmos.page_dirty(vmo.id, lo) {
+            lo = lo.saturating_add(1);
         }
-        (fam.vmos.granter_of(vmo.id), page)
+        if lo < near {
+            hi = lo;
+        }
+        while lo < hi {
+            let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
+            if fam.vmos.page_dirty(vmo.id, mid) {
+                lo = mid.saturating_add(1);
+            } else {
+                hi = mid;
+            }
+        }
+        (fam.vmos.granter_of(vmo.id), lo)
     };
     mem.end();
-    if first >= to.div_ceil(4096) || first >= (from / 4096).saturating_add(1024) {
+    if first >= to.div_ceil(4096) {
         return false;
     }
     let from = from.max(first.saturating_mul(4096));
