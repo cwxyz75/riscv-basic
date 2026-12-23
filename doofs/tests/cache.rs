@@ -2755,6 +2755,32 @@ fn a_writers_own_partly_stored_records_are_written_for_room_not_refused_as_no_sp
     }
 }
 
+/// T394 (the rig, the volume variant): the last resort before `NO_SPACE`: the writer's own partly stored record that lies in the pages it asks for now is written too, when nothing else frees the room (the rig
+/// refused 237 pages from page 64 with a record of pages 16..76 and one of 100..136 holding 1074 of 1536 blocks).
+#[test]
+fn a_writers_own_partly_stored_record_in_the_asked_pages_is_written_as_the_last_resort() {
+    let page = vec![1u8; PAGE as usize];
+    let mut bad = Vec::new();
+    for blocks in (300..900).step_by(10) {
+        let mut f = fs(blocks);
+        let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(10_000));
+        let x = open_file(&mut c, &mut k, &mut f, "x");
+        let Answer::Granted(n) = g.request(&mut k, &mut c, &mut f, 0, x, 0, 64 * PAGE, false)
+        else {
+            continue;
+        };
+        for i in 0..n.min(16) {
+            assert!(k.write(x, i * PAGE, &page));
+        }
+        // (the writer asks again from the first page it has not stored, for as much as it has left)
+        let a = g.request(&mut k, &mut c, &mut f, 0, x, 16 * PAGE, 40 * PAGE, false);
+        if a == Answer::Refused(status::NO_SPACE) {
+            bad.push(blocks);
+        }
+    }
+    assert!(bad.is_empty(), "refused for space at {bad:?}");
+}
+
 /// T394 (the review, S2): a request writes at most `promise_writes` records on its own path (a transaction each, no yield), and when it stops at that with records left it is refused for the budget, never `NO_SPACE`:
 /// the pass, which yields between records, writes the rest. With the bound at none a request that the file system cannot promise for is `BUDGET`, and with the bound as it is the same request is granted.
 #[test]

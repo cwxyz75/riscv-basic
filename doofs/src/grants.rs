@@ -529,46 +529,56 @@ impl Grants {
         }
         // (the blocks promised to what is dirty are the volume's room too: write the oldest records back, one at a time, until a promise fits. What a transaction spends it takes from its own promise, and
         // the rest of it is free at once)
-        let mut tried = BTreeSet::new();
         let mut writes = 0usize;
-        while let Some(node) = self
-            .order
-            .values()
-            .copied()
-            .find(|n| !tried.contains(n) && (!own_only || Some(*n) == self.keep))
-        {
-            // (a file is looked at again after a record of it was written: its other records are the room too, and a request on a nearly full volume is met by records of a few pages each, which cost the volume
-            // nearly what a run does; the file is tried for good when it has no record to write, or the write failed)
-            tried.insert(node);
-            // (T394: only a record with a dirty page is written, never one a writer was granted and has stored nothing under (fresh), nor a spare: the first record of the file is not taken as it comes. For the file
-            // the request is for, only a record every page of which is dirty, since its writeback takes back no grant the writer is waiting to use)
-            let own = Some(node) == self.keep;
-            let window = self.window;
-            let at = self.files.get(&node).and_then(|recs| {
-                recs.iter().position(|r| {
-                    // (the requesting file's own record is written too, if it has a dirty page and does not meet the pages the request is for: its writer is about to store there, and the
-                    // record's writeback would take the unstored rest of it back; a record of the pages it has passed, or of the speculation beyond, is room)
-                    let meets = own && r.first < window.1 && window.0 < r.first + r.pages;
-                    !meets
-                        && p.dirty(node, r.first, r.pages)
-                            .is_ok_and(|l| !l.runs.is_empty())
-                })
-            });
-            let Some(i) = at else { continue };
-            if writes >= self.promise_writes {
-                // (the bound: the rest is written by the pass, which yields between records; the request is refused for the budget, and asks `MakeRoom`)
-                self.more_to_write = true;
-                break;
-            }
-            writes += 1;
-            if let Some(recs) = self.files.get_mut(&node) {
-                recs.swap(0, i);
-            }
-            if let Step::Done(..) = self.write_record(p, cache, fs, node, wall) {
-                if let Ok(r) = fs.reserve_pages(pages) {
-                    return Some(r);
+        // (two rounds: first the records that do not meet the pages the request is for; then, as the last resort before `NO_SPACE`, the requesting file's own records that do too, since the rest of what they
+        // hold is a grant the writer can ask for again: a shortage is `NO_SPACE` only when it would remain with every promise given back)
+        for last_resort in [false, true] {
+            let mut tried = BTreeSet::new();
+            while let Some(node) = self
+                .order
+                .values()
+                .copied()
+                .find(|n| !tried.contains(n) && (!own_only || Some(*n) == self.keep))
+            {
+                // (a file is looked at again after a record of it was written: its other records are the room too, and a request on a nearly full volume is met by records of a few pages each, which cost the volume
+                // nearly what a run does; the file is tried for good when it has no record to write, or the write failed)
+                tried.insert(node);
+                // (T394: only a record with a dirty page is written, never one a writer was granted and has stored nothing under (fresh), nor a spare: the first record of the file is not taken as it comes. For the file
+                // the request is for, only a record every page of which is dirty, since its writeback takes back no grant the writer is waiting to use)
+                let own = Some(node) == self.keep;
+                let window = self.window;
+                let at = self.files.get(&node).and_then(|recs| {
+                    recs.iter().position(|r| {
+                        // (the requesting file's own record is written too, if it has a dirty page and does not meet the pages the request is for: its writer is about to store there, and the
+                        // record's writeback would take the unstored rest of it back; a record of the pages it has passed, or of the speculation beyond, is room)
+                        let meets = !last_resort
+                            && own
+                            && r.first < window.1
+                            && window.0 < r.first + r.pages;
+                        // (a record every page of which is dirty meets nothing a writer waits to use: writeback takes back no grant)
+                        p.dirty(node, r.first, r.pages).is_ok_and(|l| {
+                            !l.runs.is_empty()
+                                && (!meets
+                                    || l.runs.iter().map(|&(_, n)| n).sum::<u64>() >= r.pages)
+                        })
+                    })
+                });
+                let Some(i) = at else { continue };
+                if writes >= self.promise_writes {
+                    // (the bound: the rest is written by the pass, which yields between records; the request is refused for the budget, and asks `MakeRoom`)
+                    self.more_to_write = true;
+                    break;
                 }
-                tried.remove(&node);
+                writes += 1;
+                if let Some(recs) = self.files.get_mut(&node) {
+                    recs.swap(0, i);
+                }
+                if let Step::Done(..) = self.write_record(p, cache, fs, node, wall) {
+                    if let Ok(r) = fs.reserve_pages(pages) {
+                        return Some(r);
+                    }
+                    tried.remove(&node);
+                }
             }
         }
         if !own_only && !*committed {

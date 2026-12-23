@@ -48246,7 +48246,7 @@ fn two_writers_over_the_limit_both_finish() -> Outcome {
 
 /// T394: the same with files of 300 pages each (together 2.4 of the 6 MiB of the volume: the file system needs about half as much again for its journal and its metadata, so the promises for the grants
 /// of a writer that holds a fresh grant and the other's request for room meet the end of the volume). Neither is refused for space while the other's records can still be written or given back, and
-/// the refusal is the budget. **500 pages each is not what fits on the rig**: it was refused for space once in about eight runs at four harts (50 of 50 runs of 300 passed at two and four harts), and the cause is not found (see STR10).
+/// the refusal is the budget. 500 pages each was refused for space once in about eight runs at four harts before the last resort in `promise` (STR10) and has not been re-measured since.
 fn two_writers_over_the_limit_and_the_volume_both_finish() -> Outcome {
     two_writers("fsdtwov", 300)
 }
