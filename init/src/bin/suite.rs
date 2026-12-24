@@ -18073,6 +18073,21 @@ fn av_spawn(f: extern "C" fn(usize) -> !, i: usize) -> Result<u64, Detail> {
     Ok(t)
 }
 
+/// [`av_spawn`] on a stack the caller made (and keeps: a thread that has ended leaves its stack free for the next, and a test that starts a thread per try makes no new
+/// stack per try, which each cost four pages of the commit room the test is measuring, a stack's mapping keeping its VMO until the process ends: T382, Round 7, and the
+/// red run 51634856833 of `a_room_wait_ends_by_a_write_answer_or_no_memory`, whose tries ran the room out).
+fn av_spawn_on(top: u64, f: extern "C" fn(usize) -> !, i: usize) -> Result<u64, Detail> {
+    let t = ok(
+        sys::thread_on_stack(me()?, f as *const () as usize as u64, top, i as u64),
+        "thread_on_stack",
+    )?
+    .a1 as u64;
+    for _ in 0..50 {
+        sys::thread_yield();
+    }
+    Ok(t)
+}
+
 /// The figures a frame-exhaustion test prints: 285 avail, 332 commit room, 236 reserve, 240 floor, 233 tight rises, 298 writes in flight, 398 waiters, 363/376/387/378 workers.
 fn av_figs() -> String {
     let g = sys::debug_stat;
@@ -18687,22 +18702,26 @@ fn a_room_wait_ends_by_a_write_answer_or_no_memory() -> Outcome {
             "a VMO of fresh pages",
         )?
         .a1 as u64;
+        // (one stack for every try's thread, made while the machine has room: a stack per try, four pages of commit each, ran the room out in red run 51634856833)
+        let top = own_stack()?;
         let _v = av_s4_setup(rig)?;
         let _release = AvHeld;
         let leave = sys::debug_stat(240);
         AV_VMO.store(small, Ordering::SeqCst);
         let mut next = 0u64;
         let (mut waited, mut early) = (false, 0);
+        let mut last_figs = String::new();
         while !waited && next < AV_TRIES as u64 {
             AV_GO[0].store(0, Ordering::SeqCst);
             AV_DONE[0].store(0, Ordering::SeqCst);
             AV_RES[0].store(0, Ordering::SeqCst);
             AV_PAGE[0].store(next, Ordering::SeqCst);
             next += 1;
-            let wr = av_spawn(av_writer, 0)?;
+            let wr = av_spawn_on(top, av_writer, 0)?;
             av_quiet();
             let figs = av_figs();
             let held = sys::debug_stat2(399, leave);
+            last_figs = figs.clone();
             AV_GO[0].store(1, Ordering::SeqCst);
             let blocked = av_blocked(wr);
             if blocked && AV_DONE[0].load(Ordering::SeqCst) == 0 {
@@ -18732,7 +18751,7 @@ fn a_room_wait_ends_by_a_write_answer_or_no_memory() -> Outcome {
         }
         ensure!(
             waited,
-            "no call of {AV_TRIES} had to wait for room ({early} got a frame)"
+            "no call of {AV_TRIES} had to wait for room ({early} got a frame; the last try: {last_figs})"
         );
         ensure_eq!(sys::debug_stat(398), 0, "nothing waits now");
         ensure_eq!(sys::debug_stat(298), 0, "no write is in flight");
@@ -18745,7 +18764,7 @@ fn a_room_wait_ends_by_a_write_answer_or_no_memory() -> Outcome {
             AV_RES[0].store(0, Ordering::SeqCst);
             AV_PAGE[0].store(next, Ordering::SeqCst);
             next += 1;
-            let wr = av_spawn(av_writer, 0)?;
+            let wr = av_spawn_on(top, av_writer, 0)?;
             av_quiet();
             let figs = av_figs();
             let held = sys::debug_stat2(399, leave);
