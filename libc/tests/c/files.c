@@ -53,12 +53,8 @@ static int zeros(const unsigned char *p, size_t n) {
 static unsigned char buf[BIG + 2 * PAGE];
 static char longrec[HUGE_APPEND];
 
-/* How much of a very long append goes at once: all of it on the host; on the OS one message's worth (OD384). */
-#ifdef STANDALONE
+/* How much of a very long append goes: all of it, on the host and on the OS (since STR26 the library goes on after a short write, until all is written or a call moves nothing; OD384's pieces of a message's worth are one call's, and the count a program sees is the whole). */
 enum { MOST = HUGE_APPEND };
-#else
-enum { MOST = 32 * 1024 };
-#endif
 
 /* `LONGS` records of `LONG` bytes, each one `write` (or one `writev` of two parts): 1 if each went whole. */
 static int append_long(int fd, char who, int vectored) {

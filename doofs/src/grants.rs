@@ -439,12 +439,12 @@ impl Grants {
         self.took
     }
 
-    /// The requesting file's own records with nothing dirty under them **that lie in the pages the request asks for** (`self.window`) are taken back (`pager_revoke`), as the last room before the writes of
+    /// The requesting file's own records with nothing dirty under them **that start in the pages the request asks for** (`self.window`) are taken back (`pager_revoke`), as the last room before the writes of
     /// `promise`. `take_spares` leaves a writer's own grants (it is about to store under them), but the request's grant starts at the first page the writer has no leave for and covers the asked pages itself, so
     /// an own record inside them is granted again by it, and a record nothing is stored under holds blocks the request needs (on a volume of a few hundred blocks one such record of a page is priced above what
     /// the volume has to give: a database file updated in place with its journal). The revoke is **not** idle-only: the file's own stream call is the one asking (`revoke_idle` would answer busy for it, and a
-    /// refusal that is a busy answer is BUDGET, never NO_SPACE), and what is taken lies inside the pages the same grant covers or the request is refused whole. Records below the window (the call's earlier pages,
-    /// whose leave it is waiting to use) and beyond it (speculation) are not touched. A record that has a dirty page is not touched (writing it is the next step). One that is partly spent and clean is dropped
+    /// refusal that is a busy answer is BUDGET, never NO_SPACE), and what is taken starts where the same grant starts or after it, so it is granted again (what lies beyond the asked pages was speculation) or the request is refused whole. Records that start below the window
+    /// (the call's earlier pages, whose leave it is waiting to use) or beyond it are not touched. A record that has a dirty page is not touched (writing it is the next step). One that is partly spent and clean is dropped
     /// whole; one that turns out dirty is kept, revoked and priced for what was spent, and written by `settle`, which the caller runs again. Returns whether a record was taken back.
     fn take_own_idle<P: Pages, D: Device>(&mut self, p: &mut P, fs: &mut Fs<D>) -> bool {
         let Some(node) = self.keep else {
@@ -458,7 +458,7 @@ impl Grants {
         let mut i = 0;
         while i < recs.len() {
             let (first, pages) = (recs[i].first, recs[i].pages);
-            let inside = first >= window.0 && first + pages <= window.1;
+            let inside = first >= window.0 && first < window.1;
             let idle = inside
                 && !recs[i].revoked
                 && p.dirty(node, first, pages).is_ok_and(|l| l.runs.is_empty());
