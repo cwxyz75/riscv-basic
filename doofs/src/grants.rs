@@ -1388,6 +1388,18 @@ impl Grants {
         fs: &mut Fs<D>,
         wall: u64,
     ) -> Result<(), OpError> {
+        self.flush_all_serving(p, cache, fs, wall, true)
+    }
+
+    /// [`Grants::flush_all`], with `serve` false: the held faults and rooms are not served after it (a change of a file's size that goes on after the pass: a page granted just before a cut would be lost with it).
+    pub fn flush_all_serving<P: Pages, D: Device>(
+        &mut self,
+        p: &mut P,
+        cache: &mut Cache,
+        fs: &mut Fs<D>,
+        wall: u64,
+        serve: bool,
+    ) -> Result<(), OpError> {
         self.begin_pass();
         let mut err = None;
         loop {
@@ -1400,7 +1412,9 @@ impl Grants {
             }
         }
         self.writing = false;
-        self.serve_queue(p, cache, fs, wall, true);
+        if serve {
+            self.serve_queue(p, cache, fs, wall, true);
+        }
         match err {
             None => Ok(()),
             Some(e) => Err(e),

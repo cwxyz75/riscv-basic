@@ -1193,7 +1193,7 @@ impl Volume {
         }
     }
 
-    /// A change of the tree (create, mkdir, symlink, unlink, rename, attribute set or remove, and `set_size`) that finds the volume full, when what is dirty holds blocks promised to its pages: the dirty pages are written back (which gives the promises back, as a write
+    /// A change of the tree (create, mkdir, symlink, unlink, rename, attribute set or remove, make_index) that finds the volume full, when what is dirty holds blocks promised to its pages: the dirty pages are written back (which gives the promises back, as a write
     /// does) and the change is tried once more. A volume that is full with nothing dirty stays full: the second answer is the answer.
     fn after_writeback<T>(
         &mut self,
@@ -1202,6 +1202,10 @@ impl Volume {
     ) -> Result<T, i32> {
         match op(self) {
             Err(FsError::NoSpace) if self.grants.dirty_pages() > 0 => {
+                // (a block this attempt missed is read by the request's re-run: the pass would read it synchronously and fail on the pretence of the miss)
+                if !self.fs.device_mut().commit_point() {
+                    return Err(status::IO_ERROR);
+                }
                 self.flush();
                 op(self).map_err(|e| fstat(e, name_len))
             }
@@ -1500,10 +1504,21 @@ impl FileBackend for Volume {
             .set_size(&mut self.kernel, &mut self.fs, node, size);
         // (a volume full of promises: the other files' dirty pages are written back, and the cut or growth is tried once more, as for a create)
         if matches!(r, Err(OpError::Fs(FsError::NoSpace))) && self.grants.dirty_pages() > 0 {
-            self.flush();
+            // (a pass that serves nothing and lets nothing go: a page granted just before the cut would be lost with it)
+            self.stamp();
+            let wall = self.wall();
+            let _ = self.grants.flush_all_serving(
+                &mut self.kernel,
+                &mut self.cache,
+                &mut self.fs,
+                wall,
+                false,
+            );
+            self.changed();
             r = self
                 .cache
                 .set_size(&mut self.kernel, &mut self.fs, node, size);
+            self.serve_rooms();
         }
         r.map_err(op_status)
     }
@@ -1733,9 +1748,7 @@ impl FileBackend for Volume {
         Volume::changed(self);
         // (the figures of the files that are dirty come first, so that the index is made over what the files are)
         self.take_figures();
-        self.fs
-            .make_index(name, ty)
-            .map_err(|e| fstat(e, name.len()))
+        self.after_writeback(|s| s.fs.make_index(name, ty), name.len())
     }
 
     fn query(

@@ -48331,6 +48331,18 @@ fn a_full_volume_of_promises_does_not_refuse_a_rename_an_unlink_or_an_attribute(
             "an attribute set after {} files wrote",
             i + 1
         );
+        ensure_eq!(
+            small.attr_remove(b"tag"),
+            Ok(()),
+            "an attribute remove after {} files wrote",
+            i + 1
+        );
+        ensure_eq!(
+            small.set_size(100 + (i as u64 % 2) * 5000),
+            Ok(()),
+            "a cut or growth after {} files wrote",
+            i + 1
+        );
     }
     println!("fullmeta: {} files hold dirty pages", held.len());
     ensure!(held.len() >= 100, "files with dirty pages: {}", held.len());
