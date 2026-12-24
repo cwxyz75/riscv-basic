@@ -61509,8 +61509,10 @@ fn launcher_own_unchanged(
     }
     let chunks = pages / chunk;
     let kernel = now[2] as i64 - before[2] as i64;
-    // (a chunk's kernel records: its VMO, its mapping and the pages' own: 1,444 bytes measured; at most one chunk apart, and none at the end)
-    const CHUNK_RECORDS: i64 = 2048;
+    // (a chunk's kernel records: its VMO, its mapping and the pages' own: 1,444 bytes measured; and the page-table pages its address needs when it lies in a
+    // 2 MiB (or 1 GiB) span the heap had not touched: 4,096 bytes each, at most two, which depends on where the chunk lands (the boot image's size moves
+    // it: 5,540 = 1,444 + 4,096 in the CI boots, red run 51618090236); at most one chunk apart, and none at the end)
+    const CHUNK_RECORDS: i64 = 1444 + 2 * 4096;
     let allowed = if exact { 0 } else { 1 };
     Ok(now[..2] == before[..2]
         && now[3] < before[3] + 256
