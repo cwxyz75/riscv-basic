@@ -3424,6 +3424,9 @@ pub fn app_main() -> i32 {
     }
     sh.legacy = true;
     sh.help = String::from(HELP);
+    // (the terminal goes raw **before** the banner and the first prompt: a byte typed once the prompt is out would otherwise reach the console server's line editor, which echoes
+    // it, and the switch to raw mode discards what that editor holds: the first characters of the first command were lost, `sh: o: not found` for `echo release`)
+    sh.host.go_raw();
     sh.host.say(BANNER);
     ish::repl::run_interactive(&mut sh)
 }
