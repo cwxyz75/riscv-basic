@@ -21,7 +21,11 @@ def main():
         if line.startswith(b"##"):
             shell.fail(s, f"a test line in the release build: {line!r}")
     step = s.step
+    # typed the moment the banner is seen, not at the prompt: the first characters of the first command must not be lost to a terminal still in the console server's line
+    # editing when the shell has printed its prompt (they were, `sh: o: not found`, in CI: the shell went raw only after the prompt)
+    s.wait_for_prompt = False
     step(b"echo release\n", [b"$ echo release", b"release"], "the shell works")
+    s.wait_for_prompt = True
     step(b"basic\n", [b"$ basic", b"READY."], "basic starts")
     s.wait_for_prompt = False
     expect = b" 99 " if "--break-expectation" in sys.argv else b" 42 "
