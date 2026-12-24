@@ -99,10 +99,11 @@ def make_volume():
     if subprocess.run(["cargo", "build", "-q", "-p", "doofs-tools"], cwd=here).returncode != 0:
         print("s4e shell test FAILED: could not build the host tools")
         sys.exit(1)
-    # (1 MiB: the C mount test fills the volume to see ENOSPC, and the fill is most of its time; the rest of the test keeps a few KiB there)
+    # (2 MiB: the C mount test fills the volume to see ENOSPC, and the fill is most of its time. Not smaller: a promise of blocks for dirty pages is priced for the worst case, 67 blocks for one page and about 105 for five on a
+    # volume with a tree two levels deep, and the volume keeps 64 blocks for deleting; on 256 blocks a SQLite database of 150 KiB with its journal or log, or two processes appending to one file, left room for one such promise at a time)
     img = tempfile.NamedTemporaryFile(prefix="s4e-vol-", suffix=".img", delete=False).name
     r = subprocess.run([os.path.join(here, "target", "debug", "mkfs-doofs"), "--uuid", UUID, "--label", "shelltest",
-                        "--size-mib", "1", img], capture_output=True, text=True)
+                        "--size-mib", "2", img], capture_output=True, text=True)
     if r.returncode != 0:
         print(f"s4e shell test FAILED: mkfs-doofs: {r.stderr}")
         sys.exit(1)

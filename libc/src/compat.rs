@@ -885,7 +885,9 @@ fn map_file(
     }
     // the pages of the file the mapping reaches: inside the VMO and inside the file's last page
     let page_len = src.len.div_ceil(PAGE as u64) * PAGE as u64;
-    let window = (vsz.a1 as u64).saturating_sub(src.off).min(page_len);
+    // (a File's `bytes_held` is its content size, not a whole number of pages: the mapping reaches the pages of the file, the last one whole, and `file_copy` takes pages)
+    let held = (vsz.a1 as u64).div_ceil(PAGE as u64) * PAGE as u64;
+    let window = held.saturating_sub(src.off).min(page_len);
     let avail = window.saturating_sub(off).min(size as u64) as usize;
     let Some(at_file) = src.off.checked_add(off) else {
         return Err(75);

@@ -2841,3 +2841,52 @@ fn a_rollback_journal_update_fits_a_one_mib_volume() {
     };
     assert_eq!(err, status::NO_SPACE);
 }
+
+/// SQLite in WAL mode on the 1 MiB volume with a 39-page database already there (the shell test's `w.db` after `m.db`): the log is appended frame by frame and synced at each commit, and the
+/// index (`-shm`, 8 pages) is a shared mapping the process stores to.
+#[test]
+fn a_wal_database_fits_a_one_mib_volume() {
+    let mut f = fs(256);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(10_000));
+    let db = open_file(&mut c, &mut k, &mut f, "m.db");
+    let page = vec![7u8; PAGE as usize];
+    for p in 0..39 {
+        app_write(&mut g, &mut k, &mut c, &mut f, db, p * PAGE, &page).unwrap();
+    }
+    g.flush_file(&mut k, &mut c, &mut f, db, 0, true).unwrap();
+    f.commit().unwrap();
+    let w = open_file(&mut c, &mut k, &mut f, "w.db");
+    let wal = open_file(&mut c, &mut k, &mut f, "w.db-wal");
+    let shm = open_file(&mut c, &mut k, &mut f, "w.db-shm");
+    for n in [w, wal, shm] {
+        k.ask_begin(n);
+    }
+    // the index: a fault stores in page 0 (and the log's header and frames follow it)
+    match g.request(&mut k, &mut c, &mut f, 0, shm, 0, PAGE, true) {
+        Answer::Granted(_) => {}
+        a => panic!("shm {a:?}"),
+    }
+    assert!(k.write(shm, 0, &[1u8; 64]));
+    let frame = vec![5u8; PAGE as usize + 24];
+    let mut off = 32u64;
+    for txn in 0..4 {
+        for _ in 0..3 {
+            let r = app_write(&mut g, &mut k, &mut c, &mut f, wal, off, &frame);
+            assert_eq!(r, Ok(()), "txn {txn} frame at {off}");
+            off += frame.len() as u64;
+        }
+        g.flush_file(&mut k, &mut c, &mut f, wal, 0, true).unwrap();
+        g.flush_file(&mut k, &mut c, &mut f, shm, 0, true).unwrap();
+        f.commit().unwrap();
+        assert!(
+            k.write(shm, 0, &[2u8; 64]) || {
+                matches!(
+                    g.request(&mut k, &mut c, &mut f, 0, shm, 0, PAGE, true),
+                    Answer::Granted(_)
+                ) && k.write(shm, 0, &[2u8; 64])
+            }
+        );
+    }
+    let r = app_write(&mut g, &mut k, &mut c, &mut f, w, 0, &page);
+    assert_eq!(r, Ok(()), "the database's own page");
+}
