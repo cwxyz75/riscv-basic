@@ -1091,6 +1091,9 @@ def slice_hash(name):
     return h
 
 
+def ran_in_boot(name):
+    """Whether this boot runs the test: in its slice, and not skipped as `slow` by a kfast boot."""
+    return in_slice(name) and not (SHARD == "k" and KFAST and name in SLOW_TESTS)
 def in_slice(name):
     """Whether this boot's slice runs the test (every test, with no slice)."""
     return SLICE is None or name.startswith("fetch_") or slice_hash(name) % SLICE[1] == SLICE[0]
@@ -1941,6 +1944,25 @@ def expect_panic(kernel, needle):
     return 0
 
 
+def marker_problems(text, strict):
+    """The markers of the tests that must have run their full path (not skipped), for the tests this boot runs (a kfast boot does not run `slow` ones)."""
+    found = []
+    # The interrupt-object test must have run its full path (the RTC's alarm, an interrupt), not skipped: every boot that runs it
+    # (the Kernel tests and shard a; IOMMU12 moved it from the virtio-mmio disk to the RTC, which every machine here has).
+    if (strict and SHARD != "b" and ran_in_boot("interrupt_object_fires_and_masks")
+            and "s6: interrupt path exercised" not in text):
+        found.append("the interrupt-object test did not reach the device interrupt")
+    # The block-driver tests must have found the disk and run, with interrupts.
+    if (strict and os.environ.get("OS_DISK") != "0" and ran_in_boot("blk_round_trip")
+            and "s6: blkd exercised (interrupts)" not in text):
+        found.append("the block-driver tests did not run with interrupts")
+    # T286 (T44): where the boot has the fault disks, the driver's ReadOnly, IoError and Timeout were each seen (not skipped)
+    if (strict and fault_disks_on() and ran_in_boot("blk_reports_read_only_io_errors_and_timeouts")
+            and "s6: blkd reported ReadOnly, IoError and Timeout" not in text):
+        found.append("the fault-disk test did not run to its end (no 's6: blkd reported ReadOnly, IoError and Timeout')")
+    return found
+
+
 def selftest_k() -> int:
     """The harness must fail a kernel-only boot that lacks a Kernel test or ran a System test (KT1 acceptance)."""
     global SHARD, SLICE
@@ -1953,6 +1975,22 @@ def selftest_k() -> int:
         out += [f"##TEST {n} PASS" for n in names]
         out.append(f"##DONE pass={len(names)} fail=0")
         return out
+    # (the markers: a kfast boot skips the tests marked slow, so it must not ask for their markers; a boot that runs them must)
+    global KFAST
+    saved_kfast = KFAST
+    try:
+        fd = fault_disks_on()
+        KFAST = False
+        marker_whole = marker_problems("", True)
+        KFAST = True
+        marker_fast = marker_problems("", True)
+    finally:
+        KFAST = saved_kfast
+    results_marker = {
+        "a boot that runs the fault-disk test asks for its marker": (not fd) or any("fault-disk" in f for f in marker_whole),
+        "a kfast boot does not ask for the marker of a slow test": ("blk_reports_read_only_io_errors_and_timeouts" not in SLOW_TESTS
+                                                                    or not any("fault-disk" in f for f in marker_fast)),
+    }
     ok = problems(lines_for(need), 0, False, False)
     missing_case = problems(lines_for(need[1:]), 0, False, False)
     extra_case = problems(lines_for(need + ["memfsd_rename"]), 0, False, False)
@@ -2035,6 +2073,7 @@ def selftest_k() -> int:
         results["a slice that lacks a test's sectors, or has another's, fails"] = bad_all
     finally:
         SLICE = saved
+    results.update(results_marker)
     for what, good in results.items():
         print(("ok: " if good else "FAIL: ") + what)
     return 0 if all(results.values()) else 1
@@ -2141,19 +2180,7 @@ def main() -> int:
             found += iofault_problems(text, tests_run)
             if SHARD != "k" and strict and not RELEASE_SUITE and not LAST_DEVMGR_PCI and os.environ.get("OS_PCI_TEST") != "0":
                 found.append("devmgr printed no '## devmgr: pci' lines (pci_devices_are_found_and_claimed starts it)")
-        # The interrupt-object test must have run its full path (the RTC's alarm, an interrupt), not skipped: every boot that runs it
-        # (the Kernel tests and shard a; IOMMU12 moved it from the virtio-mmio disk to the RTC, which every machine here has).
-        if (strict and SHARD != "b" and in_slice("interrupt_object_fires_and_masks")
-                and "s6: interrupt path exercised" not in text):
-            found.append("the interrupt-object test did not reach the device interrupt")
-        # The block-driver tests must have found the disk and run, with interrupts.
-        if (strict and os.environ.get("OS_DISK") != "0" and in_slice("blk_round_trip")
-                and "s6: blkd exercised (interrupts)" not in text):
-            found.append("the block-driver tests did not run with interrupts")
-        # T286 (T44): where the boot has the fault disks, the driver's ReadOnly, IoError and Timeout were each seen (not skipped)
-        if (strict and fault_disks_on() and in_slice("blk_reports_read_only_io_errors_and_timeouts")
-                and "s6: blkd reported ReadOnly, IoError and Timeout" not in text):
-            found.append("the fault-disk test did not run to its end (no 's6: blkd reported ReadOnly, IoError and Timeout')")
+        found += marker_problems(text, strict)
         # On the AIA, device interrupts must have been taken, none on a hart they were not aimed at, and
         # (with several harts) some on a hart other than the boot hart: delivery goes to the hart that asked.
         # (`device_interrupts_arrive_where_asked` is a System test after the wired-source tests: shard a and the whole suite)
@@ -2168,7 +2195,7 @@ def main() -> int:
                                  f"misrouted {mis} (harts {want_harts})")
         # The disk, looked at from the host once the guest is gone (only when the guest ran the
         # block-driver tests to the end; a timed-out or failing run leaves it half written).
-        if (strict and not found and os.environ.get("OS_DISK") != "0" and in_slice("blk_round_trip")
+        if (strict and not found and os.environ.get("OS_DISK") != "0" and ran_in_boot("blk_round_trip")
                 and LAST_DISK[0]):
             found += check_disk(LAST_DISK[0])
             if LAST_DISK2[0] and SHARD != "k":  # (the kernel-only boot does not run the filesystem tests that format it)

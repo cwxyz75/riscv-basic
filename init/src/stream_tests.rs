@@ -1602,12 +1602,17 @@ pub fn a_read_waiting_for_the_seek_hold_is_interrupted() -> Outcome {
     // (inside the test, so that the suite's table of calls and statuses reads the reader with it)
     static RD_ERR: AtomicU32 = AtomicU32::new(0);
     static RD_INTR: AtomicU32 = AtomicU32::new(0);
+    static RD_STOP: AtomicU32 = AtomicU32::new(0);
 
-    // Read 256 KiB from the stream's own offset, again and again from the start.
+    // Read 256 KiB from the stream's own offset, again and again from the start, until told to stop (a fixed count could end before any
+    // read had met the hold: the interrupt must be seen, so the reads go on until it has been).
     extern "C" fn reads_big(_: usize) -> ! {
         let s = APP_STREAM.load(Ordering::SeqCst);
         let buf = APP_BUF.load(Ordering::SeqCst);
-        for _ in 0..24 {
+        for _ in 0..1_000_000 {
+            if RD_STOP.load(Ordering::SeqCst) != 0 {
+                break;
+            }
             sys::stream_seek(s, ast::SEEK_SET, 0);
             let iov = [buf, 256 * 1024u64];
             let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, AT];
@@ -1627,16 +1632,22 @@ pub fn a_read_waiting_for_the_seek_hold_is_interrupted() -> Outcome {
     APP_STREAM.store(stream(v, ast::READ)?, Ordering::SeqCst);
     RD_ERR.store(0, Ordering::SeqCst);
     RD_INTR.store(0, Ordering::SeqCst);
+    RD_STOP.store(0, Ordering::SeqCst);
     let mut ts = [0u64; 3];
     for t in ts.iter_mut() {
         *t = new_thread(reads_big, 0)?;
     }
-    for _ in 0..200 {
+    // (at least 200 rounds, then on until a read was interrupted, for at most 5000 rounds)
+    for round in 0..5000 {
+        if round >= 200 && RD_INTR.load(Ordering::SeqCst) > 0 {
+            break;
+        }
         for &t in &ts {
             sys::thread_interrupt(t);
         }
         nap(1)?;
     }
+    RD_STOP.store(1, Ordering::SeqCst);
     for &t in &ts {
         wait_signal(t, sig::TERMINATED, 60_000, "a reader ended")?;
         sys::handle_close(t);
