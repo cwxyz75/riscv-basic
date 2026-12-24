@@ -439,6 +439,67 @@ impl Grants {
         self.took
     }
 
+    /// The requesting file's own records with nothing dirty under them are given back (`pager_revoke_idle`; a record with nothing spent gives its promise back whole, one with some spent is priced again for those),
+    /// as the last room before the writes of `promise`. `take_spares` leaves them (a writer's own grants are what it is about to store under), but a request for leave **replaces** them: its grant starts at the
+    /// first page the writer has no leave for and runs on from there, so the pages of an own record beyond that page are granted again by it, and a record that the writer has stored nothing under holds
+    /// blocks the request itself needs (on a volume of a few hundred blocks one such record of a page costs more than the volume has to give: a database file updated in place with its journal). A record with a dirty page
+    /// is not touched (writing it is the next step), nor is one of a file with a stream call under way (`revoke_idle` answers busy: the pull rule, T394). Returns whether a record was taken back.
+    fn take_own_idle<P: Pages, D: Device>(&mut self, p: &mut P, fs: &mut Fs<D>) -> bool {
+        let Some(node) = self.keep else {
+            return false;
+        };
+        let Some(recs) = self.files.get_mut(&node) else {
+            return false;
+        };
+        let mut took = false;
+        let mut i = 0;
+        while i < recs.len() {
+            let (first, pages) = (recs[i].first, recs[i].pages);
+            let idle =
+                !recs[i].revoked && p.dirty(node, first, pages).is_ok_and(|l| l.runs.is_empty());
+            if !idle {
+                i += 1;
+                continue;
+            }
+            let back = match p.revoke_idle(node, first, pages) {
+                Ok(Some(b)) => b / PAGE,
+                Ok(None) => {
+                    self.busy = true;
+                    break;
+                }
+                Err(_) => {
+                    i += 1;
+                    continue;
+                }
+            };
+            took = true;
+            recs[i].revoked = true;
+            if back >= pages {
+                let r = recs.remove(i);
+                self.total -= r.counted;
+                if let Some(pr) = r.promise {
+                    let _ = fs.release_promise(pr);
+                }
+                continue;
+            }
+            self.total -= back.min(recs[i].counted);
+            recs[i].counted -= back.min(recs[i].counted);
+            let spent = recs[i].counted;
+            if let Some(pr) = recs[i].promise.as_mut() {
+                let _ = fs.shrink_promise(pr, spent.max(1));
+            }
+            i += 1;
+        }
+        if took {
+            self.stats.revoked_files += 1;
+        }
+        if recs.is_empty() {
+            self.files.remove(&node);
+            self.untouch(node);
+        }
+        took
+    }
+
     /// Promise blocks for `pages` pages (at most 64), taking spare grants back and committing once if short. `commit` says whether a commit was made already for this request.
     #[allow(clippy::too_many_arguments)]
     fn promise<P: Pages, D: Device>(
@@ -461,6 +522,12 @@ impl Grants {
             // one spare file at a time, until a promise fits or none is left (a busy file gives nothing: the loop ends)
             if self.take_spares(p, fs, |g, _| g.took > 0) == 0 {
                 break;
+            }
+        }
+        // (the requesting file's own idle records are room too, before any write: see `take_own_idle`; not for the speculation beyond the pages asked for, which would take back its own earlier speculation for more)
+        if !own_only && self.take_own_idle(p, fs) {
+            if let Ok(r) = fs.reserve_pages(pages) {
+                return Some(r);
             }
         }
         // (the blocks promised to what is dirty are the volume's room too: write the oldest records back, one at a time, until a promise fits. What a transaction spends it takes from its own promise, and
