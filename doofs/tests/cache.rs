@@ -2789,3 +2789,55 @@ fn a_refusal_for_the_budget_of_a_call_leaves_the_held_fault_held() {
     );
     let _ = a;
 }
+
+/// SQLite's rollback journal on the 1 MiB volume of the shell test (256 blocks): a database of 39 pages is updated, so the journal gets a copy of every page, is synced, the database is
+/// overwritten page by page and synced, and the journal goes.
+#[test]
+fn a_rollback_journal_update_fits_a_one_mib_volume() {
+    let mut f = fs(256);
+    let (mut k, mut c, mut g) = (Kernel::default(), Cache::new(None), Grants::new(10_000));
+    let db = open_file(&mut c, &mut k, &mut f, "m.db");
+    let page = vec![7u8; PAGE as usize];
+    for p in 0..39 {
+        app_write(&mut g, &mut k, &mut c, &mut f, db, p * PAGE, &page).unwrap();
+    }
+    g.flush_file(&mut k, &mut c, &mut f, db, 0, true).unwrap();
+    f.commit().unwrap();
+    let j = open_file(&mut c, &mut k, &mut f, "m.db-journal");
+    let rec = vec![9u8; PAGE as usize + 8];
+    // (the kernel counts the writer's call while it asks for leave: an idle-only revoke of its own file answers busy)
+    k.ask_begin(j);
+    k.ask_begin(db);
+    for p in 0..39u64 {
+        let r = app_write(
+            &mut g,
+            &mut k,
+            &mut c,
+            &mut f,
+            j,
+            512 + p * rec.len() as u64,
+            &rec,
+        );
+        assert_eq!(r, Ok(()), "journal record {p}");
+    }
+    g.flush_file(&mut k, &mut c, &mut f, j, 0, true).unwrap();
+    f.commit().unwrap();
+    for p in 0..39 {
+        let r = app_write(&mut g, &mut k, &mut c, &mut f, db, p * PAGE, &page);
+        assert_eq!(r, Ok(()), "database page {p}");
+    }
+    g.flush_file(&mut k, &mut c, &mut f, db, 0, true).unwrap();
+    f.commit().unwrap();
+    // and a volume that really is full is still NO_SPACE at the write, with the call counted (never BUDGET: the writer would ask for room for ever)
+    let fill = open_file(&mut c, &mut k, &mut f, "fill");
+    k.ask_begin(fill);
+    let mut n = 0;
+    let err = loop {
+        match app_write(&mut g, &mut k, &mut c, &mut f, fill, n * PAGE, &page) {
+            Ok(()) => n += 1,
+            Err(st) => break st,
+        }
+        assert!(n < 300, "the volume has 256 blocks");
+    };
+    assert_eq!(err, status::NO_SPACE);
+}
