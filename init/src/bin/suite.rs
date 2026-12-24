@@ -18092,7 +18092,7 @@ fn av_spawn_on(top: u64, f: extern "C" fn(usize) -> !, i: usize) -> Result<u64, 
 fn av_figs() -> String {
     let g = sys::debug_stat;
     format!(
-        "avail {} commit {} reserve {} floor {} tight {} inflight {} waiters {} dev {} drain {} dying {} mw {} dropped {} passes {}",
+        "avail {} commit {} reserve {} floor {} tight {} inflight {} waiters {} dev {} drain {} dying {} mw {} dropped {} passes {} slots {}",
         g(285),
         g(332),
         g(236),
@@ -18105,7 +18105,8 @@ fn av_figs() -> String {
         g(387),
         g(378),
         g(287),
-        g(290)
+        g(290),
+        g(296)
     )
 }
 
