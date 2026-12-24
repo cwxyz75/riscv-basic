@@ -7061,8 +7061,14 @@ fn two_pairs_share_no_lock() -> Outcome {
         let until = sys::clock_get() + 20_000; // (the windows' own budget)
         let mut least_contended: Option<[u64; LockTakes::CLASSES]> = None;
         let mut counted = 0u32;
-        for attempt in 0..64 {
-            if counted >= 8 || sys::clock_get() >= until {
+        let mut quiet_at = None;
+        // (T381: the pairs do not start on harts of their own: for a while after the second pair is up, one of them is split across two harts or shares a hart with
+        // the other, and each call of a split pair takes the run queue of the other hart, which the other pair's own take finds held. How long that lasts is a matter of
+        // the scheduler's time (ticks, slices), not of calls: 0 to 5 windows of eight calls, about 25 ms each, on a host loaded four times over (the same on `main`),
+        // and eight did not reach its end on the epic gate's runners twice. So the windows go on until one is quiet, within the budget: the least over more windows
+        // is the same claim, and a pair that always shares a lock is still never quiet)
+        for attempt in 0..128 {
+            if counted >= 64 || sys::clock_get() >= until {
                 break;
             }
             let c0 = probe(sys::clock_get() + 5000)?;
@@ -7091,13 +7097,17 @@ fn two_pairs_share_no_lock() -> Outcome {
             });
             if quiet {
                 println!("pairs_on_different_harts_share_no_lock: quiet at attempt {attempt}");
+                quiet_at = Some(counted);
                 break;
             }
+        }
+        if quiet_at.is_none() {
+            println!("pairs_on_different_harts_share_no_lock: never quiet in {counted} windows");
         }
         ensure!(
             counted > 0,
             "no window had the second pair in it ({}; it made fewer than {PROGRESS} calls within eight calls of the first)",
-            if sys::clock_get() >= until { "out of time" } else { "64 tries" }
+            if sys::clock_get() >= until { "out of time" } else { "128 tries" }
         );
         Ok(least_contended)
     })();
