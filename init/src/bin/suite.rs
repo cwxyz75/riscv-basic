@@ -48268,6 +48268,103 @@ fn a_full_disk_is_enospc_at_the_write_never_after_it() -> Outcome {
     rig.finish()
 }
 
+/// STR10, the follow-up of `after_writeback`: a volume whose free blocks are all promised to dirty pages is full for a rename, an unlink and an attribute change too, not only for a create:
+/// each is a transaction of the tree, which needs blocks the promises hold. The files are made, the volume is filled by a stream writer (no `sync`: its pages stay dirty with their blocks
+/// promised), and then a rename, an attribute set, an unlink and a mkdir must all be `Ok`: `fsd` writes the dirty pages back and tries each once more.
+fn a_full_volume_of_promises_does_not_refuse_a_rename_an_unlink_or_an_attribute() -> Outcome {
+    let Some(mut rig) = DiskRig::start("fsdfullmeta")? else {
+        return Ok(());
+    };
+    let (p, mut root, fj) = rig.fsd(&["LAZY_WRITEBACK=1"])?;
+    let mut small = root
+        .open(b"small", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    small
+        .write_all(0, &fsd_pattern(100))
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(small.sync(), Ok(()), "the small file is on the volume");
+    let mut gone = root
+        .open(b"gone", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(gone.sync(), Ok(()), "the file to unlink is on the volume");
+    gone.close();
+    // (what is left of the volume is promised to the pages of a few files: each file's first write is granted a run, whose blocks are promised whole, and the grant stays with the file while
+    // its pages are dirty. Nothing is synced, and no write is refused: the volume is full for the next change of the tree, not for the next write)
+    // (the files are made and committed first, so that the garbage of the tree's earlier changes is already free: a change that meets a full volume frees it by a commit of its own, once)
+    let mut files = Vec::new();
+    for i in 0..400 {
+        let name = alloc::format!("w{i}");
+        files.push(
+            root.open(name.as_bytes(), pfl::CREATE, prt::READ | prt::WRITE)
+                .map_err(|e| msg_e(e, line!()))?,
+        );
+    }
+    ensure_eq!(small.sync(), Ok(()), "everything made so far is committed");
+    // (each file's first write promises the blocks of its pages, a write is refused only when the promise does not fit, and then the pages are written back and the promises given back, so the
+    // volume is never full for a write: it is full for the tree when what is left over the promises is less than a transaction needs. How much that is depends on the writes before it:
+    // after each one, a rename, an attribute and, at the end, an unlink and a mkdir are asked for, and every answer must be `Ok`)
+    let mut held = Vec::new();
+    let mut long = false;
+    for (i, mut f) in files.into_iter().enumerate() {
+        match f.write(0, &fsd_pattern(4096)) {
+            Ok(_) => held.push(f),
+            Err(_) => {
+                f.close();
+                break;
+            }
+        }
+        let (from, to): (&[u8], &[u8]) = if long {
+            (&[b'n'; 255], b"small")
+        } else {
+            (b"small", &[b'n'; 255])
+        };
+        long = !long;
+        ensure_eq!(
+            root.rename(from, to),
+            Ok(()),
+            "a rename after {} files wrote",
+            i + 1
+        );
+        ensure_eq!(
+            small.attr_set(0, b"tag", &alloc::vec![i as u8; 20 + i % 40]),
+            Ok(()),
+            "an attribute set after {} files wrote",
+            i + 1
+        );
+        ensure_eq!(
+            small.attr_remove(b"tag"),
+            Ok(()),
+            "an attribute remove after {} files wrote",
+            i + 1
+        );
+        ensure_eq!(
+            small.set_size(100 + (i as u64 % 2) * 5000),
+            Ok(()),
+            "a cut or growth after {} files wrote",
+            i + 1
+        );
+    }
+    println!("fullmeta: {} files hold dirty pages", held.len());
+    ensure!(held.len() >= 100, "files with dirty pages: {}", held.len());
+    ensure_eq!(
+        root.unlink(b"gone"),
+        Ok(()),
+        "an unlink on a volume full of promises"
+    );
+    ensure_eq!(
+        root.mkdir(b"d"),
+        Ok(()),
+        "a mkdir on a volume full of promises"
+    );
+    small.close();
+    for f in held {
+        f.close();
+    }
+    root.close();
+    rig.fsd_gone(p, fj)?;
+    rig.finish()
+}
+
 /// STR10 (OD451): a write larger than the dirty budget is written whole. `fsd` runs with `DIRTY_PAGES=64` (a limit of 128 pages dirty or granted, the least a server has: a promise of a 64-page run costs about 560 blocks, so two of them are most of the rig's 6 MiB volume of 1536 blocks, and the files of these tests are sized to fit beside them); a file of 260 pages is written by **one call of the
 /// file library**, with no `sync` of the test's: the kernel refuses what is over the limit at once (BUDGET), the library asks the server to make room (`MakeRoom`) and writes again, and the file is whole.
 /// (The 2a form of this test called `sync` itself, because the library had no way to ask.)
@@ -72975,6 +73072,10 @@ pub fn app_main() -> i32 {
         (
             "a_full_disk_is_enospc_at_the_write_never_after_it",
             a_full_disk_is_enospc_at_the_write_never_after_it,
+        ),
+        (
+            "a_full_volume_of_promises_does_not_refuse_a_rename_an_unlink_or_an_attribute",
+            a_full_volume_of_promises_does_not_refuse_a_rename_an_unlink_or_an_attribute,
         ),
         (
             "a_write_larger_than_the_dirty_budget_is_written_whole",

@@ -1193,7 +1193,7 @@ impl Volume {
         }
     }
 
-    /// A change of the tree that finds the volume full, when what is dirty holds blocks promised to its pages: the dirty pages are written back (which gives the promises back, as a write
+    /// A change of the tree (create, mkdir, symlink, unlink, rename, attribute set or remove, make_index) that finds the volume full, when what is dirty holds blocks promised to its pages: the dirty pages are written back (which gives the promises back, as a write
     /// does) and the change is tried once more. A volume that is full with nothing dirty stays full: the second answer is the answer.
     fn after_writeback<T>(
         &mut self,
@@ -1202,6 +1202,10 @@ impl Volume {
     ) -> Result<T, i32> {
         match op(self) {
             Err(FsError::NoSpace) if self.grants.dirty_pages() > 0 => {
+                // (a block this attempt missed is read by the request's re-run: the pass would read it synchronously and fail on the pretence of the miss)
+                if !self.fs.device_mut().commit_point() {
+                    return Err(status::IO_ERROR);
+                }
                 self.flush();
                 op(self).map_err(|e| fstat(e, name_len))
             }
@@ -1382,7 +1386,7 @@ impl FileBackend for Volume {
     }
 
     fn unlink(&mut self, dir: NodeId, name: &[u8]) -> Result<(), i32> {
-        self.fs.unlink(dir, name).map_err(|e| fstat(e, name.len()))
+        self.after_writeback(|s| s.fs.unlink(dir, name), name.len())
     }
 
     fn rename(
@@ -1394,23 +1398,25 @@ impl FileBackend for Volume {
         to_name: &[u8],
         exclusive: bool,
     ) -> Result<(), i32> {
-        let r = (|| {
-            // a symlink must not end up where its target would climb above this connection's root (T117 8)
-            let moved = self.fs.lookup(from, from_name)?;
-            if self.fs.kind(moved)? == Kind::Symlink {
-                let target = self.fs.read_link(moved)?;
-                let depth = self.fs.depth_below(to, root)?;
-                file::check_link_target(&target, depth)
-                    .map_err(|_| FsError::Fs(Error::BadTarget))?;
-            }
-            // EXCLUSIVE: the target name must be free (an existing one answers EXISTS and nothing moves)
-            if exclusive {
-                self.fs.rename_noreplace(from, from_name, to, to_name)
-            } else {
-                self.fs.rename(from, from_name, to, to_name)
-            }
-        })();
-        r.map_err(|e| fstat(e, to_name.len().max(from_name.len())))
+        self.after_writeback(
+            |s| {
+                // a symlink must not end up where its target would climb above this connection's root (T117 8)
+                let moved = s.fs.lookup(from, from_name)?;
+                if s.fs.kind(moved)? == Kind::Symlink {
+                    let target = s.fs.read_link(moved)?;
+                    let depth = s.fs.depth_below(to, root)?;
+                    file::check_link_target(&target, depth)
+                        .map_err(|_| FsError::Fs(Error::BadTarget))?;
+                }
+                // EXCLUSIVE: the target name must be free (an existing one answers EXISTS and nothing moves)
+                if exclusive {
+                    s.fs.rename_noreplace(from, from_name, to, to_name)
+                } else {
+                    s.fs.rename(from, from_name, to, to_name)
+                }
+            },
+            to_name.len().max(from_name.len()),
+        )
     }
 
     fn symlink(
@@ -1493,9 +1499,27 @@ impl FileBackend for Volume {
                 return Err(st);
             }
         }
-        let r = self
+        let mut r = self
             .cache
             .set_size(&mut self.kernel, &mut self.fs, node, size);
+        // (a volume full of promises: the other files' dirty pages are written back, and the cut or growth is tried once more, as for a create)
+        if matches!(r, Err(OpError::Fs(FsError::NoSpace))) && self.grants.dirty_pages() > 0 {
+            // (a pass that serves nothing and lets nothing go: a page granted just before the cut would be lost with it)
+            self.stamp();
+            let wall = self.wall();
+            let _ = self.grants.flush_all_serving(
+                &mut self.kernel,
+                &mut self.cache,
+                &mut self.fs,
+                wall,
+                false,
+            );
+            self.changed();
+            r = self
+                .cache
+                .set_size(&mut self.kernel, &mut self.fs, node, size);
+            self.serve_rooms();
+        }
         r.map_err(op_status)
     }
 
@@ -1678,9 +1702,7 @@ impl FileBackend for Volume {
             return Err(status::BAD_VALUE);
         };
         Volume::changed(self);
-        self.fs
-            .attr_set(node, name, ty, value)
-            .map_err(|e| fstat(e, name.len()))
+        self.after_writeback(|s| s.fs.attr_set(node, name, ty, value), name.len())
     }
 
     fn attr_get(
@@ -1698,9 +1720,7 @@ impl FileBackend for Volume {
     }
 
     fn attr_remove(&mut self, node: NodeId, name: &[u8]) -> Result<(), i32> {
-        self.fs
-            .attr_remove(node, name)
-            .map_err(|e| fstat(e, name.len()))
+        self.after_writeback(|s| s.fs.attr_remove(node, name), name.len())
     }
 
     fn attr_list(
@@ -1728,9 +1748,7 @@ impl FileBackend for Volume {
         Volume::changed(self);
         // (the figures of the files that are dirty come first, so that the index is made over what the files are)
         self.take_figures();
-        self.fs
-            .make_index(name, ty)
-            .map_err(|e| fstat(e, name.len()))
+        self.after_writeback(|s| s.fs.make_index(name, ty), name.len())
     }
 
     fn query(
