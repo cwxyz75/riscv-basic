@@ -3526,6 +3526,7 @@ pub fn net_httpd_for_the_host() -> Outcome {
         let mut cfg = f.connect(b"net-config")?;
         configure_static(&mut cfg)?;
         let _warm = f.connect(b"net")?;
+        let pool_before = netd_counter(&mut cfg, proto::net::netd_stat::POOL_USED)?;
         // the files: a memory filesystem's /tmp is the web root
         let (_fsd, mut root, _bi) = start_memfsd()?;
         let mut tmp = root
@@ -3572,6 +3573,35 @@ pub fn net_httpd_for_the_host() -> Outcome {
         // concurrent downloads waiting for bytes that would never come: the soak's lossy boot, seed 1 at two harts.)
         nap(drain_ms(300))?;
         ensure_eq!(code, 0, "httpd served its 44 connections and quit");
+        // (T399: the nap is not the drain. Written is not delivered: the stack holds each answer's unsent and unacknowledged bytes in the pool until
+        // the host has them, and a loaded host reads 32 downloads of 200 KB slowly, so the nap ended with the stack stopped under downloads that
+        // were not done, and the host's client timed out. The pool is the stack's own account: the guest waits, bounded, until it is back to what
+        // it held before the server ran, plus a margin (a connection holds at least 144 KiB of buffers until it is released, so 64 KiB hides none). An orphan the stack
+        // still owes the host is aborted 20 s after its close at the latest: that, not this wait's 120 s, is the limit on a very slow host.)
+        const SLACK: u64 = 64 * 1024;
+        let mut used = netd_counter(&mut cfg, proto::net::netd_stat::POOL_USED)?;
+        let until = sys::clock_get() + 120_000;
+        let mut last = u64::MAX;
+        while used > pool_before + SLACK && sys::clock_get() < until {
+            if used != last {
+                println!(
+                    "httpd drain: the stack still holds {} bytes for the host",
+                    used - pool_before
+                );
+                last = used;
+            }
+            nap(200)?;
+            used = netd_counter(&mut cfg, proto::net::netd_stat::POOL_USED)?;
+        }
+        println!(
+            "httpd drain: {} bytes held after the answers",
+            used.saturating_sub(pool_before)
+        );
+        ensure!(
+            used <= pool_before + SLACK,
+            "the stack still held {} bytes of the 44 answers 120 s after the server quit",
+            used - pool_before
+        );
         Ok(())
     })();
     f.close();
