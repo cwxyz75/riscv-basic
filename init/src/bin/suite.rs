@@ -6954,7 +6954,7 @@ fn reply_and_wait_of_a_killed_server_stops_waiting() -> Outcome {
 /// onto its caller's, L24), and the reply's wake puts the client back on its own hart only when no hart runs less urgent work (SCHED-SMP-SPEC 4.4: rule
 /// 3 needs the client above the server, which runs at the client's priority, DC1; rule 4 sends it to an idle hart, and the pair moves from hart to hart,
 /// meeting the other pair's run queues on the way). So the harts beyond the two pairs' run a spinner each, at the pairs' priority: no hart is idle, the
-/// reply's wake queues the client on its last hart (rule 5) and each pair stays on one hart. On one hart there is nothing beside the pair to share with:
+/// reply's wake queues the client on its last hart (rule 5) and each pair stays on one hart (once settled: for tens of milliseconds after the second pair starts a pair may be split, so the windows go on until one is quiet, T381). On one hart there is nothing beside the pair to share with:
 /// the test is skipped, with a line.
 fn pairs_on_different_harts_share_no_lock() -> Outcome {
     static STOP: AtomicU32 = AtomicU32::new(0);
