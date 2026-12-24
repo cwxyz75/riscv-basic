@@ -3572,10 +3572,12 @@ pub fn net_httpd_for_the_host() -> Outcome {
         // answers and their FINs. Behind the lossy relay that takes retransmissions, and stopping the stack at once left one of the four
         // concurrent downloads waiting for bytes that would never come: the soak's lossy boot, seed 1 at two harts.)
         nap(drain_ms(300))?;
+        ensure_eq!(code, 0, "httpd served its 44 connections and quit");
         // (T399: the nap is not the drain. Written is not delivered: the stack holds each answer's unsent and unacknowledged bytes in the pool until
         // the host has them, and a loaded host reads 32 downloads of 200 KB slowly, so the nap ended with the stack stopped under downloads that
         // were not done, and the host's client timed out. The pool is the stack's own account: the guest waits, bounded, until it is back to what
-        // it held before the server ran, plus the small records of closed connections that outlive their last byte (TIME-WAIT).)
+        // it held before the server ran, plus a margin (a connection holds at least 144 KiB of buffers until it is released, so 64 KiB hides none). An orphan the stack
+        // still owes the host is aborted 20 s after its close at the latest: that, not this wait's 120 s, is the limit on a very slow host.)
         const SLACK: u64 = 64 * 1024;
         let mut used = netd_counter(&mut cfg, proto::net::netd_stat::POOL_USED)?;
         let until = sys::clock_get() + 120_000;
@@ -3600,7 +3602,6 @@ pub fn net_httpd_for_the_host() -> Outcome {
             "the stack still held {} bytes of the 44 answers 120 s after the server quit",
             used - pool_before
         );
-        ensure_eq!(code, 0, "httpd served its 44 connections and quit");
         Ok(())
     })();
     f.close();
