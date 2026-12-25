@@ -146,6 +146,9 @@ fault-bind-told-apart = []
 # the binding in a third (a hot write that listed it between them is unlisted), and an unbind frees the port's slot before the object's list lets go of it, with
 # `note`'s guard off (a hot cascade tells a slot a packet took meanwhile, and unlists the packet).
 fault-rearm-told-apart = []
+# IPK1's negative control (`hot_concurrency` must fail with it): `object_signal_peer` writes the peer's bits in a take that settles nothing (outside the pair's settle), so the
+# word and the peer's bindings do not hold the bit when the call returns: a bit set before a close is seen later than the close.
+fault-signal-peer-unsettled = []
 fault-unbind-frees-first = []
 # The re-review's: a poll's put-back looks at the bound objects' words before the take of `PORTQ` that restores and notes the bindings (a hot write between
 # them is lost); and a put-back that relinks each item in a take of its own, in reverse (another poll takes the items out of their order).

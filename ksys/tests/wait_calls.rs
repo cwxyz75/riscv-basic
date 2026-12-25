@@ -477,7 +477,7 @@ fn a_port_poll_finds_a_ready_binding() {
         )
     };
     assert_eq!(poll(&mut w, port), Ok(0));
-    ipc::event_signal(
+    ipc::object_signal(
         &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
         &w.us.shared.procs[&1].handles,
         abi::Handle(e),
@@ -580,7 +580,7 @@ fn a_port_poll_writes_user_packets_by_the_record_size() {
         &mut w.jobs,
     )
     .unwrap();
-    ipc::event_signal(
+    ipc::object_signal(
         &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
         &w.us.shared.procs[&1].handles,
         abi::Handle(e),

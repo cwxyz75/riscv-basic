@@ -307,30 +307,30 @@ fn event_basics() {
     let (mut reg, mut t) = world();
     let e = event_create(&mut reg.cx(), &mut t).unwrap();
     assert_eq!(signals_of(&reg.reg, &t, e), Ok(0));
-    event_signal(&mut reg.cx(), &t, e, 0, 1 << 24 | 1 << 31).unwrap();
+    object_signal(&mut reg.cx(), &t, e, 0, 1 << 24 | 1 << 31).unwrap();
     assert_eq!(signals_of(&reg.reg, &t, e), Ok(1 << 24 | 1 << 31));
-    event_signal(&mut reg.cx(), &t, e, 1 << 24, 1 << 25).unwrap();
+    object_signal(&mut reg.cx(), &t, e, 1 << 24, 1 << 25).unwrap();
     assert_eq!(
         signals_of(&reg.reg, &t, e),
         Ok(1 << 25 | 1 << 31),
         "clear first, then set"
     );
     assert_eq!(
-        event_signal(&mut reg.cx(), &t, e, 0, 1),
+        object_signal(&mut reg.cx(), &t, e, 0, 1),
         Err(Status::InvalidArgs),
         "kernel signals are not the user's to set"
     );
     assert_eq!(
-        event_signal(&mut reg.cx(), &t, e, 4, 0),
+        object_signal(&mut reg.cx(), &t, e, 4, 0),
         Err(Status::InvalidArgs)
     );
     let (a, _b) = channel_create(&mut reg.cx(), &mut t).unwrap();
     assert_eq!(
-        event_signal(&mut reg.cx(), &t, a, 0, 1 << 24),
+        object_signal(&mut reg.cx(), &t, a, 0, 1 << 24),
         Err(Status::WrongType)
     );
     assert_eq!(
-        event_signal(&mut reg.cx(), &t, Handle(0), 0, 0),
+        object_signal(&mut reg.cx(), &t, Handle(0), 0, 0),
         Err(Status::BadHandle)
     );
     t.drain(&mut reg.cx());
@@ -636,7 +636,7 @@ fn random_channels_agree_with_the_model() {
                         } << 24,
                         (rng.below(256) as u32) << 24 | if rng.chance(10) { 1 } else { 0 },
                     );
-                    let result = event_signal(&mut reg, &tables[p], h, clear, set);
+                    let result = object_signal(&mut reg, &tables[p], h, clear, set);
                     let &(o, r) = &m.tables[p][&h];
                     if !m.objs[o].is_event {
                         assert_eq!(result, Err(Status::WrongType), "{ctx}");

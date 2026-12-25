@@ -357,6 +357,8 @@ fn bootstrap_channel(cx: &mut CallCx, process: &mut Process, first_gen: u64) -> 
         }
         return false;
     };
+    // (the process's end has the kernel's own end as its peer: `object_signal_peer` on it is NOT_SUPPORTED)
+    let _ = ipc::channel_mark_kernel_peer(&mut cx.objs(), &*kt_cell.lock(), process_end);
     // (the kernel's table stays locked across the move: the collector's root step cannot pass between the removal and the insert; the removal shades the object, SW1)
     let mut kt = kt_cell.lock();
     let entry = kt

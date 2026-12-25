@@ -149,7 +149,7 @@ impl waitcore::Env for Libc {
 
     fn kick(&self, on: bool) {
         let (clear, set) = if on { (0, KICKED) } else { (KICKED, 0) };
-        sys::event_signal(KICK.load(Ordering::Relaxed), clear, set);
+        sys::object_signal(KICK.load(Ordering::Relaxed), clear, set);
     }
 
     fn wait_port(&self, deadline: u64) {
@@ -254,8 +254,8 @@ pub fn bell() -> Option<u64> {
 pub fn ring() {
     let h = BELL_EVENT.load(Ordering::SeqCst);
     if h != 0 {
-        // (an edge binding hears every `event_signal`, whether the bit was up or not)
-        sys::event_signal(h, 0, BELL);
+        // (an edge binding hears every `object_signal`, whether the bit was up or not)
+        sys::object_signal(h, 0, BELL);
     }
 }
 

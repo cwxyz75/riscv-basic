@@ -663,7 +663,7 @@ impl Netd {
         }
         if (published || returned) && must_signal(&self.shm, ctl::DRV_WAITING) {
             if !self.fault_no_doorbell {
-                let _ = sys::event_signal(self.to_driver, 0, 1 << 24);
+                let _ = sys::object_signal(self.to_driver, 0, 1 << 24);
             }
             self.shm.count(stat::DOORBELLS_SENT);
         } else if published || returned {
@@ -2578,7 +2578,7 @@ impl Service for Netd {
     fn other_event(&mut self, key: u64, _observed: u32) {
         match key {
             KEY_DOORBELL => {
-                let _ = sys::event_signal(self.to_stack, 1 << 24 | 1 << 25, 0);
+                let _ = sys::object_signal(self.to_stack, 1 << 24 | 1 << 25, 0);
             }
             KEY_SUP => {
                 // handled in `tick` (the channel handle is not kept here)

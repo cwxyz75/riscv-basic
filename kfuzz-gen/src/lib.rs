@@ -228,7 +228,8 @@ pub const CALLS: &[usize] = &[
     nr::SOCKET_READ,
     nr::SOCKET_SHUTDOWN,
     nr::EVENT_CREATE,
-    nr::EVENT_SIGNAL,
+    nr::OBJECT_SIGNAL,
+    nr::OBJECT_SIGNAL_PEER,
     nr::OBJECT_SIGNALS,
     nr::OBJECT_GET_INFO,
     nr::OBJECT_SET_NAME,
@@ -275,7 +276,8 @@ fn wants(n: usize) -> Option<Kind> {
             Kind::Channel
         }
         nr::SOCKET_WRITE | nr::SOCKET_READ | nr::SOCKET_SHUTDOWN => Kind::Socket,
-        nr::EVENT_SIGNAL => Kind::Event,
+        nr::OBJECT_SIGNAL => Kind::Event,
+        nr::OBJECT_SIGNAL_PEER => Kind::Channel,
         nr::PORT_BIND | nr::PORT_REARM | nr::PORT_UNBIND | nr::PORT_QUEUE => Kind::Port,
         nr::VMO_READ
         | nr::VMO_WRITE
@@ -561,7 +563,7 @@ impl Gen {
                 let max = self.size(128);
                 c.args = [handle, self.ptr(max.max(1)), max, 0, 0, 0]
             }
-            nr::EVENT_SIGNAL => {
+            nr::OBJECT_SIGNAL | nr::OBJECT_SIGNAL_PEER => {
                 c.args = [
                     handle,
                     (self.below(256) as u32 as u64) << 24,

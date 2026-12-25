@@ -2985,7 +2985,8 @@ pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
         // (KLIM6: this end's inbound capacity: the end looked up with no lock, then the pair's locks in one take, `ipc::channel_set_capacity`)
         | nr::CHANNEL_SET_CAPACITY
         | nr::EVENT_CREATE
-        | nr::EVENT_SIGNAL
+        | nr::OBJECT_SIGNAL
+        | nr::OBJECT_SIGNAL_PEER
         | nr::PORT_CREATE
         | nr::PORT_BIND
         | nr::PORT_UNBIND

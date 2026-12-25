@@ -210,8 +210,8 @@ fn port_basics_levels_and_rotation() {
         Ok(Some((1, signals::READABLE))),
         "level triggered: not consumed"
     );
-    event_signal(&mut reg.cx(), &t, e1, 0, 1 << 24).unwrap();
-    event_signal(&mut reg.cx(), &t, e2, 0, 1 << 24).unwrap();
+    object_signal(&mut reg.cx(), &t, e1, 0, 1 << 24).unwrap();
+    object_signal(&mut reg.cx(), &t, e2, 0, 1 << 24).unwrap();
     // three ready bindings are reported in turn (first come, first reported: a binding that stays ready goes behind the others)
     let mut seen = vec![];
     for _ in 0..6 {
@@ -225,7 +225,7 @@ fn port_basics_levels_and_rotation() {
         );
     }
     // observed is signals & mask: e1 also has a bit (25) that no binding watches, and no report shows it
-    event_signal(&mut reg.cx(), &t, e1, 0, 1 << 25).unwrap();
+    object_signal(&mut reg.cx(), &t, e1, 0, 1 << 25).unwrap();
     for _ in 0..6 {
         let r = port_poll(&mut reg.cx(), &t, port).unwrap().unwrap();
         let mask = if r.0 == 1 { signals::READABLE } else { 1 << 24 };
@@ -300,7 +300,7 @@ fn port_unbind_destroyed_objects_and_errors() {
         "poll needs WAIT"
     );
     assert_eq!(port_poll(&mut reg.cx(), &t, e), Err(Status::WrongType));
-    event_signal(&mut reg.cx(), &t, e, 0, m).unwrap();
+    object_signal(&mut reg.cx(), &t, e, 0, m).unwrap();
     assert_eq!(port_poll(&mut reg.cx(), &t, port), Ok(Some((1, m))));
     port_unbind(&mut reg.cx(), &t, port, 1).unwrap();
     assert_eq!(port_poll(&mut reg.cx(), &t, port), Ok(None), "unbound");
@@ -377,7 +377,7 @@ fn oneshot_bindings_deliver_once_until_rearmed() {
     )
     .unwrap();
     port_bind(&mut reg.cx(), &t, port, e, m, 2).unwrap(); // a level-triggered one on the same signal
-    event_signal(&mut reg.cx(), &t, e, 0, 1 << 24).unwrap();
+    object_signal(&mut reg.cx(), &t, e, 0, 1 << 24).unwrap();
     // both are ready: the one-shot is reported once, the level binding keeps reporting
     let mut seen = vec![];
     for _ in 0..4 {
@@ -409,13 +409,13 @@ fn oneshot_bindings_deliver_once_until_rearmed() {
         None
     );
     // re-arming while the level is low delivers nothing until it rises
-    event_signal(&mut reg.cx(), &t, e, 1 << 24, 0).unwrap();
+    object_signal(&mut reg.cx(), &t, e, 1 << 24, 0).unwrap();
     port_rearm_in(&mut reg.cx(), &t, port, 1, &mut jobs).unwrap();
     assert_eq!(
         port_poll_in(&mut reg.cx(), &t, port, &mut jobs).unwrap(),
         None
     );
-    event_signal(&mut reg.cx(), &t, e, 0, 1 << 24).unwrap();
+    object_signal(&mut reg.cx(), &t, e, 0, 1 << 24).unwrap();
     assert_eq!(
         port_poll_in(&mut reg.cx(), &t, port, &mut jobs)
             .unwrap()
@@ -682,7 +682,7 @@ fn a_batch_wait_equals_that_many_single_waits() {
                         (0, 1 << 24)
                     };
                     for (reg, t, _, events) in &mut worlds {
-                        event_signal(&mut reg.cx(), t, events[ev], clear, set).unwrap();
+                        object_signal(&mut reg.cx(), t, events[ev], clear, set).unwrap();
                     }
                 }
                 2 => {

@@ -51,7 +51,7 @@ fn bindings_of_one_object_stay_in_blocks_of_the_stated_order() {
         reg.bound_largest_block(obj)
     );
     // a touch tells every binding, walking the object's own list under its lock (no scratch since OSP4 part 3)
-    event_signal(&mut reg, &t, event, 0, 1 << 24).unwrap();
+    object_signal(&mut reg, &t, event, 0, 1 << 24).unwrap();
     assert_eq!(reg.bound_short_inserts(), 0);
     audit_bound_index(&reg).unwrap();
     // removals (one port's bindings, from the middle of the order) leave the others whole and in order
@@ -155,7 +155,7 @@ fn a_registration_whose_predicate_already_holds_is_not_made() {
     };
     let bit = 1u32 << 24;
     // the signal goes up between the caller's look and its registration: the registration sees it under the list's lock
-    event_signal(&mut reg, &t, ev, 0, bit).unwrap();
+    object_signal(&mut reg, &t, ev, 0, bit).unwrap();
     assert_eq!(
         reg.obs_register(1, obj, ObsKind::Mask(bit), via),
         Ok(false),
@@ -167,7 +167,7 @@ fn a_registration_whose_predicate_already_holds_is_not_made() {
         reg.obs_register(1, obj, ObsKind::Mask(1 << 25), via),
         Ok(true)
     );
-    event_signal(&mut reg, &t, ev, 0, 1 << 25).unwrap();
+    object_signal(&mut reg, &t, ev, 0, 1 << 25).unwrap();
     let n = reg.take_notify();
     assert_eq!(n.threads.try_to_vec().unwrap(), vec![1]);
     reg.recycle_notify(n);
