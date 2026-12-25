@@ -9,6 +9,8 @@ ok: the child sees that it is clear
 ok: the parent sees what the child set
 ok: so a read of the empty pipe is EAGAIN
 ok: the other end of the pipe is its own description
+ok: a fork child that execs a program sets the flag
+ok: and the parent sees it
 ok: a started program sets the flag
 ok: and the parent sees it
 ok: a started program clears it
@@ -29,4 +31,9 @@ ok: and the end stays
 ok: another socketpair
 ok: a started program shuts the read half
 ok: the parent's read of it is 0
+ok: a socketpair for poll
+ok: poll wakes for the other process's shutdown(SHUT_RD)
+ok: a socketpair for epoll
+ok: an epoll set with the end registered
+ok: epoll_wait wakes for the other process's shutdown(SHUT_RD)
 done
