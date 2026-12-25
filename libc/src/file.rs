@@ -310,7 +310,7 @@ pub fn flush_all() {
 
 /// `exec` has started its program and waits for it ([`fd::release_for_exec`]): every stream's buffer is given back to the heap, and what was unread or
 /// unwritten in it is dropped (an `exec` discards unflushed output, and the descriptors are closed by now). The `FILE`s themselves stay, empty (a stray use
-/// from a signal handler finds an empty stream and takes a new buffer). The streams' lock is held, as `flush_all` holds it.
+/// from a signal handler finds an empty stream and takes a new buffer). Only for a process with no other thread (the caller checks): a stream's buffer has no lock of its own; `OPEN` guards the list.
 pub fn release_for_exec() {
     let release = |f: *mut File| {
         // SAFETY: a live stream (static, or linked in `OPEN` under the lock the caller holds); its buffer, if any, is `malloc`'s.

@@ -1767,7 +1767,10 @@ pub fn release_for_exec() {
         rt::sys::handle_close(h);
     }
     // (the streams' buffers: the memory of a program that is only waiting)
-    crate::file::release_for_exec();
+    // (only when no other thread can be inside a stream: the buffers have no lock, and a thread may go on running through the wait)
+    if crate::thread::single_threaded() {
+        crate::file::release_for_exec();
+    }
     crate::socket::release_for_exec();
 }
 
