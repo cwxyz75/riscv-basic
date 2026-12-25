@@ -2,7 +2,7 @@
 resolver = "2"
 members = [
     "falloc", "failalloc", "fileserver", "filelock", "kshared",
-    "abi", "ksys", "kfuzz-gen", "auth", "cfmt", "clockmodel", "daemons", "data", "dhcp", "doofs", "doofs-tools", "fdtable", "fsfmt", "heapcore", "init", "ish", "iommucore", "kcore", "klock", "libc", "mapcore", "pcicore", "virtio", "libsys", "kernel", "memfs", "mounts", "names", "netcore", "pathres", "pregex", "profile", "netring", "netsim", "nettcp", "netwire", "dns", "http1", "rngcore", "sockshim", "waitcore", "proto", "rt", "resolve", "shell-core", "supervise", "svc",
+    "abi", "ksys", "kfuzz-gen", "auth", "cfmt", "clockmodel", "daemons", "data", "dhcp", "doofs", "doofs-tools", "fdbundle", "fdtable", "fsfmt", "heapcore", "init", "ish", "iommucore", "kcore", "klock", "libc", "mapcore", "pcicore", "virtio", "libsys", "kernel", "memfs", "mounts", "names", "netcore", "pathres", "pregex", "profile", "netring", "netsim", "nettcp", "netwire", "dns", "http1", "rngcore", "sockshim", "waitcore", "proto", "rt", "resolve", "shell-core", "supervise", "svc",
     "home/basic", "home/basic-script", "home/cartfs", "home/console", "home/kernel", "home/logo", "home/rv64", "home/turtle",
 ]
 # Plain `cargo test` / `cargo build` at the root only touches the host-testable
@@ -10,7 +10,7 @@ members = [
 # inside kernel/ and home/kernel/ (see Makefile), which pick up their .cargo/config.toml.
 default-members = [
     "falloc", "failalloc", "fileserver", "filelock", "kshared",
-    "abi", "ksys", "kfuzz-gen", "auth", "cfmt", "clockmodel", "data", "dhcp", "doofs", "doofs-tools", "fdtable", "fsfmt", "heapcore", "ish", "iommucore", "kcore", "klock", "libsys", "mapcore", "pcicore", "virtio", "memfs", "mounts", "names", "netcore", "pathres", "pregex", "netring", "netsim", "nettcp", "netwire", "dns", "http1", "rngcore", "sockshim", "waitcore", "proto", "shell-core", "supervise", "svc",
+    "abi", "ksys", "kfuzz-gen", "auth", "cfmt", "clockmodel", "data", "dhcp", "doofs", "doofs-tools", "fdbundle", "fdtable", "fsfmt", "heapcore", "ish", "iommucore", "kcore", "klock", "libsys", "mapcore", "pcicore", "virtio", "memfs", "mounts", "names", "netcore", "pathres", "pregex", "netring", "netsim", "nettcp", "netwire", "dns", "http1", "rngcore", "sockshim", "waitcore", "proto", "shell-core", "supervise", "svc",
     "home/basic", "home/basic-script", "home/cartfs", "home/console", "home/logo", "home/rv64", "home/turtle",
 ]
 
@@ -55,6 +55,9 @@ opt-level = 2
 debug = 0
 opt-level = 2
 [profile.dev.package.waitcore]
+debug = 0
+opt-level = 2
+[profile.dev.package.fdbundle]
 debug = 0
 opt-level = 2
 [profile.dev.package.fdtable]

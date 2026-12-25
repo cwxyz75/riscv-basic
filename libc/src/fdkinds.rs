@@ -158,6 +158,23 @@ impl Drop for SignalSet {
     }
 }
 
+/// A description as a started program is told of it ([`Special::view`]).
+pub(crate) enum View {
+    Event {
+        event: u64,
+        /// The address of the counter's page (what `compat::mapping_vmo_dup` finds the VMO by).
+        page: usize,
+        semaphore: bool,
+    },
+    Timer {
+        timer: u64,
+        clock: c_int,
+    },
+    Signal {
+        mask: u64,
+    },
+}
+
 pub enum Kind {
     Event(EventCount),
     Timer(u64),
@@ -169,6 +186,8 @@ pub struct Special {
     uid: u64,
     nonblock: AtomicBool,
     kind: Kind,
+    /// The clock a timerfd was made on (`timerfd_create`'s; 0 for the others): what a started program is told, DSC2.
+    clock: c_int,
     watchers: Mutex<Watchers>,
 }
 
@@ -187,12 +206,40 @@ impl Drop for Special {
 
 impl Special {
     fn new(kind: Kind, nonblock: bool) -> Arc<Special> {
+        Self::with_clock(kind, nonblock, 0)
+    }
+
+    fn with_clock(kind: Kind, nonblock: bool, clock: c_int) -> Arc<Special> {
         Arc::new(Special {
             uid: crate::poll::next_uid(),
             nonblock: AtomicBool::new(nonblock),
             kind,
+            clock,
             watchers: Mutex::new(Watchers::new()),
         })
+    }
+
+    /// `O_NONBLOCK`.
+    pub(crate) fn nonblock(&self) -> bool {
+        self.nonblock.load(Ordering::Relaxed)
+    }
+
+    /// What a started program is told of this description (DSC2): the handles it holds (not duplicated here) and what else the kind needs.
+    pub(crate) fn view(&self) -> View {
+        match &self.kind {
+            Kind::Event(c) => View::Event {
+                event: c.event,
+                page: c.page as usize,
+                semaphore: c.semaphore,
+            },
+            Kind::Timer(h) => View::Timer {
+                timer: *h,
+                clock: self.clock,
+            },
+            Kind::Signal(s) => View::Signal {
+                mask: s.mask.load(Ordering::SeqCst),
+            },
+        }
     }
 
     pub fn uid(&self) -> u64 {
@@ -441,6 +488,46 @@ fn special(fd: c_int) -> Result<Arc<Special>, c_int> {
     }
 }
 
+// ---- what a started program is given (DSC2) ----
+
+/// An eventfd made from the handles of the one a starter held: its `event` and the VMO of its counter page. On an error the handles are the caller's.
+pub(crate) fn from_event(
+    event: u64,
+    vmo: u64,
+    semaphore: bool,
+    nonblock: bool,
+) -> Result<Arc<Special>, c_int> {
+    let page = crate::compat::map_shared_vmo(vmo, PAGE)?;
+    let c = EventCount {
+        page: page as *mut Page,
+        event,
+        semaphore,
+    };
+    // (the levels the starter last published are the event's; this says them again from the counter, which is the truth)
+    evcount::sync(&c);
+    Ok(Special::new(Kind::Event(c), nonblock))
+}
+
+/// A timerfd made from the timer the starter held and the clock it was made on.
+pub(crate) fn from_timer(timer: u64, clock: c_int, nonblock: bool) -> Arc<Special> {
+    Special::with_clock(Kind::Timer(timer), nonblock, clock)
+}
+
+/// A signalfd of its own over `mask`: what is pending in this process is what it reads (the starter's signals are the starter's).
+pub(crate) fn from_signal(mask: u64, nonblock: bool) -> Result<Arc<Special>, c_int> {
+    let e = sys::event_create();
+    if e.status != 0 {
+        return Err(ENOMEM);
+    }
+    let set = Arc::new(SignalSet {
+        event: AtomicU64::new(e.a1 as u64),
+        mask: AtomicU64::new(mask),
+        told: AtomicU64::new(0),
+    });
+    crate::sig::watch_signals(set.clone());
+    Ok(Special::new(Kind::Signal(set), nonblock))
+}
+
 // ---- eventfd ----
 
 #[no_mangle]
@@ -568,7 +655,7 @@ pub extern "C" fn timerfd_create(clockid: c_int, flags: c_int) -> c_int {
         return fail(ENOMEM) as c_int;
     }
     install(
-        Special::new(Kind::Timer(t.a1 as u64), flags & O_NONBLOCK != 0),
+        Special::with_clock(Kind::Timer(t.a1 as u64), flags & O_NONBLOCK != 0, clockid),
         flags,
     )
 }
@@ -650,16 +737,8 @@ pub unsafe extern "C" fn signalfd(fd: c_int, mask: *const u64, flags: c_int) -> 
         crate::sig::publish_signals();
         return fd;
     }
-    let e = sys::event_create();
-    if e.status != 0 {
-        return fail(ENOMEM) as c_int;
+    match from_signal(mask, flags & O_NONBLOCK != 0) {
+        Ok(f) => install(f, flags),
+        Err(e) => fail(e) as c_int,
     }
-    let set = Arc::new(SignalSet {
-        event: AtomicU64::new(e.a1 as u64),
-        mask: AtomicU64::new(mask),
-        told: AtomicU64::new(0),
-    });
-    crate::sig::watch_signals(set.clone());
-    let f = Special::new(Kind::Signal(set), flags & O_NONBLOCK != 0);
-    install(f, flags)
 }

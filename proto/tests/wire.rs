@@ -2057,11 +2057,13 @@ fn a_drivers_claim_travels_as_its_startup_argument() {
         (61, Role::StdinStream),
         (62, Role::StdoutStream),
         (63, Role::StderrStream),
+        // DSC2: the descriptor bundle
+        (64, Role::Descriptors),
     ] {
         assert_eq!(Role::from_u32(n), Some(r));
         assert_eq!(r.to_u32(), n);
     }
-    assert_eq!(Role::from_u32(64), None);
+    assert_eq!(Role::from_u32(65), None);
     assert_eq!(
         Role::from_u32(13),
         None,

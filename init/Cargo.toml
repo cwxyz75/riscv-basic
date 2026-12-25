@@ -13,6 +13,7 @@ kshared = { path = "../kshared" }
 pcicore = { path = "../pcicore" }
 virtio = { path = "../virtio" }
 oslibc = { path = "../libc" }
+fdbundle = { path = "../fdbundle" }
 basic = { path = "../home/basic" }
 basic-script = { path = "../home/basic-script" }
 fsfmt = { path = "../fsfmt" }

@@ -102,37 +102,15 @@ pub fn run_main() -> i32 {
     {
         crate::fd::DEFAULT_GID.store(g, Ordering::Relaxed);
     }
-    // a standard stream that is a file (a redirection the starting program made): `STDIN=file:<mode>:<offset>`, and so on
-    for (i, name) in [&b"STDIN"[..], b"STDOUT", b"STDERR"]
-        .into_iter()
-        .enumerate()
-    {
-        let Some(v) = env.var(name).and_then(|v| v.strip_prefix(b"file:")) else {
-            continue;
-        };
-        let mut parts = v.split(|&b| b == b':');
-        let mode = parts
-            .next()
-            .and_then(|p| core::str::from_utf8(p).ok())
-            .and_then(|p| p.parse::<u8>().ok());
-        let off = parts
-            .next()
-            .and_then(|p| core::str::from_utf8(p).ok())
-            .and_then(|p| p.parse::<u64>().ok());
-        let h = [
-            env.handle(Role::Stdin),
-            env.handle(Role::Stdout),
-            env.handle(Role::Stderr),
-        ][i];
-        // (the stream of the file, if the starter's server gave one: its offset is the description's)
-        let stream = [
-            env.handle(Role::StdinStream),
-            env.handle(Role::StdoutStream),
-            env.handle(Role::StderrStream),
-        ][i]
-            .unwrap_or(0);
-        if let (Some(mode), Some(off), Some(h)) = (mode, off, h) {
-            crate::fd::init_file_std(i as c_int, h, mode, off, stream);
+    // the descriptors the starting program gave (DSC2): read to the end of the bundle before `main`. They replace the standard streams the startup
+    // message named, which a C starter's bundle repeats: descriptor 0 to 2 is what the starter had there, closed if it had nothing. The working
+    // directory the bundle names is the program's, not the startup message's `.`.
+    if let Some(b) = env.handle(Role::Descriptors) {
+        crate::fd::clear_std();
+        if crate::bundle::receive(b) {
+            if let Some(old) = env.namespace(b".") {
+                rt::sys::handle_close(old);
+            }
         }
     }
     if let Some(v) = env.var(crate::fd::LIMITS_ENV.as_bytes()) {

@@ -175,6 +175,10 @@ pub enum Role {
     StdinStream = 61,
     StdoutStream = 62,
     StderrStream = 63,
+    /// The descriptor bundle (DSC2, OD428; S4-SPEC, the amendment of 2026-12-20 (second)): a channel end whose queue holds the records and handles of the open
+    /// descriptions a C program passes to the program it starts (`fdbundle`). The shell and the launcher pass it on unread; the C library reads it to its end
+    /// before `main`. Present only when the starter sent one.
+    Descriptors = 64,
 }
 
 /// The queues a driver's startup message can name an interrupt for: MSI-X's 2048 table entries less the configuration entry (hardware,
@@ -260,6 +264,7 @@ impl Role {
             Role::StdinStream => 61,
             Role::StdoutStream => 62,
             Role::StderrStream => 63,
+            Role::Descriptors => 64,
             Role::DeviceIrqQueue(n) => DEVICE_IRQ_QUEUE_BASE + u32::from(n),
         }
     }
@@ -327,6 +332,7 @@ impl Role {
             61 => Role::StdinStream,
             62 => Role::StdoutStream,
             63 => Role::StderrStream,
+            64 => Role::Descriptors,
             _ => return None,
         })
     }

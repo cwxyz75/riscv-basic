@@ -1,0 +1,8 @@
+[package]
+name = "fdbundle"
+version = "0.1.0"
+edition = "2021"
+description = "OS track: the descriptor bundle (DSC2, OD428): the records and messages in which a C program passes its open descriptions to a program it starts, and the decoder that trusts nothing. Pure, no_std, host-tested."
+
+[dependencies]
+abi = { path = "../abi" }

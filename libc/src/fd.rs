@@ -15,7 +15,7 @@
 //! `write`, `writev`, `lseek` and the `O_APPEND` mode (the stream's `APPEND` flag, set at `OPEN`, by `fcntl(F_SETFL)` or by the start of a program with the descriptor)
 //! are system calls on the stream, and the kernel makes each atomic with respect to the offset; `pread` and `pwrite` give the stream an offset and leave its own where it is.
 //! A `fork` shares the offset because the child's handles are the parent's objects, and a program
-//! started with the descriptor gets a duplicate of the same stream ([`stdio_for_child`]). A call that is interrupted goes back to the caller (`EINTR`): none is made again here.
+//! started with the descriptor gets a duplicate of the same stream ([`crate::bundle`]). A call that is interrupted goes back to the caller (`EINTR`): none is made again here.
 //! Everything else (`fstat`, `ftruncate`, `fsync`, `mmap`'s VMO) stays a message on the connection.
 //!
 //! **A file with no stream** (a server with no stored data: `devd`'s `/dev/null`, `/dev/zero` and `/dev/urandom`) is read and written by message (`READ`, `WRITE`) at an offset this
@@ -121,22 +121,21 @@ fn table_errno(e: fdtable::Error) -> c_int {
     }
 }
 
-/// A standard stream or a pipe's end: the handle of a socket, closed with the last descriptor if `owned` (a `pipe` end; the
-/// startup message's own streams are not).
+/// A standard stream or a pipe's end: the handle of a socket, closed with the last descriptor (a description like any other, whether the
+/// program was given it at its start or made it: `close(1)` ends the startup stream, DSC2).
 pub struct Stream {
-    h: u64,
-    owned: bool,
-    tty: bool,
+    pub(crate) h: u64,
+    pub(crate) tty: bool,
     /// What `poll` and epoll see it as, and whether it is an end of a `socketpair`.
-    kind: Kind,
-    pair: bool,
+    pub(crate) kind: Kind,
+    pub(crate) pair: bool,
     /// Its number among the open descriptions ([`crate::poll::next_uid`]).
     uid: u64,
     /// `O_NONBLOCK`.
-    nonblock: AtomicBool,
+    pub(crate) nonblock: AtomicBool,
     /// `shutdown` of a `socketpair`'s end.
-    shut_rd: AtomicBool,
-    shut_wr: AtomicBool,
+    pub(crate) shut_rd: AtomicBool,
+    pub(crate) shut_wr: AtomicBool,
     /// The sets to tell of what no signal says (the terminal's read-ahead, `shutdown`).
     watchers: Mutex<Watchers>,
 }
@@ -178,30 +177,28 @@ impl Stream {
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        if self.owned {
-            rt::sys::handle_close(self.h);
-        }
+        rt::sys::handle_close(self.h);
     }
 }
 
 /// An open file: a connection to its server, and what `open` said.
 pub struct File {
-    ch: u64,
+    pub(crate) ch: u64,
     /// The absolute components of the path this was opened by: `openat` resolves relative to it, `..` included (a descriptor
     /// with no path cannot be the base of a path that climbs).
-    path: Option<pathres::Comps>,
-    readable: bool,
-    writable: bool,
+    pub(crate) path: Option<pathres::Comps>,
+    pub(crate) readable: bool,
+    pub(crate) writable: bool,
     /// `O_APPEND` of a file with no stream (a file with one has the stream's flag).
     append: AtomicBool,
     /// The offset of a file with no stream, under the description's lock (held across the server's answer).
     pos: Mutex<u64>,
     /// The stream its server gave (STR9), 0 for none: the description's offset and its append mode are the stream's, and `pos` and `append` are not used.
-    stream: u64,
+    pub(crate) stream: u64,
 }
 
 impl File {
-    fn new(
+    pub(crate) fn new(
         ch: u64,
         path: Option<pathres::Comps>,
         off: u64,
@@ -323,13 +320,13 @@ impl File {
     }
 
     /// The rights this description was opened with.
-    fn rights(&self) -> u32 {
+    pub(crate) fn rights(&self) -> u32 {
         (if self.readable { rights::READ } else { 0 })
             | (if self.writable { rights::WRITE } else { 0 })
     }
 
     /// Is every write made at the file's end (`O_APPEND`, or since a program was started with this description)?
-    fn appends(&self) -> bool {
+    pub(crate) fn appends(&self) -> bool {
         if self.stream != 0 {
             return self
                 .stream_info()
@@ -339,7 +336,7 @@ impl File {
     }
 
     /// From now on every write is made at the file's end.
-    fn set_append(&self) {
+    pub(crate) fn set_append(&self) {
         if self.stream != 0 {
             let _ = self.set_append_mode(true);
             return;
@@ -366,7 +363,7 @@ impl File {
     }
 
     /// Run `f` on the offset of a file with no stream, atomically with respect to every other use of it by this process's threads.
-    fn with_pos<R>(&self, f: impl FnOnce(&mut u64) -> R) -> R {
+    pub(crate) fn with_pos<R>(&self, f: impl FnOnce(&mut u64) -> R) -> R {
         self.with_pos_append(|off, _| f(off))
     }
 
@@ -399,6 +396,18 @@ pub(crate) enum Entry {
     Epoll(Arc<crate::poll::Set>),
     /// An eventfd, a timerfd or a signalfd (EPL2).
     Special(Arc<crate::fdkinds::Special>),
+}
+
+impl Entry {
+    /// The description's number ([`crate::poll::next_uid`]), which an epoll registration is keyed by; 0 for a kind with none (a file).
+    pub(crate) fn uid(&self) -> u64 {
+        match self {
+            Entry::Stream(s) => s.uid(),
+            Entry::Socket(s) => s.uid(),
+            Entry::Special(s) => s.uid(),
+            Entry::File(_) | Entry::Epoll(_) => 0,
+        }
+    }
 }
 
 /// The process's table, and while a `vfork` child runs, the child's: the child is the thread that called `vfork`, which alone
@@ -445,10 +454,9 @@ fn file(fd: c_int) -> Option<Arc<File>> {
     }
 }
 
-fn stream(h: u64, owned: bool, tty: bool, kind: Kind, pair: bool) -> Entry {
+pub(crate) fn stream(h: u64, tty: bool, kind: Kind, pair: bool) -> Entry {
     Entry::Stream(Arc::new(Stream {
         h,
-        owned,
         tty,
         kind,
         pair,
@@ -511,7 +519,7 @@ fn kind_of(have: u32) -> Kind {
 
 /// The rights a started program gets for the stream `h` of `kind`: all of this handle's, but for a pipe's end only those of
 /// its way.
-fn rights_for_child(h: u64, kind: Kind) -> u32 {
+pub(crate) fn rights_for_child(h: u64, kind: Kind) -> u32 {
     let other_way = match kind {
         Kind::PipeRead => Rights::WRITE.0,
         Kind::PipeWrite => Rights::READ.0,
@@ -520,34 +528,45 @@ fn rights_for_child(h: u64, kind: Kind) -> u32 {
     rt::sys::handle_basic(h).map_or(Rights::SAME.0, |b| b.rights as u32 & !other_way)
 }
 
-/// The handles the three standard streams came with (0: none, or a file's, which its description closes): a close or a `dup2` over a descriptor
-/// leaves such a handle open (the stream is not `owned`), so `exec` closes them itself ([`release_for_exec`]).
-static STD_HANDLES: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
-
-/// Install the three standard streams (handles 0 = absent).
+/// Install the three standard streams the startup message named (handles 0 = absent): descriptions like any other, which `close` ends. A program
+/// with no separate standard error (its `Stderr` is its `Stdout`) has one description at 1 and 2, as `2>&1` makes it.
 pub fn init_std(stdin: u64, stdout: u64, stderr: u64, tty_in: bool, tty_out: bool) {
     for (i, h) in [stdin, stdout, stderr].into_iter().enumerate() {
-        if h != 0 {
-            STD_HANDLES[i].store(h, Ordering::Relaxed);
-            // (the terminal: input on descriptor 0 when the shell said `STDIN=tty`, output on 1 and 2 for `STDOUT=tty`; the flag goes with
-            // a duplicate)
-            let tty = if i == 0 { tty_in } else { tty_out };
-            // (a pipe's end is given with the right to read or to write, not both: the shell's pipelines, `stdio_for_child`)
-            let kind = match rt::sys::handle_basic(h) {
-                Ok(b) if !tty => kind_of(b.rights as u32),
-                _ => Kind::Duplex,
-            };
-            install_at(i, stream(h, false, tty, kind, false));
+        if h == 0 {
+            continue;
         }
+        if i == 2 && h == stdout {
+            if let Some(e) = lookup(1) {
+                install_at(2, e);
+                continue;
+            }
+        }
+        // (the terminal: input on descriptor 0 when the shell said `STDIN=tty`, output on 1 and 2 for `STDOUT=tty`; the flag goes with
+        // a duplicate)
+        let tty = if i == 0 { tty_in } else { tty_out };
+        // (a pipe's end is given with the right to read or to write, not both: the shell's pipelines)
+        let kind = match rt::sys::handle_basic(h) {
+            Ok(b) if !tty => kind_of(b.rights as u32),
+            _ => Kind::Duplex,
+        };
+        install_at(i, stream(h, tty, kind, false));
     }
 }
 
-/// The handle of a standard stream (descriptors 0-2 and what `dup` made of them), if `fd` is one.
-pub fn stream_handle(fd: c_int) -> Option<u64> {
-    match lookup(fd)? {
-        Entry::Stream(s) => Some(s.h),
-        _ => None,
-    }
+/// Close descriptors 0 to 2 (what a bundle replaces: [`crate::bundle::receive`]).
+pub(crate) fn clear_std() {
+    let old: [Option<Entry>; 3] = {
+        let mut g = FDS.lock();
+        let t: &mut Table<Entry> = &mut g;
+        [t.take(0), t.take(1), t.take(2)]
+    };
+    drop(old);
+}
+
+/// Put `e` at descriptor `fd` (replacing what is there), whatever the soft limit: a started program's inherited descriptors (DSC2). `fd` is below the
+/// hard limit. What was there is closed with no lock held.
+pub(crate) fn install_inherited(fd: usize, e: Entry) {
+    install_at(fd, e);
 }
 
 /// Put a socket in the lowest free descriptor.
@@ -682,7 +701,7 @@ pub unsafe extern "C" fn socketpair(
     }
     let nonblock = kind & sockshim::SOCK_NONBLOCK != 0;
     let end = |h| {
-        let e = stream(h, true, false, Kind::Duplex, true);
+        let e = stream(h, false, Kind::Duplex, true);
         if let Entry::Stream(s) = &e {
             s.nonblock.store(nonblock, Ordering::Relaxed);
         }
@@ -810,7 +829,7 @@ pub(crate) fn dir_view(h: u64) -> Fs {
 }
 
 /// A view of a file's connection for one call, so that threads use one description at once, each getting its own replies (`channel_call`), with no lock.
-fn conn(ch: u64) -> Fs {
+pub(crate) fn conn(ch: u64) -> Fs {
     Fs::new(ch)
 }
 
@@ -890,7 +909,17 @@ fn status_of(f: pathres::Fail) -> i32 {
 /// server only reports them). Returns the connection and the absolute components of what was opened.
 fn open_path(path: &[u8], flags: u16, rights: u32) -> Result<(Fs, pathres::Comps), i32> {
     let table = TABLE.lock().clone();
-    pathres::open_following(&table, path, |h, rel| {
+    open_path_in(&table, path, flags, rights)
+}
+
+/// `open_path` against a table of the caller's (`posix_spawn`'s actions see the directory an earlier `addchdir_np` made).
+fn open_path_in(
+    table: &pathres::Table,
+    path: &[u8],
+    flags: u16,
+    rights: u32,
+) -> Result<(Fs, pathres::Comps), i32> {
+    pathres::open_following(table, path, |h, rel| {
         dir_view(h).open_stop(rel, flags, rights).map_err(stop_of)
     })
     .map_err(status_of)
@@ -934,6 +963,30 @@ pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, _mode: c_int) -
 }
 
 fn open_bytes(path: &[u8], flags: c_int) -> c_int {
+    // The number first, so that a full table refuses with nothing made or truncated; the server is asked with no lock held.
+    let reserved = FDS.lock().reserve(limit());
+    let slot = match reserved {
+        Ok(s) => s,
+        Err(e) => {
+            errno::set(table_errno(e));
+            return -1;
+        }
+    };
+    match open_entry(None, path, flags) {
+        Ok(e) => {
+            FDS.lock().fill_cx(slot, e, flags & O_CLOEXEC != 0);
+            slot as c_int
+        }
+        Err(e) => {
+            FDS.lock().cancel(slot);
+            errno::set(e);
+            -1
+        }
+    }
+}
+
+/// `open`'s work without the descriptor: the open file description, or the `errno`. (`posix_spawn`'s `addopen` opens into a table of its own.)
+fn open_entry(table: Option<&pathres::Table>, path: &[u8], flags: c_int) -> Result<Entry, c_int> {
     let access = flags & 3;
     let mut r = 0;
     if access == O_RDONLY || access == O_RDWR {
@@ -961,16 +1014,11 @@ fn open_bytes(path: &[u8], flags: c_int) -> c_int {
         f |= pf::DIRECTORY;
         r |= rights::ENUMERATE;
     }
-    // The number first, so that a full table refuses with nothing made or truncated; the server is asked with no lock held.
-    let reserved = FDS.lock().reserve(limit());
-    let slot = match reserved {
-        Ok(s) => s,
-        Err(e) => {
-            errno::set(table_errno(e));
-            return -1;
-        }
+    let opened = match table {
+        Some(t) => open_path_in(t, path, f, r),
+        None => open_path(path, f, r),
     };
-    match open_path(path, f, r) {
+    match opened {
         Ok((mut fs, abs)) => {
             // an append stream starts at the end (so `ftell` is right before the first write)
             let off = if flags & O_APPEND != 0 {
@@ -979,8 +1027,7 @@ fn open_bytes(path: &[u8], flags: c_int) -> c_int {
                     let r = rt::sys::stream_seek(fs.stream, rt::abi::stream::SEEK_END, 0);
                     if r.status != 0 {
                         fs.close();
-                        FDS.lock().cancel(slot);
-                        return fail(stream_err(r.status));
+                        return Err(errno_of(stream_err(r.status)));
                     }
                     0
                 } else {
@@ -998,14 +1045,9 @@ fn open_bytes(path: &[u8], flags: c_int) -> c_int {
                 access != O_RDONLY,
                 fs.stream,
             );
-            FDS.lock()
-                .fill_cx(slot, Entry::File(Arc::new(file)), flags & O_CLOEXEC != 0);
-            slot as c_int
+            Ok(Entry::File(Arc::new(file)))
         }
-        Err(e) => {
-            FDS.lock().cancel(slot);
-            fail(e)
-        }
+        Err(e) => Err(errno_of(e)),
     }
 }
 
@@ -1057,19 +1099,22 @@ pub unsafe extern "C" fn openat(
     open_bytes(&full, flags)
 }
 
+/// Open the directory `p` as a working directory is opened: following links, with all the rights it gives (relative names are made and removed
+/// through this handle, and a handle cannot gain rights; a directory that refuses writing is opened for reading only).
+fn open_cwd(table: Option<&pathres::Table>, p: &[u8]) -> Result<(Fs, pathres::Comps), i32> {
+    let one = |r: u32| match table {
+        Some(t) => open_path_in(t, p, pf::DIRECTORY, r),
+        None => open_path(p, pf::DIRECTORY, r),
+    };
+    one(rights::READ | rights::WRITE | rights::ENUMERATE | rights::CREATE)
+        .or_else(|_| one(rights::READ | rights::ENUMERATE))
+}
+
 /// `chdir`: open the directory (following links), make it the cwd and remember its path.
 #[no_mangle]
 pub unsafe extern "C" fn chdir(path: *const c_char) -> c_int {
-    // (all the rights the directory gives: relative names are made and removed through this handle, and a handle cannot gain
-    // rights; a directory that refuses writing is opened for reading only)
     let p = path_or!(path, -1);
-    let opened = open_path(
-        p,
-        pf::DIRECTORY,
-        rights::READ | rights::WRITE | rights::ENUMERATE | rights::CREATE,
-    )
-    .or_else(|_| open_path(p, pf::DIRECTORY, rights::READ | rights::ENUMERATE));
-    match opened {
+    match open_cwd(None, p) {
         Ok((fs, abs)) => {
             let old = OWN_CWD.swap(fs.ch, Ordering::Relaxed);
             let mut t = TABLE.lock();
@@ -1082,6 +1127,18 @@ pub unsafe extern "C" fn chdir(path: *const c_char) -> c_int {
             0
         }
         Err(e) => fail(e),
+    }
+}
+
+/// A started program's working directory (DSC2): the connection `h` the bundle gave and its path from the root. `chdir` closes it when it replaces it.
+pub(crate) fn adopt_cwd(h: u64, path: &[u8]) {
+    let old = OWN_CWD.swap(h, Ordering::Relaxed);
+    let mut t = TABLE.lock();
+    t.cwd = Some(pathres::parse_abs(path));
+    t.cwd_handle = Some(h);
+    drop(t);
+    if old != 0 {
+        rt::sys::handle_close(old);
     }
 }
 
@@ -1684,63 +1741,10 @@ pub fn dir_entries(path: &[u8]) -> Result<Vec<DirEntryInfo>, c_int> {
     }
 }
 
-/// What a started program gets for its standard stream `fd` (spawn, `spawn.rs`): a handle, and the marker to put in its environment
-/// (`STDIN`, `STDOUT` or `STDERR`): `tty` for the terminal the program was started on, `file:<mode>:<offset>` for a file (the
-/// program gets a connection of its own to it: mode bit 1 readable, 2 writable, 3 append), nothing for a socket. A file that is
-/// shared this way is written at its end from then on, by both sides: a writer's position is not shared, and an append is.
-///
-/// A file with a stream (STR9) gets, besides its connection, a duplicate of **the same stream** (the third of the answer, 0 for none): the offset and the append mode are
-/// then shared for real, so the file is not made an append file for it and the marker's offset is 0 (the mode says what the program may do, the stream's flags how it writes).
-pub fn stdio_for_child(fd: c_int) -> Option<(u64, Option<alloc::string::String>, u64)> {
-    match lookup(fd)? {
-        Entry::Stream(s) => {
-            let d = rt::sys::handle_duplicate(s.h, rights_for_child(s.h, s.kind));
-            if d.status != 0 {
-                return None;
-            }
-            Some((
-                d.a1 as u64,
-                s.tty.then(|| alloc::string::String::from("tty")),
-                0,
-            ))
-        }
-        Entry::File(f) if f.stream != 0 => {
-            let c = conn(f.ch).clone_conn_bare(f.rights()).ok()?;
-            // (the clone is the connection only, with no stream made for it; the child is given this file's stream, whose offset it shares)
-            let d = rt::sys::handle_duplicate(f.stream, Rights::SAME.0);
-            if d.status != 0 {
-                rt::sys::handle_close(c.ch);
-                return None;
-            }
-            let mode = u8::from(f.readable) << 1 | u8::from(f.writable) << 2;
-            Some((c.ch, Some(alloc::format!("file:{mode}:0")), d.a1 as u64))
-        }
-        Entry::File(f) => {
-            let c = conn(f.ch).clone_conn_bare(f.rights()).ok()?;
-            let mode =
-                u8::from(f.readable) << 1 | u8::from(f.writable) << 2 | u8::from(f.writable) << 3;
-            if f.writable {
-                f.set_append();
-            }
-            let off = f.with_pos(|p| *p);
-            Some((c.ch, Some(alloc::format!("file:{mode}:{off}")), 0))
-        }
-        _ => None,
-    }
-}
-
-/// Which of descriptors 0 to 2 a program started now inherits: those open with the close-on-exec bit clear ([`fdtable::Table::for_exec`]).
-/// A standard stream that is not passed is, to the program, a closed one (an input at its end, an output nobody reads).
-pub fn exec_std() -> [bool; 3] {
-    let t = FDS.lock();
-    // (three slots, whatever the table's size; this is `Table::for_exec` restricted to 0 to 2)
-    [0, 1, 2].map(|i| t.cloexec(i) == Some(false))
-}
-
 /// `exec` has started the program and waits for it: this process lets go of everything it held but what the wait needs (the
 /// program's process handle and the signal channel are not descriptors). Every descriptor is closed (what is closed last by this
 /// goes as a close does it, the last descriptor of a description ending it: a pipe's reader hears the end, a socket ends its
-/// connection and an epoll set its port), the standard streams' handles included, and the connection to the network stack is
+/// connection and an epoll set its port), the standard streams included, and the connection to the network stack is
 /// given up. Called only once the shell has answered that the program started, and never in a `vfork` child, which is its parent.
 pub fn release_for_exec() {
     // (the table is taken whole under the lock, which is O(1); what its entries do as they go, they do with no lock held)
@@ -1749,23 +1753,7 @@ pub fn release_for_exec() {
         let t: &mut Table<Entry> = &mut g;
         core::mem::take(t)
     };
-    // (a standard stream's handle came with the program, `owned` is false: the entry's drop leaves it, and nothing but this closes it)
-    let mut given: Vec<u64> = old
-        .iter()
-        .filter_map(|(_, e)| match e {
-            Entry::Stream(s) if !s.owned => Some(s.h),
-            _ => None,
-        })
-        // (and the ones a `dup2` or a `close` took out of the table, which nothing else would close)
-        .chain(STD_HANDLES.iter().map(|h| h.load(Ordering::Relaxed)))
-        .filter(|&h| h != 0)
-        .collect();
-    given.sort_unstable();
-    given.dedup();
     drop(old);
-    for h in given {
-        rt::sys::handle_close(h);
-    }
     // (the streams' buffers: the memory of a program that is only waiting)
     // (only when no other thread can be inside a stream: the buffers have no lock, and a thread may go on running through the wait)
     if crate::thread::single_threaded() {
@@ -1774,25 +1762,172 @@ pub fn release_for_exec() {
     crate::socket::release_for_exec();
 }
 
-/// A started program's standard stream that is a file: replace the socket entry `init_std` made.
-///
-/// `stream` is the stream the starter gave with it (STR9; 0 for none): the offset and the append mode are its.
-pub fn init_file_std(fd: c_int, handle: u64, mode: u8, off: u64, stream: u64) {
-    let Some(slot) = usize::try_from(fd).ok().filter(|&i| i < 3) else {
-        return;
-    };
-    // (the file's description owns the handle now)
-    STD_HANDLES[slot].store(0, Ordering::Relaxed);
-    let file = File::new(
-        handle,
-        None,
-        off,
-        mode & 8 != 0,
-        mode & 2 != 0,
-        mode & 4 != 0,
-        stream,
-    );
-    install_at(slot, Entry::File(Arc::new(file)));
+/// What a program started now is given (DSC2): the descriptors that cross (every open one not marked close-on-exec, each with its number), and the
+/// working directory, as the handle of a duplicate of its connection (this owns it until the bundle takes it) and its path.
+pub(crate) struct Passing {
+    /// Files with no stream that the bundle shares by appending: the start sets append on them once it has succeeded (a refused start changes nothing).
+    pub(crate) appends: Vec<Arc<File>>,
+    pub(crate) entries: Vec<(usize, Entry)>,
+    pub(crate) cwd: Option<(Vec<u8>, u64)>,
+}
+
+impl Drop for Passing {
+    fn drop(&mut self) {
+        if let Some((_, h)) = self.cwd.take() {
+            rt::sys::handle_close(h);
+        }
+    }
+}
+
+/// The table a started program's descriptors are made in: a copy of the caller's (every descriptor, whatever its close-on-exec bit: a file action may name one),
+/// which `posix_spawn`'s file actions change in order. The caller's own is not touched, so an action that fails fails the call with nothing done. What
+/// then crosses is what is open with its bit clear ([`Spawned::passing`]), as at an `exec`.
+pub(crate) struct Spawned {
+    t: Table<Entry>,
+    /// A working directory a `chdir` action made: its path and connection (closed with this). `None`: the caller's own.
+    cwd: Option<(pathres::Comps, u64)>,
+    /// The names the actions resolve against: the caller's table, with the directory of the last `addchdir_np` as its cwd (as the child would have it).
+    names: pathres::Table,
+}
+
+impl Drop for Spawned {
+    fn drop(&mut self) {
+        if let Some((_, h)) = self.cwd.take() {
+            rt::sys::handle_close(h);
+        }
+    }
+}
+
+impl Spawned {
+    /// A copy of the table the calling thread sees (a `vfork` child's, in one).
+    pub(crate) fn of_table() -> Result<Spawned, c_int> {
+        let t = {
+            let g = FDS.lock();
+            let tb: &Table<Entry> = &g;
+            tb.duplicate()
+        };
+        let names = TABLE.lock().clone();
+        Ok(Spawned {
+            t: t.map_err(table_errno)?,
+            cwd: None,
+            names,
+        })
+    }
+
+    /// `adddup2(from, to)`: `to` is the same description as `from`, open for the program. `to == from` keeps `from` open for the program even if it was close-on-exec.
+    pub(crate) fn dup2(&mut self, from: c_int, to: c_int) -> Result<(), c_int> {
+        let (Ok(from), Ok(to)) = (usize::try_from(from), usize::try_from(to)) else {
+            return Err(9);
+        };
+        let Some(e) = self.t.get(from).cloned() else {
+            return Err(9);
+        };
+        if from == to {
+            self.t.set_cloexec(to, false);
+            return Ok(());
+        }
+        match self.t.replace_cx(to, limit(), e, false) {
+            Ok(old) => {
+                drop(old);
+                Ok(())
+            }
+            Err((why, e)) => {
+                drop(e);
+                Err(table_errno(why))
+            }
+        }
+    }
+
+    /// `addclose(fd)`: `fd` is not open for the program. A descriptor that is not open is no error below the soft limit (glibc and musl ignore the failed
+    /// close); a negative one or one at or above the limit is `EBADF`.
+    pub(crate) fn close(&mut self, fd: c_int) -> Result<(), c_int> {
+        let Ok(i) = usize::try_from(fd) else {
+            return Err(9);
+        };
+        match self.t.take(i) {
+            Some(e) => {
+                drop(e);
+                Ok(())
+            }
+            None if i < limit() => Ok(()),
+            None => Err(9),
+        }
+    }
+
+    /// `addopen(fd, path, flags, mode)`: the file opened at `path` is descriptor `fd` for the program (what is there is closed). `O_CLOEXEC` in `flags` leaves it
+    /// closed at the start.
+    pub(crate) fn open(&mut self, fd: c_int, path: &[u8], flags: c_int) -> Result<(), c_int> {
+        let Ok(to) = usize::try_from(fd) else {
+            return Err(9);
+        };
+        let e = open_entry(Some(&self.names), path, flags)?;
+        match self.t.replace_cx(to, limit(), e, flags & O_CLOEXEC != 0) {
+            Ok(old) => {
+                drop(old);
+                Ok(())
+            }
+            Err((why, e)) => {
+                drop(e);
+                Err(table_errno(why))
+            }
+        }
+    }
+
+    /// `addchdir_np(path)`: the program's working directory is `path` (opened now, from the caller's own, as `chdir` would).
+    pub(crate) fn chdir(&mut self, path: &[u8]) -> Result<(), c_int> {
+        if path.len() >= pathres::PATH_MAX {
+            return Err(ENAMETOOLONG);
+        }
+        let (fs, abs) = open_cwd(Some(&self.names), path).map_err(errno_of)?;
+        self.names.cwd = Some(abs.clone());
+        self.names.cwd_handle = Some(fs.ch);
+        if let Some((_, old)) = self.cwd.replace((abs, fs.ch)) {
+            rt::sys::handle_close(old);
+        }
+        Ok(())
+    }
+
+    /// What crosses to the program: the descriptors open with the close-on-exec bit clear, and the working directory (a duplicate of its connection).
+    pub(crate) fn passing(&self) -> Result<Passing, c_int> {
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(self.t.len())
+            .map_err(|_| 12 as c_int)?;
+        entries.extend(self.t.for_exec().map(|(i, e)| (i, e.clone())));
+        let mut p = Passing {
+            appends: Vec::new(),
+            entries,
+            cwd: None,
+        };
+        let own = self.cwd.as_ref().map(|(c, h)| (c.clone(), *h));
+        let (comps, h) = match own {
+            Some((c, h)) => (Some(c), Some(h)),
+            None => {
+                let t = TABLE.lock();
+                // (duplicated under the lock: `chdir` closes the old connection only after it has put the new one here)
+                let h = t.cwd_handle;
+                let c = t.cwd.clone();
+                let d = h.map(|h| rt::sys::handle_duplicate(h, Rights::SAME.0));
+                drop(t);
+                if let (Some(c), Some(d)) = (c, d) {
+                    // (no connection to give is a refused start, as for any other descriptor)
+                    if d.status != 0 {
+                        return Err(12);
+                    }
+                    p.cwd = Some((pathres::join_abs(&c), d.a1 as u64));
+                }
+                return Ok(p);
+            }
+        };
+        if let (Some(c), Some(h)) = (comps, h) {
+            let d = rt::sys::handle_duplicate(h, Rights::SAME.0);
+            if d.status != 0 {
+                return Err(12);
+            }
+            p.cwd = Some((pathres::join_abs(&c), d.a1 as u64));
+        }
+        Ok(p)
+    }
 }
 
 /// `pipe`: a connected pair of stream sockets; `fds[0]` is the end to read and `fds[1]` the end to write (the kernel's sockets are
@@ -1815,7 +1950,7 @@ pub unsafe extern "C" fn pipe2(fds: *mut c_int, flags: c_int) -> c_int {
         fds,
         |a, b| {
             let end = |h, kind| {
-                let e = stream(h, true, false, kind, false);
+                let e = stream(h, false, kind, false);
                 if let Entry::Stream(s) = &e {
                     s.nonblock.store(nonblock, Ordering::Relaxed);
                 }

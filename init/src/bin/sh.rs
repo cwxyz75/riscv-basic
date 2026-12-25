@@ -171,14 +171,18 @@ struct Trust {
 #[derive(Clone, Copy)]
 enum Stdio {
     Streams(ProcIo),
-    /// A spawn request's three handles and the streams of the standard streams that are files (0: none), stdin, stdout, stderr (STR9).
-    Handles([u64; 3], [u64; 3]),
+    /// A spawn request's three handles, the streams of the standard streams that are files (0: none), stdin, stdout, stderr (STR9), and the descriptor
+    /// bundle (DSC2; 0: none), which the shell never opens: it is passed on as the role `Descriptors`.
+    Handles([u64; 3], [u64; 3], u64),
 }
 
 /// A spawn request's handles go away with a start that fails before it uses them.
 fn drop_stdio(stdio: Stdio) {
-    if let Stdio::Handles(h, streams) = stdio {
+    if let Stdio::Handles(h, streams, bundle) = stdio {
         close_all(&h);
+        if bundle != 0 {
+            sys::handle_close(bundle);
+        }
         close_all(
             &streams
                 .iter()
@@ -1444,6 +1448,12 @@ impl Os {
                 streams[i] = extra.next().unwrap_or(0);
             }
         }
+        // (DSC2: the bundle follows the streams: one handle the shell never opens)
+        let bundle = if req.bundle {
+            extra.next().unwrap_or(0)
+        } else {
+            0
+        };
         let root = self.chains.broker(asker).map_or(0, |b| b.root);
         // (bytes, not text: a file name given to `xargs` or `find -exec` need not be UTF-8)
         let prog: Vec<u8> = req.prog.to_vec();
@@ -1475,7 +1485,7 @@ impl Os {
             &prog,
             &argv,
             &env,
-            Stdio::Handles([hs[0], hs[1], hs[2]], streams),
+            Stdio::Handles([hs[0], hs[1], hs[2]], streams, bundle),
             Some(&mut b),
         );
         // (the broker was taken out above, so the table has room for it again; if it has not, the program's broker is closed: it can start no more)
@@ -2026,7 +2036,7 @@ impl Os {
         let trust = self.trusted.iter().position(|t| t.name == name);
         let trusted = trust.is_some_and(|t| self.trusted[t].root);
         let (stdin, stdout, stderr) = match stdio {
-            Stdio::Handles([a, b, c], _) => (a, b, c),
+            Stdio::Handles([a, b, c], _, _) => (a, b, c),
             Stdio::Streams(io) => {
                 let Some(stdin) = self.forward_stream(io.stdin, true) else {
                     sys::handle_close(vmo);
@@ -2064,11 +2074,15 @@ impl Os {
         };
         let mut forward: Vec<u64> = alloc::vec![stdin, stdout, stderr];
         // (STR9: the stream of a standard stream that is a file travels beside its connection, a role of its own)
-        let file_streams = match stdio {
-            Stdio::Handles(_, s) => s,
-            Stdio::Streams(_) => [0; 3],
+        let (file_streams, bundle) = match stdio {
+            Stdio::Handles(_, s, b) => (s, b),
+            Stdio::Streams(_) => ([0; 3], 0),
         };
         forward.extend(file_streams.iter().copied().filter(|&s| s != 0));
+        // (DSC2: the descriptor bundle goes on as the role `Descriptors`, unopened, after the streams)
+        if bundle != 0 {
+            forward.push(bundle);
+        }
         // (QDEF1: a connection or a directory the program is owed and the machine had no room to make refuses the start, as no memory or a limit; it is never
         // started without it. What is refused for another reason, a server that is not there, still leaves the mount out)
         macro_rules! refuse_room {
@@ -2092,6 +2106,9 @@ impl Os {
                     built = built && startup.push_role(role, next).is_ok();
                     next += 1;
                 }
+            }
+            if bundle != 0 {
+                built = built && startup.push_role(Role::Descriptors, next).is_ok();
             }
             if argv.is_empty() {
                 built = built && startup.push_arg(prog).is_ok();
