@@ -723,19 +723,25 @@ pub fn an_appender_whose_source_page_never_comes_stops_nobody() -> Outcome {
 
 static PRIO_DONE: AtomicU32 = AtomicU32::new(0);
 
-/// The holder: priority 5, one append of 24 MiB (one call with twenty-four iovec entries, each the same 1 MiB buffer: long enough to be seen at one hart).
+/// The holder's append: `HOLDER_IOVS` iovec entries, each the same `HOLDER_IOV_BYTES` buffer (64 MiB in all). It is long enough to be seen at one hart, and the STR14 tests
+/// sample it for as long as the caller naps (the holder runs while it does, at one hart): a host that runs the guest faster than the one the figure
+/// was set on must still find it appending at the last sample (red epic gate 51698769791: at 24 MiB the holder ended before the sample, and an ended thread reads priority 0).
+const HOLDER_IOVS: usize = 32;
+const HOLDER_IOV_BYTES: u64 = 2 << 20;
+
+/// The holder: priority 5, one append of `HOLDER_IOVS * HOLDER_IOV_BYTES`.
 extern "C" fn low_holder(_: usize) -> ! {
     let _ = sys::thread_set_sched(0, 5, 0);
     let s = APP_STREAM.load(Ordering::SeqCst);
     let buf = APP_BUF.load(Ordering::SeqCst);
-    let mut iov = [0u64; 48];
-    for i in 0..24 {
+    let mut iov = [0u64; 2 * HOLDER_IOVS];
+    for i in 0..HOLDER_IOVS {
         iov[2 * i] = buf;
-        iov[2 * i + 1] = 1 << 20;
+        iov[2 * i + 1] = HOLDER_IOV_BYTES;
     }
-    let args = [ast::ARGS_V1, iov.as_ptr() as u64, 24, 0];
+    let args = [ast::ARGS_V1, iov.as_ptr() as u64, HOLDER_IOVS as u64, 0];
     let r = sys::stream_writev(s, args.as_ptr(), 32);
-    if r.status != 0 || r.a1 != 24 << 20 {
+    if r.status != 0 || r.a1 as u64 != HOLDER_IOVS as u64 * HOLDER_IOV_BYTES {
         APP_ERR.store(1, Ordering::SeqCst);
     }
     PRIO_DONE.store(1, Ordering::SeqCst);
@@ -765,7 +771,7 @@ pub fn a_low_holder_runs_at_the_third_waiters_priority() -> Outcome {
     // (above every waiter, so that at one hart the sampling goes on while the holder runs)
     let _ = sys::thread_set_sched(0, 60, 0);
     let v = file(1, true, 0)?;
-    APP_BUF.store(buf_map(1 << 20, b'L')? as u64, Ordering::SeqCst);
+    APP_BUF.store(buf_map(HOLDER_IOV_BYTES, b'L')? as u64, Ordering::SeqCst);
     APP_ERR.store(0, Ordering::SeqCst);
     PRIO_DONE.store(0, Ordering::SeqCst);
     APP_STREAM.store(stream(v, ast::WRITE | ast::APPEND)?, Ordering::SeqCst);
@@ -857,13 +863,13 @@ fn blocked(t: u64) -> Outcome {
     Err(detail("a waiter did not block"))
 }
 
-/// The shape of both STR14 tests (D23): a holder H (5) appends 24 MiB; F (5) queues for the append hold; W (5) takes the seek hold of stream `s` with an `AT_SEEK` append and queues second
+/// The shape of both STR14 tests (D23): a holder H (5) appends 64 MiB; F (5) queues for the append hold; W (5) takes the seek hold of stream `s` with an `AT_SEEK` append and queues second
 /// for the append hold. Returns the handles (H, F, W) and the stream `s`; the caller's priority is above every one of them, so that at one hart they run only while it naps.
 fn behind_the_first() -> Result<(u64, u64, u64, u64), Detail> {
     // (above every waiter, so that at one hart the sampling goes on while the holder runs)
     let _ = sys::thread_set_sched(0, 60, 0);
     let v = file(1, true, 0)?;
-    APP_BUF.store(buf_map(1 << 20, b'L')? as u64, Ordering::SeqCst);
+    APP_BUF.store(buf_map(HOLDER_IOV_BYTES, b'L')? as u64, Ordering::SeqCst);
     APP_ERR.store(0, Ordering::SeqCst);
     PRIO_DONE.store(0, Ordering::SeqCst);
     APP_STREAM.store(stream(v, ast::WRITE | ast::APPEND)?, Ordering::SeqCst);
@@ -918,7 +924,14 @@ pub fn a_waiter_behind_the_first_raised_by_a_donation_raises_the_holder() -> Out
     wait_signal(x, sig::TERMINATED, 60_000, "X ended")?;
     let h_after = effective_of(h)?;
     let w_after = effective_of(w)?;
+    let h_done = PRIO_DONE.load(Ordering::SeqCst);
     behind_the_first_end(&[h, f, w, x])?;
+    // (a holder that has ended let F and W run on and end, and an ended thread reads 0: the samples are only worth reading while it is appending)
+    ensure_eq!(
+        h_done,
+        0,
+        "the holder was still appending at the last sample"
+    );
     ensure_eq!(w_seen, 40, "W is lent X's priority");
     ensure_eq!(
         seen,
@@ -946,7 +959,13 @@ pub fn a_waiter_behind_the_first_raised_by_thread_set_sched_raises_the_holder() 
         "thread_set_sched of W, back"
     );
     let lowered = effective_of(h)?;
+    let h_done = PRIO_DONE.load(Ordering::SeqCst);
     behind_the_first_end(&[h, f, w])?;
+    ensure_eq!(
+        h_done,
+        0,
+        "the holder was still appending at the last sample"
+    );
     ensure_eq!(
         raised,
         40,
