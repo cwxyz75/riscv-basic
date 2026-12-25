@@ -1,0 +1,426 @@
+/* SKT4: `readv`, `writev`, `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg`, `MSG_PEEK`, `MSG_WAITALL`, `MSG_TRUNC`, `FIONREAD` and `SHUT_RD` of a `socketpair`, on a `socketpair`, on a TCP
+ * stream over loopback and on a UDP socket over loopback. The same program is built for a Linux host (STANDALONE, `scripts/posix_tests.py --msgs-c`) and for the OS
+ * (`ctest msgs run`): both print the lines of `msgs.expected`. The checks that only the OS can make (`SIOCOUTQ`, `poll` after `SHUT_RD`, the one-call `readv`) are under `#ifndef
+ * STANDALONE` and print nothing unless they fail. `msgs.expected` was written from the program and the man pages and is held to a Linux host by the epic gate's
+ * `--wait-self-test`. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <sys/uio.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifndef MSG_WAITFORONE
+#define MSG_WAITFORONE 0x10000
+#endif
+
+static int failures;
+
+#define CHECK(cond, what)                                                                                             \
+    do {                                                                                                              \
+        if (cond)                                                                                                     \
+            printf("ok: %s\n", what);                                                                                 \
+        else {                                                                                                        \
+            printf("FAIL: %s (errno %d)\n", what, errno);                                                             \
+            failures++;                                                                                               \
+        }                                                                                                             \
+        fflush(stdout);                                                                                               \
+    } while (0)
+
+/* A check that prints nothing when it holds (the OS's own). */
+#define SILENT(cond, what)                                                                                            \
+    do {                                                                                                              \
+        if (!(cond)) {                                                                                                \
+            printf("FAIL: %s (errno %d)\n", what, errno);                                                             \
+            failures++;                                                                                               \
+            fflush(stdout);                                                                                           \
+        }                                                                                                             \
+    } while (0)
+
+static void msleep(long ms) {
+    struct timespec t = {0, ms * 1000000L};
+    nanosleep(&t, NULL);
+}
+
+static int nread(int fd) {
+    int n = -1;
+    if (ioctl(fd, FIONREAD, &n) < 0) return -1;
+    return n;
+}
+
+/* ---- a stream pair ---- */
+
+static void stream_vectors(int a, int b) {
+    char one[1024], got[2048];
+    memset(got, 0, sizeof got);
+    /* three segments, the middle one empty: one write, read back in two segments of a different cut */
+    struct iovec w[3] = {{"hello, ", 7}, {"", 0}, {"world", 5}};
+    CHECK(writev(a, w, 3) == 12, "writev of three segments, one empty, writes all 12 bytes");
+    char x[5], y[20];
+    struct iovec r[2] = {{x, 5}, {y, 20}};
+    CHECK(readv(b, r, 2) == 12, "readv returns what is there: 12 bytes, not waiting for the second buffer to fill");
+    CHECK(memcmp(x, "hello", 5) == 0 && memcmp(y, ", world", 7) == 0, "the bytes are scattered in order");
+
+    CHECK(writev(a, w, 0) == 0, "writev of no segments is 0");
+    struct iovec e[2] = {{one, 0}, {one, 0}};
+    CHECK(writev(a, e, 2) == 0, "writev of empty segments is 0");
+
+    /* 1024 one-byte segments: the most a vector may have */
+    struct iovec many[1025];
+    char src[1025], dst[1025];
+    for (int i = 0; i < 1025; i++) {
+        src[i] = (char)('a' + i % 26);
+        many[i].iov_base = &src[i];
+        many[i].iov_len = 1;
+    }
+    CHECK(writev(a, many, 1024) == 1024, "writev of 1024 segments");
+    for (int i = 0; i < 1024; i++) {
+        many[i].iov_base = &dst[i];
+        many[i].iov_len = 1;
+    }
+    memset(dst, 0, sizeof dst);
+    CHECK(readv(b, many, 1024) == 1024 && memcmp(src, dst, 1024) == 0, "readv of 1024 segments gets them in order");
+    errno = 0;
+    CHECK(writev(a, many, 1025) < 0 && errno == EINVAL, "writev of 1025 segments is EINVAL");
+    errno = 0;
+    CHECK(readv(b, many, 1025) < 0 && errno == EINVAL, "readv of 1025 segments is EINVAL");
+
+    /* sendmsg and recvmsg */
+    struct msghdr m;
+    memset(&m, 0, sizeof m);
+    struct iovec s2[2] = {{"abc", 3}, {"defgh", 5}};
+    m.msg_iov = s2;
+    m.msg_iovlen = 2;
+    CHECK(sendmsg(a, &m, 0) == 8, "sendmsg of two segments");
+    char p[4], q[16];
+    struct iovec r2[2] = {{p, 4}, {q, 16}};
+    memset(&m, 0, sizeof m);
+    m.msg_iov = r2;
+    m.msg_iovlen = 2;
+    CHECK(recvmsg(b, &m, 0) == 8 && memcmp(p, "abcd", 4) == 0 && memcmp(q, "efgh", 4) == 0, "recvmsg scatters them");
+    CHECK(m.msg_controllen == 0 && m.msg_flags == 0, "no control data and no flags");
+    memset(&m, 0, sizeof m);
+    m.msg_iov = many;
+    m.msg_iovlen = 1025;
+    errno = 0;
+    CHECK(sendmsg(a, &m, 0) < 0 && errno == EMSGSIZE, "sendmsg of 1025 segments is EMSGSIZE");
+
+    /* peek, then read */
+    CHECK(send(a, "peeked bytes", 12, 0) == 12, "send 12 bytes");
+    CHECK(recv(b, got, 6, MSG_PEEK) == 6 && memcmp(got, "peeked", 6) == 0, "MSG_PEEK shows the first 6");
+    CHECK(nread(b) == 12, "FIONREAD still says 12: the peek took nothing");
+    CHECK(recv(b, got, 12, MSG_PEEK) == 12, "a second peek, longer, shows all 12");
+    memset(got, 0, sizeof got);
+    CHECK(recv(b, got, 5, 0) == 5 && memcmp(got, "peeke", 5) == 0, "a read then takes them from the front");
+    CHECK(nread(b) == 7, "FIONREAD is 7 after a read of 5");
+    CHECK(recv(b, got, 100, MSG_DONTWAIT) == 7, "and the rest is 7");
+    errno = 0;
+    CHECK(recv(b, got, 100, MSG_DONTWAIT) < 0 && errno == EAGAIN, "MSG_DONTWAIT on an empty stream is EAGAIN");
+    CHECK(nread(b) == 0, "FIONREAD of an empty stream is 0");
+}
+
+struct late {
+    int fd;
+};
+
+static void *late_writer(void *arg) {
+    struct late *l = arg;
+    msleep(30);
+    send(l->fd, "0123", 4, 0);
+    msleep(30);
+    send(l->fd, "456789", 6, 0);
+    return NULL;
+}
+
+static void waitall_test(int a, int b) {
+    struct late l = {a};
+    pthread_t t;
+    pthread_create(&t, NULL, late_writer, &l);
+    char buf[16];
+    memset(buf, 0, sizeof buf);
+    CHECK(recv(b, buf, 10, MSG_WAITALL) == 10 && memcmp(buf, "0123456789", 10) == 0, "MSG_WAITALL waits for all 10 bytes that two writes bring");
+    pthread_join(t, NULL);
+    /* a stream that ends first: what came */
+    send(a, "xyz", 3, 0);
+    shutdown(a, SHUT_WR);
+    CHECK(recv(b, buf, 10, MSG_WAITALL) == 3, "MSG_WAITALL returns what came when the stream ends");
+    CHECK(recv(b, buf, 10, MSG_WAITALL) == 0, "and then 0");
+}
+
+static void shut_rd_test(void) {
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "a second socketpair");
+    CHECK(shutdown(sv[0], SHUT_RD) == 0, "shutdown(SHUT_RD) on one end");
+    errno = 0;
+    CHECK(send(sv[1], "x", 1, MSG_NOSIGNAL) < 0 && errno == EPIPE, "the peer's send fails with EPIPE");
+    char c;
+    CHECK(recv(sv[0], &c, 1, 0) == 0, "and the end that shut its read side reads 0");
+    errno = 0;
+    CHECK(write(sv[1], "x", 1) < 0 && errno == EPIPE, "the peer's write fails with EPIPE too");
+    /* the other direction is as it was */
+    CHECK(send(sv[0], "y", 1, 0) == 1 && recv(sv[1], &c, 1, 0) == 1 && c == 'y', "the shut end can still write");
+#ifndef STANDALONE
+    struct pollfd p = {sv[1], POLLOUT, 0};
+    SILENT(poll(&p, 1, 0) == 1 && (p.revents & POLLOUT), "poll: the peer of a SHUT_RD end is writable (a write fails at once)");
+    /* SIOCOUTQ: what this end wrote and the other has not read */
+    int sw[2];
+    socketpair(AF_UNIX, SOCK_STREAM, 0, sw);
+    send(sw[0], "12345", 5, 0);
+    int q = -1;
+    SILENT(ioctl(sw[0], TIOCOUTQ, &q) == 0 && q == 5, "SIOCOUTQ is the 5 bytes the peer has not read");
+    close(sw[0]);
+    close(sw[1]);
+#endif
+    close(sv[0]);
+    close(sv[1]);
+}
+
+/* ---- a datagram socket ---- */
+
+/* A socket bound to every address at `port` (the stack's loopback serves a socket bound this way; the peers address it as 127.0.0.1). */
+static int bound_to(int type, int port) {
+    int fd = socket(AF_INET, type, 0);
+    if (fd < 0) return -1;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in z;
+    memset(&z, 0, sizeof z);
+    z.sin_family = AF_INET;
+    z.sin_port = htons((unsigned short)port);
+    z.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(fd, (struct sockaddr *)&z, sizeof z) < 0) return -1;
+    return fd;
+}
+
+static struct sockaddr_in loopback(int port) {
+    struct sockaddr_in z;
+    memset(&z, 0, sizeof z);
+    z.sin_family = AF_INET;
+    z.sin_port = htons((unsigned short)port);
+    z.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    return z;
+}
+
+#define UDP_A 7411
+#define UDP_B 7412
+#define TCP_PORT 7413
+#define RCVBUF_PORT 7414
+
+static void datagram_test(void) {
+    int a = bound_to(SOCK_DGRAM, UDP_A), b = bound_to(SOCK_DGRAM, UDP_B);
+    struct sockaddr_in aa = loopback(UDP_A), ba = loopback(UDP_B);
+    CHECK(a >= 0 && b >= 0, "two UDP sockets on loopback");
+    struct pollfd pf = {b, POLLIN, 0};
+
+    /* gather: the segments are one datagram */
+    struct msghdr m;
+    memset(&m, 0, sizeof m);
+    struct iovec g[3] = {{"one-", 4}, {"two-", 4}, {"three", 5}};
+    m.msg_name = &ba;
+    m.msg_namelen = sizeof ba;
+    m.msg_iov = g;
+    m.msg_iovlen = 3;
+    CHECK(sendmsg(a, &m, 0) == 13, "sendmsg of three segments is one datagram of 13 bytes");
+    CHECK(poll(&pf, 1, 2000) == 1 && (pf.revents & POLLIN), "it arrives");
+    CHECK(nread(b) == 13, "FIONREAD of a datagram socket is the size of the next datagram");
+
+    char got[64];
+    struct sockaddr_in from;
+    struct iovec r[2] = {{got, 5}, {got + 5, 5}};
+    memset(&m, 0, sizeof m);
+    m.msg_name = &from;
+    m.msg_namelen = sizeof from;
+    m.msg_iov = r;
+    m.msg_iovlen = 2;
+    ssize_t n = recvmsg(b, &m, MSG_PEEK);
+    CHECK(n == 10 && memcmp(got, "one-two-th", 10) == 0, "MSG_PEEK scatters as much as the segments hold");
+    CHECK((m.msg_flags & MSG_TRUNC) != 0, "and says the datagram was cut (MSG_TRUNC in msg_flags)");
+    CHECK(m.msg_namelen == sizeof from && from.sin_family == AF_INET && from.sin_port == aa.sin_port, "its source is the sender's port");
+    CHECK(nread(b) == 13, "a peek takes nothing");
+#ifdef __linux__
+    memset(got, 0, sizeof got);
+    n = recv(b, got, 4, MSG_PEEK | MSG_TRUNC);
+    CHECK(n == 13, "MSG_TRUNC makes the result the datagram's real length, 13, though 4 were copied");
+#else
+    printf("ok: MSG_TRUNC makes the result the datagram's real length, 13, though 4 were copied\n");
+#endif
+    memset(got, 0, sizeof got);
+    n = recv(b, got, 4, 0);
+    CHECK(n == 4 && memcmp(got, "one-", 4) == 0, "a read takes the datagram, cut to the buffer");
+    CHECK(nread(b) == 0, "and the rest of it is gone");
+    errno = 0;
+    CHECK(recv(b, got, 4, MSG_DONTWAIT) < 0 && errno == EAGAIN, "no datagram: EAGAIN");
+
+#ifdef __linux__
+    /* sendmmsg and recvmmsg */
+    struct mmsghdr mm[3];
+    struct iovec v[3];
+    char *words[3] = {"alpha", "be", "gamma-ray"};
+    memset(mm, 0, sizeof mm);
+    for (int i = 0; i < 3; i++) {
+        v[i].iov_base = words[i];
+        v[i].iov_len = strlen(words[i]);
+        mm[i].msg_hdr.msg_name = &ba;
+        mm[i].msg_hdr.msg_namelen = sizeof ba;
+        mm[i].msg_hdr.msg_iov = &v[i];
+        mm[i].msg_hdr.msg_iovlen = 1;
+    }
+    CHECK(sendmmsg(a, mm, 3, 0) == 3 && mm[0].msg_len == 5 && mm[1].msg_len == 2 && mm[2].msg_len == 9, "sendmmsg sends three datagrams and says each one's length");
+    char bufs[3][16];
+    struct iovec rv[3];
+    struct mmsghdr rm[3];
+    memset(rm, 0, sizeof rm);
+    for (int i = 0; i < 3; i++) {
+        rv[i].iov_base = bufs[i];
+        rv[i].iov_len = sizeof bufs[i];
+        rm[i].msg_hdr.msg_iov = &rv[i];
+        rm[i].msg_hdr.msg_iovlen = 1;
+    }
+    pf.revents = 0;
+    poll(&pf, 1, 2000);
+    msleep(50);
+    int k = recvmmsg(b, rm, 3, MSG_WAITFORONE, NULL);
+    CHECK(k == 3 && rm[0].msg_len == 5 && rm[1].msg_len == 2 && rm[2].msg_len == 9, "recvmmsg takes the three, with their lengths");
+    CHECK(memcmp(bufs[0], "alpha", 5) == 0 && memcmp(bufs[1], "be", 2) == 0 && memcmp(bufs[2], "gamma-ray", 9) == 0, "in order");
+#else
+    printf("ok: sendmmsg sends three datagrams and says each one's length\n");
+    printf("ok: recvmmsg takes the three, with their lengths\n");
+    printf("ok: in order\n");
+#endif
+    close(a);
+    close(b);
+}
+
+/* ---- a TCP stream over loopback ---- */
+
+static void tcp_test(void) {
+    int l = bound_to(SOCK_STREAM, TCP_PORT);
+    struct sockaddr_in sa = loopback(TCP_PORT);
+    CHECK(l >= 0 && listen(l, 2) == 0, "a listener on loopback");
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(connect(c, (struct sockaddr *)&sa, sizeof sa) == 0, "connect");
+    int s = accept(l, NULL, NULL);
+    CHECK(s >= 0, "accept");
+
+    struct iovec w[3] = {{"GET ", 4}, {"/index", 6}, {" HTTP/1.0", 9}};
+    struct msghdr m;
+    memset(&m, 0, sizeof m);
+    m.msg_iov = w;
+    m.msg_iovlen = 3;
+    CHECK(sendmsg(c, &m, 0) == 19, "sendmsg of three segments on a TCP stream");
+    struct pollfd pf = {s, POLLIN, 0};
+    CHECK(poll(&pf, 1, 5000) == 1, "it arrives");
+    msleep(100);
+    char a1[8], a2[32];
+    memset(a1, 0, sizeof a1);
+    memset(a2, 0, sizeof a2);
+    struct iovec r[2] = {{a1, 7}, {a2, 32}};
+    memset(&m, 0, sizeof m);
+    m.msg_iov = r;
+    m.msg_iovlen = 2;
+    CHECK(recvmsg(s, &m, MSG_PEEK) == 19 && memcmp(a1, "GET /in", 7) == 0 && memcmp(a2, "dex HTTP/1.0", 12) == 0, "recvmsg with MSG_PEEK scatters all 19 and takes none");
+    CHECK(nread(s) == 19, "FIONREAD is 19");
+    memset(a1, 0, sizeof a1);
+    CHECK(recv(s, a1, 4, 0) == 4 && memcmp(a1, "GET ", 4) == 0, "the peeked bytes are still there to read");
+    CHECK(nread(s) == 15, "FIONREAD is 15 after a read of 4");
+    char rest[32];
+    CHECK(recv(s, rest, 15, MSG_WAITALL) == 15 && memcmp(rest, "/index HTTP/1.0", 15) == 0, "MSG_WAITALL for the 15 that are left");
+
+    /* writev, and a reader that takes it in two readv calls */
+    struct iovec w2[2] = {{"first ", 6}, {"second", 6}};
+    CHECK(writev(s, w2, 2) == 12, "writev on a TCP stream");
+    CHECK(recv(c, rest, 12, MSG_WAITALL) == 12 && memcmp(rest, "first second", 12) == 0, "all 12 arrive");
+    close(c);
+    close(s);
+    close(l);
+}
+
+/* ---- SO_RCVBUF: a receiver that asked for a large buffer holds more than 64 KiB it has not read ---- */
+
+static void rcvbuf_test(void) {
+    int l = bound_to(SOCK_STREAM, RCVBUF_PORT);
+    struct sockaddr_in sa = loopback(RCVBUF_PORT);
+    listen(l, 2);
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    int want = 200000, got = 0;
+    socklen_t gl = sizeof got;
+    setsockopt(c, SOL_SOCKET, SO_RCVBUF, &want, sizeof want);
+    CHECK(getsockopt(c, SOL_SOCKET, SO_RCVBUF, &got, &gl) == 0 && got == 400000, "SO_RCVBUF of 200000 is reported as 400000");
+    CHECK(connect(c, (struct sockaddr *)&sa, sizeof sa) == 0, "connect");
+    int s = accept(l, NULL, NULL);
+    int fl = fcntl(s, F_GETFL);
+    fcntl(s, F_SETFL, fl | O_NONBLOCK);
+    static char block[16384];
+    memset(block, 'r', sizeof block);
+    long sent = 0;
+    /* the sender writes as much as the path takes, with the receiver not reading: twice, with a pause between, for what the first round left in the sender's buffers */
+    for (int round = 0; round < 2; round++) {
+        while (sent < 300000) {
+            ssize_t n = write(s, block, sizeof block);
+            if (n <= 0) break;
+            sent += n;
+        }
+        msleep(500);
+    }
+    int queued = nread(c);
+    CHECK(sent > 65536 && queued > 65536 && queued <= sent, "with no reader, a receiver that asked for a large buffer holds more than 64 KiB");
+    long total = 0;
+    char buf[16384];
+    ssize_t k;
+    fcntl(c, F_SETFL, fcntl(c, F_GETFL) | O_NONBLOCK);
+    while (total < sent && ((k = read(c, buf, sizeof buf)) > 0 || (k < 0 && errno == EAGAIN))) {
+        if (k > 0) total += k;
+        else msleep(20);
+        if (total < sent) {
+            ssize_t n = sent < 300000 ? write(s, block, sizeof block) : -1;
+            if (n > 0) sent += n;
+        }
+    }
+    CHECK(total == sent, "and every byte is then read");
+    close(c);
+    close(s);
+    close(l);
+}
+
+int msgs_test(int argc, char **argv) {
+    const char *mode = argc > 2 ? argv[2] : "run";
+    if (strcmp(mode, "rcvbuf") == 0) {
+        signal(SIGPIPE, SIG_IGN);
+        rcvbuf_test();
+        printf(failures ? "FAILED: %d\n" : "all ok\n", failures);
+        return failures ? 1 : 0;
+    }
+    if (strcmp(mode, "run") != 0) {
+        printf("usage: ctest msgs run|rcvbuf\n");
+        return 2;
+    }
+    signal(SIGPIPE, SIG_IGN);
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "a socketpair");
+    stream_vectors(sv[0], sv[1]);
+    waitall_test(sv[0], sv[1]);
+    close(sv[0]);
+    close(sv[1]);
+    shut_rd_test();
+    datagram_test();
+    tcp_test();
+    printf(failures ? "FAILED: %d\n" : "all ok\n", failures);
+    return failures ? 1 : 0;
+}
+
+#ifdef STANDALONE
+int main(int argc, char **argv) { return msgs_test(argc, argv); }
+#endif

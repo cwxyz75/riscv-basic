@@ -25,6 +25,9 @@ every case with `main` renamed, runs it, and prints the transcript the OS's `cte
     posix_tests.py --shareflags-c     print the host's transcript of `libc/tests/c/shareflags.c` (`ctest shareflags run`, DSC3; a Linux host's)
     posix_tests.py --pidfd-c          print the host's transcript of `libc/tests/c/pidfd.c` (`ctest pidfd run`, DSC5; a Linux host's: macOS has no `pidfd_open`)
     posix_tests.py --memfd-c          print the host's transcript of `libc/tests/c/memfd.c` (`ctest memfd run`, DSC5; a Linux host's: macOS has no `memfd_create`)
+    posix_tests.py --msgs-c           print the host's transcript of `libc/tests/c/msgs.c` (`ctest msgs run`, SKT4; a Linux host's: `msgs.expected`)
+    posix_tests.py --msgs-rcvbuf-c    print the host's transcript of `ctest msgs rcvbuf` (SO_RCVBUF holds more than 64 KiB; `msgs_rcvbuf.expected`)
+    posix_tests.py --pipes-c          print the host's transcript of `libc/tests/c/pipes.c` (`ctest pipes run`, SKT4; a Linux host's: `pipes.expected`)
     posix_tests.py --cloexec-c        print the host's transcript of `libc/tests/c/cloexec.c` (`ctest cloexec flags`, DSC1; a Linux host's)
     posix_tests.py --wait-self-test   (the epic gate, job `host (rest, 2)`) run the programs of the waiting calls on a Linux host and require their committed transcripts
     posix_tests.py --args-c           print the host's transcript of `libc/tests/c/args.c` (`ctest args`, a Linux host's: `args.expected`; `--args-env-c`: `args_env.expected`)
@@ -340,6 +343,10 @@ def wait_self_test():
     # DSC5: pidfd_open, waitid and memfd with its seals (Linux is the oracle; the transcripts were written without a Linux host and this is where they meet one)
     wait_c_expected("pidfd", "run")
     wait_c_expected("memfd", "run")
+    # SKT4: vectors, messages, peek, FIONREAD and SHUT_RD of a socketpair, UDP and TCP over loopback; pipes (atomic writes, F_SETPIPE_SZ). Linux is the oracle
+    wait_c_expected("msgs", "run")
+    wait_c_expected("msgs", "msgs", "rcvbuf", expected="msgs_rcvbuf.expected")
+    wait_c_expected("pipes", "run")
     wait_c_expected("limits")
     # STR13: the locks program on the host is the oracle of the OS's locks: it must pass there
     host_locks_c_transcript()
@@ -501,6 +508,12 @@ if __name__ == "__main__":
         print("\n".join(host_wait_c_transcript("args", "args")))
     elif "--args-env-c" in sys.argv:
         print("\n".join(host_wait_c_transcript("args", "args", "env")))
+    elif "--msgs-c" in sys.argv:
+        print("\n".join(host_wait_c_transcript("msgs", "run")))
+    elif "--msgs-rcvbuf-c" in sys.argv:
+        print("\n".join(host_wait_c_transcript("msgs", "msgs", "rcvbuf")))
+    elif "--pipes-c" in sys.argv:
+        print("\n".join(host_wait_c_transcript("pipes", "run")))
     elif "--paths-c" in sys.argv:
         print("\n".join(host_wait_c_transcript("paths", "paths")))
     elif "--limits-c" in sys.argv:

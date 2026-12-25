@@ -274,6 +274,7 @@ fn the_watched_signals_are_neither_too_many_nor_too_few() {
         s::PEER_CLOSED,
         s::WRITE_CLOSED,
         s::TERMINATED,
+        sockshim::PEER_SHUT_RD,
     ];
     for kind in kinds {
         for a in 0..1 << asks.len() {
@@ -536,4 +537,29 @@ fn a_streams_watched_signals_are_neither_too_many_nor_too_few() {
         }
     }
     assert!(pairs > 1000, "the table was walked: {pairs}");
+}
+
+/// SKT4 (OD401 (2)): a `socketpair` end whose peer shut its read side is writable (a write does not wait: it fails with `EPIPE`), and the bit is one of the signals to watch.
+#[test]
+fn a_pair_end_whose_peer_shut_its_read_side_reports_pollout() {
+    let l = Local::default();
+    assert_eq!(
+        events(Kind::Duplex, 0, l) & POLLOUT,
+        0,
+        "no room, no shut: not writable"
+    );
+    assert_ne!(events(Kind::Duplex, sockshim::PEER_SHUT_RD, l) & POLLOUT, 0);
+    assert_ne!(
+        signals_to_watch(Kind::Duplex, POLLOUT, l) & sockshim::PEER_SHUT_RD,
+        0
+    );
+    assert_eq!(
+        signals_to_watch(Kind::Duplex, POLLIN, l) & sockshim::PEER_SHUT_RD,
+        0
+    );
+    // (a pipe's end has no such bit)
+    assert_eq!(
+        events(Kind::PipeWrite, sockshim::PEER_SHUT_RD, l) & POLLOUT,
+        0
+    );
 }

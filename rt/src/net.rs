@@ -430,6 +430,52 @@ impl Udp {
         }
     }
 
+    /// The next datagram without taking it (`MSG_PEEK`, `MSG_TRUNC`'s size, `FIONREAD`; IPK3's channel peek): `WouldBlock` if none is queued. A notice at the front is taken
+    /// (it is not a datagram), as `try_recv` takes it.
+    pub fn try_peek(&self) -> Result<Datagram, NetError> {
+        loop {
+            let closed = peer_closed(self.ch);
+            let mut buf: FVec<u8> = FVec::try_with_capacity(2048)?;
+            buf.try_resize(2048, 0)?;
+            let r = {
+                let _one = self.reading.lock();
+                sys::channel_peek(self.ch, buf.as_mut_ptr(), buf.len())
+            };
+            if r.status == Status::ShouldWait.code() {
+                return Err(if closed {
+                    NetError::Closed
+                } else {
+                    NetError::WouldBlock
+                });
+            }
+            if r.status != 0 {
+                return Err(NetError::Closed);
+            }
+            buf.truncate(r.a1.min(2048));
+            match pn::decode_ep_event(&buf) {
+                Some(EpEvent::Recv {
+                    dropped,
+                    src,
+                    port,
+                    payload,
+                }) => {
+                    return Ok(Datagram {
+                        src,
+                        port,
+                        payload: FVec::try_from_slice(payload)?,
+                        dropped,
+                    })
+                }
+                Some(EpEvent::Notice { .. }) => {
+                    // (a notice is not a datagram: take it, as a receive does, and look at the next)
+                    let _one = self.reading.lock();
+                    let _ = try_event(self.ch)?;
+                }
+                _ => return Err(NetError::Garbled),
+            }
+        }
+    }
+
     pub fn channel(&self) -> u64 {
         self.ch
     }
@@ -977,6 +1023,44 @@ impl Stream {
             // (the bit was set before the end of the stream, so it is seen with it: no wait, and no notice that another holder read first)
             Some(Status::PeerClosed) => self.end_of_stream(),
             _ => Err(NetError::Sys(r.status)),
+        }
+    }
+
+    /// `try_read` into a vector (`socket_readv`, IPK3): the bytes are scattered over `iov` (`(address, length)` pairs, at most `SOCKET_IO_MAX` bytes in all). With `peek` they are
+    /// copied and not taken (`MSG_PEEK`). The answers are `try_read`'s.
+    pub fn try_readv(&self, iov: &[[u64; 2]], peek: bool) -> Result<usize, NetError> {
+        let flags = if peek {
+            abi::socket_read_flags::PEEK
+        } else {
+            0
+        };
+        let r = sys::socket_xferv(self.sock, false, iov, flags);
+        match r.status() {
+            Some(Status::Ok) => Ok(r.a1),
+            Some(Status::ShouldWait) => Err(NetError::WouldBlock),
+            Some(Status::PeerClosed) => self.end_of_stream(),
+            _ => Err(NetError::Sys(r.status)),
+        }
+    }
+
+    /// `try_write` from a vector (`socket_writev`, IPK3): what fits of the gathered segments (at most `SOCKET_IO_MAX` bytes in all). The answers are `try_write`'s.
+    pub fn try_writev(&self, iov: &[[u64; 2]]) -> Result<usize, NetError> {
+        let w = sys::socket_xferv(self.sock, true, iov, 0);
+        match w.status() {
+            Some(Status::Ok) if w.a1 > 0 => Ok(w.a1),
+            Some(Status::Ok) | Some(Status::ShouldWait) => Err(NetError::WouldBlock),
+            Some(Status::PeerClosed) => Err(NetError::Stack(pn::status::CONN_RESET)),
+            _ => Err(NetError::Sys(w.status)),
+        }
+    }
+
+    /// The capacity of this end's inbound queue (`socket_set_capacity`, IPK2): what the stack may queue for the program before it reads. The stack never grows it itself (OD442).
+    pub fn set_capacity(&self, bytes: u64) -> Result<(), NetError> {
+        let r = sys::socket_set_capacity(self.sock, bytes);
+        if r.status == 0 {
+            Ok(())
+        } else {
+            Err(NetError::Sys(r.status))
         }
     }
 
