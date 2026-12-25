@@ -1482,12 +1482,22 @@ pub unsafe extern "C" fn fnmatch(
 /// `dup2`: `to` shares `from`'s open file description.
 #[no_mangle]
 pub extern "C" fn dup2(from: c_int, to: c_int) -> c_int {
-    crate::fd::dup_to(from, to)
+    crate::fd::dup_to(from, to, false, false)
+}
+
+/// `dup3`: `dup2` with `O_CLOEXEC` for the new descriptor, and `EINVAL` for the same number twice or any other flag.
+#[no_mangle]
+pub extern "C" fn dup3(from: c_int, to: c_int, flags: c_int) -> c_int {
+    if flags & !crate::fd::O_CLOEXEC != 0 {
+        crate::errno::set(22);
+        return -1;
+    }
+    crate::fd::dup_to(from, to, flags & crate::fd::O_CLOEXEC != 0, true)
 }
 
 #[no_mangle]
 pub extern "C" fn dup(fd: c_int) -> c_int {
-    crate::fd::dup_from(fd, 0)
+    crate::fd::dup_from(fd, 0, false)
 }
 
 #[no_mangle]
@@ -2045,11 +2055,16 @@ unsafe fn temp_fill(tmpl: *mut c_char) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn mkstemp(tmpl: *mut c_char) -> c_int {
+    mkostemp_flags(tmpl, 0)
+}
+
+/// `mkstemp` with `flags` (`mkostemp`'s) added to the file's open flags.
+pub(crate) unsafe fn mkostemp_flags(tmpl: *mut c_char, flags: c_int) -> c_int {
     for _ in 0..100 {
         if !temp_fill(tmpl) {
             return -1;
         }
-        let fd = open(tmpl, 2 | 0x40 | 0x80, 0o600);
+        let fd = open(tmpl, 2 | 0x40 | 0x80 | flags, 0o600);
         if fd >= 0 || *crate::errno::__errno_location() != 17 {
             return fd;
         }

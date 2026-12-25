@@ -428,8 +428,9 @@ unsafe fn read_signals(s: &SignalSet, out: *mut u8, n: usize, nonblock: bool) ->
     }
 }
 
-fn install(f: Arc<Special>) -> c_int {
-    crate::fd::install(crate::fd::Entry::Special(f)).unwrap_or_else(|e| fail(e) as c_int)
+fn install(f: Arc<Special>, flags: c_int) -> c_int {
+    crate::fd::install_cx(crate::fd::Entry::Special(f), flags & O_CLOEXEC != 0)
+        .unwrap_or_else(|e| fail(e) as c_int)
 }
 
 fn special(fd: c_int) -> Result<Arc<Special>, c_int> {
@@ -464,7 +465,7 @@ pub extern "C" fn eventfd(initval: u32, flags: c_int) -> c_int {
     };
     c.page().value.store(u64::from(initval), Ordering::SeqCst);
     evcount::sync(&c);
-    install(Special::new(Kind::Event(c), flags & O_NONBLOCK != 0))
+    install(Special::new(Kind::Event(c), flags & O_NONBLOCK != 0), flags)
 }
 
 #[no_mangle]
@@ -566,10 +567,10 @@ pub extern "C" fn timerfd_create(clockid: c_int, flags: c_int) -> c_int {
     if t.status != 0 {
         return fail(ENOMEM) as c_int;
     }
-    install(Special::new(
-        Kind::Timer(t.a1 as u64),
-        flags & O_NONBLOCK != 0,
-    ))
+    install(
+        Special::new(Kind::Timer(t.a1 as u64), flags & O_NONBLOCK != 0),
+        flags,
+    )
 }
 
 #[no_mangle]
@@ -660,5 +661,5 @@ pub unsafe extern "C" fn signalfd(fd: c_int, mask: *const u64, flags: c_int) -> 
     });
     crate::sig::watch_signals(set.clone());
     let f = Special::new(Kind::Signal(set), flags & O_NONBLOCK != 0);
-    install(f)
+    install(f, flags)
 }

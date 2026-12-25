@@ -852,6 +852,8 @@ int fdkinds_test(int argc, char **argv);
 #define RUN_FDKINDS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "fdkinds") == 0)
 int paths_test(int argc, char **argv);
 #define RUN_PATHS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "paths") == 0)
+int cloexec_test(int argc, char **argv);
+#define RUN_CLOEXEC(argc, argv) ((argc) > 1 && strcmp((argv)[1], "cloexec") == 0)
 #else
 static int sockets_test(void) { return 0; }
 #define RUN_SOCKETS(argc, argv) 0
@@ -914,6 +916,8 @@ static int pollmany_test(int argc, char **argv) { (void)argc; (void)argv; return
 static int fdkinds_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_FDKINDS(argc, argv) 0
 static int paths_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+static int cloexec_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+#define RUN_CLOEXEC(argc, argv) 0
 #define RUN_PATHS(argc, argv) 0
 #endif
 
@@ -994,6 +998,9 @@ int main(int argc, char **argv) {
     if (RUN_EPOLL(argc, argv)) return epoll_test(argc, argv);
     if (RUN_POLLMANY(argc, argv)) return pollmany_test(argc, argv);
     if (RUN_FDKINDS(argc, argv)) return fdkinds_test(argc, argv);
+    if (RUN_CLOEXEC(argc, argv)) return cloexec_test(argc, argv);
+    /* (the suite serves a program's start with this program again: `popen` and `system` start `busybox hush -c CMD`, which here is `true`) */
+    if (argc > 1 && strcmp(argv[1], "busybox") == 0) return 0;
     if (RUN_PATHS(argc, argv)) return paths_test(argc, argv);
     atexit(tail);
     printf("argc %d\n", argc);
