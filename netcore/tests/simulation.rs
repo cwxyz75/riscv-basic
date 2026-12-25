@@ -368,8 +368,7 @@ mod lfn {
             },
         );
         let (mut da, mut db) = (Dev::default(), Dev::default());
-        let l = b.tcp_listen_with(None, 80, 16, cfg).unwrap();
-        b.tcp_post_accept(l, 1, cfg).unwrap();
+        b.tcp_listen_with(None, 80, 16, cfg).unwrap();
         let ca = a.tcp_connect([10, 0, 2, 20], 80, None, cfg, 0).unwrap();
         let mut cb: Option<ConnId> = None;
         let mut now: Instant = 0;
@@ -399,8 +398,11 @@ mod lfn {
                     }
                 }
                 for ev in b.take_tcp_events() {
-                    if let TcpEvent::Accepted { conn, .. } = ev {
-                        cb = Some(conn);
+                    // (the application takes each connection as it is queued)
+                    if let TcpEvent::Queued { listener } = ev {
+                        if let Some((conn, _, _)) = b.tcp_accept(listener, &cfg) {
+                            cb = Some(conn);
+                        }
                     }
                 }
                 a.take_tcp_events();

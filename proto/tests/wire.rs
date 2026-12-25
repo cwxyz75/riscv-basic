@@ -1116,14 +1116,9 @@ mod streams {
             ],
             [16, 17, 18, 19]
         );
-        assert_eq!(
-            [
-                pn::notice::CONNECT_FAILED,
-                pn::notice::ACCEPTED,
-                pn::notice::ACCEPT_STARVED
-            ],
-            [17, 20, 21]
-        );
+        // SKT2: the notices of posted accepts are retired, and the bit on the listener and the new status take their own numbers
+        assert_eq!(pn::LISTENER_WAITING, 1 << 24);
+        assert_eq!(pn::status::NONE_WAITING, 19);
         // SKT1: a stream's state is five user bits of the client's socket end (S9-SPEC 8.5, as amended on 2026-12-20), and the two new ops follow `Accept`
         assert_eq!(
             [
@@ -1156,19 +1151,20 @@ mod streams {
     fn retired_numbers_are_never_reused() {
         let retired = [
             pn::retired::NOTICE_CONNECTED,
+            pn::retired::NOTICE_CONNECT_FAILED,
             pn::retired::NOTICE_PEER_FIN,
             pn::retired::NOTICE_RESET,
+            pn::retired::NOTICE_ACCEPTED,
+            pn::retired::NOTICE_ACCEPT_STARVED,
+            pn::retired::NOTICE_ROOM,
+            pn::retired::NOTICE_QUEUED,
         ];
-        assert_eq!(retired, [16, 18, 19]);
+        assert_eq!(retired, [16, 17, 18, 19, 20, 21, 22, 23]);
+        assert_eq!(pn::retired::OP_CONN_INFO, 0x84);
         let live_codes = [
             pn::notice::SEND_FAILED,
             pn::notice::LINK_DOWN,
             pn::notice::LINK_UP,
-            pn::notice::CONNECT_FAILED,
-            pn::notice::ACCEPTED,
-            pn::notice::ACCEPT_STARVED,
-            pn::notice::ROOM,
-            pn::notice::QUEUED,
         ];
         for r in retired {
             assert!(!live_codes.contains(&r), "notice code {r} is retired");
@@ -1184,7 +1180,7 @@ mod streams {
             pn::ep::QUERY,
             pn::ep::WATCH_DRAIN,
         ] {
-            assert!(op != 0x84, "op {op:#x}");
+            assert!(op != pn::retired::OP_CONN_INFO, "op {op:#x}");
         }
         // a notice message with a retired code is still a well-formed `Notice` on the wire (the decoder does not know codes), and a request never has one
         for r in retired {
@@ -1219,7 +1215,7 @@ mod streams {
                     if in_mod == "notice" {
                         seen += 1;
                         assert!(
-                            ![16, 18, 19].contains(&v),
+                            !(16..=23).contains(&v),
                             "notice::{name} = {v} takes a retired number"
                         );
                     }
@@ -1230,16 +1226,7 @@ mod streams {
                 module.pop();
             }
         }
-        assert!(seen >= 8, "the scan found the notice constants ({seen})");
-        // and the retired module itself holds exactly the three
-        assert_eq!(
-            [
-                pn::retired::NOTICE_CONNECTED,
-                pn::retired::NOTICE_PEER_FIN,
-                pn::retired::NOTICE_RESET
-            ],
-            [16, 18, 19]
-        );
+        assert!(seen >= 3, "the scan found the notice constants ({seen})");
     }
 
     #[test]
@@ -1323,16 +1310,23 @@ mod streams {
                 value: 1
             })
         );
-        let a = pn::encode_accept(9, 0, 0);
-        assert_eq!(a, [19, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let a = pn::encode_accept(0, 0);
+        assert_eq!(a, [19, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(
             pn::decode_ep_request(&a),
             Some(EpRequest::Accept {
-                cookie: 9,
                 snd_buf: 0,
                 rcv_buf: 0
             })
         );
+        // the reply to it: two addresses (local, then remote)
+        let body = pn::encode_accept_reply(([10, 0, 2, 15], 80), ([10, 0, 2, 2], 51234));
+        assert_eq!(body.len(), pn::ACCEPT_REPLY_LEN);
+        assert_eq!(
+            pn::decode_accept_reply(&body),
+            Some((([10, 0, 2, 15], 80), ([10, 0, 2, 2], 51234)))
+        );
+        assert_eq!(pn::decode_accept_reply(&body[..body.len() - 1]), None);
     }
 
     #[test]
@@ -1343,13 +1337,7 @@ mod streams {
             pn::encode_set_option(1, 1),
             pn::encode_query(true),
             pn::encode_watch_drain(),
-            pn::encode_accept(1, 2, 3),
-            pn::encode_conn_info(
-                pn::notice::ACCEPTED,
-                4,
-                ([10, 0, 2, 15], 40000),
-                ([10, 0, 2, 2], 80),
-            ),
+            pn::encode_accept(2, 3),
         ];
         for m in &msgs {
             for n in 0..=m.len() {
@@ -1376,28 +1364,8 @@ mod streams {
     }
 
     #[test]
-    fn conn_info_round_trips() {
-        let b = pn::encode_conn_info(
-            pn::notice::ACCEPTED,
-            0xdead_beef,
-            ([10, 0, 2, 15], 80),
-            ([10, 0, 2, 2], 51234),
-        );
-        assert_eq!(b.len(), 24);
-        assert_eq!(
-            pn::decode_ep_event(&b),
-            Some(EpEvent::ConnInfo {
-                code: pn::notice::ACCEPTED,
-                cookie: 0xdead_beef,
-                local: ([10, 0, 2, 15], 80),
-                remote: ([10, 0, 2, 2], 51234)
-            })
-        );
-    }
-
-    #[test]
     fn notices_and_replies_with_stream_codes_decode() {
-        for code in 16..=23u16 {
+        for code in [1u16, 2, 3, 16, 17, 20] {
             let b = pn::encode_notice(code, 5, 6);
             assert_eq!(
                 pn::decode_ep_event(&b),

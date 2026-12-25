@@ -22,7 +22,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use http1::{
     content_type, parse_request, path_segments, response_head, AcceptPause, Deadlines, Method,
-    Refusal, Verdict,
+    Verdict,
 };
 use proto::file::rights;
 use rt::abi::{port_flags, signals};
@@ -392,10 +392,10 @@ impl Server {
         while self.pause.may_accept() {
             if !self.room() {
                 why = "no heap room for one more connection's rows";
-                verdict = self.pause.refused(Refusal::Local, self.conns.len());
+                verdict = self.pause.refused(self.conns.len());
                 break;
             }
-            match listener.accept(now) {
+            match listener.try_accept() {
                 Ok(s) => {
                     let id = self.next_id;
                     self.next_id += 1;
@@ -414,29 +414,20 @@ impl Server {
                     );
                     self.serve(id, now);
                 }
-                Err(NetError::TimedOut) => break,
+                // none waits (the bit is down): the port says when one does
+                Err(NetError::WouldBlock) => break,
                 Err(NetError::Closed) => return Err(6), // the stack died: the supervisor restarts us
-                // a refused post or accept: stop asking. The stack's refusal for want of its memory is followed by its `ROOM` notice on the
-                // listener when memory is back; our own (our handles, the account's quota) clears when a connection of ours ends
+                // a refused accept (the stack's pool, its heap, our account) is a plain failure of that call: stop asking until one of our connections
+                // ends, which gives back what we may have been refused for
                 Err(NetError::Stack(d)) => {
-                    // (only these two are followed by the stack's notice; any other refusal is ours to clear)
-                    let who = if d == proto::net::status::NO_BUFFERS
-                        || d == proto::net::status::NO_MEMORY
-                    {
-                        Refusal::Stack
-                    } else {
-                        Refusal::Local
-                    };
-                    if who == Refusal::Local {
-                        why = "the stack refused the accept for the account's own limit or a bad request";
-                        status = d;
-                    }
-                    verdict = self.pause.refused(who, self.conns.len());
+                    why = "the stack refused the accept (its pool or heap is full, our account's limit, or a bad request)";
+                    status = d;
+                    verdict = self.pause.refused(self.conns.len());
                 }
                 Err(NetError::Sys(e)) => {
                     why = "a channel or socket could not be made for the accept (job limit)";
                     status = e;
-                    verdict = self.pause.refused(Refusal::Local, self.conns.len());
+                    verdict = self.pause.refused(self.conns.len());
                 }
                 Err(_) => break,
             }
@@ -447,13 +438,13 @@ impl Server {
             rt::println!("httpd: refused with no connection running, and nothing can clear it: {why} (status {status})");
             return Err(7);
         }
-        // (armed while paused for the stack's refusal too: its notice that memory is back arrives on it; not for our own, which a message
-        // there does not clear)
+        // (the stack's bit on the listener's channel, which it raises while a connection waits: not while paused, when it is up for the connection
+        // that was refused)
         if !self.listener_armed && self.pause.watch_listener() {
             let r = sys::port_bind_flags(
                 self.t.port,
                 listener.channel(),
-                signals::READABLE | signals::PEER_CLOSED,
+                proto::net::LISTENER_WAITING | signals::PEER_CLOSED,
                 KEY_LISTENER,
                 port_flags::ONESHOT,
             );
@@ -553,7 +544,6 @@ pub fn app_main() -> i32 {
             if pk.key == KEY_LISTENER {
                 srv.listener_armed = false;
                 listener_fired = true;
-                srv.pause.listener_readable();
                 continue;
             }
             let (id, write) = (pk.key >> 1, pk.key & 1 == 1);
