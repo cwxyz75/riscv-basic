@@ -129,13 +129,15 @@ fn world() -> Arc<Shared> {
 }
 
 fn writer(sh: Arc<Shared>, id: u8) {
-    let mut g = sh.end.lock().unwrap();
+    // (one take of the end's lock per attempt: the other threads run between a refusal and the wait)
     loop {
+        let mut g = sh.end.lock().unwrap();
         let before = sh.taken.load(Ordering::SeqCst);
         match write_record(&mut g, id) {
             Ok(n) => {
                 assert_eq!(n, RECORD, "all or nothing");
                 sh.taken.fetch_add(1, Ordering::SeqCst);
+                drop(g);
                 sh.cv.notify_all();
                 return;
             }
@@ -144,18 +146,24 @@ fn writer(sh: Arc<Shared>, id: u8) {
                 while !g.writable() {
                     g = sh.cv.wait(g).unwrap();
                 }
-                // woken for WRITABLE: the retry is refused only if another writer took the room since this one asked
-                let mut again = write_record(&mut g, id);
-                if let Err(WriteErr::ShouldWait) = again {
-                    if sh.taken.load(Ordering::SeqCst) == before {
-                        sh.spurious.fetch_add(1, Ordering::SeqCst);
+                drop(g);
+                // woken for WRITABLE: a retry that is refused with no other record taken means the wake had no room behind it
+                let mut g = sh.end.lock().unwrap();
+                let taken = sh.taken.load(Ordering::SeqCst);
+                match write_record(&mut g, id) {
+                    Ok(n) => {
+                        assert_eq!(n, RECORD);
+                        sh.taken.fetch_add(1, Ordering::SeqCst);
+                        drop(g);
+                        sh.cv.notify_all();
+                        return;
                     }
-                } else {
-                    let n = again.as_mut().map(|n| *n).unwrap();
-                    assert_eq!(n, RECORD);
-                    sh.taken.fetch_add(1, Ordering::SeqCst);
-                    sh.cv.notify_all();
-                    return;
+                    Err(WriteErr::ShouldWait) => {
+                        if taken == before {
+                            sh.spurious.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                    Err(e) => panic!("{e:?}"),
                 }
             }
             Err(e) => panic!("{e:?}"),
@@ -168,14 +176,13 @@ fn reader(sh: Arc<Shared>) -> Vec<u8> {
     let mut out = Vec::new();
     let total = PRELOAD + 2 * RECORD;
     let mut step = 0usize;
-    let mut g = sh.end.lock().unwrap();
     while out.len() < total {
         let max = match step {
             0 => 100,
             1 => PAGE,
             _ => 3 * PAGE,
         };
-        step += 1;
+        let mut g = sh.end.lock().unwrap();
         let mut claim = Claim::new().unwrap();
         match g.claim(max, &mut claim) {
             Some(n) => {
@@ -184,11 +191,13 @@ fn reader(sh: Arc<Shared>) -> Vec<u8> {
                     out.extend_from_slice(s);
                 }
                 g.commit(&mut claim, k);
+                step += 1;
+                drop(g);
                 sh.cv.notify_all();
             }
             None => {
                 // (nothing readable yet: the writers' records are to come)
-                g = sh.cv.wait(g).unwrap();
+                let _g = sh.cv.wait(g).unwrap();
             }
         }
     }

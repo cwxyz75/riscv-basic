@@ -3438,10 +3438,8 @@ pub(super) fn finish_read_free(
         return Some(Err((e, None, None)));
     }
     let committed = commit_free(cx, d, lent);
-    match committed {
-        ksys::Committed::Done(r) => Some(r),
-        ksys::Committed::Moved => None,
-    }
+    let ksys::Committed::Done(r) = committed;
+    Some(r)
 }
 
 /// The status of a refusal in `r` (`None` for a success).

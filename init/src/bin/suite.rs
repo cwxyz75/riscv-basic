@@ -32366,6 +32366,46 @@ extern "C" fn worker_write_when_writable(arg: usize) -> ! {
     sys::thread_exit(if w.status == 0 { w.a1 as i32 } else { 2 })
 }
 
+/// IPK2: `socket_set_capacity`'s errors in order, and a write with flags it does not know.
+fn socket_set_capacity_checks_its_arguments() -> Outcome {
+    let (a, b) = socket()?;
+    let e = event()?;
+    ensure_eq!(
+        st(sys::socket_set_capacity(BAD, 1 << 20)),
+        Some(S::BadHandle),
+        "no such handle"
+    );
+    ensure_eq!(
+        st(sys::socket_set_capacity(e, 1 << 20)),
+        Some(S::WrongType),
+        "an event"
+    );
+    let write_only = ok(sys::handle_duplicate(b, Rights::WRITE.0), "duplicate")?.a1 as u64;
+    ensure_eq!(
+        st(sys::socket_set_capacity(write_only, 0)),
+        Some(S::AccessDenied),
+        "the right before the figure"
+    );
+    for bad in [0u64, 1, 4095] {
+        ensure_eq!(
+            st(sys::socket_set_capacity(b, bad)),
+            Some(S::InvalidArgs),
+            "{bad} bytes"
+        );
+    }
+    ensure_eq!(
+        st(sys::socket_set_capacity(b, 4096)),
+        Some(S::Ok),
+        "one page"
+    );
+    ensure_eq!(
+        st(sys::socket_write_flags(a, b"x".as_ptr(), 1, 1 << 40)),
+        Some(S::InvalidArgs),
+        "a flag the call does not know"
+    );
+    Ok(())
+}
+
 fn socket_syscalls() -> Outcome {
     let (a, b) = socket()?;
     let mut buf = [0u8; 16];
@@ -34584,7 +34624,7 @@ fn an_empty_socket_takes_a_write_at_a_spent_quota() -> Outcome {
         "a second pair does not fit"
     );
     let block = [3u8; 4096];
-    let atomic = u64::from(rt::abi::socket_write_flags::ATOMIC);
+    let atomic = rt::abi::socket_write_flags::ATOMIC;
     for (len, flags) in [(1usize, 0u64), (100, 0), (4096, atomic), (4096, 0)] {
         let w = sys::socket_write_flags(a, block.as_ptr(), len, flags);
         ensure_eq!(
@@ -34634,7 +34674,7 @@ const PIPE_RECORDS: u32 = 300;
 extern "C" fn pipe_writer(arg: usize) -> ! {
     let (end, id) = (PIPE_END.load(Ordering::SeqCst), arg as u8);
     let rec = [id; PIPE_RECORD];
-    let atomic = u64::from(rt::abi::socket_write_flags::ATOMIC);
+    let atomic = rt::abi::socket_write_flags::ATOMIC;
     for _ in 0..PIPE_RECORDS {
         loop {
             let w = sys::socket_write_flags(end, rec.as_ptr(), rec.len(), atomic);
@@ -73617,6 +73657,10 @@ pub fn app_main() -> i32 {
         (
             "a_write_the_server_answers_with_no_progress_is_an_io_error",
             a_write_the_server_answers_with_no_progress_is_an_io_error,
+        ),
+        (
+            "socket_set_capacity_checks_its_arguments",
+            socket_set_capacity_checks_its_arguments,
         ),
         (
             "a_write_all_refused_for_quota_fails_at_once_with_one_call",

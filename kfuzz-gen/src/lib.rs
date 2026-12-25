@@ -227,6 +227,7 @@ pub const CALLS: &[usize] = &[
     nr::SOCKET_WRITE,
     nr::SOCKET_READ,
     nr::SOCKET_SHUTDOWN,
+    nr::SOCKET_SET_CAPACITY,
     nr::EVENT_CREATE,
     nr::OBJECT_SIGNAL,
     nr::OBJECT_SIGNAL_PEER,
@@ -275,7 +276,9 @@ fn wants(n: usize) -> Option<Kind> {
         nr::CHANNEL_WRITE | nr::CHANNEL_READ | nr::CHANNEL_REPLY | nr::CHANNEL_SET_CAPACITY => {
             Kind::Channel
         }
-        nr::SOCKET_WRITE | nr::SOCKET_READ | nr::SOCKET_SHUTDOWN => Kind::Socket,
+        nr::SOCKET_WRITE | nr::SOCKET_READ | nr::SOCKET_SHUTDOWN | nr::SOCKET_SET_CAPACITY => {
+            Kind::Socket
+        }
         nr::OBJECT_SIGNAL => Kind::Event,
         nr::OBJECT_SIGNAL_PEER => Kind::Channel,
         nr::PORT_BIND | nr::PORT_REARM | nr::PORT_UNBIND | nr::PORT_QUEUE => Kind::Port,
@@ -555,9 +558,21 @@ impl Gen {
             nr::SOCKET_WRITE => {
                 let len = self.size(128);
                 let at = self.ptr(len.max(1));
-                c.args = [handle, at, len, 0, 0, 0];
+                // (the flags: none, ATOMIC, or a bit the call does not know)
+                let flags = [0, 1, 1 << 9][self.below(3) as usize];
+                c.args = [handle, at, len, flags, 0, 0];
                 c.pokes
                     .push((at, (0..len).map(|i| (i * 3) as u8).collect()));
+            }
+            nr::SOCKET_SET_CAPACITY => {
+                c.args = [
+                    handle,
+                    [0, 1, 4096, 5000, 1 << 20][self.below(5) as usize],
+                    0,
+                    0,
+                    0,
+                    0,
+                ]
             }
             nr::SOCKET_READ => {
                 let max = self.size(128);

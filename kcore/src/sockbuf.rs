@@ -1,3 +1,5 @@
+#![allow(clippy::arithmetic_side_effects)]
+// INVARIANT: every count is bounded by `MAX_PAGES` (17), `PAGE` (4,096), `SOCKET_IO_MAX` or the capacity (rounded with a saturating add); a subtraction is of a part from the whole it was taken from; the work counters are a host test's statics
 //! The data of one socket end, in pages (IPK2).
 //!
 //! What the end holds is what its *peer* wrote, in blocks of `PAGE` (4,096) bytes of the kernel heap: a queue of pages, each with the bytes in it
@@ -387,7 +389,6 @@ pub struct Committed {
 }
 
 /// The data of a socket end (see the module).
-#[derive(Debug)]
 pub struct SockBuf {
     /// The queued pages in order, by a counter that only grows (a read that takes pages out keeps their keys, and puts back what it did not use at the front).
     q: FMap<u64, Page>,
@@ -831,10 +832,7 @@ impl SockBuf {
         self.reading = false;
         // the last page given back is the reserve again when the end then holds nothing (it is not credited and not dropped)
         if self.q.is_empty() && self.reserve.is_none() && !self.claimed {
-            if let Some((_, mut pg)) = claim.pages.pop() {
-                pg.reset();
-                self.reserve = Some(pg);
-            }
+            self.take_reserve_from(claim);
         }
         let freed = claim.pages.len();
         claim.bytes = 0;
@@ -850,6 +848,15 @@ impl SockBuf {
             .lower_for(self.entries_with(0).saturating_add(FLOOR_ENTRIES));
         self.refresh();
         Committed { freed }
+    }
+
+    /// The last page of the claim becomes the reserve again (a frame of its own: KT13).
+    #[inline(never)]
+    fn take_reserve_from(&mut self, claim: &mut Claim) {
+        if let Some((_, mut pg)) = claim.pages.pop() {
+            pg.reset();
+            self.reserve = Some(pg);
+        }
     }
 
     /// The read copied nothing (a failed copy, a caller that went): every page goes back, the end as it was.

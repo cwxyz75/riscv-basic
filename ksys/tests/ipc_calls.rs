@@ -1114,7 +1114,7 @@ fn a_socket_write_flags_and_set_capacity_rows() {
     use abi::limits::{PIPE_BUF, SOCKET_IO_MAX};
     let mut w = world();
     let (x, y) = w.pair(nr::SOCKET_CREATE);
-    let atomic = u64::from(abi::socket_write_flags::ATOMIC);
+    let atomic = abi::socket_write_flags::ATOMIC;
     assert_eq!(
         w.err(
             nr::SOCKET_WRITE,

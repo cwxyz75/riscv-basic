@@ -4549,7 +4549,10 @@ pub const SOCKET_FLOOR_BYTES: u64 = SockBuf::floor_bytes();
 pub const SOCKET_END_BYTES: u64 = SOCKET_PAGE as u64 + SOCKET_FLOOR_BYTES;
 
 /// One end of a new socket, with no peer yet, charged to `job` (the room was made: a frame of its own, KT13). Its data is made by the caller before any charge.
-fn new_socket_end(reg: &mut Kobjs, q: &mut Quota, buf: SockBuf) -> ObjId {
+#[inline(never)]
+#[allow(clippy::expect_used)] // INVARIANT: `socket_create_in` filled `data` with `socket_data` (and returned on its failure) before the end is made
+fn new_socket_end(reg: &mut Kobjs, q: &mut Quota, data: &mut Vec<SockBuf>) -> ObjId {
+    let buf = data.pop().expect("the end's data was made");
     q.make(
         reg,
         KObj::Socket(SocketEnd {
@@ -4562,6 +4565,14 @@ fn new_socket_end(reg: &mut Kobjs, q: &mut Quota, buf: SockBuf) -> ObjId {
     )
 }
 
+/// The data of one end made and added to `out` (a frame of its own: KT13). NO_MEMORY: the heap has no room for the reserve or the queue's map.
+#[inline(never)]
+fn socket_data(out: &mut Vec<SockBuf>) -> Result<(), Status> {
+    // (the room was reserved by the caller: the push allocates nothing)
+    out.push(SockBuf::new().map_err(|_| Status::NoMemory)?);
+    Ok(())
+}
+
 /// A connected pair of socket endpoints with the default socket rights. Each end is made with its reserve page, charged to the maker with the object: the
 /// pair is refused at its creation (QUOTA) when the job cannot pay for them.
 #[allow(clippy::arithmetic_side_effects, clippy::expect_used)] // INVARIANT: live is below MAX_OBJECTS, so + 2 cannot overflow
@@ -4572,13 +4583,14 @@ pub fn socket_create_in(
 ) -> Result<(Handle, Handle), Status> {
     create_room(reg, table, 2)?;
     // (the heap's first, nothing charged yet: a refusal here is NO_MEMORY and leaves nothing to give back)
-    let (ba, bb) = (
-        SockBuf::new().map_err(|_| Status::NoMemory)?,
-        SockBuf::new().map_err(|_| Status::NoMemory)?,
-    );
+    // (the two ends' data waits in a list of its own: the frame stays small, KT13)
+    let mut data: Vec<SockBuf> = Vec::new();
+    data.try_reserve_exact(2).map_err(|_| Status::NoMemory)?;
+    socket_data(&mut data)?;
+    socket_data(&mut data)?;
     q.objects_with(reg, 2, SOCKET_END_BYTES, abi::deny::SOCKET)?;
-    let a = new_socket_end(reg, q, ba);
-    let b = new_socket_end(reg, q, bb);
+    let a = new_socket_end(reg, q, &mut data);
+    let b = new_socket_end(reg, q, &mut data);
     // (the two ends joined and their words settled in one take)
     reg.with_pair_settled(a, Some(b), |_, x, y| {
         if let (Some(KObj::Socket(x)), Some(KObj::Socket(y))) =
@@ -4671,42 +4683,62 @@ pub(crate) fn socket_write_flow(
         return Ok(0);
     }
     let atomic = flags & abi::socket_write_flags::ATOMIC != 0;
-    let copy_failed = HotError::Full(Full::Refused);
     if len <= SMALL {
-        let mut small: Vec<u8> = Vec::new();
-        if small.try_reserve_exact(len).is_err() {
-            // (the heap has not a slab for the bytes: the end's reserve takes them, claimed and filled with no allocation)
-            return socket_write_reserve(v, jobs, &route, (len, atomic), fill);
-        }
-        if !fill.fill(0, len, &mut small) {
-            return Err(copy_failed);
-        }
-        match socket_append(v, jobs, &route, Payload::Bytes(&small), (atomic, false)) {
-            Err(e) if e == HotError::Full(Full::SocketPage) => {
-                // (the end has no reserve free and the charge allows a page of its own: made here, before any lock, and the write again with it)
-                let mut pages = Stage::try_with_room(2).map_err(|_| Status::NoMemory)?;
-                let pg = Page::from_slice(&small).map_err(|_| Status::NoMemory)?;
-                pages.push(pg);
-                drop(small);
-                let r = socket_append(
-                    v,
-                    jobs,
-                    &route,
-                    Payload::Pages {
-                        pages: &mut pages,
-                        len,
-                        reserve: false,
-                    },
-                    (atomic, false),
-                );
-                drop(pages);
-                r
-            }
-            r => r,
-        }
+        socket_write_small(v, jobs, &route, (len, atomic), fill)
     } else {
         socket_write_pages(v, jobs, &route, (len, atomic), fill)
     }
+}
+
+/// A write of up to `SMALL` bytes: staged in the kernel's slab (a `Vec`), the end's reserve takes it when it is free; when the end has none and the charge allows a
+/// page, the call is made again with a page staged here, before any lock (a frame of its own: KT13).
+#[inline(never)]
+fn socket_write_small(
+    v: &mut View<'_, KObj>,
+    jobs: &mut dyn JobsAt,
+    route: &PairTo,
+    (len, atomic): (usize, bool),
+    fill: &mut dyn WriteFill,
+) -> Result<usize, HotError> {
+    let mut small: Vec<u8> = Vec::new();
+    if small.try_reserve_exact(len).is_err() {
+        // (the heap has not a slab for the bytes: the end's reserve takes them, claimed and filled with no allocation)
+        return socket_write_reserve(v, jobs, route, (len, atomic), fill);
+    }
+    if !fill.fill(0, len, &mut small) {
+        return Err(HotError::Full(Full::Refused));
+    }
+    match socket_append(v, jobs, route, Payload::Bytes(&small), (atomic, false)) {
+        Err(HotError::Full(Full::SocketPage)) => {
+            socket_write_one_page(v, jobs, route, (&small, atomic))
+        }
+        r => r,
+    }
+}
+
+/// The small write again with a page of its own (the end had no reserve free and the charge allows a page): made here, before any lock (a frame of its own: KT13).
+#[inline(never)]
+fn socket_write_one_page(
+    v: &mut View<'_, KObj>,
+    jobs: &mut dyn JobsAt,
+    route: &PairTo,
+    (bytes, atomic): (&[u8], bool),
+) -> Result<usize, HotError> {
+    let mut pages = Stage::try_with_room(2).map_err(|_| Status::NoMemory)?;
+    pages.push(Page::from_slice(bytes).map_err(|_| Status::NoMemory)?);
+    let r = socket_append(
+        v,
+        jobs,
+        route,
+        Payload::Pages {
+            pages: &mut pages,
+            len: bytes.len(),
+            reserve: false,
+        },
+        (atomic, false),
+    );
+    drop(pages);
+    r
 }
 
 /// The pages of a write bigger than `SMALL`: staged, one page's copy at a time, with no lock held; the heap running out stops it (a short write, or none: the
@@ -4719,46 +4751,71 @@ fn socket_write_pages(
     (len, atomic): (usize, bool),
     fill: &mut dyn WriteFill,
 ) -> Result<usize, HotError> {
-    let copy_failed = HotError::Full(Full::Refused);
-    let want = len.div_ceil(PAGE);
-    // (room for the pages and for one more: the block an unclaimed reserve is replaced by goes in the list too)
-    let (mut pages, listed) = match Stage::try_with_room(want + 1) {
-        Ok(p) => (p, true),
-        Err(_) => (Stage::new(), false),
+    let mut staged = Staged {
+        pages: Stage::new(),
+        bytes: 0,
+        short: false,
     };
-    let mut short = !listed;
-    let mut staged = 0usize;
-    while listed && staged < want {
-        let at = staged * PAGE;
-        let n = (len - at).min(PAGE);
-        let Ok(mut pg) = Page::new() else {
-            short = true;
-            break;
-        };
-        if !fill.fill(at, n, pg.block_mut()) {
-            return Err(copy_failed);
-        }
-        pages.push(pg);
-        staged += 1;
-    }
-    if staged == 0 {
+    socket_stage_pages(len, fill, &mut staged)?;
+    if staged.bytes == 0 {
         // (the heap has no page: the end's reserve takes what it can, claimed here and filled with no lock held)
         return socket_write_reserve(v, jobs, route, (len, atomic), fill);
     }
-    let eff = if staged < want { staged * PAGE } else { len };
     let r = socket_append(
         v,
         jobs,
         route,
         Payload::Pages {
-            pages: &mut pages,
-            len: eff,
+            pages: &mut staged.pages,
+            len: staged.bytes,
             reserve: false,
         },
-        (atomic, short),
+        (atomic, staged.short),
     );
-    drop(pages);
+    drop(staged);
     r
+}
+
+/// The pages a write staged before any lock, the bytes they hold of the write, and whether staging stopped short for the heap.
+struct Staged {
+    pages: Stage,
+    bytes: usize,
+    short: bool,
+}
+
+/// Stage the pages of a write of `len` bytes into `out`, one page's copy at a time (a frame of its own: KT13). `Err`: the copy failed (the full path reports it).
+#[inline(never)]
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: len <= SOCKET_IO_MAX (checked by `socket_route`), so the page counts and offsets are at most 17 pages
+fn socket_stage_pages(
+    len: usize,
+    fill: &mut dyn WriteFill,
+    out: &mut Staged,
+) -> Result<(), HotError> {
+    let want = len.div_ceil(PAGE);
+    // (room for the pages and for one more: the block an unclaimed reserve is replaced by goes in the list too)
+    match Stage::try_with_room(want + 1) {
+        Ok(p) => out.pages = p,
+        Err(_) => {
+            out.short = true;
+            return Ok(());
+        }
+    }
+    let mut n_pages = 0usize;
+    while n_pages < want {
+        let at = n_pages * PAGE;
+        let n = (len - at).min(PAGE);
+        let Ok(mut pg) = Page::new() else {
+            out.short = true;
+            break;
+        };
+        if !fill.fill(at, n, pg.block_mut()) {
+            return Err(HotError::Full(Full::Refused));
+        }
+        out.pages.push(pg);
+        n_pages += 1;
+        out.bytes = if n_pages == want { len } else { n_pages * PAGE };
+    }
+    Ok(())
 }
 
 /// A write with no page to stage: the end's reserve claimed, filled with up to `PAGE` bytes with no lock held, and linked (OD440: a write of up to `PIPE_BUF`
@@ -4847,8 +4904,13 @@ impl crate::sockbuf::Charger for PageCharge<'_> {
     }
     fn credit(&mut self, pages: usize) {
         if let Some(j) = self.job {
-            self.jobs
-                .at(|jl| jl.credit(j, Resource::KernelBytes, (pages * PAGE) as u64));
+            self.jobs.at(|jl| {
+                jl.credit(
+                    j,
+                    Resource::KernelBytes,
+                    (pages.saturating_mul(PAGE)) as u64,
+                )
+            });
         }
     }
 }
@@ -5025,30 +5087,31 @@ pub fn socket_write_in(
 pub struct ReadClaim {
     obj: ObjId,
     claim: Claim,
-    n: usize,
+    /// (a `u32`: at most `SOCKET_IO_MAX`; the frames of the read calls stay small, KT13)
+    n: u32,
     held: bool,
 }
 
 impl ReadClaim {
     /// The bytes the read delivers.
     pub fn n(&self) -> usize {
-        self.n
+        self.n as usize
     }
 
     /// The first `n()` bytes, as the pages' slices in order.
     pub fn slices(&self) -> impl Iterator<Item = &[u8]> + '_ {
-        self.claim.slices(self.n)
+        self.claim.slices(self.n())
     }
 
     /// The read's bytes from `at` to the end of the page `at` is in, at most `max` of them (empty past the read's `n()`).
     pub fn slice_from(&self, at: usize, max: usize) -> &[u8] {
         self.claim
-            .slice_from(at, max.min(self.n.saturating_sub(at)))
+            .slice_from(at, max.min(self.n().saturating_sub(at)))
     }
 
     /// The bytes `[at, at + dst.len())` of the read's, copied to `dst` (false if it holds fewer).
     pub fn copy_to(&self, at: usize, dst: &mut [u8]) -> bool {
-        at.saturating_add(dst.len()) <= self.n && self.claim.copy_to(at, dst)
+        at.saturating_add(dst.len()) <= self.n() && self.claim.copy_to(at, dst)
     }
 }
 
@@ -5094,6 +5157,46 @@ pub fn socket_claim_in(
     h: Handle,
     max: usize,
 ) -> Result<ReadClaim, HotError> {
+    let (me, peer) = socket_read_end(v, table, h)?;
+    if max > SOCKET_IO_MAX {
+        return Err(Status::TooBig.into());
+    }
+    socket_claim_make(v, (me, peer), max)
+}
+
+/// The claim of a read of `max` bytes at the end `me` (a frame of its own: KT13).
+#[inline(never)]
+fn socket_claim_make(
+    v: &mut View<'_, KObj>,
+    (me, peer): (ObjId, Option<ObjId>),
+    max: usize,
+) -> Result<ReadClaim, HotError> {
+    if max == 0 {
+        return Ok(ReadClaim {
+            obj: me,
+            claim: Claim::default(),
+            n: 0,
+            held: false,
+        });
+    }
+    // (the claim's room is made before any lock)
+    let mut claim = Claim::new().map_err(|_| Status::NoMemory)?;
+    let n = socket_claim_take(v, (me, peer), max, &mut claim)?;
+    Ok(ReadClaim {
+        obj: me,
+        claim,
+        n: u32::try_from(n).unwrap_or(u32::MAX),
+        held: true,
+    })
+}
+
+/// The end a read names and its peer: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (a frame of its own: KT13).
+#[inline(never)]
+fn socket_read_end(
+    v: &mut View<'_, KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+) -> Result<(ObjId, Option<ObjId>), HotError> {
     let (r, peer) = resolve_in(
         v.cells(),
         table,
@@ -5105,53 +5208,44 @@ pub fn socket_claim_in(
             _ => None,
         },
     )?;
-    let me = r.id;
-    if max > SOCKET_IO_MAX {
-        return Err(Status::TooBig.into());
-    }
-    let mut rc = ReadClaim {
-        obj: me,
-        claim: Claim::default(),
-        n: 0,
-        held: false,
-    };
-    if max == 0 {
-        return Ok(rc);
-    }
-    // (the claim's room is made before any lock)
-    let mut claim = Claim::new().map_err(|_| Status::NoMemory)?;
-    let n = v
-        .with_pair_settled(me, peer, |_, ms, y| {
-            let Some(KObj::Socket(s)) = ms.obj.as_mut() else {
-                return refused(Err(Status::BadHandle));
-            };
-            match s.buf.claim(max, &mut claim) {
-                Some(n) => Settled {
-                    out: Ok(n),
-                    changed: true,
-                    asserted: 0,
-                    arrived: None,
-                },
-                None => {
-                    // (nothing to read now: the end's peer closed or shut it, or the read must wait)
-                    let peer_shut = matches!(
-                        y.and_then(|y| y.obj.as_ref()),
-                        Some(KObj::Socket(p)) if p.shut
-                    );
-                    let closed = (s.peer_closed || peer_shut) && s.buf.unread() == 0;
-                    refused(Err(if closed {
-                        Status::PeerClosed
-                    } else {
-                        Status::ShouldWait
-                    }))
-                }
+    Ok((r.id, peer))
+}
+
+/// `socket_claim_in`'s take of the pair's locks (a frame of its own: KT13).
+#[inline(never)]
+fn socket_claim_take(
+    v: &mut View<'_, KObj>,
+    (me, peer): (ObjId, Option<ObjId>),
+    max: usize,
+    claim: &mut Claim,
+) -> Result<usize, HotError> {
+    v.with_pair_settled(me, peer, |_, ms, y| {
+        let Some(KObj::Socket(s)) = ms.obj.as_mut() else {
+            return refused(Err(Status::BadHandle.into()));
+        };
+        match s.buf.claim(max, claim) {
+            Some(n) => Settled {
+                out: Ok(n),
+                changed: true,
+                asserted: 0,
+                arrived: None,
+            },
+            None => {
+                // (nothing to read now: the end's peer closed or shut it, or the read must wait)
+                let peer_shut = matches!(
+                    y.and_then(|y| y.obj.as_ref()),
+                    Some(KObj::Socket(p)) if p.shut
+                );
+                let closed = (s.peer_closed || peer_shut) && s.buf.unread() == 0;
+                refused(Err(if closed {
+                    Status::PeerClosed.into()
+                } else {
+                    Status::ShouldWait.into()
+                }))
             }
-        })
-        .unwrap_or(Err(Status::BadHandle))?;
-    rc.claim = claim;
-    rc.n = n;
-    rc.held = true;
-    Ok(rc)
+        }
+    })
+    .unwrap_or(Err(Status::BadHandle.into()))
 }
 
 /// Take the bytes `claim` names (the commit of peek, copy, commit): the pages wholly read are given back and their charge credited, the rest put back at the
@@ -5167,7 +5261,7 @@ pub fn socket_commit_in(
     }
     claim.held = false;
     let peer = socket_in(v.cells(), claim.obj, |s| s.peer).ok_or(Status::BadHandle)?;
-    let n = claim.n;
+    let n = claim.n as usize;
     v.with_pair_settled(claim.obj, peer, |_, ms, _| {
         let job = ms.job();
         let Some(KObj::Socket(s)) = ms.obj.as_mut() else {
@@ -5175,7 +5269,13 @@ pub fn socket_commit_in(
         };
         let done = s.buf.commit(&mut claim.claim, n);
         if let (Some(j), true) = (job, done.freed > 0) {
-            jobs.at(|jl| jl.credit(j, Resource::KernelBytes, (done.freed * PAGE) as u64));
+            jobs.at(|jl| {
+                jl.credit(
+                    j,
+                    Resource::KernelBytes,
+                    (done.freed.saturating_mul(PAGE)) as u64,
+                )
+            });
         }
         Settled {
             out: Ok(()),

@@ -55,8 +55,8 @@ fn an_empty_socket_always_takes_an_ordinary_write() {
         (257, 0),
         (1000, 0),
         (4096, 0),
-        (4096, abi::socket_write_flags::ATOMIC as u64),
-        (3000, abi::socket_write_flags::ATOMIC as u64),
+        (4096, abi::socket_write_flags::ATOMIC),
+        (3000, abi::socket_write_flags::ATOMIC),
     ] {
         let stats = failalloc::sweep(
             || world(0),

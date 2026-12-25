@@ -1240,7 +1240,7 @@ fn socket_read_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
                         res = r;
                         break;
                     }
-                    at += part.len() as u64;
+                    at = at.wrapping_add(part.len() as u64);
                 }
                 // (a new section for the commit, which looks the end up again, or the abort)
                 pin = Some(klock::kdomain::pin());

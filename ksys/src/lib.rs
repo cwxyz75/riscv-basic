@@ -933,11 +933,10 @@ fn ipc_channel_read<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     )
 }
 
-/// What a commit came to (OD161): the call's reply, or `Moved` when what a socket read claimed was taken by another read after the claim, and
-/// the read must be made again from the start (a channel read holds its message: never `Moved`).
+/// What a commit came to (OD161): the call's reply. (A read holds what it claimed, a message or a socket's pages, until its commit, so no other read takes it: no
+/// "moved" answer since IPK2.)
 pub enum Committed {
     Done(Reply),
-    Moved,
 }
 
 /// A channel read (OD161: take, copy, commit), and `channel_call`'s reply. The message is taken out of every other read's reach (held: its bytes
@@ -1177,8 +1176,7 @@ pub fn deferred_copy<M: PhysMem>(
 }
 
 /// The commit of a deferred read (OD161), with the object's lock taken again after the copy: the held message is taken (its handles put in the
-/// table and their numbers written out first; a failure there takes nothing), or the claimed bytes removed. `Moved`: another read took a socket's
-/// bytes in between, and the caller makes the read again from the start (its buffer then holds whatever that read delivers).
+/// table and their numbers written out first; a failure there takes nothing), or the claimed pages unlinked.
 #[allow(clippy::too_many_arguments)]
 pub fn deferred_commit<M: PhysMem>(
     objs: &mut Kobjs,
