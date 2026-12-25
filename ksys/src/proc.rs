@@ -2212,6 +2212,7 @@ fn replace_status(x: kcore::aspace::RegionError) -> Status {
         // `process_replace_begin`)
         kcore::aspace::RegionError::Held => crate::refuse(),
         kcore::aspace::RegionError::Wide => Status::TooBig,
+        kcore::aspace::RegionError::Sealed => Status::AccessDenied,
         kcore::aspace::RegionError::NoSuchVmo => Status::BadHandle,
         _ => Status::InvalidArgs,
     }
@@ -2477,7 +2478,7 @@ fn replace_swap_in<M: PhysMem>(
             (perms, max_perms),
             koid.viewed,
         )
-        .map_err(region_status)
+        .map_err(replace_status)
 }
 
 /// The tables of the replacing mapping, charged exactly. A frame of its own (KT13).
@@ -2592,6 +2593,8 @@ pub struct ProtectCall {
     pub tpid: u64,
     pub cursor: u64,
     pub end: u64,
+    start: u64,
+    done: bool,
     downgraded: bool,
     exec_pages: u64,
 }
@@ -2677,6 +2680,8 @@ pub fn process_protect_begin<M: PhysMem, X: Machine>(
         tpid,
         cursor: vaddr,
         end: vaddr.saturating_add(length),
+        start: vaddr,
+        done: false,
         downgraded: false,
         exec_pages: 0,
     })
@@ -2715,6 +2720,7 @@ pub fn process_protect_step<M: PhysMem, X: Machine>(
         // the table no longer holds
         machine.shootdown_of_call((cell, space), n);
     }
+    call.done = done;
     Ok(done)
 }
 
@@ -2727,6 +2733,17 @@ pub fn process_protect_end<M: PhysMem, X: Machine>(
 ) {
     let _ = n;
     let c = &mut c.call();
+    // (DSC4: every entry is downgraded and every hart told: the regions that went read-only stop counting as writable, for `vmo_seal`. A call that stopped early leaves them counted)
+    if call.done {
+        let CallCtx {
+            procs, mem, spaces, ..
+        } = c;
+        if target_live(*procs, spaces, &mut **mem, call.tpid).is_ok() {
+            spaces
+                .get_mut(call.tpid)
+                .protect_settle(mem, call.start, call.end);
+        }
+    }
     let machine = &mut c.machine;
     if call.exec_pages > 0 {
         machine.icache_sync(call.exec_pages);

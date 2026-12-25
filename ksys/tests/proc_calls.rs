@@ -7652,6 +7652,22 @@ fn an_old_read_only_mapping_cannot_be_raised_after_the_seal() {
     assert!(!region(&w, 2, VA).max_perms.write);
 }
 
+/// A swap area's window is a VMO whose frames the kernel writes: a VMO that is one is not sealed against writes (BAD_STATE), and one that is sealed is not taken as one (DSC4 review).
+#[test]
+fn a_swap_window_and_a_write_seal_exclude_each_other() {
+    let (mut w, _ph) = world();
+    let (v, id) = w.vmo_and_id(4, JobId::ROOT);
+    assert!(w.vmos.hold_swap_window(id));
+    assert_eq!(
+        w.err(nr::VMO_SEAL, [v, WRITE_SEAL, 0, 0, 0, 0]),
+        Status::BadState
+    );
+    w.ok(nr::VMO_SEAL, [v, SHRINK, 0, 0, 0, 0]);
+    let (v2, id2) = w.vmo_and_id(4, JobId::ROOT);
+    w.ok(nr::VMO_SEAL, [v2, WRITE_SEAL, 0, 0, 0, 0]);
+    assert!(!w.vmos.hold_swap_window(id2));
+}
+
 /// A sealed VMO refuses every change to its bytes the store offers: a write, a commit, a decommit (which counts as a write); a resize is the shrink and grow seals' only.
 #[test]
 fn a_sealed_vmo_refuses_a_write_a_commit_and_a_decommit_but_not_a_resize() {

@@ -423,6 +423,8 @@ pub enum RegionError {
     Held,
     /// The range cuts a mapping of a LARGE VMO inside one of its 2 MiB blocks (T318): INVALID_ARGS, nothing changed.
     Block,
+    /// A replacement's new region could write, and its VMO is sealed against writes (or is read-only) in the section that swaps it in (DSC4): ACCESS_DENIED. The old regions are gone, as for `TooMany`.
+    Sealed,
     /// A replacement would take more than `REPLACE_MAX_OLD` regions away in its one swapping section (T306, X4): TOO_BIG, nothing changed.
     Wide,
 }
@@ -4875,7 +4877,9 @@ impl Vmos {
         Self::sealed_by(v, abi::vmo_seals::SEAL)?;
         if bits & abi::vmo_seals::WRITE != 0 && v.seals() & abi::vmo_seals::WRITE == 0 {
             // (negative control `fault-seal-count-before-hold`: the count is the caller's to have looked at, in a hold of its own: a mapping made between the two is sealed under)
-            if v.write_maps > 0 && !cfg!(feature = "fault-seal-count-before-hold") {
+            if (v.write_maps > 0 && !cfg!(feature = "fault-seal-count-before-hold"))
+                || v.swap_windows > 0
+            {
                 return Err(VmoError::Mapped);
             }
             if !self.parent_sealed(v) {
@@ -4927,11 +4931,13 @@ impl Vmos {
                     )
                 })?;
                 match v.maps.get(&(sp.owner, base)) {
+                    // (DSC4: a region that went read-only is still listed writable until its protect's end settles it, `protect_settle`: over-counting is the safe side)
                     Some(m)
-                        if *m
-                            == MapRef::new(r.pages, r.vmo_page, r.perms.get().write)
-                                .with_exec(r.perms.get().exec)
-                                .with_view(r.shape.viewed()) => {}
+                        if [r.perms.get().write, true].iter().any(|&w| {
+                                *m == MapRef::new(r.pages, r.vmo_page, w)
+                                    .with_exec(r.perms.get().exec)
+                                    .with_view(r.shape.viewed())
+                            }) => {}
                     other => {
                         return Err(format!(
                             "ML1: region {base:#x} of owner {} says {} pages from {} but the VMO lists {other:?}",
@@ -6155,7 +6161,9 @@ impl Vmos {
     /// A swap area takes VMO `id` as its window (T324): a reference on it, and it may not be shrunk while any area holds it. `false` when the VMO is gone.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: at most `AREAS_MAX` (32) areas hold one VMO, and the count is a `u32`
     pub fn hold_swap_window(&mut self, id: u64) -> bool {
-        if self.retain(id).is_err() {
+        // (DSC4: the kernel writes a window's frames as bounce pages for every page-out: a VMO sealed against writes is not one, and `seal` refuses WRITE of one that is. Here and in `seal` the look and the
+        // change are in one hold)
+        if self.is_write_barred(id) || self.retain(id).is_err() {
             return false;
         }
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
@@ -14521,6 +14529,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 let (vmo, fam) = (r.vmo, r.fam);
                 mem.fam_keyed(vmo, fam).vmos.mark_code_written(vmo.id);
             }
+            let was_writable = r.perms.get().write;
             r.perms = PermBits::new(Perms {
                 user: r.perms.get().user,
                 ..perms
@@ -14530,12 +14539,36 @@ impl<F: PageTableFormat> AddressSpace<F> {
             r.gen = gen;
             // (NR7: the VMO's list of mappings says whether the region is writable; the family's lock, after the space's, for this one entry)
             let (vmo, fam) = (r.vmo, r.fam);
+            // (DSC4: a region that goes read-only is still counted writable until its entries are downgraded and the harts told: `protect_settle`, at the call's end. Until then a
+            // writable translation of it may exist, and a `vmo_seal(WRITE)` that saw the count at 0 would seal under it)
             mem.fam_keyed(vmo, fam).vmos.maps_set_perms(
                 vmo.id,
                 (self.owner, s),
-                perms.write,
+                perms.write || was_writable,
                 perms.exec,
             );
+        }
+    }
+
+    /// The end of a protect whose entries are all downgraded and shot down (DSC4): each region of `[start, end)` is counted as writable exactly when it is, now (`protect_set` kept the count up
+    /// for one that went read-only). A call that stopped early (its caller was killed) does not settle, so its regions stay counted: a seal is refused for them, never made under a writable entry.
+    #[inline(never)]
+    pub fn protect_settle<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        start: u64,
+        end: u64,
+    ) {
+        let mut from = start;
+        while let Some(s) = self.regions.range(from..end).next().map(|(&s, _)| s) {
+            from = s.saturating_add(1);
+            let Some(r) = self.regions.get(&s) else {
+                continue;
+            };
+            let (vmo, fam, p) = (r.vmo, r.fam, r.perms.get());
+            mem.fam_keyed(vmo, fam)
+                .vmos
+                .maps_set_perms(vmo.id, (self.owner, s), p.write, p.exec);
         }
     }
 
@@ -14656,6 +14689,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
             total.downgraded |= st.downgraded;
             total.exec_pages = total.exec_pages.saturating_add(st.exec_pages);
             if done {
+                // (DSC4: the end of the protect: the regions that went read-only stop counting as writable)
+                self.protect_settle(&mut mem, start, end);
                 return Ok(total);
             }
         }
@@ -15412,6 +15447,11 @@ impl<F: PageTableFormat> AddressSpace<F> {
             self.settle_regions(sec.jobs);
             return Err(RegionError::TooMany);
         }
+        // (DSC4: the seals, in the hold that records the region: the section of `replace_policy` ended when the old regions' families were opened, and a `vmo_seal(WRITE)` that saw no writable mapping may have come since)
+        if perms.write && sec.vmos.is_write_barred(vmo.id) {
+            self.replace_sealed(&mut sec, vmo.id);
+            return Err(RegionError::Sealed);
+        }
         if viewed && self.view_refused(&mut sec, vmo.id) {
             return Err(RegionError::NoSuchVmo);
         }
@@ -15429,6 +15469,13 @@ impl<F: PageTableFormat> AddressSpace<F> {
         self.settle_regions(mem.ledger());
         self.merge_edges_in(mem, start, end);
         Ok(())
+    }
+
+    /// `replace_swap_in` found the new region's VMO sealed: the reference of the new region goes back, and the records the swap charged beyond what the regions need.
+    #[inline(never)]
+    fn replace_sealed<M: PhysMem>(&mut self, sec: &mut crate::vmofam::Sec<'_, M>, id: u64) {
+        let _ = sec.vmos.release(sec.mm, sec.jobs, id);
+        self.settle_regions(sec.jobs);
     }
 
     /// A replacement that is refused or given up (T306): the regions of `[start, end)` it marked are ordinary again and merged back where it split them,
