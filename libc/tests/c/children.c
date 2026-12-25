@@ -24,7 +24,9 @@
 #define CHILDREN 200
 #define EXITERS 50
 #define READS_PER_EXIT 20
-#define BLOCKED_READ_CALLS 7
+/* a blocked read of a pipe: the try, the signals, the binding, the wait, the unbinding, the signals, and (DSC3) one `object_signals` of the description's event for its
+ * flags, since the fork made the pipe's description shared: a read that finds bytes still makes one call */
+#define BLOCKED_READ_CALLS 8
 
 extern char **environ;
 
@@ -86,6 +88,10 @@ static pid_t spawn_child(const char *self, const char *mode, int code, int in, i
     fflush(stdout);
     int was_in = dup(0), was_out = dup(1); /* (we may have no standard input at all) */
     if (dup2(in, 0) != 0 || (out >= 0 && dup2(out, 1) != 1)) return -1;
+    /* (a pipe's end that landed on 0 or 1 -- a program with no standard input has them -- is close-on-exec, and `dup2` onto the same number leaves the bit
+     * as it was, as Linux does: the child is given the stream only with the bit clear) */
+    fcntl(0, F_SETFD, 0);
+    if (out >= 0) fcntl(1, F_SETFD, 0);
     pid_t p = -1;
     int r = posix_spawn(&p, self, NULL, NULL, av, environ);
     if (was_in >= 0) {
@@ -162,17 +168,33 @@ static int same_pid(const char *self) {
  * be watched is not started */
 static int no_room(const char *self) {
     int quiet[2], p[2], st = 0, n = 0;
+    static int made[400][2];
     char c;
     catch(SIGALRM, on_alarm);
     if (mkpipe(quiet)) return 1;
-    while (n < 400 && pipe(p) == 0) n++;
+    while (n < 400 && pipe(p) == 0) {
+        made[n][0] = p[0];
+        made[n][1] = p[1];
+        n++;
+    }
     printf("out of objects: %d\n", n < 400);
     int r = (int)read(quiet[0], &c, 1);
     printf("a read that must hear signals too is refused: %d\n", r == -1 && errno == ENOMEM);
     alarm(1);
     r = pause();
     printf("a wait for a signal alone sleeps until the alarm: %d\n", r == -1 && errno == EINTR && alarms == 1);
-    pid_t k = spawn_child(self, "stay", 0, quiet[0], -1);
+    /* (a start needs objects for the descriptors it passes before it needs one for the child's watch: with none left it is refused there, ENOMEM, and the child is
+     * not started either. Pipes are given back one at a time until the descriptors fit and the watch does not) */
+    pid_t k = -1;
+    int seen = 0;
+    for (int i = 0; i < n && !seen; i++) {
+        k = spawn_child(self, "stay", 0, quiet[0], -1);
+        if (k != -1 || errno == EAGAIN) seen = 1;
+        else {
+            close(made[i][0]);
+            close(made[i][1]);
+        }
+    }
     printf("a child that cannot be watched is not started: %d\n", k == -1 && errno == EAGAIN);
     printf("and is no child: %d\n", waitpid(-1, &st, WNOHANG) == -1 && errno == ECHILD);
     return 0;
