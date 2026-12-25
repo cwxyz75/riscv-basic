@@ -1231,6 +1231,7 @@ fn socket_read_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
                 drop(pin.take());
                 // (in `COPY_CHUNK` pieces with a window between, as the channel read's copy: a 64 KiB read is not one stretch with interrupts off)
                 let mut at = 0u64;
+                let mut since = 0usize;
                 let mut res = Ok(());
                 for part in claim.slices() {
                     let (r, m) = copy_out_pieces(cx, buf_at.wrapping_add(at), part);
@@ -1241,6 +1242,13 @@ fn socket_read_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
                         break;
                     }
                     at = at.wrapping_add(part.len() as u64);
+                    // (the pages are pieces of a page: a window every `COPY_CHUNK` bytes, as the channel read's copy has)
+                    since = since.saturating_add(part.len());
+                    if since >= super::trap::COPY_CHUNK && at < claim.n() as u64 {
+                        crate::irq::window();
+                        moved = true;
+                        since = 0;
+                    }
                 }
                 // (a new section for the commit, which looks the end up again, or the abort)
                 pin = Some(klock::kdomain::pin());
