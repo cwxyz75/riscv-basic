@@ -3152,6 +3152,88 @@ pub fn rng_seeds_through_the_iommu() -> Outcome {
     settled.into_iter().collect()
 }
 
+/// Run `ctest <mode>` (`libc/tests/c/transcript.c` dispatches on it) against the stack `f` started: its output (`FAIL` lines fail it, and so does a
+/// nonzero exit) is returned for the caller's own checks.
+fn run_ctest_over_the_stack(f: &mut Full, mode: &[u8]) -> Result<Vec<u8>, Detail> {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let (out_mine, out_theirs) = socket()?;
+    let svc_view = f.view(b"net")?;
+    let s = crate::startup_of_vecs(
+        vec![b"ctest".to_vec(), mode.to_vec()],
+        // (the harness's scripted DNS server, when this boot has one: T195; without it `getaddrinfo` asks the configured server and the
+        // test takes its EAI_AGAIN branch)
+        host_fixture(1)
+            .map(|p| alloc::format!("RESOLVER=10.0.2.2:{p}").into_bytes())
+            .into_iter()
+            .collect(),
+        vec![(b"/svc".to_vec(), 1)],
+        vec![(Role::Stdout, 0)],
+    );
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let p = image
+        .spawn(&bytes, &[out_theirs, svc_view.ch])
+        .map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+            d
+        })?;
+    let mut got = Vec::new();
+    let mut buf = [0u8; 2048];
+    let limit = sys::clock_get() + 40_000;
+    let mut timed_out = false;
+    loop {
+        if sys::clock_get() >= limit {
+            timed_out = true;
+            sys::process_kill(p, -1);
+            break;
+        }
+        let w = sys::object_wait(
+            out_mine,
+            sig::READABLE | sig::PEER_CLOSED,
+            sys::clock_get() + 500,
+        );
+        if w.status != 0 {
+            continue;
+        }
+        match rt::io::read(out_mine, &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+    }
+    wait_ended(p, 5000)?;
+    let code = if timed_out {
+        -9999
+    } else {
+        sys::process_exit_code(p).a1 as i64
+    };
+    sys::handle_close(p);
+    sys::handle_close(out_mine);
+    ensure!(
+        code != 99,
+        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+    );
+    let mut failed = 0;
+    for line in got.split(|&b| b == b'\n') {
+        if line.starts_with(b"FAIL") {
+            failed += 1;
+        }
+        if code != 0 || line.starts_with(b"FAIL") || line.starts_with(b"sockets:") {
+            let mut l = b"s9: c|".to_vec();
+            l.extend_from_slice(&line[..line.len().min(300)]);
+            sys::debug_write(&l);
+        }
+    }
+    ensure_eq!(failed, 0, "no C socket check failed");
+    ensure_eq!(code, 0, "ctest exits 0");
+    Ok(got)
+}
+
 /// S9 step 6, Q28: a C program using BSD sockets (`ctest sockets`, `libc/tests/c/sockets.c`) over loopback and the stack:
 /// refusals with the right errno, TCP echo of 100,000 bytes through nonblocking calls and `poll`, `select`, a connect in
 /// progress and its `SO_ERROR`, a reset by `SO_LINGER {1,0}`, UDP, and `SO_RCVTIMEO`. Its output goes to the serial log; the
@@ -3166,82 +3248,7 @@ pub fn c_sockets_over_the_stack() -> Outcome {
         configure_static(&mut cfg)?;
         // wait until the stack serves `net`
         let _warm = f.connect(b"net")?;
-        let bi = boot_image_vmo()?;
-        let (off, len) = image_entry(bi, b"bin/ctest")?;
-        let image = rt::spawn::ImageRef {
-            vmo: bi,
-            offset: off,
-            len,
-        };
-        let (out_mine, out_theirs) = socket()?;
-        let svc_view = f.view(b"net")?;
-        let s = crate::startup_of_vecs(
-            vec![b"ctest".to_vec(), b"sockets".to_vec()],
-            // (the harness's scripted DNS server, when this boot has one: T195; without it `getaddrinfo` asks the configured server and the
-            // test takes its EAI_AGAIN branch)
-            host_fixture(1)
-                .map(|p| alloc::format!("RESOLVER=10.0.2.2:{p}").into_bytes())
-                .into_iter()
-                .collect(),
-            vec![(b"/svc".to_vec(), 1)],
-            vec![(Role::Stdout, 0)],
-        );
-        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-        let p = image
-            .spawn(&bytes, &[out_theirs, svc_view.ch])
-            .map_err(|e| {
-                let mut d = Detail::new();
-                let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
-                d
-            })?;
-        let mut got = Vec::new();
-        let mut buf = [0u8; 2048];
-        let limit = sys::clock_get() + 40_000;
-        let mut timed_out = false;
-        loop {
-            if sys::clock_get() >= limit {
-                timed_out = true;
-                sys::process_kill(p, -1);
-                break;
-            }
-            let w = sys::object_wait(
-                out_mine,
-                sig::READABLE | sig::PEER_CLOSED,
-                sys::clock_get() + 500,
-            );
-            if w.status != 0 {
-                continue;
-            }
-            match rt::io::read(out_mine, &mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => got.extend_from_slice(&buf[..n]),
-            }
-        }
-        wait_ended(p, 5000)?;
-        let code = if timed_out {
-            -9999
-        } else {
-            sys::process_exit_code(p).a1 as i64
-        };
-        sys::handle_close(p);
-        sys::handle_close(out_mine);
-        ensure!(
-            code != 99,
-            "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
-        );
-        let mut failed = 0;
-        for line in got.split(|&b| b == b'\n') {
-            if line.starts_with(b"FAIL") {
-                failed += 1;
-            }
-            if code != 0 || line.starts_with(b"FAIL") || line.starts_with(b"sockets:") {
-                let mut l = b"s9: c|".to_vec();
-                l.extend_from_slice(&line[..line.len().min(300)]);
-                sys::debug_write(&l);
-            }
-        }
-        ensure_eq!(failed, 0, "no C socket check failed");
-        ensure_eq!(code, 0, "ctest sockets exits 0");
+        let got = run_ctest_over_the_stack(&mut f, b"sockets")?;
         ensure!(got.windows(8).any(|w| w == b"ok: bind"), "the checks ran");
         // LSC4: the threaded part prints what the host's build of it prints
         let want: &[u8] = include_bytes!("../../libc/tests/c/sockets_threads.expected");
@@ -4311,10 +4318,12 @@ fn fnv1a(data: impl Iterator<Item = u8>) -> u32 {
     })
 }
 
-/// NR15, NET15: a stream whose client holds unread bytes at its limit waits for the client's read, with no timer in the stack. A client in a
-/// job whose kernel-byte limit leaves 40 KiB of pages beyond its socket (IPK2: the pages are the maker's kernel bytes) does not read while the peer sends a megabyte; the
-/// stack's write into its socket is refused for the limit with bytes unread (SHOULD_WAIT, NR14), it waits on the socket's WRITABLE, and the client's reads bring the rest, every
-/// byte in order (the hash). The stack's `client_write_wait` counter rose, and no write was refused with nothing unread (`client_quota_wait`, which resets the stream).
+/// NR15, NET15: a stream whose client holds unread bytes waits for the client's read, with no timer and no spinning in the stack. A client in a job whose
+/// kernel-byte limit leaves 40 KiB of pages beyond its socket (IPK2: the pages are the maker's kernel bytes) does not read while the peer sends a megabyte. Since
+/// IPK2 a write into a full socket takes what room there is, a partial write is the normal way to meet the limit, and a refusal (SHOULD_WAIT) comes only
+/// when the socket is exactly full at the call: the stack waits on the socket's WRITABLE after either, and `client_write_wait` counts both (a wait for the client's read).
+/// The checks: the stack waited at least once; across a second of the stall its wakes (timer or any) are a handful, not a spin; the client's reads bring the rest,
+/// every byte in order (the hash); and no write was refused with nothing unread (`client_quota_wait`, which resets the stream) -- IPK2 removed that refusal.
 pub fn net_a_stream_at_its_clients_quota_resumes_when_the_client_reads() -> Outcome {
     use proto::net::netd_stat::{CLIENT_QUOTA_WAIT, CLIENT_WRITE_WAIT};
     let Some(mut f) = start_full()? else {
@@ -4358,13 +4367,18 @@ pub fn net_a_stream_at_its_clients_quota_resumes_when_the_client_reads() -> Outc
         let waited = netd_counter(&mut cfg, CLIENT_WRITE_WAIT)? - wait0;
         ensure!(
             waited >= 1,
-            "the stack's write into the client's socket was refused for room and it waited ({waited}; sent {sent}, quota refusals {}, server socket signals {:#x})",
-            netd_counter(&mut cfg, CLIENT_QUOTA_WAIT)? - refused0,
-            sys::object_signals(s.socket()).a1
+            "the stack waited for the client's read ({waited} waits; sent {sent}, quota refusals {})",
+            netd_counter(&mut cfg, CLIENT_QUOTA_WAIT)? - refused0
         );
         // (the stack waits for the client's read on the socket's WRITABLE: across a second of the stall no timer wakes it)
         let timers0 = netd_counter(&mut cfg, proto::net::netd_stat::TIMER_WAKES)?;
+        let wakes0 = netd_counter(&mut cfg, proto::net::netd_stat::WAKES)?;
         nap(1000)?;
+        let wakes = netd_counter(&mut cfg, proto::net::netd_stat::WAKES)? - wakes0;
+        ensure!(
+            wakes <= 8,
+            "{wakes} wakes of the stack in a second of a stalled client (a spin)"
+        );
         let timers = netd_counter(&mut cfg, proto::net::netd_stat::TIMER_WAKES)? - timers0;
         ensure!(
             timers <= 4,
@@ -4681,6 +4695,12 @@ pub fn so_error_is_taken_once() -> Outcome {
             rt::net::Link::Failed,
             "the bit stays up (a level)"
         );
+        // (a connect asked again after the error was taken: Linux's ECONNABORTED, not a reset nobody saw)
+        ensure_eq!(
+            c.connect_error(),
+            Stack(proto::net::status::ABORTED),
+            "the error was taken: what is left of it is an abort"
+        );
         Ok(())
     })();
     f.close();
@@ -4770,6 +4790,29 @@ pub fn a_lingering_close_waits_for_the_peer_and_leaves_another_holder_alone() ->
         )
         .map_err(|_| msg_at(line!()))?;
         ensure_eq!(&ten, b"still here", "the other holder's write arrives");
+        // a second drain, with the peer holding unread bytes again, is not answered by the bit the first one left (`WatchDrain` is a call that clears it)
+        let mut again = 0usize;
+        loop {
+            match c.try_write(&block) {
+                Ok(n) => again += n,
+                Err(NetError::WouldBlock) => {
+                    if sys::object_wait(c.socket(), sig::WRITABLE, t(400)).status != 0 {
+                        break;
+                    }
+                }
+                Err(_) => return Err(msg_at(line!())),
+            }
+            ensure!(again < 8 << 20, "the path took 8 MiB with no reader");
+        }
+        c.watch_drain().map_err(|_| msg_at(line!()))?;
+        ensure!(
+            !c.is_drained(),
+            "the second drain does not start drained: the bit of the first was cleared"
+        );
+        ensure!(
+            sys::object_wait(c.socket(), proto::net::bits::DRAINED, t(400)).status != 0,
+            "and it is not raised while the peer holds the new bytes unread"
+        );
         Ok(())
     })();
     f.close();
@@ -4884,6 +4927,117 @@ pub fn a_blocking_read_that_sleeps_makes_no_port() -> Outcome {
         // SAFETY: the box made above; its threads have ended.
         drop(unsafe { alloc::boxed::Box::from_raw(boxed) });
         sys::handle_close(root);
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// SKT1: a signal ends a blocked `recv`, `accept` and `connect` with EINTR (`ctest sockets-eintr`, `libc/tests/c/sockets.c`: a SIGALRM handler without
+/// SA_RESTART, a timer 100 ms after each call blocks), a connect that was cut short is still under way (EALREADY), and the program's own `SO_RCVTIMEO` is the
+/// only EAGAIN. Every blocking socket call waits in one place (`wait_on`), so one test of the three is a test of the one.
+pub fn a_signal_ends_a_blocked_recv_accept_and_connect_with_eintr() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let _warm = f.connect(b"net")?;
+        let got = run_ctest_over_the_stack(&mut f, b"sockets-eintr")?;
+        for what in [
+            &b"ok: a signal ends a blocked accept with EINTR"[..],
+            b"ok: a signal ends a blocked recv with EINTR",
+            b"ok: a signal ends a blocked connect with EINTR",
+            b"ok: SO_RCVTIMEO is the deadline: EAGAIN",
+        ] {
+            ensure!(
+                got.windows(what.len()).any(|w| w == what),
+                "the C test printed its check"
+            );
+        }
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// A close that lingers after the connection has finished cleanly in both directions does not wait (review of SKT1): the core has dropped the connection,
+/// it holds nothing unacknowledged, and `WatchDrain` raises DRAINED at once.
+pub fn a_lingering_close_after_a_clean_finish_does_not_wait() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let mut net = f.connect(b"net")?;
+        let (c, s, _l) = pair(&mut net, 7306)?;
+        c.shutdown_write();
+        ensure_eq!(
+            read_to_the_end(&s, t(5000))?,
+            (0, true),
+            "the peer sees the end"
+        );
+        s.shutdown_write();
+        ensure_eq!(
+            read_to_the_end(&c, t(5000))?,
+            (0, true),
+            "and so does this end"
+        );
+        c.watch_drain().map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            sys::object_wait(
+                c.socket(),
+                proto::net::bits::DRAINED | sig::PEER_CLOSED,
+                t(3000)
+            )
+            .status,
+            0,
+            "a finished connection is drained at once"
+        );
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// A reset that follows the peer's FIN does not take back the bytes before it (review of SKT1, Linux's order): the reader gets them and then the end.
+pub fn a_reset_after_the_fin_leaves_the_bytes_and_the_end() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let mut net = f.connect(b"net")?;
+        let (c, s, _l) = pair(&mut net, 7307)?;
+        s.write_all(&[7u8; 100], t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        s.shutdown_write();
+        ensure_eq!(
+            sys::object_wait(c.socket(), proto::net::bits::FIN, t(5000)).status,
+            0,
+            "the FIN arrives after the bytes"
+        );
+        s.abort();
+        ensure_eq!(
+            sys::object_wait(c.socket(), proto::net::bits::RESET, t(5000)).status,
+            0,
+            "and then a reset"
+        );
+        let (got, clean) = read_to_the_end(&c, t(3000))?;
+        ensure_eq!(got, 100, "every byte before the FIN is read");
+        ensure!(clean, "and then the end, not a reset");
+        ensure!(
+            c.was_reset(),
+            "(the reset is still what a write or SO_ERROR would say)"
+        );
         Ok(())
     })();
     f.close();

@@ -1188,6 +1188,55 @@ mod streams {
         }
     }
 
+    /// The retired codes are held against the source, not a list in the test: every constant of the `notice` module (and of every module that is a
+    /// numbering of the stack's messages: `ep`, `notice`, `kind`, `option`) is read out of `proto/src/net.rs`, and none but `retired`'s has a retired value, so a
+    /// new notice that takes 16, 18 or 19 fails here whoever adds it and whatever list they remember to update.
+    #[test]
+    fn no_constant_of_the_wire_takes_a_retired_notice_number() {
+        let src = include_str!("../src/net.rs");
+        let (mut module, mut depth) = (Vec::<(String, i32)>::new(), 0i32);
+        let mut seen = 0;
+        for line in src.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("pub mod ") {
+                if let Some(name) = rest.strip_suffix(" {") {
+                    module.push((name.to_string(), depth));
+                }
+            }
+            if let Some(rest) = t.strip_prefix("pub const ") {
+                let name = rest.split(':').next().unwrap_or("").trim();
+                let value = rest
+                    .split('=')
+                    .nth(1)
+                    .map(|v| v.trim().trim_end_matches(';').trim());
+                let in_mod = module.last().map(|m| m.0.as_str()).unwrap_or("");
+                if let Some(v) = value.and_then(|v| v.parse::<u32>().ok()) {
+                    if in_mod == "notice" {
+                        seen += 1;
+                        assert!(
+                            ![16, 18, 19].contains(&v),
+                            "notice::{name} = {v} takes a retired number"
+                        );
+                    }
+                }
+            }
+            depth += t.matches('{').count() as i32 - t.matches('}').count() as i32;
+            while module.last().is_some_and(|m| depth <= m.1) {
+                module.pop();
+            }
+        }
+        assert!(seen >= 8, "the scan found the notice constants ({seen})");
+        // and the retired module itself holds exactly the three
+        assert_eq!(
+            [
+                pn::retired::NOTICE_CONNECTED,
+                pn::retired::NOTICE_PEER_FIN,
+                pn::retired::NOTICE_RESET
+            ],
+            [16, 18, 19]
+        );
+    }
+
     #[test]
     fn query_and_its_reply_match_their_goldens() {
         assert_eq!(pn::encode_query(false), [20, 0, 0, 0, 0, 0, 0, 0]);

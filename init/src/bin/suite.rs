@@ -75743,6 +75743,18 @@ pub fn app_main() -> i32 {
             net_tests::a_stack_that_dies_resets_every_connection,
         ),
         (
+            "a_signal_ends_a_blocked_recv_accept_and_connect_with_eintr",
+            net_tests::a_signal_ends_a_blocked_recv_accept_and_connect_with_eintr,
+        ),
+        (
+            "a_lingering_close_after_a_clean_finish_does_not_wait",
+            net_tests::a_lingering_close_after_a_clean_finish_does_not_wait,
+        ),
+        (
+            "a_reset_after_the_fin_leaves_the_bytes_and_the_end",
+            net_tests::a_reset_after_the_fin_leaves_the_bytes_and_the_end,
+        ),
+        (
             "a_blocking_read_that_sleeps_makes_no_port",
             net_tests::a_blocking_read_that_sleeps_makes_no_port,
         ),
@@ -76819,6 +76831,9 @@ pub fn app_main() -> i32 {
                 "a_lingering_close_waits_for_the_peer_and_leaves_another_holder_alone",
                 "a_stack_that_dies_resets_every_connection",
                 "a_blocking_read_that_sleeps_makes_no_port",
+                "a_lingering_close_after_a_clean_finish_does_not_wait",
+                "a_reset_after_the_fin_leaves_the_bytes_and_the_end",
+                "a_signal_ends_a_blocked_recv_accept_and_connect_with_eintr",
             ]
             .contains(&n)
             || [

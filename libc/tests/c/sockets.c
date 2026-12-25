@@ -436,6 +436,13 @@ static void udp(void) {
     close(v);
 }
 
+/* `ctest sockets-eintr` (SKT1): the signal checks alone, as the suite test of the ticket's name runs them */
+int sockets_eintr_test(void) {
+    a_signal_ends_a_blocked_call_with_eintr();
+    printf("sockets: %d failures\n", failures);
+    return failures;
+}
+
 int sockets_threads_test(void); /* sockets_threads.c */
 
 int sockets_test(void) {
@@ -446,7 +453,6 @@ int sockets_test(void) {
     backlog_queues_connections();
     abort_and_reset();
     linger_waits_and_ends_cleanly();
-    a_signal_ends_a_blocked_call_with_eintr();
     names();
     udp();
     failures += sockets_threads_test();
