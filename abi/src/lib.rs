@@ -573,6 +573,21 @@ pub mod vmo_flags {
     pub const WRITER_PAYS: u64 = 32;
 }
 
+/// The seals of `vmo_seal(vmo, seals)` (DSC4, OD428, ABI 39.0): Linux's four (`memfd`'s `F_SEAL_*`). They add up and never come off; they bind every holder of the VMO.
+pub mod vmo_seals {
+    /// The VMO may not get smaller: a `vmo_set_size` or `vmo_set_content_size` that makes it so is ACCESS_DENIED.
+    pub const SHRINK: u64 = 1;
+    /// The VMO may not get larger: a `vmo_set_size` or `vmo_set_content_size` that makes it so, and a stream write that would, is ACCESS_DENIED.
+    pub const GROW: u64 = 2;
+    /// No byte of the VMO changes, whatever handle asks: `vmo_write`, `vmo_commit`, `vmo_decommit`, a stream write, a new writable mapping, a protect to writable, and the VMO as
+    /// the source of a `pager_supply` are ACCESS_DENIED. Refused with BAD_STATE while a writable mapping of the VMO lives, and for a PRIVATE child while its parent is not itself so sealed.
+    pub const WRITE: u64 = 4;
+    /// No further seal: every later `vmo_seal` of the VMO is ACCESS_DENIED.
+    pub const SEAL: u64 = 8;
+    /// Every seal this ABI knows; a bit past them is INVALID_ARGS.
+    pub const ALL: u64 = SHRINK | GROW | WRITE | SEAL;
+}
+
 /// Flags for `vmo_create_child` (its fifth argument, MM8): exactly one of SNAPSHOT and PRIVATE, and PRIVATE may carry WRITABLE.
 pub mod child_flags {
     /// The source and the child each see the source's contents as they were; later writes are private to the writer. The child is charged to the source's job.
@@ -866,8 +881,8 @@ pub mod info {
     }
 
     /// The bits of [`VmoInfo::flags`] (STR21, OD445, ABI 33.0): what the VMO **is**, each a field of its record. The first three are `vmo_create`'s flags ([`crate::vmo_flags`]) as they always were; the
-    /// rest say what changes how a call on the VMO answers, so that a program that was sent one can ask before it touches it. **Bits 32 to 39 are DSC4's, for the seals** (SHRINK, GROW, WRITE, SEAL of
-    /// `vmo_seal`), so that what a VMO is and what is promised about it are read together; no bit here uses them, and bits 40 and up are free.
+    /// rest say what changes how a call on the VMO answers, so that a program that was sent one can ask before it touches it. **Bits 32 to 39 are the seals** (SHRINK, GROW, WRITE, SEAL of
+    /// `vmo_seal`, DSC4, ABI 39.0), so that what a VMO is and what is promised about it are read together; bits 40 and up are free.
     pub mod vmo_info_flags {
         /// The size may change (`vmo_set_size`): `vmo_flags::RESIZABLE`.
         pub const RESIZABLE: u64 = 1;
@@ -881,7 +896,7 @@ pub mod info {
         pub const WRITER_PAYS: u64 = 16;
         /// A pager allows the VMO's growth by grants (`pager_grant`: a pager's own VMO, or one `pager_attach_grants` named a granter for).
         pub const GRANT_LIMITED: u64 = 32;
-        /// A child made from a handle without WRITE, or a private child that was sealed: no handle to it can write it.
+        /// A child made from a handle without WRITE: no handle to it can write it.
         pub const READ_ONLY: u64 = 64;
         /// Made by `vmo_create_child` (a PRIVATE or SNAPSHOT child), whatever it has become since.
         pub const CHILD: u64 = 128;
@@ -891,6 +906,16 @@ pub mod info {
         pub const DMA: u64 = 512;
         /// **This handle's object** is the file's maker (`pager_create_vmo`, or `vmo_create_maker`): the VMO handle a server holds, and not another handle on the VMO.
         pub const MAKER: u64 = 1024;
+        /// The VMO's seals (DSC4, ABI 39.0) are bits 32 to 39: [`vmo_seals`](crate::vmo_seals) shifted up by this.
+        pub const SEALS_SHIFT: u32 = 32;
+        /// `vmo_seals::SHRINK` is set.
+        pub const SEAL_SHRINK: u64 = crate::vmo_seals::SHRINK << SEALS_SHIFT;
+        /// `vmo_seals::GROW` is set.
+        pub const SEAL_GROW: u64 = crate::vmo_seals::GROW << SEALS_SHIFT;
+        /// `vmo_seals::WRITE` is set.
+        pub const SEAL_WRITE: u64 = crate::vmo_seals::WRITE << SEALS_SHIFT;
+        /// `vmo_seals::SEAL` is set.
+        pub const SEAL_SEAL: u64 = crate::vmo_seals::SEAL << SEALS_SHIFT;
     }
 
     record! {
@@ -1676,7 +1701,7 @@ pub mod syscall {
         /// `stream_set_flags(stream, flags)` (STR1, ABI 27.2): set or clear APPEND, and nothing else.
         STREAM_SET_FLAGS = 62,
         VMO_CREATE_PHYSICAL = 44,
-        /// `vmo_seal(vmo)` (DL3, OD423, ABI 26.0): make a PRIVATE child read-only for the rest of its life; its writable mappings become read-only, and it is charged only the frames it owns. Needs WRITE.
+        /// `vmo_seal(vmo, seals)` (DSC4, OD428, ABI 39.0): add Linux's seals ([`vmo_seals`]: SHRINK, GROW, WRITE, SEAL) to an ordinary VMO, for good. Needs WRITE. Before 39.0: make a PRIVATE child read-only (DL3), which is gone.
         VMO_SEAL = 46,
         VMO_COMMIT = 47,
         /// Give back the committed pages of a range of a VMO (MM6): they read as zeros afterwards.

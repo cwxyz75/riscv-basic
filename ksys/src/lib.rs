@@ -77,7 +77,7 @@ pub use proc::{
     process_unmap_end, process_unmap_end_step, process_unmap_step, put_process, tables_current,
     tables_prepare, tables_step, tables_undo_step, uncommitted_gap, visit_in, visit_owner,
     visit_with, vmo_range_begin, vmo_range_finish, vmo_range_next_owner, vmo_range_take,
-    vmo_range_unmap_in, vmo_range_unmap_owner, vmo_seal_start, AsCall, CallCtx, CloneRun, LibRange,
+    vmo_range_unmap_in, vmo_range_unmap_owner, vmo_seal_in, AsCall, CallCtx, CloneRun, LibRange,
     LibSeg, Machine, MapInfoCall, NoMap, PCtx, PlanCheck, ProcGuard, ProcInner, ProcParts, ProcRec,
     ProcRoom, ProcShared, ProcState, ProcTable, Process, ProtectCall, RangeBatch, RangeCall,
     RemovedProc, ReplaceCall, Shoot, SpawnStack, StartMap, TablePlan, UnmapCall,

@@ -42,6 +42,8 @@ fn map_vmo_error(e: VmoError) -> Status {
         VmoError::NoMemory => Status::NoMemory,
         VmoError::Quota => Status::Quota,
         VmoError::NotSuppliable => Status::BadState,
+        // (DSC4: the supply's source is sealed against writes)
+        VmoError::Sealed => Status::AccessDenied,
         VmoError::Busy | VmoError::NeedPager => crate::refuse(),
         _ => Status::InvalidArgs,
     }

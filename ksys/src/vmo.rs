@@ -739,7 +739,9 @@ pub fn vmo_commit_resolved<M: PhysMem>(
         // (T305 B) the VMO is the source of a `pager_supply` under way: its pages are moving; try again
         Err(kcore::aspace::VmoError::Busy) => fail(crate::refuse()),
         // (OD213 (9)) a read-only child is never committed (its handle has no WRITE: not reached through the call)
-        Err(kcore::aspace::VmoError::ReadOnly) => fail(Status::AccessDenied),
+        Err(kcore::aspace::VmoError::ReadOnly | kcore::aspace::VmoError::Sealed) => {
+            fail(Status::AccessDenied)
+        }
         Err(_) => fail(Status::InvalidArgs),
     }
 }
@@ -895,6 +897,8 @@ pub(crate) fn write_status(e: kcore::aspace::VmoError) -> Status {
         E::NotCommitted => Status::BadState,
         // (OD213 (9): a read-only child's handle has no WRITE, so this is not reached through the call)
         E::ReadOnly => Status::AccessDenied,
+        // (DSC4: the VMO is sealed against writes: reached through the call, whatever the handle's rights)
+        E::Sealed => Status::AccessDenied,
         E::NoMemory => Status::NoMemory,
         // (not reached: the store's `write` is not a file's)
         E::NotFile => Status::BadState,
@@ -907,6 +911,8 @@ pub(crate) fn write_status(e: kcore::aspace::VmoError) -> Status {
         | E::HasChildren
         | E::NotSuppliable
         | E::NotCopyable
+        | E::Mapped
+        | E::ParentOpen
         | E::Unclean => Status::NoMemory,
     }
 }
@@ -932,6 +938,9 @@ pub(crate) fn read_status(e: kcore::aspace::VmoError) -> Status {
         | E::NotCopyable
         | E::NotCommitted
         | E::ReadOnly
+        | E::Sealed
+        | E::Mapped
+        | E::ParentOpen
         | E::NotFile
         | E::NeedGrant
         | E::Granted
