@@ -127,7 +127,11 @@ fn run(seed: u64) {
     assert_nothing_owed(&reg, &format!("seed {seed} end"));
     assert_eq!(reg.live(), 0, "seed {seed}: objects left");
     assert_eq!(reg.shared().inflight(), 0, "seed {seed}: in flight left");
-    assert_eq!(reg.shared().meter(), 0, "seed {seed}: the meter is not 0");
+    assert_eq!(
+        reg.queued_bytes_scan(),
+        0,
+        "seed {seed}: the meter is not 0"
+    );
 }
 
 #[test]
@@ -245,7 +249,11 @@ fn run_two(seed: u64) {
     assert_nothing_owed(&reg, &format!("seed {seed} end"));
     assert_eq!(reg.live(), 0, "seed {seed}: objects left");
     assert_eq!(reg.shared().inflight(), 0, "seed {seed}: in flight left");
-    assert_eq!(reg.shared().meter(), 0, "seed {seed}: the meter is not 0");
+    assert_eq!(
+        reg.queued_bytes_scan(),
+        0,
+        "seed {seed}: the meter is not 0"
+    );
 }
 
 #[test]

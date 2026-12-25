@@ -48,7 +48,7 @@ pub struct Shared {
     pub ktable: alloc::sync::Arc<klock::htcell::HtCell>,
     /// The objects: the registry with its observers, timers and ports.
     pub reg: alloc::sync::Arc<kcore::object::Registry<kcore::ipc::KObj>>,
-    /// The system-wide ceilings (PL8): processes and user threads are checked against them, the object and IPC ones live in the registry.
+    /// The system-wide ceilings (PL8): processes and user threads are checked against them, the object ones live in the registry.
     pub backstops: kcore::limits::Backstops,
     /// The processes that are out under `backstops.processes`: exact, with a stock per hart.
     pub process_count: kcore::backstop::Backstop,

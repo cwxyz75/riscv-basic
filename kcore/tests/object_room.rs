@@ -107,7 +107,7 @@ fn the_object_cap_is_a_setting_and_the_tables_grow_to_meet_it() {
     let mut own_reg = kcore::ipc::KOwned::new();
     let mut reg = own_reg.cx();
     let cap = abi::limits::MAX_OBJECTS + 1000;
-    reg.set_caps(cap, abi::limits::MAX_IPC_BYTES);
+    reg.set_object_cap(cap);
     let mut t = HandleTable::new(8);
     let mut jobs = Jobs::new();
     let mut q = Quota::uncharged(&mut jobs);
@@ -206,7 +206,7 @@ fn a_promised_object_counts_against_the_cap_until_it_is_made_or_given_back() {
     for i in 0..4u64 {
         reg.create(KObj::Vmo(kcore::aspace::VmoRef { id: i, uid: i }, 0));
     }
-    reg.set_caps(6, abi::limits::MAX_IPC_BYTES);
+    reg.set_object_cap(6);
     let mut t = HandleTable::new(8);
     let mut jobs = Jobs::new();
     let mut q = Quota::uncharged(&mut jobs);

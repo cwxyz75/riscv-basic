@@ -1519,9 +1519,9 @@ pub mod limits {
     /// Live user threads in the whole system (each costs a 32 KiB kernel stack). The floor of the RAM-derived backstop (`kcore::limits::Backstops::for_ram`,
     /// KERNEL-V1-SPEC 2.5); a job's quota is what a program meets first.
     pub const MAX_USER_THREADS: usize = 4096;
-    /// Bytes buffered in all channels and sockets together: the floor of the RAM-derived backstop (`kcore::limits::Backstops::for_ram`, KERNEL-V1-SPEC 2.5; a
-    /// job's quota is what a program meets first); a write that would exceed it fails with NO_MEMORY.
-    pub const MAX_IPC_BYTES: usize = 2 * 1024 * 1024;
+    /// The most port bindings one object takes (from all ports together), and the most one port holds (IPK4, OD406 (3)): a bound on the work of one call, since a
+    /// wake of an object tells every binding of it in one hold. `port_bind` past it is QUOTA.
+    pub const MAX_BINDINGS_PER_OBJECT: usize = 65_536;
     /// The default capacity of a socket end's inbound data, in bytes (IPK2): a ceiling the end's holder may set (`socket_set_capacity`), not a reservation.
     pub const SOCKET_CAPACITY_DEFAULT: usize = 65536;
     /// The most bytes one `socket_write` or `socket_read` moves, whatever the capacity (IPK2): more is TOO_BIG.

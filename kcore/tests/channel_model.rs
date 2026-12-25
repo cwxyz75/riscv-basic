@@ -13,9 +13,9 @@ use common::{Rng, SEEDS, STEPS};
 use kcore::handle::HandleTable;
 use kcore::ipc::{self, CHANNEL_CAPACITY_MIN, HANDLE_COST, MSG_OVERHEAD};
 
-/// What a message of `len` data bytes and no handles costs the queue.
+/// What a message of `len` data bytes and no handles costs the queue (IPK4: the heap it holds, its data block at the allocator's size for it).
 fn cost(len: usize) -> usize {
-    len + MSG_OVERHEAD
+    ipc::message_cost(len, 0)
 }
 
 /// The model: the room for a message of `len` bytes in a queue holding `q` (the data lengths) under `capacity`.
@@ -162,11 +162,23 @@ fn the_threshold_edges() {
         ipc::channel_write(&mut reg, &mut table, x, &big, &[]),
         Err(Status::ShouldWait)
     );
-    // one byte under what is left still writes, one byte over does not
-    ipc::channel_write(&mut reg, &mut table, x, &big[..left - MSG_OVERHEAD], &[]).unwrap();
+    // (IPK4: a data block is charged at the allocator's size for it, a power of two) the largest block whose cost is within what is left writes, the next does not
+    assert!(
+        cost(16384) > left && cost(8192) <= left,
+        "the arithmetic of this test"
+    );
     assert_eq!(
-        ipc::channel_write(&mut reg, &mut table, x, &[], &[]),
-        Err(Status::ShouldWait),
+        ipc::channel_write(&mut reg, &mut table, x, &big[..16384], &[]),
+        Err(Status::ShouldWait)
+    );
+    ipc::channel_write(&mut reg, &mut table, x, &big[..8192], &[]).unwrap();
+    let mut more = 0;
+    while ipc::channel_write(&mut reg, &mut table, x, &[], &[]).is_ok() {
+        more += 1;
+    }
+    assert_eq!(
+        more,
+        (left - cost(8192)) / MSG_OVERHEAD,
         "the queue is full to the byte"
     );
 
@@ -275,30 +287,17 @@ fn writable_is_room_for_the_minimum_and_a_write_after_it_fits() {
     let mut reg = own_reg.cx();
     let mut table = HandleTable::new(1024);
     let (x, y) = ipc::channel_create(&mut reg, &mut table).unwrap();
-    let spare = 1000;
+    let spare = ipc::message_cost(512, 0);
     ipc::channel_set_capacity(&mut reg, &table, y, (CHANNEL_CAPACITY_MIN + spare) as u64).unwrap();
     let w = |reg: &kcore::object::Registry<kcore::ipc::KObj>, table: &HandleTable| {
         ipc::signals_of(reg, table, x).unwrap() & signals::WRITABLE != 0
     };
-    // a message of `spare` cost leaves room for the minimum exactly; one byte more does not
-    ipc::channel_write(
-        &mut reg,
-        &mut table,
-        x,
-        &vec![0u8; spare - MSG_OVERHEAD],
-        &[],
-    )
-    .unwrap();
+    // a message of `spare` cost leaves room for the minimum exactly; the next size of block does not (a data block is charged as a power of two)
+    assert_eq!(cost(512), spare);
+    ipc::channel_write(&mut reg, &mut table, x, &vec![0u8; 512], &[]).unwrap();
     assert!(w(&reg, &table), "room for the minimum to the byte");
     ipc::channel_read(&mut reg, &mut table, y, limits::MAX_MSG_BYTES, 0).unwrap();
-    ipc::channel_write(
-        &mut reg,
-        &mut table,
-        x,
-        &vec![0u8; spare - MSG_OVERHEAD + 1],
-        &[],
-    )
-    .unwrap();
+    ipc::channel_write(&mut reg, &mut table, x, &vec![0u8; 513], &[]).unwrap();
     assert!(!w(&reg, &table), "one byte short of the minimum");
     ipc::channel_read(&mut reg, &mut table, y, limits::MAX_MSG_BYTES, 0).unwrap();
     assert!(w(&reg, &table));
@@ -318,17 +317,18 @@ fn writable_is_room_for_the_minimum_and_a_write_after_it_fits() {
 fn the_minimum_capacity_is_derived() {
     assert_eq!(
         CHANNEL_CAPACITY_MIN,
-        limits::MAX_MSG_BYTES + limits::MAX_MSG_HANDLES * HANDLE_COST + MSG_OVERHEAD
+        ipc::message_cost(limits::MAX_MSG_BYTES, limits::MAX_MSG_HANDLES)
     );
     assert_eq!(HANDLE_COST, std::mem::size_of::<kcore::handle::Entry>());
     assert_eq!(HANDLE_COST, 24);
-    assert_eq!(MSG_OVERHEAD, 548, "the overhead the figure is built on");
-    assert_eq!(CHANNEL_CAPACITY_MIN, 72_156);
+    // (IPK4: the data block and the block of handle entries are charged at the allocator's size for them: 65,536 and 253 * 24 = 6,072, a block of 8,192)
     assert_eq!(
         CHANNEL_CAPACITY_MIN,
-        65_536 + 253 * 24 + MSG_OVERHEAD,
-        "72,156 with a 548-byte overhead (the transaction-id index of CALL2 is gone: 100 bytes a message less)"
+        65_536 + 8_192 + MSG_OVERHEAD,
+        "a maximum message, its 253 handles' block and the overhead"
     );
+    assert_eq!(MSG_OVERHEAD, 616, "the overhead the figure is built on");
+    assert_eq!(CHANNEL_CAPACITY_MIN, 74_344);
     const { assert!(limits::CHANNEL_CAPACITY_DEFAULT > CHANNEL_CAPACITY_MIN) };
 }
 
@@ -338,7 +338,7 @@ fn the_minimum_capacity_is_derived() {
 fn thousands_of_small_messages_queue() {
     let mut own_reg = kcore::ipc::KOwned::new();
     let mut reg = own_reg.cx();
-    reg.set_caps(1 << 20, 1 << 30);
+    reg.set_object_cap(1 << 20);
     let mut table = HandleTable::new(64);
     let (x, y) = ipc::channel_create(&mut reg, &mut table).unwrap();
     let n = 10_000usize;

@@ -124,7 +124,7 @@ fn a_teardown_pays_a_chain_of_ten_thousand_in_slices_by_its_own_caller() {
     let n = 10_000;
     let mut own = kcore::ipc::KOwned::new();
     let mut reg = own.cx();
-    reg.set_caps(4 * n, 1 << 30);
+    reg.set_object_cap(4 * n);
     let mut t = HandleTable::new(16);
     let mut next = None;
     for _ in 0..n {

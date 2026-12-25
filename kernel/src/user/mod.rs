@@ -364,7 +364,7 @@ fn fresh_state() {
     // (KLIM8: the table of the processes on their way out, one slot for each of those cells, indexed by the cell)
     crate::ledger::init_dying(b.processes);
     dying::init(b.processes);
-    s.objs().set_caps(b.objects, b.ipc_bytes);
+    s.objs().set_object_cap(b.objects);
     // (OSP4 phase 2) an observer record for every thread the kernel-stack window can hold (user and kernel): sized now, while the registry owns its shared part
     // alone, then one share is kept for good (`obj_shared`)
     if s.reg_boot()

@@ -83,7 +83,7 @@ impl W {
             t: HandleTable::new(1 << 16),
             jobs: Jobs::new(),
         };
-        w.own.cx().set_caps(1 << 20, 1 << 30);
+        w.own.cx().set_object_cap(1 << 20);
         w
     }
     fn pair(&mut self, j: JobId) -> Result<(abi::Handle, abi::Handle), Status> {

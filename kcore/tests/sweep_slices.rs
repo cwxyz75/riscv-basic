@@ -262,7 +262,7 @@ fn a_close_that_frees_a_chain_is_paid_in_bounded_slices() {
         let mut own_reg = kcore::ipc::KOwned::new();
         let mut reg = own_reg.cx();
         let mut sw = Sweep::new();
-        reg.set_caps(4 * n, 1 << 30);
+        reg.set_object_cap(4 * n);
         let mut t = HandleTable::new(16);
         let mut next: Option<(Handle, Handle)> = None;
         for _ in 0..n {
@@ -474,7 +474,7 @@ fn a_handle_duplicated_behind_the_scan_whose_source_is_then_closed_is_kept_by_th
 fn an_end_with_a_deep_queue_is_destroyed_in_bounded_slices() {
     let mut own_reg = kcore::ipc::KOwned::new();
     let mut reg = own_reg.cx();
-    reg.set_caps(1 << 20, 1 << 30);
+    reg.set_object_cap(1 << 20);
     let mut t = HandleTable::new(1 << 17);
     let (a, b) = channel_create(&mut reg, &mut t).unwrap();
     kcore::ipc::channel_set_capacity(&mut reg, &t, b, 1 << 40).unwrap();
