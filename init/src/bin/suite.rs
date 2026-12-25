@@ -22445,17 +22445,18 @@ fn spawn_boot_program(name: &[u8], roles: Vec<(Role, u32)>, hs: &[u64]) -> Resul
 
 /// NR15 (OD420, no timer for an event): the console server holds what it cannot give a stalled client until the client reads, and wakes for nothing
 /// meanwhile. The terminal's client is a hand in a job with an 8 KiB IPC limit, which does not read while a hundred lines are typed on the serial line:
-/// the socket takes what the quota allows, then a write is refused for the quota with bytes unread (SHOULD_WAIT, NR14) and the rest waits in the
-/// server (up to its 4 KiB), with no retry on a 10 ms timer. Across a second of the stall the server's CPU time stays under 2 ms (the retry timer
+/// the socket takes what the limit allows (IPK2: the pages are the maker's kernel bytes: the limit is the pair, so the socket holds its reserve page and no more), then a write
+/// is refused for the limit with bytes unread (SHOULD_WAIT, NR14) and the rest waits in the server (up to its 4 KiB), with no retry on a 10 ms timer. Across a second of the stall the server's CPU time stays under 2 ms (the retry timer
 /// woke it a hundred times in that second); then the client reads and every line is there, in order (the hash).
 fn consoled_holds_a_stalled_clients_lines_until_it_reads() -> Outcome {
     let root = root_job()?;
-    let poor = stream_proto::ipc_job(root, 8 * 1024)?;
+    let poor = stream_proto::ipc_job(root, u64::MAX)?;
     let hand = stream_proto::Hand::start(poor)?;
     let tty_theirs = hand
         .cmd(b'C', 0, None)?
         .handle
         .ok_or_else(|| msg_at(line!()))?;
+    pin_kernel_bytes_plus(poor, 0)?;
     let (serial_ours, serial_theirs) = socket()?;
     let (ctl, ctl_theirs) = channel()?;
     let consoled = spawn_boot_program(
@@ -22544,24 +22545,19 @@ fn consoled_holds_a_stalled_clients_lines_until_it_reads() -> Outcome {
     Ok(())
 }
 
-/// NR15 (S4-SPEC: "dropped and counted"): output the serial line's socket refuses for a spent quota with **nothing unread in that socket** (no read can make room, and
-/// no event would say so; with bytes unread it would be SHOULD_WAIT) is dropped and counted, not retried on a timer: the server stays idle, and when the quota is back
-/// the next output is followed by `\r\n[console: N bytes dropped]\r\n`. The serial pair is made by a hand of a job whose quota a second hand spent in a private socket.
-fn consoled_drops_and_counts_what_a_spent_quota_refuses() -> Outcome {
+/// NR15 (S4-SPEC: "dropped and counted"), IPK2: output to the serial line's socket is **not** dropped for a spent limit: a write to an empty socket is taken whole whatever the job has
+/// left (its reserve page was paid with the pair), and one to a socket with bytes unread and room in its page is taken too; `QUOTA` is no answer of `socket_write`, so the console's
+/// "dropped" notice has nothing to count. The serial pair is made by a hand whose job's limit is then set to the pair; consoled writes with the limit spent, and
+/// every byte arrives, with no notice.
+fn consoled_loses_no_output_to_a_spent_quota() -> Outcome {
     let root = root_job()?;
-    let poor = stream_proto::ipc_job(root, 16 * 1024)?;
+    let poor = stream_proto::ipc_job(root, u64::MAX)?;
     let hand = stream_proto::Hand::start(poor)?;
     let serial_theirs = hand
         .cmd(b'C', 0, None)?
         .handle
         .ok_or_else(|| msg_at(line!()))?;
-    let filler = stream_proto::Hand::start(poor)?;
-    let private = filler
-        .cmd(b'C', 0, None)?
-        .handle
-        .ok_or_else(|| msg_at(line!()))?;
-    let block = [9u8; 1024];
-    while sys::socket_write(private, block.as_ptr(), block.len()).status == 0 {}
+    pin_kernel_bytes_plus(poor, 0)?;
     let (tty_ours, tty_theirs) = socket()?;
     let (ctl, ctl_theirs) = channel()?;
     let consoled = spawn_boot_program(
@@ -22570,23 +22566,17 @@ fn consoled_drops_and_counts_what_a_spent_quota_refuses() -> Outcome {
         &[serial_theirs, tty_theirs, ctl_theirs],
     )?;
     let mut procs = KillProcsOnDrop(vec![consoled]);
-    // five bytes of output while the quota is spent: refused, dropped
     ensure_eq!(
         sys::socket_write(tty_ours, b"hello".as_ptr(), 5).status,
         0,
         "output"
     );
-    nap(300)?;
-    let q = hand.cmd(b'Q', 0, None)?;
-    ensure_eq!((q.a, q.status), (0, 0), "nothing reached the serial socket");
-    // the quota comes back (the second hand ends); more output; the notice follows it
-    filler.finish();
     ensure_eq!(
         sys::socket_write(tty_ours, b"ok".as_ptr(), 2).status,
         0,
         "more output"
     );
-    let want = b"ok\r\n[console: 5 bytes dropped]\r\n";
+    let want = b"hellook";
     let (mut got, mut hash) = (0usize, 0u32);
     let until = sys::clock_get() + 10_000;
     while got < want.len() {
@@ -22601,20 +22591,19 @@ fn consoled_drops_and_counts_what_a_spent_quota_refuses() -> Outcome {
             nap(20)?;
         }
     }
-    ensure_eq!(got, want.len(), "the output and the notice, and no more");
+    ensure_eq!(got, want.len(), "the output, and no notice after it");
     let mut h = 2_166_136_261u32;
     for &b in want {
         h = (h ^ u32::from(b)).wrapping_mul(16_777_619);
     }
-    ensure_eq!(
-        hash,
-        h,
-        "the notice counts the five bytes that were refused"
-    );
+    ensure_eq!(hash, h, "the bytes, in order");
+    nap(300)?;
+    let q = hand.cmd(b'Q', 0, None)?;
+    ensure_eq!(q.a, 0, "nothing more: no dropped-bytes notice");
     procs.done(consoled);
     sys::process_kill(consoled, -1);
     sys::handle_close(consoled);
-    for h in [tty_ours, ctl, private] {
+    for h in [tty_ours, ctl] {
         sys::handle_close(h);
     }
     hand.finish();
@@ -25368,6 +25357,11 @@ fn child_ready(p: u64, mine: u64) -> Outcome {
 /// Set job `j`'s kernel-byte limit to its use, once the use has held still for two naps, and check that the use is still the limit after the
 /// limit is set (a charge that came in between is taken into a new limit): from then on no kernel bytes can be charged to `j`. The limit.
 fn pin_kernel_bytes(j: u64) -> Result<u64, Detail> {
+    pin_kernel_bytes_plus(j, 0)
+}
+
+/// `pin_kernel_bytes` with `extra` bytes of room beyond the use (IPK2: pages of a socket's data, which are the maker's kernel bytes).
+fn pin_kernel_bytes_plus(j: u64, extra: u64) -> Result<u64, Detail> {
     let mut used = job_use(j, R::KernelBytes)?.0;
     let mut steady = 0u32;
     for _ in 0..100 {
@@ -25392,7 +25386,7 @@ fn pin_kernel_bytes(j: u64) -> Result<u64, Detail> {
             u64::MAX,
             u64::MAX,
             u64::MAX,
-            used,
+            used + extra,
             u64::MAX,
         ];
         ensure_eq!(
@@ -25402,7 +25396,7 @@ fn pin_kernel_bytes(j: u64) -> Result<u64, Detail> {
         );
         let now = job_use(j, R::KernelBytes)?.0;
         if now == used {
-            return Ok(used);
+            return Ok(used + extra);
         }
         used = now;
     }
@@ -31231,7 +31225,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
     if stat(203, 0) == 0 {
         return Ok(());
     }
-    let scenarios: [(&str, fn()); 18] = [
+    let scenarios: [(&str, fn()); 19] = [
         ("channel", || {
             let r = sys::channel_create();
             if r.status != 0 {
@@ -31308,6 +31302,20 @@ fn kernel_allocation_failure_sweep() -> Outcome {
                 if s.a2 != 0 {
                     sys::handle_close(s.a2 as u64);
                 }
+            }
+        }),
+        ("socket write and read", || {
+            // (IPK2: a write to an empty socket is taken whatever the heap says; a bigger one stages pages; every call returns)
+            let s = sys::socket_create();
+            if s.status == 0 {
+                let (a, b) = (s.a1 as u64, s.a2 as u64);
+                let data = [5u8; 5000];
+                let _ = sys::socket_write(a, data.as_ptr(), 100);
+                let _ = sys::socket_write(a, data.as_ptr(), 5000);
+                let mut back = [0u8; 5100];
+                let _ = sys::socket_read(b, back.as_mut_ptr(), back.len());
+                sys::handle_close(a);
+                sys::handle_close(b);
             }
         }),
         ("process create", || {
@@ -32694,7 +32702,7 @@ fn threads_left_behind_when_init_exits() -> Outcome {
 
 // --- Sockets and ports (S3c-3) --------------------------------------------------------------
 
-const SOCKET_BUFFER: usize = 65536;
+const SOCKET_BUFFER: usize = rt::abi::limits::SOCKET_CAPACITY_DEFAULT;
 
 fn socket() -> Result<(u64, u64), Detail> {
     let r = ok(sys::socket_create(), "socket_create")?;
@@ -32750,6 +32758,46 @@ extern "C" fn worker_write_when_writable(arg: usize) -> ! {
     sys::thread_exit(if w.status == 0 { w.a1 as i32 } else { 2 })
 }
 
+/// IPK2: `socket_set_capacity`'s errors in order, and a write with flags it does not know.
+fn socket_set_capacity_checks_its_arguments() -> Outcome {
+    let (a, b) = socket()?;
+    let e = event()?;
+    ensure_eq!(
+        st(sys::socket_set_capacity(BAD, 1 << 20)),
+        Some(S::BadHandle),
+        "no such handle"
+    );
+    ensure_eq!(
+        st(sys::socket_set_capacity(e, 1 << 20)),
+        Some(S::WrongType),
+        "an event"
+    );
+    let write_only = ok(sys::handle_duplicate(b, Rights::WRITE.0), "duplicate")?.a1 as u64;
+    ensure_eq!(
+        st(sys::socket_set_capacity(write_only, 0)),
+        Some(S::AccessDenied),
+        "the right before the figure"
+    );
+    for bad in [0u64, 1, 4095] {
+        ensure_eq!(
+            st(sys::socket_set_capacity(b, bad)),
+            Some(S::InvalidArgs),
+            "{bad} bytes"
+        );
+    }
+    ensure_eq!(
+        st(sys::socket_set_capacity(b, 4096)),
+        Some(S::Ok),
+        "one page"
+    );
+    ensure_eq!(
+        st(sys::socket_write_flags(a, b"x".as_ptr(), 1, 1 << 40)),
+        Some(S::InvalidArgs),
+        "a flag the call does not know"
+    );
+    Ok(())
+}
+
 fn socket_syscalls() -> Outcome {
     let (a, b) = socket()?;
     let mut buf = [0u8; 16];
@@ -32798,7 +32846,15 @@ fn socket_syscalls() -> Outcome {
         "an empty write is fine"
     );
     let r = sys::socket_read(b, buf.as_mut_ptr(), 10);
-    ensure_eq!((r.status, r.a1), (0, 10), "make room");
+    ensure_eq!((r.status, r.a1), (0, 10), "ten bytes read");
+    ensure_eq!(
+        sys::object_signals(a).a1 as u32 & sig::WRITABLE,
+        0,
+        "ten bytes give no page back: still not WRITABLE (IPK2)"
+    );
+    let mut page = [0u8; 4096];
+    let r = sys::socket_read(b, page.as_mut_ptr(), 4096);
+    ensure_eq!((r.status, r.a1), (0, 4096), "a page read: room");
     ensure_eq!(
         sys::object_signals(a).a1 as u32 & sig::WRITABLE,
         sig::WRITABLE,
@@ -32807,8 +32863,8 @@ fn socket_syscalls() -> Outcome {
     let w = sys::socket_write(a, big.as_ptr(), 100);
     ensure_eq!(
         (w.status, w.a1),
-        (0, 10),
-        "a short write of the room that was left"
+        (0, 100),
+        "a write into the page given back"
     );
     // errors
     ensure_eq!(
@@ -33094,8 +33150,9 @@ fn a_blocked_writer_wakes_when_space_appears() -> Outcome {
         Some(S::BadState),
         "the writer is still blocked"
     );
-    let mut buf = [0u8; 8];
-    sys::socket_read(b, buf.as_mut_ptr(), 8);
+    // (IPK2: a read wakes the writer when it gives a page back: eight bytes give none)
+    let mut buf = [0u8; 4096];
+    sys::socket_read(b, buf.as_mut_ptr(), 4096);
     let r = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 500);
     ensure_eq!(r.status, 0, "the writer was woken by our read");
     ensure_eq!(sys::thread_exit_code(t).a1, 3, "and wrote 3 bytes");
@@ -34866,40 +34923,396 @@ fn kill_a_child_blocked_in_port_wait() -> Outcome {
 
 // Regression tests from the independent review of S3c-3.
 
+/// IPK2: a socket's data is pages of the maker's kernel bytes, so a job's limit bounds it: sockets are made in a job with 2 MiB of kernel bytes and filled with 64 KiB writes
+/// until the job says no (a pair refused at creation with QUOTA, or a write that waits for a read: SHOULD_WAIT), with what they hold in pages, never past the limit and
+/// never as NO_MEMORY or QUOTA from a write; closing them gives every byte back.
 fn socket_memory_is_bounded() -> Outcome {
+    const LIMIT: u64 = 2 * 1024 * 1024;
+    let root = root_job()?;
+    let j = job_kb(root, u64::MAX, u64::MAX, u64::MAX, LIMIT)?;
     let chunk = [7u8; SOCKET_BUFFER];
-    // (the system-wide budget is derived from RAM, PL8: stat 121; a few sockets more than it holds must be refused)
-    let most = sys::debug_stat(121) as usize / SOCKET_BUFFER + 16;
-    let mut pairs = vec![(0u64, 0u64); most];
-    let mut n = 0;
-    let mut hit_the_limit = false;
-    while n < pairs.len() {
-        let (a, b) = socket()?;
-        pairs[n] = (a, b);
-        n += 1;
-        let r = sys::socket_write(a, chunk.as_ptr(), chunk.len());
+    let mut pairs = Vec::new();
+    let mut queued = 0usize;
+    let mut refused_at_creation = false;
+    for _ in 0..200 {
+        let r = sys::socket_create_in(j);
         if r.status != 0 {
-            ensure_eq!(
-                st(r),
-                Some(S::NoMemory),
-                "the system-wide budget is NO_MEMORY"
-            );
-            hit_the_limit = true;
+            ensure_eq!(st(r), Some(S::Quota), "a pair that does not fit the limit");
+            refused_at_creation = true;
             break;
         }
+        let (a, b) = (r.a1 as u64, r.a2 as u64);
+        pairs.push((a, b));
+        let w = sys::socket_write(a, chunk.as_ptr(), chunk.len());
+        match st(w) {
+            Some(S::Ok) => queued += w.a1,
+            other => return Err(detail(&format!("a write into an empty socket: {other:?}"))),
+        }
+        // (the rest of the buffer: pages charged until the limit, then the answer is SHOULD_WAIT, never QUOTA or NO_MEMORY)
+        let w = sys::socket_write(a, chunk.as_ptr(), chunk.len());
+        match st(w) {
+            Some(S::Ok) => queued += w.a1,
+            Some(S::ShouldWait) => {}
+            other => return Err(detail(&format!("a write at the limit: {other:?}"))),
+        }
     }
-    ensure!(hit_the_limit, "{most} sockets of 64 KiB were accepted");
-    // closing the sockets gives the budget back
-    for &(a, b) in &pairs[..n] {
+    ensure!(
+        refused_at_creation,
+        "{} pairs filled and none refused",
+        pairs.len()
+    );
+    let (used, limit) = job_use(j, R::KernelBytes)?;
+    ensure_eq!(limit, LIMIT, "the job's limit");
+    ensure!(
+        used <= LIMIT,
+        "the pages are within the limit ({used} of {LIMIT})"
+    );
+    ensure!(
+        (queued as u64) <= LIMIT && (queued as u64) * 2 >= LIMIT / 2,
+        "{queued} bytes queued in a job of {LIMIT} kernel bytes"
+    );
+    ensure_eq!(ipc_bytes_used(j)?, 0, "sockets are not queued IPC bytes");
+    // closing the sockets gives the bytes back
+    for &(a, b) in &pairs {
         sys::handle_close(a);
         sys::handle_close(b);
     }
-    let (a, _b) = socket()?;
+    job_settled(j, R::KernelBytes, 0)?;
+    let (a, _b) = {
+        let r = ok(sys::socket_create_in(j), "room again")?;
+        (r.a1 as u64, r.a2 as u64)
+    };
     ensure_eq!(
         sys::socket_write(a, chunk.as_ptr(), chunk.len()).status,
         0,
-        "room again"
+        "and a write goes in"
     );
+    sys::handle_close(j);
+    Ok(())
+}
+
+fn ipc_bytes_used(j: u64) -> Result<u64, Detail> {
+    Ok(job_use(j, R::IpcBytes)?.0)
+}
+
+/// IPK2: an end's reserve is paid with the end, so a write of up to `PIPE_BUF` to an empty socket is taken whole whatever the job has left: the job's limit is the pair
+/// and nothing more, and the write is neither QUOTA nor NO_MEMORY; the next write waits (SHOULD_WAIT) until a read gives a page back.
+fn an_empty_socket_takes_a_write_at_a_spent_quota() -> Outcome {
+    let root = root_job()?;
+    let j = job_kb(root, u64::MAX, u64::MAX, u64::MAX, u64::MAX)?;
+    let r = ok(sys::socket_create_in(j), "a pair in the job")?;
+    let (a, b) = (r.a1 as u64, r.a2 as u64);
+    let used = job_use(j, R::KernelBytes)?.0;
+    let mut limits = OPEN_LIMITS;
+    limits[6] = used;
+    ensure_eq!(
+        st(sys::job_set_limits(j, &limits)),
+        Some(S::Ok),
+        "the limit is the pair"
+    );
+    ensure_eq!(
+        st(sys::socket_create_in(j)),
+        Some(S::Quota),
+        "a second pair does not fit"
+    );
+    let block = [3u8; 4096];
+    let atomic = rt::abi::socket_write_flags::ATOMIC;
+    for (len, flags) in [(1usize, 0u64), (100, 0), (4096, atomic), (4096, 0)] {
+        let w = sys::socket_write_flags(a, block.as_ptr(), len, flags);
+        ensure_eq!(
+            (w.status, w.a1),
+            (0, len),
+            "an empty socket takes {len} bytes (flags {flags})"
+        );
+        let mut back = [0u8; 4096];
+        let r = sys::socket_read(b, back.as_mut_ptr(), 4096);
+        ensure_eq!((r.status, r.a1), (0, len), "and gives them back");
+    }
+    let w = sys::socket_write(a, block.as_ptr(), 4096);
+    ensure_eq!((w.status, w.a1), (0, 4096), "a page");
+    ensure_eq!(
+        st(sys::socket_write(a, block.as_ptr(), 1)),
+        Some(S::ShouldWait),
+        "with a byte unread the next waits: not QUOTA"
+    );
+    ensure_eq!(
+        sys::object_signals(a).a1 as u32 & sig::WRITABLE,
+        0,
+        "WRITABLE is low until a page is read"
+    );
+    let mut back = [0u8; 4096];
+    ensure_eq!(
+        sys::socket_read(b, back.as_mut_ptr(), 4096).a1,
+        4096,
+        "the page is read"
+    );
+    ensure_eq!(
+        sys::object_signals(a).a1 as u32 & sig::WRITABLE,
+        sig::WRITABLE,
+        "and WRITABLE rises"
+    );
+    sys::handle_close(a);
+    sys::handle_close(b);
+    sys::handle_close(j);
+    Ok(())
+}
+
+static PIPE_NEXT: AtomicU32 = AtomicU32::new(0);
+static PIPE_BAD: AtomicU32 = AtomicU32::new(0);
+const PIPE_RECORD: usize = 3000;
+const PIPE_RECORDS: u32 = 300;
+
+/// A writer of whole records of `PIPE_RECORD` bytes, each filled with its own byte (`arg`), written with `ATOMIC`, waiting on WRITABLE at a refusal.
+extern "C" fn pipe_writer(arg: usize) -> ! {
+    let (end, id) = (PIPE_END.load(Ordering::SeqCst), arg as u8);
+    let rec = [id; PIPE_RECORD];
+    let atomic = rt::abi::socket_write_flags::ATOMIC;
+    for _ in 0..PIPE_RECORDS {
+        loop {
+            let w = sys::socket_write_flags(end, rec.as_ptr(), rec.len(), atomic);
+            if w.status == 0 {
+                if w.a1 != PIPE_RECORD {
+                    PIPE_BAD.fetch_add(1, Ordering::SeqCst);
+                }
+                break;
+            }
+            if w.status != S::ShouldWait.code() {
+                PIPE_BAD.fetch_add(1000, Ordering::SeqCst);
+                sys::thread_exit(1);
+            }
+            sys::object_wait(
+                end,
+                sig::WRITABLE | sig::PEER_CLOSED,
+                sys::clock_get() + 2000,
+            );
+        }
+    }
+    PIPE_NEXT.fetch_add(1, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+static PIPE_END: AtomicU64 = AtomicU64::new(0);
+
+/// IPK2 (OD429): a write of at most `PIPE_BUF` bytes is never interleaved with another's: three writers send records of 3,000 bytes (each a byte of its own, so a record crosses
+/// page boundaries) with `ATOMIC` into a socket whose capacity is two pages, and the reader sees every record whole and in one piece, each writer's all there.
+fn a_pipe_write_of_pipe_buf_never_interleaves() -> Outcome {
+    let (a, b) = socket()?;
+    ensure_eq!(
+        st(sys::socket_set_capacity(b, 8192)),
+        Some(S::Ok),
+        "two pages of room"
+    );
+    PIPE_END.store(a, Ordering::SeqCst);
+    PIPE_NEXT.store(0, Ordering::SeqCst);
+    PIPE_BAD.store(0, Ordering::SeqCst);
+    let writers = [
+        new_thread(pipe_writer, 1)?,
+        new_thread(pipe_writer, 2)?,
+        new_thread(pipe_writer, 3)?,
+    ];
+    let total = 3 * PIPE_RECORDS as usize * PIPE_RECORD;
+    let mut got = 0usize;
+    let mut rec = Vec::with_capacity(PIPE_RECORD);
+    let mut seen = [0u32; 4];
+    let until = sys::clock_get() + 60_000;
+    let mut buf = vec![0u8; 5000];
+    while got < total {
+        ensure!(
+            sys::clock_get() < until,
+            "{got} of {total} bytes read in time"
+        );
+        let r = sys::socket_read(b, buf.as_mut_ptr(), buf.len());
+        if r.status == S::ShouldWait.code() {
+            sys::object_wait(b, sig::READABLE, sys::clock_get() + 2000);
+            continue;
+        }
+        ensure_eq!(r.status, 0, "a read");
+        for &byte in &buf[..r.a1] {
+            rec.push(byte);
+            if rec.len() == PIPE_RECORD {
+                ensure!(
+                    rec.iter().all(|&x| x == rec[0]) && (1..=3).contains(&rec[0]),
+                    "a record at byte {} is not one writer's: {:?}...",
+                    got,
+                    &rec[..8]
+                );
+                seen[rec[0] as usize] += 1;
+                rec.clear();
+            }
+        }
+        got += r.a1;
+    }
+    ensure_eq!(
+        (seen[1], seen[2], seen[3]),
+        (PIPE_RECORDS, PIPE_RECORDS, PIPE_RECORDS),
+        "every writer's records all arrived, whole"
+    );
+    for t in writers {
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000);
+        sys::handle_close(t);
+    }
+    ensure_eq!(
+        PIPE_BAD.load(Ordering::SeqCst),
+        0,
+        "no write was short or failed"
+    );
+    sys::handle_close(a);
+    sys::handle_close(b);
+    Ok(())
+}
+
+/// IPK2: a capacity of one mebibyte is filled to the byte and drained in order: 64 KiB writes until SHOULD_WAIT take exactly 1 MiB (256 pages), the pattern comes back from
+/// 64 KiB reads, and the end is empty and writable again.
+fn a_capacity_of_one_mebibyte_is_filled_and_drained() -> Outcome {
+    const MIB: usize = 1 << 20;
+    let (a, b) = socket()?;
+    ensure_eq!(
+        st(sys::socket_set_capacity(b, MIB as u64)),
+        Some(S::Ok),
+        "a mebibyte"
+    );
+    let mut chunk = vec![0u8; SOCKET_BUFFER];
+    let mut sent = 0usize;
+    loop {
+        for (i, x) in chunk.iter_mut().enumerate() {
+            *x = ((sent + i) % 251) as u8;
+        }
+        let w = sys::socket_write(a, chunk.as_ptr(), chunk.len());
+        match st(w) {
+            Some(S::Ok) => sent += w.a1,
+            Some(S::ShouldWait) => break,
+            other => return Err(detail(&format!("filling: {other:?} after {sent}"))),
+        }
+        ensure!(sent <= MIB, "more than the capacity went in");
+    }
+    ensure_eq!(sent, MIB, "exactly the capacity fits");
+    ensure_eq!(
+        sys::object_signals(a).a1 as u32 & sig::WRITABLE,
+        0,
+        "full: not WRITABLE"
+    );
+    let mut got = 0usize;
+    let mut buf = vec![0u8; SOCKET_BUFFER];
+    while got < MIB {
+        let r = sys::socket_read(b, buf.as_mut_ptr(), buf.len());
+        ensure_eq!(r.status, 0, "a read at {got}");
+        ensure!(r.a1 > 0, "a read took bytes");
+        for (i, &x) in buf[..r.a1].iter().enumerate() {
+            ensure_eq!(x, ((got + i) % 251) as u8, "the byte at {}", got + i);
+        }
+        got += r.a1;
+    }
+    ensure_eq!(got, MIB, "every byte came back");
+    ensure_eq!(
+        st(sys::socket_read(b, buf.as_mut_ptr(), 1)),
+        Some(S::ShouldWait),
+        "drained"
+    );
+    ensure_eq!(
+        sys::object_signals(a).a1 as u32 & sig::WRITABLE,
+        sig::WRITABLE,
+        "WRITABLE again"
+    );
+    sys::handle_close(a);
+    sys::handle_close(b);
+    Ok(())
+}
+
+/// Where `a_writer_whose_buffer_waits_for_a_pager_does_not_hold_the_reserve` maps its pager's VMO (the first writer's buffer), the socket's end, and how the first write ended.
+const IPK2_MAP: u64 = 0x7c0_0000;
+static IPK2_END: AtomicU64 = AtomicU64::new(0);
+static IPK2_A_STATUS: AtomicU64 = AtomicU64::new(u64::MAX);
+static IPK2_A_WRITTEN: AtomicU64 = AtomicU64::new(0);
+
+/// A write of a page of the pager's VMO, which the pager has not supplied: the copy meets the absent page, the call stops and the kernel waits for the page after it, then makes it again.
+extern "C" fn ipk2_writer_a(_arg: usize) -> ! {
+    let r = sys::socket_write(IPK2_END.load(Ordering::SeqCst), IPK2_MAP as *const u8, 4096);
+    IPK2_A_WRITTEN.store(r.a1 as u64, Ordering::SeqCst);
+    IPK2_A_STATUS.store(u64::from(r.status as u32), Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// IPK2: a writer whose buffer waits for a pager holds nothing of the socket (neither a lock nor the reserve): while its page is owed, another writer to the same empty socket
+/// is taken at once, whole, and the reader gets those bytes; then the pager supplies the page, the first write completes and its bytes follow the other's. (The heap is not refused here:
+/// no test knob makes the kernel's heap refuse; the reserve's own claim, give-back and refusal paths are `kcore --test sockbuf_model` and `socket_allocfail`.)
+fn a_writer_whose_buffer_waits_for_a_pager_does_not_hold_the_reserve() -> Outcome {
+    let me = me()?;
+    let r = ok(sys::pager_create(), "pager_create")?;
+    let (pager, ch) = (r.a1 as u64, r.a2 as u64);
+    let v = ok(
+        sys::pager_create_vmo(pager, PG_KEY, 4096, 0),
+        "pager_create_vmo",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        st(sys::process_map(me, v, IPK2_MAP, 0, 4096, PF_R | PF_W | MW)),
+        Some(S::Ok),
+        "map the pager's VMO"
+    );
+    let (a, b) = socket()?;
+    IPK2_END.store(a, Ordering::SeqCst);
+    IPK2_A_STATUS.store(u64::MAX, Ordering::SeqCst);
+    let t = new_thread(ipk2_writer_a, 0)?;
+    let asked = sys::object_wait(ch, sig::READABLE, sys::clock_get() + 5000);
+    ensure_eq!(
+        asked.status,
+        0,
+        "the first write's copy asks the pager for a page"
+    );
+    ensure_eq!(
+        IPK2_A_STATUS.load(Ordering::SeqCst),
+        u64::MAX,
+        "the first write waits for the page"
+    );
+    // another writer, meanwhile: taken whole, at once
+    let other = [9u8; 1000];
+    let t0 = sys::clock_get();
+    let w = sys::socket_write(a, other.as_ptr(), other.len());
+    ensure_eq!(
+        (w.status, w.a1),
+        (0, 1000),
+        "the second writer's bytes are taken while the first waits"
+    );
+    ensure!(sys::clock_get() - t0 < 100, "and at once");
+    let mut back = [0u8; 1000];
+    let r = sys::socket_read(b, back.as_mut_ptr(), 1000);
+    ensure_eq!((r.status, r.a1), (0, 1000), "the reader has them");
+    ensure_eq!(back, other, "as they were written");
+    // the pager supplies the page: the first write goes in
+    PG_PAGER.store(pager, Ordering::SeqCst);
+    PG_CH.store(ch, Ordering::SeqCst);
+    PG_VMO.store(v, Ordering::SeqCst);
+    PG_STOP.store(0, Ordering::SeqCst);
+    PG_BAD.store(0, Ordering::SeqCst);
+    let server = new_thread(pg_server, 0)?;
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000).status,
+        0,
+        "the first write ends once the pager answers"
+    );
+    PG_STOP.store(1, Ordering::SeqCst);
+    sys::object_wait(server, sig::TERMINATED, sys::clock_get() + 10_000);
+    ensure_eq!(
+        (
+            IPK2_A_STATUS.load(Ordering::SeqCst),
+            IPK2_A_WRITTEN.load(Ordering::SeqCst)
+        ),
+        (0, 4096),
+        "the first write was taken whole"
+    );
+    let mut page = vec![0u8; 4096];
+    let r = sys::socket_read(b, page.as_mut_ptr(), 4096);
+    ensure_eq!((r.status, r.a1), (0, 4096), "its bytes");
+    ensure!(
+        page.iter().all(|&x| x == 1),
+        "the pager's page 0 (every byte 0 + 1)"
+    );
+    for h in [t, server] {
+        sys::handle_close(h);
+    }
+    ensure_eq!(st(sys::process_unmap(me, IPK2_MAP)), Some(S::Ok), "unmap");
+    for h in [a, b, v, pager, ch] {
+        sys::handle_close(h);
+    }
     Ok(())
 }
 
@@ -64999,24 +65412,24 @@ fn a_write_the_server_answers_with_no_progress_is_an_io_error() -> Outcome {
     r
 }
 
-/// NR12 (OD420, CONCURRENCY rule 4): `rt::io::write_all` on a socket whose job is at its queued-data limit returns QUOTA at the first refusal: one `socket_write`, no
-/// nap, no second try.
+/// NR12 (OD420, CONCURRENCY rule 4), IPK2: `rt::io::write_all` on a socket whose maker's job is at its limit with bytes unread is told SHOULD_WAIT and waits on the socket's
+/// WRITABLE: after its refusal it makes no `socket_write` (no nap, no second try on a timer) until a read gives a page back, and then goes on and finishes. The limit is the pair and
+/// one page; the writer is a thread (`write_all` of 32 KiB); the calls are counted by the census's per-call count (`debug_stat` 353) when it is on.
 fn a_write_all_refused_for_quota_fails_at_once_with_one_call() -> Outcome {
-    let (root, j) = ipc_limited_job(4096)?;
+    let root = root_job()?;
+    let j = job_kb(root, u64::MAX, u64::MAX, u64::MAX, u64::MAX)?;
     let (a, b) = {
-        let r = ok(sys::socket_create_in(j), "a socket in the limited job")?;
+        let r = ok(sys::socket_create_in(j), "a socket in the job")?;
         (r.a1 as u64, r.a2 as u64)
     };
-    // (NR14: a write refused for room while the reader holds unread bytes is SHOULD_WAIT; QUOTA at once is the case with nothing unread at the reader, so the job's limit is
-    // spent through a second pair, and `a`'s reader has nothing unread)
-    let (c, d) = {
-        let r = ok(
-            sys::socket_create_in(j),
-            "a second socket in the limited job",
-        )?;
-        (r.a1 as u64, r.a2 as u64)
-    };
-    let data = alloc::vec![1u8; 32 * 1024];
+    let used = job_use(j, R::KernelBytes)?.0;
+    let mut limits = OPEN_LIMITS;
+    limits[6] = used + 4096;
+    ensure_eq!(
+        st(sys::job_set_limits(j, &limits)),
+        Some(S::Ok),
+        "the limit: the pair and a page"
+    );
     let writes = || -> Option<u64> {
         let r = rt::syscall(
             rt::abi::syscall::DEBUG_STAT,
@@ -65031,47 +65444,68 @@ fn a_write_all_refused_for_quota_fails_at_once_with_one_call() -> Outcome {
         );
         (r.status == 0 && r.a1 as u64 != u64::MAX).then_some(r.a1 as u64)
     };
-    // (the job's limit holds one write's worth: the first write is taken and the next is refused. What one refused `socket_write` costs the census is the figure
-    // to hold `write_all` to: the kernel may enter a call twice, a quiet path and a full one)
-    let chunk = data.len().min(rt::abi::limits::SOCKET_BUFFER);
-    ensure_eq!(
-        st(sys::socket_write(c, data.as_ptr(), chunk)),
-        Some(S::Ok),
-        "the first write is taken, through the second pair"
-    );
-    ensure_eq!(
-        st(sys::socket_write(c, data.as_ptr(), chunk)),
-        Some(S::ShouldWait),
-        "with bytes unread at the reader, the refusal for room is SHOULD_WAIT (NR14)"
-    );
-    let base = writes();
-    ensure_eq!(
-        st(sys::socket_write(a, data.as_ptr(), chunk)),
-        Some(S::Quota),
-        "with nothing unread at the reader, the next is refused for QUOTA"
-    );
-    let one_cost = writes().zip(base).map(|(y, x)| y - x);
+    static WA_END: AtomicU64 = AtomicU64::new(0);
+    extern "C" fn write_all_32k(_: usize) -> ! {
+        static DATA: [u8; 32 * 1024] = [3u8; 32 * 1024];
+        let r = rt::io::write_all(WA_END.load(Ordering::SeqCst), &DATA);
+        sys::thread_exit(if r.is_ok() { 0 } else { 1 })
+    }
+    WA_END.store(a, Ordering::SeqCst);
+    let t = new_thread(write_all_32k, 0)?;
+    // the writer fills the page and the reserve, is refused (SHOULD_WAIT) and waits: WRITABLE is low and the thread is not done
+    let until = sys::clock_get() + 5000;
+    while sys::object_signals(a).a1 as u32 & sig::WRITABLE != 0 {
+        ensure!(
+            sys::clock_get() < until,
+            "the writer was never refused for room"
+        );
+        nap(5)?;
+    }
+    nap(50)?;
     let before = writes();
     let t0 = sys::clock_get();
-    let r = rt::io::write_all(a, &data);
-    let took = sys::clock_get() - t0;
+    nap(300)?;
     let after = writes();
-    ensure_eq!(r, Err(rt::io::IoError::Quota), "the refusal is the result");
-    ensure!(
-        took < 100,
-        "it fails at once, not after a wait of {took} ms"
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, 0).status,
+        S::TimedOut.code(),
+        "the writer waits for the reader"
     );
     match (before, after) {
-        (Some(x), Some(y)) => ensure_eq!(
-            Some(y - x),
-            one_cost,
-            "as many entries as one refused socket_write: no second try"
-        ),
+        (Some(x), Some(y)) => ensure_eq!(y - x, 0, "no socket_write while it waits: no timer, no second try in {} ms", sys::clock_get() - t0),
         _ => println!("a_write_all_refused_for_quota_fails_at_once_with_one_call: calls not counted, the census is off"),
     }
-    for h in [a, b, c, d, j, root] {
-        sys::handle_close(h);
+    // the reader reads what is there, a page at a time, and the writer goes on and finishes
+    let mut buf = [0u8; 4096];
+    let mut got = 0usize;
+    let until = sys::clock_get() + 20_000;
+    while got < 32 * 1024 {
+        ensure!(
+            sys::clock_get() < until,
+            "{got} of 32768 bytes read in time"
+        );
+        let r = sys::socket_read(b, buf.as_mut_ptr(), buf.len());
+        if r.status == 0 {
+            got += r.a1;
+        } else {
+            sys::object_wait(b, sig::READABLE, sys::clock_get() + 1000);
+        }
     }
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000).status,
+        0,
+        "the writer ends"
+    );
+    ensure_eq!(
+        sys::thread_exit_code(t).a1,
+        0,
+        "write_all went through, with no QUOTA"
+    );
+    sys::handle_close(t);
+    sys::handle_close(a);
+    sys::handle_close(b);
+    sys::handle_close(j);
+    sys::handle_close(root);
     Ok(())
 }
 
@@ -65762,14 +66196,14 @@ fn waitpid_for_a_continue_waits_for_the_event() -> Outcome {
     Ok(())
 }
 
-/// NR13 (5), NR14: a stream write that the job's IPC-bytes quota refuses with nothing unread at the reader fails at once with `ENOBUFS`, where it napped 10 ms at a time
-/// for a second and then said `ENOMEM`: a job that may queue 12 KiB, spent through one pipe (non-blocking, which ends in EAGAIN, the room-refused SHOULD_WAIT), then a write to a second pipe.
-fn a_stream_write_at_the_ipc_quota_is_enobufs_at_once() -> Outcome {
-    let code = ctest_fork_case_in(b"pipequota", u64::MAX, Some(12 * 1024))?;
+/// NR13 (5), NR14, IPK2: a pipe holds 64 KiB of pages and no write of it is QUOTA (it was ENOBUFS for a job's spent IPC quota): a non-blocking pipe filled with 4 KiB writes takes exactly
+/// 64 KiB, then EAGAIN; a read short of a page gives none back; a read that ends a page does.
+fn a_pipe_fills_to_its_capacity_and_a_page_read_makes_room() -> Outcome {
+    let code = ctest_fork_case(b"pipefill", u64::MAX)?;
     ensure_eq!(
         code,
         0,
-        "ctest fork pipequota exits 0 (1: pipe, 2: the first pipe took nothing, 3: the error was not ENOBUFS, 4: the refusal took 500 ms or more, 5: the first pipe never refused, 6: its refusal was not EAGAIN, 7: the second pipe took the bytes)"
+        "ctest fork pipefill exits 0 (1: pipe, 3: a refusal that was not EAGAIN, 4: the pipe never filled, 5: it did not hold 64 KiB, 6: a short read, 7: a write after a read short of a page, 8: the page read, 9: no room after it)"
     );
     Ok(())
 }
@@ -72776,6 +73210,22 @@ pub fn app_main() -> i32 {
         ),
         ("socket_memory_is_bounded", socket_memory_is_bounded),
         (
+            "an_empty_socket_takes_a_write_at_a_spent_quota",
+            an_empty_socket_takes_a_write_at_a_spent_quota,
+        ),
+        (
+            "a_pipe_write_of_pipe_buf_never_interleaves",
+            a_pipe_write_of_pipe_buf_never_interleaves,
+        ),
+        (
+            "a_capacity_of_one_mebibyte_is_filled_and_drained",
+            a_capacity_of_one_mebibyte_is_filled_and_drained,
+        ),
+        (
+            "a_writer_whose_buffer_waits_for_a_pager_does_not_hold_the_reserve",
+            a_writer_whose_buffer_waits_for_a_pager_does_not_hold_the_reserve,
+        ),
+        (
             "dead_port_bindings_vanish_at_once",
             dead_port_bindings_vanish_at_once,
         ),
@@ -73605,6 +74055,10 @@ pub fn app_main() -> i32 {
             a_write_the_server_answers_with_no_progress_is_an_io_error,
         ),
         (
+            "socket_set_capacity_checks_its_arguments",
+            socket_set_capacity_checks_its_arguments,
+        ),
+        (
             "a_write_all_refused_for_quota_fails_at_once_with_one_call",
             a_write_all_refused_for_quota_fails_at_once_with_one_call,
         ),
@@ -73629,8 +74083,8 @@ pub fn app_main() -> i32 {
             waitpid_for_a_continue_waits_for_the_event,
         ),
         (
-            "a_stream_write_at_the_ipc_quota_is_enobufs_at_once",
-            a_stream_write_at_the_ipc_quota_is_enobufs_at_once,
+            "a_pipe_fills_to_its_capacity_and_a_page_read_makes_room",
+            a_pipe_fills_to_its_capacity_and_a_page_read_makes_room,
         ),
         (
             "sigwait_waits_for_the_raise_with_no_tick",
@@ -74293,8 +74747,8 @@ pub fn app_main() -> i32 {
             stream_proto::a_client_at_quota_stalls_only_itself,
         ),
         (
-            "a_socket_write_with_nothing_unread_at_a_spent_quota_is_quota",
-            stream_proto::a_socket_write_with_nothing_unread_at_a_spent_quota_is_quota,
+            "a_pair_at_the_jobs_limit_is_refused_at_creation",
+            stream_proto::a_pair_at_the_jobs_limit_is_refused_at_creation,
         ),
         (
             "a_writer_at_the_readers_quota_waits_for_its_read",
@@ -74363,8 +74817,8 @@ pub fn app_main() -> i32 {
             consoled_holds_a_stalled_clients_lines_until_it_reads,
         ),
         (
-            "consoled_drops_and_counts_what_a_spent_quota_refuses",
-            consoled_drops_and_counts_what_a_spent_quota_refuses,
+            "consoled_loses_no_output_to_a_spent_quota",
+            consoled_loses_no_output_to_a_spent_quota,
         ),
         (
             "a_hangup_ends_the_console_when_the_foreground_has_ended",
@@ -74380,8 +74834,8 @@ pub fn app_main() -> i32 {
             net_tests::net_a_stream_at_its_clients_quota_resumes_when_the_client_reads,
         ),
         (
-            "net_a_client_with_no_quota_left_is_reset_not_retried",
-            net_tests::net_a_client_with_no_quota_left_is_reset_not_retried,
+            "net_a_client_at_a_spent_limit_keeps_its_stream",
+            net_tests::net_a_client_at_a_spent_limit_keeps_its_stream,
         ),
         (
             "net_dropped_streams_give_their_reservations_back",
@@ -75496,7 +75950,7 @@ pub fn app_main() -> i32 {
         "rt_ring_carries_records_over_futex_and_port_doorbells",
         "a_replace_held_off_by_an_unmap_waits_and_succeeds",
         "an_interrupt_reaches_a_quiet_futex_sleeper_on_another_hart",
-        "consoled_drops_and_counts_what_a_spent_quota_refuses",
+        "consoled_loses_no_output_to_a_spent_quota",
         "a_protect_held_off_by_a_replace_waits_and_succeeds",
         "a_thread_killed_before_it_ran_runs_no_user_code",
         "an_unlinked_disk_file_keeps_its_data_for_the_holder_of_its_vmo",

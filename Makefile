@@ -498,12 +498,17 @@ os-models-objects-ttab:
 	# wakes nobody, a hold node's edge ended and made again with no new generation)
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test hold_loom --test hold_prio_loom --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-hold-release-wakes-nobody was not caught by hold_loom' cargo test -p kcore --release --features fault-hold-release-wakes-nobody --test hold_loom --target-dir target/neg-loom
+	# (IPK2: two ATOMIC writers and a reader around a refusal, and its control: a read that clears `need`)
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test socket_need_loom --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-socket-need-cleared-on-read was not caught by socket_need_loom' cargo test -p kcore --release --features fault-socket-need-cleared-on-read --test socket_need_loom --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-hold-node-stale-retarget was not caught by hold_prio_loom' cargo test -p kcore --release --features fault-hold-node-stale-retarget --test hold_prio_loom --target-dir target/neg-loom
 	RUSTFLAGS="--cfg shuttle" cargo test -p klock --release --test holdtab_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-holdtab-free-early was not caught by holdtab_concurrency (shuttle)' cargo test -p klock --release --features fault-holdtab-free-early --test holdtab_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-holdtab-reuse-same-generation was not caught by holdtab_concurrency (shuttle)' cargo test -p klock --release --features fault-holdtab-reuse-same-generation --test holdtab_concurrency --target-dir target/neg-shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test hold_loom --test hold_prio_loom --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-hold-release-wakes-nobody was not caught by hold_loom (shuttle)' cargo test -p kcore --release --features fault-hold-release-wakes-nobody --test hold_loom --target-dir target/neg-shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test socket_need_loom --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-socket-need-cleared-on-read was not caught by socket_need_loom (shuttle)' cargo test -p kcore --release --features fault-socket-need-cleared-on-read --test socket_need_loom --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-hold-node-stale-retarget was not caught by hold_prio_loom (shuttle)' cargo test -p kcore --release --features fault-hold-node-stale-retarget --test hold_prio_loom --target-dir target/neg-shuttle
 	# OSP5: creation and the last close with no OBJ0 on several harts (makers and a looker; a hot creation's payer against the close of its job's last handle and a
 	# job_create; lock-free admission beside the full path's admission, creation and promise; a hot creation racing a sweep's start), and its two negative controls

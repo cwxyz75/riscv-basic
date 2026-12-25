@@ -4,7 +4,7 @@ use abi::limits::{MAX_MSG_BYTES, MAX_MSG_HANDLES};
 use abi::rights::Rights;
 use abi::status::Status;
 use abi::syscall as nr;
-use kcore::job::{JobId, Limits};
+use kcore::job::{JobId, Limits, Resource};
 use ksys::wide_argument_error;
 
 mod common;
@@ -983,7 +983,14 @@ fn big_messages_are_copied_outside_the_call() {
     assert_eq!(r.unwrap().unwrap().0, Some(4096));
     let (r, d) = w.call_split(nr::SOCKET_READ, [t, at, 8192, 0, 0, 0], None, true);
     assert_eq!(r.unwrap().unwrap().0, Some(4096));
-    assert_eq!(d.expect("left for the caller").data(), &msg[..]);
+    let d = d.expect("left for the caller");
+    assert_eq!(d.len(), 4096);
+    assert_eq!(w.finish(d).map(|r| r.map(|x| x.0)), Some(Ok(Some(4096))));
+    assert_eq!(
+        w.peek(at, 4096),
+        msg,
+        "the pages' bytes, copied out by the caller"
+    );
 }
 
 /// KLIM6: `channel_set_capacity(channel, bytes)` through the syscall layer: the errors in order (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED without READ, INVALID_ARGS below
@@ -1029,20 +1036,22 @@ fn channel_set_capacity_rows() {
     w.ok(nr::CHANNEL_SET_CAPACITY, [y, u64::MAX, 0, 0, 0, 0]);
 }
 
-/// The IPC-byte quota of the job, in `limit` bytes, and the two ends of a socket it created.
-fn socket_in_a_job(w: &mut World, limit: u64) -> (u64, u64) {
-    let job = w
-        .jobs
-        .create(
-            JobId::ROOT,
+/// IPK2: a job whose kernel-byte limit leaves room for `extra` pages of socket data beyond the two ends (each with its reserve), and the two ends of a socket it created.
+fn socket_in_a_job(w: &mut World, extra: u64) -> (u64, u64) {
+    let job = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    w.job = job;
+    let ends = w.pair(nr::SOCKET_CREATE);
+    let used = w.jobs.usage(job).unwrap().get(Resource::KernelBytes);
+    w.jobs
+        .set_limits(
+            job,
             Limits {
-                ipc_bytes: limit,
+                kernel_bytes: used + extra * 4096,
                 ..Limits::UNLIMITED
             },
         )
         .unwrap();
-    w.job = job;
-    w.pair(nr::SOCKET_CREATE)
+    ends
 }
 
 fn writable(w: &mut World, h: u64) -> bool {
@@ -1050,56 +1059,103 @@ fn writable(w: &mut World, h: u64) -> bool {
 }
 
 #[test]
-fn a_socket_write_refused_for_the_quota_with_bytes_unread_is_should_wait_until_a_read() {
-    // NR14: the reader holds bytes, so a read makes room: SHOULD_WAIT, WRITABLE low, and a read raises it
+fn a_socket_write_refused_for_the_quota_with_bytes_unread_is_should_wait_until_a_page_is_read() {
+    // NR14 (IPK2): the reader holds bytes, so a read gives a page back: SHOULD_WAIT, WRITABLE low, and the read of a page raises it
     let mut w = world();
-    let (x, y) = socket_in_a_job(&mut w, 64);
-    assert_eq!(w.ok(nr::SOCKET_WRITE, [x, BASE, 64, 0, 0, 0]).0, Some(64));
+    let (x, y) = socket_in_a_job(&mut w, 1);
+    assert_eq!(
+        w.ok(nr::SOCKET_WRITE, [x, BASE, 4096, 0, 0, 0]).0,
+        Some(4096)
+    );
     assert!(writable(&mut w, x));
     assert_eq!(
-        w.err(nr::SOCKET_WRITE, [x, BASE, 8, 0, 0, 0]),
-        Status::ShouldWait
-    );
-    assert!(!writable(&mut w, x));
-    w.ok(nr::SOCKET_READ, [y, BASE + 0x400, 4, 0, 0, 0]);
-    assert!(writable(&mut w, x), "the read raised WRITABLE");
-}
-
-#[test]
-fn a_socket_write_refused_for_the_quota_with_nothing_unread_is_quota() {
-    let mut w = world();
-    let (x, _y) = socket_in_a_job(&mut w, 64);
-    let (c, _d) = w.pair(nr::SOCKET_CREATE);
-    assert_eq!(w.ok(nr::SOCKET_WRITE, [c, BASE, 64, 0, 0, 0]).0, Some(64));
-    assert_eq!(
-        w.err(nr::SOCKET_WRITE, [x, BASE, 8, 0, 0, 0]),
-        Status::Quota
+        w.ok(nr::SOCKET_WRITE, [x, BASE, 4096, 0, 0, 0]).0,
+        Some(4096),
+        "the reserve"
     );
     assert!(
-        writable(&mut w, x),
-        "no read of this socket can help: WRITABLE stays"
+        !writable(&mut w, x),
+        "the limit refused the page, so the end remembers"
     );
-}
-
-#[test]
-fn a_socket_write_refused_for_the_system_budget_is_should_wait_with_bytes_unread_and_no_memory_without(
-) {
-    let mut w = world();
-    let (x, y) = w.pair(nr::SOCKET_CREATE);
-    let (c, _d) = w.pair(nr::SOCKET_CREATE);
-    assert_eq!(w.ok(nr::SOCKET_WRITE, [x, BASE, 64, 0, 0, 0]).0, Some(64));
-    w.objs.cx().set_caps(1 << 20, 64); // (the budget is spent)
     assert_eq!(
         w.err(nr::SOCKET_WRITE, [x, BASE, 8, 0, 0, 0]),
         Status::ShouldWait
     );
-    assert!(!writable(&mut w, x));
-    assert_eq!(
-        w.err(nr::SOCKET_WRITE, [c, BASE, 8, 0, 0, 0]),
-        Status::NoMemory
-    );
     w.ok(nr::SOCKET_READ, [y, BASE + 0x400, 4, 0, 0, 0]);
-    assert!(writable(&mut w, x));
+    assert!(!writable(&mut w, x), "four bytes give no page back");
+    w.ok(nr::SOCKET_READ, [y, BASE + 0x400, 4096, 0, 0, 0]);
+    assert!(writable(&mut w, x), "the read of a page raised WRITABLE");
+}
+
+#[test]
+fn an_empty_socket_takes_a_write_at_a_spent_quota() {
+    // the reserve was paid with the end: a write of up to PIPE_BUF to an empty end succeeds whatever the job has left, and QUOTA is no answer of socket_write
+    let mut w = world();
+    let (x, y) = socket_in_a_job(&mut w, 0);
+    assert_eq!(
+        w.ok(nr::SOCKET_WRITE, [x, BASE, 4096, 0, 0, 0]).0,
+        Some(4096)
+    );
+    assert_eq!(
+        w.err(nr::SOCKET_WRITE, [x, BASE, 8, 0, 0, 0]),
+        Status::ShouldWait
+    );
+    assert_eq!(
+        w.err(nr::SOCKET_CREATE, [0; 6]),
+        Status::Quota,
+        "a pair that does not fit the job's limit is refused at creation, not at the first write"
+    );
+    w.ok(nr::SOCKET_READ, [y, BASE + 0x400, 4096, 0, 0, 0]);
+    assert_eq!(w.ok(nr::SOCKET_WRITE, [x, BASE, 100, 0, 0, 0]).0, Some(100));
+}
+
+#[test]
+fn a_socket_write_flags_and_set_capacity_rows() {
+    use abi::limits::{PIPE_BUF, SOCKET_IO_MAX};
+    let mut w = world();
+    let (x, y) = w.pair(nr::SOCKET_CREATE);
+    let atomic = abi::socket_write_flags::ATOMIC;
+    assert_eq!(
+        w.err(
+            nr::SOCKET_WRITE,
+            [x, BASE, PIPE_BUF as u64 + 1, atomic, 0, 0]
+        ),
+        Status::InvalidArgs,
+        "ATOMIC is for writes up to PIPE_BUF"
+    );
+    assert_eq!(
+        w.err(nr::SOCKET_WRITE, [x, BASE, 1, 0x80, 0, 0]),
+        Status::InvalidArgs,
+        "an unknown flag"
+    );
+    assert_eq!(
+        w.err(
+            nr::SOCKET_WRITE,
+            [x, BASE, SOCKET_IO_MAX as u64 + 1, 0, 0, 0]
+        ),
+        Status::TooBig
+    );
+    assert_eq!(
+        w.ok(nr::SOCKET_WRITE, [x, BASE, PIPE_BUF as u64, atomic, 0, 0])
+            .0,
+        Some(PIPE_BUF as u64)
+    );
+    // set_capacity: the right, the floor, no maximum, below what is queued
+    let ro = w.narrow(y, Rights::WRITE);
+    assert_eq!(
+        w.err(nr::SOCKET_SET_CAPACITY, [ro, 4096, 0, 0, 0, 0]),
+        Status::AccessDenied
+    );
+    assert_eq!(
+        w.err(nr::SOCKET_SET_CAPACITY, [y, 4095, 0, 0, 0, 0]),
+        Status::InvalidArgs
+    );
+    w.ok(nr::SOCKET_SET_CAPACITY, [y, 4096, 0, 0, 0, 0]);
+    w.ok(nr::SOCKET_SET_CAPACITY, [y, u64::MAX, 0, 0, 0, 0]);
+    assert_eq!(
+        w.err(nr::SOCKET_SET_CAPACITY, [0x999, 4096, 0, 0, 0, 0]),
+        Status::BadHandle
+    );
 }
 
 /// STR22: the handle `pager_create_vmo` returns has no TRANSFER (the rights are `Rights::PAGER_FILE`), `handle_duplicate` cannot add it (ACCESS_DENIED), a duplicate has none either, and

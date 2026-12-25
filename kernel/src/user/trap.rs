@@ -476,6 +476,44 @@ pub(super) fn copy_in_chunked(
     Some(out)
 }
 
+/// `copy_in_chunked` appended to `out`, which has room for `len` bytes already: allocates nothing (a socket page's block, IPK2). False on any failure (as
+/// `copy_in_chunked`'s `None`), with `out` as it was.
+#[inline(never)]
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: done < len, so len - done and done + n (n <= len - done) cannot overflow
+pub(super) fn copy_in_append(
+    cell: &klock::aslock::AsCell,
+    ptr: u64,
+    len: usize,
+    out: &mut Vec<u8>,
+) -> bool {
+    let start = out.len();
+    let mut done = 0usize;
+    while done < len {
+        let n = COPY_CHUNK.min(len - done);
+        let Some(at) = ptr.checked_add(done as u64) else {
+            out.truncate(start);
+            return false;
+        };
+        let ok = {
+            let _as = cell.lock();
+            let mut mem = crate::vmofam::Session::local();
+            let r =
+                kcore::usercopy::copy_from_user_append_in(cell.held_mut(), &mut mem, at, n, out);
+            drop(mem);
+            r.is_ok()
+        };
+        if !ok {
+            out.truncate(start);
+            return false;
+        }
+        done += n;
+        if done < len {
+            crate::irq::window();
+        }
+    }
+    true
+}
+
 /// The copy-in of a big `channel_write` or `socket_write`, before any object's lock is taken (T215): the bytes come under the caller's address-space lock and the
 /// memory locks only. Any failure (a bad pointer, no memory, a page a pager owes) returns `None`, and the call then does its own copy under the lock, in
 /// the order SYSCALLS.md gives its errors, and reports the same error it always did.
@@ -493,7 +531,7 @@ fn stage_in(n: usize, a: [u64; 6]) -> Option<ksys::Staged> {
         _ => return None,
     };
     let limit = if n == nr::SOCKET_WRITE {
-        abi::limits::SOCKET_BUFFER
+        abi::limits::SOCKET_IO_MAX
     } else {
         MAX_MSG_BYTES
     };
@@ -546,7 +584,7 @@ fn copy_deferred(d: &ksys::Deferred) -> Result<(), Status> {
         return Err(Status::BadState);
     };
     let mut at = 0usize;
-    let len = d.data().len();
+    let len = d.len();
     while at < len {
         let n = COPY_CHUNK.min(len - at);
         {
@@ -2984,6 +3022,8 @@ pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
         | nr::CHANNEL_REPLY
         // (KLIM6: this end's inbound capacity: the end looked up with no lock, then the pair's locks in one take, `ipc::channel_set_capacity`)
         | nr::CHANNEL_SET_CAPACITY
+        // (IPK2: the same for a socket end, in pages)
+        | nr::SOCKET_SET_CAPACITY
         | nr::EVENT_CREATE
         | nr::OBJECT_SIGNAL
         | nr::OBJECT_SIGNAL_PEER
@@ -3436,10 +3476,8 @@ pub(super) fn finish_read_free(
         return Some(Err((e, None, None)));
     }
     let committed = commit_free(cx, d, lent);
-    match committed {
-        ksys::Committed::Done(r) => Some(r),
-        ksys::Committed::Moved => None,
-    }
+    let ksys::Committed::Done(r) = committed;
+    Some(r)
 }
 
 /// The status of a refusal in `r` (`None` for a success).

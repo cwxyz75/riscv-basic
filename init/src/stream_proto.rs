@@ -93,9 +93,14 @@ pub(crate) fn ipc_used(j: u64) -> Result<u64, Detail> {
     Ok(job_use(j, R::IpcBytes)?.0)
 }
 
+/// IPK2: the kernel bytes the job holds (a socket's pages are the maker's kernel bytes, not queued IPC bytes).
+pub(crate) fn kernel_used(j: u64) -> Result<u64, Detail> {
+    Ok(job_use(j, R::KernelBytes)?.0)
+}
+
 const KIB: u64 = 1024;
 
-/// P1, both variants: who is charged for the bytes queued in a socket pair, before and after the end changed hands.
+/// P1, both variants: who is charged for the bytes queued in a socket pair, before and after the end changed hands (IPK2: the pages are the maker's kernel bytes).
 fn charged_to(client_creates: bool) -> Outcome {
     let root = root_job()?;
     let jc = ipc_job(root, 1024 * KIB)?;
@@ -107,12 +112,12 @@ fn charged_to(client_creates: bool) -> Outcome {
     } else {
         (&server, &client, js, jc)
     };
-    let (c0, o0) = (ipc_used(creator_job)?, ipc_used(other_job)?);
+    let (c0, o0) = (kernel_used(creator_job)?, kernel_used(other_job)?);
     let end = creator.cmd(b'C', 0, None)?.handle;
     ensure!(end.is_some(), "the creator sent an end back");
     // hand the end over: it moves to the other process, the creator keeps the other end
     ensure_eq!(other.cmd(b'H', 0, end)?.status, 0, "the end changed hands");
-    // 64 KiB into each direction: 16 units of 4 KiB from each side
+    // 64 KiB into each direction: 16 units of 4 KiB from each side (the first page of each end's queue is its reserve, paid with the pair)
     let w1 = creator.cmd(b'W', 16, None)?;
     let w2 = other.cmd(b'W', 16, None)?;
     ensure_eq!(
@@ -125,7 +130,7 @@ fn charged_to(client_creates: bool) -> Outcome {
         (0, 64 * 1024),
         "64 KiB queued by the other side"
     );
-    let (c1, o1) = (ipc_used(creator_job)?, ipc_used(other_job)?);
+    let (c1, o1) = (kernel_used(creator_job)?, kernel_used(other_job)?);
     let who = if client_creates { "client" } else { "server" };
     println!(
         "##PROTO p1 creator={who} creator_job_delta={} other_job_delta={}",
@@ -133,8 +138,8 @@ fn charged_to(client_creates: bool) -> Outcome {
         o1 as i64 - o0 as i64
     );
     ensure!(
-        c1 == c0 + 128 * KIB,
-        "the creator's job holds both directions' 64 KiB ({c0} -> {c1})"
+        c1 >= c0 + 120 * KIB && c1 <= c0 + 160 * KIB,
+        "the creator's job holds both directions' 64 KiB, as pages, and the pair ({c0} -> {c1})"
     );
     ensure!(
         o1 <= o0 + 8 * KIB,
@@ -143,16 +148,21 @@ fn charged_to(client_creates: bool) -> Outcome {
     // the other side lets go of its end (it exits): what was queued toward it is freed, the creator's own direction stays
     // (T308: `finish_ref` waits for the process's TERMINATED, after which what its end held is credited: one reading)
     other.finish_ref();
-    let u = ipc_used(creator_job)?;
+    let u = kernel_used(creator_job)?;
     ensure!(
-        u <= c0 + 64 * KIB + 8 * KIB,
+        u <= c0 + 64 * KIB + 24 * KIB,
         "the bytes queued toward the closed end were freed ({u})"
     );
     creator.finish_ref();
-    job_is(creator_job, R::IpcBytes, 0).or_else(|_| {
+    ensure_eq!(
+        ipc_used(creator_job)?,
+        0,
+        "no queued IPC bytes: a socket's data is pages"
+    );
+    job_is(creator_job, R::KernelBytes, 0).or_else(|_| {
         // (a few hundred bytes of channel messages may linger a moment; the bound is what matters)
-        let u = ipc_used(creator_job)?;
-        ensure!(u <= 8 * KIB, "the creator's job ledger came back: {u}");
+        let u = kernel_used(creator_job)?;
+        ensure!(u <= c0 + 8 * KIB, "the creator's job ledger came back: {u}");
         Ok(())
     })?;
     sys::handle_close(client.proc);
@@ -178,19 +188,21 @@ pub fn stream_buffers_are_charged_to_the_client() -> Outcome {
     charged_to(false)
 }
 
-/// P2: a client whose job has almost no IPC quota left (NR14): the server's write is refused for the quota with the client holding unread bytes,
-/// so it is SHOULD_WAIT and the end's WRITABLE is low, with no timer anywhere; another client is unaffected, and the first resumes as it reads
+/// P2: a client whose job has almost no kernel bytes left for pages (NR14, IPK2): the server's write is refused for the limit with the client holding unread bytes,
+/// so it is SHOULD_WAIT and the end's WRITABLE is low, with no timer anywhere; another client is unaffected, and the first resumes as its read gives a page back
 /// (the read raises WRITABLE, which a level binding reports).
 pub fn a_client_at_quota_stalls_only_itself() -> Outcome {
     let root = root_job()?;
-    let poor = ipc_job(root, 40 * KIB)?;
-    let rich = ipc_job(root, 1024 * KIB)?;
+    let poor = ipc_job(root, MAX)?;
+    let rich = ipc_job(root, MAX)?;
     let c1 = Hand::start(poor)?;
     let c2 = Hand::start(rich)?;
     let e1 = c1
         .cmd(b'C', 0, None)?
         .handle
         .ok_or_else(|| msg_at(line!()))?;
+    // (ten pages of room beyond the pair, the reserve of each end paid with it: the eleventh page is the reserve's)
+    pin_kernel_bytes_plus(poor, 10 * 4096)?;
     let e2 = c2
         .cmd(b'C', 0, None)?
         .handle
@@ -211,11 +223,11 @@ pub fn a_client_at_quota_stalls_only_itself() -> Outcome {
     ensure_eq!(
         s1,
         S::ShouldWait.code(),
-        "the poor client holds unread bytes, so a read will make room: SHOULD_WAIT, not QUOTA"
+        "the poor client holds unread bytes, so a read will give a page back: SHOULD_WAIT, not QUOTA"
     );
     ensure!(
-        (24 * KIB..=40 * KIB).contains(&n1),
-        "the poor client took {n1} bytes of a 40 KiB quota (the quota ended it, not the 64 KiB buffer)"
+        (40 * KIB..=48 * KIB).contains(&n1),
+        "the poor client took {n1} bytes of ten pages and the reserve (the limit ended it, not the 64 KiB buffer)"
     );
     ensure!(
         sys::object_signals(e1).a1 as u32 & sig::WRITABLE == 0,
@@ -236,7 +248,7 @@ pub fn a_client_at_quota_stalls_only_itself() -> Outcome {
     let (n2, s2) = fill(e2);
     ensure_eq!(s2, S::ShouldWait.code(), "the rich client fills its buffer");
     ensure_eq!(n2, 64 * KIB, "all 64 KiB");
-    // the poor client reads what is queued: its quota comes back and the server's next write goes in
+    // the poor client reads what is queued: its pages come back and the server's next write goes in
     let r = c1.cmd(b'R', 0, None)?;
     ensure_eq!(r.a as u64, n1, "the client read what the server wrote");
     let r = sys::port_wait(port, sys::clock_get() + 1000);
@@ -258,44 +270,40 @@ pub fn a_client_at_quota_stalls_only_itself() -> Outcome {
     Ok(())
 }
 
-/// NR14: a write refused for room with nothing unread at the reader can be helped by no read of that socket: it stays QUOTA, WRITABLE stays set.
-/// The client's job quota is spent through its first socket; its second socket holds nothing.
-pub fn a_socket_write_with_nothing_unread_at_a_spent_quota_is_quota() -> Outcome {
+/// IPK2: a pair that does not fit its maker's kernel-byte limit is refused at creation (QUOTA), not at a first write: the limit is spent, the client's `socket_create`
+/// says so and makes nothing. And an end that is empty takes a write at a spent limit: its reserve was paid with it (`an_empty_socket_takes_a_write_at_a_spent_quota`).
+pub fn a_pair_at_the_jobs_limit_is_refused_at_creation() -> Outcome {
     let root = root_job()?;
-    let poor = ipc_job(root, 40 * KIB)?;
+    let poor = ipc_job(root, MAX)?;
     let c = Hand::start(poor)?;
     let first = c
         .cmd(b'C', 0, None)?
         .handle
         .ok_or_else(|| msg_at(line!()))?;
-    let block = [5u8; 1024];
-    let status = loop {
-        let w = sys::socket_write(first, block.as_ptr(), block.len());
-        if w.status != 0 {
-            break w.status as i32;
-        }
-    };
+    pin_kernel_bytes_plus(poor, 0)?;
+    let before = kernel_used(poor)?;
+    let r = c.cmd(b'C', 0, None)?;
     ensure_eq!(
-        status,
-        S::ShouldWait.code(),
-        "the first socket holds unread bytes: SHOULD_WAIT"
-    );
-    let second = c
-        .cmd(b'C', 0, None)?
-        .handle
-        .ok_or_else(|| msg_at(line!()))?;
-    let w = sys::socket_write(second, block.as_ptr(), block.len());
-    ensure_eq!(
-        w.status as i32,
+        r.status,
         S::Quota.code(),
-        "nothing is unread at the second socket's reader, so no read of it makes room: QUOTA"
+        "a second pair does not fit the limit: QUOTA at creation"
     );
-    ensure!(
-        sys::object_signals(second).a1 as u32 & sig::WRITABLE != 0,
-        "WRITABLE stays set at QUOTA with nothing unread"
+    ensure!(r.handle.is_none(), "no end was made");
+    ensure_eq!(kernel_used(poor)?, before, "nothing was charged");
+    // the first pair's empty end takes a write of PIPE_BUF whole, with the limit spent
+    let block = [5u8; 4096];
+    let w = sys::socket_write(first, block.as_ptr(), block.len());
+    ensure_eq!(
+        (w.status, w.a1),
+        (0, 4096),
+        "an empty socket takes a write at a spent limit"
+    );
+    ensure_eq!(
+        sys::socket_write(first, block.as_ptr(), 1).status(),
+        Some(S::ShouldWait),
+        "and the next waits for a page to be read (QUOTA is no answer of a write)"
     );
     sys::handle_close(first);
-    sys::handle_close(second);
     c.finish();
     sys::handle_close(poor);
     sys::handle_close(root);
@@ -315,16 +323,17 @@ extern "C" fn worker_write_all_at_a_quota(arg: usize) -> ! {
     sys::thread_exit(code)
 }
 
-/// NR14: a blocked `rt::io::write_all` at the reader's quota finishes when the reader reads, and sees no QUOTA: the refusal was SHOULD_WAIT, so the
+/// NR14: a blocked `rt::io::write_all` at the reader's limit finishes when the reader reads, and sees no QUOTA: the refusal was SHOULD_WAIT, so the
 /// writer waited on WRITABLE, which the read raised.
 pub fn a_writer_at_the_readers_quota_waits_for_its_read() -> Outcome {
     let root = root_job()?;
-    let poor = ipc_job(root, 40 * KIB)?;
+    let poor = ipc_job(root, MAX)?;
     let c = Hand::start(poor)?;
     let e = c
         .cmd(b'C', 0, None)?
         .handle
         .ok_or_else(|| msg_at(line!()))?;
+    pin_kernel_bytes_plus(poor, 6 * 4096)?;
     let t = new_thread(worker_write_all_at_a_quota, e as usize)?;
     // the writer fills the quota, is refused with SHOULD_WAIT (WRITABLE low) and sleeps on WRITABLE: wait for that state, not for a time
     let mut refused = false;
@@ -512,6 +521,7 @@ pub fn a_dead_client_frees_everything() -> Outcome {
     let root = root_job()?;
     let j = ipc_job(root, 1024 * KIB)?;
     let hand = Hand::start(j)?;
+    let base = kernel_used(j)?;
     let end = hand
         .cmd(b'C', 0, None)?
         .handle
@@ -530,8 +540,8 @@ pub fn a_dead_client_frees_everything() -> Outcome {
         )?;
     }
     ensure!(
-        ipc_used(j)? >= 96 * KIB,
-        "the client's job holds both queues"
+        kernel_used(j)? >= base + 90 * KIB,
+        "the client's job holds both queues, as pages"
     );
     ok(sys::process_kill(hand.proc, 9), "kill the client")?;
     let r = sys::object_wait(end, sig::PEER_CLOSED, sys::clock_get() + 2000);
@@ -540,7 +550,7 @@ pub fn a_dead_client_frees_everything() -> Outcome {
         "the server's end saw PEER_CLOSED"
     );
     ensure!(
-        ipc_used(j)? >= 64 * KIB,
+        kernel_used(j)? >= 60 * KIB,
         "what the client queued toward the server is still held for it"
     );
     let mut buf = [0u8; 4096];
@@ -567,6 +577,7 @@ pub fn a_dead_client_frees_everything() -> Outcome {
     sys::handle_close(hand.proc);
     sys::handle_close(hand.ch);
     job_settled(j, R::IpcBytes, 0)?;
+    job_settled(j, R::KernelBytes, 0)?;
     job_settled(j, R::Objects, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
@@ -871,6 +882,7 @@ pub fn a_kill_storm_on_a_channel_loses_no_message() -> Outcome {
         sys::handle_close(hand.ch);
     }
     job_settled(j, R::IpcBytes, 0)?;
+    job_settled(j, R::KernelBytes, 0)?;
     job_settled(j, R::Objects, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
@@ -1001,7 +1013,7 @@ pub fn stream_budgets_with_256_objects_and_192_kib() -> Outcome {
     // explicit limits: 256 objects, 192 KiB of IPC bytes
     let j = Ok::<u64, Detail>(
         ok(
-            sys::job_create(root, &[MAX, MAX, MAX, MAX, 256, 192 * KIB, 0, u64::MAX]),
+            sys::job_create(root, &[MAX, MAX, MAX, MAX, 256, MAX, 0, u64::MAX]),
             "a job with the launcher's defaults",
         )?
         .a1 as u64,
@@ -1030,8 +1042,9 @@ pub fn stream_budgets_with_256_objects_and_192_kib() -> Outcome {
         sys::handle_close(h);
     }
     hand.finish();
-    // stalled streams, 64 KiB queued each: how many fit in 192 KiB of IPC
+    // stalled streams, 64 KiB queued each: how many fit in 192 KiB of kernel bytes beyond the hand (a socket's data is pages of the maker's kernel bytes, IPK2)
     let hand = Hand::start(j)?;
+    pin_kernel_bytes_plus(j, 192 * KIB)?;
     let mut stalled = 0u32;
     let mut held = Vec::new();
     loop {

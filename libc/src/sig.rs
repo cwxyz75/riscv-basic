@@ -659,8 +659,14 @@ pub fn stream_write(
 ) -> Result<usize, c_int> {
     let mut done = 0;
     while done < data.len() {
-        let n = (data.len() - done).min(rt::abi::limits::SOCKET_BUFFER);
-        let r = sys::socket_write(h, data[done..].as_ptr(), n);
+        let n = (data.len() - done).min(rt::abi::limits::SOCKET_IO_MAX);
+        // (IPK2, OD429: a write of at most PIPE_BUF bytes is queued whole or not at all, so that it is never interleaved with another's, as POSIX says of a pipe)
+        let flags = if done == 0 && n <= rt::abi::limits::PIPE_BUF {
+            rt::abi::socket_write_flags::ATOMIC
+        } else {
+            0
+        };
+        let r = sys::socket_write_flags(h, data[done..].as_ptr(), n, flags);
         match r.status() {
             Some(Status::Ok) => {
                 done += r.a1;

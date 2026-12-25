@@ -1632,10 +1632,23 @@ pub mod sys {
     pub fn socket_create() -> Ret {
         syscall(SOCKET_CREATE, [0; 6])
     }
+    /// `socket_write(socket, bytes, len, 0)`: as much of the bytes as fit (a short write), at most `abi::limits::SOCKET_IO_MAX`.
     pub fn socket_write(socket: u64, bytes: *const u8, len: usize) -> Ret {
+        socket_write_flags(socket, bytes, len, 0)
+    }
+    /// `socket_write(socket, bytes, len, flags)` (IPK2): with `abi::socket_write_flags::ATOMIC`, at most `abi::limits::PIPE_BUF` bytes are queued whole or none (SHOULD_WAIT).
+    pub fn socket_write_flags(socket: u64, bytes: *const u8, len: usize, flags: u64) -> Ret {
         syscall(
             SOCKET_WRITE,
-            [socket as usize, bytes as usize, len, 0, 0, 0],
+            [socket as usize, bytes as usize, len, flags as usize, 0, 0],
+        )
+    }
+    /// `socket_set_capacity(socket, bytes)` (IPK2): the capacity of this end's inbound data, rounded up to a whole page; needs READ on the end; at least one page
+    /// (`abi::limits::SOCKET_PAGE`), no maximum. The pages are charged to the socket's maker as they are taken, not when the capacity is set.
+    pub fn socket_set_capacity(socket: u64, bytes: u64) -> Ret {
+        syscall(
+            SOCKET_SET_CAPACITY,
+            [socket as usize, bytes as usize, 0, 0, 0, 0],
         )
     }
     pub fn socket_read(socket: u64, buf: *mut u8, max: usize) -> Ret {

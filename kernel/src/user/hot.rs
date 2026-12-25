@@ -1148,31 +1148,70 @@ fn copy_out_pieces(cx: &Ctx, ptr: u64, bytes: &[u8]) -> (Result<(), Status>, boo
     (Ok(()), moved)
 }
 
-/// `socket_write(h, bytes, n)`: the bytes staged, the write in one pin (the caller's table is only read).
+/// The copy-in of a socket write's bytes, a page's worth at a time (IPK2), with no lock held: the pin the call holds is let go for each copy and taken again
+/// (as a socket read's copy-out does), and a window of interrupts is opened between pieces, so no stretch is as long as the write.
+struct UserFill<'a> {
+    cx: &'a Ctx,
+    ptr: u64,
+    pin: &'a mut Option<klock::kdomain::Section>,
+    /// A window was opened (the thread may have been switched).
+    moved: bool,
+}
+
+impl kcore::ipc::WriteFill for UserFill<'_> {
+    fn fill(&mut self, at: usize, n: usize, out: &mut Vec<u8>) -> bool {
+        drop(self.pin.take());
+        if at > 0 {
+            crate::irq::window();
+            self.moved = true;
+        }
+        let ok = self
+            .ptr
+            .checked_add(at as u64)
+            .is_some_and(|p| super::trap::copy_in_append(self.cx.aspace, p, n, out));
+        *self.pin = Some(klock::kdomain::pin());
+        ok
+    }
+}
+
+/// `socket_write(h, bytes, n, flags)`: the bytes staged page by page with no lock, the write in one take of the pair (the caller's table is only read). The
+/// copy failing, or the queue's map having no room made for the pages, is the full path's.
 #[inline(never)]
 fn socket_write_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
-    let len = a[2] as usize;
-    if len > abi::limits::SOCKET_BUFFER {
+    let (len, flags) = (a[2] as usize, a[3]);
+    if len > abi::limits::SOCKET_IO_MAX {
         return Out::Fallback;
     }
-    let Some(data) = stage(cx, a[1], len) else {
-        return Out::Fallback;
+    let mut pin = Some(klock::kdomain::pin());
+    let mut fill = UserFill {
+        cx,
+        ptr: a[1],
+        pin: &mut pin,
+        moved: false,
     };
     let r = {
-        let _pin = klock::kdomain::pin();
         let mut v = View::new(cx.shared, cx.timers, ans);
-        hot::socket_write(&mut v, cx.ht, Handle(a[0]), data, &mut kmem::lazy_jobs())
+        hot::socket_write(
+            &mut v,
+            cx.ht,
+            Handle(a[0]),
+            (len, flags),
+            &mut fill,
+            &mut kmem::lazy_jobs(),
+        )
     };
+    let moved = fill.moved;
+    drop(pin);
+    cx.moved |= moved;
     deliver(cx, ans, false);
     reply_of(r.map(|n| (Some(n as u64), None)))
 }
 
-/// `socket_read(h, buf, max)`: the bytes looked at under the end's lock into a buffer of this call's, copied out with no lock, then taken (a failed copy
-/// takes nothing: the full path reports it).
+/// `socket_read(h, buf, max)`: the end's pages taken out of its queue, copied out with no lock, then taken for good (a failed copy puts them back: the full path
+/// reports it).
 #[inline(never)]
 fn socket_read_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
     let (buf_at, max) = (a[1], a[2] as usize);
-    let mut buf: Vec<u8> = Vec::new();
     let mut copy_failed = false;
     let mut moved = false;
     let r = {
@@ -1183,23 +1222,38 @@ fn socket_read_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
             cx.ht,
             Handle(a[0]),
             max,
-            &mut buf,
             &mut kmem::lazy_jobs(),
-            |b| {
+            |claim| {
                 drop(pin.take());
                 // (in `COPY_CHUNK` pieces with a window between, as the channel read's copy: a 64 KiB read is not one stretch with interrupts off)
-                let (r, m) = copy_out_pieces(cx, buf_at, b);
-                moved = m;
-                copy_failed = r.is_err();
-                // (a new section for the commit, which looks the handle up again, or the claim the read starts again with)
+                let mut at = 0u64;
+                let mut since = 0usize;
+                let mut res = Ok(());
+                for part in claim.slices() {
+                    let (r, m) = copy_out_pieces(cx, buf_at.wrapping_add(at), part);
+                    moved |= m;
+                    if r.is_err() {
+                        copy_failed = true;
+                        res = r;
+                        break;
+                    }
+                    at = at.wrapping_add(part.len() as u64);
+                    // (the pages are pieces of a page: a window every `COPY_CHUNK` bytes, as the channel read's copy has)
+                    since = since.saturating_add(part.len());
+                    if since >= super::trap::COPY_CHUNK && at < claim.n() as u64 {
+                        crate::irq::window();
+                        moved = true;
+                        since = 0;
+                    }
+                }
+                // (a new section for the commit, which looks the end up again, or the abort)
                 pin = Some(klock::kdomain::pin());
-                r
+                res
             },
         )
     };
     cx.moved |= moved;
     deliver(cx, ans, false);
-    drop(buf);
     if copy_failed {
         return Out::Fallback;
     }
