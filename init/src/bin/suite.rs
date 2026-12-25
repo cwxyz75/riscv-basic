@@ -74911,6 +74911,19 @@ fn init_exiting_with_a_pager_and_its_waiting_requests_open_ends_them() -> Outcom
     // (the teardown drains the table in slot order, 256 handles a slice, and pays the dying list after each: the pager's death meets a waiting request only if a request's slot is a
     // slice or more above the pager's. Free slots come off a stack, so the order is not the creation order: make requests until it holds, and fail if it never does)
     let slot = |h: u64| h & 0xff_ffff;
+    // (the layout is made, not hoped for: events are made and kept until one lies a slice above the pager (the free stack left by the tests before this one may hold any
+    // number of low slots, which they pop first), then closed lowest first, so the highest slot is on top of the stack and the first request takes it)
+    let mut fill = Vec::new();
+    // (a high slot comes within slot(pager) + 257 pops at the latest: every slot popped is a different one)
+    while !fill.iter().any(|&e| slot(e) >= slot(pager) + 256)
+        && (fill.len() as u64) <= slot(pager) + 257
+    {
+        fill.push(event()?);
+    }
+    fill.sort_by_key(|&e| slot(e));
+    for e in fill {
+        sys::handle_close(e);
+    }
     let mut i = 0u64;
     while rs.len() < 300 || !rs.iter().any(|&r| slot(r) >= slot(pager) + 256) {
         ensure!(

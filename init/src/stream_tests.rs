@@ -1002,7 +1002,7 @@ fn behind_the_first() -> Result<(u64, u64, u64, u64, Rig), Detail> {
     WAITER_STREAM.store(rig.stream(v, ast::WRITE | ast::APPEND)?, Ordering::SeqCst);
     let f = rig.thread(waiter)?;
     blocked(f)?;
-    let s = rig.stream(v, ast::WRITE | ast::APPEND)?;
+    let s = rig.stream(v, ast::READ | ast::WRITE | ast::APPEND)?;
     WAITER_STREAM.store(s, Ordering::SeqCst);
     let w = rig.thread(seek_waiter)?;
     // (W is queued behind F for the append hold, and has the stream's seek hold: it is asleep before anything below raises it)
@@ -1728,80 +1728,60 @@ pub fn a_stream_refusal_for_quota_changes_nothing() -> Outcome {
     Ok(())
 }
 
-/// A read that waits for the stream's seek hold and is interrupted answers INTERRUPTED with nothing moved, and the hold goes on to the next reader.
+/// A read that waits for the stream's seek hold and is interrupted answers INTERRUPTED, and the hold goes on to the next caller. The hold is held by W for as long as it queues for the append hold behind F (the STR14 rig:
+/// a state the test makes and looks at, not a race: a read of a file holds the offset only while it copies, so a test of reads in a loop met the hold only when a tick fell in a copy, and
+/// failed in CI at one hart with no read ever waiting, T397). The reader is seen blocked (`blocked`, its CPU time standing still) before it is interrupted.
 pub fn a_read_waiting_for_the_seek_hold_is_interrupted() -> Outcome {
     // (inside the test, so that the suite's table of calls and statuses reads the reader with it)
-    static RD_ERR: AtomicU32 = AtomicU32::new(0);
-    static RD_INTR: AtomicU32 = AtomicU32::new(0);
-    static RD_STOP: AtomicU32 = AtomicU32::new(0);
+    static RD_STATUS: AtomicU32 = AtomicU32::new(0);
 
-    // Read 256 KiB from the stream's own offset, again and again from the start, until told to stop (a fixed count could end before any
-    // read had met the hold: the interrupt must be seen, so the reads go on until it has been).
-    extern "C" fn reads_big(_: usize) -> ! {
-        let s = APP_STREAM.load(Ordering::SeqCst);
-        let buf = APP_BUF.load(Ordering::SeqCst);
-        for _ in 0..1_000_000 {
-            if RD_STOP.load(Ordering::SeqCst) != 0 {
-                break;
-            }
-            sys::stream_seek(s, ast::SEEK_SET, 0);
-            let iov = [buf, 256 * 1024u64];
-            let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, AT];
-            match st(sys::stream_readv(s, args.as_ptr(), 32)) {
-                Some(S::Ok) => {}
-                Some(S::Interrupted) => {
-                    RD_INTR.fetch_add(1, Ordering::SeqCst);
-                }
-                _ => RD_ERR.store(1, Ordering::SeqCst),
-            }
-        }
+    /// One byte read at the stream's own offset (`WAITER_STREAM`): it takes the seek hold, which W has.
+    extern "C" fn seek_reader(_: usize) -> ! {
+        let _ = sys::thread_set_sched(0, WAITER_PRIO.load(Ordering::SeqCst) as u8, 0);
+        let s = WAITER_STREAM.load(Ordering::SeqCst);
+        let b = [0u8; 1];
+        let iov = [b.as_ptr() as u64, 1u64];
+        let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, AT];
+        let r = sys::stream_readv(s, args.as_ptr(), 32);
+        RD_STATUS.store(
+            if st(r) == Some(S::Interrupted) { 1 } else { 2 },
+            Ordering::SeqCst,
+        );
         sys::thread_exit(0)
     }
 
-    let v = file(64, false, 256 * 1024)?;
-    APP_BUF.store(buf_map(256 * 1024, 0)? as u64, Ordering::SeqCst);
-    APP_STREAM.store(stream(v, ast::READ)?, Ordering::SeqCst);
-    RD_ERR.store(0, Ordering::SeqCst);
-    RD_INTR.store(0, Ordering::SeqCst);
-    RD_STOP.store(0, Ordering::SeqCst);
-    let mut ts = [0u64; 3];
-    for t in ts.iter_mut() {
-        *t = new_thread(reads_big, 0)?;
-    }
-    // (at least 200 rounds, then on until a read was interrupted, for at most 5000 rounds)
-    for round in 0..5000 {
-        if round >= 200 && RD_INTR.load(Ordering::SeqCst) > 0 {
-            break;
-        }
-        for &t in &ts {
-            sys::thread_interrupt(t);
-        }
-        nap(1)?;
-    }
-    RD_STOP.store(1, Ordering::SeqCst);
-    for &t in &ts {
-        wait_signal(t, sig::TERMINATED, 60_000, "a reader ended")?;
-        sys::handle_close(t);
-    }
+    let (_h, _f, _w, s, mut rig) = behind_the_first()?;
+    WAITER_PRIO.store(5, Ordering::SeqCst);
+    WAITER_STREAM.store(s, Ordering::SeqCst);
+    RD_STATUS.store(0, Ordering::SeqCst);
+    let r = rig.thread(seek_reader)?;
+    // (W has the seek hold and is asleep on the append hold: the reader queues on the seek hold and stays there)
+    blocked(r)?;
     ensure_eq!(
-        RD_ERR.load(Ordering::SeqCst),
+        RD_STATUS.load(Ordering::SeqCst),
         0,
-        "a read answered a status other than OK or INTERRUPTED"
+        "the read waits for the hold"
     );
-    ensure!(
-        RD_INTR.load(Ordering::SeqCst) > 0,
-        "no read was interrupted while it waited for the hold"
+    sys::thread_interrupt(r);
+    wait_signal(r, sig::TERMINATED, 60_000, "the reader ended")?;
+    ensure_eq!(
+        RD_STATUS.load(Ordering::SeqCst),
+        1,
+        "the interrupted read answers INTERRUPTED"
     );
-    let s = APP_STREAM.load(Ordering::SeqCst);
-    let buf = APP_BUF.load(Ordering::SeqCst);
-    sys::stream_seek(s, ast::SEEK_SET, 0);
-    let iov = [buf, 4096u64];
+    behind_the_first_end(&mut rig)?;
+    // (the holder has ended, W has let go of the hold: the next caller has it)
+    ok(sys::stream_seek(s, ast::SEEK_SET, 0), "to the start")?;
+    let b = [0u8; 1];
+    let iov = [b.as_ptr() as u64, 1u64];
     let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, AT];
     let r = sys::stream_readv(s, args.as_ptr(), 32);
-    ensure_eq!(
-        (r.status, r.a1),
-        (0, 4096),
-        "the hold is free after the interrupts"
+    // (the call answering is the proof: how many bytes the file holds depends on the trimmer's last cut, which at four harts may land after W's byte)
+    ensure!(
+        r.status == 0 && r.a1 <= 1,
+        "the hold is free after the interrupt: status {} moved {}",
+        r.status,
+        r.a1
     );
     Ok(())
 }
