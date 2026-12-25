@@ -476,6 +476,44 @@ pub(super) fn copy_in_chunked(
     Some(out)
 }
 
+/// `copy_in_chunked` appended to `out`, which has room for `len` bytes already: allocates nothing (a socket page's block, IPK2). False on any failure (as
+/// `copy_in_chunked`'s `None`), with `out` as it was.
+#[inline(never)]
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: done < len, so len - done and done + n (n <= len - done) cannot overflow
+pub(super) fn copy_in_append(
+    cell: &klock::aslock::AsCell,
+    ptr: u64,
+    len: usize,
+    out: &mut Vec<u8>,
+) -> bool {
+    let start = out.len();
+    let mut done = 0usize;
+    while done < len {
+        let n = COPY_CHUNK.min(len - done);
+        let Some(at) = ptr.checked_add(done as u64) else {
+            out.truncate(start);
+            return false;
+        };
+        let ok = {
+            let _as = cell.lock();
+            let mut mem = crate::vmofam::Session::local();
+            let r =
+                kcore::usercopy::copy_from_user_append_in(cell.held_mut(), &mut mem, at, n, out);
+            drop(mem);
+            r.is_ok()
+        };
+        if !ok {
+            out.truncate(start);
+            return false;
+        }
+        done += n;
+        if done < len {
+            crate::irq::window();
+        }
+    }
+    true
+}
+
 /// The copy-in of a big `channel_write` or `socket_write`, before any object's lock is taken (T215): the bytes come under the caller's address-space lock and the
 /// memory locks only. Any failure (a bad pointer, no memory, a page a pager owes) returns `None`, and the call then does its own copy under the lock, in
 /// the order SYSCALLS.md gives its errors, and reports the same error it always did.

@@ -4678,7 +4678,13 @@ pub(crate) fn socket_write_flow(
     fill: &mut dyn WriteFill,
     jobs: &mut dyn JobsAt,
 ) -> Result<usize, HotError> {
-    let route = socket_route(v.cells(), table, h, len, flags)?;
+    let route = match socket_route(v.cells(), table, h, len, flags) {
+        // (BAD_STATE and PEER_CLOSED come after the source is looked at, SYSCALLS.md: the full path copies first and answers in that order)
+        Err(Status::BadState | Status::PeerClosed) if !v.may_grow() => {
+            return Err(HotError::Full(Full::Refused))
+        }
+        r => r?,
+    };
     if len == 0 {
         return Ok(0);
     }
@@ -4710,7 +4716,13 @@ fn socket_write_small(
     }
     match socket_append(v, jobs, route, Payload::Bytes(&small), (atomic, false)) {
         Err(HotError::Full(Full::SocketPage)) => {
-            socket_write_one_page(v, jobs, route, (&small, atomic))
+            match socket_write_one_page(v, jobs, route, (&small, atomic)) {
+                // (no heap for the page: the reserve if it is free again, else the refusal a heap-less write has: a wait with bytes unread)
+                Err(HotError::Status(Status::NoMemory)) => {
+                    socket_write_reserve(v, jobs, route, (len, atomic), fill)
+                }
+                r => r,
+            }
         }
         r => r,
     }
@@ -4828,10 +4840,8 @@ fn socket_write_reserve(
     (len, atomic): (usize, bool),
     fill: &mut dyn WriteFill,
 ) -> Result<usize, HotError> {
-    let mut page = match socket_claim_reserve(v, route)? {
-        Some(p) => p,
-        // (it is not free: the end holds bytes, or another writer has it)
-        None => return socket_refused(v, route),
+    let Some(mut page) = socket_claim_reserve(v, route)? else {
+        return Err(Status::ShouldWait.into());
     };
     let n = len.min(PAGE);
     page.reset_for_fill();
@@ -4953,6 +4963,8 @@ fn socket_append_take(
         return refused(Err(Status::BadState.into()));
     };
     let before = p.buf.flags();
+    // (a write that holds the claimed reserve changes the end's room by giving it back, whatever the answer)
+    let own = matches!(&payload, Payload::Pages { reserve: true, .. });
     let mut pay = PageCharge { job, jobs };
     let mut wcx = WriteCx {
         atomic,
@@ -4979,7 +4991,7 @@ fn socket_append_take(
             };
             Settled {
                 out: Err(err),
-                changed: before != after,
+                changed: own || before != after,
                 asserted: 0,
                 arrived: None,
             }
@@ -4995,13 +5007,24 @@ fn socket_claim_reserve(v: &mut View<'_, KObj>, route: &PairTo) -> Result<Option
         };
         let before = p.buf.flags();
         match p.buf.claim_reserve(cx.may_grow) {
-            Ok(page) => Settled {
-                out: Ok(page),
+            Ok(Some(page)) => Settled {
+                out: Ok(Some(page)),
                 // (the reserve is the writer's: the end's room changes)
                 changed: true,
                 asserted: 0,
                 arrived: None,
             },
+            // (it is not free: the end holds bytes or another writer has it, so a read or that writer's end will make room. Decided here, in this take, and
+            // remembered as a refused charge is, so the writer's WRITABLE is low until then)
+            Ok(None) => {
+                p.buf.note_short();
+                Settled {
+                    out: Err(Status::ShouldWait.into()),
+                    changed: before != p.buf.flags(),
+                    asserted: 0,
+                    arrived: None,
+                }
+            }
             Err(WriteErr::Full) => refused(Err(HotError::Full(Full::SocketRoom))),
             Err(_) => Settled {
                 out: Err(Status::NoMemory.into()),
@@ -5028,36 +5051,6 @@ fn socket_return_reserve(v: &mut View<'_, KObj>, route: &PairTo, page: Page) {
             arrived: None,
         }
     });
-}
-
-/// A write that could not stage a page and found the reserve not free: SHOULD_WAIT when the end holds bytes (a read will make room) or another writer has the
-/// reserve (it will link or give it back), else NO_MEMORY.
-fn socket_refused(v: &mut View<'_, KObj>, route: &PairTo) -> Result<usize, HotError> {
-    let wait = v
-        .with_pair_settled(route.to(), Some(route.from()), |_, ps, _| {
-            let w = match ps.obj.as_mut() {
-                Some(KObj::Socket(p)) => {
-                    // (the heap refused: the end remembers, as for a refused charge, so that its writer's WRITABLE is not up for a page that cannot be had)
-                    let before = p.buf.flags();
-                    p.buf.note_short();
-                    let changed = before != p.buf.flags();
-                    return Settled {
-                        out: p.buf.unread() > 0 || p.buf.reserve_claimed(),
-                        changed,
-                        asserted: 0,
-                        arrived: None,
-                    };
-                }
-                _ => false,
-            };
-            refused(w)
-        })
-        .unwrap_or(false);
-    Err(if wait {
-        Status::ShouldWait.into()
-    } else {
-        Status::NoMemory.into()
-    })
 }
 
 /// Append `data` to the peer's queue (the registry's own view: it may make the map's room under the lock): how many bytes went. See [`socket_write_flow`].
@@ -5090,6 +5083,16 @@ pub struct ReadClaim {
     /// (a `u32`: at most `SOCKET_IO_MAX`; the frames of the read calls stay small, KT13)
     n: u32,
     held: bool,
+}
+
+impl Drop for ReadClaim {
+    fn drop(&mut self) {
+        // (a read that took pages and was dropped with no commit or abort leaves its end `reading` for good: READABLE never rises again)
+        debug_assert!(
+            !self.held,
+            "a socket read's claim dropped while it holds the end's pages"
+        );
+    }
 }
 
 impl ReadClaim {

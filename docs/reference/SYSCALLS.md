@@ -1849,8 +1849,7 @@ The capacity of an end's queue is `SOCKET_CAPACITY_DEFAULT` (65,536 bytes) until
 Rights: DUPLICATE, TRANSFER, READ, WRITE, WAIT. Signals: READABLE (own queue not empty and no read holds pages out), WRITABLE (**exactly: a write of `need` bytes to the peer would be taken whole**:
 the peer exists and its room is at least `need`; `room` is the free bytes of the tail page, plus the reserve if it is free, plus (unless the last refusal was for the job's charge or the heap, and no read has given
 a page back since) the pages not yet taken up to the capacity; `need` is 1, or the size of the all-or-nothing write that was refused, and returns to 1 once the room reaches it, not on any read; the state belongs to the pair, not to the handle that wrote),
-PEER_CLOSED (the peer endpoint is gone; READABLE stays set while bytes remain, so a reader drains them and then sees the end). **While a read holds pages out** (a copy to a pager's
-page can wait) READABLE (and PEER_CLOSED when the pages out are all there is) are low and a second reader is told SHOULD_WAIT; the commit asserts them again, so an edge binding sees the
+PEER_CLOSED (the peer endpoint is gone; READABLE stays set while bytes remain, so a reader drains them and then sees the end). **While a read holds pages out** (the copy to the caller's buffer; a copy that meets a page a pager owes gives the pages back before the call waits) READABLE (and PEER_CLOSED when the pages out are all there is) are low and a second reader is told SHOULD_WAIT; the commit asserts them again, so an edge binding sees the
 raise again, as it does after a `channel_read` that holds a message.
 
 ### socket_create(job) -> status, handle0, handle1

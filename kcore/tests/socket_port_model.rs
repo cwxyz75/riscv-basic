@@ -576,6 +576,29 @@ fn socket_pages_are_kernel_bytes_of_the_maker_and_go_back() {
     );
 }
 
+/// IPK2 (ticket item 9): an end destroyed holding far more than `INLINE_DROP_PAGES` pages (its body frees some with the drop, the dying list the rest in
+/// slices) credits every one, the reserve included, and a read in the middle of it makes no difference.
+#[test]
+fn an_end_destroyed_with_many_pages_credits_them_all() {
+    let (mut w, a, b) = room::world(600);
+    kcore::ipc::socket_set_capacity(&mut w.reg.cx(), &w.t, b, 4 << 20).unwrap();
+    let before = w.kernel();
+    let mut put = 0usize;
+    for _ in 0..300 {
+        match w.write(a, 4096) {
+            Ok(n) => put += n,
+            Err(e) => panic!("{e:?} after {put}"),
+        }
+    }
+    assert_eq!(put, 300 * 4096);
+    assert_eq!(w.kernel(), before + 300 * 4096, "300 pages charged");
+    // (a read holds pages out while the end is closed from the other side: the pages out are the end's too)
+    assert_eq!(w.read(b, 5000).unwrap().len(), 5000);
+    w.t.close(&mut w.reg.cx(), a).unwrap();
+    w.t.close(&mut w.reg.cx(), b).unwrap();
+    assert_eq!(w.kernel(), 0, "every page and both reserves credited");
+}
+
 #[test]
 fn half_close_ends_the_stream_one_way_only() {
     let (mut reg, mut t) = world();

@@ -30847,7 +30847,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
     if stat(203, 0) == 0 {
         return Ok(());
     }
-    let scenarios: [(&str, fn()); 18] = [
+    let scenarios: [(&str, fn()); 19] = [
         ("channel", || {
             let r = sys::channel_create();
             if r.status != 0 {
@@ -30924,6 +30924,20 @@ fn kernel_allocation_failure_sweep() -> Outcome {
                 if s.a2 != 0 {
                     sys::handle_close(s.a2 as u64);
                 }
+            }
+        }),
+        ("socket write and read", || {
+            // (IPK2: a write to an empty socket is taken whatever the heap says; a bigger one stages pages; every call returns)
+            let s = sys::socket_create();
+            if s.status == 0 {
+                let (a, b) = (s.a1 as u64, s.a2 as u64);
+                let data = [5u8; 5000];
+                let _ = sys::socket_write(a, data.as_ptr(), 100);
+                let _ = sys::socket_write(a, data.as_ptr(), 5000);
+                let mut back = [0u8; 5100];
+                let _ = sys::socket_read(b, back.as_mut_ptr(), back.len());
+                sys::handle_close(a);
+                sys::handle_close(b);
             }
         }),
         ("process create", || {

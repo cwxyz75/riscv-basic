@@ -1163,18 +1163,12 @@ impl kcore::ipc::WriteFill for UserFill<'_> {
             crate::irq::window();
             self.moved = true;
         }
-        let r = self
+        let ok = self
             .ptr
             .checked_add(at as u64)
-            .and_then(|p| super::trap::copy_in_chunked(self.cx.aspace, p, n));
+            .is_some_and(|p| super::trap::copy_in_append(self.cx.aspace, p, n, out));
         *self.pin = Some(klock::kdomain::pin());
-        match r {
-            Some(bytes) => {
-                out.extend_from_slice(&bytes);
-                true
-            }
-            None => false,
-        }
+        ok
     }
 }
 

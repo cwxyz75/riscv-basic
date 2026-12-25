@@ -519,3 +519,46 @@ fn a_second_read_waits_while_pages_are_out() {
     assert!(b.readable(), "put back as they were");
     assert_eq!(b.unread(), 3 * PAGE);
 }
+
+/// IPK2 review: whatever the queue holds, a claim of the reserve that succeeds is followed by a write of the claimed page that does too (the claim makes the map
+/// room that link needs): neither may need to grow the map, which a hot call cannot do.
+#[test]
+fn a_claimed_reserve_never_fails_for_the_maps_room() {
+    for queued_pages in 0..60usize {
+        let mut b = SockBuf::new().unwrap();
+        b.set_capacity(1 << 20);
+        let mut m = Maker {
+            limit: 1000,
+            used: 0,
+            charged: 0,
+            credited: 0,
+        };
+        let mut heap = usize::MAX;
+        for _ in 0..queued_pages {
+            assert_eq!(
+                write(&mut b, &mut m, &mut heap, &[7u8; PAGE], false),
+                Ok(PAGE)
+            );
+        }
+        let Ok(Some(mut page)) = b.claim_reserve(false) else {
+            continue; // (no room made and growth refused: the call is the full path's)
+        };
+        page.append(&[9u8; 100]);
+        let mut pages = Stage::one(page);
+        let mut cx = WriteCx {
+            atomic: false,
+            short: false,
+            may_grow: false,
+            pay: &mut m,
+        };
+        let r = b.write(
+            Payload::Pages {
+                pages: &mut pages,
+                len: 100,
+                reserve: true,
+            },
+            &mut cx,
+        );
+        assert_eq!(r, Ok(100), "with {queued_pages} pages queued");
+    }
+}

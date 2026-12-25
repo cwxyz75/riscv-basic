@@ -594,7 +594,8 @@ impl SockBuf {
         if self.reserve.is_none() {
             return Ok(None);
         }
-        self.make_room(1, may_grow)?;
+        // (the room for the claimed page's own link and one more call's: what `write` asks for with `claimed` set, so that write cannot fail for the map)
+        self.make_room(2, may_grow)?;
         self.claimed = true;
         Ok(self.reserve.take())
     }
@@ -624,6 +625,14 @@ impl SockBuf {
         let r = match self.make_room(staged, cx.may_grow) {
             Ok(()) => self.write_in(&mut src, cx, own, len),
             Err(e) => Err(e),
+        };
+        // (the heap refused with bytes unread or the reserve claimed: a read will give pages back, so it is a wait, remembered as a refused charge is)
+        let r = match r {
+            Err(WriteErr::NoMemory) if self.unread() > 0 || (self.claimed && !own) => {
+                self.note_short();
+                Err(WriteErr::ShouldWait)
+            }
+            r => r,
         };
         // (a claimed reserve the write did not link goes back, whatever the answer)
         if own && self.claimed {

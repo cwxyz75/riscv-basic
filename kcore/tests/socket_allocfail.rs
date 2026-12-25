@@ -98,7 +98,7 @@ fn a_refusal_with_bytes_unread_changes_nothing() {
             || world(5000),
             |w| match write(w, n, 0) {
                 Ok(_) | Err(Status::ShouldWait) => Ok::<(), Status>(()),
-                Err(Status::NoMemory) => Err(Status::NoMemory),
+                // (with bytes unread a read will give pages back: the heap's refusal is a wait, never NO_MEMORY)
                 Err(e) => panic!("{e:?}"),
             },
             // (what the reader can see)
