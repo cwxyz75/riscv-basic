@@ -63467,6 +63467,25 @@ fn a_started_program_uses_every_descriptor_it_inherits() -> Outcome {
     Ok(())
 }
 
+/// DSC3: `ctest shareflags run` (`libc/tests/c/shareflags.c`): `O_NONBLOCK` and the read half's `shutdown` belong to the open description and are shared by every process that holds it. A child
+/// of `fork` and a program started by `posix_spawn` (which gets the description through the bundle) set and clear `O_NONBLOCK` on a pipe, an eventfd and a socketpair and the parent sees it
+/// (`F_GETFL`, and `EAGAIN` from a read); a child's `shutdown(SHUT_RD)` ends the parent's blocked read with 0; a pipe read that finds bytes makes one system call. The transcript is a Linux
+/// host's (`shareflags.expected`; `scripts/posix_tests.py --shareflags-c`).
+fn a_c_program_shares_status_flags_between_processes() -> Outcome {
+    let want = include_str!("../../../libc/tests/c/shareflags.expected");
+    let (code, out) = ctest_case_out(
+        &[b"ctest", b"shareflags", b"run"],
+        u64::MAX,
+        None,
+        true,
+        true,
+    )?;
+    let text = String::from_utf8_lossy(&out).into_owned();
+    ensure_eq!(text, want, "the transcript, line for line");
+    ensure_eq!(code, 0, "ctest shareflags exits 0 (see shareflags.c)");
+    Ok(())
+}
+
 /// DSC2: a start refused after the bundle's handles were made leaves none of them behind. `ctest inherit nomem /tmp` has 901 file descriptions and a pipe, in a job whose IPC quota
 /// cannot hold the bundle's queue (`channel_set_capacity` charges nothing; the refusal comes from `channel_write` once the bytes already queued pass the quota, so the
 /// pipe, made first, is in a message that was queued): `posix_spawn` is refused with ENOMEM, and the pipe's reader hears the end once the program closes its writer, which a leaked duplicate of the writer
@@ -72835,6 +72854,10 @@ pub fn app_main() -> i32 {
         (
             "a_started_program_uses_every_descriptor_it_inherits",
             a_started_program_uses_every_descriptor_it_inherits,
+        ),
+        (
+            "a_c_program_shares_status_flags_between_processes",
+            a_c_program_shares_status_flags_between_processes,
         ),
         (
             "a_c_program_uses_pidfd_and_waitid_as_linux_does",

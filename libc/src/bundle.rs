@@ -12,6 +12,7 @@
 //! cannot be used) loses its handles and nothing else. Epoll registrations are made last, when the descriptors they name are there; one whose descriptor did
 //! not come is dropped, as its close would have dropped it.
 
+use crate::descflags::{NONBLOCK, SHUT_RD};
 use crate::fd::{self, Entry, Passing};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -90,6 +91,16 @@ struct Group {
     numbers: Vec<u32>,
 }
 
+/// The flag bits of an eventfd, a timerfd or a signalfd for a record, and a duplicate of its description event (made now, if it was not yet).
+fn special_flags(sp: &crate::fdkinds::Special, made: &mut Made) -> Result<(u32, u64), c_int> {
+    sp.share()?;
+    let own = made.dup(sp.event().ok_or(12)?, Rights::SAME.0)?;
+    Ok((
+        bf::SHARED | if sp.nonblock() { bf::NONBLOCK } else { 0 },
+        own,
+    ))
+}
+
 /// The records of one description. The handles it made are in `made`.
 fn describe(
     g: &Group,
@@ -100,12 +111,16 @@ fn describe(
     match &g.entry {
         Entry::Stream(s) => {
             let h = made.dup(s.h, fd::rights_for_child(s.h, s.kind))?;
-            let mut flags = 0;
+            // (the flags the other process will share with this one: the description's event goes with it)
+            s.share()?;
+            let ev = made.dup(s.flags.event().ok_or(12)?, Rights::SAME.0)?;
+            let now = s.flags.flags();
+            let mut flags = bf::SHARED;
             for (on, bit) in [
                 (s.tty, bf::PIPE_TTY),
                 (s.pair, bf::PIPE_PAIR),
-                (s.nonblock.load(Ordering::Relaxed), bf::NONBLOCK),
-                (s.shut_rd.load(Ordering::Relaxed), bf::PIPE_SHUT_RD),
+                (now & NONBLOCK != 0, bf::NONBLOCK),
+                (now & SHUT_RD != 0, bf::PIPE_SHUT_RD),
                 (s.shut_wr.load(Ordering::Relaxed), bf::PIPE_SHUT_WR),
             ] {
                 if on {
@@ -117,7 +132,7 @@ fn describe(
                 Kind::PipeWrite => Way::Write,
                 _ => Way::Duplex,
             };
-            w.description(flags, &g.numbers, &Body::Pipe { way }, &[h])
+            w.description(flags, &g.numbers, &Body::Pipe { way }, &[h, ev])
                 .map_err(error)
         }
         Entry::File(f) if f.vmo != 0 => {
@@ -185,29 +200,30 @@ fn describe(
                 let ev = made.dup(event, Rights::SAME.0)?;
                 let vmo = crate::compat::mapping_vmo_dup(page).ok_or(12)?;
                 let vmo = made.keep(vmo)?;
-                let mut flags = if semaphore { bf::EVENT_SEMAPHORE } else { 0 };
-                if sp.nonblock() {
-                    flags |= bf::NONBLOCK;
+                let (mut flags, own) = special_flags(sp, made)?;
+                if semaphore {
+                    flags |= bf::EVENT_SEMAPHORE;
                 }
-                w.description(flags, &g.numbers, &Body::Event, &[ev, vmo])
+                w.description(flags, &g.numbers, &Body::Event, &[ev, vmo, own])
                     .map_err(error)
             }
             crate::fdkinds::View::Timer { timer, clock } => {
                 let t = made.dup(timer, Rights::SAME.0)?;
-                let flags = if sp.nonblock() { bf::NONBLOCK } else { 0 };
-                w.description(flags, &g.numbers, &Body::Timer { clock }, &[t])
+                let (flags, own) = special_flags(sp, made)?;
+                w.description(flags, &g.numbers, &Body::Timer { clock }, &[t, own])
                     .map_err(error)
             }
             crate::fdkinds::View::Pid { handle, pid, koid } => {
-                let mut flags = if sp.nonblock() { bf::NONBLOCK } else { 0 };
-                let mut hs = [0u64; 1];
-                let n = if handle != 0 {
+                let (mut flags, own) = special_flags(sp, made)?;
+                let mut hs = [0u64; 2];
+                let mut n = 0;
+                if handle != 0 {
                     hs[0] = made.dup(handle, Rights::SAME.0)?;
-                    1
+                    n = 1;
                 } else {
                     flags |= bf::PID_ENDED;
-                    0
-                };
+                }
+                hs[n] = own;
                 w.description(
                     flags,
                     &g.numbers,
@@ -215,13 +231,13 @@ fn describe(
                         pid: pid as u32,
                         koid,
                     },
-                    &hs[..n],
+                    &hs[..n + 1],
                 )
                 .map_err(error)
             }
             crate::fdkinds::View::Signal { mask } => {
-                let flags = if sp.nonblock() { bf::NONBLOCK } else { 0 };
-                w.description(flags, &g.numbers, &Body::Signal { mask }, &[])
+                let (flags, own) = special_flags(sp, made)?;
+                w.description(flags, &g.numbers, &Body::Signal { mask }, &[own])
                     .map_err(error)
             }
         },
@@ -428,6 +444,17 @@ pub(crate) fn receive(h: u64) -> bool {
     cwd
 }
 
+/// A description of one of the three kinds that takes the event of the flags its sender shares (one that cannot be taken is closed, and the record's own
+/// flag bits stand).
+fn special(sp: Arc<crate::fdkinds::Special>, event: Option<u64>, others: &[u64]) -> Entry {
+    if let Some(ev) = event {
+        if !sp.take_event(ev, others) {
+            sys::handle_close(ev);
+        }
+    }
+    Entry::Special(sp)
+}
+
 /// One record: the description it holds at each of its numbers, or `Err` and the decoder closes its handles. Nothing is closed here: the handles are
 /// the decoder's until this returns `Ok`.
 fn take(e: fdbundle::Entry<'_>, later: &mut Vec<Later>, have_cwd: &mut bool) -> Result<(), ()> {
@@ -446,9 +473,14 @@ fn take(e: fdbundle::Entry<'_>, later: &mut Vec<Later>, have_cwd: &mut bool) -> 
                 e.flags & bf::PIPE_PAIR != 0,
             );
             if let Entry::Stream(s) = &made {
-                s.nonblock.store(nonblock, Ordering::Relaxed);
-                s.shut_rd
-                    .store(e.flags & bf::PIPE_SHUT_RD != 0, Ordering::Relaxed);
+                // (the event's bits are the flags when the record has one; the record's own are what they were when it was made)
+                if !e.event.is_some_and(|ev| s.flags.take_event(ev, e.handles)) {
+                    if let Some(ev) = e.event {
+                        sys::handle_close(ev);
+                    }
+                    s.flags.set(NONBLOCK, nonblock);
+                    s.flags.set(SHUT_RD, e.flags & bf::PIPE_SHUT_RD != 0);
+                }
                 s.shut_wr
                     .store(e.flags & bf::PIPE_SHUT_WR != 0, Ordering::Relaxed);
             }
@@ -468,7 +500,7 @@ fn take(e: fdbundle::Entry<'_>, later: &mut Vec<Later>, have_cwd: &mut bool) -> 
             .with_directory(e.flags & bf::FILE_DIRECTORY != 0);
             Entry::File(Arc::new(file))
         }
-        Body::Event => Entry::Special(
+        Body::Event => special(
             crate::fdkinds::from_event(
                 e.handles[0],
                 e.handles[1],
@@ -476,19 +508,29 @@ fn take(e: fdbundle::Entry<'_>, later: &mut Vec<Later>, have_cwd: &mut bool) -> 
                 nonblock,
             )
             .map_err(|_| ())?,
+            e.event,
+            e.handles,
         ),
-        Body::Timer { clock } => {
-            Entry::Special(crate::fdkinds::from_timer(e.handles[0], *clock, nonblock))
-        }
-        Body::Signal { mask } => {
-            Entry::Special(crate::fdkinds::from_signal(*mask, nonblock).map_err(|_| ())?)
-        }
-        Body::Pid { pid, koid } => Entry::Special(crate::fdkinds::from_pid(
-            e.handles.first().copied().unwrap_or(0),
-            *pid as c_int,
-            *koid,
-            nonblock,
-        )),
+        Body::Timer { clock } => special(
+            crate::fdkinds::from_timer(e.handles[0], *clock, nonblock),
+            e.event,
+            e.handles,
+        ),
+        Body::Signal { mask } => special(
+            crate::fdkinds::from_signal(*mask, nonblock).map_err(|_| ())?,
+            e.event,
+            e.handles,
+        ),
+        Body::Pid { pid, koid } => special(
+            crate::fdkinds::from_pid(
+                e.handles.first().copied().unwrap_or(0),
+                *pid as c_int,
+                *koid,
+                nonblock,
+            ),
+            e.event,
+            e.handles,
+        ),
         Body::Memfd => Entry::File(Arc::new(fd::File::memfd(e.handles[0], e.handles[1]))),
         Body::Epoll => Entry::Epoll(crate::poll::new_set().map_err(|_| ())?),
         Body::Alias { of } => fd::lookup(*of as c_int).ok_or(())?,

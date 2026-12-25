@@ -1,0 +1,32 @@
+ok: a pipe
+ok: four bytes written to a pipe of one process
+ok: and read
+ok: a read that finds bytes makes one system call, unshared
+ok: it blocks
+ok: a fork child inherits the flag as the parent set it
+ok: the parent sees what the child cleared
+ok: the child sees that it is clear
+ok: the parent sees what the child set
+ok: so a read of the empty pipe is EAGAIN
+ok: the other end of the pipe is its own description
+ok: a started program sets the flag
+ok: and the parent sees it
+ok: a started program clears it
+ok: and the parent sees that
+ok: four bytes written
+ok: and read
+ok: a read that finds bytes makes one system call, shared
+ok: an eventfd blocks
+ok: a fork child sets its flag
+ok: the parent sees it: EAGAIN
+ok: a started program clears it, and the parent sees that
+ok: a socketpair
+ok: a fork child sets its flag, the parent sees it
+ok: EAGAIN on the empty end
+ok: a started program sets it, the parent sees it
+ok: a child's shutdown(SHUT_RD) ends the parent's blocked read with 0
+ok: and the end stays
+ok: another socketpair
+ok: a started program shuts the read half
+ok: the parent's read of it is 0
+done

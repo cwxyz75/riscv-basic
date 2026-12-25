@@ -16,7 +16,7 @@
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::ffi::{c_int, c_void};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use rt::abi::signals as sg;
 use rt::sync::Mutex;
@@ -24,6 +24,7 @@ use rt::sys;
 use waitcore::bindset::Watch;
 use waitcore::{evcount, sigfd};
 
+use crate::descflags::{Shared, NONBLOCK};
 use crate::errno;
 use crate::poll::{Look, Watchers};
 use crate::sig::Wait;
@@ -198,7 +199,8 @@ pub enum Kind {
 /// An open description of one of the three.
 pub struct Special {
     uid: u64,
-    nonblock: AtomicBool,
+    /// `O_NONBLOCK`, shared by every process that holds the description (DSC3).
+    flags: Shared,
     kind: Kind,
     /// The clock a timerfd was made on (`timerfd_create`'s; 0 for the others): what a started program is told, DSC2.
     clock: c_int,
@@ -231,7 +233,7 @@ impl Special {
     fn with_clock(kind: Kind, nonblock: bool, clock: c_int) -> Arc<Special> {
         Arc::new(Special {
             uid: crate::poll::next_uid(),
-            nonblock: AtomicBool::new(nonblock),
+            flags: Shared::new(if nonblock { NONBLOCK } else { 0 }),
             kind,
             clock,
             watchers: Mutex::new(Watchers::new()),
@@ -240,7 +242,25 @@ impl Special {
 
     /// `O_NONBLOCK`.
     pub(crate) fn nonblock(&self) -> bool {
-        self.nonblock.load(Ordering::Relaxed)
+        self.flags.get(NONBLOCK)
+    }
+
+    /// Make the flags the description event's, before another process is given the description (a `fork`, a start), and tell the sets that watch it.
+    pub(crate) fn share(&self) -> Result<(), c_int> {
+        self.flags.share(|| {
+            let sets = self.watchers.lock().list();
+            crate::poll::tell(sets, self.uid, false);
+        })
+    }
+
+    /// The description event, if shared (what a started program is given).
+    pub(crate) fn event(&self) -> Option<u64> {
+        self.flags.event()
+    }
+
+    /// Take the event a bundle gave, as the description's flags.
+    pub(crate) fn take_event(&self, ev: u64, others: &[u64]) -> bool {
+        self.flags.take_event(ev, others)
     }
 
     /// What a started program is told of this description (DSC2): the handles it holds (not duplicated here) and what else the kind needs.
@@ -354,13 +374,9 @@ impl Special {
 
     pub fn fcntl(&self, cmd: c_int, arg: c_int) -> c_int {
         match cmd {
-            3 => {
-                let nonblock = self.nonblock.load(Ordering::Relaxed);
-                O_RDWR | if nonblock { O_NONBLOCK } else { 0 }
-            }
+            3 => O_RDWR | if self.nonblock() { O_NONBLOCK } else { 0 },
             4 => {
-                self.nonblock
-                    .store(arg & O_NONBLOCK != 0, Ordering::Relaxed);
+                self.flags.set(NONBLOCK, arg & O_NONBLOCK != 0);
                 0
             }
             1 | 2 => 0, // F_GETFD / F_SETFD
@@ -382,9 +398,8 @@ impl Special {
     /// # Safety
     /// `out` is writable for `n` bytes.
     pub unsafe fn read(&self, out: *mut u8, n: usize) -> isize {
-        let nonblock = self.nonblock.load(Ordering::Relaxed);
         if let Kind::Signal(s) = &self.kind {
-            return read_signals(s, out, n, nonblock);
+            return read_signals(s, out, n, &self.flags);
         }
         if n < 8 {
             return fail(EINVAL);
@@ -410,7 +425,7 @@ impl Special {
                 Kind::Timer(h) => (*h, sg::SIGNALED),
                 Kind::Signal(_) | Kind::Pid(_) => return fail(EBADF),
             };
-            if nonblock {
+            if self.nonblock() {
                 return fail(EAGAIN);
             }
             if let Err(e) = Self::sleep(wait.0, wait.1) {
@@ -434,7 +449,7 @@ impl Special {
         if evcount::add(c, v) {
             return 8;
         }
-        if self.nonblock.load(Ordering::Relaxed) {
+        if self.nonblock() {
             return fail(EAGAIN);
         }
         // the pulses from before the next try
@@ -473,7 +488,7 @@ const _: () = assert!(SIGINFO_BYTES == 128);
 
 /// # Safety
 /// `out` is writable for `n` bytes.
-unsafe fn read_signals(s: &SignalSet, out: *mut u8, n: usize, nonblock: bool) -> isize {
+unsafe fn read_signals(s: &SignalSet, out: *mut u8, n: usize, flags: &Shared) -> isize {
     let room = n / SIGINFO_BYTES;
     if room == 0 {
         return fail(EINVAL);
@@ -510,7 +525,7 @@ unsafe fn read_signals(s: &SignalSet, out: *mut u8, n: usize, nonblock: bool) ->
         if done > 0 {
             return (done * SIGINFO_BYTES) as isize;
         }
-        if nonblock {
+        if flags.get(NONBLOCK) {
             return fail(EAGAIN);
         }
         let event = s.event.load(Ordering::Acquire);
