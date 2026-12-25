@@ -11,12 +11,18 @@
 # for it: the local count run needs every Kernel test to pass and the host lacks the fetched C test sources (`open_posix_fork_cases_match_the_host`
 # is the one failure), so no delta was measured here. Re-record from the epic gate's `kernel (counts)` log (`make os-count-record` does it) and state
 # the delta in that commit; the expected one is a few instructions on the handle, channel and fault paths, far inside the 25 % slack.
-#@ machine: Linux x86_64 AMD EPYC 9V45 96-Core Processor
+# 2026-12-24 (epic `streams`, run 51719543091, `epic/streams` at be0be934): re-recorded from the epic gate's `kernel (counts)` log (job 159882891139, a GitHub-hosted
+# EPYC 7763 runner). The old rows were EPYC 9V45's of 2026-12-01 (page_fault_fresh_page x1.26 over them failed the gate; the other six were 0.3 to 0.9 of them: the code got
+# cheaper since). The fresh-page fault's count moves with the runner (16799 on a 9V74 and 19471 on a 7763 for the same `main`, 2026-12-16 and 12-19), so the row holds the
+# dearest machine's figure: the check fails only on a rise, and a cheaper runner passes. On one machine (a laptop, `OS_KSLICE` of the counts test) `main` counts 20543 and
+# the epic 21144 (+2.9 %): STR13 to STR16 and the later streams steps each add a few instructions to the fault (the STR16 step is the largest, +363: the file
+# watermark, the owed-page tag and the zero-fill chain's frames of their own, KT13); no one step is avoidable work.
+#@ machine: Linux x86_64 AMD EPYC 7763 64-Core Processor
 #@ qemu: 11.1.3
-smp1	count_handle_dup_close	22997	instr
-smp1	count_channel_write_read_64	37257	instr
-smp1	count_event_signal_wait	35543	instr
-smp1	count_page_fault_fresh_page	15946	instr
-smp1	count_thread_create_join	255473	instr
-smp1	count_futex_wake_no_waiter	1218	instr
-smp1	count_channel_call_round_trip	183166	instr
+smp1	count_handle_dup_close	11738	instr
+smp1	count_channel_write_read_64	22616	instr
+smp1	count_event_signal_wait	10137	instr
+smp1	count_page_fault_fresh_page	20049	instr
+smp1	count_thread_create_join	207199	instr
+smp1	count_futex_wake_no_waiter	1116	instr
+smp1	count_channel_call_round_trip	142911	instr
