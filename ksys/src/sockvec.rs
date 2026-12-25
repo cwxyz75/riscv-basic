@@ -27,6 +27,7 @@ fn read_vector<M: PhysMem>(
     a: &[u64; 6],
     c: &mut Ctx<'_, M>,
     known: u64,
+    write: bool,
 ) -> Result<(u64, Vec<Iov>, usize), Status> {
     if a[2] != abi::socket_vec::ARGS_BYTES as u64 {
         return Err(Status::InvalidArgs);
@@ -37,7 +38,7 @@ fn read_vector<M: PhysMem>(
     if flags & !known != 0 {
         return Err(Status::InvalidArgs);
     }
-    let (entries, total) = read_entries(c, (iov, count), flags, known)?;
+    let (entries, total) = read_entries(c, (iov, count), flags, write)?;
     Ok((flags, entries, total))
 }
 
@@ -47,7 +48,7 @@ fn read_entries<M: PhysMem>(
     c: &mut Ctx<'_, M>,
     (iov, count): (u64, usize),
     flags: u64,
-    known: u64,
+    write: bool,
 ) -> Result<(Vec<Iov>, usize), Status> {
     let mut entries: Vec<Iov> = Vec::new();
     entries
@@ -59,10 +60,7 @@ fn read_entries<M: PhysMem>(
     let raw = user_bytes(c, iov, count.saturating_mul(abi::socket_vec::IOV_BYTES))?;
     let total = match parse_iov(&raw, SOCKET_IO_MAX, &mut entries) {
         // (ATOMIC with more than PIPE_BUF bytes is INVALID_ARGS, which comes before TOO_BIG)
-        Err(Status::TooBig)
-            if flags & abi::socket_write_flags::ATOMIC != 0
-                && known == abi::socket_write_flags::ALL =>
-        {
+        Err(Status::TooBig) if flags & abi::socket_write_flags::ATOMIC != 0 && write => {
             return Err(Status::InvalidArgs)
         }
         r => r?,
@@ -104,7 +102,7 @@ fn write_prelude<M: PhysMem>(
 ) -> Result<(u64, Vec<Iov>, usize), Status> {
     if vectored {
         ipc::socket_check(&c.objs, &c.handles, h(a, 0), Rights::WRITE)?;
-        let (flags, iov, total) = read_vector(a, c, abi::socket_write_flags::ALL)?;
+        let (flags, iov, total) = read_vector(a, c, abi::socket_write_flags::ALL, true)?;
         ipc::socket_write_args(total, flags)?;
         Ok((flags, iov, total))
     } else {
@@ -117,6 +115,11 @@ fn write_prelude<M: PhysMem>(
 /// The joined bytes of the buffers, `total` of them, copied in a piece at a time (INVALID_ARGS for memory that is not readable). A frame of its own (KT13).
 #[inline(never)]
 fn gather<M: PhysMem>(c: &mut Ctx<'_, M>, iov: &[Iov], total: usize) -> Result<Vec<u8>, Status> {
+    // (the common case, a plain write or a vector of one: the copy-in's own buffer is the bytes, with no second allocation and no second copy)
+    let mut live = iov.iter().filter(|e| e.len > 0);
+    if let (Some(one), None) = (live.next(), live.next()) {
+        return user_bytes(c, one.ptr, total);
+    }
     let mut data: Vec<u8> = Vec::new();
     data.try_reserve_exact(total)
         .map_err(|_| Status::NoMemory)?;
@@ -189,7 +192,7 @@ fn read_prelude<M: PhysMem>(
 ) -> Result<(u64, Vec<Iov>, usize), Status> {
     if vectored {
         ipc::socket_check(&c.objs, &c.handles, h(a, 0), Rights::READ)?;
-        let (flags, iov, max) = read_vector(a, c, abi::socket_read_flags::ALL)?;
+        let (flags, iov, max) = read_vector(a, c, abi::socket_read_flags::ALL, false)?;
         Ok((flags, iov, max))
     } else {
         Ok((0, Vec::new(), a[2] as usize))

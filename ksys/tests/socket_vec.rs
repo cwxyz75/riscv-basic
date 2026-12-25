@@ -490,3 +490,21 @@ fn a_peek_of_a_message_of_several_pages_copies_it_whole_and_a_flag_comes_before_
         "ATOMIC with more than PIPE_BUF"
     );
 }
+
+#[test]
+fn a_peeking_readv_over_the_total_is_too_big_and_a_gone_peer_reads_as_shut() {
+    let mut w = world();
+    let (x, y) = w.pair(nr::SOCKET_CREATE);
+    let huge = [(BASE, SOCKET_IO_MAX as u64), (BASE, 1)];
+    let a = vec_args(&mut w, y, abi::socket_read_flags::PEEK, &huge);
+    assert_eq!(
+        w.err(nr::SOCKET_READV, a),
+        Status::TooBig,
+        "PEEK shares ATOMIC's bit but is not it"
+    );
+    w.ok(nr::HANDLE_CLOSE, [x, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        socket_info(&mut w, y).shutdown,
+        abi::info::socket_shutdown::READ
+    );
+}
