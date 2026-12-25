@@ -7,7 +7,7 @@ horizon: long
 complexity: M
 change_risk: H
 epic: ipc-kernel
-blocked_by: [DSC0]
+blocked_by: []
 refs: [IPK0, OD397, OD380, OD311, T357, INVARIANTS, SYSCALLS]
 ---
 
