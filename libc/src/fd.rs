@@ -189,6 +189,8 @@ pub struct File {
     pub(crate) path: Option<pathres::Comps>,
     pub(crate) readable: bool,
     pub(crate) writable: bool,
+    /// Opened with `O_DIRECTORY`: its connection has the right to enumerate, which a started program's copy keeps.
+    pub(crate) directory: bool,
     /// `O_APPEND` of a file with no stream (a file with one has the stream's flag).
     append: AtomicBool,
     /// The offset of a file with no stream, under the description's lock (held across the server's answer).
@@ -212,6 +214,7 @@ impl File {
             pos: Mutex::new(0),
             stream,
             vmo,
+            directory: false,
         }
     }
 
@@ -237,6 +240,7 @@ impl File {
             path,
             readable,
             writable,
+            directory: false,
             append: AtomicBool::new(append),
             pos: Mutex::new(off),
             stream,
@@ -345,10 +349,17 @@ impl File {
         write_at(self.ch, off, data)
     }
 
+    /// This description as a directory (`O_DIRECTORY`).
+    pub(crate) fn with_directory(mut self, directory: bool) -> File {
+        self.directory = directory;
+        self
+    }
+
     /// The rights this description was opened with.
     pub(crate) fn rights(&self) -> u32 {
         (if self.readable { rights::READ } else { 0 })
             | (if self.writable { rights::WRITE } else { 0 })
+            | (if self.directory { rights::ENUMERATE } else { 0 })
     }
 
     /// Is every write made at the file's end (`O_APPEND`, or since a program was started with this description)?
@@ -1079,7 +1090,8 @@ fn open_entry(table: Option<&pathres::Table>, path: &[u8], flags: c_int) -> Resu
                 access != O_WRONLY,
                 access != O_RDONLY,
                 fs.stream,
-            );
+            )
+            .with_directory(flags & O_DIRECTORY != 0);
             Ok(Entry::File(Arc::new(file)))
         }
         Err(e) => Err(errno_of(e)),

@@ -52,6 +52,8 @@ pub mod flags {
     pub const FILE_READ: u32 = 1 << 1;
     pub const FILE_WRITE: u32 = 1 << 2;
     pub const FILE_APPEND: u32 = 1 << 3;
+    /// The file is a directory opened with `O_DIRECTORY` (its connection keeps the right to enumerate).
+    pub const FILE_DIRECTORY: u32 = 1 << 5;
     /// A pipe's end or a standard stream: it is the terminal; it is an end of a `socketpair`; its read half, its write half is shut.
     pub const PIPE_TTY: u32 = 1 << 1;
     pub const PIPE_PAIR: u32 = 1 << 2;
@@ -509,7 +511,11 @@ impl Decoder {
         let (nh_ok, flag_mask, wants_numbers) = match kind {
             K_FILE => (
                 matches!(handles.len(), 1 | 2),
-                flags::NONBLOCK | flags::FILE_READ | flags::FILE_WRITE | flags::FILE_APPEND,
+                flags::NONBLOCK
+                    | flags::FILE_READ
+                    | flags::FILE_WRITE
+                    | flags::FILE_APPEND
+                    | flags::FILE_DIRECTORY,
                 true,
             ),
             K_PIPE => (

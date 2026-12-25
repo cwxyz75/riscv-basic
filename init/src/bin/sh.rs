@@ -171,25 +171,18 @@ struct Trust {
 #[derive(Clone, Copy)]
 enum Stdio {
     Streams(ProcIo),
-    /// A spawn request's three handles, the streams of the standard streams that are files (0: none), stdin, stdout, stderr (STR9), and the descriptor
-    /// bundle (DSC2; 0: none), which the shell never opens: it is passed on as the role `Descriptors`.
-    Handles([u64; 3], [u64; 3], u64),
+    /// A spawn request's three handles, stdin, stdout, stderr, and the descriptor bundle (DSC2; 0: none), which the shell never opens: it is passed on as the
+    /// role `Descriptors`.
+    Handles([u64; 3], u64),
 }
 
 /// A spawn request's handles go away with a start that fails before it uses them.
 fn drop_stdio(stdio: Stdio) {
-    if let Stdio::Handles(h, streams, bundle) = stdio {
+    if let Stdio::Handles(h, bundle) = stdio {
         close_all(&h);
         if bundle != 0 {
             sys::handle_close(bundle);
         }
-        close_all(
-            &streams
-                .iter()
-                .copied()
-                .filter(|&s| s != 0)
-                .collect::<Vec<_>>(),
-        );
     }
 }
 
@@ -1433,22 +1426,8 @@ impl Os {
             reply(proto::file::status::BAD_REQUEST, 0, None);
             return false;
         }
-        // (the streams of the standard streams that are files follow the three handles, in the order of their bits)
-        let mut streams = [0u64; 3];
         let mut extra = hs[proto::spawn::HANDLES..].iter().copied();
-        for (i, bit) in [
-            proto::spawn::FLAG_STDIN_STREAM,
-            proto::spawn::FLAG_STDOUT_STREAM,
-            proto::spawn::FLAG_STDERR_STREAM,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if req.streams & bit != 0 {
-                streams[i] = extra.next().unwrap_or(0);
-            }
-        }
-        // (DSC2: the bundle follows the streams: one handle the shell never opens)
+        // (DSC2: the bundle follows the three standard handles: one handle the shell never opens)
         let bundle = if req.bundle {
             extra.next().unwrap_or(0)
         } else {
@@ -1485,7 +1464,7 @@ impl Os {
             &prog,
             &argv,
             &env,
-            Stdio::Handles([hs[0], hs[1], hs[2]], streams, bundle),
+            Stdio::Handles([hs[0], hs[1], hs[2]], bundle),
             Some(&mut b),
         );
         // (the broker was taken out above, so the table has room for it again; if it has not, the program's broker is closed: it can start no more)
@@ -2036,7 +2015,7 @@ impl Os {
         let trust = self.trusted.iter().position(|t| t.name == name);
         let trusted = trust.is_some_and(|t| self.trusted[t].root);
         let (stdin, stdout, stderr) = match stdio {
-            Stdio::Handles([a, b, c], _, _) => (a, b, c),
+            Stdio::Handles([a, b, c], _) => (a, b, c),
             Stdio::Streams(io) => {
                 let Some(stdin) = self.forward_stream(io.stdin, true) else {
                     sys::handle_close(vmo);
@@ -2073,13 +2052,11 @@ impl Os {
             None
         };
         let mut forward: Vec<u64> = alloc::vec![stdin, stdout, stderr];
-        // (STR9: the stream of a standard stream that is a file travels beside its connection, a role of its own)
-        let (file_streams, bundle) = match stdio {
-            Stdio::Handles(_, s, b) => (s, b),
-            Stdio::Streams(_) => ([0; 3], 0),
+        let bundle = match stdio {
+            Stdio::Handles(_, b) => b,
+            Stdio::Streams(_) => 0,
         };
-        forward.extend(file_streams.iter().copied().filter(|&s| s != 0));
-        // (DSC2: the descriptor bundle goes on as the role `Descriptors`, unopened, after the streams)
+        // (DSC2: the descriptor bundle goes on as the role `Descriptors`, unopened, after the three)
         if bundle != 0 {
             forward.push(bundle);
         }
@@ -2097,16 +2074,7 @@ impl Os {
             let mut built = [(Role::Stdin, 0), (Role::Stdout, 1), (Role::Stderr, 2)]
                 .iter()
                 .all(|&(r, i)| startup.push_role(r, i).is_ok());
-            let mut next = 3;
-            for (role, h) in [Role::StdinStream, Role::StdoutStream, Role::StderrStream]
-                .into_iter()
-                .zip(file_streams)
-            {
-                if h != 0 {
-                    built = built && startup.push_role(role, next).is_ok();
-                    next += 1;
-                }
-            }
+            let next = 3;
             if bundle != 0 {
                 built = built && startup.push_role(Role::Descriptors, next).is_ok();
             }

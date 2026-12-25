@@ -40,10 +40,16 @@ fn good(rng: &mut Rng) -> (Vec<Message>, u64) {
                 num
             })
             .collect();
+        // (a consumer that refuses the records with this bit: the books must balance for what it refused too)
+        let nb = if rng.below(3) == 0 {
+            flags::NONBLOCK
+        } else {
+            0
+        };
         match rng.below(9) {
             0 => w
                 .description(
-                    flags::FILE_READ,
+                    flags::FILE_READ | nb,
                     &numbers,
                     &Body::File {
                         off: rng.next(),
@@ -54,18 +60,18 @@ fn good(rng: &mut Rng) -> (Vec<Message>, u64) {
                 .unwrap(),
             1 => w
                 .description(
-                    flags::PIPE_PAIR,
+                    flags::PIPE_PAIR | nb,
                     &numbers,
                     &Body::Pipe { way: Way::Duplex },
                     &take(1),
                 )
                 .unwrap(),
-            2 => w.description(0, &numbers, &Body::Event, &take(2)).unwrap(),
+            2 => w.description(nb, &numbers, &Body::Event, &take(2)).unwrap(),
             3 => w
-                .description(0, &numbers, &Body::Timer { clock: 1 }, &take(1))
+                .description(nb, &numbers, &Body::Timer { clock: 1 }, &take(1))
                 .unwrap(),
             4 => w
-                .description(0, &numbers, &Body::Signal { mask: rng.next() }, &[])
+                .description(nb, &numbers, &Body::Signal { mask: rng.next() }, &[])
                 .unwrap(),
             5 => {
                 w.description(0, &numbers, &Body::Epoll, &[]).unwrap();
@@ -98,7 +104,7 @@ fn good(rng: &mut Rng) -> (Vec<Message>, u64) {
 }
 
 /// Read every message with a consumer that sometimes refuses, and check the books: each handle given was handed over or closed once.
-fn check(msgs: &[Message], seed: u64) {
+fn check(msgs: &[Message], seed: u64, refusals: &mut u64) {
     let mut rng = Rng(seed | 1);
     let mut d = Decoder::new();
     for m in msgs {
@@ -113,7 +119,8 @@ fn check(msgs: &[Message], seed: u64) {
             &m.bytes,
             &m.handles,
             &mut |e| {
-                if refuse && e.flags & 1 != 0 {
+                if refuse && e.flags & flags::NONBLOCK != 0 {
+                    *refusals += 1;
                     return Err(());
                 }
                 handed.extend_from_slice(e.handles);
@@ -139,10 +146,11 @@ fn check(msgs: &[Message], seed: u64) {
 
 #[test]
 fn damaged_bundles_never_panic_and_never_leak_a_handle() {
+    let mut refusals = 0u64;
     for seed in 1..=400u64 {
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         let (mut msgs, _) = good(&mut rng);
-        check(&msgs, seed);
+        check(&msgs, seed, &mut refusals);
         for round in 0..30 {
             let which = rng.below(msgs.len());
             let m = &mut msgs[which];
@@ -183,9 +191,11 @@ fn damaged_bundles_never_panic_and_never_leak_a_handle() {
                     }
                 }
             }
-            check(&msgs, seed * 1000 + round);
+            check(&msgs, seed * 1000 + round, &mut refusals);
         }
     }
+    // (the refusing branch is reached: a consumer that never refused would leave the books of refused records unchecked)
+    assert!(refusals > 1000, "only {refusals} refusals");
 }
 
 #[test]
@@ -200,6 +210,6 @@ fn random_bytes_and_handles_never_panic() {
             bytes[4..8].copy_from_slice(&(rng.below(6) as u32).to_le_bytes());
         }
         let handles: Vec<u64> = (0..rng.below(8)).map(|i| 50 + i as u64).collect();
-        check(&[Message { bytes, handles }], round);
+        check(&[Message { bytes, handles }], round, &mut 0);
     }
 }

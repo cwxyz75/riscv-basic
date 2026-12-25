@@ -147,6 +147,9 @@ fn describe(
             if f.writable {
                 flags |= bf::FILE_WRITE;
             }
+            if f.directory {
+                flags |= bf::FILE_DIRECTORY;
+            }
             let off = if f.stream == 0 {
                 if f.writable {
                     if appends.try_reserve(1).is_err() {
@@ -461,7 +464,8 @@ fn take(e: fdbundle::Entry<'_>, later: &mut Vec<Later>, have_cwd: &mut bool) -> 
                 e.flags & bf::FILE_READ != 0,
                 e.flags & bf::FILE_WRITE != 0,
                 stream,
-            );
+            )
+            .with_directory(e.flags & bf::FILE_DIRECTORY != 0);
             Entry::File(Arc::new(file))
         }
         Body::Event => Entry::Special(
