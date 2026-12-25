@@ -83,7 +83,7 @@ class Session(base.Session):
             self.prompt()
         t0 = time.time()
         r = super().step(send, want, what)
-        if TRACE:  # (S4_TRACE=1: when each step ended, in seconds since the session began, to balance the parts)
+        if TRACE:  # (S4_TRACE=1: when each step began, in seconds since the session began, to balance the parts)
             print(f"trace {t0 - self.began:7.1f} s +{time.time() - t0:5.1f} s: {what}", flush=True)
         # (the shell test has a 7-minute budget in CI: a step that takes long says so, to find where the time goes)
         if time.time() - t0 >= 3:
@@ -1273,6 +1273,9 @@ def main():
     which = os.environ.get("S4_PART")  # (or `--part N`: one part; the default is all of them, one after the other)
     if "--part" in sys.argv:
         which = sys.argv[sys.argv.index("--part") + 1]
+    if which not in (None, "") and not which.isdigit():
+        print(f"s4e shell test: --part takes a number from 1 to {len(PARTS)}, not {which!r}")
+        sys.exit(2)
     parts = range(1, len(PARTS) + 1) if which in (None, "") else [int(which)]
     if not all(1 <= n <= len(PARTS) for n in parts):
         print(f"s4e shell test: there are {len(PARTS)} parts, not {which}")
