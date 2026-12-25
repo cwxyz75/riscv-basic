@@ -196,8 +196,20 @@ pub enum SetOpt {
     RcvTimeoutMs(u64),
     SndTimeoutMs(u64),
     NoDelay(bool),
-    /// `SO_LINGER {1, 0}`: close sends an abort. `false`: off.
-    LingerAbort(bool),
+    /// `SO_LINGER` (every value is accepted, S9-SPEC 9.4 as amended on 2026-12-20).
+    Linger(Linger),
+}
+
+/// What `SO_LINGER` asks of a close.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Linger {
+    /// `l_onoff` 0, or a negative time (Linux waits for no time at all): the close drains in the background.
+    #[default]
+    Off,
+    /// `{1, 0}`: the last close aborts the connection (an RST).
+    Abort,
+    /// `{1, n}`, `n > 0`: `close` waits up to `n` seconds for the peer to acknowledge every byte, then closes (`WatchDrain`).
+    Wait(u32),
 }
 
 /// The decision for `setsockopt(level, name, value)` where `value` is the option bytes as the C program passed them.
@@ -238,11 +250,12 @@ pub fn set_option(level: i32, name: i32, value: &[u8]) -> Result<SetOpt, i32> {
             }
             let on = i32::from_ne_bytes([value[0], value[1], value[2], value[3]]);
             let secs = i32::from_ne_bytes([value[4], value[5], value[6], value[7]]);
-            match (on, secs) {
-                (0, _) => Ok(SetOpt::LingerAbort(false)),
-                (_, 0) => Ok(SetOpt::LingerAbort(true)),
-                _ => Err(EINVAL),
-            }
+            Ok(SetOpt::Linger(match (on, secs) {
+                (0, _) => Linger::Off,
+                (_, 0) => Linger::Abort,
+                (_, s) if s < 0 => Linger::Off,
+                (_, s) => Linger::Wait(s as u32),
+            }))
         }
         (SOL_SOCKET, SO_OOBINLINE) => Err(EOPNOTSUPP),
         (SOL_SOCKET, SO_BROADCAST | SO_KEEPALIVE | SO_REUSEPORT) => Err(ENOPROTOOPT),
@@ -307,6 +320,10 @@ pub enum Kind {
     Listener,
     /// A datagram socket: its channel says when a datagram waits.
     Udp,
+    /// A TCP stream (SKT1, S9-SPEC 9.3 as amended on 2026-12-20): the data socket's signals, and the four bits the stack sets on it (`proto::net::bits`).
+    /// Connecting, it is writable once the connect has an outcome and never readable; failed, it is `POLLERR`; reset, or its stack dead (the socket
+    /// peer-closed with neither `FIN` nor `RESET`), it is `POLLERR | POLLHUP`.
+    Stream,
     /// A process handle (a `pidfd`, DSC5): readable once the process has ended (Linux's `POLLIN`), never writable.
     Process,
 }
@@ -327,6 +344,7 @@ pub struct Local {
 /// Every event that is true of a `kind` with these signals (`abi::signals`), asked for or not.
 pub fn events(kind: Kind, signals: u32, local: Local) -> i16 {
     use abi::signals as s;
+    use proto::net::bits::{CONNECTED, CONNECT_FAILED, FIN, RESET};
     let has = |m: u32| signals & m != 0;
     let gone = has(s::PEER_CLOSED);
     let ended = has(s::PEER_CLOSED | s::WRITE_CLOSED);
@@ -355,6 +373,25 @@ pub fn events(kind: Kind, signals: u32, local: Local) -> i16 {
             set(ended || local.shut_rd, POLLRDHUP);
             set(gone || ((ended || local.shut_rd) && local.shut_wr), POLLHUP);
             set(local.failed, POLLERR | POLLHUP);
+        }
+        Kind::Stream => {
+            let bit = |b: u32| signals & b != 0;
+            let up = bit(CONNECTED);
+            let failed_connect = bit(CONNECT_FAILED);
+            // (the stack's death: the socket gone with the connection neither finished nor reset)
+            let dead = gone && !bit(FIN) && !bit(RESET);
+            if !up && !failed_connect && !dead {
+                // connecting (or never told): nothing, whatever the socket's own room says
+            } else if !up {
+                // the connect failed: the outcome is known, and it is an error
+                set(true, POLLOUT | POLLERR);
+            } else {
+                set(ended || has(s::READABLE) || local.shut_rd, POLLIN);
+                set(has(s::WRITABLE) || gone || local.shut_wr, POLLOUT);
+                set(ended || local.shut_rd, POLLRDHUP);
+                set(gone || ((ended || local.shut_rd) && local.shut_wr), POLLHUP);
+                set(bit(RESET) || dead, POLLERR | POLLHUP);
+            }
         }
         Kind::Listener => {
             // (`pending`: no accept is posted, so a connection in the stack's queue sends no signal; the next `accept` posts or fails)
@@ -407,4 +444,40 @@ pub fn signals_to_watch(kind: Kind, want: i16, local: Local) -> u32 {
     .into_iter()
     .filter(|&bit| reported(events(kind, bit, local), want) != now)
     .fold(0, |m, bit| m | bit)
+}
+
+/// `signals_to_watch` for a TCP stream, given the signals of its data socket now (SKT1): its answer depends on which of the stream's bits are up, so the
+/// baseline is what is up, not nothing. A kernel signal is watched when its rising changes what is reported (from the bits' state). A bit that is not up
+/// is watched when its rising changes what is reported with the socket's own signals as they are now, **or** with every one of them up (a connecting
+/// socket is writable, and `CONNECTED` is what makes it `POLLOUT`; a `POLLIN` request wakes for `CONNECTED` too, because the bytes that come after it
+/// are watched only once it is up: the wake is one look, never a spin, since a bit that is up is a level that does not rise again and is not
+/// watched).
+pub fn stream_signals_to_watch(want: i16, local: Local, now: u32) -> u32 {
+    use abi::signals as s;
+    use proto::net::bits::{CONNECTED, CONNECT_FAILED, FIN, LEVELS, RESET};
+    let local = Local {
+        pending: false,
+        ..local
+    };
+    let kernel_bits = [s::READABLE, s::WRITABLE, s::PEER_CLOSED, s::WRITE_CLOSED];
+    let all_kernel = kernel_bits.iter().fold(0, |m, b| m | b);
+    let up = now & LEVELS;
+    let base = reported(events(Kind::Stream, up, local), want);
+    let mut mask = kernel_bits
+        .into_iter()
+        .filter(|&bit| reported(events(Kind::Stream, up | bit, local), want) != base)
+        .fold(0, |m, bit| m | bit);
+    for bit in [CONNECTED, CONNECT_FAILED, FIN, RESET] {
+        if up & bit != 0 {
+            continue;
+        }
+        let rises = |kernel: u32| {
+            reported(events(Kind::Stream, up | kernel | bit, local), want)
+                != reported(events(Kind::Stream, up | kernel, local), want)
+        };
+        if rises(now & all_kernel) || rises(all_kernel) {
+            mask |= bit;
+        }
+    }
+    mask
 }

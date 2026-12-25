@@ -94,6 +94,8 @@ enum Conn {
         ep: EpId,
         dropped: u32,
         account: AccountId,
+        /// The local port (for `Query`).
+        port: u16,
     },
     /// A TCP stream's endpoint channel (S9): control and notices; the bytes travel on the socket it names.
     Stream(Box<StreamState>),
@@ -103,6 +105,8 @@ enum Conn {
         lid: ListenerId,
         account: AccountId,
         starved: bool,
+        /// The local port (for `Query`).
+        port: u16,
     },
 }
 
@@ -188,6 +192,19 @@ struct StreamState {
     /// The client shut its write side down and we told the core.
     client_eof: bool,
     sock_shut: bool,
+    /// The two addresses of the connection, once it is established (`Query`).
+    local: ([u8; 4], u16),
+    remote: ([u8; 4], u16),
+    /// The pending error, a status (0: none): why the connect failed or the connection was reset. `Query` takes it, once, for every holder of the
+    /// socket (SKT1). It stays, with the rest of the record, in `Phase::Over` until the endpoint channel closes.
+    error: i32,
+    /// `SO_SNDBUF` and `SO_RCVBUF` as set (0: unset); a `Connect` that carries 0 uses them.
+    snd_buf: u32,
+    rcv_buf: u32,
+    /// `SO_LINGER` with a zero time: the last holder's close aborts the connection (an RST) instead of draining it.
+    linger_abort: bool,
+    /// `WatchDrain` was asked and `bits::DRAINED` is not up yet.
+    watch_drain: bool,
 }
 
 impl StreamState {
@@ -212,6 +229,13 @@ impl StreamState {
             fin_seen: false,
             client_eof: false,
             sock_shut: false,
+            local: ([0; 4], 0),
+            remote: ([0; 4], 0),
+            error: 0,
+            snd_buf: 0,
+            rcv_buf: 0,
+            linger_abort: false,
+            watch_drain: false,
         }
     }
 }
@@ -360,7 +384,7 @@ struct Netd {
     /// The counters of `proto::net::netd_stat`.
     wakes: u64,
     timer_wakes: u64,
-    /// Writes into a client's socket refused with SHOULD_WAIT (`client_write_wait`), and refused for quota or memory with nothing unread
+    /// Writes into a client's socket refused with SHOULD_WAIT, or taken only in part (`client_write_wait`), and refused for quota or memory with nothing unread
     /// there (`client_quota_wait`: the stream is reset).
     client_write_wait: u64,
     client_quota_wait: u64,
@@ -764,6 +788,11 @@ impl Netd {
             .reply(rq, pn::encode_reply(txid, status, body), None);
     }
 
+    /// The answer to a call on an endpoint channel (`Connect`, `Query`): its status and body, under the call's reply id.
+    fn ep_reply(&mut self, rq: Req, status: i32, body: &[u8]) {
+        let _ = self.core.reply(rq, pn::encode_ep_reply(status, body), None);
+    }
+
     fn open_conn(&mut self, rq: Req, class: Class, msg: &[u8], hs: &[u64]) {
         let key = rq.key;
         let close_all = |hs: &[u64]| {
@@ -869,6 +898,7 @@ impl Netd {
                         ep,
                         dropped: 0,
                         account,
+                        port,
                     },
                 ) {
                     Ok(k) => {
@@ -999,7 +1029,8 @@ impl Netd {
         }
     }
 
-    fn endpoint_request(&mut self, key: u64, ep: EpId, msg: &[u8], hs: &[u64]) {
+    fn endpoint_request(&mut self, rq: Req, ep: EpId, msg: &[u8], hs: &[u64]) {
+        let key = rq.key;
         for &h in hs {
             sys::handle_close(h);
         }
@@ -1031,6 +1062,24 @@ impl Netd {
                 cookie,
                 self.net.send_echo(ep, dst, seq, payload, cookie, now),
             ),
+            // (a datagram endpoint's record: its port; it has no error to take until SKT5)
+            EpRequest::Query { .. } => {
+                let port = match self.core.conn(key) {
+                    Some(Conn::Endpoint { port, .. }) => *port,
+                    _ => 0,
+                };
+                let q = pn::QueryReply {
+                    state: pn::query_state::FRESH,
+                    nodelay: false,
+                    linger_abort: false,
+                    local: ([0; 4], port),
+                    remote: ([0; 4], 0),
+                    snd_buf: 0,
+                    rcv_buf: 0,
+                    error: 0,
+                };
+                return self.ep_reply(rq, pn::status::OK, &pn::encode_query_reply(&q));
+            }
             // stream operations on a datagram endpoint: a protocol violation
             _ => return self.core.violation(key),
         };
@@ -1188,6 +1237,12 @@ impl Netd {
                 _ => return false,
             }
         }
+        // (the stack sets the client's bits through this end: without SIGNAL_PEER it could not say how the connection went. Setting nothing is the
+        // probe; a socket whose peer is already gone is admitted, as it is for the reads above)
+        match sys::object_signal_peer(h, 0, 0).status() {
+            Some(Sys::Ok) | Some(Sys::PeerClosed) => {}
+            _ => return false,
+        }
         let port = sys::port_create();
         if port.status != 0 {
             return false;
@@ -1344,6 +1399,7 @@ impl Netd {
                         lid,
                         account,
                         starved: false,
+                        port: local_port,
                     },
                 ) {
                     Ok(k) => {
@@ -1369,7 +1425,8 @@ impl Netd {
     }
 
     /// A message on a stream's endpoint channel.
-    fn stream_request(&mut self, key: u64, msg: &[u8], hs: &[u64]) {
+    fn stream_request(&mut self, rq: Req, msg: &[u8], hs: &[u64]) {
+        let key = rq.key;
         let close_all = |hs: &[u64]| {
             for &h in hs {
                 sys::handle_close(h);
@@ -1381,7 +1438,6 @@ impl Netd {
         };
         match req {
             EpRequest::Connect {
-                cookie,
                 dst,
                 port,
                 snd_buf,
@@ -1392,17 +1448,16 @@ impl Netd {
                     return self.core.violation(key);
                 }
                 let sock = hs[0];
-                if !self.cookie_new(key, cookie, hs) {
-                    return;
-                }
-                let (phase, nodelay, account) = match self.core.conn(key) {
-                    Some(Conn::Stream(st)) => (st.phase, st.nodelay, st.account),
+                let (phase, nodelay, account, set_bufs) = match self.core.conn(key) {
+                    Some(Conn::Stream(st)) => {
+                        (st.phase, st.nodelay, st.account, (st.snd_buf, st.rcv_buf))
+                    }
                     _ => return close_all(hs),
                 };
+                // (a call answered at once: started, or refused with a status; how a started one ends is a bit of the socket)
                 let fail = |d: &mut Netd, status: i32| {
                     sys::handle_close(sock);
-                    let n = pn::encode_notice(pn::notice::CONNECT_FAILED, cookie, status as u32);
-                    d.cookie_notice(key, cookie, n);
+                    d.ep_reply(rq, status, &[]);
                 };
                 if phase != Phase::Fresh {
                     return fail(self, pn::status::ALREADY_CONNECTED);
@@ -1412,7 +1467,11 @@ impl Netd {
                 }
                 // the buffers at their starting size are charged before the connection is made (the bound, which an active open meets
                 // exactly: both buffers and the window-scale slack), and the pool's answer is the refusal
-                let cfg = tcp_config(snd_buf, rcv_buf, nodelay);
+                let cfg = tcp_config(
+                    if snd_buf != 0 { snd_buf } else { set_bufs.0 },
+                    if rcv_buf != 0 { rcv_buf } else { set_bufs.1 },
+                    nodelay,
+                );
                 let bound = netcore::tcp_charge_bound(&cfg) as u64;
                 // (the heap must be able to give them, and leave what a request needs: the pool is a share of the job's room, and the room
                 // is a snapshot)
@@ -1444,8 +1503,8 @@ impl Netd {
                             st.phase = Phase::Connecting;
                             st.core = Some(id);
                             st.sock = Some(sock);
-                            st.cookie = cookie;
                         }
+                        self.ep_reply(rq, pn::status::OK, &[]);
                     }
                     Err(e) => {
                         self.refund(account, bound);
@@ -1464,19 +1523,83 @@ impl Netd {
             }
             EpRequest::SetOption { option, value } => {
                 close_all(hs);
-                if option == pn::option::NODELAY {
-                    if let Some(Conn::Stream(st)) = self.core.conn_mut(key) {
-                        st.nodelay = value != 0;
-                    }
-                    if let Some(id) = self.stream_core(key) {
-                        self.net.tcp_set_nodelay(id, value != 0);
+                let mut nodelay = None;
+                if let Some(Conn::Stream(st)) = self.core.conn_mut(key) {
+                    match option {
+                        pn::option::NODELAY => {
+                            st.nodelay = value != 0;
+                            nodelay = Some(value != 0);
+                        }
+                        // (a size is kept for `Query` and for a `Connect` that has none of its own: a connection that is up keeps the
+                        // buffers it was made with, which only the stack's autotuning changes)
+                        pn::option::SND_BUF => st.snd_buf = value,
+                        pn::option::RCV_BUF => st.rcv_buf = value,
+                        pn::option::LINGER_ABORT => st.linger_abort = value != 0,
+                        _ => {}
                     }
                 }
+                if let (Some(on), Some(id)) = (nodelay, self.stream_core(key)) {
+                    self.net.tcp_set_nodelay(id, on);
+                }
+            }
+            EpRequest::Query { take_error } => {
+                close_all(hs);
+                let reply = match self.core.conn_mut(key) {
+                    Some(Conn::Stream(st)) => {
+                        let error = st.error;
+                        if take_error {
+                            st.error = 0;
+                        }
+                        Some(pn::QueryReply {
+                            state: match st.phase {
+                                Phase::Fresh => pn::query_state::FRESH,
+                                Phase::Posted => pn::query_state::POSTED,
+                                Phase::Connecting => pn::query_state::CONNECTING,
+                                Phase::Established => pn::query_state::ESTABLISHED,
+                                Phase::Over => pn::query_state::OVER,
+                            },
+                            nodelay: st.nodelay,
+                            linger_abort: st.linger_abort,
+                            local: st.local,
+                            remote: st.remote,
+                            snd_buf: st.snd_buf,
+                            rcv_buf: st.rcv_buf,
+                            error,
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(q) = reply {
+                    self.ep_reply(rq, pn::status::OK, &pn::encode_query_reply(&q));
+                }
+            }
+            EpRequest::WatchDrain => {
+                close_all(hs);
+                if let Some(Conn::Stream(st)) = self.core.conn_mut(key) {
+                    if st.phase == Phase::Established {
+                        st.watch_drain = true;
+                    }
+                }
+                // (a stream that has nothing to send is drained now: the pass looks, and raises the bit)
+                self.ready_stream(key);
             }
             _ => {
                 close_all(hs);
                 self.core.violation(key);
             }
+        }
+    }
+
+    /// Set `bits` on the client's end of the stream's socket (`object_signal_peer`, SKT1), if the stack still holds its own end. Always **before** the
+    /// socket is shut or closed, so that a holder that sees the shutdown or the close sees the bit (the kernel's order rule). A client that has gone
+    /// (`PEER_CLOSED`) has no one to tell.
+    fn signal_client(&mut self, key: u64, bits: u32) {
+        let sock = match self.core.conn(key) {
+            Some(Conn::Stream(st)) => st.sock,
+            _ => None,
+        };
+        if let Some(sock) = sock {
+            let _ = sys::object_signal_peer(sock, 0, bits);
         }
     }
 
@@ -1488,20 +1611,41 @@ impl Netd {
     }
 
     /// A message on a listener's endpoint channel: `Accept` posts one accept (two handles: a channel end and a socket end).
-    fn listener_request(&mut self, key: u64, lid: ListenerId, msg: &[u8], hs: &[u64]) {
+    fn listener_request(&mut self, rq: Req, lid: ListenerId, msg: &[u8], hs: &[u64]) {
+        let key = rq.key;
         let close_all = |hs: &[u64]| {
             for &h in hs {
                 sys::handle_close(h);
             }
         };
-        let Some(EpRequest::Accept {
-            cookie,
-            snd_buf,
-            rcv_buf,
-        }) = pn::decode_ep_request(msg)
-        else {
-            close_all(hs);
-            return self.core.violation(key);
+        let (cookie, snd_buf, rcv_buf) = match pn::decode_ep_request(msg) {
+            Some(EpRequest::Accept {
+                cookie,
+                snd_buf,
+                rcv_buf,
+            }) => (cookie, snd_buf, rcv_buf),
+            // (a listener has no error to take and nothing to set: the call is answered with what it is)
+            Some(EpRequest::Query { .. }) if hs.is_empty() => {
+                let port = match self.core.conn(key) {
+                    Some(Conn::TcpListener { port, .. }) => *port,
+                    _ => 0,
+                };
+                let q = pn::QueryReply {
+                    state: pn::query_state::LISTENING,
+                    nodelay: false,
+                    linger_abort: false,
+                    local: ([0; 4], port),
+                    remote: ([0; 4], 0),
+                    snd_buf: 0,
+                    rcv_buf: 0,
+                    error: 0,
+                };
+                return self.ep_reply(rq, pn::status::OK, &pn::encode_query_reply(&q));
+            }
+            _ => {
+                close_all(hs);
+                return self.core.violation(key);
+            }
         };
         if hs.len() != 2 {
             close_all(hs);
@@ -1661,7 +1805,9 @@ impl Netd {
                     // an established stream: keep its socket and read what the client wrote into the connection as room
                     // appears (a program that writes 100 KiB and exits must not lose most of it); `pump_draining` releases
                     // the connection as an orphan when the socket is empty and the client's end gone
-                    (Some(id), Some(sock)) if st.phase == Phase::Established => {
+                    (Some(id), Some(sock))
+                        if st.phase == Phase::Established && !st.linger_abort =>
+                    {
                         let since = sys::clock_get();
                         self.draining.insert(
                             id,
@@ -1677,6 +1823,10 @@ impl Netd {
                     }
                     (core, sock) => {
                         if let Some(id) = core {
+                            // (the last holder's close with `LINGER_ABORT`: an RST, whatever the connection had left to send)
+                            if st.linger_abort {
+                                self.net.tcp_abort(id);
+                            }
                             self.net.tcp_release(id, now_ns());
                         }
                         if let Some(sock) = sock {
@@ -1936,12 +2086,7 @@ impl Netd {
                 let Some(&key) = self.streams.get(&conn) else {
                     return;
                 };
-                let cookie = self.establish(key);
-                self.cookie_notice(
-                    key,
-                    cookie,
-                    pn::encode_conn_info(pn::notice::CONNECTED, cookie, local, remote),
-                );
+                self.connected(key, local, remote);
             }
             TcpEvent::Accepted {
                 cookie: acc,
@@ -2005,7 +2150,7 @@ impl Netd {
                     return;
                 }
                 self.note_pool();
-                let cookie = self.establish(skey);
+                let cookie = self.connected(skey, local, remote);
                 if let Some(lkey) = lkey {
                     self.cookie_notice(
                         lkey,
@@ -2013,27 +2158,21 @@ impl Netd {
                         pn::encode_conn_info(pn::notice::ACCEPTED, cookie, local, remote),
                     );
                 }
-                let _ = self.core.send(
-                    skey,
-                    pn::encode_conn_info(pn::notice::CONNECTED, cookie, local, remote),
-                    None,
-                );
             }
             TcpEvent::ConnectFailed { conn, reason } => {
                 let Some(&key) = self.streams.get(&conn) else {
                     return;
-                };
-                let cookie = match self.core.conn(key) {
-                    Some(Conn::Stream(st)) => st.cookie,
-                    _ => 0,
                 };
                 let status = match reason {
                     FailReason::Refused => pn::status::CONN_REFUSED,
                     FailReason::TimedOut => pn::status::TIMED_OUT,
                     FailReason::Unreachable => pn::status::HOST_UNREACHABLE,
                 };
-                let n = pn::encode_notice(pn::notice::CONNECT_FAILED, cookie, status as u32);
-                self.cookie_notice(key, cookie, n);
+                // (the reason is the pending error `Query` gives; the bit first, then the socket closes)
+                if let Some(Conn::Stream(st)) = self.core.conn_mut(key) {
+                    st.error = status;
+                }
+                self.signal_client(key, pn::bits::CONNECT_FAILED);
                 self.stream_over(key);
             }
             TcpEvent::PeerFin { conn } => {
@@ -2050,16 +2189,20 @@ impl Netd {
                     return;
                 };
                 let lost = matches!(self.core.conn(key), Some(Conn::Stream(st)) if st.lost);
-                let detail = if lost {
-                    pn::reset_reason::LINK_LOST
+                // (the reason of the reset is the pending error `Query` gives: the peer's RST and a local abort are a reset by peer, a
+                // retransmission that gave up a time-out, the link or configuration going away a network that is down)
+                let status = if lost {
+                    pn::status::NOT_CONFIGURED
                 } else {
                     match reason {
-                        ResetReason::PeerReset => pn::reset_reason::PEER_RESET,
-                        ResetReason::TimedOut => pn::reset_reason::TIMED_OUT,
-                        ResetReason::Aborted => pn::reset_reason::ABORTED,
+                        ResetReason::PeerReset | ResetReason::Aborted => pn::status::CONN_RESET,
+                        ResetReason::TimedOut => pn::status::TIMED_OUT,
                     }
                 };
-                self.notice(key, pn::notice::RESET, 0, detail);
+                if let Some(Conn::Stream(st)) = self.core.conn_mut(key) {
+                    st.error = status;
+                }
+                self.signal_client(key, pn::bits::RESET);
                 self.stream_over(key);
             }
             TcpEvent::Closed { conn } => {
@@ -2117,11 +2260,8 @@ impl Netd {
                         if st.phase == Phase::Established && st.fin_seen && !st.sock_shut {
                             if let Some(sock) = st.sock {
                                 st.sock_shut = true;
-                                let _ = self.core.send(
-                                    key,
-                                    pn::encode_notice(pn::notice::PEER_FIN, 0, 0),
-                                    None,
-                                );
+                                // (the bit first, then the end of the byte stream: a holder that sees one sees the other's cause)
+                                let _ = sys::object_signal_peer(sock, 0, pn::bits::FIN);
                                 sys::socket_shutdown(sock);
                             }
                         }
@@ -2136,6 +2276,18 @@ impl Netd {
                 }
             }
         }
+    }
+
+    /// A stream is connected (an active open completed, or a listener's connection was matched): its addresses are kept for `Query`, its socket is
+    /// watched, and the client's socket gets the bit. Returns the stream's cookie (an accept's).
+    fn connected(&mut self, key: u64, local: ([u8; 4], u16), remote: ([u8; 4], u16)) -> u32 {
+        if let Some(Conn::Stream(st)) = self.core.conn_mut(key) {
+            st.local = local;
+            st.remote = remote;
+        }
+        let cookie = self.establish(key);
+        self.signal_client(key, pn::bits::CONNECTED);
+        cookie
     }
 
     /// A stream became established: start watching its socket. Returns the client's cookie.
@@ -2367,6 +2519,8 @@ impl Netd {
                         self.net.tcp_consume(id, w.a1);
                         moved = true;
                         if w.a1 < n {
+                            // (a write the client's room only partly took waits for the same read as a refused one: counted with it)
+                            self.client_write_wait += 1;
                             if !self.arm_wr(key) {
                                 self.net.tcp_abort(id);
                             }
@@ -2405,8 +2559,8 @@ impl Netd {
             if let Some(Conn::Stream(st)) = self.core.conn_mut(key) {
                 st.sock_shut = true;
             }
-            // PeerFin first (it queues behind nothing the client has not seen), then the end of the byte stream
-            self.notice(key, pn::notice::PEER_FIN, 0, 0);
+            // the bit first, then the end of the byte stream (a holder that sees the shutdown sees the bit: S9-SPEC 8.5)
+            let _ = sys::object_signal_peer(sock, 0, pn::bits::FIN);
             sys::socket_shutdown(sock);
             moved = true;
         }
@@ -2443,8 +2597,17 @@ impl Netd {
                         // the client shut its write side down (or closed): a FIN follows what was written. A client that
                         // sends Abort on the endpoint channel and then closes its socket (SO_LINGER {1,0}) must be seen
                         // as a reset, not a FIN: serve whatever is queued on the channel before choosing
-                        while let service::Read::Msg(m, hs, _) = self.core.read(key) {
-                            self.stream_request(key, &m, &hs);
+                        while let service::Read::Msg(m, hs, rid) = self.core.read(key) {
+                            self.stream_request(Req { key, rid }, &m, &hs);
+                        }
+                        // `SO_LINGER` with a zero time (`LINGER_ABORT`): the descriptor's last close is an RST, not a FIN. A close is the
+                        // socket's PEER_CLOSED (a `shutdown(SHUT_WR)` is its WRITE_CLOSED, and a FIN as it always was)
+                        let aborting = matches!(self.core.conn(key), Some(Conn::Stream(st)) if st.linger_abort)
+                            && sys::object_signals(sock).a1 as u32 & signals::PEER_CLOSED != 0;
+                        if aborting {
+                            self.net.tcp_abort(id);
+                            moved = true;
+                            break;
                         }
                         self.net.tcp_shutdown_write(id);
                         if let Some(Conn::Stream(st)) = self.core.conn_mut(key) {
@@ -2460,6 +2623,17 @@ impl Netd {
                     }
                 }
             }
+        }
+        // `WatchDrain`: every byte the socket holds has been written into the connection and acknowledged (nothing is shut down by it)
+        let watching = matches!(self.core.conn(key), Some(Conn::Stream(st)) if st.watch_drain);
+        if watching
+            && sys::object_signals(sock).a1 as u32 & signals::READABLE == 0
+            && self.net.tcp_info(id).is_some_and(|i| i.unacked == 0)
+        {
+            if let Some(Conn::Stream(st)) = self.core.conn_mut(key) {
+                st.watch_drain = false;
+            }
+            let _ = sys::object_signal_peer(sock, 0, pn::bits::DRAINED);
         }
         if again {
             self.ready_stream(key);
@@ -2550,9 +2724,9 @@ impl Service for Netd {
                 }
             }
             K::Service(class) => self.open_conn(rq, class, msg, hs),
-            K::Endpoint(ep) => self.endpoint_request(key, ep, msg, hs),
-            K::Stream => self.stream_request(key, msg, hs),
-            K::TcpListener(lid) => self.listener_request(key, lid, msg, hs),
+            K::Endpoint(ep) => self.endpoint_request(rq, ep, msg, hs),
+            K::Stream => self.stream_request(rq, msg, hs),
+            K::TcpListener(lid) => self.listener_request(rq, lid, msg, hs),
         }
     }
 
@@ -2570,6 +2744,7 @@ impl Service for Netd {
                 lid,
                 account,
                 starved,
+                ..
             } => self.listener_closed(lid, account, starved),
             _ => {}
         }

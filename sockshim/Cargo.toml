@@ -6,3 +6,4 @@ description = "OS track S9 step 6: the pure decisions of the BSD socket shim (er
 
 [dependencies]
 abi = { path = "../abi" }
+proto = { path = "../proto" }
