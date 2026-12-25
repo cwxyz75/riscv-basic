@@ -409,6 +409,18 @@ impl Channel {
                 .any(|s| !self.queue.msgs.contains_key(s)))
     }
 
+    /// How many handles the replies staged in this end's call records hold.
+    fn staged_handles(&self) -> usize {
+        if self.calls.replied_count() == 0 {
+            return 0;
+        }
+        self.calls
+            .values()
+            .filter_map(CallRec::reply)
+            .map(|m| m.handles.len())
+            .fold(0usize, usize::saturating_add)
+    }
+
     /// The objects named by the replies staged in this end's call records (a frame of its own: KT13).
     #[inline(never)]
     fn staged_refs(&self, out: &mut dyn FnMut(ObjId)) {
@@ -976,14 +988,22 @@ impl PortObj {
             if self.bindings >= MAX_BINDINGS_PER_OBJECT {
                 return Err(Status::Quota);
             }
-            if self.room(true).is_err() {
-                return Err(Status::NoMemory);
-            }
         }
+        // (the charge comes before the room: the index of keys is allocated, and kept for the life of the port, only for a bind the job has paid for)
         let cost = self.bind_charge();
         if let Some(j) = job {
             jobs.at(|jl| jl.charge(j, Resource::IpcBytes, cost))
                 .map_err(|e| e.status())?;
+        }
+        if !cfg!(feature = "fault-bind-check-apart") && self.room(true).is_err() {
+            if let Some(j) = job {
+                jobs.at(|jl| jl.credit(j, Resource::IpcBytes, cost));
+            }
+            // (the index made for it, if this was the first, is not paid for: it goes)
+            if !self.keys_paid && self.bindings == 0 {
+                self.keys = None;
+            }
+            return Err(Status::NoMemory);
         }
         Ok(())
     }
@@ -1732,6 +1752,22 @@ impl Object for KObj {
                 }
             }
         }
+    }
+
+    fn held_slice_count(&self, from: Option<u64>) -> usize {
+        let KObj::Channel(c) = self else {
+            return if from.is_none() { self.held_count() } else { 0 };
+        };
+        let staged = if from.is_none() {
+            c.staged_handles()
+        } else {
+            0
+        };
+        // (a slice stops after the message that takes it to `HELD_SLICE_REFS`: at most that and one more message's handles)
+        staged.saturating_add(
+            c.queued_handles
+                .min(crate::object::HELD_SLICE_REFS + abi::limits::MAX_MSG_HANDLES),
+        )
     }
 
     fn held_slice(&self, from: Option<u64>, out: &mut dyn FnMut(ObjId)) -> (usize, Option<u64>) {
@@ -4573,7 +4609,7 @@ pub fn port_audit(reg: &Registry<KObj>, port: ObjId) -> Result<(), alloc::string
             ));
         }
         // the dead chain and the free list
-        let (mut cur, mut k) = (p.dead, 0usize);
+        let (mut cur, mut k, mut prev) = (p.dead, 0usize, NIL);
         while cur != NIL {
             match p.binding(cur) {
                 Some(b) if b.dead => {}
@@ -4583,7 +4619,19 @@ pub fn port_audit(reg: &Registry<KObj>, port: ObjId) -> Result<(), alloc::string
             if k > ndead {
                 return Err(alloc::format!("{port:?}: the dead chain is too long"));
             }
+            // (the back links: each member is chained and names the one before it)
+            let ok = p
+                .slots
+                .get(cur as usize)
+                .is_some_and(|s| s.dchained && s.dprev == prev);
+            if !ok {
+                return Err(alloc::format!("{port:?}: the dead chain's back link at {cur}"));
+            }
+            prev = cur;
             cur = p.slots.get(cur as usize).map_or(NIL, |s| s.link);
+        }
+        if p.slots.iter().filter(|s| s.dchained).count() != k {
+            return Err(alloc::format!("{port:?}: a slot is chained and not on the dead chain"));
         }
         if k != ndead {
             return Err(alloc::format!(
@@ -6447,7 +6495,12 @@ fn prune_port_steps(
                 .binding(slot)
                 .zip(p.slot_gen(slot))
                 .map(|(b, gen)| (slot, gen, b.obj));
-            p.dead_unlink(slot);
+            if found.is_none() || !p.slots.get(slot as usize).is_some_and(|s| s.dchained) {
+                // (a head that is no binding, or not chained: it is dropped, so the chain behind it is paid and the audit names the defect)
+                p.dead = p.slots.get(slot as usize).map_or(NIL, |s| s.link);
+            } else {
+                p.dead_unlink(slot);
+            }
             Some(found)
         })
         .flatten();

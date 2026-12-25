@@ -185,6 +185,8 @@ impl Sweep {
         if sh.restart_due.swap(false, crate::sync::Ordering::SeqCst) {
             sh.epoch_next();
             self.work.clear();
+            self.resume = None;
+            self.incomplete = false;
             self.cursor = 0;
             self.swept = 0;
             sh.set_phase(Phase::Marking);
@@ -262,6 +264,11 @@ impl Sweep {
                 continue;
             }
             self.scan.clear();
+            // (a slice's worth of room before the object's lock is taken: the capacity stays across slices)
+            if !self.reserve_slice() {
+                self.incomplete = true;
+                continue;
+            }
             // (the room first: an object that holds more references than the buffer has room for cannot be followed under memory pressure, and
             // an incomplete mark frees nothing; the references are read under the object's lock, one slice of them: a queue is not read whole)
             let (followed, looked, next) = Self::read_slice(sh, id, from, &mut self.scan);
@@ -282,6 +289,14 @@ impl Sweep {
         left
     }
 
+    /// Room in the buffer for a slice's references (a frame of its own: KT13).
+    #[inline(never)]
+    fn reserve_slice(&mut self) -> bool {
+        self.scan
+            .try_reserve(crate::object::HELD_SLICE_REFS + abi::limits::MAX_MSG_HANDLES)
+            .is_ok()
+    }
+
     /// One slice of the references held by the object `id` (from `from`, if its queue is partway through), pushed on `refs` under the object's lock: whether all
     /// of them fit, the messages looked at, and where the next slice goes on (a frame of its own: KT13).
     #[inline(never)]
@@ -298,9 +313,9 @@ impl Sweep {
                 return None;
             }
             s.obj.as_mut().map(|obj| {
-                // (a slice, and in the first the replies staged in the end's call records)
-                let most = 2 * (crate::object::HELD_SLICE_REFS + abi::limits::MAX_MSG_HANDLES);
-                if refs.try_reserve(obj.held_count().min(most)).is_err() {
+                // (the most the slice gives: the room is made, the buffer's capacity being kept from slice to slice (`mark_some` reserved a slice's worth before the lock),
+                // so a push never fails; only a first slice with more staged replies than that grows the buffer here)
+                if refs.try_reserve(obj.held_slice_count(from)).is_err() {
                     return false;
                 }
                 (looked, next) = obj.held_slice(from, &mut |r| {
