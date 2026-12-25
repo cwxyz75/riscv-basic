@@ -165,7 +165,7 @@ impl Stream {
     }
 
     /// What `poll` and epoll are told of it, asked for `want`.
-    pub fn look(&self, want: i16) -> Look {
+    pub fn look(&self, want: i16, edge: bool) -> Look {
         // (`SHUT_RD` is a `socketpair` end's alone: no look at the event for the others)
         let flags = if self.pair { self.flags.flags() } else { 0 };
         let local = Local {
@@ -173,6 +173,14 @@ impl Stream {
             shut_wr: self.shut_wr.load(Ordering::Relaxed),
             failed: false,
             pending: self.tty && !PENDING.lock().is_empty(),
+        };
+        // (an edge look reads the counts first: the signals are then at least as new, and a rise is never taken for an old one)
+        let marks = if edge {
+            rt::sys::socket_record(self.h)
+                .ok()
+                .map(|i| (i.written, i.peer_read))
+        } else {
+            None
         };
         let signals = rt::sys::object_signals(self.h).a1 as u32;
         let mut watch = alloc::vec![Watch {
@@ -189,6 +197,7 @@ impl Stream {
             now: sockshim::events(self.kind, signals, local),
             always: sockshim::events(self.kind, 0, local),
             watch,
+            marks,
         }
     }
 }

@@ -369,6 +369,7 @@ impl Special {
             now,
             always: 0,
             watch,
+            marks: None,
         }
     }
 
