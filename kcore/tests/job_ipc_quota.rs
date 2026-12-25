@@ -169,6 +169,7 @@ fn a_writer_from_another_job_does_not_pay_but_cannot_exceed_the_receivers_budget
 #[test]
 fn a_socket_write_takes_what_the_job_has_room_for() {
     // IPK2: a socket's bytes are pages of the maker's kernel bytes (not queued IPC bytes): the pair is paid for at creation, then each page written.
+    const COST: u64 = abi::limits::SOCKET_PAGE_COST;
     let mut w = world();
     let j = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let (a, b) = w.socket(j).unwrap();
@@ -177,7 +178,7 @@ fn a_socket_write_takes_what_the_job_has_room_for() {
         .set_limits(
             j,
             Limits {
-                kernel_bytes: base + 2 * 4096,
+                kernel_bytes: base + 2 * COST,
                 ..Limits::UNLIMITED
             },
         )
@@ -188,12 +189,12 @@ fn a_socket_write_takes_what_the_job_has_room_for() {
     assert_eq!(wr(&mut w, 4096), Ok(4096));
     assert_eq!(wr(&mut w, 4096), Ok(4096));
     assert_eq!(wr(&mut w, 4096), Ok(4096), "the reserve");
-    assert_eq!(w.used(j, Resource::KernelBytes), base + 2 * 4096);
+    assert_eq!(w.used(j, Resource::KernelBytes), base + 2 * COST);
     assert_eq!(wr(&mut w, 1), Err(Status::ShouldWait)); // (the reader holds bytes, so a read frees a page)
     assert_eq!(w.used(j, Resource::IpcBytes), 0, "not queued IPC bytes");
     let got = ipc::socket_read_in(&mut w.reg.cx(), &w.table, b, 4096, &mut w.jobs).unwrap();
     assert_eq!(got.len(), 4096);
-    assert_eq!(w.used(j, Resource::KernelBytes), base + 4096);
+    assert_eq!(w.used(j, Resource::KernelBytes), base + COST);
     assert_eq!(wr(&mut w, 800), Ok(800));
     // dropping both ends credits what was left in the buffer, and the ends
     w.table.close(&mut w.reg.cx(), a).unwrap();

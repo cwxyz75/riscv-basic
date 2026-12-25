@@ -550,13 +550,14 @@ fn dead_bindings_vanish_at_once() {
 /// destruction of the ends.
 #[test]
 fn socket_pages_are_kernel_bytes_of_the_maker_and_go_back() {
+    const COST: u64 = abi::limits::SOCKET_PAGE_COST;
     use kcore::job::Resource;
     let (mut w, a, b) = room::world(100);
     let before = w.kernel();
     assert_eq!(w.write(a, 3 * 4096), Ok(3 * 4096));
     assert_eq!(
         w.kernel(),
-        before + 3 * 4096,
+        before + 3 * COST,
         "three pages charged (the reserve was paid at creation)"
     );
     assert_eq!(w.jobs.usage(w.job).unwrap().get(Resource::IpcBytes), 0);
@@ -566,7 +567,7 @@ fn socket_pages_are_kernel_bytes_of_the_maker_and_go_back() {
         "the system's queued-data meter is not touched"
     );
     assert_eq!(w.read(b, 4096).unwrap().len(), 4096);
-    assert_eq!(w.kernel(), before + 2 * 4096, "a page read is credited");
+    assert_eq!(w.kernel(), before + 2 * COST, "a page read is credited");
     w.t.close(&mut w.reg.cx(), a).unwrap();
     w.t.close(&mut w.reg.cx(), b).unwrap();
     assert_eq!(
@@ -580,6 +581,7 @@ fn socket_pages_are_kernel_bytes_of_the_maker_and_go_back() {
 /// slices) credits every one, the reserve included, and a read in the middle of it makes no difference.
 #[test]
 fn an_end_destroyed_with_many_pages_credits_them_all() {
+    const COST: u64 = abi::limits::SOCKET_PAGE_COST;
     let (mut w, a, b) = room::world(600);
     kcore::ipc::socket_set_capacity(&mut w.reg.cx(), &w.t, b, 4 << 20).unwrap();
     let before = w.kernel();
@@ -591,7 +593,7 @@ fn an_end_destroyed_with_many_pages_credits_them_all() {
         }
     }
     assert_eq!(put, 300 * 4096);
-    assert_eq!(w.kernel(), before + 300 * 4096, "300 pages charged");
+    assert_eq!(w.kernel(), before + 300 * COST, "300 pages charged");
     // (a read holds pages out while the end is closed from the other side: the pages out are the end's too)
     assert_eq!(w.read(b, 5000).unwrap().len(), 5000);
     w.t.close(&mut w.reg.cx(), a).unwrap();
@@ -780,6 +782,7 @@ mod room {
 
     /// A pair whose creating job has room for `extra` pages beyond the pair itself (the reserve of each end is paid at creation).
     pub fn world(extra: u64) -> (W, Handle, Handle) {
+        const COST: u64 = abi::limits::SOCKET_PAGE_COST;
         let mut jobs = Jobs::new();
         let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
         let mut reg = kcore::ipc::KOwned::new();
@@ -792,7 +795,7 @@ mod room {
         jobs.set_limits(
             job,
             Limits {
-                kernel_bytes: used + extra * 4096,
+                kernel_bytes: used + extra * COST,
                 ..Limits::UNLIMITED
             },
         )

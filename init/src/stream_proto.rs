@@ -202,7 +202,7 @@ pub fn a_client_at_quota_stalls_only_itself() -> Outcome {
         .handle
         .ok_or_else(|| msg_at(line!()))?;
     // (ten pages of room beyond the pair, the reserve of each end paid with it: the eleventh page is the reserve's)
-    pin_kernel_bytes_plus(poor, 10 * 4096)?;
+    pin_kernel_bytes_plus(poor, 10 * rt::abi::limits::SOCKET_PAGE_COST)?;
     let e2 = c2
         .cmd(b'C', 0, None)?
         .handle
@@ -333,7 +333,7 @@ pub fn a_writer_at_the_readers_quota_waits_for_its_read() -> Outcome {
         .cmd(b'C', 0, None)?
         .handle
         .ok_or_else(|| msg_at(line!()))?;
-    pin_kernel_bytes_plus(poor, 6 * 4096)?;
+    pin_kernel_bytes_plus(poor, 6 * rt::abi::limits::SOCKET_PAGE_COST)?;
     let t = new_thread(worker_write_all_at_a_quota, e as usize)?;
     // the writer fills the quota, is refused with SHOULD_WAIT (WRITABLE low) and sleeps on WRITABLE: wait for that state, not for a time
     let mut refused = false;

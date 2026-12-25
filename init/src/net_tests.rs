@@ -4316,7 +4316,7 @@ pub fn net_a_stream_at_its_clients_quota_resumes_when_the_client_reads() -> Outc
         let poor = stream_proto::ipc_job(root, u64::MAX)?;
         let hand = stream_proto::Hand::start(poor)?;
         let ch = hand_connect(&net, &hand, 8210)?;
-        pin_kernel_bytes_plus(poor, 40 * 1024)?;
+        pin_kernel_bytes_plus(poor, 10 * rt::abi::limits::SOCKET_PAGE_COST)?;
         let s = l.accept(t(5000)).map_err(|_| msg_at(line!()))?;
         let (wait0, refused0) = (
             netd_counter(&mut cfg, CLIENT_WRITE_WAIT)?,

@@ -137,7 +137,7 @@ fn write(
 
 /// A read of up to `max` bytes, taking `take` of what it claimed (a short copy), or none (`abort`). The bytes taken.
 fn read(b: &mut SockBuf, m: &mut Maker, max: usize, abort: bool, frac: u64) -> Option<Vec<u8>> {
-    let mut claim = Claim::new().unwrap();
+    let mut claim = Claim::new();
     let n = b.claim(max, &mut claim)?;
     let mut bytes = Vec::new();
     for s in claim.slices(n) {
@@ -510,8 +510,8 @@ fn a_second_read_waits_while_pages_are_out() {
     };
     let mut heap = usize::MAX;
     assert!(write(&mut b, &mut m, &mut heap, &vec![3u8; 3 * PAGE], false).is_ok());
-    let mut c1 = Claim::new().unwrap();
-    let mut c2 = Claim::new().unwrap();
+    let mut c1 = Claim::new();
+    let mut c2 = Claim::new();
     assert_eq!(b.claim(PAGE, &mut c1), Some(PAGE));
     assert!(!b.readable(), "READABLE is down while pages are out");
     assert_eq!(b.claim(PAGE, &mut c2), None);
@@ -561,4 +561,57 @@ fn a_claimed_reserve_never_fails_for_the_maps_room() {
         );
         assert_eq!(r, Ok(100), "with {queued_pages} pages queued");
     }
+}
+
+/// IPK2 follow-up: the figure the programs see is the figure the kernel charges (a page's block and its share of the queue's map).
+#[test]
+fn the_abi_page_cost_is_the_kernels() {
+    assert_eq!(abi::limits::SOCKET_PAGE_COST, kcore::sockbuf::PAGE_COST);
+}
+
+/// IPK2 follow-up (finding 7): a read whose claim list the heap refused (a claim with no room, `Claim::default()`) uses the end's own, gives its pages back, and the
+/// end has the list again for the next read, whatever happens to the read (a commit that frees, one that frees nothing, an abort).
+#[test]
+fn a_read_with_no_heap_for_its_list_uses_the_ends_and_gives_it_back() {
+    let mut b = SockBuf::new().unwrap();
+    b.set_capacity(1 << 20);
+    let mut m = Maker {
+        limit: 1000,
+        used: 0,
+        charged: 0,
+        credited: 0,
+    };
+    let mut heap = usize::MAX;
+    for _ in 0..40 {
+        assert_eq!(
+            write(&mut b, &mut m, &mut heap, &[3u8; PAGE], false),
+            Ok(PAGE)
+        );
+    }
+    for (max, take, abort) in [
+        (100usize, 100usize, false),
+        (PAGE * 3, PAGE * 3, false),
+        (PAGE, 0, true),
+        (PAGE * 20, PAGE * 17, false),
+        (PAGE, PAGE, false),
+    ] {
+        let mut c = Claim::default();
+        let n = b
+            .claim(max, &mut c)
+            .expect("the end's spare list serves the read");
+        assert!(n > 0);
+        if abort {
+            b.abort(&mut c);
+        } else {
+            let done = b.commit(&mut c, take.min(n));
+            m.credit(done.freed);
+        }
+    }
+    // (the next read, with a list of its own, and then another without: the spare is back every time)
+    let mut c = Claim::new();
+    assert!(b.claim(PAGE, &mut c).is_some());
+    b.abort(&mut c);
+    let mut c = Claim::default();
+    assert!(b.claim(PAGE, &mut c).is_some());
+    b.abort(&mut c);
 }
