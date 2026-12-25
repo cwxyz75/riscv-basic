@@ -35,6 +35,8 @@ extern int optind, opterr, optopt;
 int getopt(int argc, char *const argv[], const char *optstring);
 void _exit(int code) __attribute__((noreturn));
 pid_t getpid(void);
+/* syscall (DSC5): the four calls of <sys/syscall.h> (pidfd_open, pidfd_send_signal, memfd_create, waitid); any other number is ENOSYS. */
+long syscall(long number, ...);
 int pause(void);
 pid_t getppid(void);
 uid_t getuid(void);

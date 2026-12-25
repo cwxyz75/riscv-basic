@@ -856,6 +856,10 @@ int cloexec_test(int argc, char **argv);
 #define RUN_CLOEXEC(argc, argv) ((argc) > 1 && strcmp((argv)[1], "cloexec") == 0)
 int inherit_test(int argc, char **argv);
 #define RUN_INHERIT(argc, argv) ((argc) > 1 && strcmp((argv)[1], "inherit") == 0)
+int pidfd_test(int argc, char **argv);
+#define RUN_PIDFD(argc, argv) ((argc) > 1 && strcmp((argv)[1], "pidfd") == 0)
+int memfd_test(int argc, char **argv);
+#define RUN_MEMFD(argc, argv) ((argc) > 1 && strcmp((argv)[1], "memfd") == 0)
 #else
 static int sockets_test(void) { return 0; }
 #define RUN_SOCKETS(argc, argv) 0
@@ -922,6 +926,10 @@ static int cloexec_test(int argc, char **argv) { (void)argc; (void)argv; return 
 #define RUN_CLOEXEC(argc, argv) 0
 static int inherit_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_INHERIT(argc, argv) 0
+static int pidfd_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+#define RUN_PIDFD(argc, argv) 0
+static int memfd_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+#define RUN_MEMFD(argc, argv) 0
 #define RUN_PATHS(argc, argv) 0
 #endif
 
@@ -1004,6 +1012,8 @@ int main(int argc, char **argv) {
     if (RUN_FDKINDS(argc, argv)) return fdkinds_test(argc, argv);
     if (RUN_CLOEXEC(argc, argv)) return cloexec_test(argc, argv);
     if (RUN_INHERIT(argc, argv)) return inherit_test(argc, argv);
+    if (RUN_PIDFD(argc, argv)) return pidfd_test(argc, argv);
+    if (RUN_MEMFD(argc, argv)) return memfd_test(argc, argv);
     /* (the suite serves a program's start with this program again: `popen` and `system` start `busybox hush -c CMD`, which here is `true`) */
     if (argc > 0 && strcmp(argv[0], "busybox") == 0) return 0;
     if (RUN_PATHS(argc, argv)) return paths_test(argc, argv);

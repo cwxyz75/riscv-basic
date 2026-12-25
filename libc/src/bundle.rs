@@ -120,6 +120,13 @@ fn describe(
             w.description(flags, &g.numbers, &Body::Pipe { way }, &[h])
                 .map_err(error)
         }
+        Entry::File(f) if f.vmo != 0 => {
+            // (a memfd has no server: its VMO, which carries its size and its seals for every holder, and a duplicate of the stream, whose offset the two share)
+            let vmo = made.dup(f.vmo, Rights::SAME.0)?;
+            let stream = made.dup(f.stream, Rights::SAME.0)?;
+            w.description(0, &g.numbers, &Body::Memfd, &[vmo, stream])
+                .map_err(error)
+        }
         Entry::File(f) => {
             // (a connection of its own, as a started program has always had; and, for a file with a stream, a duplicate of the same stream, whose offset and
             // append mode the two share. A file with no stream is written at its end from then on, by both sides: a writer's position is not shared)
@@ -190,6 +197,27 @@ fn describe(
                 let flags = if sp.nonblock() { bf::NONBLOCK } else { 0 };
                 w.description(flags, &g.numbers, &Body::Timer { clock }, &[t])
                     .map_err(error)
+            }
+            crate::fdkinds::View::Pid { handle, pid, koid } => {
+                let mut flags = if sp.nonblock() { bf::NONBLOCK } else { 0 };
+                let mut hs = [0u64; 1];
+                let n = if handle != 0 {
+                    hs[0] = made.dup(handle, Rights::SAME.0)?;
+                    1
+                } else {
+                    flags |= bf::PID_ENDED;
+                    0
+                };
+                w.description(
+                    flags,
+                    &g.numbers,
+                    &Body::Pid {
+                        pid: pid as u32,
+                        koid,
+                    },
+                    &hs[..n],
+                )
+                .map_err(error)
             }
             crate::fdkinds::View::Signal { mask } => {
                 let flags = if sp.nonblock() { bf::NONBLOCK } else { 0 };
@@ -455,6 +483,13 @@ fn take(e: fdbundle::Entry<'_>, later: &mut Vec<Later>, have_cwd: &mut bool) -> 
         Body::Signal { mask } => {
             Entry::Special(crate::fdkinds::from_signal(*mask, nonblock).map_err(|_| ())?)
         }
+        Body::Pid { pid, koid } => Entry::Special(crate::fdkinds::from_pid(
+            e.handles.first().copied().unwrap_or(0),
+            *pid as c_int,
+            *koid,
+            nonblock,
+        )),
+        Body::Memfd => Entry::File(Arc::new(fd::File::memfd(e.handles[0], e.handles[1]))),
         Body::Epoll => Entry::Epoll(crate::poll::new_set().map_err(|_| ())?),
         Body::Alias { of } => fd::lookup(*of as c_int).ok_or(())?,
         Body::EpollRegs { set, regs } => {
