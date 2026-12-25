@@ -678,7 +678,11 @@ struct Tree {
     ledger: crate::ledger::Ledger,
     /// STR6: for each hart, the job (slot index plus one) that refused the last charge of pages or move of a writer's pages made on it, 0 for none: read and cleared by [`Jobs::take_refusal`] in the same
     /// non-preemptible stretch (the kernel's section, interrupts off), so that a stream write that is refused at a limit can read that job's count for its `a2` (STR25).
-    refusal: alloc::boxed::Box<[AtomicU32]>,
+    ///
+    /// (A cell is its hart's alone, written and read in one non-preemptible stretch of that hart, so it has no order to check against another thread's: it is a plain `core` atomic, which loom and shuttle
+    /// do not track. A tracked one costs the checkers an object each, and there are `MAX_HARTS` of them in every `Jobs`: the in-flight, observer and hot-creation models ran 2 to 7 times as long,
+    /// the streams epic's gate, 2026-12-25.)
+    refusal: alloc::boxed::Box<[core::sync::atomic::AtomicU32]>,
     /// Every job's record: the ledger's counters, the hot words, the heads, the CPU accounting and the per-job locks (KLIM1: one directory of chunks that
     /// never move; the ledger, the heads and the CPU table are views of it).
     dir: alloc::sync::Arc<dyn JobDir>,
@@ -1026,7 +1030,7 @@ impl Jobs {
         Jobs(alloc::sync::Arc::new(Tree {
             // (every hart the machine can have, not the harts counted now: the harts come online after the ledger is made, and a refusal on one of them must not be lost: STR6)
             refusal: (0..harts.max(crate::harts::MAX_HARTS))
-                .map(|_| AtomicU32::new(0))
+                .map(|_| core::sync::atomic::AtomicU32::new(0))
                 .collect(),
             ledger,
             dir,
@@ -2613,7 +2617,10 @@ impl Jobs {
 
     fn note_refusal(&self, hart: usize, at: Option<u32>) {
         if let Some(c) = self.0.refusal.get(hart) {
-            c.store(at.map_or(0, |i| i.saturating_add(1)), Ordering::Relaxed);
+            c.store(
+                at.map_or(0, |i| i.saturating_add(1)),
+                core::sync::atomic::Ordering::Relaxed,
+            );
         }
     }
 
@@ -2625,7 +2632,7 @@ impl Jobs {
                 .0
                 .refusal
                 .get(h)
-                .map_or(0, |c| c.swap(0, Ordering::Relaxed));
+                .map_or(0, |c| c.swap(0, core::sync::atomic::Ordering::Relaxed));
             v.checked_sub(1).map(JobId)
         })
     }
