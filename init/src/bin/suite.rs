@@ -73682,6 +73682,10 @@ pub fn app_main() -> i32 {
             "threads_left_behind_when_init_exits",
             threads_left_behind_when_init_exits,
         ),
+        (
+            "init_exiting_with_a_pager_and_its_waiting_requests_open_ends_them",
+            init_exiting_with_a_pager_and_its_waiting_requests_open_ends_them,
+        ),
     ];
     // Each test's guest time (1 ms ticks) goes out as a plain `tt:` line, which the boot script's
     // profiler (`OS_PROFILE`) reads; the verdict harness ignores it (slice TS step 0).
@@ -74893,6 +74897,28 @@ fn a_read_request_ends_when_a_childs_close_frees_its_pager_parent() -> Outcome {
     for h in [r, pager, ch] {
         sys::handle_close(h);
     }
+    Ok(())
+}
+
+/// `init`'s own exit: its teardown is run by the boot thread (`user::finish`) with interrupts **on**, not by a thread of the process in a call, and it closes the handle to a
+/// pager that still has requests waiting (a test that failed before it closed its handles leaves exactly this: red epic gate 51705648662, 2,400 requests of
+/// `read_requests_are_bounded_by_quota_alone` left open by a NO_MEMORY). Each request the death ends raises READABLE in an epoch read section, which is entered with interrupts off or
+/// the kernel panics. The test leaves a pager, its VMO and 300 requests (more than one slice of the teardown's handles; 64 did not fail) open **on purpose**, and is the last of the table: the check is the boot's end (no panic, the `##DONE`
+/// line), made by the harness after the process's teardown.
+fn init_exiting_with_a_pager_and_its_waiting_requests_open_ends_them() -> Outcome {
+    let (pager, ch, v) = pager_vmo()?;
+    let mut rs = Vec::new();
+    for i in 0..300u64 {
+        rs.push(
+            ok(
+                sys::vmo_read_async(v, (i % PG_PAGES) * 4096, 8, 0),
+                "a request",
+            )?
+            .a1 as u64,
+        );
+    }
+    // (nothing is closed: the handles are in the table in this order, the pager's first)
+    core::mem::forget((pager, ch, v, rs));
     Ok(())
 }
 

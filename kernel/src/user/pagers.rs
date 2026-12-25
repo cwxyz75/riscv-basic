@@ -187,11 +187,13 @@ fn with_answer(f: impl FnOnce(&mut kcore::observe::View<'_, ipc::KObj>)) {
         return;
     };
     let _ = ans.fit(shared);
-    {
+    // (an epoch read section is entered with preemption disabled, which is interrupts off here: a caller that runs a process's teardown or a pager's death on a kernel thread (`user::finish`, the
+    // teardown worker) has them on, red epic gate 51705648662)
+    irq::off(|| {
         let _pin = klock::kdomain::pin();
         let mut v = kcore::observe::View::new(shared, timers, &mut ans);
         f(&mut v);
-    }
+    });
     if !ans.is_empty() {
         crate::heap::nofail(|| {
             ans.threads().slices().for_each(super::wake::wake_ids);
@@ -262,11 +264,12 @@ fn kernel_write(end: ObjId, msg: &[u8]) -> Result<(), Status> {
         Ok((data, ans))
     })?;
     let _ = ans.fit(shared);
-    let r = {
+    // (interrupts off for the section, as `with_answer`)
+    let r = irq::off(|| {
         let _pin = klock::kdomain::pin();
         let mut v = kcore::observe::View::new(shared, timers, &mut ans);
         ipc::hot::kernel_write(&mut v, end, data, &mut kmem::lazy_jobs())
-    };
+    });
     if !ans.is_empty() {
         crate::heap::nofail(|| {
             ans.threads().slices().for_each(super::wake::wake_ids);

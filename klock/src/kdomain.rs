@@ -126,7 +126,11 @@ pub struct Section(#[allow(dead_code)] Option<Pin<'static, HookMachine, Item>>);
 /// Enter an epoch read section on this hart (they nest).
 #[track_caller]
 pub fn pin() -> Section {
-    Section(domain().map(|d| d.pin()))
+    // (not `map` with a closure: a closure is no `track_caller`, and the assertion in `Domain::pin` would name this line, not the caller that entered with preemption enabled)
+    match domain() {
+        Some(d) => Section(Some(d.pin())),
+        None => Section(None),
+    }
 }
 
 /// Begin a grace period (SW1): the tag [`grace_over`] is asked with, `None` with no domain (one thread of control: no section is open elsewhere).
