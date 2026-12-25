@@ -1766,6 +1766,8 @@ pub fn release_for_exec() {
     for h in given {
         rt::sys::handle_close(h);
     }
+    // (the streams' buffers: the memory of a program that is only waiting)
+    crate::file::release_for_exec();
     crate::socket::release_for_exec();
 }
 
