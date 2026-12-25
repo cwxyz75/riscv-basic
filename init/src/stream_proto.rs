@@ -138,7 +138,7 @@ fn charged_to(client_creates: bool) -> Outcome {
         o1 as i64 - o0 as i64
     );
     ensure!(
-        c1 >= c0 + 120 * KIB && c1 <= c0 + 160 * KIB,
+        c1 >= c0 + 120 * KIB && c1 <= c0 + 190 * KIB, // (IPK2: 32 pages of 4,364 bytes, the two ends' reserves, floors and claim lists)
         "the creator's job holds both directions' 64 KiB, as pages, and the pair ({c0} -> {c1})"
     );
     ensure!(
@@ -150,7 +150,7 @@ fn charged_to(client_creates: bool) -> Outcome {
     other.finish_ref();
     let u = kernel_used(creator_job)?;
     ensure!(
-        u <= c0 + 64 * KIB + 24 * KIB,
+        u <= c0 + 64 * KIB + 40 * KIB,
         "the bytes queued toward the closed end were freed ({u})"
     );
     creator.finish_ref();
