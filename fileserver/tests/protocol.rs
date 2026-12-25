@@ -1623,6 +1623,52 @@ fn a_socket_node_is_made_listed_stat_and_reached_but_not_opened() {
     }
 }
 
+/// SKT6: `chmod` and `chown` reach a socket node through an `OPEN` with `OPEN_NODE`, which answers attribute and stat operations and nothing of data.
+#[test]
+fn a_socket_node_is_opened_for_its_attributes_and_nothing_else() {
+    let mut f = Fixture::new();
+    let h = f.channel();
+    assert_eq!(
+        f.mksock(f.dir, "s", (0o640, file::sock::STREAM, 0), h)
+            .status,
+        0
+    );
+    let open = |f: &mut Fixture, flags: u16, rights: u32, b: u64| {
+        let ch = f.channel();
+        let r = f
+            .call(f.root, op::OPEN, flags, rights, 0, b, b"dir/s", Some(ch))
+            .unwrap();
+        (r, ch)
+    };
+    // without the bit it is IS_SOCKET, as before
+    let (r, _) = open(&mut f, 0, pr::READ | pr::WRITE, 0);
+    assert_eq!(r.status, st::IS_SOCKET);
+    // with it: a connection, which sets the mode, and a stat shows it
+    let (r, ch) = open(&mut f, 0, pr::READ | pr::WRITE, file::OPEN_NODE);
+    assert_eq!(r.status, 0, "{r:?}");
+    assert!(!f.srv.link.closed_handles.contains(&ch));
+    let key = f.srv.link.last_key;
+    let mode = 0o600u64.to_le_bytes();
+    let payload = file::encode_attr_set(2, file::ATTR_POSIX_MODE, &mode).unwrap();
+    let r = f
+        .call(key, op::ATTR_SET, 0, 0, 0, 0, &payload, None)
+        .unwrap();
+    assert_eq!(r.status, 0, "{r:?}");
+    let r = f
+        .call(f.root, op::STAT, 0, 0, 0, 0, b"dir/s", None)
+        .unwrap();
+    let s = file::StatInfo::decode(r.a, &r.payload).unwrap();
+    assert_eq!((s.kind, s.mode), (file::KIND_SOCKET, 0o600));
+    // no data goes through it
+    let r = f.call(key, op::READ, 0, 0, 0, 16, &[], None).unwrap();
+    assert_ne!(r.status, 0, "a socket node has no data to read");
+    // the right to create or enumerate is not one a node has
+    let (r, ch) = open(&mut f, 0, pr::READ | pr::CREATE, file::OPEN_NODE);
+    assert_eq!(r.status, st::BAD_REQUEST);
+    assert!(f.srv.link.closed_handles.contains(&ch));
+    assert_eq!(closes(&f, h), 0, "the node still holds its handle");
+}
+
 #[test]
 fn a_removed_socket_node_closes_its_handle_once() {
     let mut f = Fixture::new();

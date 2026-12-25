@@ -1153,11 +1153,20 @@ impl<S: Store> Fs<S> {
 
     /// [`Fs::remove_socket`] for a node whose handle the caller keeps (the server could not finish making it): the handle is not queued to be closed.
     pub fn unmake_sock(&mut self, id: NodeId) -> Result<(), Error> {
-        if let Data::Socket { handle, .. } = &mut self.node_mut(id)?.data {
-            *handle = NO_HANDLE;
+        let was = match &mut self.node_mut(id)?.data {
+            Data::Socket { handle, .. } => Some(core::mem::replace(handle, NO_HANDLE)),
+            _ => None,
+        };
+        let r = self.remove_socket(id);
+        if r.is_err() {
+            // (the node is still there: it keeps its handle, and the count that goes with it)
+            if let (Some(h), Ok(n)) = (was, self.node_mut(id)) {
+                if let Data::Socket { handle, .. } = &mut n.data {
+                    *handle = h;
+                }
+            }
         }
-        self.sockets = self.sockets.saturating_sub(1);
-        self.remove_socket(id)
+        r
     }
 
     /// The type and handle of the socket node `id` (`Invalid` for a node that is not one, `IsDirectory` for a directory).

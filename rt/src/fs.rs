@@ -618,6 +618,22 @@ impl Fs {
         rights: u32,
         wait: bool,
     ) -> Result<Fs, Stopped> {
+        self.open_stop_b(path, flags, rights, wait, 0)
+    }
+
+    /// [`Fs::open_stop`] for the node itself (`file::OPEN_NODE`, SKT6): a socket node opens, to a connection that answers the attribute and stat operations only (`chmod`, `chown`).
+    pub fn open_node_stop(&mut self, path: &[u8], flags: u16, rights: u32) -> Result<Fs, Stopped> {
+        self.open_stop_b(path, flags, rights, false, file::OPEN_NODE)
+    }
+
+    fn open_stop_b(
+        &mut self,
+        path: &[u8],
+        flags: u16,
+        rights: u32,
+        wait: bool,
+        b: u64,
+    ) -> Result<Fs, Stopped> {
         let c = sys::channel_create();
         if c.status != 0 {
             return Err(Stopped::Status(c.status.into()));
@@ -625,7 +641,7 @@ impl Fs {
         let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
         // the endpoint travels with the request; the server closes it if it refuses
         let a = if wait { file::registry::OPEN_WAIT } else { 0 };
-        let r = self.call(file::op::OPEN, flags, rights, a, 0, path, Some(theirs));
+        let r = self.call(file::op::OPEN, flags, rights, a, b, path, Some(theirs));
         match r {
             Ok(a) if a.status == 0 => {
                 match Self::stream_of(a.handle, rights, flags & file::flags::APPEND != 0) {

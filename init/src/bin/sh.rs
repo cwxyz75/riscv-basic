@@ -2313,13 +2313,15 @@ impl Os {
                     };
                     match made_run {
                         Ok(r) => own_run = Some(r),
-                        Err(e) => {
+                        // (only a want of room refuses the start; any other refusal leaves the mount out, as for the program's `/tmp`)
+                        Err(e) if shell_core::out_of_room(e) => {
                             c.close();
                             if let Some(t) = self.tmp.as_mut() {
                                 remove_tree(t, &name, 0);
                             }
                             refuse_room!("making the program's /run", e)
                         }
+                        Err(_) => {}
                     }
                 }
                 if ns_push(
@@ -2384,7 +2386,8 @@ impl Os {
             for (path, rw) in grants {
                 let writable = rw.contains('w');
                 // (`.` and `/tmp` are the program's own, never a grant by name)
-                if parent.is_some() && (path == "." || path == "/tmp" || path == "/run") {
+                // (nor is `/run`: the scope's own is made above, and the session's is not the scope's to be granted)
+                if path == "/run" || (parent.is_some() && (path == "." || path == "/tmp")) {
                     continue;
                 }
                 if !may_pass_on(allow.as_deref(), path.as_bytes(), b"", writable) {

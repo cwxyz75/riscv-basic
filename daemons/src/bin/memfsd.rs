@@ -309,6 +309,8 @@ impl Service for Server {
 
     fn closed(&mut self, conn: FConn) {
         self.srv.closed(conn);
+        // (a connection that was the last to hold a directory frees the sockets in it: their handles are closed now, not at the next request)
+        self.srv.close_dead_sockets();
     }
 
     fn other_event(&mut self, key: u64, _observed: u32) {
@@ -461,6 +463,13 @@ impl Backend for Tree {
         // (the handle is tried as `CONNSOCK` will use it, so that a handle that cannot be passed on is refused here and not at the first connect)
         let probe = self.dup(handle, CONNSOCK_RIGHTS)?;
         sys::handle_close(probe);
+        // (a socket's end is a channel or a socket: another object with the rights is not what a connect is to be given)
+        match sys::handle_basic(handle) {
+            Ok(b)
+                if b.kind == rt::abi::info::kind::CHANNEL
+                    || b.kind == rt::abi::info::kind::SOCKET => {}
+            _ => return Err(status::BAD_REQUEST),
+        }
         let tag = with_owner.then(|| {
             self.sock_tag = self.sock_tag.wrapping_add(1) & SOCK_TAG_MASK;
             self.sock_tag
@@ -470,12 +479,13 @@ impl Backend for Tree {
             .mksock(dir, name, mode, ty, handle, tag)
             .map_err(|e| err_status(e, name.len()))?;
         if let Some(tag) = tag {
-            // (PEER_CLOSED stays up once it is: the report comes at once for an owner that has gone already)
-            let b = sys::port_bind(
+            // (PEER_CLOSED stays up once it is: the report comes at once for an owner that has gone already; one report is all there is, so a removal that failed cannot make the port report again and again)
+            let b = sys::port_bind_flags(
                 self.port,
                 handle,
                 rt::abi::signals::PEER_CLOSED,
                 SOCK_KEY | tag << 32 | u64::from(id),
+                rt::abi::port_flags::ONESHOT,
             );
             if b.status != 0 {
                 // (the node is taken out again without the handle going to the queue: it stays the caller's)
@@ -1060,8 +1070,6 @@ impl Tree {
         true
     }
 
-    /// The last holder of the VMO of /tmp file `node` has gone (or a report that the level was up, which a stream made since has taken down): the file's unused
-    /// grant goes back, and the node is let go.
     /// The owner's end of the socket node `node`'s channel is gone (PEER_CLOSED on the handle bound under `tag`): the node is removed, and its handle closed after. A report
     /// for a node that has gone, or been made again since under another tag, is not a report of this one.
     fn owner_gone(&mut self, node: NodeId, tag: u64) {
@@ -1070,6 +1078,8 @@ impl Tree {
         }
     }
 
+    /// The last holder of the VMO of /tmp file `node` has gone (or a report that the level was up, which a stream made since has taken down): the file's unused
+    /// grant goes back, and the node is let go.
     fn no_holders(&mut self, node: NodeId) {
         if !self.held.contains(&node) {
             return;

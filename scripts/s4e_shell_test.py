@@ -291,6 +291,8 @@ def sec_basics(s):
          "a program binds a socket node in /run, connects to it, cannot open it, and finds the name taken")
     step(b"ls -l /run\n", [b"$ ls -l /run", b"srw-r----- 0 a.sock"], "ls -l shows a socket node as s, with the mode its bind asked for")
     step(b"busybox find /run -type s\n", [b"$ busybox find /run -type s", b"/run/a.sock"], "find -type s finds it")
+    step(b"busybox chmod 600 /run/a.sock\n", [b"$ busybox chmod 600 /run/a.sock"], "chmod reaches a socket node")
+    step(b"ls -l /run\n", [b"$ ls -l /run", b"srw------- 0 a.sock"], "and ls -l shows the new mode")
     step(b"busybox find /run -type f\n", [b"$ busybox find /run -type f"], "and it is no regular file")
     # the node outlived the program that made it, as on Unix, and every other job of the session uses the session's /run
     step(b"ls /run\n", [b"$ ls /run", b"a.sock"], "a job of the default namespace uses the session's /run: the node is still there when its owner is gone")

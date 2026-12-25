@@ -451,6 +451,104 @@ fn the_account_that_made_a_socket_node_pays_for_its_handle() {
     assert_eq!(fs.owner_usage(o).map(|u| u.0), Some(0));
 }
 
+/// A random walk over socket nodes against a ledger of handles (SKT6): every handle a bind took is, at every step, either on a live node or has come back from
+/// `take_dead_handle` exactly once; the count of live nodes and the charge follow.
+#[test]
+fn random_socket_operations_return_every_handle_exactly_once() {
+    let names: [&[u8]; 4] = [b"a", b"b", b"c", b"d"];
+    for seed in 1..200u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut fs = Fs::new(Limits::default());
+        let sub = fs.mkdir(ROOT, b"sub").unwrap();
+        // the ledger: the live socket nodes by (directory, name) with their handles; the handles given back
+        let mut live: BTreeMap<(NodeId, Vec<u8>), u64> = BTreeMap::new();
+        let mut files: Vec<(NodeId, Vec<u8>)> = Vec::new();
+        let mut back: Vec<u64> = Vec::new();
+        let mut next = 100u64;
+        let base = fs.bytes_used();
+        for step in 0..200 {
+            let dir = if rng.below(2) == 0 { ROOT } else { sub };
+            let name = names[rng.below(4) as usize];
+            let key = (dir, name.to_vec());
+            let ctx = format!("seed {seed} step {step} {key:?}");
+            match rng.below(5) {
+                0 | 1 => {
+                    next += 1;
+                    let got = fs.mksock(dir, name, 0o600, 1, next, None);
+                    let taken = live.contains_key(&key) || files.contains(&key);
+                    assert_eq!(got.is_err(), taken, "mksock {ctx}");
+                    if got.is_ok() {
+                        live.insert(key, next);
+                    }
+                    // (a refused bind leaves its handle with the caller: it is not ours to see again)
+                }
+                2 => {
+                    let got = fs.unlink(dir, name);
+                    if let Some(h) = live.remove(&key) {
+                        assert_eq!(got, Ok(()), "unlink {ctx}");
+                        back.push(h);
+                    } else if let Some(i) = files.iter().position(|f| *f == key) {
+                        assert_eq!(got, Ok(()));
+                        files.remove(i);
+                    } else {
+                        assert_eq!(got, Err(Error::NotFound), "unlink {ctx}");
+                    }
+                }
+                3 => {
+                    // a file made, or one renamed over whatever has its name
+                    let from: &[u8] = b"file";
+                    if fs.lookup(dir, from).is_err() {
+                        fs.create_file(dir, from).unwrap();
+                        files.push((dir, from.to_vec()));
+                    }
+                    if name != from {
+                        fs.rename(dir, from, dir, name).unwrap();
+                        files.retain(|f| *f != (dir, from.to_vec()));
+                        if let Some(h) = live.remove(&key) {
+                            back.push(h);
+                        }
+                        files.retain(|f| *f != key);
+                        files.push(key);
+                    }
+                }
+                _ => {
+                    // the owner going: the node is removed by its number
+                    if let Some(h) = live.remove(&key) {
+                        let id = fs.lookup(dir, name).unwrap();
+                        assert_eq!(fs.remove_socket(id), Ok(()), "remove {ctx}");
+                        back.push(h);
+                    }
+                }
+            }
+            // every handle that came back, once, and only those
+            let mut got = Vec::new();
+            while let Some(h) = fs.take_dead_handle() {
+                got.push(h);
+            }
+            let mut want: Vec<u64> = std::mem::take(&mut back);
+            got.sort_unstable();
+            want.sort_unstable();
+            assert_eq!(got, want, "handles back {ctx}");
+            assert_eq!(fs.socket_count(), live.len(), "count {ctx}");
+        }
+        // everything goes with the directories: the rest of the handles come back
+        let rest: Vec<u64> = live.values().copied().collect();
+        for (d, n) in live.keys() {
+            fs.unlink(*d, n).unwrap();
+        }
+        let mut got = Vec::new();
+        while let Some(h) = fs.take_dead_handle() {
+            got.push(h);
+        }
+        got.sort_unstable();
+        let mut rest = rest;
+        rest.sort_unstable();
+        assert_eq!(got, rest, "seed {seed}: the last handles");
+        assert_eq!(fs.socket_count(), 0);
+        assert_eq!(fs.bytes_used(), base, "seed {seed}: no byte left");
+    }
+}
+
 // --- the random walk against an independent model ---
 
 /// The reference: a path-keyed map. `None` is a directory, `Some(bytes)` a file.

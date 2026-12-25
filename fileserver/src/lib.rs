@@ -432,6 +432,9 @@ struct Parked {
     runs: u32,
 }
 
+/// An open's internal flag (above `flags::ALL`, which the wire caps): the open is `OPEN_NODE` and may name a socket node.
+const NODE_ONLY: u16 = 1 << 8;
+
 /// The file protocol over a backend and a transport.
 pub struct Server<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> {
     pub backend: B,
@@ -959,7 +962,12 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                     node,
                     conn_rights,
                     path,
-                    req.flags,
+                    // (an `OPEN_NODE` of a socket node is the one open of it that is not refused: SKT6, for chmod; the bit is internal, above the wire's flags)
+                    if req.op == op::OPEN && req.b & file::OPEN_NODE != 0 {
+                        req.flags | NODE_ONLY
+                    } else {
+                        req.flags
+                    },
                     req.rights,
                     false,
                     None,
@@ -1893,8 +1901,11 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         let kind = self.backend.kind(target)?;
         let is_dir = kind == Kind::Dir;
         // a socket is reached with CONNSOCK (an open of one is refused: the node a create made is not this: it is a file)
-        if kind == Kind::Socket {
+        if kind == Kind::Socket && fl & NODE_ONLY == 0 {
             return Err(status::IS_SOCKET.into());
+        }
+        if kind == Kind::Socket && want & (pr::READ | pr::WRITE) != want {
+            return Err(status::BAD_REQUEST.into());
         }
         if fl & flags::DIRECTORY != 0 && !is_dir {
             return Err(self.undo(dir, path, created_new, status::NOT_DIRECTORY));

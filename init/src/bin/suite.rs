@@ -37769,6 +37769,30 @@ fn a_socket_node_outlives_its_owner_and_refuses() -> Outcome {
     let (ty, conn) = tmp.connsock(b"s").map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(ty, SOCK_NODE_BIND, "the type of the socket");
     ensure!(!peer_is_closed(conn), "the owner is there");
+    // the duplicate carries exactly the rights of a connect: it writes, waits, is inspected, signals its peer and passes on, and does not read
+    let basic = sys::handle_basic(conn).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        basic.rights & u64::from(Rights::SAME.0),
+        u64::from(
+            Rights::WRITE.0
+                | Rights::WAIT.0
+                | Rights::INSPECT.0
+                | Rights::SIGNAL_PEER.0
+                | Rights::TRANSFER.0
+                | Rights::DUPLICATE.0
+        ),
+        "the rights of the duplicate"
+    );
+    // chmod reaches the node itself (OPEN_NODE), where an open for data is ENXIO
+    let mut node = tmp
+        .open_node_stop(b"s", 0, prt::READ | prt::WRITE)
+        .map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        node.attr_set(2, proto::file::ATTR_POSIX_MODE, &0o600u64.to_le_bytes()),
+        Ok(()),
+        "chmod of a socket node"
+    );
+    node.close();
     // the duplicate reaches the owner: a message written through it arrives at the owner's end
     ok(
         sys::channel_write(conn, b"hi".as_ptr(), 2, core::ptr::null(), 0),

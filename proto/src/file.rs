@@ -74,6 +74,10 @@ pub mod flags {
     pub const ALL: u16 = 63;
 }
 
+/// `OPEN`'s `b` word (SKT6): `OPEN_NODE` asks for the node itself, to read or set its attributes (`chmod`, `chown`). A socket node, which an open refuses (`IS_SOCKET`), is opened so,
+/// and the connection answers only the attribute and stat operations; for any other node the bit changes nothing.
+pub const OPEN_NODE: u64 = 1;
+
 /// The registry's `OPEN` (slice SD, SD-SPEC.md, OD420). `OPEN`'s `a` word is the registry's own: a file server ignores it.
 pub mod registry {
     /// `a & OPEN_WAIT`: the open asks to wait. For a name the connection's view allows that nobody has published, or whose service is gone, the
