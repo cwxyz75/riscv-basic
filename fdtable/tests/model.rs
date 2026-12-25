@@ -279,3 +279,156 @@ fn random_run(base: usize, spread: u64, limit: usize) {
         assert!(t.bits_agree(), "step {step}");
     }
 }
+
+// ---- close-on-exec (DSC1): the bit belongs to the number, not to the description ----
+
+/// The reference, written from POSIX: a map from number to (object, close-on-exec).
+struct Posix(BTreeMap<usize, (u32, bool)>);
+
+impl Posix {
+    fn lowest(&self, from: usize) -> usize {
+        (from..).find(|n| !self.0.contains_key(n)).unwrap()
+    }
+    /// `dup`, `F_DUPFD` (bit clear) and `F_DUPFD_CLOEXEC` (bit set).
+    fn dup(&mut self, fd: usize, from: usize, cx: bool) -> Option<usize> {
+        let (o, _) = *self.0.get(&fd)?;
+        let n = self.lowest(from);
+        self.0.insert(n, (o, cx));
+        Some(n)
+    }
+    /// `dup2` (`cx` false) and `dup3` (`cx` as asked, and the same number refused).
+    fn dup_to(&mut self, from: usize, to: usize, cx: bool, three: bool) -> bool {
+        let Some(&(o, old)) = self.0.get(&from) else {
+            return false;
+        };
+        if from == to {
+            // dup2 of a descriptor onto itself does nothing, the bit included; dup3 says EINVAL
+            let _ = old;
+            return !three;
+        }
+        self.0.insert(to, (o, cx));
+        true
+    }
+}
+
+#[test]
+fn every_dup_form_sets_the_bit_as_posix_says() {
+    let mut t: Table<u32> = Table::new();
+    let mut m = Posix(BTreeMap::new());
+    let mut s = 0x1234_5678_9abc_def0u64;
+    let mut next = 0u32;
+    for step in 0..20_000 {
+        let fd = rnd(&mut s, 12) as usize;
+        let to = rnd(&mut s, 12) as usize;
+        let min = rnd(&mut s, 10) as usize;
+        let flag = rnd(&mut s, 2) == 1;
+        // (a full table closes: the numbers stay few)
+        let op = if m.0.len() > 20 { 7 } else { rnd(&mut s, 9) };
+        match op {
+            0 => {
+                // open / pipe2 / socket ... with or without the flag
+                let n = t.insert_cx(0, 4096, next, flag).ok().unwrap();
+                assert_eq!(n, m.lowest(0));
+                m.0.insert(n, (next, flag));
+                next += 1;
+            }
+            1 => {
+                // dup
+                let got = t
+                    .get(fd)
+                    .copied()
+                    .map(|e| t.insert(0, 4096, e).ok().unwrap());
+                assert_eq!(got, m.dup(fd, 0, false), "step {step}");
+            }
+            2 => {
+                // F_DUPFD
+                let got = t
+                    .get(fd)
+                    .copied()
+                    .map(|e| t.insert(min, 4096, e).ok().unwrap());
+                assert_eq!(got, m.dup(fd, min, false), "step {step}");
+            }
+            3 => {
+                // F_DUPFD_CLOEXEC
+                let got = t
+                    .get(fd)
+                    .copied()
+                    .map(|e| t.insert_cx(min, 4096, e, true).ok().unwrap());
+                assert_eq!(got, m.dup(fd, min, true), "step {step}");
+            }
+            4 => {
+                // dup2: the same number does nothing (the bit stays); another number is made with the bit clear
+                let ok = match t.get(fd).copied() {
+                    None => false,
+                    Some(_) if fd == to => true,
+                    Some(e) => t.replace(to, 4096, e).is_ok(),
+                };
+                assert_eq!(ok, m.dup_to(fd, to, false, false), "step {step}");
+            }
+            5 => {
+                // dup3: the bit as asked (the same number is the library's EINVAL, before the table)
+                let ok = match t.get(fd).copied() {
+                    None => false,
+                    Some(_) if fd == to => false,
+                    Some(e) => t.replace_cx(to, 4096, e, flag).is_ok(),
+                };
+                assert_eq!(ok, m.dup_to(fd, to, flag, true), "step {step}");
+            }
+            6 => {
+                // F_SETFD
+                let ok = t.set_cloexec(fd, flag);
+                assert_eq!(ok, m.0.contains_key(&fd));
+                if let Some(e) = m.0.get_mut(&fd) {
+                    e.1 = flag;
+                }
+            }
+            7 => {
+                // close (a few at once when the table is full)
+                let fd = if m.0.len() > 20 {
+                    *m.0.keys().next().unwrap()
+                } else {
+                    fd
+                };
+                assert_eq!(t.take(fd).is_some(), m.0.remove(&fd).is_some());
+            }
+            _ => {
+                // a reservation filled by an `open`
+                if t.get(fd).is_none() {
+                    if let Ok(r) = t.reserve(4096) {
+                        assert_eq!(r, m.lowest(0));
+                        t.fill_cx(r, next, flag);
+                        m.0.insert(r, (next, flag));
+                        next += 1;
+                    }
+                }
+            }
+        }
+        // F_GETFD, and what a started program inherits
+        for n in 0..14 {
+            assert_eq!(t.cloexec(n), m.0.get(&n).map(|e| e.1), "step {step} fd {n}");
+        }
+        let kept: Vec<(usize, u32)> = t.for_exec().map(|(n, e)| (n, *e)).collect();
+        let want: Vec<(usize, u32)> =
+            m.0.iter()
+                .filter(|(_, e)| !e.1)
+                .map(|(n, e)| (*n, e.0))
+                .collect();
+        assert_eq!(kept, want, "step {step}");
+    }
+}
+
+#[test]
+fn a_copy_for_vfork_keeps_each_bit() {
+    let mut t: Table<u32> = Table::new();
+    t.insert_cx(0, 8, 1, true).ok().unwrap();
+    t.insert(0, 8, 2).ok().unwrap();
+    let c = t.duplicate().unwrap();
+    assert_eq!(
+        (c.cloexec(0), c.cloexec(1), c.cloexec(2)),
+        (Some(true), Some(false), None)
+    );
+    // the copy's bits are its own
+    let mut c = c;
+    c.set_cloexec(1, true);
+    assert_eq!(t.cloexec(1), Some(false));
+}

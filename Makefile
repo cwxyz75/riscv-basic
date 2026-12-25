@@ -35,10 +35,10 @@ help:
 
 # The host tests' binaries, built and not run: the feature gate compiles only (OD405); `test` runs them in the epic gate.
 compile-tests:
-	cargo test --no-run -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p filelock -p kshared -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p waitcore -p doofs -p doofs-tools -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 -p libsys
+	cargo test --no-run -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p filelock -p kshared -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p fdbundle -p waitcore -p doofs -p doofs-tools -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 -p libsys
 
 test:
-	cargo test -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p filelock -p kshared -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p waitcore -p doofs -p doofs-tools -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 -p libsys
+	cargo test -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p filelock -p kshared -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p fdbundle -p waitcore -p doofs -p doofs-tools -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 -p libsys
 	# (the release half of falloc's `insert_reserved` contract: with no debug assertions a missed reserve is `Err(NoMemory)`, which the debug build panics on)
 	cargo test -p falloc --release --test insert_reserved
 	python3 home/scripts/verify_demo_images.py
@@ -54,7 +54,7 @@ fmt-check:
 lint: lint-host lint-target
 
 lint-host:
-	cargo clippy -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p filelock -p kshared -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p waitcore -p doofs -p doofs-tools -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 --all-targets -- -D warnings
+	cargo clippy -p abi -p cfmt -p clockmodel -p data -p ish -p kcore -p ksys -p kfuzz-gen -p klock -p mapcore -p iommucore -p pcicore -p virtio -p netwire -p netcore -p netsim -p nettcp -p rngcore -p falloc -p failalloc -p filelock -p kshared -p sockshim -p dns -p http1 -p supervise -p dhcp -p netring -p proto -p svc -p memfs -p mounts -p pathres -p profile -p fsfmt -p heapcore -p fdtable -p fdbundle -p waitcore -p doofs -p doofs-tools -p fileserver -p basic -p basic-script -p cartfs -p console -p turtle -p logo -p rv64 --all-targets -- -D warnings
 
 lint-target:
 	cd home/kernel && cargo clippy -- -D warnings
@@ -214,6 +214,9 @@ os-models-futex-model:
 	# of the table, and the protocol over `kcore::starved`'s rules with no deadline on the wait (shuttle)
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-starved-count-first was not caught by swap_starved_loom (loom)' cargo test -p kcore --release --features fault-starved-count-first --test swap_starved_loom --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-starved-count-first was not caught by swap_starved_loom (shuttle)' cargo test -p kcore --release --features fault-starved-count-first --test swap_starved_loom --target-dir target/neg-shuttle
+	# DSC4 (OD428): a write seal that looks at the count of writable mappings in one hold and sets the seal in another (loom, shuttle)
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-seal-count-before-hold was not caught by seal_concurrency (loom)' cargo test -p kcore --release --features fault-seal-count-before-hold --test seal_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-seal-count-before-hold was not caught by seal_concurrency (shuttle)' cargo test -p kcore --release --features fault-seal-count-before-hold --test seal_concurrency --target-dir target/neg-shuttle
 
 # The read request's models (AVR2, AVR6), a CI job of its own (`models (aread)`) since the io-vmo-async epic's gate: they were controls of `models (futex, attention and model)`,
 # which the epic's 37 added controls took past its 10 minutes (TESTING.md, Budgets). The starved state of a swap read (loom, shuttle), the read request's state word (loom),
@@ -379,6 +382,10 @@ os-models-loom-waits:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test ticket_concurrency --target-dir target/loom
 	# EPL2: the C library's eventfd (`waitcore::evcount`: a counter and the two bits that follow it)
 	RUSTFLAGS="--cfg loom" cargo test -p waitcore --release --test evcount_loom --target-dir target/loom
+	# DSC3: the flags of an open description that its holders share (`waitcore::shared`), and the negative control of each rule
+	RUSTFLAGS="--cfg loom" cargo test -p waitcore --release --test shared_loom --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'a set after the publish was not caught by shared_loom' cargo test -p waitcore --release --test shared_loom --target-dir target/neg-loom -- --ignored --exact neg_a_set_made_after_the_publish_without_a_swap_is_lost
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'a share with no ring was not caught by shared_loom' cargo test -p waitcore --release --test shared_loom --target-dir target/neg-loom -- --ignored --exact neg_a_share_that_does_not_ring_leaves_the_reader_asleep
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test futex_concurrency --test futex_requeue_concurrency --test futex_shared_concurrency --test pifutex_concurrency --test donate_concurrency --test usync_concurrency --target-dir target/loom
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test park_concurrency --test fp_claim_concurrency --test ran_on_concurrency --test cpu_clock_concurrency --test thread_flags_concurrency --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-fp-free-before-unclaim was not caught by fp_claim_concurrency (loom)' cargo test -p kcore --release --features fault-fp-free-before-unclaim --test fp_claim_concurrency --target-dir target/neg-loom
@@ -530,7 +537,7 @@ os-models-objects-sweep:
 	@scripts/neg_control.sh 'fault-attach-no-live-check was not caught by iodomain_calls' cargo test -p ksys --features fault-attach-no-live-check --test iodomain_calls --target-dir target/neg-collect
 	@scripts/neg_control.sh 'fault-grant-keeps-handle was not caught by iodomain_calls' cargo test -p ksys --features fault-grant-keeps-handle --test iodomain_calls --target-dir target/neg-collect -- between_a_grants_object
 	# (the loom runs of the pager's events, the swap read's starved state and the read request, moved here from `os-models-loom-waits` on 2026-12-18: that job ran 9 m 25 s on the runner, three more test binaries to build)
-	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test pager_events_loom --test grant_loom --test trap_concurrency --test swap_starved_loom --test aread_loom --target-dir target/loom
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test pager_events_loom --test grant_loom --test trap_concurrency --test swap_starved_loom --test aread_loom --test seal_concurrency --target-dir target/loom
 
 # LGS1 (OD340): the job ledger's counters and per-hart stock, a CI job of its own (`models (ledger)`: every other models job is near its 10
 # minutes). The model against today's ledger runs with the host tests; here its two host controls (a refusal that does not drain, a report that forgets the stock); the
@@ -753,7 +760,7 @@ os-models-shuttle-runs-hot:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test vmofamily_concurrency --test vmofam_locks_concurrency --test cow_sync_concurrency --target-dir target/shuttle
 	# OMM1: a pager's waiters under its lock (`pager_waitlist`: a page's waiters, a supply, a cancel and flushers; one write per page, no lost wake) and the
 	# dead-pager scan of the memory worker (`dead_pager_scan`: every pager whose reader died is found once)
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test pager_waitlist --test pager_events_loom --test grant_loom --test trap_concurrency --test fence_model --test fence_chain --test dead_pager_scan --test pager_writeback_concurrency --test reclaim_concurrency --test swap_concurrency --test swap_starved_loom --test aread_loom --test holders_loom --target-dir target/shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test pager_waitlist --test pager_events_loom --test grant_loom --test trap_concurrency --test fence_model --test fence_chain --test dead_pager_scan --test pager_writeback_concurrency --test reclaim_concurrency --test swap_concurrency --test swap_starved_loom --test aread_loom --test holders_loom --test seal_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test park_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test iodomain_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test iodomain_vectors_concurrency --target-dir target/shuttle

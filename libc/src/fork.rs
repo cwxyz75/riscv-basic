@@ -347,7 +347,7 @@ unsafe fn build(
 
     // ---- the plan: everything that allocates ----
     // (the list of regions is taken last: an allocation can make the heap map a new chunk or run, which the child would lack)
-    crate::fd::fork_prepare();
+    crate::fd::fork_prepare()?;
     let aborted = |e: c_int| -> c_int {
         crate::fd::fork_abort();
         e

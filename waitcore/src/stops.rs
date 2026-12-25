@@ -85,17 +85,26 @@ impl Stops {
         true
     }
 
-    /// What `waitpid(WUNTRACED)` is told, once: the stop, or the going on after a stop that was reported (`continued`:
-    /// `WCONTINUED`; a `waitpid` without it leaves the going on to be told).
-    pub fn report(&mut self, continued: bool) -> Option<Report> {
+    /// What `waitpid(WUNTRACED)` would be told, and nothing changed: `waitid(WNOWAIT)`'s look (DSC5).
+    pub fn peek(&self, continued: bool) -> Option<Report> {
         if self.stopped && !self.seen {
-            self.seen = true;
             return Some(Report::Stopped);
         }
         if !self.stopped && self.seen && continued {
-            self.seen = false;
             return Some(Report::Continued);
         }
         None
+    }
+
+    /// What `waitpid(WUNTRACED)` is told, once: the stop, or the going on after a stop that was reported (`continued`:
+    /// `WCONTINUED`; a `waitpid` without it leaves the going on to be told).
+    pub fn report(&mut self, continued: bool) -> Option<Report> {
+        let r = self.peek(continued);
+        match r {
+            Some(Report::Stopped) => self.seen = true,
+            Some(Report::Continued) => self.seen = false,
+            None => {}
+        }
+        r
     }
 }

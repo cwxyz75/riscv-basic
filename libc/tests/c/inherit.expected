@@ -1,0 +1,34 @@
+ok: a file with its offset at 3
+ok: a pipe and a socketpair
+ok: an eventfd, a timerfd, a signalfd and an epoll set
+ok: all of them at scattered numbers
+ok: the pipe is in the epoll set
+ok: the eventfd counts 5
+ok: the timerfd is armed for 20 ms
+ok: 5,000 numbers in all
+ok: a directory at its own number
+ok: the working directory is a subdirectory
+child ok: the file is where the parent left it
+child ok: and reads on from there
+child ok: a pipe end at two numbers is one description
+child ok: a pipe's reader, close-on-exec clear
+child ok: a pipe's ends keep their way: the reader cannot be written, the writer not read
+child ok: a byte goes through the pipe by either number of its writer
+child ok: a socketpair's ends talk
+child ok: an eventfd holds the parent's count
+child ok: and adds to the one counter
+child ok: a timerfd armed by the parent expires here
+child ok: a signalfd reads this program's own signal
+child ok: an epoll set keeps its registrations
+child ok: and the pipe is drained
+child ok: a close-on-exec descriptor is not here
+child ok: the working directory is the parent's
+child ok: and a relative name opens in it
+child ok: a directory descriptor is there
+child ok: 4,100 numbers of one description are all there, as one description
+child ok: 900 files of their own are all there, each its own bytes
+child ok: and no number beside them
+ok: the program is started with no file actions
+ok: and ends 0
+ok: what the program added to the eventfd is the one counter's
+ok: the file's offset moved with the program's reads

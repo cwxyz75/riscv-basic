@@ -1,0 +1,45 @@
+ok: pidfd_open of a child
+ok: the pidfd is close-on-exec
+ok: the pidfd of a running child is not readable
+ok: WNOHANG with nothing to report returns 0 and leaves the siginfo zero
+ok: signal 0 finds the process
+ok: the child is let go
+ok: the pidfd becomes readable when the child ends
+ok: waitid(P_PIDFD, WNOWAIT) reports the exit
+ok: and the child is still there to be waited for
+ok: P_ALL sees it too
+ok: and so does P_PID
+ok: waitid(P_PIDFD) reaps it
+ok: after the reap there is nothing to wait for: ECHILD
+ok: a reaped child's pidfd stays readable
+ok: waitpid finds nothing either
+ok: a signal to the reaped process is ESRCH
+ok: pidfd_open of a process that is gone is ESRCH
+ok: pidfd_send_signal(SIGKILL)
+ok: the child was killed by SIGKILL
+ok: SIGSTOP through the pidfd
+ok: WSTOPPED | WNOWAIT reports the stop
+ok: and again
+ok: WSTOPPED reports it once
+ok: and not a second time
+ok: SIGCONT through the pidfd
+ok: WCONTINUED reports the continue
+ok: the child is let go again
+ok: and ends with its own status
+ok: pidfd_open(PIDFD_NONBLOCK)
+ok: waitid on a nonblocking pidfd of a running child is EAGAIN
+ok: and with WNOHANG it is 0
+ok: the child ends
+ok: and the wait finds it
+ok: syscall(SYS_pidfd_open) and syscall(SYS_pidfd_send_signal)
+ok: and the child is reaped
+ok: pidfd_open of a pid below 1 is EINVAL
+ok: pidfd_open with an unknown flag is EINVAL
+ok: pidfd_send_signal of a pipe is EBADF
+ok: pidfd_send_signal of a closed descriptor is EBADF
+ok: waitid(P_PIDFD) of a pipe is EBADF
+ok: waitid with none of WEXITED, WSTOPPED and WCONTINUED is EINVAL
+ok: waitid with an unknown option is EINVAL
+ok: waitid with an unknown idtype is EINVAL
+ok: waitid(P_ALL) with no child is ECHILD
+pidfd run: 0 failures

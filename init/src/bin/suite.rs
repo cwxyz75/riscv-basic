@@ -10202,23 +10202,6 @@ fn a_job_under_the_policy_cannot_run_what_it_wrote() -> Outcome {
         sys::process_map_anywhere(p, fresh, 0, 0x4000, PF_R | PF_X),
         "map X of a VMO nobody under the policy wrote",
     )?;
-    // a seal reaches the job's space through the ledger's policy (T384): a PRIVATE child mapped writable in the job, then sealed
-    let sc_src = vmo(4)?;
-    let sc = ok(
-        sys::vmo_create_child(sc_src, 0, 0x4000, 0, rt::abi::child_flags::PRIVATE),
-        "a PRIVATE child",
-    )?
-    .a1 as u64;
-    ok(
-        sys::process_map_anywhere(p, sc, 0, 0x4000, PF_R | PF_W),
-        "map it writable in the job",
-    )?;
-    ok(
-        sys::vmo_seal(sc),
-        "vmo_seal with a mapping in a space under the policy",
-    )?;
-    sys::handle_close(sc);
-    sys::handle_close(sc_src);
     end_policy_child(p)?;
     for h in [v, w, fresh, old, src, src_ro, kid, mine, p, j] {
         sys::handle_close(h);
@@ -10226,104 +10209,341 @@ fn a_job_under_the_policy_cannot_run_what_it_wrote() -> Outcome {
     Ok(())
 }
 
-/// DL3: `vmo_seal` makes a PRIVATE child read-only for good and charges it only the frames it owns (OD192's whole-size charge goes back, less what is held).
-fn a_sealed_child_is_charged_what_it_owns() -> Outcome {
-    let root = root_job()?;
-    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
-    let src = ok(sys::vmo_create_in(4, j), "the source, in its own job")?.a1 as u64;
+/// One stream write of `data` at the seek offset of stream `s` (the call's result).
+fn seal_stream_put(s: u64, data: &[u8]) -> rt::Ret {
+    let iov = [data.as_ptr() as u64, data.len() as u64];
+    let args = [
+        rt::abi::stream::ARGS_V1,
+        iov.as_ptr() as u64,
+        1,
+        rt::abi::stream::AT_SEEK,
+    ];
+    sys::stream_writev(s, args.as_ptr(), 32)
+}
+
+/// DSC4 (OD428): `WRITE` is refused with BAD_STATE while a writable mapping of the VMO lives (Linux's EBUSY), and changes nothing; once it is unmapped the seal is made, and no writable mapping is
+/// made after it, whatever the handle's rights.
+fn a_write_seal_is_refused_while_a_writable_mapping_lives() -> Outcome {
+    use rt::abi::vmo_seals as seal;
     let me = me()?;
-    let before = job_use(j, R::Pages)?.0;
-    let child = ok(
-        sys::vmo_create_child(src, 0, 0x4000, j, rt::abi::child_flags::PRIVATE),
-        "a PRIVATE child",
-    )?
-    .a1 as u64;
-    ensure_eq!(
-        job_use(j, R::Pages)?.0,
-        before + 4,
-        "charged its whole size (OD192)"
-    );
+    let v = vmo(4)?;
     let at = next_fixed(0x4000)?;
     ok(
-        sys::process_map(me, child, at, 0, 0x4000, PF_R | PF_W),
-        "map it writable",
+        sys::process_map(me, v, at, 0, 0x4000, PF_R | PF_W),
+        "map writable",
     )?;
-    // SAFETY: `at` is a 4-page writable mapping of the child, mapped above
-    unsafe {
-        (at as *mut u8).write_volatile(1);
-        ((at + 4096) as *mut u8).write_volatile(2);
-    }
     ensure_eq!(
-        job_use(j, R::Pages)?.0,
-        before + 4,
-        "a write is paid for already"
+        st(sys::vmo_seal(v, seal::WRITE)),
+        Some(S::BadState),
+        "a writable mapping lives"
     );
-    ok(sys::vmo_seal(child), "vmo_seal")?;
-    ensure_eq!(
-        job_use(j, R::Pages)?.0,
-        before + 2,
-        "sealed: the two frames it owns, and not the two it never touched"
-    );
-    ensure_eq!(st(sys::vmo_seal(child)), Some(S::BadState), "a second seal");
-    // its writable mapping is read-only now: a store is refused (the mapping reads, and the ceiling cannot be raised)
-    ensure_eq!(
-        st(sys::process_protect(me, at, 0x4000, PF_R | PF_W)),
-        Some(S::AccessDenied),
-        "a sealed mapping cannot be made writable"
-    );
-    // SAFETY: `at` is mapped readable
-    let (x, y) = unsafe {
-        (
-            (at as *const u8).read_volatile(),
-            ((at + 4096) as *const u8).read_volatile(),
-        )
-    };
-    ensure_eq!((x, y), (1, 2), "it still reads what it held");
-    let w = [9u8];
-    ensure_eq!(
-        st(sys::vmo_write(child, 0, w.as_ptr(), 1)),
-        Some(S::AccessDenied),
-        "no write reaches it"
-    );
+    ok(
+        sys::vmo_write(v, 0, [1u8].as_ptr(), 1),
+        "the refusal changed nothing: the VMO is still written by its handle",
+    )?;
+    ok(
+        sys::vmo_seal(v, seal::SHRINK | seal::GROW),
+        "the seals that are not about bytes",
+    )?;
+    // SAFETY: `at` is a 4-page writable mapping of the VMO, made above
+    unsafe { (at as *mut u8).write_volatile(5) };
+    ok(sys::process_unmap(me, at), "unmap the writable mapping")?;
+    ok(sys::vmo_seal(v, seal::WRITE), "seal it against writes")?;
     ensure_eq!(
         st(sys::process_map(
             me,
-            child,
+            v,
             next_fixed(0x4000)?,
             0,
             0x4000,
             PF_R | PF_W
         )),
         Some(S::AccessDenied),
-        "no new writable mapping"
+        "no new writable mapping, though the handle has WRITE"
+    );
+    let ro = map_anywhere(me, v, 0x4000, PF_R, "a read-only mapping")?;
+    // SAFETY: `ro` is a readable mapping of the VMO
+    ensure_eq!(
+        unsafe { (ro as *const u8).read_volatile() },
+        5,
+        "it reads what the writable mapping stored before the seal"
+    );
+    unmap_here(ro);
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// DSC4: a sealed VMO refuses every other way its bytes could change: a stream write (and a stream made to write), `vmo_write`, `vmo_commit`, `vmo_decommit`, while `SHRINK` and `GROW` are about the size
+/// alone (`vmo_set_size`, `vmo_set_content_size`, and a stream write that grows the content).
+fn a_sealed_vmo_refuses_a_stream_write_and_a_decommit() -> Outcome {
+    use rt::abi::vmo_seals as seal;
+    let flags = rt::abi::vmo_flags::RESIZABLE;
+    let v = ok(sys::vmo_create_flags(4, 0, flags), "a resizable VMO")?.a1 as u64;
+    let s = ok(
+        sys::stream_create(v, rt::abi::stream::READ | rt::abi::stream::WRITE, 0, 0),
+        "a stream made before the seal",
+    )?
+    .a1 as u64;
+    ok(
+        sys::vmo_write(v, 0, [7u8; 8].as_ptr(), 8),
+        "fill the first bytes",
+    )?;
+    ok(sys::vmo_set_content_size(v, 8), "content size 8")?;
+    ensure_eq!(
+        st(seal_stream_put(s, &[1, 2, 3, 4])),
+        Some(S::Ok),
+        "a stream write before the seal"
+    );
+    ok(sys::vmo_seal(v, seal::WRITE), "seal against writes")?;
+    ensure_eq!(
+        st(seal_stream_put(s, &[9, 9, 9, 9])),
+        Some(S::AccessDenied),
+        "a stream write of a sealed VMO"
     );
     ensure_eq!(
-        st(sys::vmo_seal(src)),
-        Some(S::NotSupported),
-        "the source is no child"
+        st(sys::vmo_decommit(v, 0, 4096)),
+        Some(S::AccessDenied),
+        "a decommit counts as a write"
     );
     ensure_eq!(
-        st(sys::vmo_seal(0x7777)),
+        st(sys::vmo_commit(v, 4096, 4096)),
+        Some(S::AccessDenied),
+        "so does a commit"
+    );
+    ensure_eq!(
+        st(sys::vmo_write(v, 0, [9u8].as_ptr(), 1)),
+        Some(S::AccessDenied),
+        "and a vmo_write"
+    );
+    ensure_eq!(
+        st(sys::stream_create(v, rt::abi::stream::WRITE, 0, 0)),
+        Some(S::AccessDenied),
+        "a stream to write is not made"
+    );
+    let mut got = [0u8; 8];
+    ok(
+        sys::vmo_read(v, 0, got.as_mut_ptr(), 8),
+        "read what is left",
+    )?;
+    ensure_eq!(
+        got,
+        [1, 2, 3, 4, 7, 7, 7, 7],
+        "the bytes are what they were at the seal"
+    );
+    // WRITE does not stop a resize, as on Linux
+    ok(
+        sys::vmo_set_size(v, 2 * 4096),
+        "the write seal leaves a resize",
+    )?;
+    ok(sys::vmo_seal(v, seal::SHRINK), "SHRINK")?;
+    ensure_eq!(
+        st(sys::vmo_set_size(v, 4096)),
+        Some(S::AccessDenied),
+        "no shrink"
+    );
+    ensure_eq!(
+        st(sys::vmo_set_content_size(v, 4)),
+        Some(S::AccessDenied),
+        "no smaller content size"
+    );
+    ok(sys::vmo_seal(v, seal::GROW), "GROW")?;
+    ensure_eq!(
+        st(sys::vmo_set_size(v, 3 * 4096)),
+        Some(S::AccessDenied),
+        "no growth"
+    );
+    ensure_eq!(
+        st(sys::vmo_set_content_size(v, 100)),
+        Some(S::AccessDenied),
+        "no larger content size"
+    );
+    ok(
+        sys::vmo_set_size(v, 2 * 4096),
+        "the size it has is no change",
+    )?;
+    // GROW alone refuses a write that would move the content size, and shrinking is still allowed
+    let g = ok(sys::vmo_create_flags(4, 0, flags), "a second VMO")?.a1 as u64;
+    let gs = ok(
+        sys::stream_create(g, rt::abi::stream::READ | rt::abi::stream::WRITE, 0, 0),
+        "its stream",
+    )?
+    .a1 as u64;
+    ok(sys::vmo_set_content_size(g, 4), "content size 4")?;
+    ok(sys::vmo_seal(g, seal::GROW), "GROW only")?;
+    ensure_eq!(
+        st(seal_stream_put(gs, &[1u8; 8])),
+        Some(S::AccessDenied),
+        "a stream write that would grow the content"
+    );
+    ok(
+        sys::vmo_set_size(g, 4096),
+        "a shrink is not what GROW refuses",
+    )?;
+    for h in [gs, g, s, v] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// DSC4: seals add up and never come off; with SEAL set every further call is ACCESS_DENIED; and each way the call can be refused (the order of SYSCALLS.md).
+fn seals_never_come_off() -> Outcome {
+    use rt::abi::vmo_seals as seal;
+    let v = vmo(2)?;
+    ensure_eq!(
+        st(sys::vmo_seal(v, seal::ALL + 1)),
+        Some(S::InvalidArgs),
+        "a bit past the four"
+    );
+    ensure_eq!(
+        st(sys::vmo_seal(v, u64::MAX)),
+        Some(S::InvalidArgs),
+        "all the bits"
+    );
+    ensure_eq!(
+        st(sys::vmo_seal(0x7777, seal::WRITE)),
         Some(S::BadHandle),
         "no such handle"
     );
     let ev = ok(sys::event_create(), "event_create")?.a1 as u64;
     ensure_eq!(
-        st(sys::vmo_seal(ev)),
+        st(sys::vmo_seal(ev, seal::WRITE)),
         Some(S::WrongType),
         "an event is no VMO"
     );
     sys::handle_close(ev);
-    let reader = weaker(child, Rights::READ.0 | Rights::DUPLICATE.0)?;
+    let reader = weaker(v, Rights::READ.0 | Rights::DUPLICATE.0 | Rights::INSPECT.0)?;
     ensure_eq!(
-        st(sys::vmo_seal(reader)),
+        st(sys::vmo_seal(reader, seal::WRITE)),
         Some(S::AccessDenied),
         "sealing needs WRITE"
     );
-    sys::handle_close(reader);
-    ok(sys::process_unmap(me, at), "unmap")?;
-    sys::handle_close(child);
-    sys::handle_close(src);
+    let seals_of = |h: u64| -> Result<u64, Detail> { Ok(stream_tests::vmo_info(h)?.flags >> 32) };
+    ensure_eq!(seals_of(v)?, 0, "no seals yet");
+    // the seals add up
+    ok(sys::vmo_seal(v, seal::SHRINK), "SHRINK")?;
+    ok(sys::vmo_seal(v, seal::GROW), "GROW")?;
+    ensure_eq!(seals_of(v)?, seal::SHRINK | seal::GROW, "they add up");
+    ok(sys::vmo_seal(v, 0), "no seals asked")?;
+    ensure_eq!(seals_of(v)?, seal::SHRINK | seal::GROW, "none came off");
+    // a seal is the VMO's: a handle that cannot write sees it too
+    ensure_eq!(
+        seals_of(reader)?,
+        seal::SHRINK | seal::GROW,
+        "the seals belong to the VMO, not to a handle"
+    );
+    // a pager's VMO is not an ordinary one
+    let (pager, ch, pv) = pager_vmo()?;
+    ensure_eq!(
+        st(sys::vmo_seal(pv, seal::WRITE)),
+        Some(S::NotSupported),
+        "a pager's VMO takes no seal"
+    );
+    for h in [pv, ch, pager] {
+        sys::handle_close(h);
+    }
+    // WRITE of a child needs a parent sealed against writes
+    let c = ok(
+        sys::vmo_create_child(v, 0, 8192, 0, rt::abi::child_flags::PRIVATE),
+        "a PRIVATE child",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        st(sys::vmo_seal(c, seal::WRITE)),
+        Some(S::BadState),
+        "its parent can still be written"
+    );
+    ok(sys::vmo_seal(v, seal::WRITE), "seal the parent")?;
+    ok(sys::vmo_seal(c, seal::WRITE), "now the child")?;
+    // the last one
+    ok(sys::vmo_seal(v, seal::SEAL), "SEAL")?;
+    for bits in [
+        0,
+        seal::SHRINK,
+        seal::GROW,
+        seal::WRITE,
+        seal::SEAL,
+        seal::ALL,
+    ] {
+        ensure_eq!(
+            st(sys::vmo_seal(v, bits)),
+            Some(S::AccessDenied),
+            "with SEAL set every further call is refused"
+        );
+    }
+    ensure_eq!(seals_of(v)?, seal::ALL, "and nothing came off");
+    for h in [c, reader, v] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// DSC4: a VMO used as the source of a `pager_supply` has its pages taken, which would turn sealed bytes into zeros: the supply is refused, and the bytes stay.
+fn a_sealed_vmo_is_refused_as_the_source_of_a_supply() -> Outcome {
+    let (pager, ch, pv) = pager_vmo()?;
+    let src = vmo(1)?;
+    ok(sys::vmo_write(src, 0, [7u8].as_ptr(), 1), "fill the source")?;
+    ok(
+        sys::vmo_seal(src, rt::abi::vmo_seals::WRITE),
+        "seal the source against writes",
+    )?;
+    ensure_eq!(
+        st(sys::pager_supply(pager, pv, 0, 4096, src, 0)),
+        Some(S::AccessDenied),
+        "a sealed source"
+    );
+    let mut b = [0u8; 1];
+    ok(sys::vmo_read(src, 0, b.as_mut_ptr(), 1), "read the source")?;
+    ensure_eq!(b[0], 7, "the source still holds its byte");
+    // (the control: an unsealed source is taken)
+    let free = vmo(1)?;
+    ok(sys::vmo_write(free, 0, [8u8].as_ptr(), 1), "fill another")?;
+    ok(
+        sys::pager_supply(pager, pv, 0, 4096, free, 0),
+        "an unsealed source is supplied",
+    )?;
+    for h in [free, src, pv, ch, pager] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// DSC4: a mapping made read-only before the seal has a ceiling that allows write (nothing walks the spaces to take it off), and a protect must not raise it.
+fn an_old_read_only_mapping_cannot_be_raised_after_the_seal() -> Outcome {
+    let me = me()?;
+    let v = vmo(2)?;
+    let at = map_anywhere(
+        me,
+        v,
+        0x2000,
+        PF_R,
+        "a read-only mapping, with a writable ceiling",
+    )?;
+    ok(
+        sys::process_protect(me, at, 0x2000, PF_R | PF_W),
+        "before the seal the ceiling allows it",
+    )?;
+    ok(
+        sys::process_protect(me, at, 0x2000, PF_R),
+        "and back to read-only",
+    )?;
+    ok(
+        sys::vmo_seal(v, rt::abi::vmo_seals::WRITE),
+        "seal it: no writable mapping lives",
+    )?;
+    ensure_eq!(
+        st(sys::process_protect(me, at, 0x2000, PF_R | PF_W)),
+        Some(S::AccessDenied),
+        "the old mapping is not raised"
+    );
+    ensure_eq!(
+        st(sys::process_protect(me, at + 0x1000, 0x1000, PF_R | PF_W)),
+        Some(S::AccessDenied),
+        "nor a part of it"
+    );
+    // SAFETY: `at` is a readable mapping
+    let _ = unsafe { (at as *const u8).read_volatile() };
+    unmap_here(at);
+    sys::handle_close(v);
     Ok(())
 }
 
@@ -38135,7 +38355,7 @@ fn a_write_larger_than_one_grant_is_written_whole() -> Outcome {
 /// call short (the part, then the status that refused the rest comes with the next call); `write(2, ..)` returns the whole only because the library calls again. Run for a stream that writes at its own offset and for
 /// one that appends. (Watched failing with the library's `stream_write` continuation removed: the count is 128 KiB.)
 fn a_write_larger_than_one_grant_is_written_whole_when_the_server_gives_leave_in_part() -> Outcome {
-    for mode in [&b"STDERR=file:4:0"[..], b"STDERR=file:12:0"] {
+    for append in [false, true] {
         let n = 1280 * 1024u64;
         let part = 128 * 1024u64;
         let (_p, _root, bi) = start_memfsd()?;
@@ -38153,7 +38373,7 @@ fn a_write_larger_than_one_grant_is_written_whole_when_the_server_gives_leave_in
             "file_create",
         )?
         .a1 as u64;
-        let flags = if mode == b"STDERR=file:12:0" {
+        let flags = if append {
             rt::abi::stream::WRITE | rt::abi::stream::APPEND
         } else {
             rt::abi::stream::WRITE
@@ -38168,20 +38388,39 @@ fn a_write_larger_than_one_grant_is_written_whole_when_the_server_gives_leave_in
             offset: off,
             len,
         };
+        // (DSC2: descriptor 1 is the socket, 2 the file whose stream the suite serves, both by a bundle)
+        let mut w = fdbundle::Writer::new();
+        w.description(
+            0,
+            &[1],
+            &fdbundle::Body::Pipe {
+                way: fdbundle::Way::Duplex,
+            },
+            &[out_theirs],
+        )
+        .map_err(|_| msg_at(line!()))?;
+        let mut fl = fdbundle::flags::FILE_WRITE;
+        if append {
+            fl |= fdbundle::flags::FILE_APPEND;
+        }
+        w.description(
+            fl,
+            &[2],
+            &fdbundle::Body::File { off: 0, path: None },
+            &[dummy.a1 as u64, client],
+        )
+        .map_err(|_| msg_at(line!()))?;
+        let bundle = bundle_channel(w)?;
         let s = Startup::with(
             &[b"ctest", b"bigwrite2"],
-            &[mode],
             &[],
-            &[
-                (Role::Stdout, 0),
-                (Role::Stderr, 1),
-                (Role::StderrStream, 2),
-            ],
+            &[],
+            &[(Role::Descriptors, 0)],
         )
         .unwrap();
         let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
         let child = image
-            .spawn(&bytes, &[out_theirs, dummy.a1 as u64, client])
+            .spawn(&bytes, &[bundle])
             .map(track)
             .map_err(|_| msg_at(line!()))?;
         // (the first request: the whole write; the answer: the first 128 KiB only)
@@ -38570,7 +38809,37 @@ fn a_boot_image_file_is_streamed_without_a_copy() -> Outcome {
     Ok(())
 }
 
-/// STR9 (ticket item 8): a C program started with standard streams that are files of memfsd gets the stream beside each connection (`Role::StdinStream` and the others): it
+/// A bundle of descriptors (DSC2) for a program a test starts itself: the records `w` holds written into a channel with room for them, whose other end is
+/// the result (the writer's end is closed: the bundle is whole, as a C starter leaves it). The handles `w` names are the bundle's now.
+fn bundle_channel(w: fdbundle::Writer) -> Result<u64, Detail> {
+    bundle_of(w.finish().map_err(|_| msg_at(line!()))?)
+}
+
+/// [`bundle_channel`] for messages already written (a test that damages them first).
+fn bundle_of(msgs: Vec<fdbundle::Message>) -> Result<u64, Detail> {
+    let c = sys::channel_create();
+    ensure_eq!(c.status, 0, "the bundle's channel");
+    let (ours, theirs) = (c.a1 as u64, c.a2 as u64);
+    ensure_eq!(
+        sys::channel_set_capacity(theirs, 1 << 20).status,
+        0,
+        "room for the bundle"
+    );
+    for m in &msgs {
+        let r = sys::channel_write(
+            ours,
+            m.bytes.as_ptr(),
+            m.bytes.len(),
+            m.handles.as_ptr(),
+            m.handles.len(),
+        );
+        ensure_eq!(r.status, 0, "a message of the bundle");
+    }
+    sys::handle_close(ours);
+    Ok(theirs)
+}
+
+/// STR9 (ticket item 8): a C program started with standard streams that are files of memfsd gets its streams as records of the descriptor bundle: it
 /// reads its stdin from the stream's offset, its `write(1, ..)` and `printf` land in the file in order, an `lseek(1, 0, SEEK_CUR)` says the stream's offset, and stderr is a file too.
 fn a_c_program_uses_the_streams_of_its_standard_files() -> Outcome {
     let (_p, mut root, bi) = start_memfsd()?;
@@ -38603,31 +38872,42 @@ fn a_c_program_uses_the_streams_of_its_standard_files() -> Outcome {
         offset: off,
         len,
     };
+    // (DSC2: the files are the program's descriptors 0, 1 and 2 by a bundle, one record each: the connection and the stream beside it)
+    let mut w = fdbundle::Writer::new();
+    for (n, (ch, stream, readable, writable)) in [
+        (input.ch, input.stream, true, false),
+        (out.ch, out.stream, false, true),
+        (err.ch, err.stream, false, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut flags = 0;
+        if readable {
+            flags |= fdbundle::flags::FILE_READ;
+        }
+        if writable {
+            flags |= fdbundle::flags::FILE_WRITE;
+        }
+        w.description(
+            flags,
+            &[n as u32],
+            &fdbundle::Body::File { off: 0, path: None },
+            &[ch, stream],
+        )
+        .map_err(|_| msg_at(line!()))?;
+    }
+    let bundle = bundle_channel(w)?;
     let s = Startup::with(
         &[b"ctest", b"stdstreams"],
-        &[b"STDIN=file:2:0", b"STDOUT=file:4:0", b"STDERR=file:4:0"],
         &[],
-        &[
-            (Role::Stdin, 0),
-            (Role::StdinStream, 1),
-            (Role::Stdout, 2),
-            (Role::StdoutStream, 3),
-            (Role::Stderr, 4),
-            (Role::StderrStream, 5),
-        ],
+        &[],
+        &[(Role::Descriptors, 0)],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-    let (ich, ist, och, ost, ech, est) = (
-        input.ch,
-        input.stream,
-        out.ch,
-        out.stream,
-        err.ch,
-        err.stream,
-    );
     let child = image
-        .spawn(&bytes, &[ich, ist, och, ost, ech, est])
+        .spawn(&bytes, &[bundle])
         .map(track)
         .map_err(|_| msg_at(line!()))?;
     wait_ended(child, 30_000)?;
@@ -61174,7 +61454,7 @@ fn serve_spawns(
                 ensure_eq!(
                     r.a2,
                     head.handle_count(),
-                    "three streams, their streams of files and the strings"
+                    "three streams, the bundle and the strings"
                 );
                 split = true;
                 let vmo = hs[head.handle_count() - 1];
@@ -61214,20 +61494,13 @@ fn serve_spawns(
         ensure_eq!(
             r.a2,
             nhs + usize::from(split),
-            "three streams and the streams of files"
+            "three streams and the bundle"
         );
         let mut roles = vec![(Role::Stdin, 0), (Role::Stdout, 1), (Role::Stderr, 2)];
-        // (the streams of the standard streams that are files follow the three, in the order of their bits, as the shell hands them on)
-        let mut next = proto::spawn::HANDLES as u32;
-        for (bit, role) in [
-            (proto::spawn::FLAG_STDIN_STREAM, Role::StdinStream),
-            (proto::spawn::FLAG_STDOUT_STREAM, Role::StdoutStream),
-            (proto::spawn::FLAG_STDERR_STREAM, Role::StderrStream),
-        ] {
-            if req.streams & bit != 0 {
-                roles.push((role, next));
-                next += 1;
-            }
+        let next = proto::spawn::HANDLES as u32;
+        // (the bundle of descriptors follows the three, then the strings: passed on unread, DSC2)
+        if req.bundle {
+            roles.push((Role::Descriptors, next));
         }
         let s = startup_of_vecs(
             req.args.clone().map(|a| a.to_vec()).collect(),
@@ -62776,6 +63049,30 @@ fn ctest_case_with(
     ipc_bytes: Option<u64>,
     spawns: bool,
 ) -> Result<i64, Detail> {
+    Ok(ctest_case_out(args, extra_pages, ipc_bytes, spawns, false)?.0)
+}
+
+/// [`ctest_case_with`], and with `capture` the program's standard output too (what it and the programs it started printed, read when they have all ended).
+fn ctest_case_out(
+    args: &[&[u8]],
+    extra_pages: u64,
+    ipc_bytes: Option<u64>,
+    spawns: bool,
+    capture: bool,
+) -> Result<(i64, Vec<u8>), Detail> {
+    ctest_case_bundle(args, extra_pages, ipc_bytes, spawns, capture, None)
+}
+
+/// [`ctest_case_out`], and a descriptor bundle (DSC2) for the program to start with: the end of a channel [`bundle_channel`] made, whose handles are the program's from then on (the
+/// role `Descriptors`, as a shell passes one on).
+fn ctest_case_bundle(
+    args: &[&[u8]],
+    extra_pages: u64,
+    ipc_bytes: Option<u64>,
+    spawns: bool,
+    capture: bool,
+    bundle: Option<u64>,
+) -> Result<(i64, Vec<u8>), Detail> {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
     let image = rt::spawn::ImageRef {
@@ -62806,32 +63103,61 @@ fn ctest_case_with(
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
     let (spawn_mine, spawn_theirs) = channel()?;
-    let roles: &[(Role, u32)] = if spawns {
-        &[(Role::ServiceSpawn, 3)]
-    } else {
-        &[]
-    };
-    let s = Startup::with(args, &[], &[(b"/", 0), (b".", 1), (b"/tmp", 2)], roles).unwrap();
+    ensure!(spawns || !capture, "capture needs the spawn service");
+    let (out_mine, out_theirs) = socket()?;
+    let mut give = vec![slash.ch, dot.ch, tmp.ch];
+    let mut roles: Vec<(Role, u32)> = Vec::new();
+    if spawns {
+        roles.push((Role::ServiceSpawn, give.len() as u32));
+        give.push(spawn_theirs);
+    }
+    if capture {
+        roles.push((Role::Stdout, give.len() as u32));
+        give.push(out_theirs);
+    }
+    if let Some(b) = bundle {
+        roles.push((Role::Descriptors, give.len() as u32));
+        give.push(b);
+    }
+    let s = Startup::with(args, &[], &[(b"/", 0), (b".", 1), (b"/tmp", 2)], &roles).unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-    let give = [slash.ch, dot.ch, tmp.ch, spawn_theirs];
-    let p = image
-        .spawn_in(&bytes, &give[..if spawns { 4 } else { 3 }], j)
-        .map_err(|e| {
-            let mut d = Detail::new();
-            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
-            d
-        })?;
+    let p = image.spawn_in(&bytes, &give, j).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+        d
+    })?;
     if !spawns {
         sys::handle_close(spawn_theirs);
+    }
+    if !capture {
+        sys::handle_close(out_theirs);
     }
     if spawns {
         // (the started programs are `ctest` again, in the program's own job: they end with it)
         serve_spawns(spawn_mine, image, j, None)?;
     }
     sys::handle_close(spawn_mine);
-    wait_ended(p, 60_000)?;
+    if let Err(e) = wait_ended(p, 60_000) {
+        if !capture {
+            return Err(e);
+        }
+        // (end the program, so that what it printed can be read to its end, and say it)
+        sys::process_kill(p, 0);
+        let said = read_to_end(out_mine).unwrap_or_default();
+        return Err(detail(&format!(
+            "{}; the program had printed {:?}",
+            String::from_utf8_lossy(e.as_bytes()),
+            String::from_utf8_lossy(&said)
+        )));
+    }
     let code = sys::process_exit_code(p).a1 as i64;
     sys::handle_close(p);
+    let printed = if capture {
+        read_to_end(out_mine)?
+    } else {
+        Vec::new()
+    };
+    sys::handle_close(out_mine);
     // (a child that was left behind is ended with its parent: the job is empty, and every charge is back)
     job_settled(j, R::Processes, 0)?;
     job_is(j, R::Threads, 0)?;
@@ -62850,7 +63176,7 @@ fn ctest_case_with(
         code != 99,
         "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
     );
-    Ok(code)
+    Ok((code, printed))
 }
 
 /// S11-FORK: a child sees the parent's memory as it was at the call (data, heap, stack, a private mapping), writes it privately, and neither sees the
@@ -62944,6 +63270,490 @@ fn a_spawned_childs_output_continues_the_parents_offset() -> Outcome {
         0,
         "ctest fork spawnoffset exits 0 (3: the descriptors could not be moved, 4: the start was refused, 5: the child failed, 6: its bytes did not move our offset, 8: the file is not abc, def, ghi in turn)"
     );
+    Ok(())
+}
+
+/// DSC1: `ctest cloexec flags /tmp` (`libc/tests/c/cloexec.c`): every call that makes a descriptor (`open`, `openat`, `fopen`, `fdopen`, `mkostemp`, `pipe2`, `dup`, `dup2`,
+/// `dup3`, `F_DUPFD`, `F_DUPFD_CLOEXEC`, `socketpair`, `eventfd`, `timerfd_create`, `signalfd`, `epoll_create1`, `popen`) sets or clears the bit as asked, read back with
+/// `F_GETFD`; its transcript is a Linux host's (`cloexec.expected`; `scripts/posix_tests.py --cloexec-c`). `popen` starts `busybox hush -c true`, which this suite serves
+/// with `ctest` again (it answers `busybox` with 0). The sockets' flags are `ctest sockets`'.
+fn a_c_program_sets_close_on_exec_on_every_call_that_makes_a_descriptor() -> Outcome {
+    // (with a standard output: a program started with none has descriptor 1 free, and the first descriptor it opens is where its `printf` then goes: a pipe's end
+    // whose other end is closed gives it SIGPIPE, which ended it with -2013 in the one-hart boot. Its FAIL lines are read here, too)
+    let (code, out) = ctest_case_out(
+        &[b"ctest", b"cloexec", b"flags", b"/tmp"],
+        u64::MAX,
+        None,
+        true,
+        true,
+    )?;
+    if code != 0 {
+        let fails: Vec<&str> = core::str::from_utf8(&out)
+            .unwrap_or("")
+            .lines()
+            .filter(|l| l.starts_with("FAIL"))
+            .collect();
+        return Err(detail(&format!(
+            "ctest cloexec flags exits 0: got {code}; {fails:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// DSC1: an `exec` that waits for its program has let go of its own descriptors (`ctest cloexec exec`): a `fork` child execs a program that writes, closes its output and
+/// waits for a byte; the parent's read of the pipe ends (it hangs while the waiting child holds a copy, and the program's own 20-second bound ends the test), so does the far
+/// end of a socketpair the child held and did not close, the program ends 0 when told, a `vfork` child's `exec` lets go of nothing of its parent's, and a standard stream
+/// marked close-on-exec is not passed to a started program (the pipe's reader hears the end at once). The exit status names the step that failed (3: the 20-second bound; 10 to 19: the
+/// `fork` case, 40 to 49 the same after a `vfork`; 60 and up: the standard stream).
+fn a_reader_sees_the_end_when_an_exec_ed_writer_exits() -> Outcome {
+    let code = ctest_case_with(
+        &[b"ctest", b"cloexec", b"exec", b"/tmp"],
+        u64::MAX,
+        None,
+        true,
+    )?;
+    ensure_eq!(code, 0, "ctest cloexec exec exits 0 (see cloexec.c)");
+    Ok(())
+}
+
+/// DSC1: an `exec` that is refused (`ENOENT` for a program that is not there, `E2BIG` for an argument of 128 KiB) changes nothing: every descriptor of every kind is open as it
+/// was, with its bit, and still works (`ctest cloexec failed`).
+fn a_failed_exec_keeps_every_descriptor() -> Outcome {
+    let code = ctest_case_with(
+        &[b"ctest", b"cloexec", b"failed", b"/tmp"],
+        u64::MAX,
+        None,
+        true,
+    )?;
+    ensure_eq!(code, 0, "ctest cloexec failed exits 0 (see cloexec.c)");
+    Ok(())
+}
+
+/// DSC5: `ctest pidfd run` (`libc/tests/c/pidfd.c`): `pidfd_open` of a child (close-on-exec, readable when the child has ended, still readable when it is reaped), `waitid` with P_PID, P_ALL and
+/// P_PIDFD, `WNOWAIT`, `WNOHANG`, `WSTOPPED` and `WCONTINUED`, a signal through the pidfd, `PIDFD_NONBLOCK`, the same through `syscall()`, and the refusals. The transcript is a Linux host's
+/// (`pidfd.expected`, `scripts/posix_tests.py --pidfd-c`).
+fn a_c_program_uses_pidfd_and_waitid_as_linux_does() -> Outcome {
+    const WANT: &str = include_str!("../../../libc/tests/c/pidfd.expected");
+    children_run(&[b"ctest", b"pidfd", b"run"], u64::MAX, WANT, 0)
+}
+
+/// DSC5: a pidfd in an epoll set hears the end of its child: not readable while the child runs, readable at its end (the registration's data comes back), level-triggered while the child
+/// waits to be reaped, and still readable after the reap (`ctest pidfd epoll`; the exit status names the step that failed: 14 the set was ready too soon, 16 it heard nothing).
+fn an_epoll_set_hears_a_child_end_through_its_pidfd() -> Outcome {
+    let code = ctest_case_in(&[b"ctest", b"pidfd", b"epoll"], u64::MAX, None)?;
+    ensure_eq!(code, 0, "ctest pidfd epoll exits 0 (see pidfd.c)");
+    Ok(())
+}
+
+/// DSC5: a pidfd crosses the bundle (`ctest pidfd spawn`): the started program holds its parent's pidfd of a child that is not its own, sees it not ready while the child waits and ready when the
+/// child has ended, signals it with signal 0, and gets `ECHILD` from `waitid(P_PIDFD)`; the parent's own `waitid` still finds the child and reaps it afterwards.
+fn a_pidfd_passed_to_a_started_program_works_there() -> Outcome {
+    started_run(
+        &[b"ctest", b"pidfd", b"spawn"],
+        u64::MAX,
+        "",
+        1,
+        b"bin/ctest",
+    )
+}
+
+/// DSC5: `ctest memfd run` (`libc/tests/c/memfd.c`): `memfd_create` and its flags, reading, writing and `ftruncate`, shared and private mappings, the four seals and what each refuses (`EPERM`, and
+/// `EBUSY` for `F_SEAL_WRITE` with a writable shared mapping alive). The transcript is a Linux host's (`memfd.expected`, `scripts/posix_tests.py --memfd-c`).
+fn a_c_program_uses_memfd_and_its_seals_as_linux_does() -> Outcome {
+    const WANT: &str = include_str!("../../../libc/tests/c/memfd.expected");
+    children_run(&[b"ctest", b"memfd", b"run"], u64::MAX, WANT, 0)
+}
+
+/// DSC5: a memfd sealed against change and passed to a started program binds both: the parent keeps a handle that could write, and its write, its truncate and its shared writable mapping are
+/// `EPERM`; the child's are too, and it reads the bytes that were sealed (`ctest memfd sealed`: 11 to 18 the parent's steps, 20 and up the child's, plus 20).
+fn a_sealed_memfd_passed_to_a_child_cannot_be_changed_by_the_parent() -> Outcome {
+    started_run(
+        &[b"ctest", b"memfd", b"sealed"],
+        u64::MAX,
+        "",
+        1,
+        b"bin/ctest",
+    )
+}
+
+/// DSC5, OD454: a memfd whose memory another job maps is not shrunk under it. The suite makes the memory (a resizable VMO of three pages of a pattern, charged to the suite's own job, with a
+/// stream) and hands it to `ctest memfd busy` as descriptor 3 in a bundle: the program, in a job of its own, maps it, and its `ftruncate` to one page is `EBUSY` with every byte still there, through the
+/// mapping and through `pread`; a growth is not refused, what nobody maps can be cut, and once it is unmapped the shrink works (the program checks each, 2 to 12 name the step). Linux cuts a memfd that is not
+/// sealed (`libc/include/sys/mman.h` says so). The suite then reads the first page, which is all that is left, from the memory it kept a handle of.
+fn a_memfd_mapped_by_another_job_is_not_shrunk() -> Outcome {
+    const PAGE: usize = 4096;
+    let v = sys::vmo_create_bytes(3 * PAGE as u64, 0, rt::abi::vmo_flags::RESIZABLE);
+    ensure_eq!(v.status, 0, "the memory of the memfd");
+    let vmo = v.a1 as u64;
+    let pattern: Vec<u8> = (0..3 * PAGE).map(|i| ((i * 7 + 1) & 0xff) as u8).collect();
+    ensure_eq!(
+        sys::vmo_write_all(vmo, 0, &pattern),
+        0,
+        "the pattern is written"
+    );
+    let s = sys::stream_create(vmo, rt::abi::stream::READ | rt::abi::stream::WRITE, 0, 0);
+    ensure_eq!(s.status, 0, "the memfd's stream");
+    let given = sys::handle_duplicate(vmo, rt::abi::rights::Rights::SAME.0);
+    ensure_eq!(given.status, 0, "a handle of the memory for the program");
+    let mut w = fdbundle::Writer::new();
+    w.description(
+        0,
+        &[3],
+        &fdbundle::Body::Memfd,
+        &[given.a1 as u64, s.a1 as u64],
+    )
+    .map_err(|_| msg_at(line!()))?;
+    let b = bundle_channel(w)?;
+    let code = ctest_case_bundle(
+        &[b"ctest", b"memfd", b"busy"],
+        u64::MAX,
+        None,
+        false,
+        false,
+        Some(b),
+    )?
+    .0;
+    ensure_eq!(
+        code,
+        0,
+        "ctest memfd busy exits 0 (2: the size, 3: the mapping, 4: the shrink was not EBUSY, 5: it changed the size, 6 and 9: a byte changed, 7 and 8: a growth or a cut of what nobody maps, 10 and 11: after the unmap)"
+    );
+    let mut first = vec![0u8; PAGE];
+    ensure_eq!(
+        sys::vmo_read_all(vmo, 0, &mut first),
+        0,
+        "the first page is read"
+    );
+    ensure!(
+        first[..] == pattern[..PAGE],
+        "the page that is left is the pattern"
+    );
+    sys::handle_close(vmo);
+    Ok(())
+}
+
+/// DSC2: `ctest inherit run /tmp` and `ctest inherit actions /tmp` (`libc/tests/c/inherit.c`): a parent opens one of each kind at scattered numbers (a file with its offset, a pipe's two ends and a
+/// dup of one, a socketpair, an eventfd, a timerfd, a signalfd, an epoll set with a registration, a close-on-exec descriptor, the working directory, 5,000 numbers in all) and starts itself with
+/// `posix_spawn`; the child uses each (a write into the pipe comes out of the reader, the eventfd's counter is the parent's and what the child adds is the parent's after, the file's offset moves
+/// with the child's reads, the epoll set reports its pipe, the close-on-exec descriptor is not there, a relative name opens in the directory). The second case is the file actions: `addopen`,
+/// `adddup2` from a close-on-exec descriptor and onto itself, `addclose`, `addchdir_np`, in order; one that fails fails the call with its errno, nothing is started and the caller is as it was. The
+/// suite serves the starts as the shell does, passing the bundle on unread. The transcripts are a Linux host's (`inherit.expected`, `inherit_actions.expected`; `scripts/posix_tests.py --inherit-c`).
+fn a_started_program_uses_every_descriptor_it_inherits() -> Outcome {
+    for (mode, want) in [
+        (
+            &b"run"[..],
+            include_str!("../../../libc/tests/c/inherit.expected"),
+        ),
+        (
+            b"actions",
+            include_str!("../../../libc/tests/c/inherit_actions.expected"),
+        ),
+    ] {
+        let (code, out) = ctest_case_out(
+            &[b"ctest", b"inherit", mode, b"/tmp"],
+            u64::MAX,
+            None,
+            true,
+            true,
+        )?;
+        let text = String::from_utf8_lossy(&out).into_owned();
+        // (the transcript is a Linux host's; a line of the host's that is not here, and one here that is not the host's, are told first)
+        let missing: Vec<&str> = want
+            .lines()
+            .filter(|l| !text.lines().any(|t| t == *l))
+            .collect();
+        let extra: Vec<&str> = text
+            .lines()
+            .filter(|t| !want.lines().any(|l| l == *t))
+            .collect();
+        ensure!(
+            missing.is_empty() && extra.is_empty(),
+            "ctest inherit {} printed what the host does not: missing {:?}, extra {:?}",
+            String::from_utf8_lossy(mode),
+            missing.iter().take(3).collect::<Vec<_>>(),
+            extra.iter().take(3).collect::<Vec<_>>()
+        );
+        ensure_eq!(text, want, "the transcript, line for line");
+        ensure_eq!(code, 0, "ctest inherit exits 0 (see inherit.c)");
+    }
+    Ok(())
+}
+
+/// DSC3: `ctest shareflags run` (`libc/tests/c/shareflags.c`): `O_NONBLOCK` and the read half's `shutdown` belong to the open description and are shared by every process that holds it. A child
+/// of `fork` and a program started by `posix_spawn` (which gets the description through the bundle) set and clear `O_NONBLOCK` on a pipe, an eventfd and a socketpair and the parent sees it
+/// (`F_GETFL`, and `EAGAIN` from a read); a child's `shutdown(SHUT_RD)` ends the parent's blocked read with 0; a pipe read that finds bytes makes one system call. The transcript is a Linux
+/// host's (`shareflags.expected`; `scripts/posix_tests.py --shareflags-c`).
+fn a_c_program_shares_status_flags_between_processes() -> Outcome {
+    let want = include_str!("../../../libc/tests/c/shareflags.expected");
+    let (code, out) = ctest_case_out(
+        &[b"ctest", b"shareflags", b"run"],
+        u64::MAX,
+        None,
+        true,
+        true,
+    )?;
+    let text = String::from_utf8_lossy(&out).into_owned();
+    ensure_eq!(text, want, "the transcript, line for line");
+    ensure_eq!(code, 0, "ctest shareflags exits 0 (see shareflags.c)");
+    Ok(())
+}
+
+/// DSC2: a start refused after the bundle's handles were made leaves none of them behind. `ctest inherit nomem /tmp` has 901 file descriptions and a pipe, in a job whose IPC quota
+/// cannot hold the bundle's queue (`channel_set_capacity` charges nothing; the refusal comes from `channel_write` once the bytes already queued pass the quota, so the
+/// pipe, made first, is in a message that was queued): `posix_spawn` is refused with ENOMEM, and the pipe's reader hears the end once the program closes its writer, which a leaked duplicate of the writer
+/// (made for the bundle) would prevent.
+fn a_start_refused_for_the_bundle_leaks_no_handle() -> Outcome {
+    let (code, out) = ctest_case_out(
+        &[b"ctest", b"inherit", b"nomem", b"/tmp"],
+        u64::MAX,
+        Some(NOMEM_IPC),
+        true,
+        true,
+    )?;
+    let text = String::from_utf8_lossy(&out).into_owned();
+    ensure_eq!(
+        text,
+        "ok: a pipe\nok: a file\nok: 900 more descriptions of it\nok: the start is refused with ENOMEM\nok: and no duplicate of the pipe's writer is left\nok: the descriptors still work\n",
+        "what ctest inherit nomem printed"
+    );
+    ensure_eq!(code, 0, "ctest inherit nomem exits 0");
+    Ok(())
+}
+
+/// The job's IPC-bytes quota of `a_start_refused_for_the_bundle_leaks_no_handle`.
+const NOMEM_IPC: u64 = 60_000;
+
+/// DSC2: hostile bundles against the real library. A bundle with a record that has an eventfd's handle where its counter's VMO belongs (refused: both its handles closed), a record
+/// that names a number an earlier record has (refused whole), an alias of a number nobody holds, a good record at 41 and one at 60, and the terminal at 1: the program has exactly
+/// 1, 41 and 60, and the peers of the refused records' handles hear the end (their handles were closed) while the peer of the accepted one does not.
+fn a_hostile_bundle_costs_the_program_only_the_records_it_refuses() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let (out_mine, out_theirs) = socket()?;
+    let (k41, p41) = socket()?;
+    let (k60, p60) = socket()?;
+    let (k_ev, p_ev) = socket()?;
+    let (k_dup, p_dup) = socket()?;
+    let ev = ok(sys::event_create(), "an event")?.a1 as u64;
+    let duplex = fdbundle::Body::Pipe {
+        way: fdbundle::Way::Duplex,
+    };
+    let mut w = fdbundle::Writer::new();
+    let put = |w: &mut fdbundle::Writer, fl: u32, nums: &[u32], b: &fdbundle::Body, hs: &[u64]| {
+        w.description(fl, nums, b, hs).map_err(|_| msg_at(line!()))
+    };
+    put(&mut w, 0, &[1], &duplex, &[out_theirs])?;
+    put(&mut w, 0, &[41], &duplex, &[p41])?;
+    // an eventfd whose counter is a socket
+    put(&mut w, 0, &[40], &fdbundle::Body::Event, &[ev, p_ev])?;
+    // a number that is 41's again, with another handle, and a number of its own beside it
+    put(&mut w, 0, &[42, 41], &duplex, &[p_dup])?;
+    put(&mut w, 0, &[60], &duplex, &[p60])?;
+    let mut msgs = w.finish().map_err(|_| msg_at(line!()))?;
+    // an alias of what nobody holds (the writer does not make one: appended by hand to the last message, kind 8, no handles, number 50, `of` 777)
+    {
+        let m = msgs.last_mut().ok_or_else(|| msg_at(line!()))?;
+        let count = u32::from_le_bytes([m.bytes[4], m.bytes[5], m.bytes[6], m.bytes[7]]) + 1;
+        m.bytes[4..8].copy_from_slice(&count.to_le_bytes());
+        m.bytes.extend_from_slice(&8u16.to_le_bytes());
+        m.bytes.extend_from_slice(&0u16.to_le_bytes());
+        m.bytes.extend_from_slice(&8u32.to_le_bytes());
+        m.bytes.extend_from_slice(&0u32.to_le_bytes());
+        m.bytes.extend_from_slice(&1u32.to_le_bytes());
+        m.bytes.extend_from_slice(&50u32.to_le_bytes());
+        m.bytes.extend_from_slice(&777u32.to_le_bytes());
+    }
+    let bundle = bundle_of(msgs)?;
+    let s = Startup::with(
+        &[b"ctest", b"inherit", b"report"],
+        &[],
+        &[],
+        &[(Role::Descriptors, 0)],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let child = image
+        .spawn(&bytes, &[bundle])
+        .map(track)
+        .map_err(|_| msg_at(line!()))?;
+    wait_signal(
+        out_mine,
+        sig::READABLE,
+        10_000,
+        "the program printed its descriptors",
+    )?;
+    let mut buf = [0u8; 256];
+    let r = sys::socket_read(out_mine, buf.as_mut_ptr(), buf.len());
+    ensure_eq!(r.status, 0, "read what it printed");
+    ensure_eq!(
+        core::str::from_utf8(&buf[..r.a1]).unwrap_or("?"),
+        "open: 1 41 60\n",
+        "the descriptors that came"
+    );
+    for (peer, what) in [
+        (k_ev, "the refused eventfd's handle"),
+        (k_dup, "the refused duplicate's handle"),
+    ] {
+        wait_signal(peer, sig::PEER_CLOSED, 5000, what)?;
+    }
+    ensure_eq!(
+        st(sys::object_wait(
+            k41,
+            sig::PEER_CLOSED,
+            sys::clock_get() + 20
+        )),
+        Some(S::TimedOut),
+        "the accepted record's handle is held"
+    );
+    // let it end
+    ensure_eq!(
+        sys::socket_write(k60, b"x".as_ptr(), 1).status,
+        0,
+        "tell it to end"
+    );
+    wait_ended(child, 10_000)?;
+    ensure_eq!(sys::process_exit_code(child).a1 as i64, 0, "it ended 0");
+    sys::handle_close(child);
+    for h in [out_mine, k41, k60, k_ev, k_dup] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// A bundle (DSC2) of `count` records, each a duplex stream whose other end is returned: (the bundle's end for a program, the ends we keep).
+fn sockets_bundle(count: u32) -> Result<(u64, Vec<u64>), Detail> {
+    let mut w = fdbundle::Writer::new();
+    let mut keep = Vec::new();
+    for n in 0..count {
+        let (mine, theirs) = socket()?;
+        w.description(
+            0,
+            &[n + 3],
+            &fdbundle::Body::Pipe {
+                way: fdbundle::Way::Duplex,
+            },
+            &[theirs],
+        )
+        .map_err(|_| msg_at(line!()))?;
+        keep.push(mine);
+    }
+    Ok((bundle_channel(w)?, keep))
+}
+
+/// DSC2: the launcher passes the bundle on and never reads it. A bundle of three records waits in a channel's queue (our own handle to the same end watches it), the launcher
+/// starts `hello` with that end as one more handle of the startup message, `hello` runs and ends; the queue still holds its one message, so nobody read it, and the records' handles are
+/// in it until the last handle of the end goes, when the other ends we kept hear the end.
+fn a_launcher_never_reads_a_bundle() -> Outcome {
+    let (_lp, ch, bi) = start_launcher()?;
+    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let (bundle, keep) = sockets_bundle(3)?;
+    let watch = ok(
+        sys::handle_duplicate(bundle, Rights::SAME.0),
+        "a second handle of the bundle's end",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        sys::channel_record(watch)
+            .map_err(|r| detail_of("CHANNEL", r))?
+            .queued_messages,
+        1,
+        "the bundle waits in the queue"
+    );
+    let (in_w, in_r) = socket()?;
+    let (out_r, out_w) = socket()?;
+    let s = Startup::with(
+        &[b"hello"],
+        &[],
+        &[],
+        &[(Role::Stdin, 0), (Role::Stdout, 1), (Role::Descriptors, 2)],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let (status, proc) = ask_launcher(ch, bi, 1, off, len, &bytes, &[in_r, out_w, bundle])?;
+    ensure_eq!(status, 0, "spawn status");
+    let proc = proc.ok_or_else(|| msg_at(line!()))?;
+    sys::handle_close(in_w);
+    read_to_end(out_r)?;
+    wait_ended(proc, 2000)?;
+    ensure_eq!(
+        sys::channel_record(watch)
+            .map_err(|r| detail_of("CHANNEL", r))?
+            .queued_messages,
+        1,
+        "the launcher and the program ran and ended, and the message is still there: nobody read it"
+    );
+    // the records' handles are the queue's: they are let go with the last handle of the end
+    for &k in &keep {
+        ensure_eq!(
+            st(sys::object_wait(k, sig::PEER_CLOSED, sys::clock_get() + 20)),
+            Some(S::TimedOut),
+            "a record's handle is still held by the queue"
+        );
+    }
+    sys::handle_close(watch);
+    for k in keep {
+        wait_signal(
+            k,
+            sig::PEER_CLOSED,
+            5000,
+            "the last handle of the end is gone and the records' handles with it",
+        )?;
+        sys::handle_close(k);
+    }
+    Ok(())
+}
+
+/// DSC2: a program that ends before it reads its bundle leaks nothing: the handles of the records in the channel's queue go with the program's end of it (the other ends we kept hear the end,
+/// the job holds no process, thread or page after), for a bundle of three records and for one of 600 (three messages).
+fn a_program_that_dies_before_reading_its_bundle_leaks_nothing() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    for count in [3u32, 600] {
+        let (bundle, keep) = sockets_bundle(count)?;
+        let root = root_job()?;
+        let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+        sys::handle_close(root);
+        let (in_w, in_r) = socket()?;
+        let s = Startup::with(
+            &[b"hello"],
+            &[],
+            &[],
+            &[(Role::Stdin, 0), (Role::Descriptors, 1)],
+        )
+        .unwrap();
+        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+        let child = image
+            .spawn_in(&bytes, &[in_r, bundle], j)
+            .map(track)
+            .map_err(|_| msg_at(line!()))?;
+        // (the program ends at once, never having looked at the bundle: it has no standard output to say anything on)
+        sys::handle_close(in_w);
+        wait_ended(child, 5000)?;
+        sys::handle_close(child);
+        for k in keep {
+            wait_signal(
+                k,
+                sig::PEER_CLOSED,
+                5000,
+                "the handle of a record nobody read is let go with the dead program's end of the channel",
+            )?;
+            sys::handle_close(k);
+        }
+        job_settled(j, R::Processes, 0)?;
+        job_is(j, R::Threads, 0)?;
+        job_is(j, R::Pages, 0)?;
+        sys::handle_close(j);
+    }
     Ok(())
 }
 
@@ -72042,6 +72852,66 @@ pub fn app_main() -> i32 {
             a_plain_vmo_from_a_file_server_is_refused,
         ),
         (
+            "a_c_program_sets_close_on_exec_on_every_call_that_makes_a_descriptor",
+            a_c_program_sets_close_on_exec_on_every_call_that_makes_a_descriptor,
+        ),
+        (
+            "a_reader_sees_the_end_when_an_exec_ed_writer_exits",
+            a_reader_sees_the_end_when_an_exec_ed_writer_exits,
+        ),
+        (
+            "a_failed_exec_keeps_every_descriptor",
+            a_failed_exec_keeps_every_descriptor,
+        ),
+        (
+            "a_started_program_uses_every_descriptor_it_inherits",
+            a_started_program_uses_every_descriptor_it_inherits,
+        ),
+        (
+            "a_c_program_shares_status_flags_between_processes",
+            a_c_program_shares_status_flags_between_processes,
+        ),
+        (
+            "a_c_program_uses_pidfd_and_waitid_as_linux_does",
+            a_c_program_uses_pidfd_and_waitid_as_linux_does,
+        ),
+        (
+            "an_epoll_set_hears_a_child_end_through_its_pidfd",
+            an_epoll_set_hears_a_child_end_through_its_pidfd,
+        ),
+        (
+            "a_pidfd_passed_to_a_started_program_works_there",
+            a_pidfd_passed_to_a_started_program_works_there,
+        ),
+        (
+            "a_c_program_uses_memfd_and_its_seals_as_linux_does",
+            a_c_program_uses_memfd_and_its_seals_as_linux_does,
+        ),
+        (
+            "a_sealed_memfd_passed_to_a_child_cannot_be_changed_by_the_parent",
+            a_sealed_memfd_passed_to_a_child_cannot_be_changed_by_the_parent,
+        ),
+        (
+            "a_memfd_mapped_by_another_job_is_not_shrunk",
+            a_memfd_mapped_by_another_job_is_not_shrunk,
+        ),
+        (
+            "a_launcher_never_reads_a_bundle",
+            a_launcher_never_reads_a_bundle,
+        ),
+        (
+            "a_start_refused_for_the_bundle_leaks_no_handle",
+            a_start_refused_for_the_bundle_leaks_no_handle,
+        ),
+        (
+            "a_hostile_bundle_costs_the_program_only_the_records_it_refuses",
+            a_hostile_bundle_costs_the_program_only_the_records_it_refuses,
+        ),
+        (
+            "a_program_that_dies_before_reading_its_bundle_leaks_nothing",
+            a_program_that_dies_before_reading_its_bundle_leaks_nothing,
+        ),
+        (
             "a_spawned_childs_output_continues_the_parents_offset",
             a_spawned_childs_output_continues_the_parents_offset,
         ),
@@ -72999,8 +73869,21 @@ pub fn app_main() -> i32 {
             a_job_under_the_policy_cannot_run_what_it_wrote,
         ),
         (
-            "a_sealed_child_is_charged_what_it_owns",
-            a_sealed_child_is_charged_what_it_owns,
+            "a_write_seal_is_refused_while_a_writable_mapping_lives",
+            a_write_seal_is_refused_while_a_writable_mapping_lives,
+        ),
+        (
+            "a_sealed_vmo_refuses_a_stream_write_and_a_decommit",
+            a_sealed_vmo_refuses_a_stream_write_and_a_decommit,
+        ),
+        ("seals_never_come_off", seals_never_come_off),
+        (
+            "a_sealed_vmo_is_refused_as_the_source_of_a_supply",
+            a_sealed_vmo_is_refused_as_the_source_of_a_supply,
+        ),
+        (
+            "an_old_read_only_mapping_cannot_be_raised_after_the_seal",
+            an_old_read_only_mapping_cannot_be_raised_after_the_seal,
         ),
         ("timer_fires_after_its_deadline", timer_fires_after_its_deadline),
         (

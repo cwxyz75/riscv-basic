@@ -1,0 +1,27 @@
+ok: a file to open
+ok: a pipe made close-on-exec
+ok: addopen
+ok: adddup2 of both ends
+ok: adddup2 of a copy, a copy of that, and addclose of the first
+ok: adddup2 from a close-on-exec descriptor, and onto itself
+ok: addchdir_np
+ok: a file in the new directory
+ok: addopen of a relative name, and addclose of a descriptor not open
+child ok: addopen: the file is descriptor 7
+child ok: adddup2: the pipe's writer is 9 and its reader 8 (the reader was opened close-on-exec)
+child ok: adddup2 from a close-on-exec descriptor makes one that is not
+child ok: addclose: closed after it was copied
+child ok: order: a copy of a copy
+child ok: adddup2 onto itself keeps a close-on-exec descriptor
+child ok: and one that was only close-on-exec is not passed
+child ok: addchdir_np: the working directory
+child ok: addopen after addchdir_np: a relative name is opened in the new directory
+child ok: addclose of a descriptor that was never open is no error
+ok: the program is started with the actions
+ok: and ends 0
+ok: the caller has no descriptor 7: the action's open was the program's
+ok: the caller's close-on-exec pipe is as it was
+ok: and so is its working directory
+ok: addopen of a file that is not there fails the call with ENOENT
+ok: adddup2 of a descriptor that is not open fails with EBADF
+ok: and no program was started

@@ -779,10 +779,12 @@ def sec_busybox(s):
     step_re(b"busybox time busybox echo timed\n", [b"$ busybox time busybox echo timed", b"timed", re.compile(rb"real\t\d+m [\d.]+s"), re.compile(rb"user\t\d+m [\d.]+s"), re.compile(rb"sys\t\d+m [\d.]+s")], "time runs a program")
     # a calibration in the same boot: a fixed amount of guest work (200000 lines through a pipe), so that the spawn bound below is a ratio and
     # the spread of the CI runners (3.9 to 9.8 s for the same code, T174) drops out
-    cal = step_re(b"busybox time busybox seq 200000 | busybox wc -l\n",
-                  [b"$ busybox time busybox seq 200000 | busybox wc -l", re.compile(rb"real\t\d+m [\d.]+s"), re.compile(rb"user\t\d+m [\d.]+s"), re.compile(rb"sys\t\d+m [\d.]+s"), b"200000"],
-                  "the calibration")
-    m = re.fullmatch(rb"real\t(\d+)m ([\d.]+)s", cal[1])
+    # (the order of the count and of `time`'s three lines is not fixed: `time` makes its standard error its standard output (`dup2`), which lets go of the
+    # pipe's write end before it prints, as on any system, so `wc` may see the end, and print, first)
+    cal = expect_unordered_re(s, b"busybox time busybox seq 200000 | busybox wc -l\n", b"$ busybox time busybox seq 200000 | busybox wc -l",
+                              [re.compile(rb"real\t\d+m [\d.]+s"), re.compile(rb"user\t\d+m [\d.]+s"), re.compile(rb"sys\t\d+m [\d.]+s"), b"200000"],
+                              "the calibration")
+    m = re.fullmatch(rb"real\t(\d+)m ([\d.]+)s", cal[0])
     cal_secs = max(int(m.group(1)) * 60 + float(m.group(2)), 0.05)
     # the spawn rate: 100 programs started one after another by xargs (a `vfork`, a request to the shell, a launch, a wait each)
     got = step_re(b"busybox seq 100 | busybox time busybox xargs -n 1 busybox true\n",
@@ -1173,6 +1175,30 @@ def expect_re(s, send, want, what):
         if not ok:
             fail(s, f"{what}: expected {getattr(w, 'pattern', w)!r}, got {got!r}")
         out.append(got)
+    return out
+
+
+def expect_unordered_re(s, send, echo, want, what):
+    """Like `expect_re`, but the lines after the echo of the command may come in any order (each is matched, in full, by a different expected line);
+    the result is in the order of `want`."""
+    s.prompt()
+    s.p.stdin.write(send)
+    s.p.stdin.flush()
+    got = s.next_line(what)
+    if got != echo:
+        fail(s, f"{what}: expected {echo!r}, got {got!r}")
+    left = list(range(len(want)))
+    out = [None] * len(want)
+    for _ in want:
+        got = s.next_line(what)
+        for i in left:
+            w = want[i]
+            if (w.fullmatch(got) if hasattr(w, "fullmatch") else got == w):
+                out[i] = got
+                left.remove(i)
+                break
+        else:
+            fail(s, f"{what}: got {got!r}, which none of {[getattr(want[i], 'pattern', want[i]) for i in left]!r} matches")
     return out
 
 

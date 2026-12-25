@@ -21,6 +21,11 @@ every case with `main` renamed, runs it, and prints the transcript the OS's `cte
     posix_tests.py --epoll-c          print the host's transcript of `libc/tests/c/epoll.c` (`ctest epoll`, a test of the suite; a Linux host's)
     posix_tests.py --pollmany-c       print the host's transcript of `libc/tests/c/pollmany.c` (`ctest pollmany`, a test of the suite; a Linux host's)
     posix_tests.py --fdkinds-c        print the host's transcript of `libc/tests/c/fdkinds.c` (`ctest fdkinds`, a test of the suite; a Linux host's)
+    posix_tests.py --inherit-c        print the host's transcripts of `libc/tests/c/inherit.c` (`ctest inherit run` and `actions`, DSC2; a Linux host's)
+    posix_tests.py --shareflags-c     print the host's transcript of `libc/tests/c/shareflags.c` (`ctest shareflags run`, DSC3; a Linux host's)
+    posix_tests.py --pidfd-c          print the host's transcript of `libc/tests/c/pidfd.c` (`ctest pidfd run`, DSC5; a Linux host's: macOS has no `pidfd_open`)
+    posix_tests.py --memfd-c          print the host's transcript of `libc/tests/c/memfd.c` (`ctest memfd run`, DSC5; a Linux host's: macOS has no `memfd_create`)
+    posix_tests.py --cloexec-c        print the host's transcript of `libc/tests/c/cloexec.c` (`ctest cloexec flags`, DSC1; a Linux host's)
     posix_tests.py --wait-self-test   (the epic gate, job `host (rest, 2)`) run the programs of the waiting calls on a Linux host and require their committed transcripts
     posix_tests.py --args-c           print the host's transcript of `libc/tests/c/args.c` (`ctest args`, a Linux host's: `args.expected`; `--args-env-c`: `args_env.expected`)
     posix_tests.py --paths-c          print the host's transcript of `libc/tests/c/paths.c` (`ctest paths`, a Linux host's: `paths.expected`)
@@ -325,6 +330,16 @@ def wait_self_test():
     wait_c_expected("pollmany")
     wait_c_expected("pollmany", "spawnin", expected="pipein.expected")
     wait_c_expected("fdkinds")
+    # DSC1: close-on-exec on every call that makes a descriptor (the host is the oracle of the bit)
+    wait_c_expected("cloexec", "flags", ".")
+    # DSC2: a started program's descriptors and file actions (the host is the oracle of what a child inherits)
+    wait_c_expected("inherit", "run", "/tmp")
+    # DSC3: status flags shared between processes (the host is the oracle)
+    wait_c_expected("shareflags", "run")
+    wait_c_expected("inherit", "actions", "/tmp", expected="inherit_actions.expected")
+    # DSC5: pidfd_open, waitid and memfd with its seals (Linux is the oracle; the transcripts were written without a Linux host and this is where they meet one)
+    wait_c_expected("pidfd", "run")
+    wait_c_expected("memfd", "run")
     wait_c_expected("limits")
     # STR13: the locks program on the host is the oracle of the OS's locks: it must pass there
     host_locks_c_transcript()
@@ -492,6 +507,17 @@ if __name__ == "__main__":
         print("\n".join(host_wait_c_transcript("limits")))
     elif "--fdkinds-c" in sys.argv:
         print("\n".join(host_wait_c_transcript("fdkinds")))
+    elif "--inherit-c" in sys.argv:
+        print("\n".join(host_wait_c_transcript("inherit", "run", "/tmp")))
+        print("\n".join(host_wait_c_transcript("inherit", "actions", "/tmp")))
+    elif "--shareflags-c" in sys.argv:
+        print("\n".join(host_wait_c_transcript("shareflags", "run")))
+    elif "--pidfd-c" in sys.argv:
+        print("\n".join(host_wait_c_transcript("pidfd", "run")))
+    elif "--memfd-c" in sys.argv:
+        print("\n".join(host_wait_c_transcript("memfd", "run")))
+    elif "--cloexec-c" in sys.argv:
+        print("\n".join(host_wait_c_transcript("cloexec", "flags", ".")))
     elif "--rwlock-c" in sys.argv:
         print("\n".join(host_rwlock_c_transcript()))
     elif "--children-c" in sys.argv:

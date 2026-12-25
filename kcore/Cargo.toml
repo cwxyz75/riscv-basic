@@ -339,6 +339,9 @@ fault-dead-peers-store = []
 # `tests/dead_pager_scan.rs` (shuttle) must FAIL with `fault-pager-dead-store`: the stack of dead pagers is taken with a load and a store, not a swap (a pager listed between
 # the two is lost). `tests/pager_index.rs` must FAIL with `fault-pager-range-from-first` (a range end walks from the first entry: the step test at 100,000) and with
 # `fault-pager-no-handover` (an entry that leaves does not pass its request to the next waiter of its page: the model).
+# DSC4's negative control (`seal_concurrency`, loom and shuttle, must fail with it): a write seal that looks at the VMO's count of writable mappings in one hold of the family's lock and sets the seal in another
+# (a mapping made between the two is sealed under).
+fault-seal-count-before-hold = []
 # (AVR6) `tests/swap_starved_loom.rs` (loom, shuttle) must FAIL with `fault-starved-count-first`: the entry to the starved state loads the writes in flight before it sets the
 # area's mark (a write answered between the two sees no mark, and the entry saw the count before the answer lowered it).
 fault-starved-count-first = []

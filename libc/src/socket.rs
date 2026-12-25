@@ -123,6 +123,16 @@ pub(crate) fn with_net_pub<R>(f: impl FnOnce(&Net) -> Result<R, NetError>) -> Re
     with_net(f)
 }
 
+/// An `exec` that waits for the program it started has let go of its descriptors (the sockets are closed, with the stack told as a close tells it):
+/// the connection to the stack goes too, closed and not freed (a call another thread is inside holds a reference; a later socket opens a new one).
+pub(crate) fn release_for_exec() {
+    let net = NET.swap(core::ptr::null_mut(), Ordering::AcqRel);
+    if !net.is_null() {
+        // SAFETY: a published `Net` is never freed.
+        unsafe { &*net }.hang_up();
+    }
+}
+
 /// In a `fork` child: the connection to the stack is the parent's and is forgotten (opened afresh at the first use); the sockets are gone.
 pub(crate) fn fork_child() {
     crate::fd::forget_sockets();
@@ -340,7 +350,7 @@ pub extern "C" fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int {
         Err(e) => return fail(e),
     };
     let s = SockObj::new(kind == sockshim::SOCK_STREAM, nonblock, None);
-    match crate::fd::install_socket(s) {
+    match crate::fd::install_socket(s, ty & sockshim::SOCK_CLOEXEC != 0) {
         Some(fd) => fd,
         None => fail(EMFILE),
     }
@@ -572,7 +582,7 @@ pub unsafe extern "C" fn accept4(
         flags & sockshim::SOCK_NONBLOCK != 0,
         Some(Arc::new(Ep::Stream(stream))),
     );
-    match crate::fd::install_socket(new) {
+    match crate::fd::install_socket(new, flags & sockshim::SOCK_CLOEXEC != 0) {
         Some(nfd) => {
             if let Some(r) = remote {
                 put_addr(addr, len, r);

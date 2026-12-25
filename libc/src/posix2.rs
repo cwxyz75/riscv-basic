@@ -294,10 +294,10 @@ pub unsafe extern "C" fn ftello(f: *mut crate::file::File) -> i64 {
     crate::file::ftell(f) as i64
 }
 
-/// `mkostemp`: `mkstemp` (the extra flags, `O_CLOEXEC` and the like, change nothing here).
+/// `mkostemp`: `mkstemp` with the open flags `flags` added to the file's (`O_CLOEXEC` marks the descriptor close-on-exec; `O_APPEND`, `O_SYNC` and the like are `open`'s).
 #[no_mangle]
-pub unsafe extern "C" fn mkostemp(tmpl: *mut c_char, _flags: c_int) -> c_int {
-    crate::compat::mkstemp(tmpl)
+pub unsafe extern "C" fn mkostemp(tmpl: *mut c_char, flags: c_int) -> c_int {
+    crate::compat::mkostemp_flags(tmpl, flags)
 }
 
 #[no_mangle]

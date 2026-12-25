@@ -282,6 +282,9 @@ pub(crate) fn flock(fd: c_int, op: c_int) -> c_int {
         // (a descriptor that is not a file: granted, nothing held, as before)
         return 0;
     };
+    if f.vmo != 0 {
+        return 0; // (a memfd has no file server: granted, nothing held, as `fcntl` locks are)
+    }
     let mut fs = conn(f.ch);
     let r = if kind == LOCK_UN {
         fs.unlock(0, proto::file::lock::END)
@@ -304,13 +307,16 @@ pub(crate) fn fcntl_lock(fd: c_int, cmd: c_int, arg: usize) -> c_int {
         errno::set(9);
         return -1;
     };
-    let Entry::File(f) = entry else {
-        // (not a file: as before, granted and nothing held, and `F_GETLK` says nothing is locked)
-        if cmd == F_GETLK && arg != 0 {
-            // SAFETY: the caller passes a `struct flock` for F_GETLK; `l_type` is its first field (a `short`)
-            unsafe { *(arg as *mut i16) = F_UNLCK };
+    // (not a file, or a memfd, which has no server to hold a lock: as before, granted and nothing held, and `F_GETLK` says nothing is locked)
+    let f = match entry {
+        Entry::File(f) if f.vmo == 0 => f,
+        _ => {
+            if cmd == F_GETLK && arg != 0 {
+                // SAFETY: the caller passes a `struct flock` for F_GETLK; `l_type` is its first field (a `short`)
+                unsafe { *(arg as *mut i16) = F_UNLCK };
+            }
+            return 0;
         }
-        return 0;
     };
     if arg == 0 {
         errno::set(14);

@@ -82,7 +82,16 @@ impl World {
             Ev::Wait(continued) => {
                 self.step(Ev::Port, trace);
                 self.step(Ev::Look, trace);
+                // (DSC5: `waitid(WNOWAIT)` looks and changes nothing; what it saw is what the report that follows tells)
+                let (stopped, seen) = (self.lib.stopped(), self.lib.seen());
+                let peeked = self.lib.peek(continued);
+                assert_eq!(
+                    (self.lib.stopped(), self.lib.seen()),
+                    (stopped, seen),
+                    "a peek changed the record: {trace:?}"
+                );
                 let got = self.lib.report(continued);
+                assert_eq!(peeked, got, "a peek and the report disagree: {trace:?}");
                 let want = match self.model.report {
                     Some(Report::Stopped) => Some(Report::Stopped),
                     Some(Report::Continued) if continued => Some(Report::Continued),

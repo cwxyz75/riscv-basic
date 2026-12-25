@@ -588,7 +588,7 @@ const MAP_SHARED: c_int = 1;
 
 const O_TRUNC: c_int = 0x200;
 
-/// `shm_open(name, oflag, mode)`: a POSIX shared memory object is a file `/tmp/shm.NAME` (as a semaphore is `/tmp/sem.NAME`) (descriptors here are not close-on-exec at all: `open` ignores `O_CLOEXEC`); it is the file's pages
+/// `shm_open(name, oflag, mode)`: a POSIX shared memory object is a file `/tmp/shm.NAME` (as a semaphore is `/tmp/sem.NAME`) (the descriptor is close-on-exec, as POSIX says); it is the file's pages
 /// that `mmap(MAP_SHARED)` of the descriptor shares, between processes that open the same name. `oflag` is `O_RDONLY` or `O_RDWR` with `O_CREAT`, `O_EXCL` and `O_TRUNC`
 /// (`EINVAL` for any other bit); the name is `/NAME` as for `sem_open`.
 #[no_mangle]
@@ -604,7 +604,11 @@ pub unsafe extern "C" fn shm_open(name: *const c_char, oflag: c_int, mode: c_uin
         errno::set(EINVAL);
         return -1;
     }
-    crate::fd::open(path.as_ptr() as *const c_char, oflag, mode as c_int)
+    crate::fd::open(
+        path.as_ptr() as *const c_char,
+        oflag | crate::fd::O_CLOEXEC,
+        mode as c_int,
+    )
 }
 
 /// `shm_unlink(name)`: remove the name; mappings and descriptors already made keep the object. `ENOENT` for a name nobody made.

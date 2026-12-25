@@ -16,7 +16,7 @@
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::ffi::{c_int, c_void};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use rt::abi::signals as sg;
 use rt::sync::Mutex;
@@ -24,6 +24,7 @@ use rt::sys;
 use waitcore::bindset::Watch;
 use waitcore::{evcount, sigfd};
 
+use crate::descflags::{Shared, NONBLOCK};
 use crate::errno;
 use crate::poll::{Look, Watchers};
 use crate::sig::Wait;
@@ -158,17 +159,51 @@ impl Drop for SignalSet {
     }
 }
 
+/// A description as a started program is told of it ([`Special::view`]).
+pub(crate) enum View {
+    Event {
+        event: u64,
+        /// The address of the counter's page (what `compat::mapping_vmo_dup` finds the VMO by).
+        page: usize,
+        semaphore: bool,
+    },
+    Timer {
+        timer: u64,
+        clock: c_int,
+    },
+    Signal {
+        mask: u64,
+    },
+    Pid {
+        /// 0: the process was over, and its handle gone, when the pidfd was made.
+        handle: u64,
+        pid: c_int,
+        koid: u64,
+    },
+}
+
+/// A pidfd (DSC5): a duplicate of a child's process handle, and the pid and koid `waitid(P_PIDFD)` and `pidfd_send_signal` find the child by.
+pub struct PidFd {
+    handle: u64,
+    pid: c_int,
+    koid: u64,
+}
+
 pub enum Kind {
     Event(EventCount),
     Timer(u64),
     Signal(Arc<SignalSet>),
+    Pid(PidFd),
 }
 
 /// An open description of one of the three.
 pub struct Special {
     uid: u64,
-    nonblock: AtomicBool,
+    /// `O_NONBLOCK`, shared by every process that holds the description (DSC3).
+    flags: Shared,
     kind: Kind,
+    /// The clock a timerfd was made on (`timerfd_create`'s; 0 for the others): what a started program is told, DSC2.
+    clock: c_int,
     watchers: Mutex<Watchers>,
 }
 
@@ -181,18 +216,74 @@ impl Drop for Special {
                 sys::handle_close(*h);
             }
             Kind::Signal(s) => crate::sig::unwatch_signals(s),
+            Kind::Pid(p) => {
+                if p.handle != 0 {
+                    sys::handle_close(p.handle);
+                }
+            }
         }
     }
 }
 
 impl Special {
     fn new(kind: Kind, nonblock: bool) -> Arc<Special> {
+        Self::with_clock(kind, nonblock, 0)
+    }
+
+    fn with_clock(kind: Kind, nonblock: bool, clock: c_int) -> Arc<Special> {
         Arc::new(Special {
             uid: crate::poll::next_uid(),
-            nonblock: AtomicBool::new(nonblock),
+            flags: Shared::new(if nonblock { NONBLOCK } else { 0 }),
             kind,
+            clock,
             watchers: Mutex::new(Watchers::new()),
         })
+    }
+
+    /// `O_NONBLOCK`.
+    pub(crate) fn nonblock(&self) -> bool {
+        self.flags.get(NONBLOCK)
+    }
+
+    /// Make the flags the description event's, before another process is given the description (a `fork`, a start), and tell the sets that watch it.
+    pub(crate) fn share(&self) -> Result<(), c_int> {
+        self.flags.share(|| {
+            let sets = self.watchers.lock().list();
+            crate::poll::tell(sets, self.uid, false);
+        })
+    }
+
+    /// The description event, if shared (what a started program is given).
+    pub(crate) fn event(&self) -> Option<u64> {
+        self.flags.event()
+    }
+
+    /// Take the event a bundle gave, as the description's flags.
+    pub(crate) fn take_event(&self, ev: u64, others: &[u64]) -> bool {
+        self.flags.take_event(ev, others)
+    }
+
+    /// What a started program is told of this description (DSC2): the handles it holds (not duplicated here) and what else the kind needs.
+    pub(crate) fn view(&self) -> View {
+        match &self.kind {
+            Kind::Event(c) => View::Event {
+                event: c.event,
+                page: c.page as usize,
+                semaphore: c.semaphore,
+            },
+            Kind::Timer(h) => View::Timer {
+                timer: *h,
+                clock: self.clock,
+            },
+            Kind::Signal(s) => View::Signal {
+                mask: s.mask.load(Ordering::SeqCst),
+            },
+            Kind::Pid(p) => View::Pid {
+                handle: p.handle,
+                pid: p.pid,
+                koid: p.koid,
+            },
+        }
     }
 
     pub fn uid(&self) -> u64 {
@@ -250,6 +341,29 @@ impl Special {
                     0
                 }
             }
+            Kind::Pid(p) => {
+                // (`sockshim`'s table: TERMINATED is POLLIN. One that was over when it was made has no handle and is always ready)
+                if p.handle == 0 {
+                    POLLIN
+                } else {
+                    let mask = sockshim::signals_to_watch(
+                        sockshim::Kind::Process,
+                        want,
+                        sockshim::Local::default(),
+                    );
+                    if mask != 0 {
+                        watch.push(Watch {
+                            object: p.handle,
+                            mask,
+                        });
+                    }
+                    sockshim::events(
+                        sockshim::Kind::Process,
+                        sys::object_signals(p.handle).a1 as u32,
+                        sockshim::Local::default(),
+                    )
+                }
+            }
         };
         Look {
             now,
@@ -260,13 +374,9 @@ impl Special {
 
     pub fn fcntl(&self, cmd: c_int, arg: c_int) -> c_int {
         match cmd {
-            3 => {
-                let nonblock = self.nonblock.load(Ordering::Relaxed);
-                O_RDWR | if nonblock { O_NONBLOCK } else { 0 }
-            }
+            3 => O_RDWR | if self.nonblock() { O_NONBLOCK } else { 0 },
             4 => {
-                self.nonblock
-                    .store(arg & O_NONBLOCK != 0, Ordering::Relaxed);
+                self.flags.set(NONBLOCK, arg & O_NONBLOCK != 0);
                 0
             }
             1 | 2 => 0, // F_GETFD / F_SETFD
@@ -288,9 +398,8 @@ impl Special {
     /// # Safety
     /// `out` is writable for `n` bytes.
     pub unsafe fn read(&self, out: *mut u8, n: usize) -> isize {
-        let nonblock = self.nonblock.load(Ordering::Relaxed);
         if let Kind::Signal(s) = &self.kind {
-            return read_signals(s, out, n, nonblock);
+            return read_signals(s, out, n, &self.flags);
         }
         if n < 8 {
             return fail(EINVAL);
@@ -300,6 +409,7 @@ impl Special {
                 Kind::Event(c) => evcount::take(c, c.semaphore),
                 Kind::Timer(h) => Some(sys::timer_take(*h).a1 as u64).filter(|&k| k != 0),
                 Kind::Signal(_) => return fail(EBADF),
+                Kind::Pid(_) => return fail(EINVAL), // (a pidfd is not read: Linux's answer)
             };
             if let Some(v) = got {
                 // SAFETY: the caller's contract: 8 bytes of `out`, at any alignment.
@@ -313,9 +423,9 @@ impl Special {
                     (c.event, READABLE)
                 }
                 Kind::Timer(h) => (*h, sg::SIGNALED),
-                Kind::Signal(_) => return fail(EBADF),
+                Kind::Signal(_) | Kind::Pid(_) => return fail(EBADF),
             };
-            if nonblock {
+            if self.nonblock() {
                 return fail(EAGAIN);
             }
             if let Err(e) = Self::sleep(wait.0, wait.1) {
@@ -339,7 +449,7 @@ impl Special {
         if evcount::add(c, v) {
             return 8;
         }
-        if self.nonblock.load(Ordering::Relaxed) {
+        if self.nonblock() {
             return fail(EAGAIN);
         }
         // the pulses from before the next try
@@ -378,7 +488,7 @@ const _: () = assert!(SIGINFO_BYTES == 128);
 
 /// # Safety
 /// `out` is writable for `n` bytes.
-unsafe fn read_signals(s: &SignalSet, out: *mut u8, n: usize, nonblock: bool) -> isize {
+unsafe fn read_signals(s: &SignalSet, out: *mut u8, n: usize, flags: &Shared) -> isize {
     let room = n / SIGINFO_BYTES;
     if room == 0 {
         return fail(EINVAL);
@@ -415,7 +525,7 @@ unsafe fn read_signals(s: &SignalSet, out: *mut u8, n: usize, nonblock: bool) ->
         if done > 0 {
             return (done * SIGINFO_BYTES) as isize;
         }
-        if nonblock {
+        if flags.get(NONBLOCK) {
             return fail(EAGAIN);
         }
         let event = s.event.load(Ordering::Acquire);
@@ -428,8 +538,9 @@ unsafe fn read_signals(s: &SignalSet, out: *mut u8, n: usize, nonblock: bool) ->
     }
 }
 
-fn install(f: Arc<Special>) -> c_int {
-    crate::fd::install(crate::fd::Entry::Special(f)).unwrap_or_else(|e| fail(e) as c_int)
+fn install(f: Arc<Special>, flags: c_int) -> c_int {
+    crate::fd::install_cx(crate::fd::Entry::Special(f), flags & O_CLOEXEC != 0)
+        .unwrap_or_else(|e| fail(e) as c_int)
 }
 
 fn special(fd: c_int) -> Result<Arc<Special>, c_int> {
@@ -438,6 +549,46 @@ fn special(fd: c_int) -> Result<Arc<Special>, c_int> {
         Some(_) => Err(EINVAL),
         None => Err(EBADF),
     }
+}
+
+// ---- what a started program is given (DSC2) ----
+
+/// An eventfd made from the handles of the one a starter held: its `event` and the VMO of its counter page. On an error the handles are the caller's.
+pub(crate) fn from_event(
+    event: u64,
+    vmo: u64,
+    semaphore: bool,
+    nonblock: bool,
+) -> Result<Arc<Special>, c_int> {
+    let page = crate::compat::map_shared_vmo(vmo, PAGE)?;
+    let c = EventCount {
+        page: page as *mut Page,
+        event,
+        semaphore,
+    };
+    // (the levels the starter last published are the event's; this says them again from the counter, which is the truth)
+    evcount::sync(&c);
+    Ok(Special::new(Kind::Event(c), nonblock))
+}
+
+/// A timerfd made from the timer the starter held and the clock it was made on.
+pub(crate) fn from_timer(timer: u64, clock: c_int, nonblock: bool) -> Arc<Special> {
+    Special::with_clock(Kind::Timer(timer), nonblock, clock)
+}
+
+/// A signalfd of its own over `mask`: what is pending in this process is what it reads (the starter's signals are the starter's).
+pub(crate) fn from_signal(mask: u64, nonblock: bool) -> Result<Arc<Special>, c_int> {
+    let e = sys::event_create();
+    if e.status != 0 {
+        return Err(ENOMEM);
+    }
+    let set = Arc::new(SignalSet {
+        event: AtomicU64::new(e.a1 as u64),
+        mask: AtomicU64::new(mask),
+        told: AtomicU64::new(0),
+    });
+    crate::sig::watch_signals(set.clone());
+    Ok(Special::new(Kind::Signal(set), nonblock))
 }
 
 // ---- eventfd ----
@@ -464,7 +615,7 @@ pub extern "C" fn eventfd(initval: u32, flags: c_int) -> c_int {
     };
     c.page().value.store(u64::from(initval), Ordering::SeqCst);
     evcount::sync(&c);
-    install(Special::new(Kind::Event(c), flags & O_NONBLOCK != 0))
+    install(Special::new(Kind::Event(c), flags & O_NONBLOCK != 0), flags)
 }
 
 #[no_mangle]
@@ -566,10 +717,10 @@ pub extern "C" fn timerfd_create(clockid: c_int, flags: c_int) -> c_int {
     if t.status != 0 {
         return fail(ENOMEM) as c_int;
     }
-    install(Special::new(
-        Kind::Timer(t.a1 as u64),
-        flags & O_NONBLOCK != 0,
-    ))
+    install(
+        Special::with_clock(Kind::Timer(t.a1 as u64), flags & O_NONBLOCK != 0, clockid),
+        flags,
+    )
 }
 
 #[no_mangle]
@@ -649,16 +800,306 @@ pub unsafe extern "C" fn signalfd(fd: c_int, mask: *const u64, flags: c_int) -> 
         crate::sig::publish_signals();
         return fd;
     }
-    let e = sys::event_create();
-    if e.status != 0 {
+    match from_signal(mask, flags & O_NONBLOCK != 0) {
+        Ok(f) => install(f, flags),
+        Err(e) => fail(e) as c_int,
+    }
+}
+
+// ---- pidfd (DSC5) ----
+
+const PIDFD_NONBLOCK: c_int = O_NONBLOCK;
+
+/// A pidfd made from the handle a starter held (`handle` 0: the process was over), as a started program is told of it.
+pub(crate) fn from_pid(handle: u64, pid: c_int, koid: u64, nonblock: bool) -> Arc<Special> {
+    Special::new(Kind::Pid(PidFd { handle, pid, koid }), nonblock)
+}
+
+/// What `waitid(P_PIDFD)` needs of the descriptor `fd`: `EBADF` if it is not open, `EINVAL` if it is not a pidfd.
+pub(crate) struct PidView {
+    pub pid: c_int,
+    pub koid: u64,
+    pub nonblock: bool,
+}
+
+pub(crate) fn pidfd_of(fd: c_int) -> Result<PidView, c_int> {
+    // (Linux answers `EBADF` for any descriptor that is not a pidfd)
+    let Ok(f) = special(fd) else {
+        return Err(EBADF);
+    };
+    match &f.kind {
+        Kind::Pid(p) => Ok(PidView {
+            pid: p.pid,
+            koid: p.koid,
+            nonblock: f.nonblock(),
+        }),
+        _ => Err(EBADF),
+    }
+}
+
+/// `pidfd_open(pid, flags)`: a descriptor for a child of this process (`ESRCH` for any other process: until the process server can give a handle to a process that is not a child, there
+/// is none to hold, SGN7). `PIDFD_NONBLOCK` is the one flag; the descriptor is close-on-exec, as Linux's is.
+#[no_mangle]
+pub extern "C" fn pidfd_open(pid: c_int, flags: u32) -> c_int {
+    if flags & !(PIDFD_NONBLOCK as u32) != 0 || pid <= 0 {
+        return fail(EINVAL) as c_int;
+    }
+    let p = match crate::spawn::pid_open(pid) {
+        Ok(p) => p,
+        Err(e) => return fail(e) as c_int,
+    };
+    let f = from_pid(p.handle, p.pid, p.koid, flags & PIDFD_NONBLOCK as u32 != 0);
+    // (Linux's pidfd is close-on-exec from `pidfd_open`)
+    crate::fd::install_cx(crate::fd::Entry::Special(f), true).unwrap_or_else(|e| fail(e) as c_int)
+}
+
+/// `pidfd_send_signal(pidfd, sig, info, flags)`: `kill`, to the process the descriptor names. `info` must be null (nothing here queues a payload) and `flags` 0.
+#[no_mangle]
+pub extern "C" fn pidfd_send_signal(
+    pidfd: c_int,
+    sig: c_int,
+    info: *const c_void,
+    flags: u32,
+) -> c_int {
+    if flags != 0 || !info.is_null() {
+        return fail(EINVAL) as c_int;
+    }
+    let Ok(f) = special(pidfd) else {
+        return fail(EBADF) as c_int;
+    };
+    let Kind::Pid(p) = &f.kind else {
+        return fail(EBADF) as c_int;
+    };
+    crate::spawn::pid_signal(
+        &crate::spawn::PidRef {
+            handle: p.handle,
+            pid: p.pid,
+            koid: p.koid,
+        },
+        sig,
+    )
+}
+
+/// `syscall(number, ...)` for the numbers a program may call this way (riscv64 Linux's): `pidfd_open`, `pidfd_send_signal`, `memfd_create` and `waitid`. Any other number is `ENOSYS`.
+/// (The arguments are taken as the six registers a variadic call passes them in.)
+#[no_mangle]
+pub unsafe extern "C" fn syscall(
+    number: i64,
+    a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+    _e: usize,
+    _f: usize,
+) -> i64 {
+    match number {
+        434 => pidfd_open(a as c_int, b as u32) as i64,
+        424 => pidfd_send_signal(a as c_int, b as c_int, c as *const c_void, d as u32) as i64,
+        279 => memfd_create(a as *const core::ffi::c_char, b as u32) as i64,
+        95 => crate::spawn::waitid(a as c_int, b as u32, c as *mut u8, d as c_int) as i64,
+        _ => fail(38) as i64,
+    }
+}
+
+// ---- memfd (DSC5) ----
+
+const MFD_CLOEXEC: u32 = 1;
+const MFD_ALLOW_SEALING: u32 = 2;
+const MFD_EXEC: u32 = 0x10;
+/// Linux's seals, which are not the kernel's bits (`abi::vmo_seals`): the order is SEAL, SHRINK, GROW, WRITE.
+const F_SEAL_SEAL: c_int = 1;
+const F_SEAL_SHRINK: c_int = 2;
+const F_SEAL_GROW: c_int = 4;
+const F_SEAL_WRITE: c_int = 8;
+const F_ALL_SEALS: c_int = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
+const EPERM: c_int = 1;
+const EBUSY: c_int = 16;
+const EFBIG: c_int = 27;
+
+/// The errno of a kernel status of a call on a memfd's VMO: the seals and V4 are `EPERM` and `EBUSY`, as Linux's memfd answers them.
+fn memfd_errno(status: i32) -> c_int {
+    use rt::abi::status::Status;
+    match Status::from_code(status) {
+        Some(Status::AccessDenied) => EPERM,
+        Some(Status::BadState) => EBUSY,
+        Some(Status::InvalidArgs) => EFBIG,
+        Some(Status::NotSupported) => EINVAL,
+        _ => ENOMEM,
+    }
+}
+
+fn to_linux(kernel: u64) -> c_int {
+    use rt::abi::vmo_seals as vs;
+    let mut r = 0;
+    for (k, l) in [
+        (vs::SEAL, F_SEAL_SEAL),
+        (vs::SHRINK, F_SEAL_SHRINK),
+        (vs::GROW, F_SEAL_GROW),
+        (vs::WRITE, F_SEAL_WRITE),
+    ] {
+        if kernel & k != 0 {
+            r |= l;
+        }
+    }
+    r
+}
+
+fn to_kernel(linux: c_int) -> u64 {
+    use rt::abi::vmo_seals as vs;
+    let mut r = 0;
+    for (k, l) in [
+        (vs::SEAL, F_SEAL_SEAL),
+        (vs::SHRINK, F_SEAL_SHRINK),
+        (vs::GROW, F_SEAL_GROW),
+        (vs::WRITE, F_SEAL_WRITE),
+    ] {
+        if linux & l != 0 {
+            r |= k;
+        }
+    }
+    r
+}
+
+/// The seals the memfd's VMO has, as the kernel's bits.
+fn seals_of(vmo: u64) -> Result<u64, c_int> {
+    match sys::vmo_record(vmo) {
+        Ok(i) => {
+            Ok((i.flags >> rt::abi::info::vmo_info_flags::SEALS_SHIFT) & rt::abi::vmo_seals::ALL)
+        }
+        Err(e) => Err(memfd_errno(e.status)),
+    }
+}
+
+/// `memfd_create(name, flags)` (DSC5): an anonymous file of memory, a resizable VMO charged to the caller's job with a stream over it, so that `read`, `write`, `lseek`, `pread` and `pwrite`
+/// are the kernel's and the offset is shared by every holder of the stream. Without `MFD_ALLOW_SEALING` it starts sealed against more seals (`F_SEAL_SEAL`), as Linux's does.
+#[no_mangle]
+pub unsafe extern "C" fn memfd_create(name: *const core::ffi::c_char, flags: u32) -> c_int {
+    if name.is_null() {
+        return fail(14) as c_int; // EFAULT
+    }
+    // (a name of at most 249 bytes, as Linux's; it is not kept)
+    let mut len = 0;
+    // SAFETY: the caller's NUL-terminated string; at most 250 bytes of it are read.
+    while len < 250 && unsafe { *name.add(len) } != 0 {
+        len += 1;
+    }
+    // (`MFD_HUGETLB` and `MFD_NOEXEC_SEAL` are not here: there are no huge pages, and an executable mapping of a memfd is `ENOTSUP` whatever its seals; `MFD_EXEC` is accepted and changes nothing)
+    if len >= 250 || flags & !(MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_EXEC) != 0 {
+        return fail(EINVAL) as c_int;
+    }
+    let v = sys::vmo_create_bytes(PAGE as u64, 0, rt::abi::vmo_flags::RESIZABLE);
+    if v.status != 0 {
         return fail(ENOMEM) as c_int;
     }
-    let set = Arc::new(SignalSet {
-        event: AtomicU64::new(e.a1 as u64),
-        mask: AtomicU64::new(mask),
-        told: AtomicU64::new(0),
-    });
-    crate::sig::watch_signals(set.clone());
-    let f = Special::new(Kind::Signal(set), flags & O_NONBLOCK != 0);
-    install(f)
+    let vmo = v.a1 as u64;
+    let made = (|| {
+        // (it holds one page it has no content in: the content size is 0)
+        let r = sys::vmo_set_content_size(vmo, 0);
+        if r.status != 0 {
+            return Err(memfd_errno(r.status));
+        }
+        let s = sys::stream_create(vmo, rt::abi::stream::READ | rt::abi::stream::WRITE, 0, 0);
+        if s.status != 0 {
+            return Err(memfd_errno(s.status));
+        }
+        let stream = s.a1 as u64;
+        if flags & MFD_ALLOW_SEALING == 0 {
+            let r = sys::vmo_seal(vmo, rt::abi::vmo_seals::SEAL);
+            if r.status != 0 {
+                sys::handle_close(stream);
+                return Err(memfd_errno(r.status));
+            }
+        }
+        Ok(stream)
+    })();
+    let stream = match made {
+        Ok(s) => s,
+        Err(e) => {
+            sys::handle_close(vmo);
+            return fail(e) as c_int;
+        }
+    };
+    let file = Arc::new(crate::fd::File::memfd(vmo, stream));
+    crate::fd::install_cx(crate::fd::Entry::File(file), flags & MFD_CLOEXEC != 0)
+        .unwrap_or_else(|e| fail(e) as c_int)
+}
+
+/// `fcntl(F_ADD_SEALS)` and `fcntl(F_GET_SEALS)` of a memfd. Linux's bits are translated to the kernel's; `F_SEAL_FUTURE_WRITE` and `F_SEAL_EXEC` are `EINVAL`. Seals bind every holder of the VMO,
+/// the descriptors of a program it was passed to included.
+pub(crate) fn memfd_seals(f: &crate::fd::File, cmd: c_int, arg: c_int) -> Result<c_int, c_int> {
+    let seals = seals_of(f.vmo)?;
+    if cmd == 1034 {
+        return Ok(to_linux(seals));
+    }
+    if arg & !F_ALL_SEALS != 0 {
+        return Err(EINVAL);
+    }
+    // (Linux: once sealed against seals, even an empty set is refused)
+    if seals & rt::abi::vmo_seals::SEAL != 0 {
+        return Err(EPERM);
+    }
+    let r = sys::vmo_seal(f.vmo, to_kernel(arg));
+    if r.status != 0 {
+        return Err(memfd_errno(r.status));
+    }
+    Ok(0)
+}
+
+/// `ftruncate` of a memfd: the size the VMO has room for, then the content size. A **shrink is refused with `EBUSY` while the kernel refuses it** (OD454): a process of another job maps a part that
+/// would go, or a private child of the VMO exists (OD243). Linux cuts a memfd that is not sealed whatever maps it; a memfd here is plain memory, and plain memory is not pulled out from
+/// under a program that was handed it (OD449). A growth and a shrink nobody else maps work as Linux's; the seals refuse with `EPERM`.
+pub(crate) fn memfd_truncate(f: &crate::fd::File, len: u64) -> Result<(), c_int> {
+    let info = f.stream_info().map_err(|_| EINVAL)?;
+    let cur = info.content_size;
+    if len == cur {
+        return Ok(());
+    }
+    // (the seals first: a refusal changes nothing, not even the room. `F_SEAL_WRITE` alone refuses a growth too, which Linux allows: the kernel counts the content size's growth as a write)
+    let seals = seals_of(f.vmo)?;
+    let sv = rt::abi::vmo_seals::SHRINK;
+    let gr = rt::abi::vmo_seals::GROW;
+    let wr = rt::abi::vmo_seals::WRITE;
+    if (len < cur && seals & sv != 0) || (len > cur && seals & (gr | wr) != 0) {
+        return Err(EPERM);
+    }
+    let size = sys::vmo_size(f.vmo).a1 as u64;
+    let room = len.div_ceil(PAGE as u64).max(1).saturating_mul(PAGE as u64);
+    // (the room moves only with the content: a growth to a size the pages already hold leaves them, and so does a shrink that keeps them)
+    if room > size || (len < cur && room < size) {
+        let r = sys::vmo_set_size(f.vmo, room);
+        if r.status != 0 {
+            return Err(memfd_errno(r.status));
+        }
+    }
+    let r = sys::vmo_set_content_size(f.vmo, len);
+    if r.status != 0 {
+        return Err(memfd_errno(r.status));
+    }
+    Ok(())
+}
+
+/// What `mmap` maps of a memfd: a duplicate of the VMO's handle with the rights of a mapping (writable if the descriptor is), and the content size as the length.
+pub(crate) fn memfd_map_source(
+    f: &crate::fd::File,
+    writable: bool,
+) -> Result<crate::fd::MapSource, c_int> {
+    use rt::abi::rights::{Rights, VmoRights};
+    let len = f.stream_info().map_err(|_| EINVAL)?.content_size;
+    let rights = Rights::READ.0
+        | VmoRights::MAP.bits()
+        | Rights::DUPLICATE.0
+        | Rights::INSPECT.0
+        | if writable { Rights::WRITE.0 } else { 0 };
+    let d = sys::handle_duplicate(f.vmo, rights);
+    if d.status != 0 {
+        return Err(ENOMEM);
+    }
+    Ok(crate::fd::MapSource {
+        vmo: d.a1 as u64,
+        off: 0,
+        len,
+        writable,
+        sync: 0,
+        memfd: true,
+    })
 }

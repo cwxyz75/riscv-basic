@@ -254,9 +254,16 @@ fn the_watched_signals_are_neither_too_many_nor_too_few() {
         Kind::Duplex,
         Kind::Listener,
         Kind::Udp,
+        Kind::Process,
     ];
     let asks = [POLLIN, POLLOUT, POLLRDHUP, POLLPRI, POLLRDNORM, POLLWRNORM];
-    let bits = [s::READABLE, s::WRITABLE, s::PEER_CLOSED, s::WRITE_CLOSED];
+    let bits = [
+        s::READABLE,
+        s::WRITABLE,
+        s::PEER_CLOSED,
+        s::WRITE_CLOSED,
+        s::TERMINATED,
+    ];
     for kind in kinds {
         for a in 0..1 << asks.len() {
             let want = (0..asks.len())
@@ -314,6 +321,10 @@ fn the_events_are_linuxs() {
     let shut = Local { shut_wr: true, ..l };
     assert_eq!(of(Kind::Duplex, s::WRITE_CLOSED, shut), all | POLLHUP);
     assert_eq!(reported(events(Kind::Udp, 0, l), POLLWRNORM), POLLWRNORM);
+    // DSC5: a process handle is readable when the process has ended, and nothing else it can do is an event
+    assert_eq!(of(Kind::Process, 0, l), 0);
+    assert_eq!(of(Kind::Process, s::TERMINATED, l), POLLIN);
+    assert_eq!(of(Kind::Process, s::STOPPED, l), 0);
 }
 
 /// A listener with no accept posted is readable whatever its channel says (a connection may wait in the stack's queue with nothing to

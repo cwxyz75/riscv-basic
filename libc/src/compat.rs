@@ -832,6 +832,44 @@ fn map_anon(
     Ok(base)
 }
 
+/// A duplicate of the VMO behind the anonymous mapping that holds `addr` (an eventfd's counter page), with the rights the library's own handle has: what a started
+/// program is given to map the same page (DSC2). `None`: no such mapping, or no room for the handle.
+pub(crate) fn mapping_vmo_dup(addr: usize) -> Option<u64> {
+    // (the handle is duplicated under the table's lock: a `munmap` of the page closes it under the same lock)
+    let maps = MAPS.lock();
+    let vmo = maps.piece_at(addr)?.vmo;
+    let d = rt::sys::handle_duplicate(vmo, rt::abi::rights::Rights::SAME.0);
+    drop(maps);
+    (d.status == 0).then_some(d.a1 as u64)
+}
+
+/// Map the committed VMO `vmo` (a page or more, read and write) shared and anonymous, as `mmap` would have mapped it: the mapping and the table's
+/// piece own the handle from here. On an error the handle is still the caller's.
+pub(crate) fn map_shared_vmo(vmo: u64, size: usize) -> Result<usize, c_int> {
+    let Some(me) = my_process() else {
+        return Err(12);
+    };
+    let mut maps = MAPS.lock();
+    if !maps.reserve(8) {
+        return Err(12);
+    }
+    let r = rt::sys::process_map(me, vmo, 0, 0, size as u64, 3 | rt::abi::map_flags::ANYWHERE);
+    if r.status != 0 {
+        return Err(mem_errno(r.status));
+    }
+    let base = r.a1 as usize;
+    maps.insert(Piece {
+        base,
+        len: size,
+        off: 0,
+        vmo,
+        src: 0,
+        kind: Kind::Anon { shared: true },
+        committed: true,
+    });
+    Ok(base)
+}
+
 /// What a file mapping asks of the kernel went wrong with `st`: the `errno`. A shared writable mapping the connection may make but the VMO's
 /// handle cannot (a file server that does not back one: a handle without WRITE) is `ENODEV`.
 fn file_errno(st: i32, pf: u64, shared: bool, writable: bool) -> c_int {
@@ -918,13 +956,24 @@ fn map_file(
             }
             fvoff = at_file;
         } else if pf & 2 != 0 {
-            let c = rt::sys::file_copy(
-                h.0,
-                at_file,
-                avail as u64,
-                0,
-                rt::abi::file_copy_flags::WRITABLE,
-            );
+            // (a memfd is a plain VMO, so its private copy is a child of it, not a File's copy)
+            let c = if src.memfd {
+                rt::sys::vmo_create_child(
+                    h.0,
+                    at_file,
+                    avail as u64,
+                    0,
+                    rt::abi::child_flags::PRIVATE | rt::abi::child_flags::WRITABLE,
+                )
+            } else {
+                rt::sys::file_copy(
+                    h.0,
+                    at_file,
+                    avail as u64,
+                    0,
+                    rt::abi::file_copy_flags::WRITABLE,
+                )
+            };
             if c.status != 0 {
                 return Err(mem_errno(c.status));
             }
@@ -939,18 +988,29 @@ fn map_file(
             )?;
         } else {
             use rt::abi::rights::Rights;
-            let d = rt::sys::handle_duplicate(
-                h.0,
-                Rights::READ.0
-                    | rt::abi::rights::VmoRights::MAP.bits()
-                    | Rights::DUPLICATE.0
-                    | Rights::INSPECT.0,
-            );
-            if d.status != 0 {
-                return Err(mem_errno(d.status));
-            }
-            keep = Own(d.a1 as u64);
-            let c = rt::sys::file_copy(keep.0, at_file, avail as u64, 0, 0);
+            let c = if src.memfd {
+                // (no `keep`: a memfd's private mapping cannot be raised to write access by `mprotect`, which copies a File)
+                rt::sys::vmo_create_child(
+                    h.0,
+                    at_file,
+                    avail as u64,
+                    0,
+                    rt::abi::child_flags::PRIVATE,
+                )
+            } else {
+                let d = rt::sys::handle_duplicate(
+                    h.0,
+                    Rights::READ.0
+                        | rt::abi::rights::VmoRights::MAP.bits()
+                        | Rights::DUPLICATE.0
+                        | Rights::INSPECT.0,
+                );
+                if d.status != 0 {
+                    return Err(mem_errno(d.status));
+                }
+                keep = Own(d.a1 as u64);
+                rt::sys::file_copy(keep.0, at_file, avail as u64, 0, 0)
+            };
             if c.status != 0 {
                 return Err(mem_errno(c.status));
             }
@@ -993,7 +1053,15 @@ fn map_file(
     };
     // (STR21: a File is mapped only by a caller that asks for a mapping whose touch may wait for the file's server; `mmap` of a file is that, whatever backs the file, so that a program does not work on `/tmp` and fail on the disk)
     let pf_file = pf | rt::abi::map_flags::MAY_WAIT;
-    let errno = |st| file_errno(st, pf, shared, src.writable);
+    let errno = |st| {
+        // (a writable shared mapping of a memfd sealed against writes is `EPERM`, as Linux's)
+        if src.memfd
+            && rt::abi::status::Status::from_code(st) == Some(rt::abi::status::Status::AccessDenied)
+        {
+            return 1;
+        }
+        file_errno(st, pf, shared, src.writable)
+    };
     // MAP_FIXED over a range that reaches past the file: the file's part replaces first and the placeholder after it, each step atomic, so that
     // no stretch of what was there is ever left as the placeholder while the file's part is refused
     if fixed && avail > 0 && avail < size {
@@ -1482,12 +1550,22 @@ pub unsafe extern "C" fn fnmatch(
 /// `dup2`: `to` shares `from`'s open file description.
 #[no_mangle]
 pub extern "C" fn dup2(from: c_int, to: c_int) -> c_int {
-    crate::fd::dup_to(from, to)
+    crate::fd::dup_to(from, to, false, false)
+}
+
+/// `dup3`: `dup2` with `O_CLOEXEC` for the new descriptor, and `EINVAL` for the same number twice or any other flag.
+#[no_mangle]
+pub extern "C" fn dup3(from: c_int, to: c_int, flags: c_int) -> c_int {
+    if flags & !crate::fd::O_CLOEXEC != 0 {
+        crate::errno::set(22);
+        return -1;
+    }
+    crate::fd::dup_to(from, to, flags & crate::fd::O_CLOEXEC != 0, true)
 }
 
 #[no_mangle]
 pub extern "C" fn dup(fd: c_int) -> c_int {
-    crate::fd::dup_from(fd, 0)
+    crate::fd::dup_from(fd, 0, false)
 }
 
 #[no_mangle]
@@ -2045,11 +2123,16 @@ unsafe fn temp_fill(tmpl: *mut c_char) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn mkstemp(tmpl: *mut c_char) -> c_int {
+    mkostemp_flags(tmpl, 0)
+}
+
+/// `mkstemp` with `flags` (`mkostemp`'s) added to the file's open flags.
+pub(crate) unsafe fn mkostemp_flags(tmpl: *mut c_char, flags: c_int) -> c_int {
     for _ in 0..100 {
         if !temp_fill(tmpl) {
             return -1;
         }
-        let fd = open(tmpl, 2 | 0x40 | 0x80, 0o600);
+        let fd = open(tmpl, 2 | 0x40 | 0x80 | flags, 0o600);
         if fd >= 0 || *crate::errno::__errno_location() != 17 {
             return fd;
         }

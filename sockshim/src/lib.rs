@@ -307,6 +307,8 @@ pub enum Kind {
     Listener,
     /// A datagram socket: its channel says when a datagram waits.
     Udp,
+    /// A process handle (a `pidfd`, DSC5): readable once the process has ended (Linux's `POLLIN`), never writable.
+    Process,
 }
 
 /// What the library knows that no signal says.
@@ -364,6 +366,9 @@ pub fn events(kind: Kind, signals: u32, local: Local) -> i16 {
             set(has(s::READABLE), POLLIN);
             set(gone, POLLHUP);
         }
+        Kind::Process => {
+            set(has(s::TERMINATED), POLLIN);
+        }
     }
     r
 }
@@ -392,8 +397,14 @@ pub fn signals_to_watch(kind: Kind, want: i16, local: Local) -> u32 {
         ..local
     };
     let now = reported(events(kind, 0, local), want);
-    [s::READABLE, s::WRITABLE, s::PEER_CLOSED, s::WRITE_CLOSED]
-        .into_iter()
-        .filter(|&bit| reported(events(kind, bit, local), want) != now)
-        .fold(0, |m, bit| m | bit)
+    [
+        s::READABLE,
+        s::WRITABLE,
+        s::PEER_CLOSED,
+        s::WRITE_CLOSED,
+        s::TERMINATED,
+    ]
+    .into_iter()
+    .filter(|&bit| reported(events(kind, bit, local), want) != now)
+    .fold(0, |m, bit| m | bit)
 }

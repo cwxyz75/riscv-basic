@@ -22,7 +22,7 @@ pub fn file_status(e: VmoError) -> Status {
         // (the range is outside what the VMO can hold, or a size past the user limit)
         VmoError::OutOfRange => Status::InvalidArgs,
         VmoError::Device | VmoError::NotFile | VmoError::Fixed => Status::NotSupported,
-        VmoError::ReadOnly => Status::AccessDenied,
+        VmoError::ReadOnly | VmoError::Sealed => Status::AccessDenied,
         VmoError::Quota => Status::Quota,
         VmoError::NoMemory => Status::NoMemory,
         VmoError::NeedPager | VmoError::Busy => crate::refuse(),
@@ -36,6 +36,8 @@ pub fn file_status(e: VmoError) -> Status {
         // (`NeedGrant` is the write's own carrier, which the kernel's loop takes before it maps a status; `Granted` is `pager_attach_grants`'s, mapped there)
         | VmoError::NeedGrant
         | VmoError::Granted
+        | VmoError::Mapped
+        | VmoError::ParentOpen
         | VmoError::Unclean => Status::BadState,
     }
 }

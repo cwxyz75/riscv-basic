@@ -36,9 +36,6 @@ pub enum WalkEnd {
     },
     /// A `pager_writeback_begin`'s: the VMO's mark (`Vmos::protect_end`).
     Writeback,
-    /// A `vmo_seal`'s (DL3): the sealed child's mark (`Vmos::protect_end`, as a writeback's); each visit takes the write permission and its ceiling off the regions of the
-    /// child in that space as well as off its translations (`AddressSpace::seal_vmo`).
-    Seal,
     /// A `pager_supply`'s: the supply itself (`pager::pager_supply_end`) ends it.
     Supply,
     /// A copy-on-write sync's (T335 slice E, OD285): the walk of one entry a thread logged, over the node and every node below it. No fence is up (a
@@ -139,15 +136,6 @@ pub fn walk_visit<O: crate::Owners + ?Sized, M: PhysMem, X: Machine>(
     if matches!(w.end, WalkEnd::Snapshot { .. }) && machine.skip_cow_protect() {
         return 0;
     }
-    if matches!(w.end, WalkEnd::Seal) {
-        return crate::proc::visit_with(
-            (procs, spaces),
-            mem,
-            machine,
-            (&v, crate::Shoot::Sweep),
-            |space, mem| space.seal_vmo(mem, v.node),
-        );
-    }
     let (first, count) = v.span();
     let protects = w.protects();
     // (this space's harts and ASIDs, read after its entries were changed, and the pages that changed: OD158 (1), T312)
@@ -177,7 +165,7 @@ pub fn walk_end<M: PhysMem>(mem: &mut dyn MemAccess<M>, w: &VmoWalk) -> bool {
     };
     match w.end {
         WalkEnd::Snapshot { source, child } => f.vmos.snapshot_unfence(f.mm, f.jobs, source, child),
-        WalkEnd::Writeback | WalkEnd::Seal => f.vmos.protect_end(w.vmo().id),
+        WalkEnd::Writeback => f.vmos.protect_end(w.vmo().id),
         // (a copy's: its family no longer waits for this walk before a takeover, OD285 (10))
         WalkEnd::Copy => return f.vmos.copy_sync_end(f.mm),
         WalkEnd::Supply => {}

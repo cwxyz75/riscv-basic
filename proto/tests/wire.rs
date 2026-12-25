@@ -2053,15 +2053,12 @@ fn a_drivers_claim_travels_as_its_startup_argument() {
     assert_eq!(Role::from_u32(59), Some(Role::OwnJob));
     assert_eq!(Role::from_u32(60), Some(Role::ServiceLaunchSecond));
     assert_eq!(Role::ServiceLaunchSecond.to_u32(), 60);
-    for (n, r) in [
-        (61, Role::StdinStream),
-        (62, Role::StdoutStream),
-        (63, Role::StderrStream),
-    ] {
-        assert_eq!(Role::from_u32(n), Some(r));
-        assert_eq!(r.to_u32(), n);
+    // DSC2: the descriptor bundle (61 to 63, the standard streams' streams of STR9, are retired)
+    assert_eq!(Role::from_u32(64), Some(Role::Descriptors));
+    assert_eq!(Role::Descriptors.to_u32(), 64);
+    for retired in [61, 62, 63, 65] {
+        assert_eq!(Role::from_u32(retired), None);
     }
-    assert_eq!(Role::from_u32(64), None);
     assert_eq!(
         Role::from_u32(13),
         None,

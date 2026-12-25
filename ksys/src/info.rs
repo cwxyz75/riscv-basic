@@ -258,7 +258,7 @@ enum Target {
     Job(JobId),
 }
 
-/// What the VMO is (STR21, `abi::info::vmo_info_flags`): each bit one field of its record, read in the section the topic already takes; the bits 32 to 39 are DSC4's seals.
+/// What the VMO is (STR21, `abi::info::vmo_info_flags`): each bit one field of its record, read in the section the topic already takes; the bits 32 to 39 are the seals (DSC4).
 /// `obj` is the handle's object flags (the MAKER bit is the handle's, not the VMO's).
 #[inline(never)]
 fn vmo_flags(vmos: &kcore::aspace::Vmos, id: u64, obj: u8) -> u64 {
@@ -276,6 +276,8 @@ fn vmo_flags(vmos: &kcore::aspace::Vmos, id: u64, obj: u8) -> u64 {
         | flag(kind == Some(kcore::aspace::VmoKind::Device), f::PHYSICAL)
         | flag(kind == Some(kcore::aspace::VmoKind::Dma), f::DMA)
         | flag(obj & ipc::vmo_obj::SERVER != 0, f::MAKER)
+        // (DSC4: the seals, bits 32 to 39: what is promised about the VMO is read with what it is)
+        | (u64::from(vmos.seals(id)) << f::SEALS_SHIFT)
 }
 
 /// The VMO topic (`abi::info::VmoInfo`): what the store keeps of VMO `id` (each a field of its record: no walk).

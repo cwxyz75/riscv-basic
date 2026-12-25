@@ -604,8 +604,16 @@ fn sleep_on(h: u64, mask: u32, until: u64) -> Option<Wait> {
 
 const EAGAIN: c_int = 11;
 
-/// Read from a stream socket; `Ok(0)` is end of stream; `Err(errno)`. With `dontwait` (`O_NONBLOCK`) nothing to read is `EAGAIN`.
-pub fn stream_read(h: u64, buf: &mut [u8], dontwait: bool) -> Result<usize, c_int> {
+/// Read from a stream socket; `Ok(0)` is end of stream; `Err(errno)`. The flags of the description (`gate`, DSC3) are asked only when the kernel says nothing is
+/// there: `O_NONBLOCK` makes that `EAGAIN`. With `pair` (a `socketpair`'s end,
+/// whose `gate` is of a shared description) `SHUT_RD` ends the read with what was queued, and a sleep ends when it is made, by any holder.
+pub fn stream_read(
+    h: u64,
+    buf: &mut [u8],
+    gate: crate::descflags::Gate,
+    pair: bool,
+) -> Result<usize, c_int> {
+    use crate::descflags::{NONBLOCK, SHUT_RD};
     if buf.is_empty() {
         return Ok(0);
     }
@@ -614,13 +622,21 @@ pub fn stream_read(h: u64, buf: &mut [u8], dontwait: bool) -> Result<usize, c_in
         match r.status() {
             Some(Status::Ok) => return Ok(r.a1),
             Some(Status::PeerClosed) => return Ok(0),
-            Some(Status::ShouldWait) if dontwait => return Err(EAGAIN),
             Some(Status::ShouldWait) => {
-                match wait_any(
-                    &[(h, sg::READABLE | sg::PEER_CLOSED | sg::WRITE_CLOSED)],
-                    u64::MAX,
-                    true,
-                ) {
+                let flags = gate.flags();
+                if pair && flags & SHUT_RD != 0 {
+                    return Ok(0);
+                }
+                if flags & NONBLOCK != 0 {
+                    return Err(EAGAIN);
+                }
+                let own = (h, sg::READABLE | sg::PEER_CLOSED | sg::WRITE_CLOSED);
+                let shut = if pair { gate.shut_rd_binding() } else { None };
+                let w = match shut {
+                    Some(b) => wait_any(&[own, b], u64::MAX, true),
+                    None => wait_any(&[own], u64::MAX, true),
+                };
+                match w {
                     Wait::Interrupted => return Err(EINTR),
                     Wait::NoRoom => return Err(12),
                     _ => {}
@@ -633,9 +649,14 @@ pub fn stream_read(h: u64, buf: &mut [u8], dontwait: bool) -> Result<usize, c_in
 
 /// Write to a stream socket, waiting for room: the number written, which is less than `data.len()` only if a signal's handler
 /// interrupted after something was written; `Err(EPIPE)` for a closed stream, `Err(EINTR)` if nothing was written.
-/// With `nosignal` (`MSG_NOSIGNAL`) a write that no one will read raises no `SIGPIPE`. With `dontwait` (`O_NONBLOCK`) what does not fit
+/// With `nosignal` (`MSG_NOSIGNAL`) a write that no one will read raises no `SIGPIPE`. With `O_NONBLOCK` in the description's flags (`gate`, DSC3, asked only when there is no room) what does not fit
 /// now is not waited for: the number that did, or `EAGAIN` for none.
-pub fn stream_write(h: u64, data: &[u8], nosignal: bool, dontwait: bool) -> Result<usize, c_int> {
+pub fn stream_write(
+    h: u64,
+    data: &[u8],
+    nosignal: bool,
+    gate: crate::descflags::Gate,
+) -> Result<usize, c_int> {
     let mut done = 0;
     while done < data.len() {
         let n = (data.len() - done).min(rt::abi::limits::SOCKET_BUFFER);
@@ -651,7 +672,7 @@ pub fn stream_write(h: u64, data: &[u8], nosignal: bool, dontwait: bool) -> Resu
                 }
                 return Err(32);
             }
-            Some(Status::ShouldWait) if dontwait => {
+            Some(Status::ShouldWait) if gate.flags() & crate::descflags::NONBLOCK != 0 => {
                 return if done > 0 { Ok(done) } else { Err(EAGAIN) };
             }
             Some(Status::ShouldWait) => {

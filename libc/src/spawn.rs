@@ -9,6 +9,7 @@
 //! call anything but `exec*` and `_exit` (the same rules as POSIX). One `vfork` at a time per process, and the child must be the only thread to call `exec*` or `_exit` meanwhile.
 
 use crate::errno;
+use crate::fd::{Entry, Passing, Spawned};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_void, CStr};
@@ -37,6 +38,8 @@ struct Child {
     /// The process handle, or 0 once the child is known to be over (or for one that ended before it began: a `vfork` child
     /// whose `exec` failed).
     h: u64,
+    /// The koid of the process (0 for one that ended before it began): what a `pidfd` names it by (DSC5).
+    koid: u64,
     done: Option<i32>,
     /// Its stops, as the ports told and `waitpid` was told.
     stops: Stops,
@@ -48,6 +51,8 @@ struct Child {
 struct Children {
     all: BTreeMap<u64, Child>,
     by_pid: BTreeSet<(c_int, u64)>,
+    /// The children by the koid of their process (DSC5): `waitid(P_PIDFD)` and `pidfd_send_signal` find the child a pidfd names without a walk.
+    by_koid: BTreeMap<u64, u64>,
     /// Those that are over and not yet waited for.
     done: BTreeSet<u64>,
     /// Those that are stopped, or whose stop was reported and whose going on was not yet.
@@ -59,12 +64,13 @@ impl Children {
         Children {
             all: BTreeMap::new(),
             by_pid: BTreeSet::new(),
+            by_koid: BTreeMap::new(),
             done: BTreeSet::new(),
             held: BTreeSet::new(),
         }
     }
 
-    fn insert(&mut self, pid: c_int, h: u64, done: Option<i32>) -> u64 {
+    fn insert(&mut self, pid: c_int, h: u64, koid: u64, done: Option<i32>) -> u64 {
         // (under the table's lock, so that who reads it and then takes the lock finds every child below it)
         let serial = NEXT_SERIAL.fetch_add(1, Ordering::SeqCst);
         self.all.insert(
@@ -72,11 +78,15 @@ impl Children {
             Child {
                 pid,
                 h,
+                koid,
                 done,
                 stops: Stops::default(),
             },
         );
         self.by_pid.insert((pid, serial));
+        if koid != 0 {
+            self.by_koid.insert(koid, serial);
+        }
         serial
     }
 
@@ -107,6 +117,9 @@ impl Children {
     fn remove(&mut self, serial: u64) -> Option<Child> {
         let c = self.all.remove(&serial)?;
         self.by_pid.remove(&(c.pid, serial));
+        if c.koid != 0 {
+            self.by_koid.remove(&c.koid);
+        }
         self.done.remove(&serial);
         self.release(serial);
         Some(c)
@@ -235,7 +248,9 @@ fn adopt(pid: c_int, h: u64) -> Result<(c_int, u64), c_int> {
 pub fn adopt_child(pid: c_int, h: u64) -> Result<(c_int, u64), c_int> {
     let pid = if pid != 0 { pid } else { pseudo_pid() };
     // (in the table before it is bound: what the port then says of it finds it)
-    let serial = CHILDREN.lock().insert(pid, h, None);
+    // (the koid is asked before the lock is taken: a system call is not made under it for this)
+    let koid = sys::koids(h).a1 as u64;
+    let serial = CHILDREN.lock().insert(pid, h, koid, None);
     if !crate::reactor::watch_child(h, serial) {
         CHILDREN.lock().remove(serial);
         return Err(11); // EAGAIN
@@ -259,7 +274,7 @@ fn ended_child(code: i32) -> c_int {
     let pid = pseudo_pid();
     {
         let mut g = CHILDREN.lock();
-        let serial = g.insert(pid, 0, Some(code));
+        let serial = g.insert(pid, 0, 0, Some(code));
         g.over(serial);
     }
     crate::reactor::changed();
@@ -313,13 +328,8 @@ fn wait_status(code: i32) -> c_int {
     }
 }
 
-/// A handle for a child's standard stream from our descriptor `fd`: a duplicate, or a stand-in when `fd` is closed (an input
-/// at its end, an output nobody reads).
-fn std_handle(fd: c_int, input: bool) -> Option<u64> {
-    if let Some(h) = crate::fd::stream_handle(fd) {
-        let d = sys::handle_duplicate(h, Rights::SAME.0);
-        return (d.status == 0).then_some(d.a1 as u64);
-    }
+/// A stand-in for a standard stream the child is not given as a socket (an input at its end, an output nobody reads): one end of a new pair, the other closed.
+fn stand_in(input: bool) -> Option<u64> {
     let s = sys::socket_create();
     if s.status != 0 {
         return None;
@@ -329,6 +339,25 @@ fn std_handle(fd: c_int, input: bool) -> Option<u64> {
     let (keep, drop_) = if input { (a, b) } else { (b, a) };
     sys::handle_close(drop_);
     Some(keep)
+}
+
+/// The handle a child's standard stream `slot` is given in the startup message, for a program that reads the roles and not the bundle (a Rust program): a
+/// duplicate of the socket if descriptor `slot` is one (a terminal, a pipe's end, a `socketpair`'s), with the marker `tty` for the environment if it is
+/// the terminal; else a stand-in. (A C program reads descriptor `slot` from the bundle, which wins; the handle is then closed.)
+fn role_handle(passing: &Passing, slot: usize) -> Option<(u64, Option<&'static str>)> {
+    let found = passing
+        .entries
+        .binary_search_by_key(&slot, |(n, _)| *n)
+        .ok()
+        .map(|i| &passing.entries[i].1);
+    if let Some(Entry::Stream(s)) = found {
+        let d = sys::handle_duplicate(s.h, crate::fd::rights_for_child(s.h, s.kind));
+        if d.status != 0 {
+            return None;
+        }
+        return Some((d.a1 as u64, s.tty.then_some("tty")));
+    }
+    stand_in(slot == 0).map(|h| (h, None))
 }
 
 fn status_errno(st: i32) -> c_int {
@@ -435,11 +464,13 @@ pub fn is_limits(v: &[u8]) -> bool {
         .is_some_and(|rest| rest.first() == Some(&b'='))
 }
 
+/// Start `prog` with what `passing` gives it: the three standard streams in the startup message (for a program that reads those) and every descriptor
+/// that crosses in a bundle (for the C library, which reads it before `main`). The process handle and the pid, or an `errno`. `passing` is spent.
 fn start(
     prog: &[u8],
     argv: &[Vec<u8>],
     env: &[Vec<u8>],
-    fds: [c_int; 3],
+    mut passing: Passing,
 ) -> Result<(u64, c_int), c_int> {
     let ch = SPAWN_CH.load(Ordering::Relaxed);
     if ch == 0 {
@@ -468,8 +499,7 @@ fn start(
         return Err(7);
     }
     let txid = NEXT_TX.fetch_add(1, Ordering::Relaxed);
-    // the standard streams: the environment says which are the terminal and which are files (the shell passes it on), whatever the
-    // caller's own environment said about its own
+    // the standard streams: the environment says which are the terminal (the shell passes it on), whatever the caller's own environment said about its own
     let mut env2: Vec<Vec<u8>> = env
         .iter()
         .filter(|v| {
@@ -481,26 +511,15 @@ fn start(
         .cloned()
         .collect();
     env2.extend(crate::fd::limits_env());
-    let mut hs: Vec<u64> = alloc::vec![0u64; 3];
-    // the streams of the standard streams that are files (STR9): their bits, and the handles, which follow the three in the order of the streams
-    let mut stream_bits = 0u32;
-    let mut streams: Vec<u64> = Vec::new();
-    let close_made = |hs: &[u64], streams: &[u64]| {
-        for &h in hs.iter().filter(|&&h| h != 0).chain(streams) {
+    let mut hs: Vec<u64> = Vec::new();
+    let close_made = |hs: &[u64]| {
+        for &h in hs {
             sys::handle_close(h);
         }
     };
-    for (i, fd) in fds.iter().enumerate() {
-        let got = match crate::fd::stdio_for_child(*fd) {
-            Some((h, marker, stream)) => {
-                if stream != 0 {
-                    stream_bits |= [
-                        proto::spawn::FLAG_STDIN_STREAM,
-                        proto::spawn::FLAG_STDOUT_STREAM,
-                        proto::spawn::FLAG_STDERR_STREAM,
-                    ][i];
-                    streams.push(stream);
-                }
+    for i in 0..3 {
+        match role_handle(&passing, i) {
+            Some((h, marker)) => {
                 if let Some(m) = marker {
                     env2.push(
                         [b"STDIN=" as &[u8], b"STDOUT=", b"STDERR="][i]
@@ -510,32 +529,34 @@ fn start(
                             .collect(),
                     );
                 }
-                Some(h)
+                hs.push(h);
             }
-            None => std_handle(*fd, i == 0),
-        };
-        match got {
-            Some(h) => hs[i] = h,
             None => {
-                close_made(&hs[..i], &streams);
+                close_made(&hs);
                 return Err(24);
             }
         }
     }
-    hs.extend_from_slice(&streams);
+    // every descriptor that crosses, in one channel the shell and the launcher pass on unread (DSC2)
+    let bundle = match crate::bundle::send(&mut passing) {
+        Ok(b) => b,
+        Err(e) => {
+            close_made(&hs);
+            return Err(e);
+        }
+    };
+    hs.push(bundle);
     let e: Vec<&[u8]> = env2.iter().map(|v| v.as_slice()).collect();
-    let req = match proto::spawn::encode_with_streams(txid, prog, &a, &e, stream_bits) {
+    let req = match proto::spawn::encode_with(txid, prog, &a, &e, true) {
         Ok(r) => r,
         Err(_) => {
             // E2BIG: the duplicated handles were not sent
-            for &h in &hs {
-                sys::handle_close(h);
-            }
+            close_made(&hs);
             return Err(7);
         }
     };
-    // Strings over the inline limit go in a VMO charged to this program's own job, the request's fourth handle: the shell reads it and closes its
-    // handle, and the memory is freed with the last one.
+    // Strings over the inline limit go in a VMO charged to this program's own job, the request's last handle: the shell reads it and closes its handle, and the
+    // memory is freed with the last one.
     let req = match req {
         proto::spawn::Encoded::Inline(b) => b,
         proto::spawn::Encoded::Split { head, strings } => match strings_vmo(&strings) {
@@ -544,16 +565,20 @@ fn start(
                 head
             }
             Err(e) => {
-                for &h in &hs {
-                    sys::handle_close(h);
-                }
+                close_made(&hs);
                 return Err(e);
             }
         },
     };
     match shell_call(ch, &req, &hs) {
         Ok((reply, h)) => match proto::spawn::decode_reply(&reply) {
-            Some((_, 0, pid)) if h.is_some() => Ok((h.unwrap_or(0), pid as c_int)),
+            Some((_, 0, pid)) if h.is_some() => {
+                // (the start went: a file with no stream of its own is written at its end by both sides from now on)
+                for f in &passing.appends {
+                    f.set_append();
+                }
+                Ok((h.unwrap_or(0), pid as c_int))
+            }
             Some((_, st, _)) => {
                 if let Some(x) = h {
                     sys::handle_close(x);
@@ -570,9 +595,7 @@ fn start(
         Err(e) => {
             if !e.sent {
                 // E2BIG-like refusals before anything left: the duplicated handles were not sent
-                for &h in &hs {
-                    sys::handle_close(h);
-                }
+                close_made(&hs);
             }
             Err(e.errno)
         }
@@ -611,6 +634,12 @@ pub static FORWARD_TO: AtomicU32 = AtomicU32::new(0);
 /// `kill`: a signal to this process runs through `raise`; one to a program in the chain goes through the shell, and SIGKILL
 /// to a child this process holds ends it at once.
 pub fn kill_pid(pid: c_int, sig: c_int) -> c_int {
+    kill_sel(pid, sig, 0)
+}
+
+/// [`kill_pid`], and with a `koid` the child that process names, found by it under one take of the lock (a pidfd: another child with the same number, or a pid
+/// that is gone, is not it; a child that has been reaped is `ESRCH`).
+fn kill_sel(pid: c_int, sig: c_int, koid: u64) -> c_int {
     if !(0..=64).contains(&sig) {
         errno::set(22);
         return -1;
@@ -619,13 +648,25 @@ pub fn kill_pid(pid: c_int, sig: c_int) -> c_int {
         errno::set(3); // process groups are not emulated
         return -1;
     }
-    if crate::sig::own_pid() != 0 && pid as u32 == crate::sig::own_pid() {
+    if koid == 0 && crate::sig::own_pid() != 0 && pid as u32 == crate::sig::own_pid() {
         return crate::sig::raise(sig);
     }
+    let find = |g: &Children| {
+        if koid != 0 {
+            g.by_koid.get(&koid).copied()
+        } else {
+            g.of(pid)
+        }
+    };
     // (the handle of a child is used under the lock: it is closed, under it, as soon as the child's end is heard of)
     let held = {
         let g = CHILDREN.lock();
-        let serial = g.of(pid);
+        let serial = find(&g);
+        if koid != 0 && serial.is_none() {
+            drop(g);
+            errno::set(3);
+            return -1;
+        }
         match serial.and_then(|serial| g.all.get(&serial)) {
             // a child that is over and not yet waited for: a signal to it does nothing
             Some(c) if c.h == 0 => return 0,
@@ -666,7 +707,7 @@ pub fn kill_pid(pid: c_int, sig: c_int) -> c_int {
             // the shell has no channel to it: a signal that would end it ends it (the others have nowhere to go)
             if !matches!(sig, 17..=23 | 28) {
                 let g = CHILDREN.lock();
-                if let Some(c) = g.of(pid).and_then(|serial| g.all.get(&serial)) {
+                if let Some(c) = find(&g).and_then(|serial| g.all.get(&serial)) {
                     if c.h != 0 {
                         sys::process_kill(c.h, -1);
                     }
@@ -865,8 +906,9 @@ unsafe fn exec_start(
         Some(e) => string_array(e),
         None => current_env(),
     };
-    // the program is named by the file; `argv[0]` is what the program sees (an applet name, usually)
-    start(&name, &args, &env, [0, 1, 2])
+    // the program is named by the file; `argv[0]` is what the program sees (an applet name, usually). Every descriptor not marked close-on-exec crosses (a
+    // standard stream marked close-on-exec is not passed: the program sees it closed), and so does the working directory.
+    start(&name, &args, &env, Spawned::of_table()?.passing()?)
 }
 
 unsafe fn exec_with(
@@ -890,8 +932,11 @@ unsafe fn exec_with(
                 }
             }
             // not a `vfork` child: this process becomes the program (it runs, and this one ends with its status); what is
-            // sent to this process meanwhile is the program's, so it is passed on
+            // sent to this process meanwhile is the program's, so it is passed on. The program has started, so what this process
+            // held is let go of: the program has its own (a pipe's reader must see the end when the program closes it). Not before:
+            // a start that failed changes nothing, and not in a `vfork` child, which is its parent.
             FORWARD_TO.store(pid as u32, Ordering::Relaxed);
+            crate::fd::release_for_exec();
             loop {
                 match crate::sig::wait_any(&[(h, signals::TERMINATED)], u64::MAX, true) {
                     crate::sig::Wait::Ready(_) => break,
@@ -940,10 +985,18 @@ pub unsafe extern "C" fn execvpe(
 
 // ---- posix_spawn ----
 
-/// `posix_spawn_file_actions_t` is `{ void *actions }`: a boxed list of (kind, fd, newfd).
+/// One file action, kept until the spawn.
+enum Action {
+    Dup2(c_int, c_int),
+    Close(c_int),
+    Open(c_int, Vec<u8>, c_int),
+    Chdir(Vec<u8>),
+}
+
+/// `posix_spawn_file_actions_t` is `{ void *actions }`: a boxed list of actions.
 #[repr(C)]
 pub struct FileActions {
-    list: *mut Vec<(u8, c_int, c_int)>,
+    list: *mut Vec<Action>,
 }
 
 #[no_mangle]
@@ -961,17 +1014,28 @@ pub unsafe extern "C" fn posix_spawn_file_actions_destroy(fa: *mut FileActions) 
     0
 }
 
+unsafe fn add_action(fa: *mut FileActions, a: Action) -> c_int {
+    if (*fa).list.is_null() {
+        return 22;
+    }
+    let l = &mut *(*fa).list;
+    if l.try_reserve(1).is_err() {
+        return 12;
+    }
+    l.push(a);
+    0
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn posix_spawn_file_actions_adddup2(
     fa: *mut FileActions,
     fd: c_int,
     to: c_int,
 ) -> c_int {
-    if (*fa).list.is_null() {
-        return 22;
+    if fd < 0 || to < 0 {
+        return 9;
     }
-    (*(*fa).list).push((0, fd, to));
-    0
+    add_action(fa, Action::Dup2(fd, to))
 }
 
 #[no_mangle]
@@ -979,11 +1043,69 @@ pub unsafe extern "C" fn posix_spawn_file_actions_addclose(
     fa: *mut FileActions,
     fd: c_int,
 ) -> c_int {
-    if (*fa).list.is_null() {
+    if fd < 0 {
+        return 9;
+    }
+    add_action(fa, Action::Close(fd))
+}
+
+/// `addopen`: at the spawn, `path` is opened with `flags` and is descriptor `fd` of the program (what `open` would do, in the order the actions were added).
+/// `mode` is not used: the file systems here give files one mode.
+#[no_mangle]
+pub unsafe extern "C" fn posix_spawn_file_actions_addopen(
+    fa: *mut FileActions,
+    fd: c_int,
+    path: *const c_char,
+    flags: c_int,
+    _mode: u32,
+) -> c_int {
+    if fd < 0 {
+        return 9;
+    }
+    if path.is_null() {
         return 22;
     }
-    (*(*fa).list).push((1, fd, 0));
-    0
+    let p = CStr::from_ptr(path).to_bytes();
+    let mut v = Vec::new();
+    if v.try_reserve_exact(p.len()).is_err() {
+        return 12;
+    }
+    v.extend_from_slice(p);
+    add_action(fa, Action::Open(fd, v, flags))
+}
+
+/// `addchdir_np` (glibc 2.29, musl 1.2.5): the program's working directory is `path`.
+#[no_mangle]
+pub unsafe extern "C" fn posix_spawn_file_actions_addchdir_np(
+    fa: *mut FileActions,
+    path: *const c_char,
+) -> c_int {
+    if path.is_null() {
+        return 22;
+    }
+    let p = CStr::from_ptr(path).to_bytes();
+    let mut v = Vec::new();
+    if v.try_reserve_exact(p.len()).is_err() {
+        return 12;
+    }
+    v.extend_from_slice(p);
+    add_action(fa, Action::Chdir(v))
+}
+
+/// The descriptors a program is started with when its starter asked for `actions` (none: the starter's own, as `exec` has them): the table is a copy and
+/// each action is done to the copy in order, so an action that fails fails the start with nothing begun and nothing of the caller's changed. There is no
+/// `POSIX_SPAWN_CLOEXEC_DEFAULT` (a glibc 2.34 extension): a descriptor is passed unless it is close-on-exec, and the attribute is not looked at.
+fn passing_for(actions: Option<&[Action]>) -> Result<Passing, c_int> {
+    let mut sp = Spawned::of_table()?;
+    for a in actions.unwrap_or(&[]) {
+        match a {
+            Action::Dup2(f, t) => sp.dup2(*f, *t)?,
+            Action::Close(f) => sp.close(*f)?,
+            Action::Open(f, p, fl) => sp.open(*f, p, *fl)?,
+            Action::Chdir(p) => sp.chdir(p)?,
+        }
+    }
+    sp.passing()
 }
 
 unsafe fn spawn_impl(
@@ -997,27 +1119,16 @@ unsafe fn spawn_impl(
         Ok(p) => p,
         Err(e) => return e,
     };
-    // the child's standard streams: ours, then what the file actions say (dup2 of one standard stream onto another, close)
-    let mut map = [0 as c_int, 1, 2];
-    let mut closed = [false; 3];
-    if !fa.is_null() && !(*fa).list.is_null() {
-        for &(kind, fd, to) in (*(*fa).list).iter() {
-            match kind {
-                0 if (0..3).contains(&to) && (0..3).contains(&fd) => {
-                    map[to as usize] = map[fd as usize];
-                    closed[to as usize] = closed[fd as usize];
-                }
-                1 if (0..3).contains(&fd) => closed[fd as usize] = true,
-                _ => return 38, // a file action on anything but the standard streams
-            }
-        }
-    }
-    for i in 0..3 {
-        if closed[i] {
-            map[i] = -1;
-        }
-    }
-    match start(&name, &args, &string_array(envp), map) {
+    let actions = if !fa.is_null() && !(*fa).list.is_null() {
+        Some((*(*fa).list).as_slice())
+    } else {
+        None
+    };
+    let passing = match passing_for(actions) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    match start(&name, &args, &string_array(envp), passing) {
         Ok((h, spid)) => match adopt(spid, h) {
             Ok((p, _)) => {
                 if !pid.is_null() {
@@ -1071,21 +1182,80 @@ enum Look {
     Wait,
 }
 
-/// Look for a child that `waitpid(pid, _, options)` has something to say about (`pid` 0 or less: any), and take it. Constant
-/// work whatever the number of children: the ended and the stopped ones are kept aside.
-fn look(pid: c_int, options: c_int) -> Look {
-    let mut g = CHILDREN.lock();
-    let over = if pid > 0 {
-        if g.with(pid).next().is_none() {
-            return Look::None;
+/// Which children a wait is for (DSC5): any, the ones with a pid, or the one a `pidfd` names by the koid of its process (found by `Children::by_koid`).
+#[derive(Clone, Copy)]
+enum Sel {
+    Any,
+    Pid(c_int),
+    Koid(u64),
+}
+
+impl Sel {
+    /// `waitpid`'s argument: a pid above 0, or any.
+    fn of_pid(pid: c_int) -> Sel {
+        if pid > 0 {
+            Sel::Pid(pid)
+        } else {
+            Sel::Any
         }
-        let over = g.with(pid).find(|s| g.done.contains(s));
-        over
-    } else {
-        g.done.iter().next().copied()
+    }
+}
+
+/// What a wait asks for: `waitpid` is `exited` and takes what it reports; `waitid` says which of the three it wants (`WEXITED`) and whether it takes (`WNOWAIT`).
+#[derive(Clone, Copy)]
+struct Ask {
+    sel: Sel,
+    options: c_int,
+    exited: bool,
+    nowait: bool,
+}
+
+/// Look for a child that `ask` has something to say about, and take it (`waitpid(pid, _, options)` is `Sel::of_pid(pid)`, `exited`, not `nowait`; a pid 0 or less is any). Constant
+/// work whatever the number of children: the ended and the stopped ones are kept aside.
+fn look_for(ask: Ask) -> Look {
+    let Ask {
+        sel,
+        options,
+        exited,
+        nowait,
+    } = ask;
+    let mut g = CHILDREN.lock();
+    let target = match sel {
+        Sel::Koid(k) => match g.by_koid.get(&k) {
+            Some(&s) => Some(s),
+            None => return Look::None,
+        },
+        _ => None,
     };
-    if let Some(c) = over.and_then(|s| g.remove(s)) {
-        return Look::Found(c.pid, wait_status(c.done.unwrap_or(0)));
+    let over = match sel {
+        Sel::Pid(pid) => {
+            if g.with(pid).next().is_none() {
+                return Look::None;
+            }
+            if exited {
+                g.with(pid).find(|s| g.done.contains(s))
+            } else {
+                None
+            }
+        }
+        Sel::Koid(_) => target.filter(|s| exited && g.done.contains(s)),
+        Sel::Any => {
+            if exited {
+                g.done.iter().next().copied()
+            } else {
+                None
+            }
+        }
+    };
+    if let Some(serial) = over {
+        if nowait {
+            // (`WNOWAIT`: it is reported and stays, to be waited for again)
+            if let Some(c) = g.all.get(&serial) {
+                return Look::Found(c.pid, wait_status(c.done.unwrap_or(0)));
+            }
+        } else if let Some(c) = g.remove(serial) {
+            return Look::Found(c.pid, wait_status(c.done.unwrap_or(0)));
+        }
     }
     if g.all.is_empty() {
         return Look::None;
@@ -1093,18 +1263,30 @@ fn look(pid: c_int, options: c_int) -> Look {
     // a stop is reported once to `WUNTRACED`, and the continue after it once to `WCONTINUED`
     let mut report = None;
     let Children { all, held, .. } = &mut *g;
-    for &serial in held.iter() {
+    // (a pidfd's child alone: no walk of the others)
+    let only = target.filter(|t| held.contains(t));
+    for &serial in held
+        .iter()
+        .filter(|s| target.is_none() || Some(**s) == only)
+    {
         let Some(c) = all.get_mut(&serial) else {
             continue;
         };
-        if pid > 0 && c.pid != pid {
-            continue;
+        match sel {
+            Sel::Pid(pid) if c.pid != pid => continue,
+            Sel::Koid(_) if Some(serial) != target => continue,
+            _ => {}
         }
         // (without `WUNTRACED` a stop is left to be told; the going on after one that was told is taken either way)
         if c.stops.stopped() && options & WUNTRACED == 0 {
             continue;
         }
-        match c.stops.report(options & WCONTINUED != 0) {
+        let said = if nowait {
+            c.stops.peek(options & WCONTINUED != 0)
+        } else {
+            c.stops.report(options & WCONTINUED != 0)
+        };
+        match said {
             Some(Report::Stopped) => {
                 report = Some((c.pid, (19 << 8) | 0x7f)); // stopped by SIGSTOP
                 break;
@@ -1122,6 +1304,34 @@ fn look(pid: c_int, options: c_int) -> Look {
     }
 }
 
+/// Wait as `ask` says: the child found (its pid and wait status), `Ok(None)` for `WNOHANG` with nothing to report, or the errno (`ECHILD`: nothing to wait for; `EINTR`).
+fn wait_for(ask: Ask) -> Result<Option<(c_int, c_int)>, c_int> {
+    let again = |ask: Ask| match look_for(ask) {
+        Look::Found(p, st) => Some(Ok(Some((p, st)))),
+        Look::None => Some(Err(10)), // ECHILD
+        Look::Wait => None,
+    };
+    loop {
+        // (read before the children are looked at: what is recorded after this ends the wait below)
+        let seen = crate::reactor::changes();
+        crate::reactor::check();
+        if let Some(r) = again(ask) {
+            return r;
+        }
+        if ask.options & WNOHANG != 0 {
+            return Ok(None);
+        }
+        // (a continue someone else makes raises the child's RESUMED signal, which the port tells of: the wait has no deadline, NR13)
+        if let crate::sig::Wait::Interrupted = crate::sig::wait_change(seen, u64::MAX, true) {
+            // (the signal may be the news of this child's end: it is then reported, as the call's answer comes first)
+            if let Look::Found(p, st) = look_for(ask) {
+                return Ok(Some((p, st)));
+            }
+            return Err(4); // EINTR
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int {
     let give = |found: c_int, st: c_int| {
@@ -1133,27 +1343,216 @@ pub unsafe extern "C" fn waitpid(pid: c_int, status: *mut c_int, options: c_int)
         crate::sig::deliver();
         found
     };
-    loop {
-        // (read before the children are looked at: what is recorded after this ends the wait below)
-        let seen = crate::reactor::changes();
-        crate::reactor::check();
-        match look(pid, options) {
-            Look::Found(p, st) => return give(p, st),
-            Look::None => {
-                errno::set(10); // ECHILD
+    match wait_for(Ask {
+        sel: Sel::of_pid(pid),
+        options,
+        exited: true,
+        nowait: false,
+    }) {
+        Ok(Some((p, st))) => give(p, st),
+        Ok(None) => 0,
+        Err(e) => {
+            errno::set(e);
+            -1
+        }
+    }
+}
+
+const P_ALL: c_int = 0;
+const P_PID: c_int = 1;
+const P_PGID: c_int = 2;
+const P_PIDFD: c_int = 3;
+const WEXITED: c_int = 4;
+const WNOWAIT: c_int = 0x0100_0000;
+const SIGCHLD: i32 = 17;
+
+/// `waitid` (DSC5): P_ALL, P_PID and P_PIDFD, with `WEXITED`, `WSTOPPED`, `WCONTINUED`, `WNOHANG` and `WNOWAIT`. P_PGID is `EINVAL`: there are no process groups to wait for (SGN7).
+/// A report is a `siginfo_t` (`si_signo` SIGCHLD, `si_code` CLD_*, `si_pid`, `si_uid`, `si_status`); with nothing to report under `WNOHANG` it is all zeros and the call returns 0.
+#[no_mangle]
+pub unsafe extern "C" fn waitid(idtype: c_int, id: u32, info: *mut u8, options: c_int) -> c_int {
+    const KNOWN: c_int = WNOHANG | WEXITED | WUNTRACED | WCONTINUED | WNOWAIT;
+    if options & !KNOWN != 0 || options & (WEXITED | WUNTRACED | WCONTINUED) == 0 {
+        errno::set(22);
+        return -1;
+    }
+    let mut options = options;
+    let mut nonblocking = false;
+    let sel = match idtype {
+        P_ALL => Sel::Any,
+        P_PID if (id as c_int) <= 0 => {
+            errno::set(22);
+            return -1;
+        }
+        P_PIDFD if (id as c_int) < 0 => {
+            errno::set(22);
+            return -1;
+        }
+        P_PID => Sel::Pid(id as c_int),
+        P_PGID => {
+            errno::set(22); // (no process groups until SGN7)
+            return -1;
+        }
+        P_PIDFD => match crate::fdkinds::pidfd_of(id as c_int) {
+            Ok(p) => {
+                if p.nonblock {
+                    // (`PIDFD_NONBLOCK`: the wait does not block, and with nothing to report is `EAGAIN` unless the caller asked for `WNOHANG` itself)
+                    nonblocking = options & WNOHANG == 0;
+                    options |= WNOHANG;
+                }
+                if p.koid != 0 {
+                    Sel::Koid(p.koid)
+                } else {
+                    Sel::Pid(p.pid)
+                }
+            }
+            Err(e) => {
+                errno::set(e);
                 return -1;
             }
-            Look::Wait if options & WNOHANG != 0 => return 0,
-            Look::Wait => {}
-        }
-        // (a continue someone else makes raises the child's RESUMED signal, which the port tells of: the wait has no deadline, NR13)
-        if let crate::sig::Wait::Interrupted = crate::sig::wait_change(seen, u64::MAX, true) {
-            // (the signal may be the news of this child's end: it is then reported, as the call's answer comes first)
-            if let Look::Found(p, st) = look(pid, options) {
-                return give(p, st);
-            }
-            errno::set(4); // EINTR
+        },
+        _ => {
+            errno::set(22);
             return -1;
+        }
+    };
+    if !info.is_null() {
+        // SAFETY: the caller's `siginfo_t`, 128 bytes (the contract of `waitid`).
+        core::ptr::write_bytes(info, 0, SIGINFO_BYTES);
+    }
+    match wait_for(Ask {
+        sel,
+        options,
+        exited: options & WEXITED != 0,
+        nowait: options & WNOWAIT != 0,
+    }) {
+        Ok(Some((pid, st))) => {
+            if !info.is_null() {
+                let (code, status) = if st == 0xffff {
+                    (CLD_CONTINUED, SIGCONT as c_int)
+                } else if st & 0xff == 0x7f {
+                    (CLD_STOPPED, (st >> 8) & 0xff)
+                } else if st & 0x7f == 0 {
+                    (CLD_EXITED, (st >> 8) & 0xff)
+                } else {
+                    (CLD_KILLED, st & 0x7f)
+                };
+                // SAFETY: the caller's `siginfo_t` (128 bytes): `si_signo`, `si_errno`, `si_code`, then `si_pid`, `si_uid` and `si_status` where the union of the SIGCHLD fields starts.
+                (info as *mut i32).write(SIGCHLD);
+                (info.add(8) as *mut i32).write(i32::from(code));
+                (info.add(16) as *mut i32).write(pid);
+                (info.add(20) as *mut u32).write(crate::compat::getuid());
+                (info.add(24) as *mut i32).write(status);
+            }
+            crate::sig::deliver();
+            0
+        }
+        Ok(None) if nonblocking => {
+            errno::set(11); // EAGAIN
+            -1
+        }
+        Ok(None) => 0,
+        Err(e) => {
+            errno::set(e);
+            -1
+        }
+    }
+}
+
+/// `sizeof(siginfo_t)`.
+const SIGINFO_BYTES: usize = 128;
+
+// ---- pidfd (DSC5) ----
+
+/// What a `pidfd` is made of: the process handle (a duplicate, 0 if the child was over and its handle gone when it was made), the pid and the koid.
+pub struct PidRef {
+    pub handle: u64,
+    pub pid: c_int,
+    pub koid: u64,
+}
+
+/// `pidfd_open(pid)`: the child of this process with that pid. `ESRCH` for any other: until the process server can give a handle to a process that is not a child (SGN7), there is none to hold.
+pub fn pid_open(pid: c_int) -> Result<PidRef, c_int> {
+    if pid <= 0 {
+        return Err(22);
+    }
+    let g = CHILDREN.lock();
+    let Some(c) = g.of(pid).and_then(|s| g.all.get(&s)) else {
+        return Err(3); // ESRCH
+    };
+    if c.h == 0 {
+        // (over, and its handle was let go when its end was heard of: the pidfd is ready, and holds nothing)
+        return Ok(PidRef {
+            handle: 0,
+            pid: c.pid,
+            koid: c.koid,
+        });
+    }
+    let d = sys::handle_duplicate(c.h, Rights::SAME.0);
+    if d.status != 0 {
+        return Err(
+            if d.status == rt::abi::status::Status::AccessDenied.code() {
+                1
+            } else {
+                12
+            },
+        );
+    }
+    Ok(PidRef {
+        handle: d.a1 as u64,
+        pid: c.pid,
+        koid: c.koid,
+    })
+}
+
+/// `pidfd_send_signal`: a signal to the process a pidfd names. A child of this process is signalled as `kill` does it (the one the pidfd's koid names, whatever pid another child may have); one
+/// that is not (a pidfd a parent passed on) is killed by its handle for SIGKILL and asked of the shell for the others; one that is over, and not a child waiting for its parent, is `ESRCH`.
+pub fn pid_signal(p: &PidRef, sig: c_int) -> c_int {
+    let child = p.koid != 0 && CHILDREN.lock().by_koid.contains_key(&p.koid);
+    if child {
+        return kill_sel(p.pid, sig, p.koid);
+    }
+    let over = p.handle == 0 || sys::object_signals(p.handle).a1 as u32 & signals::TERMINATED != 0;
+    if over {
+        errno::set(3);
+        return -1;
+    }
+    if !(0..=64).contains(&sig) {
+        errno::set(22);
+        return -1;
+    }
+    if sig == 0 {
+        return 0;
+    }
+    if sig == 9 {
+        sys::process_kill(p.handle, -1);
+        return 0;
+    }
+    // (a process that is not this one's child: stopped and continued through the handle, as a child is; the rest through the shell, which may not know it, and then
+    // a signal that would end it ends it, as for a child)
+    if sig == 19 || sig == 18 {
+        let r = if sig == 19 {
+            sys::process_suspend(p.handle)
+        } else {
+            sys::process_resume(p.handle)
+        };
+        if r.status == 0 {
+            if sig == 18 {
+                let _ = signal_via_shell(p.pid, 18);
+            }
+            return 0;
+        }
+    }
+    match signal_via_shell(p.pid, sig) {
+        Ok(()) => 0,
+        Err(3) => {
+            if !matches!(sig, 17..=23 | 28) {
+                sys::process_kill(p.handle, -1);
+            }
+            0
+        }
+        Err(e) => {
+            errno::set(e);
+            -1
         }
     }
 }
@@ -1192,12 +1591,13 @@ pub extern "C" fn kill(pid: c_int, sig: c_int) -> c_int {
 
 // ---- system and popen: the command goes to the compat shell (BusyBox `hush`, work item T139) ----
 
-/// Start `busybox hush -c cmd` with the standard streams from `fds`.
-unsafe fn start_shell(cmd: *const c_char, fds: [c_int; 3]) -> Result<(u64, c_int), c_int> {
+/// Start `busybox hush -c cmd` with the descriptors `actions` makes of the caller's (as `posix_spawn` with those file actions would).
+unsafe fn start_shell(cmd: *const c_char, actions: &[Action]) -> Result<(u64, c_int), c_int> {
     let line = CStr::from_ptr(cmd).to_bytes().to_vec();
     let argv: Vec<Vec<u8>> =
         alloc::vec![b"busybox".to_vec(), b"hush".to_vec(), b"-c".to_vec(), line];
-    start(b"busybox", &argv, &current_env(), fds)
+    let passing = passing_for(Some(actions))?;
+    start(b"busybox", &argv, &current_env(), passing)
 }
 
 /// `system`: run the command with `hush` and wait; a null command asks whether there is a shell (there is, if this program may
@@ -1207,7 +1607,7 @@ pub unsafe extern "C" fn system(cmd: *const c_char) -> c_int {
     if cmd.is_null() {
         return c_int::from(SPAWN_CH.load(Ordering::Relaxed) != 0);
     }
-    match start_shell(cmd, [0, 1, 2]) {
+    match start_shell(cmd, &[]) {
         Ok((h, pid)) => {
             let pid = match adopt(pid, h) {
                 Ok((pid, _)) => pid,
@@ -1249,8 +1649,15 @@ pub unsafe extern "C" fn popen(cmd: *const c_char, mode: *const c_char) -> *mut 
     } else {
         (fds[1], fds[0])
     };
-    let map = if read { [0, theirs, 2] } else { [theirs, 1, 2] };
-    let started = start_shell(cmd, map);
+    // (this end is ours alone: a program started later does not get it)
+    crate::fd::fcntl(mine, 2, 1);
+    // the shell's own end is the pipe's other end on its standard output (reading) or input (writing); the number it was made at is closed for it
+    let target = if read { 1 } else { 0 };
+    let mut actions = alloc::vec![Action::Dup2(theirs, target)];
+    if theirs != target {
+        actions.push(Action::Close(theirs));
+    }
+    let started = start_shell(cmd, &actions);
     crate::fd::close(theirs);
     match started {
         Ok((h, pid)) => {
