@@ -1656,7 +1656,7 @@ fn call_timed_out<M: PhysMem>(
 ) -> Option<Reply> {
     let fate = ipc::call_interrupt(
         &mut objs.view(),
-        handles.table(),
+        Some(handles.table()),
         (c.end, c.id),
         c.held(),
         ipc::Unread::End,
@@ -1690,7 +1690,7 @@ fn call_interrupted<M: PhysMem>(
 ) -> Reply {
     let fate = ipc::call_interrupt(
         &mut objs.view(),
-        handles.table(),
+        Some(handles.table()),
         (c.end, c.id),
         c.held(),
         ipc::Unread::Park,

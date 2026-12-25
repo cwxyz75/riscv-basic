@@ -345,7 +345,7 @@ impl World {
         let mut c = self.reg.cx();
         let r = call_interrupt(
             &mut c.view(),
-            &mut self.caller,
+            Some(&mut self.caller),
             (end, id),
             held,
             unread,
@@ -474,6 +474,39 @@ fn a_timed_out_call_the_server_never_read_is_withdrawn_with_its_handles() {
         w.time_out(id, &[ev]),
         Interrupt::Ended,
         "the record is gone"
+    );
+    w.reg.cx().obs_audit().unwrap();
+}
+
+/// IPK5: a killed caller with no table to put the handles back in (`None`: the call's section could not be made) still takes an unread request back, and its handles
+/// are released, not leaked.
+#[test]
+fn a_withdraw_with_no_table_releases_the_handles() {
+    let mut w = world();
+    let base = w.reg.cx().meter();
+    let live = w.reg.cx().live();
+    let ev = event_create(&mut w.reg.cx(), &mut w.caller).unwrap();
+    let id = w.call_with(1, &[ev]);
+    let end = w.caller_end();
+    {
+        let mut c = w.reg.cx();
+        let r = call_interrupt(
+            &mut c.view(),
+            None,
+            (end, id),
+            &[ev],
+            Unread::End,
+            &mut w.jobs,
+        );
+        assert_eq!(r, Interrupt::Withdrawn);
+        c.release_noted();
+    }
+    assert!(w.server_is_empty(), "the request left the server's queue");
+    assert_eq!(w.reg.cx().meter(), base);
+    assert_eq!(
+        w.reg.cx().live(),
+        live,
+        "the event was released with its last reference"
     );
     w.reg.cx().obs_audit().unwrap();
 }

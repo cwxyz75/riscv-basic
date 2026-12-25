@@ -2038,6 +2038,18 @@ fn end_without_cx(call: &ksys::Call) {
     {
         let _pin = klock::kdomain::pin();
         let mut v = View::new(shared, timers, &mut ans);
+        // (IPK5: a killed caller takes back a request the server has not read, as with a context: with no table to put the handles back in (it goes with the process)
+        // they are released, and the slots held for them are the table's teardown's. A call that is not killed keeps its request, as it did)
+        if super::lifecycle::killed_now().is_some() {
+            ipc::call_interrupt(
+                &mut v,
+                None,
+                (call.end, call.id),
+                call.held(),
+                ipc::Unread::End,
+                &mut kmem::lazy_jobs(),
+            );
+        }
         ipc::call_end(&mut v, call.end, call.id, &mut kmem::lazy_jobs());
     }
     finish_without_cx(&mut ans);
