@@ -226,6 +226,8 @@ pub const CALLS: &[usize] = &[
     nr::SOCKET_CREATE,
     nr::SOCKET_WRITE,
     nr::SOCKET_READ,
+    nr::SOCKET_WRITEV,
+    nr::SOCKET_READV,
     nr::SOCKET_SHUTDOWN,
     nr::SOCKET_SET_CAPACITY,
     nr::EVENT_CREATE,
@@ -276,9 +278,12 @@ fn wants(n: usize) -> Option<Kind> {
         nr::CHANNEL_WRITE | nr::CHANNEL_READ | nr::CHANNEL_REPLY | nr::CHANNEL_SET_CAPACITY => {
             Kind::Channel
         }
-        nr::SOCKET_WRITE | nr::SOCKET_READ | nr::SOCKET_SHUTDOWN | nr::SOCKET_SET_CAPACITY => {
-            Kind::Socket
-        }
+        nr::SOCKET_WRITE
+        | nr::SOCKET_READ
+        | nr::SOCKET_WRITEV
+        | nr::SOCKET_READV
+        | nr::SOCKET_SHUTDOWN
+        | nr::SOCKET_SET_CAPACITY => Kind::Socket,
         nr::PORT_BIND | nr::PORT_REARM | nr::PORT_UNBIND | nr::PORT_QUEUE => Kind::Port,
         nr::VMO_READ
         | nr::VMO_WRITE
@@ -545,7 +550,8 @@ impl Gen {
                     max,
                     self.ptr2(16),
                     self.below(5),
-                    0,
+                    // (IPK3: the flags of a read: none, PEEK, or a bit the call does not know)
+                    [0, 0, 1, 1 << 9][self.below(4) as usize],
                 ]
             }
             nr::CHANNEL_REPLY => {
@@ -587,6 +593,36 @@ impl Gen {
             nr::SOCKET_READ => {
                 let max = self.size(128);
                 c.args = [handle, self.ptr(max.max(1)), max, 0, 0, 0]
+            }
+            nr::SOCKET_READV | nr::SOCKET_WRITEV => {
+                // (IPK3: the record, two buffers in two places (the second may be empty), now and then a count of 0 or 1; the flags: none, the call's own, or a bit it does not know)
+                let len = self.size(128);
+                let first = self.below(len + 1);
+                let rec = self.ptr(64);
+                let (b1, b2) = (self.ptr(len.max(1)), self.ptr2(len.max(1)));
+                let count = [2u64, 2, 2, 1, 0][self.below(5) as usize];
+                let flags = [0, 1, 1 << 9][self.below(3) as usize];
+                let mut bytes = Vec::new();
+                for w in [
+                    1u64,
+                    rec.wrapping_add(32),
+                    count,
+                    flags,
+                    b1,
+                    first,
+                    b2,
+                    len - first,
+                ] {
+                    bytes.extend_from_slice(&w.to_le_bytes());
+                }
+                c.pokes.push((rec, bytes));
+                if n == nr::SOCKET_WRITEV {
+                    c.pokes
+                        .push((b1, (0..first).map(|i| (i * 5) as u8).collect()));
+                    c.pokes
+                        .push((b2, (0..len - first).map(|i| (i * 7) as u8).collect()));
+                }
+                c.args = [handle, rec, 32, 0, 0, 0]
             }
             nr::OBJECT_SIGNAL | nr::OBJECT_SIGNAL_PEER => {
                 c.args = [

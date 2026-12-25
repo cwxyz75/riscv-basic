@@ -411,7 +411,8 @@ pub mod rights {
                 | ProcessRights::EXCEPTION.bits()
                 | ProcessRights::CLONE_FROM.bits(),
         );
-        /// A socket end: SIGNAL (its own user bits, `object_signal`: a reader lowers its own doorbell) and SIGNAL_PEER (the other end's, `object_signal_peer`) since ABI 40.0 (IPK1).
+        /// A socket end: SIGNAL (its own user bits, `object_signal`: a reader lowers its own doorbell) and SIGNAL_PEER (the other end's, `object_signal_peer`) since ABI 40.0 (IPK1),
+        /// and INSPECT (the SOCKET topic of `object_get_info`: IPK3).
         pub const SOCKET: Rights = Rights(
             Self::DUPLICATE.0
                 | Self::TRANSFER.0
@@ -419,6 +420,7 @@ pub mod rights {
                 | Self::WRITE.0
                 | Self::SIGNAL.0
                 | Self::SIGNAL_PEER.0
+                | Self::INSPECT.0
                 | Self::WAIT.0,
         );
         /// A port: bind and unbind (MANAGE), wait (WAIT), and **queue a user packet (WRITE, OF3)**: the right to queue is the right to spend the port's job's
@@ -784,8 +786,10 @@ pub mod info {
     pub const STREAM: u64 = 10;
     /// A File (STR20, ABI 32.0): [`FileInfo`]. Needs INSPECT. The VMO topic on a File is WRONG_TYPE.
     pub const FILE: u64 = 11;
+    /// A socket end (IPK3): [`SocketInfo`], the end's inbound queue and the peer's room, with the bytes ever queued and taken at both ends. Needs INSPECT, which a socket's default rights include.
+    pub const SOCKET: u64 = 12;
     /// One more than the largest topic: a topic at or above it is INVALID_ARGS.
-    pub const TOPICS: u64 = 12;
+    pub const TOPICS: u64 = 13;
 
     /// The kind of object a handle names (HANDLE_BASIC's `kind`). The numbers are the ABI's (a new kind is a new number, a minor bump).
     pub mod kind {
@@ -1114,6 +1118,37 @@ pub mod info {
             queued_messages,
             /// The queue's capacity in the same bytes (`channel_set_capacity`; the default is [`crate::limits::CHANNEL_CAPACITY_DEFAULT`]).
             capacity,
+        }
+    }
+
+    /// The bits of [`SocketInfo::shutdown`].
+    pub mod socket_shutdown {
+        /// This end shut down its write side (`socket_shutdown`): its writes fail with BAD_STATE and its peer reads the end of the stream.
+        pub const WRITE: u64 = 1;
+        /// The peer shut down its write side: this end reads the end of the stream once its queue is empty.
+        pub const READ: u64 = 2;
+    }
+
+    record! {
+        /// SOCKET (IPK3): a socket end and its peer, read in one hold of the pair, so every figure is of one moment. What `FIONREAD`, `SIOCOUTQ` and `getsockopt(SO_RCVBUF)` read.
+        /// With no peer (it was closed) the peer's figures are 0.
+        SocketInfo {
+            /// The bytes queued for this end to read, **including those a read in progress holds out** (`written - read`).
+            queued,
+            /// This end's capacity in bytes (`socket_set_capacity`, or [`crate::limits::SOCKET_CAPACITY_DEFAULT`]): what its inbound queue may hold.
+            capacity,
+            /// The peer end's free room: the bytes a write from this end would be taken for now (WRITABLE is this at or above what an all-or-nothing write that was refused needs).
+            peer_room,
+            /// [`socket_shutdown`]'s bits: this end's write side shut down, the peer's write side shut down.
+            shutdown,
+            /// The bytes ever queued to this end (by its peer's writes), 64 bits.
+            written,
+            /// The bytes ever taken from this end by reads (committed, not merely begun).
+            read,
+            /// The bytes ever queued to the peer's end (by this end's writes).
+            peer_written,
+            /// The bytes ever taken from the peer's end: `peer_written - peer_read` is what this end wrote and its peer has not yet read (`SIOCOUTQ`).
+            peer_read,
         }
     }
 
@@ -1805,6 +1840,10 @@ pub mod syscall {
         SOCKET_SHUTDOWN = 73,
         /// `socket_set_capacity(socket, bytes)` (IPK2, ABI 40.0): the capacity of this end's inbound data, rounded up to a whole page; needs READ.
         SOCKET_SET_CAPACITY = 8,
+        /// `socket_readv(socket, args, size)` (IPK3, ABI 40.0): `socket_read` into a vector, with the flag PEEK (`socket_read_flags`). `args` is the versioned record of [`crate::socket_vec`].
+        SOCKET_READV = 15,
+        /// `socket_writev(socket, args, size)` (IPK3, ABI 40.0): `socket_write` from a vector, with the flag ATOMIC (`socket_write_flags`). `args` is the versioned record of [`crate::socket_vec`].
+        SOCKET_WRITEV = 16,
         PORT_CREATE = 80,
         PORT_BIND = 81,
         PORT_UNBIND = 82,
@@ -1967,6 +2006,34 @@ pub mod socket_write_flags {
     pub const ATOMIC: u64 = 1;
     /// Every bit this version defines.
     pub const ALL: u64 = ATOMIC;
+}
+
+/// `socket_readv`'s flags (the record's `flags`, IPK3; SYSCALLS.md).
+pub mod socket_read_flags {
+    /// Copy the bytes without taking them: the end, its counts and its signals are as they were, and a read that runs beside it is not told to wait or to start again.
+    pub const PEEK: u64 = 1;
+    /// Every bit this version defines.
+    pub const ALL: u64 = PEEK;
+}
+
+/// `channel_read`'s flags (the sixth argument, IPK3; SYSCALLS.md).
+pub mod channel_read_flags {
+    /// Copy the front message's bytes without taking it: nothing is held and no handle moves; the call returns the message's whole size and its handle count.
+    pub const PEEK: u64 = 1;
+    /// Every bit this version defines.
+    pub const ALL: u64 = PEEK;
+}
+
+/// The record `socket_readv` and `socket_writev` take (IPK3): `version`, `iov`, `iov_count`, `flags` (four words); its `size` argument is [`ARGS_BYTES`].
+pub mod socket_vec {
+    /// The record's size in bytes.
+    pub const ARGS_BYTES: usize = 32;
+    /// The only version of the record.
+    pub const ARGS_V1: u64 = 1;
+    /// The most buffers one call names (more is INVALID_ARGS); the total is at most `limits::SOCKET_IO_MAX` (more is TOO_BIG), so the work is one `socket_write`'s.
+    pub const IOV_MAX: u64 = 1024;
+    /// One buffer of the vector: its address and its length, two words.
+    pub const IOV_BYTES: usize = 16;
 }
 
 /// `thread_set_sched`'s flags (SYSCALLS.md).

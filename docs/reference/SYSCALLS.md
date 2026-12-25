@@ -281,7 +281,7 @@ hart must have and agree on, or the boot stops (OD158 (4)). `harts_online` is li
 | channel_create | `a0` job (0: the caller's) | `a1`, `a2` the two handles | capped(objects) + sliced(objects, 256) |
 | channel_reply_wait | `a0` args pointer, `a1` args size | `a1` packets written, `a2` 1 if the message was sent (else 0) | capped(MAX_MSG_BYTES, MAX_MSG_HANDLES, PORT_PACKETS_MAX, queued bytes) + sliced(bytes, 16384) + blocking(the port, a page a pager owes) + capped(EXC_QUEUE_MSGS) + sliced(waiters, 16) |
 | channel_set_capacity | `a0` channel, `a1` bytes |  | const |
-| channel_read | `a0` channel, `a1` bytes buf, `a2` max_bytes, `a3` handles buf, `a4` max_handles | `a1` nbytes, `a2` nhandles (set on OK and on BUFFER_TOO_SMALL), `a3` reply id (OK only; 0 for a plain message) | capped(MAX_MSG_BYTES, MAX_MSG_HANDLES, harts, queued bytes) + sliced(bytes, 16384) + blocking(a page a pager owes) + capped(EXC_QUEUE_MSGS) + sliced(waiters, 16) |
+| channel_read | `a0` channel, `a1` bytes buf, `a2` max_bytes, `a3` handles buf, `a4` max_handles, `a5` flags (`abi::channel_read_flags::PEEK`) | `a1` nbytes, `a2` nhandles (set on OK and on BUFFER_TOO_SMALL), `a3` reply id (OK only; 0 for a plain message) | capped(MAX_MSG_BYTES, MAX_MSG_HANDLES, harts, queued bytes) + sliced(bytes, 16384) + blocking(a page a pager owes) + capped(EXC_QUEUE_MSGS) + sliced(waiters, 16) |
 | channel_reply | `a0` channel, `a1` reply id, `a2` bytes, `a3` nbytes, `a4` handles, `a5` nhandles |  | capped(MAX_MSG_BYTES, MAX_MSG_HANDLES, queued bytes) + sliced(bytes, 16384) + blocking(a page a pager owes) |
 | channel_write | `a0` channel, `a1` bytes, `a2` nbytes, `a3` handles, `a4` nhandles |  | capped(MAX_MSG_BYTES, MAX_MSG_HANDLES, queued bytes) + sliced(bytes, 16384) + blocking(a page a pager owes) |
 | clock_get |  | `a1` nanoseconds since boot (computed by the library; the kernel answers the number BAD_SYSCALL) | const |
@@ -354,9 +354,11 @@ hart must have and agree on, or the boot stops (OD158 (4)). `harts_online` is li
 | resource_dtb | `a0` resource, `a1` job (0: the caller's) | `a1` handle, `a2` length | capped(objects) |
 | socket_create | `a0` job (0: the caller's) | `a1`, `a2` the two handles | capped(objects) + sliced(objects, 256) |
 | socket_read | `a0` socket, `a1` buffer, `a2` max | `a1` read | capped(SOCKET_IO_MAX, pages moved 17) + sliced(bytes, 16384) + blocking(a page a pager owes) |
+| socket_readv | `a0` socket (READ), `a1` record, `a2` record size (32) | `a1` bytes read | capped(SOCKET_IO_MAX, pages moved 17, 1,024 buffers) + sliced(bytes, 16384) + blocking(a page a pager owes) |
 | socket_shutdown | `a0` socket |  | capped(user threads, queued bytes) |
 | socket_set_capacity | `a0` socket, `a1` bytes |  | const |
 | socket_write | `a0` socket, `a1` bytes, `a2` length, `a3` flags | `a1` written | capped(SOCKET_IO_MAX, pages moved 17) + sliced(bytes, 16384) + blocking(a page a pager owes) |
+| socket_writev | `a0` socket (WRITE), `a1` record, `a2` record size (32) | `a1` bytes written | capped(SOCKET_IO_MAX, pages moved 17, 1,024 buffers) + sliced(bytes, 16384) + blocking(a page a pager owes) |
 | system_set_placement | `a0` resource, `a1` policy |  | const |
 | system_suspend | `a0` resource |  | const |
 | thread_exit | `a0` code | does not return | sliced(handles, 256) + sliced(pages, 64) + sliced(stack tables, 64) + sliced(stack pages, 64) |
@@ -755,6 +757,7 @@ The topics (`abi::info`; the word order is the record's):
 | CHANNEL (8) | channel | `queued_cost` (the cost of the messages queued at this end, in bytes: what the receiving job is charged for them; a message a read holds in place counts, one a read has taken out whole and not yet finished does not); `queued_messages` (their count, on the same terms); `capacity` (`channel_set_capacity`'s, or `CHANNEL_CAPACITY_DEFAULT`). Kept with the queue: reading walks nothing (KLIM6) | 24 |
 | STREAM (10) | stream | `flags` (`abi::stream::READ`, `WRITE`, `APPEND`); `seek` (the stream's offset); `content_size` (its VMO's content size, read in the same hold as the others); `side` (STR20: `abi::info::stream_side::VMO` 0, made from a VMO handle, the server's own side, or `FILE` 1, made from a File). Needs INSPECT, which the stream's handle carries | 32 |
 | FILE (11) | File | `flags` (`abi::info::file_flags`: COPY 1, a private copy made by `file_copy`; PAGER 2, a user pager supplies the pages under it (STR21: the VMO under the File, or under the File a copy was made from, is a pager's, so a touch of a mapping can wait for it)); `content_size` (the file's length in bytes, whatever backs it: the end a read request on it has); `modified_ns`; `outside`, `exec_out`, `write_out` (the holders outside the file's maker, STR7). Needs INSPECT. **The VMO topic on a File is WRONG_TYPE** (STR20) | 48 |
+| SOCKET (12) | socket | **IPK3** (what `FIONREAD`, `SIOCOUTQ` and `getsockopt(SO_RCVBUF)` read; both ends are read in one hold of the pair): `queued` (the bytes queued for this end, unread: `written - read`); `capacity` (`socket_set_capacity`'s, or `SOCKET_CAPACITY_DEFAULT`); `peer_room` (the bytes the peer's queue could take now: what a `socket_write` of this end would be given; 0 with no peer); `shutdown` (`abi::info::socket_shutdown`: WRITE 1, this end has shut its write side; READ 2, the peer has shut its write side: no more bytes will come); `written` and `read` (64-bit: the bytes ever queued to this end and ever taken from it); `peer_written` and `peer_read` (the same at the peer's end: 0 with no peer; `peer_written - peer_read` is what this end's writes have left unread, the bytes `SIOCOUTQ` reports). Needs INSPECT, which a socket end's handle now carries by default | 64 |
 
 **The JOB topic settles first:** the credits of objects destroyed since the last charge are applied before it is read (`settle`, T308), so a reading taken
 after the event a credit follows (a process's TERMINATED, a job's NO_PROCESSES, the return of the call that closed the last handle) is exact, except the
@@ -1846,7 +1849,7 @@ about twice its bytes in pages, and the charge is for the pages**). The data is 
 owns **one reserved page**, made and charged with the socket (`socket_create`) and credited when the end is destroyed; the last page a read gives back is the reserve again.
 The capacity of an end's queue is `SOCKET_CAPACITY_DEFAULT` (65,536 bytes) until `socket_set_capacity`, always a whole number of pages; `SOCKET_IO_MAX` (65,536) is the most one call moves;
 `PIPE_BUF` is 4,096.
-Rights: DUPLICATE, TRANSFER, READ, WRITE, WAIT. Signals: READABLE (own queue not empty and no read holds pages out), WRITABLE (**exactly: a write of `need` bytes to the peer would be taken whole**:
+Rights: DUPLICATE, TRANSFER, READ, WRITE, WAIT, INSPECT (IPK3, the SOCKET topic). Signals: READABLE (own queue not empty and no read holds pages out), WRITABLE (**exactly: a write of `need` bytes to the peer would be taken whole**:
 the peer exists and its room is at least `need`; `room` is the free bytes of the tail page, plus the reserve if it is free, plus (unless the last refusal was for the job's charge or the heap, and no read has given
 a page back since) the pages not yet taken up to the capacity; `need` is 1, or the size of the all-or-nothing write that was refused, and returns to 1 once the room reaches it, not on any read; the state belongs to the pair, not to the handle that wrote),
 PEER_CLOSED (the peer endpoint is gone; READABLE stays set while bytes remain, so a reader drains them and then sees the end). **While a read holds pages out** (the copy to the caller's buffer; a copy that meets a page a pager owes gives the pages back before the call waits) READABLE (and PEER_CLOSED when the pages out are all there is) are low and a second reader is told SHOULD_WAIT; the commit asserts them again, so an edge binding sees the
@@ -1880,6 +1883,23 @@ commit a page of the destination, or for the kernel's claim of a read; nothing i
 The pages are taken in one take of the end's lock (at most 17), copied with no lock, and only then unlinked (OD161, "Copying from and to user memory"): a failed copy, at any point, leaves
 every byte queued, and a stream is never reordered. Pages read whole go back to the heap and are credited to the maker after the locks are let go.
 `max` 0 is OK with `read` 0.
+
+### socket_readv(socket, args, size) -> status, read
+### socket_writev(socket, args, size) -> status, written
+
+**The vectored forms** (IPK3; the same versioned record as `stream_readv`, "Versioned records", AC3). `args` points at `size` bytes (`abi::socket_vec::ARGS_BYTES`, 32): `version` (1), `iov` (a pointer to
+`iov_count` entries of `{ptr, len}`, 16 bytes each), `iov_count` (at most `abi::socket_vec::IOV_MAX`, 1,024) and `flags`. The record and the vector are read from the caller's memory **once**. The segments' lengths add up to at
+most `SOCKET_IO_MAX` (64 KiB); empty segments are allowed. A write gathers the segments into the pages of the peer's queue, a read scatters the claimed pages over the segments, with no lock held;
+**`socket_write` and `socket_read` are the one-segment form of the same code**, so a vectored call moves exactly the bytes the plain call moves over the joined segments, short writes, `ATOMIC`, SHOULD_WAIT and
+the signals included. Flags: for `socket_writev`, `abi::socket_write_flags::ATOMIC` as for `socket_write` (the joined length at most `PIPE_BUF`); for `socket_readv`, `abi::socket_read_flags::PEEK`, below. Other bits are INVALID_ARGS.
+Errors, in the order the code checks them: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (READ for `socket_readv`, WRITE for `socket_writev`); INVALID_ARGS (`size` is not 32, an unknown `version`, `iov_count` above 1,024
+**(refused before anything moves)**, an unknown flag, a record, a vector or a segment that is not the caller's memory, a segment whose end overflows the address space, `ATOMIC` with more than `PIPE_BUF` bytes in all);
+TOO_BIG (the segments total more than `SOCKET_IO_MAX`); then, for each call, the errors of `socket_write` and `socket_read`. A buffer that cannot be read (or written) is INVALID_ARGS and nothing is queued (or taken).
+**PEEK** (`socket_readv` only): the bytes are copied as a read of the same size would copy them, and **nothing is taken**: no byte leaves the queue, `read` of the SOCKET topic does not move, no signal changes, and a read that runs
+at the same time does not start again or fail because of it (a peek never claims pages: it copies at most one page per take of the end's lock, from the stream position of the front, with no lock held for the copy to the
+caller). The answers are a read's: SHOULD_WAIT with nothing queued (or while another read holds the pages out), PEER_CLOSED at the end of the stream; a peek that a read overtook between its slices returns the bytes it had
+copied (a prefix of the queue as it was). Work: as `socket_read` and `socket_write`; the gather is in slices (16,384 bytes) and the vector is 16 KiB at most. Tests: `a_vector_of_1025_segments_is_refused_before_anything_moves`,
+`a_peek_leaves_the_handles`, `ksys/tests/socket_vec.rs`, `kcore/tests/sockvec_model.rs`, `kcore/tests/socket_peek_loom.rs` (loom and shuttle).
 
 ### socket_set_capacity(socket, bytes) -> status
 
@@ -2084,6 +2104,11 @@ closed are still delivered first); BUFFER_TOO_SMALL (the front message does not 
 `max_bytes` or `max_handles`; **the message stays queued** and the actual sizes are
 returned); QUOTA (the caller's table lacks room for the message's handles); NO_MEMORY (the kernel has no memory for its copy of a
 message of 1 KiB or more it holds while it copies, or to commit a page of the destination; the message stays queued).
+**`a5` is the flags** (IPK3): 0 or `abi::channel_read_flags::PEEK` (other bits INVALID_ARGS, after the handle's checks). A peek returns the front message's bytes (at most `max_bytes`, copied from the message in slices
+of at most a page, each under the end's lock, the copy to the caller with none held), its **whole size in `a1`** and its **handle count in `a2`**, and **nothing is taken, held or moved**: no handle is inserted into the
+caller's table and `handles` is not written, the message stays queued first, no signal changes, and BUFFER_TOO_SMALL is never the answer. With another reader holding the front message a peek answers as that hold
+does for a read (SHOULD_WAIT when nothing else is queued, or the next message). A message taken between two slices of a peek makes the kernel start the peek again on the new front message, which holds nothing meanwhile.
+Tests: `a_peek_leaves_the_handles`, `ksys/tests/socket_vec.rs`.
 Invariants: H4. Tests: `channel_basics`, `channel_errors`, `channel_model`.
 
 The user's destination pointers are checked against the **message actually delivered**, not
