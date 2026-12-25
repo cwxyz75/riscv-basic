@@ -869,7 +869,7 @@ fn a_poll_put_back_skips_a_binding_unbound_during_its_copy() {
     let quiet = event_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
     const BIT: u32 = 1 << 24;
     port_bind_in(&mut reg.cx(), &t, port, ev, u64::from(BIT), 5, &mut jobs).unwrap();
-    event_signal(&mut reg.cx(), &t, ev, 0, BIT).unwrap();
+    object_signal(&mut reg.cx(), &t, ev, 0, BIT).unwrap();
     let seen = poll_failing_after(&mut reg.cx(), &t, &mut jobs, port, |reg, t, jobs| {
         // (another thread: the binding goes, and a new one on an object that never signals takes its slot)
         port_unbind_in(reg, t, port, 5, jobs).unwrap();
@@ -923,10 +923,10 @@ fn a_poll_put_back_skips_a_binding_bound_again_with_the_same_key_during_its_copy
         &mut jobs,
     )
     .unwrap();
-    event_signal(&mut reg.cx(), &t, ev, 0, BIT).unwrap();
+    object_signal(&mut reg.cx(), &t, ev, 0, BIT).unwrap();
     let seen = poll_failing_after(&mut reg.cx(), &t, &mut jobs, port, |reg, t, jobs| {
         // (another thread: the signal drops, the binding goes and the same object and key are bound again, into the slot just freed)
-        event_signal(reg, t, ev, BIT, 0).unwrap();
+        object_signal(reg, t, ev, BIT, 0).unwrap();
         port_unbind_in(reg, t, port, 5, jobs).unwrap();
         port_bind_flags_in(reg, t, port, ev, u64::from(BIT), 5, edge, jobs).unwrap();
     });
@@ -939,7 +939,7 @@ fn a_poll_put_back_skips_a_binding_bound_again_with_the_same_key_during_its_copy
         "B4: the new binding was given the old one's edge by the put-back"
     );
     // (an edge after the new binding was made is reported)
-    event_signal(&mut reg.cx(), &t, ev, 0, BIT).unwrap();
+    object_signal(&mut reg.cx(), &t, ev, 0, BIT).unwrap();
     assert_eq!(
         port_poll_many_in(&mut reg.cx(), &t, port, &mut jobs, 8, true)
             .unwrap()
@@ -958,9 +958,9 @@ fn a_poll_put_back_lists_a_binding_by_its_signals_now() {
     let ev = event_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
     const BIT: u32 = 1 << 24;
     port_bind_in(&mut reg.cx(), &t, port, ev, u64::from(BIT), 5, &mut jobs).unwrap();
-    event_signal(&mut reg.cx(), &t, ev, 0, BIT).unwrap();
+    object_signal(&mut reg.cx(), &t, ev, 0, BIT).unwrap();
     let seen = poll_failing_after(&mut reg.cx(), &t, &mut jobs, port, |reg, t, _| {
-        event_signal(reg, t, ev, BIT, 0).unwrap();
+        object_signal(reg, t, ev, BIT, 0).unwrap();
     });
     assert_eq!(seen.len(), 1);
     assert!(
@@ -970,7 +970,7 @@ fn a_poll_put_back_lists_a_binding_by_its_signals_now() {
         "a level binding whose signal dropped was put back ready"
     );
     // (it is reported again when the signal comes back)
-    event_signal(&mut reg.cx(), &t, ev, 0, BIT).unwrap();
+    object_signal(&mut reg.cx(), &t, ev, 0, BIT).unwrap();
     assert_eq!(
         port_poll_many_in(&mut reg.cx(), &t, port, &mut jobs, 8, true)
             .unwrap()

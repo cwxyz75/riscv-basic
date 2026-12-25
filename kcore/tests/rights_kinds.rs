@@ -103,6 +103,8 @@ fn the_ranges_are_disjoint_and_the_masks_are_inside_the_kind_range() {
         (Rights::WAIT, 7),
         (Rights::MANAGE, 8),
         (Rights::INSPECT, 9),
+        (Rights::SET_NAME, 10),
+        (Rights::SIGNAL_PEER, 11),
     ] {
         assert_eq!(r.0, 1 << bit);
         assert_eq!(r.0 & !GENERIC_MASK, 0);

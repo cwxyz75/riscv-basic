@@ -436,7 +436,7 @@ impl Set {
 
     /// Wake a thread that waits on the set, to look at what it holds.
     fn ring(&self) {
-        sys::event_signal(self.event.load(Ordering::Acquire), 0, MARKED);
+        sys::object_signal(self.event.load(Ordering::Acquire), 0, MARKED);
     }
 
     /// Look again at what was marked. Under the state's lock. What could not be looked at stays marked.

@@ -187,7 +187,7 @@ impl EventBell {
 
     /// Lower this side's own signal: before it looks at the ring again.
     pub fn clear(&self) {
-        let _ = sys::event_signal(self.own, DOORBELL, 0);
+        let _ = sys::object_signal(self.own, DOORBELL, 0);
     }
 
     /// Sleep until this side's event is raised (it is lowered again before the return) or the peer has gone.
@@ -222,7 +222,7 @@ impl Bell for EventBell {
     const ONE_SLEEPER: bool = true;
 
     fn wake(&self, _word: usize) -> Result<(), Status> {
-        status(sys::event_signal(self.peer, 0, DOORBELL))
+        status(sys::object_signal(self.peer, 0, DOORBELL))
     }
 
     fn wait(&self, _word: usize, _seen: u32, deadline: u64) -> Result<Wait, Status> {

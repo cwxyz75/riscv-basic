@@ -3,7 +3,7 @@
 //!
 //! A [`Shared`] is one word: the flags while only this process has the description, and the **description event** once it has crossed to another process
 //! (`fork`, a started program's bundle). The event's user bits are the flags (`USER_0` `O_NONBLOCK`, `USER_1` `SHUT_RD`), so that `fcntl(F_SETFL)` and
-//! `shutdown` are an `event_signal`, `F_GETFL` an `object_signals`, and a sleeper binds the bit it needs. The kernel counts the holders of the event, nothing
+//! `shutdown` are an `object_signal`, `F_GETFL` an `object_signals`, and a sleeper binds the bit it needs. The kernel counts the holders of the event, nothing
 //! is mapped, and a process that is killed leaks nothing.
 //!
 //! **The fast path stays free.** A read or write asks for a flag only after the kernel answered `SHOULD_WAIT`, when it has to choose between `EAGAIN` and a
@@ -50,18 +50,18 @@ impl<R: Fn()> Cell for Machine<'_, R> {
         }
         let ev = e.a1 as u64;
         if flags != 0 {
-            sys::event_signal(ev, 0, bit(flags));
+            sys::object_signal(ev, 0, bit(flags));
         }
         Some(ev)
     }
     fn put(&self, ev: u64, flags: u32) {
-        sys::event_signal(ev, bit(shared::ALL), bit(flags));
+        sys::object_signal(ev, bit(shared::ALL), bit(flags));
     }
     fn signal(&self, ev: u64, flag: u32, on: bool) {
         if on {
-            sys::event_signal(ev, 0, bit(flag));
+            sys::object_signal(ev, 0, bit(flag));
         } else {
-            sys::event_signal(ev, bit(flag), 0);
+            sys::object_signal(ev, bit(flag), 0);
         }
     }
     fn read(&self, ev: u64) -> u32 {

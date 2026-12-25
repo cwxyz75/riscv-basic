@@ -477,7 +477,8 @@ fn run(seed: u64) {
                 };
                 if let Some(h) = h {
                     let (clear, set) = if on { (0, MASK) } else { (MASK, 0) };
-                    ipc::event_signal(&mut w.reg.cx(), &w.table, w.evh[ev][h], clear, set).unwrap();
+                    ipc::object_signal(&mut w.reg.cx(), &w.table, w.evh[ev][h], clear, set)
+                        .unwrap();
                     m.evs[ev].on = on;
                 }
             }
@@ -654,7 +655,7 @@ fn a_ports_signal_is_exact_before_the_commit() {
     )
     .unwrap();
     assert_eq!(ipc::signals_of(&w.reg.reg, &w.table, w.port).unwrap(), 0);
-    ipc::event_signal(&mut w.reg.cx(), &w.table, w.evh[0][0], 0, MASK).unwrap();
+    ipc::object_signal(&mut w.reg.cx(), &w.table, w.evh[0][0], 0, MASK).unwrap();
     // no commit yet: the touch is still in the log
     assert_eq!(
         ipc::signals_of(&w.reg.reg, &w.table, w.port).unwrap(),
@@ -665,7 +666,7 @@ fn a_ports_signal_is_exact_before_the_commit() {
         ipc::signals_of(&w.reg.reg, &w.table, w.port).unwrap(),
         signals::READABLE
     );
-    ipc::event_signal(&mut w.reg.cx(), &w.table, w.evh[0][0], MASK, 0).unwrap();
+    ipc::object_signal(&mut w.reg.cx(), &w.table, w.evh[0][0], MASK, 0).unwrap();
     assert_eq!(ipc::signals_of(&w.reg.reg, &w.table, w.port).unwrap(), 0);
     w.commit();
     assert_eq!(ipc::signals_of(&w.reg.reg, &w.table, w.port).unwrap(), 0);
@@ -696,7 +697,7 @@ fn a_binding_that_stays_ready_is_reported_again_only_after_the_others() {
     }
     // they become ready in the order 2, 0, 1 (one commit after each)
     for i in [2usize, 0, 1] {
-        ipc::event_signal(&mut w.reg.cx(), &w.table, w.evh[i][0], 0, MASK).unwrap();
+        ipc::object_signal(&mut w.reg.cx(), &w.table, w.evh[i][0], 0, MASK).unwrap();
         w.commit();
     }
     let mut seen = Vec::new();
@@ -860,7 +861,7 @@ fn a_log_that_overflows_makes_the_port_look_at_every_binding_again() {
         .unwrap();
     }
     for &e in &evs {
-        ipc::event_signal(&mut reg, &table, e, 0, MASK).unwrap();
+        ipc::object_signal(&mut reg, &table, e, 0, MASK).unwrap();
     }
     assert_eq!(
         ipc::signals_of(&reg, &table, port).unwrap(),
@@ -889,7 +890,7 @@ fn a_log_that_overflows_makes_the_port_look_at_every_binding_again() {
         "every binding is waiting"
     );
     // and one cleared after it: the list follows
-    ipc::event_signal(&mut reg, &table, evs[7], MASK, 0).unwrap();
+    ipc::object_signal(&mut reg, &table, evs[7], MASK, 0).unwrap();
     ipc::audit_bound_index(&reg).unwrap();
     assert_eq!(ipc::port_ready_list(&reg, po).len(), n - 1);
 }
@@ -923,7 +924,7 @@ fn a_poll_and_a_touch_cost_the_same_with_ten_bindings_as_with_ten_thousand() {
         }
         // quiet: one signal, noted, then one poll
         let before = reg.port_units();
-        ipc::event_signal(&mut reg, &table, evs[n / 2], 0, MASK).unwrap();
+        ipc::object_signal(&mut reg, &table, evs[n / 2], 0, MASK).unwrap();
         let touch = reg.port_units() - before;
         let before = reg.port_units();
         let got = ipc::port_poll_one_in(&mut reg, &table, port, &mut jobs, true).unwrap();

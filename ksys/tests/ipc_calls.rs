@@ -32,11 +32,11 @@ fn wide_arguments_are_refused_not_truncated_but_handles_are_full_registers() {
         Some(Status::AccessDenied)
     );
     assert_eq!(
-        wide_argument_error(nr::EVENT_SIGNAL, &a(1)),
+        wide_argument_error(nr::OBJECT_SIGNAL, &a(1)),
         Some(Status::InvalidArgs)
     );
     assert_eq!(
-        wide_argument_error(nr::EVENT_SIGNAL, &a(2)),
+        wide_argument_error(nr::OBJECT_SIGNAL, &a(2)),
         Some(Status::InvalidArgs)
     );
     // handle arguments: nothing refused by width (the table says BAD_HANDLE for a value that names nothing)
@@ -47,7 +47,7 @@ fn wide_arguments_are_refused_not_truncated_but_handles_are_full_registers() {
         (nr::PORT_BIND, 0),
         (nr::PORT_BIND, 1),
         (nr::VMO_CREATE, 1),
-        (nr::EVENT_SIGNAL, 0),
+        (nr::OBJECT_SIGNAL, 0),
     ] {
         assert_eq!(wide_argument_error(n, &a(i)), None, "call {n} argument {i}");
         assert_eq!(
@@ -254,10 +254,10 @@ fn events_objects_and_ports() {
     let mut w = world();
     let e = w.ok(nr::EVENT_CREATE, [0; 6]).0.unwrap();
     assert_eq!(
-        w.err(nr::EVENT_SIGNAL, [0x44, 0, 1, 0, 0, 0]),
+        w.err(nr::OBJECT_SIGNAL, [0x44, 0, 1, 0, 0, 0]),
         Status::BadHandle
     );
-    w.ok(nr::EVENT_SIGNAL, [e, 0, 1 << 24, 0, 0, 0]);
+    w.ok(nr::OBJECT_SIGNAL, [e, 0, 1 << 24, 0, 0, 0]);
     assert_eq!(
         w.ok(nr::OBJECT_SIGNALS, [e, 0, 0, 0, 0, 0])
             .0
@@ -310,8 +310,10 @@ fn every_wide_argument_is_refused_table_driven() {
     let table: &[(usize, usize, Status)] = &[
         (nr::HANDLE_DUPLICATE, 1, Status::AccessDenied),
         (nr::HANDLE_REPLACE, 1, Status::AccessDenied),
-        (nr::EVENT_SIGNAL, 1, Status::InvalidArgs),
-        (nr::EVENT_SIGNAL, 2, Status::InvalidArgs),
+        (nr::OBJECT_SIGNAL, 1, Status::InvalidArgs),
+        (nr::OBJECT_SIGNAL, 2, Status::InvalidArgs),
+        (nr::OBJECT_SIGNAL_PEER, 1, Status::InvalidArgs),
+        (nr::OBJECT_SIGNAL_PEER, 2, Status::InvalidArgs),
     ];
     for &(n, i, st) in table {
         let mut a = [0u64; 6];
@@ -567,30 +569,96 @@ fn event_signal_rows() {
     let mut w = world();
     let (c, _) = w.pair(nr::CHANNEL_CREATE);
     let ev = w.ok(nr::EVENT_CREATE, [0; 6]).0.unwrap();
+    let p = w.ok(nr::PORT_CREATE, [0; 6]).0.unwrap();
+    // (IPK1: a channel end's own bits are the caller's to change; a port has none)
+    w.ok(nr::OBJECT_SIGNAL, [c, 0, SIG0, 0, 0, 0]);
     assert_eq!(
-        w.err(nr::EVENT_SIGNAL, [c, 0, SIG0, 0, 0, 0]),
+        w.ok(nr::OBJECT_SIGNALS, [c, 0, 0, 0, 0, 0]).0.unwrap() & SIG0,
+        SIG0
+    );
+    assert_eq!(
+        w.err(nr::OBJECT_SIGNAL, [p, 0, SIG0, 0, 0, 0]),
         Status::WrongType
     );
     let no_sig = w.narrow(ev, Rights::WAIT);
     assert_eq!(
-        w.err(nr::EVENT_SIGNAL, [no_sig, 0, SIG0, 0, 0, 0]),
+        w.err(nr::OBJECT_SIGNAL, [no_sig, 0, SIG0, 0, 0, 0]),
         Status::AccessDenied
     );
     assert_eq!(
-        w.err(nr::EVENT_SIGNAL, [ev, 0, 1, 0, 0, 0]),
+        w.err(nr::OBJECT_SIGNAL, [ev, 0, 1, 0, 0, 0]),
         Status::InvalidArgs,
         "a set bit outside the user signals"
     );
     assert_eq!(
-        w.err(nr::EVENT_SIGNAL, [ev, 1, 0, 0, 0, 0]),
+        w.err(nr::OBJECT_SIGNAL, [ev, 1, 0, 0, 0, 0]),
         Status::InvalidArgs,
         "a clear bit outside the user signals"
     );
-    w.ok(nr::EVENT_SIGNAL, [ev, 0, SIG0 | (1 << 31), 0, 0, 0]);
-    w.ok(nr::EVENT_SIGNAL, [ev, SIG0, 0, 0, 0, 0]);
+    w.ok(nr::OBJECT_SIGNAL, [ev, 0, SIG0 | (1 << 31), 0, 0, 0]);
+    w.ok(nr::OBJECT_SIGNAL, [ev, SIG0, 0, 0, 0, 0]);
     assert_eq!(
         w.ok(nr::OBJECT_SIGNALS, [ev, 0, 0, 0, 0, 0]).0,
         Some(1 << 31)
+    );
+}
+
+/// `object_signal_peer`'s rows (IPK1): the errors in order, over the two kinds that have a peer.
+#[test]
+fn object_signal_peer_rows() {
+    let mut w = world();
+    let (c, c2) = w.pair(nr::CHANNEL_CREATE);
+    let (s, s2) = w.pair(nr::SOCKET_CREATE);
+    let ev = w.ok(nr::EVENT_CREATE, [0; 6]).0.unwrap();
+    let bits = SIG0;
+    for (a, b) in [(c, c2), (s, s2)] {
+        w.ok(nr::OBJECT_SIGNAL_PEER, [a, 0, SIG0, 0, 0, 0]);
+        assert_eq!(
+            w.ok(nr::OBJECT_SIGNALS, [b, 0, 0, 0, 0, 0]).0.unwrap() & bits,
+            bits,
+            "the other end has the bit"
+        );
+        assert_eq!(
+            w.ok(nr::OBJECT_SIGNALS, [a, 0, 0, 0, 0, 0]).0.unwrap() & bits,
+            0,
+            "and this end has not"
+        );
+        w.ok(nr::OBJECT_SIGNAL_PEER, [a, SIG0, 0, 0, 0, 0]);
+        assert_eq!(
+            w.err(nr::OBJECT_SIGNAL_PEER, [a, 0, 1, 0, 0, 0]),
+            Status::InvalidArgs,
+            "a bit outside the user signals"
+        );
+        assert_eq!(
+            w.err(nr::OBJECT_SIGNAL_PEER, [a, 1, 0, 0, 0, 0]),
+            Status::InvalidArgs
+        );
+        let no_peer = w.narrow(a, Rights(Rights::WAIT.0 | Rights::SIGNAL.0));
+        assert_eq!(
+            w.err(nr::OBJECT_SIGNAL_PEER, [no_peer, 0, SIG0, 0, 0, 0]),
+            Status::AccessDenied,
+            "a_handle_without_signal_peer_is_refused"
+        );
+        let no_own = w.narrow(a, Rights(Rights::WAIT.0 | Rights::SIGNAL_PEER.0));
+        assert_eq!(
+            w.err(nr::OBJECT_SIGNAL, [no_own, 0, SIG0, 0, 0, 0]),
+            Status::AccessDenied
+        );
+        w.ok(nr::OBJECT_SIGNAL_PEER, [no_own, 0, SIG0, 0, 0, 0]);
+    }
+    assert_eq!(
+        w.err(nr::OBJECT_SIGNAL_PEER, [ev, 0, SIG0, 0, 0, 0]),
+        Status::WrongType
+    );
+    assert_eq!(
+        w.err(nr::OBJECT_SIGNAL_PEER, [0x44, 0, SIG0, 0, 0, 0]),
+        Status::BadHandle
+    );
+    // (no peer: the other end's last handle is closed)
+    w.ok(nr::HANDLE_CLOSE, [c2, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        w.err(nr::OBJECT_SIGNAL_PEER, [c, 0, SIG0, 0, 0, 0]),
+        Status::PeerClosed
     );
 }
 

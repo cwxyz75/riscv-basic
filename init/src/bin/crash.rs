@@ -2153,7 +2153,7 @@ fn churn(seed: u64) -> i32 {
                 if e.status != 0 {
                     return 130;
                 }
-                if rt::sys::event_signal(e.a1 as u64, 0, rt::abi::signals::USER_MASK & 0x0100_0000)
+                if rt::sys::object_signal(e.a1 as u64, 0, rt::abi::signals::USER_MASK & 0x0100_0000)
                     .status
                     != 0
                 {
@@ -2168,7 +2168,7 @@ fn churn(seed: u64) -> i32 {
                     return 140;
                 }
                 let (p, e) = (port.a1 as u64, ev.a1 as u64);
-                rt::sys::event_signal(e, 0, rt::abi::signals::USER_MASK & 0x0100_0000);
+                rt::sys::object_signal(e, 0, rt::abi::signals::USER_MASK & 0x0100_0000);
                 if rt::sys::port_bind(p, e, rt::abi::signals::USER_MASK, 9).status != 0 {
                     return 141;
                 }
@@ -3209,7 +3209,7 @@ fn replace_while_siblings_read() -> i32 {
 fn cloned_signaller() -> i32 {
     // SAFETY: the parent mapped one readable page there before it started this process (the test says so, and a missing page ends the process).
     let h = unsafe { core::ptr::read_volatile(rt::abi::user::STACK_ARENA_END as *const u64) };
-    match rt::sys::event_signal(h, 0, 1 << 24).status {
+    match rt::sys::object_signal(h, 0, 1 << 24).status {
         0 => 0,
         s => 10 - s,
     }
