@@ -47,6 +47,7 @@ pub use spaces::{
 pub mod collect;
 pub mod fence;
 pub mod part;
+mod sockvec;
 pub mod spaceop;
 mod state;
 pub mod swap;
@@ -137,10 +138,7 @@ use kcore::ipc::{self, Kobjs, ReadError};
 use kcore::job::JobsAt;
 use kcore::job::{JobId, Payer};
 use kcore::pagetable::PhysMem;
-use kcore::usercopy::{
-    copy_from_user_append_in, copy_from_user_in, copy_to_user_in, read_versioned_in,
-    verify_writable_in,
-};
+use kcore::usercopy::{copy_from_user_in, copy_to_user_in, read_versioned_in, verify_writable_in};
 use kcore::vmofam::MemAccess;
 
 /// The failure half of a syscall's reply: the status and the two result registers some errors carry.
@@ -253,6 +251,8 @@ pub struct Deferred {
     pub bytes_at: u64,
     pub handles_at: u64,
     pub read: DeferredRead,
+    /// A `socket_readv`'s buffers (IPK3): the bytes go to them in order instead of to `bytes_at`. `None` for every other read.
+    pub iov: Option<alloc::boxed::Box<[kcore::iov::Iov]>>,
 }
 
 /// What a deferred read took or claimed.
@@ -423,8 +423,10 @@ pub fn ledger_call(call: LedgerCall, a: [u64; 6], c: &mut JobCtx<'_>) -> Reply {
 pub fn ipc_call<M: PhysMem>(n: usize, a: [u64; 6], c: &mut Ctx<'_, M>) -> Option<Reply> {
     let a = &a;
     Some(match n {
-        nr::SOCKET_WRITE => ipc_socket_write(a, c),
-        nr::SOCKET_READ => ipc_socket_read(a, c),
+        nr::SOCKET_WRITE => sockvec::write(a, c, false),
+        nr::SOCKET_WRITEV => sockvec::write(a, c, true),
+        nr::SOCKET_READ => sockvec::read(a, c, false),
+        nr::SOCKET_READV => sockvec::read(a, c, true),
         nr::CHANNEL_WRITE => ipc_channel_write(a, c),
         nr::CHANNEL_READ => ipc_channel_read(a, c),
         nr::CHANNEL_REPLY => ipc_channel_reply(a, c),
@@ -614,61 +616,6 @@ fn status_reply(r: Result<(Option<u64>, Option<u64>), Status>) -> Reply {
     r.map_err(|e| (e, None, None))
 }
 
-#[inline(never)]
-fn ipc_socket_write<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
-    status_reply(socket_write(a, c).map(|n| (Some(n as u64), None)))
-}
-
-fn socket_write<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Result<usize, Status> {
-    let (len, flags) = (a[2] as usize, a[3]);
-    ipc::socket_write_check(&c.objs, &c.handles, h(a, 0), len, flags)?;
-    let data = match copy_from_user_in(c.aspace, &mut *c.mem, a[1], len) {
-        Ok(d) => d,
-        // (OD440: the heap has no slab for the bytes: a write of up to PIPE_BUF to an empty socket still goes, through the end's reserve page)
-        Err(Status::NoMemory) if len <= abi::limits::PIPE_BUF => {
-            return socket_write_reserved(a, c)
-        }
-        Err(e) => return Err(e),
-    };
-    ipc::socket_write_in(
-        &mut c.objs,
-        &c.handles,
-        h(a, 0),
-        &data,
-        flags,
-        c.mem.ledger(),
-    )
-}
-
-/// A write of up to `PIPE_BUF` bytes when the heap could not hold a copy of them (OD440): the end's reserve page claimed, the bytes copied from user memory
-/// straight into it (no allocation), and linked. The errors of the route (BAD_STATE, PEER_CLOSED) come before a bad pointer here, which the full copy answers
-/// the other way round: only with the heap out.
-#[inline(never)]
-fn socket_write_reserved<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Result<usize, Status> {
-    let (len, flags) = (a[2] as usize, a[3]);
-    let mut slot = None;
-    ipc::socket_reserve_claim(&mut c.objs, &c.handles, h(a, 0), (len, flags), &mut slot)?;
-    if let Err(e) = copy_reserved(a, c, &mut slot) {
-        ipc::socket_reserve_return(&mut c.objs, &mut slot);
-        return Err(e);
-    }
-    ipc::socket_reserve_commit(&mut c.objs, &mut slot, c.mem.ledger())
-}
-
-/// The bytes of a write copied from user memory into the claimed reserve's block.
-#[inline(never)]
-fn copy_reserved<M: PhysMem>(
-    a: &[u64; 6],
-    c: &mut Ctx<'_, M>,
-    slot: &mut Option<ipc::ReserveWrite>,
-) -> Result<(), Status> {
-    let block = slot
-        .as_mut()
-        .and_then(ipc::ReserveWrite::block_mut)
-        .ok_or(Status::BadState)?;
-    copy_from_user_append_in(c.aspace, &mut *c.mem, a[1], a[2] as usize, block)
-}
-
 /// `socket_write` with its bytes staged (T215, T304): the same checks and write as [`socket_write`], over the ledger alone.
 #[inline(never)]
 fn socket_write_staged(a: &[u64; 6], c: &mut JobCtx<'_>, st: Staged) -> Result<usize, Status> {
@@ -682,75 +629,6 @@ fn socket_write_staged(a: &[u64; 6], c: &mut JobCtx<'_>, st: Staged) -> Result<u
         flags,
         c.jobs,
     )
-}
-
-#[inline(never)]
-fn ipc_socket_read<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
-    let mut claim = match socket_read_copy(a, c) {
-        Ok(ReadCopied::Done(claim)) => claim,
-        Ok(ReadCopied::Deferred(claim)) => {
-            let n = claim.n();
-            c.deferred = Some(Deferred {
-                bytes_at: a[1],
-                handles_at: 0,
-                read: DeferredRead::Socket(claim),
-            });
-            return Ok((Some(n as u64), None));
-        }
-        Err(e) => return fail(e),
-    };
-    let n = claim.n();
-    match ipc::socket_commit(&mut c.objs, &mut claim, c.mem.ledger()) {
-        Ok(()) => Ok((Some(n as u64), None)),
-        Err(e) => fail(e),
-    }
-}
-
-/// What the peek and the copy of a socket read left.
-enum ReadCopied {
-    /// The bytes were copied out: the claim is for the commit.
-    Done(ipc::ReadClaim),
-    /// A big read left for the caller to copy with no lock held (`Deferred`).
-    Deferred(ipc::ReadClaim),
-}
-
-/// The claim and the copy of a socket read (OD161: what a read would deliver is checked against the destination and copied out before anything is
-/// removed, so a bad pointer or a failed copy never loses data). The pages the read took are its own while it copies (IPK2): no lock of the end is held.
-/// A big read with `defer_out` is not copied here but left for the caller.
-#[inline(never)]
-fn socket_read_copy<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Result<ReadCopied, Status> {
-    let max = a[2] as usize;
-    let mut claim = ipc::socket_claim(&mut c.objs, &c.handles, h(a, 0), max)?;
-    let n = claim.n();
-    if let Err(e) = verify_writable_in(c.aspace, &mut *c.mem, a[1], n) {
-        ipc::socket_abort(&mut c.objs, &mut claim);
-        return Err(e);
-    }
-    if c.defer_out && n >= OUTSIDE_COPY_MIN {
-        return Ok(ReadCopied::Deferred(claim));
-    }
-    if let Err(e) = socket_copy_out(c, &claim, a[1]) {
-        ipc::socket_abort(&mut c.objs, &mut claim);
-        return Err(e);
-    }
-    Ok(ReadCopied::Done(claim))
-}
-
-/// The claimed bytes of a socket read copied to `at`, page by page. A frame of its own (KT13).
-#[allow(clippy::arithmetic_side_effects)]
-// INVARIANT: the claim holds at most SOCKET_IO_MAX bytes, so at + done stays in the range verify_writable checked
-#[inline(never)]
-fn socket_copy_out<M: PhysMem>(
-    c: &mut Ctx<'_, M>,
-    claim: &ipc::ReadClaim,
-    at: u64,
-) -> Result<(), Status> {
-    let mut done = 0u64;
-    for part in claim.slices() {
-        copy_to_user_in(c.aspace, &mut *c.mem, at + done, part)?;
-        done += part.len() as u64;
-    }
-    Ok(())
 }
 
 /// The calls of one step on a handle that touch no ledger: a socket's shutdown, an event's signal, an object's signals, and a channel's capacity.
@@ -950,6 +828,9 @@ fn channel_reply_staged(a: &[u64; 6], c: &mut JobCtx<'_>, st: Staged) -> Result<
 
 #[inline(never)]
 fn ipc_channel_read<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
+    if a[5] != 0 {
+        return channel_peek(a, c);
+    }
     let (bytes_at, max_bytes, handles_at, max_handles) = (a[1], a[2] as usize, a[3], a[4] as usize);
     // A message never exceeds the limits, so larger declared buffers act as the limit.
     let (mb, mh) = (
@@ -970,6 +851,34 @@ fn ipc_channel_read<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
         c.defer_out,
         (&mut c.deferred, &mut c.lent),
     )
+}
+
+/// `channel_read` with a flag in its sixth argument (IPK3): the handle first (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED), then the flags (INVALID_ARGS for a bit but PEEK),
+/// then a PEEK: the front message's bytes copied to the buffer a slice at a time with no lock held, the message left where it is (`ipc::channel_peek_copy`).
+/// Returns the message's whole size and its handle count; the handle buffer is not touched. A frame of its own (KT13).
+#[inline(never)]
+fn channel_peek<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
+    if let Err(e) = ipc::channel_of(&c.objs, &c.handles, h(a, 0), Rights::READ) {
+        return fail(e);
+    }
+    if a[5] & !abi::channel_read_flags::ALL != 0 {
+        return fail(Status::InvalidArgs);
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    if buf.try_reserve_exact(kcore::sockbuf::PAGE).is_err() {
+        return fail(Status::NoMemory);
+    }
+    buf.resize(kcore::sockbuf::PAGE, 0);
+    let (objs, handles, aspace, mem) = (&mut c.objs, &c.handles, &mut *c.aspace, &mut *c.mem);
+    let base = a[1];
+    // (the offset is the message's: a peek that begins again on another message writes it from the start of the buffer)
+    let mut copy = |off: usize, bytes: &[u8]| {
+        copy_to_user_in(aspace, &mut *mem, base.wrapping_add(off as u64), bytes)
+    };
+    match ipc::channel_peek_copy(objs, handles, h(a, 0), a[2] as usize, &mut buf, &mut copy) {
+        Ok((bytes, nh)) => Ok((Some(bytes as u64), Some(nh as u64))),
+        Err(e) => fail(e),
+    }
 }
 
 /// What a commit came to (OD161): the call's reply. (A read holds what it claimed, a message or a socket's pages, until its commit, so no other read takes it: no
@@ -1058,6 +967,7 @@ fn defer_read(
         bytes_at,
         handles_at,
         read: DeferredRead::Channel(held),
+        iov: None,
     });
     Ok((Some(nbytes as u64), Some(nhandles as u64)))
 }
@@ -1194,14 +1104,23 @@ pub fn deferred_copy<M: PhysMem>(
     len: usize,
 ) -> Result<(), Status> {
     if let DeferredRead::Socket(claim) = &d.read {
-        // (the pages of a socket's read, a slice of one page at a time)
+        // (the pages of a socket's read, a slice of one page at a time, to its one buffer or to a vector's buffers in order)
         let (mut at, mut left) = (at, len);
+        let mut cur = d.iov.as_deref().map(kcore::iov::Cursor::new);
         while left > 0 {
             let part = claim.slice_from(at, left);
             if part.is_empty() {
                 return Err(Status::InvalidArgs);
             }
-            copy_to_user_in(aspace, mem, d.bytes_at + at as u64, part)?;
+            match cur.as_mut() {
+                Some(cur) => cur.scatter(
+                    at as u64,
+                    part,
+                    |addr, bytes| copy_to_user_in(aspace, mem, addr, bytes),
+                    Status::InvalidArgs,
+                )?,
+                None => copy_to_user_in(aspace, mem, d.bytes_at + at as u64, part)?,
+            }
             at += part.len();
             left -= part.len();
         }

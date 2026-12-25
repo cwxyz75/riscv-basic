@@ -70,6 +70,7 @@ pub mod hview;
 pub mod idxstack;
 pub mod iodomain;
 pub mod iommutree;
+pub mod iov;
 pub mod iovec;
 pub mod ipc;
 pub mod ipc_dev;

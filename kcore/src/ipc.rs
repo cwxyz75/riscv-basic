@@ -4681,6 +4681,16 @@ fn socket_join(
     Ok((ha, hb))
 }
 
+/// The socket end `h` names, with `need` (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED): the checks of the vectored calls before their record is read.
+pub fn socket_check(
+    reg: &Registry<KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+    need: Rights,
+) -> Result<(), Status> {
+    socket_of(reg, table, h, need).map(|_| ())
+}
+
 /// The checks of `socket_write` that come before the source memory is touched: handle, type, rights, flags, size.
 pub fn socket_write_check(
     reg: &Registry<KObj>,
@@ -4695,7 +4705,7 @@ pub fn socket_write_check(
 
 /// The argument checks of a socket write, after the handle's: unknown flag bits (INVALID_ARGS), the length (TOO_BIG above `SOCKET_IO_MAX`) and, with ATOMIC, more
 /// than `PIPE_BUF` (INVALID_ARGS).
-fn socket_write_args(len: usize, flags: u64) -> Result<(), Status> {
+pub fn socket_write_args(len: usize, flags: u64) -> Result<(), Status> {
     if flags & !abi::socket_write_flags::ALL != 0 {
         return Err(Status::InvalidArgs);
     }
@@ -5622,6 +5632,369 @@ pub(crate) fn socket_set_capacity_in(
         _ => refused(()),
     });
     Ok(())
+}
+
+/// `socket_readv` with PEEK (IPK3): the bytes a read of up to `max` would deliver, copied without taking them. The end's lock is held for one slice of at most
+/// `buf.len()` bytes at a time (a page: `SockBuf::peek_copy`), and each slice is given to `copy` with no lock held; nothing is claimed, taken, counted or
+/// signalled, so a read that runs beside the peek is not told SHOULD_WAIT and does not start again. The bytes are a run of the stream: from the position of its
+/// front at the first slice (taken in the same take that decides the count), as many as a read of `max` would have delivered then, **fewer** if a read took
+/// the rest meanwhile (a prefix, never a gap and never a byte twice). The errors are a read's: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (no READ), TOO_BIG,
+/// then PEER_CLOSED (nothing queued and the peer gone or shut) or SHOULD_WAIT (nothing queued, or a read holds pages out: the answer a read gives) for `max`
+/// above 0. `copy`'s own error ends the peek with it. A frame of its own (KT13).
+#[inline(never)]
+pub fn socket_peek_copy_in(
+    v: &mut View<'_, KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+    max: usize,
+    buf: &mut [u8],
+    copy: &mut dyn FnMut(&[u8]) -> Result<(), Status>,
+) -> Result<usize, HotError> {
+    let (me, peer) = socket_read_end(v, table, h)?;
+    if max > SOCKET_IO_MAX {
+        return Err(Status::TooBig.into());
+    }
+    if max == 0 || buf.is_empty() {
+        return Ok(0);
+    }
+    socket_peek_run(v.cells(), (me, peer), max, buf, copy).map_err(HotError::Status)
+}
+
+/// A peek's slices (a frame of its own: KT13): see `socket_peek_copy_in`.
+#[inline(never)]
+fn socket_peek_run(
+    cells: &dyn SlotCells<KObj>,
+    (me, peer): (ObjId, Option<ObjId>),
+    max: usize,
+    buf: &mut [u8],
+    copy: &mut dyn FnMut(&[u8]) -> Result<(), Status>,
+) -> Result<usize, Status> {
+    let Some((pos, n, got)) = socket_peek_slice(cells, me, max, buf) else {
+        return Err(socket_peek_refusal(cells, me, peer));
+    };
+    let mut done = got;
+    if let Some(b) = buf.get(..got) {
+        copy(b)?;
+    }
+    while done < n {
+        let k = n.saturating_sub(done).min(buf.len());
+        let at = pos.saturating_add(done as u64);
+        // (the end destroyed meanwhile, or the bytes taken by a read: the peek ends with what it has)
+        let got = socket_peek_again(cells, me, at, buf.get_mut(..k));
+        if got == 0 {
+            break;
+        }
+        if let Some(b) = buf.get(..got) {
+            copy(b)?;
+        }
+        done = done.saturating_add(got);
+    }
+    Ok(done)
+}
+
+/// A peek's first take of the end's lock (a frame of its own: KT13): the position of the front, the bytes a read of `max` would deliver, and the first slice copied into `buf`.
+/// `None`: nothing to peek (see `socket_peek_refusal`).
+#[inline(never)]
+fn socket_peek_slice(
+    cells: &dyn SlotCells<KObj>,
+    me: ObjId,
+    max: usize,
+    buf: &mut [u8],
+) -> Option<(u64, usize, usize)> {
+    socket_in(cells, me, |s| {
+        let (pos, n) = s.buf.peek_start(max)?;
+        let k = n.min(buf.len());
+        let got = buf.get_mut(..k).map_or(0, |b| s.buf.peek_copy(pos, b));
+        Some((pos, n, got))
+    })
+    .flatten()
+}
+
+/// A later slice of a peek, from stream position `at` (a frame of its own: KT13): the bytes copied into `dst`; 0 when the end is gone or a read took them.
+#[inline(never)]
+fn socket_peek_again(
+    cells: &dyn SlotCells<KObj>,
+    me: ObjId,
+    at: u64,
+    dst: Option<&mut [u8]>,
+) -> usize {
+    let Some(dst) = dst else { return 0 };
+    socket_in(cells, me, |s| s.buf.peek_copy(at, dst)).unwrap_or(0)
+}
+
+/// What a read would answer when a peek finds nothing: PEER_CLOSED (nothing queued and the peer gone or shut: the end of the stream), else SHOULD_WAIT (a frame of its own: KT13).
+#[inline(never)]
+fn socket_peek_refusal(cells: &dyn SlotCells<KObj>, me: ObjId, peer: Option<ObjId>) -> Status {
+    // (the peer's shut-down first: once it is seen nothing more can arrive, so the emptiness read after it is final; the other order could say "end of stream" with bytes queued)
+    let shut = peer
+        .and_then(|p| socket_in(cells, p, |p| p.shut))
+        .unwrap_or(false);
+    let (gone, none) =
+        socket_in(cells, me, |s| (s.peer_closed, s.buf.unread() == 0)).unwrap_or((true, true));
+    if (gone || shut) && none {
+        Status::PeerClosed
+    } else {
+        Status::ShouldWait
+    }
+}
+
+/// `socket_peek_copy_in` on the registry's own view.
+pub fn socket_peek_copy(
+    reg: &mut Kobjs,
+    table: &dyn Lookup,
+    h: Handle,
+    max: usize,
+    buf: &mut [u8],
+    copy: &mut dyn FnMut(&[u8]) -> Result<(), Status>,
+) -> Result<usize, Status> {
+    socket_peek_copy_in(&mut reg.view(), table, h, max, buf, copy).map_err(HotError::own)
+}
+
+/// `channel_read` with PEEK (IPK3): the front message a read would take (the oldest no read holds), its bytes copied without holding it: the sizes are the
+/// message's (`(bytes, handles)`: its whole length and its handle count), and at most `max_bytes` of its bytes go to `copy`, a slice of at most `buf.len()` at a
+/// time with **no lock held** (the end's lock is taken for one slice's copy into `buf`, so no hold is as long as the message). Nothing is held, taken or
+/// counted, no handle moves, and the table's room is not asked: a message too big for the caller's buffer is not BUFFER_TOO_SMALL (the caller has the size).
+/// The errors are a read's before it has a message: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (no READ), PEER_CLOSED, SHOULD_WAIT (nothing a read could take,
+/// **including when the only message is held by another reader**, which answers as that reader's hold does). If a read takes or holds the message between two
+/// slices the peek begins again with the new front message (the one it would have answered had it been made then); it holds nothing, so no reader waits for it.
+#[inline(never)]
+pub fn channel_peek_copy_in(
+    v: &mut View<'_, KObj>,
+    table: &dyn Lookup,
+    ch: Handle,
+    max_bytes: usize,
+    buf: &mut [u8],
+    copy: &mut PeekSink<'_>,
+) -> Result<(usize, usize), HotError> {
+    let me = channel_read_end(v, table, ch)?;
+    channel_peek_run(v, me, max_bytes, buf, copy)
+}
+
+/// The channel end a read names: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (a frame of its own: KT13).
+#[inline(never)]
+fn channel_read_end(
+    v: &mut View<'_, KObj>,
+    table: &dyn Lookup,
+    ch: Handle,
+) -> Result<ObjId, HotError> {
+    Ok(resolve_in(
+        v.cells(),
+        table,
+        ch,
+        Some(abi::info::kind::CHANNEL),
+        Rights::READ,
+        |_, _| (),
+    )?
+    .0
+    .id)
+}
+
+/// Where a channel peek's bytes go: `(offset in the message, bytes)`, called with no lock held.
+pub type PeekSink<'a> = dyn FnMut(usize, &[u8]) -> Result<(), Status> + 'a;
+
+/// How many times a channel peek begins again on a new front message before it gives up (SHOULD_WAIT).
+const PEEK_RESTARTS: usize = 8;
+
+/// A channel peek's slices (a frame of its own: KT13): see `channel_peek_copy_in`. A restart is another reader's progress, never a wait; a peek overtaken `PEEK_RESTARTS`
+/// times answers SHOULD_WAIT, as a read that finds nothing it can take.
+#[inline(never)]
+fn channel_peek_run(
+    v: &mut View<'_, KObj>,
+    me: ObjId,
+    max_bytes: usize,
+    buf: &mut [u8],
+    copy: &mut PeekSink<'_>,
+) -> Result<(usize, usize), HotError> {
+    for _ in 0..PEEK_RESTARTS {
+        if let Some(done) = channel_peek_once(v, me, max_bytes, buf, copy)? {
+            return Ok(done);
+        }
+    }
+    Err(Status::ShouldWait.into())
+}
+
+/// One attempt of a channel peek: `Some((len, handles))`, or `None` when the message was taken or held between two slices (a frame of its own: KT13).
+#[inline(never)]
+fn channel_peek_once(
+    v: &mut View<'_, KObj>,
+    me: ObjId,
+    max_bytes: usize,
+    buf: &mut [u8],
+    copy: &mut PeekSink<'_>,
+) -> Result<Option<(usize, usize)>, HotError> {
+    let (key, len, nh, k) = channel_peek_first(v, me, max_bytes, buf)?;
+    let want = len.min(max_bytes);
+    if let Some(b) = buf.get(..k) {
+        copy(0, b)?;
+    }
+    if !channel_peek_rest(v, me, (key, len, k), want, buf, copy)? {
+        return Ok(None);
+    }
+    Ok(Some((len, nh)))
+}
+
+/// The rest of a channel peek's message after its first `k` bytes (a frame of its own: KT13): `false` when the message was taken or held meanwhile.
+#[inline(never)]
+fn channel_peek_rest(
+    v: &mut View<'_, KObj>,
+    me: ObjId,
+    (key, len, k): (u64, usize, usize),
+    want: usize,
+    buf: &mut [u8],
+    copy: &mut PeekSink<'_>,
+) -> Result<bool, Status> {
+    let mut done = k;
+    while done < want {
+        let n = want.saturating_sub(done).min(buf.len());
+        let Some(n) = channel_peek_again(v.cells(), me, (key, len, done), buf.get_mut(..n)) else {
+            return Ok(false);
+        };
+        if let Some(b) = buf.get(..n) {
+            copy(done, b)?;
+        }
+        done = done.saturating_add(n);
+    }
+    Ok(true)
+}
+
+/// The queued message `key` of `c` for a peek (a frame of its own: KT13): `(whole length, handle count, bytes copied)`, with up to `max` bytes from byte `from` copied into `dst`
+/// (as many as fit `dst` and the message). `None`: no such message, or one a read holds now (a held message is not peeked after the first look: a read took it).
+#[inline(never)]
+fn peek_message(
+    c: &Channel,
+    key: u64,
+    from: usize,
+    dst: Option<&mut [u8]>,
+    max: usize,
+) -> Option<(usize, usize, usize)> {
+    let m = c.queue.get(&key)?;
+    if from > 0 && m.is_held() {
+        return None;
+    }
+    let len = m.data.len();
+    let k = len.saturating_sub(from).min(max);
+    let mut copied = 0;
+    if let Some(dst) = dst {
+        let k = k.min(dst.len());
+        if let (Some(b), Some(d)) = (dst.get_mut(..k), m.data.get(from..from.saturating_add(k))) {
+            b.copy_from_slice(d);
+            copied = k;
+        }
+    }
+    Some((len, m.handles.len(), copied))
+}
+
+/// A channel peek's take of the end's lock for the front message (a frame of its own: KT13): its key, whole length and handle count, and its first bytes copied into `buf`
+/// (the count is the last of the four).
+#[inline(never)]
+fn channel_peek_first(
+    v: &mut View<'_, KObj>,
+    me: ObjId,
+    max_bytes: usize,
+    buf: &mut [u8],
+) -> Result<(u64, usize, usize, usize), HotError> {
+    let shared = v.shared();
+    crate::object::with_obj_in(v.cells(), me, |o| {
+        let KObj::Channel(c) = o else {
+            return Err(HotError::Status(Status::WrongType));
+        };
+        let src = hot::read_pick(
+            c,
+            None,
+            (usize::MAX, usize::MAX),
+            (usize::MAX, &|| shared.lent_wanted(me)),
+        )?;
+        let Src::Queue(key) = src else {
+            return Err(Status::BadState.into());
+        };
+        let (len, nh, k) = peek_message(c, key, 0, Some(buf), max_bytes).ok_or(Status::BadState)?;
+        Ok((key, len, nh, k))
+    })
+    .ok_or(Status::BadHandle)?
+}
+
+/// A later slice of a channel peek (a frame of its own: KT13): `dst` filled from byte `done` of the message `key` of length `len`; `None` when the message was taken or is held now.
+#[inline(never)]
+fn channel_peek_again(
+    cells: &dyn SlotCells<KObj>,
+    me: ObjId,
+    (key, len, done): (u64, usize, usize),
+    dst: Option<&mut [u8]>,
+) -> Option<usize> {
+    let dst = dst?;
+    crate::object::with_obj_in(cells, me, |o| {
+        let KObj::Channel(c) = o else { return None };
+        let n = dst.len();
+        let (l, _, k) = peek_message(c, key, done, Some(dst), usize::MAX)?;
+        (l == len && k == n).then_some(n)
+    })
+    .flatten()
+}
+
+/// `channel_peek_copy_in` on the registry's own view.
+pub fn channel_peek_copy(
+    reg: &mut Kobjs,
+    table: &dyn Lookup,
+    ch: Handle,
+    max_bytes: usize,
+    buf: &mut [u8],
+    copy: &mut PeekSink<'_>,
+) -> Result<(usize, usize), Status> {
+    channel_peek_copy_in(&mut reg.view(), table, ch, max_bytes, buf, copy).map_err(HotError::own)
+}
+
+/// The SOCKET topic of `object_get_info` (IPK3): the end `id` and its peer, read in **one take of the pair's locks**, so the figures are of one moment (`written -
+/// read` is `queued`, and the peer's room is what a write would find). A peer that is gone (or went between the first look and the take) reads as 0s. `None`: `id`
+/// is not a live socket end.
+pub fn socket_info(reg: &Registry<KObj>, id: ObjId) -> Option<abi::info::SocketInfo> {
+    let peer = reg.with_obj(id, |o| match o {
+        KObj::Socket(s) => Some(s.peer),
+        _ => None,
+    })??;
+    let read = |me: &SocketEnd, other: Option<&SocketEnd>| {
+        let mut rec = abi::info::SocketInfo {
+            queued: me.buf.unread() as u64,
+            capacity: me.buf.capacity() as u64,
+            shutdown: if me.shut {
+                abi::info::socket_shutdown::WRITE
+            } else {
+                0
+            },
+            written: me.buf.written(),
+            read: me.buf.taken(),
+            ..abi::info::SocketInfo::default()
+        };
+        if me.peer_closed {
+            // (a peer that is gone writes no more either)
+            rec.shutdown |= abi::info::socket_shutdown::READ;
+        }
+        if let Some(p) = other {
+            rec.peer_room = p.buf.room() as u64;
+            if p.shut {
+                rec.shutdown |= abi::info::socket_shutdown::READ;
+            }
+            rec.peer_written = p.buf.written();
+            rec.peer_read = p.buf.taken();
+        }
+        rec
+    };
+    let Some(peer) = peer else {
+        return reg.with_obj(id, |o| match o {
+            KObj::Socket(s) => Some(read(s, None)),
+            _ => None,
+        })?;
+    };
+    reg.with_pair(id, peer, |a, b| match (a, b) {
+        (Some(KObj::Socket(me)), other) => {
+            // (a peer that is another end by now, or none: its figures are not this pair's)
+            let other = match other {
+                Some(KObj::Socket(p)) if me.peer == Some(peer) => Some(&*p),
+                _ => None,
+            };
+            Some(read(me, other))
+        }
+        _ => None,
+    })
 }
 
 /// `channel_set_capacity(channel, bytes)` (KLIM6, OD407 (6)): the capacity of this end's inbound queue, in the cost bytes a queued message is charged
