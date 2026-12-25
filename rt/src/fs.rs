@@ -235,6 +235,8 @@ fn finish(r: Result<(usize, usize), rpc::CallError>) -> Result<(usize, usize), F
         rpc::CallError::Interrupted(id) => FsError::Interrupted(id),
         rpc::CallError::Kept(s, id) => FsError::Kept(s, id),
         rpc::CallError::Status(s) => FsError::Status(s),
+        // (the file client makes every call with no deadline; a timeout is a plain status here)
+        rpc::CallError::TimedOut { .. } => FsError::Status(abi::status::Status::TimedOut.code()),
     })
 }
 

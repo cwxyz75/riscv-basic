@@ -6731,9 +6731,10 @@ fn a_reply_never_enters_the_callers_queue() -> Outcome {
     Ok(())
 }
 
-/// CALL2 (acceptance): a caller killed while its call waits leaves nothing queued: the request may stay in the server's queue (read or not), a reply to it is
-/// CALLER_GONE, and nothing reaches the caller's end, which the test keeps alive through a handle of its own.
-fn a_killed_caller_leaves_nothing_queued() -> Outcome {
+/// CALL2 and IPK5 (acceptance): a caller killed while its call waits takes its request back when the server has not read it (nothing is left in the server's
+/// queue to act on), and leaves nothing queued at its own end. A request the server read is its to answer: CALLER_GONE, and nothing reaches the caller's end,
+/// which the test keeps alive through a handle of its own.
+fn a_killed_callers_request_is_withdrawn() -> Outcome {
     for read_first in [true, false] {
         let (cb, mc) = launch(154)?;
         let (cl, sv) = channel()?;
@@ -6759,14 +6760,33 @@ fn a_killed_caller_leaves_nothing_queued() -> Outcome {
         ok(sys::process_kill(cb, 9), "kill the caller")?;
         wait_ended(cb, 2000)?;
         if !read_first {
-            // (a request nobody read stays queued after its caller is gone: it is the server's to read)
-            let r = sys::channel_read(sv, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+            // (a request nobody read was taken back with its caller's kill: the server has nothing to act on)
             ensure_eq!(
-                (r.status, r.a1),
-                (0, 8),
-                "the request is still in the queue"
+                st(sys::channel_read(
+                    sv,
+                    buf.as_mut_ptr(),
+                    8,
+                    core::ptr::null_mut(),
+                    0
+                )),
+                Some(S::ShouldWait),
+                "the request left the server's queue (IPK5)"
             );
-            id = r.a3 as u64;
+            ensure_eq!(
+                st(sys::channel_read(
+                    keep,
+                    buf.as_mut_ptr(),
+                    8,
+                    core::ptr::null_mut(),
+                    0
+                )),
+                Some(S::ShouldWait),
+                "nothing is queued at the caller's end"
+            );
+            for h in [cb, mc, keep, sv] {
+                sys::handle_close(h);
+            }
+            continue;
         }
         ensure!(id != 0, "the request had a reply id");
         let handle = event()?;
@@ -11697,7 +11717,7 @@ fn a_plain_message_with_a_txid_wakes_no_call() -> Outcome {
         Some(S::TimedOut),
         "the plain messages did not answer the call"
     );
-    // (the plain messages are still queued, each with reply id 0; the request is in the server's queue, with an id)
+    // (the plain messages are still queued, each with reply id 0; the call timed out before the server read its request, so the request was taken back, IPK5)
     for n in 0..3 {
         let r = sys::channel_read(a, buf.as_mut_ptr(), 16, core::ptr::null_mut(), 0);
         ensure_eq!(
@@ -11706,19 +11726,16 @@ fn a_plain_message_with_a_txid_wakes_no_call() -> Outcome {
             "plain message {n} is still queued, with reply id 0"
         );
     }
-    let r = sys::channel_read(b, buf.as_mut_ptr(), 16, core::ptr::null_mut(), 0);
     ensure_eq!(
-        (r.status, r.a1),
-        (0, req.len()),
-        "the request is in the server's queue"
-    );
-    ensure!(r.a3 != 0, "a request has a reply id");
-    // (the call has ended: the reply is refused)
-    let r = sys::channel_reply(b, r.a3 as u64, b"x".as_ptr(), 1, core::ptr::null(), 0);
-    ensure_eq!(
-        st(r),
-        Some(S::CallerGone),
-        "a reply to a call that has ended"
+        st(sys::channel_read(
+            b,
+            buf.as_mut_ptr(),
+            16,
+            core::ptr::null_mut(),
+            0
+        )),
+        Some(S::ShouldWait),
+        "the unread request was taken back by the timeout"
     );
     ensure_eq!(
         st(sys::channel_read(
@@ -12097,6 +12114,10 @@ fn channel_call_times_out_but_the_request_was_sent() -> Outcome {
     let t0 = sys::clock_get();
     let r = call(&m[..n], &mut reply, t0 + 1);
     ensure_eq!(st(r), Some(S::TimedOut), "the deadline came first");
+    // (IPK5: a1 says whether the request was taken back. The helper reads at once unless the host stalled this guest for a millisecond, in which case the request
+    // never reached it: the report below then names the reply of the call before)
+    let taken_back = r.a1 == 1;
+    ensure!(r.a1 <= 1, "TIMED_OUT's a1 is 0 or 1");
     ensure!(
         within(sys::clock_get() - t0, 1, 3),
         "it waited about 1 tick"
@@ -12110,11 +12131,13 @@ fn channel_call_times_out_but_the_request_was_sent() -> Outcome {
     let (q, qn) = request(14, b'R', b"");
     let r = call(&q[..qn], &mut reply, sys::clock_get() + 200);
     ensure_eq!((r.status, r.a1), (0, qn + 4), "the helper's report");
-    ensure_eq!(
-        i32::from_le_bytes([reply[qn], reply[qn + 1], reply[qn + 2], reply[qn + 3]]),
-        S::CallerGone.code(),
-        "the server's late reply was answered CALLER_GONE"
-    );
+    if !taken_back {
+        ensure_eq!(
+            i32::from_le_bytes([reply[qn], reply[qn + 1], reply[qn + 2], reply[qn + 3]]),
+            S::CallerGone.code(),
+            "the server's late reply was answered CALLER_GONE"
+        );
+    }
     ensure_eq!(
         st(sys::channel_read(
             BOOTSTRAP,
@@ -12269,7 +12292,7 @@ fn wait_and_call_argument_edges() -> Outcome {
         rep_handles: 0,
         rep_max_bytes: 0,
         rep_max_handles: 0,
-        deadline: 0,
+        deadline: u64::MAX,
     };
     ensure_eq!(
         st(sys::channel_call(BOOTSTRAP ^ wide as u64, &args)),
@@ -12290,7 +12313,7 @@ fn wait_and_call_argument_edges() -> Outcome {
     );
     // a call whose deadline has passed still sends the request. With a priority scheduler the
     // server answers at once, so the call may even succeed (the condition holds on the first
-    // check); otherwise it is TIMED_OUT and the reply is readable later.
+    // check); otherwise it is TIMED_OUT, and the request is taken back if the server has not read it (IPK5).
     let (m, n) = request(11, b'E', b"p");
     let mut reply = [0u8; 32];
     match st(call(&m[..n], &mut reply, 1)) {
@@ -29330,7 +29353,7 @@ extern "C" fn intr_worker(arg: usize) -> ! {
                 rep_max_handles: 0,
                 deadline,
             };
-            // a call with deadline 0 neither sees nor takes the flag; a blocking one then does, before it sends
+            // a call with deadline 0 is refused (INVALID_ARGS, IPK5): it neither sees nor takes the flag; a blocking one then does, before it sends
             let first = sys::channel_call(h, &mk(0)).status as u32;
             let second = sys::channel_call(h, &mk(u64::MAX)).status as u32;
             (first, second, 0)
@@ -29735,6 +29758,314 @@ fn an_unread_request_is_withdrawn_with_its_handles() -> Outcome {
     Ok(())
 }
 
+// ---- a `channel_call` that times out takes its request back when the server has not read it (IPK5) ----
+
+static TO_CH: AtomicU64 = AtomicU64::new(0);
+/// The handle the request carries (0: none).
+static TO_H: AtomicU64 = AtomicU64::new(0);
+/// The deadline of the call and of its resume, in milliseconds from the call's start.
+static TO_MS: AtomicU64 = AtomicU64::new(0);
+static TO_MS2: AtomicU64 = AtomicU64::new(0);
+/// What the call answered (status, `a1`, `a3`), what the resume answered, and what a signal on the handle the request carried answered afterwards.
+static TO_ST: AtomicU32 = AtomicU32::new(0);
+static TO_A1: AtomicU64 = AtomicU64::new(u64::MAX);
+static TO_A3: AtomicU64 = AtomicU64::new(0);
+static TO_RST: AtomicU32 = AtomicU32::new(u32::MAX);
+static TO_RA1: AtomicU64 = AtomicU64::new(u64::MAX);
+static TO_SIG: AtomicU32 = AtomicU32::new(u32::MAX);
+static TO_END: AtomicU32 = AtomicU32::new(0);
+/// A page the kernel cannot write: a read into it is refused with the request still queued.
+static TO_RO: [u8; 8] = *b"readonly";
+
+fn to_reset(client: u64, handle: u64, ms: u64, ms2: u64) {
+    TO_CH.store(client, Ordering::SeqCst);
+    TO_H.store(handle, Ordering::SeqCst);
+    TO_MS.store(ms, Ordering::SeqCst);
+    TO_MS2.store(ms2, Ordering::SeqCst);
+    TO_A1.store(u64::MAX, Ordering::SeqCst);
+    TO_A3.store(0, Ordering::SeqCst);
+    TO_RA1.store(u64::MAX, Ordering::SeqCst);
+    for a in [&TO_ST, &TO_RST, &TO_SIG] {
+        a.store(u32::MAX, Ordering::SeqCst);
+    }
+    TO_END.store(0, Ordering::SeqCst);
+}
+
+/// One `channel_call` of `TO_CH` carrying `TO_H` with a deadline of `TO_MS`; if it answers INTERRUPTED, a `channel_call_resume` of it with a deadline of
+/// `TO_MS2`. Then a signal on the handle the request carried (OK: it is the caller's again; BAD_HANDLE: it went).
+extern "C" fn to_caller(_: usize) -> ! {
+    let (client, h) = (TO_CH.load(Ordering::SeqCst), TO_H.load(Ordering::SeqCst));
+    let sent = [h];
+    let mut rep = [0u8; 8];
+    let mut args = |ms: u64, with_request: bool| CallArgs {
+        req_bytes: if with_request {
+            b"ask!".as_ptr() as u64
+        } else {
+            0
+        },
+        req_handles: if with_request {
+            sent.as_ptr() as u64
+        } else {
+            0
+        },
+        req_nbytes: if with_request { 4 } else { 0 },
+        req_nhandles: u32::from(with_request && h != 0),
+        rep_bytes: rep.as_mut_ptr() as u64,
+        rep_handles: 0,
+        rep_max_bytes: 8,
+        rep_max_handles: 0,
+        deadline: sys::clock_get() + ms,
+    };
+    let r = sys::channel_call(client, &args(TO_MS.load(Ordering::SeqCst), true));
+    TO_ST.store(r.status as u32, Ordering::SeqCst);
+    TO_A1.store(r.a1 as u64, Ordering::SeqCst);
+    TO_A3.store(r.a3 as u64, Ordering::SeqCst);
+    if r.status == S::Interrupted.code() {
+        let again = sys::channel_call_resume(
+            client,
+            r.a1 as u64,
+            &args(TO_MS2.load(Ordering::SeqCst), false),
+        );
+        TO_RST.store(again.status as u32, Ordering::SeqCst);
+        TO_RA1.store(again.a1 as u64, Ordering::SeqCst);
+    }
+    if h != 0 {
+        TO_SIG.store(
+            sys::object_signal(h, 0, 1 << 24).status as u32,
+            Ordering::SeqCst,
+        );
+    }
+    TO_END.store(1, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+fn to_finish(t: u64) -> Outcome {
+    let t0 = sys::clock_get();
+    while TO_END.load(Ordering::SeqCst) == 0 {
+        ensure!(sys::clock_get() < t0 + 10_000, "the caller ended");
+        sys::thread_yield();
+    }
+    ensure_eq!(
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000).status,
+        0,
+        "the caller thread ended"
+    );
+    sys::handle_close(t);
+    Ok(())
+}
+
+const TIMED_OUT: u32 = S::TimedOut as i32 as u32;
+
+/// IPK5 (acceptance): a call whose deadline passes before the server read the request takes it back: TIMED_OUT with `a1` = 1, nothing left in the server's queue
+/// to act on, the call may be made again as a new one. Done as the first call of a thread (the full path) and again (the fast path), and once more with a
+/// read of the server's that was refused (a buffer it cannot write) while the call waited: that read did not take the request. A deadline of 0 is refused.
+fn a_timed_out_call_the_server_never_read_leaves_nothing_behind() -> Outcome {
+    let (client, server) = channel()?;
+    let mut buf = [0u8; 16];
+    // (a deadline of 0 never waits: INVALID_ARGS, and nothing is sent, IPK5)
+    let none = CallArgs {
+        req_bytes: b"ask!".as_ptr() as u64,
+        req_handles: 0,
+        req_nbytes: 4,
+        req_nhandles: 0,
+        rep_bytes: buf.as_mut_ptr() as u64,
+        rep_handles: 0,
+        rep_max_bytes: 16,
+        rep_max_handles: 0,
+        deadline: 0,
+    };
+    ensure_eq!(
+        st(sys::channel_call(client, &none)),
+        Some(S::InvalidArgs),
+        "a deadline of 0 is refused"
+    );
+    ensure_eq!(
+        st(sys::channel_call_resume(client, 1, &none)),
+        Some(S::InvalidArgs),
+        "and a resume's"
+    );
+    for round in 0..3 {
+        to_reset(client, 0, 40, 0);
+        let t = new_thread(to_caller, 0)?;
+        if round == 2 {
+            // (the server tries to read and is refused: the request is still not read)
+            ensure!(reports_arrive(server, 2000), "the request arrives");
+            ensure_eq!(
+                st(sys::channel_read(
+                    server,
+                    TO_RO.as_ptr() as *mut u8,
+                    8,
+                    core::ptr::null_mut(),
+                    0
+                )),
+                Some(S::InvalidArgs),
+                "a read into a page the kernel cannot write"
+            );
+        }
+        to_finish(t)?;
+        ensure_eq!(
+            TO_ST.load(Ordering::SeqCst),
+            TIMED_OUT,
+            "round {round}: the deadline passed"
+        );
+        ensure_eq!(
+            TO_A1.load(Ordering::SeqCst),
+            1,
+            "round {round}: the request was taken back"
+        );
+        ensure_eq!(
+            st(sys::channel_read(
+                server,
+                buf.as_mut_ptr(),
+                16,
+                core::ptr::null_mut(),
+                0
+            )),
+            Some(S::ShouldWait),
+            "round {round}: nothing is left for the server to act on"
+        );
+    }
+    sys::handle_close(client);
+    sys::handle_close(server);
+    Ok(())
+}
+
+/// IPK5 (acceptance): the handles a timed-out, unread request carried are back in their slots, the same values (TIMED_OUT with `a1` = 1).
+fn its_handles_come_back() -> Outcome {
+    let (client, server) = channel()?;
+    let e = event()?;
+    to_reset(client, e, 40, 0);
+    let t = new_thread(to_caller, 0)?;
+    to_finish(t)?;
+    ensure_eq!(
+        TO_ST.load(Ordering::SeqCst),
+        TIMED_OUT,
+        "the deadline passed"
+    );
+    ensure_eq!(
+        TO_A1.load(Ordering::SeqCst),
+        1,
+        "taken back, with its handles"
+    );
+    ensure_eq!(
+        TO_SIG.load(Ordering::SeqCst),
+        0,
+        "the handle the request carried is back in its slot"
+    );
+    let mut buf = [0u8; 16];
+    ensure_eq!(
+        st(sys::channel_read(
+            server,
+            buf.as_mut_ptr(),
+            16,
+            core::ptr::null_mut(),
+            0
+        )),
+        Some(S::ShouldWait),
+        "the request left the server's queue"
+    );
+    for h in [client, server, e] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// IPK5 (acceptance): a call whose request the server read says so (TIMED_OUT with `a1` = 0), the handles it carried went with it, and the server's late reply is
+/// CALLER_GONE.
+fn a_timed_out_call_the_server_read_says_so() -> Outcome {
+    let (client, server) = channel()?;
+    let e = event()?;
+    to_reset(client, e, 300, 0);
+    let t = new_thread(to_caller, 0)?;
+    ensure!(reports_arrive(server, 2000), "the request arrives");
+    let mut buf = [0u8; 16];
+    let mut got = [0u64; 4];
+    let r = ok(
+        sys::channel_read(server, buf.as_mut_ptr(), 16, got.as_mut_ptr(), 4),
+        "read the request",
+    )?;
+    to_finish(t)?;
+    ensure_eq!(
+        TO_ST.load(Ordering::SeqCst),
+        TIMED_OUT,
+        "the deadline passed"
+    );
+    ensure_eq!(
+        TO_A1.load(Ordering::SeqCst),
+        0,
+        "the server read it: it was not taken back"
+    );
+    ensure_eq!(
+        TO_SIG.load(Ordering::SeqCst),
+        S::BadHandle.code() as u32,
+        "the handle went with the request"
+    );
+    ensure_eq!(
+        st(sys::channel_reply(
+            server,
+            r.a3 as u64,
+            b"late".as_ptr(),
+            4,
+            core::ptr::null(),
+            0
+        )),
+        Some(S::CallerGone),
+        "the late reply"
+    );
+    for h in [client, server] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// IPK5 (acceptance): a call that was read, interrupted (parked) and resumed, and whose resume times out, answers `a1` = 0: the handles its request carried are
+/// the server's, and the call never says they came back. (A parked call holds no slot for them: nothing is put back into a slot that is not there.)
+fn a_resumed_call_that_times_out_never_loses_handles_it_says_came_back() -> Outcome {
+    let (client, server) = channel()?;
+    let e = event()?;
+    to_reset(client, e, 20_000, 60);
+    let t = new_thread(to_caller, 0)?;
+    ensure!(reports_arrive(server, 2000), "the request arrives");
+    let mut buf = [0u8; 16];
+    let mut got = [0u64; 4];
+    ok(
+        sys::channel_read(server, buf.as_mut_ptr(), 16, got.as_mut_ptr(), 4),
+        "read the request",
+    )?;
+    // (the thread is asleep in the call: it is told to stop, after the server has read, which parks the call)
+    nap_ticks(15);
+    ensure_eq!(
+        st(sys::thread_interrupt(t)),
+        Some(S::Ok),
+        "thread_interrupt"
+    );
+    to_finish(t)?;
+    ensure_eq!(
+        TO_ST.load(Ordering::SeqCst),
+        INTERRUPTED,
+        "the call was read: INTERRUPTED"
+    );
+    ensure_eq!(
+        TO_RST.load(Ordering::SeqCst),
+        TIMED_OUT,
+        "the resume's deadline passed"
+    );
+    ensure_eq!(
+        TO_RA1.load(Ordering::SeqCst),
+        0,
+        "the request was read: it did not come back"
+    );
+    ensure_eq!(
+        TO_SIG.load(Ordering::SeqCst),
+        S::BadHandle.code() as u32,
+        "and its handle is the server's"
+    );
+    for h in [client, server] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
 /// CALL3 (acceptance): an interrupt after the server read the request parks the call (INTERRUPTED, its id in `a1`); the thread does its own IPC (a handler's work)
 /// and resumes: the reply, whether it came while the call was parked or while the resume waited, is the call's. An id the thread does not keep is BAD_STATE.
 fn an_interrupted_call_is_resumed_and_gets_its_reply() -> Outcome {
@@ -30069,25 +30400,20 @@ fn thread_interrupt_polls_leave_the_flag_on_every_wait() -> Outcome {
     intr_run(7, true)?;
     ensure_eq!(
         INTR_R1.load(Ordering::SeqCst),
-        S::TimedOut as i32 as u32,
-        "a channel_call with deadline 0 timed out"
+        S::InvalidArgs as i32 as u32,
+        "a channel_call with deadline 0 is refused (IPK5)"
     );
     ensure_eq!(
         INTR_R2.load(Ordering::SeqCst),
         NOT_DELIVERED,
         "the blocking call after it took the flag: nothing was sent, which is NOT_DELIVERED (CALL3)"
     );
-    // only the poll's request was sent: the interrupted call sent nothing
+    // the refused call and the interrupted one sent nothing
     let mut buf = [0u8; 64];
     ensure_eq!(
         sys::channel_read(b, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0).status,
-        0,
-        "the first request is queued"
-    );
-    ensure_eq!(
-        sys::channel_read(b, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0).status,
         S::ShouldWait as i32,
-        "and no second one"
+        "no request was queued"
     );
     Ok(())
 }
@@ -64331,7 +64657,7 @@ fn a_server_reply_to_a_timed_out_call_is_counted_as_caller_gone() -> Outcome {
         "a call the server answers at once"
     );
     ensure_eq!(
-        call(client, 1, 40),
+        call(client, 1, 150),
         Err(S::TimedOut.code()),
         "a call the server answers late times out"
     );
@@ -71904,8 +72230,8 @@ pub fn app_main() -> i32 {
             a_reply_never_enters_the_callers_queue,
         ),
         (
-            "a_killed_caller_leaves_nothing_queued",
-            a_killed_caller_leaves_nothing_queued,
+            "a_killed_callers_request_is_withdrawn",
+            a_killed_callers_request_is_withdrawn,
         ),
         (
             "reply_and_wait_deadline_and_interrupt_end_the_wait_with_the_reply_sent",
@@ -73786,6 +74112,22 @@ pub fn app_main() -> i32 {
         (
             "an_unread_request_is_withdrawn_with_its_handles",
             an_unread_request_is_withdrawn_with_its_handles,
+        ),
+        (
+            "a_timed_out_call_the_server_never_read_leaves_nothing_behind",
+            a_timed_out_call_the_server_never_read_leaves_nothing_behind,
+        ),
+        (
+            "its_handles_come_back",
+            its_handles_come_back,
+        ),
+        (
+            "a_timed_out_call_the_server_read_says_so",
+            a_timed_out_call_the_server_read_says_so,
+        ),
+        (
+            "a_resumed_call_that_times_out_never_loses_handles_it_says_came_back",
+            a_resumed_call_that_times_out_never_loses_handles_it_says_came_back,
         ),
         (
             "an_interrupted_call_after_the_read_answers_interrupted_with_its_id",

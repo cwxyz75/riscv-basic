@@ -1771,7 +1771,8 @@ fn call_record(cx: &mut Ctx, a: [u64; 6]) -> Option<CallRec> {
     let le64 = |at: usize| u64::from_le_bytes(rec[at..at + 8].try_into().unwrap_or([0; 8]));
     let le32 = |at: usize| u32::from_le_bytes(rec[at..at + 4].try_into().unwrap_or([0; 4]));
     let (nbytes, nhandles) = (le32(16) as usize, le32(20) as usize);
-    if nbytes > MAX_MSG_BYTES || nhandles > MAX_MSG_HANDLES {
+    // (a deadline of 0 is INVALID_ARGS, which the full path reports, IPK5)
+    if nbytes > MAX_MSG_BYTES || nhandles > MAX_MSG_HANDLES || le64(48) == 0 {
         return None;
     }
     Some(CallRec {
@@ -1983,10 +1984,8 @@ fn call_wait_reply(
             },
         }
         if thread::now_ns() >= call.deadline {
-            if thread::interrupt_pending_own() {
-                return cold(call);
-            }
-            return Out::Done(fail(Status::TimedOut));
+            // (a timeout takes the request back if the server has not read it, and the handles with it: the full path has the handle table, IPK5)
+            return cold(call);
         }
         let reg = {
             let _pin = klock::kdomain::pin();
