@@ -17,7 +17,7 @@
 use abi::signals;
 use abi::Handle;
 use kcore::handle::HandleTable;
-use kcore::ipc::{self, Kobjs, PortItem};
+use kcore::ipc::{self, PortItem};
 use kcore::job::{JobId, Jobs, Limits, Payer, Resource};
 use kcore::observe::{ObsKind, Via};
 use shuttle::sync::{Arc, Mutex};
@@ -407,7 +407,7 @@ fn rearm(shared: &Shared<ipc::KObj>, port: ObjId, key: u64) -> Result<(), abi::s
 }
 
 /// What every model ends with: the port's audit (slab, list, dead chain, key index, and each binding named by its object's list), no binding left on a
-/// freed slot, no insert that found no reserved room, and, once every key is unbound, nothing on the meter and nothing in any object's list.
+/// freed slot, no insert that found no reserved room, and, once every key is unbound, nothing of a binding on the meter (the keys' floor stays with the port) and nothing in any object's list.
 fn bound_ends(w: &Bound, keys: &[u64]) {
     let shared = &*w.shared;
     for &k in keys {
@@ -426,10 +426,11 @@ fn bound_ends(w: &Bound, keys: &[u64]) {
         0,
         "an object's list still names a binding the port ended"
     );
-    assert_eq!(
-        g.queued_bytes_scan(),
-        0,
-        "the meter after every binding ended"
+    // (the port keeps its index of keys, and the charge for it, until the port goes (IPK4): nothing of any binding is left on the meter, but the floor may be)
+    let meter = g.queued_bytes_scan();
+    assert!(
+        meter == 0 || meter == ipc::KEYS_FLOOR_BYTES as usize,
+        "the meter after every binding ended: {meter}, not 0 or the keys' floor"
     );
 }
 
