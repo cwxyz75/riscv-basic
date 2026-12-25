@@ -276,7 +276,7 @@ impl BlkDevice {
         Err(DevError::Io)
     }
 
-    /// Take completions, sleeping for one if `wait`. `Ok(false)`: there is none, and the driver will raise the completion event
+    /// Take completions, sleeping for one if `wait`. `Ok(false)`: there is none, and the driver will ring the channel's bit
     /// at the next (the caller has a request out if `wait`).
     fn pump(&mut self, wait: bool) -> Result<bool, DevError> {
         if self.dead {

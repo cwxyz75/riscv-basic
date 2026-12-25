@@ -438,12 +438,12 @@ impl Ring {
             key,
         };
         // (empty: the client's first submission rings; the binding comes first, so that a ring is an edge it sees)
-        let _ = ring.sq.announce();
         if sys::port_bind_flags(port, channel, DOORBELL, key, rt::abi::port_flags::EDGE).status != 0
         {
             sys::handle_close(theirs);
             return None;
         }
+        let _ = ring.sq.announce();
         Some((ring, theirs))
     }
 

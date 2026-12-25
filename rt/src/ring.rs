@@ -148,7 +148,7 @@ pub const DOORBELL: u32 = 1 << 24;
 /// which sets the bit on the other end of the channel and is an edge even when the bit was already up (IPK1); the sleeper binds its own end of
 /// the channel to a port of this value's for `bit | PEER_CLOSED` with `EDGE`, so **one binding hears both the ring and the peer's death**, and it
 /// never clears the bit: every ring is an edge, and a ring between the bind and the sleep is an edge the sleep sees. The binding is made **before**
-/// the flag of `kshared::ring` is raised (a ring that came before it would be lost), and the ring is looked at again after the flag, as always.
+/// the flag of `kshared::ring` is raised (cheap, and right even if a bit were ever lowered: the kernel also reports a bit already up once at the bind), and the ring is looked at again after the flag, as always.
 /// The channel is the caller's, and so are its other uses: a ring's channel may carry calls, whose signals are not in this bell's mask.
 pub struct ChannelBell {
     channel: u64,
