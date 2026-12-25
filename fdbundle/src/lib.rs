@@ -527,13 +527,22 @@ impl Decoder {
             Some(b) => b,
             None => return false,
         };
-        // the numbers: each below the limit, none twice, none already given
+        // the numbers: each below the limit, none twice (a sorted copy: linear in memory, n log n in time), none already given
+        let mut sorted: Vec<u32> = Vec::new();
+        if sorted.try_reserve_exact(numbers.len()).is_err() {
+            return false;
+        }
         let mut prev_ok = true;
-        for (i, n) in numbers.iter().enumerate() {
-            if n >= MAX_NUMBER || self.has(n) || numbers.iter().take(i).any(|m| m == n) {
+        for n in numbers.iter() {
+            if n >= MAX_NUMBER || self.has(n) {
                 prev_ok = false;
                 break;
             }
+            sorted.push(n);
+        }
+        if prev_ok {
+            sorted.sort_unstable();
+            prev_ok = sorted.windows(2).all(|w| w[0] != w[1]);
         }
         if !prev_ok {
             return false;

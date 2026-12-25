@@ -79,6 +79,7 @@ static int child_main(const char *dir) {
     /* a pipe: both ends, and a dup of the writer that shares the description (O_NONBLOCK was set through one number) */
     CHECK(fcntl(PIPE_W2, F_GETFL) >= 0 && (fcntl(PIPE_W2, F_GETFL) & O_NONBLOCK) && (fcntl(PIPE_W, F_GETFL) & O_NONBLOCK), "a pipe end at two numbers is one description");
     CHECK(fcntl(PIPE_R, F_GETFD) == 0, "a pipe's reader, close-on-exec clear");
+    CHECK(write(PIPE_R, "x", 1) == -1 && read(PIPE_W, b, 1) == -1, "a pipe's ends keep their way: the reader cannot be written, the writer not read");
     CHECK(write(PIPE_W2, "p", 1) == 1 && read(PIPE_R, b, 1) == 1 && b[0] == 'p', "a byte goes through the pipe by either number of its writer");
     /* a socketpair */
     CHECK(write(SOCK_A, "s", 1) == 1 && read(SOCK_B, b, 1) == 1 && b[0] == 's', "a socketpair's ends talk");
@@ -224,11 +225,13 @@ static int achild_main(const char *dir) {
     CHECK(fcntl(16, F_GETFD) == -1 && errno == EBADF, "and one that was only close-on-exec is not passed");
     char cwd[512];
     CHECK(getcwd(cwd, sizeof cwd) && strcmp(base_of(cwd), "inherit.sub") == 0, "addchdir_np: the working directory");
+    CHECK(read(17, b, 3) == 3 && memcmp(b, "rel", 3) == 0, "addopen after addchdir_np: a relative name is opened in the new directory");
+    CHECK(fcntl(18, F_GETFD) == -1 && errno == EBADF, "addclose of a descriptor that was never open is no error");
     return failures != 0;
 }
 
 static int actions_test(const char *dir) {
-    char path[512], sub[512];
+    char path[512], sub[512], rel[600];
     path_in(sub, sizeof sub, dir, "inherit.sub");
     mkdir(sub, 0700);
     path_in(path, sizeof path, dir, "inherit.hello");
@@ -257,6 +260,11 @@ static int actions_test(const char *dir) {
           "adddup2 of a copy, a copy of that, and addclose of the first");
     CHECK(posix_spawn_file_actions_adddup2(&fa, spare, 11) == 0 && posix_spawn_file_actions_adddup2(&fa, 15, 15) == 0, "adddup2 from a close-on-exec descriptor, and onto itself");
     CHECK(posix_spawn_file_actions_addchdir_np(&fa, sub) == 0, "addchdir_np");
+    path_in(rel, sizeof rel, sub, "inherit.rel");
+    int rf = open(rel, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    CHECK(rf >= 0 && write(rf, "rel", 3) == 3, "a file in the new directory");
+    close(rf);
+    CHECK(posix_spawn_file_actions_addopen(&fa, 17, "inherit.rel", O_RDONLY, 0) == 0 && posix_spawn_file_actions_addclose(&fa, 18) == 0, "addopen of a relative name, and addclose of a descriptor not open");
     pid_t p = -1;
     int r = spawn_self(&p, "achild", dir, &fa);
     int ended = r == 0 && wait_ok(p);
@@ -285,6 +293,7 @@ static int actions_test(const char *dir) {
     CHECK(waitpid(-1, &any, WNOHANG) == -1 && errno == ECHILD, "and no program was started");
     close(cx[0]); close(cx[1]); close(spare); close(spare2); close(16);
     path_in(sub, sizeof sub, dir, "inherit.sub");
+    unlink(rel);
     rmdir(sub);
     unlink(path);
     return failures != 0;

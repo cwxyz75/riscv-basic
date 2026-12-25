@@ -909,7 +909,17 @@ fn status_of(f: pathres::Fail) -> i32 {
 /// server only reports them). Returns the connection and the absolute components of what was opened.
 fn open_path(path: &[u8], flags: u16, rights: u32) -> Result<(Fs, pathres::Comps), i32> {
     let table = TABLE.lock().clone();
-    pathres::open_following(&table, path, |h, rel| {
+    open_path_in(&table, path, flags, rights)
+}
+
+/// `open_path` against a table of the caller's (`posix_spawn`'s actions see the directory an earlier `addchdir_np` made).
+fn open_path_in(
+    table: &pathres::Table,
+    path: &[u8],
+    flags: u16,
+    rights: u32,
+) -> Result<(Fs, pathres::Comps), i32> {
+    pathres::open_following(table, path, |h, rel| {
         dir_view(h).open_stop(rel, flags, rights).map_err(stop_of)
     })
     .map_err(status_of)
@@ -962,7 +972,7 @@ fn open_bytes(path: &[u8], flags: c_int) -> c_int {
             return -1;
         }
     };
-    match open_entry(path, flags) {
+    match open_entry(None, path, flags) {
         Ok(e) => {
             FDS.lock().fill_cx(slot, e, flags & O_CLOEXEC != 0);
             slot as c_int
@@ -976,7 +986,7 @@ fn open_bytes(path: &[u8], flags: c_int) -> c_int {
 }
 
 /// `open`'s work without the descriptor: the open file description, or the `errno`. (`posix_spawn`'s `addopen` opens into a table of its own.)
-fn open_entry(path: &[u8], flags: c_int) -> Result<Entry, c_int> {
+fn open_entry(table: Option<&pathres::Table>, path: &[u8], flags: c_int) -> Result<Entry, c_int> {
     let access = flags & 3;
     let mut r = 0;
     if access == O_RDONLY || access == O_RDWR {
@@ -1004,7 +1014,11 @@ fn open_entry(path: &[u8], flags: c_int) -> Result<Entry, c_int> {
         f |= pf::DIRECTORY;
         r |= rights::ENUMERATE;
     }
-    match open_path(path, f, r) {
+    let opened = match table {
+        Some(t) => open_path_in(t, path, f, r),
+        None => open_path(path, f, r),
+    };
+    match opened {
         Ok((mut fs, abs)) => {
             // an append stream starts at the end (so `ftell` is right before the first write)
             let off = if flags & O_APPEND != 0 {
@@ -1087,20 +1101,20 @@ pub unsafe extern "C" fn openat(
 
 /// Open the directory `p` as a working directory is opened: following links, with all the rights it gives (relative names are made and removed
 /// through this handle, and a handle cannot gain rights; a directory that refuses writing is opened for reading only).
-fn open_cwd(p: &[u8]) -> Result<(Fs, pathres::Comps), i32> {
-    open_path(
-        p,
-        pf::DIRECTORY,
-        rights::READ | rights::WRITE | rights::ENUMERATE | rights::CREATE,
-    )
-    .or_else(|_| open_path(p, pf::DIRECTORY, rights::READ | rights::ENUMERATE))
+fn open_cwd(table: Option<&pathres::Table>, p: &[u8]) -> Result<(Fs, pathres::Comps), i32> {
+    let one = |r: u32| match table {
+        Some(t) => open_path_in(t, p, pf::DIRECTORY, r),
+        None => open_path(p, pf::DIRECTORY, r),
+    };
+    one(rights::READ | rights::WRITE | rights::ENUMERATE | rights::CREATE)
+        .or_else(|_| one(rights::READ | rights::ENUMERATE))
 }
 
 /// `chdir`: open the directory (following links), make it the cwd and remember its path.
 #[no_mangle]
 pub unsafe extern "C" fn chdir(path: *const c_char) -> c_int {
     let p = path_or!(path, -1);
-    match open_cwd(p) {
+    match open_cwd(None, p) {
         Ok((fs, abs)) => {
             let old = OWN_CWD.swap(fs.ch, Ordering::Relaxed);
             let mut t = TABLE.lock();
@@ -1751,6 +1765,8 @@ pub fn release_for_exec() {
 /// What a program started now is given (DSC2): the descriptors that cross (every open one not marked close-on-exec, each with its number), and the
 /// working directory, as the handle of a duplicate of its connection (this owns it until the bundle takes it) and its path.
 pub(crate) struct Passing {
+    /// Files with no stream that the bundle shares by appending: the start sets append on them once it has succeeded (a refused start changes nothing).
+    pub(crate) appends: Vec<Arc<File>>,
     pub(crate) entries: Vec<(usize, Entry)>,
     pub(crate) cwd: Option<(Vec<u8>, u64)>,
 }
@@ -1770,6 +1786,8 @@ pub(crate) struct Spawned {
     t: Table<Entry>,
     /// A working directory a `chdir` action made: its path and connection (closed with this). `None`: the caller's own.
     cwd: Option<(pathres::Comps, u64)>,
+    /// The names the actions resolve against: the caller's table, with the directory of the last `addchdir_np` as its cwd (as the child would have it).
+    names: pathres::Table,
 }
 
 impl Drop for Spawned {
@@ -1788,9 +1806,11 @@ impl Spawned {
             let tb: &Table<Entry> = &g;
             tb.duplicate()
         };
+        let names = TABLE.lock().clone();
         Ok(Spawned {
             t: t.map_err(table_errno)?,
             cwd: None,
+            names,
         })
     }
 
@@ -1818,14 +1838,18 @@ impl Spawned {
         }
     }
 
-    /// `addclose(fd)`: `fd` is not open for the program (`EBADF` if it was not open: glibc's answer).
+    /// `addclose(fd)`: `fd` is not open for the program. A descriptor that is not open is no error below the soft limit (glibc and musl ignore the failed
+    /// close); a negative one or one at or above the limit is `EBADF`.
     pub(crate) fn close(&mut self, fd: c_int) -> Result<(), c_int> {
-        let e = usize::try_from(fd).ok().and_then(|i| self.t.take(i));
-        match e {
+        let Ok(i) = usize::try_from(fd) else {
+            return Err(9);
+        };
+        match self.t.take(i) {
             Some(e) => {
                 drop(e);
                 Ok(())
             }
+            None if i < limit() => Ok(()),
             None => Err(9),
         }
     }
@@ -1836,7 +1860,7 @@ impl Spawned {
         let Ok(to) = usize::try_from(fd) else {
             return Err(9);
         };
-        let e = open_entry(path, flags)?;
+        let e = open_entry(Some(&self.names), path, flags)?;
         match self.t.replace_cx(to, limit(), e, flags & O_CLOEXEC != 0) {
             Ok(old) => {
                 drop(old);
@@ -1854,7 +1878,9 @@ impl Spawned {
         if path.len() >= pathres::PATH_MAX {
             return Err(ENAMETOOLONG);
         }
-        let (fs, abs) = open_cwd(path).map_err(errno_of)?;
+        let (fs, abs) = open_cwd(Some(&self.names), path).map_err(errno_of)?;
+        self.names.cwd = Some(abs.clone());
+        self.names.cwd_handle = Some(fs.ch);
         if let Some((_, old)) = self.cwd.replace((abs, fs.ch)) {
             rt::sys::handle_close(old);
         }
@@ -1868,7 +1894,11 @@ impl Spawned {
             .try_reserve_exact(self.t.len())
             .map_err(|_| 12 as c_int)?;
         entries.extend(self.t.for_exec().map(|(i, e)| (i, e.clone())));
-        let mut p = Passing { entries, cwd: None };
+        let mut p = Passing {
+            appends: Vec::new(),
+            entries,
+            cwd: None,
+        };
         let own = self.cwd.as_ref().map(|(c, h)| (c.clone(), *h));
         let (comps, h) = match own {
             Some((c, h)) => (Some(c), Some(h)),
@@ -1880,18 +1910,21 @@ impl Spawned {
                 let d = h.map(|h| rt::sys::handle_duplicate(h, Rights::SAME.0));
                 drop(t);
                 if let (Some(c), Some(d)) = (c, d) {
-                    if d.status == 0 {
-                        p.cwd = Some((pathres::join_abs(&c), d.a1 as u64));
+                    // (no connection to give is a refused start, as for any other descriptor)
+                    if d.status != 0 {
+                        return Err(12);
                     }
+                    p.cwd = Some((pathres::join_abs(&c), d.a1 as u64));
                 }
                 return Ok(p);
             }
         };
         if let (Some(c), Some(h)) = (comps, h) {
             let d = rt::sys::handle_duplicate(h, Rights::SAME.0);
-            if d.status == 0 {
-                p.cwd = Some((pathres::join_abs(&c), d.a1 as u64));
+            if d.status != 0 {
+                return Err(12);
             }
+            p.cwd = Some((pathres::join_abs(&c), d.a1 as u64));
         }
         Ok(p)
     }

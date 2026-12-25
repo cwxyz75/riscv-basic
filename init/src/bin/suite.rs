@@ -63386,7 +63386,7 @@ fn a_program_that_dies_before_reading_its_bundle_leaks_nothing() -> Outcome {
             .spawn_in(&bytes, &[in_r, bundle], j)
             .map(track)
             .map_err(|_| msg_at(line!()))?;
-        // (the program ends at the end of its input, never having looked at the bundle)
+        // (the program ends at once, never having looked at the bundle: it has no standard output to say anything on)
         sys::handle_close(in_w);
         wait_ended(child, 5000)?;
         sys::handle_close(child);

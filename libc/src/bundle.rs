@@ -91,7 +91,12 @@ struct Group {
 }
 
 /// The records of one description. The handles it made are in `made`.
-fn describe(g: &Group, made: &mut Made, w: &mut Writer) -> Result<(), c_int> {
+fn describe(
+    g: &Group,
+    made: &mut Made,
+    w: &mut Writer,
+    appends: &mut Vec<Arc<fd::File>>,
+) -> Result<(), c_int> {
     match &g.entry {
         Entry::Stream(s) => {
             let h = made.dup(s.h, fd::rights_for_child(s.h, s.kind))?;
@@ -137,7 +142,12 @@ fn describe(g: &Group, made: &mut Made, w: &mut Writer) -> Result<(), c_int> {
             }
             let off = if f.stream == 0 {
                 if f.writable {
-                    f.set_append();
+                    if appends.try_reserve(1).is_err() {
+                        return Err(12);
+                    }
+                    if let Entry::File(a) = &g.entry {
+                        appends.push(a.clone());
+                    }
                     flags |= bf::FILE_APPEND;
                 }
                 f.with_pos(|p| *p)
@@ -217,9 +227,10 @@ pub(crate) fn send(p: &mut Passing) -> Result<u64, c_int> {
     }
     let mut made = Made(Vec::new());
     let mut w = Writer::new();
+    let mut appends: Vec<Arc<fd::File>> = Vec::new();
     let built = (|| -> Result<(), c_int> {
         for g in &groups {
-            describe(g, &mut made, &mut w)?;
+            describe(g, &mut made, &mut w, &mut appends)?;
         }
         // (the registrations of each epoll set, after every description: they name descriptors the receiver has made by then)
         for g in &groups {
@@ -301,6 +312,7 @@ pub(crate) fn send(p: &mut Passing) -> Result<u64, c_int> {
         }
     }
     sys::handle_close(ours);
+    p.appends = appends;
     Ok(theirs)
 }
 
@@ -353,7 +365,11 @@ pub(crate) fn receive(h: u64) -> bool {
                 continue;
             }
         }
-        // (the end of the channel, or a read that cannot go on)
+        // (the end of the channel: the peer is closed and the queue empty. Any other answer, no room for the handles or the message, is a program that cannot have
+        // what it was given, and does not run with part of it)
+        if r.status != rt::abi::status::Status::PeerClosed.code() {
+            crate::compat::_exit(rt::startup::EXIT_BAD_STARTUP);
+        }
         break;
     }
     sys::handle_close(h);

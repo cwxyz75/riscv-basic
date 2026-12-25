@@ -11,6 +11,7 @@ child ok: the file is where the parent left it
 child ok: and reads on from there
 child ok: a pipe end at two numbers is one description
 child ok: a pipe's reader, close-on-exec clear
+child ok: a pipe's ends keep their way: the reader cannot be written, the writer not read
 child ok: a byte goes through the pipe by either number of its writer
 child ok: a socketpair's ends talk
 child ok: an eventfd holds the parent's count

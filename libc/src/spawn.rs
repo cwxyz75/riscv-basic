@@ -558,7 +558,13 @@ fn start(
     };
     match shell_call(ch, &req, &hs) {
         Ok((reply, h)) => match proto::spawn::decode_reply(&reply) {
-            Some((_, 0, pid)) if h.is_some() => Ok((h.unwrap_or(0), pid as c_int)),
+            Some((_, 0, pid)) if h.is_some() => {
+                // (the start went: a file with no stream of its own is written at its end by both sides from now on)
+                for f in &passing.appends {
+                    f.set_append();
+                }
+                Ok((h.unwrap_or(0), pid as c_int))
+            }
             Some((_, st, _)) => {
                 if let Some(x) = h {
                     sys::handle_close(x);
