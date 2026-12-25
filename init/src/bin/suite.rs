@@ -33544,7 +33544,15 @@ fn port_queue_is_charged_to_the_ports_job() -> Outcome {
     )?
     .a1 as u64;
     let p = ok(sys::port_create_in(j), "a port in that job")?.a1 as u64;
-    let mut posted = 0u64;
+    // (IPK4: a packet is charged at its true size, `PACKET_COST`: the first post shows it)
+    ensure_eq!(
+        st(sys::port_queue(p, 0, [0; 4])),
+        Some(S::Ok),
+        "the first post"
+    );
+    let per = job_use(j, R::IpcBytes)?.0;
+    ensure!((64..=1024).contains(&per), "a packet's charge: {per}");
+    let mut posted = 1u64;
     loop {
         let r = sys::port_queue(p, posted, [posted, 0, 0, 0]);
         if r.status == 0 {
@@ -33557,22 +33565,22 @@ fn port_queue_is_charged_to_the_ports_job() -> Outcome {
     }
     ensure_eq!(
         posted,
-        40 * 1024 / 64,
-        "packets posted before QUOTA (64 bytes each)"
+        40 * 1024 / per,
+        "packets posted before QUOTA (`PACKET_COST` each)"
     );
-    job_is(j, R::IpcBytes, posted * 64)?;
+    job_is(j, R::IpcBytes, posted * per)?;
     ensure_eq!(
         st(sys::port_queue(p, 0, [0; 4])),
         Some(S::Quota),
         "and the refused post changed nothing"
     );
-    job_is(j, R::IpcBytes, posted * 64)?;
+    job_is(j, R::IpcBytes, posted * per)?;
     // taking a packet credits it, and the room is the port's job's again
     let mut buf = [PortPacket::default(); 4];
     let r = sys::port_wait_many(p, &mut buf, 0);
     ensure_eq!((r.status, r.a1), (0, 4), "four taken");
     ensure_eq!(buf[0].key, 0, "oldest first");
-    job_is(j, R::IpcBytes, (posted - 4) * 64)?;
+    job_is(j, R::IpcBytes, (posted - 4) * per)?;
     for k in 0..4 {
         ensure_eq!(
             st(sys::port_queue(p, k, [0; 4])),
@@ -35424,7 +35432,7 @@ fn the_object_cap_is_reached_without_a_kernel_panic() -> Outcome {
     Ok(())
 }
 
-/// PL8: the backstops are derived from the memory of the machine (KERNEL-V1-SPEC 2.5), read through `debug_stat` 120 to 124. The formulas are
+/// PL8: the backstops are derived from the memory of the machine (KERNEL-V1-SPEC 2.5), read through `debug_stat` 120 to 124 (121, the queued-bytes cap, is gone: IPK4). The formulas are
 /// restated here, from the frame count the kernel reports (stat 102), so a change to either side fails the test.
 fn backstops_follow_the_ram_of_the_machine() -> Outcome {
     let ram = sys::debug_stat(102) * 4096;
@@ -35434,7 +35442,6 @@ fn backstops_follow_the_ram_of_the_machine() -> Outcome {
     );
     let want = [
         (120, (ram / 4096).max(16384), "objects: RAM / 4096"),
-        (121, (ram / 32).max(2 << 20), "queued IPC bytes: RAM / 32"),
         (
             122,
             (ram >> 20).clamp(64, 1 << 20),
@@ -63089,7 +63096,8 @@ fn launcher_own_unchanged(
     const CHUNK_RECORDS: i64 = 1444 + 2 * 4096;
     let allowed = if exact { 0 } else { 1 };
     Ok(now[..2] == before[..2]
-        && now[3] < before[3] + 256
+        // (IPK4: queued bytes are charged at their true sizes: a pending start holds a port's binding and packet, the first with the port's index floor, 1,304 measured; the 40,010-byte request buffer is the program's and is far over)
+        && now[3] < before[3] + 4096
         && chunks.abs() <= allowed
         && kernel.abs() <= chunks.abs() * CHUNK_RECORDS
         && (chunks != 0 || kernel == 0)
@@ -63130,7 +63138,7 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
     let (key, _at, n, _kind) = pager_request_within(pch, 30_000)?;
     ensure_eq!(key, 377, "the launcher is waiting for the client's pager");
     ensure!(n > 0, "the request asks for bytes");
-    // (the queued bytes the launcher's own job is charged for a pending start are a port packet's, tens of bytes; the request's buffer, 40,010 bytes, is the program's)
+    // (the queued bytes the launcher's own job is charged for a pending start are a port binding's and packet's, at true size (IPK4); the request's buffer, 40,010 bytes, is the program's)
     let own_now = ledger_of(rig.own)?;
     ensure!(
         launcher_own_unchanged(rig.own, own_before, heap_before, false)?,
