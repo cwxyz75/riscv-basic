@@ -892,8 +892,8 @@ fn directory_entries_pack_and_unpack() {
     assert_eq!(b2.len(), 14);
     let id = "00 00 00 00 00 00 00 00";
     assert!(
-        dec_entries(&hex(&format!("04 {id} 01 00 61"))).is_err(),
-        "unknown kind"
+        dec_entries(&hex(&format!("05 {id} 01 00 61"))).is_err(),
+        "unknown kind (4 is a socket node, SKT6)"
     );
     assert!(
         dec_entries(&hex(&format!("01 {id} 05 00 61"))).is_err(),
@@ -1797,7 +1797,13 @@ fn the_new_operations_have_numbers_handle_counts_and_kinds() {
         })
     );
     assert!(file::room::Answer::decode(0, &p[..7]).is_err());
-    assert_eq!(op::handles(39), None, "39 is not defined");
+    assert_eq!(
+        op::handles(39),
+        Some(1),
+        "MKSOCK carries the owner's handle (SKT6)"
+    );
+    assert_eq!(op::handles(40), Some(0), "CONNSOCK carries none");
+    assert_eq!(op::handles(41), None, "41 is not defined");
     assert_eq!(
         [
             file::status::NO_ATTR,
