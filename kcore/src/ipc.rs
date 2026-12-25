@@ -3068,9 +3068,22 @@ pub enum Interrupt {
     Take,
     /// The call has no record on the end (it ended already).
     Ended,
+    /// (`Unread::End` only) The server has read the request, or its handles have no slot to go back to: nothing was withdrawn and the call is **not parked**; the
+    /// caller's `call_end` follows (IPK5). The request, if it is still queued, stays there, and its reply will say CALLER_GONE.
+    Delivered,
 }
 
-/// Call `id` of the caller's end `end` was interrupted (CALL3): **withdrawn** if the server has not begun to read its request, **parked** if it has.
+/// What an interrupted or timed out call does with a request the server has read (IPK5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unread {
+    /// An interrupt: a request that was read is **parked**, kept for `channel_call_resume`.
+    Park,
+    /// A deadline or a kill: the call is over. A request the server has not read is withdrawn as for an interrupt; one it has read answers
+    /// [`Interrupt::Delivered`], and the caller's `call_end` follows.
+    End,
+}
+
+/// Call `id` of the caller's end `end` was interrupted (CALL3), or timed out or is being killed (`unread`: [`Unread::End`], IPK5): **withdrawn** if the server has not begun to read its request, **parked** if it has.
 ///
 /// The order, which is the one rule that keeps the two outcomes exclusive: under the pair's locks (the server's end and the caller's, ascending), the record says `Queued`
 /// and the request is **in the server's queue and neither held nor out** (a read in progress has begun: a message held in place has `held` or `out`, and one a
@@ -3082,11 +3095,17 @@ pub enum Interrupt {
 /// A withdrawn request's entries go back into `table` (the caller's, its lock held by the caller), each into the slot held for it (`held`, in the order of the
 /// request's handles: [`HandleTable::restore_held`]); an entry that cannot go back (a slot freed meanwhile: not reached) is released with the full path's references.
 /// No scan: the record is looked up by id, the request by its serial.
+///
+/// **`Unread::End`** (a deadline or a kill; the call is over, not parked): the same decision, with two differences. A request that was read answers
+/// [`Interrupt::Delivered`] and the record is left for the caller's `call_end`. A request is withdrawn only if the call holds a slot for **each** of its handles
+/// (`held`): a call that was parked and resumed holds none (they were freed when it was parked), and a request that a failed read put back unread, withdrawn into no
+/// slots, would lose them all, so it is delivered instead. A parked call whose request a failed read put back unread, with no handles, is withdrawn like any other.
 pub fn call_interrupt(
     v: &mut View<'_, KObj>,
     table: &mut HandleTable,
     (end, id): (ObjId, u64),
     held: &[Handle],
+    unread: Unread,
     jobs: &mut dyn JobsAt,
 ) -> Interrupt {
     // (the thread's wait goes first: the record then names no waiter, whichever way the call is left)
@@ -3103,7 +3122,14 @@ pub fn call_interrupt(
     };
     let mut taken: Option<Message> = None;
     let fate = v.with_pair_settled(to, Some(end), |cx, ps, me| {
-        interrupt_take(cx, (ps, me), (end, to, id), jobs, &mut taken)
+        interrupt_take(
+            cx,
+            (ps, me),
+            (end, to, id),
+            (held.len(), unread),
+            jobs,
+            &mut taken,
+        )
     });
     let fate = fate.unwrap_or(Interrupt::Take);
     if let Some(m) = taken {
@@ -3138,6 +3164,7 @@ fn interrupt_take(
         Option<&mut crate::object::Slot<KObj>>,
     ),
     (end, to, id): (ObjId, ObjId, u64),
+    (held, unread): (usize, Unread),
     jobs: &mut dyn JobsAt,
     taken: &mut Option<Message>,
 ) -> Settled<Interrupt> {
@@ -3150,10 +3177,19 @@ fn interrupt_take(
     let serial = match rec.state {
         CallState::Replied | CallState::Done => return refused(Interrupt::Take),
         CallState::Read { .. } => None,
-        CallState::Queued { serial } if !rec.claimed => Some(serial),
+        // (a call that was parked has been read, and an interrupt parks it again; a deadline or a kill ends it, and takes back a request the failed read put back
+        // unread, if the call still holds a slot for each of its handles, IPK5)
+        CallState::Queued { serial } if !rec.claimed || unread == Unread::End => Some(serial),
         CallState::Queued { .. } => None,
     };
-    interrupt_queued(cx, (ps, mc), (end, to, id), serial, jobs, taken)
+    interrupt_queued(
+        cx,
+        (ps, mc),
+        (end, to, id),
+        (serial, held, unread),
+        jobs,
+        taken,
+    )
 }
 
 /// `interrupt_take`'s decision for a call whose record is `Queued` or `Read`: withdraw the request if it is unread in the server's queue, else park the call. A
@@ -3163,29 +3199,39 @@ fn interrupt_queued(
     cx: &crate::observe::SettleCx<'_, KObj>,
     (ps, mc): (&mut crate::object::Slot<KObj>, &mut Channel),
     (end, to, id): (ObjId, ObjId, u64),
-    serial: Option<u64>,
+    (serial, held, unread): (Option<u64>, usize, Unread),
     jobs: &mut dyn JobsAt,
     taken: &mut Option<Message>,
 ) -> Settled<Interrupt> {
+    // (a call that is not parked at the end of this, or is parked: the two answers for a request that is not withdrawn)
+    let leave = |mc: &mut Channel| match unread {
+        Unread::Park => {
+            mc.calls.park_link(id);
+            refused(Interrupt::Parked)
+        }
+        Unread::End => refused(Interrupt::Delivered),
+    };
     let job = ps.job();
     let Some(KObj::Channel(p)) = ps.obj.as_mut() else {
         // (the server's end is destroyed: the wait ends with PEER_CLOSED)
         return refused(Interrupt::Take);
     };
     // (unread: the request is in the queue, and no read holds it or has it out; anything else is a read that has begun)
-    let unread = serial.filter(|s| {
+    let found = serial.filter(|s| {
         p.peer == Some(end)
             && p.queue.get(s).is_some_and(|m| {
-                (cfg!(feature = "fault-withdraw-ignores-out") || !m.is_held()) && m.caller.is_some()
+                (cfg!(feature = "fault-withdraw-ignores-out") || !m.is_held())
+                    && m.caller.is_some()
+                    // (every handle of the request has the slot held for it: a call that was parked and resumed holds none, and a withdraw then would
+                    // release them all, IPK5)
+                    && m.handles.len() == held
             })
     });
-    let Some(serial) = unread else {
-        mc.calls.park_link(id);
-        return refused(Interrupt::Parked);
+    let Some(serial) = found else {
+        return leave(mc);
     };
     if !withdraw_request(cx, p, (to, serial), job, jobs, taken) {
-        mc.calls.park_link(id);
-        return refused(Interrupt::Parked);
+        return leave(mc);
     }
     mc.calls.discard(&id);
     Settled {

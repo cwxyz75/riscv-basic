@@ -1316,6 +1316,10 @@ fn call_record_in<M: PhysMem>(
         rd_max_handles: (le32(&rec, 44) as usize).min(MAX_MSG_HANDLES),
         deadline: le64(&rec, 48),
     };
+    // (a deadline of 0 never waits, so the request would always come back: INVALID_ARGS, for a resume as well, IPK5)
+    if r.deadline == 0 {
+        return Err(Status::InvalidArgs);
+    }
     if request && (r.nbytes > MAX_MSG_BYTES || r.nhandles > MAX_MSG_HANDLES) {
         return Err(Status::TooBig);
     }
@@ -1534,7 +1538,11 @@ pub fn channel_call_reply<M: PhysMem>(
     handles: &mut Handles,
     (space, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
     c: &Call,
-    (interrupted, take_interrupt): (impl FnOnce() -> bool, impl FnOnce() -> bool),
+    (interrupted, take_interrupt, ends): (
+        impl FnOnce() -> bool,
+        impl FnOnce() -> bool,
+        impl FnOnce() -> bool,
+    ),
 ) -> Reply {
     channel_call_reply_deferred(
         objs,
@@ -1543,7 +1551,7 @@ pub fn channel_call_reply<M: PhysMem>(
         c,
         &mut None,
         false,
-        (interrupted, take_interrupt),
+        (interrupted, take_interrupt, ends),
     )
 }
 
@@ -1558,14 +1566,70 @@ pub fn channel_call_reply_deferred<M: PhysMem>(
     c: &Call,
     deferred: &mut Option<crate::Deferred>,
     defer_out: bool,
-    (interrupted, take_interrupt): (impl FnOnce() -> bool, impl FnOnce() -> bool),
+    (interrupted, take_interrupt, ends): (
+        impl FnOnce() -> bool,
+        impl FnOnce() -> bool,
+        impl FnOnce() -> bool,
+    ),
 ) -> Reply {
     let out = call_reply_read(objs, handles, space, mem, c, deferred, defer_out);
     match out {
         Err((Status::TimedOut, ..)) if c.deadline != 0 && interrupted() => {
-            call_interrupted(objs, handles, mem, c, take_interrupt)
+            timed_out_says(call_interrupted(objs, handles, mem, c, take_interrupt))
         }
-        other => channel_call_keep_failed(objs, c, other),
+        // (IPK5: nothing to take and the call is over, by its deadline or its caller's kill: the request is taken back if the server has not read it)
+        Err((Status::TimedOut, ..)) if ends() => {
+            match call_timed_out(objs, handles, mem, c) {
+                Some(r) => r,
+                // (a reply came in between: taken once more, which is bounded, the reply is there or the peer is gone)
+                None => {
+                    let again = call_reply_read(objs, handles, space, mem, c, deferred, defer_out);
+                    channel_call_keep_failed(objs, c, timed_out_says(again))
+                }
+            }
+        }
+        other => channel_call_keep_failed(objs, c, timed_out_says(other)),
+    }
+}
+
+/// A TIMED_OUT carries `a1`: 1 when the request was taken back with its handles in their slots, else 0 (IPK5). Every TIMED_OUT sets it, so a caller never reads
+/// what it left there.
+fn timed_out_says(r: Reply) -> Reply {
+    match r {
+        Err((Status::TimedOut, None, a3)) => Err((Status::TimedOut, Some(0), a3)),
+        other => other,
+    }
+}
+
+/// A `channel_call` whose deadline passed or whose caller is killed (IPK5): the request is **withdrawn** when its server has not read it (its handles back in the
+/// slots held for them: TIMED_OUT with `a1` = 1), else the call is over and the request stays where it is (TIMED_OUT, `a1` = 0), and the caller's end of the call
+/// follows. `None` for a reply that is there (or the peer gone): the take is made once more. A frame of its own (KT13).
+#[inline(never)]
+fn call_timed_out<M: PhysMem>(
+    objs: &mut kcore::ipc::Kobjs,
+    handles: &mut Handles,
+    mem: &mut dyn MemAccess<M>,
+    c: &Call,
+) -> Option<Reply> {
+    let fate = ipc::call_interrupt(
+        &mut objs.view(),
+        handles.table(),
+        (c.end, c.id),
+        c.held(),
+        ipc::Unread::End,
+        mem.ledger(),
+    );
+    objs.release_noted();
+    match fate {
+        ipc::Interrupt::Withdrawn => {
+            c.withdrawn.set(true);
+            Some(Err((Status::TimedOut, Some(1), None)))
+        }
+        ipc::Interrupt::Take => None,
+        // (read, or its handles have no slot to go back to; the record is gone already: the call ended)
+        ipc::Interrupt::Delivered | ipc::Interrupt::Ended | ipc::Interrupt::Parked => {
+            Some(Err((Status::TimedOut, Some(0), None)))
+        }
     }
 }
 
@@ -1586,6 +1650,7 @@ fn call_interrupted<M: PhysMem>(
         handles.table(),
         (c.end, c.id),
         c.held(),
+        ipc::Unread::Park,
         mem.ledger(),
     );
     objs.release_noted();
@@ -1606,6 +1671,8 @@ fn call_interrupted<M: PhysMem>(
             take_interrupt();
             fail(Status::Interrupted)
         }
+        // (`Unread::End` only)
+        ipc::Interrupt::Delivered => fail(Status::TimedOut),
     }
 }
 

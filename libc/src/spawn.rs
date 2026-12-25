@@ -398,7 +398,7 @@ fn shell_result(
             let status = e.status();
             let kept = match e {
                 rt::rpc::CallError::Interrupted(id) | rt::rpc::CallError::Kept(_, id) => Some(id),
-                rt::rpc::CallError::Status(_) => None,
+                rt::rpc::CallError::Status(_) | rt::rpc::CallError::TimedOut { .. } => None,
             };
             // (no memory for the request is ENOMEM, as `posix_spawn` says on Linux; only what has no errno of its own is EIO)
             let errno = if status == Status::TimedOut.code() {
@@ -411,7 +411,7 @@ fn shell_result(
             };
             Err(ShellError {
                 errno,
-                sent: rt::rpc::sent(status),
+                sent: !e.not_sent(),
                 kept,
             })
         }

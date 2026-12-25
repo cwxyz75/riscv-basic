@@ -1542,6 +1542,8 @@ fn call_take(
     let mut handles = ksys::Handles::new(caller.handles);
     let mut space = ksys::Spaces::of_cell(caller.aspace);
     let mut mem = crate::vmofam::Session::call();
+    // (IPK5: nothing to take, and the call is over by its deadline or its caller's kill: the request is taken back if the server has not read it)
+    let ends = || caller.aspace.killed().is_some() || thread::now_ns() >= call.deadline;
     let r = ksys::channel_call_reply_deferred(
         &mut objs,
         &mut handles,
@@ -1549,7 +1551,7 @@ fn call_take(
         call,
         deferred,
         true,
-        (interrupted_now, take_interrupt),
+        (interrupted_now, take_interrupt, ends),
     );
     let again = ksys::channel_call_waits_again(
         caller.aspace.killed().is_some(),

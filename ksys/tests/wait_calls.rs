@@ -139,7 +139,7 @@ fn channel_call_reply_deferred(
         c,
         deferred,
         defer_out,
-        (&take_interrupt, &take_interrupt),
+        (&take_interrupt, &take_interrupt, || false),
     )
 }
 
@@ -165,7 +165,7 @@ fn channel_call_reply(
         &mut handles,
         (space, mem),
         c,
-        (&take_interrupt, &take_interrupt),
+        (&take_interrupt, &take_interrupt, || false),
     )
 }
 
