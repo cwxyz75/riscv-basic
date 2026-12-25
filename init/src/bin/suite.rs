@@ -10945,6 +10945,48 @@ fn a_peer_signal_wakes_a_port_and_an_object_wait() -> Outcome {
     Ok(())
 }
 
+static PEER_WAIT_RESULT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// A thread that waits on the end `arg` for the user bit 24 and leaves what the wait answered (status in the high half, the word in the low) in `PEER_WAIT_RESULT`.
+extern "C" fn peer_bit_waiter(arg: usize) -> ! {
+    let r = sys::object_wait(arg as u64, 1 << 24, sys::clock_get() + 10_000);
+    PEER_WAIT_RESULT.store(
+        ((r.status as u32 as u64) << 32) | (r.a1 as u32 as u64),
+        Ordering::SeqCst,
+    );
+    sys::thread_exit(0)
+}
+
+/// IPK1: a thread parked in `object_wait` on an end is woken by the other end's `object_signal_peer`, with the bit in the word it is answered.
+fn a_parked_waiter_is_woken_by_a_peer_signal() -> Outcome {
+    for (kind, a, b) in peer_pairs()? {
+        PEER_WAIT_RESULT.store(u64::MAX, Ordering::SeqCst);
+        let th = new_thread(peer_bit_waiter, b as usize)?;
+        nap_ticks(3); // it parks
+        ensure_eq!(
+            PEER_WAIT_RESULT.load(Ordering::SeqCst),
+            u64::MAX,
+            "{kind}: the waiter is still waiting"
+        );
+        ok(sys::object_signal_peer(a, 0, 1 << 24), "object_signal_peer")?;
+        ok(
+            sys::object_wait(th, sig::TERMINATED, sys::clock_get() + 10_000),
+            "the waiter ended",
+        )?;
+        let r = PEER_WAIT_RESULT.load(Ordering::SeqCst);
+        ensure_eq!(r >> 32, 0, "{kind}: the wait was answered OK");
+        ensure_eq!(
+            r as u32 & (1 << 24),
+            1 << 24,
+            "{kind}: with the bit in the word"
+        );
+        for h in [th, a, b] {
+            sys::handle_close(h);
+        }
+    }
+    Ok(())
+}
+
 /// IPK1: a set of a bit that is already up is another edge for an EDGE binding.
 fn a_second_set_is_a_second_edge() -> Outcome {
     const BIT: u32 = 1 << 25;
@@ -11142,6 +11184,16 @@ fn the_peers_bits_outlive_the_signaller() -> Outcome {
         refused,
         Some(S::NotSupported),
         "the kernel's end of an exception channel"
+    );
+    // (and a pager's request channel: its kernel end is the pager's)
+    let pg = ok(sys::pager_create(), "pager_create")?;
+    let refused = st(sys::object_signal_peer(pg.a2 as u64, 0, BIT));
+    sys::handle_close(pg.a2 as u64);
+    sys::handle_close(pg.a1 as u64);
+    ensure_eq!(
+        refused,
+        Some(S::NotSupported),
+        "the kernel's end of a pager's request channel"
     );
     Ok(())
 }
@@ -71644,6 +71696,10 @@ pub fn app_main() -> i32 {
         (
             "a_peer_signal_wakes_a_port_and_an_object_wait",
             a_peer_signal_wakes_a_port_and_an_object_wait,
+        ),
+        (
+            "a_parked_waiter_is_woken_by_a_peer_signal",
+            a_parked_waiter_is_woken_by_a_peer_signal,
         ),
         ("a_second_set_is_a_second_edge", a_second_set_is_a_second_edge),
         ("a_reader_lowers_its_own_bit", a_reader_lowers_its_own_bit),
