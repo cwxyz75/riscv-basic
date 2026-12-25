@@ -38355,7 +38355,7 @@ fn a_write_larger_than_one_grant_is_written_whole() -> Outcome {
 /// call short (the part, then the status that refused the rest comes with the next call); `write(2, ..)` returns the whole only because the library calls again. Run for a stream that writes at its own offset and for
 /// one that appends. (Watched failing with the library's `stream_write` continuation removed: the count is 128 KiB.)
 fn a_write_larger_than_one_grant_is_written_whole_when_the_server_gives_leave_in_part() -> Outcome {
-    for mode in [&b"STDERR=file:4:0"[..], b"STDERR=file:12:0"] {
+    for append in [false, true] {
         let n = 1280 * 1024u64;
         let part = 128 * 1024u64;
         let (_p, _root, bi) = start_memfsd()?;
@@ -38373,7 +38373,7 @@ fn a_write_larger_than_one_grant_is_written_whole_when_the_server_gives_leave_in
             "file_create",
         )?
         .a1 as u64;
-        let flags = if mode == b"STDERR=file:12:0" {
+        let flags = if append {
             rt::abi::stream::WRITE | rt::abi::stream::APPEND
         } else {
             rt::abi::stream::WRITE
@@ -38400,7 +38400,7 @@ fn a_write_larger_than_one_grant_is_written_whole_when_the_server_gives_leave_in
         )
         .map_err(|_| msg_at(line!()))?;
         let mut fl = fdbundle::flags::FILE_WRITE;
-        if mode == b"STDERR=file:12:0" {
+        if append {
             fl |= fdbundle::flags::FILE_APPEND;
         }
         w.description(
@@ -38839,7 +38839,7 @@ fn bundle_of(msgs: Vec<fdbundle::Message>) -> Result<u64, Detail> {
     Ok(theirs)
 }
 
-/// STR9 (ticket item 8): a C program started with standard streams that are files of memfsd gets the stream beside each connection (`Role::StdinStream` and the others): it
+/// STR9 (ticket item 8): a C program started with standard streams that are files of memfsd gets its streams as records of the descriptor bundle: it
 /// reads its stdin from the stream's offset, its `write(1, ..)` and `printf` land in the file in order, an `lseek(1, 0, SEEK_CUR)` says the stream's offset, and stderr is a file too.
 fn a_c_program_uses_the_streams_of_its_standard_files() -> Outcome {
     let (_p, mut root, bi) = start_memfsd()?;
@@ -63090,6 +63090,7 @@ fn ctest_case_out(
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
     let (spawn_mine, spawn_theirs) = channel()?;
+    ensure!(spawns || !capture, "capture needs the spawn service");
     let roles: &[(Role, u32)] = if spawns {
         &[(Role::ServiceSpawn, 3)]
     } else {
@@ -63104,12 +63105,10 @@ fn ctest_case_out(
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
     let give = [slash.ch, dot.ch, tmp.ch, spawn_theirs, out_theirs];
     let n = match (spawns, capture) {
-        (false, false) => 3,
+        (false, _) => 3,
         (true, false) => 4,
         (true, true) => 5,
-        (false, true) => 3,
     };
-    ensure!(spawns || !capture, "capture needs the spawn service");
     let p = image.spawn_in(&bytes, &give[..n], j).map_err(|e| {
         let mut d = Detail::new();
         let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
@@ -63126,7 +63125,19 @@ fn ctest_case_out(
         serve_spawns(spawn_mine, image, j, None)?;
     }
     sys::handle_close(spawn_mine);
-    wait_ended(p, 60_000)?;
+    if let Err(e) = wait_ended(p, 60_000) {
+        if !capture {
+            return Err(e);
+        }
+        // (end the program, so that what it printed can be read to its end, and say it)
+        sys::process_kill(p, 0);
+        let said = read_to_end(out_mine).unwrap_or_default();
+        return Err(detail(&format!(
+            "{}; the program had printed {:?}",
+            String::from_utf8_lossy(e.as_bytes()),
+            String::from_utf8_lossy(&said)
+        )));
+    }
     let code = sys::process_exit_code(p).a1 as i64;
     sys::handle_close(p);
     let printed = if capture {
@@ -63342,7 +63353,8 @@ fn a_started_program_uses_every_descriptor_it_inherits() -> Outcome {
 }
 
 /// DSC2: a start refused after the bundle's handles were made leaves none of them behind. `ctest inherit nomem /tmp` has 901 file descriptions and a pipe, in a job whose IPC quota
-/// cannot hold the bundle's queue: `posix_spawn` is refused, and the pipe's reader hears the end once the program closes its writer, which a leaked duplicate of the writer
+/// cannot hold the bundle's queue (`channel_set_capacity` charges nothing; the refusal comes from `channel_write` once the bytes already queued pass the quota, so the
+/// pipe, made first, is in a message that was queued): `posix_spawn` is refused with ENOMEM, and the pipe's reader hears the end once the program closes its writer, which a leaked duplicate of the writer
 /// (made for the bundle) would prevent.
 fn a_start_refused_for_the_bundle_leaks_no_handle() -> Outcome {
     let (code, out) = ctest_case_out(
@@ -63355,7 +63367,7 @@ fn a_start_refused_for_the_bundle_leaks_no_handle() -> Outcome {
     let text = String::from_utf8_lossy(&out).into_owned();
     ensure_eq!(
         text,
-        "ok: a file\nok: 900 more descriptions of it and a pipe\nok: the start is refused\nok: and no duplicate of the pipe's writer is left\nok: the descriptors still work\n",
+        "ok: a pipe\nok: a file\nok: 900 more descriptions of it\nok: the start is refused with ENOMEM\nok: and no duplicate of the pipe's writer is left\nok: the descriptors still work\n",
         "what ctest inherit nomem printed"
     );
     ensure_eq!(code, 0, "ctest inherit nomem exits 0");

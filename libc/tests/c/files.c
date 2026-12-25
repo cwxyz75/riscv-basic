@@ -351,7 +351,7 @@ int files_test(const char *dir) {
     return failures != 0;
 }
 
-/* STR9: a program started with standard streams that are files of a server that stores by stream (`STDIN=file:..` and the stream handles beside the connections):
+/* STR9: a program started with standard streams that are files of a server that stores by stream (the standard streams are records of the descriptor bundle):
    stdin is read from its offset, stdout and stderr are written through the streams, and the offset of stdout is the stream's (an lseek says where the writes are). */
 int stdstreams_test(void) {
     char in[32];

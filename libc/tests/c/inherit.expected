@@ -6,6 +6,7 @@ ok: the pipe is in the epoll set
 ok: the eventfd counts 5
 ok: the timerfd is armed for 20 ms
 ok: 5,000 numbers in all
+ok: a directory at its own number
 ok: the working directory is a subdirectory
 child ok: the file is where the parent left it
 child ok: and reads on from there
@@ -23,6 +24,7 @@ child ok: and the pipe is drained
 child ok: a close-on-exec descriptor is not here
 child ok: the working directory is the parent's
 child ok: and a relative name opens in it
+child ok: a directory descriptor is there
 child ok: 4,100 numbers of one description are all there, as one description
 child ok: 900 files of their own are all there, each its own bytes
 child ok: and no number beside them

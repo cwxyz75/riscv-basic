@@ -48,7 +48,7 @@ static const char *prefix = "";
     } while (0)
 
 /* the scattered numbers of `run` (all above the low numbers the objects are first made at, which the moves would otherwise overwrite) */
-enum { FILE_FD = 70, PIPE_R = 20, PIPE_W = 21, SOCK_A = 30, SOCK_B = 31, EVENT_FD = 40, TIMER_FD = 41, SIGNAL_FD = 42, EPOLL_FD = 43, PIPE_W2 = 60, CX_FD = 50,
+enum { FILE_FD = 70, PIPE_R = 20, PIPE_W = 21, SOCK_A = 30, SOCK_B = 31, EVENT_FD = 40, TIMER_FD = 41, SIGNAL_FD = 42, EPOLL_FD = 43, PIPE_W2 = 60, CX_FD = 50, DIR_FD = 80,
        ALIAS_BASE = 100, ALIASES = 4100, FILES_BASE = 4300, FILES = 900 };
 
 static void path_in(char *out, size_t n, const char *dir, const char *name) { snprintf(out, n, "%s/%s", dir, name); }
@@ -112,6 +112,8 @@ static int child_main(const char *dir) {
     int mk = open("marker", O_RDONLY);
     CHECK(mk >= 0, "and a relative name opens in it");
     if (mk >= 0) close(mk);
+    /* a directory description comes too (its right to enumerate has no call by descriptor to show it; the record's flag is pinned on the host) */
+    CHECK(fcntl(DIR_FD, F_GETFD) == 0, "a directory descriptor is there");
     /* five thousand numbers: 4,100 of one pipe end (more than one record's numbers) and 900 files of their own */
     int bad = 0;
     for (int i = 0; i < ALIASES; i++) {
@@ -187,6 +189,9 @@ static int run_test(const char *dir) {
         if (g >= 0) close(g);
     }
     CHECK(made == ALIASES && files == FILES, "5,000 numbers in all");
+    int dd = open(sub, O_RDONLY | O_DIRECTORY);
+    CHECK(dd >= 0 && dup2(dd, DIR_FD) == DIR_FD, "a directory at its own number");
+    if (dd >= 0) close(dd);
     CHECK(chdir(sub) == 0, "the working directory is a subdirectory");
     pid_t p = -1;
     int r = spawn_self(&p, "child", dir, NULL);
@@ -320,15 +325,17 @@ static int report_main(void) {
 static int nomem_test(const char *dir) {
     char path[512];
     path_in(path, sizeof path, dir, "inherit.nomem");
+    /* The pipe comes first, so its duplicate is in the first message, which is already queued when the quota refuses a later one. */
+    int p[2];
+    CHECK(pipe(p) == 0, "a pipe");
     int f = open(path, O_CREAT | O_RDWR | O_TRUNC, 0600);
     CHECK(f >= 0, "a file");
     int made = 0;
     for (int i = 0; i < 900; i++) made += open(path, O_RDWR) >= 0;
-    int p[2];
-    CHECK(pipe(p) == 0 && made == 900, "900 more descriptions of it and a pipe");
+    CHECK(made == 900, "900 more descriptions of it");
     pid_t pid = -1;
     int r = spawn_self(&pid, "child", dir, NULL);
-    CHECK(r != 0 && pid == -1, "the start is refused");
+    CHECK(r == ENOMEM && pid == -1, "the start is refused with ENOMEM");
     char b;
     close(p[1]);
     fcntl(p[0], F_SETFL, O_NONBLOCK);

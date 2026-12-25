@@ -555,7 +555,7 @@ mod tests {
         assert!(!decode(&plain).unwrap().bundle);
         // the bundle: golden flags word, one more handle
         let b = inline(encode_with(7, b"ls", &[b"ls"], &[], true).unwrap());
-        assert_eq!(b[20..24], FLAG_BUNDLE.to_le_bytes());
+        assert_eq!(b[20..24], 2u32.to_le_bytes());
         let r = decode(&b).unwrap();
         assert!(r.bundle);
         assert_eq!(r.handle_count(), 4);
