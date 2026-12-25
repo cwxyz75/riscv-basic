@@ -20636,8 +20636,6 @@ struct FakeRing {
     cq_words: Mapping,
     sq: rt::ring::Consumer<Mapping>,
     cq: rt::ring::Producer<Mapping>,
-    sq_event: u64,
-    cq_event: u64,
     va: u64,
 }
 
@@ -20734,13 +20732,23 @@ impl FakeDisk {
                 return true;
             }
             blk::Op::Attach { data_bytes } => {
-                if r.a2 != blk::ATTACH_HANDLES {
+                // (an attach brings no handle: the doorbells are the channel's own bit)
+                if r.a2 != 0 {
                     return false;
                 }
-                let Some((new, theirs)) = FakeRing::make(hs[0], hs[1], data_bytes) else {
+                let Some((new, theirs)) = FakeRing::make(data_bytes) else {
                     return false;
                 };
-                if sys::port_bind(port, new.sq_event, rt::ring::DOORBELL, 3).status != 0 {
+                if sys::port_bind_flags(
+                    port,
+                    self.ch,
+                    rt::ring::DOORBELL,
+                    3,
+                    rt::abi::port_flags::EDGE,
+                )
+                .status
+                    != 0
+                {
                     return false;
                 }
                 *ring = Some(new);
@@ -20781,16 +20789,15 @@ impl FakeDisk {
             }
             (st, _) => st,
         };
-        let bell = rt::ring::EventBell::ringer(ring.cq_event);
+        let bell = rt::ring::ChannelBell::ringer(self.ch, rt::ring::DOORBELL);
         let _ = ring.cq.try_send(&blk::ring::completion(e.id, st), &bell);
     }
 
     fn submissions(&mut self, ring: &mut FakeRing, held: &mut Vec<FakeHeld>) -> bool {
-        let _ = sys::object_signal(ring.sq_event, rt::ring::DOORBELL, 0);
         ring.sq.awake();
         loop {
             let mut w = [0u32; blk::ring::REQ_WORDS];
-            let bell = rt::ring::EventBell::ringer(ring.cq_event);
+            let bell = rt::ring::ChannelBell::ringer(self.ch, rt::ring::DOORBELL);
             match ring.sq.try_recv(&mut w, &bell) {
                 Ok(true) => {}
                 Ok(false) if ring.sq.announce() => return true,
@@ -20871,8 +20878,6 @@ impl FakeDisk {
         }
         if let Some(r) = ring {
             let _ = sys::process_unmap(sys::process_self().a1 as u64, r.va);
-            sys::handle_close(r.sq_event);
-            sys::handle_close(r.cq_event);
         }
         sys::handle_close(port);
         sys::handle_close(self.ch);
@@ -20884,7 +20889,7 @@ const FAKE_DATA: u32 = rt::blk::DATA_BYTES;
 
 impl FakeRing {
     /// The ring's VMO made as `blkd` makes it, mapped here: the ring, and the handle the client gets.
-    fn make(sq_event: u64, cq_event: u64, data_bytes: u32) -> Option<(FakeRing, u64)> {
+    fn make(data_bytes: u32) -> Option<(FakeRing, u64)> {
         let bytes = blk::ring::DATA_OFFSET + data_bytes as usize;
         let v = sys::vmo_create((bytes / 4096) as u64);
         if v.status != 0 || data_bytes != FAKE_DATA {
@@ -20920,8 +20925,6 @@ impl FakeRing {
                 cq_words,
                 sq,
                 cq,
-                sq_event,
-                cq_event,
                 va,
             },
             theirs.a1 as u64,
@@ -21025,10 +21028,42 @@ fn fsd_on(blk: u64) -> Result<(u64, Fs, u64), Detail> {
     Ok((p, Fs::new(mine), fj))
 }
 
-/// OD380: a side asleep on a ring is woken when the other process (here: the server's end of the channel) goes. The fake server
-/// takes a read from the ring, waits until the reader sleeps, and closes its channel.
-fn a_ring_wait_ends_when_the_peer_dies() -> Outcome {
+/// SKT9, OD380, OD397: a ring's doorbell is the channel's own user bit, and the sleeper's one binding hears both the ring and the peer's death.
+/// First the bell alone: each ring is an edge even with the bit already up (nothing lowers it), a sleep with nothing rung times out, and the
+/// peer's end closing ends the sleep with `PeerClosed`, at every later sleep too. Then the whole: a side asleep on a ring is woken when the other
+/// process (here: the server's end of the channel) goes. The fake server takes a read from the ring, waits until the reader sleeps, and closes its channel.
+fn a_ring_peer_that_dies_wakes_the_sleeper_through_the_same_binding() -> Outcome {
     use fsfmt::Device;
+    {
+        use rt::ring::{ChannelBell, Wait, DOORBELL};
+        let (mine, theirs) = channel()?;
+        let bell = ChannelBell::bind(mine, DOORBELL).map_err(|_| msg_at(line!()))?;
+        let soon = |ms: u64| sys::clock_ns() + ms * 1_000_000;
+        for round in 0..2 {
+            ensure_eq!(
+                st(sys::object_signal_peer(theirs, 0, DOORBELL)),
+                Some(S::Ok),
+                "ring {round}"
+            );
+            ensure!(
+                matches!(bell.sleep(soon(5000)), Ok(Wait::Woken)),
+                "ring {round} is an edge, though the bit was up"
+            );
+        }
+        ensure!(
+            matches!(bell.sleep(soon(20)), Ok(Wait::TimedOut)),
+            "a sleep with nothing rung times out: nothing is left over"
+        );
+        sys::handle_close(theirs);
+        for round in 0..2 {
+            ensure!(
+                matches!(bell.sleep(soon(5000)), Err(S::PeerClosed)),
+                "the peer's death ends the sleep, sleep {round}"
+            );
+        }
+        drop(bell);
+        sys::handle_close(mine);
+    }
     let (fake, ch) = Fake::start(fsfmt::MemDevice::new(64))?;
     let mut dev = rt::blk::BlkDevice::open(ch).ok_or_else(|| msg_at(line!()))?;
     let mut buf = [0u8; fsfmt::BLOCK];
@@ -44946,26 +44981,20 @@ fn blk_attach_by_hand(ch: u64, txid: u32, hs: &[u64]) -> Result<(blk::Status, u6
 /// it gets cannot take a page from under the driver.
 fn blk_ring_by_hand(ch: u64) -> Outcome {
     let bytes = blk::ring::DATA_OFFSET + fsfmt::BLOCK;
-    let (sq_event, cq_event) = (event()?, event()?);
-    let event_rights = Rights::TRANSFER.0 | Rights::WAIT.0 | Rights::SIGNAL.0;
-    let dup = |of, rights| -> Result<u64, Detail> {
-        Ok(ok(sys::handle_duplicate(of, rights), "a handle for the driver")?.a1 as u64)
-    };
-    // an attach that brings a VMO of the client's own is refused
+    // an attach that brings a VMO of the client's own is refused (an attach brings no handle: the doorbells are the channel's own bit)
     let mine = vmo((bytes / 4096) as u64)?;
-    let hs = [
-        dup(mine, Rights::VMO.0)?,
-        dup(sq_event, event_rights)?,
-        dup(cq_event, event_rights)?,
-    ];
+    let lent = ok(
+        sys::handle_duplicate(mine, Rights::VMO.0),
+        "a handle for the driver",
+    )?
+    .a1 as u64;
     ensure_eq!(
-        blk_attach_by_hand(ch, 19, &hs)?,
+        blk_attach_by_hand(ch, 19, &[lent])?,
         (blk::Status::BadRequest, 0),
         "a client's VMO is not taken"
     );
     sys::handle_close(mine);
-    let hs = [dup(sq_event, event_rights)?, dup(cq_event, event_rights)?];
-    let (status, v) = blk_attach_by_hand(ch, 20, &hs)?;
+    let (status, v) = blk_attach_by_hand(ch, 20, &[])?;
     ensure_eq!(status, blk::Status::Ok, "the ring is made");
     ensure!(v != 0, "with its VMO");
     let rights = rt::sys::handle_basic(v)
@@ -44995,7 +45024,7 @@ fn blk_ring_by_hand(ch: u64) -> Outcome {
     let cq_shape = rt::blk::cq_shape().ok_or_else(|| msg_at(line!()))?;
     let mut sq = Producer::attach(sq_map, sq_shape).map_err(|_| msg_at(line!()))?;
     let mut cq = Consumer::attach(cq_map, cq_shape).map_err(|_| msg_at(line!()))?;
-    let bell = rt::ring::EventBell::ringer(sq_event);
+    let bell = rt::ring::ChannelBell::ringer(ch, rt::ring::DOORBELL);
 
     let data: [u8; fsfmt::BLOCK] = core::array::from_fn(|i| (i % 241) as u8);
     let at = (va as usize + blk::ring::DATA_OFFSET) as *mut u8;
@@ -45012,14 +45041,15 @@ fn blk_ring_by_hand(ch: u64) -> Outcome {
         ensure!(sq.try_send(&e.words(), &bell).is_ok(), "submit");
         let mut words = [0u32; blk::ring::CPL_WORDS];
         loop {
-            sys::object_signal(cq_event, rt::ring::DOORBELL, 0);
+            // (the driver's ring is a bit on our end of the channel: lowered before the look, as a level)
+            sys::object_signal(ch, rt::ring::DOORBELL, 0);
             if matches!(cq.try_recv(&mut words, &bell), Ok(true)) {
                 break;
             }
             if !cq.announce() {
                 continue;
             }
-            let w = sys::object_wait(cq_event, rt::ring::DOORBELL, sys::clock_get() + 5000);
+            let w = sys::object_wait(ch, rt::ring::DOORBELL, sys::clock_get() + 5000);
             cq.awake();
             ensure_eq!(st(w), Some(S::Ok), "the driver rings");
         }
@@ -45051,9 +45081,7 @@ fn blk_ring_by_hand(ch: u64) -> Outcome {
     )?;
     ensure_eq!(status, blk::Status::Ok, "read the block back");
     ensure!(body == data, "what the ring wrote");
-    for h in [v, sq_event, cq_event] {
-        sys::handle_close(h);
-    }
+    sys::handle_close(v);
     ensure_eq!(st(sys::process_unmap(me()?, va)), Some(S::Ok), "unmap");
     // a connection is given so many rings and no more (a client that kept them all would hold the driver's memory): three so far
     let mut attached = 3;
@@ -75060,8 +75088,8 @@ pub fn app_main() -> i32 {
             a_cache_miss_does_not_stall_other_clients,
         ),
         (
-            "a_ring_wait_ends_when_the_peer_dies",
-            a_ring_wait_ends_when_the_peer_dies,
+            "a_ring_peer_that_dies_wakes_the_sleeper_through_the_same_binding",
+            a_ring_peer_that_dies_wakes_the_sleeper_through_the_same_binding,
         ),
         (
             "proc_meminfo_shows_commit_cache_and_swap",
