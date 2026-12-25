@@ -338,7 +338,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - name: OSP6's in-flight collector under loom and shuttle, and its negative controls
+      - name: OSP6's in-flight collector under loom, and its negative control
         run: make os-models-objects-inflight
 
   models-objects-sweep:
@@ -352,7 +352,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - name: The whole-graph sweep under shuttle and the negative controls of the in-flight oracle, the sweep's slices and the grant attach
+      - name: The in-flight collector under shuttle with its controls, the whole-graph sweep under shuttle and the negative controls of the in-flight oracle, the sweep's slices and the grant attach
         run: make os-models-objects-sweep
 
   # LGS1's ledger model (OD340): the model against today's ledger and the concurrency models under loom and shuttle, with their negative controls
@@ -548,6 +548,20 @@ jobs:
         run: rustup toolchain install
       - name: The thread table under loom and the hot creation under shuttle, with their negative controls
         run: make os-models-objects-ttab
+
+  models-objects-holds:
+    name: models (objects, holds)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.docs_only != 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: The table of hold nodes under loom, with its negative controls
+        run: make os-models-objects-holds
 
   models-futex-requeue:
     name: models (futex, requeue)

@@ -1053,6 +1053,7 @@ LIFECYCLE_HEAVY = [
 # Tests that run in the swap half of the four-hart boot and in no other boot: the IOL3 test that makes 1030 files (90 to 115 s of guest time on the CI runner: every job that ran
 # it with the rest went over its 10 minutes), and the seven AVR6 swap tests whose rig needs a machine as a boot with nothing before it leaves it (T382: in a full boot the fill swaps
 # out 750 to 4,250 pages fewer than the slots, however often the rig is rebuilt; the cascade of failing tests ran four jobs out of their 10 minutes). The same list is in `init/src/bin/suite.rs`.
+SLOW_DISK_TEST = "a_full_volume_of_promises_does_not_refuse_a_rename_an_unlink_or_an_attribute"
 SWAP_HALF_ONLY = [
     "fsd_maps_more_than_1024_files",
     "a_swap_read_waits_for_a_frame_a_write_frees",
@@ -1061,7 +1062,10 @@ SWAP_HALF_ONLY = [
     "a_starved_entry_marks_before_it_counts",
     "a_room_wait_ends_by_a_write_answer_or_no_memory",
     "a_decommit_ends_the_wait_for_a_swapped_page",
-    "a_read_request_with_no_frame_and_nothing_in_flight_ends_no_memory"]
+    "a_read_request_with_no_frame_and_nothing_in_flight_ends_no_memory",
+    # (STR10's follow-up: 400 files and a volume filled by stream writers, a rename, an attribute and a cut after each: 32 s of guest time on a developer's machine, about 65 on the runner,
+    # in every kernel-only boot; moved here on 2026-12-25, the streams epic's gate, where `kernel (ktest release, part 2)` was cancelled at its 10 minutes in it)
+    SLOW_DISK_TEST]
 if KPART not in ("", "rest", "threads", "noswap", "swap"):
     sys.exit(f"OS_KPART must be rest, threads, noswap or swap, not {KPART!r}")
 if KPART and os.environ.get("OS_SHARD") != "k":
@@ -1163,7 +1167,8 @@ def _fresh_machine():
 
 FRESH_MACHINE = _fresh_machine()
 # The tests that take the machine down or fill it with kernel-held frames for good: the object registry's fill to its backstop, and the swap tests (which are defined above).
-MACHINE_CONSUMERS = ["the_object_cap_is_reached_without_a_kernel_panic"] + SWAP_HEAVY + SWAP_HALF_ONLY
+# (`SLOW_DISK_TEST` is in `SWAP_HALF_ONLY` for its time alone: it takes no frames for good)
+MACHINE_CONSUMERS = ["the_object_cap_is_reached_without_a_kernel_panic"] + SWAP_HEAVY + [n for n in SWAP_HALF_ONLY if n != SLOW_DISK_TEST]
 
 
 def fresh_machine_problems(order):
@@ -1211,7 +1216,14 @@ SHARD_C_TESTS = [
     "a_store_through_a_shared_mapping_reaches_the_disk", "benchmarks_run_and_report", "memfsd_survives_memory_pressure_from_quota_legal_clients",
     "fsd_a_full_volume_is_no_space_and_the_space_comes_back", "the_object_cap_is_reached_without_a_kernel_panic", "kernel_records_are_charged_for_what_they_hold",
     "a_c_program_uses_eventfd_timerfd_and_signalfd", "mappings_per_process_are_bounded", "a_c_program_waits_for_200_children_by_events",
-    "process_clone_handles_takes_windows_in_slices", "a_fork_with_100000_handles_works"]
+    "process_clone_handles_takes_windows_in_slices", "a_fork_with_100000_handles_works",
+    # (the streams epic's gate, 2026-12-25: smoke a was cancelled at its 10 minutes with 788 of 959 tests done; 48 of a developer's 379 s in these six, one of them (31 s) a wait for the clock)
+    "a_shell_call_waits_past_30_seconds_for_its_reply",
+    "a_replace_over_a_killed_unmappers_regions_takes_them_over",
+    "a_shared_pi_lock_passed_among_three_processes_never_refuses",
+    "a_writer_is_measured_while_another_reads_uncached_data",
+    "two_writers_over_the_limit_and_the_volume_both_finish",
+    "a_holder_of_a_range_runs_at_its_waiters_priority"]
 SHARD_C_PREREQ = "fetch_the_program_image"
 # Shard d (the epic gate of run 50431842414: smoke a took 570 of its 600 seconds, 405 of them the boot): the next slowest tests of what was left of shard a, 135 of its 294 s of guest time
 # (the same list is in `init/src/bin/suite.rs`). None of them is a test whose marker a boot of shard a looks for (the disks, the interrupt object, the transcripts), so the shard's checks are
@@ -1226,7 +1238,12 @@ SHARD_D_TESTS = [
     "a_read_request_reads_swapped_pages_with_no_thread_waiting", "swapd_death_fails_only_the_pages_on_swap",
     "killing_a_job_of_200_processes_tears_them_all_down", "the_process_backstop_is_exact_with_stock_on_other_harts",
     "a_client_at_quota_stalls_only_itself",
-    "a_fork_child_on_swap_sees_its_snapshot"]  # (this one from shard b: 52 s of its 273)
+    "a_fork_child_on_swap_sees_its_snapshot",  # (this one from shard b: 52 s of its 273)
+    # (the streams epic's gate, 2026-12-25, with the six of shard c: the file locks' and the full disk's tests, 30 s of a developer's 379)
+    "record_locks_and_flock_between_processes_match_the_host",
+    "a_full_disk_is_enospc_at_the_write_never_after_it",
+    "a_mapped_store_on_a_full_disk_is_sigbus",
+    "record_locks_through_fsd_match_the_host"]
 
 
 def is_shard_d_test(name):

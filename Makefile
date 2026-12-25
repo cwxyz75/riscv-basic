@@ -15,7 +15,7 @@ DISK_FLAGS    := -global virtio-mmio.force-legacy=false -drive file=$(DISK),if=n
 
 
 .PHONY: os-boot-test-sbi-console os-boot-test-entropy os-boot-test-loadaddr os-latency os-bench os-boot-test-overflow fetch-third-party libc-gap
-.PHONY: os-models-fence-hview os-models-loom-core os-models-loom-waits os-models-loom-observers os-count-neg os-models-ledger os-models-machine os-models-jobs-swap os-models-objects os-models-objects-slots os-models-objects-ptab os-models-objects-inflight os-models-objects-sweep os-ktest-window-neg os-boot-neg-avr6 os-boot-avr2 os-boot-avr3 os-boot-avr45 os-ktest-loader-neg os-ktest-big-threads soak-piece overnight-piece lint-host os-aarch64-check os-models os-models-loom os-models-shuttle os-models-shuttle-controls os-models-host-controls os-models-host-controls-rest os-models-shuttle-runs os-models-shuttle-runs-hot os-models-futex os-models-futex-model os-models-futex-requeue os-models-aread os-models-pager-swap os-models-port-waits os-models-shuttle-controls-2 os-models-host-controls-2 os-models-futex-requeue-2 os-models-aread-host os-models-loom-observers-controls os-models-objects-ttab feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main kernel-fail lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-2 os-ktest-4 os-ktest-4-swap os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg os-ktest-exhaust os-ktest-exhaust-neg os-ktest-counters-end kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b os-boot-test-smoke-c docs-check alloc-check os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check os-boot-test-smoke-d os-ktest-4-2 os-ktest-4-swap-2 os-ktest-release-2 os-ktest-release-content-2 os-ktest-shuffle-2 os-ktest-small-2
+.PHONY: os-models-fence-hview os-models-loom-core os-models-loom-waits os-models-loom-observers os-count-neg os-models-ledger os-models-machine os-models-jobs-swap os-models-objects os-models-objects-slots os-models-objects-ptab os-models-objects-inflight os-models-objects-sweep os-ktest-window-neg os-boot-neg-avr6 os-boot-avr2 os-boot-avr3 os-boot-avr45 os-ktest-loader-neg os-ktest-big-threads soak-piece overnight-piece lint-host os-aarch64-check os-models os-models-loom os-models-shuttle os-models-shuttle-controls os-models-host-controls os-models-host-controls-rest os-models-shuttle-runs os-models-shuttle-runs-hot os-models-futex os-models-futex-model os-models-futex-requeue os-models-aread os-models-pager-swap os-models-port-waits os-models-shuttle-controls-2 os-models-host-controls-2 os-models-futex-requeue-2 os-models-aread-host os-models-loom-observers-controls os-models-objects-ttab os-models-objects-holds feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main kernel-fail lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-2 os-ktest-4 os-ktest-4-swap os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg os-ktest-exhaust os-ktest-exhaust-neg os-ktest-counters-end kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b os-boot-test-smoke-c docs-check alloc-check os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check os-boot-test-smoke-d os-ktest-4-2 os-ktest-4-swap-2 os-ktest-release-2 os-ktest-release-content-2 os-ktest-shuffle-2 os-ktest-small-2
 
 help:
 	@echo "make test       host tests for the home-computer crates (no QEMU needed)"
@@ -207,9 +207,6 @@ os-models-futex-model:
 	@scripts/neg_control.sh 'fault-futex-key-pid was not caught by futex_model' cargo test -p kcore --features fault-futex-key-pid --test futex_model --target-dir target/neg-futex
 	@scripts/neg_control.sh 'fault-futex-requeue-loses was not caught by futex_model' cargo test -p kcore --features fault-futex-requeue-loses --test futex_model --target-dir target/neg-futex
 	@scripts/neg_control.sh 'fault-futex-bitset-ignored was not caught by futex_model' cargo test -p kcore --features fault-futex-bitset-ignored --test futex_model --target-dir target/neg-futex
-	# STR15: an unclaim that clears the note's bit leaves two notes for one file (`vmofamily_model`'s claim, death and re-claim steps)
-	@scripts/neg_control.sh 'fault-holders-unclaim-clears-pending was not caught by vmofamily_model' cargo test -p kcore --features fault-holders-unclaim-clears-pending --test vmofamily_model --target-dir target/neg-holders
-	@scripts/neg_control.sh 'fault-holders-claim-no-read was not caught by vmofamily_model' cargo test -p kcore --features fault-holders-claim-no-read --test vmofamily_model --target-dir target/neg-holders
 	@scripts/neg_control.sh 'fault-futex-requeue-no-bucket was not caught by futex_model' cargo test -p kcore --features fault-futex-requeue-no-bucket --test futex_model --target-dir target/neg-futex
 	@scripts/neg_control.sh 'fault-pi-handover-loses-owner was not caught by pifutex_model' cargo test -p kcore --features fault-pi-handover-loses-owner --test pifutex_model --target-dir target/neg-futex
 	@scripts/neg_control.sh 'fault-pi-no-levels was not caught by pifutex_model' cargo test -p kcore --features fault-pi-no-levels --test pifutex_model --target-dir target/neg-futex
@@ -328,7 +325,7 @@ os-models-futex-requeue-2:
 # The loom and shuttle model checkers alone. CI runs them as jobs side by side, `models`, `models (loom, waits)` and `models (loom, observers)`
 # (os-models-loom, in three parts) and `models (shuttle, controls)`, `models (host, controls)`, `models (shuttle, runs)` and `models (shuttle, runs, hot)` (os-models-shuttle: the negative
 # controls of the model checkers (the host ones in `os-models-host-controls`) and the shuttle runs), because together they took over the 10 minutes of a job (TESTING.md, "Budgets").
-os-models: os-models-fence-hview os-models-aread os-models-aread-host os-models-pager-swap os-models-port-waits os-models-objects-ttab os-models-shuttle-controls-2 os-models-host-controls-2 os-models-loom os-models-shuttle os-models-objects os-models-ledger os-models-machine os-models-jobs-swap os-models-host-controls-rest
+os-models: os-models-fence-hview os-models-aread os-models-aread-host os-models-pager-swap os-models-port-waits os-models-objects-ttab os-models-objects-holds os-models-shuttle-controls-2 os-models-host-controls-2 os-models-loom os-models-shuttle os-models-objects os-models-ledger os-models-machine os-models-jobs-swap os-models-host-controls-rest
 
 # The loom runs, in three CI jobs since the ledger-scale fix (OD343): as one job they ran 6 to 9.5 minutes and met its 10 on the epic's smoke.
 os-models-loom: os-models-loom-core os-models-loom-waits os-models-loom-observers os-models-loom-observers-controls
@@ -391,11 +388,6 @@ os-models-loom-waits:
 	# from threads, the node freed as soon as its result is seen)
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test pager_waitlist --target-dir target/loom
 	RUSTFLAGS="--cfg loom" cargo test -p klock --release --test waitlist --target-dir target/loom
-	# STR7: the level NO_HOLDERS of a file's maker (`holders_loom`: the last close racing a new view; its control, the worker that raises with no recheck)
-	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test holders_loom --target-dir target/loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-holders-no-recheck was not caught by holders_loom (loom)' cargo test -p kcore --release --features fault-holders-no-recheck --test holders_loom --target-dir target/neg-loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-holders-derived-unchecked was not caught by holders_loom (loom)' cargo test -p kcore --release --features fault-holders-derived-unchecked --test holders_loom --target-dir target/neg-loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-holders-claim-no-read was not caught by holders_loom (loom)' cargo test -p kcore --release --features fault-holders-claim-no-read --test holders_loom --target-dir target/neg-loom
 	# OMM2: a walk's fence sleepers in the fenced VMO's family (`fence_model`: the join, the walk's last section and end, a kill, a second walker)
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test fence_model --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-fence-join-split was not caught by fence_model (loom)' cargo test -p kcore --release --features fault-fence-join-split --test fence_model --target-dir target/neg-loom
@@ -412,6 +404,13 @@ os-models-loom-waits:
 # The fence and handle-table blocks of `os-models-loom-waits`, a CI job of its own (`models (fence, hview)`) since 2026-12-19, the io-vmo-async epic's gate: `models (loom, waits)`
 # ran 540 s of its 600 (run 50483247698) and the runners vary by a third (TESTING.md, Budgets). The commands are unchanged.
 os-models-fence-hview:
+	# (LGS's / STR5's `Ledger::transfer` controls, moved here from `os-models-ledger` on 2026-12-25, the streams epic's gate: that job ran 9 m 15 s with the six; this job ran 24 s)
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ledger-transfer-charges-all was not caught by ledger_concurrency (shuttle)' cargo test -p kcore --release --features fault-ledger-transfer-charges-all --test ledger_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ledger-transfer-charges-all was not caught by ledger_concurrency (loom)' cargo test -p kcore --release --features fault-ledger-transfer-charges-all --test ledger_concurrency --target-dir target/neg-loom
+	@scripts/neg_control.sh 'fault-ledger-transfer-charges-all was not caught by ledger_model' cargo test -p kcore --release --features fault-ledger-transfer-charges-all --test ledger_model --target-dir target/neg-ledger
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ledger-transfer-stock-leaks was not caught by ledger_concurrency (shuttle)' cargo test -p kcore --release --features fault-ledger-transfer-stock-leaks --test ledger_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ledger-transfer-stock-leaks was not caught by ledger_concurrency (loom)' cargo test -p kcore --release --features fault-ledger-transfer-stock-leaks --test ledger_concurrency --target-dir target/neg-loom
+	@scripts/neg_control.sh 'fault-ledger-transfer-stock-leaks was not caught by ledger_model' cargo test -p kcore --release --features fault-ledger-transfer-stock-leaks --test ledger_model --target-dir target/neg-ledger
 
 # `models (loom, observers)`: the observer lists (2.6 to 3.5 minutes on CI alone), the hot creation and copy-on-write sync (about 4.5 minutes)
 os-models-loom-observers:
@@ -426,6 +425,12 @@ os-models-loom-observers-controls:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-work-take-before-flag was not caught by work_loop_concurrency' cargo test -p kcore --release --features fault-work-take-before-flag --test work_loop_concurrency --target-dir target/neg-shuttle
 	# ODV2's negative control: a fault read's clear of DEVICE_FAULT that ignores a raise numbered after its look at the ring leaves a record in the ring with the flag clear
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-fault-clear-plain was not caught by iodomain_fault_seq' cargo test -p kcore --release --features fault-fault-clear-plain --test iodomain_fault_seq --target-dir target/neg-shuttle
+	# (moved here from `os-models-loom-waits` on 2026-12-25, the streams epic's gate: that job ran 9 m 14 s, its limit at a slow runner's speed; this one ran 1 m 38 s)
+	# STR7: the level NO_HOLDERS of a file's maker (`holders_loom`: the last close racing a new view; its control, the worker that raises with no recheck)
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test holders_loom --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-holders-no-recheck was not caught by holders_loom (loom)' cargo test -p kcore --release --features fault-holders-no-recheck --test holders_loom --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-holders-derived-unchecked was not caught by holders_loom (loom)' cargo test -p kcore --release --features fault-holders-derived-unchecked --test holders_loom --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-holders-claim-no-read was not caught by holders_loom (loom)' cargo test -p kcore --release --features fault-holders-claim-no-read --test holders_loom --target-dir target/neg-loom
 
 # The object split's model checks, CI jobs of their own (`models (objects, ...)`): the loom, shuttle and futex jobs were at their 10 minutes. OSP5's slot
 # pool and process table (loom), and OSP6's in-flight collector (OD324): the pass beside a reader and a writer on the hot paths (loom and shuttle); a
@@ -467,20 +472,23 @@ os-models-objects-ptab:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-wants-set-first was not caught by wants_concurrency' cargo test -p kcore --release --features fault-wants-set-first --test wants_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-wants-check-outside was not caught by wants_concurrency' cargo test -p kcore --release --features fault-wants-check-outside --test wants_concurrency --target-dir target/neg-shuttle
 
+# STR14's `holdtab_concurrency` under loom and its three loom controls, moved out of `os-models-objects-ttab` (2026-12-25, the streams epic's gate: that job ran 8 m 22 s and was cancelled at 10, the loom run alone 161 s on the runner), a CI job of its own (`models (objects, holds)`)
+os-models-objects-holds:
+	RUSTFLAGS="--cfg loom" cargo test -p klock --release --test holdtab_concurrency --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-holdtab-free-early was not caught by holdtab_concurrency' cargo test -p klock --release --features fault-holdtab-free-early --test holdtab_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-holdtab-reuse-same-generation was not caught by holdtab_concurrency' cargo test -p klock --release --features fault-holdtab-reuse-same-generation --test holdtab_concurrency --target-dir target/neg-loom
+	# (the remote stack's two orders, a release at the push and an acquire at the owner's swap: weak memory, so loom only, as `fault-ttab-publish-relaxed`)
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-holdtab-push-relaxed was not caught by holdtab_concurrency' cargo test -p klock --release --features fault-holdtab-push-relaxed --test holdtab_concurrency --target-dir target/neg-loom
+
 # TTB1's thread table (`ttab_concurrency` under loom and its two controls), from `os-models-objects-ptab`, a CI job of its own (`models (objects, thread table)`) since 2026-12-18, the io-vmo-async epic's gate (`models (objects, process table)` ran 9 m 7 s; TESTING.md, Budgets).
 os-models-objects-ttab:
 	# TTB1's thread table: a lookup racing a remove and a retire never reads a freed record; its two controls (a record freed without the epoch, a Relaxed publish)
 	RUSTFLAGS="--cfg loom" cargo test -p klock --release --test ttab_concurrency --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ttab-free-early was not caught by ttab_concurrency' cargo test -p klock --release --features fault-ttab-free-early --test ttab_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ttab-publish-relaxed was not caught by ttab_concurrency' cargo test -p klock --release --features fault-ttab-publish-relaxed --test ttab_concurrency --target-dir target/neg-loom
-	# STR14: the table of hold nodes (`holdtab_concurrency`: a lookup racing a retire, a slot's reuse by its owner after a remote free) and what a hold lends with walks in flight
+	# STR14: the table of hold nodes (`holdtab_concurrency`: a lookup racing a retire, a slot's reuse by its owner after a remote free; its loom run and loom controls are in `os-models-objects-holds`) and what a hold lends with walks in flight
 	# (`hold_loom`, `hold_prio_loom`), each under loom and shuttle, with its controls (a node given back without the epoch, a slot reused with the same generation, a release that
 	# wakes nobody, a hold node's edge ended and made again with no new generation)
-	RUSTFLAGS="--cfg loom" cargo test -p klock --release --test holdtab_concurrency --target-dir target/loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-holdtab-free-early was not caught by holdtab_concurrency' cargo test -p klock --release --features fault-holdtab-free-early --test holdtab_concurrency --target-dir target/neg-loom
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-holdtab-reuse-same-generation was not caught by holdtab_concurrency' cargo test -p klock --release --features fault-holdtab-reuse-same-generation --test holdtab_concurrency --target-dir target/neg-loom
-	# (the remote stack's two orders, a release at the push and an acquire at the owner's swap: weak memory, so loom only, as `fault-ttab-publish-relaxed`)
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-holdtab-push-relaxed was not caught by holdtab_concurrency' cargo test -p klock --release --features fault-holdtab-push-relaxed --test holdtab_concurrency --target-dir target/neg-loom
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test hold_loom --test hold_prio_loom --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-hold-release-wakes-nobody was not caught by hold_loom' cargo test -p kcore --release --features fault-hold-release-wakes-nobody --test hold_loom --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-hold-node-stale-retarget was not caught by hold_prio_loom' cargo test -p kcore --release --features fault-hold-node-stale-retarget --test hold_prio_loom --target-dir target/neg-loom
@@ -499,14 +507,15 @@ os-models-objects-ttab:
 
 os-models-objects-inflight:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test inflight_concurrency --target-dir target/loom
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test inflight_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-copy-no-barrier was not caught by inflight_concurrency (loom)' cargo test -p kcore --release --features fault-copy-no-barrier --test inflight_concurrency --target-dir target/neg-loom
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-copy-no-barrier was not caught by inflight_concurrency (shuttle)' cargo test -p kcore --release --features fault-copy-no-barrier --test inflight_concurrency --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-takeout-no-shade was not caught by inflight_concurrency (shuttle)' cargo test -p kcore --release --features fault-takeout-no-shade --test inflight_concurrency --target-dir target/neg-shuttle
 	
 # The second half of OSP6's checks, a CI job of its own (`models (objects, sweep)`) since the libc-limits epic's gate: `models (objects, in flight)` ran out of its
 # 10 minutes (five recompiles of kcore and a 223 s loom test came to 400 to 562 s on main, and kcore grew).
 os-models-objects-sweep:
+# (OSP6's shuttle run of `inflight_concurrency` and its two shuttle controls, moved here from `os-models-objects-inflight` on 2026-12-25, the streams epic's gate: that job was cancelled at its 10 minutes in the loom run, which is 260 s on `main`'s runner and longer since)
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test inflight_concurrency --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-copy-no-barrier was not caught by inflight_concurrency (shuttle)' cargo test -p kcore --release --features fault-copy-no-barrier --test inflight_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-takeout-no-shade was not caught by inflight_concurrency (shuttle)' cargo test -p kcore --release --features fault-takeout-no-shade --test inflight_concurrency --target-dir target/neg-shuttle
 # ORG3: the whole-graph sweep over the registry's shared part alone, beside readers and a writer: the barrier only greys; its control (a barrier that marks nothing)
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test sweep_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-shade-no-grey was not caught by sweep_concurrency (shuttle)' cargo test -p kcore --release --features fault-shade-no-grey --test sweep_concurrency --target-dir target/neg-shuttle
@@ -540,12 +549,6 @@ os-models-ledger:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ledger-no-recheck was not caught by ledger_concurrency (shuttle)' cargo test -p kcore --release --features fault-ledger-no-recheck --test ledger_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ledger-clear-unversioned was not caught by ledger_concurrency (shuttle)' cargo test -p kcore --release --features fault-ledger-clear-unversioned --test ledger_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ledger-charge-no-remark was not caught by ledger_concurrency (shuttle)' cargo test -p kcore --release --features fault-ledger-charge-no-remark --test ledger_concurrency --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ledger-transfer-charges-all was not caught by ledger_concurrency (shuttle)' cargo test -p kcore --release --features fault-ledger-transfer-charges-all --test ledger_concurrency --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ledger-transfer-charges-all was not caught by ledger_concurrency (loom)' cargo test -p kcore --release --features fault-ledger-transfer-charges-all --test ledger_concurrency --target-dir target/neg-loom
-	@scripts/neg_control.sh 'fault-ledger-transfer-charges-all was not caught by ledger_model' cargo test -p kcore --release --features fault-ledger-transfer-charges-all --test ledger_model --target-dir target/neg-ledger
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ledger-transfer-stock-leaks was not caught by ledger_concurrency (shuttle)' cargo test -p kcore --release --features fault-ledger-transfer-stock-leaks --test ledger_concurrency --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ledger-transfer-stock-leaks was not caught by ledger_concurrency (loom)' cargo test -p kcore --release --features fault-ledger-transfer-stock-leaks --test ledger_concurrency --target-dir target/neg-loom
-	@scripts/neg_control.sh 'fault-ledger-transfer-stock-leaks was not caught by ledger_model' cargo test -p kcore --release --features fault-ledger-transfer-stock-leaks --test ledger_model --target-dir target/neg-ledger
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-np-no-reread was not caught by no_processes_concurrency (loom)' cargo test -p kcore --release --features fault-np-no-reread --test no_processes_concurrency --target-dir target/neg-loom
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test job_walk_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-job-unlink-early was not caught by job_walk_concurrency (shuttle)' cargo test -p kcore --release --features fault-job-unlink-early --test job_walk_concurrency --target-dir target/neg-shuttle
@@ -684,6 +687,10 @@ os-models-host-controls-2:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-idword-transient-free was not caught by msiid_words_concurrency' cargo test -p kcore --release --features fault-idword-transient-free --test msiid_words_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-place-check-outside was not caught by route_place_concurrency' cargo test -p kcore --release --features fault-place-check-outside --test route_place_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-claim-no-count was not caught by route_place_concurrency' cargo test -p kcore --release --features fault-claim-no-count --test route_place_concurrency --target-dir target/neg-shuttle
+	# (moved here from `os-models-futex-model` on 2026-12-25, the streams epic's gate: that job ran 8 m 20 s; this one ran 3 m 5 s)
+	# STR15: an unclaim that clears the note's bit leaves two notes for one file (`vmofamily_model`'s claim, death and re-claim steps)
+	@scripts/neg_control.sh 'fault-holders-unclaim-clears-pending was not caught by vmofamily_model' cargo test -p kcore --features fault-holders-unclaim-clears-pending --test vmofamily_model --target-dir target/neg-holders
+	@scripts/neg_control.sh 'fault-holders-claim-no-read was not caught by vmofamily_model' cargo test -p kcore --features fault-holders-claim-no-read --test vmofamily_model --target-dir target/neg-holders
 
 # The first part of the shuttle runs, with the controls of IOMMU7, OSP2's epoch scheme, OSP5's slot pool and process table and OSP3's handle table (about 4 minutes on CI)
 os-models-shuttle-runs:
@@ -1386,7 +1393,7 @@ feature: $(FEATURE_TARGETS)
 # Tier 1, the epic gate (OD144, OD405, TESTING.md): what an epic branch must pass before it merges into main. The feature gate, the host tests and
 # the model checkers, then the boots: the suite on the default machine at four harts, the kernel-only boots, the instruction counts, the home computer's boot,
 # the release smoke.
-SMOKE_TARGETS := $(FEATURE_TARGETS) test os-models-loom-core os-models-loom-waits os-models-fence-hview os-models-loom-observers os-models-shuttle-controls os-models-host-controls os-models-shuttle-runs os-models-shuttle-runs-hot os-models-futex-model os-models-futex-requeue os-models-aread os-models-aread-host os-models-pager-swap os-models-port-waits os-models-objects-ttab os-models-shuttle-controls-2 os-models-host-controls-2 os-models-futex-requeue-2 os-models-loom-observers-controls os-models-objects-slots os-models-objects-ptab os-models-objects-inflight os-models-objects-sweep os-models-ledger os-models-machine os-models-jobs-swap os-models-host-controls-rest home-boot-test os-boot-test-smoke os-ktest os-ktest-big os-ktest-big-threads os-ktest-release os-ktest-release-content os-ktest-entry-neg os-ktest-window-neg os-ktest-shuffle os-count os-release-smoke os-ktest-release-content-2 os-ktest-shuffle-2 os-ktest-release-2
+SMOKE_TARGETS := $(FEATURE_TARGETS) test os-models-loom-core os-models-loom-waits os-models-fence-hview os-models-loom-observers os-models-shuttle-controls os-models-host-controls os-models-shuttle-runs os-models-shuttle-runs-hot os-models-futex-model os-models-futex-requeue os-models-aread os-models-aread-host os-models-pager-swap os-models-port-waits os-models-objects-ttab os-models-objects-holds os-models-shuttle-controls-2 os-models-host-controls-2 os-models-futex-requeue-2 os-models-loom-observers-controls os-models-objects-slots os-models-objects-ptab os-models-objects-inflight os-models-objects-sweep os-models-ledger os-models-machine os-models-jobs-swap os-models-host-controls-rest home-boot-test os-boot-test-smoke os-ktest os-ktest-big os-ktest-big-threads os-ktest-release os-ktest-release-content os-ktest-entry-neg os-ktest-window-neg os-ktest-shuffle os-count os-release-smoke os-ktest-release-content-2 os-ktest-shuffle-2 os-ktest-release-2
 smoke: $(SMOKE_TARGETS)
 
 # Tier 2 (soak): the full matrix, every negative control, the serial sessions. Never required, and run ONLY when the

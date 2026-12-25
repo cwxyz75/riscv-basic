@@ -73770,8 +73770,10 @@ pub fn app_main() -> i32 {
     // `fsd_maps_more_than_1024_files` (IOL3: 1030 files made, written and mapped one after another: 90 to 115 s of guest time on the CI runner), and the seven swap tests
     // whose rig needs a machine as a boot with nothing before it leaves it (T382: after the tests before them in a full boot the fill swaps out 750 to 4,250 pages
     // fewer than the 5,000 slots, three rebuilds of the rig do not move it, and each failing test costs 5 to 10 s: the cascade ran four jobs out of their 10 minutes).
-    const SWAP_HALF_ONLY: [&str; 8] = [
+    // `a_full_volume_of_promises_does_not_refuse_a_rename_an_unlink_or_an_attribute` (STR10's follow-up: 32 s of guest time on a developer's machine, about 65 on the runner; moved on 2026-12-25).
+    const SWAP_HALF_ONLY: [&str; 9] = [
         "fsd_maps_more_than_1024_files",
+        "a_full_volume_of_promises_does_not_refuse_a_rename_an_unlink_or_an_attribute",
         "a_swap_read_waits_for_a_frame_a_write_frees",
         "a_swap_read_with_no_frame_and_nothing_in_flight_is_no_memory",
         "a_flush_that_is_no_threads_ends_a_starved_read_with_nothing_in_flight_no_memory",
@@ -73783,7 +73785,7 @@ pub fn app_main() -> i32 {
     let kpart = sys::debug_stat(340);
     // Shard `c` (7) is the slowest tests of what was shard `a` (the one job outgrew its 10 minutes on a slow runner with the wake-observers epic's smoke:
     // 577 of 607 tests in 450 s of host time; TESTING.md, Budgets). Together about 126 s of the 265 s a took on a developer's machine, and then five more (the kernel-limits epic's gate: smoke a was at 9 m 08 s, then cancelled at its 10 minutes). The list is in `scripts/os_boot_test.py` too.
-    const SHARD_C: [&str; 20] = [
+    const SHARD_C: [&str; 26] = [
         "map_fixed_replace_is_atomic",
         "volmgr_retries_a_busy_device_and_publishes_only_mounted_volumes",
         "cost_does_not_grow_with_the_number_of_objects",
@@ -73804,10 +73806,17 @@ pub fn app_main() -> i32 {
         "a_c_program_waits_for_200_children_by_events",
         "process_clone_handles_takes_windows_in_slices",
         "a_fork_with_100000_handles_works",
+        // (the streams epic's gate, 2026-12-25: smoke a was cancelled at its 10 minutes with 788 of 959 tests done; the list is in `scripts/os_boot_test.py` too)
+        "a_shell_call_waits_past_30_seconds_for_its_reply",
+        "a_replace_over_a_killed_unmappers_regions_takes_them_over",
+        "a_shared_pi_lock_passed_among_three_processes_never_refuses",
+        "a_writer_is_measured_while_another_reads_uncached_data",
+        "two_writers_over_the_limit_and_the_volume_both_finish",
+        "a_holder_of_a_range_runs_at_its_waiters_priority",
     ];
     // Shard `d` (8) is the next slowest of what was left of shard `a` (the epic gate of run 50431842414: smoke a took 570 of its 600 seconds, 405 of them the boot). The list is in
     // `scripts/os_boot_test.py` too. None of them is a test whose marker the boot script looks for in shard `a` (the disks, the interrupts, the transcripts).
-    const SHARD_D: [&str; 22] = [
+    const SHARD_D: [&str; 26] = [
         "memfsd_tmp_is_sized_from_the_ram_of_the_machine",
         "a_c_program_passes_linux_sized_arguments",
         "a_server_out_of_memory_refuses_and_lives",
@@ -73831,6 +73840,11 @@ pub fn app_main() -> i32 {
         "a_client_at_quota_stalls_only_itself",
         // (from shard b: 52 s of its 273, the red gate's `smoke b` at 500 s)
         "a_fork_child_on_swap_sees_its_snapshot",
+        // (the streams epic's gate, 2026-12-25)
+        "record_locks_and_flock_between_processes_match_the_host",
+        "a_full_disk_is_enospc_at_the_write_never_after_it",
+        "a_mapped_store_on_a_full_disk_is_sigbus",
+        "record_locks_through_fsd_match_the_host",
     ];
     /// The names of the Kernel tests, one per line (comments start with `#`); the harness reads the same file.
     const KERNEL_TESTS: &str = include_str!("../../ktests.txt");
