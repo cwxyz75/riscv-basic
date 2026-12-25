@@ -23,6 +23,8 @@ fn name(b: &Body<'_>) -> String {
         Body::Event => "event".into(),
         Body::Timer { clock } => format!("timer {clock}"),
         Body::Signal { mask } => format!("signal {mask:x}"),
+        Body::Pid { pid, koid } => format!("pid {pid} {koid}"),
+        Body::Memfd => "memfd".into(),
         Body::Epoll => "epoll".into(),
         Body::EpollRegs { set, regs } => format!("regs {set} {}", regs.len()),
         Body::Alias { of } => format!("alias {of}"),
@@ -93,6 +95,28 @@ fn every_kind_round_trips() {
     w.description(0, &[7], &Body::Signal { mask: 0x8001 }, &[])
         .unwrap();
     w.description(0, &[8], &Body::Epoll, &[]).unwrap();
+    w.description(
+        flags::NONBLOCK,
+        &[10],
+        &Body::Pid {
+            pid: 42,
+            koid: 4242,
+        },
+        &[108],
+    )
+    .unwrap();
+    w.description(
+        flags::PID_ENDED,
+        &[11],
+        &Body::Pid {
+            pid: 43,
+            koid: 4343,
+        },
+        &[],
+    )
+    .unwrap();
+    w.description(0, &[12, 13], &Body::Memfd, &[109, 110])
+        .unwrap();
     w.cwd(b"/home/x", 107).unwrap();
     w.epoll_regs(
         8,
@@ -131,12 +155,18 @@ fn every_kind_round_trips() {
             (vec![6], "timer 1".to_string()),
             (vec![7], format!("signal {:x}", 0x8001)),
             (vec![8], "epoll".to_string()),
+            (vec![10], "pid 42 4242".to_string()),
+            (vec![11], "pid 43 4343".to_string()),
+            (vec![12, 13], "memfd".to_string()),
             (vec![], "cwd /home/x".to_string()),
             (vec![], "regs 8 2".to_string()),
         ]
     );
     assert_eq!(s.accepted[0].3, vec![100, 101]);
     assert_eq!(s.accepted[3].3, vec![104, 105]);
+    assert_eq!(s.accepted[7].3, vec![108]);
+    assert!(s.accepted[8].3.is_empty());
+    assert_eq!(s.accepted[9].3, vec![109, 110]);
     assert_eq!(s.accepted[2].0, flags::PIPE_TTY | flags::NONBLOCK);
 }
 
@@ -445,4 +475,43 @@ fn handles_the_records_did_not_name_are_closed() {
     let (s, _) = run(&m.bytes, &hs);
     assert_eq!(s.accepted.len(), 1);
     assert_eq!(s.closed, vec![21, 22]);
+}
+
+/// DSC5: a pidfd has its handle exactly when it was not known to be over, and a memfd has its VMO and its stream.
+#[test]
+fn a_pidfd_and_a_memfd_check_their_handles_and_flags() {
+    // (number 5, then the body)
+    let pid_body = |pid: u32, koid: u64| {
+        let mut b = 5u32.to_le_bytes().to_vec();
+        b.extend_from_slice(&pid.to_le_bytes());
+        b.extend_from_slice(&koid.to_le_bytes());
+        b
+    };
+    // (kind 10: pid, 11: memfd)
+    let ok = raw(1, &[(10, 1, 16, 0, 1, pid_body(1, 2))]);
+    let (s, _) = run(&ok, &[1]);
+    assert_eq!(s.accepted.len(), 1);
+    // an ended one with a handle, a live one with none, an unknown flag, a body of the wrong size
+    let bad = raw(1, &[(10, 1, 16, flags::PID_ENDED, 1, pid_body(1, 2))]);
+    let (s, _) = run(&bad, &[1]);
+    assert_eq!((s.accepted.len(), s.closed.clone()), (0, vec![1]));
+    let bad = raw(1, &[(10, 0, 16, 0, 1, pid_body(1, 2))]);
+    let (s, _) = run(&bad, &[]);
+    assert_eq!(s.accepted.len(), 0);
+    let bad = raw(1, &[(10, 1, 16, 1 << 9, 1, pid_body(1, 2))]);
+    let (s, _) = run(&bad, &[1]);
+    assert_eq!((s.accepted.len(), s.closed.clone()), (0, vec![1]));
+    let bad = raw(1, &[(10, 1, 8, 0, 1, vec![5, 0, 0, 0, 0, 0, 0, 0])]);
+    let (s, _) = run(&bad, &[1]);
+    assert_eq!((s.accepted.len(), s.closed.clone()), (0, vec![1]));
+    // a memfd with one handle, or with a body
+    let bad = raw(1, &[(11, 1, 4, 0, 1, vec![5, 0, 0, 0])]);
+    let (s, _) = run(&bad, &[1]);
+    assert_eq!((s.accepted.len(), s.closed.clone()), (0, vec![1]));
+    let bad = raw(1, &[(11, 2, 5, 0, 1, vec![5, 0, 0, 0, 9])]);
+    let (s, _) = run(&bad, &[1, 2]);
+    assert_eq!((s.accepted.len(), s.closed.clone()), (0, vec![1, 2]));
+    let good = raw(1, &[(11, 2, 4, 0, 1, vec![5, 0, 0, 0])]);
+    let (s, _) = run(&good, &[1, 2]);
+    assert_eq!(s.accepted.len(), 1);
 }

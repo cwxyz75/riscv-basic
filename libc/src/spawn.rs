@@ -38,6 +38,8 @@ struct Child {
     /// The process handle, or 0 once the child is known to be over (or for one that ended before it began: a `vfork` child
     /// whose `exec` failed).
     h: u64,
+    /// The koid of the process (0 for one that ended before it began): what a `pidfd` names it by (DSC5).
+    koid: u64,
     done: Option<i32>,
     /// Its stops, as the ports told and `waitpid` was told.
     stops: Stops,
@@ -49,6 +51,8 @@ struct Child {
 struct Children {
     all: BTreeMap<u64, Child>,
     by_pid: BTreeSet<(c_int, u64)>,
+    /// The children by the koid of their process (DSC5): `waitid(P_PIDFD)` and `pidfd_send_signal` find the child a pidfd names without a walk.
+    by_koid: BTreeMap<u64, u64>,
     /// Those that are over and not yet waited for.
     done: BTreeSet<u64>,
     /// Those that are stopped, or whose stop was reported and whose going on was not yet.
@@ -60,12 +64,13 @@ impl Children {
         Children {
             all: BTreeMap::new(),
             by_pid: BTreeSet::new(),
+            by_koid: BTreeMap::new(),
             done: BTreeSet::new(),
             held: BTreeSet::new(),
         }
     }
 
-    fn insert(&mut self, pid: c_int, h: u64, done: Option<i32>) -> u64 {
+    fn insert(&mut self, pid: c_int, h: u64, koid: u64, done: Option<i32>) -> u64 {
         // (under the table's lock, so that who reads it and then takes the lock finds every child below it)
         let serial = NEXT_SERIAL.fetch_add(1, Ordering::SeqCst);
         self.all.insert(
@@ -73,11 +78,15 @@ impl Children {
             Child {
                 pid,
                 h,
+                koid,
                 done,
                 stops: Stops::default(),
             },
         );
         self.by_pid.insert((pid, serial));
+        if koid != 0 {
+            self.by_koid.insert(koid, serial);
+        }
         serial
     }
 
@@ -108,6 +117,9 @@ impl Children {
     fn remove(&mut self, serial: u64) -> Option<Child> {
         let c = self.all.remove(&serial)?;
         self.by_pid.remove(&(c.pid, serial));
+        if c.koid != 0 {
+            self.by_koid.remove(&c.koid);
+        }
         self.done.remove(&serial);
         self.release(serial);
         Some(c)
@@ -236,7 +248,9 @@ fn adopt(pid: c_int, h: u64) -> Result<(c_int, u64), c_int> {
 pub fn adopt_child(pid: c_int, h: u64) -> Result<(c_int, u64), c_int> {
     let pid = if pid != 0 { pid } else { pseudo_pid() };
     // (in the table before it is bound: what the port then says of it finds it)
-    let serial = CHILDREN.lock().insert(pid, h, None);
+    // (the koid is asked before the lock is taken: a system call is not made under it for this)
+    let koid = sys::koids(h).a1 as u64;
+    let serial = CHILDREN.lock().insert(pid, h, koid, None);
     if !crate::reactor::watch_child(h, serial) {
         CHILDREN.lock().remove(serial);
         return Err(11); // EAGAIN
@@ -260,7 +274,7 @@ fn ended_child(code: i32) -> c_int {
     let pid = pseudo_pid();
     {
         let mut g = CHILDREN.lock();
-        let serial = g.insert(pid, 0, Some(code));
+        let serial = g.insert(pid, 0, 0, Some(code));
         g.over(serial);
     }
     crate::reactor::changed();
@@ -1150,21 +1164,80 @@ enum Look {
     Wait,
 }
 
-/// Look for a child that `waitpid(pid, _, options)` has something to say about (`pid` 0 or less: any), and take it. Constant
-/// work whatever the number of children: the ended and the stopped ones are kept aside.
-fn look(pid: c_int, options: c_int) -> Look {
-    let mut g = CHILDREN.lock();
-    let over = if pid > 0 {
-        if g.with(pid).next().is_none() {
-            return Look::None;
+/// Which children a wait is for (DSC5): any, the ones with a pid, or the one a `pidfd` names by the koid of its process (found by `Children::by_koid`).
+#[derive(Clone, Copy)]
+enum Sel {
+    Any,
+    Pid(c_int),
+    Koid(u64),
+}
+
+impl Sel {
+    /// `waitpid`'s argument: a pid above 0, or any.
+    fn of_pid(pid: c_int) -> Sel {
+        if pid > 0 {
+            Sel::Pid(pid)
+        } else {
+            Sel::Any
         }
-        let over = g.with(pid).find(|s| g.done.contains(s));
-        over
-    } else {
-        g.done.iter().next().copied()
+    }
+}
+
+/// What a wait asks for: `waitpid` is `exited` and takes what it reports; `waitid` says which of the three it wants (`WEXITED`) and whether it takes (`WNOWAIT`).
+#[derive(Clone, Copy)]
+struct Ask {
+    sel: Sel,
+    options: c_int,
+    exited: bool,
+    nowait: bool,
+}
+
+/// Look for a child that `ask` has something to say about, and take it (`waitpid(pid, _, options)` is `Sel::of_pid(pid)`, `exited`, not `nowait`; a pid 0 or less is any). Constant
+/// work whatever the number of children: the ended and the stopped ones are kept aside.
+fn look_for(ask: Ask) -> Look {
+    let Ask {
+        sel,
+        options,
+        exited,
+        nowait,
+    } = ask;
+    let mut g = CHILDREN.lock();
+    let target = match sel {
+        Sel::Koid(k) => match g.by_koid.get(&k) {
+            Some(&s) => Some(s),
+            None => return Look::None,
+        },
+        _ => None,
     };
-    if let Some(c) = over.and_then(|s| g.remove(s)) {
-        return Look::Found(c.pid, wait_status(c.done.unwrap_or(0)));
+    let over = match sel {
+        Sel::Pid(pid) => {
+            if g.with(pid).next().is_none() {
+                return Look::None;
+            }
+            if exited {
+                g.with(pid).find(|s| g.done.contains(s))
+            } else {
+                None
+            }
+        }
+        Sel::Koid(_) => target.filter(|s| exited && g.done.contains(s)),
+        Sel::Any => {
+            if exited {
+                g.done.iter().next().copied()
+            } else {
+                None
+            }
+        }
+    };
+    if let Some(serial) = over {
+        if nowait {
+            // (`WNOWAIT`: it is reported and stays, to be waited for again)
+            if let Some(c) = g.all.get(&serial) {
+                return Look::Found(c.pid, wait_status(c.done.unwrap_or(0)));
+            }
+        } else if let Some(c) = g.remove(serial) {
+            return Look::Found(c.pid, wait_status(c.done.unwrap_or(0)));
+        }
     }
     if g.all.is_empty() {
         return Look::None;
@@ -1176,14 +1249,21 @@ fn look(pid: c_int, options: c_int) -> Look {
         let Some(c) = all.get_mut(&serial) else {
             continue;
         };
-        if pid > 0 && c.pid != pid {
-            continue;
+        match sel {
+            Sel::Pid(pid) if c.pid != pid => continue,
+            Sel::Koid(_) if Some(serial) != target => continue,
+            _ => {}
         }
         // (without `WUNTRACED` a stop is left to be told; the going on after one that was told is taken either way)
         if c.stops.stopped() && options & WUNTRACED == 0 {
             continue;
         }
-        match c.stops.report(options & WCONTINUED != 0) {
+        let said = if nowait {
+            c.stops.peek(options & WCONTINUED != 0)
+        } else {
+            c.stops.report(options & WCONTINUED != 0)
+        };
+        match said {
             Some(Report::Stopped) => {
                 report = Some((c.pid, (19 << 8) | 0x7f)); // stopped by SIGSTOP
                 break;
@@ -1201,6 +1281,34 @@ fn look(pid: c_int, options: c_int) -> Look {
     }
 }
 
+/// Wait as `ask` says: the child found (its pid and wait status), `Ok(None)` for `WNOHANG` with nothing to report, or the errno (`ECHILD`: nothing to wait for; `EINTR`).
+fn wait_for(ask: Ask) -> Result<Option<(c_int, c_int)>, c_int> {
+    let again = |ask: Ask| match look_for(ask) {
+        Look::Found(p, st) => Some(Ok(Some((p, st)))),
+        Look::None => Some(Err(10)), // ECHILD
+        Look::Wait => None,
+    };
+    loop {
+        // (read before the children are looked at: what is recorded after this ends the wait below)
+        let seen = crate::reactor::changes();
+        crate::reactor::check();
+        if let Some(r) = again(ask) {
+            return r;
+        }
+        if ask.options & WNOHANG != 0 {
+            return Ok(None);
+        }
+        // (a continue someone else makes raises the child's RESUMED signal, which the port tells of: the wait has no deadline, NR13)
+        if let crate::sig::Wait::Interrupted = crate::sig::wait_change(seen, u64::MAX, true) {
+            // (the signal may be the news of this child's end: it is then reported, as the call's answer comes first)
+            if let Look::Found(p, st) = look_for(ask) {
+                return Ok(Some((p, st)));
+            }
+            return Err(4); // EINTR
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int {
     let give = |found: c_int, st: c_int| {
@@ -1212,27 +1320,186 @@ pub unsafe extern "C" fn waitpid(pid: c_int, status: *mut c_int, options: c_int)
         crate::sig::deliver();
         found
     };
-    loop {
-        // (read before the children are looked at: what is recorded after this ends the wait below)
-        let seen = crate::reactor::changes();
-        crate::reactor::check();
-        match look(pid, options) {
-            Look::Found(p, st) => return give(p, st),
-            Look::None => {
-                errno::set(10); // ECHILD
+    match wait_for(Ask {
+        sel: Sel::of_pid(pid),
+        options,
+        exited: true,
+        nowait: false,
+    }) {
+        Ok(Some((p, st))) => give(p, st),
+        Ok(None) => 0,
+        Err(e) => {
+            errno::set(e);
+            -1
+        }
+    }
+}
+
+const P_ALL: c_int = 0;
+const P_PID: c_int = 1;
+const P_PGID: c_int = 2;
+const P_PIDFD: c_int = 3;
+const WEXITED: c_int = 4;
+const WNOWAIT: c_int = 0x0100_0000;
+const SIGCHLD: i32 = 17;
+
+/// `waitid` (DSC5): P_ALL, P_PID and P_PIDFD, with `WEXITED`, `WSTOPPED`, `WCONTINUED`, `WNOHANG` and `WNOWAIT`. P_PGID is `EINVAL`: there are no process groups to wait for (SGN7).
+/// A report is a `siginfo_t` (`si_signo` SIGCHLD, `si_code` CLD_*, `si_pid`, `si_uid`, `si_status`); with nothing to report under `WNOHANG` it is all zeros and the call returns 0.
+#[no_mangle]
+pub unsafe extern "C" fn waitid(idtype: c_int, id: u32, info: *mut u8, options: c_int) -> c_int {
+    const KNOWN: c_int = WNOHANG | WEXITED | WUNTRACED | WCONTINUED | WNOWAIT;
+    if options & !KNOWN != 0 || options & (WEXITED | WUNTRACED | WCONTINUED) == 0 {
+        errno::set(22);
+        return -1;
+    }
+    let mut options = options;
+    let mut nonblocking = false;
+    let sel = match idtype {
+        P_ALL => Sel::Any,
+        P_PID => Sel::Pid(id as c_int),
+        P_PGID => {
+            errno::set(22); // (no process groups until SGN7)
+            return -1;
+        }
+        P_PIDFD => match crate::fdkinds::pidfd_of(id as c_int) {
+            Ok(p) => {
+                if p.nonblock {
+                    // (`PIDFD_NONBLOCK`: the wait does not block, and with nothing to report is `EAGAIN` unless the caller asked for `WNOHANG` itself)
+                    nonblocking = options & WNOHANG == 0;
+                    options |= WNOHANG;
+                }
+                if p.koid != 0 {
+                    Sel::Koid(p.koid)
+                } else {
+                    Sel::Pid(p.pid)
+                }
+            }
+            Err(e) => {
+                errno::set(e);
                 return -1;
             }
-            Look::Wait if options & WNOHANG != 0 => return 0,
-            Look::Wait => {}
-        }
-        // (a continue someone else makes raises the child's RESUMED signal, which the port tells of: the wait has no deadline, NR13)
-        if let crate::sig::Wait::Interrupted = crate::sig::wait_change(seen, u64::MAX, true) {
-            // (the signal may be the news of this child's end: it is then reported, as the call's answer comes first)
-            if let Look::Found(p, st) = look(pid, options) {
-                return give(p, st);
-            }
-            errno::set(4); // EINTR
+        },
+        _ => {
+            errno::set(22);
             return -1;
+        }
+    };
+    if !info.is_null() {
+        core::ptr::write_bytes(info, 0, SIGINFO_BYTES);
+    }
+    match wait_for(Ask {
+        sel,
+        options,
+        exited: options & WEXITED != 0,
+        nowait: options & WNOWAIT != 0,
+    }) {
+        Ok(Some((pid, st))) => {
+            if !info.is_null() {
+                let (code, status) = if st == 0xffff {
+                    (CLD_CONTINUED, SIGCONT as c_int)
+                } else if st & 0xff == 0x7f {
+                    (CLD_STOPPED, (st >> 8) & 0xff)
+                } else if st & 0x7f == 0 {
+                    (CLD_EXITED, (st >> 8) & 0xff)
+                } else {
+                    (CLD_KILLED, st & 0x7f)
+                };
+                // SAFETY: the caller's `siginfo_t` (128 bytes): `si_signo`, `si_errno`, `si_code`, then `si_pid`, `si_uid` and `si_status` where the union of the SIGCHLD fields starts.
+                (info as *mut i32).write(SIGCHLD);
+                (info.add(8) as *mut i32).write(i32::from(code));
+                (info.add(16) as *mut i32).write(pid);
+                (info.add(20) as *mut u32).write(crate::compat::getuid());
+                (info.add(24) as *mut i32).write(status);
+            }
+            crate::sig::deliver();
+            0
+        }
+        Ok(None) if nonblocking => {
+            errno::set(11); // EAGAIN
+            -1
+        }
+        Ok(None) => 0,
+        Err(e) => {
+            errno::set(e);
+            -1
+        }
+    }
+}
+
+/// `sizeof(siginfo_t)`.
+const SIGINFO_BYTES: usize = 128;
+
+// ---- pidfd (DSC5) ----
+
+/// What a `pidfd` is made of: the process handle (a duplicate, 0 if the child was over and its handle gone when it was made), the pid and the koid.
+pub struct PidRef {
+    pub handle: u64,
+    pub pid: c_int,
+    pub koid: u64,
+}
+
+/// `pidfd_open(pid)`: the child of this process with that pid. `ESRCH` for any other: until the process server can give a handle to a process that is not a child (SGN7), there is none to hold.
+pub fn pid_open(pid: c_int) -> Result<PidRef, c_int> {
+    if pid <= 0 {
+        return Err(22);
+    }
+    let g = CHILDREN.lock();
+    let Some(c) = g.of(pid).and_then(|s| g.all.get(&s)) else {
+        return Err(3); // ESRCH
+    };
+    if c.h == 0 {
+        // (over, and its handle was let go when its end was heard of: the pidfd is ready, and holds nothing)
+        return Ok(PidRef {
+            handle: 0,
+            pid: c.pid,
+            koid: c.koid,
+        });
+    }
+    let d = sys::handle_duplicate(c.h, Rights::SAME.0);
+    if d.status != 0 {
+        return Err(
+            if d.status == rt::abi::status::Status::AccessDenied.code() {
+                1
+            } else {
+                12
+            },
+        );
+    }
+    Ok(PidRef {
+        handle: d.a1 as u64,
+        pid: c.pid,
+        koid: c.koid,
+    })
+}
+
+/// `pidfd_send_signal`: a signal to the process a pidfd names. A child of this process is signalled as `kill` does it (the one the pidfd's koid names, whatever pid another child may have); one
+/// that is not (a pidfd a parent passed on) is killed by its handle for SIGKILL and asked of the shell for the others; one that is over, and not a child waiting for its parent, is `ESRCH`.
+pub fn pid_signal(p: &PidRef, sig: c_int) -> c_int {
+    let child = p.koid != 0 && CHILDREN.lock().by_koid.contains_key(&p.koid);
+    if child {
+        return kill_pid(p.pid, sig);
+    }
+    let over = p.handle == 0 || sys::object_signals(p.handle).a1 as u32 & signals::TERMINATED != 0;
+    if over {
+        errno::set(3);
+        return -1;
+    }
+    if !(0..=64).contains(&sig) {
+        errno::set(22);
+        return -1;
+    }
+    if sig == 0 {
+        return 0;
+    }
+    if sig == 9 {
+        sys::process_kill(p.handle, -1);
+        return 0;
+    }
+    match signal_via_shell(p.pid, sig) {
+        Ok(()) => 0,
+        Err(e) => {
+            errno::set(e);
+            -1
         }
     }
 }

@@ -1,0 +1,58 @@
+ok: memfd_create
+ok: MFD_CLOEXEC sets the close-on-exec bit
+ok: a memfd that allows sealing starts with no seal
+ok: it is a regular file of size 0
+ok: without MFD_CLOEXEC the bit is clear
+ok: a memfd that does not allow sealing starts with F_SEAL_SEAL
+ok: and takes no seal: EPERM
+ok: an unknown flag is EINVAL
+ok: a name of 249 bytes is accepted
+ok: a name of 250 bytes is EINVAL
+ok: write moves the offset
+ok: and the size
+ok: read gives it back
+ok: pwrite and pread leave the offset
+ok: a dup shares the offset
+ok: SEEK_END is the size
+ok: a write past the end grows it
+ok: with zeros between
+ok: ftruncate shrinks it
+ok: and grows it
+ok: what was cut reads as zeros and the rest is there
+ok: a negative size is EINVAL
+ok: a read at the end is 0
+ok: a memfd of two pages
+ok: mmap(MAP_SHARED)
+ok: a store through the mapping is read from the descriptor
+ok: and a write is seen through it
+ok: mmap(MAP_PRIVATE) sees the memfd
+ok: a store through the private mapping stays in it
+ok: munmap
+ok: a memfd to seal
+ok: an unknown seal is EINVAL
+ok: F_SEAL_SHRINK
+ok: a shrink is EPERM
+ok: a growth is not
+ok: a size that is the same is not a change
+ok: F_SEAL_GROW adds to it
+ok: a growth is EPERM
+ok: so is a write past the end
+ok: a write inside is not
+ok: a writable shared mapping
+ok: F_SEAL_WRITE with it mapped is EBUSY
+ok: and adds nothing
+ok: F_SEAL_WRITE once it is not
+ok: the three seals
+ok: pwrite is EPERM
+ok: write is EPERM
+ok: ftruncate to the same size is not a write
+ok: a writable shared mapping is EPERM
+ok: a read-only shared mapping is not
+ok: nor is a private writable one
+ok: which changes nothing the memfd holds
+ok: a dup has the same seals
+ok: F_SEAL_SEAL
+ok: after which every F_ADD_SEALS is EPERM
+ok: F_GET_SEALS of a pipe is EINVAL
+ok: F_ADD_SEALS of a pipe is EINVAL
+memfd run: 0 failures

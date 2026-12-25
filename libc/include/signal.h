@@ -58,9 +58,18 @@ int si_code;
 int _pad;
 int si_pid;
 unsigned si_uid;
+union {
 void *si_value;
+int si_status; /* SIGCHLD: the exit status, or the signal */
+};
 char _rest[96];
 } siginfo_t;
+#define CLD_EXITED 1
+#define CLD_KILLED 2
+#define CLD_DUMPED 3
+#define CLD_TRAPPED 4
+#define CLD_STOPPED 5
+#define CLD_CONTINUED 6
 struct sigaction {
     union {
     sighandler_t sa_handler;

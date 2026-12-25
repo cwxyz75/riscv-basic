@@ -956,13 +956,24 @@ fn map_file(
             }
             fvoff = at_file;
         } else if pf & 2 != 0 {
-            let c = rt::sys::file_copy(
-                h.0,
-                at_file,
-                avail as u64,
-                0,
-                rt::abi::file_copy_flags::WRITABLE,
-            );
+            // (a memfd is a plain VMO, so its private copy is a child of it, not a File's copy)
+            let c = if src.memfd {
+                rt::sys::vmo_create_child(
+                    h.0,
+                    at_file,
+                    avail as u64,
+                    0,
+                    rt::abi::child_flags::PRIVATE | rt::abi::child_flags::WRITABLE,
+                )
+            } else {
+                rt::sys::file_copy(
+                    h.0,
+                    at_file,
+                    avail as u64,
+                    0,
+                    rt::abi::file_copy_flags::WRITABLE,
+                )
+            };
             if c.status != 0 {
                 return Err(mem_errno(c.status));
             }
@@ -977,18 +988,29 @@ fn map_file(
             )?;
         } else {
             use rt::abi::rights::Rights;
-            let d = rt::sys::handle_duplicate(
-                h.0,
-                Rights::READ.0
-                    | rt::abi::rights::VmoRights::MAP.bits()
-                    | Rights::DUPLICATE.0
-                    | Rights::INSPECT.0,
-            );
-            if d.status != 0 {
-                return Err(mem_errno(d.status));
-            }
-            keep = Own(d.a1 as u64);
-            let c = rt::sys::file_copy(keep.0, at_file, avail as u64, 0, 0);
+            let c = if src.memfd {
+                // (no `keep`: a memfd's private mapping cannot be raised to write access by `mprotect`, which copies a File)
+                rt::sys::vmo_create_child(
+                    h.0,
+                    at_file,
+                    avail as u64,
+                    0,
+                    rt::abi::child_flags::PRIVATE,
+                )
+            } else {
+                let d = rt::sys::handle_duplicate(
+                    h.0,
+                    Rights::READ.0
+                        | rt::abi::rights::VmoRights::MAP.bits()
+                        | Rights::DUPLICATE.0
+                        | Rights::INSPECT.0,
+                );
+                if d.status != 0 {
+                    return Err(mem_errno(d.status));
+                }
+                keep = Own(d.a1 as u64);
+                rt::sys::file_copy(keep.0, at_file, avail as u64, 0, 0)
+            };
             if c.status != 0 {
                 return Err(mem_errno(c.status));
             }
@@ -1031,7 +1053,15 @@ fn map_file(
     };
     // (STR21: a File is mapped only by a caller that asks for a mapping whose touch may wait for the file's server; `mmap` of a file is that, whatever backs the file, so that a program does not work on `/tmp` and fail on the disk)
     let pf_file = pf | rt::abi::map_flags::MAY_WAIT;
-    let errno = |st| file_errno(st, pf, shared, src.writable);
+    let errno = |st| {
+        // (a writable shared mapping of a memfd sealed against writes is `EPERM`, as Linux's)
+        if src.memfd
+            && rt::abi::status::Status::from_code(st) == Some(rt::abi::status::Status::AccessDenied)
+        {
+            return 1;
+        }
+        file_errno(st, pf, shared, src.writable)
+    };
     // MAP_FIXED over a range that reaches past the file: the file's part replaces first and the placeholder after it, each step atomic, so that
     // no stretch of what was there is ever left as the placeholder while the file's part is refused
     if fixed && avail > 0 && avail < size {

@@ -195,9 +195,34 @@ pub struct File {
     pos: Mutex<u64>,
     /// The stream its server gave (STR9), 0 for none: the description's offset and its append mode are the stream's, and `pos` and `append` are not used.
     pub(crate) stream: u64,
+    /// A **memfd** (DSC5): the resizable VMO the stream was made over, 0 for any other file. A memfd has no server (`ch` is 0): its size, seals and mapping are the VMO's, its
+    /// bytes and offset the stream's.
+    pub(crate) vmo: u64,
 }
 
 impl File {
+    /// A memfd over `vmo`, whose stream is `stream` (`crate::fdkinds::memfd_create`, and what a bundle gives).
+    pub(crate) fn memfd(vmo: u64, stream: u64) -> File {
+        File {
+            ch: 0,
+            path: None,
+            readable: true,
+            writable: true,
+            append: AtomicBool::new(false),
+            pos: Mutex::new(0),
+            stream,
+            vmo,
+        }
+    }
+
+    /// A kernel status of a write on this file, as a status `errno_of` knows: a memfd sealed against the write is `EPERM`, as on Linux (a file's own refusal is `EACCES`).
+    fn write_err(&self, status: i32) -> i32 {
+        if self.vmo != 0 && status == Status::AccessDenied.code() {
+            return EPERM_STATUS;
+        }
+        stream_err(status)
+    }
+
     pub(crate) fn new(
         ch: u64,
         path: Option<pathres::Comps>,
@@ -215,11 +240,12 @@ impl File {
             append: AtomicBool::new(append),
             pos: Mutex::new(off),
             stream,
+            vmo: 0,
         }
     }
 
     /// The stream's state, or the status.
-    fn stream_info(&self) -> Result<rt::abi::info::StreamInfo, i32> {
+    pub(crate) fn stream_info(&self) -> Result<rt::abi::info::StreamInfo, i32> {
         let mut buf = [0u8; rt::abi::info::StreamInfo::BYTES];
         let r = rt::sys::object_get_info(self.stream, rt::abi::info::STREAM, &mut buf);
         if r.status != 0 {
@@ -287,7 +313,7 @@ impl File {
                     }
                 }
                 return if done == 0 {
-                    Err(stream_err(r.status))
+                    Err(self.write_err(r.status))
                 } else {
                     Ok(done)
                 };
@@ -381,7 +407,12 @@ impl Drop for File {
         if self.stream != 0 {
             rt::sys::handle_close(self.stream);
         }
-        rt::sys::handle_close(self.ch);
+        if self.vmo != 0 {
+            rt::sys::handle_close(self.vmo);
+        }
+        if self.ch != 0 {
+            rt::sys::handle_close(self.ch);
+        }
     }
 }
 
@@ -743,6 +774,7 @@ pub(crate) fn errno_of(status: i32) -> c_int {
         ps::LOCK_BUSY => 11, // EAGAIN: a lock another process holds
         ps::LOCK_LIMIT => 37, // ENOLCK: the process holds or waits for as many locks as one may
         -3 => 13,           // EACCES
+        EPERM_STATUS => 1,  // EPERM: a write on a memfd sealed against it
         -19 => 28,          // ENOSPC: NoSpace, a stream write that a full volume refused (STR10)
         -20 => 105, // ENOBUFS: Budget, a write the server's own budget of unwritten data refused (STR10)
         -9 => 27,   // EFBIG: TOO_BIG, a stream write past the largest size a file may have
@@ -751,6 +783,9 @@ pub(crate) fn errno_of(status: i32) -> c_int {
         _ => 5,     // EIO
     }
 }
+
+/// The status [`File::write_err`] makes of a refusal that is `EPERM` (not one a kernel call answers).
+const EPERM_STATUS: i32 = -100_001;
 
 /// A kernel status of a stream call, as a status `errno_of` knows: `InvalidArgs` (a seek before the start, past the limit) is the protocol's `BAD_REQUEST`, so `EINVAL`.
 fn stream_err(status: i32) -> i32 {
@@ -1490,7 +1525,7 @@ pub(crate) fn writev_file<'a>(
                     }
                 }
                 if done == 0 {
-                    return Some(fail(stream_err(r.status)) as isize);
+                    return Some(fail(f.write_err(r.status)) as isize);
                 }
                 break;
             }
@@ -1681,6 +1716,15 @@ pub extern "C" fn ftruncate(fd: c_int, len: c_long) -> c_int {
         errno::set(22);
         return -1;
     }
+    if f.vmo != 0 {
+        return match crate::fdkinds::memfd_truncate(&f, len as u64) {
+            Ok(()) => 0,
+            Err(e) => {
+                errno::set(e);
+                -1
+            }
+        };
+    }
     match conn(f.ch).set_size(len as u64) {
         Ok(()) => 0,
         Err(e) => fail(e),
@@ -1692,6 +1736,7 @@ pub extern "C" fn ftruncate(fd: c_int, len: c_long) -> c_int {
 #[no_mangle]
 pub extern "C" fn fsync(fd: c_int) -> c_int {
     match lookup(fd) {
+        Some(Entry::File(f)) if f.vmo != 0 => 0, // (a memfd has nothing to commit)
         Some(Entry::File(f)) => match conn(f.ch).sync() {
             Ok(()) => 0,
             Err(e) => fail(e),
@@ -2054,6 +2099,23 @@ pub extern "C" fn fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
             }
         };
     }
+    // F_ADD_SEALS and F_GET_SEALS (DSC5): a memfd's, and `EINVAL` for any other description
+    if cmd == 1033 || cmd == 1034 {
+        let r = match lookup(fd) {
+            Some(Entry::File(f)) if f.vmo != 0 => {
+                crate::fdkinds::memfd_seals(&f, cmd, arg as c_int)
+            }
+            Some(_) => Err(22),
+            None => Err(9),
+        };
+        return match r {
+            Ok(v) => v,
+            Err(e) => {
+                errno::set(e);
+                -1
+            }
+        };
+    }
     match lookup(fd) {
         Some(Entry::Socket(s)) => crate::socket::sock_fcntl(&s, cmd, arg as c_int),
         Some(Entry::Stream(s)) => stream_fcntl(&s, cmd, arg as c_int),
@@ -2383,6 +2445,8 @@ pub struct MapSource {
     /// the mapping keeps and `msync(MS_SYNC)` asks the server through to write the pages stored through the mapping back (T317); 0 otherwise. The
     /// handle is the caller's.
     pub sync: u64,
+    /// A memfd (DSC5): the VMO is a plain one, so a private mapping is a copy-on-write child of it and a refusal to map it writable is `EPERM`.
+    pub memfd: bool,
 }
 
 /// The VMO behind descriptor `fd`, or the `errno` of `mmap`: `EBADF`; `EACCES` for a descriptor not open for reading; `ENODEV` for one that is
@@ -2397,6 +2461,9 @@ pub fn map_source(fd: c_int, shared: bool) -> Result<MapSource, c_int> {
         return Err(13);
     }
     let writable = f.writable && !f.appends();
+    if f.vmo != 0 {
+        return crate::fdkinds::memfd_map_source(&f, writable);
+    }
     match conn(f.ch).get_vmo() {
         Ok((vmo, off, len)) => {
             let mut sync = 0;
@@ -2417,6 +2484,7 @@ pub fn map_source(fd: c_int, shared: bool) -> Result<MapSource, c_int> {
                 len,
                 writable,
                 sync,
+                memfd: false,
             })
         }
         Err(s) if s == ps::BAD_REQUEST => Err(19),
@@ -2424,9 +2492,30 @@ pub fn map_source(fd: c_int, shared: bool) -> Result<MapSource, c_int> {
     }
 }
 
+/// `fstat` of a memfd (DSC5): a regular file of its content size, mode 0777 as Linux's, numbered by its VMO.
+unsafe fn memfd_stat(f: &File, out: *mut Stat) -> c_int {
+    let size = match f.stream_info() {
+        Ok(i) => i.content_size,
+        Err(e) => return fail(e),
+    };
+    let info = proto::file::StatInfo {
+        kind: 1,
+        size,
+        mtime: 0,
+        mode: 0o777,
+        uid: proto::file::ABSENT,
+        gid: proto::file::ABSENT,
+        ino: rt::sys::koids(f.vmo).a1 as u64,
+        dev: 0,
+    };
+    fill_stat(out, &info, 0, &[]);
+    0
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn fstat(fd: c_int, out: *mut Stat) -> c_int {
     match lookup(fd) {
+        Some(Entry::File(f)) if f.vmo != 0 => memfd_stat(&f, out),
         Some(Entry::File(f)) => match conn(f.ch).fstat() {
             Ok(mut s) => {
                 if f.stream != 0 {
@@ -2555,6 +2644,7 @@ pub(crate) fn chown_b(p: &[u8], uid: c_int, gid: c_int) -> c_int {
 #[no_mangle]
 pub extern "C" fn fchmod(fd: c_int, mode: u32) -> c_int {
     match lookup(fd) {
+        Some(Entry::File(f)) if f.vmo != 0 => 0, // (a memfd keeps no mode of its own)
         Some(Entry::File(f)) => match conn(f.ch).attr_set(
             2,
             proto::file::ATTR_POSIX_MODE,
@@ -2573,6 +2663,7 @@ pub extern "C" fn fchmod(fd: c_int, mode: u32) -> c_int {
 #[no_mangle]
 pub extern "C" fn fchown(fd: c_int, uid: c_int, gid: c_int) -> c_int {
     match lookup(fd) {
+        Some(Entry::File(f)) if f.vmo != 0 => 0,
         Some(Entry::File(f)) => {
             let mut c = conn(f.ch);
             for (v, name) in [

@@ -63037,6 +63037,18 @@ fn ctest_case_with(
     ipc_bytes: Option<u64>,
     spawns: bool,
 ) -> Result<i64, Detail> {
+    ctest_case_bundle(args, extra_pages, ipc_bytes, spawns, None)
+}
+
+/// [`ctest_case_with`], and a descriptor bundle (DSC2) for the program to start with: the end of a channel [`bundle_channel`] made, whose handles are the program's from then on (the
+/// role `Descriptors`, as a shell passes one on).
+fn ctest_case_bundle(
+    args: &[&[u8]],
+    extra_pages: u64,
+    ipc_bytes: Option<u64>,
+    spawns: bool,
+    bundle: Option<u64>,
+) -> Result<i64, Detail> {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
     let image = rt::spawn::ImageRef {
@@ -63067,21 +63079,23 @@ fn ctest_case_with(
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
         .map_err(|e| msg_e(e, line!()))?;
     let (spawn_mine, spawn_theirs) = channel()?;
-    let roles: &[(Role, u32)] = if spawns {
-        &[(Role::ServiceSpawn, 3)]
-    } else {
-        &[]
-    };
-    let s = Startup::with(args, &[], &[(b"/", 0), (b".", 1), (b"/tmp", 2)], roles).unwrap();
+    let mut give = vec![slash.ch, dot.ch, tmp.ch];
+    let mut roles: Vec<(Role, u32)> = Vec::new();
+    if spawns {
+        roles.push((Role::ServiceSpawn, give.len() as u32));
+        give.push(spawn_theirs);
+    }
+    if let Some(b) = bundle {
+        roles.push((Role::Descriptors, give.len() as u32));
+        give.push(b);
+    }
+    let s = Startup::with(args, &[], &[(b"/", 0), (b".", 1), (b"/tmp", 2)], &roles).unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-    let give = [slash.ch, dot.ch, tmp.ch, spawn_theirs];
-    let p = image
-        .spawn_in(&bytes, &give[..if spawns { 4 } else { 3 }], j)
-        .map_err(|e| {
-            let mut d = Detail::new();
-            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
-            d
-        })?;
+    let p = image.spawn_in(&bytes, &give, j).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+        d
+    })?;
     if !spawns {
         sys::handle_close(spawn_theirs);
     }
@@ -63249,6 +63263,107 @@ fn a_failed_exec_keeps_every_descriptor() -> Outcome {
         true,
     )?;
     ensure_eq!(code, 0, "ctest cloexec failed exits 0 (see cloexec.c)");
+    Ok(())
+}
+
+/// DSC5: `ctest pidfd run` (`libc/tests/c/pidfd.c`): `pidfd_open` of a child (close-on-exec, readable when the child has ended, still readable when it is reaped), `waitid` with P_PID, P_ALL and
+/// P_PIDFD, `WNOWAIT`, `WNOHANG`, `WSTOPPED` and `WCONTINUED`, a signal through the pidfd, `PIDFD_NONBLOCK`, the same through `syscall()`, and the refusals. The transcript is a Linux host's
+/// (`pidfd.expected`, `scripts/posix_tests.py --pidfd-c`).
+fn a_c_program_uses_pidfd_and_waitid_as_linux_does() -> Outcome {
+    const WANT: &str = include_str!("../../../libc/tests/c/pidfd.expected");
+    children_run(&[b"ctest", b"pidfd", b"run"], u64::MAX, WANT, 0)
+}
+
+/// DSC5: a pidfd in an epoll set hears the end of its child: not readable while the child runs, readable at its end (the registration's data comes back), level-triggered while the child
+/// waits to be reaped, and still readable after the reap (`ctest pidfd epoll`; the exit status names the step that failed: 14 the set was ready too soon, 16 it heard nothing).
+fn an_epoll_set_hears_a_child_end_through_its_pidfd() -> Outcome {
+    let code = ctest_case_in(&[b"ctest", b"pidfd", b"epoll"], u64::MAX, None)?;
+    ensure_eq!(code, 0, "ctest pidfd epoll exits 0 (see pidfd.c)");
+    Ok(())
+}
+
+/// DSC5: a pidfd crosses the bundle (`ctest pidfd spawn`): the started program holds its parent's pidfd of a child that is not its own, sees it not ready while the child waits and ready when the
+/// child has ended, signals it with signal 0, and gets `ECHILD` from `waitid(P_PIDFD)`; the parent's own `waitid` still finds the child and reaps it afterwards.
+fn a_pidfd_passed_to_a_started_program_works_there() -> Outcome {
+    started_run(
+        &[b"ctest", b"pidfd", b"spawn"],
+        u64::MAX,
+        "",
+        1,
+        b"bin/ctest",
+    )
+}
+
+/// DSC5: `ctest memfd run` (`libc/tests/c/memfd.c`): `memfd_create` and its flags, reading, writing and `ftruncate`, shared and private mappings, the four seals and what each refuses (`EPERM`, and
+/// `EBUSY` for `F_SEAL_WRITE` with a writable shared mapping alive). The transcript is a Linux host's (`memfd.expected`, `scripts/posix_tests.py --memfd-c`).
+fn a_c_program_uses_memfd_and_its_seals_as_linux_does() -> Outcome {
+    const WANT: &str = include_str!("../../../libc/tests/c/memfd.expected");
+    children_run(&[b"ctest", b"memfd", b"run"], u64::MAX, WANT, 0)
+}
+
+/// DSC5: a memfd sealed against change and passed to a started program binds both: the parent keeps a handle that could write, and its write, its truncate and its shared writable mapping are
+/// `EPERM`; the child's are too, and it reads the bytes that were sealed (`ctest memfd sealed`: 11 to 18 the parent's steps, 20 and up the child's, plus 20).
+fn a_sealed_memfd_passed_to_a_child_cannot_be_changed_by_the_parent() -> Outcome {
+    started_run(
+        &[b"ctest", b"memfd", b"sealed"],
+        u64::MAX,
+        "",
+        1,
+        b"bin/ctest",
+    )
+}
+
+/// DSC5, OD454: a memfd whose memory another job maps is not shrunk under it. The suite makes the memory (a resizable VMO of three pages of a pattern, charged to the suite's own job, with a
+/// stream) and hands it to `ctest memfd busy` as descriptor 3 in a bundle: the program, in a job of its own, maps it, and its `ftruncate` to one page is `EBUSY` with every byte still there, through the
+/// mapping and through `pread`; a growth is not refused, what nobody maps can be cut, and once it is unmapped the shrink works (the program checks each, 2 to 12 name the step). Linux cuts a memfd that is not
+/// sealed (`libc/include/sys/mman.h` says so). The suite then reads the first page, which is all that is left, from the memory it kept a handle of.
+fn a_memfd_mapped_by_another_job_is_not_shrunk() -> Outcome {
+    const PAGE: usize = 4096;
+    let v = sys::vmo_create_bytes(3 * PAGE as u64, 0, rt::abi::vmo_flags::RESIZABLE);
+    ensure_eq!(v.status, 0, "the memory of the memfd");
+    let vmo = v.a1 as u64;
+    let pattern: Vec<u8> = (0..3 * PAGE).map(|i| ((i * 7 + 1) & 0xff) as u8).collect();
+    ensure_eq!(
+        sys::vmo_write_all(vmo, 0, &pattern),
+        0,
+        "the pattern is written"
+    );
+    let s = sys::stream_create(vmo, rt::abi::stream::READ | rt::abi::stream::WRITE, 0, 0);
+    ensure_eq!(s.status, 0, "the memfd's stream");
+    let given = sys::handle_duplicate(vmo, rt::abi::rights::Rights::SAME.0);
+    ensure_eq!(given.status, 0, "a handle of the memory for the program");
+    let mut w = fdbundle::Writer::new();
+    w.description(
+        0,
+        &[3],
+        &fdbundle::Body::Memfd,
+        &[given.a1 as u64, s.a1 as u64],
+    )
+    .map_err(|_| msg_at(line!()))?;
+    let b = bundle_channel(w)?;
+    let code = ctest_case_bundle(
+        &[b"ctest", b"memfd", b"busy"],
+        u64::MAX,
+        None,
+        false,
+        Some(b),
+    )?;
+    ensure_eq!(
+        code,
+        0,
+        "ctest memfd busy exits 0 (2: the size, 3: the mapping, 4: the shrink was not EBUSY, 5: it changed the size, 6 and 9: a byte changed, 7 and 8: a growth or a cut of what nobody maps, 10 and 11: after the unmap)"
+    );
+    let mut first = vec![0u8; PAGE];
+    ensure_eq!(
+        sys::vmo_read_all(vmo, 0, &mut first),
+        0,
+        "the first page is read"
+    );
+    ensure!(
+        first[..] == pattern[..PAGE],
+        "the page that is left is the pattern"
+    );
+    sys::handle_close(vmo);
     Ok(())
 }
 
@@ -72515,6 +72630,30 @@ pub fn app_main() -> i32 {
         (
             "a_started_program_uses_every_descriptor_it_inherits",
             a_started_program_uses_every_descriptor_it_inherits,
+        ),
+        (
+            "a_c_program_uses_pidfd_and_waitid_as_linux_does",
+            a_c_program_uses_pidfd_and_waitid_as_linux_does,
+        ),
+        (
+            "an_epoll_set_hears_a_child_end_through_its_pidfd",
+            an_epoll_set_hears_a_child_end_through_its_pidfd,
+        ),
+        (
+            "a_pidfd_passed_to_a_started_program_works_there",
+            a_pidfd_passed_to_a_started_program_works_there,
+        ),
+        (
+            "a_c_program_uses_memfd_and_its_seals_as_linux_does",
+            a_c_program_uses_memfd_and_its_seals_as_linux_does,
+        ),
+        (
+            "a_sealed_memfd_passed_to_a_child_cannot_be_changed_by_the_parent",
+            a_sealed_memfd_passed_to_a_child_cannot_be_changed_by_the_parent,
+        ),
+        (
+            "a_memfd_mapped_by_another_job_is_not_shrunk",
+            a_memfd_mapped_by_another_job_is_not_shrunk,
         ),
         (
             "a_launcher_never_reads_a_bundle",
