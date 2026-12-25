@@ -1050,7 +1050,7 @@ fn socket_in_a_job(w: &mut World, extra: u64) -> (u64, u64) {
         .set_limits(
             job,
             Limits {
-                kernel_bytes: used + extra * 4096,
+                kernel_bytes: used + extra * abi::limits::SOCKET_PAGE_COST,
                 ..Limits::UNLIMITED
             },
         )

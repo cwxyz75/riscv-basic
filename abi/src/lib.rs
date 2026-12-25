@@ -1495,6 +1495,8 @@ pub mod limits {
     pub const SOCKET_PAGE: usize = 4096;
     /// The most bytes an all-or-nothing `socket_write` (`socket_write_flags::ATOMIC`) takes, and the most that is written without interleaving with another writer's (POSIX `PIPE_BUF`, IPK2).
     pub const PIPE_BUF: usize = 4096;
+    /// What one page of a socket end costs its maker in kernel bytes (IPK2): the block's 4,096 bytes and the page's share of the end's queue map. `kcore::sockbuf::PAGE_COST` is the figure the kernel charges, held equal by `kcore/tests/sockbuf_model.rs`.
+    pub const SOCKET_PAGE_COST: u64 = 4364;
     /// The most pages one `vmo_create_physical` may cover (KW1, AC7: the VMO's page index is built in the call, a page at a time): 64 MiB, more than
     /// any device window the system drives maps at once. A larger range is TOO_BIG.
     pub const MAX_PHYSICAL_PAGES: u64 = 16384;

@@ -47,7 +47,7 @@ fn write(b: &mut SockBuf, data: &[u8]) -> usize {
 }
 
 fn read(b: &mut SockBuf, max: usize) -> usize {
-    let mut claim = Claim::new().unwrap();
+    let mut claim = Claim::new();
     let n = b.claim(max, &mut claim).unwrap();
     let got = n.min(max);
     let d = b.commit(&mut claim, got);
