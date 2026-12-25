@@ -3436,6 +3436,35 @@ fn lock_path_stat(which: u64) -> u64 {
     }
 }
 
+/// The part of the suite the kernel line asks for (`shard=`; `debug_stat` 13), apart so that `wake_stat`'s frame stays small.
+#[inline(never)]
+fn shard_arg() -> u64 {
+    if crate::dtb::boot_arg_present("shard=a") {
+        1
+    } else if crate::dtb::boot_arg_present("shard=b") {
+        2
+    } else if crate::dtb::boot_arg_present("shard=c") {
+        7
+    } else if crate::dtb::boot_arg_present("shard=d") {
+        8
+    } else if crate::dtb::boot_arg_present("shard=f") {
+        9
+    } else if crate::dtb::boot_arg_present("shard=x") {
+        5 // (the exhaustion boot, T255: the suite runs its one test that fills the machine's commit)
+    } else if crate::dtb::boot_arg_present("shard=e") {
+        6 // (the end-of-range counter boot, T261 A5: the suite runs its one test that drives the counters to their ends)
+    } else if crate::dtb::boot_arg_present("shard=k") {
+        // 3: the kernel-only boot; 4: the same without the tests marked `slow` (`kfast`)
+        if crate::dtb::boot_arg_present("kfast") {
+            4
+        } else {
+            3
+        }
+    } else {
+        0
+    }
+}
+
 /// The slice of the run the kernel line asks for (`kslice=<i>/<n>`; `debug_stat` 440), apart so that `wake_stat`'s frame stays small.
 #[inline(never)]
 fn kslice_arg() -> u64 {
@@ -3523,31 +3552,8 @@ pub fn wake_stat(which: u64) -> u64 {
         // Budgets): `n << 8 | i`, 0 for a boot that runs every slice (`n` is at least 2 and at most 255, `i` below it; anything else reads as 0, and the harness refuses it)
         440 => kslice_arg(),
         // 13: which part of the suite the kernel line asks for: 0 all of it, 1 `shard=a` (the larger part), 2
-        // `shard=b` (the network tests and the heaviest stress tests; the list is in the suite), 3 `shard=k` (the kernel-only boot: the Kernel tests, `init/ktests.txt`), 5 `shard=x` (the exhaustion boot, T255: one test), 6 `shard=e` (the end-of-range counter boot, T261 A5: one test), 7 `shard=c` (the slowest tests of what was `a`; the list is in the suite); CI runs a, b and c as parallel jobs (TESTING.md, OD121, Budgets)
-        13 => {
-            if crate::dtb::boot_arg_present("shard=a") {
-                1
-            } else if crate::dtb::boot_arg_present("shard=b") {
-                2
-            } else if crate::dtb::boot_arg_present("shard=c") {
-                7
-            } else if crate::dtb::boot_arg_present("shard=d") {
-                8
-            } else if crate::dtb::boot_arg_present("shard=x") {
-                5 // (the exhaustion boot, T255: the suite runs its one test that fills the machine's commit)
-            } else if crate::dtb::boot_arg_present("shard=e") {
-                6 // (the end-of-range counter boot, T261 A5: the suite runs its one test that drives the counters to their ends)
-            } else if crate::dtb::boot_arg_present("shard=k") {
-                // 3: the kernel-only boot; 4: the same without the tests marked `slow` (`kfast`)
-                if crate::dtb::boot_arg_present("kfast") {
-                    4
-                } else {
-                    3
-                }
-            } else {
-                0
-            }
-        }
+        // `shard=b` (the network tests and the heaviest stress tests; the list is in the suite), 3 `shard=k` (the kernel-only boot: the Kernel tests, `init/ktests.txt`), 5 `shard=x` (the exhaustion boot, T255: one test), 6 `shard=e` (the end-of-range counter boot, T261 A5: one test), 7 `shard=c` (the slowest tests of what was `a`; the list is in the suite), 8 `shard=d` and 9 `shard=f` (more of them: the lists are in the suite); CI runs a, b, c, d and f as parallel jobs (TESTING.md, OD121, Budgets)
+        13 => shard_arg(),
         // 100 and 101: the lowest byte address of RAM and the address after the highest (from the device tree, PL4); 102 and 103: the
         // frames of RAM the tree describes and the frames the allocator manages; 104: where the kernel image starts
         // 110 and 111: executable pages mapped by faults, and the times the instruction caches were synchronised for them (PL7)
