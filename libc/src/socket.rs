@@ -1072,6 +1072,7 @@ pub fn look(sock: &SockObj, want: i16, edge: bool) -> Result<Look, c_int> {
                 object,
                 mask: sockshim::signals_to_watch(kind, want, local),
             }],
+            marks: None,
         }
     };
     // the channel's notices, unless it is closed (it would be ready for ever)
