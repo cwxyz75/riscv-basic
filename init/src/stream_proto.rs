@@ -1006,8 +1006,7 @@ pub fn a_bad_stream_handle_is_refused() -> Outcome {
 }
 
 /// P7: the budgets. How many sockets a job with 256 objects and 192 KiB of IPC bytes can hold (a measurement with explicit limits), and what
-/// stalled streams cost against it. Numbers for S9-SPEC 6.4; the system-wide 2 MiB budget is only computed, not exhausted
-/// (the suite's other servers share it).
+/// stalled streams cost against it. Numbers for S9-SPEC 6.4.
 pub fn stream_budgets_with_256_objects_and_192_kib() -> Outcome {
     let root = root_job()?;
     // explicit limits: 256 objects, 192 KiB of IPC bytes
@@ -1066,10 +1065,7 @@ pub fn stream_budgets_with_256_objects_and_192_kib() -> Outcome {
         (1..=3).contains(&stalled),
         "{stalled} one-direction-full streams in 192 KiB"
     );
-    println!(
-        "##PROTO p7 full_64k_streams_in_192k={stalled} system_budget_streams={}",
-        rt::abi::limits::MAX_IPC_BYTES / (64 * 1024)
-    );
+    println!("##PROTO p7 full_64k_streams_in_192k={stalled}");
     for h in held.drain(..) {
         sys::handle_close(h);
     }

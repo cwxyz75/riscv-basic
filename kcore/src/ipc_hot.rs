@@ -835,7 +835,6 @@ fn read_commit(
             let Some((cost, caller)) = commit_out(c, src, lent_places(cx.shared, me)) else {
                 return refused(None);
             };
-            cx.shared.meter_sub(cost);
             if let Some(j) = job {
                 jobs.at(|jl| jl.credit(j, Resource::IpcBytes, cost as u64));
             }
@@ -1301,7 +1300,6 @@ impl OnceRead {
         if matches!(self.src, Src::Queue(_)) && v.shared().unlend(self.me) {
             end_of_stream(v, (self.me, self.peer));
         }
-        v.shared().meter_sub(self.cost);
         if let Some(j) = self.job {
             jobs.at(|jl| {
                 jl.credit(j, Resource::IpcBytes, self.cost as u64);
@@ -1463,7 +1461,6 @@ fn once_lost(
     (job, cost): (Option<JobId>, usize),
     jobs: &mut dyn JobsAt,
 ) {
-    v.shared().meter_sub(cost);
     if let Some(j) = job {
         jobs.at(|jl| jl.credit(j, Resource::IpcBytes, cost as u64));
     }
@@ -1627,14 +1624,7 @@ pub fn port_queue(
     jobs: &mut dyn JobsAt,
 ) -> Result<(), HotError> {
     let port_obj = port_hot(v, table, port, Rights::WRITE)?;
-    if !v.shared().meter_try_add(PACKET_COST) {
-        return Err(Status::NoMemory.into());
-    }
-    let r = port_queue_in_view(v, jobs, port_obj, key, payload);
-    if r.is_err() {
-        v.shared().meter_sub(PACKET_COST);
-    }
-    r
+    port_queue_in_view(v, jobs, port_obj, key, payload)
 }
 
 /// The port `port` names (with `need`), and that it has no dead bindings to prune (`Full(Prune)`: pruning frees slots and index entries, the full
@@ -1932,7 +1922,7 @@ fn poll_report(
     Some((PortItem::Signal { key, observed }, undo))
 }
 
-/// The poll's commit: the taken packets' slots freed (one take of `PORTQ`), their charge credited and the meter given back. A port destroyed since
+/// The poll's commit: the taken packets' slots freed (one take of `PORTQ`), their charge credited. A port destroyed since
 /// was credited by its destruction. A frame of its own (KT13).
 #[inline(never)]
 fn poll_commit(v: &mut View<'_, KObj>, port: ObjId, undo: &[Undo], jobs: &mut dyn JobsAt) {
@@ -1958,7 +1948,6 @@ fn poll_commit(v: &mut View<'_, KObj>, port: ObjId, undo: &[Undo], jobs: &mut dy
         .unwrap_or(0);
     if freed > 0 {
         let bytes = freed.saturating_mul(PACKET_COST);
-        v.shared().meter_sub(bytes);
         // (the negative control `fault-port-no-credit`: the charge is not given back)
         if let Some(j) = job.filter(|_| !cfg!(feature = "fault-port-no-credit")) {
             jobs.at(|jl| jl.credit(j, Resource::IpcBytes, bytes as u64));

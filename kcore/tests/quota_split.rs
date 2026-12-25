@@ -125,7 +125,7 @@ fn objects_the_job_limit_is_quota_and_the_object_cap_no_memory() {
     );
     // the machine side: a job with no limit meets the kernel's object cap
     let live = reg.live();
-    reg.set_caps(live + 1, 1 << 20);
+    reg.set_object_cap(live + 1);
     let mut q = Quota::uncharged(&mut jobs);
     ipc::event_create_in(&mut reg, &mut table, &mut q).unwrap();
     assert_eq!(
@@ -153,7 +153,7 @@ fn kernel_bytes_a_job_without_room_is_quota() {
 }
 
 #[test]
-fn ipc_bytes_the_job_limit_is_quota_and_the_system_budget_no_memory() {
+fn ipc_bytes_the_job_limit_is_quota() {
     let mut own_reg = kcore::ipc::KOwned::new();
     let mut reg = own_reg.cx();
     let mut table = HandleTable::new(4000);
@@ -171,18 +171,6 @@ fn ipc_bytes_the_job_limit_is_quota_and_the_system_budget_no_memory() {
         send(&mut reg, &mut table, &mut jobs, 4000),
         Err(Status::Quota),
         "a message the job's queued-data limit cannot hold"
-    );
-    // the machine side: the system-wide budget is spent while the job has room
-    let free_job = job_with(&mut jobs, |_| {});
-    let (c, _d) = {
-        let mut q = Quota::new(&mut jobs, kcore::job::Payer::unpoliced(free_job));
-        ipc::channel_create_in(&mut reg, &mut table, &mut q).unwrap()
-    };
-    reg.set_caps(1 << 20, 1);
-    assert_eq!(
-        ipc::channel_write_in(&mut reg, &mut table, c, b"x", &[], &mut jobs),
-        Err(Status::NoMemory),
-        "the system-wide budget is NO_MEMORY"
     );
 }
 

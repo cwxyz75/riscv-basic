@@ -16,7 +16,7 @@ fn visits() -> u64 {
 fn costs(n: u64) -> (u64, u64, u64) {
     let mut w = world();
     // (the host's registry holds 16,384 objects and a handle table 2^18 handles by default: room for n + 2 requests)
-    w.us.shared.reg.set_caps(1 << 20, 1 << 30);
+    w.us.shared.reg.set_object_cap(1 << 20);
     let pages = n + 4;
     let (vmo, vh) = w.pager_vmo(pages);
     // (the requests are charged to a job of their own, with room for every one)

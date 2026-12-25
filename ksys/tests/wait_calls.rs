@@ -1533,7 +1533,7 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
     );
     // (OD161) nothing was taken either: the reply is in the call's record (held by the read) and charged until the caller has copied it out and
     // committed
-    let charged = |w: &W| w.us.shared.reg.shared().meter();
+    let charged = |w: &W| w.us.shared.reg.queued_bytes_scan();
     let held = charged(&w);
     assert!(held >= 2048, "the reply is still charged: {held}");
     {

@@ -1024,11 +1024,15 @@ fn channel_set_capacity_rows() {
     }
     // (KLIM14: the least is one maximum message with its handles; one under it is INVALID_ARGS)
     w.ok(nr::CHANNEL_SET_CAPACITY, [y, least, 0, 0, 0, 0]);
-    // y's queue now holds `least` of cost: a maximum message and the rest of it, exactly; one more waits
-    let rest =
-        least - (MAX_MSG_BYTES + kcore::ipc::MSG_OVERHEAD) as u64 - kcore::ipc::MSG_OVERHEAD as u64;
+    // y's queue now holds `least` of cost: a maximum message, and then as many empty messages as the rest of it holds (IPK4: the handles' block is charged at the
+    // allocator's size, a block of 8,192); one more waits
+    let rest = least - kcore::ipc::message_cost(MAX_MSG_BYTES, 0) as u64;
+    let empties = rest / kcore::ipc::MSG_OVERHEAD as u64;
+    assert!(empties > 1);
     w.ok(nr::CHANNEL_WRITE, [x, BASE, MAX_MSG_BYTES as u64, 0, 0, 0]);
-    w.ok(nr::CHANNEL_WRITE, [x, BASE, rest, 0, 0, 0]);
+    for _ in 0..empties {
+        w.ok(nr::CHANNEL_WRITE, [x, BASE, 0, 0, 0, 0]);
+    }
     assert_eq!(
         w.err(nr::CHANNEL_WRITE, [x, BASE, 0, 0, 0, 0]),
         Status::ShouldWait

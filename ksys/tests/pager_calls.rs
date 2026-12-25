@@ -489,7 +489,7 @@ fn a_destroyed_pager_fails_every_wait_and_refuses_new_ones() {
 /// How many pager requests (40 bytes each, and the overhead of the message's entries) the user end's queue holds at its default capacity (KLIM6: a capacity in
 /// cost bytes, not a count).
 fn requests_that_fit() -> u64 {
-    (abi::limits::CHANNEL_CAPACITY_DEFAULT / (abi::pager::REQUEST_BYTES + kcore::ipc::MSG_OVERHEAD))
+    (abi::limits::CHANNEL_CAPACITY_DEFAULT / kcore::ipc::message_cost(abi::pager::REQUEST_BYTES, 0))
         as u64
 }
 
@@ -1306,7 +1306,7 @@ impl Env for CountEnv<'_> {
 /// dead one. AVR1 (OD417, KW1): the close lists the pager, and the payer's reap looks at it and its waiters alone.
 fn death_looks(others: usize, waiters: u64) -> (u64, u64) {
     let mut w = world();
-    w.us.shared.reg.set_caps(8 * (others + 16), 1 << 30);
+    w.us.shared.reg.set_object_cap(8 * (others + 16));
     for _ in 0..others {
         pager_create(&mut w.us, &mut w.jobs, 1, [0; 6]).unwrap();
     }

@@ -232,7 +232,7 @@ fn a_creation_fills_the_cap_exactly_and_a_refusal_changes_nothing() {
     let mut own_reg = kcore::ipc::KOwned::new();
     let reg = own_reg.cx();
     let cap = 3;
-    reg.set_caps(cap, 1 << 20);
+    reg.set_object_cap(cap);
     let shared = reg.shared().clone();
     for v in 0..3 {
         shared
@@ -260,7 +260,7 @@ fn a_creation_fills_the_cap_exactly_and_a_refusal_changes_nothing() {
 fn a_promise_lowers_the_lock_free_mark() {
     let mut own_reg = kcore::ipc::KOwned::new();
     let reg = own_reg.cx();
-    reg.set_caps(1, 1 << 20);
+    reg.set_object_cap(1);
     let p = reg.promise().unwrap();
     let shared = reg.shared().clone();
     assert_eq!(

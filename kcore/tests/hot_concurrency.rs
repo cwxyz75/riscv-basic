@@ -911,7 +911,7 @@ fn reply_race_model(interrupt: bool) {
         let got = channel_read(&mut g.cx(), &mut wtable, b, 64, 0).unwrap();
         assert_eq!(got.lent.map(|t| t.id), Some(id));
         let ev = kcore::ipc::event_create(&mut g.cx(), &mut wtable).unwrap();
-        (id, g.cx().meter(), ev, rec)
+        (id, g.cx().queued_bytes_scan(), ev, rec)
     };
     let _ = rec;
     let (s1, s2, s3) = (shared.clone(), shared.clone(), shared.clone());
@@ -1002,7 +1002,11 @@ fn reply_race_model(interrupt: bool) {
         "no wait is registered for the ended call"
     );
     assert_eq!(g.obs_len(), 0, "the caller's wait ended and left its list");
-    assert_eq!(g.meter(), base, "what the reply charged was given back");
+    assert_eq!(
+        g.queued_bytes_scan(),
+        base,
+        "what the reply charged was given back"
+    );
 }
 
 // --- an interrupted call: withdrawn or parked, never both (CALL3) ---
@@ -1035,7 +1039,7 @@ fn withdraw_model(held: bool, unread: kcore::ipc::Unread) {
         g.cx().obs_admit(CALLER_TID).unwrap();
         let rec = g.cx().obs_rec_of(CALLER_TID).unwrap();
         let ev = held.then(|| kcore::ipc::event_create(&mut g.cx(), &mut ctable).unwrap());
-        let base = g.cx().meter();
+        let base = g.cx().queued_bytes_scan();
         let start = kcore::observe::CallStart {
             tid: CALLER_TID,
             call_no: 1,
@@ -1119,7 +1123,7 @@ fn withdraw_model(held: bool, unread: kcore::ipc::Unread) {
                 );
             }
             assert_eq!(
-                g.cx().meter(),
+                g.cx().queued_bytes_scan(),
                 base,
                 "withdrawn: the meter is as before the call"
             );

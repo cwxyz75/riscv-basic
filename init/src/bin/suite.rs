@@ -33544,7 +33544,15 @@ fn port_queue_is_charged_to_the_ports_job() -> Outcome {
     )?
     .a1 as u64;
     let p = ok(sys::port_create_in(j), "a port in that job")?.a1 as u64;
-    let mut posted = 0u64;
+    // (IPK4: a packet is charged at its true size, `PACKET_COST`: the first post shows it)
+    ensure_eq!(
+        st(sys::port_queue(p, 0, [0; 4])),
+        Some(S::Ok),
+        "the first post"
+    );
+    let per = job_use(j, R::IpcBytes)?.0;
+    ensure!((64..=1024).contains(&per), "a packet's charge: {per}");
+    let mut posted = 1u64;
     loop {
         let r = sys::port_queue(p, posted, [posted, 0, 0, 0]);
         if r.status == 0 {
@@ -33557,22 +33565,22 @@ fn port_queue_is_charged_to_the_ports_job() -> Outcome {
     }
     ensure_eq!(
         posted,
-        40 * 1024 / 64,
-        "packets posted before QUOTA (64 bytes each)"
+        40 * 1024 / per,
+        "packets posted before QUOTA (`PACKET_COST` each)"
     );
-    job_is(j, R::IpcBytes, posted * 64)?;
+    job_is(j, R::IpcBytes, posted * per)?;
     ensure_eq!(
         st(sys::port_queue(p, 0, [0; 4])),
         Some(S::Quota),
         "and the refused post changed nothing"
     );
-    job_is(j, R::IpcBytes, posted * 64)?;
+    job_is(j, R::IpcBytes, posted * per)?;
     // taking a packet credits it, and the room is the port's job's again
     let mut buf = [PortPacket::default(); 4];
     let r = sys::port_wait_many(p, &mut buf, 0);
     ensure_eq!((r.status, r.a1), (0, 4), "four taken");
     ensure_eq!(buf[0].key, 0, "oldest first");
-    job_is(j, R::IpcBytes, (posted - 4) * 64)?;
+    job_is(j, R::IpcBytes, (posted - 4) * per)?;
     for k in 0..4 {
         ensure_eq!(
             st(sys::port_queue(p, k, [0; 4])),
@@ -34085,7 +34093,7 @@ fn a_writable_channel_takes_a_maximum_message() -> Outcome {
     let q = sys::channel_record(b).map_err(|r| detail_of("CHANNEL", r))?;
     ensure_eq!(
         (q.queued_messages, q.queued_cost),
-        (4, 3 * max_cost + 100 + overhead),
+        (4, 3 * max_cost + 128 + overhead), // (a block of 100 bytes is charged as the 128-byte class)
         "the queue's account"
     );
     // a thread waits for WRITABLE while the reader frees a maximum message's room
@@ -34138,15 +34146,16 @@ fn a_maximum_message_with_253_handles_follows_writable_at_the_minimum_capacity()
         Some(S::Ok),
         "read it"
     );
-    let least = (MAX_MSG_BYTES + MAX_MSG_HANDLES * 24) as u64 + overhead;
+    // (IPK4: the data block and the block of 253 handle entries, 6,072 bytes, are charged at the allocator's size for them: 65,536 and 8,192)
+    let least = (MAX_MSG_BYTES + 8192) as u64 + overhead;
     ensure_eq!(
         st(sys::channel_set_capacity(b, least)),
         Some(S::Ok),
         "the least capacity"
     );
     let writable = || sys::object_signals(a).a1 as u32 & sig::WRITABLE != 0;
-    // (room of 70,000 is between a maximum message without handles, 66,184, and the least capacity: not WRITABLE, since a write with 253 handles would not fit)
-    let held = (least - 70_000 - overhead) as usize;
+    // (room of 69,632 is between a maximum message without handles, 66,152, and the least capacity: not WRITABLE, since a write with 253 handles would not fit)
+    let held = 4096usize;
     ensure_eq!(
         st(sys::channel_write(
             a,
@@ -34156,9 +34165,9 @@ fn a_maximum_message_with_253_handles_follows_writable_at_the_minimum_capacity()
             0
         )),
         Some(S::Ok),
-        "a message that leaves 70,000 of room"
+        "a message that leaves 69,632 of room"
     );
-    ensure!(!writable(), "70,000 of room is not room for the least");
+    ensure!(!writable(), "69,632 of room is not room for the least");
     let mut small = alloc::vec![0u8; MAX_MSG_BYTES];
     ensure_eq!(
         st(sys::channel_read(
@@ -34305,7 +34314,7 @@ fn a_channel_capacity_is_set_and_charged_per_message() -> Outcome {
             0,
         ))
     };
-    let least = (MAX_MSG_BYTES + MAX_MSG_HANDLES * 24) as u64 + (cost - 8);
+    let least = (MAX_MSG_BYTES + 8192) as u64 + (cost - 16);
     ensure_eq!(put_big(), Some(S::Ok), "one big message");
     let bc = rec(b)?.queued_cost;
     ensure_eq!(read_big(), Some(S::Ok), "read it");
@@ -34477,7 +34486,7 @@ fn channel_set_capacity_checks_its_arguments() -> Outcome {
         c
     };
     // the least capacity is one maximum message with all its handles (KLIM14); the overhead is the queue's own account of an empty message
-    let least = (MAX_MSG_BYTES + MAX_MSG_HANDLES * 24) as u64 + (cost - 1);
+    let least = (MAX_MSG_BYTES + 8192) as u64 + (cost - 16); // (a one-byte block is the 16-byte class: IPK4)
     ensure_eq!(
         st(sys::channel_set_capacity(b, least - 1)),
         Some(S::InvalidArgs),
@@ -35740,7 +35749,7 @@ fn the_object_cap_is_reached_without_a_kernel_panic() -> Outcome {
     Ok(())
 }
 
-/// PL8: the backstops are derived from the memory of the machine (KERNEL-V1-SPEC 2.5), read through `debug_stat` 120 to 124. The formulas are
+/// PL8: the backstops are derived from the memory of the machine (KERNEL-V1-SPEC 2.5), read through `debug_stat` 120 to 124 (121, the queued-bytes cap, is gone: IPK4). The formulas are
 /// restated here, from the frame count the kernel reports (stat 102), so a change to either side fails the test.
 fn backstops_follow_the_ram_of_the_machine() -> Outcome {
     let ram = sys::debug_stat(102) * 4096;
@@ -35750,7 +35759,6 @@ fn backstops_follow_the_ram_of_the_machine() -> Outcome {
     );
     let want = [
         (120, (ram / 4096).max(16384), "objects: RAM / 4096"),
-        (121, (ram / 32).max(2 << 20), "queued IPC bytes: RAM / 32"),
         (
             122,
             (ram >> 20).clamp(64, 1 << 20),
@@ -35898,22 +35906,28 @@ fn mappings_per_process_are_bounded() -> Outcome {
     Ok(())
 }
 
-/// Queued handles are kernel memory: they are charged to the IPC budget.
+/// Queued handles are kernel memory: they are charged to the receiving job's IPC bytes (IPK4: there is no system-wide budget behind the job's).
 fn queued_handles_are_charged_to_the_budget() -> Outcome {
     let e = event()?;
     let mut sent = 0u32;
     let mut refused = None;
-    // (the budget is derived from RAM, PL8: twenty pairs of channels fill 2 MiB of it, so as many more as the budget is bigger)
-    let scale = (sys::debug_stat(121) as usize / (2 << 20)).max(1);
+    // (a job of 2 MiB of IPC bytes: twenty pairs of channels fill it)
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let mut limits = OPEN_LIMITS;
+    limits[5] = 2 << 20;
+    ensure_eq!(
+        st(sys::job_set_limits(j, &limits)),
+        Some(S::Ok),
+        "2 MiB of IPC bytes"
+    );
+    let scale = 1usize;
     let mut chans = vec![0u64; 40 * scale];
     let mut nch = 0;
     let mut full = None;
-    'outer: for pair in 0..20 * scale {
-        if scale > 1 && pair % 8 == 0 {
-            // (with a big RAM the budget is big and this takes minutes: the boot test judges progress by output)
-            println!("queued handles: pair {pair} of {}", 20 * scale);
-        }
-        let (a, b) = channel()?;
+    'outer: for _pair in 0..20 * scale {
+        let r = ok(sys::channel_create_in(j), "a channel in the job")?;
+        let (a, b) = (r.a1 as u64, r.a2 as u64);
         chans[nch] = a;
         chans[nch + 1] = b;
         nch += 2;
@@ -35939,10 +35953,7 @@ fn queued_handles_are_charged_to_the_budget() -> Outcome {
         }
     }
     ensure!(
-        matches!(
-            refused,
-            Some(S::NoMemory) | Some(S::Quota) | Some(S::ShouldWait)
-        ),
+        matches!(refused, Some(S::Quota) | Some(S::ShouldWait)),
         "refused after {sent} messages with {refused:?}"
     );
     ensure!(
@@ -35955,10 +35966,7 @@ fn queued_handles_are_charged_to_the_budget() -> Outcome {
         let mut packets = [rt::PortPacket::default(); 1];
         let r = sys::channel_reply_wait(side, &[], &hs, port, &mut packets, 0);
         ensure!(
-            matches!(
-                st(r),
-                Some(S::NoMemory) | Some(S::Quota) | Some(S::ShouldWait)
-            ) && r.a2 == 0,
+            matches!(st(r), Some(S::Quota) | Some(S::ShouldWait)) && r.a2 == 0,
             "channel_reply_wait at the budget: {:?}, sent {}",
             st(r),
             r.a2
@@ -35968,6 +35976,7 @@ fn queued_handles_are_charged_to_the_budget() -> Outcome {
     for &c in &chans[..nch] {
         sys::handle_close(c);
     }
+    sys::handle_close(j);
     let (a, _b) = channel()?;
     ensure_eq!(
         st(sys::channel_write(
@@ -35980,6 +35989,209 @@ fn queued_handles_are_charged_to_the_budget() -> Outcome {
         Some(S::Ok),
         "usable again"
     );
+    Ok(())
+}
+
+/// IPK4 (OD443): there is no system-wide cap on queued bytes behind the job's limits: a job that fills its queues is refused with QUOTA (never NO_MEMORY, which is
+/// the machine's), and nobody else is: a sibling job, and the caller's own job, still queue messages, and the full job's charge comes back with its channels.
+fn a_job_that_fills_its_queues_refuses_nobody_else() -> Outcome {
+    const LIMIT: u64 = 256 * 1024;
+    let root = root_job()?;
+    let mut limits = OPEN_LIMITS;
+    limits[5] = LIMIT;
+    let full = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let sibling = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    for j in [full, sibling] {
+        ensure_eq!(
+            st(sys::job_set_limits(j, &limits)),
+            Some(S::Ok),
+            "256 KiB of IPC bytes"
+        );
+    }
+    let buf = vec![0x5au8; 16 * 1024];
+    let mut chans = Vec::new();
+    let mut sent = 0usize;
+    let mut refused = None;
+    'fill: for _ in 0..64 {
+        let r = ok(sys::channel_create_in(full), "a channel in the full job")?;
+        let x = r.a1 as u64;
+        chans.push(x);
+        chans.push(r.a2 as u64);
+        loop {
+            let w = sys::channel_write(x, buf.as_ptr(), buf.len(), core::ptr::null(), 0);
+            match st(w) {
+                Some(S::Ok) => sent += 1,
+                Some(S::ShouldWait) => break,
+                other => {
+                    refused = other;
+                    break 'fill;
+                }
+            }
+        }
+    }
+    ensure_eq!(
+        refused,
+        Some(S::Quota),
+        "the job's limit is QUOTA ({sent} messages of 16 KiB queued)"
+    );
+    ensure!(sent >= 8, "{sent} messages of 16 KiB before the limit");
+    let (used, _) = job_use(full, R::IpcBytes)?;
+    ensure!(
+        used <= LIMIT && used > LIMIT / 2,
+        "the full job holds {used} of {LIMIT}"
+    );
+    // nobody else is refused: a sibling with room, and the caller's own job
+    let r = ok(sys::channel_create_in(sibling), "a channel in the sibling")?;
+    let (sa, sb) = (r.a1 as u64, r.a2 as u64);
+    ensure_eq!(
+        st(sys::channel_write(
+            sa,
+            buf.as_ptr(),
+            buf.len(),
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "the sibling's queue takes a message while the other job is full"
+    );
+    let (ma, _mb) = channel()?;
+    ensure_eq!(
+        st(sys::channel_write(
+            ma,
+            buf.as_ptr(),
+            buf.len(),
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "the caller's own queue takes a message"
+    );
+    for c in chans {
+        sys::handle_close(c);
+    }
+    let until = sys::clock_get() + 30_000;
+    while job_use(full, R::IpcBytes)?.0 != 0 {
+        ensure!(
+            sys::clock_get() < until,
+            "the full job's charge never came back"
+        );
+        rt::io::nap(2);
+    }
+    for h in [sa, sb, ma, _mb, full, sibling] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// IPK4 (OD443 (3)): an object takes at most `MAX_BINDINGS_PER_OBJECT` (65,536) bindings, from all ports together, and a port holds at most as many: the next is
+/// QUOTA, nothing changes, an unbind makes room again, and the charge is the job's and comes back with the port.
+fn an_object_takes_65536_bindings_and_no_more() -> Outcome {
+    const MOST: u64 = rt::abi::limits::MAX_BINDINGS_PER_OBJECT as u64;
+    ensure_eq!(MOST, 65_536, "the figure");
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let port = ok(sys::port_create_in(j), "a port in the job")?.a1 as u64;
+    let port2 = ok(sys::port_create_in(j), "a second port")?.a1 as u64;
+    let e = event()?;
+    let e2 = event()?;
+    for key in 0..MOST {
+        let r = sys::port_bind(port, e, 1 << 24, key);
+        ensure!(st(r) == Some(S::Ok), "binding {key}: {:?}", st(r));
+    }
+    let used = job_use(j, R::IpcBytes)?.0;
+    ensure_eq!(
+        st(sys::port_bind(port, e, 1 << 24, MOST)),
+        Some(S::Quota),
+        "the 65,537th binding of the object, on the same port"
+    );
+    ensure_eq!(
+        st(sys::port_bind(port2, e, 1 << 24, 0)),
+        Some(S::Quota),
+        "the object's bindings are counted from every port"
+    );
+    ensure_eq!(
+        st(sys::port_bind(port, e2, 1 << 24, MOST)),
+        Some(S::Quota),
+        "a port holds no more than that, of any objects"
+    );
+    ensure_eq!(
+        job_use(j, R::IpcBytes)?.0,
+        used,
+        "a refusal charges nothing"
+    );
+    ensure_eq!(
+        st(sys::port_bind(port2, e2, 1 << 24, 0)),
+        Some(S::Ok),
+        "another object on another port"
+    );
+    ensure_eq!(st(sys::port_unbind(port, 7)), Some(S::Ok), "an unbind");
+    ensure_eq!(
+        st(sys::port_bind(port2, e, 1 << 24, 1)),
+        Some(S::Ok),
+        "room again"
+    );
+    ensure_eq!(
+        st(sys::port_bind(port, e, 1 << 24, 7)),
+        Some(S::Quota),
+        "and the room was one"
+    );
+    sys::handle_close(port);
+    sys::handle_close(port2);
+    let until = sys::clock_get() + 30_000;
+    while job_use(j, R::IpcBytes)?.0 != 0 {
+        ensure!(
+            sys::clock_get() < until,
+            "the bindings' charge never came back"
+        );
+        rt::io::nap(2);
+    }
+    for h in [e, e2, j] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// IPK4 (OD443 (2), KW1): a port destroyed with 20,000 packets and 2,000 bindings is freed in slices of at most `RELEASE_UNITS` (256) slots, a preemption point
+/// between two, whoever pays them; the job's charge comes back.
+fn a_port_with_many_packets_is_destroyed_in_steps() -> Outcome {
+    const PACKETS: u64 = 20_000;
+    const BINDINGS: u64 = 2_000;
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let port = ok(sys::port_create_in(j), "a port in the job")?.a1 as u64;
+    let e = event()?;
+    for key in 0..BINDINGS {
+        ok(sys::port_bind(port, e, 1 << 24, key), "bind")?;
+    }
+    for key in 0..PACKETS {
+        let r = sys::port_queue(port, key, [key; 4]);
+        ensure!(st(r) == Some(S::Ok), "packet {key}: {:?}", st(r));
+    }
+    ensure!(job_use(j, R::IpcBytes)?.0 > 0, "the queue is charged");
+    let (paid0, off0) = (sys::debug_stat(333), sys::debug_stat(334));
+    let r = sys::handle_close(port);
+    let mine = windows_of_last_call(); // (the call before it: read before any other call)
+    ensure_eq!(st(r), Some(S::Ok), "close the port");
+    let until = sys::clock_get() + 30_000;
+    while sys::debug_stat(367) != 0 || sys::debug_stat(326) != 0 || sys::debug_stat(366) != 0 {
+        ensure!(sys::clock_get() < until, "the port's slots were never paid");
+        rt::io::nap(2);
+    }
+    let (paid, off) = (sys::debug_stat(333) - paid0, sys::debug_stat(334) - off0);
+    ensure!(
+        paid >= (PACKETS + BINDINGS) / 256,
+        "{paid} slices paid for {} slots: slices of more than 256",
+        PACKETS + BINDINGS
+    );
+    println!("ipk4: port destruction: {paid} slices, {off} paid by the collector, {mine} windows of the call's own");
+    at_least_between_slices("port destruction", mine + off, PACKETS + BINDINGS, 256)?;
+    let until = sys::clock_get() + 30_000;
+    while job_use(j, R::IpcBytes)?.0 != 0 {
+        ensure!(sys::clock_get() < until, "the charge never came back");
+        rt::io::nap(2);
+    }
+    sys::handle_close(e);
+    sys::handle_close(j);
     Ok(())
 }
 
@@ -38710,9 +38922,9 @@ fn a_full_listener_holds_the_open() -> Outcome {
     let (_p, mut root) = start_registry()?;
     let (svc_end, listener) = channel()?;
     // (the smallest queue the ABI allows, so that 300 opens and more fill it)
-    // (`CHANNEL_CAPACITY_MIN`: 72,256 today, one maximum message with its handles; the record says what was set)
+    // (`CHANNEL_CAPACITY_MIN`: 74,344 today, one maximum message with its handles; the record says what was set)
     ensure_eq!(
-        st(sys::channel_set_capacity(svc_end, 72_256)),
+        st(sys::channel_set_capacity(svc_end, 74_344)),
         Some(S::Ok),
         "set the listener's capacity"
     );
@@ -41593,8 +41805,9 @@ fn memfsd_refuses_both_ends_of_one_channel() -> Outcome {
 
 fn memfsd_survives_memory_pressure_from_quota_legal_clients() -> Outcome {
     // Files use the whole byte quota, names the whole name budget, and 197 clients each ask for a
-    // 32 KiB page of the listing of `/tmp` (a file is read through its stream, which sends no message, so the big reply is a listing's) while the shared
-    // IPC budget is full, so every reply has to be held. The server must stay up (it drops the connections it cannot serve).
+    // 32 KiB page of the listing of `/tmp` (a file is read through its stream, which sends no message, so the big reply is a listing's) while
+    // the queues of the machine are full of junk (IPK4: no system-wide budget bounds them now, the job's limits and the heap do), so every reply has to be held or
+    // refused. The server must stay up (it drops the connections it cannot serve).
     let (p, mut root, _bi) = start_memfsd()?;
     let mut tmp = root
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
@@ -41638,7 +41851,7 @@ fn memfsd_survives_memory_pressure_from_quota_legal_clients() -> Outcome {
             Err(_) => break,
         }
     }
-    // fill the shared IPC budget with our own junk, so no reply can be queued
+    // fill queues with our own junk (80 channels of 208 KiB at most)
     let mut junk: Vec<(u64, u64)> = Vec::new();
     'fill: loop {
         let (m, t) = channel()?;
@@ -41705,7 +41918,7 @@ fn memfsd_survives_memory_pressure_from_quota_legal_clients() -> Outcome {
     );
     let answers = root.stat(b"home").is_ok();
     for c in conns {
-        c.close(); // their unread replies count against the shared IPC budget until then
+        c.close(); // their unread replies stay queued, and charged to the server's job, until then
     }
     ensure!(answers, "and it still answers");
     Ok(())
@@ -63200,7 +63413,8 @@ fn launcher_own_unchanged(
     const CHUNK_RECORDS: i64 = 1444 + 2 * 4096;
     let allowed = if exact { 0 } else { 1 };
     Ok(now[..2] == before[..2]
-        && now[3] < before[3] + 256
+        // (IPK4: queued bytes are charged at their true sizes: a pending start holds a port's binding and packet, the first with the port's index floor, 1,304 measured; the 40,010-byte request buffer is the program's and is far over)
+        && now[3] < before[3] + 4096
         && chunks.abs() <= allowed
         && kernel.abs() <= chunks.abs() * CHUNK_RECORDS
         && (chunks != 0 || kernel == 0)
@@ -63241,7 +63455,7 @@ fn a_stalled_strings_pager_ends_with_its_client() -> Outcome {
     let (key, _at, n, _kind) = pager_request_within(pch, 30_000)?;
     ensure_eq!(key, 377, "the launcher is waiting for the client's pager");
     ensure!(n > 0, "the request asks for bytes");
-    // (the queued bytes the launcher's own job is charged for a pending start are a port packet's, tens of bytes; the request's buffer, 40,010 bytes, is the program's)
+    // (the queued bytes the launcher's own job is charged for a pending start are a port binding's and packet's, at true size (IPK4); the request's buffer, 40,010 bytes, is the program's)
     let own_now = ledger_of(rig.own)?;
     ensure!(
         launcher_own_unchanged(rig.own, own_before, heap_before, false)?,
@@ -69428,7 +69642,7 @@ fn fill_with_messages(x: u64, buf: &[u8]) -> (usize, Option<Option<S>>) {
 /// frame), and touches every page of them (`vmo_write` of a byte a page), so the frames the commit promised are taken and the free frames fall to
 /// the kernel's reserve and the heap's charged headroom; then it takes the kernel's heap with calls that take no commit, which use the headroom
 /// up, so the free frames fall to the reserve and become tight by the peak (`debug_stat` 233 rises, T255 FC1; T271 PR B: the headroom is commit
-/// with free frames behind it): messages of 64 KiB in as many channels as the IPC backstop allows,
+/// with free frames behind it): messages of 64 KiB in as many channels as the heap allows,
 /// RESERVE VMOs of a page (a record each: OD192 point 3) until a create is refused, and events until one is. The frame ledger's audit balances
 /// there, at the peak (L4 with the commit backed). The heap has had to take frames and could not pay for them: a charge or a headroom top-up the
 /// commit refused is counted (`debug_stat` 234 and 235, T271 PR B), the refusals are NO_MEMORY and came from the heap's own gate (its charged
@@ -69454,9 +69668,9 @@ fn user_memory_is_refused_before_the_kernel_runs_dry() -> Outcome {
     // (the object backstop bounds the records: 1 per 4 KiB of RAM, PL8)
     let mut records = vec![0u64; sys::debug_stat(120) as usize + 16];
     let mut events = vec![0u64; sys::debug_stat(120) as usize + 16];
-    // (channels for messages of 64 KiB: their bytes are the heap's, bounded by the IPC backstop, RAM / 32, PL8, and a queue's default capacity, 208 KiB (KLIM6), of which three of these messages fill 193 KiB)
+    // (channels for messages of 64 KiB: their bytes are the heap's, bounded by RAM / 32 here (the count of channels), and a queue's default capacity, 208 KiB (KLIM6), of which three of these messages fill 193 KiB)
     let buf = vec![0x5au8; 65536];
-    let mut chans = vec![0u64; (sys::debug_stat(121) / (192 * 1024) + 8) as usize * 2];
+    let mut chans = vec![0u64; (sys::debug_stat(102) * 4096 / 32 / (192 * 1024) + 8) as usize * 2];
     let (mut nv, mut nr, mut ne, mut nm, mut nc) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut odd: Option<(&str, usize, Option<S>)> = None;
     let (mut last_r, mut last_e) = (None, None);
@@ -69496,8 +69710,7 @@ fn user_memory_is_refused_before_the_kernel_runs_dry() -> Outcome {
     let mut peak = u64::MAX;
     if odd.is_none() && nv < vmos.len() {
         heap_at_drain = (sys::debug_stat(238), sys::debug_stat(239));
-        // 2. heap and no commit: messages of 64 KiB, until a channel is full and then until a write to an empty one is refused (the IPC backstop
-        // or the heap)
+        // 2. heap and no commit: messages of 64 KiB, until a channel is full and then until a write to an empty one is refused (the heap)
         while nc + 2 <= chans.len() {
             let Ok((x, y)) = channel() else { break };
             chans[nc] = x;
@@ -73530,6 +73743,18 @@ pub fn app_main() -> i32 {
         (
             "an_empty_socket_takes_a_write_at_a_spent_quota",
             an_empty_socket_takes_a_write_at_a_spent_quota,
+        ),
+        (
+            "a_job_that_fills_its_queues_refuses_nobody_else",
+            a_job_that_fills_its_queues_refuses_nobody_else,
+        ),
+        (
+            "an_object_takes_65536_bindings_and_no_more",
+            an_object_takes_65536_bindings_and_no_more,
+        ),
+        (
+            "a_port_with_many_packets_is_destroyed_in_steps",
+            a_port_with_many_packets_is_destroyed_in_steps,
         ),
         (
             "a_pipe_write_of_pipe_buf_never_interleaves",
