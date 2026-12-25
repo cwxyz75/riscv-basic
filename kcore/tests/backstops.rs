@@ -12,7 +12,6 @@ fn a_large_machine_has_the_figures_of_the_table() {
         kcore::kwindow::slots_for_ram(4 * GIB, true) as usize,
     );
     assert_eq!(b.objects, (4 * GIB / 4096) as usize);
-    assert_eq!(b.ipc_bytes, (4 * GIB / 32) as usize);
     assert_eq!(
         b.processes, 4096,
         "RAM / 1 MiB (T335: no call locks every space)"
@@ -52,7 +51,7 @@ fn a_small_machine_keeps_the_old_figures_and_a_bigger_one_differs() {
     assert_eq!(small, Backstops::DEFAULT);
     let mid = Backstops::for_ram(128 * MIB, 32768);
     let big = Backstops::for_ram(4 * GIB, 32768);
-    assert!(mid.objects < big.objects && mid.ipc_bytes < big.ipc_bytes);
+    assert!(mid.objects < big.objects);
     assert!(mid.dma_total_pages < big.dma_total_pages);
 }
 

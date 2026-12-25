@@ -133,7 +133,7 @@ fn model() {
         0,
         "IF1: the in-flight count ends at 0"
     );
-    assert_eq!(reg.shared().meter(), 0, "the meter ends at 0");
+    assert_eq!(reg.queued_bytes_scan(), 0, "the meter ends at 0");
     assert_eq!(
         reg.dying_owed(),
         (0, 0),

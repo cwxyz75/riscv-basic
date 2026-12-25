@@ -61,7 +61,11 @@ fn the_first_message_of_an_end_is_the_full_paths_and_the_next_are_hot() {
             Err(HotError::Full(Full::QueueRoom))
         );
     }
-    assert_eq!(reg.cx().meter(), 0, "the refused write charged nothing");
+    assert_eq!(
+        reg.cx().queued_bytes_scan(),
+        0,
+        "the refused write charged nothing"
+    );
     channel_write_in(&mut reg.cx(), &mut t, a, b"one", &[], &mut jobs).unwrap();
     {
         let mut v = view(&reg.reg, &mut ans);
@@ -196,10 +200,14 @@ fn a_hot_read_takes_the_oldest_and_commits_once() {
             handles: 0
         })
     );
-    assert!(reg.cx().meter() > 0);
+    assert!(reg.cx().queued_bytes_scan() > 0);
     let got = channel_read_in(&mut reg.cx(), &mut t, b, 64, 0, &mut jobs).unwrap();
     assert_eq!(got.data.len(), 40);
-    assert_eq!(reg.cx().meter(), 0, "every message read was credited");
+    assert_eq!(
+        reg.cx().queued_bytes_scan(),
+        0,
+        "every message read was credited"
+    );
 }
 
 #[test]
@@ -281,7 +289,7 @@ fn a_poll_whose_copy_fails_puts_every_packet_back_in_order() {
         assert_eq!(r, Err(HotError::Status(Status::InvalidArgs)));
     }
     assert_eq!(seen, [1, 2], "the copy saw the two oldest");
-    let meter = reg.cx().meter();
+    let meter = reg.cx().queued_bytes_scan();
     {
         let mut v = view(&reg.reg, &mut ans);
         let n = hot::port_poll(
@@ -299,13 +307,13 @@ fn a_poll_whose_copy_fails_puts_every_packet_back_in_order() {
     }
     assert_eq!(keys(&out), [1, 2], "put back at the head, in order");
     assert!(
-        reg.cx().meter() < meter,
+        reg.cx().queued_bytes_scan() < meter,
         "the commit credited the packets taken"
     );
     // the last one, on the full path
     let rest = port_poll_many_in(&mut reg.cx(), &t, port, &mut jobs, 8, true).unwrap();
     assert_eq!(keys(&rest), [3]);
-    assert_eq!(reg.cx().meter(), 0);
+    assert_eq!(reg.cx().queued_bytes_scan(), 0);
     reg.cx().obs_audit().unwrap();
     audit_bound_index(&reg.reg).unwrap();
 }
@@ -794,7 +802,7 @@ fn a_message_out_with_a_one_section_read_keeps_its_place_in_the_queue() {
         let got = channel_read_in(&mut reg.cx(), &mut t, b, 64, 0, &mut jobs).unwrap();
         assert_eq!(got.data, [want]);
     }
-    assert_eq!(reg.cx().meter(), 0);
+    assert_eq!(reg.cx().queued_bytes_scan(), 0);
 }
 
 /// IPF1: the end closed while its message is out: the put back gives the charge back and leaves the message's references to the full path.
@@ -822,7 +830,7 @@ fn a_message_whose_end_closed_while_it_was_out_goes_with_it() {
     }
     assert_eq!(t.len(), 1, "the writer's end only");
     assert_eq!(reg.cx().live(), live - 2, "the end and the event went");
-    assert_eq!(reg.cx().meter(), 0);
+    assert_eq!(reg.cx().queued_bytes_scan(), 0);
     reg.cx().obs_audit().unwrap();
     audit_bound_index(&reg.reg).unwrap();
 }

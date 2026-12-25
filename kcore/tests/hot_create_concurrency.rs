@@ -537,8 +537,7 @@ fn admission_model() {
     }
     // (a few above the setup: the cap is the mark that binds; a pass is asked for, so the collector's threshold, which the cap lowers, does not send the
     // creations to the full path)
-    reg.reg
-        .set_caps(reg.live() + ABOVE, abi::limits::MAX_IPC_BYTES);
+    reg.reg.set_object_cap(reg.live() + ABOVE);
     reg.reg.want_pass();
     full_audit(&reg);
     let shared = reg.shared().clone();

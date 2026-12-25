@@ -8,15 +8,14 @@
 //! * `ShouldWait` (`Channel::has_room_for`: the queue's cost and the held cost and this message's over the capacity, which `channel_set_capacity` sets) and
 //!   `Full(QueueRoom)` (the maps' kept room, `maps_fit`): **full**. Tests 1 and 2 reach each and show the next write succeeds after a read.
 //! * `PeerClosed`: **closed peer** (test 3).
-//! * `NoMemory` (the system's queued-data budget `meter_try_add`, or an allocation of the queue's: the floor, the maps' room) and `Quota` (the job's `IpcBytes`
-//!   charge, or its `KernelBytes` for the floor): **cannot happen** on a reserved end, shown with the budget at 1 byte, the job's IPC limit at 1 byte and every
+//! * `NoMemory` (an allocation of the queue's: the floor, the maps' room) and `Quota` (the job's `IpcBytes`
+//!   charge, or its `KernelBytes` for the floor): **cannot happen** on a reserved end, shown with the job's IPC limit at 1 byte and every
 //!   allocation failing (tests 1 and 2: the writes are `Ok` until the queue is full).
 //! * `TooBig` (the request is one record), `BadHandle`, `WrongType` (the pager's own kernel end, kept as an object): cannot happen for a pager's own end.
 use abi::status::Status;
 use kcore::handle::HandleTable;
 use kcore::ipc::{
     self, hot, HotError, KOwned, Quota, CHANNEL_CAPACITY_MIN, EXC_QUEUE_MSGS, KERNEL_MSG_BYTES,
-    MSG_OVERHEAD,
 };
 use kcore::job::{charged_bytes, JobId, Jobs, Limits, Resource};
 use kcore::object::ObjId;
@@ -94,7 +93,7 @@ impl W {
             t: HandleTable::new(1 << 16),
             jobs: Jobs::new(),
         };
-        w.own.cx().set_caps(1 << 20, 1 << 30);
+        w.own.cx().set_object_cap(1 << 20);
         w
     }
 
@@ -136,7 +135,7 @@ fn is_full(e: &HotError) -> bool {
     )
 }
 
-/// Test 1: the job's IPC limit at 1 byte, the system's budget of queued data at 1 byte, every allocation failing: requests are written until the queue is full,
+/// Test 1: the job's IPC limit at 1 byte, every allocation failing: requests are written until the queue is full,
 /// and only then refused, as full; one read makes room for one more; nothing is charged to the job's IPC bytes at any time.
 #[test]
 fn a_request_is_refused_only_when_the_queue_is_full_whatever_the_limits_say() {
@@ -146,7 +145,7 @@ fn a_request_is_refused_only_when_the_queue_is_full_whatever_the_limits_say() {
     l.ipc_bytes = 1;
     let j = w.jobs.create(JobId::ROOT, l).unwrap();
     let (_k, u, end) = w.request_channel(j);
-    w.own.cx().set_caps(1 << 20, 1);
+    w.own.cx().set_object_cap(1 << 20);
     let mut n = 0usize;
     let refusal = loop {
         match w.write(end) {
@@ -182,9 +181,9 @@ fn the_capacity_alone_decides_what_is_full() {
     l.ipc_bytes = 1;
     let j = w.jobs.create(JobId::ROOT, l).unwrap();
     let (_k, u, end) = w.request_channel(j);
-    w.own.cx().set_caps(1 << 20, 1);
+    w.own.cx().set_object_cap(1 << 20);
     ipc::channel_set_capacity(&mut w.own.cx(), &w.t, u, CHANNEL_CAPACITY_MIN as u64).unwrap();
-    let cost = MSG_OVERHEAD + KERNEL_MSG_BYTES;
+    let cost = ipc::message_cost(KERNEL_MSG_BYTES, 0);
     let fits = CHANNEL_CAPACITY_MIN / cost;
     assert!(
         (1..EXC_QUEUE_MSGS).contains(&fits),
@@ -224,7 +223,7 @@ fn an_end_with_no_room_kept_still_charges_a_kernel_message() {
     let mut w = W::new();
     let mut l = Limits::UNLIMITED;
     // (room for one small message of the user's: the floor is made by it, and credited back by its read)
-    l.ipc_bytes = (MSG_OVERHEAD + 4) as u64;
+    l.ipc_bytes = ipc::message_cost(4, 0) as u64;
     let j = w.jobs.create(JobId::ROOT, l).unwrap();
     let mut q = Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(j));
     let (k, u) = ipc::channel_create_in(&mut w.own.cx(), &mut w.t, &mut q).unwrap();

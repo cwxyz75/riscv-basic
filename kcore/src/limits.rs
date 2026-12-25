@@ -2,9 +2,7 @@
 //! behind the job quotas (which are what a program meets first); a machine with more memory has higher backstops, and none of them reserves memory
 //! up front.
 
-use abi::limits::{
-    MAX_DMA_TOTAL_PAGES, MAX_IPC_BYTES, MAX_OBJECTS, MAX_PROCESSES, MAX_USER_THREADS,
-};
+use abi::limits::{MAX_DMA_TOTAL_PAGES, MAX_OBJECTS, MAX_PROCESSES, MAX_USER_THREADS};
 
 /// A page, for the DMA figure.
 const PAGE: u64 = 4096;
@@ -14,8 +12,6 @@ const PAGE: u64 = 4096;
 pub struct Backstops {
     /// Live kernel objects: RAM / 4096.
     pub objects: usize,
-    /// Bytes queued in all channels and sockets: RAM / 32.
-    pub ipc_bytes: usize,
     /// Live processes: RAM / 1 MiB, at most 2^22 (Linux's `PID_MAX_LIMIT`; no call takes every process's address space: T335). The processes that have a thread are bounded by
     /// the user-thread backstop as well (`user_threads`).
     pub processes: usize,
@@ -29,7 +25,6 @@ impl Backstops {
     /// What the pure tests (and a kernel that has not read its memory map yet) use: the figures the constants of `abi::limits` have always had.
     pub const DEFAULT: Backstops = Backstops {
         objects: MAX_OBJECTS,
-        ipc_bytes: MAX_IPC_BYTES,
         processes: MAX_PROCESSES,
         user_threads: MAX_USER_THREADS,
         dma_total_pages: MAX_DMA_TOTAL_PAGES,
@@ -43,13 +38,11 @@ impl Backstops {
     pub fn for_ram(ram: u64, stack_slots: usize) -> Backstops {
         let d = Backstops::DEFAULT;
         let objects = (ram / 4096) as usize;
-        let ipc_bytes = (ram / 32) as usize;
         let processes = ((ram >> 20) as usize).min(1 << 22);
         let user_threads = ((ram >> 16) as usize).min(stack_slots);
         let dma_total_pages = ram / 16 / PAGE;
         Backstops {
             objects: objects.max(d.objects),
-            ipc_bytes: ipc_bytes.max(d.ipc_bytes),
             processes: processes.max(d.processes),
             user_threads: user_threads.max(d.user_threads.min(stack_slots)),
             dma_total_pages: dma_total_pages.max(d.dma_total_pages),

@@ -110,7 +110,7 @@ fn cycle(reg: &mut Kobjs, table: &mut HandleTable) -> Option<Vec<ObjId>> {
 impl Model {
     fn new(cap: usize, budget: usize) -> Model {
         let us = UserState::new();
-        us.reg.set_caps(cap, 1 << 20);
+        us.reg.set_object_cap(cap);
         Model {
             us,
             col: kcore::collect::Collector::new(),

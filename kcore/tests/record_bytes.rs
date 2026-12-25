@@ -545,7 +545,7 @@ fn a_channel_ends_maps_and_queued_messages_pay_for_what_they_hold() {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let mut own = KOwned::new();
     let mut reg = own.cx();
-    reg.set_caps(1 << 20, 1 << 30);
+    reg.set_object_cap(1 << 20);
     let mut t = HandleTable::new(1 << 16);
     // (the table's and the store's first rooms are made before the count)
     let (wa, _wb) = channel_create(&mut reg, &mut t).unwrap();
@@ -608,6 +608,141 @@ fn a_channel_ends_maps_and_queued_messages_pay_for_what_they_hold() {
     }
 }
 
+/// IPK4 (OD443 (1)): a queued message is charged what it holds of the heap, each block at the allocator's size for it (`ipc::message_cost`: its data block, its block of
+/// handle entries and `MSG_OVERHEAD`): messages of many sizes, with and without handles, hold no more than they are charged, and not much less for the large ones.
+#[test]
+fn a_queued_message_pays_for_its_data_and_its_handles() {
+    use kcore::handle::HandleTable;
+    use kcore::ipc::{
+        channel_create, channel_read, channel_set_capacity, channel_write, event_create,
+        message_cost, KOwned,
+    };
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut own = KOwned::new();
+    let mut reg = own.cx();
+    reg.set_object_cap(1 << 20);
+    let mut t = HandleTable::new(1 << 16);
+    let (a, b) = channel_create(&mut reg, &mut t).unwrap();
+    channel_set_capacity(&mut reg, &t, b, 1 << 40).unwrap();
+    // (the floor, the first chunks and the lists of chunks are made before the count)
+    for _ in 0..200 {
+        channel_write(&mut reg, &mut t, a, b"", &[]).unwrap();
+    }
+    for _ in 0..200 {
+        channel_read(&mut reg, &mut t, b, 0, 0).unwrap();
+    }
+    let n = 20usize;
+    for len in [
+        0usize, 1, 7, 8, 40, 100, 255, 256, 513, 1000, 2048, 2049, 4096, 5000, 65_536,
+    ] {
+        for handles in [0usize, 1, 3, 17, 253] {
+            // (the events are made first: a handle of the table is not the message's)
+            let evs: Vec<_> = (0..n * handles)
+                .map(|_| event_create(&mut reg, &mut t).unwrap())
+                .collect();
+            let data = vec![9u8; len];
+            let h0 = held();
+            for k in 0..n {
+                channel_write(
+                    &mut reg,
+                    &mut t,
+                    a,
+                    &data,
+                    &evs[k * handles..(k + 1) * handles],
+                )
+                .unwrap();
+            }
+            let heap = held() - h0;
+            let paid = (n * message_cost(len, handles)) as i64;
+            println!(
+                "{n} messages of {len} bytes and {handles} handles: heap {heap}, charged {paid} ({} each)",
+                heap / n as i64
+            );
+            assert!(
+                heap <= paid,
+                "{n} messages of {len} bytes and {handles} handles hold {heap} heap bytes and are charged {paid}"
+            );
+            for _ in 0..n {
+                let m = channel_read(&mut reg, &mut t, b, len, handles).unwrap();
+                for h in m.handles {
+                    t.close(&mut reg, h).unwrap();
+                }
+            }
+        }
+    }
+}
+
+/// IPK4 (OD443 (1)): a port's binding (its slot, its entry in the port's index of keys and its entry in the object's list: `ipc::BINDING_COST`) and a queued packet
+/// (its slot: `ipc::PACKET_COST`) are charged what they hold of the heap, at every count (the slab doubles, and the allocator rounds its blocks up).
+#[test]
+fn a_ports_bindings_and_packets_pay_for_what_they_hold() {
+    use kcore::handle::HandleTable;
+    use kcore::ipc::{
+        event_create, port_bind, port_create, port_queue, KOwned, BINDING_COST, KEYS_FLOOR_BYTES,
+        PACKET_COST,
+    };
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut own = KOwned::new();
+    let mut reg = own.cx();
+    reg.set_object_cap(1 << 20);
+    let mut t = HandleTable::new(1 << 16);
+    // bindings: one object each (the object's list is its own), and many on one object
+    for (name, per_object) in [("one object each", 1usize), ("one object", usize::MAX)] {
+        for n in [
+            1usize, 2, 3, 4, 5, 8, 9, 16, 17, 33, 100, 129, 500, 1025, 5000,
+        ] {
+            let port = port_create(&mut reg, &mut t).unwrap();
+            let evs: Vec<_> = if per_object == 1 {
+                (0..n)
+                    .map(|_| event_create(&mut reg, &mut t).unwrap())
+                    .collect()
+            } else {
+                vec![event_create(&mut reg, &mut t).unwrap()]
+            };
+            let h0 = held();
+            for k in 0..n {
+                let e = if per_object == 1 { evs[k] } else { evs[0] };
+                port_bind(&mut reg, &t, port, e, 1 << 24, k as u64).unwrap();
+            }
+            let heap = held() - h0;
+            // (the port's first binding makes the index of keys: `KEYS_FLOOR_BYTES`, charged with it)
+            let paid = (n * BINDING_COST) as i64 + KEYS_FLOOR_BYTES as i64;
+            println!(
+                "{n} bindings, {name}: heap {heap}, charged {paid} ({} each)",
+                heap / n as i64
+            );
+            assert!(
+                heap <= paid,
+                "{n} bindings ({name}) hold {heap} heap bytes and are charged {paid} (BINDING_COST {BINDING_COST})"
+            );
+            t.close(&mut reg, port).unwrap();
+            for e in evs {
+                t.close(&mut reg, e).unwrap();
+            }
+        }
+    }
+    for n in [
+        1usize, 2, 3, 4, 5, 8, 9, 16, 17, 33, 100, 129, 500, 1025, 5000, 20_000,
+    ] {
+        let port = port_create(&mut reg, &mut t).unwrap();
+        let h0 = held();
+        for k in 0..n {
+            port_queue(&mut reg, &t, port, k as u64, [0; 32]).unwrap();
+        }
+        let heap = held() - h0;
+        let paid = (n * PACKET_COST) as i64;
+        println!(
+            "{n} packets: heap {heap}, charged {paid} ({} each)",
+            heap / n as i64
+        );
+        assert!(
+            heap <= paid,
+            "{n} packets hold {heap} heap bytes and are charged {paid} (PACKET_COST {PACKET_COST})"
+        );
+        t.close(&mut reg, port).unwrap();
+    }
+}
+
 /// KLIM6 (review M1): a queue drained by one-section reads (`hot::read_once` and `done`: the hot path, which takes the end's lock but never frees a spare chunk
 /// at its end) gives its room back, so a drained end holds no more than a fresh one beside a bounded rest, not what its longest queue needed.
 #[test]
@@ -618,7 +753,7 @@ fn a_queue_drained_by_hot_reads_gives_its_room_back() {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let mut own = KOwned::new();
     let mut reg = own.cx();
-    reg.set_caps(1 << 20, 1 << 30);
+    reg.set_object_cap(1 << 20);
     let mut jobs = kcore::job::Jobs::new();
     let mut t = HandleTable::new(1 << 16);
     let (a, b) = channel_create(&mut reg, &mut t).unwrap();

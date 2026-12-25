@@ -394,43 +394,8 @@ fn a_message_held_by_a_read_is_skipped_by_every_other_read() {
     reg.obs_audit().unwrap();
 }
 
-/// OSP4 re-review finding 3: the system's queued-data budget is reserved where it is checked. Writes stop at the cap, never past it, and every refusal
-/// gives back what it reserved: the meter after a refused write is what it was before it, and reading everything brings it back to zero.
-#[test]
-fn the_queued_data_budget_is_never_passed_and_a_refusal_gives_its_reservation_back() {
-    let mut own_reg = kcore::ipc::KOwned::new();
-    let mut reg = own_reg.cx();
-    let cap = 10_000;
-    let c0 = reg.cap();
-    reg.set_caps(c0, cap);
-    let mut t = HandleTable::new(64);
-    let (a, b) = channel_create(&mut reg, &mut t).unwrap();
-    let (c, d) = channel_create(&mut reg, &mut t).unwrap();
-    let mut writes = 0;
-    loop {
-        let before = reg.meter();
-        match channel_write(&mut reg, &mut t, a, &[7u8; 900], &[]) {
-            Ok(()) => writes += 1,
-            Err(st) => {
-                assert_eq!(st, Status::NoMemory, "the system's budget");
-                assert_eq!(reg.meter(), before, "a refusal gives its reservation back");
-                break;
-            }
-        }
-        assert!(reg.meter() <= cap, "never past the cap");
-    }
-    assert!(writes > 0);
-    // a small write on another channel still fits in what is left, and none passes the cap
-    while channel_write(&mut reg, &mut t, c, b"x", &[]).is_ok() {
-        assert!(reg.meter() <= cap);
-    }
-    while channel_read(&mut reg, &mut t, b, 1024, 0).is_ok() {}
-    while channel_read(&mut reg, &mut t, d, 1024, 0).is_ok() {}
-    assert_eq!(reg.meter(), 0);
-}
-
-/// OSP4 re-review finding 3, the job's half: a write the receiving end's job refuses (QUOTA) gives back the system's reservation it made first and charges
-/// the job nothing; so does a port post the port's job refuses.
+/// OSP4 re-review finding 3, the job's half (IPK4: the system-wide budget it once gave back is gone; what is left is the job's): a write the receiving end's job
+/// refuses (QUOTA) charges the job and the end nothing; so does a port post the port's job refuses.
 #[test]
 fn a_quota_refusal_gives_back_the_reservation_and_charges_nothing() {
     use kcore::job::{JobId, Limits, Payer};
@@ -462,12 +427,12 @@ fn a_quota_refusal_gives_back_the_reservation_and_charges_nothing() {
     let used = |jobs: &Jobs| jobs.usage(j).unwrap().ipc_bytes;
     let mut sent = 0;
     loop {
-        let (m, u) = (reg.meter(), used(&jobs));
+        let (m, u) = (reg.queued_bytes_scan(), used(&jobs));
         match channel_write_in(&mut reg, &mut t, a, &[1u8; 700], &[], &mut jobs) {
             Ok(()) => sent += 1,
             Err(st) => {
                 assert_eq!(st, Status::Quota);
-                assert_eq!(reg.meter(), m, "the reservation given back");
+                assert_eq!(reg.queued_bytes_scan(), m, "nothing queued");
                 assert_eq!(used(&jobs), u, "nothing charged");
                 break;
             }
@@ -476,7 +441,7 @@ fn a_quota_refusal_gives_back_the_reservation_and_charges_nothing() {
     assert!(sent > 0);
     let mut posted = 0;
     loop {
-        let (m, u) = (reg.meter(), used(&jobs));
+        let (m, u) = (reg.queued_bytes_scan(), used(&jobs));
         match port_queue_in(
             &mut reg,
             &t,
@@ -488,7 +453,7 @@ fn a_quota_refusal_gives_back_the_reservation_and_charges_nothing() {
             Ok(()) => posted += 1,
             Err(st) => {
                 assert_eq!(st, Status::Quota);
-                assert_eq!(reg.meter(), m, "the reservation given back");
+                assert_eq!(reg.queued_bytes_scan(), m, "nothing queued");
                 assert_eq!(used(&jobs), u, "nothing charged");
                 break;
             }

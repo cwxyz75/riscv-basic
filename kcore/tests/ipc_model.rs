@@ -325,10 +325,8 @@ fn event_basics() {
         Err(Status::InvalidArgs)
     );
     let (a, _b) = channel_create(&mut reg.cx(), &mut t).unwrap();
-    assert_eq!(
-        object_signal(&mut reg.cx(), &t, a, 0, 1 << 24),
-        Err(Status::WrongType)
-    );
+    // (IPK1: a channel end takes user bits, `object_signal`)
+    assert_eq!(object_signal(&mut reg.cx(), &t, a, 0, 1 << 24), Ok(()));
     assert_eq!(
         object_signal(&mut reg.cx(), &t, Handle(0), 0, 0),
         Err(Status::BadHandle)
@@ -362,8 +360,7 @@ fn deeply_nested_channels_release_without_recursion() {
     // must release them all (iteratively: a recursive release would overflow the stack).
     let (mut reg, mut t) = world();
     // (each queued message costs the overhead of its entries, a little over 600 bytes: 8,000 of them pass the host's default meter)
-    reg.cx()
-        .set_caps(abi::limits::MAX_OBJECTS, 64 * 1024 * 1024);
+    reg.cx().set_object_cap(abi::limits::MAX_OBJECTS);
     let (mut outer_a, outer_b) = channel_create(&mut reg.cx(), &mut t).unwrap();
     let first_b = outer_b;
     for _ in 0..8_000 {
@@ -427,9 +424,7 @@ struct MMsg {
 impl MMsg {
     /// What the message costs its queue (KLIM6): the bytes, the overhead of its entries, and its handle entries.
     fn cost(&self) -> usize {
-        self.data.len()
-            + MSG_OVERHEAD
-            + self.handles.len() * std::mem::size_of::<kcore::handle::Entry>()
+        kcore::ipc::message_cost(self.data.len(), self.handles.len())
     }
 }
 
@@ -551,9 +546,6 @@ impl Model {
     }
 }
 
-/// What one handle entry of a queued message costs.
-const ENTRY: usize = std::mem::size_of::<kcore::handle::Entry>();
-
 fn prefix(t: u8) -> [u8; 4] {
     [t, 0, 0, 0]
 }
@@ -636,11 +628,13 @@ fn random_channels_agree_with_the_model() {
                         } << 24,
                         (rng.below(256) as u32) << 24 | if rng.chance(10) { 1 } else { 0 },
                     );
-                    let result = object_signal(&mut reg, &tables[p], h, clear, set);
                     let &(o, r) = &m.tables[p][&h];
+                    // (IPK1: a channel end takes user bits too, which this model does not follow: only events are signalled here)
                     if !m.objs[o].is_event {
-                        assert_eq!(result, Err(Status::WrongType), "{ctx}");
-                    } else if !r.contains(Rights::SIGNAL) {
+                        continue;
+                    }
+                    let result = object_signal(&mut reg, &tables[p], h, clear, set);
+                    if !r.contains(Rights::SIGNAL) {
                         assert_eq!(result, Err(Status::AccessDenied), "{ctx}");
                     } else if (clear | set) & !abi::signals::USER_MASK != 0 {
                         assert_eq!(result, Err(Status::InvalidArgs), "{ctx}");
@@ -723,9 +717,7 @@ fn random_channels_agree_with_the_model() {
                                 }
                             }
                             let peer = peer.ok_or(Status::PeerClosed)?;
-                            let cost = data.len()
-                                + MSG_OVERHEAD
-                                + list.len() * std::mem::size_of::<kcore::handle::Entry>();
+                            let cost = kcore::ipc::message_cost(data.len(), list.len());
                             if m.objs[peer].queued_cost() + cost > m.objs[peer].capacity {
                                 hit[2] = true;
                                 return Err(Status::ShouldWait);
@@ -1382,7 +1374,7 @@ fn queued_handles_and_headers_count_against_the_budget() {
     // see it, and give it back exactly when the message is read or its channel destroyed.
     let (mut reg, mut t) = world();
     let (a, b) = channel_create(&mut reg.cx(), &mut t).unwrap();
-    assert_eq!(reg.cx().meter(), 0);
+    assert_eq!(reg.cx().queued_bytes_scan(), 0);
     let e = event_create(&mut reg.cx(), &mut t).unwrap();
     let dups: Vec<Handle> = (0..8)
         .map(|_| {
@@ -1391,20 +1383,28 @@ fn queued_handles_and_headers_count_against_the_budget() {
         })
         .collect();
     channel_write(&mut reg.cx(), &mut t, a, b"", &dups).unwrap();
-    let one = reg.cx().meter();
+    let one = reg.cx().queued_bytes_scan();
     assert!(one > 8 * 8, "handles are not free: {one}");
     channel_write(&mut reg.cx(), &mut t, a, b"", &[]).unwrap();
     assert!(
-        reg.cx().meter() > one,
+        reg.cx().queued_bytes_scan() > one,
         "even an empty message costs its header"
     );
     channel_read(&mut reg.cx(), &mut t, b, 0, 8).unwrap();
     channel_read(&mut reg.cx(), &mut t, b, 0, 8).unwrap();
-    assert_eq!(reg.cx().meter(), 0, "reading gives everything back");
+    assert_eq!(
+        reg.cx().queued_bytes_scan(),
+        0,
+        "reading gives everything back"
+    );
     channel_write(&mut reg.cx(), &mut t, a, b"xyz", &[]).unwrap();
     t.close(&mut reg.cx(), a).unwrap();
     t.close(&mut reg.cx(), b).unwrap();
-    assert_eq!(reg.cx().meter(), 0, "so does destroying the channel");
+    assert_eq!(
+        reg.cx().queued_bytes_scan(),
+        0,
+        "so does destroying the channel"
+    );
 }
 
 #[test]
@@ -1522,7 +1522,7 @@ fn random_reply_and_wait_agrees_with_the_reference() {
         )
         .unwrap();
         // (the binding's own charge on the meter)
-        let base = own.cx().meter();
+        let base = own.cx().queued_bytes_scan();
         let mut ans = Answer::new();
         let mut m = Ref {
             to_server: VecDeque::new(),
@@ -1561,11 +1561,11 @@ fn random_reply_and_wait_agrees_with_the_reference() {
                             },
                         }),
                     );
-                    let cost = data.len() + MSG_OVERHEAD + if with { ENTRY } else { 0 };
+                    let cost = kcore::ipc::message_cost(data.len(), usize::from(with));
                     let queued: usize = m
                         .to_server
                         .iter()
-                        .map(|&(_, w, _)| data.len() + MSG_OVERHEAD + if w { ENTRY } else { 0 })
+                        .map(|&(_, w, _)| kcore::ipc::message_cost(data.len(), usize::from(w)))
                         .sum();
                     if queued + cost <= CHANNEL_CAPACITY_DEFAULT {
                         r.unwrap_or_else(|e| panic!("{ctx}: {e:?}"));
@@ -1579,7 +1579,7 @@ fn random_reply_and_wait_agrees_with_the_reference() {
                 }
                 // the server replies and waits: the write, then the poll
                 1 => {
-                    let full = (m.to_client.len() + 1) * (data.len() + MSG_OVERHEAD)
+                    let full = (m.to_client.len() + 1) * kcore::ipc::message_cost(data.len(), 0)
                         > CHANNEL_CAPACITY_DEFAULT;
                     ans.fit(own.reg.shared()).unwrap();
                     let hot_write = {
@@ -1721,7 +1721,7 @@ fn random_reply_and_wait_agrees_with_the_reference() {
         // every message read gives its charge back
         while channel_read_in(&mut own.cx(), &mut t, server, 16, 4, &mut jobs).is_ok() {}
         while channel_read_in(&mut own.cx(), &mut t, client, 16, 4, &mut jobs).is_ok() {}
-        assert_eq!(own.cx().meter(), base, "seed {seed}: the meter");
+        assert_eq!(own.cx().queued_bytes_scan(), base, "seed {seed}: the meter");
         own.cx().obs_audit().unwrap();
     }
     assert!(

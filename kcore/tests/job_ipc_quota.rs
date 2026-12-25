@@ -276,7 +276,7 @@ fn random_operations_keep_the_ledger_equal_to_the_registrys_own_counts() {
         );
         assert_eq!(
             w.used(j, Resource::IpcBytes),
-            w.reg.cx().meter() as u64,
+            w.reg.cx().queued_bytes_scan() as u64,
             "step {step}: queued bytes"
         );
         assert!(w.used(j, Resource::Objects) <= 60 && w.used(j, Resource::IpcBytes) <= 3000);
@@ -299,7 +299,14 @@ fn port_bindings_are_charged_to_the_ports_job() {
     // (found by the S4.5c review: 255 ports x 256 bindings could fill the whole global budget
     // while the job's own usage read zero)
     let mut w = world();
-    let j = w.jobs.create(JobId::ROOT, limits(UNLIMITED, 320)).unwrap();
+    // (IPK4: a binding is charged what it holds of the heap, `BINDING_COST`, as the test's own ledger sees it)
+    let cost = ipc::BINDING_COST as u64;
+    // (and the port's first binding makes its index of keys, charged once and kept until the port goes)
+    let floor = ipc::KEYS_FLOOR_BYTES;
+    let j = w
+        .jobs
+        .create(JobId::ROOT, limits(UNLIMITED, 10 * cost + floor))
+        .unwrap();
     let port = w.port(j).unwrap();
     let ev = w.event(j).unwrap();
     let mut bound = 0u64;
@@ -317,10 +324,10 @@ fn port_bindings_are_charged_to_the_ports_job() {
         bound += 1;
         assert!(bound < 100, "the budget never applied");
     }
-    assert_eq!(bound, 10, "320 bytes at 32 a binding");
-    assert_eq!(w.used(j, Resource::IpcBytes), 320);
+    assert_eq!(bound, 10, "ten bindings' cost");
+    assert_eq!(w.used(j, Resource::IpcBytes), 10 * cost + floor);
     ipc::port_unbind_in(&mut w.reg.cx(), &w.table, port, 3, &mut w.jobs).unwrap();
-    assert_eq!(w.used(j, Resource::IpcBytes), 288);
+    assert_eq!(w.used(j, Resource::IpcBytes), 9 * cost + floor);
     assert!(
         ipc::port_bind_in(&mut w.reg.cx(), &w.table, port, ev, 1 << 3, 99, &mut w.jobs).is_ok(),
         "room after an unbind"
@@ -328,7 +335,11 @@ fn port_bindings_are_charged_to_the_ports_job() {
     // destroying the bound-to object prunes its bindings (and their charge) at the next look
     w.table.close(&mut w.reg.cx(), ev).unwrap();
     let _ = ipc::port_poll_in(&mut w.reg.cx(), &w.table, port, &mut w.jobs).unwrap();
-    assert_eq!(w.used(j, Resource::IpcBytes), 0);
+    assert_eq!(
+        w.used(j, Resource::IpcBytes),
+        floor,
+        "the index of keys stays with the port"
+    );
     // and a port that goes with bindings still on it gives them back
     let ev2 = w.event(j).unwrap();
     ipc::port_bind_in(&mut w.reg.cx(), &w.table, port, ev2, 1 << 3, 1, &mut w.jobs).unwrap();
@@ -370,9 +381,12 @@ fn swept_cycles_and_handles_in_flight_are_credited() {
         &mut w.jobs,
     )
     .unwrap();
-    assert_eq!(w.used(j, Resource::IpcBytes), w.reg.cx().meter() as u64);
+    assert_eq!(
+        w.used(j, Resource::IpcBytes),
+        w.reg.cx().queued_bytes_scan() as u64
+    );
     assert!(
-        w.reg.cx().meter() > 3 + 32,
+        w.reg.cx().queued_bytes_scan() > 3 + 32,
         "the handle entry is part of the cost"
     );
     // a cycle: each pair's far end travels in the other's queue; then every handle is dropped
@@ -384,7 +398,10 @@ fn swept_cycles_and_handles_in_flight_are_credited() {
     let swept = w.reg.sweep(&roots);
     assert!(swept >= 2, "the unreachable objects were destroyed");
     assert_eq!(w.used(j, Resource::Objects), w.reg.cx().live() as u64);
-    assert_eq!(w.used(j, Resource::IpcBytes), w.reg.cx().meter() as u64);
+    assert_eq!(
+        w.used(j, Resource::IpcBytes),
+        w.reg.cx().queued_bytes_scan() as u64
+    );
     assert_eq!(w.reg.cx().live(), 0);
     assert_eq!(w.used(j, Resource::IpcBytes), 0);
     // the job record lives while credits are pending and goes with the last one

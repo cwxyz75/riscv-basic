@@ -279,7 +279,11 @@ fn run_once() {
         let _ = dom.table.close(&mut dom.reg.cx(), e);
     }
     dom.table.close(&mut dom.reg.cx(), dom.port).unwrap();
-    assert_eq!(dom.reg.meter(), 0, "the meter after everything closed");
+    assert_eq!(
+        dom.reg.queued_bytes_scan(),
+        0,
+        "the meter after everything closed"
+    );
     let used = dom.jobs.usage(job).unwrap().get(Resource::IpcBytes);
     assert_eq!(used, 0, "the queued-data charge after everything closed");
 }
@@ -422,7 +426,11 @@ fn bound_ends(w: &Bound, keys: &[u64]) {
         0,
         "an object's list still names a binding the port ended"
     );
-    assert_eq!(g.meter(), 0, "the meter after every binding ended");
+    assert_eq!(
+        g.queued_bytes_scan(),
+        0,
+        "the meter after every binding ended"
+    );
 }
 
 /// P2a, P2b: two binders of **one key** (to two events, so the object's room is no help): exactly one is refused (INVALID_ARGS), the port holds one binding

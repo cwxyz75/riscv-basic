@@ -1463,6 +1463,11 @@ OLD_FILE_PATHS_SKIP = ("target", ".git", "node_modules", "third_party", "records
 OLD_PAGER_KINDS = re.compile(r"\bTRAP_DIRTY\b|\bvmo_flags::FILE\b|\bPAGER_VMO\b|\bis_file_pager\b|\bis_trapped\b|\bset_trap_dirty\b|\bFB_PAGER\b|\bvmos\.file_extent\(|\.trapped\(\)")
 
 
+# IPK4 (OD443): the system-wide cap on queued bytes is gone: the cap (`ipc_cap`), its three meter functions, the backstop (`ipc_bytes` of `Backstops`, `MAX_IPC_BYTES`) and
+# the registry's meter. Scanned and skipped as the paths above (the specs, which keep their dated amendments, and the records are history).
+OLD_IPC_CAP = re.compile(r"\bipc_cap\b|\bmeter_try_add\b|\bmeter_take_up_to\b|\bmeter_sub\b|\bMAX_IPC_BYTES\b|\bbackstops\(\)\.ipc_bytes\b|\bBackstops::ipc_bytes\b")
+
+
 def old_file_paths(files):
     """`files` maps a path to its text. Returns one problem per line that names a deleted file path."""
     out = []
@@ -1472,6 +1477,8 @@ def old_file_paths(files):
                 out.append(f"{name}:{n}: names a file path STR11 deleted (FileState, op::APPEND, op::DATA_VMO, rt::direct): {line.strip()[:80]}")
             if OLD_PAGER_KINDS.search(line):
                 out.append(f"{name}:{n}: names a kind of pager VMO that STR22 deleted (TRAP_DIRTY, vmo_flags::FILE, PAGER_VMO, is_file_pager, is_trapped, set_trap_dirty, FB_PAGER, Vmos::file_extent, Vmo::trapped): {line.strip()[:80]}")
+            if OLD_IPC_CAP.search(line):
+                out.append(f"{name}:{n}: names the system-wide cap on queued bytes that IPK4 deleted (ipc_cap, meter_try_add, meter_take_up_to, meter_sub, MAX_IPC_BYTES, Backstops::ipc_bytes): {line.strip()[:80]}")
     return out
 
 
@@ -1498,6 +1505,10 @@ def old_file_paths_self_test():
     for bad in ("flags: vmo_flags::FILE | vmo_flags::TRAP_DIRTY", "Rights::PAGER_VMO", "vmos.is_file_pager(id)", "vmos.set_trap_dirty(id)", "x.is_trapped(1)"):
         assert old_file_paths({"a.rs": bad}), f"not refused: {bad}"
     for good in ("vmo_flags::WRITER_PAYS", "Rights::PAGER_FILE", "TRAP_DIRTY_ISNT", "info::file_flags::PAGER", "the dirty trap"):
+        assert not old_file_paths({"a.rs": good}), f"refused: {good}"
+    for bad in ("let cap = reg.ipc_cap();", "shared.meter_try_add(n)", "reg.meter_take_up_to(a, b)", "x.meter_sub(1)", "abi::limits::MAX_IPC_BYTES", "backstops().ipc_bytes as u64"):
+        assert old_file_paths({"a.rs": bad}), f"not refused: {bad}"
+    for good in ("the job's ipc_bytes limit", "Limits { ipc_bytes: 1, ..x }", "queued_bytes_scan()", "charged_ipc_bytes", "meter reading"):
         assert not old_file_paths({"a.rs": good}), f"refused: {good}"
     assert check_old_file_paths() == [], f"the real tree: {check_old_file_paths()}"
     return 9

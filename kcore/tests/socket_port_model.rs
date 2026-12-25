@@ -334,34 +334,51 @@ fn port_bindings_have_no_fixed_cap() {
     port_bind(&mut reg.cx(), &t, port, e, 1 << 24, 7).unwrap();
 }
 
-/// KW1 (AC7): a port's bindings are bounded by the system-wide queued-data backstop (each costs 32 bytes of it, as SYSCALLS.md says), so a job with
-/// no queued-data limit still cannot grow one port's list (which `port_wait_many`, `object_signals` and every commit of a bound object walk) past a
-/// figure the kernel fixes: the bind past the backstop is NO_MEMORY and nothing changed, and an unbind makes room again.
+/// IPK4 (OD406 (3)): an object takes at most `MAX_BINDINGS_PER_OBJECT` bindings (from every port together) and a port holds at most as many, which bounds a wake of the
+/// object and the calls that walk a port's list, for a job with no queued-data limit: the bind past it is QUOTA and nothing changed, an unbind makes room again, and
+/// the count is the object's, not the port's.
 #[test]
-fn port_bindings_stop_at_the_system_queued_data_backstop() {
+fn an_object_takes_65536_bindings_and_no_more() {
     let (mut reg, mut t) = world();
-    reg.cx().set_caps(16384, 64 * 32);
+    reg.cx().set_object_cap(1 << 20);
     let port = port_create(&mut reg.cx(), &mut t).unwrap();
+    let port2 = port_create(&mut reg.cx(), &mut t).unwrap();
     let e = event_create(&mut reg.cx(), &mut t).unwrap();
-    let base = reg.cx().meter();
-    let room = (64 * 32 - base) / 32;
-    for k in 0..room as u64 {
+    let e2 = event_create(&mut reg.cx(), &mut t).unwrap();
+    let most = abi::limits::MAX_BINDINGS_PER_OBJECT as u64;
+    assert_eq!(most, 65_536);
+    for k in 0..most {
         port_bind(&mut reg.cx(), &t, port, e, 1 << 24, k).unwrap();
     }
-    let meter = reg.cx().meter();
+    let held = reg.cx().queued_bytes_scan();
     assert_eq!(
-        port_bind(&mut reg.cx(), &t, port, e, 1 << 24, 9999),
-        Err(Status::NoMemory),
-        "past the backstop"
+        port_bind(&mut reg.cx(), &t, port, e, 1 << 24, most),
+        Err(Status::Quota),
+        "the same object's 65,537th, on the same port"
     );
-    assert_eq!(reg.cx().meter(), meter, "nothing was charged");
     assert_eq!(
-        port_unbind(&mut reg.cx(), &t, port, 9999),
-        Err(Status::InvalidArgs),
-        "nothing was bound"
+        port_bind(&mut reg.cx(), &t, port2, e, 1 << 24, 0),
+        Err(Status::Quota),
+        "the object's bindings are counted from every port"
     );
-    port_unbind(&mut reg.cx(), &t, port, 0).unwrap();
-    port_bind(&mut reg.cx(), &t, port, e, 1 << 24, 9999).expect("room again after an unbind");
+    assert_eq!(
+        port_bind(&mut reg.cx(), &t, port, e2, 1 << 24, most),
+        Err(Status::Quota),
+        "a port holds no more than that either, of any objects"
+    );
+    assert_eq!(
+        reg.cx().queued_bytes_scan(),
+        held,
+        "a refusal charges nothing"
+    );
+    port_bind(&mut reg.cx(), &t, port2, e2, 1 << 24, 0).expect("another object on another port");
+    port_unbind(&mut reg.cx(), &t, port, 7).unwrap();
+    port_bind(&mut reg.cx(), &t, port2, e, 1 << 24, 1).expect("room again after an unbind");
+    assert_eq!(
+        port_bind(&mut reg.cx(), &t, port, e, 1 << 24, 7),
+        Err(Status::Quota),
+        "and the room was one"
+    );
 }
 
 #[test]
@@ -561,7 +578,7 @@ fn socket_pages_are_kernel_bytes_of_the_maker_and_go_back() {
     );
     assert_eq!(w.jobs.usage(w.job).unwrap().get(Resource::IpcBytes), 0);
     assert_eq!(
-        w.reg.cx().meter(),
+        w.reg.cx().queued_bytes_scan(),
         0,
         "the system's queued-data meter is not touched"
     );

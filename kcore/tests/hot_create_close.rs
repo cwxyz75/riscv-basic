@@ -276,7 +276,11 @@ fn a_hot_close_credits_the_job_back_exactly() {
     assert_eq!(usage(&w), before, "everything comes back, with no settle");
     assert_eq!(w.reg.cx().live(), 0);
     assert_eq!(w.reg.reg.timers.live(), 0);
-    assert_eq!(w.reg.cx().meter(), 0, "the queued bytes left the meter");
+    assert_eq!(
+        w.reg.cx().queued_bytes_scan(),
+        0,
+        "the queued bytes left the meter"
+    );
     // a close of a handle that is gone changes nothing
     assert_eq!(
         close_hot(&mut w, a).err(),
@@ -389,7 +393,7 @@ fn a_port_with_bindings_is_destroyed_with_them() {
         "the bindings' and the packet's bytes are credited"
     );
     assert_eq!(usage(&w).0, 2, "the two events are left");
-    assert_eq!(w.reg.cx().meter(), 0);
+    assert_eq!(w.reg.cx().queued_bytes_scan(), 0);
     // the events still signal (no binding is left to tell)
     object_signal(&mut w.reg.cx(), &w.t, e, 0, 1 << 24).unwrap();
     // the port count of the answers follows (a port made next finds room)
@@ -590,7 +594,7 @@ fn refusals_change_nothing() {
     w.t = HandleTable::new(kcore::handle::MAX_SLOTS);
     // the cap is exact (ORG2: no slack, no lists' room to wait for): hot creations stop at the cap and a close makes room again
     let cap = w.reg.cx().live() + 3;
-    w.reg.cx().set_caps(cap, abi::limits::MAX_IPC_BYTES);
+    w.reg.cx().set_object_cap(cap);
     let mut made = Vec::new();
     let refused = loop {
         match hot_event(&mut w) {

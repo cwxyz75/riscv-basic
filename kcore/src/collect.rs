@@ -364,6 +364,13 @@ pub struct Pass {
     cur: u32,
     /// Live objects whose queues the flood has yet to follow (through `Aux::glink`).
     work: u32,
+    /// The cell whose queue the subtract is partway through, and where its next slice resumes (IPK4: a queue is followed in slices of `HELD_SLICE_MSGS` messages,
+    /// `NIL` when none is).
+    sub_cell: u32,
+    sub_from: Option<u64>,
+    /// The same for the flood's object.
+    flood_cell: u32,
+    flood_from: Option<u64>,
     /// The pass's epoch.
     epoch: u64,
     /// Candidates marked, and objects freed, by the running pass.
@@ -390,6 +397,10 @@ impl Pass {
             built: NIL,
             cur: NIL,
             work: NIL,
+            sub_cell: NIL,
+            sub_from: None,
+            flood_cell: NIL,
+            flood_from: None,
             epoch: 0,
             cands: 0,
             freed: 0,
@@ -430,6 +441,8 @@ impl Pass {
         self.built = NIL;
         self.cur = NIL;
         self.work = NIL;
+        self.sub_cell = NIL;
+        self.flood_cell = NIL;
         self.cands = 0;
         self.freed = 0;
         self.stage = Stage::Gather;
@@ -463,13 +476,21 @@ impl Pass {
                     self.gather(cx, i);
                 }
                 Stage::Subtract => {
-                    let Some(i) = self.next_own(cx) else {
-                        self.cur = self.own;
-                        self.stage = Stage::Roots;
-                        continue;
+                    // (a cell whose queue is partway through goes on first)
+                    let i = if self.sub_cell != NIL {
+                        self.sub_cell
+                    } else {
+                        let Some(i) = self.next_own(cx) else {
+                            self.cur = self.own;
+                            self.stage = Stage::Roots;
+                            continue;
+                        };
+                        i
                     };
                     units = units.saturating_add(1);
-                    self.subtract(cx, i);
+                    let from = self.sub_from.take();
+                    self.sub_from = self.subtract(cx, i, from);
+                    self.sub_cell = if self.sub_from.is_some() { i } else { NIL };
                 }
                 Stage::Roots => {
                     let Some(i) = self.next_own(cx) else {
@@ -481,22 +502,30 @@ impl Pass {
                     self.root(cx, i);
                 }
                 Stage::Flood => {
-                    if self.work == NIL {
-                        self.work = cx.shared().take_greys();
-                    }
-                    if self.work == NIL {
-                        // (the decision: nothing to follow, nothing pushed, no barrier between its look and its push)
-                        if !cx.shared().barriers_quiet() {
-                            return SweepStep::More;
+                    // (an object whose queue is partway through goes on first)
+                    let i = if self.flood_cell != NIL {
+                        self.flood_cell
+                    } else {
+                        if self.work == NIL {
+                            self.work = cx.shared().take_greys();
                         }
-                        self.cur = self.own;
-                        self.stage = Stage::Free;
-                        continue;
-                    }
-                    let i = self.work;
-                    self.work = cx.shared().link(i, Link::Grey);
+                        if self.work == NIL {
+                            // (the decision: nothing to follow, nothing pushed, no barrier between its look and its push)
+                            if !cx.shared().barriers_quiet() {
+                                return SweepStep::More;
+                            }
+                            self.cur = self.own;
+                            self.stage = Stage::Free;
+                            continue;
+                        }
+                        let i = self.work;
+                        self.work = cx.shared().link(i, Link::Grey);
+                        i
+                    };
                     units = units.saturating_add(1);
-                    self.follow(cx, i);
+                    let from = self.flood_from.take();
+                    self.flood_from = self.follow(cx, i, from);
+                    self.flood_cell = if self.flood_from.is_some() { i } else { NIL };
                 }
                 Stage::Free => {
                     let Some(i) = self.next_own(cx) else {
@@ -609,17 +638,24 @@ impl Pass {
             && cx.shared().cells().mark(r.index()) == cand
     }
 
-    /// The subtract of cell `i`: if it holds a candidate, each entry of its queue that names a candidate takes one from that candidate's trial count.
-    fn subtract<T: Object>(&mut self, cx: &Cx<'_, T>, i: u32) {
+    /// The subtract of cell `i`, one slice of its queue (`Object::held_slice`, from where the last stopped): if it holds a candidate, each entry of the slice that
+    /// names a candidate takes one from that candidate's trial count. Where the next slice resumes (`None`: the cell is done).
+    ///
+    /// **A queue that changes between slices loses nothing (IPK4, INVARIANTS SW1):** a message put on it after the pass began named its handles' objects to the
+    /// write barrier at its send (`Shared::shade`: a candidate it names is live), and a message taken out was shaded at the read; so an entry that the cursor
+    /// passes before or after it changes is for an object that is live either way, and the trial count of one that is not is lowered once for each entry that stays.
+    fn subtract<T: Object>(&mut self, cx: &Cx<'_, T>, i: u32, from: Option<u64>) -> Option<u64> {
         let cand = self.epoch | CAND;
         if cx.shared().cells().mark(i) != cand {
-            return;
+            return None;
         }
         let shared = cx.shared();
         let cells = shared.cells();
+        let mut next = None;
+        let mut looked = 0usize;
         at_in(cx.shared().cells(), i, |slot| {
             let Some(o) = slot.obj.as_ref() else { return };
-            o.held(&mut |r| {
+            (looked, next) = o.held_slice(from, &mut |r| {
                 if Self::is_cand(cx, r, cand) {
                     crate::object::aux_do(cells, r.index(), |a| {
                         let g = a.gc.load(SeqCst);
@@ -628,6 +664,8 @@ impl Pass {
                 }
             });
         });
+        shared.held_visits_add(looked as u64);
+        next
     }
 
     /// The roots stage for cell `i`: a candidate with a reference from outside the candidates' queues is made live and pushed.
@@ -648,16 +686,19 @@ impl Pass {
         self.work = i;
     }
 
-    /// The flood from live object `i`: each candidate its queue names is made live and pushed.
-    fn follow<T: Object>(&mut self, cx: &Cx<'_, T>, i: u32) {
+    /// The flood from live object `i`, one slice of its queue: each candidate the slice names is made live and pushed. Where the next slice resumes (`None`: done).
+    /// A queue that changes between slices loses nothing, as for [`Pass::subtract`].
+    fn follow<T: Object>(&mut self, cx: &Cx<'_, T>, i: u32, from: Option<u64>) -> Option<u64> {
         let cand = self.epoch | CAND;
         let epoch = self.epoch;
         let shared = cx.shared();
         let cells = shared.cells();
         let mut found: u32 = NIL;
+        let mut next = None;
+        let mut looked = 0usize;
         at_in(cx.shared().cells(), i, |slot| {
             let Some(o) = slot.obj.as_ref() else { return };
-            o.held(&mut |r| {
+            (looked, next) = o.held_slice(from, &mut |r| {
                 if Self::is_cand(cx, r, cand) && cells.cas_mark(r.index(), cand, epoch) {
                     // (the swap's winner pushes: a chain through `glink`, joined to the work list below)
                     cx.shared().set_link(r.index(), Link::Grey, found);
@@ -665,10 +706,12 @@ impl Pass {
                 }
             });
         });
+        shared.held_visits_add(looked as u64);
         while found != NIL {
             let next = cx.shared().link(found, Link::Grey);
             self.push(cx, found);
             found = next;
         }
+        next
     }
 }

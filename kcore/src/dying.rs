@@ -27,6 +27,12 @@ use crate::observe::{Answer, Settled, View};
 
 /// How many references one look at a body takes out of it (a frame's array: bounded, no allocation).
 const BATCH: usize = 16;
+/// The bindings a destroyed port's slice frees at once (their buffer is a frame of its own: KT13).
+const WATCHED: usize = 4;
+
+/// The slots a destroyed port frees with its destruction (its bindings leaving their objects' lists, its slab dropped): a port with more keeps its body for the slices
+/// of [`Dying::pay`], as a channel end's queue of more than `INLINE_DROP_MSGS` messages does (IPK4).
+const INLINE_PORT_SLOTS: usize = 128;
 
 /// What a destruction reaches beyond the slots (shared references and the caller's own state): see the module.
 pub struct DyEnv<'a, T: Object> {
@@ -244,15 +250,16 @@ impl Dying {
     ) {
         // (the body is read where it lies and moved out of the caller's option once, at the end: a by-value argument is a copy of it in this frame, and
         // another into the slot's closure, KT13)
-        let Some(t) = taken.as_ref() else {
+        let Some(t) = taken.as_mut() else {
             return;
         };
-        let obj = &t.0;
         let (job, retire, gen) = (t.1, t.2, t.3);
+        let obj = &mut t.0;
         let shared = env.shared;
         let cells = shared.cells();
-        // (the port's queue, with the bytes it is charged and metered, is let go in the frame that took it: it is not kept across the rest)
-        let (q_charged, q_meter) = begin_unpublish(env, id, obj, gen);
+        // (the port's queue, with the bytes it is charged, is let go in the frame that took it: it is not kept across the rest, except the slots of a big port, which
+        // the body keeps for the dying list's slices)
+        let q_charged = begin_unpublish(env, id, obj, gen);
         // (KLIM11: the object leaves its job's lists **before** the credit, which gives back the use that keeps the job's record: a record freed with a list
         // still naming this object would meet a late removal on a free slot)
         env.untrack(obj, id, job);
@@ -263,7 +270,6 @@ impl Dying {
                 obj.record_bytes(),
             );
         }
-        shared.meter_sub(obj.meter().saturating_add(q_meter));
         obj.for_each_watched(&mut |o, slot| bound_remove_in(cells, o, id, slot));
         let holds = obj.held_count() > 0 || obj.shell_units() > 0;
         if !holds && !obj.needs_cleanup() {
@@ -302,6 +308,7 @@ impl Dying {
             let i = self.head;
             let want = budget.saturating_sub(units).clamp(1, BATCH);
             let mut buf = [ObjId::from_parts(0, 0); BATCH];
+            let mut slots = 0usize;
             let mut n = 0usize;
             // (nothing taken, but work done: references remain past what one call looks at, or messages were freed and more remain: KLIM6)
             let mut more = false;
@@ -311,13 +318,14 @@ impl Dying {
                     if let Some(window) = buf.get_mut(..want) {
                         n = o.take_held(window);
                     }
-                    if n == 0 {
-                        more = o.held_count() > 0 || o.shed(BATCH);
-                    }
                 }
             });
             if n == 0 {
-                units = units.saturating_add(1);
+                // (a destroyed port's slots, IPK4, and what else the body sheds; a frame of its own for the bindings' buffer)
+                (slots, more) = Self::pay_slots(env, i, want);
+            }
+            if n == 0 {
+                units = units.saturating_add(slots.max(1));
                 if !more {
                     self.finish(env, i);
                 }
@@ -332,6 +340,28 @@ impl Dying {
             units = units.saturating_add(n);
         }
         units
+    }
+
+    /// One slice of the body in slot `i` that holds no references to take: a destroyed port's slots (each binding leaves its object's list, in a take of the object's
+    /// lock with no lock of the port's slot held), then what the body sheds. Returns the units of slots freed and whether work remains (a frame of its own: KT13).
+    #[inline(never)]
+    fn pay_slots<T: Object>(env: &mut DyEnv<'_, T>, i: u32, want: usize) -> (usize, bool) {
+        // (`(bound object, the port, the binding's slot)` of the bindings the slots held)
+        let mut watched = [(ObjId::from_parts(0, 0), ObjId::from_parts(0, 0), 0u32); WATCHED];
+        let (mut slots, mut nw) = (0usize, 0usize);
+        let mut more = false;
+        at_in(env.shared.cells(), i, |s| {
+            if let Some(o) = s.obj.as_mut() {
+                if let Some(window) = watched.get_mut(..want.min(WATCHED)) {
+                    (slots, nw) = o.take_watched(window);
+                }
+                more = slots > 0 || o.held_count() > 0 || o.shed(BATCH);
+            }
+        });
+        for &(o, port, slot) in watched.iter().take(nw) {
+            bound_remove_in(env.shared.cells(), o, port, slot);
+        }
+        (slots, more)
     }
 
     /// The top slot's body holds no more references: its destruction is finished. A kind with a cleanup goes to the ready list; any other leaves: the
@@ -402,15 +432,11 @@ impl Dying {
     }
 }
 
-/// The first half of [`Dying::begin`]: the slot published not live, a port's queue taken out and its observers and bindings told, and the queue's charge and
-/// meter (what `begin` gives back). A frame of its own (KT13).
+/// The first half of [`Dying::begin`]: the slot published not live, a port's queue taken out and its observers and bindings told, and the queue's charge (what
+/// `begin` gives back). A port with more than [`INLINE_PORT_SLOTS`] slots keeps them in its body (`Object::adopt_q`), and its bindings leave their objects' lists, and
+/// its slots are freed, in the slices of [`Dying::pay`] (IPK4); a smaller one is finished here. A frame of its own (KT13).
 #[inline(never)]
-fn begin_unpublish<T: Object>(
-    env: &mut DyEnv<'_, T>,
-    id: ObjId,
-    obj: &T,
-    gen: u64,
-) -> (usize, usize) {
+fn begin_unpublish<T: Object>(env: &mut DyEnv<'_, T>, id: ObjId, obj: &mut T, gen: u64) -> usize {
     let shared = env.shared;
     let cells = shared.cells();
     cells.publish(id.index(), gen, false);
@@ -421,11 +447,14 @@ fn begin_unpublish<T: Object>(
         cells.with_qcell(id.index(), &mut |c| q = c.close());
     }
     env.view().destroyed(id, Some(&mut q));
-    T::q_for_each_watched(&q, &mut |o, slot| bound_remove_in(cells, o, id, slot));
+    let charged = T::q_charged(&q);
+    if !(port && T::q_units(&q) > INLINE_PORT_SLOTS && obj.adopt_q(id, &mut q)) {
+        T::q_for_each_watched(&q, &mut |o, slot| bound_remove_in(cells, o, id, slot));
+    }
     if port {
         shared.obs_counters().port_gone();
     }
-    (T::q_charged(&q), T::q_meter(&q))
+    charged
 }
 
 /// The body of a destruction that keeps its slot moved into it, out of the caller's option (a frame of its own: the temporaries of the move are not part of

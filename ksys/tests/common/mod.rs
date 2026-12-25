@@ -633,10 +633,10 @@ pub fn baseline(w: &mut World) -> Result<(), String> {
             ));
         }
     }
-    if w.objs.meter() != 0 {
+    if w.objs.queued_bytes_scan() != 0 {
         return Err(format!(
             "the object meter reads {} after everything was closed",
-            w.objs.meter()
+            w.objs.queued_bytes_scan()
         ));
     }
     frame_accounting(w)
