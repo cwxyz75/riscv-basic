@@ -131,6 +131,17 @@ impl BlkDevice {
     /// Ask the driver on `ch` for its size and attach a ring to it. The channel is used by this value from now on; it is not
     /// closed when the value is dropped (the caller may hand the device on: a later `open` replaces the ring).
     pub fn open(ch: u64) -> Option<BlkDevice> {
+        Self::open_with(ch, true)
+    }
+
+    /// [`BlkDevice::open`] for a service loop, which binds the channel to its own port for [`DOORBELL`] (see the module's last paragraph) and
+    /// never sleeps in a wait here: the device has no port of its own (a second EDGE binding would only leave a stale edge to wake a sleep for
+    /// nothing), and `completion(true, ..)` answers like `completion(false, ..)`.
+    pub fn open_in_loop(ch: u64) -> Option<BlkDevice> {
+        Self::open_with(ch, false)
+    }
+
+    fn open_with(ch: u64, sleeps: bool) -> Option<BlkDevice> {
         let mut reply = [0u8; 64];
         let n = request(ch, 1, Op::Info, &[], &mut reply, &mut [])?;
         let info = blk::decode_info(&reply[blk::REPLY_HEADER..n])?;
@@ -141,7 +152,11 @@ impl BlkDevice {
         let (sq_shape, cq_shape) = (sq_shape()?, cq_shape()?);
         let mut area = Area::new();
         // (bound before the attach: the driver rings only once it has the ring, and every ring is an edge for this binding)
-        let bell = ChannelBell::bind(ch, DOORBELL).ok()?;
+        let bell = if sleeps {
+            ChannelBell::bind(ch, DOORBELL).ok()?
+        } else {
+            ChannelBell::ringer(ch, DOORBELL)
+        };
         let mut reply = [0u8; 64];
         let attach = Op::Attach {
             data_bytes: DATA_BYTES,
@@ -289,7 +304,7 @@ impl BlkDevice {
             if !self.cq.announce() {
                 continue;
             }
-            if !wait {
+            if !wait || !self.bell.sleeps() {
                 return Ok(false);
             }
             let slept = self.bell.sleep(u64::MAX);

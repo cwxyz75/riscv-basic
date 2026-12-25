@@ -2758,6 +2758,8 @@ pub fn net_tcp_churn() -> Outcome {
         let mut client2 = f.connect(b"net")?;
         let t0 = sys::clock_get();
         let pool_base = netd_counter(&mut cfg, proto::net::netd_stat::POOL_USED)?;
+        // (SKT9: the stack's counters before the churn, for the figures printed at its end)
+        let stats0 = cfg.stats(t(5000)).map_err(|_| msg_at(line!()))?;
         // ---- in sequence: one listener, N connections, four ways to end
         let n_seq = if full { 2000 } else { 100 };
         let l = sa
@@ -2880,6 +2882,19 @@ pub fn net_tcp_churn() -> Outcome {
             "s9: churn done ({n_seq} in sequence, {rounds} rounds of 32) in {secs} s\n"
         );
         sys::debug_write(msg.as_bytes());
+        // the stack's counters over the churn: every counter that moved, as `id:delta` (the stack's own are 1000 and up: WAKES 1000; the ring's
+        // frames and doorbells follow the core's counters)
+        if let Ok(stats1) = cfg.stats(t(5000)) {
+            let mut line = alloc::string::String::from("s9: churn counters:");
+            for (id, v) in stats1.iter().map(|s| (s.0, s.1)) {
+                let before = stats0.iter().find(|s| s.0 == id).map_or(0, |s| s.1);
+                if v != before {
+                    line.push_str(&alloc::format!(" {id}:{}", v.wrapping_sub(before)));
+                }
+            }
+            line.push('\n');
+            sys::debug_write(line.as_bytes());
+        }
         Ok(())
     })();
     f.close();
