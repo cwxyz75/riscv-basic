@@ -175,18 +175,32 @@ fn options_are_accepted_or_refused_as_the_spec_says() {
         set_option(SOL_SOCKET, SO_RCVTIMEO, &timeval(0, 1_000_000)),
         Err(EINVAL)
     );
-    // linger: off, abort ({1,0}), anything else is EINVAL
+    // linger: every value is accepted (S9-SPEC 9.4, as amended on 2026-12-20): off, abort ({1,0}), a time to wait for the peer, and Linux's reading
+    // of a negative time (no wait, no abort)
     assert_eq!(
         set_option(SOL_SOCKET, SO_LINGER, &[int(0), int(0)].concat()),
-        Ok(SetOpt::LingerAbort(false))
+        Ok(SetOpt::Linger(Linger::Off))
+    );
+    assert_eq!(
+        set_option(SOL_SOCKET, SO_LINGER, &[int(0), int(7)].concat()),
+        Ok(SetOpt::Linger(Linger::Off))
     );
     assert_eq!(
         set_option(SOL_SOCKET, SO_LINGER, &[int(1), int(0)].concat()),
-        Ok(SetOpt::LingerAbort(true))
+        Ok(SetOpt::Linger(Linger::Abort))
     );
     assert_eq!(
         set_option(SOL_SOCKET, SO_LINGER, &[int(1), int(5)].concat()),
-        Err(EINVAL)
+        Ok(SetOpt::Linger(Linger::Wait(5)))
+    );
+    assert_eq!(
+        set_option(SOL_SOCKET, SO_LINGER, &[int(1), int(-1)].concat()),
+        Ok(SetOpt::Linger(Linger::Off))
+    );
+    assert_eq!(
+        set_option(SOL_SOCKET, SO_LINGER, &int(1)),
+        Err(EINVAL),
+        "a struct linger is eight bytes"
     );
     // refused, never silently
     assert_eq!(
@@ -236,10 +250,6 @@ fn poll_reports_what_the_table_says() {
         "errors are always reported"
     );
     // connecting: writable when the outcome is known; a failure adds POLLERR; never readable
-    assert_eq!(poll_connecting(POLLOUT, false, false), 0);
-    assert_eq!(poll_connecting(POLLOUT, true, false), POLLOUT);
-    assert_eq!(poll_connecting(POLLOUT, true, true), POLLOUT | POLLERR);
-    assert_eq!(poll_connecting(POLLIN, true, false), 0);
 }
 
 /// EPL1: the signals bound are exactly those a wait needs. For every kind, request, local state and set of signals: something to
@@ -352,4 +362,177 @@ fn only_the_programs_own_timeout_gives_eagain() {
     for s in -200..=64 {
         assert_ne!(errno_of_status(s), EAGAIN, "stack status {s}");
     }
+}
+
+// ---------------------------------------------------------------------------------------------------- SKT1: a stream's state is bits on its socket
+
+const CONNECTED: u32 = proto::net::bits::CONNECTED;
+const FAILED: u32 = proto::net::bits::CONNECT_FAILED;
+const FIN: u32 = proto::net::bits::FIN;
+const RESET: u32 = proto::net::bits::RESET;
+
+/// The physical states of a stream's socket: the connect has one outcome, FIN and RESET come only to a connection that was established, and a
+/// shutdown (WRITE_CLOSED) follows a bit that explains it.
+fn physical(sig: u32) -> bool {
+    use abi::signals as s;
+    let (up, failed) = (sig & CONNECTED != 0, sig & FAILED != 0);
+    !(up && failed)
+        && (up || sig & (FIN | RESET) == 0)
+        && (sig & s::WRITE_CLOSED == 0 || sig & (FIN | RESET) != 0)
+}
+
+/// Linux's rules for a TCP socket's poll (`tcp_poll`), written out for the stream's states, against the table: the events of every (bits, socket
+/// signals) pair of the stream states a connection goes through.
+#[test]
+fn a_streams_events_follow_linuxs_rules_for_every_state() {
+    use abi::signals as s;
+    let all = POLLIN | POLLOUT | POLLRDHUP;
+    let l = Local::default();
+    let ev = |sig: u32| reported(events(Kind::Stream, sig, l), all);
+    // connecting: nothing, whatever the socket's room (a fresh pair is writable)
+    assert_eq!(ev(s::WRITABLE), 0);
+    assert_eq!(ev(0), 0);
+    // the connect failed (refused, unreachable, timed out): the outcome is known and it is an error; never readable
+    assert_eq!(ev(FAILED | s::WRITABLE), POLLOUT | POLLERR);
+    assert_eq!(ev(FAILED | s::PEER_CLOSED), POLLOUT | POLLERR);
+    // the stack died while connecting: the socket peer-closed with no bit is a failed connect
+    assert_eq!(ev(s::PEER_CLOSED), POLLOUT | POLLERR);
+    // up, quiet
+    assert_eq!(ev(CONNECTED | s::WRITABLE), POLLOUT);
+    assert_eq!(ev(CONNECTED), 0, "no room, nothing to read");
+    assert_eq!(ev(CONNECTED | s::WRITABLE | s::READABLE), POLLIN | POLLOUT);
+    // the peer's FIN: bit first, then the end of the byte stream (the stack shuts its end): readable (end of file), RDHUP, and no error
+    assert_eq!(
+        ev(CONNECTED | FIN | s::WRITE_CLOSED | s::WRITABLE),
+        POLLIN | POLLOUT | POLLRDHUP
+    );
+    // and when the stack has closed its end after a clean end
+    assert_eq!(
+        ev(CONNECTED | FIN | s::PEER_CLOSED),
+        POLLIN | POLLOUT | POLLRDHUP | POLLHUP
+    );
+    // a reset: the error and the hangup, readable for what is left, writable (a write answers at once)
+    assert_eq!(
+        ev(CONNECTED | RESET | s::PEER_CLOSED),
+        POLLIN | POLLOUT | POLLRDHUP | POLLHUP | POLLERR
+    );
+    // the stack died after the connection was up: neither bit, the socket peer-closed: the same as a reset
+    assert_eq!(
+        ev(CONNECTED | s::PEER_CLOSED),
+        POLLIN | POLLOUT | POLLRDHUP | POLLHUP | POLLERR
+    );
+    // errors and hangups are told whether asked for or not
+    assert_eq!(
+        reported(
+            events(Kind::Stream, CONNECTED | RESET | s::PEER_CLOSED, l),
+            0
+        ),
+        POLLHUP | POLLERR
+    );
+    assert_eq!(
+        reported(events(Kind::Stream, FAILED, l), POLLIN),
+        POLLERR,
+        "asked only for POLLIN"
+    );
+    // our own shutdown (SHUT_WR) after the peer's end: a hangup, as on Linux
+    let shut = Local { shut_wr: true, ..l };
+    assert_eq!(
+        reported(
+            events(Kind::Stream, CONNECTED | FIN | s::WRITE_CLOSED, shut),
+            all
+        ),
+        all | POLLHUP
+    );
+}
+
+/// The end of the byte stream and the reset, from the bits: clean only with the peer's FIN seen and no reset; a stack that died is a reset.
+#[test]
+fn the_end_of_a_stream_is_clean_only_with_its_fin_and_no_reset() {
+    use abi::signals as s;
+    use proto::net::bits::{is_clean_end, is_reset};
+    assert!(is_clean_end(CONNECTED | FIN | s::PEER_CLOSED));
+    assert!(!is_reset(CONNECTED | FIN | s::PEER_CLOSED));
+    assert!(!is_clean_end(CONNECTED | RESET | s::PEER_CLOSED));
+    assert!(is_reset(CONNECTED | RESET | s::PEER_CLOSED));
+    // a reset after the FIN (the peer's RST while its data was being read): the reset wins
+    assert!(is_clean_end(CONNECTED | FIN | RESET | s::PEER_CLOSED));
+    assert!(is_reset(CONNECTED | FIN | RESET));
+    // the stack died: the socket peer-closed with neither bit
+    assert!(is_reset(CONNECTED | s::PEER_CLOSED));
+    assert!(!is_clean_end(CONNECTED | s::PEER_CLOSED));
+    // still alive: nothing to say yet
+    assert!(!is_reset(CONNECTED | s::WRITABLE));
+}
+
+/// EPL1 for a stream: with the bits and the socket's signals as they are now, the signals watched are exactly those whose rising adds something to be
+/// told. A watched signal with nothing to report would spin a level-triggered wait; a report with no watched signal is a lost wake. Every pair of
+/// physical states `now` before `then` (signals only rise), every request, every local state.
+#[test]
+fn a_streams_watched_signals_are_neither_too_many_nor_too_few() {
+    use abi::signals as s;
+    let bits = [
+        CONNECTED,
+        FAILED,
+        FIN,
+        RESET,
+        s::READABLE,
+        s::WRITABLE,
+        s::PEER_CLOSED,
+        s::WRITE_CLOSED,
+    ];
+    let asks = [POLLIN, POLLOUT, POLLRDHUP];
+    let sig_of = |set: usize| {
+        (0..bits.len())
+            .filter(|i| set >> i & 1 != 0)
+            .fold(0, |m, i| m | bits[i])
+    };
+    let mut pairs = 0u32;
+    for a in 0..1 << asks.len() {
+        let want = (0..asks.len())
+            .filter(|i| a >> i & 1 != 0)
+            .fold(0, |w, i| w | asks[i]);
+        for lo in 0..4 {
+            let local = Local {
+                shut_rd: lo & 1 != 0,
+                shut_wr: lo & 2 != 0,
+                ..Local::default()
+            };
+            for now_set in 0..1usize << bits.len() {
+                let now = sig_of(now_set);
+                if !physical(now) {
+                    continue;
+                }
+                let mask = stream_signals_to_watch(want, local, now);
+                let told_now = reported(events(Kind::Stream, now, local), want);
+                // no spin: with nothing to tell now, no watched signal is up
+                if told_now == 0 {
+                    assert_eq!(mask & now, 0, "spin: want {want:#x} {local:?} now {now:#x}");
+                }
+                for then_set in 0..1usize << bits.len() {
+                    let then = sig_of(then_set);
+                    if then_set & now_set != now_set || then == now || !physical(then) {
+                        continue;
+                    }
+                    let rose = then & !now;
+                    // (a bit is set before the end it explains: not after)
+                    if now & (s::PEER_CLOSED | s::WRITE_CLOSED) != 0 && rose & (FIN | RESET) != 0 {
+                        continue;
+                    }
+                    if now & (CONNECTED | FAILED) == 0 && rose & (FIN | RESET) != 0 {
+                        continue;
+                    }
+                    pairs += 1;
+                    let told_then = reported(events(Kind::Stream, then, local), want);
+                    if told_then != told_now {
+                        assert_ne!(
+                            rose & mask,
+                            0,
+                            "lost wake: want {want:#x} {local:?} {now:#x} -> {then:#x} (mask {mask:#x})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(pairs > 1000, "the table was walked: {pairs}");
 }

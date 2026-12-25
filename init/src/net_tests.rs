@@ -2383,34 +2383,16 @@ pub fn net_stream_quotas_and_bad_handles() -> Outcome {
             ensure_eq!(st, 0, "a stream endpoint opened");
             Ok(mine)
         };
-        // sends Connect with `h` and returns what the stack answered first: Ok(true) Connected, Ok(false) failed with `status`
+        // calls Connect with `h` and returns what the stack answered at once: Ok(()) the connect started, Err(status) it was refused (SKT1: a call)
         let try_connect = |mine: u64, h: u64| -> Result<Result<(), i32>, Detail> {
-            let msg = proto::net::encode_connect(1, [10, 0, 2, 15], 7102, 0, 0);
-            let w = sys::channel_write(mine, msg.as_ptr(), msg.len(), [h].as_ptr(), 1);
-            ensure_eq!(w.status, 0, "the connect request was sent");
-            let wait = sys::object_wait(mine, sig::READABLE | sig::PEER_CLOSED, t(10_000));
-            ensure_eq!(wait.status, 0, "an answer");
-            let mut b = [0u8; 64];
-            let r = sys::channel_read(mine, b.as_mut_ptr(), 64, core::ptr::null_mut(), 0);
-            ensure_eq!(r.status, 0, "the notice");
-            match proto::net::decode_ep_event(&b[..r.a1]) {
-                Some(proto::net::EpEvent::ConnInfo { code, .. })
-                    if code == proto::net::notice::CONNECTED =>
-                {
-                    Ok(Ok(()))
-                }
-                Some(proto::net::EpEvent::Notice { code, detail, .. })
-                    if code == proto::net::notice::CONNECT_FAILED =>
-                {
-                    Ok(Err(detail as i32))
-                }
-                other => {
-                    let mut d = Detail::new();
-                    let _ =
-                        core::fmt::Write::write_fmt(&mut d, format_args!("unexpected {other:?}"));
-                    Err(d)
-                }
-            }
+            let msg = proto::net::encode_connect([10, 0, 2, 15], 7102, 0, 0);
+            let mut rep = [0u8; 64];
+            let (n, _) = rt::rpc::call(mine, &msg, &[h], &mut rep, &mut [], t(10_000))
+                .map_err(|_| msg_at(line!()))?;
+            let Some((status, _)) = proto::net::decode_ep_reply(&rep[..n]) else {
+                return Err(msg_at(line!()));
+            };
+            Ok(if status == 0 { Ok(()) } else { Err(status) })
         };
         let bad = proto::net::status::BAD_HANDLE;
         // a channel
@@ -2434,6 +2416,14 @@ pub fn net_stream_quotas_and_bad_handles() -> Outcome {
             Ok(()),
             "the first use of a socket is fine"
         );
+        // (and the connection is made: the bit on the client's end, which `pb` is)
+        let up = sys::object_wait(
+            pb,
+            proto::net::bits::CONNECTED | proto::net::bits::CONNECT_FAILED,
+            t(10_000),
+        );
+        ensure_eq!(up.status, 0, "an outcome");
+        ensure!(up.a1 as u32 & proto::net::bits::CONNECTED != 0, "connected");
         let e3 = open_raw(&mut client)?;
         ensure_eq!(
             try_connect(e3, dup.a1 as u64)?,
@@ -2758,6 +2748,8 @@ pub fn net_tcp_churn() -> Outcome {
         let mut client2 = f.connect(b"net")?;
         let t0 = sys::clock_get();
         let pool_base = netd_counter(&mut cfg, proto::net::netd_stat::POOL_USED)?;
+        // (SKT9: the stack's counters before the churn, for the figures printed at its end)
+        let stats0 = cfg.stats(t(5000)).map_err(|_| msg_at(line!()))?;
         // ---- in sequence: one listener, N connections, four ways to end
         let n_seq = if full { 2000 } else { 100 };
         let l = sa
@@ -2880,6 +2872,19 @@ pub fn net_tcp_churn() -> Outcome {
             "s9: churn done ({n_seq} in sequence, {rounds} rounds of 32) in {secs} s\n"
         );
         sys::debug_write(msg.as_bytes());
+        // the stack's counters over the churn: every counter that moved, as `id:delta` (the stack's own are 1000 and up: WAKES 1000; the ring's
+        // frames and doorbells follow the core's counters)
+        if let Ok(stats1) = cfg.stats(t(5000)) {
+            let mut line = alloc::string::String::from("s9: churn counters:");
+            for (id, v) in stats1.iter().map(|s| (s.0, s.1)) {
+                let before = stats0.iter().find(|s| s.0 == id).map_or(0, |s| s.1);
+                if v != before {
+                    line.push_str(&alloc::format!(" {id}:{}", v.wrapping_sub(before)));
+                }
+            }
+            line.push('\n');
+            sys::debug_write(line.as_bytes());
+        }
         Ok(())
     })();
     f.close();
@@ -3637,10 +3642,31 @@ fn post_accept_by_hand(lch: u64, cookie: u32) -> Result<(u64, u64), Detail> {
     Ok((cmine, smine))
 }
 
-/// OD207 (T300): `Connect` and `Accept` are idempotent by their cookie. A client posts an accept, then posts again with the same
+/// A `Connect` called by hand on a stream's endpoint channel with a fresh socket pair: the end the client keeps, and the status the stack answered.
+fn connect_by_hand(ch: u64, dst: [u8; 4], port: u16) -> Result<(u64, i32), Detail> {
+    let sock = ok(sys::socket_create(), "socket_create")?;
+    let (mine, theirs) = (sock.a1 as u64, sock.a2 as u64);
+    let msg = proto::net::encode_connect(dst, port, 0, 0);
+    let mut rep = [0u8; 64];
+    let (n, _) = rt::rpc::call(
+        ch,
+        &msg,
+        &[theirs],
+        &mut rep,
+        &mut [],
+        sys::clock_get() + 10_000,
+    )
+    .map_err(|_| msg_at(line!()))?;
+    let Some((status, _)) = proto::net::decode_ep_reply(&rep[..n]) else {
+        return Err(msg_at(line!()));
+    };
+    Ok((mine, status))
+}
+
+/// OD207 (T300): `Accept` is idempotent by its cookie (`Connect` has no cookie since SKT1: it is a call, and a second one is `ALREADY_CONNECTED`). A client posts an accept, then posts again with the same
 /// cookie (as one that lost the notice would): the stack posts one accept, a peer's connection makes one `Accepted`, the handles of
 /// the repeat are closed, and a repeat after the answer gets the same `Accepted` again without a second accept being posted. A fresh
-/// cookie is a second accept. A repeated `Connect` cookie gets the same `Connected` again, not `AlreadyConnected`.
+/// cookie is a second accept.
 pub fn net_stream_cookies() -> Outcome {
     // (the stack also says `AcceptStarved` on a listener whose peer found no room in the backlog, and `Queued` for each connection that
     // waits for an accept: neither is what these checks are about)
@@ -3765,70 +3791,55 @@ pub fn net_stream_cookies() -> Outcome {
             }
         }
         quiet(lch)?;
-        // Connect: a repeated cookie on an established stream gets the same Connected, not AlreadyConnected. (The first Connected was
-        // read by `finish_connect`; the library fixes the cookie at 1.)
-        let sock = ok(sys::socket_create(), "socket_create")?;
-        let (smine, stheirs) = (sock.a1 as u64, sock.a2 as u64);
+        // Connect is a call with no cookie (SKT1): a second Connect on an established stream is ALREADY_CONNECTED, and the stack closes the socket it
+        // carried. (The first one was made by `begin_connect`.)
         let stream_ch = a.channel();
-        let msg = pn::encode_connect(1, [10, 0, 2, 15], 8100, 0, 0);
-        raw_request(stream_ch, &msg, &[stheirs])?;
-        match pn::decode_ep_event(&message(stream_ch)?) {
-            Some(EpEvent::ConnInfo {
-                code: pn::notice::CONNECTED,
-                cookie: 1,
-                ..
-            }) => {}
-            _ => return Err(detail("a repeated Connect cookie: Connected again")),
-        }
+        let (smine, status) = connect_by_hand(stream_ch, [10, 0, 2, 15], 8100)?;
+        ensure_eq!(
+            status,
+            pn::status::ALREADY_CONNECTED,
+            "a second Connect on an established stream"
+        );
         ensure_eq!(
             sys::object_wait(smine, sig::PEER_CLOSED, t(3000)).status,
             0,
-            "the socket of the repeated Connect is closed by the stack"
+            "the socket of the second Connect is closed by the stack"
         );
-        quiet(stream_ch)?;
-        // Connect, repeated while the first is still Connecting (nothing answers at this address): one connection, and the handle of
-        // the repeat is closed; an Abort ends the attempt with exactly one ConnectFailed, and a repeat after that answer (a refused
-        // request, repeated) gets the same ConnectFailed again, not AlreadyConnected or a second attempt.
+        // Connect, repeated while the first is still Connecting (nothing answers at this address): one connection, ALREADY_CONNECTED, and the
+        // handle of the repeat is closed; an Abort ends the attempt with the bit CONNECT_FAILED on the socket, and a repeat after that is still
+        // ALREADY_CONNECTED (the record stays), never a second attempt.
         let pending = net
             .begin_connect([10, 0, 2, 77], 9, 0, 0, 0, t(5000))
             .map_err(|_| msg_at(line!()))?;
         let pch = pending.channel();
-        let again = |cookie: u32| -> Result<u64, Detail> {
-            let sock = ok(sys::socket_create(), "socket_create")?;
-            let (mine, theirs) = (sock.a1 as u64, sock.a2 as u64);
-            let msg = pn::encode_connect(cookie, [10, 0, 2, 77], 9, 0, 0);
-            raw_request(pch, &msg, &[theirs])?;
-            Ok(mine)
-        };
-        let m1 = again(1)?;
+        let (m1, status) = connect_by_hand(pch, [10, 0, 2, 77], 9)?;
+        ensure_eq!(
+            status,
+            pn::status::ALREADY_CONNECTED,
+            "a Connect repeated while Connecting"
+        );
         ensure_eq!(
             sys::object_wait(m1, sig::PEER_CLOSED, t(3000)).status,
             0,
             "the socket of a Connect repeated while Connecting is closed"
         );
         raw_request(pch, &pn::encode_abort(), &[])?;
-        let failed = message(pch)?;
-        match pn::decode_ep_event(&failed) {
-            Some(EpEvent::Notice {
-                code: pn::notice::CONNECT_FAILED,
-                cookie: 1,
-                ..
-            }) => {}
-            _ => return Err(detail("an aborted Connect ends with one ConnectFailed")),
-        }
-        quiet(pch)?;
-        let m2 = again(1)?;
         ensure_eq!(
-            message(pch)?,
-            failed,
-            "a repeat after the failure gets the same ConnectFailed again"
+            pending.finish_connect(t(5000)).is_err(),
+            true,
+            "an aborted Connect ends in the bit CONNECT_FAILED"
+        );
+        let (m2, status) = connect_by_hand(pch, [10, 0, 2, 77], 9)?;
+        ensure_eq!(
+            status,
+            pn::status::ALREADY_CONNECTED,
+            "a repeat after the failure"
         );
         ensure_eq!(
             sys::object_wait(m2, sig::PEER_CLOSED, t(3000)).status,
             0,
             "and its socket is closed"
         );
-        quiet(pch)?;
         // forget-on-cancel: an accept the client cancels (closes its channel) is forgotten, and a new cookie works at once
         let (c5, s5) = post_accept_by_hand(lch, 50)?;
         sys::handle_close(c5);
@@ -4274,11 +4285,22 @@ fn hand_connect(net: &rt::net::Net, hand: &stream_proto::Hand, port: u16) -> Res
         )
         .map_err(|_| msg_at(line!()))?;
     ensure_eq!(status, pn::status::OK, "the endpoint is opened");
-    raw_request(
+    let msg = pn::encode_connect([10, 0, 2, 15], port, 0, 0);
+    let mut rep = [0u8; 64];
+    let (n, _) = rt::rpc::call(
         mine,
-        &pn::encode_connect(1, [10, 0, 2, 15], port, 0, 0),
+        &msg,
         &[end],
-    )?;
+        &mut rep,
+        &mut [],
+        sys::clock_get() + 5000,
+    )
+    .map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        pn::decode_ep_reply(&rep[..n]).map(|r| r.0),
+        Some(pn::status::OK),
+        "the connect started"
+    );
     Ok(mine)
 }
 
@@ -4324,7 +4346,7 @@ pub fn net_a_stream_at_its_clients_quota_resumes_when_the_client_reads() -> Outc
         loop {
             match s.try_write(&data[sent..(sent + 4096).min(TOTAL)]) {
                 Ok(n) => sent += n,
-                Err(NetError::TimedOut) => {
+                Err(NetError::WouldBlock) => {
                     if sys::object_wait(s.socket(), sig::WRITABLE, t(500)).status != 0 {
                         break;
                     }
@@ -4336,7 +4358,9 @@ pub fn net_a_stream_at_its_clients_quota_resumes_when_the_client_reads() -> Outc
         let waited = netd_counter(&mut cfg, CLIENT_WRITE_WAIT)? - wait0;
         ensure!(
             waited >= 1,
-            "the stack's write into the client's socket was refused for room and it waited ({waited})"
+            "the stack's write into the client's socket was refused for room and it waited ({waited}; sent {sent}, quota refusals {}, server socket signals {:#x})",
+            netd_counter(&mut cfg, CLIENT_QUOTA_WAIT)? - refused0,
+            sys::object_signals(s.socket()).a1
         );
         // (the stack waits for the client's read on the socket's WRITABLE: across a second of the stall no timer wakes it)
         let timers0 = netd_counter(&mut cfg, proto::net::netd_stat::TIMER_WAKES)?;
@@ -4357,7 +4381,7 @@ pub fn net_a_stream_at_its_clients_quota_resumes_when_the_client_reads() -> Outc
             if sent < TOTAL {
                 match s.try_write(&data[sent..(sent + 16384).min(TOTAL)]) {
                     Ok(n) => sent += n,
-                    Err(NetError::TimedOut) => {}
+                    Err(NetError::WouldBlock) => {}
                     Err(e) => return Err(detail(&format!("write after the reads: {e:?}"))),
                 }
             }
@@ -4447,6 +4471,418 @@ pub fn net_a_client_at_a_spent_limit_keeps_its_stream() -> Outcome {
         drop(s);
         hand.finish();
         sys::handle_close(poor);
+        sys::handle_close(root);
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+// ---- SKT1: a connection's state is bits on its socket and a record in the stack (S9-SPEC 2026-12-20, item 3 and following) ----
+
+/// A thread's own copy of a handle to a connection, for the tests below: the stream is boxed, the thread reads through the pointer and ends with the answer.
+static SKT_STREAM: AtomicU64 = AtomicU64::new(0);
+/// What the thread's read said: 0 not yet, 1 end of stream, 2 a reset (`Stack(CONN_RESET)`), 3 data, 4 anything else.
+static SKT_READ: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn skt_blocked_reader(_: usize) -> ! {
+    // SAFETY: the pointer is of a boxed `Stream` that the test frees only after this thread has ended.
+    let s = unsafe { &*(SKT_STREAM.load(Ordering::SeqCst) as *const rt::net::Stream) };
+    let mut b = [0u8; 16];
+    let said = match s.read(&mut b, u64::MAX) {
+        Ok(0) => 1,
+        Err(Stack(proto::net::status::CONN_RESET)) => 2,
+        Ok(_) => 3,
+        Err(_) => 4,
+    };
+    SKT_READ.store(said, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// A reset is a bit on the socket that every holder sees (SKT1): a thread blocked in a read on one handle, this thread on a second handle of the same
+/// connection, and a third look at the stack's record (`Query`) all say reset; none of them says end of file, and a read repeated after the first is the same
+/// (the bit is a level, never cleared).
+pub fn two_threads_and_two_handles_see_one_reset() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let mut net = f.connect(b"net")?;
+        let (c, s, _l) = pair(&mut net, 7300)?;
+        let c2 = c.duplicate().map_err(|_| msg_at(line!()))?;
+        let boxed = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(c2));
+        SKT_STREAM.store(boxed as u64, Ordering::SeqCst);
+        SKT_READ.store(0, Ordering::SeqCst);
+        let th = new_thread(skt_blocked_reader, 0)?;
+        nap_ticks(100);
+        ensure_eq!(
+            SKT_READ.load(Ordering::SeqCst),
+            0,
+            "the reader is blocked, with nothing to read"
+        );
+        ensure!(!c.was_reset(), "no reset yet");
+        s.abort();
+        let w = sys::object_wait(th, sig::TERMINATED, t(5000));
+        ensure_eq!(w.status, 0, "the blocked reader ended");
+        ensure_eq!(
+            SKT_READ.load(Ordering::SeqCst),
+            2,
+            "the other thread's read, on the other handle, ends with a reset"
+        );
+        let mut b = [0u8; 8];
+        for _ in 0..2 {
+            ensure_eq!(
+                c.read(&mut b, t(2000)).err(),
+                Some(Stack(proto::net::status::CONN_RESET)),
+                "this handle's read is a reset, and a read again is the same"
+            );
+        }
+        ensure!(c.was_reset(), "the RESET bit is up on this handle");
+        // SAFETY: the box made above; its reader has ended.
+        let c2 = unsafe { alloc::boxed::Box::from_raw(boxed) };
+        ensure!(c2.was_reset(), "and on the other handle");
+        let q = c.query(false).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            q.state,
+            proto::net::query_state::OVER,
+            "the stack's record says the connection is over"
+        );
+        sys::handle_close(th);
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// Read `s` until the stream ends: the bytes it gave, and whether the end was clean.
+fn read_to_the_end(s: &rt::net::Stream, deadline: u64) -> Result<(usize, bool), Detail> {
+    let mut got = 0;
+    let mut b = [0u8; 512];
+    loop {
+        match s.read(&mut b, deadline) {
+            Ok(0) => return Ok((got, true)),
+            Ok(n) => got += n,
+            Err(Stack(proto::net::status::CONN_RESET)) => return Ok((got, false)),
+            Err(_) => return Err(msg_at(line!())),
+        }
+    }
+}
+
+/// The clean end of a stream is never taken for a reset (SKT1: the stack sets the bit FIN before it shuts the socket, and the reader takes the end of
+/// the stream as clean only with the bit): 1,000 connections over loopback, each ending in a different way (a shutdown, a close, with the data written
+/// just before), every one read to a clean end; and, when the harness has its HTTP server, eight of the host's own, ended by the host (behind the lossy
+/// relay in a lossy boot: the FIN is retransmitted, reordered and duplicated, and is still never a reset).
+pub fn a_clean_end_is_never_taken_for_a_reset() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let net = f.connect(b"net")?;
+        let l = net
+            .listen_stream(7301, 4, 0, t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        for i in 0..1000usize {
+            let c = net
+                .connect_stream([10, 0, 2, 15], 7301, 0, 0, 0, t(10_000))
+                .map_err(|_| msg_at(line!()))?;
+            let s = l.accept(t(10_000)).map_err(|_| msg_at(line!()))?;
+            let data = [pattern(5, i); 256];
+            let n = 1 + (i % 7) * 37;
+            s.write_all(&data[..n], t(5000))
+                .map_err(|_| msg_at(line!()))?;
+            if i % 2 == 0 {
+                s.shutdown_write();
+                drop(s);
+            } else {
+                drop(s);
+            }
+            let (got, clean) = read_to_the_end(&c, t(10_000))?;
+            ensure!(
+                clean,
+                "connection {i}: the end of the stream was taken for a reset"
+            );
+            ensure_eq!(got, n, "connection {i}: every byte, then the end");
+            ensure!(!c.was_reset(), "connection {i}: no RESET bit");
+        }
+        drop(l);
+        if let Some(port) = host_fixture(2) {
+            for i in 0..8 {
+                let c = match net.connect_stream([10, 0, 2, 2], port, 0, 0, 0, t(15_000)) {
+                    Ok(c) => c,
+                    Err(_) => return Err(msg_at(line!())),
+                };
+                c.write_all(b"GET /nosuch HTTP/1.0\r\n\r\n", t(10_000))
+                    .map_err(|_| msg_at(line!()))?;
+                let (got, clean) = read_to_the_end(&c, t(30_000))?;
+                ensure!(got > 0, "host fetch {i}: an answer came");
+                ensure!(
+                    clean,
+                    "host fetch {i}: the host's FIN was taken for a reset"
+                );
+            }
+        }
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// `SO_ERROR` is taken once, in the stack, for every holder (SKT1): a connect to a closed port ends in the bit CONNECT_FAILED; the first holder to ask for the
+/// error (taking it) gets the stack's reason, the second holder gets none, and asking without taking changes nothing.
+pub fn so_error_is_taken_once() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let net = f.connect(b"net")?;
+        let c = net
+            .begin_connect([10, 0, 2, 15], 7399, 0, 0, 0, t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        let c2 = c.duplicate().map_err(|_| msg_at(line!()))?;
+        let (obj, mask) = c.connect_wait();
+        ensure_eq!(
+            sys::object_wait(obj, mask, t(5000)).status,
+            0,
+            "the connect has an outcome"
+        );
+        ensure_eq!(c.link(), rt::net::Link::Failed, "the bit says it failed");
+        let peek = c.query(false).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            peek.error,
+            proto::net::status::CONN_REFUSED,
+            "looking at the error does not take it"
+        );
+        let first = c2.query(true).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            first.error,
+            proto::net::status::CONN_REFUSED,
+            "the first holder to take it gets the refusal"
+        );
+        let second = c.query(true).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            second.error,
+            0,
+            "the second holder gets none: it was taken once"
+        );
+        ensure_eq!(
+            c.link(),
+            rt::net::Link::Failed,
+            "the bit stays up (a level)"
+        );
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// A close that lingers waits for the peer, and leaves another holder alone (SKT1, OD442(6)): `WatchDrain` raises DRAINED only when the peer has
+/// acknowledged every byte the socket holds. With the peer not reading and its window full the bit stays down; another holder of the connection keeps
+/// writing and reading meanwhile; the peer reads, the bit rises, and nothing was shut down (the peer sees no end of stream) .
+pub fn a_lingering_close_waits_for_the_peer_and_leaves_another_holder_alone() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let mut net = f.connect(b"net")?;
+        let (c, s, _l) = pair(&mut net, 7302)?;
+        let other = c.duplicate().map_err(|_| msg_at(line!()))?;
+        // fill the path with the peer not reading: until a write is refused for room and nothing moves
+        let block = [0x5au8; 4096];
+        let mut sent = 0usize;
+        loop {
+            match c.try_write(&block) {
+                Ok(n) => sent += n,
+                Err(NetError::WouldBlock) => {
+                    if sys::object_wait(c.socket(), sig::WRITABLE, t(400)).status != 0 {
+                        break;
+                    }
+                }
+                Err(_) => return Err(msg_at(line!())),
+            }
+            ensure!(sent < 8 << 20, "the path took 8 MiB with no reader");
+        }
+        c.watch_drain().map_err(|_| msg_at(line!()))?;
+        ensure!(
+            sys::object_wait(c.socket(), proto::net::bits::DRAINED, t(400)).status != 0,
+            "the socket is not drained while the peer holds the bytes unread"
+        );
+        // another holder is undisturbed: it can still look at the stack's record, and the connection is up
+        let q = other.query(false).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            q.state,
+            proto::net::query_state::ESTABLISHED,
+            "the other holder finds the connection still established"
+        );
+        ensure!(!other.was_reset(), "and not reset");
+        // the peer reads everything: the bit rises
+        let mut got = 0usize;
+        let mut b = [0u8; 8192];
+        let until = t(20_000);
+        while got < sent {
+            match s.try_read(&mut b) {
+                Ok(n) => got += n,
+                Err(NetError::WouldBlock) => {
+                    let (o, m) = s.read_wait();
+                    ensure_eq!(
+                        sys::object_wait(o, m, until).status,
+                        0,
+                        "the peer's reads got every byte"
+                    );
+                }
+                Err(_) => return Err(msg_at(line!())),
+            }
+        }
+        ensure_eq!(
+            sys::object_wait(c.socket(), proto::net::bits::DRAINED, t(10_000)).status,
+            0,
+            "DRAINED rises once the peer has acknowledged every byte"
+        );
+        // nothing was shut down: the peer has no end of stream, and the other holder can still write
+        ensure_eq!(
+            s.try_read(&mut b).err(),
+            Some(NetError::WouldBlock),
+            "no end of stream at the peer: the drain shut nothing down"
+        );
+        other
+            .write_all(b"still here", t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        let mut ten = [0u8; 10];
+        read_exact(
+            &mut s.duplicate().map_err(|_| msg_at(line!()))?,
+            &mut ten,
+            t(3000),
+        )
+        .map_err(|_| msg_at(line!()))?;
+        ensure_eq!(&ten, b"still here", "the other holder's write arrives");
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// A stack that dies resets every connection (SKT1: its death is the socket's PEER_CLOSED with neither FIN nor RESET): an established pair, a connection still
+/// connecting and an accepted one all read as a reset at once, none as an end of stream, and a connect that never completed has failed.
+pub fn a_stack_that_dies_resets_every_connection() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let mut net = f.connect(b"net")?;
+        let (c1, s1, _l1) = pair(&mut net, 7303)?;
+        let (c2, s2, _l2) = pair(&mut net, 7304)?;
+        let pending = net
+            .begin_connect([10, 0, 2, 77], 9, 0, 0, 0, t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            pending.link(),
+            rt::net::Link::Connecting,
+            "a connect to nowhere is still under way"
+        );
+        ensure!(sup_restart(&f, 1), "netsup answers the restart");
+        let mut b = [0u8; 8];
+        for (name, s) in [("c1", &c1), ("s1", &s1), ("c2", &c2), ("s2", &s2)] {
+            let r = s.read(&mut b, t(5000));
+            ensure_eq!(
+                r.err(),
+                Some(Stack(proto::net::status::CONN_RESET)),
+                "{name}: a reset when the stack dies, never end of file"
+            );
+            ensure!(s.was_reset(), "{name}: it reads as reset");
+        }
+        let (o, m) = pending.connect_wait();
+        ensure_eq!(
+            sys::object_wait(o, m, t(5000)).status,
+            0,
+            "the connect that was under way has an outcome"
+        );
+        ensure_eq!(pending.link(), rt::net::Link::Failed, "and it is a failure");
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// SKT1 count: a blocking read that has to sleep makes no port. A thread blocked in `Stream::read` costs the job exactly what a thread blocked in a plain
+/// `object_wait` on the same socket costs (its own thread object and handle, and nothing else).
+pub fn a_blocking_read_that_sleeps_makes_no_port() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let mut net = f.connect(b"net")?;
+        let (c, s, _l) = pair(&mut net, 7305)?;
+        let root = root_job()?;
+        extern "C" fn plain_waiter(_: usize) -> ! {
+            // SAFETY: the pointer is of a boxed `Stream` that the test frees only after this thread has ended.
+            let s = unsafe { &*(SKT_STREAM.load(Ordering::SeqCst) as *const rt::net::Stream) };
+            sys::object_wait(
+                s.socket(),
+                signals::READABLE | signals::PEER_CLOSED,
+                u64::MAX,
+            );
+            sys::thread_exit(0)
+        }
+        let boxed = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(c));
+        SKT_STREAM.store(boxed as u64, Ordering::SeqCst);
+        let mut deltas = [0u64; 2];
+        for (k, body) in [
+            plain_waiter as extern "C" fn(usize) -> !,
+            skt_blocked_reader as extern "C" fn(usize) -> !,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            SKT_READ.store(0, Ordering::SeqCst);
+            let before = job_use(root, R::Objects)?.0;
+            let th = new_thread(body, 0)?;
+            nap_ticks(150);
+            deltas[k] = job_use(root, R::Objects)?.0 - before;
+            s.write_all(b"x", t(3000)).map_err(|_| msg_at(line!()))?;
+            ensure_eq!(
+                sys::object_wait(th, sig::TERMINATED, t(5000)).status,
+                0,
+                "the sleeper woke"
+            );
+            sys::handle_close(th);
+            // (the byte the reader took is gone; the plain waiter left it)
+            if k == 0 {
+                let mut b = [0u8; 4];
+                // SAFETY: the box made above; no thread uses it now.
+                let c = unsafe { &*boxed };
+                ensure_eq!(c.read(&mut b, t(2000)), Ok(1), "the byte is there");
+            }
+        }
+        ensure_eq!(
+            deltas[1],
+            deltas[0],
+            "a read that sleeps costs the job what a plain wait costs: no port"
+        );
+        // SAFETY: the box made above; its threads have ended.
+        drop(unsafe { alloc::boxed::Box::from_raw(boxed) });
         sys::handle_close(root);
         Ok(())
     })();

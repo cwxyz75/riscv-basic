@@ -340,7 +340,7 @@ impl Server {
                                 continue;
                             }
                             // no room: wait for the socket to say there is, or for the exchange's end
-                            Err(NetError::TimedOut) => {
+                            Err(NetError::WouldBlock) => {
                                 if !arm(t.port, id, c, true) {
                                     return Step::Done;
                                 }

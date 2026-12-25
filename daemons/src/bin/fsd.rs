@@ -1836,7 +1836,7 @@ pub fn app_main() -> i32 {
             sub = Some(p.to_vec());
         }
     }
-    let Some(dev) = BlkDevice::open(blk_ch) else {
+    let Some(dev) = BlkDevice::open_in_loop(blk_ch) else {
         why!(4, "the block device did not answer");
     };
     let limits = doofs::limits_for_volume(Device::blocks(&dev));

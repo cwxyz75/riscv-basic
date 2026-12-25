@@ -765,11 +765,18 @@ fn run(
     }
     let port = p.a1 as u64;
     // (the stack's doorbell is user bit 0 of the control channel: an edge, bound before the first flag is raised)
-    let _ = sys::port_bind_flags(port, ctl_ch, 1 << 24, 1, rt::abi::port_flags::EDGE);
+    // (one EDGE binding for the doorbell bits 0 and 1 and the stack's death, NET-SPEC 5.5; the READABLE binding below is for the messages)
+    let _ = sys::port_bind_flags(
+        port,
+        ctl_ch,
+        1 << 24 | 1 << 25 | signals::PEER_CLOSED,
+        1,
+        rt::abi::port_flags::EDGE,
+    );
     for (k, &i) in irqs.iter().enumerate() {
         let _ = sys::port_bind(port, i, signals::INTERRUPT, 4 + k as u64);
     }
-    let _ = sys::port_bind(port, ctl_ch, signals::READABLE | signals::PEER_CLOSED, 3);
+    let _ = sys::port_bind(port, ctl_ch, signals::READABLE, 3);
     let mut d = Drv {
         shm,
         t,

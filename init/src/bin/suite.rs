@@ -75867,6 +75867,27 @@ pub fn app_main() -> i32 {
         ),
         ("net_stream_cookies", net_tests::net_stream_cookies),
         (
+            "two_threads_and_two_handles_see_one_reset",
+            net_tests::two_threads_and_two_handles_see_one_reset,
+        ),
+        (
+            "a_clean_end_is_never_taken_for_a_reset",
+            net_tests::a_clean_end_is_never_taken_for_a_reset,
+        ),
+        ("so_error_is_taken_once", net_tests::so_error_is_taken_once),
+        (
+            "a_lingering_close_waits_for_the_peer_and_leaves_another_holder_alone",
+            net_tests::a_lingering_close_waits_for_the_peer_and_leaves_another_holder_alone,
+        ),
+        (
+            "a_stack_that_dies_resets_every_connection",
+            net_tests::a_stack_that_dies_resets_every_connection,
+        ),
+        (
+            "a_blocking_read_that_sleeps_makes_no_port",
+            net_tests::a_blocking_read_that_sleeps_makes_no_port,
+        ),
+        (
             "net_listener_is_told_when_room_returns",
             net_tests::net_listener_is_told_when_room_returns,
         ),
@@ -76697,7 +76718,8 @@ pub fn app_main() -> i32 {
     // Behind the lossy relay (`net=lossy`, S9-SPEC Q30) only the tests that move bulk TCP data in a way slirp copes with run: the others assume a clean link
     let lossy = sys::debug_stat(9) != 0;
     let suite_faults = sys::debug_stat(150);
-    const LOSSY_TESTS: [&str; 3] = [
+    const LOSSY_TESTS: [&str; 4] = [
+        "a_clean_end_is_never_taken_for_a_reset",
         "net_fetch_from_a_host_server",
         "net_httpd_for_the_host",
         "net_tcp_echo_for_the_host",
@@ -76931,6 +76953,15 @@ pub fn app_main() -> i32 {
         n.starts_with("net_")
             || n.starts_with("netd_")
             || n == "idle_netd_does_not_wake"
+            || [
+                "two_threads_and_two_handles_see_one_reset",
+                "a_clean_end_is_never_taken_for_a_reset",
+                "so_error_is_taken_once",
+                "a_lingering_close_waits_for_the_peer_and_leaves_another_holder_alone",
+                "a_stack_that_dies_resets_every_connection",
+                "a_blocking_read_that_sleeps_makes_no_port",
+            ]
+            .contains(&n)
             || [
                 "c_sockets_over_the_stack",
                 "ten_thousand_threads_leak_nothing",
