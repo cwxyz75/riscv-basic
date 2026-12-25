@@ -12126,7 +12126,7 @@ fn channel_call_times_out_but_the_request_was_sent() -> Outcome {
     );
     // the request was sent; the late reply is refused (CALLER_GONE, to the server) and nothing reaches this end
     ensure_eq!(
-        sys::object_wait(BOOTSTRAP, sig::READABLE, sys::clock_get() + 20).status,
+        sys::object_wait(BOOTSTRAP, sig::READABLE, sys::clock_get() + 60).status,
         S::TimedOut.code(),
         "the late reply does not arrive"
     );
