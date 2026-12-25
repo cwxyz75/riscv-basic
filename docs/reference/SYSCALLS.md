@@ -1676,7 +1676,7 @@ not charged). **Objects** are charged to the job they are created for: the creat
 process object and a VMO made with a job handle (`process_create(job)`, `vmo_create(bytes, job)`)
 are charged to that job (a channel or socket pair counts two) and credited when they are destroyed. **Queued data** is charged to the job
 that created the *endpoint holding the queue* (so the creator of a conversation pays for both
-buffers, whoever writes into them), credited when read or when the endpoint is destroyed (a **socket's** queue is not queued data: its pages are kernel bytes of the job that made the socket, 4,096 a page, see "Sockets"; a socket write takes only as many pages as the job has room for, and an empty end always takes one). A port's bindings are charged like queued data (32 bytes each) to the
+buffers, whoever writes into them), credited when read or when the endpoint is destroyed (a **socket's** queue is not queued data: its pages are kernel bytes of the job that made the socket, `SOCKET_PAGE_COST` a page, see "Sockets"; a socket write takes only as many pages as the job has room for, and an empty end always takes one). A port's bindings are charged like queued data (32 bytes each) to the
 port's job. Every
 handle to a job names the job's one object (`job_create` makes it; the root job's is made at boot), so the koids of two handles to one job are
 equal. The object lives while a handle names it, a process is in the job, or a job below it has its object (a kernel reference). The job's
@@ -1841,7 +1841,7 @@ ACCESS_DENIED; BAD_STATE (the thread has ended). Callers treat INTERRUPTED as a 
 
 A socket is a connected pair of byte-stream endpoints (pipes, stdio, network socket endpoints
 build on it). Each endpoint owns an inbound queue of **pages** (IPK2, OD429): blocks of `SOCKET_PAGE` (4,096) bytes of the kernel's heap, each paid for by the
-job that made the socket (`kernel_bytes`, 4,096 a page, a real page: **bytes written in small pieces hold a page each, so a queue of mixed tiny and page-sized writes can hold up to
+job that made the socket (`kernel_bytes`, `SOCKET_PAGE_COST` (4,364) a page: the block's 4,096 bytes and the page's share of the end's queue map, so a queue that grows is paid for as it grows; a real page: **bytes written in small pieces hold a page each, so a queue of mixed tiny and page-sized writes can hold up to
 about twice its bytes in pages, and the charge is for the pages**). The data is no longer charged as queued IPC bytes, and the system's queued-data meter is not touched. Each end
 owns **one reserved page**, made and charged with the socket (`socket_create`) and credited when the end is destroyed; the last page a read gives back is the reserve again.
 The capacity of an end's queue is `SOCKET_CAPACITY_DEFAULT` (65,536 bytes) until `socket_set_capacity`, always a whole number of pages; `SOCKET_IO_MAX` (65,536) is the most one call moves;
@@ -1877,7 +1877,7 @@ Remove up to `max` bytes from the own queue into `buffer`. Rights: READ. `max` a
 `max` > 0 and the queue is empty: PEER_CLOSED (the peer is gone: end of stream) or
 SHOULD_WAIT (also while another read holds the end's pages out); INVALID_ARGS (the destination is not writable user memory; nothing is removed); NO_MEMORY (no memory to
 commit a page of the destination, or for the kernel's claim of a read; nothing is removed); the pager's own status for a page of the destination in a pager's VMO that it failed, PEER_CLOSED for a pager that died (the kernel waits for the page and makes the call again: see `pager_create_vmo`, NR1).
-The pages are taken in one take of the end's lock (at most 17), copied with no lock, and only then unlinked (OD161, "Copying from and to user memory"): a failed copy, at any point, leaves
+The pages are taken in one take of the end's lock (at most 17; the list that holds them is made before the lock, and when the heap has none for it the end's own, made with the end, serves: **a read never fails for the heap**), copied with no lock, and only then unlinked (OD161, "Copying from and to user memory"): a failed copy, at any point, leaves
 every byte queued, and a stream is never reordered. Pages read whole go back to the heap and are credited to the maker after the locks are let go.
 `max` 0 is OK with `read` 0.
 
