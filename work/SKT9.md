@@ -7,7 +7,7 @@ horizon: long
 complexity: M
 change_risk: M
 epic: sockets
-blocked_by: [IPK0]
+blocked_by: []
 refs: [SKT0, OD378, OD380, OD386, OD397, OD442, T357, IPK1, NET-SPEC]
 ---
 
