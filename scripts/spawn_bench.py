@@ -11,24 +11,23 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import s4e_shell_test as t  # noqa: E402
 
 
-def timed(s, cmd):
+def timed(s, cmd, lines=0):
+    """Run `cmd`; read `time`'s three lines and `lines` more, in any order (the count of a pipeline's last stage may come before `time`'s lines)."""
     s.prompt()
     s.p.stdin.write(cmd + b"\n")
     s.p.stdin.flush()
     s.next_line("the echo")
     real = None
-    while real is None:
+    left = 3 + lines
+    while left:
         line = s.next_line("the time")
         if line.startswith(b"LNCH"):
             print(line.decode(), flush=True)
             continue
+        left -= 1
         m = re.fullmatch(rb"real\t(\d+)m ([\d.]+)s", line)
         if m:
             real = int(m.group(1)) * 60 + float(m.group(2))
-    for _ in range(2):
-        line = s.next_line("user and sys")
-        if line.startswith(b"LNCH"):
-            print(line.decode(), flush=True)
     return real
 
 
@@ -37,8 +36,7 @@ def main():
     s = t.Session(sys.argv[1])
     s.skip_to(t.BANNER, "the banner")
     for _ in range(runs):
-        cal = timed(s, b"busybox time busybox seq 200000 | busybox wc -l")
-        s.next_line("the count")
+        cal = timed(s, b"busybox time busybox seq 200000 | busybox wc -l", 1)
         sp = timed(s, b"busybox seq 100 | busybox time busybox xargs -n 1 busybox true")
         print(f"spawn_bench: spawns {sp:.2f} s calibration {cal:.2f} s ratio {sp / cal:.2f}", flush=True)
     s.p.kill()
