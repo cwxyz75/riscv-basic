@@ -19,7 +19,9 @@ child ok: addopen after addchdir_np: a relative name is opened in the new direct
 child ok: addclose of a descriptor that was never open is no error
 ok: the program is started with the actions
 ok: and ends 0
-ok: the caller's descriptors and directory are not changed by them
+ok: the caller has no descriptor 7: the action's open was the program's
+ok: the caller's close-on-exec pipe is as it was
+ok: and so is its working directory
 ok: addopen of a file that is not there fails the call with ENOENT
 ok: adddup2 of a descriptor that is not open fails with EBADF
 ok: and no program was started

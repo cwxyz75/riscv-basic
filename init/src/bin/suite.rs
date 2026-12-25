@@ -38388,20 +38388,39 @@ fn a_write_larger_than_one_grant_is_written_whole_when_the_server_gives_leave_in
             offset: off,
             len,
         };
+        // (DSC2: descriptor 1 is the socket, 2 the file whose stream the suite serves, both by a bundle)
+        let mut w = fdbundle::Writer::new();
+        w.description(
+            0,
+            &[1],
+            &fdbundle::Body::Pipe {
+                way: fdbundle::Way::Duplex,
+            },
+            &[out_theirs],
+        )
+        .map_err(|_| msg_at(line!()))?;
+        let mut fl = fdbundle::flags::FILE_WRITE;
+        if mode == b"STDERR=file:12:0" {
+            fl |= fdbundle::flags::FILE_APPEND;
+        }
+        w.description(
+            fl,
+            &[2],
+            &fdbundle::Body::File { off: 0, path: None },
+            &[dummy.a1 as u64, client],
+        )
+        .map_err(|_| msg_at(line!()))?;
+        let bundle = bundle_channel(w)?;
         let s = Startup::with(
             &[b"ctest", b"bigwrite2"],
-            &[mode],
             &[],
-            &[
-                (Role::Stdout, 0),
-                (Role::Stderr, 1),
-                (Role::StderrStream, 2),
-            ],
+            &[],
+            &[(Role::Descriptors, 0)],
         )
         .unwrap();
         let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
         let child = image
-            .spawn(&bytes, &[out_theirs, dummy.a1 as u64, client])
+            .spawn(&bytes, &[bundle])
             .map(track)
             .map_err(|_| msg_at(line!()))?;
         // (the first request: the whole write; the answer: the first 128 KiB only)
@@ -38793,7 +38812,11 @@ fn a_boot_image_file_is_streamed_without_a_copy() -> Outcome {
 /// A bundle of descriptors (DSC2) for a program a test starts itself: the records `w` holds written into a channel with room for them, whose other end is
 /// the result (the writer's end is closed: the bundle is whole, as a C starter leaves it). The handles `w` names are the bundle's now.
 fn bundle_channel(w: fdbundle::Writer) -> Result<u64, Detail> {
-    let msgs = w.finish().map_err(|_| msg_at(line!()))?;
+    bundle_of(w.finish().map_err(|_| msg_at(line!()))?)
+}
+
+/// [`bundle_channel`] for messages already written (a test that damages them first).
+fn bundle_of(msgs: Vec<fdbundle::Message>) -> Result<u64, Detail> {
     let c = sys::channel_create();
     ensure_eq!(c.status, 0, "the bundle's channel");
     let (ours, theirs) = (c.a1 as u64, c.a2 as u64);
@@ -61431,7 +61454,7 @@ fn serve_spawns(
                 ensure_eq!(
                     r.a2,
                     head.handle_count(),
-                    "three streams, their streams of files and the strings"
+                    "three streams, the bundle and the strings"
                 );
                 split = true;
                 let vmo = hs[head.handle_count() - 1];
@@ -61471,22 +61494,11 @@ fn serve_spawns(
         ensure_eq!(
             r.a2,
             nhs + usize::from(split),
-            "three streams and the streams of files"
+            "three streams and the bundle"
         );
         let mut roles = vec![(Role::Stdin, 0), (Role::Stdout, 1), (Role::Stderr, 2)];
-        // (the streams of the standard streams that are files follow the three, in the order of their bits, as the shell hands them on)
-        let mut next = proto::spawn::HANDLES as u32;
-        for (bit, role) in [
-            (proto::spawn::FLAG_STDIN_STREAM, Role::StdinStream),
-            (proto::spawn::FLAG_STDOUT_STREAM, Role::StdoutStream),
-            (proto::spawn::FLAG_STDERR_STREAM, Role::StderrStream),
-        ] {
-            if req.streams & bit != 0 {
-                roles.push((role, next));
-                next += 1;
-            }
-        }
-        // (the bundle of descriptors follows the streams of files, then the strings: passed on unread, DSC2)
+        let next = proto::spawn::HANDLES as u32;
+        // (the bundle of descriptors follows the three, then the strings: passed on unread, DSC2)
         if req.bundle {
             roles.push((Role::Descriptors, next));
         }
@@ -63037,6 +63049,17 @@ fn ctest_case_with(
     ipc_bytes: Option<u64>,
     spawns: bool,
 ) -> Result<i64, Detail> {
+    Ok(ctest_case_out(args, extra_pages, ipc_bytes, spawns, false)?.0)
+}
+
+/// [`ctest_case_with`], and with `capture` the program's standard output too (what it and the programs it started printed, read when they have all ended).
+fn ctest_case_out(
+    args: &[&[u8]],
+    extra_pages: u64,
+    ipc_bytes: Option<u64>,
+    spawns: bool,
+    capture: bool,
+) -> Result<(i64, Vec<u8>), Detail> {
     let bi = boot_image_vmo()?;
     let (off, len) = image_entry(bi, b"bin/ctest")?;
     let image = rt::spawn::ImageRef {
@@ -63072,18 +63095,31 @@ fn ctest_case_with(
     } else {
         &[]
     };
-    let s = Startup::with(args, &[], &[(b"/", 0), (b".", 1), (b"/tmp", 2)], roles).unwrap();
+    let (out_mine, out_theirs) = socket()?;
+    let mut roles2: Vec<(Role, u32)> = roles.to_vec();
+    if capture {
+        roles2.push((Role::Stdout, 4));
+    }
+    let s = Startup::with(args, &[], &[(b"/", 0), (b".", 1), (b"/tmp", 2)], &roles2).unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-    let give = [slash.ch, dot.ch, tmp.ch, spawn_theirs];
-    let p = image
-        .spawn_in(&bytes, &give[..if spawns { 4 } else { 3 }], j)
-        .map_err(|e| {
-            let mut d = Detail::new();
-            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
-            d
-        })?;
+    let give = [slash.ch, dot.ch, tmp.ch, spawn_theirs, out_theirs];
+    let n = match (spawns, capture) {
+        (false, false) => 3,
+        (true, false) => 4,
+        (true, true) => 5,
+        (false, true) => 3,
+    };
+    ensure!(spawns || !capture, "capture needs the spawn service");
+    let p = image.spawn_in(&bytes, &give[..n], j).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+        d
+    })?;
     if !spawns {
         sys::handle_close(spawn_theirs);
+    }
+    if !capture {
+        sys::handle_close(out_theirs);
     }
     if spawns {
         // (the started programs are `ctest` again, in the program's own job: they end with it)
@@ -63093,6 +63129,12 @@ fn ctest_case_with(
     wait_ended(p, 60_000)?;
     let code = sys::process_exit_code(p).a1 as i64;
     sys::handle_close(p);
+    let printed = if capture {
+        read_to_end(out_mine)?
+    } else {
+        Vec::new()
+    };
+    sys::handle_close(out_mine);
     // (a child that was left behind is ended with its parent: the job is empty, and every charge is back)
     job_settled(j, R::Processes, 0)?;
     job_is(j, R::Threads, 0)?;
@@ -63111,7 +63153,7 @@ fn ctest_case_with(
         code != 99,
         "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
     );
-    Ok(code)
+    Ok((code, printed))
 }
 
 /// S11-FORK: a child sees the parent's memory as it was at the call (data, heap, stack, a private mapping), writes it privately, and neither sees the
@@ -63259,20 +63301,169 @@ fn a_failed_exec_keeps_every_descriptor() -> Outcome {
 /// `adddup2` from a close-on-exec descriptor and onto itself, `addclose`, `addchdir_np`, in order; one that fails fails the call with its errno, nothing is started and the caller is as it was. The
 /// suite serves the starts as the shell does, passing the bundle on unread. The transcripts are a Linux host's (`inherit.expected`, `inherit_actions.expected`; `scripts/posix_tests.py --inherit-c`).
 fn a_started_program_uses_every_descriptor_it_inherits() -> Outcome {
-    let code = ctest_case_with(
-        &[b"ctest", b"inherit", b"run", b"/tmp"],
+    for (mode, want) in [
+        (
+            &b"run"[..],
+            include_str!("../../../libc/tests/c/inherit.expected"),
+        ),
+        (
+            b"actions",
+            include_str!("../../../libc/tests/c/inherit_actions.expected"),
+        ),
+    ] {
+        let (code, out) = ctest_case_out(
+            &[b"ctest", b"inherit", mode, b"/tmp"],
+            u64::MAX,
+            None,
+            true,
+            true,
+        )?;
+        let text = String::from_utf8_lossy(&out).into_owned();
+        // (the transcript is a Linux host's; a line of the host's that is not here, and one here that is not the host's, are told first)
+        let missing: Vec<&str> = want
+            .lines()
+            .filter(|l| !text.lines().any(|t| t == *l))
+            .collect();
+        let extra: Vec<&str> = text
+            .lines()
+            .filter(|t| !want.lines().any(|l| l == *t))
+            .collect();
+        ensure!(
+            missing.is_empty() && extra.is_empty(),
+            "ctest inherit {} printed what the host does not: missing {:?}, extra {:?}",
+            String::from_utf8_lossy(mode),
+            missing.iter().take(3).collect::<Vec<_>>(),
+            extra.iter().take(3).collect::<Vec<_>>()
+        );
+        ensure_eq!(text, want, "the transcript, line for line");
+        ensure_eq!(code, 0, "ctest inherit exits 0 (see inherit.c)");
+    }
+    Ok(())
+}
+
+/// DSC2: a start refused after the bundle's handles were made leaves none of them behind. `ctest inherit nomem /tmp` has 901 file descriptions and a pipe, in a job whose IPC quota
+/// cannot hold the bundle's queue: `posix_spawn` is refused, and the pipe's reader hears the end once the program closes its writer, which a leaked duplicate of the writer
+/// (made for the bundle) would prevent.
+fn a_start_refused_for_the_bundle_leaks_no_handle() -> Outcome {
+    let (code, out) = ctest_case_out(
+        &[b"ctest", b"inherit", b"nomem", b"/tmp"],
         u64::MAX,
-        None,
+        Some(NOMEM_IPC),
+        true,
         true,
     )?;
-    ensure_eq!(code, 0, "ctest inherit run exits 0 (see inherit.c)");
-    let code = ctest_case_with(
-        &[b"ctest", b"inherit", b"actions", b"/tmp"],
-        u64::MAX,
-        None,
-        true,
+    let text = String::from_utf8_lossy(&out).into_owned();
+    ensure_eq!(
+        text,
+        "ok: a file\nok: 900 more descriptions of it and a pipe\nok: the start is refused\nok: and no duplicate of the pipe's writer is left\nok: the descriptors still work\n",
+        "what ctest inherit nomem printed"
+    );
+    ensure_eq!(code, 0, "ctest inherit nomem exits 0");
+    Ok(())
+}
+
+/// The job's IPC-bytes quota of `a_start_refused_for_the_bundle_leaks_no_handle`.
+const NOMEM_IPC: u64 = 60_000;
+
+/// DSC2: hostile bundles against the real library. A bundle with a record that has an eventfd's handle where its counter's VMO belongs (refused: both its handles closed), a record
+/// that names a number an earlier record has (refused whole), an alias of a number nobody holds, a good record at 41 and one at 60, and the terminal at 1: the program has exactly
+/// 1, 41 and 60, and the peers of the refused records' handles hear the end (their handles were closed) while the peer of the accepted one does not.
+fn a_hostile_bundle_costs_the_program_only_the_records_it_refuses() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let (out_mine, out_theirs) = socket()?;
+    let (k41, p41) = socket()?;
+    let (k60, p60) = socket()?;
+    let (k_ev, p_ev) = socket()?;
+    let (k_dup, p_dup) = socket()?;
+    let ev = ok(sys::event_create(), "an event")?.a1 as u64;
+    let duplex = fdbundle::Body::Pipe {
+        way: fdbundle::Way::Duplex,
+    };
+    let mut w = fdbundle::Writer::new();
+    let put = |w: &mut fdbundle::Writer, fl: u32, nums: &[u32], b: &fdbundle::Body, hs: &[u64]| {
+        w.description(fl, nums, b, hs).map_err(|_| msg_at(line!()))
+    };
+    put(&mut w, 0, &[1], &duplex, &[out_theirs])?;
+    put(&mut w, 0, &[41], &duplex, &[p41])?;
+    // an eventfd whose counter is a socket
+    put(&mut w, 0, &[40], &fdbundle::Body::Event, &[ev, p_ev])?;
+    // a number that is 41's again, with another handle, and a number of its own beside it
+    put(&mut w, 0, &[42, 41], &duplex, &[p_dup])?;
+    put(&mut w, 0, &[60], &duplex, &[p60])?;
+    let mut msgs = w.finish().map_err(|_| msg_at(line!()))?;
+    // an alias of what nobody holds (the writer does not make one: appended by hand to the last message, kind 8, no handles, number 50, `of` 777)
+    {
+        let m = msgs.last_mut().ok_or_else(|| msg_at(line!()))?;
+        let count = u32::from_le_bytes([m.bytes[4], m.bytes[5], m.bytes[6], m.bytes[7]]) + 1;
+        m.bytes[4..8].copy_from_slice(&count.to_le_bytes());
+        m.bytes.extend_from_slice(&8u16.to_le_bytes());
+        m.bytes.extend_from_slice(&0u16.to_le_bytes());
+        m.bytes.extend_from_slice(&8u32.to_le_bytes());
+        m.bytes.extend_from_slice(&0u32.to_le_bytes());
+        m.bytes.extend_from_slice(&1u32.to_le_bytes());
+        m.bytes.extend_from_slice(&50u32.to_le_bytes());
+        m.bytes.extend_from_slice(&777u32.to_le_bytes());
+    }
+    let bundle = bundle_of(msgs)?;
+    let s = Startup::with(
+        &[b"ctest", b"inherit", b"report"],
+        &[],
+        &[],
+        &[(Role::Descriptors, 0)],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let child = image
+        .spawn(&bytes, &[bundle])
+        .map(track)
+        .map_err(|_| msg_at(line!()))?;
+    wait_signal(
+        out_mine,
+        sig::READABLE,
+        10_000,
+        "the program printed its descriptors",
     )?;
-    ensure_eq!(code, 0, "ctest inherit actions exits 0 (see inherit.c)");
+    let mut buf = [0u8; 256];
+    let r = sys::socket_read(out_mine, buf.as_mut_ptr(), buf.len());
+    ensure_eq!(r.status, 0, "read what it printed");
+    ensure_eq!(
+        core::str::from_utf8(&buf[..r.a1]).unwrap_or("?"),
+        "open: 1 41 60\n",
+        "the descriptors that came"
+    );
+    for (peer, what) in [
+        (k_ev, "the refused eventfd's handle"),
+        (k_dup, "the refused duplicate's handle"),
+    ] {
+        wait_signal(peer, sig::PEER_CLOSED, 5000, what)?;
+    }
+    ensure_eq!(
+        st(sys::object_wait(
+            k41,
+            sig::PEER_CLOSED,
+            sys::clock_get() + 20
+        )),
+        Some(S::TimedOut),
+        "the accepted record's handle is held"
+    );
+    // let it end
+    ensure_eq!(
+        sys::socket_write(k60, b"x".as_ptr(), 1).status,
+        0,
+        "tell it to end"
+    );
+    wait_ended(child, 10_000)?;
+    ensure_eq!(sys::process_exit_code(child).a1 as i64, 0, "it ended 0");
+    sys::handle_close(child);
+    for h in [out_mine, k41, k60, k_ev, k_dup] {
+        sys::handle_close(h);
+    }
     Ok(())
 }
 
@@ -63348,11 +63539,12 @@ fn a_launcher_never_reads_a_bundle() -> Outcome {
     }
     sys::handle_close(watch);
     for k in keep {
-        ensure_eq!(
-            sys::object_wait(k, sig::PEER_CLOSED, sys::clock_get() + 5000).status,
-            0,
-            "the last handle of the end is gone and the records' handles with it"
-        );
+        wait_signal(
+            k,
+            sig::PEER_CLOSED,
+            5000,
+            "the last handle of the end is gone and the records' handles with it",
+        )?;
         sys::handle_close(k);
     }
     Ok(())
@@ -63391,11 +63583,12 @@ fn a_program_that_dies_before_reading_its_bundle_leaks_nothing() -> Outcome {
         wait_ended(child, 5000)?;
         sys::handle_close(child);
         for k in keep {
-            ensure_eq!(
-                sys::object_wait(k, sig::PEER_CLOSED, sys::clock_get() + 5000).status,
-                0,
-                "the handle of a record nobody read is let go with the dead program's end of the channel"
-            );
+            wait_signal(
+                k,
+                sig::PEER_CLOSED,
+                5000,
+                "the handle of a record nobody read is let go with the dead program's end of the channel",
+            )?;
             sys::handle_close(k);
         }
         job_settled(j, R::Processes, 0)?;
@@ -72519,6 +72712,14 @@ pub fn app_main() -> i32 {
         (
             "a_launcher_never_reads_a_bundle",
             a_launcher_never_reads_a_bundle,
+        ),
+        (
+            "a_start_refused_for_the_bundle_leaks_no_handle",
+            a_start_refused_for_the_bundle_leaks_no_handle,
+        ),
+        (
+            "a_hostile_bundle_costs_the_program_only_the_records_it_refuses",
+            a_hostile_bundle_costs_the_program_only_the_records_it_refuses,
         ),
         (
             "a_program_that_dies_before_reading_its_bundle_leaks_nothing",

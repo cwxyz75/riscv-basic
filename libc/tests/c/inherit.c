@@ -5,6 +5,8 @@
  *   inherit run <dir>      the parent opens one of each kind at scattered numbers (a file with its offset, both ends of a pipe and a dup of one end, a
  *                          socketpair, an eventfd, a timerfd, a signalfd, an epoll set, the working directory) and 5,000 numbers in all, starts itself as `child`
  *   inherit actions <dir>  file actions: addopen, adddup2 from a close-on-exec descriptor, addclose, addchdir_np, order, and a failing one
+ *   inherit nomem <dir>    (the OS's only: the job's IPC quota is too small for the bundle) a start refused after the handles were made leaves none of them behind
+ *   inherit report         (the OS's only: prints the descriptors it was given, then waits for a byte on 60: the suite's hostile bundles)
  *   inherit child <dir>    (the program `run` starts: checks what it was given and says so)
  *   inherit achild <dir>   (the program `actions` starts) */
 #ifndef _GNU_SOURCE
@@ -251,6 +253,7 @@ static int actions_test(const char *dir) {
     int s16 = open(path, O_RDONLY | O_CLOEXEC);
     dup2(s16, 16);
     close(s16);
+    fcntl(16, F_SETFD, FD_CLOEXEC);
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
     CHECK(posix_spawn_file_actions_addopen(&fa, 7, path, O_RDONLY, 0) == 0, "addopen");
@@ -273,8 +276,9 @@ static int actions_test(const char *dir) {
     posix_spawn_file_actions_destroy(&fa);
     /* the caller's own table and directory are as they were */
     char cwd[512];
-    CHECK(fcntl(7, F_GETFD) == -1 && fcntl(cx[0], F_GETFD) == FD_CLOEXEC && getcwd(cwd, sizeof cwd) && strcmp(base_of(cwd), "inherit.sub") != 0,
-          "the caller's descriptors and directory are not changed by them");
+    CHECK(fcntl(7, F_GETFD) == -1, "the caller has no descriptor 7: the action's open was the program's");
+    CHECK(fcntl(cx[0], F_GETFD) == FD_CLOEXEC, "the caller's close-on-exec pipe is as it was");
+    CHECK(!(getcwd(cwd, sizeof cwd) && strcmp(base_of(cwd), "inherit.sub") == 0), "and so is its working directory");
     /* a failing action fails the call with its errno and nothing is started */
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_addopen(&fa, 7, path, O_RDONLY, 0);
@@ -299,12 +303,50 @@ static int actions_test(const char *dir) {
     return failures != 0;
 }
 
+/* a hostile bundle: the descriptors that came, then a wait for a byte on 60 (the suite looks at what the refused records' handles did meanwhile) */
+static int report_main(void) {
+    char line[1024];
+    int n = snprintf(line, sizeof line, "open:");
+    for (int fd = 0; fd < 200 && n < 1000; fd++)
+        if (fcntl(fd, F_GETFD) != -1) n += snprintf(line + n, sizeof line - n, " %d", fd);
+    line[n++] = '\n';
+    if (write(1, line, n) != n) return 2;
+    char b;
+    return read(60, &b, 1) == 1 ? 0 : 3;
+}
+
+/* the start is refused (the job has no room for the bundle's queue): the duplicates made for it were all closed again, which a pipe shows: its reader hears the end once
+ * this program closes its own writer, and a leaked duplicate of the writer would keep it from it */
+static int nomem_test(const char *dir) {
+    char path[512];
+    path_in(path, sizeof path, dir, "inherit.nomem");
+    int f = open(path, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    CHECK(f >= 0, "a file");
+    int made = 0;
+    for (int i = 0; i < 900; i++) made += open(path, O_RDWR) >= 0;
+    int p[2];
+    CHECK(pipe(p) == 0 && made == 900, "900 more descriptions of it and a pipe");
+    pid_t pid = -1;
+    int r = spawn_self(&pid, "child", dir, NULL);
+    CHECK(r != 0 && pid == -1, "the start is refused");
+    char b;
+    close(p[1]);
+    fcntl(p[0], F_SETFL, O_NONBLOCK);
+    CHECK(read(p[0], &b, 1) == 0, "and no duplicate of the pipe's writer is left");
+    int q[2];
+    CHECK(pipe(q) == 0 && write(q[1], "x", 1) == 1 && read(q[0], &b, 1) == 1, "the descriptors still work");
+    unlink(path);
+    return failures != 0;
+}
+
 int inherit_test(int argc, char **argv) {
     self_path = argv[0];
     const char *mode = argc > 2 ? argv[2] : "run";
     const char *dir = argc > 3 ? argv[3] : ".";
     if (strcmp(mode, "child") == 0) return child_main(dir);
     if (strcmp(mode, "achild") == 0) return achild_main(dir);
+    if (strcmp(mode, "report") == 0) return report_main();
+    if (strcmp(mode, "nomem") == 0) return nomem_test(dir);
     if (strcmp(mode, "actions") == 0) return actions_test(dir);
     return run_test(dir);
 }
