@@ -46,7 +46,7 @@ fn good(rng: &mut Rng) -> (Vec<Message>, u64) {
         } else {
             0
         };
-        match rng.below(7) {
+        match rng.below(9) {
             0 => w
                 .description(
                     flags::FILE_READ | nb,
@@ -85,6 +85,18 @@ fn good(rng: &mut Rng) -> (Vec<Message>, u64) {
                 )
                 .unwrap();
             }
+            6 => w
+                .description(
+                    0,
+                    &numbers,
+                    &Body::Pid {
+                        pid: 7,
+                        koid: rng.next(),
+                    },
+                    &take(1),
+                )
+                .unwrap(),
+            7 => w.description(0, &numbers, &Body::Memfd, &take(2)).unwrap(),
             _ => w.cwd(b"/x", take(1)[0]).unwrap(),
         }
     }

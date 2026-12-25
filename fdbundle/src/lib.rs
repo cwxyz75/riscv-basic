@@ -63,8 +63,10 @@ pub mod flags {
     pub const EVENT_SEMAPHORE: u32 = 1 << 1;
     /// The flags the record's other bits give (`NONBLOCK`, `PIPE_SHUT_RD`) are shared with the other holders of the description (DSC3): the **last** handle of the
     /// record is the description's event, whose user bits are the flags, and those bits, not these, are what the description's flags are. A pipe's end, an
-    /// eventfd, a timerfd or a signalfd can have it; a record of another kind that has it is refused.
+    /// eventfd, a timerfd, a signalfd or a pidfd can have it; a record of another kind that has it is refused.
     pub const SHARED: u32 = 1 << 31;
+    /// A pidfd whose process was known to be over when the record was made (no handle: it was not kept).
+    pub const PID_ENDED: u32 = 1 << 1;
 }
 
 /// Which way a pipe's end goes (the rights its handle has).
@@ -138,6 +140,10 @@ pub enum Body<'a> {
     Timer { clock: i32 },
     /// A signalfd (no handle): the mask. The receiver hears its own signals.
     Signal { mask: u64 },
+    /// A pidfd (DSC5): the process handle (1 handle, none with [`flags::PID_ENDED`]) and the process's pid and koid (the number its `waitid(P_PIDFD)` finds a child by).
+    Pid { pid: u32, koid: u64 },
+    /// A memfd (DSC5): its VMO and its stream (2 handles, in that order). The seals are the VMO's own, whoever holds it.
+    Memfd,
     /// An epoll set (no handle). Its registrations follow, in [`Body::EpollRegs`] records, which the receiver applies last.
     Epoll,
     /// Registrations of the epoll set at descriptor `set`.
@@ -157,6 +163,8 @@ const K_EPOLL: u16 = 6;
 const K_EPOLL_REGS: u16 = 7;
 const K_ALIAS: u16 = 8;
 const K_CWD: u16 = 9;
+const K_PID: u16 = 10;
+const K_MEMFD: u16 = 11;
 
 /// Why a record or a message could not be written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -315,6 +323,12 @@ impl Writer {
                 put(&mut b, &mask.to_le_bytes())?;
                 K_SIGNAL
             }
+            Body::Pid { pid, koid } => {
+                put(&mut b, &pid.to_le_bytes())?;
+                put(&mut b, &koid.to_le_bytes())?;
+                K_PID
+            }
+            Body::Memfd => K_MEMFD,
             Body::Epoll => K_EPOLL,
             Body::EpollRegs { .. } | Body::Alias { .. } | Body::Cwd { .. } => {
                 return Err(Error::Invalid)
@@ -503,7 +517,7 @@ impl Decoder {
         // (the shared flags' event is a handle beyond the kind's own)
         let shared = flags & flags::SHARED != 0;
         let (flags, handles, event) =
-            if shared && matches!(kind, K_PIPE | K_EVENT | K_TIMER | K_SIGNAL) {
+            if shared && matches!(kind, K_PIPE | K_EVENT | K_TIMER | K_SIGNAL | K_PID) {
                 match handles.split_last() {
                     Some((&ev, rest)) => (flags & !flags::SHARED, rest, Some(ev)),
                     None => return false,
@@ -537,6 +551,13 @@ impl Decoder {
             ),
             K_TIMER => (handles.len() == 1, flags::NONBLOCK, true),
             K_SIGNAL => (handles.is_empty(), flags::NONBLOCK, true),
+            // (a pidfd has its handle exactly when it was not known to be over)
+            K_PID => (
+                handles.len() == usize::from(flags & flags::PID_ENDED == 0),
+                flags::NONBLOCK | flags::PID_ENDED,
+                true,
+            ),
+            K_MEMFD => (handles.len() == 2, 0, true),
             K_EPOLL => (handles.is_empty(), 0, true),
             K_ALIAS => (handles.is_empty(), 0, true),
             K_EPOLL_REGS => (handles.is_empty(), 0, false),
@@ -625,14 +646,23 @@ impl Decoder {
                     },
                 }
             }
-            K_EVENT | K_EPOLL => {
+            K_EVENT | K_EPOLL | K_MEMFD => {
                 if !b.is_empty() {
                     return None;
                 }
-                if kind == K_EVENT {
-                    Body::Event
-                } else {
-                    Body::Epoll
+                match kind {
+                    K_EVENT => Body::Event,
+                    K_MEMFD => Body::Memfd,
+                    _ => Body::Epoll,
+                }
+            }
+            K_PID => {
+                if b.len() != 12 {
+                    return None;
+                }
+                Body::Pid {
+                    pid: rd_u32(b, 0),
+                    koid: rd_u64(b, 4),
                 }
             }
             K_TIMER => {

@@ -31,6 +31,13 @@ int openat(int dirfd, const char *path, int flags, ...);
 #define F_UNLCK 2
 struct flock { short l_type; short l_whence; long l_start; long l_len; int l_pid; };
 #define F_DUPFD 0
+/* the seals of a memfd (DSC5; see <sys/mman.h>): fcntl(fd, F_ADD_SEALS, seals) and fcntl(fd, F_GET_SEALS) */
+#define F_ADD_SEALS 1033
+#define F_GET_SEALS 1034
+#define F_SEAL_SEAL 0x0001
+#define F_SEAL_SHRINK 0x0002
+#define F_SEAL_GROW 0x0004
+#define F_SEAL_WRITE 0x0008
 #define F_DUPFD_CLOEXEC 1030
 #define O_NOCTTY 0400
 #define O_NOFOLLOW 0400000
