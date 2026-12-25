@@ -37778,6 +37778,229 @@ fn names(es: &[rt::fs::DirEntry]) -> Vec<Vec<u8>> {
     es.iter().map(|e| e.name.to_vec()).collect()
 }
 
+// --- Socket nodes (SKT6, OD434) ----------------------------------------------------------------
+
+/// The right bits of a socket's channel end as a bind hands it out (what `CONNSOCK` answers with).
+const SOCK_NODE_BIND: u8 = proto::file::sock::STREAM;
+
+/// Whether `h`'s peer is closed now (a short wait for the bit, which is there at once or not at all).
+fn peer_is_closed(h: u64) -> bool {
+    sys::object_wait(h, signals::PEER_CLOSED, 0).status == 0
+}
+
+fn a_socket_node_outlives_its_owner_and_refuses() -> Outcome {
+    use proto::file::sock;
+    let (_p, mut root, _bi) = start_memfsd()?;
+    let mut tmp = root
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    // a bind with no owner flag: the node is a node of the tree, and the owner going leaves it
+    let (owner, node_end) = channel()?;
+    ensure_eq!(
+        tmp.mksock(b"s", 0o640, SOCK_NODE_BIND, 0, node_end),
+        Ok(()),
+        "bind"
+    );
+    let (ty, conn) = tmp.connsock(b"s").map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(ty, SOCK_NODE_BIND, "the type of the socket");
+    ensure!(!peer_is_closed(conn), "the owner is there");
+    // the duplicate carries exactly the rights of a connect: it writes, waits, is inspected, signals its peer and passes on, and does not read
+    let basic = sys::handle_basic(conn).map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        basic.rights & u64::from(Rights::SAME.0),
+        u64::from(
+            Rights::WRITE.0
+                | Rights::WAIT.0
+                | Rights::INSPECT.0
+                | Rights::SIGNAL_PEER.0
+                | Rights::TRANSFER.0
+                | Rights::DUPLICATE.0
+        ),
+        "the rights of the duplicate"
+    );
+    // chmod reaches the node itself (OPEN_NODE), where an open for data is ENXIO
+    let mut node = tmp
+        .open_node_stop(b"s", 0, prt::READ | prt::WRITE)
+        .map_err(|_| msg_at(line!()))?;
+    ensure_eq!(
+        node.attr_set(2, proto::file::ATTR_POSIX_MODE, &0o600u64.to_le_bytes()),
+        Ok(()),
+        "chmod of a socket node"
+    );
+    node.close();
+    // the duplicate reaches the owner: a message written through it arrives at the owner's end
+    ok(
+        sys::channel_write(conn, b"hi".as_ptr(), 2, core::ptr::null(), 0),
+        "write through the duplicate",
+    )?;
+    let mut buf = [0u8; 8];
+    let r = ok(
+        sys::channel_read(owner, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0),
+        "the owner reads",
+    )?;
+    ensure_eq!(r.a1, 2, "its length");
+    ensure_eq!(&buf[..2], b"hi", "what the connector wrote");
+    let top = tmp.read_dir().map_err(|e| msg_e(e, line!()))?;
+    ensure!(
+        top.iter().any(|e| e.name.as_slice() == b"s" && e.is_socket),
+        "the listing shows a socket"
+    );
+    ensure_eq!(
+        code(tmp.open(b"s", 0, prt::READ)),
+        Some(pst::IS_SOCKET),
+        "open of a socket node"
+    );
+    ensure_eq!(
+        code(tmp.mksock(b"s", 0o600, sock::STREAM, 0, channel()?.1)),
+        Some(pst::EXISTS),
+        "the name is taken"
+    );
+    // the owner goes: the node stays, and a connect finds the channel with its peer closed
+    sys::handle_close(owner);
+    ensure!(
+        peer_is_closed(conn),
+        "the owner's going shows on the duplicate"
+    );
+    sys::handle_close(conn);
+    let (ty2, conn2) = tmp.connsock(b"s").map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        ty2,
+        SOCK_NODE_BIND,
+        "a connect after the owner went still finds the node"
+    );
+    ensure!(peer_is_closed(conn2), "and its peer is closed");
+    ensure_eq!(
+        st(sys::channel_write(
+            conn2,
+            b"x".as_ptr(),
+            1,
+            core::ptr::null(),
+            0
+        )),
+        Some(S::PeerClosed),
+        "a write to the gone owner is refused"
+    );
+    sys::handle_close(conn2);
+    ensure_eq!(
+        code(tmp.mksock(b"s", 0o600, sock::STREAM, 0, channel()?.1)),
+        Some(pst::EXISTS),
+        "the name stays taken until the node is unlinked"
+    );
+    // an unlink removes it, and the name is free again
+    ensure_eq!(tmp.unlink(b"s"), Ok(()), "unlink");
+    ensure_eq!(
+        code(tmp.connsock(b"s")),
+        Some(pst::NOT_FOUND),
+        "a connect finds nothing"
+    );
+    // with the owner flag the server removes the node when the owner goes
+    let (owner, node_end) = channel()?;
+    ensure_eq!(
+        tmp.mksock(b"o", 0o600, sock::STREAM, sock::WITH_OWNER, node_end),
+        Ok(()),
+        "bind with an owner"
+    );
+    ensure!(
+        tmp.connsock(b"o").is_ok_and(|(_, h)| {
+            sys::handle_close(h);
+            true
+        }),
+        "reachable while the owner is there"
+    );
+    sys::handle_close(owner);
+    let mut gone = false;
+    for _ in 0..200 {
+        if code(tmp.connsock(b"o")) == Some(pst::NOT_FOUND) {
+            gone = true;
+            break;
+        }
+        nap_ticks(10);
+    }
+    ensure!(gone, "the node went with its owner");
+    // a node that is not a socket is not connected to
+    let _f = tmp
+        .open(b"plain", pfl::CREATE, prt::READ | prt::WRITE)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure!(
+        code(tmp.connsock(b"plain")).is_some(),
+        "a file is not a socket"
+    );
+    Ok(())
+}
+
+fn a_directory_without_create_refuses_a_bind() -> Outcome {
+    use proto::file::sock;
+    let (_p, mut root, _bi) = start_memfsd()?;
+    // the boot image's directories are read-only, and a directory opened without CREATE refuses at the rights
+    let mut ro = root
+        .open(b"tmp", pfl::DIRECTORY, RO_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let (owner, node_end) = channel()?;
+    ensure_eq!(
+        code(ro.mksock(b"s", 0o600, sock::STREAM, 0, node_end)),
+        Some(DENIED),
+        "no CREATE"
+    );
+    // the handle the refused call carried was closed, so the owner's end sees its peer closed
+    ensure!(
+        peer_is_closed(owner),
+        "a refused bind closes the handle it was given"
+    );
+    sys::handle_close(owner);
+    // the image's directories take no CREATE at all (a read-only directory), so a bind there is refused before it starts
+    ensure_eq!(
+        code(root.open(b"bin", pfl::DIRECTORY, RW_DIR)),
+        Some(DENIED),
+        "the image is not writable"
+    );
+    // a connect needs WRITE
+    let mut rw = root
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let (owner, node_end) = channel()?;
+    ensure_eq!(
+        rw.mksock(b"s", 0o600, sock::STREAM, 0, node_end),
+        Ok(()),
+        "bind"
+    );
+    let mut no_write = root
+        .open(b"tmp", pfl::DIRECTORY, prt::READ | prt::ENUMERATE)
+        .map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(
+        code(no_write.connsock(b"s")),
+        Some(DENIED),
+        "a connect with no WRITE"
+    );
+    sys::handle_close(owner);
+    Ok(())
+}
+
+fn open_of_a_socket_node_is_enxio() -> Outcome {
+    let (_p, mut root, _bi) = start_memfsd()?;
+    let mut run = root
+        .open(b"run", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let (_owner, node_end) = channel()?;
+    ensure_eq!(
+        run.mksock(b"x.sock", 0o755, proto::file::sock::DATAGRAM, 0, node_end),
+        Ok(()),
+        "/run is writable and takes a bind"
+    );
+    // the file protocol answers IS_SOCKET, which the C library maps to ENXIO (errno 6; FILE-STATUS.md)
+    for fl in [0, pfl::DIRECTORY, pfl::CREATE] {
+        ensure_eq!(
+            code(run.open(b"x.sock", fl, prt::READ | prt::WRITE)),
+            Some(pst::IS_SOCKET),
+            "open of a socket node"
+        );
+    }
+    ensure_eq!(pst::IS_SOCKET, -123, "the status number is pinned");
+    let (ty, h) = run.connsock(b"x.sock").map_err(|e| msg_e(e, line!()))?;
+    ensure_eq!(ty, proto::file::sock::DATAGRAM, "a datagram socket");
+    sys::handle_close(h);
+    Ok(())
+}
+
 fn memfsd_serves_the_boot_image() -> Outcome {
     let (_p, mut root, _bi) = start_memfsd()?;
     let top = root.read_dir().map_err(|e| msg_e(e, line!()))?;
@@ -37791,6 +38014,7 @@ fn memfsd_serves_the_boot_image() -> Outcome {
             b"include".to_vec(),
             b"lib".to_vec(),
             b"mnt".to_vec(),
+            b"run".to_vec(),
             b"share".to_vec(),
             b"svc".to_vec(),
             b"tmp".to_vec(),
@@ -73976,6 +74200,18 @@ pub fn app_main() -> i32 {
             the_launcher_refuses_a_program_built_for_another_abi,
         ),
         ("memfsd_serves_the_boot_image", memfsd_serves_the_boot_image),
+        (
+            "a_socket_node_outlives_its_owner_and_refuses",
+            a_socket_node_outlives_its_owner_and_refuses,
+        ),
+        (
+            "a_directory_without_create_refuses_a_bind",
+            a_directory_without_create_refuses_a_bind,
+        ),
+        (
+            "open_of_a_socket_node_is_enxio",
+            open_of_a_socket_node_is_enxio,
+        ),
         (
             "memfsd_tmp_is_the_only_writable_place",
             memfsd_tmp_is_the_only_writable_place,

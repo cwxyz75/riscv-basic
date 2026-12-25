@@ -57,14 +57,17 @@ pub enum Kind {
     File,
     Dir,
     Symlink,
+    /// A bound local socket (SKT6): reached with `CONNSOCK`, never opened.
+    Socket,
 }
 
-/// The kind byte of a `STAT` and an `OPEN` reply (1 file, 2 directory, 3 symlink).
+/// The kind byte of a `STAT` and an `OPEN` reply (1 file, 2 directory, 3 symlink, 4 socket).
 pub const fn kind_byte(k: Kind) -> u8 {
     match k {
         Kind::File => 1,
         Kind::Dir => 2,
         Kind::Symlink => 3,
+        Kind::Socket => file::KIND_SOCKET,
     }
 }
 
@@ -334,6 +337,32 @@ pub trait Backend {
     }
     /// An open that [`Backend::open_data`] answered did not make its connection (or truncated and failed): the lender's count goes back down, as `conn_closed` does.
     fn unlend(&mut self, _node: Self::Node, _lent: Lent) {}
+    // ---- socket nodes (SKT6, OD434; a server that cannot hold a channel keeps these defaults) ----
+
+    /// `MKSOCK`: make the socket node `name` in `dir` with the permission bits `mode`, of type `ty` (`proto::file::sock`), holding `handle`, the write end of the socket's channel
+    /// that the request carried. `with_owner`: the node goes when the owner's end of the channel closes (the backend watches the handle for PEER_CLOSED). On success the backend
+    /// keeps the handle, and gives it back through [`Backend::dead_handle`] when the node goes; on a failure the handle is still the caller's (the handler closes it).
+    fn mksock(
+        &mut self,
+        _dir: Self::Node,
+        _name: &[u8],
+        _mode: u32,
+        _ty: u8,
+        _with_owner: bool,
+        _handle: u64,
+    ) -> Result<(), i32> {
+        Err(Status::NotSupported.code())
+    }
+    /// `CONNSOCK`: the type of the socket node `node` and a duplicate of its handle with the rights `CONNSOCK` promises (WRITE, WAIT, INSPECT, SIGNAL_PEER, TRANSFER, DUPLICATE).
+    /// `IS_DIRECTORY` for a directory, `BAD_REQUEST` for any other node that is not a socket.
+    fn connsock(&mut self, _node: Self::Node) -> Result<(u8, u64), i32> {
+        Err(Status::NotSupported.code())
+    }
+    /// A handle of a socket node that has gone, for the handler to close (one at a time; `None`: none). Asked after every request that ran to its end.
+    fn dead_handle(&mut self) -> Option<u64> {
+        None
+    }
+
     /// Has this server given (or does it give) streams for `node`? If so `READ` and `WRITE` of it answer NOT_SUPPORTED (S4-SPEC section 7, as amended 2026-12-20).
     fn by_stream(&mut self, _node: Self::Node) -> bool {
         false
@@ -402,6 +431,9 @@ struct Parked {
     /// How often it has been run.
     runs: u32,
 }
+
+/// An open's internal flag (above `flags::ALL`, which the wire caps): the open is `OPEN_NODE` and may name a socket node.
+const NODE_ONLY: u16 = 1 << 8;
 
 /// The file protocol over a backend and a transport.
 pub struct Server<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> {
@@ -674,7 +706,18 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
     fn attempt(&mut self, rq: Req, msg: &[u8], handle: Option<u64>, runs: u32) -> Option<B::Wait> {
         self.backend.begin(runs);
         self.handle_request(rq, msg, handle);
-        self.backend.end(runs)
+        let missed = self.backend.end(runs);
+        if missed.is_none() {
+            self.close_dead_sockets();
+        }
+        missed
+    }
+
+    /// Close the handles of the socket nodes that went (unlinked, replaced, or removed because their owner went): a handle is closed once, by whoever took it from the backend.
+    pub fn close_dead_sockets(&mut self) {
+        while let Some(h) = self.backend.dead_handle() {
+            self.link.close_handle(h);
+        }
     }
 
     /// Keep a request that missed until its wait is over, and stop reading its connection. With no memory to keep it, it waits for its storage here.
@@ -919,7 +962,12 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                     node,
                     conn_rights,
                     path,
-                    req.flags,
+                    // (an `OPEN_NODE` of a socket node is the one open of it that is not refused: SKT6, for chmod; the bit is internal, above the wire's flags)
+                    if req.op == op::OPEN && req.b & file::OPEN_NODE != 0 {
+                        req.flags | NODE_ONLY
+                    } else {
+                        req.flags
+                    },
                     req.rights,
                     false,
                     None,
@@ -1216,6 +1264,63 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                     Ok(Room::Now(a)) => self.room_done(rq, txid, Ok(a)),
                     Ok(Room::Later) => {}
                     Err(st) => self.fail(rq, txid, st),
+                }
+            }
+            op::MKSOCK => {
+                if !need(pr::CREATE) {
+                    self.close_ep(endpoint);
+                    return self.fail(rq, txid, denied);
+                }
+                // (`b` says the type and the flags: a type or a flag that is not defined is a bad request, and the name is one component, as `MKDIR`'s)
+                let (Some((ty, fl)), Ok(mode), Some(ep)) = (
+                    file::sock::decode_operand(req.b),
+                    u32::try_from(req.a),
+                    endpoint,
+                ) else {
+                    self.close_ep(endpoint);
+                    return self.fail(rq, txid, status::BAD_REQUEST);
+                };
+                if mode & !0o7777 != 0 {
+                    self.close_ep(endpoint);
+                    return self.fail(rq, txid, status::BAD_REQUEST);
+                }
+                self.backend.changed(node);
+                let r = self.backend.mksock(
+                    node,
+                    req.payload,
+                    mode,
+                    ty,
+                    fl & file::sock::WITH_OWNER != 0,
+                    ep,
+                );
+                // (the handle is the backend's once it is made; a refusal leaves it the handler's, and an attempt that will be run again keeps it for the rerun)
+                if r.is_err() && !self.backend.missed() {
+                    self.close_ep(endpoint);
+                }
+                self.send(rq, txid, r.err().unwrap_or(0), 0, &[], None);
+            }
+            op::CONNSOCK => {
+                if !need(pr::WRITE) {
+                    return self.fail(rq, txid, denied);
+                }
+                let target = with_components(req.payload, |comps| match comps {
+                    Ok(comps) => {
+                        if self.link_on_path(node, comps, true) {
+                            Err(status::SYMLINK)
+                        } else {
+                            self.backend.walk(node, comps)
+                        }
+                    }
+                    Err(e) => Err(e),
+                });
+                let reached = match target {
+                    Ok(t) => self.backend.connsock(t),
+                    Err(e) => Err(e),
+                };
+                match reached {
+                    Ok((ty, h)) => self.send(rq, txid, 0, u64::from(ty), &[], Some(h)),
+                    Err(status::SYMLINK) => self.send_status(rq, txid, status::SYMLINK),
+                    Err(e) => self.fail(rq, txid, e),
                 }
             }
             op::SYMLINK => {
@@ -1595,11 +1700,10 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                 node,
                 cookie,
                 PAGE_ENTRIES,
-                &mut |name, k, id| match file::push_entry(
+                &mut |name, k, id| match file::push_entry_kind(
                     &mut out,
                     max,
-                    k == Kind::Dir,
-                    k == Kind::Symlink,
+                    kind_byte(k),
                     id,
                     name,
                 ) {
@@ -1796,6 +1900,13 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         };
         let kind = self.backend.kind(target)?;
         let is_dir = kind == Kind::Dir;
+        // a socket is reached with CONNSOCK (an open of one is refused: the node a create made is not this: it is a file)
+        if kind == Kind::Socket && fl & NODE_ONLY == 0 {
+            return Err(status::IS_SOCKET.into());
+        }
+        if kind == Kind::Socket && want & (pr::READ | pr::WRITE) != want {
+            return Err(status::BAD_REQUEST.into());
+        }
         if fl & flags::DIRECTORY != 0 && !is_dir {
             return Err(self.undo(dir, path, created_new, status::NOT_DIRECTORY));
         }

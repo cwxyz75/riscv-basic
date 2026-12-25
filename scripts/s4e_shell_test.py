@@ -183,7 +183,7 @@ def sec_basics(s):
     # programs on the fixtures
     step(b"ls\n", [b"$ ls", b"hello.txt", b"lines.txt", b"sub/"], "ls of the working directory")
     step(b"ls sub\n", [b"$ ls sub", b"inner.txt"], "ls of a subdirectory")
-    step(b"ls /\n", [b"$ ls /", b"bin/", b"dev/", b"etc/", b"home/", b"include/", b"lib/", b"mnt/", b"share/", b"svc/", b"tmp/", b"usr/"], "ls of the root (trusted)")
+    step(b"ls /\n", [b"$ ls /", b"bin/", b"dev/", b"etc/", b"home/", b"include/", b"lib/", b"mnt/", b"run/", b"share/", b"svc/", b"tmp/", b"usr/"], "ls of the root (trusted)")
     step(b"ls /bin\n", [b"$ ls /bin"] + BIN, "ls of /bin: sorted bytewise")
     step(b"cat hello.txt\n", [b"$ cat hello.txt", b"hello, world"], "cat")
     step(b"cat lines.txt sub/inner.txt\n",
@@ -269,7 +269,7 @@ def sec_basics(s):
                       b"clone: ok", b"clone all: -3", b"root: absent", b"dev null: 0", b"dev zero: 0", b"tmp: 0", b"spawn: 0"],
          "probe has no volume (and its job has room for a process, OD247)")
     # SH4: `ns` lists the table the shell holds; `confine` narrows what programs started inside can reach, and only narrows
-    step(b"ns\n", [b"$ ns", b'[{"path":"/","rights":"r"},{"path":".","rights":"r"},{"path":"/dev","rights":"rw"},{"path":"/tmp","rights":"rw"},{"path":"/proc","rights":"r"},{"path":"/svc","rights":"r"}]'],
+    step(b"ns\n", [b"$ ns", b'[{"path":"/","rights":"r"},{"path":".","rights":"r"},{"path":"/dev","rights":"rw"},{"path":"/tmp","rights":"rw"},{"path":"/run","rights":"rw"},{"path":"/proc","rights":"r"},{"path":"/svc","rights":"r"}]'],
          "ns lists the shell's table")
     step(b'confine { "/home": "r" } do cat /home/hello.txt end\n',
          [b'$ confine { "/home": "r" } do cat /home/hello.txt end', b"hello, world"], "confine: a granted path is readable")
@@ -283,8 +283,26 @@ def sec_basics(s):
          [b'$ confine { "/mnt/store": "r" } do ls /mnt/store end', b"kept"], "confine: a volume from the registry")
     step(b'confine { "/nope": "r" } do ls end\n',
          [b'$ confine { "/nope": "r" } do ls end', b"sh: confine: not found"], "confine: a grant that does not exist")
-    step(b"ls /\n", [b"$ ls /", b"bin/", b"dev/", b"etc/", b"home/", b"include/", b"lib/", b"mnt/", b"share/", b"svc/", b"tmp/", b"usr/"],
+    step(b"ls /\n", [b"$ ls /", b"bin/", b"dev/", b"etc/", b"home/", b"include/", b"lib/", b"mnt/", b"run/", b"share/", b"svc/", b"tmp/", b"usr/"],
          "the confinement ended with the block")
+    # SKT6 (OD434): a bound local socket is a node of the file tree. `probe sock` binds one in /run with the write end of a channel, connects to it, tries to open it
+    # (ENXIO: the status IS_SOCKET, -123) and binds the name again (EEXIST: -101); then `ls -l` shows an `s` and `find -type s` finds it, from other programs
+    step(b"probe sock /run a.sock\n", [b"$ probe sock /run a.sock", b"mksock /run/a.sock: 0", b"connsock: 0 type 1", b"open: -123", b"mksock again: -101"],
+         "a program binds a socket node in /run, connects to it, cannot open it, and finds the name taken")
+    step(b"ls -l /run\n", [b"$ ls -l /run", b"srw-r----- 0 a.sock"], "ls -l shows a socket node as s, with the mode its bind asked for")
+    step(b"busybox find /run -type s\n", [b"$ busybox find /run -type s", b"/run/a.sock"], "find -type s finds it")
+    step(b"busybox chmod 600 /run/a.sock\n", [b"$ busybox chmod 600 /run/a.sock"], "chmod reaches a socket node")
+    step(b"ls -l /run\n", [b"$ ls -l /run", b"srw------- 0 a.sock"], "and ls -l shows the new mode")
+    step(b"busybox find /run -type f\n", [b"$ busybox find /run -type f"], "and it is no regular file")
+    # the node outlived the program that made it, as on Unix, and every other job of the session uses the session's /run
+    step(b"ls /run\n", [b"$ ls /run", b"a.sock"], "a job of the default namespace uses the session's /run: the node is still there when its owner is gone")
+    # a program started with a new scope has a /run of its own (today a `confine` block is the sandboxing command): it cannot see the session's, and what it binds goes with it
+    step(b'confine { "/home": "r" } do ls /run end\n', [b'$ confine { "/home": "r" } do ls /run end'],
+         "a program in a new scope has a /run of its own: the session's node is not in it")
+    step(b'confine { "/home": "r" } do probe sock /run b.sock end\n',
+         [b'$ confine { "/home": "r" } do probe sock /run b.sock end', b"mksock /run/b.sock: 0", b"connsock: 0 type 1", b"open: -123", b"mksock again: -101"],
+         "and it may bind there")
+    step(b"ls /run\n", [b"$ ls /run", b"a.sock"], "what it bound is not in the session's /run, and its own /run is gone with it")
     # SH5: the line editor. The shell puts the terminal in raw mode and edits the line itself, so what it writes is derived
     # by hand from the editor's rules (ish/src/line.rs): a typed character is echoed, Backspace is BS SP BS, a character
     # typed in the middle reprints the rest and moves back with ESC [ 1 D, Enter moves to the end of the line first.

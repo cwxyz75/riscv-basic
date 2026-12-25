@@ -225,6 +225,8 @@ fn kind_code(k: Kind) -> u8 {
         Kind::Dir => 2,
         Kind::Symlink => 4,
         Kind::Image => 3,
+        // (a disk cannot hold a channel: no inode of this kind is ever made, and `decode` refuses the code, SKT6)
+        Kind::Socket => 5,
     }
 }
 
@@ -1045,7 +1047,7 @@ impl<D: Device> Fs<D> {
             Kind::File => {}
             Kind::Dir => return Err(Error::IsDirectory.into()),
             Kind::Image => return Err(Error::ReadOnly.into()),
-            Kind::Symlink => return Err(Error::Invalid.into()),
+            Kind::Symlink | Kind::Socket => return Err(Error::Invalid.into()),
         }
         let start = offset.min(n.size);
         let end = start.saturating_add(len as u64).min(n.size);
@@ -1102,7 +1104,7 @@ impl<D: Device> Fs<D> {
         match n.kind {
             Kind::Dir => return Err(Error::IsDirectory.into()),
             Kind::Image => return Err(Error::ReadOnly.into()),
-            Kind::Symlink => return Err(Error::Invalid.into()),
+            Kind::Symlink | Kind::Socket => return Err(Error::Invalid.into()),
             Kind::File => {}
         }
         if n.readonly {

@@ -81,7 +81,7 @@ def main():
         b'alice| 1 ["cat: /etc/profiles/bob.json: not found"]',
         b"alice| 1",
         b"alice| bin/", b"alice| dev/", b"alice| etc/", b"alice| home/", b"alice| include/", b"alice| lib/",
-        b"alice| mnt/", b"alice| share/", b"alice| svc/", b"alice| tmp/", b"alice| usr/",
+        b"alice| mnt/", b"alice| run/", b"alice| share/", b"alice| svc/", b"alice| tmp/", b"alice| usr/",
         # /proc lists the session's own programs and nothing else: not the services, not bob's session
         b"alice| PID STATE COMMAND", b"alice| 8 R ps",
         b"alice status 0",

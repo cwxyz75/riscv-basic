@@ -1496,7 +1496,7 @@ pub unsafe extern "C" fn opendir(path: *const c_char) -> *mut Dir {
 #[no_mangle]
 pub unsafe extern "C" fn readdir(d: *mut Dir) -> *mut Dirent {
     let d = &mut *d;
-    let Some((name, is_dir, is_link, id)) = d.entries.get(d.next) else {
+    let Some((name, is_dir, is_link, id, is_socket)) = d.entries.get(d.next) else {
         return core::ptr::null_mut();
     };
     d.next += 1;
@@ -1510,6 +1510,8 @@ pub unsafe extern "C" fn readdir(d: *mut Dir) -> *mut Dirent {
         10
     } else if *is_dir {
         4
+    } else if *is_socket {
+        12 // DT_SOCK
     } else {
         8
     };
