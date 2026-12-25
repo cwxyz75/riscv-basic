@@ -776,6 +776,11 @@ fn file_framing_errors() {
 
 #[test]
 fn the_socket_node_operations_status_and_operand_are_pinned() {
+    assert_eq!(
+        file::OPEN_NODE,
+        1,
+        "the b word of an OPEN for the node itself"
+    );
     use file::{op, sock};
     // (SKT6, OD434: S4-SPEC section 7, as amended 2026-12-20 (fourth); the numbers are `proto::file`'s)
     assert_eq!((op::MKSOCK, op::CONNSOCK), (39, 40));

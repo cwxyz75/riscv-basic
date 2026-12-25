@@ -37809,17 +37809,19 @@ fn a_socket_node_outlives_its_owner_and_refuses() -> Outcome {
     ensure!(!peer_is_closed(conn), "the owner is there");
     // the duplicate carries exactly the rights of a connect: it writes, waits, is inspected, signals its peer and passes on, and does not read
     let basic = sys::handle_basic(conn).map_err(|_| msg_at(line!()))?;
+    let want = u64::from(
+        Rights::WRITE.0
+            | Rights::WAIT.0
+            | Rights::INSPECT.0
+            | Rights::SIGNAL_PEER.0
+            | Rights::TRANSFER.0
+            | Rights::DUPLICATE.0,
+    );
+    ensure_eq!(basic.rights & want, want, "the rights of the duplicate");
     ensure_eq!(
-        basic.rights & u64::from(Rights::SAME.0),
-        u64::from(
-            Rights::WRITE.0
-                | Rights::WAIT.0
-                | Rights::INSPECT.0
-                | Rights::SIGNAL_PEER.0
-                | Rights::TRANSFER.0
-                | Rights::DUPLICATE.0
-        ),
-        "the rights of the duplicate"
+        basic.rights & u64::from(Rights::READ.0),
+        0,
+        "and it does not read"
     );
     // chmod reaches the node itself (OPEN_NODE), where an open for data is ENXIO
     let mut node = tmp
@@ -38001,6 +38003,142 @@ fn open_of_a_socket_node_is_enxio() -> Outcome {
     let (ty, h) = run.connsock(b"x.sock").map_err(|e| msg_e(e, line!()))?;
     ensure_eq!(ty, proto::file::sock::DATAGRAM, "a datagram socket");
     sys::handle_close(h);
+    Ok(())
+}
+
+/// SKT6: run `script` in a shell on a fresh memfsd (the shell's `/run` is that server's), as the launcher rig starts programs; what the shell and its programs said, up to
+/// the line `DONE`, and the names `run` of the server holds when the script has ended.
+fn shell_script_output(script: &[u8]) -> Result<(Vec<u8>, Vec<Vec<u8>>), Detail> {
+    let rig = start_launcher_rig()?;
+    let (_mp, mut root, bi) = start_memfsd()?;
+    // (the shell's own `/tmp`, which a new scope's `/run` is made in, and the server's own connection that outlives the shell's)
+    let tmp = root
+        .open(b"tmp", pfl::DIRECTORY, RW_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let mut mine_root = root.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
+    let (off, len) = image_entry(bi, b"bin/sh")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    let rj = root_job()?;
+    let sj = job(rj, u64::MAX, u64::MAX, u64::MAX)?;
+    sys::handle_close(rj);
+    let (tty, tty_theirs) = socket()?;
+    let s = Startup::with(
+        &[b"sh"],
+        &[],
+        &[],
+        &[
+            (Role::Tty, 0),
+            (Role::ServiceFs, 1),
+            (Role::ServiceLaunch, 2),
+            (Role::TmpDir, 3),
+        ],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let root_ch = root.ch;
+    let shell = image
+        .spawn_in(&bytes, &[tty_theirs, root_ch, rig.ch, tmp.ch], sj)
+        .map(track)
+        .map_err(|e| {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn sh: {e:?}"));
+            d
+        })?;
+    ensure_eq!(
+        sys::socket_write(tty, script.as_ptr(), script.len()).status,
+        0,
+        "the script"
+    );
+    ensure_eq!(sys::socket_shutdown(tty).status, 0, "the end of the input");
+    let mut said: Vec<u8> = Vec::new();
+    while !said.windows(5).any(|w| w == b"DONE\n") {
+        let w = sys::object_wait(tty, sig::READABLE, sys::clock_get() + 60_000);
+        ensure!(
+            w.status == 0,
+            "the shell speaks (heard {:?}; status {})",
+            core::str::from_utf8(&said).unwrap_or("?"),
+            w.status
+        );
+        let mut b = [0u8; 256];
+        let r = ok(sys::socket_read(tty, b.as_mut_ptr(), 256), "read")?;
+        said.extend_from_slice(&b[..r.a1]);
+    }
+    // (the server's own connection, which sees the session's `/run` as the shell left it)
+    let mut run = mine_root
+        .open(b"run", pfl::DIRECTORY, RO_DIR)
+        .map_err(|e| msg_e(e, line!()))?;
+    let names_in_run = names(&run.read_dir().map_err(|e| msg_e(e, line!()))?);
+    wait_ended(shell, 30_000)?;
+    sys::handle_close(shell);
+    job_settled(sj, R::Processes, 0)?;
+    sys::handle_close(sj);
+    sys::handle_close(tty);
+    sys::handle_close(rig.ch2);
+    sys::handle_close(rig.programs);
+    sys::handle_close(rig.own);
+    Ok((said, names_in_run))
+}
+
+fn count_of(hay: &[u8], needle: &[u8]) -> usize {
+    hay.windows(needle.len()).filter(|w| *w == needle).count()
+}
+
+/// SKT6 (OD442 (9)): a program started with a new scope (today: a `confine` block, until `NEW_SCOPE`, SGN6) has a `/run` of its own. It binds the name the session's `/run` already
+/// holds, and what it binds is not in the session's `/run`.
+fn a_program_in_a_new_scope_has_a_run_of_its_own() -> Outcome {
+    let (said, in_run) = shell_script_output(
+        b"probe sock /run a.sock\nconfine { \"/home\": \"r\" } do probe sock /run a.sock end\nconfine { \"/home\": \"r\" } do probe sock /run b.sock end\necho DONE\n",
+    )?;
+    let said = core::str::from_utf8(&said).unwrap_or("?");
+    // the session's program bound a.sock; the scope's two programs each had an empty /run of their own (the name was free in it, and a second scope does not see the first's)
+    ensure_eq!(
+        count_of(said.as_bytes(), b"mksock /run/a.sock: 0"),
+        2,
+        "a.sock is bound in the session's /run and again in the scope's own: {said}"
+    );
+    ensure_eq!(
+        count_of(said.as_bytes(), b"mksock /run/b.sock: 0"),
+        1,
+        "b.sock is bound in the second scope's: {said}"
+    );
+    ensure_eq!(
+        count_of(said.as_bytes(), b"mksock /run/a.sock: -101"),
+        0,
+        "no bind found a taken name: {said}"
+    );
+    ensure_eq!(
+        in_run,
+        vec![b"a.sock".to_vec()],
+        "only the session's own socket is in the session's /run, nothing of the scopes' (said: {said})"
+    );
+    Ok(())
+}
+
+/// SKT6 (OD442 (9)): a job in the default confined namespace (a program the shell starts with no `confine`) uses its session's `/run`: what one binds, the next finds taken, and it stays
+/// after the first has ended.
+fn a_job_in_the_default_confined_namespace_uses_the_sessions_run() -> Outcome {
+    let (said, in_run) =
+        shell_script_output(b"probe sock /run s.sock\nprobe sock /run s.sock\necho DONE\n")?;
+    let said = core::str::from_utf8(&said).unwrap_or("?");
+    ensure_eq!(
+        count_of(said.as_bytes(), b"mksock /run/s.sock: 0"),
+        1,
+        "the first program binds: {said}"
+    );
+    ensure_eq!(
+        count_of(said.as_bytes(), b"mksock /run/s.sock: -101"),
+        1,
+        "the second finds the name taken, in the same /run, which the first's end left alone: {said}"
+    );
+    ensure_eq!(
+        in_run,
+        vec![b"s.sock".to_vec()],
+        "and the session's /run holds it"
+    );
     Ok(())
 }
 
@@ -74216,6 +74354,14 @@ pub fn app_main() -> i32 {
         (
             "open_of_a_socket_node_is_enxio",
             open_of_a_socket_node_is_enxio,
+        ),
+        (
+            "a_program_in_a_new_scope_has_a_run_of_its_own",
+            a_program_in_a_new_scope_has_a_run_of_its_own,
+        ),
+        (
+            "a_job_in_the_default_confined_namespace_uses_the_sessions_run",
+            a_job_in_the_default_confined_namespace_uses_the_sessions_run,
         ),
         (
             "memfsd_tmp_is_the_only_writable_place",

@@ -76,6 +76,8 @@ pub const fn kind_byte(k: Kind) -> u8 {
 pub enum Role {
     Node,
     LockOwner,
+    /// A connection to a socket node (`OPEN_NODE`, SKT6): it answers `FSTAT`, the attribute operations and `SYNC`, and nothing else.
+    NodeOnly,
 }
 
 /// What a connection holds of its file's lender (STR17): the server keeps up to two Files of a file's VMO, a **read** lender and a **write** lender, and each
@@ -635,7 +637,7 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                 self.owner_keys.remove(&c.koid);
                 self.plocks.drop_owner(c.lid, &mut sink)
             }
-            Role::Node => self.flocks.drop_owner(c.lid, &mut sink),
+            Role::Node | Role::NodeOnly => self.flocks.drop_owner(c.lid, &mut sink),
         }
     }
 
@@ -921,6 +923,20 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         }
         // a lock owner takes only lock operations (its rights are those it may lock with, and it is not a way to anything else)
         if role == Role::LockOwner && !op::is_lock_op(req.op) {
+            self.close_ep(endpoint);
+            return self.fail(rq, txid, status::BAD_REQUEST);
+        }
+        if role == Role::NodeOnly
+            && !matches!(
+                req.op,
+                op::FSTAT
+                    | op::SYNC
+                    | op::ATTR_SET
+                    | op::ATTR_GET
+                    | op::ATTR_REMOVE
+                    | op::ATTR_LIST
+            )
+        {
             self.close_ep(endpoint);
             return self.fail(rq, txid, status::BAD_REQUEST);
         }
@@ -1904,8 +1920,11 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
         if kind == Kind::Socket && fl & NODE_ONLY == 0 {
             return Err(status::IS_SOCKET.into());
         }
-        if kind == Kind::Socket && want & (pr::READ | pr::WRITE) != want {
-            return Err(status::BAD_REQUEST.into());
+        if kind == Kind::Socket
+            && (want & (pr::READ | pr::WRITE) != want
+                || fl & (flags::TRUNCATE | flags::APPEND | flags::DIRECTORY) != 0)
+        {
+            return Err(self.undo(dir, path, created_new, status::BAD_REQUEST));
         }
         if fl & flags::DIRECTORY != 0 && !is_dir {
             return Err(self.undo(dir, path, created_new, status::NOT_DIRECTORY));
@@ -1957,6 +1976,11 @@ impl<B: Backend, T: Transport<Conn<B::Node, B::Ext>>> Server<B, T> {
                 });
             }
         };
+        if kind == Kind::Socket {
+            if let Some(c) = self.link.conn_mut(key) {
+                c.role = Role::NodeOnly;
+            }
+        }
         // Truncate last: nothing destructive happens unless the open succeeds.
         if fl & flags::TRUNCATE != 0 {
             if let Err(st) = self.backend.set_size(target, 0) {

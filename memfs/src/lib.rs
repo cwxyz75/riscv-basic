@@ -1411,8 +1411,8 @@ impl<S: Store> Fs<S> {
                     Data::Socket { handle, .. } => {
                         // (what the account paid for the node's handle comes back, and the handle goes to the server to close: the room for it was made with the node)
                         self.owner_credit(n.owner, n.hold_cost);
+                        self.sockets = self.sockets.saturating_sub(1);
                         if handle != NO_HANDLE {
-                            self.sockets = self.sockets.saturating_sub(1);
                             self.dead.push(handle);
                         }
                     }
