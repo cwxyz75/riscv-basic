@@ -520,10 +520,15 @@ fn rights_for_child(h: u64, kind: Kind) -> u32 {
     rt::sys::handle_basic(h).map_or(Rights::SAME.0, |b| b.rights as u32 & !other_way)
 }
 
+/// The handles the three standard streams came with (0: none, or a file's, which its description closes): a close or a `dup2` over a descriptor
+/// leaves such a handle open (the stream is not `owned`), so `exec` closes them itself ([`release_for_exec`]).
+static STD_HANDLES: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
 /// Install the three standard streams (handles 0 = absent).
 pub fn init_std(stdin: u64, stdout: u64, stderr: u64, tty_in: bool, tty_out: bool) {
     for (i, h) in [stdin, stdout, stderr].into_iter().enumerate() {
         if h != 0 {
+            STD_HANDLES[i].store(h, Ordering::Relaxed);
             // (the terminal: input on descriptor 0 when the shell said `STDIN=tty`, output on 1 and 2 for `STDOUT=tty`; the flag goes with
             // a duplicate)
             let tty = if i == 0 { tty_in } else { tty_out };
@@ -576,6 +581,11 @@ pub fn dup_from(fd: c_int, min: usize, cloexec: bool) -> c_int {
 /// `dup2` and `dup3`: `to` shares `from`'s description (what was there is closed), with the close-on-exec bit `cloexec`. `dup2` onto
 /// itself changes nothing (the bit included); `dup3` onto itself is `EINVAL` (`three`).
 pub fn dup_to(from: c_int, to: c_int, cloexec: bool, three: bool) -> c_int {
+    if three && from == to {
+        // (Linux checks this before it looks at the descriptor)
+        errno::set(22);
+        return -1;
+    }
     let mut t = FDS.lock();
     let Some(e) = usize::try_from(from).ok().and_then(|i| t.get(i)).cloned() else {
         drop(t);
@@ -584,10 +594,6 @@ pub fn dup_to(from: c_int, to: c_int, cloexec: bool, three: bool) -> c_int {
     };
     if from == to {
         drop(t);
-        if three {
-            errno::set(22);
-            return -1;
-        }
         return to;
     }
     let r = match usize::try_from(to) {
@@ -1727,11 +1733,8 @@ pub fn stdio_for_child(fd: c_int) -> Option<(u64, Option<alloc::string::String>,
 /// A standard stream that is not passed is, to the program, a closed one (an input at its end, an output nobody reads).
 pub fn exec_std() -> [bool; 3] {
     let t = FDS.lock();
-    let mut keep = [false; 3];
-    for (i, _) in t.for_exec().take_while(|(i, _)| *i < 3) {
-        keep[i] = true;
-    }
-    keep
+    // (three slots, whatever the table's size; this is `Table::for_exec` restricted to 0 to 2)
+    [0, 1, 2].map(|i| t.cloexec(i) == Some(false))
 }
 
 /// `exec` has started the program and waits for it: this process lets go of everything it held but what the wait needs (the
@@ -1753,6 +1756,9 @@ pub fn release_for_exec() {
             Entry::Stream(s) if !s.owned => Some(s.h),
             _ => None,
         })
+        // (and the ones a `dup2` or a `close` took out of the table, which nothing else would close)
+        .chain(STD_HANDLES.iter().map(|h| h.load(Ordering::Relaxed)))
+        .filter(|&h| h != 0)
         .collect();
     given.sort_unstable();
     given.dedup();
@@ -1770,6 +1776,8 @@ pub fn init_file_std(fd: c_int, handle: u64, mode: u8, off: u64, stream: u64) {
     let Some(slot) = usize::try_from(fd).ok().filter(|&i| i < 3) else {
         return;
     };
+    // (the file's description owns the handle now)
+    STD_HANDLES[slot].store(0, Ordering::Relaxed);
     let file = File::new(
         handle,
         None,

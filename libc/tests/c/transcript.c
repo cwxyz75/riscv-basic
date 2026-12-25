@@ -1000,7 +1000,7 @@ int main(int argc, char **argv) {
     if (RUN_FDKINDS(argc, argv)) return fdkinds_test(argc, argv);
     if (RUN_CLOEXEC(argc, argv)) return cloexec_test(argc, argv);
     /* (the suite serves a program's start with this program again: `popen` and `system` start `busybox hush -c CMD`, which here is `true`) */
-    if (argc > 1 && strcmp(argv[1], "busybox") == 0) return 0;
+    if (argc > 0 && strcmp(argv[0], "busybox") == 0) return 0;
     if (RUN_PATHS(argc, argv)) return paths_test(argc, argv);
     atexit(tail);
     printf("argc %d\n", argc);

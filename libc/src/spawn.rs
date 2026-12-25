@@ -894,8 +894,8 @@ unsafe fn exec_with(
             // sent to this process meanwhile is the program's, so it is passed on. The program has started, so what this process
             // held is let go of: the program has its own (a pipe's reader must see the end when the program closes it). Not before:
             // a start that failed changes nothing, and not in a `vfork` child, which is its parent.
-            crate::fd::release_for_exec();
             FORWARD_TO.store(pid as u32, Ordering::Relaxed);
+            crate::fd::release_for_exec();
             loop {
                 match crate::sig::wait_any(&[(h, signals::TERMINATED)], u64::MAX, true) {
                     crate::sig::Wait::Ready(_) => break,

@@ -4,7 +4,6 @@ ok: openat with O_CLOEXEC sets it
 ok: openat without it does not
 ok: fopen with "e" sets it
 ok: fopen without it does not
-ok: fdopen with "e" sets it
 ok: mkostemp with O_CLOEXEC sets it
 ok: mkostemp without it does not
 ok: pipe leaves both clear

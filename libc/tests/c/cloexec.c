@@ -66,10 +66,16 @@ static int flags_test(const char *dir) {
     f = fopen(path, "r");
     CHECK(f && bit(fileno(f)) == 0, "fopen without it does not");
     if (f) fclose(f);
+#ifndef STANDALONE
+    /* (OS only, silent: glibc's `fdopen` ignores the "e", musl's honours it) */
     int plain = open(path, O_RDONLY);
     f = fdopen(plain, "re");
-    CHECK(f && bit(fileno(f)) == FD_CLOEXEC, "fdopen with \"e\" sets it");
+    if (!(f && bit(fileno(f)) == FD_CLOEXEC)) {
+        printf("FAIL: fdopen with \"e\" sets it\n");
+        failures++;
+    }
     if (f) fclose(f);
+#endif
     unlink(path);
 
     char tmpl[256];
@@ -150,12 +156,21 @@ static int flags_test(const char *dir) {
     CHECK(bit_of(epoll_create1(0)) == 0, "epoll_create1 without it does not");
 
     /* the parent's end of a popen: ours alone */
-    FILE *pf = popen("true", "w");
+    FILE *pf = popen("true", "we");
     CHECK(pf && bit(fileno(pf)) == FD_CLOEXEC, "popen's parent end is close-on-exec");
     if (pf) pclose(pf);
-    pf = popen("true", "r");
+    pf = popen("true", "re");
     CHECK(pf && bit(fileno(pf)) == FD_CLOEXEC, "in either direction");
     if (pf) pclose(pf);
+#ifndef STANDALONE
+    /* (OS only, silent: glibc leaves the end of a plain-mode popen inheritable) */
+    pf = popen("true", "w");
+    if (!(pf && bit(fileno(pf)) == FD_CLOEXEC)) {
+        printf("FAIL: popen's parent end without \"e\" is close-on-exec\n");
+        failures++;
+    }
+    if (pf) pclose(pf);
+#endif
     printf("cloexec flags: %d failures\n", failures);
     return failures != 0;
 }
