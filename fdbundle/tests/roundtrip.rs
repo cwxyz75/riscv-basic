@@ -79,6 +79,7 @@ fn every_kind_round_trips() {
         &[102],
     )
     .unwrap();
+
     w.description(
         flags::PIPE_TTY | flags::NONBLOCK,
         &[0, 1, 2],
@@ -445,4 +446,36 @@ fn handles_the_records_did_not_name_are_closed() {
     let (s, _) = run(&m.bytes, &hs);
     assert_eq!(s.accepted.len(), 1);
     assert_eq!(s.closed, vec![21, 22]);
+}
+
+/// A directory's description keeps its flag (bit 5; bit 4 is a pipe's shut write half and is unused for files).
+#[test]
+fn a_directory_keeps_its_flag() {
+    let m = one_message(|w| {
+        w.description(
+            flags::FILE_READ | flags::FILE_DIRECTORY,
+            &[11],
+            &Body::File {
+                off: 0,
+                path: Some(b"/d"),
+            },
+            &[110],
+        )
+        .unwrap();
+    });
+    let mut d = Decoder::new();
+    let mut s = Sink::default();
+    s.read(&mut d, &m);
+    assert_eq!(s.accepted[0].0, flags::FILE_READ | flags::FILE_DIRECTORY);
+    assert_eq!(s.accepted[0].2, "file 0 /d");
+}
+
+/// An alias of a number no earlier record gave is refused, well formed as it is (the number's 4 bytes, then the 8 of `of`).
+#[test]
+fn an_alias_of_an_unknown_number_is_refused_though_well_formed() {
+    let mut body = 12u32.to_le_bytes().to_vec();
+    body.extend_from_slice(&777u64.to_le_bytes());
+    let bytes = raw(1, &[(8, 0, 12, 0, 1, body)]);
+    let (s, _) = run(&bytes, &[]);
+    assert!(s.accepted.is_empty());
 }

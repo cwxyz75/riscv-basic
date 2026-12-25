@@ -533,7 +533,7 @@ fn start(
     };
     hs.push(bundle);
     let e: Vec<&[u8]> = env2.iter().map(|v| v.as_slice()).collect();
-    let req = match proto::spawn::encode_with(txid, prog, &a, &e, 0, true) {
+    let req = match proto::spawn::encode_with(txid, prog, &a, &e, true) {
         Ok(r) => r,
         Err(_) => {
             // E2BIG: the duplicated handles were not sent

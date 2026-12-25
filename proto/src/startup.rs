@@ -170,11 +170,6 @@ pub enum Role {
     /// A second client's channel to the launcher (AVR4): the launcher serves every connection it is given, each with one start at a time. The session gives it
     /// one (the shell's, `ServiceLaunch`); the suite gives it two, to show that a start waiting on a client's pager stalls that client's connection and no other.
     ServiceLaunchSecond = 60,
-    /// The **stream** of the file that is the program's standard input, output or error (STR9): the same kernel stream object the starter holds, so the offset and the append
-    /// flag are shared, beside the connection that is `Stdin`, `Stdout` or `Stderr`. Present only when that standard stream is a file whose server sent a stream.
-    StdinStream = 61,
-    StdoutStream = 62,
-    StderrStream = 63,
     /// The descriptor bundle (DSC2, OD428; S4-SPEC, the amendment of 2026-12-20 (second)): a channel end whose queue holds the records and handles of the open
     /// descriptions a C program passes to the program it starts (`fdbundle`). The shell and the launcher pass it on unread; the C library reads it to its end
     /// before `main`. Present only when the starter sent one.
@@ -261,9 +256,6 @@ impl Role {
             Role::MemdAttach => 58,
             Role::OwnJob => 59,
             Role::ServiceLaunchSecond => 60,
-            Role::StdinStream => 61,
-            Role::StdoutStream => 62,
-            Role::StderrStream => 63,
             Role::Descriptors => 64,
             Role::DeviceIrqQueue(n) => DEVICE_IRQ_QUEUE_BASE + u32::from(n),
         }
@@ -329,9 +321,6 @@ impl Role {
             58 => Role::MemdAttach,
             59 => Role::OwnJob,
             60 => Role::ServiceLaunchSecond,
-            61 => Role::StdinStream,
-            62 => Role::StdoutStream,
-            63 => Role::StderrStream,
             64 => Role::Descriptors,
             _ => return None,
         })
