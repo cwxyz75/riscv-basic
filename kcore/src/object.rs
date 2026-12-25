@@ -738,7 +738,13 @@ impl<T: Object> Shared<T> {
             if b.len().saturating_add(want as usize) > abi::limits::MAX_BINDINGS_PER_OBJECT {
                 return Err(Status::Quota);
             }
-            b.reserve(want as usize).map_err(|_| Status::NoMemory)?;
+            if b.reserve(want as usize).is_err() {
+                // (a list made by this call and kept by nothing is not left behind: no unreserve follows a refusal here)
+                if s.bind_reserved == 0 && b.is_empty() {
+                    s.binds = None;
+                }
+                return Err(Status::NoMemory);
+            }
             s.bind_reserved = want;
             Ok(())
         })
@@ -748,13 +754,16 @@ impl<T: Object> Shared<T> {
     /// A unit [`Registry::bound_reserve`] made that no join used (the bind was refused, or the port went): given back. A no-op for an object that is gone
     /// (its slot's count starts again when a new object is placed in it).
     pub fn bound_unreserve(&self, obj: ObjId) {
+        let mut gone = None;
         with_slot_in(&*self.cells, obj, |s| {
             s.bind_reserved = s.bind_reserved.saturating_sub(1);
-            // (a list that nothing joined, made by a bind that was refused, is not kept: it is charged with the first binding that joins it)
+            // (a list that nothing joined, made by a bind that was refused, is not kept: it is charged with the first binding that joins it; it is freed after
+            // the slot's lock is let go)
             if s.bind_reserved == 0 && s.binds.as_ref().is_some_and(|b| b.is_empty()) {
-                s.binds = None;
+                gone = s.binds.take();
             }
         });
+        drop(gone);
     }
 
     /// The removal of one binding of `obj` from `port`, in **one take** (ORG2, P2c, P2e): `obj`'s lock, and `port`'s second lock under it (the order: an
@@ -3655,6 +3664,8 @@ pub fn release_hot<T: Object>(
         if !hot_ok(o, queues) {
             return FirstTake::Cold;
         }
+        // (a call on another hart that resolved the handle before this close can still post between this look and the take: the port is then freed inline with at
+        // most that many slots more, bounded by the harts and not by the caller: KW1 holds)
         // (IPK4: a port with more slots than `INLINE_PORT_SLOTS` is freed in slices by the dying list, the full path's: its slots are not a hot close's work)
         if o.is_port() && port_is_big::<T>(cells, id) {
             return FirstTake::Cold;

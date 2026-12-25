@@ -4609,7 +4609,7 @@ pub fn port_audit(reg: &Registry<KObj>, port: ObjId) -> Result<(), alloc::string
             ));
         }
         // the dead chain and the free list
-        let (mut cur, mut k) = (p.dead, 0usize);
+        let (mut cur, mut k, mut prev) = (p.dead, 0usize, NIL);
         while cur != NIL {
             match p.binding(cur) {
                 Some(b) if b.dead => {}
@@ -4619,7 +4619,19 @@ pub fn port_audit(reg: &Registry<KObj>, port: ObjId) -> Result<(), alloc::string
             if k > ndead {
                 return Err(alloc::format!("{port:?}: the dead chain is too long"));
             }
+            // (the back links: each member is chained and names the one before it)
+            let ok = p
+                .slots
+                .get(cur as usize)
+                .is_some_and(|s| s.dchained && s.dprev == prev);
+            if !ok {
+                return Err(alloc::format!("{port:?}: the dead chain's back link at {cur}"));
+            }
+            prev = cur;
             cur = p.slots.get(cur as usize).map_or(NIL, |s| s.link);
+        }
+        if p.slots.iter().filter(|s| s.dchained).count() != k {
+            return Err(alloc::format!("{port:?}: a slot is chained and not on the dead chain"));
         }
         if k != ndead {
             return Err(alloc::format!(
@@ -6390,7 +6402,12 @@ fn prune_port_steps(
                 .binding(slot)
                 .zip(p.slot_gen(slot))
                 .map(|(b, gen)| (slot, gen, b.obj));
-            p.dead_unlink(slot);
+            if found.is_none() || !p.slots.get(slot as usize).is_some_and(|s| s.dchained) {
+                // (a head that is no binding, or not chained: it is dropped, so the chain behind it is paid and the audit names the defect)
+                p.dead = p.slots.get(slot as usize).map_or(NIL, |s| s.link);
+            } else {
+                p.dead_unlink(slot);
+            }
             Some(found)
         })
         .flatten();
