@@ -1,6 +1,6 @@
 //! `netsup`: the network stack's supervisor (S8, NET-SPEC 4.2 and 9). It holds everything that must outlive a child
 //! (work item T42's rule): the device claim, its three DMA VMOs (the receive pool, the transmit pool, the virtqueue pages), the ring
-//! VMO, the doorbell events, and starts and restarts the driver `netdrv` (and, in the full system, `netd` and `dhcpc`) under the
+//! VMO, and starts and restarts the driver `netdrv` (and, in the full system, `netd` and `dhcpc`) under the
 //! restart-intensity policy of `supervise`.
 //!
 //! Startup: `ServiceDevmgr` (a connection to the device manager: the claim lives as long as this connection), `BootImage` (to find
@@ -20,7 +20,7 @@
 //! is mapped once and kept across driver lifetimes; the pools themselves (the VMOs and their contents) survive.
 //!
 //! The stack-side handles (what `netd` gets): the ring VMO, the receive pool **read-only and without the DMA right**, the
-//! transmit pool read-write without it, the doorbell events and the stack's end of the driver control channel. The stack
+//! transmit pool read-write without it and the stack's end of the driver control channel (which also carries the doorbell, NET-SPEC 5.5). The stack
 //! never learns a physical address, nor an I/O one, and cannot map a pool for the device.
 //!
 //! `stackless rig` (a test-only mode, for `net_device_cannot_write_the_transmit_pool`): no driver is started; whoever started us is
@@ -103,9 +103,6 @@ struct Held {
     tx: u64,
     q: u64,
     ring: u64,
-    /// The doorbell events: the driver signals `to_stack`, the stack signals `to_driver`.
-    to_stack: u64,
-    to_driver: u64,
     /// The configuration blob (one page): netd's interface half and dhcpc's lease half.
     blob: u64,
     /// The next driver generation (the supervisor gives it; the driver never takes one from shared memory).
@@ -375,7 +372,6 @@ fn spawn_driver(h: &Held, image: rt::spawn::ImageRef) -> Result<(u64, u64), i32>
         return Err(20);
     }
     let (drv_end, stack_end) = (pair.a1 as u64, pair.a2 as u64);
-    let sig_wait = Rights::SIGNAL.union(Rights::WAIT).union(Rights::TRANSFER);
     let mut handles: Vec<u64> = Vec::new();
     let mut roles: Vec<(Role, u32)> = Vec::new();
     let mut add = |role: Role, v: Option<u64>, handles: &mut Vec<u64>| -> bool {
@@ -392,16 +388,6 @@ fn spawn_driver(h: &Held, image: rt::spawn::ImageRef) -> Result<(u64, u64), i32>
         add(role, Some(x), &mut handles);
     }
     let ok = add(Role::NetRing, dup(h.ring, Rights::SAME), &mut handles)
-        & add(
-            Role::NetEventToStack,
-            dup(h.to_stack, Rights::SIGNAL.union(Rights::TRANSFER)),
-            &mut handles,
-        )
-        & add(
-            Role::NetEventToDriver,
-            dup(h.to_driver, sig_wait),
-            &mut handles,
-        )
         & add(Role::NetCtl, Some(drv_end), &mut handles);
     let Ok(arg) = devmgr::encode_claim_arg(&h.claim) else {
         for x in handles.into_iter().chain([stack_end]) {
@@ -448,7 +434,7 @@ fn spawn_driver(h: &Held, image: rt::spawn::ImageRef) -> Result<(u64, u64), i32>
     }
 }
 
-/// The stack-side handles, in the order `[ring, rx pool (read-only), tx pool, to_stack (wait), to_driver (signal), ctl]`.
+/// The stack-side handles, in the order `[ring, rx pool (read-only), tx pool, ctl]` (the doorbells are bits of the control channel, NET-SPEC 5.5).
 fn stack_handles(h: &Held, ctl_end: u64) -> Option<Vec<u64>> {
     let ro = Rights::READ
         .union(VmoRights::MAP.rights())
@@ -459,11 +445,6 @@ fn stack_handles(h: &Held, ctl_end: u64) -> Option<Vec<u64>> {
         dup(h.ring, Rights::SAME)?,
         dup(h.rx, ro)?,
         dup(h.tx, rw)?,
-        dup(
-            h.to_stack,
-            Rights::SIGNAL.union(Rights::WAIT).union(Rights::TRANSFER)
-        )?,
-        dup(h.to_driver, Rights::SIGNAL.union(Rights::TRANSFER))?,
         ctl_end,
     ])
 }
@@ -553,10 +534,6 @@ pub fn app_main() -> i32 {
     netring::Mem::store(&shm, ctl::HDR_LEN, netring::HDR_LEN as u32);
     netring::Mem::store(&shm, ctl::FRAME_MAX, netring::FRAME_MAX as u32);
     netring::Mem::store(&shm, ctl::STATE, state::NONE);
-    let (e1, e2) = (sys::event_create(), sys::event_create());
-    if e1.status != 0 || e2.status != 0 {
-        return 18;
-    }
     let blob = sys::vmo_create(1);
     if blob.status != 0 || sys::vmo_commit(blob.a1 as u64, 0, 4096).status != 0 {
         return 28;
@@ -584,8 +561,6 @@ pub fn app_main() -> i32 {
         tx,
         q,
         ring,
-        to_stack: e1.a1 as u64,
-        to_driver: e2.a1 as u64,
         shm,
     };
     if rig {
@@ -993,13 +968,11 @@ fn spawn_netd(
         (Role::NetRing, 0),
         (Role::NetRxPool, 1),
         (Role::NetTxPool, 2),
-        (Role::NetEventToStack, 3),
-        (Role::NetEventToDriver, 4),
-        (Role::NetCtl, 5),
-        (Role::ServiceRegistry, 6),
-        (Role::ServiceInit, 7),
-        (Role::NetConfigBlob, 8),
-        (Role::OwnJob, 9)
+        (Role::NetCtl, 3),
+        (Role::ServiceRegistry, 4),
+        (Role::ServiceInit, 5),
+        (Role::NetConfigBlob, 6),
+        (Role::OwnJob, 7)
     ];
     let built = (|| -> Result<Startup, falloc::NoMemory> {
         let mut s = Startup::of(&[b"netd"], &roles)?;

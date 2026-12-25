@@ -35,7 +35,7 @@ use proto::startup::Role;
 use rt::abi::rights::{Rights, VmoRights};
 use rt::abi::signals;
 use rt::abi::status::Status as Sys;
-use rt::ring::{Consumer, EventBell, Mapping, Producer, DOORBELL};
+use rt::ring::{ChannelBell, Consumer, Mapping, Producer, DOORBELL};
 use rt::service::{self, Core, Req, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
@@ -386,29 +386,23 @@ fn copy(from: u64, to: u64, len: u64) {
     }
 }
 
-/// One client's ring: its VMO mapped here, and its two events.
+/// One client's ring: its VMO mapped here, and the connection's channel, whose signal bit is the doorbell both ways (OD397).
 struct Ring {
     va: u64,
     data_bytes: u32,
     sq: Consumer<Mapping>,
     cq: Producer<Mapping>,
-    /// The client raises it when it has submitted; raised by this process too, to come back to a ring with more in it.
-    sq_event: u64,
-    cq_event: u64,
+    /// This side's end of the connection (the connection's: not closed here). The client rings its bit when it has submitted; this process
+    /// rings its own bit too, to come back to a ring with more in it; and it rings the client's when it has completed.
+    channel: u64,
     port: u64,
     key: u64,
 }
 
 impl Ring {
-    /// Make the ring's VMO and both rings' headers, and watch the client's submission event on `port` under `key`: the ring and the handle the
-    /// client gets. The two events are consumed.
-    fn attach(
-        hs: [u64; blk::ATTACH_HANDLES],
-        data_bytes: u32,
-        port: u64,
-        key: u64,
-    ) -> Option<(Ring, u64)> {
-        let [sq_event, cq_event] = hs;
+    /// Make the ring's VMO and both rings' headers, and watch the connection's `channel` for the client's doorbell (EDGE) on `port` under `key`:
+    /// the ring and the handle the client gets.
+    fn attach(channel: u64, data_bytes: u32, port: u64, key: u64) -> Option<(Ring, u64)> {
         let built = Ring::make(data_bytes).and_then(|(va, theirs)| {
             // SAFETY: the mapping of at least `DATA_OFFSET` bytes made just now; it is unmapped when the `Ring` is dropped (or
             // below, if there is none), and the rings' words are touched through these two only.
@@ -433,27 +427,23 @@ impl Ring {
                 }
             }
         });
-        let Some((va, sq, cq, theirs)) = built else {
-            sys::handle_close(sq_event);
-            sys::handle_close(cq_event);
-            return None;
-        };
+        let (va, sq, cq, theirs) = built?;
         let ring = Ring {
             va,
             data_bytes,
             sq,
             cq,
-            sq_event,
-            cq_event,
+            channel,
             port,
             key,
         };
-        // (empty: the client's first submission rings)
-        let _ = ring.sq.announce();
-        if sys::port_bind(port, sq_event, DOORBELL, key).status != 0 {
+        // (empty: the client's first submission rings; the binding comes first, so that a ring is an edge it sees)
+        if sys::port_bind_flags(port, channel, DOORBELL, key, rt::abi::port_flags::EDGE).status != 0
+        {
             sys::handle_close(theirs);
             return None;
         }
+        let _ = ring.sq.announce();
         Some((ring, theirs))
     }
 
@@ -493,9 +483,8 @@ impl Ring {
     /// Serve what has been submitted, at most a ring's worth: the rest is come back to by the port. `Ok(false)`: the client
     /// broke the protocol. `Err`: the device never answered (its submission has its TIMEOUT).
     fn serve(&mut self, dev: &mut Dev) -> Result<bool, ()> {
-        sys::object_signal(self.sq_event, DOORBELL, 0);
         self.sq.awake();
-        let bell = EventBell::ringer(self.cq_event);
+        let bell = ChannelBell::ringer(self.channel, DOORBELL);
         for _ in 0..blk::ring::ENTRIES {
             let mut words = [0u32; blk::ring::REQ_WORDS];
             match self.sq.try_recv(&mut words, &bell) {
@@ -517,7 +506,8 @@ impl Ring {
                 return Ok(false);
             }
         }
-        sys::object_signal(self.sq_event, 0, DOORBELL);
+        // (more may be waiting: an edge for our own binding brings the port back to this ring)
+        bell.ring_self();
         Ok(true)
     }
 }
@@ -532,8 +522,6 @@ impl Drop for Ring {
     fn drop(&mut self) {
         sys::port_unbind(self.port, self.key);
         unmap(self.va);
-        sys::handle_close(self.sq_event);
-        sys::handle_close(self.cq_event);
     }
 }
 
@@ -746,7 +734,7 @@ struct BlkServer {
 }
 
 impl BlkServer {
-    /// Give connection `key` a new ring with these events (in place of any it had): the handle of its VMO, for the reply.
+    /// Give connection `key` a new ring (in place of any it had): the handle of its VMO, for the reply. An attach brings no handle.
     fn attach(&mut self, key: u64, data_bytes: u32, hs: &[u64]) -> Result<u64, Status> {
         let refuse = |hs: &[u64]| {
             for &h in hs {
@@ -754,10 +742,13 @@ impl BlkServer {
             }
             Err(Status::BadRequest)
         };
-        let Ok(events) = <[u64; blk::ATTACH_HANDLES]>::try_from(hs) else {
+        if !hs.is_empty() {
+            return refuse(hs);
+        }
+        let port = self.core.port();
+        let Some(channel) = self.core.channel_of(key) else {
             return refuse(hs);
         };
-        let port = self.core.port();
         let Some(conn) = self.core.conn_mut(key) else {
             return refuse(hs);
         };
@@ -766,7 +757,7 @@ impl BlkServer {
         }
         conn.attaches += 1;
         conn.ring = None; // (unbinds the old ring's key first)
-        match Ring::attach(events, data_bytes, port, RING_KEY | key) {
+        match Ring::attach(channel, data_bytes, port, RING_KEY | key) {
             Some((ring, theirs)) => match try_box(ring) {
                 Ok(b) => {
                     conn.ring = Some(b);

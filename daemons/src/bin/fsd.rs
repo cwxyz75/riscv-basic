@@ -1839,7 +1839,6 @@ pub fn app_main() -> i32 {
     let Some(dev) = BlkDevice::open(blk_ch) else {
         why!(4, "the block device did not answer");
     };
-    let cq_event = dev.completion_event();
     let limits = doofs::limits_for_volume(Device::blocks(&dev));
     // (the machine's size, read once: the block cache is 0.8% of its RAM, and at least 2 MiB)
     let Ok(machine) = sys::machine() else {
@@ -1874,7 +1873,8 @@ pub fn app_main() -> i32 {
         .and_then(|v| core::str::from_utf8(v).ok())
         .and_then(|v| v.parse::<usize>().ok());
     let port = p.a1 as u64;
-    if sys::port_bind(port, cq_event, DOORBELL, BLK_KEY).status != 0
+    // (the driver rings the channel's own bit: an edge, which nothing lowers)
+    if sys::port_bind_flags(port, blk_ch, DOORBELL, BLK_KEY, rt::abi::port_flags::EDGE).status != 0
         || sys::port_bind(port, blk_ch, rt::abi::signals::PEER_CLOSED, BLK_GONE_KEY).status != 0
     {
         return 7;
