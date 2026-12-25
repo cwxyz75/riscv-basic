@@ -2268,7 +2268,12 @@ impl VmoSlot {
         let mut c = (0u64, 0u64, 0u64);
         if let Some(v) = self.vmo.as_ref() {
             if v.kind == VmoKind::Plain {
-                c = (v.committed.len() as u64, v.charge, 0);
+                // (an unattached SNAPSHOT child's `hidden_frames_paid` is in its job's usage from `child_prepare` on, so it is charged here too, T401)
+                c = (
+                    v.committed.len() as u64,
+                    v.charge.saturating_add(v.hidden_frames_paid.get()),
+                    0,
+                );
             }
             c.2 = v.promised_bytes();
         }
@@ -8647,7 +8652,9 @@ impl Vmos {
             if let Some(v) = s.vmo.as_ref() {
                 if v.kind == VmoKind::Plain {
                     frames = frames.saturating_add(v.committed.len() as u64);
-                    charged = charged.saturating_add(v.charge);
+                    charged = charged
+                        .saturating_add(v.charge)
+                        .saturating_add(v.hidden_frames_paid.get());
                 }
                 promised = promised.saturating_add(v.promised_bytes());
             }
@@ -10621,7 +10628,7 @@ impl Vmos {
             .iter()
             .filter_map(|s| s.vmo.as_ref())
             .filter(|v| v.kind == VmoKind::Plain)
-            .map(|v| v.charge)
+            .map(|v| v.charge.saturating_add(v.hidden_frames_paid.get()))
             .sum::<u64>()
             .saturating_add(
                 self.slots

@@ -779,7 +779,7 @@ pub fn debug_audit_if_asked() -> bool {
     // (`audit` holds no lock across its retries, as `debug_stat` 230 does not, so a hart that needs a lock to finish what the reading waits for, a swap
     // write-out between its begin and its stage, can take it)
     if let Err(code) = audit() {
-        // (T402: a first sighting of L2 off by one was not reproduced; the audit is made again, after the harts have run, so that the next sighting says whether
+        // (T401: a first sighting of L2 off by one was not reproduced; the audit is made again, after the harts have run, so that the next sighting says whether
         // the books stayed apart (a frame or a charge leaked) or came back together (a reading taken between two halves of one move))
         let again = audit();
         panic!("frame ledger: identity L{code} does not hold (audit asked for by a process teardown; L4 is no still moment); the audit made again at once: {again:?} (Ok: the books balanced again, a reading across a move; Err: they stayed apart, a leak)");
