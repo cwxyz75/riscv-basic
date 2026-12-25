@@ -8,7 +8,8 @@
 //! end always takes a write, whatever the job's limit or the heap says. A read gives pages back; the last one it gives back is the reserve again.
 //!
 //! This module is the pure part: the queue, the room and the signals' rules. It never takes a lock, never allocates and never frees under the caller's lock
-//! (the pages a call gives back are handed to the caller, which drops them after its locks), and every operation moves at most [`MAX_PAGES`] pages and copies
+//! (the pages a call gives back are handed to the caller, which drops them after its locks; the one exception is a read whose claim list the heap refused, which frees the up to
+//! [`MAX_PAGES`] pages it gives back at its commit, so that its list is the end's again and a read never fails for the heap), and every operation moves at most [`MAX_PAGES`] pages and copies
 //! at most one page of bytes, whatever the capacity and the queue's length are (the one allocation, `FMap::fit_for` on a write that finds the queue's map
 //! short, is the caller's to allow: `WriteCx::may_grow`, and is a few chunks of a bounded size). `forbid(unsafe_code)`.
 //!
@@ -421,6 +422,9 @@ pub struct SockBuf {
     /// The most bytes the end holds (a whole number of pages, at least one).
     capacity: usize,
     charge_refused: bool,
+    /// The heap refused a write (a page or a slab to stage with): the end's tail room is no room until a read gives pages back, or a writer would be told SHOULD_WAIT
+    /// with WRITABLE up and spin. Cleared with `charge_refused`.
+    heap_refused: bool,
     need: u32,
 }
 
@@ -445,6 +449,7 @@ impl SockBuf {
             spare: Some(spare),
             capacity: abi::limits::SOCKET_CAPACITY_DEFAULT,
             charge_refused: false,
+            heap_refused: false,
             need: 1,
         })
     }
@@ -504,8 +509,11 @@ impl SockBuf {
     }
 
     /// `charge_refused` and `need` (the tests' look).
-    pub fn flags(&self) -> (bool, u32) {
-        (self.charge_refused, self.need)
+    pub fn flags(&self) -> (u8, u32) {
+        (
+            u8::from(self.charge_refused) | (u8::from(self.heap_refused) << 1),
+            self.need,
+        )
     }
 
     /// The pages in the queue (the tests' look).
@@ -532,12 +540,18 @@ impl SockBuf {
     /// What a write can count on (see the module).
     pub fn room(&self) -> usize {
         let free = self.free_pages(false);
-        let pages = if self.charge_refused {
+        let pages = if self.charge_refused || self.heap_refused {
             free.min(usize::from(self.reserve.is_some()))
         } else {
             free
         };
-        self.tail_free().saturating_add(pages.saturating_mul(PAGE))
+        // (after a refusal for the heap even the tail's room is not counted: a write needs a slab or a page to stage with, and would be refused)
+        let tail = if self.heap_refused {
+            0
+        } else {
+            self.tail_free()
+        };
+        tail.saturating_add(pages.saturating_mul(PAGE))
     }
 
     /// The peer's WRITABLE: a write of `need` bytes would be taken whole.
@@ -564,7 +578,7 @@ impl SockBuf {
     /// A refusal for the heap that no write was part of (a heap that has no page to stage): remembered as a refused charge is.
     pub fn note_short(&mut self) {
         if self.unread() > 0 || self.claimed {
-            self.charge_refused = true;
+            self.heap_refused = true;
         }
     }
 
@@ -614,8 +628,17 @@ impl SockBuf {
         if self.reserve.is_none() {
             return Ok(None);
         }
-        // (the room for the claimed page's own link and one more call's: what `write` asks for with `claimed` set, so that write cannot fail for the map)
-        self.make_room(2, may_grow)?;
+        // (the room for the claimed page's own link and one more call's: what `write` asks for with `claimed` set. Another writer may link pages between the claim
+        // and the write and use it up; then that write is `Full` or a wait, never a loss: the reserve goes back)
+        match self.make_room(2, may_grow) {
+            Ok(()) => {}
+            // (the heap refused with bytes unread: a read will give pages back, so it is a wait, as in `write`)
+            Err(WriteErr::NoMemory) if self.unread() > 0 => {
+                self.note_short();
+                return Err(WriteErr::ShouldWait);
+            }
+            Err(e) => return Err(e),
+        }
         self.claimed = true;
         Ok(self.reserve.take())
     }
@@ -683,7 +706,8 @@ impl SockBuf {
             Payload::Pages { pages, .. } => pages.len().min(MAX_PAGES),
         };
         let limit = want_pages.min(free_pages);
-        let mut refused_charge = cx.short;
+        let mut refused_charge = false;
+        let refused_heap = cx.short;
         // Phase A: decide, charging what is charged; nothing is mutated yet.
         let mut charged = 0usize;
         let mut link = 0usize;
@@ -694,7 +718,7 @@ impl SockBuf {
                     if self.reserve.is_some() {
                         use_reserve = true;
                         link = 1;
-                    } else if !self.charge_refused {
+                    } else if !self.charge_refused && !self.heap_refused {
                         // (a page of its own to stage and charge: the caller makes one before its locks and writes again)
                         return Err(WriteErr::NeedPage);
                     }
@@ -739,6 +763,9 @@ impl SockBuf {
             if refused_charge {
                 self.charge_refused = true;
             }
+            if refused_heap {
+                self.heap_refused = true;
+            }
             if cx.atomic {
                 self.need = u32::try_from(len).unwrap_or(u32::MAX).max(1);
             }
@@ -758,6 +785,9 @@ impl SockBuf {
         self.queued = self.queued.saturating_add(n);
         if refused_charge {
             self.charge_refused = true;
+        }
+        if refused_heap {
+            self.heap_refused = true;
         }
         Ok(n)
     }
@@ -878,6 +908,7 @@ impl SockBuf {
         }
         if freed > 0 || self.q.is_empty() {
             self.charge_refused = false;
+            self.heap_refused = false;
         }
         // (the negative control `fault-socket-need-cleared-on-read`: a read clears `need` whether or not the room reached it)
         if cfg!(feature = "fault-socket-need-cleared-on-read") {

@@ -5092,8 +5092,12 @@ fn socket_claim_reserve(v: &mut View<'_, KObj>, route: &PairTo) -> Result<Option
                 }
             }
             Err(WriteErr::Full) => refused(Err(HotError::Full(Full::SocketRoom))),
-            Err(_) => Settled {
-                out: Err(Status::NoMemory.into()),
+            Err(e) => Settled {
+                out: Err(if e == WriteErr::ShouldWait {
+                    Status::ShouldWait.into()
+                } else {
+                    Status::NoMemory.into()
+                }),
                 changed: before != p.buf.flags(),
                 asserted: 0,
                 arrived: None,

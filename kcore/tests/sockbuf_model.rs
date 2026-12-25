@@ -185,7 +185,7 @@ fn probe(b: &mut SockBuf, m: &mut Maker, heap: &mut usize, r: &mut Ref, tag: u64
     match res {
         Ok(n) => {
             assert!(
-                was || flag_before,
+                was || flag_before != 0,
                 "a write of {need} was taken though WRITABLE was low and no refusal was remembered"
             );
             if need > 1 {
@@ -614,4 +614,37 @@ fn a_read_with_no_heap_for_its_list_uses_the_ends_and_gives_it_back() {
     let mut c = Claim::default();
     assert!(b.claim(PAGE, &mut c).is_some());
     b.abort(&mut c);
+}
+
+/// IPK2 review (Opus): a write the heap refused, with bytes unread and the reserve in the queue, leaves WRITABLE down although the tail page has room (the writer
+/// would be told SHOULD_WAIT again and again otherwise), until a read gives a page back.
+#[test]
+fn a_heap_refusal_lowers_writable_even_with_room_in_the_tail() {
+    let mut b = SockBuf::new().unwrap();
+    let mut m = Maker {
+        limit: 1000,
+        used: 0,
+        charged: 0,
+        credited: 0,
+    };
+    let mut heap = 0usize;
+    assert_eq!(
+        write(&mut b, &mut m, &mut heap, &[1u8; 100], false),
+        Ok(100)
+    );
+    assert!(b.writable(), "the tail has room");
+    assert!(
+        matches!(b.claim_reserve(true), Ok(None)),
+        "the reserve is in the queue"
+    );
+    b.note_short();
+    assert!(
+        !b.writable(),
+        "refused for the heap: low, though 3,996 bytes are free in the tail"
+    );
+    let mut c = Claim::new();
+    let n = b.claim(PAGE, &mut c).unwrap();
+    let done = b.commit(&mut c, n);
+    m.credit(done.freed);
+    assert!(b.writable(), "a page given back: up again");
 }
