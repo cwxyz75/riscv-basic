@@ -9,12 +9,14 @@ use crate::job::{JobId, Jobs, JobsAt, Payer, Resource};
 use crate::object::{ObjId, Object, PairTo, Registry, SlotCells, SlotTicket, SlotTickets};
 pub use crate::observe::CallTag;
 use crate::observe::{Arrival, CallRec, CallStart, CallState, Settled, View};
-use abi::limits::{CHANNEL_CAPACITY_DEFAULT, MAX_MSG_BYTES, MAX_MSG_HANDLES, SOCKET_BUFFER};
+use crate::sockbuf::{Claim, Page, Payload, SockBuf, Stage, WriteCx, WriteErr, PAGE, SMALL};
+use abi::limits::{
+    CHANNEL_CAPACITY_DEFAULT, MAX_MSG_BYTES, MAX_MSG_HANDLES, SOCKET_IO_MAX, SOCKET_PAGE,
+};
 use abi::rights::{kind, Need, Rights};
 use abi::signals;
 use abi::status::Status;
 use abi::Handle;
-use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use falloc::Reserved;
 
@@ -467,20 +469,13 @@ pub struct ExceptionObj {
     pub resolved: bool,
 }
 
-/// One end of a byte-stream socket: what it holds is what its *peer* wrote.
+/// One end of a byte-stream socket: what it holds is what its *peer* wrote, in pages (IPK2, `kcore::sockbuf`).
 pub struct SocketEnd {
     peer: Option<ObjId>,
-    buf: VecDeque<u8>,
+    buf: SockBuf,
     peer_closed: bool,
     /// This end called `socket_shutdown`: it writes no more, its peer reads end-of-stream.
     shut: bool,
-    /// NR14: a write to this end was refused for room (the job's quota or the system's budget) while this end held unread bytes, so a read here will
-    /// free room: its peer's WRITABLE is low until the next read that takes bytes (`socket_commit_in` clears it). With nothing unread no read can help, and
-    /// the refusal is QUOTA or NO_MEMORY with the flag unset.
-    room_refused: bool,
-    /// How many bytes have been read from this end, ever (OD161): a read that copies with no lock held names the bytes it copied by this
-    /// count, so its commit removes exactly those, or finds that another read took them first.
-    taken: u64,
 }
 
 /// An interrupt object (IOMMU-SPEC 8.3): of the kind *wired source* (`irq`, an APLIC source: when it fires the kernel masks the source
@@ -1421,11 +1416,15 @@ impl Object for KObj {
         match self {
             // (a queue of up to `INLINE_DROP_MSGS` messages is freed with the body, as the old bound of 128 was)
             KObj::Channel(c) if c.queue.len() > INLINE_DROP_MSGS => c.queue.len(),
+            KObj::Socket(s) => s.buf.shell_units(),
             _ => 0,
         }
     }
 
     fn shed(&mut self, max: usize) -> bool {
+        if let KObj::Socket(s) = self {
+            return s.buf.shed(max);
+        }
         let KObj::Channel(c) = self else { return false };
         for _ in 0..max {
             let Some(serial) = c.queue.first_key_value().map(|(k, _)| *k) else {
@@ -1491,7 +1490,8 @@ impl Object for KObj {
                 .saturating_sub(c.free_cost)
                 .saturating_add(c.held_cost)
                 .saturating_add(c.reply_charge()),
-            KObj::Socket(s) => s.buf.len(),
+            // (IPK2: a socket's data is paid for in pages by its maker's job, and the system-wide count of queued bytes is not touched)
+            KObj::Socket(_) => 0,
             _ => 0,
         }
     }
@@ -1504,7 +1504,7 @@ impl Object for KObj {
                 .saturating_sub(c.free_cost)
                 .saturating_add(c.held_cost)
                 .saturating_add(c.reply_charge()),
-            KObj::Socket(s) => s.buf.len(),
+            KObj::Socket(_) => 0,
             _ => 0,
         }
     }
@@ -1521,6 +1521,9 @@ impl Object for KObj {
                 .reserved
                 .saturating_add(CHANNEL_RECORD_BYTES)
                 .saturating_add(if c.floored { CHANNEL_FLOOR_BYTES } else { 0 }),
+            // (IPK2: the queue's map, and every page the end owns: its reserve, its queue's pages, those a read holds out)
+            KObj::Socket(s) => SOCKET_FLOOR_BYTES
+                .saturating_add((s.buf.pages_owned() as u64).saturating_mul(PAGE as u64)),
             _ => 0,
         }
     }
@@ -2415,8 +2418,10 @@ pub enum Full {
     Route,
     /// A channel end's call map has no room made for a `channel_call`'s entry.
     CallRoom,
-    /// A socket end's buffer holds bytes and has no capacity left for the write's.
+    /// A socket end's queue map has no room made for the pages of a write (IPK2): making it is an allocation under the end's lock.
     SocketRoom,
+    /// A small socket write needs a page of its own and the end's reserve is not free (IPK2): the caller makes one before any lock and writes again.
+    SocketPage,
     /// A port has no free slot and its slab is full to its capacity (`port_queue`).
     PortRoom,
     /// A port has bindings of destroyed objects to prune (freeing slots and index entries, and crediting their charge).
@@ -3802,31 +3807,6 @@ fn unadmit_message(
     shared.meter_sub(cost);
 }
 
-/// What a socket read will take, named so that the read can copy it out first and take it after (OD161: peek, copy, commit): the end and its read
-/// count when the bytes were looked at. The object id carries its slot's generation, so a claim never names an object that reuses the slot. (A channel
-/// read holds its message instead: `hot::HeldRead`.)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReadClaim {
-    obj: ObjId,
-    mark: u64,
-}
-
-/// Why a socket commit took nothing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CommitError {
-    /// What the claim named is no longer there to take: another read took it between the claim and the commit (or the handle names another
-    /// object now). The read is made again from the start.
-    Moved,
-    /// The commit was refused (the handle, the rights); nothing was taken.
-    Status(Status),
-}
-
-impl From<Status> for CommitError {
-    fn from(s: Status) -> Self {
-        CommitError::Status(s)
-    }
-}
-
 /// The serial of the message a read would take: the oldest one no read holds (KLIM6). A message a read in progress holds is that read's and is skipped (OSP4
 /// re-review finding 1): there are at most as many as reads in progress, so the skip is bounded by them, not by the queue.
 fn pick(c: &Channel) -> Option<u64> {
@@ -4404,16 +4384,18 @@ fn signal_word(o: &KObj, peer: Option<&KObj>) -> u32 {
         }
         KObj::Socket(e) => {
             let mut s = 0;
-            if !e.buf.is_empty() {
+            if e.buf.readable() {
                 s |= signals::READABLE;
             }
-            // (NR8: a socket's READABLE is `buf` not empty, and that is exactly what a read can take. A read claims bytes and leaves them in `buf` until its
-            // commit, which takes them only if no other read took them first (`CommitError::Moved`, the read starts again inside the kernel): a second reader
-            // of the same bytes is never answered SHOULD_WAIT on a claim, so there is no claimed-but-uncommitted state to hide from the signal)
+            // (NR8, IPK2: READABLE is what a read can take now: while a read holds the end's pages out another read is told SHOULD_WAIT, so the signal is down,
+            // and PEER_CLOSED too when the pages out are all there is, until the commit or the abort settles the end again)
             if e.peer_closed {
-                s |= signals::PEER_CLOSED;
+                if !(e.buf.reading() && e.buf.queued() == 0) {
+                    s |= signals::PEER_CLOSED;
+                }
             } else if let Some(KObj::Socket(p)) = peer {
-                if p.buf.len() < SOCKET_BUFFER && !p.room_refused && !e.shut {
+                // (IPK2: exactly "a write of `need` bytes would be taken whole": the peer's room, `SockBuf::writable`)
+                if p.buf.writable() && !e.shut {
                     s |= signals::WRITABLE;
                 }
                 if p.shut {
@@ -4450,22 +4432,27 @@ fn socket_of(
     resolve(reg, table, h, Some(abi::info::kind::SOCKET), need).map(|r| r.id)
 }
 
-/// One end of a new socket, with no peer yet, charged to `job` (the room was made: a frame of its own, KT13).
-fn new_socket_end(reg: &mut Kobjs, q: &mut Quota) -> ObjId {
+/// What a socket end holds of the kernel heap beside its pages (IPK2): the queue's map, made with the end and kept ([`SockBuf::floor_bytes`]).
+pub const SOCKET_FLOOR_BYTES: u64 = SockBuf::floor_bytes();
+/// What a socket end is charged with its object (IPK2): the reserve, one page ([`SOCKET_PAGE`]), and the queue's map. `Object::record_bytes` gives back the
+/// map and every page the end owns by then.
+pub const SOCKET_END_BYTES: u64 = SOCKET_PAGE as u64 + SOCKET_FLOOR_BYTES;
+
+/// One end of a new socket, with no peer yet, charged to `job` (the room was made: a frame of its own, KT13). Its data is made by the caller before any charge.
+fn new_socket_end(reg: &mut Kobjs, q: &mut Quota, buf: SockBuf) -> ObjId {
     q.make(
         reg,
         KObj::Socket(SocketEnd {
             peer: None,
-            buf: VecDeque::new(),
+            buf,
             peer_closed: false,
             shut: false,
-            room_refused: false,
-            taken: 0,
         }),
     )
 }
 
-/// A connected pair of socket endpoints with the default socket rights.
+/// A connected pair of socket endpoints with the default socket rights. Each end is made with its reserve page, charged to the maker with the object: the
+/// pair is refused at its creation (QUOTA) when the job cannot pay for them.
 #[allow(clippy::arithmetic_side_effects, clippy::expect_used)] // INVARIANT: live is below MAX_OBJECTS, so + 2 cannot overflow
 pub fn socket_create_in(
     reg: &mut Kobjs,
@@ -4473,9 +4460,14 @@ pub fn socket_create_in(
     q: &mut Quota,
 ) -> Result<(Handle, Handle), Status> {
     create_room(reg, table, 2)?;
-    q.objects(reg, 2, abi::deny::SOCKET)?;
-    let a = new_socket_end(reg, q);
-    let b = new_socket_end(reg, q);
+    // (the heap's first, nothing charged yet: a refusal here is NO_MEMORY and leaves nothing to give back)
+    let (ba, bb) = (
+        SockBuf::new().map_err(|_| Status::NoMemory)?,
+        SockBuf::new().map_err(|_| Status::NoMemory)?,
+    );
+    q.objects_with(reg, 2, SOCKET_END_BYTES, abi::deny::SOCKET)?;
+    let a = new_socket_end(reg, q, ba);
+    let b = new_socket_end(reg, q, bb);
     // (the two ends joined and their words settled in one take)
     reg.with_pair_settled(a, Some(b), |_, x, y| {
         if let (Some(KObj::Socket(x)), Some(KObj::Socket(y))) =
@@ -4500,48 +4492,210 @@ pub fn socket_create_in(
     Ok((ha, hb))
 }
 
-/// The checks of `socket_write` that come before the source memory is touched: handle, type,
-/// rights, size.
+/// The checks of `socket_write` that come before the source memory is touched: handle, type, rights, flags, size.
 pub fn socket_write_check(
     reg: &Registry<KObj>,
     table: &dyn Lookup,
     h: Handle,
     len: usize,
+    flags: u64,
 ) -> Result<(), Status> {
     socket_of(reg, table, h, Rights::WRITE)?;
-    if len > SOCKET_BUFFER {
+    socket_write_args(len, flags)
+}
+
+/// The argument checks of a socket write, after the handle's: unknown flag bits (INVALID_ARGS), the length (TOO_BIG above `SOCKET_IO_MAX`) and, with ATOMIC, more
+/// than `PIPE_BUF` (INVALID_ARGS).
+fn socket_write_args(len: usize, flags: u64) -> Result<(), Status> {
+    if flags & !abi::socket_write_flags::ALL != 0 {
+        return Err(Status::InvalidArgs);
+    }
+    if len > SOCKET_IO_MAX {
         return Err(Status::TooBig);
+    }
+    if flags & abi::socket_write_flags::ATOMIC != 0 && len > abi::limits::PIPE_BUF {
+        return Err(Status::InvalidArgs);
     }
     Ok(())
 }
 
-/// Append as much of `data` as fits to the peer's buffer; returns how many bytes that was.
-#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: buf.len() <= SOCKET_BUFFER is the buffer's own bound
-pub fn socket_write_in(
-    reg: &mut Kobjs,
-    table: &dyn Lookup,
-    h: Handle,
-    data: &[u8],
-    jobs: &mut dyn JobsAt,
-) -> Result<usize, Status> {
-    let route = socket_route(&**reg.cells(), table, h, data.len())?;
-    let mut staged: Vec<u8> = Vec::new();
-    staged
-        .try_reserve_exact(data.len())
-        .map_err(|_| Status::NoMemory)?;
-    staged.extend_from_slice(data);
-    socket_append(&mut reg.view(), jobs, &route, staged)
-        .map(|(n, _)| n)
-        .map_err(HotError::own)
+/// Where the bytes of a socket write come from, copied piece by piece with no lock held (IPK2): the write's bytes `[at, at + n)` appended to `out` (which has
+/// room), or false when the copy failed (a bad pointer, a page a pager owes: nothing was written, the full path reports it).
+pub trait WriteFill {
+    fn fill(&mut self, at: usize, n: usize, out: &mut Vec<u8>) -> bool;
 }
 
-/// `socket_write`'s checks before its append (the end and its state in one take): the end with WRITE (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED), the
-/// size (TOO_BIG), this end not shut (BAD_STATE) and its peer there (PEER_CLOSED). The route from this end to its peer.
+/// A write's bytes that are in the kernel's memory already.
+pub struct SliceFill<'a>(pub &'a [u8]);
+
+impl WriteFill for SliceFill<'_> {
+    fn fill(&mut self, at: usize, n: usize, out: &mut Vec<u8>) -> bool {
+        match self.0.get(at..at.saturating_add(n)) {
+            Some(part) => {
+                out.extend_from_slice(part);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// `socket_write(h, bytes, len, flags)` (IPK2): the write's bytes are staged before any lock (a few bytes in the kernel's slab, more in pages, each a block of the
+/// heap), then queued in one take of the two ends' locks, then what was not used is freed. How many bytes went (a short write when the room, the maker's charge or
+/// the heap ran out, never fewer than one: an empty end always takes a write, its reserve). The errors, in order: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED,
+/// INVALID_ARGS, TOO_BIG, BAD_STATE (this end shut), PEER_CLOSED, SHOULD_WAIT (the end holds unread bytes and has no room; or its reserve is another writer's),
+/// NO_MEMORY (the heap has no page and the end has no reserve free to take it). `Full` (a hot call, `View::own` false) when the queue's map has no room made
+/// or the copy failed: the full path writes. A frame of its own (KT13).
+#[inline(never)]
+pub(crate) fn socket_write_flow(
+    v: &mut View<'_, KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+    (len, flags): (usize, u64),
+    fill: &mut dyn WriteFill,
+    jobs: &mut dyn JobsAt,
+) -> Result<usize, HotError> {
+    let route = socket_route(v.cells(), table, h, len, flags)?;
+    if len == 0 {
+        return Ok(0);
+    }
+    let atomic = flags & abi::socket_write_flags::ATOMIC != 0;
+    let copy_failed = HotError::Full(Full::Refused);
+    if len <= SMALL {
+        let mut small: Vec<u8> = Vec::new();
+        if small.try_reserve_exact(len).is_err() {
+            // (the heap has not a slab for the bytes: the end's reserve takes them, claimed and filled with no allocation)
+            return socket_write_reserve(v, jobs, &route, (len, atomic), fill);
+        }
+        if !fill.fill(0, len, &mut small) {
+            return Err(copy_failed);
+        }
+        match socket_append(v, jobs, &route, Payload::Bytes(&small), (atomic, false)) {
+            Err(e) if e == HotError::Full(Full::SocketPage) => {
+                // (the end has no reserve free and the charge allows a page of its own: made here, before any lock, and the write again with it)
+                let mut pages = Stage::try_with_room(2).map_err(|_| Status::NoMemory)?;
+                let pg = Page::from_slice(&small).map_err(|_| Status::NoMemory)?;
+                pages.push(pg);
+                drop(small);
+                let r = socket_append(
+                    v,
+                    jobs,
+                    &route,
+                    Payload::Pages {
+                        pages: &mut pages,
+                        len,
+                        reserve: false,
+                    },
+                    (atomic, false),
+                );
+                drop(pages);
+                r
+            }
+            r => r,
+        }
+    } else {
+        socket_write_pages(v, jobs, &route, (len, atomic), fill)
+    }
+}
+
+/// The pages of a write bigger than `SMALL`: staged, one page's copy at a time, with no lock held; the heap running out stops it (a short write, or none: the
+/// reserve is claimed and the first `PAGE` bytes are copied into it).
+#[inline(never)]
+fn socket_write_pages(
+    v: &mut View<'_, KObj>,
+    jobs: &mut dyn JobsAt,
+    route: &PairTo,
+    (len, atomic): (usize, bool),
+    fill: &mut dyn WriteFill,
+) -> Result<usize, HotError> {
+    let copy_failed = HotError::Full(Full::Refused);
+    let want = len.div_ceil(PAGE);
+    // (room for the pages and for one more: the block an unclaimed reserve is replaced by goes in the list too)
+    let (mut pages, listed) = match Stage::try_with_room(want + 1) {
+        Ok(p) => (p, true),
+        Err(_) => (Stage::new(), false),
+    };
+    let mut short = !listed;
+    let mut staged = 0usize;
+    while listed && staged < want {
+        let at = staged * PAGE;
+        let n = (len - at).min(PAGE);
+        let Ok(mut pg) = Page::new() else {
+            short = true;
+            break;
+        };
+        if !fill.fill(at, n, pg.block_mut()) {
+            return Err(copy_failed);
+        }
+        pages.push(pg);
+        staged += 1;
+    }
+    if staged == 0 {
+        // (the heap has no page: the end's reserve takes what it can, claimed here and filled with no lock held)
+        return socket_write_reserve(v, jobs, route, (len, atomic), fill);
+    }
+    let eff = if staged < want { staged * PAGE } else { len };
+    let r = socket_append(
+        v,
+        jobs,
+        route,
+        Payload::Pages {
+            pages: &mut pages,
+            len: eff,
+            reserve: false,
+        },
+        (atomic, short),
+    );
+    drop(pages);
+    r
+}
+
+/// A write with no page to stage: the end's reserve claimed, filled with up to `PAGE` bytes with no lock held, and linked (OD440: a write of up to `PIPE_BUF`
+/// bytes to an empty socket takes the heap's last word). It never waits with the claim: a copy that fails gives the reserve back.
+#[inline(never)]
+fn socket_write_reserve(
+    v: &mut View<'_, KObj>,
+    jobs: &mut dyn JobsAt,
+    route: &PairTo,
+    (len, atomic): (usize, bool),
+    fill: &mut dyn WriteFill,
+) -> Result<usize, HotError> {
+    let mut page = match socket_claim_reserve(v, route)? {
+        Some(p) => p,
+        // (it is not free: the end holds bytes, or another writer has it)
+        None => return socket_refused(v, route),
+    };
+    let n = len.min(PAGE);
+    page.reset_for_fill();
+    if !fill.fill(0, n, page.block_mut()) {
+        socket_return_reserve(v, route, page);
+        return Err(HotError::Full(Full::Refused));
+    }
+    // (one page in the stage itself: no allocation for the list of the claimed reserve)
+    let mut pages = Stage::one(page);
+    let r = socket_append(
+        v,
+        jobs,
+        route,
+        Payload::Pages {
+            pages: &mut pages,
+            len: n,
+            reserve: true,
+        },
+        (atomic, true),
+    );
+    drop(pages);
+    r
+}
+
+/// `socket_write`'s checks before its append (the end and its state in one take): the end with WRITE (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED), the flags and
+/// size (INVALID_ARGS, TOO_BIG), this end not shut (BAD_STATE) and its peer there (PEER_CLOSED). The route from this end to its peer.
 pub(crate) fn socket_route(
     cells: &dyn SlotCells<KObj>,
     table: &dyn Lookup,
     h: Handle,
     len: usize,
+    flags: u64,
 ) -> Result<PairTo, Status> {
     let (me, st) = resolve_in(
         cells,
@@ -4555,9 +4709,7 @@ pub(crate) fn socket_route(
         },
     )?;
     let me = me.id;
-    if len > SOCKET_BUFFER {
-        return Err(Status::TooBig);
-    }
+    socket_write_args(len, flags)?;
     let peer = match st {
         (true, _, _) => return Err(Status::BadState),
         (false, false, Some(peer)) => peer,
@@ -4566,260 +4718,384 @@ pub(crate) fn socket_route(
     Ok(PairTo::new(me, peer))
 }
 
-/// What a socket append gives back for the caller to drop after the locks: the staged bytes not moved in, or the empty buffer the staged one replaced.
-pub(crate) type SocketLeft = (Option<Vec<u8>>, Option<VecDeque<u8>>);
+/// What a socket write's page-making asks of the end under its lock: charge a page to the end's maker, give pages back.
+struct PageCharge<'a> {
+    job: Option<JobId>,
+    jobs: &'a mut dyn JobsAt,
+}
 
-/// `socket_write`'s append of what fits of `data` (staged by the caller, before any lock) to `peer`'s buffer, charged to its job and the meter, and the
-/// pair settled, in **one take** of the two ends' locks: the room is looked at where the bytes go in. Both limits apply: the end's buffer (SHOULD_WAIT)
-/// and the system-wide budget, then the receiving end's job (its creator pays for what is queued). A refusal for the budget (NO_MEMORY) or the job (QUOTA)
-/// is SHOULD_WAIT while the receiving end holds unread bytes (NR14: `room_refusal`), else it stays NO_MEMORY or QUOTA. The bytes are **moved** in when the buffer is empty (the staged vector becomes the buffer), copied into room
-/// the buffer has, or (the registry's own view only) into a buffer grown under the lock; a hot call whose buffer has no room goes to the full path.
-/// How much went, and what to drop after the locks (a frame of its own: KT13).
+impl crate::sockbuf::Charger for PageCharge<'_> {
+    fn charge(&mut self) -> bool {
+        match self.job {
+            None => true,
+            Some(j) => self
+                .jobs
+                .at(|jl| jl.charge(j, Resource::KernelBytes, PAGE as u64))
+                .is_ok(),
+        }
+    }
+    fn credit(&mut self, pages: usize) {
+        if let Some(j) = self.job {
+            self.jobs
+                .at(|jl| jl.credit(j, Resource::KernelBytes, (pages * PAGE) as u64));
+        }
+    }
+}
+
+/// `socket_write`'s append of `payload` (staged by the caller, before any lock) to the receiving end's queue, charged to the end's maker's job, and the pair
+/// settled, in **one take** of the two ends' locks. How much went, and why not more is the end's own flags' business (`SockBuf::write`). The pages the
+/// write did not use stay in the payload's list, for the caller to drop after the locks. `Full(SocketRoom)`: the queue's map has no room made and a hot call
+/// does not make it; `Full(SocketPage)`: a small write needs a page of its own (the caller stages one).
 pub(crate) fn socket_append(
     v: &mut View<'_, KObj>,
     jobs: &mut dyn JobsAt,
     route: &PairTo,
-    data: Vec<u8>,
-) -> Result<(usize, SocketLeft), HotError> {
+    payload: Payload<'_>,
+    (atomic, short): (bool, bool),
+) -> Result<usize, HotError> {
     let peer = route.to();
-    let mut staged = Some(data);
-    let mut left: SocketLeft = (None, None);
-    let r = v
-        .with_pair_settled(peer, Some(route.from()), |cx, ps, _| {
-            socket_append_take(cx, ps, (&mut staged, &mut left), jobs)
-        })
-        .unwrap_or(Err(Status::PeerClosed.into()));
-    if left.0.is_none() {
-        left.0 = staged;
-    }
-    r.map(|n| (n, left))
+    let mut payload = Some(payload);
+    v.with_pair_settled(peer, Some(route.from()), |cx, ps, y| {
+        socket_append_take(cx, ps, y, &mut payload, jobs, (atomic, short))
+    })
+    .unwrap_or(Err(Status::PeerClosed.into()))
 }
 
-/// `socket_append`'s take, both ends locked (a frame of its own: KT13).
+/// `socket_append`'s take, both ends locked (a frame of its own: KT13). The writer's own end is `y`: a write that was refused or took nothing changes the
+/// peer's WRITABLE only through the flags.
 #[inline(never)]
 fn socket_append_take(
     cx: &crate::observe::SettleCx<'_, KObj>,
     ps: &mut crate::object::Slot<KObj>,
-    (staged, left): (&mut Option<Vec<u8>>, &mut SocketLeft),
+    _y: Option<&mut crate::object::Slot<KObj>>,
+    payload: &mut Option<Payload<'_>>,
     jobs: &mut dyn JobsAt,
+    (atomic, short): (bool, bool),
 ) -> Settled<Result<usize, HotError>> {
     let job = ps.job();
     let Some(KObj::Socket(p)) = ps.obj.as_mut() else {
         return refused(Err(Status::PeerClosed.into()));
     };
-    let len = staged.as_ref().map_or(0, Vec::len);
-    if len == 0 {
-        return refused(Ok(0));
-    }
-    let want = match socket_room(cx, p, (job, &mut *jobs), len) {
-        Ok(w) => w,
-        Err(e) => return room_refusal(p, e),
+    let Some(payload) = payload.take() else {
+        return refused(Err(Status::BadState.into()));
     };
-    // (the system's budget is taken atomically, as much of the rest as fits: OSP4 re-review finding 3)
-    let n = cx.shared.meter_take_up_to(want);
-    if n == 0 {
-        return room_refusal(p, Status::NoMemory.into());
+    let before = p.buf.flags();
+    let mut pay = PageCharge { job, jobs };
+    let mut wcx = WriteCx {
+        atomic,
+        short,
+        may_grow: cx.may_grow,
+        pay: &mut pay,
+    };
+    let r = p.buf.write(payload, &mut wcx);
+    let after = p.buf.flags();
+    match r {
+        Ok(n) => Settled {
+            out: Ok(n),
+            changed: true,
+            // (WOB3: a write that arrives asserts READABLE of the peer's end, whether or not it was up)
+            asserted: signals::READABLE,
+            arrived: None,
+        },
+        Err(e) => {
+            let err = match e {
+                WriteErr::ShouldWait => HotError::Status(Status::ShouldWait),
+                WriteErr::NeedPage => HotError::Full(Full::SocketPage),
+                WriteErr::Full => HotError::Full(Full::SocketRoom),
+                WriteErr::NoMemory => HotError::Status(Status::NoMemory),
+            };
+            Settled {
+                out: Err(err),
+                changed: before != after,
+                asserted: 0,
+                arrived: None,
+            }
+        }
     }
-    if let Err(st) = socket_charge_put(cx, p, (job, jobs), (staged, left), n) {
-        // (only the job's charge is a refusal for room: a buffer that could not grow is the heap's NO_MEMORY)
-        return if matches!(st, HotError::Status(Status::Quota)) {
-            room_refusal(p, st)
-        } else {
-            refused(Err(st))
+}
+
+/// Claim the receiving end's reserve for a write that has no page to stage (`SockBuf::claim_reserve`): `Some(page)` claimed, `None` when it is not free.
+fn socket_claim_reserve(v: &mut View<'_, KObj>, route: &PairTo) -> Result<Option<Page>, HotError> {
+    v.with_pair_settled(route.to(), Some(route.from()), |cx, ps, _| {
+        let Some(KObj::Socket(p)) = ps.obj.as_mut() else {
+            return refused(Err(Status::PeerClosed.into()));
         };
-    }
-    // (WOB3: a write that arrives asserts READABLE of the peer's end, whether or not it was up)
-    Settled {
-        out: Ok(n),
-        changed: true,
-        asserted: signals::READABLE,
-        arrived: None,
-    }
+        let before = p.buf.flags();
+        match p.buf.claim_reserve(cx.may_grow) {
+            Ok(page) => Settled {
+                out: Ok(page),
+                // (the reserve is the writer's: the end's room changes)
+                changed: true,
+                asserted: 0,
+                arrived: None,
+            },
+            Err(WriteErr::Full) => refused(Err(HotError::Full(Full::SocketRoom))),
+            Err(_) => Settled {
+                out: Err(Status::NoMemory.into()),
+                changed: before != p.buf.flags(),
+                asserted: 0,
+                arrived: None,
+            },
+        }
+    })
+    .unwrap_or(Err(Status::PeerClosed.into()))
 }
 
-/// A socket append's refusal `e`, with the receiving end `p` locked (NR14): a QUOTA or NO_MEMORY refusal for room while `p` holds unread bytes is SHOULD_WAIT,
-/// and `p` remembers it (`room_refused`), so the peer's WRITABLE is low until a read of `p` takes bytes and the pair settles in this same take. With nothing
-/// unread no read of this socket can free the room: the refusal stays QUOTA or NO_MEMORY, and the flag stays down (CONCURRENCY rule 4). A NO_MEMORY from the
-/// heap (a buffer that cannot grow) is not a refusal for room and stays NO_MEMORY, as every other error.
-#[inline(never)]
-fn room_refusal(p: &mut SocketEnd, e: HotError) -> Settled<Result<usize, HotError>> {
-    let for_room = matches!(
-        e,
-        HotError::Status(Status::Quota) | HotError::Status(Status::NoMemory)
-    );
-    if !for_room || p.buf.is_empty() {
-        return refused(Err(e));
-    }
-    let was_set = core::mem::replace(&mut p.room_refused, true);
-    Settled {
-        out: Err(Status::ShouldWait.into()),
-        changed: !was_set,
-        asserted: 0,
-        arrived: None,
-    }
-}
-
-/// How many of `len` bytes a socket append may take, looked at before anything is taken: the end's room (SHOULD_WAIT), the system's budget
-/// (NO_MEMORY), the job's room (QUOTA), and where the bytes go (a hot call does not grow a buffer that holds bytes under the lock: `Full(SocketRoom)`).
-/// A frame of its own (KT13). (The refusals for the budget and the job are `room_refusal`'s to turn into SHOULD_WAIT: NR14.)
-#[inline(never)]
-fn socket_room(
-    cx: &crate::observe::SettleCx<'_, KObj>,
-    p: &SocketEnd,
-    (job, jobs): (Option<JobId>, &mut dyn JobsAt),
-    len: usize,
-) -> Result<usize, HotError> {
-    let end_room = SOCKET_BUFFER.saturating_sub(p.buf.len());
-    if end_room == 0 {
-        return Err(Status::ShouldWait.into());
-    }
-    if cx.shared.ipc_cap() <= cx.shared.meter() {
-        return Err(Status::NoMemory.into());
-    }
-    let job_room = job.map_or(usize::MAX, |j| {
-        jobs.at(|jl| jl.room(j, Resource::IpcBytes)) as usize
+/// A claimed reserve given back unused (a copy that failed).
+fn socket_return_reserve(v: &mut View<'_, KObj>, route: &PairTo, page: Page) {
+    let mut page = Some(page);
+    v.with_pair_settled(route.to(), Some(route.from()), |_, ps, _| {
+        if let (Some(KObj::Socket(p)), Some(pg)) = (ps.obj.as_mut(), page.take()) {
+            p.buf.return_reserve(pg);
+        }
+        Settled {
+            out: (),
+            changed: true,
+            asserted: 0,
+            arrived: None,
+        }
     });
-    if job_room == 0 {
-        return Err(quota_or_full(cx, Status::Quota));
-    }
-    let want = job_room.min(end_room).min(len);
-    let fits = p.buf.is_empty() || p.buf.capacity().saturating_sub(p.buf.len()) >= want;
-    if !fits && !cx.may_grow {
-        return Err(HotError::Full(Full::SocketRoom));
-    }
-    Ok(want)
 }
 
-/// `socket_append`'s charge and put of the first `n` staged bytes (their `n` already taken from the meter): the job's charge is made, not assumed (the
-/// ledger was let go since its room was read, and another hart may have used it; OSP4 part 2 review m1), then the bytes go on (moved when the buffer is
-/// empty: the staged vector, cut to `n`, becomes it; else copied into its room, grown first on the registry's own view only); on `Err` the meter and the
-/// charge are given back. A frame of its own (KT13).
-#[inline(never)]
-fn socket_charge_put(
-    cx: &crate::observe::SettleCx<'_, KObj>,
-    p: &mut SocketEnd,
-    (job, jobs): (Option<JobId>, &mut dyn JobsAt),
-    (staged, left): (&mut Option<Vec<u8>>, &mut SocketLeft),
-    n: usize,
-) -> Result<(), HotError> {
-    let shared = cx.shared;
-    if let Some(j) = job {
-        if let Err(e) = jobs.at(|jl| jl.charge(j, Resource::IpcBytes, n as u64)) {
-            shared.meter_sub(n);
-            return Err(quota_or_full(cx, e.status()));
-        }
-    }
-    let Some(mut data) = staged.take() else {
-        // (not reached: the length was read above)
-        return Err(Status::BadState.into());
-    };
-    data.truncate(n);
-    let put = if p.buf.is_empty() && p.buf.capacity() < n {
-        // (moved: the staged vector is the buffer from here, O(1) and no allocation; the empty buffer it replaces is dropped after the lock)
-        left.1 = Some(core::mem::replace(&mut p.buf, VecDeque::from(data)));
-        true
+/// A write that could not stage a page and found the reserve not free: SHOULD_WAIT when the end holds bytes (a read will make room) or another writer has the
+/// reserve (it will link or give it back), else NO_MEMORY.
+fn socket_refused(v: &mut View<'_, KObj>, route: &PairTo) -> Result<usize, HotError> {
+    let wait = v
+        .with_pair_settled(route.to(), Some(route.from()), |_, ps, _| {
+            let w = match ps.obj.as_mut() {
+                Some(KObj::Socket(p)) => {
+                    // (the heap refused: the end remembers, as for a refused charge, so that its writer's WRITABLE is not up for a page that cannot be had)
+                    let before = p.buf.flags();
+                    p.buf.note_short();
+                    let changed = before != p.buf.flags();
+                    return Settled {
+                        out: p.buf.unread() > 0 || p.buf.reserve_claimed(),
+                        changed,
+                        asserted: 0,
+                        arrived: None,
+                    };
+                }
+                _ => false,
+            };
+            refused(w)
+        })
+        .unwrap_or(false);
+    Err(if wait {
+        Status::ShouldWait.into()
     } else {
-        let ok = socket_put(&mut p.buf, &data, cx.may_grow);
-        left.0 = Some(data);
-        ok
-    };
-    if !put {
-        shared.meter_sub(n);
-        if let Some(j) = job {
-            jobs.at(|jl| jl.credit(j, Resource::IpcBytes, n as u64));
-        }
-        return Err(Status::NoMemory.into());
-    }
-    Ok(())
+        Status::NoMemory.into()
+    })
 }
 
-/// `data` onto a socket's buffer, which grows by doubling, but never past its bound, so the buffer is one block of at most 64 KiB (OD227 point 7). False,
-/// and nothing changed, when the room cannot be had. A frame of its own (KT13).
-#[inline(never)]
-fn socket_put(buf: &mut VecDeque<u8>, data: &[u8], may_grow: bool) -> bool {
-    let want = buf.len().saturating_add(data.len());
-    if want > buf.capacity() {
-        if !may_grow {
-            return false;
-        }
-        let to = want
-            .max(buf.capacity().saturating_mul(2))
-            .min(SOCKET_BUFFER.max(want));
-        if buf.try_reserve_exact(to.saturating_sub(buf.len())).is_err() {
-            return false;
-        }
-    }
-    buf.extend(data);
-    true
+/// Append `data` to the peer's queue (the registry's own view: it may make the map's room under the lock): how many bytes went. See [`socket_write_flow`].
+pub fn socket_write_in(
+    reg: &mut Kobjs,
+    table: &dyn Lookup,
+    h: Handle,
+    data: &[u8],
+    flags: u64,
+    jobs: &mut dyn JobsAt,
+) -> Result<usize, Status> {
+    socket_write_flow(
+        &mut reg.view(),
+        table,
+        h,
+        (data.len(), flags),
+        &mut SliceFill(data),
+        jobs,
+    )
+    .map_err(HotError::own)
 }
 
-/// How many bytes `socket_read` would return for `max` (so the caller can check the
-/// destination before anything is removed), or the error a read would give.
+/// What a socket read has taken from its end and not yet delivered (IPK2): the pages (whole, in order, still the end's, still charged to its maker), and how
+/// many of their bytes the read delivers. Another read of the end is told SHOULD_WAIT until this one is committed or aborted. Dropping it frees the pages that
+/// are left: [`socket_commit_in`] leaves in it only those a read gave back to the heap.
+#[derive(Debug)]
+pub struct ReadClaim {
+    obj: ObjId,
+    claim: Claim,
+    n: usize,
+    held: bool,
+}
+
+impl ReadClaim {
+    /// The bytes the read delivers.
+    pub fn n(&self) -> usize {
+        self.n
+    }
+
+    /// The first `n()` bytes, as the pages' slices in order.
+    pub fn slices(&self) -> impl Iterator<Item = &[u8]> + '_ {
+        self.claim.slices(self.n)
+    }
+
+    /// The read's bytes from `at` to the end of the page `at` is in, at most `max` of them (empty past the read's `n()`).
+    pub fn slice_from(&self, at: usize, max: usize) -> &[u8] {
+        self.claim
+            .slice_from(at, max.min(self.n.saturating_sub(at)))
+    }
+
+    /// The bytes `[at, at + dst.len())` of the read's, copied to `dst` (false if it holds fewer).
+    pub fn copy_to(&self, at: usize, dst: &mut [u8]) -> bool {
+        at.saturating_add(dst.len()) <= self.n && self.claim.copy_to(at, dst)
+    }
+}
+
+/// How many bytes `socket_read` would return for `max` (so the caller can check the destination before anything is removed), or the error a read would give.
 pub fn socket_peek(
     reg: &Registry<KObj>,
     table: &dyn Lookup,
     h: Handle,
     max: usize,
 ) -> Result<usize, Status> {
-    socket_claim(reg, table, h, max).map(|(_, n)| n)
-}
-
-/// What `socket_read` would take for `max`, without taking it (OD161): a claim on the bytes and how many there are, or the error the read
-/// gives. The syscall layer copies them out (`claimed_stream`) and then takes them (`socket_commit`).
-pub fn socket_claim(
-    reg: &Registry<KObj>,
-    table: &dyn Lookup,
-    h: Handle,
-    max: usize,
-) -> Result<(ReadClaim, usize), Status> {
-    socket_claim_in(&**reg.cells(), table, h, max)
-}
-
-/// `socket_claim` over the slot cells alone.
-pub(crate) fn socket_claim_in(
-    cells: &dyn SlotCells<KObj>,
-    table: &dyn Lookup,
-    h: Handle,
-    max: usize,
-) -> Result<(ReadClaim, usize), Status> {
-    let me = resolve_in(
-        cells,
-        table,
-        h,
-        Some(abi::info::kind::SOCKET),
-        Rights::READ,
-        |_, _| (),
-    )?
-    .0
-    .id;
-    if max > SOCKET_BUFFER {
+    let me = socket_of(reg, table, h, Rights::READ)?;
+    if max > SOCKET_IO_MAX {
         return Err(Status::TooBig);
     }
-    let looked = socket_in(cells, me, |s| {
-        let claim = ReadClaim {
-            obj: me,
-            mark: s.taken,
-        };
+    let looked = socket_in(&**reg.cells(), me, |s| {
         if max == 0 {
-            return Ok((claim, 0));
+            return Ok(0);
         }
-        if s.buf.is_empty() {
-            return Err((s.peer_closed, s.peer));
+        match (s.buf.reading(), s.buf.peek(max)) {
+            (false, n) if n > 0 => Ok(n),
+            _ => Err((s.peer_closed && s.buf.unread() == 0, s.peer)),
         }
-        Ok((claim, max.min(s.buf.len())))
     })
     .ok_or(Status::BadHandle)?;
-    looked.map_err(|(peer_closed, peer)| {
-        // (the peer's state after this end's lock is let go: no object is locked under another)
-        let peer_shut = peer
-            .and_then(|p| socket_in(cells, p, |p| p.shut))
+    looked.map_err(|(closed, peer)| {
+        let shut = peer
+            .and_then(|p| socket_in(&**reg.cells(), p, |p| p.shut))
             .unwrap_or(false);
-        if peer_closed || peer_shut {
+        if closed || shut {
             Status::PeerClosed
         } else {
             Status::ShouldWait
         }
     })
+}
+
+/// The read's claim (peek, copy, commit, OD161): the end's pages that cover up to `max` bytes (at most 17 of them) taken out of its queue, with the bytes the read
+/// delivers (`ReadClaim::n`). BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (no READ), TOO_BIG, PEER_CLOSED (nothing to read and the peer is gone or shut), SHOULD_WAIT
+/// (nothing, or another read holds the pages). `max == 0` takes nothing. The read's end is settled in the take (READABLE is down while a read holds pages out).
+pub fn socket_claim_in(
+    v: &mut View<'_, KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+    max: usize,
+) -> Result<ReadClaim, HotError> {
+    let (r, peer) = resolve_in(
+        v.cells(),
+        table,
+        h,
+        Some(abi::info::kind::SOCKET),
+        Rights::READ,
+        |o, _| match o {
+            KObj::Socket(s) => s.peer,
+            _ => None,
+        },
+    )?;
+    let me = r.id;
+    if max > SOCKET_IO_MAX {
+        return Err(Status::TooBig.into());
+    }
+    let mut rc = ReadClaim {
+        obj: me,
+        claim: Claim::default(),
+        n: 0,
+        held: false,
+    };
+    if max == 0 {
+        return Ok(rc);
+    }
+    // (the claim's room is made before any lock)
+    let mut claim = Claim::new().map_err(|_| Status::NoMemory)?;
+    let n = v
+        .with_pair_settled(me, peer, |_, ms, y| {
+            let Some(KObj::Socket(s)) = ms.obj.as_mut() else {
+                return refused(Err(Status::BadHandle));
+            };
+            match s.buf.claim(max, &mut claim) {
+                Some(n) => Settled {
+                    out: Ok(n),
+                    changed: true,
+                    asserted: 0,
+                    arrived: None,
+                },
+                None => {
+                    // (nothing to read now: the end's peer closed or shut it, or the read must wait)
+                    let peer_shut = matches!(
+                        y.and_then(|y| y.obj.as_ref()),
+                        Some(KObj::Socket(p)) if p.shut
+                    );
+                    let closed = (s.peer_closed || peer_shut) && s.buf.unread() == 0;
+                    refused(Err(if closed {
+                        Status::PeerClosed
+                    } else {
+                        Status::ShouldWait
+                    }))
+                }
+            }
+        })
+        .unwrap_or(Err(Status::BadHandle))?;
+    rc.claim = claim;
+    rc.n = n;
+    rc.held = true;
+    Ok(rc)
+}
+
+/// Take the bytes `claim` names (the commit of peek, copy, commit): the pages wholly read are given back and their charge credited, the rest put back at the
+/// front, and the pair settled, in one take. What is left in the claim is dropped by its owner, after the locks. BAD_HANDLE: the end was destroyed while the
+/// read copied (its pages and their charge went with it).
+pub fn socket_commit_in(
+    v: &mut View<'_, KObj>,
+    claim: &mut ReadClaim,
+    jobs: &mut dyn JobsAt,
+) -> Result<(), Status> {
+    if !claim.held {
+        return Ok(());
+    }
+    claim.held = false;
+    let peer = socket_in(v.cells(), claim.obj, |s| s.peer).ok_or(Status::BadHandle)?;
+    let n = claim.n;
+    v.with_pair_settled(claim.obj, peer, |_, ms, _| {
+        let job = ms.job();
+        let Some(KObj::Socket(s)) = ms.obj.as_mut() else {
+            return refused(Err(Status::BadHandle));
+        };
+        let done = s.buf.commit(&mut claim.claim, n);
+        if let (Some(j), true) = (job, done.freed > 0) {
+            jobs.at(|jl| jl.credit(j, Resource::KernelBytes, (done.freed * PAGE) as u64));
+        }
+        Settled {
+            out: Ok(()),
+            changed: true,
+            asserted: 0,
+            arrived: None,
+        }
+    })
+    .unwrap_or(Err(Status::BadHandle))
+}
+
+/// A read that took nothing (its copy failed, its caller was killed meanwhile): the pages go back to the front of the end's queue as they were.
+pub fn socket_abort_in(v: &mut View<'_, KObj>, claim: &mut ReadClaim) {
+    if !claim.held {
+        return;
+    }
+    claim.held = false;
+    let Some(peer) = socket_in(v.cells(), claim.obj, |s| s.peer) else {
+        return;
+    };
+    v.with_pair_settled(claim.obj, peer, |_, ms, _| {
+        if let Some(KObj::Socket(s)) = ms.obj.as_mut() {
+            s.buf.abort(&mut claim.claim);
+        }
+        Settled {
+            out: (),
+            changed: true,
+            asserted: 0,
+            arrived: None,
+        }
+    });
 }
 
 /// `f` on live socket end `id` under its lock, over the slot cells alone (`None`: not a live socket).
@@ -4835,103 +5111,28 @@ fn socket_in<R>(
     .flatten()
 }
 
-/// `f` over the first `n` bytes `claim` names, as the buffer's two halves, under the end's lock (`None` once another read has taken from the
-/// end since the claim).
-pub fn claimed_stream<R>(
-    reg: &Registry<KObj>,
-    claim: &ReadClaim,
-    n: usize,
-    f: impl FnOnce(&[u8], &[u8]) -> R,
-) -> Option<R> {
-    claimed_stream_in(&**reg.cells(), claim, n, f)
-}
-
-/// `claimed_stream` over the slot cells alone.
-pub(crate) fn claimed_stream_in<R>(
-    cells: &dyn SlotCells<KObj>,
-    claim: &ReadClaim,
-    n: usize,
-    f: impl FnOnce(&[u8], &[u8]) -> R,
-) -> Option<R> {
-    socket_in(cells, claim.obj, |s| {
-        if s.taken != claim.mark || s.buf.len() < n {
-            return None;
-        }
-        let (a, b) = s.buf.as_slices();
-        let first = n.min(a.len());
-        Some(f(a.get(..first)?, b.get(..n.saturating_sub(first))?))
-    })
-    .flatten()
-}
-
-/// Take the `n` bytes `claim` names (the commit of peek, copy, commit). `Moved`: another read took from this end after the claim, so the
-/// bytes copied out are not the ones at the front any more; the read starts again.
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: `taken` counts bytes, and no stream carries 2^64 of them
+/// `socket_commit_in` on the registry's own view.
 pub fn socket_commit(
+    reg: &mut Kobjs,
+    claim: &mut ReadClaim,
+    jobs: &mut dyn JobsAt,
+) -> Result<(), Status> {
+    socket_commit_in(&mut reg.view(), claim, jobs)
+}
+
+/// `socket_abort_in` on the registry's own view.
+pub fn socket_abort(reg: &mut Kobjs, claim: &mut ReadClaim) {
+    socket_abort_in(&mut reg.view(), claim);
+}
+
+/// `socket_claim_in` on the registry's own view.
+pub fn socket_claim(
     reg: &mut Kobjs,
     table: &dyn Lookup,
     h: Handle,
-    claim: &ReadClaim,
-    n: usize,
-    jobs: &mut dyn JobsAt,
-) -> Result<(), CommitError> {
-    socket_commit_in(&mut reg.view(), table, h, claim, n, jobs).map(drop)
-}
-
-/// `socket_commit` over a view: the buffer an emptied end gave up is returned, for the caller to drop after the locks (no free under a lock, K6).
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: `taken` counts bytes, and no stream carries 2^64 of them
-pub(crate) fn socket_commit_in(
-    reg: &mut View<'_, KObj>,
-    table: &dyn Lookup,
-    h: Handle,
-    claim: &ReadClaim,
-    n: usize,
-    jobs: &mut dyn JobsAt,
-) -> Result<Option<VecDeque<u8>>, CommitError> {
-    // (the end and its peer in one take, then the take of the bytes, their credit and the pair's settle in one take of the two locks)
-    let (r, peer) = resolve_in(
-        reg.cells(),
-        table,
-        h,
-        Some(abi::info::kind::SOCKET),
-        Rights::READ,
-        |o, _| match o {
-            KObj::Socket(s) => s.peer,
-            _ => None,
-        },
-    )?;
-    let me = r.id;
-    if me != claim.obj {
-        return Err(CommitError::Moved);
-    }
-    reg.with_pair_settled(me, peer, |cx, ms, _| {
-        let job = ms.job();
-        let Some(KObj::Socket(s)) = ms.obj.as_mut() else {
-            return refused(Err(CommitError::from(Status::BadHandle)));
-        };
-        if s.taken != claim.mark || s.buf.len() < n {
-            return refused(Err(CommitError::Moved));
-        }
-        s.buf.drain(..n);
-        s.taken += n as u64;
-        // (NR14: room came back to the writer: a refusal for room is over, and the settle below raises its WRITABLE)
-        if n > 0 {
-            s.room_refused = false;
-        }
-        // give the memory back: an idle socket holds nothing (dropped by the caller, after the lock)
-        let old = s.buf.is_empty().then(|| core::mem::take(&mut s.buf));
-        cx.shared.meter_sub(n);
-        if let Some(j) = job {
-            jobs.at(|jl| jl.credit(j, Resource::IpcBytes, n as u64));
-        }
-        Settled {
-            out: Ok(old),
-            changed: true,
-            asserted: 0,
-            arrived: None,
-        }
-    })
-    .unwrap_or(Err(CommitError::from(Status::BadHandle)))
+    max: usize,
+) -> Result<ReadClaim, Status> {
+    socket_claim_in(&mut reg.view(), table, h, max).map_err(HotError::own)
 }
 
 /// Remove and return up to `max` bytes (see [`socket_peek`]).
@@ -4942,19 +5143,18 @@ pub fn socket_read_in(
     max: usize,
     jobs: &mut dyn JobsAt,
 ) -> Result<Vec<u8>, Status> {
-    let (claim, n) = socket_claim(reg, table, h, max)?;
-    // (the result is allocated before anything leaves the buffer, so a failed allocation loses no data)
+    let mut claim = socket_claim(reg, table, h, max)?;
+    // (the result is allocated before anything is taken, so a failed allocation loses no data)
     let mut out: Vec<u8> = Vec::new();
-    out.try_reserve_exact(n).map_err(|_| Status::NoMemory)?;
-    claimed_stream(reg, &claim, n, |a, b| {
-        out.extend_from_slice(a);
-        out.extend_from_slice(b);
-    });
-    socket_commit(reg, table, h, &claim, n, jobs).map_err(|e| match e {
-        CommitError::Status(st) => st,
-        // (not reached: nothing runs between this claim and its commit)
-        CommitError::Moved => Status::BadState,
-    })?;
+    if let Err(e) = out.try_reserve_exact(claim.n()) {
+        let _ = e;
+        socket_abort(reg, &mut claim);
+        return Err(Status::NoMemory);
+    }
+    for s in claim.slices() {
+        out.extend_from_slice(s);
+    }
+    socket_commit(reg, &mut claim, jobs)?;
     Ok(out)
 }
 
@@ -4986,6 +5186,55 @@ pub(crate) fn socket_shutdown_in(
     reg.with_pair_settled(r.id, peer, |_, s, _| match s.obj.as_mut() {
         Some(KObj::Socket(s)) => {
             s.shut = true;
+            Settled {
+                out: (),
+                changed: true,
+                asserted: 0,
+                arrived: None,
+            }
+        }
+        _ => refused(()),
+    });
+    Ok(())
+}
+
+/// `socket_set_capacity(socket, bytes)` (IPK2): the capacity of this end's own inbound data, rounded up to a whole page. Rights: READ (the reader owns the queue
+/// it is paid for with; SO_RCVBUF's meaning). The errors, in order: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED, INVALID_ARGS (below one page). There is no maximum:
+/// what bounds a queue is the maker's kernel bytes (a write that cannot charge a page is told SHOULD_WAIT), and setting a capacity charges nothing. Lowering it below
+/// what is queued is allowed: nothing is lost and the peer's WRITABLE stays low until the end drains, derived again in the same take.
+pub fn socket_set_capacity(
+    reg: &mut Kobjs,
+    table: &dyn Lookup,
+    h: Handle,
+    bytes: u64,
+) -> Result<(), Status> {
+    socket_set_capacity_in(&mut reg.view(), table, h, bytes)
+}
+
+/// `socket_set_capacity` over a view.
+pub(crate) fn socket_set_capacity_in(
+    v: &mut View<'_, KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+    bytes: u64,
+) -> Result<(), Status> {
+    let (r, peer) = resolve_in(
+        v.cells(),
+        table,
+        h,
+        Some(abi::info::kind::SOCKET),
+        Rights::READ,
+        |o, _| match o {
+            KObj::Socket(s) => s.peer,
+            _ => None,
+        },
+    )?;
+    if bytes < PAGE as u64 {
+        return Err(Status::InvalidArgs);
+    }
+    v.with_pair_settled(r.id, peer, |_, s, _| match s.obj.as_mut() {
+        Some(KObj::Socket(s)) => {
+            s.buf.set_capacity(bytes);
             Settled {
                 out: (),
                 changed: true,
@@ -8323,7 +8572,7 @@ pub fn socket_write(
     h: Handle,
     data: &[u8],
 ) -> Result<usize, Status> {
-    socket_write_in(reg, table, h, data, &mut Jobs::new())
+    socket_write_in(reg, table, h, data, 0, &mut Jobs::new())
 }
 #[cfg(feature = "std-cells")]
 pub fn socket_read(

@@ -508,13 +508,12 @@ static int contwait(void) {
     return used < 60 ? 0 : 6;
 }
 
-/* NR13 (5), NR14: a pipe in a job that may queue 12 KiB. A pipe whose reader holds unread bytes and is refused for room is EAGAIN (non-blocking) or waits for the read
- * (blocking: NR14, SHOULD_WAIT): the first pipe is filled that way, non-blocking, until EAGAIN. With nothing unread at the reader of a second pipe the job's quota ends the
- * write for good: a blocking write returns ENOBUFS at once (it was a nap of a second and ENOMEM). */
-static int pipequota(void) {
-    int fds[2], gds[2];
-    if (pipe(fds) || pipe(gds)) return 1;
-    char buf[2048];
+/* IPK2: a pipe holds 64 KiB, its writes are pages of its maker's kernel bytes, and `QUOTA` is no answer of a write: a non-blocking pipe filled with 4 KiB writes takes
+ * exactly 65536 bytes and then says EAGAIN; a read of less than a page gives no page back (still EAGAIN); a read that finishes a page does (a byte goes in). */
+static int pipefill(void) {
+    int fds[2];
+    if (pipe(fds)) return 1;
+    char buf[4096], rd[4096];
     memset(buf, 'q', sizeof buf);
     long total = 0;
     int filled = 0;
@@ -522,20 +521,17 @@ static int pipequota(void) {
     for (int i = 0; i < 64; i++) {
         ssize_t n = write(fds[1], buf, sizeof buf);
         if (n > 0) { total += n; continue; }
-        if (errno != EAGAIN) return 6;
+        if (errno != EAGAIN) return 3;
         filled = 1;
         break;
     }
-    if (!filled) return 5;
-    if (total == 0) return 2;
-    struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    ssize_t n = write(gds[1], buf, sizeof buf);
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    if (n > 0) return 7;
-    if (errno != ENOBUFS) return 3;
-    long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
-    return ms < 500 ? 0 : 4;
+    if (!filled) return 4;
+    if (total != 65536) return 5;
+    if (read(fds[0], rd, 100) != 100) return 6;
+    if (write(fds[1], buf, 1) != -1 || errno != EAGAIN) return 7;
+    if (read(fds[0], rd, 4096) != 4096) return 8;
+    if (write(fds[1], buf, 1) != 1) return 9;
+    return 0;
 }
 
 /* NR13 (4): `sigwait` returns on a `raise` from another thread, and waits for it with no 10 ms tick: the other thread raises after 300 ms, and the wait costs a
@@ -760,6 +756,6 @@ int fork_test(const char *which, const char *dir) {
     if (!strcmp(which, "shellwait")) return shellwait();
     if (!strcmp(which, "sigwaitevent")) return sigwaitevent();
     if (!strcmp(which, "alarmwait")) return alarmwait();
-    if (!strcmp(which, "pipequota")) return pipequota();
+    if (!strcmp(which, "pipefill")) return pipefill();
     return 90;
 }

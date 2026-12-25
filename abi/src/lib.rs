@@ -1477,8 +1477,14 @@ pub mod limits {
     /// Bytes buffered in all channels and sockets together: the floor of the RAM-derived backstop (`kcore::limits::Backstops::for_ram`, KERNEL-V1-SPEC 2.5; a
     /// job's quota is what a program meets first); a write that would exceed it fails with NO_MEMORY.
     pub const MAX_IPC_BYTES: usize = 2 * 1024 * 1024;
-    /// Bytes buffered per socket endpoint.
-    pub const SOCKET_BUFFER: usize = 65536;
+    /// The default capacity of a socket end's inbound data, in bytes (IPK2): a ceiling the end's holder may set (`socket_set_capacity`), not a reservation.
+    pub const SOCKET_CAPACITY_DEFAULT: usize = 65536;
+    /// The most bytes one `socket_write` or `socket_read` moves, whatever the capacity (IPK2): more is TOO_BIG.
+    pub const SOCKET_IO_MAX: usize = 65536;
+    /// The bytes of one page of socket data, the unit a socket's data is stored in, charged and sized in (IPK2): a block of the kernel heap.
+    pub const SOCKET_PAGE: usize = 4096;
+    /// The most bytes an all-or-nothing `socket_write` (`socket_write_flags::ATOMIC`) takes, and the most that is written without interleaving with another writer's (POSIX `PIPE_BUF`, IPK2).
+    pub const PIPE_BUF: usize = 4096;
     /// The most pages one `vmo_create_physical` may cover (KW1, AC7: the VMO's page index is built in the call, a page at a time): 64 MiB, more than
     /// any device window the system drives maps at once. A larger range is TOO_BIG.
     pub const MAX_PHYSICAL_PAGES: u64 = 16384;
@@ -1783,6 +1789,8 @@ pub mod syscall {
         SOCKET_WRITE = 71,
         SOCKET_READ = 72,
         SOCKET_SHUTDOWN = 73,
+        /// `socket_set_capacity(socket, bytes)` (IPK2, ABI 40.0): the capacity of this end's inbound data, rounded up to a whole page; needs READ.
+        SOCKET_SET_CAPACITY = 8,
         PORT_CREATE = 80,
         PORT_BIND = 81,
         PORT_UNBIND = 82,
@@ -1937,6 +1945,14 @@ pub mod user {
     /// The end of the stack arena. Nothing the kernel places (an ANYWHERE mapping, a program's image, the system library, a stack) lands in
     /// `[STACK_ARENA_END, TOP)`: those addresses are only ever mapped where a program names them (T272).
     pub const STACK_ARENA_END: u64 = crate::arch::USER_STACK_ARENA_END;
+}
+
+/// `socket_write`'s flags (the fourth argument, IPK2; SYSCALLS.md).
+pub mod socket_write_flags {
+    /// All or nothing: a write of at most `limits::PIPE_BUF` bytes is queued whole or answers SHOULD_WAIT and queues nothing; a longer one is INVALID_ARGS.
+    pub const ATOMIC: u64 = 1;
+    /// Every bit this version defines.
+    pub const ALL: u64 = ATOMIC;
 }
 
 /// `thread_set_sched`'s flags (SYSCALLS.md).

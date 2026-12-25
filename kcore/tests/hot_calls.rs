@@ -317,27 +317,33 @@ fn socket_bytes_move_in_and_a_failed_copy_takes_nothing() {
     let mut ans = Answer::new();
     let mut v = view(&reg.reg, &mut ans);
     assert_eq!(
-        hot::socket_write(&mut v, &t, a, b"abcdef".to_vec(), &mut jobs),
+        hot::socket_write(&mut v, &t, a, (6, 0), &mut SliceFill(b"abcdef"), &mut jobs),
         Ok(6)
     );
-    let mut buf = Vec::new();
     assert_eq!(
-        hot::socket_read(&mut v, &t, b, 4, &mut buf, &mut jobs, |_| Err(
-            Status::InvalidArgs
-        )),
+        hot::socket_read(&mut v, &t, b, 4, &mut jobs, |_| Err(Status::InvalidArgs)),
         Err(HotError::Status(Status::InvalidArgs))
     );
     let mut got = Vec::new();
     assert_eq!(
-        hot::socket_read(&mut v, &t, b, 4, &mut buf, &mut jobs, |d| {
-            got.extend_from_slice(d);
+        hot::socket_read(&mut v, &t, b, 4, &mut jobs, |c| {
+            for s in c.slices() {
+                got.extend_from_slice(s);
+            }
             Ok(())
         }),
         Ok(4)
     );
     assert_eq!(got, b"abcd", "the failed copy took nothing");
     // (the buffer holds bytes and has no room made beyond them: a hot write that does not fit goes to the full path)
-    let r = hot::socket_write(&mut v, &t, a, vec![1; 4096], &mut jobs);
+    let r = hot::socket_write(
+        &mut v,
+        &t,
+        a,
+        (4096, 0),
+        &mut SliceFill(&[1; 4096]),
+        &mut jobs,
+    );
     assert!(
         matches!(r, Ok(_) | Err(HotError::Full(Full::SocketRoom))),
         "{r:?}"

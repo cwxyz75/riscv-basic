@@ -5,7 +5,7 @@
 //! nothing here waits for it (OD420, CONCURRENCY rule 4). A program that wants to try again decides so.
 
 use crate::sys;
-use abi::limits::SOCKET_BUFFER;
+use abi::limits::SOCKET_IO_MAX;
 use abi::signals;
 use abi::status::Status;
 
@@ -55,7 +55,7 @@ pub fn read(h: u64, buf: &mut [u8]) -> Result<usize, IoError> {
 pub fn write_all(h: u64, mut data: &[u8]) -> Result<(), IoError> {
     while !data.is_empty() {
         // The kernel refuses a single write larger than one socket buffer (TOO_BIG).
-        let n = data.len().min(SOCKET_BUFFER);
+        let n = data.len().min(SOCKET_IO_MAX);
         let r = sys::socket_write(h, data.as_ptr(), n);
         match r.status() {
             Some(Status::Ok) => data = &data[r.a1..],

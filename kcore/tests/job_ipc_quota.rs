@@ -168,24 +168,37 @@ fn a_writer_from_another_job_does_not_pay_but_cannot_exceed_the_receivers_budget
 
 #[test]
 fn a_socket_write_takes_what_the_job_has_room_for() {
+    // IPK2: a socket's bytes are pages of the maker's kernel bytes (not queued IPC bytes): the pair is paid for at creation, then each page written.
     let mut w = world();
-    let j = w.jobs.create(JobId::ROOT, limits(UNLIMITED, 1000)).unwrap();
+    let j = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let (a, b) = w.socket(j).unwrap();
+    let base = w.used(j, Resource::KernelBytes);
+    w.jobs
+        .set_limits(
+            j,
+            Limits {
+                kernel_bytes: base + 2 * 4096,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
     let wr = |w: &mut W, n: usize| {
-        ipc::socket_write_in(&mut w.reg.cx(), &w.table, a, &vec![1u8; n], &mut w.jobs)
+        ipc::socket_write_in(&mut w.reg.cx(), &w.table, a, &vec![1u8; n], 0, &mut w.jobs)
     };
-    assert_eq!(wr(&mut w, 600), Ok(600));
-    assert_eq!(wr(&mut w, 600), Ok(400), "clipped to the room left");
-    assert_eq!(wr(&mut w, 1), Err(Status::ShouldWait)); // (NR14: the reader holds bytes, so a read frees room)
-    assert_eq!(w.used(j, Resource::IpcBytes), 1000);
-    let got = ipc::socket_read_in(&mut w.reg.cx(), &w.table, b, 500, &mut w.jobs).unwrap();
-    assert_eq!(got.len(), 500);
-    assert_eq!(w.used(j, Resource::IpcBytes), 500);
-    assert_eq!(wr(&mut w, 800), Ok(500));
-    // dropping both ends credits what was left in the buffer
+    assert_eq!(wr(&mut w, 4096), Ok(4096));
+    assert_eq!(wr(&mut w, 4096), Ok(4096));
+    assert_eq!(wr(&mut w, 4096), Ok(4096), "the reserve");
+    assert_eq!(w.used(j, Resource::KernelBytes), base + 2 * 4096);
+    assert_eq!(wr(&mut w, 1), Err(Status::ShouldWait)); // (the reader holds bytes, so a read frees a page)
+    assert_eq!(w.used(j, Resource::IpcBytes), 0, "not queued IPC bytes");
+    let got = ipc::socket_read_in(&mut w.reg.cx(), &w.table, b, 4096, &mut w.jobs).unwrap();
+    assert_eq!(got.len(), 4096);
+    assert_eq!(w.used(j, Resource::KernelBytes), base + 4096);
+    assert_eq!(wr(&mut w, 800), Ok(800));
+    // dropping both ends credits what was left in the buffer, and the ends
     w.table.close(&mut w.reg.cx(), a).unwrap();
     w.table.close(&mut w.reg.cx(), b).unwrap();
-    assert_eq!(w.used(j, Resource::IpcBytes), 0);
+    assert_eq!(w.used(j, Resource::KernelBytes), 0);
 }
 
 #[test]
@@ -231,6 +244,7 @@ fn random_operations_keep_the_ledger_equal_to_the_registrys_own_counts() {
                     &w.table,
                     a,
                     &vec![2u8; rnd(400) as usize],
+                    0,
                     &mut w.jobs,
                 );
             }

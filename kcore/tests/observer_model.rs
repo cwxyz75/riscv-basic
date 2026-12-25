@@ -1026,8 +1026,12 @@ fn run_edge(seed: u64, cov: &mut Cov) {
                 let h = pick_pair(&mut rng, &socks);
                 if rng.chance(15) {
                     let _ = socket_shutdown(&mut w.reg.cx(), &w.tables[t], h);
-                } else {
-                    let _ = socket_read(&mut w.reg.cx(), &w.tables[t], h, 100);
+                } else if socket_read(&mut w.reg.cx(), &w.tables[t], h, 100).is_ok() {
+                    // (IPK2, as NR8 for a channel: the read held the pages out, which took READABLE (and PEER_CLOSED of a closed peer's end, with nothing
+                    // else queued) down, and its commit raised what is still true: asserted again)
+                    let obj = w.tables[t].get(h).unwrap().obj;
+                    let now = signals_of_object(&w.reg.reg, obj).unwrap();
+                    explicit.push((obj, now & (signals::READABLE | signals::PEER_CLOSED)));
                 }
             }
             10 if !events.is_empty() => {

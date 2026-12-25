@@ -266,7 +266,7 @@ impl KernelSocket {
     /// Bytes for the process to read; returns how many were accepted.
     pub fn write(&self, data: &[u8]) -> Result<usize, Status> {
         kernel_call(|objs, kt| {
-            ipc::socket_write_in(objs, kt, self.handle, data, &mut kmem::lazy_jobs())
+            ipc::socket_write_in(objs, kt, self.handle, data, 0, &mut kmem::lazy_jobs())
         })?
     }
 

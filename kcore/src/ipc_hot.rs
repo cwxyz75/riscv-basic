@@ -1566,55 +1566,43 @@ pub fn socket_shutdown(
     Ok(socket_shutdown_in(v, table, h)?)
 }
 
-/// `socket_write(h, data)`: as much of `data` (staged by the caller before any lock) as fits appended to the peer's buffer, **moved** in when the
-/// buffer is empty. How many bytes went. The errors are `ipc::socket_write_in`'s; `Full(SocketRoom)` when the buffer holds bytes and has no room for
-/// these (growing it is the full path's). What is left of the staged bytes, or the empty buffer they replaced, is dropped after the locks.
+/// `socket_write(h, bytes, len, flags)` (IPK2): the write's bytes are copied by `fill` (before any lock, a page's worth at a time), then queued in one take of the
+/// two ends' locks. How many bytes went. The errors are `ipc::socket_write_in`'s; `Full(SocketRoom)` when the end's queue map has no room made for the pages,
+/// and `Full(Refused)` when the copy failed (the full path reports it). What the write did not use is freed after the locks.
 pub fn socket_write(
     v: &mut View<'_, KObj>,
     table: &dyn Lookup,
     h: Handle,
-    data: Vec<u8>,
+    (len, flags): (usize, u64),
+    fill: &mut dyn WriteFill,
     jobs: &mut dyn JobsAt,
 ) -> Result<usize, HotError> {
-    let route = socket_route(v.cells(), table, h, data.len())?;
-    let (n, left) = socket_append(v, jobs, &route, data)?;
-    drop(left);
-    Ok(n)
+    socket_write_flow(v, table, h, (len, flags), fill, jobs)
 }
 
-/// `socket_read(h, max)`: up to `max` bytes, copied under the end's lock into `buf` (made roomy here, before the lock), then given to `copy` (the
-/// caller's copy to user memory, with no lock held), then taken from the buffer (credited and the pair settled) if no other read took from it since
-/// (else the read starts again, OD161). How many bytes. A failed copy takes nothing. The errors are `ipc::socket_read_in`'s.
+/// `socket_read(h, max)`: the end's pages that cover up to `max` bytes taken out of its queue (one take of the end's lock, the pair settled), given to `copy` (the
+/// caller's copy to user memory, with no lock held), then the pages read are given back and credited and the rest put back at the front (one take, the pair
+/// settled). How many bytes. A failed copy takes nothing (the pages go back). The errors are `ipc::socket_read_in`'s.
 pub fn socket_read(
     v: &mut View<'_, KObj>,
     table: &dyn Lookup,
     h: Handle,
     max: usize,
-    buf: &mut Vec<u8>,
     jobs: &mut dyn JobsAt,
-    mut copy: impl FnMut(&[u8]) -> Result<(), Status>,
+    mut copy: impl FnMut(&ReadClaim) -> Result<(), Status>,
 ) -> Result<usize, HotError> {
-    loop {
-        let (claim, n) = socket_claim_in(v.cells(), table, h, max)?;
-        buf.clear();
-        buf.try_reserve_exact(n).map_err(|_| Status::NoMemory)?;
-        let looked = claimed_stream_in(v.cells(), &claim, n, |a, b| {
-            buf.extend_from_slice(a);
-            buf.extend_from_slice(b);
-        });
-        if looked.is_none() {
-            continue; // (another read took from the end since the claim)
-        }
-        copy(buf)?;
-        match socket_commit_in(v, table, h, &claim, n, jobs) {
-            Ok(old) => {
-                drop(old);
-                return Ok(n);
-            }
-            Err(CommitError::Moved) => continue,
-            Err(CommitError::Status(st)) => return Err(st.into()),
-        }
+    let mut claim = socket_claim_in(v, table, h, max)?;
+    let n = claim.n();
+    if n == 0 {
+        return Ok(0);
     }
+    if let Err(e) = copy(&claim) {
+        socket_abort_in(v, &mut claim);
+        return Err(e.into());
+    }
+    socket_commit_in(v, &mut claim, jobs)?;
+    drop(claim);
+    Ok(n)
 }
 
 /// `port_queue(port, key, payload)`: the packet charged, listed and the port's waiters told in one take of its `PORTQ`. The errors are

@@ -997,7 +997,7 @@ impl Stream {
         }
         loop {
             // (one call takes at most the socket's buffer size)
-            let n = data.len().min(abi::limits::SOCKET_BUFFER);
+            let n = data.len().min(abi::limits::SOCKET_IO_MAX);
             let w = sys::socket_write(self.sock, data.as_ptr(), n);
             match w.status() {
                 Some(Status::Ok) if w.a1 > 0 => return Ok(w.a1),
@@ -1024,7 +1024,7 @@ impl Stream {
     /// One write of what fits now, never waiting. No room is `TimedOut`; a refusal for memory or quota is the kernel's own status
     /// (the socket stays writable, so a caller that took it for no room would wait for a rise that never comes).
     pub fn try_write(&self, data: &[u8]) -> Result<usize, NetError> {
-        let n = data.len().min(abi::limits::SOCKET_BUFFER);
+        let n = data.len().min(abi::limits::SOCKET_IO_MAX);
         let w = sys::socket_write(self.sock, data.as_ptr(), n);
         match w.status() {
             Some(Status::Ok) if w.a1 > 0 => Ok(w.a1),

@@ -161,7 +161,7 @@ impl World {
     /// The copy of a deferred read, alone (a test puts something between it and the commit).
     pub fn copy_out(&mut self, d: &ksys::Deferred) -> Result<(), Status> {
         let mut at = 0;
-        let len = d.data().len();
+        let len = d.len();
         while at < len {
             let n = (16 * 1024).min(len - at);
             ksys::deferred_copy(
