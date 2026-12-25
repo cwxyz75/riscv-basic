@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: ipc-kernel
-blocked_by: [DSC0]
+blocked_by: []
 refs: [IPK0, OD388, OD406, OD425, OD429, T364, Q-PIPEWRITE, KERNEL-V1-SPEC, INVARIANTS, SYSCALLS, OD454]
 ---
 
