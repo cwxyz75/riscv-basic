@@ -146,6 +146,7 @@ fn build<M: PhysMem, X: Machine>(
     // (the topics that read the memory locks' state, the VMO store and the ledger, after the others)
     match checked(h, topic, c, &mut w)? {
         Target::Done => {}
+        Target::Socket(id) => socket_words(c, id, &mut w)?,
         Target::Vmo(id, obj) => vmo(id, obj, c, &mut w)?,
         Target::File(id, flags) => file(id, flags, c, &mut w)?,
         Target::Stream(st) => stream(st, c, &mut w)?,
@@ -175,6 +176,7 @@ fn checked<M: PhysMem, X: Machine>(
                     | (info::JOB, KObj::Job(_))
                     | (info::TIMER, KObj::Timer(_))
                     | (info::CHANNEL, KObj::Channel(_))
+                    | (info::SOCKET, KObj::Socket(_))
                     | (info::READ_REQUEST, KObj::ReadRequest(_))
                     | (info::STREAM, KObj::Stream(_))
             );
@@ -221,22 +223,16 @@ fn checked<M: PhysMem, X: Machine>(
             }
             // (KLIM6: the end's inbound queue, kept with it: no walk)
             KObj::Channel(ch) => {
-                let (cost, messages, capacity) = ch.info();
-                w.push(cost as u64);
-                w.push(messages as u64);
-                w.push(capacity as u64);
+                channel_words(ch, w);
                 Ok(Target::Done)
             }
             // (AVR2: the request's diagnostic record, from its atomics: the object (held by this lock) outlives the record)
             KObj::ReadRequest(r) => {
-                let rq = klock::waitlist::req_at(r.addr);
-                w.push(rq.word().state());
-                w.push(rq.offset);
-                w.push(rq.length as u64);
-                w.push(rq.cursor() as u64);
-                w.push(rq.node.key().1);
+                read_request_words(r.addr, w);
                 Ok(Target::Done)
             }
+            // (IPK3: the end and its peer, in one take of the pair's locks, after this lock is let go: `Target::Socket`)
+            KObj::Socket(_) => Ok(Target::Socket(entry.id)),
             KObj::Vmo(id, f) => Ok(Target::Vmo(*id, *f)),
             KObj::File(id, f) => Ok(Target::File(*id, *f)),
             KObj::Stream(st) => Ok(Target::Stream(*st)),
@@ -247,9 +243,45 @@ fn checked<M: PhysMem, X: Machine>(
         .ok_or(Status::BadHandle)?
 }
 
+/// The CHANNEL topic's words (a frame of its own: KT13).
+#[inline(never)]
+fn channel_words(ch: &ipc::Channel, w: &mut Words<'_>) {
+    let (cost, messages, capacity) = ch.info();
+    w.push(cost as u64);
+    w.push(messages as u64);
+    w.push(capacity as u64);
+}
+
+/// The READ_REQUEST topic's words (a frame of its own: KT13).
+#[inline(never)]
+fn read_request_words(addr: usize, w: &mut Words<'_>) {
+    let rq = klock::waitlist::req_at(addr);
+    w.push(rq.word().state());
+    w.push(rq.offset);
+    w.push(rq.length as u64);
+    w.push(rq.cursor() as u64);
+    w.push(rq.node.key().1);
+}
+
+/// The SOCKET topic's words (IPK3): the end and its peer, read in one take of the pair's locks (a frame of its own: KT13).
+#[inline(never)]
+fn socket_words<M: PhysMem, X: Machine>(
+    c: &InfoCtx<'_, M, X>,
+    id: kcore::object::ObjId,
+    w: &mut Words<'_>,
+) -> Result<(), Status> {
+    let rec = ipc::socket_info(&c.objs, id).ok_or(Status::BadHandle)?;
+    for word in rec.words() {
+        w.push(word);
+    }
+    Ok(())
+}
+
 /// What `build` found the handle names: a record already written, or the object whose record needs the memory locks' state.
 enum Target {
     Done,
+    /// A socket end: its record is read from the pair.
+    Socket(kcore::object::ObjId),
     /// A VMO and the object's flags (`vmo_obj`: SERVER marks the file's maker's own object).
     Vmo(VmoRef, u8),
     /// A File: the VMO and the object's flags (`file_obj`).
