@@ -216,7 +216,7 @@ fn run_once() {
                         reg, table, events, ..
                     } = &mut *g;
                     let (clear, set) = if on { (0, MASK) } else { (MASK, 0) };
-                    ipc::event_signal(&mut reg.cx(), table, events[0], clear, set).unwrap();
+                    ipc::object_signal(&mut reg.cx(), table, events[0], clear, set).unwrap();
                     g.commit();
                 }
                 thread::yield_now();

@@ -5,7 +5,7 @@ use abi::status::Status;
 use abi::Handle;
 use common::{Rng, SEEDS, STEPS};
 use kcore::handle::HandleTable;
-use kcore::ipc::{event_create, event_signal};
+use kcore::ipc::{event_create, object_signal};
 use std::collections::HashMap;
 
 fn random_rights(rng: &mut Rng) -> Rights {
@@ -239,7 +239,7 @@ fn rights_escalation_is_refused() {
     // signalling needs SIGNAL
     let wait_only = t.replace(&mut reg, weak, Rights::NONE).unwrap();
     assert_eq!(
-        event_signal(&mut reg, &t, wait_only, 0, 1 << 24),
+        object_signal(&mut reg, &t, wait_only, 0, 1 << 24),
         Err(Status::AccessDenied)
     );
     t.drain(&mut reg);

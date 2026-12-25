@@ -369,6 +369,13 @@ pub struct Channel {
     /// The messages of `queue` a read holds where they are (`hot::HeldRead`: `Message::held`), so that "is one held?" is a count, not a scan.
     held_msgs: usize,
     peer_closed: bool,
+    /// This end's user signals (bits 24 to 31, `signals::USER_MASK`): set by the other end (`object_signal_peer`) and cleared or set by this end's holder
+    /// (`object_signal`), ORed into [`signal_word`]. Under this end's lock, so a set and a close of the pair are ordered by the pair's locks (K1-ORDER);
+    /// kept when the peer closes.
+    user: u32,
+    /// The other end is the kernel's own (a pager's request channel, an exception channel, a process's bootstrap channel): `object_signal_peer` is NOT_SUPPORTED on this end.
+    /// Set by `channel_reserve_queue` and `channel_mark_kernel_peer`, before the end leaves the kernel's table.
+    kernel_peer: bool,
     /// The peer is closed and a message of this end's queue is out with a one-section read (`Shared::lent`): PEER_CLOSED is down until the last of them ends (NR8).
     /// Set under the end's lock where the lend is made or the peer's close is told, with the lent word's WANTED bit in the same atomic step (`Shared::lent_wanted`), so
     /// that the read that ends the last of them settles the end (`hot::end_of_stream`); cleared there, and by a put-back that ends the last.
@@ -478,6 +485,8 @@ pub struct SocketEnd {
     /// free room: its peer's WRITABLE is low until the next read that takes bytes (`socket_commit_in` clears it). With nothing unread no read can help, and
     /// the refusal is QUOTA or NO_MEMORY with the flag unset.
     room_refused: bool,
+    /// This end's user signals (bits 24 to 31): as `Channel::user`.
+    user: u32,
     /// How many bytes have been read from this end, ever (OD161): a read that copies with no lock held names the bytes it copied by this
     /// count, so its commit removes exactly those, or finds that another read took them first.
     taken: u64,
@@ -1684,24 +1693,7 @@ pub(crate) fn resolve_in<R>(
     ))
 }
 
-/// [`resolve`], then `f` on the object and, **in the same take** of its lock, its word stored and its observers told (`Registry::with_pair_settled`, OSP4
-/// review finding 4): a resolve, a mutation and its settle are one take. For an object with no peer (an event, an interrupt, a process). `f` answers
-/// `Err` to refuse (nothing changed, nothing settled) or `Ok((r, asserted))` with the signals it asserted (WOB3).
-fn resolve_settled<R>(
-    reg: &mut View<'_, KObj>,
-    table: &dyn Lookup,
-    h: Handle,
-    kind: Option<u64>,
-    need: Rights,
-    f: impl FnOnce(&mut KObj) -> Result<(R, u32), Status>,
-) -> Result<R, Status> {
-    resolve_settled_id(reg, table, h, kind, need, |_, o, _| {
-        f(o).map(|(r, a)| (r, Some(a)))
-    })
-    .map(|(_, r)| r)
-}
-
-/// [`resolve_settled`], `f` given the registry's timers and the object's id too, and answering `Some(asserted)` when it changed the object, `None` when
+/// [`resolve`], then `f` on the object (given the registry's timers and its id) and, **in the same take** of its lock, its word stored and its observers told (`Registry::with_pair_settled`, OSP4 review finding 4): a resolve, a mutation and its settle are one take. For an object with no peer. `f` answers `Some(asserted)` when it changed the object, `None` when
 /// it changed nothing (nothing is settled). The id and `f`'s answer.
 fn resolve_settled_id<R>(
     reg: &mut View<'_, KObj>,
@@ -1737,7 +1729,7 @@ fn resolve_settled_id<R>(
     .ok_or(Status::BadHandle)?
 }
 
-/// `f` on live object `id`'s body (an object with no peer), then its word stored and its observers told in the same take (as `resolve_settled`, for a
+/// `f` on live object `id`'s body (an object with no peer), then its word stored and its observers told in the same take (as `resolve_settled_id`, for a
 /// caller that holds the id). `f` answers `None` to change nothing (and settle nothing), or `Some((r, asserted))`. `None` when `id` is not live or `f`
 /// changed nothing.
 fn obj_settled<R>(
@@ -2110,6 +2102,18 @@ pub const fn queue_room_bytes(n: usize) -> u64 {
 /// The data bytes of a kernel message that an end with room kept takes free (AVR1: `Message::free`): a pager's request, a swap area's and a dirty notice are one request record (`abi::pager::REQUEST_BYTES`).
 pub const KERNEL_MSG_BYTES: usize = abi::pager::REQUEST_BYTES;
 
+/// Mark channel end `h` as one whose peer is the kernel's own (`object_signal_peer` on it is NOT_SUPPORTED): a process's bootstrap channel's user end. (`channel_reserve_queue` marks
+/// the user end of a pager's and of an exception channel.)
+pub fn channel_mark_kernel_peer(
+    reg: &mut Kobjs,
+    table: &dyn Lookup,
+    h: Handle,
+) -> Result<(), Status> {
+    let me = channel_of(reg, table, h, Rights::NONE)?;
+    let _ = with_channel(reg, me, |c| c.kernel_peer = true);
+    Ok(())
+}
+
 /// Keep room for `EXC_QUEUE_MSGS` messages on the queue of channel end `h` (in `table`) for the end's life, charged as kernel bytes to the end's
 /// job and credited with it (T257: an exception channel's user end, so that a message the kernel writes there never grows the queue). QUOTA or
 /// NO_MEMORY with nothing changed. Room kept already: nothing more.
@@ -2121,6 +2125,7 @@ pub fn channel_reserve_queue(
     jobs: &mut dyn JobsAt,
 ) -> Result<(), Status> {
     let me = channel_of(reg, table, h, Rights::NONE)?;
+    let _ = with_channel(reg, me, |c| c.kernel_peer = true);
     let job = reg.job_of(me);
     // (the end's state at the first look: reserved already, and whether it has its floor)
     let (done, floored) =
@@ -2516,6 +2521,8 @@ pub fn channel_body(inbox: Inbox) -> KObj {
         capacity: CHANNEL_CAPACITY_DEFAULT,
         held_msgs: 0,
         peer_closed: false,
+        user: 0,
+        kernel_peer: false,
         lent_hold: false,
         close_tag: None,
         next_serial: 0,
@@ -3988,44 +3995,145 @@ pub fn event_create_in(
         .expect("room was checked"))
 }
 
-/// Clear then set user signals on an event.
-pub fn event_signal(
+/// Clear then set user signals on an event, or on the caller's **own** channel end or socket end (IPK1: `event_signal` until then). Needs SIGNAL.
+pub fn object_signal(
     reg: &mut Kobjs,
     table: &dyn Lookup,
-    ev: Handle,
+    h: Handle,
     clear: u32,
     set: u32,
 ) -> Result<(), Status> {
-    event_signal_in(&mut reg.view(), table, ev, clear, set)
+    object_signal_in(&mut reg.view(), table, h, clear, set)
 }
 
-/// `event_signal` over a view (the registry's own, or a hot call's: `hot::event_signal`).
-pub(crate) fn event_signal_in(
+/// What the first take of [`object_signal_in`] found: the bits changed (an event), or the end's peer, for the second take that settles the pair.
+enum Own {
+    Done,
+    Peer(Option<ObjId>),
+}
+
+/// `object_signal` over a view (the registry's own, or a hot call's: `hot::object_signal`). The errors, in order: BAD_HANDLE, WRONG_TYPE (not an event,
+/// channel end or socket end), ACCESS_DENIED (no SIGNAL), INVALID_ARGS (a bit outside the user bits).
+pub(crate) fn object_signal_in(
     reg: &mut View<'_, KObj>,
     table: &dyn Lookup,
-    ev: Handle,
+    h: Handle,
     clear: u32,
     set: u32,
 ) -> Result<(), Status> {
-    // (one take of the event's lock: the resolve, the change and its settle, OSP4 review finding 4; WOB3: the bits it sets are asserted, whether or not
-    // they were up; an event has no peer)
-    resolve_settled(
-        reg,
-        table,
-        ev,
-        Some(abi::info::kind::EVENT),
-        Rights::SIGNAL,
-        |o| {
-            if (clear | set) & !signals::USER_MASK != 0 {
-                return Err(Status::InvalidArgs);
-            }
-            let KObj::Event(e) = o else {
-                return Err(Status::WrongType);
+    let entry = table.get(h)?;
+    let (need, id) = (Rights::SIGNAL, entry.obj);
+    // (an event is one take of its lock: the resolve, the change and its settle, OSP4 review finding 4; WOB3: the bits it sets are asserted, whether or not
+    // they were up; an event has no peer. A channel or socket end's word also derives from its peer's state, so its first take only finds the peer)
+    let first = reg
+        .with_pair_settled(id, None, |_, s, _| {
+            let ev = match s.obj.as_mut() {
+                None => return refused(Err(Status::BadHandle)),
+                Some(KObj::Event(e)) => Some(e),
+                Some(KObj::Channel(_) | KObj::Socket(_)) => None,
+                Some(_) => return refused(Err(Status::WrongType)),
             };
-            e.signals = (e.signals & !clear) | set;
-            Ok(((), set))
-        },
-    )
+            if !entry.rights.contains(need) {
+                return refused(Err(Status::AccessDenied));
+            }
+            if (clear | set) & !signals::USER_MASK != 0 {
+                return refused(Err(Status::InvalidArgs));
+            }
+            if let Some(e) = ev {
+                e.signals = (e.signals & !clear) | set;
+                return Settled {
+                    out: Ok(Own::Done),
+                    changed: true,
+                    asserted: set,
+                    arrived: None,
+                };
+            }
+            let peer = match s.obj.as_ref() {
+                Some(KObj::Channel(c)) => c.peer,
+                Some(KObj::Socket(e)) => e.peer,
+                _ => None,
+            };
+            refused(Ok(Own::Peer(peer)))
+        })
+        .ok_or(Status::BadHandle)??;
+    let Own::Peer(peer) = first else {
+        return Ok(());
+    };
+    // (the end's own bits and the pair's settle in one take of the two locks: its WRITABLE and the like are derived with the peer's state)
+    reg.with_pair_settled(id, peer, |_, s, _| match s.obj.as_mut() {
+        Some(KObj::Channel(Channel { user, .. }) | KObj::Socket(SocketEnd { user, .. })) => {
+            *user = (*user & !clear) | set;
+            Settled {
+                out: Ok(()),
+                changed: true,
+                asserted: set,
+                arrived: None,
+            }
+        }
+        _ => refused(Err(Status::BadHandle)),
+    })
+    .ok_or(Status::BadHandle)?
+}
+
+/// `object_signal_peer(handle, clear, set)` (IPK1, OD397): clear then set user bits of the **other end** of a channel or socket. Needs SIGNAL_PEER. The errors,
+/// in order: BAD_HANDLE, WRONG_TYPE (not a channel end or socket end), ACCESS_DENIED, INVALID_ARGS (a bit outside the user bits), PEER_CLOSED (no peer),
+/// NOT_SUPPORTED (the peer is the kernel's own: the user end of a pager's or an exception channel, which keeps room for the kernel's messages). The set bits are
+/// asserted on the peer, so an EDGE binding of the peer reports a set whether or not the bit was up. One take of the pair's locks (the peer's first
+/// argument: `asserted` goes to the peer's bindings), which `close` and `socket_shutdown` take too, so a bit set before either is in the peer's word no later
+/// than PEER_CLOSED or WRITE_CLOSED (INVARIANTS K1-ORDER). The peer keeps its bits when this end closes.
+pub fn object_signal_peer(
+    reg: &mut Kobjs,
+    table: &dyn Lookup,
+    h: Handle,
+    clear: u32,
+    set: u32,
+) -> Result<(), Status> {
+    object_signal_peer_in(&mut reg.view(), table, h, clear, set)
+}
+
+/// `object_signal_peer` over a view (the registry's own, or a hot call's: `hot::object_signal_peer`).
+pub(crate) fn object_signal_peer_in(
+    reg: &mut View<'_, KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+    clear: u32,
+    set: u32,
+) -> Result<(), Status> {
+    let (r, found) = resolve_in(reg.cells(), table, h, None, Rights::NONE, |o, _| match o {
+        KObj::Channel(c) => Ok((c.peer, c.kernel_peer)),
+        KObj::Socket(e) => Ok((e.peer, false)),
+        _ => Err(Status::WrongType),
+    })?;
+    let (peer, kernel_peer) = found?;
+    if !r.rights.contains(Rights::SIGNAL_PEER) {
+        return Err(Status::AccessDenied);
+    }
+    if (clear | set) & !signals::USER_MASK != 0 {
+        return Err(Status::InvalidArgs);
+    }
+    let Some(peer) = peer else {
+        return Err(Status::PeerClosed);
+    };
+    if kernel_peer {
+        return Err(Status::NotSupported);
+    }
+    // (the peer is the first object of the take: what is asserted is its bits. A peer that closed since the look above is not live: PEER_CLOSED)
+    reg.with_pair_settled(peer, Some(r.id), |_, ps, me| match ps.obj.as_mut() {
+        // (this end's last handle closed since the look above: the call is on a handle that is gone, and nothing is set after the close it would race)
+        _ if me.is_none_or(|m| m.obj.is_none()) => refused(Err(Status::BadHandle)),
+        Some(KObj::Channel(Channel { user, .. }) | KObj::Socket(SocketEnd { user, .. })) => {
+            *user = (*user & !clear) | set;
+            // (the negative control `fault-signal-peer-unsettled`: the bits are written and nothing is settled, so neither the word nor a binding has them yet)
+            Settled {
+                out: Ok(()),
+                changed: !cfg!(feature = "fault-signal-peer-unsettled"),
+                asserted: set,
+                arrived: None,
+            }
+        }
+        _ => refused(Err(Status::PeerClosed)),
+    })
+    .ok_or(Status::PeerClosed)?
 }
 
 /// The signal word of the object a handle names.
@@ -4387,6 +4495,8 @@ fn signal_word(o: &KObj, peer: Option<&KObj>) -> u32 {
             let mut s = 0;
             // (NR8: READABLE and PEER_CLOSED count only what a read can take now, so a reader that waited on them is never answered SHOULD_WAIT. A message a
             // read holds (`held_msgs`) or has out (`lent_hold`) is not takeable; it comes back, or it is taken for good, and the settle of either says so)
+            // (the user bits, whatever the peer: a set before a close is in the word the close's settle stores, K1-ORDER)
+            s |= c.user;
             if c.takeable() > 0 {
                 s |= signals::READABLE;
             }
@@ -4403,7 +4513,7 @@ fn signal_word(o: &KObj, peer: Option<&KObj>) -> u32 {
             s
         }
         KObj::Socket(e) => {
-            let mut s = 0;
+            let mut s = e.user;
             if !e.buf.is_empty() {
                 s |= signals::READABLE;
             }
@@ -4460,6 +4570,7 @@ fn new_socket_end(reg: &mut Kobjs, q: &mut Quota) -> ObjId {
             peer_closed: false,
             shut: false,
             room_refused: false,
+            user: 0,
             taken: 0,
         }),
     )

@@ -300,7 +300,9 @@ pub fn wide_argument_error(n: usize, a: &[u64; 6]) -> Option<Status> {
     let over = |i: usize| a[i] > u64::from(u32::MAX);
     match n {
         nr::HANDLE_DUPLICATE | nr::HANDLE_REPLACE if over(1) => Some(Status::AccessDenied),
-        nr::EVENT_SIGNAL if over(1) || over(2) => Some(Status::InvalidArgs),
+        nr::OBJECT_SIGNAL | nr::OBJECT_SIGNAL_PEER if over(1) || over(2) => {
+            Some(Status::InvalidArgs)
+        }
         _ => None,
     }
 }
@@ -319,7 +321,7 @@ pub(crate) fn handle_list(args: &[u8]) -> Result<Vec<Handle>, Status> {
 }
 
 /// The calls on handles, events, sockets and ports that touch no memory and no ledger (T304): `handle_close`, `handle_duplicate`,
-/// `handle_replace`, `event_signal`, `socket_shutdown`, `object_signals`, `channel_set_capacity`. `None`: `n` is not one of them (the caller tries
+/// `handle_replace`, `object_signal`, `socket_shutdown`, `object_signals`, `channel_set_capacity`. `None`: `n` is not one of them (the caller tries
 /// [`ledger_call_of`], then the calls over memory). The width of 32-bit arguments is checked by the caller with [`wide_argument_error`].
 pub fn obj_call(n: usize, a: [u64; 6], c: &mut ObjCtx<'_>) -> Option<Reply> {
     let a = &a;
@@ -327,9 +329,11 @@ pub fn obj_call(n: usize, a: [u64; 6], c: &mut ObjCtx<'_>) -> Option<Reply> {
         nr::HANDLE_CLOSE => ipc_handle_close(a, c),
         nr::HANDLE_DUPLICATE => ipc_handle_duplicate(a, c),
         nr::HANDLE_REPLACE => ipc_handle_replace(a, c),
-        nr::SOCKET_SHUTDOWN | nr::EVENT_SIGNAL | nr::OBJECT_SIGNALS | nr::CHANNEL_SET_CAPACITY => {
-            ipc_simple(n, a, c)
-        }
+        nr::SOCKET_SHUTDOWN
+        | nr::OBJECT_SIGNAL
+        | nr::OBJECT_SIGNAL_PEER
+        | nr::OBJECT_SIGNALS
+        | nr::CHANNEL_SET_CAPACITY => ipc_simple(n, a, c),
         nr::TIMER_CANCEL => status_reply(
             ipc::timer_cancel_in(&mut c.objs, &c.handles, h(a, 0)).map(|()| (None, None)),
         ),
@@ -706,9 +710,14 @@ fn ipc_simple(n: usize, a: &[u64; 6], c: &mut ObjCtx<'_>) -> Reply {
         nr::SOCKET_SHUTDOWN => ipc::socket_shutdown(objs, handles, h(a, 0))
             .map(|()| (None, None))
             .map_err(|e| (e, None, None)),
-        nr::EVENT_SIGNAL => ipc::event_signal(objs, handles, h(a, 0), a[1] as u32, a[2] as u32)
+        nr::OBJECT_SIGNAL => ipc::object_signal(objs, handles, h(a, 0), a[1] as u32, a[2] as u32)
             .map(|_| (None, None))
             .map_err(|e| (e, None, None)),
+        nr::OBJECT_SIGNAL_PEER => {
+            ipc::object_signal_peer(objs, handles, h(a, 0), a[1] as u32, a[2] as u32)
+                .map(|_| (None, None))
+                .map_err(|e| (e, None, None))
+        }
         nr::OBJECT_SIGNALS => ipc::signals_of(objs, handles, h(a, 0))
             .map(|s| (Some(u64::from(s)), None))
             .map_err(|e| (e, None, None)),

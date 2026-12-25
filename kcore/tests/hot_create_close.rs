@@ -391,7 +391,7 @@ fn a_port_with_bindings_is_destroyed_with_them() {
     assert_eq!(usage(&w).0, 2, "the two events are left");
     assert_eq!(w.reg.cx().meter(), 0);
     // the events still signal (no binding is left to tell)
-    event_signal(&mut w.reg.cx(), &w.t, e, 0, 1 << 24).unwrap();
+    object_signal(&mut w.reg.cx(), &w.t, e, 0, 1 << 24).unwrap();
     // the port count of the answers follows (a port made next finds room)
     hot_port(&mut w).unwrap();
     w.reg.cx().obs_audit().unwrap();

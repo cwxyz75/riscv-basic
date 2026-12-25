@@ -693,10 +693,19 @@ pub mod sys {
     pub fn timer_take(timer: u64) -> Ret {
         syscall(TIMER_TAKE, [timer as usize, 0, 0, 0, 0, 0])
     }
-    pub fn event_signal(ev: u64, clear: u32, set: u32) -> Ret {
+    /// Clear then set user bits (24 to 31) of an event, or of the caller's **own** channel end or socket end (needs SIGNAL; `event_signal` until ABI 40.0).
+    pub fn object_signal(h: u64, clear: u32, set: u32) -> Ret {
         syscall(
-            EVENT_SIGNAL,
-            [ev as usize, clear as usize, set as usize, 0, 0, 0],
+            OBJECT_SIGNAL,
+            [h as usize, clear as usize, set as usize, 0, 0, 0],
+        )
+    }
+    /// Clear then set user bits (24 to 31) of the **other end** of a channel or socket (needs SIGNAL_PEER). PEER_CLOSED with no peer. A set is an edge even
+    /// when the bit was up; a bit set before this end closes is seen no later than the close (INVARIANTS K1-ORDER).
+    pub fn object_signal_peer(h: u64, clear: u32, set: u32) -> Ret {
+        syscall(
+            OBJECT_SIGNAL_PEER,
+            [h as usize, clear as usize, set as usize, 0, 0, 0],
         )
     }
     pub fn object_signals(h: u64) -> Ret {

@@ -945,8 +945,8 @@ fn events(lib: &Lib, r: &mut Report) {
     let e = lib.call("sys_event_create", [0; 6]);
     r.expect(lib, e.status == 0, "event_create");
     let ev = e.a1;
-    let set = lib.call("sys_event_signal", [ev, 0, 1 << 24, 0, 0, 0]);
-    r.expect(lib, set.status == 0, "event_signal");
+    let set = lib.call("sys_object_signal", [ev, 0, 1 << 24, 0, 0, 0]);
+    r.expect(lib, set.status == 0, "object_signal");
     let sig = lib.call("sys_object_signals", [ev, 0, 0, 0, 0, 0]);
     r.expect(
         lib,
