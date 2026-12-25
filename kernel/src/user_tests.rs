@@ -275,7 +275,7 @@ fn helper_main(_: usize) {
                     let _ = end.reply_handles(id, &msg, &[]);
                 }
                 b'R' => {
-                    // the status of the last 'D' reply (CALL2: CALLER_GONE when its call had ended), in the bytes after the request's own five
+                    // the status of the last 'D' or 'L' reply (CALL2: CALLER_GONE when its call had ended), in the bytes after the request's own five
                     let mut m = msg[..5].to_vec();
                     m.extend_from_slice(&last.to_le_bytes());
                     let _ = end.reply_handles(id, &m, &[]);

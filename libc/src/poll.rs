@@ -178,6 +178,8 @@ struct Reg {
     /// rises when it ends (SYSCALLS, "the two sections": asserted again, an EDGE binding fires once more), which is no new event, as Linux's is none: the
     /// edge is reported with the hangup left out, and not at all when that is all there is.
     hung_up: bool,
+    /// What the registration was last told (edge registrations): after the hangup nothing it was told is told again.
+    told: i16,
 }
 
 impl Reg {
@@ -676,11 +678,13 @@ impl Set {
         };
         let mut told = sockshim::reported(now, reg.want());
         if edge {
-            // (the hangup is told once)
+            // (after the hangup the peer is gone and nothing new can arrive: what was told is not told again, whatever the kind of descriptor derives from the
+            // kernel's re-asserted PEER_CLOSED; only a bit not told before, an error, is)
             if reg.hung_up {
-                told &= !POLLHUP;
+                told &= !reg.told;
             }
-            if told & POLLHUP != 0 {
+            reg.told |= told;
+            if reg.told & POLLHUP != 0 {
                 reg.hung_up = true;
             }
         }
@@ -983,6 +987,7 @@ fn ask(set: &Set, weak: &Weak<Set>, asks: &BTreeMap<u64, Ask>) -> Result<(), c_i
                         data: 0,
                         armed: true,
                         hung_up: false,
+                        told: 0,
                     },
                 );
             }
@@ -1211,6 +1216,7 @@ fn ctl(set: &Arc<Set>, op: c_int, fd: c_int, held: Held, ev: EpollEvent) -> Resu
                         data: ev.data,
                         armed: true,
                         hung_up: false,
+                        told: 0,
                     },
                 );
                 st.arm(port, id, true).inspect_err(|_| {
@@ -1232,6 +1238,7 @@ fn ctl(set: &Arc<Set>, op: c_int, fd: c_int, held: Held, ev: EpollEvent) -> Resu
                     r.data = ev.data;
                     r.armed = true;
                     r.hung_up = false;
+                    r.told = 0;
                 }
                 st.arm(port, id, true)
             }
