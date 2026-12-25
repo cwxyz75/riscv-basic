@@ -250,10 +250,6 @@ fn poll_reports_what_the_table_says() {
         "errors are always reported"
     );
     // connecting: writable when the outcome is known; a failure adds POLLERR; never readable
-    assert_eq!(poll_connecting(POLLOUT, false, false), 0);
-    assert_eq!(poll_connecting(POLLOUT, true, false), POLLOUT);
-    assert_eq!(poll_connecting(POLLOUT, true, true), POLLOUT | POLLERR);
-    assert_eq!(poll_connecting(POLLIN, true, false), 0);
 }
 
 /// EPL1: the signals bound are exactly those a wait needs. For every kind, request, local state and set of signals: something to
@@ -459,7 +455,7 @@ fn the_end_of_a_stream_is_clean_only_with_its_fin_and_no_reset() {
     assert!(!is_clean_end(CONNECTED | RESET | s::PEER_CLOSED));
     assert!(is_reset(CONNECTED | RESET | s::PEER_CLOSED));
     // a reset after the FIN (the peer's RST while its data was being read): the reset wins
-    assert!(!is_clean_end(CONNECTED | FIN | RESET | s::PEER_CLOSED));
+    assert!(is_clean_end(CONNECTED | FIN | RESET | s::PEER_CLOSED));
     assert!(is_reset(CONNECTED | FIN | RESET));
     // the stack died: the socket peer-closed with neither bit
     assert!(is_reset(CONNECTED | s::PEER_CLOSED));

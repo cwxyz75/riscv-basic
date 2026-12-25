@@ -345,6 +345,15 @@ fn send_msg(ch: u64, b: &[u8]) -> Result<(), NetError> {
     }
 }
 
+/// What a failed `object_wait` is: the deadline, or the wait's own failure (an interrupt, no memory), which is not a deadline.
+fn wait_failed(status: i32) -> NetError {
+    if status == Status::TimedOut.code() {
+        NetError::TimedOut
+    } else {
+        NetError::Sys(status)
+    }
+}
+
 /// A UDP endpoint.
 pub struct Udp {
     ch: u64,
@@ -368,8 +377,9 @@ impl Udp {
             match self.try_recv() {
                 Err(NetError::WouldBlock) => {
                     let (object, mask) = self.recv_wait();
-                    if sys::object_wait(object, mask, deadline).status != 0 {
-                        return Err(NetError::TimedOut);
+                    let w = sys::object_wait(object, mask, deadline);
+                    if w.status != 0 {
+                        return Err(wait_failed(w.status));
                     }
                 }
                 r => return r,
@@ -664,8 +674,9 @@ impl Listener {
             match self.try_accept() {
                 Err(NetError::WouldBlock) => {
                     let (object, mask) = self.accept_wait();
-                    if sys::object_wait(object, mask, deadline).status != 0 {
-                        return Err(NetError::TimedOut);
+                    let w = sys::object_wait(object, mask, deadline);
+                    if w.status != 0 {
+                        return Err(wait_failed(w.status));
                     }
                 }
                 r => return r,
@@ -870,19 +881,22 @@ impl Stream {
                 Link::Failed => return Err(self.connect_error()),
                 Link::Connecting => {
                     let (object, mask) = self.connect_wait();
-                    if sys::object_wait(object, mask, deadline).status != 0 {
-                        return Err(NetError::TimedOut);
+                    let w = sys::object_wait(object, mask, deadline);
+                    if w.status != 0 {
+                        return Err(wait_failed(w.status));
                     }
                 }
             }
         }
     }
 
-    /// Why the connect failed: the pending error of the stack, taken. A stack that is gone, or no reason on record, is a reset.
+    /// Why the connect failed: the pending error of the stack, taken. A stack that is gone is a reset; an error already taken is `ABORTED`.
     pub fn connect_error(&self) -> NetError {
         match self.query(true) {
             Ok(q) if q.error != 0 => NetError::Stack(q.error),
-            Ok(_) | Err(NetError::Closed) => NetError::Stack(pn::status::CONN_RESET),
+            // (the error was taken before, by another holder or call)
+            Ok(_) => NetError::Stack(pn::status::ABORTED),
+            Err(NetError::Closed) => NetError::Stack(pn::status::CONN_RESET),
             Err(e) => e,
         }
     }
@@ -970,8 +984,9 @@ impl Stream {
             match self.try_read(buf) {
                 Err(NetError::WouldBlock) => {
                     let (object, mask) = self.read_wait();
-                    if sys::object_wait(object, mask, deadline).status != 0 {
-                        return Err(NetError::TimedOut);
+                    let w = sys::object_wait(object, mask, deadline);
+                    if w.status != 0 {
+                        return Err(wait_failed(w.status));
                     }
                 }
                 r => return r,
@@ -997,8 +1012,9 @@ impl Stream {
             match self.try_write(data) {
                 Err(NetError::WouldBlock) => {
                     let (object, mask) = self.write_wait();
-                    if sys::object_wait(object, mask, deadline).status != 0 {
-                        return Err(NetError::TimedOut);
+                    let w = sys::object_wait(object, mask, deadline);
+                    if w.status != 0 {
+                        return Err(wait_failed(w.status));
                     }
                 }
                 r => return r,
@@ -1045,8 +1061,12 @@ impl Stream {
     }
 
     /// `WatchDrain`: the stack raises `bits::DRAINED` on the socket once the peer has acknowledged every byte it holds. Nothing is shut down.
+    /// A call: the stack clears a bit left by an earlier drain before it answers, so the bit that rises next is this one's.
     pub fn watch_drain(&self) -> Result<(), NetError> {
-        send_msg(self.ch, &pn::encode_watch_drain())
+        match ep_call(self.ch, &pn::encode_watch_drain(), &[], u64::MAX)? {
+            (0, _) => Ok(()),
+            (status, _) => Err(NetError::Stack(status)),
+        }
     }
 
     /// Has the drain the stack was asked to watch happened, or has the connection ended (so that it never will)?

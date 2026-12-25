@@ -27,6 +27,7 @@ pub mod errno {
     pub const ENETDOWN: i32 = 100;
     pub const ENETUNREACH: i32 = 101;
     pub const ECONNRESET: i32 = 104;
+    pub const ECONNABORTED: i32 = 103;
     pub const ENOBUFS: i32 = 105;
     pub const EISCONN: i32 = 106;
     pub const ENOTCONN: i32 = 107;
@@ -58,6 +59,7 @@ pub fn errno_of_status(s: i32) -> i32 {
         15 => EHOSTUNREACH, // HostUnreachable
         16 => EINVAL,       // BadHandle: a library bug
         17 => ENOBUFS,      // NoMemory: an allocation of the stack failed
+        18 => ECONNABORTED, // Aborted: the failure was already reported
         -109 => ENETDOWN,   // the registry's UNAVAILABLE: the stack is gone
         _ => EINVAL,
     }
@@ -282,18 +284,6 @@ pub fn poll_stream(want: i16, readable: bool, writable: bool, failed: bool) -> i
     }
     if failed {
         r |= POLLERR | POLLHUP;
-    }
-    r & (want | POLLERR | POLLHUP)
-}
-
-/// A connecting stream: writable (and `POLLERR` if it failed) once the outcome is known; never readable before.
-pub fn poll_connecting(want: i16, outcome_known: bool, failed: bool) -> i16 {
-    let mut r = 0;
-    if outcome_known {
-        r |= POLLOUT;
-    }
-    if failed {
-        r |= POLLERR;
     }
     r & (want | POLLERR | POLLHUP)
 }

@@ -1588,11 +1588,18 @@ impl Netd {
             }
             EpRequest::WatchDrain => {
                 close_all(hs);
+                let mut sock = None;
                 if let Some(Conn::Stream(st)) = self.core.conn_mut(key) {
+                    sock = st.sock;
                     if st.phase == Phase::Established {
                         st.watch_drain = true;
                     }
                 }
+                // (a bit left by an earlier drain, for another holder's close, is cleared before the answer: the next one to rise is this call's)
+                if let Some(sock) = sock {
+                    let _ = sys::object_signal_peer(sock, pn::bits::DRAINED, 0);
+                }
+                self.ep_reply(rq, pn::status::OK, &[]);
                 // (a stream that has nothing to send is drained now: the pass looks, and raises the bit)
                 self.ready_stream(key);
             }
@@ -2641,7 +2648,7 @@ impl Netd {
         let watching = matches!(self.core.conn(key), Some(Conn::Stream(st)) if st.watch_drain);
         if watching
             && sys::object_signals(sock).a1 as u32 & signals::READABLE == 0
-            && self.net.tcp_info(id).is_some_and(|i| i.unacked == 0)
+            && self.net.tcp_info(id).is_none_or(|i| i.unacked == 0)
         {
             if let Some(Conn::Stream(st)) = self.core.conn_mut(key) {
                 st.watch_drain = false;

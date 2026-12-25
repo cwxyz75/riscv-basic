@@ -64,6 +64,8 @@ pub mod status {
     /// The stack's own heap cannot grow by what the request needs (the stack's job is out of memory): nothing was changed. Not a
     /// quota (`QUOTA`: an account at a limit of its own) and not the stream pool being full (`NO_BUFFERS`).
     pub const NO_MEMORY: i32 = 17;
+    /// The connection failed and its error was already taken (by another holder's `SO_ERROR`, or an earlier call): Linux's `ECONNABORTED`.
+    pub const ABORTED: i32 = 18;
 }
 
 pub mod kind {
@@ -618,10 +620,11 @@ pub mod bits {
             || (signals & abi::signals::PEER_CLOSED != 0 && signals & (FIN | RESET) == 0)
     }
 
-    /// Is the end of the byte stream a clean end-of-file: bit 2 is up and bit 3 is not? (The stack sets bit 2 before it shuts its end, so a reader
-    /// that sees the end sees the bit.)
+    /// Is the end of the byte stream a clean end-of-file: bit 2 is up? (The stack sets bit 2 only when every byte before the peer's FIN is in the
+    /// socket, and before it shuts its end, so a reader that sees the end sees the bit. A reset that follows does not take the bytes back: as on Linux,
+    /// the reader gets them and then the end; the reset is what a write, poll and `SO_ERROR` say.)
     pub fn is_clean_end(signals: u32) -> bool {
-        signals & FIN != 0 && signals & RESET == 0
+        signals & FIN != 0
     }
 }
 
