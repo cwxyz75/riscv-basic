@@ -456,9 +456,11 @@ fn deliver(cx: &Ctx, ans: &mut Answer, sync: bool) {
 /// more, and the process's teardown ends the bindings of the handles it still holds).
 #[cold]
 #[inline(never)]
-fn finish_without_cx(ans: &mut Answer) {
+fn finish_without_cx(ans: &mut Answer, woken: bool) {
     drop(ans.take_gone());
-    ans.clear_threads(); // (`deliver` woke these: only the wakes the destructions collect next are made here)
+    if woken {
+        ans.clear_threads(); // (`deliver` woke these: only the wakes the destructions collect next are made here)
+    }
     let Some(reg) = super::registry() else { return };
     let mut dying = thread::dying_get();
     reg.release_owed_later(ans, &mut dying);
@@ -499,7 +501,7 @@ fn finish_full(ans: &mut Answer) {
             }
             super::call::call_end(cx);
         }
-        Err(_) => finish_without_cx(ans),
+        Err(_) => finish_without_cx(ans, true),
     }
     // (what the full path's call does after `syscall`, with no lock held: a vector's revoke and a device domain's destruction that the burial began are
     // completed by the device worker (IOMMU6, IOMMU7, ODV1), a dying VMO's pages and a pager's notice by the memory worker (OMM4); what is left here is the copy
@@ -2038,9 +2040,21 @@ fn end_without_cx(call: &ksys::Call) {
     {
         let _pin = klock::kdomain::pin();
         let mut v = View::new(shared, timers, &mut ans);
+        // (IPK5: this is reached only for a caller that is being killed or torn down (`CallCx::new_patient` retries for any other), which takes back a request the
+        // server has not read, as with a context: with no table to put the handles back in (it goes with the process) they are released, and the slots held for
+        // them are the table's teardown's)
+        ipc::call_interrupt(
+            &mut v,
+            None,
+            (call.end, call.id),
+            call.held(),
+            ipc::Unread::End,
+            &mut kmem::lazy_jobs(),
+        );
         ipc::call_end(&mut v, call.end, call.id, &mut kmem::lazy_jobs());
     }
-    finish_without_cx(&mut ans);
+    // (not woken yet: the withdraw's signal edges are made with the destructions' wakes)
+    finish_without_cx(&mut ans, false);
     give_answer(ans);
 }
 

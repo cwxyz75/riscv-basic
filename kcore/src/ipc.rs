@@ -3100,7 +3100,8 @@ pub enum Unread {
 /// it again and replies to the parked call. So whichever of the two takes the lock first decides, and a call is withdrawn or read, never both.
 ///
 /// A withdrawn request's entries go back into `table` (the caller's, its lock held by the caller), each into the slot held for it (`held`, in the order of the
-/// request's handles: [`HandleTable::restore_held`]); an entry that cannot go back (a slot freed meanwhile: not reached) is released with the full path's references.
+/// request's handles: [`HandleTable::restore_held`]); with **no table** (`None`: a killed caller that has no memory for the call's section, whose table goes with its
+/// process) the entries are released instead, and the held slots are left to the table's teardown; an entry that cannot go back (a slot freed meanwhile: not reached) is released with the full path's references.
 /// No scan: the record is looked up by id, the request by its serial.
 ///
 /// **`Unread::End`** (a deadline or a kill; the call is over, not parked): the same decision, with two differences. A request that was read answers
@@ -3109,7 +3110,7 @@ pub enum Unread {
 /// slots, would lose them all, so it is delivered instead. A parked call whose request a failed read put back unread, with no handles, is withdrawn like any other.
 pub fn call_interrupt(
     v: &mut View<'_, KObj>,
-    table: &mut HandleTable,
+    table: Option<&mut HandleTable>,
     (end, id): (ObjId, u64),
     held: &[Handle],
     unread: Unread,
@@ -3147,11 +3148,16 @@ pub fn call_interrupt(
 
 /// A withdrawn request's handles back in their held slots (the message's bytes are freed here, with no lock held). A frame of its own (KT13).
 #[inline(never)]
-fn withdrawn_back(v: &mut View<'_, KObj>, table: &mut HandleTable, held: &[Handle], m: Message) {
+fn withdrawn_back(
+    v: &mut View<'_, KObj>,
+    mut table: Option<&mut HandleTable>,
+    held: &[Handle],
+    m: Message,
+) {
     let mut entries = m.handles.iter();
     for &h in held {
         let Some(&e) = entries.next() else { break };
-        if !table.restore_held(h, e) {
+        if !table.as_mut().is_some_and(|t| t.restore_held(h, e)) {
             v.answer().push_release(e.obj);
         }
     }

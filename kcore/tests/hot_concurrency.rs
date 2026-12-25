@@ -944,7 +944,7 @@ fn reply_race_model(interrupt: bool) {
             if interrupt {
                 kcore::ipc::call_interrupt(
                     v,
-                    &mut itable,
+                    Some(&mut itable),
                     (end, id),
                     &[],
                     kcore::ipc::Unread::Park,
@@ -954,7 +954,7 @@ fn reply_race_model(interrupt: bool) {
                 // (a timeout ends the call, IPK5: it takes the request back if the server has not read it (it has: it never does here), and the call's end follows)
                 let fate = kcore::ipc::call_interrupt(
                     v,
-                    &mut itable,
+                    Some(&mut itable),
                     (end, id),
                     &[],
                     kcore::ipc::Unread::End,
@@ -1062,7 +1062,7 @@ fn withdraw_model(held: bool, unread: kcore::ipc::Unread) {
     let hh = held_handles.clone();
     let interrupter = thread::spawn(move || {
         let fate = hot_run(&s1, |v, jobs| {
-            kcore::ipc::call_interrupt(v, &mut ctable, (end, id), &hh, unread, jobs)
+            kcore::ipc::call_interrupt(v, Some(&mut ctable), (end, id), &hh, unread, jobs)
         });
         (fate, ctable)
     });
