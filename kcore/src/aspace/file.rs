@@ -462,6 +462,9 @@ impl Vmos {
         self.file_check(id)?;
         // (STR24: a cut is one thing for every file: one a pager made and any VMO a File was made from)
         let pager = self.is_filed(id);
+        // (DSC4: SHRINK and GROW refuse a content size that goes down or up. A growth zeroes from the old end, over pages a mapping may have written, and a cut of a file's VMO drops pages:
+        // each changes bytes a VMO sealed against writes keeps)
+        self.content_seal_check(id, bytes, pager)?;
         // (STR3: a cut's drop of pages is under way: the length does not move, up or down, until it ends, or a growth would show pages the cut has still to drop, or a later slice
         // would drop pages the growth wrote. The caller waits for the hold's end as for any hold of the VMO)
         if pager && self.vmo(id).is_some_and(|v| v.holder.range) {
@@ -841,9 +844,8 @@ impl Vmos {
         (off, len): (Option<u64>, usize),
         at: &mut FileAt,
     ) -> Result<(u64, usize, u64), VmoError> {
-        let (cap, _) = self.file_check(id)?;
-        let content = self.file_content(id).ok_or(VmoError::Gone)?.0;
-        let off = off.unwrap_or(content);
+        // (DSC4: the seals are looked at in the section that writes: WRITE refuses every write, GROW one that would move the content size up. The apply looks again, `write_range`)
+        let (cap, content, off) = self.write_gate(id, off, len)?;
         if at.anchor != off {
             // (an append whose end moved since the last section, or the first section: the plans of the old place are of no use)
             at.restart(off);
@@ -1196,10 +1198,50 @@ impl Vmos {
         Ok((old, f.limit))
     }
 
+    /// `set_content_size_step`'s look at the seals (DSC4): a content size that goes down is `SHRINK`'s (and, for a file's VMO, whose cut drops pages, `WRITE`'s), one that goes up `GROW`'s and `WRITE`'s (it zeroes from the old end).
+    #[inline(never)]
+    fn content_seal_check(&self, id: u64, bytes: u64, pager: bool) -> Result<(), VmoError> {
+        if let (Some(v), Some((old, _))) = (self.vmo(id), self.file_content(id)) {
+            if bytes < old {
+                Self::sealed_by(v, abi::vmo_seals::SHRINK)?;
+                if pager {
+                    Self::sealed_by(v, abi::vmo_seals::WRITE)?;
+                }
+            } else if bytes > old {
+                Self::sealed_by(v, abi::vmo_seals::GROW)?;
+                Self::sealed_by(v, abi::vmo_seals::WRITE)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `write_prepare`'s gate: the file check, the content size, the offset (the end if none) and the seals (DSC4): `WRITE` refuses every write, `GROW` one that would move the content size up.
+    #[inline(never)]
+    fn write_gate(
+        &self,
+        id: u64,
+        off: Option<u64>,
+        len: usize,
+    ) -> Result<(u64, u64, u64), VmoError> {
+        let (cap, _) = self.file_check(id)?;
+        let content = self.file_content(id).ok_or(VmoError::Gone)?.0;
+        let off = off.unwrap_or(content);
+        if let Some(v) = self.vmo(id) {
+            Self::sealed_by(v, abi::vmo_seals::WRITE)?;
+            if len > 0 && off.saturating_add(len as u64) > content {
+                Self::sealed_by(v, abi::vmo_seals::GROW)?;
+            }
+        }
+        Ok((cap, content, off))
+    }
+
     /// The gate a stream's flags pass at its creation (`write`: the write gate, `file_check`; otherwise the read gate): nothing is made before it (STR18, review item 10).
     pub fn stream_gate(&self, id: u64, write: bool) -> Result<(), VmoError> {
         if write {
-            self.file_check(id).map(|_| ())
+            self.file_check(id)?;
+            // (DSC4: a stream that could write is not made over a VMO sealed against writes, as one is not made over a read-only child)
+            self.vmo(id)
+                .map_or(Ok(()), |v| Self::sealed_by(v, abi::vmo_seals::WRITE))
         } else {
             self.read_gate(id).map(|_| ())
         }

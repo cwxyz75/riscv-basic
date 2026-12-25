@@ -214,6 +214,9 @@ os-models-futex-model:
 	# of the table, and the protocol over `kcore::starved`'s rules with no deadline on the wait (shuttle)
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-starved-count-first was not caught by swap_starved_loom (loom)' cargo test -p kcore --release --features fault-starved-count-first --test swap_starved_loom --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-starved-count-first was not caught by swap_starved_loom (shuttle)' cargo test -p kcore --release --features fault-starved-count-first --test swap_starved_loom --target-dir target/neg-shuttle
+	# DSC4 (OD428): a write seal that looks at the count of writable mappings in one hold and sets the seal in another (loom, shuttle)
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-seal-count-before-hold was not caught by seal_concurrency (loom)' cargo test -p kcore --release --features fault-seal-count-before-hold --test seal_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-seal-count-before-hold was not caught by seal_concurrency (shuttle)' cargo test -p kcore --release --features fault-seal-count-before-hold --test seal_concurrency --target-dir target/neg-shuttle
 
 # The read request's models (AVR2, AVR6), a CI job of its own (`models (aread)`) since the io-vmo-async epic's gate: they were controls of `models (futex, attention and model)`,
 # which the epic's 37 added controls took past its 10 minutes (TESTING.md, Budgets). The starved state of a swap read (loom, shuttle), the read request's state word (loom),
@@ -530,7 +533,7 @@ os-models-objects-sweep:
 	@scripts/neg_control.sh 'fault-attach-no-live-check was not caught by iodomain_calls' cargo test -p ksys --features fault-attach-no-live-check --test iodomain_calls --target-dir target/neg-collect
 	@scripts/neg_control.sh 'fault-grant-keeps-handle was not caught by iodomain_calls' cargo test -p ksys --features fault-grant-keeps-handle --test iodomain_calls --target-dir target/neg-collect -- between_a_grants_object
 	# (the loom runs of the pager's events, the swap read's starved state and the read request, moved here from `os-models-loom-waits` on 2026-12-18: that job ran 9 m 25 s on the runner, three more test binaries to build)
-	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test pager_events_loom --test grant_loom --test trap_concurrency --test swap_starved_loom --test aread_loom --target-dir target/loom
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test pager_events_loom --test grant_loom --test trap_concurrency --test swap_starved_loom --test aread_loom --test seal_concurrency --target-dir target/loom
 
 # LGS1 (OD340): the job ledger's counters and per-hart stock, a CI job of its own (`models (ledger)`: every other models job is near its 10
 # minutes). The model against today's ledger runs with the host tests; here its two host controls (a refusal that does not drain, a report that forgets the stock); the
@@ -753,7 +756,7 @@ os-models-shuttle-runs-hot:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test vmofamily_concurrency --test vmofam_locks_concurrency --test cow_sync_concurrency --target-dir target/shuttle
 	# OMM1: a pager's waiters under its lock (`pager_waitlist`: a page's waiters, a supply, a cancel and flushers; one write per page, no lost wake) and the
 	# dead-pager scan of the memory worker (`dead_pager_scan`: every pager whose reader died is found once)
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test pager_waitlist --test pager_events_loom --test grant_loom --test trap_concurrency --test fence_model --test fence_chain --test dead_pager_scan --test pager_writeback_concurrency --test reclaim_concurrency --test swap_concurrency --test swap_starved_loom --test aread_loom --test holders_loom --target-dir target/shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test pager_waitlist --test pager_events_loom --test grant_loom --test trap_concurrency --test fence_model --test fence_chain --test dead_pager_scan --test pager_writeback_concurrency --test reclaim_concurrency --test swap_concurrency --test swap_starved_loom --test aread_loom --test holders_loom --test seal_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test park_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test iodomain_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test iodomain_vectors_concurrency --target-dir target/shuttle

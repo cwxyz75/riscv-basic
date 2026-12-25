@@ -10202,23 +10202,6 @@ fn a_job_under_the_policy_cannot_run_what_it_wrote() -> Outcome {
         sys::process_map_anywhere(p, fresh, 0, 0x4000, PF_R | PF_X),
         "map X of a VMO nobody under the policy wrote",
     )?;
-    // a seal reaches the job's space through the ledger's policy (T384): a PRIVATE child mapped writable in the job, then sealed
-    let sc_src = vmo(4)?;
-    let sc = ok(
-        sys::vmo_create_child(sc_src, 0, 0x4000, 0, rt::abi::child_flags::PRIVATE),
-        "a PRIVATE child",
-    )?
-    .a1 as u64;
-    ok(
-        sys::process_map_anywhere(p, sc, 0, 0x4000, PF_R | PF_W),
-        "map it writable in the job",
-    )?;
-    ok(
-        sys::vmo_seal(sc),
-        "vmo_seal with a mapping in a space under the policy",
-    )?;
-    sys::handle_close(sc);
-    sys::handle_close(sc_src);
     end_policy_child(p)?;
     for h in [v, w, fresh, old, src, src_ro, kid, mine, p, j] {
         sys::handle_close(h);
@@ -10226,104 +10209,341 @@ fn a_job_under_the_policy_cannot_run_what_it_wrote() -> Outcome {
     Ok(())
 }
 
-/// DL3: `vmo_seal` makes a PRIVATE child read-only for good and charges it only the frames it owns (OD192's whole-size charge goes back, less what is held).
-fn a_sealed_child_is_charged_what_it_owns() -> Outcome {
-    let root = root_job()?;
-    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
-    let src = ok(sys::vmo_create_in(4, j), "the source, in its own job")?.a1 as u64;
+/// One stream write of `data` at the seek offset of stream `s` (the call's result).
+fn seal_stream_put(s: u64, data: &[u8]) -> rt::Ret {
+    let iov = [data.as_ptr() as u64, data.len() as u64];
+    let args = [
+        rt::abi::stream::ARGS_V1,
+        iov.as_ptr() as u64,
+        1,
+        rt::abi::stream::AT_SEEK,
+    ];
+    sys::stream_writev(s, args.as_ptr(), 32)
+}
+
+/// DSC4 (OD428): `WRITE` is refused with BAD_STATE while a writable mapping of the VMO lives (Linux's EBUSY), and changes nothing; once it is unmapped the seal is made, and no writable mapping is
+/// made after it, whatever the handle's rights.
+fn a_write_seal_is_refused_while_a_writable_mapping_lives() -> Outcome {
+    use rt::abi::vmo_seals as seal;
     let me = me()?;
-    let before = job_use(j, R::Pages)?.0;
-    let child = ok(
-        sys::vmo_create_child(src, 0, 0x4000, j, rt::abi::child_flags::PRIVATE),
-        "a PRIVATE child",
-    )?
-    .a1 as u64;
-    ensure_eq!(
-        job_use(j, R::Pages)?.0,
-        before + 4,
-        "charged its whole size (OD192)"
-    );
+    let v = vmo(4)?;
     let at = next_fixed(0x4000)?;
     ok(
-        sys::process_map(me, child, at, 0, 0x4000, PF_R | PF_W),
-        "map it writable",
+        sys::process_map(me, v, at, 0, 0x4000, PF_R | PF_W),
+        "map writable",
     )?;
-    // SAFETY: `at` is a 4-page writable mapping of the child, mapped above
-    unsafe {
-        (at as *mut u8).write_volatile(1);
-        ((at + 4096) as *mut u8).write_volatile(2);
-    }
     ensure_eq!(
-        job_use(j, R::Pages)?.0,
-        before + 4,
-        "a write is paid for already"
+        st(sys::vmo_seal(v, seal::WRITE)),
+        Some(S::BadState),
+        "a writable mapping lives"
     );
-    ok(sys::vmo_seal(child), "vmo_seal")?;
-    ensure_eq!(
-        job_use(j, R::Pages)?.0,
-        before + 2,
-        "sealed: the two frames it owns, and not the two it never touched"
-    );
-    ensure_eq!(st(sys::vmo_seal(child)), Some(S::BadState), "a second seal");
-    // its writable mapping is read-only now: a store is refused (the mapping reads, and the ceiling cannot be raised)
-    ensure_eq!(
-        st(sys::process_protect(me, at, 0x4000, PF_R | PF_W)),
-        Some(S::AccessDenied),
-        "a sealed mapping cannot be made writable"
-    );
-    // SAFETY: `at` is mapped readable
-    let (x, y) = unsafe {
-        (
-            (at as *const u8).read_volatile(),
-            ((at + 4096) as *const u8).read_volatile(),
-        )
-    };
-    ensure_eq!((x, y), (1, 2), "it still reads what it held");
-    let w = [9u8];
-    ensure_eq!(
-        st(sys::vmo_write(child, 0, w.as_ptr(), 1)),
-        Some(S::AccessDenied),
-        "no write reaches it"
-    );
+    ok(
+        sys::vmo_write(v, 0, [1u8].as_ptr(), 1),
+        "the refusal changed nothing: the VMO is still written by its handle",
+    )?;
+    ok(
+        sys::vmo_seal(v, seal::SHRINK | seal::GROW),
+        "the seals that are not about bytes",
+    )?;
+    // SAFETY: `at` is a 4-page writable mapping of the VMO, made above
+    unsafe { (at as *mut u8).write_volatile(5) };
+    ok(sys::process_unmap(me, at), "unmap the writable mapping")?;
+    ok(sys::vmo_seal(v, seal::WRITE), "seal it against writes")?;
     ensure_eq!(
         st(sys::process_map(
             me,
-            child,
+            v,
             next_fixed(0x4000)?,
             0,
             0x4000,
             PF_R | PF_W
         )),
         Some(S::AccessDenied),
-        "no new writable mapping"
+        "no new writable mapping, though the handle has WRITE"
+    );
+    let ro = map_anywhere(me, v, 0x4000, PF_R, "a read-only mapping")?;
+    // SAFETY: `ro` is a readable mapping of the VMO
+    ensure_eq!(
+        unsafe { (ro as *const u8).read_volatile() },
+        5,
+        "it reads what the writable mapping stored before the seal"
+    );
+    unmap_here(ro);
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// DSC4: a sealed VMO refuses every other way its bytes could change: a stream write (and a stream made to write), `vmo_write`, `vmo_commit`, `vmo_decommit`, while `SHRINK` and `GROW` are about the size
+/// alone (`vmo_set_size`, `vmo_set_content_size`, and a stream write that grows the content).
+fn a_sealed_vmo_refuses_a_stream_write_and_a_decommit() -> Outcome {
+    use rt::abi::vmo_seals as seal;
+    let flags = rt::abi::vmo_flags::RESIZABLE;
+    let v = ok(sys::vmo_create_flags(4, 0, flags), "a resizable VMO")?.a1 as u64;
+    let s = ok(
+        sys::stream_create(v, rt::abi::stream::READ | rt::abi::stream::WRITE, 0, 0),
+        "a stream made before the seal",
+    )?
+    .a1 as u64;
+    ok(
+        sys::vmo_write(v, 0, [7u8; 8].as_ptr(), 8),
+        "fill the first bytes",
+    )?;
+    ok(sys::vmo_set_content_size(v, 8), "content size 8")?;
+    ensure_eq!(
+        st(seal_stream_put(s, &[1, 2, 3, 4])),
+        Some(S::Ok),
+        "a stream write before the seal"
+    );
+    ok(sys::vmo_seal(v, seal::WRITE), "seal against writes")?;
+    ensure_eq!(
+        st(seal_stream_put(s, &[9, 9, 9, 9])),
+        Some(S::AccessDenied),
+        "a stream write of a sealed VMO"
     );
     ensure_eq!(
-        st(sys::vmo_seal(src)),
-        Some(S::NotSupported),
-        "the source is no child"
+        st(sys::vmo_decommit(v, 0, 4096)),
+        Some(S::AccessDenied),
+        "a decommit counts as a write"
     );
     ensure_eq!(
-        st(sys::vmo_seal(0x7777)),
+        st(sys::vmo_commit(v, 4096, 4096)),
+        Some(S::AccessDenied),
+        "so does a commit"
+    );
+    ensure_eq!(
+        st(sys::vmo_write(v, 0, [9u8].as_ptr(), 1)),
+        Some(S::AccessDenied),
+        "and a vmo_write"
+    );
+    ensure_eq!(
+        st(sys::stream_create(v, rt::abi::stream::WRITE, 0, 0)),
+        Some(S::AccessDenied),
+        "a stream to write is not made"
+    );
+    let mut got = [0u8; 8];
+    ok(
+        sys::vmo_read(v, 0, got.as_mut_ptr(), 8),
+        "read what is left",
+    )?;
+    ensure_eq!(
+        got,
+        [1, 2, 3, 4, 7, 7, 7, 7],
+        "the bytes are what they were at the seal"
+    );
+    // WRITE does not stop a resize, as on Linux
+    ok(
+        sys::vmo_set_size(v, 2 * 4096),
+        "the write seal leaves a resize",
+    )?;
+    ok(sys::vmo_seal(v, seal::SHRINK), "SHRINK")?;
+    ensure_eq!(
+        st(sys::vmo_set_size(v, 4096)),
+        Some(S::AccessDenied),
+        "no shrink"
+    );
+    ensure_eq!(
+        st(sys::vmo_set_content_size(v, 4)),
+        Some(S::AccessDenied),
+        "no smaller content size"
+    );
+    ok(sys::vmo_seal(v, seal::GROW), "GROW")?;
+    ensure_eq!(
+        st(sys::vmo_set_size(v, 3 * 4096)),
+        Some(S::AccessDenied),
+        "no growth"
+    );
+    ensure_eq!(
+        st(sys::vmo_set_content_size(v, 100)),
+        Some(S::AccessDenied),
+        "no larger content size"
+    );
+    ok(
+        sys::vmo_set_size(v, 2 * 4096),
+        "the size it has is no change",
+    )?;
+    // GROW alone refuses a write that would move the content size, and shrinking is still allowed
+    let g = ok(sys::vmo_create_flags(4, 0, flags), "a second VMO")?.a1 as u64;
+    let gs = ok(
+        sys::stream_create(g, rt::abi::stream::READ | rt::abi::stream::WRITE, 0, 0),
+        "its stream",
+    )?
+    .a1 as u64;
+    ok(sys::vmo_set_content_size(g, 4), "content size 4")?;
+    ok(sys::vmo_seal(g, seal::GROW), "GROW only")?;
+    ensure_eq!(
+        st(seal_stream_put(gs, &[1u8; 8])),
+        Some(S::AccessDenied),
+        "a stream write that would grow the content"
+    );
+    ok(
+        sys::vmo_set_size(g, 4096),
+        "a shrink is not what GROW refuses",
+    )?;
+    for h in [gs, g, s, v] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// DSC4: seals add up and never come off; with SEAL set every further call is ACCESS_DENIED; and each way the call can be refused (the order of SYSCALLS.md).
+fn seals_never_come_off() -> Outcome {
+    use rt::abi::vmo_seals as seal;
+    let v = vmo(2)?;
+    ensure_eq!(
+        st(sys::vmo_seal(v, seal::ALL + 1)),
+        Some(S::InvalidArgs),
+        "a bit past the four"
+    );
+    ensure_eq!(
+        st(sys::vmo_seal(v, u64::MAX)),
+        Some(S::InvalidArgs),
+        "all the bits"
+    );
+    ensure_eq!(
+        st(sys::vmo_seal(0x7777, seal::WRITE)),
         Some(S::BadHandle),
         "no such handle"
     );
     let ev = ok(sys::event_create(), "event_create")?.a1 as u64;
     ensure_eq!(
-        st(sys::vmo_seal(ev)),
+        st(sys::vmo_seal(ev, seal::WRITE)),
         Some(S::WrongType),
         "an event is no VMO"
     );
     sys::handle_close(ev);
-    let reader = weaker(child, Rights::READ.0 | Rights::DUPLICATE.0)?;
+    let reader = weaker(v, Rights::READ.0 | Rights::DUPLICATE.0 | Rights::INSPECT.0)?;
     ensure_eq!(
-        st(sys::vmo_seal(reader)),
+        st(sys::vmo_seal(reader, seal::WRITE)),
         Some(S::AccessDenied),
         "sealing needs WRITE"
     );
-    sys::handle_close(reader);
-    ok(sys::process_unmap(me, at), "unmap")?;
-    sys::handle_close(child);
-    sys::handle_close(src);
+    let seals_of = |h: u64| -> Result<u64, Detail> { Ok(stream_tests::vmo_info(h)?.flags >> 32) };
+    ensure_eq!(seals_of(v)?, 0, "no seals yet");
+    // the seals add up
+    ok(sys::vmo_seal(v, seal::SHRINK), "SHRINK")?;
+    ok(sys::vmo_seal(v, seal::GROW), "GROW")?;
+    ensure_eq!(seals_of(v)?, seal::SHRINK | seal::GROW, "they add up");
+    ok(sys::vmo_seal(v, 0), "no seals asked")?;
+    ensure_eq!(seals_of(v)?, seal::SHRINK | seal::GROW, "none came off");
+    // a seal is the VMO's: a handle that cannot write sees it too
+    ensure_eq!(
+        seals_of(reader)?,
+        seal::SHRINK | seal::GROW,
+        "the seals belong to the VMO, not to a handle"
+    );
+    // a pager's VMO is not an ordinary one
+    let (pager, ch, pv) = pager_vmo()?;
+    ensure_eq!(
+        st(sys::vmo_seal(pv, seal::WRITE)),
+        Some(S::NotSupported),
+        "a pager's VMO takes no seal"
+    );
+    for h in [pv, ch, pager] {
+        sys::handle_close(h);
+    }
+    // WRITE of a child needs a parent sealed against writes
+    let c = ok(
+        sys::vmo_create_child(v, 0, 8192, 0, rt::abi::child_flags::PRIVATE),
+        "a PRIVATE child",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        st(sys::vmo_seal(c, seal::WRITE)),
+        Some(S::BadState),
+        "its parent can still be written"
+    );
+    ok(sys::vmo_seal(v, seal::WRITE), "seal the parent")?;
+    ok(sys::vmo_seal(c, seal::WRITE), "now the child")?;
+    // the last one
+    ok(sys::vmo_seal(v, seal::SEAL), "SEAL")?;
+    for bits in [
+        0,
+        seal::SHRINK,
+        seal::GROW,
+        seal::WRITE,
+        seal::SEAL,
+        seal::ALL,
+    ] {
+        ensure_eq!(
+            st(sys::vmo_seal(v, bits)),
+            Some(S::AccessDenied),
+            "with SEAL set every further call is refused"
+        );
+    }
+    ensure_eq!(seals_of(v)?, seal::ALL, "and nothing came off");
+    for h in [c, reader, v] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// DSC4: a VMO used as the source of a `pager_supply` has its pages taken, which would turn sealed bytes into zeros: the supply is refused, and the bytes stay.
+fn a_sealed_vmo_is_refused_as_the_source_of_a_supply() -> Outcome {
+    let (pager, ch, pv) = pager_vmo()?;
+    let src = vmo(1)?;
+    ok(sys::vmo_write(src, 0, [7u8].as_ptr(), 1), "fill the source")?;
+    ok(
+        sys::vmo_seal(src, rt::abi::vmo_seals::WRITE),
+        "seal the source against writes",
+    )?;
+    ensure_eq!(
+        st(sys::pager_supply(pager, pv, 0, 4096, src, 0)),
+        Some(S::AccessDenied),
+        "a sealed source"
+    );
+    let mut b = [0u8; 1];
+    ok(sys::vmo_read(src, 0, b.as_mut_ptr(), 1), "read the source")?;
+    ensure_eq!(b[0], 7, "the source still holds its byte");
+    // (the control: an unsealed source is taken)
+    let free = vmo(1)?;
+    ok(sys::vmo_write(free, 0, [8u8].as_ptr(), 1), "fill another")?;
+    ok(
+        sys::pager_supply(pager, pv, 0, 4096, free, 0),
+        "an unsealed source is supplied",
+    )?;
+    for h in [free, src, pv, ch, pager] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// DSC4: a mapping made read-only before the seal has a ceiling that allows write (nothing walks the spaces to take it off), and a protect must not raise it.
+fn an_old_read_only_mapping_cannot_be_raised_after_the_seal() -> Outcome {
+    let me = me()?;
+    let v = vmo(2)?;
+    let at = map_anywhere(
+        me,
+        v,
+        0x2000,
+        PF_R,
+        "a read-only mapping, with a writable ceiling",
+    )?;
+    ok(
+        sys::process_protect(me, at, 0x2000, PF_R | PF_W),
+        "before the seal the ceiling allows it",
+    )?;
+    ok(
+        sys::process_protect(me, at, 0x2000, PF_R),
+        "and back to read-only",
+    )?;
+    ok(
+        sys::vmo_seal(v, rt::abi::vmo_seals::WRITE),
+        "seal it: no writable mapping lives",
+    )?;
+    ensure_eq!(
+        st(sys::process_protect(me, at, 0x2000, PF_R | PF_W)),
+        Some(S::AccessDenied),
+        "the old mapping is not raised"
+    );
+    ensure_eq!(
+        st(sys::process_protect(me, at + 0x1000, 0x1000, PF_R | PF_W)),
+        Some(S::AccessDenied),
+        "nor a part of it"
+    );
+    // SAFETY: `at` is a readable mapping
+    let _ = unsafe { (at as *const u8).read_volatile() };
+    unmap_here(at);
+    sys::handle_close(v);
     Ok(())
 }
 
@@ -73262,8 +73482,21 @@ pub fn app_main() -> i32 {
             a_job_under_the_policy_cannot_run_what_it_wrote,
         ),
         (
-            "a_sealed_child_is_charged_what_it_owns",
-            a_sealed_child_is_charged_what_it_owns,
+            "a_write_seal_is_refused_while_a_writable_mapping_lives",
+            a_write_seal_is_refused_while_a_writable_mapping_lives,
+        ),
+        (
+            "a_sealed_vmo_refuses_a_stream_write_and_a_decommit",
+            a_sealed_vmo_refuses_a_stream_write_and_a_decommit,
+        ),
+        ("seals_never_come_off", seals_never_come_off),
+        (
+            "a_sealed_vmo_is_refused_as_the_source_of_a_supply",
+            a_sealed_vmo_is_refused_as_the_source_of_a_supply,
+        ),
+        (
+            "an_old_read_only_mapping_cannot_be_raised_after_the_seal",
+            an_old_read_only_mapping_cannot_be_raised_after_the_seal,
         ),
         ("timer_fires_after_its_deadline", timer_fires_after_its_deadline),
         (

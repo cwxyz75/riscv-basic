@@ -870,10 +870,10 @@ pub mod sys {
     pub fn vmo_set_size(vmo: u64, bytes: u64) -> Ret {
         syscall(VMO_SET_SIZE, [vmo as usize, bytes as usize, 0, 0, 0, 0])
     }
-    /// Make the PRIVATE child `vmo` read-only for the rest of its life (needs WRITE; DL3): every write, commit, decommit and resize is refused, its writable mappings become
-    /// read-only, and it is charged only the frames it owns. NOT_SUPPORTED if it is not a PRIVATE child, BAD_STATE if it is sealed already.
-    pub fn vmo_seal(vmo: u64) -> Ret {
-        syscall(VMO_SEAL, [vmo as usize, 0, 0, 0, 0, 0])
+    /// Add the seals `seals` (`abi::vmo_seals`: SHRINK, GROW, WRITE, SEAL; DSC4) to the ordinary VMO `vmo`, for good (needs WRITE). They bind every holder. INVALID_ARGS for a bit past the four,
+    /// NOT_SUPPORTED for a pager's, device or DMA VMO, ACCESS_DENIED once SEAL is set, BAD_STATE for WRITE while a writable mapping lives or of a child whose parent can still be written.
+    pub fn vmo_seal(vmo: u64, seals: u64) -> Ret {
+        syscall(VMO_SEAL, [vmo as usize, seals as usize, 0, 0, 0, 0])
     }
     /// A copy-on-write child of `bytes` bytes of `vmo` from `offset`, charged to `job` (0: the caller's own): `flags` is `child_flags::SNAPSHOT` or `PRIVATE` (MM8). Returns the handle.
     pub fn vmo_create_child(vmo: u64, offset: u64, bytes: u64, job: u64, flags: u64) -> Ret {
