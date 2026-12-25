@@ -509,21 +509,6 @@ impl Core {
     pub fn tcp_queued(&self, l: ListenerId) -> usize {
         self.tcp.listeners.get(&l).map_or(0, |l| l.queue.len())
     }
-    /// Reset the connection that has waited the shortest time in listener `l`'s accept queue, if there is one (a step in the queue's map and the
-    /// reset's own): what the stack gives back when memory is gone and a post cannot be made, so that it can be made after it. Returns whether
-    /// one was reset. The connection's memory comes back with its `Released` event, as for any reset.
-    pub fn tcp_drop_newest_queued(&mut self, l: ListenerId) -> bool {
-        let Some(id) = self
-            .tcp
-            .listeners
-            .get(&l)
-            .and_then(|l| l.queue.last_key_value().map(|(_, &id)| id))
-        else {
-            return false;
-        };
-        self.tcp_abort(id);
-        true
-    }
     /// The connections of listener `l` in SYN-RECEIVED.
     pub fn tcp_half_open(&self, l: ListenerId) -> usize {
         self.tcp.listeners.get(&l).map_or(0, |l| l.half_open.len())

@@ -2326,45 +2326,6 @@ fn what_was_admitted_is_refunded_when_the_heap_cannot_build_what_it_paid_for() {
     n.b.core.tcp_check_indices().unwrap();
 }
 
-/// The stack gives back the newest queued connection when asked (memory is gone and a post cannot be made): the older ones keep their order,
-/// the connection is released like any reset, and an empty queue says so.
-#[test]
-fn the_newest_queued_connection_can_be_given_back_and_the_older_ones_keep_their_order() {
-    let mut n = Net::clean();
-    met(&mut n);
-    let l = n.b.core.tcp_listen_with(None, 80, 8, cfg()).unwrap();
-    assert!(!n.b.core.tcp_drop_newest_queued(l), "an empty queue");
-    let mut clients = vec![];
-    for _ in 0..3 {
-        let c = n.a.core.tcp_connect(IP_B, 80, None, cfg(), n.now).unwrap();
-        clients.push(c);
-        n.run_for(10 * MS);
-    }
-    n.run_for(100 * MS);
-    assert_eq!(n.b.core.tcp_queued(l), 3);
-    assert!(n.b.core.tcp_drop_newest_queued(l));
-    n.run_for(100 * MS);
-    assert_eq!(n.b.core.tcp_queued(l), 2);
-    assert_eq!(n.b.core.tcp_conn_count(), 2);
-    n.b.post(l, 7, cfg()).unwrap();
-    n.b.post(l, 8, cfg()).unwrap();
-    n.b.absorb();
-    let got = accepted(&n.b);
-    let ports: Vec<u16> = clients[..2]
-        .iter()
-        .map(|&c| n.a.core.tcp_info(c).unwrap().tuple.lport)
-        .collect();
-    assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [7, 8]);
-    assert_eq!(got.iter().map(|g| g.2).collect::<Vec<_>>(), ports);
-    assert!(
-        n.b.events
-            .iter()
-            .any(|e| matches!(e, TcpEvent::Released { .. })),
-        "released like any reset"
-    );
-    n.b.core.tcp_check_indices().unwrap();
-}
-
 /// SKT2: the bit on a listener's channel equals "the accept queue is not empty" after every step of a random run, and each arrival raises it (even when it
 /// is up). The run connects, takes connections (as `netd` does: look, then take), has clients reset connections while they wait, and lets time pass over a
 /// link that loses and reorders.

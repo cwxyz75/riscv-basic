@@ -186,6 +186,8 @@ struct StreamState {
     core: Option<ConnId>,
     sock: Option<u64>,
     account: AccountId,
+    /// Its record's charge was given back already (an accept whose caller was gone): closing it refunds nothing.
+    uncharged: bool,
     nodelay: bool,
     rd_bound: bool,
     rd_armed: bool,
@@ -221,6 +223,7 @@ impl StreamState {
             core: None,
             sock: None,
             account,
+            uncharged: false,
             nodelay: false,
             rd_bound: false,
             rd_armed: false,
@@ -1662,8 +1665,12 @@ impl Netd {
             // The caller has gone, or the answer was refused: nothing was matched. The halves the call carried are closed, the charges go back, and the
             // connection is at the head of the queue, as it was, with its bit up: the next `Accept` takes it.
             service::Delivered::CallerGone | service::Delivered::No => {
-                // (closing the stream's connection runs `stream_closed`, which gives the record's charge back; it holds no socket yet. Then the connection's own
-                // charges go back to the listener's account, which has the room: the stream's record was just given back)
+                // (the stream's record is refunded here, before the connection's charges go back to the listener's account, which needs that room; the close then
+                // refunds nothing)
+                self.refund(account, CONN_BYTES);
+                if let Some(Conn::Stream(st)) = self.core.conn_mut(skey) {
+                    st.uncharged = true;
+                }
                 self.core.close_conn(skey);
                 self.charged
                     .unaccepted(self.core.accounts(), &mut self.pressure, conn, moved);
@@ -1727,7 +1734,7 @@ impl Netd {
     fn stream_closed(&mut self, st: StreamState) {
         // What the stream cost goes back now, unless its connection outlives it (draining, or an orphan): the connection and its socket are
         // then still held, so the charge stays with the connection until it is released (`TcpEvent::Released`).
-        let mut cost = Some((st.account, CONN_BYTES));
+        let mut cost = (!st.uncharged).then_some((st.account, CONN_BYTES));
         if let Some(id) = st.core {
             if let Some(c) = self.charged.get_mut(id) {
                 c.held_over = CONN_BYTES;

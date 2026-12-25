@@ -656,7 +656,7 @@ impl Listener {
         let (smine, stheirs) = (pair.a1 as u64, pair.a2 as u64);
         let msg = pn::encode_accept(self.bufs.0, self.bufs.1);
         // (a call: the stack owns the two halves once it has read the request, and closes them if it takes no connection)
-        match ep_call(self.ch, &msg, &[ctheirs, stheirs], u64::MAX) {
+        match ep_call_with(self.ch, &msg, &[ctheirs, stheirs], u64::MAX, true) {
             Ok((0, body)) => match pn::decode_accept_reply(&body) {
                 Some(t) => Ok(Stream::accepted(cmine, smine, t)),
                 None => {
@@ -1012,6 +1012,17 @@ impl Drop for Stream {
 /// One call on an endpoint channel (`Connect`, `Query`): the request and its handles, and the answer `(status, body)`. On a failed send every handle is
 /// closed here, on a sent request the stack owns them. One call, once (OD421): nothing is sent again.
 fn ep_call(ch: u64, req: &[u8], send: &[u64], deadline: u64) -> Result<(i32, FVec<u8>), NetError> {
+    ep_call_with(ch, req, send, deadline, false)
+}
+
+/// `ep_call`, waiting again for a call a signal interrupted after the stack read it when `resume_kept` (the call is never given up with its answer unread).
+fn ep_call_with(
+    ch: u64,
+    req: &[u8],
+    send: &[u64],
+    deadline: u64,
+    resume_kept: bool,
+) -> Result<(i32, FVec<u8>), NetError> {
     let Some(mut rep) = FVec::try_with_capacity(64)
         .ok()
         .and_then(|mut v: FVec<u8>| {
@@ -1024,7 +1035,15 @@ fn ep_call(ch: u64, req: &[u8], send: &[u64], deadline: u64) -> Result<(i32, FVe
         }
         return Err(NetError::Sys(Status::NoMemory.code()));
     };
-    match rpc::call(ch, req, send, &mut rep, &mut [], deadline) {
+    let mut r = rpc::call(ch, req, send, &mut rep, &mut [], deadline);
+    if resume_kept {
+        // (an accept whose request the stack has read is not given up on a signal: the stack answers at once, and the connection it matched to the call is the
+        // caller's from the answer on, so the call is waited for again until it ends)
+        while let Err(rpc::CallError::Interrupted(id) | rpc::CallError::Kept(_, id)) = r {
+            r = rpc::resume(ch, id, &mut rep, &mut [], deadline);
+        }
+    }
+    match r {
         Ok((len, _)) => {
             let Some((status, body)) = pn::decode_ep_reply(&rep[..len]) else {
                 return Err(NetError::Garbled);

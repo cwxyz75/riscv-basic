@@ -369,7 +369,7 @@ pub mod netd_stat {
     pub const WAKES: u16 = 1000;
     /// The passes that found a timer due (a TCP or ARP timer of the core, or the end of a drain).
     pub const TIMER_WAKES: u16 = 1001;
-    /// Connections looked at: each stream pumped, each posted accept weighed, each connection the core ran a timer for or asked for segments.
+    /// Connections looked at: each stream pumped, each connection the core ran a timer for or asked for segments.
     pub const CONN_WORK: u16 = 1002;
     /// Gauges of the stream pool (NLIM2): its size `P`, what is charged to it now, whether pressure is on (0 or 1), the most orphans and
     /// TIME-WAIT records kept, and the largest receive buffer any connection has had.
