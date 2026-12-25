@@ -1646,6 +1646,12 @@ impl Netd {
         };
         let _ = sys::object_signal_peer(sock, 0, pn::bits::CONNECTED);
         let body = pn::encode_accept_reply(local, remote);
+        // the bit comes down before the answer when this takes the last one: a caller that sees the answer and looks at the bit finds it down (a bit lowered after
+        // the answer would be seen up by the caller's next look, which would make a pair for nothing and wait for a rise that has already been). A caller that is gone
+        // puts it back up below.
+        if self.net.tcp_queued(lid) == 1 {
+            self.settle_bit_to(key, 0);
+        }
         // The answer is written now, not kept back with the pass's other replies: whether the call was still there to hear it decides whether the connection is
         // the caller's or still the queue's, and no data is moved into the carried socket before this is known (OD442 (5)).
         match self

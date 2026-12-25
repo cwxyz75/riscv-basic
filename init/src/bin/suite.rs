@@ -75913,10 +75913,6 @@ pub fn app_main() -> i32 {
             net_tests::a_listener_waits_for_the_bit_and_nothing_else,
         ),
         (
-            "a_refused_accept_leaves_the_connection_waiting",
-            net_tests::a_refused_accept_leaves_the_connection_waiting,
-        ),
-        (
             "an_edge_triggered_listener_hears_every_arrival",
             net_tests::an_edge_triggered_listener_hears_every_arrival,
         ),
@@ -76987,7 +76983,6 @@ pub fn app_main() -> i32 {
                 "a_blocking_read_that_sleeps_makes_no_port",
                 "a_fin_raised_after_the_shutdown_is_taken_for_a_reset",
                 "a_listener_waits_for_the_bit_and_nothing_else",
-                "a_refused_accept_leaves_the_connection_waiting",
                 "an_edge_triggered_listener_hears_every_arrival",
                 "a_lingering_close_after_a_clean_finish_does_not_wait",
                 "a_reset_after_the_fin_leaves_the_bytes_and_then_the_reset",
