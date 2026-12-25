@@ -134,7 +134,7 @@ def main():
     s.step(b"run home/hello.txt\n", [b"run: home/hello.txt: spawn failed (-107)"], "a text file is not a program")
     s.step(b"run hello after-errors\n", [b"args=hello after-errors", b"[exit 2]"], "the launcher still works")
     # S4c: the filesystem server, through init's `ls`, `cat` and `write` test commands
-    s.step(b"ls .\n", [b"bin/", b"dev/", b"etc/", b"home/", b"include/", b"lib/", b"mnt/", b"share/", b"svc/", b"tmp/", b"usr/"], "the top level")
+    s.step(b"ls .\n", [b"bin/", b"dev/", b"etc/", b"home/", b"include/", b"lib/", b"mnt/", b"run/", b"share/", b"svc/", b"tmp/", b"usr/"], "the top level")
     s.step(b"ls bin\n", [b"authd", b"basic", b"blkd", b"bomb", b"busybox", b"cat", b"clockd", b"consoled", b"crash", b"ctest", b"devd", b"devmgr", b"dhcpc", b"echo", b"fetch", b"free", b"fsd", b"gzip", b"hello", b"hog", b"httpd", b"init", b"ipchog", b"kilo", b"launcher", b"ls", b"lua", b"memd", b"memfsd", b"netd", b"netdrv", b"netinfo", b"netsup", b"nproc", b"ping", b"probe", b"procd", b"ps", b"registryd", b"rngd", b"sessiond", b"sh", b"spin", b"sqlite3", b"udpecho", b"volmgr"], "the programs")
     s.step(b"ls home\n", [b"hello.txt", b"lines.txt", b"sub/"], "the home directory")
     s.step(b"cat home/hello.txt\n", [b"hello, world"], "a fixture")

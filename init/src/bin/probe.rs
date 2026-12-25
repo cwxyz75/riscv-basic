@@ -244,12 +244,73 @@ fn accounts(p: &prog::Prog) -> i32 {
     0
 }
 
+/// `probe sock <mount> <name>` (SKT6): bind a socket node `name` in the directory the program's namespace has at `mount` (`/run`, `/tmp`), with a channel's write end, then reach it
+/// with a connect, try to open it, and bind the name again; one line for each, with the status the system answered. The owner's end of the channel stays open until the program ends.
+fn sock(p: &prog::Prog) -> i32 {
+    let (Some(mount), Some(name)) = (p.args().get(1), p.args().get(2)) else {
+        return match p.out(b"usage: probe sock <mount> <name>\n") {
+            Ok(()) => 2,
+            Err(c) => c,
+        };
+    };
+    let shown = alloc::string::String::from_utf8_lossy(mount).into_owned();
+    let Some(h) = p.env.namespace(mount) else {
+        return match p.out(format!("probe: no {shown} in this namespace\n").as_bytes()) {
+            Ok(()) => 1,
+            Err(c) => c,
+        };
+    };
+    let mut dir = Fs::new(h);
+    let c = sys::channel_create();
+    if c.status != 0 {
+        return 1;
+    }
+    let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
+    let made = code(dir.mksock(name, 0o640, proto::file::sock::STREAM, 0, theirs));
+    let reached = match dir.connsock(name) {
+        Ok((ty, h)) => {
+            sys::handle_close(h);
+            format!("0 type {ty}")
+        }
+        Err(e) => format!("{}", i32::from(e)),
+    };
+    let opened = code(dir.open(name, 0, rights::READ).map(Fs::close));
+    let again = {
+        let c = sys::channel_create();
+        if c.status != 0 {
+            -1
+        } else {
+            sys::handle_close(c.a1 as u64);
+            code(dir.mksock(name, 0o600, proto::file::sock::STREAM, 0, c.a2 as u64))
+        }
+    };
+    let lines = [
+        format!(
+            "mksock {shown}/{}: {made}\n",
+            alloc::string::String::from_utf8_lossy(name)
+        ),
+        format!("connsock: {reached}\n"),
+        format!("open: {opened}\n"),
+        format!("mksock again: {again}\n"),
+    ];
+    for l in &lines {
+        if let Err(c) = p.out(l.as_bytes()) {
+            return c;
+        }
+    }
+    sys::handle_close(mine);
+    0
+}
+
 #[no_mangle]
 pub fn app_main() -> i32 {
     let p = match prog::start() {
         Ok(p) => p,
         Err(c) => return c,
     };
+    if p.args().first().map(|a| &a[..]) == Some(&b"sock"[..]) {
+        return sock(&p);
+    }
     // `probe accounts` (the suite's launcher test): clone the working directory until the server refuses, say how far it got, then
     // stay (holding it all) until the input closes. The launcher gave this directory its own account, so the count is that
     // account's limit, whatever the server's pool is.

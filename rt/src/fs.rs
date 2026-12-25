@@ -55,7 +55,15 @@ fn carries_path(op: u16) -> bool {
     use file::op;
     matches!(
         op,
-        op::OPEN | op::STAT | op::READLINK | op::SYMLINK | op::RENAME | op::MKDIR | op::UNLINK
+        op::OPEN
+            | op::STAT
+            | op::READLINK
+            | op::SYMLINK
+            | op::RENAME
+            | op::MKDIR
+            | op::UNLINK
+            | op::MKSOCK
+            | op::CONNSOCK
     )
 }
 
@@ -89,6 +97,8 @@ pub struct DirEntry {
     pub is_dir: bool,
     /// A symbolic link (never also `is_dir`).
     pub is_link: bool,
+    /// A socket node (SKT6; never also `is_dir` or `is_link`).
+    pub is_socket: bool,
     /// The entry's node id on its server (what `stat` of it says as `ino`); 0 when the server does not say.
     pub id: u64,
     pub name: FVec<u8>,
@@ -1203,6 +1213,68 @@ impl Fs {
         self.simple(file::op::MKDIR, 0, 0, name).map(|_| ())
     }
 
+    /// Bind a local socket: make the socket node `name` (one component of this directory; needs `CREATE`) with the permission bits `mode`, of type `ty`
+    /// (`file::sock::STREAM` and the others), holding `handle`, the write end of the socket's channel (SKT6, OD434). `flags` is `file::sock::WITH_OWNER` or 0: with it the
+    /// server removes the node when the owner's end of the channel closes. **The call takes the handle, success or not**: the server keeps it, or closes it when it refuses. `EXISTS`
+    /// if the name is taken; `NOT_SUPPORTED` from a server that cannot hold a channel (a disk).
+    pub fn mksock(
+        &mut self,
+        name: &[u8],
+        mode: u32,
+        ty: u8,
+        flags: u8,
+        handle: u64,
+    ) -> Result<(), FsError> {
+        let r = self.call(
+            file::op::MKSOCK,
+            0,
+            0,
+            u64::from(mode),
+            file::sock::operand(ty, flags),
+            name,
+            Some(handle),
+        )?;
+        if r.status != 0 {
+            if let Some(h) = r.handle {
+                sys::handle_close(h);
+            }
+            return Err(r.status.into());
+        }
+        Ok(())
+    }
+
+    /// Connect to the socket node at `path` (relative to this directory; needs `WRITE`): its type and a duplicate of its handle, the write end of the socket's channel, with WRITE, WAIT,
+    /// INSPECT, SIGNAL_PEER, TRANSFER and DUPLICATE. A link in the way is reported as [`Stopped::Link`] for the caller to follow, as for `stat`. It never waits for the owner: one that is
+    /// gone shows as the channel's peer closed.
+    pub fn connsock_stop(&mut self, path: &[u8]) -> Result<(u8, u64), Stopped> {
+        let r = self
+            .call(file::op::CONNSOCK, 0, 0, 0, 0, path, None)
+            .map_err(Stopped::Status)?;
+        if r.status != 0 {
+            if let Some(h) = r.handle {
+                sys::handle_close(h);
+            }
+            return Err(Stopped::of(r));
+        }
+        match (u8::try_from(r.a), r.handle) {
+            (Ok(ty), Some(h)) if file::sock::valid_type(ty) => Ok((ty, h)),
+            (_, h) => {
+                if let Some(h) = h {
+                    sys::handle_close(h);
+                }
+                Err(Stopped::Status(FsError::Status(-4)))
+            }
+        }
+    }
+
+    /// [`Fs::connsock_stop`] with a link in the way reported as the bare `SYMLINK` status.
+    pub fn connsock(&mut self, path: &[u8]) -> Result<(u8, u64), FsError> {
+        self.connsock_stop(path).map_err(|s| match s {
+            Stopped::Link { .. } => file::status::SYMLINK.into(),
+            Stopped::Status(e) => e,
+        })
+    }
+
     /// Move `old` to `new` (paths relative to this directory); an existing file or empty directory
     /// at `new` is replaced.
     pub fn rename(&mut self, old: &[u8], new: &[u8]) -> Result<(), FsError> {
@@ -1261,6 +1333,7 @@ impl Fs {
             out.try_push(DirEntry {
                 is_dir: e.is_dir,
                 is_link: e.is_link,
+                is_socket: e.is_socket,
                 id: e.id,
                 name: FVec::try_from_slice(e.name)?,
             })?;

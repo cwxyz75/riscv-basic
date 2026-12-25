@@ -44,6 +44,19 @@ const PAGER_KEY: u64 = 1 << 63;
 /// make an object of the server's job for each, unseen. The charge bounds that loop by the account of the file.
 const LENDER_COST: usize = 1024;
 const NOHOLD_KEY: u64 = 1 << 63 | 1 << 62;
+/// The key of a socket node's handle, bound for PEER_CLOSED when the node goes with its owner (`MKSOCK` with `WITH_OWNER`, SKT6): the node's number in the low 32 bits and
+/// the node's tag (a number of the server's own, so that a report that is queued when its node goes cannot be taken for the report of the node made after it, in the same
+/// slot) in the 29 above.
+const SOCK_KEY: u64 = 1 << 63 | 1 << 61;
+const SOCK_TAG_MASK: u64 = (1 << 29) - 1;
+/// The rights of the duplicate `CONNSOCK` answers (and of what `MKSOCK` is tried with): the connector writes, waits, inspects, signals the owner's end, and passes the handle on (a connected
+/// datagram socket is itself passed).
+const CONNSOCK_RIGHTS: u32 = Rights::WRITE.0
+    | Rights::WAIT.0
+    | Rights::INSPECT.0
+    | Rights::SIGNAL_PEER.0
+    | Rights::TRANSFER.0
+    | Rights::DUPLICATE.0;
 const KEY_NODE: u64 = u32::MAX as u64;
 
 /// Files in VMOs (T16): the kernel calls behind `memfs::Vmos`. The pager is the one that grants the files' growth (STR2), and the port hears the last holder of a
@@ -222,6 +235,8 @@ struct Tree {
     closing: FSet<NodeId>,
     /// What `stat` says is the volume (`st_dev`): the koid of this server's pager, which no other object of the boot shares and which is the same for every client.
     volume: u64,
+    /// The tag the next watched socket node gets.
+    sock_tag: u64,
 }
 
 struct Server {
@@ -270,6 +285,7 @@ fn kind_of(k: memfs::Kind) -> Kind {
     match k {
         memfs::Kind::Dir => Kind::Dir,
         memfs::Kind::Symlink => Kind::Symlink,
+        memfs::Kind::Socket => Kind::Socket,
         // (a boot-image file is a file to a client)
         _ => Kind::File,
     }
@@ -301,6 +317,10 @@ impl Service for Server {
             t.page_requests();
         } else if key & (1 << 62) != 0 {
             t.no_holders((key & KEY_NODE) as NodeId);
+        } else if key & SOCK_KEY == SOCK_KEY {
+            // (the owner of a socket node has gone: the node goes, as on Unix a socket's path stays but here the name was bound to the owner's life; its handle is closed after)
+            t.owner_gone((key & KEY_NODE) as NodeId, (key >> 32) & SOCK_TAG_MASK);
+            self.srv.close_dead_sockets();
         }
     }
 }
@@ -427,6 +447,56 @@ impl Backend for Tree {
             .symlink(dir, name, target, root)
             .map(|_| ())
             .map_err(|e| err_status(e, name.len()))
+    }
+
+    fn mksock(
+        &mut self,
+        dir: NodeId,
+        name: &[u8],
+        mode: u32,
+        ty: u8,
+        with_owner: bool,
+        handle: u64,
+    ) -> Result<(), i32> {
+        // (the handle is tried as `CONNSOCK` will use it, so that a handle that cannot be passed on is refused here and not at the first connect)
+        let probe = self.dup(handle, CONNSOCK_RIGHTS)?;
+        sys::handle_close(probe);
+        let tag = with_owner.then(|| {
+            self.sock_tag = self.sock_tag.wrapping_add(1) & SOCK_TAG_MASK;
+            self.sock_tag
+        });
+        let id = self
+            .fs
+            .mksock(dir, name, mode, ty, handle, tag)
+            .map_err(|e| err_status(e, name.len()))?;
+        if let Some(tag) = tag {
+            // (PEER_CLOSED stays up once it is: the report comes at once for an owner that has gone already)
+            let b = sys::port_bind(
+                self.port,
+                handle,
+                rt::abi::signals::PEER_CLOSED,
+                SOCK_KEY | tag << 32 | u64::from(id),
+            );
+            if b.status != 0 {
+                // (the node is taken out again without the handle going to the queue: it stays the caller's)
+                let _ = self.fs.unmake_sock(id);
+                return Err(b.status);
+            }
+        }
+        Ok(())
+    }
+
+    fn connsock(&mut self, node: NodeId) -> Result<(u8, u64), i32> {
+        let (ty, h) = self.fs.socket_of(node).map_err(|e| match e {
+            // (anything else that is not a socket is a bad request: the library says what a connect to it is)
+            Error::Invalid => status::BAD_REQUEST,
+            e => err_status(e, 0),
+        })?;
+        Ok((ty, self.dup(h, CONNSOCK_RIGHTS)?))
+    }
+
+    fn dead_handle(&mut self) -> Option<u64> {
+        self.fs.take_dead_handle()
     }
 
     fn is_readonly(&mut self, node: NodeId) -> bool {
@@ -992,6 +1062,14 @@ impl Tree {
 
     /// The last holder of the VMO of /tmp file `node` has gone (or a report that the level was up, which a stream made since has taken down): the file's unused
     /// grant goes back, and the node is let go.
+    /// The owner's end of the socket node `node`'s channel is gone (PEER_CLOSED on the handle bound under `tag`): the node is removed, and its handle closed after. A report
+    /// for a node that has gone, or been made again since under another tag, is not a report of this one.
+    fn owner_gone(&mut self, node: NodeId, tag: u64) {
+        if self.fs.socket_tag(node) == Some(tag) {
+            let _ = self.fs.remove_socket(node);
+        }
+    }
+
     fn no_holders(&mut self, node: NodeId) {
         if !self.held.contains(&node) {
             return;
@@ -1075,6 +1153,8 @@ fn session_name(name: &[u8], home_src: &[u8]) -> Option<Vec<u8>> {
 fn build_tree(fs: &mut Fs, entries: &[proto::bootimg::Entry], home_src: &[u8]) -> Option<()> {
     let tmp = fs.mkdir(ROOT, b"tmp").ok()?;
     let _ = tmp;
+    // `/run`: the session's directory for what programs bind (SKT6, OD434), writable like `/tmp`
+    fs.mkdir(ROOT, b"run").ok()?;
     // `/home` exists even when the profile's home has nothing in it
     match fs.mkdir(ROOT, b"home") {
         Ok(_) | Err(Error::Exists) => {}
@@ -1085,8 +1165,8 @@ fn build_tree(fs: &mut Fs, entries: &[proto::bootimg::Entry], home_src: &[u8]) -
             continue;
         };
         let comps = rt::paths::components(&name).ok()?;
-        // `tmp` is the one writable directory and is made above: an image name may not use it
-        if comps[0] == b"tmp" {
+        // `tmp` and `run` are the writable directories and are made above: an image name may not use them
+        if comps[0] == b"tmp" || comps[0] == b"run" {
             return None;
         }
         let (last, parents) = comps.split_last()?;
@@ -1127,7 +1207,7 @@ fn build_tree(fs: &mut Fs, entries: &[proto::bootimg::Entry], home_src: &[u8]) -
             fs.read_dir(dir, None, usize::MAX).unwrap_or_default();
         for (name, k) in names {
             if let Ok(id) = fs.lookup(dir, &name) {
-                if name != b"tmp" || dir != ROOT {
+                if !(name == b"tmp" || name == b"run") || dir != ROOT {
                     if k == memfs::Kind::Dir {
                         lock(fs, id);
                     }
@@ -1224,6 +1304,7 @@ pub fn app_main() -> i32 {
                 held: FSet::new(),
                 closing: FSet::new(),
                 volume: sys::koids(pager).a1 as u64,
+                sock_tag: 0,
             },
             core,
         ),

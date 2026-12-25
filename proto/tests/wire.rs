@@ -770,8 +770,47 @@ fn file_framing_errors() {
         );
     }
     assert_eq!(op::handles(op::LOCK_RIGHTS), Some(1));
-    assert_eq!(op::handles(39), None);
+    assert_eq!(op::handles(41), None);
     assert_eq!(file::op::handles(99), None);
+}
+
+#[test]
+fn the_socket_node_operations_status_and_operand_are_pinned() {
+    use file::{op, sock};
+    // (SKT6, OD434: S4-SPEC section 7, as amended 2026-12-20 (fourth); the numbers are `proto::file`'s)
+    assert_eq!((op::MKSOCK, op::CONNSOCK), (39, 40));
+    assert_eq!(file::status::IS_SOCKET, -123);
+    // a bind carries the write end of the socket's channel and a connect none; both are a directory's
+    assert_eq!(op::handles(op::MKSOCK), Some(1));
+    assert_eq!(op::handles(op::CONNSOCK), Some(0));
+    assert!(op::is_directory_op(op::MKSOCK) && op::is_directory_op(op::CONNSOCK));
+    assert!(!op::is_lock_op(op::MKSOCK) && !op::is_lock_op(op::CONNSOCK));
+    // the operand: the type in the low byte, the flags in the next, nothing above
+    assert_eq!((sock::STREAM, sock::DATAGRAM, sock::SEQPACKET), (1, 2, 3));
+    assert_eq!(sock::operand(sock::SEQPACKET, sock::WITH_OWNER), 0x0103);
+    assert_eq!(sock::decode_operand(0x0103), Some((3, sock::WITH_OWNER)));
+    assert_eq!(sock::decode_operand(1), Some((1, 0)));
+    for bad in [0, 4, 0x0201, 0x1_0001, u64::MAX] {
+        assert_eq!(sock::decode_operand(bad), None, "{bad:#x}");
+    }
+    // a directory entry of kind 4 packs and unpacks as a socket, and is neither a directory nor a link
+    let e = DirEntry {
+        id: 9,
+        is_dir: false,
+        is_link: false,
+        is_socket: true,
+        name: b"s",
+    };
+    let (bytes, n) = file::encode_entries(&[e], 100).unwrap();
+    assert_eq!(
+        (n, bytes.to_vec()),
+        (1, hex("04  09 00 00 00 00 00 00 00  01 00  73"))
+    );
+    assert_eq!(dec_entries(&bytes).unwrap(), vec![e]);
+    let mut out = FVec::new();
+    assert_eq!(file::push_entry_kind(&mut out, 100, 4, 9, b"s"), Ok(true));
+    assert_eq!(out.to_vec(), bytes.to_vec());
+    assert!(dec_entries(&hex("05  00 00 00 00 00 00 00 00  01 00  73")).is_err());
 }
 
 #[test]
@@ -816,18 +855,21 @@ fn directory_entries_pack_and_unpack() {
             id: 7,
             is_dir: true,
             is_link: false,
+            is_socket: false,
             name: b"sub",
         },
         DirEntry {
             id: 0x0102_0304_0506_0708,
             is_dir: false,
             is_link: false,
+            is_socket: false,
             name: b"a.txt",
         },
         DirEntry {
             id: 0,
             is_dir: false,
             is_link: true,
+            is_socket: false,
             name: b"l",
         },
     ];
@@ -1679,6 +1721,15 @@ fn stat_payload_goldens_and_the_advisory_attribute_helper() {
         )
     );
     assert_eq!(StatInfo::decode(27, &p), Ok(s));
+    // a socket node's kind byte is 4 (SKT6), and 5 is still no kind
+    let mut sock = p.clone();
+    sock[0] = 4;
+    assert_eq!(
+        StatInfo::decode(27, &sock).map(|i| i.kind),
+        Ok(file::KIND_SOCKET)
+    );
+    sock[0] = 5;
+    assert!(StatInfo::decode(27, &sock).is_err());
     // a wrong length or an unknown kind is an error, never a misread
     assert!(StatInfo::decode(0, &p[..36]).is_err());
     assert!(StatInfo::decode(

@@ -288,6 +288,169 @@ fn directory_listing_pages_by_name() {
     assert_eq!(fs.read_dir(f, None, 1), Err(Error::NotDirectory));
 }
 
+// --- socket nodes (SKT6, OD434) ---
+
+#[test]
+fn a_socket_node_is_a_node_that_holds_a_handle() {
+    let mut fs = Fs::new(Limits::default());
+    let d = fs.mkdir(ROOT, b"d").unwrap();
+    let s = fs.mksock(d, b"s", 0o640, 1, 77, None).unwrap();
+    assert_eq!(fs.kind(s), Ok(Kind::Socket));
+    assert_eq!(fs.size(s), Ok(0));
+    assert_eq!(fs.socket_of(s), Ok((1, 77)));
+    assert_eq!(fs.socket_tag(s), None);
+    assert_eq!(fs.lookup(d, b"s"), Ok(s));
+    assert_eq!(fs.socket_count(), 1);
+    // the mode is the advisory attribute `chmod` sets, so `stat` and `chmod` need no case of their own
+    assert_eq!(
+        fs.attr_get(s, proto::file::ATTR_POSIX_MODE),
+        Ok((memfs::AttrType::U64, 0o640u64.to_le_bytes().to_vec()))
+    );
+    // a name is taken by it, and by what is there already
+    assert_eq!(fs.mksock(d, b"s", 0o600, 1, 78, None), Err(Error::Exists));
+    fs.create_file(d, b"f").unwrap();
+    assert_eq!(fs.mksock(d, b"f", 0o600, 1, 79, None), Err(Error::Exists));
+    assert_eq!(fs.create_file(d, b"s"), Err(Error::Exists));
+    let file = fs.lookup(d, b"f").unwrap();
+    assert_eq!(
+        fs.mksock(file, b"x", 0o600, 1, 80, None),
+        Err(Error::NotDirectory)
+    );
+    // it is no file: it reads and writes nothing, and a listing says what it is
+    assert_eq!(fs.read(s, 0, 1), Err(Error::Invalid));
+    assert_eq!(fs.write(s, 0, b"x"), Err(Error::Invalid));
+    assert_eq!(fs.set_size(s, 0), Err(Error::Invalid));
+    assert_eq!(fs.read_link(s), Err(Error::Invalid));
+    let all = fs.read_dir(d, None, 10).unwrap();
+    assert_eq!(
+        all,
+        vec![(b"f".to_vec(), Kind::File), (b"s".to_vec(), Kind::Socket)]
+    );
+    // a directory and a file are not sockets
+    assert_eq!(fs.socket_of(d), Err(Error::IsDirectory));
+    assert_eq!(
+        fs.socket_of(fs.lookup(d, b"f").unwrap()),
+        Err(Error::Invalid)
+    );
+    // nothing was queued to close yet, and the refused binds left their handles with the caller
+    assert_eq!(fs.take_dead_handle(), None);
+    assert_eq!(fs.socket_count(), 1);
+}
+
+#[test]
+fn a_socket_node_that_goes_gives_its_handle_back_once() {
+    let mut fs = Fs::new(Limits::default());
+    let before = fs.node_count();
+    let a = fs.mksock(ROOT, b"a", 0o600, 1, 10, None).unwrap();
+    let _b = fs.mksock(ROOT, b"b", 0o600, 2, 11, Some(5)).unwrap();
+    let _c = fs.mksock(ROOT, b"c", 0o600, 3, 12, None).unwrap();
+    let f = fs.create_file(ROOT, b"f").unwrap();
+    assert_eq!(fs.socket_tag(_b), Some(5));
+    // unlink: the node and its name go, the handle is given back
+    fs.unlink(ROOT, b"a").unwrap();
+    assert_eq!(fs.take_dead_handle(), Some(10));
+    assert_eq!(fs.take_dead_handle(), None);
+    assert_eq!(
+        fs.socket_of(a),
+        Err(Error::NotFound),
+        "a stale id names nothing"
+    );
+    // a rename onto a socket gives the replaced one's handle back; one that moves it does not
+    fs.rename(ROOT, b"f", ROOT, b"b").unwrap();
+    assert_eq!(fs.take_dead_handle(), Some(11));
+    let _ = f;
+    fs.rename(ROOT, b"c", ROOT, b"c2").unwrap();
+    assert_eq!(fs.take_dead_handle(), None);
+    assert_eq!(fs.socket_of(fs.lookup(ROOT, b"c2").unwrap()), Ok((3, 12)));
+    assert_eq!(fs.socket_count(), 1);
+    // the owner going is the server's: it removes the node by its number, and the handle comes back the same way
+    let c2 = fs.lookup(ROOT, b"c2").unwrap();
+    fs.remove_socket(c2).unwrap();
+    assert_eq!(fs.take_dead_handle(), Some(12));
+    assert_eq!(fs.remove_socket(c2), Err(Error::NotFound));
+    assert_eq!(
+        fs.remove_socket(f),
+        Err(Error::Invalid),
+        "the file that took b's name is no socket"
+    );
+    assert_eq!(fs.socket_count(), 0);
+    assert_eq!(fs.take_dead_handle(), None);
+    // (the only nodes left are the root and the file that took b's name)
+    assert_eq!(fs.node_count(), before + 1);
+}
+
+#[test]
+fn a_bind_that_cannot_be_made_leaves_the_handle_with_its_caller() {
+    // a node limit, a metadata limit
+    let mut fs = Fs::new(Limits {
+        max_nodes: 3,
+        ..Limits::default()
+    });
+    fs.mksock(ROOT, b"a", 0o600, 1, 1, None).unwrap();
+    fs.mksock(ROOT, b"b", 0o600, 1, 2, None).unwrap();
+    assert_eq!(fs.mksock(ROOT, b"c", 0o600, 1, 3, None), Err(Error::Quota));
+    assert_eq!(fs.lookup(ROOT, b"c"), Err(Error::NotFound));
+    assert_eq!(
+        fs.take_dead_handle(),
+        None,
+        "a handle that was not taken is not queued to be closed"
+    );
+    assert_eq!(fs.socket_count(), 2);
+    // a metadata limit that takes the node but not its mode attribute: the bind takes the node out again, as a bind that never was
+    let mut seen_attr_failure = false;
+    for max_meta in 0..400 {
+        let limits = Limits {
+            max_meta,
+            ..Limits::default()
+        };
+        let mut fs = Fs::new(limits);
+        match fs.mksock(ROOT, b"s", 0o600, 1, 9, None) {
+            Ok(_) => {
+                assert_eq!(fs.socket_count(), 1);
+            }
+            Err(e) => {
+                assert_eq!(e, Error::Quota);
+                assert_eq!(fs.lookup(ROOT, b"s"), Err(Error::NotFound));
+                assert_eq!(fs.node_count(), 1, "the failed bind left no node behind");
+                assert_eq!(fs.meta_used(), 0);
+                assert_eq!(fs.socket_count(), 0);
+                assert_eq!(fs.take_dead_handle(), None, "the handle was never taken");
+                seen_attr_failure |= Fs::new(limits).create_file(ROOT, b"s").is_ok();
+            }
+        }
+    }
+    assert!(seen_attr_failure, "a limit between the node and its mode");
+    // the server takes a made node back without its handle going to the queue (its owner's watch could not be bound)
+    let mut fs = Fs::new(Limits::default());
+    let n = fs.mksock(ROOT, b"s0", 0o600, 1, 5, Some(1)).unwrap();
+    fs.unmake_sock(n).unwrap();
+    assert_eq!(fs.take_dead_handle(), None);
+    assert_eq!(fs.socket_count(), 0);
+    assert_eq!(fs.lookup(ROOT, b"s0"), Err(Error::NotFound));
+}
+
+#[test]
+fn the_account_that_made_a_socket_node_pays_for_its_handle() {
+    let mut fs = Fs::new(Limits::default());
+    // an owner with room for two handles' cost and no more
+    let o = fs
+        .owner_open(memfs::ROOT_OWNER, 2 * memfs::SOCKET_COST + 10)
+        .unwrap();
+    fs.set_actor(o);
+    fs.mksock(ROOT, b"a", 0o600, 1, 1, None).unwrap();
+    fs.mksock(ROOT, b"b", 0o600, 1, 2, None).unwrap();
+    assert_eq!(fs.owner_usage(o).map(|u| u.0), Some(2 * memfs::SOCKET_COST));
+    assert_eq!(fs.mksock(ROOT, b"c", 0o600, 1, 3, None), Err(Error::Quota));
+    assert_eq!(fs.take_dead_handle(), None);
+    // what goes gives the room back
+    fs.unlink(ROOT, b"a").unwrap();
+    assert_eq!(fs.owner_usage(o).map(|u| u.0), Some(memfs::SOCKET_COST));
+    fs.mksock(ROOT, b"c", 0o600, 1, 3, None).unwrap();
+    fs.unlink(ROOT, b"b").unwrap();
+    fs.unlink(ROOT, b"c").unwrap();
+    assert_eq!(fs.owner_usage(o).map(|u| u.0), Some(0));
+}
+
 // --- the random walk against an independent model ---
 
 /// The reference: a path-keyed map. `None` is a directory, `Some(bytes)` a file.

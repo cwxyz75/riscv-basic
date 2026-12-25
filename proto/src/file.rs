@@ -187,17 +187,25 @@ pub mod op {
     /// many bytes from the start of the range are now allowed, and its payload eight bytes, how many bytes were written back ([`super::room::Answer`]). A server with nothing waiting answers at once
     /// (`memfsd`: everything is allowed, nothing was written back). The file library makes the request, and only when a refusal said that it can help; a program never does.
     pub const MAKE_ROOM: u16 = 38;
+    /// Make a socket node (SKT6, OD434; S4-SPEC section 7, as amended 2026-12-20 (fourth)): an operation of a directory connection that carries exactly one handle, the write end of the bound socket's
+    /// channel. It needs `CREATE`. `payload` is the name (one component, as `MKDIR`'s), `a` the mode (the permission and set-id bits, as `chmod` says them), and `b` the socket's type and flags
+    /// ([`super::sock::operand`]). A name that is taken is `EXISTS`. The server keeps the handle and never reads or writes through it; it closes it when the node goes. A server that cannot hold a
+    /// channel (`fsd`: a disk cannot) answers `NOT_SUPPORTED`.
+    pub const MKSOCK: u16 = 39;
+    /// Reach a socket node (SKT6): an operation of a directory connection, which needs `WRITE`, as an `OPEN` for writing does. `payload` is the node's path below the connection (a link on it stops the walk as for
+    /// `STAT`). The reply's `a` is the node's type ([`super::sock::STREAM`] and the others) and its handle a duplicate of the node's, with WRITE, WAIT, INSPECT, SIGNAL_PEER, TRANSFER and DUPLICATE. It never waits for the
+    /// socket's owner: one that is gone shows as the channel's peer closed.
+    pub const CONNSOCK: u16 = 40;
 
     /// How many handles a request with this op carries (`None`: unknown op).
     pub fn handles(op: u16) -> Option<usize> {
         match op {
-            OPEN | CLONE | ACCOUNT | PUBLISH | VIEW | LOCK_OWNER | LOCK_WAIT | LOCK_RIGHTS => {
-                Some(1)
-            }
+            OPEN | CLONE | ACCOUNT | PUBLISH | VIEW | LOCK_OWNER | LOCK_WAIT | LOCK_RIGHTS
+            | MKSOCK => Some(1),
             READDIR | MKDIR | UNLINK | RENAME | STAT | READ | WRITE | GETSIZE | SETSIZE | FSTAT
             | GETVMO | UNPUBLISH | ATTR_SET | ATTR_GET | ATTR_REMOVE | ATTR_LIST | MAKE_INDEX
             | QUERY | SYMLINK | READLINK | SYNC | LOCK | UNLOCK | TESTLOCK | LOCK_CANCEL
-            | MAKE_ROOM => Some(0),
+            | MAKE_ROOM | CONNSOCK => Some(0),
             _ => None,
         }
     }
@@ -227,6 +235,8 @@ pub mod op {
                 | QUERY
                 | SYMLINK
                 | READLINK
+                | MKSOCK
+                | CONNSOCK
         )
     }
 }
@@ -286,6 +296,37 @@ pub mod status {
     pub const LOCK_BUSY: i32 = -121;
     /// An owner holds, or waits for, as many locks as a server keeps for one (STR13): the library says `ENOLCK`.
     pub const LOCK_LIMIT: i32 = -122;
+    /// `OPEN` (or `CLONE`) of a socket node (SKT6, OD442 (8)): a socket is reached with `CONNSOCK`, not opened. The library says `ENXIO`, as Linux answers an `open` of a socket.
+    pub const IS_SOCKET: i32 = -123;
+}
+
+/// The operands of `MKSOCK` and `CONNSOCK` (SKT6).
+pub mod sock {
+    /// A socket's type: a byte stream, datagrams, or sequenced packets.
+    pub const STREAM: u8 = 1;
+    pub const DATAGRAM: u8 = 2;
+    pub const SEQPACKET: u8 = 3;
+    /// A flag of `MKSOCK`: the server binds PEER_CLOSED on the handle and removes the node when the owner closes its end or dies (an abstract name).
+    pub const WITH_OWNER: u8 = 1;
+
+    /// The type is a type this protocol defines.
+    pub fn valid_type(ty: u8) -> bool {
+        (STREAM..=SEQPACKET).contains(&ty)
+    }
+
+    /// `MKSOCK`'s `b`: the type in the low byte and the flags in the next.
+    pub fn operand(ty: u8, flags: u8) -> u64 {
+        u64::from(ty) | u64::from(flags) << 8
+    }
+
+    /// The type and the flags of `MKSOCK`'s `b`; `None` for a type that is not one, a flag that is not defined, or bits above the two bytes.
+    pub fn decode_operand(b: u64) -> Option<(u8, u8)> {
+        let (ty, flags) = ((b & 0xff) as u8, ((b >> 8) & 0xff) as u8);
+        if b >> 16 != 0 || !valid_type(ty) || flags & !WITH_OWNER != 0 {
+            return None;
+        }
+        Some((ty, flags))
+    }
 }
 
 /// The operands of `MAKE_ROOM` (STR10, OD451).
@@ -665,14 +706,21 @@ pub struct DirEntry<'a> {
     pub is_dir: bool,
     /// A symbolic link (kind byte 3). Never also `is_dir`.
     pub is_link: bool,
+    /// A socket node (kind byte 4, SKT6). Never also `is_dir` or `is_link`.
+    pub is_socket: bool,
     pub name: &'a [u8],
 }
 
-fn kind_byte(is_dir: bool, is_link: bool) -> u8 {
+/// The kind byte of an entry: 1 file, 2 directory, 3 symlink, 4 socket.
+pub const KIND_SOCKET: u8 = 4;
+
+fn kind_byte(is_dir: bool, is_link: bool, is_socket: bool) -> u8 {
     if is_dir {
         2
     } else if is_link {
         3
+    } else if is_socket {
+        KIND_SOCKET
     } else {
         1
     }
@@ -681,7 +729,7 @@ fn kind_byte(is_dir: bool, is_link: bool) -> u8 {
 /// The bytes of an entry before its name: `kind:u8, id:u64, name_len:u16`.
 pub const ENTRY_HEADER: usize = 11;
 
-/// Pack entries as `kind:u8 (1 file, 2 directory, 3 symlink), id:u64, name_len:u16, name`, stopping before `max`
+/// Pack entries as `kind:u8 (1 file, 2 directory, 3 symlink, 4 socket), id:u64, name_len:u16, name`, stopping before `max`
 /// bytes, into `out` (appended to; one reservation of exactly the bytes that fit, and a refusal leaves `out` as it was). Returns how many entries fit.
 /// The entries are walked twice (once to count, once to write), so the iterator must be cloneable.
 pub fn encode_entries_into<'a, 'n: 'a, I>(
@@ -704,7 +752,7 @@ where
     }
     let mut w = Enc::new(out, size)?;
     for e in entries.take(n) {
-        w.u8(kind_byte(e.is_dir, e.is_link))
+        w.u8(kind_byte(e.is_dir, e.is_link, e.is_socket))
             .u64(e.id)
             .u16(e.name.len() as u16)
             .bytes(e.name);
@@ -736,6 +784,17 @@ pub fn push_entry(
     id: u64,
     name: &[u8],
 ) -> Result<bool, NoMemory> {
+    push_entry_kind(out, max, kind_byte(is_dir, is_link, false), id, name)
+}
+
+/// [`push_entry`] for an entry of any kind byte (1 file, 2 directory, 3 symlink, 4 socket).
+pub fn push_entry_kind(
+    out: &mut FVec<u8>,
+    max: usize,
+    kind: u8,
+    id: u64,
+    name: &[u8],
+) -> Result<bool, NoMemory> {
     let need = ENTRY_HEADER + name.len();
     if out.len() + need > max {
         return Ok(false);
@@ -747,7 +806,7 @@ pub fn push_entry(
             out.try_reserve_exact(need)?;
         }
     }
-    out.try_push(kind_byte(is_dir, is_link))?;
+    out.try_push(kind)?;
     out.try_extend_from_slice(&id.to_le_bytes())?;
     out.try_extend_from_slice(&(name.len() as u16).to_le_bytes())?;
     out.try_extend_from_slice(name)?;
@@ -774,6 +833,7 @@ impl<'a> Iterator for Entries<'a> {
             id,
             is_dir: kind == 2,
             is_link: kind == 3,
+            is_socket: kind == KIND_SOCKET,
             name,
         })
     }
@@ -787,7 +847,7 @@ pub fn decode_entries(b: &[u8]) -> Result<Entries<'_>, FrameError> {
         let name = b
             .get(at + ENTRY_HEADER..at + ENTRY_HEADER + n)
             .ok_or(FrameError::BadLength)?;
-        if !(1..=3).contains(&kind) || valid_name(name).is_err() {
+        if !(1..=KIND_SOCKET).contains(&kind) || valid_name(name).is_err() {
             return Err(FrameError::BadLength);
         }
         at += ENTRY_HEADER + n;
@@ -805,7 +865,7 @@ pub const ATTR_POSIX_UID: &[u8] = b"posix.uid";
 pub const ATTR_POSIX_GID: &[u8] = b"posix.gid";
 
 /// What `STAT` and `FSTAT` return: the reply's `a` is `size` and the payload is
-/// `kind:u8 (1 file, 2 directory, 3 symlink), mtime:u64 (ns), mode:u32, uid:u32, gid:u32, ino:u64, dev:u64`; a mode, uid or gid the node has no
+/// `kind:u8 (1 file, 2 directory, 3 symlink, 4 socket), mtime:u64 (ns), mode:u32, uid:u32, gid:u32, ino:u64, dev:u64`; a mode, uid or gid the node has no
 /// attribute for is [`ABSENT`]. A directory's size is its entry count, a symlink's its target's length. `ino` is the server's **node id**, which no other live node of
 /// the server has and which `STAT`, `FSTAT` and `READDIR` all give (STR13); `dev` is an id of the server's volume, the same in every reply of the server and unlike
 /// any other server's. A server that keeps no stored files has neither: both are 0, and the C library makes its own.
@@ -845,7 +905,7 @@ impl StatInfo {
 
     /// `a` is the reply's `a`.
     pub fn decode(a: u64, payload: &[u8]) -> Result<StatInfo, FrameError> {
-        if payload.len() != STAT_PAYLOAD || !(1..=3).contains(&payload[0]) {
+        if payload.len() != STAT_PAYLOAD || !(1..=KIND_SOCKET).contains(&payload[0]) {
             return Err(FrameError::BadLength);
         }
         Ok(StatInfo {

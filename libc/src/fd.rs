@@ -801,6 +801,7 @@ pub(crate) fn errno_of(status: i32) -> c_int {
         ps::DEADLOCK => 35, // EDEADLK: a lock wait that would close a circle of processes (STR13)
         ps::LOCK_BUSY => 11, // EAGAIN: a lock another process holds
         ps::LOCK_LIMIT => 37, // ENOLCK: the process holds or waits for as many locks as one may
+        ps::IS_SOCKET => 6, // ENXIO: an `open` of a socket node, as Linux answers an `open` of a socket (SKT6, OD442 (8))
         -3 => 13,           // EACCES
         EPERM_STATUS => 1,  // EPERM: a write on a memfd sealed against it
         -19 => 28,          // ENOSPC: NoSpace, a stream write that a full volume refused (STR10)
@@ -1806,10 +1807,10 @@ pub extern "C" fn fdatasync(fd: c_int) -> c_int {
     fsync(fd)
 }
 
-/// One entry of [`dir_entries`]: its name, whether it is a directory, whether it is a link and its id.
-pub type DirEntryInfo = (Vec<u8>, bool, bool, u64);
+/// One entry of [`dir_entries`]: its name, whether it is a directory, whether it is a link, its id and whether it is a socket node (SKT6).
+pub type DirEntryInfo = (Vec<u8>, bool, bool, u64, bool);
 
-/// The entries of a directory, read whole when it is opened: `(name, is_dir, is_link, id)` (the id is the node's on its server, the `st_ino` of the same
+/// The entries of a directory, read whole when it is opened: `(name, is_dir, is_link, id, is_socket)` (the id is the node's on its server, the `st_ino` of the same
 /// file, or 0). `Err` is an errno.
 pub fn dir_entries(path: &[u8]) -> Result<Vec<DirEntryInfo>, c_int> {
     // (`opendir` and `glob` give a path like any other call: `PATH_MAX` bytes or more is `ENAMETOOLONG`)
@@ -1826,7 +1827,7 @@ pub fn dir_entries(path: &[u8]) -> Result<Vec<DirEntryInfo>, c_int> {
                     Ok(page) if page.is_empty() => break Ok(()),
                     Ok(page) => all.extend(
                         page.into_iter()
-                            .map(|e| (e.name.to_vec(), e.is_dir, e.is_link, e.id)),
+                            .map(|e| (e.name.to_vec(), e.is_dir, e.is_link, e.id, e.is_socket)),
                     ),
                     Err(e) => break Err(errno_of(e.status())),
                 }
@@ -2365,6 +2366,8 @@ unsafe fn fill_stat(out: *mut Stat, info: &proto::file::StatInfo, dev: u64, abs:
     let (kind_bits, default_perm) = match info.kind {
         2 => (S_IFDIR, 0o755),
         3 => (S_IFLNK, 0o777),
+        // (a socket node, SKT6: the permission bits are the ones its bind asked for)
+        proto::file::KIND_SOCKET => (S_IFSOCK, 0o755),
         _ => (S_IFREG, 0o644),
     };
     let perm = if info.mode == ABSENT {

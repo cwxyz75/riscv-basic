@@ -9,6 +9,7 @@ mod common;
 use abi::status::Status;
 use common::*;
 use fileserver::{Lent, Transport};
+
 use proto::file::{self, flags as fl, op, rights as pr, status as st};
 
 #[derive(Clone, Copy, Debug)]
@@ -1518,4 +1519,327 @@ fn a_refused_open_leaves_the_lenders_as_they_were() {
     // and the next open is served
     assert!(f.open(f.root, "file", 0, pr::READ).is_ok());
     assert_eq!(f.srv.backend.lent_counts(file), (1, 0));
+}
+
+// ---- socket nodes (SKT6, OD434: S4-SPEC section 7, as amended 2026-12-20 (fourth)) ----
+
+/// `MKSOCK` of `name` below `key`: the reply. `h` is the handle it carries (the write end of the socket's channel).
+trait SockCalls {
+    fn mksock(&mut self, key: u64, name: &str, kind: (u64, u8, u8), h: u64) -> Rep;
+    fn connsock(&mut self, key: u64, path: &str) -> Rep;
+}
+
+impl SockCalls for Fixture {
+    fn mksock(&mut self, key: u64, name: &str, (mode, ty, sf): (u64, u8, u8), h: u64) -> Rep {
+        self.call(
+            key,
+            op::MKSOCK,
+            0,
+            0,
+            mode,
+            file::sock::operand(ty, sf),
+            name.as_bytes(),
+            Some(h),
+        )
+        .expect("a reply")
+    }
+
+    fn connsock(&mut self, key: u64, path: &str) -> Rep {
+        self.call(key, op::CONNSOCK, 0, 0, 0, 0, path.as_bytes(), None)
+            .expect("a reply")
+    }
+}
+
+/// How many times `h` was closed by the server.
+fn closes(f: &Fixture, h: u64) -> usize {
+    f.srv.link.close_log.iter().filter(|c| **c == h).count()
+}
+
+#[test]
+fn a_socket_node_is_made_listed_stat_and_reached_but_not_opened() {
+    let mut f = Fixture::new();
+    let h = f.channel();
+    let r = f.mksock(f.dir, "s", (0o640, file::sock::STREAM, 0), h);
+    assert_eq!(r.status, 0, "{r:?}");
+    assert_eq!(closes(&f, h), 0, "the server keeps the handle");
+    assert_eq!(f.srv.backend.fs.socket_count(), 1);
+    // a stat gives the kind, the mode the bind asked for, and no size
+    let r = f
+        .call(f.root, op::STAT, 0, 0, 0, 0, b"dir/s", None)
+        .unwrap();
+    assert_eq!(r.status, 0);
+    let s = file::StatInfo::decode(r.a, &r.payload).unwrap();
+    assert_eq!((s.kind, s.mode, s.size), (file::KIND_SOCKET, 0o640, 0));
+    // the listing says so too
+    let (names, _) = f.names(f.dir, "", 0);
+    assert!(names.contains(&(4, "s".to_string())), "{names:?}");
+    // a connect answers the type and a duplicate, never the node's own handle, and the server still holds its own
+    let r = f.connsock(f.root, "dir/s");
+    assert_eq!((r.status, r.a), (0, u64::from(file::sock::STREAM)));
+    let d = r.handle.expect("a duplicate");
+    assert_ne!(d, h);
+    assert_eq!(f.srv.backend.dup_of.get(&d), Some(&h));
+    assert_eq!(closes(&f, h), 0);
+    // an open is refused with its own status, and the endpoint it carried is closed; a create-exclusive finds the name taken
+    for oflags in [0, fl::CREATE, fl::CREATE | fl::EXCLUSIVE] {
+        let ch = f.channel();
+        let r = f
+            .call(
+                f.root,
+                op::OPEN,
+                oflags,
+                pr::READ | pr::WRITE,
+                0,
+                0,
+                b"dir/s",
+                Some(ch),
+            )
+            .unwrap();
+        let want = if oflags & fl::EXCLUSIVE != 0 {
+            st::EXISTS
+        } else {
+            st::IS_SOCKET
+        };
+        assert_eq!(r.status, want, "open with flags {oflags}");
+        assert!(f.srv.link.closed_handles.contains(&ch));
+    }
+    // the name is taken for a second bind, which leaves the first node and its handle alone, and closes the endpoint it carried
+    let h2 = f.channel();
+    let r = f.mksock(f.dir, "s", (0o600, file::sock::DATAGRAM, 0), h2);
+    assert_eq!(r.status, st::EXISTS);
+    assert_eq!(
+        closes(&f, h2),
+        1,
+        "a refused bind's handle is closed once, by the handler"
+    );
+    assert_eq!(closes(&f, h), 0);
+    assert_eq!(f.srv.backend.fs.socket_count(), 1);
+    // a socket of another type
+    for (name, ty) in [("d", file::sock::DATAGRAM), ("q", file::sock::SEQPACKET)] {
+        let hh = f.channel();
+        assert_eq!(f.mksock(f.dir, name, (0o666, ty, 0), hh).status, 0);
+        let r = f.connsock(f.root, &format!("dir/{name}"));
+        assert_eq!((r.status, r.a), (0, u64::from(ty)));
+    }
+}
+
+#[test]
+fn a_removed_socket_node_closes_its_handle_once() {
+    let mut f = Fixture::new();
+    let (a, b, c) = (f.channel(), f.channel(), f.channel());
+    for (n, h) in [("a", a), ("b", b), ("c", c)] {
+        assert_eq!(
+            f.mksock(f.dir, n, (0o600, file::sock::STREAM, 0), h).status,
+            0
+        );
+    }
+    // unlink: the handle goes, once, and the name is free (and a connect to it finds nothing)
+    assert_eq!(
+        f.call(f.dir, op::UNLINK, 0, 0, 0, 0, b"a", None)
+            .unwrap()
+            .status,
+        0
+    );
+    assert_eq!((closes(&f, a), closes(&f, b), closes(&f, c)), (1, 0, 0));
+    assert_eq!(f.connsock(f.root, "dir/a").status, st::NOT_FOUND);
+    assert_eq!(f.srv.backend.fs.socket_count(), 2);
+    // a rename keeps the node and its handle ...
+    let r = f.call(f.dir, op::RENAME, 0, 0, 1, 0, b"bz", None).unwrap();
+    assert_eq!(r.status, 0);
+    assert_eq!(closes(&f, b), 0);
+    assert_eq!(f.connsock(f.root, "dir/z").status, 0);
+    // ... and one that replaces a socket closes the replaced one's handle
+    let r = f.call(f.dir, op::RENAME, 0, 0, 1, 0, b"zc", None).unwrap();
+    assert_eq!(r.status, 0);
+    assert_eq!(
+        closes(&f, b),
+        0,
+        "the node that moved onto the name keeps its handle"
+    );
+    assert_eq!(closes(&f, c), 1, "a socket replaced by a rename is gone");
+    assert_eq!(f.srv.backend.fs.socket_count(), 1);
+    assert_eq!(
+        f.srv.link.close_log.len(),
+        f.srv.link.closed_handles.len(),
+        "no handle was closed twice"
+    );
+}
+
+#[test]
+fn every_right_of_a_socket_node_is_refused_in_turn() {
+    let mut f = Fixture::new();
+    // (a directory connection for each right, without that right alone)
+    let all = pr::READ | pr::WRITE | pr::ENUMERATE | pr::CREATE;
+    let no_create = f
+        .open(f.root, "dir", fl::DIRECTORY, all & !pr::CREATE)
+        .unwrap();
+    let no_write = f
+        .open(f.root, "dir", fl::DIRECTORY, all & !pr::WRITE)
+        .unwrap();
+    let h = f.channel();
+    // a bind needs CREATE: DirR (READ) and the connection without it are refused, the handle closed, no node made
+    for key in [f.dir_r, no_create] {
+        let h = f.channel();
+        let r = f.mksock(key, "s", (0o600, file::sock::STREAM, 0), h);
+        assert_eq!(r.status, Status::AccessDenied.code(), "no CREATE");
+        assert_eq!(closes(&f, h), 1);
+    }
+    assert_eq!(f.srv.backend.fs.socket_count(), 0);
+    // WRITE is not what a bind needs (a directory with CREATE alone may make a socket, as a file)
+    assert_eq!(
+        f.mksock(no_write, "s", (0o600, file::sock::STREAM, 0), h)
+            .status,
+        0
+    );
+    // a connect needs WRITE, as an open for writing does
+    assert_eq!(
+        f.connsock(no_write, "s").status,
+        Status::AccessDenied.code()
+    );
+    assert_eq!(f.connsock(f.dir_r, "s").status, Status::AccessDenied.code());
+    assert_eq!(f.connsock(f.dir, "s").status, 0);
+    // a connection on a file takes neither (the operations are a directory's)
+    let h = f.channel();
+    let r = f.mksock(f.file_rw, "s", (0o600, file::sock::STREAM, 0), h);
+    assert_eq!(r.status, st::NOT_DIRECTORY);
+    assert_eq!(closes(&f, h), 1);
+    assert_eq!(f.connsock(f.file_rw, "s").status, st::NOT_DIRECTORY);
+}
+
+#[test]
+fn a_bind_and_a_connect_that_are_malformed_are_refused() {
+    let mut f = Fixture::new();
+    // the type, the flags, the mode and the name; each refusal closes the handle and makes nothing
+    let bad_operands: [(u64, u64); 5] = [
+        (0o600, 0),                               // no type
+        (0o600, 4),                               // a type nobody defines
+        (0o600, 1 | 2 << 8),                      // a flag nobody defines
+        (0o600, 1 | 1 << 16),                     // bits above the two bytes
+        (0o10000, u64::from(file::sock::STREAM)), // a mode with bits that are no permission
+    ];
+    for (a, b) in bad_operands {
+        let h = f.channel();
+        let r = f
+            .call(f.dir, op::MKSOCK, 0, 0, a, b, b"s", Some(h))
+            .unwrap();
+        assert_eq!(r.status, st::BAD_REQUEST, "{a:#o} {b:#x}");
+        assert_eq!(closes(&f, h), 1);
+    }
+    for name in ["", "a/b", "..", "a\0b"] {
+        let h = f.channel();
+        let r = f.mksock(f.dir, name, (0o600, file::sock::STREAM, 0), h);
+        assert_ne!(r.status, 0, "{name:?}");
+        assert_eq!(closes(&f, h), 1);
+    }
+    // a bind with no handle, and a connect with one, are not requests
+    let r = f
+        .call(f.dir, op::MKSOCK, 0, 0, 0o600, 1, b"s", None)
+        .unwrap();
+    assert_eq!(r.status, st::BAD_REQUEST);
+    let h = f.channel();
+    let r = f
+        .call(f.dir, op::CONNSOCK, 0, 0, 0, 0, b"inner", Some(h))
+        .unwrap();
+    assert_eq!(r.status, st::BAD_REQUEST);
+    assert_eq!(closes(&f, h), 1);
+    assert_eq!(f.srv.backend.fs.socket_count(), 0);
+    // a connect to what is not a socket: a file is a bad request, a directory a directory, a name that is not there is not found
+    assert_eq!(f.connsock(f.root, "dir/inner").status, st::BAD_REQUEST);
+    assert_eq!(f.connsock(f.root, "dir").status, st::IS_DIRECTORY);
+    assert_eq!(f.connsock(f.root, "nothing").status, st::NOT_FOUND);
+    assert_eq!(f.connsock(f.root, "").status, st::BAD_REQUEST);
+}
+
+#[test]
+fn a_link_on_the_path_of_a_connect_stops_the_walk_as_for_a_stat() {
+    let mut f = Fixture::new();
+    let h = f.channel();
+    assert_eq!(
+        f.mksock(f.dir, "s", (0o600, file::sock::STREAM, 0), h)
+            .status,
+        0
+    );
+    // a link to the socket, and a link to its directory: the client follows them, the server stops the walk with the target
+    let r = f
+        .call(f.root, op::SYMLINK, 0, 0, 2, 0, b"lkdir/s", None)
+        .unwrap();
+    assert_eq!(r.status, 0);
+    let r = f
+        .call(f.root, op::SYMLINK, 0, 0, 3, 0, b"lkddir", None)
+        .unwrap();
+    assert_eq!(r.status, 0);
+    let r = f.connsock(f.root, "lk");
+    assert_eq!(
+        (r.status, r.a, r.payload),
+        (st::SYMLINK, 1, b"dir/s".to_vec())
+    );
+    assert_eq!(r.handle, None);
+    let r = f.connsock(f.root, "lkd/s");
+    assert_eq!(
+        (r.status, r.a, r.payload),
+        (st::SYMLINK, 1, b"dir".to_vec())
+    );
+}
+
+#[test]
+fn a_server_that_cannot_hold_a_channel_refuses_a_bind() {
+    let mut b = MemBackend::new();
+    b.no_sockets = true;
+    let mut f = Fixture::with(b);
+    let h = f.channel();
+    let r = f.mksock(f.dir, "s", (0o600, file::sock::STREAM, 0), h);
+    assert_eq!(r.status, Status::NotSupported.code());
+    assert_eq!(
+        closes(&f, h),
+        1,
+        "the handle stays the caller's: the handler closes it"
+    );
+    assert_eq!(f.srv.backend.fs.socket_count(), 0);
+}
+
+#[test]
+fn the_account_that_made_a_socket_node_pays_for_it_and_its_handle() {
+    // (the fixture's six nodes in the room of nine: three sockets fit, the fourth is the quota's)
+    let mut b = MemBackend::new();
+    b.fs = memfs::Fs::new(memfs::Limits {
+        max_nodes: 9,
+        ..memfs::Limits::default()
+    });
+    let mut f = Fixture::with(b);
+    let live = f.srv.backend.fs.node_count();
+    let mut made = Vec::new();
+    for i in 0.. {
+        let h = f.channel();
+        let r = f.mksock(f.dir, &format!("s{i}"), (0o600, file::sock::STREAM, 0), h);
+        if r.status != 0 {
+            assert_eq!(r.status, st::QUOTA);
+            assert_eq!(
+                closes(&f, h),
+                1,
+                "a refused bind's handle is the handler's to close"
+            );
+            break;
+        }
+        made.push(h);
+        assert!(i < 100, "the limit never came");
+    }
+    assert_eq!(made.len(), 9 - live);
+    // taking the nodes away gives the room back, and every handle was closed once
+    for i in 0..made.len() {
+        let name = format!("s{i}");
+        assert_eq!(
+            f.call(f.dir, op::UNLINK, 0, 0, 0, 0, name.as_bytes(), None)
+                .unwrap()
+                .status,
+            0
+        );
+    }
+    assert!(made.iter().all(|h| closes(&f, *h) == 1));
+    assert_eq!(f.srv.backend.fs.node_count(), live);
+    let h = f.channel();
+    assert_eq!(
+        f.mksock(f.dir, "again", (0o600, file::sock::STREAM, 0), h)
+            .status,
+        0
+    );
 }
