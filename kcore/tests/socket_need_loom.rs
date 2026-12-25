@@ -183,7 +183,7 @@ fn reader(sh: Arc<Shared>) -> Vec<u8> {
             _ => 3 * PAGE,
         };
         let mut g = sh.end.lock().unwrap();
-        let mut claim = Claim::new().unwrap();
+        let mut claim = Claim::new();
         match g.claim(max, &mut claim) {
             Some(n) => {
                 let k = n.min(max);

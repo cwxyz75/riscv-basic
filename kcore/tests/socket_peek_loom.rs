@@ -81,7 +81,7 @@ fn world() -> Arc<Mutex<SockBuf>> {
 fn reader(sh: Arc<Mutex<SockBuf>>) -> Vec<u8> {
     let mut out = Vec::new();
     while out.len() < TOTAL {
-        let mut claim = Claim::new().unwrap();
+        let mut claim = Claim::new();
         let n = {
             let mut g = sh.lock().unwrap();
             let q = g.queued();

@@ -70314,7 +70314,8 @@ fn job_quotas_stop_an_object_and_an_ipc_hog_and_everything_comes_back() -> Outco
     );
     sys::handle_close(p); // (the process object lives while we hold a handle to it)
     job_settled(j, R::Objects, 0)?;
-    // bytes: a 40 KiB queue budget; the hog gets about that much in and is then refused
+    // bytes: a socket's data is its maker's kernel bytes (IPK2), so the budget is a 256 KiB kernel-bytes limit (the queued-IPC limit stays 40 KiB for the channels
+    // and ports); the hog gets some of it in and is then refused
     ok(
         sys::job_set_limits(
             j,
@@ -70325,18 +70326,18 @@ fn job_quotas_stop_an_object_and_an_ipc_hog_and_everything_comes_back() -> Outco
                 u64::MAX,
                 100,
                 40 * 1024,
-                0,
+                256 * 1024,
                 u64::MAX,
             ],
         ),
-        "a 40 KiB budget",
+        "a 256 KiB kernel-bytes budget",
     )?;
     let (p, _m) = launch_image_in(image, 34, j)?;
     wait_ended(p, 3000)?;
     let kib = sys::process_exit_code(p).a1 as i64;
     ensure!(
-        (30..=40).contains(&kib),
-        "the hog queued {kib} KiB of a 40 KiB budget"
+        (32..=256).contains(&kib),
+        "the hog queued {kib} KiB of a 256 KiB kernel-bytes budget"
     );
     // meanwhile this program (in the root job) was never short: the shared budget is not the
     // hog's to use up

@@ -9,10 +9,10 @@ use crate::job::{JobId, Jobs, JobsAt, Payer, Resource};
 use crate::object::{ObjId, Object, PairTo, Registry, SlotCells, SlotTicket, SlotTickets};
 pub use crate::observe::CallTag;
 use crate::observe::{Arrival, CallRec, CallStart, CallState, Settled, View};
-use crate::sockbuf::{Claim, Page, Payload, SockBuf, Stage, WriteCx, WriteErr, PAGE, SMALL};
-use abi::limits::{
-    CHANNEL_CAPACITY_DEFAULT, MAX_MSG_BYTES, MAX_MSG_HANDLES, SOCKET_IO_MAX, SOCKET_PAGE,
+use crate::sockbuf::{
+    Claim, Page, Payload, SockBuf, Stage, WriteCx, WriteErr, PAGE, PAGE_COST, SMALL,
 };
+use abi::limits::{CHANNEL_CAPACITY_DEFAULT, MAX_MSG_BYTES, MAX_MSG_HANDLES, SOCKET_IO_MAX};
 use abi::rights::{kind, Need, Rights};
 use abi::signals;
 use abi::status::Status;
@@ -1532,7 +1532,7 @@ impl Object for KObj {
                 .saturating_add(if c.floored { CHANNEL_FLOOR_BYTES } else { 0 }),
             // (IPK2: the queue's map, and every page the end owns: its reserve, its queue's pages, those a read holds out)
             KObj::Socket(s) => SOCKET_FLOOR_BYTES
-                .saturating_add((s.buf.pages_owned() as u64).saturating_mul(PAGE as u64)),
+                .saturating_add((s.buf.pages_owned() as u64).saturating_mul(PAGE_COST)),
             _ => 0,
         }
     }
@@ -4598,23 +4598,26 @@ fn socket_of(
 pub const SOCKET_FLOOR_BYTES: u64 = SockBuf::floor_bytes();
 /// What a socket end is charged with its object (IPK2): the reserve, one page ([`SOCKET_PAGE`]), and the queue's map. `Object::record_bytes` gives back the
 /// map and every page the end owns by then.
-pub const SOCKET_END_BYTES: u64 = SOCKET_PAGE as u64 + SOCKET_FLOOR_BYTES;
+pub const SOCKET_END_BYTES: u64 = PAGE_COST + SOCKET_FLOOR_BYTES;
 
 /// One end of a new socket, with no peer yet, charged to `job` (the room was made: a frame of its own, KT13). Its data is made by the caller before any charge.
 #[inline(never)]
-#[allow(clippy::expect_used)] // INVARIANT: `socket_create_in` filled `data` with `socket_data` (and returned on its failure) before the end is made
 fn new_socket_end(reg: &mut Kobjs, q: &mut Quota, data: &mut Vec<SockBuf>) -> ObjId {
-    let buf = data.pop().expect("the end's data was made");
-    q.make(
-        reg,
-        KObj::Socket(SocketEnd {
-            peer: None,
-            buf,
-            peer_closed: false,
-            shut: false,
-            user: 0,
-        }),
-    )
+    let obj = socket_object(data);
+    q.make(reg, obj)
+}
+
+/// The object of a new end around the last data of `data` (a frame of its own: KT13).
+#[inline(never)]
+#[allow(clippy::expect_used)] // INVARIANT: `socket_create_in` filled `data` with `socket_data` (and returned on its failure) before the ends are made
+fn socket_object(data: &mut Vec<SockBuf>) -> KObj {
+    KObj::Socket(SocketEnd {
+        peer: None,
+        buf: data.pop().expect("the end's data was made"),
+        peer_closed: false,
+        shut: false,
+        user: 0,
+    })
 }
 
 /// The data of one end made and added to `out` (a frame of its own: KT13). NO_MEMORY: the heap has no room for the reserve or the queue's map.
@@ -4643,6 +4646,17 @@ pub fn socket_create_in(
     q.objects_with(reg, 2, SOCKET_END_BYTES, abi::deny::SOCKET)?;
     let a = new_socket_end(reg, q, &mut data);
     let b = new_socket_end(reg, q, &mut data);
+    socket_join(reg, table, (a, b))
+}
+
+/// The two new ends joined, their words settled in one take, and a handle of each in the table (the room was made: a frame of its own, KT13).
+#[inline(never)]
+#[allow(clippy::expect_used)] // INVARIANT: `create_room` made room for both handles before the ends were made
+fn socket_join(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    (a, b): (ObjId, ObjId),
+) -> Result<(Handle, Handle), Status> {
     // (the two ends joined and their words settled in one take)
     reg.with_pair_settled(a, Some(b), |_, x, y| {
         if let (Some(KObj::Socket(x)), Some(KObj::Socket(y))) =
@@ -4970,7 +4984,7 @@ impl crate::sockbuf::Charger for PageCharge<'_> {
             None => true,
             Some(j) => self
                 .jobs
-                .at(|jl| jl.charge(j, Resource::KernelBytes, PAGE as u64))
+                .at(|jl| jl.charge(j, Resource::KernelBytes, PAGE_COST))
                 .is_ok(),
         }
     }
@@ -4980,7 +4994,7 @@ impl crate::sockbuf::Charger for PageCharge<'_> {
                 jl.credit(
                     j,
                     Resource::KernelBytes,
-                    (pages.saturating_mul(PAGE)) as u64,
+                    (pages as u64).saturating_mul(PAGE_COST),
                 )
             });
         }
@@ -5088,8 +5102,12 @@ fn socket_claim_reserve(v: &mut View<'_, KObj>, route: &PairTo) -> Result<Option
                 }
             }
             Err(WriteErr::Full) => refused(Err(HotError::Full(Full::SocketRoom))),
-            Err(_) => Settled {
-                out: Err(Status::NoMemory.into()),
+            Err(e) => Settled {
+                out: Err(if e == WriteErr::ShouldWait {
+                    Status::ShouldWait.into()
+                } else {
+                    Status::NoMemory.into()
+                }),
                 changed: before != p.buf.flags(),
                 asserted: 0,
                 arrived: None,
@@ -5245,7 +5263,7 @@ fn socket_claim_make(
         });
     }
     // (the claim's room is made before any lock)
-    let mut claim = Claim::new().map_err(|_| Status::NoMemory)?;
+    let mut claim = Claim::new();
     let n = socket_claim_take(v, (me, peer), max, &mut claim)?;
     Ok(ReadClaim {
         obj: me,
@@ -5338,7 +5356,7 @@ pub fn socket_commit_in(
                 jl.credit(
                     j,
                     Resource::KernelBytes,
-                    (done.freed.saturating_mul(PAGE)) as u64,
+                    (done.freed as u64).saturating_mul(PAGE_COST),
                 )
             });
         }
