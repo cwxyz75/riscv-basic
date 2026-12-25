@@ -1424,6 +1424,7 @@ mod streams {
         assert_eq!(pn::limits::SOMAXCONN, 4096);
         // a memory refusal is its own status (the stack's heap), neither the pool being full nor an account's limit
         assert_eq!(pn::status::NO_MEMORY, 17);
+        assert_eq!(pn::status::ABORTED, 18);
         assert_eq!(
             pn::decode_reply(&pn::encode_reply(9, pn::status::NO_MEMORY, &[])),
             Some((9, 17, &[][..]))
