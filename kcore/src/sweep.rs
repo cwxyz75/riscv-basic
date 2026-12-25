@@ -185,6 +185,7 @@ impl Sweep {
         if sh.restart_due.swap(false, crate::sync::Ordering::SeqCst) {
             sh.epoch_next();
             self.work.clear();
+            self.resume = None;
             self.cursor = 0;
             self.swept = 0;
             sh.set_phase(Phase::Marking);
@@ -298,9 +299,8 @@ impl Sweep {
                 return None;
             }
             s.obj.as_mut().map(|obj| {
-                // (a slice, and in the first the replies staged in the end's call records)
-                let most = 2 * (crate::object::HELD_SLICE_REFS + abi::limits::MAX_MSG_HANDLES);
-                if refs.try_reserve(obj.held_count().min(most)).is_err() {
+                // (the most the slice gives, reserved before it: nothing is allocated under the object's lock, so a push never fails)
+                if refs.try_reserve(obj.held_slice_count(from)).is_err() {
                     return false;
                 }
                 (looked, next) = obj.held_slice(from, &mut |r| {

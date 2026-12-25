@@ -535,6 +535,9 @@ os-models-objects-sweep:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test sweep_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-shade-no-grey was not caught by sweep_concurrency (shuttle)' cargo test -p kcore --release --features fault-shade-no-grey --test sweep_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-born-white was not caught by sweep_concurrency (shuttle)' cargo test -p kcore --release --features fault-born-white --test sweep_concurrency --target-dir target/neg-shuttle
+# IPK4: the marker follows a queue in slices (a cursor by message serial) while a hot read takes messages out behind and ahead of it and a hot write puts one on; its control is the in-flight barrier's
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test slice_concurrency --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-copy-no-barrier was not caught by slice_concurrency (shuttle)' cargo test -p kcore --release --features fault-copy-no-barrier --test slice_concurrency --target-dir target/neg-shuttle
 	@scripts/neg_control.sh 'fault-uncounted-holder was not caught by inflight_oracle' cargo test -p kcore --features fault-uncounted-holder --test inflight_oracle --target-dir target/neg-collect
 	@scripts/neg_control.sh 'fault-born-white was not caught by sweep_slices' cargo test -p kcore --features fault-born-white --test sweep_slices --target-dir target/neg-bw
 	@scripts/neg_control.sh 'fault-insert-no-shade was not caught by sweep_slices' cargo test -p kcore --features fault-insert-no-shade --test sweep_slices --target-dir target/neg-noshade

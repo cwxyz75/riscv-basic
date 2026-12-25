@@ -199,6 +199,15 @@ pub trait Object: Send + 'static {
     fn held_count(&self) -> usize {
         0
     }
+    /// How many references [`Object::held_slice`] from `from` gives at most: what a reader reserves room for before it takes the object's lock, so that nothing is
+    /// allocated under it (the first slice of a channel also gives the replies staged in its call records, all of them; a later slice at most a slice's worth).
+    fn held_slice_count(&self, from: Option<u64>) -> usize {
+        if from.is_none() {
+            self.held_count()
+        } else {
+            0
+        }
+    }
     /// `held`, in a slice (IPK4): the collector and the sweep read a queue a few messages a unit, never the whole of it under one lock. `from` is where the last slice
     /// stopped (`None`: the first slice), the references of at most [`HELD_SLICE_MSGS`] messages (and about [`HELD_SLICE_REFS`] references) are given to `out`, and
     /// the answer is `(messages looked at, where the next slice resumes)`, `None` when the object has no more. A channel's slice goes through the messages that carry
@@ -741,6 +750,10 @@ impl<T: Object> Shared<T> {
     pub fn bound_unreserve(&self, obj: ObjId) {
         with_slot_in(&*self.cells, obj, |s| {
             s.bind_reserved = s.bind_reserved.saturating_sub(1);
+            // (a list that nothing joined, made by a bind that was refused, is not kept: it is charged with the first binding that joins it)
+            if s.bind_reserved == 0 && s.binds.as_ref().is_some_and(|b| b.is_empty()) {
+                s.binds = None;
+            }
         });
     }
 

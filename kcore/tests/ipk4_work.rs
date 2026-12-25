@@ -343,63 +343,88 @@ fn charges_return_to_zero_after_random_operations() {
 }
 
 /// The write barrier covers what changes between two slices of a queue (IPK4, INVARIANTS SW1): a pass over the queue of an end that a table holds a root to, run a unit at
-/// a time over 1,000 messages that all carry handles, with a read (taking carriers out, behind and ahead of the cursor) and a write (a carrier added) between every
-/// two slices, never frees an object a table names (the handles read, the end, its peer), and the queue's own list of carriers agrees with it after every step.
+/// a time over 1,000 messages that all carry handles, with a read (taking carriers out, behind and ahead of the cursor), a held read that is put back (`channel_take`,
+/// `channel_abort`: the message leaves the queue's order for a while and comes back at its serial) and a write (a carrier added) between every two slices, never frees an
+/// object a table names (the handles read, the end, its peer), and the queue's own list of carriers agrees with it after every step. Run over the collector's pass
+/// and over the whole-graph sweep's marker.
+fn churn(seed: u64, sweep: bool) {
+    let mut rng = Rng::new(seed);
+    let mut own = kcore::ipc::KOwned::new();
+    let mut jobs = Jobs::new();
+    let mut t = HandleTable::new(1 << 16);
+    let (a, b);
+    {
+        let mut reg = own.cx();
+        reg.set_object_cap(1 << 22);
+        (a, b) = channel_create(&mut reg, &mut t).unwrap();
+        fill(&mut reg, &mut t, &mut jobs, a, b, 1000, &|_| true);
+    }
+    if sweep {
+        let roots: Vec<ObjId> = t.objects().collect();
+        assert!(own.sweep_begin(&roots));
+    } else {
+        assert!(own.pass_begin());
+    }
+    let mut steps = 0;
+    loop {
+        let step = if sweep {
+            own.sweep_step(1)
+        } else {
+            own.pass_step(1)
+        };
+        if let SweepStep::Done(_) = step {
+            break;
+        }
+        steps += 1;
+        assert!(steps < 100_000);
+        let mut reg = own.cx();
+        match rng.below(5) {
+            0 => {
+                // a reader takes a few messages out (their handles go to the table: shaded at take-out)
+                for _ in 0..rng.below(40) {
+                    let _ = channel_read_in(&mut reg, &mut t, b, 0, 4, &mut jobs);
+                }
+            }
+            1 => {
+                // a writer puts carriers on the end of the queue (counted before the barrier)
+                for _ in 0..rng.below(8) {
+                    let e = event_create(&mut reg, &mut t).unwrap();
+                    let _ = channel_write_in(&mut reg, &mut t, a, b"", &[e], &mut jobs);
+                }
+            }
+            2 => {
+                // a held read that is ended with nothing taken: the message goes back where it was
+                for _ in 0..rng.below(6) {
+                    if let Ok(h) = kcore::ipc::channel_take(&mut reg, &t, b, None, 0, 4) {
+                        kcore::ipc::channel_abort(&mut reg, h);
+                    }
+                }
+            }
+            _ => {}
+        }
+        for h in t.objects() {
+            assert!(
+                own.reg.is_alive(h),
+                "seed {seed} sweep {sweep} step {steps}: an object a table names was freed"
+            );
+        }
+    }
+    for h in t.objects() {
+        assert!(own.reg.is_alive(h), "seed {seed}: freed at the end");
+    }
+    kcore::ipc::audit_bound_index(&own.reg).unwrap();
+}
+
 #[test]
 fn a_queue_that_changes_between_slices_loses_nothing() {
     for seed in 0..12u64 {
-        let mut rng = Rng::new(seed);
-        let mut own = kcore::ipc::KOwned::new();
-        let mut jobs = Jobs::new();
-        let mut t = HandleTable::new(1 << 16);
-        let (a, b);
-        {
-            let mut reg = own.cx();
-            reg.set_object_cap(1 << 22);
-            (a, b) = channel_create(&mut reg, &mut t).unwrap();
-            // (a second pair, whose ends sit in the first's queue: candidates the pass must follow into the queue)
-            fill(&mut reg, &mut t, &mut jobs, a, b, 1000, &|_| true);
-        }
-        let mut held: Vec<Handle> = Vec::new();
-        assert!(own.pass_begin());
-        let mut steps = 0;
-        loop {
-            let step = own.pass_step(1);
-            if let SweepStep::Done(_) = step {
-                break;
-            }
-            steps += 1;
-            assert!(steps < 100_000);
-            let mut reg = own.cx();
-            match rng.below(4) {
-                0 => {
-                    // a reader takes a few messages out (their handles go to the table: shaded at take-out)
-                    for _ in 0..rng.below(40) {
-                        if let Ok(m) = channel_read_in(&mut reg, &mut t, b, 0, 4, &mut jobs) {
-                            held.extend(m.handles);
-                        }
-                    }
-                }
-                1 => {
-                    // a writer puts carriers on the end of the queue (counted before the barrier)
-                    for _ in 0..rng.below(8) {
-                        let e = event_create(&mut reg, &mut t).unwrap();
-                        let _ = channel_write_in(&mut reg, &mut t, a, b"", &[e], &mut jobs);
-                    }
-                }
-                _ => {}
-            }
-            for h in t.objects() {
-                assert!(
-                    own.reg.is_alive(h),
-                    "seed {seed} step {steps}: an object a table names was freed"
-                );
-            }
-        }
-        for h in t.objects() {
-            assert!(own.reg.is_alive(h), "seed {seed}: freed at the end");
-        }
-        kcore::ipc::audit_bound_index(&own.reg).unwrap();
-        let _ = held;
+        churn(seed, false);
+    }
+}
+
+#[test]
+fn the_sweeps_marker_over_a_queue_that_changes_between_slices_loses_nothing() {
+    for seed in 0..12u64 {
+        churn(seed, true);
     }
 }

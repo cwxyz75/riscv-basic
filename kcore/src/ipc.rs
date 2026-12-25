@@ -409,6 +409,18 @@ impl Channel {
                 .any(|s| !self.queue.msgs.contains_key(s)))
     }
 
+    /// How many handles the replies staged in this end's call records hold.
+    fn staged_handles(&self) -> usize {
+        if self.calls.replied_count() == 0 {
+            return 0;
+        }
+        self.calls
+            .values()
+            .filter_map(CallRec::reply)
+            .map(|m| m.handles.len())
+            .fold(0usize, usize::saturating_add)
+    }
+
     /// The objects named by the replies staged in this end's call records (a frame of its own: KT13).
     #[inline(never)]
     fn staged_refs(&self, out: &mut dyn FnMut(ObjId)) {
@@ -976,14 +988,22 @@ impl PortObj {
             if self.bindings >= MAX_BINDINGS_PER_OBJECT {
                 return Err(Status::Quota);
             }
-            if self.room(true).is_err() {
-                return Err(Status::NoMemory);
-            }
         }
+        // (the charge comes before the room: the index of keys is allocated, and kept for the life of the port, only for a bind the job has paid for)
         let cost = self.bind_charge();
         if let Some(j) = job {
             jobs.at(|jl| jl.charge(j, Resource::IpcBytes, cost))
                 .map_err(|e| e.status())?;
+        }
+        if !cfg!(feature = "fault-bind-check-apart") && self.room(true).is_err() {
+            if let Some(j) = job {
+                jobs.at(|jl| jl.credit(j, Resource::IpcBytes, cost));
+            }
+            // (the index made for it, if this was the first, is not paid for: it goes)
+            if !self.keys_paid && self.bindings == 0 {
+                self.keys = None;
+            }
+            return Err(Status::NoMemory);
         }
         Ok(())
     }
@@ -1732,6 +1752,22 @@ impl Object for KObj {
                 }
             }
         }
+    }
+
+    fn held_slice_count(&self, from: Option<u64>) -> usize {
+        let KObj::Channel(c) = self else {
+            return if from.is_none() { self.held_count() } else { 0 };
+        };
+        let staged = if from.is_none() {
+            c.staged_handles()
+        } else {
+            0
+        };
+        // (a slice stops after the message that takes it to `HELD_SLICE_REFS`: at most that and one more message's handles)
+        staged.saturating_add(
+            c.queued_handles
+                .min(crate::object::HELD_SLICE_REFS + abi::limits::MAX_MSG_HANDLES),
+        )
     }
 
     fn held_slice(&self, from: Option<u64>, out: &mut dyn FnMut(ObjId)) -> (usize, Option<u64>) {
