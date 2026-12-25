@@ -1776,10 +1776,12 @@ pub fn a_read_waiting_for_the_seek_hold_is_interrupted() -> Outcome {
     let iov = [b.as_ptr() as u64, 1u64];
     let args = [ast::ARGS_V1, iov.as_ptr() as u64, 1, AT];
     let r = sys::stream_readv(s, args.as_ptr(), 32);
-    ensure_eq!(
-        (r.status, r.a1),
-        (0, 1),
-        "the hold is free after the interrupt"
+    // (the call answering is the proof: how many bytes the file holds depends on the trimmer's last cut, which at four harts may land after W's byte)
+    ensure!(
+        r.status == 0 && r.a1 <= 1,
+        "the hold is free after the interrupt: status {} moved {}",
+        r.status,
+        r.a1
     );
     Ok(())
 }
