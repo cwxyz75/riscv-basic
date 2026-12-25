@@ -240,8 +240,8 @@ impl Special {
     }
 
     /// Take the event a bundle gave, as the description's flags.
-    pub(crate) fn take_event(&self, ev: u64) -> bool {
-        self.flags.take_event(ev)
+    pub(crate) fn take_event(&self, ev: u64, others: &[u64]) -> bool {
+        self.flags.take_event(ev, others)
     }
 
     /// What a started program is told of this description (DSC2): the handles it holds (not duplicated here) and what else the kind needs.

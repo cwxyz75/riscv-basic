@@ -166,7 +166,8 @@ impl Stream {
 
     /// What `poll` and epoll are told of it, asked for `want`.
     pub fn look(&self, want: i16) -> Look {
-        let flags = self.flags.flags();
+        // (`SHUT_RD` is a `socketpair` end's alone: no look at the event for the others)
+        let flags = if self.pair { self.flags.flags() } else { 0 };
         let local = Local {
             shut_rd: flags & SHUT_RD != 0,
             shut_wr: self.shut_wr.load(Ordering::Relaxed),
@@ -802,7 +803,14 @@ fn fail(status: impl Into<i32>) -> c_int {
 pub fn fork_prepare() -> Result<(), c_int> {
     // (every description that has flags to share is made to share them: the child's copy of the word then names the event the parent's does, DSC3. Before the
     // lock owners are held: this makes events, which may fail, and the walk is one pass over the descriptors, once per fork)
-    let held: Vec<Entry> = FDS.lock().iter().map(|(_, e)| e.clone()).collect();
+    let mut held: Vec<Entry> = Vec::new();
+    {
+        let t = FDS.lock();
+        if held.try_reserve_exact(t.iter().count()).is_err() {
+            return Err(12);
+        }
+        held.extend(t.iter().map(|(_, e)| e.clone()));
+    }
     let mut shared = Ok(());
     for e in &held {
         let r = match e {

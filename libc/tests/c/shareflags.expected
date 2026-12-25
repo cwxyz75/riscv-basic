@@ -1,4 +1,7 @@
 ok: a pipe
+ok: four bytes written to a pipe of one process
+ok: and read
+ok: a read that finds bytes makes one system call, unshared
 ok: it blocks
 ok: a fork child inherits the flag as the parent set it
 ok: the parent sees what the child cleared
@@ -12,7 +15,7 @@ ok: a started program clears it
 ok: and the parent sees that
 ok: four bytes written
 ok: and read
-ok: a read that finds bytes makes one system call, shared or not
+ok: a read that finds bytes makes one system call, shared
 ok: an eventfd blocks
 ok: a fork child sets its flag
 ok: the parent sees it: EAGAIN

@@ -106,8 +106,16 @@ static int run_test(void) {
     int p[2], sv[2];
     char c;
 
-    /* a pipe, over fork */
+    /* a pipe: the bytes of an unshared one are read in one call */
     CHECK(pipe(p) == 0, "a pipe");
+    CHECK(write(p[1], "wxyz", 4) == 4, "four bytes written to a pipe of one process");
+    unsigned long first = os_syscalls();
+    char b0[8];
+    ssize_t n0 = read(p[0], b0, sizeof b0);
+    unsigned long used0 = os_syscalls() - first;
+    CHECK(n0 == 4, "and read");
+    CHECK(COUNTED || used0 == 1, "a read that finds bytes makes one system call, unshared");
+    /* over fork */
     CHECK(!nonblock(p[0]), "it blocks");
     set_nonblock(p[0], 1);
     CHECK(forked_change(p[0], 'c', 1), "a fork child inherits the flag as the parent set it");
@@ -131,7 +139,7 @@ static int run_test(void) {
     ssize_t n = read(p[0], buf, sizeof buf);
     unsigned long used = os_syscalls() - before;
     CHECK(n == 4, "and read");
-    CHECK(COUNTED || used == 1, "a read that finds bytes makes one system call, shared or not");
+    CHECK(COUNTED || used == 1, "a read that finds bytes makes one system call, shared");
     close(p[0]);
     close(p[1]);
 

@@ -75,6 +75,19 @@ impl<R: Fn()> Cell for Machine<'_, R> {
     }
 }
 
+/// Is `ev` an event we may signal, and not one of the record's other objects (an eventfd's own counter event uses the same bits for other things)?
+fn is_flag_event(ev: u64, others: &[u64]) -> bool {
+    use rt::abi::{info::kind, rights::Rights};
+    let Ok(b) = sys::handle_basic(ev) else {
+        return false;
+    };
+    b.kind == kind::EVENT
+        && b.rights & Rights::SIGNAL.0 as u64 != 0
+        && !others
+            .iter()
+            .any(|&h| sys::handle_basic(h).is_ok_and(|o| o.koid == b.koid))
+}
+
 /// The flags of one description.
 pub struct Shared(AtomicU64);
 
@@ -86,8 +99,8 @@ impl Shared {
     /// The flags of a description another process shares, from its event (`ev`, which is ours: the handle is closed with this): the description's flags are the
     /// event's from now on. False, and `ev` is still the caller's, if it is not an object whose signals can be read or the description is shared already.
     /// Only for a description nobody else uses yet (one just made from a bundle).
-    pub fn take_event(&self, ev: u64) -> bool {
-        if ev == 0 || ev >> 63 != 0 || sys::object_signals(ev).status != 0 {
+    pub fn take_event(&self, ev: u64, others: &[u64]) -> bool {
+        if ev == 0 || ev >> 63 != 0 || !is_flag_event(ev, others) {
             return false;
         }
         let w = self.0.load(Ordering::SeqCst);

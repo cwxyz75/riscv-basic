@@ -417,9 +417,9 @@ pub(crate) fn receive(h: u64) -> bool {
 
 /// A description of one of the three kinds that takes the event of the flags its sender shares (one that cannot be taken is closed, and the record's own
 /// flag bits stand).
-fn special(sp: Arc<crate::fdkinds::Special>, event: Option<u64>) -> Entry {
+fn special(sp: Arc<crate::fdkinds::Special>, event: Option<u64>, others: &[u64]) -> Entry {
     if let Some(ev) = event {
-        if !sp.take_event(ev) {
+        if !sp.take_event(ev, others) {
             sys::handle_close(ev);
         }
     }
@@ -445,7 +445,7 @@ fn take(e: fdbundle::Entry<'_>, later: &mut Vec<Later>, have_cwd: &mut bool) -> 
             );
             if let Entry::Stream(s) = &made {
                 // (the event's bits are the flags when the record has one; the record's own are what they were when it was made)
-                if !e.event.is_some_and(|ev| s.flags.take_event(ev)) {
+                if !e.event.is_some_and(|ev| s.flags.take_event(ev, e.handles)) {
                     if let Some(ev) = e.event {
                         sys::handle_close(ev);
                     }
@@ -480,14 +480,17 @@ fn take(e: fdbundle::Entry<'_>, later: &mut Vec<Later>, have_cwd: &mut bool) -> 
             )
             .map_err(|_| ())?,
             e.event,
+            e.handles,
         ),
         Body::Timer { clock } => special(
             crate::fdkinds::from_timer(e.handles[0], *clock, nonblock),
             e.event,
+            e.handles,
         ),
         Body::Signal { mask } => special(
             crate::fdkinds::from_signal(*mask, nonblock).map_err(|_| ())?,
             e.event,
+            e.handles,
         ),
         Body::Epoll => Entry::Epoll(crate::poll::new_set().map_err(|_| ())?),
         Body::Alias { of } => fd::lookup(*of as c_int).ok_or(())?,
