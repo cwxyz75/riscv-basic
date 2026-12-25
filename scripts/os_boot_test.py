@@ -47,6 +47,7 @@ DEFAULT_MACHINE = "virt,aia=aplic-imsic,iommu-sys=on"
 # a healthy suite several times over; a fixed total budget then reads that slowness as a failure.
 TIMEOUT = int(os.environ.get("OS_BOOT_TIMEOUT", "1800"))
 STALL = int(os.environ.get("OS_BOOT_STALL", "180"))
+PEEK = int(os.environ.get("OS_BOOT_PEEK", "45"))  # seconds of silence after which the harts are looked at once, with no kill (`wait_streaming`)
 TIMEOUT_REASON = [f"timed out after {TIMEOUT} s"]
 
 # Tests the kernel must report, by name. A kernel that silently drops a test must
@@ -987,6 +988,7 @@ def wait_streaming(proc, started, last_out, chunks):
     import time
     status, timed_out = None, False
     next_beat = started + BEAT
+    peeked = None  # (the `last_out` time a silence was looked at for: one look per silence)
     while True:
         try:
             status = proc.wait(timeout=1)
@@ -1000,6 +1002,14 @@ def wait_streaming(proc, started, last_out, chunks):
                 last = done[-1][7:].split(b" ")[0].decode(errors="replace") if done else "(none yet)"
                 print(f"## boot progress: {now - started:.0f} s on the host, {len(done)} tests done, last: {last}", file=sys.stderr, flush=True)
                 next_beat = now + BEAT
+            if now - last_out[0] > PEEK and peeked != last_out[0] and now - started <= TIMEOUT:
+                # A silence that is not yet a stall (STALL is longer than a job's last minutes: the streams epic's smoke a hung with no output from 195 s of its boot, and the 10-minute
+                # job was cut at 375 s, five seconds before STALL would have looked): the harts are looked at once now, and the boot goes on (red epic gate 51752444718).
+                peeked = last_out[0]
+                done = [c for c in list(chunks) if c.startswith(b"##TEST ")]
+                last = done[-1][7:].split(b" ")[0].decode(errors="replace") if done else "(none yet)"
+                print(f"## no output for {now - last_out[0]:.0f} s (the last test done: {last}); the harts, once:{stall_diagnosis()}", file=sys.stderr, flush=True)
+                continue
             if now - started > TIMEOUT:
                 TIMEOUT_REASON[0] = f"timed out after {TIMEOUT} s" + stall_diagnosis()
             elif now - last_out[0] > STALL:

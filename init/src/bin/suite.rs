@@ -19183,21 +19183,34 @@ fn a_supply_from_a_swapped_source_ends_when_the_supplier_is_interrupted() -> Out
 fn a_supply_does_not_read_a_swapped_source_page_the_destination_has() -> Outcome {
     av_rig(&[2], |rig| {
         let (pager, ch, pv, first) = av_supply_setup(rig, 4)?;
-        // (every page of the destination is there already: supplied from sources of their own, and kept)
-        for k in 0..4u64 {
-            let src = vmo(1)?;
-            ok(sys::vmo_write(src, 0, [9u8].as_ptr(), 1), "fill a source")?;
-            ok(
-                sys::pager_supply(pager, pv, k * 4096, 4096, src, 0),
-                "supply the destination's page",
-            )?;
-            sys::handle_close(src);
-            // (written: a dirty page is not one the machine's reclaim drops, as it drops a clean page of a pager's VMO when it is short of memory, as this machine is)
-            ok(
-                sys::vmo_write(pv, k * 4096, [1u8].as_ptr(), 1),
-                "make the destination's page dirty",
-            )?;
+        // (every page of the destination is there already, and dirty: a dirty page is not one the machine's reclaim drops, as it drops a clean page of a pager's VMO when it
+        // is short of memory, as this machine is. The page is made by the write itself, which asks the pager for it, and `av_dst_server` answers: a page supplied first and
+        // written after can be dropped between the two, and then the write waits for a pager nobody serves, on the one thread that answers the swap areas' writes: red
+        // epic gate 51752444718, smoke a hung here with no output for 400 s, as T392's did in the readback of the first test)
+        for (a, x) in [
+            (&AV_DST_PAGER, pager),
+            (&AV_DST_CH, ch),
+            (&AV_DST_VMO, pv),
+            (&AV_DST_FIRST, first),
+            (&AV_DST_SERVED, 0),
+        ] {
+            a.store(x, Ordering::SeqCst);
         }
+        AV_DST_STOP.store(0, Ordering::SeqCst);
+        let server = new_thread(av_dst_server, 0)?;
+        let dirtied = (|| -> Outcome {
+            for k in 0..4u64 {
+                ok(
+                    sys::vmo_write(pv, k * 4096, [1u8].as_ptr(), 1),
+                    "make the destination's page dirty",
+                )?;
+            }
+            Ok(())
+        })();
+        AV_DST_STOP.store(1, Ordering::SeqCst);
+        sys::object_wait(server, sig::TERMINATED, sys::clock_get() + 5000);
+        sys::handle_close(server);
+        dirtied?;
         let on_swap = av_on_swap(rig, None, 4);
         let t = av_spawn(av_supplier, 1)?;
         AV_GO[1].store(1, Ordering::SeqCst);
