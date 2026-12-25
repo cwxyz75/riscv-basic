@@ -32,7 +32,7 @@ GATE_BUDGET_MINUTES = 10  # TESTING.md: every job of ci.yml may take at most thi
 # TESTING.md, "Budgets": the one exception, the tool-build job (CI's QEMU into the cache: seconds when warm, a build when cold). It runs no
 # make target, starts nothing, and only calls the install action in `mode: fill`; every job that uses CI's QEMU needs it.
 TOOL_BUILD_JOB, TOOL_BUILD_BUDGET_MINUTES = "qemu", 20
-JOB_BUDGET_MINUTES = {"shell-test": 20}  # TESTING.md, "Budgets": the shell test grew past 10 minutes with OF5's ctest steps (2026-12-04)
+JOB_BUDGET_MINUTES = {"shell-test": 20, "shell-test-2": 20, "shell-test-3": 20}  # TESTING.md, "Budgets": the shell test grew past 10 minutes with OF5's ctest steps (2026-12-04)
 # Soak targets that CI runs split into smaller jobs: the soak workflow may name the parts instead.
 SOAK_SPLIT = {"os-boot-test": ["os-boot-test-main", "os-boot-test-rr", "os-boot-test-release"]}
 # Targets besides the smoke ones that ci.yml may run: parts of a smoke target that CI runs as their own jobs.
@@ -441,7 +441,7 @@ def check_tiers():
         for t in targets:
             if t not in allowed and t not in rules:
                 out.append(f"ci.yml: job {name} runs `make {t}`, which is not a target")
-            elif t not in allowed and t not in ("os-interactive", "fetch-third-party"):
+            elif t not in allowed and t not in ("os-interactive", "os-shell-image", "fetch-third-party"):
                 out.append(f"ci.yml (the merge gate) runs `make {t}`, which is not a smoke target (TESTING.md)")
         # OD405: a job that is not limited to the epic gate builds only: its make targets are feature targets (or the clippy half
         # `lint-target`), and a step of it that runs a test is limited to the epic gate by its own `if:`.

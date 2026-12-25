@@ -6,7 +6,9 @@ Expectations are derived by hand from S4-SPEC.md section 8 (not from a run). The
 what is typed after the prompt, so a command shows up as `$ <command>` on one line; a prompt
 with nothing typed yet is unterminated and joins the next thing printed (`$ ^C`).
 
-Usage: s4e_shell_test.py INTERACTIVE_KERNEL_ELF [--break-expectation]
+Usage: s4e_shell_test.py INTERACTIVE_KERNEL_ELF [--part N] [--break-expectation]
+Three parts, each a boot of its own (`S4_PART=N` is the same as `--part N`; the default runs all three one after the other).
+`S4_TRACE=1` prints when each step began and how long it took.
 """
 # 100 spawns may take at most this many times the calibration step below. A healthy kernel measures 4.1 to 4.2 (locally); the old bound of
 # 8 s was 2.7 times the healthy 3 s, and 11 keeps that margin while the old 12.9 s regression (ratio about 18) still fails.
@@ -18,6 +20,10 @@ import time
 
 sys.path.insert(0, os.path.dirname(__file__))
 import s4a_serial_test as base  # noqa: E402
+import posix_tests  # noqa: E402
+
+
+TRACE = bool(os.environ.get("S4_TRACE"))
 
 
 def fail(session, msg):
@@ -43,6 +49,7 @@ class Session(base.Session):
 
     def __init__(self, kernel):
         self.partial = b""
+        self.began = time.time()
         self.wait_for_prompt = True
         super().__init__(kernel)
 
@@ -76,6 +83,8 @@ class Session(base.Session):
             self.prompt()
         t0 = time.time()
         r = super().step(send, want, what)
+        if TRACE:  # (S4_TRACE=1: when each step began, in seconds since the session began, to balance the parts)
+            print(f"trace {t0 - self.began:7.1f} s +{time.time() - t0:5.1f} s: {what}", flush=True)
         # (the shell test has a 7-minute budget in CI: a step that takes long says so, to find where the time goes)
         if time.time() - t0 >= 3:
             print(f"slow step ({time.time() - t0:.1f} s): {what}", flush=True)
@@ -110,17 +119,60 @@ def make_volume():
     return here, img
 
 
-def main():
-    here, img = make_volume()
-    # (a PCI function behind the IOMMU, at the slot `devmgr`'s first block device has in the boot harness: since IOMMU12 the kernel
-    # admits no virtio-mmio device, and `devmgr` serves disks only on PCI since IOMMU10)
-    Session.EXTRA_ARGS = ["-drive", f"file={img},if=none,format=raw,id=pd0",
-                          "-device", "virtio-blk-pci,iommu_platform=on,disable-legacy=on,addr=0x5,drive=pd0,num-queues=1"]
-    Session.RAM = "512M"  # (a hundred live `busybox sleep` programs are about 150 MiB, QDEF1; the 256 MiB machine holds 95)
-    s = Session(sys.argv[1])
-    s.skip_to(BANNER, "the banner")
-    step = s.step
 
+HERE_C = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "libc", "tests", "c")
+
+
+# What the host says each C program prints (`posix_tests.py`; on a Linux host, CI, it is built and run live and must equal the committed transcript: some
+# seconds to a minute each) is worked out by one thread meanwhile, in the order the part needs it, while the guest runs the steps before, and not at
+# the step that needs it with the guest idle at its prompt (on CI that was a third of this job's time).
+EXPECTED = {
+    "mmap": posix_tests.mmap_expected,
+    "pts": posix_tests.pts_expected,
+    "pshared_c": posix_tests.pshared_c_expected,
+    "pshared": posix_tests.pshared_expected,
+    "malloc": posix_tests.malloc_c_expected,
+    "fdthreads": posix_tests.fdthreads_c_expected,
+    "limits": lambda: posix_tests.wait_c_expected("limits"),
+    "files": posix_tests.files_c_expected,
+    "paths": lambda: posix_tests.wait_c_expected("paths", "paths"),
+    "rwlock": posix_tests.rwlock_c_expected,
+}
+# the transcripts each section reads, in the order it reads them (a name that is not fetched is never read: the section does not ask)
+NEEDS = {}
+_results = {}
+
+
+def start_expected(names):
+    """Work out the transcripts of `names` (in this order) in one thread: they run host programs that share a build directory."""
+    import threading
+    done = {n: threading.Event() for n in names}
+
+    def work():
+        for n in names:
+            try:
+                _results[n] = (EXPECTED[n](), None)
+            except BaseException as e:  # (a `SystemExit` that says the host's transcript is not the committed one: raised where it is read)
+                _results[n] = (None, e)
+            done[n].set()
+    _results.clear()
+    _results.update({"_done": done})
+    threading.Thread(target=work, daemon=True).start()
+
+
+def expect(name):
+    """The transcript, once the thread has it (an error it met is raised here)."""
+    _results["_done"][name].wait()
+    value, err = _results[name]
+    if err is not None:
+        raise err
+    return value
+
+
+
+def sec_basics(s):
+    step = s.step
+    step_re = lambda send, want, what: expect_re(s, send, want, what)
     # builtins
     step(b"help\n", [b"$ help", b"builtins: cd pwd exit help halt",
                      b"programs: ls cat echo probe spin hog bomb ipchog"], "help")
@@ -628,6 +680,11 @@ def main():
     step(b"print $r.status\n", [b"$ print $r.status", b"-1"], "the killed job's status")
     step(b"echo done\n", [b"$ echo done", b"done"], "the shell after the jobs")
 
+
+def sec_busybox(s):
+    step = s.step
+    step_re = lambda send, want, what: expect_re(s, send, want, what)
+    step(b"rmany = 0\n", [b"$ rmany = 0"], "a binding for the result of the job waited for below (`set` changes only a binding that exists)")
     # BusyBox applets (UV8): the real upstream programs, the subset in third_party/busybox/config
     cpus = os.environ.get("OS_SMP", "1").encode()
     step(b"busybox echo hello from busybox\n", [b"$ busybox echo hello from busybox", b"hello from busybox"], "an applet: echo")
@@ -682,20 +739,6 @@ def main():
     step(b"busybox base64 hello.txt\n", [b"$ busybox base64 hello.txt", base64.b64encode(hello).strip()], "an applet: base64")
     step(b"busybox sha1sum hello.txt\n", [b"$ busybox sha1sum hello.txt", hashlib.sha1(hello).hexdigest().encode() + b"  hello.txt"], "an applet: sha1sum")
     step(b"busybox nosuchapplet\n", [b"$ busybox nosuchapplet", b"nosuchapplet: applet not found", b"[exit 127]"], "an unknown applet")
-
-    def step_re(send, want, what):
-        """Like `step`, but an expected line may be a compiled regex (matched in full)."""
-        s.prompt()
-        s.p.stdin.write(send)
-        s.p.stdin.flush()
-        out = []
-        for w in want:
-            got = s.next_line(what)
-            ok = w.fullmatch(got) if hasattr(w, "fullmatch") else got == w
-            if not ok:
-                fail(s, f"{what}: expected {getattr(w, 'pattern', w)!r}, got {got!r}")
-            out.append(got)
-        return out
 
     # a pipeline has no count of stages (it was refused above 16: "too many commands in pipeline"), and a canonical line may be 4095 bytes
     # (it was cut at 255): twenty stages, every one of them the foreground job's, are ended by one Ctrl-C and none is left
@@ -806,6 +849,7 @@ def main():
     step(b"busybox hush -c '{ busybox echo a; echo b; } > /tmp/g; busybox cat /tmp/g'\n", [b"$ busybox hush -c '{ busybox echo a; echo b; } > /tmp/g; busybox cat /tmp/g'", b"a", b"b"], "hush: a started program inherits a redirected file")
     # (globbing reads the working directory: the fixtures are hello.txt, lines.txt and sub/inner.txt)
     step(b"busybox hush -c 'echo *.txt; echo sub/*; echo nomatch*'\n", [b"$ busybox hush -c 'echo *.txt; echo sub/*; echo nomatch*'", b"hello.txt lines.txt", b"sub/inner.txt", b"nomatch*"], "hush: globs match what is there and stay as written when nothing is")
+
     # no depth limit of the shell's own (QDEF1): a chain of eight programs, each started by the one before, runs (what bounds it is the file servers'
     # accounts, sixteen deep, OD414)
     step(b"busybox env busybox env busybox env busybox env busybox env busybox env busybox env busybox env busybox echo eight\n",
@@ -898,63 +942,97 @@ def main():
             left, deadline = n, time.time() + base.TIMEOUT
         if time.time() > deadline:
             fail(s, f"what the program started is still running ({n} left) with none ended for {base.TIMEOUT:.0f} s after its end (the chain ends with its root)")
-    step(b"set r = wait $many\n", [b"$ set r = wait $many"], "wait for it")
+    step(b"set rmany = wait $many\n", [b"$ set rmany = wait $many"], "wait for it")
+
+
+def sec_libc_signals_mmap(s):
+    step = s.step
+    step_re = lambda send, want, what: expect_re(s, send, want, what)
     # signals (S11, OD119): the same C program the host runs; its output (the host's) is the expected transcript
     expected = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "libc", "tests", "c", "signals.expected"), "rb").read().splitlines()
     step(b"ctest signals\n", [b"$ ctest signals"] + expected, "signals: the C library's subset, interrupted waits, signals between programs")
     # mmap of files (S11-MMAP): the same C program the host runs, its transcript (the host's, `mmap.expected`) the expected lines; then the Open POSIX Test
     # Suite's `mmap` and `munmap` conformance tests (fetched, pinned by sha256), whose host transcript is built by `posix_tests.py`
-    here_c = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "libc", "tests", "c")
-    import posix_tests
-    mm = [l.encode() for l in posix_tests.mmap_expected()]
+    mm = [l.encode() for l in expect("mmap")]
     step(b"ctest mmap\n", [b"$ ctest mmap"] + mm, "mmap: files private and shared, mprotect, msync, MAP_FIXED over a mapping, two processes")
     step(b"ctest mmap resize\n", [b"$ ctest mmap resize", b"grow under a shared mapping: ok", b"grow under a private mapping: ok", b"shrink under a private mapping: ok",
           b"errors: a directory EISDIR, an offset that overflows EOVERFLOW",
           b"exec: mmap ENOTSUP, mprotect of a private mapping EACCES, of a read-only private one EACCES", b"grow after it is unmapped: ok", b"shrink after it is unmapped: ok"],
          "mmap: neither kind of mapping stops its file from growing; nor does either stop it from shrinking (STR24: a cut is the content size's, ABI 36.0)")
     # a file on the disk volume (T316): fsd's page cache is a pager VMO per file; read-only and private mappings, coherent with read and write
-    disk_exp = open(os.path.join(here_c, "mmap_disk.expected"), "rb").read().splitlines()
+    disk_exp = open(os.path.join(HERE_C, "mmap_disk.expected"), "rb").read().splitlines()
     step(b"ctest mmap disk /mnt/store\n", [b"$ ctest mmap disk /mnt/store"] + disk_exp, "mmap of a disk file: read-only and private mappings follow read, write and truncate (fsd's page cache, T316)")
     if posix_tests.fetched():
-        pts = [l.encode() for l in posix_tests.pts_expected()]
+        pts = [l.encode() for l in expect("pts")]
         step(b"ctest pts\n", [b"$ ctest pts"] + pts, "the Open POSIX Test Suite's mmap and munmap tests: the verdict of each as on a Linux host")
     else:
         print("the Open POSIX Test Suite is not fetched (make fetch-third-party): its step is skipped", flush=True)
+
+
+def sec_pshared(s):
+    step = s.step
+    step_re = lambda send, want, what: expect_re(s, send, want, what)
     # process-shared synchronisation (OF5): a shared mutex, condition variable, barrier, read-write lock and semaphore between a process and its forked child, a named
     # semaphore, robust mutexes (EOWNERDEAD and the rest) and broadcasts by requeue: the same C program as the host's, whose transcript (a Linux host's, `pshared.expected`) the
     # expected lines are. The shell test boots at OS_SMP harts (CI: the smp-2 and smp-4 runs of it).
-    ps = [l.encode() for l in posix_tests.pshared_c_expected()]
+    ps = [l.encode() for l in expect("pshared_c")]
     step(b"ctest pshared\n", [b"$ ctest pshared"] + ps, "pshared: a shared mutex, condition variable, barrier, read-write lock and semaphore between two processes, a named semaphore, robust mutexes")
     # the Open POSIX tests of the same interfaces, once the group has been run against the fetched suite (its transcript is then committed: `posix_tests.py --pshared-write`)
     if posix_tests.fetched():
-        pg = posix_tests.pshared_expected()
+        pg = expect("pshared")
         if pg is not None:
             step(b"ctest pts pshared\n", [b"$ ctest pts pshared"] + [l.encode() for l in pg], "the Open POSIX Test Suite's process-shared tests: the verdict of each as on a Linux host")
         else:
             print("the Open POSIX process-shared group has no committed transcript (pts.pshared.expected): its step is skipped", flush=True)
+
+
+def sec_threads(s):
+    step = s.step
+    step_re = lambda send, want, what: expect_re(s, send, want, what)
     # the allocator under threads (LSC1): eight threads allocate, free and pass blocks to each other, then eight more; the host's transcript (`malloc.expected`)
-    mc = [l.encode() for l in posix_tests.malloc_c_expected()]
+    mc = [l.encode() for l in expect("malloc")]
     step(b"ctest malloc\n", [b"$ ctest malloc"] + mc, "malloc under threads: mixed sizes, aligned blocks, realloc and frees across threads")
     # the descriptor table under threads (LSC2): a thread inside a read blocks nothing of another's, descriptors share a description, the table grows; the host's transcript
-    ft = [l.encode() for l in posix_tests.fdthreads_c_expected()]
+    ft = [l.encode() for l in expect("fdthreads")]
     step(b"ctest fdthreads\n", [b"$ ctest fdthreads"] + ft, "the fd table under threads: open, stat, dup and close while another thread is inside a read; 2000 descriptors; writers on one description")
+
+
+def sec_limits(s):
+    step = s.step
+    step_re = lambda send, want, what: expect_re(s, send, want, what)
     # the C library's tables have no count (LLIM2, OD406): 2000 streams, 1000 atexit handlers, thousands of thread keys, select past 1023, 200 popens; a Linux host's transcript (`limits.expected`)
-    lm = [l.encode() for l in posix_tests.wait_c_expected("limits")]
+    lm = [l.encode() for l in expect("limits")]
     step(b"ctest limits\n", [b"$ ctest limits"] + lm, "the C library's tables have no count: streams, atexit handlers, thread keys, select past 1023, popen streams")
+
+
+def sec_files_paths(s):
+    step = s.step
+    step_re = lambda send, want, what: expect_re(s, send, want, what)
     # a file's data as two processes see it (SIO4): on the disk volume a read and a write inside the size are calls on the file's pages (no message); in
     # /tmp they are the protocol's. The host's transcript (`files.expected`) both times.
-    fl = [l.encode() for l in posix_tests.files_c_expected()]
+    fl = [l.encode() for l in expect("files")]
     for where in ("/mnt/store", "/tmp"):
         step(f"ctest files {where}\n".encode(), [f"$ ctest files {where}".encode()] + fl, f"two processes and one file in {where}: writes seen at once, appends whole, truncation, mtime, open modes")
     # paths are Linux's (IOL1, OD410): 100 nested directories of 39-byte names, a 4095-byte link target, an expansion of 6000 bytes, ENAMETOOLONG, pathconf;
     # in memfsd's /tmp and on the disk volume (doofs); a Linux host's transcript (`paths.expected`)
-    pa = [l.encode() for l in posix_tests.wait_c_expected("paths", "paths")]
+    pa = [l.encode() for l in expect("paths")]
     for where in ("/tmp", "/mnt/store"):
         step(f"ctest paths {where}\n".encode(), [f"$ ctest paths {where}".encode()] + pa, f"paths in {where}: PATH_MAX 4096, no count of components, links of 4095 bytes, ENAMETOOLONG, pathconf")
+
+
+def sec_rwlock_chain(s):
+    step = s.step
+    step_re = lambda send, want, what: expect_re(s, send, want, what)
     # who has a read-write lock next (LSC3): writers are preferred unless the attribute says readers; a Linux host's transcript (`rwlock.expected`)
-    rw = [l.encode() for l in posix_tests.rwlock_c_expected()]
+    rw = [l.encode() for l in expect("rwlock")]
     step(b"ctest rwlock\n", [b"$ ctest rwlock"] + rw, "read-write locks: writer preference, reader preference, the wakes of an unlock and of a writer that gives up")
     step(b"ctest signals killparent\n", [b"$ ctest signals killparent", b"[exit -1]"], "a program ends the one that started it (SIGKILL through the shell, while the shell waits for it)")
+
+
+def sec_env_proc(s):
+    step = s.step
+    step_re = lambda send, want, what: expect_re(s, send, want, what)
+    step(b"r = 0\n", [b"$ r = 0"], "a binding for the results of the jobs waited for below (`set` changes only a binding that exists)")
     # a child holds no more than the program that started it: `ls` is trusted (a root and the volume) when the shell starts it,
     # but not when `busybox`, which holds neither, starts it
     step(b"busybox env /bin/ls /\n", [b"$ busybox env /bin/ls /", b"/bin/ls: /: not found", b"[exit 1]"], "a trusted program started by an untrusted one gets no root")
@@ -1034,6 +1112,10 @@ def main():
     cmd = b"busybox sh -c 'x=a; " + doubling + b"; /bin/echo $x' | busybox wc -c"
     step(cmd + b"\n", [b"$ " + cmd, b"262144"], "a program is started with 131,072 arguments of 262,143 bytes (their strings in a VMO) and prints them all")
 
+
+def sec_session(s):
+    step = s.step
+    step_re = lambda send, want, what: expect_re(s, send, want, what)
     # end of input and exit: the shell ends and a fresh session starts
     step(b"\x04", [b"$ sessiond: autologin: user", BANNER], "Ctrl-D ends the shell; init starts a new one")
     step(b"pwd\n", [b"$ pwd", b"/home"], "a fresh session starts in /home")
@@ -1079,6 +1161,49 @@ def main():
     s.wait_for_prompt = True
 
 
+def expect_re(s, send, want, what):
+    """Like `step`, but an expected line may be a compiled regex (matched in full)."""
+    s.prompt()
+    s.p.stdin.write(send)
+    s.p.stdin.flush()
+    out = []
+    for w in want:
+        got = s.next_line(what)
+        ok = w.fullmatch(got) if hasattr(w, "fullmatch") else got == w
+        if not ok:
+            fail(s, f"{what}: expected {getattr(w, 'pattern', w)!r}, got {got!r}")
+        out.append(got)
+    return out
+
+
+def volume_up(s):
+    """The volume comes up a moment after the prompt (the first part waits a fixed time inside its own steps, after a long run of
+    others): wait until `ls /mnt/store` lists the new, empty volume, which is what a part that starts with the boot needs."""
+    deadline = time.time() + base.TIMEOUT
+    last = None
+    while time.time() < deadline:
+        s.prompt()
+        s.p.stdin.write(b"ls /mnt/store\n")
+        s.p.stdin.flush()
+        echo = s.next_line("the volume")
+        if echo != b"$ ls /mnt/store":
+            fail(s, f"the volume: expected the echo of `ls /mnt/store`, got {echo!r}")
+        last = None
+        while time.time() < deadline:
+            if not s.lines.empty():
+                last = s.next_line("the volume")  # (an error: the volume is not up yet; its `[exit 1]` follows)
+                if b"not found" in last:
+                    s.next_line("the volume")
+                break
+            if s.partial == b"$ ":
+                return
+            time.sleep(0.01)
+        time.sleep(1)
+    fail(s, f"the new volume did not come up (or is not empty): `ls /mnt/store` said {last!r}")
+
+
+def finish(s, here, img):
+    step = s.step
     # halt: init ends the session and the kernel checks for leaks
     step(b"halt\n", [b"$ halt"], "halt")
     for want in [b"##TEST interactive_init_exits_cleanly PASS",
@@ -1102,7 +1227,63 @@ def main():
     if r.returncode != 0:
         fail(s, f"the host fsck rejects the volume: {r.stdout}{r.stderr}")
     os.unlink(img)
-    print("s4e shell test passed")
+
+
+NEEDS.update({
+    sec_libc_signals_mmap: ["mmap", "pts"],
+    sec_pshared: ["pshared_c", "pshared"],
+    sec_threads: ["malloc", "fdthreads"],
+    sec_limits: ["limits"],
+    sec_files_paths: ["files", "paths"],
+    sec_rwlock_chain: ["rwlock"],
+})
+
+# The shell test is three parts, each a boot of its own with its own disk volume, run by three CI jobs (`kernel (shell test)`, `(shell
+# test, part 2)`, `(shell test, part 3)`: TESTING.md, "Budgets"): one session took 19 minutes of a runner's 20. A part is a list of sections;
+# a section needs nothing another leaves behind (a variable of the shell, a file in /tmp or on the volume), so they can be moved between parts.
+# Balance by `S4_TRACE=1` (the time each step began and took).
+PARTS = [
+    [sec_basics, sec_libc_signals_mmap, sec_threads, sec_limits],
+    [sec_busybox, sec_rwlock_chain, sec_env_proc, sec_session],
+    [sec_files_paths, sec_pshared],
+]
+
+
+def run_part(n, kernel):
+    here, img = make_volume()
+    # (a PCI function behind the IOMMU, at the slot `devmgr`'s first block device has in the boot harness: since IOMMU12 the kernel
+    # admits no virtio-mmio device, and `devmgr` serves disks only on PCI since IOMMU10)
+    Session.EXTRA_ARGS = ["-drive", f"file={img},if=none,format=raw,id=pd0",
+                          "-device", "virtio-blk-pci,iommu_platform=on,disable-legacy=on,addr=0x5,drive=pd0,num-queues=1"]
+    Session.RAM = "512M"  # (a hundred live `busybox sleep` programs are about 150 MiB, QDEF1; the 256 MiB machine holds 95)
+    s = Session(kernel)
+    s.skip_to(BANNER, "the banner")
+    if n != 1:  # (part 1 waits for it in its own steps)
+        volume_up(s)
+    # (the Open POSIX transcripts are read only when the suite is fetched)
+    start_expected([x for section in PARTS[n - 1] for x in NEEDS.get(section, []) if posix_tests.fetched() or x not in ("pts", "pshared")])
+    for section in PARTS[n - 1]:
+        section(s)
+    finish(s, here, img)
+    print(f"s4e shell test part {n} of {len(PARTS)} passed after {time.time() - s.began:.0f} s", flush=True)
+
+
+def main():
+    kernel = sys.argv[1]
+    which = os.environ.get("S4_PART")  # (or `--part N`: one part; the default is all of them, one after the other)
+    if "--part" in sys.argv:
+        which = sys.argv[sys.argv.index("--part") + 1]
+    if which not in (None, "") and not which.isdigit():
+        print(f"s4e shell test: --part takes a number from 1 to {len(PARTS)}, not {which!r}")
+        sys.exit(2)
+    parts = range(1, len(PARTS) + 1) if which in (None, "") else [int(which)]
+    if not all(1 <= n <= len(PARTS) for n in parts):
+        print(f"s4e shell test: there are {len(PARTS)} parts, not {which}")
+        sys.exit(2)
+    for n in parts:
+        run_part(n, kernel)
+    if len(parts) == len(PARTS):
+        print("s4e shell test passed")
 
 
 if __name__ == "__main__":
