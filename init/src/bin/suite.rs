@@ -10932,7 +10932,6 @@ fn a_peer_signal_wakes_a_port_and_an_object_wait() -> Outcome {
             0,
             "{kind}: the signaller's own end has no bit"
         );
-        // (a second thread parked in the wait is woken by it: the other order, wait first)
         ok(sys::object_signal(b, BIT, 0), "the owner lowers its bit")?;
         ensure_eq!(
             st(sys::object_wait(b, BIT, 0)),
@@ -11109,6 +11108,30 @@ fn the_peers_bits_outlive_the_signaller() -> Outcome {
         ensure_eq!(sys::object_signals(b).a1 as u32 & BIT, 0, "{kind}: lowered");
         sys::handle_close(p);
         sys::handle_close(b);
+    }
+    // (K1-ORDER, the shutdown half: a bit set before `socket_shutdown` is there with WRITE_CLOSED)
+    let (sa, sb) = socket()?;
+    let p = port()?;
+    ok(
+        sys::port_bind_flags(
+            p,
+            sb,
+            BIT | signals::WRITE_CLOSED,
+            4,
+            rt::abi::port_flags::EDGE,
+        ),
+        "port_bind",
+    )?;
+    ok(sys::object_signal_peer(sa, 0, BIT), "ring")?;
+    ok(sys::socket_shutdown(sa), "socket_shutdown")?;
+    let w = ok(sys::port_wait(p, sys::clock_get() + 2000), "port_wait")?;
+    ensure_eq!(
+        (w.a1, w.a2 as u32 & (BIT | signals::WRITE_CLOSED)),
+        (4, BIT | signals::WRITE_CLOSED),
+        "the bit came with WRITE_CLOSED, or before it"
+    );
+    for h in [p, sa, sb] {
+        sys::handle_close(h);
     }
     // (the other end of an exception channel is the kernel's own: nothing to ring)
     let me = me()?;

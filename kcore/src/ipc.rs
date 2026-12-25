@@ -373,6 +373,9 @@ pub struct Channel {
     /// (`object_signal`), ORed into [`signal_word`]. Under this end's lock, so a set and a close of the pair are ordered by the pair's locks (K1-ORDER);
     /// kept when the peer closes.
     user: u32,
+    /// The other end is the kernel's own (a pager's request channel, an exception channel, a process's bootstrap channel): `object_signal_peer` is NOT_SUPPORTED on this end.
+    /// Set by `channel_reserve_queue` and `channel_mark_kernel_peer`, before the end leaves the kernel's table.
+    kernel_peer: bool,
     /// The peer is closed and a message of this end's queue is out with a one-section read (`Shared::lent`): PEER_CLOSED is down until the last of them ends (NR8).
     /// Set under the end's lock where the lend is made or the peer's close is told, with the lent word's WANTED bit in the same atomic step (`Shared::lent_wanted`), so
     /// that the read that ends the last of them settles the end (`hot::end_of_stream`); cleared there, and by a put-back that ends the last.
@@ -2099,6 +2102,18 @@ pub const fn queue_room_bytes(n: usize) -> u64 {
 /// The data bytes of a kernel message that an end with room kept takes free (AVR1: `Message::free`): a pager's request, a swap area's and a dirty notice are one request record (`abi::pager::REQUEST_BYTES`).
 pub const KERNEL_MSG_BYTES: usize = abi::pager::REQUEST_BYTES;
 
+/// Mark channel end `h` as one whose peer is the kernel's own (`object_signal_peer` on it is NOT_SUPPORTED): a process's bootstrap channel's user end. (`channel_reserve_queue` marks
+/// the user end of a pager's and of an exception channel.)
+pub fn channel_mark_kernel_peer(
+    reg: &mut Kobjs,
+    table: &dyn Lookup,
+    h: Handle,
+) -> Result<(), Status> {
+    let me = channel_of(reg, table, h, Rights::NONE)?;
+    let _ = with_channel(reg, me, |c| c.kernel_peer = true);
+    Ok(())
+}
+
 /// Keep room for `EXC_QUEUE_MSGS` messages on the queue of channel end `h` (in `table`) for the end's life, charged as kernel bytes to the end's
 /// job and credited with it (T257: an exception channel's user end, so that a message the kernel writes there never grows the queue). QUOTA or
 /// NO_MEMORY with nothing changed. Room kept already: nothing more.
@@ -2110,6 +2125,7 @@ pub fn channel_reserve_queue(
     jobs: &mut dyn JobsAt,
 ) -> Result<(), Status> {
     let me = channel_of(reg, table, h, Rights::NONE)?;
+    let _ = with_channel(reg, me, |c| c.kernel_peer = true);
     let job = reg.job_of(me);
     // (the end's state at the first look: reserved already, and whether it has its floor)
     let (done, floored) =
@@ -2506,6 +2522,7 @@ pub fn channel_body(inbox: Inbox) -> KObj {
         held_msgs: 0,
         peer_closed: false,
         user: 0,
+        kernel_peer: false,
         lent_hold: false,
         close_tag: None,
         next_serial: 0,
@@ -4083,7 +4100,7 @@ pub(crate) fn object_signal_peer_in(
     set: u32,
 ) -> Result<(), Status> {
     let (r, found) = resolve_in(reg.cells(), table, h, None, Rights::NONE, |o, _| match o {
-        KObj::Channel(c) => Ok((c.peer, c.reserved != 0)),
+        KObj::Channel(c) => Ok((c.peer, c.kernel_peer)),
         KObj::Socket(e) => Ok((e.peer, false)),
         _ => Err(Status::WrongType),
     })?;
@@ -4101,7 +4118,9 @@ pub(crate) fn object_signal_peer_in(
         return Err(Status::NotSupported);
     }
     // (the peer is the first object of the take: what is asserted is its bits. A peer that closed since the look above is not live: PEER_CLOSED)
-    reg.with_pair_settled(peer, Some(r.id), |_, ps, _| match ps.obj.as_mut() {
+    reg.with_pair_settled(peer, Some(r.id), |_, ps, me| match ps.obj.as_mut() {
+        // (this end's last handle closed since the look above: the call is on a handle that is gone, and nothing is set after the close it would race)
+        _ if me.is_none_or(|m| m.obj.is_none()) => refused(Err(Status::BadHandle)),
         Some(KObj::Channel(Channel { user, .. }) | KObj::Socket(SocketEnd { user, .. })) => {
             *user = (*user & !clear) | set;
             // (the negative control `fault-signal-peer-unsettled`: the bits are written and nothing is settled, so neither the word nor a binding has them yet)

@@ -1668,7 +1668,7 @@ pub mod syscall {
         /// (its request fields are not read).
         CHANNEL_CALL_RESUME = 27,
         EVENT_CREATE = 30,
-        /// `object_signal(handle, clear, set)` (IPK1, OD397, ABI 40.0; `object_signal` until then): clear then set user bits (24 to 31) of an event, or of the caller's **own** channel end or socket end. Needs SIGNAL. A set is an edge even when the bit was up.
+        /// `object_signal(handle, clear, set)` (IPK1, OD397, ABI 40.0; `event_signal` until then): clear then set user bits (24 to 31) of an event, or of the caller's **own** channel end or socket end. Needs SIGNAL. A set is an edge even when the bit was up.
         OBJECT_SIGNAL = 31,
         OBJECT_SIGNALS = 32,
         /// `object_signal_peer(handle, clear, set)` (IPK1, OD397, ABI 40.0): clear then set user bits (24 to 31) of the **other end** of a channel or socket. Needs SIGNAL_PEER. PEER_CLOSED with no peer; NOT_SUPPORTED when the other end is the kernel's.

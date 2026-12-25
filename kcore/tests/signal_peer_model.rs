@@ -395,3 +395,42 @@ fn the_kernels_own_end_is_not_supported() {
     // (the other direction is an ordinary end's)
     ipc::object_signal_peer(&mut w.reg.cx(), &w.t, w.h[0], 0, 1 << 24).unwrap();
 }
+
+/// K1-ORDER's other half: a bit set before `socket_shutdown` is in the peer's word when WRITE_CLOSED is (an EDGE binding of both never reports the shutdown alone).
+#[test]
+fn a_bit_set_before_a_shutdown_is_seen_no_later_than_write_closed() {
+    let mut w = World::new(true);
+    let port = ipc::port_create(&mut w.reg.cx(), &mut w.t).unwrap();
+    ipc::port_bind_flags_in(
+        &mut w.reg.cx(),
+        &w.t,
+        port,
+        w.h[1],
+        u64::from((1 << 24) | signals::WRITE_CLOSED),
+        1,
+        abi::port_flags::EDGE,
+        &mut Jobs::new(),
+    )
+    .unwrap();
+    ipc::object_signal_peer(&mut w.reg.cx(), &w.t, w.h[0], 0, 1 << 24).unwrap();
+    ipc::socket_shutdown(&mut w.reg.cx(), &w.t, w.h[0]).unwrap();
+    let got = ipc::port_poll(&mut w.reg.cx(), &w.t, port)
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.1, (1 << 24) | signals::WRITE_CLOSED);
+    assert_eq!(
+        w.word(1) & ((1 << 24) | signals::WRITE_CLOSED),
+        (1 << 24) | signals::WRITE_CLOSED
+    );
+}
+
+/// A process's bootstrap channel's user end is marked too.
+#[test]
+fn a_marked_end_is_not_supported() {
+    let mut w = World::new(false);
+    ipc::channel_mark_kernel_peer(&mut w.reg.cx(), &w.t, w.h[1]).unwrap();
+    assert_eq!(
+        ipc::object_signal_peer(&mut w.reg.cx(), &w.t, w.h[1], 0, 1 << 24),
+        Err(Status::NotSupported)
+    );
+}
