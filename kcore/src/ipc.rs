@@ -5026,12 +5026,16 @@ pub(crate) fn socket_append(
 fn socket_append_take(
     cx: &crate::observe::SettleCx<'_, KObj>,
     ps: &mut crate::object::Slot<KObj>,
-    _y: Option<&mut crate::object::Slot<KObj>>,
+    y: Option<&mut crate::object::Slot<KObj>>,
     payload: &mut Option<Payload<'_>>,
     jobs: &mut dyn JobsAt,
     (atomic, short): (bool, bool),
 ) -> Settled<Result<usize, HotError>> {
     let job = ps.job();
+    // (the writer shut its write side after the call's own check: a byte queued now would come after the end of the stream its reader was told)
+    if matches!(y.and_then(|y| y.obj.as_ref()), Some(KObj::Socket(w)) if w.shut) {
+        return refused(Err(Status::BadState.into()));
+    }
     let Some(KObj::Socket(p)) = ps.obj.as_mut() else {
         return refused(Err(Status::PeerClosed.into()));
     };
