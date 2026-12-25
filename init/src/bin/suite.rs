@@ -73846,7 +73846,7 @@ pub fn app_main() -> i32 {
         "a_mapped_store_on_a_full_disk_is_sigbus",
         "record_locks_through_fsd_match_the_host",
     ];
-    // Shard `f` (9) is 86 mid-sized tests of what was left of shard `a` (the streams epic's gate, run 51744664572: smoke a was cancelled at its 10 minutes; 95 of a's 249 s on a developer's machine).
+    // Shard `f` (9) is 86 mid-sized tests of what was left of shard `a` (the streams epic's gate, run 51744664572: smoke a was cancelled at its 10 minutes; 91 of a's 249 s on a developer's machine).
     // The list is in `scripts/os_boot_test.py` too. None of them is a test whose marker the boot script looks for in shard `a`.
     const SHARD_F: [&str; 86] = [
         "proc_meminfo_shows_commit_cache_and_swap",

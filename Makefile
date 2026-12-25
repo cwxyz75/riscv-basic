@@ -821,7 +821,7 @@ os-miri-6:
 
 # Tier 1 (smoke, OD83): the whole suite once, on the default (AIA) machine at four harts. The normal
 # kernel at four harts is also the fastest full run (35 s: waits overlap).
-# The suite is three boots, shards `a`, `b` and `c` (OD121; `c` since the wake-observers epic), so CI can run them as parallel jobs and each fits its budget with room;
+# The suite is five boots, shards `a`, `b`, `c`, `d` and `f` (OD121; `c` since the wake-observers epic, `f` since 2026-12-25), so CI can run them as parallel jobs and each fits its budget with room;
 # locally `make os-boot-test-smoke` runs both, one after the other.
 os-boot-test-smoke: os-boot-test-smoke-a os-boot-test-smoke-b os-boot-test-smoke-c os-boot-test-smoke-d os-boot-test-smoke-f
 
