@@ -35226,6 +35226,323 @@ fn a_capacity_of_one_mebibyte_is_filled_and_drained() -> Outcome {
     Ok(())
 }
 
+/// IPK3: 1025 segments are refused (INVALID_ARGS) before anything moves, on a write and a read; 1024 are taken; the vectored calls move what the plain calls move.
+fn a_vector_of_1025_segments_is_refused_before_anything_moves() -> Outcome {
+    let (a, b) = socket()?;
+    let src = [7u8; 1025];
+    let seg: Vec<[u64; 2]> = (0..1025).map(|i| [src.as_ptr() as u64 + i, 1]).collect();
+    ensure_eq!(
+        st(sys::socket_xferv(a, true, &seg, 0)),
+        Some(S::InvalidArgs),
+        "1025 segments of a write"
+    );
+    ensure_eq!(
+        sys::socket_record(b)
+            .map_err(|r| detail(&format!("{r:?}")))?
+            .written,
+        0,
+        "nothing was queued"
+    );
+    ensure_eq!(
+        sys::socket_xferv(a, true, &seg[..1024], 0).a1,
+        1024,
+        "1024 segments are taken"
+    );
+    let mut dst = vec![0u8; 1025];
+    let seg: Vec<[u64; 2]> = (0..1025)
+        .map(|i| [dst.as_mut_ptr() as u64 + i, 1])
+        .collect();
+    ensure_eq!(
+        st(sys::socket_xferv(b, false, &seg, 0)),
+        Some(S::InvalidArgs),
+        "1025 segments of a read"
+    );
+    let rec = sys::socket_record(b).map_err(|r| detail(&format!("{r:?}")))?;
+    ensure_eq!((rec.read, rec.queued), (0, 1024), "nothing was taken");
+    ensure_eq!(
+        sys::socket_xferv(b, false, &seg[..1024], 0).a1,
+        1024,
+        "1024 segments are filled"
+    );
+    ensure!(
+        dst[..1024].iter().all(|&x| x == 7),
+        "the bytes came through every segment"
+    );
+    // a vector of pieces with an empty one in it is the joined bytes
+    let (x, y) = socket()?;
+    let (p, q) = ([1u8, 2, 3], [4u8, 5]);
+    let w = sys::socket_xferv(
+        x,
+        true,
+        &[[p.as_ptr() as u64, 3], [0, 0], [q.as_ptr() as u64, 2]],
+        0,
+    );
+    ensure_eq!(w.a1, 5, "a vectored write");
+    let mut one = [0u8; 5];
+    ensure_eq!(
+        sys::socket_read(y, one.as_mut_ptr(), 5).a1,
+        5,
+        "a plain read"
+    );
+    ensure_eq!(one, [1, 2, 3, 4, 5], "the joined bytes");
+    for h in [a, b, x, y] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// IPK3: a peek copies what a read would and leaves everything: a socket's queue and counts, a channel's message and its handles.
+fn a_peek_leaves_the_handles() -> Outcome {
+    let (a, b) = socket()?;
+    let mut buf = [0u8; 16];
+    ensure_eq!(
+        st(sys::socket_peek(b, buf.as_mut_ptr(), 16)),
+        Some(S::ShouldWait),
+        "nothing to peek"
+    );
+    ensure_eq!(
+        sys::socket_write(a, b"peeked bytes".as_ptr(), 12).a1,
+        12,
+        "a write"
+    );
+    let r = sys::socket_peek(b, buf.as_mut_ptr(), 6);
+    ensure_eq!((r.status, r.a1), (0, 6), "a peek");
+    ensure_eq!(&buf[..6], b"peeked", "its bytes");
+    let rec = sys::socket_record(b).map_err(|r| detail(&format!("{r:?}")))?;
+    ensure_eq!((rec.read, rec.queued), (0, 12), "a peek takes nothing");
+    let r = sys::socket_read(b, buf.as_mut_ptr(), 16);
+    ensure_eq!(
+        (r.a1, &buf[..r.a1]),
+        (12, &b"peeked bytes"[..]),
+        "the read returns the same"
+    );
+    sys::handle_close(a);
+    sys::handle_close(b);
+    // a channel: the message's bytes, size and handle count, no handle moved
+    let (x, y) = channel()?;
+    let e = event()?;
+    let hs = [e];
+    ensure_eq!(
+        sys::channel_write(x, b"hello".as_ptr(), 5, hs.as_ptr(), 1).status,
+        0,
+        "a message with a handle"
+    );
+    let mut out = [0u8; 16];
+    let mut got = [0xAAu64; 2];
+    let r = sys::channel_peek(y, out.as_mut_ptr(), 16);
+    ensure_eq!((r.status, r.a1, r.a2), (0, 5, 1), "size and handle count");
+    ensure_eq!(&out[..5], b"hello", "the bytes");
+    ensure_eq!(got, [0xAA; 2], "no handle number was written");
+    ensure_eq!(
+        st(sys::handle_close(e)),
+        Some(S::BadHandle),
+        "the handle is still in the message, not held by anyone"
+    );
+    let r = sys::channel_read(y, out.as_mut_ptr(), 16, got.as_mut_ptr(), 2);
+    ensure_eq!(
+        (r.status, r.a1, r.a2),
+        (0, 5, 1),
+        "the read still has the message and the handle"
+    );
+    sys::handle_close(got[0]);
+    ensure_eq!(
+        st(sys::channel_peek(y, out.as_mut_ptr(), 16)),
+        Some(S::ShouldWait),
+        "taken: nothing to peek"
+    );
+    sys::handle_close(x);
+    sys::handle_close(y);
+    Ok(())
+}
+
+/// IPK3: the SOCKET topic counts every byte: `written` and `read` at both ends, `queued`, the room and the shut-down state.
+fn the_socket_topic_counts_every_byte() -> Outcome {
+    let (a, b) = socket()?;
+    let rec = |h| sys::socket_record(h).map_err(|r| detail(&format!("{r:?}")));
+    let r = rec(b)?;
+    ensure_eq!((r.queued, r.written, r.read), (0, 0, 0), "empty");
+    ensure!(r.capacity > 0 && r.peer_room > 0, "a capacity and room");
+    let data = vec![0x5Au8; 9000];
+    let mut sent = 0u64;
+    for n in [1usize, 4095, 4096, 9000] {
+        let w = sys::socket_write(a, data.as_ptr(), n);
+        ensure_eq!(w.status, 0, "a write");
+        sent += w.a1 as u64;
+        let (rb, ra) = (rec(b)?, rec(a)?);
+        ensure_eq!((rb.written, rb.queued), (sent, sent), "the reader's end");
+        ensure_eq!(
+            (ra.peer_written, ra.peer_read),
+            (sent, 0),
+            "the writer's view of it"
+        );
+    }
+    let mut buf = vec![0u8; 5000];
+    let r = sys::socket_read(b, buf.as_mut_ptr(), 5000);
+    let (rb, ra) = (rec(b)?, rec(a)?);
+    ensure_eq!(
+        (rb.read, rb.queued),
+        (r.a1 as u64, sent - r.a1 as u64),
+        "after a read"
+    );
+    ensure_eq!(
+        (ra.peer_read, ra.peer_written),
+        (rb.read, sent),
+        "and at the writer"
+    );
+    ensure_eq!(
+        rb.written - rb.read,
+        rb.queued,
+        "written less read is queued"
+    );
+    ensure_eq!(st(sys::socket_shutdown(a)), Some(S::Ok), "a shutdown");
+    ensure_eq!(
+        rec(b)?.shutdown,
+        abi::info::socket_shutdown::READ,
+        "the reader sees its peer's write side shut"
+    );
+    sys::handle_close(a);
+    let r = rec(b)?;
+    ensure_eq!(
+        (r.peer_room, r.peer_written, r.peer_read),
+        (0, 0, 0),
+        "no peer"
+    );
+    sys::handle_close(b);
+    Ok(())
+}
+
+/// IPK3: the errors of `socket_writev` and `socket_readv`, in the order SYSCALLS.md gives them: the handle, its kind and rights, then the record, the vector and the total, then the plain calls' own answers.
+fn the_vectored_socket_calls_answer_in_the_documented_order() -> Outcome {
+    use abi::socket_vec::{ARGS_BYTES, ARGS_V1};
+    let (a, b) = socket()?;
+    let (ch, ch2) = channel()?;
+    let mut mem = [0u8; 64];
+    let seg = [[mem.as_mut_ptr() as u64, 8u64]];
+    let rec =
+        |iov: &[[u64; 2]], flags: u64| [ARGS_V1, iov.as_ptr() as u64, iov.len() as u64, flags];
+    let good = rec(&seg, 0);
+    ensure_eq!(
+        st(sys::socket_writev(0x7fff_ffff, good.as_ptr(), ARGS_BYTES)),
+        Some(S::BadHandle),
+        "no such handle (write)"
+    );
+    ensure_eq!(
+        st(sys::socket_readv(0x7fff_ffff, good.as_ptr(), ARGS_BYTES)),
+        Some(S::BadHandle),
+        "no such handle (read)"
+    );
+    ensure_eq!(
+        st(sys::socket_writev(ch, good.as_ptr(), ARGS_BYTES)),
+        Some(S::WrongType),
+        "a channel (write)"
+    );
+    ensure_eq!(
+        st(sys::socket_readv(ch, good.as_ptr(), ARGS_BYTES)),
+        Some(S::WrongType),
+        "a channel (read)"
+    );
+    let ro = ok(sys::handle_duplicate(b, Rights::READ.0), "a read-only end")?.a1 as u64;
+    let wo = ok(
+        sys::handle_duplicate(a, Rights::WRITE.0),
+        "a write-only end",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        st(sys::socket_writev(ro, good.as_ptr(), ARGS_BYTES)),
+        Some(S::AccessDenied),
+        "no WRITE"
+    );
+    ensure_eq!(
+        st(sys::socket_readv(wo, good.as_ptr(), ARGS_BYTES)),
+        Some(S::AccessDenied),
+        "no READ"
+    );
+    // the record: its size, its version, its flags
+    ensure_eq!(
+        st(sys::socket_writev(a, good.as_ptr(), ARGS_BYTES - 8)),
+        Some(S::InvalidArgs),
+        "a short record"
+    );
+    let mut bad = good;
+    bad[0] = 2;
+    ensure_eq!(
+        st(sys::socket_readv(b, bad.as_ptr(), ARGS_BYTES)),
+        Some(S::InvalidArgs),
+        "a version unknown"
+    );
+    ensure_eq!(
+        st(sys::socket_writev(
+            a,
+            rec(&seg, 1 << 9).as_ptr(),
+            ARGS_BYTES
+        )),
+        Some(S::InvalidArgs),
+        "an unknown flag"
+    );
+    // the total: more than one call moves
+    let big = [
+        [mem.as_mut_ptr() as u64, SOCKET_BUFFER as u64],
+        [mem.as_mut_ptr() as u64, 1],
+    ];
+    ensure_eq!(
+        st(sys::socket_writev(a, rec(&big, 0).as_ptr(), ARGS_BYTES)),
+        Some(S::TooBig),
+        "past SOCKET_IO_MAX (write)"
+    );
+    ensure_eq!(
+        st(sys::socket_readv(b, rec(&big, 0).as_ptr(), ARGS_BYTES)),
+        Some(S::TooBig),
+        "past SOCKET_IO_MAX (read)"
+    );
+    // the plain calls' own answers
+    ensure_eq!(
+        st(sys::socket_readv(b, good.as_ptr(), ARGS_BYTES)),
+        Some(S::ShouldWait),
+        "nothing queued"
+    );
+    sys::handle_close(ro);
+    sys::handle_close(wo);
+    ensure_eq!(st(sys::socket_shutdown(a)), Some(S::Ok), "shut");
+    ensure_eq!(
+        st(sys::socket_writev(a, good.as_ptr(), ARGS_BYTES)),
+        Some(S::BadState),
+        "a write after the shutdown"
+    );
+    sys::handle_close(a);
+    ensure_eq!(
+        st(sys::socket_readv(b, good.as_ptr(), ARGS_BYTES)),
+        Some(S::PeerClosed),
+        "the end of the stream"
+    );
+    ensure_eq!(
+        st(sys::socket_writev(b, good.as_ptr(), ARGS_BYTES)),
+        Some(S::PeerClosed),
+        "a write to nobody"
+    );
+    for h in [b, ch, ch2] {
+        sys::handle_close(h);
+    }
+    // the shouldwait of a write: a full queue
+    let (x, y) = socket()?;
+    let fill = vec![1u8; SOCKET_BUFFER];
+    loop {
+        let w = sys::socket_write(x, fill.as_ptr(), fill.len());
+        if st(w) != Some(S::Ok) {
+            ensure_eq!(st(w), Some(S::ShouldWait), "a full queue");
+            break;
+        }
+    }
+    let one = [[fill.as_ptr() as u64, 1u64]];
+    ensure_eq!(
+        st(sys::socket_writev(x, rec(&one, 0).as_ptr(), ARGS_BYTES)),
+        Some(S::ShouldWait),
+        "a vectored write to a full queue"
+    );
+    sys::handle_close(x);
+    sys::handle_close(y);
+    Ok(())
+}
+
 /// Where `a_writer_whose_buffer_waits_for_a_pager_does_not_hold_the_reserve` maps its pager's VMO (the first writer's buffer), the socket's end, and how the first write ended.
 const IPK2_MAP: u64 = 0x7c0_0000;
 static IPK2_END: AtomicU64 = AtomicU64::new(0);
@@ -73450,6 +73767,19 @@ pub fn app_main() -> i32 {
         (
             "a_writer_whose_buffer_waits_for_a_pager_does_not_hold_the_reserve",
             a_writer_whose_buffer_waits_for_a_pager_does_not_hold_the_reserve,
+        ),
+        (
+            "a_vector_of_1025_segments_is_refused_before_anything_moves",
+            a_vector_of_1025_segments_is_refused_before_anything_moves,
+        ),
+        ("a_peek_leaves_the_handles", a_peek_leaves_the_handles),
+        (
+            "the_vectored_socket_calls_answer_in_the_documented_order",
+            the_vectored_socket_calls_answer_in_the_documented_order,
+        ),
+        (
+            "the_socket_topic_counts_every_byte",
+            the_socket_topic_counts_every_byte,
         ),
         (
             "dead_port_bindings_vanish_at_once",

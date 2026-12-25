@@ -615,6 +615,21 @@ pub mod sys {
             ],
         )
     }
+    /// `channel_read` with the flag PEEK (IPK3): the front message's bytes (at most `max_bytes`) copied, nothing held or taken and no handle moved. `a1` is the message's
+    /// whole size, `a2` its handle count.
+    pub fn channel_peek(ch: u64, bytes: *mut u8, max_bytes: usize) -> Ret {
+        syscall(
+            CHANNEL_READ,
+            [
+                ch as usize,
+                bytes as usize,
+                max_bytes,
+                0,
+                0,
+                abi::channel_read_flags::PEEK as usize,
+            ],
+        )
+    }
     /// `channel_reply(ch, reply_id, bytes, nbytes, handles, nhandles)` (CALL2): the reply to the call `reply_id` (what `channel_read` returned in `a3` for its
     /// request), staged in the call's record, never in the caller's queue. CALLER_GONE when the call has ended (the handles are closed).
     pub fn channel_reply(
@@ -780,6 +795,11 @@ pub mod sys {
     /// The CHANNEL topic (INSPECT; KLIM6): the cost queued at the end, the messages queued, and the capacity (what `FIONREAD` and `getsockopt(SO_RCVBUF)` read).
     pub fn channel_record(h: u64) -> Result<abi::info::ChannelInfo, Ret> {
         record(h, abi::info::CHANNEL).map(|b| abi::info::ChannelInfo::from_bytes(&b))
+    }
+    /// The SOCKET topic (INSPECT; IPK3): the bytes queued for this end, its capacity, the peer's room, the shut-down state and the bytes ever queued and taken at both
+    /// ends (what `FIONREAD`, `SIOCOUTQ` and `getsockopt(SO_RCVBUF)` read).
+    pub fn socket_record(h: u64) -> Result<abi::info::SocketInfo, Ret> {
+        record(h, abi::info::SOCKET).map(|b| abi::info::SocketInfo::from_bytes(&b))
     }
     /// The JOB topic (INSPECT).
     pub fn job_record(h: u64) -> Result<abi::info::JobInfo, Ret> {
@@ -1653,6 +1673,44 @@ pub mod sys {
     }
     pub fn socket_read(socket: u64, buf: *mut u8, max: usize) -> Ret {
         syscall(SOCKET_READ, [socket as usize, buf as usize, max, 0, 0, 0])
+    }
+    /// `socket_readv(socket, args, size)` (IPK3): `args` is the versioned record `abi::socket_vec::ARGS_BYTES` long (`version, iov, iov_count, flags`); `flags` may be
+    /// `abi::socket_read_flags::PEEK`.
+    pub fn socket_readv(socket: u64, args: *const u64, size: usize) -> Ret {
+        syscall(
+            SOCKET_READV,
+            [socket as usize, args as usize, size, 0, 0, 0],
+        )
+    }
+    /// `socket_writev(socket, args, size)` (IPK3): as [`socket_readv`]; `flags` may be `abi::socket_write_flags::ATOMIC`.
+    pub fn socket_writev(socket: u64, args: *const u64, size: usize) -> Ret {
+        syscall(
+            SOCKET_WRITEV,
+            [socket as usize, args as usize, size, 0, 0, 0],
+        )
+    }
+    /// One `socket_readv` or `socket_writev` over the buffers `iov` (`(pointer, length)` pairs) with `flags`: the bytes moved, or the status.
+    pub fn socket_xferv(socket: u64, write: bool, iov: &[[u64; 2]], flags: u64) -> Ret {
+        let args = [
+            abi::socket_vec::ARGS_V1,
+            iov.as_ptr() as u64,
+            iov.len() as u64,
+            flags,
+        ];
+        if write {
+            socket_writev(socket, args.as_ptr(), abi::socket_vec::ARGS_BYTES)
+        } else {
+            socket_readv(socket, args.as_ptr(), abi::socket_vec::ARGS_BYTES)
+        }
+    }
+    /// `socket_read` with the flag PEEK, over one buffer: the bytes copied, none taken.
+    pub fn socket_peek(socket: u64, buf: *mut u8, max: usize) -> Ret {
+        socket_xferv(
+            socket,
+            false,
+            &[[buf as u64, max as u64]],
+            abi::socket_read_flags::PEEK,
+        )
     }
     pub fn socket_shutdown(socket: u64) -> Ret {
         syscall(SOCKET_SHUTDOWN, [socket as usize, 0, 0, 0, 0, 0])

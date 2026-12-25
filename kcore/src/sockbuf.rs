@@ -426,6 +426,10 @@ pub struct SockBuf {
     /// with WRITABLE up and spin. Cleared with `charge_refused`.
     heap_refused: bool,
     need: u32,
+    /// The bytes ever queued to this end and the bytes ever taken from it (IPK3: the SOCKET topic's `written` and `read`; `written - read` is what is unread). The
+    /// stream's position of the first byte the end holds is `taken` (plus the bytes a read holds out).
+    written: u64,
+    taken: u64,
 }
 
 impl SockBuf {
@@ -451,6 +455,8 @@ impl SockBuf {
             charge_refused: false,
             heap_refused: false,
             need: 1,
+            written: 0,
+            taken: 0,
         })
     }
 
@@ -595,6 +601,62 @@ impl SockBuf {
             bytes = bytes.saturating_add(p.len());
         }
         bytes.min(max)
+    }
+
+    /// The bytes ever queued to this end (IPK3).
+    pub fn written(&self) -> u64 {
+        self.written
+    }
+
+    /// The bytes ever taken from this end (IPK3): a read that has not committed has taken none.
+    pub fn taken(&self) -> u64 {
+        self.taken
+    }
+
+    /// The stream position of the first byte in the queue: what has been taken, and what a read holds out.
+    fn front_pos(&self) -> u64 {
+        self.taken.saturating_add(self.out_bytes as u64)
+    }
+
+    /// Where a peek of up to `max` bytes starts and how many bytes it covers (IPK3): the stream position of the front of the queue, and `min(max, the bytes in
+    /// the first [`MAX_PAGES`] pages)`, the number a read of `max` would deliver. `None`: nothing to read now (the queue is empty, or a read holds pages out). A
+    /// peek takes nothing and changes nothing, so a read that runs beside it is not told to wait or to start again.
+    pub fn peek_start(&self, max: usize) -> Option<(u64, usize)> {
+        if self.reading || self.queued == 0 || max == 0 {
+            return None;
+        }
+        Some((self.front_pos(), self.peek(max)))
+    }
+
+    /// Copy the stream's bytes from position `pos` into `dst` (at most as many as fit and as the queue holds from there, within its first [`MAX_PAGES`] pages):
+    /// how many. 0 when `pos` is no longer in the queue (a read took it, or holds it out) or is past its end. At most `MAX_PAGES` pages are stepped over and
+    /// at most `dst.len()` bytes copied: the caller's slices are a page.
+    pub fn peek_copy(&self, pos: u64, dst: &mut [u8]) -> usize {
+        let front = self.front_pos();
+        if pos < front {
+            return 0;
+        }
+        let mut skip = usize::try_from(pos - front).unwrap_or(usize::MAX);
+        let mut off = 0usize;
+        for p in self.q.values().take(MAX_PAGES) {
+            let b = p.bytes();
+            if skip >= b.len() {
+                skip -= b.len();
+                continue;
+            }
+            let src = b.get(skip..).unwrap_or(&[]);
+            skip = 0;
+            let n = src.len().min(dst.len() - off);
+            if let (Some(s), Some(d)) = (src.get(..n), dst.get_mut(off..off + n)) {
+                d.copy_from_slice(s);
+            }
+            note_work(n, 0);
+            off += n;
+            if off == dst.len() {
+                break;
+            }
+        }
+        off
     }
 
     /// The entries the queue's map must be able to take for one more call that links `n` pages.
@@ -783,6 +845,7 @@ impl SockBuf {
             self.link_pages(src, t, link, use_reserve);
         }
         self.queued = self.queued.saturating_add(n);
+        self.written = self.written.saturating_add(n as u64);
         if refused_charge {
             self.charge_refused = true;
         }
@@ -869,7 +932,8 @@ impl SockBuf {
     /// The read copied `n` bytes of its claim: they are taken. The pages wholly read are given back (left in `claim` for the caller to drop after its locks,
     /// except the last page given back when the end then holds nothing, which becomes the reserve again), the rest are put back at the front.
     pub fn commit(&mut self, claim: &mut Claim, n: usize) -> Committed {
-        let mut remaining = n.min(claim.bytes as usize);
+        let claim_bytes = claim.bytes as usize;
+        let mut remaining = n.min(claim_bytes);
         let mut whole = 0usize;
         for (_, pg) in &claim.pages {
             let l = pg.len();
@@ -894,6 +958,7 @@ impl SockBuf {
         self.out_pages = 0;
         self.out_bytes = 0;
         self.reading = false;
+        self.taken = self.taken.saturating_add(n.min(claim_bytes) as u64);
         // the last page given back is the reserve again when the end then holds nothing (it is not credited and not dropped)
         if self.q.is_empty() && self.reserve.is_none() && !self.claimed {
             self.take_reserve_from(claim);
@@ -975,6 +1040,9 @@ impl SockBuf {
         let bytes: usize = self.q.values().map(Page::len).sum();
         if bytes != self.queued {
             return Err("the bytes queued are not the pages' bytes");
+        }
+        if self.written.saturating_sub(self.taken) != self.unread() as u64 {
+            return Err("the bytes ever written less those ever taken are not the bytes unread");
         }
         if self.q.short_inserts() != 0 {
             return Err("an insert found no room in the queue's map");
