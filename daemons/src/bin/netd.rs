@@ -73,19 +73,23 @@ const KEY_DRIVER: u64 = 1 << 63 | 2;
 /// The doorbell: user bit 0 of the control channel (what `netdrv` rings with `object_signal_peer`).
 const DOORBELL: u32 = 1 << 24;
 
-/// Watch the driver's control channel: its messages and its end (a level), and the doorbell (an edge, which nothing lowers: every ring wakes
-/// the stack, even with the bit already up; NET-SPEC 5.5 as amended 2026-12-20). The bindings are made before the stack's flag is raised.
+/// The doorbell's bits: 0 "a ring I consume became non-empty", 1 "state, generation or link changed" (NET-SPEC 5.5).
+const DOORBELL_BITS: u32 = DOORBELL | 1 << 25;
+
+/// Watch the driver's control channel (NET-SPEC 5.5 as amended 2026-12-20): **one EDGE binding hears the doorbell bits and the driver's death**
+/// (nothing lowers the bits: every ring wakes the stack, even with a bit already up), and a level binding on READABLE for the control messages.
+/// Both are made before the stack's flag is raised. A death is reported once; `poll_ctl` runs every pass and finds the closed channel.
 fn watch_driver(port: u64, ctl: u64) -> bool {
-    sys::port_bind(
+    sys::port_bind_flags(
         port,
         ctl,
-        signals::READABLE | signals::PEER_CLOSED,
-        KEY_DRIVER,
+        DOORBELL_BITS | signals::PEER_CLOSED,
+        KEY_DOORBELL,
+        rt::abi::port_flags::EDGE,
     )
     .status
         == 0
-        && sys::port_bind_flags(port, ctl, DOORBELL, KEY_DOORBELL, rt::abi::port_flags::EDGE).status
-            == 0
+        && sys::port_bind(port, ctl, signals::READABLE, KEY_DRIVER).status == 0
 }
 const KEY_SUP: u64 = 1 << 63 | 3;
 /// Keys of a stream's socket bindings: bit 62 set, the stream's key above bit 1, which of the two in bit 0.

@@ -192,6 +192,11 @@ impl ChannelBell {
         Ok(bell)
     }
 
+    /// Whether this value has a port to sleep on ([`ChannelBell::bind`]), not only to ring ([`ChannelBell::ringer`]).
+    pub const fn sleeps(&self) -> bool {
+        self.port != 0
+    }
+
     /// Ring this side's **own** end: for a side that comes back to a ring with more in it (an edge for its own binding).
     pub fn ring_self(&self) {
         let _ = sys::object_signal(self.channel, 0, self.bit);
