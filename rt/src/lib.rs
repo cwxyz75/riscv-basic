@@ -2121,7 +2121,7 @@ pub mod sys {
     pub fn process_exit_code(process: u64) -> Ret {
         process_record(process).map_or_else(|e| e, |r| exit_code(r.state, r.exit_code))
     }
-    /// `channel_call`; `args.deadline` is an absolute time in **milliseconds** on the `clock_get` clock (0: poll, `u64::MAX`: never).
+    /// `channel_call`; `args.deadline` is an absolute time in **milliseconds** on the `clock_get` clock (`u64::MAX`: never; 0 is INVALID_ARGS, IPK5).
     pub fn channel_call(ch: u64, args: &super::CallArgs) -> Ret {
         let ns = super::CallArgs {
             req_bytes: args.req_bytes,

@@ -1532,7 +1532,7 @@ pub fn channel_call_waits_again(killed: bool, c: &Call, r: &Reply, now_ns: u64) 
 
 /// `channel_call`, the reply half: copy out the reply with the call's transaction id and then take it (peek, copy, commit, OD161: the destinations
 /// are checked first and a failed copy takes nothing, so the reply stays queued), or report TIMED_OUT, BUFFER_TOO_SMALL... An interrupt that ended
-/// the wait reports INTERRUPTED (the request stays queued).
+/// the wait reports NOT_DELIVERED (the request was taken back) or INTERRUPTED (the server read it).
 pub fn channel_call_reply<M: PhysMem>(
     objs: &mut kcore::ipc::Kobjs,
     handles: &mut Handles,
@@ -1573,23 +1573,66 @@ pub fn channel_call_reply_deferred<M: PhysMem>(
     ),
 ) -> Reply {
     let out = call_reply_read(objs, handles, space, mem, c, deferred, defer_out);
-    match out {
-        Err((Status::TimedOut, ..)) if c.deadline != 0 && interrupted() => {
-            timed_out_says(call_interrupted(objs, handles, mem, c, take_interrupt))
-        }
-        // (IPK5: nothing to take and the call is over, by its deadline or its caller's kill: the request is taken back if the server has not read it)
-        Err((Status::TimedOut, ..)) if ends() => {
-            match call_timed_out(objs, handles, mem, c) {
-                Some(r) => r,
-                // (a reply came in between: taken once more, which is bounded, the reply is there or the peer is gone)
-                None => {
-                    let again = call_reply_read(objs, handles, space, mem, c, deferred, defer_out);
-                    channel_call_keep_failed(objs, c, timed_out_says(again))
-                }
-            }
-        }
-        other => channel_call_keep_failed(objs, c, timed_out_says(other)),
+    if !matches!(out, Err((Status::TimedOut, ..))) {
+        return channel_call_keep_failed(objs, c, timed_out_says(out));
     }
+    call_found_nothing(
+        objs,
+        handles,
+        (space, mem),
+        c,
+        (deferred, defer_out),
+        (interrupted, take_interrupt, ends),
+    )
+}
+
+/// `channel_call_reply_deferred` found nothing to take (a frame of its own: KT13). IPK5: if the call is over, by its deadline or its caller's kill, the request is
+/// taken back when the server has not read it; an interrupt does as CALL3 says; else TIMED_OUT, and the caller waits again.
+#[inline(never)]
+fn call_found_nothing<M: PhysMem>(
+    objs: &mut kcore::ipc::Kobjs,
+    handles: &mut Handles,
+    (space, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
+    c: &Call,
+    (deferred, defer_out): (&mut Option<crate::Deferred>, bool),
+    (interrupted, take_interrupt, ends): (
+        impl FnOnce() -> bool,
+        impl FnOnce() -> bool,
+        impl FnOnce() -> bool,
+    ),
+) -> Reply {
+    let over = ends();
+    let intr = c.deadline != 0 && interrupted();
+    if !over && !intr {
+        return timed_out_says(Err((Status::TimedOut, None, None)));
+    }
+    let fate = if intr {
+        timed_out_says(call_interrupted(objs, handles, mem, c, take_interrupt))
+    } else {
+        call_timed_out(objs, handles, mem, c).unwrap_or(Err((Status::TimedOut, None, None)))
+    };
+    // (a reply that came in between (or the peer's close) is taken once more, which is bounded: it is there or the peer is gone)
+    if over && matches!(fate, Err((Status::TimedOut, None | Some(0), None))) {
+        return call_taken_again(objs, handles, (space, mem), c, (deferred, defer_out), fate);
+    }
+    channel_call_keep_failed(objs, c, timed_out_says(fate))
+}
+
+/// The one more take of a call that is over (IPK5): its reply if there is one now, else `fate`. A frame of its own (KT13).
+#[inline(never)]
+fn call_taken_again<M: PhysMem>(
+    objs: &mut kcore::ipc::Kobjs,
+    handles: &mut Handles,
+    (space, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
+    c: &Call,
+    (deferred, defer_out): (&mut Option<crate::Deferred>, bool),
+    fate: Reply,
+) -> Reply {
+    let again = call_reply_read(objs, handles, space, mem, c, deferred, defer_out);
+    if matches!(again, Err((Status::TimedOut, ..))) {
+        return channel_call_keep_failed(objs, c, timed_out_says(fate));
+    }
+    channel_call_keep_failed(objs, c, timed_out_says(again))
 }
 
 /// A TIMED_OUT carries `a1`: 1 when the request was taken back with its handles in their slots, else 0 (IPK5). Every TIMED_OUT sets it, so a caller never reads

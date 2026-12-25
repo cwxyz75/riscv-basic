@@ -1460,8 +1460,8 @@ fn call_copied(cx: &mut super::call::CallCx, call: &ksys::Call, d: ksys::Deferre
     ksys::channel_call_keep_failed(&mut cx.objs(), call, r)
 }
 
-/// The wait for `channel_call`'s reply and its taking: a reply that came wins; an interrupt that ended the wait reports INTERRUPTED, and the request
-/// stays queued.
+/// The wait for `channel_call`'s reply and its taking: a reply that came wins; an interrupt, a deadline or a kill that ended the wait takes the request back if the
+/// server has not read it (NOT_DELIVERED, or TIMED_OUT with `a1` 1), else INTERRUPTED (parked) or TIMED_OUT (`a1` 0).
 #[inline(never)]
 pub(super) fn call_reply(cx: &mut super::call::CallCx, call: &ksys::Call) -> Reply {
     let me = thread::current();
@@ -1542,8 +1542,9 @@ fn call_take(
     let mut handles = ksys::Handles::new(caller.handles);
     let mut space = ksys::Spaces::of_cell(caller.aspace);
     let mut mem = crate::vmofam::Session::call();
-    // (IPK5: nothing to take, and the call is over by its deadline or its caller's kill: the request is taken back if the server has not read it)
-    let ends = || caller.aspace.killed().is_some() || thread::now_ns() >= call.deadline;
+    // (IPK5: nothing to take, and the call is over by its deadline or its caller's kill: the request is taken back if the server has not read it. The clock and
+    // the kill are looked at once, so that the wait goes round again exactly when this does not end the call)
+    let over = caller.aspace.killed().is_some() || thread::now_ns() >= call.deadline;
     let r = ksys::channel_call_reply_deferred(
         &mut objs,
         &mut handles,
@@ -1551,13 +1552,8 @@ fn call_take(
         call,
         deferred,
         true,
-        (interrupted_now, take_interrupt, ends),
+        (interrupted_now, take_interrupt, || over),
     );
-    let again = ksys::channel_call_waits_again(
-        caller.aspace.killed().is_some(),
-        call,
-        &r,
-        thread::now_ns(),
-    );
+    let again = !over && ksys::channel_call_waits_again(false, call, &r, 0);
     (r, again)
 }

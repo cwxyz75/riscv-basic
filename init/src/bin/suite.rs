@@ -64344,7 +64344,7 @@ fn a_server_reply_to_a_timed_out_call_is_counted_as_caller_gone() -> Outcome {
         "a call the server answers at once"
     );
     ensure_eq!(
-        call(client, 1, 40),
+        call(client, 1, 150),
         Err(S::TimedOut.code()),
         "a call the server answers late times out"
     );

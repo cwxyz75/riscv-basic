@@ -980,7 +980,7 @@ fn reply_race_model(interrupt: bool) {
     );
     match r {
         Ok(()) => {
-            // (the interrupt or the timeout took the caller's wait off first, so a reply that came after has no waiter to wake: `woke` says nothing here)
+            // (the call's `call_unwait` comes first, so the reply may find no waiter whatever the fate: `woke` is not asserted)
             let _ = woke;
             REPLY_DELIVERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
