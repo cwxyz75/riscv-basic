@@ -349,6 +349,8 @@ fn send_msg(ch: u64, b: &[u8]) -> Result<(), NetError> {
 fn wait_failed(status: i32) -> NetError {
     if status == Status::TimedOut.code() {
         NetError::TimedOut
+    } else if status == Status::Interrupted.code() {
+        NetError::Interrupted
     } else {
         NetError::Sys(status)
     }
@@ -994,7 +996,7 @@ impl Stream {
         }
     }
 
-    /// The socket ended: clean only if the peer's FIN was seen first (the stack sets its bit before it shuts down) and no reset.
+    /// The socket ended: clean only if the peer's FIN was seen first (the stack sets its bit before it shuts down) and no reset followed (T404).
     fn end_of_stream(&self) -> Result<usize, NetError> {
         if pn::bits::is_clean_end(self.signals()) {
             return Ok(0);

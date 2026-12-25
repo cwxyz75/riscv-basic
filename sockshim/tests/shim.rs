@@ -6,6 +6,7 @@ fn the_errno_table_is_the_one_in_the_spec() {
     // S9-SPEC 9.5: statuses 1 to 16
     let want = [
         (1, EINVAL),
+        (18, ECONNABORTED),
         (2, EACCES),
         (3, EADDRINUSE),
         (4, EMSGSIZE),
@@ -455,7 +456,7 @@ fn the_end_of_a_stream_is_clean_only_with_its_fin_and_no_reset() {
     assert!(!is_clean_end(CONNECTED | RESET | s::PEER_CLOSED));
     assert!(is_reset(CONNECTED | RESET | s::PEER_CLOSED));
     // a reset after the FIN (the peer's RST while its data was being read): the reset wins
-    assert!(is_clean_end(CONNECTED | FIN | RESET | s::PEER_CLOSED));
+    assert!(!is_clean_end(CONNECTED | FIN | RESET | s::PEER_CLOSED));
     assert!(is_reset(CONNECTED | FIN | RESET));
     // the stack died: the socket peer-closed with neither bit
     assert!(is_reset(CONNECTED | s::PEER_CLOSED));

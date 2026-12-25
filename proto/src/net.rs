@@ -620,11 +620,11 @@ pub mod bits {
             || (signals & abi::signals::PEER_CLOSED != 0 && signals & (FIN | RESET) == 0)
     }
 
-    /// Is the end of the byte stream a clean end-of-file: bit 2 is up? (The stack sets bit 2 only when every byte before the peer's FIN is in the
-    /// socket, and before it shuts its end, so a reader that sees the end sees the bit. A reset that follows does not take the bytes back: as on Linux,
-    /// the reader gets them and then the end; the reset is what a write, poll and `SO_ERROR` say.)
+    /// Is the end of the byte stream a clean end-of-file: bit 2 is up and bit 3 is not (S9-SPEC 2026-12-20 item 6)? The stack sets bit 2 only when every
+    /// byte before the peer's FIN is in the socket, and before it shuts its end, so a reader that sees the end sees the bit; a reset that follows loses
+    /// none of those bytes (they are read first) but ends the stream with an error. Linux would say 0 there: the owner's question is work item T404.
     pub fn is_clean_end(signals: u32) -> bool {
-        signals & FIN != 0
+        signals & FIN != 0 && signals & RESET == 0
     }
 }
 
@@ -694,7 +694,7 @@ pub enum EpRequest<'a> {
     Query {
         take_error: bool,
     },
-    /// Raise `bits::DRAINED` once every byte the socket holds has been acknowledged; nothing is shut down. No answer.
+    /// Raise `bits::DRAINED` once every byte the socket holds has been acknowledged; nothing is shut down. A call, answered `OK` after the stack has cleared a `DRAINED` left by an earlier watch.
     WatchDrain,
     /// On a listener endpoint, with two handles (a new endpoint channel's client end, a socket end).
     Accept {

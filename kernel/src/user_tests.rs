@@ -262,12 +262,20 @@ fn helper_main(_: usize) {
                         .err()
                         .map_or(0, |e| e.code());
                 }
+                b'L' => {
+                    // (a reply far later than the shortest deadline a test gives: a host that stalls the guest for a few milliseconds does not make it come first)
+                    thread::sleep_ns(40 * MS);
+                    last = end
+                        .reply_handles(id, &msg, &[])
+                        .err()
+                        .map_or(0, |e| e.code());
+                }
                 b'N' => {
                     let _ = end.write(&[0xad, 0xde, 0, 0, b'n']);
                     let _ = end.reply_handles(id, &msg, &[]);
                 }
                 b'R' => {
-                    // the status of the last 'D' reply (CALL2: CALLER_GONE when its call had ended), in the bytes after the request's own five
+                    // the status of the last 'D' or 'L' reply (CALL2: CALLER_GONE when its call had ended), in the bytes after the request's own five
                     let mut m = msg[..5].to_vec();
                     m.extend_from_slice(&last.to_le_bytes());
                     let _ = end.reply_handles(id, &m, &[]);
