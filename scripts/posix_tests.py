@@ -327,6 +327,8 @@ def wait_c_expected(name, *args, expected=None):
 def wait_self_test():
     """The C programs of the waiting calls (EPL1, EPL2), which a Linux host builds and runs in seconds: the feature gate's part of `--self-test`."""
     wait_c_expected("epoll")
+    # SKT5: connected UDP, peek, truncation and the refusal of a closed port (Linux is the oracle)
+    wait_c_expected("udp")
     wait_c_expected("pollmany")
     wait_c_expected("pollmany", "spawnin", expected="pipein.expected")
     wait_c_expected("fdkinds")
@@ -495,6 +497,8 @@ if __name__ == "__main__":
         print("\n".join(host_sockets_c_transcript()))
     elif "--epoll-c" in sys.argv:
         print("\n".join(host_wait_c_transcript("epoll")))
+    elif "--udp-c" in sys.argv:
+        print("\n".join(host_wait_c_transcript("udp")))
     elif "--pollmany-c" in sys.argv:
         print("\n".join(host_wait_c_transcript("pollmany")))
     elif "--args-c" in sys.argv:

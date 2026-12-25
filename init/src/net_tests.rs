@@ -3308,6 +3308,224 @@ pub fn net_epoll_is_the_hosts_in_a_c_program() -> Outcome {
     r
 }
 
+/// SKT5 (NET-SPEC 6.6): a UDP endpoint connected to a peer takes only the peer's datagrams. 600 datagrams from a stranger, sent before one from the peer, never
+/// reach it: the peer's is the first it reads, nothing is queued behind it, its `dropped` count is 0 (the strangers were never queued or charged) and the stack
+/// counted them (`udp_filtered`). A datagram queued before the connect stays, and a disconnect hears everyone again.
+pub fn a_stranger_cannot_fill_a_connected_udp_socket() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let net = f.connect(b"net")?;
+        const ME: [u8; 4] = [10, 0, 2, 15];
+        let a = net
+            .open_udp(7410, 0, t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        let b = net
+            .open_udp(7411, 0, t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        let c = net
+            .open_udp(7412, 0, t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        a.connect(Some((ME, 7411))).map_err(|_| msg_at(line!()))?;
+        let q = a.query(false).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(q.remote, (ME, 7411), "Query says who it is connected to");
+        ensure_eq!(q.local.1, 7410, "and what it is bound to");
+        // (the loopback queue holds 1000 datagrams: these all get there)
+        for _ in 0..600 {
+            // (a full channel is waited out: its end is writable again when the stack has read some)
+            loop {
+                match c.send_to(ME, 7410, b"stranger") {
+                    Ok(()) => break,
+                    Err(NetError::Sys(s))
+                        if s == abi::status::Status::ShouldWait.code()
+                            || s == abi::status::Status::Quota.code() =>
+                    {
+                        ensure_eq!(
+                            sys::object_wait(c.channel(), sig::WRITABLE, t(10_000)).status,
+                            0,
+                            "the stack reads the strangers"
+                        );
+                    }
+                    Err(_) => return Err(msg_at(line!())),
+                }
+            }
+        }
+        b.send_to(ME, 7410, b"peer").map_err(|_| msg_at(line!()))?;
+        // (what travels one way through the stack arrives in the order it was sent: the peer's is behind every stranger's)
+        let d = a.recv(t(10_000)).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            &d.payload[..],
+            b"peer",
+            "the first datagram it reads is the peer's"
+        );
+        ensure_eq!(
+            (d.port, d.dropped),
+            (7411, 0),
+            "nothing was dropped for want of room"
+        );
+        ensure!(
+            matches!(a.try_recv(), Err(NetError::WouldBlock)),
+            "and nothing is queued behind it"
+        );
+        let stats = cfg.stats(t(3000)).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            counter(&stats, "udp_filtered") + counter(&stats, "tcp_loopback_dropped"),
+            600,
+            "the stack counted every stranger's datagram"
+        );
+        ensure_eq!(
+            counter(&stats, "udp_filtered"),
+            600,
+            "none was lost on the way"
+        );
+        // a datagram queued before the connect stays; a disconnect hears everyone
+        a.connect(None).map_err(|_| msg_at(line!()))?;
+        c.send_to(ME, 7410, b"early").map_err(|_| msg_at(line!()))?;
+        let d = a.recv(t(5000)).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            &d.payload[..],
+            b"early",
+            "a disconnected endpoint hears a stranger"
+        );
+        c.send_to(ME, 7410, b"queued")
+            .map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            sys::object_wait(a.channel(), sig::READABLE, t(5000)).status,
+            0,
+            "the datagram is queued before the connect"
+        );
+        a.connect(Some((ME, 7411))).map_err(|_| msg_at(line!()))?;
+        let d = a.recv(t(5000)).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            (&d.payload[..], d.port),
+            (&b"queued"[..], 7412),
+            "a datagram queued before the connect stays"
+        );
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// SKT5 (NET-SPEC 6.5, 7.2, OD442 (3)): a datagram to a closed port is refused with a port unreachable, loopback included; for a connected endpoint it is the
+/// endpoint's error. The error bit of its channel goes up, `Query` takes the error once (`CONN_REFUSED`) and lowers the bit, and another holder reads 0.
+/// (The errno at the next call is the C library's: `ctest udp`.)
+pub fn a_send_to_a_closed_port_is_connection_refused_at_the_next_call() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let net = f.connect(b"net")?;
+        const ME: [u8; 4] = [10, 0, 2, 15];
+        let a = net.open_udp(0, 0, t(3000)).map_err(|_| msg_at(line!()))?;
+        let bit = proto::net::udp_bits::ERROR;
+        ensure!(!a.error_pending(), "no error before anything is sent");
+        // not connected: the datagram to a closed port draws no error for the endpoint
+        a.send_to(ME, 7499, b"x").map_err(|_| msg_at(line!()))?;
+        let b = net
+            .open_udp(7498, 0, t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        b.send_to(
+            ME,
+            a.query(false).map_err(|_| msg_at(line!()))?.local.1,
+            b"marker",
+        )
+        .map_err(|_| msg_at(line!()))?;
+        a.recv(t(5000)).map_err(|_| msg_at(line!()))?;
+        ensure!(
+            !a.error_pending(),
+            "an endpoint that is not connected has no error"
+        );
+        // connected: the refusal is its error
+        a.connect(Some((ME, 7499))).map_err(|_| msg_at(line!()))?;
+        a.send_to(ME, 7499, b"knock").map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            sys::object_wait(a.channel(), bit, t(5000)).status,
+            0,
+            "the error bit comes up (an event, not a poll)"
+        );
+        let first = a.query(true).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            first.error,
+            proto::net::status::CONN_REFUSED,
+            "the error is a refusal"
+        );
+        ensure!(!a.error_pending(), "taking the error lowers the bit");
+        let second = a.query(true).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(second.error, 0, "it is taken once");
+        // a second refusal, left untaken, and a third on top of it: one error, taken once
+        a.send_to(ME, 7499, &[7u8; 1000])
+            .map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            sys::object_wait(a.channel(), bit, t(5000)).status,
+            0,
+            "the bit comes up again"
+        );
+        let third = a.query(true).map_err(|_| msg_at(line!()))?;
+        ensure_eq!(
+            third.error,
+            proto::net::status::CONN_REFUSED,
+            "refused again"
+        );
+        ensure!(
+            !a.error_pending(),
+            "nothing is left up once the error is taken"
+        );
+        let stats = cfg.stats(t(3000)).map_err(|_| msg_at(line!()))?;
+        ensure!(
+            counter(&stats, "icmp_unreachable_sent") >= 3,
+            "the stack sent the port unreachables (loopback included)"
+        );
+        // the datagram of a send is not the endpoint's: a blocked receive is woken by the bit (the wait of the C library)
+        let (obj, mask) = a.recv_wait_with_error();
+        ensure_eq!(obj, a.channel(), "the wait names the endpoint's channel");
+        ensure!(mask & bit != 0, "and the error bit");
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// SKT5 (NET-SPEC 6.6, 7.2): `ctest udp` (`libc/tests/c/udp.c`): connected UDP over loopback (the peer's datagrams only, connect again, `AF_UNSPEC`, a datagram
+/// queued before a connect), `MSG_PEEK`, truncation and `MSG_TRUNC`, `ECONNREFUSED` at the next send or receive, `POLLERR` and `SO_ERROR` read once. It prints what a
+/// Linux host prints (`udp.expected`) and exits 0.
+pub fn net_udp_is_the_hosts_in_a_c_program() -> Outcome {
+    const WANT: &[u8] = include_bytes!("../../libc/tests/c/udp.expected");
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"skt5: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let _warm = f.connect(b"net")?;
+        let got = run_ctest_over_the_stack(&mut f, b"udp")?;
+        if got != WANT {
+            for line in got.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+                let mut l = b"skt5: c|".to_vec();
+                l.extend_from_slice(&line[..line.len().min(200)]);
+                sys::debug_write(&l);
+            }
+        }
+        ensure!(
+            got == WANT,
+            "ctest udp printed something other than the host (the c| lines)"
+        );
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
 // ---------------------------------------------------------------------------------------------------- S9 step 7b
 
 /// Run a program from the boot image with `/svc` = a view of `net` (and extra namespace entries), collect its standard output

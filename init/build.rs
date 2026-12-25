@@ -170,6 +170,7 @@ fn build_c_tests(dir: &str) -> Option<PathBuf> {
             Path::new(dir).join("../libc/tests/c/children.c"),
             Path::new(dir).join("../libc/tests/c/files.c"),
             Path::new(dir).join("../libc/tests/c/locks.c"),
+            Path::new(dir).join("../libc/tests/c/udp.c"),
             Path::new(dir).join("../libc/tests/c/epoll.c"),
             Path::new(dir).join("../libc/tests/c/pollmany.c"),
             Path::new(dir).join("../libc/tests/c/fdkinds.c"),

@@ -83,4 +83,6 @@ counters!(
     arp_table_full,
     arp_no_memory,
     frame_budget_drops,
+    // SKT5: a connected UDP endpoint drops other senders' datagrams
+    udp_filtered,
 );

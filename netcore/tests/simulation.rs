@@ -93,7 +93,7 @@ impl World {
                         "{ctx}: an echo reply for an endpoint that is not an echo endpoint"
                     );
                 }
-                Event::Notice { .. } => {}
+                Event::Notice { .. } | Event::UdpError { .. } => {}
             }
         }
     }

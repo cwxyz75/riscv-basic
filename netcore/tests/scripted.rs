@@ -725,13 +725,14 @@ fn udp_is_delivered_to_the_bound_endpoint() {
 }
 
 #[test]
-fn a_datagram_to_a_closed_port_gets_a_rate_limited_port_unreachable() {
+fn a_datagram_to_a_closed_port_gets_a_port_unreachable_rate_limited_per_peer() {
     let mut c = up();
+    // one peer: a burst of six, then one a second (Linux's `icmp_ratelimit` per peer)
     for i in 0..15u16 {
         c.ingress(&udp_frame(PEER, MY_IP, 4000 + i, 9, b"x"), 3);
     }
     let out = drain(&mut c, 3);
-    assert_eq!(out.len(), 10, "at most ten a second");
+    assert_eq!(out.len(), 6, "a burst of six to one peer");
     let (e, ip) = parse_ip(&out[0]);
     assert_eq!((e.dst, ip.header.proto), (PEER_MAC, 1));
     let m = icmp::parse(ip.payload).unwrap();
@@ -741,11 +742,182 @@ fn a_datagram_to_a_closed_port_gets_a_rate_limited_port_unreachable() {
         (0x45, 28),
         "the offending IP header and 8 bytes are quoted"
     );
-    assert_eq!(c.counters().icmp_unreachable_rate_limited, 5);
+    assert_eq!(c.counters().icmp_unreachable_rate_limited, 9);
+    // another peer has a burst of its own
+    for i in 0..8u16 {
+        c.ingress(&udp_frame(GW, MY_IP, 4000 + i, 9, b"x"), 3);
+    }
+    assert_eq!(drain(&mut c, 3).len(), 6);
+    // a second later the first peer has one more
+    for i in 0..3u16 {
+        c.ingress(&udp_frame(PEER, MY_IP, 5000 + i, 9, b"x"), 3 + SEC);
+    }
+    assert_eq!(
+        drain(&mut c, 3 + SEC).len(),
+        1,
+        "one a second after the burst"
+    );
     // never for a broadcast destination
     let mut c = up();
     c.ingress(&udp_frame(PEER, BROADCAST_IP, 4000, 9, b"x"), 0);
     c.ingress(&udp_frame(PEER, [10, 0, 2, 255], 4000, 9, b"x"), 0);
+    assert!(drain(&mut c, 0).is_empty());
+}
+
+#[test]
+fn the_peer_table_of_the_rate_limit_is_bounded() {
+    let mut c = up();
+    // 3000 different peers each get a port unreachable; the table keeps at most its bound, and the newest peer is always served
+    for i in 0..3000u32 {
+        let src = [10, 1, (i >> 8) as u8, i as u8];
+        c.ingress(&udp_frame(src, MY_IP, 4000, 9, b"x"), 0);
+        if i % 200 == 0 {
+            drain(&mut c, 0);
+        }
+    }
+    assert!(c.udp_peer_limits() <= PEER_LIMITS_MAX);
+}
+
+// ---- connected UDP (SKT5) ----
+
+#[test]
+fn a_connected_endpoint_drops_other_senders_before_they_are_queued() {
+    let mut c = up();
+    let (ep, _) = c.open_udp(7777, None, false).unwrap();
+    c.connect_udp(ep, Some((PEER, 4000))).unwrap();
+    for i in 0..10_000u32 {
+        let src = [10, 0, (i >> 8) as u8 % 2 + 3, i as u8];
+        let ev = c.ingress(&udp_frame(src, MY_IP, 4000, 7777, b"x"), 0);
+        assert!(
+            ev.is_empty(),
+            "a stranger's datagram never becomes an event"
+        );
+    }
+    // the right address and the wrong port
+    assert!(c
+        .ingress(&udp_frame(PEER, MY_IP, 4001, 7777, b"x"), 0)
+        .is_empty());
+    assert_eq!(c.counters().udp_filtered, 10_001);
+    assert_eq!(c.counters().udp_delivered, 0);
+    // the peer is delivered
+    let ev = c.ingress(&udp_frame(PEER, MY_IP, 4000, 7777, b"ok"), 0);
+    assert_eq!(ev.len(), 1);
+    assert_eq!(c.counters().udp_delivered, 1);
+    // a filtered datagram draws no port unreachable (the port has an endpoint)
+    assert!(drain(&mut c, 0).is_empty());
+}
+
+#[test]
+fn connecting_again_and_disconnecting_change_the_filter() {
+    let mut c = up();
+    let (ep, _) = c.open_udp(7777, None, false).unwrap();
+    c.connect_udp(ep, Some((PEER, 4000))).unwrap();
+    assert!(c
+        .ingress(&udp_frame(GW, MY_IP, 53, 7777, b"x"), 0)
+        .is_empty());
+    // reconnect to the other
+    c.connect_udp(ep, Some((GW, 53))).unwrap();
+    assert_eq!(c.ingress(&udp_frame(GW, MY_IP, 53, 7777, b"x"), 0).len(), 1);
+    assert!(c
+        .ingress(&udp_frame(PEER, MY_IP, 4000, 7777, b"x"), 0)
+        .is_empty());
+    assert_eq!(c.udp_record(ep).unwrap().peer, Some((GW, 53)));
+    // disconnect: everyone is delivered again
+    c.connect_udp(ep, None).unwrap();
+    assert_eq!(c.udp_record(ep).unwrap().peer, None);
+    assert_eq!(
+        c.ingress(&udp_frame(PEER, MY_IP, 4000, 7777, b"x"), 0)
+            .len(),
+        1
+    );
+    assert_eq!(c.connect_udp(999, None), Err(SendError::NoSuchEndpoint));
+    let (echo, _) = c.open_echo(false).unwrap();
+    assert_eq!(
+        c.connect_udp(echo, Some((PEER, 1))),
+        Err(SendError::NoSuchEndpoint)
+    );
+}
+
+#[test]
+fn the_cost_of_finding_an_endpoint_does_not_grow_with_their_number() {
+    let cost = |n: u16| {
+        let mut c = up();
+        let mut target = 0;
+        for i in 0..n {
+            let (ep, _) = c.open_udp(20_000 + i, None, false).unwrap();
+            if i == n - 1 {
+                target = ep;
+                c.connect_udp(ep, Some((PEER, 4000))).unwrap();
+            }
+        }
+        let before = c.udp_visits();
+        for _ in 0..100 {
+            c.ingress(&udp_frame(GW, MY_IP, 1, 20_000 + n - 1, b"x"), 0);
+            c.ingress(&udp_frame(PEER, MY_IP, 4000, 20_000 + n - 1, b"x"), 0);
+        }
+        assert!(target != 0);
+        (c.udp_visits() - before) / 200
+    };
+    assert_eq!(
+        cost(2),
+        cost(5000),
+        "one look per datagram, whatever the table holds"
+    );
+}
+
+/// The first 28 bytes of a UDP datagram we sent from `sport` to `dst:dport`, as an ICMP error quotes it.
+fn quoted_udp(dst: [u8; 4], sport: u16, dport: u16) -> Vec<u8> {
+    our_packet(17, dst, sport, dport)
+}
+
+#[test]
+fn a_port_unreachable_for_a_connected_endpoint_is_its_error_taken_once() {
+    let mut c = up();
+    let (ep, port) = c.open_udp(0, None, false).unwrap();
+    c.connect_udp(ep, Some((FAR, 53))).unwrap();
+    let ev = c.ingress(&unreachable_frame(GW, 3, &quoted_udp(FAR, port, 53)), 0);
+    assert_eq!(ev, vec![Event::UdpError { ep }]);
+    assert!(c.udp_record(ep).unwrap().error);
+    // a second one while the first is not taken: still one error, and the event again (an edge for a bound watcher)
+    let ev = c.ingress(&unreachable_frame(GW, 3, &quoted_udp(FAR, port, 53)), 0);
+    assert_eq!(ev, vec![Event::UdpError { ep }]);
+    assert!(c.take_udp_error(ep));
+    assert!(!c.take_udp_error(ep), "taken once");
+    assert!(!c.udp_record(ep).unwrap().error);
+    // not for another destination, another code, an unconnected endpoint, or a port with no endpoint
+    assert!(c
+        .ingress(&unreachable_frame(GW, 3, &quoted_udp(FAR, port, 54)), 0)
+        .is_empty());
+    assert!(c
+        .ingress(&unreachable_frame(GW, 1, &quoted_udp(FAR, port, 53)), 0)
+        .is_empty());
+    assert!(c
+        .ingress(&unreachable_frame(GW, 3, &quoted_udp(FAR, port + 1, 53)), 0)
+        .is_empty());
+    c.connect_udp(ep, None).unwrap();
+    assert!(c
+        .ingress(&unreachable_frame(GW, 3, &quoted_udp(FAR, port, 53)), 0)
+        .is_empty());
+    assert!(!c.take_udp_error(ep));
+    // (every one was counted as the UDP layer's)
+    assert_eq!(c.counters().icmp_error_udp, 6);
+}
+
+#[test]
+fn a_datagram_to_a_closed_local_port_is_refused_at_once() {
+    let mut c = up();
+    let (ep, port) = c.open_udp(0, None, false).unwrap();
+    c.connect_udp(ep, Some(([127, 0, 0, 1], 9))).unwrap();
+    c.send_udp(ep, [127, 0, 0, 1], 9, b"x", 1, 0).unwrap();
+    let ev = c.poll(0);
+    assert!(ev.contains(&Event::UdpError { ep }), "{ev:?}, port {port}");
+    assert!(c.take_udp_error(ep));
+    // the same to our own address
+    c.send_udp(ep, MY_IP, 9, b"x", 2, 0).unwrap();
+    c.connect_udp(ep, Some((MY_IP, 9))).unwrap();
+    c.send_udp(ep, MY_IP, 9, b"x", 3, 0).unwrap();
+    assert!(c.poll(0).contains(&Event::UdpError { ep }));
+    // and nothing went to the wire
     assert!(drain(&mut c, 0).is_empty());
 }
 
@@ -1250,4 +1422,31 @@ fn the_endpoint_maps_say_what_the_scans_said() {
             assert_eq!(c.endpoint_count(), s.udp.len() + s.echo.len());
         }
     }
+}
+
+#[test]
+fn a_datagram_to_the_loopback_is_from_the_loopback() {
+    let mut c = up();
+    let (rx, rx_port) = c.open_udp(0, None, false).unwrap();
+    let (tx, tx_port) = c.open_udp(0, None, false).unwrap();
+    c.send_udp(tx, [127, 0, 0, 1], rx_port, b"hi", 1, 0)
+        .unwrap();
+    assert_eq!(
+        c.poll(0),
+        vec![Event::Deliver {
+            ep: rx,
+            src: [127, 0, 0, 1],
+            src_port: tx_port,
+            payload: b"hi".to_vec()
+        }]
+    );
+    // so an endpoint connected to 127.0.0.1:rx_port takes it, and one connected to our own address does not
+    c.connect_udp(rx, Some(([127, 0, 0, 1], tx_port))).unwrap();
+    c.send_udp(tx, [127, 0, 0, 1], rx_port, b"hi", 2, 0)
+        .unwrap();
+    assert_eq!(c.poll(0).len(), 1);
+    // to our own address it is from our own address
+    c.connect_udp(rx, Some((MY_IP, tx_port))).unwrap();
+    c.send_udp(tx, MY_IP, rx_port, b"hi", 3, 0).unwrap();
+    assert_eq!(c.poll(0).len(), 1);
 }

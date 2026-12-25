@@ -1,0 +1,46 @@
+ok: three datagram sockets
+ok: connect to a peer
+ok: getpeername is the peer
+ok: a stranger and the peer send
+ok: only the peer's datagram arrives
+ok: and nothing else is queued
+ok: send goes to the peer
+ok: connect again
+ok: the old and the new peer send
+ok: only the new peer's datagram arrives
+ok: connect to AF_UNSPEC disconnects
+ok: no peer any more
+ok: a datagram is queued before the connect
+ok: connect to another peer
+ok: the queued datagram is still read
+ok: disconnect again
+ok: every sender is heard again
+ok: and a send needs an address
+ok: a datagram is queued
+ok: MSG_PEEK reads it
+ok: and it is still there
+ok: a read takes it
+ok: and then it is gone
+ok: a datagram of 20 bytes
+ok: a buffer of 8 gets 8
+ok: and the rest is gone
+ok: another datagram of 20 bytes
+ok: a peek with MSG_TRUNC and no buffer says 20
+ok: MSG_TRUNC says the real length of a datagram cut to 8
+ok: and it is taken
+ok: an empty datagram arrives
+ok: and is read as 0 bytes
+ok: connect to a port nothing is bound to
+ok: the first send goes
+ok: poll says POLLERR once the port unreachable is back
+ok: the next send fails with ECONNREFUSED
+ok: and the error is gone with it
+ok: a second port unreachable arrives
+ok: a receive fails with ECONNREFUSED
+ok: a third port unreachable arrives
+ok: SO_ERROR reads ECONNREFUSED
+ok: and once
+ok: after which poll has no error to report
+ok: an unconnected socket sends to the closed port
+ok: and hears no error, only the next datagram
+udp: 0 failures
