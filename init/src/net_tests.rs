@@ -21,8 +21,7 @@ struct Net {
     ring: u64,
     rx: u64,
     tx: u64,
-    to_stack: u64,
-    to_driver: u64,
+    /// The driver's control channel: its user bit 0 is the doorbell both ways.
     ctl: u64,
     /// `netsup`, the device manager and the channel that keeps the manager's connection.
     sup: u64,
@@ -259,8 +258,8 @@ fn start_stack() -> Result<Option<Net>, Detail> {
     }
     ensure_eq!(
         (r.a1, r.a2),
-        (6, 6),
-        "netsup hands over six bytes and six handles"
+        (6, 4),
+        "netsup hands over six bytes and four handles"
     );
     let me = me()?;
     let ring = hs[0];
@@ -283,9 +282,7 @@ fn start_stack() -> Result<Option<Net>, Detail> {
         ring,
         rx: hs[1],
         tx: hs[2],
-        to_stack: hs[3],
-        to_driver: hs[4],
-        ctl: hs[5],
+        ctl: hs[3],
         sup,
         mgr,
         mgr_chan: mine,
@@ -326,8 +323,6 @@ impl Net {
             self.ring,
             self.rx,
             self.tx,
-            self.to_stack,
-            self.to_driver,
             self.ctl,
             self.sup,
             self.mgr,
@@ -459,7 +454,7 @@ pub fn net_driver_attaches_and_exchanges_a_frame() -> Outcome {
                 .is_ok(),
             "publish the frame"
         );
-        sys::object_signal(n.to_driver, 0, 1 << 24);
+        sys::object_signal_peer(n.ctl, 0, 1 << 24);
         // the answer: wait for an rx_used entry holding an ARP reply from the gateway
         let until = sys::clock_get() + 3000;
         let mut got: Option<Vec<u8>> = None;
@@ -511,7 +506,7 @@ pub fn net_driver_attaches_and_exchanges_a_frame() -> Outcome {
                 stack_rx
                     .mv(e.slot, Slot::StackHas, Slot::DeviceHas)
                     .map_err(|_| msg_at(line!()))?;
-                sys::object_signal(n.to_driver, 0, 1 << 24);
+                sys::object_signal_peer(n.ctl, 0, 1 << 24);
             } else {
                 sys::thread_yield();
             }

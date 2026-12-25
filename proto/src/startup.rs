@@ -97,10 +97,7 @@ pub enum Role {
     NetQueueDma = 22,
     /// The shared ring VMO (control header and the four rings) of the driver/stack data path.
     NetRing = 24,
-    /// The two doorbell events: the driver signals `NetEventToStack` (the stack waits on it) and the stack signals
-    /// `NetEventToDriver`.
-    NetEventToStack = 25,
-    NetEventToDriver = 26,
+    /// (25 and 26, the two doorbell events of the driver/stack data path, are retired: the doorbell is a user bit of `NetCtl`, SKT9.)
     /// The control channel between the driver and the stack (READY, ATTACH, DETACH).
     NetCtl = 27,
     /// The stack's views of the pools: no DMA right (the stack never learns a physical address); the receive pool is read-only.
@@ -228,8 +225,6 @@ impl Role {
             Role::NetTxDma => 21,
             Role::NetQueueDma => 22,
             Role::NetRing => 24,
-            Role::NetEventToStack => 25,
-            Role::NetEventToDriver => 26,
             Role::NetCtl => 27,
             Role::NetRxPool => 28,
             Role::NetTxPool => 29,
@@ -293,8 +288,6 @@ impl Role {
             21 => Role::NetTxDma,
             22 => Role::NetQueueDma,
             24 => Role::NetRing,
-            25 => Role::NetEventToStack,
-            26 => Role::NetEventToDriver,
             27 => Role::NetCtl,
             28 => Role::NetRxPool,
             29 => Role::NetTxPool,

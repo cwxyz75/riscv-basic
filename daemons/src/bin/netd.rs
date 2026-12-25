@@ -9,8 +9,8 @@
 //! stream waiting on the socket's WRITABLE (the kernel lowers it until the client's next read, NR14); one refused with nothing unread at the
 //! client (its quota is spent elsewhere, so no read of this socket can help) resets the stream, reason 3 (NR15, NET15).
 //!
-//! Handles (startup message): `NetRing`, `NetRxPool` (read-only, no DMA right), `NetTxPool`, the doorbell events
-//! `NetEventToStack` (wait) and `NetEventToDriver` (signal), `NetCtl` (the driver's control channel), `ServiceRegistry` (a
+//! Handles (startup message): `NetRing`, `NetRxPool` (read-only, no DMA right), `NetTxPool`, `NetCtl` (the driver's control
+//! channel, whose user bit 0 is the doorbell both ways), `ServiceRegistry` (a
 //! connection with `PUBLISH`, to publish `/svc/net`, `/svc/net-priv` and `/svc/net-config`) and `ServiceInit` (a channel
 //! from `netsup`, which sends a fresh control channel whenever it restarts the driver).
 #![no_std]
@@ -70,6 +70,23 @@ const EXIT_NO_BUDGET: i32 = 9;
 /// Keys of events that are not connections (top bit set, so they never collide with a connection's).
 const KEY_DOORBELL: u64 = 1 << 63 | 1;
 const KEY_DRIVER: u64 = 1 << 63 | 2;
+/// The doorbell: user bit 0 of the control channel (what `netdrv` rings with `object_signal_peer`).
+const DOORBELL: u32 = 1 << 24;
+
+/// Watch the driver's control channel: its messages and its end (a level), and the doorbell (an edge, which nothing lowers: every ring wakes
+/// the stack, even with the bit already up; NET-SPEC 5.5 as amended 2026-12-20). The bindings are made before the stack's flag is raised.
+fn watch_driver(port: u64, ctl: u64) -> bool {
+    sys::port_bind(
+        port,
+        ctl,
+        signals::READABLE | signals::PEER_CLOSED,
+        KEY_DRIVER,
+    )
+    .status
+        == 0
+        && sys::port_bind_flags(port, ctl, DOORBELL, KEY_DOORBELL, rt::abi::port_flags::EDGE).status
+            == 0
+}
 const KEY_SUP: u64 = 1 << 63 | 3;
 /// Keys of a stream's socket bindings: bit 62 set, the stream's key above bit 1, which of the two in bit 0.
 const KEY_SOCK: u64 = 1 << 62;
@@ -338,8 +355,7 @@ struct Netd {
     core: Core<Conn>,
     net: Net,
     shm: Shm,
-    to_driver: u64,
-    to_stack: u64,
+    /// The driver's control channel: its user bit 0 is the doorbell both ways (NET-SPEC 5.5, OD397).
     ctl: Option<u64>,
     link: Link,
     last_generation: u64,
@@ -542,14 +558,9 @@ impl Netd {
                     sys::handle_close(old);
                 }
                 self.detach();
-                let bound = sys::port_bind(
-                    self.core.port(),
-                    hs[0],
-                    signals::READABLE | signals::PEER_CLOSED,
-                    KEY_DRIVER,
-                );
+                let bound = watch_driver(self.core.port(), hs[0]);
                 // (nothing else would wake the stack for this driver: end, and be started again)
-                if bound.status != 0 {
+                if !bound {
                     rt::println!("netd: cannot watch the driver's channel");
                     self.core.exit_with(NO_WAKE);
                 }
@@ -687,7 +698,9 @@ impl Netd {
         }
         if (published || returned) && must_signal(&self.shm, ctl::DRV_WAITING) {
             if !self.fault_no_doorbell {
-                let _ = sys::object_signal(self.to_driver, 0, 1 << 24);
+                if let Some(ch) = self.ctl {
+                    let _ = sys::object_signal_peer(ch, 0, DOORBELL);
+                }
             }
             self.shm.count(stat::DOORBELLS_SENT);
         } else if published || returned {
@@ -2753,7 +2766,7 @@ impl Service for Netd {
     fn other_event(&mut self, key: u64, _observed: u32) {
         match key {
             KEY_DOORBELL => {
-                let _ = sys::object_signal(self.to_stack, 1 << 24 | 1 << 25, 0);
+                // (an edge: nothing is lowered, and the pass that follows looks at the rings)
             }
             KEY_SUP => {
                 // handled in `tick` (the channel handle is not kept here)
@@ -2798,26 +2811,14 @@ pub fn app_main() -> i32 {
         Err(startup::EnvError::NoMessage) => return EXIT_NO_STARTUP,
         Err(_) => return EXIT_BAD_STARTUP,
     };
-    let (
-        Some(ring),
-        Some(rxp),
-        Some(txp),
-        Some(to_stack),
-        Some(to_driver),
-        Some(ctl_ch),
-        Some(registry),
-        Some(sup),
-    ) = (
+    let (Some(ring), Some(rxp), Some(txp), Some(ctl_ch), Some(registry), Some(sup)) = (
         env.handle(Role::NetRing),
         env.handle(Role::NetRxPool),
         env.handle(Role::NetTxPool),
-        env.handle(Role::NetEventToStack),
-        env.handle(Role::NetEventToDriver),
         env.handle(Role::NetCtl),
         env.handle(Role::ServiceRegistry),
         env.handle(Role::ServiceInit),
-    )
-    else {
+    ) else {
         return 3;
     };
     let me = sys::process_self().a1 as u64;
@@ -2872,8 +2873,6 @@ pub fn app_main() -> i32 {
         net: Net::new([0; 6]),
         // SAFETY: the ring VMO was mapped read-write at `RING_VA` above, and stays mapped while the process runs.
         shm: unsafe { Shm::at(RING_VA as usize) },
-        to_driver,
-        to_stack,
         ctl: Some(ctl_ch),
         link: Link::Detached,
         last_generation: 0,
@@ -2994,16 +2993,10 @@ pub fn app_main() -> i32 {
     let port = d.core.port();
     // (with no poll, a stack that cannot watch one of these would sleep through it)
     let watched = [
-        sys::port_bind(port, to_stack, 1 << 24, KEY_DOORBELL),
-        sys::port_bind(
-            port,
-            ctl_ch,
-            signals::READABLE | signals::PEER_CLOSED,
-            KEY_DRIVER,
-        ),
-        sys::port_bind(port, sup, signals::READABLE, KEY_SUP),
+        watch_driver(port, ctl_ch),
+        sys::port_bind(port, sup, signals::READABLE, KEY_SUP).status == 0,
     ];
-    if watched.iter().any(|r| r.status != 0) {
+    if watched.iter().any(|ok| !ok) {
         rt::println!("netd: cannot watch its driver and supervisor");
         return NO_WAKE;
     }
