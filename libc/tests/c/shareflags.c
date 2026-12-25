@@ -18,8 +18,10 @@
 #include <time.h>
 #include <unistd.h>
 #include <spawn.h>
+#include <poll.h>
 #if defined(__linux__) || !defined(STANDALONE)
 #include <sys/eventfd.h>
+#include <sys/epoll.h>
 #define HAVE_EVENTFD 1
 #endif
 #include <sys/socket.h>
@@ -87,6 +89,64 @@ static int spawned(int fd, const char *what) {
     return WIFEXITED(st) && WEXITSTATUS(st) == 0;
 }
 
+/* a program started by `fork` and `exec` (the flag is the description's, not the process's) */
+static int exec_change(int fd, const char *what) {
+    char num[16];
+    snprintf(num, sizeof num, "%d", fd);
+    fflush(stdout);
+    pid_t p = fork();
+    if (p == 0) {
+        char *av[] = {(char *)self_path, "shareflags", "child", num, (char *)what, NULL};
+        execv(self_path, av);
+        _exit(127);
+    }
+    int st = 0;
+    waitpid(p, &st, 0);
+    return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
+
+/* The shutdown is made when the parent has been in its blocking call for a while: the parent's alarm handler, which runs in the call (a restarted one), writes the byte
+ * the child waits for. (The child never sleeps for a time of its own.) */
+static int go_fd[2];
+
+static volatile int fired;
+
+/* (a second alarm means the wait never ended: the test fails at once, not by the harness's bound) */
+static void alarm_go(int sig) {
+    (void)sig;
+    if (fired++) {
+        static const char m[] = "FAIL: a wait for the other process's shutdown(SHUT_RD) never ended\n";
+        write(1, m, sizeof m - 1);
+        _exit(1);
+    }
+    write(go_fd[1], "g", 1);
+    alarm(8);
+}
+
+/* the wait ended: no second alarm */
+static void waited(void) {
+    alarm(0);
+    fired = 0;
+}
+
+/* fork a child that shuts the read half of `fd` as soon as the byte arrives on `go_fd`; the parent asks for the byte (`alarm`) when it is about to block */
+static pid_t shut_when_told(int fd) {
+    pipe(go_fd);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = alarm_go;
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGALRM, &sa, NULL);
+    pid_t k = fork();
+    if (k == 0) {
+        char g;
+        read(go_fd[0], &g, 1);
+        shutdown(fd, SHUT_RD);
+        _exit(0);
+    }
+    return k;
+}
+
 static int child_main(int argc, char **argv) {
     if (argc < 5) return 2;
     int fd = atoi(argv[3]);
@@ -127,6 +187,9 @@ static int run_test(void) {
 
     /* a started program, over the bundle (the child gets the same descriptors by number) */
     set_nonblock(p[0], 0);
+    CHECK(exec_change(p[0], "set"), "a fork child that execs a program sets the flag");
+    CHECK(nonblock(p[0]), "and the parent sees it");
+    set_nonblock(p[0], 0);
     CHECK(spawned(p[0], "set"), "a started program sets the flag");
     CHECK(nonblock(p[0]), "and the parent sees it");
     CHECK(spawned(p[0], "clear"), "a started program clears it");
@@ -162,14 +225,11 @@ static int run_test(void) {
     CHECK(spawned(sv[0], "set") && nonblock(sv[0]), "a started program sets it, the parent sees it");
     set_nonblock(sv[0], 0);
 
-    /* SHUT_RD in the other process ends a blocked read: the child shuts after the parent has had time to sleep in read */
-    pid_t k = fork();
-    if (k == 0) {
-        nap(100);
-        shutdown(sv[0], SHUT_RD);
-        _exit(0);
-    }
+    /* SHUT_RD in the other process ends a blocked read: the child shuts once the parent's alarm (which runs inside the blocked call) has told it to */
+    pid_t k = shut_when_told(sv[0]);
+    alarm(1);
     ssize_t r = read(sv[0], &c, 1);
+    waited();
     CHECK(r == 0, "a child's shutdown(SHUT_RD) ends the parent's blocked read with 0");
     int st;
     waitpid(k, &st, 0);
@@ -183,6 +243,37 @@ static int run_test(void) {
     CHECK(read(sv[1], &c, 1) == 0, "the parent's read of it is 0");
     close(sv[0]);
     close(sv[1]);
+
+    /* poll: the call sleeps until a child's shutdown(SHUT_RD) makes a read ready */
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "a socketpair for poll");
+    k = shut_when_told(sv[0]);
+    alarm(1);
+    struct pollfd pf = {.fd = sv[0], .events = POLLIN};
+    int pr;
+    while ((pr = poll(&pf, 1, -1)) < 0 && errno == EINTR) {} /* (the alarm's handler ended the first sleep: poll is never restarted) */
+    waited();
+    CHECK(pr == 1 && (pf.revents & POLLIN), "poll wakes for the other process's shutdown(SHUT_RD)");
+    waitpid(k, &st, 0);
+    close(sv[0]);
+    close(sv[1]);
+#ifdef HAVE_EVENTFD
+    /* epoll: the end is registered before the child exists, so before the share (the fork shares it and rings the set, which must look again and bind the event) */
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "a socketpair for epoll");
+    int ep = epoll_create1(0);
+    struct epoll_event ee = {.events = EPOLLIN, .data.fd = sv[0]};
+    CHECK(ep >= 0 && epoll_ctl(ep, EPOLL_CTL_ADD, sv[0], &ee) == 0, "an epoll set with the end registered");
+    k = shut_when_told(sv[0]);
+    alarm(1);
+    struct epoll_event out;
+    int er;
+    while ((er = epoll_wait(ep, &out, 1, -1)) < 0 && errno == EINTR) {}
+    waited();
+    CHECK(er == 1 && (out.events & EPOLLIN), "epoll_wait wakes for the other process's shutdown(SHUT_RD)");
+    waitpid(k, &st, 0);
+    close(ep);
+    close(sv[0]);
+    close(sv[1]);
+#endif
 
     printf(failures ? "FAILED\n" : "done\n");
     return failures ? 1 : 0;
