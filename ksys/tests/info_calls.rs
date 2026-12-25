@@ -647,6 +647,48 @@ fn the_vmo_topic_is_the_size_the_flags_and_the_pages_committed() {
     );
 }
 
+/// DSC4: the VMO topic's flags word carries the seals in bits 32 to 39, beside what the VMO is in the low bits.
+#[test]
+fn the_vmo_topic_reports_the_seals_in_the_flags_word() {
+    let mut w = world();
+    let id = w
+        .vmos
+        .create_with(&mut w.jobs, 2, JobId::ROOT, false, w.vmos.host_uids(1))
+        .unwrap();
+    w.vmos.set_resizable(id.id);
+    let h = {
+        let p = w.procs.get(&1).unwrap();
+        ipc::vmo_object_create_in(
+            &mut w.objs.cx(),
+            p.handles.held_mut(),
+            id,
+            &mut W::q(&mut w.jobs),
+        )
+        .unwrap()
+        .0
+    };
+    let flags = |w: &mut W| VmoInfo::from_bytes(&w.record(h, info::VMO)).flags;
+    assert_eq!(flags(&mut w), abi::vmo_flags::RESIZABLE);
+    w.vmos
+        .seal(id.id, abi::vmo_seals::SHRINK | abi::vmo_seals::WRITE)
+        .unwrap();
+    let f = flags(&mut w);
+    assert_eq!(f & 0xffff_ffff, abi::vmo_flags::RESIZABLE, "what it is");
+    assert_eq!(
+        f >> 32,
+        abi::vmo_seals::SHRINK | abi::vmo_seals::WRITE,
+        "what is promised"
+    );
+    assert_eq!(
+        f & abi::info::vmo_info_flags::SEAL_WRITE,
+        abi::info::vmo_info_flags::SEAL_WRITE
+    );
+    w.vmos
+        .seal(id.id, abi::vmo_seals::GROW | abi::vmo_seals::SEAL)
+        .unwrap();
+    assert_eq!(flags(&mut w) >> 32, abi::vmo_seals::ALL);
+}
+
 /// NR13: RESUMED rises when a stopped process goes on and falls when it is stopped again; a process never stopped shows nothing, a resume of a running one
 /// changes nothing, and a process that ends while stopped shows TERMINATED only.
 #[test]

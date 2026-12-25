@@ -6815,7 +6815,7 @@ fn a_read_of_a_staged_page_and_a_write_to_the_source_are_held_off_by_the_fence_a
     rw(&mut w, true, walk.0, 4096).expect("so does the write");
 }
 
-// ---- DL3 (OD423): the code-creation policy at the calls over a process table, the child's EXECUTE, and vmo_seal ----
+// ---- DL3 (OD423): the code-creation policy at the calls over a process table, the child's EXECUTE ----
 
 /// The rights of handle `h` of process 1.
 fn rights_of(w: &W, h: u64) -> Rights {
@@ -7501,185 +7501,227 @@ fn a_clone_into_a_job_under_the_policy_keeps_one_of_write_and_execute() {
         .is_none());
 }
 
-#[test]
-fn vmo_seal_makes_a_private_child_read_only_and_charges_it_what_it_owns() {
-    let (mut w, ph) = world();
-    let (v, id) = w.vmo_and_id(4, JobId::ROOT);
-    w.vmos
-        .write(&mut w.mm, &mut w.jobs, id, 0, &[7; 4096])
-        .unwrap();
-    let len = 4 * 4096;
-    let usage = |w: &W| {
-        let u = w.jobs.usage(JobId::ROOT).unwrap();
-        (u.get(Resource::Pages), u.get(Resource::KernelBytes))
-    };
-    let leaf = kcore::pagemap::LEAF_BYTES;
-    let base = usage(&w);
-    // an empty child is charged its whole size, and its leaf, at the call (OD192); sealed, it is charged nothing but its object
-    let (c, _) = w.ok(
-        nr::VMO_CREATE_CHILD,
-        [v, 0, len, 0, abi::child_flags::PRIVATE, 0],
-    );
-    let c = c.unwrap();
-    let made = usage(&w);
-    assert_eq!(made.0, base.0 + 4, "the whole size");
-    assert!(made.1 >= base.1 + leaf, "and the index leaf of the floor");
-    w.ok(nr::VMO_SEAL, [c, 0, 0, 0, 0, 0]);
-    let sealed = usage(&w);
-    assert_eq!(
-        sealed.0, base.0,
-        "no frame of its own: no page is charged (the credit is the whole of what it was charged)"
-    );
-    assert_eq!(
-        sealed.1,
-        made.1 - leaf,
-        "and the leaf of the floor that no frame built goes back too"
-    );
-    assert_eq!(w.err(nr::VMO_SEAL, [c, 0, 0, 0, 0, 0]), Status::BadState);
+/// The seals of VMO `id` (the store's word).
+fn seals_of(w: &W, id: u64) -> u64 {
+    u64::from(w.vmos.seals(id))
+}
 
-    // a child that wrote two pages keeps the two (and the leaf they are in), and gets back the other two
-    let (c, _) = w.ok(
-        nr::VMO_CREATE_CHILD,
-        [v, 0, len, 0, abi::child_flags::PRIVATE, 0],
-    );
-    let c = c.unwrap();
-    w.ok(nr::PROCESS_MAP, [ph, c, VA, 0, len, W | R]);
-    put(&mut w, 2, VA, 9);
-    put(&mut w, 2, VA + 4096, 8);
-    let written = usage(&w);
-    w.ok(nr::VMO_SEAL, [c, 0, 0, 0, 0, 0]);
-    let sealed = usage(&w);
+const SHRINK: u64 = abi::vmo_seals::SHRINK;
+const GROW: u64 = abi::vmo_seals::GROW;
+const WRITE_SEAL: u64 = abi::vmo_seals::WRITE;
+const SEAL_SEAL: u64 = abi::vmo_seals::SEAL;
+
+#[test]
+fn vmo_seal_adds_seals_that_never_come_off() {
+    let (mut w, _ph) = world();
+    let (v, id) = w.vmo_and_id(4, JobId::ROOT);
     assert_eq!(
-        (written.0 - sealed.0, written.1 - sealed.1),
-        (2, 0),
-        "the two pages nothing holds go back; the leaf the two frames are in is built, so it stays"
+        w.err(nr::VMO_SEAL, [v, 16, 0, 0, 0, 0]),
+        Status::InvalidArgs,
+        "a bit past the four"
     );
-    // the mapping that was writable is read-only, with a ceiling that cannot be raised, and a store through it is refused
-    let r = region(&w, 2, VA);
-    assert!(r.perms.read && !r.perms.write && !r.max_perms.write);
     assert_eq!(
-        w.err(nr::PROCESS_PROTECT, [ph, VA, len, W | R, 0, 0]),
-        Status::AccessDenied
+        w.err(nr::VMO_SEAL, [v, u64::MAX, 0, 0, 0, 0]),
+        Status::InvalidArgs
     );
-    let t = w.procs.get(&2).unwrap();
-    assert!(kcore::usercopy::copy_to_user_in(
-        t.aspace.held_mut(),
-        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
-        VA,
-        &[1],
-    )
-    .is_err());
-    assert_eq!(byte(&mut w, 2, VA), 9, "it still reads what it wrote");
-    assert_eq!(byte(&mut w, 2, VA + 4096), 8);
-    assert_eq!(byte(&mut w, 2, VA + 2 * 4096), 0);
-    // no handle of it can map it writable, though its rights still say WRITE
-    assert!(rights_of(&w, c).contains(Rights::WRITE));
+    assert_eq!(seals_of(&w, id), 0, "nothing changed on an error");
+    w.ok(nr::VMO_SEAL, [v, SHRINK, 0, 0, 0, 0]);
+    assert_eq!(seals_of(&w, id), SHRINK);
+    w.ok(nr::VMO_SEAL, [v, GROW, 0, 0, 0, 0]);
+    assert_eq!(seals_of(&w, id), SHRINK | GROW, "they add up");
+    w.ok(nr::VMO_SEAL, [v, 0, 0, 0, 0, 0]);
     assert_eq!(
-        w.err(nr::PROCESS_MAP, [ph, c, VA + 0x10_0000, 0, len, W | R]),
-        Status::AccessDenied
+        seals_of(&w, id),
+        SHRINK | GROW,
+        "no seals asked: none come off"
     );
-    w.ok(nr::PROCESS_MAP, [ph, c, VA + 0x10_0000, 0, len, R]);
-    // and every other write path is refused
-    assert!(w.err(nr::VMO_SET_SIZE, [c, 2 * 4096, 0, 0, 0, 0]) != Status::Ok);
-    assert!(w.err(nr::VMO_DECOMMIT, [c, 0, 4096, 0, 0, 0]) != Status::Ok);
-    let cid = ipc::vmo_of(
-        &w.objs.cx(),
-        w.procs[&1].handles.held_ref(),
-        abi::Handle(c),
-        Rights::NONE,
-    )
-    .unwrap()
-    .id;
-    assert!(w.vmos.write(&mut w.mm, &mut w.jobs, cid, 0, &[1]).is_err());
+    w.ok(
+        nr::VMO_SEAL,
+        [v, SHRINK | WRITE_SEAL | SEAL_SEAL, 0, 0, 0, 0],
+    );
+    let all = SHRINK | GROW | WRITE_SEAL | SEAL_SEAL;
+    assert_eq!(seals_of(&w, id), all);
+    for bits in [0, SHRINK, GROW, WRITE_SEAL, SEAL_SEAL, all] {
+        assert_eq!(
+            w.err(nr::VMO_SEAL, [v, bits, 0, 0, 0, 0]),
+            Status::AccessDenied,
+            "with SEAL set every further call is refused, {bits}"
+        );
+        assert_eq!(seals_of(&w, id), all, "and none comes off");
+    }
+    // an unknown bit is still INVALID_ARGS before anything else is looked at
+    assert_eq!(
+        w.err(nr::VMO_SEAL, [v, 32, 0, 0, 0, 0]),
+        Status::InvalidArgs
+    );
 }
 
 #[test]
-fn vmo_seal_refuses_what_is_not_a_private_child_with_write() {
+fn vmo_seal_checks_its_handle_and_its_vmo() {
     let (mut w, _ph) = world();
-    let (v, _) = w.vmo_and_id(4, JobId::ROOT);
-    let len = 4 * 4096;
+    let (v, id) = w.vmo_and_id(4, JobId::ROOT);
     assert_eq!(
-        w.err(nr::VMO_SEAL, [v, 0, 0, 0, 0, 0]),
-        Status::NotSupported,
-        "a root VMO is no child"
-    );
-    let (snap, _) = w.ok(
-        nr::VMO_CREATE_CHILD,
-        [v, 0, len, 0, abi::child_flags::SNAPSHOT, 0],
-    );
-    assert_eq!(
-        w.err(nr::VMO_SEAL, [snap.unwrap(), 0, 0, 0, 0, 0]),
-        Status::NotSupported,
-        "a SNAPSHOT child is not PRIVATE"
-    );
-    let (c, _) = w.ok(
-        nr::VMO_CREATE_CHILD,
-        [v, 0, len, 0, abi::child_flags::PRIVATE, 0],
-    );
-    let c = c.unwrap();
-    let read = narrow(
-        &mut w,
-        c,
-        Rights(Rights::READ.0 | VmoRights::MAP.bits() | Rights::DUPLICATE.0),
-    )
-    .0;
-    assert_eq!(
-        w.err(nr::VMO_SEAL, [read, 0, 0, 0, 0, 0]),
-        Status::AccessDenied,
-        "it needs WRITE"
-    );
-    assert_eq!(
-        w.err(nr::VMO_SEAL, [0x7777, 0, 0, 0, 0, 0]),
+        w.err(nr::VMO_SEAL, [0x7777, WRITE_SEAL, 0, 0, 0, 0]),
         Status::BadHandle
     );
     assert_eq!(
-        w.err(nr::VMO_SEAL, [1, 0, 0, 0, 0, 0]),
+        w.err(nr::VMO_SEAL, [1, WRITE_SEAL, 0, 0, 0, 0]),
         Status::WrongType,
         "a handle of another kind"
     );
-    // a child with no WRITE handle is read-only already
-    let ro = narrow(
+    let read = narrow(
         &mut w,
         v,
         Rights(Rights::READ.0 | VmoRights::MAP.bits() | Rights::DUPLICATE.0),
     )
     .0;
-    let (rc, _) = w.ok(
-        nr::VMO_CREATE_CHILD,
-        [ro, 0, len, 0, abi::child_flags::PRIVATE, 0],
-    );
     assert_eq!(
-        w.err(nr::VMO_SEAL, [rc.unwrap(), 0, 0, 0, 0, 0]),
-        Status::AccessDenied
+        w.err(nr::VMO_SEAL, [read, WRITE_SEAL, 0, 0, 0, 0]),
+        Status::AccessDenied,
+        "sealing needs WRITE, as on Linux"
     );
-    // a PRIVATE child that was made the source of a SNAPSHOT is not sealed (its pages are the hidden node's)
-    let (c2, _) = w.ok(
-        nr::VMO_CREATE_CHILD,
-        [v, 0, len, 0, abi::child_flags::PRIVATE, 0],
-    );
-    let c2 = c2.unwrap();
-    w.ok(
-        nr::VMO_CREATE_CHILD,
-        [c2, 0, len, 0, abi::child_flags::SNAPSHOT, 0],
-    );
-    assert_eq!(
-        w.err(nr::VMO_SEAL, [c2, 0, 0, 0, 0, 0]),
-        Status::NotSupported
-    );
-    // the good one seals once
-    w.ok(nr::VMO_SEAL, [c, 0, 0, 0, 0, 0]);
+    assert_eq!(seals_of(&w, id), 0);
+    // a seal is the VMO's, not the handle's: a duplicate sees it, and a handle without WRITE is bound by it
+    w.ok(nr::VMO_SEAL, [v, SHRINK, 0, 0, 0, 0]);
+    assert_eq!(seals_of(&w, id), SHRINK);
 }
 
-/// NR2: a `vmo_seal` met by a chunked decommit of the child waits for the call that holds it and succeeds: the refusal posts the fence's need for the child (the
-/// kernel sleeps the caller on the decommit, lending it its priority, and makes the call again, so the caller sees no RETRY), and the call made again when the decommit
-/// has ended seals it.
+/// Linux's EBUSY: `WRITE` is refused with BAD_STATE while a writable mapping of the VMO lives, in constant time, and nothing changes. After the unmap it is sealed, and a mapping with write is refused.
 #[test]
-fn vmo_seal_waits_for_a_decommit_under_way() {
+fn a_write_seal_is_refused_while_a_writable_mapping_lives() {
+    let (mut w, ph) = world();
+    let (v, id) = w.vmo_and_id(4, JobId::ROOT);
+    let len = 4 * 4096;
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, len, W | R]);
+    assert_eq!(
+        w.err(nr::VMO_SEAL, [v, WRITE_SEAL, 0, 0, 0, 0]),
+        Status::BadState
+    );
+    assert_eq!(seals_of(&w, id), 0, "nothing changes on a refusal");
+    // the other seals are not about mappings
+    w.ok(nr::VMO_SEAL, [v, SHRINK | GROW, 0, 0, 0, 0]);
+    // a read-only mapping beside it does not count; a protect to read-only ends the count
+    w.ok(nr::PROCESS_PROTECT, [ph, VA, len, R, 0, 0]);
+    w.ok(nr::VMO_SEAL, [v, WRITE_SEAL, 0, 0, 0, 0]);
+    assert_eq!(seals_of(&w, id), SHRINK | GROW | WRITE_SEAL);
+    assert_eq!(
+        w.err(nr::PROCESS_MAP, [ph, v, VA + 0x10_0000, 0, len, W | R]),
+        Status::AccessDenied,
+        "no new writable mapping"
+    );
+    w.ok(nr::PROCESS_MAP, [ph, v, VA + 0x10_0000, 0, len, R]);
+    assert!(
+        !region(&w, 2, VA + 0x10_0000).max_perms.write,
+        "a mapping made now has no ceiling to raise either"
+    );
+}
+
+/// A mapping made read-only before the seal keeps a ceiling that allows W (nothing walks the spaces to take it off): a protect must not raise it.
+#[test]
+fn an_old_read_only_mapping_cannot_be_raised_after_the_seal() {
+    let (mut w, ph) = world();
+    let ph1 = w.handle_to(1);
+    let (v, id) = w.vmo_and_id(4, JobId::ROOT);
+    let len = 4 * 4096;
+    w.ok(nr::PROCESS_MAP, [ph1, v, VA, 0, len, R]);
+    assert!(region(&w, 1, VA).max_perms.write, "the ceiling allows W");
+    // (a protect to W is allowed before the seal)
+    w.ok(nr::PROCESS_PROTECT, [ph1, VA, len, W | R, 0, 0]);
+    w.ok(nr::PROCESS_PROTECT, [ph1, VA, len, R, 0, 0]);
+    w.ok(nr::VMO_SEAL, [v, WRITE_SEAL, 0, 0, 0, 0]);
+    assert_eq!(seals_of(&w, id), WRITE_SEAL);
+    assert_eq!(
+        w.err(nr::PROCESS_PROTECT, [ph1, VA, len, W | R, 0, 0]),
+        Status::AccessDenied
+    );
+    // part of the range is not enough either, and the mapping is as it was
+    assert_eq!(
+        w.err(nr::PROCESS_PROTECT, [ph1, VA + 4096, 4096, W | R, 0, 0]),
+        Status::AccessDenied
+    );
+    assert!(!region(&w, 1, VA).perms.write);
+    // lowering it, or leaving it, is fine
+    w.ok(nr::PROCESS_PROTECT, [ph1, VA, len, R, 0, 0]);
+    w.ok(nr::PROCESS_PROTECT, [ph1, VA, len, 0, 0, 0]);
+    // and a clone shares it with the ceiling taken off
+    w.ok(nr::PROCESS_PROTECT, [ph1, VA, len, R, 0, 0]);
+    w.ok(
+        nr::PROCESS_CLONE_REGION,
+        [ph1, ph, VA, abi::clone_mode::SHARE, 0, 0],
+    );
+    assert!(!region(&w, 2, VA).max_perms.write);
+}
+
+/// A sealed VMO refuses every change to its bytes the store offers: a write, a commit, a decommit (which counts as a write); a resize is the shrink and grow seals' only.
+#[test]
+fn a_sealed_vmo_refuses_a_write_a_commit_and_a_decommit_but_not_a_resize() {
     let (mut w, _ph) = world();
-    let (v, _) = w.vmo_and_id(4, JobId::ROOT);
+    let (v, id) = w.vmo_and_id(4, JobId::ROOT);
+    w.vmos.set_resizable(id);
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, id, 0, &[7; 4096])
+        .unwrap();
+    w.ok(nr::VMO_SEAL, [v, WRITE_SEAL, 0, 0, 0, 0]);
+    assert_eq!(
+        w.vmos.write(&mut w.mm, &mut w.jobs, id, 0, &[1]),
+        Err(kcore::aspace::VmoError::Sealed)
+    );
+    assert_eq!(
+        w.err(nr::VMO_DECOMMIT, [v, 0, 4096, 0, 0, 0]),
+        Status::AccessDenied
+    );
+    // (the page is still there)
+    let mut got = [0u8; 4];
+    w.vmos.read(&mut w.mm, id, 0, &mut got).unwrap();
+    assert_eq!(got, [7; 4]);
+    // a resize is not a write: it moves the size only as SHRINK and GROW allow
+    w.ok(nr::VMO_SET_SIZE, [v, 6 * 4096, 0, 0, 0, 0]);
+    w.ok(nr::VMO_SET_SIZE, [v, 2 * 4096, 0, 0, 0, 0]);
+    assert_eq!(w.vmos.pages(id), Some(2));
+    w.ok(nr::VMO_SEAL, [v, SHRINK, 0, 0, 0, 0]);
+    assert_eq!(
+        w.err(nr::VMO_SET_SIZE, [v, 4096, 0, 0, 0, 0]),
+        Status::AccessDenied,
+        "SHRINK"
+    );
+    w.ok(nr::VMO_SET_SIZE, [v, 2 * 4096, 0, 0, 0, 0]);
+    w.ok(nr::VMO_SET_SIZE, [v, 3 * 4096, 0, 0, 0, 0]);
+    w.ok(nr::VMO_SEAL, [v, GROW, 0, 0, 0, 0]);
+    assert_eq!(
+        w.err(nr::VMO_SET_SIZE, [v, 4 * 4096, 0, 0, 0, 0]),
+        Status::AccessDenied,
+        "GROW"
+    );
+    assert_eq!(
+        w.vmos.pages(id),
+        Some(3),
+        "the size is where the seals left it"
+    );
+    w.ok(nr::VMO_SET_SIZE, [v, 3 * 4096, 0, 0, 0, 0]);
+}
+
+/// Without WRITE a decommit is as before: the shrink and grow seals are about the size, and the VMO's bytes are not sealed.
+#[test]
+fn the_size_seals_do_not_stop_a_decommit() {
+    let (mut w, _ph) = world();
+    let (v, id) = w.vmo_and_id(4, JobId::ROOT);
+    w.vmos.set_resizable(id);
+    w.ok(nr::VMO_SEAL, [v, SHRINK | GROW, 0, 0, 0, 0]);
+    w.ok(nr::VMO_DECOMMIT, [v, 0, 4096, 0, 0, 0]);
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, id, 0, &[1])
+        .expect("a write is not what they seal");
+}
+
+/// `WRITE` of a child is refused while its parent can be written: a page the child has not written would change after the seal.
+#[test]
+fn a_write_seal_of_a_child_needs_a_parent_sealed_against_writes() {
+    let (mut w, _ph) = world();
+    let (v, id) = w.vmo_and_id(4, JobId::ROOT);
+    let len = 4 * 4096;
     let (c, _) = w.ok(
         nr::VMO_CREATE_CHILD,
-        [v, 0, 4 * 4096, 0, abi::child_flags::PRIVATE, 0],
+        [v, 0, len, 0, abi::child_flags::PRIVATE, 0],
     );
     let c = c.unwrap();
     let cid = ipc::vmo_of(
@@ -7690,12 +7732,65 @@ fn vmo_seal_waits_for_a_decommit_under_way() {
     )
     .unwrap()
     .id;
+    assert_eq!(
+        w.err(nr::VMO_SEAL, [c, WRITE_SEAL, 0, 0, 0, 0]),
+        Status::BadState
+    );
+    assert_eq!(seals_of(&w, cid), 0);
+    // the other seals do not look at the parent
+    w.ok(nr::VMO_SEAL, [c, SHRINK, 0, 0, 0, 0]);
+    // a SNAPSHOT child hangs under a hidden node over the same parent: the nearest node that is not hidden is looked at
+    let (snap, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [c, 0, len, 0, abi::child_flags::SNAPSHOT, 0],
+    );
+    let snap = snap.unwrap();
+    assert_eq!(
+        w.err(nr::VMO_SEAL, [snap, WRITE_SEAL, 0, 0, 0, 0]),
+        Status::BadState,
+        "the pages it has not written are the root's, through the child (and a hidden node, if there is one)"
+    );
+    let _ = id;
+    // the parent sealed: the child can be (a root is its own parent's end of the chain)
+    w.ok(nr::VMO_SEAL, [v, WRITE_SEAL, 0, 0, 0, 0]);
+    w.ok(nr::VMO_SEAL, [c, WRITE_SEAL, 0, 0, 0, 0]);
+    w.ok(nr::VMO_SEAL, [snap, WRITE_SEAL, 0, 0, 0, 0]);
+    // a writable PRIVATE child of a VMO sealed against writes is still allowed, and its writes are its own
+    let (c2, _) = w.ok(
+        nr::VMO_CREATE_CHILD,
+        [c, 0, len, 0, abi::child_flags::PRIVATE, 0],
+    );
+    let c2 = c2.unwrap();
+    let c2id = ipc::vmo_of(
+        &w.objs.cx(),
+        w.procs[&1].handles.held_ref(),
+        abi::Handle(c2),
+        Rights::NONE,
+    )
+    .unwrap()
+    .id;
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, c2id, 0, &[9])
+        .expect("its own copy");
+}
+
+/// NR2, OD439: a `vmo_seal` met by a chunked decommit of the VMO waits for the call that holds it and succeeds: the refusal posts the fence's need for the VMO (the
+/// kernel sleeps the caller on the decommit, lending it its priority, and makes the call again, so the caller sees no RETRY), and the call made again when the decommit
+/// has ended seals it.
+#[test]
+fn vmo_seal_waits_for_a_decommit_under_way() {
+    let (mut w, _ph) = world();
+    let (c, cid) = w.vmo_and_id(4, JobId::ROOT);
     w.vmos
         .write(&mut w.mm, &mut w.jobs, cid, 0, &[1; 4 * 4096])
         .unwrap();
-    // a chunked decommit of the child is under way (another thread's call between its sections)
+    // a chunked decommit is under way (another thread's call between its sections)
     assert_eq!(w.vmos.range_begin(&mut w.jobs, cid, 0, 4, None), Ok(true));
-    assert_eq!(w.err(nr::VMO_SEAL, [c, 0, 0, 0, 0, 0]), ksys::refuse());
+    assert_eq!(
+        w.err(nr::VMO_SEAL, [c, WRITE_SEAL, 0, 0, 0, 0]),
+        ksys::refuse()
+    );
+    assert_eq!(seals_of(&w, cid), 0, "nothing changed");
     // (the refusal posted the fence's need, the kernel's remake loop's key: the thread sleeps on the decommit's holder and the call is made again)
     let need = w.vmos.take_need().expect("the refusal posted a need");
     assert_eq!(need.pager, kcore::aspace::FENCE_PAGER);
@@ -7710,7 +7805,36 @@ fn vmo_seal_waits_for_a_decommit_under_way() {
         .vmos
         .holder_view(need.vmo)
         .is_some_and(|(now, h)| now != need.page && h.is_none()));
-    w.ok(nr::VMO_SEAL, [c, 0, 0, 0, 0, 0]);
+    w.ok(nr::VMO_SEAL, [c, WRITE_SEAL, 0, 0, 0, 0]);
+    // and a hold that starts later sees the seal: a decommit is refused, not held
+    assert_eq!(
+        w.err(nr::VMO_DECOMMIT, [c, 0, 4096, 0, 0, 0]),
+        Status::AccessDenied
+    );
+}
+
+/// A VMO used as the source of a `pager_supply` has its pages taken, which would turn the sealed bytes into zeros: `supply_hold` refuses a VMO sealed against writes, and a seal waits for a supply under way.
+#[test]
+fn a_sealed_vmo_is_refused_as_the_source_of_a_supply_and_a_seal_waits_for_one() {
+    let (mut w, _ph) = world();
+    let (v, id) = w.vmo_and_id(4, JobId::ROOT);
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, id, 0, &[3; 4 * 4096])
+        .unwrap();
+    w.vmos.supply_hold(id, 0, 2).expect("an unsealed source");
+    assert_eq!(
+        w.err(nr::VMO_SEAL, [v, WRITE_SEAL, 0, 0, 0, 0]),
+        ksys::refuse(),
+        "a supply holds the VMO: the seal waits"
+    );
+    assert_eq!(seals_of(&w, id), 0);
+    w.vmos.supply_end(id);
+    w.ok(nr::VMO_SEAL, [v, WRITE_SEAL, 0, 0, 0, 0]);
+    assert_eq!(
+        w.vmos.supply_hold(id, 0, 2),
+        Err(kcore::aspace::VmoError::Sealed)
+    );
+    assert!(!w.vmos.is_walking(id), "the refusal put no mark up");
 }
 
 /// NR2: every call a chunked decommit of a VMO refuses posts the fence's need for it (the kernel waits for the decommit and makes the call again): a second decommit,
@@ -7785,29 +7909,6 @@ fn under_the_policy_narrowed_copies_of_one_w_x_handle_cannot_be_mapped_w_and_x()
     w.ok(nr::PROCESS_MAP, [ph, ex, VA + 0x10_0000, 0, len, R]);
 }
 
-#[test]
-fn a_clone_of_a_writable_region_of_a_sealed_vmo_is_refused() {
-    let (mut w, ph) = world();
-    let ph1 = w.handle_to(1);
-    let (v, _) = w.vmo_and_id(4, JobId::ROOT);
-    let len = 4 * 4096;
-    let (c, _) = w.ok(
-        nr::VMO_CREATE_CHILD,
-        [v, 0, len, 0, abi::child_flags::PRIVATE, 0],
-    );
-    let c = c.unwrap();
-    w.ok(nr::PROCESS_MAP, [ph1, c, VA, 0, len, W | R]);
-    // the region is writable in the source; sealing downgrades it (its walk visits every owner)
-    w.ok(nr::VMO_SEAL, [c, 0, 0, 0, 0, 0]);
-    assert!(!region(&w, 1, VA).perms.write);
-    // (a region that was not reached yet is modelled by a read-only one with a write ceiling: the clone strips the ceiling)
-    w.ok(
-        nr::PROCESS_CLONE_REGION,
-        [ph1, ph, VA, abi::clone_mode::SHARE, 0, 0],
-    );
-    assert!(!region(&w, 2, VA).max_perms.write);
-}
-
 /// T384 (review F-C): a protect to execute by a job outside the policy marks the ancestors of the region's VMO as seen executing (`protect_exec_view`), so that a job
 /// that gets the bit afterwards does not write them. (The same mark at a map, a clone and a REPLACE is made again by the map's own mark first, which no deterministic
 /// sequence tells apart: the redundant calls are for the race with a policed write.)
@@ -7828,36 +7929,6 @@ fn a_raise_to_execute_outside_the_policy_closes_the_ancestors_to_a_job_that_gets
         Status::AccessDenied,
         "the raise is older than the bit"
     );
-}
-
-/// T384 (review F-C): a seal of a region that was never written (a writable ceiling only) leaves its VMO unmarked, and of one a job under the policy could write marks
-/// it (`seal_vmo`'s `note_writable_gone`).
-#[test]
-fn a_seal_marks_a_vmo_only_when_a_mapping_of_it_could_write() {
-    let len = 4096;
-    for writable in [false, true] {
-        let (mut w, ph) = world();
-        let (v, _) = w.vmo_and_id(1, JobId::ROOT);
-        let (c, _) = w.ok(
-            nr::VMO_CREATE_CHILD,
-            [v, 0, len, 0, abi::child_flags::PRIVATE, 0],
-        );
-        let c = c.unwrap();
-        // (a mapping older than the bit: a policed map of it writable would mark by itself)
-        let perms = if writable { W | R } else { R };
-        w.ok(nr::PROCESS_MAP, [ph, c, VA, 0, len, perms]);
-        let sub = policed(&mut w);
-        rehome(&mut w, 2, sub);
-        w.procs[&2].aspace.held_mut().set_meter(sub);
-        // (the mapping stays: it is the seal that marks, not an unmap)
-        w.ok(nr::VMO_SEAL, [c, 0, 0, 0, 0, 0]);
-        let r = w.call(nr::PROCESS_MAP, [ph, c, VA + 0x10_0000, 0, len, X | R]);
-        if writable {
-            assert_eq!(r.expect_err("marked").0, Status::AccessDenied, "written");
-        } else {
-            r.expect("a region that was never written leaves no mark");
-        }
-    }
 }
 
 /// T384 (review F-C): a REPLACE that drops a mapping that could write marks its VMO (`replace_drop_old_in`'s `note_writable_gone`), a mapping older than the bit.

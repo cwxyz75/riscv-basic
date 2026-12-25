@@ -550,6 +550,12 @@ pub enum VmoError {
     NeedGrant,
     /// The VMO already names a pager for its growth (`pager_attach_grants`), or names another one than the caller (STR2).
     Granted,
+    /// A seal of the VMO (DSC4) refuses the call: ACCESS_DENIED. Also a `vmo_seal` once `SEAL` is set.
+    Sealed,
+    /// `vmo_seal` with WRITE while a writable mapping of the VMO lives (Linux's EBUSY): BAD_STATE.
+    Mapped,
+    /// `vmo_seal` with WRITE of a PRIVATE child whose parent can still be written (it is not sealed against writes itself): BAD_STATE.
+    ParentOpen,
 }
 
 /// What a walk through a family found.
@@ -1564,6 +1570,16 @@ impl Vmo {
     /// goes dirty only with a grant. The one test for "a pager's own VMO" (not one with a pager above it, `pager_above`).
     fn has_pager(&self) -> bool {
         self.pager.is_some()
+    }
+
+    /// The VMO's seals (DSC4): `abi::vmo_seals` bits, kept in the high nibble of `fbits` (the slot has no byte to spare, KT13).
+    fn seals(&self) -> u64 {
+        u64::from(self.fbits >> 4)
+    }
+
+    /// Add the seals `bits` (`abi::vmo_seals`, at most the four known).
+    fn add_seals(&mut self, bits: u64) {
+        self.fbits |= ((bits & abi::vmo_seals::ALL) as u8) << 4;
     }
 
     /// STR16: is `page` of this file VMO a page **the kernel zero-fills**: the slot holds nothing (no frame, hole, swap slot or owed page) and the page starts at or above the watermark `held`, so
@@ -3907,7 +3923,7 @@ impl Vmos {
         }
     }
 
-    /// A region's permissions changed (`protect`, a seal): whether it allows writing and executing now.
+    /// A region's permissions changed (`protect`): whether it allows writing and executing now.
     fn maps_set_perms(&mut self, id: u64, key: (u64, u64), writable: bool, exec: bool) {
         // (a permission change keeps the view bit: the count of holders is unchanged, `exec_out` and `write_out` follow the permissions)
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
@@ -4809,55 +4825,88 @@ impl Vmos {
         }
     }
 
-    /// Is VMO `id` read-only: a child made from a handle without WRITE (OD213 (9)) or a private child that was sealed (`seal`)? No handle to it can write it, and a
-    /// mapping of it is never writable, whatever rights the handle carries.
+    /// Is VMO `id` read-only: a child made from a handle without WRITE (OD213 (9))? No handle to it can write it, and a mapping of it is never writable, whatever rights the handle carries.
     pub fn is_read_only(&self, id: u64) -> bool {
         self.vmo(id).is_some_and(|v| v.read_only)
     }
 
-    /// `vmo_seal`'s first section (DL3, OD423, KERNEL-V1-SPEC third amendment of 2026-12-17), in one hold of the family's lock: the PRIVATE child `id` becomes
-    /// **read-only for the rest of its life** (`Vmo::read_only`, so every write, commit, decommit and resize is refused, as for a child made from a handle without
-    /// WRITE), and is charged what such a child is charged, the frames it owns: the pages of the whole-size charge a writable child pays at creation (OD192) that no
-    /// frame of its own holds go back to its job, and so do the index leaves of its floor that its index does not hold. The VMO is marked as walked (`WALK_PROTECT`, as a
-    /// writeback's begin is: another walk, range call or supply of it is refused `Busy` until `protect_end`) because the caller now takes the write permission off its
-    /// mappings a space at a time (`AddressSpace::seal_vmo`). `NotCopyable`: not a PRIVATE child (a root, a SNAPSHOT child or a node over which a SNAPSHOT hangs, a hidden,
-    /// LARGE, pager's, RESERVE or device VMO); `ReadOnly`: sealed already (or never writable); `Busy`: a walk or a range call is under way. Nothing changes on an error.
+    /// The seals of VMO `id` (DSC4, `abi::vmo_seals`; 0 for none, and for a VMO that is gone).
+    pub fn seals(&self, id: u64) -> u8 {
+        self.vmo(id).map_or(0, |v| v.seals() as u8)
+    }
+
+    /// Is VMO `id` sealed against writes (DSC4, `abi::vmo_seals::WRITE`)? No byte of it changes by any handle or mapping, so a new writable mapping of it is refused.
     #[inline(never)]
-    pub fn seal(&mut self, jobs: &mut dyn JobsAt, id: u64) -> Result<(), VmoError> {
-        let walker = self.section_thread();
-        let v = self.vmo(id).ok_or(VmoError::Gone)?;
-        if v.read_only {
-            return Err(VmoError::ReadOnly);
+    pub fn is_write_sealed(&self, id: u64) -> bool {
+        self.vmo(id)
+            .is_some_and(|v| v.seals() & abi::vmo_seals::WRITE != 0)
+    }
+
+    /// May no mapping of VMO `id` be writable: it is read-only (a child made from a handle without WRITE) or sealed against writes? The one question `process_map`, `process_clone_region`
+    /// and `process_protect` ask, in the section that changes the mapping (DSC4).
+    #[inline(never)]
+    pub fn is_write_barred(&self, id: u64) -> bool {
+        self.vmo(id)
+            .is_some_and(|v| v.read_only || v.seals() & abi::vmo_seals::WRITE != 0)
+    }
+
+    /// The refusal a seal gives a call on VMO `id` that would change what `bit` (`abi::vmo_seals`) guards: `Sealed`.
+    #[inline(never)]
+    fn sealed_by(v: &Vmo, bit: u64) -> Result<(), VmoError> {
+        if v.seals() & bit != 0 {
+            return Err(VmoError::Sealed);
         }
-        let ordinary_parent = v
-            .parent
-            .and_then(|l| self.vmo(l.id.get()))
-            .is_some_and(|p| !p.hidden && p.kind == VmoKind::Plain);
-        if v.kind != VmoKind::Plain || v.hidden || v.large || v.tracked() || !ordinary_parent {
+        Ok(())
+    }
+
+    /// `vmo_seal(vmo, seals)` (DSC4, OD428, OD439, KERNEL-V1-SPEC amendments of 2026-12-20 (second) and 2026-12-21 (fourth)), in one hold of the family's lock: the seals `bits`
+    /// (`abi::vmo_seals`, known bits only: the caller's check) are added to the ordinary VMO `id`, for good. In this order:
+    /// `NotCopyable` (NOT_SUPPORTED): not an ordinary VMO (a pager's, a device's, a DMA one, a node of a family under a pager, a hidden node); `Sealed` (ACCESS_DENIED): `SEAL` is set already;
+    /// `Mapped` (BAD_STATE): `WRITE` while a writable mapping of the VMO lives (`write_maps`, a count the store keeps: constant time); `ParentOpen` (BAD_STATE): `WRITE` of a child whose nearest
+    /// ancestor that is not a hidden node (a SNAPSHOT's, which is never written) is not sealed against writes itself, since a page the child has not written would change (a chain longer than
+    /// `mapwalk::WALK_BUDGET` is refused); `Busy`: a range call, a supply or a walk holds the VMO, and the need is posted, so the kernel sleeps the caller until the hold ends, lending the holder its priority,
+    /// and makes the call again (OD439: never a "call again" for the program). A hold that begins later finds the seal (each of its checks looks: `sealed_by`). Nothing changes on an error.
+    #[inline(never)]
+    pub fn seal(&mut self, id: u64, bits: u64) -> Result<(), VmoError> {
+        let v = self.vmo(id).ok_or(VmoError::Gone)?;
+        if v.kind != VmoKind::Plain || v.hidden || v.pager.is_some() || v.pager_above {
             return Err(VmoError::NotCopyable);
+        }
+        Self::sealed_by(v, abi::vmo_seals::SEAL)?;
+        if bits & abi::vmo_seals::WRITE != 0 && v.seals() & abi::vmo_seals::WRITE == 0 {
+            // (negative control `fault-seal-count-before-hold`: the count is the caller's to have looked at, in a hold of its own: a mapping made between the two is sealed under)
+            if v.write_maps > 0 && !cfg!(feature = "fault-seal-count-before-hold") {
+                return Err(VmoError::Mapped);
+            }
+            if !self.parent_sealed(v) {
+                return Err(VmoError::ParentOpen);
+            }
         }
         if Self::held_off(v) {
             return Err(self.held_refused(id));
         }
         let mut g = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
-        let v = &mut *g;
-        // (the frames it owns, a page out on swap among them: the whole-size charge covered each; what no frame holds goes back)
-        let own = (v.committed.len() as u64).saturating_add(v.committed.swapped() as u64);
-        let give = v.charge.saturating_sub(own);
-        v.charge = v.charge.saturating_sub(give);
-        jobs.ledger().credit(v.job, Resource::Pages, give);
-        // (the leaves of the floor paid ahead and not built: as a shrink's end gives them back, `range_end`; the promise of the heap's frames for them follows the floor)
-        let before = v.leaves_charged();
-        v.leaf_floor = Cnt::new(0);
-        let back = before.saturating_sub(v.leaves_charged());
-        jobs.ledger().credit(
-            v.job,
-            Resource::KernelBytes,
-            back.saturating_mul(crate::pagemap::LEAF_BYTES),
-        );
-        v.read_only = true;
-        v.holder.raise(WALK_PROTECT, walker);
+        g.add_seals(bits);
         Ok(())
+    }
+
+    /// Can no page `v` shows through its parents change (DSC4)? True for a root, and for a node whose nearest ancestor that is not a hidden node is sealed against writes (that one's own
+    /// ancestors were judged when it was sealed, and a seal never comes off). A chain deeper than `mapwalk::WALK_BUDGET` links is not judged: false.
+    fn parent_sealed(&self, v: &Vmo) -> bool {
+        let mut at = v.parent.map(|l| l.id.get());
+        let mut links = 0u64;
+        while let Some(a) = at {
+            let Some(p) = self.vmo(a) else { return false };
+            if !p.hidden {
+                return p.seals() & abi::vmo_seals::WRITE != 0;
+            }
+            links = links.saturating_add(1);
+            if links >= crate::mapwalk::WALK_BUDGET {
+                return false;
+            }
+            at = p.parent.map(|l| l.id.get());
+        }
+        true
     }
 
     /// ML1, checked: every region of every space in `spaces` has its entry in its VMO's list with the same window, every entry names a region of one of
@@ -6985,6 +7034,8 @@ impl Vmos {
     pub fn supply_hold(&mut self, src: u64, spage: u64, count: u64) -> Result<(), VmoError> {
         self.supply_swap_ready(src, spage, count);
         let s = self.vmo(src).ok_or(VmoError::Gone)?;
+        // (DSC4: a supply takes the source's pages, which would leave zeros where a sealed VMO's bytes were)
+        Self::sealed_by(s, abi::vmo_seals::WRITE)?;
         if Self::held_off(s) {
             return Err(self.held_refused(src));
         }
@@ -9474,6 +9525,7 @@ impl Vmos {
         if vmo.read_only {
             return Err(VmoError::ReadOnly);
         }
+        Self::sealed_by(vmo, abi::vmo_seals::WRITE)?;
         let end = offset.checked_add(len as u64).ok_or(VmoError::OutOfRange)?;
         if end > vmo.pages * PAGE_SIZE {
             return Err(VmoError::OutOfRange);
@@ -10429,6 +10481,10 @@ impl Vmos {
     /// device memory, not read-only, and the range is inside it. The end of the range. A frame of its own (KT13).
     #[inline(never)]
     fn commit_checks(&mut self, id: u64, first: u64, pages: u64) -> Result<u64, VmoError> {
+        if let Some(v) = self.vmo(id) {
+            // (DSC4: a commit changes the VMO's pages, so it is a write; looked at before the wait for a supply, which the seal would end in a refusal)
+            Self::sealed_by(v, abi::vmo_seals::WRITE)?;
+        }
         if self.vmo(id).is_some_and(|v| {
             v.kind != VmoKind::Device && !v.read_only && v.holder.walk & WALK_SUPPLYING != 0
         }) {
@@ -10882,6 +10938,13 @@ impl Vmos {
         }
         if vmo.read_only {
             return Err(VmoError::ReadOnly);
+        }
+        // (DSC4: a decommit is a write; a resize is the shrink seal's or the grow seal's, as on Linux, where the write seal does not stop `ftruncate`)
+        match shrink_to {
+            None => Self::sealed_by(vmo, abi::vmo_seals::WRITE)?,
+            Some(new) if new < vmo.pages => Self::sealed_by(vmo, abi::vmo_seals::SHRINK)?,
+            Some(new) if new > vmo.pages => Self::sealed_by(vmo, abi::vmo_seals::GROW)?,
+            Some(_) => {}
         }
         if shrink_to.is_some() {
             if !vmo.resizable {
@@ -14220,11 +14283,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
     ) -> Result<(), ProtectError> {
         let end = Self::range_end(start, len).map_err(|_| ProtectError::BadRange)?;
         self.protect_check(start, end, perms, no_make_exec)?;
-        if no_make_exec && (perms.write || perms.exec) {
-            self.protect_code_check(mem, start, end, perms)?;
-        } else if perms.exec {
-            self.protect_exec_view(mem, start, end);
-        }
+        self.protect_policy_checks(mem, (start, end), perms, no_make_exec)?;
         if !self.large_cuts_ok(start, end) {
             return Err(ProtectError::Block);
         }
@@ -14325,6 +14384,55 @@ impl<F: PageTableFormat> AddressSpace<F> {
         }
     }
 
+    /// The checks `protect_begin_policed` makes of the regions' VMOs before it changes anything: the seals (DSC4), then the code-creation policy's, or the executable view's.
+    #[inline(never)]
+    fn protect_policy_checks<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        (start, end): (u64, u64),
+        perms: Perms,
+        no_make_exec: bool,
+    ) -> Result<(), ProtectError> {
+        if perms.write {
+            self.protect_seal_check(mem, start, end)?;
+        }
+        if no_make_exec && (perms.write || perms.exec) {
+            self.protect_code_check(mem, start, end, perms)?;
+        } else if perms.exec {
+            self.protect_exec_view(mem, start, end);
+        }
+        Ok(())
+    }
+
+    /// `protect_begin_policed`'s check of the seals (DSC4): a region that is not writable now is not raised to writable while its VMO is sealed against writes or read-only, **whatever the ceiling of its
+    /// `max_perms` allows** (a mapping made read-only before the seal keeps a ceiling with W: nothing walks the spaces to take it off). ACCESS_DENIED, nothing changed. `protect_set` asks again, in the
+    /// hold that changes each region, for a seal that came between. Constant time for each region, on its VMO's family (after this space's lock). A frame of its own (KT13).
+    #[inline(never)]
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: region page counts bound every sum
+    fn protect_seal_check<M: PhysMem>(
+        &self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        start: u64,
+        end: u64,
+    ) -> Result<(), ProtectError> {
+        let mut at = start;
+        while at < end {
+            let Some((&s, r)) = self
+                .regions
+                .range(..=at)
+                .next_back()
+                .filter(|(&s, r)| at < s + r.pages * PAGE_SIZE && !r.dying)
+            else {
+                return Err(ProtectError::NotMapped);
+            };
+            if !r.perms.get().write && mem.fam_keyed(r.vmo, r.fam).vmos.is_write_barred(r.vmo.id) {
+                return Err(ProtectError::Denied);
+            }
+            at = s + r.pages * PAGE_SIZE;
+        }
+        Ok(())
+    }
+
     /// `protect_begin_policed`'s second check, for a protect under the code-creation policy that makes regions writable or executable (DL3, T384): a region that is not
     /// writable now does not become so while its VMO is executable in any mapping (one VMO writable in one place and executable in another is making code, as `process_map`
     /// refuses it), and a region that is not executable now does not become so if its VMO was ever written under the policy (`Vmos::code_written`, the mark a writable
@@ -14363,6 +14471,16 @@ impl<F: PageTableFormat> AddressSpace<F> {
         Ok(())
     }
 
+    /// Whether the VMO a region maps may have no writable mapping (DSC4: read-only or sealed against writes): `protect_set`'s second look, in the hold that changes the entry.
+    #[inline(never)]
+    fn region_barred<M: PhysMem>(
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        vmo: VmoRef,
+        fam: u64,
+    ) -> bool {
+        mem.fam_keyed(vmo, fam).vmos.is_write_barred(vmo.id)
+    }
+
     /// `protect_begin`'s change of the regions in `start..end` (split at both ends already): the new permissions, each region a new generation.
     /// A frame of its own (KT13).
     #[inline(never)]
@@ -14387,6 +14505,11 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 if mem.fam_keyed(vmo, fam).vmos.code_written(vmo.id) {
                     continue;
                 }
+            }
+            // (DSC4: the seals again, in the hold that changes the entry: `protect_seal_check` looked, and a `vmo_seal` of the VMO may have come since (it saw this region read-only, and no writable
+            // mapping). The region stays as it is, which is safe: its page-table entries are what its permissions say. Only a program racing a seal against its own protect sees it)
+            if perms.write && !r.perms.get().write && Self::region_barred(mem, r.vmo, r.fam) {
+                continue;
             }
             let gen = self.next_gen;
             self.next_gen = self.next_gen.saturating_add(1);
@@ -14712,41 +14835,6 @@ impl<F: PageTableFormat> AddressSpace<F> {
         if let Some(r) = self.regions.get_mut(&start) {
             r.shape = r.shape.with_written(true);
         }
-    }
-
-    /// The walk of a seal (DL3, `Vmos::seal`) over this space: every region that maps the VMO `vmo` (the sealed child) loses its write permission and its ceiling's
-    /// (a sealed child is mapped read-only and cannot be raised: it cannot be written), each with a new generation as a protect gives, the VMO's list of mappings
-    /// follows (NR7: the entry says whether the region is writable), and the translations that allowed writing lose it (`write_protect_vmo`). Returns how many translations
-    /// changed: the caller shoots the harts that ran the space down if any did (TLB2). A region's own page-table entries that are read-only already are not touched.
-    /// Holding this space's lock and the VMO's family's.
-    pub fn seal_vmo<M: PhysMem>(
-        &mut self,
-        mem: &mut dyn crate::vmofam::MemAccess<M>,
-        vmo: VmoRef,
-    ) -> u64 {
-        let mut from = 0u64;
-        while let Some((start, _, _)) = self.region_of_vmo(vmo, from) {
-            from = start.saturating_add(1);
-            let gen = self.next_gen;
-            let Some(r) = self.regions.get_mut(&start) else {
-                continue;
-            };
-            let (mut now, mut max) = (r.perms.get(), r.max_perms.get());
-            if !now.write && !max.write {
-                continue;
-            }
-            let was_written = r.shape.written() || now.write;
-            (now.write, max.write) = (false, false);
-            (r.perms, r.max_perms, r.gen) = (PermBits::new(now), PermBits::new(max), gen);
-            let (v, fam) = (r.vmo, r.fam);
-            self.next_gen = self.next_gen.saturating_add(1);
-            let sec = mem.fam_keyed(v, fam);
-            note_writable_gone((self.meter, was_written), sec.vmos, sec.jobs, v.id);
-            sec.vmos
-                .maps_set_perms(v.id, (self.owner, start), false, now.exec);
-        }
-        let f = mem.fam(vmo);
-        self.write_protect_vmo_range(f.mm, vmo, 0, u64::MAX)
     }
 
     /// Take the accessed flag from the mapped leaves of the pages `mask` names (bit `i` is page `first + i` of VMO `vmo`) in this address space (T321: NT's

@@ -741,7 +741,7 @@ pub(super) fn walk_run(mut w: ksys::VmoWalk) {
     }
     if matches!(
         w.end,
-        ksys::WalkEnd::Snapshot { .. } | ksys::WalkEnd::Writeback | ksys::WalkEnd::Seal
+        ksys::WalkEnd::Snapshot { .. } | ksys::WalkEnd::Writeback
     ) {
         mem_section(false, |m| ksys::walks::walk_end_in(m, &w));
         // (the threads the walk held off are woken, and their lends to this thread go)
@@ -2144,23 +2144,14 @@ pub(super) fn pager_writeback_begin_call(cx: &mut super::call::CallCx, a: [u64; 
     }
 }
 
-/// `vmo_seal(vmo)` (DL3, OD423): the first section makes the PRIVATE child read-only for good, credits what it was charged beyond the frames it owns and marks the VMO
-/// (`ksys::vmo_seal_start`, under the VMO's family's lock and the caller's handle table, no other lock class); the walk then takes the write permission off the regions and
-/// the translations of every space that maps it, a space at a time with a switch point between (T335 C, `ksys::walks`, `WalkEnd::Seal`), and its end takes the mark
-/// down. The call answers when the walk has ended: no hart can store to the VMO after that, and no mapping of it is writable. A frame of its own (KT13).
+/// `vmo_seal(vmo, seals)` (DSC4, OD428): one section adds the seals (`ksys::vmo_seal_in`, under the VMO's family's lock and the caller's handle table, no other lock class). There is no walk:
+/// `WRITE` is refused while a writable mapping lives, and a mapping made later asks the VMO in its own section. A range call, a supply or a walk that holds the VMO is a refusal the kernel
+/// waits out, lending the caller's priority, and makes the call again (the fence, OD439). A frame of its own (KT13).
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 pub(super) fn vmo_seal_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
-    let mut w = ksys::VmoWalk::EMPTY;
-    let started = call_section(cx, (false, Sp::None), |c| {
-        ksys::vmo_seal_start(c, a, &mut w)
-    });
-    match started {
-        Ok(()) => {
-            walk_run(w);
-            Ok((None, None))
-        }
-        Err(e) => bad(e),
-    }
+    call_section(cx, (false, Sp::None), |c| ksys::vmo_seal_in(c, a))
+        .map(|()| (None, None))
+        .or_else(bad)
 }
 
 /// `pager_writeback_done(pager, vmo, offset, length) -> pages, unpaid` (T317, STR5), with no `OBJ0` (OMM3).

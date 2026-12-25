@@ -43,7 +43,7 @@ fn end_of(s: u64) -> Result<u64, Detail> {
 }
 
 /// The VMO topic of `v`.
-fn vmo_info(v: u64) -> Result<rt::abi::info::VmoInfo, Detail> {
+pub fn vmo_info(v: u64) -> Result<rt::abi::info::VmoInfo, Detail> {
     let mut buf = [0u8; rt::abi::info::VmoInfo::BYTES];
     ok(
         sys::object_get_info(v, rt::abi::info::VMO, &mut buf),
@@ -5383,7 +5383,7 @@ pub fn a_file_refuses_every_vmo_call() -> Outcome {
             "vmo_create_child (SNAPSHOT)",
             sys::vmo_create_child(f, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT),
         ),
-        ("vmo_seal", sys::vmo_seal(f)),
+        ("vmo_seal", sys::vmo_seal(f, rt::abi::vmo_seals::WRITE)),
         ("vmo_create_maker", sys::vmo_create_maker(f, 0)),
         (
             "file_create (a File is made from a VMO only)",
@@ -5505,7 +5505,7 @@ pub fn a_private_copy_of_a_file_is_a_file() -> Outcome {
         "no vmo_read of a copy"
     );
     ensure_eq!(
-        st(sys::vmo_seal(c)),
+        st(sys::vmo_seal(c, rt::abi::vmo_seals::WRITE)),
         Some(S::WrongType),
         "no seal of a copy"
     );
@@ -5974,22 +5974,28 @@ pub fn the_vmo_topic_names_every_kind() -> Outcome {
     )?
     .a1 as u64;
     rows.push(("a read-only child", flags(ro)?, bit::CHILD | bit::READ_ONLY));
-    let sealed = ok(
-        sys::vmo_create_child(
-            plain,
-            0,
-            4096,
-            0,
-            rt::abi::child_flags::PRIVATE | rt::abi::child_flags::WRITABLE,
+    // the seals are in the flags word's bits 32 to 39, beside what the VMO is (DSC4)
+    let sealed = vmo(1)?;
+    ok(
+        sys::vmo_seal(
+            sealed,
+            rt::abi::vmo_seals::SHRINK | rt::abi::vmo_seals::WRITE,
         ),
-        "a child to seal",
-    )?
-    .a1 as u64;
-    ok(sys::vmo_seal(sealed), "seal")?;
+        "seal",
+    )?;
     rows.push((
-        "a sealed child",
+        "SHRINK and WRITE sealed",
         flags(sealed)?,
-        bit::CHILD | bit::READ_ONLY,
+        bit::SEAL_SHRINK | bit::SEAL_WRITE,
+    ));
+    ok(
+        sys::vmo_seal(sealed, rt::abi::vmo_seals::GROW | rt::abi::vmo_seals::SEAL),
+        "seal more",
+    )?;
+    rows.push((
+        "all four sealed",
+        flags(sealed)?,
+        bit::SEAL_SHRINK | bit::SEAL_GROW | bit::SEAL_WRITE | bit::SEAL_SEAL,
     ));
     // the maker of a file
     let beside = file(1, false, 100)?;
@@ -6050,10 +6056,10 @@ pub fn the_vmo_topic_names_every_kind() -> Outcome {
     for (what, got, want) in &rows {
         ensure_eq!(*got, *want, "the VMO topic's flags of {what}");
     }
-    // the bits that are DSC4's are never set here
+    // no bit above 39 is ever set
     ensure!(
-        rows.iter().all(|(_, got, _)| got >> 32 == 0),
-        "no bit above 31: the seals' room is empty"
+        rows.iter().all(|(_, got, _)| got >> 40 == 0),
+        "no bit above 39: bits 40 and up are free"
     );
     // the FILE topic: a File over a pager's VMO and its copies say PAGER; over ordinary memory they do not
     let ff = view(fv)?;

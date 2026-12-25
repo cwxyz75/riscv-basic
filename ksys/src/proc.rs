@@ -885,7 +885,7 @@ fn range_status(e: kcore::aspace::VmoError) -> Status {
     use kcore::aspace::VmoError;
     match e {
         VmoError::Gone => Status::BadHandle,
-        VmoError::NotResizable | VmoError::ReadOnly => Status::AccessDenied,
+        VmoError::NotResizable | VmoError::ReadOnly | VmoError::Sealed => Status::AccessDenied,
         VmoError::HasChildren | VmoError::Unclean => Status::BadState,
         VmoError::NoMemory => Status::NoMemory,
         VmoError::Quota => Status::Quota,
@@ -1305,7 +1305,7 @@ pub fn visit_in<O: crate::Owners + ?Sized, M: PhysMem, X: Machine>(
     )
 }
 
-/// [`visit_in`] for a change that needs the memory's families as well as the frames (a seal's, which updates the VMO's list of mappings as it changes the regions):
+/// [`visit_in`] for a change that needs the memory's families as well as the frames (which updates the VMO's list of mappings as it changes the regions):
 /// `apply` gets the memory itself, with this space's `AS` lock held and no other, and takes the families' locks as it needs them.
 pub fn visit_with<O: crate::Owners + ?Sized, M: PhysMem, X: Machine>(
     (owners, spaces): (&O, &mut crate::Spaces),
@@ -2431,6 +2431,10 @@ fn replace_policy<M: PhysMem>(
     job: JobId,
     (vid, perms): (kcore::aspace::VmoRef, Perms),
 ) -> bool {
+    // (DSC4: the seal is looked at again in the section that swaps the region in, as the policy is: `replace_check` looked, and a seal may have come since)
+    if perms.write && mem.fam(vid).vmos.is_write_barred(vid.id) {
+        return false;
+    }
     if mem.ledger().at(|j| j.may_make_exec(job)) {
         if perms.exec {
             mem.fam(vid).vmos.note_exec_view(vid.id);
@@ -3110,7 +3114,7 @@ fn map_where<M: PhysMem, X: Machine>(
 
 /// What a mapping of VMO `vid` with permissions `perms` into process `tpid` may later be raised to (`max`, from the handle's rights), after the kernel's own limits on
 /// executable and writable memory (DL3, OD423), or a refusal. Receiving is never affected: a handle that carries EXECUTE maps executable as it always did.
-/// * **A sealed child is never writable** (`vmo_seal`): its handle may still carry WRITE, but a mapping of it with write is ACCESS_DENIED and its ceiling has none.
+/// * **A VMO sealed against writes is never writable** (`vmo_seal` with WRITE, DSC4): its handle may still carry WRITE, but a mapping of it with write is ACCESS_DENIED and its ceiling has none.
 /// * **The code-creation policy** (`abi::deny::MAKE_EXEC` of the target's job; a read of the lock-free policy): a handle with both WRITE and EXECUTE would let one VMO be
 ///   written in one place and executed in another, which is making code, so the mapping's ceiling has one of the two, and which is chosen by this call's flags (X, or
 ///   else W: a protect cannot switch it); and the call is ACCESS_DENIED if the VMO already has a mapping of the other kind (a writable one for an X request, an
@@ -3126,7 +3130,9 @@ fn map_policy<M: PhysMem, X: Machine>(
     (tpid, vid): (u64, kcore::aspace::VmoRef),
     (perms, max): (Perms, Perms),
 ) -> Result<Perms, Status> {
-    let sealed = c.mem.fam(vid).vmos.is_read_only(vid.id);
+    // (DSC4: a VMO sealed against writes is read-only to every mapping, as a child made without WRITE is: looked at in the section that makes the mapping, and `Vmos::seal` in the family's
+    // hold that counts none writable, so a seal and a writable mapping are never both)
+    let sealed = c.mem.fam(vid).vmos.is_write_barred(vid.id);
     if sealed && perms.write {
         return Err(Status::AccessDenied);
     }
@@ -3814,6 +3820,9 @@ fn child_attach_in<M: PhysMem>(
             | kcore::aspace::VmoError::NotFile
             | kcore::aspace::VmoError::NeedGrant
             | kcore::aspace::VmoError::Granted
+            | kcore::aspace::VmoError::Sealed
+            | kcore::aspace::VmoError::Mapped
+            | kcore::aspace::VmoError::ParentOpen
             | kcore::aspace::VmoError::Unclean => Status::BadState,
         });
     }
@@ -3859,52 +3868,43 @@ fn child_object<M: PhysMem>(
     }
 }
 
-/// What a refusal of `vmo_seal` is to a program: BAD_HANDLE (the VMO went), a refusal (a walk or a range call of it is under way: the kernel waits for it and calls again,
-/// the fence's need is posted), NOT_SUPPORTED (not a PRIVATE child), BAD_STATE (sealed already).
+/// What a refusal of `vmo_seal` is to a program: BAD_HANDLE (the VMO went), a refusal (a range call, a supply or a walk holds the VMO: the kernel waits for it, lending the caller's
+/// priority, and calls again, the fence's need is posted: OD439), NOT_SUPPORTED (not an ordinary VMO), ACCESS_DENIED (`SEAL` is set already), BAD_STATE (`WRITE` while a writable mapping
+/// lives, or of a child whose parent can be written).
 fn seal_status(e: kcore::aspace::VmoError) -> Status {
     use kcore::aspace::VmoError;
     match e {
         VmoError::Gone => Status::BadHandle,
         VmoError::Busy => crate::refuse(),
         VmoError::NotCopyable => Status::NotSupported,
+        VmoError::Sealed => Status::AccessDenied,
         _ => Status::BadState,
     }
 }
 
-/// `vmo_seal(vmo)`, first section (DL3, OD423): the handle (WRITE) and, in one hold of the VMO's family, the seal (`Vmos::seal`: the child read-only for good, charged
-/// what it owns, the VMO marked as walked) and the beginning of the walk (`walk`, over the child's own node) that takes the write permission off its mappings. The kernel
-/// runs the walk a space at a time and then its end, `crate::walks::walk_end`, before the call answers. Nothing changes on an error. A frame of its own (KT13).
+/// `vmo_seal(vmo, seals)` (DSC4, OD428): the seals' bits (INVALID_ARGS past the four), the handle (WRITE), and, in one hold of the VMO's family, the seals (`Vmos::seal`). No walk and no
+/// shootdown: the one seal that stops a mapping, `WRITE`, is refused while a writable one lives, and a mapping made later asks the VMO in the section that makes it. Nothing changes on an error.
+/// A frame of its own (KT13).
 #[inline(never)]
-pub fn vmo_seal_start<M: PhysMem, X: Machine>(
+pub fn vmo_seal_in<M: PhysMem, X: Machine>(
     c: &mut CallCtx<'_, M, X>,
     a: [u64; 6],
-    walk: &mut crate::VmoWalk,
 ) -> Result<(), Status> {
+    if a[1] & !abi::vmo_seals::ALL != 0 {
+        return Err(Status::InvalidArgs);
+    }
     let caller = c.handles.ok_or(Status::BadState)?;
     let id = ipc::vmo_of(&c.objs, caller, Handle(a[0]), Rights::WRITE)?;
     let f = c.mem.fam(id);
-    f.vmos.seal(f.jobs, id.id).map_err(seal_status)?;
-    let pages = f.vmos.pages(id.id).unwrap_or(0);
-    walk.begin_own(f.vmos, (id.id, 0, pages), crate::WalkEnd::Seal);
-    Ok(())
+    f.vmos.seal(id.id, a[1]).map_err(seal_status)
 }
 
-/// `vmo_seal` in one go (the host tests: the walk runs in this section, which holds every space it visits).
+/// `vmo_seal` as the host tests run it (one section: there is no walk).
 #[inline(never)]
 fn vmo_seal_all<M: PhysMem, X: Machine>(c: &mut impl AsCall<M, X>, a: [u64; 6]) -> Reply {
     let c = &mut c.call();
     c.end();
-    let mut w = crate::VmoWalk::EMPTY;
-    if let Err(s) = vmo_seal_start(c, a, &mut w) {
-        return Err(e(s));
-    }
-    crate::walks::walk_all(
-        (c.procs, &mut *c.spaces),
-        &mut *c.mem,
-        &mut *c.machine,
-        &mut w,
-    );
-    crate::walks::walk_end(&mut *c.mem, &w);
+    vmo_seal_in(c, a).map_err(e)?;
     Ok((None, None))
 }
 
@@ -4778,12 +4778,12 @@ fn clone_policy<M: PhysMem>(
     region: &kcore::aspace::RegionInfo,
     (job, map_vmo): (JobId, kcore::aspace::VmoRef),
 ) -> (Perms, bool) {
-    let sealed = mem.fam(map_vmo).vmos.is_read_only(map_vmo.id);
+    let sealed = mem.fam(map_vmo).vmos.is_write_barred(map_vmo.id);
     let max = Perms {
         write: region.max_perms.write && !sealed,
         ..region.max_perms
     };
-    // (a region of a VMO sealed while this clone ran may still be writable in a space the seal's walk has not reached: it is not carried over)
+    // (DSC4: a region cannot be writable in a VMO sealed against writes, and `vmo_seal` is refused while one is; the check stands for a region of a VMO sealed after the clone began)
     if sealed && region.perms.write {
         return (max, true);
     }
