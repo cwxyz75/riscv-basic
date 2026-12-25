@@ -360,6 +360,9 @@ int inherit_test(int argc, char **argv) {
 
 #ifdef STANDALONE
 int main(int argc, char **argv) {
+    /* (a program this one started names itself `inherit child DIR`: the dispatch name is first already. Without this the child ran `run` again, and each of those started
+     * another, on Linux, until the job's time ended) */
+    if (argc > 1 && strcmp(argv[1], "inherit") == 0) return inherit_test(argc, argv);
     char *a[8] = {argv[0], "inherit", NULL};
     int n = 2;
     for (int i = 1; i < argc && n < 7; i++) a[n++] = argv[i];

@@ -63278,13 +63278,25 @@ fn a_spawned_childs_output_continues_the_parents_offset() -> Outcome {
 /// `F_GETFD`; its transcript is a Linux host's (`cloexec.expected`; `scripts/posix_tests.py --cloexec-c`). `popen` starts `busybox hush -c true`, which this suite serves
 /// with `ctest` again (it answers `busybox` with 0). The sockets' flags are `ctest sockets`'.
 fn a_c_program_sets_close_on_exec_on_every_call_that_makes_a_descriptor() -> Outcome {
-    let code = ctest_case_with(
+    // (with a standard output: a program started with none has descriptor 1 free, and the first descriptor it opens is where its `printf` then goes: a pipe's end
+    // whose other end is closed gives it SIGPIPE, which ended it with -2013 in the one-hart boot. Its FAIL lines are read here, too)
+    let (code, out) = ctest_case_out(
         &[b"ctest", b"cloexec", b"flags", b"/tmp"],
         u64::MAX,
         None,
         true,
+        true,
     )?;
-    ensure_eq!(code, 0, "ctest cloexec flags exits 0");
+    if code != 0 {
+        let fails: Vec<&str> = core::str::from_utf8(&out)
+            .unwrap_or("")
+            .lines()
+            .filter(|l| l.starts_with("FAIL"))
+            .collect();
+        return Err(detail(&format!(
+            "ctest cloexec flags exits 0: got {code}; {fails:?}"
+        )));
+    }
     Ok(())
 }
 
