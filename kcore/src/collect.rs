@@ -27,7 +27,7 @@
 //! **Locks.** The pass takes one object's lock at a time (its own, to read its count, its references or its queue, or to doom it) and never two
 //! nested; the rest is atomics in the cells. Its state is [`Collector`] (this struct and the whole-graph sweep's), which the kernel keeps under its own
 //! lock (class `Collector`, exception 2: before `HT`), taken by the collector thread and by a creating call short of room, never by any other
-//! call. The pass takes **no registry owner** (ORG3): it runs over a [`Cx`] of shared references (the cells, the meter, the barrier, the timers, the
+//! call. The pass takes **no registry owner** (ORG3): it runs over a [`Cx`] of shared references (the cells, the barrier, the timers, the
 //! ledger), a dying list and an answer of its own, so it needs no `OBJ0`. What calls read of the protocol (the threshold, the asked-for flag, the pass
 //! numbers, the lift's asks) is [`Words`], atomics in the registry's shared part.
 //!
@@ -443,6 +443,8 @@ impl Pass {
         self.work = NIL;
         self.sub_cell = NIL;
         self.flood_cell = NIL;
+        self.sub_from = None;
+        self.flood_from = None;
         self.cands = 0;
         self.freed = 0;
         self.stage = Stage::Gather;
@@ -450,7 +452,7 @@ impl Pass {
     }
 
     /// One slice of the running pass, of `budget` units (a cell looked at in a stage, an object followed: what the whole-graph sweep's marker counts, an
-    /// object's queue read whole under its lock in one unit): `More`
+    /// object's queue read in slices of at most `HELD_SLICE_MSGS` messages with handles, one slice a unit): `More`
     /// until the last slice, which says how many objects the pass freed. References an earlier slice left owed are paid first (T206), a bounded number.
     pub fn step<T: Object>(&mut self, cx: &mut Cx<'_, T>, budget: usize) -> SweepStep {
         if !self.active() {

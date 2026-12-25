@@ -3642,6 +3642,10 @@ pub fn release_hot<T: Object>(
         if !hot_ok(o, queues) {
             return FirstTake::Cold;
         }
+        // (IPK4: a port with more slots than `INLINE_PORT_SLOTS` is freed in slices by the dying list, the full path's: its slots are not a hot close's work)
+        if o.is_port() && port_is_big::<T>(cells, id) {
+            return FirstTake::Cold;
+        }
         match o.peer() {
             Some(p) if p != id => FirstTake::Peer(p),
             _ => FirstTake::Taken(take_out(s)),
@@ -3666,6 +3670,16 @@ pub fn release_hot<T: Object>(
     };
     destroy_taken(v, id, taken, out);
     HotRelease::Destroyed
+}
+
+/// Does the port `id` (its slot's lock held by the caller; the second lock comes after it) hold more slots than a close frees inline? (A frame of its own: KT13.)
+#[inline(never)]
+fn port_is_big<T: Object>(cells: &dyn SlotCells<T>, id: ObjId) -> bool {
+    let mut big = false;
+    cells.with_qcell(id.index, &mut |c| {
+        big = T::q_units(&c.q) > crate::dying::INLINE_PORT_SLOTS;
+    });
+    big
 }
 
 /// The second take of [`release_hot`] for an end with a peer: the pair's locks, the count and the conditions looked at again (another reference may

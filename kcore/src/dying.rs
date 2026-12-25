@@ -32,7 +32,7 @@ const WATCHED: usize = 4;
 
 /// The slots a destroyed port frees with its destruction (its bindings leaving their objects' lists, its slab dropped): a port with more keeps its body for the slices
 /// of [`Dying::pay`], as a channel end's queue of more than `INLINE_DROP_MSGS` messages does (IPK4).
-const INLINE_PORT_SLOTS: usize = 128;
+pub(crate) const INLINE_PORT_SLOTS: usize = 128;
 
 /// What a destruction reaches beyond the slots (shared references and the caller's own state): see the module.
 pub struct DyEnv<'a, T: Object> {

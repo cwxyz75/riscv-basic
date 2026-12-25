@@ -711,3 +711,37 @@ fn an_object_built_from_its_koid_keeps_it_beside_a_lock_free_creation() {
     .unwrap();
     assert_eq!(w.reg.cx().koid(pobj), Some(pid));
 }
+
+/// IPK4 (OD443 (2)): the hot last close frees a small port inline, and leaves a port with more slots than `INLINE_PORT_SLOTS` (128) to the full path, whose dying
+/// list frees it in slices (a close with no preemption point must not free a million packets).
+#[test]
+fn a_big_ports_last_close_is_left_to_the_full_path() {
+    let mut w = world();
+    let small = kcore::ipc::port_create(&mut w.reg.cx(), &mut w.t).unwrap();
+    for k in 0..100u64 {
+        kcore::ipc::port_queue(&mut w.reg.cx(), &w.t, small, k, [0; 32]).unwrap();
+    }
+    let big = kcore::ipc::port_create(&mut w.reg.cx(), &mut w.t).unwrap();
+    for k in 0..300u64 {
+        kcore::ipc::port_queue(&mut w.reg.cx(), &w.t, big, k, [0; 32]).unwrap();
+    }
+    let s0 = w.reg.cx().slices_paid();
+    close_hot(&mut w, small).unwrap();
+    assert_eq!(
+        w.reg.cx().slices_paid(),
+        s0,
+        "a small port is destroyed by the hot close, no slice paid"
+    );
+    close_hot(&mut w, big).unwrap();
+    // (the full path frees the port in steps of at most RELEASE_UNITS: 300 slots take at least one slice)
+    assert!(
+        w.reg.cx().slices_paid() > s0,
+        "a port of 300 slots is left to the full path's slices"
+    );
+    let mut steps = 0;
+    while !w.reg.cx().release_step(kcore::object::RELEASE_UNITS) {
+        steps += 1;
+        assert!(steps < 100);
+    }
+    assert_eq!(w.reg.cx().live(), 0);
+}

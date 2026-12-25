@@ -877,6 +877,9 @@ struct PortSlot {
     listed: bool,
     /// A free slot's successor on the free list; a dead binding's successor on the dead chain.
     link: u32,
+    /// A dead binding's predecessor on the dead chain (IPK4: the chain is doubly linked, so a binding leaves it in constant time, whoever ends it), and whether it is on it.
+    dprev: u32,
+    dchained: bool,
     /// How many times the slot was taken again after it was freed (wrapping): a poll that took a binding with no lock held after it names the binding
     /// by its slot and this, so an unbind and a new bind landing in the same slot meanwhile, even of the same object and key, is told apart (OSP4 part
     /// 3, re-review B4).
@@ -1057,6 +1060,8 @@ impl PortObj {
                     next: NIL,
                     listed: false,
                     link: NIL,
+                    dprev: NIL,
+                    dchained: false,
                     gen: s.gen.wrapping_add(1),
                 };
             }
@@ -1069,6 +1074,8 @@ impl PortObj {
                 next: NIL,
                 listed: false,
                 link: NIL,
+                dprev: NIL,
+                dchained: false,
                 gen: 0,
             })
             .reserved();
@@ -1153,21 +1160,24 @@ impl PortObj {
         self.listed = self.listed.saturating_sub(1);
     }
 
-    /// Binding `i` off the dead chain, if it is on it (a singly linked chain, found by walking: a dead binding ended by its handle going, or pruned after
-    /// another died, is rare).
+    /// Binding `i` off the dead chain, if it is on it (a doubly linked chain: constant work, whoever ends the binding: the pruner, a bind of its key, an unbind).
     fn dead_unlink(&mut self, i: u32) {
-        let mut cur = self.dead;
-        let mut prev = NIL;
-        while cur != NIL && cur != i {
-            prev = cur;
-            cur = self.slots.get(cur as usize).map_or(NIL, |s| s.link);
+        let Some(s) = self.slots.get_mut(i as usize) else {
+            return;
+        };
+        if !s.dchained {
+            return;
         }
-        if cur == i {
-            let next = self.slots.get(i as usize).map_or(NIL, |s| s.link);
-            match self.slots.get_mut(prev as usize) {
-                Some(pr) => pr.link = next,
-                None => self.dead = next,
-            }
+        let (prev, next) = (s.dprev, s.link);
+        s.dchained = false;
+        s.dprev = NIL;
+        s.link = NIL;
+        match self.slots.get_mut(prev as usize) {
+            Some(pr) => pr.link = next,
+            None => self.dead = next,
+        }
+        if let Some(n) = self.slots.get_mut(next as usize) {
+            n.dprev = prev;
         }
     }
 
@@ -1222,6 +1232,11 @@ impl PortObj {
                     b.dead = true;
                     if let Some(s) = self.slots.get_mut(i as usize) {
                         s.link = dead;
+                        s.dprev = NIL;
+                        s.dchained = true;
+                    }
+                    if let Some(h) = self.slots.get_mut(dead as usize) {
+                        h.dprev = i;
                     }
                     self.dead = i;
                 }
@@ -2491,8 +2506,7 @@ fn exception_hold_queue(
 }
 
 /// `exception_send`'s place on the peer's queue, held for it in **one take** of the pair's locks (the room is looked at where it is taken: OSP4 review
-/// finding 5): a free place in the room kept (SHOULD_WAIT), the system's queued bytes (SHOULD_WAIT: the kernel's message
-/// waits), the receiving end's job charged `cost` (QUOTA), and the meter. The message is made after (its exception object needs the registry) and put in
+/// finding 5): a free place in the room kept (SHOULD_WAIT), and the receiving end's job charged `cost` (QUOTA). The message is made after (its exception object needs the registry) and put in
 /// the held place (`exception_queue`); the held place's cost is the end's (`Channel::held_cost`) until then.
 #[inline(never)]
 fn exception_hold(
@@ -2572,7 +2586,7 @@ fn exception_queue(
             return refused(false);
         };
         p.held = p.held.saturating_sub(1);
-        // (the held cost becomes the queued message's: the meter and the job's charge stay as they are)
+        // (the held cost becomes the queued message's: the job's charge stays as it is)
         p.held_cost = p.held_cost.saturating_sub(cost);
         let serial = p.next_serial;
         p.next_serial = serial.wrapping_add(1);
@@ -3272,7 +3286,7 @@ pub fn channel_reply_in(
 
 /// A `channel_call` is over, by any end (the reply taken, a deadline, an interrupt, a kill, the peer going, a reply too large for the caller's buffer): its record
 /// is removed from the caller's end `end` in one take of the end's lock, with the waiter's registration (CALL2), and a reply staged in it that no read took is
-/// freed: its bytes off the meter and the end's job's charge, its handles released (left to the full path, `Answer::release`). A request still in the server's
+/// freed: the end's job's charge given back, its handles released (left to the full path, `Answer::release`). A request still in the server's
 /// queue stays there; the reply to it will say CALLER_GONE. Ending a call that has no record (it ended already, or its end went) does nothing.
 pub fn call_end(v: &mut View<'_, KObj>, end: ObjId, id: u64, jobs: &mut dyn JobsAt) {
     call_end_if(v, end, id, jobs, false);
@@ -3340,7 +3354,7 @@ pub enum Unread {
 /// The order, which is the one rule that keeps the two outcomes exclusive: under the pair's locks (the server's end and the caller's, ascending), the record says `Queued`
 /// and the request is **in the server's queue and neither held nor out** (a read in progress has begun: a message held in place has `held` or `out`, and one a
 /// one-section read took whole is not in the queue at all, and its read marked the record `Read` in the same take). Then `take(serial)` removes it (O(log n):
-/// the queue's counts and the room follow), the meter and the receiving job's charge are given back, and the record goes. Anything else is a read that has begun, and
+/// the queue's counts and the room follow), the receiving job's charge is given back, and the record goes. Anything else is a read that has begun, and
 /// the record is parked: a one-section read that then fails puts the request back (`unmark_read` sets `Queued` again, but the parked flag stays), and the server reads
 /// it again and replies to the parked call. So whichever of the two takes the lock first decides, and a call is withdrawn or read, never both.
 ///
@@ -3766,8 +3780,8 @@ fn restore_all(table: &mut HandleTable, handles: &[Handle], msg: &mut Option<Mes
 }
 
 /// `msg` on `route`'s peer's queue, in **one take** of the two ends' locks (ascending), with nothing one take found acted on in another (OSP4 review
-/// findings 4 and 5): the queue's room (SHOULD_WAIT), the system's queued bytes (NO_MEMORY), the receiving end's job (QUOTA), the queue's place for it
-/// (NO_MEMORY), then the message with its serial, the meter, the calls waiting for this reply woken, and the pair's words settled (WOB3: a message that
+/// findings 4 and 5): the queue's room (SHOULD_WAIT), the receiving end's job (QUOTA), the queue's place for it
+/// (NO_MEMORY), then the message with its serial, the calls waiting for this reply woken, and the pair's words settled (WOB3: a message that
 /// arrives asserts READABLE of the peer's end, whether or not it was up). Nothing changes on `Err`.
 #[allow(clippy::arithmetic_side_effects)]
 // INVARIANT: the sizes were bounded by MAX_MSG_BYTES and MAX_MSG_HANDLES; the counts by the queue's limits
@@ -5889,7 +5903,7 @@ pub fn port_create_limit_in(
 /// the dead chain of a port is as long as the port's bindings, up to `MAX_BINDINGS_PER_OBJECT`). A dead binding is **invisible** from the moment its object is
 /// destroyed (it is never ready, never reported, and its key is looked past: `prune_key`), so the spec's "they disappear at once" holds with the rest on the chain; what a
 /// pruning gives back is its slot and its charge. Every call that looks at the binding set prunes a slice first, so the chain is paid by the calls that use the port;
-/// a call that was refused for room it is owed ([`prune_port_all`]) pays all of it. Each dead binding is on the port's dead chain already (`settle`'s cascade put it there
+/// a call refused for room it is owed prunes one more slice and asks again (once): a slice's credit is far more than one packet's or binding's cost. Each dead binding is on the port's dead chain already (`settle`'s cascade put it there
 /// when its object was destroyed); this takes the chain: one unit of work per dead binding, and none when nothing died. Allocation-free, so a pruning cannot fail for lack of
 /// memory (KT9).
 ///
@@ -5899,17 +5913,6 @@ pub fn port_create_limit_in(
 /// after that, leaves nothing for this pruner to do, and it is not counted.
 pub fn prune_port(v: &mut View<'_, KObj>, jobs: &mut dyn JobsAt, port_obj: ObjId) {
     prune_port_steps(v, jobs, port_obj, crate::object::RELEASE_UNITS);
-}
-
-/// Every dead binding of the port, in slices of `RELEASE_UNITS` (one `prune_port` after another): for a call that was refused for room that dead bindings owe back
-/// (a post or a bind at its job's limit), which would otherwise answer QUOTA with the credit still on the chain. At most `MAX_BINDINGS_PER_OBJECT` units.
-fn prune_port_all(v: &mut View<'_, KObj>, jobs: &mut dyn JobsAt, port_obj: ObjId) {
-    // (a port's chain is at most as long as its bindings: the bound keeps a port that is bound and killed again meanwhile from holding this call)
-    for _ in 0..=MAX_BINDINGS_PER_OBJECT / crate::object::RELEASE_UNITS {
-        if !prune_port_steps(v, jobs, port_obj, crate::object::RELEASE_UNITS) {
-            break;
-        }
-    }
 }
 
 /// The binding of `key`, if it is dead and not yet pruned: ended now (the bind of a key whose binding died; the chain's order is not the key's).
@@ -6082,8 +6085,8 @@ pub fn port_bind_core(
     prune_key(v, jobs, port_obj, key);
     let r = port_bind_made(v, jobs, (port_obj, obj, via), mask, key, flags);
     if r == Err(Status::Quota) {
-        // (refused for the job's limit, or the port's bindings: what the dead bindings left on the chain owes back is paid, and the bind is made again, once)
-        prune_port_all(v, jobs, port_obj);
+        // (refused for the job's limit, or the port's bindings: a slice of what the dead bindings left on the chain is paid, and the bind is made again, once)
+        prune_port(v, jobs, port_obj);
         prune_key(v, jobs, port_obj, key);
         return port_bind_made(v, jobs, (port_obj, obj, via), mask, key, flags);
     }
@@ -6253,7 +6256,7 @@ fn end_object_bindings(
 /// Binding `slot` of `port`, which names `obj`, is ended **if `still` says it is the binding the caller read** (checked under the port's lock: its slot's
 /// generation, its key or its object): out of the ready list and the dead chain, its slot freed and its index entry gone, and its entry out of `obj`'s list
 /// and its count of watchers, all in one take of `obj`'s lock with the port's second lock under it ([`Registry::with_bound_pair`], ORG2 P2c). Whether it
-/// was ended (the caller settles the meter and the charge only then). A call that read the binding in an earlier take and finds it ended or its slot taken
+/// was ended (the caller settles the charge only then). A call that read the binding in an earlier take and finds it ended or its slot taken
 /// by another binding meanwhile ends nothing.
 ///
 /// One take, because a hot cascade of `obj` tells exactly the slots its list names and runs under `obj`'s lock: with the list and the slot let go of
@@ -6448,8 +6451,8 @@ pub fn port_queue_in(
     prune_port(&mut reg.view(), jobs, port_obj);
     let r = port_queue_made(reg, jobs, port_obj, key, payload);
     if r == Err(Status::Quota) {
-        // (refused for the job's limit: what the dead bindings left on the chain owes back is paid, and the post is made again, once)
-        prune_port_all(&mut reg.view(), jobs, port_obj);
+        // (refused for the job's limit: a slice of what the dead bindings left on the chain is paid, and the post is made again, once)
+        prune_port(&mut reg.view(), jobs, port_obj);
         return port_queue_made(reg, jobs, port_obj, key, payload);
     }
     r
