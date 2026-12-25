@@ -1211,6 +1211,8 @@ jobs:
 
   # The shell test (BusyBox applets, programs that start programs, signals) needs the BusyBox sources, which are fetched (and cached:
   # the archive is pinned by its sha256 in third_party/fetch-manifest.txt), not committed. Without them `busybox` is a stub.
+  # It is three parts, each a boot of its own with its own volume (`scripts/s4e_shell_test.py --part N`; TESTING.md, "Budgets"): one session
+  # took 19 of the job's 20 minutes, then ran past them. They share the cache of the build.
   shell-test:
     name: kernel (shell test)
     needs: [changes, qemu]
@@ -1232,12 +1234,64 @@ jobs:
           key: fetched-busybox-${{ hashFiles('third_party/fetch-manifest.txt') }}
       - name: Fetch BusyBox (pinned by sha256)
         run: FETCH_ONLY="busybox kilo sqlite gzip posixtest" make fetch-third-party
-      - name: The committed Open POSIX transcripts are what this Linux host prints (the independent oracle of ctest pts and ctest pts fork)
-        run: python3 scripts/posix_tests.py --self-test
-      - name: Build the interactive image and run the shell test
+      - name: Build the interactive image and run part 1 of the shell test
         run: |
-          make os-interactive
-          python3 scripts/s4e_shell_test.py target/os-interactive/riscv64gc-unknown-none-elf/debug/kernel
+          make os-shell-image
+          python3 scripts/s4e_shell_test.py target/os-interactive/riscv64gc-unknown-none-elf/debug/kernel --part 1
+
+  shell-test-2:
+    name: kernel (shell test, part 2)
+    needs: [changes, qemu]
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: shell-test
+      - name: Install QEMU
+        uses: ./.github/actions/install-qemu
+      - uses: actions/cache@v4
+        with:
+          path: third_party/fetched
+          key: fetched-busybox-${{ hashFiles('third_party/fetch-manifest.txt') }}
+      - name: Fetch BusyBox (pinned by sha256)
+        run: FETCH_ONLY="busybox kilo sqlite gzip posixtest" make fetch-third-party
+      - name: The committed Open POSIX transcripts are what this Linux host prints (the independent oracle of ctest pts and ctest pts fork; once, in this part's job)
+        run: python3 scripts/posix_tests.py --self-test
+      - name: Build the interactive image and run part 2 of the shell test
+        run: |
+          make os-shell-image
+          python3 scripts/s4e_shell_test.py target/os-interactive/riscv64gc-unknown-none-elf/debug/kernel --part 2
+
+  shell-test-3:
+    name: kernel (shell test, part 3)
+    needs: [changes, qemu]
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: shell-test
+      - name: Install QEMU
+        uses: ./.github/actions/install-qemu
+      - uses: actions/cache@v4
+        with:
+          path: third_party/fetched
+          key: fetched-busybox-${{ hashFiles('third_party/fetch-manifest.txt') }}
+      - name: Fetch BusyBox (pinned by sha256)
+        run: FETCH_ONLY="busybox kilo sqlite gzip posixtest" make fetch-third-party
+      - name: Build the interactive image and run part 3 of the shell test
+        run: |
+          make os-shell-image
+          python3 scripts/s4e_shell_test.py target/os-interactive/riscv64gc-unknown-none-elf/debug/kernel --part 3
 
   # If the harness itself changed (scripts/os_boot_test.py or the Makefile), prove it still sees a failure: a kernel built with a
   # deliberate fault must fail the boot test. Its own job, so its minutes do not come out of the smoke job's budget.
