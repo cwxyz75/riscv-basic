@@ -1659,9 +1659,40 @@ fn a_socket_node_is_opened_for_its_attributes_and_nothing_else() {
         .unwrap();
     let s = file::StatInfo::decode(r.a, &r.payload).unwrap();
     assert_eq!((s.kind, s.mode), (file::KIND_SOCKET, 0o600));
-    // no data goes through it
-    let r = f.call(key, op::READ, 0, 0, 0, 16, &[], None).unwrap();
-    assert_ne!(r.status, 0, "a socket node has no data to read");
+    // nothing but the attribute and stat operations goes through it: BAD_REQUEST, whatever the backend would say
+    for o in [
+        op::READ,
+        op::WRITE,
+        op::SETSIZE,
+        op::GETSIZE,
+        op::MAKE_ROOM,
+        op::LOCK,
+    ] {
+        let r = f.call(key, o, 0, 0, 0, 16, &[], None).unwrap();
+        assert_eq!(
+            r.status,
+            st::BAD_REQUEST,
+            "op {o} on a node-only connection"
+        );
+    }
+    for o in [op::CLONE, op::LOCK_OWNER] {
+        let ch = f.channel();
+        let r = f.call(key, o, 0, pr::READ, 0, 0, &[], Some(ch)).unwrap();
+        assert_eq!(
+            r.status,
+            st::BAD_REQUEST,
+            "op {o} on a node-only connection"
+        );
+        assert!(f.srv.link.closed_handles.contains(&ch));
+    }
+    let r = f.call(key, op::FSTAT, 0, 0, 0, 0, &[], None).unwrap();
+    assert_eq!(r.status, 0, "fstat is allowed: {r:?}");
+    // a flag that means data is refused before a connection is made
+    for oflags in [fl::TRUNCATE, fl::APPEND, fl::DIRECTORY] {
+        let (r, ch) = open(&mut f, oflags, pr::WRITE, file::OPEN_NODE);
+        assert_eq!(r.status, st::BAD_REQUEST, "flags {oflags}");
+        assert!(f.srv.link.closed_handles.contains(&ch));
+    }
     // the right to create or enumerate is not one a node has
     let (r, ch) = open(&mut f, 0, pr::READ | pr::CREATE, file::OPEN_NODE);
     assert_eq!(r.status, st::BAD_REQUEST);
