@@ -60,6 +60,7 @@ struct Store {
 /// The kernel's session, in miniature: the family's section is the store's mutex, taken at the section's open and let go at its end. The job ledger is its own (shared) lock, as in
 /// the kernel: a question of the ledger does not take the family's.
 struct SharedMem<'a> {
+    nodes: kcore::hold::UnlinkedNodes,
     store: &'a Mutex<Store>,
     held: Option<MutexGuard<'a, Store>>,
     jobs: Jobs,
@@ -70,6 +71,7 @@ struct SharedMem<'a> {
 impl<'a> SharedMem<'a> {
     fn new(store: &'a Mutex<Store>, jobs: &Jobs) -> SharedMem<'a> {
         SharedMem {
+            nodes: kcore::hold::UnlinkedNodes::default(),
             store,
             held: None,
             jobs: jobs.clone(),
@@ -90,6 +92,9 @@ impl<'a> SharedMem<'a> {
 }
 
 impl MemAccess<FakeMem> for SharedMem<'_> {
+    fn hold_nodes(&mut self) -> &mut dyn kcore::hold::HoldNodes {
+        &mut self.nodes
+    }
     fn fam_keyed(&mut self, r: VmoRef, _key: u64) -> Sec<'_, FakeMem> {
         // (the uid is compared as the kernel does: a VMO that is not the one `r` names is the empty store's)
         self.held = None;

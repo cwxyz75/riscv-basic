@@ -6,7 +6,7 @@
 use crate::rpc;
 use crate::sys;
 use falloc::{FBox, FVec, NoMemory};
-use proto::file::{self, Reply, Request};
+use proto::file::{self, lock, Reply, Request};
 
 /// The deadline of a call to a file server: none (OD420). A server on this machine answers, or its end of the channel closes (PEER_CLOSED); no backstop
 /// of ours stands in for either, and a program that wants a deadline gives one to the service it calls, not to this client.
@@ -34,6 +34,8 @@ impl Stat {
                 mode: file::ABSENT,
                 uid: file::ABSENT,
                 gid: file::ABSENT,
+                ino: 0,
+                dev: 0,
             },
         }
     }
@@ -87,6 +89,8 @@ pub struct DirEntry {
     pub is_dir: bool,
     /// A symbolic link (never also `is_dir`).
     pub is_link: bool,
+    /// The entry's node id on its server (what `stat` of it says as `ino`); 0 when the server does not say.
+    pub id: u64,
     pub name: FVec<u8>,
 }
 
@@ -234,14 +238,190 @@ fn finish(r: Result<(usize, usize), rpc::CallError>) -> Result<(usize, usize), F
     })
 }
 
+/// The stream a client makes from the handle an `OPEN` or `CLONE` reply carried (STR17): a File of the file's VMO, a duplicate of the server's lender. The stream is made **in the caller's own job**
+/// (job 0), so what an open makes is charged to the opener and the server spends nothing for it beyond the duplicate; `flags` is READ if `rights` has READ, WRITE if it has WRITE, and APPEND if
+/// `append` (the open's flag, which the server checked needs WRITE). The handle is closed whatever the answer: the stream keeps the File alive, and `GETVMO` asks again. `Ok(0)` for a connection
+/// with neither READ nor WRITE (the server sends none then, and a handle that came is closed). The error is the kernel's status of `stream_create` (`QUOTA`, `NO_MEMORY`).
+pub fn stream_from_reply(h: u64, rights: u32, append: bool) -> Result<u64, i32> {
+    let mut f = 0;
+    if rights & file::rights::READ != 0 {
+        f |= abi::stream::READ;
+    }
+    if rights & file::rights::WRITE != 0 {
+        f |= abi::stream::WRITE;
+        if append {
+            f |= abi::stream::APPEND;
+        }
+    }
+    if f == 0 {
+        sys::handle_close(h);
+        return Ok(0);
+    }
+    let r = sys::stream_create(h, f, 0, 0);
+    sys::handle_close(h);
+    if r.status != 0 {
+        return Err(r.status);
+    }
+    Ok(r.a1 as u64)
+}
+
+/// One connection to a node, and, for a regular file whose server stores its data by stream (STR9), the **stream** its client made from what the `OPEN` or `CLONE` reply carried (STR17: a File,
+/// from which `open` and `clone_conn` make the stream in the caller's own job). With a stream, `read`,
+/// `read_into`, `read_all`, `write`, `write_all` and `size` are system calls on it and send no message; a server that sent none is served by `READ`, `WRITE` and
+/// `GETSIZE`. `Fs::new` makes a **view** (no stream, nothing owned): a caller that borrows a connection it does not own uses it for directory work; [`Fs::close`] closes both handles.
 pub struct Fs {
     pub ch: u64,
+    /// The file's stream, 0 for none.
+    pub stream: u64,
+}
+
+/// What the file library does when a stream write that moved nothing is refused (STR10, OD451; S4-SPEC section 7, as amended 2026-12-21 (second), item 4): it asks the file's server to
+/// make room (`MAKE_ROOM`) when the refusal says that it can help, and writes again. **One `Room` for each write call**; a program never sees the request.
+///
+/// * the server's own budget refused it (`BUDGET`): `MAKE_ROOM` with why BUDGET, then write again. It goes on while the server answers that bytes are allowed or were written back (each pass of
+///   it moved the server's dirty data on), and stops with the status when nothing was written back and nothing is allowed, **or when `ROOM_IDLE_ROUNDS` (16) rounds in a row wrote nothing back and the write was refused again
+///   (a server that says "allowed" and grants nothing is not believed for ever)**;
+/// * the job's limit refused it (`QUOTA`) with the kernel's `a2` 1 (writing back could help): `MAKE_ROOM` with why QUOTA **once**, then write again. A second QUOTA, or one with `a2` 0, is the program's;
+/// * a stream with no connection to ask on (`ch` 0), and every other status, is the program's.
+///
+/// The request is a `channel_call`, which lends this thread's priority to the server's, and a signal's handler runs during it without ending it (OD454; until SGN2 an interrupt ends it with
+/// INTERRUPTED, which is the call's status with nothing moved). The wait is here, never in the write: `stream_writev` itself never waits for room.
+pub struct Room {
+    quota_asked: bool,
+    /// Rounds in a row that the server answered and wrote nothing back (S-5: the write that followed each was refused again, or `after` would not have been asked again).
+    idle: u32,
+}
+
+/// The rounds of `MAKE_ROOM` in a row, for one write, that may write nothing back before the refusal is the answer (a server that allows and writes nothing is not believed for ever).
+pub const ROOM_IDLE_ROUNDS: u32 = 16;
+
+/// What this process's [`Room`]s have done (STR10; the tests read it, and so can a program that wants to know): writes refused for the server's budget (`BUDGET`) or the job's limit (`QUOTA`) that
+/// moved nothing, `MAKE_ROOM` requests made, and the milliseconds spent waiting in them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RoomStats {
+    pub budget_refusals: u64,
+    pub quota_refusals: u64,
+    pub asked: u64,
+    pub waited_ms: u64,
+}
+
+static BUDGET_REFUSALS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static QUOTA_REFUSALS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static ROOMS_ASKED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static ROOM_WAITED_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The counters of this process's [`Room`]s.
+pub fn room_stats() -> RoomStats {
+    use core::sync::atomic::Ordering::Relaxed;
+    RoomStats {
+        budget_refusals: BUDGET_REFUSALS.load(Relaxed),
+        quota_refusals: QUOTA_REFUSALS.load(Relaxed),
+        asked: ROOMS_ASKED.load(Relaxed),
+        waited_ms: ROOM_WAITED_MS.load(Relaxed),
+    }
+}
+
+impl Default for Room {
+    fn default() -> Room {
+        Room::new()
+    }
+}
+
+impl Room {
+    pub fn new() -> Room {
+        Room {
+            quota_asked: false,
+            idle: 0,
+        }
+    }
+
+    /// A write on `stream` (made from the file whose connection is `ch`, 0: none) at `offset` (`AT_SEEK`: the stream's own) of `len` bytes was refused with `status` (`a2`: the kernel's second word) and
+    /// moved nothing. `Ok(true)`: the server made room, write again. `Ok(false)`: nothing to ask, or it can do no more: the refusal's own status is the answer. `Err(e)`: the request failed (a dead disk, a full volume, an interrupt, which names its kept call): that is the answer.
+    pub fn after(
+        &mut self,
+        ch: u64,
+        stream: u64,
+        status: i32,
+        a2: usize,
+        offset: u64,
+        len: usize,
+    ) -> Result<bool, FsError> {
+        use abi::status::Status;
+        {
+            use core::sync::atomic::Ordering::Relaxed;
+            if status == Status::Budget.code() {
+                BUDGET_REFUSALS.fetch_add(1, Relaxed);
+            } else if status == Status::Quota.code() {
+                QUOTA_REFUSALS.fetch_add(1, Relaxed);
+            }
+        }
+        let why = if status == Status::Budget.code() {
+            file::room::BUDGET
+        } else if status == Status::Quota.code() && a2 == 1 && !self.quota_asked {
+            self.quota_asked = true;
+            file::room::QUOTA
+        } else {
+            return Ok(false);
+        };
+        if ch == 0 {
+            return Ok(false);
+        }
+        // (an append asks for "the end"; a write at the stream's own offset asks for where that is)
+        let mut at = offset;
+        let mut info = [0u8; abi::info::StreamInfo::BYTES];
+        if sys::object_get_info(stream, abi::info::STREAM, &mut info).status == 0 {
+            let i = abi::info::StreamInfo::from_bytes(&info);
+            if i.flags & abi::stream::APPEND != 0 {
+                at = file::room::AT_END;
+            } else if offset == abi::stream::AT_SEEK {
+                at = i.seek;
+            }
+        } else if offset == abi::stream::AT_SEEK {
+            at = file::room::AT_END;
+        }
+        let t0 = sys::clock_get();
+        ROOMS_ASKED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let a = Fs::new(ch).make_room(at, len as u64, why);
+        ROOM_WAITED_MS.fetch_add(
+            sys::clock_get().saturating_sub(t0),
+            core::sync::atomic::Ordering::Relaxed,
+        );
+        // (an interrupted request is INTERRUPTED with its kept call's id, as for every call of this library: `Fs::resume` takes it; nothing interrupts one until SGN2 (OD454))
+        let a = a?;
+        // (BUDGET goes on only while the server moved something: bytes allowed, or bytes written back; a QUOTA that was asked gets its one write again whatever the answer)
+        // (a server that says "allowed" and writes nothing, round after round, while the write is refused again, is not to be believed for ever: `ROOM_IDLE_ROUNDS` rounds in a row that moved nothing end it, and the
+        // write's own status is the answer, S-5; **not two**: with another writer at the same server, a round's grant may be taken back as a spare by that writer's request before this one writes, and written 0 is then no sign of a liar: two writers of 200 pages through a limit of 128 got BUDGET back under that bound)
+        self.idle = if a.written == 0 { self.idle + 1 } else { 0 };
+        Ok(why == file::room::QUOTA
+            || ((a.allowed > 0 || a.written > 0) && self.idle < ROOM_IDLE_ROUNDS))
+    }
+}
+
+/// The status of a stream call that moved nothing, as an error; a `Ret` that is a count otherwise.
+fn counted(r: crate::Ret) -> Result<usize, FsError> {
+    if r.status != 0 {
+        return Err(FsError::Status(r.status));
+    }
+    Ok(r.a1)
 }
 
 impl Fs {
     /// Wrap a connection (the channel end the server bound to a node).
     pub fn new(ch: u64) -> Fs {
-        Fs { ch }
+        Fs { ch, stream: 0 }
+    }
+
+    /// A connection with its file's stream (`stream` 0: none).
+    pub fn with_stream(ch: u64, stream: u64) -> Fs {
+        Fs { ch, stream }
+    }
+
+    /// The stream of the handle a reply carried (`None`: the server sent none, and the client reads and writes by message): see [`stream_from_reply`].
+    fn stream_of(handle: Option<u64>, rights: u32, append: bool) -> Result<u64, i32> {
+        match handle {
+            Some(h) => stream_from_reply(h, rights, append),
+            None => Ok(0),
+        }
     }
 
     fn next_txid(&mut self) -> u32 {
@@ -435,9 +615,21 @@ impl Fs {
         let a = if wait { file::registry::OPEN_WAIT } else { 0 };
         let r = self.call(file::op::OPEN, flags, rights, a, 0, path, Some(theirs));
         match r {
-            Ok(a) if a.status == 0 => Ok(Fs::new(mine)),
+            Ok(a) if a.status == 0 => {
+                match Self::stream_of(a.handle, rights, flags & file::flags::APPEND != 0) {
+                    Ok(stream) => Ok(Fs::with_stream(mine, stream)),
+                    Err(e) => {
+                        // (the connection goes: the server counts it at its lender until it hears of the close, and the open fails with the stream's status)
+                        sys::handle_close(mine);
+                        Err(Stopped::Status(FsError::Status(e)))
+                    }
+                }
+            }
             Ok(a) => {
                 sys::handle_close(mine);
+                if let Some(h) = a.handle {
+                    sys::handle_close(h);
+                }
                 Err(Stopped::of(a))
             }
             Err(e) => {
@@ -449,15 +641,40 @@ impl Fs {
 
     /// A new connection to the same node with equal or fewer `rights`.
     pub fn clone_conn(&mut self, rights: u32) -> Result<Fs, FsError> {
+        self.clone_conn_with(rights, true)
+    }
+
+    /// Like `clone_conn`, for a caller that wants the connection only (its `stream` is 0): the handle the reply carries is closed, no stream is made, so a process at its object
+    /// limit is not newly refused for a stream it would close at once.
+    pub fn clone_conn_bare(&mut self, rights: u32) -> Result<Fs, FsError> {
+        self.clone_conn_with(rights, false)
+    }
+
+    fn clone_conn_with(&mut self, rights: u32, streamed: bool) -> Result<Fs, FsError> {
         let c = sys::channel_create();
         if c.status != 0 {
             return Err(c.status.into());
         }
         let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
         match self.call(file::op::CLONE, 0, rights, 0, 0, &[], Some(theirs)) {
-            Ok(a) if a.status == 0 => Ok(Fs::new(mine)),
+            Ok(a) if a.status == 0 && !streamed => {
+                if let Some(h) = a.handle {
+                    sys::handle_close(h);
+                }
+                Ok(Fs::with_stream(mine, 0))
+            }
+            Ok(a) if a.status == 0 => match Self::stream_of(a.handle, rights, false) {
+                Ok(stream) => Ok(Fs::with_stream(mine, stream)),
+                Err(e) => {
+                    sys::handle_close(mine);
+                    Err(FsError::Status(e))
+                }
+            },
             Ok(a) => {
                 sys::handle_close(mine);
+                if let Some(h) = a.handle {
+                    sys::handle_close(h);
+                }
                 Err(a.status.into())
             }
             Err(e) => {
@@ -582,10 +799,17 @@ impl Fs {
         }
         let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
         match self.call(file::op::VIEW, 0, rights, 0, 0, &payload, Some(theirs)) {
-            Ok(r) if r.status == 0 => Ok(Fs::new(mine)),
             Ok(r) => {
-                sys::handle_close(mine);
-                Err(r.status.into())
+                // (a registry's reply carries no handle; one that does is a misbehaving server's, and ours to close)
+                if let Some(h) = r.handle {
+                    sys::handle_close(h);
+                }
+                if r.status == 0 {
+                    Ok(Fs::new(mine))
+                } else {
+                    sys::handle_close(mine);
+                    Err(r.status.into())
+                }
             }
             Err(e) => {
                 sys::handle_close(mine);
@@ -595,6 +819,13 @@ impl Fs {
     }
 
     pub fn read(&mut self, offset: u64, len: usize) -> Result<FVec<u8>, FsError> {
+        if self.stream != 0 {
+            let mut out = FVec::new();
+            out.try_resize(len.min(file::MAX_IO), 0)?;
+            let n = self.read_into(offset, &mut out)?;
+            out.truncate(n);
+            return Ok(out);
+        }
         Ok(self
             .simple(file::op::READ, offset, len as u64, &[])?
             .payload)
@@ -603,6 +834,24 @@ impl Fs {
     /// Read up to `out.len()` bytes at `offset` into `out`, with no allocation: how many (never more than asked: a server's
     /// reply is not trusted to fit).
     pub fn read_into(&mut self, offset: u64, out: &mut [u8]) -> Result<usize, FsError> {
+        if self.stream != 0 {
+            if out.is_empty() {
+                return Ok(0);
+            }
+            // (the offset word that means "the stream's own offset" is a position past every file here: nothing is there)
+            if offset == abi::stream::AT_SEEK {
+                return Ok(0);
+            }
+            // (one call: a short count is the file's end or a source page that was not there; 0 is the end)
+            let n = counted(sys::stream_xfer(
+                self.stream,
+                false,
+                out.as_mut_ptr(),
+                out.len(),
+                offset,
+            ))?;
+            return Ok(n.min(out.len()));
+        }
         let len = out.len() as u64;
         self.transact(file::op::READ, 0, 0, offset, len, &[], None, |r, handle| {
             // (a reply to a read carries no handle; one that does is a misbehaving server's, and ours to close)
@@ -631,6 +880,34 @@ impl Fs {
     }
 
     pub fn write(&mut self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        if self.stream != 0 {
+            if data.is_empty() {
+                return Ok(0);
+            }
+            if offset == abi::stream::AT_SEEK {
+                return Err(FsError::Status(file::status::BAD_REQUEST));
+            }
+            // (a partial success: the count of what went, however short; `offset` is ignored by a stream that has APPEND)
+            let mut room = Room::new();
+            loop {
+                let r = sys::stream_xfer(
+                    self.stream,
+                    true,
+                    data.as_ptr() as *mut u8,
+                    data.len(),
+                    offset,
+                );
+                if r.status == 0 {
+                    return Ok(r.a1.min(data.len()));
+                }
+                // (a write that moved nothing and was refused for the server's budget, or at the job's limit with the server able to help: the server is asked to make room, and the write is made again)
+                match room.after(self.ch, self.stream, r.status, r.a2, offset, data.len()) {
+                    Ok(true) => {}
+                    Ok(false) => return Err(FsError::Status(r.status)),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         Ok(self.simple(file::op::WRITE, offset, 0, data)?.a as usize)
     }
 
@@ -638,7 +915,12 @@ impl Fs {
     /// nothing asks again.
     pub fn write_all(&mut self, mut offset: u64, mut data: &[u8]) -> Result<(), FsError> {
         while !data.is_empty() {
-            let n = data.len().min(file::MAX_IO);
+            // (a stream takes the whole of it: no message limit, and an append lands in one piece)
+            let n = if self.stream != 0 {
+                data.len()
+            } else {
+                data.len().min(file::MAX_IO)
+            };
             let w = self.write(offset, &data[..n])?;
             if w == 0 || w > n {
                 // (a write that moves no byte, or more than it was given, and says OK breaks the protocol: it is not asked again)
@@ -650,7 +932,36 @@ impl Fs {
         Ok(())
     }
 
+    /// The content size of the file's stream now (the offset is not moved).
+    fn stream_size(&self) -> Result<u64, FsError> {
+        let mut buf = [0u8; abi::info::StreamInfo::BYTES];
+        let r = sys::object_get_info(self.stream, abi::info::STREAM, &mut buf);
+        if r.status != 0 {
+            return Err(FsError::Status(r.status));
+        }
+        Ok(abi::info::StreamInfo::from_bytes(&buf).content_size)
+    }
+
+    /// `MAKE_ROOM` (STR10): ask the server to make a write of `length` bytes from `offset` ([`file::room::AT_END`]: the end) possible, for `why` ([`file::room::BUDGET`] or [`file::room::QUOTA`]). The reply
+    /// comes when the server has written back what it needed to: how many bytes from the start of the range are allowed, and how many were written back. A `channel_call`: it lends this thread's priority.
+    pub fn make_room(
+        &mut self,
+        offset: u64,
+        length: u64,
+        why: u16,
+    ) -> Result<file::room::Answer, FsError> {
+        let a = self.call(file::op::MAKE_ROOM, why, 0, offset, length, &[], None)?;
+        if a.status != 0 {
+            return Err(a.status.into());
+        }
+        file::room::Answer::decode(a.a, &a.payload)
+            .map_err(|_| FsError::Status(file::status::IO_ERROR))
+    }
+
     pub fn size(&mut self) -> Result<u64, FsError> {
+        if self.stream != 0 {
+            return self.stream_size();
+        }
         Ok(self.simple(file::op::GETSIZE, 0, 0, &[])?.a)
     }
 
@@ -687,6 +998,95 @@ impl Fs {
             return Err(Stopped::of(r));
         }
         Self::parse_stat(&r).map_err(Stopped::Status)
+    }
+
+    /// A **lock owner** on this file connection (STR13): a connection of its own that holds `fcntl`'s record locks for the process whose deadlock token is `token`
+    /// and whose pid is `pid` (what `F_GETLK` says). The server releases everything the owner holds when this end closes, by `close` or by the process dying. Needs
+    /// READ or WRITE on the file. Returns the channel end (the owner is not an `Fs` to anything but the lock calls).
+    pub fn lock_owner(&mut self, token: u64, pid: u64) -> Result<Fs, FsError> {
+        let c = sys::channel_create();
+        if c.status != 0 {
+            return Err(c.status.into());
+        }
+        let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
+        match self.call(file::op::LOCK_OWNER, 0, 0, token, pid, &[], Some(theirs)) {
+            Ok(a) if a.status == 0 => Ok(Fs::new(mine)),
+            Ok(a) => {
+                sys::handle_close(mine);
+                Err(a.status.into())
+            }
+            Err(e) => {
+                sys::handle_close(mine);
+                Err(e)
+            }
+        }
+    }
+
+    /// Add this file connection's read and write rights to the lock owner whose channel the end `proof` is the peer of (`proof` is a duplicate of the owner's
+    /// client end; the call takes it). `BAD_REQUEST` if it is not an owner of this file.
+    pub fn lock_rights(&mut self, proof: u64) -> Result<(), FsError> {
+        match self.call(file::op::LOCK_RIGHTS, 0, 0, 0, 0, &[], Some(proof)) {
+            Ok(a) if a.status == 0 => Ok(()),
+            Ok(a) => Err(a.status.into()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Take a lock on `start..end` (`lock::END`: to the end of the file) now or fail: `LOCK_BUSY` if another owner holds a conflicting one. `shared`: a read lock.
+    pub fn lock(&mut self, shared: bool, start: u64, end: u64) -> Result<(), FsError> {
+        let kind = [if shared {
+            lock::SHARED
+        } else {
+            lock::EXCLUSIVE
+        }];
+        self.simple(file::op::LOCK, start, end, &kind).map(|_| ())
+    }
+
+    /// [`Fs::lock`] that may wait: when it must, the answer is the request's ticket and the server writes one message to `waiter` (and closes it) when the lock is
+    /// granted, or closes it if the request ends some other way. The handle is the server's in every case. `0`: granted at once (`waiter` is closed).
+    pub fn lock_wait(
+        &mut self,
+        shared: bool,
+        start: u64,
+        end: u64,
+        waiter: u64,
+    ) -> Result<u64, FsError> {
+        let kind = [if shared {
+            lock::SHARED
+        } else {
+            lock::EXCLUSIVE
+        }];
+        let r = self.call(file::op::LOCK_WAIT, 0, 0, start, end, &kind, Some(waiter))?;
+        if r.status != 0 {
+            return Err(r.status.into());
+        }
+        Ok(r.a)
+    }
+
+    /// Release this owner's (or this file connection's) locks within `start..end`.
+    pub fn unlock(&mut self, start: u64, end: u64) -> Result<(), FsError> {
+        self.simple(file::op::UNLOCK, start, end, &[]).map(|_| ())
+    }
+
+    /// The first lock of another owner that would stop this owner from taking `start..end`, if any.
+    pub fn test_lock(
+        &mut self,
+        shared: bool,
+        start: u64,
+        end: u64,
+    ) -> Result<Option<lock::Conflict>, FsError> {
+        let kind = [if shared {
+            lock::SHARED
+        } else {
+            lock::EXCLUSIVE
+        }];
+        let r = self.simple(file::op::TESTLOCK, start, end, &kind)?;
+        lock::Conflict::decode(r.a, &r.payload).map_err(|_| FsError::Status(-4))
+    }
+
+    /// End the wait `ticket`: `true` if it was still waiting (its endpoint is closed with no message), `false` if it is over (granted, or never waited).
+    pub fn lock_cancel(&mut self, ticket: u64) -> Result<bool, FsError> {
+        Ok(self.simple(file::op::LOCK_CANCEL, ticket, 0, &[])?.a == 1)
     }
 
     pub fn fstat(&mut self) -> Result<Stat, FsError> {
@@ -859,13 +1259,14 @@ impl Fs {
             out.try_push(DirEntry {
                 is_dir: e.is_dir,
                 is_link: e.is_link,
+                id: e.id,
                 name: FVec::try_from_slice(e.name)?,
             })?;
         }
         Ok(out)
     }
 
-    /// The file's VMO (read-only; a boot-image file's own pages, T307) and the `(offset, length)` of the file in it (the offset is 0 from memfsd).
+    /// A File of the file's VMO (read-only unless the connection may write; a boot-image file's own bytes, T307): a duplicate of the server's lender (STR17), and the `(offset, length)` of the file in it (the offset is 0 from memfsd).
     pub fn get_vmo(&mut self) -> Result<(u64, u64, u64), FsError> {
         let a = self.call(file::op::GETVMO, 0, 0, 0, 0, &[], None)?;
         if a.status != 0 {
@@ -875,7 +1276,9 @@ impl Fs {
             return Err(a.status.into());
         }
         let h = a.handle.ok_or(FsError::Status(-4))?;
-        if a.payload.len() != 8 {
+        // (STR11: what a file server may give is a File; a plain VMO of its own is refused, so no client holds a server's VMO)
+        let is_file = sys::handle_basic(h).is_ok_and(|b| b.kind == abi::info::kind::FILE);
+        if !is_file || a.payload.len() != 8 {
             sys::handle_close(h);
             return Err(FsError::Status(-4));
         }
@@ -884,24 +1287,10 @@ impl Fs {
         Ok((h, a.a, u64::from_le_bytes(len)))
     }
 
-    /// A handle to the file's data (`which` 0) or to its state page (1): [`crate::direct::Direct`] is what uses them.
-    pub fn data_vmo(&mut self, which: u64) -> Result<u64, FsError> {
-        let r = self.simple(file::op::DATA_VMO, which, 0, &[])?;
-        r.handle.ok_or(FsError::Status(-4))
-    }
-
-    /// Write at most [`file::MAX_IO`] bytes at the file's end as the server finds it: (how many, the offset they went to).
-    pub fn append(&mut self, data: &[u8]) -> Result<(usize, u64), FsError> {
-        let r = self.simple(file::op::APPEND, 0, 0, data)?;
-        let at: [u8; 8] = r
-            .payload
-            .as_slice()
-            .try_into()
-            .map_err(|_| FsError::Status(-4))?;
-        Ok((r.a as usize, u64::from_le_bytes(at)))
-    }
-
     pub fn close(self) {
+        if self.stream != 0 {
+            sys::handle_close(self.stream);
+        }
         sys::handle_close(self.ch);
     }
 }

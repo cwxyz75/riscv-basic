@@ -134,7 +134,7 @@ fn file_framing_is_strict() {
     assert!(bytes.len() <= file::MAX_MESSAGE);
     assert!(file::decode_request(&bytes).is_ok());
     let bad_flags = Request {
-        flags: 0x20, // (0x10 is NOFOLLOW since UV1)
+        flags: 0x40, // (0x10 is NOFOLLOW since UV1, 0x20 APPEND since STR9)
         payload: b"",
         ..req.clone()
     }

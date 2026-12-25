@@ -362,28 +362,33 @@ impl Service for Devd {
                 if !need(pr::ENUMERATE) {
                     return self.send(rq, txid, denied, 0, &[]);
                 }
-                // (at most three names, so the page is 24 bytes: built on the stack, with no allocation)
+                // (at most three names: a page of entries in the framing of the protocol, `kind, id, name_len, name`, built a name at a time)
                 let names = self.names();
                 let mut list: [&[u8]; 3] = [b""; 3];
                 for (slot, (n, _)) in list.iter_mut().zip(names) {
                     *slot = n;
                 }
                 let page = file::dir_page(req.b);
-                let (mut buf, mut len, mut count) = ([0u8; 32], 0usize, 0u64);
+                let mut out = falloc::FVec::new();
+                let mut count = 0u64;
                 if let Some(from) = proto::procfs::static_from(&list[..names.len()], req.payload) {
                     for name in &list[from..names.len()] {
-                        let need = 3 + name.len();
-                        if len + need > page {
-                            break;
+                        match file::push_entry(&mut out, page, false, false, 0, name) {
+                            Err(_) => {
+                                return self.send(
+                                    rq,
+                                    txid,
+                                    rt::abi::status::Status::NoMemory.code(),
+                                    0,
+                                    &[],
+                                )
+                            }
+                            Ok(false) => break,
+                            Ok(true) => count += 1,
                         }
-                        buf[len] = 1;
-                        buf[len + 1..len + 3].copy_from_slice(&(name.len() as u16).to_le_bytes());
-                        buf[len + 3..len + need].copy_from_slice(name);
-                        len += need;
-                        count += 1;
                     }
                 }
-                self.send(rq, txid, 0, count, &buf[..len]);
+                self.send(rq, txid, 0, count, &out);
             }
             op::STAT | op::FSTAT => {
                 if !need(pr::READ) {
@@ -407,6 +412,9 @@ impl Service for Devd {
                     mode: if t == Node::Root { 0o755 } else { 0o666 },
                     uid: file::ABSENT,
                     gid: file::ABSENT,
+                    // (this server's nodes carry no id: a client names them by path)
+                    ino: 0,
+                    dev: 0,
                 };
                 self.send(rq, txid, 0, 0, &info.to_bytes());
             }

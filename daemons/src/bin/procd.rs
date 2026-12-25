@@ -17,6 +17,13 @@
 //!                       programs whose requests wait for their pagers cost the shell no thread)
 //! ```
 //!
+//! **A file is rendered once, at its open (STR12, OD394).** `OPEN` (and `CLONE`) of a file renders its text, writes it into a VMO of its own with the text's
+//! length as its content size, and replies with a **File** of it (READ, INSPECT, TRANSFER; STR17): the client makes its read-only stream from it, in its own job, and reads,
+//! seeks and asks the size through the stream, so a file read in pieces is one moment's rendering, and `READ` and `GETSIZE` are not messages this server answers. The VMO and its File are
+//! this server's, per open by nature (a rendering is made for each open), and are charged to the opener's account (`held_bytes`, rounded up to the pages the VMO takes, and the File's
+//! object) and go, and the charge with it, when the kernel says nothing outside holds it (`NO_HOLDERS`). `FSTAT` says the size of the
+//! rendering the connection was opened on; `STAT` by path says 0 and renders nothing, as Linux's `/proc` does.
+//!
 //! The shell sends, on the control channel, `A<pid:u32 LE><arguments NUL-separated>` with a duplicate of the process handle,
 //! and `D<pid:u32 LE>` when it has waited for the program (the entry then goes).
 //!
@@ -30,8 +37,7 @@
 extern crate alloc;
 
 use alloc::collections::BTreeMap;
-use alloc::vec::Vec;
-use falloc::OrAbort;
+use falloc::{FMap, FVec, OrAbort, Reserved};
 use proto::file::{self, flags, op, rights as pr, status};
 use proto::startup::Role;
 use rt::abi::signals;
@@ -39,7 +45,7 @@ use rt::pipeline::{Backend, Event};
 use rt::service::{self, Core, Req, Sent, Service};
 use rt::startup::{self, EXIT_BAD_STARTUP, EXIT_NO_STARTUP};
 use rt::sys;
-use svc::{Limits, Room};
+use svc::{AccountId, Limits, Room};
 
 const POOL: Limits = Limits::NONE;
 const CTL_KEY: u64 = 1 << 63;
@@ -49,6 +55,11 @@ const MEMD_KEY: u64 = 1 << 63 | 1;
 /// are set, which `CTL_KEY` and `MEMD_KEY` do not have together).
 const ENTRY_KEY: u64 = 3 << 62;
 const PAGE_KB: u64 = 4;
+/// Port keys of the snapshots' VMOs, bound for NO_HOLDERS: the tag with the snapshot's number in the low bits (the top bit set, as every key that is no connection's, and bit 61: `CTL_KEY`, `MEMD_KEY` and `ENTRY_KEY` have none of these together).
+const SNAP_KEY: u64 = 1 << 63 | 1 << 61;
+const PAGE: usize = 4096;
+/// What the File of a rendering is charged to the opener's account beside the VMO's pages (`held_bytes`, STR17): the one more object of this server's job that an open makes.
+const FILE_OBJECT_BYTES: usize = 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PidFile {
@@ -106,6 +117,17 @@ struct Conn {
     rights: u32,
     /// The connection's port key (set once the runtime has given it): a waiter for `memd`'s figures is found, and dropped, by it.
     key: u64,
+    /// The length of the rendering this file connection was opened on (what `FSTAT` says); 0 for a directory.
+    size: u64,
+    /// The number of the rendering it was opened on (0: none); when the connection closes the rendering is noted for a refusal to look at.
+    snap: u64,
+}
+
+/// What a rendering is kept in for the client that opened it: the server's handle to the VMO (the maker's), and what the opener's account was charged for it.
+struct Snap {
+    vmo: u64,
+    charged: u32,
+    account: AccountId,
 }
 
 struct Procd {
@@ -118,7 +140,12 @@ struct Procd {
     memd_figures: Option<proto::memd::Stat>,
     /// Who waits for `memd`'s figures: the connection and its request, handled again when they come. One request to `memd` is
     /// outstanding for all of them.
-    memd_waiters: BTreeMap<u64, (Req, falloc::FVec<u8>)>,
+    memd_waiters: BTreeMap<u64, (Req, FVec<u8>, Option<u64>)>,
+    /// The renderings some stream outside still holds, by number (the low bits of the port key that reports their last holder going).
+    snaps: FMap<u64, Snap>,
+    /// The renderings whose connection has closed (what a refusal for `held_bytes` looks at).
+    closing: svc::Closing,
+    next_snap: u64,
     ctl: u64,
     /// By pid. There is no count to limit: they come only from the shell (the control channel), one for each process it started, and
     /// each is admitted through the heap's room.
@@ -142,15 +169,14 @@ fn parse_pid(name: &[u8]) -> Option<u32> {
 }
 
 impl Procd {
-    /// Is `msg`, from connection `key`, a request whose answer holds `meminfo`'s figures (its bytes or its size)?
+    /// Is `msg`, from connection `key`, a request whose answer holds `meminfo`'s figures (the open that renders it)?
     fn reads_meminfo(&self, key: u64, msg: &[u8]) -> bool {
         let (Ok(req), Some(c)) = (file::decode_request(msg), self.core.conn(key)) else {
             return false;
         };
         let target = match req.op {
-            op::READ | op::GETSIZE | op::FSTAT => Some(c.node),
-            op::STAT if req.payload.is_empty() => Some(c.node),
-            op::STAT => self.resolve(c.node, req.payload),
+            op::OPEN => self.resolve(c.node, req.payload),
+            op::CLONE => Some(c.node),
             _ => None,
         };
         matches!(target, Some(Node::Sys(SysFile::Meminfo)))
@@ -182,11 +208,13 @@ impl Procd {
             }
             Event::Unavailable { .. } => None,
         };
-        for (key, (rq, msg)) in core::mem::take(&mut self.memd_waiters) {
+        for (key, (rq, msg, ep)) in core::mem::take(&mut self.memd_waiters) {
             // (the client may have gone meanwhile)
             if self.core.has_conn(key) {
-                self.answer(rq, &msg, None);
+                self.answer(rq, &msg, ep);
                 self.core.resume(key);
+            } else if let Some(h) = ep {
+                sys::handle_close(h);
             }
         }
         self.memd_figures = None;
@@ -258,12 +286,12 @@ impl Procd {
         Some(cur)
     }
 
-    /// The text of a file, built in a buffer that is grown with `try_reserve` and never aborts: `None` when the heap cannot hold it (the caller
+    /// The text of a file, built in a buffer that is grown with a fallible call and never aborts: `None` when the heap cannot hold it (the caller
     /// answers NO_MEMORY, and the connection lives).
-    fn render(&self, node: Node) -> Option<Vec<u8>> {
+    fn render(&self, node: Node) -> Option<FVec<u8>> {
         use core::fmt::Write;
         let mut out = Out {
-            v: Vec::new(),
+            v: FVec::new(),
             ok: true,
         };
         let done = (|| -> core::fmt::Result {
@@ -294,8 +322,10 @@ impl Procd {
                             out.v
                                 .try_reserve(e.args.len() + 1)
                                 .map_err(|_| core::fmt::Error)?;
-                            out.v.extend_from_slice(&e.args);
-                            out.v.push(0);
+                            out.v
+                                .try_extend_from_slice(&e.args)
+                                .map_err(|_| core::fmt::Error)?;
+                            out.v.try_push(0).map_err(|_| core::fmt::Error)?;
                         }
                     }
                 }
@@ -402,7 +432,7 @@ impl Procd {
                 let mut n = 0;
                 if let Some(from) = proto::procfs::static_from(&names, cookie) {
                     for name in &names[from..] {
-                        match file::push_entry(&mut out, page_bytes, false, false, name) {
+                        match file::push_entry(&mut out, page_bytes, false, false, 0, name) {
                             Err(_) => return None,
                             Ok(false) => break,
                             Ok(true) => n += 1,
@@ -421,6 +451,19 @@ impl Procd {
     }
 
     fn send(&mut self, rq: Req, txid: u32, st: i32, a: u64, payload: &[u8]) {
+        self.send_with(rq, txid, st, a, payload, None)
+    }
+
+    /// `send`, with a handle for the client (a File): closed here if the reply cannot be made.
+    fn send_with(
+        &mut self,
+        rq: Req,
+        txid: u32,
+        st: i32,
+        a: u64,
+        payload: &[u8],
+        handle: Option<u64>,
+    ) {
         match (file::Reply {
             txid,
             status: st,
@@ -430,16 +473,165 @@ impl Procd {
         .encode()
         {
             Ok(b) => {
-                if self.core.reply(rq, b, None) == Sent::Closed {
-                    while self.core.pop_closed().is_some() {}
+                if self.core.reply(rq, b, handle) == Sent::Closed {
+                    while let Some(c) = self.core.pop_closed() {
+                        self.closed(c);
+                    }
                 }
             }
             // (out of memory for a reply: a short NO_MEMORY, a header alone, and the connection lives)
             Err(file::FrameError::NoMemory) if !payload.is_empty() => {
+                close_handle(handle);
                 self.send(rq, txid, rt::abi::status::Status::NoMemory.code(), 0, &[])
             }
-            Err(_) => self.core.close_conn(rq.key),
+            Err(_) => {
+                close_handle(handle);
+                self.core.close_conn(rq.key)
+            }
         }
+    }
+
+    /// The last holder of snapshot `id`'s VMO has gone: the server's handle goes, and the charge to the opener's account returns.
+    fn snapshot_released(&mut self, id: u64) {
+        let Some(s) = self.snaps.remove(&id) else {
+            return;
+        };
+        self.closing.forget(id);
+        sys::handle_close(s.vmo);
+        self.core.release_held(s.account, s.charged);
+    }
+
+    /// A charge is refused for the account's `held_bytes`: the renderings whose connection has closed and whose last holder has gone, but whose report has not been taken yet
+    /// (the memory worker settles it a little after the close), are given back first, as `Core::admit` ends the closed connections of a full account before it refuses. The
+    /// list is of the closed connections' renderings only (`svc::Closing`): each is looked at once per refusal by the count the kernel keeps (`outside`), and no live
+    /// rendering is looked at, however many there are.
+    fn release_unheld(&mut self) {
+        // (the connections ended in this batch of events are handed over at its end: take them now, so that the renderings of a client that closed one and asked for another are noted)
+        while let Some(c) = self.core.pop_closed() {
+            self.closed(c);
+        }
+        let snaps = &self.snaps;
+        let ids = self.closing.take_unheld(|id| {
+            snaps.get(&id).is_some_and(|s| {
+                let mut buf = [0u8; rt::abi::info::VmoInfo::BYTES];
+                sys::object_get_info(s.vmo, rt::abi::info::VMO, &mut buf).status == 0
+                    && rt::abi::info::VmoInfo::from_bytes(&buf).outside == 0
+            })
+        });
+        for &id in ids.iter() {
+            self.snapshot_released(id);
+        }
+    }
+
+    /// The rendering of `target`, made once for a connection `account` opens: written into a VMO, charged to `account`, and given as a File of it with READ, INSPECT and TRANSFER, from which the
+    /// client makes its read-only stream in its own job (STR17). The File is made at open, so it is counted from its making: the level of NO_HOLDERS is down before the reply, and a reader can never
+    /// meet a freed rendering. The length, the File and the rendering's id. A shortage (heap, the account's `held_bytes`, the machine) is a plain failure with nothing left behind.
+    fn snapshot(&mut self, target: Node, account: AccountId) -> Result<(u64, u64, u64), i32> {
+        let nomem = rt::abi::status::Status::NoMemory.code();
+        let Some(text) = self.render(target) else {
+            return Err(nomem);
+        };
+        let len = text.len();
+        // (a VMO has at least a page, and the account pays for the pages the file takes and for the File that lends them: the one object of this server's job besides the VMO's)
+        let bytes = len.div_ceil(PAGE).max(1) * PAGE + FILE_OBJECT_BYTES;
+        let charged = u32::try_from(bytes).map_err(|_| nomem)?;
+        self.snaps.reserve(1).map_err(|_| nomem)?;
+        let mut charge = self.core.accounts().charge_held(account, charged);
+        if matches!(charge, Err(svc::Refuse::Quota)) {
+            self.release_unheld();
+            charge = self.core.accounts().charge_held(account, charged);
+        }
+        match charge {
+            Ok(()) => {}
+            Err(svc::Refuse::Quota) => return Err(status::QUOTA),
+            Err(svc::Refuse::NoMemory) => return Err(nomem),
+            Err(_) => return Err(status::BAD_REQUEST),
+        }
+        match self.make_snapshot(&text) {
+            Ok((vmo, stream)) => {
+                let id = self.next_snap;
+                self.next_snap += 1;
+                // (room was made above: this cannot refuse)
+                self.snaps
+                    .insert_reserved(
+                        id,
+                        Snap {
+                            vmo,
+                            charged,
+                            account,
+                        },
+                    )
+                    .reserved();
+                // (bound last: the level of NO_HOLDERS is down while the File lives, from its making, and the report comes once, when its last holder leaves)
+                let b = sys::port_bind_flags(
+                    self.core.port(),
+                    vmo,
+                    signals::NO_HOLDERS,
+                    SNAP_KEY | id,
+                    rt::abi::port_flags::ONESHOT,
+                );
+                if b.status != 0 {
+                    self.snaps.remove(&id);
+                    sys::handle_close(stream);
+                    sys::handle_close(vmo);
+                    self.core.release_held(account, charged);
+                    return Err(b.status);
+                }
+                Ok((len as u64, stream, id))
+            }
+            Err(st) => {
+                self.core.release_held(account, charged);
+                Err(st)
+            }
+        }
+    }
+
+    /// A VMO holding `text` with its length as the content size, and a File of it that reads: the VMO's maker handle and the File (READ, INSPECT, TRANSFER). The VMO is made at the text's own
+    /// length (STR18: its content size is that length from its creation, and the pages after the text's last byte are zeros), so nothing sets a size; an empty rendering is one page of its
+    /// own, whose content size is cut to 0.
+    fn make_snapshot(&mut self, text: &[u8]) -> Result<(u64, u64), i32> {
+        use rt::abi::rights::Rights;
+        let made =
+            sys::vmo_create_bytes(if text.is_empty() { PAGE } else { text.len() } as u64, 0, 0);
+        if made.status != 0 {
+            return Err(made.status);
+        }
+        let vmo = made.a1 as u64;
+        let fail = |st: i32| {
+            sys::handle_close(vmo);
+            Err(st)
+        };
+        if text.is_empty() {
+            let c = sys::vmo_set_content_size(vmo, 0);
+            if c.status != 0 {
+                return fail(c.status);
+            }
+        } else {
+            let w = sys::vmo_write(vmo, 0, text.as_ptr(), text.len());
+            if w.status != 0 {
+                return fail(w.status);
+            }
+        }
+        // (STR15: a size claims nothing: the snapshot is claimed by an object of its own, which has WAIT, and the level NO_HOLDERS is on its handle; it takes the plain handle's place)
+        let m = sys::vmo_create_maker(vmo, 0);
+        if m.status != 0 {
+            return fail(m.status);
+        }
+        sys::handle_close(vmo);
+        let vmo = m.a1 as u64;
+        let fail = |st: i32| {
+            sys::handle_close(vmo);
+            Err(st)
+        };
+        let file = sys::file_create(
+            vmo,
+            u64::from(Rights::READ.0 | Rights::INSPECT.0 | Rights::TRANSFER.0),
+            0,
+        );
+        if file.status != 0 {
+            return fail(file.status);
+        }
+        Ok((vmo, file.a1 as u64))
     }
 
     /// Admit an entry for `pid` with the process handle `h`: a pid already known, a heap without room for it and a handle the port cannot
@@ -534,6 +726,10 @@ impl Service for Procd {
     fn other_event(&mut self, key: u64, observed: u32) {
         if key == CTL_KEY && observed & signals::READABLE != 0 {
             self.control();
+        } else if key & (7 << 61) == SNAP_KEY {
+            if observed & signals::NO_HOLDERS != 0 {
+                self.snapshot_released(key & !SNAP_KEY);
+            }
         } else if key & ENTRY_KEY == ENTRY_KEY && observed & signals::TERMINATED != 0 {
             // (the process ended: counted out of `running` once, and no longer watched, or the level would report it again. A packet
             // taken in the same wait as a `D` and an `A` of the same pid names the new entry: its process is asked)
@@ -551,22 +747,23 @@ impl Service for Procd {
         let key = rq.key;
         // take what the shell has told us first: a program may ask before the port reported the shell's message
         self.control();
-        // (these requests carry no handle: one that does is refused at once)
-        if handles.is_empty() && self.reads_meminfo(key, msg) {
+        // (an open carries the new connection's end: one that carries more than one handle is refused by `answer`)
+        if handles.len() <= 1 && self.reads_meminfo(key, msg) {
             // (the copy of the request and a node of the map are asked for before the request is parked; a heap without them answers it now,
             // as it does when memd is not there)
             let copy = service::try_copy(msg).filter(|_| {
                 svc::tree_ask(
                     &mut service::HeapRoom,
-                    8 + core::mem::size_of::<Vec<u8>>(),
+                    8 + core::mem::size_of::<(Req, FVec<u8>, Option<u64>)>(),
                     self.memd_waiters.len(),
                 )
             });
             if let Some(copy) = copy {
                 if self.ask_memd() {
                     self.core.park(key);
-                    // (one entry per parked connection, and `closed` drops the entry of one that leaves while it waits)
-                    self.memd_waiters.insert(key, (rq, copy));
+                    // (one entry per parked connection, and `closed` drops the entry of one that leaves while it waits, and closes the end it carried)
+                    self.memd_waiters
+                        .insert(key, (rq, copy, handles.first().copied()));
                     return;
                 }
             }
@@ -585,7 +782,18 @@ impl Service for Procd {
     }
 
     fn closed(&mut self, conn: Conn) {
-        self.memd_waiters.remove(&conn.key);
+        if conn.snap != 0 {
+            self.closing.note(conn.snap);
+        }
+        if let Some((_, _, Some(ep))) = self.memd_waiters.remove(&conn.key) {
+            sys::handle_close(ep);
+        }
+    }
+}
+
+fn close_handle(h: Option<u64>) {
+    if let Some(h) = h {
+        sys::handle_close(h);
     }
 }
 
@@ -621,7 +829,7 @@ impl Procd {
         let is_dir = node.is_dir();
         let denied = rt::abi::status::Status::AccessDenied.code();
         let need = |r: u32| rights & r == r;
-        if req.op != op::CLONE && op::is_directory_op(req.op) != is_dir {
+        if req.op != op::CLONE && req.op != op::ACCOUNT && op::is_directory_op(req.op) != is_dir {
             close_ep(ep);
             let st = if is_dir {
                 status::IS_DIRECTORY
@@ -666,6 +874,28 @@ impl Procd {
                     .core
                     .account_of(key)
                     .expect("a live connection has an account");
+                let refused = |e: svc::Refuse| match e {
+                    svc::Refuse::NoMemory => rt::abi::status::Status::NoMemory.code(),
+                    svc::Refuse::Quota => status::QUOTA,
+                    _ => status::BAD_REQUEST,
+                };
+                // (the connection limit first: nothing is rendered for an open that will be refused)
+                if let Err(e) = self.core.admit(account) {
+                    sys::handle_close(ep);
+                    return self.send(rq, txid, refused(e), 0, &[]);
+                }
+                // a file is rendered now, once, for the connection (a directory, and a connection that may not read, have no text)
+                let (size, stream, snap) = if !target.is_dir() && req.rights & pr::READ != 0 {
+                    match self.snapshot(target, account) {
+                        Ok((size, stream, snap)) => (size, Some(stream), snap),
+                        Err(st) => {
+                            sys::handle_close(ep);
+                            return self.send(rq, txid, st, 0, &[]);
+                        }
+                    }
+                } else {
+                    (0, None, 0)
+                };
                 match self.core.try_add_conn(
                     ep,
                     account,
@@ -673,6 +903,8 @@ impl Procd {
                         node: target,
                         rights: req.rights,
                         key: 0,
+                        size,
+                        snap,
                     },
                 ) {
                     Ok(k) => {
@@ -681,16 +913,91 @@ impl Procd {
                         }
                     }
                     Err(e) => {
+                        // (the File goes with the reply that is not sent: its last holder leaving frees the rendering)
+                        close_handle(stream);
                         sys::handle_close(ep);
-                        let st = match e {
-                            svc::Refuse::NoMemory => rt::abi::status::Status::NoMemory.code(),
-                            svc::Refuse::Quota => status::QUOTA,
-                            _ => status::BAD_REQUEST,
-                        };
-                        return self.send(rq, txid, st, 0, &[]);
+                        return self.send(rq, txid, refused(e), 0, &[]);
                     }
                 }
-                self.send(rq, txid, 0, if target.is_dir() { 2 } else { 1 }, &[]);
+                self.send_with(
+                    rq,
+                    txid,
+                    0,
+                    if target.is_dir() { 2 } else { 1 },
+                    &[],
+                    stream,
+                );
+            }
+            op::ACCOUNT => {
+                // The root of a new account (R-SPEC section 3), on a directory: `a` is the connection limit (low 32 bits) and the in-flight limit (high 32), `b` the bytes
+                // held for the account's clients (`held_bytes`: what the renderings it opened are charged to), the payload the file-bytes limit (kept for the chain's checks:
+                // no file data is held here). Its rights may not exceed this connection's.
+                let Some(ep) = ep else {
+                    return self.send(rq, txid, status::BAD_REQUEST, 0, &[]);
+                };
+                if !is_dir {
+                    sys::handle_close(ep);
+                    return self.send(rq, txid, status::NOT_DIRECTORY, 0, &[]);
+                }
+                if req.rights & !rights != 0 {
+                    sys::handle_close(ep);
+                    return self.send(rq, txid, denied, 0, &[]);
+                }
+                let (Ok(held_bytes), Some(file_bytes)) = (
+                    u32::try_from(req.b),
+                    file::account_file_bytes(req.payload).and_then(Limits::file_bytes_from_wire),
+                ) else {
+                    sys::handle_close(ep);
+                    return self.send(rq, txid, status::BAD_REQUEST, 0, &[]);
+                };
+                let limits = Limits {
+                    conns: req.a as u32,
+                    held_bytes,
+                    inflight: (req.a >> 32) as u32,
+                    stream_bytes: u64::MAX,
+                    file_bytes,
+                };
+                let parent = self
+                    .core
+                    .account_of(key)
+                    .expect("a live connection has an account");
+                let st = |e: svc::Refuse| match e {
+                    svc::Refuse::NoMemory => rt::abi::status::Status::NoMemory.code(),
+                    svc::Refuse::Quota => status::QUOTA,
+                    // looser than the connection's own account allows
+                    _ => status::BAD_REQUEST,
+                };
+                let account = match self.core.open_account(parent, limits) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        sys::handle_close(ep);
+                        return self.send(rq, txid, st(e), 0, &[]);
+                    }
+                };
+                match self.core.try_add_conn(
+                    ep,
+                    account,
+                    Conn {
+                        node,
+                        rights: req.rights,
+                        key: 0,
+                        size: 0,
+                        snap: 0,
+                    },
+                ) {
+                    Ok(k) => {
+                        if let Some(c) = self.core.conn_mut(k) {
+                            c.key = k;
+                        }
+                        self.send(rq, txid, 0, 2, &[]);
+                    }
+                    Err(e) => {
+                        // (an account with no connection is no account)
+                        self.core.reap_account(account);
+                        sys::handle_close(ep);
+                        self.send(rq, txid, st(e), 0, &[]);
+                    }
+                }
             }
             op::READDIR => {
                 if !need(pr::ENUMERATE) {
@@ -714,13 +1021,11 @@ impl Procd {
                 let Some(t) = target else {
                     return self.send(rq, txid, status::NOT_FOUND, 0, &[]);
                 };
-                let size = if t.is_dir() {
-                    0
+                // (a file's size is the rendering its connection was opened on, and a stat by path renders nothing and says 0, as Linux's `/proc` does)
+                let size = if req.op == op::FSTAT && !t.is_dir() {
+                    self.core.conn(key).map_or(0, |c| c.size)
                 } else {
-                    let Some(text) = self.render(t) else {
-                        return self.no_memory(rq, txid);
-                    };
-                    text.len() as u64
+                    0
                 };
                 let info = file::StatInfo {
                     kind: if t.is_dir() { 2 } else { 1 },
@@ -729,29 +1034,25 @@ impl Procd {
                     mode: if t.is_dir() { 0o555 } else { 0o444 },
                     uid: file::ABSENT,
                     gid: file::ABSENT,
+                    // (this server's nodes carry no id: a client names them by path)
+                    ino: 0,
+                    dev: 0,
                 };
-                self.send(rq, txid, 0, 0, &info.to_bytes());
+                // (the size travels in the reply's `a`)
+                self.send(rq, txid, 0, size, &info.to_bytes());
             }
-            op::GETSIZE => {
-                let Some(text) = self.render(node) else {
-                    return self.no_memory(rq, txid);
-                };
-                self.send(rq, txid, 0, text.len() as u64, &[]);
-            }
-            op::READ => {
+            op::READ | op::GETSIZE => {
+                // (the text is read, and its size asked, through the stream the open gave: S4-SPEC section 7)
                 if !need(pr::READ) {
                     return self.send(rq, txid, denied, 0, &[]);
                 }
-                let len = req.b as usize;
-                if len > file::MAX_IO {
-                    return self.send(rq, txid, status::BAD_REQUEST, 0, &[]);
-                }
-                let Some(data) = self.render(node) else {
-                    return self.no_memory(rq, txid);
-                };
-                let from = (req.a as usize).min(data.len());
-                let to = from.saturating_add(len).min(data.len());
-                self.send(rq, txid, 0, (to - from) as u64, &data[from..to]);
+                self.send(
+                    rq,
+                    txid,
+                    rt::abi::status::Status::NotSupported.code(),
+                    0,
+                    &[],
+                );
             }
             _ => {
                 // writes, size changes, renames, unlinks: this tree is read-only
@@ -762,19 +1063,18 @@ impl Procd {
     }
 }
 
-/// A buffer that formatting writes into: it grows with `try_reserve`, and a refusal is a failed write (`ok` false), not an abort.
+/// A buffer that formatting writes into: it grows with `try_extend_from_slice`, and a refusal is a failed write (`ok` false), not an abort.
 struct Out {
-    v: Vec<u8>,
+    v: FVec<u8>,
     ok: bool,
 }
 
 impl core::fmt::Write for Out {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        if self.v.try_reserve(s.len()).is_err() {
+        if self.v.try_extend_from_slice(s.as_bytes()).is_err() {
             self.ok = false;
             return Err(core::fmt::Error);
         }
-        self.v.extend_from_slice(s.as_bytes());
         Ok(())
     }
 }
@@ -810,6 +1110,9 @@ pub fn app_main() -> i32 {
             .map(|ch| Backend::new(ch, 1, 256).or_abort("the memd backend")),
         memd_figures: None,
         memd_waiters: BTreeMap::new(),
+        snaps: FMap::new(),
+        closing: svc::Closing::new(),
+        next_snap: 1,
         ctl,
         entries: BTreeMap::new(),
         running: 0,
@@ -822,6 +1125,8 @@ pub fn app_main() -> i32 {
             node: Node::Root,
             rights: pr::READ | pr::ENUMERATE,
             key: 0,
+            size: 0,
+            snap: 0,
         },
     ) else {
         return 5;

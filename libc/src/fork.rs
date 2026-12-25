@@ -4,12 +4,12 @@
 //! 1. refuses (`ENOSYS`) a process with a second thread (SCHED-SMP-SPEC 5.9: a snapshot cannot say what another thread was in the middle of), runs
 //!    the `pthread_atfork` prepare handlers (last registered first);
 //! 2. makes everything that allocates *before* the child's memory is copied: the child process (`process_create`, in the parent's own job, so the
-//!    parent's limits bound it: COW2), the list of regions (`process_map_info`), the shared description page of the open files (`fd::fork_prepare`:
-//!    a descriptor's offset is shared by parent and child as POSIX says), and, for every anonymous private VMO the library made (the pieces table of
+//!    parent's limits bound it: COW2), the list of regions (`process_map_info`), the file lock owners held still (`fd::fork_prepare`), and, for every
+//!    anonymous private VMO the library made (the pieces table of
 //!    `mapcore`, OD220), a SNAPSHOT child of it that will be the child's own (so the child's table holds handles to the child's own VMOs);
 //! 3. `process_clone_handles`: the child's handles are the parent's, at the same values (OD235 (5));
 //! 4. every region of the parent but the system library's is made the child's at the same address: a piece of the C library's table by its kind
-//!    (anonymous private: the child's own VMO, mapped with `process_map`; shared, anonymous or of a file, and the description page: `SHARE`; a
+//!    (anonymous private: the child's own VMO, mapped with `process_map`; shared, anonymous or of a file: `SHARE`; a
 //!    hole: `SHARE`), any other region (the image, the heap's chunks and large runs, the stacks) with `process_clone_region`: `SNAPSHOT` when it can be written
 //!    and `SHARE` when it cannot (a read-only region is the same memory for both for good, and costs nobody a copy);
 //!    a mapping of a LARGE VMO (large pages, T318) has no snapshot: a shared one (`MAP_SHARED`) is cloned `SHARE` as any, a private one fails the
@@ -26,7 +26,7 @@
 //! the pieces table is pointed at the child's own VMOs, the child handlers run, and the registers of the call are restored with 0 as the result.
 //!
 //! **What is shared and what is not.** Handles are the same objects (a pipe or a connection to a file server is one for both; file requests are
-//! `channel_call`s that pick their own replies, `rt::fs`, `spawn.rs`), open files share their offsets (`fd.rs`), `MAP_SHARED` mappings are the same
+//! `channel_call`s that pick their own replies, `rt::fs`, `spawn.rs`), open files share their offsets (a file's stream is the same object in both, `fd.rs`), `MAP_SHARED` mappings are the same
 //! pages. Everything else is copied at the moment of the call: memory, the signal handlers and mask (pending signals and alarms are not), the
 //! environment, the buffers of standard I/O. **Sockets** (`socket()`) are not inherited: their state is a connection to the network stack with
 //! buffers of the library's own, which cannot be in two processes, so a child has no socket descriptors (`EBADF`) and its network connection is
@@ -347,7 +347,7 @@ unsafe fn build(
 
     // ---- the plan: everything that allocates ----
     // (the list of regions is taken last: an allocation can make the heap map a new chunk or run, which the child would lack)
-    crate::fd::fork_prepare()?;
+    crate::fd::fork_prepare();
     let aborted = |e: c_int| -> c_int {
         crate::fd::fork_abort();
         e
@@ -365,10 +365,6 @@ unsafe fn build(
         let new = child_vmo(vmo, any).map_err(aborted)?;
         made.push((vmo, new));
     }
-    // the bases of the chunks of shared descriptions, sorted (made now: a chunk made later is not in the regions)
-    let Some(chunks) = crate::fd::description_chunks() else {
-        return Err(aborted(12));
-    };
     let mut table: Vec<(u64, u64)> = Vec::new();
     if table.try_reserve_exact(made.len()).is_err() {
         return Err(aborted(12));
@@ -400,9 +396,7 @@ unsafe fn build(
     }
     for g in &regs {
         let share = |why: u64| sys::process_clone_region(me, child, g.base, why);
-        let r = if mapcore::fork::is_chunk(&chunks, g.base, &mut ()) {
-            share(clone_mode::SHARE)
-        } else if let Some(p) = find(g.base) {
+        let r = if let Some(p) = find(g.base) {
             match p.kind {
                 mapcore::Kind::Anon { shared: true }
                 | mapcore::Kind::File { shared: true }
@@ -432,6 +426,7 @@ unsafe fn build(
     if r.status != 0 {
         return Err(aborted(mem_errno(r.status)));
     }
+    crate::fd::fork_release();
     Ok(pid)
 }
 

@@ -146,7 +146,9 @@ fn build<M: PhysMem, X: Machine>(
     // (the topics that read the memory locks' state, the VMO store and the ledger, after the others)
     match checked(h, topic, c, &mut w)? {
         Target::Done => {}
-        Target::Vmo(id) => vmo(id, c, &mut w)?,
+        Target::Vmo(id, obj) => vmo(id, obj, c, &mut w)?,
+        Target::File(id, flags) => file(id, flags, c, &mut w)?,
+        Target::Stream(st) => stream(st, c, &mut w)?,
         Target::Job(id) => job(id, c, &mut w)?,
     }
     Ok(w.len())
@@ -166,13 +168,15 @@ fn checked<M: PhysMem, X: Machine>(
             let fits = matches!(
                 (topic, &*obj),
                 (info::HANDLE_BASIC, _)
-                    | (info::VMO, KObj::Vmo(_))
+                    | (info::VMO, KObj::Vmo(..))
+                    | (info::FILE, KObj::File(..))
                     | (info::PROCESS, KObj::Process(_))
                     | (info::THREAD, KObj::Thread(_))
                     | (info::JOB, KObj::Job(_))
                     | (info::TIMER, KObj::Timer(_))
                     | (info::CHANNEL, KObj::Channel(_))
                     | (info::READ_REQUEST, KObj::ReadRequest(_))
+                    | (info::STREAM, KObj::Stream(_))
             );
             (fits, obj.kind_code())
         })?;
@@ -233,7 +237,9 @@ fn checked<M: PhysMem, X: Machine>(
                 w.push(rq.node.key().1);
                 Ok(Target::Done)
             }
-            KObj::Vmo(id) => Ok(Target::Vmo(*id)),
+            KObj::Vmo(id, f) => Ok(Target::Vmo(*id, *f)),
+            KObj::File(id, f) => Ok(Target::File(*id, *f)),
+            KObj::Stream(st) => Ok(Target::Stream(*st)),
             KObj::Job(j) => Ok(Target::Job(j.id)),
             // (not reached: `kind_fits` above)
             _ => Err(Status::WrongType),
@@ -244,27 +250,116 @@ fn checked<M: PhysMem, X: Machine>(
 /// What `build` found the handle names: a record already written, or the object whose record needs the memory locks' state.
 enum Target {
     Done,
-    Vmo(VmoRef),
+    /// A VMO and the object's flags (`vmo_obj`: SERVER marks the file's maker's own object).
+    Vmo(VmoRef, u8),
+    /// A File: the VMO and the object's flags (`file_obj`).
+    File(VmoRef, u8),
+    Stream(ipc::StreamObj),
     Job(JobId),
+}
+
+/// What the VMO is (STR21, `abi::info::vmo_info_flags`): each bit one field of its record, read in the section the topic already takes; the bits 32 to 39 are DSC4's seals.
+/// `obj` is the handle's object flags (the MAKER bit is the handle's, not the VMO's).
+#[inline(never)]
+fn vmo_flags(vmos: &kcore::aspace::Vmos, id: u64, obj: u8) -> u64 {
+    use abi::info::vmo_info_flags as f;
+    let flag = |on: bool, bit: u64| if on { bit } else { 0 };
+    let kind = vmos.kind(id);
+    flag(vmos.is_resizable(id), f::RESIZABLE)
+        | flag(vmos.is_reserve(id), f::RESERVE)
+        | flag(vmos.is_large(id), f::LARGE)
+        | flag(vmos.is_pager(id), f::PAGER)
+        | flag(vmos.is_writer_pays(id), f::WRITER_PAYS)
+        | flag(vmos.granter_of(id).is_some(), f::GRANT_LIMITED)
+        | flag(vmos.is_read_only(id), f::READ_ONLY)
+        | flag(vmos.is_child(id), f::CHILD)
+        | flag(kind == Some(kcore::aspace::VmoKind::Device), f::PHYSICAL)
+        | flag(kind == Some(kcore::aspace::VmoKind::Dma), f::DMA)
+        | flag(obj & ipc::vmo_obj::SERVER != 0, f::MAKER)
 }
 
 /// The VMO topic (`abi::info::VmoInfo`): what the store keeps of VMO `id` (each a field of its record: no walk).
 #[inline(never)]
 fn vmo<M: PhysMem, X: Machine>(
     id: VmoRef,
+    obj: u8,
     c: &mut InfoCtx<'_, M, X>,
     w: &mut Words<'_>,
 ) -> Result<(), Status> {
     let vmos = c.mem.fam(id).vmos;
     let pages = vmos.pages(id.id).ok_or(Status::BadHandle)?;
-    let flag = |on: bool, bit: u64| if on { bit } else { 0 };
     w.push(pages.saturating_mul(4096));
-    w.push(
-        flag(vmos.is_resizable(id.id), abi::vmo_flags::RESIZABLE)
-            | flag(vmos.is_reserve(id.id), abi::vmo_flags::RESERVE)
-            | flag(vmos.is_large(id.id), abi::vmo_flags::LARGE),
-    );
+    w.push(vmo_flags(vmos, id.id, obj));
     w.push(vmos.committed_pages(id.id).unwrap_or(0));
+    // (STR18: every VMO has a content size and a time of change)
+    let (content, modified) = vmos
+        .file_content(id.id)
+        .unwrap_or((pages.saturating_mul(4096), 0));
+    w.push(content);
+    w.push(modified);
+    // (STR7: the holders outside the file's maker, exact as of the close that ended the last one: the counts change in that close's own section)
+    let (outside, exec_out, write_out) = vmos.file_counts(id.id).unwrap_or((0, 0, 0));
+    w.push(u64::from(outside));
+    w.push(u64::from(exec_out));
+    w.push(u64::from(write_out));
+    // (STR18, item 10: the limit of the VMO's growth, where a pager allows it: what memfsd read by revoking at `TOP`)
+    w.push(vmos.file_limit(id.id).unwrap_or(u64::MAX));
+    Ok(())
+}
+
+/// The FILE topic (`abi::info::FileInfo`, STR20): the object's flags, and what the store keeps of the file (each a field of its record: no walk). The content size is the file's end as a read request and a mapping see it
+/// (`Vmos::file_content`).
+#[inline(never)]
+fn file<M: PhysMem, X: Machine>(
+    id: VmoRef,
+    flags: u8,
+    c: &mut InfoCtx<'_, M, X>,
+    w: &mut Words<'_>,
+) -> Result<(), Status> {
+    let vmos = c.mem.fam(id).vmos;
+    let (content, modified) = vmos.file_content(id.id).ok_or(Status::BadHandle)?;
+    // (STR21: PAGER is the chain's, so a private copy of a file a user pager supplies says so too)
+    w.push(
+        if flags & ipc::file_obj::COPY != 0 {
+            info::file_flags::COPY
+        } else {
+            0
+        } | if vmos.pager_in_chain(id.id) {
+            info::file_flags::PAGER
+        } else {
+            0
+        },
+    );
+    w.push(content);
+    w.push(modified);
+    let (outside, exec_out, write_out) = vmos.file_counts(id.id).unwrap_or((0, 0, 0));
+    w.push(u64::from(outside));
+    w.push(u64::from(exec_out));
+    w.push(u64::from(write_out));
+    Ok(())
+}
+
+/// The STREAM topic (`abi::info::StreamInfo`): the stream's flags and seek offset and its VMO's content size, read in one section of the VMO's family, and which side it is on (STR20).
+#[inline(never)]
+fn stream<M: PhysMem, X: Machine>(
+    st: ipc::StreamObj,
+    c: &mut InfoCtx<'_, M, X>,
+    w: &mut Words<'_>,
+) -> Result<(), Status> {
+    let (flags, seek, content) = c
+        .mem
+        .fam(st.vmo)
+        .vmos
+        .stream_view(st.vmo.id, st.key)
+        .ok_or(Status::BadHandle)?;
+    w.push(u64::from(flags));
+    w.push(seek);
+    w.push(content);
+    w.push(if st.file {
+        info::stream_side::FILE
+    } else {
+        info::stream_side::VMO
+    });
     Ok(())
 }
 
@@ -507,7 +602,7 @@ fn name_target<X: Machine>(
     let (entry, (nameable, seen)) =
         ipc::resolve_with(objs, handles, h, None, Rights::NONE, |obj| {
             let seen = match obj {
-                KObj::Vmo(id) => Seen::Vmo(*id),
+                KObj::Vmo(id, _) => Seen::Vmo(*id),
                 KObj::Thread(t) => Seen::Thread(t.tid.filter(|_| !t.terminated && !t.gone)),
                 KObj::Process(p) => Seen::Process(p.pid),
                 _ => Seen::Other,

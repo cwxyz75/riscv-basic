@@ -156,14 +156,19 @@ impl W {
         let (id, src) = {
             let mut acc = self.fams.access(&mut self.mm, &mut self.jobs);
             let f = acc.fresh().unwrap();
-            let id = f.vmos.create_pager_in(
-                f.jobs,
-                pages,
-                job,
-                (pref.0, Some(pref.1)),
-                key,
-                f.vmos.host_uids(1),
-            );
+            // (STR22: a file VMO whose content is `pages` pages)
+            let id = f
+                .vmos
+                .create_pager_file_in(
+                    f.jobs,
+                    job,
+                    (pref.0, Some(pref.1)),
+                    key,
+                    (pages * 4096, 1),
+                    f.vmos.host_uids(1),
+                    0,
+                )
+                .unwrap();
             let f = acc.fresh().unwrap();
             let src = f
                 .vmos
@@ -183,7 +188,7 @@ impl W {
         };
         self.srcs.push(src);
         let (vh, sh) = (
-            self.handle(id.id, Rights::PAGER_VMO),
+            self.handle(id.id, Rights::PAGER_FILE),
             self.handle(src, Rights::VMO),
         );
         (id.id, vh, sh)
@@ -222,7 +227,15 @@ impl W {
         };
         proc_call(
             nr::PROCESS_MAP,
-            [ph, vh, va, 0, pages * 4096, perms],
+            // (STR21: a pager's VMO is mapped by a caller that asks to wait for the pager)
+            [
+                ph,
+                vh,
+                va,
+                0,
+                pages * 4096,
+                perms | abi::map_flags::MAY_WAIT,
+            ],
             &mut c,
         )
         .expect("handled")
@@ -367,15 +380,19 @@ fn aging_and_dropping_reach_every_mapping_of_a_page_including_a_private_childs()
             mem: &mut w.fams.access(&mut w.mm, &mut w.jobs),
             machine: &mut w.tlb,
         };
-        proc_call(
-            nr::VMO_CREATE_CHILD,
-            [vh, 0, 64 * 4096, 0, abi::child_flags::PRIVATE, 0],
-            &mut c,
+        // (STR20: a private copy is of a File over the pager's VMO)
+        let file = ksys::stream::create_file_in(
+            &mut c.objs,
+            (&c.procs.get(&1).unwrap().handles, JobId::ROOT),
+            c.mem,
+            &[vh, u64::from(Rights::SAME.0), 0, 0, 0, 0],
         )
-        .expect("handled")
-        .expect("a private child")
-        .0
-        .unwrap()
+        .expect("a File");
+        proc_call(nr::FILE_COPY, [file.0, 0, 64 * 4096, 0, 0, 0], &mut c)
+            .expect("handled")
+            .expect("a private child")
+            .0
+            .unwrap()
     };
     w.map(1, vh, VA, 64);
     w.map(2, vh, VA, 64);

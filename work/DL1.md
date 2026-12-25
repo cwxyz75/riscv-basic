@@ -1,14 +1,14 @@
 ---
 id: DL1
 kind: slice
-title: "The dynamic loader in libos.so: PT_INTERP, the loader-service channel, DT_NEEDED, GNU hash and symbol versions, relocations, RELRO sealing, init and fini arrays, libsys preloaded, the ABI-note rule"
+title: "The dynamic loader in libos.so: PT_INTERP, the loader-service channel, DT_NEEDED, GNU hash and symbol versions, relocations, RELRO made read-only, init and fini arrays, libsys preloaded, the ABI-note rule"
 area: libc
 horizon: long
 complexity: H
 change_risk: H
 epic: dynlink
 blocked_by: [DL4, DL5, DL6]
-refs: [DL0, DL4, DL5, DL6, OD423, OD128, OD141, KERNEL-V1-SPEC, USER-VIEW-SPEC, AC1b, MM8, MM9, S11-MMAP]
+refs: [DL0, DL4, DL5, DL6, OD423, OD128, OD141, KERNEL-V1-SPEC, USER-VIEW-SPEC, AC1b, MM8, MM9, S11-MMAP, OD454]
 ---
 
 **History.** This item was "a dynamic loader and a dynamically linked C library (follow-on, after the freeze)", blocked by FZ1 (OD141).
@@ -36,21 +36,22 @@ know about) is DL9.
 1. **Starting a dynamic program.**
    - The spawner (`rt::spawn`, the launcher, the shell) reads the program's `PT_INTERP`, which names `libos.so`.
    - It maps **`libos.so`**, a static PIE, shared exactly as DL4 maps any image, and starts the process at libos's entry.
-   - It passes the **program's executable VMO** and the **loader-service channel** as two new startup roles (`ProgramImage`, `LoaderService`).
+   - It passes the **program's File with EXECUTE** (STR20; in early boot, the boot-image VMO) and the **loader-service channel** as two new startup roles (`ProgramImage`, `LoaderService`).
    - A static program starts as today.
 2. **libos's entry:**
    1. relocates itself (RELR, before any relocated data is touched);
    2. sets up its own TLS and TCB (DL5);
-   3. maps the program from `ProgramImage` (DL4's plan);
+   3. maps the program from `ProgramImage` (DL4's plan), with `MAY_WAIT` (STR21), as every image the loader maps: a File is refused without it. The wait is this process's own. **Take a File or a VMO**, by STR20's helper for the length: early boot hands out the boot-image VMO;
    4. loads the `DT_NEEDED` closure through the loader service;
    5. lays out static TLS;
    6. relocates every module;
-   7. **seals every RELRO** (`vmo_seal`, then maps read-only);
+   7. **makes every RELRO read-only for good** (OD446): unmaps it, maps it again from a duplicate narrowed to READ and MAP, and closes the writable handle, before any other code runs. The segments that are
+      relocated are ordinary VMOs the loader fills from the file, as in DL4, never private copies of it;
    8. runs `DT_INIT_ARRAY` in dependency order;
    9. calls the program's entry with the startup state.
    - **`fini_array` runs at `exit`.**
 3. **The loader service.** A channel protocol (`proto::ldsvc`):
-   - `Load(name) -> executable VMO handle`, or NOT_FOUND;
+   - `Load(name) -> a File with EXECUTE` (in early boot, the boot-image VMO with an offset and a length), or NOT_FOUND;
    - `Clone() -> new channel`, so a process can pass one on.
    - The spawner chooses the service, so **a child loads exactly what its launcher allows**, and a sandbox needs no `/lib`.
    - Implementations:
@@ -62,7 +63,7 @@ know about) is DL9.
    - Symbols are looked up through **`DT_GNU_HASH`** (build with `--hash-style=gnu`), in breadth-first load order (the ELF rule): the executable, then its `DT_NEEDED` in order.
    - **Symbol versions** (`DT_VERSYM`, `DT_VERNEED`, `DT_VERDEF`): a reference to `name@LIBOS_1` binds only to that version. A missing version is a load failure naming the symbol and the version: this is the ABI check for dynamic programs (step 6).
    - **Relocations:** `R_RISCV_RELATIVE` (RELR and RELA), `R_RISCV_64`, `R_RISCV_JUMP_SLOT`, `R_RISCV_GLOB_DAT`, and the TLS ones (`TLS_DTPMOD64`, `TLS_DTPREL64`, `TLS_TPREL64`).
-   - All are resolved at load (`-z now`, no lazy binding), so every GOT and PLT page is in RELRO and sealed.
+   - All are resolved at load (`-z now`, no lazy binding), so every GOT and PLT page is in RELRO and read-only by the time the program runs.
    - An unknown relocation type is a load failure.
 5. **libsys.so** becomes a preloaded module the loader knows by its `a2` base, with its symbols in the lookup. `rt::library`'s hand table goes.
    - libsys's symbols carry no versions: the additive `symbols-v1.txt` list remains its contract.
@@ -85,7 +86,7 @@ know about) is DL9.
   - `a_dynamic_program_with_two_libraries_runs`;
   - `a_missing_library_ends_the_load_with_its_name`;
   - `a_program_loads_only_what_its_loader_service_serves`: a sandboxed launch whose service refuses a library;
-  - `relro_is_sealed_after_load`.
+  - `relro_cannot_be_made_writable_after_load`: a store faults, `process_protect` is ACCESS_DENIED, and no handle in the process's table can write it.
 - **Docs:** the startup roles in `proto::startup`; `proto::ldsvc`; the libos ABI document (DL6) gets the loader's contract.
 - **Fable review.**
 

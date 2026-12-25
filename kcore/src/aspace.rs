@@ -20,6 +20,11 @@ use crate::vmofam::Sec;
 use crate::Mm;
 use falloc::Reserved;
 
+mod file;
+mod payer;
+pub use file::{FileAt, FileRec, Hold, Look, Put, StreamRemoved};
+pub use payer::REPAY_PAGES;
+
 /// Pages in a large page (a level-1 leaf of Sv39) and the block of a LARGE VMO (T318, KERNEL-V1-SPEC 4.3 as amended 2026-12-01).
 pub const BLOCK_PAGES: u64 = 512;
 /// Bytes in a large page.
@@ -108,6 +113,9 @@ pub enum FaultError {
     /// a kernel copy and a call on the VMO wait for the walk's end, lending the walker their priority, and are made again (OD284). Also the access to a page of a
     /// range a REPLACE holds (NR6): the need is the REPLACE's operation (`PagerNeed::space_op`), and the thread waits for its end the same way.
     Fenced,
+    /// The page is at or past the end of the last page that holds content of a pager's VMO (STR3): a touch there fails at once, and the pager is asked for
+    /// nothing. A fault is an exception of kind PAGER; a kernel copy answers INVALID_ARGS.
+    PastEnd,
 }
 
 /// A VMO named by what a holder keeps: its `id` (the place: the family's tag and the slot in it, which VID2 reuses) and its `uid` (never reused: CNT1,
@@ -135,7 +143,7 @@ pub struct PagerNeed {
     pub vmo: VmoRef,
     pub page: u64,
     /// The run of pages the call that posted it needs from `page` on, 1 or more (NR1: a `vmo_write`, `vmo_commit` or `vmo_read` over absent pages asks the pager
-    /// for the whole run in one request, as far as the call's range goes; the wait is for `page`, the first). 1 for a fault, a fence, a look and a swap's need.
+    /// for the whole run in one request, as far as the call's range goes; the wait is for `page`, the first). 1 for a fault, a fence and a look, and for a swap's need but a supply's (T389: the run the supply has left, which the swap area reads ahead).
     pub pages: u32,
 }
 
@@ -271,6 +279,8 @@ pub struct FaultPlan {
     aged: bool,
     /// The region is a grow-down one (`Region::growsdown`): a page of its RESERVE VMO that is not committed is committed, a batch at a time, by the fault.
     grows: bool,
+    /// The region was made through a File (`Shape::viewed`, STR7): a touch past the end of the file it shows is a fault (`found_past_end`, STR24).
+    viewed: bool,
 }
 
 // (by hand, not derived: the derived `fmt` builds arrays of every field's name and value, over KT13's 1 KiB frame in an unoptimised build)
@@ -359,7 +369,7 @@ pub struct FutexMap {
 }
 
 /// A region as `process_map_info` reports it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct RegionInfo {
     pub start: u64,
     pub pages: u64,
@@ -373,6 +383,23 @@ pub struct RegionInfo {
     pub grows: bool,
     /// The mapping has been writable at some time (DL3: a clone of it keeps the fact, and a job under the code-creation policy cannot raise it to execute).
     pub written: bool,
+    /// The mapping was made from a File of its VMO (STR7): a clone of it that shares the VMO is counted as outside the file's maker too.
+    pub viewed: bool,
+}
+
+impl core::fmt::Debug for RegionInfo {
+    // (by hand: the derive's frame with the STR7 word met KT13's 1,024 bytes)
+    #[inline(never)]
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut d = f.debug_struct("RegionInfo");
+        d.field("start", &self.start).field("pages", &self.pages);
+        d.field("vmo", &self.vmo).field("koid", &self.koid);
+        d.field("vmo_page", &self.vmo_page);
+        d.field("perms", &self.perms)
+            .field("max_perms", &self.max_perms);
+        d.field("flags", &(self.grows, self.written, self.viewed));
+        d.finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -517,6 +544,12 @@ pub enum VmoError {
     ReadOnly,
     /// A decommit of a pager's VMO kept pages that are dirty or in transit (T317); the clean ones went: BAD_STATE.
     Unclean,
+    /// The VMO has no content size (a stream is made over a VMO that has one), or is not one that can have one (a pager's, a DMA, a LARGE VMO): STR1.
+    NotFile,
+    /// A stream write needs the file's pager to allow growth past its limit (STR2): the range is in the call's `FileAt` (`FileAt::grant_need`), and the call waits for the pager.
+    NeedGrant,
+    /// The VMO already names a pager for its growth (`pager_attach_grants`), or names another one than the caller (STR2).
+    Granted,
 }
 
 /// What a walk through a family found.
@@ -747,6 +780,10 @@ pub struct PlanAt {
     rs: Resume,
     shape: u64,
     pages: alloc::vec::Vec<Planned>,
+    /// The write goes through a File (STR4): it may dirty a page of a pager's VMO only if the page is dirty already or granted (checked in the section that applies it).
+    trap: bool,
+    /// The job whose write this is, as an index plus one (0: none, STR5): it pays for the pages of a pager's VMO that the write makes dirty or makes, and nobody does when there is none.
+    actor: u32,
 }
 
 impl PlanAt {
@@ -755,6 +792,8 @@ impl PlanAt {
         rs: Resume::NEW,
         shape: 0,
         pages: alloc::vec::Vec::new(),
+        trap: false,
+        actor: 0,
     };
 
     /// A plan done in one hold with its apply: the callers that cannot end their section (the host tests' and the kernel's own).
@@ -763,7 +802,24 @@ impl PlanAt {
             rs: Resume::one_hold(),
             shape: 0,
             pages: alloc::vec::Vec::new(),
+            trap: false,
+            actor: 0,
         }
+    }
+
+    /// The write is made by a process of `job` (STR5): it pays for the pages of a pager's VMO that it dirties or makes (the first writer of a page pays, a second pays nothing).
+    pub fn set_actor(&mut self, job: JobId) {
+        self.actor = job.index().saturating_add(1);
+    }
+
+    /// The job that makes the write, if the caller said (`set_actor`).
+    fn actor(&self) -> Option<JobId> {
+        self.actor.checked_sub(1).map(JobId::from_index)
+    }
+
+    /// The write goes through a File of the VMO (STR4): a page of a pager's VMO must be granted for it to go dirty. A write through the server's own object is not trapped.
+    pub fn set_trap(&mut self, trap: bool) {
+        self.trap = trap;
     }
 
     /// The times the plan has begun again (a shape that moved).
@@ -948,8 +1004,19 @@ fn note_writable_gone(
 /// A VMO's parent: the node it inherits unwritten pages from, and where its page 0 sits in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Link {
-    id: u64,
+    /// The parent's id: never 0 (an id's low bits are its slot + 1), so that `Option<Link>` has a niche and a VMO's slot keeps its size (KT13; held by the size assertion on `Vmo` below the region's).
+    id: core::num::NonZeroU64,
     offset: u64,
+}
+
+impl Link {
+    /// The link to node `id`, page 0 of this node at `offset` in it. `None` for id 0, which no node has (an id's low bits are its slot + 1).
+    fn new(id: u64, offset: u64) -> Option<Link> {
+        Some(Link {
+            id: core::num::NonZeroU64::new(id)?,
+            offset,
+        })
+    }
 }
 
 /// A VMO borrowed for change (`Vmos::vmo_in`): it derefs to the record, and when it is dropped it bumps the family's shape counter (`SlotTable::shape`) if the
@@ -994,6 +1061,23 @@ impl Drop for VmoMut<'_> {
         if self.v.committed.take_changed() {
             *self.shape = self.shape.saturating_add(1);
         }
+    }
+}
+
+/// Whether a VMO has had a parent, and whether it was made as a child (`Vmo::had_parent`): never goes back to `Root`, and `Child` is never changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lineage {
+    /// Never had one.
+    Root,
+    /// Has had one, and was not made as a child: the source of a SNAPSHOT hangs under the hidden node, and a hidden node under its source's old parent.
+    Hung,
+    /// Made by `vmo_create_child`, `file_copy` or a clone of a region.
+    Child,
+}
+
+impl Lineage {
+    fn any(self) -> bool {
+        self != Lineage::Root
     }
 }
 
@@ -1093,22 +1177,43 @@ pub struct RangeStep {
     pub err: Option<VmoError>,
 }
 
-/// `Vmo::restore`: a shrink under way's size and `inherit` to go back to, packed in two words (`pages` `u64::MAX` for none: no VMO has that many pages),
-/// not an `Option` of a pair (three words), so that a VMO's slot keeps its size with the walker beside it (KT13, OMM2: the slot is built in a frame of its
-/// own, `SlotTable::push_vacant`, which must stay under the stack-frame bound).
+/// A count of leaves or pages of one VMO, below 2^32 (a VMO has at most 2^26 pages): four bytes instead of eight, so that the VMO's slot, which the table builds in a
+/// frame of its own (KT13), stays the size it was when STR18 gave every VMO a content size.
+#[derive(Clone, Copy, Default)]
+struct Cnt(u32);
+
+impl Cnt {
+    fn new(n: u64) -> Cnt {
+        // (a count past the field is not reached: a VMO has at most 2^26 pages; saturating, so that the worst a bug could do is a wrong charge, which the ledger's audit shows)
+        Cnt(u32::try_from(n).unwrap_or(u32::MAX))
+    }
+    fn get(self) -> u64 {
+        u64::from(self.0)
+    }
+    fn take(&mut self) -> u64 {
+        u64::from(core::mem::take(&mut self.0))
+    }
+}
+
+/// `Vmo::restore`: a shrink under way's size and `inherit` to go back to, packed in two 32-bit words (`pages` `u32::MAX` for none: a VMO has at most `abi::user::TOP / 4096`,
+/// 2^26, pages, so both fit), not an `Option` of a pair, so that a VMO's slot keeps its size with the walker and the file record beside it (KT13, OMM2, STR1: the slot is built
+/// in a frame of its own, `SlotTable::push_vacant`, which must stay under the stack-frame bound).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Restore(u64, u64);
+struct Restore(u32, u32);
 
 impl Restore {
-    const NONE: Restore = Restore(u64::MAX, 0);
+    const NONE: Restore = Restore(u32::MAX, 0);
 
     fn of(pages: u64, inherit: u64) -> Restore {
-        debug_assert!(pages != u64::MAX, "a VMO of u64::MAX pages");
-        Restore(pages, inherit)
+        debug_assert!(pages < u64::from(u32::MAX), "a VMO of 2^32 pages");
+        Restore(
+            u32::try_from(pages).unwrap_or(u32::MAX.saturating_sub(1)),
+            u32::try_from(inherit).unwrap_or(u32::MAX.saturating_sub(1)),
+        )
     }
 
     fn get(self) -> Option<(u64, u64)> {
-        (self.0 != u64::MAX).then_some((self.0, self.1))
+        (self.0 != u32::MAX).then_some((u64::from(self.0), u64::from(self.1)))
     }
 
     fn take(&mut self) -> Option<(u64, u64)> {
@@ -1131,6 +1236,11 @@ struct Holder {
     walk: u8,
     /// A chunked decommit, shrink or drop is under way.
     range: bool,
+    /// The range call is the kernel's reclaim of clean pages (STR4): the grants of the pages it takes stay (the server's promise is about the page, not its frame).
+    reclaim: bool,
+    /// Pages a step of the range call took out of a pager's VMO whose charge was a writer's (STR5): they were credited to that writer as they went (`Vmo::unpay`), and the step's
+    /// credit to the VMO's own job is that many fewer (`credit_tracked`). At most `RANGE_STEP` a step; 0 between steps.
+    elsewhere: u8,
 }
 
 impl Holder {
@@ -1140,6 +1250,8 @@ impl Holder {
         tid: 0,
         walk: 0,
         range: false,
+        reclaim: false,
+        elsewhere: 0,
     };
 
     /// Is something holding the VMO off (a call that would race it waits)?
@@ -1176,12 +1288,12 @@ struct Vmo {
     charge: u64,
     /// The index leaves charged to the job ahead of any page (`KernelBytes`, `LEAF_BYTES` each): at least this many are charged however many the index holds
     /// (`Vmo::leaves_charged`), so that creating a page of a node whose pages are all paid for never needs a charge of its own.
-    leaf_floor: u64,
+    leaf_floor: Cnt,
     /// A SNAPSHOT child not yet attached: the index leaves already charged for the hidden node its attach will make (the attach cannot fail).
-    hidden_floor_paid: u64,
+    hidden_floor_paid: Cnt,
     /// The same child's charge for the frames the hidden node will hold: the frames of the source it takes over (a hidden node is charged one page for each frame it
     /// holds, `Vmo::charge`, since a frame can outlive every page that was charged for it once the children that saw it have written their own).
-    hidden_frames_paid: u64,
+    hidden_frames_paid: Cnt,
     /// Holders of the VMO: its creator (the object a handle names, or the kernel for its own) and every region that maps it (L15). The VMO is
     /// freed when the last is gone.
     refs: u32,
@@ -1202,13 +1314,15 @@ struct Vmo {
     inherit: u64,
     /// Made by a SNAPSHOT: holds the source's pages for the source and the child, has no handle and is never mapped or written.
     hidden: bool,
-    /// The VMO has had a parent (it may hold translations of the shared zero frame even after a merge made it a root).
-    had_parent: bool,
+    /// The VMO has had a parent (it may hold translations of the shared zero frame even after a merge made it a root), and whether it was made as a child (STR21, the VMO topic's CHILD). One byte, as the slot has no room for a second (KT13).
+    had_parent: Lineage,
     /// Made by `pager_create_vmo` (MM9): the pager, the key its requests carry and the pager's object (OMM1: a wait finds the pager's lock by it, with
     /// no table from number to object). A page nobody has supplied is not zero: it is asked for. Packed (`PagerTag`): the record keeps its size (KT13).
     pager: Option<PagerTag>,
-    /// Some node above this one has a pager (VID4, OD418 (2)): set when the link is made (`child_attach`: the source's pager, or the source's own bit), and never changes (a
-    /// SNAPSHOT is refused over a pager's chain, and a merge takes out a node that has none), so `pager_in_chain` is one read, not a climb.
+    /// Some node above this one has a pager (VID4, OD418 (2); STR23): set when the link is made, and never changes, so `pager_in_chain` is one read, not a climb. **A node takes its
+    /// parent's pager and its parent's own bit**: a PRIVATE child (`child_attach`: the source's pager, or the source's own bit), a SNAPSHOT's child (the source has no pager, a SNAPSHOT
+    /// of a pager's own VMO being refused, so the source's own bit), and **the hidden node a SNAPSHOT puts over its source** (`place_hidden`: it takes the source's place under the
+    /// source's parent, so the source's bit). A merge takes out a node whose bit is its child's already. `audit_families` holds every node's bit to its parent's.
     pager_above: bool,
     /// The regions that map this VMO (T207 ML1): (the address space's owner id, the region's base) to what the region maps. Kept by `AddressSpace`
     /// under its own lock and the VMO store's, so a holder of either sees its side stable. `refs` counts one reference for each entry.
@@ -1261,7 +1375,41 @@ struct Vmo {
     /// is the empty name, which every VMO starts with: a name is a heap cell of its own (32 bytes) made by the first `set_name`, so that a VMO's slot, which a family
     /// of one VMO holds in a chunk of its own and which the table builds in a frame of its own (KT13), stays the size it was.
     name: Option<crate::fbox::FBox<crate::name::DisplayName>>,
+    /// A file VMO's content size, its time of change and its append hold (STR1, `file.rs`): made the first time a content size is set; `None` is a VMO with none, which
+    /// behaves as before. A heap cell the VMO's record pays for (`job::VMO_RECORD_BYTES`), so the slot keeps its size.
+    file: Option<crate::fbox::FBox<FileRec>>,
+    /// The VMO's **content size** in bytes (STR18, U1): every VMO has one from its creation, the byte count it was made with (not rounded), at most `pages * PAGE_SIZE` (ST1). Changes only in a
+    /// section of the family that also holds the bytes it covers (`move_content`, `cut_content`).
+    content: u64,
+    /// When the content last changed, on the monotonic clock in nanoseconds (the creation time at first, for a VMO made with a time: `create_born`, `child_born`, a FILE pager's; 0 until the first change for the kinds made
+    /// without one: LARGE, DMA, physical, a hidden node).
+    modified_ns: u64,
+    /// Bumped at every change of `content` (wrapping): a call's cursor over a gap is for one value of it, so a shrink and a regrowth to the same size between two sections throws the cursor away
+    /// (`FileAt::gap_for`). A `u32`, where the ticket said a `u64` (the slot's size, KT13): a stale cursor matches only after exactly 2^32 changes of the content between two sections of one call, which
+    /// the call's own budget (a gap is cleared in sections of at most `RANGE_STEP` pages) makes unreachable in practice.
+    content_gen: u32,
+    /// What kind of file this VMO is, bits of one byte (the slot keeps its size, KT13). A pager's own VMO (`pager`) is a file VMO (STR22): the size is `TOP`, the end of content bounds faults and
+    /// supplies (`file_end`, ST6), and `vmo_set_size` is refused. `FB_FILED` (STR24): **a File has been made from this VMO** (`file_create`): set once, by `Vmos::file_mark` in the call that counts the File, and
+    /// cleared by nothing, not by the File's end, so a VMO a File was ever made from is a file's VMO for the rest of its life, with or without a maker. It says the content size bounds what a File shows (`file_end`,
+    /// `found_past_end`) and that a cut of the content size drops the pages past it (`set_content_size_step`). `FB_NOTED`: the one test of a climb's hop (`hop_entry`): the node has a pager or is a file's VMO
+    /// (a pager's node, or `FB_FILED`), kept with both (`create_pager_in`, `file_mark`) so that a fault on memory that is no file's pays the one test the climb already made for a pager, and no other: the first
+    /// such node on the way is the one a page nobody has is asked of and the one the end of a file is judged by.
+    fbits: u8,
+    /// The file VMO whose `outside` counts this VMO (STR7, T390): a PRIVATE child made from a File of it (`Vmos::child_outside`), from its attach until its last reference goes, and a
+    /// SNAPSHOT of a counted VMO (`child_attach`: it shows the file's pages through the hidden node the SNAPSHOT put over the copy). The copy **names** the file and does not find it
+    /// through its parent, which a SNAPSHOT makes a hidden node with no file record. The file cannot go while the copy is there (the chain of links holds a reference on each node
+    /// above it, and a merge keeps the link to the file), so its id is never another VMO's. `None`: not counted. Its niche keeps the slot's size.
+    out_file: Option<core::num::NonZeroU64>,
+    /// With `out_file`: the handle the copy was made from had EXECUTE, so the file's `exec_out` counts it too (it can run the file's bytes through a mapping of it, which is no view's region).
+    out_exec: bool,
 }
+
+/// `Vmo::fbits`: a File has been made from the VMO (STR24).
+const FB_FILED: u8 = 1;
+/// `Vmo::fbits`: the VMO has a pager or a File has been made from it: the climb notes the first such node.
+const FB_NOTED: u8 = 2;
+/// A private copy of a File (`file_copy`), or a SNAPSHOT of one (STR24): a node whose mappings were made through a File, whether or not the copy is counted in its file (a copy of a copy is not).
+const FB_COPY: u8 = 4;
 
 /// `Vmo::walk`: the source of a `pager_supply` under way (T305 B): its pages are holes between the supply's phases, which run in two families'
 /// sections with the family's lock let go between them, so a `commit` is refused (`Busy`) until `supply_end`; and since T335 slice C the walk that
@@ -1310,7 +1458,10 @@ impl CopyWindow {
         n: 0,
         page: [0; SHALLOW_COPY_PAGES as usize],
         frame: 0,
-        link: Link { id: 0, offset: 0 },
+        link: Link {
+            id: core::num::NonZeroU64::MIN,
+            offset: 0,
+        },
     };
 }
 
@@ -1326,8 +1477,151 @@ impl Vmo {
     }
 
     /// The index leaves charged to the job now: what the index holds, and never fewer than the floor paid at the call that made the node.
+    /// A shrink that stopped short goes back to `(pages, inherit)`; the pages its steps already took (`progress`, the cursor, is past the new size) read as zeros, so the content is
+    /// cut where they began (STR1). A frame of its own (KT13).
+    #[inline(never)]
+    fn roll_back_shrink(&mut self, progress: u64) {
+        let Some((pages, inherit)) = self.restore.take() else {
+            return;
+        };
+        if progress > self.pages {
+            self.cut_content();
+        }
+        self.pages = pages;
+        self.set_inherit(inherit);
+    }
+
+    /// STR16: the pages of `at .. to` (at most a leaf's width) that `mask` names (bit `i` is page `at + i`) were just written back: the pager holds them whole now. Moves the watermark, and marks
+    /// the pages it does not reach (`Vmos::writeback_done`). A frame of its own (KT13).
+    #[inline(never)]
+    fn pager_holds_more(&mut self, at: u64, to: u64, mask: u64) {
+        let last = self.file_end();
+        let keep = self.keep();
+        let held = self.file.as_deref().map_or(0, |f| f.held);
+        // (a page cut or zeroed in part while it was in transit keeps the mark it got then: the pager's copy is whole only up to its `z`, and is no rise over it)
+        let whole = |m: &PageMap, p: u64| {
+            p.checked_sub(at)
+                .is_some_and(|i| i < 64 && mask >> i & 1 != 0 && m.mark(p).is_none())
+                || m.held_whole(p)
+        };
+        let mut p = held / PAGE_SIZE;
+        // (the page at the watermark was cut or zeroed in part while it was in transit: the pager holds its bytes below its `z` (the frame was whole there when it was copied), and the
+        // watermark rises that far, no further)
+        if p >= at
+            && p < to
+            && p < last
+            && p.checked_sub(at)
+                .is_some_and(|i| i < 64 && mask >> i & 1 != 0)
+        {
+            if let Some(z) = self
+                .committed
+                .mark(p)
+                .filter(|z| *z < crate::pagemap::Z_WHOLE)
+            {
+                if let Some(f) = self.file.as_deref_mut() {
+                    f.held = f
+                        .held
+                        .max(p.saturating_mul(PAGE_SIZE).saturating_add(u64::from(z)));
+                }
+            }
+        }
+        // (the page at the watermark is the pager's now, whole: the run begins there)
+        if p >= at && p < to && p < last && whole(&self.committed, p) {
+            while p < to && p < last && whole(&self.committed, p) {
+                self.committed.pass_whole(p, keep);
+                p = p.saturating_add(1);
+            }
+            if let Some(f) = self.file.as_deref_mut() {
+                f.held = f.held.max(p.saturating_mul(PAGE_SIZE));
+            }
+        }
+        // (every cleaned page the rise did not reach is an island: the pager holds it, and not what is below it)
+        let held = self.file.as_deref().map_or(0, |f| f.held);
+        let mut m = mask;
+        while m != 0 {
+            let page = at.saturating_add(u64::from(m.trailing_zeros()));
+            m &= m.saturating_sub(1);
+            if page < last
+                && page.saturating_mul(PAGE_SIZE) >= held
+                && self.committed.mark(page).is_none()
+            {
+                self.committed.set_mark(page, crate::pagemap::Z_WHOLE);
+            }
+        }
+    }
+
+    /// The page where the file ends: the first page that holds no content (STR3). A VMO with no `FileRec` ends where it does, at `pages`. A file VMO a pager made (`FILE`) has
+    /// the largest size, and a touch at or past this page is no page of the pager's. The one helper every comparison of a pager VMO's pages with its end goes through.
+    fn file_end(&self) -> u64 {
+        if self.has_pager() || self.fbits & FB_FILED != 0 {
+            self.content.div_ceil(PAGE_SIZE).min(self.pages)
+        } else {
+            self.pages
+        }
+    }
+
+    /// Is this a VMO a pager made (`pager_create_vmo`, STR22: every one is a file): the pager is asked for nothing at or past `file_end`, the size is the largest for the VMO's whole life, and a page
+    /// goes dirty only with a grant. The one test for "a pager's own VMO" (not one with a pager above it, `pager_above`).
+    fn has_pager(&self) -> bool {
+        self.pager.is_some()
+    }
+
+    /// STR16: is `page` of this file VMO a page **the kernel zero-fills**: the slot holds nothing (no frame, hole, swap slot or owed page) and the page starts at or above the watermark `held`, so
+    /// the pager holds none of its bytes? The pager is asked nothing for such a page and a supply of it is not taken. `false` for a VMO that is not a file a pager made. One comparison and the slot
+    /// the climb read.
+    fn zero_filled(&self, page: u64) -> bool {
+        let Some(f) = self.file.as_deref().filter(|_| self.has_pager()) else {
+            return false;
+        };
+        page.saturating_mul(PAGE_SIZE) >= f.held
+            && matches!(self.committed.entry(page), Entry::None)
+    }
+
+    /// The byte of `page` from which a supply of it is zeroed (STR16), and whether its frame is marked: the pager's `z` of an owed page, and the watermark's byte when the page holds it. 4096 for
+    /// a page the pager holds whole.
+    fn supply_zero_from(&self, page: u64) -> (u64, Option<u16>) {
+        let held = self.file.as_deref().map_or(0, |f| f.held);
+        let z = self.committed.owed(page);
+        let mut from = z.map_or(PAGE_SIZE, u64::from);
+        if page == held / PAGE_SIZE && !held.is_multiple_of(PAGE_SIZE) {
+            from = from.min(held % PAGE_SIZE);
+        }
+        (from, z)
+    }
+
+    /// Move the content size to `content` at time `now` (the one place the length of a file changes: a write that grows it, `vmo_set_content_size`, a cut). **A file VMO a pager made
+    /// answers a lookup by its content size** (`file_end`), so the change is counted by the family's shape like an entry put: a plan or a climb made before it is thrown away.
+    fn move_content(&mut self, content: u64, now: u64) {
+        // (STR24: the length of a file a File was made from is judged by lookups too)
+        let pager = self.has_pager() || self.fbits & FB_FILED != 0;
+        let old = self.content;
+        if let Some(f) = self.file.as_deref_mut() {
+            // (STR16: the bytes between the old end and the new, and those past a cut, are the kernel's zeros whatever the pager's copy shows: the watermark falls to the smaller of the two
+            // ends, in the section that moves the length, so no touch can see one without the other, ST1)
+            if content != old {
+                f.held = f.held.min(old.min(content));
+            }
+        }
+        self.content = content;
+        self.content_gen = self.content_gen.wrapping_add(1);
+        self.modified_ns = now;
+        if pager {
+            self.committed.note_changed();
+        }
+    }
+
+    /// The content size is cut to the VMO's size (STR1: a shrink that ran to its end).
+    #[inline(never)]
+    fn cut_content(&mut self) {
+        let size = self.pages.saturating_mul(PAGE_SIZE);
+        if self.content > size {
+            self.content = size;
+            self.content_gen = self.content_gen.wrapping_add(1);
+        }
+    }
+
     fn leaves_charged(&self) -> u64 {
-        (self.committed.leaf_count() as u64).max(self.leaf_floor)
+        (self.committed.leaf_count() as u64).max(self.leaf_floor.get())
     }
 
     /// The heap's bytes of this node's index that its job paid for ahead and no page has built yet (OD228): the leaves below its floor that it
@@ -1335,7 +1629,7 @@ impl Vmo {
     /// blocks: all of them while it holds no leaf, the spare chunk while it holds one (its second leaf takes it; OD229 review). A touch builds
     /// them with no charge, so the commit keeps the heap's frames for them (`Jobs::charge_heap_grant`).
     fn promised_bytes(&self) -> u64 {
-        self.promise_for(self.leaf_floor, self.committed.leaf_count() as u64)
+        self.promise_for(self.leaf_floor.get(), self.committed.leaf_count() as u64)
     }
 
     /// What `promised_bytes` would be with a floor of `floor` leaves and `held` leaves in the index (a shrink's, ahead: OD230).
@@ -1345,7 +1639,7 @@ impl Vmo {
         }
         let leaves = floor
             .saturating_sub(held)
-            .saturating_add(self.hidden_floor_paid);
+            .saturating_add(self.hidden_floor_paid.get());
         if leaves == 0 {
             return 0;
         }
@@ -1368,7 +1662,7 @@ impl Vmo {
         let leaves = new.div_ceil(crate::pagemap::CHUNK);
         let floor_for = |held: u64| {
             if self.tracked() {
-                self.leaf_floor.min(leaves.max(held))
+                self.leaf_floor.get().min(leaves.max(held))
             } else {
                 leaves
             }
@@ -1394,7 +1688,10 @@ impl Vmo {
     fn credit_tracked(&mut self, jobs: &mut dyn JobsAt, gave: u64) {
         let gave = gave.min(self.charge);
         self.charge = self.charge.saturating_sub(gave);
-        jobs.ledger().credit(self.job, Resource::Pages, gave);
+        // (STR5: the pages of a pager's VMO that a writer paid for were credited to the writer as they went; the charge counts them all, the VMO's own job gets back the rest)
+        let elsewhere = u64::from(core::mem::take(&mut self.holder.elsewhere)).min(gave);
+        jobs.ledger()
+            .credit(self.job, Resource::Pages, gave.saturating_sub(elsewhere));
     }
 
     /// Record `raw` (a frame, or `None` for a hole) at `page`. A new leaf is charged to the VMO's job first unless the floor already paid for it
@@ -1416,7 +1713,7 @@ impl Vmo {
         entry: Entry,
     ) -> Result<(), abi::status::Status> {
         let new_leaf = self.index_charged() && !self.committed.has_leaf(page);
-        let charge = new_leaf && self.committed.leaf_count() as u64 >= self.leaf_floor;
+        let charge = new_leaf && self.committed.leaf_count() as u64 >= self.leaf_floor.get();
         if charge {
             jobs.ledger()
                 .charge(self.job, Resource::KernelBytes, crate::pagemap::LEAF_BYTES)
@@ -1448,6 +1745,20 @@ impl Vmo {
         r
     }
 
+    /// `put` of frame `pfn` marked `PAGER_HAS` with `z` (STR16): a supply into an owed page. The slot is the page's already, so no leaf is made.
+    fn put_marked(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        page: u64,
+        pfn: Pfn,
+        z: u16,
+    ) -> Result<(), abi::status::Status> {
+        // (the owed slot has its leaf, charged when the page first came: nothing is charged or promised here)
+        debug_assert!(self.committed.has_leaf(page));
+        let _ = jobs;
+        self.committed.insert_marked(page, pfn, z)
+    }
+
     /// Credit the leaves a removal freed (`before` was `leaf_count()` ahead of it). Every removal from the index goes through a helper that does this
     /// (or credits by the difference itself): the charge is exactly `leaf_count() * LEAF_BYTES`.
     fn credit_leaves(&mut self, jobs: &mut dyn JobsAt, before: usize) {
@@ -1457,8 +1768,8 @@ impl Vmo {
         }
         // (the floor stays charged: only leaves above it go back)
         let freed = (before as u64)
-            .max(self.leaf_floor)
-            .saturating_sub((self.committed.leaf_count() as u64).max(self.leaf_floor));
+            .max(self.leaf_floor.get())
+            .saturating_sub((self.committed.leaf_count() as u64).max(self.leaf_floor.get()));
         if freed > 0 && self.index_charged() {
             jobs.ledger().credit(
                 self.job,
@@ -1474,7 +1785,7 @@ impl Vmo {
     /// frames for it are never needed twice.
     fn keep(&self) -> u64 {
         if self.index_charged() {
-            self.leaf_floor
+            self.leaf_floor.get()
         } else {
             0
         }
@@ -1483,7 +1794,9 @@ impl Vmo {
     /// Remove whatever the index holds at `page` (a frame or a hole).
     fn clear_page(&mut self, jobs: &mut dyn JobsAt, page: u64) -> Entry {
         let before = self.committed.leaf_count();
-        let e = self.committed.clear_keeping(page, self.keep());
+        let e = self
+            .committed
+            .clear_keeping(page, self.keep(), self.holder.reclaim);
         self.credit_leaves(jobs, before);
         e
     }
@@ -1550,11 +1863,97 @@ impl Vmo {
     fn clear_step(
         &mut self,
         jobs: &mut dyn JobsAt,
-        mut at: u64,
+        at: u64,
         end: u64,
         out: &mut [Pfn],
         keep_unclean: bool,
         pinned: Option<&dyn Fn(Pfn, u32) -> bool>,
+    ) -> (u64, usize, u64) {
+        let first = at;
+        let r = self.clear_span(jobs, at, end, out, keep_unclean, pinned);
+        // (STR4: a decommit or a cut takes the grants of the pages it covered, those of pages the VMO holds nothing for too)
+        if self.has_pager() && !self.holder.reclaim {
+            let (stop, _, _) = r;
+            let before = self.committed.leaf_count();
+            let keep = self.keep();
+            self.committed.revoke(first, stop, keep);
+            self.credit_leaves(jobs, before);
+        }
+        r
+    }
+
+    /// The part of `clear_step` that takes the entries. A frame of its own (KT13).
+    #[inline(never)]
+    fn clear_span(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        at: u64,
+        end: u64,
+        out: &mut [Pfn],
+        keep_unclean: bool,
+        pinned: Option<&dyn Fn(Pfn, u32) -> bool>,
+    ) -> (u64, usize, u64) {
+        let mut run = payer::DirtyRun::new();
+        let r = self.clear_span_run(jobs, (at, end), (out, keep_unclean, pinned), &mut run);
+        // (STR6: the count of the writers' pages the step took, once its credits are made)
+        run.settle(jobs.ledger());
+        r
+    }
+
+    /// STR16: a decommit or a reclaim of `page` of a file VMO a pager made, its payer and pin already dealt with: a marked clean frame (the pager holds its bytes above the watermark) leaves the page
+    /// **owed**, in place: the frame goes into `out[*n]` for the caller to free, the pager is asked for the page again and the kernel zeroes the supply from `z`; the leaf stays. `false`: not marked
+    /// (a page above the watermark with no mark, or one below it), the caller clears it. A frame of its own (KT13).
+    #[inline(never)]
+    fn leave_owed(&mut self, page: u64, out: &mut [Pfn], n: &mut usize) -> bool {
+        let Some(pfn) = self.committed.frame_to_owed(page, self.holder.reclaim) else {
+            return false;
+        };
+        if let Some(slot) = out.get_mut(*n) {
+            *slot = pfn;
+            *n = n.saturating_add(1);
+        }
+        true
+    }
+
+    /// STR16: is `page` of a file VMO a pager made an owed page (the pager holds it, and the kernel has no frame): a decommit or a reclaim passes it by.
+    fn owed_page(&self, page: u64) -> bool {
+        self.has_pager() && self.committed.owed(page).is_some()
+    }
+
+    /// `clear_span_run`'s clear of one page: a frame goes into `out[*n]`; a page out on swap goes with its slot, which goes back to its area (T324); the page was committed, so it is credited like
+    /// a frame that went, by the count this returns (1 for a swap slot, else 0). A frame of its own (KT13).
+    #[inline(never)]
+    fn clear_into(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        pg: u64,
+        out: &mut [Pfn],
+        n: &mut usize,
+    ) -> u64 {
+        match self.clear_page(jobs, pg) {
+            Entry::Frame(pfn) => {
+                if let Some(slot) = out.get_mut(*n) {
+                    *slot = pfn;
+                    *n = n.saturating_add(1);
+                }
+                0
+            }
+            Entry::Swap(slot) => {
+                jobs.machine().swap().free(slot);
+                1
+            }
+            _ => 0,
+        }
+    }
+
+    /// `clear_span`'s loop, the writers' pages it gives back gathered in `run`. A frame of its own (KT13).
+    #[inline(never)]
+    fn clear_span_run(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        (mut at, end): (u64, u64),
+        (out, keep_unclean, pinned): (&mut [Pfn], bool, Pinned<'_>),
+        run: &mut payer::DirtyRun,
     ) -> (u64, usize, u64) {
         let mut n = 0usize;
         let mut swaps = 0u64;
@@ -1579,6 +1978,11 @@ impl Vmo {
                 at = pg.saturating_add(1);
                 continue;
             }
+            // (STR16: a decommit or a reclaim of a page the pager holds leaves it owed, in place; an owed page has no frame to give back; a cut takes both whole)
+            if keep_unclean && self.owed_page(pg) {
+                at = pg.saturating_add(1);
+                continue;
+            }
             // (T323: nor a page whose frame is pinned: the pin is another's claim on the page where it is; it counts as used, so that the sweep does not
             // pick it again at once, only to have its mappings taken down for nothing)
             let own = self.end_swap_transit(pg);
@@ -1588,21 +1992,15 @@ impl Vmo {
                 at = pg.saturating_add(1);
                 continue;
             }
-            match self.clear_page(jobs, pg) {
-                Entry::Frame(pfn) => {
-                    if let Some(slot) = out.get_mut(n) {
-                        *slot = pfn;
-                        n = n.saturating_add(1);
-                    }
-                }
-                // (a page out on swap goes with its slot, which goes back to its area (T324); the page was committed, so it is credited like a frame that
-                // went, by the count this returns)
-                Entry::Swap(slot) => {
-                    jobs.machine().swap().free(slot);
-                    swaps = swaps.saturating_add(1);
-                }
-                _ => {}
+            // (STR5: a page a writer pays for is credited to the writer as it goes, before the leaf that holds the payer can be freed)
+            self.unpay(jobs, pg, run);
+            // (STR16: after the pin test and the payer, a marked clean frame of a file a pager made is given back and leaves the page owed, in place)
+            if keep_unclean && self.has_pager() && self.leave_owed(pg, out, &mut n) {
+                entries = entries.saturating_add(1);
+                at = pg.saturating_add(1);
+                continue;
             }
+            swaps = swaps.saturating_add(self.clear_into(jobs, pg, out, &mut n));
             entries = entries.saturating_add(1);
             at = pg.saturating_add(1);
         }
@@ -1639,6 +2037,9 @@ impl Vmo {
     }
 }
 
+/// What `Vmos::supply_out` writes in place of a frame for a source page that is out on swap (T389): no frame, nothing taken from the page.
+pub const NO_FRAME: Pfn = Pfn::MAX;
+
 /// One side of a `pager_supply`, as `Vmos::supply_side` reads it.
 #[derive(Clone, Copy, Debug)]
 pub struct SupplySide {
@@ -1651,12 +2052,12 @@ pub struct SupplySide {
     /// A plain VMO of its own: no pager, no parent, no children, not a hidden node.
     pub own: bool,
     pub pages: u64,
-    /// Every page of the range has a frame (false when the range is outside the VMO).
+    /// Every page of the range has a frame or is out on swap (false when the range is outside the VMO).
     pub committed: bool,
 }
 
 /// `supply_check` over its two sides, the refusals in the order a single store gives them: the pager's VMO gone or not a pager's, the source
-/// gone, either busy, the source not a plain VMO of its own, either range outside its VMO, a source page with no frame.
+/// gone, either busy, the source not a plain VMO of its own, either range outside its VMO, a source page with no frame that is not out on swap.
 pub fn supply_judge(
     d: Option<SupplySide>,
     dpage: u64,
@@ -1725,7 +2126,9 @@ pub struct MapRef {
 impl MapRef {
     const WRITABLE: u64 = 1 << 63;
     const EXECUTABLE: u64 = 1 << 62;
-    const FLAGS: u64 = Self::WRITABLE | Self::EXECUTABLE;
+    /// Made from a File (STR7): the file's `outside` counts this region.
+    const VIEWED: u64 = 1 << 61;
+    const FLAGS: u64 = Self::WRITABLE | Self::EXECUTABLE | Self::VIEWED;
 
     /// A window of `pages` pages from VMO page `vmo_page`, writable or not, and not executable (`with_exec` says it is).
     pub const fn new(pages: u64, vmo_page: u64, writable: bool) -> MapRef {
@@ -1756,6 +2159,20 @@ impl MapRef {
         }
     }
 
+    /// The same window, made from a File or not (STR7).
+    pub const fn with_view(self, viewed: bool) -> MapRef {
+        MapRef {
+            pages_and_write: (self.pages_and_write & !Self::VIEWED)
+                | if viewed { Self::VIEWED } else { 0 },
+            vmo_page: self.vmo_page,
+        }
+    }
+
+    /// Was the region made from a File of its VMO (STR7)?
+    pub const fn viewed(&self) -> bool {
+        self.pages_and_write & Self::VIEWED != 0
+    }
+
     /// How many pages of the VMO the region maps.
     #[inline(always)]
     pub const fn pages(&self) -> u64 {
@@ -1784,11 +2201,15 @@ impl MapRef {
     }
 
     fn set_pages(&mut self, pages: u64) {
-        *self = MapRef::new(pages, self.vmo_page, self.writable()).with_exec(self.executable());
+        *self = MapRef::new(pages, self.vmo_page, self.writable())
+            .with_exec(self.executable())
+            .with_view(self.viewed());
     }
 
     fn set_perms(&mut self, writable: bool, exec: bool) {
-        *self = MapRef::new(self.pages(), self.vmo_page, writable).with_exec(exec);
+        *self = MapRef::new(self.pages(), self.vmo_page, writable)
+            .with_exec(exec)
+            .with_view(self.viewed());
     }
 }
 
@@ -1826,18 +2247,38 @@ struct VmoSlot {
 const DIRTY_END: u32 = u32::MAX;
 
 impl VmoSlot {
+    /// An empty slot of generation `gen`, built in a frame of its own (KT13: the `Vmo` in it grew with STR18's content size, and the closure that places it
+    /// went over the frame limit with it).
+    #[inline(never)]
+    fn vacant(gen: u32) -> Self {
+        VmoSlot {
+            gen,
+            vmo: None,
+            dying: None,
+            dying_next: 0,
+            free_next: 0,
+            dirty_next: 0,
+            counted: (0, 0, 0),
+        }
+    }
+
     /// What the slot holds for the ledger, counted from scratch: as `Vmos::frames_held`, `Vmos::charged_pages` and `Vmos::promised_bytes` count
     /// each slot.
     fn count(&self) -> (u64, u64, u64) {
         let mut c = (0u64, 0u64, 0u64);
         if let Some(v) = self.vmo.as_ref() {
             if v.kind == VmoKind::Plain {
-                c = (v.committed.len() as u64, v.charge, 0);
+                // (an unattached SNAPSHOT child's `hidden_frames_paid` is in its job's usage from `child_prepare` on, so it is charged here too, T401)
+                c = (
+                    v.committed.len() as u64,
+                    v.charge.saturating_add(v.hidden_frames_paid.get()),
+                    0,
+                );
             }
             c.2 = v.promised_bytes();
         }
         // (a dying DMA VMO's frames are in `Vmos::dma`'s pages until `drain_dying` frees them, which the ledger counts apart: not here too)
-        if let Some(d) = self.dying.as_ref().filter(|d| !d.dma) {
+        if let Some(d) = self.dying.as_ref().filter(|d| !d.dma()) {
             c = (
                 c.0.saturating_add(d.committed.len() as u64),
                 c.1.saturating_add(d.charge),
@@ -1851,13 +2292,32 @@ impl VmoSlot {
 /// What is left of a VMO that is being given back in batches: its job (still held), its index and what it was charged.
 struct DyingVmo {
     job: JobId,
+    /// The index leaves paid ahead (`floor`, below 2^30: a VMO has at most 2^26 pages) with the two flags in its top bits (`DYING_CHARGED`, `DYING_DMA`): one word.
+    floor_flags: u32,
     committed: PageMap,
-    charged: bool,
-    /// The pages still charged for it (the frames' credits as they go, the rest when the last goes) and the index leaves paid ahead.
+    /// The pages still charged for it (the frames' credits as they go, the rest when the last goes).
     charge: u64,
-    leaf_floor: u64,
-    /// A DMA VMO's: its frames leave the DMA backstop (`Vmos::dma`'s pages) as they are freed, not before.
-    dma: bool,
+}
+
+/// A step's test of a frame that must stay (a pin's).
+type Pinned<'a> = Option<&'a dyn Fn(Pfn, u32) -> bool>;
+
+/// A dying VMO's index was charged to its job (`DyingVmo::floor_flags`).
+const DYING_CHARGED: u32 = 1 << 31;
+/// A dying VMO is a DMA VMO's: its frames leave the DMA backstop as they are freed, not before.
+const DYING_DMA: u32 = 1 << 30;
+
+impl DyingVmo {
+    /// The index leaves paid ahead.
+    fn leaf_floor(&self) -> u64 {
+        u64::from(self.floor_flags & !(DYING_CHARGED | DYING_DMA))
+    }
+    fn charged(&self) -> bool {
+        self.floor_flags & DYING_CHARGED != 0
+    }
+    fn dma(&self) -> bool {
+        self.floor_flags & DYING_DMA != 0
+    }
 }
 
 /// The slots of the VMOs, in fixed chunks. A VMO's slot is a third of a KiB, so a table of them in one `Vec` doubles to megabytes of contiguous
@@ -2062,15 +2522,7 @@ impl SlotTable {
         if let Some(chunk) = self.chunks.get_mut(at) {
             // (the slot is built by the closure, in its own frame, and written in place: KT13)
             let n = chunk.len().saturating_add(1);
-            chunk.resize_with(n, || VmoSlot {
-                gen,
-                vmo: None,
-                dying: None,
-                dying_next: 0,
-                free_next: 0,
-                dirty_next: 0,
-                counted: (0, 0, 0),
-            });
+            chunk.resize_with(n, || VmoSlot::vacant(gen));
             self.len = self.len.saturating_add(1);
         }
     }
@@ -2098,6 +2550,9 @@ impl core::ops::IndexMut<usize> for SlotTable {
 /// Set when a VMO is dying (`Vmos::drain_dying` has work): the drain's queue hint (OMM4: a call refused for room looks here before it helps the drain).
 pub static DRAIN_PENDING: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+
+/// What a write's apply fills: the frames it made (page, whether it was a hole) and the pages it took over.
+type Rooms = (alloc::vec::Vec<(u64, bool)>, alloc::vec::Vec<u64>);
 
 /// Dying VMOs ever made (`stash_dying`) and dying VMOs whose last page went back (`drain_dying`): counts that only grow (OMM4). A call refused for room while a
 /// drain is pending reads the first as its goal and helps the drain until the second reaches it (ranges that die after its refusal are not its to wait for).
@@ -2172,6 +2627,14 @@ pub struct Vmos {
     gone: alloc::vec::Vec<(u64, crate::object::ObjId)>,
     /// The pager VMOs this store holds now (what `reserve_pager_note` sizes `gone` for).
     pager_vmos: u32,
+    /// File VMOs that went from one outside holder to none (STR7, `Vmos::file_note`), each as (its id, its uid): the memory worker settles the level NO_HOLDERS of
+    /// the file's maker as it is when the note is taken (`take_holders`, STR15). At most one note per VMO (`FileRec::pending`). Its room is made with the VMO's file record (`reserve_file_note`: a hold's end never allocates), 16 bytes a file VMO.
+    released: alloc::vec::Vec<(u64, u64)>,
+    /// The file VMOs this store holds now (what `reserve_file_note` sizes `released` and `retired` for).
+    file_recs: u32,
+    /// The hold nodes (STR14) of file records that went with their VMO: the memory worker retires them after the family's section (`take_retired`; the epoch's retire may reclaim,
+    /// which must not happen under `VMO`). Its room is made with the file's record (`reserve_file_note`), 8 bytes a file VMO.
+    retired: alloc::vec::Vec<crate::sched::Tid>,
     /// The reclaim sweep's place (T321): the slot of the pager's VMO it is in and the page it goes on from. Per family: the sweep takes one family at a
     /// time (`vmofam::MemAccess::reclaimable`).
     /// (A slot index fits 32 bits: an id carries it in at most 32, `id_at`; kept narrow so the store's record stays within its size class, OD285 (12).)
@@ -2207,6 +2670,30 @@ pub struct StrangerKey {
     pub first: u64,
     pub pages: u64,
     pub job: JobId,
+    /// STR24: a mapping made through a File is passed over: one counted in the file (`MapRef::viewed`), and one of a private copy of a File or of a SNAPSHOT of one (the node's `out_file`, which `file_copy` and
+    /// `fork` set). The look is of a cut of a file's content size, which V4 does not hold off for what a File shows (a touch past the new end is the file's fault, the client having asked for a mapping that may
+    /// fail, `MAY_WAIT`), and only a mapping of the VMO itself, or of a child the server made of it, which nobody was handed as a File, binds it.
+    pub plain: bool,
+}
+
+impl StrangerKey {
+    /// Is mapping `m` of node `v`, owned by `o`, a stranger's that this look counts?
+    #[inline(never)]
+    fn is_stranger(
+        &self,
+        m: &MapRef,
+        (v, o): (&Vmo, u64),
+        win: (u64, u64),
+        job_of: &dyn Fn(u64) -> Option<JobId>,
+    ) -> bool {
+        self.counts(m, v, win) && job_of(o).is_some_and(|j| j != self.job)
+    }
+
+    /// Does mapping `m` of node `v` count for this look, with the window `lo .. hi` of the node?
+    #[inline(never)]
+    fn counts(&self, m: &MapRef, v: &Vmo, (lo, hi): (u64, u64)) -> bool {
+        m.shows(lo, hi) && !(self.plain && (m.viewed() || v.fbits & FB_COPY != 0))
+    }
 }
 
 /// Where a stranger check has got to: the subtree cursor, whether the node it stands on has had its entries looked at, and the entry the look is at in it.
@@ -3216,7 +3703,22 @@ impl Vmos {
         (charge, floor): (u64, u64),
     ) {
         let mut committed = self.take_index(slot_i);
-        jobs.ledger().credit(job, Resource::Pages, charge);
+        // (STR5: the pages a writer paid for go back to the writer, and the blocks that recorded them with their bytes; the VMO's own job gets back the rest)
+        let mut elsewhere = 0u64;
+        {
+            let l = jobs.ledger();
+            let mut run = payer::DirtyRun::new();
+            committed.drain_payers(
+                |who| {
+                    run.give(l, who);
+                    elsewhere = elsewhere.saturating_add(1);
+                },
+                |owner| payer::give_up_block(l, owner),
+            );
+            run.settle(l);
+        }
+        jobs.ledger()
+            .credit(job, Resource::Pages, charge.saturating_sub(elsewhere));
         // (the index: one charge per leaf it still holds, holes included, and never fewer than the floor)
         jobs.ledger().credit(
             job,
@@ -3333,6 +3835,7 @@ impl Vmos {
         m: MapRef,
         meter: Option<JobId>,
     ) -> Result<(), falloc::NoMemory> {
+        let mut note = false;
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
             let old = v.maps.insert_reserved(key, m)?;
             if let Some(old) = old {
@@ -3341,6 +3844,11 @@ impl Vmos {
             }
             v.exec_maps = v.exec_maps.saturating_add(u32::from(m.executable()));
             v.write_maps = v.write_maps.saturating_add(u32::from(m.writable()));
+            v.view_counts(old, Some(m));
+            note = old.is_some_and(|o| o.viewed());
+        }
+        if note {
+            self.file_note(id);
         }
         self.max_owner = self.max_owner.max(key.0);
         if self.stranger_looks.is_some() {
@@ -3350,14 +3858,44 @@ impl Vmos {
     }
 
     fn maps_remove(&mut self, id: u64, key: (u64, u64)) {
+        let mut viewed = false;
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
             if let Some(m) = v.maps.remove(&key) {
                 v.exec_maps = v.exec_maps.saturating_sub(u32::from(m.executable()));
                 v.write_maps = v.write_maps.saturating_sub(u32::from(m.writable()));
+                v.view_counts(Some(m), None);
+                viewed = m.viewed();
             }
             // (the room the list's vectors kept goes too: a VMO that was mapped many times holds what its regions pay for, T254)
             v.maps.trim();
         }
+        if viewed {
+            // (STR7: the count of the file's holders fell, in this section: the last one's end tells its maker)
+            self.file_note(id);
+        }
+    }
+
+    /// The region at `key` was made from a File of VMO `id` (STR7): the file's `outside` counts it, and `exec_out` and `write_out` if it can execute or write. `false` (and nothing counted) for
+    /// a VMO with no file record or an entry already counted or not there: the region is then not marked as viewed either.
+    pub fn maps_set_view(&mut self, id: u64, key: (u64, u64)) -> bool {
+        let Some(mut v) = Self::vmo_in(&mut self.slots, id) else {
+            return false;
+        };
+        if v.file.is_none() {
+            return false;
+        }
+        let Some(old) = v.maps.get(&key).copied() else {
+            return false;
+        };
+        if old.viewed() {
+            return false;
+        }
+        let new = old.with_view(true);
+        if let Some(e) = v.maps.get_mut(&key) {
+            *e = new;
+        }
+        v.view_counts(Some(old), Some(new));
+        true
     }
 
     /// A region's window changed: its page count (a split's lower half, a merge's union).
@@ -3371,10 +3909,13 @@ impl Vmos {
 
     /// A region's permissions changed (`protect`, a seal): whether it allows writing and executing now.
     fn maps_set_perms(&mut self, id: u64, key: (u64, u64), writable: bool, exec: bool) {
+        // (a permission change keeps the view bit: the count of holders is unchanged, `exec_out` and `write_out` follow the permissions)
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
             if let Some(m) = v.maps.get_mut(&key) {
                 let (was_x, was_w) = (m.executable(), m.writable());
+                let before = *m;
                 m.set_perms(writable, exec);
+                let after = *m;
                 v.exec_maps = v
                     .exec_maps
                     .saturating_add(u32::from(exec))
@@ -3383,6 +3924,7 @@ impl Vmos {
                     .write_maps
                     .saturating_add(u32::from(writable))
                     .saturating_sub(u32::from(was_w));
+                v.view_counts(Some(before), Some(after));
             }
         }
     }
@@ -3399,6 +3941,7 @@ impl Vmos {
             if v.maps.rekey(&(owner, old), (owner, new)) {
                 if let Some(e) = v.maps.get_mut(&(owner, new)) {
                     let (was_x, was_w) = (e.executable(), e.writable());
+                    let before = *e;
                     *e = m;
                     v.exec_maps = v
                         .exec_maps
@@ -3408,6 +3951,7 @@ impl Vmos {
                         .write_maps
                         .saturating_add(u32::from(m.writable()))
                         .saturating_sub(u32::from(was_w));
+                    v.view_counts(Some(before), Some(m));
                 }
             }
         }
@@ -3425,6 +3969,28 @@ impl Vmos {
         job: JobId,
         job_of: &dyn Fn(u64) -> Option<JobId>,
     ) -> bool {
+        self.maps_other_job_in(id, (first, pages), (job, false), job_of)
+    }
+
+    /// `maps_other_job` for a cut of a file's content size (STR24): the mappings made through a File are passed over (`StrangerKey::plain`).
+    pub fn maps_other_job_plain(
+        &self,
+        id: u64,
+        (first, pages): (u64, u64),
+        job: JobId,
+        job_of: &dyn Fn(u64) -> Option<JobId>,
+    ) -> bool {
+        self.maps_other_job_in(id, (first, pages), (job, true), job_of)
+    }
+
+    /// `maps_other_job`, with `plain` (see `StrangerKey`).
+    fn maps_other_job_in(
+        &self,
+        id: u64,
+        (first, pages): (u64, u64),
+        (job, plain): (JobId, bool),
+        job_of: &dyn Fn(u64) -> Option<JobId>,
+    ) -> bool {
         let key = StrangerKey {
             id: VmoRef {
                 id,
@@ -3433,6 +3999,7 @@ impl Vmos {
             first,
             pages,
             job,
+            plain,
         };
         let mut cur = StrangerCursor::default();
         loop {
@@ -3656,7 +4223,7 @@ impl Vmos {
                 continue;
             }
             let (lo, hi) = (l.key.first.saturating_sub(base), end.saturating_sub(base));
-            if m.shows(lo, hi) {
+            if self.vmo(id).is_some_and(|v| l.key.counts(&m, v, (lo, hi))) {
                 l.noted.add(id, owner);
             }
         }
@@ -3732,13 +4299,13 @@ impl Vmos {
             let seat = v.place;
             let parent_base = cur.base.saturating_sub(l.offset);
             let next = self
-                .vmo(l.id)
+                .vmo(l.id.get())
                 .and_then(|p| p.children.from(seat, true))
                 .map(|(_, s)| s);
             if let Some(s) = next {
                 return self.pre_enter(root, cur, s, parent_base);
             }
-            self.stand(root, cur, l.id, parent_base, true);
+            self.stand(root, cur, l.id.get(), parent_base, true);
         }
     }
 
@@ -3855,7 +4422,7 @@ impl Vmos {
         let Some(pl) = v.parent else {
             return;
         };
-        let Some(pv) = self.vmo(pl.id) else {
+        let Some(pv) = self.vmo(pl.id.get()) else {
             return;
         };
         let par_base = base.saturating_sub(pl.offset);
@@ -3863,13 +4430,13 @@ impl Vmos {
         // that is left alone, and the child takes its seat, unwalked. A plain node's seat can be taken only by a node made since the walk began, which shows
         // the changed state)
         cur.anchor = Anc {
-            id: pl.id,
+            id: pl.id.get(),
             uid: pv.uid,
             base: par_base,
             seat: v.place,
         };
         cur.after = [!(v.hidden && !up); 2];
-        if pl.id == root.id || !pv.hidden {
+        if pl.id.get() == root.id || !pv.hidden {
             return;
         }
         // (a hidden parent merges into its other child when this one goes, and the child takes its seat: go on from the grandparent at the parent's seat, unless the
@@ -3877,10 +4444,10 @@ impl Vmos {
         // after its seat)
         let rest = pv.children.from(v.place, true).is_some();
         if let Some(gl) = pv.parent {
-            if let Some(gv) = self.vmo(gl.id) {
+            if let Some(gv) = self.vmo(gl.id.get()) {
                 cur.via = (pv.uid, v.place);
                 cur.anchor = Anc {
-                    id: gl.id,
+                    id: gl.id.get(),
                     uid: gv.uid,
                     base: par_base.saturating_sub(gl.offset),
                     seat: pv.place,
@@ -3950,7 +4517,7 @@ impl Vmos {
         if let Some(a) = cur.after {
             if let Some((&(o, _), m)) = v.maps.range((Unbounded, Included(a))).next_back() {
                 *left = left.saturating_sub(1);
-                if m.shows(lo, hi) && job_of(o).is_some_and(|j| j != key.job) {
+                if key.is_stranger(m, (v, o), (lo, hi), job_of) {
                     return Some(Strangers::Found);
                 }
             }
@@ -3958,7 +4525,7 @@ impl Vmos {
         let from = cur.after.map_or(Unbounded, Excluded);
         for (&(o, b), m) in v.maps.range((from, Unbounded)) {
             *left = left.saturating_sub(1);
-            if m.shows(lo, hi) && job_of(o).is_some_and(|j| j != key.job) {
+            if key.is_stranger(m, (v, o), (lo, hi), job_of) {
                 return Some(Strangers::Found);
             }
             cur.after = Some((o, b));
@@ -4100,7 +4667,7 @@ impl Vmos {
                 return true;
             }
             left = left.saturating_sub(1);
-            if m.shows(lo, hi) {
+            if key.counts(m, v, (lo, hi)) {
                 return true;
             }
         }
@@ -4220,7 +4787,7 @@ impl Vmos {
                 return false;
             }
             links = links.saturating_add(1);
-            at = l.id;
+            at = l.id.get();
         }
         self.note_exec_view(id);
         true
@@ -4230,14 +4797,14 @@ impl Vmos {
     /// under the code-creation policy writes them any more. Refuses nothing. Called by `claim_code_exec`, and at the executable mappings the policy does not cover (a job
     /// outside it, which may have mapped a child executable before a job it shares ancestors with was put under the policy). A chain deeper than the bound is marked to the bound.
     pub fn note_exec_view(&mut self, id: u64) {
-        let mut at = self.vmo(id).and_then(|v| v.parent).map(|l| l.id);
+        let mut at = self.vmo(id).and_then(|v| v.parent).map(|l| l.id.get());
         let mut links = 0u64;
         while let Some(a) = at.filter(|_| links < crate::mapwalk::WALK_BUDGET) {
             let Some(mut v) = Self::vmo_in(&mut self.slots, a) else {
                 break;
             };
             v.exec_view = true;
-            at = v.parent.map(|l| l.id);
+            at = v.parent.map(|l| l.id.get());
             links = links.saturating_add(1);
         }
     }
@@ -4264,7 +4831,7 @@ impl Vmos {
         }
         let ordinary_parent = v
             .parent
-            .and_then(|l| self.vmo(l.id))
+            .and_then(|l| self.vmo(l.id.get()))
             .is_some_and(|p| !p.hidden && p.kind == VmoKind::Plain);
         if v.kind != VmoKind::Plain || v.hidden || v.large || v.tracked() || !ordinary_parent {
             return Err(VmoError::NotCopyable);
@@ -4281,7 +4848,7 @@ impl Vmos {
         jobs.ledger().credit(v.job, Resource::Pages, give);
         // (the leaves of the floor paid ahead and not built: as a shrink's end gives them back, `range_end`; the promise of the heap's frames for them follows the floor)
         let before = v.leaves_charged();
-        v.leaf_floor = 0;
+        v.leaf_floor = Cnt::new(0);
         let back = before.saturating_sub(v.leaves_charged());
         jobs.ledger().credit(
             v.job,
@@ -4314,7 +4881,8 @@ impl Vmos {
                     Some(m)
                         if *m
                             == MapRef::new(r.pages, r.vmo_page, r.perms.get().write)
-                                .with_exec(r.perms.get().exec) => {}
+                                .with_exec(r.perms.get().exec)
+                                .with_view(r.shape.viewed()) => {}
                     other => {
                         return Err(format!(
                             "ML1: region {base:#x} of owner {} says {} pages from {} but the VMO lists {other:?}",
@@ -4364,6 +4932,30 @@ impl Vmos {
         self.create_with(jobs, pages, job, false, uid)
     }
 
+    /// `create_with` for a VMO made with `bytes` of content (STR18, U2): its content size starts as `bytes`, **not rounded**, at most `pages` pages' worth (the caller's check), and its time of change
+    /// as `now`. The one store beside the VMO's pages, in the section that makes it.
+    pub fn create_born(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        (pages, bytes, now): (u64, u64, u64),
+        (job, reserve): (JobId, bool),
+        uid: u64,
+    ) -> Result<VmoRef, VmoError> {
+        let (charge, floor) = if reserve {
+            (0, 0)
+        } else {
+            (pages, pages.div_ceil(crate::pagemap::CHUNK))
+        };
+        Self::charge_whole(jobs, job, charge, floor, u64::from(floor > 0))?;
+        Ok(self.create_node(
+            jobs,
+            pages,
+            job,
+            (reserve, charge, floor),
+            (uid, (bytes.min(pages.saturating_mul(PAGE_SIZE)), now)),
+        ))
+    }
+
     /// `create_in` for a RESERVE VMO (`reserve`): nothing is charged, a page is committed by `vmo_commit` before it is used.
     pub fn create_with(
         &mut self,
@@ -4379,7 +4971,13 @@ impl Vmos {
             (pages, pages.div_ceil(crate::pagemap::CHUNK))
         };
         Self::charge_whole(jobs, job, charge, floor, u64::from(floor > 0))?;
-        Ok(self.create_node(jobs, pages, job, (reserve, charge, floor), uid))
+        Ok(self.create_node(
+            jobs,
+            pages,
+            job,
+            (reserve, charge, floor),
+            (uid, (pages.saturating_mul(PAGE_SIZE), 0)),
+        ))
     }
 
     /// A new LARGE VMO of `pages` pages (a multiple of [`BLOCK_PAGES`]) charged to `job` **now**, whole, as an ordinary one is, and its pages beside them as
@@ -4404,7 +5002,13 @@ impl Vmos {
             jobs.ledger().credit(job, Resource::LargePages, pages);
             return Err(e);
         }
-        let r = self.create_node(jobs, pages, job, (false, pages, floor), uid);
+        let r = self.create_node(
+            jobs,
+            pages,
+            job,
+            (false, pages, floor),
+            (uid, (pages.saturating_mul(PAGE_SIZE), 0)),
+        );
         if let Some(mut v) = Self::vmo_in(&mut self.slots, r.id) {
             v.large = true;
         }
@@ -4578,10 +5182,17 @@ impl Vmos {
         pages: u64,
         job: JobId,
         paid: (bool, u64, u64),
-        uid: u64,
+        (uid, born): (u64, (u64, u64)),
     ) -> VmoRef {
         jobs.ledger().retain(job);
-        self.place_plain(VmoKind::Plain, job, pages, PageMap::new(), paid, uid)
+        self.place_plain(
+            VmoKind::Plain,
+            job,
+            pages,
+            PageMap::new(),
+            paid,
+            (uid, born),
+        )
     }
 
     /// A VMO of `kind` over `committed`, made with one use of `job` already taken: the one place a root VMO is built (a frame of its own, KT13).
@@ -4593,7 +5204,7 @@ impl Vmos {
         pages: u64,
         committed: PageMap,
         (reserve, charge, floor): (bool, u64, u64),
-        uid: u64,
+        (uid, born): (u64, (u64, u64)),
     ) -> VmoRef {
         self.place(Vmo {
             uid,
@@ -4602,9 +5213,9 @@ impl Vmos {
             pages,
             reserve,
             charge,
-            leaf_floor: floor,
-            hidden_floor_paid: 0,
-            hidden_frames_paid: 0,
+            leaf_floor: Cnt::new(floor),
+            hidden_floor_paid: Cnt::new(0),
+            hidden_frames_paid: Cnt::new(0),
             refs: 1,
             committed,
             resizable: false,
@@ -4612,7 +5223,7 @@ impl Vmos {
             children: crate::kids::Kids::new(),
             place: uid,
             hidden: false,
-            had_parent: false,
+            had_parent: Lineage::Root,
             pager_above: false,
             maps: crate::fmap::FMap::new(),
             holder: Holder::NONE,
@@ -4632,6 +5243,13 @@ impl Vmos {
             exec_view: false,
             pend: Pend::None,
             name: None,
+            file: None,
+            content: born.0,
+            modified_ns: born.1,
+            content_gen: 0,
+            fbits: 0,
+            out_file: None,
+            out_exec: false,
         })
     }
 
@@ -4653,9 +5271,9 @@ impl Vmos {
             pages,
             reserve: false,
             charge: 0,
-            leaf_floor: 0,
-            hidden_floor_paid: 0,
-            hidden_frames_paid: 0,
+            leaf_floor: Cnt::new(0),
+            hidden_floor_paid: Cnt::new(0),
+            hidden_frames_paid: Cnt::new(0),
             refs: 1,
             committed: PageMap::from_run(pages, first),
             resizable: false,
@@ -4663,7 +5281,7 @@ impl Vmos {
             children: crate::kids::Kids::new(),
             place: uid,
             hidden: false,
-            had_parent: false,
+            had_parent: Lineage::Root,
             pager_above: false,
             maps: crate::fmap::FMap::new(),
             holder: Holder::NONE,
@@ -4683,6 +5301,13 @@ impl Vmos {
             exec_view: false,
             pend: Pend::None,
             name: None,
+            file: None,
+            content: pages.saturating_mul(PAGE_SIZE),
+            modified_ns: 0,
+            content_gen: 0,
+            fbits: 0,
+            out_file: None,
+            out_exec: false,
         })
     }
 
@@ -4797,7 +5422,7 @@ impl Vmos {
             b.pages,
             b.committed,
             (false, b.pages, 0),
-            b.uid,
+            (b.uid, (b.pages.saturating_mul(PAGE_SIZE), 0)),
         ))
     }
 
@@ -4931,7 +5556,14 @@ impl Vmos {
     #[inline(never)]
     pub fn window_frames(&self, id: u64, first: u64, n: u64) -> Option<u64> {
         let v = self.vmo(id).filter(|v| v.parent.is_none())?;
-        Some(v.committed.frame_mask(first, n))
+        let mask = v.committed.frame_mask(first, n);
+        // (STR3: a frame at or past the end of a file a pager made is no page of the file: a fault-around maps none)
+        let room = v.file_end().saturating_sub(first);
+        Some(
+            mask & 1u64
+                .checked_shl(room as u32)
+                .map_or(u64::MAX, |b| b.wrapping_sub(1)),
+        )
     }
 
     /// `frame_info` for a neighbour of a fault (the fault-around), in one walk up the family: `None` also when the frame is in transit to swap (T324) in the
@@ -4942,13 +5574,18 @@ impl Vmos {
     pub fn neighbour_frame(&self, id: u64, page: u64) -> Option<(Pfn, bool)> {
         let mut at = self.chain_start(id, page, None)?;
         let mut budget = crate::mapwalk::WALK_BUDGET as usize;
+        let found = self.chain_find(&mut at, ChainGoal::Entry, &mut budget);
+        // (STR3: a frame past the end of a file a pager made is not mapped by a fault-around)
+        if self.found_past_end(&found, (true, id)) {
+            return None;
+        }
         let ChainStep::Found {
             node,
             page: at_page,
             entry: Entry::Frame(pfn),
             own,
             ..
-        } = self.chain_find(&mut at, ChainGoal::Entry, &mut budget)
+        } = found
         else {
             return None;
         };
@@ -5034,11 +5671,15 @@ impl Vmos {
     ) -> Option<ChainStep> {
         let mut next = at.page;
         if by_entry {
-            if at.pager.0 == 0 && v.pager.is_some() {
+            // (a pager's node is the one that is noted when the climb meets it, over a filed node below it: a File made of a child of a pager's VMO must still ask the pager)
+            if v.fbits & FB_NOTED != 0 && (at.pager.0 == 0 || v.pager.is_some()) {
                 at.pager = (at.node, at.page);
             }
             match v.committed.entry(at.page) {
                 Entry::None => {}
+                // (STR16: an owed page is a page the pager holds and the kernel has no frame for: for a climb it is nothing, at the pager's own node, which has no parent; `need_of` and
+                // `zero_filled` look at the slot)
+                Entry::Owed(_) => return Some(Self::chain_end(at, Entry::None)),
                 entry => return Some(Self::chain_end(at, entry)),
             }
         }
@@ -5065,7 +5706,7 @@ impl Vmos {
             return Some(ChainStep::More);
         }
         *budget = budget.saturating_sub(1);
-        at.node = link.id;
+        at.node = link.id.get();
         at.page = next;
         at.own = false;
         None
@@ -5096,7 +5737,7 @@ impl Vmos {
             return Some(ChainStep::More);
         }
         *budget = budget.saturating_sub(1);
-        at.node = link.id;
+        at.node = link.id.get();
         at.page = at.page.saturating_add(link.offset);
         at.own = false;
         None
@@ -5296,6 +5937,14 @@ impl Vmos {
             return None;
         }
         let v = self.vmo(node)?;
+        // (STR3: a page at or past the end of a file is no page of the pager's: nothing is asked of it. Every caller that must tell this from "no pager" checks `found_past_end` first)
+        if v.has_pager() && page >= v.file_end() {
+            return None;
+        }
+        // (STR16: an absent page at or above the watermark is the kernel's zeros: the pager is asked nothing for it, and every caller reads `None` as "not the pager's")
+        if v.zero_filled(page) {
+            return None;
+        }
         Some(PagerNeed {
             pager: u32::try_from(v.pager?.pager()).ok()?,
             vmo: VmoRef {
@@ -5307,8 +5956,43 @@ impl Vmos {
         })
     }
 
+    /// The access is through a File: a mapping made through one (`viewed`, the fault's region) or one of a private copy of a File or of a SNAPSHOT of one (the node it began at has `FB_COPY`).
+    #[inline(never)]
+    fn through_file(&self, (viewed, start): (bool, u64)) -> bool {
+        viewed || self.vmo(start).is_some_and(|v| v.fbits & FB_COPY != 0)
+    }
+
+    /// STR3, STR24: did the climb end at a page of a file's VMO that is at or past the end of the file, whatever it found there (nothing, a hole, a frame left past the end by a cut)?
+    /// The page then belongs to no one: a read or a touch fails (`FaultError::PastEnd`, `VmoError::OutOfRange`) and a write makes a zero page of its own. **A file VMO a pager made (`FILE`)
+    /// is judged for every access; any other VMO a File was made from (`Vmo::filed`) only for an access `through_file` (a mapping of a File or of a private copy of one: the fault's
+    /// `FaultPlan::viewed`)**, so a mapping of the VMO itself and the calls on a VMO handle are as before. A climb that found a page the asking VMO owns never passed the file's node
+    /// (`hop_entry` notes the first node with a pager or a File made), so a PRIVATE child keeps what it wrote past the end and fails on the rest. The climb noted the node on its way: no second climb,
+    /// and a fault on memory that is no file's (no node noted) is not asked anything here. A frame of its own (KT13).
+    #[inline(never)]
+    fn found_past_end(&self, found: &ChainStep, via: (bool, u64)) -> bool {
+        let ChainStep::Found {
+            pager: (node, page),
+            ..
+        } = *found
+        else {
+            return false;
+        };
+        node != 0
+            && self.vmo(node).is_some_and(|v| {
+                (v.has_pager() || (v.fbits & FB_FILED != 0 && self.through_file(via)))
+                    && page >= v.file_end()
+            })
+    }
+
+    /// The first page that holds no content of VMO `id` (`Vmo::file_end`: the VMO's size in pages for one with no content size), `None` if the VMO is gone.
+    pub fn file_end_pages(&self, id: u64) -> Option<u64> {
+        // (STR24: calls on a VMO handle are as before for a filed VMO a pager did not make: its pages are its range, not its content; only a pager's file ends at its content)
+        self.vmo(id)
+            .map(|v| if v.has_pager() { v.file_end() } else { v.pages })
+    }
+
     /// Does some node above `id` (inclusive) have a pager? A bit (`Vmo::pager_above`, set when a link is made: a node's chain never changes its pagers), no climb.
-    fn pager_in_chain(&self, id: u64) -> bool {
+    pub fn pager_in_chain(&self, id: u64) -> bool {
         self.vmo(id)
             .is_some_and(|v| v.pager.is_some() || v.pager_above)
     }
@@ -5494,6 +6178,16 @@ impl Vmos {
     pub fn page_state(&self, id: u64, page: u64) -> Option<PageState> {
         let v = self.vmo(id).filter(|v| v.pager.is_some())?;
         v.committed.state(page)
+    }
+
+    /// STR16: the byte from which a supply of `page` of file VMO `id` is zeroed, if the pager holds the page above the watermark and nothing of it is resident (`Entry::Owed`); for the tests and the audit.
+    pub fn page_owed(&self, id: u64, page: u64) -> Option<u16> {
+        self.vmo(id)?.committed.owed(page)
+    }
+
+    /// STR16: the watermark of file VMO `id` in bytes (`FileRec::held`); for the tests and the audit.
+    pub fn file_held(&self, id: u64) -> Option<u64> {
+        self.vmo(id)?.file.as_deref().map(|f| f.held)
     }
 
     /// How many pages of VMO `id` are dirty or in transit (what a decommit keeps and reclaim must skip).
@@ -5780,7 +6474,8 @@ impl Vmos {
     ) -> Result<(usize, usize), VmoError> {
         let mut v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
         let end = Self::pager_window(&v, first, count)?;
-        if end == v.pages {
+        // (STR3: the look reaches the end of the file, not the end of a VMO of the largest size, which a window of at most MAX_PAGER_RANGE_PAGES never could)
+        if end >= v.file_end() {
             v.told = false;
         }
         Ok(v.committed.dirty_runs(first, end, out))
@@ -5803,7 +6498,20 @@ impl Vmos {
 
     /// End a writeback of pages `first .. first + count` of the pager's VMO `id`: each page still in transit is clean (a page written since the
     /// begin is dirty and stays so). Returns how many became clean.
-    pub fn writeback_done(&mut self, id: u64, first: u64, count: u64) -> Result<u64, VmoError> {
+    ///
+    /// STR16, a file VMO a pager made: **the one path that makes the pager hold more.** A cleaned page's `z` is 4096 (the pager holds the corrected copy). If a cleaned page is the page at the
+    /// watermark (the page that holds it, or starts at it), the watermark rises to the end of the run that begins there and goes on over pages the pager holds whole (cleaned by this call, marked
+    /// frames and owed pages with `z` 4096), each mark it passes taken off and each owed page it passes made nothing. It stops at the first other page (absent, a kernel zero page, a page dirty that was
+    /// never the pager's, a page with `z` below 4096), at the window's end and at the file's last page. Each cleaned page still above it is marked `PAGER_HAS`. The window is worked in pieces of a
+    /// leaf's width, a mask operation each. A rise moves the watermark only over pages the pager holds, which are asked for before and after, so **no climb's answer changes and the family's shape is
+    /// not bumped**.
+    pub fn writeback_done(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        first: u64,
+        count: u64,
+    ) -> Result<u64, VmoError> {
         let mut v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
         let end = Self::pager_window(&v, first, count)?;
         // (T335 C: a writeback's begin is still taking the write permission away: a page made clean now could be stored to through a translation the
@@ -5812,7 +6520,26 @@ impl Vmos {
             drop(v);
             return Err(self.held_refused(id));
         }
-        let cleaned = v.committed.end_writeback(first, end);
+        let file = v.has_pager();
+        let before = v.committed.leaf_count();
+        let mut cleaned = 0u64;
+        let mut at = first;
+        while at < end {
+            let to = end.min(at.saturating_add(crate::pagemap::CHUNK));
+            let mask = if file {
+                v.committed.transit_mask(at, to)
+            } else {
+                0
+            };
+            cleaned = cleaned.saturating_add(v.committed.end_writeback(at, to));
+            if file && mask != 0 {
+                v.pager_holds_more(at, to, mask);
+            }
+            at = to;
+        }
+        if file {
+            v.credit_leaves(jobs, before);
+        }
         drop(v);
         if cleaned > 0 {
             self.set_bit(F_RECLAIM_DUE, true); // (the pages are clean now: the sweep may take them, T321)
@@ -5831,9 +6558,50 @@ impl Vmos {
         }
     }
 
+    /// A file VMO a pager makes (`pager_create_vmo`, STR3, STR22): a pager's VMO of the largest size, `abi::user::TOP`, with a content size `content` (a `FileRec`, made before the
+    /// VMO so that a refusal makes nothing: `NoMemory`). The size never changes; the content size does (`vmo_set_content_size`, a stream write), and the pager is asked for nothing at or
+    /// past the end of the last page that holds content.
+    #[allow(clippy::too_many_arguments)] // (the call's parts, as `create_pager_in` has them, and the record's hold node (STR14); the tests name each)
+    pub fn create_pager_file_in(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        job: JobId,
+        (pager, obj): (u64, Option<crate::object::ObjId>),
+        key: u64,
+        (content, now): (u64, u64),
+        uid: u64,
+        node: crate::sched::Tid,
+    ) -> Result<VmoRef, VmoError> {
+        if content > abi::user::TOP {
+            return Err(VmoError::OutOfRange);
+        }
+        // (STR7: the room for the note this file's last outside holder's end leaves, made before the record, and the file counted: a hold's end never allocates)
+        self.reserve_file_note()?;
+        let rec = file::new_file(content, node)?;
+        let r = self.create_pager_in(
+            jobs,
+            abi::user::TOP / PAGE_SIZE,
+            job,
+            (pager, obj),
+            key,
+            uid,
+        );
+        // (the node is the record's only once the record is stored: on an error the caller keeps it, and retires it. The VMO was made by the call above, under this same `&mut self`,
+        // so it is in its slot: the `else` is not reached, and if it were there is no VMO at `r.id` to be left without a record, so nothing is left behind)
+        let Some(mut v) = Self::vmo_in(&mut self.slots, r.id) else {
+            return Err(VmoError::Gone);
+        };
+        v.file = Some(rec);
+        v.fbits |= FB_NOTED;
+        v.content = content;
+        v.modified_ns = now;
+        self.file_recs = self.file_recs.saturating_add(1);
+        Ok(r)
+    }
+
     /// A VMO whose pages come from `pager` (MM9): nothing is committed; an access to a page nobody has supplied is a `NeedPager`. The key is what
     /// the pager's requests for it carry; `obj` the pager's object, recorded beside its number (OMM1: a need names it, with no table).
-    pub fn create_pager_in(
+    fn create_pager_in(
         &mut self,
         jobs: &mut dyn JobsAt,
         pages: u64,
@@ -5843,9 +6611,16 @@ impl Vmos {
         uid: u64,
     ) -> VmoRef {
         // (charged page by page as `pager_supply` delivers, OD192 point 5)
-        let r = self.create_node(jobs, pages, job, (false, 0, 0), uid);
+        let r = self.create_node(
+            jobs,
+            pages,
+            job,
+            (false, 0, 0),
+            (uid, (pages.saturating_mul(PAGE_SIZE), 0)),
+        );
         if let Some(mut v) = Self::vmo_in(&mut self.slots, r.id) {
             v.pager = PagerTag::new(pager, key, obj);
+            v.fbits |= FB_NOTED;
         }
         self.pager_vmos = self.pager_vmos.saturating_add(1);
         // (the kernel made the room before, `reserve_pager_note`: a call that did not (a host test's) has the room made here, where nothing is lost for its failing)
@@ -5920,7 +6695,11 @@ impl Vmos {
                 && v.children.is_empty()
                 && !v.hidden,
             pages: v.pages,
-            committed: in_range && (0..count).all(|i| v.committed.contains(page + i)),
+            // (a page out on swap is committed, as `is_committed` and `vmo_read` count it, T389: `supply_swap_ready` then waits for it)
+            committed: in_range
+                && (0..count).all(|i| {
+                    v.committed.contains(page + i) || v.committed.swap_slot(page + i).is_some()
+                }),
         })
     }
 
@@ -5929,8 +6708,10 @@ impl Vmos {
         self.vmo(need.vmo.id).is_some_and(|v| {
             v.uid == need.vmo.uid
                 && v.pager.is_some()
-                && v.pages > need.page
+                && v.file_end() > need.page
                 && !v.committed.contains(need.page)
+                // (STR16: a page a cut and a growth made the kernel's zeros since the request is no wait: the waiter looks again and finds zeros)
+                && !v.zero_filled(need.page)
         })
     }
 
@@ -5959,31 +6740,42 @@ impl Vmos {
         crate::vmofam::supply(&mut one, (dst, dpage), count, (src, spage))
     }
 
-    /// The source's pages that a write-out is under way for are clean again (a supply takes them: T324), and one that is out on swap is read back first: its
-    /// need is posted and the call answers `NeedPager` (a refusal: the kernel waits for the page and makes the call again), as a page of a pager's VMO that is not supplied is.
+    /// The source's pages that a write-out is under way for are clean again (a supply takes them: T324). A page out on swap is **not** read back here (T389): it is
+    /// committed, and the move meets it as a page with no frame to take (`supply_out`): where the destination has the page already nothing is needed of it, and
+    /// where it has not the supply waits for the swap read and goes on from that page (`SupplyStep::Swap`, with the need `post_supply_swap_need` posts).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: spage + i < spage + count, which the caller checked against the size
-    fn supply_swap_ready(&mut self, src: u64, spage: u64, count: u64) -> Result<(), VmoError> {
+    fn supply_swap_ready(&mut self, src: u64, spage: u64, count: u64) {
         let Some(s) = self.vmo(src) else {
-            return Ok(()); // (`supply_hold` says so)
+            return; // (`supply_hold` says so)
         };
         if s.pager.is_some() || spage.saturating_add(count) > s.pages {
-            return Ok(());
-        }
-        for i in 0..count {
-            if self
-                .vmo(src)
-                .is_some_and(|v| v.committed.swap_slot(spage + i).is_some())
-            {
-                self.post_swap_need(src, spage + i);
-                return Err(VmoError::NeedPager);
-            }
+            return;
         }
         if let Some(mut v) = Self::vmo_in(&mut self.slots, src) {
             for i in 0..count {
                 v.committed.cancel_transit(spage + i);
             }
         }
-        Ok(())
+    }
+
+    /// The need of a supply that met a source page out on swap the destination lacks (T389): the swap read of page `page` of `src`, asked for with the run of `run`
+    /// pages the supply still has to move from it (the swap pager begins the reads of the pages of the run that are out on swap too, as far as its window goes, so the
+    /// supply does not wait for them one at a time). The same need `vmo_read` posts. Returns whether a need was posted (false: the page is not out on swap now).
+    pub fn post_supply_swap_need(&mut self, src: u64, page: u64, run: u64) -> bool {
+        if self
+            .vmo(src)
+            .is_none_or(|v| v.committed.swap_slot(page).is_none())
+        {
+            return false;
+        }
+        match self.post_swap_need(src, page) {
+            Some(mut need) => {
+                need.pages = u32::try_from(run.max(1)).unwrap_or(u32::MAX);
+                self.need = Some(need);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Is a walk over the VMO's mappings under way that holds other changes to its pages off (T335 slice C: a supply's, a SNAPSHOT's, a writeback
@@ -6113,6 +6905,15 @@ impl Vmos {
         }
     }
 
+    /// The range call that holds VMO `id` is the kernel's reclaim of clean pages (STR4): the grants of the pages it takes stay.
+    pub fn set_range_reclaim(&mut self, id: u64) {
+        if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
+            if v.holder.range {
+                v.holder.reclaim = true;
+            }
+        }
+    }
+
     /// The thread idle-pass holder `tid` 0: VMO `id`'s range call is run by a thread that cannot be lent to (the idle hart's reclaim pass: it is never switched
     /// out in the middle of the pass, so it ends within `IDLE_STEPS` and a waiter sleeps without lending, NR2).
     pub fn set_range_unlendable(&mut self, id: u64) {
@@ -6176,14 +6977,13 @@ impl Vmos {
         }
     }
 
-    /// The first section of a `pager_supply` (T335 slice C, T305 B): the source's pages are checked (none out on swap: its need is posted and the
-    /// call is refused once the kernel has waited for it; no range call or walk under way; inside the source; every page committed), except that
+    /// The first section of a `pager_supply` (T335 slice C, T305 B): the source's pages are checked (a page out on swap is committed: the move meets it, T389; no range call or walk under way; inside the source; every page committed), except that
     /// they may still be mapped (the walk that follows takes them out of every space; `supply_held_ready` checks that none is held then, and
     /// `vmofam::supply_held` moves them), and the source is marked as
     /// supplying until `supply_end`: from here a fault on it is `Fenced` (none can map a page again before the frames move), and every call that would
     /// change it is refused `Busy`.
     pub fn supply_hold(&mut self, src: u64, spage: u64, count: u64) -> Result<(), VmoError> {
-        self.supply_swap_ready(src, spage, count)?;
+        self.supply_swap_ready(src, spage, count);
         let s = self.vmo(src).ok_or(VmoError::Gone)?;
         if Self::held_off(s) {
             return Err(self.held_refused(src));
@@ -6192,7 +6992,9 @@ impl Vmos {
         if send > s.pages {
             return Err(VmoError::OutOfRange);
         }
-        if (spage..send).any(|p| s.committed.get(p).is_none()) {
+        // (a page out on swap is committed: it is met by the move, T389)
+        if (spage..send).any(|p| s.committed.get(p).is_none() && s.committed.swap_slot(p).is_none())
+        {
             return Err(VmoError::NotSuppliable);
         }
         let walker = self.section_thread();
@@ -6229,6 +7031,8 @@ impl Vmos {
         for i in 0..count {
             match s.committed.get(spage + i) {
                 Some(pfn) if mm.db.refs(pfn) == Some(1) => {}
+                // (a page out on swap: no frame, nothing maps it, T389)
+                None if s.committed.swap_slot(spage + i).is_some() => {}
                 _ => return Err(VmoError::NotSuppliable),
             }
         }
@@ -6281,16 +7085,31 @@ impl Vmos {
         for i in 0..out.len() as u64 {
             match s.committed.get(spage + i) {
                 Some(pfn) if mm.db.refs(pfn) == Some(1) => {}
+                // (a page out on swap has no frame to take: its place in `out` is `NO_FRAME`, T389)
+                None if s.committed.swap_slot(spage + i).is_some() => {}
                 _ => return Err(VmoError::NotSuppliable),
             }
         }
         let job = s.job;
+        self.supply_take(src, spage, out);
+        Ok(job)
+    }
+
+    /// `supply_out`'s taking of the frames (its pages were checked): each page's frame to `out` and its slot made a hole, a page out on swap `NO_FRAME` and left as it is
+    /// (T389). A frame of its own (KT13).
+    #[inline(never)]
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: spage + i < spage + out.len(), checked against the size by the caller
+    fn supply_take(&mut self, src: u64, spage: u64, out: &mut [Pfn]) {
         if let Some(mut v) = Self::vmo_in(&mut self.slots, src) {
             for (i, f) in out.iter_mut().enumerate() {
-                *f = v.committed.make_hole(spage + i as u64).unwrap_or(0);
+                let page = spage + i as u64;
+                *f = if v.committed.swap_slot(page).is_some() {
+                    NO_FRAME
+                } else {
+                    v.committed.make_hole(page).unwrap_or(0)
+                };
             }
         }
-        Ok(job)
     }
 
     /// `pager_supply`'s second phase, under the pager VMO's family: the frames in transit become pages `dpage ..` of `dst`, the destination's job
@@ -6299,8 +7118,9 @@ impl Vmos {
     /// rest go back. Returns which frames `dst` took (bit `i` for `frames[i]`), how many pages count as supplied (the leading ones, taken or there
     /// already), and why it stopped short.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: frames.len() <= 64 (a batch, `RANGE_STEP`), so the shifts are in range; dpage + i < dend, checked
-    pub fn supply_in(
+    pub fn supply_in<M: PhysMem>(
         &mut self,
+        mm: &mut Mm<M>,
         jobs: &mut dyn JobsAt,
         dst: u64,
         dpage: u64,
@@ -6324,7 +7144,16 @@ impl Vmos {
         let djob = d.job;
         let (mut taken, mut done) = (0u64, 0u64);
         for (i, &pfn) in frames.iter().enumerate() {
-            match self.supply_page(jobs, (dst, djob), dpage + i as u64, pfn) {
+            if pfn == NO_FRAME {
+                // (T389: the source's page is out on swap and has no frame to give: where the destination has the page already nothing is needed of it, and where it has not
+                // the supply stops before it and waits for the swap read; the pages before it are supplied)
+                if self.dest_has_page(dst, dpage + i as u64) {
+                    done += 1;
+                    continue;
+                }
+                return (taken, done, Some(VmoError::NeedPager));
+            }
+            match self.supply_page(mm, jobs, (dst, djob), dpage + i as u64, pfn) {
                 // (a page already supplied: the waiter is served as well, and the source keeps its page)
                 Ok(false) => done += 1,
                 Ok(true) => {
@@ -6340,27 +7169,61 @@ impl Vmos {
         (taken, done, None)
     }
 
-    /// One page of `supply_in`: frame `pfn` becomes page `page` of the pager VMO `dst` (charged to `djob`): whether it did (`false`: the page was supplied already). A frame of its
-    /// own (KT13).
+    /// Does the pager VMO `dst` have page `page` already, or is it no page of the file (`supply_in` leaves it as it is and the source keeps its page)?
     #[inline(never)]
-    fn supply_page(
+    fn dest_has_page(&self, dst: u64, page: u64) -> bool {
+        // (a page out on swap is supplied already: its slot is the page's only copy, and is not replaced, nor is the page charged again, T323)
+        self.vmo(dst).is_some_and(|v| {
+            v.committed.contains(page)
+                || matches!(v.committed.entry(page), Entry::Swap(_))
+                // (STR3: a page at or past the end of a file a pager made is no page of the file, which a cut may have put there since the request: not taken, the source keeps its page.
+                // STR16: nor is a page the kernel zero-fills)
+                || (v.has_pager() && (page >= v.file_end() || v.zero_filled(page)))
+        })
+    }
+
+    /// The pages from `dpage` of the pager VMO `dst` that the destination lacks, in a row, at most `max` (T389: the run a supply's swap read asks the swap area to read ahead,
+    /// which stops at a page the destination has: it is not read back for nothing). A bounded look (at most `max` pages, each O(1)). A frame of its own (KT13).
+    #[inline(never)]
+    pub fn dest_missing_run(&self, dst: u64, dpage: u64, max: u64) -> u64 {
+        let mut n = 0;
+        while n < max && !self.dest_has_page(dst, dpage.saturating_add(n)) {
+            n = n.saturating_add(1);
+        }
+        n
+    }
+
+    /// One page of `supply_in`: frame `pfn` becomes page `page` of the pager VMO `dst` (charged to `djob`): whether it did (`false`: the page was supplied already, or **is not the pager's to
+    /// supply**: the source keeps its page and nothing is charged). A frame of its own (KT13).
+    ///
+    /// STR16, a file VMO a pager made: a page the table calls the kernel's zeros (absent, at or above the watermark) is not taken, as a page past the end is not, so that a cut and a regrowth can
+    /// never show the bytes the pager still has there. A page the pager holds is taken, and the kernel zeroes its bytes from `z` (an owed page) and from the watermark's byte (the page that holds
+    /// it): the pager's copy may keep what a cut or a growth made zeros. A supply into an owed page makes a frame with the same mark and `z`, so that a second reclaim leaves it owed again.
+    #[inline(never)]
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `from` is below PAGE_SIZE when it is used, so the length and the offset into the frame stay inside the page
+    fn supply_page<M: PhysMem>(
         &mut self,
+        mm: &mut Mm<M>,
         jobs: &mut dyn JobsAt,
         (dst, djob): (u64, JobId),
         page: u64,
         pfn: Pfn,
     ) -> Result<bool, VmoError> {
-        // (a page out on swap is supplied already: its slot is the page's only copy, and is not replaced, nor is the page charged again, T323)
-        if self.vmo(dst).is_some_and(|v| {
-            v.committed.contains(page) || matches!(v.committed.entry(page), Entry::Swap(_))
-        }) {
+        if self.dest_has_page(dst, page) {
             return Ok(false);
         }
+        let (from, z) = self
+            .vmo(dst)
+            .filter(|v| v.has_pager())
+            .map_or((PAGE_SIZE, None), |v| v.supply_zero_from(page));
         if let Err(e) = jobs.ledger().charge(djob, Resource::Pages, 1) {
             return Err(Self::refusal(e));
         }
         let inserted = match Self::vmo_in(&mut self.slots, dst) {
-            Some(mut v) => v.put(jobs, page, Some(pfn)),
+            Some(mut v) => match z {
+                Some(z) => v.put_marked(jobs, page, pfn, z),
+                None => v.put(jobs, page, Some(pfn)),
+            },
             None => Err(abi::status::Status::NoMemory),
         };
         if let Err(e) = inserted {
@@ -6369,6 +7232,12 @@ impl Vmos {
         }
         if let Some(mut v) = Self::vmo_in(&mut self.slots, dst) {
             v.charge = v.charge.saturating_add(1);
+        }
+        // (the frame is the VMO's now: the bytes the pager's copy may keep past what the kernel knows to be zeros are zeroed in it, at every supply, until a write-back gives the pager the corrected copy)
+        if from < PAGE_SIZE {
+            let n = (PAGE_SIZE - from) as usize;
+            mm.mem
+                .write_bytes((pfn << 12) + from, file::ZEROS.get(..n).unwrap_or(&[]));
         }
         Ok(true)
     }
@@ -6391,6 +7260,9 @@ impl Vmos {
         // ledger, must not run until the section's end stores the totals again)
         let _ = jobs.ledger();
         for (i, &pfn) in frames.iter().enumerate() {
+            if pfn == NO_FRAME {
+                continue; // (a page out on swap: `supply_out` left its slot as it was)
+            }
             let page = spage + i as u64;
             let hole = self
                 .vmo(src)
@@ -6400,7 +7272,7 @@ impl Vmos {
                     if hole {
                         let before = v.committed.leaf_count();
                         let keep = v.keep();
-                        let _ = v.committed.clear_keeping(page, keep);
+                        let _ = v.committed.clear_keeping(page, keep, false);
                         v.credit_leaves(jobs, before);
                     }
                     if v.reserve && v.charge > 0 {
@@ -6449,7 +7321,7 @@ impl Vmos {
         let Some(op) = page.checked_add(l.offset) else {
             return Takeover::No;
         };
-        let Some(o) = self.vmo(l.id) else {
+        let Some(o) = self.vmo(l.id.get()) else {
             return Takeover::No;
         };
         if !o.hidden || o.job != v.job || !matches!(o.committed.entry(op), Entry::Frame(_)) {
@@ -6486,7 +7358,7 @@ impl Vmos {
                 break;
             }
         }
-        Takeover::Source(l.id, op)
+        Takeover::Source(l.id.get(), op)
     }
 
     /// The parent links above VMO `id`, counted up to `cap` (`None`: the VMO is gone): a reading for a test (`debug_stat` 396, VID5), bounded by `cap` reads of a
@@ -6496,7 +7368,7 @@ impl Vmos {
         let mut n = 0;
         while n < cap {
             let Some(l) = at.parent else { break };
-            at = self.vmo(l.id)?;
+            at = self.vmo(l.id.get())?;
             n = n.saturating_add(1);
         }
         Some(n)
@@ -6509,7 +7381,7 @@ impl Vmos {
 
     /// The node VMO `id` inherits from (after a SNAPSHOT of it, the hidden node that holds its pages), if any.
     pub fn parent_of(&self, id: u64) -> Option<u64> {
-        self.vmo(id).and_then(|v| v.parent).map(|l| l.id)
+        self.vmo(id).and_then(|v| v.parent).map(|l| l.id.get())
     }
 
     /// Does the VMO inherit pages from another (it is a child or the source of a SNAPSHOT)?
@@ -6523,7 +7395,7 @@ impl Vmos {
     /// could be two frames.
     pub fn futex_stable(&self, id: u64) -> bool {
         self.vmo(id).is_some_and(|v| {
-            v.parent.is_none() && v.children.is_empty() && !v.had_parent && !v.hidden
+            v.parent.is_none() && v.children.is_empty() && !v.had_parent.any() && !v.hidden
         })
     }
 
@@ -6578,7 +7450,7 @@ impl Vmos {
         // (no entry of its own, holes included: a hole shadows what the node it hangs under shows)
         if v.committed.next_entry_at_or_after(0).is_some()
             || end > v.inherit
-            || !self.vmo(l.id)?.hidden
+            || !self.vmo(l.id.get())?.hidden
         {
             return None;
         }
@@ -6590,8 +7462,8 @@ impl Vmos {
 
     /// The shallow SNAPSHOT's plan (VID5, OD418 (4)): when a SNAPSHOT of `offset .. offset + pages` of `source` can give the child copies of the source's own pages in
     /// the window and hang it under the source's hidden parent, with no new hidden node, the window's own entries and the link the child gets. It applies when the
-    /// source's parent is a hidden node, the window is inside what the source inherits, the source is not (and has no pager above it: the SNAPSHOT is refused
-    /// then anyway) a pager's, and the source's own entries in the window (**counted by the index's ordered iteration over the window, stopping at 17**: no scan of
+    /// source's parent is a hidden node, the window is inside what the source inherits, the source is not a pager's (a copy with a pager above it is not refused: STR23, so that
+    /// a second `fork` of a private file mapping adds no layer), and the source's own entries in the window (**counted by the index's ordered iteration over the window, stopping at 17**: no scan of
     /// the index) number at most `SHALLOW_COPY_PAGES`, none of them out on swap or in transit to it (a copy of such a page would need a read, or the frame
     /// may leave). A hole is an own entry too (it shadows the page the node shows): the child gets one. A frame of its own (KT13).
     #[inline(never)]
@@ -6602,10 +7474,9 @@ impl Vmos {
         if v.kind != VmoKind::Plain
             || v.large
             || v.pager.is_some()
-            || v.pager_above
             || v.holder.range
             || end > v.inherit
-            || !self.vmo(l.id)?.hidden
+            || !self.vmo(l.id.get())?.hidden
         {
             return None;
         }
@@ -6768,7 +7639,7 @@ impl Vmos {
         if i != w.n {
             return None;
         }
-        let mut h = Self::vmo_in(&mut self.slots, w.link.id)?;
+        let mut h = Self::vmo_in(&mut self.slots, w.link.id.get())?;
         h.children.reserve(1).ok()?;
         Some(w.link)
     }
@@ -6782,7 +7653,7 @@ impl Vmos {
         let Some((place, job, pend)) = self.vmo(child).map(|c| (c.uid, c.job, c.pend)) else {
             return;
         };
-        if let Some(mut h) = Self::vmo_in(&mut self.slots, l.id) {
+        if let Some(mut h) = Self::vmo_in(&mut self.slots, l.id.get()) {
             // (room was made by `shallow_plan`: the insert does not allocate)
             h.children.insert(place, child).reserved();
             h.refs = h.refs.saturating_add(1);
@@ -6813,6 +7684,15 @@ impl Vmos {
         uid: u64,
     ) -> Result<VmoRef, VmoError> {
         self.child_prepare_as(jobs, source, offset, pages, job, mode, true, uid)
+    }
+
+    /// A child `child_prepare_as` made, not yet part of the family, is given its content size `bytes` (STR18, U2: the exact length asked for, at most its pages' worth, not rounded) and its time of
+    /// change `now`. One store, in the prepare's own section.
+    pub fn child_born(&mut self, child: u64, bytes: u64, now: u64) {
+        if let Some(mut c) = Self::vmo_in(&mut self.slots, child) {
+            c.content = bytes.min(c.pages.saturating_mul(PAGE_SIZE));
+            c.modified_ns = now;
+        }
     }
 
     /// What the hidden node of a SNAPSHOT of `source` is charged: the leaves of its index and a page for each frame it takes over (`(0, 0)` for another
@@ -6908,10 +7788,11 @@ impl Vmos {
         // hidden node with its pages, and the floor keeps them charged to the source, which may copy every page back; T307 B review)
         if mode == ChildMode::Snapshot {
             if let Some(mut v) = Self::vmo_in(&mut self.slots, source).filter(|v| v.reserve) {
-                v.leaf_floor = v
-                    .pages
-                    .div_ceil(crate::pagemap::CHUNK)
-                    .max(v.committed.leaf_count() as u64);
+                v.leaf_floor = Cnt::new(
+                    v.pages
+                        .div_ceil(crate::pagemap::CHUNK)
+                        .max(v.committed.leaf_count() as u64),
+                );
             }
         }
         jobs.ledger().retain(job);
@@ -6922,7 +7803,7 @@ impl Vmos {
         if !writable {
             if let Some(mut c) = Self::vmo_in(&mut self.slots, child.id) {
                 c.charge = 0;
-                c.leaf_floor = 0;
+                c.leaf_floor = Cnt::new(0);
                 c.read_only = true;
             }
         }
@@ -7003,7 +7884,7 @@ impl Vmos {
     pub fn snapshot_shape_kept(&self, child: u64, source: u64, offset: u64, pages: u64) -> bool {
         let reuse = self.snapshot_reuse(source, offset, pages).is_some();
         self.vmo(child)
-            .is_some_and(|c| reuse == (c.hidden_floor_paid == 0))
+            .is_some_and(|c| reuse == (c.hidden_floor_paid.get() == 0))
     }
 
     /// What an unattached SNAPSHOT child paid ahead for a hidden node it does not make goes back to its job (NR4: the reuse, as the shallow plan's `snapshot_shallow`).
@@ -7064,9 +7945,10 @@ impl Vmos {
         if mode == ChildMode::Snapshot && src.job != job {
             return Err(VmoError::JobMismatch);
         }
-        // (a SNAPSHOT would move the pager VMO's pages into a hidden node the pager cannot reach: only a PRIVATE child, which asks the parent's
-        // pager for what it inherits)
-        if mode == ChildMode::Snapshot && (src.pager.is_some() || self.pager_in_chain(source)) {
+        // (a SNAPSHOT of a pager's own VMO would move the pager's pages into a hidden node the pager cannot reach: only a PRIVATE child, which asks the parent's
+        // pager for what it inherits. A SNAPSHOT of a private copy of a file moves the copy's own pages and nothing the pager holds: STR23, OD446. The pages the copy has not
+        // written stay in the pager's VMO, and follow it for both, as a copy of a /tmp file's do)
+        if mode == ChildMode::Snapshot && src.pager.is_some() {
             return Err(VmoError::NotCopyable);
         }
         // (no limit on the depth of the chain: every walk up it is sliced or bounded by the family's nodes, VID4, OD418)
@@ -7089,7 +7971,7 @@ impl Vmos {
                     .vmo(source)
                     .and_then(|v| v.parent)
                     .ok_or(VmoError::Gone)?;
-                let mut hv = Self::vmo_in(&mut self.slots, h.id).ok_or(VmoError::Gone)?;
+                let mut hv = Self::vmo_in(&mut self.slots, h.id.get()).ok_or(VmoError::Gone)?;
                 hv.children.reserve(1).map_err(no_memory)?;
             }
             // (a new node's own two children are held inline; a reuse the attach may find needed instead takes its slot in the attach's own hold, `settle_shape`)
@@ -7102,7 +7984,9 @@ impl Vmos {
     #[inline(never)]
     fn held_parent(&self, source: u64) -> Option<u64> {
         let l = self.vmo(source)?.parent?;
-        self.vmo(l.id).filter(|p| Self::held_off(p)).map(|_| l.id)
+        self.vmo(l.id.get())
+            .filter(|p| Self::held_off(p))
+            .map(|_| l.id.get())
     }
 
     /// The child `child_prepare` makes, placed: not yet part of the family.
@@ -7121,9 +8005,9 @@ impl Vmos {
             pages,
             reserve: false,
             charge: pages,
-            leaf_floor: pages.div_ceil(crate::pagemap::CHUNK),
-            hidden_floor_paid,
-            hidden_frames_paid,
+            leaf_floor: Cnt::new(pages.div_ceil(crate::pagemap::CHUNK)),
+            hidden_floor_paid: Cnt::new(hidden_floor_paid),
+            hidden_frames_paid: Cnt::new(hidden_frames_paid),
             refs: 1,
             committed: PageMap::new(),
             resizable: false,
@@ -7131,7 +8015,7 @@ impl Vmos {
             children: crate::kids::Kids::new(),
             place: uid,
             hidden: false,
-            had_parent: false,
+            had_parent: Lineage::Root,
             pager_above: false,
             maps: crate::fmap::FMap::new(),
             holder: Holder::NONE,
@@ -7151,6 +8035,13 @@ impl Vmos {
             exec_view: false,
             pend: Pend::None,
             name: None,
+            file: None,
+            content: pages.saturating_mul(PAGE_SIZE),
+            modified_ns: 0,
+            content_gen: 0,
+            fbits: 0,
+            out_file: None,
+            out_exec: false,
         })
     }
 
@@ -7203,12 +8094,12 @@ impl Vmos {
             }) else {
                 return Err(VmoError::Gone);
             };
-            let paid = self.vmo(child).map_or(0, |c| c.hidden_frames_paid);
+            let paid = self.vmo(child).map_or(0, |c| c.hidden_frames_paid.get());
             if held > paid {
                 jobs.at(|j| j.charge(job, Resource::Pages, held.saturating_sub(paid)))
                     .map_err(Self::refusal)?;
                 if let Some(mut c) = Self::vmo_in(&mut self.slots, child) {
-                    c.hidden_frames_paid = held;
+                    c.hidden_frames_paid = Cnt::new(held);
                 }
             }
         }
@@ -7234,11 +8125,13 @@ impl Vmos {
             return Err(self.held_refused(h));
         }
         if let Some(l) = self.snapshot_reuse(source, offset, pages) {
-            let mut h = Self::vmo_in(&mut self.slots, l.id).ok_or(VmoError::Gone)?;
+            let mut h = Self::vmo_in(&mut self.slots, l.id.get()).ok_or(VmoError::Gone)?;
             return h.children.reserve(1).map_err(|_| VmoError::NoMemory);
         }
         // (a shallow plan pays nothing for a node: `snapshot_shallow` gives back what was paid)
-        let unpaid = self.vmo(child).is_some_and(|c| c.hidden_floor_paid == 0);
+        let unpaid = self
+            .vmo(child)
+            .is_some_and(|c| c.hidden_floor_paid.get() == 0);
         if !unpaid || self.shallow_plan(child, source, offset, pages).is_some() {
             return Ok(());
         }
@@ -7248,7 +8141,7 @@ impl Vmos {
             .ok_or(VmoError::Gone)?;
         Self::charge_whole(jobs, job, 0, floor, 1)?;
         if let Some(mut c) = Self::vmo_in(&mut self.slots, child) {
-            c.hidden_floor_paid = floor;
+            c.hidden_floor_paid = Cnt::new(floor);
         }
         Ok(())
     }
@@ -7277,7 +8170,11 @@ impl Vmos {
                     v.children.insert(place, child).reserved();
                     v.refs = v.refs.saturating_add(1);
                 }
-                Link { id: source, offset }
+                // (a source that is no node: the caller found it)
+                let Some(l) = Link::new(source, offset) else {
+                    return;
+                };
+                l
             }
             ChildMode::Snapshot => {
                 let Some(l) = self.snapshot_link(jobs, (child, source), (offset, pages)) else {
@@ -7286,16 +8183,20 @@ impl Vmos {
                 l
             }
         };
-        // (a PRIVATE child of a node with a pager, or below one, has a pager above it; a SNAPSHOT is refused over one: `child_check`)
-        let pager_above = mode == ChildMode::Private
-            && self
-                .vmo(source)
-                .is_some_and(|v| v.pager.is_some() || v.pager_above);
+        // (a child of a node with a pager, or below one, has a pager above it: a PRIVATE child of the pager's VMO or of a copy, and a SNAPSHOT of a copy, which `child_check` allows
+        // below a pager but never of the pager's own VMO. The hidden node it hangs under took the same bit in `place_hidden`)
+        let pager_above = self
+            .vmo(source)
+            .is_some_and(|v| v.pager.is_some() || v.pager_above);
         if let Some(mut c) = Self::vmo_in(&mut self.slots, child) {
             c.set_parent(Some(link));
-            c.had_parent = true;
+            c.had_parent = Lineage::Child;
             c.set_inherit(pages);
             c.pager_above = pager_above;
+        }
+        if mode == ChildMode::Snapshot {
+            // (T390: a SNAPSHOT of a copy counted in a file shows the file's pages, so it is counted in the same file)
+            self.snapshot_outside(child, source);
         }
     }
 
@@ -7310,7 +8211,7 @@ impl Vmos {
     ) -> Option<Link> {
         if let Some(l) = self.snapshot_reuse(source, offset, pages) {
             let place = self.vmo(child).map_or(0, |c| c.uid);
-            if let Some(mut h) = Self::vmo_in(&mut self.slots, l.id) {
+            if let Some(mut h) = Self::vmo_in(&mut self.slots, l.id.get()) {
                 h.children.insert(place, child).reserved();
                 h.refs = h.refs.saturating_add(1);
             }
@@ -7328,7 +8229,7 @@ impl Vmos {
                 "a staged child reached the hidden path (`child_settle` goes first)"
             );
             let hidden = self.snapshot_hidden(jobs, child, source)?;
-            Some(Link { id: hidden, offset })
+            Link::new(hidden, offset)
         }
     }
 
@@ -7379,16 +8280,15 @@ impl Vmos {
             // (the hidden node takes the source's seat among its siblings, `place_hidden` having given it the source's place: a walk's cursor that is at a sibling
             // before the seat finds the node there, and one that is in the source's subtree goes on to the siblings after the seat)
             let place = self.vmo(source).map_or(0, |v| v.place);
-            if let Some(mut p) = Self::vmo_in(&mut self.slots, l.id) {
+            if let Some(mut p) = Self::vmo_in(&mut self.slots, l.id.get()) {
                 p.children.replace(place, hidden);
             }
         }
         if let Some(mut v) = Self::vmo_in(&mut self.slots, source) {
-            v.set_parent(Some(Link {
-                id: hidden,
-                offset: 0,
-            }));
-            v.had_parent = true;
+            v.set_parent(Link::new(hidden, 0));
+            if v.had_parent == Lineage::Root {
+                v.had_parent = Lineage::Hung;
+            }
             v.set_inherit(pages);
         }
     }
@@ -7397,10 +8297,7 @@ impl Vmos {
     #[inline(never)]
     fn take_paid(&mut self, child: u64) -> (u64, u64) {
         Self::vmo_in(&mut self.slots, child).map_or((0, 0), |mut c| {
-            (
-                core::mem::take(&mut c.hidden_floor_paid),
-                core::mem::take(&mut c.hidden_frames_paid),
-            )
+            (c.hidden_floor_paid.take(), c.hidden_frames_paid.take())
         })
     }
 
@@ -7429,6 +8326,24 @@ impl Vmos {
         held
     }
 
+    /// What the hidden node of `snapshot_hidden` takes from `source`: its job, size, parent link, `inherit`, place and committed pages (the source's index is left empty).
+    /// A frame of its own (KT13).
+    #[inline(never)]
+    #[allow(clippy::type_complexity)]
+    fn hidden_take(
+        &mut self,
+        source: u64,
+    ) -> Option<(JobId, u64, Option<Link>, u64, u64, crate::pagemap::PageMap)> {
+        let mut v = Self::vmo_in(&mut self.slots, source)?;
+        let (job, pages, parent, inherit, seat) = (v.job, v.pages, v.parent, v.inherit, v.place);
+        let mut committed = v.committed.take_all();
+        if v.pager.is_none() {
+            // (T324: a SNAPSHOT ends the write-out of every page of the source: the frames are the hidden node's now, which no write-out is for)
+            committed.cancel_all_transit();
+        }
+        Some((job, pages, parent, inherit, seat, committed))
+    }
+
     /// Place the hidden node of `snapshot_hidden`: it takes the source's job, size, parent link, `inherit` and committed pages (the source's
     /// index is left empty), and `children`. The `Vmo` is built in a frame of its own (KT13).
     #[inline(never)]
@@ -7439,16 +8354,11 @@ impl Vmos {
         (floor, charge): (u64, u64),
         uid: u64,
     ) -> u64 {
-        let Some(mut v) = Self::vmo_in(&mut self.slots, source) else {
+        // (STR23: the node takes the source's place under the source's parent, so a pager above the source is above the node, and the bit is the source's)
+        let pager_above = self.vmo(source).is_some_and(|v| v.pager_above);
+        let Some((job, pages, parent, inherit, seat, committed)) = self.hidden_take(source) else {
             return 0; // (not reached: the caller found the source)
         };
-        let (job, pages, parent, inherit, seat) = (v.job, v.pages, v.parent, v.inherit, v.place);
-        let mut committed = v.committed.take_all();
-        if v.pager.is_none() {
-            // (T324: a SNAPSHOT ends the write-out of every page of the source: the frames are the hidden node's now, which no write-out is for)
-            committed.cancel_all_transit();
-        }
-        drop(v);
         // (built by `place_plain`, whose frame holds the one literal; the rest of what makes it a hidden node is set in the slot)
         let id = self
             .place_plain(
@@ -7457,7 +8367,7 @@ impl Vmos {
                 pages,
                 committed,
                 (false, charge, floor),
-                uid,
+                (uid, (pages.saturating_mul(PAGE_SIZE), 0)),
             )
             .id;
         if let Some(mut h) = Self::vmo_in(&mut self.slots, id) {
@@ -7466,7 +8376,12 @@ impl Vmos {
             h.place = seat;
             h.children = children;
             h.hidden = true;
-            h.had_parent = parent.is_some();
+            h.pager_above = pager_above;
+            h.had_parent = if parent.is_some() {
+                Lineage::Hung
+            } else {
+                Lineage::Root
+            };
             h.set_inherit(inherit);
         }
         id
@@ -7505,7 +8420,7 @@ impl Vmos {
         let (_, c) = pv.children.first()?;
         let cv = self.vmo(c)?;
         let link = cv.parent?;
-        if link.id != p || cv.job != pv.job {
+        if link.id.get() != p || cv.job != pv.job {
             return None;
         }
         Some((c, pv.job, pv.parent, pv.inherit, link.offset, cv.inherit))
@@ -7654,7 +8569,7 @@ impl Vmos {
             }
         }
         if let Some(l) = pparent {
-            if let Some(mut pp) = Self::vmo_in(&mut self.slots, l.id) {
+            if let Some(mut pp) = Self::vmo_in(&mut self.slots, l.id.get()) {
                 pp.children.replace(seat, c);
             }
         }
@@ -7664,7 +8579,9 @@ impl Vmos {
                 .is_none_or(|v| v.committed.next_entry_at_or_after(0).is_none()),
             "a merged node leaves nothing in its index (but the empty leaves of its floor, OD229)"
         );
-        let (floor, handed) = self.vmo(p).map_or((0, 0), |v| (v.leaf_floor, v.charge));
+        let (floor, handed) = self
+            .vmo(p)
+            .map_or((0, 0), |v| (v.leaf_floor.get(), v.charge));
         if self.discard(p) {
             // (what the children that left handed it: the frames it held are the last child's now, or gone)
             jobs.ledger().credit(pjob, Resource::Pages, handed);
@@ -7735,12 +8652,14 @@ impl Vmos {
             if let Some(v) = s.vmo.as_ref() {
                 if v.kind == VmoKind::Plain {
                     frames = frames.saturating_add(v.committed.len() as u64);
-                    charged = charged.saturating_add(v.charge);
+                    charged = charged
+                        .saturating_add(v.charge)
+                        .saturating_add(v.hidden_frames_paid.get());
                 }
                 promised = promised.saturating_add(v.promised_bytes());
             }
             // (not a dying DMA VMO's frames: they are in `dma.pages` until `drain_dying` frees them, J6 L1 counts them there)
-            if let Some(d) = s.dying.as_ref().filter(|d| !d.dma) {
+            if let Some(d) = s.dying.as_ref().filter(|d| !d.dma()) {
                 frames = frames.saturating_add(d.committed.len() as u64);
                 charged = charged.saturating_add(d.charge);
             }
@@ -7929,7 +8848,10 @@ impl Vmos {
 
     /// Is a dirty notice owed to some pager (`take_notice`), or a pager VMO's going to be told to its pager's waiters (`take_gone`)?
     pub fn has_notices(&self) -> bool {
-        self.notices_due != 0 || !self.gone.is_empty()
+        self.notices_due != 0
+            || !self.gone.is_empty()
+            || !self.released.is_empty()
+            || !self.retired.is_empty()
     }
 
     /// Is the store empty: no VMO, none dying, nothing logged, no need posted (a family's store can then go)?
@@ -7941,6 +8863,8 @@ impl Vmos {
             && self.detached == 0
             && self.dma.pages == 0
             && self.gone.is_empty()
+            && self.released.is_empty()
+            && self.retired.is_empty()
     }
 
     /// The shared zero frame, made now (the kernel does it at boot so that a leak check that counts frames sees it in its baseline).
@@ -8010,10 +8934,20 @@ impl Vmos {
             }
             self.audit_children(v, id)?;
             if let Some(l) = v.parent {
-                let pv = self.vmo(l.id).ok_or("a parent that does not exist")?;
+                let pv = self.vmo(l.id.get()).ok_or("a parent that does not exist")?;
                 if pv.children.get(v.place) != Some(id) {
                     return Err("a parent that does not list its child");
                 }
+                // (STR23: a node's pager bit is its parent's pager or its parent's own bit, a hidden node's included: nothing under a pager forgets it)
+                if v.pager_above != (pv.pager.is_some() || pv.pager_above) {
+                    return Err("a node's pager bit does not follow its parent's");
+                }
+            } else if v.pager_above {
+                return Err("a root with a pager above it");
+            }
+            // (STR16: the marks of what a pager holds are on the pager's own VMO only: a copy, hidden or not, holds the pages it wrote, which are never the pager's)
+            if v.pager.is_none() && Self::marks_on(v) {
+                return Err("a node with no pager of its own holds a mark of a pager");
             }
             if !self.reaches_root(id) {
                 return Err("a chain that does not reach a root within the family's nodes");
@@ -8030,6 +8964,19 @@ impl Vmos {
         self.audit_copy_log()
     }
 
+    /// Does any entry of `v`'s index carry a pager's mark (`PAGER_HAS` on a frame) or stand for a page the pager holds (`Entry::Owed`)? (An audit: it walks the index.) A frame of its own (KT13).
+    #[inline(never)]
+    fn marks_on(v: &Vmo) -> bool {
+        let mut at = 0u64;
+        while let Some((page, entry)) = v.committed.next_entry_at_or_after(at) {
+            if matches!(entry, Entry::Owed(_)) || v.committed.mark(page).is_some() {
+                return true;
+            }
+            at = page.saturating_add(1);
+        }
+        false
+    }
+
     /// Each child of `v` (id `id`) exists, names `v` as its parent and is at its own place. A frame of its own (KT13).
     #[inline(never)]
     fn audit_children(&self, v: &Vmo, id: u64) -> Result<(), &'static str> {
@@ -8037,7 +8984,7 @@ impl Vmos {
             let Some(cv) = self.vmo(c) else {
                 return core::ops::ControlFlow::Break("a child that does not exist");
             };
-            if cv.parent.map(|l| l.id) != Some(id) {
+            if cv.parent.map(|l| l.id.get()) != Some(id) {
                 return core::ops::ControlFlow::Break("a child that does not name its parent");
             }
             if cv.place != place {
@@ -8127,11 +9074,16 @@ impl Vmos {
     /// ends the waits for its pages BAD_HANDLE after the family's section (the room was made when the VMO was). A frame of its own (KT13).
     #[inline(never)]
     fn pager_vmo_left(&mut self, slot_i: usize) {
+        // (a file VMO a pager allows the growth of (STR2) leaves its note as a pager VMO does: its room was made at the attach)
         let gone = self
             .slots
             .get(slot_i)
             .and_then(|s| s.vmo.as_ref())
-            .and_then(|v| v.pager.map(|t| (v.uid, t.obj())));
+            .and_then(|v| {
+                v.pager
+                    .or_else(|| v.file.as_deref().and_then(|f| f.granter))
+                    .map(|t| (v.uid, t.obj()))
+            });
         if let Some((uid, obj)) = gone {
             self.pager_vmos = self.pager_vmos.saturating_sub(1);
             // (negative control `fault-aread-no-gone-note`: no note is left, and the waits for the VMO's pages are never ended)
@@ -8161,8 +9113,10 @@ impl Vmos {
             return Err(VmoGone); // (not reached: `end_slot` found the VMO there)
         };
         let (kind, job, pages, parent, place) = (v.kind, v.job, v.pages, v.parent, v.place);
-        let (charge, floor, hidden_paid) = (v.charge, v.leaf_floor, v.hidden_floor_paid);
-        let (frames_paid, large_pages) = (v.hidden_frames_paid, if v.large { pages } else { 0 });
+        let (charge, floor, hidden_paid) =
+            (v.charge, v.leaf_floor.get(), v.hidden_floor_paid.get());
+        let (frames_paid, large_pages) =
+            (v.hidden_frames_paid.get(), if v.large { pages } else { 0 });
         let unlisted = v.maps.is_empty();
         let batched = v.committed.len() > crate::aspace::RANGE_STEP;
         if v.notice_due {
@@ -8170,6 +9124,7 @@ impl Vmos {
             self.notices_due = self.notices_due.saturating_sub(1);
         }
         self.pager_vmo_left(slot_i);
+        self.file_released(slot_i);
         if self.live == 0 {
             self.free_zero(mm);
         }
@@ -8198,6 +9153,30 @@ impl Vmos {
         Ok(self.leave_parent(parent, place, cur))
     }
 
+    /// The VMO in slot `slot_i`, which is going, had a file record, or is a PRIVATE child made from a File of its source (STR7: `source` has one outside holder fewer, and its maker is told if it was the last).
+    #[inline(never)]
+    fn file_released(&mut self, slot_i: usize) {
+        let Some(v) = self.slots.get(slot_i).and_then(|s| s.vmo.as_ref()) else {
+            return;
+        };
+        let (file_node, source, exec) = (
+            v.file.as_deref().map(|f| f.append.st.node()),
+            v.out_file,
+            v.out_exec,
+        );
+        if let Some(node) = file_node {
+            self.file_recs = self.file_recs.saturating_sub(1);
+            self.node_retired(node);
+        }
+        if let Some(src) = source {
+            debug_assert!(
+                self.vmo(src.get()).is_some_and(|f| f.file.is_some()),
+                "the file of a counted copy is gone or has no record"
+            );
+            self.file_out_drop(src.get(), Hold { exec, write: false });
+        }
+    }
+
     /// Put the note of a pager VMO that went on the queue. The room is there (`reserve_pager_note`); a store whose room was not made (a host test's) makes it here.
     #[inline(never)]
     fn note_gone(&mut self, uid: u64, obj: crate::object::ObjId) {
@@ -8223,13 +9202,13 @@ impl Vmos {
     #[inline(never)]
     fn leave_parent(&mut self, parent: Option<Link>, place: u64, child: u64) -> Option<u64> {
         let l = parent?;
-        if let Some(mut p) = Self::vmo_in(&mut self.slots, l.id) {
+        if let Some(mut p) = Self::vmo_in(&mut self.slots, l.id.get()) {
             // (the seat is the child's own: a seat another node took, a merge's, is not removed)
             if p.children.get(place) == Some(child) {
                 p.children.remove(place);
             }
         }
-        Some(l.id)
+        Some(l.id.get())
     }
 
     /// What a VMO that goes gives back besides its pages: `credit_unattached`, and the large pages of a LARGE one (T318). A frame of its own (KT13).
@@ -8269,13 +9248,16 @@ impl Vmos {
         let committed = self.take_index(slot_i);
         let head = self.dying_head;
         let slot = &mut self.slots[slot_i];
+        let flags = u32::try_from(floor)
+            .unwrap_or(DYING_DMA - 1)
+            .min(DYING_DMA - 1)
+            | if charged { DYING_CHARGED } else { 0 }
+            | if dma { DYING_DMA } else { 0 };
         slot.dying = Some(DyingVmo {
             job,
+            floor_flags: flags,
             committed,
-            charged,
             charge,
-            leaf_floor: floor,
-            dma,
         });
         slot.dying_next = head;
         self.dying_head = slot_i as u32 + 1;
@@ -8306,57 +9288,38 @@ impl Vmos {
             self.dying_head = next;
             return self.dying_head != 0;
         };
-        let leaves = (d.committed.leaf_count() as u64).max(d.leaf_floor);
+        let leaves = (d.committed.leaf_count() as u64).max(d.leaf_floor());
+        // (STR4: nobody will store to a dying VMO: its grants go, and the leaves that held only them are credited below with the others)
+        d.committed.drop_grants();
         // (the ledger first, T311: the frames go back while it is held, so the audit, which takes it, does not see them gone from the leaf while
         // the family still counts them; a DMA VMO's are counted as DMA, not as the family's published frames, until the section's end)
         let _ = jobs.ledger();
-        let (mut n, mut freed) = (0usize, 0u64);
-        while n < budget {
-            let Some((pg, _)) = d.committed.next_entry_at_or_after(0) else {
-                break;
-            };
-            match d.committed.clear(pg) {
-                Entry::Frame(pfn) => {
-                    let dropped = mm.db.dec(pfn);
-                    debug_assert!(
-                        dropped.is_ok(),
-                        "a committed page holds the VMO's reference"
-                    );
-                    freed += 1;
-                }
-                // (T324: the slot goes back to its area)
-                Entry::Swap(slot) => {
-                    jobs.machine().swap().free(slot);
-                }
-                _ => {}
-            }
-            n += 1;
-        }
+        let (freed, elsewhere) = Self::drain_pages(&mut d.committed, (mm, jobs), budget);
         // (the charge goes back as the frames do, so that the machine cannot commit what is still held; a hidden node, which holds the source's frames
         // and is charged nothing, credits none; whatever of the charge no frame was held for goes with the last)
         let now = freed.min(d.charge);
         d.charge -= now;
         let ledger = jobs.ledger();
-        ledger.credit(d.job, Resource::Pages, now);
-        if d.dma {
+        ledger.credit(d.job, Resource::Pages, now.saturating_sub(elsewhere));
+        if d.dma() {
             // (its frames leave the DMA backstop as they go back: D4)
             self.dma.give_back(freed);
         }
-        if d.charged {
+        if d.charged() {
             ledger.credit(
                 d.job,
                 Resource::KernelBytes,
-                (leaves - (d.committed.leaf_count() as u64).max(d.leaf_floor))
+                (leaves - (d.committed.leaf_count() as u64).max(d.leaf_floor()))
                     .saturating_mul(crate::pagemap::LEAF_BYTES),
             );
         }
         if d.committed.next_entry_at_or_after(0).is_none() {
             ledger.credit(d.job, Resource::Pages, d.charge);
-            if d.charged {
+            if d.charged() {
                 ledger.credit(
                     d.job,
                     Resource::KernelBytes,
-                    d.leaf_floor.saturating_mul(crate::pagemap::LEAF_BYTES),
+                    d.leaf_floor().saturating_mul(crate::pagemap::LEAF_BYTES),
                 );
             }
             ledger.release(d.job);
@@ -8371,6 +9334,44 @@ impl Vmos {
             self.flag(&DRAIN_PENDING, false);
         }
         more
+    }
+
+    /// Take up to `budget` pages out of a dying VMO's index: the frames' references go (and the swap slots), a page a writer pays for is credited to the writer first (STR5, `payer::drain_unpay`).
+    /// Returns the frames freed and the pages a writer paid for. A frame of its own (KT13).
+    #[inline(never)]
+    fn drain_pages<M: PhysMem>(
+        committed: &mut crate::pagemap::PageMap,
+        (mm, jobs): (&mut Mm<M>, &mut dyn JobsAt),
+        budget: usize,
+    ) -> (u64, u64) {
+        let (mut n, mut freed, mut elsewhere) = (0usize, 0u64, 0u64);
+        let mut run = payer::DirtyRun::new();
+        while n < budget {
+            let Some((pg, _)) = committed.next_entry_at_or_after(0) else {
+                break;
+            };
+            // (STR5: a page a writer pays for is credited to the writer first)
+            elsewhere = elsewhere.saturating_add(payer::drain_unpay(committed, jobs, pg, &mut run));
+            match committed.clear(pg) {
+                Entry::Frame(pfn) => {
+                    let dropped = mm.db.dec(pfn);
+                    debug_assert!(
+                        dropped.is_ok(),
+                        "a committed page holds the VMO's reference"
+                    );
+                    freed = freed.saturating_add(1);
+                }
+                // (T324: the slot goes back to its area)
+                Entry::Swap(slot) => {
+                    jobs.machine().swap().free(slot);
+                }
+                _ => {}
+            }
+            n = n.saturating_add(1);
+        }
+        // (STR6: the count of the writers' pages that went, and their uses, once the credits are all made)
+        run.settle(jobs.ledger());
+        (freed, elsewhere)
     }
 
     /// Drain every dying VMO (the host tests, which have no switch points to run it between).
@@ -8415,11 +9416,38 @@ impl Vmos {
         data: &[u8],
         at: &mut PlanAt,
     ) -> Result<bool, VmoError> {
+        // (STR3: only a stream write makes pages past the end of a file a pager made, in the section that moves the length (`write_step_any`): a write by handle is bounded by the end as
+        // it is now, in this section, so a cut that came since the call's own check cannot be followed by a page past the new end)
+        if let Some(end) = self.vmo(id).filter(|v| v.has_pager()).map(Vmo::file_end) {
+            if offset.saturating_add(data.len() as u64) > end.saturating_mul(PAGE_SIZE) {
+                return Err(VmoError::OutOfRange);
+            }
+        }
+        self.write_step_any(mm, jobs, id, offset, data, at)
+    }
+
+    /// `write_step` with no bound at the end of a file a pager made: the stream write's own (`file_write_step`) and the zeroing it does.
+    #[allow(clippy::arithmetic_side_effects)]
+    // INVARIANT: as `write_step`
+    pub(crate) fn write_step_any<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        offset: u64,
+        data: &[u8],
+        at: &mut PlanAt,
+    ) -> Result<bool, VmoError> {
         let Some((first, end)) = self.write_range(id, offset, data.len())? else {
             return Ok(true);
         };
         if !self.plan_range(id, (first, end), PlanFor::Write, at)? {
             return Ok(false);
+        }
+        // (STR4: in the section that applies the plan, a write through a File of a trapped VMO finds every page it dirties dirty or granted: the server's grant is spent by the write, and a
+        // revoke cannot come between this look and the marks below)
+        if at.trap && self.trap_wants(id, (first, end)) {
+            return Err(VmoError::NeedPager);
         }
         self.write_apply(mm, jobs, id, first, at)?;
         self.write_copy(mm, id, offset, data);
@@ -8502,7 +9530,7 @@ impl Vmos {
     ) -> Result<(), VmoError> {
         self.plan_recheck(id, first, PlanFor::Write, at);
         self.write_held_off(id, first, &at.pages)?;
-        self.write_make(mm, jobs, id, first, &at.pages)?;
+        self.write_make(mm, jobs, id, first, (&at.pages, at.actor()))?;
         // (4) the takeovers: the leaf is there, so the index needs no memory and no charge, and nothing touched the node or its other children since the plan
         for (page, p) in (first..).zip(at.pages.iter()) {
             let Planned::Take {
@@ -8548,8 +9576,56 @@ impl Vmos {
         jobs: &mut dyn JobsAt,
         id: u64,
         first: u64,
-        pages: &[Planned],
+        (pages, actor): (&[Planned], Option<JobId>),
     ) -> Result<(), VmoError> {
+        let (mut done, mut holes) = Self::write_rooms(pages)?;
+        // (STR3: a file VMO a pager made was charged nothing for its size, and a page the pager supplies is charged as it comes: the page a write makes is charged now, and given
+        // back by the undo as it goes with the VMO's other frames)
+        let paid = self.file_pages_charge(jobs, id, pages, actor)?;
+        let made = self.write_made(
+            mm,
+            jobs,
+            (id, first),
+            (pages, actor),
+            (&mut done, &mut holes),
+        );
+        if made.is_err() {
+            self.file_pages_credit(jobs, id, paid);
+        }
+        made
+    }
+
+    /// The frames and leaves of a write's apply and the writer's payment, all undone on a refusal (`write_undo`; the charge of the pages a file made is given back by the caller). A frame of its own (KT13).
+    #[inline(never)]
+    fn write_made<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        (id, first): (u64, u64),
+        (pages, actor): (&[Planned], Option<JobId>),
+        (done, holes): (&mut alloc::vec::Vec<(u64, bool)>, &mut alloc::vec::Vec<u64>),
+    ) -> Result<(), VmoError> {
+        // (2) the new frames, (3) a leaf for every takeover; the copy log as it was, for the undo
+        let log = self.log_mark();
+        let made = match self.write_fresh(mm, jobs, (id, first), pages, done) {
+            Ok(()) => self.write_leaves(jobs, (id, first), pages, holes),
+            Err(e) => Err(e),
+        };
+        // (STR5: the writer pays for the pages it dirties: the last step that can be refused, so that a refusal is undone with the frames this call made and the charge it took)
+        let made = if made.is_ok() {
+            self.write_pay(jobs, id, first, (pages, actor))
+        } else {
+            made
+        };
+        if made.is_err() {
+            self.write_undo(mm, jobs, id, (done, holes), log);
+        }
+        made
+    }
+
+    /// The two vectors a write's apply fills (the frames it makes, the leaves it takes over), with their room reserved: `NoMemory` and nothing taken otherwise. A frame of its own (KT13).
+    #[inline(never)]
+    fn write_rooms(pages: &[Planned]) -> Result<Rooms, VmoError> {
         let fresh = pages
             .iter()
             .filter(|p| matches!(p, Planned::Make(_)))
@@ -8565,17 +9641,66 @@ impl Vmos {
         holes
             .try_reserve_exact(takes)
             .map_err(|_| VmoError::NoMemory)?;
-        // (2) the new frames, (3) a leaf for every takeover; the copy log as it was, for the undo
-        let log = self.log_mark();
-        let made = match self.write_fresh(mm, jobs, (id, first), pages, &mut done) {
-            Ok(()) => self.write_leaves(jobs, (id, first), pages, &mut holes),
-            Err(e) => Err(e),
+        Ok((done, holes))
+    }
+
+    /// The writer's payment for the pages of a write (`pay_core`). A frame of its own (KT13).
+    #[inline(never)]
+    fn write_pay(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        first: u64,
+        (pages, actor): (&[Planned], Option<JobId>),
+    ) -> Result<(), VmoError> {
+        self.pay_core(jobs, id, first, (Some(pages), pages.len(), actor))
+    }
+
+    /// STR3: the pages a write makes in a file VMO a pager made are charged to its job before they are made (`Quota` or `NoMemory`, nothing changed), and counted in the VMO's
+    /// `charge` as the pages a pager supplies are, so that they go back as the frames go. Returns what was charged (0 for any other VMO). A frame of its own (KT13).
+    #[inline(never)]
+    fn file_pages_charge(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        pages: &[Planned],
+        actor: Option<JobId>,
+    ) -> Result<(u64, JobId), VmoError> {
+        let Some(v) = self.vmo(id) else {
+            return Err(VmoError::Gone);
         };
-        if let Err(e) = made {
-            self.write_undo(mm, jobs, id, (&done, &holes), log);
-            return Err(e);
+        if !v.has_pager() {
+            return Ok((0, v.job));
         }
-        Ok(())
+        // (STR5: the pages a write grows are the writer's to pay for, `charge(writer, 1)` for each: the server's job is not asked for what a client wrote)
+        let job = v.writer(actor).unwrap_or(v.job);
+        let fresh = pages
+            .iter()
+            .filter(|p| matches!(p, Planned::Make(hit) if !matches!(hit, Some(Hit::Frame(..) | Hit::Swapped))))
+            .count() as u64;
+        if fresh == 0 {
+            return Ok((0, job));
+        }
+        // (STR6: a refusal at a job's limit is noted, for the `a2` of a stream write refused at it: `Jobs::take_refusal`)
+        jobs.ledger()
+            .charge_pages_lvl(job, fresh)
+            .map_err(Self::refusal)?;
+        if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
+            v.charge = v.charge.saturating_add(fresh);
+        }
+        Ok((fresh, job))
+    }
+
+    /// Give back what `file_pages_charge` charged, for a write that was undone.
+    #[inline(never)]
+    fn file_pages_credit(&mut self, jobs: &mut dyn JobsAt, id: u64, (paid, job): (u64, JobId)) {
+        if paid == 0 {
+            return;
+        }
+        if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
+            v.charge = v.charge.saturating_sub(paid);
+            jobs.ledger().credit(job, Resource::Pages, paid);
+        }
     }
 
     /// Step 2 of a write's apply: a new frame for each `Make` page, each recorded in `done` (the page, and whether it was a hole) for the undo. A frame of its own (KT13).
@@ -8627,6 +9752,14 @@ impl Vmos {
         }
         v.put(jobs, page, None).map_err(VmoError::from_status)?;
         Ok(true)
+    }
+
+    /// The fault a refusal of the writer's payment ends in (`pay_core`): the job's limit, or no memory for the record.
+    fn fault_error_of(e: VmoError) -> FaultError {
+        match e {
+            VmoError::Quota => FaultError::Quota,
+            _ => FaultError::NoMemory,
+        }
     }
 
     /// The status of a fault the apply of a plan met: what a write or commit answers (`Fenced` is `Busy`, the SNAPSHOT or supply fence: the caller waits and calls again).
@@ -8815,6 +9948,15 @@ impl Vmos {
         left: &mut usize,
     ) -> Result<Option<Planned>, VmoError> {
         let hit = Self::hit_of(found);
+        // (STR3: a page at or past the end of a file is no page of the pager's. A write makes a zero page of its own, or keeps one it owns (the pages a stream write adds are the
+        // kernel's zeros, and the pager is not asked for them); a read or a commit is refused)
+        if self.found_past_end(found, (false, 0)) {
+            return match (kind, hit) {
+                (PlanFor::Write, Some(Hit::Frame(_, true))) => Ok(Some(Planned::Own)),
+                (PlanFor::Write, _) => Ok(Some(Planned::Make(None))),
+                _ => Err(VmoError::OutOfRange),
+            };
+        }
         match hit {
             Some(Hit::Frame(_, true)) => Ok(Some(Planned::Own)),
             Some(Hit::Frame(pfn, false)) => {
@@ -9088,6 +10230,10 @@ impl Vmos {
                 return Err(VmoError::Busy);
             }
         }
+        // (STR3: a read at or past the end of a file is refused, and asks nothing)
+        if self.found_past_end(&found, (false, 0)) {
+            return Err(VmoError::OutOfRange);
+        }
         // (MM9) a page of a pager's VMO that nobody has supplied is asked for, not read as zeros; (T324) out on swap: the page is asked of the swap pager (the need
         // names the area), and it is not zeros: the caller waits as for a pager's page
         match Self::hit_of(&found) {
@@ -9319,7 +10465,8 @@ impl Vmos {
             return Err(VmoError::NoMemory);
         }
         // (a RESERVE VMO: the pages nobody shows a frame for are the ones committed now; one that is inherited is committed already)
-        let fresh = if vmo.reserve {
+        // (STR16: so is a page of a file a pager made that the kernel zero-fills: a page the VMO's job pays for as a zero-filled fault's is)
+        let fresh = if vmo.reserve || vmo.has_pager() {
             pages
                 .iter()
                 .filter(|p| {
@@ -9421,6 +10568,11 @@ impl Vmos {
         self.is_committed(id, first, pages)
     }
 
+    /// Was VMO `id` made as a child (`vmo_create_child`, `file_copy`, a clone of a region), and not merely hung under a hidden node as the source of a SNAPSHOT (STR21, the VMO topic's CHILD)?
+    pub fn is_child(&self, id: u64) -> bool {
+        self.vmo(id).is_some_and(|v| v.had_parent == Lineage::Child)
+    }
+
     /// Is the VMO one whose pages a pager supplies (made by `create_pager_in`)?
     pub fn is_pager(&self, id: u64) -> bool {
         self.vmo(id).is_some_and(|v| v.pager.is_some())
@@ -9476,13 +10628,13 @@ impl Vmos {
             .iter()
             .filter_map(|s| s.vmo.as_ref())
             .filter(|v| v.kind == VmoKind::Plain)
-            .map(|v| v.charge)
+            .map(|v| v.charge.saturating_add(v.hidden_frames_paid.get()))
             .sum::<u64>()
             .saturating_add(
                 self.slots
                     .iter()
                     .filter_map(|s| s.dying.as_ref())
-                    .filter(|d| !d.dma)
+                    .filter(|d| !d.dma())
                     .map(|d| d.charge)
                     .sum::<u64>(),
             )
@@ -9501,7 +10653,7 @@ impl Vmos {
                 self.slots
                     .iter()
                     .filter_map(|s| s.dying.as_ref())
-                    .filter(|d| !d.dma)
+                    .filter(|d| !d.dma())
                     .map(|d| d.committed.len() as u64)
                     .sum::<u64>(),
             )
@@ -9523,13 +10675,30 @@ impl Vmos {
     /// The `KernelBytes` the indexes of all live VMOs of `job` hold (hidden nodes included): what the job's usage must contain for them (tests
     /// and audits).
     pub fn index_bytes_of_job(&self, job: JobId) -> u64 {
+        // (STR5: the blocks of payers that were charged to `job`, in whichever VMO their leaves are)
+        let owner = job.index().saturating_add(1);
+        let blocks: u64 = self
+            .slots
+            .iter()
+            .map(|s| {
+                s.vmo
+                    .as_ref()
+                    .map_or(0, |v| v.committed.payer_blocks_of(owner))
+                    .saturating_add(
+                        s.dying
+                            .as_ref()
+                            .map_or(0, |d| d.committed.payer_blocks_of(owner)),
+                    )
+            })
+            .sum();
+        let blocks = blocks.saturating_mul(crate::pagemap::PAYER_BYTES);
         self.slots
             .iter()
             .filter_map(|s| s.vmo.as_ref())
             .filter(|v| v.job == job && v.index_charged())
             .map(|v| {
                 v.leaves_charged()
-                    .saturating_add(v.hidden_floor_paid)
+                    .saturating_add(v.hidden_floor_paid.get())
                     .saturating_mul(crate::pagemap::LEAF_BYTES)
             })
             .sum::<u64>()
@@ -9537,14 +10706,15 @@ impl Vmos {
                 self.slots
                     .iter()
                     .filter_map(|s| s.dying.as_ref())
-                    .filter(|d| d.job == job && d.charged)
+                    .filter(|d| d.job == job && d.charged())
                     .map(|d| {
                         (d.committed.leaf_count() as u64)
-                            .max(d.leaf_floor)
+                            .max(d.leaf_floor())
                             .saturating_mul(crate::pagemap::LEAF_BYTES)
                     })
                     .sum::<u64>(),
             )
+            .saturating_add(blocks)
     }
 
     /// Pages of VMO `id` that have a frame now (committed by a fault, a write or `commit`).
@@ -9645,7 +10815,7 @@ impl Vmos {
             // and it stays as it was; a RESERVE VMO commits nothing by growing)
             if new > v.pages && !v.tracked() {
                 let floor = new.div_ceil(crate::pagemap::CHUNK);
-                let leaves = v.leaf_floor.max(v.committed.leaf_count() as u64);
+                let leaves = v.leaf_floor.get().max(v.committed.leaf_count() as u64);
                 let more = (v.committed.leaf_count() as u64)
                     .max(floor)
                     .saturating_sub(leaves);
@@ -9653,7 +10823,7 @@ impl Vmos {
                 let maps = u64::from(v.promised_bytes() == 0 && more > 0);
                 Self::charge_whole(jobs, v.job, new.saturating_sub(v.pages), more, maps)?;
                 v.charge = v.charge.saturating_add(new.saturating_sub(v.pages));
-                v.leaf_floor = floor.max(v.leaf_floor);
+                v.leaf_floor = Cnt::new(floor.max(v.leaf_floor.get()));
             }
             // (a shrink sheds the leaves past the new end at its end, built ones among them, and its floor is cut to the new size: what the VMO
             // promises then, which can be more than now, is granted here, where the call can still be refused: NO_MEMORY, and nothing changes; OD230)
@@ -9671,6 +10841,11 @@ impl Vmos {
             }
             v.pages = new;
             v.set_inherit(v.inherit.min(new));
+            // (STR1: the content is never longer than the VMO; a shrink with no steps cuts it in the hold that cuts the size, one with steps when it ends, `range_end`: a shrink
+            // that is rolled back leaves it alone, and the file calls read it clamped to the size meanwhile, `Vmos::file_content`)
+            if first >= end {
+                v.cut_content();
+            }
         }
         if first < end {
             v.kept = false;
@@ -9792,7 +10967,7 @@ impl Vmos {
         let start = match parent {
             Some(l) if !windowed => pg
                 .checked_add(l.offset)
-                .and_then(|up| self.chain_start(l.id, up, None)),
+                .and_then(|up| self.chain_start(l.id.get(), up, None)),
             _ => self.chain_start(id, pg, None),
         };
         if let Some(start) = start {
@@ -10125,16 +11300,17 @@ impl Vmos {
         let mut kept = false;
         if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
             held = v.holder.range;
+            let progress = v.holder.at;
             if held {
                 v.holder = Holder::NONE;
                 v.ended = v.ended.wrapping_add(1);
             }
             kept = core::mem::take(&mut v.kept);
-            if let Some((pages, inherit)) = v.restore.take() {
-                if !finished {
-                    v.pages = pages;
-                    v.set_inherit(inherit);
-                } else {
+            if !finished {
+                v.roll_back_shrink(progress);
+            } else if v.restore.take().is_some() {
+                {
+                    v.cut_content();
                     // a shrink that ran to its end gives back the pages and the index leaves the tail was charged for: the leaves a removal
                     // kept, empty, past the new end go (counted before, so each is credited), and the floor is cut to the leaves the VMO can
                     // still have (a RESERVE VMO's, which a SNAPSHOT may have raised, to no fewer than it holds), so it promises none it cannot
@@ -10145,14 +11321,16 @@ impl Vmos {
                         v.committed.trim();
                     }
                     if v.tracked() {
-                        v.leaf_floor = v
-                            .leaf_floor
-                            .min(leaves.max(v.committed.leaf_count() as u64));
+                        v.leaf_floor = Cnt::new(
+                            v.leaf_floor
+                                .get()
+                                .min(leaves.max(v.committed.leaf_count() as u64)),
+                        );
                     } else {
                         let give = v.charge.saturating_sub(v.pages);
                         v.charge = v.charge.saturating_sub(give);
                         jobs.ledger().credit(v.job, Resource::Pages, give);
-                        v.leaf_floor = leaves;
+                        v.leaf_floor = Cnt::new(leaves);
                     }
                     let back = before.saturating_sub(v.leaves_charged());
                     jobs.ledger().credit(
@@ -10191,7 +11369,7 @@ impl Vmos {
     }
 
     /// Run the steps of a call `range_begin` started to the end (nothing to unmap: the caller did it, or the VMO is not mapped).
-    fn range_run<M: PhysMem>(
+    pub fn range_run<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
         jobs: &mut dyn JobsAt,
@@ -10284,14 +11462,15 @@ impl Vmos {
         jobs: &mut dyn JobsAt,
         id: u64,
         page: u64,
-        (write, may_take, commit): (bool, bool, bool),
+        (write, may_take, commit, viewed): (bool, bool, bool, bool),
+        actor: Option<JobId>,
         rs: &mut Resume,
     ) -> Result<Pg, FaultError> {
-        if let Some(r) = self.page_early(mm, id, page, write, rs) {
+        if let Some(r) = self.page_early(mm, jobs, (id, page), ((write, viewed), actor), rs) {
             return r;
         }
-        let found = self.page_found(mm, jobs, (id, page), (write, may_take, commit), rs)?;
-        self.page_done(mm, jobs, (id, page), found)
+        let found = self.page_found(mm, jobs, (id, page), (write, may_take, commit, viewed), rs)?;
+        self.page_done(mm, jobs, (id, page), found, (write, actor))
     }
 
     /// `page_for` with what the family showed: the frame to map, a new frame made for the VMO, or that the slice ended. A frame of its own (KT13).
@@ -10302,8 +11481,10 @@ impl Vmos {
         jobs: &mut dyn JobsAt,
         (id, page): (u64, u64),
         found: PageFound,
+        (write, actor): (bool, Option<JobId>),
     ) -> Result<Pg, FaultError> {
         match found {
+            PageFound::Zero => self.zero_fill_page(mm, jobs, (id, page), (write, actor)),
             PageFound::Done(pfn, own, holder) => Ok(Pg::Got { pfn, own, holder }),
             PageFound::Make(hit, inherits) => {
                 let (pfn, own) = self.page_make(mm, jobs, id, page, hit, inherits)?;
@@ -10323,19 +11504,19 @@ impl Vmos {
     fn page_early<M: PhysMem>(
         &mut self,
         mm: &mut Mm<M>,
-        id: u64,
-        page: u64,
-        write: bool,
+        jobs: &mut dyn JobsAt,
+        (id, page): (u64, u64),
+        ((write, viewed), actor): ((bool, bool), Option<JobId>),
         rs: &mut Resume,
     ) -> Option<Result<Pg, FaultError>> {
         if self.fenced(id, page, write) {
             self.post_fence(id);
             return Some(Err(FaultError::Fenced));
         }
-        if let Some(r) = self.read_only_page(mm, id, page, write, rs) {
+        if let Some(r) = self.read_only_page(mm, id, page, (write, viewed), rs) {
             return Some(r);
         }
-        let r = self.pager_page(id, page, write)?;
+        let r = self.pager_page(jobs, id, page, (write, actor))?;
         Some(r.map(|(pfn, own)| Pg::Got {
             pfn,
             own,
@@ -10417,7 +11598,7 @@ impl Vmos {
         mm: &mut Mm<M>,
         jobs: &mut dyn JobsAt,
         (id, page): (u64, u64),
-        flags: (bool, bool, bool),
+        flags: (bool, bool, bool, bool),
         rs: &mut Resume,
     ) -> Result<PageFound, FaultError> {
         let v = self.vmo(id).ok_or(FaultError::VmoGone)?;
@@ -10448,12 +11629,16 @@ impl Vmos {
         mm: &mut Mm<M>,
         jobs: &mut dyn JobsAt,
         (id, page): (u64, u64),
-        (flags, (reserve, inherits)): ((bool, bool, bool), (bool, bool)),
+        (flags, (reserve, inherits)): ((bool, bool, bool, bool), (bool, bool)),
         found: &ChainStep,
         rs: &mut Resume,
     ) -> Result<PageFound, FaultError> {
-        let (write, _, commit) = flags;
+        let (write, _, commit, viewed) = flags;
         let hit = Self::hit_of(found);
+        // (STR3: a touch at or past the end of a file fails at once, whatever the family shows there, and asks the pager for nothing)
+        if self.found_past_end(found, (viewed, id)) {
+            return Err(FaultError::PastEnd);
+        }
         if let (Some(Hit::Frame(pfn, own)), ChainStep::Found { node, page: at, .. }) = (hit, *found)
         {
             if own || !write {
@@ -10472,8 +11657,8 @@ impl Vmos {
         }
         // (MM9) a page nobody has, in a family that has a pager: it is asked for, not zero
         if hit.is_none() {
-            if let Some(e) = self.need_fault(found) {
-                return Err(e);
+            if let Some(e) = self.absent_page_answer(found, id) {
+                return e;
             }
         }
         self.page_found_rest(mm, jobs, (id, page), (flags, found), (hit, inherits), rs)
@@ -10515,7 +11700,7 @@ impl Vmos {
         mm: &mut Mm<M>,
         jobs: &mut dyn JobsAt,
         (id, page): (u64, u64),
-        ((write, may_take, _), found): ((bool, bool, bool), &ChainStep),
+        ((write, may_take, _, _), found): ((bool, bool, bool, bool), &ChainStep),
         (hit, inherits): (Option<Hit>, bool),
         rs: &mut Resume,
     ) -> Result<PageFound, FaultError> {
@@ -10583,6 +11768,26 @@ impl Vmos {
         self.post_need_for(found).map(FaultError::NeedPager)
     }
 
+    /// The fault of a store to page `page` of trapped VMO `id` that has no grant: the need of the grant is posted (`PagerNeed` with the key `GRANT_KEY + page`) and the fault says so. A frame of its own (KT13).
+    #[inline(never)]
+    fn grant_fault(&mut self, id: u64, page: u64) -> FaultError {
+        match self.post_grant_need(id, page, 1) {
+            Some(need) => FaultError::NeedPager(need),
+            None => FaultError::NoMemory,
+        }
+    }
+
+    /// Does a write through a File over pages `first .. end` of VMO `id` need a grant it does not have? The need of the first such page is posted for the `pages` the write covers from it.
+    /// `false` for a VMO that is not trapped. A frame of its own (KT13).
+    #[inline(never)]
+    fn trap_wants(&mut self, id: u64, (first, end): (u64, u64)) -> bool {
+        let Some(page) = self.first_ungranted(id, first, end) else {
+            return false;
+        };
+        let _ = self.post_grant_need(id, page, end.saturating_sub(page));
+        true
+    }
+
     /// The fault of a touch of a page that is out on swap (T324): the swap pager is asked for it, and the access waits; `NoRegion` when the page is not on swap
     /// after all. A frame of its own (KT13).
     #[inline(never)]
@@ -10600,16 +11805,29 @@ impl Vmos {
     #[inline(never)]
     fn pager_page(
         &mut self,
+        jobs: &mut dyn JobsAt,
         id: u64,
         page: u64,
-        write: bool,
+        (write, actor): (bool, Option<JobId>),
     ) -> Option<Result<(Pfn, bool), FaultError>> {
         let v = self.vmo(id).filter(|v| v.pager.is_some() && !v.read_only)?;
         if page >= v.pages {
             return None;
         }
+        // (STR3: a frame left at or past the end of the file is not shown)
+        if page >= v.file_end() {
+            return Some(Err(FaultError::PastEnd));
+        }
         let pfn = v.committed.get(page)?;
         if write {
+            // (STR4: a store, through a mapping or a kernel copy, to a page of a trapped VMO that is neither dirty nor granted waits for the server's grant; the server's own mapping is no exception)
+            if v.has_pager() && !v.committed.admits_dirty(page) {
+                return Some(Err(self.grant_fault(id, page)));
+            }
+            // (STR5: the job whose store this is pays for the page it makes dirty, before it is dirty: a job with no room for it takes the refusal, QUOTA, and the page stays clean)
+            if let Err(e) = self.pay_core(jobs, id, page, (None, 1, actor)) {
+                return Some(Err(Self::fault_error_of(e)));
+            }
             self.mark_dirty(id, page);
             return Some(Ok((pfn, true)));
         }
@@ -10625,7 +11843,7 @@ impl Vmos {
         mm: &mut Mm<M>,
         id: u64,
         page: u64,
-        write: bool,
+        (write, viewed): (bool, bool),
         rs: &mut Resume,
     ) -> Option<Result<Pg, FaultError>> {
         let v = self.vmo(id).filter(|v| v.read_only)?;
@@ -10639,7 +11857,7 @@ impl Vmos {
         let Some(found) = self.climb(&start, ChainGoal::Entry, rs) else {
             return Some(Ok(Pg::More));
         };
-        Some(self.read_only_answer(mm, &found))
+        Some(self.read_only_answer(mm, &found, (viewed, id)))
     }
 
     /// `read_only_page` once the climb has found what the family shows. A frame of its own (KT13).
@@ -10648,7 +11866,11 @@ impl Vmos {
         &mut self,
         mm: &mut Mm<M>,
         found: &ChainStep,
+        via: (bool, u64),
     ) -> Result<Pg, FaultError> {
+        if self.found_past_end(found, via) {
+            return Err(FaultError::PastEnd);
+        }
         match (Self::hit_of(found), *found) {
             (Some(Hit::Frame(pfn, own)), ChainStep::Found { node, page: at, .. }) => Ok(Pg::Got {
                 pfn,
@@ -10712,6 +11934,7 @@ impl Vmos {
     }
 
     /// What the logger's run holds now, for `log_unwind`.
+    #[inline(never)]
     fn log_mark(&self) -> LogMark {
         match self.copy_log.run(self.logger) {
             Some(run) => LogMark {
@@ -10735,7 +11958,7 @@ impl Vmos {
         (no_hit, inherits): (bool, bool),
         (copies, holder_flushes): (bool, bool),
     ) -> bool {
-        if no_hit && !inherits && !vmo.had_parent {
+        if no_hit && !inherits && !vmo.had_parent.any() {
             !vmo.children.is_empty()
         } else {
             (copies && !holder_flushes && !vmo.maps.is_empty())
@@ -10781,6 +12004,214 @@ impl Vmos {
         }
     }
 
+    /// A page nobody has, in a family that has a pager: the pager is asked for it (`Some(Err)`), or, STR16, it is a page of the file VMO itself that the kernel zero-fills, made by the fault with the
+    /// page's charge and not by `page_make` alone, which charges nothing (`Some(Ok(Zero))`); `None`: no pager is involved. A frame of its own (KT13).
+    #[inline(never)]
+    fn absent_page_answer(
+        &mut self,
+        found: &ChainStep,
+        id: u64,
+    ) -> Option<Result<PageFound, FaultError>> {
+        if let Some(e) = self.need_fault(found) {
+            return Some(Err(e));
+        }
+        self.zero_fills_here(found, id)
+            .then_some(Ok(PageFound::Zero))
+    }
+
+    /// STR16: did the climb end at a page of VMO `id` itself (the file VMO a pager made, not a child that reads through it) that the kernel zero-fills? A frame of its own (KT13).
+    #[inline(never)]
+    fn zero_fills_here(&self, found: &ChainStep, id: u64) -> bool {
+        let ChainStep::Found {
+            entry: Entry::None,
+            pager: (node, page),
+            ..
+        } = *found
+        else {
+            return false;
+        };
+        node == id && self.vmo(id).is_some_and(|v| v.zero_filled(page))
+    }
+
+    /// STR16: the fault (or kernel copy) on a page of a file VMO a pager made that the kernel zero-fills: **a page the kernel makes, charged and recorded like any other of a file**, in one section,
+    /// and the pager is asked nothing. A load maps it read-only, a store owns it (dirty).
+    #[inline(never)]
+    fn zero_fill_page<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        (id, page): (u64, u64),
+        (write, actor): (bool, Option<JobId>),
+    ) -> Result<Pg, FaultError> {
+        // (the charges of this section are made by design, amendment item 6 and the owner's ruling of STR16: a hole is a page the kernel makes, and the job of the VMO (or the writer) pays for it and for
+        // its index leaf, as for a page a supply brings. They are counted with a stack's growth, not as a fault's charge (`debug_stat` 265, OD224 (2)): that counter is for a fault that charges by accident)
+        // (a store that only waits for its grant makes nothing, and does not enter the ledger's gate: the bracket is opened after the grant check)
+        if write {
+            self.zero_fill_grant(id, page)?;
+        }
+        let mark = jobs.growth_begin();
+        let made = if write {
+            self.zero_fill_store(mm, jobs, (id, page), actor)
+        } else {
+            self.zero_fill_load(mm, jobs, (id, page))
+        };
+        jobs.growth_end(mark);
+        let pfn = made?;
+        Ok(Pg::Got {
+            pfn,
+            own: write,
+            holder: Some((id, page)),
+        })
+    }
+
+    /// A **read** of a page the kernel zero-fills: a kernel supply of a zero page, charged one page to the VMO's job as `supply_page` charges (amendment item 6: a clean page of a pager's VMO is the
+    /// VMO's job's), clean, with no mark, mapped read-only. It goes through `page_make`, so a PRIVATE child that read the page before (the shared zero frame) is logged as a mapping of an older
+    /// version. A refusal (`Quota`, `NoMemory`) changes nothing. A frame of its own (KT13).
+    #[inline(never)]
+    fn zero_fill_load<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        (id, page): (u64, u64),
+    ) -> Result<Pfn, FaultError> {
+        let v = self.vmo(id).ok_or(FaultError::VmoGone)?;
+        let (job, inherits) = (v.job, v.parent.is_some());
+        jobs.ledger()
+            .charge(job, Resource::Pages, 1)
+            .map_err(|e| Self::fault_error_of(Self::refusal(e)))?;
+        match self.page_make(mm, jobs, id, page, None, inherits) {
+            Ok((pfn, _)) => {
+                if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
+                    v.charge = v.charge.saturating_add(1);
+                }
+                Ok(pfn)
+            }
+            Err(e) => {
+                jobs.ledger().credit(job, Resource::Pages, 1);
+                Err(e)
+            }
+        }
+    }
+
+    /// A **store** into a page the kernel zero-fills, in this order: (1) the grant, for a trapped VMO (checked by `zero_fill_page` before this, `admits_dirty`, else the grant's need, as `pager_page` has it); (2) the charge, to the writer or
+    /// to the VMO's job (`file_pages_charge`, as a page a write grows); (3) the zeroed frame; (4) the payer recorded (`pay_core`, with the page as made); (5) the page dirty. A refusal undoes what the
+    /// section did. A frame of its own (KT13).
+    #[inline(never)]
+    fn zero_fill_store<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        (id, page): (u64, u64),
+        actor: Option<JobId>,
+    ) -> Result<Pfn, FaultError> {
+        let paid = self.zero_fill_charge(jobs, id, actor)?;
+        self.zero_fill_make(mm, jobs, (id, page), (actor, paid))
+    }
+
+    /// Steps 3 to 5 of `zero_fill_store`: the zeroed frame, the payer and the dirty page; a refusal gives back the frame and the charge. A frame of its own (KT13).
+    #[inline(never)]
+    fn zero_fill_make<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        (id, page): (u64, u64),
+        (actor, paid): (Option<JobId>, (u64, JobId)),
+    ) -> Result<Pfn, FaultError> {
+        let log = self.log_mark();
+        let pfn = match self.zero_fill_frame(mm, jobs, (id, page)) {
+            Ok(pfn) => pfn,
+            Err(e) => {
+                self.file_pages_credit(jobs, id, paid);
+                return Err(e);
+            }
+        };
+        self.zero_fill_finish(mm, jobs, (id, page), (actor, paid, log))?;
+        Ok(pfn)
+    }
+
+    /// Step 1 of `zero_fill_store`: a store to a page of a trapped VMO that is neither dirty nor granted waits for the server's grant. A frame of its own (KT13).
+    #[inline(never)]
+    fn zero_fill_grant(&mut self, id: u64, page: u64) -> Result<(), FaultError> {
+        let v = self.vmo(id).ok_or(FaultError::VmoGone)?;
+        if v.has_pager() && !v.committed.admits_dirty(page) {
+            return Err(self.grant_fault(id, page));
+        }
+        Ok(())
+    }
+
+    /// Steps 4 and 5 of `zero_fill_store`: the payer recorded and the page dirty; on a refusal the frame and the charge are undone. A frame of its own (KT13).
+    #[inline(never)]
+    fn zero_fill_finish<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        (id, page): (u64, u64),
+        (actor, paid, log): (Option<JobId>, (u64, JobId), LogMark),
+    ) -> Result<(), FaultError> {
+        if let Err(e) = self.zero_fill_pay(jobs, (id, page), actor) {
+            self.log_unwind(log);
+            self.zero_fill_undo(mm, jobs, (id, page), paid);
+            return Err(e);
+        }
+        self.mark_dirty(id, page);
+        Ok(())
+    }
+
+    /// Step 2 of `zero_fill_store`: the page's charge. A frame of its own (KT13).
+    #[inline(never)]
+    fn zero_fill_charge(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        id: u64,
+        actor: Option<JobId>,
+    ) -> Result<(u64, JobId), FaultError> {
+        self.file_pages_charge(jobs, id, &[Planned::Make(None)], actor)
+            .map_err(Self::fault_error_of)
+    }
+
+    /// Step 3: the zeroed frame, in the index (`page_make`, which logs a copy a PRIVATE child may still show as the shared zero frame). A frame of its own (KT13).
+    #[inline(never)]
+    fn zero_fill_frame<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        (id, page): (u64, u64),
+    ) -> Result<Pfn, FaultError> {
+        let inherits = self.vmo(id).is_some_and(|v| v.parent.is_some());
+        self.page_make(mm, jobs, id, page, None, inherits)
+            .map(|(pfn, _)| pfn)
+    }
+
+    /// The undo of steps 2 and 3 when step 4 is refused: the frame goes back and the charge with it. A frame of its own (KT13).
+    #[inline(never)]
+    fn zero_fill_undo<M: PhysMem>(
+        &mut self,
+        mm: &mut Mm<M>,
+        jobs: &mut dyn JobsAt,
+        (id, page): (u64, u64),
+        paid: (u64, JobId),
+    ) {
+        if let Some(mut v) = Self::vmo_in(&mut self.slots, id) {
+            if let Some(f) = v.take_frame(jobs, page) {
+                let _ = mm.db.dec(f);
+            }
+        }
+        self.file_pages_credit(jobs, id, paid);
+    }
+
+    /// Step 4 of `zero_fill_store`: the payer of the page the kernel made. A frame of its own (KT13).
+    #[inline(never)]
+    fn zero_fill_pay(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        (id, page): (u64, u64),
+        actor: Option<JobId>,
+    ) -> Result<(), FaultError> {
+        let planned = [Planned::Make(None)];
+        self.pay_core(jobs, id, page, (Some(&planned), 1, actor))
+            .map_err(Self::fault_error_of)
+    }
+
     /// The second half of `page_for`: a new frame for `page` of VMO `id` (its page is paid for already), zeroed or a copy of the inherited frame
     /// `hit` names, and logged when other mappings may show an older version. A frame of its own (KT13).
     #[allow(clippy::too_many_arguments)]
@@ -10817,6 +12248,8 @@ impl Vmos {
 
 /// What `Vmos::page_found` found.
 enum PageFound {
+    /// STR16: the page is one of the file VMO's own that the kernel zero-fills (`Vmos::zero_fill_page`).
+    Zero,
     /// The frame to map, whether the VMO owns it, and the node and page that hold it (none for the shared zero frame).
     Done(Pfn, bool, Option<(u64, u64)>),
     /// A new frame is to be made: what the lookup found, and whether the VMO inherits.
@@ -10927,6 +12360,8 @@ impl PermBits {
 
 // (a region holds its VMO's `VmoRef`, id and uid (OD415), so it is 64 bytes, not the 56 it was, and `REGION_RECORD_BYTES` follows from the types: 408 to 664, the size class of a chunk of its map moved)
 const _: () = assert!(core::mem::size_of::<Region>() <= 64);
+// (a VMO is 384 bytes since STR18, 376 before: every VMO has a content size (`content`, `modified_ns`, `content_gen`, the FILE flag), which used to live in the file record that most VMOs never had; `leaf_floor` and the two `hidden_*_paid` counts are four bytes each (`Cnt`) to pay for most of it, so that the slot the table builds in a frame of its own stays under the stack-frame bound (KT13: 512 bytes, 504 before); `out_file` and the `Option<Link>` niche made room for the file a private copy is counted in, T390; `record_bytes` holds the charge, which the slot does not change: `VMO_RECORD_BYTES` is the same)
+const _: () = assert!(core::mem::size_of::<Vmo>() <= 384);
 
 struct Region {
     pages: u64,
@@ -10997,6 +12432,13 @@ impl Shape {
     /// Are the two the same kind of mapping (LARGE, grows), whether either has been written or not?
     fn same_kind(self, other: Shape) -> bool {
         (self.0 | 4 | 8) == (other.0 | 4 | 8)
+    }
+    /// Set in the fifth bit when the region was made from a File of its VMO (STR7): the file's `outside` counts it, so a merge needs both halves to agree (it is part of the kind).
+    fn viewed(self) -> bool {
+        self.0 & 16 != 0
+    }
+    fn with_viewed(self, on: bool) -> Shape {
+        Shape(self.0 & !16 | u8::from(on) << 4)
     }
     /// Set in the fourth bit while a replacement holds a region it **adopted** from a killed unmapper (an orphan: it was dying); its abort makes it an orphan again.
     fn adopted(self) -> bool {
@@ -11714,11 +13156,41 @@ impl<F: PageTableFormat> AddressSpace<F> {
     pub fn set_growsdown(&mut self, vmos: &Vmos, start: u64) -> bool {
         match self.regions.get_mut(&start) {
             Some(r) if vmos.is_reserve(r.vmo.id) => {
-                r.shape = Shape::new(r.shape.large(), true).with_written(r.shape.written());
+                r.shape = Shape(r.shape.0 | 2);
                 true
             }
             _ => false,
         }
+    }
+
+    /// A mapping made from a File is refused when the file of VMO `id` shows no holder outside its maker (STR7: the view's close came first and its last holder was told to the maker; a holder
+    /// derived from a File is not added to a file that shows none, the count being read in the section that adds it): the reference the swap took is given back. Whether it was refused.
+    #[inline(never)]
+    fn view_refused<M: PhysMem>(&mut self, sec: &mut crate::vmofam::Sec<'_, M>, id: u64) -> bool {
+        if sec.vmos.file_outside(id).unwrap_or(0) != 0 {
+            return false;
+        }
+        let _ = sec.vmos.release(sec.mm, sec.jobs, id);
+        self.settle_regions(sec.jobs);
+        true
+    }
+
+    /// Mark the region at `start` as made from a File of its VMO (STR7): the file's `outside` counts it (and `exec_out`, `write_out` as its permissions say) until the region goes, and a clone
+    /// of it that shares the VMO is counted too. Called with the space's lock held, right after the region was made and before any merge (a merge needs both halves to agree). `false`
+    /// (nothing changed, nothing counted) when no region starts there or its VMO has no content size.
+    pub fn set_viewed(&mut self, vmos: &mut Vmos, start: u64) -> bool {
+        let owner = self.owner;
+        let Some(r) = self.regions.get_mut(&start) else {
+            return false;
+        };
+        if r.shape.viewed() {
+            return true;
+        }
+        if !vmos.maps_set_view(r.vmo.id, (owner, start)) {
+            return false;
+        }
+        r.shape = r.shape.with_viewed(true);
+        true
     }
 
     /// The checks of `map_region_max` that need no region: the range (its end), the permissions, and the window onto the VMO. A frame of its own
@@ -11865,6 +13337,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             max_perms: r.max_perms.get(),
             grows: r.shape.grows(),
             written: r.shape.written(),
+            viewed: r.shape.viewed(),
         }
     }
 
@@ -12261,12 +13734,14 @@ impl<F: PageTableFormat> AddressSpace<F> {
         let mut koid = 0;
         let mut growsdown = false;
         let mut written = false;
+        let mut viewed = false;
         if let Some(low) = self.regions.get_mut(&start) {
             low.pages = lower_pages;
             low.gen = lower_gen;
             koid = low.koid; // (the upper half maps the same VMO object)
             growsdown = low.shape.grows(); // (and grows as the lower half does)
             written = low.shape.written(); // (and has been written as the lower half has)
+            viewed = low.shape.viewed(); // (and was made from a view as the lower half was: STR7, counted by its own entry)
         }
         self.regions
             .insert_reserved(
@@ -12282,7 +13757,9 @@ impl<F: PageTableFormat> AddressSpace<F> {
                     dying,
                     fam: vmos.family_key(),
                     held: 0,
-                    shape: Shape::new(vmos.is_large(vmo.id), growsdown).with_written(written),
+                    shape: Shape::new(vmos.is_large(vmo.id), growsdown)
+                        .with_written(written)
+                        .with_viewed(viewed),
                 },
             )
             .reserved();
@@ -12295,7 +13772,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 vmo_page + lower_pages,
                 perms.get().write,
             )
-            .with_exec(perms.get().exec),
+            .with_exec(perms.get().exec)
+            .with_view(viewed),
             self.meter,
         )
         .reserved(); // (`split_at` made the room, `vmos` is `&mut` from its `maps_reserve` to here, and nothing between touches this VMO's list)
@@ -12665,7 +14143,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 r.pages -= n;
                 r.vmo_page += n;
                 let moved = MapRef::new(r.pages, r.vmo_page, r.perms.get().write)
-                    .with_exec(r.perms.get().exec);
+                    .with_exec(r.perms.get().exec)
+                    .with_view(r.shape.viewed());
                 let (vmo, key) = (r.vmo, r.fam);
                 // (the region's start moves up inside its own gap: the same entry under a new key, which allocates nothing)
                 self.regions.rekey(&start, stop);
@@ -13832,17 +15311,21 @@ impl<F: PageTableFormat> AddressSpace<F> {
         (start, end, token): (u64, u64, u32),
         (vmo, koid, vmo_page, fam): (VmoRef, u64, u64, u64),
         (perms, max_perms): (Perms, Perms),
+        viewed: bool,
     ) -> Result<(), RegionError> {
         let pages = (end - start) / PAGE_SIZE;
         self.replace_drop_old_in(mem, (start, end, token), vmo);
         // (one section for the VMO's list and the region: the section of `replace_ready_in` ended since, and another mapping of this VMO may have used the room
         // it made, so the room is made again here, in the section that uses it. No memory refuses the swap *after* the old regions went: the range is then
         // unmapped, every list and count agree, and the new region's reference is given back)
-        let sec = mem.fam_keyed(vmo, fam);
+        let mut sec = mem.fam_keyed(vmo, fam);
         if sec.vmos.maps_reserve(vmo.id).is_err() {
             let _ = sec.vmos.release(sec.mm, sec.jobs, vmo.id);
             self.settle_regions(sec.jobs);
             return Err(RegionError::TooMany);
+        }
+        if viewed && self.view_refused(&mut sec, vmo.id) {
+            return Err(RegionError::NoSuchVmo);
         }
         let large = sec.vmos.is_large(vmo.id);
         self.swap_record(
@@ -13851,6 +15334,10 @@ impl<F: PageTableFormat> AddressSpace<F> {
             (vmo, koid, vmo_page, fam),
             (perms, max_perms),
         );
+        if viewed {
+            // (STR7: marked before the merge, in the section that made it)
+            self.set_viewed(sec.vmos, start);
+        }
         self.settle_regions(mem.ledger());
         self.merge_edges_in(mem, start, end);
         Ok(())
@@ -14133,8 +15620,15 @@ impl<F: PageTableFormat> AddressSpace<F> {
         rs: &mut Resume,
     ) -> Result<Option<(Pfn, bool, u64)>, FaultError> {
         let (_, fetch_page) = plan.vmo_page();
-        let Pg::Got { pfn, own, holder } =
-            Self::fetch_or_grow(mm, vmos, jobs, plan, fetch_page, rs, &mut self.grow_plan)?
+        let Pg::Got { pfn, own, holder } = Self::fetch_or_grow(
+            mm,
+            vmos,
+            jobs,
+            plan,
+            (fetch_page, self.meter),
+            rs,
+            &mut self.grow_plan,
+        )?
         else {
             return Ok(None);
         };
@@ -14154,17 +15648,17 @@ impl<F: PageTableFormat> AddressSpace<F> {
         vmos: &mut Vmos,
         jobs: &mut dyn JobsAt,
         plan: &FaultPlan,
-        fetch_page: u64,
+        (fetch_page, actor): (u64, Option<JobId>),
         rs: &mut Resume,
         grow: &mut alloc::vec::Vec<(GrowKey, PlanAt)>,
     ) -> Result<Pg, FaultError> {
         let fetch_vmo = plan.vmo.id;
-        let flags = (plan.write, true, false);
+        let flags = (plan.write, true, false, plan.viewed);
         // (a batch's commit under way, planned a slice at a time: the climb that found the page uncommitted is not made again)
         if !grow.is_empty() && plan.grows {
             return Self::grow_slice(mm, vmos, jobs, plan, fetch_page, rs, grow);
         }
-        match vmos.page_for(mm, jobs, fetch_vmo, fetch_page, flags, rs) {
+        match vmos.page_for(mm, jobs, fetch_vmo, fetch_page, flags, actor, rs) {
             // (KLIM4, OD407 (4)) a page of a grow-down mapping that was never committed: the batch that holds it is committed here, in this section (the family's
             // lock, the ledger and the frames, as `vmo_commit` takes them), and the page found again; a refusal is final
             // (the climb that found the page uncommitted was this section's budget: the plan of the batch begins in the next)
@@ -14299,7 +15793,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
             jobs,
             plan.vmo.id,
             fetch_page,
-            (plan.write, true, false),
+            (plan.write, true, false, plan.viewed),
+            None,
             rs,
         )
     }
@@ -14366,6 +15861,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             cow,
             aged,
             grows: region.shape.grows(),
+            viewed: region.shape.viewed(),
         }
     }
 

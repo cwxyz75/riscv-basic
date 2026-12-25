@@ -487,7 +487,7 @@ pub fn run_all() -> Report {
         if user::process_count() == 0
             && user::futex_sleepers() == 0
             && pager_parts == (0, 0, 0)
-            && crate::fp::entry_count() == 0
+            && crate::fp::entry_count() == 0 // (the enabled records; a thread's spare records are fields of its part, freed with it, and a leaked part is `user::process_count` above and the ledger below)
             && crate::irq::off(|| crate::vmofam::vmo_count() as usize) == vmos_before
             && user::job_ledger() == (1, 0, 0, 0, 0, 0)
             // (IOMMU6) no device domain, no I/O-mapped page and no leaked mapping record is left

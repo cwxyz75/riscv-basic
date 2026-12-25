@@ -47,6 +47,7 @@ DEFAULT_MACHINE = "virt,aia=aplic-imsic,iommu-sys=on"
 # a healthy suite several times over; a fixed total budget then reads that slowness as a failure.
 TIMEOUT = int(os.environ.get("OS_BOOT_TIMEOUT", "1800"))
 STALL = int(os.environ.get("OS_BOOT_STALL", "180"))
+PEEK = int(os.environ.get("OS_BOOT_PEEK", "45"))  # seconds of silence after which the harts are looked at once, with no kill (`wait_streaming`)
 TIMEOUT_REASON = [f"timed out after {TIMEOUT} s"]
 
 # Tests the kernel must report, by name. A kernel that silently drops a test must
@@ -188,7 +189,7 @@ PCI_NET_EXTRA = ",netdev=n0,mac=52:54:00:12:34:56,romfile="
 
 def net_on():
     """Whether this boot has the network (S8): not with OS_NET=0, and not in the shards without network tests (`a`, `c`, `k`)."""
-    return os.environ.get("OS_NET") != "0" and SHARD not in ("a", "c", "d", "k", "x")
+    return os.environ.get("OS_NET") != "0" and SHARD not in ("a", "c", "d", "f", "k", "x")
 
 
 def pci_devices():
@@ -987,6 +988,7 @@ def wait_streaming(proc, started, last_out, chunks):
     import time
     status, timed_out = None, False
     next_beat = started + BEAT
+    peeked = None  # (the `last_out` time a silence was looked at for: one look per silence)
     while True:
         try:
             status = proc.wait(timeout=1)
@@ -1000,6 +1002,14 @@ def wait_streaming(proc, started, last_out, chunks):
                 last = done[-1][7:].split(b" ")[0].decode(errors="replace") if done else "(none yet)"
                 print(f"## boot progress: {now - started:.0f} s on the host, {len(done)} tests done, last: {last}", file=sys.stderr, flush=True)
                 next_beat = now + BEAT
+            if now - last_out[0] > PEEK and peeked != last_out[0] and now - started <= TIMEOUT:
+                # A silence that is not yet a stall (STALL is longer than a job's last minutes: the streams epic's smoke a hung with no output from 195 s of its boot, and the 10-minute
+                # job was cut at 375 s, five seconds before STALL would have looked): the harts are looked at once now, and the boot goes on (red epic gate 51752444718).
+                peeked = last_out[0]
+                done = [c for c in list(chunks) if c.startswith(b"##TEST ")]
+                last = done[-1][7:].split(b" ")[0].decode(errors="replace") if done else "(none yet)"
+                print(f"## no output for {now - last_out[0]:.0f} s (the last test done: {last}); the harts, once:{stall_diagnosis()}", file=sys.stderr, flush=True)
+                continue
             if now - started > TIMEOUT:
                 TIMEOUT_REASON[0] = f"timed out after {TIMEOUT} s" + stall_diagnosis()
             elif now - last_out[0] > STALL:
@@ -1018,8 +1028,8 @@ def wait_streaming(proc, started, last_out, chunks):
 # runs only its part when the kernel line says `shard=a` or `shard=b`. Shard b is the network tests (`net_*` and the C sockets test), the three heaviest stress tests, the two swap tests and `LIFECYCLE_HEAVY`
 # (the same rule is in init/src/bin/suite.rs). Without OS_SHARD the whole suite runs, as the soak tier does.
 SHARD = os.environ.get("OS_SHARD", "")
-if SHARD not in ("", "a", "b", "c", "d", "e", "k", "x"):
-    sys.exit(f"OS_SHARD must be a, b, c, d, e, k or x, not {SHARD!r}")
+if SHARD not in ("", "a", "b", "c", "d", "e", "f", "k", "x"):
+    sys.exit(f"OS_SHARD must be a, b, c, d, e, f, k or x, not {SHARD!r}")
 # The exhaustion boot (T255, `make os-ktest-exhaust`; not in smoke or soak: the owner decides where it runs): the kernel's own tests and one test of
 # the suite, `EXHAUST_TEST`, which fills the machine's commit, on a small machine, with no network and no disks (it needs neither, and the checks of
 # the System tests that use them do not apply).
@@ -1040,8 +1050,10 @@ SWAP_HEAVY = ["committed_memory_beyond_ram_survives_on_swap", "swapd_death_fails
               "passes_take_no_global_lock", "a_swapped_out_strings_vmo_is_taken",
               # (AVR6: the swap reads' waits, each with swap areas of its own)
               "a_swap_read_waits_for_its_window_page", "a_swap_read_waits_for_a_frame_a_write_frees", "a_swap_read_with_no_frame_and_nothing_in_flight_is_no_memory", "a_flush_that_is_no_threads_ends_a_starved_read_with_nothing_in_flight_no_memory", "a_starved_entry_marks_before_it_counts", "a_room_wait_ends_by_a_write_answer_or_no_memory", "a_decommit_ends_the_wait_for_a_swapped_page",
+              # (T389: `pager_supply` from a source out on swap)
+              "a_supply_from_a_swapped_source_waits_for_the_swap_read", "a_supply_from_a_swapped_source_fails_with_the_swap_reads_failure", "a_supply_from_a_swapped_source_ends_with_the_swap_areas_death", "a_supply_from_a_swapped_source_ends_when_the_supplier_is_interrupted", "a_supply_does_not_read_a_swapped_source_page_the_destination_has",
               # (AVR2: the read requests' two swap tests)
-              "a_read_request_reads_swapped_pages_with_no_thread_waiting", "a_read_request_with_no_frame_and_nothing_in_flight_ends_no_memory"]
+              "a_swapped_page_needs_no_flag", "a_read_request_reads_swapped_pages_with_no_thread_waiting", "a_read_request_with_no_frame_and_nothing_in_flight_ends_no_memory"]
 # The five heavy lifecycle tests (80 to 95 s of guest time on a slow runner; TESTING.md, Budgets): they run in the swap half of the four-hart boot, not the noswap half,
 # and in smoke shard `b`, not `a`, so that neither of the jobs that ran them meets its 10 minutes. The same list is in `init/src/bin/suite.rs`.
 LIFECYCLE_HEAVY = [
@@ -1051,6 +1063,7 @@ LIFECYCLE_HEAVY = [
 # Tests that run in the swap half of the four-hart boot and in no other boot: the IOL3 test that makes 1030 files (90 to 115 s of guest time on the CI runner: every job that ran
 # it with the rest went over its 10 minutes), and the seven AVR6 swap tests whose rig needs a machine as a boot with nothing before it leaves it (T382: in a full boot the fill swaps
 # out 750 to 4,250 pages fewer than the slots, however often the rig is rebuilt; the cascade of failing tests ran four jobs out of their 10 minutes). The same list is in `init/src/bin/suite.rs`.
+SLOW_DISK_TEST = "a_full_volume_of_promises_does_not_refuse_a_rename_an_unlink_or_an_attribute"
 SWAP_HALF_ONLY = [
     "fsd_maps_more_than_1024_files",
     "a_swap_read_waits_for_a_frame_a_write_frees",
@@ -1059,7 +1072,10 @@ SWAP_HALF_ONLY = [
     "a_starved_entry_marks_before_it_counts",
     "a_room_wait_ends_by_a_write_answer_or_no_memory",
     "a_decommit_ends_the_wait_for_a_swapped_page",
-    "a_read_request_with_no_frame_and_nothing_in_flight_ends_no_memory"]
+    "a_read_request_with_no_frame_and_nothing_in_flight_ends_no_memory",
+    # (STR10's follow-up: 400 files and a volume filled by stream writers, a rename, an attribute and a cut after each: 32 s of guest time on a developer's machine, about 65 on the runner,
+    # in every kernel-only boot; moved here on 2026-12-25, the streams epic's gate, where `kernel (ktest release, part 2)` was cancelled at its 10 minutes in it)
+    SLOW_DISK_TEST]
 if KPART not in ("", "rest", "threads", "noswap", "swap"):
     sys.exit(f"OS_KPART must be rest, threads, noswap or swap, not {KPART!r}")
 if KPART and os.environ.get("OS_SHARD") != "k":
@@ -1089,6 +1105,9 @@ def slice_hash(name):
     return h
 
 
+def ran_in_boot(name):
+    """Whether this boot runs the test: in its slice, and not skipped as `slow` by a kfast boot."""
+    return in_slice(name) and not (SHARD == "k" and KFAST and name in SLOW_TESTS)
 def in_slice(name):
     """Whether this boot's slice runs the test (every test, with no slice)."""
     return SLICE is None or name.startswith("fetch_") or slice_hash(name) % SLICE[1] == SLICE[0]
@@ -1113,7 +1132,7 @@ if SHARD == "k":
 if os.environ.get("OS_NET") == "0" and SHARD in ("", "b"):
     # IOMMU11: the network function is always on the bus (the suite's PCI tests list and claim it), so a boot without the network
     # has no way to make the network tests skip: they would run against a function with no backend and fail. Run shard a or k.
-    sys.exit("OS_NET=0 needs OS_SHARD=a, c or k (the network tests run in shard b and the whole suite)")
+    sys.exit("OS_NET=0 needs OS_SHARD=a, c, d, f or k (the network tests run in shard b and the whole suite)")
 if (any(o.strip() in ("sleep=off", "sleep=no", "sleep=false") for o in os.environ.get("OS_ICOUNT", "").split(","))
         and not (os.environ.get("OS_RECORD") or os.environ.get("OS_REPLAY"))  # (record and replay use their own -icount)
         and os.environ.get("OS_DISK") != "0" and os.environ.get("OS_PCI_TEST") != "0"):
@@ -1158,7 +1177,8 @@ def _fresh_machine():
 
 FRESH_MACHINE = _fresh_machine()
 # The tests that take the machine down or fill it with kernel-held frames for good: the object registry's fill to its backstop, and the swap tests (which are defined above).
-MACHINE_CONSUMERS = ["the_object_cap_is_reached_without_a_kernel_panic"] + SWAP_HEAVY + SWAP_HALF_ONLY
+# (`SLOW_DISK_TEST` is in `SWAP_HALF_ONLY` for its time alone: it takes no frames for good)
+MACHINE_CONSUMERS = ["the_object_cap_is_reached_without_a_kernel_panic"] + SWAP_HEAVY + [n for n in SWAP_HALF_ONLY if n != SLOW_DISK_TEST]
 
 
 def fresh_machine_problems(order):
@@ -1206,7 +1226,14 @@ SHARD_C_TESTS = [
     "a_store_through_a_shared_mapping_reaches_the_disk", "benchmarks_run_and_report", "memfsd_survives_memory_pressure_from_quota_legal_clients",
     "fsd_a_full_volume_is_no_space_and_the_space_comes_back", "the_object_cap_is_reached_without_a_kernel_panic", "kernel_records_are_charged_for_what_they_hold",
     "a_c_program_uses_eventfd_timerfd_and_signalfd", "mappings_per_process_are_bounded", "a_c_program_waits_for_200_children_by_events",
-    "process_clone_handles_takes_windows_in_slices", "a_fork_with_100000_handles_works"]
+    "process_clone_handles_takes_windows_in_slices", "a_fork_with_100000_handles_works",
+    # (the streams epic's gate, 2026-12-25: smoke a was cancelled at its 10 minutes with 788 of 959 tests done; 48 of a developer's 379 s in these six, one of them (31 s) a wait for the clock)
+    "a_shell_call_waits_past_30_seconds_for_its_reply",
+    "a_replace_over_a_killed_unmappers_regions_takes_them_over",
+    "a_shared_pi_lock_passed_among_three_processes_never_refuses",
+    "a_writer_is_measured_while_another_reads_uncached_data",
+    "two_writers_over_the_limit_and_the_volume_both_finish",
+    "a_holder_of_a_range_runs_at_its_waiters_priority"]
 SHARD_C_PREREQ = "fetch_the_program_image"
 # Shard d (the epic gate of run 50431842414: smoke a took 570 of its 600 seconds, 405 of them the boot): the next slowest tests of what was left of shard a, 135 of its 294 s of guest time
 # (the same list is in `init/src/bin/suite.rs`). None of them is a test whose marker a boot of shard a looks for (the disks, the interrupt object, the transcripts), so the shard's checks are
@@ -1221,7 +1248,56 @@ SHARD_D_TESTS = [
     "a_read_request_reads_swapped_pages_with_no_thread_waiting", "swapd_death_fails_only_the_pages_on_swap",
     "killing_a_job_of_200_processes_tears_them_all_down", "the_process_backstop_is_exact_with_stock_on_other_harts",
     "a_client_at_quota_stalls_only_itself",
-    "a_fork_child_on_swap_sees_its_snapshot"]  # (this one from shard b: 52 s of its 273)
+    "a_fork_child_on_swap_sees_its_snapshot",  # (this one from shard b: 52 s of its 273)
+    # (the streams epic's gate, 2026-12-25, with the six of shard c: the file locks' and the full disk's tests, 30 s of a developer's 379)
+    "record_locks_and_flock_between_processes_match_the_host",
+    "a_full_disk_is_enospc_at_the_write_never_after_it",
+    "a_mapped_store_on_a_full_disk_is_sigbus",
+    "record_locks_through_fsd_match_the_host"]
+
+# Shard f (the streams epic's gate, run 51744664572: smoke a was cancelled at its 10 minutes with 720 of about 950 tests done at 360 s of boot; the job's build takes 3.6 minutes, the boot of
+# a would have taken about 450 s): 86 mid-sized tests of what was left of shard a, 91 of its 249 s on a developer's machine (the same list is in `init/src/bin/suite.rs`). Shards b, c and d had no room
+# (7.1, 7.9 and 9.9 minutes in that run). None of them is a test whose marker a boot of shard a looks for (the disks, the interrupt object, the transcripts, the I/O faults, the lock census's classes),
+# so the shard's checks are the plain ones, as shard c's and d's. The tests carry `fetch_the_program_image` with them.
+SHARD_F_TESTS = [
+    "proc_meminfo_shows_commit_cache_and_swap", "a_net_request_lends_its_priority_to_the_stack",
+    "a_writer_at_its_jobs_limit_copies_a_file_larger_than_the_limit", "two_writers_asking_together_over_the_limit_both_finish",
+    "a_net_call_with_no_deadline_waits_for_the_stack", "a_cut_under_a_forked_private_mapping", "a_fork_after_threads_end_succeeds_first_time",
+    "two_writers_over_the_limit_both_finish", "servers_a_test_leaves_do_not_use_up_the_cells", "killed_fence_sleeper_leaves_the_family_list",
+    "a_kill_storm_on_a_channel_loses_no_message", "sigwait_waits_for_the_raise_with_no_tick",
+    "a_decommit_runs_at_the_priority_of_the_call_it_holds_off", "two_shells_append_to_one_log",
+    "a_thread_held_off_by_the_fence_lends_its_priority_to_the_walker", "a_granted_writer_that_is_killed_does_not_hold_up_the_second_writer",
+    "a_hangup_ends_the_console_when_the_foreground_has_ended",
+    "consoled_holds_a_stalled_clients_lines_until_it_reads", "a_fast_writer_waits_for_the_disk_and_finishes",
+    "two_processes_opening_one_new_named_semaphore_both_see_it_whole", "a_thread_spawned_during_a_job_channel_install_is_covered",
+    "a_write_larger_than_the_dirty_budget_is_written_whole", "a_steady_writer_does_not_starve_another_of_room",
+    "a_file_mapped_by_another_job_can_be_truncated", "timer_slack_is_not_capped", "a_launched_program_inherits_its_parents_limits",
+    "a_store_during_writeback_is_written_again", "thousands_of_threads_come_and_go", "two_threads_waiting_for_two_locks_each_get_their_own",
+    "a_stream_read_makes_progress_over_a_capped_cache_and_returns_an_interrupt", "read_requests_are_bounded_by_quota_alone",
+    "memd_ends_only_a_marked_hog", "fsd_lets_go_of_a_file_when_its_last_mapping_goes", "fork_with_a_private_file_mapping",
+    "a_forked_child_and_its_parent_call_one_server_with_no_id_scheme", "a_dirty_mapped_page_is_never_dropped", "notices_run_off_the_call_tail",
+    "sleep_never_wakes_early", "suspended_rises_only_when_the_thread_has_stopped", "an_append_refused_by_the_budget_is_tried_again_and_lands_once",
+    "many_processes_and_the_calls_that_once_locked_every_space", "a_busy_program_at_20_does_not_hold_up_a_page_in",
+    "a_two_gib_sparse_vmo_is_mapped_touched_and_given_back", "a_thread_suspended_and_killed_in_a_call_ends",
+    "memfsd_listing_pages_and_a_slow_client_stalls_only_itself", "devd_queues_random_reads_past_the_backend_and_skips_the_gone",
+    "the_frame_ledger_is_exact_while_processes_are_torn_down", "a_touch_past_the_end_of_a_file_is_one_fault_everywhere",
+    "many_launcher_spawns_do_not_leak", "a_launcher_started_program_may_fork_and_its_children_end_with_it",
+    "sh_reports_no_memory_when_it_cannot_watch_a_pipe", "a_hart_offline_racing_a_pinned_creation_has_one_winner",
+    "a_decommit_under_a_dying_mapper_keeps_the_books", "killing_fsd_fails_the_mapped_reader_with_a_pager_fault", "fsd_trims_its_cache_on_low",
+    "a_disk_file_reads_the_same_through_read_and_a_mapping", "shared_pi_owner_death", "a_closed_pager_vmo_leaves_no_family_behind",
+    "fsd_cache_stays_within_its_limit", "fsd_cache_is_bounded_by_its_job", "a_cache_miss_does_not_stall_other_clients",
+    "waitpid_for_a_continue_waits_for_the_event", "a_refused_job_channel_install_changes_nothing",
+    "a_killed_holder_frees_its_locks_and_the_waiter_is_granted", "a_boot_image_file_is_streamed_without_a_copy",
+    "fork_in_a_threaded_process_is_refused", "a_process_holds_twenty_thousand_handles", "a_port_wakes_the_most_recent_waiter",
+    "a_cached_read_of_a_file_by_the_c_library_is_one_system_call", "a_runaway_rt_thread_does_not_hang_the_system",
+    "launcher_gives_each_program_its_own_account_on_memfsd", "a_cut_file_never_shows_old_blocks",
+    "a_cached_stream_read_is_measured_against_a_plain_copy", "a_replacer_runs_at_the_priority_of_the_faulter_that_waits_for_it",
+    "a_read_only_open_cannot_write", "rt_ring_carries_records_over_futex_and_port_doorbells", "a_replace_held_off_by_an_unmap_waits_and_succeeds",
+    "an_interrupt_reaches_a_quiet_futex_sleeper_on_another_hart", "consoled_drops_and_counts_what_a_spent_quota_refuses",
+    "a_protect_held_off_by_a_replace_waits_and_succeeds", "a_thread_killed_before_it_ran_runs_no_user_code",
+    "an_unlinked_disk_file_keeps_its_data_for_the_holder_of_its_vmo", "a_write_larger_than_one_grant_is_written_whole",
+    "a_kernel_copy_into_a_range_being_replaced_waits_for_the_replace", "unrelated_families_do_not_contend",
+    "a_write_larger_than_one_grant_is_written_whole_when_the_server_gives_leave_in_part"]
 
 
 def is_shard_d_test(name):
@@ -1230,6 +1306,10 @@ def is_shard_d_test(name):
 
 def is_shard_c_test(name):
     return name in SHARD_C_TESTS
+
+
+def is_shard_f_test(name):
+    return name in SHARD_F_TESTS
 
 
 def is_net_test(name):
@@ -1253,7 +1333,9 @@ def shard_required_of_boot(required):
         return list(END_OF_RANGE_REQUIRED)
     names = [n for n in names if n not in (EXHAUST_TEST, "counters_refuse_at_their_end", "counters_stop_at_the_end")]
     if SHARD == "a":
-        return [n for n in names if not is_shard_b_test(n) and not is_shard_c_test(n) and not is_shard_d_test(n)]
+        return [n for n in names if not is_shard_b_test(n) and not is_shard_c_test(n) and not is_shard_d_test(n) and not is_shard_f_test(n)]
+    if SHARD == "f":
+        return [n for n in names if n not in SUITE_TESTS and not n.startswith("lua_upstream_") or is_shard_f_test(n) or n == SHARD_C_PREREQ]
     if SHARD == "d":
         return [n for n in names if n not in SUITE_TESTS and not n.startswith("lua_upstream_") or is_shard_d_test(n) or n == SHARD_C_PREREQ]
     if SHARD == "c":
@@ -1273,7 +1355,7 @@ def shard_required_of_boot(required):
 def net_problems(text):
     """The host's view of the network tests (NET-SPEC Q4, Q5): the echo client's verdict and the capture's checksums."""
     found = []
-    if SHARD in ("a", "c", "d", "e", "k", "x"):
+    if SHARD in ("a", "c", "d", "e", "f", "k", "x"):
         return found  # (no network device, and no network tests: shard b has them)
     lossy = bool(os.environ.get("OS_NET_LOSSY"))
     if os.environ.get("OS_NET") != "0" and not lossy and "s8: udpecho ready" not in text and "net tests skipped" not in text:
@@ -1605,7 +1687,14 @@ def stall_diagnosis():
             # (stopped while it is read: a running hart's `pc` is stale under TCG, which writes it only where one translated block does not jump
             # straight into the next; a stop brings the harts out of their blocks)
             ask("stop")
-            text = ask("info registers -a")
+            try:
+                text = ask("info registers -a")
+            except Exception:
+                try:
+                    ask("cont")  # (a boot that goes on after a peek must not be left stopped)
+                except Exception:
+                    pass
+                raise
         except Exception as e:  # (the monitor unreachable or silent)
             return out + f"\n  (the harts could not be asked: {e})"
         keep = [l.strip() for l in text if re.match(r"^\s*(CPU#\d+|priv\b|pc\b|satp\b)", l) or re.match(r"^\s*x\d+/", l)]
@@ -1806,6 +1895,10 @@ def problems(lines, status, timed_out, expect_fail: bool, required=None):
         found.append("shard a ran tests that belong to shard c")
     if SHARD == "a" and any(is_shard_d_test(n) for n, _, _ in tests):
         found.append("shard a ran tests that belong to shard d")
+    if SHARD == "a" and any(is_shard_f_test(n) for n, _, _ in tests):
+        found.append("shard a ran tests that belong to shard f")
+    if SHARD == "f" and any(n in SUITE_TESTS and not is_shard_f_test(n) and n != SHARD_C_PREREQ for n, _, _ in tests):
+        found.append("shard f ran tests of the suite that do not belong to it")
     if SHARD == "c" and any(n in SUITE_TESTS and not is_shard_c_test(n) and n != SHARD_C_PREREQ for n, _, _ in tests):
         found.append("shard c ran tests of the suite that do not belong to it")
     if SHARD == "d" and any(n in SUITE_TESTS and not is_shard_d_test(n) and n != SHARD_C_PREREQ for n, _, _ in tests):
@@ -1939,6 +2032,25 @@ def expect_panic(kernel, needle):
     return 0
 
 
+def marker_problems(text, strict):
+    """The markers of the tests that must have run their full path (not skipped), for the tests this boot runs (a kfast boot does not run `slow` ones)."""
+    found = []
+    # The interrupt-object test must have run its full path (the RTC's alarm, an interrupt), not skipped: every boot that runs it
+    # (the Kernel tests and shard a; IOMMU12 moved it from the virtio-mmio disk to the RTC, which every machine here has).
+    if (strict and SHARD != "b" and ran_in_boot("interrupt_object_fires_and_masks")
+            and "s6: interrupt path exercised" not in text):
+        found.append("the interrupt-object test did not reach the device interrupt")
+    # The block-driver tests must have found the disk and run, with interrupts.
+    if (strict and os.environ.get("OS_DISK") != "0" and ran_in_boot("blk_round_trip")
+            and "s6: blkd exercised (interrupts)" not in text):
+        found.append("the block-driver tests did not run with interrupts")
+    # T286 (T44): where the boot has the fault disks, the driver's ReadOnly, IoError and Timeout were each seen (not skipped)
+    if (strict and fault_disks_on() and ran_in_boot("blk_reports_read_only_io_errors_and_timeouts")
+            and "s6: blkd reported ReadOnly, IoError and Timeout" not in text):
+        found.append("the fault-disk test did not run to its end (no 's6: blkd reported ReadOnly, IoError and Timeout')")
+    return found
+
+
 def selftest_k() -> int:
     """The harness must fail a kernel-only boot that lacks a Kernel test or ran a System test (KT1 acceptance)."""
     global SHARD, SLICE
@@ -1951,6 +2063,22 @@ def selftest_k() -> int:
         out += [f"##TEST {n} PASS" for n in names]
         out.append(f"##DONE pass={len(names)} fail=0")
         return out
+    # (the markers: a kfast boot skips the tests marked slow, so it must not ask for their markers; a boot that runs them must)
+    global KFAST
+    saved_kfast = KFAST
+    try:
+        fd = fault_disks_on()
+        KFAST = False
+        marker_whole = marker_problems("", True)
+        KFAST = True
+        marker_fast = marker_problems("", True)
+    finally:
+        KFAST = saved_kfast
+    results_marker = {
+        "a boot that runs the fault-disk test asks for its marker": (not fd) or any("fault-disk" in f for f in marker_whole),
+        "a kfast boot does not ask for the marker of a slow test": ("blk_reports_read_only_io_errors_and_timeouts" not in SLOW_TESTS
+                                                                    or not any("fault-disk" in f for f in marker_fast)),
+    }
     ok = problems(lines_for(need), 0, False, False)
     missing_case = problems(lines_for(need[1:]), 0, False, False)
     extra_case = problems(lines_for(need + ["memfsd_rename"]), 0, False, False)
@@ -2033,6 +2161,7 @@ def selftest_k() -> int:
         results["a slice that lacks a test's sectors, or has another's, fails"] = bad_all
     finally:
         SLICE = saved
+    results.update(results_marker)
     for what, good in results.items():
         print(("ok: " if good else "FAIL: ") + what)
     return 0 if all(results.values()) else 1
@@ -2099,7 +2228,7 @@ def main() -> int:
             found.append(f"the kernel did not report 'harts online: {want_harts}'")
         # (the lossy mode runs only the bulk TCP tests, and the net shard only the network tests: the checks for the other tests would fail by design)
         # (and the exhaustion boot runs one test, none of those the checks below look for)
-        strict = not expect_fail and not os.environ.get("OS_NET_LOSSY") and SHARD not in ("b", "c", "d", "e", "x") and KPART not in ("threads", "swap")
+        strict = not expect_fail and not os.environ.get("OS_NET_LOSSY") and SHARD not in ("b", "c", "d", "e", "f", "x") and KPART not in ("threads", "swap")
         # The kernel must have found the AIA (APLIC + IMSIC, OD75); otherwise the interrupt-object test could pass by skipping.
         want_ic = "interrupt controller: AIA"
         if strict and want_ic not in text.split("\n"):
@@ -2139,19 +2268,7 @@ def main() -> int:
             found += iofault_problems(text, tests_run)
             if SHARD != "k" and strict and not RELEASE_SUITE and not LAST_DEVMGR_PCI and os.environ.get("OS_PCI_TEST") != "0":
                 found.append("devmgr printed no '## devmgr: pci' lines (pci_devices_are_found_and_claimed starts it)")
-        # The interrupt-object test must have run its full path (the RTC's alarm, an interrupt), not skipped: every boot that runs it
-        # (the Kernel tests and shard a; IOMMU12 moved it from the virtio-mmio disk to the RTC, which every machine here has).
-        if (strict and SHARD != "b" and in_slice("interrupt_object_fires_and_masks")
-                and "s6: interrupt path exercised" not in text):
-            found.append("the interrupt-object test did not reach the device interrupt")
-        # The block-driver tests must have found the disk and run, with interrupts.
-        if (strict and os.environ.get("OS_DISK") != "0" and in_slice("blk_round_trip")
-                and "s6: blkd exercised (interrupts)" not in text):
-            found.append("the block-driver tests did not run with interrupts")
-        # T286 (T44): where the boot has the fault disks, the driver's ReadOnly, IoError and Timeout were each seen (not skipped)
-        if (strict and fault_disks_on() and in_slice("blk_reports_read_only_io_errors_and_timeouts")
-                and "s6: blkd reported ReadOnly, IoError and Timeout" not in text):
-            found.append("the fault-disk test did not run to its end (no 's6: blkd reported ReadOnly, IoError and Timeout')")
+        found += marker_problems(text, strict)
         # On the AIA, device interrupts must have been taken, none on a hart they were not aimed at, and
         # (with several harts) some on a hart other than the boot hart: delivery goes to the hart that asked.
         # (`device_interrupts_arrive_where_asked` is a System test after the wired-source tests: shard a and the whole suite)
@@ -2166,7 +2283,7 @@ def main() -> int:
                                  f"misrouted {mis} (harts {want_harts})")
         # The disk, looked at from the host once the guest is gone (only when the guest ran the
         # block-driver tests to the end; a timed-out or failing run leaves it half written).
-        if (strict and not found and os.environ.get("OS_DISK") != "0" and in_slice("blk_round_trip")
+        if (strict and not found and os.environ.get("OS_DISK") != "0" and ran_in_boot("blk_round_trip")
                 and LAST_DISK[0]):
             found += check_disk(LAST_DISK[0])
             if LAST_DISK2[0] and SHARD != "k":  # (the kernel-only boot does not run the filesystem tests that format it)

@@ -63,6 +63,13 @@ pub mod status {
         /// A `channel_call` was interrupted before the server read its request: the kernel took the request back out of the server's queue and its handles back into
         /// the caller's table, in the slots they left. **Nothing happened**, so the call may be made again (OD421, CALL3). -18.
         NotDelivered = -18,
+        /// A file server's volume has no room left for the write (a full disk; STR10, ABI 35.1): what `pager_fail_grant` says when the server cannot give the pages
+        /// even after taking back what it had spared. The library's `ENOSPC`. A server's own memory or an account's limit is `Quota`. -19.
+        NoSpace = -19,
+        /// A file server refused a write for **its own budget** of unwritten data, not for want of room on the volume (STR10, OD451, ABI 35.1): the file library makes a
+        /// `MakeRoom` request and tries again, so a program sees this status only from a server it has no connection to. Told apart from `NoSpace`, so that a
+        /// full disk and a busy one are not the same error. The library's `ENOBUFS`. -20.
+        Budget = -20,
     }
 
     impl Status {
@@ -90,6 +97,8 @@ pub mod status {
                 -15 => Status::Quota,
                 -17 => Status::CallerGone,
                 -18 => Status::NotDelivered,
+                -19 => Status::NoSpace,
+                -20 => Status::Budget,
                 _ => return None,
             })
         }
@@ -126,6 +135,8 @@ pub mod rights {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         pub enum Vmo {}
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum File {}
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         pub enum Process {}
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         pub enum Job {}
@@ -140,6 +151,7 @@ pub mod rights {
     pub struct KindRights<K>(u32, PhantomData<K>);
 
     pub type VmoRights = KindRights<kind::Vmo>;
+    pub type FileRights = KindRights<kind::File>;
     pub type ProcessRights = KindRights<kind::Process>;
     pub type JobRights = KindRights<kind::Job>;
     pub type DomainRights = KindRights<kind::Domain>;
@@ -184,6 +196,15 @@ pub mod rights {
             .union(Self::RESIZE)
             .union(Self::COMMIT)
             .union(Self::DMA);
+    }
+
+    impl FileRights {
+        /// Map the File executable (`process_map` with `PF_X`). The same bit as [`VmoRights::EXECUTE`] (STR20: a File's rights are numbered as a VMO's, so a program names a right once).
+        pub const EXECUTE: FileRights = Self::bit(0);
+        /// Map the File into an address space (`process_map`).
+        pub const MAP: FileRights = Self::bit(1);
+        /// Every File right of its own kind. A File never has RESIZE, COMMIT or DMA (STR20): `file_create` refuses them with INVALID_ARGS.
+        pub const MASK: FileRights = Self::EXECUTE.union(Self::MAP);
     }
 
     impl ProcessRights {
@@ -344,7 +365,7 @@ pub mod rights {
                 | Self::INSPECT.0
                 | Self::SET_NAME.0,
         );
-        /// A VMO: the VMO rights without COMMIT and DMA (those are given by the call that makes the handle).
+        /// A VMO: the VMO rights without COMMIT, DMA and WAIT (WAIT, for NO_HOLDERS, is given only to a file's maker: `PAGER_FILE`, and the handle `vmo_create_maker` returns, STR15).
         pub const VMO: Rights = Rights(
             Self::DUPLICATE.0
                 | Self::TRANSFER.0
@@ -355,6 +376,16 @@ pub mod rights {
                 | VmoRights::EXECUTE.bits()
                 | VmoRights::MAP.bits()
                 | VmoRights::RESIZE.bits(),
+        );
+        /// A File (STR20): READ, WRITE, EXECUTE, MAP, INSPECT, DUPLICATE and TRANSFER. Never COMMIT, RESIZE, WAIT or SET_NAME: a File is what a file server lets others hold, and it is not memory they run.
+        pub const FILE: Rights = Rights(
+            Self::DUPLICATE.0
+                | Self::TRANSFER.0
+                | Self::READ.0
+                | Self::WRITE.0
+                | Self::INSPECT.0
+                | FileRights::EXECUTE.bits()
+                | FileRights::MAP.bits(),
         );
         /// A process, as `process_create` and `process_start`'s parent see it: every process right, and no MANAGE.
         pub const PROCESS: Rights = Rights(
@@ -395,8 +426,10 @@ pub mod rights {
         pub const EXCEPTION: Rights = Rights(Self::TRANSFER.0 | Self::MANAGE.0);
         /// A pager (MM9): create its VMOs, supply and fail their pages (MANAGE).
         pub const PAGER: Rights = Rights(Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::MANAGE.0);
-        /// The VMO of a pager: the VMO rights, without COMMIT (committing would put zeros where the pager's data belongs).
-        pub const PAGER_VMO: Rights = Self::VMO;
+        /// The handle `pager_create_vmo` returns (STR15, STR22): the VMO rights **without TRANSFER**, and WAIT, the right to wait for the signal NO_HOLDERS. It cannot be sent in a message, and nor can a duplicate
+        /// (`handle_duplicate` cannot add a right), so no program is sent a pager's VMO (`process_clone_handles` into a process of the same job copies it, as it copies any handle with DUPLICATE: that is no message, and the caller need not be its holder). The object is the file's maker from its creation, and this is the only handle to a **new** object (made by
+        /// the call, handed to its caller alone) that has WAIT by default; the other is the handle `vmo_create_maker` returns (the source's rights and WAIT).
+        pub const PAGER_FILE: Rights = Rights((Self::VMO.0 & !Self::TRANSFER.0) | Self::WAIT.0);
         pub const THREAD: Rights = Rights(
             Self::DUPLICATE.0
                 | Self::TRANSFER.0
@@ -440,6 +473,11 @@ pub mod rights {
         );
         /// A read request (AVR2, OD416): wait for it (WAIT), take its bytes and look at it (READ). **Neither DUPLICATE nor TRANSFER**: the one handle's close is the cancel.
         pub const READ_REQUEST: Rights = Rights(Self::WAIT.0 | Self::READ.0);
+        /// A stream (STR1, OD394): read and write through it (READ, WRITE), look at it (INSPECT), hand it on (DUPLICATE, TRANSFER). `stream_seek` and `stream_set_flags` need
+        /// no right beyond a handle: they change the stream's own offset and append flag, which every handle shares.
+        pub const STREAM: Rights = Rights(
+            Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::READ.0 | Self::WRITE.0 | Self::INSPECT.0,
+        );
         /// A device domain, as `iodomain_create` returns it (the supervisor's control handle, IOMMU-SPEC 4.1): map, unmap, grant,
         /// destroy, and wait for and read its faults.
         pub const IODOMAIN: Rights = Rights(
@@ -487,6 +525,34 @@ pub mod rights {
 /// Signal bits (SYSCALLS.md, "Signals").
 /// Flags for `port_bind` (its fifth argument).
 /// Flags for `vmo_create` (its third argument, MM6).
+/// Streams (STR1, OD394, KERNEL-V1-SPEC amendment of 2026-12-20).
+pub mod stream {
+    /// `stream_create`'s `flags`: read through the stream (needs READ on the VMO handle).
+    pub const READ: u64 = 1;
+    /// Write through the stream (needs WRITE on the VMO handle).
+    pub const WRITE: u64 = 2;
+    /// Every write starts at the content size and is one piece (`stream_set_flags` may set or clear it later).
+    pub const APPEND: u64 = 4;
+    /// Every flag `stream_create` knows.
+    pub const FLAGS: u64 = READ | WRITE | APPEND;
+    /// `stream_seek`'s `whence`: from the start, from the current offset, from the content size.
+    pub const SEEK_SET: u64 = 0;
+    pub const SEEK_CUR: u64 = 1;
+    pub const SEEK_END: u64 = 2;
+    /// The `offset` word of a transfer record that means "the stream's seek offset".
+    pub const AT_SEEK: u64 = u64::MAX;
+    /// The record `stream_readv` and `stream_writev` take: `version`, `iov`, `iov_count`, `offset` (four words); its `size` argument is [`ARGS_BYTES`].
+    pub const ARGS_BYTES: usize = 32;
+    /// The only version of the record.
+    pub const ARGS_V1: u64 = 1;
+    /// The most buffers one transfer names.
+    pub const IOV_MAX: u64 = 1024;
+    /// One buffer of the vector: its address and its length, two words.
+    pub const IOV_BYTES: usize = 16;
+    /// The most bytes one chunk of a transfer moves under one hold of the VMO's family (the call loops over chunks, with an interrupt window between them).
+    pub const CHUNK: usize = 64 * 1024;
+}
+
 pub mod vmo_flags {
     /// The VMO's size may change (`vmo_set_size`).
     pub const RESIZABLE: u64 = 1;
@@ -500,6 +566,11 @@ pub mod vmo_flags {
     pub const LARGE: u64 = 4;
     /// The bytes of one large page (a level-1 leaf of Sv39) and the size a LARGE VMO is a multiple of.
     pub const LARGE_BLOCK_BYTES: u64 = 2 << 20;
+    /// `pager_create_vmo` only (STR5, OD394, ABI 27.7; the only flag of that call from ABI 37.0, STR22: every VMO it makes is a file VMO, and the bits 1, 8 and 16 are INVALID_ARGS): **the writer pays**. A page of the VMO that a process of another job than the VMO's makes (a write that grows the file) or
+    /// dirties (a write through a File, a store through a mapping, a kernel copy) is charged to that process's job and not to the VMO's (the server's), and goes back to the VMO's job when
+    /// the page is clean again (`pager_writeback_done`, whose second result register `a2` counts the pages it could not give back). A writer with no room is refused QUOTA. Without the
+    /// flag the VMO's job pays for every page, as before 27.7.
+    pub const WRITER_PAYS: u64 = 32;
 }
 
 /// Flags for `vmo_create_child` (its fifth argument, MM8): exactly one of SNAPSHOT and PRIVATE, and PRIVATE may carry WRITABLE.
@@ -513,6 +584,12 @@ pub mod child_flags {
     pub const WRITABLE: u64 = 4;
 }
 
+/// Flags of `file_copy` (STR20, ABI 32.0). A copy is always private; the one flag is the one `vmo_create_child` has for a PRIVATE child.
+pub mod file_copy_flags {
+    /// The copy is writable (through a mapping only) whatever the source File's WRITE, charged its whole size when it is made, its writes private to it (NT's `FILE_MAP_COPY`, OD235 (2)).
+    pub const WRITABLE: u64 = 1;
+}
+
 /// Flags of `process_map` beyond the permissions (R 1, W 2, X 4): MM7.
 pub mod map_flags {
     /// The kernel picks a free place at random (`vaddr` must be 0); the address is returned in `a1`.
@@ -524,6 +601,10 @@ pub mod map_flags {
     /// commits the 16 pages that hold it (`user::STACK_GROW_PAGES`, clipped to the mapping) and charges the VMO's job, as `vmo_commit` does, instead of ending the
     /// process; a refusal ends it with `arch::fault::STACK_OVERFLOW`. The one kind of touch that charges. Not with REPLACE.
     pub const GROWSDOWN: u64 = 32;
+    /// The caller asks for a mapping whose touch may wait for another program (STR21, OD445, ABI 33.0): **`process_map` of a File, and of a VMO a user pager supplies, is refused with NOT_SUPPORTED
+    /// without it**, whatever backs the File (a `/tmp` file included, so that a program does not work on one and fail on the other). Decided once, at the call: a mapping that was made stays, a fault never
+    /// asks, and `process_clone_region` and `process_protect` ask nothing. Any other mapping may carry it and means nothing by it.
+    pub const MAY_WAIT: u64 = 64;
     /// Reserved (HD5, KERNEL-V1-SPEC 7.5): a shadow-stack mapping. Named so that adding the mechanism changes nothing that exists; refused with
     /// NOT_SUPPORTED.
     pub const SHADOW_STACK: u64 = 1 << 8;
@@ -674,8 +755,12 @@ pub mod info {
     pub const CHANNEL: u64 = 8;
     /// A read request (AVR2, ABI 25.7): [`ReadRequestInfo`]. Needs INSPECT, which the request's handle carries.
     pub const READ_REQUEST: u64 = 9;
+    /// A stream (STR1, ABI 27.2): [`StreamInfo`]. Needs INSPECT, which the stream's handle carries.
+    pub const STREAM: u64 = 10;
+    /// A File (STR20, ABI 32.0): [`FileInfo`]. Needs INSPECT. The VMO topic on a File is WRONG_TYPE.
+    pub const FILE: u64 = 11;
     /// One more than the largest topic: a topic at or above it is INVALID_ARGS.
-    pub const TOPICS: u64 = 10;
+    pub const TOPICS: u64 = 12;
 
     /// The kind of object a handle names (HANDLE_BASIC's `kind`). The numbers are the ABI's (a new kind is a new number, a minor bump).
     pub mod kind {
@@ -698,6 +783,10 @@ pub mod info {
         pub const TIMER: u64 = 17;
         /// A read request (AVR2, ABI 25.7).
         pub const READ_REQUEST: u64 = 18;
+        /// A stream (STR1, OD394).
+        pub const STREAM: u64 = 19;
+        /// A File (STR20, ABI 32.0): what a file server lets others hold of a file's VMO, and any private copy of one.
+        pub const FILE: u64 = 20;
     }
 
     /// A process's or a thread's `state` (PROCESS and THREAD).
@@ -776,17 +865,107 @@ pub mod info {
         }
     }
 
+    /// The bits of [`VmoInfo::flags`] (STR21, OD445, ABI 33.0): what the VMO **is**, each a field of its record. The first three are `vmo_create`'s flags ([`crate::vmo_flags`]) as they always were; the
+    /// rest say what changes how a call on the VMO answers, so that a program that was sent one can ask before it touches it. **Bits 32 to 39 are DSC4's, for the seals** (SHRINK, GROW, WRITE, SEAL of
+    /// `vmo_seal`), so that what a VMO is and what is promised about it are read together; no bit here uses them, and bits 40 and up are free.
+    pub mod vmo_info_flags {
+        /// The size may change (`vmo_set_size`): `vmo_flags::RESIZABLE`.
+        pub const RESIZABLE: u64 = 1;
+        /// Made with RESERVE: `vmo_flags::RESERVE`.
+        pub const RESERVE: u64 = 2;
+        /// Made with LARGE: `vmo_flags::LARGE`.
+        pub const LARGE: u64 = 4;
+        /// A **user pager supplies its pages** (`pager_create_vmo`): `process_map` of it needs `map_flags::MAY_WAIT`, and `vmo_read` and a touch of a mapping can wait for the pager's answer.
+        pub const PAGER: u64 = 8;
+        /// A pager's VMO made with `vmo_flags::WRITER_PAYS`.
+        pub const WRITER_PAYS: u64 = 16;
+        /// A pager allows the VMO's growth by grants (`pager_grant`: a pager's own VMO, or one `pager_attach_grants` named a granter for).
+        pub const GRANT_LIMITED: u64 = 32;
+        /// A child made from a handle without WRITE, or a private child that was sealed: no handle to it can write it.
+        pub const READ_ONLY: u64 = 64;
+        /// Made by `vmo_create_child` (a PRIVATE or SNAPSHOT child), whatever it has become since.
+        pub const CHILD: u64 = 128;
+        /// Made by `vmo_create_physical`: device memory.
+        pub const PHYSICAL: u64 = 256;
+        /// Made by `vmo_create_dma_in`: memory a device may be given.
+        pub const DMA: u64 = 512;
+        /// **This handle's object** is the file's maker (`pager_create_vmo`, or `vmo_create_maker`): the VMO handle a server holds, and not another handle on the VMO.
+        pub const MAKER: u64 = 1024;
+    }
+
     record! {
         /// VMO (needs INSPECT).
         VmoInfo {
             /// The size in bytes (whole pages).
             size,
-            /// The `vmo_create` flags the VMO has: `vmo_flags::RESIZABLE`, `RESERVE`, `LARGE`.
+            /// What the VMO is: [`vmo_info_flags`] (`vmo_create`'s RESIZABLE, RESERVE and LARGE, as before, and from ABI 33.0 PAGER, WRITER_PAYS, GRANT_LIMITED, READ_ONLY, CHILD, PHYSICAL, DMA and MAKER).
             flags,
             /// The pages committed in the VMO itself (a child's own pages, not those it sees through an ancestor): a count the store keeps, so reading it
             /// costs nothing.
             committed_pages,
+            /// The VMO's content size in bytes: every VMO has one from its creation (STR18), the byte count it was made with, not rounded (`vmo_set_content_size`, a stream write and `vmo_set_size` move it).
+            content_size,
+            /// When its content last changed, on the monotonic clock in nanoseconds (its creation time until it changes, for a VMO made by `vmo_create`, `vmo_create_child` or `pager_create_vmo` and for the kernel's own; 0 until the first change for a LARGE, DMA or physical VMO).
+            modified_ns,
+            /// The holders outside the maker (STR7): Files, streams made from a File, regions mapped through a File, PRIVATE children made from a File and pending read requests made
+            /// from a File. 0 for a VMO nothing has made a file record for (STR18).
+            outside,
+            /// How many of those can execute: Files made with EXECUTE and executable regions mapped through a File (STR7). Exact as of the close that ended the last one.
+            exec_out,
+            /// How many of those can write: Files, streams and regions that allow WRITE (STR7). Exact as of the close that ended the last one.
+            write_out,
+            /// How far the VMO may grow, in bytes, as the pager that allows its growth has granted (`pager_grant`, STR2; STR18): whole pages, never below the content size; `u64::MAX` where no pager does.
+            limit,
         }
+    }
+
+    record! {
+        /// STREAM (STR1, OD394; needs INSPECT): a look at a stream.
+        StreamInfo {
+            /// The stream's flags (`stream_flags`).
+            flags,
+            /// Its seek offset.
+            seek,
+            /// The content size of its VMO now.
+            content_size,
+            /// Which side the stream is on (STR20, ABI 32.0; a trailing word): [`stream_side::FILE`] when it was made from a File (counted in the file's `outside`, and its writes bound by the server's grants),
+            /// [`stream_side::VMO`] when it was made from a VMO handle (the server's own side: it asks no grant and raises the limit).
+            side,
+        }
+    }
+
+    /// The values of [`StreamInfo::side`].
+    pub mod stream_side {
+        /// Made from a VMO handle.
+        pub const VMO: u64 = 0;
+        /// Made from a File.
+        pub const FILE: u64 = 1;
+    }
+
+    record! {
+        /// FILE (STR20, ABI 32.0; needs INSPECT): a look at a File, and at the file it names. Every field is a read of the VMO's record.
+        FileInfo {
+            /// [`file_flags`]: COPY for a private copy made by `file_copy`.
+            flags,
+            /// The content size in bytes: the file's length.
+            content_size,
+            /// When the content last changed, on the monotonic clock in nanoseconds.
+            modified_ns,
+            /// The holders outside the file's maker (STR7): Files, streams made from a File, regions mapped through a File, private copies and pending read requests.
+            outside,
+            /// How many of those can execute.
+            exec_out,
+            /// How many of those can write.
+            write_out,
+        }
+    }
+
+    /// The bits of [`FileInfo::flags`].
+    pub mod file_flags {
+        /// A private copy (`file_copy`): written through a mapping only, and a page nobody has written is still the server's.
+        pub const COPY: u64 = 1;
+        /// A user pager supplies the file's pages (STR21, ABI 33.0): the VMO under it is a pager's, so a touch of a mapping of it can wait for that pager. (A File needs `map_flags::MAY_WAIT` to be mapped whatever backs it.)
+        pub const PAGER: u64 = 2;
     }
 
     record! {
@@ -1039,6 +1218,7 @@ pub mod info {
     const _: () = assert!(
         HandleBasic::BYTES <= MAX_BYTES
             && VmoInfo::BYTES <= MAX_BYTES
+            && FileInfo::BYTES <= MAX_BYTES
             && ProcessInfo::BYTES <= MAX_BYTES
             && ThreadInfo::BYTES <= MAX_BYTES
     );
@@ -1069,7 +1249,8 @@ pub mod signals {
     pub const RESUMED: u32 = 1 << 7;
     /// A job has no process left in it or in any job below it, and the teardown of every one that was there has credited what it was
     /// charged (level: falls when a process is created in the job or below it; T308, OD214). Signal bits are per object kind: this one is
-    /// a job's.
+    /// a job's. **It does not say that the job's page usage is gone** (STR5, OD394: the writer pays): the pages of a pager's file VMO that a process of the job
+    /// dirtied stay charged to the job until the server writes them back or drops them, and may outlive the job's processes.
     pub const NO_PROCESSES: u32 = 1 << 8;
     /// A memory-pressure object's level (T320, OD236 (4)): exactly one of the three is set, the level the machine's free memory is at. Signal bits are
     /// per object kind: these are a pressure object's.
@@ -1079,6 +1260,10 @@ pub mod signals {
     /// A timer's expiry has been seen and not taken (OF1; level: up from the first expiry until `timer_take`, `timer_set` or `timer_cancel`). Signal bits are per
     /// object kind: this one is a timer's.
     pub const SIGNALED: u32 = 1 << 12;
+    /// A file VMO's maker's own handle: nothing outside the maker holds the file (STR7, OD396; KERNEL-V1-SPEC amendment of 2026-12-20, item 7). A level: up while no File, stream, mapping,
+    /// PRIVATE child or read request made from a File of the VMO is alive, and so up from the claim (`pager_create_vmo`, which claims at creation, or `vmo_create_maker`, STR15)
+    /// until `file_create` makes the first File. Signal bits are per object kind: this one is a VMO object's.
+    pub const NO_HOLDERS: u32 = 1 << 13;
     /// User signals: bits 24 to 31, changed only by `event_signal`.
     pub const USER_MASK: u32 = 0xff00_0000;
     /// Every signal a wait or a port binding may name.
@@ -1095,6 +1280,7 @@ pub mod signals {
         | PRESSURE_LOW
         | PRESSURE_CRITICAL
         | SIGNALED
+        | NO_HOLDERS
         | USER_MASK;
 }
 
@@ -1207,6 +1393,8 @@ pub mod deny {
     /// gets its rights, and by `process_map` and `process_protect`. Refusing to make is not an error at creation: the VMO is made, and its handle lacks EXECUTE.
     /// Off by default (a clear bit is "the policy lets the job make code"); once set it is never cleared, and every job below inherits it, as for the other bits.
     pub const MAKE_EXEC: u64 = 1 << 14;
+    /// `stream_create` (STR1, ABI 27.2).
+    pub const STREAM: u64 = 1 << 15;
     /// Every bit the kernel knows; any other in a limits record is INVALID_ARGS.
     pub const KNOWN: u64 = PROCESS
         | JOB
@@ -1222,7 +1410,8 @@ pub mod deny {
         | PRESSURE
         | TIMER
         | READ_REQUEST
-        | MAKE_EXEC;
+        | MAKE_EXEC
+        | STREAM;
 }
 
 /// Limits (SYSCALLS.md, "Limits").
@@ -1465,6 +1654,27 @@ pub mod syscall {
         VMO_READ_ASYNC = 43,
         /// `vmo_read_result(request, buffer, capacity) -> outcome, actual` (AVR2, OD416, ABI 25.7): copy a complete read request's bytes to the caller's buffer; SHOULD_WAIT before it is complete.
         VMO_READ_RESULT = 45,
+        /// `vmo_set_content_size(vmo, bytes)` (STR1, OD394, ABI 27.2): set the byte-exact content size of a file VMO (RESIZE). Growing makes the bytes between the old end and the new zeros.
+        VMO_SET_CONTENT_SIZE = 92,
+        /// `file_create(vmo, rights, job) -> file` (STR20, ABI 32.0; `vmo_create_view` of STR7 until then, OD396, OD445): a **File** over a VMO (never over a File), its handle carrying `rights` (at most the source handle's own, and only READ, WRITE, EXECUTE,
+        /// MAP, INSPECT, DUPLICATE and TRANSFER: never COMMIT, RESIZE or WAIT), charged to `job` (0: the caller's own) as one object and no page. What the File and the streams, mappings, private copies and read requests made from it hold
+        /// is **outside**: the kernel counts it, and raises NO_HOLDERS on the maker's own object while none is left.
+        FILE_CREATE = 17,
+        /// `file_copy(file, offset, bytes, job, flags) -> file` (STR20, ABI 32.0): a private copy of a File, itself a File (`vmo_create_child` with PRIVATE, and its flag WRITABLE, did this for a view). Written through a mapping only.
+        FILE_COPY = 14,
+        /// `vmo_create_maker(vmo, job) -> maker` (STR15, ABI 28.0): a new object on a VMO that has a content size, made the file's maker (RESIZE and DUPLICATE; refused for a view or a file that has a maker), its handle
+        /// carrying the source's rights and WAIT, charged to `job` (0: the caller's own) as one object and no page. How an ordinary VMO is claimed, and how a server adopts a VMO it did not make.
+        VMO_CREATE_MAKER = 3,
+        /// `stream_create(vmo, flags, seek, job) -> stream` (STR1, OD394, ABI 27.2): a stream over a VMO that has a content size: a seek offset, the right to read and write it, and an append flag.
+        STREAM_CREATE = 94,
+        /// `stream_readv(stream, args, size) -> count` (STR1, ABI 27.2): read a vector of buffers at the seek offset or at a given one.
+        STREAM_READV = 95,
+        /// `stream_writev(stream, args, size) -> count` (STR1, ABI 27.2): write a vector of buffers at the seek offset, at a given one or (with APPEND) at the end.
+        STREAM_WRITEV = 98,
+        /// `stream_seek(stream, whence, offset) -> position` (STR1, ABI 27.2).
+        STREAM_SEEK = 66,
+        /// `stream_set_flags(stream, flags)` (STR1, ABI 27.2): set or clear APPEND, and nothing else.
+        STREAM_SET_FLAGS = 62,
         VMO_CREATE_PHYSICAL = 44,
         /// `vmo_seal(vmo)` (DL3, OD423, ABI 26.0): make a PRIVATE child read-only for the rest of its life; its writable mappings become read-only, and it is charged only the frames it owns. Needs WRITE.
         VMO_SEAL = 46,
@@ -1520,7 +1730,7 @@ pub mod syscall {
         EXCEPTION_RESUME = 97,
         /// `pager_create() -> (pager, channel)` (MM9).
         PAGER_CREATE = 103,
-        /// `pager_create_vmo(pager, key, bytes, flags) -> vmo`; `flags` is `vmo_flags::RESIZABLE` or 0 (OD248).
+        /// `pager_create_vmo(pager, key, bytes, flags, job) -> vmo` (STR22, ABI 37.0): a **file** VMO (the largest size, a content size of `bytes`, pages that go dirty only with the pager's grant); `flags` is `vmo_flags::WRITER_PAYS` or 0.
         PAGER_CREATE_VMO = 104,
         /// `pager_supply(pager, vmo, offset, length, source, source_offset)`.
         PAGER_SUPPLY = 105,
@@ -1532,6 +1742,18 @@ pub mod syscall {
         PAGER_WRITEBACK_DONE = 108,
         /// `pager_writeback_begin(pager, vmo, offset, length) -> pages`: the dirty pages are in transit and write-protected (T317).
         PAGER_WRITEBACK_BEGIN = 109,
+        /// `pager_attach_grants(pager, vmo, key)` (STR2, OD394, ABI 27.3): an ordinary resizable file VMO (it has a content size) names the pager that allows its growth: it gets a limit, and a stream write past the limit asks the pager.
+        /// `pager_writeback_fail(pager, vmo, offset, length) -> pages` (STR4, ABI 27.6): the pages of the range that a writeback began and the file system refused are dirty again, keep their grant, and are listed by the next
+        /// `pager_query_dirty`; the waits for a grant of those pages end (the page is dirty: they need none). Returns how many pages became dirty again.
+        PAGER_WRITEBACK_FAIL = 18,
+        PAGER_ATTACH_GRANTS = 56,
+        /// `pager_grant(pager, vmo, offset, length) -> bytes` (STR2, ABI 27.3; STR18, ABI 31.0): allow the file to grow to `offset + length` (whole pages; `offset` at or below the limit). Returns the bytes granted (the limit's rise).
+        PAGER_GRANT = 124,
+        /// `pager_revoke(pager, vmo, offset, length) -> bytes` (STR2, ABI 27.3; STR18, ABI 31.0): take back the grant over the range that is not in use (a file with a limit: the range must reach the limit and the limit never falls below the content size). Returns the bytes taken back.
+        PAGER_REVOKE = 28,
+        /// `pager_fail_grant(pager, vmo, offset, length, status)` (STR2, ABI 27.3): the stream writes waiting for a grant over the range fail with `status` (`pager_fail`'s twin for the other kind of wait; `pager_fail` ignores its sixth register as it always did).
+        PAGER_FAIL_GRANT = 29,
+        // (19 was `pager_fail_writeback` (STR6, ABI 27.8), which STR25 removed with the wait it ended (OD451, ABI 30.0): the number is never reused)
         SOCKET_CREATE = 70,
         SOCKET_WRITE = 71,
         SOCKET_READ = 72,
@@ -1628,13 +1850,31 @@ pub mod swap {
 }
 
 pub mod pager {
-    /// A request: five little-endian words (key, byte offset, byte length, kind, reserved 0).
+    /// A request: five little-endian words (key, byte offset, byte length, kind, who: 0, except that the fifth word of a GRANT is 1 when a fault made the request, STR26).
     pub const REQUEST_BYTES: usize = 40;
     /// Read: supply these pages.
     pub const READ: u64 = 1;
     /// Write these pages back (T317): the VMO has gone dirty. Offset and length are the first run of dirty pages; a hint, sent when the first
     /// page goes dirty since the pager last asked (`pager_query_dirty` of the whole VMO), never queued: the pager also asks on its own interval.
     pub const WRITEBACK: u64 = 2;
+    /// Grant (STR2, ABI 27.3): a stream write needs the file to be allowed to grow past its limit. Offset is the limit (the first byte not yet allowed) and length the bytes
+    /// the write needs from there, to the end of the whole write; the server answers with `pager_grant` (at least the page at the offset), or `pager_fail_grant`.
+    pub const GRANT: u64 = 3;
+    /// The fifth word of a GRANT request when a fault made it (a mapped store, or a kernel copy into a mapped page), not a stream write (STR26, ABI 34.0): a pager never makes a call wait for room, but may leave a fault's request while it makes room.
+    pub const BY_FAULT: u64 = 1;
+    /// The fifth word of a GRANT request that is a **notice**, not a request (T394, ABI 38.0; the pull rule): **"look again"**. It has no offset, no length and no range (both words are 0) and means nothing but this: an
+    /// idle-only `pager_revoke` of the file (`REVOKE_IDLE`) was answered busy, and the last stream-write call of the file that had asked for leave has returned since, so the pager may revoke again. It is not a request
+    /// (it has no answer), it is posted at most once for the busy answer, and a spurious, duplicate or late copy only makes the pager look again: a pager that does not know it ignores it, and `asks_for_grant` says which requests to answer.
+    pub const UNUSED: u64 = 2;
+    /// The flag (word 4 of the call) that makes `pager_revoke` **idle-only** (T394, ABI 38.0): if a stream-write call of the file has asked the pager for leave and not yet returned, nothing is taken back, the call
+    /// answers `SHOULD_WAIT` ("busy") and the pager is owed one `UNUSED` notice when the last such call returns. Any other bit of word 4 is INVALID_ARGS.
+    pub const REVOKE_IDLE: u64 = 1;
+    /// Is a request of kind `kind` with fifth word `who` a **request for a grant** (a GRANT that is not the notice `UNUSED`)? A pager that answers GRANT requests answers only these (T394, S4): the notice has no answer.
+    pub const fn asks_for_grant(kind: u64, who: u64) -> bool {
+        kind == GRANT && who != UNUSED
+    }
+    /// The header of the buffer `pager_query_dirty` fills (STR3, ABI 27.5; of every pager's VMO from ABI 37.0, STR22): the content size and `modified_ns`, two little-endian words, before the pairs.
+    pub const DIRTY_HEADER_BYTES: usize = 16;
 }
 
 /// The user address space (SYSCALLS.md, "User address space and process start").

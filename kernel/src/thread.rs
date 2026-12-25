@@ -222,7 +222,7 @@ fn pi_slot(tid: Tid, base: Prio) -> Box<PiSlot> {
     unsafe {
         core::ptr::addr_of_mut!((*p).node).write(klock::Spin::new(
             klock::Class::Pi,
-            tid as u32,
+            pi_instance(tid),
             kcore::donate::DonateNode::new(base),
         ));
         core::ptr::addr_of_mut!((*p).side).write(kcore::donate::Side::new(base));
@@ -239,7 +239,7 @@ fn futex_node() -> Box<kcore::futex::FutexNode> {
 
 /// The record's slot is the thread's own from its insert: its id (the lock's instance) and its base priority, set in place before the record is visible.
 fn pi_reset(pi: &mut PiSlot, tid: Tid, base: Prio) {
-    pi.node.set_instance(tid as u32);
+    pi.node.set_instance(pi_instance(tid));
     *pi.node.get_mut() = kcore::donate::DonateNode::new(base);
     pi.side = kcore::donate::Side::new(base);
 }
@@ -826,6 +826,20 @@ pub fn init(boot_prio: Prio) {
     )));
     TAB.store(
         table as *const ThreadTable as *mut ThreadTable,
+        Ordering::Release,
+    );
+    // (STR14: the table of the donation graph's hold nodes: each hart makes its own, room for as many as the objects backstop allows twice over, a file's and a stream's for
+    // every object that could be one)
+    let hold_max = kcore::limits::Backstops::for_ram(
+        crate::kmem::stats().memory_frames.saturating_mul(4096),
+        crate::kstack::max_slots() as usize,
+    )
+    .objects
+    .saturating_mul(2);
+    let hold_table: &'static HoldTable =
+        Box::leak(Box::new(HoldTable::new(harts, hold_max, KernelRetire)));
+    HOLDS.store(
+        hold_table as *const HoldTable as *mut HoldTable,
         Ordering::Release,
     );
     let sched = KSched::over(KRqs {
@@ -1625,12 +1639,23 @@ pub fn end_pin_probe() -> bool {
     join(tid)
 }
 
-/// A user thread's kernel stack, made before the call that creates the thread changes anything (KT9, T177: running out of stack memory is
-/// `NO_MEMORY` for `thread_spawn` and `process_start`, with nothing done). Dropping it frees the stack.
-pub struct PreparedThread(crate::kstack::KStack);
+/// A user thread's kernel stack and its spare FP and vector records, made before the call that creates the thread changes anything (KT9, T177, T388: running out
+/// of stack or register-state memory is `NO_MEMORY` for `thread_spawn` and `process_start`, with nothing done, and the thread's first use of either unit
+/// allocates nothing). Dropping it frees them.
+pub struct PreparedThread(kcore::fbox::FBox<Prepared>);
+
+/// What a `PreparedThread` holds (in a box of its own: the value is passed down the spawn's frames, KT13).
+struct Prepared {
+    stack: crate::kstack::KStack,
+    spares: crate::fp::Spares,
+}
 
 pub fn prepare_user_thread() -> Option<PreparedThread> {
-    crate::kstack::alloc_for_user().map(PreparedThread)
+    let stack = crate::kstack::alloc_for_user()?;
+    let spares = crate::fp::make_spares()?;
+    kcore::fbox::FBox::try_new(Prepared { stack, spares })
+        .ok()
+        .map(PreparedThread)
 }
 
 /// Spawn a detached thread that may run on any hart, on the stack `prepare_user_thread` made.
@@ -1641,14 +1666,19 @@ pub fn spawn_prepared(
     entry: fn(usize),
     arg: usize,
     pin: Option<usize>,
-    (clock, part): (
+    (clock, mut part): (
         kcore::cpuclock::ClockTag,
         Option<kcore::fbox::FBox<ksys::UserPart>>,
     ),
 ) -> Tid {
-    // (class N from here: the stack was the room that could be refused)
+    // (class N from here: the stack and the register-state records were the room that could be refused)
     heap::nofail(|| {
-        let mut thread = kthread_on(p.0, name, entry, arg, true);
+        let Prepared { stack, spares } = p.0.into_inner();
+        // (before the record is published, nobody else can see the part: the spares go in with no lock)
+        if let Some(part) = part.as_deref_mut() {
+            part.set_spares(spares.fp, spares.vec);
+        }
+        let mut thread = kthread_on(stack, name, entry, arg, true);
         // (TTB3, P6: the user part goes into the record **before** it is published, complete: the record is in the table with it before the thread can run)
         if part.is_some() {
             USER_PARTS.fetch_add(1, Ordering::AcqRel);
@@ -2667,7 +2697,119 @@ impl KGraph {
 impl kcore::donate::Graph for KGraph {
     type M = klock::Spin<kcore::donate::DonateNode, crate::lockcheck::Machine>;
     fn slot(&self, tid: Tid) -> Option<&PiSlot> {
+        // (STR14: a tagged id is a hold's node and is found only in the table of hold nodes, by a lookup of its number under the epoch; the thread table never answers for it,
+        // and an id is never a node's address, so a forged one finds nothing)
+        if kcore::donate::is_hold(tid) {
+            return holds()
+                .get(tid & !kcore::donate::HOLD_TAG, &self.pin)
+                .map(|b| &**b);
+        }
         tab().get(tid, &self.pin).map(|r| &*r.pi)
+    }
+}
+
+/// The instance of the `PI` lock of every hold's node (STR14): one reserved number, the highest, so that an edge's two locks, a thread's and a hold's, are taken thread first
+/// (the checker compares instances strictly ascending). Two hold nodes are never locked together, and a thread's instance is [`pi_instance`], which is never this one.
+const HOLD_NODE_INSTANCE: u32 = u32::MAX;
+
+/// The `PI` lock's instance of thread `tid`: the id as a `u32`, **saturated at [`klock::PI_SATURATED_INSTANCE`]**, one below [`HOLD_NODE_INSTANCE`], so that no thread's instance equals a
+/// hold node's whatever the id (thread ids stop at `kcore::sched::MAX_TID`, 2^62 - 1). Monotone in the id: two threads of ids from `u32::MAX - 1` up share the saturated instance, and
+/// the order check accepts that one equality for `PI` (the donation graph orders the pair on the full id).
+const fn pi_instance(tid: Tid) -> u32 {
+    if tid >= klock::PI_SATURATED_INSTANCE as Tid {
+        klock::PI_SATURATED_INSTANCE
+    } else {
+        tid as u32
+    }
+}
+
+/// The table of the donation graph's hold nodes (STR14): `klock::holdtab`, found by an index and a generation in the node's id, read under the epoch with no lock
+/// (`KGraph::slot`), made and retired with **no lock** (a hart's own slots and a remote stack for the slots others free) by `HoldNodeTable::make` and `retire`, which the
+/// calls that make and drop a stream's or a file's record run outside the family's section.
+type HoldTable =
+    klock::holdtab::HoldTab<kcore::fbox::FBox<PiSlot>, crate::lockcheck::Machine, KernelRetire>;
+
+static HOLDS: core::sync::atomic::AtomicPtr<HoldTable> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// The table of hold nodes (set once by `init`).
+#[allow(clippy::expect_used)] // INVARIANT: set by `init` before the first use (boot order)
+fn holds() -> &'static HoldTable {
+    // SAFETY: the pointer is null or came from a leaked `Box<HoldTable>` in `init`, which is never freed.
+    unsafe { HOLDS.load(Ordering::Acquire).as_ref() }.expect("thread::init was not called")
+}
+
+/// Hold nodes made and not retired (`debug_stat`, and the leak baseline of the suite).
+pub fn hold_nodes_live() -> usize {
+    holds().live()
+}
+
+// STR14: a hold's node, as the allocator charges it, is paid by the record it belongs to (`kcore::job::HOLD_NODE_BYTES`, part of `VMO_RECORD_BYTES` and `STREAM_RECORD_BYTES`): its slot
+// in the graph (a box of its own) and its record in the table of nodes, to the byte of the allocator's classes.
+const _: () = assert!(
+    kcore::job::charged_bytes(core::mem::size_of::<PiSlot>() as u64)
+        + kcore::job::charged_bytes(
+            klock::holdtab::node_bytes::<kcore::fbox::FBox<PiSlot>>() as u64
+        )
+        == kcore::job::HOLD_NODE_BYTES
+);
+
+/// The lock and body of a hold node, written to `p` (a frame of its own: KT13).
+///
+/// # Safety
+/// `p` points to room for one such lock, not yet holding a value.
+#[inline(never)]
+unsafe fn hold_write_node(
+    p: *mut klock::Spin<kcore::donate::DonateNode, crate::lockcheck::Machine>,
+) {
+    // SAFETY: the caller's contract.
+    unsafe {
+        p.write(klock::Spin::new(
+            klock::Class::Pi,
+            HOLD_NODE_INSTANCE,
+            kcore::donate::DonateNode::new(0),
+        ));
+    }
+}
+
+/// A hold node's slot (a node with base priority 0 and its one reserved lock instance), made **in place** in a box that can say no (the slot is 432 bytes: built whole by value it
+/// would be on the stack three times over, KT13, and `stream_create` runs on a syscall's stack), or `None` without memory.
+#[inline(never)]
+fn hold_slot() -> Option<kcore::fbox::FBox<PiSlot>> {
+    let mut v: Vec<PiSlot> = Vec::new();
+    v.try_reserve_exact(1).ok()?;
+    let p = v.as_mut_ptr();
+    // SAFETY: `p` points to room for one `PiSlot` (just reserved); each field is written once, through `addr_of_mut!` (no reference to uninitialised memory), by a function of
+    // its own (the node is the large part: a frame each, KT13), and the length is set only when both are.
+    unsafe {
+        hold_write_node(core::ptr::addr_of_mut!((*p).node));
+        core::ptr::addr_of_mut!((*p).side).write(kcore::donate::Side::new(0));
+        v.set_len(1);
+    }
+    let b: Box<[PiSlot; 1]> = v.into_boxed_slice().try_into().ok()?;
+    Some(kcore::fbox::FBox::from_box(b))
+}
+
+/// What the kernel gives `kcore` to make and retire hold nodes (`kcore::hold::HoldNodes`): used outside every section.
+pub struct HoldNodeTable;
+
+impl kcore::hold::HoldNodes for HoldNodeTable {
+    fn make(&mut self) -> Option<Tid> {
+        let slot = hold_slot()?;
+        // (this hart's own slots: no lock, no global counter; the id is the hart, the slot's generation and its index)
+        holds().make(slot).map(kcore::donate::hold_id)
+    }
+
+    fn retire(&mut self, id: Tid) {
+        // (marked gone first: no edge is made to or from it, and a walk that reaches it stops. Its edges were ended by the record's owner)
+        irq::off(|| kcore::donate::leaving(&KGraph::new(), id));
+        // (the slot is emptied and freed; the node goes through the epoch, freed once no walk can stand on it. No lock. In a read section, as a lookup: the slot's node is read to
+        // check its id, and the id is the record's own, ended once)
+        let ended = irq::off(|| {
+            let pin = klock::kdomain::pin();
+            holds().remove(id & !kcore::donate::HOLD_TAG, &pin)
+        });
+        debug_assert!(ended, "a hold node retired that was not live (or twice)");
     }
 }
 
@@ -2675,6 +2817,10 @@ impl kcore::donate::Graph for KGraph {
 /// have moved it since, and its own apply may come before or after this one: each reads the mirror after it wrote, and goes again if it moved, so the last
 /// write is the current value), and a reschedule where one is owed. Interrupts off; no `PI` lock is held (the walk let go of the node before it told).
 fn pi_apply(g: &KGraph, c: kcore::donate::Change) {
+    // (STR14: a hold's node is not a thread: it has no run queue, port filing or futex mark; what it lends reaches the holder by the walk's next step)
+    if kcore::donate::is_hold(c.tid) {
+        return;
+    }
     let mut eff = c.eff;
     loop {
         let _ = sched().set_effective_on(hart(), c.tid, eff);
@@ -3290,6 +3436,35 @@ fn lock_path_stat(which: u64) -> u64 {
     }
 }
 
+/// The part of the suite the kernel line asks for (`shard=`; `debug_stat` 13), apart so that `wake_stat`'s frame stays small.
+#[inline(never)]
+fn shard_arg() -> u64 {
+    if crate::dtb::boot_arg_present("shard=a") {
+        1
+    } else if crate::dtb::boot_arg_present("shard=b") {
+        2
+    } else if crate::dtb::boot_arg_present("shard=c") {
+        7
+    } else if crate::dtb::boot_arg_present("shard=d") {
+        8
+    } else if crate::dtb::boot_arg_present("shard=f") {
+        9
+    } else if crate::dtb::boot_arg_present("shard=x") {
+        5 // (the exhaustion boot, T255: the suite runs its one test that fills the machine's commit)
+    } else if crate::dtb::boot_arg_present("shard=e") {
+        6 // (the end-of-range counter boot, T261 A5: the suite runs its one test that drives the counters to their ends)
+    } else if crate::dtb::boot_arg_present("shard=k") {
+        // 3: the kernel-only boot; 4: the same without the tests marked `slow` (`kfast`)
+        if crate::dtb::boot_arg_present("kfast") {
+            4
+        } else {
+            3
+        }
+    } else {
+        0
+    }
+}
+
 /// The slice of the run the kernel line asks for (`kslice=<i>/<n>`; `debug_stat` 440), apart so that `wake_stat`'s frame stays small.
 #[inline(never)]
 fn kslice_arg() -> u64 {
@@ -3377,31 +3552,8 @@ pub fn wake_stat(which: u64) -> u64 {
         // Budgets): `n << 8 | i`, 0 for a boot that runs every slice (`n` is at least 2 and at most 255, `i` below it; anything else reads as 0, and the harness refuses it)
         440 => kslice_arg(),
         // 13: which part of the suite the kernel line asks for: 0 all of it, 1 `shard=a` (the larger part), 2
-        // `shard=b` (the network tests and the heaviest stress tests; the list is in the suite), 3 `shard=k` (the kernel-only boot: the Kernel tests, `init/ktests.txt`), 5 `shard=x` (the exhaustion boot, T255: one test), 6 `shard=e` (the end-of-range counter boot, T261 A5: one test), 7 `shard=c` (the slowest tests of what was `a`; the list is in the suite); CI runs a, b and c as parallel jobs (TESTING.md, OD121, Budgets)
-        13 => {
-            if crate::dtb::boot_arg_present("shard=a") {
-                1
-            } else if crate::dtb::boot_arg_present("shard=b") {
-                2
-            } else if crate::dtb::boot_arg_present("shard=c") {
-                7
-            } else if crate::dtb::boot_arg_present("shard=d") {
-                8
-            } else if crate::dtb::boot_arg_present("shard=x") {
-                5 // (the exhaustion boot, T255: the suite runs its one test that fills the machine's commit)
-            } else if crate::dtb::boot_arg_present("shard=e") {
-                6 // (the end-of-range counter boot, T261 A5: the suite runs its one test that drives the counters to their ends)
-            } else if crate::dtb::boot_arg_present("shard=k") {
-                // 3: the kernel-only boot; 4: the same without the tests marked `slow` (`kfast`)
-                if crate::dtb::boot_arg_present("kfast") {
-                    4
-                } else {
-                    3
-                }
-            } else {
-                0
-            }
-        }
+        // `shard=b` (the network tests and the heaviest stress tests; the list is in the suite), 3 `shard=k` (the kernel-only boot: the Kernel tests, `init/ktests.txt`), 5 `shard=x` (the exhaustion boot, T255: one test), 6 `shard=e` (the end-of-range counter boot, T261 A5: one test), 7 `shard=c` (the slowest tests of what was `a`; the list is in the suite), 8 `shard=d` and 9 `shard=f` (more of them: the lists are in the suite); CI runs a, b, c, d and f as parallel jobs (TESTING.md, OD121, Budgets)
+        13 => shard_arg(),
         // 100 and 101: the lowest byte address of RAM and the address after the highest (from the device tree, PL4); 102 and 103: the
         // frames of RAM the tree describes and the frames the allocator manages; 104: where the kernel image starts
         // 110 and 111: executable pages mapped by faults, and the times the instruction caches were synchronised for them (PL7)

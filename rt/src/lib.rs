@@ -18,7 +18,6 @@ pub mod aread;
 pub mod blk;
 #[cfg(feature = "heap")]
 pub mod clock;
-pub mod direct;
 #[cfg(feature = "heap")]
 pub mod fs;
 #[cfg(feature = "heap")]
@@ -747,6 +746,20 @@ pub mod sys {
     pub fn vmo_record(h: u64) -> Result<abi::info::VmoInfo, Ret> {
         record(h, abi::info::VMO).map(|b| abi::info::VmoInfo::from_bytes(&b))
     }
+    /// The FILE topic (INSPECT, STR20): a File's flags, content size, time of change and holders.
+    pub fn file_record(h: u64) -> Result<abi::info::FileInfo, Ret> {
+        record(h, abi::info::FILE).map(|b| abi::info::FileInfo::from_bytes(&b))
+    }
+    /// How many bytes this **VMO or File** holds (`a1`; STR20), for code that takes either (the launcher, `rt::spawn`, libc's `mmap`): a VMO's size (whole pages), a File's content size (the file's length).
+    pub fn bytes_held(h: u64) -> Ret {
+        match vmo_record(h) {
+            Ok(r) => ok(r.size, 0),
+            Err(e) if e.status == abi::status::Status::WrongType as i32 => {
+                file_record(h).map_or_else(|e| e, |r| ok(r.content_size, 0))
+            }
+            Err(e) => e,
+        }
+    }
     /// The PROCESS topic (INSPECT).
     pub fn process_record(h: u64) -> Result<abi::info::ProcessInfo, Ret> {
         record(h, abi::info::PROCESS).map(|b| abi::info::ProcessInfo::from_bytes(&b))
@@ -895,6 +908,93 @@ pub mod sys {
                 0,
             ],
         )
+    }
+    /// `vmo_set_content_size(vmo, bytes)` (STR1, ABI 27.2): the byte-exact content size of a VMO (RESIZE on the handle; every VMO has one from its creation, STR18). Nothing is adopted from what the VMO holds; a growth reads as zeros from the old end.
+    pub fn vmo_set_content_size(vmo: u64, bytes: u64) -> Ret {
+        syscall(
+            VMO_SET_CONTENT_SIZE,
+            [vmo as usize, bytes as usize, 0, 0, 0, 0],
+        )
+    }
+    /// `file_create(vmo, rights, job) -> file` (STR20, ABI 32.0; `vmo_create_view` before): a **File** over `vmo` (a VMO, never a File), its rights narrowed like a duplicate's and only READ, WRITE, EXECUTE, MAP, INSPECT, DUPLICATE and
+    /// TRANSFER; what the file's maker counts as held outside it. `job` 0 is the caller's own.
+    pub fn file_create(vmo: u64, rights: u64, job: u64) -> Ret {
+        syscall(
+            FILE_CREATE,
+            [vmo as usize, rights as usize, job as usize, 0, 0, 0],
+        )
+    }
+    /// `file_copy(file, offset, bytes, job, flags) -> file` (STR20, ABI 32.0): a private copy of `bytes` bytes of a File from `offset`, itself a File, charged to `job` (0: the caller's own); `flags` is 0 or
+    /// `abi::file_copy_flags::WRITABLE`. Written through a mapping only.
+    pub fn file_copy(file: u64, offset: u64, bytes: u64, job: u64, flags: u64) -> Ret {
+        syscall(
+            FILE_COPY,
+            [
+                file as usize,
+                offset as usize,
+                bytes as usize,
+                job as usize,
+                flags as usize,
+                0,
+            ],
+        )
+    }
+    /// `vmo_create_maker(vmo, job) -> maker` (STR15, ABI 28.0): a new object on a VMO that has a content size, made the file's maker (RESIZE and DUPLICATE on `vmo`): its handle has the source's rights and WAIT, so its
+    /// NO_HOLDERS can be waited for or bound. How an ordinary VMO is claimed, and how a server adopts one it did not make. `job` 0 is the caller's own.
+    pub fn vmo_create_maker(vmo: u64, job: u64) -> Ret {
+        syscall(VMO_CREATE_MAKER, [vmo as usize, job as usize, 0, 0, 0, 0])
+    }
+    /// `stream_create(vmo, flags, seek, job) -> stream` (STR1): a stream over a file VMO (`abi::stream::READ`, `WRITE`, `APPEND`), its offset at `seek`. `job` 0 is the caller's own.
+    pub fn stream_create(vmo: u64, flags: u64, seek: u64, job: u64) -> Ret {
+        syscall(
+            STREAM_CREATE,
+            [
+                vmo as usize,
+                flags as usize,
+                seek as usize,
+                job as usize,
+                0,
+                0,
+            ],
+        )
+    }
+    /// `stream_readv(stream, args, size) -> count` (STR1): `args` is the versioned record `abi::stream::ARGS_BYTES` long (`version, iov, iov_count, offset`).
+    pub fn stream_readv(stream: u64, args: *const u64, size: usize) -> Ret {
+        syscall(
+            STREAM_READV,
+            [stream as usize, args as usize, size, 0, 0, 0],
+        )
+    }
+    /// `stream_writev(stream, args, size) -> count` (STR1): as [`stream_readv`].
+    pub fn stream_writev(stream: u64, args: *const u64, size: usize) -> Ret {
+        syscall(
+            STREAM_WRITEV,
+            [stream as usize, args as usize, size, 0, 0, 0],
+        )
+    }
+    /// `stream_seek(stream, whence, offset) -> position` (STR1): `whence` is `abi::stream::SEEK_SET`, `SEEK_CUR` or `SEEK_END`, `offset` signed.
+    pub fn stream_seek(stream: u64, whence: u64, offset: i64) -> Ret {
+        syscall(
+            STREAM_SEEK,
+            [stream as usize, whence as usize, offset as usize, 0, 0, 0],
+        )
+    }
+    /// `stream_set_flags(stream, flags)` (STR1): APPEND on or off.
+    pub fn stream_set_flags(stream: u64, flags: u64) -> Ret {
+        syscall(
+            STREAM_SET_FLAGS,
+            [stream as usize, flags as usize, 0, 0, 0, 0],
+        )
+    }
+    /// One `stream_readv` or `stream_writev` over one buffer, at `offset` (`abi::stream::AT_SEEK`: the stream's own): the bytes moved, or the status.
+    pub fn stream_xfer(stream: u64, write: bool, buf: *mut u8, len: usize, offset: u64) -> Ret {
+        let iov = [buf as u64, len as u64];
+        let args = [abi::stream::ARGS_V1, iov.as_ptr() as u64, 1, offset];
+        if write {
+            stream_writev(stream, args.as_ptr(), abi::stream::ARGS_BYTES)
+        } else {
+            stream_readv(stream, args.as_ptr(), abi::stream::ARGS_BYTES)
+        }
     }
     /// `vmo_read_result(request, buffer, capacity) -> outcome, actual` (AVR2): `a1` is the read's outcome (0 for OK, else the status code) and `a2` the bytes copied.
     pub fn vmo_read_result(request: u64, buf: *mut u8, capacity: usize) -> Ret {
@@ -1348,6 +1448,17 @@ pub mod sys {
             [thread as usize, priority as usize, flags as usize, 0, 0, 0],
         )
     }
+    /// The priority a pager (`fsd`, `blkd`) runs at (OD395, CONCURRENCY rule 3): beyond the 20 that a launched program's job allows, so that no program the launcher started can keep a page-in or a grant from running.
+    pub const PAGER_CEILING: u8 = 21;
+    /// Raise the calling thread to [`PAGER_CEILING`] (the first thing a pager's `main` does). `Err(status)` where the job caps below it (ACCESS_DENIED): the caller says so and goes on at the job's maximum.
+    pub fn raise_to_pager_ceiling() -> Result<(), i32> {
+        let r = thread_set_sched(0, PAGER_CEILING, 0);
+        if r.status == 0 {
+            Ok(())
+        } else {
+            Err(r.status)
+        }
+    }
     /// Set a thread's timer slack alone (`thread_set_sched` with `SLACK` and priority 0: the base priority and the round-robin bit are kept), in nanoseconds with no
     /// maximum, applied from its next sleep; 0 sets what the thread was made with (its creator's slack); `u64::MAX` is INVALID_ARGS. `thread` 0 is the caller.
     pub fn thread_set_slack(thread: u64, slack: u64) -> Ret {
@@ -1727,12 +1838,12 @@ pub mod sys {
         syscall(JOB_EXCEPTION_CHANNEL, [job as usize, 0, 0, 0, 0, 0])
     }
     /// A pager (MM9): returns the pager handle (a1) and the user end of the channel the kernel writes its page requests on (a2), each
-    /// `abi::pager::REQUEST_BYTES` bytes: key, byte offset, byte length, kind, 0.
+    /// `abi::pager::REQUEST_BYTES` bytes: key, byte offset, byte length, kind, who (0, except a GRANT a fault made: `abi::pager::BY_FAULT`, STR26).
     pub fn pager_create() -> Ret {
         syscall(PAGER_CREATE, [0; 6])
     }
-    /// A VMO of `bytes` bytes whose pages `pager` supplies (needs MANAGE on the pager). Its handle has every VMO right but COMMIT; touching a page
-    /// nobody supplied asks the pager for it (the key goes in the request) and waits. `flags` is `abi::vmo_flags::RESIZABLE` or 0 (OD248).
+    /// A **file** VMO of `bytes` bytes of content whose pages `pager` supplies (needs MANAGE on the pager; STR22). Its handle has every VMO right but COMMIT and TRANSFER (it cannot be sent); touching a page
+    /// nobody supplied asks the pager for it (the key goes in the request) and waits; a page goes dirty only with the pager's grant. `flags` is `abi::vmo_flags::WRITER_PAYS` or 0.
     pub fn pager_create_vmo(pager: u64, key: u64, bytes: u64, flags: u64) -> Ret {
         syscall(
             PAGER_CREATE_VMO,
@@ -1782,6 +1893,72 @@ pub mod sys {
             ],
         )
     }
+    /// The stream writes waiting for a grant over the range fail with `status` (a write that has already moved bytes ends with them; STR2).
+    pub fn pager_fail_grant(pager: u64, vmo: u64, offset: u64, length: u64, status: i32) -> Ret {
+        syscall(
+            PAGER_FAIL_GRANT,
+            [
+                pager as usize,
+                vmo as usize,
+                offset as usize,
+                length as usize,
+                status as isize as usize,
+                0,
+            ],
+        )
+    }
+    /// Name `pager` as the grantor of `vmo`'s growth, with `key` in its GRANT requests (STR2): the file VMO (resizable) gets a limit, and a stream write past it asks the pager.
+    pub fn pager_attach_grants(pager: u64, vmo: u64, key: u64) -> Ret {
+        syscall(
+            PAGER_ATTACH_GRANTS,
+            [pager as usize, vmo as usize, key as usize, 0, 0, 0],
+        )
+    }
+    /// Allow the file `vmo` to grow over `offset .. offset + length` (whole pages, `offset` at or below the limit): returns the bytes granted (a1: the new limit less the old one for a file with a limit, the pages of a trapped file's range; STR18); the writes waiting for it go on (STR2).
+    pub fn pager_grant(pager: u64, vmo: u64, offset: u64, length: u64) -> Ret {
+        syscall(
+            PAGER_GRANT,
+            [
+                pager as usize,
+                vmo as usize,
+                offset as usize,
+                length as usize,
+                0,
+                0,
+            ],
+        )
+    }
+    /// Take back the grant of `vmo` over `offset .. offset + length` that nobody has spent (whole pages, `length` not 0; STR18: one meaning for every file): a file with a limit gives back its grant
+    /// above `offset` (the range must reach the limit, and the limit never falls below the content size, rounded to a page), a pager's file the grants of the range (at most
+    /// `MAX_PAGER_RANGE_PAGES`). Returns the bytes of grant taken back (a1), never waits (STR2, STR4).
+    pub fn pager_revoke(pager: u64, vmo: u64, offset: u64, length: u64) -> Ret {
+        syscall(
+            PAGER_REVOKE,
+            [
+                pager as usize,
+                vmo as usize,
+                offset as usize,
+                length as usize,
+                0,
+                0,
+            ],
+        )
+    }
+    /// [`pager_revoke`] **idle-only** (T394, the pull rule): if a stream-write call of the file has asked the pager for leave and not returned, nothing is taken back and the status is `SHOULD_WAIT` (busy); the pager is
+    /// owed one `abi::pager::UNUSED` notice when the last such call returns.
+    pub fn pager_revoke_idle(pager: u64, vmo: u64, offset: u64, length: u64) -> Ret {
+        syscall(
+            PAGER_REVOKE,
+            [
+                pager as usize,
+                vmo as usize,
+                offset as usize,
+                length as usize,
+                abi::pager::REVOKE_IDLE as usize,
+                0,
+            ],
+        )
+    }
     /// The runs of dirty pages of `vmo` (a pager's) inside `offset .. offset + length`, written to `buffer` as `entries` pairs of little-endian words
     /// (byte offset, byte length) at most (T317): returns how many were written (a1) and how many there are (a2). A page in transit is not listed.
     pub fn pager_query_dirty(
@@ -1824,6 +2001,21 @@ pub mod sys {
     pub fn pager_writeback_done(pager: u64, vmo: u64, offset: u64, length: u64) -> Ret {
         syscall(
             PAGER_WRITEBACK_DONE,
+            [
+                pager as usize,
+                vmo as usize,
+                offset as usize,
+                length as usize,
+                0,
+                0,
+            ],
+        )
+    }
+    /// The pages of `vmo` inside the range that are still in transit are **dirty again**: the file system refused them (STR4). They keep the grant they spent and are listed by the next
+    /// `pager_query_dirty`; the writes and stores waiting for a grant of them go on. Returns how many pages became dirty again (a1).
+    pub fn pager_writeback_fail(pager: u64, vmo: u64, offset: u64, length: u64) -> Ret {
+        syscall(
+            PAGER_WRITEBACK_FAIL,
             [
                 pager as usize,
                 vmo as usize,

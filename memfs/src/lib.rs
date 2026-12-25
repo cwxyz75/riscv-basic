@@ -20,7 +20,7 @@ use alloc::vec::Vec;
 #[cfg(any(test, feature = "model"))]
 use core::cell::Cell;
 
-pub use store::{ChunkStore, PagedFile, PagedStore, Store, StoreError, Vmos, CHUNK, PAGE};
+pub use store::{ChunkStore, Lenders, PagedFile, PagedStore, Store, StoreError, Vmos, CHUNK, PAGE};
 
 pub type NodeId = u32;
 
@@ -61,6 +61,10 @@ struct Owner {
     /// The head of the list of the nodes charged to it (`Node::owner_next`), `NO_NODE` when it has none. A node is on exactly one list: its
     /// owner's, so the files of an owner that dies are found without a walk of every node (IOL7).
     first: NodeId,
+    /// The head of the list of the nodes charged to it that may hold **spare grant** (`Node::spare_next`): bytes a file's writers were allowed to grow into and have
+    /// not used (STR9). A node is on at most one list, its owner's. A file that is refused for want of room has the spare taken from the head of its owner's list, and then
+    /// of each owner above it, before it is answered (the walk visits each node once and takes it off: a node is put back by the next grant it gets).
+    spare_first: NodeId,
 }
 
 /// The owners of file bytes: a slab, a slot for each, with a free list. An owner's id is its slot (low 32 bits) and the slot's generation (high 32 bits),
@@ -357,8 +361,6 @@ pub enum Error {
     BadValue,
     /// A symlink target that is malformed, absolute, or could climb above the connection root.
     BadTarget,
-    /// A shrink the store refuses because a process holds the tail of the file mapped (NT's `STATUS_USER_MAPPED_FILE`, T16).
-    Busy,
     /// The heap (or the creating job's quota) refused memory the operation needed (OD409 (7)): not a `Limits` figure, which is `Quota`.
     NoMemory,
 }
@@ -370,6 +372,11 @@ const NO_OWNER: OwnerId = OwnerId::MAX;
 /// the server's memory is what it holds). `Limits::max_bytes` stays a count of lengths, as doofs's is.
 fn held(len: usize) -> usize {
     len.div_ceil(CHUNK).saturating_mul(CHUNK)
+}
+
+/// What a file of `len` bytes with `grant` bytes granted to its writers is charged for: the larger (STR9).
+fn eff(len: usize, grant: usize) -> usize {
+    len.max(grant)
 }
 
 /// `held`, for a file a store object of which has been handed out: at least one chunk.
@@ -423,6 +430,18 @@ struct Node<F> {
     /// A handle to the file's store object has been handed out (`share_file`): the file then holds, and is charged, at least one chunk, so a
     /// client cannot hold a store object per empty file for nothing (the object costs the server memory whatever the file's length).
     pinned: bool,
+    /// What the objects that hold this file outside the server (streams, views, mappings) are charged to the file's owner (`set_hold_cost`, STR9): the server's own
+    /// kernel objects for them are in its job, and the account whose file it is pays for them.
+    hold_cost: usize,
+    /// The end, in bytes, the file's writers may grow it to without asking the server (STR9: the limit the kernel's VMO has, as the tree knows it; a multiple of
+    /// `CHUNK`, 0 for none). The tree charges `max(len, grant)`: what was allowed is paid for before it is used, so that no write needs a message and no account
+    /// passes its limit by more than a chunk for each open file. While the file has writers `len` is the length the tree last looked at (`observe`), no more than
+    /// `grant` or the length of a cut or a growth the server made itself.
+    grant: usize,
+    /// The neighbours on the owner's list of nodes with spare grant (`NO_NODE` at an end), and whether the node is on it.
+    spare_prev: NodeId,
+    spare_next: NodeId,
+    spared: bool,
 }
 
 pub struct Fs<S: Store = ChunkStore> {
@@ -474,7 +493,6 @@ fn node_size<F>(n: &Node<F>) -> u64 {
 fn store_error(e: StoreError) -> Error {
     match e {
         StoreError::NoMemory => Error::NoMemory,
-        StoreError::Busy => Error::Busy,
     }
 }
 
@@ -513,6 +531,11 @@ impl<S: Store> Fs<S> {
             owner_prev: NO_NODE,
             owner_next: NO_NODE,
             pinned: false,
+            grant: 0,
+            spare_prev: NO_NODE,
+            hold_cost: 0,
+            spare_next: NO_NODE,
+            spared: false,
         };
         let mut owners = OwnerTable::new();
         // (the first slot: the root owner's id is 0)
@@ -523,6 +546,7 @@ impl<S: Store> Fs<S> {
             conns: 1,
             kids: 0,
             first: ROOT,
+            spare_first: NO_NODE,
         });
         Fs {
             limits,
@@ -572,6 +596,7 @@ impl<S: Store> Fs<S> {
             conns: 1,
             kids: 0,
             first: NO_NODE,
+            spare_first: NO_NODE,
         })?;
         if let Some(p) = self.ow_mut(parent) {
             p.kids += 1;
@@ -616,6 +641,61 @@ impl<S: Store> Fs<S> {
         if next != NO_NODE {
             if let Some(Some(x)) = self.nodes.get_mut(next as usize) {
                 x.owner_prev = prev;
+            }
+        }
+    }
+
+    /// Take a node that has been removed from `self.nodes` (or is being taken off) off its owner's list of nodes with spare grant.
+    fn spare_unlink(&mut self, owner: OwnerId, prev: NodeId, next: NodeId) {
+        if prev != NO_NODE {
+            if let Some(Some(p)) = self.nodes.get_mut(prev as usize) {
+                p.spare_next = next;
+            }
+        } else if let Some(o) = self.owners.get_mut(owner) {
+            o.spare_first = next;
+        }
+        if next != NO_NODE {
+            if let Some(Some(x)) = self.nodes.get_mut(next as usize) {
+                x.spare_prev = prev;
+            }
+        }
+    }
+
+    /// Put the node on its owner's list of nodes with spare grant exactly when it has some: a grant that holds a whole chunk more than the length needs.
+    fn spare_sync(&mut self, id: NodeId) {
+        let Some(Some(n)) = self.nodes.get(id as usize) else {
+            return;
+        };
+        let len = match &n.data {
+            Data::File { len, .. } => *len,
+            _ => return,
+        };
+        let wants = n.grant > held(len);
+        let (owner, prev, next, on) = (n.owner, n.spare_prev, n.spare_next, n.spared);
+        if wants == on {
+            return;
+        }
+        if on {
+            self.spare_unlink(owner, prev, next);
+            if let Some(Some(n)) = self.nodes.get_mut(id as usize) {
+                n.spared = false;
+                n.spare_prev = NO_NODE;
+                n.spare_next = NO_NODE;
+            }
+            return;
+        }
+        let first = match self.owners.get_mut(owner) {
+            Some(o) => core::mem::replace(&mut o.spare_first, id),
+            None => return,
+        };
+        if let Some(Some(n)) = self.nodes.get_mut(id as usize) {
+            n.spared = true;
+            n.spare_prev = NO_NODE;
+            n.spare_next = first;
+        }
+        if first != NO_NODE {
+            if let Some(Some(f)) = self.nodes.get_mut(first as usize) {
+                f.spare_prev = id;
             }
         }
     }
@@ -701,6 +781,30 @@ impl<S: Store> Fs<S> {
                 }
                 if let Some(h) = self.owners.get_mut(heir) {
                     h.first = gone.first;
+                }
+            }
+            // (the nodes with spare grant go to the heir's list the same way)
+            let (mut at, mut last) = (gone.spare_first, NO_NODE);
+            while at != NO_NODE {
+                self.step();
+                let Some(Some(n)) = self.nodes.get(at as usize) else {
+                    break;
+                };
+                last = at;
+                at = n.spare_next;
+            }
+            if last != NO_NODE {
+                let head = self.owners.get(heir).map_or(NO_NODE, |h| h.spare_first);
+                if let Some(Some(l)) = self.nodes.get_mut(last as usize) {
+                    l.spare_next = head;
+                }
+                if head != NO_NODE {
+                    if let Some(Some(h)) = self.nodes.get_mut(head as usize) {
+                        h.spare_prev = last;
+                    }
+                }
+                if let Some(h) = self.owners.get_mut(heir) {
+                    h.spare_first = gone.spare_first;
                 }
             }
             let Some(parent) = gone.parent else {
@@ -908,6 +1012,11 @@ impl<S: Store> Fs<S> {
             owner_prev: NO_NODE,
             owner_next: NO_NODE,
             pinned: false,
+            grant: 0,
+            spare_prev: NO_NODE,
+            hold_cost: 0,
+            spare_next: NO_NODE,
+            spared: false,
         };
         let id = if let Some(id) = self.free.pop() {
             self.nodes[id as usize] = Some(node);
@@ -1154,12 +1263,16 @@ impl<S: Store> Fs<S> {
             }
             if let Some(Some(n)) = self.nodes.get_mut(id as usize).map(|s| s.take()) {
                 self.list_unlink(n.owner, n.owner_prev, n.owner_next);
+                if n.spared {
+                    self.spare_unlink(n.owner, n.spare_prev, n.spare_next);
+                }
                 self.entry_meta -= self.index_remove(id, &n);
                 self.meta -= n.cost + n.attr_cost;
                 match n.data {
                     Data::File { len, file } => {
-                        self.owner_credit(n.owner, held_of(len, n.pinned));
-                        self.bytes -= len;
+                        let e = eff(len, n.grant);
+                        self.owner_credit(n.owner, held_of(e, n.pinned) + n.hold_cost);
+                        self.bytes -= e;
                         self.store.discard(file, len);
                     }
                     // Defence in depth: whatever a dying directory still names dies with it.
@@ -1281,12 +1394,12 @@ impl<S: Store> Fs<S> {
         Ok(())
     }
 
-    /// Shorten the file to `size` (at most its length): the store first (it may refuse, `Busy`), then the counts.
+    /// Shorten the file to `size` (at most its length): the store first (it may refuse for want of memory), then the counts.
     fn shrink_to(&mut self, id: NodeId, size: usize) -> Result<(), Error> {
         let Some(Some(node)) = self.nodes.get_mut(id as usize) else {
             return Err(Error::NotFound);
         };
-        let (owner, pinned) = (node.owner, node.pinned);
+        let (owner, pinned, grant) = (node.owner, node.pinned, node.grant);
         let Data::File { len, file } = &mut node.data else {
             return Err(Error::IsDirectory);
         };
@@ -1296,8 +1409,10 @@ impl<S: Store> Fs<S> {
         }
         self.store.resize(file, cur, size).map_err(store_error)?;
         *len = size;
-        self.bytes -= cur - size;
-        self.owner_credit(owner, held_of(cur, pinned) - held_of(size, pinned));
+        let (was, now) = (eff(cur, grant), eff(size, grant));
+        self.bytes -= was - now;
+        self.owner_credit(owner, held_of(was, pinned) - held_of(now, pinned));
+        self.spare_sync(id);
         Ok(())
     }
 
@@ -1313,12 +1428,14 @@ impl<S: Store> Fs<S> {
         if new_len > self.limits.max_file {
             return Err(Error::TooBig);
         }
-        if self.bytes + (new_len - cur) > self.limits.max_bytes {
+        // (what was granted to the writers is paid for already: a length inside it costs nothing more)
+        let (pinned, grant) = (self.node(id)?.pinned, self.node(id)?.grant);
+        let (was, now) = (eff(cur, grant), eff(new_len, grant));
+        if self.bytes + (now - was) > self.limits.max_bytes {
             return Err(Error::Quota);
         }
         // the owner of the file pays, and so does every owner above it: for the whole chunks the file holds (T294), not its length
-        let pinned = self.node(id)?.pinned;
-        let grow = held_of(new_len, pinned) - held_of(cur, pinned);
+        let grow = held_of(now, pinned) - held_of(was, pinned);
         let owner = self.node(id)?.owner;
         if !self.owner_room(owner, grow) {
             return Err(Error::Quota);
@@ -1329,9 +1446,231 @@ impl<S: Store> Fs<S> {
                 *len = new_len;
             }
         }
-        self.bytes += new_len - cur;
+        self.bytes += now - was;
         self.owner_charge(owner, grow);
+        self.spare_sync(id);
         Ok(())
+    }
+
+    /// What the writers of file `id` may grow it to without asking (STR9), in bytes: 0 for none.
+    pub fn grant_of(&self, id: NodeId) -> usize {
+        self.node(id).map_or(0, |n| n.grant)
+    }
+
+    /// The file's length has changed under the tree, through a stream: `len` is what the file's object says now (its content size). The length is what the
+    /// tree reports, and what a charge is made on is still `max(len, grant)`; a length past the grant (it cannot be, the kernel's limit is the grant or less)
+    /// is charged without a check, since the bytes are there. A file that is not a regular file, or has an unreadable size, is left as it is.
+    pub fn observe(&mut self, id: NodeId, new_len: usize) {
+        let Some(Some(n)) = self.nodes.get(id as usize) else {
+            return;
+        };
+        let (owner, pinned, grant) = (n.owner, n.pinned, n.grant);
+        let cur = match &n.data {
+            Data::File { len, .. } => *len,
+            _ => return,
+        };
+        if cur == new_len {
+            return;
+        }
+        self.sm_out(id);
+        let (was, now) = (eff(cur, grant), eff(new_len, grant));
+        if now > was {
+            self.bytes += now - was;
+            self.owner_charge(owner, held_of(now, pinned) - held_of(was, pinned));
+        } else {
+            self.bytes -= was - now;
+            self.owner_credit(owner, held_of(was, pinned) - held_of(now, pinned));
+        }
+        if let Some(Some(Node {
+            data: Data::File { len, .. },
+            ..
+        })) = self.nodes.get_mut(id as usize)
+        {
+            *len = new_len;
+        }
+        self.sm_in(id);
+        self.spare_sync(id);
+    }
+
+    /// Set the file's modification time (what a stream's writes did, as the VMO's topic says).
+    pub fn set_mtime(&mut self, id: NodeId, mtime: u64) {
+        self.sm_out(id);
+        if let Ok(n) = self.node_mut(id) {
+            n.mtime = mtime;
+        }
+        self.sm_in(id);
+    }
+
+    /// The writers of file `id` ask for the file to be allowed to reach `offset + length` bytes (a GRANT request, STR9). The checks are those a write of
+    /// that length made (in this order: the largest file, the half of memory `max_bytes` counts, the owner's account and those above it), for the end the
+    /// request needs rounded up to a chunk, or more: the grant steps up by `max(16 KiB, 1 MiB at most, the size so far)`, so a file written bit by bit asks the
+    /// server few times. If the step does not fit the end the request needs is tried, then that end rounded to a page. The answer is the new limit in
+    /// bytes (a multiple of a page); `TooBig` and `Quota` are what the write would have said, and nothing changed.
+    pub fn grant(&mut self, id: NodeId, offset: u64, length: u64) -> Result<usize, Error> {
+        const STEP_MAX: usize = 1 << 20;
+        let node = self.node(id)?;
+        let (owner, pinned, grant) = (node.owner, node.pinned, node.grant);
+        let len = match &node.data {
+            Data::File { len, .. } => *len,
+            Data::Dir(_) => return Err(Error::IsDirectory),
+            _ => return Err(Error::Invalid),
+        };
+        if node.readonly {
+            return Err(Error::ReadOnly);
+        }
+        let end = offset.checked_add(length).ok_or(Error::TooBig)?;
+        let end = usize::try_from(end).map_err(|_| Error::TooBig)?;
+        if end > self.limits.max_file {
+            return Err(Error::TooBig);
+        }
+        let base = eff(len, grant);
+        let page = |n: usize| n.div_ceil(store::PAGE) * store::PAGE;
+        if page(end) <= base {
+            // (inside what is charged already: the limit is brought up to it, free)
+            let to = grant.max(page(end));
+            if let Ok(n) = self.node_mut(id) {
+                n.grant = to;
+            }
+            self.spare_sync(id);
+            return Ok(to);
+        }
+        let max_file = self.limits.max_file;
+        let asked = held(end).min(max_file);
+        let step = base.next_power_of_two().clamp(CHUNK, STEP_MAX);
+        let want = asked.max(held(base).saturating_add(step)).min(max_file);
+        let mut refusal = Error::Quota;
+        for cand in [want, asked, page(end)] {
+            let cand = page(cand.max(end));
+            if cand <= base {
+                continue;
+            }
+            if self.bytes + (cand - base) > self.limits.max_bytes {
+                refusal = Error::Quota;
+                continue;
+            }
+            let grow = held_of(cand, pinned) - held_of(base, pinned);
+            if !self.owner_room(owner, grow) {
+                refusal = Error::Quota;
+                continue;
+            }
+            self.bytes += cand - base;
+            self.owner_charge(owner, grow);
+            if let Ok(n) = self.node_mut(id) {
+                n.grant = cand;
+            }
+            self.spare_sync(id);
+            return Ok(cand);
+        }
+        // Not even the end asked for fits: grant what does, to a chunk (the largest multiple of 16 KiB the account, those above it and the machine's
+        // half still have room for), if that is more than the file may already reach. The writer is served as far as it, asks again for the rest and is refused:
+        // a quota is exact to a chunk, as the write it replaces was.
+        let fits = |fs: &Self, cand: usize| {
+            fs.bytes + cand.saturating_sub(base) <= fs.limits.max_bytes
+                && fs.owner_room(owner, held_of(cand, pinned) - held_of(base, pinned))
+        };
+        let (mut lo, mut hi) = (held(base) / CHUNK, asked / CHUNK);
+        // (`lo` chunks cost nothing more than what is charged; the search is for the largest count below `hi` that fits)
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            if fits(self, mid * CHUNK) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let cand = lo * CHUNK;
+        if cand > grant.max(offset as usize) && fits(self, cand) {
+            self.bytes += cand.saturating_sub(base);
+            self.owner_charge(owner, held_of(cand, pinned) - held_of(base, pinned));
+            if let Ok(n) = self.node_mut(id) {
+                n.grant = cand;
+            }
+            self.spare_sync(id);
+            return Ok(cand);
+        }
+        Err(refusal)
+    }
+
+    /// Would `n` more bytes fit under the acting owner (the account of the connection making the request) and those above it? A request that makes the server
+    /// spend for its client asks first, so an account with no room is refused whatever the file's owner has.
+    pub fn actor_room(&self, n: usize) -> bool {
+        self.actor == NO_OWNER || self.owner_room(self.actor, n)
+    }
+
+    /// Charge file `id`'s owner (and the accounts above it) `cost` bytes for the objects that hold the file outside the server, in place of what it was charged
+    /// before (a figure that rises is refused with `Quota` if the account has no room, and nothing changes; one that falls is given back). The server sets it
+    /// from the count of holders the kernel reports, at each open and when the last holder goes (0).
+    pub fn set_hold_cost(&mut self, id: NodeId, cost: usize) -> Result<(), Error> {
+        let n = self.node(id)?;
+        let (owner, old) = (n.owner, n.hold_cost);
+        if cost > old {
+            // (the account of the request has room for the rise as well as the file's)
+            if !self.owner_room(owner, cost - old) || !self.actor_room(cost - old) {
+                return Err(Error::Quota);
+            }
+            self.owner_charge(owner, cost - old);
+        } else {
+            self.owner_credit(owner, old - cost);
+        }
+        self.node_mut(id)?.hold_cost = cost;
+        Ok(())
+    }
+
+    /// Take the grant of file `id` down to `limit` bytes (what the kernel's limit is after a revoke: never below the content size rounded up to a page), and
+    /// give the account what is no longer held back.
+    pub fn set_grant(&mut self, id: NodeId, limit: usize) {
+        let Some(Some(n)) = self.nodes.get(id as usize) else {
+            return;
+        };
+        let (owner, pinned, grant) = (n.owner, n.pinned, n.grant);
+        let len = match &n.data {
+            Data::File { len, .. } => *len,
+            _ => return,
+        };
+        if limit >= grant {
+            return;
+        }
+        let (was, now) = (eff(len, grant), eff(len, limit));
+        self.bytes -= was - now;
+        self.owner_credit(owner, held_of(was, pinned) - held_of(now, pinned));
+        if let Some(Some(n)) = self.nodes.get_mut(id as usize) {
+            n.grant = limit;
+        }
+        self.spare_sync(id);
+    }
+
+    /// The first file, other than `id`, with spare grant on the list of `id`'s owner or of one above it: where a file that was refused for want of room may
+    /// find some. `None` when there is none. The server revokes the file's spare (`pager_revoke`) and tells the tree what the kernel's limit is now (`set_grant`).
+    pub fn spare_victim(&self, id: NodeId) -> Option<NodeId> {
+        let mut cur = Some(self.node(id).ok()?.owner);
+        while let Some(c) = cur {
+            let o = self.ow(c)?;
+            let mut at = o.spare_first;
+            while at != NO_NODE {
+                self.step();
+                if at != id {
+                    return Some(at);
+                }
+                at = match self.nodes.get(at as usize) {
+                    Some(Some(n)) => n.spare_next,
+                    _ => break,
+                };
+            }
+            cur = o.parent;
+        }
+        None
+    }
+
+    /// The file's length as the tree knows it, and its grant: the bytes it is charged for are `max` of the two (the tests').
+    pub fn file_extent(&self, id: NodeId) -> Option<(usize, usize)> {
+        match self.nodes.get(id as usize)? {
+            Some(Node {
+                data: Data::File { len, .. },
+                grant,
+                ..
+            }) => Some((*len, *grant)),
+            _ => None,
+        }
     }
 
     /// Hand out the store's own object for file `id` (`GetVmo`, T16): `f` gets the store and the file's record and length and makes or finds the
@@ -1350,7 +1689,8 @@ impl<S: Store> Fs<S> {
             Data::Dir(_) => return Err(Error::IsDirectory),
             _ => return Err(Error::Invalid),
         };
-        let grow = held_of(len, true) - held_of(len, pinned);
+        let e = eff(len, node.grant);
+        let grow = held_of(e, true) - held_of(e, pinned);
         if grow > 0 && !self.owner_room(owner, grow) {
             return Err(Error::Quota);
         }
@@ -1369,6 +1709,45 @@ impl<S: Store> Fs<S> {
             node.pinned = true;
         }
         Ok(r)
+    }
+
+    /// Give `f` the store and the record and length of regular file `id` and let it make or find the store's object (STR9: a stream's VMO). Unlike
+    /// [`Fs::share_file`] it charges nothing and pins nothing: the file's charge is what its length and its grant say.
+    pub fn open_file<R>(
+        &mut self,
+        id: NodeId,
+        f: impl FnOnce(&mut S, &mut S::File, usize) -> Result<R, StoreError>,
+    ) -> Result<R, Error> {
+        let Some(Some(node)) = self.nodes.get_mut(id as usize) else {
+            return Err(Error::NotFound);
+        };
+        match &mut node.data {
+            Data::File { len, file } => f(&mut self.store, file, *len).map_err(store_error),
+            Data::Dir(_) => Err(Error::IsDirectory),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// The store's record of regular file `id`.
+    pub fn file_record(&self, id: NodeId) -> Option<&S::File> {
+        match self.nodes.get(id as usize)? {
+            Some(Node {
+                data: Data::File { file, .. },
+                ..
+            }) => Some(file),
+            _ => None,
+        }
+    }
+
+    /// The store's record of regular file `id`, to change (STR17: the lenders' counts).
+    pub fn file_record_mut(&mut self, id: NodeId) -> Option<&mut S::File> {
+        match self.nodes.get_mut(id as usize)? {
+            Some(Node {
+                data: Data::File { file, .. },
+                ..
+            }) => Some(file),
+            _ => None,
+        }
     }
 
     /// The store itself (a server's own view of what it holds).
@@ -1969,6 +2348,17 @@ impl<S: Store> Fs<S> {
         max: usize,
         mut visit: impl FnMut(&'a [u8], Kind) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        self.read_dir_visit_ids(dir, after, max, |name, kind, _| visit(name, kind))
+    }
+
+    /// [`Fs::read_dir_visit`] that also gives each entry's node.
+    pub fn read_dir_visit_ids<'a>(
+        &'a self,
+        dir: NodeId,
+        after: Option<&[u8]>,
+        max: usize,
+        mut visit: impl FnMut(&'a [u8], Kind, NodeId) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let Data::Dir(m) = &self.node(dir)?.data else {
             return Err(Error::NotDirectory);
         };
@@ -1977,12 +2367,12 @@ impl<S: Store> Fs<S> {
                 let range = m
                     .range::<[u8], _>((core::ops::Bound::Excluded(a), core::ops::Bound::Unbounded));
                 for (name, id) in range.take(max) {
-                    visit(name, self.kind(*id)?)?;
+                    visit(name, self.kind(*id)?, *id)?;
                 }
             }
             None => {
                 for (name, id) in m.iter().take(max) {
-                    visit(name, self.kind(*id)?)?;
+                    visit(name, self.kind(*id)?, *id)?;
                 }
             }
         }

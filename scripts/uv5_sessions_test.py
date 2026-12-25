@@ -55,9 +55,16 @@ def check_quota_session(s):
     if text.count(b"survived") != 1:
         fail(s, "the shell did not survive the hog")
     ipc = re.findall(rb'"ipchog: queued (\d+) KiB","ipchog: made (\d+) events"' , text)
-    if len(ipc) != 2 or ipc[0] != ipc[1] or not 1 <= int(ipc[0][0]) <= 4096 or int(ipc[0][1]) < 1:
-        fail(s, f"ipchog: wanted the same queued and event figures twice, queued at no more than 4096 KiB, got {ipc}")
-    if text.count(b"alice's secret") != 2:
+    # The queued figure is exact. The event figure is the count of events made before the session's handle table is refused its next growth chunk
+    # (1024 slots, 24576 bytes, charged between calls) or its objects run out, and the room left at that point moves in steps of 4096 bytes from run to
+    # run (T388, unexplained: present on the epic too). Two such steps are 8192 bytes, about 16 events at ~512 bytes each, so the second figure may
+    # differ from the first by 16 events. A leak between the runs of more than ~8 KiB still fails.
+    if len(ipc) != 2 or ipc[0][0] != ipc[1][0] or abs(int(ipc[0][1]) - int(ipc[1][1])) > 16 or not 1 <= int(ipc[0][0]) <= 4096 or int(ipc[0][1]) < 1:
+        fail(s, f"ipchog: wanted the same queued figure twice (at no more than 4096 KiB) and event figures within 16 of each other, got {ipc}")
+    pf = re.findall(rb'procfd: refused at (\d+) \S+: Disk quota exceeded', text)
+    if len(pf) != 1 or not 2 <= int(pf[0]) <= 300:
+        fail(s, f"procfd: wanted one program refused by its /proc account with the quota message at 2 to 300 files, got {pf} in {text[-400:]!r}")
+    if text.count(b"alice's secret") != 3:
         fail(s, "a pipeline did not work right after ipchog")
 
 

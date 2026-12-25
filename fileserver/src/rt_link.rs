@@ -1,0 +1,90 @@
+//! `Transport` for the runtime's `Core` (feature `rt`): the one place the handler meets the kernel's calls.
+
+use crate::{Conn, Req, Sent, Transport};
+use falloc::FVec;
+use rt::service::{self, Core};
+use svc::{AccountId, Limits, Refuse};
+
+impl<N, E> Transport<Conn<N, E>> for Core<Conn<N, E>> {
+    fn conn(&self, key: u64) -> Option<&Conn<N, E>> {
+        Core::conn(self, key)
+    }
+
+    fn conn_mut(&mut self, key: u64) -> Option<&mut Conn<N, E>> {
+        Core::conn_mut(self, key)
+    }
+
+    fn account_of(&self, key: u64) -> Option<AccountId> {
+        Core::account_of(self, key)
+    }
+
+    fn admit(&mut self, account: AccountId) -> Result<(), Refuse> {
+        Core::admit(self, account)
+    }
+
+    fn open_account(&mut self, parent: AccountId, limits: Limits) -> Result<AccountId, Refuse> {
+        Core::open_account(self, parent, limits)
+    }
+
+    fn close_account(&mut self, account: AccountId) {
+        let _ = self.accounts().close(account);
+    }
+
+    fn try_add_conn(
+        &mut self,
+        ch: u64,
+        account: AccountId,
+        conn: Conn<N, E>,
+    ) -> Result<u64, Refuse> {
+        Core::try_add_conn(self, ch, account, conn)
+    }
+
+    fn close_conn(&mut self, key: u64) {
+        Core::close_conn(self, key);
+    }
+
+    fn pop_closed(&mut self) -> Option<Conn<N, E>> {
+        Core::pop_closed(self)
+    }
+
+    fn reply(&mut self, rq: Req, bytes: FVec<u8>, handle: Option<u64>) -> Sent {
+        let rq = service::Req {
+            key: rq.key,
+            rid: rq.rid,
+        };
+        match Core::reply(self, rq, bytes, handle) {
+            service::Sent::Sent => Sent::Sent,
+            service::Sent::Held => Sent::Held,
+            service::Sent::Refused => Sent::Refused,
+            service::Sent::Closed => Sent::Closed,
+        }
+    }
+
+    fn close_handle(&mut self, handle: u64) {
+        rt::sys::handle_close(handle);
+    }
+
+    fn notify(&mut self, handle: u64) -> bool {
+        // (one byte on the waiter's own channel: its room is the waiter's, and a write that is refused for want of it, or because the end is gone, is not a grant)
+        let r = rt::sys::channel_write(handle, [1u8].as_ptr(), 1, core::ptr::null(), 0);
+        rt::sys::handle_close(handle);
+        r.status == 0
+    }
+
+    fn koids(&mut self, handle: u64) -> (u64, u64) {
+        let r = rt::sys::koids(handle);
+        if r.status == 0 {
+            (r.a1 as u64, r.a2 as u64)
+        } else {
+            (0, 0)
+        }
+    }
+
+    fn park(&mut self, key: u64) {
+        Core::park(self, key);
+    }
+
+    fn resume(&mut self, key: u64) {
+        Core::resume(self, key);
+    }
+}

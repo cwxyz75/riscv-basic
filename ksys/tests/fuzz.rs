@@ -59,7 +59,7 @@ fn kind_of(w: &World, h: u64) -> Kind {
             KObj::Socket(_) => Kind::Socket,
             KObj::Event(_) => Kind::Event,
             KObj::Port(_) => Kind::Port,
-            KObj::Vmo(_) => Kind::Vmo,
+            KObj::Vmo(..) => Kind::Vmo,
             KObj::Job(_) => Kind::Job,
             KObj::Resource => Kind::Resource,
             KObj::IoDomain(_) => Kind::IoDomain,

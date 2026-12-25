@@ -482,9 +482,25 @@ fn start(
         .collect();
     env2.extend(crate::fd::limits_env());
     let mut hs: Vec<u64> = alloc::vec![0u64; 3];
+    // the streams of the standard streams that are files (STR9): their bits, and the handles, which follow the three in the order of the streams
+    let mut stream_bits = 0u32;
+    let mut streams: Vec<u64> = Vec::new();
+    let close_made = |hs: &[u64], streams: &[u64]| {
+        for &h in hs.iter().filter(|&&h| h != 0).chain(streams) {
+            sys::handle_close(h);
+        }
+    };
     for (i, fd) in fds.iter().enumerate() {
         let got = match crate::fd::stdio_for_child(*fd) {
-            Some((h, marker)) => {
+            Some((h, marker, stream)) => {
+                if stream != 0 {
+                    stream_bits |= [
+                        proto::spawn::FLAG_STDIN_STREAM,
+                        proto::spawn::FLAG_STDOUT_STREAM,
+                        proto::spawn::FLAG_STDERR_STREAM,
+                    ][i];
+                    streams.push(stream);
+                }
                 if let Some(m) = marker {
                     env2.push(
                         [b"STDIN=" as &[u8], b"STDOUT=", b"STDERR="][i]
@@ -501,15 +517,14 @@ fn start(
         match got {
             Some(h) => hs[i] = h,
             None => {
-                for &h in &hs[..i] {
-                    sys::handle_close(h);
-                }
+                close_made(&hs[..i], &streams);
                 return Err(24);
             }
         }
     }
+    hs.extend_from_slice(&streams);
     let e: Vec<&[u8]> = env2.iter().map(|v| v.as_slice()).collect();
-    let req = match proto::spawn::encode(txid, prog, &a, &e) {
+    let req = match proto::spawn::encode_with_streams(txid, prog, &a, &e, stream_bits) {
         Ok(r) => r,
         Err(_) => {
             // E2BIG: the duplicated handles were not sent

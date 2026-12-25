@@ -99,6 +99,8 @@ pub fn fault_status(e: &FaultError) -> Status {
         // (T335 C) a walk over the VMO's mappings holds the access off (a write during a SNAPSHOT, any access to a supply's source): nothing
         // changed, the kernel waits for the hold's end and makes the call again
         FaultError::Fenced => crate::refuse(),
+        // (STR3) the page is at or past the end of a file a pager serves: the caller's own access would fault (an exception of kind PAGER), and the pager is asked for nothing
+        FaultError::PastEnd => Status::InvalidArgs,
     }
 }
 

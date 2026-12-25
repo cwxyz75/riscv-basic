@@ -42,6 +42,21 @@ pub const UNLIMITED: u64 = u64::MAX;
 /// Held by `ksys/tests/record_bytes.rs` (a counting allocator, with the threads pinned, the worst case of the run queue's index, T339: 4096 fails it at 32 threads, which held 5852 each since TTB2) and, on the machine, by the suite's
 /// `kernel_records_are_charged_for_what_they_hold` (T254).
 pub const THREAD_RECORD_BYTES: u64 = 6720;
+/// What a thread's FP and vector register state costs (`fp::FP_STATE_BYTES` and `fp::vec_state_bytes(vlenb)`), charged with the thread when it is made and given back
+/// when it ends, so that a thread's first use of either unit never meets a limit (T388): a job at its limit refuses the thread (QUOTA) and does not kill a thread that
+/// is already running. The machine's vector register length is known only at boot: the kernel sets this once, before the first user thread (`set_thread_state_bytes`);
+/// the host builds leave it at 0.
+static THREAD_STATE_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Set what a thread's register state is charged (boot, once, before any user thread is made).
+pub fn set_thread_state_bytes(bytes: u64) {
+    THREAD_STATE_BYTES.store(bytes, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// What a thread's register state is charged with the thread (`set_thread_state_bytes`).
+pub fn thread_state_bytes() -> u64 {
+    THREAD_STATE_BYTES.load(core::sync::atomic::Ordering::Relaxed)
+}
 /// The part of `THREAD_RECORD_BYTES` the kernel crate holds itself and the host cannot build: the thread's entry in the kernel's thread table
 /// (its record in the thread table, the thread's slot in the donation graph (TTB2) and its boxed context). `kernel/src/thread.rs` asserts at compile time that the
 /// parts fit (`klock::ttab::node_bytes`, `charged_bytes`); `ksys/tests/record_bytes.rs` adds it to what the host measures.
@@ -56,7 +71,19 @@ pub const PROCESS_RECORD_BYTES: u64 = 2688;
 /// is a family made, so it pays for the family's own heap too (its chunk of slots and the kernel's cell, `vmofam::FAMILY_CELL_BYTES`; a child
 /// joins its source's family and pays the same, a bound). Held by `kcore/tests/record_bytes.rs` (3072 fails it), which since OF6 gives every VMO it measures a
 /// 32-byte display name, the cell the name is kept in (`Vmos::set_name`) being part of what the record pays for. 3712 to 3776 (KLIM2: an `FMap`'s spare chunks moved into a list of their own behind a box, made at the first `reserve`, so each map of the VMO holds one more small block: 64 bytes a VMO, measured). 3776 to 4032 (VID1: the VMO's uid, and a `VmoRef` where each mapping and region held a bare id: with two regions of a one-page VMO in a family of its own the heap grew by 736 bytes a VMO and the old figure fell 193 short at 64 VMOs, measured).
-pub const VMO_RECORD_BYTES: u64 = 4032;
+/// 4032 to 4480 (STR1: a VMO's file record, made by the first content size: the content size, the time, the append hold with its counts of waiters and the map of streams, 384 bytes in a
+/// 512-byte class, held by `kcore/tests/record_bytes.rs`, which gives every VMO it measures a content size).
+/// 4480 to 4480 + [`HOLD_NODE_BYTES`] (STR14: the file record's append-hold node, a node of the donation graph; the node is made with the record, so a VMO pays for it whether or not its content size is set yet, a bound).
+pub const VMO_RECORD_BYTES: u64 = 4480 + HOLD_NODE_BYTES;
+/// What a stream's object is charged beyond the object itself (STR1): its record in the VMO's file (a box of the stream's words and its seek hold, 336 bytes in a 512-byte class)
+/// and its place in the file's map of streams, as the map's chunks share it.
+/// 1024 to 1024 + [`HOLD_NODE_BYTES`] (STR14: the stream's seek-hold node).
+pub const STREAM_RECORD_BYTES: u64 = 1024 + HOLD_NODE_BYTES;
+/// What a hold's node in the donation graph holds of the heap (STR14), as the allocator charges it: its slot in the graph (the node's lock and body, in a box of its own) and its record
+/// in the table of hold nodes (`klock::holdtab::node_bytes`). The size as measured, which the kernel asserts equal at build time (`kernel/src/thread.rs`: the slot's charged size and the
+/// record's, 512 and 16); the host's graph keeps its nodes elsewhere, so `kcore/tests/record_bytes.rs`
+/// measures the records without them and this is the bound's own part.
+pub const HOLD_NODE_BYTES: u64 = 528;
 /// What the kernel's directory keeps for one job slot beyond the [`JobSlot`] itself: the job's lock and body (`klock::Spin<JobBody>`, class `JOB`), as an upper
 /// bound the kernel asserts at build time (`kernel/src/kmem.rs`), as `kernel/src/vmofam.rs` does for a family's cell. KLIM1.
 pub const KERNEL_JOB_SLOT_EXTRA: u64 = 448;
@@ -573,6 +600,8 @@ struct Hot {
     /// The parent the dead job's slot is to be taken out of (its index plus one), kept by `free_record` since the head's own `parent` is reset with the
     /// record. Only meaningful while the slot is on the unlink stack.
     unlink_parent: AtomicU32,
+    /// STR6: the job's count of the dirty pages it pays for (`crate::dirty::Level`): its subtree's pages of pager's files it pays for.
+    lvl: crate::dirty::Level,
 }
 
 impl Hot {
@@ -586,6 +615,7 @@ impl Hot {
             depth: AtomicU8::new(0),
             unlink_next: AtomicU32::new(UNLINK_NIL),
             unlink_parent: AtomicU32::new(0),
+            lvl: crate::dirty::Level::new(),
         }
     }
 }
@@ -646,6 +676,13 @@ pub struct Jobs(alloc::sync::Arc<Tree>);
 /// What a [`Jobs`] handle names.
 struct Tree {
     ledger: crate::ledger::Ledger,
+    /// STR6: for each hart, the job (slot index plus one) that refused the last charge of pages or move of a writer's pages made on it, 0 for none: read and cleared by [`Jobs::take_refusal`] in the same
+    /// non-preemptible stretch (the kernel's section, interrupts off), so that a stream write that is refused at a limit can read that job's count for its `a2` (STR25).
+    ///
+    /// (A cell is its hart's alone, written and read in one non-preemptible stretch of that hart, so it has no order to check against another thread's: it is a plain `core` atomic, which loom and shuttle
+    /// do not track. A tracked one costs the checkers an object each, and there are `MAX_HARTS` of them in every `Jobs`: the in-flight, observer and hot-creation models ran 2 to 7 times as long,
+    /// the streams epic's gate, 2026-12-25.)
+    refusal: alloc::boxed::Box<[core::sync::atomic::AtomicU32]>,
     /// Every job's record: the ledger's counters, the hot words, the heads, the CPU accounting and the per-job locks (KLIM1: one directory of chunks that
     /// never move; the ledger, the heads and the CPU table are views of it).
     dir: alloc::sync::Arc<dyn JobDir>,
@@ -698,6 +735,14 @@ pub trait JobsAt {
     /// A preemption point between two steps of a walk over the job table (KLIM1, KW1: a step looks at [`JOB_WALK_BUDGET`] slots): the kernel's lets go of the
     /// ledger's gate if this holds it and passes `irq::window()`; the caller holds no lock and no gate of its own. The default does nothing (the host).
     fn step_point(&mut self) {}
+    /// The ledger's counters for a change that **only moves** a charge between jobs or a use count and changes no frame and no commit (STR5: a store's fault that makes a clean page of a pager's
+    /// VMO the storing job's, `Jobs::transfer`; the block of payers' bytes): reached **with no gate** in the kernel, so that a fault takes no `JOBS` for it (OD224 (2), OD231: a fault on
+    /// committed memory takes neither `JOBS` nor `FRAME`). What keeps the frame ledger's audit exact is not that the totals do not move (a stock fill moves the root's pages counter by a batch, a payer
+    /// block's charge its kernel bytes, a release may free a job's record) but that the caller is inside a family's section, **interrupts off**, which the audit's `quiesce` never stops in the middle: call it
+    /// only there. The default is `ledger()` (the host).
+    fn counters(&mut self) -> &Jobs {
+        self.ledger()
+    }
     /// Run `f` on the ledger (one bracket of the frame ledger's audit around it in the kernel, when the caller is not in one already). `f` takes no
     /// object's lock.
     fn with(&mut self, f: &mut dyn FnMut(&Jobs)) {
@@ -913,6 +958,8 @@ impl Default for Jobs {
     }
 }
 
+mod dirty_acct;
+
 impl Jobs {
     /// A ledger with only the root job (held by the kernel), on a machine of its own (`Machine::host`), with the host's directory ([`HostJobDir`]) and stocks.
     #[cfg(feature = "std-cells")]
@@ -981,6 +1028,10 @@ impl Jobs {
             harts,
         ));
         Jobs(alloc::sync::Arc::new(Tree {
+            // (every hart the machine can have, not the harts counted now: the harts come online after the ledger is made, and a refusal on one of them must not be lost: STR6)
+            refusal: (0..harts.max(crate::harts::MAX_HARTS))
+                .map(|_| core::sync::atomic::AtomicU32::new(0))
+                .collect(),
             ledger,
             dir,
             cpu,
@@ -2530,6 +2581,75 @@ impl Jobs {
                 self.0
                     .machine
                     .stack_paid_move(n.saturating_mul(STACK_FRAMES), true);
+            }
+            self.0.ledger.note_charge(h);
+            Ok(())
+        })
+    }
+
+    /// [`charge`](Jobs::charge) of a resource that is not pages, **not counted** as a charge made in a fault (`charges_on`, OD224 (2)): the one kernel allocation a store's fault may make, the block of
+    /// payers a writer pays for (STR5), is charged by it. Nothing else may use it.
+    pub fn charge_unnoted(&self, id: JobId, r: Resource, n: u64) -> Result<(), JobError> {
+        debug_assert!(r != Resource::Pages && r != Resource::Threads);
+        self.on_hart(|h| self.0.ledger.charge(h, id, r, n))
+    }
+
+    /// Move `pages` pages charged to `from` onto `to` (STR5, OD394: the writer pays): `to` and the jobs above it up to, not including, the lowest job above both are charged, and
+    /// then `from`'s side is credited; the common ancestor, everything above it and the machine's commit are not touched, because the pages stay committed. All or nothing: `Exceeded`
+    /// (QUOTA) when a level below the common ancestor would pass its limit, and nothing changes. No lock. It is not a charge in the sense of a fault's (`charges_on`): the page was
+    /// charged already, and only its payer changes.
+    pub fn transfer(&self, from: JobId, to: JobId, pages: u64) -> Result<(), JobError> {
+        self.on_hart(|h| self.0.ledger.transfer(h, from, to, Resource::Pages, pages))
+    }
+
+    /// [`Jobs::transfer`] that also notes which job refused (STR6, STR25: [`Jobs::take_refusal`]).
+    pub fn transfer_lvl(&self, from: JobId, to: JobId, pages: u64) -> Result<(), JobError> {
+        self.on_hart(|h| {
+            self.0
+                .ledger
+                .transfer_lvl(h, from, to, Resource::Pages, pages)
+                .map_err(|(e, at)| {
+                    self.note_refusal(h, at);
+                    e
+                })
+        })
+    }
+
+    fn note_refusal(&self, hart: usize, at: Option<u32>) {
+        if let Some(c) = self.0.refusal.get(hart) {
+            c.store(
+                at.map_or(0, |i| i.saturating_add(1)),
+                core::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+
+    /// The job that refused the last charge of pages or move of a writer's pages made on this hart, and none after (STR6). Call it in the stretch that made the refused charge: the hart cannot have
+    /// run another one in between.
+    pub fn take_refusal(&self) -> Option<JobId> {
+        self.on_hart(|h| {
+            let v = self
+                .0
+                .refusal
+                .get(h)
+                .map_or(0, |c| c.swap(0, core::sync::atomic::Ordering::Relaxed));
+            v.checked_sub(1).map(JobId)
+        })
+    }
+
+    /// [`Jobs::charge`] of pages that also notes which job refused (STR6, STR25: [`Jobs::take_refusal`]). A refusal of the machine's commit notes none (no job's limit: NO_MEMORY).
+    pub fn charge_pages_lvl(&self, id: JobId, n: u64) -> Result<(), JobError> {
+        self.on_hart(|h| {
+            self.0
+                .ledger
+                .charge_lvl(h, id, Resource::Pages, n)
+                .map_err(|(e, at)| {
+                    self.note_refusal(h, at);
+                    e
+                })?;
+            if let Err(e) = self.0.machine.charge(n) {
+                self.0.ledger.credit(h, id, Resource::Pages, n);
+                return Err(e);
             }
             self.0.ledger.note_charge(h);
             Ok(())

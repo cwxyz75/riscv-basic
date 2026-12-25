@@ -49,9 +49,9 @@ fn the_tag_round_trips_and_leaves_none_and_hole_alone() {
     assert_eq!(m.swap_slot(100), None);
     assert_eq!(m.swap_slot(101), None);
     assert_eq!(m.swap_slot(102), None);
-    // a frame number near the top of what a frame can be is a frame, not a slot
-    m.insert(103, (1 << 52) - 1).unwrap();
-    assert_eq!(m.entry(103), Entry::Frame((1 << 52) - 1));
+    // a frame number near the top of what a frame can be (2^44: RVA23's 56-bit physical addresses, STR16 uses the bits above for the pager's mark) is a frame, not a slot
+    m.insert(103, (1 << 44) - 1).unwrap();
+    assert_eq!(m.entry(103), Entry::Frame((1 << 44) - 1));
     assert_eq!(m.swapped(), slots.len());
 }
 

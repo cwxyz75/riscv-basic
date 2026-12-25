@@ -38,6 +38,11 @@ use shuttle::{
     thread,
 };
 
+/// A thread record with its spare block made, as the kernel makes it with the thread (T388).
+fn fresh() -> UnitThread<u8> {
+    UnitThread::<u8>::with_spare(kcore::fbox::FBox::try_new(0).unwrap())
+}
+
 /// A register file with nothing in it: only the bookkeeping is under test.
 struct Dummy;
 impl StateUnit for Dummy {
@@ -97,8 +102,8 @@ fn takeover_races_the_light_path() {
         // hart 1 loads U (U's holder was hart 0): the old hart's claim goes, if it still names U
         // (the protocol's own `claim`, not a copy of it: it clears hart 0's claim only if it still names U, and sets hart 1's)
         let tokens = Tokens::new();
-        let mut u = UnitThread::<u8>::new();
-        u.enable_with(&tokens, 0);
+        let mut u = fresh();
+        u.enable_spare(&tokens);
         let mut mine = FpHart::new();
         mine.return_to_user(&u, &mut Dummy);
         u.set_holder(Some(0));
@@ -149,8 +154,8 @@ fn quiet_claim_races_a_locked_takeover() {
     let c1 = cells.clone();
     let other = thread::spawn(move || {
         let tokens = Tokens::new();
-        let mut u = UnitThread::<u8>::new();
-        u.enable_with(&tokens, 0);
+        let mut u = fresh();
+        u.enable_spare(&tokens);
         let mut mine = FpHart::new();
         mine.return_to_user(&u, &mut Dummy);
         claim(&*c1, &mut u, &mine, U, 1);
@@ -180,8 +185,8 @@ fn a_save_into_a_claimed_buffer_races_the_thread_ending() {
         buf: [AtomicUsize::new(0), AtomicUsize::new(0)],
     });
     let tokens = Tokens::new();
-    let mut t = UnitThread::<u8>::new();
-    t.enable_with(&tokens, 0);
+    let mut t = fresh();
+    t.enable_spare(&tokens);
     // hart 0's unit holds T's state: its claim names T and T's box
     cells.set(0, T, t.regs_ptr().unwrap() as usize);
     let record = Arc::new(Record(Mutex::new(t)));
@@ -200,6 +205,52 @@ fn a_save_into_a_claimed_buffer_races_the_thread_ending() {
     });
     other.join().unwrap();
     assert_eq!(cells.claim(0), 0, "a claim outlived the state it names");
+}
+
+/// T388: a debugger's write (`write_regs`: in place, under the thread's own lock, after its claim is dropped) races hart 0's lock-free look at the claim
+/// (`light_target`, read under the same lock). Asserted: a claim read under the lock names the box the state is in now (the write keeps the box), the written
+/// state is the state afterwards, and no claim outlives the write.
+fn a_debuggers_write_races_a_claimed_save() {
+    let cells = Arc::new(Cells {
+        claim: [AtomicU64::new(0), AtomicU64::new(0)],
+        buf: [AtomicUsize::new(0), AtomicUsize::new(0)],
+    });
+    let tokens = Arc::new(Tokens::new());
+    let mut t = fresh();
+    assert!(t.enable_spare(&tokens));
+    cells.set(0, T, t.regs_ptr().unwrap() as usize);
+    let record = Arc::new(Record(Mutex::new(t)));
+    let (c1, r1, k1) = (cells.clone(), record.clone(), tokens.clone());
+    let other = thread::spawn(move || {
+        r1.hold(|t| {
+            kcore::fp::drop_claim(&*c1, T);
+            assert!(t.write_regs(&k1, |r| *r = 9));
+        });
+    });
+    record.hold(|t| {
+        if let Some(buf) = light_target(&*cells, 0, T) {
+            assert_eq!(
+                t.regs_ptr().map(|p| p as usize),
+                Some(buf),
+                "a claim names a box the write left"
+            );
+        }
+    });
+    other.join().unwrap();
+    record.hold(|t| assert_eq!(t.regs(), Some(&9)));
+    assert_eq!(cells.claim(0), 0, "a claim outlived the write");
+}
+
+#[cfg(loom)]
+#[test]
+fn loom_a_debuggers_write_races_a_claimed_save() {
+    loom::model(a_debuggers_write_races_a_claimed_save);
+}
+
+#[cfg(shuttle)]
+#[test]
+fn shuttle_a_debuggers_write_races_a_claimed_save() {
+    shuttle::check_random(a_debuggers_write_races_a_claimed_save, 2000);
 }
 
 #[cfg(loom)]

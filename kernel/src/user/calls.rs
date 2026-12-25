@@ -28,7 +28,7 @@ pub(super) fn process_call(n: usize, a: [u64; 6], cx: Option<&mut super::call::C
 #[inline(never)]
 fn mem_process_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Reply {
     match n {
-        nr::RESOURCE_SWAP | nr::PROCESS_SYNC_ICACHE | nr::VMO_CREATE_CHILD => {
+        nr::RESOURCE_SWAP | nr::PROCESS_SYNC_ICACHE | nr::VMO_CREATE_CHILD | nr::FILE_COPY => {
             mem_table_call(cx, n, a)
         }
         nr::PROCESS_MAP | nr::PROCESS_CLONE_REGION => process_map_call(cx, n, a),
@@ -47,12 +47,16 @@ fn mem_pager_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Reply 
     match n {
         nr::PAGER_CREATE => pager_create_call(cx, a),
         nr::PAGER_SUPPLY => pager_supply_call(cx, a),
-        nr::PAGER_FAIL => pager_fail_call(cx, a),
+        nr::PAGER_FAIL => pager_fail_call(cx, a, 0),
+        nr::PAGER_FAIL_GRANT => pager_fail_call(cx, a, abi::pager::GRANT),
+        nr::PAGER_ATTACH_GRANTS | nr::PAGER_REVOKE => pager_grant_word_call(cx, n, a),
+        nr::PAGER_GRANT => pager_grant_call(cx, a),
         nr::SWAP_ATTACH => swap_attach_call(cx, a),
         nr::SWAP_DONE => swap_done_call(cx, a),
         nr::PAGER_QUERY_DIRTY => pager_query_dirty_call(cx, a),
         nr::PAGER_WRITEBACK_BEGIN => pager_writeback_begin_call(cx, a),
         nr::PAGER_WRITEBACK_DONE => pager_writeback_done_call(cx, a),
+        nr::PAGER_WRITEBACK_FAIL => pager_writeback_fail_call(cx, a),
         _ => bad(Status::BadSyscall),
     }
 }
@@ -488,7 +492,10 @@ fn call_section_in<R>(
 /// process table, no `OBJ0`; the memory session alone, a call's (`local` false: a pager need goes to the store's slot) or a local one (the copy sync's, a
 /// look's abandonment). A frame of its own (KT13).
 #[inline(never)]
-fn mem_section<R>(local: bool, f: impl FnOnce(&mut ksys::MemCtx<'_, kmem::DirectMap>) -> R) -> R {
+pub(super) fn mem_section<R>(
+    local: bool,
+    f: impl FnOnce(&mut ksys::MemCtx<'_, kmem::DirectMap>) -> R,
+) -> R {
     let was = irq::save_and_disable();
     let mut mem = if local {
         crate::vmofam::Session::local()
@@ -595,7 +602,7 @@ fn vmo_range_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Reply 
 /// The batches of `vmo_range_call`, with a switch point between two. A frame of its own (KT13): the batch is filled in place by each, one copy of its
 /// frames, in this frame.
 #[inline(never)]
-fn range_batches(n: usize, call: ksys::RangeCall) -> Result<(), Status> {
+pub(super) fn range_batches(n: usize, call: ksys::RangeCall) -> Result<(), Status> {
     let mut batch = ksys::RangeBatch::EMPTY;
     loop {
         if range_batch(n, call, &mut batch)? {
@@ -646,14 +653,49 @@ fn range_walk(n: usize, call: ksys::RangeCall, batch: &mut ksys::RangeBatch) {
     }
 }
 
+/// STR3: a cut of a file a pager serves ends the waits for the pages it took **before** the hold is let go, whatever the batches came to: no growth and no new wait can be made while the
+/// hold is up, so none of the waits it ends is for a page that is there to be supplied. The waiters look again and find the end for themselves. Whether it was a file's cut. A frame of its
+/// own (KT13).
+#[inline(never)]
+fn end_cut_waits(call: ksys::RangeCall) -> bool {
+    let early = mem_section(false, |m| {
+        let f = m.mem.fam(call.id);
+        if f.vmos.is_pager(call.id.id) {
+            ksys::pager::pager_shrunk(&mut *m.mem, call.id)
+        } else {
+            None
+        }
+    });
+    let done = early.is_some();
+    if let (Some(e), Some(mut env)) = (early, super::pagers::KernelEnv::new()) {
+        ksys::pager::end_waits(&mut env, &e);
+    }
+    if done {
+        end_cut_grant_waits(call);
+    }
+    done
+}
+
+/// STR4: a cut of a trapped file also ends the waits for a grant of the pages from its new end up (they look again and find the end). A frame of its own (KT13).
+#[inline(never)]
+fn end_cut_grant_waits(call: ksys::RangeCall) {
+    let grants = mem_section(false, |m| {
+        ksys::pager::pager_shrunk_grants(&mut *m.mem, call.id)
+    });
+    if let (Some(e), Some(mut env)) = (grants, super::pagers::KernelEnv::new()) {
+        ksys::pager::end_waits(&mut env, &e);
+    }
+}
+
 /// The end of `vmo_range_call` (whether the call kept pages of a pager's VMO that were dirty): the VMO is no longer busy; for a shrink that ran to its end, the pages it took from a pager's VMO are not there to be
 /// supplied, so the waits for them end (T317). A memory-only section (OMM3), then the waits under the pager's `OBJ` alone. A frame of its own (KT13).
 #[inline(never)]
-fn range_finish_call(call: ksys::RangeCall, ok: bool) -> bool {
+pub(super) fn range_finish_call(call: ksys::RangeCall, ok: bool) -> bool {
+    let early_done = end_cut_waits(call);
     let (kept, ending) = mem_section(false, |m| {
         let f = m.mem.fam(call.id);
         let kept = f.vmos.range_end(f.mm, f.jobs, call.id.id, ok);
-        let ending = if ok {
+        let ending = if ok && !early_done {
             ksys::pager::pager_shrunk(&mut *m.mem, call.id)
         } else {
             None
@@ -1514,7 +1556,7 @@ fn mem_table_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Reply 
 #[inline(never)]
 fn mem_table_run(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> (Reply, bool) {
     // (`resource_swap` holds it too: the paying job's handle is looked up and charged in one hold, so no close of it frees the job between, OMM3)
-    let inserts = matches!(n, nr::VMO_CREATE_CHILD | nr::RESOURCE_SWAP);
+    let inserts = matches!(n, nr::VMO_CREATE_CHILD | nr::FILE_COPY | nr::RESOURCE_SWAP);
     let mut walk = None;
     let (r, stale) = call_section(cx, (inserts, Sp::Call(n, &a)), |c| {
         let r = ksys::mem_call(n, a, c).unwrap_or_else(|| bad(Status::BadSyscall));
@@ -1741,6 +1783,57 @@ pub(super) fn vmo_read_async_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> 
     Ok((Some(made.handle.0), None))
 }
 
+/// `stream_create(vmo, flags, seek, job) -> stream` (STR1, OD394), with no `OBJ0` (OMM3): the stream's record made in the VMO's file and its object and handle made in one section of the
+/// caller's `HT` (nothing made on an error). A frame of its own (KT13).
+#[inline(never)]
+pub(super) fn stream_create_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
+    let made = call_section(cx, (true, Sp::None), |c| {
+        let handles = c.handles.ok_or(Status::BadState)?;
+        ksys::stream::create_in(&mut c.objs, (handles, c.job), &mut *c.mem, &a)
+    })
+    .map_err(|e| (e, None, None))?;
+    Ok((Some(made.0), None))
+}
+
+/// `vmo_create_maker(vmo, job) -> maker` (STR15), with no `OBJ0` (OMM3): the pre-check in one section of the VMO's family, the new object made with no handle, its claim in one take of its `OBJ` (with a section of the
+/// family inside), then its handle in the caller's `HT` (nothing made on an error). A frame of its own (KT13).
+#[inline(never)]
+pub(super) fn vmo_create_maker_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
+    let made = call_section(cx, (true, Sp::None), |c| {
+        let handles = c.handles.ok_or(Status::BadState)?;
+        ksys::stream::create_maker_in(&mut c.objs, (handles, c.job), &mut *c.mem, &a)
+    })
+    .map_err(|e| (e, None, None))?;
+    Ok((Some(made.0), None))
+}
+
+/// `file_create(vmo, rights, job) -> file` (STR7, OD396; STR20), with no `OBJ0` (OMM3): the File's place in the file's counts and its reference in one section of the VMO's family, then its object and
+/// handle in one section of the caller's `HT` (nothing made on an error), then the maker's level settled under its `OBJ`. A frame of its own (KT13).
+#[inline(never)]
+pub(super) fn file_create_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
+    let made = call_section(cx, (true, Sp::None), |c| {
+        let handles = c.handles.ok_or(Status::BadState)?;
+        ksys::stream::create_file_in(&mut c.objs, (handles, c.job), &mut *c.mem, &a)
+    })
+    .map_err(|e| (e, None, None))?;
+    Ok((Some(made.0), None))
+}
+
+/// `stream_seek(stream, whence, offset) -> position` and `stream_set_flags(stream, flags)` (STR1): the stream's own words, changed in one section of its VMO's family. A frame of its
+/// own (KT13).
+#[inline(never)]
+pub(super) fn stream_word_call(cx: &mut super::call::CallCx, seek: bool, a: [u64; 6]) -> Reply {
+    call_section(cx, (false, Sp::None), |c| {
+        let handles = c.handles.ok_or(Status::BadState)?;
+        if seek {
+            ksys::stream::seek_in(&c.objs, handles, &mut *c.mem, &a).map(|p| (Some(p), None))
+        } else {
+            ksys::stream::set_flags_in(&c.objs, handles, &mut *c.mem, &a).map(|()| (None, None))
+        }
+    })
+    .map_err(|e| (e, None, None))
+}
+
 /// `pager_create() -> (pager, channel)` (MM9), with no `OBJ0` (OMM3): the caller's `HT` for the call (its two inserts, and the pager listed under its job before
 /// another thread of the process can close the new handles), the request channel's kernel end into the kernel's own table (its `HT`, the last instance), the
 /// pager's object made the hot way.
@@ -1786,42 +1879,74 @@ fn supply_begin(
 /// supply is in progress) and goes at the end, whatever the end was (a kill included): the threads it held off are woken, and their lends to this thread go. A
 /// frame of its own (KT13).
 #[inline(never)]
-fn supply_finish(call: &ksys::pager::SupplyCall) -> Result<(), Status> {
-    let mut prog = ksys::pager::SupplyProgress::default();
+fn supply_finish(
+    call: &ksys::pager::SupplyCall,
+    prog: &mut ksys::pager::SupplyProgress,
+) -> SupplyFlow {
     let r = loop {
-        let outcome = supply_steps(call, &mut prog);
+        let outcome = supply_steps(call, prog);
         // (the need the refusal posted is taken before the waits end: ending them may run other processes' steps on this thread)
         let need = if outcome == ksys::pager::SupplyOutcome::Wait {
             crate::vmofam::take_need()
         } else {
             None
         };
-        if let Some(ending) = ksys::pager::pager_supply_ending(call, &mut prog) {
+        if let Some(ending) = ksys::pager::pager_supply_ending(call, prog) {
             if let Some(mut env) = super::pagers::KernelEnv::new() {
                 ksys::pager::end_waits(&mut env, &ending);
             }
         }
         match outcome {
-            ksys::pager::SupplyOutcome::More => supply_pause_hook(&prog),
+            ksys::pager::SupplyOutcome::More => supply_pause_hook(prog),
             ksys::pager::SupplyOutcome::Wait => {
                 // (no need: the destination went, and the next step answers BAD_HANDLE. The wait does not stop for a suspension: this thread holds the source's
                 // mark, and is killed out of it)
-                if let Some(need) = need.filter(|n| n.kind() == kcore::aspace::NeedKind::Fence) {
-                    supply_stat_wait(false);
-                    if !super::fence::wait_holding(need) {
-                        supply_stat_wait(true);
-                        // (killed: the pages moved stay moved, the rest stay with the source)
-                        break Err(Status::Interrupted);
+                match need {
+                    Some(need) if need.kind() == kcore::aspace::NeedKind::Fence => {
+                        supply_stat_wait(false);
+                        if !super::fence::wait_holding(need) {
+                            supply_stat_wait(true);
+                            // (killed: the pages moved stay moved, the rest stay with the source)
+                            break Err(Status::Interrupted);
+                        }
                     }
+                    // (T389: the next source page is out on swap and the destination lacks it: the caller waits for the swap read, a frame shallower than this one)
+                    Some(need) if need.kind() == kcore::aspace::NeedKind::Page => {
+                        return SupplyFlow::Swap(need);
+                    }
+                    _ => {}
                 }
             }
             ksys::pager::SupplyOutcome::Done(r) => break r,
         }
     };
+    SupplyFlow::Done(r)
+}
+
+/// What `supply_finish` came to (T389).
+enum SupplyFlow {
+    /// The supply is over, with the call's answer (`supply_over` follows).
+    Done(Result<(), Status>),
+    /// The next source page is out on swap and the destination lacks it: wait for its swap read with this need, then call `supply_finish` again (it goes on from the pages moved).
+    Swap(kcore::aspace::PagerNeed),
+}
+
+/// The end of a supply, whatever it came to: the source's mark goes, the threads it held off are woken and their lends to this thread go. A frame of its own (KT13).
+#[inline(never)]
+fn supply_over(call: &ksys::pager::SupplyCall) {
     mem_section(false, |m| ksys::pager::pager_supply_end(&mut *m.mem, call));
-    // (the source's mark is down: the threads it held off are woken, and their lends to this thread go)
     super::fence::ended(&[call.source()]);
-    r
+}
+
+/// The wait of `supply_finish` for a source page's swap read (T389): `Ok` when the page is back (or its wait is no longer needed), the answer of the wait otherwise;
+/// a kill is INTERRUPTED. A frame of its own (KT13).
+#[inline(never)]
+fn supply_wait_swap(need: kcore::aspace::PagerNeed) -> Result<(), Status> {
+    super::pagers::pager_wait_page_as(need, true, false)?;
+    if super::lifecycle::killed_now().is_some() {
+        return Err(Status::Interrupted);
+    }
+    Ok(())
 }
 
 /// The batches of `supply_finish` in one section of the families (the frames of each in its own frame, KT13): up to the first step that is not `More`. A kernel built
@@ -1949,7 +2074,21 @@ pub(super) fn pager_supply_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Re
         return bad(e);
     }
     walk_run(call.walk);
-    match supply_finish(&call) {
+    let mut prog = ksys::pager::SupplyProgress::default();
+    // (T389: a source page out on swap is waited for here, between two parts of the supply, holding the source's mark: nothing swaps it out meanwhile. The area's death, a failed read
+    // and a starved read end the call with their statuses, a kill or an interrupt with INTERRUPTED; the pages moved stay moved. A suspension does not stop the wait: the thread holds the mark)
+    let r = loop {
+        match supply_finish(&call, &mut prog) {
+            SupplyFlow::Done(r) => break r,
+            SupplyFlow::Swap(need) => {
+                if let Err(e) = supply_wait_swap(need) {
+                    break Err(e);
+                }
+            }
+        }
+    };
+    supply_over(&call);
+    match r {
         Ok(()) => Ok((None, None)),
         Err(e) => bad(e),
     }
@@ -2024,10 +2163,10 @@ pub(super) fn vmo_seal_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply 
     }
 }
 
-/// `pager_writeback_done(pager, vmo, offset, length) -> pages` (T317), with no `OBJ0` (OMM3).
+/// `pager_writeback_done(pager, vmo, offset, length) -> pages, unpaid` (T317, STR5), with no `OBJ0` (OMM3).
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 pub(super) fn pager_writeback_done_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
-    let n = call_section(cx, (false, Sp::None), |c| {
+    let (n, unpaid) = call_section(cx, (false, Sp::None), |c| {
         let ksys::CallCtx {
             objs, handles, mem, ..
         } = c;
@@ -2035,12 +2174,14 @@ pub(super) fn pager_writeback_done_call(cx: &mut super::call::CallCx, a: [u64; 6
         ksys::pager::pager_writeback_done_in(caller, &mut **mem, a)
     })
     .map_err(|e| (e, None, None))?;
-    Ok((Some(n), None))
+    Ok((Some(n), Some(unpaid)))
 }
 
 /// `pager_fail(pager, vmo, offset, length, status)` (MM9), with no `OBJ0` (OMM3).
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
-pub(super) fn pager_fail_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
+pub(super) fn pager_fail_call(cx: &mut super::call::CallCx, mut a: [u64; 6], kind: u64) -> Reply {
+    // (`pager_fail` ignores its sixth register, as it always did; `pager_fail_grant` is the grant kind's call: STR2)
+    a[5] = kind;
     let e = call_section(cx, (false, Sp::None), |c| {
         let ksys::CallCtx {
             objs, handles, mem, ..
@@ -2052,8 +2193,95 @@ pub(super) fn pager_fail_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Repl
     // (OMM1: the waits end under the pager's `OBJ` alone, after the call's section)
     if let Some(mut env) = super::pagers::KernelEnv::new() {
         ksys::pager::end_waits(&mut env, &e);
+        // (STR10, B3: the faults a refusal left waiting are asked for again, on the channel before this call returns)
+        if e.calls_only {
+            let mut mem = crate::vmofam::Session::local();
+            ksys::pager::flush_after_fail(&mut env, &mut mem, &e);
+        }
     }
     Ok((None, None))
+}
+
+/// `pager_attach_grants(pager, vmo, key)` and `pager_revoke(pager, vmo, offset) -> limit` (STR2), with no `OBJ0` (OMM3): one section of the family each, no wake owed (a revoke never
+/// ends a wait: it lowers a limit). A frame of its own (KT13).
+#[inline(never)]
+pub(super) fn pager_grant_word_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Reply {
+    call_section(cx, (false, Sp::None), |c| {
+        let ksys::CallCtx {
+            objs, handles, mem, ..
+        } = c;
+        let caller = pager_caller(objs, *handles)?;
+        if n == nr::PAGER_REVOKE {
+            ksys::pager::pager_revoke_in(caller, &mut **mem, a).map(|l| (Some(l), None))
+        } else {
+            ksys::pager::pager_attach_grants_in(caller, &mut **mem, a).map(|()| (None, None))
+        }
+    })
+    .map_err(|e| (e, None, None))
+}
+
+/// `pager_grant(pager, vmo, offset, length) -> limit` (STR2), with no `OBJ0` (OMM3): the limit raised in one section of the file's family, then the waits the new limit covers end under the
+/// pager's `OBJ` alone (P7: the limit moved first, so a waiter that looked before is linked before the scan, one that looks after sees the limit). A frame of its own (KT13).
+///
+/// **A pager's own VMO (STR4)** is granted a leaf's worth of pages a step, each step one section, its waits ended after it, with a preemption point between two (KW1: a range of
+/// `MAX_PAGER_RANGE_PAGES` pages is 256 steps): the call answers the bytes granted. A step refused after some were granted ends the call with what was granted (the bytes before it stay granted).
+#[inline(never)]
+pub(super) fn pager_grant_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
+    let (value, stepped) = pager_grant_step(cx, a).map_err(|e| (e, None, None))?;
+    if !stepped {
+        return Ok((Some(value), None));
+    }
+    let mut done = value;
+    while done < a[3] {
+        irq::window();
+        let mut next = a;
+        next[2] = a[2].saturating_add(done);
+        next[3] = a[3].saturating_sub(done);
+        match pager_grant_step(cx, next) {
+            Ok((n, _)) => done = done.saturating_add(n),
+            // (the bytes granted stay granted: a partial success, as a transfer's)
+            Err(_) => break,
+        }
+    }
+    Ok((Some(done), None))
+}
+
+/// One section of `pager_grant` and the end of the waits it covers. A frame of its own (KT13).
+#[inline(never)]
+fn pager_grant_step(cx: &mut super::call::CallCx, a: [u64; 6]) -> Result<(u64, bool), Status> {
+    let (value, e, stepped) = call_section(cx, (false, Sp::None), |c| {
+        let ksys::CallCtx {
+            objs, handles, mem, ..
+        } = c;
+        let caller = pager_caller(objs, *handles)?;
+        ksys::pager::pager_grant_in(caller, &mut **mem, a)
+    })?;
+    end_grant_waits(&e);
+    Ok((value, stepped))
+}
+
+/// End the waits of a grant step, under the pager's `OBJ` alone, with no section open. A frame of its own (KT13).
+#[inline(never)]
+fn end_grant_waits(e: &ksys::pager::Ending) {
+    if let Some(mut env) = super::pagers::KernelEnv::new() {
+        ksys::pager::end_waits(&mut env, e);
+    }
+}
+
+/// `pager_writeback_fail(pager, vmo, offset, length) -> pages` (STR4), with no `OBJ0` (OMM3): the pages in transit are dirty again in one section of the file's family, then the grant waits for them end under
+/// the pager's `OBJ` alone (they look again: the page is dirty). A frame of its own (KT13).
+#[inline(never)]
+pub(super) fn pager_writeback_fail_call(cx: &mut super::call::CallCx, a: [u64; 6]) -> Reply {
+    let (n, e) = call_section(cx, (false, Sp::None), |c| {
+        let ksys::CallCtx {
+            objs, handles, mem, ..
+        } = c;
+        let caller = pager_caller(objs, *handles)?;
+        ksys::pager::pager_writeback_fail_in(caller, &mut **mem, a)
+    })
+    .map_err(|e| (e, None, None))?;
+    end_grant_waits(&e);
+    Ok((Some(n), None))
 }
 
 /// `swap_attach(swap, pager, window, window_pages, slots, scope)` (T324, OD254): register a pager as a swap area. Every family is marked due for the swap-out
@@ -2245,7 +2473,7 @@ fn words_to_bytes(words: &[u64]) -> Result<alloc::vec::Vec<u8>, Status> {
 #[inline(never)]
 fn state_write(me: u64, tid: Tid, kind: u64, buf: u64, len: usize) -> Reply {
     use abi::thread_state as ts;
-    // (the memory locks are held for the copy only: writing FP or vector state charges the job)
+    // (the memory locks are held for the copy only)
     let data = match copy_state_in(me, buf, len) {
         Ok(data) => data,
         Err(e) => return bad(e),
@@ -2254,22 +2482,16 @@ fn state_write(me: u64, tid: Tid, kind: u64, buf: u64, len: usize) -> Reply {
     // A thread that has not run is written through its starting image. One that has is parked at the return to user mode holding a `&mut` to its
     // own frame, so nobody else writes the frame: the write is left for it (`pending_regs`) and it applies it itself when it wakes.
     // (P16, TTB3: the check that the thread is stopped and parked, the write, and the flag are one hold of the target's lock: `thread_resume` and the thread's own
-    // unpark take the same lock, so the thread cannot run between them. The job that pays for FP and vector state is looked up before)
+    // unpark take the same lock, so the thread cannot run between them. The register state is paid for with the thread, T388)
     let r = match kind {
         ts::GENERAL => write_general(tid, &data),
-        ts::FP => write_fp_state(tid, job_of(tid), &data),
-        _ => write_vec_state(tid, job_of(tid), &data),
+        ts::FP => write_fp_state(tid, &data),
+        _ => write_vec_state(tid, &data),
     };
     match r {
         Ok(()) => Ok((None, None)),
         Err(e) => bad(e),
     }
-}
-
-/// The job of user thread `tid` (who pays for register state written to it), found with no lock.
-fn job_of(tid: Tid) -> Option<kcore::job::JobId> {
-    let pid = super::shared().pid_of(tid)?;
-    super::with_process(pid, |p| p.job)
 }
 
 /// The bytes of `thread_write_state` copied from the caller's buffer, under its address-space lock and the memory locks.
@@ -2321,7 +2543,7 @@ fn write_general(tid: Tid, data: &[u8]) -> Result<(), Status> {
 
 /// An FP write (the record of a thread that ran is made first, at an R point), all under the target's lock.
 #[inline(never)]
-fn write_fp_state(tid: Tid, job: Option<kcore::job::JobId>, data: &[u8]) -> Result<(), Status> {
+fn write_fp_state(tid: Tid, data: &[u8]) -> Result<(), Status> {
     let g: [u64; 33] = le_array(data);
     super::shared()
         .with_thread(tid, |t| {
@@ -2330,8 +2552,8 @@ fn write_fp_state(tid: Tid, job: Option<kcore::job::JobId>, data: &[u8]) -> Resu
             if ran {
                 t.pending_regs_entry()?;
             }
-            if !crate::fp::write_fp(t, tid, job, &g) {
-                return Err(Status::Quota);
+            if !crate::fp::write_fp(t, tid, &g) {
+                return Err(Status::NoMemory);
             }
             if ran {
                 if let Ok(p) = t.pending_regs_entry() {
@@ -2345,8 +2567,8 @@ fn write_fp_state(tid: Tid, job: Option<kcore::job::JobId>, data: &[u8]) -> Resu
 
 /// A VECTOR write (as `write_fp_state`; the registers are made before the lock).
 #[inline(never)]
-fn write_vec_state(tid: Tid, job: Option<kcore::job::JobId>, data: &[u8]) -> Result<(), Status> {
-    let regs = crate::fp::vec_regs(data).ok_or(Status::Quota)?;
+fn write_vec_state(tid: Tid, data: &[u8]) -> Result<(), Status> {
+    let regs = crate::fp::vec_regs(data).ok_or(Status::NoMemory)?;
     super::shared()
         .with_thread(tid, |t| {
             writable(t)?;
@@ -2354,8 +2576,8 @@ fn write_vec_state(tid: Tid, job: Option<kcore::job::JobId>, data: &[u8]) -> Res
             if ran {
                 t.pending_regs_entry()?;
             }
-            if !crate::fp::write_vec(t, tid, job, regs) {
-                return Err(Status::Quota);
+            if !crate::fp::write_vec(t, tid, &regs) {
+                return Err(Status::NoMemory);
             }
             if ran {
                 if let Ok(p) = t.pending_regs_entry() {

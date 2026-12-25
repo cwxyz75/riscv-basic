@@ -228,7 +228,9 @@ pub(super) fn destroyed(obj: ipc::KObj) {
 fn destroyed_other(obj: ipc::KObj) {
     match obj {
         // the object's reference on its VMO goes; a region that still maps it keeps it alive (L15)
-        ipc::KObj::Vmo(id) => crate::vmofam::release_vmo(id),
+        ipc::KObj::Vmo(id, flags) | ipc::KObj::File(id, flags) => {
+            crate::vmofam::release_vmo_object(id, flags, None)
+        }
         // (a kill cannot be refused, and allocates nothing: an unstarted process's teardown has its sweep's room from `process_create`, T257)
         ipc::KObj::Process(p) if p.kill_on_close && !p.terminated => request_kill(p.pid, -2000),
         // the last handle of a device domain (IOMMU-SPEC 4.5): its destruction begins (6.3 step 1, under `IOMMU`) and is completed
@@ -243,6 +245,8 @@ fn destroyed_other(obj: ipc::KObj) {
         ipc::KObj::Exception(ref e) => act_on_resolution(exception_gone(e)),
         // (AVR2, AR1: the close of a read request: its record is freed by whoever its word names, which may be a step that is running)
         ipc::KObj::ReadRequest(ref r) => super::pagers::read_request_closed(r.addr),
+        // (STR1: the stream's waiters for its seek hold are told it is gone, its record leaves the file, and its reference on the VMO goes)
+        ipc::KObj::Stream(s) => super::stream::stream_destroyed(s),
         _ => {}
     }
 }

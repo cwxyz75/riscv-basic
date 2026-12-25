@@ -292,7 +292,7 @@ fn end_threads(s: &mut ksys::ProcCx<'_>, p: &Process) {
     // (the set is taken out whole, moved, not copied: the process is out of the table, and nothing else reaches the set)
     let tids = take_tids(p);
     for tid in tids.iter() {
-        // (the register state of a thread that never ran, written by a debugger, goes back to its job; a thread that ran dropped its own on its way out)
+        // (the register state records of a thread that never ran, spare or written by a debugger, are freed; a thread that ran dropped its own on its way out; the job gets the state back with the thread, `credit_thread`)
         crate::fp::thread_gone(*tid);
         // (its exception room goes back to its job: T257)
         let tobj = s
@@ -1101,12 +1101,6 @@ pub(super) fn interrupted_now() -> bool {
 /// Take the calling thread's pending interrupt, if any: the blocking call that reports INTERRUPTED does this (`swap(false, Acquire)` on its own flag).
 pub(super) fn take_interrupt() -> bool {
     thread::take_interrupt_own()
-}
-
-/// The job of the user thread whose part is `part`, the calling one (`None`: its process is gone): who pays for the register state the kernel keeps for
-/// it (MM5). No lock.
-pub(crate) fn job_of_own(part: &ksys::UserPart) -> Option<JobId> {
-    with_process(part.pid(), |p| p.job)
 }
 
 /// `settle_handle_table` for a call that runs with no `OBJ0` (ORG4, A8): the caller's table cell and job from the call's context, the growth settled under its `HT`.

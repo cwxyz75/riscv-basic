@@ -122,6 +122,19 @@ fn a_reserve_vmos_commit_that_needs_a_leaf_the_job_cannot_pay_is_refused_and_cha
     assert_eq!(jobs.usage(job).unwrap().get(Resource::Pages), 0);
 }
 
+/// A pager's VMO (STR22: a file VMO with four pages of content).
+fn pager_vmo(
+    vmos: &mut Vmos,
+    jobs: &mut Jobs,
+    job: JobId,
+    (pager, key): (u64, u64),
+) -> kcore::aspace::VmoRef {
+    vmos.reserve_one().unwrap();
+    let uid = vmos.host_uids(1);
+    vmos.create_pager_file_in(jobs, job, (pager, None), key, (4 * PAGE, 1), uid, 0)
+        .unwrap()
+}
+
 #[test]
 fn a_supply_moves_the_leaf_charge_and_a_refusal_leaves_the_source_whole() {
     let (mut mm, mut vmos, mut jobs) = world();
@@ -135,7 +148,7 @@ fn a_supply_moves_the_leaf_charge_and_a_refusal_leaves_the_source_whole() {
     vmos.commit(&mut mm, &mut jobs, src.id, 0, 2).unwrap();
     assert_eq!(kb(&jobs, rich), LEAF_BYTES);
     assert_eq!(jobs.usage(rich).unwrap().get(Resource::Pages), 2);
-    let pv = vmos.create_pager_in(&mut jobs, 4, poor, (7, None), 1, vmos.host_uids(1));
+    let pv = pager_vmo(&mut vmos, &mut jobs, poor, (7, 1));
     assert_eq!(
         vmos.supply(&mut mm, &mut jobs, pv.id, 0, 1, src.id, 0),
         Err((0, VmoError::Quota))
@@ -150,7 +163,7 @@ fn a_supply_moves_the_leaf_charge_and_a_refusal_leaves_the_source_whole() {
         (2, 0),
         "no page was charged for the supply that failed"
     );
-    let pv2 = vmos.create_pager_in(&mut jobs, 4, rich, (8, None), 2, vmos.host_uids(1));
+    let pv2 = pager_vmo(&mut vmos, &mut jobs, rich, (8, 2));
     assert_eq!(
         vmos.supply(&mut mm, &mut jobs, pv2.id, 0, 2, src.id, 0),
         Ok(2)

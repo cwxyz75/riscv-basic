@@ -641,8 +641,19 @@ fn bring_up(
     })
 }
 
+/// The exit code of a driver that could not take the pager's priority ceiling (OD395).
+const EXIT_NO_CEILING: i32 = 60;
+
 #[no_mangle]
 pub fn app_main() -> i32 {
+    // (OD395: the pager's priority ceiling, first thing, before anything is read. No job of a launch caps below 21 (see `fsd`): a refusal is a fault of the setup, so the driver says so and stops)
+    if let Err(st) = rt::sys::raise_to_pager_ceiling() {
+        rt::println!(
+            "blkd: exit {EXIT_NO_CEILING}: thread_set_sched(0, {}, 0) refused (status {st}): a request would wait behind busy programs",
+            rt::sys::PAGER_CEILING
+        );
+        return EXIT_NO_CEILING;
+    }
     let env = match startup::read() {
         Ok(e) => e,
         Err(startup::EnvError::NoMessage) => return EXIT_NO_STARTUP,

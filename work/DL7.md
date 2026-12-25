@@ -8,7 +8,7 @@ complexity: M
 change_risk: M
 epic: dynlink
 blocked_by: [DL1]
-refs: [DL0, DL1, DL5, OD423, OD441, USER-VIEW-SPEC, S7-SPEC, T147]
+refs: [DL0, DL1, DL5, OD423, OD441, USER-VIEW-SPEC, S7-SPEC, T147, OD454]
 ---
 
 **The owner's rulings (2026-12-17, OD423):** `dlopen` is built now, and **`dlclose` never unloads** (musl's rule).
@@ -24,12 +24,12 @@ refs: [DL0, DL1, DL5, OD423, OD441, USER-VIEW-SPEC, S7-SPEC, T147]
 ## The change
 
 1. **`dlopen(name, flags)`.**
-   - Loads through the process's loader service (DL1), with the same resolution, versions, relocation and RELRO sealing.
+   - Loads through the process's loader service (DL1), with the same resolution, versions, relocation and read-only RELRO.
    - Runs the new modules' `init_array`.
    - `RTLD_NOW` is the only mode: `RTLD_LAZY` is accepted and treated as NOW.
    - `RTLD_GLOBAL` adds the module's symbols to the global scope; `RTLD_LOCAL`, the default, does not.
    - A module already loaded returns its handle.
-   - Loading takes the loader's lock, a `libos` mutex held only across the load, never across a wait on anything but the loader service's reply.
+   - Loading takes the loader's lock, a `libos` mutex held only across the load, never across a wait on anything but the loader service's reply and the module's own file: its relocated segments are read by read request, and a touch of its mapped File can wait for a page (DL4). A module on a stalled disk holds up this process's other loads and nobody else.
 2. **`dlsym(handle, name)`.** It looks in the handle's module and its dependencies, `RTLD_DEFAULT` in the global scope, and `RTLD_NEXT` from the caller's module. `dlvsym` handles a version.
 3. **`dladdr(addr)`.** It finds the module and the nearest symbol at or below `addr`. This also serves panic symbolisation.
    - Keep the modules sorted by base in an `FMap` (falloc), so the lookup is O(log modules), not a scan.

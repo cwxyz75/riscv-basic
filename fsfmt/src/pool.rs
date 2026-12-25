@@ -17,6 +17,8 @@ pub enum PoolError {
     Node(NodeError),
     /// No free block.
     NoSpace,
+    /// More blocks were given back, or drawn from, than are promised: a bug of the caller (a promise given back twice).
+    Promise,
 }
 
 impl From<DevError> for PoolError {
@@ -29,6 +31,17 @@ impl From<NodeError> for PoolError {
     fn from(e: NodeError) -> PoolError {
         PoolError::Node(e)
     }
+}
+
+/// What a transaction remembers.
+#[derive(Debug, Default)]
+struct Txn {
+    /// The blocks taken since `begin`.
+    log: BTreeSet<u64>,
+    /// How many retirements there were at `begin`.
+    retired: usize,
+    /// The blocks of `log` that were drawn from the reservation: they go back to it when they are given back, retired at once or rolled back.
+    drawn: BTreeSet<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -49,8 +62,15 @@ pub struct Pool<D: Device> {
     limit: u64,
     free: Vec<u64>,
     retired: Vec<Retired>,
-    /// Inside a transaction: the blocks taken since `begin`, and how many retirements there were.
-    txn: Option<(BTreeSet<u64>, usize)>,
+    /// Inside a transaction: the blocks taken since `begin`, how many retirements there were, and which of the blocks were drawn from the reservation.
+    txn: Option<Txn>,
+    /// Blocks promised to writeback (STR10): an ordinary `take` sees `available - reserve - reserved`; a writeback transaction draws from its own part (`begin_draw`).
+    reserved: u64,
+    /// What the transaction under way may still draw from `reserved` (`begin_draw`).
+    draw_left: u64,
+    /// A draw is open (`begin_draw` ... `end_draw`); and how many takes it made after its share was spent.
+    drawing: bool,
+    overruns: u64,
     /// Blocks kept back from ordinary writes so that deleting still works on a full volume.
     reserve: u64,
     /// Inside the deleting paths: the reserve may be used.
@@ -72,6 +92,10 @@ impl<D: Device> Pool<D> {
             free: Vec::new(),
             retired: Vec::new(),
             txn: None,
+            reserved: 0,
+            draw_left: 0,
+            drawing: false,
+            overruns: 0,
             reserve: 0,
             use_reserve: false,
             live: BTreeMap::new(),
@@ -92,6 +116,10 @@ impl<D: Device> Pool<D> {
             free,
             retired: Vec::new(),
             txn: None,
+            reserved: 0,
+            draw_left: 0,
+            drawing: false,
+            overruns: 0,
             reserve: 0,
             use_reserve: false,
             live: BTreeMap::new(),
@@ -146,10 +174,71 @@ impl<D: Device> Pool<D> {
         self.use_reserve = on;
     }
 
-    fn take(&mut self) -> Result<u64, PoolError> {
-        let available = self.free.len() as u64 + (self.limit - self.next.min(self.limit));
-        if !self.use_reserve && available <= self.reserve {
+    /// Blocks that can be handed out: the free list and what the bump allocator has not reached.
+    pub fn available(&self) -> u64 {
+        self.free.len() as u64 + (self.limit - self.next.min(self.limit))
+    }
+
+    /// Blocks promised to writeback and not yet drawn.
+    pub fn reserved(&self) -> u64 {
+        self.reserved
+    }
+
+    /// Promise `n` blocks to a writeback (STR10: a page is allowed to go dirty only when the blocks to write it are promised, so that a store through a mapping never meets a full disk at
+    /// writeback). Refused with `NoSpace` unless `n` blocks are free beyond the reserve for deleting and everything promised already. Ordinary writes cannot take a promised block.
+    pub fn reserve_blocks(&mut self, n: u64) -> Result<(), PoolError> {
+        let floor = self.reserve.saturating_add(self.reserved);
+        if self.available().saturating_sub(floor) < n {
             return Err(PoolError::NoSpace);
+        }
+        self.reserved += n;
+        Ok(())
+    }
+
+    /// Give back `n` promised blocks that were not used (the pages were cut, the file went, the grant was taken back). More than is promised is a promise given back twice: **an error**, and nothing changes.
+    pub fn unreserve_blocks(&mut self, n: u64) -> Result<(), PoolError> {
+        if n > self.reserved {
+            return Err(PoolError::Promise);
+        }
+        self.reserved -= n;
+        Ok(())
+    }
+
+    /// The transaction that follows (`begin` ... `end`) may take up to `n` blocks from the promised ones: **`n` is the caller's own share** of the pool's total (the pool does not know who holds what;
+    /// a caller that names more than is promised in all is refused with `Promise`). The blocks it takes come off `reserved`. A take beyond `n` in the transaction is an ordinary one and counts in
+    /// `overruns`: a writer that prices its transaction right never makes one.
+    pub fn begin_draw(&mut self, n: u64) -> Result<(), PoolError> {
+        if n > self.reserved {
+            return Err(PoolError::Promise);
+        }
+        self.draw_left = n;
+        self.drawing = true;
+        Ok(())
+    }
+
+    /// The transaction is over: the promised blocks it did not draw (its caller gives them back with `unreserve_blocks`, or keeps them).
+    pub fn end_draw(&mut self) -> u64 {
+        self.drawing = false;
+        core::mem::take(&mut self.draw_left)
+    }
+
+    /// Takes made by a transaction that was drawing, after its share was spent (the test hook of "no ordinary block was taken").
+    pub fn overruns(&self) -> u64 {
+        self.overruns
+    }
+
+    fn take(&mut self) -> Result<u64, PoolError> {
+        let available = self.available();
+        let drawn = self.draw_left > 0 && self.reserved > 0 && self.txn.is_some();
+        if !drawn {
+            if self.drawing {
+                self.overruns += 1;
+            }
+            // (the deleting paths use the blocks kept for them, never the promised ones)
+            let floor = self.reserved + if self.use_reserve { 0 } else { self.reserve };
+            if available <= floor {
+                return Err(PoolError::NoSpace);
+            }
         }
         let a = if let Some(a) = self.free.pop() {
             a
@@ -159,28 +248,47 @@ impl<D: Device> Pool<D> {
             self.next += 1;
             self.next - 1
         };
-        if let Some((log, _)) = &mut self.txn {
-            log.insert(a);
+        if drawn {
+            self.draw_left -= 1;
+            self.reserved -= 1;
+        }
+        if let Some(t) = &mut self.txn {
+            t.log.insert(a);
+            if drawn {
+                t.drawn.insert(a);
+            }
         }
         Ok(a)
     }
 
+    /// A block the transaction took goes back to the free list: a drawn one goes back to the promise.
+    fn give_up(&mut self, addr: u64) {
+        if let Some(t) = &mut self.txn {
+            t.log.remove(&addr);
+            if t.drawn.remove(&addr) {
+                self.draw_left += 1;
+                self.reserved += 1;
+            }
+        }
+    }
+
     /// Return a block `take` gave out that was never used.
     fn give_back(&mut self, addr: u64) {
-        if let Some((log, _)) = &mut self.txn {
-            log.remove(&addr);
-        }
+        self.give_up(addr);
         self.free.push(addr);
     }
 
     /// Start a transaction: until `end` or `rollback`, the blocks taken and the blocks retired are remembered.
     pub fn begin(&mut self) {
-        self.txn = Some((BTreeSet::new(), self.retired.len()));
+        self.txn = Some(Txn {
+            retired: self.retired.len(),
+            ..Txn::default()
+        });
     }
 
     /// Keep what the transaction did.
     pub fn end(&mut self) {
-        if let Some((_, from)) = self.txn.take() {
+        if let Some(Txn { retired: from, .. }) = self.txn.take() {
             // what was born in the open generation and retired in it is reachable from no snapshot: free it now
             let open = self.open_gen;
             let mut i = from;
@@ -197,9 +305,12 @@ impl<D: Device> Pool<D> {
     /// Undo the transaction's effect on the pool: the blocks it took are free again and what it retired is live again.
     /// (The caller puts the tree root back; nothing on the device needs undoing, since nothing points at those blocks.)
     pub fn rollback(&mut self) {
-        if let Some((log, retired)) = self.txn.take() {
-            self.retired.truncate(retired);
-            self.free.extend(log);
+        if let Some(t) = self.txn.take() {
+            self.retired.truncate(t.retired);
+            // (a drawn block that was never kept is promised again: the run may be tried again)
+            self.reserved += t.drawn.len() as u64;
+            self.draw_left += t.drawn.len() as u64;
+            self.free.extend(t.log);
         }
         self.use_reserve = false;
     }
@@ -253,11 +364,10 @@ impl<D: Device> Pool<D> {
     /// The tree has stopped using `ptr`'s block as of the open generation.
     pub fn retire(&mut self, ptr: &Ptr) {
         // a block this transaction wrote is reachable from nothing else, not even the root a rollback would restore
-        if let Some((log, _)) = &mut self.txn {
-            if log.remove(&ptr.addr) {
-                self.free.push(ptr.addr);
-                return;
-            }
+        if self.txn.as_ref().is_some_and(|t| t.log.contains(&ptr.addr)) {
+            self.give_up(ptr.addr);
+            self.free.push(ptr.addr);
+            return;
         }
         self.retired.push(Retired {
             addr: ptr.addr,

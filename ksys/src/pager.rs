@@ -30,7 +30,7 @@ use kcore::ipc::{self, KObj, Kobjs, Quota};
 #[allow(unused_imports)]
 use kcore::job::JobsAt;
 use kcore::object::{ObjId, Registry};
-use kcore::pager::{Outcome, PagerIndex, WaitNode, Woken, BATCH};
+use kcore::pager::{Outcome, PagerIndex, WaitNode, Woken, BATCH, GRANT_KEY};
 use kcore::pagetable::PhysMem;
 use kcore::sched::Tid;
 use kcore::vmofam::MemAccess;
@@ -78,6 +78,15 @@ pub trait Env {
     /// A request is complete: raise READABLE on the object `obj` (a request's handle may be closed already: the id then names nothing and nothing is raised).
     fn raise_readable(&mut self, obj: ObjId) {
         let _ = obj;
+    }
+    /// The flags of the VMO object `obj`, changed by `f` under the object's `OBJ` and its word settled in the same take (`ipc::vmo_flags_settled`, STR7): the level NO_HOLDERS of a file's
+    /// maker, read from the file's count in a section of its family opened inside `f`. An object that is gone names nothing and `f` does not run. No lock held by the caller.
+    fn settle_flags(&mut self, obj: ObjId, f: &mut dyn FnMut(&mut u8) -> bool) {
+        let _ = (obj, f);
+        debug_assert!(
+            false,
+            "an env that settles no VMO object was handed a note for one"
+        );
     }
     /// The ledger (a job's list of pagers is under that job's lock, taken alone).
     fn jobs(&mut self) -> &mut dyn JobsAt;
@@ -486,6 +495,8 @@ pub struct Ending {
     pub first: u64,
     pub end: u64,
     pub result: u32,
+    /// Only the waits of calls end (STR10, B3: a `Budget` refusal of a grant): a fault's stays and its page is asked for again, as a fault's.
+    pub calls_only: bool,
 }
 
 /// Wake the threads among the waits that ended and run the steps of the requests (no lock held).
@@ -523,7 +534,11 @@ pub fn end_waits<E: Env + ?Sized>(env: &mut E, e: &Ending) {
     end_matching(
         env,
         e.obj,
-        Sel::Pages(e.vmo.uid, e.first, e.end),
+        if e.calls_only {
+            Sel::Calls(e.vmo.uid, e.first, e.end)
+        } else {
+            Sel::Pages(e.vmo.uid, e.first, e.end)
+        },
         (e.result, false),
     );
 }
@@ -532,6 +547,8 @@ pub fn end_waits<E: Env + ?Sized>(env: &mut E, e: &Ending) {
 #[derive(Debug, Clone, Copy)]
 enum Sel {
     Pages(u64, u64, u64),
+    /// The call waiters of the pages (STR10, B3): the faults stay.
+    Calls(u64, u64, u64),
     All,
 }
 
@@ -541,26 +558,36 @@ enum Sel {
 fn end_matching<E: Env + ?Sized>(env: &mut E, obj: ObjId, sel: Sel, (result, slice): (u32, bool)) {
     loop {
         let mut out = [Woken::default(); BATCH];
-        let n = {
+        let (n, again) = {
             let env_r: &E = env;
             ipc::with_pager(env_r.reg(), obj, |p| {
-                let mut n = 0usize;
+                let (mut n, mut again) = (0usize, false);
                 env_r.list(&mut p.waiters, &mut |w| {
                     n = match sel {
                         Sel::Pages(u, a, b) => {
                             kcore::pager::end_pages(w, (u, a, b), result, &mut out)
                         }
+                        Sel::Calls(u, a, b) => {
+                            // (the batch is full with waiters left, or it is not: a batch of exactly `BATCH` that left nothing is the end)
+                            let (k, more) =
+                                kcore::pager::end_calls_pages(w, (u, a, b), result, &mut out);
+                            again = more;
+                            k
+                        }
                         Sel::All => kcore::pager::end_all(w, result, &mut out),
+                    };
+                    if !matches!(sel, Sel::Calls(..)) {
+                        again = n == BATCH;
                     }
                 });
-                n
+                (n, again)
             })
-            .unwrap_or(0)
+            .unwrap_or((0, false))
         };
         if let Some(t) = out.get(..n).filter(|t| !t.is_empty()) {
             wake_ended(env, t);
         }
-        if n < BATCH {
+        if !again {
             return;
         }
         if slice {
@@ -684,7 +711,8 @@ pub struct SupplyProgress {
 pub enum SupplyOutcome {
     /// A batch moved, more are to come.
     More,
-    /// The destination is held by another call after pages moved (NR3): its fence need is posted; the caller ends the section, waits for that holder with no lock
+    /// The next source page is out on swap and the destination lacks it (T389): the swap read's need is posted (`NeedKind::Page`); the caller ends the section, waits for the page and steps again.
+    /// Or, as below, the destination is held by another call after pages moved (NR3): its fence need is posted; the caller ends the section, waits for that holder with no lock
     /// held (`user::fence::wait`) and steps again, which resumes from the pages moved (the source's mark stays up: the supply is still in progress).
     Wait,
     /// The supply is over, with the call's answer. The source's mark is still up: the caller ends it (`pager_supply_end`) after the last `Ending`.
@@ -717,6 +745,8 @@ pub fn pager_supply_step<M: PhysMem>(
             mem.fam(call.vmo).vmos.post_for_call(call.vmo.id);
             SupplyOutcome::Wait
         }
+        // (T389: the next page is a source page out on swap that the destination lacks: its swap read's need is posted, and the call waits for the page, as a call waits for a page it needs, and goes on)
+        kcore::vmofam::SupplyStep::Swap => SupplyOutcome::Wait,
         kcore::vmofam::SupplyStep::Done(Ok(())) => SupplyOutcome::Done(Ok(())),
         kcore::vmofam::SupplyStep::Done(Err((n, e))) => {
             // (refused before any page moved, by a holder of the destination: nothing changed, so the call waits for it, lending, and is made again,
@@ -739,6 +769,7 @@ pub fn pager_supply_ending(call: &SupplyCall, prog: &mut SupplyProgress) -> Opti
         first: call.first.saturating_add(prog.ended),
         end: call.first.saturating_add(moved),
         result: kcore::pager::encode(Ok(())),
+        calls_only: false,
     });
     prog.ended = moved;
     ending
@@ -770,6 +801,7 @@ pub fn pager_supply_finish<M: PhysMem>(
         first: call.first,
         end: call.first.saturating_add(prog.cur.done),
         result: kcore::pager::encode(Ok(())),
+        calls_only: false,
     };
     (ending, r)
 }
@@ -820,7 +852,7 @@ fn supply_sides<M: PhysMem>(
     let s = f.vmos.supply_side(src.id, sfirst, count);
     let src_job = f.vmos.job_of(src.id).ok_or(Status::BadHandle)?;
     // (the stranger check, a bounded look: a refusal when its budget ends, nothing changed, KW1)
-    crate::proc::stranger_verdict(procs, &mut *f.vmos, src, (sfirst, count), src_job)?;
+    crate::proc::stranger_verdict(procs, &mut *f.vmos, src, (sfirst, count), (src_job, false))?;
     if let Err(e) = kcore::aspace::supply_judge(d, first, s, sfirst, count) {
         // (NR2: a side a range call or a walk holds: the call waits for that hold to end, lending the holder its priority, and is made again; the
         // destination's side first, as the judge reads them. The posting is a hold of the family of its own, and posts even if the hold ended between: the join then answers at once and the call is made again, `post_for_call`)
@@ -857,6 +889,23 @@ fn supply_code_mark<M: PhysMem>(
     }
 }
 
+/// The key space (0 for a page's wait, `GRANT_KEY` for a grant's) and the range of `pager_fail`'s kind word `a[5]` (STR2): 0 or READ, or GRANT. A frame of its own (KT13).
+#[inline(never)]
+#[allow(clippy::type_complexity)]
+fn fail_range<M: PhysMem>(
+    caller: Caller<'_>,
+    mem: &mut dyn MemAccess<M>,
+    a: &[u64; 6],
+) -> Result<(PagerRef, kcore::aspace::VmoRef, u64, u64), Status> {
+    // (the handles first, whatever the kind: the documented order)
+    range_handles(caller, a)?;
+    match a[5] {
+        0 | abi::pager::READ => range(caller, mem, a),
+        abi::pager::GRANT => grant_range(caller, mem, a),
+        _ => Err(Status::InvalidArgs),
+    }
+}
+
 /// `pager_fail(pager, vmo, offset, length, status)`'s checks (in the caller's section of handles): the waits it ends. The caller ends them with no section
 /// open (`end_waits`): the threads waiting for those pages fail with `status` (a faulting thread takes a PAGER exception, a kernel copy returns it).
 pub fn pager_fail_check<M: PhysMem>(
@@ -864,7 +913,13 @@ pub fn pager_fail_check<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     a: [u64; 6],
 ) -> Result<Ending, Status> {
-    let (pager, vmo, first, count) = range(caller, mem, &a)?;
+    // (STR2: the sixth word is the kind of wait the failure ends: a page's (0, or READ) or a grant's, whose key is the page plus `GRANT_KEY`)
+    let (pager, vmo, first, count) = fail_range(caller, mem, &a)?;
+    let base = if a[5] == abi::pager::GRANT {
+        GRANT_KEY
+    } else {
+        0
+    };
     // (a failure the reader can act on: not OK, and not one of the codes that mean "try again" or "stopped by the caller")
     let status = i32::try_from(a[4] as i64)
         .ok()
@@ -874,9 +929,11 @@ pub fn pager_fail_check<M: PhysMem>(
     Ok(Ending {
         obj: pager.obj,
         vmo,
-        first,
-        end: first.saturating_add(count),
+        first: base.saturating_add(first),
+        end: base.saturating_add(first).saturating_add(count),
         result: kcore::pager::encode(Err(status)),
+        // (STR10, B3: the server's own budget refuses a stream write, which is told to ask later; a fault cannot be told, and stays)
+        calls_only: base != 0 && status == Status::Budget,
     })
 }
 
@@ -891,7 +948,21 @@ pub fn pager_fail<M: PhysMem, E: Env + ?Sized>(
     let e = pager_fail_check(Caller::of(us, me)?, mem, a)?;
     mem.end();
     end_waits(env, &e);
+    flush_after_fail(env, mem, &e);
     Ok(())
+}
+
+/// After a refusal that ended only the calls of a key (`Ending::calls_only`), the faults that stayed have their page asked for again: the request is unsent, and is written to the pager's channel
+/// now, as a wait's own flush does (nobody else is coming to write it). With no lock held, after `end_waits`. Nothing for any other refusal.
+pub fn flush_after_fail<M: PhysMem, E: Env + ?Sized>(
+    env: &mut E,
+    mem: &mut dyn MemAccess<M>,
+    e: &Ending,
+) {
+    if e.calls_only {
+        pager_flush(env, mem, e.obj);
+        mem.end();
+    }
 }
 
 /// The last handle to a pager was closed (`p` is the destroyed object's body, the caller's: no lock reaches it any more): it is dead (`alive` false
@@ -1608,13 +1679,30 @@ fn flush_step<M: PhysMem, E: Env + ?Sized>(
     }
     let mut claimed = None;
     let mut run = 1u32;
+    let mut fault = false;
     env.list(&mut p.waiters, &mut |w| {
         claimed = kcore::pager::claim(w);
         run = kcore::pager::sending_run(w);
+        fault = kcore::pager::sending_fault(w);
     });
     let Some((vmo, page)) = claimed else {
         return FlushStep::Done;
     };
+    if page >= GRANT_KEY {
+        return grant_step(env, mem, p, (vmo, page), (run, fault));
+    }
+    read_step(env, mem, p, (vmo, page), run)
+}
+
+/// The step of `flush_step` for a claimed request for a page's contents. A frame of its own (KT13).
+#[inline(never)]
+fn read_step<M: PhysMem, E: Env + ?Sized>(
+    env: &E,
+    mem: &mut dyn MemAccess<M>,
+    p: &mut ipc::PagerObj,
+    (vmo, page): (kcore::aspace::VmoRef, u64),
+    run: u32,
+) -> FlushStep {
     let Some((_, key, _)) = mem.fam(vmo).vmos.pager_of(vmo.id) else {
         // (its VMO is gone: nobody can need the page; the request is dropped as if written)
         env.list(&mut p.waiters, &mut |w| {
@@ -1622,16 +1710,48 @@ fn flush_step<M: PhysMem, E: Env + ?Sized>(
         });
         return FlushStep::Again;
     };
-    // (NR1: the run the call needs, in one request: as far as the VMO goes)
+    // (NR1: the run the call needs, in one request: as far as the VMO goes, and for a file VMO as far as its last page that holds content, STR3)
     let room = mem
         .fam(vmo)
         .vmos
-        .pages(vmo.id)
+        .file_end_pages(vmo.id)
         .unwrap_or(0)
         .saturating_sub(page)
         .max(1);
     let len = u64::from(run).min(room).saturating_mul(4096);
     let msg = request_bytes([key, page.saturating_mul(4096), len, abi::pager::READ, 0]);
+    FlushStep::Write {
+        end: p.end_obj,
+        msg,
+        key: (vmo, page),
+        area_idx: None,
+    }
+}
+
+/// The step of `flush_step` for a claimed grant request (STR2): `page` is the key's page (`GRANT_KEY` plus the first page past the limit) and `run` the pages the waiter needs from there to the
+/// end of its whole write. The message is `(key, byte offset, byte length, GRANT, who)`, `who` 1 when a fault made the request (a mapped store, or a kernel copy into a mapped page: STR26, item 5) and 0 when a stream write did, the length **not** clamped to the VMO's pages (a grant is for growth). A VMO that is gone, or
+/// that names no pager any more, needs nothing: the request is dropped as if written. A frame of its own (KT13).
+#[inline(never)]
+fn grant_step<M: PhysMem, E: Env + ?Sized>(
+    env: &E,
+    mem: &mut dyn MemAccess<M>,
+    p: &mut ipc::PagerObj,
+    (vmo, page): (kcore::aspace::VmoRef, u64),
+    (run, fault): (u32, bool),
+) -> FlushStep {
+    let Some((_, key, _)) = mem.fam(vmo).vmos.granter_of(vmo.id) else {
+        env.list(&mut p.waiters, &mut |w| {
+            let _ = kcore::pager::claim_done(w, (vmo, page), true);
+        });
+        return FlushStep::Again;
+    };
+    let msg = request_bytes([
+        key,
+        page.saturating_sub(GRANT_KEY).saturating_mul(4096),
+        u64::from(run).saturating_mul(4096),
+        abi::pager::GRANT,
+        if fault { abi::pager::BY_FAULT } else { 0 },
+    ]);
     FlushStep::Write {
         end: p.end_obj,
         msg,
@@ -1691,8 +1811,10 @@ fn area_read_step<M: PhysMem, E: Env + ?Sized>(
 ) -> FlushStep {
     let mut claimed = None;
     let mut wprio = 0u8;
+    let mut run = 1u32;
     env.list(&mut p.waiters, &mut |w| {
         claimed = kcore::pager::claim(w);
+        run = kcore::pager::sending_run(w);
         // (the claimed waiter's, and the best of every waiter linked: the waiters linked before the area was marked are not seen by `starved_raise`)
         wprio = if cfg!(feature = "fault-starved-no-best") {
             kcore::pager::sending_prio(w)
@@ -1719,6 +1841,10 @@ fn area_read_step<M: PhysMem, E: Env + ?Sized>(
         read_begin(mem, p, vmo, page, prio)
     };
     let done = matches!(began, Began::Done | Began::Ended(_));
+    // (T389: a call that needs a run of pages out on swap (a supply of a source) has the reads of the run begun with the first, as far as the window and the frames go)
+    if matches!(began, Began::Done) && run > 1 && vmo != kcore::swap::ROOM_VMO {
+        read_ahead(mem, p, (vmo, page), run);
+    }
     env.list(&mut p.waiters, &mut |w| {
         let _ = kcore::pager::claim_done(w, (vmo, page), done);
     });
@@ -1728,6 +1854,54 @@ fn area_read_step<M: PhysMem, E: Env + ?Sized>(
         Began::Done => FlushStep::Again,
         Began::NoWindow => FlushStep::Done,
         Began::NoFrame(writes) => FlushStep::Starved { vmo, page, writes },
+    }
+}
+
+/// The most pages after the first that `read_ahead` looks at: a bounded look (KW1, CONCURRENCY rule on bounded sections: it runs under the area's `OBJ` and one family's `VMO`), one
+/// less than the run a supply asks for (`kcore::vmofam::SWAP_READ_AHEAD`, the pages its destination lacks), each page O(1) work.
+const READ_AHEAD_LOOK: u64 = kcore::vmofam::SWAP_READ_AHEAD - 1;
+/// The frames the machine must have free for `read_ahead` to take one: the reads it begins are for pages no thread waits for (they sit in a marked source and cannot go to swap
+/// again until the supply ends), so they are never taken from a machine that is short (a waiter's own read is: it is no read-ahead).
+const READ_AHEAD_FRAME_FLOOR: usize = 32;
+
+/// The reads of the pages after `page` of a run of `run` that a waiter needs (T389: `pager_supply`'s source, whose run is the pages its destination lacks), begun as `read_begin`
+/// begins the first: the pages of `vmo` that are out on this area's slots and have no read in flight. It never takes more than half the window (the other half is for the reads
+/// threads wait for, and for writes) nor a frame the machine has not `READ_AHEAD_FRAME_FLOOR` more of, and it stops at the first page that finds no window page, no frame or a
+/// dead area (the waiter's own read has marked starvation if it must: these are not waited for, and the call asks for what is left when it goes on). At most `READ_AHEAD_LOOK`
+/// pages are looked at. A frame of its own (KT13).
+#[inline(never)]
+fn read_ahead<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    p: &mut ipc::PagerObj,
+    (vmo, page): (kcore::aspace::VmoRef, u64),
+    run: u32,
+) {
+    let pager = u32::try_from(p.id).unwrap_or(0);
+    let Some(area) = p.area.as_deref_mut() else {
+        return;
+    };
+    let last = u64::from(run)
+        .min(READ_AHEAD_LOOK.saturating_add(1))
+        .saturating_sub(1);
+    let share = (area.window_len() / 2).max(2);
+    for k in 1..=last {
+        if area.reads_in_flight() >= share || mem.mm().db.free_count() < READ_AHEAD_FRAME_FLOOR {
+            return;
+        }
+        let need = PagerNeed {
+            pager,
+            vmo,
+            page: page.saturating_add(k),
+            pages: 1,
+        };
+        match kcore::swap::in_begin(mem, area, need) {
+            kcore::swap::Fetch::Started(_)
+            | kcore::swap::Fetch::Joined
+            | kcore::swap::Fetch::Gone => {}
+            kcore::swap::Fetch::Dead
+            | kcore::swap::Fetch::NoWindow
+            | kcore::swap::Fetch::NoFrame => return,
+        }
     }
 }
 
@@ -1971,22 +2145,56 @@ fn describe_text(
     let _ = write!(out, "] ");
 }
 
-/// A range call (a decommit or a shrink) on VMO `vmo` ran to its end (T317), under the family's section: if it is a pager's, the waits for a page at or
-/// past its size (a shrink took it: it is not there to be supplied) are to end with a status (they take the PAGER exception, a kernel copy returns it).
-/// A decommit has nothing to end (no wait is ever registered past the end), so this is a lookup for it. The caller ends the family's section, then the
-/// waits (`end_waits`: the pager's `OBJ` is never taken inside a family's `VMO`).
+/// A cut of a pager's VMO (STR3) ended, under the family's section: the waits for a page from the file's new end up to its size (a cut took it: it is not there to be supplied) are to end with a status, each waiter looks
+/// again and finds the end for itself (a fault takes its PAGER exception, a kernel copy INVALID_ARGS, a stream read is short, a read request answers short, a growing write plans again). `None` for a VMO no pager made (a
+/// pager's VMO has the largest size, which no call changes, so a decommit has nothing to end: no wait is ever registered past the end). The caller ends the family's section, then the waits (`end_waits`: the pager's `OBJ` is never taken inside a family's `VMO`).
 pub fn pager_shrunk<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     vmo: kcore::aspace::VmoRef,
 ) -> Option<Ending> {
     let vmos = &mem.fam(vmo).vmos;
-    match (vmos.pager_of(vmo.id), vmos.pages(vmo.id)) {
-        (Some((_, _, Some(obj))), Some(size)) => Some(Ending {
+    if !vmos.is_pager(vmo.id) {
+        return None;
+    }
+    match (
+        vmos.pager_of(vmo.id),
+        vmos.file_end_pages(vmo.id),
+        vmos.pages(vmo.id),
+    ) {
+        (Some((_, _, Some(obj))), Some(first), Some(end)) => Some(Ending {
             obj,
             vmo,
-            first: size,
-            end: u64::MAX,
-            result: kcore::pager::encode(Err(Status::InvalidArgs)),
+            first,
+            end,
+            result: kcore::pager::encode(Ok(())),
+            calls_only: false,
+        }),
+        _ => None,
+    }
+}
+
+/// A cut of a pager's file ended (STR4): the grant waits for the pages from its new end up end with the result a grant gives, so each waiter looks again and finds the end (a fault takes its
+/// PAGER exception, a copy INVALID_ARGS, a write that grows asks again): the waits of `pager_shrunk`'s range are for contents, these are in the grant keys. `None` for a VMO no pager made.
+pub fn pager_shrunk_grants<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    vmo: kcore::aspace::VmoRef,
+) -> Option<Ending> {
+    let vmos = &mem.fam(vmo).vmos;
+    if !vmos.is_pager(vmo.id) {
+        return None;
+    }
+    match (
+        vmos.pager_of(vmo.id),
+        vmos.file_end_pages(vmo.id),
+        vmos.pages(vmo.id),
+    ) {
+        (Some((_, _, Some(obj))), Some(first), Some(end)) => Some(Ending {
+            obj,
+            vmo,
+            first: GRANT_KEY.saturating_add(first),
+            end: GRANT_KEY.saturating_add(end),
+            result: kcore::pager::encode(Ok(())),
+            calls_only: false,
         }),
         _ => None,
     }
@@ -2008,9 +2216,29 @@ pub fn pager_vmo_gone<E: Env + ?Sized>(env: &mut E, uid: u64, pager: ObjId) {
             first: 0,
             end: u64::MAX,
             result: kcore::pager::encode(Err(Status::BadHandle)),
+            calls_only: false,
         },
     );
 }
+
+/// The memory worker's settle of a file's NO_HOLDERS (STR7): under the maker's `OBJ`, the count is read again (a section of the file's family, inside the take: `OBJ` before `VMO`) and the
+/// level is made to match it, whatever the note said. The note's bit was cleared when it was taken, so the next last end posts another. A maker that is gone names nothing.
+#[inline(never)]
+pub fn holders_settle<M: PhysMem, E: Env + ?Sized>(
+    env: &mut E,
+    mem: &mut dyn MemAccess<M>,
+    vmo: kcore::aspace::VmoRef,
+    maker: ObjId,
+) {
+    env.settle_flags(maker, &mut |fl| {
+        let n = mem.fam(vmo).vmos.file_outside(vmo.id);
+        mem.end();
+        kcore::holders::settle(fl, || n, true)
+    });
+}
+
+/// The bytes of the header a pager's VMO's `pager_query_dirty` answer begins with (STR3): the content size and the time it last changed, two little-endian words.
+const DIRTY_HEADER_BYTES: usize = abi::pager::DIRTY_HEADER_BYTES;
 
 /// The most dirty runs one `pager_query_dirty` reports: a larger buffer is used up to this (`avail` says how many there were, and a narrower window
 /// asks for the rest).
@@ -2053,7 +2281,8 @@ pub fn pager_query_dirty_in<M: PhysMem>(
     let (bytes, actual, avail) = dirty_fetch(caller, space, mem, &a)?;
     // (the family's section ends before the copy: M17)
     mem.end();
-    if actual > 0 {
+    // (STR3, STR22: the answer begins with a header, so the buffer is written even when no run is dirty)
+    if !bytes.is_empty() {
         kcore::usercopy::copy_to_user_verified_in(space, mem, a[4], &bytes)?;
     }
     Ok((actual as u64, avail as u64))
@@ -2070,10 +2299,26 @@ fn query_args<M: PhysMem>(
 ) -> Result<(kcore::aspace::VmoRef, u64, u64, usize), Status> {
     let (_, vmo, first, count) = range(caller, mem, a)?;
     let entries = a[5].min(MAX_DIRTY_RANGES) as usize;
-    if entries > 0 {
-        kcore::usercopy::verify_writable_in(space, mem, a[4], entries.saturating_mul(16))?;
-    }
+    // (STR3, STR22: the answer of every pager's VMO, a file, has the header of `DIRTY_HEADER_BYTES` before its runs, which the buffer must hold even for no runs)
+    kcore::usercopy::verify_writable_in(
+        space,
+        mem,
+        a[4],
+        entries
+            .saturating_mul(16)
+            .saturating_add(DIRTY_HEADER_BYTES),
+    )?;
     Ok((vmo, first, count, entries))
+}
+
+/// The header of a pager's VMO's `pager_query_dirty` answer (STR3): the content size and `modified_ns`, little-endian; `None` for a VMO that is gone. A frame of its own (KT13).
+#[inline(never)]
+fn dirty_header(vmos: &kcore::aspace::Vmos, id: u64) -> Option<[u8; DIRTY_HEADER_BYTES]> {
+    let (content, modified) = vmos.file_content(id)?;
+    let mut h = [0u8; DIRTY_HEADER_BYTES];
+    h[..8].copy_from_slice(&content.to_le_bytes());
+    h[8..].copy_from_slice(&modified.to_le_bytes());
+    Some(h)
 }
 
 /// The dirty runs of a window as the bytes `pager_query_dirty` writes (little-endian byte offset and byte length for each), with how many were
@@ -2090,18 +2335,28 @@ fn dirty_runs_bytes<M: PhysMem>(
     runs.resize(entries, (0, 0));
     let mut bytes: Vec<u8> = Vec::new();
     bytes
-        .try_reserve_exact(entries.saturating_mul(16))
+        .try_reserve_exact(entries.saturating_mul(16).saturating_add(16))
         .map_err(|_| Status::NoMemory)?;
-    let (actual, avail) = mem
-        .fam(vmo)
+    let f = mem.fam(vmo);
+    let (actual, avail) = f
         .vmos
         .dirty_query(vmo.id, first, count, &mut runs)
         .map_err(map_vmo_error)?;
-    for &(page, pages) in runs.iter().take(actual) {
+    // (STR3: a pager's server learns of a growth with the pages that made it: the content size and when it last changed, read in the section that lists the runs)
+    if let Some(header) = dirty_header(f.vmos, vmo.id) {
+        bytes.extend_from_slice(&header);
+    }
+    push_runs(&mut bytes, runs.get(..actual).unwrap_or(&[]));
+    Ok((bytes, actual, avail))
+}
+
+/// The runs (first page, pages) as pairs of little-endian words (byte offset, byte length) after `bytes`' end. A frame of its own (KT13).
+#[inline(never)]
+fn push_runs(bytes: &mut Vec<u8>, runs: &[(u64, u64)]) {
+    for &(page, pages) in runs {
         bytes.extend_from_slice(&page.saturating_mul(4096).to_le_bytes());
         bytes.extend_from_slice(&pages.saturating_mul(4096).to_le_bytes());
     }
-    Ok((bytes, actual, avail))
 }
 
 /// `pager_writeback_begin(pager, vmo, offset, length) -> pages` (T317; Zircon's `ZX_PAGER_OP_WRITEBACK_BEGIN`): every dirty page of the window is in
@@ -2153,27 +2408,59 @@ pub fn pager_writeback_start<M: PhysMem>(
 }
 
 /// `pager_writeback_done(pager, vmo, offset, length) -> pages` (T317; Zircon's `ZX_PAGER_OP_WRITEBACK_END`): every page of the window still in
-/// transit is clean. A page written since the begin is dirty and stays so. Returns how many became clean.
+/// transit is clean. A page written since the begin is dirty and stays so. Returns how many became clean (`pager_writeback_done_counts` also says how many are unpaid, STR5).
 pub fn pager_writeback_done<M: PhysMem>(
     us: &mut UserState,
     mem: &mut dyn MemAccess<M>,
     me: u64,
     a: [u64; 6],
 ) -> Result<u64, Status> {
-    pager_writeback_done_in(Caller::of(us, me)?, mem, a)
+    pager_writeback_done_in(Caller::of(us, me)?, mem, a).map(|(cleaned, _)| cleaned)
 }
 
-/// `pager_writeback_done` over a call's caller (OMM3: no `OBJ0`).
+/// `pager_writeback_done` over a call's caller (OMM3: no `OBJ0`): the pages that became clean and the pages that are clean and still a writer's (STR5: the charge of a clean page returns to
+/// the VMO's job, and a job with no room leaves the page with the job that dirtied it, counted here, for the pager to drop). The window is worked **in pieces of at most
+/// `kcore::aspace::REPAY_PAGES` pages, each in a section of its own** (KW1: the moves of a charge are made for each page, and the lock is let go between the pieces). A piece that meets the
+/// walk of a `pager_writeback_begin` (`Busy`) ends the call with the refusal and the whole call is made again by the caller; what an earlier piece did stays done, and its counts are not
+/// part of the answer then, which is then the counts of the pages the second attempt made clean or found unpaid.
 pub fn pager_writeback_done_in<M: PhysMem>(
     caller: Caller<'_>,
     mem: &mut dyn MemAccess<M>,
     a: [u64; 6],
-) -> Result<u64, Status> {
+) -> Result<(u64, u64), Status> {
     let (_, vmo, first, count) = range(caller, mem, &a)?;
-    mem.fam(vmo)
+    let (mut cleaned, mut unpaid, mut at) = (0u64, 0u64, 0u64);
+    while at < count {
+        let n = count.saturating_sub(at).min(kcore::aspace::REPAY_PAGES);
+        let (c, u) = writeback_done_piece(mem, vmo, (first.saturating_add(at), n))?;
+        cleaned = cleaned.saturating_add(c);
+        unpaid = unpaid.saturating_add(u);
+        at = at.saturating_add(n);
+        if at < count {
+            mem.end();
+        }
+    }
+    Ok((cleaned, unpaid))
+}
+
+/// One piece of `pager_writeback_done_in`'s window, in one section: the pages still in transit made clean, and the charge of the clean ones that a writer pays for given back to the
+/// VMO's job (`Vmos::writeback_repay`). A frame of its own (KT13).
+#[inline(never)]
+fn writeback_done_piece<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    vmo: kcore::aspace::VmoRef,
+    (page, n): (u64, u64),
+) -> Result<(u64, u64), Status> {
+    let f = mem.fam(vmo);
+    let cleaned = f
         .vmos
-        .writeback_done(vmo.id, first, count)
-        .map_err(map_vmo_error)
+        .writeback_done(f.jobs, vmo.id, page, n)
+        .map_err(map_vmo_error)?;
+    let unpaid = f
+        .vmos
+        .writeback_repay(f.jobs, vmo.id, page, n)
+        .map_err(map_vmo_error)?;
+    Ok((cleaned, unpaid))
 }
 
 /// Tell the pagers whose VMOs went dirty (T317): for each VMO that owes a notice, a request of kind WRITEBACK on its pager's channel: the VMO's key,
@@ -2187,6 +2474,10 @@ pub fn pager_send_notices<M: PhysMem, E: Env + ?Sized>(env: &mut E, mem: &mut dy
 /// What the notice queue's consumer found owing: a pager VMO that went (its waits are to end), or a dirty notice (and the pager's object to write it to).
 pub enum Owed {
     Gone(u64, ObjId),
+    /// A file whose last holder outside its maker ended (STR7): the VMO and its maker's object, whose level NO_HOLDERS is to be settled.
+    Holders(kcore::aspace::VmoRef, ObjId),
+    /// The hold node of a file record that went with its VMO (STR14), to retire outside every section.
+    Retired(kcore::sched::Tid),
     Dirty(kcore::aspace::DirtyNotice, Option<ObjId>),
     /// A family was queued but nothing is owed now (a notice that was written or shrunk away meanwhile).
     Nothing,
@@ -2196,8 +2487,12 @@ pub enum Owed {
 /// go with it**), else a dirty notice. `None` when no family is queued.
 pub fn pager_take_owed<M: PhysMem>(mem: &mut dyn MemAccess<M>) -> Option<Owed> {
     let f = mem.notices()?;
-    let owed = if let Some((uid, pager)) = f.vmos.take_gone() {
+    let owed = if let Some(node) = f.vmos.take_retired() {
+        Owed::Retired(node)
+    } else if let Some((uid, pager)) = f.vmos.take_gone() {
         Owed::Gone(uid, pager)
+    } else if let Some((vmo, maker)) = f.vmos.take_holders() {
+        Owed::Holders(vmo, maker)
     } else if let Some(n) = f.vmos.take_notice() {
         let obj = f.vmos.pager_of(n.vmo.id).and_then(|t| t.2);
         Owed::Dirty(n, obj)
@@ -2218,6 +2513,8 @@ pub fn pager_tell<M: PhysMem, E: Env + ?Sized>(
 ) {
     match owed {
         Owed::Gone(uid, pager) => pager_vmo_gone(env, uid, pager),
+        Owed::Holders(vmo, maker) => holders_settle(env, mem, vmo, maker),
+        Owed::Retired(node) => mem.hold_nodes().retire(node),
         Owed::Nothing => {}
         Owed::Dirty(n, obj) => {
             let end = obj.and_then(|o| {
@@ -2250,6 +2547,470 @@ pub fn pager_send_notice<M: PhysMem, E: Env + ?Sized>(
             true
         }
         None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Grants (STR2, OD394; KERNEL-V1-SPEC amendment of 2026-12-20, item 5)
+
+/// What `pager_grant` and `pager_fail_grant` need of their arguments: the pager and the file VMO (one whose growth this pager allows), and the byte range as page numbers.
+/// Unlike [`range`] the range may lie past the VMO's size (a grant is for growth), and its length is not capped (raising a limit is O(1); the waits it ends go in batches).
+#[inline(never)]
+#[allow(clippy::type_complexity)]
+fn grant_range<M: PhysMem>(
+    caller: Caller<'_>,
+    mem: &mut dyn MemAccess<M>,
+    a: &[u64; 6],
+) -> Result<(PagerRef, kcore::aspace::VmoRef, u64, u64), Status> {
+    let (pager, vmo) = range_handles(caller, a)?;
+    grant_range_of(mem, pager, vmo, (a[2], a[3]))
+}
+
+/// `grant_range`'s checks of the VMO and the range: whole pages, not empty, inside the user limit, and a VMO this pager allows the growth of. A frame of its own (KT13).
+#[inline(never)]
+#[allow(clippy::type_complexity)]
+fn grant_range_of<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    pager: PagerRef,
+    vmo: kcore::aspace::VmoRef,
+    (offset, length): (u64, u64),
+) -> Result<(PagerRef, kcore::aspace::VmoRef, u64, u64), Status> {
+    if !offset.is_multiple_of(4096) || !length.is_multiple_of(4096) || length == 0 {
+        return Err(Status::InvalidArgs);
+    }
+    let granter = mem.fam(vmo).vmos.granter_of(vmo.id);
+    mem.end();
+    match granter {
+        Some((p, _, _)) if p == pager.id => {}
+        Some(_) => return Err(Status::AccessDenied),
+        None => return Err(Status::InvalidArgs),
+    }
+    offset
+        .checked_add(length)
+        .filter(|&e| e <= abi::user::TOP)
+        .ok_or(Status::InvalidArgs)?;
+    Ok((pager, vmo, offset / 4096, length / 4096))
+}
+
+/// A thread is about to wait for a grant (STR2): **in one hold of the pager's `OBJ`** (P7, as [`pager_wait_begin`]) the pager's life, the VMO's limit still at or below page `need.page`
+/// (read in a section of the family, which comes after `OBJ`) and the link, in the pager's one index under the key `GRANT_KEY + page` (once per key: the first waiter carries its request).
+/// `Present`: the limit moved meanwhile (or the file is gone): look again. The node must have been made with that key. The caller flushes after a `Linked`.
+pub fn grant_wait_begin<M: PhysMem, E: Env + ?Sized>(
+    env: &E,
+    mem: &mut dyn MemAccess<M>,
+    node: &WaitNode,
+    need: PagerNeed,
+    obj: ObjId,
+) -> Begin {
+    let r = ipc::with_pager(env.reg(), obj, |p| {
+        if !p.alive || p.id != u64::from(need.pager) {
+            return Begin::Failed(Status::PeerClosed);
+        }
+        // (a pager that became a swap area after it named the file: its flush is the area's, which no grant request goes through)
+        if p.area.is_some() {
+            return Begin::Failed(Status::BadState);
+        }
+        // (the look and the link are one hold of the pager's lock, as `kcore/tests/grant_loom.rs` models; its negative control `fault-grant-link-after-check` links in a second hold)
+        let needed = mem
+            .fam(need.vmo)
+            .vmos
+            .grant_still_needed(need.vmo.id, need.page);
+        mem.end();
+        if !needed {
+            return Begin::Present;
+        }
+        env.list(&mut p.waiters, &mut |w| {
+            let _ = kcore::pager::link(w, WaitIndex::id_of(node));
+        });
+        Begin::Linked
+    });
+    r.unwrap_or(Begin::Failed(Status::PeerClosed))
+}
+
+/// The pager of file VMO `vmo` (its number and its object) for a grant wait: `None` when no pager is named or its object is gone.
+pub fn grant_object<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    vmo: kcore::aspace::VmoRef,
+) -> Option<(u32, ObjId)> {
+    let g = mem.fam(vmo).vmos.granter_of(vmo.id);
+    mem.end();
+    let (p, _, obj) = g?;
+    Some((u32::try_from(p).ok()?, obj?))
+}
+
+/// A stream-write call of file VMO `vmo` begins (`begin`) or ends asking its pager for leave (T394, the pull rule): the count of such calls (`Vmos::ask_begin`, `Vmos::ask_end`) is what the pager's idle-only
+/// `pager_revoke` reads. The call that brings the count to zero after a busy answer owes the pager **one notice** (a GRANT request, fifth word `abi::pager::UNUSED`, no range): it is written to the pager's request
+/// channel as the dirty notice is (the pager's `OBJ` is let go, the channel's own lock only), waits for nothing and is dropped by a full channel or a dead pager (the pager then looks again at its next
+/// event). Returns whether the call was counted (`begin`) or the notice was written (`end`). A frame of its own (KT13).
+#[inline(never)]
+pub fn ask_count<M: PhysMem, E: Env + ?Sized>(
+    env: &mut E,
+    mem: &mut dyn MemAccess<M>,
+    vmo: kcore::aspace::VmoRef,
+    begin: bool,
+) -> bool {
+    let (counted, owes, g) = {
+        let fam = mem.fam(vmo);
+        if begin {
+            (fam.vmos.ask_begin(vmo.id), false, None)
+        } else {
+            let owes = fam.vmos.ask_end(vmo.id);
+            (
+                false,
+                owes,
+                if owes {
+                    fam.vmos.granter_of(vmo.id)
+                } else {
+                    None
+                },
+            )
+        }
+    };
+    mem.end();
+    if begin {
+        return counted;
+    }
+    let Some((_, key, Some(obj))) = g.filter(|_| owes) else {
+        return false;
+    };
+    let end = ipc::with_pager(env.reg(), obj, |p| p.alive.then_some(p.end_obj)).flatten();
+    let msg = request_bytes([key, 0, 0, abi::pager::GRANT, abi::pager::UNUSED]);
+    let sent = end.is_some_and(|e| env.write(e, &msg).is_ok());
+    if !sent {
+        // (the notice is not lost: the mark is set again, and the next call of the file to return owes it. The pager looks at its rooms once at every wake that read a request; the commit tick looks too, but not under `LAZY_WRITEBACK`)
+        mem.fam(vmo).vmos.ask_rearm(vmo.id);
+        mem.end();
+    }
+    sent
+}
+
+/// `pager_attach_grants(pager, vmo, key)`: the checks and the attach, in the caller's section. The pager needs MANAGE and is no swap area's; the VMO needs RESIZE, is an ordinary resizable one
+/// (every VMO has a content size, STR18) and names no pager yet. BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (the handles, the pager's first), BAD_STATE (a swap area's pager, a VMO that is not resizable,
+/// one that names a pager already), NOT_SUPPORTED (a VMO the write gate refuses: a DMA, LARGE or pager's VMO that is not a file, a read-only child...), NO_MEMORY (the room for the note of its going and for
+/// the file's record).
+pub fn pager_attach_grants_in<M: PhysMem>(
+    caller: Caller<'_>,
+    mem: &mut dyn MemAccess<M>,
+    a: [u64; 6],
+) -> Result<(), Status> {
+    let (id, obj) = ipc::pager_ref_of(caller.reg, caller.handles, Handle(a[0]), Rights::MANAGE)?;
+    let vmo = ipc::vmo_of(
+        caller.reg,
+        caller.handles,
+        Handle(a[1]),
+        abi::rights::VmoRights::RESIZE,
+    )?;
+    // (under the pager's `OBJ`, before the family's section: the count and `swap_attach`'s two looks at it (the first, and the one that puts the area) are ordered by that lock, so a pager is
+    // a swap area or a grantor, never both)
+    let free = ipc::with_pager(caller.reg, obj, |p| {
+        if !p.alive || p.area.is_some() {
+            return false;
+        }
+        p.grants = p.grants.saturating_add(1);
+        true
+    });
+    if free != Some(true) {
+        return Err(Status::BadState);
+    }
+    let r = attach_grants_file(mem, (id, obj), vmo, a[2]);
+    if r.is_err() {
+        // (a refused attach changes nothing: its count goes back)
+        let _ = ipc::with_pager(caller.reg, obj, |p| p.grants = p.grants.saturating_sub(1));
+    }
+    r
+}
+
+/// `pager_attach_grants`'s section of the family: the VMO names no pager yet. A frame of its own (KT13).
+#[inline(never)]
+fn attach_grants_file<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    (id, obj): (u64, ObjId),
+    vmo: kcore::aspace::VmoRef,
+    key: u64,
+) -> Result<(), Status> {
+    if mem.ledger().at(|j| j.swap_is_area(id)) {
+        mem.end();
+        return Err(Status::BadState);
+    }
+    // (STR18: the file's record is made here if the VMO has none, with a hold node made before the section that makes it, so none is made under the family's lock)
+    let has = mem.fam(vmo).vmos.has_file(vmo.id);
+    mem.end();
+    let mut node = if has {
+        0
+    } else {
+        mem.hold_nodes().make().ok_or(Status::NoMemory)?
+    };
+    let r = mem
+        .fam(vmo)
+        .vmos
+        .attach_grants(vmo.id, (id, obj), (key, &mut node))
+        .map_err(crate::stream::file_status);
+    mem.end();
+    if node != 0 {
+        mem.hold_nodes().retire(node);
+    }
+    r
+}
+
+/// `pager_grant(pager, vmo, offset, length) -> limit`: the checks and the raise, in the caller's section; with the waits the new limit covers to end (`Ending`, by the caller, with no section
+/// open). INVALID_ARGS (a range that is not whole pages, empty, or past the user limit; a VMO no pager allows the growth of), ACCESS_DENIED (another pager's), BAD_STATE (`offset` above the
+/// limit: a grant never covers a gap).
+///
+/// **A pager's own VMO (STR4)** is granted a leaf's worth of pages at a time: this call does **one step** (the pages from `offset` to the end of its leaf, or of the range) and answers the
+/// bytes the step covers and `true`; the caller (the kernel's call) runs it again for the rest, with a preemption point between steps, and answers the sum. The waits to end are those of the step's pages.
+pub fn pager_grant_in<M: PhysMem>(
+    caller: Caller<'_>,
+    mem: &mut dyn MemAccess<M>,
+    a: [u64; 6],
+) -> Result<(u64, Ending, bool), Status> {
+    let (pager, vmo, first, count) = grant_range(caller, mem, &a)?;
+    if mem.fam(vmo).vmos.is_pager(vmo.id) {
+        return grant_trapped(mem, (pager, vmo), (first, count));
+    }
+    grant_limit(mem, (pager, vmo), (a[2], a[3]))
+}
+
+/// One step of the grant of a trapped file (see [`pager_grant_in`]). A frame of its own (KT13).
+#[inline(never)]
+fn grant_trapped<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    (pager, vmo): (PagerRef, kcore::aspace::VmoRef),
+    (first, count): (u64, u64),
+) -> Result<(u64, Ending, bool), Status> {
+    // (KW1, AC7: a call names at most `MAX_PAGER_RANGE_PAGES` pages, the kernel's loop of steps is bounded by it)
+    if count > abi::limits::MAX_PAGER_RANGE_PAGES {
+        return Err(Status::TooBig);
+    }
+    let f = mem.fam(vmo);
+    let r = f
+        .vmos
+        .trap_grant(
+            f.jobs,
+            vmo.id,
+            pager.id,
+            (first, first.saturating_add(count)),
+        )
+        .map_err(grant_status);
+    mem.end();
+    let pages = r?;
+    Ok((
+        pages.saturating_mul(4096),
+        Ending {
+            obj: pager.obj,
+            vmo,
+            first: GRANT_KEY.saturating_add(first),
+            end: GRANT_KEY.saturating_add(first).saturating_add(pages),
+            result: kcore::pager::encode(Ok(())),
+            calls_only: false,
+        },
+        true,
+    ))
+}
+
+/// The raise of the limit of a file whose growth a pager allows (STR2), and the waits it covers. A frame of its own (KT13).
+#[inline(never)]
+fn grant_limit<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    (pager, vmo): (PagerRef, kcore::aspace::VmoRef),
+    (offset, length): (u64, u64),
+) -> Result<(u64, Ending, bool), Status> {
+    let r = mem
+        .fam(vmo)
+        .vmos
+        .grant_raise(vmo.id, pager.id, offset, length)
+        .map_err(grant_status);
+    mem.end();
+    let (old, limit) = r?;
+    // (every wait of this VMO whose first missing page the new limit covers: keys `GRANT_KEY + 0 .. GRANT_KEY + limit / 4096`; the call answers the bytes granted, as a trapped file's does)
+    Ok((
+        limit.saturating_sub(old),
+        Ending {
+            obj: pager.obj,
+            vmo,
+            first: GRANT_KEY,
+            end: GRANT_KEY.saturating_add(limit / 4096),
+            result: kcore::pager::encode(Ok(())),
+            calls_only: false,
+        },
+        false,
+    ))
+}
+
+/// The grant waits of file VMO `vmo` its present limit covers (STR2): after the server's own `vmo_set_content_size` raised the limit, a writer waiting for a grant must go on, as after `pager_grant`.
+/// `None` when no pager allows the VMO's growth. The caller ends them with no section open (`end_waits`). A frame of its own (KT13).
+#[inline(never)]
+pub fn grant_ending_of<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    vmo: kcore::aspace::VmoRef,
+) -> Option<Ending> {
+    let f = mem.fam(vmo);
+    // (STR4: a trapped VMO has no limit: a grant of a page ends the waits for that page, and the server's growth ends none)
+    let trapped = f.vmos.is_pager(vmo.id);
+    let granter = f.vmos.granter_of(vmo.id);
+    let limit = f.vmos.file_limit(vmo.id);
+    mem.end();
+    if trapped {
+        return None;
+    }
+    let (_, _, obj) = granter?;
+    Some(Ending {
+        obj: obj?,
+        vmo,
+        first: GRANT_KEY,
+        end: GRANT_KEY.saturating_add(limit? / 4096),
+        result: kcore::pager::encode(Ok(())),
+        calls_only: false,
+    })
+}
+
+/// `pager_revoke(pager, vmo, offset, length) -> bytes taken back` (STR18, item 10: one meaning for every file). It always reads `length` (whole pages, not 0). A file whose growth a pager allows
+/// (a limit): the range must reach the limit (`offset + length >= limit`, INVALID_ARGS otherwise: a limit has no hole), the limit falls to `offset` and no lower than the content size rounded up to a page (it never
+/// raises it, and never waits for a writer), and the call answers the old limit less the new. Errors as `pager_grant`'s, and INVALID_ARGS for an `offset` that is not a page's.
+///
+/// **A pager's own VMO (STR4)**: at most `MAX_PAGER_RANGE_PAGES` pages (TOO_BIG): the grants of those pages that nobody has spent are taken back, and the call answers how many bytes
+/// of grant it took back.
+pub fn pager_revoke_in<M: PhysMem>(
+    caller: Caller<'_>,
+    mem: &mut dyn MemAccess<M>,
+    a: [u64; 6],
+) -> Result<u64, Status> {
+    let (pager, vmo) = range_handles(caller, &a)?;
+    // (word 4: the flags; `REVOKE_IDLE` is the only one)
+    if a[4] & !abi::pager::REVOKE_IDLE != 0 {
+        return Err(Status::InvalidArgs);
+    }
+    revoke_checked(
+        mem,
+        (pager, vmo),
+        (a[2], a[3]),
+        a[4] & abi::pager::REVOKE_IDLE != 0,
+    )
+}
+
+/// `pager_revoke` once the handles are resolved. A frame of its own (KT13).
+#[inline(never)]
+fn revoke_checked<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    (pager, vmo): (PagerRef, kcore::aspace::VmoRef),
+    (offset, length): (u64, u64),
+    idle: bool,
+) -> Result<u64, Status> {
+    if !offset.is_multiple_of(4096) || offset > abi::user::TOP {
+        return Err(Status::InvalidArgs);
+    }
+    let granter = mem.fam(vmo).vmos.granter_of(vmo.id);
+    mem.end();
+    match granter {
+        Some((p, _, _)) if p == pager.id => {}
+        Some(_) => return Err(Status::AccessDenied),
+        None => return Err(Status::InvalidArgs),
+    }
+    if mem.fam(vmo).vmos.is_pager(vmo.id) {
+        mem.end();
+        return revoke_trapped(mem, (pager, vmo), (offset, length), idle);
+    }
+    // (the idle-only form is for a pager's own VMO: a file with a limit has no calls that wait for leave on a record of the pager's)
+    if idle {
+        return Err(Status::InvalidArgs);
+    }
+    if !length.is_multiple_of(4096) || length == 0 {
+        return Err(Status::InvalidArgs);
+    }
+    let f = mem.fam(vmo);
+    let r = f
+        .vmos
+        .grant_revoke(vmo.id, pager.id, (offset, length))
+        .map_err(grant_status);
+    mem.end();
+    r.map(|(old, new)| old.saturating_sub(new))
+}
+
+/// `pager_revoke` of a trapped VMO's range `offset, length` (bytes). A frame of its own (KT13).
+#[inline(never)]
+fn revoke_trapped<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    (pager, vmo): (PagerRef, kcore::aspace::VmoRef),
+    (offset, length): (u64, u64),
+    idle: bool,
+) -> Result<u64, Status> {
+    if !length.is_multiple_of(4096) || length == 0 {
+        return Err(Status::InvalidArgs);
+    }
+    let end = offset
+        .checked_add(length)
+        .filter(|&e| e <= abi::user::TOP)
+        .ok_or(Status::InvalidArgs)?;
+    if length / 4096 > abi::limits::MAX_PAGER_RANGE_PAGES {
+        return Err(Status::TooBig);
+    }
+    let f = mem.fam(vmo);
+    let r = if idle {
+        // (T394, the pull rule: busy while a stream-write call of the file has asked for leave and not returned: nothing is taken back, and `SHOULD_WAIT` says so)
+        f.vmos
+            .trap_revoke_idle(f.jobs, vmo.id, pager.id, (offset / 4096, end / 4096))
+            .map_err(grant_status)
+            .and_then(|n| n.ok_or(Status::ShouldWait))
+    } else {
+        f.vmos
+            .trap_revoke(f.jobs, vmo.id, pager.id, (offset / 4096, end / 4096))
+            .map_err(grant_status)
+    };
+    mem.end();
+    r.map(|n| n.saturating_mul(4096))
+}
+
+/// `pager_writeback_fail(pager, vmo, offset, length) -> pages` (STR4): the pages of the range that are in transit are dirty again, and the grant waits for them end (they look again: the page is
+/// dirty, so they need none). The range is `pager_writeback_done`'s. The pages that became dirty, and the waits to end (the caller ends them with no section open).
+pub fn pager_writeback_fail_in<M: PhysMem>(
+    caller: Caller<'_>,
+    mem: &mut dyn MemAccess<M>,
+    a: [u64; 6],
+) -> Result<(u64, Ending), Status> {
+    let (pager, vmo, first, count) = range(caller, mem, &a)?;
+    let (n, lo, hi) = fail_span(mem, vmo, (first, count))?;
+    // (only the waits of the pages that became dirty end: the others still need their grant)
+    Ok((
+        n,
+        Ending {
+            obj: pager.obj,
+            vmo,
+            first: GRANT_KEY.saturating_add(lo),
+            end: GRANT_KEY.saturating_add(hi),
+            result: kcore::pager::encode(Ok(())),
+            calls_only: false,
+        },
+    ))
+}
+
+/// The section of `pager_writeback_fail`: the pages in transit are dirty again; how many, and the span that holds them. A frame of its own (KT13).
+#[inline(never)]
+fn fail_span<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    vmo: kcore::aspace::VmoRef,
+    (first, count): (u64, u64),
+) -> Result<(u64, u64, u64), Status> {
+    let r = mem
+        .fam(vmo)
+        .vmos
+        .writeback_fail_span(vmo.id, first, count)
+        .map_err(map_vmo_error);
+    mem.end();
+    r
+}
+
+/// The status of a refused grant call's store step.
+fn grant_status(e: VmoError) -> Status {
+    match e {
+        VmoError::Gone => Status::BadHandle,
+        // (no pager names the file)
+        VmoError::NotFile | VmoError::OutOfRange => Status::InvalidArgs,
+        // (another pager's file)
+        VmoError::Granted => Status::AccessDenied,
+        // (STR4: the leaf of a trapped VMO's grant is charged to its job, and built)
+        VmoError::Quota => Status::Quota,
+        VmoError::NoMemory => Status::NoMemory,
+        // (`offset` above the limit)
+        _ => Status::BadState,
     }
 }
 
@@ -2396,6 +3157,12 @@ impl Env for HostEnv {
     fn raise_readable(&mut self, obj: ObjId) {
         let mut objs = Kobjs::new(&self.reg, &mut self.sec);
         ipc::read_request_done(&mut objs.view(), obj);
+        objs.answer().clear();
+    }
+
+    fn settle_flags(&mut self, obj: ObjId, f: &mut dyn FnMut(&mut u8) -> bool) {
+        let mut objs = Kobjs::new(&self.reg, &mut self.sec);
+        ipc::vmo_flags_settled(&mut objs.view(), obj, |fl| f(fl));
         objs.answer().clear();
     }
 

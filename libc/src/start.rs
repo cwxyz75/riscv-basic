@@ -124,8 +124,15 @@ pub fn run_main() -> i32 {
             env.handle(Role::Stdout),
             env.handle(Role::Stderr),
         ][i];
+        // (the stream of the file, if the starter's server gave one: its offset is the description's)
+        let stream = [
+            env.handle(Role::StdinStream),
+            env.handle(Role::StdoutStream),
+            env.handle(Role::StderrStream),
+        ][i]
+            .unwrap_or(0);
         if let (Some(mode), Some(off), Some(h)) = (mode, off, h) {
-            crate::fd::init_file_std(i as c_int, h, mode, off);
+            crate::fd::init_file_std(i as c_int, h, mode, off, stream);
         }
     }
     if let Some(v) = env.var(crate::fd::LIMITS_ENV.as_bytes()) {

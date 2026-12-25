@@ -202,7 +202,7 @@ fn an_object_made_while_a_sweep_runs_is_born_marked() {
     let mut sw = Sweep::new();
     assert!(sw.begin(reg.shared(), &[]));
     // made during marking, with no handle at all: only the birth mark keeps it from being freed as unreachable
-    let id = reg.create(KObj::Vmo(kcore::aspace::VmoRef { id: 0, uid: 0 }));
+    let id = reg.create(KObj::Vmo(kcore::aspace::VmoRef { id: 0, uid: 0 }, 0));
     while let SweepStep::More = run_step(&mut reg, &mut sw, 1) {}
     assert!(
         reg.is_alive(id),

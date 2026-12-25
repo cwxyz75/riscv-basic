@@ -126,6 +126,10 @@ impl ksys::pager::Env for KernelEnv {
         read_request_done(obj);
     }
 
+    fn settle_flags(&mut self, obj: ObjId, f: &mut dyn FnMut(&mut u8) -> bool) {
+        vmo_flags_settled(obj, f);
+    }
+
     fn fence_wait(&mut self, need: kcore::aspace::PagerNeed) {
         super::fence::wait_for_the_walk(need)
     }
@@ -158,6 +162,21 @@ impl ksys::pager::Env for KernelEnv {
 /// nothing). No lock held. A frame of its own (KT13).
 #[inline(never)]
 fn read_request_done(obj: ObjId) {
+    with_answer(|v| ipc::read_request_done(v, obj));
+}
+
+/// The flags of the VMO object `obj` changed by `f` under its `OBJ`, its word settled and the wakes that made collected and made after the lock (STR7: the level NO_HOLDERS of a file's
+/// maker; `f` opens a section of the file's family inside the take, `OBJ` before `VMO`). The object may be gone already: its id then names nothing. No lock held. A frame of its own (KT13).
+#[inline(never)]
+fn vmo_flags_settled(obj: ObjId, f: &mut dyn FnMut(&mut u8) -> bool) {
+    with_answer(|v| {
+        ipc::vmo_flags_settled(v, obj, |fl| f(fl));
+    });
+}
+
+/// A change of an object's word made in a view of the kernel's own answer, and the wakes it collected made after its lock (`read_request_done`'s and `vmo_flags_settled`'s common part). No
+/// lock held.
+fn with_answer(f: impl FnOnce(&mut kcore::observe::View<'_, ipc::KObj>)) {
     let (Some(shared), Some(timers)) = (obj_shared(), super::hot::hot_timers()) else {
         return;
     };
@@ -168,11 +187,13 @@ fn read_request_done(obj: ObjId) {
         return;
     };
     let _ = ans.fit(shared);
-    {
+    // (an epoch read section is entered with preemption disabled, which is interrupts off here: a caller that runs a process's teardown or a pager's death on a kernel thread (`user::finish`, the
+    // teardown worker) has them on, red epic gate 51705648662)
+    irq::off(|| {
         let _pin = klock::kdomain::pin();
         let mut v = kcore::observe::View::new(shared, timers, &mut ans);
-        ipc::read_request_done(&mut v, obj);
-    }
+        f(&mut v);
+    });
     if !ans.is_empty() {
         crate::heap::nofail(|| {
             ans.threads().slices().for_each(super::wake::wake_ids);
@@ -206,11 +227,19 @@ pub(crate) fn read_request_first_step(addr: usize) {
     }
 }
 
-/// The last handle of a read request went and its object is destroyed: the close of AR1. No lock held. A frame of its own (KT13).
+/// The last handle of a read request went and its object is destroyed: the close of AR1, and the end of what a request made from a File counted in the file's `outside` (STR7: read
+/// **before** the close, while the record is alive: after it a step may free it). No lock held. A frame of its own (KT13).
 #[inline(never)]
 pub(crate) fn read_request_closed(addr: usize) {
+    let held = {
+        let rq = klock::waitlist::req_at(addr);
+        rq.view.then_some(rq.vmo)
+    };
     if let Some(mut env) = KernelEnv::new() {
         ksys::aread::close(&mut env, addr);
+    }
+    if let Some(vmo) = held {
+        crate::vmofam::end_hold(vmo, kcore::aspace::Hold::NONE);
     }
 }
 
@@ -235,11 +264,12 @@ fn kernel_write(end: ObjId, msg: &[u8]) -> Result<(), Status> {
         Ok((data, ans))
     })?;
     let _ = ans.fit(shared);
-    let r = {
+    // (interrupts off for the section, as `with_answer`)
+    let r = irq::off(|| {
         let _pin = klock::kdomain::pin();
         let mut v = kcore::observe::View::new(shared, timers, &mut ans);
         ipc::hot::kernel_write(&mut v, end, data, &mut kmem::lazy_jobs())
-    };
+    });
     if !ans.is_empty() {
         crate::heap::nofail(|| {
             ans.threads().slices().for_each(super::wake::wake_ids);
@@ -309,6 +339,34 @@ impl Drop for SwapWait {
 /// process, or the access is tried again); `Err` with the pager's status when the page cannot be had, or INTERRUPTED for an interrupt of a wait `in_call` (the flag is taken). The wait holds no lock.
 #[inline(never)]
 pub(super) fn pager_wait_page(need: kcore::aspace::PagerNeed, in_call: bool) -> Result<(), Status> {
+    pager_wait_page_as(need, in_call, true)
+}
+
+/// [`pager_wait_page`]; `stops`: a suspension of the thread stops it in the wait (false for a thread that holds a stream or file hold: the stop would keep the hold, STR1).
+/// **A need whose page is `GRANT_KEY` plus a page (STR4)** is a store to a page of a trapped VMO that has no grant: the wait is for the server's grant, in the same index and ended as a stream write's.
+pub(super) fn pager_wait_page_as(
+    need: kcore::aspace::PagerNeed,
+    in_call: bool,
+    stops: bool,
+) -> Result<(), Status> {
+    if need.page >= kcore::pager::GRANT_KEY {
+        let from = need
+            .page
+            .saturating_sub(kcore::pager::GRANT_KEY)
+            .saturating_mul(4096);
+        let to = from.saturating_add(u64::from(need.pages).saturating_mul(4096));
+        return pager_wait_grant_as(need.vmo, (from, to), (in_call, stops), true);
+    }
+    pager_wait_content_as(need, in_call, stops)
+}
+
+/// The wait for a page's contents of [`pager_wait_page_as`]. A frame of its own (KT13).
+#[inline(never)]
+fn pager_wait_content_as(
+    need: kcore::aspace::PagerNeed,
+    in_call: bool,
+    stops: bool,
+) -> Result<(), Status> {
     let Some(mut env) = KernelEnv::new() else {
         return Err(Status::BadState);
     };
@@ -347,15 +405,12 @@ pub(super) fn pager_wait_page(need: kcore::aspace::PagerNeed, in_call: bool) -> 
     }
     let aspace = own_pid().and_then(proc_space);
     loop {
-        thread::wait_prepared(
-            || {
-                node.result_word() != 0
-                    || aspace.as_ref().is_some_and(|a| a.ending() & 1 != 0)
-                    || (in_call && thread::interrupt_pending_own())
-            },
-            || thread::Registered::Yes,
-            u64::MAX,
-        );
+        let ready = || {
+            node.result_word() != 0
+                || aspace.as_ref().is_some_and(|a| a.ending() & 1 != 0)
+                || (in_call && thread::interrupt_pending_own())
+        };
+        sleep_until(&ready, stops);
         // (a return with nothing of these (a stop for a suspended thread, which `wait_prepared` rests after) sleeps again: nothing is polled)
         if node.result_word() != 0
             || super::lifecycle::killed_now().is_some()
@@ -365,6 +420,116 @@ pub(super) fn pager_wait_page(need: kcore::aspace::PagerNeed, in_call: bool) -> 
         }
     }
     pager_wait_leave(&env, obj, &node, in_call)
+}
+
+/// A stream write begins (`begin`) or ends asking its pager for leave (`ksys::pager::ask_count`; T394, the pull rule). Best effort, holds no lock of its own, waits for nothing. A frame of its own (KT13).
+#[inline(never)]
+pub(super) fn pager_ask(vmo: kcore::aspace::VmoRef, begin: bool) -> bool {
+    let Some(mut env) = KernelEnv::new() else {
+        return false;
+    };
+    let mut mem = crate::vmofam::Session::local();
+    let r = ksys::pager::ask_count(&mut env, &mut mem, vmo, begin);
+    mem.end();
+    r
+}
+
+/// Wait for the pager of file VMO `vmo` to allow growth over bytes `[from, to)` (STR2): the caller's stream write is past the file's limit. A node on this stack is linked into the pager's index,
+/// under the key `GRANT_KEY + page` so that it is never a wait for a page, in the same hold of the pager's `OBJ` as the look at the limit (P7); the request (`GRANT`, once per key, for the whole
+/// range) is flushed, and the thread sleeps with no lock until a `pager_grant` covers the page at `from`, `pager_fail_grant` ends it with a status, the pager dies (PEER_CLOSED) or its
+/// VMO goes (BAD_HANDLE), or it is killed or interrupted (INTERRUPTED). `Ok` when the limit moved (the caller looks again; a kill also ends it `Ok`). **No deadline**. Since STR26 the caller holds nothing (it let go of the append hold and the seek hold before it came), so a suspension stops it here as anywhere. The wait holds no lock. A frame of its own (KT13).
+#[inline(never)]
+pub(super) fn pager_wait_grant(
+    vmo: kcore::aspace::VmoRef,
+    (from, to): (u64, u64),
+) -> Result<(), Status> {
+    pager_wait_grant_as(vmo, (from, to), (true, true), false)
+}
+
+/// [`pager_wait_grant`] for a caller that may be a **fault** or a copy (STR4): `in_call` says an interrupt ends the wait INTERRUPTED (a fault's wait is ended by a kill only), `stops` that a suspension of the
+/// thread stops it in the wait (false for a thread that holds a hold, which no caller does for a grant since STR26). `fault` goes in the request's fifth word (STR26, item 5): 1 when a fault or a kernel copy into a mapped page
+/// made the wait, 0 when a stream write did. A frame of its own (KT13).
+#[inline(never)]
+pub(super) fn pager_wait_grant_as(
+    vmo: kcore::aspace::VmoRef,
+    (from, to): (u64, u64),
+    (in_call, stops): (bool, bool),
+    fault: bool,
+) -> Result<(), Status> {
+    let Some(mut env) = KernelEnv::new() else {
+        return Err(Status::BadState);
+    };
+    let mut mem = crate::vmofam::Session::local();
+    let Some((pager, obj)) = ksys::pager::grant_object(&mut mem, vmo) else {
+        return Err(Status::PeerClosed);
+    };
+    let page = from / 4096;
+    let pages = u32::try_from(to.saturating_sub(from).div_ceil(4096).max(1)).unwrap_or(u32::MAX);
+    let need = kcore::aspace::PagerNeed {
+        pager,
+        vmo,
+        page,
+        pages,
+    };
+    // (the priority before the link: the scheduler's lock is not taken under the pager's)
+    let wprio = thread::effective_priority_of(thread::current()).unwrap_or(0);
+    let mut node = WaitNode::with_prio(
+        thread::current(),
+        vmo,
+        kcore::pager::GRANT_KEY.saturating_add(page),
+        wprio,
+    );
+    node.set_run(pages);
+    node.set_fault(fault);
+    match ksys::pager::grant_wait_begin(&env, &mut mem, &node, need, obj) {
+        ksys::pager::Begin::Linked => {}
+        ksys::pager::Begin::Present => return Ok(()),
+        ksys::pager::Begin::Failed(s) => return Err(s),
+        ksys::pager::Begin::Closed => return Err(Status::BadState),
+    }
+    // (the request goes on the channel before the thread sleeps: its reader must see it)
+    ksys::pager::pager_flush_as(
+        &mut env,
+        &mut mem,
+        obj,
+        ksys::pager::Finder::Waiter {
+            prio: wprio,
+            in_call,
+        },
+    );
+    mem.end();
+    sleep_for_grant(&node, in_call, stops);
+    pager_wait_leave(&env, obj, &node, in_call)
+}
+
+/// Sleep until the node has a result, the process is ending, or (`in_call`) the thread is interrupted, or it is killed (`pager_wait_grant_as`); with no stop point unless `stops`. A frame of its own (KT13).
+#[inline(never)]
+fn sleep_for_grant(node: &WaitNode, in_call: bool, stops: bool) {
+    let aspace = own_pid().and_then(proc_space);
+    loop {
+        let ready = || {
+            node.result_word() != 0
+                || aspace.as_ref().is_some_and(|a| a.ending() & 1 != 0)
+                || (in_call && thread::interrupt_pending_own())
+        };
+        sleep_until(&ready, stops);
+        if node.result_word() != 0
+            || super::lifecycle::killed_now().is_some()
+            || (in_call && super::lifecycle::interrupted_now())
+        {
+            break;
+        }
+    }
+}
+
+/// Sleep until `ready` (prepare-first), with a stop point for a suspension of the thread or without one (`pager_wait_page_as`). A frame of its own (KT13).
+#[inline(never)]
+fn sleep_until(ready: &dyn Fn() -> bool, stops: bool) {
+    if stops {
+        thread::wait_prepared(ready, || thread::Registered::Yes, u64::MAX);
+    } else {
+        thread::wait_unstopping(ready, || thread::Registered::Yes, u64::MAX);
+    }
 }
 
 /// The memory worker's unit `SWAP_STARVED` (AVR6): a read of a page out on swap found no frame and nothing in flight, in a flush that was no waiter's (a swap pager's

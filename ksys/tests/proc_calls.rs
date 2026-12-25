@@ -4838,7 +4838,16 @@ fn a_stranger_maps_a_pagers_vmo_and_the_pager_decommits_under_it() {
     w.procs.get_mut(&2).unwrap().job = reader;
     let pv = w
         .vmos
-        .create_pager_in(&mut w.jobs, 4, owner, (7, None), 0xabc, w.vmos.host_uids(1));
+        .create_pager_file_in(
+            &mut w.jobs,
+            owner,
+            (7, None),
+            0xabc,
+            (4 * 4096, 1),
+            w.vmos.host_uids(1),
+            0,
+        )
+        .unwrap();
     let v = {
         let p = w.procs.get(&1).unwrap();
         ipc::vmo_object_create_in(
@@ -4857,7 +4866,10 @@ fn a_stranger_maps_a_pagers_vmo_and_the_pager_decommits_under_it() {
         Status::BadState,
         "a RESERVE VMO is still held to V1"
     );
-    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 4 * 4096, R]);
+    w.ok(
+        nr::PROCESS_MAP,
+        [ph, v, VA, 0, 4 * 4096, R | abi::map_flags::MAY_WAIT],
+    );
     // the pager supplies two pages; the stranger reads one
     let other = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let src = w
@@ -4902,7 +4914,10 @@ fn a_stranger_maps_a_pagers_vmo_and_the_pager_decommits_under_it() {
     assert_eq!(used(&w, reader), reader_pages);
     // the same through `process_clone_region` SHARE: a region of process 1 (also a stranger to the VMO's job) cloned into process 2
     w.ok(nr::PROCESS_UNMAP, [ph, VA, 0, 0, 0, 0]);
-    w.ok(nr::PROCESS_MAP, [ph1, v, VA, 0, 4 * 4096, R]);
+    w.ok(
+        nr::PROCESS_MAP,
+        [ph1, v, VA, 0, 4 * 4096, R | abi::map_flags::MAY_WAIT],
+    );
     w.ok(
         nr::PROCESS_CLONE_REGION,
         [ph1, ph, VA, abi::clone_mode::SHARE, 0, 0],
@@ -5264,7 +5279,7 @@ fn a_vmo_with_children_may_grow_and_may_not_shrink() {
             .get(abi::Handle(child))
             .unwrap();
         match w.objs.with_obj(e.obj, |o| match o {
-            ipc::KObj::Vmo(i) => Some(*i),
+            ipc::KObj::Vmo(i, _) => Some(*i),
             _ => None,
         }) {
             Some(Some(i)) => i,
@@ -5312,19 +5327,26 @@ fn a_vmo_with_children_may_grow_and_may_not_shrink() {
     assert_eq!(byte(&mut w, 2, VA + 3 * 4096), 8);
 }
 
-/// T317 (OD248, V4): a resizable pager's VMO is shrunk by its holder under a stranger's mapping (the exemption covers a shrink now); the stranger's touch
-/// past the new end is a fault, a touch of a page inside is served as before, and an ordinary resizable VMO is still held to V4.
+/// V4 for a resize (T317; STR22): a pager's VMO is a file VMO and cannot be resized at all (`vmo_set_size` is ACCESS_DENIED, with RESIZE or not: no OD248 exemption is left),
+/// and an ordinary resizable VMO is held to V4 by a stranger's mapping.
 #[test]
-fn a_pagers_vmo_is_shrunk_under_a_strangers_mapping_but_an_ordinary_one_is_not() {
-    use kcore::aspace::{Access, FaultError};
+fn a_pagers_vmo_cannot_be_resized_and_an_ordinary_one_is_held_to_v4() {
     let (mut w, ph) = world();
     let reader = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let owner = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     w.procs.get_mut(&2).unwrap().job = reader;
     let pv = w
         .vmos
-        .create_pager_in(&mut w.jobs, 4, owner, (7, None), 0xabc, w.vmos.host_uids(1));
-    w.vmos.set_resizable(pv.id);
+        .create_pager_file_in(
+            &mut w.jobs,
+            owner,
+            (7, None),
+            0xabc,
+            (4 * 4096, 1),
+            w.vmos.host_uids(1),
+            0,
+        )
+        .unwrap();
     let v = {
         let p = w.procs.get(&1).unwrap();
         ipc::vmo_object_create_in(
@@ -5336,36 +5358,19 @@ fn a_pagers_vmo_is_shrunk_under_a_strangers_mapping_but_an_ordinary_one_is_not()
         .unwrap()
         .0
     };
-    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 4 * 4096, R]);
-    let src = w
-        .vmos
-        .create_in(&mut w.jobs, 4, owner, w.vmos.host_uids(1))
-        .unwrap();
-    w.vmos
-        .write(&mut w.mm, &mut w.jobs, src.id, 0, &[0x5a; 4 * 4096])
-        .unwrap();
-    w.vmos
-        .supply(&mut w.mm, &mut w.jobs, pv.id, 0, 4, src.id, 0)
-        .unwrap();
-    assert_eq!(byte(&mut w, 2, VA + 3 * 4096), 0x5a);
-    // the shrink to two pages is not refused for the stranger's mapping, and gives the job its pages back
-    w.ok(nr::VMO_SET_SIZE, [v, 2 * 4096, 0, 0, 0, 0]);
-    assert_eq!(w.vmos.pages(pv.id), Some(2));
-    // (the source's 4 pages stay charged to it whole: OD192; the pager's VMO holds the two pages inside)
-    assert_eq!(w.jobs.usage(owner).unwrap().get(Resource::Pages), 4 + 2);
-    let t = w.procs.get(&2).unwrap();
-    let r = t.aspace.held_mut().handle_fault(
-        &mut w.mm,
-        &mut w.vmos,
-        &mut w.jobs,
-        VA + 3 * 4096,
-        Access::Read,
+    w.ok(
+        nr::PROCESS_MAP,
+        [ph, v, VA, 0, 4 * 4096, R | abi::map_flags::MAY_WAIT],
     );
-    assert!(
-        r.is_err() && !matches!(r, Err(FaultError::NeedPager(_))),
-        "a touch past the new end is a fault, not a request: {r:?}"
-    );
-    assert_eq!(byte(&mut w, 2, VA), 0x5a, "a page inside still reads");
+    let pages = w.vmos.pages(pv.id);
+    for size in [2 * 4096, 8 * 4096, abi::user::TOP] {
+        assert_eq!(
+            w.err(nr::VMO_SET_SIZE, [v, size, 0, 0, 0, 0]),
+            Status::AccessDenied,
+            "a pager's VMO is never resized, under a stranger's mapping or not"
+        );
+    }
+    assert_eq!(w.vmos.pages(pv.id), pages, "its size did not move");
     // a resizable RESERVE VMO of another job's, mapped by the stranger, is still refused
     let (rv, rid) = w.vmo_and_id_with(4, owner, true);
     w.vmos.set_resizable(rid);

@@ -716,11 +716,11 @@ const SESSION_SCRIPTS: &[(&str, &str, &str)] = &[
         "print $env.USER $env.UID\ncat notes.txt\nr = run { \"out\": \"capture\" } cat /homes/alice/secret.txt\nprint $r.status $r.out\nset r = run { \"out\": \"capture\" } cat /home/secret.txt\nprint $r.status\nps\n",
     ),
     // alice's quota (32 MiB, 16 processes: `bootfs/etc/profiles/alice.json`) bounds her programs and nothing else does (QDEF1): a bomb of processes and of
-    // threads, a hog of memory and one of queued data are each refused at the quota, the same the second time, and a pipe works afterwards
+    // threads, a hog of memory and one of queued data are each refused at the quota, the same the second time, and a pipe works afterwards; a program that opens `/proc` files without closing them meets its own account's limit on `procd` (STR12: 1 MiB of renderings, a page each) and is refused with the disk-quota message
     (
         "quota",
         "alice",
-        "r = run { \"out\": \"capture\" } bomb\nprint $r.status $r.out\nset r = run { \"out\": \"capture\" } hog\nprint $r.status $r.out\nset r = run { \"out\": \"capture\" } hog\nprint $r.status $r.out\nprint survived\nset r = run { \"out\": \"capture\" } ipchog\nprint $r.status $r.out\ncat secret.txt | cat\nset r = run { \"out\": \"capture\" } ipchog\nprint $r.status $r.out\ncat secret.txt | cat\n",
+        "r = run { \"out\": \"capture\" } bomb\nprint $r.status $r.out\nset r = run { \"out\": \"capture\" } hog\nprint $r.status $r.out\nset r = run { \"out\": \"capture\" } hog\nprint $r.status $r.out\nprint survived\nset r = run { \"out\": \"capture\" } ipchog\nprint $r.status $r.out\ncat secret.txt | cat\nset r = run { \"out\": \"capture\" } ipchog\nprint $r.status $r.out\ncat secret.txt | cat\nset r = run { \"out\": \"capture\" } lua -e \"local t={} for i=1,400 do local f,e=io.open('/proc/cpuinfo') if not f then print('procfd: refused at '..i..' '..e) break end t[i]=f end\"\nprint $r.status $r.out\ncat secret.txt | cat\n",
     ),
 ];
 

@@ -1214,3 +1214,413 @@ fn a_loggers_walk_names_the_spaces_that_lost_a_translation() {
     vmos.release(&mut mm, &mut jobs, c.id).unwrap();
     vmos.release(&mut mm, &mut jobs, src.id).unwrap();
 }
+
+/// (A REPLACE through a view, with its refusal when the view's close came first, is `region_ops_model`'s `a_replace_through_a_view_counts_its_region_and_is_refused_when_the_views_close_came_first`; a clone's region is a viewed mapping like any other here; a region's front cut, the `maps_shift`, is the unmap of a prefix, which the random unmaps make.)
+/// STR7: a file's counts of the holders outside its maker (`outside`, `exec_out`, `write_out`) against a recount from the things that hold it (the views and streams a list keeps, the regions
+/// `regions_info` shows, the PRIVATE children made from a view), after random views, maps, splits (unmap and protect of part of a region), merges, children and closes; and the note the last
+/// close leaves: one per change of the count to 0, none otherwise, and none once the maker is gone.
+///
+/// **STR15: the claim, the maker's death and the re-claim are steps too**, checked against a reference that keeps the maker, the note's bit and the level (the flags of the maker's object, settled as
+/// the kernel settles them). A claim succeeds exactly when the reference has no maker (the VMO has a content size from the start); `file_server` is the reference's maker after every step; a file
+/// never has two notes queued, whatever the sequence of deaths and claims (half the seeds leave the notes queued until a step drains them, so a note outlives its maker); and after the notes are
+/// drained the level of the current maker is up exactly when the count is 0. (A claim **through a view** is not a step: `ksys::stream::claim` refuses an object with VIEW (BAD_STATE; no call reaches it, since
+/// `create_maker_in` refuses a view with ACCESS_DENIED first, `ksys/tests/create_calls.rs`), tested there on the host with `after_the_makers_death_only_a_non_view_object_can_claim_the_file`.) Negative control `fault-holders-unclaim-clears-pending` (an unclaim that clears the note's bit) must fail it with two notes for one file.
+#[test]
+fn a_files_outside_counts_equal_a_recount_of_its_holders() {
+    use kcore::aspace::Hold;
+    use kcore::object::ObjId;
+    for seed in 1..=40u64 {
+        let mut rng = Rng::new(0x57_0007 + seed);
+        let mut mm = Mm {
+            db: FrameDb::new(4000, 500),
+            mem: FakeMem::default(),
+        };
+        let mut vmos = Vmos::new();
+        let mut jobs = Jobs::new();
+        let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+        let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+        const WIN: u64 = 24;
+        const VPAGES: u64 = 8;
+        vmos.reserve_one().unwrap();
+        let file = vmos
+            .create_in(&mut jobs, VPAGES, job, vmos.host_uids(1))
+            .unwrap();
+        // (STR18: every VMO has a content size from its creation; the file's record is made by the first thing that needs it: here the model's own, with no node)
+        assert_eq!(vmos.file_content(file.id).map(|c| c.0), Some(VPAGES * PAGE));
+        assert_eq!(vmos.file_rec_ensure(file.id, &mut 1), Ok(true));
+        assert_eq!(
+            vmos.file_rec_ensure(file.id, &mut 1),
+            Ok(false),
+            "made once"
+        );
+        // (the reference: the file's maker, the level of its object's flags, and whether a note is queued)
+        let mut maker: Option<ObjId> = None;
+        let mut next_obj = 7u64;
+        let mut flags = 0u8;
+        let mut ref_pending = false;
+        // (half the seeds drain the notes at every step, as the worker does after a section; the others only when a step says so, so that a note outlives its maker)
+        let lazy = seed % 2 == 0;
+        // (views and streams: what each was counted with)
+        let mut holds: Vec<Hold> = Vec::new();
+        let mut children: Vec<(u64, bool)> = Vec::new();
+        // (T390: VMOs the file does not count: copies not made from a view, their SNAPSHOTs, and PRIVATE grandchildren of counted copies)
+        let mut plain: Vec<u64> = Vec::new();
+        // (counted copies whose handle was released while a descendant (a PRIVATE grandchild, a SNAPSHOT's node) keeps them alive: they hold the file until their last reference goes)
+        let mut zombies: Vec<(u64, bool)> = Vec::new();
+        for step in 0..400 {
+            let ctx = format!("seed {seed} step {step}");
+            let before = vmos.file_outside(file.id).unwrap();
+            let s = rng.below(WIN);
+            let n = 1 + rng.below((WIN - s).min(6));
+            let arm = rng.below(18);
+            match arm {
+                0 if holds.len() < 12 => {
+                    let h = Hold {
+                        exec: rng.chance(30),
+                        write: rng.chance(50),
+                    };
+                    assert!(vmos.file_out_add(file.id, h), "{ctx}");
+                    holds.push(h);
+                }
+                1 | 2 if !holds.is_empty() => {
+                    let h = holds.swap_remove(rng.below(holds.len() as u64) as usize);
+                    vmos.file_out_drop(file.id, h);
+                }
+                3 | 4 => {
+                    // a mapping, from a view or not
+                    let exec = rng.chance(25);
+                    let perms = Perms {
+                        user: true,
+                        read: true,
+                        write: !exec && rng.chance(50),
+                        exec,
+                    };
+                    let vp = rng.below(VPAGES - n.min(VPAGES) + 1);
+                    let free = (s..s + n).all(|p| {
+                        a.regions_info().iter().all(|r| {
+                            p < (r.start - BASE) / PAGE || p >= (r.start - BASE) / PAGE + r.pages
+                        })
+                    });
+                    if n <= VPAGES && free {
+                        let vr = vmos.vr(file.id);
+                        a.map_region_max(&mut vmos, BASE + s * PAGE, n, vr, vp, perms, perms)
+                            .unwrap();
+                        if rng.chance(70) {
+                            assert!(a.set_viewed(&mut vmos, BASE + s * PAGE), "{ctx}");
+                        }
+                        a.merge_near(
+                            &mut mm,
+                            &mut vmos,
+                            &mut jobs,
+                            BASE + s * PAGE,
+                            BASE + (s + n) * PAGE,
+                        );
+                    }
+                }
+                5 => {
+                    a.unmap_range(&mut mm, &mut vmos, &mut jobs, BASE + s * PAGE, n * PAGE)
+                        .unwrap();
+                }
+                6 => {
+                    let want = Perms {
+                        user: true,
+                        read: true,
+                        write: rng.chance(50),
+                        exec: false,
+                    };
+                    let _ = a.protect_range(
+                        &mut mm,
+                        &mut vmos,
+                        &mut jobs,
+                        BASE + s * PAGE,
+                        n * PAGE,
+                        want,
+                    );
+                }
+                7 if children.len() < 6 && vmos.reserve_n(2).is_ok() => {
+                    if let Ok(c) = vmos.child_prepare(
+                        &mut jobs,
+                        file.id,
+                        0,
+                        VPAGES,
+                        job,
+                        ChildMode::Private,
+                        vmos.host_uids(1),
+                    ) {
+                        vmos.child_attach(&mut jobs, c.id, file.id, 0, VPAGES, ChildMode::Private);
+                        // (a child made from a view is counted; a child made from the maker's own object is not)
+                        if rng.chance(70) {
+                            // (counted with the EXECUTE its handle was made with: it can run the file's bytes)
+                            let exec = rng.chance(40);
+                            assert!(vmos.child_outside(c.id, file.id, exec), "{ctx}");
+                            assert!(!vmos.child_outside(c.id, file.id, exec), "{ctx}: once");
+                            children.push((c.id, exec));
+                        } else if plain.len() < 6 {
+                            plain.push(c.id);
+                        } else {
+                            vmos.release(&mut mm, &mut jobs, c.id).unwrap();
+                        }
+                    }
+                }
+                // (T390: a SNAPSHOT of a copy counted in the file: the child shows the file's pages through the node put over the copy, so it is counted in the same file with the
+                // same EXECUTE bit, in the attach, and it outlives the copy or is outlived by it; a merge of the node counts nothing. The kernel's fork does this to every private
+                // mapping of a view)
+                13 if !children.is_empty() && children.len() < 10 && vmos.reserve_n(2).is_ok() => {
+                    let (src, exec) = children[rng.below(children.len() as u64) as usize];
+                    if let Ok(c) = vmos.child_prepare(
+                        &mut jobs,
+                        src,
+                        0,
+                        VPAGES,
+                        job,
+                        ChildMode::Snapshot,
+                        vmos.host_uids(2),
+                    ) {
+                        vmos.child_stage(&mut mm, &mut jobs, (c.id, src), (0, VPAGES));
+                        vmos.child_settle(&mut mm, &mut jobs, (c.id, src), (0, VPAGES));
+                        vmos.child_attach(&mut jobs, c.id, src, 0, VPAGES, ChildMode::Snapshot);
+                        vmos.snapshot_fence(src, c.id);
+                        let (sr, cr) = (vmos.vr(src), vmos.vr(c.id));
+                        vmos.snapshot_unfence(&mut mm, &mut jobs, sr, cr);
+                        children.push((c.id, exec));
+                    }
+                }
+                // (a SNAPSHOT of a copy the file does not count is not counted: nothing is made of what the source's own count was not)
+                14 if !plain.is_empty() && plain.len() < 8 && vmos.reserve_n(2).is_ok() => {
+                    let src = plain[rng.below(plain.len() as u64) as usize];
+                    if let Ok(c) = vmos.child_prepare(
+                        &mut jobs,
+                        src,
+                        0,
+                        VPAGES,
+                        job,
+                        ChildMode::Snapshot,
+                        vmos.host_uids(2),
+                    ) {
+                        vmos.child_stage(&mut mm, &mut jobs, (c.id, src), (0, VPAGES));
+                        vmos.child_settle(&mut mm, &mut jobs, (c.id, src), (0, VPAGES));
+                        vmos.child_attach(&mut jobs, c.id, src, 0, VPAGES, ChildMode::Snapshot);
+                        vmos.snapshot_fence(src, c.id);
+                        let (sr, cr) = (vmos.vr(src), vmos.vr(c.id));
+                        vmos.snapshot_unfence(&mut mm, &mut jobs, sr, cr);
+                        plain.push(c.id);
+                    }
+                }
+                // (a write to a copy or a snapshot: a page of its own, so that the next SNAPSHOT takes the shallow plan or makes a hidden node, and a release merges one)
+                15 if !children.is_empty() || !plain.is_empty() => {
+                    let all = children.len() + plain.len();
+                    let i = rng.below(all as u64) as usize;
+                    let id = children
+                        .get(i)
+                        .map_or_else(|| plain[i - children.len()], |c| c.0);
+                    let _ = vmos.write(
+                        &mut mm,
+                        &mut jobs,
+                        id,
+                        rng.below(VPAGES) * PAGE,
+                        &[step as u8],
+                    );
+                }
+                // (a PRIVATE grandchild of a counted copy or snapshot: it keeps its parent alive and is not counted itself)
+                16 if !children.is_empty() && plain.len() < 8 && vmos.reserve_n(2).is_ok() => {
+                    let (src, _) = children[rng.below(children.len() as u64) as usize];
+                    if let Ok(c) = vmos.child_prepare(
+                        &mut jobs,
+                        src,
+                        0,
+                        VPAGES,
+                        job,
+                        ChildMode::Private,
+                        vmos.host_uids(1),
+                    ) {
+                        vmos.child_attach(&mut jobs, c.id, src, 0, VPAGES, ChildMode::Private);
+                        plain.push(c.id);
+                    }
+                }
+                17 if !plain.is_empty() => {
+                    let c = plain.swap_remove(rng.below(plain.len() as u64) as usize);
+                    vmos.release(&mut mm, &mut jobs, c).unwrap();
+                    while vmos.drain_dying(&mut mm, &mut jobs, 16) {}
+                }
+                8 if !children.is_empty() => {
+                    let (c, x) = children.swap_remove(rng.below(children.len() as u64) as usize);
+                    vmos.release(&mut mm, &mut jobs, c).unwrap();
+                    zombies.push((c, x));
+                    while vmos.drain_dying(&mut mm, &mut jobs, 16) {}
+                }
+                9 | 10 if step > 20 => {
+                    // a claim by a new object (twice in a row, as 10 does after 9, is refused): it succeeds exactly when the reference has no maker, and answers the count its own section read
+                    next_obj += 1;
+                    let obj = ObjId::from_words([next_obj, 0]).unwrap();
+                    let r = vmos.file_claim(file.id, obj, &mut 1);
+                    if maker.is_none() {
+                        assert_eq!(
+                            r,
+                            Ok(Some(before)),
+                            "{ctx}: a claim of a file with no maker"
+                        );
+                        maker = Some(obj);
+                        // (a claim settles from the count it read: the claimer's own, no note)
+                        flags = 0;
+                        kcore::holders::claim(&mut flags, before);
+                    } else {
+                        assert_eq!(r, Ok(None), "{ctx}: a second claim");
+                    }
+                }
+                11 if step > 20 => {
+                    // the maker's object is destroyed: the file has none, a note already queued stays
+                    if let Some(m) = maker.take() {
+                        vmos.file_unclaim(file.id, Some(m));
+                    }
+                }
+                12 if step > 20 => {
+                    // everything outside lets go (the count reaches 0 with a maker, and often)
+                    for h in holds.drain(..) {
+                        vmos.file_out_drop(file.id, h);
+                    }
+                    a.unmap_range(&mut mm, &mut vmos, &mut jobs, BASE, WIN * PAGE)
+                        .unwrap();
+                    for (c, x) in children.drain(..) {
+                        vmos.release(&mut mm, &mut jobs, c).unwrap();
+                        zombies.push((c, x));
+                    }
+                    for c in plain.drain(..) {
+                        vmos.release(&mut mm, &mut jobs, c).unwrap();
+                    }
+                    while vmos.drain_dying(&mut mm, &mut jobs, 16) {}
+                }
+                _ => {}
+            }
+            let regions: Vec<_> = a
+                .regions_info()
+                .into_iter()
+                .filter(|r| r.viewed && r.vmo.id == file.id)
+                .collect();
+            let (mut out, mut ex, mut wr) = (0u32, 0u32, 0u32);
+            for h in &holds {
+                out += 1;
+                ex += u32::from(h.exec);
+                wr += u32::from(h.write);
+            }
+            for r in &regions {
+                out += 1;
+                ex += u32::from(r.perms.exec);
+                wr += u32::from(r.perms.write);
+            }
+            for (_, exec) in &children {
+                out += 1;
+                ex += u32::from(*exec);
+            }
+            zombies.retain(|(c, _)| vmos.job_of(*c).is_some());
+            for (_, exec) in &zombies {
+                out += 1;
+                ex += u32::from(*exec);
+            }
+            assert_eq!(
+                vmos.file_counts(file.id),
+                Some((out, ex, wr)),
+                "{ctx}: the counts against a recount of the holders"
+            );
+            // (a hold's end never allocates: the notes queued never exceed the room made with the file's record)
+            let (queued, room) = vmos.file_notes_room();
+            assert!(
+                queued <= room,
+                "{ctx}: {queued} notes queued, room for {room}"
+            );
+            // (an add that raises the count from 0 settles the maker's level, as `file_create` does)
+            if before == 0 && out > 0 && maker.is_some() {
+                kcore::holders::settle(&mut flags, || Some(out), false);
+            }
+            // (the note: one when the count fell to 0 under a maker and none is queued)
+            let posted = out < before && out == 0 && maker.is_some() && !ref_pending;
+            ref_pending |= posted;
+            assert_eq!(
+                vmos.file_notes_queued(file.id),
+                usize::from(ref_pending),
+                "{ctx}: at most one note for a file, and one exactly when the reference says"
+            );
+            assert_eq!(vmos.file_server(file.id), maker, "{ctx}: the file's maker");
+            if !lazy || rng.below(13) < 3 {
+                let mut notes = 0;
+                while let Some((v, o)) = vmos.take_holders() {
+                    assert_eq!(
+                        (v.id, Some(o)),
+                        (file.id, maker),
+                        "{ctx}: the current maker"
+                    );
+                    notes += 1;
+                    kcore::holders::settle(&mut flags, || Some(out), true);
+                }
+                // (a note queued under a maker that died serves the next one; with none it is passed over)
+                assert_eq!(notes, usize::from(ref_pending && maker.is_some()), "{ctx}");
+                if !lazy && maker.is_some() && before > 0 && out == 0 {
+                    assert_eq!(
+                        notes, 1,
+                        "{ctx}: the close that ended the last holder leaves one note"
+                    );
+                }
+                ref_pending = false;
+                assert_eq!(vmos.file_notes_queued(file.id), 0, "{ctx}");
+                if maker.is_some() {
+                    assert_eq!(
+                        flags & kcore::ipc::vmo_obj::NO_HOLDERS != 0,
+                        out == 0,
+                        "{ctx}: after the notes, the level is up exactly when nothing outside holds the file"
+                    );
+                }
+            }
+        }
+        for h in holds.drain(..) {
+            vmos.file_out_drop(file.id, h);
+        }
+        a.unmap_range(&mut mm, &mut vmos, &mut jobs, BASE, WIN * PAGE)
+            .unwrap();
+        if let Some(m) = maker {
+            vmos.file_unclaim(file.id, Some(m));
+        }
+        // (T390: in a third of the seeds the file's own handle goes first, while its copies and their snapshots live on; each release then leaves the counts equal to a recount of
+        // what is left, in the order the list has, and the file goes with the last of them)
+        let file_first = seed % 3 == 0;
+        if file_first {
+            vmos.release(&mut mm, &mut jobs, file.id).unwrap();
+            while vmos.drain_dying(&mut mm, &mut jobs, 16) {}
+        }
+        for c in plain.drain(..) {
+            vmos.release(&mut mm, &mut jobs, c).unwrap();
+        }
+        zombies.retain(|(z, _)| vmos.job_of(*z).is_some());
+        while let Some((c, x)) = children.pop() {
+            vmos.release(&mut mm, &mut jobs, c).unwrap();
+            zombies.push((c, x));
+            while vmos.drain_dying(&mut mm, &mut jobs, 16) {}
+            zombies.retain(|(z, _)| vmos.job_of(*z).is_some());
+            if file_first && (!children.is_empty() || !zombies.is_empty()) {
+                let (ex, n) = children
+                    .iter()
+                    .chain(zombies.iter())
+                    .fold((0, 0), |(e, n), (_, x)| (e + u32::from(*x), n + 1));
+                assert_eq!(
+                    vmos.file_counts(file.id),
+                    Some((n, ex, 0)),
+                    "seed {seed}: the file lives on for its copies, counted as they are"
+                );
+            }
+        }
+        if file_first {
+            assert_eq!(
+                vmos.file_counts(file.id),
+                None,
+                "seed {seed}: the file went with its last copy"
+            );
+        } else {
+            assert_eq!(
+                vmos.file_counts(file.id),
+                Some((0, 0, 0)),
+                "seed {seed}: all given back"
+            );
+            assert!(vmos.take_holders().is_none());
+            vmos.release(&mut mm, &mut jobs, file.id).unwrap();
+        }
+        while vmos.drain_dying(&mut mm, &mut jobs, 16) {}
+    }
+}

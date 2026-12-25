@@ -2,6 +2,7 @@
 //! exit code, and keep running. The behaviour is chosen by the start argument in `a0`.
 #![no_std]
 #![no_main]
+extern crate alloc;
 
 use core::arch::asm;
 #[path = "../storm_pattern.rs"]
@@ -63,9 +64,119 @@ pub fn app_main() -> i32 {
                 if r.a2 == 1 {
                     vmo = got[0];
                 }
-                let w = rt::sys::vmo_write(vmo, 0, byte.as_ptr(), 1);
+                // (STR6: `S` writes 68 KiB (a chunk and a page) through the stream and answers the status, then the count it moved as eight bytes)
+                if byte[0] == b'S' {
+                    let w = rt::sys::stream_xfer(
+                        vmo,
+                        true,
+                        core::ptr::addr_of_mut!(WD_BUF) as *mut u8,
+                        69632,
+                        0,
+                    );
+                    let answer = w.status.to_le_bytes();
+                    rt::sys::channel_write(rt::BOOTSTRAP, answer.as_ptr(), 4, core::ptr::null(), 0);
+                    let count = (w.a1 as u64).to_le_bytes();
+                    rt::sys::channel_write(rt::BOOTSTRAP, count.as_ptr(), 8, core::ptr::null(), 0);
+                    continue;
+                }
+                // (STR25: `q` is `s` that answers the status and then `a2`, the one bit of the refusal, as eight bytes)
+                if byte[0] == b'q' {
+                    let w = rt::sys::stream_xfer(vmo, true, b"w".as_ptr() as *mut u8, 1, 0);
+                    let answer = w.status.to_le_bytes();
+                    rt::sys::channel_write(rt::BOOTSTRAP, answer.as_ptr(), 4, core::ptr::null(), 0);
+                    let a2 = (w.a2 as u64).to_le_bytes();
+                    rt::sys::channel_write(rt::BOOTSTRAP, a2.as_ptr(), 8, core::ptr::null(), 0);
+                    continue;
+                }
+                // (STR1: a message whose byte is `s` is written to the handle as a stream, with `stream_writev`, at offset 0)
+                let w = if byte[0] == b's' {
+                    rt::sys::stream_xfer(vmo, true, byte.as_ptr() as *mut u8, 1, 0)
+                } else {
+                    rt::sys::vmo_write(vmo, 0, byte.as_ptr(), 1)
+                };
                 let answer = w.status.to_le_bytes();
                 rt::sys::channel_write(rt::BOOTSTRAP, answer.as_ptr(), 4, core::ptr::null(), 0);
+            }
+        }
+        89 => {
+            // T394: a writer of one call. It says it is ready; the message `B` and eight bytes (a length) carries one handle, a file's stream; it writes the length from a buffer of its own heap to offset 0 of the
+            // stream in one call: the call asks the server for leave and waits for the grant (the server may be stopped), so a kill finds it there.
+            rt::sys::channel_write(rt::BOOTSTRAP, b"r".as_ptr(), 1, core::ptr::null(), 0);
+            rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::READABLE, u64::MAX);
+            let (mut msg, mut got) = ([0u8; 9], [0u64; 1]);
+            let r = rt::sys::channel_read(rt::BOOTSTRAP, msg.as_mut_ptr(), 9, got.as_mut_ptr(), 1);
+            if r.status != 0 || r.a2 != 1 || msg[0] != b'B' {
+                return -1;
+            }
+            let n = u64::from_le_bytes(msg[1..9].try_into().unwrap_or([0; 8])) as usize;
+            let buf = alloc::vec![0x5au8; n];
+            let r = rt::sys::stream_xfer(got[0], true, buf.as_ptr() as *mut u8, n, 0);
+            return r.status;
+        }
+        88 => {
+            // STR10: a writer of a file that a file server serves, in a job with a limit of its own: it says it is ready; the first message (`F`) carries the file's connection and its stream, which it
+            // keeps as an `Fs`; each `W` and eight bytes (little-endian) is a length, written from offset 0 in pieces of 64 KiB with the file library's `write_all` (which asks the server to
+            // make room when the job's limit or the server's budget refuses a piece), and the answer is the status of the write, as four bytes, then the milliseconds it took, as eight, then `rt::fs::room_stats` (four words)
+            rt::sys::channel_write(rt::BOOTSTRAP, b"r".as_ptr(), 1, core::ptr::null(), 0);
+            let mut fs = rt::fs::Fs::new(0);
+            loop {
+                rt::sys::object_wait(
+                    rt::BOOTSTRAP,
+                    rt::abi::signals::READABLE | rt::abi::signals::PEER_CLOSED,
+                    u64::MAX,
+                );
+                let (mut msg, mut got) = ([0u8; 9], [0u64; 2]);
+                let r =
+                    rt::sys::channel_read(rt::BOOTSTRAP, msg.as_mut_ptr(), 9, got.as_mut_ptr(), 2);
+                if r.status != 0 {
+                    return 100;
+                }
+                if msg[0] == b'F' && r.a2 == 2 {
+                    fs = rt::fs::Fs::with_stream(got[0], got[1]);
+                    continue;
+                }
+                if msg[0] == b'W' && r.a1 == 9 {
+                    let n = u64::from_le_bytes(msg[1..9].try_into().unwrap_or([0; 8])) as usize;
+                    let start = 0usize;
+                    let t0 = rt::sys::clock_get();
+                    let mut buf = alloc::vec![0u8; 64 * 1024];
+                    let mut off = start;
+                    let mut status = 0i32;
+                    while off < start + n {
+                        let k = (start + n - off).min(buf.len());
+                        for (j, b) in buf[..k].iter_mut().enumerate() {
+                            let i = off + j;
+                            *b = (i * 13 + i / 251) as u8;
+                        }
+                        if let Err(e) = fs.write_all(off as u64, &buf[..k]) {
+                            status = match e {
+                                rt::fs::FsError::Status(s) => s,
+                                _ => -1,
+                            };
+                            break;
+                        }
+                        off += k;
+                    }
+                    let answer = status.to_le_bytes();
+                    rt::sys::channel_write(rt::BOOTSTRAP, answer.as_ptr(), 4, core::ptr::null(), 0);
+                    let ms = (rt::sys::clock_get() - t0).to_le_bytes();
+                    rt::sys::channel_write(rt::BOOTSTRAP, ms.as_ptr(), 8, core::ptr::null(), 0);
+                    // (then what this process's rooms did: refusals for the budget and for the limit, requests made, ms waited in them)
+                    let st = rt::fs::room_stats();
+                    let mut words = [0u8; 32];
+                    for (i, v) in [
+                        st.budget_refusals,
+                        st.quota_refusals,
+                        st.asked,
+                        st.waited_ms,
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        words[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+                    }
+                    rt::sys::channel_write(rt::BOOTSTRAP, words.as_ptr(), 32, core::ptr::null(), 0);
+                }
             }
         }
         5 => {
@@ -193,20 +304,18 @@ pub fn app_main() -> i32 {
             }
         }
         3010 => {
-            // NR3: a supplier with a pager of its own to supply (the suite's): it says it is ready, takes `[pager, destination, source]` in one message and supplies
-            // 4 MiB (1024 pages) from the source to the destination, answering with the call's status as its exit code (the suite kills it while it waits)
-            rt::sys::channel_write(rt::BOOTSTRAP, b"r".as_ptr(), 1, core::ptr::null(), 0);
-            rt::sys::object_wait(
-                rt::BOOTSTRAP,
-                rt::abi::signals::READABLE | rt::abi::signals::PEER_CLOSED,
-                u64::MAX,
-            );
-            let (mut byte, mut got) = ([0u8; 1], [0u64; 3]);
-            let r = rt::sys::channel_read(rt::BOOTSTRAP, byte.as_mut_ptr(), 1, got.as_mut_ptr(), 3);
-            if r.status != 0 || r.a2 != 3 {
-                return 100;
+            // NR3: a supplier with a pager of its own to supply (the suite's): 4 MiB (1024 pages) from the source to the destination, answering with the call's status as its exit code
+            // (the suite kills it while it waits). STR22: a pager's VMO cannot be sent, so the suite made this process and cloned its handle table into it
+            // (`process_clone_handles`, started with NO_BOOTSTRAP: the same values), and mapped a page at `0x7e0_0000` that holds the values `[pager, destination, source]` (a handle's value
+            // is 64 bits, so it cannot ride in the start argument)
+            let mut msg = [0u8; 24];
+            for (i, b) in msg.iter_mut().enumerate() {
+                // SAFETY: the suite mapped a readable page of 4096 bytes there before it started this process.
+                *b = unsafe { core::ptr::read_volatile((0x7e0_0000 + i) as *const u8) };
             }
-            return rt::sys::pager_supply(got[0], got[1], 0, 1024 * 4096, got[2], 0).status;
+            let word =
+                |i: usize| u64::from_le_bytes(msg[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+            return rt::sys::pager_supply(word(0), word(1), 0, 1024 * 4096, word(2), 0).status;
         }
         80 => {
             // spin calling `clock_get` (L12c: a hart running this should take no big kernel lock for it)
@@ -461,7 +570,18 @@ pub fn app_main() -> i32 {
             }
             let me = rt::sys::process_self().a1 as u64;
             const BASE: usize = 0x560_0000;
-            if rt::sys::process_map(me, h[0], BASE as u64, 0, 16 * 4096, 3).status != 0 {
+            // (STR21: the VMO is a pager's, and this reader means to wait for the pager)
+            if rt::sys::process_map(
+                me,
+                h[0],
+                BASE as u64,
+                0,
+                16 * 4096,
+                3 | rt::abi::map_flags::MAY_WAIT,
+            )
+            .status
+                != 0
+            {
                 return -2;
             }
             // SAFETY: the 16 pages are mapped read-write in this process; the read waits for the pager to supply page 3.
@@ -1330,6 +1450,8 @@ static mut WORKER_STACKS: WorkerStacks = WorkerStacks([[0; 8192]; 2]);
 #[allow(dead_code)]
 struct Stack([u8; 8192]);
 static mut STACK: Stack = Stack([0; 8192]);
+
+static mut WD_BUF: [u8; 69632] = [0x5a; 69632];
 
 /// Start a second thread running `f(arg)` on a static stack; returns its thread handle.
 fn spawn(f: extern "C" fn(usize) -> !, arg: usize) -> u64 {
@@ -3145,7 +3267,9 @@ fn futex_peer() -> i32 {
         return 1;
     }
     let v = got[0];
-    let size = rt::sys::vmo_size(v).a1 as u64;
+    // (STR20: what is handed here may be a File, which shows its content's length: the pages that hold it are mapped, at least one. STR21: the sender's flags byte is the mapping's
+    // flags, and carries `MAY_WAIT` when it sends a File or a pager's VMO: this program does not decide that by itself)
+    let size = (rt::sys::bytes_held(v).a1 as u64).div_ceil(4096).max(1) * 4096;
     let me = rt::sys::process_self().a1 as u64;
     let m = rt::sys::process_map_anywhere(me, v, 0, size, u64::from(b[0]));
     if m.status != 0 {
@@ -3347,13 +3471,16 @@ fn file_mapper() -> i32 {
         return 1;
     }
     let v = got[0];
-    let size = rt::sys::vmo_size(v).a1 as u64;
+    // (STR20: what a client is handed is a File, which shows its content's length: the pages that hold it are mapped, at least one)
+    let size = (rt::sys::bytes_held(v).a1 as u64).div_ceil(4096).max(1) * 4096;
     let me = rt::sys::process_self().a1 as u64;
     let mut writable = 1u8;
-    let mut m = rt::sys::process_map_anywhere(me, v, 0, size, 3);
+    // (STR21: a File is mapped by a caller that asks for a mapping whose touch may wait for the file's server)
+    let wait = rt::abi::map_flags::MAY_WAIT;
+    let mut m = rt::sys::process_map_anywhere(me, v, 0, size, 3 | wait);
     if m.status != 0 {
         writable = 0;
-        m = rt::sys::process_map_anywhere(me, v, 0, size, 1);
+        m = rt::sys::process_map_anywhere(me, v, 0, size, 1 | wait);
     }
     if m.status != 0 {
         return 2;

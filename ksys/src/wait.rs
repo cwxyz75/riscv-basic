@@ -563,12 +563,24 @@ pub fn futex_pi_resolve<M: PhysMem>(
             start: 0,
         }
     };
+    // (STR4: a PI lock word is written by the kernel where nothing may wait (a dead owner's word is poisoned in exit), so a shared one cannot be in a VMO whose dirtying needs the server's grant)
+    if lock && fl.shared && pi_word_trapped(mem, mapped.vmo) {
+        return Err(Status::NotSupported);
+    }
     let pa = kcore::usercopy::resolve_user_word_for_write_in(space, mem, addr)?;
     Ok(PiWord {
         addr,
         pa,
         key: kcore::futex::key_of(fl.shared, me, addr, &mapped),
     })
+}
+
+/// Is the VMO a shared PI word lies in a pager's own (STR4)? A frame of its own (KT13).
+#[inline(never)]
+fn pi_word_trapped<M: PhysMem>(mem: &mut dyn MemAccess<M>, vmo: kcore::aspace::VmoRef) -> bool {
+    let trapped = mem.fam(vmo).vmos.is_pager(vmo.id);
+    mem.end();
+    trapped
 }
 
 /// `futex_pi_resolve` for a word whose page is mapped and writable now, or `None`: a lookup that allocates nothing and faults nothing in (T257: the

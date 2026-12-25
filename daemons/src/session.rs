@@ -261,7 +261,13 @@ pub fn start_stack(
     let session = session.a1 as u64;
     // Policy (SCHED-SMP-SPEC 4.9): a session's programs stay in the normal band (at most 31) and have no real-time budget.
     // (`apps` below starts with these values, and the launcher lowers each program's job to 20.)
-    let _ = sys::job_set_sched(session, 31, 0, 1024);
+    // (its result is looked at: a session whose job could not be capped would give its programs the root's 63, and the pager's ceiling of 21 means nothing then)
+    let sched = sys::job_set_sched(session, 31, 0, 1024);
+    if sched.status != 0 {
+        // (a job that keeps the root's 63 would put the programs above the pager's ceiling: no session)
+        sys::handle_close(session);
+        return Err(50);
+    }
     // The job every program of the session runs in carries the profile's quota and nothing else (`profile::apps_limits`: processes, pages, queued
     // IPC bytes and kernel bytes from `memory_mib` and `processes`; no limit on threads, jobs or objects). A session with no quota is unbounded.
     let apps = sys::job_create(session, &profile::apps_limits(who.profile.quota.as_ref()));

@@ -245,6 +245,7 @@ const MARKS: usize = EAGER | GATE;
 
 /// One family at a time; the ledger's gate at the first charge or credit, `FRAME` per frame operation: the kernel's `Session`, over the model's locks.
 struct Acc {
+    nodes: kcore::hold::UnlinkedNodes,
     sys: &'static Sys,
     mm: Mm<SharedMem>,
     open: std::sync::Arc<AtomicUsize>,
@@ -292,6 +293,7 @@ impl Acc {
             held: None,
         });
         Acc {
+            nodes: kcore::hold::UnlinkedNodes::default(),
             sys,
             mm,
             ledger: Lazy {
@@ -395,6 +397,9 @@ impl Drop for Acc {
 }
 
 impl MemAccess<SharedMem> for Acc {
+    fn hold_nodes(&mut self) -> &mut dyn kcore::hold::HoldNodes {
+        &mut self.nodes
+    }
     fn fam_keyed(&mut self, r: VmoRef, key: u64) -> Sec<'_, SharedMem> {
         // (a family's key is its tag here; a lookup by id reads the tag in its high half. The uid is compared, as the kernel's: a place that holds another
         // VMO now, or none, is the empty store's section; id 0 names no VMO, so a section opened for none is the family's)
@@ -726,7 +731,19 @@ fn run(mutant: u8) {
     }
     // C: a pager's VMO, mapped in space 2; D: the supply's source, written
     let pager = 7;
-    let c_vmo = fams[C].create_pager_in(&mut jobs, PAGES, job, (pager, None), 0, uids(1));
+    fams[C].reserve_one().unwrap();
+    // (STR22: a pager's VMO is a file: PAGES pages of content)
+    let c_vmo = fams[C]
+        .create_pager_file_in(
+            &mut jobs,
+            job,
+            (pager, None),
+            0,
+            (PAGES * PAGE, 1),
+            uids(1),
+            0,
+        )
+        .unwrap();
     spaces[2]
         .map_region(&mut fams[C], BASE[2], PAGES, c_vmo, 0, Perms::R)
         .unwrap();

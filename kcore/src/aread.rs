@@ -229,6 +229,10 @@ pub struct ReadReq {
     pub job: JobId,
     pub kbytes: u64,
     pub ibytes: u64,
+    /// Made from a File that `file_create` made (STR7, STR20): the file's `outside` counts the request's object from its creation until its destruction (`ksys::aread`, `kernel::user::wake`).
+    pub view: bool,
+    /// Made from a File, a copy included (STR20): the read ends at the file's content size, whatever backs it.
+    pub file: bool,
     /// The bytes copied into the buffer so far.
     cursor: AtomicUsize,
     /// How the read ended (`pager::encode`; 0 until complete).
@@ -257,6 +261,10 @@ pub struct Seed {
     pub prio: u8,
     /// The bytes asked for (the buffer is made after the charge, by the creating call: QUOTA comes before NO_MEMORY).
     pub length: usize,
+    /// Made from a File that `file_create` made (STR7), and counted in the file's `outside` already.
+    pub view: bool,
+    /// Made from a File (STR20): the read ends at the content size.
+    pub file: bool,
 }
 
 /// A request's buffer: atomic words, little-endian, the first byte the lowest of word 0 (the record is shared with no `unsafe`; a word is eight bytes, so a copy of a page is
@@ -291,6 +299,8 @@ impl ReadReq {
             job: seed.job,
             kbytes: seed.kbytes,
             ibytes: seed.ibytes,
+            view: seed.view,
+            file: seed.file,
             cursor: AtomicUsize::new(0),
             outcome: crate::sync::AtomicU32::new(0),
             obj: [AtomicU64::new(0), AtomicU64::new(0)],

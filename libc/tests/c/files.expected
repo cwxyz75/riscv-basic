@@ -47,4 +47,24 @@ ok: fsync
 ok: unlink it
 ok: an unlinked file is written and read
 ok: forty files made, read, closed and removed
+ok: a file of ten bytes
+ok: F_GETFL says read-write and no append
+ok: F_SETFL turns O_APPEND on and F_GETFL says so
+ok: a write with O_APPEND on, the offset elsewhere
+ok: went to the end and left the offset after it
+ok: F_SETFL turns it off
+ok: and a write goes where the offset is
+ok: the bytes are where they were put
+ok: SEEK_END counts from the end
+ok: and a read there gives what is left
+ok: a seek before the start is EINVAL
+ok: a write past the end
+ok: the gap reads as zeros
+ok: pread does not move the offset
+ok: pwrite does not move it either
+ok: writev writes both parts and moves the offset by both
+ok: in order
+ok: a dup writes where the other was put
+ok: and they share the offset
+ok: removed
 files: 0 failures

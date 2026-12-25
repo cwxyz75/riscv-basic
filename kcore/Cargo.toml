@@ -20,6 +20,25 @@ fault-tables-count-then-expect = []
 fault-tables-keep-chain = []
 # AVR6b: a pager index's best priority is the greatest seen since it was last empty, not the best of the waiters linked now (`ksys/tests/swap_flush.rs` must fail).
 fault-prio-max-ever = []
+# STR1's negative control (`hold_loom`, loom and shuttle, must fail with it): a release that hands the hold to nobody (the holder lets go, the first waiter is never granted: a lost wake).
+fault-hold-release-wakes-nobody = []
+# STR14's negative control (`hold_prio_loom`, loom and shuttle, must fail with it): a hold node's edge is moved (ended and made again) without a new generation, so a walk in flight along the old edge writes into the old holder.
+fault-hold-node-stale-retarget = []
+# STR7's negative control (`holders_loom`, loom and shuttle, must fail with it): the memory worker's settle of NO_HOLDERS raises the level without reading the count again.
+fault-holders-no-recheck = []
+# STR7's second negative control (`holders_loom`, must fail with it): a holder derived from a view is added without looking at the count, so it can raise the count from 0 with no settle.
+fault-holders-derived-unchecked = []
+# STR15's negative controls: `holders_loom` must fail with the first (a claim that raises the level without reading the count); `vmofamily_model` must fail with the second (an unclaim that clears the note's bit: two notes for one file).
+fault-holders-claim-no-read = []
+fault-holders-unclaim-clears-pending = []
+# STR2's negative control (`grant_loom`, loom and shuttle, must fail with it): a writer waiting for a grant looks at the file's limit in one hold of the pager's lock and links in another (a
+# grant that raised the limit and ended the waits between the two leaves it linked for ever: a lost wake).
+fault-grant-link-after-check = []
+# STR4's negative control (`trap_concurrency`, loom and shuttle, must fail with it): a store to a page that is in transit is admitted as if the old grant were still its own (the old block is already on its way out: the
+# store makes the page dirty with no grant spent).
+fault-trap-transit-keeps-grant = []
+# STR16 negative control: every frame of a page map is put with the pager's mark and a `z` set, so that a decode that does not mask them is a bogus frame number
+fault-pager-has-everywhere = []
 # OSP4: `kcore::stdcells`, a store of registry slots over the standard library's mutexes, for the host tests (`Registry::new()`, `Kobjs::new()`).
 # The crate's own tests turn it on through the dev-dependency on itself below; the kernel never does.
 std-cells = []
@@ -234,6 +253,12 @@ fault-ledger-clear-unversioned = []
 # LGS1's re-review: a charge that read a limit before a lowering and adds past the new one after the lowering's clear, with no mark of its own (the
 # counter left above its limit unmarked, so a later credit is stocked); `ledger_concurrency` must fail with it under shuttle.
 fault-ledger-charge-no-remark = []
+# STR5's negative control (`ledger_model`'s `a_move_counts_no_shared_ancestor_twice...` and `ledger_concurrency`'s `a_move_against_a_charge`, loom and shuttle, must fail with it): a move of a
+# page charge that charges the receiver's whole chain and credits the sender's whole chain (`charge` then `credit`), so the shared ancestors are counted twice for a moment and a move
+# under a full parent is refused.
+fault-ledger-transfer-charges-all = []
+# (OD224 (2): a stocked move that does not give the page to the sender's side; `a_stocked_move_against_a_drain` and `ledger_model` must fail with it)
+fault-ledger-transfer-stock-leaks = []
 # LGS3's negative control: a NO_PROCESSES set that does not read the process count again after it (`JobHeads::sync_np`): a change of the count between
 # the set's read and its store of the head is lost; `no_processes_concurrency` (loom) must fail with it.
 fault-np-no-reread = []
@@ -334,6 +359,8 @@ fault-pager-end-before-alive = []
 fault-pager-dead-store = []
 fault-pager-range-from-first = []
 fault-pager-no-handover = []
+# (STR10) `tests/pager_grant_word.rs` must FAIL with `fault-pager-no-resend`: a call that joins a key a fault made does not make the GRANT request be written again with 0.
+fault-pager-no-resend = []
 fault-pager-end-before-move = []
 fault-pager-link-unchecked = []
 fault-pager-no-claim = []

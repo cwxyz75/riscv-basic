@@ -371,6 +371,72 @@ fn memory(lib: &Lib, r: &mut Report) {
         res.status == 0 && res.a1 == 0 && res.a2 == 11 && got == src,
         "vmo_read_result returns what was written",
     );
+    // (STR1: a file VMO and a stream through the library's symbols: the content size, a write through the stream, a read of it back, the end by `stream_seek`)
+    let fv = lib.call("sys_vmo_create", [4096, 0, 0, 0, 0, 0]);
+    r.expect(lib, fv.status == 0, "vmo_create for a file");
+    r.expect(
+        lib,
+        lib.call("sys_vmo_set_content_size", [fv.a1, 0, 0, 0, 0, 0])
+            .status
+            == 0,
+        "vmo_set_content_size",
+    );
+    let fs = lib.call("sys_stream_create", [fv.a1, 3, 0, 0, 0, 0]);
+    r.expect(lib, fs.status == 0, "stream_create");
+    let text = *b"stream";
+    let wiov = [text.as_ptr() as usize, text.len()];
+    let wargs = [
+        abi::stream::ARGS_V1 as usize,
+        wiov.as_ptr() as usize,
+        1,
+        abi::stream::AT_SEEK as usize,
+    ];
+    let wr = lib.call(
+        "sys_stream_writev",
+        [fs.a1, wargs.as_ptr() as usize, 32, 0, 0, 0],
+    );
+    r.expect(
+        lib,
+        wr.status == 0 && wr.a1 == 6,
+        "stream_writev writes the bytes",
+    );
+    r.expect(
+        lib,
+        lib.call("sys_stream_seek", [fs.a1, 0, 0, 0, 0, 0]).a1 == 0,
+        "stream_seek to the start",
+    );
+    let mut back6 = [0u8; 6];
+    let riov = [back6.as_mut_ptr() as usize, 6];
+    let rargs = [
+        abi::stream::ARGS_V1 as usize,
+        riov.as_ptr() as usize,
+        1,
+        abi::stream::AT_SEEK as usize,
+    ];
+    let rd = lib.call(
+        "sys_stream_readv",
+        [fs.a1, rargs.as_ptr() as usize, 32, 0, 0, 0],
+    );
+    r.expect(
+        lib,
+        rd.status == 0 && rd.a1 == 6 && back6 == text,
+        "stream_readv returns what was written",
+    );
+    r.expect(
+        lib,
+        lib.call("sys_stream_seek", [fs.a1, 2, 0, 0, 0, 0]).a1 == 6,
+        "the end of the file is the content size",
+    );
+    r.expect(
+        lib,
+        lib.call(
+            "sys_stream_set_flags",
+            [fs.a1, abi::stream::APPEND as usize, 0, 0, 0, 0],
+        )
+        .status
+            == 0,
+        "stream_set_flags",
+    );
     // (the object's rights are WAIT and READ: no DUPLICATE, no TRANSFER; a short buffer is BUFFER_TOO_SMALL and the request's own handle is the only name for it)
     let dup = lib.call("sys_handle_duplicate", [req.a1, 1, 0, 0, 0, 0]);
     r.expect(

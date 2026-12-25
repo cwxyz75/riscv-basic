@@ -2067,8 +2067,8 @@ fn close_and_free(cx: &mut Ctx, ans: &mut Answer, h: Handle) -> Result<(), HotEr
     if let Some(credit) = closed.credit {
         ipc::apply_credit(&mut kmem::lazy_jobs(), credit);
     }
-    if let Some(id) = closed.vmo {
-        crate::vmofam::release_vmo(id);
+    if let Some((id, flags, obj)) = closed.vmo {
+        crate::vmofam::release_vmo_object(id, flags, Some(obj));
     }
     // (the body, a queue's messages or a port's slab, is freed with no lock held, as `closed` goes)
     r

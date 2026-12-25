@@ -395,7 +395,7 @@ fn asid_generation() -> u64 {
 
 /// Resolve the VMO handle `h` of the calling thread with `need` (P1, Q-b12, OMM3): the caller's table looked up with **no lock** in one epoch read section (the
 /// registry's slot cells, OD276), interrupts off for its length. The call is linearised here: a close that completed before the lookup answers BAD_HANDLE, one
-/// that completes after does not stop the call (a VMO's id is never valid again once it is gone: the copy answers BAD_HANDLE then).
+/// that completes after does not stop the call (a VMO's id is never valid again once it is gone: the copy answers BAD_HANDLE then). A File is no VMO: WRONG_TYPE (STR20).
 #[inline(never)]
 fn vmo_resolve(
     cx: &mut super::call::CallCx,
@@ -1007,11 +1007,16 @@ fn family_stat(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> Option<u64> {
             .and_then(crate::vmofam::spins_of)
             .unwrap_or(u64::MAX),
         249 => crate::vmofam::family_count() as u64,
-        // (VID5) 396: the parent links above the VMO of the caller's handle `a2`, at most `ksys::LINKS_STAT_MAX` (all ones for a handle that is not a VMO's): how deep a forking
-        // parent's chain is. A section of the VMO's family, after the objects' locks
-        396 => ipc::vmo_of(objs, p.handles, Handle(a[2]), Rights::NONE)
-            .map(|id| ksys::vmo_links(&mut crate::vmofam::Session::local(), id))
-            .unwrap_or(u64::MAX),
+        // (VID5) 396: the parent links above the VMO of the caller's handle `a2` (a File's too, STR23: the copy a fork's chain hangs from), at most `ksys::LINKS_STAT_MAX` (all ones for a
+        // handle that is not a VMO's or a File's): how deep a forking parent's chain is. A section of the VMO's family, after the objects' locks
+        396 => ipc::vmo_or_file_of(
+            objs.registry_for_call(),
+            p.handles,
+            Handle(a[2]),
+            Rights::NONE,
+        )
+        .map(|h| ksys::vmo_links(&mut crate::vmofam::Session::local(), h.vmo))
+        .unwrap_or(u64::MAX),
         250 => crate::vmofam::cell_count(),
         _ => return None,
     })
@@ -1159,6 +1164,8 @@ fn view_counter(objs: &ipc::Kobjs, a: [u64; 6]) -> Option<u64> {
         406 => Some(kcore::swap::entry_state()),
         // (OLF3) the preemption points between two slices of the teardowns' handle drains since boot
         379 => Some(super::lifecycle::DRAIN_POINTS.load(Ordering::Relaxed)),
+        // (STR14) 413: the hold nodes of the donation graph made and not retired (a file's append hold, a stream's seek hold: one each, made with the record and retired after it)
+        413 => Some(crate::thread::hold_nodes_live() as u64),
         // (KLIM8, T278) 387: the processes on their way out that the leak report lists now (one line each)
         387 => Some(super::dying::listed() as u64),
         // (KLIM8) 388: the most processes on the dying record at once; 389: the processes recorded since boot
@@ -1941,6 +1948,16 @@ fn user_page_fault(frame: &crate::trap::TrapFrame, fault: &crate::arch::Fault) {
     if cfg!(feature = "fault-log") {
         fault_log_unresolved(frame, fault);
     }
+    if miss == Miss::PastEnd {
+        // (STR3: the page is at or past the end of a file its pager serves: the pager is not asked, and the access is the pager's failure, as a page a shrink took is)
+        raise_fault(ksys::exception::Fault {
+            kind: abi::arch::fault::PAGER,
+            pc: fault.pc,
+            address: fault.address,
+            cause: i64::from(Status::InvalidArgs.code()) as u64,
+        });
+        return;
+    }
     if miss == Miss::Stack {
         // (KLIM4, OD407 (4): the grow-down main stack could not commit its batch, a refusal that was final at once: the process ends as Linux's does when
         // stack growth fails, with its own kind, which its parent reads from the exit code; a handler may still take it, as any exception)
@@ -2004,12 +2021,10 @@ fn fault_log_unresolved(frame: &crate::trap::TrapFrame, fault: &crate::arch::Fau
 #[inline(never)]
 fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::PagerNeed>, Miss) {
     let (mut ok, mut need, mut miss) = resolve_user_fault_once(va, access);
-    if let Miss::Fenced = miss {
-        return (false, need, Miss::Fenced);
-    }
-    // (KLIM4: a grow-down stack's refused commit is final at once, CONCURRENCY rule 4: no drain helped, no reclaim pass, no swap, no second try)
-    if let Miss::Stack = miss {
-        return (false, need, Miss::Stack);
+    // (a walk holds the page off: not a refusal; KLIM4: a grow-down stack's refused commit is final at once, CONCURRENCY rule 4: no drain helped, no reclaim pass, no swap, no second
+    // try; STR3: a page past the end of a file is final at once too)
+    if matches!(miss, Miss::Fenced | Miss::Stack | Miss::PastEnd) {
+        return (false, need, miss);
     }
     // (OMM4, owner answer 1: a page refused for want of room while a drain of dying VMOs is pending (a VMO this thread closed holds its pages and their charge
     // until the memory worker gives them back) helps the drain, with switch points between its units (X7), and is tried once more)
@@ -2071,6 +2086,9 @@ enum Miss {
     /// the VMO's end counter here (read under the family's lock when the fault was refused), then the instruction is tried again. Or a REPLACE holds the
     /// range of the page (NR6): the thread sleeps until that REPLACE ends. (The need, a fence's or a space operation's, is the try's need.)
     Fenced,
+    /// A fault on a page at or past the end of a file a pager serves (`FaultError::PastEnd`, STR3): final at once, nothing is asked and nothing waited for; the thread takes an
+    /// exception of kind PAGER with the cause INVALID_ARGS, as it does for a page a shrink took.
+    PastEnd,
     /// A fault on a page of the grow-down main stack whose commit was refused (`FaultError::StackQuota`, `StackNoMemory`; KLIM4): final, the process ends
     /// with `arch::fault::STACK_OVERFLOW`, and nothing is retried.
     Stack,
@@ -2149,6 +2167,7 @@ fn resolve_user_fault_once(
                 Err(kcore::aspace::FaultError::NoMemory) => Miss::NoMemory,
                 Err(kcore::aspace::FaultError::Quota) => Miss::Quota,
                 Err(kcore::aspace::FaultError::Fenced) => Miss::Fenced,
+                Err(kcore::aspace::FaultError::PastEnd) => Miss::PastEnd,
                 Err(
                     kcore::aspace::FaultError::StackQuota
                     | kcore::aspace::FaultError::StackNoMemory,
@@ -2557,6 +2576,15 @@ pub(super) fn mem_route(n: usize, a: &[u64; 6]) -> bool {
         | nr::VMO_WRITE
         | nr::VMO_READ_ASYNC
         | nr::VMO_READ_RESULT
+        | nr::VMO_SET_CONTENT_SIZE
+        | nr::STREAM_CREATE
+        | nr::FILE_CREATE
+        | nr::FILE_COPY
+        | nr::VMO_CREATE_MAKER
+        | nr::STREAM_READV
+        | nr::STREAM_WRITEV
+        | nr::STREAM_SEEK
+        | nr::STREAM_SET_FLAGS
         | nr::VMO_COMMIT
         | nr::VMO_DECOMMIT
         | nr::VMO_SET_SIZE
@@ -2572,6 +2600,11 @@ pub(super) fn mem_route(n: usize, a: &[u64; 6]) -> bool {
         | nr::PAGER_CREATE
         | nr::PAGER_SUPPLY
         | nr::PAGER_FAIL
+        | nr::PAGER_ATTACH_GRANTS
+        | nr::PAGER_GRANT
+        | nr::PAGER_REVOKE
+        | nr::PAGER_FAIL_GRANT
+        | nr::PAGER_WRITEBACK_FAIL
         | nr::PAGER_QUERY_DIRTY
         | nr::PAGER_WRITEBACK_BEGIN
         | nr::PAGER_WRITEBACK_DONE
@@ -2590,7 +2623,7 @@ fn commit_pages(n: usize, a: [u64; 6]) -> Option<u64> {
         nr::FUTEX_WAIT | nr::FUTEX_LOCK_PI | nr::FUTEX_UNLOCK_PI | nr::FUTEX_REQUEUE => 1,
         nr::VMO_CREATE if a[2] & abi::vmo_flags::LARGE == 0 => a[0],
         nr::VMO_COMMIT => a[2],
-        nr::VMO_CREATE_CHILD => a[2],
+        nr::VMO_CREATE_CHILD | nr::FILE_COPY => a[2],
         nr::VMO_SET_SIZE => a[1],
         // (T324: a kernel copy that faults a page in under a machine out of frames; it rewrites or rereads the same bytes if it is tried again)
         nr::VMO_WRITE | nr::VMO_READ if kcore::swap::on() => a[3],
@@ -2735,6 +2768,7 @@ fn syscall_special(
         | nr::VMO_DECOMMIT
         | nr::VMO_SET_SIZE
         | nr::VMO_CREATE_CHILD
+        | nr::FILE_COPY
         | nr::VMO_SEAL
         | nr::PROCESS_CLONE_REGION
         | nr::PROCESS_CLONE_HANDLES
@@ -2753,6 +2787,11 @@ fn syscall_special(
         | nr::PAGER_CREATE
         | nr::PAGER_SUPPLY
         | nr::PAGER_FAIL
+        | nr::PAGER_ATTACH_GRANTS
+        | nr::PAGER_GRANT
+        | nr::PAGER_REVOKE
+        | nr::PAGER_FAIL_GRANT
+        | nr::PAGER_WRITEBACK_FAIL
         | nr::SWAP_ATTACH
         | nr::SWAP_DONE
         | nr::PAGER_QUERY_DIRTY
@@ -2783,6 +2822,17 @@ fn direct_call(n: usize, a: [u64; 6], cx: Option<&mut super::call::CallCx>) -> O
         (nr::VMO_COMMIT, Some(cx)) => vmo_commit_call(cx, a),
         (nr::VMO_READ_ASYNC, Some(cx)) => super::calls::vmo_read_async_call(cx, a),
         (nr::VMO_READ_RESULT, Some(cx)) => vmo_read_result_call(cx, a),
+        // (STR1: streams and the content size, with no `OBJ0`: the family's sections and the holds of `stream.rs`)
+        (nr::VMO_SET_CONTENT_SIZE, Some(cx)) => super::stream::set_size_call(cx, a),
+        (nr::STREAM_CREATE, Some(cx)) => super::calls::stream_create_call(cx, a),
+        (nr::FILE_CREATE, Some(cx)) => super::calls::file_create_call(cx, a),
+        (nr::VMO_CREATE_MAKER, Some(cx)) => super::calls::vmo_create_maker_call(cx, a),
+        (nr::STREAM_READV | nr::STREAM_WRITEV, Some(cx)) => {
+            super::stream::xfer_call(cx, n == nr::STREAM_WRITEV, a)
+        }
+        (nr::STREAM_SEEK | nr::STREAM_SET_FLAGS, Some(cx)) => {
+            super::calls::stream_word_call(cx, n == nr::STREAM_SEEK, a)
+        }
         (_, Some(_)) => return None,
         (n, None) => return direct_call_legacy(n, a),
     };

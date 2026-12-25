@@ -424,7 +424,19 @@ fn spawn_first(cx: &mut CallCx, pid: u64, process: Process, stack_top: u64, lib_
         room: Some(room),
         exc_room: None, // (nothing covers a process the boot loader makes)
     };
-    let part = spawn.take_part();
+    let mut part = spawn.take_part();
+    // (T388: the first thread's register-state records, as `spawn_prepared` puts in a spawned thread's: made here, before the process's lock is taken, as the
+    // image is; boot, so no room is a failure to start)
+    if let Some(p) = part.as_deref_mut() {
+        let spares = crate::fp::make_spares();
+        assert!(
+            spares.is_some(),
+            "boot: no memory for the first thread's register state"
+        );
+        if let Some(spares) = spares {
+            p.set_spares(spares.fp, spares.vec);
+        }
+    }
     // (the record is looked at in an epoch read section with interrupts off, as `with_process`; nothing else can end a process with no thread and no handle)
     with_process(pid, |p| {
         let mut g = p.lock();

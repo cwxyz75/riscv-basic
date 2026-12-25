@@ -225,23 +225,40 @@ fn a_commit_the_job_cannot_pay_changes_nothing() {
 }
 
 #[test]
-fn a_truncate_under_a_strangers_mapping_is_busy_and_changes_nothing() {
+fn a_truncate_is_one_cut_of_the_content_size_and_is_never_refused() {
+    // STR24: the store cuts with `set_content_size` alone: the VMO keeps its size, the pages past the end go (the kernel's rule, whatever maps the file), nothing is refused
     let mut fs = paged_fs();
     let f = file(&mut fs, b"f");
     fs.write(f, 0, &vec![7u8; pages(3)]).unwrap();
-    let before = fs.owner_usage(ROOT_OWNER).unwrap().0;
-    fs.store_mut().vmos.stranger_maps = true;
-    assert_eq!(fs.set_size(f, 10), Err(Error::Busy));
-    assert_eq!(fs.size(f), Ok(pages(3) as u64));
-    assert_eq!(fs.owner_usage(ROOT_OWNER).unwrap().0, before);
-    assert_eq!(fs.read(f, 0, pages(3)), Ok(vec![7u8; pages(3)]));
-    check_paged_invariants(&fs, "refused shrink");
-    // growing under a mapping is fine (nothing is taken away)
-    fs.set_size(f, pages(4) as u64).unwrap();
-    fs.store_mut().vmos.stranger_maps = false;
+    let before = fs
+        .store()
+        .vmos
+        .vmos
+        .iter()
+        .flatten()
+        .map(|v| v.size)
+        .max()
+        .unwrap();
     fs.set_size(f, 10).unwrap();
-    check_paged_invariants(&fs, "after the mapping went");
+    assert_eq!(fs.size(f), Ok(10));
     assert_eq!(fs.store().vmos.committed_pages(), 1);
+    let after = fs
+        .store()
+        .vmos
+        .vmos
+        .iter()
+        .flatten()
+        .map(|v| v.size)
+        .max()
+        .unwrap();
+    assert_eq!(after, before, "the VMO's size in pages does not move");
+    check_paged_invariants(&fs, "after the cut");
+    // a growth afterwards reads zeros over everything cut, in the last page too
+    fs.set_size(f, pages(4) as u64).unwrap();
+    let all = fs.read(f, 0, pages(4)).unwrap();
+    assert!(all[..10].iter().all(|&b| b == 7));
+    assert!(all[10..].iter().all(|&b| b == 0));
+    check_paged_invariants(&fs, "after the growth");
 }
 
 #[test]
@@ -297,4 +314,186 @@ fn a_file_whose_vmo_has_a_child_still_grows_when_the_vmo_is_larger_than_it_needs
     fs.write(f, pages(1) as u64, b"x").unwrap();
     fs.set_size(f, pages(5) as u64).unwrap();
     check_paged_invariants(&fs, "grown under a child");
+}
+
+#[test]
+fn a_streamed_file_has_its_vmo_from_the_open_and_its_content_size_follows_the_length() {
+    let mut fs = paged_fs();
+    let f = file(&mut fs, b"f");
+    // an open makes the VMO of an empty file, charges nothing (a stream pins no chunk) and names the pager's key
+    fs.open_file(f, |st, file, len| st.open_stream(file, len, 77).map(|_| ()))
+        .unwrap();
+    assert_eq!(fs.store().vmos.live(), 1);
+    assert_eq!(fs.owner_usage(ROOT_OWNER).unwrap().0, 0);
+    let content = |fs: &PagedFs| {
+        let mut r = None;
+        fs.for_each_file(|_, _, f| {
+            r = fs
+                .store()
+                .vmo(f)
+                .map(|h| fs.store().vmos.vmos[*h].as_ref().unwrap().content)
+        });
+        r
+    };
+    assert_eq!(content(&fs), Some(0));
+    // a second open of the same file is the same VMO, attached once
+    fs.open_file(f, |st, file, len| st.open_stream(file, len, 77).map(|_| ()))
+        .unwrap();
+    assert_eq!(fs.store().vmos.live(), 1);
+    fs.set_size(f, 5000).unwrap();
+    assert_eq!(content(&fs), Some(5000));
+    fs.set_size(f, 10).unwrap();
+    assert_eq!(content(&fs), Some(10));
+    fs.set_size(f, 0).unwrap();
+    assert_eq!(content(&fs), Some(0));
+    assert_eq!(
+        fs.store().vmos.live(),
+        1,
+        "a streamed empty file keeps its VMO"
+    );
+    // a cut moves the content size with the length, whatever maps the file (STR24)
+    fs.set_size(f, 3 * 4096).unwrap();
+    fs.set_size(f, 4096).unwrap();
+    assert_eq!(content(&fs), Some(4096));
+    check_paged_invariants(&fs, "streamed");
+    fs.unlink(ROOT, b"f").unwrap();
+    assert_eq!(fs.store().vmos.live(), 0);
+}
+
+/// STR15 (a review finding): a claim that fails after the grants were attached (the kernel refuses the maker or the bind) leaves the file openable. The grants are attached once, the claim is made again at the
+/// next open and then once only, and the failure of a VMO the open itself made closes it and leaves nothing for the retry to trip over.
+#[test]
+fn a_failed_claim_is_retried_at_the_next_open_with_the_grants_attached_once() {
+    let mut fs = paged_fs();
+    // (a file that has a VMO already, as a `share` makes it: the open keeps it on a failure, so the retry meets what the failure left)
+    let f = file(&mut fs, b"f");
+    fs.write(f, 0, b"hello").unwrap();
+    fs.share_file(f, |st, file, len| st.share(file, len).copied())
+        .unwrap();
+    let before = fs.store().vmos.live();
+    fs.store_mut().vmos.fail_claims = 1;
+    let open = |fs: &mut PagedFs| {
+        fs.open_file(f, |st, file, len| st.open_stream(file, len, 77).map(|_| ()))
+    };
+    assert!(open(&mut fs).is_err(), "the claim is refused");
+    assert_eq!(fs.store().vmos.live(), before, "the file keeps its VMO");
+    assert_eq!(fs.store().vmos.claims, 1);
+    // the retry: the grants are not attached again (the fake panics on a second attach), the claim is made and holds
+    open(&mut fs).unwrap();
+    assert_eq!(fs.store().vmos.claims, 2);
+    let mut claimed = 0;
+    fs.for_each_file(|_, _, file| {
+        let h = fs.store().vmo(file).unwrap();
+        claimed += usize::from(fs.store().vmos.vmos[*h].as_ref().unwrap().maker);
+    });
+    assert_eq!(claimed, 1, "one maker");
+    // streamed: a third open claims nothing more
+    open(&mut fs).unwrap();
+    assert_eq!(fs.store().vmos.claims, 2);
+
+    // a file whose VMO the open makes: a refusal closes it, and the retry makes a new one and attaches its grants afresh
+    let g = file(&mut fs, b"g");
+    let live = fs.store().vmos.live();
+    fs.store_mut().vmos.fail_claims = 1;
+    let open_g = |fs: &mut PagedFs| {
+        fs.open_file(g, |st, file, len| st.open_stream(file, len, 78).map(|_| ()))
+    };
+    assert!(open_g(&mut fs).is_err());
+    assert_eq!(
+        fs.store().vmos.live(),
+        live,
+        "the VMO the open made is closed"
+    );
+    open_g(&mut fs).unwrap();
+    assert_eq!(fs.store().vmos.live(), live + 1);
+    check_paged_invariants(&fs, "retried claim");
+}
+
+/// STR18: a file only messages and mappings have touched has its content size equal to its length all along (a file written past its first page by WRITE messages, then opened for a stream, reads every byte),
+/// and a growth reads zeros from the old end whatever a client stored in the last page through a mapping (the kernel's, for every file: the store no longer clears it itself).
+#[test]
+fn a_file_grown_by_messages_has_its_content_size_from_its_creation_and_then_streams_whole() {
+    let mut fs = paged_fs();
+    let f = file(&mut fs, b"f");
+    // (written past its first page by messages: the VMO is made by the first growth, at the length the file had, and the growth says the new one)
+    fs.write(f, 0, &vec![7u8; 6000]).unwrap();
+    fs.write(f, 6000, &vec![8u8; 3000]).unwrap();
+    check_paged_invariants(&fs, "written by messages");
+    fs.open_file(f, |st, file, len| st.open_stream(file, len, 5).map(|_| ()))
+        .unwrap();
+    let mut seen = None;
+    fs.for_each_file(|_, len, f| {
+        seen = fs
+            .store()
+            .vmo(f)
+            .map(|h| (fs.store().vmos.vmos[*h].as_ref().unwrap().content, len));
+    });
+    assert_eq!(
+        seen,
+        Some((9000, 9000)),
+        "a stream reads every byte of the file"
+    );
+    check_paged_invariants(&fs, "opened");
+    // (a client stored through a mapping past the end of the file, in its last page: a growth shows zeros there)
+    let h = {
+        let mut h = 0;
+        fs.for_each_file(|_, _, f| h = *fs.store().vmo(f).unwrap());
+        h
+    };
+    fs.store_mut().vmos.vmos[h].as_mut().unwrap().pages[2]
+        .as_mut()
+        .unwrap()[900] = 0xee;
+    fs.set_size(f, 9500).unwrap();
+    check_paged_invariants(&fs, "grown over a stored byte");
+}
+
+/// STR17: a file's lenders are kept in its own record: made at the first open of their kind, counted by the connections, closed when the last count goes, and
+/// whatever a node still keeps goes with it. `made` is what the account is charged for until the file's next NO_HOLDERS.
+#[test]
+fn a_files_lenders_are_counted_closed_at_zero_and_discarded_with_the_node() {
+    use memfs::Vmos;
+    let mut fs = paged_fs();
+    let f = file(&mut fs, b"f");
+    fs.open_file(f, |st, file, len| st.open_stream(file, len, 77).map(|_| ()))
+        .unwrap();
+    // (the fake's handles stand for the Files the server makes: one more of its objects each)
+    let make = |fs: &mut PagedFs| fs.store_mut().vmos.create(4096, 0).unwrap();
+    let (r, w) = (make(&mut fs), make(&mut fs));
+    assert_eq!(fs.store().vmos.live(), 3);
+    {
+        let l = fs.file_record_mut(f).unwrap().lenders_mut();
+        assert!(!l.any());
+        l.put(false, r);
+        l.lend(false);
+        l.lend(false);
+        l.put(true, w);
+        l.lend(true);
+        assert_eq!((l.count(false), l.count(true), l.made()), (2, 1, 2));
+        assert_eq!(l.handle(false), Some(&r));
+        // a count that falls but not to 0 keeps the lender
+        assert_eq!(l.unlend(false), None);
+        assert_eq!(l.handle(false), Some(&r));
+        // the last gives the handle back for the server to close, and the lender is gone
+        assert_eq!(l.unlend(false), Some(r));
+        assert_eq!(l.handle(false), None);
+        assert_eq!(
+            (l.count(false), l.made()),
+            (0, 2),
+            "made counts until the reset"
+        );
+        l.reset_made();
+        assert_eq!(l.made(), 0);
+        // a lender made and never counted is taken back whole
+        let r2 = 99;
+        l.put(false, r2);
+        assert_eq!(l.made(), 1);
+        assert_eq!(l.drop_unused(false), Some(r2));
+        assert_eq!(l.made(), 0);
+        // one that has a connection is not
+        assert_eq!(l.drop_unused(true), None);
+    }
+    fs.store_mut().vmos.close(r);
+    // the node goes with the lender it still keeps: nothing is leaked
+    fs.unlink(ROOT, b"f").unwrap();
+    assert_eq!(fs.store().vmos.live(), 0);
 }

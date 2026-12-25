@@ -804,6 +804,10 @@ int posix2_test(void);
 #define RUN_POSIX2(argc, argv) ((argc) > 1 && strcmp((argv)[1], "posix2") == 0)
 int edquot_test(void);
 #define RUN_EDQUOT(argc, argv) ((argc) > 1 && strcmp((argv)[1], "edquot") == 0)
+int bigwrite_test(void);
+int bigwrite2_test(void);
+#define RUN_BIGWRITE2(argc, argv) ((argc) > 1 && strcmp((argv)[1], "bigwrite2") == 0)
+#define RUN_BIGWRITE(argc, argv) ((argc) > 1 && strcmp((argv)[1], "bigwrite") == 0)
 int memlimit_test(void);
 int mapfull_test(void);
 #define RUN_MEMLIMIT(argc, argv) ((argc) > 1 && strcmp((argv)[1], "memlimit") == 0)
@@ -814,7 +818,7 @@ int guard_test(int mapped);
 #define RUN_GUARD(argc, argv) ((argc) > 1 && (strcmp((argv)[1], "guard") == 0 || strcmp((argv)[1], "guard2") == 0))
 int trim_test(void);
 #define RUN_TRIM(argc, argv) ((argc) > 1 && strcmp((argv)[1], "trim") == 0)
-int fork_test(const char *which);
+int fork_test(const char *which, const char *dir);
 #define RUN_FORK(argc, argv) ((argc) > 2 && strcmp((argv)[1], "fork") == 0)
 int spawnmany_test(int argc, char **argv);
 #define RUN_SPAWNMANY(argc, argv) ((argc) > 1 && strcmp((argv)[1], "spawnmany") == 0)
@@ -830,6 +834,10 @@ int rwlock_test(void);
 #define RUN_RWLOCK(argc, argv) ((argc) > 1 && strcmp((argv)[1], "rwlock") == 0)
 int files_test(const char *dir);
 #define RUN_FILES(argc, argv) ((argc) > 1 && strcmp((argv)[1], "files") == 0)
+int locks_test(const char *which, const char *dir);
+#define RUN_LOCKS(argc, argv) ((argc) > 2 && strcmp((argv)[1], "locks") == 0)
+int stdstreams_test(void);
+#define RUN_STDSTREAMS(argc, argv) ((argc) > 1 && strcmp((argv)[1], "stdstreams") == 0)
 int onecall_test(const char *dir);
 #define RUN_ONECALL(argc, argv) ((argc) > 2 && strcmp((argv)[1], "onecall") == 0)
 int args_test(int argc, char **argv);
@@ -859,6 +867,10 @@ static int posix2_test(void) { return 0; }
 #define RUN_POSIX2(argc, argv) 0
 static int edquot_test(void) { return 0; }
 #define RUN_EDQUOT(argc, argv) 0
+static int bigwrite_test(void) { return 0; }
+static int bigwrite2_test(void) { return 0; }
+#define RUN_BIGWRITE2(argc, argv) 0
+#define RUN_BIGWRITE(argc, argv) 0
 static int memlimit_test(void) { return 0; }
 static int mapfull_test(void) { return 0; }
 #define RUN_MAPFULL(argc, argv) 0
@@ -869,7 +881,7 @@ static int guard_test(int mapped) { (void)mapped; return 0; }
 #define RUN_GUARD(argc, argv) 0
 static int trim_test(void) { return 0; }
 #define RUN_TRIM(argc, argv) 0
-static int fork_test(const char *which) { (void)which; return 0; }
+static int fork_test(const char *which, const char *dir) { (void)which; (void)dir; return 0; }
 #define RUN_FORK(argc, argv) 0
 static int spawnmany_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 #define RUN_SPAWNMANY(argc, argv) 0
@@ -885,6 +897,10 @@ static int rwlock_test(void) { return 0; }
 #define RUN_RWLOCK(argc, argv) 0
 static int files_test(const char *dir) { (void)dir; return 0; }
 #define RUN_FILES(argc, argv) 0
+static int locks_test(const char *which, const char *dir) { (void)which; (void)dir; return 0; }
+#define RUN_LOCKS(argc, argv) 0
+static int stdstreams_test(void) { return 0; }
+#define RUN_STDSTREAMS(argc, argv) 0
 static int onecall_test(const char *dir) { (void)dir; return 0; }
 #define RUN_ONECALL(argc, argv) 0
 static int args_test(int argc, char **argv) { (void)argc; (void)argv; return 0; }
@@ -955,12 +971,15 @@ int main(int argc, char **argv) {
     if (RUN_PTS(argc, argv)) return pts_test(argc, argv);
     if (RUN_POSIX2(argc, argv)) return posix2_test();
     if (RUN_EDQUOT(argc, argv)) return edquot_test();
+    if (RUN_BIGWRITE(argc, argv)) return bigwrite_test();
+    if (RUN_BIGWRITE2(argc, argv)) return bigwrite2_test();
+    if (RUN_STDSTREAMS(argc, argv)) return stdstreams_test();
     if (RUN_MEMLIMIT(argc, argv)) return memlimit_test();
     if (RUN_MAPFULL(argc, argv)) return mapfull_test();
     if (RUN_NAMES(argc, argv)) return names_test();
     if (RUN_GUARD(argc, argv)) return guard_test(strcmp(argv[1], "guard2") == 0);
     if (RUN_TRIM(argc, argv)) return trim_test();
-    if (RUN_FORK(argc, argv)) return fork_test(argv[2]);
+    if (RUN_FORK(argc, argv)) return fork_test(argv[2], argc > 3 ? argv[3] : ".");
     if (RUN_SPAWNMANY(argc, argv)) return spawnmany_test(argc, argv);
     if (RUN_PSHARED(argc, argv)) return pshared_test();
     if (RUN_MALLOC(argc, argv)) return malloc_test();
@@ -968,6 +987,7 @@ int main(int argc, char **argv) {
     if (RUN_LIMITS(argc, argv)) return limits_test(argc, argv);
     if (RUN_RWLOCK(argc, argv)) return rwlock_test();
     if (RUN_FILES(argc, argv)) return files_test(argc > 2 ? argv[2] : "/tmp");
+    if (RUN_LOCKS(argc, argv)) return locks_test(argv[2], argc > 3 ? argv[3] : "/tmp");
     if (RUN_ONECALL(argc, argv)) return onecall_test(argv[2]);
     if (RUN_ARGS(argc, argv)) return args_test(argc, argv);
     if (RUN_CHILDREN(argc, argv)) return children_test(argc, argv);

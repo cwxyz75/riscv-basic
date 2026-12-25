@@ -118,10 +118,23 @@ pub trait MemAccess<M: PhysMem> {
     fn fam(&mut self, r: VmoRef) -> Sec<'_, M> {
         self.fam_keyed(r, 0)
     }
+    /// Who makes and retires the donation graph's hold nodes (STR14, [`crate::hold::HoldNodes`]): used **outside** a family's section (`end` first). The kernel's is its table of
+    /// nodes. An accessor of a host test that has no donation graph names a [`crate::hold::UnlinkedNodes`] of its own (every implementation says what its nodes are).
+    fn hold_nodes(&mut self) -> &mut dyn crate::hold::HoldNodes;
+    /// The monotonic time now in nanoseconds, for the time of change a VMO is made with (STR18, U2: one read of the clock, no lock and no shared word); 0 for an accessor with no clock (a host test's).
+    fn now_ns(&self) -> u64 {
+        0
+    }
 }
 
 /// A borrowed accessor is one too (a context's `mem` reached through `&mut` of the context).
 impl<M: PhysMem, T: MemAccess<M> + ?Sized> MemAccess<M> for &mut T {
+    fn now_ns(&self) -> u64 {
+        (**self).now_ns()
+    }
+    fn hold_nodes(&mut self) -> &mut dyn crate::hold::HoldNodes {
+        (**self).hold_nodes()
+    }
     fn fam_keyed(&mut self, r: VmoRef, key: u64) -> Sec<'_, M> {
         (**self).fam_keyed(r, key)
     }
@@ -192,6 +205,10 @@ impl JobsAt for SecJobs<'_> {
         self.inner.ledger()
     }
 
+    fn counters(&mut self) -> &Jobs {
+        self.inner.counters()
+    }
+
     fn heads(&self) -> &crate::jobhead::JobHeads {
         self.inner.heads()
     }
@@ -232,6 +249,8 @@ pub struct Single<'a, M: PhysMem> {
     transit: i64,
     /// The empty store a section of a VMO whose uid does not match is over.
     void: Option<alloc::boxed::Box<Vmos>>,
+    /// The hold nodes this host accessor makes: none that a graph finds (STR14).
+    nodes: crate::hold::UnlinkedNodes,
     _end: SectionEnd,
 }
 
@@ -253,6 +272,7 @@ impl<'a, M: PhysMem> Single<'a, M> {
             jobs: SecJobs::new(jobs),
             transit: 0,
             void: None,
+            nodes: crate::hold::UnlinkedNodes::default(),
             _end: SectionEnd,
         }
     }
@@ -311,6 +331,9 @@ impl<'a, M: PhysMem> Gapped<'a, M> {
 }
 
 impl<M: PhysMem> MemAccess<M> for Gapped<'_, M> {
+    fn hold_nodes(&mut self) -> &mut dyn crate::hold::HoldNodes {
+        self.inner.hold_nodes()
+    }
     fn fam_keyed(&mut self, r: VmoRef, key: u64) -> Sec<'_, M> {
         self.opened();
         self.inner.fam_keyed(r, key)
@@ -363,6 +386,9 @@ impl<M: PhysMem> MemAccess<M> for Gapped<'_, M> {
 }
 
 impl<M: PhysMem> MemAccess<M> for Single<'_, M> {
+    fn hold_nodes(&mut self) -> &mut dyn crate::hold::HoldNodes {
+        &mut self.nodes
+    }
     fn fam_keyed(&mut self, r: VmoRef, _key: u64) -> Sec<'_, M> {
         // (the host's order oracle: a section's family is held to its end, as the kernel's is)
         crate::order::section_end();
@@ -729,6 +755,7 @@ impl Families {
     }
 
     /// A store whose tags have `index_bits` bits of slot (`index_bits_for`).
+    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the store is built once, `Vmos` is by value in it)
     pub fn with_index_bits(index_bits: u32) -> Families {
         Families {
             tags: FamSlots::new(index_bits),
@@ -771,6 +798,7 @@ impl Families {
             mm,
             jobs: SecJobs::new(jobs),
             open: None,
+            nodes: crate::hold::UnlinkedNodes::default(),
         }
     }
 
@@ -841,6 +869,7 @@ pub struct FamAccess<'a, M: PhysMem> {
     jobs: SecJobs<'a>,
     /// The slot of the family whose section is open.
     open: Option<usize>,
+    nodes: crate::hold::UnlinkedNodes,
 }
 
 impl<M: PhysMem> FamAccess<'_, M> {
@@ -877,12 +906,15 @@ fn new_family_in(
     zero: Option<Pfn>,
     dma: &alloc::sync::Arc<crate::aspace::DmaBudget>,
 ) {
-    let mut v = Vmos::new_family(tag, u64::from(tag), zero);
+    // (made in the slot itself: a local would be a second copy of the store on this frame)
+    let v = slot.insert(Vmos::new_family(tag, u64::from(tag), zero));
     v.share_dma_budget(alloc::sync::Arc::clone(dma));
-    *slot = Some(v);
 }
 
 impl<M: PhysMem> MemAccess<M> for FamAccess<'_, M> {
+    fn hold_nodes(&mut self) -> &mut dyn crate::hold::HoldNodes {
+        &mut self.nodes
+    }
     fn fam_keyed(&mut self, r: VmoRef, _key: u64) -> Sec<'_, M> {
         self.close();
         let i = self.fams.tags.index_of(Vmos::tag_of(r.id));
@@ -1098,6 +1130,7 @@ pub fn supply_held<M: PhysMem>(
         match supply_step(mem, (dst, dpage), count, (src, spage), &mut cur) {
             SupplyStep::More => {}
             SupplyStep::Held => break Err((cur.done, VmoError::Busy)),
+            SupplyStep::Swap => break Err((cur.done, VmoError::NeedPager)),
             SupplyStep::Done(r) => break r.map(|()| cur.done),
         }
     };
@@ -1132,6 +1165,9 @@ pub enum SupplyStep {
     /// The destination is held by another call after `cursor.done` pages moved (nothing of this batch applied: its frames went back to the source). The caller
     /// ends the section, waits for the destination's holder (`Vmos::post_for_call`, the fence), and steps again.
     Held,
+    /// The next page to move is a source page out on swap that the destination lacks (T389): the pages before it moved, the need for its swap read is posted (`Vmos::post_supply_swap_need`, with
+    /// the run left to move) and the supply is waiting for it. The caller ends the section, waits for the page as any call waits for a page it needs, and steps again.
+    Swap,
     /// The supply is over: `Ok`, or the error that stopped it (`cursor.done` pages moved).
     Done(Result<(), (u64, VmoError)>),
 }
@@ -1167,13 +1203,56 @@ pub fn supply_step<M: PhysMem>(
         Err(e) => return SupplyStep::Done(Err((cur.done, e))),
     };
     cur.done += got;
+    supply_stopped(mem, ((dst, dpage), (src, spage), count), cur.done, err)
+}
+
+/// What a batch that moved pages up to `done` comes to, with the error it stopped at (a frame of its own: KT13).
+#[inline(never)]
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: done <= count
+fn supply_stopped<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    ((dst, dpage), (src, spage), count): ((VmoRef, u64), (VmoRef, u64), u64),
+    done: u64,
+    err: Option<VmoError>,
+) -> SupplyStep {
     match err {
-        Some(VmoError::Busy) if cur.done > 0 => SupplyStep::Held,
-        Some(e) => SupplyStep::Done(Err((cur.done, e))),
-        None if cur.done >= count => SupplyStep::Done(Ok(())),
+        // (a page that came back meanwhile is nothing to wait for: the next step moves it)
+        Some(VmoError::NeedPager)
+            if post_swap_wait(mem, (dst, dpage + done), (src, spage + done), count - done) =>
+        {
+            SupplyStep::Swap
+        }
+        Some(VmoError::NeedPager) => SupplyStep::More,
+        Some(VmoError::Busy) if done > 0 => SupplyStep::Held,
+        Some(e) => SupplyStep::Done(Err((done, e))),
+        None if done >= count => SupplyStep::Done(Ok(())),
         None => SupplyStep::More,
     }
 }
+
+/// The need of a supply that met a source page out on swap the destination lacks (`Vmos::post_supply_swap_need`): page `spage` of `src`, `left` pages still to move
+/// from it. Whether one was posted. A frame of its own (KT13).
+#[inline(never)]
+fn post_swap_wait<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    (dst, dpage): (VmoRef, u64),
+    (src, spage): (VmoRef, u64),
+    left: u64,
+) -> bool {
+    // (the run the swap area may read ahead: the pages the destination lacks, in a row from this one, at most `SWAP_READ_AHEAD` and no more than the supply has left; the two
+    // families are looked at one after the other)
+    let run = mem
+        .fam(dst)
+        .vmos
+        .dest_missing_run(dst.id, dpage, left.min(SWAP_READ_AHEAD));
+    mem.fam(src)
+        .vmos
+        .post_supply_swap_need(src.id, spage, run.max(1))
+}
+
+/// The most pages of the run a supply's wait for a source page out on swap asks the swap area to read (the page waited for and those after it that the destination lacks, T389): the
+/// work of the area's read-ahead under its locks is bounded by it.
+pub const SWAP_READ_AHEAD: u64 = 64;
 
 /// The batch of [`supply_step`]: the frames of its `n` pages in this frame, its phases each in its own (KT13).
 #[inline(never)]
@@ -1199,17 +1278,20 @@ fn supply_batch<M: PhysMem>(
     (src, spage): (VmoRef, u64),
     batch: &mut [Pfn],
 ) -> Result<(u64, Option<VmoError>), VmoError> {
-    let n = batch.len() as i64;
-    // 1: out of the source, into transit
+    // 1: out of the source, into transit (a source page out on swap has no frame: it is not in transit, T389)
     let sjob: JobId = {
         let s = mem.fam(src);
         s.vmos.supply_out(s.mm, src.id, spage, batch)?
     };
+    let n = batch
+        .iter()
+        .filter(|&&f| f != crate::aspace::NO_FRAME)
+        .count() as i64;
     mem.transit(n);
     // 2: into the destination
     let (taken, got, err) = {
         let s = mem.fam(dst);
-        s.vmos.supply_in(s.jobs, dst.id, dpage, batch)
+        s.vmos.supply_in(s.mm, s.jobs, dst.id, dpage, batch)
     };
     mem.transit(-i64::from(taken.count_ones()));
     // 3: the source settles; what the destination did not take goes back

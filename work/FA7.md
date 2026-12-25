@@ -8,7 +8,7 @@ complexity: H
 change_risk: H
 epic: falloc
 blocked_by: [FA6]
-refs: [FA0, FA1, FA4, FA6, OD422, FI1, T379]
+refs: [FA0, FA1, FA4, FA6, OD422, FI1, T379, OD454]
 ---
 
 ## Today (research of 2026-12-17)
@@ -93,4 +93,4 @@ refs: [FA0, FA1, FA4, FA6, OD422, FI1, T379]
 - doofs, fsfmt and fsd leave the not-yet list.
 - **Fable review**, and **Opus re-review of the rollback** (FA0).
 
-**2026-12-20 (OD433).** Runs after `streams`. STR10 replaces `mapped`, `shared`, `stuck` and the holder counts with a signal, adds block reservations to `fsfmt/src/pool.rs`, and writes back in runs. The reservation must obey this ticket's rule that rollback allocates nothing. The listings and the suspended-request list move in STR8. Read "Today" again against the code before starting.
+**2026-12-20 (OD433).** Runs after `streams`. STR10 replaces `mapped`, `shared`, `stuck` and the holder counts with a signal, adds block reservations to `fsfmt/src/pool.rs`, and writes back in runs. The reservation must obey this ticket's rule that rollback allocates nothing. STR10's queue of parked `MakeRoom` requests and held faults has its room reserved before a request is taken: a `MakeRoom` with no room is NO_MEMORY at once, and a fault's request is never dropped for want of a slot. The listings and the suspended-request list move in STR8. Read "Today" again against the code before starting.

@@ -845,8 +845,8 @@ fn file_errno(st: i32, pf: u64, shared: bool, writable: bool) -> c_int {
     mem_errno(st)
 }
 
-/// A file (S11-MMAP): `GetVmo` on the descriptor's connection, then `MAP_SHARED` maps the file's VMO itself and `MAP_PRIVATE` a PRIVATE child of
-/// it (`PRIVATE | WRITABLE` when `PROT_WRITE` is asked, charged whole to the caller's job at the call; without it a read-only child of a read-only
+/// A file (S11-MMAP): `GetVmo` on the descriptor's connection (a **File**, STR20), then `MAP_SHARED` maps the File itself and `MAP_PRIVATE` a private copy of
+/// it (`file_copy`, WRITABLE when `PROT_WRITE` is asked, charged whole to the caller's job at the call; without it a read-only child of a read-only
 /// handle, which costs nothing, and the library keeps a read-only handle to the file's VMO (`src`) so an `mprotect` that adds write access can
 /// map a writable child in its place). The VMO handles are closed once the range is mapped: the mapping keeps them alive.
 ///
@@ -879,13 +879,15 @@ fn map_file(
     if !src.off.is_multiple_of(PAGE as u64) {
         return Err(19);
     }
-    let vsz = rt::sys::vmo_size(h.0);
+    let vsz = rt::sys::bytes_held(h.0);
     if vsz.status != 0 {
         return Err(19);
     }
     // the pages of the file the mapping reaches: inside the VMO and inside the file's last page
     let page_len = src.len.div_ceil(PAGE as u64) * PAGE as u64;
-    let window = (vsz.a1 as u64).saturating_sub(src.off).min(page_len);
+    // (a File's `bytes_held` is its content size, not a whole number of pages: the mapping reaches the pages of the file, the last one whole, and `file_copy` takes pages)
+    let held = (vsz.a1 as u64).div_ceil(PAGE as u64) * PAGE as u64;
+    let window = held.saturating_sub(src.off).min(page_len);
     let avail = window.saturating_sub(off).min(size as u64) as usize;
     let Some(at_file) = src.off.checked_add(off) else {
         return Err(75);
@@ -916,12 +918,12 @@ fn map_file(
             }
             fvoff = at_file;
         } else if pf & 2 != 0 {
-            let c = rt::sys::vmo_create_child(
+            let c = rt::sys::file_copy(
                 h.0,
                 at_file,
                 avail as u64,
                 0,
-                rt::abi::child_flags::PRIVATE | rt::abi::child_flags::WRITABLE,
+                rt::abi::file_copy_flags::WRITABLE,
             );
             if c.status != 0 {
                 return Err(mem_errno(c.status));
@@ -948,13 +950,7 @@ fn map_file(
                 return Err(mem_errno(d.status));
             }
             keep = Own(d.a1 as u64);
-            let c = rt::sys::vmo_create_child(
-                keep.0,
-                at_file,
-                avail as u64,
-                0,
-                rt::abi::child_flags::PRIVATE,
-            );
+            let c = rt::sys::file_copy(keep.0, at_file, avail as u64, 0, 0);
             if c.status != 0 {
                 return Err(mem_errno(c.status));
             }
@@ -995,6 +991,8 @@ fn map_file(
         kind: Kind::Hole,
         committed: true,
     };
+    // (STR21: a File is mapped only by a caller that asks for a mapping whose touch may wait for the file's server; `mmap` of a file is that, whatever backs the file, so that a program does not work on `/tmp` and fail on the disk)
+    let pf_file = pf | rt::abi::map_flags::MAY_WAIT;
     let errno = |st| file_errno(st, pf, shared, src.writable);
     // MAP_FIXED over a range that reaches past the file: the file's part replaces first and the placeholder after it, each step atomic, so that
     // no stretch of what was there is ever left as the placeholder while the file's part is refused
@@ -1005,7 +1003,7 @@ fn map_file(
             return Err(12); // (before anything is replaced)
         }
         let hv = Own(v.a1 as u64);
-        let (done, st) = replace(me, fv.0, addr, fvoff as usize, avail, pf);
+        let (done, st) = replace(me, fv.0, addr, fvoff as usize, avail, pf_file);
         if done > 0 {
             cut(&mut maps, &mut gone, &mut rel, addr, addr + done);
             maps.insert(file_piece(addr, done));
@@ -1068,7 +1066,7 @@ fn map_file(
             0,
             fvoff,
             size as u64,
-            pf | rt::abi::map_flags::ANYWHERE,
+            pf_file | rt::abi::map_flags::ANYWHERE,
         );
         if r.status != 0 {
             return Err(errno(r.status));
@@ -1078,7 +1076,7 @@ fn map_file(
         keep.take();
         return Ok(base);
     }
-    let (done, st) = replace(me, fv.0, base, fvoff as usize, avail, pf);
+    let (done, st) = replace(me, fv.0, base, fvoff as usize, avail, pf_file);
     if done > 0 {
         cut(&mut maps, &mut gone, &mut rel, base, base + done);
         maps.insert(file_piece(base, done));
@@ -1173,12 +1171,12 @@ fn make_writable(maps: &mut Table, me: u64, lo: usize, hi: usize) -> Result<(), 
         let Some((mut gone, mut rel)) = cut_room(maps, a, b) else {
             return Err(12);
         };
-        let c = rt::sys::vmo_create_child(
+        let c = rt::sys::file_copy(
             p.src,
             p.off + (a - p.base) as u64,
             (b - a) as u64,
             0,
-            rt::abi::child_flags::PRIVATE | rt::abi::child_flags::WRITABLE,
+            rt::abi::file_copy_flags::WRITABLE,
         );
         if c.status != 0 {
             return Err(mem_errno(c.status));
@@ -1192,7 +1190,7 @@ fn make_writable(maps: &mut Table, me: u64, lo: usize, hi: usize) -> Result<(), 
                 | Rights::DUPLICATE.0
                 | Rights::INSPECT.0,
         )?;
-        let (done, st) = replace(me, child.0, a, 0, b - a, 1);
+        let (done, st) = replace(me, child.0, a, 0, b - a, 1 | rt::abi::map_flags::MAY_WAIT);
         if done > 0 {
             cut(maps, &mut gone, &mut rel, a, a + done);
             maps.insert(Piece {
@@ -1400,7 +1398,7 @@ pub struct Dirent {
 
 /// `DIR`: the entries read when it was opened, and where `readdir` is in them.
 pub struct Dir {
-    entries: alloc::vec::Vec<(alloc::vec::Vec<u8>, bool, bool)>,
+    entries: alloc::vec::Vec<crate::fd::DirEntryInfo>,
     next: usize,
     out: Dirent,
 }
@@ -1430,14 +1428,15 @@ pub unsafe extern "C" fn opendir(path: *const c_char) -> *mut Dir {
 #[no_mangle]
 pub unsafe extern "C" fn readdir(d: *mut Dir) -> *mut Dirent {
     let d = &mut *d;
-    let Some((name, is_dir, is_link)) = d.entries.get(d.next) else {
+    let Some((name, is_dir, is_link, id)) = d.entries.get(d.next) else {
         return core::ptr::null_mut();
     };
     d.next += 1;
     let n = name.len().min(255);
     d.out.d_name = [0; 256];
     d.out.d_name[..n].copy_from_slice(&name[..n]);
-    d.out.d_ino = d.next as u64;
+    // (the node's id on its server, the `st_ino` of the same file; a server that gives none: the entry's place)
+    d.out.d_ino = if *id != 0 { *id } else { d.next as u64 };
     d.out.d_off = d.next as i64;
     d.out.d_type = if *is_link {
         10
@@ -1494,7 +1493,6 @@ pub extern "C" fn dup(fd: c_int) -> c_int {
 #[no_mangle]
 pub extern "C" fn _exit(code: c_int) -> ! {
     crate::spawn::vfork_child_exit(code);
-    crate::fd::release_all();
     rt::sys::exit(code)
 }
 

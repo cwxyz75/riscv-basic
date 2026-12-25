@@ -17,12 +17,30 @@ import os, re, sys
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 DOC = os.path.join(ROOT, "docs/reference/SYSCALLS.md")
 TSV = os.path.join(ROOT, "docs/reference/syscall-tests.tsv")
-SUITES = ["init/src/bin/suite.rs", "init/src/net_tests.rs"]
+SUITES = ["init/src/bin/suite.rs", "init/src/net_tests.rs", "init/src/stream_tests.rs"]
 HOST_COVERS = {
     # AVR2: the machine cannot make the kernel run out of room for an object or for the room of a result; the host's tests make exactly that (the registry's cap, a failing allocation in turn)
     ("vmo_read_async", "NO_MEMORY"): "host:ksys/tests/aread_calls.rs::vmo_read_async_errors_in_order_and_makes_nothing",
+    # STR2: the note room of a grant is one allocation; the host's failing allocator refuses it (`kcore/tests/grant_alloc.rs`)
+    ("pager_attach_grants", "NO_MEMORY"): "host:kcore/tests/grant_alloc.rs::an_attach_that_cannot_make_its_note_room_changes_nothing",
     ("vmo_read_result", "ACCESS_DENIED"): "host:ksys/tests/aread_calls.rs::a_request_handle_without_read_is_access_denied_and_the_rights_are_wait_and_read",
     ("vmo_read_result", "NO_MEMORY"): "host:ksys/tests/allocfail.rs::every_failing_allocation_is_reported_as_no_memory_and_leaves_the_state_clean",
+    # STR1: the records and the growth of the content size's calls are failed in turn on the host (the kernel's heap for a transfer's vector is out of its reach); QUOTA of a growth
+    ("stream_create", "NO_MEMORY"): "host:kcore/tests/stream_allocfail.rs::a_stream_is_made_or_refused_with_nothing_changed",
+    ("vmo_set_content_size", "NO_MEMORY"): "host:kcore/tests/stream_allocfail.rs::a_content_growth_is_made_or_refused_with_nothing_changed",
+    # STR7: the view's object is refused at the registry's cap, and the count the call took is given back by the call
+    ("file_create", "NO_MEMORY"): "host:kcore/tests/object_room.rs::the_object_cap_refuses_a_file_and_makes_nothing",
+    ("file_copy", "NO_MEMORY"): "host:kcore/tests/object_room.rs::the_object_cap_refuses_a_copy_and_makes_nothing",
+    # STR15: the maker's object is refused at the registry's cap too, and the reference the call took is given back
+    ("vmo_create_maker", "NO_MEMORY"): "host:kcore/tests/object_room.rs::the_object_cap_refuses_a_maker_and_makes_nothing",
+    # STR4: the trapped file's `pager_revoke` reads a length (the suite has the wrapper `pager_revoke_range`, which this check does not know for `pager_revoke`)
+    # T394: the idle-only flag answers SHOULD_WAIT while a call has asked for leave, which the suite cannot hold still (the host's test counts the call by hand)
+    ("pager_revoke", "SHOULD_WAIT"): "host:ksys/tests/trap_calls.rs::the_idle_only_flag_of_pager_revoke_answers_should_wait_while_a_call_has_asked_and_other_bits_are_refused",
+    ("pager_revoke", "TOO_BIG"): "host:ksys/tests/trap_calls.rs::the_revoke_of_a_trapped_file_reads_a_length_and_answers_the_bytes_taken_back",
+    # STR4: the leaf of a trapped file's grant is refused by the job's kernel-byte limit, and by a failing allocation, on the host
+    ("pager_grant", "QUOTA"): "host:ksys/tests/trap_calls.rs::a_grant_with_no_quota_for_its_leaf_is_refused_and_grants_nothing",
+    ("pager_grant", "NO_MEMORY"): "host:kcore/tests/grant_alloc.rs::a_trapped_grant_that_cannot_build_its_leaf_grants_nothing_and_charges_nothing",
+    ("stream_writev", "NO_MEMORY"): "host:kcore/tests/stream_allocfail.rs::a_growing_write_is_made_or_refused_with_nothing_changed",
 }
 
 

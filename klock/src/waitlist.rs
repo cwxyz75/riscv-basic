@@ -14,6 +14,7 @@
 use core::marker::PhantomData;
 use core::ptr::NonNull;
 use kcore::fence::{FenceSleeper, Sleepers};
+use kcore::hold::{HoldWaiter, Queue};
 use kcore::pager::{Field, ListNode, PagerIndex, WaitHead, WaitNode, Waiters};
 use kcore::sched::Tid;
 
@@ -139,6 +140,37 @@ impl<'h, N: ListNode> WaitList<'h, N> {
     }
 }
 
+/// The waiters of a hold (STR1, `kcore::hold`): an ordered list, linked at the back, the first taken off at a hand-over. The head's two words are the hold's own (`HoldRec::head`), under the
+/// lock the hold names (the family's `VMO` for a file's append hold and a stream's seek hold).
+impl Queue for WaitList<'_, HoldWaiter> {
+    type Id = NodeRef<HoldWaiter>;
+
+    fn first(&self) -> Option<Self::Id> {
+        self.head_node()
+    }
+
+    fn who(&self, id: Self::Id) -> Tid {
+        self.at(id).tid()
+    }
+
+    fn link_back(&mut self, id: Self::Id) {
+        WaitList::link_back(self, id);
+    }
+
+    fn unlink(&mut self, id: Self::Id) {
+        self.unlink_node(id);
+    }
+
+    fn grant(&mut self, id: Self::Id) {
+        // (the last touch: the waiter may free the node as soon as it reads this)
+        self.at(id).set_granted();
+    }
+
+    fn abolish(&mut self, id: Self::Id) {
+        self.at(id).set_gone();
+    }
+}
+
 /// A pager's index of waiters over its head, for one hold of the pager's `OBJ`. A node is named by its address (`usize`, exposed provenance: the head's and
 /// the neighbours' words hold addresses).
 pub struct WaitIndex<'h> {
@@ -213,6 +245,10 @@ impl Waiters for WaitIndex<'_> {
 
     fn run(&self, id: usize) -> u32 {
         self.at(id).run()
+    }
+
+    fn fault(&self, id: usize) -> bool {
+        self.at(id).fault()
     }
 
     fn mark_linked(&mut self, id: usize, on: bool) {

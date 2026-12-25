@@ -444,7 +444,7 @@ pub fn cleanup_keep(w: &mut World) {
         while let Some(o) = w.objs.cx().take_cleanup() {
             any = true;
             match o {
-                KObj::Vmo(id) => {
+                KObj::Vmo(id, _) => {
                     let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id.id);
                 }
                 KObj::Job(j) => {
@@ -705,6 +705,9 @@ impl<'a> Writing<'a> {
 }
 
 impl kcore::vmofam::MemAccess<FakeMem> for Writing<'_> {
+    fn hold_nodes(&mut self) -> &mut dyn kcore::hold::HoldNodes {
+        self.inner.hold_nodes()
+    }
     fn fam_keyed(
         &mut self,
         id: kcore::aspace::VmoRef,
@@ -789,6 +792,9 @@ impl<'a> Releasing<'a> {
 }
 
 impl kcore::vmofam::MemAccess<FakeMem> for Releasing<'_> {
+    fn hold_nodes(&mut self) -> &mut dyn kcore::hold::HoldNodes {
+        self.inner.hold_nodes()
+    }
     fn fam_keyed(
         &mut self,
         id: kcore::aspace::VmoRef,

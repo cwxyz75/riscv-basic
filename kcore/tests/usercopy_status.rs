@@ -28,6 +28,7 @@ fn every_variant() -> Vec<(&'static str, FaultError)> {
         FaultError::StackQuota,
         FaultError::StackNoMemory,
         FaultError::Fenced,
+        FaultError::PastEnd,
     ];
     all.into_iter()
         .map(|e| {
@@ -43,6 +44,7 @@ fn every_variant() -> Vec<(&'static str, FaultError)> {
                 FaultError::StackQuota => "StackQuota",
                 FaultError::StackNoMemory => "StackNoMemory",
                 FaultError::Fenced => "Fenced",
+                FaultError::PastEnd => "PastEnd",
             };
             (name, e)
         })

@@ -2566,13 +2566,25 @@ pub fn vmo_object_create(
     payer: Payer,
     jobs: &mut dyn JobsAt,
 ) -> Result<Handle, HotError> {
+    vmo_object_create_flags(v, table, room, (id, 0, rights), payer, jobs)
+}
+
+/// [`vmo_object_create`] for a VMO object with flags (`ipc::vmo_obj`).
+pub fn vmo_object_create_flags(
+    v: &mut View<'_, KObj>,
+    table: &mut HandleTable,
+    room: &mut CreateRoom<'_>,
+    (id, flags, rights): (crate::aspace::VmoRef, u8, Rights),
+    payer: Payer,
+    jobs: &mut dyn JobsAt,
+) -> Result<Handle, HotError> {
     create_one(
         v,
         table,
         room,
         (payer, abi::deny::VMO, crate::job::VMO_RECORD_BYTES),
         jobs,
-        (move |_| Some(KObj::Vmo(id)), rights),
+        (move |_| Some(KObj::Vmo(id, flags)), rights),
         |_, _| {},
     )
 }
@@ -2852,7 +2864,7 @@ pub fn timer_create(
 #[derive(Default)]
 pub struct Closed {
     pub credit: Option<(JobId, usize, u64)>,
-    pub vmo: Option<crate::aspace::VmoRef>,
+    pub vmo: Option<(crate::aspace::VmoRef, u8, ObjId)>,
     gone: Option<crate::object::Destroyed<KObj>>,
 }
 
@@ -2897,7 +2909,7 @@ pub fn close(
             if let Some(d) = out.gone.as_ref() {
                 out.credit = d.credit;
                 out.vmo = match d.body {
-                    KObj::Vmo(id) => Some(id),
+                    KObj::Vmo(id, f) | KObj::File(id, f) => Some((id, f, d.id)),
                     _ => None,
                 };
             }

@@ -2,6 +2,6 @@
 name = "fdtable"
 version = "0.1.0"
 edition = "2021"
-description = "OS track: the pure part of the C library's descriptor table (LSC2, OD280): lowest-free allocation from a minimum, reservation, growth up to a soft limit, and claiming a slot in a growing pool of shared open file descriptions. Pure, no_std, host-tested."
+description = "OS track: the pure part of the C library's descriptor table (LSC2, OD280): lowest-free allocation from a minimum, reservation, growth up to a soft limit, and small integer ids with no count. Pure, no_std, host-tested."
 
 [dependencies]

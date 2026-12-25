@@ -453,8 +453,10 @@ fn a_threads_fp_and_vector_state_pay_for_what_they_hold() {
         let mut states: Vec<Box<FpThread>> = Vec::with_capacity(n as usize);
         let h0 = held();
         for _ in 0..n {
-            let mut t = Box::new(FpThread::new());
-            assert!(t.enable_with(&tokens, FpRegs::ZERO));
+            let mut t = Box::new(FpThread::with_spare(
+                kcore::fbox::FBox::try_new(FpRegs::ZERO).unwrap(),
+            ));
+            assert!(t.enable_spare(&tokens));
             states.push(t);
         }
         let heap = held() - h0;
@@ -468,8 +470,10 @@ fn a_threads_fp_and_vector_state_pay_for_what_they_hold() {
             let mut states: Vec<Box<VecThread>> = Vec::with_capacity(n as usize);
             let h0 = held();
             for _ in 0..n {
-                let mut t = Box::new(VecThread::new());
-                assert!(t.enable_with(&tokens, VecRegs::zero(vlenb)));
+                let mut t = Box::new(VecThread::with_spare(
+                    kcore::fbox::FBox::try_new(VecRegs::zero(vlenb)).unwrap(),
+                ));
+                assert!(t.enable_spare(&tokens));
                 states.push(t);
             }
             let heap = held() - h0;
@@ -658,4 +662,52 @@ fn a_queue_drained_by_hot_reads_gives_its_room_back() {
         after < peak / 10,
         "a drained queue holds {after} heap bytes of the {peak} it needed"
     );
+}
+
+/// STR1, STR18: a VMO whose file record was made (by its first stream) holds it (the VMO's own charge, `VMO_RECORD_BYTES`, which covers it), and each stream of it a record in the file's map
+/// (what `STREAM_RECORD_BYTES` charges with the stream's object).
+#[test]
+fn a_file_vmo_and_its_streams_pay_for_what_they_hold() {
+    use kcore::aspace::FileAt;
+    use kcore::job::STREAM_RECORD_BYTES;
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    for n in [8u64, 64] {
+        let mut mm = mm();
+        let mut jobs = Jobs::new();
+        let mut vmos = Vmos::new();
+        vmos.reserve_one().unwrap();
+        let warm = vmos.create(&mut jobs, 1).id;
+        let mut nodes = kcore::hold::UnlinkedNodes::default();
+        let mut node = || kcore::hold::HoldNodes::make(&mut nodes).unwrap();
+        let mut at = FileAt::NEW;
+        assert!(vmos
+            .set_content_size_step(&mut mm, &mut jobs, warm, 10, 1, &mut at)
+            .unwrap());
+        // (STR18: the first stream makes the file's record, with the node made before the section)
+        let mut rec = node();
+        let _ = vmos.stream_new(warm, (3, 0), (node(), &mut rec)).unwrap();
+        let mut ids = Vec::new();
+        let (h0, k0) = (held(), kernel_bytes(&jobs));
+        for _ in 0..n {
+            vmos.reserve_one().unwrap();
+            let id = vmos.create(&mut jobs, 1).id;
+            vmos.set_name(id, a_name()).unwrap();
+            let mut at = FileAt::NEW;
+            assert!(vmos
+                .set_content_size_step(&mut mm, &mut jobs, id, 10, 1, &mut at)
+                .unwrap());
+            let mut rec = node();
+            vmos.stream_new(id, (3, 0), (node(), &mut rec)).unwrap();
+            vmos.stream_new(id, (3, 0), (node(), &mut rec)).unwrap();
+            ids.push(id);
+        }
+        let heap = held() - h0;
+        let paid =
+            kernel_bytes(&jobs) - k0 + (n * (VMO_RECORD_BYTES + 2 * STREAM_RECORD_BYTES)) as i64;
+        println!("{n} file VMOs with two streams each: heap {heap}, charged {paid}");
+        assert!(
+            heap <= paid,
+            "{n} file VMOs hold {heap} heap bytes and are charged {paid} (VMO_RECORD_BYTES {VMO_RECORD_BYTES}, STREAM_RECORD_BYTES {STREAM_RECORD_BYTES})"
+        );
+    }
 }

@@ -334,10 +334,10 @@ pub unsafe extern "C" fn fpurge(_f: *mut crate::file::File) -> c_int {
     0
 }
 
-/// `flock`: advisory locks do nothing here (see `sys/file.h`).
+/// `flock`: a whole-file lock held by the open file description (see `locks.rs`).
 #[no_mangle]
-pub extern "C" fn flock(_fd: c_int, _op: c_int) -> c_int {
-    0
+pub extern "C" fn flock(fd: c_int, op: c_int) -> c_int {
+    crate::fd::locks::flock(fd, op)
 }
 
 // ---- fscanf ----

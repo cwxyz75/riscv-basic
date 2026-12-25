@@ -291,7 +291,7 @@ fn armed_cleanup(w: &mut World) {
     }
     while let Some(o) = w.objs.cx().take_cleanup() {
         match o {
-            kcore::ipc::KObj::Vmo(id) => {
+            kcore::ipc::KObj::Vmo(id, _) => {
                 let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id.id);
             }
             kcore::ipc::KObj::Job(j) => {
@@ -527,7 +527,7 @@ impl PW {
             while let Some(o) = self.objs.cx().take_cleanup() {
                 any = true;
                 match o {
-                    kcore::ipc::KObj::Vmo(id) => {
+                    kcore::ipc::KObj::Vmo(id, _) => {
                         let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id.id);
                     }
                     kcore::ipc::KObj::Job(j) => {
@@ -898,7 +898,7 @@ impl UW {
             while let Some(o) = self.us.objs().take_cleanup() {
                 any = true;
                 match o {
-                    kcore::ipc::KObj::Vmo(id) => {
+                    kcore::ipc::KObj::Vmo(id, _) => {
                         let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id.id);
                     }
                     kcore::ipc::KObj::Job(j) => {
@@ -1796,14 +1796,18 @@ fn pager_setup(w: &mut UW) {
         )
         .unwrap()
     };
-    let vmo = w.vmos.create_pager_in(
-        &mut w.jobs,
-        8,
-        JobId::ROOT,
-        (id, Some(pobj)),
-        0x77,
-        w.vmos.host_uids(1),
-    );
+    let vmo = w
+        .vmos
+        .create_pager_file_in(
+            &mut w.jobs,
+            JobId::ROOT,
+            (id, Some(pobj)),
+            0x77,
+            (8 * 4096, 1),
+            w.vmos.host_uids(1),
+            0,
+        )
+        .unwrap();
     let src = w.vmos.create(&mut w.jobs, 2).id;
     w.vmos
         .write(&mut w.mm, &mut w.jobs, src, 0, &[0x42; 2 * 4096])
@@ -1820,7 +1824,7 @@ fn pager_setup(w: &mut UW) {
         .unwrap()
         .0
     };
-    let vh = handle(w, vmo, Rights::PAGER_VMO);
+    let vh = handle(w, vmo, Rights::PAGER_FILE);
     let sh = handle(w, w.vmos.vr(src), Rights::VMO);
     let mut env = ksys::pager::HostEnv::new(&w.us, &w.jobs);
     for (tid, page) in [(10, 3), (11, 4)] {
@@ -1882,7 +1886,7 @@ fn pager_close(w: &mut UW) -> kcore::ipc::PagerObj {
     while let Some(o) = w.us.objs().take_cleanup() {
         match o {
             kcore::ipc::KObj::Pager(b) => body = Some(b),
-            kcore::ipc::KObj::Vmo(id) => {
+            kcore::ipc::KObj::Vmo(id, _) => {
                 let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id.id);
             }
             kcore::ipc::KObj::Job(j) => ksys::job_object_destroyed(&mut w.us, &mut w.jobs, &j),

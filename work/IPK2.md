@@ -8,7 +8,7 @@ complexity: H
 change_risk: H
 epic: ipc-kernel
 blocked_by: [DSC0]
-refs: [IPK0, OD388, OD406, OD425, OD429, T364, Q-PIPEWRITE, KERNEL-V1-SPEC, INVARIANTS, SYSCALLS]
+refs: [IPK0, OD388, OD406, OD425, OD429, T364, Q-PIPEWRITE, KERNEL-V1-SPEC, INVARIANTS, SYSCALLS, OD454]
 ---
 
 ## Today
@@ -26,7 +26,7 @@ refs: [IPK0, OD388, OD406, OD425, OD429, T364, Q-PIPEWRITE, KERNEL-V1-SPEC, INVA
    1. before locks: small writes stage on the stack or in a slab buffer; larger ones into pages, charging each page as it is taken and stopping at the first refusal;
    2. under the pair: fill the tail page, then link staged pages (at most 17 moves). With no charged page, an empty end uses its reserve;
    3. after: give back unused pages and their charge.
-   - If staging gets nothing and the end's reserve is free, the writer claims the reserve under the pair (one bit, O(1)), copies up to 4,096 bytes into it with no lock held, and links it under the pair. A reader sees none of those bytes until then; a second writer finds the reserve claimed and stages or waits as usual; a writer that dies holding the claim gives it back in its unwind. So a write of up to `PIPE_BUF` bytes to an empty socket, ATOMIC or not, succeeds even when the heap is out (OD440).
+   - If staging gets nothing and the end's reserve is free, the writer claims the reserve under the pair (one bit, O(1)), copies up to 4,096 bytes into it with no lock held, and links it under the pair. A reader sees none of those bytes until then; a second writer finds the reserve claimed and stages or waits as usual; a writer that dies holding the claim gives it back in its unwind. **It never waits for a server with the claim** (CONCURRENCY rule 4): if a page of the caller's buffer has to be fetched, it gives the reserve back, waits, and begins again. So a write of up to `PIPE_BUF` bytes to an empty socket, ATOMIC or not, succeeds even when the heap is out (OD440).
 4. **Refusals.** With unread bytes: SHOULD_WAIT. With none, the reserve takes it. So QUOTA is no longer an answer of `socket_write`.
 5. **A read** claims pages, copies with no lock held, and commits by unlinking at most 17 pages, freed after the locks.
 6. **WRITABLE** becomes "`room >= need`":
@@ -45,6 +45,7 @@ A run of mixed tiny and page-sized writes can hold about twice its bytes in page
 - **Host, model** (`socket_port_model.rs` rewritten): bytes and order against a reference; WRITABLE equals "a write of `need` would fit" after every step; charges equal pages; with the job at its limit and the buffer half full, a writer is told once and woken once per page read.
 - **Host, work count** (written first, fails today): bytes copied and pages moved under the locks per call are the same at capacities of 64 KiB and 16 MiB with the queue nearly full.
 - **Host, allocation failure:** refuse each allocation in turn: an empty socket always takes an ordinary write.
+- **Suite:** `a_writer_whose_buffer_waits_for_a_pager_does_not_hold_the_reserve`: with the heap refused, another writer to the same empty socket finishes meanwhile.
 - **Loom:** two writers and a reader around an `ATOMIC` refusal: no torn record and no lost raise. Negative control: clear `need` on any read.
 - **Suite:** `an_empty_socket_takes_a_write_at_a_spent_quota`, `a_pipe_write_of_pipe_buf_never_interleaves`, `a_capacity_of_one_mebibyte_is_filled_and_drained`, `a_pair_at_the_jobs_limit_is_refused_at_creation`. Rewrite NR14's tests, `socket_memory_is_bounded` and NET14 and NET15's.
 - Q-PIPEWRITE is answered by OD429: close it. Census boot. **Fable review**, Opus re-review of the write path.

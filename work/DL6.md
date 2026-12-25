@@ -8,7 +8,7 @@ complexity: H
 change_risk: H
 epic: dynlink
 blocked_by: [DL5]
-refs: [DL0, DL2, DL5, FA0, FA5, OD423, OD128, USER-VIEW-SPEC, AC1b]
+refs: [DL0, DL2, DL5, FA0, FA5, OD423, OD128, USER-VIEW-SPEC, AC1b, OD454]
 ---
 
 **The owner's rulings (2026-12-17, OD423):**
@@ -41,7 +41,7 @@ refs: [DL0, DL2, DL5, FA0, FA5, OD423, OD128, USER-VIEW-SPEC, AC1b]
 
 1. **What goes in `libos.so`:**
    - the oslibc C surface (POSIX and C);
-   - a **C-ABI rt surface** for Rust programs, `os_*` functions: files (open, read, write, stat, readdir, attributes, get_vmo), net (connect, send, recv, resolve), spawn and launch (by argv, env and handle roles, never the startup encoding), clock, random, the heap (`os_alloc`, `os_free`, fallible), sync (opaque futex-based primitives), threads, startup (args, env, handle by role), exit and atexit;
+   - a **C-ABI rt surface** for Rust programs, `os_*` functions: files (open, read, write, stat, readdir, attributes, `get_file`: it answers a **File** (STR20), so it is not called `get_vmo` in a surface that is about to be fixed, whatever the protocol's operation is called), net (connect, send, recv, resolve), spawn and launch (by argv, env and handle roles, never the startup encoding), clock, random, the heap (`os_alloc`, `os_free`, fallible), sync (opaque futex-based primitives), threads, startup (args, env, handle by role), exit and atexit;
    - the singletons;
    - the loader (DL1).
    - **Every call returns a status. No call returns a Rust type, panics across the boundary, or allocates without being able to say no** (falloc).

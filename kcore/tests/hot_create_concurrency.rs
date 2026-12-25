@@ -462,10 +462,13 @@ fn full_creator(reg: Arc<kcore::ipc::KOwned>) -> FullMade {
             thread::yield_now();
             let o = r.create_charged(
                 &mut t,
-                KObj::Vmo(VmoRef {
-                    id: 8 + round,
-                    uid: 8 + round,
-                }),
+                KObj::Vmo(
+                    VmoRef {
+                        id: 8 + round,
+                        uid: 8 + round,
+                    },
+                    0,
+                ),
                 None,
             );
             assert!(t.is_empty(), "the ticket was used");
@@ -481,7 +484,7 @@ fn full_creator(reg: Arc<kcore::ipc::KOwned>) -> FullMade {
     thread::yield_now();
     if let Some(p) = promised {
         made.slots.push(p.index());
-        let o = r.create_promised(p, KObj::Vmo(VmoRef { id: 9, uid: 9 }), None);
+        let o = r.create_promised(p, KObj::Vmo(VmoRef { id: 9, uid: 9 }, 0), None);
         made.koids.push(r.shared().koid_of(o).unwrap());
         made.objs.push(o);
         full_audit(r);

@@ -171,13 +171,21 @@ struct Trust {
 #[derive(Clone, Copy)]
 enum Stdio {
     Streams(ProcIo),
-    Handles([u64; 3]),
+    /// A spawn request's three handles and the streams of the standard streams that are files (0: none), stdin, stdout, stderr (STR9).
+    Handles([u64; 3], [u64; 3]),
 }
 
 /// A spawn request's handles go away with a start that fails before it uses them.
 fn drop_stdio(stdio: Stdio) {
-    if let Stdio::Handles(h) = stdio {
+    if let Stdio::Handles(h, streams) = stdio {
         close_all(&h);
+        close_all(
+            &streams
+                .iter()
+                .copied()
+                .filter(|&s| s != 0)
+                .collect::<Vec<_>>(),
+        );
     }
 }
 
@@ -263,6 +271,8 @@ struct Accts {
     on: bool,
     /// On the memory filesystem: its root, in an account of its own.
     mem: Option<Fs>,
+    /// On `/proc` (STR12: the renderings a program opens are charged to its account there): the root of `procd`, in an account of its own.
+    proc: Option<Fs>,
     /// On each volume (by its registry name `vol-<name>`): the volume's root, in an account of its own.
     vols: Vec<(Vec<u8>, Fs)>,
 }
@@ -273,6 +283,7 @@ impl Default for Accts {
             limits: svc::DEFAULT_LIMITS,
             on: false,
             mem: None,
+            proc: None,
             vols: Vec::new(),
         }
     }
@@ -285,6 +296,9 @@ impl Accts {
     fn close(self) {
         if let Some(m) = self.mem {
             m.close();
+        }
+        if let Some(p) = self.proc {
+            p.close();
         }
         for (_, v) in self.vols {
             v.close();
@@ -991,7 +1005,7 @@ impl Os {
             served = 4;
         }
         while keep && served < 4 {
-            let mut hs = [0u64; proto::spawn::HANDLES_WITH_VMO + 1];
+            let mut hs = [0u64; proto::spawn::MAX_HANDLES + 1];
             let Some(ch) = self.chains.broker(pid).map(|b| b.ch) else {
                 break;
             };
@@ -1218,15 +1232,15 @@ impl Os {
                         return false;
                     }
                     Strings::Unread => {
-                        if hs.len() != proto::spawn::HANDLES_WITH_VMO {
+                        if hs.len() != head.handle_count() {
                             close_all(hs);
                             reply(proto::file::status::BAD_REQUEST, 0, None);
                             return false;
                         }
                         // (T377, AVR5: the VMO is the program's, whatever backs it: read with read requests, charged to the asking program's job and bound on the shell's
                         // port, the request pending until the read has ended; the shell makes no thread and names no job of its own)
-                        let vmo = hs[proto::spawn::HANDLES];
-                        let streams = hs[..proto::spawn::HANDLES].to_vec();
+                        let vmo = hs[hs.len() - 1];
+                        let streams = hs[..hs.len() - 1].to_vec();
                         let len = head.strings_len;
                         let key = u64::from(asker);
                         let payer = self.chains.broker(asker).map_or(0, |b| b.job);
@@ -1291,7 +1305,7 @@ impl Os {
                         return again;
                     }
                 }
-                hs = &hs[..proto::spawn::HANDLES];
+                hs = &hs[..head.handle_count() - usize::from(head.in_vmo)];
                 match head.with_strings(&block) {
                     Ok(r) => r,
                     Err(e) => {
@@ -1410,10 +1424,25 @@ impl Os {
                 return false;
             }
         };
-        if hs.len() != proto::spawn::HANDLES {
+        if hs.len() != req.handle_count() {
             close_all(hs);
             reply(proto::file::status::BAD_REQUEST, 0, None);
             return false;
+        }
+        // (the streams of the standard streams that are files follow the three handles, in the order of their bits)
+        let mut streams = [0u64; 3];
+        let mut extra = hs[proto::spawn::HANDLES..].iter().copied();
+        for (i, bit) in [
+            proto::spawn::FLAG_STDIN_STREAM,
+            proto::spawn::FLAG_STDOUT_STREAM,
+            proto::spawn::FLAG_STDERR_STREAM,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if req.streams & bit != 0 {
+                streams[i] = extra.next().unwrap_or(0);
+            }
         }
         let root = self.chains.broker(asker).map_or(0, |b| b.root);
         // (bytes, not text: a file name given to `xargs` or `find -exec` need not be UTF-8)
@@ -1446,7 +1475,7 @@ impl Os {
             &prog,
             &argv,
             &env,
-            Stdio::Handles([hs[0], hs[1], hs[2]]),
+            Stdio::Handles([hs[0], hs[1], hs[2]], streams),
             Some(&mut b),
         );
         // (the broker was taken out above, so the table has room for it again; if it has not, the program's broker is closed: it can start no more)
@@ -1816,6 +1845,31 @@ impl Os {
             }
             _ => {}
         }
+        // and on `/proc`, the same way (a program that opens many files there meets its own limit)
+        let minted = match parent.as_deref_mut() {
+            Some(p) => p.accts.proc.as_mut(),
+            None => self.proc_root.as_mut(),
+        }
+        .map(|src| {
+            // (`/proc` is read-only: the account's root has the rights the shell's connection to it has)
+            src.account(
+                l.conns,
+                l.inflight,
+                l.held_bytes,
+                l.file_bytes_wire(),
+                rights::READ | rights::ENUMERATE,
+            )
+            .map_err(i32::from)
+        });
+        match minted {
+            Some(Ok(a)) => accts.proc = Some(a),
+            Some(Err(e)) if shell_core::account_refusal_ends_start(e) => {
+                drop_stdio(stdio);
+                accts.close();
+                return Err(refused("an account on /proc", e));
+            }
+            _ => {}
+        }
         let r = self.start_inner(pid, prog, argv, env, stdio, parent, &mut accts);
         match (&r, self.pending_broker.as_mut()) {
             // the broker keeps the program's accounts for its children
@@ -1972,7 +2026,7 @@ impl Os {
         let trust = self.trusted.iter().position(|t| t.name == name);
         let trusted = trust.is_some_and(|t| self.trusted[t].root);
         let (stdin, stdout, stderr) = match stdio {
-            Stdio::Handles([a, b, c]) => (a, b, c),
+            Stdio::Handles([a, b, c], _) => (a, b, c),
             Stdio::Streams(io) => {
                 let Some(stdin) = self.forward_stream(io.stdin, true) else {
                     sys::handle_close(vmo);
@@ -2009,6 +2063,12 @@ impl Os {
             None
         };
         let mut forward: Vec<u64> = alloc::vec![stdin, stdout, stderr];
+        // (STR9: the stream of a standard stream that is a file travels beside its connection, a role of its own)
+        let file_streams = match stdio {
+            Stdio::Handles(_, s) => s,
+            Stdio::Streams(_) => [0; 3],
+        };
+        forward.extend(file_streams.iter().copied().filter(|&s| s != 0));
         // (QDEF1: a connection or a directory the program is owed and the machine had no room to make refuses the start, as no memory or a limit; it is never
         // started without it. What is refused for another reason, a server that is not there, still leaves the mount out)
         macro_rules! refuse_room {
@@ -2023,6 +2083,16 @@ impl Os {
             let mut built = [(Role::Stdin, 0), (Role::Stdout, 1), (Role::Stderr, 2)]
                 .iter()
                 .all(|&(r, i)| startup.push_role(r, i).is_ok());
+            let mut next = 3;
+            for (role, h) in [Role::StdinStream, Role::StdoutStream, Role::StderrStream]
+                .into_iter()
+                .zip(file_streams)
+            {
+                if h != 0 {
+                    built = built && startup.push_role(role, next).is_ok();
+                    next += 1;
+                }
+            }
             if argv.is_empty() {
                 built = built && startup.push_arg(prog).is_ok();
             }
@@ -2155,7 +2225,7 @@ impl Os {
                 Err(_) => {}
             }
         }
-        if let Some(d) = self.proc_root.as_mut() {
+        if let Some(d) = accts.proc.as_mut().or(self.proc_root.as_mut()) {
             match d.clone_conn(rights::READ | rights::ENUMERATE) {
                 Ok(c) => {
                     if ns_push(
@@ -3234,8 +3304,10 @@ impl Os {
     /// Write a file (create or truncate; or append).
     fn store(&mut self, path: &str, bytes: &[u8], append: bool) -> Result<(), HostError> {
         let rel = self.rel_path(path)?;
+        // (`>>`: the stream a server that stores by stream sends has APPEND from the open, so the end is found by the write that lands there, in one call; a server that
+        // sends none is asked for the length and written to)
         let fl = if append {
-            flags::CREATE
+            flags::CREATE | flags::APPEND
         } else {
             flags::CREATE | flags::TRUNCATE
         };
@@ -3247,11 +3319,14 @@ impl Os {
         let Some((tmp, under)) = target else {
             return Err(HostError::Denied);
         };
-        let mut f = tmp
-            .open(&under, fl, rights::READ | rights::WRITE)
-            .map_err(host_err)?;
-        let off = if append { f.size().unwrap_or(0) } else { 0 };
-        let r = f.write_all(off, bytes);
+        let mut f = tmp.open(&under, fl, rights::WRITE).map_err(host_err)?;
+        // (a stream with APPEND ignores the offset)
+        let r = if append && f.stream == 0 {
+            // (no stream: the end is the server's size now)
+            f.size().and_then(|end| f.write_all(end, bytes))
+        } else {
+            f.write_all(0, bytes)
+        };
         f.close();
         r.map_err(host_err)
     }
@@ -3349,6 +3424,9 @@ pub fn app_main() -> i32 {
     }
     sh.legacy = true;
     sh.help = String::from(HELP);
+    // (the terminal goes raw **before** the banner and the first prompt: a byte typed once the prompt is out would otherwise reach the console server's line editor, which echoes
+    // it, and the switch to raw mode discards what that editor holds: the first characters of the first command were lost, `sh: o: not found` for `echo release`)
+    sh.host.go_raw();
     sh.host.say(BANNER);
     ish::repl::run_interactive(&mut sh)
 }

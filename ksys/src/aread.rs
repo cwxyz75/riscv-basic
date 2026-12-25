@@ -50,8 +50,33 @@ pub fn create_in<M: PhysMem>(
     who: (Tid, u8),
     a: &[u64; 6],
 ) -> Result<Created, Status> {
-    let (id, payer, offset, length) = admit_in(objs, (handles, job), mem, a)?;
-    make_in(objs, handles, mem, (id, offset, length), (payer, who))
+    let (id, payer, offset, length, (viewed, file)) = admit_in(objs, (handles, job), mem, a)?;
+    // (STR7: a request made from a File that `file_create` made is counted in the file's `outside` from here, in a section of its own, until its object's destruction (`kernel::user::wake`); undone if it is not made)
+    let counted = viewed && count_view(mem, id);
+    let made = make_in(
+        objs,
+        handles,
+        mem,
+        (id, offset, length),
+        (payer, who, (counted, file)),
+    );
+    if made.is_err() && counted {
+        let f = mem.fam(id);
+        f.vmos.file_out_drop(id.id, kcore::aspace::Hold::NONE);
+        mem.end();
+    }
+    made
+}
+
+/// Count one holder outside the file's maker (a read request made from a view), in a section of the VMO's family that ends here; false for a VMO that has no content size. A frame of its own (KT13).
+#[inline(never)]
+fn count_view<M: PhysMem>(mem: &mut dyn MemAccess<M>, id: kcore::aspace::VmoRef) -> bool {
+    let counted = mem
+        .fam(id)
+        .vmos
+        .file_out_add(id.id, kcore::aspace::Hold::NONE);
+    mem.end();
+    counted
 }
 
 /// The size in pages and the kind of the VMO, read in a section of its family that ends here (the family's section ends before an object is made: `OBJ` comes before `VMO`). A frame
@@ -69,6 +94,26 @@ fn size_of_vmo<M: PhysMem>(
     r
 }
 
+/// [`admit_in`]'s first step: the VMO or File the request reads, and whether the handle was a counted File and any File. A frame of its own (KT13).
+#[inline(never)]
+fn admit_handle(
+    objs: &mut Kobjs,
+    handles: &klock::htcell::HtCell,
+    h: u64,
+) -> Result<(kcore::aspace::VmoRef, (bool, bool)), Status> {
+    let held = ipc::vmo_or_file_of(objs.registry_for_call(), handles, Handle(h), Rights::READ)?;
+    Ok((held.vmo, (held.counted(), held.file)))
+}
+
+/// What [`admit_in`] settles: the VMO, the payer, the range and whether the handle was a counted File and any File.
+type Admitted = (
+    kcore::aspace::VmoRef,
+    kcore::job::Payer,
+    u64,
+    usize,
+    (bool, bool),
+);
+
 /// The checks of [`create_in`], in the order of SYSCALLS.md: the VMO and the job's handles, the policy, the range and the length. A frame of its own (KT13).
 #[inline(never)]
 fn admit_in<M: PhysMem>(
@@ -76,13 +121,9 @@ fn admit_in<M: PhysMem>(
     (handles, job): (&klock::htcell::HtCell, JobId),
     mem: &mut dyn MemAccess<M>,
     a: &[u64; 6],
-) -> Result<(kcore::aspace::VmoRef, kcore::job::Payer, u64, usize), Status> {
-    let id = ipc::vmo_of(
-        objs.registry_for_call(),
-        handles,
-        Handle(a[0]),
-        Rights::READ,
-    )?;
+) -> Result<Admitted, Status> {
+    // (STR20: a VMO or a File)
+    let (id, sides) = admit_handle(objs, handles, a[0])?;
     let payer = crate::payer_admit(
         objs.registry_for_call(),
         handles,
@@ -102,7 +143,7 @@ fn admit_in<M: PhysMem>(
     if kind == Some(kcore::aspace::VmoKind::Device) {
         return Err(Status::NotSupported);
     }
-    Ok((id, payer, offset, length as usize))
+    Ok((id, payer, offset, length as usize, sides))
 }
 
 /// The end of [`create_in`], after every check: the charge's quota, then the record, the cell, the object and its handle, and the object's name in the record. A frame of its own (KT13).
@@ -112,11 +153,11 @@ fn make_in<M: PhysMem>(
     handles: &klock::htcell::HtCell,
     mem: &mut dyn MemAccess<M>,
     args: (kcore::aspace::VmoRef, u64, usize),
-    (payer, who): (kcore::job::Payer, (Tid, u8)),
+    (payer, who, view): (kcore::job::Payer, (Tid, u8), (bool, bool)),
 ) -> Result<Created, Status> {
     let job = payer.job();
     let mut q = Quota::new(mem.ledger(), payer);
-    let (handle, obj, addr) = make_seeded(objs, handles, &mut q, args, (job, who))?;
+    let (handle, obj, addr) = make_seeded(objs, handles, &mut q, args, (job, who, view))?;
     req_at(addr).set_obj(obj);
     Ok(Created { handle, obj, addr })
 }
@@ -128,9 +169,9 @@ fn make_seeded(
     handles: &klock::htcell::HtCell,
     q: &mut Quota,
     args: (kcore::aspace::VmoRef, u64, usize),
-    (job, who): (JobId, (Tid, u8)),
+    (job, who, view): (JobId, (Tid, u8), (bool, bool)),
 ) -> Result<(Handle, ObjId, usize), Status> {
-    let seed = seed_of(args, (job, who))?;
+    let seed = seed_of(args, (job, who), view)?;
     ipc::read_request_create_in(objs, handles.held_mut(), q, seed)
 }
 
@@ -139,6 +180,7 @@ fn make_seeded(
 fn seed_of(
     (id, offset, length): (kcore::aspace::VmoRef, u64, usize),
     (job, who): (JobId, (Tid, u8)),
+    (view, file): (bool, bool),
 ) -> Result<kcore::aread::Seed, Status> {
     Ok(kcore::aread::Seed {
         vmo: id,
@@ -149,6 +191,8 @@ fn seed_of(
         tid: who.0,
         prio: who.1,
         length,
+        view,
+        file,
     })
 }
 
@@ -277,28 +321,34 @@ fn read_run<M: PhysMem>(
 ) -> Option<Got> {
     let mut at = ReadAt::NEW;
     let id = rq.vmo;
+    // (STR3: a read of a file VMO ends at its content size, read in the first section of the run, and answers short: the bytes it moved are its answer)
+    let mut run = Run {
+        n,
+        short: false,
+        first: true,
+    };
     loop {
-        let f = mem.fam(id);
-        let mut dest = rq.dest(cursor);
-        match f
-            .vmos
-            .read_step_into(f.mm, id.id, from, n, &mut dest, &mut at)
-        {
+        let mut f = mem.fam(id);
+        match read_slice(&mut f, rq, (from, cursor), (&mut run, &mut at)) {
             Ok(true) => {
                 mem.end();
-                rq.set_cursor(cursor.saturating_add(n));
-                return None;
+                rq.set_cursor(cursor.saturating_add(run.n));
+                return run_done(run.short);
             }
             // (the slice's budget ended: the section ends and the next opens by the VmoRef, VID4)
             Ok(false) => mem.end(),
             Err(VmoError::NeedPager | VmoError::Busy) => {
                 let need = f.vmos.take_need();
                 mem.end();
-                rq.set_cursor(cursor.saturating_add(at.done().min(n)));
+                rq.set_cursor(cursor.saturating_add(at.done().min(run.n)));
                 return Some(match need {
                     Some(n) => Got::Need(n),
                     None => Got::Failed(Status::BadState),
                 });
+            }
+            // (STR3: a cut of the file moved the end under the read: what it read before is its answer)
+            Err(VmoError::OutOfRange) if f.vmos.is_pager(id.id) => {
+                return cut_short(mem, rq, cursor.saturating_add(at.done().min(run.n)));
             }
             Err(e) => {
                 mem.end();
@@ -306,6 +356,63 @@ fn read_run<M: PhysMem>(
             }
         }
     }
+}
+
+/// What one run of a read still has to move: the bytes (`n`, cut at a file's content size), whether the cut made it short, and whether the first section has still to look at the end.
+struct Run {
+    n: usize,
+    short: bool,
+    first: bool,
+}
+
+/// One section's slice of a run: in the first, the end of a file VMO a pager made (STR3: its content size, which cuts the run), then the bytes into the request's buffer
+/// (`Vmos::read_step_into`). A frame of its own (KT13).
+#[inline(never)]
+fn read_slice<M: PhysMem>(
+    f: &mut kcore::vmofam::Sec<'_, M>,
+    rq: &ReadReq,
+    (from, cursor): (u64, usize),
+    (run, at): (&mut Run, &mut ReadAt),
+) -> Result<bool, VmoError> {
+    if core::mem::take(&mut run.first) {
+        (run.n, run.short) = file_room(f.vmos, rq.vmo.id, from, (run.n, rq.file));
+    }
+    if run.n == 0 {
+        return Ok(true);
+    }
+    let mut dest = rq.dest(cursor);
+    f.vmos
+        .read_step_into(f.mm, rq.vmo.id, from, run.n, &mut dest, at)
+}
+
+/// The end of a run that read all it asked: `None` to go on, or `Done` when a file's end made it short. A frame of its own (KT13).
+#[inline(never)]
+fn run_done(short: bool) -> Option<Got> {
+    short.then_some(Got::Done)
+}
+
+/// A read the end of a file moved under (STR3): what it read before is its answer. A frame of its own (KT13).
+#[inline(never)]
+fn cut_short<M: PhysMem>(mem: &mut dyn MemAccess<M>, rq: &ReadReq, cursor: usize) -> Option<Got> {
+    mem.end();
+    rq.set_cursor(cursor);
+    Some(Got::Done)
+}
+
+/// The bytes of a run of `n` from byte `from` that the file holds, and whether that is fewer than `n`. A read request on a **File** ends at the file's content size, whatever backs it (STR20); on a VMO handle it is `n`, except for a pager's VMO (STR3, STR22), which ends at its content size. A frame of its own (KT13).
+#[inline(never)]
+fn file_room(
+    vmos: &kcore::aspace::Vmos,
+    id: u64,
+    from: u64,
+    (n, file): (usize, bool),
+) -> (usize, bool) {
+    if !file && !vmos.is_pager(id) {
+        return (n, false);
+    }
+    let content = vmos.file_content(id).map_or(0, |c| c.0);
+    let room = usize::try_from(content.saturating_sub(from)).unwrap_or(usize::MAX);
+    (room.min(n), room < n)
 }
 
 /// What the registration of a request found.
@@ -477,7 +584,8 @@ pub fn result_look(
         match rq.outcome() {
             None => Err(Status::ShouldWait),
             Some(Ok(())) if capacity < rq.length as u64 => Err(Status::BufferTooSmall),
-            Some(Ok(())) => Ok((0, rq.length)),
+            // (STR3: the bytes the read moved, which are fewer than its length when a file's end cut it)
+            Some(Ok(())) => Ok((0, rq.cursor())),
             Some(Err(s)) => Ok((i64::from(s.code()) as u64, 0)),
         }
     })
@@ -497,7 +605,7 @@ pub fn result_piece(
 ) -> Result<usize, Status> {
     ipc::with_read_request(reg, obj, |addr| {
         let rq = req_at(addr);
-        if rq.length != len || !matches!(rq.outcome(), Some(Ok(()))) {
+        if rq.cursor() != len || !matches!(rq.outcome(), Some(Ok(()))) {
             return Err(Status::BadState);
         }
         Ok(rq.take_bytes(at, out))

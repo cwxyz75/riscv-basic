@@ -155,6 +155,69 @@ static int offsets(void) {
     return 0;
 }
 
+/* STR11: a program started with a descriptor as its standard output (`posix_spawn`; the suite serves the start and runs this program again as `fork spawnchild`) shares
+ * the open file description: its output continues the parent's offset, and the parent's goes on from where the child's ended. `self` is this program's name. */
+static int spawnoffset(const char *self) {
+    int fd = open("spawn-offset.txt", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return 1;
+    if (write(fd, "abc", 3) != 3) return 2;
+    int was_in = dup(0), was_out = dup(1); /* (the suite gives no standard streams at all) */
+    if (dup2(fd, 0) != 0 || dup2(fd, 1) != 1) return 3;
+    char *av[] = {(char *)self, "fork", "spawnchild", NULL};
+    pid_t p = -1;
+    int r = posix_spawn(&p, self, NULL, NULL, av, environ);
+    if (was_in >= 0) { dup2(was_in, 0); close(was_in); } else close(0);
+    if (was_out >= 0) { dup2(was_out, 1); close(was_out); } else close(1);
+    if (r) return 4;
+    if (wait_code(p) != 0) return 5;
+    if (lseek(fd, 0, SEEK_CUR) != 6) return 6; /* the child's three bytes moved our offset */
+    if (write(fd, "ghi", 3) != 3) return 7;
+    char b[9];
+    if (pread(fd, b, 9, 0) != 9 || memcmp(b, "abcdefghi", 9)) return 8;
+    close(fd);
+    unlink("spawn-offset.txt");
+    return 0;
+}
+
+/* (the started program of `spawnoffset`: its standard output is the parent's file) */
+static int spawnchild(void) {
+    return write(1, "def", 3) == 3 ? 0 : 1;
+}
+
+/* STR11: a process killed while it writes leaves the description it shares with its parent whole: every byte it wrote moved the one offset, the parent's next write
+ * follows the last of them, and nothing is left for the suite to find in the job (the offset is the stream's, not a page the processes keep). */
+static int killedwriting(void) {
+    int fd = open("killed-writing.txt", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    int up[2];
+    if (fd < 0 || pipe(up)) return 1;
+    pid_t p = fork();
+    if (p < 0) return 2;
+    if (p == 0) {
+        char buf[100];
+        memset(buf, 'x', sizeof buf);
+        if (write(fd, buf, sizeof buf) != (ssize_t)sizeof buf || write(up[1], "r", 1) != 1) _exit(1);
+        for (;;) {
+            if (write(fd, "x", 1) != 1) _exit(2);
+        }
+    }
+    char c;
+    if (read(up[0], &c, 1) != 1) return 3; /* it is writing */
+    if (kill(p, SIGKILL)) return 4;
+    int st;
+    if (waitpid(p, &st, 0) != p || !WIFSIGNALED(st) || WTERMSIG(st) != SIGKILL) return 5;
+    struct stat sb;
+    off_t at = lseek(fd, 0, SEEK_CUR);
+    if (fstat(fd, &sb) || at < 101 || sb.st_size != at) return 6; /* every byte it wrote moved the one offset, none past it */
+    if (write(fd, "Z", 1) != 1) return 7;
+    if (lseek(fd, 0, SEEK_CUR) != at + 1) return 8;
+    char z;
+    if (pread(fd, &z, 1, at) != 1 || z != 'Z') return 9;
+    if (pread(fd, &z, 1, at - 1) != 1 || z != 'x') return 10;
+    close(fd);
+    unlink("killed-writing.txt");
+    return 0;
+}
+
 /* A child that is killed (blocked in a read, or running) goes without a trace: the suite looks at the job afterwards. */
 static int killed(void) {
     int fds[2];
@@ -517,7 +580,170 @@ static int shellwait(void) {
     return kill(12345, SIGUSR1) == 0 ? 0 : 1;
 }
 
-int fork_test(const char *which) {
+/* STR23 (OD446): `fork` of a process with a writable private mapping of a file, over a disk file and over a /tmp file alike (the suite runs it on both): it worked over /tmp and was ENOMEM over a
+ * disk file. The child is a SNAPSHOT of the private copy: the pages the copy has written are fixed for both, a page neither has written is still the file's and follows it for both. */
+static int privfile_make(const char *dir, const char *name, char *path, size_t n) {
+    snprintf(path, n, "%s/%s", dir, name);
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return -1;
+    char page[4096];
+    for (int k = 0; k < 4; k++) {
+        memset(page, 'A' + k, sizeof page);
+        if (write(fd, page, sizeof page) != (ssize_t)sizeof page) return -1;
+    }
+    return fd;
+}
+
+/* Map, write, fork; neither side sees the other's later writes; a page nobody wrote follows the file for both (the parent writes the file after the fork); the parent lets go of its copy first and the
+ * child still reads, and writes, every page; and the file is unlinked at the end. (What the file's maker hears of its holders, with the parent first and with the child first, is `a_forked_private_mapping_over_a_pagers_file_lets_it_go`, which runs the same fork by `process_clone_region`.) */
+static int privatefile(const char *dir) {
+    char path[256];
+    int fd = privfile_make(dir, "forkpriv.dat", path, sizeof path);
+    if (fd < 0) return 1;
+    char *m = mmap(NULL, 4 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    if (m == MAP_FAILED) return 2;
+    m[0] = 'P'; /* page 0 is the copy's own now; the file's says 'A' */
+    if (m[2 * 4096] != 'C') return 3; /* page 2 is the file's: read */
+    int toc[2], top[2];
+    if (pipe(toc) || pipe(top)) return 4;
+    pid_t p = fork();
+    if (p < 0) return 5; /* ENOMEM over a disk file before STR23 */
+    if (p == 0) {
+        int bad = 0;
+        if (m[0] != 'P' || m[4096] != 'B' || m[2 * 4096] != 'C' || m[3 * 4096] != 'D') bad = 1; /* as at the fork */
+        m[1] = 'c';
+        m[4096 + 1] = 'd'; /* the child's own writes: pages 0 and 1 */
+        char c = 'r';
+        write(top[1], &c, 1);
+        read(toc[0], &c, 1); /* the parent has written its own, and the file; and has let go of its copy */
+        if (m[1] != 'c' || m[2] != 'A' || m[4096 + 1] != 'd' || m[4096 + 2] != 'B') bad = 2; /* the parent's writes are not the child's */
+        if (m[3 * 4096] != 'Z') bad = 3; /* a page nobody wrote follows the file: the parent's write to the file */
+        if (m[2 * 4096] != 'C') bad = 4;
+        m[2 * 4096 + 5] = 'k'; /* a page the child had not written, written now: its own, and the rest of the page is the file's */
+        if (m[2 * 4096] != 'C' || m[2 * 4096 + 5] != 'k') bad = 5;
+        _exit(bad);
+    }
+    char c;
+    read(top[0], &c, 1);
+    if (m[1] != 'A' || m[4096 + 1] != 'B') return 6; /* the child's writes are not ours */
+    m[2] = 'p';
+    m[4096 + 2] = 'q';
+    if (pwrite(fd, "Z", 1, 3 * 4096) != 1) return 7;
+    if (m[2] != 'p' || m[4096 + 2] != 'q' || m[3 * 4096] != 'Z') return 8; /* ours, and the file's page 3 as the file has it now */
+    if (munmap(m, 4 * 4096) != 0) return 9; /* the parent lets go of its copy first: the child holds the file */
+    write(toc[1], &c, 1);
+    int code = wait_code(p);
+    if (code != 0) return 100 + code;
+    /* a second fork of a mapping, and the one after: no layer is lost or added by what is read */
+    char *n = mmap(NULL, 4 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    if (n == MAP_FAILED) return 10;
+    n[4096] = 'N';
+    for (int i = 0; i < 3; i++) {
+        p = fork();
+        if (p < 0) return 11;
+        if (p == 0) _exit(n[4096] == 'N' && n[0] == 'A' && n[3 * 4096] == 'Z' ? 0 : 1);
+        n[4096 + 1] = (char)('1' + i);
+        if (wait_code(p) != 0) return 12;
+    }
+    close(fd);
+    if (unlink(path) != 0) return 13;
+    return n[4096] == 'N' && n[4096 + 1] == '3' ? 0 : 14;
+}
+
+/* A cut under the pair: the file is cut to one page and grown again while a private copy of it is mapped by the parent and a SNAPSHOT of it by the child (every page read before: the translations are the file's
+ * frames). What each wrote stays its own; what neither wrote reads zeros after the growth, in both, whatever the pages held before. */
+static int privatecut(const char *dir) {
+    char path[256];
+    int fd = privfile_make(dir, "forkcut.dat", path, sizeof path);
+    if (fd < 0) return 1;
+    char *m = mmap(NULL, 4 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    if (m == MAP_FAILED) return 2;
+    m[4096] = 'P'; /* page 1 is the copy's own */
+    if (m[0] != 'A' || m[2 * 4096] != 'C' || m[3 * 4096] != 'D') return 3; /* read: the translations are the file's frames */
+    int toc[2], top[2];
+    if (pipe(toc) || pipe(top)) return 4;
+    pid_t p = fork();
+    if (p < 0) return 5;
+    if (p == 0) {
+        char c = 'r';
+        if (m[0] != 'A' || m[2 * 4096] != 'C' || m[3 * 4096] != 'D') _exit(10); /* the pages the cut will take, read first: translations of the file's frames */
+        write(top[1], &c, 1);
+        read(toc[0], &c, 1); /* the file was cut to a page and grown again */
+        int bad = 0;
+        if (m[0] != 'A') bad = 1; /* the page inside the cut: the file's */
+        if (m[4096] != 'P') bad = 2; /* the copy's own page, as at the fork */
+        if (m[2 * 4096] != 0 || m[3 * 4096 + 77] != 0) bad = 3; /* gone with the cut, zeros after the growth */
+        m[2 * 4096] = 'k';
+        if (m[2 * 4096] != 'k') bad = 4;
+        _exit(bad);
+    }
+    char c;
+    read(top[0], &c, 1);
+    if (ftruncate(fd, 4096) != 0) return 6; /* STR24: a file is cut under any mapping, on /tmp as on a disk */
+    if (ftruncate(fd, 4 * 4096) != 0) return 7;
+    if (m[0] != 'A' || m[4096] != 'P') return 8;
+    if (m[2 * 4096] != 0 || m[3 * 4096 + 77] != 0) return 9;
+    write(toc[1], &c, 1);
+    int code = wait_code(p);
+    if (code != 0) return 100 + code;
+    if (m[2 * 4096] != 0) return 10; /* the child's write was its own */
+    close(fd);
+    unlink(path);
+    return 0;
+}
+
+/* STR24: ftruncate under a MAP_SHARED mapping in another process works (it was EBUSY on a memory file); the page the mapping holds that lies wholly past the new end is a SIGBUS for its toucher
+ * (a host's rule: SIGBUS; here the PAGER fault ends the program until SGN3 delivers the signal), the page inside reads the file, and a growth afterwards reads zeros over everything cut. */
+static int truncmapped(const char *dir) {
+    char path[256];
+    int fd = privfile_make(dir, "forktrunc.dat", path, sizeof path);
+    if (fd < 0) return 1;
+    int toc[2], top[2];
+    if (pipe(toc) || pipe(top)) return 4;
+    pid_t p = fork();
+    if (p < 0) return 5;
+    if (p == 0) {
+        char *m = mmap(NULL, 4 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (m == MAP_FAILED) _exit(2);
+        if (m[0] != 'A' || m[2 * 4096] != 'C' || m[3 * 4096] != 'D') _exit(3); /* every page read first: translations of the file's frames */
+        char c = 'r';
+        write(top[1], &c, 1);
+        read(toc[0], &c, 1); /* the file was cut to a page */
+        if (m[0] != 'A') _exit(4); /* the page that holds the end: the file's */
+        c = 'k';
+        write(top[1], &c, 1);
+        read(toc[0], &c, 1);
+        volatile char sink = m[2 * 4096]; /* a page wholly past the end: SIGBUS */
+        (void)sink;
+        _exit(0);
+    }
+    char c;
+    read(top[0], &c, 1);
+    if (ftruncate(fd, 4096) != 0) return 6;
+    write(toc[1], &c, 1);
+    read(top[0], &c, 1);
+    if (c != 'k') return 7;
+    write(toc[1], &c, 1);
+    int st = 0;
+    if (waitpid(p, &st, 0) != p) return 8;
+    if (!WIFSIGNALED(st) || (WTERMSIG(st) != SIGBUS && WTERMSIG(st) != SIGSEGV)) return 9; /* SIGBUS once SGN3 delivers it; until then the PAGER exit reads as SIGSEGV (`fault_signal`) */
+    if (ftruncate(fd, 4 * 4096) != 0) return 10;
+    char back[4096];
+    if (pread(fd, back, sizeof back, 2 * 4096) != (ssize_t)sizeof back) return 11;
+    for (int i = 0; i < 4096; i++)
+        if (back[i] != 0) return 12; /* zeros over everything cut */
+    close(fd);
+    unlink(path);
+    return 0;
+}
+
+int fork_test(const char *which, const char *dir) {
+    if (!strcmp(which, "spawnoffset")) return spawnoffset("ctest");
+    if (!strcmp(which, "spawnchild")) return spawnchild();
+    if (!strcmp(which, "killedwriting")) return killedwriting();
+    if (!strcmp(which, "privatefile")) return privatefile(dir);
+    if (!strcmp(which, "privatecut")) return privatecut(dir);
+    if (!strcmp(which, "truncmapped")) return truncmapped(dir);
     if (!strcmp(which, "threads")) return threadbomb();
     if (!strcmp(which, "refused")) return refused();
     if (!strcmp(which, "bomb")) return bomb();

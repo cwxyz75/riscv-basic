@@ -25,6 +25,7 @@ pub use kcore::refuse;
 pub mod aread;
 mod create;
 mod handles;
+pub mod stream;
 pub use handles::{call_tables, reads_handles_only, Handles, TableNeed};
 mod info;
 pub use info::{
@@ -68,19 +69,19 @@ pub use lifecycle::{
 pub use part::HostParts;
 pub use part::{Locked, PartDir, PendingRegs, UThread, UserPart};
 pub use proc::{
-    attach_clone_child, clone_handles_begin, clone_handles_cancel, clone_handles_step, is_mem_call,
-    lib_map, lib_unmap, map_info_begin, map_info_count, map_info_finish, mem_call, place_anywhere,
-    proc_call, proc_call_prebuilt, process_op_end, process_protect_begin, process_protect_end,
-    process_protect_step, process_replace_abort, process_replace_begin, process_replace_end,
-    process_replace_step, process_unmap_begin, process_unmap_end, process_unmap_end_step,
-    process_unmap_step, put_process, tables_current, tables_prepare, tables_step, tables_undo_step,
-    uncommitted_gap, visit_in, visit_owner, visit_with, vmo_range_begin, vmo_range_finish,
-    vmo_range_next_owner, vmo_range_take, vmo_range_unmap_in, vmo_range_unmap_owner,
-    vmo_seal_start, AsCall, CallCtx, CloneRun, LibRange, LibSeg, Machine, MapInfoCall, NoMap, PCtx,
-    PlanCheck, ProcGuard, ProcInner, ProcParts, ProcRec, ProcRoom, ProcShared, ProcState,
-    ProcTable, Process, ProtectCall, RangeBatch, RangeCall, RemovedProc, ReplaceCall, Shoot,
-    SpawnStack, StartMap, TablePlan, UnmapCall, MAP_INFO_SLICE_LEAVES, PROC_SHARDS_PER_HART,
-    TABLE_CHUNK_PAGES, UNMAP_STEP_PTES,
+    attach_clone_child, clone_handles_begin, clone_handles_cancel, clone_handles_step,
+    cut_strangers, is_mem_call, lib_map, lib_unmap, map_info_begin, map_info_count,
+    map_info_finish, mem_call, place_anywhere, proc_call, proc_call_prebuilt, process_op_end,
+    process_protect_begin, process_protect_end, process_protect_step, process_replace_abort,
+    process_replace_begin, process_replace_end, process_replace_step, process_unmap_begin,
+    process_unmap_end, process_unmap_end_step, process_unmap_step, put_process, tables_current,
+    tables_prepare, tables_step, tables_undo_step, uncommitted_gap, visit_in, visit_owner,
+    visit_with, vmo_range_begin, vmo_range_finish, vmo_range_next_owner, vmo_range_take,
+    vmo_range_unmap_in, vmo_range_unmap_owner, vmo_seal_start, AsCall, CallCtx, CloneRun, LibRange,
+    LibSeg, Machine, MapInfoCall, NoMap, PCtx, PlanCheck, ProcGuard, ProcInner, ProcParts, ProcRec,
+    ProcRoom, ProcShared, ProcState, ProcTable, Process, ProtectCall, RangeBatch, RangeCall,
+    RemovedProc, ReplaceCall, Shoot, SpawnStack, StartMap, TablePlan, UnmapCall,
+    MAP_INFO_SLICE_LEAVES, PROC_SHARDS_PER_HART, TABLE_CHUNK_PAGES, UNMAP_STEP_PTES,
 };
 pub use rounds::{
     map_rounds, map_section, map_section_with, spawn_rounds, MapEnd, MapOps, MapRound, SpawnOps,
@@ -93,21 +94,21 @@ pub use state::{
 #[cfg(feature = "host")]
 pub use thread::process_start_sections;
 pub use thread::{
-    charge_thread, clamp_prio, credit_thread, initial_general, part_resume, part_suspend,
-    process_start, process_start_abandoned, process_start_commit, process_start_record,
-    process_start_reserve, process_start_room_fit, process_start_room_off, process_start_unmap,
-    spawn_pre, thread_blocks, thread_is_suspended, thread_registered_by_spawner,
-    thread_registered_locked, thread_resume, thread_spawn, thread_spawn_locked, thread_spawn_plan,
-    thread_spawn_planned, thread_spawn_pre, thread_spawn_record, thread_spawn_sections,
-    thread_state_target, thread_stop_pending, thread_suspend, thread_suspend_forget,
-    thread_unparked, total_threads, Spawn, SpawnErr, SpawnRecord, StartRecord, KSTACK_PAGES,
-    SPAWN_SLICED,
+    charge_thread, charge_thread_sized, clamp_prio, credit_thread, credit_thread_sized,
+    initial_general, part_resume, part_suspend, process_start, process_start_abandoned,
+    process_start_commit, process_start_record, process_start_reserve, process_start_room_fit,
+    process_start_room_off, process_start_unmap, spawn_pre, thread_blocks, thread_is_suspended,
+    thread_registered_by_spawner, thread_registered_locked, thread_resume, thread_spawn,
+    thread_spawn_locked, thread_spawn_plan, thread_spawn_planned, thread_spawn_pre,
+    thread_spawn_record, thread_spawn_sections, thread_state_target, thread_stop_pending,
+    thread_suspend, thread_suspend_forget, thread_unparked, total_threads, Spawn, SpawnErr,
+    SpawnRecord, StartRecord, KSTACK_PAGES, SPAWN_SLICED,
 };
 pub use vmo::{
     commit_right, vmo_and_rights, vmo_call, vmo_commit_resolved, vmo_create_hot_args,
     vmo_create_large_abort, vmo_create_large_begin, vmo_create_large_finish, vmo_create_large_step,
-    vmo_create_store, vmo_create_unmake, vmo_links, vmo_rw_resolved, vmo_view_object, LargeMake,
-    LINKS_STAT_MAX,
+    vmo_create_store, vmo_create_unmake, vmo_links, vmo_rw_resolved, vmo_view_object, write_claim,
+    LargeMake, LINKS_STAT_MAX,
 };
 pub use wait::{
     channel_call_end, channel_call_keep_failed, channel_call_park, channel_call_ready,

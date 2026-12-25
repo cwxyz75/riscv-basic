@@ -32,8 +32,9 @@ use crate::kmem::{DirectMap, Held};
 use abi::status::Status;
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use kcore::aspace::{AddressSpace, PagerNeed, VmoRef, VmoTotals, Vmos};
+use kcore::aspace::{AddressSpace, Hold, PagerNeed, VmoRef, VmoTotals, Vmos};
 use kcore::frame::Pfn;
+use kcore::ipc;
 use kcore::job::{Jobs, JobsAt};
 use kcore::vmofam::{MemAccess, Sec};
 use kcore::Mm;
@@ -541,6 +542,11 @@ impl JobsAt for Ledger {
         crate::kmem::ledger()
     }
 
+    /// No gate (`JobsAt::counters`): a move of a charge between jobs touches no frame and no commit.
+    fn counters(&mut self) -> &Jobs {
+        crate::kmem::ledger()
+    }
+
     fn growth_begin(&mut self) -> u64 {
         self.take();
         let j = crate::kmem::ledger();
@@ -587,6 +593,8 @@ impl JobsAt for Ledger {
 /// How code reaches the families, the ledger and the frames (`MemAccess`): one section at a time, family first. Not `Send`; not kept across a
 /// switch or an access that can fault (a fault takes the same locks). Dropping it ends the section.
 pub struct Session {
+    /// The donation graph's hold nodes (STR14): the kernel's table, reached through a zero-sized handle.
+    nodes: crate::thread::HoldNodeTable,
     open: Option<Open>,
     jobs: Ledger,
     kas: Option<Held<'static, AddressSpace>>,
@@ -628,6 +636,7 @@ impl Session {
 
     fn with(call: bool, with_kas: bool) -> Session {
         Session {
+            nodes: crate::thread::HoldNodeTable,
             open: None,
             jobs: Ledger {
                 gate: None,
@@ -1153,6 +1162,13 @@ impl Session {
 }
 
 impl MemAccess<DirectMap> for Session {
+    fn now_ns(&self) -> u64 {
+        crate::timer::now_ns()
+    }
+    fn hold_nodes(&mut self) -> &mut dyn kcore::hold::HoldNodes {
+        &mut self.nodes
+    }
+
     fn fam_keyed(&mut self, r: VmoRef, key: u64) -> Sec<'_, DirectMap> {
         let id = r.id;
         let same = self.open.as_ref().is_some_and(|o| {
@@ -1638,7 +1654,16 @@ pub fn vmo_with_bytes(bytes: &[u8], job: kcore::job::JobId) -> Result<VmoRef, St
     let mut k = mem.fresh()?;
     k.vmos.reserve_one()?; // (KT9: the slot's room before anything changes)
     let pages = (bytes.len() as u64).div_ceil(4096).max(1);
-    let id = k.vmos.create_in(k.jobs, pages, job, uid).map_err(status)?;
+    // (STR18, U2: the content size of a VMO the kernel makes is the length of its bytes: the boot image's is the image's length)
+    let id = k
+        .vmos
+        .create_born(
+            k.jobs,
+            (pages, bytes.len() as u64, crate::timer::now_ns()),
+            (job, false),
+            uid,
+        )
+        .map_err(status)?;
     // (in pieces of 256 KiB: a write lists the pages it makes, one entry a page, and the boot image of a debug build is over 4096 pages, a run past the
     // stated order (OD227 point 7); the VMO is reachable by nobody yet)
     if let Err(e) = write_in_pieces(&mut k, id, bytes) {
@@ -1653,5 +1678,44 @@ pub fn vmo_with_bytes(bytes: &[u8], job: kcore::job::JobId) -> Result<VmoRef, St
 pub fn release_vmo(id: VmoRef) {
     let mut mem = Session::call();
     let f = mem.fam(id);
+    let _ = f.vmos.release(f.mm, f.jobs, id.id);
+}
+
+/// Let the reference of a VMO or File object with `flags` (`ipc::vmo_obj`, `ipc::file_obj`: disjoint bits) go, **in the section that ends what the object counted** (STR7, STR20): a File's share of the file's `outside`,
+/// `exec_out` and `write_out` falls before the call that closed it returns, and the maker's object (SERVER) leaves the file without one. A frame of its own (KT13).
+#[inline(never)]
+pub fn release_vmo_object(id: VmoRef, flags: u8, obj: Option<kcore::object::ObjId>) {
+    let mut mem = Session::call();
+    let f = mem.fam(id);
+    if flags & ipc::vmo_obj::SERVER != 0 {
+        f.vmos.file_unclaim(id.id, obj);
+    }
+    if flags & ipc::file_obj::COUNTED != 0 {
+        f.vmos.file_out_drop(
+            id.id,
+            Hold {
+                exec: flags & ipc::file_obj::EXEC != 0,
+                write: flags & ipc::file_obj::WRITE != 0,
+            },
+        );
+    }
+    let _ = f.vmos.release(f.mm, f.jobs, id.id);
+}
+
+/// A holder outside the file's maker that held no reference of its own on the VMO ends (a read request made from a view, STR7). A frame of its own (KT13).
+#[inline(never)]
+pub fn end_hold(id: VmoRef, hold: Hold) {
+    let mut mem = Session::call();
+    mem.fam(id).vmos.file_out_drop(id.id, hold);
+}
+
+/// Let the reference of a stream go, with its share of the file's counts if it was made from a view (STR7: the same section). A frame of its own (KT13).
+#[inline(never)]
+pub fn release_vmo_held(id: VmoRef, hold: Option<Hold>) {
+    let mut mem = Session::call();
+    let f = mem.fam(id);
+    if let Some(h) = hold {
+        f.vmos.file_out_drop(id.id, h);
+    }
     let _ = f.vmos.release(f.mm, f.jobs, id.id);
 }

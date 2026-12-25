@@ -714,3 +714,71 @@ fn a_vmo_commit_up_a_long_chain_ends_its_section_between_the_slices() {
         "the sections ended between the slices: {held:?}"
     );
 }
+
+/// STR5: a `vmo_write` into a pager's file VMO is paid for by the caller's job (the writer pays): a caller with no room for the page it dirties is refused with QUOTA and the file is as it was; with room, the page
+/// moves from the VMO's job to the caller's, and the VMO's own job writing it pays nothing more.
+///
+/// Mutation check: let `write_make` skip `pay_core`: the second assertion (the page moves) fails.
+#[test]
+fn a_vmo_write_into_a_pager_file_is_paid_by_the_callers_job_and_refused_with_quota_when_it_has_no_room(
+) {
+    let mut w = world();
+    let server = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let writer = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    w.vmos.reserve_one().unwrap();
+    let pv = w
+        .vmos
+        .create_pager_file_in(
+            &mut w.jobs,
+            server,
+            (7, None),
+            1,
+            (4096, 1),
+            w.vmos.host_uids(1),
+            0,
+        )
+        .unwrap();
+    assert!(w.vmos.set_writer_pays(pv.id));
+    let src = w.vmos.create(&mut w.jobs, 1).id;
+    w.vmos
+        .write(&mut w.mm, &mut w.jobs, src, 0, &[0x11; 4096])
+        .unwrap();
+    assert_eq!(
+        w.vmos.supply(&mut w.mm, &mut w.jobs, pv.id, 0, 1, src, 0),
+        Ok(1)
+    );
+    let pages = |w: &World, j: JobId| w.jobs.usage(j).unwrap().get(kcore::job::Resource::Pages);
+    assert_eq!((pages(&w, server), pages(&w, writer)), (1, 0));
+    w.poke(BASE, b"hello");
+    let a = [0, 0, BASE, 5, 0, 0];
+    // no room: refused, the page stays clean and the server's
+    w.jobs
+        .set_limits(
+            writer,
+            Limits {
+                pages: 0,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+    let r = ksys::vmo_rw_resolved(true, &mut w.aspace, &mut mem, (pv, writer), a);
+    assert_eq!(r.expect_err("no room").0, Status::Quota);
+    drop(mem);
+    assert_eq!(
+        w.vmos.page_state(pv.id, 0),
+        Some(kcore::aspace::PageState::Clean)
+    );
+    assert_eq!((pages(&w, server), pages(&w, writer)), (1, 0));
+    // room: the page is the writer's
+    w.jobs.set_limits(writer, Limits::UNLIMITED).unwrap();
+    let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+    let r = ksys::vmo_rw_resolved(true, &mut w.aspace, &mut mem, (pv, writer), a);
+    assert!(r.is_ok(), "{:?}", r.err());
+    drop(mem);
+    assert_eq!(
+        w.vmos.page_state(pv.id, 0),
+        Some(kcore::aspace::PageState::Dirty)
+    );
+    assert_eq!((pages(&w, server), pages(&w, writer)), (0, 1));
+}

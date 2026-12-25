@@ -1,0 +1,21 @@
+[package]
+name = "fileserver"
+version = "0.1.0"
+edition = "2021"
+description = "OS track: the file protocol's request handler, shared by fsd and memfsd (STR8): decode, rights check, dispatch and reply over a `Backend` each server supplies. Pure, no_std, alloc only through falloc, host-tested."
+
+[dependencies]
+abi = { path = "../abi" }
+proto = { path = "../proto" }
+svc = { path = "../svc" }
+falloc = { path = "../falloc" }
+filelock = { path = "../filelock" }
+# (the one adapter of `Transport` to the runtime's `Core`: the daemons turn it on; the host tests run on a model transport without it)
+rt = { path = "../rt", features = ["heap"], optional = true }
+
+[features]
+rt = ["dep:rt"]
+
+[dev-dependencies]
+memfs = { path = "../memfs" }
+failalloc = { path = "../failalloc" }

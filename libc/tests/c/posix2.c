@@ -473,8 +473,74 @@ int memlimit_test(void) {
     return 0;
 }
 
+/* STR26 (OD451, item 6): a `write` larger than one grant is written whole. A file server grants a file's growth in steps, and the kernel ends a write short where leave is given in part, so the C library goes on after a short count until all is
+   written or a call moves nothing: a program that does not look at the count (nearly all of them) would lose the rest. `ctest bigwrite` writes 1.25 MiB at an offset (`pwrite`) and as an append (`O_APPEND`, between two small appends that
+   are whole beside it), and reads every byte back. */
+static unsigned char big_at(long i) { return (unsigned char)(i * 7 + i / 4096 + 1); }
+
+/* (the buffers are the heap's, not the program's: a static one of 1.25 MiB is in every fork of every other `ctest` run, `a_fork_bomb_stops_at_the_allowance`) */
+static int big_reads_back(int fd, long from, long n, long head) {
+    enum { PIECE = 64 * 1024 };
+    unsigned char *in = malloc(PIECE);
+    if (!in) return 0;
+    int ok = 1;
+    for (long at = 0; at < n && ok; at += PIECE) {
+        long k = n - at < PIECE ? n - at : PIECE;
+        if (pread(fd, in, (size_t)k, from + at) != k) ok = 0;
+        for (long i = 0; ok && i < k; i++)
+            if (in[i] != big_at(at + i + head)) ok = 0;
+    }
+    free(in);
+    return ok;
+}
+
+int bigwrite_test(void) {
+    enum { N = 1280 * 1024 };
+    unsigned char *out = malloc(N);
+    if (!out) return 1;
+    for (long i = 0; i < N; i++) out[i] = big_at(i);
+    int fd = open("/tmp/big-pwrite", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    struct stat st;
+    CHECK(fd >= 0, "a file is made");
+    ssize_t n = pwrite(fd, out, N, 100000);
+    CHECK(n == N, "a pwrite larger than one grant is written whole");
+    CHECK(fstat(fd, &st) == 0 && st.st_size == 100000 + N, "and the file ends where it should");
+    CHECK(big_reads_back(fd, 100000, N, 0), "and its bytes are all there");
+    close(fd);
+    unlink("/tmp/big-pwrite");
+    fd = open("/tmp/big-append", O_RDWR | O_CREAT | O_TRUNC | O_APPEND, 0644);
+    CHECK(fd >= 0 && write(fd, "head", 4) == 4, "an append file is made");
+    n = write(fd, out, N);
+    CHECK(n == N, "an append larger than one grant is written whole");
+    CHECK(write(fd, "tail", 4) == 4, "and an append after it");
+    CHECK(fstat(fd, &st) == 0 && st.st_size == N + 8, "the file is as long as the three appends");
+    CHECK(big_reads_back(fd, 4, N, 0), "the large append is one piece, after the first and before the last");
+    char tail[4];
+    CHECK(pread(fd, tail, 4, N + 4) == 4 && memcmp(tail, "tail", 4) == 0, "the last one is at the end");
+    close(fd);
+    unlink("/tmp/big-append");
+    free(out);
+    printf("bigwrite: %d failures\n", failures);
+    return failures;
+}
+
+/* STR26 (item 6): `ctest bigwrite2` writes 1.25 MiB to its standard error, which the suite made a File over a stream of a file the suite serves itself: it gives the leave in part (128 KiB), refuses the rest of the
+   first request, and gives all of it to the next. The kernel ends the first call short, with the part; the C library goes on, so `write` returns the whole. With the library's continuation removed the
+   count is 128 KiB. */
+int bigwrite2_test(void) {
+    enum { N = 1280 * 1024 };
+    unsigned char *out = malloc(N);
+    if (!out) return 1;
+    for (long i = 0; i < N; i++) out[i] = big_at(i);
+    ssize_t n = write(2, out, N);
+    CHECK(n == N, "a write the server gives its leave for in part is written whole");
+    free(out);
+    printf("bigwrite2: %d failures\n", failures);
+    return failures;
+}
+
 /* QDEF2 (OD409): a program's account has no file-bytes limit of its own; a session's quota gives one. `ctest edquot` writes past the limit of
-   the account it was started in (the suite gives it 4 MiB: `ctest_hits_edquot_at_its_accounts_file_bytes`), which is a test of the file
+   the account it was started in (the suite gives it 4 MiB: `a_tmp_file_stops_at_its_accounts_bytes`), which is a test of the file
    server's accounting and not of the shell's table of programs (the table is gone). The lines are the ones the `posix2` step used to print. */
 int edquot_test(void) {
     /* T294 (OD192, OD188): the file server holds each program's account to a quota of file bytes (the `c` the shell gives the program: 4 MiB for ctest, OD197); a write past it is QUOTA to the server's client and EDQUOT to C, not ENOMEM (the machine
@@ -499,7 +565,7 @@ int edquot_test(void) {
             else total += n;
         }
     }
-    CHECK(opened == 4 && err == EDQUOT && total >= 3L * 1024 * 1024 && total <= 4L * 1024 * 1024, "a write past the account's file-bytes quota (4 MiB for ctest) is EDQUOT");
+    CHECK(opened == 4 && err == EDQUOT && total >= 4L * 1024 * 1024 - 32 * 1024 && total <= 4L * 1024 * 1024, "a write past the account's file-bytes quota (4 MiB for ctest) is EDQUOT");
     int gone = 1;
     for (int f = 0; f < 4; f++) {
         close(fd[f]);
