@@ -26,22 +26,48 @@ fn user_bytes<M: PhysMem>(c: &mut Ctx<'_, M>, at: u64, n: usize) -> Result<Vec<u
 fn read_vector<M: PhysMem>(
     a: &[u64; 6],
     c: &mut Ctx<'_, M>,
+    known: u64,
 ) -> Result<(u64, Vec<Iov>, usize), Status> {
     if a[2] != abi::socket_vec::ARGS_BYTES as u64 {
         return Err(Status::InvalidArgs);
     }
     let rec = user_bytes(c, a[1], abi::socket_vec::ARGS_BYTES)?;
     let VecArgs { iov, count, flags } = parse_args(&rec, a[2])?;
+    // (an unknown flag is INVALID_ARGS before the vector is looked at, as the plain call's flags are)
+    if flags & !known != 0 {
+        return Err(Status::InvalidArgs);
+    }
+    let (entries, total) = read_entries(c, (iov, count), flags, known)?;
+    Ok((flags, entries, total))
+}
+
+/// The vector of a vectored call: its `count` entries read from `iov`, checked, and their total length (a frame of its own: KT13).
+#[inline(never)]
+fn read_entries<M: PhysMem>(
+    c: &mut Ctx<'_, M>,
+    (iov, count): (u64, usize),
+    flags: u64,
+    known: u64,
+) -> Result<(Vec<Iov>, usize), Status> {
     let mut entries: Vec<Iov> = Vec::new();
     entries
         .try_reserve_exact(count)
         .map_err(|_| Status::NoMemory)?;
-    if count > 0 {
-        let raw = user_bytes(c, iov, count.saturating_mul(abi::socket_vec::IOV_BYTES))?;
-        let total = parse_iov(&raw, SOCKET_IO_MAX, &mut entries)?;
-        return Ok((flags, entries, total));
+    if count == 0 {
+        return Ok((entries, 0));
     }
-    Ok((flags, entries, 0))
+    let raw = user_bytes(c, iov, count.saturating_mul(abi::socket_vec::IOV_BYTES))?;
+    let total = match parse_iov(&raw, SOCKET_IO_MAX, &mut entries) {
+        // (ATOMIC with more than PIPE_BUF bytes is INVALID_ARGS, which comes before TOO_BIG)
+        Err(Status::TooBig)
+            if flags & abi::socket_write_flags::ATOMIC != 0
+                && known == abi::socket_write_flags::ALL =>
+        {
+            return Err(Status::InvalidArgs)
+        }
+        r => r?,
+    };
+    Ok((entries, total))
 }
 
 /// `socket_write(h, bytes, len, flags)` (`vectored` false) or `socket_writev(h, args, size)`: the bytes gathered, the write one `socket_write_in`.
@@ -52,7 +78,13 @@ pub(crate) fn write<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>, vectored: bool
 
 fn write_in<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>, vectored: bool) -> Result<usize, Status> {
     let (flags, iov, total) = write_prelude(a, c, vectored)?;
-    let data = gather(c, &iov, total)?;
+    // (a plain write's one buffer is the registers': no vector is made for it)
+    let one = [Iov {
+        ptr: a[1],
+        len: a[2],
+    }];
+    let segs: &[Iov] = if vectored { &iov } else { &one };
+    let data = gather(c, segs, total)?;
     ipc::socket_write_in(
         &mut c.objs,
         &c.handles,
@@ -72,25 +104,14 @@ fn write_prelude<M: PhysMem>(
 ) -> Result<(u64, Vec<Iov>, usize), Status> {
     if vectored {
         ipc::socket_check(&c.objs, &c.handles, h(a, 0), Rights::WRITE)?;
-        let (flags, iov, total) = read_vector(a, c)?;
+        let (flags, iov, total) = read_vector(a, c, abi::socket_write_flags::ALL)?;
         ipc::socket_write_args(total, flags)?;
         Ok((flags, iov, total))
     } else {
         let (len, flags) = (a[2] as usize, a[3]);
         ipc::socket_write_check(&c.objs, &c.handles, h(a, 0), len, flags)?;
-        Ok((flags, one_segment(a)?, len))
+        Ok((flags, Vec::new(), len))
     }
-}
-
-/// The plain call's buffer as a vector of one.
-fn one_segment(a: &[u64; 6]) -> Result<Vec<Iov>, Status> {
-    let mut iov = Vec::new();
-    iov.try_reserve_exact(1).map_err(|_| Status::NoMemory)?;
-    iov.push(Iov {
-        ptr: a[1],
-        len: a[2],
-    });
-    Ok(iov)
 }
 
 /// The joined bytes of the buffers, `total` of them, copied in a piece at a time (INVALID_ARGS for memory that is not readable). A frame of its own (KT13).
@@ -127,10 +148,15 @@ pub(crate) fn read<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>, vectored: bool)
         Ok(v) => v,
         Err(e) => return fail(e),
     };
+    let one = [Iov {
+        ptr: a[1],
+        len: a[2],
+    }];
+    let segs: &[Iov] = if vectored { &iov } else { &one };
     if flags & abi::socket_read_flags::PEEK != 0 {
-        return peek(a, c, &iov, max);
+        return peek(a, c, segs, max);
     }
-    read_claimed(a, c, &iov, max, vectored)
+    read_claimed(a, c, segs, max, vectored)
 }
 
 /// The claim, the copy and the commit of a read that is not a peek (a frame of its own: KT13).
@@ -163,13 +189,10 @@ fn read_prelude<M: PhysMem>(
 ) -> Result<(u64, Vec<Iov>, usize), Status> {
     if vectored {
         ipc::socket_check(&c.objs, &c.handles, h(a, 0), Rights::READ)?;
-        let (flags, iov, max) = read_vector(a, c)?;
-        if flags & !abi::socket_read_flags::ALL != 0 {
-            return Err(Status::InvalidArgs);
-        }
+        let (flags, iov, max) = read_vector(a, c, abi::socket_read_flags::ALL)?;
         Ok((flags, iov, max))
     } else {
-        Ok((0, one_segment(a)?, a[2] as usize))
+        Ok((0, Vec::new(), a[2] as usize))
     }
 }
 

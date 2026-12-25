@@ -870,11 +870,10 @@ fn channel_peek<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     }
     buf.resize(kcore::sockbuf::PAGE, 0);
     let (objs, handles, aspace, mem) = (&mut c.objs, &c.handles, &mut *c.aspace, &mut *c.mem);
-    let mut at = a[1];
-    let mut copy = |bytes: &[u8]| {
-        copy_to_user_in(aspace, &mut *mem, at, bytes)?;
-        at = at.wrapping_add(bytes.len() as u64);
-        Ok(())
+    let base = a[1];
+    // (the offset is the message's: a peek that begins again on another message writes it from the start of the buffer)
+    let mut copy = |off: usize, bytes: &[u8]| {
+        copy_to_user_in(aspace, &mut *mem, base.wrapping_add(off as u64), bytes)
     };
     match ipc::channel_peek_copy(objs, handles, h(a, 0), a[2] as usize, &mut buf, &mut copy) {
         Ok((bytes, nh)) => Ok((Some(bytes as u64), Some(nh as u64))),

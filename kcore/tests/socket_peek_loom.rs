@@ -96,11 +96,20 @@ fn reader(sh: Arc<Mutex<SockBuf>>) -> Vec<u8> {
             // (not all written yet: nothing is, the stream is all queued at the start)
             panic!("the stream was queued whole");
         };
+        // (the first read commits only part of what it claimed, a page and a bit less: the rest goes back at the front, as a copy that fell short does)
+        let keep = if out.is_empty() {
+            n.min(PAGE + PAGE / 2 - 1)
+        } else {
+            n
+        };
+        let mut got = Vec::new();
         for s in claim.slices(n) {
-            out.extend_from_slice(s);
+            got.extend_from_slice(s);
         }
+        got.truncate(keep);
+        out.extend_from_slice(&got);
         let mut g = sh.lock().unwrap();
-        g.commit(&mut claim, n);
+        g.commit(&mut claim, keep);
     }
     out
 }

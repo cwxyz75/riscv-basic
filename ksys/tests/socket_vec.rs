@@ -457,3 +457,36 @@ fn the_socket_topic_counts_every_byte() {
     assert_eq!((r.peer_room, r.peer_written, r.peer_read), (0, 0, 0));
     assert_eq!((r.written, r.read), (total, 5000));
 }
+
+#[test]
+fn a_peek_of_a_message_of_several_pages_copies_it_whole_and_a_flag_comes_before_the_total() {
+    let mut w = world();
+    let (x, y) = w.pair(nr::CHANNEL_CREATE);
+    let big = pattern(10_000, 4);
+    w.poke(BASE, &big);
+    w.ok(nr::CHANNEL_WRITE, [x, BASE, 10_000, BASE, 0, 0]);
+    let peek = abi::channel_read_flags::PEEK;
+    let (nb, nh) = w.ok(nr::CHANNEL_READ, [y, BASE + 0x6000, 9_000, BASE, 0, peek]);
+    assert_eq!(
+        (nb, nh),
+        (Some(10_000), Some(0)),
+        "the whole size, the bytes up to the buffer"
+    );
+    assert_eq!(w.peek(BASE + 0x6000, 9_000), &big[..9_000]);
+    assert_eq!(
+        w.peek(BASE + 0x6000 + 9_000, 4),
+        [0; 4],
+        "nothing past max_bytes was written"
+    );
+    // an unknown flag is INVALID_ARGS before the vector's total is looked at
+    let (s, _) = w.pair(nr::SOCKET_CREATE);
+    let huge = [(BASE, SOCKET_IO_MAX as u64), (BASE, 1)];
+    let a = vec_args(&mut w, s, 1 << 9, &huge);
+    assert_eq!(w.err(nr::SOCKET_WRITEV, a), Status::InvalidArgs);
+    let a = vec_args(&mut w, s, abi::socket_write_flags::ATOMIC, &huge);
+    assert_eq!(
+        w.err(nr::SOCKET_WRITEV, a),
+        Status::InvalidArgs,
+        "ATOMIC with more than PIPE_BUF"
+    );
+}
