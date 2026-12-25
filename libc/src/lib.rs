@@ -19,6 +19,7 @@
 
 extern crate alloc;
 
+mod bundle;
 mod compat;
 mod ctype;
 mod errno;

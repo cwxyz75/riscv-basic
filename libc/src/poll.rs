@@ -1240,6 +1240,41 @@ fn ctl(set: &Arc<Set>, op: c_int, fd: c_int, held: Held, ev: EpollEvent) -> Resu
     r
 }
 
+/// A new epoll set, for a descriptor a started program is given (DSC2).
+pub(crate) fn new_set() -> Result<Arc<Set>, c_int> {
+    Set::new()
+}
+
+/// What `set` holds of `epoll_ctl`'s registrations: the descriptor, the number of the description it was added as (`Stream::uid` and its kin), the events
+/// asked for and the data. (What `poll` is waiting on is not here: a `poll` is a call, not a registration.)
+pub(crate) fn registrations(set: &Set) -> Vec<(c_int, u64, u32, u64)> {
+    set.state
+        .lock()
+        .regs
+        .iter()
+        .filter(|((_, fd), _)| *fd >= 0)
+        .map(|(&(uid, fd), r)| (fd, uid, r.events, r.data))
+        .collect()
+}
+
+/// Put descriptor `fd`, whose description is `target`, in `set` as `epoll_ctl(EPOLL_CTL_ADD)` would (a started program's registrations are made again this way).
+pub(crate) fn restore(
+    set: &Arc<Set>,
+    fd: c_int,
+    target: Entry,
+    events: u32,
+    data: u64,
+) -> Result<(), c_int> {
+    let held = match target {
+        Entry::File(_) => return Err(EPERM),
+        Entry::Epoll(_) => return Err(EINVAL),
+        Entry::Stream(s) => Held::Stream(s),
+        Entry::Socket(s) => Held::Socket(s),
+        Entry::Special(s) => Held::Special(s),
+    };
+    ctl(set, EPOLL_CTL_ADD, fd, held, EpollEvent { events, data })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn epoll_ctl(
     epfd: c_int,

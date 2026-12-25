@@ -38570,6 +38570,32 @@ fn a_boot_image_file_is_streamed_without_a_copy() -> Outcome {
     Ok(())
 }
 
+/// A bundle of descriptors (DSC2) for a program a test starts itself: the records `w` holds written into a channel with room for them, whose other end is
+/// the result (the writer's end is closed: the bundle is whole, as a C starter leaves it). The handles `w` names are the bundle's now.
+fn bundle_channel(w: fdbundle::Writer) -> Result<u64, Detail> {
+    let msgs = w.finish().map_err(|_| msg_at(line!()))?;
+    let c = sys::channel_create();
+    ensure_eq!(c.status, 0, "the bundle's channel");
+    let (ours, theirs) = (c.a1 as u64, c.a2 as u64);
+    ensure_eq!(
+        sys::channel_set_capacity(theirs, 1 << 20).status,
+        0,
+        "room for the bundle"
+    );
+    for m in &msgs {
+        let r = sys::channel_write(
+            ours,
+            m.bytes.as_ptr(),
+            m.bytes.len(),
+            m.handles.as_ptr(),
+            m.handles.len(),
+        );
+        ensure_eq!(r.status, 0, "a message of the bundle");
+    }
+    sys::handle_close(ours);
+    Ok(theirs)
+}
+
 /// STR9 (ticket item 8): a C program started with standard streams that are files of memfsd gets the stream beside each connection (`Role::StdinStream` and the others): it
 /// reads its stdin from the stream's offset, its `write(1, ..)` and `printf` land in the file in order, an `lseek(1, 0, SEEK_CUR)` says the stream's offset, and stderr is a file too.
 fn a_c_program_uses_the_streams_of_its_standard_files() -> Outcome {
@@ -38603,31 +38629,42 @@ fn a_c_program_uses_the_streams_of_its_standard_files() -> Outcome {
         offset: off,
         len,
     };
+    // (DSC2: the files are the program's descriptors 0, 1 and 2 by a bundle, one record each: the connection and the stream beside it)
+    let mut w = fdbundle::Writer::new();
+    for (n, (ch, stream, readable, writable)) in [
+        (input.ch, input.stream, true, false),
+        (out.ch, out.stream, false, true),
+        (err.ch, err.stream, false, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut flags = 0;
+        if readable {
+            flags |= fdbundle::flags::FILE_READ;
+        }
+        if writable {
+            flags |= fdbundle::flags::FILE_WRITE;
+        }
+        w.description(
+            flags,
+            &[n as u32],
+            &fdbundle::Body::File { off: 0, path: None },
+            &[ch, stream],
+        )
+        .map_err(|_| msg_at(line!()))?;
+    }
+    let bundle = bundle_channel(w)?;
     let s = Startup::with(
         &[b"ctest", b"stdstreams"],
-        &[b"STDIN=file:2:0", b"STDOUT=file:4:0", b"STDERR=file:4:0"],
         &[],
-        &[
-            (Role::Stdin, 0),
-            (Role::StdinStream, 1),
-            (Role::Stdout, 2),
-            (Role::StdoutStream, 3),
-            (Role::Stderr, 4),
-            (Role::StderrStream, 5),
-        ],
+        &[],
+        &[(Role::Descriptors, 0)],
     )
     .unwrap();
     let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
-    let (ich, ist, och, ost, ech, est) = (
-        input.ch,
-        input.stream,
-        out.ch,
-        out.stream,
-        err.ch,
-        err.stream,
-    );
     let child = image
-        .spawn(&bytes, &[ich, ist, och, ost, ech, est])
+        .spawn(&bytes, &[bundle])
         .map(track)
         .map_err(|_| msg_at(line!()))?;
     wait_ended(child, 30_000)?;
@@ -61229,6 +61266,10 @@ fn serve_spawns(
                 next += 1;
             }
         }
+        // (the bundle of descriptors follows the streams of files, then the strings: passed on unread, DSC2)
+        if req.bundle {
+            roles.push((Role::Descriptors, next));
+        }
         let s = startup_of_vecs(
             req.args.clone().map(|a| a.to_vec()).collect(),
             req.env.clone().map(|a| a.to_vec()).collect(),
@@ -62988,6 +63029,160 @@ fn a_failed_exec_keeps_every_descriptor() -> Outcome {
         true,
     )?;
     ensure_eq!(code, 0, "ctest cloexec failed exits 0 (see cloexec.c)");
+    Ok(())
+}
+
+/// DSC2: `ctest inherit run /tmp` and `ctest inherit actions /tmp` (`libc/tests/c/inherit.c`): a parent opens one of each kind at scattered numbers (a file with its offset, a pipe's two ends and a
+/// dup of one, a socketpair, an eventfd, a timerfd, a signalfd, an epoll set with a registration, a close-on-exec descriptor, the working directory, 5,000 numbers in all) and starts itself with
+/// `posix_spawn`; the child uses each (a write into the pipe comes out of the reader, the eventfd's counter is the parent's and what the child adds is the parent's after, the file's offset moves
+/// with the child's reads, the epoll set reports its pipe, the close-on-exec descriptor is not there, a relative name opens in the directory). The second case is the file actions: `addopen`,
+/// `adddup2` from a close-on-exec descriptor and onto itself, `addclose`, `addchdir_np`, in order; one that fails fails the call with its errno, nothing is started and the caller is as it was. The
+/// suite serves the starts as the shell does, passing the bundle on unread. The transcripts are a Linux host's (`inherit.expected`, `inherit_actions.expected`; `scripts/posix_tests.py --inherit-c`).
+fn a_started_program_uses_every_descriptor_it_inherits() -> Outcome {
+    let code = ctest_case_with(
+        &[b"ctest", b"inherit", b"run", b"/tmp"],
+        u64::MAX,
+        None,
+        true,
+    )?;
+    ensure_eq!(code, 0, "ctest inherit run exits 0 (see inherit.c)");
+    let code = ctest_case_with(
+        &[b"ctest", b"inherit", b"actions", b"/tmp"],
+        u64::MAX,
+        None,
+        true,
+    )?;
+    ensure_eq!(code, 0, "ctest inherit actions exits 0 (see inherit.c)");
+    Ok(())
+}
+
+/// A bundle (DSC2) of `count` records, each a duplex stream whose other end is returned: (the bundle's end for a program, the ends we keep).
+fn sockets_bundle(count: u32) -> Result<(u64, Vec<u64>), Detail> {
+    let mut w = fdbundle::Writer::new();
+    let mut keep = Vec::new();
+    for n in 0..count {
+        let (mine, theirs) = socket()?;
+        w.description(
+            0,
+            &[n + 3],
+            &fdbundle::Body::Pipe {
+                way: fdbundle::Way::Duplex,
+            },
+            &[theirs],
+        )
+        .map_err(|_| msg_at(line!()))?;
+        keep.push(mine);
+    }
+    Ok((bundle_channel(w)?, keep))
+}
+
+/// DSC2: the launcher passes the bundle on and never reads it. A bundle of three records waits in a channel's queue (our own handle to the same end watches it), the launcher
+/// starts `hello` with that end as one more handle of the startup message, `hello` runs and ends; the queue still holds its one message, so nobody read it, and the records' handles are
+/// in it until the last handle of the end goes, when the other ends we kept hear the end.
+fn a_launcher_never_reads_a_bundle() -> Outcome {
+    let (_lp, ch, bi) = start_launcher()?;
+    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let (bundle, keep) = sockets_bundle(3)?;
+    let watch = ok(
+        sys::handle_duplicate(bundle, Rights::SAME.0),
+        "a second handle of the bundle's end",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        sys::channel_record(watch)
+            .map_err(|r| detail_of("CHANNEL", r))?
+            .queued_messages,
+        1,
+        "the bundle waits in the queue"
+    );
+    let (in_w, in_r) = socket()?;
+    let (out_r, out_w) = socket()?;
+    let s = Startup::with(
+        &[b"hello"],
+        &[],
+        &[],
+        &[(Role::Stdin, 0), (Role::Stdout, 1), (Role::Descriptors, 2)],
+    )
+    .unwrap();
+    let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+    let (status, proc) = ask_launcher(ch, bi, 1, off, len, &bytes, &[in_r, out_w, bundle])?;
+    ensure_eq!(status, 0, "spawn status");
+    let proc = proc.ok_or_else(|| msg_at(line!()))?;
+    sys::handle_close(in_w);
+    read_to_end(out_r)?;
+    wait_ended(proc, 2000)?;
+    ensure_eq!(
+        sys::channel_record(watch)
+            .map_err(|r| detail_of("CHANNEL", r))?
+            .queued_messages,
+        1,
+        "the launcher and the program ran and ended, and the message is still there: nobody read it"
+    );
+    // the records' handles are the queue's: they are let go with the last handle of the end
+    for &k in &keep {
+        ensure_eq!(
+            st(sys::object_wait(k, sig::PEER_CLOSED, sys::clock_get() + 20)),
+            Some(S::TimedOut),
+            "a record's handle is still held by the queue"
+        );
+    }
+    sys::handle_close(watch);
+    for k in keep {
+        ensure_eq!(
+            sys::object_wait(k, sig::PEER_CLOSED, sys::clock_get() + 5000).status,
+            0,
+            "the last handle of the end is gone and the records' handles with it"
+        );
+        sys::handle_close(k);
+    }
+    Ok(())
+}
+
+/// DSC2: a program that ends before it reads its bundle leaks nothing: the handles of the records in the channel's queue go with the program's end of it (the other ends we kept hear the end,
+/// the job holds no process, thread or page after), for a bundle of three records and for one of 600 (three messages).
+fn a_program_that_dies_before_reading_its_bundle_leaks_nothing() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/hello")?;
+    let image = rt::spawn::ImageRef {
+        vmo: bi,
+        offset: off,
+        len,
+    };
+    for count in [3u32, 600] {
+        let (bundle, keep) = sockets_bundle(count)?;
+        let root = root_job()?;
+        let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+        sys::handle_close(root);
+        let (in_w, in_r) = socket()?;
+        let s = Startup::with(
+            &[b"hello"],
+            &[],
+            &[],
+            &[(Role::Stdin, 0), (Role::Descriptors, 1)],
+        )
+        .unwrap();
+        let bytes = s.encode_inline().map_err(|_| msg_at(line!()))?;
+        let child = image
+            .spawn_in(&bytes, &[in_r, bundle], j)
+            .map(track)
+            .map_err(|_| msg_at(line!()))?;
+        // (the program ends at the end of its input, never having looked at the bundle)
+        sys::handle_close(in_w);
+        wait_ended(child, 5000)?;
+        sys::handle_close(child);
+        for k in keep {
+            ensure_eq!(
+                sys::object_wait(k, sig::PEER_CLOSED, sys::clock_get() + 5000).status,
+                0,
+                "the handle of a record nobody read is let go with the dead program's end of the channel"
+            );
+            sys::handle_close(k);
+        }
+        job_settled(j, R::Processes, 0)?;
+        job_is(j, R::Threads, 0)?;
+        job_is(j, R::Pages, 0)?;
+        sys::handle_close(j);
+    }
     Ok(())
 }
 
@@ -72096,6 +72291,18 @@ pub fn app_main() -> i32 {
         (
             "a_failed_exec_keeps_every_descriptor",
             a_failed_exec_keeps_every_descriptor,
+        ),
+        (
+            "a_started_program_uses_every_descriptor_it_inherits",
+            a_started_program_uses_every_descriptor_it_inherits,
+        ),
+        (
+            "a_launcher_never_reads_a_bundle",
+            a_launcher_never_reads_a_bundle,
+        ),
+        (
+            "a_program_that_dies_before_reading_its_bundle_leaks_nothing",
+            a_program_that_dies_before_reading_its_bundle_leaks_nothing,
         ),
         (
             "a_spawned_childs_output_continues_the_parents_offset",

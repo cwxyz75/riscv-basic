@@ -9,6 +9,7 @@
 //! call anything but `exec*` and `_exit` (the same rules as POSIX). One `vfork` at a time per process, and the child must be the only thread to call `exec*` or `_exit` meanwhile.
 
 use crate::errno;
+use crate::fd::{Entry, Passing, Spawned};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_void, CStr};
@@ -313,13 +314,8 @@ fn wait_status(code: i32) -> c_int {
     }
 }
 
-/// A handle for a child's standard stream from our descriptor `fd`: a duplicate, or a stand-in when `fd` is closed (an input
-/// at its end, an output nobody reads).
-fn std_handle(fd: c_int, input: bool) -> Option<u64> {
-    if let Some(h) = crate::fd::stream_handle(fd) {
-        let d = sys::handle_duplicate(h, Rights::SAME.0);
-        return (d.status == 0).then_some(d.a1 as u64);
-    }
+/// A stand-in for a standard stream the child is not given as a socket (an input at its end, an output nobody reads): one end of a new pair, the other closed.
+fn stand_in(input: bool) -> Option<u64> {
     let s = sys::socket_create();
     if s.status != 0 {
         return None;
@@ -329,6 +325,25 @@ fn std_handle(fd: c_int, input: bool) -> Option<u64> {
     let (keep, drop_) = if input { (a, b) } else { (b, a) };
     sys::handle_close(drop_);
     Some(keep)
+}
+
+/// The handle a child's standard stream `slot` is given in the startup message, for a program that reads the roles and not the bundle (a Rust program): a
+/// duplicate of the socket if descriptor `slot` is one (a terminal, a pipe's end, a `socketpair`'s), with the marker `tty` for the environment if it is
+/// the terminal; else a stand-in. (A C program reads descriptor `slot` from the bundle, which wins; the handle is then closed.)
+fn role_handle(passing: &Passing, slot: usize) -> Option<(u64, Option<&'static str>)> {
+    let found = passing
+        .entries
+        .binary_search_by_key(&slot, |(n, _)| *n)
+        .ok()
+        .map(|i| &passing.entries[i].1);
+    if let Some(Entry::Stream(s)) = found {
+        let d = sys::handle_duplicate(s.h, crate::fd::rights_for_child(s.h, s.kind));
+        if d.status != 0 {
+            return None;
+        }
+        return Some((d.a1 as u64, s.tty.then_some("tty")));
+    }
+    stand_in(slot == 0).map(|h| (h, None))
 }
 
 fn status_errno(st: i32) -> c_int {
@@ -435,11 +450,13 @@ pub fn is_limits(v: &[u8]) -> bool {
         .is_some_and(|rest| rest.first() == Some(&b'='))
 }
 
+/// Start `prog` with what `passing` gives it: the three standard streams in the startup message (for a program that reads those) and every descriptor
+/// that crosses in a bundle (for the C library, which reads it before `main`). The process handle and the pid, or an `errno`. `passing` is spent.
 fn start(
     prog: &[u8],
     argv: &[Vec<u8>],
     env: &[Vec<u8>],
-    fds: [c_int; 3],
+    mut passing: Passing,
 ) -> Result<(u64, c_int), c_int> {
     let ch = SPAWN_CH.load(Ordering::Relaxed);
     if ch == 0 {
@@ -468,8 +485,7 @@ fn start(
         return Err(7);
     }
     let txid = NEXT_TX.fetch_add(1, Ordering::Relaxed);
-    // the standard streams: the environment says which are the terminal and which are files (the shell passes it on), whatever the
-    // caller's own environment said about its own
+    // the standard streams: the environment says which are the terminal (the shell passes it on), whatever the caller's own environment said about its own
     let mut env2: Vec<Vec<u8>> = env
         .iter()
         .filter(|v| {
@@ -481,26 +497,15 @@ fn start(
         .cloned()
         .collect();
     env2.extend(crate::fd::limits_env());
-    let mut hs: Vec<u64> = alloc::vec![0u64; 3];
-    // the streams of the standard streams that are files (STR9): their bits, and the handles, which follow the three in the order of the streams
-    let mut stream_bits = 0u32;
-    let mut streams: Vec<u64> = Vec::new();
-    let close_made = |hs: &[u64], streams: &[u64]| {
-        for &h in hs.iter().filter(|&&h| h != 0).chain(streams) {
+    let mut hs: Vec<u64> = Vec::new();
+    let close_made = |hs: &[u64]| {
+        for &h in hs {
             sys::handle_close(h);
         }
     };
-    for (i, fd) in fds.iter().enumerate() {
-        let got = match crate::fd::stdio_for_child(*fd) {
-            Some((h, marker, stream)) => {
-                if stream != 0 {
-                    stream_bits |= [
-                        proto::spawn::FLAG_STDIN_STREAM,
-                        proto::spawn::FLAG_STDOUT_STREAM,
-                        proto::spawn::FLAG_STDERR_STREAM,
-                    ][i];
-                    streams.push(stream);
-                }
+    for i in 0..3 {
+        match role_handle(&passing, i) {
+            Some((h, marker)) => {
                 if let Some(m) = marker {
                     env2.push(
                         [b"STDIN=" as &[u8], b"STDOUT=", b"STDERR="][i]
@@ -510,32 +515,34 @@ fn start(
                             .collect(),
                     );
                 }
-                Some(h)
+                hs.push(h);
             }
-            None => std_handle(*fd, i == 0),
-        };
-        match got {
-            Some(h) => hs[i] = h,
             None => {
-                close_made(&hs[..i], &streams);
+                close_made(&hs);
                 return Err(24);
             }
         }
     }
-    hs.extend_from_slice(&streams);
+    // every descriptor that crosses, in one channel the shell and the launcher pass on unread (DSC2)
+    let bundle = match crate::bundle::send(&mut passing) {
+        Ok(b) => b,
+        Err(e) => {
+            close_made(&hs);
+            return Err(e);
+        }
+    };
+    hs.push(bundle);
     let e: Vec<&[u8]> = env2.iter().map(|v| v.as_slice()).collect();
-    let req = match proto::spawn::encode_with_streams(txid, prog, &a, &e, stream_bits) {
+    let req = match proto::spawn::encode_with(txid, prog, &a, &e, 0, true) {
         Ok(r) => r,
         Err(_) => {
             // E2BIG: the duplicated handles were not sent
-            for &h in &hs {
-                sys::handle_close(h);
-            }
+            close_made(&hs);
             return Err(7);
         }
     };
-    // Strings over the inline limit go in a VMO charged to this program's own job, the request's fourth handle: the shell reads it and closes its
-    // handle, and the memory is freed with the last one.
+    // Strings over the inline limit go in a VMO charged to this program's own job, the request's last handle: the shell reads it and closes its handle, and the
+    // memory is freed with the last one.
     let req = match req {
         proto::spawn::Encoded::Inline(b) => b,
         proto::spawn::Encoded::Split { head, strings } => match strings_vmo(&strings) {
@@ -544,9 +551,7 @@ fn start(
                 head
             }
             Err(e) => {
-                for &h in &hs {
-                    sys::handle_close(h);
-                }
+                close_made(&hs);
                 return Err(e);
             }
         },
@@ -570,9 +575,7 @@ fn start(
         Err(e) => {
             if !e.sent {
                 // E2BIG-like refusals before anything left: the duplicated handles were not sent
-                for &h in &hs {
-                    sys::handle_close(h);
-                }
+                close_made(&hs);
             }
             Err(e.errno)
         }
@@ -865,9 +868,9 @@ unsafe fn exec_start(
         Some(e) => string_array(e),
         None => current_env(),
     };
-    // the program is named by the file; `argv[0]` is what the program sees (an applet name, usually). A standard stream marked
-    // close-on-exec is not passed: the program sees it closed.
-    start(&name, &args, &env, inherited_std([0, 1, 2]))
+    // the program is named by the file; `argv[0]` is what the program sees (an applet name, usually). Every descriptor not marked close-on-exec crosses (a
+    // standard stream marked close-on-exec is not passed: the program sees it closed), and so does the working directory.
+    start(&name, &args, &env, Spawned::of_table()?.passing()?)
 }
 
 unsafe fn exec_with(
@@ -944,10 +947,18 @@ pub unsafe extern "C" fn execvpe(
 
 // ---- posix_spawn ----
 
-/// `posix_spawn_file_actions_t` is `{ void *actions }`: a boxed list of (kind, fd, newfd).
+/// One file action, kept until the spawn.
+enum Action {
+    Dup2(c_int, c_int),
+    Close(c_int),
+    Open(c_int, Vec<u8>, c_int),
+    Chdir(Vec<u8>),
+}
+
+/// `posix_spawn_file_actions_t` is `{ void *actions }`: a boxed list of actions.
 #[repr(C)]
 pub struct FileActions {
-    list: *mut Vec<(u8, c_int, c_int)>,
+    list: *mut Vec<Action>,
 }
 
 #[no_mangle]
@@ -965,17 +976,28 @@ pub unsafe extern "C" fn posix_spawn_file_actions_destroy(fa: *mut FileActions) 
     0
 }
 
+unsafe fn add_action(fa: *mut FileActions, a: Action) -> c_int {
+    if (*fa).list.is_null() {
+        return 22;
+    }
+    let l = &mut *(*fa).list;
+    if l.try_reserve(1).is_err() {
+        return 12;
+    }
+    l.push(a);
+    0
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn posix_spawn_file_actions_adddup2(
     fa: *mut FileActions,
     fd: c_int,
     to: c_int,
 ) -> c_int {
-    if (*fa).list.is_null() {
-        return 22;
+    if fd < 0 || to < 0 {
+        return 9;
     }
-    (*(*fa).list).push((0, fd, to));
-    0
+    add_action(fa, Action::Dup2(fd, to))
 }
 
 #[no_mangle]
@@ -983,11 +1005,69 @@ pub unsafe extern "C" fn posix_spawn_file_actions_addclose(
     fa: *mut FileActions,
     fd: c_int,
 ) -> c_int {
-    if (*fa).list.is_null() {
+    if fd < 0 {
+        return 9;
+    }
+    add_action(fa, Action::Close(fd))
+}
+
+/// `addopen`: at the spawn, `path` is opened with `flags` and is descriptor `fd` of the program (what `open` would do, in the order the actions were added).
+/// `mode` is not used: the file systems here give files one mode.
+#[no_mangle]
+pub unsafe extern "C" fn posix_spawn_file_actions_addopen(
+    fa: *mut FileActions,
+    fd: c_int,
+    path: *const c_char,
+    flags: c_int,
+    _mode: u32,
+) -> c_int {
+    if fd < 0 {
+        return 9;
+    }
+    if path.is_null() {
         return 22;
     }
-    (*(*fa).list).push((1, fd, 0));
-    0
+    let p = CStr::from_ptr(path).to_bytes();
+    let mut v = Vec::new();
+    if v.try_reserve_exact(p.len()).is_err() {
+        return 12;
+    }
+    v.extend_from_slice(p);
+    add_action(fa, Action::Open(fd, v, flags))
+}
+
+/// `addchdir_np` (glibc 2.29, musl 1.2.5): the program's working directory is `path`.
+#[no_mangle]
+pub unsafe extern "C" fn posix_spawn_file_actions_addchdir_np(
+    fa: *mut FileActions,
+    path: *const c_char,
+) -> c_int {
+    if path.is_null() {
+        return 22;
+    }
+    let p = CStr::from_ptr(path).to_bytes();
+    let mut v = Vec::new();
+    if v.try_reserve_exact(p.len()).is_err() {
+        return 12;
+    }
+    v.extend_from_slice(p);
+    add_action(fa, Action::Chdir(v))
+}
+
+/// The descriptors a program is started with when its starter asked for `actions` (none: the starter's own, as `exec` has them): the table is a copy and
+/// each action is done to the copy in order, so an action that fails fails the start with nothing begun and nothing of the caller's changed. There is no
+/// `POSIX_SPAWN_CLOEXEC_DEFAULT` (a glibc 2.34 extension): a descriptor is passed unless it is close-on-exec, and the attribute is not looked at.
+fn passing_for(actions: Option<&[Action]>) -> Result<Passing, c_int> {
+    let mut sp = Spawned::of_table()?;
+    for a in actions.unwrap_or(&[]) {
+        match a {
+            Action::Dup2(f, t) => sp.dup2(*f, *t)?,
+            Action::Close(f) => sp.close(*f)?,
+            Action::Open(f, p, fl) => sp.open(*f, p, *fl)?,
+            Action::Chdir(p) => sp.chdir(p)?,
+        }
+    }
+    sp.passing()
 }
 
 unsafe fn spawn_impl(
@@ -1001,37 +1081,16 @@ unsafe fn spawn_impl(
         Ok(p) => p,
         Err(e) => return e,
     };
-    // the child's standard streams: ours, then what the file actions say (dup2 of one standard stream onto another, close)
-    let mut map = [0 as c_int, 1, 2];
-    let mut closed = [false; 3];
-    let mut made = [false; 3];
-    if !fa.is_null() && !(*fa).list.is_null() {
-        for &(kind, fd, to) in (*(*fa).list).iter() {
-            match kind {
-                0 if (0..3).contains(&to) && (0..3).contains(&fd) => {
-                    map[to as usize] = map[fd as usize];
-                    closed[to as usize] = closed[fd as usize];
-                    made[to as usize] = true;
-                }
-                1 if (0..3).contains(&fd) => closed[fd as usize] = true,
-                _ => return 38, // a file action on anything but the standard streams
-            }
-        }
-    }
-    for i in 0..3 {
-        if closed[i] {
-            map[i] = -1;
-        }
-    }
-    // (a descriptor the caller's own standard streams name is passed unless it is close-on-exec; one a `dup2` action made is a new descriptor,
-    // never close-on-exec, and is passed)
-    let keep = crate::fd::exec_std();
-    for i in 0..3 {
-        if !made[i] && (0..3).contains(&map[i]) && !keep[map[i] as usize] {
-            map[i] = -1;
-        }
-    }
-    match start(&name, &args, &string_array(envp), map) {
+    let actions = if !fa.is_null() && !(*fa).list.is_null() {
+        Some((*(*fa).list).as_slice())
+    } else {
+        None
+    };
+    let passing = match passing_for(actions) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    match start(&name, &args, &string_array(envp), passing) {
         Ok((h, spid)) => match adopt(spid, h) {
             Ok((p, _)) => {
                 if !pid.is_null() {
@@ -1206,25 +1265,13 @@ pub extern "C" fn kill(pid: c_int, sig: c_int) -> c_int {
 
 // ---- system and popen: the command goes to the compat shell (BusyBox `hush`, work item T139) ----
 
-/// The descriptors `fds` a started program is given as its standard streams, but for the ones of 0 to 2 that are close-on-exec (`-1`: closed
-/// to the program). A number above 2 is not looked at: the caller made it for the program.
-fn inherited_std(fds: [c_int; 3]) -> [c_int; 3] {
-    let keep = crate::fd::exec_std();
-    fds.map(|n| {
-        if (0..3).contains(&n) && !keep[n as usize] {
-            -1
-        } else {
-            n
-        }
-    })
-}
-
-/// Start `busybox hush -c cmd` with the standard streams from `fds`.
-unsafe fn start_shell(cmd: *const c_char, fds: [c_int; 3]) -> Result<(u64, c_int), c_int> {
+/// Start `busybox hush -c cmd` with the descriptors `actions` makes of the caller's (as `posix_spawn` with those file actions would).
+unsafe fn start_shell(cmd: *const c_char, actions: &[Action]) -> Result<(u64, c_int), c_int> {
     let line = CStr::from_ptr(cmd).to_bytes().to_vec();
     let argv: Vec<Vec<u8>> =
         alloc::vec![b"busybox".to_vec(), b"hush".to_vec(), b"-c".to_vec(), line];
-    start(b"busybox", &argv, &current_env(), inherited_std(fds))
+    let passing = passing_for(Some(actions))?;
+    start(b"busybox", &argv, &current_env(), passing)
 }
 
 /// `system`: run the command with `hush` and wait; a null command asks whether there is a shell (there is, if this program may
@@ -1234,7 +1281,7 @@ pub unsafe extern "C" fn system(cmd: *const c_char) -> c_int {
     if cmd.is_null() {
         return c_int::from(SPAWN_CH.load(Ordering::Relaxed) != 0);
     }
-    match start_shell(cmd, [0, 1, 2]) {
+    match start_shell(cmd, &[]) {
         Ok((h, pid)) => {
             let pid = match adopt(pid, h) {
                 Ok((pid, _)) => pid,
@@ -1278,8 +1325,13 @@ pub unsafe extern "C" fn popen(cmd: *const c_char, mode: *const c_char) -> *mut 
     };
     // (this end is ours alone: a program started later does not get it)
     crate::fd::fcntl(mine, 2, 1);
-    let map = if read { [0, theirs, 2] } else { [theirs, 1, 2] };
-    let started = start_shell(cmd, map);
+    // the shell's own end is the pipe's other end on its standard output (reading) or input (writing); the number it was made at is closed for it
+    let target = if read { 1 } else { 0 };
+    let mut actions = alloc::vec![Action::Dup2(theirs, target)];
+    if theirs != target {
+        actions.push(Action::Close(theirs));
+    }
+    let started = start_shell(cmd, &actions);
     crate::fd::close(theirs);
     match started {
         Ok((h, pid)) => {

@@ -4,7 +4,8 @@
 //! The request carries the argument vector, the extra environment and three handles: the new program's standard input,
 //! output and error (the requester passes duplicates; what it does not hold it cannot give). A standard stream that is a **file** (STR9) is two handles, its
 //! connection and its **stream** (the same kernel object the requester holds, so the offset and the append flag are shared): a `flags` bit per standard stream says that a
-//! second handle follows, and the streams come after the three standard handles, in the order stdin, stdout, stderr (those whose bit is set), and before the strings' VMO. The reply carries the status and,
+//! second handle follows, and the streams come after the three standard handles, in the order stdin, stdout, stderr (those whose bit is set), then **the descriptor bundle** if
+//! `flags` bit 4 is set (DSC2, OD428: one channel end holding the starter's open descriptions, `fdbundle`; the shell passes it on unread as `Role::Descriptors`), and before the strings' VMO. The reply carries the status and,
 //! on success, a process handle (WAIT, INSPECT, KILL, TRANSFER) the requester waits on and reads the exit code from.
 //!
 //! Request (version 2, LLIM3, OD408): `txid:u32, op:u16 (1), reserved:u16 (0), nargs:u32, nenv:u32, strings_len:u32, flags:u32`, then the
@@ -38,12 +39,14 @@ pub const FLAG_STDOUT_STREAM: u32 = 4;
 pub const FLAG_STDERR_STREAM: u32 = 8;
 /// The bits of the standard streams' streams.
 pub const FLAGS_STREAMS: u32 = FLAG_STDIN_STREAM | FLAG_STDOUT_STREAM | FLAG_STDERR_STREAM;
-/// The most handles a request carries: the three, their streams and the strings' VMO.
-pub const MAX_HANDLES: usize = HANDLES + 3 + 1;
+/// `flags` bit 4: the request carries the descriptor bundle (DSC2), one handle after the streams and before the strings' VMO.
+pub const FLAG_BUNDLE: u32 = 16;
+/// The most handles a request carries: the three, their streams, the bundle and the strings' VMO.
+pub const MAX_HANDLES: usize = HANDLES + 3 + 1 + 1;
 
-/// How many handles a request with these stream bits (`flags & FLAGS_STREAMS`) carries: the three, a stream for each bit set, and the strings' VMO if `in_vmo`.
-pub const fn handle_count(streams: u32, in_vmo: bool) -> usize {
-    HANDLES + (streams & FLAGS_STREAMS).count_ones() as usize + in_vmo as usize
+/// How many handles a request with these stream bits (`flags & FLAGS_STREAMS`) carries: the three, a stream for each bit set, the bundle if `bundle`, and the strings' VMO if `in_vmo`.
+pub const fn handle_count(streams: u32, bundle: bool, in_vmo: bool) -> usize {
+    HANDLES + (streams & FLAGS_STREAMS).count_ones() as usize + bundle as usize + in_vmo as usize
 }
 /// `flags` bit 0: the strings are in a VMO, the request's fourth handle (read with `vmo_read`, `strings_len` bytes), not inline.
 pub const FLAG_STRINGS_VMO: u32 = 1;
@@ -57,6 +60,8 @@ pub struct Request<'a> {
     pub txid: u32,
     /// The `FLAG_*_STREAM` bits: which standard streams are followed by their stream handle.
     pub streams: u32,
+    /// The request carries the descriptor bundle ([`FLAG_BUNDLE`]).
+    pub bundle: bool,
     /// The program, by the name the shell knows commands by.
     pub prog: &'a [u8],
     pub args: Strings<'a>,
@@ -109,6 +114,8 @@ pub struct Head<'a> {
     pub txid: u32,
     /// The `FLAG_*_STREAM` bits (see [`Request::streams`]).
     pub streams: u32,
+    /// The request carries the descriptor bundle (see [`Request::bundle`]).
+    pub bundle: bool,
     pub prog: &'a [u8],
     pub nargs: usize,
     pub nenv: usize,
@@ -199,6 +206,18 @@ pub fn encode_with_streams(
     env: &[&[u8]],
     streams: u32,
 ) -> Result<Encoded, SpawnError> {
+    encode_with(txid, prog, args, env, streams, false)
+}
+
+/// [`encode_with_streams`] for a request that may carry the descriptor bundle (`bundle`: [`FLAG_BUNDLE`]).
+pub fn encode_with(
+    txid: u32,
+    prog: &[u8],
+    args: &[&[u8]],
+    env: &[&[u8]],
+    streams: u32,
+    bundle: bool,
+) -> Result<Encoded, SpawnError> {
     if streams & !FLAGS_STREAMS != 0 {
         return Err(SpawnError::BadOp);
     }
@@ -224,7 +243,11 @@ pub fn encode_with_streams(
             .u32(args.len() as u32)
             .u32(env.len() as u32)
             .u32(strings_len as u32)
-            .u32(streams | if in_vmo { FLAG_STRINGS_VMO } else { 0 })
+            .u32(
+                streams
+                    | if bundle { FLAG_BUNDLE } else { 0 }
+                    | if in_vmo { FLAG_STRINGS_VMO } else { 0 },
+            )
             .u32(prog.len() as u32)
             .bytes(prog);
     };
@@ -280,10 +303,11 @@ pub fn decode_head(b: &[u8]) -> Result<Head<'_>, SpawnError> {
     let nenv = rd_u32(b, 12).ok_or(SpawnError::TooShort)? as usize;
     let strings_len = rd_u32(b, 16).ok_or(SpawnError::TooShort)? as usize;
     let flags = rd_u32(b, 20).ok_or(SpawnError::TooShort)?;
-    if flags & !(FLAG_STRINGS_VMO | FLAGS_STREAMS) != 0 {
+    if flags & !(FLAG_STRINGS_VMO | FLAGS_STREAMS | FLAG_BUNDLE) != 0 {
         return Err(SpawnError::BadOp);
     }
     let streams = flags & FLAGS_STREAMS;
+    let bundle = flags & FLAG_BUNDLE != 0;
     let in_vmo = flags & FLAG_STRINGS_VMO != 0;
     if strings_len > startup::BLOCK_MAX {
         return Err(SpawnError::TooBig);
@@ -325,6 +349,7 @@ pub fn decode_head(b: &[u8]) -> Result<Head<'_>, SpawnError> {
     Ok(Head {
         txid: rd_u32(b, 0).ok_or(SpawnError::TooShort)?,
         streams,
+        bundle,
         prog,
         nargs,
         nenv,
@@ -337,14 +362,14 @@ pub fn decode_head(b: &[u8]) -> Result<Head<'_>, SpawnError> {
 impl Head<'_> {
     /// How many handles the request carries (see [`handle_count`]).
     pub fn handle_count(&self) -> usize {
-        handle_count(self.streams, self.in_vmo)
+        handle_count(self.streams, self.bundle, self.in_vmo)
     }
 }
 
 impl Request<'_> {
     /// How many handles the request carries (its strings are inline).
     pub fn handle_count(&self) -> usize {
-        handle_count(self.streams, false)
+        handle_count(self.streams, self.bundle, false)
     }
 }
 
@@ -387,6 +412,7 @@ impl<'a> Head<'a> {
         Ok(Request {
             txid: self.txid,
             streams: self.streams,
+            bundle: self.bundle,
             prog: self.prog,
             args: Strings {
                 rest: &block[args_at..],
@@ -573,14 +599,22 @@ mod tests {
         let r = decode(&b).unwrap();
         assert_eq!(r.streams, 12);
         assert_eq!(r.handle_count(), 5);
-        assert_eq!(handle_count(FLAGS_STREAMS, true), MAX_HANDLES);
-        assert_eq!(handle_count(FLAG_STDIN_STREAM, true), 5);
-        assert_eq!(handle_count(0, true), HANDLES_WITH_VMO);
+        assert_eq!(handle_count(FLAGS_STREAMS, true, true), MAX_HANDLES);
+        assert_eq!(handle_count(FLAG_STDIN_STREAM, false, true), 5);
+        assert_eq!(handle_count(0, false, true), HANDLES_WITH_VMO);
         // a bit that is not a stream's is refused by the encoder and the decoder
         assert_eq!(
             encode_with_streams(7, b"ls", &[], &[], 16),
             Err(SpawnError::BadOp)
         );
+        // the bundle is one more handle, after the streams and before the strings' VMO
+        let b = inline(encode_with(7, b"ls", &[b"ls"], &[], FLAG_STDOUT_STREAM, true).unwrap());
+        assert_eq!(b[20..24], (FLAG_STDOUT_STREAM | FLAG_BUNDLE).to_le_bytes());
+        let r = decode(&b).unwrap();
+        assert!(r.bundle);
+        assert_eq!(r.handle_count(), 5);
+        assert_eq!(handle_count(0, true, false), 4);
+        assert_eq!(handle_count(0, true, true), 5);
         // with the strings in a VMO the stream bits and the VMO flag are both in the head
         let big: Vec<Vec<u8>> = (0..5000u32)
             .map(|i| alloc::format!("argument-{i}").into_bytes())
@@ -625,9 +659,9 @@ mod tests {
         assert_eq!(encode(1, b"x", &[&big], &[]), Err(SpawnError::TooBig));
         let ok = alloc::vec![b'a'; startup::ARG_STRLEN_MAX - 1];
         assert!(encode(1, b"x", &[&ok], &[]).is_ok());
-        // unknown flag bits (2, 4 and 8 are the streams' now)
+        // unknown flag bits (2, 4 and 8 are the streams', 16 the bundle's)
         let mut flags = good.clone();
-        flags[20] = 16;
+        flags[20] = 32;
         assert_eq!(decode(&flags), Err(SpawnError::BadOp));
     }
 

@@ -262,6 +262,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "fdbundle"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
 name = "fdtable"
 version = "0.1.0"
 
@@ -405,6 +412,7 @@ dependencies = [
  "basic",
  "basic-script",
  "falloc",
+ "fdbundle",
  "fsfmt",
  "http1",
  "ish",
@@ -708,6 +716,7 @@ dependencies = [
  "abi",
  "cfmt",
  "falloc",
+ "fdbundle",
  "fdtable",
  "kshared",
  "libm",

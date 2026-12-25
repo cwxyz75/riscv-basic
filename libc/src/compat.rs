@@ -832,6 +832,44 @@ fn map_anon(
     Ok(base)
 }
 
+/// A duplicate of the VMO behind the anonymous mapping that holds `addr` (an eventfd's counter page), with the rights the library's own handle has: what a started
+/// program is given to map the same page (DSC2). `None`: no such mapping, or no room for the handle.
+pub(crate) fn mapping_vmo_dup(addr: usize) -> Option<u64> {
+    // (the handle is duplicated under the table's lock: a `munmap` of the page closes it under the same lock)
+    let maps = MAPS.lock();
+    let vmo = maps.piece_at(addr)?.vmo;
+    let d = rt::sys::handle_duplicate(vmo, rt::abi::rights::Rights::SAME.0);
+    drop(maps);
+    (d.status == 0).then_some(d.a1 as u64)
+}
+
+/// Map the committed VMO `vmo` (a page or more, read and write) shared and anonymous, as `mmap` would have mapped it: the mapping and the table's
+/// piece own the handle from here. On an error the handle is still the caller's.
+pub(crate) fn map_shared_vmo(vmo: u64, size: usize) -> Result<usize, c_int> {
+    let Some(me) = my_process() else {
+        return Err(12);
+    };
+    let mut maps = MAPS.lock();
+    if !maps.reserve(8) {
+        return Err(12);
+    }
+    let r = rt::sys::process_map(me, vmo, 0, 0, size as u64, 3 | rt::abi::map_flags::ANYWHERE);
+    if r.status != 0 {
+        return Err(mem_errno(r.status));
+    }
+    let base = r.a1 as usize;
+    maps.insert(Piece {
+        base,
+        len: size,
+        off: 0,
+        vmo,
+        src: 0,
+        kind: Kind::Anon { shared: true },
+        committed: true,
+    });
+    Ok(base)
+}
+
 /// What a file mapping asks of the kernel went wrong with `st`: the `errno`. A shared writable mapping the connection may make but the VMO's
 /// handle cannot (a file server that does not back one: a handle without WRITE) is `ENODEV`.
 fn file_errno(st: i32, pf: u64, shared: bool, writable: bool) -> c_int {

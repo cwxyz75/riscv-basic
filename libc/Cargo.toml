@@ -21,4 +21,5 @@ sockshim = { path = "../sockshim" }
 pathres = { path = "../pathres" }
 mapcore = { path = "../mapcore" }
 fdtable = { path = "../fdtable" }
+fdbundle = { path = "../fdbundle" }
 pregex = { path = "../pregex" }
