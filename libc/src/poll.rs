@@ -174,6 +174,10 @@ struct Reg {
     data: u64,
     /// False once a `EPOLLONESHOT` registration has reported, until it is modified.
     armed: bool,
+    /// An edge-triggered registration has been told the hangup. It never rises again: the kernel's PEER_CLOSED falls while a read holds a stream's last bytes and
+    /// rises when it ends (SYSCALLS, "the two sections": asserted again, an EDGE binding fires once more), which is no new event, as Linux's is none: the
+    /// edge is reported with the hangup left out, and not at all when that is all there is.
+    hung_up: bool,
 }
 
 impl Reg {
@@ -670,7 +674,16 @@ impl Set {
         let Some(reg) = st.regs.get_mut(&id) else {
             return Ok(false);
         };
-        let told = sockshim::reported(now, reg.want());
+        let mut told = sockshim::reported(now, reg.want());
+        if edge {
+            // (the hangup is told once)
+            if reg.hung_up {
+                told &= !POLLHUP;
+            }
+            if told & POLLHUP != 0 {
+                reg.hung_up = true;
+            }
+        }
         if told == 0 {
             return Ok(false);
         }
@@ -969,6 +982,7 @@ fn ask(set: &Set, weak: &Weak<Set>, asks: &BTreeMap<u64, Ask>) -> Result<(), c_i
                         events,
                         data: 0,
                         armed: true,
+                        hung_up: false,
                     },
                 );
             }
@@ -1196,6 +1210,7 @@ fn ctl(set: &Arc<Set>, op: c_int, fd: c_int, held: Held, ev: EpollEvent) -> Resu
                         events: ev.events | (POLLERR | POLLHUP) as u32,
                         data: ev.data,
                         armed: true,
+                        hung_up: false,
                     },
                 );
                 st.arm(port, id, true).inspect_err(|_| {
@@ -1216,6 +1231,7 @@ fn ctl(set: &Arc<Set>, op: c_int, fd: c_int, held: Held, ev: EpollEvent) -> Resu
                     r.events = ev.events | (POLLERR | POLLHUP) as u32;
                     r.data = ev.data;
                     r.armed = true;
+                    r.hung_up = false;
                 }
                 st.arm(port, id, true)
             }

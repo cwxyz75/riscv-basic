@@ -11795,7 +11795,7 @@ fn channel_peer_closed() -> Outcome {
 
 // --- Waiting and calling, against the kernel-side helper on the bootstrap channel. The
 // helper reads each request (first 4 bytes: a transaction id; 5th byte: the operation) and
-// answers: 'E' echo, 'D' echo after 3 ticks, 'S' stay silent, 'N' send an unrelated message
+// answers: 'E' echo, 'D' echo after 3 ticks, 'L' echo after 40 ticks, 'S' stay silent, 'N' send an unrelated message
 // first and then echo, 'R' report the status of the last reply it made (CALLER_GONE when the call had ended: CALL2), 'C' close its end.
 
 use rt::abi::signals as sig;
@@ -12109,7 +12109,9 @@ fn channel_call_skips_unrelated_messages() -> Outcome {
 }
 
 fn channel_call_times_out_but_the_request_was_sent() -> Outcome {
-    let (m, n) = request(3, b'D', b"late"); // answered after 3 ticks
+    // (answered after 40 ticks: the clock is real time, and a host that stalls the guest for a few milliseconds between the call and its wake would find the
+    // reply there at the deadline and take it, as the call is to; the margin is what makes "the deadline came first" the test's to rely on)
+    let (m, n) = request(3, b'L', b"late");
     let mut reply = [0u8; 32];
     let t0 = sys::clock_get();
     let r = call(&m[..n], &mut reply, t0 + 1);
@@ -22444,9 +22446,10 @@ fn spawn_boot_program(name: &[u8], roles: Vec<(Role, u32)>, hs: &[u64]) -> Resul
 }
 
 /// NR15 (OD420, no timer for an event): the console server holds what it cannot give a stalled client until the client reads, and wakes for nothing
-/// meanwhile. The terminal's client is a hand in a job with an 8 KiB IPC limit, which does not read while a hundred lines are typed on the serial line:
-/// the socket takes what the limit allows (IPK2: the pages are the maker's kernel bytes: the limit is the pair, so the socket holds its reserve page and no more), then a write
-/// is refused for the limit with bytes unread (SHOULD_WAIT, NR14) and the rest waits in the server (up to its 4 KiB), with no retry on a 10 ms timer. Across a second of the stall the server's CPU time stays under 2 ms (the retry timer
+/// meanwhile. The terminal's client is a hand in a job whose kernel bytes are spent, which does not read while seventy lines (7000 bytes) are typed on the serial line:
+/// the socket takes what the limit allows (IPK2: the pages are the maker's kernel bytes: the limit is the pair, so the socket holds its reserve page, 4096 bytes, and no more), then a write
+/// is refused for the limit with bytes unread (SHOULD_WAIT, NR14) and the rest waits in the server (up to its 4 KiB: the two together hold 8192 bytes, so no line is more than it keeps),
+/// with no retry on a 10 ms timer. Across a second of the stall the server's CPU time stays under 2 ms (the retry timer
 /// woke it a hundred times in that second); then the client reads and every line is there, in order (the hash).
 fn consoled_holds_a_stalled_clients_lines_until_it_reads() -> Outcome {
     let root = root_job()?;
@@ -22467,7 +22470,7 @@ fn consoled_holds_a_stalled_clients_lines_until_it_reads() -> Outcome {
     let mut procs = KillProcsOnDrop(vec![consoled]);
     let mut want = Vec::new();
     let mut typed = Vec::new();
-    for i in 0..86 {
+    for i in 0..70 {
         let line = format!("line {i:04} {:->89}\n", "");
         typed.extend_from_slice(line.as_bytes());
         want.extend_from_slice(line.as_bytes());
@@ -22491,8 +22494,8 @@ fn consoled_holds_a_stalled_clients_lines_until_it_reads() -> Outcome {
     // the stall: the lines are typed, the client has not read; the server is quiet
     nap(300)?;
     println!(
-        "consoled stalled: the client's job holds {} bytes of its 8192",
-        stream_proto::ipc_used(poor)?
+        "consoled stalled: the client's job holds {} kernel bytes",
+        job_use(poor, R::KernelBytes)?.0
     );
     let cpu0 = ok(sys::process_cpu_ns(consoled), "consoled's CPU time")?.a1 as u64;
     nap(1000)?;
@@ -63612,8 +63615,10 @@ fn the_shell_charges_the_program_that_asked() -> Outcome {
         pr1[3]
     );
     ensure_eq!(sj1[0], 1, "the shell has one thread, none for the request");
+    // (IPK4: a port binding is charged what it really holds, about 1.3 KiB with the floors of its lists (`kcore::ipc::BINDING_COST`), and the shell binds a
+    // handful of objects to wait for the program (five when this was written): the room is a dozen of them, against a buffer of 40 000 bytes and more)
     ensure!(
-        sj1[3] < sj0[3] + 4096,
+        sj1[3] < sj0[3] + 16_384,
         "and no buffer of the request: the shell's queued bytes {} (were {})",
         sj1[3],
         sj0[3]

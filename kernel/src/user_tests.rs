@@ -262,6 +262,14 @@ fn helper_main(_: usize) {
                         .err()
                         .map_or(0, |e| e.code());
                 }
+                b'L' => {
+                    // (a reply far later than the shortest deadline a test gives: a host that stalls the guest for a few milliseconds does not make it come first)
+                    thread::sleep_ns(40 * MS);
+                    last = end
+                        .reply_handles(id, &msg, &[])
+                        .err()
+                        .map_or(0, |e| e.code());
+                }
                 b'N' => {
                     let _ = end.write(&[0xad, 0xde, 0, 0, b'n']);
                     let _ = end.reply_handles(id, &msg, &[]);
