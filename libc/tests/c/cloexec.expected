@@ -1,0 +1,45 @@
+ok: open without O_CLOEXEC leaves the bit clear
+ok: open with O_CLOEXEC sets it
+ok: openat with O_CLOEXEC sets it
+ok: openat without it does not
+ok: fopen with "e" sets it
+ok: fopen without it does not
+ok: mkostemp with O_CLOEXEC sets it
+ok: mkostemp without it does not
+ok: pipe leaves both clear
+ok: pipe2 with O_CLOEXEC sets both
+ok: pipe2 without flags leaves both clear
+ok: pipe2 with O_NONBLOCK makes both ends non-blocking
+ok: pipe2 refuses a flag it does not know
+ok: a close-on-exec descriptor
+ok: dup clears it
+ok: F_DUPFD clears it
+ok: F_DUPFD_CLOEXEC sets it
+ok: F_DUPFD takes the lowest from its minimum
+ok: dup2 clears it
+ok: dup3 with O_CLOEXEC sets it
+ok: dup3 without it clears it
+ok: dup3 onto an open descriptor says what the new bit is
+ok: dup3 onto itself is EINVAL
+ok: dup3 refuses a flag it does not know
+ok: dup2 onto itself changes nothing, the bit included
+ok: dup3 of a closed descriptor is EBADF
+ok: F_SETFD clears it
+ok: and sets it
+ok: two descriptors of one description have a bit each
+ok: and setting one leaves the other
+ok: F_GETFD of a closed descriptor is EBADF
+ok: F_SETFD of -1 is EBADF
+ok: socketpair with SOCK_CLOEXEC sets both
+ok: socketpair without it leaves both clear
+ok: eventfd with EFD_CLOEXEC sets it
+ok: eventfd without it does not
+ok: timerfd_create with TFD_CLOEXEC sets it
+ok: timerfd_create without it does not
+ok: signalfd with SFD_CLOEXEC sets it
+ok: signalfd without it does not
+ok: epoll_create1 with EPOLL_CLOEXEC sets it
+ok: epoll_create1 without it does not
+ok: popen's parent end is close-on-exec
+ok: in either direction
+cloexec flags: 0 failures

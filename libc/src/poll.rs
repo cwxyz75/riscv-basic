@@ -1152,12 +1152,12 @@ pub struct EpollEvent {
 
 #[no_mangle]
 pub extern "C" fn epoll_create1(flags: c_int) -> c_int {
-    // (`EPOLL_CLOEXEC` says what is so anyway: no descriptor but the standard ones reaches a started program)
     if flags & !EPOLL_CLOEXEC != 0 {
         return fail(EINVAL);
     }
     match Set::new() {
-        Ok(set) => crate::fd::install(Entry::Epoll(set)).unwrap_or_else(fail),
+        Ok(set) => crate::fd::install_cx(Entry::Epoll(set), flags & EPOLL_CLOEXEC != 0)
+            .unwrap_or_else(fail),
         Err(e) => fail(e),
     }
 }

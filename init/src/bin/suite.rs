@@ -62947,6 +62947,50 @@ fn a_spawned_childs_output_continues_the_parents_offset() -> Outcome {
     Ok(())
 }
 
+/// DSC1: `ctest cloexec flags /tmp` (`libc/tests/c/cloexec.c`): every call that makes a descriptor (`open`, `openat`, `fopen`, `fdopen`, `mkostemp`, `pipe2`, `dup`, `dup2`,
+/// `dup3`, `F_DUPFD`, `F_DUPFD_CLOEXEC`, `socketpair`, `eventfd`, `timerfd_create`, `signalfd`, `epoll_create1`, `popen`) sets or clears the bit as asked, read back with
+/// `F_GETFD`; its transcript is a Linux host's (`cloexec.expected`; `scripts/posix_tests.py --cloexec-c`). `popen` starts `busybox hush -c true`, which this suite serves
+/// with `ctest` again (it answers `busybox` with 0). The sockets' flags are `ctest sockets`'.
+fn a_c_program_sets_close_on_exec_on_every_call_that_makes_a_descriptor() -> Outcome {
+    let code = ctest_case_with(
+        &[b"ctest", b"cloexec", b"flags", b"/tmp"],
+        u64::MAX,
+        None,
+        true,
+    )?;
+    ensure_eq!(code, 0, "ctest cloexec flags exits 0");
+    Ok(())
+}
+
+/// DSC1: an `exec` that waits for its program has let go of its own descriptors (`ctest cloexec exec`): a `fork` child execs a program that writes, closes its output and
+/// waits for a byte; the parent's read of the pipe ends (it hangs while the waiting child holds a copy, and the program's own 20-second bound ends the test), so does the far
+/// end of a socketpair the child held and did not close, the program ends 0 when told, a `vfork` child's `exec` lets go of nothing of its parent's, and a standard stream
+/// marked close-on-exec is not passed to a started program (the pipe's reader hears the end at once). The exit status names the step that failed (3: the 20-second bound; 10 to 19: the
+/// `fork` case, 40 to 49 the same after a `vfork`; 60 and up: the standard stream).
+fn a_reader_sees_the_end_when_an_exec_ed_writer_exits() -> Outcome {
+    let code = ctest_case_with(
+        &[b"ctest", b"cloexec", b"exec", b"/tmp"],
+        u64::MAX,
+        None,
+        true,
+    )?;
+    ensure_eq!(code, 0, "ctest cloexec exec exits 0 (see cloexec.c)");
+    Ok(())
+}
+
+/// DSC1: an `exec` that is refused (`ENOENT` for a program that is not there, `E2BIG` for an argument of 128 KiB) changes nothing: every descriptor of every kind is open as it
+/// was, with its bit, and still works (`ctest cloexec failed`).
+fn a_failed_exec_keeps_every_descriptor() -> Outcome {
+    let code = ctest_case_with(
+        &[b"ctest", b"cloexec", b"failed", b"/tmp"],
+        u64::MAX,
+        None,
+        true,
+    )?;
+    ensure_eq!(code, 0, "ctest cloexec failed exits 0 (see cloexec.c)");
+    Ok(())
+}
+
 /// STR11: a process killed while it writes (a `fork` child that writes one byte at a time to a description it shares with its parent) leaves the description whole: the size is the offset, the
 /// parent's next write follows the child's last byte, and the job holds nothing afterwards: `ctest fork killedwriting`.
 fn a_process_killed_while_writing_leaks_no_shared_offset() -> Outcome {
@@ -72040,6 +72084,18 @@ pub fn app_main() -> i32 {
         (
             "a_plain_vmo_from_a_file_server_is_refused",
             a_plain_vmo_from_a_file_server_is_refused,
+        ),
+        (
+            "a_c_program_sets_close_on_exec_on_every_call_that_makes_a_descriptor",
+            a_c_program_sets_close_on_exec_on_every_call_that_makes_a_descriptor,
+        ),
+        (
+            "a_reader_sees_the_end_when_an_exec_ed_writer_exits",
+            a_reader_sees_the_end_when_an_exec_ed_writer_exits,
+        ),
+        (
+            "a_failed_exec_keeps_every_descriptor",
+            a_failed_exec_keeps_every_descriptor,
         ),
         (
             "a_spawned_childs_output_continues_the_parents_offset",

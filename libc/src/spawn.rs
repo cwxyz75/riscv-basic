@@ -865,8 +865,9 @@ unsafe fn exec_start(
         Some(e) => string_array(e),
         None => current_env(),
     };
-    // the program is named by the file; `argv[0]` is what the program sees (an applet name, usually)
-    start(&name, &args, &env, [0, 1, 2])
+    // the program is named by the file; `argv[0]` is what the program sees (an applet name, usually). A standard stream marked
+    // close-on-exec is not passed: the program sees it closed.
+    start(&name, &args, &env, inherited_std([0, 1, 2]))
 }
 
 unsafe fn exec_with(
@@ -890,8 +891,11 @@ unsafe fn exec_with(
                 }
             }
             // not a `vfork` child: this process becomes the program (it runs, and this one ends with its status); what is
-            // sent to this process meanwhile is the program's, so it is passed on
+            // sent to this process meanwhile is the program's, so it is passed on. The program has started, so what this process
+            // held is let go of: the program has its own (a pipe's reader must see the end when the program closes it). Not before:
+            // a start that failed changes nothing, and not in a `vfork` child, which is its parent.
             FORWARD_TO.store(pid as u32, Ordering::Relaxed);
+            crate::fd::release_for_exec();
             loop {
                 match crate::sig::wait_any(&[(h, signals::TERMINATED)], u64::MAX, true) {
                     crate::sig::Wait::Ready(_) => break,
@@ -1000,12 +1004,14 @@ unsafe fn spawn_impl(
     // the child's standard streams: ours, then what the file actions say (dup2 of one standard stream onto another, close)
     let mut map = [0 as c_int, 1, 2];
     let mut closed = [false; 3];
+    let mut made = [false; 3];
     if !fa.is_null() && !(*fa).list.is_null() {
         for &(kind, fd, to) in (*(*fa).list).iter() {
             match kind {
                 0 if (0..3).contains(&to) && (0..3).contains(&fd) => {
                     map[to as usize] = map[fd as usize];
                     closed[to as usize] = closed[fd as usize];
+                    made[to as usize] = true;
                 }
                 1 if (0..3).contains(&fd) => closed[fd as usize] = true,
                 _ => return 38, // a file action on anything but the standard streams
@@ -1014,6 +1020,14 @@ unsafe fn spawn_impl(
     }
     for i in 0..3 {
         if closed[i] {
+            map[i] = -1;
+        }
+    }
+    // (a descriptor the caller's own standard streams name is passed unless it is close-on-exec; one a `dup2` action made is a new descriptor,
+    // never close-on-exec, and is passed)
+    let keep = crate::fd::exec_std();
+    for i in 0..3 {
+        if !made[i] && (0..3).contains(&map[i]) && !keep[map[i] as usize] {
             map[i] = -1;
         }
     }
@@ -1192,12 +1206,25 @@ pub extern "C" fn kill(pid: c_int, sig: c_int) -> c_int {
 
 // ---- system and popen: the command goes to the compat shell (BusyBox `hush`, work item T139) ----
 
+/// The descriptors `fds` a started program is given as its standard streams, but for the ones of 0 to 2 that are close-on-exec (`-1`: closed
+/// to the program). A number above 2 is not looked at: the caller made it for the program.
+fn inherited_std(fds: [c_int; 3]) -> [c_int; 3] {
+    let keep = crate::fd::exec_std();
+    fds.map(|n| {
+        if (0..3).contains(&n) && !keep[n as usize] {
+            -1
+        } else {
+            n
+        }
+    })
+}
+
 /// Start `busybox hush -c cmd` with the standard streams from `fds`.
 unsafe fn start_shell(cmd: *const c_char, fds: [c_int; 3]) -> Result<(u64, c_int), c_int> {
     let line = CStr::from_ptr(cmd).to_bytes().to_vec();
     let argv: Vec<Vec<u8>> =
         alloc::vec![b"busybox".to_vec(), b"hush".to_vec(), b"-c".to_vec(), line];
-    start(b"busybox", &argv, &current_env(), fds)
+    start(b"busybox", &argv, &current_env(), inherited_std(fds))
 }
 
 /// `system`: run the command with `hush` and wait; a null command asks whether there is a shell (there is, if this program may
@@ -1249,6 +1276,8 @@ pub unsafe extern "C" fn popen(cmd: *const c_char, mode: *const c_char) -> *mut 
     } else {
         (fds[1], fds[0])
     };
+    // (this end is ours alone: a program started later does not get it)
+    crate::fd::fcntl(mine, 2, 1);
     let map = if read { [0, theirs, 2] } else { [theirs, 1, 2] };
     let started = start_shell(cmd, map);
     crate::fd::close(theirs);

@@ -317,6 +317,8 @@ pub fn write_stderr(bytes: &[u8]) {
 unsafe fn parse_mode(mode: *const c_char) -> Option<(c_int, u32)> {
     let m = core::ffi::CStr::from_ptr(mode).to_bytes();
     let plus = m.contains(&b'+');
+    // ("e": the descriptor is close-on-exec, as glibc and musl)
+    let cx = if m.contains(&b'e') { fd::O_CLOEXEC } else { 0 };
     Some(match m.first() {
         Some(b'r') => (
             if plus { fd::O_RDWR } else { fd::O_RDONLY },
@@ -332,6 +334,7 @@ unsafe fn parse_mode(mode: *const c_char) -> Option<(c_int, u32)> {
         ),
         _ => return None,
     })
+    .map(|(flags, fl)| (flags | cx, fl))
 }
 
 #[no_mangle]
@@ -350,10 +353,14 @@ pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut
 /// `fdopen`: a stream on an open descriptor.
 #[no_mangle]
 pub unsafe extern "C" fn fdopen(fd: c_int, mode: *const c_char) -> *mut File {
-    let Some((_, fl)) = parse_mode(mode) else {
+    let Some((flags, fl)) = parse_mode(mode) else {
         errno::set(22);
         return core::ptr::null_mut();
     };
+    // ("e" marks the descriptor close-on-exec; a bad descriptor is `fdopen`'s EBADF)
+    if flags & fd::O_CLOEXEC != 0 && fd::fcntl(fd, 2, 1) != 0 {
+        return core::ptr::null_mut();
+    }
     adopt(fd, fl)
 }
 

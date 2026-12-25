@@ -197,6 +197,28 @@ static void backlog_queues_connections(void) {
     close(l);
 }
 
+/* DSC1: close-on-exec on a socket, by `socket`'s type and by `accept4`'s flags; `accept` and a bare `socket` leave it clear */
+static void sockets_close_on_exec(void) {
+    int l = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    CHECK(l >= 0 && fcntl(l, F_GETFD) == FD_CLOEXEC, "socket with SOCK_CLOEXEC is close-on-exec");
+    int plain = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(plain >= 0 && fcntl(plain, F_GETFD) == 0, "a socket without it is not");
+    close(plain);
+    struct sockaddr_in a = addr_of("0.0.0.0", 7305);
+    CHECK(bind(l, (struct sockaddr *)&a, sizeof a) == 0 && listen(l, 4) == 0, "listen");
+    struct sockaddr_in to = addr_of("127.0.0.1", 7305);
+    int c1 = socket(AF_INET, SOCK_STREAM, 0), c2 = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(connect(c1, (struct sockaddr *)&to, sizeof to) == 0 && connect(c2, (struct sockaddr *)&to, sizeof to) == 0, "two connections");
+    int s1 = accept4(l, NULL, NULL, SOCK_CLOEXEC), s2 = accept(l, NULL, NULL);
+    CHECK(s1 >= 0 && fcntl(s1, F_GETFD) == FD_CLOEXEC, "accept4 with SOCK_CLOEXEC is close-on-exec");
+    CHECK(s2 >= 0 && fcntl(s2, F_GETFD) == 0, "accept is not");
+    close(s1);
+    close(s2);
+    close(c1);
+    close(c2);
+    close(l);
+}
+
 static void nonblocking_and_poll(void) {
     int l = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in a = addr_of("0.0.0.0", 7301);
@@ -338,6 +360,7 @@ int sockets_threads_test(void); /* sockets_threads.c */
 int sockets_test(void) {
     refusals();
     tcp_loopback();
+    sockets_close_on_exec();
     nonblocking_and_poll();
     backlog_queues_connections();
     abort_and_reset();

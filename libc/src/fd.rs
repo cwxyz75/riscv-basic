@@ -460,10 +460,15 @@ fn stream(h: u64, owned: bool, tty: bool, kind: Kind, pair: bool) -> Entry {
     }))
 }
 
-/// Put `e` in the lowest free descriptor: its number, or the errno.
-pub(crate) fn install(e: Entry) -> Result<c_int, c_int> {
+/// `O_CLOEXEC` (and `SOCK_CLOEXEC`, `EFD_CLOEXEC` and the others, which are the same bit): the new descriptor is closed by a started program's start.
+pub const O_CLOEXEC: c_int = 0o2000000;
+/// `FD_CLOEXEC`, the descriptor flag `F_GETFD` and `F_SETFD` read and write.
+const FD_CLOEXEC: c_int = 1;
+
+/// Put `e` in the lowest free descriptor, close-on-exec if `cloexec`: its number, or the errno.
+pub(crate) fn install_cx(e: Entry, cloexec: bool) -> Result<c_int, c_int> {
     // (the guard is gone before a refused entry is dropped: a drop may talk to a server)
-    let r = FDS.lock().insert(0, limit(), e);
+    let r = FDS.lock().insert_cx(0, limit(), e, cloexec);
     match r {
         Ok(fd) => Ok(fd as c_int),
         Err((why, e)) => {
@@ -515,10 +520,15 @@ fn rights_for_child(h: u64, kind: Kind) -> u32 {
     rt::sys::handle_basic(h).map_or(Rights::SAME.0, |b| b.rights as u32 & !other_way)
 }
 
+/// The handles the three standard streams came with (0: none, or a file's, which its description closes): a close or a `dup2` over a descriptor
+/// leaves such a handle open (the stream is not `owned`), so `exec` closes them itself ([`release_for_exec`]).
+static STD_HANDLES: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
 /// Install the three standard streams (handles 0 = absent).
 pub fn init_std(stdin: u64, stdout: u64, stderr: u64, tty_in: bool, tty_out: bool) {
     for (i, h) in [stdin, stdout, stderr].into_iter().enumerate() {
         if h != 0 {
+            STD_HANDLES[i].store(h, Ordering::Relaxed);
             // (the terminal: input on descriptor 0 when the shell said `STDIN=tty`, output on 1 and 2 for `STDOUT=tty`; the flag goes with
             // a duplicate)
             let tty = if i == 0 { tty_in } else { tty_out };
@@ -541,21 +551,22 @@ pub fn stream_handle(fd: c_int) -> Option<u64> {
 }
 
 /// Put a socket in the lowest free descriptor.
-pub fn install_socket(s: crate::socket::SockRef) -> Option<c_int> {
+pub fn install_socket(s: crate::socket::SockRef, cloexec: bool) -> Option<c_int> {
     // (the guard is gone before a refused entry is dropped: the drop talks to the stack)
-    let r = FDS.lock().insert(0, limit(), Entry::Socket(s));
+    let r = FDS.lock().insert_cx(0, limit(), Entry::Socket(s), cloexec);
     r.ok().map(|fd| fd as c_int)
 }
 
-/// `dup` and `F_DUPFD`: the lowest free descriptor from `min` shares `fd`'s description.
-pub fn dup_from(fd: c_int, min: usize) -> c_int {
+/// `dup`, `F_DUPFD` and `F_DUPFD_CLOEXEC`: the lowest free descriptor from `min` shares `fd`'s description; its close-on-exec bit is
+/// `cloexec` (the bit is the descriptor's, not the description's: the copy never has the original's).
+pub fn dup_from(fd: c_int, min: usize, cloexec: bool) -> c_int {
     let mut t = FDS.lock();
     let Some(e) = usize::try_from(fd).ok().and_then(|i| t.get(i)).cloned() else {
         drop(t);
         errno::set(9);
         return -1;
     };
-    let r = t.insert(min, limit(), e);
+    let r = t.insert_cx(min, limit(), e, cloexec);
     drop(t);
     match r {
         Ok(n) => n as c_int,
@@ -567,8 +578,14 @@ pub fn dup_from(fd: c_int, min: usize) -> c_int {
     }
 }
 
-/// `dup2`: `to` shares `from`'s description (what was there is closed).
-pub fn dup_to(from: c_int, to: c_int) -> c_int {
+/// `dup2` and `dup3`: `to` shares `from`'s description (what was there is closed), with the close-on-exec bit `cloexec`. `dup2` onto
+/// itself changes nothing (the bit included); `dup3` onto itself is `EINVAL` (`three`).
+pub fn dup_to(from: c_int, to: c_int, cloexec: bool, three: bool) -> c_int {
+    if three && from == to {
+        // (Linux checks this before it looks at the descriptor)
+        errno::set(22);
+        return -1;
+    }
     let mut t = FDS.lock();
     let Some(e) = usize::try_from(from).ok().and_then(|i| t.get(i)).cloned() else {
         drop(t);
@@ -580,7 +597,7 @@ pub fn dup_to(from: c_int, to: c_int) -> c_int {
         return to;
     }
     let r = match usize::try_from(to) {
-        Ok(to) => t.replace(to, limit(), e),
+        Ok(to) => t.replace_cx(to, limit(), e, cloexec),
         Err(_) => Err((fdtable::Error::OutOfRange, e)),
     };
     drop(t);
@@ -644,7 +661,7 @@ pub fn is_pair(fd: c_int) -> bool {
     pair_of(fd).is_some()
 }
 
-/// `socketpair(AF_UNIX, SOCK_STREAM)`: the kernel's two-way socket, both ends. (`SOCK_CLOEXEC` says what is so anyway.)
+/// `socketpair(AF_UNIX, SOCK_STREAM)`: the kernel's two-way socket, both ends.  `SOCK_CLOEXEC` marks both descriptors close-on-exec.
 #[no_mangle]
 pub unsafe extern "C" fn socketpair(
     domain: c_int,
@@ -671,7 +688,11 @@ pub unsafe extern "C" fn socketpair(
         }
         e
     };
-    two(fds, |a, b| (end(a), end(b)))
+    two(
+        fds,
+        |a, b| (end(a), end(b)),
+        kind & sockshim::SOCK_CLOEXEC != 0,
+    )
 }
 
 /// The socket behind `fd`: `Ok(None)` for a descriptor that is not a socket, `Err(())` for one that is not open.
@@ -977,7 +998,8 @@ fn open_bytes(path: &[u8], flags: c_int) -> c_int {
                 access != O_RDONLY,
                 fs.stream,
             );
-            FDS.lock().fill(slot, Entry::File(Arc::new(file)));
+            FDS.lock()
+                .fill_cx(slot, Entry::File(Arc::new(file)), flags & O_CLOEXEC != 0);
             slot as c_int
         }
         Err(e) => {
@@ -1707,6 +1729,46 @@ pub fn stdio_for_child(fd: c_int) -> Option<(u64, Option<alloc::string::String>,
     }
 }
 
+/// Which of descriptors 0 to 2 a program started now inherits: those open with the close-on-exec bit clear ([`fdtable::Table::for_exec`]).
+/// A standard stream that is not passed is, to the program, a closed one (an input at its end, an output nobody reads).
+pub fn exec_std() -> [bool; 3] {
+    let t = FDS.lock();
+    // (three slots, whatever the table's size; this is `Table::for_exec` restricted to 0 to 2)
+    [0, 1, 2].map(|i| t.cloexec(i) == Some(false))
+}
+
+/// `exec` has started the program and waits for it: this process lets go of everything it held but what the wait needs (the
+/// program's process handle and the signal channel are not descriptors). Every descriptor is closed (what is closed last by this
+/// goes as a close does it, the last descriptor of a description ending it: a pipe's reader hears the end, a socket ends its
+/// connection and an epoll set its port), the standard streams' handles included, and the connection to the network stack is
+/// given up. Called only once the shell has answered that the program started, and never in a `vfork` child, which is its parent.
+pub fn release_for_exec() {
+    // (the table is taken whole under the lock, which is O(1); what its entries do as they go, they do with no lock held)
+    let old = {
+        let mut g = FDS.lock();
+        let t: &mut Table<Entry> = &mut g;
+        core::mem::take(t)
+    };
+    // (a standard stream's handle came with the program, `owned` is false: the entry's drop leaves it, and nothing but this closes it)
+    let mut given: Vec<u64> = old
+        .iter()
+        .filter_map(|(_, e)| match e {
+            Entry::Stream(s) if !s.owned => Some(s.h),
+            _ => None,
+        })
+        // (and the ones a `dup2` or a `close` took out of the table, which nothing else would close)
+        .chain(STD_HANDLES.iter().map(|h| h.load(Ordering::Relaxed)))
+        .filter(|&h| h != 0)
+        .collect();
+    given.sort_unstable();
+    given.dedup();
+    drop(old);
+    for h in given {
+        rt::sys::handle_close(h);
+    }
+    crate::socket::release_for_exec();
+}
+
 /// A started program's standard stream that is a file: replace the socket entry `init_std` made.
 ///
 /// `stream` is the stream the starter gave with it (STR9; 0 for none): the offset and the append mode are its.
@@ -1714,6 +1776,8 @@ pub fn init_file_std(fd: c_int, handle: u64, mode: u8, off: u64, stream: u64) {
     let Some(slot) = usize::try_from(fd).ok().filter(|&i| i < 3) else {
         return;
     };
+    // (the file's description owns the handle now)
+    STD_HANDLES[slot].store(0, Ordering::Relaxed);
     let file = File::new(
         handle,
         None,
@@ -1730,16 +1794,40 @@ pub fn init_file_std(fd: c_int, handle: u64, mode: u8, off: u64, stream: u64) {
 /// two-way, so a pipe is one used one way).
 #[no_mangle]
 pub unsafe extern "C" fn pipe(fds: *mut c_int) -> c_int {
-    two(fds, |a, b| {
-        (
-            stream(a, true, false, Kind::PipeRead, false),
-            stream(b, true, false, Kind::PipeWrite, false),
-        )
-    })
+    pipe2(fds, 0)
+}
+
+/// `pipe2`: `pipe` with `O_CLOEXEC` (both descriptors close-on-exec) and `O_NONBLOCK` (both ends non-blocking). Packet mode (`O_DIRECT`) is not here: `EINVAL`.
+#[no_mangle]
+pub unsafe extern "C" fn pipe2(fds: *mut c_int, flags: c_int) -> c_int {
+    const O_NONBLOCK: c_int = 0o4000;
+    if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
+        errno::set(22);
+        return -1;
+    }
+    let nonblock = flags & O_NONBLOCK != 0;
+    two(
+        fds,
+        |a, b| {
+            let end = |h, kind| {
+                let e = stream(h, true, false, kind, false);
+                if let Entry::Stream(s) = &e {
+                    s.nonblock.store(nonblock, Ordering::Relaxed);
+                }
+                e
+            };
+            (end(a, Kind::PipeRead), end(b, Kind::PipeWrite))
+        },
+        flags & O_CLOEXEC != 0,
+    )
 }
 
 /// A connected pair of the kernel's sockets, each end made a description by `make`, in the two lowest free descriptors.
-unsafe fn two(fds: *mut c_int, make: impl FnOnce(u64, u64) -> (Entry, Entry)) -> c_int {
+unsafe fn two(
+    fds: *mut c_int,
+    make: impl FnOnce(u64, u64) -> (Entry, Entry),
+    cloexec: bool,
+) -> c_int {
     let c = rt::sys::socket_create();
     if c.status != 0 {
         errno::set(24);
@@ -1747,7 +1835,7 @@ unsafe fn two(fds: *mut c_int, make: impl FnOnce(u64, u64) -> (Entry, Entry)) ->
     }
     let (a, b) = make(c.a1 as u64, c.a2 as u64);
     let mut t = FDS.lock();
-    let r = match t.insert(0, limit(), a) {
+    let r = match t.insert_cx(0, limit(), a, cloexec) {
         Ok(r) => r,
         Err((why, a)) => {
             drop(t);
@@ -1756,7 +1844,7 @@ unsafe fn two(fds: *mut c_int, make: impl FnOnce(u64, u64) -> (Entry, Entry)) ->
             return -1;
         }
     };
-    match t.insert(0, limit(), b) {
+    match t.insert_cx(0, limit(), b, cloexec) {
         Ok(w) => {
             drop(t);
             *fds = r as c_int;
@@ -1805,7 +1893,26 @@ pub extern "C" fn fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
             errno::set(if lookup(fd).is_some() { 22 } else { 9 });
             return -1;
         }
-        return dup_from(fd, min as usize);
+        return dup_from(fd, min as usize, cmd == 1030);
+    }
+    // F_GETFD, F_SETFD: the descriptor's close-on-exec bit, read and written under the table's lock (whatever the description is)
+    if cmd == 1 || cmd == 2 {
+        let mut t = FDS.lock();
+        let i = usize::try_from(fd).unwrap_or(usize::MAX);
+        let r = if cmd == 1 {
+            t.cloexec(i).map(c_int::from)
+        } else {
+            t.set_cloexec(i, arg as c_int & FD_CLOEXEC != 0)
+                .then_some(0)
+        };
+        drop(t);
+        return match r {
+            Some(v) => v,
+            None => {
+                errno::set(9);
+                -1
+            }
+        };
     }
     match lookup(fd) {
         Some(Entry::Socket(s)) => crate::socket::sock_fcntl(&s, cmd, arg as c_int),

@@ -14,11 +14,19 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
+/// What an open number holds: the entry (a reference to an open file description) and this *descriptor's* own close-on-exec bit
+/// (`FD_CLOEXEC`, POSIX): a property of the number, not of the description, so two numbers of one description may differ.
+#[derive(Clone, Debug)]
+struct Cell<T> {
+    entry: T,
+    cloexec: bool,
+}
+
 #[derive(Clone, Debug)]
 enum Slot<T> {
     Free,
     Reserved,
-    Open(T),
+    Open(Cell<T>),
 }
 
 /// Why no descriptor was made.
@@ -72,15 +80,42 @@ impl<T> Table<T> {
     /// The entry open as `fd`.
     pub fn get(&self, fd: usize) -> Option<&T> {
         match self.slots.get(fd) {
-            Some(Slot::Open(t)) => Some(t),
+            Some(Slot::Open(c)) => Some(&c.entry),
             _ => None,
         }
+    }
+
+    /// Whether `fd`'s close-on-exec bit is set (`None`: `fd` is not open).
+    pub fn cloexec(&self, fd: usize) -> Option<bool> {
+        match self.slots.get(fd) {
+            Some(Slot::Open(c)) => Some(c.cloexec),
+            _ => None,
+        }
+    }
+
+    /// Set or clear `fd`'s close-on-exec bit (`F_SETFD`). `false`: `fd` is not open.
+    pub fn set_cloexec(&mut self, fd: usize, on: bool) -> bool {
+        match self.slots.get_mut(fd) {
+            Some(Slot::Open(c)) => {
+                c.cloexec = on;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The entries a started program inherits, with their numbers, lowest first: every open one whose close-on-exec bit is clear.
+    pub fn for_exec(&self) -> impl Iterator<Item = (usize, &T)> {
+        self.slots.iter().enumerate().filter_map(|(i, s)| match s {
+            Slot::Open(c) if !c.cloexec => Some((i, &c.entry)),
+            _ => None,
+        })
     }
 
     /// Every open entry with its number, lowest first.
     pub fn iter(&self) -> impl Iterator<Item = (usize, &T)> {
         self.slots.iter().enumerate().filter_map(|(i, s)| match s {
-            Slot::Open(t) => Some((i, t)),
+            Slot::Open(c) => Some((i, &c.entry)),
             _ => None,
         })
     }
@@ -195,9 +230,21 @@ impl<T> Table<T> {
     /// Put `t` in the lowest free number from `from` on, below `limit`. A refusal gives `t` back, so that the caller drops it
     /// where it may (never under the table's lock).
     pub fn insert(&mut self, from: usize, limit: usize, t: T) -> Result<usize, (Error, T)> {
+        self.insert_cx(from, limit, t, false)
+    }
+
+    /// [`Table::insert`] with the new descriptor's close-on-exec bit as given (`dup` and `F_DUPFD` clear it; `F_DUPFD_CLOEXEC`, `pipe2`,
+    /// `open(.., O_CLOEXEC)` and the like set it).
+    pub fn insert_cx(
+        &mut self,
+        from: usize,
+        limit: usize,
+        t: T,
+        cloexec: bool,
+    ) -> Result<usize, (Error, T)> {
         match self.lowest(from, limit) {
             Ok(fd) => {
-                self.occupy(fd, Slot::Open(t));
+                self.occupy(fd, Slot::Open(Cell { entry: t, cloexec }));
                 Ok(fd)
             }
             Err(e) => Err((e, t)),
@@ -213,8 +260,13 @@ impl<T> Table<T> {
 
     /// Open a reserved number.
     pub fn fill(&mut self, fd: usize, t: T) {
+        self.fill_cx(fd, t, false);
+    }
+
+    /// [`Table::fill`] with the close-on-exec bit as given.
+    pub fn fill_cx(&mut self, fd: usize, t: T, cloexec: bool) {
         debug_assert!(matches!(self.slots.get(fd), Some(Slot::Reserved)));
-        self.slots[fd] = Slot::Open(t);
+        self.slots[fd] = Slot::Open(Cell { entry: t, cloexec });
     }
 
     /// Give a reserved number back.
@@ -227,6 +279,17 @@ impl<T> Table<T> {
 
     /// Put `t` at `fd` (`dup2`), returning what was open there, for the caller to drop outside the lock.
     pub fn replace(&mut self, fd: usize, limit: usize, t: T) -> Result<Option<T>, (Error, T)> {
+        self.replace_cx(fd, limit, t, false)
+    }
+
+    /// [`Table::replace`] with the close-on-exec bit of the new descriptor as given (`dup2` clears it, `dup3` says).
+    pub fn replace_cx(
+        &mut self,
+        fd: usize,
+        limit: usize,
+        t: T,
+        cloexec: bool,
+    ) -> Result<Option<T>, (Error, T)> {
         if fd >= limit {
             return Err((Error::OutOfRange, t));
         }
@@ -237,9 +300,9 @@ impl<T> Table<T> {
             return Err((e, t));
         }
         let old = core::mem::replace(&mut self.slots[fd], Slot::Free);
-        self.occupy(fd, Slot::Open(t));
+        self.occupy(fd, Slot::Open(Cell { entry: t, cloexec }));
         Ok(match old {
-            Slot::Open(o) => Some(o),
+            Slot::Open(o) => Some(o.entry),
             _ => None,
         })
     }
@@ -248,11 +311,11 @@ impl<T> Table<T> {
     pub fn take(&mut self, fd: usize) -> Option<T> {
         match self.slots.get_mut(fd) {
             Some(s @ Slot::Open(_)) => {
-                let Slot::Open(t) = core::mem::replace(s, Slot::Free) else {
+                let Slot::Open(c) = core::mem::replace(s, Slot::Free) else {
                     return None;
                 };
                 self.clear_bit(fd);
-                Some(t)
+                Some(c.entry)
             }
             _ => None,
         }
@@ -277,8 +340,9 @@ impl<T> Table<T> {
         full.resize(self.full.len(), 0u64);
         for (i, s) in self.slots.iter().enumerate() {
             match s {
-                Slot::Open(t) => {
-                    slots.push(Slot::Open(t.clone()));
+                Slot::Open(c) => {
+                    // (a copy keeps each descriptor's bit: a `vfork` child starts with its parent's table as it is)
+                    slots.push(Slot::Open(c.clone()));
                     used[i / 64] |= 1 << (i % 64);
                 }
                 _ => slots.push(Slot::Free),
