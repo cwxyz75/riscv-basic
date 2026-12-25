@@ -73682,6 +73682,10 @@ pub fn app_main() -> i32 {
             "threads_left_behind_when_init_exits",
             threads_left_behind_when_init_exits,
         ),
+        (
+            "init_exiting_with_a_pager_and_its_waiting_requests_open_ends_them",
+            init_exiting_with_a_pager_and_its_waiting_requests_open_ends_them,
+        ),
     ];
     // Each test's guest time (1 ms ticks) goes out as a plain `tt:` line, which the boot script's
     // profiler (`OS_PROFILE`) reads; the verdict harness ignores it (slice TS step 0).
@@ -74893,6 +74897,35 @@ fn a_read_request_ends_when_a_childs_close_frees_its_pager_parent() -> Outcome {
     for h in [r, pager, ch] {
         sys::handle_close(h);
     }
+    Ok(())
+}
+
+/// `init`'s own exit: its teardown is run by the boot thread (`user::finish`) with interrupts **on**, not by a thread of the process in a call, and it closes the handle to a
+/// pager that still has requests waiting (a test that failed before it closed its handles leaves exactly this: red epic gate 51705648662, 2,400 requests of
+/// `read_requests_are_bounded_by_quota_alone` left open by a NO_MEMORY). Each request the death ends raises READABLE in an epoch read section, which is entered with interrupts off or
+/// the kernel panics. The test leaves a pager, its VMO and 300 requests (more than one slice of the teardown's handles; 64 did not fail) open **on purpose**, and is the last of the table: the check is the boot's end (no panic, the `##DONE`
+/// line), made by the harness after the process's teardown.
+fn init_exiting_with_a_pager_and_its_waiting_requests_open_ends_them() -> Outcome {
+    let (pager, ch, v) = pager_vmo()?;
+    let mut rs = Vec::new();
+    // (the teardown drains the table in slot order, 256 handles a slice, and pays the dying list after each: the pager's death meets a waiting request only if a request's slot is a
+    // slice or more above the pager's. Free slots come off a stack, so the order is not the creation order: make requests until it holds, and fail if it never does)
+    let slot = |h: u64| h & 0xff_ffff;
+    let mut i = 0u64;
+    while rs.len() < 300 || !rs.iter().any(|&r| slot(r) >= slot(pager) + 256) {
+        ensure!(
+            i < 5000,
+            "a request's handle lies a slice above the pager's"
+        );
+        let r = ok(
+            sys::vmo_read_async(v, (i % PG_PAGES) * 4096, 8, 0),
+            "a request",
+        )?;
+        rs.push(r.a1 as u64);
+        i += 1;
+    }
+    // (nothing is closed)
+    core::mem::forget((pager, ch, v, rs));
     Ok(())
 }
 
