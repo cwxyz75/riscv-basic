@@ -2,9 +2,15 @@
 //! the third kind (beside the standard streams and files). The decisions (errno table, sockaddr and inet formats, option
 //! rules, poll masks) are in the host-tested `sockshim` crate; this file applies them to `rt::net`.
 //!
-//! Blocking is done here, by waiting on the objects' signals; the native objects are never blocking. A blocking call may wait
-//! for ever on the program's own objects (as a pipe read does). A request to the stack carries no deadline of the library's own (NR13): it waits for the
-//! stack's answer, which is the stack dying (`Closed`: ENETDOWN, or ECONNRESET for a stream) or a timeout the program set (SO_RCVTIMEO, SO_SNDTIMEO: EAGAIN).
+//! **Blocking is done in one place** ([`wait_on`], SKT1): `rt::net` offers calls that try once (`try_read`, `try_accept`, ...) and the object and signals
+//! to wait for, and the library waits through `sig::wait_any`, the wait every blocking call uses, which hears signals: a handler that runs ends the call with
+//! `EINTR` (unless it was installed with `SA_RESTART` and the program set no timeout, as on Linux), and `EAGAIN` is the answer only when the program's own
+//! `SO_RCVTIMEO` or `SO_SNDTIMEO` passes. A blocking call may wait for ever on the program's own objects (as a pipe read does). A request to the stack
+//! carries no deadline of the library's own (NR13): it waits for the stack's answer, which is the stack dying (`Closed`: ENETDOWN, or ECONNRESET for a
+//! stream).
+//!
+//! **A stream's state is not kept here** (SKT1): whether it is connected, failed, finished or reset is the bits of its socket, which every holder sees;
+//! the addresses, the options and the pending error are the stack's, asked with `Query`.
 //!
 //! **Threads (LSC4).** A blocking call holds no lock while it waits: it takes a reference to the socket's endpoint and waits on the
 //! endpoint's own objects, so that a `send`, a `recv`, an `accept` and a `poll` of one socket from several threads never wait for one
@@ -22,15 +28,14 @@ use crate::errno;
 use crate::poll::{Look, Watchers};
 use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
-use alloc::vec::Vec;
 use core::ffi::{c_int, c_void};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use rt::abi::signals as sig;
 use rt::fs::Fs;
-use rt::net::{Listener, Net, NetError, Stream, Udp};
+use rt::net::{Link, Listener, Net, NetError, Stream, Udp};
 use rt::sync::Mutex;
 use sockshim::errno::*;
-use sockshim::{opt, Kind, Local, SetOpt};
+use sockshim::{opt, Kind, Linger, Local, SetOpt};
 use waitcore::bindset::Watch;
 
 /// The `/svc` directory of the namespace (0 if the program has no network view).
@@ -155,6 +160,20 @@ fn errno_of_net(e: NetError) -> c_int {
         NetError::Interrupted => EINTR,
         NetError::Closed => ENETDOWN,
         NetError::Garbled => EINVAL,
+        NetError::WouldBlock => EAGAIN,
+    }
+}
+
+/// The one place a socket call blocks: wait for `mask` on `object` until `deadline`, hearing signals (S9-SPEC 9.3 as amended on 2026-12-20). A handler
+/// that ran is `EINTR`; the program's own timeout (`ms` of its `SO_RCVTIMEO` or `SO_SNDTIMEO`, the only deadline there is) passing is `EAGAIN`. With no
+/// timeout set a handler installed with `SA_RESTART` does not end the wait; with one set none restarts it (`signal(7)`: socket calls with a timeout are
+/// never restarted).
+fn wait_on((object, mask): (u64, u32), deadline: u64, ms: u64) -> Result<(), c_int> {
+    match crate::sig::wait_any(&[(object, mask)], deadline, ms == 0) {
+        crate::sig::Wait::Ready(_) => Ok(()),
+        crate::sig::Wait::Timeout => Err(EAGAIN),
+        crate::sig::Wait::Interrupted => Err(EINTR),
+        crate::sig::Wait::NoRoom => Err(ENOMEM),
     }
 }
 
@@ -199,9 +218,10 @@ struct Shared {
     snd_buf: u32,
     rcv_buf: u32,
     nodelay: bool,
-    linger_abort: bool,
-    /// A pending asynchronous error for `SO_ERROR` (a failed nonblocking connect).
-    err: c_int,
+    /// `SO_LINGER` as set (the stack keeps the abort, `LINGER_ABORT`; the time to wait is this process's).
+    linger: Linger,
+    /// `l_linger` as the program set it, for `getsockopt`.
+    linger_secs: i32,
     /// The sets to tell of what no signal says (another endpoint, a `shutdown`).
     watchers: Watchers,
 }
@@ -287,8 +307,7 @@ impl SockObj {
         self.changed();
     }
 
-    /// Give up the endpoint of a connect that failed, if it is still the socket's, and the error noted for it. The caller holds
-    /// `ctl`.
+    /// Give up the endpoint of a connect that failed, if it is still the socket's. The caller holds `ctl`.
     fn give_up_connect(&self, ep: &Arc<Ep>) {
         {
             let mut s = self.shared.lock();
@@ -296,24 +315,15 @@ impl SockObj {
                 return;
             }
             s.ep = None;
-            s.err = 0;
         }
         self.rx.lock().ep = None;
         self.tx.lock().ep = None;
         self.changed();
     }
 
-    /// Note an error that came from `ep` for `SO_ERROR`, unless the socket has given that endpoint up meanwhile.
-    fn note_error(&self, ep: &Arc<Ep>, e: c_int) {
-        let mut s = self.shared.lock();
-        if s.is_on(ep) {
-            s.err = e;
-        }
-    }
-
-    /// In a `fork` child: the description is given up without a word to the stack (the connection is the parent's).
+    /// In a `fork` child: the description is given up without a word to the stack (the connection is the parent's): its close waits for nothing.
     pub fn forget(&self) {
-        self.shared.lock().linger_abort = false;
+        self.shared.lock().linger = Linger::Off;
     }
 }
 
@@ -323,9 +333,25 @@ impl Drop for SockObj {
         // a `poll` that still looks at them included)
         // (no lock: `&mut self`, which in a `fork` child matters)
         let s = self.shared.get_mut();
-        if s.linger_abort {
-            if let Some(Ep::Stream(st)) = s.ep.as_deref() {
-                st.abort();
+        // `SO_LINGER {1, 0}` is the stack's: `LINGER_ABORT` is set on the connection, and its last holder's close aborts it. A positive time makes this close
+        // wait, whether or not another process holds the socket (OD442 (6), a difference from Linux): the stack raises a bit when the peer has
+        // acknowledged every byte, nothing is shut down, and the wait is for that bit, the program's time, or the end of the connection.
+        if let (Linger::Wait(secs), Some(Ep::Stream(st))) = (s.linger, s.ep.as_deref()) {
+            if st.link() == Link::Up && !st.was_reset() && st.watch_drain().is_ok() {
+                let deadline = now().saturating_add(u64::from(secs) * 1000);
+                let (object, mask) = st.drain_wait();
+                loop {
+                    if st.is_drained() {
+                        break;
+                    }
+                    // (a handler that runs ends the wait: the close goes on, as a lingering close on Linux does)
+                    if !matches!(
+                        crate::sig::wait_any(&[(object, mask)], deadline, false),
+                        crate::sig::Wait::Ready(_)
+                    ) {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -448,21 +474,31 @@ pub unsafe extern "C" fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_
         return 0;
     }
     let ctl = sock.ctl.lock();
-    match sock.endpoint().as_deref() {
+    match sock.endpoint() {
         None => {}
-        Some(Ep::Stream(st)) => {
-            // (a connection that is up, or one still under way or failed)
-            return fail(if st.connect_outcome() == Some(Ok(())) {
-                EISCONN
-            } else {
-                EALREADY
-            });
+        Some(ep) => {
+            let Ep::Stream(st) = &*ep else {
+                return fail(EINVAL);
+            };
+            return match st.link() {
+                Link::Up => fail(EISCONN),
+                Link::Connecting => fail(EALREADY),
+                // (a connect that failed and was not asked about: this call says how, once, and the socket is as it was before the connect, so the
+                // next `connect` starts afresh: as Linux's second `connect` after a refused asynchronous one)
+                Link::Failed => {
+                    let e = match st.connect_error() {
+                        NetError::Stack(s) => sockshim::errno_of_status(s),
+                        e => errno_of_net(e),
+                    };
+                    sock.give_up_connect(&ep);
+                    fail(e)
+                }
+            };
         }
-        Some(_) => return fail(EINVAL),
     }
-    let (snd, rcv, nodelay) = {
+    let (snd, rcv, nodelay, linger) = {
         let s = sock.shared.lock();
-        (s.snd_buf, s.rcv_buf, s.nodelay)
+        (s.snd_buf, s.rcv_buf, s.nodelay, s.linger)
     };
     let begun = with_net(|n| {
         n.begin_connect(
@@ -479,7 +515,13 @@ pub unsafe extern "C" fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_
         )
     });
     let ep = match begun {
-        Ok(st) => Arc::new(Ep::Stream(st)),
+        Ok(st) => {
+            // (what the stack keeps for every holder of the connection: sent after the call, on the same channel, so it is in force before any byte)
+            if linger == Linger::Abort {
+                let _ = st.set_option(proto::net::option::LINGER_ABORT, 1);
+            }
+            Arc::new(Ep::Stream(st))
+        }
         Err(e) => return fail(e),
     };
     sock.publish(Some(ep.clone()));
@@ -491,15 +533,27 @@ pub unsafe extern "C" fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_
         return fail(EINVAL);
     };
     let (_, _, ms) = SockObj::half(&sock.tx);
-    match st.finish_connect(deadline_of(ms)) {
-        Ok(()) => 0,
-        // (SO_SNDTIMEO ran out: POSIX's EAGAIN)
-        Err(NetError::TimedOut) => fail(EAGAIN),
-        Err(e) => {
-            // the socket is as it was before the call
-            let _ctl = sock.ctl.lock();
-            sock.give_up_connect(&ep);
-            fail(errno_of_net(e))
+    let deadline = deadline_of(ms);
+    // (a wait for a bit: the connect's outcome. A handler ends it with EINTR and the connect goes on, as on Linux; the program's own SO_SNDTIMEO is
+    // EAGAIN, POSIX's)
+    loop {
+        match st.link() {
+            Link::Up => return 0,
+            Link::Failed => {
+                // the socket is as it was before the call
+                let e = match st.connect_error() {
+                    NetError::Stack(s) => sockshim::errno_of_status(s),
+                    e => errno_of_net(e),
+                };
+                let _ctl = sock.ctl.lock();
+                sock.give_up_connect(&ep);
+                return fail(e);
+            }
+            Link::Connecting => {
+                if let Err(e) = wait_on(st.connect_wait(), deadline, ms) {
+                    return fail(e);
+                }
+            }
         }
     }
 }
@@ -567,14 +621,21 @@ pub unsafe extern "C" fn accept4(
     let Some(Ep::Listener(l)) = ep.as_deref() else {
         return fail(EINVAL);
     };
-    let deadline = if sock.nonblocking() {
-        now()
-    } else {
-        deadline_of(ms)
-    };
-    let stream = match l.accept(deadline) {
-        Ok(st) => st,
-        Err(e) => return fail(errno_of_net(e)),
+    let deadline = deadline_of(ms);
+    // (try; with nothing to take wait for the listener's channel: EINTR on a handler, EAGAIN on the program's own timeout or a nonblocking socket)
+    let stream = loop {
+        match l.try_accept() {
+            Ok(st) => break st,
+            Err(NetError::WouldBlock) => {
+                if sock.nonblocking() {
+                    return fail(EAGAIN);
+                }
+                if let Err(e) = wait_on(l.accept_wait(), deadline, ms) {
+                    return fail(e);
+                }
+            }
+            Err(e) => return fail(errno_of_net(e)),
+        }
     };
     let remote = stream.remote();
     let new = SockObj::new(
@@ -595,19 +656,22 @@ pub unsafe extern "C" fn accept4(
 
 // ---------------------------------------------------------------------------------------------------- data
 
-/// A data call on a stream whose connect may still be under way: a blocking call waits for its outcome, a nonblocking one does
-/// not.
-fn connected(st: &Stream, nonblock: bool, deadline: u64) -> Result<(), c_int> {
-    if st.is_connected() {
-        return Ok(());
+/// A data call on a stream whose connect may still be under way: a blocking call waits for its outcome (a bit of the socket), a nonblocking one does
+/// not. A connect that failed is its error, taken once (the call does not know a connection that never was).
+fn connected(st: &Stream, nonblock: bool, deadline: u64, ms: u64) -> Result<(), c_int> {
+    loop {
+        match st.link() {
+            Link::Up => return Ok(()),
+            Link::Failed => {
+                return Err(match st.connect_error() {
+                    NetError::Stack(s) => sockshim::errno_of_status(s),
+                    e => errno_of_stream(e),
+                })
+            }
+            Link::Connecting if nonblock => return Err(ENOTCONN),
+            Link::Connecting => wait_on(st.connect_wait(), deadline, ms)?,
+        }
     }
-    if nonblock {
-        return match st.connect_outcome() {
-            Some(Ok(())) => Ok(()),
-            _ => Err(ENOTCONN),
-        };
-    }
-    st.finish_connect(deadline).map_err(errno_of_stream)
 }
 
 /// Receive on a socket descriptor (`read`, `recv`, `recvfrom`). `from` receives the datagram's source.
@@ -622,19 +686,29 @@ pub fn sock_recv(
     }
     let (ep, _, ms) = SockObj::half(&sock.rx);
     let nonblock = sock.nonblocking() || dontwait;
-    let deadline = if nonblock { now() } else { deadline_of(ms) };
+    let deadline = deadline_of(ms);
     match ep.as_deref() {
         Some(Ep::Stream(st)) => {
-            if let Err(e) = connected(st, nonblock, deadline) {
+            if let Err(e) = connected(st, nonblock, deadline, ms) {
                 return failn(e);
             }
-            match st.read(buf, deadline) {
-                Ok(n) => n as isize,
-                Err(e) => failn(errno_of_stream(e)),
+            loop {
+                match st.try_read(buf) {
+                    Ok(n) => return n as isize,
+                    Err(NetError::WouldBlock) => {
+                        if nonblock {
+                            return failn(EAGAIN);
+                        }
+                        if let Err(e) = wait_on(st.read_wait(), deadline, ms) {
+                            return failn(e);
+                        }
+                    }
+                    Err(e) => return failn(errno_of_stream(e)),
+                }
             }
         }
         Some(Ep::Udp(u)) => loop {
-            match u.recv(deadline) {
+            match u.try_recv() {
                 Ok(d) => {
                     // (the peer as it is now: a `connect` of another thread may have set it while this one waited)
                     let peer = sock.rx.lock().peer;
@@ -647,6 +721,14 @@ pub fn sock_recv(
                         *f = Some((d.src, d.port));
                     }
                     return n as isize;
+                }
+                Err(NetError::WouldBlock) => {
+                    if nonblock {
+                        return failn(EAGAIN);
+                    }
+                    if let Err(e) = wait_on(u.recv_wait(), deadline, ms) {
+                        return failn(e);
+                    }
                 }
                 Err(e) => return failn(errno_of_net(e)),
             }
@@ -682,46 +764,54 @@ pub fn sock_send(sock: &SockRef, data: &[u8], dontwait: bool, to: Option<([u8; 4
     }
     let (ep, peer, ms) = SockObj::half(&sock.tx);
     let nonblock = sock.nonblocking() || dontwait;
-    let deadline = if nonblock { now() } else { deadline_of(ms) };
+    let deadline = deadline_of(ms);
     match ep.as_deref() {
         Some(Ep::Stream(st)) => {
-            if let Err(e) = connected(st, nonblock, deadline) {
+            if let Err(e) = connected(st, nonblock, deadline, ms) {
                 return failn(e);
             }
             if data.is_empty() {
                 return 0;
             }
+            // the errno of a write that failed: a reset is ECONNRESET, a stack that closed after a clean end EPIPE
+            let errno_of = |e: NetError| match e {
+                NetError::Stack(12) if st.was_reset() => ECONNRESET,
+                NetError::Stack(12) => EPIPE,
+                e => errno_of_stream(e),
+            };
             // blocking: all of it (the C contract of a blocking send); nonblocking: what fits
-            if nonblock {
-                match st.try_write(data) {
-                    Ok(n) => n as isize,
-                    Err(e) => failn(match e {
-                        NetError::Stack(12) => EPIPE,
-                        e => errno_of_stream(e),
-                    }),
-                }
-            } else {
-                let mut done = 0;
-                while done < data.len() {
-                    match st.write(&data[done..], deadline) {
-                        Ok(n) => done += n,
-                        Err(e) => {
+            let mut done = 0;
+            while done < data.len() {
+                match st.try_write(&data[done..]) {
+                    Ok(n) => {
+                        done += n;
+                        if nonblock {
+                            break;
+                        }
+                    }
+                    Err(NetError::WouldBlock) => {
+                        if nonblock {
+                            if done == 0 {
+                                return failn(EAGAIN);
+                            }
+                            break;
+                        }
+                        if let Err(e) = wait_on(st.write_wait(), deadline, ms) {
                             if done > 0 {
                                 break;
                             }
-                            return failn(match e {
-                                // (the send timeout the program set ran out: POSIX's EAGAIN)
-                                NetError::TimedOut => EAGAIN,
-                                NetError::Interrupted => EINTR,
-                                NetError::Closed => ECONNRESET,
-                                _ if st.was_reset() && e == NetError::Stack(12) => ECONNRESET,
-                                _ => EPIPE,
-                            });
+                            return failn(e);
                         }
                     }
+                    Err(e) => {
+                        if done > 0 {
+                            break;
+                        }
+                        return failn(errno_of(e));
+                    }
                 }
-                done as isize
             }
+            done as isize
         }
         Some(Ep::Udp(u)) => {
             let Some((a, p)) = to.or(peer) else {
@@ -881,7 +971,7 @@ pub extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
     }
     if how >= 1 {
         match sock.endpoint().as_deref() {
-            Some(Ep::Stream(st)) if st.connect_outcome() == Some(Ok(())) => st.shutdown_write(),
+            Some(Ep::Stream(st)) if st.link() == Link::Up => st.shutdown_write(),
             Some(Ep::Udp(_)) => {}
             _ => return fail(ENOTCONN),
         }
@@ -904,10 +994,7 @@ pub unsafe extern "C" fn getsockname(fd: c_int, addr: *mut c_void, len: *mut u32
         (s.ep.clone(), s.bound)
     };
     let a = match ep.as_deref() {
-        Some(Ep::Stream(st)) => {
-            st.connect_outcome();
-            st.local()
-        }
+        Some(Ep::Stream(st)) => st.local(),
         Some(Ep::Udp(u)) => Some((bound.map_or([0; 4], |b| b.0), u.port)),
         _ => bound,
     };
@@ -930,10 +1017,7 @@ pub unsafe extern "C" fn getpeername(fd: c_int, addr: *mut c_void, len: *mut u32
         Err(e) => return fail(e),
     };
     let a = match sock.endpoint().as_deref() {
-        Some(Ep::Stream(st)) => {
-            st.connect_outcome();
-            st.remote()
-        }
+        Some(Ep::Stream(st)) => st.remote(),
         Some(Ep::Udp(_)) => sock.tx.lock().peer,
         _ => None,
     };
@@ -967,15 +1051,52 @@ pub unsafe extern "C" fn setsockopt(
         Ok(set) => set,
         Err(e) => return fail(e),
     };
+    // What the stack keeps for every holder is sent to it when there is a stream endpoint; before that it is sent with the `Connect` (a size) or
+    // as the endpoint is made, and the library keeps it for the socket's own calls.
+    let stream = || match sock.endpoint().as_deref() {
+        Some(Ep::Stream(_)) => sock.endpoint(),
+        _ => None,
+    };
+    let tell = |option: u16, value: u32| {
+        if let Some(ep) = stream() {
+            if let Ep::Stream(st) = &*ep {
+                let _ = st.set_option(option, value);
+            }
+        }
+    };
     match set {
         SetOpt::Accept => {}
         // stored clamped to what the stack allows, and sent as the explicit, locked size at the next `connect` or `listen` (T100 (4))
-        SetOpt::SndBuf(v) => sock.shared.lock().snd_buf = proto::net::stored_buf(v),
-        SetOpt::RcvBuf(v) => sock.shared.lock().rcv_buf = proto::net::stored_buf(v),
+        SetOpt::SndBuf(v) => {
+            let v = proto::net::stored_buf(v);
+            sock.shared.lock().snd_buf = v;
+            tell(proto::net::option::SND_BUF, v);
+        }
+        SetOpt::RcvBuf(v) => {
+            let v = proto::net::stored_buf(v);
+            sock.shared.lock().rcv_buf = v;
+            tell(proto::net::option::RCV_BUF, v);
+        }
         SetOpt::RcvTimeoutMs(ms) => sock.rx.lock().ms = ms,
         SetOpt::SndTimeoutMs(ms) => sock.tx.lock().ms = ms,
-        SetOpt::NoDelay(on) => sock.shared.lock().nodelay = on,
-        SetOpt::LingerAbort(on) => sock.shared.lock().linger_abort = on,
+        SetOpt::NoDelay(on) => {
+            sock.shared.lock().nodelay = on;
+            tell(proto::net::option::NODELAY, u32::from(on));
+        }
+        SetOpt::Linger(l) => {
+            {
+                let mut sh = sock.shared.lock();
+                sh.linger = l;
+                sh.linger_secs = match l {
+                    Linger::Wait(n) => n as i32,
+                    _ => 0,
+                };
+            }
+            tell(
+                proto::net::option::LINGER_ABORT,
+                u32::from(l == Linger::Abort),
+            );
+        }
     }
     0
 }
@@ -1004,32 +1125,66 @@ pub unsafe extern "C" fn getsockopt(
             }
         }
         (opt::SOL_SOCKET, opt::SO_ERROR) => {
-            // the outcome of a nonblocking connect, once known; an error is reported once
-            if let Some(ep) = sock.endpoint() {
-                if let Ep::Stream(st) = &*ep {
-                    if let Some(Err(e)) = st.connect_outcome() {
-                        sock.note_error(&ep, sockshim::errno_of_status(e));
-                    }
-                }
+            // the stack's pending error, taken once: the first holder of the socket to ask has it and the rest read 0 (a failed connect's reason, a
+            // reset's). A socket with no stream endpoint has none (a datagram endpoint's is SKT5's).
+            match sock.endpoint().as_deref() {
+                Some(Ep::Stream(st)) => match st.query(true) {
+                    Ok(q) if q.error != 0 => sockshim::errno_of_status(q.error),
+                    Ok(_) => 0,
+                    Err(e) => errno_of_stream(e),
+                },
+                _ => 0,
             }
-            core::mem::take(&mut sock.shared.lock().err)
         }
         (opt::SOL_SOCKET, opt::SO_REUSEADDR) => 1,
         // twice what was stored (Linux's doubling); never set, the default the stack gives
         (opt::SOL_SOCKET, opt::SO_SNDBUF) => proto::net::reported_buf(
-            sock.shared.lock().snd_buf,
+            stack_record(&sock).map_or(sock.shared.lock().snd_buf, |q| q.snd_buf),
             proto::net::limits::SND_BUF_DEFAULT,
         ),
         (opt::SOL_SOCKET, opt::SO_RCVBUF) => proto::net::reported_buf(
-            sock.shared.lock().rcv_buf,
+            stack_record(&sock).map_or(sock.shared.lock().rcv_buf, |q| q.rcv_buf),
             proto::net::limits::RCV_BUF_DEFAULT,
         ),
-        (opt::IPPROTO_TCP, opt::TCP_NODELAY) => i32::from(sock.shared.lock().nodelay),
+        (opt::IPPROTO_TCP, opt::TCP_NODELAY) => {
+            i32::from(stack_record(&sock).map_or(sock.shared.lock().nodelay, |q| q.nodelay))
+        }
+        (opt::SOL_SOCKET, opt::SO_LINGER) => {
+            // struct linger { int l_onoff; int l_linger }: eight bytes
+            if (*len as usize) < 8 {
+                return fail(EINVAL);
+            }
+            let (l, secs) = {
+                let sh = sock.shared.lock();
+                (sh.linger, sh.linger_secs)
+            };
+            let abort = stack_record(&sock).map_or(l == Linger::Abort, |q| q.linger_abort);
+            let (on, secs) = match (abort, l) {
+                (true, _) => (1, 0),
+                (false, Linger::Wait(_)) => (1, secs),
+                (false, _) => (0, 0),
+            };
+            let mut b = [0u8; 8];
+            b[..4].copy_from_slice(&i32::to_ne_bytes(on));
+            b[4..].copy_from_slice(&i32::to_ne_bytes(secs));
+            core::ptr::copy_nonoverlapping(b.as_ptr(), val as *mut u8, 8);
+            *len = 8;
+            return 0;
+        }
         _ => return fail(ENOPROTOOPT),
     };
     core::ptr::copy_nonoverlapping(v.to_ne_bytes().as_ptr(), val as *mut u8, 4);
     *len = 4;
     0
+}
+
+/// The stack's record of the socket's stream, when it has one: the options and sizes as they are for every holder (`Query`, a call). `None`: there is no stream
+/// endpoint yet, or the stack does not answer, and the library's own copy is the answer.
+fn stack_record(sock: &SockObj) -> Option<proto::net::QueryReply> {
+    match sock.endpoint().as_deref() {
+        Some(Ep::Stream(st)) => st.query(false).ok(),
+        _ => None,
+    }
 }
 
 const F_GETFL: c_int = 3;
@@ -1074,48 +1229,19 @@ pub fn look(sock: &SockObj, want: i16, edge: bool) -> Result<Look, c_int> {
             }],
         }
     };
-    // the channel's notices, unless it is closed (it would be ready for ever)
-    let notices = |channel: u64, watch: &mut Vec<Watch>| {
-        if rt::sys::object_signals(channel).a1 as u32 & sig::PEER_CLOSED == 0 {
-            watch.push(Watch {
-                object: channel,
-                mask: sig::READABLE | sig::PEER_CLOSED,
-            });
-        }
-    };
     match ep.as_deref() {
         Some(Ep::Stream(st)) => {
-            // Another thread (in `connect`, or a `poll`) may read the notice that says how the connect ended before this one is
-            // woken for it: the watch for that is taken first, so that an outcome after the look below still wakes this wait.
-            let told = if st.is_connected() {
-                None
-            } else {
-                st.connect_watch().map_err(errno_of_net)?
+            // The whole of a stream's state is its socket's signals: the bits the stack sets on it (connected, failed, the peer's end, reset) and the
+            // socket's own. One look, one object; nothing another thread could read first.
+            let signals = rt::sys::object_signals(st.socket()).a1 as u32;
+            out = Look {
+                now: sockshim::events(Kind::Stream, signals, local),
+                always: sockshim::events(Kind::Stream, 0, local),
+                watch: alloc::vec![Watch {
+                    object: st.socket(),
+                    mask: sockshim::stream_signals_to_watch(want, local, signals),
+                }],
             };
-            let outcome = if st.is_connected() {
-                Some(Ok(()))
-            } else {
-                st.connect_outcome()
-            };
-            if outcome == Some(Ok(())) {
-                local.failed = st.failed();
-                out = of(Kind::Duplex, st.socket(), local);
-                // (the stack shuts or closes the socket after each notice, which is the change an edge tells of: a notice alone
-                // would be a second report of it)
-                if !edge {
-                    notices(st.channel(), &mut out.watch);
-                }
-            } else {
-                out.now = sockshim::poll_connecting(want, outcome.is_some(), outcome.is_some());
-                if let (Some(Err(e)), Some(ep)) = (outcome, &ep) {
-                    sock.note_error(ep, sockshim::errno_of_status(e));
-                    out.always = out.now;
-                } else {
-                    notices(st.channel(), &mut out.watch);
-                    out.watch
-                        .extend(told.map(|(object, mask)| Watch { object, mask }));
-                }
-            }
         }
         Some(Ep::Listener(l)) => {
             // (with no accept posted a queued connection says nothing: the listener is readable, and `accept` posts or says why it cannot)

@@ -1113,15 +1113,24 @@ mod streams {
         );
         assert_eq!(
             [
-                pn::notice::CONNECTED,
                 pn::notice::CONNECT_FAILED,
-                pn::notice::PEER_FIN,
-                pn::notice::RESET,
                 pn::notice::ACCEPTED,
                 pn::notice::ACCEPT_STARVED
             ],
-            [16, 17, 18, 19, 20, 21]
+            [17, 20, 21]
         );
+        // SKT1: a stream's state is five user bits of the client's socket end (S9-SPEC 8.5, as amended on 2026-12-20), and the two new ops follow `Accept`
+        assert_eq!(
+            [
+                pn::bits::CONNECTED,
+                pn::bits::CONNECT_FAILED,
+                pn::bits::FIN,
+                pn::bits::RESET,
+                pn::bits::DRAINED
+            ],
+            [1 << 24, 1 << 25, 1 << 26, 1 << 27, 1 << 28]
+        );
+        assert_eq!([pn::ep::QUERY, pn::ep::WATCH_DRAIN], [20, 21]);
         assert_eq!(pn::oflags::NODELAY, 4);
         // no S8 value was disturbed
         assert_eq!(
@@ -1136,20 +1145,110 @@ mod streams {
         );
     }
 
+    /// OD442 (4): the numbers of the retired notices and of the notice op that carried them are never taken again: no op of either direction, no
+    /// notice code and no bit of a stream takes one, and the live ones do not collide with the retired.
+    #[test]
+    fn retired_numbers_are_never_reused() {
+        let retired = [
+            pn::retired::NOTICE_CONNECTED,
+            pn::retired::NOTICE_PEER_FIN,
+            pn::retired::NOTICE_RESET,
+        ];
+        assert_eq!(retired, [16, 18, 19]);
+        let live_codes = [
+            pn::notice::SEND_FAILED,
+            pn::notice::LINK_DOWN,
+            pn::notice::LINK_UP,
+            pn::notice::CONNECT_FAILED,
+            pn::notice::ACCEPTED,
+            pn::notice::ACCEPT_STARVED,
+            pn::notice::ROOM,
+            pn::notice::QUEUED,
+        ];
+        for r in retired {
+            assert!(!live_codes.contains(&r), "notice code {r} is retired");
+        }
+        // the ops a client sends: `CONNECT` is a call now and keeps its number; `Connected`'s old notice number (16) is not an op of the stack either
+        for op in [
+            pn::ep::SEND_UDP,
+            pn::ep::SEND_ECHO,
+            pn::ep::CONNECT,
+            pn::ep::ABORT,
+            pn::ep::SET_OPTION,
+            pn::ep::ACCEPT,
+            pn::ep::QUERY,
+            pn::ep::WATCH_DRAIN,
+        ] {
+            assert!(op != 0x84, "op {op:#x}");
+        }
+        // a notice message with a retired code is still a well-formed `Notice` on the wire (the decoder does not know codes), and a request never has one
+        for r in retired {
+            let n = pn::encode_notice(r, 0, 0);
+            assert!(pn::decode_ep_request(&n).is_none());
+        }
+    }
+
+    #[test]
+    fn query_and_its_reply_match_their_goldens() {
+        assert_eq!(pn::encode_query(false), [20, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(pn::encode_query(true), [20, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(
+            pn::decode_ep_request(&pn::encode_query(true)),
+            Some(EpRequest::Query { take_error: true })
+        );
+        assert_eq!(
+            pn::decode_ep_request(&pn::encode_query(false)),
+            Some(EpRequest::Query { take_error: false })
+        );
+        // (any other flag is refused, never half-read)
+        assert_eq!(pn::decode_ep_request(&[20, 0, 0, 0, 2, 0, 0, 0]), None);
+        assert_eq!(pn::decode_ep_request(&[20, 0, 0, 0]), None);
+        assert_eq!(pn::encode_watch_drain(), [21, 0, 0, 0]);
+        assert_eq!(
+            pn::decode_ep_request(&pn::encode_watch_drain()),
+            Some(EpRequest::WatchDrain)
+        );
+        let q = pn::QueryReply {
+            state: pn::query_state::ESTABLISHED,
+            nodelay: true,
+            linger_abort: false,
+            local: ([10, 0, 2, 15], 40000),
+            remote: ([10, 0, 2, 2], 80),
+            snd_buf: 4096,
+            rcv_buf: 8192,
+            error: pn::status::CONN_RESET,
+        };
+        let b = pn::encode_query_reply(&q);
+        assert_eq!(
+            b,
+            [
+                2, 1, 0, 0, 10, 0, 2, 15, 0x40, 0x9c, 80, 0, 10, 0, 2, 2, 0, 0x10, 0, 0, 0, 0x20,
+                0, 0, 12, 0, 0, 0
+            ]
+        );
+        assert_eq!(pn::decode_query_reply(&b), Some(q));
+        // total over every truncation and bit flip: a wrong length or a stray flag is refused
+        for n in 0..b.len() {
+            assert_eq!(pn::decode_query_reply(&b[..n]), None);
+        }
+        let mut x = b.clone();
+        x[1] = 4;
+        assert_eq!(pn::decode_query_reply(&x), None);
+        let r = pn::encode_ep_reply(-3, &b);
+        assert_eq!(pn::decode_ep_reply(&r), Some((-3, &b[..])));
+        assert_eq!(pn::decode_ep_reply(&[1, 2]), None);
+    }
+
     #[test]
     fn requests_round_trip_and_match_their_goldens() {
-        let c = pn::encode_connect(7, [10, 0, 2, 2], 8080, 16384, 32768);
+        let c = pn::encode_connect([10, 0, 2, 2], 8080, 16384, 32768);
         assert_eq!(
             c,
-            [
-                16, 0, 0, 0, 7, 0, 0, 0, 10, 0, 2, 2, 0x90, 0x1f, 0, 0, 0, 0x40, 0, 0, 0, 0x80, 0,
-                0
-            ]
+            [16, 0, 0, 0, 10, 0, 2, 2, 0x90, 0x1f, 0, 0, 0, 0x40, 0, 0, 0, 0x80, 0, 0]
         );
         assert_eq!(
             pn::decode_ep_request(&c),
             Some(EpRequest::Connect {
-                cookie: 7,
                 dst: [10, 0, 2, 2],
                 port: 8080,
                 snd_buf: 16384,
@@ -1185,12 +1284,14 @@ mod streams {
     #[test]
     fn the_stream_messages_are_total_over_every_truncation_and_bit_flip() {
         let msgs = [
-            pn::encode_connect(1, [1, 2, 3, 4], 5, 6, 7),
+            pn::encode_connect([1, 2, 3, 4], 5, 6, 7),
             pn::encode_abort(),
             pn::encode_set_option(1, 1),
+            pn::encode_query(true),
+            pn::encode_watch_drain(),
             pn::encode_accept(1, 2, 3),
             pn::encode_conn_info(
-                pn::notice::CONNECTED,
+                pn::notice::ACCEPTED,
                 4,
                 ([10, 0, 2, 15], 40000),
                 ([10, 0, 2, 2], 80),
@@ -1211,10 +1312,10 @@ mod streams {
             }
         }
         // a wrong length or a non-zero pad is refused, never half-read
-        let mut c = pn::encode_connect(1, [1, 2, 3, 4], 5, 6, 7);
+        let mut c = pn::encode_connect([1, 2, 3, 4], 5, 6, 7);
         c.push(0);
         assert_eq!(pn::decode_ep_request(&c), None);
-        let mut c = pn::encode_connect(1, [1, 2, 3, 4], 5, 6, 7);
+        let mut c = pn::encode_connect([1, 2, 3, 4], 5, 6, 7);
         c[2] = 1;
         assert_eq!(pn::decode_ep_request(&c), None);
         assert_eq!(pn::decode_ep_request(&[16, 0, 0, 0]), None);
@@ -1242,7 +1343,7 @@ mod streams {
 
     #[test]
     fn notices_and_replies_with_stream_codes_decode() {
-        for code in 16..=21u16 {
+        for code in 16..=23u16 {
             let b = pn::encode_notice(code, 5, 6);
             assert_eq!(
                 pn::decode_ep_event(&b),
