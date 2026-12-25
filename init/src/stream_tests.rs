@@ -723,12 +723,27 @@ pub fn an_appender_whose_source_page_never_comes_stops_nobody() -> Outcome {
 
 static PRIO_DONE: AtomicU32 = AtomicU32::new(0);
 
+/// The holder was still appending when `done` was read (0): an ended holder says how its call ended, and an ended thread reads priority 0, so its samples are worth nothing.
+/// (a top-level `fn` here also ends the body of the test above for `scripts/syscall_tests.py`, which cuts a body at the next line that begins with `fn`)
+fn still_appending(done: u32) -> Outcome {
+    ensure!(
+        done == 0,
+        "the holder was not still appending at the last sample: its call ended with status {} after {} bytes (error flag {})",
+        HOLDER_END[0].load(Ordering::SeqCst) as i64,
+        HOLDER_END[1].load(Ordering::SeqCst),
+        APP_ERR.load(Ordering::SeqCst)
+    );
+    Ok(())
+}
+
 /// What a STR14 test makes and owes back: the file, its streams and the holder's buffer. They are closed (and the buffer unmapped) when the test returns, whichever way, so that the
 /// next test of the suite finds the memory again (red epic gate 51705648662: three tests that each left a file of tens of MiB behind ran the suite out of commit).
 #[derive(Default)]
 struct Rig {
     handles: Vec<u64>,
-    maps: Vec<u64>,
+    /// The holder (0 until `start_holder`) and every thread of the test: the trimmer, the waiters, X.
+    holder: u64,
+    threads: Vec<u64>,
     ranges: Vec<(u64, u64)>,
 }
 
@@ -761,14 +776,35 @@ impl Rig {
     }
 }
 
+impl Rig {
+    /// A thread of the test, waited for and closed when the rig goes.
+    fn thread(&mut self, f: extern "C" fn(usize) -> !) -> Result<u64, Detail> {
+        let t = new_thread(f, 0)?;
+        self.threads.push(t);
+        self.handles.push(t);
+        Ok(t)
+    }
+    /// Ends the holder (an interrupt: its call answers OK with what it moved) and the trimmer, and waits for them and for every thread of the test (the waiters go on once the holder's
+    /// hold is let go). Run on every way out of a test, so that no thread outlives it and the trimmer does not run on into the suite.
+    fn shutdown(&mut self) -> Outcome {
+        TRIM_STOP.store(1, Ordering::SeqCst);
+        if self.holder != 0 {
+            sys::thread_interrupt(self.holder);
+            wait_signal(self.holder, sig::TERMINATED, 60_000, "the holder ended")?;
+        }
+        for &t in &self.threads {
+            wait_signal(t, sig::TERMINATED, 60_000, "a thread of the test ended")?;
+        }
+        Ok(())
+    }
+}
+
 impl Drop for Rig {
     fn drop(&mut self) {
+        let _ = self.shutdown();
         if let Ok(me) = me() {
             for &(at, len) in &self.ranges {
                 let _ = sys::process_unmap_range(me, at, len);
-            }
-            for &at in &self.maps {
-                let _ = sys::process_unmap(me, at);
             }
         }
         for &h in &self.handles {
@@ -777,7 +813,7 @@ impl Drop for Rig {
     }
 }
 
-/// The holder's append: `HOLDER_IOVS` iovec entries, each the same `HOLDER_IOV_BYTES` (1 GiB) buffer, which is one 4 MiB VMO mapped 256 times in a row (192 GiB in all, the most a call may move being the user address space's 256 GiB: minutes of work at the guest's speed of a few hundred MiB a second, where the longest window of the tests seen was 17 seconds), and no test lets it finish: it ends when the test interrupts it (`end_holder`), and
+/// The holder's append: `HOLDER_IOVS` iovec entries, each the same `HOLDER_IOV_BYTES` (1 GiB) buffer, which is one 4 MiB VMO mapped 256 times in a row (192 GiB in all, the most a call may move being the user address space's 256 GiB: minutes of work at the guest's speed of a few hundred MiB a second, where the longest window of the tests seen was 17 seconds), and no test lets it finish: it ends when the test interrupts it (`Rig::shutdown`), and
 /// until then it is appending, by construction and not by a margin of time (red epic gates 51698769791: a holder of 24 MiB ended before the last sample, and an ended thread reads priority 0;
 /// and 51705648662: one of 64 MiB filled the memory of the small boots). Its memory is the 4 MiB of the buffer and what the trimmer leaves of the file.
 const HOLDER_IOVS: usize = 192;
@@ -812,10 +848,11 @@ extern "C" fn low_holder(_: usize) -> ! {
     sys::thread_exit(0)
 }
 
-/// The trimmer: priority 7 (above the holder, below every waiter and the caller), it cuts the file back to nothing every tick, so that the holder's append, which goes on at the end as it is,
+/// The trimmer: priority 55 (above anything a lend can make the holder, below the caller's 60: it takes no hold and lends nothing, and it must run whatever the holder is lent, or the file would
+/// grow without bound), it cuts the file back to nothing every tick, so that the holder's append, which goes on at the end as it is,
 /// keeps the file as small as what the holder moves in a tick. The cut takes no hold of the donation graph.
 extern "C" fn trimmer(_: usize) -> ! {
-    let _ = sys::thread_set_sched(0, 7, 0);
+    let _ = sys::thread_set_sched(0, 55, 0);
     let v = HOLDER_FILE.load(Ordering::SeqCst);
     while TRIM_STOP.load(Ordering::SeqCst) == 0 {
         let _ = sys::vmo_set_content_size(v, 0);
@@ -824,8 +861,9 @@ extern "C" fn trimmer(_: usize) -> ! {
     sys::thread_exit(0)
 }
 
-/// Starts the holder over the file `v`, once it has begun to append, and the trimmer. Returns the handles (holder, trimmer).
-fn start_holder(rig: &mut Rig, v: u64) -> Result<(u64, u64), Detail> {
+/// Starts the holder over the file `v`, once it has begun to append, and the trimmer; both belong to the rig. Returns the holder's handle.
+/// (`next_fixed` takes 1 GiB of the suite's fixed window for the buffer's range, for good: three tests, three GiB)
+fn start_holder(rig: &mut Rig, v: u64) -> Result<u64, Detail> {
     APP_BUF.store(
         rig.alias(HOLDER_COPY_BYTES, HOLDER_COPIES, b'L')?,
         Ordering::SeqCst,
@@ -833,37 +871,19 @@ fn start_holder(rig: &mut Rig, v: u64) -> Result<(u64, u64), Detail> {
     APP_ERR.store(0, Ordering::SeqCst);
     PRIO_DONE.store(0, Ordering::SeqCst);
     TRIM_STOP.store(0, Ordering::SeqCst);
+    HOLDER_END[0].store(0, Ordering::SeqCst);
+    HOLDER_END[1].store(0, Ordering::SeqCst);
     HOLDER_FILE.store(v, Ordering::SeqCst);
     APP_STREAM.store(rig.stream(v, ast::WRITE | ast::APPEND)?, Ordering::SeqCst);
-    let h = new_thread(low_holder, 0)?;
+    let h = rig.thread(low_holder)?;
+    rig.holder = h;
     let probe = rig.stream(v, ast::READ)?;
     let until = sys::clock_get() + 30_000;
     while end_of(probe)? == 0 && PRIO_DONE.load(Ordering::SeqCst) == 0 && sys::clock_get() < until {
         sys::thread_yield();
     }
-    Ok((h, new_thread(trimmer, 0)?))
-}
-
-/// The holder was still appending when `done` was read (0): an ended holder says how its call ended, and an ended thread reads priority 0, so its samples are worth nothing.
-fn still_appending(done: u32) -> Outcome {
-    ensure!(
-        done == 0,
-        "the holder was not still appending at the last sample: its call ended with status {} after {} bytes (error flag {})",
-        HOLDER_END[0].load(Ordering::SeqCst) as i64,
-        HOLDER_END[1].load(Ordering::SeqCst),
-        APP_ERR.load(Ordering::SeqCst)
-    );
-    Ok(())
-}
-
-/// Ends the holder (an interrupt: its call answers OK with what it moved) and the trimmer, and waits for both.
-fn end_holder(h: u64, t: u64) -> Outcome {
-    TRIM_STOP.store(1, Ordering::SeqCst);
-    sys::thread_interrupt(h);
-    wait_signal(h, sig::TERMINATED, 60_000, "the holder ended")?;
-    wait_signal(t, sig::TERMINATED, 60_000, "the trimmer ended")?;
-    sys::handle_close(t);
-    Ok(())
+    rig.thread(trimmer)?;
+    Ok(h)
 }
 
 static WAITER_PRIO: AtomicU32 = AtomicU32::new(0);
@@ -890,12 +910,11 @@ pub fn a_low_holder_runs_at_the_third_waiters_priority() -> Outcome {
     let _ = sys::thread_set_sched(0, 60, 0);
     let mut rig = Rig::default();
     let v = rig.file()?;
-    let (holder, trim) = start_holder(&mut rig, v)?;
-    let mut ts = Vec::new();
+    let holder = start_holder(&mut rig, v)?;
     for p in [10u32, 15, 40] {
         WAITER_PRIO.store(p, Ordering::SeqCst);
         WAITER_STREAM.store(rig.stream(v, ast::WRITE | ast::APPEND)?, Ordering::SeqCst);
-        ts.push(new_thread(waiter, 0)?);
+        rig.thread(waiter)?;
         nap(5)?;
     }
     let mut peak = 0u64;
@@ -908,11 +927,7 @@ pub fn a_low_holder_runs_at_the_third_waiters_priority() -> Outcome {
         nap(1)?;
     }
     let h_done = PRIO_DONE.load(Ordering::SeqCst);
-    end_holder(holder, trim)?;
-    for t in ts {
-        wait_signal(t, sig::TERMINATED, 60_000, "a waiter ended")?;
-        sys::handle_close(t);
-    }
+    rig.shutdown()?;
     let _ = sys::thread_set_sched(0, 10, 0);
     ensure_eq!(APP_ERR.load(Ordering::SeqCst), 0, "a call failed");
     still_appending(h_done)?;
@@ -977,33 +992,29 @@ fn blocked(t: u64) -> Outcome {
 
 /// The shape of both STR14 tests (D23): a holder H (5) appends for as long as the test lets it; F (5) queues for the append hold; W (5) takes the seek hold of stream `s` with an `AT_SEEK` append and queues second
 /// for the append hold. Returns the handles (H, F, W) and the stream `s`; the caller's priority is above every one of them, so that at one hart they run only while it naps.
-fn behind_the_first() -> Result<(u64, u64, u64, u64, u64, Rig), Detail> {
+fn behind_the_first() -> Result<(u64, u64, u64, u64, Rig), Detail> {
     // (above every waiter, so that at one hart the sampling goes on while the holder runs)
     let _ = sys::thread_set_sched(0, 60, 0);
     let mut rig = Rig::default();
     let v = rig.file()?;
-    let (h, trim) = start_holder(&mut rig, v)?;
+    let h = start_holder(&mut rig, v)?;
     WAITER_PRIO.store(5, Ordering::SeqCst);
     WAITER_STREAM.store(rig.stream(v, ast::WRITE | ast::APPEND)?, Ordering::SeqCst);
-    let f = new_thread(waiter, 0)?;
+    let f = rig.thread(waiter)?;
     blocked(f)?;
     let s = rig.stream(v, ast::WRITE | ast::APPEND)?;
     WAITER_STREAM.store(s, Ordering::SeqCst);
-    let w = new_thread(seek_waiter, 0)?;
+    let w = rig.thread(seek_waiter)?;
     // (W is queued behind F for the append hold, and has the stream's seek hold: it is asleep before anything below raises it)
     blocked(w)?;
     still_appending(PRIO_DONE.load(Ordering::SeqCst))?;
     ensure_eq!(effective_of(h)?, 5, "nobody lends to the holder yet");
-    Ok((h, trim, f, w, s, rig))
+    Ok((h, f, w, s, rig))
 }
 
 /// The end of the STR14 tests: everything finishes, and the caller's priority goes back.
-fn behind_the_first_end(h: u64, trim: u64, ts: &[u64]) -> Outcome {
-    end_holder(h, trim)?;
-    for &t in ts {
-        wait_signal(t, sig::TERMINATED, 60_000, "a thread ended")?;
-        sys::handle_close(t);
-    }
+fn behind_the_first_end(rig: &mut Rig) -> Outcome {
+    rig.shutdown()?;
     let _ = sys::thread_set_sched(0, 10, 0);
     ensure_eq!(APP_ERR.load(Ordering::SeqCst), 0, "a call failed");
     Ok(())
@@ -1012,24 +1023,26 @@ fn behind_the_first_end(h: u64, trim: u64, ts: &[u64]) -> Outcome {
 /// D23 rule B (STR14): a donation to a waiter that is not first reaches the holder. H (5) appends; F (5) queues; W (5) holds the stream `s`'s seek hold and queues second; X (40) calls on
 /// `s`, queues on the seek hold and lends to W. X -> S -> W -> A -> H: the holder is seen at 40, though W queued at 5 behind F, and is back at 5 when X goes.
 pub fn a_waiter_behind_the_first_raised_by_a_donation_raises_the_holder() -> Outcome {
-    let (h, trim, f, w, s, _rig) = behind_the_first()?;
+    let (h, _f, w, s, mut rig) = behind_the_first()?;
     WAITER_PRIO.store(40, Ordering::SeqCst);
     WAITER_STREAM.store(s, Ordering::SeqCst);
-    let x = new_thread(seek_waiter, 0)?;
+    let x = rig.thread(seek_waiter)?;
     // (X runs at once, above H: its call queues on the seek hold W has)
     blocked(x)?;
     let seen = effective_of(h)?;
     let w_seen = effective_of(w)?;
-    // X's wait is ended (an interrupt): the lend goes back at once, and the holder is at 5 again with W still queued
+    // X's wait is ended (an interrupt). A waiter whose wait is interrupted withdraws its lend when it runs again (`st.leave` in its own context), so for now X still lends 40 to W and the holder
+    // (INVARIANTS ST2 says the lend goes back as the wait ends: a decision for the owner, work item T402); the holder is at 5 again with W still queued once X has run
     sys::thread_interrupt(x);
-    // (X's end is its own work, and at one hart X, at the priority it lent, does not run while the holder, at that priority, is in its call: X is raised above the holder's so that it runs now)
-    // (at four harts X may be gone already: no status is looked at)
+    let lent_after_interrupt = effective_of(h)?;
+    // (at one hart X, at the 40 it lends, is not run while the holder, lent 40 by X's own edge, is in its call: X is raised to 50, which raises the holder to 50 too through the edge that
+    // still stands, and X runs because it is queued at 50 before the holder is. The trimmer, at 55, runs whatever the holder is lent. At four harts X may be gone already: no status is looked at)
     let _ = sys::thread_set_sched(x, 50, 0);
     wait_signal(x, sig::TERMINATED, 60_000, "X ended")?;
     let h_after = effective_of(h)?;
     let w_after = effective_of(w)?;
     let h_done = PRIO_DONE.load(Ordering::SeqCst);
-    behind_the_first_end(h, trim, &[f, w, x])?;
+    behind_the_first_end(&mut rig)?;
     // (a holder that has ended let F and W run on and end, and an ended thread reads 0: the samples are only worth reading while it is appending)
     still_appending(h_done)?;
     ensure_eq!(w_seen, 40, "W is lent X's priority");
@@ -1039,14 +1052,17 @@ pub fn a_waiter_behind_the_first_raised_by_a_donation_raises_the_holder() -> Out
         "the holder, at 5, with W second in line for the append hold, is lent what W is lent"
     );
     ensure_eq!(w_after, 5, "W is back at 5 when X's wait ended");
-    ensure_eq!(h_after, 5, "the holder is back at 5 when X's wait ended");
+    ensure!(
+        h_after == 5,
+        "the holder is back at 5 when X's wait ended: {h_after} (right after the interrupt, before X ran: {lent_after_interrupt})"
+    );
     Ok(())
 }
 
 /// D23 rule B (STR14): `thread_set_sched` of a waiter that is not first reaches the holder, and so does a lowering of it. As above, with no X: W is set to 40 and the holder is seen at 40;
 /// W is set to 5 again before its turn, and the holder is back at 5.
 pub fn a_waiter_behind_the_first_raised_by_thread_set_sched_raises_the_holder() -> Outcome {
-    let (h, trim, f, w, _s, _rig) = behind_the_first()?;
+    let (h, _f, w, _s, mut rig) = behind_the_first()?;
     ensure_eq!(
         st(sys::thread_set_sched(w, 40, 0)),
         Some(S::Ok),
@@ -1060,7 +1076,7 @@ pub fn a_waiter_behind_the_first_raised_by_thread_set_sched_raises_the_holder() 
     );
     let lowered = effective_of(h)?;
     let h_done = PRIO_DONE.load(Ordering::SeqCst);
-    behind_the_first_end(h, trim, &[f, w])?;
+    behind_the_first_end(&mut rig)?;
     still_appending(h_done)?;
     ensure_eq!(
         raised,
