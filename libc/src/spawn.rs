@@ -634,6 +634,12 @@ pub static FORWARD_TO: AtomicU32 = AtomicU32::new(0);
 /// `kill`: a signal to this process runs through `raise`; one to a program in the chain goes through the shell, and SIGKILL
 /// to a child this process holds ends it at once.
 pub fn kill_pid(pid: c_int, sig: c_int) -> c_int {
+    kill_sel(pid, sig, 0)
+}
+
+/// [`kill_pid`], and with a `koid` the child that process names, found by it under one take of the lock (a pidfd: another child with the same number, or a pid
+/// that is gone, is not it; a child that has been reaped is `ESRCH`).
+fn kill_sel(pid: c_int, sig: c_int, koid: u64) -> c_int {
     if !(0..=64).contains(&sig) {
         errno::set(22);
         return -1;
@@ -642,13 +648,25 @@ pub fn kill_pid(pid: c_int, sig: c_int) -> c_int {
         errno::set(3); // process groups are not emulated
         return -1;
     }
-    if crate::sig::own_pid() != 0 && pid as u32 == crate::sig::own_pid() {
+    if koid == 0 && crate::sig::own_pid() != 0 && pid as u32 == crate::sig::own_pid() {
         return crate::sig::raise(sig);
     }
+    let find = |g: &Children| {
+        if koid != 0 {
+            g.by_koid.get(&koid).copied()
+        } else {
+            g.of(pid)
+        }
+    };
     // (the handle of a child is used under the lock: it is closed, under it, as soon as the child's end is heard of)
     let held = {
         let g = CHILDREN.lock();
-        let serial = g.of(pid);
+        let serial = find(&g);
+        if koid != 0 && serial.is_none() {
+            drop(g);
+            errno::set(3);
+            return -1;
+        }
         match serial.and_then(|serial| g.all.get(&serial)) {
             // a child that is over and not yet waited for: a signal to it does nothing
             Some(c) if c.h == 0 => return 0,
@@ -689,7 +707,7 @@ pub fn kill_pid(pid: c_int, sig: c_int) -> c_int {
             // the shell has no channel to it: a signal that would end it ends it (the others have nowhere to go)
             if !matches!(sig, 17..=23 | 28) {
                 let g = CHILDREN.lock();
-                if let Some(c) = g.of(pid).and_then(|serial| g.all.get(&serial)) {
+                if let Some(c) = find(&g).and_then(|serial| g.all.get(&serial)) {
                     if c.h != 0 {
                         sys::process_kill(c.h, -1);
                     }
@@ -1245,7 +1263,12 @@ fn look_for(ask: Ask) -> Look {
     // a stop is reported once to `WUNTRACED`, and the continue after it once to `WCONTINUED`
     let mut report = None;
     let Children { all, held, .. } = &mut *g;
-    for &serial in held.iter() {
+    // (a pidfd's child alone: no walk of the others)
+    let only = target.filter(|t| held.contains(t));
+    for &serial in held
+        .iter()
+        .filter(|s| target.is_none() || Some(**s) == only)
+    {
         let Some(c) = all.get_mut(&serial) else {
             continue;
         };
@@ -1356,6 +1379,14 @@ pub unsafe extern "C" fn waitid(idtype: c_int, id: u32, info: *mut u8, options: 
     let mut nonblocking = false;
     let sel = match idtype {
         P_ALL => Sel::Any,
+        P_PID if (id as c_int) <= 0 => {
+            errno::set(22);
+            return -1;
+        }
+        P_PIDFD if (id as c_int) < 0 => {
+            errno::set(22);
+            return -1;
+        }
         P_PID => Sel::Pid(id as c_int),
         P_PGID => {
             errno::set(22); // (no process groups until SGN7)
@@ -1385,6 +1416,7 @@ pub unsafe extern "C" fn waitid(idtype: c_int, id: u32, info: *mut u8, options: 
         }
     };
     if !info.is_null() {
+        // SAFETY: the caller's `siginfo_t`, 128 bytes (the contract of `waitid`).
         core::ptr::write_bytes(info, 0, SIGINFO_BYTES);
     }
     match wait_for(Ask {
@@ -1477,7 +1509,7 @@ pub fn pid_open(pid: c_int) -> Result<PidRef, c_int> {
 pub fn pid_signal(p: &PidRef, sig: c_int) -> c_int {
     let child = p.koid != 0 && CHILDREN.lock().by_koid.contains_key(&p.koid);
     if child {
-        return kill_pid(p.pid, sig);
+        return kill_sel(p.pid, sig, p.koid);
     }
     let over = p.handle == 0 || sys::object_signals(p.handle).a1 as u32 & signals::TERMINATED != 0;
     if over {
@@ -1495,8 +1527,29 @@ pub fn pid_signal(p: &PidRef, sig: c_int) -> c_int {
         sys::process_kill(p.handle, -1);
         return 0;
     }
+    // (a process that is not this one's child: stopped and continued through the handle, as a child is; the rest through the shell, which may not know it, and then
+    // a signal that would end it ends it, as for a child)
+    if sig == 19 || sig == 18 {
+        let r = if sig == 19 {
+            sys::process_suspend(p.handle)
+        } else {
+            sys::process_resume(p.handle)
+        };
+        if r.status == 0 {
+            if sig == 18 {
+                let _ = signal_via_shell(p.pid, 18);
+            }
+            return 0;
+        }
+    }
     match signal_via_shell(p.pid, sig) {
         Ok(()) => 0,
+        Err(3) => {
+            if !matches!(sig, 17..=23 | 28) {
+                sys::process_kill(p.handle, -1);
+            }
+            0
+        }
         Err(e) => {
             errno::set(e);
             -1

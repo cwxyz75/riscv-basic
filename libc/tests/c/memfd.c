@@ -1,6 +1,6 @@
 /* DSC5: `memfd_create`, `F_ADD_SEALS` and `F_GET_SEALS`, `ftruncate`, and mappings of a memfd, shared and private. The transcript of `memfd run` is a Linux host's
  * (`memfd.expected`; `scripts/posix_tests.py --memfd-c`): this machine has no `memfd_create` (macOS), so it was written from the program and the man pages and is held to the host by the
- * epic gate's `--wait-self-test` on a Linux runner, which builds this program there and requires the same lines. The OS's run must print them too.
+ * epic gate's `--wait-self-test` on a Linux runner (Linux 6.7 or later: a read-only shared mapping of a write-sealed memfd was `EPERM` before), which builds this program there and requires the same lines. The OS's run must print them too.
  *
  *   memfd run              the transcript
  *   memfd sealed           a memfd sealed against change, passed to a started program, cannot be changed by the parent or the child (the suite's

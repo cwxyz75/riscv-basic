@@ -31,7 +31,9 @@ int shm_unlink(const char *name);
  *  - `MFD_HUGETLB` and `MFD_NOEXEC_SEAL` are `EINVAL` (`MFD_EXEC` is accepted and changes nothing); `F_SEAL_FUTURE_WRITE` and `F_SEAL_EXEC` are `EINVAL`. A memfd cannot be mapped `PROT_EXEC`.
  *  - A mapping reaches the pages the memfd's size covers when it is made; a memfd that grows later does not grow into it. A private mapping cannot be raised to write access by `mprotect`.
  *  - `F_SEAL_WRITE` is `EBUSY` while this memfd has a writable shared mapping, as Linux's; a writable shared mapping of a memfd sealed against writes is `EPERM`.
- *  - A memfd cannot be waited for with `poll` or epoll (`EPERM`, as Linux's), and `flock` and record locks grant and hold nothing. */
+ *  - A memfd cannot be added to an epoll set (`EPERM`, as Linux's; `poll` reports it ready, as Linux's does), and `flock` and record locks grant and hold nothing.
+ *  - With only `F_SEAL_WRITE`, `ftruncate` to a larger size is `EPERM` (Linux allows it): the kernel counts the content size's growth as a write. A refused `ftruncate` changes nothing.
+ *  - A shrink that keeps the number of pages (3 pages down to 2.5) is never `EBUSY`, whatever maps the tail: only the pages are guarded. A growth of `ftruncate` that the job cannot pay for is `ENOMEM`. */
 #define MFD_CLOEXEC 0x0001U
 #define MFD_ALLOW_SEALING 0x0002U
 #define MFD_HUGETLB 0x0004U

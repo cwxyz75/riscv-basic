@@ -1039,6 +1039,14 @@ pub(crate) fn memfd_truncate(f: &crate::fd::File, len: u64) -> Result<(), c_int>
     if len == cur {
         return Ok(());
     }
+    // (the seals first: a refusal changes nothing, not even the room. `F_SEAL_WRITE` alone refuses a growth too, which Linux allows: the kernel counts the content size's growth as a write)
+    let seals = seals_of(f.vmo)?;
+    let sv = rt::abi::vmo_seals::SHRINK;
+    let gr = rt::abi::vmo_seals::GROW;
+    let wr = rt::abi::vmo_seals::WRITE;
+    if (len < cur && seals & sv != 0) || (len > cur && seals & (gr | wr) != 0) {
+        return Err(EPERM);
+    }
     let size = sys::vmo_size(f.vmo).a1 as u64;
     let room = len.div_ceil(PAGE as u64).max(1).saturating_mul(PAGE as u64);
     // (the room moves only with the content: a growth to a size the pages already hold leaves them, and so does a shrink that keeps them)

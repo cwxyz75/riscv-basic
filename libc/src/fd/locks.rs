@@ -282,6 +282,9 @@ pub(crate) fn flock(fd: c_int, op: c_int) -> c_int {
         // (a descriptor that is not a file: granted, nothing held, as before)
         return 0;
     };
+    if f.vmo != 0 {
+        return 0; // (a memfd has no file server: granted, nothing held, as `fcntl` locks are)
+    }
     let mut fs = conn(f.ch);
     let r = if kind == LOCK_UN {
         fs.unlock(0, proto::file::lock::END)
