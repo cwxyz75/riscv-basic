@@ -12,7 +12,9 @@ use kcore::iov::{parse_args, parse_iov, Cursor, Iov, VecArgs};
 use kcore::ipc;
 use kcore::pagetable::PhysMem;
 use kcore::sockbuf::PAGE;
-use kcore::usercopy::{copy_from_user_in, copy_to_user_in, verify_writable_in};
+use kcore::usercopy::{
+    copy_from_user_append_in, copy_from_user_in, copy_to_user_in, verify_writable_in,
+};
 
 /// `n` bytes of the caller's memory at `at` (a frame of its own: KT13).
 #[inline(never)]
@@ -82,7 +84,14 @@ fn write_in<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>, vectored: bool) -> Res
         len: a[2],
     }];
     let segs: &[Iov] = if vectored { &iov } else { &one };
-    let data = gather(c, segs, total)?;
+    let data = match gather(c, segs, total) {
+        Ok(d) => d,
+        // (OD440: the heap has no slab for the bytes: a write of up to PIPE_BUF to an empty socket still goes, through the end's reserve page)
+        Err(Status::NoMemory) if total <= abi::limits::PIPE_BUF => {
+            return write_reserved(a, c, segs, (total, flags))
+        }
+        Err(e) => return Err(e),
+    };
     ipc::socket_write_in(
         &mut c.objs,
         &c.handles,
@@ -91,6 +100,57 @@ fn write_in<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>, vectored: bool) -> Res
         flags,
         c.mem.ledger(),
     )
+}
+
+/// A write of up to `PIPE_BUF` bytes when the heap could not hold a copy of them (OD440): the end's reserve page claimed, the bytes copied from user memory
+/// straight into its block (no allocation), and linked. The route's errors (BAD_STATE, PEER_CLOSED) come before a bad pointer here, which the copy-first path
+/// answers the other way round: only with the heap out.
+#[inline(never)]
+fn write_reserved<M: PhysMem>(
+    a: &[u64; 6],
+    c: &mut Ctx<'_, M>,
+    segs: &[Iov],
+    (total, flags): (usize, u64),
+) -> Result<usize, Status> {
+    let mut slot = None;
+    ipc::socket_reserve_claim(&mut c.objs, &c.handles, h(a, 0), (total, flags), &mut slot)?;
+    if let Err(e) = copy_reserved(c, segs, total, &mut slot) {
+        ipc::socket_reserve_return(&mut c.objs, &mut slot);
+        return Err(e);
+    }
+    ipc::socket_reserve_commit(&mut c.objs, &mut slot, c.mem.ledger())
+}
+
+/// The buffers' `total` bytes copied from user memory into the claimed reserve's block (a frame of its own: KT13).
+#[inline(never)]
+fn copy_reserved<M: PhysMem>(
+    c: &mut Ctx<'_, M>,
+    segs: &[Iov],
+    total: usize,
+    slot: &mut Option<ipc::ReserveWrite>,
+) -> Result<(), Status> {
+    let block = slot
+        .as_mut()
+        .and_then(ipc::ReserveWrite::block_mut)
+        .ok_or(Status::BadState)?;
+    let mut err = None;
+    let ok = Cursor::new(segs).gather(
+        0,
+        total,
+        block,
+        |addr, n, out| match copy_from_user_append_in(c.aspace, &mut *c.mem, addr, n, out) {
+            Ok(()) => true,
+            Err(e) => {
+                err = Some(e);
+                false
+            }
+        },
+    );
+    if ok {
+        Ok(())
+    } else {
+        Err(err.unwrap_or(Status::InvalidArgs))
+    }
 }
 
 /// The checks of a write before its bytes are gathered, in the order SYSCALLS.md gives: the flags, the buffers and their total (a frame of its own: KT13).

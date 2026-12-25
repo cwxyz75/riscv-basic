@@ -1868,7 +1868,7 @@ Errors, in the order the code checks them: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED
 its write side, `socket_shutdown`); PEER_CLOSED (the peer is gone; nothing written; this holds for
 `length` 0 too, so a zero-length write is a cheap probe for a dead peer); then, for `length` 0
 on a live socket, OK with `written` 0; SHOULD_WAIT (the peer's queue holds unread bytes and has no room: the capacity, the maker's charge or the heap refused; or an `ATOMIC` write that does not fit; nothing written);
-NO_MEMORY (**only** a write that needs more than the end's reserve and the pages it holds, and the heap has no page). **QUOTA is no longer an answer of `socket_write`.**
+NO_MEMORY (**only** a write that needs more than the end's reserve and the pages it holds, and the heap has no page). A write of up to `PIPE_BUF` bytes to an empty socket is taken with the heap out on every path, the hot one and the full one (when the heap has no slab for a copy of the bytes, they are copied from user memory straight into the end's reserve page; there a bad pointer is answered after BAD_STATE and PEER_CLOSED, not before). **QUOTA is no longer an answer of `socket_write`.**
 **An empty receiving end always takes a write**: its reserved page is made and charged with the end, so a write of up to `PIPE_BUF` bytes to a socket that holds nothing succeeds
 whatever the job's limit and the heap say (a bigger write takes at least that page's bytes). A refusal with bytes unread is SHOULD_WAIT, this end's WRITABLE is low until the room reaches what was refused
 (a refusal for the charge or the heap stays until a read gives a page back); a writer waits on WRITABLE and needs no timer. A write that is not refused writes at least one byte.

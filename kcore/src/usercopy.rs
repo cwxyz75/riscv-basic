@@ -288,12 +288,14 @@ pub fn copy_from_user_append_in<M: PhysMem>(
         // (a no-op when the room is there, as the caller made it)
         out.try_reserve(len).map_err(|_| Status::NoMemory)?;
         let start = out.len();
+        // (the space taken once, as `copy_from_user_in` takes it: a second take after a page's fault-in held a ledger section would be out of order)
+        let space = aspace.space();
         out.resize(start + len, 0);
         let mut done = 0;
         while done < len {
             let at = va + done as u64;
             let n = ((PAGE_SIZE - (at & (PAGE_SIZE - 1))) as usize).min(len - done);
-            match resolve(aspace.space(), mem, at, Access::Read) {
+            match resolve(space, mem, at, Access::Read) {
                 Ok(pa) => mem
                     .mm()
                     .mem

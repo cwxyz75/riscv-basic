@@ -5399,6 +5399,99 @@ pub fn socket_write_in(
     .map_err(HotError::own)
 }
 
+/// A write's bytes' place when the heap has no slab for them (IPK2 follow-up, OD440): the receiving end's reserve page, claimed, for the caller to copy the bytes
+/// into straight from user memory (no allocation), then [`socket_reserve_commit`] or [`socket_reserve_return`]: the reserve is the writer's until one of them.
+pub struct ReserveWrite {
+    route: PairTo,
+    pages: Stage,
+    len: usize,
+    atomic: bool,
+}
+
+impl ReserveWrite {
+    /// The page's block, to append the write's `len` bytes to (it is empty).
+    pub fn block_mut(&mut self) -> Option<&mut Vec<u8>> {
+        self.pages.head_block_mut()
+    }
+}
+
+/// The first step of a write of up to `PIPE_BUF` bytes that the heap cannot stage: the same checks as `socket_write_check` and the route (BAD_HANDLE ... PEER_CLOSED),
+/// and the peer's reserve claimed (SHOULD_WAIT when it is not free: the end holds unread bytes or another writer has it).
+/// The caller's `slot` is where the claim is made, and where it stays until committed or returned (a page is 256 bytes: the frames of the calls stay small, KT13).
+#[inline(never)]
+pub fn socket_reserve_claim(
+    reg: &mut Kobjs,
+    table: &dyn Lookup,
+    h: Handle,
+    (len, flags): (usize, u64),
+    slot: &mut Option<ReserveWrite>,
+) -> Result<(), Status> {
+    if len == 0 || len > abi::limits::PIPE_BUF {
+        return Err(Status::NoMemory);
+    }
+    let mut v = reg.view();
+    let route = socket_route(v.cells(), table, h, len, flags)?;
+    let w = slot.insert(ReserveWrite {
+        route,
+        pages: Stage::new(),
+        len,
+        atomic: flags & abi::socket_write_flags::ATOMIC != 0,
+    });
+    reserve_into_stage(&mut v, &w.route, &mut w.pages)
+}
+
+/// The peer's reserve claimed into `pages` (a frame of its own: KT13), emptied for the copy.
+#[inline(never)]
+fn reserve_into_stage(
+    v: &mut View<'_, KObj>,
+    route: &PairTo,
+    pages: &mut Stage,
+) -> Result<(), Status> {
+    let Some(page) = socket_claim_reserve(v, route).map_err(HotError::own)? else {
+        return Err(Status::ShouldWait);
+    };
+    pages.push(page);
+    pages.reset_head();
+    Ok(())
+}
+
+/// The reserve gave back unused (the copy failed).
+#[inline(never)]
+pub fn socket_reserve_return(reg: &mut Kobjs, slot: &mut Option<ReserveWrite>) {
+    let Some(mut w) = slot.take() else {
+        return;
+    };
+    if let Some(page) = w.pages.take_head() {
+        let mut v = reg.view();
+        socket_return_reserve(&mut v, &w.route, page);
+    }
+}
+
+/// The second step: the filled reserve linked as the write (its `len` bytes), charged as any write is. How many bytes went.
+#[inline(never)]
+pub fn socket_reserve_commit(
+    reg: &mut Kobjs,
+    slot: &mut Option<ReserveWrite>,
+    jobs: &mut dyn JobsAt,
+) -> Result<usize, Status> {
+    let w = slot.as_mut().ok_or(Status::BadState)?;
+    let mut v = reg.view();
+    let r = socket_append(
+        &mut v,
+        jobs,
+        &w.route,
+        Payload::Pages {
+            pages: &mut w.pages,
+            len: w.len,
+            reserve: true,
+        },
+        (w.atomic, true),
+    );
+    // (what the write did not use is dropped here, after the locks)
+    *slot = None;
+    r.map_err(HotError::own)
+}
+
 /// What a socket read has taken from its end and not yet delivered (IPK2): the pages (whole, in order, still the end's, still charged to its maker), and how
 /// many of their bytes the read delivers. Another read of the end is told SHOULD_WAIT until this one is committed or aborted. Dropping it frees the pages that
 /// are left: [`socket_commit_in`] leaves in it only those a read gave back to the heap.
