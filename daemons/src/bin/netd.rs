@@ -413,6 +413,22 @@ struct Netd {
     /// Negative controls (`FAULT=` in the environment): never signal the driver; crash on a marked datagram.
     fault_no_doorbell: bool,
     fault_crash: bool,
+    /// The negative control of SKT1's order rule (`FAULT=late-fin`): the bit FIN is raised only after the socket is shut, with a gap a reader can win.
+    fault_late_fin: bool,
+}
+
+/// Tell the client the peer's FIN (the bit), then end its byte stream (the shutdown): in that order, so that a reader that sees the end sees the bit
+/// (the kernel's order rule, S9-SPEC 8.5). `late` is the negative control (`FAULT=late-fin`): the order reversed, with a gap, which the tests must catch.
+fn fin_then_shutdown(sock: u64, late: bool) {
+    if late {
+        sys::socket_shutdown(sock);
+        let until = sys::clock_ns() + 2_000_000;
+        while sys::clock_ns() < until {}
+        let _ = sys::object_signal_peer(sock, 0, pn::bits::FIN);
+    } else {
+        let _ = sys::object_signal_peer(sock, 0, pn::bits::FIN);
+        sys::socket_shutdown(sock);
+    }
 }
 
 fn now_ns() -> u64 {
@@ -2273,6 +2289,7 @@ impl Netd {
                 self.note_rcv_buf(conn);
             }
             TcpEvent::Released { conn, .. } => {
+                let late = self.fault_late_fin;
                 // (what the connection held, its record or its buffers, goes back to its account)
                 self.end_drain(conn);
                 self.unpark(conn);
@@ -2285,8 +2302,7 @@ impl Netd {
                             if let Some(sock) = st.sock {
                                 st.sock_shut = true;
                                 // (the bit first, then the end of the byte stream: a holder that sees one sees the other's cause)
-                                let _ = sys::object_signal_peer(sock, 0, pn::bits::FIN);
-                                sys::socket_shutdown(sock);
+                                fin_then_shutdown(sock, late);
                             }
                         }
                     }
@@ -2582,8 +2598,7 @@ impl Netd {
                 st.sock_shut = true;
             }
             // the bit first, then the end of the byte stream (a holder that sees the shutdown sees the bit: S9-SPEC 8.5)
-            let _ = sys::object_signal_peer(sock, 0, pn::bits::FIN);
-            sys::socket_shutdown(sock);
+            fin_then_shutdown(sock, self.fault_late_fin);
             moved = true;
         }
         // the send path: bytes the client wrote, from its socket into S (not while the socket is being waited for)
@@ -2917,6 +2932,7 @@ pub fn app_main() -> i32 {
         blob: None,
         fault_no_doorbell: env.var(b"FAULT") == Some(&b"no-doorbell"[..]),
         fault_crash: env.var(b"FAULT") == Some(&b"crash-on-magic"[..]),
+        fault_late_fin: env.var(b"FAULT") == Some(&b"late-fin"[..]),
     };
     d.net.set_tcp_limits(netcore::TcpLimits {
         max_orphans: usize::try_from(budget.max_orphans).unwrap_or(usize::MAX),

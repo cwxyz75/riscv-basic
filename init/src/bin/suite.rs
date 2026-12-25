@@ -75751,8 +75751,12 @@ pub fn app_main() -> i32 {
             net_tests::a_lingering_close_after_a_clean_finish_does_not_wait,
         ),
         (
-            "a_reset_after_the_fin_leaves_the_bytes_and_the_end",
-            net_tests::a_reset_after_the_fin_leaves_the_bytes_and_the_end,
+            "a_reset_after_the_fin_leaves_the_bytes_and_then_the_reset",
+            net_tests::a_reset_after_the_fin_leaves_the_bytes_and_then_the_reset,
+        ),
+        (
+            "a_fin_raised_after_the_shutdown_is_taken_for_a_reset",
+            net_tests::a_fin_raised_after_the_shutdown_is_taken_for_a_reset,
         ),
         (
             "a_blocking_read_that_sleeps_makes_no_port",
@@ -76831,8 +76835,9 @@ pub fn app_main() -> i32 {
                 "a_lingering_close_waits_for_the_peer_and_leaves_another_holder_alone",
                 "a_stack_that_dies_resets_every_connection",
                 "a_blocking_read_that_sleeps_makes_no_port",
+                "a_fin_raised_after_the_shutdown_is_taken_for_a_reset",
                 "a_lingering_close_after_a_clean_finish_does_not_wait",
-                "a_reset_after_the_fin_leaves_the_bytes_and_the_end",
+                "a_reset_after_the_fin_leaves_the_bytes_and_then_the_reset",
                 "a_signal_ends_a_blocked_recv_accept_and_connect_with_eintr",
             ]
             .contains(&n)

@@ -4998,7 +4998,7 @@ pub fn a_lingering_close_after_a_clean_finish_does_not_wait() -> Outcome {
 
 /// A reset that follows the peer's FIN loses none of the bytes before it (S9-SPEC item 6; T404 asks whether Linux's 0 is wanted instead): the reader gets
 /// every byte, and then the reset as an error, never a clean end.
-pub fn a_reset_after_the_fin_leaves_the_bytes_and_the_end() -> Outcome {
+pub fn a_reset_after_the_fin_leaves_the_bytes_and_then_the_reset() -> Outcome {
     let Some(mut f) = start_full()? else {
         sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
         return Ok(());
@@ -5027,6 +5027,33 @@ pub fn a_reset_after_the_fin_leaves_the_bytes_and_the_end() -> Outcome {
         ensure_eq!(got, 100, "every byte before the FIN is read");
         ensure!(!clean, "and then the reset, not a clean end");
         ensure!(c.was_reset(), "the RESET bit is up");
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
+/// The negative control of `a_clean_end_is_never_taken_for_a_reset` (SKT1's mutation check): a stack started with `FAULT=late-fin` shuts the client's socket and
+/// only then raises the bit FIN, with a gap, and a reader that reads to the end takes the end for a reset. The check the other test makes must see it.
+pub fn a_fin_raised_after_the_shutdown_is_taken_for_a_reset() -> Outcome {
+    let Some(mut f) = start_full_opts(false, Some(b"late-fin"))? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let mut net = f.connect(b"net")?;
+        let (c, s, _l) = pair(&mut net, 7308)?;
+        s.write_all(b"data", t(3000)).map_err(|_| msg_at(line!()))?;
+        drop(s);
+        let (got, clean) = read_to_the_end(&c, t(5000))?;
+        ensure_eq!(got, 4, "the bytes arrive");
+        ensure!(
+            !clean,
+            "the order rule is what keeps a clean end from reading as a reset: with the bit raised late the end was taken for a reset"
+        );
         Ok(())
     })();
     f.close();
