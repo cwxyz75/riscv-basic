@@ -1687,7 +1687,14 @@ def stall_diagnosis():
             # (stopped while it is read: a running hart's `pc` is stale under TCG, which writes it only where one translated block does not jump
             # straight into the next; a stop brings the harts out of their blocks)
             ask("stop")
-            text = ask("info registers -a")
+            try:
+                text = ask("info registers -a")
+            except Exception:
+                try:
+                    ask("cont")  # (a boot that goes on after a peek must not be left stopped)
+                except Exception:
+                    pass
+                raise
         except Exception as e:  # (the monitor unreachable or silent)
             return out + f"\n  (the harts could not be asked: {e})"
         keep = [l.strip() for l in text if re.match(r"^\s*(CPU#\d+|priv\b|pc\b|satp\b)", l) or re.match(r"^\s*x\d+/", l)]
