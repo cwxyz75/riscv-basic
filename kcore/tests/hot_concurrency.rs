@@ -1149,22 +1149,22 @@ fn explore(f: impl Fn() + Send + Sync + 'static) {
 /// `check_random_with_seed(.., seed, 1)`) on which `race_model`'s planted faults are caught, so their controls are caught on every run, not on most
 /// (LGS3's ledger moved the race model's schedules: a random search of 3,000 then missed `PrepareAfterTheRegistration` about one run in four).
 /// (KLIM1 made the writer's `Jobs` cost scheduling points and moved them again: the controls were not caught at all, then in about 24 runs of 25; KLIM15's first writes by the full path before the threads moved them once more, and four seeds were added; the writer's
-/// `Jobs` is made before the threads start, and the seeds are taken anew.) Without a fault they are a few more schedules of the search. A seed names a schedule of this model over today's code: when a change to the code
+/// `Jobs` is made before the threads start, and the seeds are taken anew. The streams epic's kcore changes moved them again: none of the old ones caught either control on `main` or the epic any more, and the controls were caught by the random search
+/// behind them alone, in about 4 runs of 5 (`epic/streams` at 9c61c1d0, 40 runs: 32; `main`, 40 runs: 38); the seeds are taken anew, and each catches one of the two controls, at least four of them each.) Without a fault they are a few more schedules of the search. A seed names a schedule of this model over today's code: when a change to the code
 /// the model runs moves them, run the control with `--nocapture` and take the new "failing seed" lines from its output.
 const RACE_SEEDS: &[u64] = &[
     30616509701426554,
-    1067730797401813800,
-    2600196997370978402,
-    6855837206013792604,
-    7604747505488578135,
-    10527235434806679359,
-    11896436658098627690,
-    11925327421004856677,
-    11998965184480111845,
-    12362069707863796823,
-    12660457357354457294,
-    13694750948914162142,
-    16019419559523449522,
+    990912456243239003,
+    2015291656512916799,
+    3116587835075172852,
+    3869061850868593253,
+    5547869795691629131,
+    5674148627952932857,
+    5958200792903552503,
+    6463736750564253639,
+    14844176894180485814,
+    15738802476156547618,
+    16864422615662225592,
 ];
 
 /// [`explore`] with the schedules in `seeds` first (shuttle; under loom the seeds mean nothing).
