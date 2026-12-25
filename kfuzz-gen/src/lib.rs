@@ -600,18 +600,28 @@ impl Gen {
                 let first = self.below(len + 1);
                 let rec = self.ptr(64);
                 let (b1, b2) = (self.ptr(len.max(1)), self.ptr2(len.max(1)));
-                let count = [2u64, 2, 2, 1, 0][self.below(5) as usize];
+                let mut count = [2u64, 2, 2, 1, 0][self.below(5) as usize];
                 let flags = [0, 1, 1 << 9][self.below(3) as usize];
+                // (now and then a malformed call: a record of the wrong size or version, a count over the limit, a buffer in no memory or past the address space, a total over one call's)
+                let (mut size, mut version, mut seg) = (32u64, 1u64, (b1, first, b2, len - first));
+                match self.below(12) {
+                    0 => size = [0, 31, 40][self.below(3) as usize],
+                    1 => version = [0, 2, u64::MAX][self.below(3) as usize],
+                    2 => count = [1025, 4096, u64::MAX][self.below(3) as usize],
+                    3 => seg.0 = [0x10, u64::MAX - 3, 0][self.below(3) as usize],
+                    4 => seg = (b1, 40_000, b2, 40_000),
+                    _ => {}
+                }
                 let mut bytes = Vec::new();
                 for w in [
-                    1u64,
+                    version,
                     rec.wrapping_add(32),
                     count,
                     flags,
-                    b1,
-                    first,
-                    b2,
-                    len - first,
+                    seg.0,
+                    seg.1,
+                    seg.2,
+                    seg.3,
                 ] {
                     bytes.extend_from_slice(&w.to_le_bytes());
                 }
@@ -622,7 +632,7 @@ impl Gen {
                     c.pokes
                         .push((b2, (0..len - first).map(|i| (i * 7) as u8).collect()));
                 }
-                c.args = [handle, rec, 32, 0, 0, 0]
+                c.args = [handle, rec, size, 0, 0, 0]
             }
             nr::OBJECT_SIGNAL | nr::OBJECT_SIGNAL_PEER => {
                 c.args = [

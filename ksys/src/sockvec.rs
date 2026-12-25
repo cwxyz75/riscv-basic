@@ -117,6 +117,11 @@ fn write_prelude<M: PhysMem>(
 /// The joined bytes of the buffers, `total` of them, copied in a piece at a time (INVALID_ARGS for memory that is not readable). A frame of its own (KT13).
 #[inline(never)]
 fn gather<M: PhysMem>(c: &mut Ctx<'_, M>, iov: &[Iov], total: usize) -> Result<Vec<u8>, Status> {
+    // (the common case, a plain write or a vector of one: the copy-in's own buffer is the bytes, with no second allocation and no second copy)
+    let mut live = iov.iter().filter(|e| e.len > 0);
+    if let (Some(one), None) = (live.next(), live.next()) {
+        return user_bytes(c, one.ptr, total);
+    }
     let mut data: Vec<u8> = Vec::new();
     data.try_reserve_exact(total)
         .map_err(|_| Status::NoMemory)?;
