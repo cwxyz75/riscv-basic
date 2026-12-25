@@ -22,6 +22,7 @@ extern crate alloc;
 mod bundle;
 mod compat;
 mod ctype;
+mod descflags;
 mod errno;
 mod fd;
 mod fdkinds;

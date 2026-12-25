@@ -479,3 +479,64 @@ fn an_alias_of_an_unknown_number_is_refused_though_well_formed() {
     let (s, _) = run(&bytes, &[]);
     assert!(s.accepted.is_empty());
 }
+
+/// DSC3: a record with the shared flags' event carries it as its last handle, which the reader hands over apart from the kind's own; a kind that cannot
+/// have one is refused whole (its handles closed), as is a record that says it has one and has no handle.
+#[test]
+fn the_shared_flags_event_is_the_last_handle() {
+    let mut w = Writer::new();
+    w.description(
+        flags::SHARED | flags::PIPE_PAIR | flags::PIPE_SHUT_RD,
+        &[3],
+        &Body::Pipe { way: Way::Duplex },
+        &[200, 201],
+    )
+    .unwrap();
+    w.description(flags::SHARED, &[4], &Body::Event, &[202, 203, 204])
+        .unwrap();
+    // (a file has no such flags; a pipe that names the flag with no handle at all)
+    w.description(
+        flags::SHARED,
+        &[5],
+        &Body::File { off: 0, path: None },
+        &[205, 206],
+    )
+    .unwrap();
+    w.description(flags::SHARED, &[6], &Body::Pipe { way: Way::Read }, &[])
+        .unwrap();
+    let msgs = w.finish().unwrap();
+    let mut d = Decoder::new();
+    type Got = (u32, Vec<u32>, Vec<u64>, Option<u64>);
+    let mut got: Vec<Got> = Vec::new();
+    let mut closed = Vec::new();
+    for m in &msgs {
+        d.message(
+            &m.bytes,
+            &m.handles,
+            &mut |e: Entry<'_>| {
+                got.push((
+                    e.flags,
+                    e.numbers.iter().collect(),
+                    e.handles.to_vec(),
+                    e.event,
+                ));
+                Ok(())
+            },
+            &mut |h| closed.push(h),
+        );
+    }
+    assert_eq!(
+        got,
+        vec![
+            (
+                flags::PIPE_PAIR | flags::PIPE_SHUT_RD,
+                vec![3],
+                vec![200],
+                Some(201)
+            ),
+            (0, vec![4], vec![202, 203], Some(204)),
+        ]
+    );
+    closed.sort();
+    assert_eq!(closed, vec![205, 206], "the file's two handles are closed");
+}

@@ -61,6 +61,10 @@ pub mod flags {
     pub const PIPE_SHUT_WR: u32 = 1 << 4;
     /// An eventfd counts like a semaphore.
     pub const EVENT_SEMAPHORE: u32 = 1 << 1;
+    /// The flags the record's other bits give (`NONBLOCK`, `PIPE_SHUT_RD`) are shared with the other holders of the description (DSC3): the **last** handle of the
+    /// record is the description's event, whose user bits are the flags, and those bits, not these, are what the description's flags are. A pipe's end, an
+    /// eventfd, a timerfd or a signalfd can have it; a record of another kind that has it is refused.
+    pub const SHARED: u32 = 1 << 31;
 }
 
 /// Which way a pipe's end goes (the rights its handle has).
@@ -380,6 +384,8 @@ pub struct Entry<'a> {
     pub numbers: Numbers<'a>,
     pub body: Body<'a>,
     pub handles: &'a [u64],
+    /// The description event of the shared flags ([`flags::SHARED`]), if the record has one: a handle the consumer takes with the others.
+    pub event: Option<u64>,
 }
 
 /// What a consumer says of a record.
@@ -494,6 +500,17 @@ impl Decoder {
         }
         let (nums, body) = rec.split_at(nnum * 4);
         let numbers = Numbers(nums);
+        // (the shared flags' event is a handle beyond the kind's own)
+        let shared = flags & flags::SHARED != 0;
+        let (flags, handles, event) =
+            if shared && matches!(kind, K_PIPE | K_EVENT | K_TIMER | K_SIGNAL) {
+                match handles.split_last() {
+                    Some((&ev, rest)) => (flags & !flags::SHARED, rest, Some(ev)),
+                    None => return false,
+                }
+            } else {
+                (flags, handles, None)
+            };
         let (nh_ok, flag_mask, wants_numbers) = match kind {
             K_FILE => (
                 matches!(handles.len(), 1 | 2),
@@ -563,6 +580,7 @@ impl Decoder {
             numbers,
             body,
             handles,
+            event,
         };
         if accept(e).is_err() {
             return false;
