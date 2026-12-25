@@ -15,6 +15,10 @@ pub enum CallError {
     /// The reply came and could not be copied out (BUFFER_TOO_SMALL, NO_MEMORY: `status`): the reply stays in its record and the call is kept under `id`; [`resume`]
     /// with a larger buffer takes it.
     Kept(i32, u64),
+    /// The deadline passed (or the caller was killed) before the reply came (TIMED_OUT, IPK5). `delivered` is false when the server had **not read** the request:
+    /// the kernel took it back, its handles are in their slots again (the values the caller sent are still its own), and the request was never seen, so it
+    /// may be made again as a new call. True when the server read it (or the kernel could not take it back): the outcome is unknown and the handles went.
+    TimedOut { delivered: bool },
     /// Any other status. NOT_DELIVERED means the call was withdrawn before the server read it: nothing was sent, and the request may be made again.
     Status(i32),
 }
@@ -24,21 +28,25 @@ impl CallError {
     pub fn status(self) -> i32 {
         match self {
             CallError::Interrupted(_) => Status::Interrupted.code(),
+            CallError::TimedOut { .. } => Status::TimedOut.code(),
             CallError::Kept(s, _) | CallError::Status(s) => s,
         }
     }
 
-    /// Whether the request is known not to have been sent: refused before it was queued, or withdrawn (NOT_DELIVERED).
+    /// Whether the request is known not to have been sent: refused before it was queued, withdrawn (NOT_DELIVERED), or taken back by a timeout (`TimedOut`
+    /// with `delivered` false): the handles it carried are still the caller's.
     pub fn not_sent(self) -> bool {
         match self {
             CallError::Interrupted(_) | CallError::Kept(..) => false,
+            CallError::TimedOut { delivered } => !delivered,
             CallError::Status(s) => !sent(s),
         }
     }
 }
 
 /// Whether a call that ended with `status` had sent its request: TIMED_OUT and PEER_CLOSED come after the request was queued, INTERRUPTED after the server
-/// read it, and every other status (NOT_DELIVERED among them) before it left or after it was taken back.
+/// read it, and every other status (NOT_DELIVERED among them) before it left or after it was taken back. A TIMED_OUT may also have been taken back
+/// (`a1` of the call says so): [`CallError::TimedOut`] and [`CallError::not_sent`] tell, this does not.
 pub fn sent(status: i32) -> bool {
     status == 0
         || status == Status::TimedOut.code()
@@ -104,6 +112,12 @@ fn finish(r: crate::Ret) -> Result<(usize, usize), CallError> {
             CallError::Interrupted(r.a3 as u64)
         } else {
             CallError::Kept(r.status, r.a3 as u64)
+        });
+    }
+    // (TIMED_OUT's `a1` is 1 when the request was taken back with its handles in their slots, else 0, IPK5)
+    if r.status == Status::TimedOut.code() {
+        return Err(CallError::TimedOut {
+            delivered: r.a1 == 0,
         });
     }
     Err(CallError::Status(r.status))

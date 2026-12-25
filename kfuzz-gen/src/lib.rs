@@ -279,8 +279,6 @@ fn wants(n: usize) -> Option<Kind> {
         nr::SOCKET_WRITE | nr::SOCKET_READ | nr::SOCKET_SHUTDOWN | nr::SOCKET_SET_CAPACITY => {
             Kind::Socket
         }
-        nr::OBJECT_SIGNAL => Kind::Event,
-        nr::OBJECT_SIGNAL_PEER => Kind::Channel,
         nr::PORT_BIND | nr::PORT_REARM | nr::PORT_UNBIND | nr::PORT_QUEUE => Kind::Port,
         nr::VMO_READ
         | nr::VMO_WRITE
@@ -413,7 +411,19 @@ impl Gen {
         } else {
             n
         };
+        // (IPK1: `object_signal` takes an event or the caller's own channel or socket end, `object_signal_peer` a channel or socket end)
         let handle = match wants(n) {
+            None if matches!(n, nr::OBJECT_SIGNAL | nr::OBJECT_SIGNAL_PEER) => {
+                let mut hs = m.of(Kind::Channel);
+                hs.extend(m.of(Kind::Socket));
+                if n == nr::OBJECT_SIGNAL {
+                    hs.extend(m.of(Kind::Event));
+                }
+                match self.pick(&hs) {
+                    Some(h) => h,
+                    None => return self.creator(n, m),
+                }
+            }
             Some(k) => {
                 let mut hs = m.of(k);
                 if n == nr::JOB_SET_LIMITS {

@@ -942,11 +942,26 @@ fn reply_race_model(interrupt: bool) {
     let timeout = thread::spawn(move || {
         hot_run(&s2, |v, jobs| {
             if interrupt {
-                kcore::ipc::call_interrupt(v, &mut itable, (end, id), &[], jobs)
+                kcore::ipc::call_interrupt(
+                    v,
+                    Some(&mut itable),
+                    (end, id),
+                    &[],
+                    kcore::ipc::Unread::Park,
+                    jobs,
+                )
             } else {
-                // (a timeout ends the call)
+                // (a timeout ends the call, IPK5: it takes the request back if the server has not read it (it has: it never does here), and the call's end follows)
+                let fate = kcore::ipc::call_interrupt(
+                    v,
+                    Some(&mut itable),
+                    (end, id),
+                    &[],
+                    kcore::ipc::Unread::End,
+                    jobs,
+                );
                 kcore::ipc::call_end(v, end, id, jobs);
-                kcore::ipc::Interrupt::Ended
+                fate
             }
         })
     });
@@ -957,16 +972,16 @@ fn reply_race_model(interrupt: bool) {
     let fate = timeout.join().unwrap();
     kill.join().unwrap();
     assert!(
-        !matches!(fate, kcore::ipc::Interrupt::Withdrawn),
-        "a call the server read is never withdrawn: {fate:?}"
+        !matches!(
+            fate,
+            kcore::ipc::Interrupt::Withdrawn | kcore::ipc::Interrupt::Parked
+        ) || interrupt,
+        "a call the server read is never withdrawn, and a timeout never parks: {fate:?}"
     );
     match r {
         Ok(()) => {
-            // (the interrupt took the caller's wait off before the reply: a parked call has no waiter to wake; otherwise the take that staged the reply woke it)
-            assert!(
-                woke || interrupt,
-                "a delivered reply woke the caller in the take that staged it"
-            );
+            // (the call's `call_unwait` comes first, so the reply may find no waiter whatever the fate: `woke` is not asserted)
+            let _ = woke;
             REPLY_DELIVERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         Err(HotError::Status(Status::CallerGone)) => {
@@ -995,6 +1010,7 @@ fn reply_race_model(interrupt: bool) {
 /// Outcomes seen across the runs of `withdraw_model`: withdrawn requests and parked calls.
 static WITHDRAWN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static PARKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static DELIVERED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// CALL3: the caller's interrupt of a call (`ipc::call_interrupt`: the pair's locks, the record and the queue) races a server's read of the request. Either the
 /// read is **one-section and fails** (`restore`: the copy failed, the message goes back to its place, the record `Queued` again after being `Read`), or (`held`) it is a
@@ -1003,7 +1019,7 @@ static PARKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::
 /// its slot, and the server got nothing: no handle, no message) or **parked** (the server read it, the interrupt kept the call; in the one-section case the request
 /// is queued again after the put back and the call is still parked, so the server reads it again and replies to it; in the held case the read committed and
 /// the server holds the handle); never both, never neither. Negative control `fault-withdraw-ignores-out`: the withdraw takes a request a read holds.
-fn withdraw_model(held: bool) {
+fn withdraw_model(held: bool, unread: kcore::ipc::Unread) {
     let Bw {
         reg,
         shared,
@@ -1046,7 +1062,7 @@ fn withdraw_model(held: bool) {
     let hh = held_handles.clone();
     let interrupter = thread::spawn(move || {
         let fate = hot_run(&s1, |v, jobs| {
-            kcore::ipc::call_interrupt(v, &mut ctable, (end, id), &hh, jobs)
+            kcore::ipc::call_interrupt(v, Some(&mut ctable), (end, id), &hh, unread, jobs)
         });
         (fate, ctable)
     });
@@ -1116,7 +1132,27 @@ fn withdraw_model(held: bool) {
             assert!(got.is_err(), "the request left the server's queue");
             WITHDRAWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        // (a deadline or a kill, IPK5: a request the server read is delivered, the call not parked, its slots the caller's to free with its end)
+        kcore::ipc::Interrupt::Delivered => {
+            assert!(
+                unread == kcore::ipc::Unread::End,
+                "only a timeout answers Delivered"
+            );
+            assert!(took, "delivered, and the server never read it: neither");
+            assert!(
+                !g.cx().view().call_is_parked(end, id),
+                "a timed out call is not parked"
+            );
+            assert_eq!(ctable.held_slots(), held_handles.len());
+            if !held {
+                let got = kcore::ipc::channel_read(&mut g.cx(), &mut wtable, b, 64, 4)
+                    .expect("the request is queued again after the put back");
+                assert_eq!(got.lent.map(|t| t.id), Some(id));
+            }
+            DELIVERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         kcore::ipc::Interrupt::Parked => {
+            assert!(unread == kcore::ipc::Unread::Park, "a timeout never parks");
             assert!(took, "parked, and the server never read it: neither");
             assert!(g.cx().view().call_is_parked(end, id), "the call is parked");
             assert_eq!(ctable.held_slots(), held_handles.len());
@@ -1541,21 +1577,43 @@ fn a_reply_races_an_interrupt_and_a_kill_with_exactly_one_outcome() {
 
 #[test]
 fn an_interrupt_races_a_one_section_read_that_fails_and_the_call_is_withdrawn_or_parked() {
-    explore(|| withdraw_model(false));
+    explore(|| withdraw_model(false, kcore::ipc::Unread::Park));
     assert!(WITHDRAWN.load(std::sync::atomic::Ordering::Relaxed) > 0);
     assert!(PARKED.load(std::sync::atomic::Ordering::Relaxed) > 0);
 }
 
 #[test]
 fn an_interrupt_races_a_held_read_that_commits_and_the_call_is_withdrawn_or_parked() {
-    explore(|| withdraw_model(true));
+    explore(|| withdraw_model(true, kcore::ipc::Unread::Park));
+}
+
+/// IPK5: the deadline (or a kill) against the server's read: the request is withdrawn or read (delivered), exactly one, and a call is never parked by it.
+#[test]
+fn a_timeout_races_a_one_section_read_that_fails_and_the_call_is_withdrawn_or_delivered() {
+    explore(|| withdraw_model(false, kcore::ipc::Unread::End));
+    assert!(DELIVERED.load(std::sync::atomic::Ordering::Relaxed) > 0);
+}
+
+#[test]
+fn a_timeout_races_a_held_read_that_commits_and_the_call_is_withdrawn_or_delivered() {
+    explore(|| withdraw_model(true, kcore::ipc::Unread::End));
+}
+
+#[cfg(feature = "fault-withdraw-ignores-out")]
+#[test]
+fn control_withdraw_ignores_out_at_a_timeout() {
+    control(
+        || withdraw_model(true, kcore::ipc::Unread::End),
+        &[],
+        "withdrawn, and the server read it: both",
+    );
 }
 
 #[cfg(feature = "fault-withdraw-ignores-out")]
 #[test]
 fn control_withdraw_ignores_out() {
     control(
-        || withdraw_model(true),
+        || withdraw_model(true, kcore::ipc::Unread::Park),
         &[],
         "withdrawn, and the server read it: both",
     );

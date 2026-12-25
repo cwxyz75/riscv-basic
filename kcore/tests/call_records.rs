@@ -332,13 +332,23 @@ impl World {
 
     /// The caller's interrupt of call `id`, whose request carried `held`.
     fn interrupt(&mut self, id: u64, held: &[Handle]) -> Interrupt {
+        self.interrupt_as(id, held, Unread::Park)
+    }
+
+    /// The same, as a timeout or a kill does it (`Unread::End`, IPK5).
+    fn time_out(&mut self, id: u64, held: &[Handle]) -> Interrupt {
+        self.interrupt_as(id, held, Unread::End)
+    }
+
+    fn interrupt_as(&mut self, id: u64, held: &[Handle], unread: Unread) -> Interrupt {
         let end = self.caller_end();
         let mut c = self.reg.cx();
         let r = call_interrupt(
             &mut c.view(),
-            &mut self.caller,
+            Some(&mut self.caller),
             (end, id),
             held,
+            unread,
             &mut self.jobs,
         );
         c.release_noted();
@@ -442,6 +452,135 @@ fn a_withdraw_puts_each_handle_back_in_its_own_slot() {
         assert_eq!(w.caller.get(*h).unwrap().obj, o);
     }
     assert_eq!(w.caller.held_slots(), 0);
+    w.reg.cx().obs_audit().unwrap();
+}
+
+/// IPK5: a deadline or a kill (`Unread::End`) takes back a request the server has not read, with its handles in their slots, as an interrupt does.
+#[test]
+fn a_timed_out_call_the_server_never_read_is_withdrawn_with_its_handles() {
+    let mut w = world();
+    let base = w.reg.cx().meter();
+    let ev = event_create(&mut w.reg.cx(), &mut w.caller).unwrap();
+    let id = w.call_with(1, &[ev]);
+    assert_eq!(w.time_out(id, &[ev]), Interrupt::Withdrawn);
+    w.audit("timed out, withdrawn");
+    assert!(w.caller.get(ev).is_ok(), "the handle is back in its slot");
+    assert_eq!(w.caller.held_slots(), 0);
+    assert!(w.server_is_empty(), "the server has nothing to act on");
+    assert_eq!(w.reg.cx().meter(), base);
+    let end = w.caller_end();
+    assert!(!w.reg.cx().view().call_is_parked(end, id));
+    assert_eq!(
+        w.time_out(id, &[ev]),
+        Interrupt::Ended,
+        "the record is gone"
+    );
+    w.reg.cx().obs_audit().unwrap();
+}
+
+/// IPK5: a killed caller with no table to put the handles back in (`None`: the call's section could not be made) still takes an unread request back, and its handles
+/// are released, not leaked.
+#[test]
+fn a_withdraw_with_no_table_releases_the_handles() {
+    let mut w = world();
+    let base = w.reg.cx().meter();
+    let live = w.reg.cx().live();
+    let ev = event_create(&mut w.reg.cx(), &mut w.caller).unwrap();
+    let id = w.call_with(1, &[ev]);
+    let end = w.caller_end();
+    {
+        let mut c = w.reg.cx();
+        let r = call_interrupt(
+            &mut c.view(),
+            None,
+            (end, id),
+            &[ev],
+            Unread::End,
+            &mut w.jobs,
+        );
+        assert_eq!(r, Interrupt::Withdrawn);
+        c.release_noted();
+    }
+    assert!(w.server_is_empty(), "the request left the server's queue");
+    assert_eq!(w.reg.cx().meter(), base);
+    assert_eq!(
+        w.reg.cx().live(),
+        live,
+        "the event was released with its last reference"
+    );
+    w.reg.cx().obs_audit().unwrap();
+}
+
+/// IPK5: a request the server has read is **delivered**: the call is not parked (its caller is not coming back), the record stays for the caller's `call_end`,
+/// and the server's reply is CALLER_GONE once that has run.
+#[test]
+fn a_timed_out_call_the_server_read_is_delivered_and_not_parked() {
+    let mut w = world();
+    let id = w.call_with(1, &[]);
+    assert_eq!(w.serve(), id);
+    assert_eq!(w.time_out(id, &[]), Interrupt::Delivered);
+    let end = w.caller_end();
+    assert!(!w.reg.cx().view().call_is_parked(end, id), "not parked");
+    w.end(id);
+    assert_eq!(w.reply(id, &[]), Err(Status::CallerGone));
+    w.reg.cx().obs_audit().unwrap();
+}
+
+/// IPK5: a request a read holds in place is read: delivered, not withdrawn.
+#[test]
+fn a_timeout_during_a_held_read_is_delivered() {
+    let mut w = world();
+    let id = w.call_with(1, &[]);
+    let held = channel_take(&mut w.reg.cx(), &w.server, w.b, None, 64, 4).unwrap();
+    assert_eq!(w.time_out(id, &[]), Interrupt::Delivered);
+    channel_abort(&mut w.reg.cx(), held);
+    w.end(id);
+    w.reg.cx().obs_audit().unwrap();
+}
+
+/// IPK5: a resumed call holds no slot for the handles of its request (they were freed when it was parked). If the server's read failed and put the request back,
+/// a withdraw would release every handle: with no slot for each, an interrupt parks the call and a timeout ends it as delivered, and the request stays queued.
+#[test]
+fn a_call_with_no_slots_for_its_handles_never_withdraws_them() {
+    for unread in [Unread::Park, Unread::End] {
+        let mut w = world();
+        let ev = event_create(&mut w.reg.cx(), &mut w.caller).unwrap();
+        let id = w.call_with(1, &[ev]);
+        let held = channel_take(&mut w.reg.cx(), &w.server, w.b, None, 64, 4).unwrap();
+        assert_eq!(w.interrupt(id, &[ev]), Interrupt::Parked);
+        // (the call is resumed with no slots held: its request's handles are the server's to read again)
+        channel_abort(&mut w.reg.cx(), held);
+        let fate = w.interrupt_as(id, &[], unread);
+        let want = match unread {
+            Unread::Park => Interrupt::Parked,
+            Unread::End => Interrupt::Delivered,
+        };
+        assert_eq!(fate, want, "{unread:?}: the request keeps its handles");
+        assert!(
+            !w.server_is_empty(),
+            "{unread:?}: the request is still queued"
+        );
+        assert_eq!(w.caller.held_slots(), 1);
+        w.reg.cx().obs_audit().unwrap();
+    }
+}
+
+/// IPK5: a parked call whose request a failed read put back **unread** and that carries no handles is withdrawn by a timeout like any other (nothing is lost);
+/// an interrupt parks it again.
+#[test]
+fn a_resumed_call_whose_request_came_back_unread_is_withdrawn_by_a_timeout() {
+    let mut w = world();
+    let base = w.reg.cx().meter();
+    let id = w.call_with(1, &[]);
+    let held = channel_take(&mut w.reg.cx(), &w.server, w.b, None, 64, 4).unwrap();
+    assert_eq!(w.interrupt(id, &[]), Interrupt::Parked);
+    channel_abort(&mut w.reg.cx(), held);
+    let end = w.caller_end();
+    assert!(call_resume(&w.reg.cx().view(), end, id, CALLER).is_ok());
+    assert_eq!(w.time_out(id, &[]), Interrupt::Withdrawn);
+    assert!(w.server_is_empty());
+    assert_eq!(w.reg.cx().meter(), base);
+    w.audit("withdrawn after a resume");
     w.reg.cx().obs_audit().unwrap();
 }
 

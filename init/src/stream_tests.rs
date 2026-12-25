@@ -7054,7 +7054,7 @@ pub fn a_pagers_vmo_cannot_be_sent() -> Outcome {
             rep_handles: 0,
             rep_max_bytes: 8,
             rep_max_handles: 0,
-            deadline: 0,
+            deadline: u64::MAX,
         };
         ensure_eq!(
             st(sys::channel_call(a, &args)),
