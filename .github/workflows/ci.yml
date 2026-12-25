@@ -749,6 +749,34 @@ jobs:
           path: census.txt
           if-no-files-found: ignore
 
+  kernel-f:
+    name: kernel (smoke f)
+    needs: [changes, qemu]
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: smoke
+      - name: Install QEMU
+        uses: ./.github/actions/install-qemu
+      - name: The QEMU on the PATH is CI's pinned build (fails otherwise)
+        run: .github/actions/install-qemu/check-qemu.sh
+      - run: make os-boot-test-smoke-f
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
+
   kernel-entry-neg:
     name: kernel (entry neg)
     needs: [changes, qemu]

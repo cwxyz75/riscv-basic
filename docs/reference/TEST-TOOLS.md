@@ -38,9 +38,10 @@ the harness checks that each shard reported exactly its own tests.
 
 | Shard | Holds | Machine |
 |---|---|---|
-| `a` | everything not in `b` or `c` | no network device |
+| `a` | everything not in `b`, `c`, `d` or `f` | no network device |
 | `b` | the `net_*` tests, the C sockets test, the three heaviest stress tests, the two swap tests (`committed_memory_beyond_ram_survives_on_swap`, `a_fork_child_on_swap_sees_its_snapshot`: about a minute each, they fill the machine; moved from `a` on 2026-12-03 when smoke a took 8:50 and b 5 minutes) and their prerequisite | network |
 | `c` | the twenty slowest tests of what was `a` (`SHARD_C_TESTS` in `scripts/os_boot_test.py`, the same list in the suite: `map_fixed_replace_is_atomic`, the volume manager's retry test, `cost_does_not_grow_with_the_number_of_objects` and seventeen more, the first fifteen 126 of `a`'s 265 s on a developer's machine; moved from `a` on 2026-12-06 when smoke a was cancelled at its 10 minutes, and five more on 2026-12-16: the C programs `children` and `fdkinds`, `mappings_per_process_are_bounded`, `process_clone_handles_takes_windows_in_slices` and `a_fork_with_100000_handles_works`), their prerequisite and the kernel's own self-tests | no network device; no strict checks except that the volume manager's retry test did not skip |
+| `f` | 86 mid-sized tests of what was left of `a` (`SHARD_F_TESTS` in `scripts/os_boot_test.py`, the same list in the suite; 91 of `a`'s 249 s on a developer's machine; moved on 2026-12-25 when smoke a was cancelled at its 10 minutes after shards `c` and `d` took ten tests; `e` is the end-of-range boot), their prerequisite and the kernel's own self-tests | no network device; no strict checks |
 | `k` | the Kernel tests only (`init/ktests.txt`: a test that needs no network or console service; the IOMMU tests among them start `devmgr`, and the block rig `blkd` on the PCI disks) and the kernel's own self-tests | the two PCI disks, no network |
 
 A test that starts children carries its prerequisite along into its shard. `os_boot_test.py --selftest-k` proves the
@@ -632,7 +633,7 @@ links against. The apt packages are cached by the same action, keyed by the dist
 `check-qemu.sh` is the version assertion: the `qemu-system-riscv64` on the `PATH` must be `~/qemu/bin/qemu-system-riscv64` and must
 print `QEMU emulator version 11.1.3` (the version is read from the build script, so the two cannot drift); it also requires each of the
 `aia` and `iommu-sys` machine options, the `rva23s64` CPU and the `user` network backend. The action runs it after every restore, and
-the smoke jobs `kernel (smoke a)`, `kernel (smoke b)` and `kernel (smoke c)` run it again as a step of their own.
+the smoke jobs `kernel (smoke a)`, `kernel (smoke b)`, `kernel (smoke c)`, `kernel (smoke d)` and `kernel (smoke f)` run it again as a step of their own.
 
 **Who fills it.** GitHub scopes a cache to the ref that saved it: a run can restore entries of its own ref and of `main`, and a
 pull request also those of its base branch. Two places build into the cache:

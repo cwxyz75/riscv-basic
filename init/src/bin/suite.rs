@@ -73846,6 +73846,96 @@ pub fn app_main() -> i32 {
         "a_mapped_store_on_a_full_disk_is_sigbus",
         "record_locks_through_fsd_match_the_host",
     ];
+    // Shard `f` (9) is 86 mid-sized tests of what was left of shard `a` (the streams epic's gate, run 51744664572: smoke a was cancelled at its 10 minutes; 91 of a's 249 s on a developer's machine).
+    // The list is in `scripts/os_boot_test.py` too. None of them is a test whose marker the boot script looks for in shard `a`.
+    const SHARD_F: [&str; 86] = [
+        "proc_meminfo_shows_commit_cache_and_swap",
+        "a_net_request_lends_its_priority_to_the_stack",
+        "a_writer_at_its_jobs_limit_copies_a_file_larger_than_the_limit",
+        "two_writers_asking_together_over_the_limit_both_finish",
+        "a_net_call_with_no_deadline_waits_for_the_stack",
+        "a_cut_under_a_forked_private_mapping",
+        "a_fork_after_threads_end_succeeds_first_time",
+        "two_writers_over_the_limit_both_finish",
+        "servers_a_test_leaves_do_not_use_up_the_cells",
+        "killed_fence_sleeper_leaves_the_family_list",
+        "a_kill_storm_on_a_channel_loses_no_message",
+        "sigwait_waits_for_the_raise_with_no_tick",
+        "a_decommit_runs_at_the_priority_of_the_call_it_holds_off",
+        "two_shells_append_to_one_log",
+        "a_thread_held_off_by_the_fence_lends_its_priority_to_the_walker",
+        "a_granted_writer_that_is_killed_does_not_hold_up_the_second_writer",
+        "a_hangup_ends_the_console_when_the_foreground_has_ended",
+        "consoled_holds_a_stalled_clients_lines_until_it_reads",
+        "a_fast_writer_waits_for_the_disk_and_finishes",
+        "two_processes_opening_one_new_named_semaphore_both_see_it_whole",
+        "a_thread_spawned_during_a_job_channel_install_is_covered",
+        "a_write_larger_than_the_dirty_budget_is_written_whole",
+        "a_steady_writer_does_not_starve_another_of_room",
+        "a_file_mapped_by_another_job_can_be_truncated",
+        "timer_slack_is_not_capped",
+        "a_launched_program_inherits_its_parents_limits",
+        "a_store_during_writeback_is_written_again",
+        "thousands_of_threads_come_and_go",
+        "two_threads_waiting_for_two_locks_each_get_their_own",
+        "a_stream_read_makes_progress_over_a_capped_cache_and_returns_an_interrupt",
+        "read_requests_are_bounded_by_quota_alone",
+        "memd_ends_only_a_marked_hog",
+        "fsd_lets_go_of_a_file_when_its_last_mapping_goes",
+        "fork_with_a_private_file_mapping",
+        "a_forked_child_and_its_parent_call_one_server_with_no_id_scheme",
+        "a_dirty_mapped_page_is_never_dropped",
+        "notices_run_off_the_call_tail",
+        "sleep_never_wakes_early",
+        "suspended_rises_only_when_the_thread_has_stopped",
+        "an_append_refused_by_the_budget_is_tried_again_and_lands_once",
+        "many_processes_and_the_calls_that_once_locked_every_space",
+        "a_busy_program_at_20_does_not_hold_up_a_page_in",
+        "a_two_gib_sparse_vmo_is_mapped_touched_and_given_back",
+        "a_thread_suspended_and_killed_in_a_call_ends",
+        "memfsd_listing_pages_and_a_slow_client_stalls_only_itself",
+        "devd_queues_random_reads_past_the_backend_and_skips_the_gone",
+        "the_frame_ledger_is_exact_while_processes_are_torn_down",
+        "a_touch_past_the_end_of_a_file_is_one_fault_everywhere",
+        "many_launcher_spawns_do_not_leak",
+        "a_launcher_started_program_may_fork_and_its_children_end_with_it",
+        "sh_reports_no_memory_when_it_cannot_watch_a_pipe",
+        "a_hart_offline_racing_a_pinned_creation_has_one_winner",
+        "a_decommit_under_a_dying_mapper_keeps_the_books",
+        "killing_fsd_fails_the_mapped_reader_with_a_pager_fault",
+        "fsd_trims_its_cache_on_low",
+        "a_disk_file_reads_the_same_through_read_and_a_mapping",
+        "shared_pi_owner_death",
+        "a_closed_pager_vmo_leaves_no_family_behind",
+        "fsd_cache_stays_within_its_limit",
+        "fsd_cache_is_bounded_by_its_job",
+        "a_cache_miss_does_not_stall_other_clients",
+        "waitpid_for_a_continue_waits_for_the_event",
+        "a_refused_job_channel_install_changes_nothing",
+        "a_killed_holder_frees_its_locks_and_the_waiter_is_granted",
+        "a_boot_image_file_is_streamed_without_a_copy",
+        "fork_in_a_threaded_process_is_refused",
+        "a_process_holds_twenty_thousand_handles",
+        "a_port_wakes_the_most_recent_waiter",
+        "a_cached_read_of_a_file_by_the_c_library_is_one_system_call",
+        "a_runaway_rt_thread_does_not_hang_the_system",
+        "launcher_gives_each_program_its_own_account_on_memfsd",
+        "a_cut_file_never_shows_old_blocks",
+        "a_cached_stream_read_is_measured_against_a_plain_copy",
+        "a_replacer_runs_at_the_priority_of_the_faulter_that_waits_for_it",
+        "a_read_only_open_cannot_write",
+        "rt_ring_carries_records_over_futex_and_port_doorbells",
+        "a_replace_held_off_by_an_unmap_waits_and_succeeds",
+        "an_interrupt_reaches_a_quiet_futex_sleeper_on_another_hart",
+        "consoled_drops_and_counts_what_a_spent_quota_refuses",
+        "a_protect_held_off_by_a_replace_waits_and_succeeds",
+        "a_thread_killed_before_it_ran_runs_no_user_code",
+        "an_unlinked_disk_file_keeps_its_data_for_the_holder_of_its_vmo",
+        "a_write_larger_than_one_grant_is_written_whole",
+        "a_kernel_copy_into_a_range_being_replaced_waits_for_the_replace",
+        "unrelated_families_do_not_contend",
+        "a_write_larger_than_one_grant_is_written_whole_when_the_server_gives_leave_in_part",
+    ];
     /// The names of the Kernel tests, one per line (comments start with `#`); the harness reads the same file.
     const KERNEL_TESTS: &str = include_str!("../../ktests.txt");
     let in_b = |n: &str| {
@@ -73889,10 +73979,15 @@ pub fn app_main() -> i32 {
         if !in_slice(name) {
             continue;
         }
-        if (shard == 1 && (in_b(name) || SHARD_C.contains(name) || SHARD_D.contains(name)))
+        if (shard == 1
+            && (in_b(name)
+                || SHARD_C.contains(name)
+                || SHARD_D.contains(name)
+                || SHARD_F.contains(name)))
             || (shard == 2 && !in_b(name) && *name != PREREQ_OF_B)
             || (shard == 7 && !SHARD_C.contains(name) && *name != PREREQ_OF_B)
             || (shard == 8 && !SHARD_D.contains(name) && *name != PREREQ_OF_B)
+            || (shard == 9 && !SHARD_F.contains(name) && *name != PREREQ_OF_B)
         {
             continue;
         }
