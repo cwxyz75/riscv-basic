@@ -161,7 +161,7 @@ fn looker(shared: Arc<Shared<KObj>>, table: HandleTable, ev: Handle) {
             }
         }
         let mut v = view(&shared, &timers, &mut ans);
-        hot::event_signal(&mut v, &table, ev, 0, 1 << (24 + round)).unwrap();
+        hot::object_signal(&mut v, &table, ev, 0, 1 << (24 + round)).unwrap();
         ans.clear();
     }
 }

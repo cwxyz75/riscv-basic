@@ -746,7 +746,7 @@ impl Notes {
     fn tell(&mut self) {
         let new = self.known() & !self.told;
         if self.event != 0 && new != 0 {
-            sys::event_signal(self.event, 0, new);
+            sys::object_signal(self.event, 0, new);
             self.told |= new;
         }
     }

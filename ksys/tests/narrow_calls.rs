@@ -85,7 +85,7 @@ fn handle_and_event_calls_run_with_no_memory_and_no_ledger() {
             .unwrap();
     }
     let set = signals::USER_MASK & (signals::USER_MASK >> 7);
-    b.obj(nr::EVENT_SIGNAL, [ev, 0, u64::from(set), 0, 0, 0])
+    b.obj(nr::OBJECT_SIGNAL, [ev, 0, u64::from(set), 0, 0, 0])
         .unwrap()
         .unwrap();
     let (s, _) = b

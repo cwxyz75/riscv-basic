@@ -2987,7 +2987,8 @@ pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
         // (IPK2: the same for a socket end, in pages)
         | nr::SOCKET_SET_CAPACITY
         | nr::EVENT_CREATE
-        | nr::EVENT_SIGNAL
+        | nr::OBJECT_SIGNAL
+        | nr::OBJECT_SIGNAL_PEER
         | nr::PORT_CREATE
         | nr::PORT_BIND
         | nr::PORT_UNBIND

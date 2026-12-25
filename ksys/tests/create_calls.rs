@@ -985,10 +985,10 @@ mod payer {
             ipc::signals_of_object(&self.us.shared.reg, self.behind(h).1).unwrap()
         }
 
-        /// `event_signal` on handle `h`.
+        /// `object_signal` on handle `h`.
         pub fn event_signal_on(&mut self, h: u64, clear: u32, set: u32) -> Result<(), Status> {
             let p = self.us.shared.procs.get(&1).unwrap();
-            ipc::event_signal(
+            ipc::object_signal(
                 &mut kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
                 &p.handles,
                 abi::Handle(h),
@@ -1516,7 +1516,8 @@ fn makes(call: &str) -> Option<Makes> {
         | "channel_reply"
         | "channel_call"
         | "channel_call_resume"
-        | "event_signal"
+        | "object_signal"
+        | "object_signal_peer"
         | "timer_set"
         | "timer_cancel"
         | "timer_take"
@@ -2234,7 +2235,7 @@ fn a_claim_that_lost_the_race_unmakes_its_object_and_changes_nothing() {
 }
 
 /// The argument that a maker's handle may carry WAIT (ST5): a VMO object **raises only NO_HOLDERS**, whatever its flags, so a handle with WAIT shows that one bit and nothing else; and no VMO handle
-/// can set a signal (`event_signal` is for events: WRONG_TYPE), so no one but the kernel changes it.
+/// can set a signal (`object_signal` is for events: WRONG_TYPE), so no one but the kernel changes it.
 #[test]
 fn a_vmo_object_raises_only_no_holders_and_no_handle_sets_a_signal() {
     use ipc::vmo_obj::{NO_HOLDERS, SERVER};
@@ -2255,7 +2256,7 @@ fn a_vmo_object_raises_only_no_holders_and_no_handle_sets_a_signal() {
             assert_eq!(
                 r.event_signal_on(h, clear, set),
                 Err(Status::WrongType),
-                "flags {flags:#x}: event_signal on a VMO handle"
+                "flags {flags:#x}: object_signal on a VMO handle"
             );
         }
     }

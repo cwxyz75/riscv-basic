@@ -14,7 +14,7 @@
 //! section from what the lists still hold (the section has already taken the waiter off).
 //!
 //! **A waiter that reads itself unlisted has its word (OLF5).** A waiter registered on an event looks at its record with no lock
-//! (`View::still_registered`, or `View::forget`) while a signaller sets the bit and clears it through `hot::event_signal`. A waiter that finds itself
+//! (`View::still_registered`, or `View::forget`) while a signaller sets the bit and clears it through `hot::object_signal`. A waiter that finds itself
 //! off the list, with or without the object's lock, then takes the matched word with none, and must get it. Under loom this checks the ordering (the
 //! unlink's release store, the look's acquire fence): negative controls `fault-latch-on-relaxed` and `fault-latch-no-fence`. Loom only: the question
 //! is one of orderings, and shuttle is sequentially consistent.
@@ -1691,6 +1691,132 @@ fn control_putback_per_entry() {
     control(put_back_order_model, ORDER_SEEDS, "a put-back out of order");
 }
 
+// --- a bit set to the peer before a close is seen no later than the close (IPK1, INVARIANTS K1-ORDER) ---
+
+/// The user bit the signaller sets.
+const USER_BIT: u32 = 1 << 24;
+
+/// A binder watches the reader end `r` for the user bit and PEER_CLOSED (a binding with `flags`: level or EDGE). A signaller sets the bit on `r` through the
+/// writer's end with `hot::object_signal_peer`, checks that the call's own effect is there when it returns (the bit is in the word and the binding is ready), and
+/// then closes the writer's end (`hot::close`). A poller takes what the port reports, twice. Whatever the schedule, no report carries PEER_CLOSED unless the bit
+/// was reported with it or before it: the close never comes alone. Negative control: `fault-signal-peer-unsettled`, the bits written in a take that settles nothing.
+fn signal_close_model(flags: u64) {
+    let Bw {
+        reg,
+        shared,
+        mut btable,
+        r,
+        port,
+        mut wtable,
+        w,
+        mut qtable,
+        ..
+    } = bind_world();
+    // (a second handle to the reader end, in the signaller's own table: it looks at the end's word without the poller's table)
+    let qr = full_run(&reg, |g| {
+        let d = btable.duplicate(g, r, Rights::SAME).unwrap();
+        let e = btable.remove_for_transfer(g, d).unwrap();
+        qtable.insert(g, e.obj, e.rights).unwrap()
+    });
+    // (the signaller's own watch, a level binding of the bit on a port of its own that nobody polls: ready exactly when the bit is in the word it was told)
+    let own_port = full_run(&reg, |g| {
+        let p = port_create(g, &mut qtable).unwrap();
+        port_bind_in(
+            g,
+            &qtable,
+            p,
+            qr,
+            u64::from(USER_BIT),
+            BIND_KEY,
+            &mut Jobs::new(),
+        )
+        .unwrap();
+        p
+    });
+    full_run(&reg, |g| {
+        port_bind_flags_in(
+            g,
+            &btable,
+            port,
+            r,
+            u64::from(USER_BIT | signals::PEER_CLOSED),
+            BIND_KEY,
+            flags,
+            &mut Jobs::new(),
+        )
+        .unwrap()
+    });
+    let (reg2, reg3) = (reg.clone(), reg.clone());
+    let sh = shared.clone();
+    let (seen, ()) = both(
+        move || {
+            let mut seen = 0u32;
+            for _ in 0..2 {
+                let items = full_run(&reg2, |g| {
+                    port_poll_many_in(g, &btable, port, &mut Jobs::new(), 4, false).unwrap()
+                });
+                for i in items {
+                    if let PortItem::Signal { observed, .. } = i {
+                        seen |= observed;
+                        assert!(
+                            seen & signals::PEER_CLOSED == 0 || seen & USER_BIT != 0,
+                            "the close was seen before the bit it followed: {observed:#x}"
+                        );
+                    }
+                }
+            }
+            seen
+        },
+        move || {
+            hot_run(&sh, |v, _| {
+                hot::object_signal_peer(v, &wtable, w, 0, USER_BIT).unwrap()
+            });
+            // (the call's own effect, with the close not yet made: its binding was told the bit)
+            let g = reg3.lock().unwrap();
+            assert!(
+                signals_of(&g, &qtable, own_port).unwrap() & signals::READABLE != 0,
+                "the bit is not in the word when the call returns"
+            );
+            drop(g);
+            hot_run(&sh, |v, _| {
+                let mut c = hot::Closed::default();
+                hot::close(v, &mut wtable, w, &mut c).unwrap();
+            });
+        },
+    );
+    let _ = (seen, shared);
+}
+
+#[test]
+fn a_bit_set_before_a_close_is_seen_no_later_than_the_close_level() {
+    explore(|| signal_close_model(0));
+}
+
+#[test]
+fn a_bit_set_before_a_close_is_seen_no_later_than_the_close_edge() {
+    explore(|| signal_close_model(port_flags::EDGE));
+}
+
+#[cfg(feature = "fault-signal-peer-unsettled")]
+#[test]
+fn control_signal_peer_unsettled_level() {
+    control(
+        || signal_close_model(0),
+        &[],
+        "the bit is not in the word when the call returns",
+    );
+}
+
+#[cfg(feature = "fault-signal-peer-unsettled")]
+#[test]
+fn control_signal_peer_unsettled_edge() {
+    control(
+        || signal_close_model(port_flags::EDGE),
+        &[],
+        "the bit is not in the word when the call returns",
+    );
+}
+
 // --- a waiter that reads itself unlisted has its word (OLF5) ---
 
 /// How the waiter looks at its record.
@@ -1743,7 +1869,7 @@ fn latch_model(look: Look, reached: Arc<Reached>) {
             ME.with(|m| m.set(1));
             for (clear, set) in [(0, BIT), (BIT, 0)] {
                 hot_run(&shared, |v, _| {
-                    hot::event_signal(v, &table, ev, clear, set).unwrap()
+                    hot::object_signal(v, &table, ev, clear, set).unwrap()
                 });
             }
         })

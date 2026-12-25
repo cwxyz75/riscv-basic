@@ -191,10 +191,10 @@ fn a_mutation_that_wakes_observers_and_lists_a_binding_allocates_nothing() {
             .unwrap();
     // one cycle first: the answer's room and the tables settle at their sizes
     register(&mut r, dup);
-    event_signal(&mut r.reg.cx(), &r.t, r.event, 0, MASK).unwrap();
+    object_signal(&mut r.reg.cx(), &r.t, r.event, 0, MASK).unwrap();
     let n = r.reg.cx().take_notify();
     r.reg.cx().recycle_notify(n);
-    event_signal(&mut r.reg.cx(), &r.t, r.event, MASK, 0).unwrap();
+    object_signal(&mut r.reg.cx(), &r.t, r.event, MASK, 0).unwrap();
     // (poll the binding off the port's list and clear the answer, as the first cycle left them)
     let _ = port_poll(&mut r.reg.cx(), &r.t, r.port);
     let n = r.reg.cx().take_notify();
@@ -204,7 +204,7 @@ fn a_mutation_that_wakes_observers_and_lists_a_binding_allocates_nothing() {
     }
     register(&mut r, dup);
     // the signal wakes both event waiters and lists the binding, which wakes the port's poller and its plain waiter
-    let (res, a) = count(|| event_signal(&mut r.reg.cx(), &r.t, r.event, 0, MASK));
+    let (res, a) = count(|| object_signal(&mut r.reg.cx(), &r.t, r.event, 0, MASK));
     res.unwrap();
     assert_eq!(a, 0, "a signal that wakes four waiters allocated {a} times");
     let (n, a) = count(|| r.reg.cx().take_notify());
@@ -325,7 +325,7 @@ fn a_section_that_starts_while_an_answer_is_out_loses_nothing() {
         r.t.duplicate(&mut r.reg.cx(), r.event, Rights::SAME)
             .unwrap();
     register(&mut r, dup);
-    event_signal(&mut r.reg.cx(), &r.t, r.event, 0, MASK).unwrap();
+    object_signal(&mut r.reg.cx(), &r.t, r.event, 0, MASK).unwrap();
     // the first answer is out (its wakes not yet made); another section changes things and takes its own
     let first = r.reg.cx().take_notify();
     reply(&mut r).unwrap();
@@ -345,7 +345,7 @@ fn more_answers_out_than_eight_lose_nothing_and_a_second_reply_stays_counted() {
     for _ in 0..12 {
         out.push(r.reg.cx().take_notify());
     }
-    event_signal(&mut r.reg.cx(), &r.t, r.event, 0, MASK).unwrap();
+    object_signal(&mut r.reg.cx(), &r.t, r.event, 0, MASK).unwrap();
     assert_eq!(r.reg.cx().obs_lost(), 0);
     for n in out {
         r.reg.cx().recycle_notify(n);
@@ -353,7 +353,7 @@ fn more_answers_out_than_eight_lose_nothing_and_a_second_reply_stays_counted() {
     let n = r.reg.cx().take_notify();
     r.reg.cx().recycle_notify(n);
     // (the signal goes down again: a registration whose predicate already holds is not made, OSP4 review finding 4)
-    event_signal(&mut r.reg.cx(), &r.t, r.event, MASK, 0).unwrap();
+    object_signal(&mut r.reg.cx(), &r.t, r.event, MASK, 0).unwrap();
     let n = r.reg.cx().take_notify();
     r.reg.cx().recycle_notify(n);
     // a reply is staged in the call's record, and a second to the same call is refused (CALLER_GONE): the record holds one

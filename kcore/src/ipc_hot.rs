@@ -1,11 +1,11 @@
 //! The hot calls with no `&mut Registry` (OSP4 part 3; SCHED-SMP-SPEC amendment of 2026-12-04 (b)): `channel_write`, `channel_call`'s request and
-//! its wait, `channel_read` (and by transaction id), the socket calls, `event_signal`, `port_queue`, `port_wait`'s poll and the registration of a
+//! its wait, `channel_read` (and by transaction id), the socket calls, `object_signal`, `port_queue`, `port_wait`'s poll and the registration of a
 //! wait, each over a [`View`]: the slot cells (each slot under its own lock, `OBJ`; a port's queue under `PORTQ`), the registry's shared part, and an
 //! answer of the caller's ([`crate::observe::Answer`], fitted before any lock). The caller holds its handle table (`HT`) and passes the ledger
 //! (`JobsAt`, reached a charge at a time, after `OBJ`; no lock since LGS3).
 //!
 //! **One implementation.** The `&mut Kobjs` entry points of `kcore::ipc` run the same code over the registry's own view (`Registry::view`): a write
-//! (`channel_write_from` → `enqueue_staged`), `event_signal`, `socket_write_in`, `socket_shutdown`, `socket_commit`, `port_queue_in`, the reads
+//! (`channel_write_from` → `enqueue_staged`), `object_signal`, `socket_write_in`, `socket_shutdown`, `socket_commit`, `port_queue_in`, the reads
 //! (`channel_read_in` / `channel_read_txid_in`, and the full path's held read: `channel_take`, `channel_abort`, `channel_finish_with` over
 //! [`HeldRead`]) and the polls (`port_poll_with`, `port_poll_many_in`, over [`port_poll`]). The registry's view may allocate under a lock (it is the
 //! full path, on the full path) and applies the credits first (`settle`, and a port's dead bindings are pruned before its poll), so it never needs the
@@ -1531,15 +1531,26 @@ fn read_move_commit(
     }
 }
 
-/// `event_signal(ev, clear, set)` (`ipc::event_signal`'s code over the view).
-pub fn event_signal(
+/// `object_signal(h, clear, set)` (`ipc::object_signal`'s code over the view): an event's bits, or the caller's own channel end's or socket end's.
+pub fn object_signal(
     v: &mut View<'_, KObj>,
     table: &dyn Lookup,
-    ev: Handle,
+    h: Handle,
     clear: u32,
     set: u32,
 ) -> Result<(), HotError> {
-    Ok(event_signal_in(v, table, ev, clear, set)?)
+    Ok(object_signal_in(v, table, h, clear, set)?)
+}
+
+/// `object_signal_peer(h, clear, set)` (`ipc::object_signal_peer`'s code over the view): no allocation, no lock beyond the pair's.
+pub fn object_signal_peer(
+    v: &mut View<'_, KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+    clear: u32,
+    set: u32,
+) -> Result<(), HotError> {
+    Ok(object_signal_peer_in(v, table, h, clear, set)?)
 }
 
 /// The thread object's SUSPENDED word raised or lowered, its observers told (`ipc::thread_set_suspended`'s code over the view).

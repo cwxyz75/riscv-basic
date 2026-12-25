@@ -168,7 +168,7 @@ fn apply(w: &mut World, op: &Op) -> String {
         Op::Signal(t, h, clear, set) => {
             format!(
                 "{:?}",
-                event_signal(&mut reg.cx(), &tables[*t], *h, *clear, *set)
+                object_signal(&mut reg.cx(), &tables[*t], *h, *clear, *set)
             )
         }
         Op::Shutdown(t, h) => format!("{:?}", socket_shutdown(&mut reg.cx(), &tables[*t], *h)),
@@ -807,8 +807,8 @@ fn a_matched_waiter_keeps_the_word_it_was_matched_with() {
             .obs_register(tid, obj, ObsKind::Mask(m), v)
             .unwrap());
     }
-    event_signal(&mut reg.cx(), t, h2, 0, B).unwrap();
-    event_signal(&mut reg.cx(), t, h2, B, 0).unwrap();
+    object_signal(&mut reg.cx(), t, h2, 0, B).unwrap();
+    object_signal(&mut reg.cx(), t, h2, B, 0).unwrap();
     assert_eq!(word(reg, a), Some(B));
     assert_eq!(word(reg, b), Some(B));
     assert_eq!(word(reg, c), None);
@@ -835,20 +835,20 @@ fn a_matched_waiter_keeps_the_word_it_was_matched_with() {
     let v = via(t, h3);
     assert!(reg.cx().obs_register(1, obj, ObsKind::Mask(B), v).unwrap());
     t.close(&mut reg.cx(), h3).unwrap();
-    event_signal(&mut reg.cx(), t, h2, 0, B).unwrap();
+    object_signal(&mut reg.cx(), t, h2, 0, B).unwrap();
     assert_eq!(word(reg, a), None);
     assert_eq!(
         word(reg, b),
         Some(B),
         "the one still registered was matched"
     );
-    event_signal(&mut reg.cx(), t, h2, B, 0).unwrap();
+    object_signal(&mut reg.cx(), t, h2, B, 0).unwrap();
 
     // the waiter first (a deadline, a kill, an interrupt: it unlinks itself): no word
     let v = via(t, h2);
     assert!(reg.cx().obs_register(1, obj, ObsKind::Mask(B), v).unwrap());
     assert!(reg.cx().obs_forget_rec(a));
-    event_signal(&mut reg.cx(), t, h2, 0, B).unwrap();
+    object_signal(&mut reg.cx(), t, h2, 0, B).unwrap();
     assert_eq!(word(reg, a), None);
 
     // a port's `object_wait` (its list is under `PORTQ`) is a mask wait like any other
@@ -1038,7 +1038,7 @@ fn run_edge(seed: u64, cov: &mut Cov) {
                 let h = events[rng.below(events.len() as u64) as usize];
                 let bit = 1u32 << (24 + rng.below(2));
                 let (clear, set) = if rng.chance(40) { (bit, 0) } else { (0, bit) };
-                if event_signal(&mut w.reg.cx(), &w.tables[t], h, clear, set).is_ok() && set != 0 {
+                if object_signal(&mut w.reg.cx(), &w.tables[t], h, clear, set).is_ok() && set != 0 {
                     // (the bit is written to 1 whether or not it was)
                     explicit.push((w.tables[t].get(h).unwrap().obj, set));
                 }

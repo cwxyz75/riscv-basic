@@ -1,7 +1,7 @@
 //! The observer protocol under the concurrency checkers (W-SPEC amendment of 2026-12-04, items 2 and 5; INVARIANTS PK1 per object): a **register**
 //! against a **mutate** against a **close**, with no lost wake.
 //!
-//! The real `kcore` registry (observers, stored words, `event_signal`, `HandleTable::close`) sits under one mutex, the object lock, and the real
+//! The real `kcore` registry (observers, stored words, `object_signal`, `HandleTable::close`) sits under one mutex, the object lock, and the real
 //! `Park` word with a run-queue lock and a condition variable stands for the scheduler, as in `park_concurrency`. Two waiters: waiter 0 waits for
 //! a bit of an event through one handle, and ends when the bit is set; waiter 1 waits for another bit that nobody sets, through a second handle to
 //! the same event, and ends only when that handle is removed (a close wakes the observers registered through it and no others). A mutator sets the
@@ -18,7 +18,7 @@
 use abi::rights::Rights;
 use abi::Handle;
 use kcore::handle::HandleTable;
-use kcore::ipc::{event_create, event_signal, Kobjs};
+use kcore::ipc::{event_create, object_signal, Kobjs};
 use kcore::object::ObjId;
 use kcore::observe::{Notify, ObsKind, Via};
 use kcore::park::Park;
@@ -199,7 +199,7 @@ fn mutator(w: Arc<World>) {
         {
             let mut g = w.objs.lock().unwrap();
             let Objects { reg, table, h, .. } = &mut *g;
-            event_signal(&mut reg.cx(), table, h[0], 0, BIT_SET).unwrap();
+            object_signal(&mut reg.cx(), table, h[0], 0, BIT_SET).unwrap();
             // (the answer is dropped with the section)
             let n = answer(&mut g);
             g.reg.cx().recycle_notify(n);
@@ -221,7 +221,7 @@ fn mutator(w: Arc<World>) {
         let n = {
             let mut g = w.objs.lock().unwrap();
             let Objects { reg, table, h, .. } = &mut *g;
-            event_signal(&mut reg.cx(), table, h[0], 0, BIT_SET).unwrap();
+            object_signal(&mut reg.cx(), table, h[0], 0, BIT_SET).unwrap();
             answer(&mut g)
         };
         act(&w, n);

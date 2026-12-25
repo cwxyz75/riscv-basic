@@ -13,7 +13,8 @@ sys_clock_get
 sys_debug_stat
 sys_debug_write
 sys_event_create
-sys_event_signal
+sys_object_signal
+sys_object_signal_peer
 sys_exception_resume
 sys_futex_lock_pi
 sys_futex_requeue

@@ -431,7 +431,7 @@ impl Drv {
             self.kick(0);
         }
         if published && must_signal(&self.shm, ctl::NET_WAITING) {
-            let _ = sys::event_signal(self.ev_stack, 0, 1 << 24);
+            let _ = sys::object_signal(self.ev_stack, 0, 1 << 24);
             self.shm.count(stat::DOORBELLS_SENT);
         } else if published {
             self.shm.count(stat::DOORBELLS_SUPPRESSED);
@@ -477,7 +477,7 @@ impl Drv {
         match r.status() {
             Some(Sys::Ok) => match r.a1 as u64 {
                 1 => {
-                    let _ = sys::event_signal(self.ev_me, 1 << 24 | 1 << 25, 0);
+                    let _ = sys::object_signal(self.ev_me, 1 << 24 | 1 << 25, 0);
                 }
                 // a vector fired: acknowledge it (an MSI-X vector needs nothing quietened on the device); the work loop reads the
                 // used rings next. The configuration change asks for nothing: the link is reported up from the start.

@@ -459,7 +459,7 @@ pub fn net_driver_attaches_and_exchanges_a_frame() -> Outcome {
                 .is_ok(),
             "publish the frame"
         );
-        sys::event_signal(n.to_driver, 0, 1 << 24);
+        sys::object_signal(n.to_driver, 0, 1 << 24);
         // the answer: wait for an rx_used entry holding an ARP reply from the gateway
         let until = sys::clock_get() + 3000;
         let mut got: Option<Vec<u8>> = None;
@@ -511,7 +511,7 @@ pub fn net_driver_attaches_and_exchanges_a_frame() -> Outcome {
                 stack_rx
                     .mv(e.slot, Slot::StackHas, Slot::DeviceHas)
                     .map_err(|_| msg_at(line!()))?;
-                sys::event_signal(n.to_driver, 0, 1 << 24);
+                sys::object_signal(n.to_driver, 0, 1 << 24);
             } else {
                 sys::thread_yield();
             }

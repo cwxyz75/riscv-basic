@@ -350,6 +350,8 @@ pub mod rights {
         /// Set the object's display name (`object_set_name`, OF6): a generic right, so one rule serves the seven kinds that have a name (process, thread, VMO,
         /// job, channel, port, timer). **A name is for display only (NM1)**: holding this right changes what a dump or `ps` shows and nothing else.
         pub const SET_NAME: Rights = Rights(1 << 10);
+        /// Set and clear the user bits of the **other end** of a channel or socket (`object_signal_peer`, IPK1, OD397): the right to ring the peer's doorbell. A generic right: the two kinds that have a peer carry it by default.
+        pub const SIGNAL_PEER: Rights = Rights(1 << 11);
         /// Every assigned right bit: the generic range and the per-kind range (not `SAME`). What a particular kind may hold is `valid_for`.
         pub const ALL: Rights = Rights(GENERIC_MASK | KIND_MASK);
         /// Not a right: "the same rights as the source", for duplicate and replace.
@@ -361,6 +363,7 @@ pub mod rights {
                 | Self::READ.0
                 | Self::WRITE.0
                 | Self::SIGNAL.0
+                | Self::SIGNAL_PEER.0
                 | Self::WAIT.0
                 | Self::INSPECT.0
                 | Self::SET_NAME.0,
@@ -408,8 +411,15 @@ pub mod rights {
                 | ProcessRights::EXCEPTION.bits()
                 | ProcessRights::CLONE_FROM.bits(),
         );
+        /// A socket end: SIGNAL (its own user bits, `object_signal`: a reader lowers its own doorbell) and SIGNAL_PEER (the other end's, `object_signal_peer`) since ABI 40.0 (IPK1).
         pub const SOCKET: Rights = Rights(
-            Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::READ.0 | Self::WRITE.0 | Self::WAIT.0,
+            Self::DUPLICATE.0
+                | Self::TRANSFER.0
+                | Self::READ.0
+                | Self::WRITE.0
+                | Self::SIGNAL.0
+                | Self::SIGNAL_PEER.0
+                | Self::WAIT.0,
         );
         /// A port: bind and unbind (MANAGE), wait (WAIT), and **queue a user packet (WRITE, OF3)**: the right to queue is the right to spend the port's job's
         /// queued-data quota, so a duplicate given to a sender carries WRITE only when that is meant.
@@ -1289,7 +1299,7 @@ pub mod signals {
     /// PRIVATE child or read request made from a File of the VMO is alive, and so up from the claim (`pager_create_vmo`, which claims at creation, or `vmo_create_maker`, STR15)
     /// until `file_create` makes the first File. Signal bits are per object kind: this one is a VMO object's.
     pub const NO_HOLDERS: u32 = 1 << 13;
-    /// User signals: bits 24 to 31, changed only by `event_signal`.
+    /// User signals: bits 24 to 31, changed only by `object_signal` (an object's own) and `object_signal_peer` (the other end's of a channel or socket).
     pub const USER_MASK: u32 = 0xff00_0000;
     /// Every signal a wait or a port binding may name.
     pub const WAITABLE: u32 = READABLE
@@ -1664,8 +1674,12 @@ pub mod syscall {
         /// (its request fields are not read).
         CHANNEL_CALL_RESUME = 27,
         EVENT_CREATE = 30,
-        EVENT_SIGNAL = 31,
+        /// `object_signal(handle, clear, set)` (IPK1, OD397, ABI 40.0; `event_signal` until then): clear then set user bits (24 to 31) of an event, or of the caller's **own** channel end or socket end. Needs SIGNAL. A set is an edge even when the bit was up.
+        OBJECT_SIGNAL = 31,
         OBJECT_SIGNALS = 32,
+        /// `object_signal_peer(handle, clear, set)` (IPK1, OD397, ABI 40.0): clear then set user bits (24 to 31) of the **other end** of a channel or socket. Needs SIGNAL_PEER. PEER_CLOSED with no peer; NOT_SUPPORTED when the other end is the kernel's.
+        /// A bit set before the caller closes its end (or shuts the socket down) is seen no later than PEER_CLOSED (WRITE_CLOSED): INVARIANTS K1-ORDER.
+        OBJECT_SIGNAL_PEER = 19,
         OBJECT_WAIT = 33,
         /// `object_get_info(handle, topic, buffer, size) -> (actual, avail)` (AC5): the one introspection call (`info`).
         OBJECT_GET_INFO = 34,

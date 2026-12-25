@@ -1,5 +1,5 @@
 //! The hot calls with **no `OBJ0`** (OSP4 part 3; SCHED-SMP-SPEC amendment of 2026-12-04 (b)): `channel_write`, `channel_read`, `channel_read_txid`,
-//! `channel_call`, `socket_write`, `socket_read`, `socket_shutdown`, `event_signal`, `port_queue`, `port_wait` (`port_wait_many`) and `object_wait`,
+//! `channel_call`, `socket_write`, `socket_read`, `socket_shutdown`, `object_signal`, `port_queue`, `port_wait` (`port_wait_many`) and `object_wait`,
 //! and since OSP5 item 5 object creation and the last close: `channel_create`, `event_create`, `port_create`, `timer_create`, `vmo_create` (the
 //! object; its store is made before, in its own section under the memory locks) and `handle_close` (`create_hot`, `close_hot`), reached from the trap handler's quiet path (`arch::trap::lock_free_syscall`) as `futex_wait` is. Each runs `kcore::ipc::hot` over a view of the
 //! registry's shared part (`View`: the slot cells, each slot under its own lock) with an answer of this call's own, and the caller's handle table
@@ -98,7 +98,8 @@ pub fn is_hot(n: usize) -> bool {
             | nr::SOCKET_WRITE
             | nr::SOCKET_READ
             | nr::SOCKET_SHUTDOWN
-            | nr::EVENT_SIGNAL
+            | nr::OBJECT_SIGNAL
+            | nr::OBJECT_SIGNAL_PEER
             | nr::PORT_QUEUE
             | nr::PORT_WAIT_MANY
             | nr::OBJECT_WAIT
@@ -350,8 +351,12 @@ fn run(cx: &mut Ctx, ans: &mut Answer, n: usize, a: [u64; 6]) -> Out {
         nr::SOCKET_SHUTDOWN => simple_hot(cx, ans, |v, t| {
             hot::socket_shutdown(v, t, Handle(a[0])).map(|()| (None, None))
         }),
-        nr::EVENT_SIGNAL => simple_hot(cx, ans, |v, t| {
-            hot::event_signal(v, t, Handle(a[0]), a[1] as u32, a[2] as u32).map(|()| (None, None))
+        nr::OBJECT_SIGNAL => simple_hot(cx, ans, |v, t| {
+            hot::object_signal(v, t, Handle(a[0]), a[1] as u32, a[2] as u32).map(|()| (None, None))
+        }),
+        nr::OBJECT_SIGNAL_PEER => simple_hot(cx, ans, |v, t| {
+            hot::object_signal_peer(v, t, Handle(a[0]), a[1] as u32, a[2] as u32)
+                .map(|()| (None, None))
         }),
         nr::PORT_QUEUE => port_queue_hot(cx, ans, a),
         nr::PORT_WAIT_MANY => port_wait_hot(cx, ans, a),
@@ -553,7 +558,7 @@ fn full_tail(frame: &mut crate::trap::TrapFrame) {
     });
 }
 
-/// A call over the view and the caller's table read with no lock (`Lookup`), in one pin: `event_signal`, `socket_shutdown`.
+/// A call over the view and the caller's table read with no lock (`Lookup`), in one pin: `object_signal`, `socket_shutdown`.
 #[inline(never)]
 fn simple_hot(
     cx: &mut Ctx,
