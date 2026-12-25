@@ -325,9 +325,15 @@ fn event_basics() {
         Err(Status::InvalidArgs)
     );
     let (a, _b) = channel_create(&mut reg.cx(), &mut t).unwrap();
+    // (IPK1: a channel end has user bits of its own, set with `object_signal` and read back with its other signals)
+    assert_eq!(object_signal(&mut reg.cx(), &t, a, 0, 1 << 24), Ok(()));
     assert_eq!(
-        object_signal(&mut reg.cx(), &t, a, 0, 1 << 24),
-        Err(Status::WrongType)
+        signals_of(&reg.reg, &t, a),
+        Ok(signals::WRITABLE | (1 << 24))
+    );
+    assert_eq!(
+        object_signal(&mut reg.cx(), &t, a, 0, 1),
+        Err(Status::InvalidArgs)
     );
     assert_eq!(
         object_signal(&mut reg.cx(), &t, Handle(0), 0, 0),
@@ -436,6 +442,8 @@ impl MMsg {
 struct MObj {
     is_event: bool,
     signals: u32,
+    /// A channel end's user bits (`object_signal`).
+    user: u32,
     peer: Option<Obj>,
     queue: VecDeque<MMsg>,
     /// The capacity of this end's inbound queue (`channel_set_capacity`).
@@ -450,6 +458,7 @@ impl MObj {
         MObj {
             is_event: false,
             signals: 0,
+            user: 0,
             peer,
             queue: VecDeque::new(),
             capacity: CHANNEL_CAPACITY_DEFAULT,
@@ -615,6 +624,7 @@ fn random_channels_agree_with_the_model() {
                         m.objs.push(MObj {
                             is_event: true,
                             signals: 0,
+                            user: 0,
                             peer: None,
                             queue: VecDeque::new(),
                             capacity: CHANNEL_CAPACITY_DEFAULT,
@@ -638,15 +648,17 @@ fn random_channels_agree_with_the_model() {
                     );
                     let result = object_signal(&mut reg, &tables[p], h, clear, set);
                     let &(o, r) = &m.tables[p][&h];
-                    if !m.objs[o].is_event {
-                        assert_eq!(result, Err(Status::WrongType), "{ctx}");
-                    } else if !r.contains(Rights::SIGNAL) {
+                    if !r.contains(Rights::SIGNAL) {
                         assert_eq!(result, Err(Status::AccessDenied), "{ctx}");
                     } else if (clear | set) & !abi::signals::USER_MASK != 0 {
                         assert_eq!(result, Err(Status::InvalidArgs), "{ctx}");
                     } else {
                         assert_eq!(result, Ok(()), "{ctx}");
-                        m.objs[o].signals = (m.objs[o].signals & !clear) | set;
+                        if m.objs[o].is_event {
+                            m.objs[o].signals = (m.objs[o].signals & !clear) | set;
+                        } else {
+                            m.objs[o].user = (m.objs[o].user & !clear) | set;
+                        }
                     }
                 }
                 4..=6 if !handles.is_empty() => {
@@ -916,17 +928,19 @@ fn random_channels_agree_with_the_model() {
                     let want = if m.objs[o].is_event {
                         m.objs[o].signals
                     } else {
-                        (if !m.objs[o].queue.is_empty() {
-                            signals::READABLE
-                        } else {
-                            0
-                        }) | if m.objs[o].peer_closed {
-                            signals::PEER_CLOSED
-                        } else if m.objs[o].peer.is_some_and(|p| m.objs[p].room_for_largest()) {
-                            signals::WRITABLE
-                        } else {
-                            0
-                        }
+                        m.objs[o].user
+                            | (if !m.objs[o].queue.is_empty() {
+                                signals::READABLE
+                            } else {
+                                0
+                            })
+                            | if m.objs[o].peer_closed {
+                                signals::PEER_CLOSED
+                            } else if m.objs[o].peer.is_some_and(|p| m.objs[p].room_for_largest()) {
+                                signals::WRITABLE
+                            } else {
+                                0
+                            }
                     };
                     assert_eq!(
                         signals_of(&reg, &tables[t], h),

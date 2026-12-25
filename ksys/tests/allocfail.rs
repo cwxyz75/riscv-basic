@@ -2307,3 +2307,46 @@ fn ichild(name: &str, n: usize, persist: bool) {
     audit(&mut h.w).unwrap_or_else(|e| panic!("scenario {name}, failing allocation {n}: {e}"));
     failalloc::report_count();
 }
+
+/// OD440 (IPK2): a write of up to `PIPE_BUF` bytes to an empty socket is taken with the heap out altogether (the bytes copied from user memory straight into the end's
+/// reserve page), through the full path, and what it queued reads back whole once the heap is back.
+#[test]
+fn a_write_to_an_empty_socket_is_taken_with_the_heap_out() {
+    for len in [1usize, 6, 300, 4096] {
+        let mut w = world();
+        let (x, y) = w.pair(nr::SOCKET_CREATE);
+        let bytes: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        w.poke(BASE, &bytes);
+        failalloc::set_persist(true);
+        start(1);
+        arm();
+        let r = dispatch(&mut w, nr::SOCKET_WRITE, [x, BASE, len as u64, 0, 0, 0]);
+        disarm();
+        failalloc::set_persist(false);
+        assert_eq!(
+            r.map(|(n, _)| n),
+            Ok(Some(len as u64)),
+            "a write of {len} bytes with the heap out"
+        );
+        let got = w.ok(nr::SOCKET_READ, [y, BASE + 0x400, 8192, 0, 0, 0]);
+        assert_eq!(got.0, Some(len as u64), "the read");
+        assert_eq!(w.peek(BASE + 0x400, len), bytes, "the bytes");
+    }
+}
+
+/// The same with a bad pointer: the reserve the copy claimed goes back, so the next write (a good one, the heap still out) is taken.
+#[test]
+fn a_failed_copy_with_the_heap_out_gives_the_reserve_back() {
+    let mut w = world();
+    let (x, _y) = w.pair(nr::SOCKET_CREATE);
+    w.poke(BASE, b"hello");
+    failalloc::set_persist(true);
+    start(1);
+    arm();
+    let bad = dispatch(&mut w, nr::SOCKET_WRITE, [x, 0x10, 5, 0, 0, 0]);
+    let good = dispatch(&mut w, nr::SOCKET_WRITE, [x, BASE, 5, 0, 0, 0]);
+    disarm();
+    failalloc::set_persist(false);
+    assert!(bad.is_err(), "a bad pointer: {bad:?}");
+    assert_eq!(good.map(|(n, _)| n), Ok(Some(5)), "the reserve came back");
+}

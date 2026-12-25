@@ -174,6 +174,23 @@ impl Stage {
         }
     }
 
+    /// The first page's block, to fill (a stage of one page: a claimed reserve's).
+    pub fn head_block_mut(&mut self) -> Option<&mut Vec<u8>> {
+        self.head.as_mut().map(Page::block_mut)
+    }
+
+    /// The first page emptied, to be filled.
+    pub fn reset_head(&mut self) {
+        if let Some(p) = self.head.as_mut() {
+            p.reset_for_fill();
+        }
+    }
+
+    /// The first page, taken back (a claimed reserve that was not used).
+    pub fn take_head(&mut self) -> Option<Page> {
+        self.head.take()
+    }
+
     /// The pages held.
     pub fn len(&self) -> usize {
         usize::from(self.head.is_some()).saturating_add(self.rest.len())
