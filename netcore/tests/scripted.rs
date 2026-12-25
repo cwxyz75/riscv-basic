@@ -922,6 +922,61 @@ fn a_datagram_to_a_closed_local_port_is_refused_at_once() {
 }
 
 #[test]
+fn the_loopback_refusal_is_not_limited_and_the_frames_are_limited_in_all() {
+    // a client retrying against a dead local server is refused every time
+    let mut c = up();
+    let (ep, _) = c.open_udp(0, None, false).unwrap();
+    c.connect_udp(ep, Some(([127, 0, 0, 1], 9))).unwrap();
+    for i in 0..40u32 {
+        c.send_udp(ep, [127, 0, 0, 1], 9, b"x", i, 0).unwrap();
+        let ev = c.poll(0);
+        assert!(ev.contains(&Event::UdpError { ep }), "refusal {i}");
+        assert!(c.take_udp_error(ep));
+    }
+    assert_eq!(c.counters().icmp_unreachable_rate_limited, 0);
+    // frames to the wire: many sources, each within its own burst, are limited in all (no reflector)
+    let mut c = up();
+    for i in 0..5000u32 {
+        let src = [10, 1 + (i >> 8) as u8, i as u8, 7];
+        c.ingress(&udp_frame(src, MY_IP, 4000, 9, b"x"), 0);
+    }
+    let mut frames = 0;
+    while !drain(&mut c, 0).is_empty() {
+        frames += 1;
+        assert!(frames < 5000);
+    }
+    assert!(
+        c.counters().icmp_unreachable_sent <= u64::from(UNREACHABLES_PER_SEC),
+        "{} sent",
+        c.counters().icmp_unreachable_sent
+    );
+    assert!(c.counters().icmp_unreachable_rate_limited >= 4000);
+}
+
+#[test]
+fn a_wire_packet_from_the_loopback_is_dropped_as_a_martian() {
+    let mut c = up();
+    let (ep, _) = c.open_udp(7777, None, false).unwrap();
+    c.connect_udp(ep, Some(([127, 0, 0, 1], 4000))).unwrap();
+    let ev = c.ingress(&udp_frame([127, 0, 0, 1], MY_IP, 4000, 7777, b"spoof"), 0);
+    assert!(ev.is_empty());
+    assert_eq!(c.counters().rx_martian, 1);
+}
+
+#[test]
+fn a_send_to_the_loopback_keeps_the_address_the_socket_is_bound_to() {
+    let mut c = up();
+    let (a, _) = c.open_udp(0, Some(MY_IP), false).unwrap();
+    let (b, bp) = c.open_udp(0, None, false).unwrap();
+    c.send_udp(a, [127, 0, 0, 1], bp, b"x", 1, 0).unwrap();
+    let ev = c.poll(0);
+    assert!(
+        matches!(&ev[..], [Event::Deliver { ep, src, .. }] if *ep == b && *src == MY_IP),
+        "{ev:?}"
+    );
+}
+
+#[test]
 fn a_padded_frame_delivers_only_what_the_ip_length_says() {
     let mut c = up();
     let (ep, _) = c.open_udp(7777, None, false).unwrap();

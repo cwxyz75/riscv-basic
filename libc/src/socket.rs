@@ -748,7 +748,7 @@ pub fn sock_recv_flags(
     if sock.shut_rd.load(Ordering::Relaxed) {
         return 0;
     }
-    let (ep, peer, ms) = SockObj::half(&sock.rx);
+    let (ep, _, ms) = SockObj::half(&sock.rx);
     let nonblock = sock.nonblocking() || flags.dontwait;
     let deadline = deadline_of(ms);
     match ep.as_deref() {
@@ -773,11 +773,9 @@ pub fn sock_recv_flags(
         }
         // (the stack filters a connected socket's datagrams: whatever arrives is for this socket)
         Some(Ep::Udp(u)) => loop {
-            // a connected socket whose peer sent a port unreachable fails the call with `ECONNREFUSED` before it reads (Linux's `sk_err`, taken first)
-            if peer.is_some() {
-                if let Err(e) = udp_take_error(u) {
-                    return failn(e);
-                }
+            // a socket whose peer sent a port unreachable (a pending error stays through a disconnect, as Linux's `sk_err` does) fails the call with `ECONNREFUSED` before it reads (Linux's `sk_err`, taken first)
+            if let Err(e) = udp_take_error(u) {
+                return failn(e);
             }
             match u.try_recv_into(buf, flags.peek) {
                 Ok(d) => {
@@ -882,11 +880,9 @@ pub fn sock_send(sock: &SockRef, data: &[u8], dontwait: bool, to: Option<([u8; 4
             done as isize
         }
         Some(Ep::Udp(u)) => {
-            // a connected socket whose peer sent a port unreachable fails the next call with `ECONNREFUSED`, and the datagram is not sent
-            if peer.is_some() {
-                if let Err(e) = udp_take_error(u) {
-                    return failn(e);
-                }
+            // a socket whose peer sent a port unreachable (a pending error stays through a disconnect, as Linux's `sk_err` does) fails the next call with `ECONNREFUSED`, and the datagram is not sent
+            if let Err(e) = udp_take_error(u) {
+                return failn(e);
             }
             let Some((a, p)) = to.or(peer) else {
                 return failn(EDESTADDRREQ);

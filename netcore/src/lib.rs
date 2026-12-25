@@ -48,6 +48,8 @@ pub const PENDING_OVERHEAD: usize = (core::mem::size_of::<Pending>()
 .next_multiple_of(64);
 pub const ARP_RETRY: [Instant; 3] = [SEC, SEC, SEC];
 pub const ECHO_REPLIES_PER_SEC: u32 = 100;
+/// Port unreachables sent as frames in a second, to all peers together (Linux's `icmp_msgs_per_sec`).
+pub const UNREACHABLES_PER_SEC: u32 = 1000;
 /// The source address of a datagram sent to the loopback network (127.0.0.0/8).
 pub const LOOPBACK: Ip = [127, 0, 0, 1];
 /// Port unreachables to one peer: a burst of six, then one a second (Linux's `icmp_ratelimit` per peer, NET-SPEC 6.5 as amended on 2026-12-20).
@@ -291,6 +293,8 @@ pub struct Core {
     ip_id: u16,
     outq: VecDeque<Vec<u8>>,
     echo_bucket: Bucket,
+    /// All the port unreachables sent as frames, whoever the peer.
+    unreach_bucket: Bucket,
     /// The port-unreachable allowance of each peer, and the same by when each was last used (the front is the one to forget).
     peer_limits: BTreeMap<Ip, PeerLimit>,
     peer_order: BTreeSet<(Instant, Ip)>,
@@ -325,6 +329,7 @@ impl Core {
             ip_id: 1,
             outq: VecDeque::new(),
             echo_bucket: Bucket::new(ECHO_REPLIES_PER_SEC),
+            unreach_bucket: Bucket::new(UNREACHABLES_PER_SEC),
             peer_limits: BTreeMap::new(),
             peer_order: BTreeSet::new(),
             udp_visits: 0,
@@ -764,8 +769,8 @@ impl Core {
         cookie: u32,
         now: Instant,
     ) -> Result<(), SendError> {
-        let (port, privileged) = match self.endpoint(ep).map(|e| (e.kind, e.privileged)) {
-            Some((Kind::Udp { port, .. }, p)) => (port, p),
+        let (port, bound, privileged) = match self.endpoint(ep).map(|e| (e.kind, e.privileged)) {
+            Some((Kind::Udp { port, addr }, p)) => (port, addr, p),
             _ => return Err(SendError::NoSuchEndpoint),
         };
         if payload.len() > UDP_MAX {
@@ -778,7 +783,8 @@ impl Core {
         }
         let src = match self.cfg {
             // a datagram to 127.x is from 127.0.0.1, as Linux routes it (the peer of a connected endpoint is the address it was sent to)
-            Some(_) if dst[0] == 127 => LOOPBACK,
+            Some(_) if dst[0] == 127 && bound.is_none() => LOOPBACK,
+            Some(_) if dst[0] == 127 => bound.unwrap_or(LOOPBACK),
             Some(c) => c.addr,
             None if privileged && dst == BROADCAST_IP => [0; 4],
             None => return Err(SendError::NotConfigured),
@@ -1353,6 +1359,11 @@ impl Core {
             self.counters.rx_ttl += 1;
             return Vec::new();
         }
+        // a packet from the wire that says it is from the loopback is a lie (the loopback never reaches here: it enters at `rx_udp` from the poll)
+        if h.src[0] == 127 {
+            self.counters.rx_martian += 1;
+            return Vec::new();
+        }
         let accepted = match self.cfg {
             Some(c) => h.dst == c.addr || h.dst == BROADCAST_IP || h.dst == c.subnet_broadcast(),
             // no address yet: only DHCP traffic (UDP to port 68 sent to a broadcast address)
@@ -1558,15 +1569,17 @@ impl Core {
         if broadcast {
             return Vec::new();
         }
-        if !self.unreachable_allowed(h.src, now) {
-            self.counters.icmp_unreachable_rate_limited += 1;
-            return Vec::new();
-        }
         let quoted = whole.get(..whole.len().min(header_len + 8)).unwrap_or(&[]);
-        // a datagram we sent to ourselves (loopback, or our own address) is refused in the same breath: the error is the sender's, with no frame
-        if src_mac == self.mac && (h.src[0] == 127 || self.cfg.is_some_and(|c| c.addr == h.src)) {
+        // a datagram we sent to ourselves (loopback, or our own address) is refused in the same breath: the error is the sender's, with no frame, so nothing
+        // is limited (Linux does not limit the loopback either: a client retrying against a dead local server is refused every time)
+        if src_mac == self.mac && (h.src[0] == 127 || cfg.addr == h.src) {
             self.counters.icmp_unreachable_sent += 1;
             return self.rx_icmp_error(icmp::CODE_PORT_UNREACHABLE, quoted);
+        }
+        // a frame: per peer, and in all (Linux's `icmp_msgs_per_sec`), so that a flood of spoofed sources is no reflector
+        if !self.unreach_bucket.take(now) || !self.unreachable_allowed(h.src, now) {
+            self.counters.icmp_unreachable_rate_limited += 1;
+            return Vec::new();
         }
         let mut m = [0u8; icmp::HEADER + 28];
         if let Ok(n) = icmp::write_unreachable(&mut m, icmp::CODE_PORT_UNREACHABLE, quoted) {

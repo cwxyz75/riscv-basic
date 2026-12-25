@@ -697,7 +697,7 @@ pub enum EpRequest<'a> {
         take_error: bool,
     },
     /// A call on a UDP endpoint: connect it to `peer`, or (`None`, `AF_UNSPEC`) disconnect it (NET-SPEC 7.2 as amended on 2026-12-20). The stack then drops
-    /// other senders' datagrams. Answered at once; a stream or echo endpoint answers `BAD_REQUEST`.
+    /// other senders' datagrams. Answered at once (`BAD_REQUEST` from an echo endpoint; on a stream endpoint it is a protocol violation).
     ConnectUdp {
         peer: Option<([u8; 4], u16)>,
     },

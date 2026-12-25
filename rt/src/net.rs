@@ -414,7 +414,7 @@ impl Udp {
         )
     }
 
-    /// The next datagram if one when the stack has gone and nothing is left. Notices are skipped.
+    /// The next datagram: `WouldBlock` if none is queued, `Closed` when the stack has gone and nothing is left. Notices are skipped.
     pub fn try_recv(&self) -> Result<Datagram, NetError> {
         let mut buf = FVec::try_with_capacity(proto::net::limits::UDP_MAX)?;
         buf.try_resize(proto::net::limits::UDP_MAX, 0)?;
@@ -487,7 +487,19 @@ impl Udp {
                         );
                     }
                 }
-                pn::Taken::Garbled => return Err(NetError::Garbled),
+                // (a garbled message is taken out as well, a peek's too: it is never left to fail every later call)
+                pn::Taken::Garbled => {
+                    if peek {
+                        let _ = sys::channel_read(
+                            self.ch,
+                            msg.as_mut_ptr(),
+                            msg.len(),
+                            core::ptr::null_mut(),
+                            0,
+                        );
+                    }
+                    return Err(NetError::Garbled);
+                }
             }
         }
     }

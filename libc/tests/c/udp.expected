@@ -43,4 +43,8 @@ ok: and once
 ok: after which poll has no error to report
 ok: an unconnected socket sends to the closed port
 ok: and hears no error, only the next datagram
+ok: twenty sends to the closed port are refused twenty times
+ok: one more send
+ok: the port unreachable is back
+ok: a receive after the disconnect ends, with an error
 udp: 0 failures

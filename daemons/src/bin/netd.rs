@@ -774,8 +774,12 @@ impl Netd {
                 } => self.deliver(ep, |d| pn::encode_echo_reply(d, src, seq, ttl, &payload)),
                 // a port unreachable for a connected UDP endpoint: its error bit goes up on the client's end of its channel (a level; `Query` lowers it),
                 // set again at each arrival so that a binding with EDGE hears every one
+                // (only while the error is still pending in the core: a `Query` that took it since leaves no bit with no error behind. The event and this
+                // raise are in one pass, with no request handled between, and this check keeps it so if that ever changes)
                 Event::UdpError { ep } => {
-                    if let Some(ch) = self.eps.get(&ep).and_then(|&key| self.core.channel_of(key)) {
+                    let pending = self.net.udp_record(ep).is_some_and(|r| r.error);
+                    let ch = self.eps.get(&ep).and_then(|&key| self.core.channel_of(key));
+                    if let (true, Some(ch)) = (pending, ch) {
                         let _ = sys::object_signal_peer(ch, 0, pn::udp_bits::ERROR);
                     }
                 }

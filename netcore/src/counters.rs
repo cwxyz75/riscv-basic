@@ -85,4 +85,6 @@ counters!(
     frame_budget_drops,
     // SKT5: a connected UDP endpoint drops other senders' datagrams
     udp_filtered,
+    // a packet from the wire with a loopback source
+    rx_martian,
 );

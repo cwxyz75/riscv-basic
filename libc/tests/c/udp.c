@@ -17,6 +17,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 
 static int failures;
 
@@ -195,6 +196,19 @@ static void refusal(void) {
     unsigned short pm, from;
     int m = udp(&pm);
     CHECK(send_to(m, pu, "marker") == 6 && !strcmp(next(u, &from), "marker"), "and hears no error, only the next datagram");
+    /* a client retrying against a dead local server is refused every time (the loopback is not limited), and a blocked receive ends with the error */
+    struct timeval tv = {5, 0};
+    setsockopt(x, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    int refused = 0;
+    for (int i = 0; i < 20; i++) {
+        char c[8];
+        if (send(x, "knock", 5, 0) == 5 && recv(x, c, sizeof c, 0) < 0 && errno == ECONNREFUSED) refused++;
+    }
+    LINUX(refused == 20, "twenty sends to the closed port are refused twenty times");
+    /* an error pending when the socket is disconnected ends the next call too (and a blocked one does not spin on it) */
+    CHECK(send(x, "knock", 5, 0) == 5, "one more send");
+    LINUX(await(x, POLLIN) & POLLERR, "the port unreachable is back");
+    LINUX(disconnect_udp(x) == 0 && recv(x, (char[8]){0}, 8, 0) < 0 && (errno == ECONNREFUSED || errno == EAGAIN), "a receive after the disconnect ends, with an error");
     close(x);
     close(u);
     close(m);
