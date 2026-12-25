@@ -28,6 +28,7 @@ fn world() -> (Mm<FakeMem>, Vmos, Jobs, JobId, u64) {
 fn agrees(vmos: &mut Vmos, jobs: &Jobs, job: JobId, what: &str) {
     let t = vmos.totals();
     assert_eq!(t, vmos.recount(), "{what}: totals agree with a recount");
+    assert_eq!(t, vmos.recount_by_walks(), "{what}: and with the walks");
     assert_eq!(
         jobs.usage(job).unwrap().pages,
         t.charged,
