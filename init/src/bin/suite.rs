@@ -44038,11 +44038,21 @@ fn collector_phases(before: u64) -> Outcome {
             made += 1;
         }
         // (the room that is left is taken, so that the next creation is short: the cap is the live objects)
+        // (the cap goes to the objects live **and promised** (`set_cap_checked` refuses a cap below them and leaves the old one, which is room for 600 more: a creation
+        // is then served with no pass, red epic gate 51864581161): the lowest the cap will take, found by reading it back)
         let now = sys::debug_stat(325);
-        ensure!(
-            sys::debug_stat2(327, now) != 0,
-            "the cap would not lower to the live objects"
-        );
+        let mut cap = now;
+        loop {
+            sys::debug_stat2(327, cap);
+            if sys::debug_stat2(327, 0) == cap {
+                break;
+            }
+            cap += 1;
+            ensure!(
+                cap <= now + 64,
+                "the cap would not lower to the live and promised objects ({now} live)"
+            );
+        }
         if sys::debug_stat(324) == c324 {
             break (live, c321, c323, c324, made);
         }
