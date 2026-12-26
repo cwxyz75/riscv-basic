@@ -236,7 +236,7 @@ fn run(lib: &Lib, r: &mut Report) {
     );
     r.expect(
         lib,
-        lib.raw(abi::syscall::number(5)).status == Status::BadSyscall.code(),
+        lib.raw(abi::syscall::number(6)).status == Status::BadSyscall.code(),
         "an unassigned number is BAD_SYSCALL",
     );
     // the version

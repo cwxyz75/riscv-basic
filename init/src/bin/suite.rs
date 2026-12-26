@@ -32932,6 +32932,242 @@ fn socket_set_capacity_checks_its_arguments() -> Outcome {
     Ok(())
 }
 
+/// D32: `object_wait_bytes` (the errors in order) and a wait with a count of its own, through the syscalls: READABLE is the wait's, the count is met at exactly `bytes` queued or by the end of the stream,
+/// a binding (`port_bind` with `BYTES`) says the same, and no wait writes the end's mark, which `poll` and a plain wait still see. (Two waiters blocked in two threads and told each at its own
+/// count are the host model's: `kcore/tests/wait_threshold_model.rs`.)
+fn object_wait_bytes_checks_its_arguments_and_waits_at_its_own_count() -> Outcome {
+    let (a, b) = socket()?;
+    let e = event()?;
+    let readable = |h: u64| sys::object_signals(h).a1 as u32 & sig::READABLE != 0;
+    let later = |ms: u64| sys::clock_get() + ms;
+    ensure_eq!(
+        sys::object_wait_bytes(BAD, sig::READABLE, 4, later(10)).status,
+        S::BadHandle.code(),
+        "no such handle"
+    );
+    let no_wait = ok(sys::handle_duplicate(b, Rights::READ.0), "duplicate")?.a1 as u64;
+    ensure_eq!(
+        sys::object_wait_bytes(no_wait, sig::READABLE, 4, later(10)).status,
+        S::AccessDenied.code(),
+        "the right first"
+    );
+    let wait_only = ok(sys::handle_duplicate(b, Rights::WAIT.0), "duplicate")?.a1 as u64;
+    ensure_eq!(
+        sys::object_wait_bytes(wait_only, sig::READABLE, 4, later(10)).status,
+        S::AccessDenied.code(),
+        "a count needs READ as well as WAIT"
+    );
+    let wo_port = port()?;
+    ensure_eq!(
+        st(sys::port_bind_bytes(
+            wo_port,
+            wait_only,
+            sig::READABLE,
+            1,
+            0,
+            4
+        )),
+        Some(S::AccessDenied),
+        "a binding with a count needs READ as well"
+    );
+    sys::handle_close(wo_port);
+    sys::handle_close(wait_only);
+    ensure_eq!(
+        sys::object_wait_bytes(b, 0, 4, later(10)).status,
+        S::InvalidArgs.code(),
+        "an empty mask"
+    );
+    ensure_eq!(
+        sys::object_wait_bytes(b, sig::READABLE, 0, later(10)).status,
+        S::InvalidArgs.code(),
+        "a count of 0"
+    );
+    ensure_eq!(
+        sys::object_wait_bytes(b, sig::READABLE, u32::MAX, later(10)).status,
+        S::TimedOut.code(),
+        "the largest count is valid, and not met"
+    );
+    ensure_eq!(
+        sys::object_wait_bytes(b, sig::PEER_CLOSED, 4, later(10)).status,
+        S::InvalidArgs.code(),
+        "a mask without READABLE"
+    );
+    ensure_eq!(
+        sys::object_wait_bytes(e, sig::READABLE, 4, later(10)).status,
+        S::WrongType.code(),
+        "an event"
+    );
+    // the end's mark is 2; the waits' counts are their own
+    ensure_eq!(
+        st(sys::socket_set_watermark(b, 2)),
+        Some(S::Ok),
+        "a mark of 2"
+    );
+    ok(sys::socket_write(a, [1u8; 3].as_ptr(), 3), "3 bytes")?;
+    ensure!(readable(b), "3 of a mark of 2: readable to a plain wait");
+    ensure_eq!(
+        sys::object_wait_bytes(b, sig::READABLE, 4, later(30)).status,
+        S::TimedOut.code(),
+        "3 of a count of 4: this wait is not answered, whatever the mark"
+    );
+    ensure_eq!(
+        sys::object_wait_bytes(b, sig::READABLE, 3, later(2000)).status,
+        0,
+        "3 of a count of 3: answered"
+    );
+    ensure_eq!(
+        sys::object_wait_bytes(b, sig::READABLE | sig::PEER_CLOSED, 3, 0).status,
+        0,
+        "a condition that already holds returns at once, with deadline 0"
+    );
+    ensure_eq!(
+        sys::socket_record(b)
+            .map_err(|_| msg_at(line!()))?
+            .watermark,
+        2,
+        "no wait wrote the mark"
+    );
+    // a bound count: the port says the same, whatever the mark
+    let p = port()?;
+    ensure_eq!(
+        st(sys::port_bind_bytes(p, b, sig::READABLE, 7, 0, 0)),
+        Some(S::InvalidArgs),
+        "BYTES with a count of 0"
+    );
+    ensure_eq!(
+        st(sys::port_bind_bytes(p, e, sig::READABLE, 7, 0, 4)),
+        Some(S::WrongType),
+        "a count on an event"
+    );
+    ensure_eq!(
+        st(sys::port_bind_bytes(p, b, sig::READABLE, 7, 0, 5)),
+        Some(S::Ok),
+        "a count of 5"
+    );
+    ensure_eq!(
+        sys::port_wait(p, later(30)).status,
+        S::TimedOut.code(),
+        "3 of a count of 5: nothing for the port"
+    );
+    ok(sys::socket_write(a, [1u8; 2].as_ptr(), 2), "2 more")?;
+    ensure_eq!(
+        sys::port_wait(p, later(2000)).status,
+        0,
+        "5 of 5: the port is told"
+    );
+    // the end of the stream: what is queued is all there will be
+    let mut back = [0u8; 16];
+    ok(
+        sys::socket_read(b, back.as_mut_ptr(), 16),
+        "a read of the 5",
+    )?;
+    ok(sys::socket_write(a, [1u8; 1].as_ptr(), 1), "1 byte")?;
+    ensure_eq!(
+        sys::object_wait_bytes(b, sig::READABLE, 100, later(30)).status,
+        S::TimedOut.code(),
+        "1 of 100"
+    );
+    ensure_eq!(st(sys::socket_shutdown(a)), Some(S::Ok), "the writer shuts");
+    ensure_eq!(
+        sys::object_wait_bytes(b, sig::READABLE, 100, later(2000)).status,
+        0,
+        "the stream has ended: 1 queued is all there will be"
+    );
+    ensure_eq!(
+        sys::socket_record(b)
+            .map_err(|_| msg_at(line!()))?
+            .watermark,
+        2,
+        "still the mark that was set"
+    );
+    for h in [a, b, e, no_wait, p] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+/// The end the two count waiters of `two_threads_asleep_with_different_counts_are_woken_each_at_its_own_count` wait on, and what each saw (0: still asleep; else the status + 1).
+static CW_END: AtomicU64 = AtomicU64::new(0);
+static CW_SEEN: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+
+/// A thread asleep in `object_wait_bytes` on `CW_END` for `arg` bytes (3 or 8): it records its status at once.
+extern "C" fn count_waiter(arg: usize) -> ! {
+    let i = usize::from(arg == 8);
+    let r = sys::object_wait_bytes(
+        CW_END.load(Ordering::SeqCst),
+        sig::READABLE,
+        arg as u32,
+        sys::clock_get() + 20_000,
+    );
+    let seen = if r.status == 0 && r.a1 as u32 & sig::READABLE != 0 {
+        1
+    } else {
+        0x8000_0000 | (r.status as u32 & 0xffff)
+    };
+    CW_SEEN[i].store(seen, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// D32: two threads asleep in `object_wait_bytes` on one end with counts 3 and 8, and an end whose mark is 4 that no wait changes: a write that makes 3 wakes the first and not the second,
+/// and one that makes 8 wakes the second. (The host model has the random walk; this is the machine's own sleep, wake and latched word.)
+fn two_threads_asleep_with_different_counts_are_woken_each_at_its_own_count() -> Outcome {
+    let (a, b) = socket()?;
+    ensure_eq!(
+        st(sys::socket_set_watermark(b, 4)),
+        Some(S::Ok),
+        "a mark of 4"
+    );
+    CW_END.store(b, Ordering::SeqCst);
+    CW_SEEN[0].store(0, Ordering::SeqCst);
+    CW_SEEN[1].store(0, Ordering::SeqCst);
+    let t3 = new_thread(count_waiter, 3)?;
+    let t8 = new_thread(count_waiter, 8)?;
+    // (both asleep: a wait that is not yet registered would be told by the look at the end, so the writes follow a pause)
+    sys::object_wait(a, sig::PEER_CLOSED, sys::clock_get() + 100);
+    ensure_eq!(
+        CW_SEEN[0].load(Ordering::SeqCst),
+        0,
+        "the waiter of 3 sleeps on an empty end"
+    );
+    ok(sys::socket_write(a, [1u8; 2].as_ptr(), 2), "2 bytes")?;
+    sys::object_wait(a, sig::PEER_CLOSED, sys::clock_get() + 50);
+    ensure_eq!(
+        CW_SEEN[0].load(Ordering::SeqCst),
+        0,
+        "2 of 3: nobody is woken"
+    );
+    ok(sys::socket_write(a, [1u8; 1].as_ptr(), 1), "1 more")?;
+    ensure_eq!(
+        sys::object_wait(t3, sig::TERMINATED, sys::clock_get() + 5_000).status,
+        0,
+        "the waiter of 3 is woken by the third byte, with the mark at 4"
+    );
+    ensure_eq!(CW_SEEN[0].load(Ordering::SeqCst), 1, "told READABLE");
+    ensure_eq!(
+        CW_SEEN[1].load(Ordering::SeqCst),
+        0,
+        "the waiter of 8 still sleeps at 3"
+    );
+    ok(sys::socket_write(a, [1u8; 5].as_ptr(), 5), "5 more")?;
+    ensure_eq!(
+        sys::object_wait(t8, sig::TERMINATED, sys::clock_get() + 5_000).status,
+        0,
+        "the waiter of 8 is woken by the eighth byte"
+    );
+    ensure_eq!(CW_SEEN[1].load(Ordering::SeqCst), 1, "told READABLE");
+    ensure_eq!(
+        sys::socket_record(b)
+            .map_err(|_| msg_at(line!()))?
+            .watermark,
+        4,
+        "no wait wrote the mark"
+    );
+    for h in [a, b, t3, t8] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
 /// T410: `socket_set_watermark` (the errors in order) and what the mark does to READABLE, through the syscalls: it rises once that many bytes are queued, a read below the mark lowers it
 /// (and still takes what is there), the end of the stream raises it, a queue that cannot hold the mark raises it (the writer is stuck), and the SOCKET topic reports it.
 fn socket_set_watermark_gates_readable_and_checks_its_arguments() -> Outcome {
@@ -76156,6 +76392,14 @@ pub fn app_main() -> i32 {
         (
             "socket_set_watermark_gates_readable_and_checks_its_arguments",
             socket_set_watermark_gates_readable_and_checks_its_arguments,
+        ),
+        (
+            "object_wait_bytes_checks_its_arguments_and_waits_at_its_own_count",
+            object_wait_bytes_checks_its_arguments_and_waits_at_its_own_count,
+        ),
+        (
+            "two_threads_asleep_with_different_counts_are_woken_each_at_its_own_count",
+            two_threads_asleep_with_different_counts_are_woken_each_at_its_own_count,
         ),
         (
             "a_writer_sizes_the_queue_its_writes_fill",

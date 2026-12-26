@@ -349,6 +349,7 @@ fn object_wait_checks_in_order_and_reports_by_what_was_seen() {
         handle: abi::Handle(1),
         mask: 1 << 24,
         deadline: 5,
+        min: 0,
     };
     let taken = Cell::new(0);
     let take = |v: bool| {
@@ -376,6 +377,7 @@ fn object_wait_checks_in_order_and_reports_by_what_was_seen() {
         handle: abi::Handle(1),
         mask: 1 << 24,
         deadline: 0,
+        min: 0,
     };
     taken.set(0);
     assert_eq!(

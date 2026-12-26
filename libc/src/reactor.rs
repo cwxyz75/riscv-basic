@@ -89,6 +89,15 @@ impl waitcore::Env for Libc {
         }
     }
 
+    fn bind_bytes(&self, key: u64, object: u64, mask: u32, bytes: u32) -> Bound {
+        let r = sys::port_bind_bytes(self.port, object, mask, key, port_flags::ONESHOT, bytes);
+        match r.status() {
+            Some(Status::Ok) => Bound::Ok,
+            Some(Status::NoMemory | Status::Quota) => Bound::NoRoom,
+            _ => Bound::Gone,
+        }
+    }
+
     fn bind_edge(&self, key: u64, object: u64, mask: u32) -> Bound {
         let r = sys::port_bind_flags(self.port, object, mask, key, port_flags::EDGE);
         match r.status() {
@@ -271,14 +280,21 @@ pub fn changed() {
     }
 }
 
-/// Wait on the port for one of `items`, a change after `seen`, or `deadline`. `None`: there is no port to wait on.
-pub fn wait(items: &[(u64, u32)], deadline: u64, seen: u64) -> Option<Outcome> {
+/// Wait on the port for one of `items`, a change after `seen`, or `deadline`; item `i` waits for READABLE as `bytes[i]` queued bytes (`waitcore::wait_bytes`; D32; no entry or 0: the
+/// end's own READABLE). `None`: there is no port to wait on.
+pub fn wait_bytes(
+    items: &[(u64, u32)],
+    bytes: &[u32],
+    deadline: u64,
+    seen: u64,
+) -> Option<Outcome> {
     let env = open()?;
     let parked = AtomicU32::new(0);
-    Some(waitcore::wait(
+    Some(waitcore::wait_bytes(
         &env,
         parked.as_ptr() as usize,
         items,
+        bytes,
         deadline,
         seen,
     ))

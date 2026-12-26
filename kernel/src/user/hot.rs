@@ -105,6 +105,7 @@ pub fn is_hot(n: usize) -> bool {
             | nr::PORT_QUEUE
             | nr::PORT_WAIT_MANY
             | nr::OBJECT_WAIT
+            | nr::OBJECT_WAIT_BYTES
             // (TTB3: the thread calls, which take no object lock: the target's own part, and the thread object's own lock)
             | nr::THREAD_SUSPEND
             | nr::THREAD_RESUME
@@ -362,7 +363,8 @@ fn run(cx: &mut Ctx, ans: &mut Answer, n: usize, a: [u64; 6]) -> Out {
         }),
         nr::PORT_QUEUE => port_queue_hot(cx, ans, a),
         nr::PORT_WAIT_MANY => port_wait_hot(cx, ans, a),
-        nr::OBJECT_WAIT => object_wait_hot(cx, ans, a),
+        nr::OBJECT_WAIT => object_wait_hot(cx, ans, a, false),
+        nr::OBJECT_WAIT_BYTES => object_wait_hot(cx, ans, a, true),
         _ => run_rest(cx, ans, n, a),
     }
 }
@@ -1437,12 +1439,12 @@ fn sleep_unlisted(cx: &mut Ctx, ans: &mut Answer, rec: u32, deadline: u64) {
 
 /// The signals the state of the object `h` names derives, in one pin (`None`: `h` names nothing live).
 #[inline(never)]
-fn signals_of(cx: &Ctx, ans: &mut Answer, h: Handle) -> Option<u32> {
+fn signals_of(cx: &Ctx, ans: &mut Answer, h: Handle, min: u32) -> Option<u32> {
     let _pin = klock::kdomain::pin();
     let e = cx.ht.get(h).ok()?;
     // (the word the object's state derives, as the full path decides and reports by (`ksys::object_wait_report`), not the stored word, which may lag it
     // between a full-path mutation and its settle; the registration then looks at the stored word under the lock, PK1: OSP4 part 3, review n7)
-    View::new(cx.shared, cx.timers, ans).derived_signals(e.obj)
+    View::new(cx.shared, cx.timers, ans).derived_signals_min(e.obj, min)
 }
 /// Record `rec`'s wait on what `h` names, under the object's lock in one pin (PK1): true, registered; false, the predicate already holds.
 #[inline(never)]
@@ -1574,7 +1576,7 @@ fn thread_interrupt_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
 /// registered (the predicate looked at again under the object's lock, PK1), the sleep with no lock, the registration forgotten; the report as
 /// `ksys::object_wait_report` makes it (TIMED_OUT, the signals; INTERRUPTED is the full path's).
 #[inline(never)]
-fn object_wait_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
+fn object_wait_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6], bytes: bool) -> Out {
     let h = Handle(a[0]);
     let entry = {
         let _pin = klock::kdomain::pin();
@@ -1588,6 +1590,17 @@ fn object_wait_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
         return Out::Done(fail(Status::InvalidArgs));
     }
     let (mask, deadline) = (a[1] as u32, a[2]);
+    // (D32: the count, READ as well as WAIT, and that the object is a stream socket end, as the full path checks them)
+    let min = if bytes {
+        match count_checks(cx, ans, h, obj, (mask, a[3])) {
+            Ok(n) => n,
+            Err(Some(e)) => return Out::Done(fail(e)),
+            // (closed under the call by a sibling: the full path says BAD_HANDLE)
+            Err(None) => return Out::Fallback,
+        }
+    } else {
+        0
+    };
     // (IOMMU-SPEC 8.5: the first wait on a vector moves it to this hart, with no lock held, as the full path does. Only for an interrupt object: the
     // request is one look at the object and a compare-and-swap, and while any vector of the machine is unplaced every other wait would pay it (OSP4 part 3,
     // the pairs' boot); the device worker makes the placement, ODV2)
@@ -1604,7 +1617,40 @@ fn object_wait_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
     } else {
         None
     };
-    object_wait_loop(cx, ans, (h, mask, deadline), rec)
+    object_wait_loop(cx, ans, (h, mask, deadline, min), rec)
+}
+
+/// The checks `object_wait_bytes` adds to `object_wait`'s (a frame of its own: KT13): READ as well as WAIT (ACCESS_DENIED), the count (INVALID_ARGS), a stream socket end
+/// (WRONG_TYPE). `Err(None)`: the object is gone, which the full path answers (BAD_HANDLE).
+#[inline(never)]
+fn count_checks(
+    cx: &Ctx,
+    ans: &mut Answer,
+    h: Handle,
+    obj: kcore::object::ObjId,
+    (mask, bytes): (u32, u64),
+) -> Result<u32, Option<Status>> {
+    {
+        let _pin = klock::kdomain::pin();
+        ipc::resolve_entry(cx.ht, h, Rights::READ).map_err(Some)?;
+    }
+    let min = match u32::try_from(bytes) {
+        Ok(n) if n != 0 && mask & abi::signals::READABLE != 0 => n,
+        _ => return Err(Some(Status::InvalidArgs)),
+    };
+    match is_socket(cx, ans, obj) {
+        Some(true) => Ok(min),
+        Some(false) => Err(Some(Status::WrongType)),
+        None => Err(None),
+    }
+}
+
+/// Is `obj` a stream socket end, in one pin (a wait with a byte count, D32)? `None`: it is gone (the caller takes the full path, which says BAD_HANDLE).
+#[inline(never)]
+fn is_socket(cx: &Ctx, ans: &mut Answer, obj: kcore::object::ObjId) -> Option<bool> {
+    let _pin = klock::kdomain::pin();
+    let v = View::new(cx.shared, cx.timers, ans);
+    ipc::is_socket_in(&v, obj)
 }
 
 /// The vector route of `obj` when it is a live interrupt object routed by a vector (its look under its own lock, in one pin).
@@ -1624,7 +1670,7 @@ fn interrupt_vector(
 fn object_wait_loop(
     cx: &mut Ctx,
     ans: &mut Answer,
-    (h, mask, deadline): (Handle, u32, u64),
+    (h, mask, deadline, min): (Handle, u32, u64, u32),
     rec: Option<u32>,
 ) -> Out {
     // (registrations that found the predicate true while the derived word said it was not: the stored word ahead of the state, a full-path mutation
@@ -1632,7 +1678,7 @@ fn object_wait_loop(
     let mut met_runs = 0u32;
     loop {
         // (the handle stopped naming anything live while the call ran: the full path reports what `signals_of` says)
-        let Some(seen) = signals_of(cx, ans, h) else {
+        let Some(seen) = signals_of(cx, ans, h, min) else {
             return Out::Fallback;
         };
         if seen & mask != 0 {
@@ -1647,7 +1693,12 @@ fn object_wait_loop(
             }
             return Out::Done(Err((Status::TimedOut, Some(u64::from(seen)), None)));
         }
-        match register(cx, ans, h, rec, ObsKind::Mask(mask)) {
+        let kind = if min == 0 {
+            ObsKind::Mask(mask)
+        } else {
+            ObsKind::Count(mask, min)
+        };
+        match register(cx, ans, h, rec, kind) {
             Ok(true) => {
                 let disturbed = sleep_registered(cx, ans, rec, deadline);
                 // (OLF5: off every list now, so a match that came at all has written its word; it decides, whatever else woke the thread too and

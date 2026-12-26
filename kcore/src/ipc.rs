@@ -6,7 +6,9 @@ use crate::fmap::FMap;
 use crate::handle::{Entry, HandleTable};
 use crate::hview::Lookup;
 use crate::job::{JobId, Jobs, JobsAt, Payer, Resource};
-use crate::object::{ObjId, Object, PairTo, Registry, SlotCells, SlotTicket, SlotTickets};
+use crate::object::{
+    Asserted, ObjId, Object, PairTo, Registry, Shown, SlotCells, SlotTicket, SlotTickets,
+};
 pub use crate::observe::CallTag;
 use crate::observe::{Arrival, CallRec, CallStart, CallState, Settled, View};
 use crate::sockbuf::{
@@ -866,19 +868,22 @@ struct Binding {
     armed: bool,
     /// The bound object is gone (a touch of it found no signals): the binding is on the port's dead chain, waiting to be pruned and credited.
     dead: bool,
+    /// The byte count of the binding (D32; 0: none): its READABLE means "at least this many bytes are queued, or the stream has ended, or the peer can add no more", the end's own
+    /// low-water mark playing no part. Fixed for the binding's life.
+    min: u32,
 }
 
 impl Binding {
     /// Is this binding ready, given its object's `signals` now (`None`: gone)? A level binding: a watched bit is up. An EDGE binding (P1, WOB3): a bit of its
     /// mask was asserted since its last report.
-    fn is_ready(&self, signals: Option<u32>) -> bool {
+    fn is_ready(&self, signals: Option<Shown>) -> bool {
         self.armed
             && !self.dead
             && signals.is_some_and(|s| {
                 if self.edge {
                     self.pending != 0
                 } else {
-                    s & self.mask != 0
+                    s.for_min(self.min) & self.mask != 0
                 }
             })
     }
@@ -1255,13 +1260,13 @@ impl PortObj {
     }
 
     /// The binding in `i` is ready now, given its object's `signals` (`None`: gone).
-    fn ready_with(&self, i: u32, signals: Option<u32>) -> bool {
+    fn ready_with(&self, i: u32, signals: Option<Shown>) -> bool {
         self.binding(i).is_some_and(|b| b.is_ready(signals))
     }
 
     /// Bring binding `i` into line with its object's signals: into the list when it is ready and is not in it, out when it is not and is; a dead one on the
     /// dead chain. The one step of the list's upkeep (every change of a binding's readiness goes through it).
-    fn note(&mut self, i: u32, signals: Option<u32>) -> bool {
+    fn note(&mut self, i: u32, signals: Option<Shown>) -> bool {
         // (only a binding: a slot freed and taken again by a packet is not a binding's to unlist, whatever told it; the cascades tell slots by the
         // objects' lists, which a removal leaves before it frees the slot, and this is the second guard)
         if self.binding(i).is_none() && !cfg!(feature = "fault-unbind-frees-first") {
@@ -1617,17 +1622,32 @@ impl Object for KObj {
         })
     }
 
-    fn q_binding_signals(q: &mut PortQ, slot: u32, signals: Option<u32>, asserted: u32) -> bool {
+    fn q_binding_signals(
+        q: &mut PortQ,
+        slot: u32,
+        signals: Option<Shown>,
+        asserted: Asserted,
+    ) -> bool {
         let Some(p) = q.port.as_mut() else {
             return false;
         };
-        // (WOB3: an armed EDGE binding accumulates what the mutation asserted of its mask; a disarmed one ignores it)
+        // (WOB3: an armed EDGE binding accumulates what the mutation asserted of its mask; a disarmed one ignores it. D32: a binding with a byte count hears READABLE
+        // as its count decides it)
         if let Some(b) = p.binding_mut(slot) {
-            if b.edge && b.armed && !b.dead && signals.is_some() {
-                b.pending |= asserted & b.mask;
+            if b.edge && b.armed && !b.dead {
+                if let Some(s) = signals {
+                    b.pending |= asserted.heard_with(s, b.min) & b.mask;
+                }
             }
         }
         p.note(slot, signals)
+    }
+
+    fn q_binding_counted(q: &PortQ, slot: u32) -> bool {
+        q.port
+            .as_ref()
+            .and_then(|p| p.binding(slot))
+            .is_some_and(|b| b.min > 0)
     }
 
     fn q_list(q: &mut PortQ) -> Option<(&mut crate::obsrec::ObsList, &mut u32)> {
@@ -1664,6 +1684,10 @@ impl Object for KObj {
 
     fn signal_word(&self, peer: Option<&KObj>) -> u32 {
         signal_word(self, peer)
+    }
+
+    fn fill(&self, peer: Option<&KObj>) -> u32 {
+        fill_of(self, peer)
     }
 
     fn held_count(&self) -> usize {
@@ -4761,15 +4785,18 @@ pub fn port_bound_objects(reg: &Registry<KObj>, port: ObjId) -> Vec<ObjId> {
 fn bound_signals(
     reg: &Registry<KObj>,
     port: ObjId,
-) -> alloc::collections::BTreeMap<ObjId, Option<u32>> {
+) -> alloc::collections::BTreeMap<ObjId, Option<Shown>> {
     port_bound_objects(reg, port)
         .into_iter()
-        .map(|o| (o, object_signals(reg, o)))
+        .map(|o| (o, reg.derived_shown(o)))
         .collect()
 }
 
 /// An object's signal word in a table `bound_signals` made.
-fn signals_in(sigs: &alloc::collections::BTreeMap<ObjId, Option<u32>>, obj: ObjId) -> Option<u32> {
+fn signals_in(
+    sigs: &alloc::collections::BTreeMap<ObjId, Option<Shown>>,
+    obj: ObjId,
+) -> Option<Shown> {
     sigs.get(&obj).copied().flatten()
 }
 
@@ -4777,6 +4804,18 @@ fn signals_in(sigs: &alloc::collections::BTreeMap<ObjId, Option<u32>>, obj: ObjI
 fn object_signals(reg: &Registry<KObj>, obj: ObjId) -> Option<u32> {
     // (a port's READABLE is its ready list's being non-empty, which every mutation keeps exact: `settle`'s cascade, P1)
     reg.derived_word(obj)
+}
+
+/// The fill `o` shows from its own state and its peer's (D32): a stream socket end's bytes a read can take now, `u32::MAX` when what is queued is all there will be or all the
+/// peer can add ([`SockBuf::fill`]); 0 for everything else. Derived with [`signal_word`], so that a waiter's count is decided by the same state as the word.
+fn fill_of(o: &KObj, peer: Option<&KObj>) -> u32 {
+    match o {
+        KObj::Socket(e) => {
+            let ended = e.peer_closed || matches!(peer, Some(KObj::Socket(p)) if p.shut);
+            u32::try_from(e.buf.fill(ended)).unwrap_or(u32::MAX)
+        }
+        _ => 0,
+    }
 }
 
 /// The signal word `o` shows from its own state and its peer's (the derivation every signal is kept equal to: WOB1's stored word is this, and
@@ -4908,7 +4947,7 @@ fn signal_word(o: &KObj, peer: Option<&KObj>) -> u32 {
 /// The keys of the bindings of `p` that are ready now, found by looking at every binding: the definition of "ready" that the ready list is kept equal to (P1).
 /// The test oracle, and the fallback for a port that has to look again.
 fn scan_ready<'a>(
-    sigs: &'a alloc::collections::BTreeMap<ObjId, Option<u32>>,
+    sigs: &'a alloc::collections::BTreeMap<ObjId, Option<Shown>>,
     p: &'a PortObj,
 ) -> impl Iterator<Item = u64> + 'a {
     p.slots.iter().filter_map(move |s| match &s.item {
@@ -6794,16 +6833,81 @@ pub fn port_bind_flags_in(
     flags: u64,
     jobs: &mut dyn JobsAt,
 ) -> Result<(), Status> {
+    port_bind_counted_in(reg, table, port, object, mask, key, (flags, 0), jobs)
+}
+
+/// `port_bind` with a byte count (D32, ABI 41.2): with [`abi::port_flags::BYTES`] in `flags`, `bytes` (the call's sixth word, 1 to `u32::MAX`) is the binding's own count: its
+/// READABLE means "at least `bytes` are queued, or the stream has ended, or the peer can add no more", whatever the end's low-water mark. Without the flag `bytes` is not read.
+/// The errors beyond `port_bind`'s, in order after its checks: INVALID_ARGS (`bytes` 0 or above `u32::MAX`, or a mask without READABLE), WRONG_TYPE (the object is not a stream
+/// socket end).
+#[allow(clippy::too_many_arguments)]
+pub fn port_bind_counted_in(
+    reg: &mut Kobjs,
+    table: &dyn Lookup,
+    port: Handle,
+    object: Handle,
+    mask: u64,
+    key: u64,
+    (flags, bytes): (u64, u64),
+    jobs: &mut dyn JobsAt,
+) -> Result<(), Status> {
     let route = bind_checks(reg, table, port, object, mask, flags)?;
-    port_bind_core(
+    let min = bind_count(reg, route.from(), mask, (flags, bytes))?;
+    port_bind_core_min(
         &mut reg.view(),
         jobs,
         &route,
         (table.id(), object.0),
-        mask,
+        (mask, min),
         key,
         flags,
     )
+}
+
+/// The byte count a bind asks for, checked (D32): 0 without the flag.
+pub fn bind_count(
+    reg: &Registry<KObj>,
+    obj: ObjId,
+    mask: u64,
+    (flags, bytes): (u64, u64),
+) -> Result<u32, Status> {
+    if flags & abi::port_flags::BYTES == 0 {
+        return Ok(0);
+    }
+    let min = u32::try_from(bytes).map_err(|_| Status::InvalidArgs)?;
+    if min == 0 || mask & u64::from(signals::READABLE) == 0 {
+        return Err(Status::InvalidArgs);
+    }
+    wait_count_check(reg.with_obj(obj, |o| matches!(o, KObj::Socket(_))))?;
+    Ok(min)
+}
+
+/// A wait or a binding with a byte count names a stream socket end (D32): `is_socket` is what a look at the object found (`None`: it is gone). WRONG_TYPE for any other
+/// object, BAD_HANDLE for one that is gone.
+pub fn wait_count_check(is_socket: Option<bool>) -> Result<(), Status> {
+    match is_socket {
+        Some(true) => Ok(()),
+        Some(false) => Err(Status::WrongType),
+        None => Err(Status::BadHandle),
+    }
+}
+
+/// Is `obj` a socket end (`None`: gone)? What a wait with a byte count checks, over a view (the hot path).
+pub fn is_socket_in(v: &View<'_, KObj>, obj: ObjId) -> Option<bool> {
+    v.with_obj(obj, |o| matches!(o, KObj::Socket(_)))
+}
+
+/// The signal word of the object `h` names as a waiter that asks for `min` bytes sees it (D32; 0: as it is).
+pub fn signals_of_min(
+    reg: &Registry<KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+    min: u32,
+) -> Result<u32, Status> {
+    let r = resolve(reg, table, h, None, Rights::NONE)?;
+    reg.derived_shown(r.id)
+        .map(|s| s.for_min(min))
+        .ok_or(Status::BadHandle)
 }
 
 /// `port_bind_flags_in`'s checks: the port with MANAGE, the object with WAIT (not a port), the mask and the flags. The object and the port as a pair in
@@ -6833,6 +6937,10 @@ fn bind_checks(
     if flags & !abi::port_flags::ALL != 0 {
         return Err(Status::InvalidArgs);
     }
+    // (D32: a count answers "at least this many are queued", which is the SOCKET topic's `queued`: READ as well, as `socket_set_watermark` needs it)
+    if flags & abi::port_flags::BYTES != 0 && !oe.rights.contains(Rights::READ) {
+        return Err(Status::AccessDenied);
+    }
     Ok(PairTo::new(oe.obj, port_obj))
 }
 
@@ -6848,18 +6956,32 @@ pub fn port_bind_core(
     key: u64,
     flags: u64,
 ) -> Result<(), Status> {
+    port_bind_core_min(v, jobs, route, via, (mask, 0), key, flags)
+}
+
+/// [`port_bind_core`] with the binding's byte count (D32; 0: none, already checked by [`bind_count`]).
+#[allow(clippy::too_many_arguments)] // (the binding's fields, as the call gave them)
+pub fn port_bind_core_min(
+    v: &mut View<'_, KObj>,
+    jobs: &mut dyn JobsAt,
+    route: &PairTo,
+    via: (u64, u64),
+    (mask, min): (u64, u32),
+    key: u64,
+    flags: u64,
+) -> Result<(), Status> {
     let mask = mask as u32;
     let port_obj = route.to();
     let obj = route.from();
     prune_port(v, jobs, port_obj);
     // (a binding of this key that is dead and not yet pruned (the pruning is sliced) is ended first: it is not seen, so its key is free)
     prune_key(v, jobs, port_obj, key);
-    let r = port_bind_made(v, jobs, (port_obj, obj, via), mask, key, flags);
+    let r = port_bind_made(v, jobs, (port_obj, obj, via), (mask, min), key, flags);
     if r == Err(Status::Quota) {
         // (refused for the job's limit, or the port's bindings: a slice of what the dead bindings left on the chain is paid, and the bind is made again, once)
         prune_port(v, jobs, port_obj);
         prune_key(v, jobs, port_obj, key);
-        return port_bind_made(v, jobs, (port_obj, obj, via), mask, key, flags);
+        return port_bind_made(v, jobs, (port_obj, obj, via), (mask, min), key, flags);
     }
     r
 }
@@ -6870,7 +6992,7 @@ fn port_bind_made(
     reg: &mut View<'_, KObj>,
     jobs: &mut dyn JobsAt,
     (port_obj, obj, via): (ObjId, ObjId, (u64, u64)),
-    mask: u32,
+    (mask, min): (u32, u32),
     key: u64,
     flags: u64,
 ) -> Result<(), Status> {
@@ -6897,7 +7019,7 @@ fn port_bind_made(
     // The word is looked at in that take, not here: a hot mutation of the object on another hart between a look here and the join would be lost
     // (red epic gate 47913109180). The negative control `fault-bind-told-apart` looks here.
     let early = if cfg!(feature = "fault-bind-told-apart") {
-        Some(reg.derived_signals(obj))
+        Some(reg.derived_shown(obj))
     } else {
         None
     };
@@ -6922,12 +7044,13 @@ fn port_bind_made(
                 // (`bound_add` asserts them)
                 pending: match early {
                     Some(signals) if flags & abi::port_flags::EDGE != 0 => {
-                        signals.unwrap_or(0) & mask
+                        signals.map_or(0, |s| s.for_min(min)) & mask
                     }
                     _ => 0,
                 },
                 armed: true,
                 dead: false,
+                min,
             }));
             p.bindings = p.bindings.saturating_add(1);
             if let Some(signals) = early {
@@ -7288,7 +7411,7 @@ fn rearm_told_apart(v: &mut View<'_, KObj>, port_obj: ObjId, obj: ObjId, at: u32
             b.armed = true;
         }
     });
-    let signals = v.derived_signals(obj);
+    let signals = v.derived_shown(obj);
     v.with_port_settled(port_obj, |q| q.port.as_mut().map(|p| p.note(at, signals)));
 }
 
