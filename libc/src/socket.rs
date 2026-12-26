@@ -263,8 +263,94 @@ struct Shared {
     linger: Linger,
     /// `l_linger` as the program set it, for `getsockopt`.
     linger_secs: i32,
+    /// The count of changes of the options above that the stack keeps (SC1b, `sockshim::optsync`).
+    opt_gen: u64,
     /// The sets to tell of what no signal says (another endpoint, a `shutdown`).
     watchers: Watchers,
+}
+
+impl sockshim::optsync::Stored for Shared {
+    fn value(&self, o: sockshim::optsync::Opt) -> u32 {
+        use sockshim::optsync::Opt;
+        match o {
+            Opt::NoDelay => u32::from(self.nodelay),
+            Opt::SndBuf => self.snd_buf,
+            Opt::RcvBuf => self.rcv_buf,
+            Opt::LingerAbort => u32::from(self.linger == Linger::Abort),
+        }
+    }
+    fn generation(&self) -> u64 {
+        self.opt_gen
+    }
+    fn set_generation(&mut self, g: u64) {
+        self.opt_gen = g;
+    }
+}
+
+/// The stack's name for an option of `optsync`.
+fn option_code(o: sockshim::optsync::Opt) -> u16 {
+    use sockshim::optsync::Opt;
+    match o {
+        Opt::NoDelay => proto::net::option::NODELAY,
+        Opt::SndBuf => proto::net::option::SND_BUF,
+        Opt::RcvBuf => proto::net::option::RCV_BUF,
+        Opt::LingerAbort => proto::net::option::LINGER_ABORT,
+    }
+}
+
+/// Send the library's value of `o` to the stack until no `setsockopt` overlapped the call: the stack ends with the last value stored (SC1b). No lock is held
+/// across a call.
+fn push_option(
+    sock: &SockObj,
+    st: &rt::net::Stream,
+    o: sockshim::optsync::Opt,
+) -> Result<(), c_int> {
+    use sockshim::optsync;
+    optsync::converge(
+        || optsync::read(&*sock.shared.lock(), o),
+        |g| optsync::unchanged(&*sock.shared.lock(), g),
+        |v| st.set_option(option_code(o), v).map_err(errno_of_net),
+    )
+}
+
+/// `setsockopt` of an option the stack keeps: the library's copy changes (`change`) and, with a stream endpoint, the stack is told. The copy and the endpoint are
+/// looked at in one hold of the lock, so the change is wholly before the endpoint becomes the socket's (a `connect` sends it then) or wholly after (this call
+/// sends it). A refusal leaves the copy as it was when no one changed it meanwhile.
+fn set_kept(
+    sock: &SockObj,
+    o: sockshim::optsync::Opt,
+    change: impl FnOnce(&mut Shared),
+) -> Result<(), c_int> {
+    use sockshim::optsync;
+    let (g, ep, prev) = {
+        let mut sh = sock.shared.lock();
+        let prev = (
+            sh.snd_buf,
+            sh.rcv_buf,
+            sh.nodelay,
+            sh.linger,
+            sh.linger_secs,
+        );
+        change(&mut sh);
+        (optsync::bump(&mut *sh), sh.ep.clone(), prev)
+    };
+    let Some(Ep::Stream(st)) = ep.as_deref() else {
+        return Ok(());
+    };
+    if let Err(e) = push_option(sock, st, o) {
+        let mut sh = sock.shared.lock();
+        if optsync::unchanged(&*sh, g) {
+            (
+                sh.snd_buf,
+                sh.rcv_buf,
+                sh.nodelay,
+                sh.linger,
+                sh.linger_secs,
+            ) = prev;
+        }
+        return Err(e);
+    }
+    Ok(())
 }
 
 impl Shared {
@@ -727,9 +813,9 @@ pub unsafe extern "C" fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_
             };
         }
     }
-    let (snd, rcv, nodelay, linger) = {
+    let (snd, rcv, nodelay, linger, opt_gen) = {
         let s = sock.shared.lock();
-        (s.snd_buf, s.rcv_buf, s.nodelay, s.linger)
+        (s.snd_buf, s.rcv_buf, s.nodelay, s.linger, s.opt_gen)
     };
     let begun = with_net(|n| {
         n.begin_connect(
@@ -761,12 +847,23 @@ pub unsafe extern "C" fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_
     };
     sock.publish(Some(ep.clone()));
     drop(ctl);
-    if sock.nonblocking() {
-        return fail(EINPROGRESS);
-    }
     let Ep::Stream(st) = &*ep else {
         return fail(EINVAL);
     };
+    // (a `setsockopt` between the read above and the publish found no endpoint to tell, and sent nothing: the stack is told now, with no lock held. One that came
+    // after the publish told the stack itself: SC1b)
+    if !sockshim::optsync::unchanged(&*sock.shared.lock(), opt_gen) {
+        for o in sockshim::optsync::ALL {
+            if let Err(e) = push_option(&sock, st, o) {
+                let _ctl = sock.ctl.lock();
+                sock.give_up_connect(&ep);
+                return fail(e);
+            }
+        }
+    }
+    if sock.nonblocking() {
+        return fail(EINPROGRESS);
+    }
     let (_, _, ms) = SockObj::half(&sock.tx);
     let deadline = deadline_of(ms);
     // (a wait for a bit: the connect's outcome. A handler ends it with EINTR and the connect goes on, as on Linux; the program's own SO_SNDTIMEO is
@@ -1748,37 +1845,26 @@ pub unsafe extern "C" fn setsockopt(
         Ok(set) => set,
         Err(e) => return fail(e),
     };
-    // What the stack keeps for every holder is sent to it when there is a stream endpoint; before that it is sent with the `Connect` (a size) or
+    // What the stack keeps for every holder (`set_kept`) is sent to it when there is a stream endpoint; before that it is sent with the `Connect` (a size) or
     // as the endpoint is made, and the library keeps it for the socket's own calls.
     let stream = || match sock.endpoint().as_deref() {
         Some(Ep::Stream(_)) => sock.endpoint(),
         _ => None,
-    };
-    // (a call: the stack's own status. When it returns the option is in force, and one the stack refuses fails here, before the library keeps it)
-    let tell = |option: u16, value: u32| -> Result<(), c_int> {
-        if let Some(ep) = stream() {
-            if let Ep::Stream(st) = &*ep {
-                return st.set_option(option, value).map_err(errno_of_net);
-            }
-        }
-        Ok(())
     };
     match set {
         SetOpt::Accept => {}
         // stored clamped to what the stack allows, and sent as the explicit, locked size at the next `connect` or `listen` (T100 (4))
         SetOpt::SndBuf(v) => {
             let v = proto::net::stored_buf(v);
-            if let Err(e) = tell(proto::net::option::SND_BUF, v) {
+            if let Err(e) = set_kept(&sock, sockshim::optsync::Opt::SndBuf, |sh| sh.snd_buf = v) {
                 return fail(e);
             }
-            sock.shared.lock().snd_buf = v;
         }
         SetOpt::RcvBuf(v) => {
             let v = proto::net::stored_buf(v);
-            if let Err(e) = tell(proto::net::option::RCV_BUF, v) {
+            if let Err(e) = set_kept(&sock, sockshim::optsync::Opt::RcvBuf, |sh| sh.rcv_buf = v) {
                 return fail(e);
             }
-            sock.shared.lock().rcv_buf = v;
             if let Some(ep) = stream() {
                 if let Ep::Stream(st) = &*ep {
                     size_receive_end(st, v);
@@ -1800,25 +1886,20 @@ pub unsafe extern "C" fn setsockopt(
             }
         }
         SetOpt::NoDelay(on) => {
-            if let Err(e) = tell(proto::net::option::NODELAY, u32::from(on)) {
+            if let Err(e) = set_kept(&sock, sockshim::optsync::Opt::NoDelay, |sh| sh.nodelay = on) {
                 return fail(e);
             }
-            sock.shared.lock().nodelay = on;
         }
         SetOpt::Linger(l) => {
-            if let Err(e) = tell(
-                proto::net::option::LINGER_ABORT,
-                u32::from(l == Linger::Abort),
-            ) {
-                return fail(e);
-            }
-            {
-                let mut sh = sock.shared.lock();
+            let set = |sh: &mut Shared| {
                 sh.linger = l;
                 sh.linger_secs = match l {
                     Linger::Wait(n) => n as i32,
                     _ => 0,
                 };
+            };
+            if let Err(e) = set_kept(&sock, sockshim::optsync::Opt::LingerAbort, set) {
+                return fail(e);
             }
         }
     }
