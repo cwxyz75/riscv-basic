@@ -1367,7 +1367,11 @@ pub unsafe extern "C" fn getpeername(fd: c_int, addr: *mut c_void, len: *mut u32
     };
     let a = match sock.endpoint().as_deref() {
         Some(Ep::Stream(st)) => st.remote(),
-        Some(Ep::Udp(_)) => sock.tx.lock().peer,
+        // (the stack's record, not this process's copy: a descriptor shared across a `fork` may have been connected elsewhere since)
+        Some(Ep::Udp(u)) => match u.query(false) {
+            Ok(q) if q.remote != ([0; 4], 0) => Some(q.remote),
+            _ => None,
+        },
         _ => None,
     };
     match a {
