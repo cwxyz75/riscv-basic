@@ -21,10 +21,11 @@
 //! **What differs from Linux, by design** (recorded here and in TEST-TOOLS.md's SKT3 row, not as a decision number): the time-outs and a positive linger time are copied, not shared;
 //! a stream socket has its port at `listen`, not at `bind(0)` (a program that binds port 0 and asks `getsockname` before `listen` gets 0: the tests use fixed ports); a `SO_SNDBUF` or
 //! `SO_RCVBUF` set on a listener after `listen` reaches no accepted connection, in any holder (the stack takes the sizes at `listen`; Linux's accepted socket inherits the current ones);
-//! **`SO_RCVBUF` is a ceiling, not a promise** (T409, OD457): `getsockopt` reports twice what was stored, as Linux does, and the library sets its end's capacity to that figure
-//! (`socket_set_capacity`), but what a receiver that does not read holds is about four fifths of it (a queue of pages: what the stack delivers in pieces fills the page it is in, and
-//! the stack's own buffer holds the rest), as Linux's `SO_RCVBUF` is not what is delivered either. The pages of the end are the program's own (its job pays for them, not the stack's),
-//! so what the figure can reach is the program's job's kernel-byte limit, not what the other connections of the stack use.
+//! **`SO_RCVBUF`** (T409, OD457): `getsockopt` reports twice what was stored, as Linux does, and the library sets its end's capacity to that figure (`socket_set_capacity`, rounded up to a
+//! page); a receiver that does not read holds all of it, whatever sizes the stack delivers in (the kernel stages a write for the tail page it finds, so no page is left part empty: before
+//! T409's cause was found a queue filled by writes of 1,460 to 10,000 bytes held only 62 to 82 percent of its capacity). The pages of the end are the program's own (its job pays for them,
+//! not the stack's: the program makes the pair, `rt::net`), so what the figure can reach is the program's job's kernel-byte limit, not what the other connections of the stack use. The
+//! stack's own receive buffer holds more beyond it (Linux's `SO_RCVBUF` bounds a socket's memory, this one the bytes the end itself holds).
 //! **`SO_RCVLOWAT`** (T410) is the end's own, in the kernel, so every holder and every `poll` sees it: a stream is readable only once that many bytes are queued or the stream has ended
 //! (a datagram socket takes the option and ignores it, as Linux's UDP does); a blocking `recv` waits for `min(lowat, len)` bytes; `MSG_PEEK | MSG_WAITALL` waits for all of `len` by raising
 //! the mark for the length of the wait (another holder's `poll` sees the raised mark meanwhile). A mark above what the queue can hold, or a full queue of small pieces, is readable once

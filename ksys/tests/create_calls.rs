@@ -1014,30 +1014,6 @@ mod payer {
             .0
         }
 
-        /// `socket_create` with both words of its arguments (T409), answering the two handles.
-        pub fn socket_create_words(
-            &mut self,
-            first: u64,
-            second: u64,
-        ) -> Result<(u64, u64), Status> {
-            let p = self.us.shared.procs.get(&1).unwrap();
-            let mut c = ksys::JobCtx {
-                o: ksys::ObjCtx {
-                    objs: kcore::ipc::Kobjs::new(&self.us.shared.reg, &mut self.us.sec),
-                    handles: ksys::Handles::new(&p.handles),
-                    job: self.a,
-                    faults: ksys::Faults::default(),
-                    timer: Default::default(),
-                },
-                jobs: &mut self.jobs,
-                lent: None,
-            };
-            let call = ksys::ledger_call_of(nr::SOCKET_CREATE, None).unwrap();
-            ksys::ledger_call(call, [first, second, 0, 0, 0, 0], &mut c)
-                .map(|(x, y)| (x.unwrap(), y.unwrap()))
-                .map_err(|e| e.0)
-        }
-
         /// Run the call `name` with the job argument `job` (for `job_create` the parent; for `thread_spawn`, which has none, ignored: the target process is in B).
         pub fn run(&mut self, name: &str, job: u64) -> Result<(), Status> {
             let status = |r: Option<ksys::Reply>| {
@@ -1298,93 +1274,6 @@ fn charged(r: &R, job: JobId, name: &str) -> u64 {
         "thread_spawn" => r.used(job, Resource::Threads),
         _ => r.used(job, Resource::Objects),
     }
-}
-
-/// T409: `socket_create`'s second word names the job the second end is charged to (0 or the first word: the one job, the old call). The first word's checks come first, then the second's
-/// (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED for a job handle without MANAGE, ACCESS_DENIED for a creation policy), and a refusal of the second leaves the first job charged nothing.
-#[test]
-fn a_socket_pairs_two_ends_are_charged_to_the_two_jobs_the_words_name() {
-    // one end each
-    let mut r = R::new(0, 0);
-    let (a0, b0) = (
-        r.used(r.a, Resource::Objects),
-        r.used(r.b, Resource::Objects),
-    );
-    let (kb_a, kb_b) = (
-        r.used(r.a, Resource::KernelBytes),
-        r.used(r.b, Resource::KernelBytes),
-    );
-    let bm = r.b_manage;
-    r.socket_create_words(0, bm)
-        .expect("a pair across two jobs");
-    assert_eq!(
-        r.used(r.a, Resource::Objects),
-        a0 + 1,
-        "the caller's own job pays for the first end"
-    );
-    assert_eq!(
-        r.used(r.b, Resource::Objects),
-        b0 + 1,
-        "the named job for the second"
-    );
-    assert_eq!(
-        r.used(r.a, Resource::KernelBytes) - kb_a,
-        r.used(r.b, Resource::KernelBytes) - kb_b,
-        "the same bytes each: an end's body and its reserved page"
-    );
-    // the second word the same as the first, or 0: one job pays for both
-    for (first, second) in [(bm, 0), (bm, bm)] {
-        let mut r = R::new(0, 0);
-        let (a0, b0) = (
-            r.used(r.a, Resource::Objects),
-            r.used(r.b, Resource::Objects),
-        );
-        r.socket_create_words(first, second)
-            .expect("one job for both ends");
-        assert_eq!(r.used(r.b, Resource::Objects), b0 + 2, "{first} {second}");
-        assert_eq!(r.used(r.a, Resource::Objects), a0);
-    }
-    // the second word's errors, in the order of the first's, with nothing charged or made
-    for (label, pick, want) in [
-        ("without MANAGE", 0, Status::AccessDenied),
-        ("of another kind", 1, Status::WrongType),
-        ("stale", 2, Status::BadHandle),
-    ] {
-        let mut r = R::new(0, 0);
-        let h = [r.b_plain, r.wrong, r.stale][pick];
-        let before = r.fingerprint();
-        assert_eq!(
-            r.socket_create_words(0, h).err(),
-            Some(want),
-            "second word {label}"
-        );
-        assert_eq!(r.fingerprint(), before, "{label}: nothing changed");
-    }
-    // a second job that cannot pay for an end: the pair is refused, and the first job is charged nothing
-    let mut r = R::new(0, 0);
-    let a_before = (
-        r.used(r.a, Resource::Objects),
-        r.used(r.a, Resource::KernelBytes),
-    );
-    r.jobs
-        .set_limits(
-            r.b,
-            kcore::job::Limits {
-                objects: 0,
-                ..kcore::job::Limits::UNLIMITED
-            },
-        )
-        .unwrap();
-    let bm = r.b_manage;
-    assert_eq!(r.socket_create_words(0, bm).err(), Some(Status::Quota));
-    assert_eq!(
-        (
-            r.used(r.a, Resource::Objects),
-            r.used(r.a, Resource::KernelBytes)
-        ),
-        a_before,
-        "the first job's charge was given back"
-    );
 }
 
 #[test]

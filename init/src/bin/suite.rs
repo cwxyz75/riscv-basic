@@ -33062,66 +33062,6 @@ fn a_writer_sizes_the_queue_its_writes_fill() -> Outcome {
     Ok(())
 }
 
-/// T409: `socket_create`'s second word names the job the second end is charged to. A pair made by one program for two jobs charges each end (its object, its reserved page and every page
-/// written to it) to the job of that end, so the program that reads a queue pays for the queue it asked for whoever made the pair: a writer that fills the first end's queue is the
-/// first job's cost, and the second job's kernel bytes do not move.
-fn a_sockets_two_ends_are_charged_to_the_jobs_their_words_name() -> Outcome {
-    let root = root_job()?;
-    let j1 = job_kb(root, u64::MAX, u64::MAX, u64::MAX, u64::MAX)?;
-    let j2 = job_kb(root, u64::MAX, u64::MAX, u64::MAX, u64::MAX)?;
-    let r = ok(sys::socket_create_split(j1, j2), "a pair across two jobs")?;
-    let (x, y) = (r.a1 as u64, r.a2 as u64);
-    ensure_eq!(job_use(j1, R::Objects)?.0, 1, "the first job has one end");
-    ensure_eq!(job_use(j2, R::Objects)?.0, 1, "and the second job has one");
-    let (k1, k2) = (
-        job_use(j1, R::KernelBytes)?.0,
-        job_use(j2, R::KernelBytes)?.0,
-    );
-    ensure_eq!(
-        k1,
-        k2,
-        "an end's body and its reserved page are the same in each"
-    );
-    // y writes into x's queue: the first job's pages
-    let block = [6u8; 4096];
-    for _ in 0..3 {
-        ok(
-            sys::socket_write(y, block.as_ptr(), block.len()),
-            "a page to the first end",
-        )?;
-    }
-    ensure!(
-        job_use(j1, R::KernelBytes)?.0 > k1,
-        "pages in the first end's queue are the first job's"
-    );
-    ensure_eq!(
-        job_use(j2, R::KernelBytes)?.0,
-        k2,
-        "and the second job's kernel bytes did not move"
-    );
-    // a second word of 0, or the same as the first, is the one job
-    let one = ok(sys::socket_create_split(j1, 0), "a pair in one job")?;
-    ensure_eq!(job_use(j1, R::Objects)?.0, 3, "both ends in the first job");
-    // a job that cannot pay for its end refuses the pair, and the other is charged nothing
-    let tiny = job_kb(root, u64::MAX, u64::MAX, u64::MAX, 1)?;
-    let before = job_use(j1, R::KernelBytes)?.0;
-    ensure_eq!(
-        st(sys::socket_create_split(j1, tiny)),
-        Some(S::Quota),
-        "the second job is at its limit"
-    );
-    ensure_eq!(
-        job_use(j1, R::KernelBytes)?.0,
-        before,
-        "the first job's charge was given back"
-    );
-    ensure_eq!(job_use(j1, R::Objects)?.0, 3, "and its count");
-    for h in [x, y, one.a1 as u64, one.a2 as u64, j1, j2, tiny] {
-        sys::handle_close(h);
-    }
-    Ok(())
-}
-
 fn socket_syscalls() -> Outcome {
     let (a, b) = socket()?;
     let mut buf = [0u8; 16];
@@ -75656,10 +75596,6 @@ pub fn app_main() -> i32 {
         (
             "a_writer_sizes_the_queue_its_writes_fill",
             a_writer_sizes_the_queue_its_writes_fill,
-        ),
-        (
-            "a_sockets_two_ends_are_charged_to_the_jobs_their_words_name",
-            a_sockets_two_ends_are_charged_to_the_jobs_their_words_name,
         ),
         (
             "a_write_all_refused_for_quota_fails_at_once_with_one_call",

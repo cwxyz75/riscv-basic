@@ -1,6 +1,6 @@
 ok: SO_RCVBUF of 200000 is reported as 400000
 ok: connect
 ok: with no reader, a receiver that asked for a large buffer holds more than 64 KiB
-ok: the receiver's end holds most of what it asked for, and no more: the figure is a ceiling
+ok: the receiver's end holds what it asked for, to the page, and no more
 ok: and every byte is then read
 all ok
