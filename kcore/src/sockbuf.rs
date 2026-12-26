@@ -575,6 +575,20 @@ impl SockBuf {
         self.readable() && (reached || ended || !self.writable())
     }
 
+    /// The **fill** of the end (D32): what a waiter's own byte count is compared with, so that a wait carries its threshold and the end's mark is no wait's to change. 0 while a read
+    /// can take nothing (`!readable()`: nothing queued, or a read holds the pages out); `usize::MAX` when what is queued is all there will be or all the peer can add (the stream
+    /// has `ended`, or `!writable()`: the cases in which a reader is told whatever the mark, [`SockBuf::readable_with`]); else the bytes queued. A waiter with the count `n`
+    /// (at least 1) is told READABLE exactly when `fill() >= n` (`Shown::for_min`); the end's own READABLE is the same test with the end's mark.
+    pub fn fill(&self, ended: bool) -> usize {
+        if !self.readable() {
+            0
+        } else if ended || !self.writable() {
+            usize::MAX
+        } else {
+            self.queued
+        }
+    }
+
     /// The low-water mark in bytes (1 until set).
     pub fn watermark(&self) -> usize {
         self.watermark

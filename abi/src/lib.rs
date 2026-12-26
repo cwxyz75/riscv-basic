@@ -733,8 +733,12 @@ pub mod port_flags {
     /// the last report and the binding is then quiet until the next such mutation, whatever the level. With `ONESHOT` it is reported once and disarmed until
     /// `port_rearm`, which does not report the level. A binding made EDGE reports the bits of its mask that are set when it is made, once.
     pub const EDGE: u64 = 2;
+    /// The binding carries its own **byte count** (D32, ABI 41.2): the call's sixth word, 1 to `u32::MAX`, is the count, and the binding's READABLE means "at least that many
+    /// bytes are queued, or the stream has ended, or the peer can add no more", whatever the end's low-water mark (`SO_RCVLOWAT`, which only the end's own READABLE follows).
+    /// The mask must name READABLE and the object must be a stream socket end. Without the flag the sixth word is not read.
+    pub const BYTES: u64 = 4;
     /// Every flag defined.
-    pub const ALL: u64 = ONESHOT | EDGE;
+    pub const ALL: u64 = ONESHOT | EDGE | BYTES;
 }
 
 /// Device domains (IOMMU-SPEC 4, 7.4): the `access` word of `iodomain_map` and the words `iodomain_fault_read` returns.
@@ -1728,6 +1732,10 @@ pub mod syscall {
         /// A bit set before the caller closes its end (or shuts the socket down) is seen no later than PEER_CLOSED (WRITE_CLOSED): INVARIANTS K1-ORDER.
         OBJECT_SIGNAL_PEER = 19,
         OBJECT_WAIT = 33,
+        /// `object_wait_bytes(handle, mask, deadline, bytes)` (D32, ABI 41.2): `object_wait` of a stream socket end whose READABLE means **at least `bytes` queued** (1 to `u32::MAX`; or
+        /// the stream has ended, or the peer can add no more) for this wait alone: the end's low-water mark (`socket_set_watermark`) is neither read nor written, so a wait is never a
+        /// write to the end, and a waiter killed in it leaves nothing behind. `mask` must name READABLE (INVALID_ARGS); WRONG_TYPE for an object that is not a socket end.
+        OBJECT_WAIT_BYTES = 5,
         /// `object_get_info(handle, topic, buffer, size) -> (actual, avail)` (AC5): the one introspection call (`info`).
         OBJECT_GET_INFO = 34,
         /// `timer_create(job) -> timer` (OF1): a timer charged to the job (0: the caller's own).

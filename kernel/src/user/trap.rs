@@ -3089,6 +3089,7 @@ pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
         | nr::PORT_QUEUE
         | nr::MEMORY_PRESSURE_CREATE
         | nr::OBJECT_WAIT
+        | nr::OBJECT_WAIT_BYTES
         | nr::PORT_WAIT_MANY
         | nr::CHANNEL_CALL
         | nr::CHANNEL_CALL_RESUME
@@ -3259,6 +3260,7 @@ fn thread_resume_free(cx: &mut super::call::CallCx, tid: Tid, pid: u64) -> Reply
 fn sleeping_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Option<Reply> {
     match n {
         nr::OBJECT_WAIT => Some(super::waits::object_wait(cx, a)),
+        nr::OBJECT_WAIT_BYTES => Some(super::waits::object_wait_bytes(cx, a)),
         nr::PORT_WAIT_MANY => Some(super::waits::port_wait_many(cx, a)),
         nr::CHANNEL_CALL => Some(super::waits::channel_call(cx, a)),
         nr::CHANNEL_CALL_RESUME => Some(super::waits::channel_call_resume(cx, a)),

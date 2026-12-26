@@ -784,6 +784,25 @@ pub mod sys {
             [h as usize, mask as usize, deadline as usize, 0, 0, 0],
         )
     }
+    /// `object_wait` of a stream socket end whose READABLE means **at least `bytes` queued** for this wait alone (D32, ABI 41.2; `deadline` in milliseconds as `object_wait`'s):
+    /// the end's low-water mark is neither read nor written. `mask` must name READABLE.
+    pub fn object_wait_bytes(h: u64, mask: u32, bytes: u32, deadline: u64) -> Ret {
+        object_wait_bytes_ns(h, mask, bytes, deadline_ns(deadline))
+    }
+    /// `object_wait_bytes` with the deadline in nanoseconds.
+    pub fn object_wait_bytes_ns(h: u64, mask: u32, bytes: u32, deadline: u64) -> Ret {
+        syscall(
+            OBJECT_WAIT_BYTES,
+            [
+                h as usize,
+                mask as usize,
+                deadline as usize,
+                bytes as usize,
+                0,
+                0,
+            ],
+        )
+    }
     /// `object_get_info(handle, topic, buffer, size)` (AC5): `a1` the bytes written (`actual`), `a2` the record's size (`avail`).
     pub fn object_get_info(h: u64, topic: u64, buf: &mut [u8]) -> Ret {
         object_get_info_raw(h, topic, buf.as_mut_ptr() as usize, buf.len())
@@ -1815,6 +1834,28 @@ pub mod sys {
                 key as usize,
                 flags as usize,
                 0,
+            ],
+        )
+    }
+    /// `port_bind` of a stream socket end with the binding's own byte count (`abi::port_flags::BYTES`, D32, ABI 41.2): its READABLE means at least `bytes` are queued (or the stream
+    /// has ended, or the peer can add no more), whatever the end's low-water mark. `flags` is the other flags (`ONESHOT`, `EDGE`).
+    pub fn port_bind_bytes(
+        port: u64,
+        object: u64,
+        mask: u32,
+        key: u64,
+        flags: u64,
+        bytes: u32,
+    ) -> Ret {
+        syscall(
+            PORT_BIND,
+            [
+                port as usize,
+                object as usize,
+                mask as usize,
+                key as usize,
+                (flags | abi::port_flags::BYTES) as usize,
+                bytes as usize,
             ],
         )
     }

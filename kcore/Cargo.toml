@@ -28,6 +28,9 @@ fault-socket-need-cleared-on-read = []
 # T410's negative control (`socket_watermark_loom`, loom and shuttle, must fail with it): READABLE needs the queue to be *past* the mark, not at it, so a reader whose mark is exactly what the writers
 # send is never told (every thread sleeps).
 fault-socket-watermark-strict = []
+# D32's negative control (`wait_threshold_loom`, loom and shuttle, must fail with it): a waiter's byte count is *passed*, not reached (`Shown::for_min`), so a waiter that asks for exactly the bytes that
+# arrive is never told (every thread sleeps).
+fault-wait-threshold-strict = []
 # STR14's negative control (`hold_prio_loom`, loom and shuttle, must fail with it): a hold node's edge is moved (ended and made again) without a new generation, so a walk in flight along the old edge writes into the old holder.
 fault-hold-node-stale-retarget = []
 # STR7's negative control (`holders_loom`, loom and shuttle, must fail with it): the memory worker's settle of NO_HOLDERS raises the level without reading the count again.

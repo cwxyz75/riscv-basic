@@ -192,11 +192,23 @@ fn wait_on((object, mask): (u64, u32), deadline: u64, ms: u64) -> Result<(), c_i
 }
 
 /// [`wait_on`] for a receive: the wait also ends when another process that holds the socket calls `shutdown(SHUT_RD)` (the description event's bit, DSC3), as it does when this process does.
-fn wait_to_read(sock: &SockObj, own: (u64, u32), deadline: u64, ms: u64) -> Result<(), c_int> {
+/// With `bytes` (D32; 0: none) the wait is for READABLE as that many queued bytes, the wait's own count (the end's mark is not touched).
+fn wait_to_read(
+    sock: &SockObj,
+    own: (u64, u32),
+    deadline: u64,
+    ms: u64,
+    bytes: u32,
+) -> Result<(), c_int> {
     let Some(shut) = sock.flags.gate().shut_rd_binding() else {
-        return wait_on(own, deadline, ms);
+        return match crate::sig::wait_any_bytes(&[own], &[bytes], deadline, ms == 0) {
+            crate::sig::Wait::Ready(_) => Ok(()),
+            crate::sig::Wait::Timeout => Err(EAGAIN),
+            crate::sig::Wait::Interrupted => Err(EINTR),
+            crate::sig::Wait::NoRoom => Err(ENOMEM),
+        };
     };
-    match crate::sig::wait_any(&[own, shut], deadline, ms == 0) {
+    match crate::sig::wait_any_bytes(&[own, shut], &[bytes], deadline, ms == 0) {
         crate::sig::Wait::Ready(_) => Ok(()),
         crate::sig::Wait::Timeout => Err(EAGAIN),
         crate::sig::Wait::Interrupted => Err(EINTR),
@@ -1090,7 +1102,7 @@ pub fn sock_recvv(
                 total,
                 fl.peek && fl.waitall,
                 &mut || !nonblock(),
-                &mut || wait_to_read(sock, st.read_wait(), deadline, ms),
+                &mut |n| wait_to_read(sock, st.read_wait(), deadline, ms, n),
             )
             .err();
             // (a peek ends at the first look: it takes nothing, so going on would see the same bytes)
@@ -1145,11 +1157,11 @@ pub fn sock_recvv(
                             total - done,
                             fl.peek && fl.waitall,
                             &mut || true,
-                            &mut || wait_to_read(sock, st.read_wait(), deadline, ms),
+                            &mut |n| wait_to_read(sock, st.read_wait(), deadline, ms, n),
                         );
                         let waited = match waited {
                             Ok(true) => Ok(()),
-                            Ok(false) => wait_to_read(sock, st.read_wait(), deadline, ms),
+                            Ok(false) => wait_to_read(sock, st.read_wait(), deadline, ms, 0),
                             Err(e) => Err(e),
                         };
                         if let Err(e) = waited {
@@ -1209,7 +1221,7 @@ pub fn sock_recvv(
                     if nonblock() {
                         return failn(EAGAIN);
                     }
-                    if let Err(e) = wait_to_read(sock, u.recv_wait_with_error(), deadline, ms) {
+                    if let Err(e) = wait_to_read(sock, u.recv_wait_with_error(), deadline, ms, 0) {
                         return failn(e);
                     }
                     if sock.shut_rd() {

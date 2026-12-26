@@ -17,7 +17,7 @@
 //! queue is the state, and the kernel orders two holders' reads. `Side::scratch` is a leaf (the copy to and from the program's memory). **Two processes** that share the description
 //! may split the bytes between them, as on Linux, and the channel gives each side message (or each part of one) to one of them; a reader that takes bytes while another takes the
 //! message looks again from the counts. **While another process's read of a prefix of a side message is between its take and its commit
-//! (D34, ABI 41.2) the end is busy** (`PREFIX_FREE` is down, and a peek of a prefix is BAD_STATE): this receive does not look past the held message and does not read the socket, it
+//! (D34, ABI 41.3) the end is busy** (`PREFIX_FREE` is down, and a peek of a prefix is BAD_STATE): this receive does not look past the held message and does not read the socket, it
 //! waits for `PREFIX_FREE` (`Got::BlockSide`: the wait of one call of the kernel's, which waits for nothing; a non-blocking description waits for it too, as Linux's read waits for the
 //! socket's lock) and looks again, so the rest of a message is never given after the bytes that follow it. The one thing a second process can still do is read bytes past a message
 //! another reads **between that one's counts and its read of the socket** (the read has no bound but its length): the rights are then given a call late (never early, never twice, never
