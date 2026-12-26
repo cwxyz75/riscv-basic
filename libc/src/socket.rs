@@ -779,9 +779,17 @@ pub fn sock_recvv(
             // (a peek ends at the first look: it takes nothing, so going on would see the same bytes)
             let all = fl.waitall && !fl.peek;
             let mut done = 0;
+            // (`MSG_TRUNC` on a stream discards the bytes instead of copying them, so the buffer may be NULL: they are read into a scratch buffer, a page a call at most)
+            let mut scratch = [0u8; 4096];
             loop {
                 let window;
-                let part = if done == 0 && total <= rt::abi::limits::SOCKET_IO_MAX {
+                let discard = [[
+                    scratch.as_mut_ptr() as u64,
+                    (total - done).min(scratch.len()) as u64,
+                ]];
+                let part = if fl.trunc && !fl.peek {
+                    &discard[..]
+                } else if done == 0 && total <= rt::abi::limits::SOCKET_IO_MAX {
                     iov
                 } else {
                     match crate::sig::iov_window(iov, done, rt::abi::limits::SOCKET_IO_MAX) {
@@ -837,7 +845,7 @@ pub fn sock_recvv(
                     if peer.is_some_and(|p| p != (d.src, d.port)) {
                         // (a connected UDP socket sees only its peer's datagrams: a stranger's is taken and dropped, a peek's too)
                         if fl.peek {
-                            let _ = u.try_recv();
+                            u.drop_front_from(d.src, d.port);
                         }
                         continue;
                     }
@@ -1210,13 +1218,25 @@ pub(crate) fn sock_count(sock: &SockRef, outq: bool) -> Result<c_int, c_int> {
             if outq {
                 return Ok(0);
             }
-            match u.try_peek() {
-                Ok(d) => Ok(clamp(d.payload.len() as u64)),
-                Err(NetError::WouldBlock) => Ok(0),
-                Err(e) => Err(errno_of_net(e)),
+            // (a connected socket sees only its peer's datagrams: a stranger's at the front is dropped first, as Linux never queues one)
+            loop {
+                match u.try_peek() {
+                    Ok(d) => {
+                        let peer = sock.rx.lock().peer;
+                        if peer.is_some_and(|p| p != (d.src, d.port)) {
+                            u.drop_front_from(d.src, d.port);
+                            continue;
+                        }
+                        return Ok(clamp(d.payload.len() as u64));
+                    }
+                    Err(NetError::WouldBlock) => return Ok(0),
+                    Err(e) => return Err(errno_of_net(e)),
+                }
             }
         }
-        _ => Err(EINVAL),
+        Some(Ep::Listener(_)) => Err(EINVAL),
+        // (nothing yet: a socket not connected or not yet used holds nothing, as on Linux)
+        _ => Ok(0),
     }
 }
 

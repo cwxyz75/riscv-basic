@@ -437,10 +437,25 @@ impl Udp {
             let closed = peer_closed(self.ch);
             let mut buf: FVec<u8> = FVec::try_with_capacity(2048)?;
             buf.try_resize(2048, 0)?;
-            let r = {
+            let r;
+            let mut notice = false;
+            {
                 let _one = self.reading.lock();
-                sys::channel_peek(self.ch, buf.as_mut_ptr(), buf.len())
-            };
+                r = sys::channel_peek(self.ch, buf.as_mut_ptr(), buf.len());
+                if r.status == 0
+                    && matches!(
+                        pn::decode_ep_event(&buf[..r.a1.min(2048)]),
+                        Some(EpEvent::Notice { .. })
+                    )
+                {
+                    // (a notice is not a datagram: taken under the same hold as the peek, so that no other reader's datagram is taken in its place)
+                    let _ = try_event(self.ch)?;
+                    notice = true;
+                }
+            }
+            if notice {
+                continue;
+            }
             if r.status == Status::ShouldWait.code() {
                 return Err(if closed {
                     NetError::Closed
@@ -466,12 +481,25 @@ impl Udp {
                         dropped,
                     })
                 }
-                Some(EpEvent::Notice { .. }) => {
-                    // (a notice is not a datagram: take it, as a receive does, and look at the next)
-                    let _one = self.reading.lock();
-                    let _ = try_event(self.ch)?;
-                }
                 _ => return Err(NetError::Garbled),
+            }
+        }
+    }
+
+    /// Takes the datagram at the front if it is from `(src, port)` (decided and taken under one hold, so that another reader's is never taken in its place).
+    pub fn drop_front_from(&self, src: [u8; 4], port: u16) {
+        let _one = self.reading.lock();
+        let mut buf = [0u8; 2048];
+        let r = sys::channel_peek(self.ch, buf.as_mut_ptr(), buf.len());
+        if r.status != 0 {
+            return;
+        }
+        if let Some(EpEvent::Recv {
+            src: s, port: p, ..
+        }) = pn::decode_ep_event(&buf[..r.a1.min(2048)])
+        {
+            if s == src && p == port {
+                let _ = try_event(self.ch);
             }
         }
     }

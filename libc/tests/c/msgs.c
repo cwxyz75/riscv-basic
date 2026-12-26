@@ -250,7 +250,7 @@ static void datagram_test(void) {
     CHECK((m.msg_flags & MSG_TRUNC) != 0, "and says the datagram was cut (MSG_TRUNC in msg_flags)");
     CHECK(m.msg_namelen == sizeof from && from.sin_family == AF_INET && from.sin_port == aa.sin_port, "its source is the sender's port");
     CHECK(nread(b) == 13, "a peek takes nothing");
-#ifdef __linux__
+#if defined(__linux__) || !defined(STANDALONE)
     memset(got, 0, sizeof got);
     n = recv(b, got, 4, MSG_PEEK | MSG_TRUNC);
     CHECK(n == 13, "MSG_TRUNC makes the result the datagram's real length, 13, though 4 were copied");
@@ -264,7 +264,7 @@ static void datagram_test(void) {
     errno = 0;
     CHECK(recv(b, got, 4, MSG_DONTWAIT) < 0 && errno == EAGAIN, "no datagram: EAGAIN");
 
-#ifdef __linux__
+#if defined(__linux__) || !defined(STANDALONE)
     /* sendmmsg and recvmmsg */
     struct mmsghdr mm[3];
     struct iovec v[3];

@@ -2380,7 +2380,13 @@ fn pipe_size(s: &Stream, cmd: c_int, arg: c_int) -> c_int {
             r.capacity
         } else {
             // (the read end's capacity: what is queued there and what it could still take)
-            r.peer_written.saturating_sub(r.peer_read) + r.peer_room
+            let n = r.peer_written.saturating_sub(r.peer_read) + r.peer_room;
+            // (a reader that has closed has no room to report: the default, which is what a pipe is unless its reader resized it)
+            if n == 0 {
+                rt::abi::limits::SOCKET_CAPACITY_DEFAULT as u64
+            } else {
+                n
+            }
         };
         return cap
             .next_multiple_of(rt::abi::limits::SOCKET_PAGE as u64)
