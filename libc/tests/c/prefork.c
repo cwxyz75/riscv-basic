@@ -497,17 +497,21 @@ static void udppeer_test(void) {
 
 /* ---------------------------------------------------------------------------------------------------- cost, shutrd, udpexec */
 
-/* the system calls of `n` receives that find their byte at once, and of `n` sends of one byte */
-static unsigned long recv_calls(int c, int peer, int n) {
+/* the system calls of `n` receives of `len` (at most 4) bytes that find them at once, and of `n` sends of one byte */
+static unsigned long recv_calls_of(int c, int peer, int n, int len) {
     char b[4];
     unsigned long total = 0;
     for (int i = 0; i < n; i++) {
-        if (send(peer, "x", 1, 0) != 1 || !wait_readable(c, LIMIT)) return (unsigned long)-1;
+        if (send(peer, "xxxx", len, 0) != len || !wait_readable(c, LIMIT)) return (unsigned long)-1;
         unsigned long before = os_syscalls();
-        if (recv(c, b, 1, 0) != 1) return (unsigned long)-1;
+        if (recv(c, b, len, 0) != len) return (unsigned long)-1;
         total += os_syscalls() - before;
     }
     return total;
+}
+
+static unsigned long recv_calls(int c, int peer, int n) {
+    return recv_calls_of(c, peer, n, 1);
 }
 
 static unsigned long send_calls(int c, int n) {
@@ -523,6 +527,11 @@ static void cost_test(void) {
     int c, s;
     CHECK(pair_of_tcp(&c, &s, NULL) == 0, "a connection over the loopback");
     unsigned long own_recv = recv_calls(c, s, 20), own_send = send_calls(c, 20);
+    /* a receive of more than one byte that finds them waits for its count first (D32): the same cost, shared or not, on a stream of the stack and on an AF_UNIX one */
+    unsigned long own_recv4 = recv_calls_of(c, s, 20, 4);
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "a pair of AF_UNIX streams");
+    unsigned long own_unix1 = recv_calls_of(sv[0], sv[1], 20, 1), own_unix4 = recv_calls_of(sv[0], sv[1], 20, 4);
     int gate[2];
     CHECK(pipe(gate) == 0, "a pipe to hold a child");
     pid_t k = fork();
@@ -533,8 +542,15 @@ static void cost_test(void) {
         _exit(0);
     }
     unsigned long shared_recv = recv_calls(c, s, 20), shared_send = send_calls(c, 20);
+    unsigned long shared_recv4 = recv_calls_of(c, s, 20, 4);
+    unsigned long shared_unix1 = recv_calls_of(sv[0], sv[1], 20, 1), shared_unix4 = recv_calls_of(sv[0], sv[1], 20, 4);
     CHECK(own_recv != (unsigned long)-1 && shared_recv != (unsigned long)-1, "receives that find their byte");
     CHECK(shared_recv <= own_recv, "a receive on a socket another process holds makes no more system calls than on one only this process holds");
+    CHECK(own_recv4 != (unsigned long)-1 && shared_recv4 != (unsigned long)-1, "receives of 4 bytes that find them");
+    CHECK(shared_recv4 <= own_recv4, "a receive of 4 bytes on a socket another process holds makes no more system calls than on one only this process holds");
+    CHECK(own_unix1 != (unsigned long)-1 && shared_unix1 != (unsigned long)-1 && own_unix4 != (unsigned long)-1 && shared_unix4 != (unsigned long)-1, "AF_UNIX receives that find their bytes");
+    CHECK(shared_unix1 <= own_unix1 && shared_unix4 <= own_unix4, "an AF_UNIX receive on a stream another process holds makes no more system calls than on one only this process holds");
+    CHECK(own_unix4 <= own_unix1 + 20 * 2, "an AF_UNIX receive of 4 bytes that finds them costs at most two more system calls than one of 1 byte");
     CHECK(own_send != (unsigned long)-1 && shared_send != (unsigned long)-1, "sends that find room");
     CHECK(shared_send <= own_send, "a send on a socket another process holds makes no more system calls");
     /* a datagram socket: connected, then shared: its address-less sends are one system call each, as before */
@@ -560,6 +576,8 @@ static void cost_test(void) {
     close(s);
     close(a);
     close(u);
+    close(sv[0]);
+    close(sv[1]);
 }
 
 /* `shutdown(SHUT_RD)` by another process that holds the socket ends this process's blocked receive with the end of the stream, with no byte read */

@@ -1194,6 +1194,8 @@ fn debug_stat_view(objs: &ipc::Kobjs, p: &Caller<'_>, a: [u64; 6]) -> Reply {
         // starts the counts from 0; 1 when done, 0 when the set (four threads) is full)
         347 => u64::from(crate::lockcheck::watch(a[2] == 1, thread::current() as u64)),
         332 => crate::ledger::PRESSURE.commit_available(),
+        // (441, the suite: the threads asleep on the object the handle `a[2]` names, `u64::MAX` for a handle that names none; the proof that a thread is asleep on THIS object)
+        441 => ipc::debug_waiters_on(objs, &handles, Handle(a[2])).unwrap_or(u64::MAX),
         // (OMM3, test kernels: the calling thread's next `vmo_commit` answers NO_MEMORY before it does anything, so its reclaim pass and retry run)
         #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
         375 => {

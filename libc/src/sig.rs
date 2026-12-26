@@ -602,6 +602,17 @@ fn wait_from(
     }
 }
 
+/// Whether object `h` already shows `mask` for the count `need` (as [`wait_any_bytes`] reads it: `waitcore::CAPPED` caps it at the end's mark): one `object_wait_bytes` with a deadline
+/// that has passed, which never sleeps. A call that finds its bytes pays this one system call, not a wait on the whole set of its objects.
+pub(crate) fn probe_bytes(h: u64, mask: u32, need: u64) -> bool {
+    let flags = if need & waitcore::CAPPED != 0 {
+        rt::abi::wait_flags::CAPPED
+    } else {
+        0
+    };
+    sys::object_wait_bytes(h, mask, need as u32, flags, 0).status() == Some(Status::Ok)
+}
+
 /// Sleep on one object: `None` to look again (the deadline passed, or the sleep was interrupted).
 fn sleep_on(h: u64, mask: u32, need: u64, until: u64) -> Option<Wait> {
     let r = if need == 0 {

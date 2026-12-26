@@ -7650,6 +7650,13 @@ pub fn debug_of(
     resolve(reg, table, h, Some(abi::info::kind::DEBUG), need).map(|_| ())
 }
 
+/// How many threads wait on the object that `h` names (any right: the debug resource's holder looks): `None` if `h` names nothing. The suite's proof that a thread is asleep on
+/// one object (`debug_stat` 441), where the kernel's whole count of sleeps (`debug_stat` 0) could be another thread's.
+pub fn debug_waiters_on(reg: &Registry<KObj>, table: &dyn Lookup, h: Handle) -> Option<u64> {
+    let r = resolve(reg, table, h, None, Rights::NONE).ok()?;
+    Some(reg.obs_waiting_on(r.id) as u64)
+}
+
 /// A new interrupt object for PLIC source `irq` (the caller has checked the resource, the range
 /// and that no live object already owns the source).
 #[allow(clippy::expect_used)] // INVARIANT: the table's room was checked at the top

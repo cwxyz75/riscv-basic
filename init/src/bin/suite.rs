@@ -33106,7 +33106,12 @@ fn object_wait_bytes_checks_its_arguments_and_waits_at_its_own_count() -> Outcom
 /// The end the count waiters of `two_threads_asleep_with_different_counts_are_woken_each_at_its_own_count` wait on, and what each saw (0: still asleep; 1: told READABLE; else a
 /// status).
 static CW_END: AtomicU64 = AtomicU64::new(0);
-static CW_SEEN: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+static CW_SEEN: [AtomicU32; 4] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
 
 /// A thread asleep in `object_wait_bytes` on `CW_END` for `arg & 0xffff` bytes (`arg & 0x10000`: capped at the end's mark), its slot `arg >> 20`: it records what it saw at once.
 extern "C" fn count_waiter(arg: usize) -> ! {
@@ -33128,12 +33133,11 @@ extern "C" fn count_waiter(arg: usize) -> ! {
     sys::thread_exit(0)
 }
 
-/// Until the kernel has counted `n` more blocking waits than `base` (`debug_stat` 0: a thread that goes to sleep counts one, the wait it is registered in already judged): the
-/// threads are asleep, not about to be. The counter is the kernel's whole count of blocking waits, so it is a lower bound on these threads' sleeps; the checks that follow read each
-/// thread's own flag too. A bound on the yields, not a wait.
-fn blocks_reach(base: u64, n: u64) -> bool {
+/// Until `n` threads are registered as asleep on the object `h` names (`debug_stat` 441: the waiters in that object's observer list, each registered in the take that judged its
+/// predicate false): the threads are asleep on THIS object, not about to be, and no other thread's sleep counts. A bound on the yields, not a wait.
+fn waiters_reach(h: u64, n: u64) -> bool {
     let end = sys::clock_get() + 10_000;
-    while sys::debug_stat(0) < base + n {
+    while sys::debug_stat2(441, h) < n {
         if sys::clock_get() > end {
             return false;
         }
@@ -33142,13 +33146,15 @@ fn blocks_reach(base: u64, n: u64) -> bool {
     true
 }
 
-/// D32: threads asleep in `object_wait_bytes` on one end with different counts, and an end whose mark no wait changes. The kernel's own count of waits that blocked proves each
-/// thread is asleep before any byte is written. Counts 3 and 8 (mark 4): a write that makes 3 wakes the first and not the second, one that makes 8 wakes the second. Then a
-/// third thread with the count 8 **capped at the mark** (4): it is woken by the bytes that reach the mark, below its count. (The host
-/// model has the random walk and the mark's change re-judging a capped wait; the counter is a lower bound on sleeps, so each "still asleep" check also reads its thread's flag; this is the machine's own sleep, wake and latched word.)
+/// D32: threads asleep in `object_wait_bytes` on one end with different counts, and an end whose mark no wait changes. The kernel's own count of the waiters registered on the object (`debug_stat` 441) proves each
+/// thread is asleep on it before any byte is written. Counts 3 and 8 (mark 4): a write that makes 3 wakes the first and not the second, one that makes 8 wakes the second. Then a
+/// third thread with the count 8 **capped at the mark** (4): it is woken by the bytes that reach the mark, below its count. Last, on a fresh end with a mark of 100 and 3 bytes queued, a
+/// capped waiter of 50 sleeps until the mark is lowered to 3 (no byte written: a change of the mark re-judges it). (The host model has the random walk; this is the machine's own
+/// sleep, wake and latched word.)
 fn two_threads_asleep_with_different_counts_are_woken_each_at_its_own_count() -> Outcome {
     let (a, b) = socket()?;
-    let mut threads: [u64; 3] = [0; 3];
+    let mut threads: [u64; 4] = [0; 4];
+    let mut second = (0u64, 0u64);
     let r = (|| -> Outcome {
         ensure_eq!(
             st(sys::socket_set_watermark(b, 4)),
@@ -33159,11 +33165,10 @@ fn two_threads_asleep_with_different_counts_are_woken_each_at_its_own_count() ->
         for c in &CW_SEEN {
             c.store(0, Ordering::SeqCst);
         }
-        let base = sys::debug_stat(0);
         threads[0] = new_thread(count_waiter, 3)?;
         threads[1] = new_thread(count_waiter, 8 | (1 << 20))?;
         ensure!(
-            blocks_reach(base, 2),
+            waiters_reach(b, 2),
             "both waiters went to sleep on an empty end"
         );
         ok(sys::socket_write(a, [1u8; 2].as_ptr(), 2), "2 bytes")?;
@@ -33186,10 +33191,9 @@ fn two_threads_asleep_with_different_counts_are_woken_each_at_its_own_count() ->
             "the waiter of 8 still sleeps at 3"
         );
         // the third waiter: the count 8 capped at the mark 4; 3 are queued, so it sleeps until the fourth byte
-        let base = sys::debug_stat(0);
         threads[2] = new_thread(count_waiter, 8 | 0x10000 | (2 << 20))?;
         ensure!(
-            blocks_reach(base, 1),
+            waiters_reach(b, 2),
             "the capped waiter went to sleep at 3 of min(8, 4)"
         );
         ok(
@@ -33221,16 +33225,59 @@ fn two_threads_asleep_with_different_counts_are_woken_each_at_its_own_count() ->
             4,
             "no wait wrote the mark"
         );
+        // a change of the mark re-judges a sleeping capped waiter: a fresh pair with a mark of 100 and 3 bytes queued, a capped waiter of 50 (min(50, 100) = 50: asleep)
+        let (a2, b2) = socket()?;
+        second = (a2, b2);
+        ensure_eq!(
+            st(sys::socket_set_watermark(b2, 100)),
+            Some(S::Ok),
+            "a mark of 100"
+        );
+        ok(sys::socket_write(a2, [1u8; 3].as_ptr(), 3), "3 bytes")?;
+        CW_END.store(b2, Ordering::SeqCst);
+        threads[3] = new_thread(count_waiter, 50 | 0x10000 | (3 << 20))?;
+        ensure!(
+            waiters_reach(b2, 1),
+            "the capped waiter went to sleep at 3 of min(50, 100)"
+        );
+        ensure_eq!(
+            st(sys::socket_set_watermark(b2, 4)),
+            Some(S::Ok),
+            "the mark lowered to 4: 3 of 4 is still short"
+        );
+        sys::thread_yield();
+        ensure_eq!(
+            CW_SEEN[3].load(Ordering::SeqCst),
+            0,
+            "3 of min(50, 4): the capped waiter sleeps on"
+        );
+        ensure_eq!(
+            st(sys::socket_set_watermark(b2, 3)),
+            Some(S::Ok),
+            "the mark lowered to 3"
+        );
+        ensure_eq!(
+            sys::object_wait(threads[3], sig::TERMINATED, sys::clock_get() + 5_000).status,
+            0,
+            "the capped waiter is woken by the change of the mark, with no byte written"
+        );
+        ensure_eq!(CW_SEEN[3].load(Ordering::SeqCst), 1, "told READABLE");
         Ok(())
     })();
     // (whatever happened: enough bytes for any count, then every thread ended and every handle closed)
     sys::socket_write(a, [1u8; 64].as_ptr(), 64);
+    if second.0 != 0 {
+        sys::socket_write(second.0, [1u8; 64].as_ptr(), 64);
+    }
     for t in threads.into_iter().filter(|&t| t != 0) {
         sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5_000);
         sys::handle_close(t);
     }
-    sys::handle_close(a);
-    sys::handle_close(b);
+    for h in [a, b, second.0, second.1] {
+        if h != 0 {
+            sys::handle_close(h);
+        }
+    }
     r
 }
 

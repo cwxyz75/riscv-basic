@@ -40,8 +40,7 @@ pub(crate) fn wait_queued(
     // (one wait, not a loop: it ends on READABLE (the count queued, or the end, or a writer that is stuck), PEER_CLOSED, WRITE_CLOSED or a binding of the caller's own
     // (`SHUT_RD`); whatever ended it, the caller's read takes what is there and says what it finds. The count is the wait's: a process killed in it, or a handler that leaves
     // by `siglongjmp`, leaves nothing behind)
-    let need = len as u64 | if all { 0 } else { waitcore::CAPPED };
-    wait(need).map(|()| true)
+    wait(need_of(len, all)).map(|()| true)
 }
 
 /// The wait **before** the first read ([`wait_queued`] when the call is for more than 1 byte). A call for 1 byte (or none) reads first: a byte queued is a byte taken whatever the
@@ -50,13 +49,24 @@ pub(crate) fn wait_queued(
 pub(crate) fn wait_queued_first(
     len: usize,
     all: bool,
+    probe: &mut dyn FnMut(u64) -> bool,
     blocking: &mut dyn FnMut() -> bool,
     wait: &mut dyn FnMut(u64) -> Result<(), c_int>,
 ) -> Result<bool, c_int> {
     if len <= 1 {
         return Ok(false);
     }
+    // (a call that finds its count already queued pays one probe, which sleeps never and needs neither the description's flags (a system call when another process holds it) nor
+    // the wait on the whole set of objects)
+    if probe(need_of(len, all)) {
+        return Ok(true);
+    }
     wait_queued(len, all, blocking, wait)
+}
+
+/// The count of a wait for `len` bytes: `len` capped by the kernel at the end's mark, or the whole `len` with `all`.
+fn need_of(len: usize, all: bool) -> u64 {
+    len.min(rt::abi::limits::SOCKET_IO_MAX) as u64 | if all { 0 } else { waitcore::CAPPED }
 }
 
 /// `setsockopt(SO_RCVLOWAT)` on end `h`: Linux treats a value below 1 as 1.
