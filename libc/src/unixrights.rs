@@ -498,15 +498,7 @@ pub(crate) fn recvmsg(fd: c_int, iov: &[[u64; 2]], flags: c_int) -> Option<(isiz
     // (as in `read`: a blocked receive holds the handles and the description's own state, not the descriptor)
     drop(s);
     let mut got = Received::default();
-    let r = match recv(
-        &side,
-        sock,
-        iov,
-        fl.peek,
-        fl.waitall && !fl.peek,
-        gate,
-        &mut got,
-    ) {
+    let r = match recv(&side, sock, iov, fl.peek, fl.waitall, gate, &mut got) {
         Ok(n) => n as isize,
         Err(e) => {
             errno::set(e);
