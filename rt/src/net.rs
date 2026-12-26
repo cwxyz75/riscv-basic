@@ -1091,7 +1091,7 @@ impl Stream {
         }
     }
 
-    /// The socket ended: clean only if the peer's FIN was seen first (the stack sets its bit before it shuts down) and no reset followed (T404).
+    /// The socket ended: clean if the peer's FIN was seen (the stack sets its bit before it shuts down), whether or not a reset followed (T404).
     fn end_of_stream(&self) -> Result<usize, NetError> {
         if pn::bits::is_clean_end(self.signals()) {
             return Ok(0);

@@ -628,11 +628,12 @@ pub mod bits {
             || (signals & abi::signals::PEER_CLOSED != 0 && signals & (FIN | RESET) == 0)
     }
 
-    /// Is the end of the byte stream a clean end-of-file: bit 2 is up and bit 3 is not (S9-SPEC 2026-12-20 item 6)? The stack sets bit 2 only when every
-    /// byte before the peer's FIN is in the socket, and before it shuts its end, so a reader that sees the end sees the bit; a reset that follows loses
-    /// none of those bytes (they are read first) but ends the stream with an error. Linux would say 0 there: the owner's question is work item T404.
+    /// Is the end of the byte stream a clean end-of-file: bit 2 is up, whether or not bit 3 is (S9-SPEC 2026-12-20 item 6 as amended 2026-12-26, T404)? The
+    /// stack sets bit 2 only when every byte before the peer's FIN is in the socket, and before it shuts its end, so a reader that sees the end sees the bit,
+    /// has read every byte before the FIN, and a reset that follows does not turn that into an error (Linux's `tcp_recvmsg` checks `SOCK_DONE` first). A reset
+    /// with no FIN, or the stack's death, is not a clean end.
     pub fn is_clean_end(signals: u32) -> bool {
-        signals & FIN != 0 && signals & RESET == 0
+        signals & FIN != 0
     }
 }
 
@@ -814,6 +815,10 @@ pub struct QueryReply {
     pub rcv_buf: u32,
     /// A status (`status::*`), 0 for none. Taken once: the holder that asks first with `take_error` has it, and every holder reads 0 after.
     pub error: i32,
+    /// A stream's bytes the stack holds that the peer has not acknowledged (the unsent and the in flight: `SIOCOUTQ`, T408); 0 for any other endpoint.
+    pub unacked: u32,
+    /// Of `unacked`, the bytes not yet sent (`SIOCOUTQNSD`); 0 for any other endpoint.
+    pub unsent: u32,
 }
 
 /// `QueryReply::state`.
@@ -828,10 +833,10 @@ pub mod query_state {
     pub const LISTENING: u8 = 5;
 }
 
-pub const QUERY_REPLY_LEN: usize = 28;
+pub const QUERY_REPLY_LEN: usize = 36;
 
 /// `state u8 | flags u8 (bit 0 nodelay, bit 1 linger_abort) | pad u16 | local_addr u32 | local_port u16 | remote_port u16 | remote_addr u32 |
-/// snd_buf u32 | rcv_buf u32 | error i32` (28 bytes).
+/// snd_buf u32 | rcv_buf u32 | error i32 | unacked u32 | unsent u32` (36 bytes).
 pub fn encode_query_reply(q: &QueryReply) -> Vec<u8> {
     let mut b = Vec::with_capacity(QUERY_REPLY_LEN);
     b.push(q.state);
@@ -844,11 +849,16 @@ pub fn encode_query_reply(q: &QueryReply) -> Vec<u8> {
     b.extend_from_slice(&q.snd_buf.to_le_bytes());
     b.extend_from_slice(&q.rcv_buf.to_le_bytes());
     b.extend_from_slice(&q.error.to_le_bytes());
+    b.extend_from_slice(&q.unacked.to_le_bytes());
+    b.extend_from_slice(&q.unsent.to_le_bytes());
     b
 }
 
 pub fn decode_query_reply(b: &[u8]) -> Option<QueryReply> {
     if b.len() != QUERY_REPLY_LEN || b[1] & !3 != 0 || b[2..4] != [0, 0] {
+        return None;
+    }
+    if rd_u32(b, 32)? > rd_u32(b, 28)? {
         return None;
     }
     Some(QueryReply {
@@ -860,6 +870,8 @@ pub fn decode_query_reply(b: &[u8]) -> Option<QueryReply> {
         snd_buf: rd_u32(b, 16)?,
         rcv_buf: rd_u32(b, 20)?,
         error: rd_u32(b, 24)? as i32,
+        unacked: rd_u32(b, 28)?,
+        unsent: rd_u32(b, 32)?,
     })
 }
 
