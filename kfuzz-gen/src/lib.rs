@@ -631,14 +631,14 @@ impl Gen {
                 let rec = self.ptr(64);
                 let (b1, b2) = (self.ptr(len.max(1)), self.ptr2(len.max(1)));
                 let mut count = [2u64, 2, 2, 1, 0][self.below(5) as usize];
-                // (D35: a read UP TO a position: 0, a small one, with PEEK too, and count bits with no AT)
-                let at_count = self.below(200) * u64::from(self.below(2) == 0);
+                // (D35: a read UP TO a position: 0, a small one, with PEEK too, and position bits with no UPTO)
+                let upto_pos = self.below(200) * u64::from(self.below(2) == 0);
                 let flags = [
                     0,
                     1,
                     1 << 9,
-                    abi::socket_read_flags::upto(at_count),
-                    abi::socket_read_flags::upto(at_count) | abi::socket_read_flags::PEEK,
+                    abi::socket_read_flags::upto(upto_pos),
+                    abi::socket_read_flags::upto(upto_pos) | abi::socket_read_flags::PEEK,
                     abi::socket_read_flags::upto(0),
                     5 << abi::socket_read_flags::UPTO_SHIFT,
                 ][self.below(7) as usize];

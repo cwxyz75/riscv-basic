@@ -1237,7 +1237,7 @@ fn read_input(cx: &mut Ctx, a: [u64; 6], vectored: bool) -> Option<(Vec<kcore::i
         return Some((Vec::new(), a[2] as usize));
     }
     let (flags, iov, total) = hot_vector(cx, a)?;
-    // (PEEK and AT, with the count they carry, are the full path's: a hot read has no flags)
+    // (PEEK and UPTO, with the position it carries, are the full path's: a hot read has no flags)
     (flags == 0).then_some((iov, total))
 }
 
