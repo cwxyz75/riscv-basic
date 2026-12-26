@@ -10,15 +10,14 @@
 //! Without the cfg this file is empty.
 //!
 //! The negative controls are the protocol as it was before OD161 (take at the claim, then copy: a failed copy loses the message) and a
-//! commit that does not name what it copied (it removes whatever is at the front: a second reader makes it deliver bytes it did not
-//! remove); shuttle must find a violating schedule for each. (A txid read claims by the same serial; it is covered on the host,
+//! stream read whose failed copy commits what it took instead of aborting (the bytes are lost); shuttle must find a violating schedule for each. (A txid read claims by the same serial; it is covered on the host,
 //! `ksys/tests/read_commit.rs`, and the write of the handle numbers failing, which runs inside one lock section, there too.)
 #![cfg(shuttle)]
 
 use abi::status::Status;
 use abi::Handle;
 use kcore::handle::HandleTable;
-use kcore::ipc::{self, CommitError, Kobjs};
+use kcore::ipc;
 use kcore::job::Jobs;
 use kcore::job::JobsAt;
 use shuttle::sync::{Arc, Mutex};
@@ -39,8 +38,8 @@ enum Protocol {
     PeekCopyCommit,
     /// Before OD161: take the message at the claim, then copy (a failed copy loses it).
     TakeThenCopy,
-    /// Stream only: copy what was claimed, then remove whatever `n` bytes are at the front then.
-    CommitWithoutClaim,
+    /// Stream only: a read whose copy failed commits what it took instead of putting it back (the bytes are lost).
+    CommitAfterFailedCopy,
 }
 
 /// A reader's loop: up to `msgs + 2` reads, the first copy failing when `fail_first` (a sibling unmapped the buffer).
@@ -196,13 +195,14 @@ const STREAM: u8 = 24;
 fn socket_reader(d: Arc<Mutex<Dom>>, t: Handle, fail_first: bool, p: Protocol) {
     let mut fail = fail_first;
     for _ in 0..6 {
-        let (claim, n, copied) = {
+        // (IPK2: the claim takes the end's pages and holds them; another reader of the end is told SHOULD_WAIT until it commits or aborts)
+        let (mut claim, copied) = {
             let mut g = d.lock().unwrap();
             let Dom { reg, table, .. } = &mut *g;
-            match ipc::socket_claim(reg, table, t, 7) {
-                Ok((c, n)) => {
-                    let bytes = ipc::claimed_stream(reg, &c, n, |a, b| [a, b].concat()).unwrap();
-                    (c, n, bytes)
+            match ipc::socket_claim(&mut reg.cx(), table, t, 7) {
+                Ok(c) => {
+                    let bytes: Vec<u8> = c.slices().flatten().copied().collect();
+                    (c, bytes)
                 }
                 Err(Status::ShouldWait) => {
                     drop(g);
@@ -213,26 +213,26 @@ fn socket_reader(d: Arc<Mutex<Dom>>, t: Handle, fail_first: bool, p: Protocol) {
             }
         };
         thread::yield_now();
-        if std::mem::take(&mut fail) {
-            continue;
-        }
+        let failed = std::mem::take(&mut fail);
         let mut g = d.lock().unwrap();
         let Dom {
             reg,
-            table,
             jobs,
             delivered,
+            ..
         } = &mut *g;
-        if p == Protocol::CommitWithoutClaim {
-            match ipc::socket_read_in(&mut reg.cx(), table, t, n, jobs) {
-                Ok(_) => delivered.push(copied),
-                Err(_) => return,
-            }
+        if failed && p == Protocol::PeekCopyCommit {
+            // (the copy failed: the pages go back as they were)
+            ipc::socket_abort(&mut reg.cx(), &mut claim);
             continue;
         }
-        match ipc::socket_commit(&mut reg.cx(), table, t, &claim, n, jobs) {
-            Ok(()) => delivered.push(copied),
-            Err(CommitError::Moved) => {}
+        // (`CommitAfterFailedCopy`: a failed copy that commits anyway loses what it took)
+        match ipc::socket_commit(&mut reg.cx(), &mut claim, jobs) {
+            Ok(()) => {
+                if !failed {
+                    delivered.push(copied)
+                }
+            }
             Err(_) => return,
         }
     }
@@ -331,6 +331,6 @@ fn negative_control_take_then_copy_loses_a_message() {
 
 #[test]
 #[should_panic(expected = "the stream delivered once")]
-fn negative_control_a_commit_that_does_not_name_its_claim_reorders_the_stream() {
-    shuttle::check_random(|| socket_model(Protocol::CommitWithoutClaim), 20000);
+fn negative_control_a_failed_copy_that_commits_loses_stream_bytes() {
+    shuttle::check_random(|| socket_model(Protocol::CommitAfterFailedCopy), 20000);
 }

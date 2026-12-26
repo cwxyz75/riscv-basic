@@ -19,7 +19,7 @@ use kcore::ipc::{self, PortItem, PACKET_COST};
 use kcore::job::{JobId, Jobs, Limits, Payer, Resource, UNLIMITED};
 
 const MASK: u32 = 1 << 24;
-const BIND_COST: u64 = 32;
+const BIND_COST: u64 = ipc::BINDING_COST as u64;
 const EVENTS: usize = 5;
 
 /// One binding in the model.
@@ -58,11 +58,14 @@ struct Model {
     binds: Vec<MBind>,
     fifo: Vec<Ent>,
     limit: u64,
+    /// The port has made its index of keys (its first binding): `KEYS_FLOOR_BYTES` is charged with it and kept until the port goes (IPK4).
+    keyed: bool,
 }
 
 impl Model {
     fn used(&self) -> u64 {
         self.binds.len() as u64 * BIND_COST
+            + if self.keyed { ipc::KEYS_FLOOR_BYTES } else { 0 }
             + self.fifo.iter().filter(|e| e.packet.is_some()).count() as u64 * PACKET_COST as u64
     }
     fn ready(&self, b: &MBind) -> bool {
@@ -168,6 +171,7 @@ fn world(limit: u64) -> (World, Model) {
             .collect(),
         binds: Vec::new(),
         fifo: Vec::new(),
+        keyed: false,
         limit,
     };
     (
@@ -271,7 +275,7 @@ fn check(w: &mut World, m: &Model, step: u64, seed: u64, what: &str) {
         m.fifo.iter().filter(|e| e.packet.is_some()).count()
     );
     assert_eq!(
-        w.reg.cx().meter() as u64,
+        w.reg.cx().queued_bytes_scan() as u64,
         m.used(),
         "{ctx}: the system meter"
     );
@@ -403,10 +407,13 @@ fn run(seed: u64) {
                         Err(Status::InvalidArgs),
                         "seed {seed} step {step}: {what}"
                     );
-                } else if m.used() + BIND_COST > m.limit {
+                } else if m.used() + BIND_COST + if m.keyed { 0 } else { ipc::KEYS_FLOOR_BYTES }
+                    > m.limit
+                {
                     assert_eq!(r, Err(Status::Quota), "seed {seed} step {step}: {what}");
                 } else {
                     assert_eq!(r, Ok(()), "seed {seed} step {step}: {what}");
+                    m.keyed = true;
                     m.binds.push(MBind {
                         key,
                         ev,
@@ -477,7 +484,8 @@ fn run(seed: u64) {
                 };
                 if let Some(h) = h {
                     let (clear, set) = if on { (0, MASK) } else { (MASK, 0) };
-                    ipc::event_signal(&mut w.reg.cx(), &w.table, w.evh[ev][h], clear, set).unwrap();
+                    ipc::object_signal(&mut w.reg.cx(), &w.table, w.evh[ev][h], clear, set)
+                        .unwrap();
                     m.evs[ev].on = on;
                 }
             }
@@ -618,7 +626,7 @@ fn run(seed: u64) {
     w.table.close(&mut w.reg.cx(), w.port).unwrap();
     w.table.close(&mut w.reg.cx(), w.port_ro).unwrap();
     assert_eq!(
-        w.reg.cx().meter(),
+        w.reg.cx().queued_bytes_scan(),
         0,
         "seed {seed}: the meter after the port is gone"
     );
@@ -654,7 +662,7 @@ fn a_ports_signal_is_exact_before_the_commit() {
     )
     .unwrap();
     assert_eq!(ipc::signals_of(&w.reg.reg, &w.table, w.port).unwrap(), 0);
-    ipc::event_signal(&mut w.reg.cx(), &w.table, w.evh[0][0], 0, MASK).unwrap();
+    ipc::object_signal(&mut w.reg.cx(), &w.table, w.evh[0][0], 0, MASK).unwrap();
     // no commit yet: the touch is still in the log
     assert_eq!(
         ipc::signals_of(&w.reg.reg, &w.table, w.port).unwrap(),
@@ -665,7 +673,7 @@ fn a_ports_signal_is_exact_before_the_commit() {
         ipc::signals_of(&w.reg.reg, &w.table, w.port).unwrap(),
         signals::READABLE
     );
-    ipc::event_signal(&mut w.reg.cx(), &w.table, w.evh[0][0], MASK, 0).unwrap();
+    ipc::object_signal(&mut w.reg.cx(), &w.table, w.evh[0][0], MASK, 0).unwrap();
     assert_eq!(ipc::signals_of(&w.reg.reg, &w.table, w.port).unwrap(), 0);
     w.commit();
     assert_eq!(ipc::signals_of(&w.reg.reg, &w.table, w.port).unwrap(), 0);
@@ -696,7 +704,7 @@ fn a_binding_that_stays_ready_is_reported_again_only_after_the_others() {
     }
     // they become ready in the order 2, 0, 1 (one commit after each)
     for i in [2usize, 0, 1] {
-        ipc::event_signal(&mut w.reg.cx(), &w.table, w.evh[i][0], 0, MASK).unwrap();
+        ipc::object_signal(&mut w.reg.cx(), &w.table, w.evh[i][0], 0, MASK).unwrap();
         w.commit();
     }
     let mut seen = Vec::new();
@@ -815,22 +823,7 @@ fn a_packet_is_charged_to_the_ports_job_when_queued_and_freed_with_the_port() {
     w.table.close(&mut w.reg.cx(), w.port).unwrap();
     w.table.close(&mut w.reg.cx(), w.port_ro).unwrap();
     assert_eq!(w.used(), 0);
-    assert_eq!(w.reg.cx().meter(), 0);
-}
-
-/// The system-wide budget bounds packets as it bounds bindings (NO_MEMORY, checked first).
-#[test]
-fn the_system_budget_bounds_packets() {
-    let (mut w, _m) = world(UNLIMITED);
-    let cap = w.reg.cx().cap();
-    w.reg.cx().set_caps(cap, 2 * PACKET_COST);
-    ipc::port_queue_in(&mut w.reg.cx(), &w.table, w.port, 1, [0; 32], &mut w.jobs).unwrap();
-    ipc::port_queue_in(&mut w.reg.cx(), &w.table, w.port, 2, [0; 32], &mut w.jobs).unwrap();
-    assert_eq!(
-        ipc::port_queue_in(&mut w.reg.cx(), &w.table, w.port, 3, [0; 32], &mut w.jobs),
-        Err(Status::NoMemory)
-    );
-    assert_eq!(w.used(), 2 * PACKET_COST as u64);
+    assert_eq!(w.reg.cx().queued_bytes_scan(), 0);
 }
 
 /// More bound objects touched at once than the log holds: every port looks at all its bindings again before it is used, and the signal is right meanwhile.
@@ -860,7 +853,7 @@ fn a_log_that_overflows_makes_the_port_look_at_every_binding_again() {
         .unwrap();
     }
     for &e in &evs {
-        ipc::event_signal(&mut reg, &table, e, 0, MASK).unwrap();
+        ipc::object_signal(&mut reg, &table, e, 0, MASK).unwrap();
     }
     assert_eq!(
         ipc::signals_of(&reg, &table, port).unwrap(),
@@ -889,7 +882,7 @@ fn a_log_that_overflows_makes_the_port_look_at_every_binding_again() {
         "every binding is waiting"
     );
     // and one cleared after it: the list follows
-    ipc::event_signal(&mut reg, &table, evs[7], MASK, 0).unwrap();
+    ipc::object_signal(&mut reg, &table, evs[7], MASK, 0).unwrap();
     ipc::audit_bound_index(&reg).unwrap();
     assert_eq!(ipc::port_ready_list(&reg, po).len(), n - 1);
 }
@@ -903,7 +896,7 @@ fn a_poll_and_a_touch_cost_the_same_with_ten_bindings_as_with_ten_thousand() {
         let mut own_reg = kcore::ipc::KOwned::new();
         let mut reg = own_reg.cx();
         reg.obs_enable().unwrap();
-        let mut table = HandleTable::new(20_000);
+        let mut table = HandleTable::new(40_000);
         let port = ipc::port_create(&mut reg, &mut table).unwrap();
         let evs: Vec<Handle> = (0..n)
             .map(|_| ipc::event_create(&mut reg, &mut table).unwrap())
@@ -923,7 +916,7 @@ fn a_poll_and_a_touch_cost_the_same_with_ten_bindings_as_with_ten_thousand() {
         }
         // quiet: one signal, noted, then one poll
         let before = reg.port_units();
-        ipc::event_signal(&mut reg, &table, evs[n / 2], 0, MASK).unwrap();
+        ipc::object_signal(&mut reg, &table, evs[n / 2], 0, MASK).unwrap();
         let touch = reg.port_units() - before;
         let before = reg.port_units();
         let got = ipc::port_poll_one_in(&mut reg, &table, port, &mut jobs, true).unwrap();
@@ -935,7 +928,7 @@ fn a_poll_and_a_touch_cost_the_same_with_ten_bindings_as_with_ten_thousand() {
         (touch, poll)
     }
     let small = cost(10);
-    let big = cost(3000);
+    let big = cost(10_000);
     assert_eq!(
         small, big,
         "units of work for a touch and a poll do not depend on the number of bindings"

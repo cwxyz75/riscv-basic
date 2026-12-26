@@ -476,6 +476,44 @@ pub(super) fn copy_in_chunked(
     Some(out)
 }
 
+/// `copy_in_chunked` appended to `out`, which has room for `len` bytes already: allocates nothing (a socket page's block, IPK2). False on any failure (as
+/// `copy_in_chunked`'s `None`), with `out` as it was.
+#[inline(never)]
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: done < len, so len - done and done + n (n <= len - done) cannot overflow
+pub(super) fn copy_in_append(
+    cell: &klock::aslock::AsCell,
+    ptr: u64,
+    len: usize,
+    out: &mut Vec<u8>,
+) -> bool {
+    let start = out.len();
+    let mut done = 0usize;
+    while done < len {
+        let n = COPY_CHUNK.min(len - done);
+        let Some(at) = ptr.checked_add(done as u64) else {
+            out.truncate(start);
+            return false;
+        };
+        let ok = {
+            let _as = cell.lock();
+            let mut mem = crate::vmofam::Session::local();
+            let r =
+                kcore::usercopy::copy_from_user_append_in(cell.held_mut(), &mut mem, at, n, out);
+            drop(mem);
+            r.is_ok()
+        };
+        if !ok {
+            out.truncate(start);
+            return false;
+        }
+        done += n;
+        if done < len {
+            crate::irq::window();
+        }
+    }
+    true
+}
+
 /// The copy-in of a big `channel_write` or `socket_write`, before any object's lock is taken (T215): the bytes come under the caller's address-space lock and the
 /// memory locks only. Any failure (a bad pointer, no memory, a page a pager owes) returns `None`, and the call then does its own copy under the lock, in
 /// the order SYSCALLS.md gives its errors, and reports the same error it always did.
@@ -493,7 +531,7 @@ fn stage_in(n: usize, a: [u64; 6]) -> Option<ksys::Staged> {
         _ => return None,
     };
     let limit = if n == nr::SOCKET_WRITE {
-        abi::limits::SOCKET_BUFFER
+        abi::limits::SOCKET_IO_MAX
     } else {
         MAX_MSG_BYTES
     };
@@ -508,6 +546,57 @@ fn stage_in(n: usize, a: [u64; 6]) -> Option<ksys::Staged> {
         copy_in_chunked(cell, a[3], hlen.saturating_mul(8))?
     };
     Some(ksys::Staged { data, handles })
+}
+
+/// The copy-in of a big `socket_writev` (IPK3), before any object's lock is taken: the record and the vector are read (once), and the joined bytes are gathered
+/// from the buffers as `stage_in` copies a plain write's. `Some((flags, total, bytes))` when the vector is well formed and holds `OUTSIDE_COPY_MIN` bytes or more;
+/// anything else (a bad record or vector, a copy that fails, a small write) is `None`, and the call does its own gathering in the order SYSCALLS.md gives its
+/// errors. A staged vector is then the plain write of the joined bytes (`dispatch_free`).
+#[inline(never)]
+fn stage_vec_in(a: [u64; 6]) -> Option<(u64, usize, ksys::Staged)> {
+    let cell = current_space()?;
+    let (flags, iov, total) = stage_vec_record(cell, a)?;
+    if total < ksys::OUTSIDE_COPY_MIN {
+        return None;
+    }
+    let mut data: Vec<u8> = Vec::new();
+    crate::heap::transient(|| data.try_reserve_exact(total)).ok()?;
+    let mut cur = kcore::iov::Cursor::new(&iov);
+    if !cur.gather(0, total, &mut data, |addr, k, out| {
+        copy_in_append(cell, addr, k, out)
+    }) {
+        return None;
+    }
+    Some((
+        flags,
+        total,
+        ksys::Staged {
+            data,
+            handles: Vec::new(),
+        },
+    ))
+}
+
+/// The record and the vector of a `socket_writev`, copied in once and checked: the flags, the buffers and their total (`None`: anything the call itself reports in its order).
+#[inline(never)]
+fn stage_vec_record(
+    cell: &klock::aslock::AsCell,
+    a: [u64; 6],
+) -> Option<(u64, Vec<kcore::iov::Iov>, usize)> {
+    use abi::socket_vec as sv;
+    if a[2] != sv::ARGS_BYTES as u64 {
+        return None;
+    }
+    let rec = copy_in_chunked(cell, a[1], sv::ARGS_BYTES)?;
+    let args = kcore::iov::parse_args(&rec, a[2]).ok()?;
+    let mut iov: Vec<kcore::iov::Iov> = Vec::new();
+    crate::heap::transient(|| iov.try_reserve_exact(args.count)).ok()?;
+    if args.count == 0 {
+        return None;
+    }
+    let raw = copy_in_chunked(cell, args.iov, args.count.saturating_mul(sv::IOV_BYTES))?;
+    let total = kcore::iov::parse_iov(&raw, abi::limits::SOCKET_IO_MAX, &mut iov).ok()?;
+    Some((args.flags, iov, total))
 }
 
 /// The copy-in of a big `channel_call` request (T215), before the object lock is taken: the record is read, and if the request carries `OUTSIDE_COPY_MIN` bytes or
@@ -546,7 +635,7 @@ fn copy_deferred(d: &ksys::Deferred) -> Result<(), Status> {
         return Err(Status::BadState);
     };
     let mut at = 0usize;
-    let len = d.data().len();
+    let len = d.len();
     while at < len {
         let n = COPY_CHUNK.min(len - at);
         {
@@ -2976,7 +3065,9 @@ pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
         | nr::TIMER_TAKE
         | nr::SOCKET_CREATE
         | nr::SOCKET_WRITE
+        | nr::SOCKET_WRITEV
         | nr::SOCKET_READ
+        | nr::SOCKET_READV
         | nr::SOCKET_SHUTDOWN
         | nr::CHANNEL_CREATE
         | nr::CHANNEL_WRITE
@@ -2984,8 +3075,11 @@ pub(super) fn free_of_obj0(n: usize, a: &[u64; 6]) -> bool {
         | nr::CHANNEL_REPLY
         // (KLIM6: this end's inbound capacity: the end looked up with no lock, then the pair's locks in one take, `ipc::channel_set_capacity`)
         | nr::CHANNEL_SET_CAPACITY
+        // (IPK2: the same for a socket end, in pages)
+        | nr::SOCKET_SET_CAPACITY
         | nr::EVENT_CREATE
-        | nr::EVENT_SIGNAL
+        | nr::OBJECT_SIGNAL
+        | nr::OBJECT_SIGNAL_PEER
         | nr::PORT_CREATE
         | nr::PORT_BIND
         | nr::PORT_UNBIND
@@ -3174,6 +3268,23 @@ fn sleeping_call(cx: &mut super::call::CallCx, n: usize, a: [u64; 6]) -> Option<
     }
 }
 
+/// The call as it is run and its staged bytes: a big `socket_writev` whose bytes were gathered before any lock is the plain write of them (the same ledger call, the same checks
+/// and errors); any other call stages as `stage_in` says (a frame of its own: KT13).
+#[inline(never)]
+fn stage_call(n: usize, a: [u64; 6]) -> (usize, [u64; 6], Option<ksys::Staged>) {
+    match n {
+        nr::SOCKET_WRITEV => match stage_vec_in(a) {
+            Some((flags, total, st)) => (
+                nr::SOCKET_WRITE,
+                [a[0], 0, total as u64, flags, 0, 0],
+                Some(st),
+            ),
+            None => (n, a, None),
+        },
+        _ => (n, a, stage_in(n, a)),
+    }
+}
+
 /// The call over the caller's context, and the copy and commit of a big read (OD161) that follow it, repeated until the commit answers (a frame of its own: KT13).
 #[inline(never)]
 pub(super) fn dispatch_free(
@@ -3182,7 +3293,8 @@ pub(super) fn dispatch_free(
     a: [u64; 6],
     lent: &mut Option<kcore::ipc::CallTag>,
 ) -> Reply {
-    let mut staged = stage_in(n, a);
+    // (a big `socket_writev` whose bytes were gathered before any lock is the plain write of them: the same ledger call, the same checks and errors)
+    let (n, a, mut staged) = stage_call(n, a);
     loop {
         let mut deferred = None;
         let result = dispatch_view(cx, n, a, staged.take(), (&mut deferred, lent));
@@ -3435,10 +3547,8 @@ pub(super) fn finish_read_free(
         return Some(Err((e, None, None)));
     }
     let committed = commit_free(cx, d, lent);
-    match committed {
-        ksys::Committed::Done(r) => Some(r),
-        ksys::Committed::Moved => None,
-    }
+    let ksys::Committed::Done(r) = committed;
+    Some(r)
 }
 
 /// The status of a refusal in `r` (`None` for a success).

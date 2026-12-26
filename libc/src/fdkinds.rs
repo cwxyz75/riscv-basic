@@ -102,7 +102,7 @@ impl evcount::Counter for EventCount {
         let raise = evcount::raises((readable, writable), up, wake);
         let set = if raise.0 { READABLE } else { 0 } | if raise.1 { WRITABLE } else { 0 };
         let clear = if readable { 0 } else { READABLE } | if writable { 0 } else { WRITABLE };
-        sys::event_signal(self.event, clear, set);
+        sys::object_signal(self.event, clear, set);
     }
     fn stuck_add(&self) {
         self.page().stuck.fetch_add(1, Ordering::SeqCst);
@@ -114,8 +114,8 @@ impl evcount::Counter for EventCount {
         self.page().stuck.load(Ordering::SeqCst)
     }
     fn pulse(&self) {
-        sys::event_signal(self.event, DRAINED, 0);
-        sys::event_signal(self.event, 0, DRAINED);
+        sys::object_signal(self.event, DRAINED, 0);
+        sys::object_signal(self.event, 0, DRAINED);
     }
 }
 
@@ -140,7 +140,7 @@ impl SignalSet {
         let now = pending & self.mask.load(Ordering::SeqCst);
         if let Some(readable) = sigfd::publication(self.told.swap(now, Ordering::SeqCst), now) {
             let set = if readable { READABLE } else { 0 };
-            sys::event_signal(self.event.load(Ordering::Acquire), READABLE, set);
+            sys::object_signal(self.event.load(Ordering::Acquire), READABLE, set);
         }
     }
 
@@ -369,6 +369,7 @@ impl Special {
             now,
             always: 0,
             watch,
+            marks: None,
         }
     }
 

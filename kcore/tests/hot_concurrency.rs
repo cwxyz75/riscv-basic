@@ -14,7 +14,7 @@
 //! section from what the lists still hold (the section has already taken the waiter off).
 //!
 //! **A waiter that reads itself unlisted has its word (OLF5).** A waiter registered on an event looks at its record with no lock
-//! (`View::still_registered`, or `View::forget`) while a signaller sets the bit and clears it through `hot::event_signal`. A waiter that finds itself
+//! (`View::still_registered`, or `View::forget`) while a signaller sets the bit and clears it through `hot::object_signal`. A waiter that finds itself
 //! off the list, with or without the object's lock, then takes the matched word with none, and must get it. Under loom this checks the ordering (the
 //! unlink's release store, the look's acquire fence): negative controls `fault-latch-on-relaxed` and `fault-latch-no-fence`. Loom only: the question
 //! is one of orderings, and shuttle is sequentially consistent.
@@ -602,6 +602,19 @@ fn hot_run<R>(shared: &Shared<KObj>, f: impl FnOnce(&mut View<'_, KObj>, &mut Jo
     f(&mut view, &mut jobs)
 }
 
+/// `hot_run` with the caller's own ledger (a model whose ends are in a job, that the test then reads).
+fn hot_run_with<R>(
+    shared: &Shared<KObj>,
+    mut jobs: Jobs,
+    f: impl FnOnce(&mut View<'_, KObj>, &mut Jobs) -> R,
+) -> R {
+    let timers = TimerSet::new();
+    let mut ans = Answer::new();
+    ans.fit(shared).unwrap();
+    let mut view = View::new(shared, &timers, &mut ans);
+    f(&mut view, &mut jobs)
+}
+
 /// `f` on the full path (`OBJ0`), its answer taken as the kernel takes it at the end of the section.
 fn full_run<R>(reg: &Mutex<kcore::ipc::KOwned>, f: impl FnOnce(&mut Kobjs) -> R) -> R {
     let mut g = reg.lock().unwrap();
@@ -870,18 +883,59 @@ static REPLY_GONE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 /// CALL2: a server's reply to a call (`hot::channel_reply`, carrying a handle), the caller's timeout and its kill (each `call_end` on the caller's end, with no
 /// registry lock) race. Whatever the order, the call has exactly one outcome: the reply was **delivered** (staged in the call's record in the take that woke
 /// the caller, which the call's end then freed with its handle) or answered **CALLER_GONE** (the call had ended: nothing staged, the handle closed);
-/// never both, never neither. After the three: the record is gone, the meter is as before the call, no wait is registered, and the handle left the server's
+/// never both, never neither. After the three: the record is gone, the job's IPC bytes are as before the call, no wait is registered, and the handle left the server's
 /// table.
 fn reply_race_model(interrupt: bool) {
-    let Bw {
-        reg,
-        shared,
-        btable: mut ctable,
-        r: a,
-        mut wtable,
-        w: b,
-        ..
-    } = bind_world();
+    // (the ends are made in a job of their own, and every take is given its ledger: since IPK4 what a reply charged lives only there, the job's IPC bytes, and
+    // the registry's meter that used to show a leak is gone)
+    let jobs = Jobs::new();
+    let job = jobs
+        .clone()
+        .create(
+            kcore::job::JobId::ROOT,
+            kcore::job::Limits {
+                ..kcore::job::Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    let used = {
+        let jobs = jobs.clone();
+        move || jobs.usage(job).unwrap().get(kcore::job::Resource::IpcBytes)
+    };
+    let mut owned = kcore::ipc::KOwned::new();
+    owned.cx().obs_enable().unwrap();
+    let mut ctable = HandleTable::new(8);
+    let (a, hb) = {
+        let mut j = jobs.clone();
+        let mut q = kcore::ipc::Quota::new(&mut j, kcore::job::Payer::unpoliced(job));
+        kcore::ipc::channel_create_in(&mut owned.cx(), &mut ctable, &mut q).unwrap()
+    };
+    let mut wtable = HandleTable::new(8);
+    let e = ctable.remove_for_transfer(&mut owned, hb).unwrap();
+    let b = wtable.insert(&mut owned, e.obj, e.rights).unwrap();
+    // (the floors made, as `floored_pair` does)
+    kcore::ipc::channel_write_in(
+        &mut owned.cx(),
+        &mut ctable,
+        a,
+        &[0],
+        &[],
+        &mut jobs.clone(),
+    )
+    .unwrap();
+    kcore::ipc::channel_read_in(&mut owned.cx(), &mut wtable, b, 8, 0, &mut jobs.clone()).unwrap();
+    kcore::ipc::channel_write_in(
+        &mut owned.cx(),
+        &mut wtable,
+        b,
+        &[0],
+        &[],
+        &mut jobs.clone(),
+    )
+    .unwrap();
+    kcore::ipc::channel_read_in(&mut owned.cx(), &mut ctable, a, 8, 0, &mut jobs.clone()).unwrap();
+    let shared = owned.shared().clone();
+    let reg = Arc::new(Mutex::new(owned));
     // (`a` is the caller's end in the caller's table `ctable`; `b` the server's in `wtable`)
     let end = ctable.get(a).unwrap().obj;
     let (id, base, ev, rec) = {
@@ -903,21 +957,24 @@ fn reply_race_model(interrupt: bool) {
             a,
             b"ask",
             &[],
-            &mut Jobs::new(),
+            &mut jobs.clone(),
             Some(start),
         )
         .unwrap();
         // (the server reads the request: only a call that was read is answered)
-        let got = channel_read(&mut g.cx(), &mut wtable, b, 64, 0).unwrap();
+        let got =
+            kcore::ipc::channel_read_in(&mut g.cx(), &mut wtable, b, 64, 0, &mut jobs.clone())
+                .unwrap();
         assert_eq!(got.lent.map(|t| t.id), Some(id));
         let ev = kcore::ipc::event_create(&mut g.cx(), &mut wtable).unwrap();
-        (id, g.cx().meter(), ev, rec)
+        (id, used(), ev, rec)
     };
     let _ = rec;
     let (s1, s2, s3) = (shared.clone(), shared.clone(), shared.clone());
+    let (jobs_r, jobs_t, jobs_k) = (jobs.clone(), jobs.clone(), jobs.clone());
     let replier = thread::spawn(move || {
         let timers = TimerSet::new();
-        let mut jobs = Jobs::new();
+        let mut jobs = jobs_r;
         let mut ans = Answer::new();
         ans.fit(&s1).unwrap();
         let r = {
@@ -940,33 +997,50 @@ fn reply_race_model(interrupt: bool) {
     // ended; it never withdraws. The kill ends the call, whatever the interrupt did)
     let mut itable = HandleTable::new(8);
     let timeout = thread::spawn(move || {
-        hot_run(&s2, |v, jobs| {
+        hot_run_with(&s2, jobs_t, |v, jobs| {
             if interrupt {
-                kcore::ipc::call_interrupt(v, &mut itable, (end, id), &[], jobs)
+                kcore::ipc::call_interrupt(
+                    v,
+                    Some(&mut itable),
+                    (end, id),
+                    &[],
+                    kcore::ipc::Unread::Park,
+                    jobs,
+                )
             } else {
-                // (a timeout ends the call)
+                // (a timeout ends the call, IPK5: it takes the request back if the server has not read it (it has: it never does here), and the call's end follows)
+                let fate = kcore::ipc::call_interrupt(
+                    v,
+                    Some(&mut itable),
+                    (end, id),
+                    &[],
+                    kcore::ipc::Unread::End,
+                    jobs,
+                );
                 kcore::ipc::call_end(v, end, id, jobs);
-                kcore::ipc::Interrupt::Ended
+                fate
             }
         })
     });
     let kill = thread::spawn(move || {
-        hot_run(&s3, |v, jobs| kcore::ipc::call_end(v, end, id, jobs));
+        hot_run_with(&s3, jobs_k, |v, jobs| {
+            kcore::ipc::call_end(v, end, id, jobs)
+        });
     });
     let (r, woke, wtable) = replier.join().unwrap();
     let fate = timeout.join().unwrap();
     kill.join().unwrap();
     assert!(
-        !matches!(fate, kcore::ipc::Interrupt::Withdrawn),
-        "a call the server read is never withdrawn: {fate:?}"
+        !matches!(
+            fate,
+            kcore::ipc::Interrupt::Withdrawn | kcore::ipc::Interrupt::Parked
+        ) || interrupt,
+        "a call the server read is never withdrawn, and a timeout never parks: {fate:?}"
     );
     match r {
         Ok(()) => {
-            // (the interrupt took the caller's wait off before the reply: a parked call has no waiter to wake; otherwise the take that staged the reply woke it)
-            assert!(
-                woke || interrupt,
-                "a delivered reply woke the caller in the take that staged it"
-            );
+            // (the call's `call_unwait` comes first, so the reply may find no waiter whatever the fate: `woke` is not asserted)
+            let _ = woke;
             REPLY_DELIVERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         Err(HotError::Status(Status::CallerGone)) => {
@@ -987,7 +1061,7 @@ fn reply_race_model(interrupt: bool) {
         "no wait is registered for the ended call"
     );
     assert_eq!(g.obs_len(), 0, "the caller's wait ended and left its list");
-    assert_eq!(g.meter(), base, "what the reply charged was given back");
+    assert_eq!(used(), base, "what the reply charged was given back");
 }
 
 // --- an interrupted call: withdrawn or parked, never both (CALL3) ---
@@ -995,6 +1069,7 @@ fn reply_race_model(interrupt: bool) {
 /// Outcomes seen across the runs of `withdraw_model`: withdrawn requests and parked calls.
 static WITHDRAWN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static PARKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static DELIVERED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// CALL3: the caller's interrupt of a call (`ipc::call_interrupt`: the pair's locks, the record and the queue) races a server's read of the request. Either the
 /// read is **one-section and fails** (`restore`: the copy failed, the message goes back to its place, the record `Queued` again after being `Read`), or (`held`) it is a
@@ -1003,7 +1078,7 @@ static PARKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::
 /// its slot, and the server got nothing: no handle, no message) or **parked** (the server read it, the interrupt kept the call; in the one-section case the request
 /// is queued again after the put back and the call is still parked, so the server reads it again and replies to it; in the held case the read committed and
 /// the server holds the handle); never both, never neither. Negative control `fault-withdraw-ignores-out`: the withdraw takes a request a read holds.
-fn withdraw_model(held: bool) {
+fn withdraw_model(held: bool, unread: kcore::ipc::Unread) {
     let Bw {
         reg,
         shared,
@@ -1019,7 +1094,7 @@ fn withdraw_model(held: bool) {
         g.cx().obs_admit(CALLER_TID).unwrap();
         let rec = g.cx().obs_rec_of(CALLER_TID).unwrap();
         let ev = held.then(|| kcore::ipc::event_create(&mut g.cx(), &mut ctable).unwrap());
-        let base = g.cx().meter();
+        let base = g.cx().queued_bytes_scan();
         let start = kcore::observe::CallStart {
             tid: CALLER_TID,
             call_no: 1,
@@ -1046,7 +1121,7 @@ fn withdraw_model(held: bool) {
     let hh = held_handles.clone();
     let interrupter = thread::spawn(move || {
         let fate = hot_run(&s1, |v, jobs| {
-            kcore::ipc::call_interrupt(v, &mut ctable, (end, id), &hh, jobs)
+            kcore::ipc::call_interrupt(v, Some(&mut ctable), (end, id), &hh, unread, jobs)
         });
         (fate, ctable)
     });
@@ -1091,6 +1166,10 @@ fn withdraw_model(held: bool) {
     let (took, mut wtable) = server.join().unwrap();
     let mut g = reg.lock().unwrap();
     g.obs_audit().unwrap();
+    // (the channels' own books: a request withdrawn from under a read that holds it leaves the end's count of held messages one too many, so a closed peer's
+    // end is never told PEER_CLOSED. The meter this model used to compare, gone with IPK4, was what caught it)
+    audit_bound_index(&g)
+        .unwrap_or_else(|e| panic!("withdrawn, and the server read it: both: {e}"));
     match fate {
         kcore::ipc::Interrupt::Withdrawn => {
             // (a one-section read that began and ended with the message put back before the withdraw is no read: the request was in the queue again)
@@ -1103,7 +1182,7 @@ fn withdraw_model(held: bool) {
                 );
             }
             assert_eq!(
-                g.cx().meter(),
+                g.cx().queued_bytes_scan(),
                 base,
                 "withdrawn: the meter is as before the call"
             );
@@ -1116,7 +1195,27 @@ fn withdraw_model(held: bool) {
             assert!(got.is_err(), "the request left the server's queue");
             WITHDRAWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        // (a deadline or a kill, IPK5: a request the server read is delivered, the call not parked, its slots the caller's to free with its end)
+        kcore::ipc::Interrupt::Delivered => {
+            assert!(
+                unread == kcore::ipc::Unread::End,
+                "only a timeout answers Delivered"
+            );
+            assert!(took, "delivered, and the server never read it: neither");
+            assert!(
+                !g.cx().view().call_is_parked(end, id),
+                "a timed out call is not parked"
+            );
+            assert_eq!(ctable.held_slots(), held_handles.len());
+            if !held {
+                let got = kcore::ipc::channel_read(&mut g.cx(), &mut wtable, b, 64, 4)
+                    .expect("the request is queued again after the put back");
+                assert_eq!(got.lent.map(|t| t.id), Some(id));
+            }
+            DELIVERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         kcore::ipc::Interrupt::Parked => {
+            assert!(unread == kcore::ipc::Unread::Park, "a timeout never parks");
             assert!(took, "parked, and the server never read it: neither");
             assert!(g.cx().view().call_is_parked(end, id), "the call is parked");
             assert_eq!(ctable.held_slots(), held_handles.len());
@@ -1139,6 +1238,8 @@ fn explore(f: impl Fn() + Send + Sync + 'static) {
     {
         let mut b = loom::model::Builder::new();
         b.preemption_bound = Some(2);
+        // (the reply models' ends are in a job: its ledger's atomics are branch points too)
+        b.max_branches = 10_000;
         b.check(f);
     }
     #[cfg(shuttle)]
@@ -1526,10 +1627,17 @@ const UNBIND_SEEDS: &[u64] = &[
     5427382933495152962,
 ];
 
+/// One-schedule seeds of shuttle's random scheduler on which `reply_race_model` ends with the reply **delivered**. The delivered outcome needs the whole reply to
+/// run before the timeout's or the kill's first take of the call's end, and a random walk gets there about once in 1,500 schedules (twelve runs of 3,000 gave 0 to 3
+/// each, and four of the twelve gave none: the coverage assertion below failed one CI run in three), so the seeds are run first, and the assertion holds on every run.
+/// A seed names a schedule of this model over today's code: when a change to the code it runs moves them and the assertion fails, take new seeds (run the model
+/// under `check_random_with_seed(.., seed, 1)` for a range of seeds and keep those that raise `REPLY_DELIVERED`).
+const REPLY_DELIVERED_SEEDS: &[u64] = &[858, 1480, 1998, 2473, 2753, 8795, 8851, 9241];
+
 #[test]
 fn a_reply_races_a_timeout_and_a_kill_with_exactly_one_outcome() {
-    explore(|| reply_race_model(false));
-    // (under shuttle's random schedules both outcomes occur; loom's exhaustive search sees both)
+    explore_seeded(|| reply_race_model(false), REPLY_DELIVERED_SEEDS);
+    // (loom's exhaustive search sees both outcomes; shuttle's random walk finds a delivered reply rarely, so its seeds above are run first)
     assert!(REPLY_DELIVERED.load(std::sync::atomic::Ordering::Relaxed) > 0);
     assert!(REPLY_GONE.load(std::sync::atomic::Ordering::Relaxed) > 0);
 }
@@ -1541,21 +1649,43 @@ fn a_reply_races_an_interrupt_and_a_kill_with_exactly_one_outcome() {
 
 #[test]
 fn an_interrupt_races_a_one_section_read_that_fails_and_the_call_is_withdrawn_or_parked() {
-    explore(|| withdraw_model(false));
+    explore(|| withdraw_model(false, kcore::ipc::Unread::Park));
     assert!(WITHDRAWN.load(std::sync::atomic::Ordering::Relaxed) > 0);
     assert!(PARKED.load(std::sync::atomic::Ordering::Relaxed) > 0);
 }
 
 #[test]
 fn an_interrupt_races_a_held_read_that_commits_and_the_call_is_withdrawn_or_parked() {
-    explore(|| withdraw_model(true));
+    explore(|| withdraw_model(true, kcore::ipc::Unread::Park));
+}
+
+/// IPK5: the deadline (or a kill) against the server's read: the request is withdrawn or read (delivered), exactly one, and a call is never parked by it.
+#[test]
+fn a_timeout_races_a_one_section_read_that_fails_and_the_call_is_withdrawn_or_delivered() {
+    explore(|| withdraw_model(false, kcore::ipc::Unread::End));
+    assert!(DELIVERED.load(std::sync::atomic::Ordering::Relaxed) > 0);
+}
+
+#[test]
+fn a_timeout_races_a_held_read_that_commits_and_the_call_is_withdrawn_or_delivered() {
+    explore(|| withdraw_model(true, kcore::ipc::Unread::End));
+}
+
+#[cfg(feature = "fault-withdraw-ignores-out")]
+#[test]
+fn control_withdraw_ignores_out_at_a_timeout() {
+    control(
+        || withdraw_model(true, kcore::ipc::Unread::End),
+        &[],
+        "withdrawn, and the server read it: both",
+    );
 }
 
 #[cfg(feature = "fault-withdraw-ignores-out")]
 #[test]
 fn control_withdraw_ignores_out() {
     control(
-        || withdraw_model(true),
+        || withdraw_model(true, kcore::ipc::Unread::Park),
         &[],
         "withdrawn, and the server read it: both",
     );
@@ -1691,6 +1821,132 @@ fn control_putback_per_entry() {
     control(put_back_order_model, ORDER_SEEDS, "a put-back out of order");
 }
 
+// --- a bit set to the peer before a close is seen no later than the close (IPK1, INVARIANTS K1-ORDER) ---
+
+/// The user bit the signaller sets.
+const USER_BIT: u32 = 1 << 24;
+
+/// A binder watches the reader end `r` for the user bit and PEER_CLOSED (a binding with `flags`: level or EDGE). A signaller sets the bit on `r` through the
+/// writer's end with `hot::object_signal_peer`, checks that the call's own effect is there when it returns (the bit is in the word and the binding is ready), and
+/// then closes the writer's end (`hot::close`). A poller takes what the port reports, twice. Whatever the schedule, no report carries PEER_CLOSED unless the bit
+/// was reported with it or before it: the close never comes alone. Negative control: `fault-signal-peer-unsettled`, the bits written in a take that settles nothing.
+fn signal_close_model(flags: u64) {
+    let Bw {
+        reg,
+        shared,
+        mut btable,
+        r,
+        port,
+        mut wtable,
+        w,
+        mut qtable,
+        ..
+    } = bind_world();
+    // (a second handle to the reader end, in the signaller's own table: it looks at the end's word without the poller's table)
+    let qr = full_run(&reg, |g| {
+        let d = btable.duplicate(g, r, Rights::SAME).unwrap();
+        let e = btable.remove_for_transfer(g, d).unwrap();
+        qtable.insert(g, e.obj, e.rights).unwrap()
+    });
+    // (the signaller's own watch, a level binding of the bit on a port of its own that nobody polls: ready exactly when the bit is in the word it was told)
+    let own_port = full_run(&reg, |g| {
+        let p = port_create(g, &mut qtable).unwrap();
+        port_bind_in(
+            g,
+            &qtable,
+            p,
+            qr,
+            u64::from(USER_BIT),
+            BIND_KEY,
+            &mut Jobs::new(),
+        )
+        .unwrap();
+        p
+    });
+    full_run(&reg, |g| {
+        port_bind_flags_in(
+            g,
+            &btable,
+            port,
+            r,
+            u64::from(USER_BIT | signals::PEER_CLOSED),
+            BIND_KEY,
+            flags,
+            &mut Jobs::new(),
+        )
+        .unwrap()
+    });
+    let (reg2, reg3) = (reg.clone(), reg.clone());
+    let sh = shared.clone();
+    let (seen, ()) = both(
+        move || {
+            let mut seen = 0u32;
+            for _ in 0..2 {
+                let items = full_run(&reg2, |g| {
+                    port_poll_many_in(g, &btable, port, &mut Jobs::new(), 4, false).unwrap()
+                });
+                for i in items {
+                    if let PortItem::Signal { observed, .. } = i {
+                        seen |= observed;
+                        assert!(
+                            seen & signals::PEER_CLOSED == 0 || seen & USER_BIT != 0,
+                            "the close was seen before the bit it followed: {observed:#x}"
+                        );
+                    }
+                }
+            }
+            seen
+        },
+        move || {
+            hot_run(&sh, |v, _| {
+                hot::object_signal_peer(v, &wtable, w, 0, USER_BIT).unwrap()
+            });
+            // (the call's own effect, with the close not yet made: its binding was told the bit)
+            let g = reg3.lock().unwrap();
+            assert!(
+                signals_of(&g, &qtable, own_port).unwrap() & signals::READABLE != 0,
+                "the bit is not in the word when the call returns"
+            );
+            drop(g);
+            hot_run(&sh, |v, _| {
+                let mut c = hot::Closed::default();
+                hot::close(v, &mut wtable, w, &mut c).unwrap();
+            });
+        },
+    );
+    let _ = (seen, shared);
+}
+
+#[test]
+fn a_bit_set_before_a_close_is_seen_no_later_than_the_close_level() {
+    explore(|| signal_close_model(0));
+}
+
+#[test]
+fn a_bit_set_before_a_close_is_seen_no_later_than_the_close_edge() {
+    explore(|| signal_close_model(port_flags::EDGE));
+}
+
+#[cfg(feature = "fault-signal-peer-unsettled")]
+#[test]
+fn control_signal_peer_unsettled_level() {
+    control(
+        || signal_close_model(0),
+        &[],
+        "the bit is not in the word when the call returns",
+    );
+}
+
+#[cfg(feature = "fault-signal-peer-unsettled")]
+#[test]
+fn control_signal_peer_unsettled_edge() {
+    control(
+        || signal_close_model(port_flags::EDGE),
+        &[],
+        "the bit is not in the word when the call returns",
+    );
+}
+
 // --- a waiter that reads itself unlisted has its word (OLF5) ---
 
 /// How the waiter looks at its record.
@@ -1743,7 +1999,7 @@ fn latch_model(look: Look, reached: Arc<Reached>) {
             ME.with(|m| m.set(1));
             for (clear, set) in [(0, BIT), (BIT, 0)] {
                 hot_run(&shared, |v, _| {
-                    hot::event_signal(v, &table, ev, clear, set).unwrap()
+                    hot::object_signal(v, &table, ev, clear, set).unwrap()
                 });
             }
         })

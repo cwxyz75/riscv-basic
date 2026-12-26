@@ -29,6 +29,8 @@ pub struct Sweep {
     grey_cursor: usize,
     /// Scratch for the references of the object being scanned (kept between calls: a slice allocates only when an object holds more than before).
     scan: ChunkVec<ObjId>,
+    /// The object whose queue the marker is partway through, and where its next slice resumes (IPK4: a queue is followed in slices, `Object::held_slice`).
+    resume: Option<(ObjId, u64)>,
     /// Objects the current sweep has freed so far.
     swept: usize,
     /// The roots of the running sweep are still being shaded by the caller, a slice at a time ([`Sweep::begin_pending`]): nothing is freed until it says done.
@@ -64,6 +66,7 @@ impl Sweep {
             cursor: 0,
             grey_cursor: 0,
             scan: ChunkVec::new(),
+            resume: None,
             swept: 0,
             roots_pending: false,
             incomplete: false,
@@ -93,6 +96,7 @@ impl Sweep {
         sh.pass_begins();
         sh.set_phase(Phase::Marking);
         self.work.clear();
+        self.resume = None;
         self.incomplete = false;
         self.cursor = 0;
         self.swept = 0;
@@ -139,6 +143,7 @@ impl Sweep {
 
     /// The marker marks `id` reached, if a sweep runs and it is not marked yet, and puts it on its work list (its references are followed in a later slice).
     /// What a barrier made grey is blackened here and followed from the list rather than found by the scan. A no-op when no sweep runs, or `id` is not live.
+    #[inline(never)]
     fn mark<T: Object>(&mut self, sh: &Shared<T>, id: ObjId) {
         match sh.phase() {
             Phase::Marking | Phase::Freeing => {}
@@ -180,6 +185,8 @@ impl Sweep {
         if sh.restart_due.swap(false, crate::sync::Ordering::SeqCst) {
             sh.epoch_next();
             self.work.clear();
+            self.resume = None;
+            self.incomplete = false;
             self.cursor = 0;
             self.swept = 0;
             sh.set_phase(Phase::Marking);
@@ -189,7 +196,7 @@ impl Sweep {
         // marking (also after a shade that reached a white object while freeing: its references must be followed before anything is freed)
         let left = self.mark_some(cx, budget);
         let sh = cx.shared();
-        if !self.work.is_empty() || self.roots_pending || sh.greys() > 0 {
+        if !self.work.is_empty() || self.resume.is_some() || self.roots_pending || sh.greys() > 0 {
             return SweepStep::More;
         }
         if self.incomplete {
@@ -244,42 +251,82 @@ impl Sweep {
         let sh = cx.shared();
         let mut left = budget;
         while left > 0 {
-            let Some(id) = self.work.pop().or_else(|| self.next_grey(sh, &mut left)) else {
-                break;
+            // (an object whose queue is partway through goes on first)
+            let (id, from) = match self.resume.take() {
+                Some((id, at)) => (id, Some(at)),
+                None => match self.work.pop().or_else(|| self.next_grey(sh, &mut left)) {
+                    Some(id) => (id, None),
+                    None => break,
+                },
             };
             left -= 1;
             if sh.cells().published(id.index()) != Some(id.gen()) {
                 continue;
             }
-            let mut refs = core::mem::take(&mut self.scan);
-            refs.clear();
-            // (the room first: an object that holds more references than the buffer has room for cannot be followed under memory pressure, and
-            // an incomplete mark frees nothing; the references are read under the object's lock)
-            let followed = at_in(sh.cells(), id.index(), |s| {
-                if s.gen != id.gen() {
-                    return None;
-                }
-                s.obj.as_mut().map(|obj| {
-                    if refs.try_reserve(obj.held_count()).is_err() {
-                        return false;
-                    }
-                    obj.held(&mut |r| refs.try_push(r).reserved());
-                    true
-                })
-            })
-            .flatten()
-            .unwrap_or(true);
-            if !followed {
+            self.scan.clear();
+            // (a slice's worth of room before the object's lock is taken: the capacity stays across slices)
+            if !self.reserve_slice() {
                 self.incomplete = true;
-                self.scan = refs;
                 continue;
             }
-            for &r in &refs {
-                self.mark(sh, r);
+            // (the room first: an object that holds more references than the buffer has room for cannot be followed under memory pressure, and
+            // an incomplete mark frees nothing; the references are read under the object's lock, one slice of them: a queue is not read whole)
+            let (followed, looked, next) = Self::read_slice(sh, id, from, &mut self.scan);
+            sh.held_visits_add(looked as u64);
+            if !followed {
+                self.incomplete = true;
+                continue;
             }
-            self.scan = refs;
+            if let Some(at) = next {
+                self.resume = Some((id, at));
+            }
+            for k in 0..self.scan.len() {
+                if let Some(&r) = self.scan.get(k) {
+                    self.mark(sh, r);
+                }
+            }
         }
         left
+    }
+
+    /// Room in the buffer for a slice's references (a frame of its own: KT13).
+    #[inline(never)]
+    fn reserve_slice(&mut self) -> bool {
+        self.scan
+            .try_reserve(crate::object::HELD_SLICE_REFS + abi::limits::MAX_MSG_HANDLES)
+            .is_ok()
+    }
+
+    /// One slice of the references held by the object `id` (from `from`, if its queue is partway through), pushed on `refs` under the object's lock: whether all
+    /// of them fit, the messages looked at, and where the next slice goes on (a frame of its own: KT13).
+    #[inline(never)]
+    fn read_slice<T: Object>(
+        sh: &Shared<T>,
+        id: ObjId,
+        from: Option<u64>,
+        refs: &mut ChunkVec<ObjId>,
+    ) -> (bool, usize, Option<u64>) {
+        let (mut looked, mut next) = (0usize, None);
+        let mut room = true;
+        let followed = at_in(sh.cells(), id.index(), |s| {
+            if s.gen != id.gen() {
+                return None;
+            }
+            s.obj.as_mut().map(|obj| {
+                // (the most the slice gives: the room is made, the buffer's capacity being kept from slice to slice (`mark_some` reserved a slice's worth before the lock),
+                // so a push never fails; only a first slice with more staged replies than that grows the buffer here)
+                if refs.try_reserve(obj.held_slice_count(from)).is_err() {
+                    return false;
+                }
+                (looked, next) = obj.held_slice(from, &mut |r| {
+                    room &= refs.try_push(r).is_ok();
+                });
+                room
+            })
+        })
+        .flatten()
+        .unwrap_or(true);
+        (followed, looked, next)
     }
 
     /// The next grey slot (shaded through [`Shared::shade`]), blackened, found from where the last search ended; each slot looked at costs a unit of

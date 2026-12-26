@@ -350,6 +350,8 @@ pub mod rights {
         /// Set the object's display name (`object_set_name`, OF6): a generic right, so one rule serves the seven kinds that have a name (process, thread, VMO,
         /// job, channel, port, timer). **A name is for display only (NM1)**: holding this right changes what a dump or `ps` shows and nothing else.
         pub const SET_NAME: Rights = Rights(1 << 10);
+        /// Set and clear the user bits of the **other end** of a channel or socket (`object_signal_peer`, IPK1, OD397): the right to ring the peer's doorbell. A generic right: the two kinds that have a peer carry it by default.
+        pub const SIGNAL_PEER: Rights = Rights(1 << 11);
         /// Every assigned right bit: the generic range and the per-kind range (not `SAME`). What a particular kind may hold is `valid_for`.
         pub const ALL: Rights = Rights(GENERIC_MASK | KIND_MASK);
         /// Not a right: "the same rights as the source", for duplicate and replace.
@@ -361,6 +363,7 @@ pub mod rights {
                 | Self::READ.0
                 | Self::WRITE.0
                 | Self::SIGNAL.0
+                | Self::SIGNAL_PEER.0
                 | Self::WAIT.0
                 | Self::INSPECT.0
                 | Self::SET_NAME.0,
@@ -408,8 +411,17 @@ pub mod rights {
                 | ProcessRights::EXCEPTION.bits()
                 | ProcessRights::CLONE_FROM.bits(),
         );
+        /// A socket end: SIGNAL (its own user bits, `object_signal`: a reader lowers its own doorbell) and SIGNAL_PEER (the other end's, `object_signal_peer`) since ABI 40.0 (IPK1),
+        /// and INSPECT (the SOCKET topic of `object_get_info`: IPK3).
         pub const SOCKET: Rights = Rights(
-            Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::READ.0 | Self::WRITE.0 | Self::WAIT.0,
+            Self::DUPLICATE.0
+                | Self::TRANSFER.0
+                | Self::READ.0
+                | Self::WRITE.0
+                | Self::SIGNAL.0
+                | Self::SIGNAL_PEER.0
+                | Self::INSPECT.0
+                | Self::WAIT.0,
         );
         /// A port: bind and unbind (MANAGE), wait (WAIT), and **queue a user packet (WRITE, OF3)**: the right to queue is the right to spend the port's job's
         /// queued-data quota, so a duplicate given to a sender carries WRITE only when that is meant.
@@ -774,8 +786,10 @@ pub mod info {
     pub const STREAM: u64 = 10;
     /// A File (STR20, ABI 32.0): [`FileInfo`]. Needs INSPECT. The VMO topic on a File is WRONG_TYPE.
     pub const FILE: u64 = 11;
+    /// A socket end (IPK3): [`SocketInfo`], the end's inbound queue and the peer's room, with the bytes ever queued and taken at both ends. Needs INSPECT, which a socket's default rights include.
+    pub const SOCKET: u64 = 12;
     /// One more than the largest topic: a topic at or above it is INVALID_ARGS.
-    pub const TOPICS: u64 = 12;
+    pub const TOPICS: u64 = 13;
 
     /// The kind of object a handle names (HANDLE_BASIC's `kind`). The numbers are the ABI's (a new kind is a new number, a minor bump).
     pub mod kind {
@@ -1107,6 +1121,37 @@ pub mod info {
         }
     }
 
+    /// The bits of [`SocketInfo::shutdown`].
+    pub mod socket_shutdown {
+        /// This end shut down its write side (`socket_shutdown`): its writes fail with BAD_STATE and its peer reads the end of the stream.
+        pub const WRITE: u64 = 1;
+        /// The peer shut down its write side: this end reads the end of the stream once its queue is empty.
+        pub const READ: u64 = 2;
+    }
+
+    record! {
+        /// SOCKET (IPK3): a socket end and its peer, read in one hold of the pair, so every figure is of one moment. What `FIONREAD`, `SIOCOUTQ` and `getsockopt(SO_RCVBUF)` read.
+        /// With no peer (it was closed) the peer's figures are 0.
+        SocketInfo {
+            /// The bytes queued for this end to read, **including those a read in progress holds out** (`written - read`).
+            queued,
+            /// This end's capacity in bytes (`socket_set_capacity`, or [`crate::limits::SOCKET_CAPACITY_DEFAULT`]): what its inbound queue may hold.
+            capacity,
+            /// The peer end's free room: the bytes a write from this end would be taken for now (WRITABLE is this at or above what an all-or-nothing write that was refused needs).
+            peer_room,
+            /// [`socket_shutdown`]'s bits: this end's write side shut down, the peer's write side shut down.
+            shutdown,
+            /// The bytes ever queued to this end (by its peer's writes), 64 bits.
+            written,
+            /// The bytes ever taken from this end by reads (committed, not merely begun).
+            read,
+            /// The bytes ever queued to the peer's end (by this end's writes).
+            peer_written,
+            /// The bytes ever taken from the peer's end: `peer_written - peer_read` is what this end wrote and its peer has not yet read (`SIOCOUTQ`).
+            peer_read,
+        }
+    }
+
     record! {
         /// READ_REQUEST (AVR2, OD416, ABI 25.7): a diagnostic look at a read request (a test reads it; nothing depends on it).
         ReadRequestInfo {
@@ -1289,7 +1334,7 @@ pub mod signals {
     /// PRIVATE child or read request made from a File of the VMO is alive, and so up from the claim (`pager_create_vmo`, which claims at creation, or `vmo_create_maker`, STR15)
     /// until `file_create` makes the first File. Signal bits are per object kind: this one is a VMO object's.
     pub const NO_HOLDERS: u32 = 1 << 13;
-    /// User signals: bits 24 to 31, changed only by `event_signal`.
+    /// User signals: bits 24 to 31, changed only by `object_signal` (an object's own) and `object_signal_peer` (the other end's of a channel or socket).
     pub const USER_MASK: u32 = 0xff00_0000;
     /// Every signal a wait or a port binding may name.
     pub const WAITABLE: u32 = READABLE
@@ -1474,11 +1519,19 @@ pub mod limits {
     /// Live user threads in the whole system (each costs a 32 KiB kernel stack). The floor of the RAM-derived backstop (`kcore::limits::Backstops::for_ram`,
     /// KERNEL-V1-SPEC 2.5); a job's quota is what a program meets first.
     pub const MAX_USER_THREADS: usize = 4096;
-    /// Bytes buffered in all channels and sockets together: the floor of the RAM-derived backstop (`kcore::limits::Backstops::for_ram`, KERNEL-V1-SPEC 2.5; a
-    /// job's quota is what a program meets first); a write that would exceed it fails with NO_MEMORY.
-    pub const MAX_IPC_BYTES: usize = 2 * 1024 * 1024;
-    /// Bytes buffered per socket endpoint.
-    pub const SOCKET_BUFFER: usize = 65536;
+    /// The most port bindings one object takes (from all ports together), and the most one port holds (IPK4, OD406 (3)): a bound on the work of one call, since a
+    /// wake of an object tells every binding of it in one hold. `port_bind` past it is QUOTA.
+    pub const MAX_BINDINGS_PER_OBJECT: usize = 65_536;
+    /// The default capacity of a socket end's inbound data, in bytes (IPK2): a ceiling the end's holder may set (`socket_set_capacity`), not a reservation.
+    pub const SOCKET_CAPACITY_DEFAULT: usize = 65536;
+    /// The most bytes one `socket_write` or `socket_read` moves, whatever the capacity (IPK2): more is TOO_BIG.
+    pub const SOCKET_IO_MAX: usize = 65536;
+    /// The bytes of one page of socket data, the unit a socket's data is stored in, charged and sized in (IPK2): a block of the kernel heap.
+    pub const SOCKET_PAGE: usize = 4096;
+    /// The most bytes an all-or-nothing `socket_write` (`socket_write_flags::ATOMIC`) takes, and the most that is written without interleaving with another writer's (POSIX `PIPE_BUF`, IPK2).
+    pub const PIPE_BUF: usize = 4096;
+    /// What one page of a socket end costs its maker in kernel bytes (IPK2): the block's 4,096 bytes and the page's share of the end's queue map. `kcore::sockbuf::PAGE_COST` is the figure the kernel charges, held equal by `kcore/tests/sockbuf_model.rs`.
+    pub const SOCKET_PAGE_COST: u64 = 4364;
     /// The most pages one `vmo_create_physical` may cover (KW1, AC7: the VMO's page index is built in the call, a page at a time): 64 MiB, more than
     /// any device window the system drives maps at once. A larger range is TOO_BIG.
     pub const MAX_PHYSICAL_PAGES: u64 = 16384;
@@ -1658,8 +1711,12 @@ pub mod syscall {
         /// (its request fields are not read).
         CHANNEL_CALL_RESUME = 27,
         EVENT_CREATE = 30,
-        EVENT_SIGNAL = 31,
+        /// `object_signal(handle, clear, set)` (IPK1, OD397, ABI 40.0; `event_signal` until then): clear then set user bits (24 to 31) of an event, or of the caller's **own** channel end or socket end. Needs SIGNAL. A set is an edge even when the bit was up.
+        OBJECT_SIGNAL = 31,
         OBJECT_SIGNALS = 32,
+        /// `object_signal_peer(handle, clear, set)` (IPK1, OD397, ABI 40.0): clear then set user bits (24 to 31) of the **other end** of a channel or socket. Needs SIGNAL_PEER. PEER_CLOSED with no peer; NOT_SUPPORTED when the other end is the kernel's.
+        /// A bit set before the caller closes its end (or shuts the socket down) is seen no later than PEER_CLOSED (WRITE_CLOSED): INVARIANTS K1-ORDER.
+        OBJECT_SIGNAL_PEER = 19,
         OBJECT_WAIT = 33,
         /// `object_get_info(handle, topic, buffer, size) -> (actual, avail)` (AC5): the one introspection call (`info`).
         OBJECT_GET_INFO = 34,
@@ -1783,6 +1840,12 @@ pub mod syscall {
         SOCKET_WRITE = 71,
         SOCKET_READ = 72,
         SOCKET_SHUTDOWN = 73,
+        /// `socket_set_capacity(socket, bytes)` (IPK2, ABI 40.0): the capacity of this end's inbound data, rounded up to a whole page; needs READ.
+        SOCKET_SET_CAPACITY = 8,
+        /// `socket_readv(socket, args, size)` (IPK3, ABI 40.0): `socket_read` into a vector, with the flag PEEK (`socket_read_flags`). `args` is the versioned record of [`crate::socket_vec`].
+        SOCKET_READV = 15,
+        /// `socket_writev(socket, args, size)` (IPK3, ABI 40.0): `socket_write` from a vector, with the flag ATOMIC (`socket_write_flags`). `args` is the versioned record of [`crate::socket_vec`].
+        SOCKET_WRITEV = 16,
         PORT_CREATE = 80,
         PORT_BIND = 81,
         PORT_UNBIND = 82,
@@ -1937,6 +2000,42 @@ pub mod user {
     /// The end of the stack arena. Nothing the kernel places (an ANYWHERE mapping, a program's image, the system library, a stack) lands in
     /// `[STACK_ARENA_END, TOP)`: those addresses are only ever mapped where a program names them (T272).
     pub const STACK_ARENA_END: u64 = crate::arch::USER_STACK_ARENA_END;
+}
+
+/// `socket_write`'s flags (the fourth argument, IPK2; SYSCALLS.md).
+pub mod socket_write_flags {
+    /// All or nothing: a write of at most `limits::PIPE_BUF` bytes is queued whole or answers SHOULD_WAIT and queues nothing; a longer one is INVALID_ARGS.
+    pub const ATOMIC: u64 = 1;
+    /// Every bit this version defines.
+    pub const ALL: u64 = ATOMIC;
+}
+
+/// `socket_readv`'s flags (the record's `flags`, IPK3; SYSCALLS.md).
+pub mod socket_read_flags {
+    /// Copy the bytes without taking them: the end, its counts and its signals are as they were, and a read that runs beside it is not told to wait or to start again.
+    pub const PEEK: u64 = 1;
+    /// Every bit this version defines.
+    pub const ALL: u64 = PEEK;
+}
+
+/// `channel_read`'s flags (the sixth argument, IPK3; SYSCALLS.md).
+pub mod channel_read_flags {
+    /// Copy the front message's bytes without taking it: nothing is held and no handle moves; the call returns the message's whole size and its handle count.
+    pub const PEEK: u64 = 1;
+    /// Every bit this version defines.
+    pub const ALL: u64 = PEEK;
+}
+
+/// The record `socket_readv` and `socket_writev` take (IPK3): `version`, `iov`, `iov_count`, `flags` (four words); its `size` argument is [`ARGS_BYTES`].
+pub mod socket_vec {
+    /// The record's size in bytes.
+    pub const ARGS_BYTES: usize = 32;
+    /// The only version of the record.
+    pub const ARGS_V1: u64 = 1;
+    /// The most buffers one call names (more is INVALID_ARGS); the total is at most `limits::SOCKET_IO_MAX` (more is TOO_BIG), so the work is one `socket_write`'s.
+    pub const IOV_MAX: u64 = 1024;
+    /// One buffer of the vector: its address and its length, two words.
+    pub const IOV_BYTES: usize = 16;
 }
 
 /// `thread_set_sched`'s flags (SYSCALLS.md).

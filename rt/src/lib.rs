@@ -615,6 +615,21 @@ pub mod sys {
             ],
         )
     }
+    /// `channel_read` with the flag PEEK (IPK3): the front message's bytes (at most `max_bytes`) copied, nothing held or taken and no handle moved. `a1` is the message's
+    /// whole size, `a2` its handle count.
+    pub fn channel_peek(ch: u64, bytes: *mut u8, max_bytes: usize) -> Ret {
+        syscall(
+            CHANNEL_READ,
+            [
+                ch as usize,
+                bytes as usize,
+                max_bytes,
+                0,
+                0,
+                abi::channel_read_flags::PEEK as usize,
+            ],
+        )
+    }
     /// `channel_reply(ch, reply_id, bytes, nbytes, handles, nhandles)` (CALL2): the reply to the call `reply_id` (what `channel_read` returned in `a3` for its
     /// request), staged in the call's record, never in the caller's queue. CALLER_GONE when the call has ended (the handles are closed).
     pub fn channel_reply(
@@ -639,7 +654,7 @@ pub mod sys {
     }
     /// `channel_set_capacity(channel, bytes)` (KLIM6, OD407 (6)): the capacity of this end's inbound queue, in the cost bytes the receiving job is charged per
     /// message (the bytes, the overhead of the message's entries and its handles). Needs READ on the end (SO_RCVBUF's meaning); at least one maximum message with its
-    /// handles (KLIM14: `kcore::ipc::CHANNEL_CAPACITY_MIN`, 72,156 bytes today; below it is INVALID_ARGS), no maximum of its own. Charges nothing: the job's IPC bytes bound what is queued.
+    /// handles (KLIM14: `kcore::ipc::CHANNEL_CAPACITY_MIN`, 74,344 bytes today; below it is INVALID_ARGS), no maximum of its own. Charges nothing: the job's IPC bytes bound what is queued.
     pub fn channel_set_capacity(ch: u64, bytes: u64) -> Ret {
         syscall(
             CHANNEL_SET_CAPACITY,
@@ -693,10 +708,19 @@ pub mod sys {
     pub fn timer_take(timer: u64) -> Ret {
         syscall(TIMER_TAKE, [timer as usize, 0, 0, 0, 0, 0])
     }
-    pub fn event_signal(ev: u64, clear: u32, set: u32) -> Ret {
+    /// Clear then set user bits (24 to 31) of an event, or of the caller's **own** channel end or socket end (needs SIGNAL; `event_signal` until ABI 40.0).
+    pub fn object_signal(h: u64, clear: u32, set: u32) -> Ret {
         syscall(
-            EVENT_SIGNAL,
-            [ev as usize, clear as usize, set as usize, 0, 0, 0],
+            OBJECT_SIGNAL,
+            [h as usize, clear as usize, set as usize, 0, 0, 0],
+        )
+    }
+    /// Clear then set user bits (24 to 31) of the **other end** of a channel or socket (needs SIGNAL_PEER). PEER_CLOSED with no peer. A set is an edge even
+    /// when the bit was up; a bit set before this end closes is seen no later than the close (INVARIANTS K1-ORDER).
+    pub fn object_signal_peer(h: u64, clear: u32, set: u32) -> Ret {
+        syscall(
+            OBJECT_SIGNAL_PEER,
+            [h as usize, clear as usize, set as usize, 0, 0, 0],
         )
     }
     pub fn object_signals(h: u64) -> Ret {
@@ -771,6 +795,11 @@ pub mod sys {
     /// The CHANNEL topic (INSPECT; KLIM6): the cost queued at the end, the messages queued, and the capacity (what `FIONREAD` and `getsockopt(SO_RCVBUF)` read).
     pub fn channel_record(h: u64) -> Result<abi::info::ChannelInfo, Ret> {
         record(h, abi::info::CHANNEL).map(|b| abi::info::ChannelInfo::from_bytes(&b))
+    }
+    /// The SOCKET topic (INSPECT; IPK3): the bytes queued for this end, its capacity, the peer's room, the shut-down state and the bytes ever queued and taken at both
+    /// ends (what `FIONREAD`, `SIOCOUTQ` and `getsockopt(SO_RCVBUF)` read).
+    pub fn socket_record(h: u64) -> Result<abi::info::SocketInfo, Ret> {
+        record(h, abi::info::SOCKET).map(|b| abi::info::SocketInfo::from_bytes(&b))
     }
     /// The JOB topic (INSPECT).
     pub fn job_record(h: u64) -> Result<abi::info::JobInfo, Ret> {
@@ -1623,14 +1652,65 @@ pub mod sys {
     pub fn socket_create() -> Ret {
         syscall(SOCKET_CREATE, [0; 6])
     }
+    /// `socket_write(socket, bytes, len, 0)`: as much of the bytes as fit (a short write), at most `abi::limits::SOCKET_IO_MAX`.
     pub fn socket_write(socket: u64, bytes: *const u8, len: usize) -> Ret {
+        socket_write_flags(socket, bytes, len, 0)
+    }
+    /// `socket_write(socket, bytes, len, flags)` (IPK2): with `abi::socket_write_flags::ATOMIC`, at most `abi::limits::PIPE_BUF` bytes are queued whole or none (SHOULD_WAIT).
+    pub fn socket_write_flags(socket: u64, bytes: *const u8, len: usize, flags: u64) -> Ret {
         syscall(
             SOCKET_WRITE,
-            [socket as usize, bytes as usize, len, 0, 0, 0],
+            [socket as usize, bytes as usize, len, flags as usize, 0, 0],
+        )
+    }
+    /// `socket_set_capacity(socket, bytes)` (IPK2): the capacity of this end's inbound data, rounded up to a whole page; needs READ on the end; at least one page
+    /// (`abi::limits::SOCKET_PAGE`), no maximum. The pages are charged to the socket's maker as they are taken, not when the capacity is set.
+    pub fn socket_set_capacity(socket: u64, bytes: u64) -> Ret {
+        syscall(
+            SOCKET_SET_CAPACITY,
+            [socket as usize, bytes as usize, 0, 0, 0, 0],
         )
     }
     pub fn socket_read(socket: u64, buf: *mut u8, max: usize) -> Ret {
         syscall(SOCKET_READ, [socket as usize, buf as usize, max, 0, 0, 0])
+    }
+    /// `socket_readv(socket, args, size)` (IPK3): `args` is the versioned record `abi::socket_vec::ARGS_BYTES` long (`version, iov, iov_count, flags`); `flags` may be
+    /// `abi::socket_read_flags::PEEK`.
+    pub fn socket_readv(socket: u64, args: *const u64, size: usize) -> Ret {
+        syscall(
+            SOCKET_READV,
+            [socket as usize, args as usize, size, 0, 0, 0],
+        )
+    }
+    /// `socket_writev(socket, args, size)` (IPK3): as [`socket_readv`]; `flags` may be `abi::socket_write_flags::ATOMIC`.
+    pub fn socket_writev(socket: u64, args: *const u64, size: usize) -> Ret {
+        syscall(
+            SOCKET_WRITEV,
+            [socket as usize, args as usize, size, 0, 0, 0],
+        )
+    }
+    /// One `socket_readv` or `socket_writev` over the buffers `iov` (`(pointer, length)` pairs) with `flags`: the bytes moved, or the status.
+    pub fn socket_xferv(socket: u64, write: bool, iov: &[[u64; 2]], flags: u64) -> Ret {
+        let args = [
+            abi::socket_vec::ARGS_V1,
+            iov.as_ptr() as u64,
+            iov.len() as u64,
+            flags,
+        ];
+        if write {
+            socket_writev(socket, args.as_ptr(), abi::socket_vec::ARGS_BYTES)
+        } else {
+            socket_readv(socket, args.as_ptr(), abi::socket_vec::ARGS_BYTES)
+        }
+    }
+    /// `socket_read` with the flag PEEK, over one buffer: the bytes copied, none taken.
+    pub fn socket_peek(socket: u64, buf: *mut u8, max: usize) -> Ret {
+        socket_xferv(
+            socket,
+            false,
+            &[[buf as u64, max as u64]],
+            abi::socket_read_flags::PEEK,
+        )
     }
     pub fn socket_shutdown(socket: u64) -> Ret {
         syscall(SOCKET_SHUTDOWN, [socket as usize, 0, 0, 0, 0, 0])
@@ -2121,7 +2201,7 @@ pub mod sys {
     pub fn process_exit_code(process: u64) -> Ret {
         process_record(process).map_or_else(|e| e, |r| exit_code(r.state, r.exit_code))
     }
-    /// `channel_call`; `args.deadline` is an absolute time in **milliseconds** on the `clock_get` clock (0: poll, `u64::MAX`: never).
+    /// `channel_call`; `args.deadline` is an absolute time in **milliseconds** on the `clock_get` clock (`u64::MAX`: never; 0 is INVALID_ARGS, IPK5).
     pub fn channel_call(ch: u64, args: &super::CallArgs) -> Ret {
         let ns = super::CallArgs {
             req_bytes: args.req_bytes,

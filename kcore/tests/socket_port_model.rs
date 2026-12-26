@@ -1,7 +1,7 @@
 //! Sockets and ports: hand-derived scenarios for every status in SYSCALLS.md, and a random
 //! test of socket streams and port readiness against an independent reference model.
 mod common;
-use abi::limits::SOCKET_BUFFER;
+use abi::limits::SOCKET_CAPACITY_DEFAULT as SOCKET_BUFFER;
 use abi::rights::Rights;
 use abi::signals;
 use abi::status::Status;
@@ -127,13 +127,19 @@ fn socket_buffer_limits_and_signals() {
     assert_eq!(socket_read(&mut reg.cx(), &t, b, 10).unwrap().len(), 10);
     assert_eq!(
         signals_of(&reg.reg, &t, a).unwrap() & signals::WRITABLE,
+        0,
+        "ten bytes do not free a page"
+    );
+    assert_eq!(socket_read(&mut reg.cx(), &t, b, 4096).unwrap().len(), 4096);
+    assert_eq!(
+        signals_of(&reg.reg, &t, a).unwrap() & signals::WRITABLE,
         signals::WRITABLE,
-        "room again"
+        "a page was given back"
     );
     assert_eq!(
-        socket_write(&mut reg.cx(), &t, a, &[1u8; 100]),
-        Ok(10),
-        "a short write"
+        socket_write(&mut reg.cx(), &t, a, &[1u8; 5000]),
+        Ok(4096),
+        "a short write: the page's room"
     );
     assert_eq!(
         socket_read(&mut reg.cx(), &t, b, SOCKET_BUFFER + 1),
@@ -142,7 +148,7 @@ fn socket_buffer_limits_and_signals() {
     assert_eq!(socket_peek(&reg.reg, &t, b, 5), Ok(5));
     assert_eq!(
         socket_peek(&reg.reg, &t, b, SOCKET_BUFFER),
-        Ok(SOCKET_BUFFER),
+        Ok(SOCKET_BUFFER - 10),
         "peek removes nothing"
     );
 }
@@ -210,8 +216,8 @@ fn port_basics_levels_and_rotation() {
         Ok(Some((1, signals::READABLE))),
         "level triggered: not consumed"
     );
-    event_signal(&mut reg.cx(), &t, e1, 0, 1 << 24).unwrap();
-    event_signal(&mut reg.cx(), &t, e2, 0, 1 << 24).unwrap();
+    object_signal(&mut reg.cx(), &t, e1, 0, 1 << 24).unwrap();
+    object_signal(&mut reg.cx(), &t, e2, 0, 1 << 24).unwrap();
     // three ready bindings are reported in turn (first come, first reported: a binding that stays ready goes behind the others)
     let mut seen = vec![];
     for _ in 0..6 {
@@ -225,7 +231,7 @@ fn port_basics_levels_and_rotation() {
         );
     }
     // observed is signals & mask: e1 also has a bit (25) that no binding watches, and no report shows it
-    event_signal(&mut reg.cx(), &t, e1, 0, 1 << 25).unwrap();
+    object_signal(&mut reg.cx(), &t, e1, 0, 1 << 25).unwrap();
     for _ in 0..6 {
         let r = port_poll(&mut reg.cx(), &t, port).unwrap().unwrap();
         let mask = if r.0 == 1 { signals::READABLE } else { 1 << 24 };
@@ -300,7 +306,7 @@ fn port_unbind_destroyed_objects_and_errors() {
         "poll needs WAIT"
     );
     assert_eq!(port_poll(&mut reg.cx(), &t, e), Err(Status::WrongType));
-    event_signal(&mut reg.cx(), &t, e, 0, m).unwrap();
+    object_signal(&mut reg.cx(), &t, e, 0, m).unwrap();
     assert_eq!(port_poll(&mut reg.cx(), &t, port), Ok(Some((1, m))));
     port_unbind(&mut reg.cx(), &t, port, 1).unwrap();
     assert_eq!(port_poll(&mut reg.cx(), &t, port), Ok(None), "unbound");
@@ -328,34 +334,51 @@ fn port_bindings_have_no_fixed_cap() {
     port_bind(&mut reg.cx(), &t, port, e, 1 << 24, 7).unwrap();
 }
 
-/// KW1 (AC7): a port's bindings are bounded by the system-wide queued-data backstop (each costs 32 bytes of it, as SYSCALLS.md says), so a job with
-/// no queued-data limit still cannot grow one port's list (which `port_wait_many`, `object_signals` and every commit of a bound object walk) past a
-/// figure the kernel fixes: the bind past the backstop is NO_MEMORY and nothing changed, and an unbind makes room again.
+/// IPK4 (OD406 (3)): an object takes at most `MAX_BINDINGS_PER_OBJECT` bindings (from every port together) and a port holds at most as many, which bounds a wake of the
+/// object and the calls that walk a port's list, for a job with no queued-data limit: the bind past it is QUOTA and nothing changed, an unbind makes room again, and
+/// the count is the object's, not the port's.
 #[test]
-fn port_bindings_stop_at_the_system_queued_data_backstop() {
+fn an_object_takes_65536_bindings_and_no_more() {
     let (mut reg, mut t) = world();
-    reg.cx().set_caps(16384, 64 * 32);
+    reg.cx().set_object_cap(1 << 20);
     let port = port_create(&mut reg.cx(), &mut t).unwrap();
+    let port2 = port_create(&mut reg.cx(), &mut t).unwrap();
     let e = event_create(&mut reg.cx(), &mut t).unwrap();
-    let base = reg.cx().meter();
-    let room = (64 * 32 - base) / 32;
-    for k in 0..room as u64 {
+    let e2 = event_create(&mut reg.cx(), &mut t).unwrap();
+    let most = abi::limits::MAX_BINDINGS_PER_OBJECT as u64;
+    assert_eq!(most, 65_536);
+    for k in 0..most {
         port_bind(&mut reg.cx(), &t, port, e, 1 << 24, k).unwrap();
     }
-    let meter = reg.cx().meter();
+    let held = reg.cx().queued_bytes_scan();
     assert_eq!(
-        port_bind(&mut reg.cx(), &t, port, e, 1 << 24, 9999),
-        Err(Status::NoMemory),
-        "past the backstop"
+        port_bind(&mut reg.cx(), &t, port, e, 1 << 24, most),
+        Err(Status::Quota),
+        "the same object's 65,537th, on the same port"
     );
-    assert_eq!(reg.cx().meter(), meter, "nothing was charged");
     assert_eq!(
-        port_unbind(&mut reg.cx(), &t, port, 9999),
-        Err(Status::InvalidArgs),
-        "nothing was bound"
+        port_bind(&mut reg.cx(), &t, port2, e, 1 << 24, 0),
+        Err(Status::Quota),
+        "the object's bindings are counted from every port"
     );
-    port_unbind(&mut reg.cx(), &t, port, 0).unwrap();
-    port_bind(&mut reg.cx(), &t, port, e, 1 << 24, 9999).expect("room again after an unbind");
+    assert_eq!(
+        port_bind(&mut reg.cx(), &t, port, e2, 1 << 24, most),
+        Err(Status::Quota),
+        "a port holds no more than that either, of any objects"
+    );
+    assert_eq!(
+        reg.cx().queued_bytes_scan(),
+        held,
+        "a refusal charges nothing"
+    );
+    port_bind(&mut reg.cx(), &t, port2, e2, 1 << 24, 0).expect("another object on another port");
+    port_unbind(&mut reg.cx(), &t, port, 7).unwrap();
+    port_bind(&mut reg.cx(), &t, port2, e, 1 << 24, 1).expect("room again after an unbind");
+    assert_eq!(
+        port_bind(&mut reg.cx(), &t, port, e, 1 << 24, 7),
+        Err(Status::Quota),
+        "and the room was one"
+    );
 }
 
 #[test]
@@ -377,7 +400,7 @@ fn oneshot_bindings_deliver_once_until_rearmed() {
     )
     .unwrap();
     port_bind(&mut reg.cx(), &t, port, e, m, 2).unwrap(); // a level-triggered one on the same signal
-    event_signal(&mut reg.cx(), &t, e, 0, 1 << 24).unwrap();
+    object_signal(&mut reg.cx(), &t, e, 0, 1 << 24).unwrap();
     // both are ready: the one-shot is reported once, the level binding keeps reporting
     let mut seen = vec![];
     for _ in 0..4 {
@@ -409,13 +432,13 @@ fn oneshot_bindings_deliver_once_until_rearmed() {
         None
     );
     // re-arming while the level is low delivers nothing until it rises
-    event_signal(&mut reg.cx(), &t, e, 1 << 24, 0).unwrap();
+    object_signal(&mut reg.cx(), &t, e, 1 << 24, 0).unwrap();
     port_rearm_in(&mut reg.cx(), &t, port, 1, &mut jobs).unwrap();
     assert_eq!(
         port_poll_in(&mut reg.cx(), &t, port, &mut jobs).unwrap(),
         None
     );
-    event_signal(&mut reg.cx(), &t, e, 0, 1 << 24).unwrap();
+    object_signal(&mut reg.cx(), &t, e, 0, 1 << 24).unwrap();
     assert_eq!(
         port_poll_in(&mut reg.cx(), &t, port, &mut jobs)
             .unwrap()
@@ -434,8 +457,8 @@ fn oneshot_bindings_deliver_once_until_rearmed() {
     );
 }
 
-/// A random walk over two sockets and a port bound to the readable end, against a
-/// byte-queue model.
+/// A random walk over two sockets and a port bound to the readable end, against a byte-queue model (the page-exact rules are `sockbuf_model`'s: here the
+/// bytes and their order, READABLE, and WRITABLE as the call's own promise: up means a write of one byte is taken, down means it is refused).
 #[test]
 fn random_socket_stream_against_a_model() {
     for seed in 0..SEEDS / 5 {
@@ -456,19 +479,21 @@ fn random_socket_stream_against_a_model() {
                             next
                         })
                         .collect();
-                    let room = SOCKET_BUFFER - model.len();
-                    let want = if n == 0 {
-                        Ok(0)
-                    } else if room == 0 {
-                        Err(Status::ShouldWait)
-                    } else {
-                        Ok(room.min(n))
+                    let r = socket_write(&mut reg.cx(), &t, a, &data);
+                    let took = match r {
+                        Ok(k) => {
+                            assert!(k <= n && (k > 0 || n == 0));
+                            assert!(model.len() + k <= SOCKET_BUFFER + 4096);
+                            model.extend(&data[..k]);
+                            k
+                        }
+                        Err(e) => {
+                            assert_eq!(e, Status::ShouldWait);
+                            assert!(!model.is_empty(), "an empty socket takes a write");
+                            0
+                        }
                     };
-                    assert_eq!(socket_write(&mut reg.cx(), &t, a, &data), want);
-                    if let Ok(k) = want {
-                        model.extend(&data[..k]);
-                    }
-                    next = next.wrapping_sub((n - want.unwrap_or(0)) as u8); // keep the stream contiguous
+                    next = next.wrapping_sub((n - took) as u8); // keep the stream contiguous
                 }
                 1 => {
                     let max = rng.below(40_000) as usize;
@@ -488,10 +513,12 @@ fn random_socket_stream_against_a_model() {
                         ready
                     );
                     assert_eq!(port_poll(&mut reg.cx(), &t, port).unwrap().is_some(), ready);
-                    assert_eq!(
-                        signals_of(&reg.reg, &t, a).unwrap() & signals::WRITABLE != 0,
-                        model.len() < SOCKET_BUFFER
-                    );
+                    let up = signals_of(&reg.reg, &t, a).unwrap() & signals::WRITABLE != 0;
+                    let one = socket_write(&mut reg.cx(), &t, a, &[0x5a]);
+                    assert_eq!(one.is_ok(), up, "WRITABLE is a write of one byte taken");
+                    if one.is_ok() {
+                        model.push_back(0x5a);
+                    }
                 }
             }
         }
@@ -536,58 +563,59 @@ fn dead_bindings_vanish_at_once() {
     );
 }
 
+/// IPK2: a socket's bytes are pages of the maker's job (`KernelBytes`), not `IpcBytes`, and not the system's queued-data meter; the pages go back at the
+/// destruction of the ends.
 #[test]
-fn the_system_wide_buffer_budget_is_enforced() {
-    use abi::limits::MAX_IPC_BYTES;
-    let (mut reg, mut t) = world();
-    let chunk = vec![1u8; SOCKET_BUFFER];
-    let mut ends = vec![];
-    let mut total = 0usize;
-    // fill sockets until the budget is gone: a write never succeeds past it
-    loop {
-        let (a, b) = socket_create(&mut reg.cx(), &mut t).unwrap();
-        match socket_write(&mut reg.cx(), &t, a, &chunk) {
-            Ok(n) => total += n,
-            Err(e) => {
-                assert_eq!(e, Status::NoMemory, "budget exhausted is NO_MEMORY");
-                break;
-            }
+fn socket_pages_are_kernel_bytes_of_the_maker_and_go_back() {
+    const COST: u64 = abi::limits::SOCKET_PAGE_COST;
+    use kcore::job::Resource;
+    let (mut w, a, b) = room::world(100);
+    let before = w.kernel();
+    assert_eq!(w.write(a, 3 * 4096), Ok(3 * 4096));
+    assert_eq!(
+        w.kernel(),
+        before + 3 * COST,
+        "three pages charged (the reserve was paid at creation)"
+    );
+    assert_eq!(w.jobs.usage(w.job).unwrap().get(Resource::IpcBytes), 0);
+    assert_eq!(
+        w.reg.cx().queued_bytes_scan(),
+        0,
+        "the system's queued-data meter is not touched"
+    );
+    assert_eq!(w.read(b, 4096).unwrap().len(), 4096);
+    assert_eq!(w.kernel(), before + 2 * COST, "a page read is credited");
+    w.t.close(&mut w.reg.cx(), a).unwrap();
+    w.t.close(&mut w.reg.cx(), b).unwrap();
+    assert_eq!(
+        w.kernel(),
+        0,
+        "destruction credits the rest and the ends' own"
+    );
+}
+
+/// IPK2 (ticket item 9): an end destroyed holding far more than `INLINE_DROP_PAGES` pages (its body frees some with the drop, the dying list the rest in
+/// slices) credits every one, the reserve included, and a read in the middle of it makes no difference.
+#[test]
+fn an_end_destroyed_with_many_pages_credits_them_all() {
+    const COST: u64 = abi::limits::SOCKET_PAGE_COST;
+    let (mut w, a, b) = room::world(600);
+    kcore::ipc::socket_set_capacity(&mut w.reg.cx(), &w.t, b, 4 << 20).unwrap();
+    let before = w.kernel();
+    let mut put = 0usize;
+    for _ in 0..300 {
+        match w.write(a, 4096) {
+            Ok(n) => put += n,
+            Err(e) => panic!("{e:?} after {put}"),
         }
-        ends.push((a, b));
-        assert!(total <= MAX_IPC_BYTES);
     }
-    assert!(
-        total <= MAX_IPC_BYTES && total + SOCKET_BUFFER > MAX_IPC_BYTES,
-        "filled to the brim: {total}"
-    );
-    assert_eq!(
-        reg.cx().meter(),
-        total,
-        "the meter counts exactly what is queued"
-    );
-    // channels share the budget
-    let (c, _d) = channel_create(&mut reg.cx(), &mut t).unwrap();
-    let big = vec![0u8; 1000];
-    let mut got = channel_write(&mut reg.cx(), &mut t, c, &big, &[]);
-    while got.is_ok() {
-        got = channel_write(&mut reg.cx(), &mut t, c, &big, &[]);
-    }
-    assert!(
-        matches!(got, Err(Status::NoMemory) | Err(Status::ShouldWait)),
-        "{got:?}"
-    );
-    // reading frees budget, destroying an endpoint frees what it held
-    let (a, b) = ends[0];
-    assert_eq!(socket_read(&mut reg.cx(), &t, b, 1000).unwrap().len(), 1000);
-    assert_eq!(socket_write(&mut reg.cx(), &t, a, &[2u8; 400]), Ok(400));
-    let before = reg.cx().meter();
-    t.close(&mut reg.cx(), a).unwrap();
-    t.close(&mut reg.cx(), b).unwrap();
-    assert_eq!(
-        reg.cx().meter(),
-        before - (SOCKET_BUFFER - 1000 + 400),
-        "destruction gives the bytes back"
-    );
+    assert_eq!(put, 300 * 4096);
+    assert_eq!(w.kernel(), before + 300 * COST, "300 pages charged");
+    // (a read holds pages out while the end is closed from the other side: the pages out are the end's too)
+    assert_eq!(w.read(b, 5000).unwrap().len(), 5000);
+    w.t.close(&mut w.reg.cx(), a).unwrap();
+    w.t.close(&mut w.reg.cx(), b).unwrap();
+    assert_eq!(w.kernel(), 0, "every page and both reserves credited");
 }
 
 #[test]
@@ -682,7 +710,7 @@ fn a_batch_wait_equals_that_many_single_waits() {
                         (0, 1 << 24)
                     };
                     for (reg, t, _, events) in &mut worlds {
-                        event_signal(&mut reg.cx(), t, events[ev], clear, set).unwrap();
+                        object_signal(&mut reg.cx(), t, events[ev], clear, set).unwrap();
                     }
                 }
                 2 => {
@@ -756,7 +784,7 @@ fn a_batch_wait_checks_its_handle_like_a_single_one() {
     );
 }
 
-// ---- NR14: a write refused for room while the reader holds unread bytes is SHOULD_WAIT and lowers WRITABLE until the next read ----
+// ---- NR14 (IPK2): a write refused for the maker's limit while the reader holds unread bytes is SHOULD_WAIT and lowers WRITABLE until a read gives back a page ----
 
 mod room {
     use super::*;
@@ -769,24 +797,26 @@ mod room {
         pub job: JobId,
     }
 
-    /// A pair whose creating job has `quota` bytes of queued IPC.
-    pub fn world(quota: u64) -> (W, Handle, Handle) {
+    /// A pair whose creating job has room for `extra` pages beyond the pair itself (the reserve of each end is paid at creation).
+    pub fn world(extra: u64) -> (W, Handle, Handle) {
+        const COST: u64 = abi::limits::SOCKET_PAGE_COST;
         let mut jobs = Jobs::new();
-        let job = jobs
-            .create(
-                JobId::ROOT,
-                Limits {
-                    ipc_bytes: quota,
-                    ..Limits::UNLIMITED
-                },
-            )
-            .unwrap();
+        let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
         let mut reg = kcore::ipc::KOwned::new();
         let mut t = HandleTable::new(64);
         let (a, b) = {
             let mut q = Quota::new(&mut jobs, Payer::unpoliced(job));
             socket_create_in(&mut reg.cx(), &mut t, &mut q).unwrap()
         };
+        let used = jobs.usage(job).unwrap().get(Resource::KernelBytes);
+        jobs.set_limits(
+            job,
+            Limits {
+                kernel_bytes: used + extra * COST,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
         (W { reg, t, jobs, job }, a, b)
     }
 
@@ -797,6 +827,7 @@ mod room {
                 &self.t,
                 h,
                 &vec![1u8; n],
+                0,
                 &mut self.jobs,
             )
         }
@@ -806,23 +837,26 @@ mod room {
         pub fn writable(&self, h: Handle) -> bool {
             signals_of(&self.reg.reg, &self.t, h).unwrap() & signals::WRITABLE != 0
         }
-        pub fn used(&self) -> u64 {
-            self.jobs.usage(self.job).unwrap().get(Resource::IpcBytes)
+        pub fn kernel(&self) -> u64 {
+            self.jobs
+                .usage(self.job)
+                .unwrap()
+                .get(Resource::KernelBytes)
         }
     }
 }
 
 #[test]
-fn a_write_refused_for_room_with_bytes_unread_is_should_wait_and_lowers_writable() {
-    let (mut w, a, b) = room::world(1000);
-    assert_eq!(w.write(a, 1000), Ok(1000));
-    assert!(w.writable(a), "the buffer has room: nothing refused yet");
-    assert_eq!(
-        w.write(a, 1),
-        Err(Status::ShouldWait),
-        "the quota ended it and the reader holds bytes: a read will free room"
+fn a_write_refused_for_the_limit_with_bytes_unread_is_should_wait_and_lowers_writable() {
+    // (one page beyond the reserve: the first write is charged, the second takes the reserve, the third finds nothing)
+    let (mut w, a, b) = room::world(1);
+    assert_eq!(w.write(a, 4096), Ok(4096));
+    assert_eq!(w.write(a, 4096), Ok(4096));
+    assert!(
+        !w.writable(a),
+        "the reserve is in the queue: low until a page is given back"
     );
-    assert!(!w.writable(a), "WRITABLE is low until the next read");
+    assert_eq!(w.write(a, 1), Err(Status::ShouldWait));
     // a port bound to WRITABLE reports nothing
     let port = port_create(&mut w.reg.cx(), &mut w.t).unwrap();
     port_bind(&mut w.reg.cx(), &w.t, port, a, signals::WRITABLE, 7).unwrap();
@@ -830,146 +864,37 @@ fn a_write_refused_for_room_with_bytes_unread_is_should_wait_and_lowers_writable
     // a second refusal changes nothing
     assert_eq!(w.write(a, 5), Err(Status::ShouldWait));
     assert!(!w.writable(a));
-    let _ = b;
-}
-
-#[test]
-fn a_read_raises_writable_after_a_room_refusal() {
-    let (mut w, a, b) = room::world(1000);
-    assert_eq!(w.write(a, 1000), Ok(1000));
-    assert_eq!(w.write(a, 1), Err(Status::ShouldWait));
-    let port = port_create(&mut w.reg.cx(), &mut w.t).unwrap();
-    port_bind(&mut w.reg.cx(), &w.t, port, a, signals::WRITABLE, 7).unwrap();
-    assert_eq!(port_poll(&mut w.reg.cx(), &w.t, port).unwrap(), None);
+    // a read that gives no page back raises nothing
     assert_eq!(w.read(b, 10).unwrap().len(), 10);
-    assert!(w.writable(a), "the read raised WRITABLE");
-    assert!(
-        port_poll(&mut w.reg.cx(), &w.t, port).unwrap().is_some(),
-        "and the binding reports it: a writer waiting on it is woken"
-    );
-    assert_eq!(w.write(a, 50), Ok(10), "the room the read made");
-    assert_eq!(w.write(a, 1), Err(Status::ShouldWait));
-    assert!(!w.writable(a), "refused again: low again");
-    // a read that takes nothing (empty read, max 0) does not raise it
-    assert_eq!(w.read(b, 0), Ok(vec![]));
     assert!(!w.writable(a));
+    assert_eq!(port_poll(&mut w.reg.cx(), &w.t, port).unwrap(), None);
+    // a read that gives a page back raises it, and the binding reports it
+    assert_eq!(w.read(b, 4096).unwrap().len(), 4096);
+    assert!(w.writable(a));
+    assert!(port_poll(&mut w.reg.cx(), &w.t, port).unwrap().is_some());
+    assert_eq!(w.read(b, 0), Ok(vec![]));
 }
 
 #[test]
-fn a_room_refusal_with_nothing_unread_is_quota_and_leaves_writable() {
-    // the job's quota is spent through another socket: nothing a read of this one frees
-    let mut w = room::world(1000).0;
-    let (a, b) = {
-        let mut q = Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(w.job));
-        socket_create_in(&mut w.reg.cx(), &mut w.t, &mut q).unwrap()
-    };
-    let (c, _d) = {
-        let mut q = Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(w.job));
-        socket_create_in(&mut w.reg.cx(), &mut w.t, &mut q).unwrap()
-    };
-    assert_eq!(w.write(c, 1000), Ok(1000));
-    assert_eq!(w.write(a, 1), Err(Status::Quota));
-    assert!(
-        w.writable(a),
-        "WRITABLE stays: no read of this socket can help"
-    );
-    let _ = b;
-}
-
-/// A random walk against a reference model of the rule, over two socket pairs of one job (so the quota is shared): a refusal for the quota sets the
-/// receiving end's flag iff it holds bytes (else QUOTA); a read of n > 0 clears it; WRITABLE is `queued < SOCKET_BUFFER && !flag`.
-#[test]
-fn random_room_refusals_against_a_model() {
-    for seed in 0..SEEDS / 5 {
-        let mut rng = Rng::new(seed);
-        let quota = 3000usize;
-        let (mut w, a, b) = room::world(quota as u64);
-        let (c, d) = {
-            let mut q = Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(w.job));
-            socket_create_in(&mut w.reg.cx(), &mut w.t, &mut q).unwrap()
-        };
-        // (writer, reader) of each pair; queued bytes and the refused flag at each reader
-        let ends = [(a, b), (c, d)];
-        let (mut queued, mut flag) = ([0usize; 2], [false; 2]);
-        for _ in 0..STEPS {
-            let i = rng.below(2) as usize;
-            let (wr, rd) = ends[i];
-            match rng.below(4) {
-                0 | 1 => {
-                    let n = 1 + rng.below(1500) as usize;
-                    let used: usize = queued.iter().sum();
-                    let room = (quota - used).min(SOCKET_BUFFER - queued[i]);
-                    let want = if SOCKET_BUFFER == queued[i] {
-                        Err(Status::ShouldWait)
-                    } else if room == 0 && queued[i] > 0 {
-                        flag[i] = true;
-                        Err(Status::ShouldWait)
-                    } else if room == 0 {
-                        Err(Status::Quota)
-                    } else {
-                        Ok(room.min(n))
-                    };
-                    assert_eq!(w.write(wr, n), want, "queued {queued:?}");
-                    if let Ok(k) = want {
-                        queued[i] += k;
-                    }
-                }
-                2 => {
-                    let n = rng.below(1500) as usize;
-                    if queued[i] == 0 && n > 0 {
-                        assert_eq!(w.read(rd, n), Err(Status::ShouldWait));
-                    } else {
-                        let want = n.min(queued[i]);
-                        assert_eq!(w.read(rd, n).unwrap().len(), want);
-                        queued[i] -= want;
-                        if want > 0 {
-                            flag[i] = false;
-                        }
-                    }
-                }
-                _ => {}
-            }
-            for (j, &(wr, _)) in ends.iter().enumerate() {
-                assert_eq!(
-                    w.writable(wr),
-                    queued[j] < SOCKET_BUFFER && !flag[j],
-                    "pair {j}: queued {queued:?} flag {flag:?}"
-                );
-            }
-            assert_eq!(w.used(), queued.iter().sum::<usize>() as u64);
-        }
-    }
-}
-
-#[test]
-fn the_system_budget_is_should_wait_with_bytes_unread_and_no_memory_without() {
-    let (mut w, a, b) = room::world(u64::MAX);
-    let (c, _d) = {
-        let mut q = Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(w.job));
-        socket_create_in(&mut w.reg.cx(), &mut w.t, &mut q).unwrap()
-    };
-    assert_eq!(w.write(a, 1000), Ok(1000));
-    w.reg.cx().set_caps(1 << 20, 1000); // (the budget is spent)
+fn an_empty_socket_takes_a_write_at_a_spent_quota() {
+    // (no page beyond the reserve: the first write of up to a page goes in the reserve whatever the job says)
+    let (mut w, a, b) = room::world(0);
+    assert_eq!(w.write(a, 4096), Ok(4096));
     assert_eq!(
         w.write(a, 1),
         Err(Status::ShouldWait),
-        "bytes unread: a read frees budget"
+        "bytes unread: a read frees a page"
     );
     assert!(!w.writable(a));
-    assert_eq!(
-        w.write(c, 1),
-        Err(Status::NoMemory),
-        "nothing unread at c's reader"
-    );
-    assert!(w.writable(c));
-    assert_eq!(w.read(b, 10).unwrap().len(), 10);
-    assert!(w.writable(a), "the read raised WRITABLE");
+    assert_eq!(w.read(b, 4096).unwrap().len(), 4096);
+    // (the read gave the page back: the end is empty again, and takes a write again)
+    assert_eq!(w.write(a, 100), Ok(100));
 }
 
 #[test]
 fn an_edge_binding_reports_the_raise_once_and_a_close_replaces_writable() {
-    let (mut w, a, b) = room::world(1000);
-    assert_eq!(w.write(a, 1000), Ok(1000));
+    let (mut w, a, b) = room::world(0);
+    assert_eq!(w.write(a, 4096), Ok(4096));
     let port = port_create(&mut w.reg.cx(), &mut w.t).unwrap();
     let mut jobs = kcore::job::Jobs::new();
     port_bind_flags_in(
@@ -993,6 +918,12 @@ fn an_edge_binding_reports_the_raise_once_and_a_close_replaces_writable() {
         "a read of nothing raises nothing"
     );
     assert_eq!(w.read(b, 10).unwrap().len(), 10);
+    assert_eq!(
+        port_poll(&mut w.reg.cx(), &w.t, port).unwrap(),
+        None,
+        "no page given back"
+    );
+    assert_eq!(w.read(b, 4096).unwrap().len(), 4086);
     assert!(
         port_poll(&mut w.reg.cx(), &w.t, port).unwrap().is_some(),
         "the raise"
@@ -1003,7 +934,7 @@ fn an_edge_binding_reports_the_raise_once_and_a_close_replaces_writable() {
         "once"
     );
     // refused again, then the reader closes: PEER_CLOSED replaces WRITABLE and wakes the waiter
-    assert_eq!(w.write(a, 20), Ok(10));
+    assert_eq!(w.write(a, 4096), Ok(4096));
     assert_eq!(w.write(a, 1), Err(Status::ShouldWait));
     w.t.close(&mut w.reg.cx(), b).unwrap();
     assert!(port_poll(&mut w.reg.cx(), &w.t, port).unwrap().is_some());

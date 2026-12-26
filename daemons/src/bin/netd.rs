@@ -360,7 +360,7 @@ struct Netd {
     /// The counters of `proto::net::netd_stat`.
     wakes: u64,
     timer_wakes: u64,
-    /// Writes into a client's socket refused with SHOULD_WAIT (`client_write_wait`), and refused for quota or memory with nothing unread
+    /// Writes into a client's socket refused with SHOULD_WAIT or taken in part, so that the stream waits for the client's read (`client_write_wait`), and refused for quota or memory with nothing unread
     /// there (`client_quota_wait`: the stream is reset).
     client_write_wait: u64,
     client_quota_wait: u64,
@@ -663,7 +663,7 @@ impl Netd {
         }
         if (published || returned) && must_signal(&self.shm, ctl::DRV_WAITING) {
             if !self.fault_no_doorbell {
-                let _ = sys::event_signal(self.to_driver, 0, 1 << 24);
+                let _ = sys::object_signal(self.to_driver, 0, 1 << 24);
             }
             self.shm.count(stat::DOORBELLS_SENT);
         } else if published || returned {
@@ -2367,6 +2367,8 @@ impl Netd {
                         self.net.tcp_consume(id, w.a1);
                         moved = true;
                         if w.a1 < n {
+                            // (a write is taken in part when the client's room ends inside it (IPK2): the rest waits for the client's read, as a refusal does)
+                            self.client_write_wait += 1;
                             if !self.arm_wr(key) {
                                 self.net.tcp_abort(id);
                             }
@@ -2578,7 +2580,7 @@ impl Service for Netd {
     fn other_event(&mut self, key: u64, _observed: u32) {
         match key {
             KEY_DOORBELL => {
-                let _ = sys::event_signal(self.to_stack, 1 << 24 | 1 << 25, 0);
+                let _ = sys::object_signal(self.to_stack, 1 << 24 | 1 << 25, 0);
             }
             KEY_SUP => {
                 // handled in `tick` (the channel handle is not kept here)

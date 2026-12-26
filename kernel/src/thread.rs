@@ -3490,9 +3490,8 @@ pub fn wake_stat(which: u64) -> u64 {
         // 343 and 344: the trap entries and the returns that went the slow way; 345: the calls' notifies that needed none; 346: the timers the tick
         // raised with no object lock (OSP7)
         337..=339 | 341..=346 | 356 => lock_path_stat(which),
-        // 120 to 124: the backstops (PL8): objects, queued IPC bytes, processes, user threads, DMA pages
+        // 120 to 124: the backstops (PL8): objects, (121: gone, IPK4), processes, user threads, DMA pages
         120 => crate::user::backstops().objects as u64,
-        121 => crate::user::backstops().ipc_bytes as u64,
         122 => crate::user::backstops().processes as u64,
         123 => crate::user::backstops().user_threads as u64,
         124 => crate::user::backstops().dma_total_pages,

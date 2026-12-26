@@ -120,7 +120,7 @@ impl World {
 #[test]
 fn the_reply_is_in_the_record_and_never_in_the_queue() {
     let mut w = world();
-    let base = w.reg.cx().meter();
+    let base = w.reg.cx().queued_bytes_scan();
     let id = w.call(1, true);
     assert_ne!(id, 0);
     let end = w.caller.get(w.a).unwrap().obj;
@@ -162,7 +162,7 @@ fn the_reply_is_in_the_record_and_never_in_the_queue() {
     assert_eq!(got.data, b"reply");
     w.end(id);
     assert_eq!(
-        w.reg.cx().meter(),
+        w.reg.cx().queued_bytes_scan(),
         base,
         "everything charged was given back"
     );
@@ -173,7 +173,7 @@ fn the_reply_is_in_the_record_and_never_in_the_queue() {
 #[test]
 fn a_late_reply_is_caller_gone_with_its_handles_closed_and_nothing_queued() {
     let mut w = world();
-    let base = w.reg.cx().meter();
+    let base = w.reg.cx().queued_bytes_scan();
     let id = w.call(1, true);
     assert_eq!(w.serve(), id);
     // (the call times out: the caller forgets its wait, and the call ends)
@@ -197,7 +197,11 @@ fn a_late_reply_is_caller_gone_with_its_handles_closed_and_nothing_queued() {
         Some(ReadError::Status(Status::ShouldWait)),
         "nothing was queued at the server's end either"
     );
-    assert_eq!(w.reg.cx().meter(), base, "nothing stays charged");
+    assert_eq!(
+        w.reg.cx().queued_bytes_scan(),
+        base,
+        "nothing stays charged"
+    );
     // (a second reply to the same ended call: CALLER_GONE again)
     assert_eq!(w.reply(id, &[]), Err(Status::CallerGone));
     w.reg.cx().obs_audit().unwrap();
@@ -332,13 +336,23 @@ impl World {
 
     /// The caller's interrupt of call `id`, whose request carried `held`.
     fn interrupt(&mut self, id: u64, held: &[Handle]) -> Interrupt {
+        self.interrupt_as(id, held, Unread::Park)
+    }
+
+    /// The same, as a timeout or a kill does it (`Unread::End`, IPK5).
+    fn time_out(&mut self, id: u64, held: &[Handle]) -> Interrupt {
+        self.interrupt_as(id, held, Unread::End)
+    }
+
+    fn interrupt_as(&mut self, id: u64, held: &[Handle], unread: Unread) -> Interrupt {
         let end = self.caller_end();
         let mut c = self.reg.cx();
         let r = call_interrupt(
             &mut c.view(),
-            &mut self.caller,
+            Some(&mut self.caller),
             (end, id),
             held,
+            unread,
             &mut self.jobs,
         );
         c.release_noted();
@@ -380,7 +394,7 @@ impl World {
 #[test]
 fn an_unread_request_is_withdrawn_with_its_handles() {
     let mut w = world();
-    let base = w.reg.cx().meter();
+    let base = w.reg.cx().queued_bytes_scan();
     let ev = event_create(&mut w.reg.cx(), &mut w.caller).unwrap();
     let (live, len) = (w.reg.cx().live(), w.caller.len());
     let id = w.call_with(1, &[ev]);
@@ -404,7 +418,11 @@ fn an_unread_request_is_withdrawn_with_its_handles() {
     );
     assert_eq!(w.caller.len(), len);
     assert!(w.server_is_empty(), "the request left the server's queue");
-    assert_eq!(w.reg.cx().meter(), base, "its charge was given back");
+    assert_eq!(
+        w.reg.cx().queued_bytes_scan(),
+        base,
+        "its charge was given back"
+    );
     assert_eq!(w.reg.cx().live(), live, "no object was lost");
     let end = w.caller_end();
     assert!(!w.reg.cx().obs_call_waits(end, id), "no wait is left");
@@ -445,12 +463,141 @@ fn a_withdraw_puts_each_handle_back_in_its_own_slot() {
     w.reg.cx().obs_audit().unwrap();
 }
 
+/// IPK5: a deadline or a kill (`Unread::End`) takes back a request the server has not read, with its handles in their slots, as an interrupt does.
+#[test]
+fn a_timed_out_call_the_server_never_read_is_withdrawn_with_its_handles() {
+    let mut w = world();
+    let base = w.reg.cx().queued_bytes_scan();
+    let ev = event_create(&mut w.reg.cx(), &mut w.caller).unwrap();
+    let id = w.call_with(1, &[ev]);
+    assert_eq!(w.time_out(id, &[ev]), Interrupt::Withdrawn);
+    w.audit("timed out, withdrawn");
+    assert!(w.caller.get(ev).is_ok(), "the handle is back in its slot");
+    assert_eq!(w.caller.held_slots(), 0);
+    assert!(w.server_is_empty(), "the server has nothing to act on");
+    assert_eq!(w.reg.cx().queued_bytes_scan(), base);
+    let end = w.caller_end();
+    assert!(!w.reg.cx().view().call_is_parked(end, id));
+    assert_eq!(
+        w.time_out(id, &[ev]),
+        Interrupt::Ended,
+        "the record is gone"
+    );
+    w.reg.cx().obs_audit().unwrap();
+}
+
+/// IPK5: a killed caller with no table to put the handles back in (`None`: the call's section could not be made) still takes an unread request back, and its handles
+/// are released, not leaked.
+#[test]
+fn a_withdraw_with_no_table_releases_the_handles() {
+    let mut w = world();
+    let base = w.reg.cx().queued_bytes_scan();
+    let live = w.reg.cx().live();
+    let ev = event_create(&mut w.reg.cx(), &mut w.caller).unwrap();
+    let id = w.call_with(1, &[ev]);
+    let end = w.caller_end();
+    {
+        let mut c = w.reg.cx();
+        let r = call_interrupt(
+            &mut c.view(),
+            None,
+            (end, id),
+            &[ev],
+            Unread::End,
+            &mut w.jobs,
+        );
+        assert_eq!(r, Interrupt::Withdrawn);
+        c.release_noted();
+    }
+    assert!(w.server_is_empty(), "the request left the server's queue");
+    assert_eq!(w.reg.cx().queued_bytes_scan(), base);
+    assert_eq!(
+        w.reg.cx().live(),
+        live,
+        "the event was released with its last reference"
+    );
+    w.reg.cx().obs_audit().unwrap();
+}
+
+/// IPK5: a request the server has read is **delivered**: the call is not parked (its caller is not coming back), the record stays for the caller's `call_end`,
+/// and the server's reply is CALLER_GONE once that has run.
+#[test]
+fn a_timed_out_call_the_server_read_is_delivered_and_not_parked() {
+    let mut w = world();
+    let id = w.call_with(1, &[]);
+    assert_eq!(w.serve(), id);
+    assert_eq!(w.time_out(id, &[]), Interrupt::Delivered);
+    let end = w.caller_end();
+    assert!(!w.reg.cx().view().call_is_parked(end, id), "not parked");
+    w.end(id);
+    assert_eq!(w.reply(id, &[]), Err(Status::CallerGone));
+    w.reg.cx().obs_audit().unwrap();
+}
+
+/// IPK5: a request a read holds in place is read: delivered, not withdrawn.
+#[test]
+fn a_timeout_during_a_held_read_is_delivered() {
+    let mut w = world();
+    let id = w.call_with(1, &[]);
+    let held = channel_take(&mut w.reg.cx(), &w.server, w.b, None, 64, 4).unwrap();
+    assert_eq!(w.time_out(id, &[]), Interrupt::Delivered);
+    channel_abort(&mut w.reg.cx(), held);
+    w.end(id);
+    w.reg.cx().obs_audit().unwrap();
+}
+
+/// IPK5: a resumed call holds no slot for the handles of its request (they were freed when it was parked). If the server's read failed and put the request back,
+/// a withdraw would release every handle: with no slot for each, an interrupt parks the call and a timeout ends it as delivered, and the request stays queued.
+#[test]
+fn a_call_with_no_slots_for_its_handles_never_withdraws_them() {
+    for unread in [Unread::Park, Unread::End] {
+        let mut w = world();
+        let ev = event_create(&mut w.reg.cx(), &mut w.caller).unwrap();
+        let id = w.call_with(1, &[ev]);
+        let held = channel_take(&mut w.reg.cx(), &w.server, w.b, None, 64, 4).unwrap();
+        assert_eq!(w.interrupt(id, &[ev]), Interrupt::Parked);
+        // (the call is resumed with no slots held: its request's handles are the server's to read again)
+        channel_abort(&mut w.reg.cx(), held);
+        let fate = w.interrupt_as(id, &[], unread);
+        let want = match unread {
+            Unread::Park => Interrupt::Parked,
+            Unread::End => Interrupt::Delivered,
+        };
+        assert_eq!(fate, want, "{unread:?}: the request keeps its handles");
+        assert!(
+            !w.server_is_empty(),
+            "{unread:?}: the request is still queued"
+        );
+        assert_eq!(w.caller.held_slots(), 1);
+        w.reg.cx().obs_audit().unwrap();
+    }
+}
+
+/// IPK5: a parked call whose request a failed read put back **unread** and that carries no handles is withdrawn by a timeout like any other (nothing is lost);
+/// an interrupt parks it again.
+#[test]
+fn a_resumed_call_whose_request_came_back_unread_is_withdrawn_by_a_timeout() {
+    let mut w = world();
+    let base = w.reg.cx().queued_bytes_scan();
+    let id = w.call_with(1, &[]);
+    let held = channel_take(&mut w.reg.cx(), &w.server, w.b, None, 64, 4).unwrap();
+    assert_eq!(w.interrupt(id, &[]), Interrupt::Parked);
+    channel_abort(&mut w.reg.cx(), held);
+    let end = w.caller_end();
+    assert!(call_resume(&w.reg.cx().view(), end, id, CALLER).is_ok());
+    assert_eq!(w.time_out(id, &[]), Interrupt::Withdrawn);
+    assert!(w.server_is_empty());
+    assert_eq!(w.reg.cx().queued_bytes_scan(), base);
+    w.audit("withdrawn after a resume");
+    w.reg.cx().obs_audit().unwrap();
+}
+
 /// Interrupt after the server read the request: the call is parked (its reply is kept), the handle stays gone, and the reply that comes is staged and taken by a
 /// resume. A second interrupt of the same parked call (it is waiting again) parks it again.
 #[test]
 fn an_interrupt_after_the_read_parks_the_call_and_the_reply_is_kept() {
     let mut w = world();
-    let base = w.reg.cx().meter();
+    let base = w.reg.cx().queued_bytes_scan();
     let ev = event_create(&mut w.reg.cx(), &mut w.caller).unwrap();
     let id = w.call_with(1, &[ev]);
     assert_eq!(w.serve(), id);
@@ -493,7 +640,7 @@ fn an_interrupt_after_the_read_parks_the_call_and_the_reply_is_kept() {
     );
     assert_eq!(w.take_reply(id).as_deref(), Some(&b"reply"[..]));
     w.end(id);
-    assert_eq!(w.reg.cx().meter(), base);
+    assert_eq!(w.reg.cx().queued_bytes_scan(), base);
     w.reg.cx().obs_audit().unwrap();
 }
 
@@ -626,7 +773,7 @@ fn once_live(o: &kcore::ipc::hot::OnceRead) -> bool {
 #[test]
 fn a_fifth_parked_call_abandons_the_oldest() {
     let mut w = world();
-    let base = w.reg.cx().meter();
+    let base = w.reg.cx().queued_bytes_scan();
     let end = w.caller_end();
     let mut set = ParkedSet::new();
     let mut ids = vec![];
@@ -660,7 +807,7 @@ fn a_fifth_parked_call_abandons_the_oldest() {
         assert!(call_resume(&w.reg.cx().view(), end, id, CALLER).is_ok());
         w.end(id);
     }
-    assert_eq!(w.reg.cx().meter(), base);
+    assert_eq!(w.reg.cx().queued_bytes_scan(), base);
     w.reg.cx().obs_audit().unwrap();
 }
 
@@ -668,7 +815,7 @@ fn a_fifth_parked_call_abandons_the_oldest() {
 #[test]
 fn a_threads_exit_abandons_its_parked_calls() {
     let mut w = world();
-    let base = w.reg.cx().meter();
+    let base = w.reg.cx().queued_bytes_scan();
     let live0 = w.reg.cx().live();
     let end = w.caller_end();
     let mut set = ParkedSet::new();
@@ -691,7 +838,11 @@ fn a_threads_exit_abandons_its_parked_calls() {
     assert!(set.is_empty());
     assert_eq!(w.reply(ids[1], &[]), Err(Status::CallerGone));
     assert_eq!(w.reply(ids[2], &[]), Err(Status::CallerGone));
-    assert_eq!(w.reg.cx().meter(), base, "the staged reply was given back");
+    assert_eq!(
+        w.reg.cx().queued_bytes_scan(),
+        base,
+        "the staged reply was given back"
+    );
     assert_eq!(w.reg.cx().live(), live0, "and its handle's object with it");
     w.reg.cx().obs_audit().unwrap();
 }
@@ -700,7 +851,7 @@ fn a_threads_exit_abandons_its_parked_calls() {
 #[test]
 fn closing_the_handle_a_call_was_made_through_abandons_its_parked_calls() {
     let mut w = world();
-    let base = w.reg.cx().meter();
+    let base = w.reg.cx().queued_bytes_scan();
     let other = w
         .caller
         .duplicate(&mut w.reg.cx(), w.a, abi::rights::Rights::SAME)
@@ -774,7 +925,7 @@ fn closing_the_handle_a_call_was_made_through_abandons_its_parked_calls() {
     let mut c = w.reg.cx();
     call_end(&mut c.view(), end, through_other, &mut w.jobs);
     c.release_noted();
-    assert_eq!(w.reg.cx().meter(), base);
+    assert_eq!(w.reg.cx().queued_bytes_scan(), base);
     w.reg.cx().obs_audit().unwrap();
 }
 
@@ -783,7 +934,7 @@ fn closing_the_handle_a_call_was_made_through_abandons_its_parked_calls() {
 fn a_staged_reply_with_a_handle_meets_call_end_and_the_ends_destruction() {
     for destroy in [false, true] {
         let mut w = world();
-        let base = w.reg.cx().meter();
+        let base = w.reg.cx().queued_bytes_scan();
         let live0 = w.reg.cx().live();
         let id = w.call_with(1, &[]);
         assert_eq!(w.serve(), id);
@@ -805,7 +956,7 @@ fn a_staged_reply_with_a_handle_meets_call_end_and_the_ends_destruction() {
             );
         }
         assert_eq!(
-            w.reg.cx().meter(),
+            w.reg.cx().queued_bytes_scan(),
             base,
             "everything charged was given back"
         );
@@ -817,7 +968,7 @@ fn a_staged_reply_with_a_handle_meets_call_end_and_the_ends_destruction() {
 #[test]
 fn a_reply_that_failed_to_copy_is_kept_and_resumed() {
     let mut w = world();
-    let base = w.reg.cx().meter();
+    let base = w.reg.cx().queued_bytes_scan();
     let id = w.call_with(1, &[]);
     assert_eq!(w.serve(), id);
     w.reply(id, &[]).unwrap();
@@ -829,7 +980,7 @@ fn a_reply_that_failed_to_copy_is_kept_and_resumed() {
     // (taken: no reply is staged now, so nothing is kept)
     assert!(!call_keep(&mut w.reg.cx().view(), end, id));
     w.end(id);
-    assert_eq!(w.reg.cx().meter(), base);
+    assert_eq!(w.reg.cx().queued_bytes_scan(), base);
     w.reg.cx().obs_audit().unwrap();
 }
 
@@ -916,7 +1067,7 @@ impl World {
 #[test]
 fn a_held_reply_aborted_then_put_back_then_taken_keeps_every_count() {
     let mut w = world();
-    let base = w.reg.cx().meter();
+    let base = w.reg.cx().queued_bytes_scan();
     let id = w.call_w(1, false);
     assert_eq!(w.serve(), id);
     let ev = event_create(&mut w.reg.cx(), &mut w.server).unwrap();
@@ -955,7 +1106,7 @@ fn a_held_reply_aborted_then_put_back_then_taken_keeps_every_count() {
     w.audit("taken");
     assert_eq!(w.reply(id, &[]), Err(Status::CallerGone));
     w.end(id);
-    assert_eq!(w.reg.cx().meter(), base);
+    assert_eq!(w.reg.cx().queued_bytes_scan(), base);
     w.reg.cx().obs_audit().unwrap();
 }
 
@@ -963,7 +1114,7 @@ fn a_held_reply_aborted_then_put_back_then_taken_keeps_every_count() {
 fn a_call_that_ends_under_a_held_read_of_its_reply_loses_nothing() {
     // the call ends (another path) while a HeldRead of the reply is out with its handles moved
     let mut w = world();
-    let base = w.reg.cx().meter();
+    let base = w.reg.cx().queued_bytes_scan();
     let id = w.call_w(1, false);
     assert_eq!(w.serve(), id);
     let ev = event_create(&mut w.reg.cx(), &mut w.server).unwrap();
@@ -973,13 +1124,13 @@ fn a_call_that_ends_under_a_held_read_of_its_reply_loses_nothing() {
     w.audit("ended under a held read");
     channel_abort(&mut w.reg.cx(), held);
     w.audit("aborted after");
-    assert_eq!(w.reg.cx().meter(), base, "meter");
+    assert_eq!(w.reg.cx().queued_bytes_scan(), base, "meter");
 }
 
 #[test]
 fn a_reply_to_an_unread_or_answered_call_is_caller_gone_and_the_peer_closing_keeps_the_reply() {
     let mut w = world();
-    let base = w.reg.cx().meter();
+    let base = w.reg.cx().queued_bytes_scan();
     let id = w.call_w(1, true);
     assert_eq!(w.reply(id, &[]), Err(Status::CallerGone), "unread");
     assert_eq!(w.reply(999, &[]), Err(Status::CallerGone));
@@ -1002,7 +1153,7 @@ fn a_reply_to_an_unread_or_answered_call_is_caller_gone_and_the_peer_closing_kee
     .unwrap();
     assert_eq!(got.data, b"reply");
     w.end(id);
-    assert_eq!(w.reg.cx().meter(), base);
+    assert_eq!(w.reg.cx().queued_bytes_scan(), base);
     w.reg.cx().obs_audit().unwrap();
 }
 

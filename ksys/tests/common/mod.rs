@@ -161,7 +161,7 @@ impl World {
     /// The copy of a deferred read, alone (a test puts something between it and the commit).
     pub fn copy_out(&mut self, d: &ksys::Deferred) -> Result<(), Status> {
         let mut at = 0;
-        let len = d.data().len();
+        let len = d.len();
         while at < len {
             let n = (16 * 1024).min(len - at);
             ksys::deferred_copy(
@@ -175,19 +175,17 @@ impl World {
         }
         Ok(())
     }
-    /// The commit of a deferred read, alone. `None`: moved (socket bytes).
+    /// The commit of a deferred read, alone. (always `Some`: a read holds its pages out, IPK2).
     pub fn commit(&mut self, d: ksys::Deferred) -> Option<Reply> {
-        match ksys::deferred_commit(
+        let ksys::Committed::Done(r) = ksys::deferred_commit(
             &mut self.objs.cx(),
             &mut self.handles,
             &mut self.aspace,
             &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             d,
             &mut None,
-        ) {
-            ksys::Committed::Done(r) => Some(r),
-            ksys::Committed::Moved => None,
-        }
+        );
+        Some(r)
     }
     /// A deferred read ended with nothing taken (its copy failed, or its caller was killed).
     pub fn abort(&mut self, d: ksys::Deferred) {
@@ -635,10 +633,10 @@ pub fn baseline(w: &mut World) -> Result<(), String> {
             ));
         }
     }
-    if w.objs.meter() != 0 {
+    if w.objs.queued_bytes_scan() != 0 {
         return Err(format!(
             "the object meter reads {} after everything was closed",
-            w.objs.meter()
+            w.objs.queued_bytes_scan()
         ));
     }
     frame_accounting(w)

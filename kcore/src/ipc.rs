@@ -9,12 +9,14 @@ use crate::job::{JobId, Jobs, JobsAt, Payer, Resource};
 use crate::object::{ObjId, Object, PairTo, Registry, SlotCells, SlotTicket, SlotTickets};
 pub use crate::observe::CallTag;
 use crate::observe::{Arrival, CallRec, CallStart, CallState, Settled, View};
-use abi::limits::{CHANNEL_CAPACITY_DEFAULT, MAX_MSG_BYTES, MAX_MSG_HANDLES, SOCKET_BUFFER};
+use crate::sockbuf::{
+    Claim, Page, Payload, SockBuf, Stage, WriteCx, WriteErr, PAGE, PAGE_COST, SMALL,
+};
+use abi::limits::{CHANNEL_CAPACITY_DEFAULT, MAX_MSG_BYTES, MAX_MSG_HANDLES, SOCKET_IO_MAX};
 use abi::rights::{kind, Need, Rights};
 use abi::signals;
 use abi::status::Status;
 use abi::Handle;
-use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use falloc::Reserved;
 
@@ -45,6 +47,81 @@ pub struct Message {
     pub(crate) free: bool,
 }
 
+/// A channel end's queue (KLIM6) and the list of its messages that carry handles (IPK4): the collector's pass follows a queue in slices, only through the
+/// messages that carry handles, by serial (`Object::held_slice`), so a queue of a hundred thousand messages of which three carry handles costs a pass three
+/// looks. `carriers` holds the serial of every queued message that has handles: **a superset** (the serial of a message whose handles a read holds out stays, and
+/// its handles may come back: the read's put-back; a stale one is looked up and finds no handles or no message), kept by [`Channel::put`] (a message with handles
+/// is listed) and [`Channel::take`] (a message out is not). Both maps are kept in room for the messages ([`Queue::fits`]), so a put allocates nothing.
+/// The queue's own methods (`get`, `len`, `iter`...) are the messages' map's, by `Deref`; the room's and the removal's are this type's.
+#[derive(Default)]
+pub struct Queue {
+    msgs: FMap<u64, Message>,
+    carriers: FMap<u64, ()>,
+}
+
+impl core::ops::Deref for Queue {
+    type Target = FMap<u64, Message>;
+    fn deref(&self) -> &FMap<u64, Message> {
+        &self.msgs
+    }
+}
+
+impl core::ops::DerefMut for Queue {
+    fn deref_mut(&mut self) -> &mut FMap<u64, Message> {
+        &mut self.msgs
+    }
+}
+
+impl Queue {
+    /// Is room kept for `n` entries in both maps (no allocation under a lock)?
+    fn fits(&self, n: usize) -> bool {
+        self.msgs.fits(n) && self.carriers.fits(n)
+    }
+
+    /// Make room for `n` entries in both maps (allocates; nothing changes when it fails).
+    fn fit_for(&mut self, n: usize) -> Result<(), crate::fmap::NoMem> {
+        self.msgs.fit_for(n)?;
+        self.carriers.fit_for(n)
+    }
+
+    /// Give back the room beyond `n` entries (allocates nothing).
+    fn lower_for(&mut self, n: usize) {
+        self.msgs.lower_for(n);
+        self.carriers.lower_for(n);
+    }
+
+    /// Give back the room the maps' lists keep beyond need (may allocate).
+    fn trim(&mut self) {
+        self.msgs.trim();
+        self.carriers.trim();
+    }
+
+    fn short_inserts(&self) -> u32 {
+        self.msgs
+            .short_inserts()
+            .saturating_add(self.carriers.short_inserts())
+    }
+
+    fn largest_block(&self) -> usize {
+        self.msgs.largest_block().max(self.carriers.largest_block())
+    }
+
+    /// Queue `m` under `serial` (room kept): listed as a carrier when it has handles.
+    fn insert_reserved(&mut self, serial: u64, m: Message) {
+        if !m.handles.is_empty() {
+            self.carriers.insert_reserved(serial, ()).reserved();
+        }
+        self.msgs.insert_reserved(serial, m).reserved();
+    }
+
+    /// The message `serial` out of the queue, and off the list of carriers.
+    fn remove(&mut self, serial: &u64) -> Option<Message> {
+        let m = self.msgs.remove(serial)?;
+        self.carriers.remove(serial);
+        Some(m)
+    }
+}
+
 /// What one queued message holds of the kernel heap beyond its bytes and its handle entries (KLIM6, OD407 (6)): its entry in the end's queue (the key, the `Message`),
 /// its share of the map's chunks as the allocator charges them (`fmap::entry_bytes`, the worst case: a map of `n` entries keeps at most `n / 4 + 1` chunks). It is
 /// what the receiving job is charged per message beyond the bytes and the handles (`Message::cost`), and the count of queued messages is bounded by the capacity
@@ -52,14 +129,24 @@ pub struct Message {
 /// slot of the list (`size_of::<Vec<()>>()`) is added. (A reply staged in a call's record is charged the same: its record's entry is made with the call, in the
 /// caller's own room, and the charge is the bound on what a server may stage.) Held by `kcore/tests/record_bytes.rs` against a counting allocator.
 pub const MSG_OVERHEAD: usize = (crate::fmap::entry_bytes(core::mem::size_of::<(u64, Message)>())
-    + core::mem::size_of::<alloc::vec::Vec<()>>() as u64) as usize;
+    + crate::fmap::entry_bytes(core::mem::size_of::<(u64, ())>())
+    + 2 * core::mem::size_of::<alloc::vec::Vec<()>>() as u64)
+    as usize;
 /// What one handle in a message costs: its entry (`Message::cost`).
 pub const HANDLE_COST: usize = core::mem::size_of::<Entry>();
+/// What a message of `data` bytes and `handles` handles is charged (IPK4: the heap it really holds, as the allocator charges it, `job::charged_bytes`): its data
+/// block, its block of handle entries and its place in the queue (`MSG_OVERHEAD`). Both blocks are made at their exact size (`try_reserve_exact`), so the sum is the
+/// heap the message holds; `kcore/tests/record_bytes.rs` holds it against a counting allocator. Each of the kernel's own messages is charged the same.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: at most MAX_MSG_BYTES, MAX_MSG_HANDLES
+pub const fn message_cost(data: usize, handles: usize) -> usize {
+    (crate::job::charged_bytes(data as u64)
+        + crate::job::charged_bytes((handles * HANDLE_COST) as u64)) as usize
+        + MSG_OVERHEAD
+}
 /// The least capacity a channel end's queue can be given (KLIM14, OD406, OD407 (6)): one message of the largest size the ABI allows, its data bytes, all its
 /// handles and its overhead. `channel_set_capacity` refuses less (INVALID_ARGS), so an empty queue takes every legal message and the peer's WRITABLE is plainly
 /// room for this much cost (`Channel::writable`): a write after WRITABLE is never refused for room. A limit, not a reservation: nothing is charged for it.
-pub const CHANNEL_CAPACITY_MIN: usize =
-    MAX_MSG_BYTES + MAX_MSG_HANDLES * HANDLE_COST + MSG_OVERHEAD;
+pub const CHANNEL_CAPACITY_MIN: usize = message_cost(MAX_MSG_BYTES, MAX_MSG_HANDLES);
 /// The exception messages the kernel keeps room for on the user end of an exception channel (T257): a kernel design figure, not a limit on programs. The room
 /// is made once (`channel_reserve_queue`), so a message the kernel writes there never grows the queue.
 pub const EXC_QUEUE_MSGS: usize = 128;
@@ -69,11 +156,30 @@ const DRAIN_VISIT: usize = 32;
 const LOWER_SLACK: usize = crate::fmap::CHUNK / 4;
 /// The most messages a destroyed end's body frees with its drop (`Object::shell_units`): more go to the dying list in slices of `Object::shed`.
 const INLINE_DROP_MSGS: usize = 128;
-/// What one port binding costs.
-const BINDING_COST: usize = 32;
-/// What one queued user packet costs (OF3): a slot of the port (the key, the 32 bytes of payload and the links), against the port's job and the system-wide
-/// queued-data budget, as a binding is.
-pub const PACKET_COST: usize = 64;
+/// What a port's slot of the slab holds of the heap at most (IPK4): the slab is a vector that doubles (`ChunkVec`: a head that grows by doubling up to a block, then
+/// blocks), so a slot's share is at most twice its size, and the allocator rounds a block up to a power of two (`job::charged_bytes`), at most twice again.
+/// `kcore/tests/record_bytes.rs` holds it against a counting allocator.
+const SLOT_BYTES: usize = 4 * core::mem::size_of::<PortSlot>();
+/// What one port binding is charged to the port's job (IPK4): its slot, its entry in the port's index of keys and its entry in its object's list of bindings
+/// (`Slot::binds`), each as the allocator charges it.
+pub const BINDING_COST: usize = SLOT_BYTES
+    + BINDS_FLOOR_BYTES
+    + crate::fmap::entry_bytes(core::mem::size_of::<(u64, u32)>()) as usize
+    + crate::fmap::entry_bytes(core::mem::size_of::<((ObjId, u32), ())>()) as usize;
+/// What one queued user packet is charged to the port's job (OF3, IPK4): a slot of the port (the key, the 32 bytes of payload and the links), as the slab
+/// holds it.
+pub const PACKET_COST: usize = SLOT_BYTES;
+pub use abi::limits::MAX_BINDINGS_PER_OBJECT;
+/// What the index of a port's keys holds of the heap before any entry (IPK4): its first chunk and the lists of its chunks. Charged to the port's job with the port's
+/// first binding, and credited with the port (`PortQ::charge`).
+pub const KEYS_FLOOR_BYTES: u64 =
+    crate::job::charged_bytes((crate::fmap::CHUNK * core::mem::size_of::<(u64, u32)>()) as u64)
+        + FMAP_FIXED_BYTES;
+/// What an object's list of bindings holds of the heap before any entry (IPK4): its first chunk and the lists of its chunks. The list is made with the object's first
+/// binding and kept until the object goes, so every binding is charged it, the worst case (an object bound once).
+const BINDS_FLOOR_BYTES: usize = (crate::job::charged_bytes(
+    (crate::fmap::CHUNK * core::mem::size_of::<((ObjId, u32), ())>()) as u64,
+) + FMAP_FIXED_BYTES / 4) as usize;
 
 impl Message {
     /// What is left of a message moved out whole (`hot::OnceRead::restore`): nothing, and no allocation.
@@ -116,10 +222,10 @@ impl Message {
     /// handle entries (they are kernel memory too: found by the trust-boundary audit).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: message sizes are bounded by MAX_MSG_BYTES and MAX_MSG_HANDLES
     fn cost(&self) -> usize {
-        self.len() + MSG_OVERHEAD + (self.handles.len() + self.out) * HANDLE_COST
+        message_cost(self.len(), self.handles.len() + self.out)
     }
 
-    /// What this message is charged to the receiving end's job and to the system's queued-data budget: its cost, or nothing for the kernel's own request on an
+    /// What this message is charged to the receiving end's job: its cost, or nothing for the kernel's own request on an
     /// end that kept room for it ([`Message::free`]).
     pub(crate) fn charged(&self) -> usize {
         if self.free {
@@ -277,7 +383,7 @@ impl Channel {
     /// An end with no floor (and so no message queued, held or lent) gives back whatever a refused `fit_maps` made: its maps are empty again. Frees; allocates nothing.
     fn release_floor(&mut self) {
         debug_assert!(!self.floored && self.queue.is_empty() && self.held == 0);
-        *self.queue = FMap::new();
+        *self.queue = Queue::default();
     }
 
     /// Give back the room the maps keep beyond [`Channel::entries_for`] (never allocates): what a queue that shrank held is not kept, so that the maps hold what
@@ -289,6 +395,66 @@ impl Channel {
         self.queue.lower_for(n);
     }
 
+    /// Every queued message with handles is a carrier and every carrier is a queued message (a frame of its own: KT13).
+    #[inline(never)]
+    fn carriers_agree(&self) -> bool {
+        !(self
+            .queue
+            .iter()
+            .any(|(s, m)| !m.handles.is_empty() && !self.queue.carriers.contains_key(s))
+            || self
+                .queue
+                .carriers
+                .keys()
+                .any(|s| !self.queue.msgs.contains_key(s)))
+    }
+
+    /// How many handles the replies staged in this end's call records hold.
+    fn staged_handles(&self) -> usize {
+        if self.calls.replied_count() == 0 {
+            return 0;
+        }
+        self.calls
+            .values()
+            .filter_map(CallRec::reply)
+            .map(|m| m.handles.len())
+            .fold(0usize, usize::saturating_add)
+    }
+
+    /// The objects named by the replies staged in this end's call records (a frame of its own: KT13).
+    #[inline(never)]
+    fn staged_refs(&self, out: &mut dyn FnMut(ObjId)) {
+        for rec in self.calls.values() {
+            if let Some(m) = rec.reply() {
+                for e in &m.handles {
+                    out(e.obj);
+                }
+            }
+        }
+    }
+
+    /// One slice of the queued messages that carry handles, from serial `from`: at most `HELD_SLICE_MSGS` messages and about `HELD_SLICE_REFS` references; the
+    /// serial to go on from, if more remain (a frame of its own: KT13).
+    #[inline(never)]
+    fn carried_slice(&self, from: Option<u64>, out: &mut dyn FnMut(ObjId)) -> (usize, Option<u64>) {
+        let (mut looked, mut refs) = (0usize, 0usize);
+        let mut stop = None;
+        for (&serial, _) in self.queue.carriers.range(from.unwrap_or(0)..) {
+            if looked == crate::object::HELD_SLICE_MSGS || refs >= crate::object::HELD_SLICE_REFS {
+                stop = Some(serial);
+                break;
+            }
+            looked = looked.saturating_add(1);
+            if let Some(m) = self.queue.get(&serial) {
+                for e in &m.handles {
+                    out(e.obj);
+                    refs = refs.saturating_add(1);
+                }
+            }
+        }
+        (looked, stop)
+    }
+
     /// The end's own audit (KLIM6): no insert found no room, the index is no bigger than the queue, the counters are
     /// the walk's, and the maps are kept for the messages out with reads (`lent`).
     fn audit(&self, lent: usize) -> Result<(), alloc::string::String> {
@@ -297,6 +463,10 @@ impl Channel {
         }
         if self.queued_handles != self.queue.values().map(|m| m.handles.len()).sum::<usize>() {
             return Err("a channel's count of queued handles is not the walk's".into());
+        }
+        // (IPK4: the collector follows the carriers only, so every queued message with handles is one, and a carrier is a queued message)
+        if !self.carriers_agree() {
+            return Err("a channel's list of messages with handles is not the queue's".into());
         }
         if self.queued_cost != self.queue_scan() {
             return Err("a channel's queued cost is not the walk's".into());
@@ -329,7 +499,7 @@ impl Channel {
             .free_cost
             .saturating_add(m.cost().saturating_sub(m.charged()));
         self.queued_handles = self.queued_handles.saturating_add(m.handles.len());
-        self.queue.insert_reserved(m.serial, m).reserved();
+        self.queue.insert_reserved(m.serial, m);
     }
 
     /// Take the message `serial` out of the queue. Allocates nothing.
@@ -350,7 +520,7 @@ pub struct Channel {
     /// the first key and the message a call waits for (`calls`) is a lookup. A map with fallible growth (`fmap`): its blocks are of the stated order, and what
     /// it needs is made before anything changes (`fit_maps`: room for the queued messages, the places held and the messages a read has out, and one more).
     /// (Behind a box, so that a channel end's body stays within its size class: KT13, `kernel/src/user/mod.rs`.)
-    queue: crate::fbox::FBox<FMap<u64, Message>>,
+    queue: crate::fbox::FBox<Queue>,
     /// Whether the two maps hold their floor of blocks (KLIM15): none is made with the end (an end that never receives a message holds none), the first message
     /// (or the room kept for the kernel's, `channel_reserve_queue`) makes it, and it is kept until the end is destroyed (not given back at a drain: a channel that
     /// carries traffic would make and free it with each message). The floor's bytes ([`CHANNEL_FLOOR_BYTES`]) are charged then and credited with the object
@@ -369,6 +539,13 @@ pub struct Channel {
     /// The messages of `queue` a read holds where they are (`hot::HeldRead`: `Message::held`), so that "is one held?" is a count, not a scan.
     held_msgs: usize,
     peer_closed: bool,
+    /// This end's user signals (bits 24 to 31, `signals::USER_MASK`): set by the other end (`object_signal_peer`) and cleared or set by this end's holder
+    /// (`object_signal`), ORed into [`signal_word`]. Under this end's lock, so a set and a close of the pair are ordered by the pair's locks (K1-ORDER);
+    /// kept when the peer closes.
+    user: u32,
+    /// The other end is the kernel's own (a pager's request channel, an exception channel, a process's bootstrap channel): `object_signal_peer` is NOT_SUPPORTED on this end.
+    /// Set by `channel_reserve_queue` and `channel_mark_kernel_peer`, before the end leaves the kernel's table.
+    kernel_peer: bool,
     /// The peer is closed and a message of this end's queue is out with a one-section read (`Shared::lent`): PEER_CLOSED is down until the last of them ends (NR8).
     /// Set under the end's lock where the lend is made or the peer's close is told, with the lent word's WANTED bit in the same atomic step (`Shared::lent_wanted`), so
     /// that the read that ends the last of them settles the end (`hot::end_of_stream`); cleared there, and by a put-back that ends the last.
@@ -467,20 +644,15 @@ pub struct ExceptionObj {
     pub resolved: bool,
 }
 
-/// One end of a byte-stream socket: what it holds is what its *peer* wrote.
+/// One end of a byte-stream socket: what it holds is what its *peer* wrote, in pages (IPK2, `kcore::sockbuf`).
 pub struct SocketEnd {
     peer: Option<ObjId>,
-    buf: VecDeque<u8>,
+    buf: SockBuf,
     peer_closed: bool,
     /// This end called `socket_shutdown`: it writes no more, its peer reads end-of-stream.
     shut: bool,
-    /// NR14: a write to this end was refused for room (the job's quota or the system's budget) while this end held unread bytes, so a read here will
-    /// free room: its peer's WRITABLE is low until the next read that takes bytes (`socket_commit_in` clears it). With nothing unread no read can help, and
-    /// the refusal is QUOTA or NO_MEMORY with the flag unset.
-    room_refused: bool,
-    /// How many bytes have been read from this end, ever (OD161): a read that copies with no lock held names the bytes it copied by this
-    /// count, so its commit removes exactly those, or finds that another read took them first.
-    taken: u64,
+    /// This end's user signals (bits 24 to 31): as `Channel::user`.
+    user: u32,
 }
 
 /// An interrupt object (IOMMU-SPEC 8.3): of the kind *wired source* (`irq`, an APLIC source: when it fires the kernel masks the source
@@ -717,6 +889,9 @@ struct PortSlot {
     listed: bool,
     /// A free slot's successor on the free list; a dead binding's successor on the dead chain.
     link: u32,
+    /// A dead binding's predecessor on the dead chain (IPK4: the chain is doubly linked, so a binding leaves it in constant time, whoever ends it), and whether it is on it.
+    dprev: u32,
+    dchained: bool,
     /// How many times the slot was taken again after it was freed (wrapping): a poll that took a binding with no lock held after it names the binding
     /// by its slot and this, so an unbind and a new bind landing in the same slot meanwhile, even of the same object and key, is told apart (OSP4 part
     /// 3, re-review B4).
@@ -758,6 +933,8 @@ pub struct PortObj {
     packets: usize,
     /// The chain of bindings whose object is gone (`binding_signals` found it dead) and that `prune_port` has yet to remove.
     dead: u32,
+    /// Whether the port's job has paid for the index of keys (`KEYS_FLOOR_BYTES`, with the port's first binding): the index is kept until the port goes (IPK4).
+    keys_paid: bool,
     /// The concurrency limit (IPF2; 0: none), fixed for the port's life. The hook's copy is in the slot's words (`portwait::PortGate`).
     limit: u32,
     /// The threads waiting to take from the port, by priority (IPF2).
@@ -776,11 +953,17 @@ pub struct PortQ {
 }
 
 impl PortQ {
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: binding and packet counts are bounded by the system-wide queued-data budget
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: binding and packet counts are bounded by the job quotas and MAX_BINDINGS_PER_OBJECT
     fn charge(&self) -> usize {
-        self.port
-            .as_ref()
-            .map_or(0, |p| p.bindings * BINDING_COST + p.packets * PACKET_COST)
+        self.port.as_ref().map_or(0, |p| {
+            p.bindings * BINDING_COST
+                + p.packets * PACKET_COST
+                + if p.keys_paid {
+                    KEYS_FLOOR_BYTES as usize
+                } else {
+                    0
+                }
+        })
     }
 }
 
@@ -788,6 +971,49 @@ impl PortQ {
 const PORT_FIRST: usize = 4;
 
 impl PortObj {
+    /// The checks and the charge of a new binding under `key` (nothing changes on a refusal): the key is free, the port holds fewer than `MAX_BINDINGS_PER_OBJECT`
+    /// bindings (IPK4, OD406 (3): the bound of the work of the calls that walk its list), there is room for the slot and the index entry, and the port's job
+    /// can be charged the binding's cost, a queued-data cost like a message's (a frame of its own: KT13).
+    #[inline(never)]
+    fn bind_admit(
+        &mut self,
+        key: u64,
+        job: Option<crate::job::JobId>,
+        jobs: &mut dyn JobsAt,
+    ) -> Result<(), Status> {
+        if !cfg!(feature = "fault-bind-check-apart") {
+            if self.find_key(key).is_some() {
+                return Err(Status::InvalidArgs);
+            }
+            if self.bindings >= MAX_BINDINGS_PER_OBJECT {
+                return Err(Status::Quota);
+            }
+        }
+        // (the charge comes before the room: the index of keys is allocated, and kept for the life of the port, only for a bind the job has paid for)
+        let cost = self.bind_charge();
+        if let Some(j) = job {
+            jobs.at(|jl| jl.charge(j, Resource::IpcBytes, cost))
+                .map_err(|e| e.status())?;
+        }
+        if !cfg!(feature = "fault-bind-check-apart") && self.room(true).is_err() {
+            if let Some(j) = job {
+                jobs.at(|jl| jl.credit(j, Resource::IpcBytes, cost));
+            }
+            // (the index made for it, if this was the first, is not paid for: it goes)
+            if !self.keys_paid && self.bindings == 0 {
+                self.keys = None;
+            }
+            return Err(Status::NoMemory);
+        }
+        Ok(())
+    }
+
+    /// What the next binding is charged: its own cost, and the index of keys if the port has not paid for it yet.
+    #[inline(never)]
+    fn bind_charge(&self) -> u64 {
+        (BINDING_COST as u64).saturating_add(if self.keys_paid { 0 } else { KEYS_FLOOR_BYTES })
+    }
+
     /// A port's state, with concurrency limit `limit` (0: none) (NO_MEMORY).
     fn try_new(limit: u32) -> Result<crate::fbox::FBox<PortObj>, Status> {
         crate::fbox::FBox::try_new_with(move || PortObj {
@@ -795,6 +1021,7 @@ impl PortObj {
             waiters: crate::observe::PortWaiters::new(),
             slots: crate::chunkvec::ChunkVec::new(),
             keys: None,
+            keys_paid: false,
             free: NIL,
             head: NIL,
             tail: NIL,
@@ -853,6 +1080,8 @@ impl PortObj {
                     next: NIL,
                     listed: false,
                     link: NIL,
+                    dprev: NIL,
+                    dchained: false,
                     gen: s.gen.wrapping_add(1),
                 };
             }
@@ -865,6 +1094,8 @@ impl PortObj {
                 next: NIL,
                 listed: false,
                 link: NIL,
+                dprev: NIL,
+                dchained: false,
                 gen: 0,
             })
             .reserved();
@@ -949,21 +1180,24 @@ impl PortObj {
         self.listed = self.listed.saturating_sub(1);
     }
 
-    /// Binding `i` off the dead chain, if it is on it (a singly linked chain, found by walking: a dead binding ended by its handle going, or pruned after
-    /// another died, is rare).
+    /// Binding `i` off the dead chain, if it is on it (a doubly linked chain: constant work, whoever ends the binding: the pruner, a bind of its key, an unbind).
     fn dead_unlink(&mut self, i: u32) {
-        let mut cur = self.dead;
-        let mut prev = NIL;
-        while cur != NIL && cur != i {
-            prev = cur;
-            cur = self.slots.get(cur as usize).map_or(NIL, |s| s.link);
+        let Some(s) = self.slots.get_mut(i as usize) else {
+            return;
+        };
+        if !s.dchained {
+            return;
         }
-        if cur == i {
-            let next = self.slots.get(i as usize).map_or(NIL, |s| s.link);
-            match self.slots.get_mut(prev as usize) {
-                Some(pr) => pr.link = next,
-                None => self.dead = next,
-            }
+        let (prev, next) = (s.dprev, s.link);
+        s.dchained = false;
+        s.dprev = NIL;
+        s.link = NIL;
+        match self.slots.get_mut(prev as usize) {
+            Some(pr) => pr.link = next,
+            None => self.dead = next,
+        }
+        if let Some(n) = self.slots.get_mut(next as usize) {
+            n.dprev = prev;
         }
     }
 
@@ -1018,6 +1252,11 @@ impl PortObj {
                     b.dead = true;
                     if let Some(s) = self.slots.get_mut(i as usize) {
                         s.link = dead;
+                        s.dprev = NIL;
+                        s.dchained = true;
+                    }
+                    if let Some(h) = self.slots.get_mut(dead as usize) {
+                        h.dprev = i;
                     }
                     self.dead = i;
                 }
@@ -1083,6 +1322,17 @@ pub enum KObj {
     ReadRequest(ReadReqObj),
     /// A stream (STR1, OD394): a VMO reference and the key of the stream's words (its seek offset, append flag and seek hold) in the VMO's file record, under the VMO's family's lock.
     Stream(StreamObj),
+    /// The body of a destroyed port whose slots are still to be freed (IPK4): `Dying::begin` leaves it in the port's slot, on the destroyer's list, when the port held
+    /// more than `INLINE_DROP_MSGS` slots, and `Dying::pay` frees them in slices (`Object::take_watched`, `Object::shed`), each binding leaving its object's list as its slot
+    /// goes. No id names it (the object is gone for every count): it is only the list's.
+    PortShell(PortShell),
+}
+
+/// What a destroyed port's body keeps while its slots are freed in slices (`KObj::PortShell`).
+pub struct PortShell {
+    /// The port's id (the one its bindings are listed under in their objects' lists).
+    id: ObjId,
+    port: crate::fbox::FBox<PortObj>,
 }
 
 /// The flags of a File object (`KObj::File`, STR20, OD445). The bits are disjoint from [`vmo_obj`]'s, so that the one release of an object's reference (`vmofam::release_vmo_object`) reads either kind's flags.
@@ -1149,7 +1399,7 @@ impl KObj {
             KObj::Exception(_) => 5,
             KObj::Pager(_) => 6,
             KObj::Socket(_) => 7,
-            KObj::Port(_) => 8,
+            KObj::Port(_) | KObj::PortShell(_) => 8,
             KObj::Job(_) => 9,
             KObj::Interrupt(_) => 10,
             KObj::Resource => 11,
@@ -1177,7 +1427,7 @@ impl KObj {
             KObj::Exception(_) => kind::EXCEPTION,
             KObj::Pager(_) => kind::PAGER,
             KObj::Socket(_) => kind::SOCKET,
-            KObj::Port(_) => kind::PORT,
+            KObj::Port(_) | KObj::PortShell(_) => kind::PORT,
             KObj::Job(_) => kind::JOB,
             KObj::Interrupt(_) => kind::INTERRUPT,
             KObj::Resource => kind::RESOURCE,
@@ -1296,6 +1546,46 @@ impl Object for KObj {
         }
     }
 
+    fn q_units(q: &PortQ) -> usize {
+        q.port.as_ref().map_or(0, |p| p.slots.len())
+    }
+
+    fn adopt_q(&mut self, id: ObjId, q: &mut PortQ) -> bool {
+        let Some(port) = q.port.take() else {
+            return false;
+        };
+        *self = KObj::PortShell(PortShell { id, port });
+        true
+    }
+
+    fn take_watched(&mut self, out: &mut [(ObjId, ObjId, u32)]) -> (usize, usize) {
+        let KObj::PortShell(sh) = self else {
+            return (0, 0);
+        };
+        let (mut examined, mut emitted) = (0usize, 0usize);
+        // (the slab from its end: a binding's key leaves the index with it, and its entry leaves its object's list, which the caller does with no lock of the slot held)
+        while examined < out.len() {
+            let Some(slot) = sh.port.slots.pop() else {
+                break;
+            };
+            examined = examined.saturating_add(1);
+            if let Item::Binding(b) = slot.item {
+                if let Some(m) = sh.port.keys.as_mut() {
+                    m.remove(&b.key);
+                }
+                if let Some(o) = out.get_mut(emitted) {
+                    *o = (
+                        b.obj,
+                        sh.id,
+                        u32::try_from(sh.port.slots.len()).unwrap_or(NIL),
+                    );
+                    emitted = emitted.saturating_add(1);
+                }
+            }
+        }
+        (examined, emitted)
+    }
+
     fn q_port(q: &mut PortQ) -> Option<crate::observe::PortRule<'_>> {
         let p = q.port.as_mut()?;
         Some(crate::observe::PortRule {
@@ -1326,10 +1616,6 @@ impl Object for KObj {
     fn q_word(q: &PortQ) -> Option<u32> {
         let p = q.port.as_ref()?;
         Some(if p.readable() { signals::READABLE } else { 0 })
-    }
-
-    fn q_meter(q: &PortQ) -> usize {
-        q.charge()
     }
 
     fn q_charged(q: &PortQ) -> usize {
@@ -1419,13 +1705,22 @@ impl Object for KObj {
 
     fn shell_units(&self) -> usize {
         match self {
+            KObj::PortShell(sh) => sh.port.slots.len(),
             // (a queue of up to `INLINE_DROP_MSGS` messages is freed with the body, as the old bound of 128 was)
             KObj::Channel(c) if c.queue.len() > INLINE_DROP_MSGS => c.queue.len(),
+            KObj::Socket(s) => s.buf.shell_units(),
             _ => 0,
         }
     }
 
     fn shed(&mut self, max: usize) -> bool {
+        if let KObj::PortShell(sh) = self {
+            // (the slots are gone, with their bindings (`take_watched`): what is left is the index and the slab's blocks, freed with the body)
+            return !sh.port.slots.is_empty() && max > 0;
+        }
+        if let KObj::Socket(s) = self {
+            return s.buf.shed(max);
+        }
         let KObj::Channel(c) = self else { return false };
         for _ in 0..max {
             let Some(serial) = c.queue.first_key_value().map(|(k, _)| *k) else {
@@ -1459,6 +1754,33 @@ impl Object for KObj {
         }
     }
 
+    fn held_slice_count(&self, from: Option<u64>) -> usize {
+        let KObj::Channel(c) = self else {
+            return if from.is_none() { self.held_count() } else { 0 };
+        };
+        let staged = if from.is_none() {
+            c.staged_handles()
+        } else {
+            0
+        };
+        // (a slice stops after the message that takes it to `HELD_SLICE_REFS`: at most that and one more message's handles)
+        staged.saturating_add(
+            c.queued_handles
+                .min(crate::object::HELD_SLICE_REFS + abi::limits::MAX_MSG_HANDLES),
+        )
+    }
+
+    fn held_slice(&self, from: Option<u64>, out: &mut dyn FnMut(ObjId)) -> (usize, Option<u64>) {
+        let KObj::Channel(c) = self else {
+            return (0, None);
+        };
+        if from.is_none() {
+            // (the replies staged in the end's call records: at most one for each call the end has made, in the first slice)
+            c.staged_refs(out);
+        }
+        c.carried_slice(from, out)
+    }
+
     fn peer(&self) -> Option<ObjId> {
         match self {
             KObj::Channel(c) => c.peer,
@@ -1483,20 +1805,7 @@ impl Object for KObj {
         )
     }
 
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: binding and packet counts are bounded by the system-wide queued-data budget
-    fn meter(&self) -> usize {
-        match self {
-            KObj::Channel(c) => c
-                .queued_cost
-                .saturating_sub(c.free_cost)
-                .saturating_add(c.held_cost)
-                .saturating_add(c.reply_charge()),
-            KObj::Socket(s) => s.buf.len(),
-            _ => 0,
-        }
-    }
-
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `meter`
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: queued costs are bounded by the job's IPC bytes and the machine's memory, far below usize::MAX
     fn charged_bytes(&self) -> usize {
         match self {
             KObj::Channel(c) => c
@@ -1504,7 +1813,7 @@ impl Object for KObj {
                 .saturating_sub(c.free_cost)
                 .saturating_add(c.held_cost)
                 .saturating_add(c.reply_charge()),
-            KObj::Socket(s) => s.buf.len(),
+            KObj::Socket(_) => 0,
             _ => 0,
         }
     }
@@ -1516,11 +1825,14 @@ impl Object for KObj {
             // (KLIM1: the job's slot of the directory, twice over, and its place in its parent's list, charged with the job's object)
             KObj::Job(j) => job_record_bytes(j.id),
             KObj::Timer(_) => crate::timer::record_bytes(),
-            KObj::Port(_) => port_record_bytes(),
+            KObj::Port(_) | KObj::PortShell(_) => port_record_bytes(),
             KObj::Channel(c) => c
                 .reserved
                 .saturating_add(CHANNEL_RECORD_BYTES)
                 .saturating_add(if c.floored { CHANNEL_FLOOR_BYTES } else { 0 }),
+            // (IPK2: the queue's map, and every page the end owns: its reserve, its queue's pages, those a read holds out)
+            KObj::Socket(s) => SOCKET_FLOOR_BYTES
+                .saturating_add((s.buf.pages_owned() as u64).saturating_mul(PAGE_COST)),
             _ => 0,
         }
     }
@@ -1684,24 +1996,7 @@ pub(crate) fn resolve_in<R>(
     ))
 }
 
-/// [`resolve`], then `f` on the object and, **in the same take** of its lock, its word stored and its observers told (`Registry::with_pair_settled`, OSP4
-/// review finding 4): a resolve, a mutation and its settle are one take. For an object with no peer (an event, an interrupt, a process). `f` answers
-/// `Err` to refuse (nothing changed, nothing settled) or `Ok((r, asserted))` with the signals it asserted (WOB3).
-fn resolve_settled<R>(
-    reg: &mut View<'_, KObj>,
-    table: &dyn Lookup,
-    h: Handle,
-    kind: Option<u64>,
-    need: Rights,
-    f: impl FnOnce(&mut KObj) -> Result<(R, u32), Status>,
-) -> Result<R, Status> {
-    resolve_settled_id(reg, table, h, kind, need, |_, o, _| {
-        f(o).map(|(r, a)| (r, Some(a)))
-    })
-    .map(|(_, r)| r)
-}
-
-/// [`resolve_settled`], `f` given the registry's timers and the object's id too, and answering `Some(asserted)` when it changed the object, `None` when
+/// [`resolve`], then `f` on the object (given the registry's timers and its id) and, **in the same take** of its lock, its word stored and its observers told (`Registry::with_pair_settled`, OSP4 review finding 4): a resolve, a mutation and its settle are one take. For an object with no peer. `f` answers `Some(asserted)` when it changed the object, `None` when
 /// it changed nothing (nothing is settled). The id and `f`'s answer.
 fn resolve_settled_id<R>(
     reg: &mut View<'_, KObj>,
@@ -1737,7 +2032,7 @@ fn resolve_settled_id<R>(
     .ok_or(Status::BadHandle)?
 }
 
-/// `f` on live object `id`'s body (an object with no peer), then its word stored and its observers told in the same take (as `resolve_settled`, for a
+/// `f` on live object `id`'s body (an object with no peer), then its word stored and its observers told in the same take (as `resolve_settled_id`, for a
 /// caller that holds the id). `f` answers `None` to change nothing (and settle nothing), or `Some((r, asserted))`. `None` when `id` is not live or `f`
 /// changed nothing.
 fn obj_settled<R>(
@@ -1838,14 +2133,17 @@ pub const OBJECT_BYTES: u64 =
 /// (`Object::record_bytes`): the box its queue is in (the queue itself holds no block until the end's first message, [`CHANNEL_FLOOR_BYTES`]). Held by
 /// `kcore/tests/record_bytes.rs` against a counting allocator.
 pub const CHANNEL_RECORD_BYTES: u64 =
-    crate::job::charged_bytes(core::mem::size_of::<FMap<u64, ()>>() as u64);
+    crate::job::charged_bytes(core::mem::size_of::<Queue>() as u64);
 /// The kernel heap a channel end's queue holds from its first message on (KLIM6, OD407 (6), KLIM15), charged to the end's job with that message and credited with the
 /// object (`Object::record_bytes`, `Channel::floored`): what `fmap` says every map holds whatever its size is not an entry's, the owner's: the first chunk and the
 /// two spare ones (`Channel::fit_maps` keeps room for the queued messages and one more, which is [`MSG_OVERHEAD`] each and these blocks beyond them, and
 /// `Channel::lower_maps` leaves one more: four blocks), and the map's lists of chunks. Held by `kcore/tests/record_bytes.rs` against a counting allocator.
-pub const CHANNEL_FLOOR_BYTES: u64 = 4 * crate::job::charged_bytes(
-    (crate::fmap::CHUNK * core::mem::size_of::<(u64, Message)>()) as u64,
-) + FMAP_FIXED_BYTES;
+pub const CHANNEL_FLOOR_BYTES: u64 =
+    4 * (crate::job::charged_bytes(
+        (crate::fmap::CHUNK * core::mem::size_of::<(u64, Message)>()) as u64,
+    ) + crate::job::charged_bytes(
+        (crate::fmap::CHUNK * core::mem::size_of::<(u64, ())>()) as u64,
+    )) + 2 * FMAP_FIXED_BYTES;
 /// What an `FMap` holds of the heap in its two lists beyond its chunks, as the allocator charges them (the list of chunks' first block, the box of the spare list and
 /// its first block).
 const FMAP_FIXED_BYTES: u64 = 1024;
@@ -2110,6 +2408,18 @@ pub const fn queue_room_bytes(n: usize) -> u64 {
 /// The data bytes of a kernel message that an end with room kept takes free (AVR1: `Message::free`): a pager's request, a swap area's and a dirty notice are one request record (`abi::pager::REQUEST_BYTES`).
 pub const KERNEL_MSG_BYTES: usize = abi::pager::REQUEST_BYTES;
 
+/// Mark channel end `h` as one whose peer is the kernel's own (`object_signal_peer` on it is NOT_SUPPORTED): a process's bootstrap channel's user end. (`channel_reserve_queue` marks
+/// the user end of a pager's and of an exception channel.)
+pub fn channel_mark_kernel_peer(
+    reg: &mut Kobjs,
+    table: &dyn Lookup,
+    h: Handle,
+) -> Result<(), Status> {
+    let me = channel_of(reg, table, h, Rights::NONE)?;
+    let _ = with_channel(reg, me, |c| c.kernel_peer = true);
+    Ok(())
+}
+
 /// Keep room for `EXC_QUEUE_MSGS` messages on the queue of channel end `h` (in `table`) for the end's life, charged as kernel bytes to the end's
 /// job and credited with it (T257: an exception channel's user end, so that a message the kernel writes there never grows the queue). QUOTA or
 /// NO_MEMORY with nothing changed. Room kept already: nothing more.
@@ -2121,6 +2431,7 @@ pub fn channel_reserve_queue(
     jobs: &mut dyn JobsAt,
 ) -> Result<(), Status> {
     let me = channel_of(reg, table, h, Rights::NONE)?;
+    let _ = with_channel(reg, me, |c| c.kernel_peer = true);
     let job = reg.job_of(me);
     // (the end's state at the first look: reserved already, and whether it has its floor)
     let (done, floored) =
@@ -2207,7 +2518,7 @@ pub fn exception_send(
     if data.capacity() < m.words.len() || entries.capacity() < 2 {
         return Err(Status::NoMemory);
     }
-    let cost = m.words.len() + MSG_OVERHEAD + 2 * core::mem::size_of::<Entry>();
+    let cost = message_cost(m.words.len(), 2);
     exception_hold_queue(reg, jobs, (me, peer, tobj, cost), m, (data, entries))
 }
 
@@ -2231,8 +2542,7 @@ fn exception_hold_queue(
 }
 
 /// `exception_send`'s place on the peer's queue, held for it in **one take** of the pair's locks (the room is looked at where it is taken: OSP4 review
-/// finding 5): a free place in the room kept (SHOULD_WAIT), the system's queued bytes (SHOULD_WAIT: the kernel's message
-/// waits), the receiving end's job charged `cost` (QUOTA), and the meter. The message is made after (its exception object needs the registry) and put in
+/// finding 5): a free place in the room kept (SHOULD_WAIT), and the receiving end's job charged `cost` (QUOTA). The message is made after (its exception object needs the registry) and put in
 /// the held place (`exception_queue`); the held place's cost is the end's (`Channel::held_cost`) until then.
 #[inline(never)]
 fn exception_hold(
@@ -2250,13 +2560,8 @@ fn exception_hold(
         if !p.maps_fit(lent_places(cx.shared, route.to())) {
             return refused(Err(Status::ShouldWait));
         }
-        // (the system's budget: taken atomically, so two writers under different locks cannot both find room for one: OSP4 re-review finding 3)
-        if !cx.shared.meter_try_add(cost) {
-            return refused(Err(Status::ShouldWait));
-        }
         if let Some(j) = job {
             if let Err(e) = jobs.at(|jl| jl.charge(j, Resource::IpcBytes, cost as u64)) {
-                cx.shared.meter_sub(cost);
                 return refused(Err(e.status()));
             }
         }
@@ -2317,7 +2622,7 @@ fn exception_queue(
             return refused(false);
         };
         p.held = p.held.saturating_sub(1);
-        // (the held cost becomes the queued message's: the meter and the job's charge stay as they are)
+        // (the held cost becomes the queued message's: the job's charge stays as it is)
         p.held_cost = p.held_cost.saturating_sub(cost);
         let serial = p.next_serial;
         p.next_serial = serial.wrapping_add(1);
@@ -2415,8 +2720,10 @@ pub enum Full {
     Route,
     /// A channel end's call map has no room made for a `channel_call`'s entry.
     CallRoom,
-    /// A socket end's buffer holds bytes and has no capacity left for the write's.
+    /// A socket end's queue map has no room made for the pages of a write (IPK2): making it is an allocation under the end's lock.
     SocketRoom,
+    /// A small socket write needs a page of its own and the end's reserve is not free (IPK2): the caller makes one before any lock and writes again.
+    SocketPage,
     /// A port has no free slot and its slab is full to its capacity (`port_queue`).
     PortRoom,
     /// A port has bindings of destroyed objects to prune (freeing slots and index entries, and crediting their charge).
@@ -2489,12 +2796,12 @@ pub fn channel_of(
 /// A new end's queue, empty (a hot write never makes room under an end's lock: the first message finds none and goes to the full path, which makes it,
 /// [`Channel::make_floor`]). NO_MEMORY changes nothing.
 pub struct Inbox {
-    queue: crate::fbox::FBox<FMap<u64, Message>>,
+    queue: crate::fbox::FBox<Queue>,
 }
 
 /// A new end's queue and index: empty maps in their boxes, holding no block (KLIM15: the first message makes the room, `Channel::make_floor`). NO_MEMORY.
 pub fn first_queue() -> Result<Inbox, Status> {
-    let queue = crate::fbox::FBox::try_new(FMap::new()).map_err(|_| Status::NoMemory)?;
+    let queue = crate::fbox::FBox::try_new(Queue::default()).map_err(|_| Status::NoMemory)?;
     Ok(Inbox { queue })
 }
 
@@ -2516,6 +2823,8 @@ pub fn channel_body(inbox: Inbox) -> KObj {
         capacity: CHANNEL_CAPACITY_DEFAULT,
         held_msgs: 0,
         peer_closed: false,
+        user: 0,
+        kernel_peer: false,
         lent_hold: false,
         close_tag: None,
         next_serial: 0,
@@ -2947,19 +3256,15 @@ fn reply_checked(
         return Err(Status::PeerClosed.into());
     };
     let carries = !msg.as_ref().ok_or(Status::BadState)?.handles.is_empty();
-    // (charged as a queued message is: the system's budget, then the caller's end's job; no queue room: the call's record is the place, made with the call)
+    // (charged as a queued message is, to the caller's end's job; no queue room: the call's record is the place, made with the call)
     let shared = cx.shared;
-    if !shared.meter_try_add(cost) {
-        return Err(Status::NoMemory.into());
-    }
     if let Some(j) = job {
         if let Err(e) = jobs.at(|jl| jl.charge(j, Resource::IpcBytes, cost as u64)) {
-            shared.meter_sub(cost);
             return Err(quota_or_full(cx, e.status()));
         }
     }
     let Some((tid, call_no)) = reply_stage(shared, p, id, msg, to, carries) else {
-        unadmit_message(shared, (job, jobs), cost);
+        unadmit_message((job, jobs), cost);
         return Err(Status::BadState.into());
     };
     Ok(ReplyTaken::Staged(tid, call_no))
@@ -3017,7 +3322,7 @@ pub fn channel_reply_in(
 
 /// A `channel_call` is over, by any end (the reply taken, a deadline, an interrupt, a kill, the peer going, a reply too large for the caller's buffer): its record
 /// is removed from the caller's end `end` in one take of the end's lock, with the waiter's registration (CALL2), and a reply staged in it that no read took is
-/// freed: its bytes off the meter and the end's job's charge, its handles released (left to the full path, `Answer::release`). A request still in the server's
+/// freed: the end's job's charge given back, its handles released (left to the full path, `Answer::release`). A request still in the server's
 /// queue stays there; the reply to it will say CALLER_GONE. Ending a call that has no record (it ended already, or its end went) does nothing.
 pub fn call_end(v: &mut View<'_, KObj>, end: ObjId, id: u64, jobs: &mut dyn JobsAt) {
     call_end_if(v, end, id, jobs, false);
@@ -3039,10 +3344,7 @@ fn call_end_if(
     }
     if ended.cost != 0 {
         let shared = v.shared();
-        if !cfg!(feature = "fault-call-end-leaks-reply") {
-            shared.meter_sub(ended.cost);
-        }
-        if let Some(j) = ended.job {
+        if let (Some(j), false) = (ended.job, cfg!(feature = "fault-call-end-leaks-reply")) {
             jobs.at(|jl| jl.credit(j, Resource::IpcBytes, ended.cost as u64));
         }
         for e in &ended.reply.handles {
@@ -3068,25 +3370,45 @@ pub enum Interrupt {
     Take,
     /// The call has no record on the end (it ended already).
     Ended,
+    /// (`Unread::End` only) The server has read the request, or its handles have no slot to go back to: nothing was withdrawn and the call is **not parked**; the
+    /// caller's `call_end` follows (IPK5). The request, if it is still queued, stays there, and its reply will say CALLER_GONE.
+    Delivered,
 }
 
-/// Call `id` of the caller's end `end` was interrupted (CALL3): **withdrawn** if the server has not begun to read its request, **parked** if it has.
+/// What an interrupted or timed out call does with a request the server has read (IPK5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unread {
+    /// An interrupt: a request that was read is **parked**, kept for `channel_call_resume`.
+    Park,
+    /// A deadline or a kill: the call is over. A request the server has not read is withdrawn as for an interrupt; one it has read answers
+    /// [`Interrupt::Delivered`], and the caller's `call_end` follows.
+    End,
+}
+
+/// Call `id` of the caller's end `end` was interrupted (CALL3), or timed out or is being killed (`unread`: [`Unread::End`], IPK5): **withdrawn** if the server has not begun to read its request, **parked** if it has.
 ///
 /// The order, which is the one rule that keeps the two outcomes exclusive: under the pair's locks (the server's end and the caller's, ascending), the record says `Queued`
 /// and the request is **in the server's queue and neither held nor out** (a read in progress has begun: a message held in place has `held` or `out`, and one a
 /// one-section read took whole is not in the queue at all, and its read marked the record `Read` in the same take). Then `take(serial)` removes it (O(log n):
-/// the queue's counts and the room follow), the meter and the receiving job's charge are given back, and the record goes. Anything else is a read that has begun, and
+/// the queue's counts and the room follow), the receiving job's charge is given back, and the record goes. Anything else is a read that has begun, and
 /// the record is parked: a one-section read that then fails puts the request back (`unmark_read` sets `Queued` again, but the parked flag stays), and the server reads
 /// it again and replies to the parked call. So whichever of the two takes the lock first decides, and a call is withdrawn or read, never both.
 ///
 /// A withdrawn request's entries go back into `table` (the caller's, its lock held by the caller), each into the slot held for it (`held`, in the order of the
-/// request's handles: [`HandleTable::restore_held`]); an entry that cannot go back (a slot freed meanwhile: not reached) is released with the full path's references.
+/// request's handles: [`HandleTable::restore_held`]); with **no table** (`None`: a killed caller that has no memory for the call's section, whose table goes with its
+/// process) the entries are released instead, and the held slots are left to the table's teardown; an entry that cannot go back (a slot freed meanwhile: not reached) is released with the full path's references.
 /// No scan: the record is looked up by id, the request by its serial.
+///
+/// **`Unread::End`** (a deadline or a kill; the call is over, not parked): the same decision, with two differences. A request that was read answers
+/// [`Interrupt::Delivered`] and the record is left for the caller's `call_end`. A request is withdrawn only if the call holds a slot for **each** of its handles
+/// (`held`): a call that was parked and resumed holds none (they were freed when it was parked), and a request that a failed read put back unread, withdrawn into no
+/// slots, would lose them all, so it is delivered instead. A parked call whose request a failed read put back unread, with no handles, is withdrawn like any other.
 pub fn call_interrupt(
     v: &mut View<'_, KObj>,
-    table: &mut HandleTable,
+    table: Option<&mut HandleTable>,
     (end, id): (ObjId, u64),
     held: &[Handle],
+    unread: Unread,
     jobs: &mut dyn JobsAt,
 ) -> Interrupt {
     // (the thread's wait goes first: the record then names no waiter, whichever way the call is left)
@@ -3103,7 +3425,14 @@ pub fn call_interrupt(
     };
     let mut taken: Option<Message> = None;
     let fate = v.with_pair_settled(to, Some(end), |cx, ps, me| {
-        interrupt_take(cx, (ps, me), (end, to, id), jobs, &mut taken)
+        interrupt_take(
+            cx,
+            (ps, me),
+            (end, to, id),
+            (held.len(), unread),
+            jobs,
+            &mut taken,
+        )
     });
     let fate = fate.unwrap_or(Interrupt::Take);
     if let Some(m) = taken {
@@ -3114,11 +3443,16 @@ pub fn call_interrupt(
 
 /// A withdrawn request's handles back in their held slots (the message's bytes are freed here, with no lock held). A frame of its own (KT13).
 #[inline(never)]
-fn withdrawn_back(v: &mut View<'_, KObj>, table: &mut HandleTable, held: &[Handle], m: Message) {
+fn withdrawn_back(
+    v: &mut View<'_, KObj>,
+    mut table: Option<&mut HandleTable>,
+    held: &[Handle],
+    m: Message,
+) {
     let mut entries = m.handles.iter();
     for &h in held {
         let Some(&e) = entries.next() else { break };
-        if !table.restore_held(h, e) {
+        if !table.as_mut().is_some_and(|t| t.restore_held(h, e)) {
             v.answer().push_release(e.obj);
         }
     }
@@ -3138,6 +3472,7 @@ fn interrupt_take(
         Option<&mut crate::object::Slot<KObj>>,
     ),
     (end, to, id): (ObjId, ObjId, u64),
+    (held, unread): (usize, Unread),
     jobs: &mut dyn JobsAt,
     taken: &mut Option<Message>,
 ) -> Settled<Interrupt> {
@@ -3150,10 +3485,19 @@ fn interrupt_take(
     let serial = match rec.state {
         CallState::Replied | CallState::Done => return refused(Interrupt::Take),
         CallState::Read { .. } => None,
-        CallState::Queued { serial } if !rec.claimed => Some(serial),
+        // (a call that was parked has been read, and an interrupt parks it again; a deadline or a kill ends it, and takes back a request the failed read put back
+        // unread, if the call still holds a slot for each of its handles, IPK5)
+        CallState::Queued { serial } if !rec.claimed || unread == Unread::End => Some(serial),
         CallState::Queued { .. } => None,
     };
-    interrupt_queued(cx, (ps, mc), (end, to, id), serial, jobs, taken)
+    interrupt_queued(
+        cx,
+        (ps, mc),
+        (end, to, id),
+        (serial, held, unread),
+        jobs,
+        taken,
+    )
 }
 
 /// `interrupt_take`'s decision for a call whose record is `Queued` or `Read`: withdraw the request if it is unread in the server's queue, else park the call. A
@@ -3163,29 +3507,39 @@ fn interrupt_queued(
     cx: &crate::observe::SettleCx<'_, KObj>,
     (ps, mc): (&mut crate::object::Slot<KObj>, &mut Channel),
     (end, to, id): (ObjId, ObjId, u64),
-    serial: Option<u64>,
+    (serial, held, unread): (Option<u64>, usize, Unread),
     jobs: &mut dyn JobsAt,
     taken: &mut Option<Message>,
 ) -> Settled<Interrupt> {
+    // (a call that is not parked at the end of this, or is parked: the two answers for a request that is not withdrawn)
+    let leave = |mc: &mut Channel| match unread {
+        Unread::Park => {
+            mc.calls.park_link(id);
+            refused(Interrupt::Parked)
+        }
+        Unread::End => refused(Interrupt::Delivered),
+    };
     let job = ps.job();
     let Some(KObj::Channel(p)) = ps.obj.as_mut() else {
         // (the server's end is destroyed: the wait ends with PEER_CLOSED)
         return refused(Interrupt::Take);
     };
     // (unread: the request is in the queue, and no read holds it or has it out; anything else is a read that has begun)
-    let unread = serial.filter(|s| {
+    let found = serial.filter(|s| {
         p.peer == Some(end)
             && p.queue.get(s).is_some_and(|m| {
-                (cfg!(feature = "fault-withdraw-ignores-out") || !m.is_held()) && m.caller.is_some()
+                (cfg!(feature = "fault-withdraw-ignores-out") || !m.is_held())
+                    && m.caller.is_some()
+                    // (every handle of the request has the slot held for it: a call that was parked and resumed holds none, and a withdraw then would
+                    // release them all, IPK5)
+                    && m.handles.len() == held
             })
     });
-    let Some(serial) = unread else {
-        mc.calls.park_link(id);
-        return refused(Interrupt::Parked);
+    let Some(serial) = found else {
+        return leave(mc);
     };
     if !withdraw_request(cx, p, (to, serial), job, jobs, taken) {
-        mc.calls.park_link(id);
-        return refused(Interrupt::Parked);
+        return leave(mc);
     }
     mc.calls.discard(&id);
     Settled {
@@ -3212,7 +3566,6 @@ fn withdraw_request(
     };
     p.lower_maps(lent_places(cx.shared, to));
     let cost = m.charged();
-    cx.shared.meter_sub(cost);
     if let Some(j) = job {
         jobs.at(|jl| jl.credit(j, Resource::IpcBytes, cost as u64));
     }
@@ -3463,8 +3816,8 @@ fn restore_all(table: &mut HandleTable, handles: &[Handle], msg: &mut Option<Mes
 }
 
 /// `msg` on `route`'s peer's queue, in **one take** of the two ends' locks (ascending), with nothing one take found acted on in another (OSP4 review
-/// findings 4 and 5): the queue's room (SHOULD_WAIT), the system's queued bytes (NO_MEMORY), the receiving end's job (QUOTA), the queue's place for it
-/// (NO_MEMORY), then the message with its serial, the meter, the calls waiting for this reply woken, and the pair's words settled (WOB3: a message that
+/// findings 4 and 5): the queue's room (SHOULD_WAIT), the receiving end's job (QUOTA), the queue's place for it
+/// (NO_MEMORY), then the message with its serial, the calls waiting for this reply woken, and the pair's words settled (WOB3: a message that
 /// arrives asserts READABLE of the peer's end, whether or not it was up). Nothing changes on `Err`.
 #[allow(clippy::arithmetic_side_effects)]
 // INVARIANT: the sizes were bounded by MAX_MSG_BYTES and MAX_MSG_HANDLES; the counts by the queue's limits
@@ -3661,7 +4014,7 @@ fn admit_put(
     let Some(mut m) = msg.take() else {
         // (not reached: looked at above; what was charged goes back)
         if !free {
-            unadmit_message(cx.shared, (job, jobs), cost);
+            unadmit_message((job, jobs), cost);
         }
         return refused(Err(Status::BadState.into()));
     };
@@ -3724,7 +4077,6 @@ fn admit_message(
     lent: usize,
     (cost, free): (usize, bool),
 ) -> Result<(), HotError> {
-    let shared = cx.shared;
     // (KLIM14: the capacity is never below the cost of a maximum message, so a message the ABI allows fits an empty queue and waits only for what is queued)
     if !p.has_room_for(cost) {
         return Err(Status::ShouldWait.into());
@@ -3750,21 +4102,16 @@ fn admit_message(
     }
     // (the room the queue does not need any more is given back, so that the maps hold what the messages are charged for: allocates nothing)
     p.lower_maps(lent);
-    // (the system-wide budget for queued data: a user must not be able to exhaust kernel memory; taken atomically, OSP4 re-review finding 3)
-    if !shared.meter_try_add(cost) {
-        return Err(Status::NoMemory.into());
-    }
     // (the job of the endpoint that receives the message pays for it, until it is read or the endpoint goes)
     if let Some(j) = job {
         if let Err(e) = jobs.at(|jl| jl.charge(j, Resource::IpcBytes, cost as u64)) {
-            shared.meter_sub(cost);
             return Err(quota_or_full(cx, e.status()));
         }
     }
     if cx.may_grow {
         // (the first message of an end makes its floor, charged to the end's job: a refusal undoes the message's charge too, KLIM15)
         if let Err(e) = p.make_floor(lent, (job, &mut *jobs)) {
-            unadmit_message(shared, (job, jobs), cost);
+            unadmit_message((job, jobs), cost);
             return Err(if e == Status::NoMemory {
                 e.into()
             } else {
@@ -3791,39 +4138,9 @@ fn lent_places(shared: &crate::object::Shared<KObj>, end: ObjId) -> usize {
 }
 
 /// What `admit_message` took, given back.
-fn unadmit_message(
-    shared: &crate::object::Shared<KObj>,
-    (job, jobs): (Option<JobId>, &mut dyn JobsAt),
-    cost: usize,
-) {
+fn unadmit_message((job, jobs): (Option<JobId>, &mut dyn JobsAt), cost: usize) {
     if let Some(j) = job {
         jobs.at(|jl| jl.credit(j, Resource::IpcBytes, cost as u64));
-    }
-    shared.meter_sub(cost);
-}
-
-/// What a socket read will take, named so that the read can copy it out first and take it after (OD161: peek, copy, commit): the end and its read
-/// count when the bytes were looked at. The object id carries its slot's generation, so a claim never names an object that reuses the slot. (A channel
-/// read holds its message instead: `hot::HeldRead`.)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReadClaim {
-    obj: ObjId,
-    mark: u64,
-}
-
-/// Why a socket commit took nothing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CommitError {
-    /// What the claim named is no longer there to take: another read took it between the claim and the commit (or the handle names another
-    /// object now). The read is made again from the start.
-    Moved,
-    /// The commit was refused (the handle, the rights); nothing was taken.
-    Status(Status),
-}
-
-impl From<Status> for CommitError {
-    fn from(s: Status) -> Self {
-        CommitError::Status(s)
     }
 }
 
@@ -3988,44 +4305,145 @@ pub fn event_create_in(
         .expect("room was checked"))
 }
 
-/// Clear then set user signals on an event.
-pub fn event_signal(
+/// Clear then set user signals on an event, or on the caller's **own** channel end or socket end (IPK1: `event_signal` until then). Needs SIGNAL.
+pub fn object_signal(
     reg: &mut Kobjs,
     table: &dyn Lookup,
-    ev: Handle,
+    h: Handle,
     clear: u32,
     set: u32,
 ) -> Result<(), Status> {
-    event_signal_in(&mut reg.view(), table, ev, clear, set)
+    object_signal_in(&mut reg.view(), table, h, clear, set)
 }
 
-/// `event_signal` over a view (the registry's own, or a hot call's: `hot::event_signal`).
-pub(crate) fn event_signal_in(
+/// What the first take of [`object_signal_in`] found: the bits changed (an event), or the end's peer, for the second take that settles the pair.
+enum Own {
+    Done,
+    Peer(Option<ObjId>),
+}
+
+/// `object_signal` over a view (the registry's own, or a hot call's: `hot::object_signal`). The errors, in order: BAD_HANDLE, WRONG_TYPE (not an event,
+/// channel end or socket end), ACCESS_DENIED (no SIGNAL), INVALID_ARGS (a bit outside the user bits).
+pub(crate) fn object_signal_in(
     reg: &mut View<'_, KObj>,
     table: &dyn Lookup,
-    ev: Handle,
+    h: Handle,
     clear: u32,
     set: u32,
 ) -> Result<(), Status> {
-    // (one take of the event's lock: the resolve, the change and its settle, OSP4 review finding 4; WOB3: the bits it sets are asserted, whether or not
-    // they were up; an event has no peer)
-    resolve_settled(
-        reg,
-        table,
-        ev,
-        Some(abi::info::kind::EVENT),
-        Rights::SIGNAL,
-        |o| {
-            if (clear | set) & !signals::USER_MASK != 0 {
-                return Err(Status::InvalidArgs);
-            }
-            let KObj::Event(e) = o else {
-                return Err(Status::WrongType);
+    let entry = table.get(h)?;
+    let (need, id) = (Rights::SIGNAL, entry.obj);
+    // (an event is one take of its lock: the resolve, the change and its settle, OSP4 review finding 4; WOB3: the bits it sets are asserted, whether or not
+    // they were up; an event has no peer. A channel or socket end's word also derives from its peer's state, so its first take only finds the peer)
+    let first = reg
+        .with_pair_settled(id, None, |_, s, _| {
+            let ev = match s.obj.as_mut() {
+                None => return refused(Err(Status::BadHandle)),
+                Some(KObj::Event(e)) => Some(e),
+                Some(KObj::Channel(_) | KObj::Socket(_)) => None,
+                Some(_) => return refused(Err(Status::WrongType)),
             };
-            e.signals = (e.signals & !clear) | set;
-            Ok(((), set))
-        },
-    )
+            if !entry.rights.contains(need) {
+                return refused(Err(Status::AccessDenied));
+            }
+            if (clear | set) & !signals::USER_MASK != 0 {
+                return refused(Err(Status::InvalidArgs));
+            }
+            if let Some(e) = ev {
+                e.signals = (e.signals & !clear) | set;
+                return Settled {
+                    out: Ok(Own::Done),
+                    changed: true,
+                    asserted: set,
+                    arrived: None,
+                };
+            }
+            let peer = match s.obj.as_ref() {
+                Some(KObj::Channel(c)) => c.peer,
+                Some(KObj::Socket(e)) => e.peer,
+                _ => None,
+            };
+            refused(Ok(Own::Peer(peer)))
+        })
+        .ok_or(Status::BadHandle)??;
+    let Own::Peer(peer) = first else {
+        return Ok(());
+    };
+    // (the end's own bits and the pair's settle in one take of the two locks: its WRITABLE and the like are derived with the peer's state)
+    reg.with_pair_settled(id, peer, |_, s, _| match s.obj.as_mut() {
+        Some(KObj::Channel(Channel { user, .. }) | KObj::Socket(SocketEnd { user, .. })) => {
+            *user = (*user & !clear) | set;
+            Settled {
+                out: Ok(()),
+                changed: true,
+                asserted: set,
+                arrived: None,
+            }
+        }
+        _ => refused(Err(Status::BadHandle)),
+    })
+    .ok_or(Status::BadHandle)?
+}
+
+/// `object_signal_peer(handle, clear, set)` (IPK1, OD397): clear then set user bits of the **other end** of a channel or socket. Needs SIGNAL_PEER. The errors,
+/// in order: BAD_HANDLE, WRONG_TYPE (not a channel end or socket end), ACCESS_DENIED, INVALID_ARGS (a bit outside the user bits), PEER_CLOSED (no peer),
+/// NOT_SUPPORTED (the peer is the kernel's own: the user end of a pager's or an exception channel, which keeps room for the kernel's messages). The set bits are
+/// asserted on the peer, so an EDGE binding of the peer reports a set whether or not the bit was up. One take of the pair's locks (the peer's first
+/// argument: `asserted` goes to the peer's bindings), which `close` and `socket_shutdown` take too, so a bit set before either is in the peer's word no later
+/// than PEER_CLOSED or WRITE_CLOSED (INVARIANTS K1-ORDER). The peer keeps its bits when this end closes.
+pub fn object_signal_peer(
+    reg: &mut Kobjs,
+    table: &dyn Lookup,
+    h: Handle,
+    clear: u32,
+    set: u32,
+) -> Result<(), Status> {
+    object_signal_peer_in(&mut reg.view(), table, h, clear, set)
+}
+
+/// `object_signal_peer` over a view (the registry's own, or a hot call's: `hot::object_signal_peer`).
+pub(crate) fn object_signal_peer_in(
+    reg: &mut View<'_, KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+    clear: u32,
+    set: u32,
+) -> Result<(), Status> {
+    let (r, found) = resolve_in(reg.cells(), table, h, None, Rights::NONE, |o, _| match o {
+        KObj::Channel(c) => Ok((c.peer, c.kernel_peer)),
+        KObj::Socket(e) => Ok((e.peer, false)),
+        _ => Err(Status::WrongType),
+    })?;
+    let (peer, kernel_peer) = found?;
+    if !r.rights.contains(Rights::SIGNAL_PEER) {
+        return Err(Status::AccessDenied);
+    }
+    if (clear | set) & !signals::USER_MASK != 0 {
+        return Err(Status::InvalidArgs);
+    }
+    let Some(peer) = peer else {
+        return Err(Status::PeerClosed);
+    };
+    if kernel_peer {
+        return Err(Status::NotSupported);
+    }
+    // (the peer is the first object of the take: what is asserted is its bits. A peer that closed since the look above is not live: PEER_CLOSED)
+    reg.with_pair_settled(peer, Some(r.id), |_, ps, me| match ps.obj.as_mut() {
+        // (this end's last handle closed since the look above: the call is on a handle that is gone, and nothing is set after the close it would race)
+        _ if me.is_none_or(|m| m.obj.is_none()) => refused(Err(Status::BadHandle)),
+        Some(KObj::Channel(Channel { user, .. }) | KObj::Socket(SocketEnd { user, .. })) => {
+            *user = (*user & !clear) | set;
+            // (the negative control `fault-signal-peer-unsettled`: the bits are written and nothing is settled, so neither the word nor a binding has them yet)
+            Settled {
+                out: Ok(()),
+                changed: !cfg!(feature = "fault-signal-peer-unsettled"),
+                asserted: set,
+                arrived: None,
+            }
+        }
+        _ => refused(Err(Status::PeerClosed)),
+    })
+    .ok_or(Status::PeerClosed)?
 }
 
 /// The signal word of the object a handle names.
@@ -4080,7 +4498,7 @@ pub fn audit_bound_index(reg: &Registry<KObj>) -> Result<(), alloc::string::Stri
 
 /// The audit of one port (a frame of its own: KT13). Nothing for anything that is not a live port.
 #[inline(never)]
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: counts of slots, bounded by the system-wide budget
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: counts of slots, bounded by the job quotas
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (an invariant check of the tests)
 pub fn port_audit(reg: &Registry<KObj>, port: ObjId) -> Result<(), alloc::string::String> {
     let sigs = bound_signals(reg, port);
@@ -4191,7 +4609,7 @@ pub fn port_audit(reg: &Registry<KObj>, port: ObjId) -> Result<(), alloc::string
             ));
         }
         // the dead chain and the free list
-        let (mut cur, mut k) = (p.dead, 0usize);
+        let (mut cur, mut k, mut prev) = (p.dead, 0usize, NIL);
         while cur != NIL {
             match p.binding(cur) {
                 Some(b) if b.dead => {}
@@ -4201,7 +4619,19 @@ pub fn port_audit(reg: &Registry<KObj>, port: ObjId) -> Result<(), alloc::string
             if k > ndead {
                 return Err(alloc::format!("{port:?}: the dead chain is too long"));
             }
+            // (the back links: each member is chained and names the one before it)
+            let ok = p
+                .slots
+                .get(cur as usize)
+                .is_some_and(|s| s.dchained && s.dprev == prev);
+            if !ok {
+                return Err(alloc::format!("{port:?}: the dead chain's back link at {cur}"));
+            }
+            prev = cur;
             cur = p.slots.get(cur as usize).map_or(NIL, |s| s.link);
+        }
+        if p.slots.iter().filter(|s| s.dchained).count() != k {
+            return Err(alloc::format!("{port:?}: a slot is chained and not on the dead chain"));
         }
         if k != ndead {
             return Err(alloc::format!(
@@ -4387,6 +4817,8 @@ fn signal_word(o: &KObj, peer: Option<&KObj>) -> u32 {
             let mut s = 0;
             // (NR8: READABLE and PEER_CLOSED count only what a read can take now, so a reader that waited on them is never answered SHOULD_WAIT. A message a
             // read holds (`held_msgs`) or has out (`lent_hold`) is not takeable; it comes back, or it is taken for good, and the settle of either says so)
+            // (the user bits, whatever the peer: a set before a close is in the word the close's settle stores, K1-ORDER)
+            s |= c.user;
             if c.takeable() > 0 {
                 s |= signals::READABLE;
             }
@@ -4403,17 +4835,19 @@ fn signal_word(o: &KObj, peer: Option<&KObj>) -> u32 {
             s
         }
         KObj::Socket(e) => {
-            let mut s = 0;
-            if !e.buf.is_empty() {
+            let mut s = e.user;
+            if e.buf.readable() {
                 s |= signals::READABLE;
             }
-            // (NR8: a socket's READABLE is `buf` not empty, and that is exactly what a read can take. A read claims bytes and leaves them in `buf` until its
-            // commit, which takes them only if no other read took them first (`CommitError::Moved`, the read starts again inside the kernel): a second reader
-            // of the same bytes is never answered SHOULD_WAIT on a claim, so there is no claimed-but-uncommitted state to hide from the signal)
+            // (NR8, IPK2: READABLE is what a read can take now: while a read holds the end's pages out another read is told SHOULD_WAIT, so the signal is down,
+            // and PEER_CLOSED too when the pages out are all there is, until the commit or the abort settles the end again)
             if e.peer_closed {
-                s |= signals::PEER_CLOSED;
+                if !(e.buf.reading() && e.buf.queued() == 0) {
+                    s |= signals::PEER_CLOSED;
+                }
             } else if let Some(KObj::Socket(p)) = peer {
-                if p.buf.len() < SOCKET_BUFFER && !p.room_refused && !e.shut {
+                // (IPK2: exactly "a write of `need` bytes would be taken whole": the peer's room, `SockBuf::writable`)
+                if p.buf.writable() && !e.shut {
                     s |= signals::WRITABLE;
                 }
                 if p.shut {
@@ -4423,7 +4857,7 @@ fn signal_word(o: &KObj, peer: Option<&KObj>) -> u32 {
             s
         }
         // (a port's word is its ready list's, under its second lock: `Object::q_word`)
-        KObj::Port(_) => 0,
+        KObj::Port(_) | KObj::PortShell(_) => 0,
     }
 }
 
@@ -4450,22 +4884,42 @@ fn socket_of(
     resolve(reg, table, h, Some(abi::info::kind::SOCKET), need).map(|r| r.id)
 }
 
-/// One end of a new socket, with no peer yet, charged to `job` (the room was made: a frame of its own, KT13).
-fn new_socket_end(reg: &mut Kobjs, q: &mut Quota) -> ObjId {
-    q.make(
-        reg,
-        KObj::Socket(SocketEnd {
-            peer: None,
-            buf: VecDeque::new(),
-            peer_closed: false,
-            shut: false,
-            room_refused: false,
-            taken: 0,
-        }),
-    )
+/// What a socket end holds of the kernel heap beside its pages (IPK2): the queue's map, made with the end and kept ([`SockBuf::floor_bytes`]).
+pub const SOCKET_FLOOR_BYTES: u64 = SockBuf::floor_bytes();
+/// What a socket end is charged with its object (IPK2): the reserve, one page ([`SOCKET_PAGE`]), and the queue's map. `Object::record_bytes` gives back the
+/// map and every page the end owns by then.
+pub const SOCKET_END_BYTES: u64 = PAGE_COST + SOCKET_FLOOR_BYTES;
+
+/// One end of a new socket, with no peer yet, charged to `job` (the room was made: a frame of its own, KT13). Its data is made by the caller before any charge.
+#[inline(never)]
+fn new_socket_end(reg: &mut Kobjs, q: &mut Quota, data: &mut Vec<SockBuf>) -> ObjId {
+    let obj = socket_object(data);
+    q.make(reg, obj)
 }
 
-/// A connected pair of socket endpoints with the default socket rights.
+/// The object of a new end around the last data of `data` (a frame of its own: KT13).
+#[inline(never)]
+#[allow(clippy::expect_used)] // INVARIANT: `socket_create_in` filled `data` with `socket_data` (and returned on its failure) before the ends are made
+fn socket_object(data: &mut Vec<SockBuf>) -> KObj {
+    KObj::Socket(SocketEnd {
+        peer: None,
+        buf: data.pop().expect("the end's data was made"),
+        peer_closed: false,
+        shut: false,
+        user: 0,
+    })
+}
+
+/// The data of one end made and added to `out` (a frame of its own: KT13). NO_MEMORY: the heap has no room for the reserve or the queue's map.
+#[inline(never)]
+fn socket_data(out: &mut Vec<SockBuf>) -> Result<(), Status> {
+    // (the room was reserved by the caller: the push allocates nothing)
+    out.push(SockBuf::new().map_err(|_| Status::NoMemory)?);
+    Ok(())
+}
+
+/// A connected pair of socket endpoints with the default socket rights. Each end is made with its reserve page, charged to the maker with the object: the
+/// pair is refused at its creation (QUOTA) when the job cannot pay for them.
 #[allow(clippy::arithmetic_side_effects, clippy::expect_used)] // INVARIANT: live is below MAX_OBJECTS, so + 2 cannot overflow
 pub fn socket_create_in(
     reg: &mut Kobjs,
@@ -4473,9 +4927,26 @@ pub fn socket_create_in(
     q: &mut Quota,
 ) -> Result<(Handle, Handle), Status> {
     create_room(reg, table, 2)?;
-    q.objects(reg, 2, abi::deny::SOCKET)?;
-    let a = new_socket_end(reg, q);
-    let b = new_socket_end(reg, q);
+    // (the heap's first, nothing charged yet: a refusal here is NO_MEMORY and leaves nothing to give back)
+    // (the two ends' data waits in a list of its own: the frame stays small, KT13)
+    let mut data: Vec<SockBuf> = Vec::new();
+    data.try_reserve_exact(2).map_err(|_| Status::NoMemory)?;
+    socket_data(&mut data)?;
+    socket_data(&mut data)?;
+    q.objects_with(reg, 2, SOCKET_END_BYTES, abi::deny::SOCKET)?;
+    let a = new_socket_end(reg, q, &mut data);
+    let b = new_socket_end(reg, q, &mut data);
+    socket_join(reg, table, (a, b))
+}
+
+/// The two new ends joined, their words settled in one take, and a handle of each in the table (the room was made: a frame of its own, KT13).
+#[inline(never)]
+#[allow(clippy::expect_used)] // INVARIANT: `create_room` made room for both handles before the ends were made
+fn socket_join(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    (a, b): (ObjId, ObjId),
+) -> Result<(Handle, Handle), Status> {
     // (the two ends joined and their words settled in one take)
     reg.with_pair_settled(a, Some(b), |_, x, y| {
         if let (Some(KObj::Socket(x)), Some(KObj::Socket(y))) =
@@ -4500,48 +4971,275 @@ pub fn socket_create_in(
     Ok((ha, hb))
 }
 
-/// The checks of `socket_write` that come before the source memory is touched: handle, type,
-/// rights, size.
+/// The socket end `h` names, with `need` (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED): the checks of the vectored calls before their record is read.
+pub fn socket_check(
+    reg: &Registry<KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+    need: Rights,
+) -> Result<(), Status> {
+    socket_of(reg, table, h, need).map(|_| ())
+}
+
+/// The checks of `socket_write` that come before the source memory is touched: handle, type, rights, flags, size.
 pub fn socket_write_check(
     reg: &Registry<KObj>,
     table: &dyn Lookup,
     h: Handle,
     len: usize,
+    flags: u64,
 ) -> Result<(), Status> {
     socket_of(reg, table, h, Rights::WRITE)?;
-    if len > SOCKET_BUFFER {
+    socket_write_args(len, flags)
+}
+
+/// The argument checks of a socket write, after the handle's: unknown flag bits (INVALID_ARGS), the length (TOO_BIG above `SOCKET_IO_MAX`) and, with ATOMIC, more
+/// than `PIPE_BUF` (INVALID_ARGS).
+pub fn socket_write_args(len: usize, flags: u64) -> Result<(), Status> {
+    if flags & !abi::socket_write_flags::ALL != 0 {
+        return Err(Status::InvalidArgs);
+    }
+    if len > SOCKET_IO_MAX {
         return Err(Status::TooBig);
+    }
+    if flags & abi::socket_write_flags::ATOMIC != 0 && len > abi::limits::PIPE_BUF {
+        return Err(Status::InvalidArgs);
     }
     Ok(())
 }
 
-/// Append as much of `data` as fits to the peer's buffer; returns how many bytes that was.
-#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: buf.len() <= SOCKET_BUFFER is the buffer's own bound
-pub fn socket_write_in(
-    reg: &mut Kobjs,
-    table: &dyn Lookup,
-    h: Handle,
-    data: &[u8],
-    jobs: &mut dyn JobsAt,
-) -> Result<usize, Status> {
-    let route = socket_route(&**reg.cells(), table, h, data.len())?;
-    let mut staged: Vec<u8> = Vec::new();
-    staged
-        .try_reserve_exact(data.len())
-        .map_err(|_| Status::NoMemory)?;
-    staged.extend_from_slice(data);
-    socket_append(&mut reg.view(), jobs, &route, staged)
-        .map(|(n, _)| n)
-        .map_err(HotError::own)
+/// Where the bytes of a socket write come from, copied piece by piece with no lock held (IPK2): the write's bytes `[at, at + n)` appended to `out` (which has
+/// room), or false when the copy failed (a bad pointer, a page a pager owes: nothing was written, the full path reports it).
+pub trait WriteFill {
+    fn fill(&mut self, at: usize, n: usize, out: &mut Vec<u8>) -> bool;
 }
 
-/// `socket_write`'s checks before its append (the end and its state in one take): the end with WRITE (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED), the
-/// size (TOO_BIG), this end not shut (BAD_STATE) and its peer there (PEER_CLOSED). The route from this end to its peer.
+/// A write's bytes that are in the kernel's memory already.
+pub struct SliceFill<'a>(pub &'a [u8]);
+
+impl WriteFill for SliceFill<'_> {
+    fn fill(&mut self, at: usize, n: usize, out: &mut Vec<u8>) -> bool {
+        match self.0.get(at..at.saturating_add(n)) {
+            Some(part) => {
+                out.extend_from_slice(part);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// `socket_write(h, bytes, len, flags)` (IPK2): the write's bytes are staged before any lock (a few bytes in the kernel's slab, more in pages, each a block of the
+/// heap), then queued in one take of the two ends' locks, then what was not used is freed. How many bytes went (a short write when the room, the maker's charge or
+/// the heap ran out, never fewer than one: an empty end always takes a write, its reserve). The errors, in order: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED,
+/// INVALID_ARGS, TOO_BIG, BAD_STATE (this end shut), PEER_CLOSED, SHOULD_WAIT (the end holds unread bytes and has no room; or its reserve is another writer's),
+/// NO_MEMORY (the heap has no page and the end has no reserve free to take it). `Full` (a hot call, `View::own` false) when the queue's map has no room made
+/// or the copy failed: the full path writes. A frame of its own (KT13).
+#[inline(never)]
+pub(crate) fn socket_write_flow(
+    v: &mut View<'_, KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+    (len, flags): (usize, u64),
+    fill: &mut dyn WriteFill,
+    jobs: &mut dyn JobsAt,
+) -> Result<usize, HotError> {
+    let route = match socket_route(v.cells(), table, h, len, flags) {
+        // (BAD_STATE and PEER_CLOSED come after the source is looked at, SYSCALLS.md: the full path copies first and answers in that order)
+        Err(Status::BadState | Status::PeerClosed) if !v.may_grow() => {
+            return Err(HotError::Full(Full::Refused))
+        }
+        r => r?,
+    };
+    if len == 0 {
+        return Ok(0);
+    }
+    let atomic = flags & abi::socket_write_flags::ATOMIC != 0;
+    if len <= SMALL {
+        socket_write_small(v, jobs, &route, (len, atomic), fill)
+    } else {
+        socket_write_pages(v, jobs, &route, (len, atomic), fill)
+    }
+}
+
+/// A write of up to `SMALL` bytes: staged in the kernel's slab (a `Vec`), the end's reserve takes it when it is free; when the end has none and the charge allows a
+/// page, the call is made again with a page staged here, before any lock (a frame of its own: KT13).
+#[inline(never)]
+fn socket_write_small(
+    v: &mut View<'_, KObj>,
+    jobs: &mut dyn JobsAt,
+    route: &PairTo,
+    (len, atomic): (usize, bool),
+    fill: &mut dyn WriteFill,
+) -> Result<usize, HotError> {
+    let mut small: Vec<u8> = Vec::new();
+    if small.try_reserve_exact(len).is_err() {
+        // (the heap has not a slab for the bytes: the end's reserve takes them, claimed and filled with no allocation)
+        return socket_write_reserve(v, jobs, route, (len, atomic), fill);
+    }
+    if !fill.fill(0, len, &mut small) {
+        return Err(HotError::Full(Full::Refused));
+    }
+    match socket_append(v, jobs, route, Payload::Bytes(&small), (atomic, false)) {
+        Err(HotError::Full(Full::SocketPage)) => {
+            match socket_write_one_page(v, jobs, route, (&small, atomic)) {
+                // (no heap for the page: the reserve if it is free again, else the refusal a heap-less write has: a wait with bytes unread)
+                Err(HotError::Status(Status::NoMemory)) => {
+                    socket_write_reserve(v, jobs, route, (len, atomic), fill)
+                }
+                r => r,
+            }
+        }
+        r => r,
+    }
+}
+
+/// The small write again with a page of its own (the end had no reserve free and the charge allows a page): made here, before any lock (a frame of its own: KT13).
+#[inline(never)]
+fn socket_write_one_page(
+    v: &mut View<'_, KObj>,
+    jobs: &mut dyn JobsAt,
+    route: &PairTo,
+    (bytes, atomic): (&[u8], bool),
+) -> Result<usize, HotError> {
+    let mut pages = Stage::try_with_room(2).map_err(|_| Status::NoMemory)?;
+    pages.push(Page::from_slice(bytes).map_err(|_| Status::NoMemory)?);
+    let r = socket_append(
+        v,
+        jobs,
+        route,
+        Payload::Pages {
+            pages: &mut pages,
+            len: bytes.len(),
+            reserve: false,
+        },
+        (atomic, false),
+    );
+    drop(pages);
+    r
+}
+
+/// The pages of a write bigger than `SMALL`: staged, one page's copy at a time, with no lock held; the heap running out stops it (a short write, or none: the
+/// reserve is claimed and the first `PAGE` bytes are copied into it).
+#[inline(never)]
+fn socket_write_pages(
+    v: &mut View<'_, KObj>,
+    jobs: &mut dyn JobsAt,
+    route: &PairTo,
+    (len, atomic): (usize, bool),
+    fill: &mut dyn WriteFill,
+) -> Result<usize, HotError> {
+    let mut staged = Staged {
+        pages: Stage::new(),
+        bytes: 0,
+        short: false,
+    };
+    socket_stage_pages(len, fill, &mut staged)?;
+    if staged.bytes == 0 {
+        // (the heap has no page: the end's reserve takes what it can, claimed here and filled with no lock held)
+        return socket_write_reserve(v, jobs, route, (len, atomic), fill);
+    }
+    let r = socket_append(
+        v,
+        jobs,
+        route,
+        Payload::Pages {
+            pages: &mut staged.pages,
+            len: staged.bytes,
+            reserve: false,
+        },
+        (atomic, staged.short),
+    );
+    drop(staged);
+    r
+}
+
+/// The pages a write staged before any lock, the bytes they hold of the write, and whether staging stopped short for the heap.
+struct Staged {
+    pages: Stage,
+    bytes: usize,
+    short: bool,
+}
+
+/// Stage the pages of a write of `len` bytes into `out`, one page's copy at a time (a frame of its own: KT13). `Err`: the copy failed (the full path reports it).
+#[inline(never)]
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: len <= SOCKET_IO_MAX (checked by `socket_route`), so the page counts and offsets are at most 17 pages
+fn socket_stage_pages(
+    len: usize,
+    fill: &mut dyn WriteFill,
+    out: &mut Staged,
+) -> Result<(), HotError> {
+    let want = len.div_ceil(PAGE);
+    // (room for the pages and for one more: the block an unclaimed reserve is replaced by goes in the list too)
+    match Stage::try_with_room(want + 1) {
+        Ok(p) => out.pages = p,
+        Err(_) => {
+            out.short = true;
+            return Ok(());
+        }
+    }
+    let mut n_pages = 0usize;
+    while n_pages < want {
+        let at = n_pages * PAGE;
+        let n = (len - at).min(PAGE);
+        let Ok(mut pg) = Page::new() else {
+            out.short = true;
+            break;
+        };
+        if !fill.fill(at, n, pg.block_mut()) {
+            return Err(HotError::Full(Full::Refused));
+        }
+        out.pages.push(pg);
+        n_pages += 1;
+        out.bytes = if n_pages == want { len } else { n_pages * PAGE };
+    }
+    Ok(())
+}
+
+/// A write with no page to stage: the end's reserve claimed, filled with up to `PAGE` bytes with no lock held, and linked (OD440: a write of up to `PIPE_BUF`
+/// bytes to an empty socket takes the heap's last word). It never waits with the claim: a copy that fails gives the reserve back.
+#[inline(never)]
+fn socket_write_reserve(
+    v: &mut View<'_, KObj>,
+    jobs: &mut dyn JobsAt,
+    route: &PairTo,
+    (len, atomic): (usize, bool),
+    fill: &mut dyn WriteFill,
+) -> Result<usize, HotError> {
+    let Some(mut page) = socket_claim_reserve(v, route)? else {
+        return Err(Status::ShouldWait.into());
+    };
+    let n = len.min(PAGE);
+    page.reset_for_fill();
+    if !fill.fill(0, n, page.block_mut()) {
+        socket_return_reserve(v, route, page);
+        return Err(HotError::Full(Full::Refused));
+    }
+    // (one page in the stage itself: no allocation for the list of the claimed reserve)
+    let mut pages = Stage::one(page);
+    let r = socket_append(
+        v,
+        jobs,
+        route,
+        Payload::Pages {
+            pages: &mut pages,
+            len: n,
+            reserve: true,
+        },
+        (atomic, true),
+    );
+    drop(pages);
+    r
+}
+
+/// `socket_write`'s checks before its append (the end and its state in one take): the end with WRITE (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED), the flags and
+/// size (INVALID_ARGS, TOO_BIG), this end not shut (BAD_STATE) and its peer there (PEER_CLOSED). The route from this end to its peer.
 pub(crate) fn socket_route(
     cells: &dyn SlotCells<KObj>,
     table: &dyn Lookup,
     h: Handle,
     len: usize,
+    flags: u64,
 ) -> Result<PairTo, Status> {
     let (me, st) = resolve_in(
         cells,
@@ -4555,9 +5253,7 @@ pub(crate) fn socket_route(
         },
     )?;
     let me = me.id;
-    if len > SOCKET_BUFFER {
-        return Err(Status::TooBig);
-    }
+    socket_write_args(len, flags)?;
     let peer = match st {
         (true, _, _) => return Err(Status::BadState),
         (false, false, Some(peer)) => peer,
@@ -4566,260 +5262,521 @@ pub(crate) fn socket_route(
     Ok(PairTo::new(me, peer))
 }
 
-/// What a socket append gives back for the caller to drop after the locks: the staged bytes not moved in, or the empty buffer the staged one replaced.
-pub(crate) type SocketLeft = (Option<Vec<u8>>, Option<VecDeque<u8>>);
+/// What a socket write's page-making asks of the end under its lock: charge a page to the end's maker, give pages back.
+struct PageCharge<'a> {
+    job: Option<JobId>,
+    jobs: &'a mut dyn JobsAt,
+}
 
-/// `socket_write`'s append of what fits of `data` (staged by the caller, before any lock) to `peer`'s buffer, charged to its job and the meter, and the
-/// pair settled, in **one take** of the two ends' locks: the room is looked at where the bytes go in. Both limits apply: the end's buffer (SHOULD_WAIT)
-/// and the system-wide budget, then the receiving end's job (its creator pays for what is queued). A refusal for the budget (NO_MEMORY) or the job (QUOTA)
-/// is SHOULD_WAIT while the receiving end holds unread bytes (NR14: `room_refusal`), else it stays NO_MEMORY or QUOTA. The bytes are **moved** in when the buffer is empty (the staged vector becomes the buffer), copied into room
-/// the buffer has, or (the registry's own view only) into a buffer grown under the lock; a hot call whose buffer has no room goes to the full path.
-/// How much went, and what to drop after the locks (a frame of its own: KT13).
+impl crate::sockbuf::Charger for PageCharge<'_> {
+    fn charge(&mut self) -> bool {
+        match self.job {
+            None => true,
+            Some(j) => self
+                .jobs
+                .at(|jl| jl.charge(j, Resource::KernelBytes, PAGE_COST))
+                .is_ok(),
+        }
+    }
+    fn credit(&mut self, pages: usize) {
+        if let Some(j) = self.job {
+            self.jobs.at(|jl| {
+                jl.credit(
+                    j,
+                    Resource::KernelBytes,
+                    (pages as u64).saturating_mul(PAGE_COST),
+                )
+            });
+        }
+    }
+}
+
+/// `socket_write`'s append of `payload` (staged by the caller, before any lock) to the receiving end's queue, charged to the end's maker's job, and the pair
+/// settled, in **one take** of the two ends' locks. How much went, and why not more is the end's own flags' business (`SockBuf::write`). The pages the
+/// write did not use stay in the payload's list, for the caller to drop after the locks. `Full(SocketRoom)`: the queue's map has no room made and a hot call
+/// does not make it; `Full(SocketPage)`: a small write needs a page of its own (the caller stages one).
 pub(crate) fn socket_append(
     v: &mut View<'_, KObj>,
     jobs: &mut dyn JobsAt,
     route: &PairTo,
-    data: Vec<u8>,
-) -> Result<(usize, SocketLeft), HotError> {
+    payload: Payload<'_>,
+    (atomic, short): (bool, bool),
+) -> Result<usize, HotError> {
     let peer = route.to();
-    let mut staged = Some(data);
-    let mut left: SocketLeft = (None, None);
-    let r = v
-        .with_pair_settled(peer, Some(route.from()), |cx, ps, _| {
-            socket_append_take(cx, ps, (&mut staged, &mut left), jobs)
-        })
-        .unwrap_or(Err(Status::PeerClosed.into()));
-    if left.0.is_none() {
-        left.0 = staged;
-    }
-    r.map(|n| (n, left))
+    let mut payload = Some(payload);
+    v.with_pair_settled(peer, Some(route.from()), |cx, ps, y| {
+        socket_append_take(cx, ps, y, &mut payload, jobs, (atomic, short))
+    })
+    .unwrap_or(Err(Status::PeerClosed.into()))
 }
 
-/// `socket_append`'s take, both ends locked (a frame of its own: KT13).
+/// `socket_append`'s take, both ends locked (a frame of its own: KT13). The writer's own end is `y`: a write that was refused or took nothing changes the
+/// peer's WRITABLE only through the flags.
 #[inline(never)]
 fn socket_append_take(
     cx: &crate::observe::SettleCx<'_, KObj>,
     ps: &mut crate::object::Slot<KObj>,
-    (staged, left): (&mut Option<Vec<u8>>, &mut SocketLeft),
+    y: Option<&mut crate::object::Slot<KObj>>,
+    payload: &mut Option<Payload<'_>>,
     jobs: &mut dyn JobsAt,
+    (atomic, short): (bool, bool),
 ) -> Settled<Result<usize, HotError>> {
     let job = ps.job();
+    // (the writer shut its write side after the call's own check: a byte queued now would come after the end of the stream its reader was told)
+    if matches!(y.and_then(|y| y.obj.as_ref()), Some(KObj::Socket(w)) if w.shut) {
+        return refused(Err(Status::BadState.into()));
+    }
     let Some(KObj::Socket(p)) = ps.obj.as_mut() else {
         return refused(Err(Status::PeerClosed.into()));
     };
-    let len = staged.as_ref().map_or(0, Vec::len);
-    if len == 0 {
-        return refused(Ok(0));
-    }
-    let want = match socket_room(cx, p, (job, &mut *jobs), len) {
-        Ok(w) => w,
-        Err(e) => return room_refusal(p, e),
+    let Some(payload) = payload.take() else {
+        return refused(Err(Status::BadState.into()));
     };
-    // (the system's budget is taken atomically, as much of the rest as fits: OSP4 re-review finding 3)
-    let n = cx.shared.meter_take_up_to(want);
-    if n == 0 {
-        return room_refusal(p, Status::NoMemory.into());
+    let before = p.buf.flags();
+    // (a write that holds the claimed reserve changes the end's room by giving it back, whatever the answer)
+    let own = matches!(&payload, Payload::Pages { reserve: true, .. });
+    let mut pay = PageCharge { job, jobs };
+    let mut wcx = WriteCx {
+        atomic,
+        short,
+        may_grow: cx.may_grow,
+        pay: &mut pay,
+    };
+    let r = p.buf.write(payload, &mut wcx);
+    let after = p.buf.flags();
+    match r {
+        Ok(n) => Settled {
+            out: Ok(n),
+            changed: true,
+            // (WOB3: a write that arrives asserts READABLE of the peer's end, whether or not it was up)
+            asserted: signals::READABLE,
+            arrived: None,
+        },
+        Err(e) => {
+            let err = match e {
+                WriteErr::ShouldWait => HotError::Status(Status::ShouldWait),
+                WriteErr::NeedPage => HotError::Full(Full::SocketPage),
+                WriteErr::Full => HotError::Full(Full::SocketRoom),
+                WriteErr::NoMemory => HotError::Status(Status::NoMemory),
+            };
+            Settled {
+                out: Err(err),
+                changed: own || before != after,
+                asserted: 0,
+                arrived: None,
+            }
+        }
     }
-    if let Err(st) = socket_charge_put(cx, p, (job, jobs), (staged, left), n) {
-        // (only the job's charge is a refusal for room: a buffer that could not grow is the heap's NO_MEMORY)
-        return if matches!(st, HotError::Status(Status::Quota)) {
-            room_refusal(p, st)
-        } else {
-            refused(Err(st))
+}
+
+/// Claim the receiving end's reserve for a write that has no page to stage (`SockBuf::claim_reserve`): `Some(page)` claimed, `None` when it is not free.
+fn socket_claim_reserve(v: &mut View<'_, KObj>, route: &PairTo) -> Result<Option<Page>, HotError> {
+    v.with_pair_settled(route.to(), Some(route.from()), |cx, ps, _| {
+        let Some(KObj::Socket(p)) = ps.obj.as_mut() else {
+            return refused(Err(Status::PeerClosed.into()));
         };
-    }
-    // (WOB3: a write that arrives asserts READABLE of the peer's end, whether or not it was up)
-    Settled {
-        out: Ok(n),
-        changed: true,
-        asserted: signals::READABLE,
-        arrived: None,
-    }
+        let before = p.buf.flags();
+        match p.buf.claim_reserve(cx.may_grow) {
+            Ok(Some(page)) => Settled {
+                out: Ok(Some(page)),
+                // (the reserve is the writer's: the end's room changes)
+                changed: true,
+                asserted: 0,
+                arrived: None,
+            },
+            // (it is not free: the end holds bytes or another writer has it, so a read or that writer's end will make room. Decided here, in this take, and
+            // remembered as a refused charge is, so the writer's WRITABLE is low until then)
+            Ok(None) => {
+                p.buf.note_short();
+                Settled {
+                    out: Err(Status::ShouldWait.into()),
+                    changed: before != p.buf.flags(),
+                    asserted: 0,
+                    arrived: None,
+                }
+            }
+            Err(WriteErr::Full) => refused(Err(HotError::Full(Full::SocketRoom))),
+            Err(e) => Settled {
+                out: Err(if e == WriteErr::ShouldWait {
+                    Status::ShouldWait.into()
+                } else {
+                    Status::NoMemory.into()
+                }),
+                changed: before != p.buf.flags(),
+                asserted: 0,
+                arrived: None,
+            },
+        }
+    })
+    .unwrap_or(Err(Status::PeerClosed.into()))
 }
 
-/// A socket append's refusal `e`, with the receiving end `p` locked (NR14): a QUOTA or NO_MEMORY refusal for room while `p` holds unread bytes is SHOULD_WAIT,
-/// and `p` remembers it (`room_refused`), so the peer's WRITABLE is low until a read of `p` takes bytes and the pair settles in this same take. With nothing
-/// unread no read of this socket can free the room: the refusal stays QUOTA or NO_MEMORY, and the flag stays down (CONCURRENCY rule 4). A NO_MEMORY from the
-/// heap (a buffer that cannot grow) is not a refusal for room and stays NO_MEMORY, as every other error.
-#[inline(never)]
-fn room_refusal(p: &mut SocketEnd, e: HotError) -> Settled<Result<usize, HotError>> {
-    let for_room = matches!(
-        e,
-        HotError::Status(Status::Quota) | HotError::Status(Status::NoMemory)
-    );
-    if !for_room || p.buf.is_empty() {
-        return refused(Err(e));
-    }
-    let was_set = core::mem::replace(&mut p.room_refused, true);
-    Settled {
-        out: Err(Status::ShouldWait.into()),
-        changed: !was_set,
-        asserted: 0,
-        arrived: None,
-    }
-}
-
-/// How many of `len` bytes a socket append may take, looked at before anything is taken: the end's room (SHOULD_WAIT), the system's budget
-/// (NO_MEMORY), the job's room (QUOTA), and where the bytes go (a hot call does not grow a buffer that holds bytes under the lock: `Full(SocketRoom)`).
-/// A frame of its own (KT13). (The refusals for the budget and the job are `room_refusal`'s to turn into SHOULD_WAIT: NR14.)
-#[inline(never)]
-fn socket_room(
-    cx: &crate::observe::SettleCx<'_, KObj>,
-    p: &SocketEnd,
-    (job, jobs): (Option<JobId>, &mut dyn JobsAt),
-    len: usize,
-) -> Result<usize, HotError> {
-    let end_room = SOCKET_BUFFER.saturating_sub(p.buf.len());
-    if end_room == 0 {
-        return Err(Status::ShouldWait.into());
-    }
-    if cx.shared.ipc_cap() <= cx.shared.meter() {
-        return Err(Status::NoMemory.into());
-    }
-    let job_room = job.map_or(usize::MAX, |j| {
-        jobs.at(|jl| jl.room(j, Resource::IpcBytes)) as usize
+/// A claimed reserve given back unused (a copy that failed).
+fn socket_return_reserve(v: &mut View<'_, KObj>, route: &PairTo, page: Page) {
+    let mut page = Some(page);
+    v.with_pair_settled(route.to(), Some(route.from()), |_, ps, _| {
+        if let (Some(KObj::Socket(p)), Some(pg)) = (ps.obj.as_mut(), page.take()) {
+            p.buf.return_reserve(pg);
+        }
+        Settled {
+            out: (),
+            changed: true,
+            asserted: 0,
+            arrived: None,
+        }
     });
-    if job_room == 0 {
-        return Err(quota_or_full(cx, Status::Quota));
-    }
-    let want = job_room.min(end_room).min(len);
-    let fits = p.buf.is_empty() || p.buf.capacity().saturating_sub(p.buf.len()) >= want;
-    if !fits && !cx.may_grow {
-        return Err(HotError::Full(Full::SocketRoom));
-    }
-    Ok(want)
 }
 
-/// `socket_append`'s charge and put of the first `n` staged bytes (their `n` already taken from the meter): the job's charge is made, not assumed (the
-/// ledger was let go since its room was read, and another hart may have used it; OSP4 part 2 review m1), then the bytes go on (moved when the buffer is
-/// empty: the staged vector, cut to `n`, becomes it; else copied into its room, grown first on the registry's own view only); on `Err` the meter and the
-/// charge are given back. A frame of its own (KT13).
+/// Append `data` to the peer's queue (the registry's own view: it may make the map's room under the lock): how many bytes went. See [`socket_write_flow`].
+pub fn socket_write_in(
+    reg: &mut Kobjs,
+    table: &dyn Lookup,
+    h: Handle,
+    data: &[u8],
+    flags: u64,
+    jobs: &mut dyn JobsAt,
+) -> Result<usize, Status> {
+    socket_write_flow(
+        &mut reg.view(),
+        table,
+        h,
+        (data.len(), flags),
+        &mut SliceFill(data),
+        jobs,
+    )
+    .map_err(HotError::own)
+}
+
+/// A write's bytes' place when the heap has no slab for them (IPK2 follow-up, OD440): the receiving end's reserve page, claimed, for the caller to copy the bytes
+/// into straight from user memory (no allocation), then [`socket_reserve_commit`] or [`socket_reserve_return`]: the reserve is the writer's until one of them.
+pub struct ReserveWrite {
+    route: PairTo,
+    pages: Stage,
+    len: usize,
+    atomic: bool,
+}
+
+impl ReserveWrite {
+    /// The page's block, to append the write's `len` bytes to (it is empty).
+    pub fn block_mut(&mut self) -> Option<&mut Vec<u8>> {
+        self.pages.head_block_mut()
+    }
+}
+
+/// The first step of a write of up to `PIPE_BUF` bytes that the heap cannot stage: the same checks as `socket_write_check` and the route (BAD_HANDLE ... PEER_CLOSED),
+/// and the peer's reserve claimed (SHOULD_WAIT when it is not free: the end holds unread bytes or another writer has it).
+/// The caller's `slot` is where the claim is made, and where it stays until committed or returned (a page is 256 bytes: the frames of the calls stay small, KT13).
 #[inline(never)]
-fn socket_charge_put(
-    cx: &crate::observe::SettleCx<'_, KObj>,
-    p: &mut SocketEnd,
-    (job, jobs): (Option<JobId>, &mut dyn JobsAt),
-    (staged, left): (&mut Option<Vec<u8>>, &mut SocketLeft),
-    n: usize,
-) -> Result<(), HotError> {
-    let shared = cx.shared;
-    if let Some(j) = job {
-        if let Err(e) = jobs.at(|jl| jl.charge(j, Resource::IpcBytes, n as u64)) {
-            shared.meter_sub(n);
-            return Err(quota_or_full(cx, e.status()));
-        }
+pub fn socket_reserve_claim(
+    reg: &mut Kobjs,
+    table: &dyn Lookup,
+    h: Handle,
+    (len, flags): (usize, u64),
+    slot: &mut Option<ReserveWrite>,
+) -> Result<(), Status> {
+    if len == 0 || len > abi::limits::PIPE_BUF {
+        return Err(Status::NoMemory);
     }
-    let Some(mut data) = staged.take() else {
-        // (not reached: the length was read above)
-        return Err(Status::BadState.into());
+    let mut v = reg.view();
+    let route = socket_route(v.cells(), table, h, len, flags)?;
+    let w = slot.insert(ReserveWrite {
+        route,
+        pages: Stage::new(),
+        len,
+        atomic: flags & abi::socket_write_flags::ATOMIC != 0,
+    });
+    reserve_into_stage(&mut v, &w.route, &mut w.pages)
+}
+
+/// The peer's reserve claimed into `pages` (a frame of its own: KT13), emptied for the copy.
+#[inline(never)]
+fn reserve_into_stage(
+    v: &mut View<'_, KObj>,
+    route: &PairTo,
+    pages: &mut Stage,
+) -> Result<(), Status> {
+    let Some(page) = socket_claim_reserve(v, route).map_err(HotError::own)? else {
+        return Err(Status::ShouldWait);
     };
-    data.truncate(n);
-    let put = if p.buf.is_empty() && p.buf.capacity() < n {
-        // (moved: the staged vector is the buffer from here, O(1) and no allocation; the empty buffer it replaces is dropped after the lock)
-        left.1 = Some(core::mem::replace(&mut p.buf, VecDeque::from(data)));
-        true
-    } else {
-        let ok = socket_put(&mut p.buf, &data, cx.may_grow);
-        left.0 = Some(data);
-        ok
-    };
-    if !put {
-        shared.meter_sub(n);
-        if let Some(j) = job {
-            jobs.at(|jl| jl.credit(j, Resource::IpcBytes, n as u64));
-        }
-        return Err(Status::NoMemory.into());
-    }
+    pages.push(page);
+    pages.reset_head();
     Ok(())
 }
 
-/// `data` onto a socket's buffer, which grows by doubling, but never past its bound, so the buffer is one block of at most 64 KiB (OD227 point 7). False,
-/// and nothing changed, when the room cannot be had. A frame of its own (KT13).
+/// The reserve gave back unused (the copy failed).
 #[inline(never)]
-fn socket_put(buf: &mut VecDeque<u8>, data: &[u8], may_grow: bool) -> bool {
-    let want = buf.len().saturating_add(data.len());
-    if want > buf.capacity() {
-        if !may_grow {
-            return false;
-        }
-        let to = want
-            .max(buf.capacity().saturating_mul(2))
-            .min(SOCKET_BUFFER.max(want));
-        if buf.try_reserve_exact(to.saturating_sub(buf.len())).is_err() {
-            return false;
-        }
+pub fn socket_reserve_return(reg: &mut Kobjs, slot: &mut Option<ReserveWrite>) {
+    let Some(mut w) = slot.take() else {
+        return;
+    };
+    if let Some(page) = w.pages.take_head() {
+        let mut v = reg.view();
+        socket_return_reserve(&mut v, &w.route, page);
     }
-    buf.extend(data);
-    true
 }
 
-/// How many bytes `socket_read` would return for `max` (so the caller can check the
-/// destination before anything is removed), or the error a read would give.
+/// The second step: the filled reserve linked as the write (its `len` bytes), charged as any write is. How many bytes went.
+#[inline(never)]
+pub fn socket_reserve_commit(
+    reg: &mut Kobjs,
+    slot: &mut Option<ReserveWrite>,
+    jobs: &mut dyn JobsAt,
+) -> Result<usize, Status> {
+    let w = slot.as_mut().ok_or(Status::BadState)?;
+    let mut v = reg.view();
+    let r = socket_append(
+        &mut v,
+        jobs,
+        &w.route,
+        Payload::Pages {
+            pages: &mut w.pages,
+            len: w.len,
+            reserve: true,
+        },
+        (w.atomic, true),
+    );
+    // (what the write did not use is dropped here, after the locks)
+    *slot = None;
+    r.map_err(HotError::own)
+}
+
+/// What a socket read has taken from its end and not yet delivered (IPK2): the pages (whole, in order, still the end's, still charged to its maker), and how
+/// many of their bytes the read delivers. Another read of the end is told SHOULD_WAIT until this one is committed or aborted. Dropping it frees the pages that
+/// are left: [`socket_commit_in`] leaves in it only those a read gave back to the heap.
+#[derive(Debug)]
+pub struct ReadClaim {
+    obj: ObjId,
+    claim: Claim,
+    /// (a `u32`: at most `SOCKET_IO_MAX`; the frames of the read calls stay small, KT13)
+    n: u32,
+    held: bool,
+}
+
+impl Drop for ReadClaim {
+    fn drop(&mut self) {
+        // (a read that took pages and was dropped with no commit or abort leaves its end `reading` for good: READABLE never rises again)
+        debug_assert!(
+            !self.held,
+            "a socket read's claim dropped while it holds the end's pages"
+        );
+    }
+}
+
+impl ReadClaim {
+    /// The bytes the read delivers.
+    pub fn n(&self) -> usize {
+        self.n as usize
+    }
+
+    /// The first `n()` bytes, as the pages' slices in order.
+    pub fn slices(&self) -> impl Iterator<Item = &[u8]> + '_ {
+        self.claim.slices(self.n())
+    }
+
+    /// The read's bytes from `at` to the end of the page `at` is in, at most `max` of them (empty past the read's `n()`).
+    pub fn slice_from(&self, at: usize, max: usize) -> &[u8] {
+        self.claim
+            .slice_from(at, max.min(self.n().saturating_sub(at)))
+    }
+
+    /// The bytes `[at, at + dst.len())` of the read's, copied to `dst` (false if it holds fewer).
+    pub fn copy_to(&self, at: usize, dst: &mut [u8]) -> bool {
+        at.saturating_add(dst.len()) <= self.n() && self.claim.copy_to(at, dst)
+    }
+}
+
+/// How many bytes `socket_read` would return for `max` (so the caller can check the destination before anything is removed), or the error a read would give.
 pub fn socket_peek(
     reg: &Registry<KObj>,
     table: &dyn Lookup,
     h: Handle,
     max: usize,
 ) -> Result<usize, Status> {
-    socket_claim(reg, table, h, max).map(|(_, n)| n)
-}
-
-/// What `socket_read` would take for `max`, without taking it (OD161): a claim on the bytes and how many there are, or the error the read
-/// gives. The syscall layer copies them out (`claimed_stream`) and then takes them (`socket_commit`).
-pub fn socket_claim(
-    reg: &Registry<KObj>,
-    table: &dyn Lookup,
-    h: Handle,
-    max: usize,
-) -> Result<(ReadClaim, usize), Status> {
-    socket_claim_in(&**reg.cells(), table, h, max)
-}
-
-/// `socket_claim` over the slot cells alone.
-pub(crate) fn socket_claim_in(
-    cells: &dyn SlotCells<KObj>,
-    table: &dyn Lookup,
-    h: Handle,
-    max: usize,
-) -> Result<(ReadClaim, usize), Status> {
-    let me = resolve_in(
-        cells,
-        table,
-        h,
-        Some(abi::info::kind::SOCKET),
-        Rights::READ,
-        |_, _| (),
-    )?
-    .0
-    .id;
-    if max > SOCKET_BUFFER {
+    let me = socket_of(reg, table, h, Rights::READ)?;
+    if max > SOCKET_IO_MAX {
         return Err(Status::TooBig);
     }
-    let looked = socket_in(cells, me, |s| {
-        let claim = ReadClaim {
-            obj: me,
-            mark: s.taken,
-        };
+    let looked = socket_in(&**reg.cells(), me, |s| {
         if max == 0 {
-            return Ok((claim, 0));
+            return Ok(0);
         }
-        if s.buf.is_empty() {
-            return Err((s.peer_closed, s.peer));
+        match (s.buf.reading(), s.buf.peek(max)) {
+            (false, n) if n > 0 => Ok(n),
+            _ => Err((s.peer_closed && s.buf.unread() == 0, s.peer)),
         }
-        Ok((claim, max.min(s.buf.len())))
     })
     .ok_or(Status::BadHandle)?;
-    looked.map_err(|(peer_closed, peer)| {
-        // (the peer's state after this end's lock is let go: no object is locked under another)
-        let peer_shut = peer
-            .and_then(|p| socket_in(cells, p, |p| p.shut))
+    looked.map_err(|(closed, peer)| {
+        let shut = peer
+            .and_then(|p| socket_in(&**reg.cells(), p, |p| p.shut))
             .unwrap_or(false);
-        if peer_closed || peer_shut {
+        if closed || shut {
             Status::PeerClosed
         } else {
             Status::ShouldWait
         }
     })
+}
+
+/// The read's claim (peek, copy, commit, OD161): the end's pages that cover up to `max` bytes (at most 17 of them) taken out of its queue, with the bytes the read
+/// delivers (`ReadClaim::n`). BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (no READ), TOO_BIG, PEER_CLOSED (nothing to read and the peer is gone or shut), SHOULD_WAIT
+/// (nothing, or another read holds the pages). `max == 0` takes nothing. The read's end is settled in the take (READABLE is down while a read holds pages out).
+pub fn socket_claim_in(
+    v: &mut View<'_, KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+    max: usize,
+) -> Result<ReadClaim, HotError> {
+    let (me, peer) = socket_read_end(v, table, h)?;
+    if max > SOCKET_IO_MAX {
+        return Err(Status::TooBig.into());
+    }
+    socket_claim_make(v, (me, peer), max)
+}
+
+/// The claim of a read of `max` bytes at the end `me` (a frame of its own: KT13).
+#[inline(never)]
+fn socket_claim_make(
+    v: &mut View<'_, KObj>,
+    (me, peer): (ObjId, Option<ObjId>),
+    max: usize,
+) -> Result<ReadClaim, HotError> {
+    if max == 0 {
+        return Ok(ReadClaim {
+            obj: me,
+            claim: Claim::default(),
+            n: 0,
+            held: false,
+        });
+    }
+    // (the claim's room is made before any lock)
+    let mut claim = Claim::new();
+    let n = socket_claim_take(v, (me, peer), max, &mut claim)?;
+    Ok(ReadClaim {
+        obj: me,
+        claim,
+        n: u32::try_from(n).unwrap_or(u32::MAX),
+        held: true,
+    })
+}
+
+/// The end a read names and its peer: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (a frame of its own: KT13).
+#[inline(never)]
+fn socket_read_end(
+    v: &mut View<'_, KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+) -> Result<(ObjId, Option<ObjId>), HotError> {
+    let (r, peer) = resolve_in(
+        v.cells(),
+        table,
+        h,
+        Some(abi::info::kind::SOCKET),
+        Rights::READ,
+        |o, _| match o {
+            KObj::Socket(s) => s.peer,
+            _ => None,
+        },
+    )?;
+    Ok((r.id, peer))
+}
+
+/// `socket_claim_in`'s take of the pair's locks (a frame of its own: KT13).
+#[inline(never)]
+fn socket_claim_take(
+    v: &mut View<'_, KObj>,
+    (me, peer): (ObjId, Option<ObjId>),
+    max: usize,
+    claim: &mut Claim,
+) -> Result<usize, HotError> {
+    v.with_pair_settled(me, peer, |_, ms, y| {
+        let Some(KObj::Socket(s)) = ms.obj.as_mut() else {
+            return refused(Err(Status::BadHandle.into()));
+        };
+        match s.buf.claim(max, claim) {
+            Some(n) => Settled {
+                out: Ok(n),
+                changed: true,
+                asserted: 0,
+                arrived: None,
+            },
+            None => {
+                // (nothing to read now: the end's peer closed or shut it, or the read must wait)
+                let peer_shut = matches!(
+                    y.and_then(|y| y.obj.as_ref()),
+                    Some(KObj::Socket(p)) if p.shut
+                );
+                let closed = (s.peer_closed || peer_shut) && s.buf.unread() == 0;
+                refused(Err(if closed {
+                    Status::PeerClosed.into()
+                } else {
+                    Status::ShouldWait.into()
+                }))
+            }
+        }
+    })
+    .unwrap_or(Err(Status::BadHandle.into()))
+}
+
+/// Take the bytes `claim` names (the commit of peek, copy, commit): the pages wholly read are given back and their charge credited, the rest put back at the
+/// front, and the pair settled, in one take. What is left in the claim is dropped by its owner, after the locks. BAD_HANDLE: the end was destroyed while the
+/// read copied (its pages and their charge went with it).
+pub fn socket_commit_in(
+    v: &mut View<'_, KObj>,
+    claim: &mut ReadClaim,
+    jobs: &mut dyn JobsAt,
+) -> Result<(), Status> {
+    if !claim.held {
+        return Ok(());
+    }
+    claim.held = false;
+    let peer = socket_in(v.cells(), claim.obj, |s| s.peer).ok_or(Status::BadHandle)?;
+    let n = claim.n as usize;
+    v.with_pair_settled(claim.obj, peer, |_, ms, _| {
+        let job = ms.job();
+        let Some(KObj::Socket(s)) = ms.obj.as_mut() else {
+            return refused(Err(Status::BadHandle));
+        };
+        let done = s.buf.commit(&mut claim.claim, n);
+        if let (Some(j), true) = (job, done.freed > 0) {
+            jobs.at(|jl| {
+                jl.credit(
+                    j,
+                    Resource::KernelBytes,
+                    (done.freed as u64).saturating_mul(PAGE_COST),
+                )
+            });
+        }
+        Settled {
+            out: Ok(()),
+            changed: true,
+            asserted: 0,
+            arrived: None,
+        }
+    })
+    .unwrap_or(Err(Status::BadHandle))
+}
+
+/// A read that took nothing (its copy failed, its caller was killed meanwhile): the pages go back to the front of the end's queue as they were.
+pub fn socket_abort_in(v: &mut View<'_, KObj>, claim: &mut ReadClaim) {
+    if !claim.held {
+        return;
+    }
+    claim.held = false;
+    let Some(peer) = socket_in(v.cells(), claim.obj, |s| s.peer) else {
+        return;
+    };
+    v.with_pair_settled(claim.obj, peer, |_, ms, _| {
+        if let Some(KObj::Socket(s)) = ms.obj.as_mut() {
+            s.buf.abort(&mut claim.claim);
+        }
+        Settled {
+            out: (),
+            changed: true,
+            asserted: 0,
+            arrived: None,
+        }
+    });
 }
 
 /// `f` on live socket end `id` under its lock, over the slot cells alone (`None`: not a live socket).
@@ -4835,103 +5792,28 @@ fn socket_in<R>(
     .flatten()
 }
 
-/// `f` over the first `n` bytes `claim` names, as the buffer's two halves, under the end's lock (`None` once another read has taken from the
-/// end since the claim).
-pub fn claimed_stream<R>(
-    reg: &Registry<KObj>,
-    claim: &ReadClaim,
-    n: usize,
-    f: impl FnOnce(&[u8], &[u8]) -> R,
-) -> Option<R> {
-    claimed_stream_in(&**reg.cells(), claim, n, f)
-}
-
-/// `claimed_stream` over the slot cells alone.
-pub(crate) fn claimed_stream_in<R>(
-    cells: &dyn SlotCells<KObj>,
-    claim: &ReadClaim,
-    n: usize,
-    f: impl FnOnce(&[u8], &[u8]) -> R,
-) -> Option<R> {
-    socket_in(cells, claim.obj, |s| {
-        if s.taken != claim.mark || s.buf.len() < n {
-            return None;
-        }
-        let (a, b) = s.buf.as_slices();
-        let first = n.min(a.len());
-        Some(f(a.get(..first)?, b.get(..n.saturating_sub(first))?))
-    })
-    .flatten()
-}
-
-/// Take the `n` bytes `claim` names (the commit of peek, copy, commit). `Moved`: another read took from this end after the claim, so the
-/// bytes copied out are not the ones at the front any more; the read starts again.
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: `taken` counts bytes, and no stream carries 2^64 of them
+/// `socket_commit_in` on the registry's own view.
 pub fn socket_commit(
+    reg: &mut Kobjs,
+    claim: &mut ReadClaim,
+    jobs: &mut dyn JobsAt,
+) -> Result<(), Status> {
+    socket_commit_in(&mut reg.view(), claim, jobs)
+}
+
+/// `socket_abort_in` on the registry's own view.
+pub fn socket_abort(reg: &mut Kobjs, claim: &mut ReadClaim) {
+    socket_abort_in(&mut reg.view(), claim);
+}
+
+/// `socket_claim_in` on the registry's own view.
+pub fn socket_claim(
     reg: &mut Kobjs,
     table: &dyn Lookup,
     h: Handle,
-    claim: &ReadClaim,
-    n: usize,
-    jobs: &mut dyn JobsAt,
-) -> Result<(), CommitError> {
-    socket_commit_in(&mut reg.view(), table, h, claim, n, jobs).map(drop)
-}
-
-/// `socket_commit` over a view: the buffer an emptied end gave up is returned, for the caller to drop after the locks (no free under a lock, K6).
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: `taken` counts bytes, and no stream carries 2^64 of them
-pub(crate) fn socket_commit_in(
-    reg: &mut View<'_, KObj>,
-    table: &dyn Lookup,
-    h: Handle,
-    claim: &ReadClaim,
-    n: usize,
-    jobs: &mut dyn JobsAt,
-) -> Result<Option<VecDeque<u8>>, CommitError> {
-    // (the end and its peer in one take, then the take of the bytes, their credit and the pair's settle in one take of the two locks)
-    let (r, peer) = resolve_in(
-        reg.cells(),
-        table,
-        h,
-        Some(abi::info::kind::SOCKET),
-        Rights::READ,
-        |o, _| match o {
-            KObj::Socket(s) => s.peer,
-            _ => None,
-        },
-    )?;
-    let me = r.id;
-    if me != claim.obj {
-        return Err(CommitError::Moved);
-    }
-    reg.with_pair_settled(me, peer, |cx, ms, _| {
-        let job = ms.job();
-        let Some(KObj::Socket(s)) = ms.obj.as_mut() else {
-            return refused(Err(CommitError::from(Status::BadHandle)));
-        };
-        if s.taken != claim.mark || s.buf.len() < n {
-            return refused(Err(CommitError::Moved));
-        }
-        s.buf.drain(..n);
-        s.taken += n as u64;
-        // (NR14: room came back to the writer: a refusal for room is over, and the settle below raises its WRITABLE)
-        if n > 0 {
-            s.room_refused = false;
-        }
-        // give the memory back: an idle socket holds nothing (dropped by the caller, after the lock)
-        let old = s.buf.is_empty().then(|| core::mem::take(&mut s.buf));
-        cx.shared.meter_sub(n);
-        if let Some(j) = job {
-            jobs.at(|jl| jl.credit(j, Resource::IpcBytes, n as u64));
-        }
-        Settled {
-            out: Ok(old),
-            changed: true,
-            asserted: 0,
-            arrived: None,
-        }
-    })
-    .unwrap_or(Err(CommitError::from(Status::BadHandle)))
+    max: usize,
+) -> Result<ReadClaim, Status> {
+    socket_claim_in(&mut reg.view(), table, h, max).map_err(HotError::own)
 }
 
 /// Remove and return up to `max` bytes (see [`socket_peek`]).
@@ -4942,19 +5824,18 @@ pub fn socket_read_in(
     max: usize,
     jobs: &mut dyn JobsAt,
 ) -> Result<Vec<u8>, Status> {
-    let (claim, n) = socket_claim(reg, table, h, max)?;
-    // (the result is allocated before anything leaves the buffer, so a failed allocation loses no data)
+    let mut claim = socket_claim(reg, table, h, max)?;
+    // (the result is allocated before anything is taken, so a failed allocation loses no data)
     let mut out: Vec<u8> = Vec::new();
-    out.try_reserve_exact(n).map_err(|_| Status::NoMemory)?;
-    claimed_stream(reg, &claim, n, |a, b| {
-        out.extend_from_slice(a);
-        out.extend_from_slice(b);
-    });
-    socket_commit(reg, table, h, &claim, n, jobs).map_err(|e| match e {
-        CommitError::Status(st) => st,
-        // (not reached: nothing runs between this claim and its commit)
-        CommitError::Moved => Status::BadState,
-    })?;
+    if let Err(e) = out.try_reserve_exact(claim.n()) {
+        let _ = e;
+        socket_abort(reg, &mut claim);
+        return Err(Status::NoMemory);
+    }
+    for s in claim.slices() {
+        out.extend_from_slice(s);
+    }
+    socket_commit(reg, &mut claim, jobs)?;
     Ok(out)
 }
 
@@ -4996,6 +5877,418 @@ pub(crate) fn socket_shutdown_in(
         _ => refused(()),
     });
     Ok(())
+}
+
+/// `socket_set_capacity(socket, bytes)` (IPK2): the capacity of this end's own inbound data, rounded up to a whole page. Rights: READ (the reader owns the queue
+/// it is paid for with; SO_RCVBUF's meaning). The errors, in order: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED, INVALID_ARGS (below one page). There is no maximum:
+/// what bounds a queue is the maker's kernel bytes (a write that cannot charge a page is told SHOULD_WAIT), and setting a capacity charges nothing. Lowering it below
+/// what is queued is allowed: nothing is lost and the peer's WRITABLE stays low until the end drains, derived again in the same take.
+pub fn socket_set_capacity(
+    reg: &mut Kobjs,
+    table: &dyn Lookup,
+    h: Handle,
+    bytes: u64,
+) -> Result<(), Status> {
+    socket_set_capacity_in(&mut reg.view(), table, h, bytes)
+}
+
+/// `socket_set_capacity` over a view.
+pub(crate) fn socket_set_capacity_in(
+    v: &mut View<'_, KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+    bytes: u64,
+) -> Result<(), Status> {
+    let (r, peer) = resolve_in(
+        v.cells(),
+        table,
+        h,
+        Some(abi::info::kind::SOCKET),
+        Rights::READ,
+        |o, _| match o {
+            KObj::Socket(s) => s.peer,
+            _ => None,
+        },
+    )?;
+    if bytes < PAGE as u64 {
+        return Err(Status::InvalidArgs);
+    }
+    v.with_pair_settled(r.id, peer, |_, s, _| match s.obj.as_mut() {
+        Some(KObj::Socket(s)) => {
+            s.buf.set_capacity(bytes);
+            Settled {
+                out: (),
+                changed: true,
+                asserted: 0,
+                arrived: None,
+            }
+        }
+        _ => refused(()),
+    });
+    Ok(())
+}
+
+/// `socket_readv` with PEEK (IPK3): the bytes a read of up to `max` would deliver, copied without taking them. The end's lock is held for one slice of at most
+/// `buf.len()` bytes at a time (a page: `SockBuf::peek_copy`), and each slice is given to `copy` with no lock held; nothing is claimed, taken, counted or
+/// signalled, so a read that runs beside the peek is not told SHOULD_WAIT and does not start again. The bytes are a run of the stream: from the position of its
+/// front at the first slice (taken in the same take that decides the count), as many as a read of `max` would have delivered then, **fewer** if a read took
+/// the rest meanwhile (a prefix, never a gap and never a byte twice). The errors are a read's: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (no READ), TOO_BIG,
+/// then PEER_CLOSED (nothing queued and the peer gone or shut) or SHOULD_WAIT (nothing queued, or a read holds pages out: the answer a read gives) for `max`
+/// above 0. `copy`'s own error ends the peek with it. A frame of its own (KT13).
+#[inline(never)]
+pub fn socket_peek_copy_in(
+    v: &mut View<'_, KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+    max: usize,
+    buf: &mut [u8],
+    copy: &mut dyn FnMut(&[u8]) -> Result<(), Status>,
+) -> Result<usize, HotError> {
+    let (me, peer) = socket_read_end(v, table, h)?;
+    if max > SOCKET_IO_MAX {
+        return Err(Status::TooBig.into());
+    }
+    if max == 0 || buf.is_empty() {
+        return Ok(0);
+    }
+    socket_peek_run(v.cells(), (me, peer), max, buf, copy).map_err(HotError::Status)
+}
+
+/// A peek's slices (a frame of its own: KT13): see `socket_peek_copy_in`.
+#[inline(never)]
+fn socket_peek_run(
+    cells: &dyn SlotCells<KObj>,
+    (me, peer): (ObjId, Option<ObjId>),
+    max: usize,
+    buf: &mut [u8],
+    copy: &mut dyn FnMut(&[u8]) -> Result<(), Status>,
+) -> Result<usize, Status> {
+    let Some((pos, n, got)) = socket_peek_slice(cells, me, max, buf) else {
+        return Err(socket_peek_refusal(cells, me, peer));
+    };
+    let mut done = got;
+    if let Some(b) = buf.get(..got) {
+        copy(b)?;
+    }
+    while done < n {
+        let k = n.saturating_sub(done).min(buf.len());
+        let at = pos.saturating_add(done as u64);
+        // (the end destroyed meanwhile, or the bytes taken by a read: the peek ends with what it has)
+        let got = socket_peek_again(cells, me, at, buf.get_mut(..k));
+        if got == 0 {
+            break;
+        }
+        if let Some(b) = buf.get(..got) {
+            copy(b)?;
+        }
+        done = done.saturating_add(got);
+    }
+    Ok(done)
+}
+
+/// A peek's first take of the end's lock (a frame of its own: KT13): the position of the front, the bytes a read of `max` would deliver, and the first slice copied into `buf`.
+/// `None`: nothing to peek (see `socket_peek_refusal`).
+#[inline(never)]
+fn socket_peek_slice(
+    cells: &dyn SlotCells<KObj>,
+    me: ObjId,
+    max: usize,
+    buf: &mut [u8],
+) -> Option<(u64, usize, usize)> {
+    socket_in(cells, me, |s| {
+        let (pos, n) = s.buf.peek_start(max)?;
+        let k = n.min(buf.len());
+        let got = buf.get_mut(..k).map_or(0, |b| s.buf.peek_copy(pos, b));
+        Some((pos, n, got))
+    })
+    .flatten()
+}
+
+/// A later slice of a peek, from stream position `at` (a frame of its own: KT13): the bytes copied into `dst`; 0 when the end is gone or a read took them.
+#[inline(never)]
+fn socket_peek_again(
+    cells: &dyn SlotCells<KObj>,
+    me: ObjId,
+    at: u64,
+    dst: Option<&mut [u8]>,
+) -> usize {
+    let Some(dst) = dst else { return 0 };
+    socket_in(cells, me, |s| s.buf.peek_copy(at, dst)).unwrap_or(0)
+}
+
+/// What a read would answer when a peek finds nothing: PEER_CLOSED (nothing queued and the peer gone or shut: the end of the stream), else SHOULD_WAIT (a frame of its own: KT13).
+#[inline(never)]
+fn socket_peek_refusal(cells: &dyn SlotCells<KObj>, me: ObjId, peer: Option<ObjId>) -> Status {
+    // (the peer's shut-down first: once it is seen nothing more can arrive, so the emptiness read after it is final; the other order could say "end of stream" with bytes queued)
+    let shut = peer
+        .and_then(|p| socket_in(cells, p, |p| p.shut))
+        .unwrap_or(false);
+    let (gone, none) =
+        socket_in(cells, me, |s| (s.peer_closed, s.buf.unread() == 0)).unwrap_or((true, true));
+    if (gone || shut) && none {
+        Status::PeerClosed
+    } else {
+        Status::ShouldWait
+    }
+}
+
+/// `socket_peek_copy_in` on the registry's own view.
+pub fn socket_peek_copy(
+    reg: &mut Kobjs,
+    table: &dyn Lookup,
+    h: Handle,
+    max: usize,
+    buf: &mut [u8],
+    copy: &mut dyn FnMut(&[u8]) -> Result<(), Status>,
+) -> Result<usize, Status> {
+    socket_peek_copy_in(&mut reg.view(), table, h, max, buf, copy).map_err(HotError::own)
+}
+
+/// `channel_read` with PEEK (IPK3): the front message a read would take (the oldest no read holds), its bytes copied without holding it: the sizes are the
+/// message's (`(bytes, handles)`: its whole length and its handle count), and at most `max_bytes` of its bytes go to `copy`, a slice of at most `buf.len()` at a
+/// time with **no lock held** (the end's lock is taken for one slice's copy into `buf`, so no hold is as long as the message). Nothing is held, taken or
+/// counted, no handle moves, and the table's room is not asked: a message too big for the caller's buffer is not BUFFER_TOO_SMALL (the caller has the size).
+/// The errors are a read's before it has a message: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (no READ), PEER_CLOSED, SHOULD_WAIT (nothing a read could take,
+/// **including when the only message is held by another reader**, which answers as that reader's hold does). If a read takes or holds the message between two
+/// slices the peek begins again with the new front message (the one it would have answered had it been made then); it holds nothing, so no reader waits for it.
+#[inline(never)]
+pub fn channel_peek_copy_in(
+    v: &mut View<'_, KObj>,
+    table: &dyn Lookup,
+    ch: Handle,
+    max_bytes: usize,
+    buf: &mut [u8],
+    copy: &mut PeekSink<'_>,
+) -> Result<(usize, usize), HotError> {
+    let me = channel_read_end(v, table, ch)?;
+    channel_peek_run(v, me, max_bytes, buf, copy)
+}
+
+/// The channel end a read names: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (a frame of its own: KT13).
+#[inline(never)]
+fn channel_read_end(
+    v: &mut View<'_, KObj>,
+    table: &dyn Lookup,
+    ch: Handle,
+) -> Result<ObjId, HotError> {
+    Ok(resolve_in(
+        v.cells(),
+        table,
+        ch,
+        Some(abi::info::kind::CHANNEL),
+        Rights::READ,
+        |_, _| (),
+    )?
+    .0
+    .id)
+}
+
+/// Where a channel peek's bytes go: `(offset in the message, bytes)`, called with no lock held.
+pub type PeekSink<'a> = dyn FnMut(usize, &[u8]) -> Result<(), Status> + 'a;
+
+/// How many times a channel peek begins again on a new front message before it gives up (SHOULD_WAIT).
+const PEEK_RESTARTS: usize = 8;
+
+/// A channel peek's slices (a frame of its own: KT13): see `channel_peek_copy_in`. A restart is another reader's progress, never a wait; a peek overtaken `PEEK_RESTARTS`
+/// times answers SHOULD_WAIT, as a read that finds nothing it can take.
+#[inline(never)]
+fn channel_peek_run(
+    v: &mut View<'_, KObj>,
+    me: ObjId,
+    max_bytes: usize,
+    buf: &mut [u8],
+    copy: &mut PeekSink<'_>,
+) -> Result<(usize, usize), HotError> {
+    for _ in 0..PEEK_RESTARTS {
+        if let Some(done) = channel_peek_once(v, me, max_bytes, buf, copy)? {
+            return Ok(done);
+        }
+    }
+    Err(Status::ShouldWait.into())
+}
+
+/// One attempt of a channel peek: `Some((len, handles))`, or `None` when the message was taken or held between two slices (a frame of its own: KT13).
+#[inline(never)]
+fn channel_peek_once(
+    v: &mut View<'_, KObj>,
+    me: ObjId,
+    max_bytes: usize,
+    buf: &mut [u8],
+    copy: &mut PeekSink<'_>,
+) -> Result<Option<(usize, usize)>, HotError> {
+    let (key, len, nh, k) = channel_peek_first(v, me, max_bytes, buf)?;
+    let want = len.min(max_bytes);
+    if let Some(b) = buf.get(..k) {
+        copy(0, b)?;
+    }
+    if !channel_peek_rest(v, me, (key, len, k), want, buf, copy)? {
+        return Ok(None);
+    }
+    Ok(Some((len, nh)))
+}
+
+/// The rest of a channel peek's message after its first `k` bytes (a frame of its own: KT13): `false` when the message was taken or held meanwhile.
+#[inline(never)]
+fn channel_peek_rest(
+    v: &mut View<'_, KObj>,
+    me: ObjId,
+    (key, len, k): (u64, usize, usize),
+    want: usize,
+    buf: &mut [u8],
+    copy: &mut PeekSink<'_>,
+) -> Result<bool, Status> {
+    let mut done = k;
+    while done < want {
+        let n = want.saturating_sub(done).min(buf.len());
+        let Some(n) = channel_peek_again(v.cells(), me, (key, len, done), buf.get_mut(..n)) else {
+            return Ok(false);
+        };
+        if let Some(b) = buf.get(..n) {
+            copy(done, b)?;
+        }
+        done = done.saturating_add(n);
+    }
+    Ok(true)
+}
+
+/// The queued message `key` of `c` for a peek (a frame of its own: KT13): `(whole length, handle count, bytes copied)`, with up to `max` bytes from byte `from` copied into `dst`
+/// (as many as fit `dst` and the message). `None`: no such message, or one a read holds now (a held message is not peeked after the first look: a read took it).
+#[inline(never)]
+fn peek_message(
+    c: &Channel,
+    key: u64,
+    from: usize,
+    dst: Option<&mut [u8]>,
+    max: usize,
+) -> Option<(usize, usize, usize)> {
+    let m = c.queue.get(&key)?;
+    if from > 0 && m.is_held() {
+        return None;
+    }
+    let len = m.data.len();
+    let k = len.saturating_sub(from).min(max);
+    let mut copied = 0;
+    if let Some(dst) = dst {
+        let k = k.min(dst.len());
+        if let (Some(b), Some(d)) = (dst.get_mut(..k), m.data.get(from..from.saturating_add(k))) {
+            b.copy_from_slice(d);
+            copied = k;
+        }
+    }
+    Some((len, m.handles.len(), copied))
+}
+
+/// A channel peek's take of the end's lock for the front message (a frame of its own: KT13): its key, whole length and handle count, and its first bytes copied into `buf`
+/// (the count is the last of the four).
+#[inline(never)]
+fn channel_peek_first(
+    v: &mut View<'_, KObj>,
+    me: ObjId,
+    max_bytes: usize,
+    buf: &mut [u8],
+) -> Result<(u64, usize, usize, usize), HotError> {
+    let shared = v.shared();
+    crate::object::with_obj_in(v.cells(), me, |o| {
+        let KObj::Channel(c) = o else {
+            return Err(HotError::Status(Status::WrongType));
+        };
+        let src = hot::read_pick(
+            c,
+            None,
+            (usize::MAX, usize::MAX),
+            (usize::MAX, &|| shared.lent_wanted(me)),
+        )?;
+        let Src::Queue(key) = src else {
+            return Err(Status::BadState.into());
+        };
+        let (len, nh, k) = peek_message(c, key, 0, Some(buf), max_bytes).ok_or(Status::BadState)?;
+        Ok((key, len, nh, k))
+    })
+    .ok_or(Status::BadHandle)?
+}
+
+/// A later slice of a channel peek (a frame of its own: KT13): `dst` filled from byte `done` of the message `key` of length `len`; `None` when the message was taken or is held now.
+#[inline(never)]
+fn channel_peek_again(
+    cells: &dyn SlotCells<KObj>,
+    me: ObjId,
+    (key, len, done): (u64, usize, usize),
+    dst: Option<&mut [u8]>,
+) -> Option<usize> {
+    let dst = dst?;
+    crate::object::with_obj_in(cells, me, |o| {
+        let KObj::Channel(c) = o else { return None };
+        let n = dst.len();
+        let (l, _, k) = peek_message(c, key, done, Some(dst), usize::MAX)?;
+        (l == len && k == n).then_some(n)
+    })
+    .flatten()
+}
+
+/// `channel_peek_copy_in` on the registry's own view.
+pub fn channel_peek_copy(
+    reg: &mut Kobjs,
+    table: &dyn Lookup,
+    ch: Handle,
+    max_bytes: usize,
+    buf: &mut [u8],
+    copy: &mut PeekSink<'_>,
+) -> Result<(usize, usize), Status> {
+    channel_peek_copy_in(&mut reg.view(), table, ch, max_bytes, buf, copy).map_err(HotError::own)
+}
+
+/// The SOCKET topic of `object_get_info` (IPK3): the end `id` and its peer, read in **one take of the pair's locks**, so the figures are of one moment (`written -
+/// read` is `queued`, and the peer's room is what a write would find). A peer that is gone (or went between the first look and the take) reads as 0s. `None`: `id`
+/// is not a live socket end.
+pub fn socket_info(reg: &Registry<KObj>, id: ObjId) -> Option<abi::info::SocketInfo> {
+    let peer = reg.with_obj(id, |o| match o {
+        KObj::Socket(s) => Some(s.peer),
+        _ => None,
+    })??;
+    let read = |me: &SocketEnd, other: Option<&SocketEnd>| {
+        let mut rec = abi::info::SocketInfo {
+            queued: me.buf.unread() as u64,
+            capacity: me.buf.capacity() as u64,
+            shutdown: if me.shut {
+                abi::info::socket_shutdown::WRITE
+            } else {
+                0
+            },
+            written: me.buf.written(),
+            read: me.buf.taken(),
+            ..abi::info::SocketInfo::default()
+        };
+        if me.peer_closed {
+            // (a peer that is gone writes no more either)
+            rec.shutdown |= abi::info::socket_shutdown::READ;
+        }
+        if let Some(p) = other {
+            rec.peer_room = p.buf.room() as u64;
+            if p.shut {
+                rec.shutdown |= abi::info::socket_shutdown::READ;
+            }
+            rec.peer_written = p.buf.written();
+            rec.peer_read = p.buf.taken();
+        }
+        rec
+    };
+    let Some(peer) = peer else {
+        return reg.with_obj(id, |o| match o {
+            KObj::Socket(s) => Some(read(s, None)),
+            _ => None,
+        })?;
+    };
+    reg.with_pair(id, peer, |a, b| match (a, b) {
+        (Some(KObj::Socket(me)), other) => {
+            // (a peer that is another end by now, or none: its figures are not this pair's)
+            let other = match other {
+                Some(KObj::Socket(p)) if me.peer == Some(peer) => Some(&*p),
+                _ => None,
+            };
+            Some(read(me, other))
+        }
+        _ => None,
+    })
 }
 
 /// `channel_set_capacity(channel, bytes)` (KLIM6, OD407 (6)): the capacity of this end's inbound queue, in the cost bytes a queued message is charged
@@ -5142,17 +6435,55 @@ pub fn port_create_limit_in(
         .expect("room was checked"))
 }
 
-/// Drop the bindings whose object has been destroyed (the spec says they disappear at once, so every operation that looks at the binding set prunes first).
-/// Each dead binding is on the port's dead chain already (`settle`'s cascade put it there when its object was destroyed); this takes the chain: one unit of work per
-/// dead binding, and none when nothing died. Allocation-free, so a pruning cannot fail for lack of memory (KT9).
+/// Drop the bindings whose object has been destroyed: at most `RELEASE_UNITS` of them (IPK4: the work of one call is bounded, as a channel's queue is freed in slices;
+/// the dead chain of a port is as long as the port's bindings, up to `MAX_BINDINGS_PER_OBJECT`). A dead binding is **invisible** from the moment its object is
+/// destroyed (it is never ready, never reported, and its key is looked past: `prune_key`), so the spec's "they disappear at once" holds with the rest on the chain; what a
+/// pruning gives back is its slot and its charge. Every call that looks at the binding set prunes a slice first, so the chain is paid by the calls that use the port;
+/// a call refused for room it is owed prunes one more slice and asks again (once): a slice's credit is far more than one packet's or binding's cost. Each dead binding is on the port's dead chain already (`settle`'s cascade put it there
+/// when its object was destroyed); this takes the chain: one unit of work per dead binding, and none when nothing died. Allocation-free, so a pruning cannot fail for lack of
+/// memory (KT9).
 ///
 /// ORG2, P2e: two calls may prune one port at once, so each takes **the head off the chain** in its own take of `PORTQ` (the binding is then this pruner's
 /// alone: it is on no chain another can find), and ends it in a take of its object's lock with `PORTQ` under it (`Registry::with_bound_pair`) that looks
 /// again at the slot (its generation, that it is still the dead binding of that object): an `unbind` that freed it meanwhile, or a bind that took the slot
 /// after that, leaves nothing for this pruner to do, and it is not counted.
 pub fn prune_port(v: &mut View<'_, KObj>, jobs: &mut dyn JobsAt, port_obj: ObjId) {
+    prune_port_steps(v, jobs, port_obj, crate::object::RELEASE_UNITS);
+}
+
+/// The binding of `key`, if it is dead and not yet pruned: ended now (the bind of a key whose binding died; the chain's order is not the key's).
+fn prune_key(v: &mut View<'_, KObj>, jobs: &mut dyn JobsAt, port_obj: ObjId, key: u64) {
+    let found = with_port_v(v, port_obj, |p| {
+        let slot = p.find_key(key)?;
+        let b = p.binding(slot).filter(|b| b.dead)?;
+        let (gen, obj) = (p.slot_gen(slot)?, b.obj);
+        p.dead_unlink(slot);
+        Some((slot, gen, obj))
+    })
+    .flatten();
+    let Some((slot, gen, obj)) = found else {
+        return;
+    };
+    let ended = remove_binding(v, port_obj, slot, obj, |p| {
+        p.slot_gen(slot) == Some(gen) && p.binding(slot).is_some_and(|b| b.dead && b.obj == obj)
+    });
+    if ended {
+        v.shared().port_units_add(1);
+        credit_bytes_v(v, jobs, port_obj, BINDING_COST);
+    }
+}
+
+/// `prune_port`'s loop, `max` dead bindings at most: whether the chain still holds any.
+fn prune_port_steps(
+    v: &mut View<'_, KObj>,
+    jobs: &mut dyn JobsAt,
+    port_obj: ObjId,
+    max: usize,
+) -> bool {
     let mut removed = 0usize;
-    loop {
+    let mut looked = 0usize;
+    while looked < max {
+        looked = looked.saturating_add(1);
         let step = with_port_v(v, port_obj, |p| {
             let slot = p.dead;
             if slot == NIL {
@@ -5164,7 +6495,12 @@ pub fn prune_port(v: &mut View<'_, KObj>, jobs: &mut dyn JobsAt, port_obj: ObjId
                 .binding(slot)
                 .zip(p.slot_gen(slot))
                 .map(|(b, gen)| (slot, gen, b.obj));
-            p.dead_unlink(slot);
+            if found.is_none() || !p.slots.get(slot as usize).is_some_and(|s| s.dchained) {
+                // (a head that is no binding, or not chained: it is dropped, so the chain behind it is paid and the audit names the defect)
+                p.dead = p.slots.get(slot as usize).map_or(NIL, |s| s.link);
+            } else {
+                p.dead_unlink(slot);
+            }
             Some(found)
         })
         .flatten();
@@ -5187,8 +6523,8 @@ pub fn prune_port(v: &mut View<'_, KObj>, jobs: &mut dyn JobsAt, port_obj: ObjId
         }
     }
     v.shared().port_units_add(removed as u64);
-    v.shared().meter_sub(removed.saturating_mul(BINDING_COST));
     credit_bytes_v(v, jobs, port_obj, removed.saturating_mul(BINDING_COST));
+    with_port_v(v, port_obj, |p| p.dead != NIL).unwrap_or(false)
 }
 
 /// `f` on the port `id` under its second lock, over a view (`None`: not a live port).
@@ -5286,16 +6622,19 @@ pub fn port_bind_core(
     let port_obj = route.to();
     let obj = route.from();
     prune_port(v, jobs, port_obj);
-    // (the system's budget is taken atomically first and given back on every refusal after: OSP4 re-review finding 3)
-    let over = !v.shared().meter_try_add(BINDING_COST);
-    let r = port_bind_made(v, jobs, (port_obj, obj, via), mask, key, flags, over);
-    if r.is_err() && !over {
-        v.shared().meter_sub(BINDING_COST);
+    // (a binding of this key that is dead and not yet pruned (the pruning is sliced) is ended first: it is not seen, so its key is free)
+    prune_key(v, jobs, port_obj, key);
+    let r = port_bind_made(v, jobs, (port_obj, obj, via), mask, key, flags);
+    if r == Err(Status::Quota) {
+        // (refused for the job's limit, or the port's bindings: a slice of what the dead bindings left on the chain is paid, and the bind is made again, once)
+        prune_port(v, jobs, port_obj);
+        prune_key(v, jobs, port_obj, key);
+        return port_bind_made(v, jobs, (port_obj, obj, via), mask, key, flags);
     }
     r
 }
 
-/// `bind_add` once the system's budget is taken (`over`: it was not): the binding made, or the refusal (a frame of its own: KT13).
+/// `bind_add` once the port is pruned: the binding made, or the refusal (a frame of its own: KT13).
 #[allow(clippy::too_many_arguments)] // (the binding's fields, as the call gave them)
 fn port_bind_made(
     reg: &mut View<'_, KObj>,
@@ -5304,13 +6643,11 @@ fn port_bind_made(
     mask: u32,
     key: u64,
     flags: u64,
-    over: bool,
 ) -> Result<(), Status> {
-    // (ORG2, P2b: room in the object's list of bindings for this binder alone, a unit it uses at the join or gives back on a refusal)
-    reg.shared()
-        .bound_reserve(obj)
-        .map_err(|_| Status::NoMemory)?;
-    // (P2a: the key, the system's budget and the room are looked at in the take that charges and makes the binding, below: a bind of the same key, or one
+    // (ORG2, P2b: room in the object's list of bindings for this binder alone, a unit it uses at the join or gives back on a refusal; IPK4: QUOTA at
+    // `MAX_BINDINGS_PER_OBJECT`, counting the binders in flight)
+    reg.shared().bound_reserve(obj)?;
+    // (P2a: the key and the room are looked at in the take that charges and makes the binding, below: a bind of the same key, or one
     // that takes the room, cannot come between the look and the make. The negative control `fault-bind-check-apart` looks in a take of its own first)
     if cfg!(feature = "fault-bind-check-apart") {
         let r = with_port_v(reg, port_obj, |p| {
@@ -5340,28 +6677,10 @@ fn port_bind_made(
     let slot = reg
         .with_port_settled(port_obj, |q| {
             let p = q.port.as_mut()?;
-            if !cfg!(feature = "fault-bind-check-apart") {
-                if p.find_key(key).is_some() {
-                    return Some(Err(Status::InvalidArgs));
-                }
-                // (KW1, AC7: a binding costs the system-wide queued-data backstop too, as a queued message does, so a port's list, which `port_wait_many`,
-                // `object_signals` and the commit of a bound object walk, is bounded by a figure the kernel fixes even for a job with no queued-data limit)
-                if over {
-                    return Some(Err(Status::NoMemory));
-                }
-                if p.room(true).is_err() {
-                    return Some(Err(Status::NoMemory));
-                }
-            } else if over {
-                return Some(Err(Status::NoMemory));
+            if let Err(e) = p.bind_admit(key, job, jobs) {
+                return Some(Err(e));
             }
-            // a binding costs queued-data budget of the port's job, like a queued message would
-            if let Some(j) = job {
-                if let Err(e) = jobs.at(|jl| jl.charge(j, Resource::IpcBytes, BINDING_COST as u64))
-                {
-                    return Some(Err(e.status()));
-                }
-            }
+            p.keys_paid = true;
             let slot = p.take_slot(Item::Binding(Binding {
                 via,
                 obj,
@@ -5469,7 +6788,6 @@ fn end_object_bindings(
                     .is_some_and(|b| b.obj == obj && b.via == via)
         });
         if ended {
-            reg.shared().meter_sub(BINDING_COST);
             credit_bytes_v(reg, jobs, port, BINDING_COST);
             reg.settle_port(port);
         }
@@ -5479,7 +6797,7 @@ fn end_object_bindings(
 /// Binding `slot` of `port`, which names `obj`, is ended **if `still` says it is the binding the caller read** (checked under the port's lock: its slot's
 /// generation, its key or its object): out of the ready list and the dead chain, its slot freed and its index entry gone, and its entry out of `obj`'s list
 /// and its count of watchers, all in one take of `obj`'s lock with the port's second lock under it ([`Registry::with_bound_pair`], ORG2 P2c). Whether it
-/// was ended (the caller settles the meter and the charge only then). A call that read the binding in an earlier take and finds it ended or its slot taken
+/// was ended (the caller settles the charge only then). A call that read the binding in an earlier take and finds it ended or its slot taken
 /// by another binding meanwhile ends nothing.
 ///
 /// One take, because a hot cascade of `obj` tells exactly the slots its list names and runs under `obj`'s lock: with the list and the slot let go of
@@ -5564,7 +6882,6 @@ pub fn port_unbind_core(
                     .is_some_and(|b| b.key == key && b.obj == gone_obj)
         });
         if ended {
-            v.shared().meter_sub(BINDING_COST);
             credit_bytes_v(v, jobs, port_obj, BINDING_COST);
             v.settle_port(port_obj);
             return Ok(());
@@ -5660,9 +6977,8 @@ pub fn port_poll_with<C: ?Sized>(
 }
 
 /// `port_queue(port, key, payload)` (OF3): post a user packet at the tail of the port's ready list. Rights: WRITE on the port. The packet is made, and charged
-/// (`PACKET_COST`) to the port's job and the system-wide queued-data budget, here and not when a thread waits, so waiting never allocates; it is freed, and
-/// credited, when a poll takes it or the port is destroyed. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; NO_MEMORY (the system-wide budget or
-/// the slot); QUOTA (the port's job is at its queued-data limit). Nothing changes on an error. The port is touched, so its waiters look again.
+/// (`PACKET_COST`) to the port's job, here and not when a thread waits, so waiting never allocates; it is freed, and
+/// credited, when a poll takes it or the port is destroyed. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; NO_MEMORY (the slot); QUOTA (the port's job is at its queued-data limit). Nothing changes on an error. The port is touched, so its waiters look again.
 pub fn port_queue_in(
     reg: &mut Kobjs,
     table: &dyn Lookup,
@@ -5674,13 +6990,11 @@ pub fn port_queue_in(
     let port_obj = port_of(reg, table, port, Rights::WRITE)?;
     // (the bindings of dead objects are credited first, as every call that charges the port does: a post is not refused for room that is owed back)
     prune_port(&mut reg.view(), jobs, port_obj);
-    // (the system's budget is taken atomically first and given back on every refusal after: OSP4 re-review finding 3)
-    if !reg.meter_try_add(PACKET_COST) {
-        return Err(Status::NoMemory);
-    }
     let r = port_queue_made(reg, jobs, port_obj, key, payload);
-    if r.is_err() {
-        reg.meter_sub(PACKET_COST);
+    if r == Err(Status::Quota) {
+        // (refused for the job's limit: a slice of what the dead bindings left on the chain is paid, and the post is made again, once)
+        prune_port(&mut reg.view(), jobs, port_obj);
+        return port_queue_made(reg, jobs, port_obj, key, payload);
     }
     r
 }
@@ -5718,7 +7032,7 @@ pub(crate) fn port_queue_in_view(
     .ok_or(Status::BadHandle)?
 }
 
-/// `port_queue`'s packet once the system's budget is taken (a frame of its own: KT13).
+/// `port_queue`'s packet once the port is pruned (a frame of its own: KT13).
 fn port_queue_made(
     reg: &mut Kobjs,
     jobs: &mut dyn JobsAt,
@@ -8323,7 +9637,7 @@ pub fn socket_write(
     h: Handle,
     data: &[u8],
 ) -> Result<usize, Status> {
-    socket_write_in(reg, table, h, data, &mut Jobs::new())
+    socket_write_in(reg, table, h, data, 0, &mut Jobs::new())
 }
 #[cfg(feature = "std-cells")]
 pub fn socket_read(

@@ -269,6 +269,51 @@ pub fn copy_from_user<M: PhysMem>(
     )
 }
 
+/// `copy_from_user` appended to `out`, which has room for `len` more bytes already (a socket page's block, IPK2: the copy allocates nothing, so a write to an
+/// empty socket still goes through when the heap is out). The same errors; `out` is unchanged on one.
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: check_range proved va + len does not overflow and stays below the user limit; done < len bounds every slice and sum
+pub fn copy_from_user_append_in<M: PhysMem>(
+    aspace: &mut dyn SpaceAt,
+    mem: &mut dyn crate::vmofam::MemAccess<M>,
+    va: u64,
+    len: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), Status> {
+    mem.end();
+    let r = (|| {
+        if len == 0 {
+            return Ok(());
+        }
+        check_range(va, len)?;
+        // (a no-op when the room is there, as the caller made it)
+        out.try_reserve(len).map_err(|_| Status::NoMemory)?;
+        let start = out.len();
+        // (the space taken once, as `copy_from_user_in` takes it: a second take after a page's fault-in held a ledger section would be out of order)
+        let space = aspace.space();
+        out.resize(start + len, 0);
+        let mut done = 0;
+        while done < len {
+            let at = va + done as u64;
+            let n = ((PAGE_SIZE - (at & (PAGE_SIZE - 1))) as usize).min(len - done);
+            match resolve(space, mem, at, Access::Read) {
+                Ok(pa) => mem
+                    .mm()
+                    .mem
+                    .read_bytes(pa, &mut out[start + done..start + done + n]),
+                Err(e) => {
+                    out.truncate(start);
+                    return Err(e);
+                }
+            }
+            done += n;
+        }
+        Ok(())
+    })();
+    mem.end();
+    aspace.let_go();
+    r
+}
+
 /// `copy_from_user`, each page faulted in under the family of its region's VMO (T305 B).
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: check_range proved va + len does not overflow and stays below the user limit; done < len bounds every slice and sum
 fn copy_from_user_in_sec<M: PhysMem>(

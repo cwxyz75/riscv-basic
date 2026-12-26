@@ -498,12 +498,20 @@ os-models-objects-ttab:
 	# wakes nobody, a hold node's edge ended and made again with no new generation)
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test hold_loom --test hold_prio_loom --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-hold-release-wakes-nobody was not caught by hold_loom' cargo test -p kcore --release --features fault-hold-release-wakes-nobody --test hold_loom --target-dir target/neg-loom
+	# (IPK2: two ATOMIC writers and a reader around a refusal, and its control: a read that clears `need`)
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test socket_need_loom --target-dir target/loom
+	# (IPK3: a peek racing a read: bytes of the stream, and the read never starts again because of it)
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test socket_peek_loom --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-socket-need-cleared-on-read was not caught by socket_need_loom' cargo test -p kcore --release --features fault-socket-need-cleared-on-read --test socket_need_loom --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-hold-node-stale-retarget was not caught by hold_prio_loom' cargo test -p kcore --release --features fault-hold-node-stale-retarget --test hold_prio_loom --target-dir target/neg-loom
 	RUSTFLAGS="--cfg shuttle" cargo test -p klock --release --test holdtab_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-holdtab-free-early was not caught by holdtab_concurrency (shuttle)' cargo test -p klock --release --features fault-holdtab-free-early --test holdtab_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-holdtab-reuse-same-generation was not caught by holdtab_concurrency (shuttle)' cargo test -p klock --release --features fault-holdtab-reuse-same-generation --test holdtab_concurrency --target-dir target/neg-shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test hold_loom --test hold_prio_loom --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-hold-release-wakes-nobody was not caught by hold_loom (shuttle)' cargo test -p kcore --release --features fault-hold-release-wakes-nobody --test hold_loom --target-dir target/neg-shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test socket_need_loom --target-dir target/shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test socket_peek_loom --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-socket-need-cleared-on-read was not caught by socket_need_loom (shuttle)' cargo test -p kcore --release --features fault-socket-need-cleared-on-read --test socket_need_loom --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-hold-node-stale-retarget was not caught by hold_prio_loom (shuttle)' cargo test -p kcore --release --features fault-hold-node-stale-retarget --test hold_prio_loom --target-dir target/neg-shuttle
 	# OSP5: creation and the last close with no OBJ0 on several harts (makers and a looker; a hot creation's payer against the close of its job's last handle and a
 	# job_create; lock-free admission beside the full path's admission, creation and promise; a hot creation racing a sweep's start), and its two negative controls
@@ -527,6 +535,9 @@ os-models-objects-sweep:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test sweep_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-shade-no-grey was not caught by sweep_concurrency (shuttle)' cargo test -p kcore --release --features fault-shade-no-grey --test sweep_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-born-white was not caught by sweep_concurrency (shuttle)' cargo test -p kcore --release --features fault-born-white --test sweep_concurrency --target-dir target/neg-shuttle
+# IPK4: the marker follows a queue in slices (a cursor by message serial) while a hot read takes messages out behind and ahead of it and a hot write puts one on; its control is the in-flight barrier's
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test slice_concurrency --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-copy-no-barrier was not caught by slice_concurrency (shuttle)' cargo test -p kcore --release --features fault-copy-no-barrier --test slice_concurrency --target-dir target/neg-shuttle
 	@scripts/neg_control.sh 'fault-uncounted-holder was not caught by inflight_oracle' cargo test -p kcore --features fault-uncounted-holder --test inflight_oracle --target-dir target/neg-collect
 	@scripts/neg_control.sh 'fault-born-white was not caught by sweep_slices' cargo test -p kcore --features fault-born-white --test sweep_slices --target-dir target/neg-bw
 	@scripts/neg_control.sh 'fault-insert-no-shade was not caught by sweep_slices' cargo test -p kcore --features fault-insert-no-shade --test sweep_slices --target-dir target/neg-noshade
@@ -777,6 +788,9 @@ os-models-shuttle-runs-hot:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-bind-told-apart was not caught by hot_concurrency control_bind_told_apart_peer_close' cargo test -p kcore --release --features fault-bind-told-apart --test hot_concurrency --target-dir target/neg-shuttle -- --exact control_bind_told_apart_peer_close
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-rearm-told-apart was not caught by hot_concurrency control_rearm_told_apart_armed' cargo test -p kcore --release --features fault-rearm-told-apart --test hot_concurrency --target-dir target/neg-shuttle -- --exact control_rearm_told_apart_armed
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-rearm-told-apart was not caught by hot_concurrency control_rearm_told_apart_disarmed' cargo test -p kcore --release --features fault-rearm-told-apart --test hot_concurrency --target-dir target/neg-shuttle -- --exact control_rearm_told_apart_disarmed
+	# (IPK1: `object_signal_peer` writes the peer's bits in a take that settles nothing: the bit is not in the word when the call returns)
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-signal-peer-unsettled was not caught by hot_concurrency control_signal_peer_unsettled_level' cargo test -p kcore --release --features fault-signal-peer-unsettled --test hot_concurrency --target-dir target/neg-shuttle -- --exact control_signal_peer_unsettled_level
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-signal-peer-unsettled was not caught by hot_concurrency control_signal_peer_unsettled_edge' cargo test -p kcore --release --features fault-signal-peer-unsettled --test hot_concurrency --target-dir target/neg-shuttle -- --exact control_signal_peer_unsettled_edge
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-unbind-frees-first was not caught by hot_concurrency control_unbind_frees_first' cargo test -p kcore --release --features fault-unbind-frees-first --test hot_concurrency --target-dir target/neg-shuttle -- --exact control_unbind_frees_first
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-putback-told-apart was not caught by hot_concurrency control_putback_told_apart' cargo test -p kcore --release --features fault-putback-told-apart --test hot_concurrency --target-dir target/neg-shuttle -- --exact control_putback_told_apart
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-putback-per-entry was not caught by hot_concurrency control_putback_per_entry' cargo test -p kcore --release --features fault-putback-per-entry --test hot_concurrency --target-dir target/neg-shuttle -- --exact control_putback_per_entry
@@ -798,7 +812,7 @@ os-models-shuttle-runs-hot:
 # minutes). Every file in ksys/tests/ and iommucore/tests/ is in exactly one MIRI_KSYS_n or MIRI_IOMMU_n (`make docs-check`
 # refuses a file in none or in two).
 MIRI_KSYS_1 := code_policy grant_calls trap_calls iodomain_calls create_calls exception_calls job_calls job_walk_cost family_walk_cost pager_calls pager_events swap_flush place_anywhere narrow_calls rights_table fence_lend spaceop_lend stale_ends tag_reuse
-MIRI_KSYS_2 := hold_node_balance fuzz proc_calls read_commit ipc_calls spawn_calls start_calls vmo_calls wait_calls allocfail aread_calls aread_model
+MIRI_KSYS_2 := hold_node_balance fuzz proc_calls read_commit ipc_calls socket_vec spawn_calls start_calls vmo_calls wait_calls allocfail aread_calls aread_model
 MIRI_KSYS_3 := iodomain_free_slices collector_model thread_set_model shootdown_model io_frames record_bytes family_calls reclaim_calls nonpaged_calls info_calls proc_table rounds aread_steps aread_concurrency
 MIRI_IOMMU_3 := msi_model vectors accessors sim_bringup store_order
 MIRI_IOMMU_4 := iopt_model queues ddt_model

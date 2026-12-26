@@ -199,9 +199,29 @@ pub trait Object: Send + 'static {
     fn held_count(&self) -> usize {
         0
     }
+    /// How many references [`Object::held_slice`] from `from` gives at most: what a reader reserves room for before it takes the object's lock, so that nothing is
+    /// allocated under it (the first slice of a channel also gives the replies staged in its call records, all of them; a later slice at most a slice's worth).
+    fn held_slice_count(&self, from: Option<u64>) -> usize {
+        if from.is_none() {
+            self.held_count()
+        } else {
+            0
+        }
+    }
+    /// `held`, in a slice (IPK4): the collector and the sweep read a queue a few messages a unit, never the whole of it under one lock. `from` is where the last slice
+    /// stopped (`None`: the first slice), the references of at most [`HELD_SLICE_MSGS`] messages (and about [`HELD_SLICE_REFS`] references) are given to `out`, and
+    /// the answer is `(messages looked at, where the next slice resumes)`, `None` when the object has no more. A channel's slice goes through the messages that carry
+    /// handles only, by serial; a message that came into the queue after the pass began is shaded at its send, and one taken out at its read, so what a slice does not
+    /// see is not lost (INVARIANTS SW1, IF1). The default is `held` whole (an object that has no queue).
+    fn held_slice(&self, from: Option<u64>, out: &mut dyn FnMut(ObjId)) -> (usize, Option<u64>) {
+        if from.is_none() {
+            self.held(out);
+        }
+        (0, None)
+    }
     /// Take up to `out.len()` of the references this object holds out of its body (ORG1: a destroyed object's, paid a few at a time by its destroyer's dying list,
     /// [`crate::dying::Dying`]): each is written to `out`, and no longer held by the body (`held`, `held_count` do not show it). Returns how many; 0 when the body
-    /// holds none. Never changes what `meter`, `charged_bytes` and `record_bytes` say: the destruction counted those when it began.
+    /// holds none. Never changes what `charged_bytes` and `record_bytes` say: the destruction counted those when it began.
     fn take_held(&mut self, _out: &mut [ObjId]) -> usize {
         0
     }
@@ -211,7 +231,7 @@ pub trait Object: Send + 'static {
         0
     }
     /// Free up to `max` of the units `shell_units` counts, from the destroyed body (no lock the body's slot's, no allocation); true while any remain. Never
-    /// changes what `meter`, `charged_bytes` and `record_bytes` say.
+    /// changes what `charged_bytes` and `record_bytes` say.
     fn shed(&mut self, _max: usize) -> bool {
         false
     }
@@ -277,10 +297,21 @@ pub trait Object: Send + 'static {
     }
     /// `for_each_watched` of what `Q` keeps.
     fn q_for_each_watched(_q: &Self::Q, _f: &mut dyn FnMut(ObjId, u32)) {}
-    /// `meter` and `charged_bytes` of what `Q` keeps.
-    fn q_meter(_q: &Self::Q) -> usize {
+    /// How many slots of work what `Q` keeps holds to free (a port's slab): a destruction that finds more than it frees inline keeps the body for the dying list's slices
+    /// (`adopt_q`, `take_watched`, IPK4).
+    fn q_units(_q: &Self::Q) -> usize {
         0
     }
+    /// A destroyed body takes over what a big `Q` still holds (a port's slots), to free it in slices: true when it did, and `q` holds it no more. `id` is the object's own.
+    fn adopt_q(&mut self, _id: ObjId, _q: &mut Self::Q) -> bool {
+        false
+    }
+    /// Free up to `out.len()` slots of what `adopt_q` took, and say which bound objects those slots watched: `(object, this body's id, the slot)` in `out`. `(slots
+    /// freed, entries written)`; `(0, 0)` when nothing is left. The caller removes the entries from the objects' lists (`bound_remove_in`) with no lock held.
+    fn take_watched(&mut self, _out: &mut [(ObjId, ObjId, u32)]) -> (usize, usize) {
+        (0, 0)
+    }
+    /// `charged_bytes` of what `Q` keeps.
     fn q_charged(_q: &Self::Q) -> usize {
         0
     }
@@ -293,13 +324,8 @@ pub trait Object: Send + 'static {
     fn needs_cleanup(&self) -> bool {
         false
     }
-    /// Bytes of kernel memory this object holds on behalf of its user (queued data), counted
-    /// in the registry's `meter` so a global budget can be enforced.
-    fn meter(&self) -> usize {
-        0
-    }
-    /// The part of `meter()` that is charged to the object's job (queued data; not, for example,
-    /// a port's bindings, which are bounded by the object quota and counted globally only).
+    /// The bytes of kernel memory this object holds on behalf of its user (queued data), charged to the object's job as `IpcBytes` (what each record really
+    /// takes of the heap, IPK4: there is no system-wide count of them) and credited with the object.
     fn charged_bytes(&self) -> usize {
         0
     }
@@ -695,17 +721,30 @@ impl<T: Object> Shared<T> {
     /// object's count of reserved units goes up by one and the list has room for that many inserts, so two binders at once each hold a unit and neither
     /// insert finds the other's room taken. The unit is consumed by the join (`ObjsCx::bound_add`) or given back ([`Registry::bound_unreserve`]). A cascade
     /// walks the list under the object's lock and needs no room of its own (OSP4 part 3). Not live: nothing reserved, `Ok`.
-    pub fn bound_reserve(&self, obj: ObjId) -> Result<(), crate::fmap::NoMem> {
+    ///
+    /// **IPK4 (OD406 (3)):** at most [`abi::limits::MAX_BINDINGS_PER_OBJECT`] bindings of the object, those joined and those reserved (QUOTA past it): the bound on the work
+    /// of one wake of the object, which tells every binding in one hold.
+    pub fn bound_reserve(&self, obj: ObjId) -> Result<(), abi::status::Status> {
+        use abi::status::Status;
         with_slot_in(&*self.cells, obj, |s| {
             if s.binds.is_none() {
                 s.binds = Some(
                     crate::fbox::FBox::try_new(crate::fmap::FMap::new())
-                        .map_err(|_| crate::fmap::NoMem)?,
+                        .map_err(|_| Status::NoMemory)?,
                 );
             }
             let want = s.bind_reserved.saturating_add(1);
-            let b = s.binds.as_mut().ok_or(crate::fmap::NoMem)?;
-            b.reserve(want as usize)?;
+            let b = s.binds.as_mut().ok_or(Status::NoMemory)?;
+            if b.len().saturating_add(want as usize) > abi::limits::MAX_BINDINGS_PER_OBJECT {
+                return Err(Status::Quota);
+            }
+            if b.reserve(want as usize).is_err() {
+                // (a list made by this call and kept by nothing is not left behind: no unreserve follows a refusal here)
+                if s.bind_reserved == 0 && b.is_empty() {
+                    s.binds = None;
+                }
+                return Err(Status::NoMemory);
+            }
             s.bind_reserved = want;
             Ok(())
         })
@@ -715,9 +754,16 @@ impl<T: Object> Shared<T> {
     /// A unit [`Registry::bound_reserve`] made that no join used (the bind was refused, or the port went): given back. A no-op for an object that is gone
     /// (its slot's count starts again when a new object is placed in it).
     pub fn bound_unreserve(&self, obj: ObjId) {
+        let mut gone = None;
         with_slot_in(&*self.cells, obj, |s| {
             s.bind_reserved = s.bind_reserved.saturating_sub(1);
+            // (a list that nothing joined, made by a bind that was refused, is not kept: it is charged with the first binding that joins it; it is freed after
+            // the slot's lock is let go)
+            if s.bind_reserved == 0 && s.binds.as_ref().is_some_and(|b| b.is_empty()) {
+                gone = s.binds.take();
+            }
         });
+        drop(gone);
     }
 
     /// The removal of one binding of `obj` from `port`, in **one take** (ORG2, P2c, P2e): `obj`'s lock, and `port`'s second lock under it (the order: an
@@ -793,7 +839,7 @@ impl<T: Object> Shared<T> {
 
 pub struct Registry<T: Object> {
     pub(crate) cells: alloc::sync::Arc<dyn SlotCells<T>>,
-    /// What a call reaches with no `&mut Registry` (OSP4 phase 2): the cells again, the meter, the garbage events, the sweep's phase and epoch, and (ORG3) the
+    /// What a call reaches with no `&mut Registry` (OSP4 phase 2): the cells again, the garbage events, the sweep's phase and epoch, and (ORG3) the
     /// words of the collector's protocol that calls read ([`crate::collect::Words`]).
     pub(crate) shared: alloc::sync::Arc<Shared<T>>,
     /// The job ledger a destroyed charged object's credit goes to at once (LGS3, OD342: no credit is owed): bound by the kernel when it makes its state,
@@ -841,7 +887,7 @@ pub const GREY: u64 = 1 << 63;
 pub const CAND: u64 = 1 << 62;
 
 /// The part of a registry a call reaches with a shared reference (OSP4 phase 2, SCHED-SMP-SPEC amendment of 2026-12-04 (b)): the cells (each slot under
-/// its own lock), and the counters a hot call moves, as atomics: the IPC meter and its cap (PL8), the garbage-making events (KSC6), the port units (OF3)
+/// its own lock), and the counters a hot call moves, as atomics: the garbage-making events (KSC6), the port units (OF3)
 /// and the sweep's phase and epoch, with the count of grey slots, so the write barrier ([`Shared::shade`]) needs no `&mut Registry`.
 ///
 /// **In-flight handles (SW1).** A handle moved out of a queued message into a table is taken out under the channel's lock and inserted under the reader's
@@ -851,10 +897,6 @@ pub const CAND: u64 = 1 << 62;
 /// section with respect to the start of a pass (today: on the full path; with no `OBJ0`, inside an epoch pin that the pass's start waits out).
 pub struct Shared<T: Object> {
     cells: alloc::sync::Arc<dyn SlotCells<T>>,
-    /// Sum of `meter()` over live objects (kept as data is queued and dequeued, and by destruction).
-    meter: AtomicUsize,
-    /// The most bytes that may be queued in all channels and sockets (PL8).
-    ipc_cap: AtomicUsize,
     /// KSC6: the events that can make garbage, since boot: a reference dropped while its object lives on (a holder going), and a handle moved into a message
     /// (`note_transfer`). Garbage is made only by one of them (the last outside reference to a cycle going or going into a queue), so a pass that began after
     /// the n-th has seen all the garbage the first n made.
@@ -862,6 +904,9 @@ pub struct Shared<T: Object> {
     /// Entries the port notes and the polls looked at, since the registry was made (OF3: the cost of keeping the ready lists, as units the host tests hold to a
     /// bound: a touch costs one unit per binding of the touched object, a poll one per packet taken).
     port_units: AtomicU64,
+    /// The messages the collector's pass and the sweep have looked at, since the registry was made (IPK4: a queue is followed in slices, through the messages that carry
+    /// handles, `Object::held_slice`: a unit the host tests hold to a bound). One add a slice.
+    held_visits: AtomicU64,
     /// Where a sweep is (MM10): `Idle`, marking reachable objects in slices, or freeing the unmarked ones in slices (a `Phase` as `u8`).
     phase: AtomicU8,
     /// The number of the current (or last) sweep: an object whose mark is it (or it with [`GREY`]) is reachable.
@@ -903,7 +948,7 @@ pub struct Shared<T: Object> {
     /// ORG1 (K9): the slices of owed references paid since boot (`Dying::pay` over a non-empty list), a statistic (`debug_stat` 333).
     slices_paid: AtomicU64,
     /// ORG1 (the leak oracle, `debug_stat` 326): the references the destructions begun put on dying lists (`pushed`) and those paid, and the shells begun and
-    /// ended. A shell is a destroyed body that stays in its slot until its references are paid (and its cleanup is handed out): it is out of `live`, the meter and
+    /// ended. A shell is a destroyed body that stays in its slot until its references are paid (and its cleanup is handed out): it is out of `live` and
     /// the ledger, so only these counters see one that was never paid. Relaxed words, one add per destruction (as `live`'s), read as a difference.
     dy: [AtomicU64; 4],
     /// The collector's protocol words (ORG3, K2, K21, K26): the threshold and the asked-for flag a call reads, the pass numbers the room wait reads, the lift's
@@ -1032,10 +1077,9 @@ impl<T: Object> Shared<T> {
     fn new(cells: alloc::sync::Arc<dyn SlotCells<T>>) -> Shared<T> {
         Shared {
             cells,
-            meter: AtomicUsize::new(0),
-            ipc_cap: AtomicUsize::new(abi::limits::MAX_IPC_BYTES),
             events: AtomicU64::new(0),
             port_units: AtomicU64::new(0),
+            held_visits: AtomicU64::new(0),
             phase: AtomicU8::new(Phase::Idle as u8),
             epoch: AtomicU64::new(0),
             greys: AtomicUsize::new(0),
@@ -1088,10 +1132,9 @@ impl<T: Object> Shared<T> {
     fn with_recs(&self, cap: usize) -> Shared<T> {
         Shared {
             cells: self.cells.clone(),
-            meter: AtomicUsize::new(self.meter()),
-            ipc_cap: AtomicUsize::new(self.ipc_cap()),
             events: AtomicU64::new(self.events()),
             port_units: AtomicU64::new(self.port_units()),
+            held_visits: AtomicU64::new(self.held_visits()),
             phase: AtomicU8::new(self.phase.load(SeqCst)),
             epoch: AtomicU64::new(self.epoch()),
             greys: AtomicUsize::new(self.greys()),
@@ -1895,7 +1938,7 @@ impl<T: Object> Shared<T> {
     }
 
     /// The destructions begun and not yet paid, in any call's list: `(references owed, shells outstanding)`. Both are 0 when every list is empty; a shell or a
-    /// reference that no list holds any more (a leak) leaves them above 0 for good, which no other count shows (the shell is out of `live` and the meter).
+    /// reference that no list holds any more (a leak) leaves them above 0 for good, which no other count shows (the shell is out of `live`).
     /// Read without a lock: while destructions run it may be torn by one step, never at rest.
     pub fn dying_owed(&self) -> (u64, u64) {
         let paid = self.dy[1].load(Relaxed);
@@ -1966,62 +2009,6 @@ impl<T: Object> Shared<T> {
         &*self.cells
     }
 
-    /// Bytes currently counted by the meter.
-    pub fn meter(&self) -> usize {
-        self.meter.load(Relaxed)
-    }
-
-    /// The most bytes that may be queued in all channels and sockets together.
-    pub fn ipc_cap(&self) -> usize {
-        self.ipc_cap.load(Relaxed)
-    }
-
-    /// Add `n` bytes to the meter if they fit under the cap (the charge of a write, PL8): false, and nothing changed, when they do not.
-    pub fn meter_try_add(&self, n: usize) -> bool {
-        let cap = self.ipc_cap();
-        let mut m = self.meter.load(Relaxed);
-        loop {
-            let Some(t) = m.checked_add(n).filter(|&t| t <= cap) else {
-                return false;
-            };
-            match self.meter.compare_exchange_weak(m, t, Relaxed, Relaxed) {
-                Ok(_) => return true,
-                Err(now) => m = now,
-            }
-        }
-    }
-
-    /// Add as many of `want` bytes to the meter as fit under the cap, in one atomic step (a socket write takes what room there is, PL8): the bytes
-    /// added, 0 when the meter is at the cap.
-    pub fn meter_take_up_to(&self, want: usize) -> usize {
-        let cap = self.ipc_cap();
-        let mut m = self.meter.load(Relaxed);
-        loop {
-            let n = want.min(cap.saturating_sub(m));
-            if n == 0 {
-                return 0;
-            }
-            match self
-                .meter
-                .compare_exchange_weak(m, m.saturating_add(n), Relaxed, Relaxed)
-            {
-                Ok(_) => return n,
-                Err(now) => m = now,
-            }
-        }
-    }
-
-    /// Take `n` bytes off the meter (never below zero).
-    pub fn meter_sub(&self, n: usize) {
-        let mut m = self.meter.load(Relaxed);
-        while let Err(now) =
-            self.meter
-                .compare_exchange_weak(m, m.saturating_sub(n), Relaxed, Relaxed)
-        {
-            m = now;
-        }
-    }
-
     /// The garbage-making events so far (KSC6).
     pub fn events(&self) -> u64 {
         self.events.load(SeqCst)
@@ -2040,6 +2027,16 @@ impl<T: Object> Shared<T> {
     /// Count `n` port units (OF3).
     pub fn port_units_add(&self, n: u64) {
         self.port_units.fetch_add(n, Relaxed);
+    }
+
+    /// The messages looked at by the collector and the sweep so far (IPK4).
+    pub fn held_visits(&self) -> u64 {
+        self.held_visits.load(Relaxed)
+    }
+
+    /// Count `n` messages looked at by a slice (IPK4).
+    pub fn held_visits_add(&self, n: u64) {
+        self.held_visits.fetch_add(n, Relaxed);
     }
 
     /// The port units' counter (the observers' cascade adds to it with no `T`).
@@ -2231,6 +2228,11 @@ impl<T: Object> Default for Registry<T> {
 
 /// The references one section of a release or of a sweep's freeing slice pays (T206: 256 units at most).
 pub const RELEASE_UNITS: usize = 256;
+/// The messages of a queue one unit of the collector's pass or of the sweep looks at (`Object::held_slice`, IPK4).
+pub const HELD_SLICE_MSGS: usize = 256;
+/// The references one slice gives, about: a slice ends at the message that takes it past this (a message holds at most `MAX_MSG_HANDLES`), so the sweep's buffer of them
+/// is `HELD_SLICE_REFS + MAX_MSG_HANDLES`.
+pub const HELD_SLICE_REFS: usize = 4096;
 
 impl<T: Object> Registry<T> {
     /// A registry over the host tests' store of cells (`StdCells`, feature `std-cells`).
@@ -2252,7 +2254,7 @@ impl<T: Object> Registry<T> {
     }
 
     /// [`Shared::bound_reserve`].
-    pub fn bound_reserve(&self, obj: ObjId) -> Result<(), crate::fmap::NoMem> {
+    pub fn bound_reserve(&self, obj: ObjId) -> Result<(), abi::status::Status> {
         self.shared.bound_reserve(obj)
     }
 
@@ -2330,6 +2332,11 @@ impl<T: Object> Registry<T> {
     /// Work the ports' ready lists have cost (see the field).
     pub fn port_units(&self) -> u64 {
         self.shared.port_units()
+    }
+
+    /// The messages the collector and the sweep have looked at (`Shared::held_visits`).
+    pub fn held_visits(&self) -> u64 {
+        self.shared.held_visits()
     }
 
     /// Count `n` more units of port work (a poll's look at what it takes).
@@ -2592,11 +2599,6 @@ impl<T: Object> Registry<T> {
         self.shared.cap.load(SeqCst)
     }
 
-    /// The most bytes that may be queued in all channels and sockets together.
-    pub fn ipc_cap(&self) -> usize {
-        self.shared.ipc_cap()
-    }
-
     /// Set the object cap to `new` unless that is below the objects live and promised, read in the compare-and-swap loop (P26: a cap lowered under objects that
     /// exist would admit nothing and strand the promises); the cap it replaced, or the one that stands when `new` was refused. The test kernels' row that takes a
     /// creating call to the cap with few objects (`debug_stat` 327).
@@ -2624,25 +2626,10 @@ impl<T: Object> Registry<T> {
 
     /// Set the backstops (PL8, at boot, before objects exist in numbers): the tables grow as objects are made (`reserve_one`), so a large cap
     /// reserves nothing.
-    pub fn set_caps(&self, objects: usize, ipc_bytes: usize) {
+    pub fn set_object_cap(&self, objects: usize) {
         self.shared.cap.store(objects, SeqCst);
-        self.shared.ipc_cap.store(ipc_bytes, Relaxed);
         // (the threshold stays below the cap it was made for: a lowered cap, as a test kernel's row sets, is not one that garbage may fill before the next pass)
         self.shared.clamp_threshold();
-    }
-
-    /// Bytes currently counted by the meter.
-    pub fn meter(&self) -> usize {
-        self.shared.meter()
-    }
-
-    pub fn meter_sub(&self, n: usize) {
-        self.shared.meter_sub(n);
-    }
-
-    /// `Shared::meter_try_add`: `n` bytes on the meter if they fit under the cap, in one atomic step (OSP4 re-review finding 3).
-    pub fn meter_try_add(&self, n: usize) -> bool {
-        self.shared.meter_try_add(n)
     }
 
     /// The number of live objects: the leak counter of the tests.
@@ -2666,6 +2653,15 @@ impl<T: Object> Registry<T> {
             }
         }
         Some(out)
+    }
+
+    /// What every live object holds of its job's queued-data charge, summed by a walk of the live objects (`charged_bytes` of each: a test's and an audit's oracle,
+    /// IPK4: there is no counter of it in the registry, nothing in the kernel reads one).
+    pub fn queued_bytes_scan(&self) -> usize {
+        self.live_ids()
+            .iter()
+            .filter_map(|&id| self.charged_bytes(id))
+            .fold(0usize, usize::saturating_add)
     }
 
     pub fn live(&self) -> usize {
@@ -3027,7 +3023,7 @@ impl LedgerSlot {
     }
 }
 
-/// What a pass or a sweep reaches, with no owner of the registry (ORG3, OD316 exception 2): the registry's shared part (the cells, the meter, the barrier,
+/// What a pass or a sweep reaches, with no owner of the registry (ORG3, OD316 exception 2): the registry's shared part (the cells, the barrier,
 /// the pass words), its timers, and the ledger a destroyed object's credit goes to with the bracket it is made in. All shared references: the collector
 /// runs over these under its own lock, and a host world builds one from its registry ([`Registry::reach`]).
 pub struct Reach<'a, T: Object> {
@@ -3109,7 +3105,7 @@ impl<T: Object> Cx<'_, T> {
 
     /// Doom the in-flight collector's candidate in slot `index` (OSP6, the pass of `epoch`): under its lock, the mark taken from `epoch | CAND` (one
     /// compare-and-swap: a barrier that made it live first keeps it), the object taken out and the slot's generation moved on; then its destruction begins
-    /// as a last reference's does (`Dying::begin`: credit, meter, bindings, the observers and a port's queue), its peer is told, and the references its queue
+    /// as a last reference's does (`Dying::begin`: credit, bindings, the observers and a port's queue), its peer is told, and the references its queue
     /// held are paid by the dying list (ORG1): each leaves the queues and is released, those to fellow candidates too (one that is doomed
     /// after finds the release stale, or is destroyed by it first and then skipped here). `None` when the slot held no candidate (or a dying object's body:
     /// no count).
@@ -3257,7 +3253,7 @@ impl<T: Object> Shared<T> {
         self.ask_and_lift(level == crate::pressure::Level::Critical)
     }
 
-    /// The trigger of a refusal (SFU7, OD306): `vmo_create`, `process_create`, `thread_spawn`, `job_create` and a `channel_write` against the queue meter answer QUOTA or
+    /// The trigger of a refusal (SFU7, OD306): `vmo_create`, `process_create`, `thread_spawn`, `job_create` and a `channel_write` against a job's queue limit answer QUOTA or
     /// NO_MEMORY at once and wait for nothing; called in the section that refused the call, it asks for a pass (if garbage may exist) and asks for the collector to be
     /// lifted, so the caller's retry meets what the pass freed. **Does no sweep work.**
     pub fn on_refusal(&self) -> Ask {
@@ -3643,7 +3639,7 @@ fn hot_ok<T: Object>(o: &T, queues: bool) -> bool {
 ///   word and observers settled (PEER_CLOSED reaches its waiters in that take, as `Registry::peer_gone` does); the survivor watched for this close
 ///   (KSC4) makes it the full path's, so the watch's log entry is made where the log is. Then, as `release_step`: the slot published not live, a port's
 ///   queue taken out, the observers drained and the bindings told (`View::destroyed`), the bindings the object made forgotten by the objects they name,
-///   the port count, the slot retired and the live count lowered (`Shared::release_slot`), the meter lowered, and a timer out of its queue;
+///   the port count, the slot retired and the live count lowered (`Shared::release_slot`), and a timer out of its queue;
 /// * anything else (another kind, queued handles, a close watch): [`HotRelease::Cold`], nothing changed.
 ///
 /// No lock is taken under another but the pair's (ascending) and, under a slot's lock, what the observers' cascade takes (a port's `PORTQ`). Nothing is
@@ -3666,6 +3662,12 @@ pub fn release_hot<T: Object>(
             return FirstTake::Cold;
         };
         if !hot_ok(o, queues) {
+            return FirstTake::Cold;
+        }
+        // (a call on another hart that resolved the handle before this close can still post between this look and the take: the port is then freed inline with at
+        // most that many slots more, bounded by the harts and not by the caller: KW1 holds)
+        // (IPK4: a port with more slots than `INLINE_PORT_SLOTS` is freed in slices by the dying list, the full path's: its slots are not a hot close's work)
+        if o.is_port() && port_is_big::<T>(cells, id) {
             return FirstTake::Cold;
         }
         match o.peer() {
@@ -3692,6 +3694,16 @@ pub fn release_hot<T: Object>(
     };
     destroy_taken(v, id, taken, out);
     HotRelease::Destroyed
+}
+
+/// Does the port `id` (its slot's lock held by the caller; the second lock comes after it) hold more slots than a close frees inline? (A frame of its own: KT13.)
+#[inline(never)]
+fn port_is_big<T: Object>(cells: &dyn SlotCells<T>, id: ObjId) -> bool {
+    let mut big = false;
+    cells.with_qcell(id.index, &mut |c| {
+        big = T::q_units(&c.q) > crate::dying::INLINE_PORT_SLOTS;
+    });
+    big
 }
 
 /// The second take of [`release_hot`] for an end with a peer: the pair's locks, the count and the conditions looked at again (another reference may
@@ -3766,7 +3778,6 @@ fn destroy_taken<T: Object>(
         )
     });
     shared.release_slot(id.index, retire);
-    shared.meter_sub(obj.meter().saturating_add(T::q_meter(&q)));
     obj.for_each_watched(&mut |o, slot| bound_remove_in(cells, o, id, slot));
     // (OF1: a timer leaves its hart's queue with its object, so no expiry names a destroyed object; it is on the monotonic clock, `hot_destroyable`)
     if let (Some(t), Some(qs)) = (obj.timer(), v.timers().queues()) {

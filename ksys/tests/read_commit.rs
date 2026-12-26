@@ -317,6 +317,7 @@ fn a_failed_stream_copy_out_leaves_the_bytes_queued() {
     let d = d.unwrap();
     let held = decommit_and_starve(&mut w, 5, 1);
     assert_eq!(w.copy_out(&d), Err(Status::NoMemory));
+    w.abort(d);
     give_back(&mut w, held);
     let at = BASE + 0x8000;
     let (n, _) = w.ok(nr::SOCKET_READ, [t, at, 6000, 0, 0, 0]);
@@ -326,24 +327,30 @@ fn a_failed_stream_copy_out_leaves_the_bytes_queued() {
 }
 
 #[test]
-fn a_second_stream_reader_between_claim_and_commit_keeps_the_stream_in_order() {
+fn a_second_stream_reader_between_claim_and_commit_is_told_to_wait_and_the_stream_stays_in_order() {
+    // IPK2: a read holds its pages out of the queue while it copies; a second reader meanwhile is SHOULD_WAIT (READABLE is down, so a waiter is not woken for it)
+    // and the commit gives the first reader's pages back as read
     let mut w = world();
     let (s, t) = w.pair(nr::SOCKET_CREATE);
     let data = pattern(8000, 12);
     w.poke(BASE, &data);
     w.ok(nr::SOCKET_WRITE, [s, BASE, 8000, 0, 0, 0]);
-    // A claims the first 4096 bytes; B reads 100 bytes under the lock; A's commit is moved and its next claim starts at byte 100
     let (_, a) = w.call_split(nr::SOCKET_READ, [t, DST, 4096, 0, 0, 0], None, true);
     let a = a.unwrap();
     w.copy_out(&a).unwrap();
     let at = BASE + 0x9000;
-    assert_eq!(w.ok(nr::SOCKET_READ, [t, at, 100, 0, 0, 0]).0, Some(100));
-    assert!(w.commit(a).is_none(), "moved");
+    assert_eq!(
+        w.err(nr::SOCKET_READ, [t, at, 100, 0, 0, 0]),
+        Status::ShouldWait
+    );
+    assert!(
+        w.commit(a).is_some(),
+        "the held pages were the reader's own"
+    );
+    assert_eq!(w.peek(DST, 4096), data[..4096]);
     w.defer_reads = true;
-    assert_eq!(w.ok(nr::SOCKET_READ, [t, DST, 4096, 0, 0, 0]).0, Some(4096));
-    let mut got = w.peek(at, 100);
-    got.extend(w.peek(DST, 4096));
-    assert_eq!(got, data[..4196], "the stream is read once, in order");
+    assert_eq!(w.ok(nr::SOCKET_READ, [t, at, 100, 0, 0, 0]).0, Some(100));
+    assert_eq!(w.peek(at, 100), data[4096..4196]);
     assert_eq!(w.ok(nr::SOCKET_READ, [t, DST, 4096, 0, 0, 0]).0, Some(3804));
     assert_eq!(w.peek(DST, 3804), data[4196..]);
     check(&mut w);

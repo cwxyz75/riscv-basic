@@ -276,7 +276,11 @@ fn a_hot_close_credits_the_job_back_exactly() {
     assert_eq!(usage(&w), before, "everything comes back, with no settle");
     assert_eq!(w.reg.cx().live(), 0);
     assert_eq!(w.reg.reg.timers.live(), 0);
-    assert_eq!(w.reg.cx().meter(), 0, "the queued bytes left the meter");
+    assert_eq!(
+        w.reg.cx().queued_bytes_scan(),
+        0,
+        "the queued bytes left the meter"
+    );
     // a close of a handle that is gone changes nothing
     assert_eq!(
         close_hot(&mut w, a).err(),
@@ -389,9 +393,9 @@ fn a_port_with_bindings_is_destroyed_with_them() {
         "the bindings' and the packet's bytes are credited"
     );
     assert_eq!(usage(&w).0, 2, "the two events are left");
-    assert_eq!(w.reg.cx().meter(), 0);
+    assert_eq!(w.reg.cx().queued_bytes_scan(), 0);
     // the events still signal (no binding is left to tell)
-    event_signal(&mut w.reg.cx(), &w.t, e, 0, 1 << 24).unwrap();
+    object_signal(&mut w.reg.cx(), &w.t, e, 0, 1 << 24).unwrap();
     // the port count of the answers follows (a port made next finds room)
     hot_port(&mut w).unwrap();
     w.reg.cx().obs_audit().unwrap();
@@ -590,7 +594,7 @@ fn refusals_change_nothing() {
     w.t = HandleTable::new(kcore::handle::MAX_SLOTS);
     // the cap is exact (ORG2: no slack, no lists' room to wait for): hot creations stop at the cap and a close makes room again
     let cap = w.reg.cx().live() + 3;
-    w.reg.cx().set_caps(cap, abi::limits::MAX_IPC_BYTES);
+    w.reg.cx().set_object_cap(cap);
     let mut made = Vec::new();
     let refused = loop {
         match hot_event(&mut w) {
@@ -706,4 +710,38 @@ fn an_object_built_from_its_koid_keeps_it_beside_a_lock_free_creation() {
     )
     .unwrap();
     assert_eq!(w.reg.cx().koid(pobj), Some(pid));
+}
+
+/// IPK4 (OD443 (2)): the hot last close frees a small port inline, and leaves a port with more slots than `INLINE_PORT_SLOTS` (128) to the full path, whose dying
+/// list frees it in slices (a close with no preemption point must not free a million packets).
+#[test]
+fn a_big_ports_last_close_is_left_to_the_full_path() {
+    let mut w = world();
+    let small = kcore::ipc::port_create(&mut w.reg.cx(), &mut w.t).unwrap();
+    for k in 0..100u64 {
+        kcore::ipc::port_queue(&mut w.reg.cx(), &w.t, small, k, [0; 32]).unwrap();
+    }
+    let big = kcore::ipc::port_create(&mut w.reg.cx(), &mut w.t).unwrap();
+    for k in 0..300u64 {
+        kcore::ipc::port_queue(&mut w.reg.cx(), &w.t, big, k, [0; 32]).unwrap();
+    }
+    let s0 = w.reg.cx().slices_paid();
+    close_hot(&mut w, small).unwrap();
+    assert_eq!(
+        w.reg.cx().slices_paid(),
+        s0,
+        "a small port is destroyed by the hot close, no slice paid"
+    );
+    close_hot(&mut w, big).unwrap();
+    // (the full path frees the port in steps of at most RELEASE_UNITS: 300 slots take at least one slice)
+    assert!(
+        w.reg.cx().slices_paid() > s0,
+        "a port of 300 slots is left to the full path's slices"
+    );
+    let mut steps = 0;
+    while !w.reg.cx().release_step(kcore::object::RELEASE_UNITS) {
+        steps += 1;
+        assert!(steps < 100);
+    }
+    assert_eq!(w.reg.cx().live(), 0);
 }

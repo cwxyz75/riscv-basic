@@ -1295,7 +1295,7 @@ fn a_reap_after_one_close_looks_at_one_job_however_many_have_channels() {
     }
     let mut w = world_with(3 * N);
     // (the backstops of a small machine hold 16,384 objects and 2 MiB of queued messages: the job table is bounded by RAM, so the test has the room)
-    w.us.shared.reg.set_caps(8 * N, 1 << 30);
+    w.us.shared.reg.set_object_cap(8 * N);
     let mut made: Vec<(JobId, u64)> = Vec::new();
     for _ in 0..N {
         let j = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();

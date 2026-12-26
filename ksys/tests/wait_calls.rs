@@ -124,6 +124,7 @@ fn channel_call_reply_deferred(
     deferred: &mut Option<ksys::Deferred>,
     defer_out: bool,
     take_interrupt: impl Fn() -> bool,
+    ends: bool,
 ) -> ksys::Reply {
     let UserState { shared, sec, .. } = us;
     let ksys::Shared { reg, procs, .. } = &**shared;
@@ -139,7 +140,7 @@ fn channel_call_reply_deferred(
         c,
         deferred,
         defer_out,
-        (&take_interrupt, &take_interrupt),
+        (&take_interrupt, &take_interrupt, move || ends),
     )
 }
 
@@ -152,6 +153,7 @@ fn channel_call_reply(
     me: u64,
     c: &ksys::Call,
     take_interrupt: impl Fn() -> bool,
+    ends: bool,
 ) -> ksys::Reply {
     let UserState { shared, sec, .. } = us;
     let ksys::Shared { reg, procs, .. } = &**shared;
@@ -165,7 +167,7 @@ fn channel_call_reply(
         &mut handles,
         (space, mem),
         c,
-        (&take_interrupt, &take_interrupt),
+        (&take_interrupt, &take_interrupt, move || ends),
     )
 }
 
@@ -475,7 +477,7 @@ fn a_port_poll_finds_a_ready_binding() {
         )
     };
     assert_eq!(poll(&mut w, port), Ok(0));
-    ipc::event_signal(
+    ipc::object_signal(
         &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
         &w.us.shared.procs[&1].handles,
         abi::Handle(e),
@@ -578,7 +580,7 @@ fn a_port_poll_writes_user_packets_by_the_record_size() {
         &mut w.jobs,
     )
     .unwrap();
-    ipc::event_signal(
+    ipc::object_signal(
         &mut kcore::ipc::Kobjs::new(&w.us.shared.reg, &mut w.us.sec),
         &w.us.shared.procs[&1].handles,
         abi::Handle(e),
@@ -1122,6 +1124,11 @@ fn call_record(w: &mut W, ch: u64, nbytes: u32, deadline: u64) -> [u64; 6] {
 
 /// `channel_call`'s reply half in process 1, holding its space (as the kernel does).
 fn call_reply(w: &mut W, call: &ksys::Call, interrupted: bool) -> ksys::Reply {
+    call_reply_ends(w, call, interrupted, false)
+}
+
+/// The same, with the call over by its deadline or its caller's kill (`ends`, IPK5).
+fn call_reply_ends(w: &mut W, call: &ksys::Call, interrupted: bool, ends: bool) -> ksys::Reply {
     let mut own = ksys::Spaces::one(&w.us.shared.procs, 1);
     channel_call_reply(
         &mut w.us,
@@ -1132,6 +1139,7 @@ fn call_reply(w: &mut W, call: &ksys::Call, interrupted: bool) -> ksys::Reply {
         1,
         call,
         || interrupted,
+        ends,
     )
 }
 
@@ -1269,7 +1277,11 @@ fn the_request_half_checks_in_order() {
         "an interrupt ends it before anything is sent: nothing happened (CALL3)"
     );
     let a = call_record(&mut w, client, 8, 0);
-    assert!(send(&mut w, a, true).is_ok(), "a poll is not interrupted");
+    assert_eq!(
+        send(&mut w, a, true),
+        Err(Status::InvalidArgs),
+        "a deadline of 0 is refused (IPK5), before the interrupt is looked at"
+    );
     let a = call_record(&mut w, 0x999, 8, 9);
     assert_eq!(send(&mut w, a, false), Err(Status::BadHandle));
     let e = w.event();
@@ -1302,7 +1314,7 @@ fn the_reply_half_reports_by_what_is_there() {
     // nothing came: TIMED_OUT, or INTERRUPTED when an interrupt ended the wait (the request stays queued)
     assert_eq!(
         call_reply(&mut w, &call, false),
-        Err((Status::TimedOut, None, None))
+        Err((Status::TimedOut, Some(0), None))
     );
     // an interrupt before the server read the request withdraws it: NOT_DELIVERED, the queue is as it was (CALL3)
     assert_eq!(
@@ -1396,7 +1408,7 @@ fn the_reply_half_meeting_no_reply_times_out_and_a_killed_caller_does_not_wait_a
     let r = call_reply(&mut w, &call, false);
     assert_eq!(
         r,
-        Err((Status::TimedOut, None, None)),
+        Err((Status::TimedOut, Some(0), None)),
         "m4: the record holds no reply: TIMED_OUT (the reply half waits again), not SHOULD_WAIT"
     );
     assert!(
@@ -1508,6 +1520,7 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
         &mut deferred,
         true,
         || false,
+        false,
     );
     drop(own);
     assert_eq!(r, Ok((Some(2048), Some(0))));
@@ -1520,7 +1533,7 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
     );
     // (OD161) nothing was taken either: the reply is in the call's record (held by the read) and charged until the caller has copied it out and
     // committed
-    let charged = |w: &W| w.us.shared.reg.shared().meter();
+    let charged = |w: &W| w.us.shared.reg.queued_bytes_scan();
     let held = charged(&w);
     assert!(held >= 2048, "the reply is still charged: {held}");
     {
@@ -1864,4 +1877,37 @@ fn a_withdrawn_call_holds_no_slots_to_release() {
         call.held().is_empty(),
         "a withdrawn call's slots are the table's again: a late release must not free them (a second call may hold the same slot)"
     );
+}
+
+/// IPK5: a call over by its deadline (or a kill) takes its request back when the server has not read it, with a1 = 1; one the server read says a1 = 0; a reply
+/// that is there is taken.
+#[test]
+fn a_call_that_ends_takes_its_unread_request_back_and_says_so() {
+    let mut w = world();
+    let (client, server) = w.channel();
+    let a = call_record(&mut w, client, 8, 9);
+    let call = send(&mut w, a, false).unwrap();
+    assert_eq!(
+        call_reply_ends(&mut w, &call, false, true),
+        Err((Status::TimedOut, Some(1), None)),
+        "unread: taken back"
+    );
+    assert!(call.withdrawn.get());
+    let a = call_record(&mut w, client, 8, 9);
+    let call = send(&mut w, a, false).unwrap();
+    let req = server_reads(&mut w, server);
+    assert_eq!(req.lent.map(|t| t.id), Some(call.id));
+    assert_eq!(
+        call_reply_ends(&mut w, &call, false, true),
+        Err((Status::TimedOut, Some(0), None)),
+        "read: not taken back"
+    );
+    assert!(!call.withdrawn.get() && !call.kept.get());
+    // a reply that is staged wins over the deadline
+    let a = call_record(&mut w, client, 8, 9);
+    let call = send(&mut w, a, false).unwrap();
+    let req = server_reads(&mut w, server);
+    assert_eq!(req.lent.map(|t| t.id), Some(call.id));
+    server_replies(&mut w, server, call.id, b"ok").unwrap();
+    assert!(call_reply_ends(&mut w, &call, false, true).is_ok());
 }

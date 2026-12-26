@@ -1,11 +1,11 @@
 //! The hot calls with no `&mut Registry` (OSP4 part 3; SCHED-SMP-SPEC amendment of 2026-12-04 (b)): `channel_write`, `channel_call`'s request and
-//! its wait, `channel_read` (and by transaction id), the socket calls, `event_signal`, `port_queue`, `port_wait`'s poll and the registration of a
+//! its wait, `channel_read` (and by transaction id), the socket calls, `object_signal`, `port_queue`, `port_wait`'s poll and the registration of a
 //! wait, each over a [`View`]: the slot cells (each slot under its own lock, `OBJ`; a port's queue under `PORTQ`), the registry's shared part, and an
 //! answer of the caller's ([`crate::observe::Answer`], fitted before any lock). The caller holds its handle table (`HT`) and passes the ledger
 //! (`JobsAt`, reached a charge at a time, after `OBJ`; no lock since LGS3).
 //!
 //! **One implementation.** The `&mut Kobjs` entry points of `kcore::ipc` run the same code over the registry's own view (`Registry::view`): a write
-//! (`channel_write_from` → `enqueue_staged`), `event_signal`, `socket_write_in`, `socket_shutdown`, `socket_commit`, `port_queue_in`, the reads
+//! (`channel_write_from` → `enqueue_staged`), `object_signal`, `socket_write_in`, `socket_shutdown`, `socket_commit`, `port_queue_in`, the reads
 //! (`channel_read_in` / `channel_read_txid_in`, and the full path's held read: `channel_take`, `channel_abort`, `channel_finish_with` over
 //! [`HeldRead`]) and the polls (`port_poll_with`, `port_poll_many_in`, over [`port_poll`]). The registry's view may allocate under a lock (it is the
 //! full path, on the full path) and applies the credits first (`settle`, and a port's dead bindings are pruned before its poll), so it never needs the
@@ -835,7 +835,6 @@ fn read_commit(
             let Some((cost, caller)) = commit_out(c, src, lent_places(cx.shared, me)) else {
                 return refused(None);
             };
-            cx.shared.meter_sub(cost);
             if let Some(j) = job {
                 jobs.at(|jl| jl.credit(j, Resource::IpcBytes, cost as u64));
             }
@@ -1301,7 +1300,6 @@ impl OnceRead {
         if matches!(self.src, Src::Queue(_)) && v.shared().unlend(self.me) {
             end_of_stream(v, (self.me, self.peer));
         }
-        v.shared().meter_sub(self.cost);
         if let Some(j) = self.job {
             jobs.at(|jl| {
                 jl.credit(j, Resource::IpcBytes, self.cost as u64);
@@ -1463,7 +1461,6 @@ fn once_lost(
     (job, cost): (Option<JobId>, usize),
     jobs: &mut dyn JobsAt,
 ) {
-    v.shared().meter_sub(cost);
     if let Some(j) = job {
         jobs.at(|jl| jl.credit(j, Resource::IpcBytes, cost as u64));
     }
@@ -1531,15 +1528,26 @@ fn read_move_commit(
     }
 }
 
-/// `event_signal(ev, clear, set)` (`ipc::event_signal`'s code over the view).
-pub fn event_signal(
+/// `object_signal(h, clear, set)` (`ipc::object_signal`'s code over the view): an event's bits, or the caller's own channel end's or socket end's.
+pub fn object_signal(
     v: &mut View<'_, KObj>,
     table: &dyn Lookup,
-    ev: Handle,
+    h: Handle,
     clear: u32,
     set: u32,
 ) -> Result<(), HotError> {
-    Ok(event_signal_in(v, table, ev, clear, set)?)
+    Ok(object_signal_in(v, table, h, clear, set)?)
+}
+
+/// `object_signal_peer(h, clear, set)` (`ipc::object_signal_peer`'s code over the view): no allocation, no lock beyond the pair's.
+pub fn object_signal_peer(
+    v: &mut View<'_, KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+    clear: u32,
+    set: u32,
+) -> Result<(), HotError> {
+    Ok(object_signal_peer_in(v, table, h, clear, set)?)
 }
 
 /// The thread object's SUSPENDED word raised or lowered, its observers told (`ipc::thread_set_suspended`'s code over the view).
@@ -1566,55 +1574,43 @@ pub fn socket_shutdown(
     Ok(socket_shutdown_in(v, table, h)?)
 }
 
-/// `socket_write(h, data)`: as much of `data` (staged by the caller before any lock) as fits appended to the peer's buffer, **moved** in when the
-/// buffer is empty. How many bytes went. The errors are `ipc::socket_write_in`'s; `Full(SocketRoom)` when the buffer holds bytes and has no room for
-/// these (growing it is the full path's). What is left of the staged bytes, or the empty buffer they replaced, is dropped after the locks.
+/// `socket_write(h, bytes, len, flags)` (IPK2): the write's bytes are copied by `fill` (before any lock, a page's worth at a time), then queued in one take of the
+/// two ends' locks. How many bytes went. The errors are `ipc::socket_write_in`'s; `Full(SocketRoom)` when the end's queue map has no room made for the pages,
+/// and `Full(Refused)` when the copy failed (the full path reports it). What the write did not use is freed after the locks.
 pub fn socket_write(
     v: &mut View<'_, KObj>,
     table: &dyn Lookup,
     h: Handle,
-    data: Vec<u8>,
+    (len, flags): (usize, u64),
+    fill: &mut dyn WriteFill,
     jobs: &mut dyn JobsAt,
 ) -> Result<usize, HotError> {
-    let route = socket_route(v.cells(), table, h, data.len())?;
-    let (n, left) = socket_append(v, jobs, &route, data)?;
-    drop(left);
-    Ok(n)
+    socket_write_flow(v, table, h, (len, flags), fill, jobs)
 }
 
-/// `socket_read(h, max)`: up to `max` bytes, copied under the end's lock into `buf` (made roomy here, before the lock), then given to `copy` (the
-/// caller's copy to user memory, with no lock held), then taken from the buffer (credited and the pair settled) if no other read took from it since
-/// (else the read starts again, OD161). How many bytes. A failed copy takes nothing. The errors are `ipc::socket_read_in`'s.
+/// `socket_read(h, max)`: the end's pages that cover up to `max` bytes taken out of its queue (one take of the end's lock, the pair settled), given to `copy` (the
+/// caller's copy to user memory, with no lock held), then the pages read are given back and credited and the rest put back at the front (one take, the pair
+/// settled). How many bytes. A failed copy takes nothing (the pages go back). The errors are `ipc::socket_read_in`'s.
 pub fn socket_read(
     v: &mut View<'_, KObj>,
     table: &dyn Lookup,
     h: Handle,
     max: usize,
-    buf: &mut Vec<u8>,
     jobs: &mut dyn JobsAt,
-    mut copy: impl FnMut(&[u8]) -> Result<(), Status>,
+    mut copy: impl FnMut(&ReadClaim) -> Result<(), Status>,
 ) -> Result<usize, HotError> {
-    loop {
-        let (claim, n) = socket_claim_in(v.cells(), table, h, max)?;
-        buf.clear();
-        buf.try_reserve_exact(n).map_err(|_| Status::NoMemory)?;
-        let looked = claimed_stream_in(v.cells(), &claim, n, |a, b| {
-            buf.extend_from_slice(a);
-            buf.extend_from_slice(b);
-        });
-        if looked.is_none() {
-            continue; // (another read took from the end since the claim)
-        }
-        copy(buf)?;
-        match socket_commit_in(v, table, h, &claim, n, jobs) {
-            Ok(old) => {
-                drop(old);
-                return Ok(n);
-            }
-            Err(CommitError::Moved) => continue,
-            Err(CommitError::Status(st)) => return Err(st.into()),
-        }
+    let mut claim = socket_claim_in(v, table, h, max)?;
+    let n = claim.n();
+    if n == 0 {
+        return Ok(0);
     }
+    if let Err(e) = copy(&claim) {
+        socket_abort_in(v, &mut claim);
+        return Err(e.into());
+    }
+    socket_commit_in(v, &mut claim, jobs)?;
+    drop(claim);
+    Ok(n)
 }
 
 /// `port_queue(port, key, payload)`: the packet charged, listed and the port's waiters told in one take of its `PORTQ`. The errors are
@@ -1628,14 +1624,7 @@ pub fn port_queue(
     jobs: &mut dyn JobsAt,
 ) -> Result<(), HotError> {
     let port_obj = port_hot(v, table, port, Rights::WRITE)?;
-    if !v.shared().meter_try_add(PACKET_COST) {
-        return Err(Status::NoMemory.into());
-    }
-    let r = port_queue_in_view(v, jobs, port_obj, key, payload);
-    if r.is_err() {
-        v.shared().meter_sub(PACKET_COST);
-    }
-    r
+    port_queue_in_view(v, jobs, port_obj, key, payload)
 }
 
 /// The port `port` names (with `need`), and that it has no dead bindings to prune (`Full(Prune)`: pruning frees slots and index entries, the full
@@ -1933,7 +1922,7 @@ fn poll_report(
     Some((PortItem::Signal { key, observed }, undo))
 }
 
-/// The poll's commit: the taken packets' slots freed (one take of `PORTQ`), their charge credited and the meter given back. A port destroyed since
+/// The poll's commit: the taken packets' slots freed (one take of `PORTQ`), their charge credited. A port destroyed since
 /// was credited by its destruction. A frame of its own (KT13).
 #[inline(never)]
 fn poll_commit(v: &mut View<'_, KObj>, port: ObjId, undo: &[Undo], jobs: &mut dyn JobsAt) {
@@ -1959,7 +1948,6 @@ fn poll_commit(v: &mut View<'_, KObj>, port: ObjId, undo: &[Undo], jobs: &mut dy
         .unwrap_or(0);
     if freed > 0 {
         let bytes = freed.saturating_mul(PACKET_COST);
-        v.shared().meter_sub(bytes);
         // (the negative control `fault-port-no-credit`: the charge is not given back)
         if let Some(j) = job.filter(|_| !cfg!(feature = "fault-port-no-credit")) {
             jobs.at(|jl| jl.credit(j, Resource::IpcBytes, bytes as u64));

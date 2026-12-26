@@ -61,7 +61,11 @@ fn the_first_message_of_an_end_is_the_full_paths_and_the_next_are_hot() {
             Err(HotError::Full(Full::QueueRoom))
         );
     }
-    assert_eq!(reg.cx().meter(), 0, "the refused write charged nothing");
+    assert_eq!(
+        reg.cx().queued_bytes_scan(),
+        0,
+        "the refused write charged nothing"
+    );
     channel_write_in(&mut reg.cx(), &mut t, a, b"one", &[], &mut jobs).unwrap();
     {
         let mut v = view(&reg.reg, &mut ans);
@@ -196,10 +200,14 @@ fn a_hot_read_takes_the_oldest_and_commits_once() {
             handles: 0
         })
     );
-    assert!(reg.cx().meter() > 0);
+    assert!(reg.cx().queued_bytes_scan() > 0);
     let got = channel_read_in(&mut reg.cx(), &mut t, b, 64, 0, &mut jobs).unwrap();
     assert_eq!(got.data.len(), 40);
-    assert_eq!(reg.cx().meter(), 0, "every message read was credited");
+    assert_eq!(
+        reg.cx().queued_bytes_scan(),
+        0,
+        "every message read was credited"
+    );
 }
 
 #[test]
@@ -281,7 +289,7 @@ fn a_poll_whose_copy_fails_puts_every_packet_back_in_order() {
         assert_eq!(r, Err(HotError::Status(Status::InvalidArgs)));
     }
     assert_eq!(seen, [1, 2], "the copy saw the two oldest");
-    let meter = reg.cx().meter();
+    let meter = reg.cx().queued_bytes_scan();
     {
         let mut v = view(&reg.reg, &mut ans);
         let n = hot::port_poll(
@@ -299,13 +307,13 @@ fn a_poll_whose_copy_fails_puts_every_packet_back_in_order() {
     }
     assert_eq!(keys(&out), [1, 2], "put back at the head, in order");
     assert!(
-        reg.cx().meter() < meter,
+        reg.cx().queued_bytes_scan() < meter,
         "the commit credited the packets taken"
     );
     // the last one, on the full path
     let rest = port_poll_many_in(&mut reg.cx(), &t, port, &mut jobs, 8, true).unwrap();
     assert_eq!(keys(&rest), [3]);
-    assert_eq!(reg.cx().meter(), 0);
+    assert_eq!(reg.cx().queued_bytes_scan(), 0);
     reg.cx().obs_audit().unwrap();
     audit_bound_index(&reg.reg).unwrap();
 }
@@ -317,27 +325,33 @@ fn socket_bytes_move_in_and_a_failed_copy_takes_nothing() {
     let mut ans = Answer::new();
     let mut v = view(&reg.reg, &mut ans);
     assert_eq!(
-        hot::socket_write(&mut v, &t, a, b"abcdef".to_vec(), &mut jobs),
+        hot::socket_write(&mut v, &t, a, (6, 0), &mut SliceFill(b"abcdef"), &mut jobs),
         Ok(6)
     );
-    let mut buf = Vec::new();
     assert_eq!(
-        hot::socket_read(&mut v, &t, b, 4, &mut buf, &mut jobs, |_| Err(
-            Status::InvalidArgs
-        )),
+        hot::socket_read(&mut v, &t, b, 4, &mut jobs, |_| Err(Status::InvalidArgs)),
         Err(HotError::Status(Status::InvalidArgs))
     );
     let mut got = Vec::new();
     assert_eq!(
-        hot::socket_read(&mut v, &t, b, 4, &mut buf, &mut jobs, |d| {
-            got.extend_from_slice(d);
+        hot::socket_read(&mut v, &t, b, 4, &mut jobs, |c| {
+            for s in c.slices() {
+                got.extend_from_slice(s);
+            }
             Ok(())
         }),
         Ok(4)
     );
     assert_eq!(got, b"abcd", "the failed copy took nothing");
     // (the buffer holds bytes and has no room made beyond them: a hot write that does not fit goes to the full path)
-    let r = hot::socket_write(&mut v, &t, a, vec![1; 4096], &mut jobs);
+    let r = hot::socket_write(
+        &mut v,
+        &t,
+        a,
+        (4096, 0),
+        &mut SliceFill(&[1; 4096]),
+        &mut jobs,
+    );
     assert!(
         matches!(r, Ok(_) | Err(HotError::Full(Full::SocketRoom))),
         "{r:?}"
@@ -788,7 +802,7 @@ fn a_message_out_with_a_one_section_read_keeps_its_place_in_the_queue() {
         let got = channel_read_in(&mut reg.cx(), &mut t, b, 64, 0, &mut jobs).unwrap();
         assert_eq!(got.data, [want]);
     }
-    assert_eq!(reg.cx().meter(), 0);
+    assert_eq!(reg.cx().queued_bytes_scan(), 0);
 }
 
 /// IPF1: the end closed while its message is out: the put back gives the charge back and leaves the message's references to the full path.
@@ -816,7 +830,7 @@ fn a_message_whose_end_closed_while_it_was_out_goes_with_it() {
     }
     assert_eq!(t.len(), 1, "the writer's end only");
     assert_eq!(reg.cx().live(), live - 2, "the end and the event went");
-    assert_eq!(reg.cx().meter(), 0);
+    assert_eq!(reg.cx().queued_bytes_scan(), 0);
     reg.cx().obs_audit().unwrap();
     audit_bound_index(&reg.reg).unwrap();
 }
@@ -869,7 +883,7 @@ fn a_poll_put_back_skips_a_binding_unbound_during_its_copy() {
     let quiet = event_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
     const BIT: u32 = 1 << 24;
     port_bind_in(&mut reg.cx(), &t, port, ev, u64::from(BIT), 5, &mut jobs).unwrap();
-    event_signal(&mut reg.cx(), &t, ev, 0, BIT).unwrap();
+    object_signal(&mut reg.cx(), &t, ev, 0, BIT).unwrap();
     let seen = poll_failing_after(&mut reg.cx(), &t, &mut jobs, port, |reg, t, jobs| {
         // (another thread: the binding goes, and a new one on an object that never signals takes its slot)
         port_unbind_in(reg, t, port, 5, jobs).unwrap();
@@ -923,10 +937,10 @@ fn a_poll_put_back_skips_a_binding_bound_again_with_the_same_key_during_its_copy
         &mut jobs,
     )
     .unwrap();
-    event_signal(&mut reg.cx(), &t, ev, 0, BIT).unwrap();
+    object_signal(&mut reg.cx(), &t, ev, 0, BIT).unwrap();
     let seen = poll_failing_after(&mut reg.cx(), &t, &mut jobs, port, |reg, t, jobs| {
         // (another thread: the signal drops, the binding goes and the same object and key are bound again, into the slot just freed)
-        event_signal(reg, t, ev, BIT, 0).unwrap();
+        object_signal(reg, t, ev, BIT, 0).unwrap();
         port_unbind_in(reg, t, port, 5, jobs).unwrap();
         port_bind_flags_in(reg, t, port, ev, u64::from(BIT), 5, edge, jobs).unwrap();
     });
@@ -939,7 +953,7 @@ fn a_poll_put_back_skips_a_binding_bound_again_with_the_same_key_during_its_copy
         "B4: the new binding was given the old one's edge by the put-back"
     );
     // (an edge after the new binding was made is reported)
-    event_signal(&mut reg.cx(), &t, ev, 0, BIT).unwrap();
+    object_signal(&mut reg.cx(), &t, ev, 0, BIT).unwrap();
     assert_eq!(
         port_poll_many_in(&mut reg.cx(), &t, port, &mut jobs, 8, true)
             .unwrap()
@@ -958,9 +972,9 @@ fn a_poll_put_back_lists_a_binding_by_its_signals_now() {
     let ev = event_create_in(&mut reg.cx(), &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
     const BIT: u32 = 1 << 24;
     port_bind_in(&mut reg.cx(), &t, port, ev, u64::from(BIT), 5, &mut jobs).unwrap();
-    event_signal(&mut reg.cx(), &t, ev, 0, BIT).unwrap();
+    object_signal(&mut reg.cx(), &t, ev, 0, BIT).unwrap();
     let seen = poll_failing_after(&mut reg.cx(), &t, &mut jobs, port, |reg, t, _| {
-        event_signal(reg, t, ev, BIT, 0).unwrap();
+        object_signal(reg, t, ev, BIT, 0).unwrap();
     });
     assert_eq!(seen.len(), 1);
     assert!(
@@ -970,7 +984,7 @@ fn a_poll_put_back_lists_a_binding_by_its_signals_now() {
         "a level binding whose signal dropped was put back ready"
     );
     // (it is reported again when the signal comes back)
-    event_signal(&mut reg.cx(), &t, ev, 0, BIT).unwrap();
+    object_signal(&mut reg.cx(), &t, ev, 0, BIT).unwrap();
     assert_eq!(
         port_poll_many_in(&mut reg.cx(), &t, port, &mut jobs, 8, true)
             .unwrap()

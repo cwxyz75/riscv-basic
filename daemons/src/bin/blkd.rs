@@ -493,7 +493,7 @@ impl Ring {
     /// Serve what has been submitted, at most a ring's worth: the rest is come back to by the port. `Ok(false)`: the client
     /// broke the protocol. `Err`: the device never answered (its submission has its TIMEOUT).
     fn serve(&mut self, dev: &mut Dev) -> Result<bool, ()> {
-        sys::event_signal(self.sq_event, DOORBELL, 0);
+        sys::object_signal(self.sq_event, DOORBELL, 0);
         self.sq.awake();
         let bell = EventBell::ringer(self.cq_event);
         for _ in 0..blk::ring::ENTRIES {
@@ -517,7 +517,7 @@ impl Ring {
                 return Ok(false);
             }
         }
-        sys::event_signal(self.sq_event, 0, DOORBELL);
+        sys::object_signal(self.sq_event, 0, DOORBELL);
         Ok(true)
     }
 }

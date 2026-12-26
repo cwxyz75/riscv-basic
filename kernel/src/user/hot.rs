@@ -1,5 +1,5 @@
 //! The hot calls with **no `OBJ0`** (OSP4 part 3; SCHED-SMP-SPEC amendment of 2026-12-04 (b)): `channel_write`, `channel_read`, `channel_read_txid`,
-//! `channel_call`, `socket_write`, `socket_read`, `socket_shutdown`, `event_signal`, `port_queue`, `port_wait` (`port_wait_many`) and `object_wait`,
+//! `channel_call`, `socket_write`, `socket_read`, `socket_shutdown`, `object_signal`, `port_queue`, `port_wait` (`port_wait_many`) and `object_wait`,
 //! and since OSP5 item 5 object creation and the last close: `channel_create`, `event_create`, `port_create`, `timer_create`, `vmo_create` (the
 //! object; its store is made before, in its own section under the memory locks) and `handle_close` (`create_hot`, `close_hot`), reached from the trap handler's quiet path (`arch::trap::lock_free_syscall`) as `futex_wait` is. Each runs `kcore::ipc::hot` over a view of the
 //! registry's shared part (`View`: the slot cells, each slot under its own lock) with an answer of this call's own, and the caller's handle table
@@ -96,9 +96,12 @@ pub fn is_hot(n: usize) -> bool {
             | nr::CHANNEL_CALL
             | nr::CHANNEL_REPLY_WAIT
             | nr::SOCKET_WRITE
+            | nr::SOCKET_WRITEV
             | nr::SOCKET_READ
+            | nr::SOCKET_READV
             | nr::SOCKET_SHUTDOWN
-            | nr::EVENT_SIGNAL
+            | nr::OBJECT_SIGNAL
+            | nr::OBJECT_SIGNAL_PEER
             | nr::PORT_QUEUE
             | nr::PORT_WAIT_MANY
             | nr::OBJECT_WAIT
@@ -345,18 +348,36 @@ fn run(cx: &mut Ctx, ans: &mut Answer, n: usize, a: [u64; 6]) -> Out {
         nr::CHANNEL_REPLY => channel_reply_hot(cx, ans, a, false),
         nr::CHANNEL_CALL => channel_call_hot(cx, ans, a),
         nr::CHANNEL_REPLY_WAIT => reply_wait_hot(cx, ans, a),
-        nr::SOCKET_WRITE => socket_write_hot(cx, ans, a),
-        nr::SOCKET_READ => socket_read_hot(cx, ans, a),
-        nr::SOCKET_SHUTDOWN => simple_hot(cx, ans, |v, t| {
-            hot::socket_shutdown(v, t, Handle(a[0])).map(|()| (None, None))
+        nr::SOCKET_WRITE
+        | nr::SOCKET_WRITEV
+        | nr::SOCKET_READ
+        | nr::SOCKET_READV
+        | nr::SOCKET_SHUTDOWN => run_socket(cx, ans, n, a),
+        nr::OBJECT_SIGNAL => simple_hot(cx, ans, |v, t| {
+            hot::object_signal(v, t, Handle(a[0]), a[1] as u32, a[2] as u32).map(|()| (None, None))
         }),
-        nr::EVENT_SIGNAL => simple_hot(cx, ans, |v, t| {
-            hot::event_signal(v, t, Handle(a[0]), a[1] as u32, a[2] as u32).map(|()| (None, None))
+        nr::OBJECT_SIGNAL_PEER => simple_hot(cx, ans, |v, t| {
+            hot::object_signal_peer(v, t, Handle(a[0]), a[1] as u32, a[2] as u32)
+                .map(|()| (None, None))
         }),
         nr::PORT_QUEUE => port_queue_hot(cx, ans, a),
         nr::PORT_WAIT_MANY => port_wait_hot(cx, ans, a),
         nr::OBJECT_WAIT => object_wait_hot(cx, ans, a),
         _ => run_rest(cx, ans, n, a),
+    }
+}
+
+/// `run`'s socket calls (a frame of its own, KT13).
+#[inline(never)]
+fn run_socket(cx: &mut Ctx, ans: &mut Answer, n: usize, a: [u64; 6]) -> Out {
+    match n {
+        nr::SOCKET_WRITE => socket_write_hot(cx, ans, a, false),
+        nr::SOCKET_WRITEV => socket_write_hot(cx, ans, a, true),
+        nr::SOCKET_READ => socket_read_hot(cx, ans, a, false),
+        nr::SOCKET_READV => socket_read_hot(cx, ans, a, true),
+        _ => simple_hot(cx, ans, |v, t| {
+            hot::socket_shutdown(v, t, Handle(a[0])).map(|()| (None, None))
+        }),
     }
 }
 
@@ -451,9 +472,11 @@ fn deliver(cx: &Ctx, ans: &mut Answer, sync: bool) {
 /// more, and the process's teardown ends the bindings of the handles it still holds).
 #[cold]
 #[inline(never)]
-fn finish_without_cx(ans: &mut Answer) {
+fn finish_without_cx(ans: &mut Answer, woken: bool) {
     drop(ans.take_gone());
-    ans.clear_threads(); // (`deliver` woke these: only the wakes the destructions collect next are made here)
+    if woken {
+        ans.clear_threads(); // (`deliver` woke these: only the wakes the destructions collect next are made here)
+    }
     let Some(reg) = super::registry() else { return };
     let mut dying = thread::dying_get();
     reg.release_owed_later(ans, &mut dying);
@@ -494,7 +517,7 @@ fn finish_full(ans: &mut Answer) {
             }
             super::call::call_end(cx);
         }
-        Err(_) => finish_without_cx(ans),
+        Err(_) => finish_without_cx(ans, true),
     }
     // (what the full path's call does after `syscall`, with no lock held: a vector's revoke and a device domain's destruction that the burial began are
     // completed by the device worker (IOMMU6, IOMMU7, ODV1), a dying VMO's pages and a pager's notice by the memory worker (OMM4); what is left here is the copy
@@ -553,7 +576,7 @@ fn full_tail(frame: &mut crate::trap::TrapFrame) {
     });
 }
 
-/// A call over the view and the caller's table read with no lock (`Lookup`), in one pin: `event_signal`, `socket_shutdown`.
+/// A call over the view and the caller's table read with no lock (`Lookup`), in one pin: `object_signal`, `socket_shutdown`.
 #[inline(never)]
 fn simple_hot(
     cx: &mut Ctx,
@@ -776,6 +799,10 @@ fn reply_wait_staged(cx: &mut Ctx, a: [u64; 6]) -> Option<ksys::ReplyWait> {
 /// full path makes the read again and reports the error.
 #[inline(never)]
 fn channel_read_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
+    if a[5] != 0 {
+        // (IPK3: a flag, PEEK or a bit no call knows: the full path peeks or refuses)
+        return Out::Fallback;
+    }
     let (bytes_at, max_bytes, handles_at, max_handles) = (a[1], a[2] as usize, a[3], a[4] as usize);
     let me = thread::current();
     // (CALL3: the request this read takes records its reader, for a resume to lend to it again)
@@ -1141,31 +1168,160 @@ fn copy_out_pieces(cx: &Ctx, ptr: u64, bytes: &[u8]) -> (Result<(), Status>, boo
     (Ok(()), moved)
 }
 
-/// `socket_write(h, bytes, n)`: the bytes staged, the write in one pin (the caller's table is only read).
+/// The record of `socket_readv` or `socket_writev` and its vector, copied in before any lock: the flags, the buffers and their total. `None` for anything the full path
+/// reports in its own order (a record that is not the right size or version, a count over the limit, a total over `SOCKET_IO_MAX`, memory that is not the caller's,
+/// no heap for the vector). The vector is read once (IPK3).
 #[inline(never)]
-fn socket_write_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
-    let len = a[2] as usize;
-    if len > abi::limits::SOCKET_BUFFER {
-        return Out::Fallback;
+fn hot_vector(cx: &mut Ctx, a: [u64; 6]) -> Option<(u64, Vec<kcore::iov::Iov>, usize)> {
+    use abi::socket_vec as sv;
+    let rec = stage(cx, a[1], sv::ARGS_BYTES)?;
+    let args = kcore::iov::parse_args(&rec, a[2]).ok()?;
+    let mut iov: Vec<kcore::iov::Iov> = Vec::new();
+    crate::heap::transient(|| iov.try_reserve_exact(args.count)).ok()?;
+    if args.count == 0 {
+        return Some((args.flags, iov, 0));
     }
-    let Some(data) = stage(cx, a[1], len) else {
+    let raw = stage(cx, args.iov, args.count.saturating_mul(sv::IOV_BYTES))?;
+    let total = kcore::iov::parse_iov(&raw, abi::limits::SOCKET_IO_MAX, &mut iov).ok()?;
+    Some((args.flags, iov, total))
+}
+
+/// The copy-in of a socket write's bytes, a page's worth at a time (IPK2), with no lock held: the pin the call holds is let go for each copy and taken again
+/// (as a socket read's copy-out does), and a window of interrupts is opened between pieces, so no stretch is as long as the write. The bytes are the joined
+/// buffers of the call's vector (IPK3: a plain write's is one).
+struct UserFill<'a> {
+    cx: &'a Ctx,
+    cur: kcore::iov::Cursor<'a>,
+    pin: &'a mut Option<klock::kdomain::Section>,
+    /// A window was opened (the thread may have been switched).
+    moved: bool,
+}
+
+impl kcore::ipc::WriteFill for UserFill<'_> {
+    fn fill(&mut self, at: usize, n: usize, out: &mut Vec<u8>) -> bool {
+        drop(self.pin.take());
+        if at > 0 {
+            crate::irq::window();
+            self.moved = true;
+        }
+        let cx = self.cx;
+        let ok = self.cur.gather(at as u64, n, out, |addr, k, out| {
+            super::trap::copy_in_append(cx.aspace, addr, k, out)
+        });
+        *self.pin = Some(klock::kdomain::pin());
+        ok
+    }
+}
+
+/// A socket write's flags, buffers and total length (a plain write's are in the registers). `None`: the full path's (see `hot_vector`; a total over `SOCKET_IO_MAX`).
+#[inline(never)]
+fn write_input(
+    cx: &mut Ctx,
+    a: [u64; 6],
+    vectored: bool,
+) -> Option<(u64, Vec<kcore::iov::Iov>, usize)> {
+    let (flags, iov, len) = if vectored {
+        hot_vector(cx, a)?
+    } else {
+        (a[3], Vec::new(), a[2] as usize)
+    };
+    (len <= abi::limits::SOCKET_IO_MAX).then_some((flags, iov, len))
+}
+
+/// A socket read's buffers and total length: the full path's for a PEEK, an unknown flag or anything `hot_vector` leaves to it.
+#[inline(never)]
+fn read_input(cx: &mut Ctx, a: [u64; 6], vectored: bool) -> Option<(Vec<kcore::iov::Iov>, usize)> {
+    if !vectored {
+        return Some((Vec::new(), a[2] as usize));
+    }
+    let (flags, iov, total) = hot_vector(cx, a)?;
+    (flags & !abi::socket_read_flags::ALL == 0 && flags & abi::socket_read_flags::PEEK == 0)
+        .then_some((iov, total))
+}
+
+/// `socket_write(h, bytes, n, flags)` or `socket_writev(h, args, size)`: the bytes staged page by page with no lock, the write in one take of the pair (the caller's
+/// table is only read). The copy failing, or the queue's map having no room made for the pages, is the full path's.
+#[inline(never)]
+fn socket_write_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6], vectored: bool) -> Out {
+    let Some((flags, iov, len)) = write_input(cx, a, vectored) else {
         return Out::Fallback;
+    };
+    let one = [kcore::iov::Iov {
+        ptr: a[1],
+        len: a[2],
+    }];
+    let cur = kcore::iov::Cursor::new(if vectored { &iov } else { &one });
+    let mut pin = Some(klock::kdomain::pin());
+    let mut fill = UserFill {
+        cx,
+        cur,
+        pin: &mut pin,
+        moved: false,
     };
     let r = {
-        let _pin = klock::kdomain::pin();
         let mut v = View::new(cx.shared, cx.timers, ans);
-        hot::socket_write(&mut v, cx.ht, Handle(a[0]), data, &mut kmem::lazy_jobs())
+        hot::socket_write(
+            &mut v,
+            cx.ht,
+            Handle(a[0]),
+            (len, flags),
+            &mut fill,
+            &mut kmem::lazy_jobs(),
+        )
     };
+    let moved = fill.moved;
+    drop(pin);
+    cx.moved |= moved;
     deliver(cx, ans, false);
     reply_of(r.map(|n| (Some(n as u64), None)))
 }
 
-/// `socket_read(h, buf, max)`: the bytes looked at under the end's lock into a buffer of this call's, copied out with no lock, then taken (a failed copy
-/// takes nothing: the full path reports it).
+/// A claimed read's bytes copied to the buffers `segs`, with no lock held, in `COPY_CHUNK` pieces with a window between (as the channel read's copy: a 64 KiB read is
+/// not one stretch with interrupts off); `moved` is set when a window was opened (a frame of its own: KT13).
 #[inline(never)]
-fn socket_read_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
-    let (buf_at, max) = (a[1], a[2] as usize);
-    let mut buf: Vec<u8> = Vec::new();
+fn hot_scatter(
+    cx: &Ctx,
+    claim: &ipc::ReadClaim,
+    segs: &[kcore::iov::Iov],
+    moved: &mut bool,
+) -> Result<(), Status> {
+    let mut cur = kcore::iov::Cursor::new(segs);
+    let mut at = 0u64;
+    let mut since = 0usize;
+    for part in claim.slices() {
+        cur.scatter(
+            at,
+            part,
+            |addr, bytes| {
+                let (r, m) = copy_out_pieces(cx, addr, bytes);
+                *moved |= m;
+                r
+            },
+            Status::InvalidArgs,
+        )?;
+        at = at.wrapping_add(part.len() as u64);
+        since = since.saturating_add(part.len());
+        if since >= super::trap::COPY_CHUNK && at < claim.n() as u64 {
+            crate::irq::window();
+            *moved = true;
+            since = 0;
+        }
+    }
+    Ok(())
+}
+
+/// `socket_read(h, buf, max)` or `socket_readv(h, args, size)`: the end's pages taken out of its queue, copied out to the buffers with no lock, then taken for good
+/// (a failed copy puts them back: the full path reports it). A PEEK is the full path's.
+#[inline(never)]
+fn socket_read_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6], vectored: bool) -> Out {
+    let Some((iov, max)) = read_input(cx, a, vectored) else {
+        return Out::Fallback;
+    };
+    let one = [kcore::iov::Iov {
+        ptr: a[1],
+        len: a[2],
+    }];
+    let segs: &[kcore::iov::Iov] = if vectored { &iov } else { &one };
     let mut copy_failed = false;
     let mut moved = false;
     let r = {
@@ -1176,23 +1332,22 @@ fn socket_read_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
             cx.ht,
             Handle(a[0]),
             max,
-            &mut buf,
             &mut kmem::lazy_jobs(),
-            |b| {
+            |claim| {
                 drop(pin.take());
                 // (in `COPY_CHUNK` pieces with a window between, as the channel read's copy: a 64 KiB read is not one stretch with interrupts off)
-                let (r, m) = copy_out_pieces(cx, buf_at, b);
-                moved = m;
-                copy_failed = r.is_err();
-                // (a new section for the commit, which looks the handle up again, or the claim the read starts again with)
+                let res = hot_scatter(cx, claim, segs, &mut moved);
+                if res.is_err() {
+                    copy_failed = true;
+                }
+                // (a new section for the commit, which looks the end up again, or the abort)
                 pin = Some(klock::kdomain::pin());
-                r
+                res
             },
         )
     };
     cx.moved |= moved;
     deliver(cx, ans, false);
-    drop(buf);
     if copy_failed {
         return Out::Fallback;
     }
@@ -1766,7 +1921,8 @@ fn call_record(cx: &mut Ctx, a: [u64; 6]) -> Option<CallRec> {
     let le64 = |at: usize| u64::from_le_bytes(rec[at..at + 8].try_into().unwrap_or([0; 8]));
     let le32 = |at: usize| u32::from_le_bytes(rec[at..at + 4].try_into().unwrap_or([0; 4]));
     let (nbytes, nhandles) = (le32(16) as usize, le32(20) as usize);
-    if nbytes > MAX_MSG_BYTES || nhandles > MAX_MSG_HANDLES {
+    // (a deadline of 0 is INVALID_ARGS, which the full path reports, IPK5)
+    if nbytes > MAX_MSG_BYTES || nhandles > MAX_MSG_HANDLES || le64(48) == 0 {
         return None;
     }
     Some(CallRec {
@@ -1978,10 +2134,8 @@ fn call_wait_reply(
             },
         }
         if thread::now_ns() >= call.deadline {
-            if thread::interrupt_pending_own() {
-                return cold(call);
-            }
-            return Out::Done(fail(Status::TimedOut));
+            // (a timeout takes the request back if the server has not read it, and the handles with it: the full path has the handle table, IPK5)
+            return cold(call);
         }
         let reg = {
             let _pin = klock::kdomain::pin();
@@ -2034,9 +2188,21 @@ fn end_without_cx(call: &ksys::Call) {
     {
         let _pin = klock::kdomain::pin();
         let mut v = View::new(shared, timers, &mut ans);
+        // (IPK5: this is reached only for a caller that is being killed or torn down (`CallCx::new_patient` retries for any other), which takes back a request the
+        // server has not read, as with a context: with no table to put the handles back in (it goes with the process) they are released, and the slots held for
+        // them are the table's teardown's)
+        ipc::call_interrupt(
+            &mut v,
+            None,
+            (call.end, call.id),
+            call.held(),
+            ipc::Unread::End,
+            &mut kmem::lazy_jobs(),
+        );
         ipc::call_end(&mut v, call.end, call.id, &mut kmem::lazy_jobs());
     }
-    finish_without_cx(&mut ans);
+    // (not woken yet: the withdraw's signal edges are made with the destructions' wakes)
+    finish_without_cx(&mut ans, false);
     give_answer(ans);
 }
 

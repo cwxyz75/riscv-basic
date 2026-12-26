@@ -70,6 +70,7 @@ pub mod hview;
 pub mod idxstack;
 pub mod iodomain;
 pub mod iommutree;
+pub mod iov;
 pub mod iovec;
 pub mod ipc;
 pub mod ipc_dev;
@@ -117,6 +118,7 @@ pub mod sched2;
 pub mod sched_smp;
 pub mod slab;
 pub mod slotcache;
+pub mod sockbuf;
 pub mod stackwalk;
 pub mod starved;
 #[cfg(feature = "std-cells")]
