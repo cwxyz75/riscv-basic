@@ -1,6 +1,7 @@
 #ifndef _OS_SYS_SOCKET_H
 #define _OS_SYS_SOCKET_H
 #include <stddef.h>
+#include <sys/uio.h>
 typedef unsigned int socklen_t;
 typedef unsigned short sa_family_t;
 #define AF_UNSPEC 0
@@ -34,12 +35,37 @@ typedef unsigned short sa_family_t;
 #define SHUT_RDWR 2
 #define MSG_OOB 1
 #define MSG_PEEK 2
+#define MSG_DONTROUTE 4
+#define MSG_CTRUNC 8
+#define MSG_TRUNC 0x20
 #define MSG_DONTWAIT 0x40
+#define MSG_EOR 0x80
 #define MSG_WAITALL 0x100
+#define MSG_CONFIRM 0x800
 #define MSG_NOSIGNAL 0x4000
+#define MSG_MORE 0x8000
+#define MSG_WAITFORONE 0x10000
+#define MSG_CMSG_CLOEXEC 0x40000000
 #define SOMAXCONN 4096
 struct sockaddr { sa_family_t sa_family; char sa_data[14]; };
 struct linger { int l_onoff; int l_linger; };
+/* sendmsg and recvmsg (SKT4): the vectored calls. There is no ancillary data yet (SKT8): a received message has msg_controllen 0, and one sent with control data is EINVAL. */
+struct msghdr {
+    void *msg_name;
+    socklen_t msg_namelen;
+    struct iovec *msg_iov;
+    size_t msg_iovlen;
+    void *msg_control;
+    size_t msg_controllen;
+    int msg_flags;
+};
+struct mmsghdr { struct msghdr msg_hdr; unsigned int msg_len; };
+struct cmsghdr { size_t cmsg_len; int cmsg_level; int cmsg_type; };
+#define CMSG_ALIGN(len) (((len) + sizeof(size_t) - 1) & ~(sizeof(size_t) - 1))
+#define CMSG_DATA(cmsg) ((unsigned char *)((struct cmsghdr *)(cmsg) + 1))
+#define CMSG_SPACE(len) (CMSG_ALIGN(sizeof(struct cmsghdr)) + CMSG_ALIGN(len))
+#define CMSG_LEN(len) (CMSG_ALIGN(sizeof(struct cmsghdr)) + (len))
+#define CMSG_FIRSTHDR(mhdr) ((mhdr)->msg_controllen >= sizeof(struct cmsghdr) ? (struct cmsghdr *)(mhdr)->msg_control : (struct cmsghdr *)0)
 int socket(int domain, int type, int protocol);
 int socketpair(int domain, int type, int protocol, int sv[2]);
 int bind(int fd, const struct sockaddr *addr, socklen_t len);
@@ -51,6 +77,11 @@ long send(int fd, const void *buf, size_t n, int flags);
 long recv(int fd, void *buf, size_t n, int flags);
 long sendto(int fd, const void *buf, size_t n, int flags, const struct sockaddr *to, socklen_t tolen);
 long recvfrom(int fd, void *buf, size_t n, int flags, struct sockaddr *from, socklen_t *fromlen);
+long sendmsg(int fd, const struct msghdr *msg, int flags);
+long recvmsg(int fd, struct msghdr *msg, int flags);
+int sendmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, int flags);
+struct timespec;
+int recvmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, int flags, struct timespec *timeout);
 int shutdown(int fd, int how);
 int getsockname(int fd, struct sockaddr *addr, socklen_t *len);
 int getpeername(int fd, struct sockaddr *addr, socklen_t *len);

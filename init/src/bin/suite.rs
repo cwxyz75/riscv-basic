@@ -65342,6 +65342,25 @@ fn a_c_program_uses_memfd_and_its_seals_as_linux_does() -> Outcome {
     children_run(&[b"ctest", b"memfd", b"run"], u64::MAX, WANT, 0)
 }
 
+/// SKT4, OD429: `ctest pipes run` (`libc/tests/c/pipes.c`): two writers of 4096-byte records into one pipe (one of them `writev`) never interleave, a nonblocking write of at most `PIPE_BUF`
+/// is all or `EAGAIN`, `readv` returns what is there, `FIONREAD`, and `F_SETPIPE_SZ` (a power of two of at least a page, up to a megabyte, `EBUSY` below what is queued) and `F_GETPIPE_SZ`.
+/// The transcript is a Linux host's (`pipes.expected`; `scripts/posix_tests.py --pipes-c`).
+fn a_nonblocking_pipe_write_is_all_or_eagain() -> Outcome {
+    let want = include_str!("../../../libc/tests/c/pipes.expected");
+    let (code, out) = ctest_case_out(&[b"ctest", b"pipes", b"run"], u64::MAX, None, true, true)?;
+    let text = String::from_utf8_lossy(&out).into_owned();
+    if text != want || code != 0 {
+        for line in text.lines() {
+            let mut l = b"skt4: c|".to_vec();
+            l.extend_from_slice(&line.as_bytes()[..line.len().min(200)]);
+            sys::debug_write(&l);
+        }
+    }
+    ensure_eq!(text, want, "the transcript, line for line");
+    ensure_eq!(code, 0, "ctest pipes exits 0 (see pipes.c)");
+    Ok(())
+}
+
 /// DSC5: a memfd sealed against change and passed to a started program binds both: the parent keeps a handle that could write, and its write, its truncate and its shared writable mapping are
 /// `EPERM`; the child's are too, and it reads the bytes that were sealed (`ctest memfd sealed`: 11 to 18 the parent's steps, 20 and up the child's, plus 20).
 fn a_sealed_memfd_passed_to_a_child_cannot_be_changed_by_the_parent() -> Outcome {
@@ -74966,6 +74985,10 @@ pub fn app_main() -> i32 {
             a_c_program_uses_memfd_and_its_seals_as_linux_does,
         ),
         (
+            "a_nonblocking_pipe_write_is_all_or_eagain",
+            a_nonblocking_pipe_write_is_all_or_eagain,
+        ),
+        (
             "a_sealed_memfd_passed_to_a_child_cannot_be_changed_by_the_parent",
             a_sealed_memfd_passed_to_a_child_cannot_be_changed_by_the_parent,
         ),
@@ -75779,6 +75802,18 @@ pub fn app_main() -> i32 {
             net_tests::net_epoll_is_the_hosts_in_a_c_program,
         ),
         (
+            "net_udp_is_the_hosts_in_a_c_program",
+            net_tests::net_udp_is_the_hosts_in_a_c_program,
+        ),
+        (
+            "a_stranger_cannot_fill_a_connected_udp_socket",
+            net_tests::a_stranger_cannot_fill_a_connected_udp_socket,
+        ),
+        (
+            "a_send_to_a_closed_port_is_connection_refused_at_the_next_call",
+            net_tests::a_send_to_a_closed_port_is_connection_refused_at_the_next_call,
+        ),
+        (
             "net_fetch_from_a_host_server",
             net_tests::net_fetch_from_a_host_server,
         ),
@@ -75891,6 +75926,14 @@ pub fn app_main() -> i32 {
         (
             "a_signal_ends_a_blocked_recv_accept_and_connect_with_eintr",
             net_tests::a_signal_ends_a_blocked_recv_accept_and_connect_with_eintr,
+        ),
+        (
+            "a_large_receive_buffer_fills_past_64_kib",
+            net_tests::a_large_receive_buffer_fills_past_64_kib,
+        ),
+        (
+            "net_a_c_program_uses_vectors_messages_and_peek_as_linux_does",
+            net_tests::net_a_c_program_uses_vectors_messages_and_peek_as_linux_does,
         ),
         (
             "a_lingering_close_after_a_clean_finish_does_not_wait",
@@ -77002,6 +77045,9 @@ pub fn app_main() -> i32 {
                 "a_lingering_close_after_a_clean_finish_does_not_wait",
                 "a_reset_after_the_fin_leaves_the_bytes_and_then_the_reset",
                 "a_signal_ends_a_blocked_recv_accept_and_connect_with_eintr",
+                "a_large_receive_buffer_fills_past_64_kib",
+                "a_stranger_cannot_fill_a_connected_udp_socket",
+                "a_send_to_a_closed_port_is_connection_refused_at_the_next_call",
             ]
             .contains(&n)
             || [

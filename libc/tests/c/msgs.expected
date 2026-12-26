@@ -1,0 +1,64 @@
+ok: a socketpair
+ok: writev of three segments, one empty, writes all 12 bytes
+ok: readv returns what is there: 12 bytes, not waiting for the second buffer to fill
+ok: the bytes are scattered in order
+ok: writev of no segments is 0
+ok: writev of empty segments is 0
+ok: writev of 1024 segments
+ok: readv of 1024 segments gets them in order
+ok: writev of 1025 segments is EINVAL
+ok: readv of 1025 segments is EINVAL
+ok: sendmsg of two segments
+ok: recvmsg scatters them
+ok: no control data and no flags
+ok: sendmsg of 1025 segments is EMSGSIZE
+ok: send 12 bytes
+ok: MSG_PEEK shows the first 6
+ok: FIONREAD still says 12: the peek took nothing
+ok: a second peek, longer, shows all 12
+ok: a read then takes them from the front
+ok: FIONREAD is 7 after a read of 5
+ok: and the rest is 7
+ok: MSG_DONTWAIT on an empty stream is EAGAIN
+ok: FIONREAD of an empty stream is 0
+ok: MSG_WAITALL waits for all 10 bytes that two writes bring
+ok: MSG_WAITALL returns what came when the stream ends
+ok: and then 0
+ok: a second socketpair
+ok: shutdown(SHUT_RD) on one end
+ok: the peer's send fails with EPIPE
+ok: and the end that shut its read side reads 0
+ok: the peer's write fails with EPIPE too
+ok: the shut end can still write
+ok: two UDP sockets on loopback
+ok: sendmsg of three segments is one datagram of 13 bytes
+ok: it arrives
+ok: FIONREAD of a datagram socket is the size of the next datagram
+ok: MSG_PEEK scatters as much as the segments hold
+ok: and says the datagram was cut (MSG_TRUNC in msg_flags)
+ok: its source is the sender's port
+ok: a peek takes nothing
+ok: a bad buffer is EFAULT for a datagram receive, not a fault of the program
+ok: and a peek that failed took nothing
+ok: a bad buffer is EFAULT for a datagram send
+ok: and nothing was sent
+ok: MSG_TRUNC makes the result the datagram's real length, 13, though 4 were copied
+ok: a read takes the datagram, cut to the buffer
+ok: and the rest of it is gone
+ok: no datagram: EAGAIN
+ok: sendmmsg sends three datagrams and says each one's length
+ok: recvmmsg takes the three, with their lengths
+ok: in order
+ok: a listener on loopback
+ok: connect
+ok: accept
+ok: sendmsg of three segments on a TCP stream
+ok: it arrives
+ok: recvmsg with MSG_PEEK scatters all 19 and takes none
+ok: FIONREAD is 19
+ok: the peeked bytes are still there to read
+ok: FIONREAD is 15 after a read of 4
+ok: MSG_WAITALL for the 15 that are left
+ok: writev on a TCP stream
+ok: all 12 arrive
+all ok

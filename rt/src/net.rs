@@ -47,6 +47,17 @@ pub struct Net {
     txid: AtomicU32,
 }
 
+/// What a receive into the caller's buffer says of the datagram it took (or peeked at): the payload is in the buffer, as much of it as fitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Received {
+    pub src: [u8; 4],
+    pub port: u16,
+    /// The datagram's real length, which may be more than the buffer held (`MSG_TRUNC` gives it).
+    pub len: usize,
+    /// How many datagrams the stack dropped for this endpoint since the previous one.
+    pub dropped: u32,
+}
+
 /// What a datagram receive returns.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Datagram {
@@ -394,40 +405,128 @@ impl Udp {
         (self.ch, signals::READABLE | signals::PEER_CLOSED)
     }
 
-    /// The next datagram if one is queued: `WouldBlock` if not; `Closed` when the stack has gone and nothing is left. Notices are skipped.
+    /// [`Udp::recv_wait`] and the endpoint's error bit too: for a socket that may be connected, whose blocked call ends with `ECONNREFUSED` when a port
+    /// unreachable comes back. A caller waits on this only after it has found the bit down (`error_pending`), or it would not wait at all.
+    pub fn recv_wait_with_error(&self) -> (u64, u32) {
+        (
+            self.ch,
+            signals::READABLE | signals::PEER_CLOSED | pn::udp_bits::ERROR,
+        )
+    }
+
+    /// The next datagram: `WouldBlock` if none is queued, `Closed` when the stack has gone and nothing is left. Notices are skipped.
     pub fn try_recv(&self) -> Result<Datagram, NetError> {
+        let mut buf = FVec::try_with_capacity(proto::net::limits::UDP_MAX)?;
+        buf.try_resize(proto::net::limits::UDP_MAX, 0)?;
+        let r = self.try_recv_into(&mut buf, false)?;
+        buf.truncate(r.len.min(buf.len()));
+        Ok(Datagram {
+            src: r.src,
+            port: r.port,
+            payload: buf,
+            dropped: r.dropped,
+        })
+    }
+
+    /// The next datagram, read into `buf` (NET-SPEC 7.5): `WouldBlock` if none is queued, `Closed` when the stack has gone and nothing is left. The message is
+    /// read once, into a buffer on the stack (the header is parsed there), and its payload copied to `buf`: nothing is allocated. What does not fit is dropped,
+    /// and [`Received::len`] says how long the datagram was. With `peek` the datagram stays queued (`channel_read`'s PEEK, IPK3), so the next call sees it again.
+    /// Notices are skipped.
+    pub fn try_recv_into(&self, buf: &mut [u8], peek: bool) -> Result<Received, NetError> {
+        const MSG: usize = pn::EP_EVENT_HEADER + proto::net::limits::UDP_MAX;
+        let mut msg = [0u8; MSG];
         loop {
             // (looked at before the read: a close seen with nothing queued after it is the end)
             let closed = peer_closed(self.ch);
-            let taken = {
-                let _one = self.reading.lock();
-                try_event(self.ch)?
+            let _one = self.reading.lock();
+            let rd = if peek {
+                sys::channel_peek(self.ch, msg.as_mut_ptr(), msg.len())
+            } else {
+                sys::channel_read(
+                    self.ch,
+                    msg.as_mut_ptr(),
+                    msg.len(),
+                    core::ptr::null_mut(),
+                    0,
+                )
             };
-            let Some(b) = taken else {
+            if rd.status == Status::ShouldWait.code() {
                 return Err(if closed {
                     NetError::Closed
                 } else {
                     NetError::WouldBlock
                 });
-            };
-            match pn::decode_ep_event(&b) {
-                Some(EpEvent::Recv {
+            }
+            if rd.status != 0 {
+                return Err(NetError::Closed);
+            }
+            let got = rd.a1.min(msg.len());
+            match pn::take_datagram(&msg[..got], buf) {
+                pn::Taken::Datagram {
                     dropped,
                     src,
                     port,
-                    payload,
-                }) => {
-                    return Ok(Datagram {
+                    len,
+                } => {
+                    return Ok(Received {
                         src,
                         port,
-                        payload: FVec::try_from_slice(payload)?,
+                        len,
                         dropped,
                     })
                 }
-                Some(EpEvent::Notice { .. }) => continue,
-                _ => return Err(NetError::Garbled),
+                // a notice in front of the datagram is taken out of the way (a peek leaves it, so it is read for real here)
+                pn::Taken::Notice => {
+                    if peek {
+                        let _ = sys::channel_read(
+                            self.ch,
+                            msg.as_mut_ptr(),
+                            msg.len(),
+                            core::ptr::null_mut(),
+                            0,
+                        );
+                    }
+                }
+                // (a garbled message is taken out as well, a peek's too: it is never left to fail every later call)
+                pn::Taken::Garbled => {
+                    if peek {
+                        let _ = sys::channel_read(
+                            self.ch,
+                            msg.as_mut_ptr(),
+                            msg.len(),
+                            core::ptr::null_mut(),
+                            0,
+                        );
+                    }
+                    return Err(NetError::Garbled);
+                }
             }
         }
+    }
+
+    /// `Query`: the stack's record of the endpoint (a call, answered at once): the binding, the peer if connected and the pending error. With `take_error` the
+    /// error is taken, once for every holder of the endpoint, and the error bit goes down ([`Udp::error_pending`]).
+    pub fn query(&self, take_error: bool) -> Result<pn::QueryReply, NetError> {
+        let (status, body) = ep_call(self.ch, &pn::encode_query(take_error), &[], u64::MAX)?;
+        if status != 0 {
+            return Err(NetError::Stack(status));
+        }
+        pn::decode_query_reply(&body).ok_or(NetError::Garbled)
+    }
+
+    /// Connect to `peer`, or (`None`) disconnect (a call, answered at once): from then on the stack delivers only the peer's datagrams (NET-SPEC 6.6).
+    pub fn connect(&self, peer: Option<([u8; 4], u16)>) -> Result<(), NetError> {
+        let (status, _) = ep_call(self.ch, &pn::encode_connect_udp(peer), &[], u64::MAX)?;
+        match status {
+            0 => Ok(()),
+            s => Err(NetError::Stack(s)),
+        }
+    }
+
+    /// Whether the endpoint's error bit is up: a port unreachable came back from its peer and `Query` has not taken it.
+    pub fn error_pending(&self) -> bool {
+        let r = sys::object_signals(self.ch);
+        r.status == 0 && r.a1 as u32 & pn::udp_bits::ERROR != 0
     }
 
     pub fn channel(&self) -> u64 {
@@ -913,6 +1012,44 @@ impl Stream {
             // (the bit was set before the end of the stream, so it is seen with it: no wait, and no notice that another holder read first)
             Some(Status::PeerClosed) => self.end_of_stream(),
             _ => Err(NetError::Sys(r.status)),
+        }
+    }
+
+    /// `try_read` into a vector (`socket_readv`, IPK3): the bytes are scattered over `iov` (`(address, length)` pairs, at most `SOCKET_IO_MAX` bytes in all). With `peek` they are
+    /// copied and not taken (`MSG_PEEK`). The answers are `try_read`'s.
+    pub fn try_readv(&self, iov: &[[u64; 2]], peek: bool) -> Result<usize, NetError> {
+        let flags = if peek {
+            abi::socket_read_flags::PEEK
+        } else {
+            0
+        };
+        let r = sys::socket_xferv(self.sock, false, iov, flags);
+        match r.status() {
+            Some(Status::Ok) => Ok(r.a1),
+            Some(Status::ShouldWait) => Err(NetError::WouldBlock),
+            Some(Status::PeerClosed) => self.end_of_stream(),
+            _ => Err(NetError::Sys(r.status)),
+        }
+    }
+
+    /// `try_write` from a vector (`socket_writev`, IPK3): what fits of the gathered segments (at most `SOCKET_IO_MAX` bytes in all). The answers are `try_write`'s.
+    pub fn try_writev(&self, iov: &[[u64; 2]]) -> Result<usize, NetError> {
+        let w = sys::socket_xferv(self.sock, true, iov, 0);
+        match w.status() {
+            Some(Status::Ok) if w.a1 > 0 => Ok(w.a1),
+            Some(Status::Ok) | Some(Status::ShouldWait) => Err(NetError::WouldBlock),
+            Some(Status::PeerClosed) => Err(NetError::Stack(pn::status::CONN_RESET)),
+            _ => Err(NetError::Sys(w.status)),
+        }
+    }
+
+    /// The capacity of this end's inbound queue (`socket_set_capacity`, IPK2): what the stack may queue for the program before it reads. The stack never grows it itself (OD442).
+    pub fn set_capacity(&self, bytes: u64) -> Result<(), NetError> {
+        let r = sys::socket_set_capacity(self.sock, bytes);
+        if r.status == 0 {
+            Ok(())
+        } else {
+            Err(NetError::Sys(r.status))
         }
     }
 

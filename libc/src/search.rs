@@ -340,6 +340,15 @@ pub struct IoVec {
     len: usize,
 }
 
+/// The vector as the pairs of `(address, length)` the kernel's vectored calls take (the layout of `IoVec` is theirs).
+unsafe fn iovs<'a>(iov: *const IoVec, n: c_int) -> &'a [[u64; 2]] {
+    if n == 0 {
+        &[]
+    } else {
+        core::slice::from_raw_parts(iov as *const [u64; 2], n as usize)
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn writev(fd: c_int, iov: *const IoVec, n: c_int) -> isize {
     if !(0..=1024).contains(&n) || (n > 0 && iov.is_null()) {
@@ -356,6 +365,10 @@ pub unsafe extern "C" fn writev(fd: c_int, iov: *const IoVec, n: c_int) -> isize
         }
     };
     if let Some(done) = fd::writev_file(fd, n as usize, part) {
+        return done;
+    }
+    // (a pipe, a `socketpair` or a socket: one `socket_writev` for all the parts, so that a vector is one write: never interleaved with another's when it is at most `PIPE_BUF`)
+    if let Some(done) = fd::writev_entry(fd, iovs(iov, n)) {
         return done;
     }
     let mut total: isize = 0;
@@ -381,6 +394,10 @@ pub unsafe extern "C" fn readv(fd: c_int, iov: *const IoVec, n: c_int) -> isize 
     if !(0..=1024).contains(&n) || (n > 0 && iov.is_null()) {
         errno::set(EINVAL);
         return -1;
+    }
+    // (a pipe, a `socketpair` or a socket: one `socket_readv`, which returns what is there and does not wait for the second buffer to fill)
+    if let Some(done) = fd::readv_entry(fd, iovs(iov, n)) {
+        return done;
     }
     let mut total: isize = 0;
     for i in 0..n as usize {

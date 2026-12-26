@@ -725,6 +725,8 @@ pub fn pair_shutdown(fd: c_int, how: c_int) -> Option<c_int> {
     }
     if how == 0 || how == 2 {
         s.flags.set(SHUT_RD, true);
+        // (the peer's writes fail with `EPIPE` from now on, whoever holds it: a level on its end (SKT4, OD401 (2)))
+        rt::sys::object_signal_peer(s.h, 0, sockshim::PEER_SHUT_RD);
     }
     if how >= 1 {
         rt::sys::socket_shutdown(s.h);
@@ -827,6 +829,12 @@ fn stream_err(status: i32) -> i32 {
     } else {
         status
     }
+}
+
+/// Fail with the errno `e` itself (`fail` takes a status).
+fn efail(e: c_int) -> c_int {
+    errno::set(e);
+    -1
 }
 
 fn fail(status: impl Into<i32>) -> c_int {
@@ -1412,10 +1420,10 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize
                 errno::set(9);
                 return -1;
             }
-            let (h, shut) = (s.h, s.shut_wr.load(Ordering::Relaxed));
+            let (h, shut, pair) = (s.h, s.shut_wr.load(Ordering::Relaxed), s.pair);
             let gate = s.flags.gate();
             drop(s); // (as in `read`)
-            write_stream(h, shut, data, false, gate)
+            write_stream(h, shut, data, false, gate, pair)
         }
         Entry::Socket(s) => crate::socket::send_signalling(s, data, false, None, false),
         Entry::Special(s) => s.write(data),
@@ -1456,6 +1464,20 @@ fn write_stream(
     data: &[u8],
     nosignal: bool,
     gate: crate::descflags::Gate,
+    pair: bool,
+) -> isize {
+    let iov = [[data.as_ptr() as u64, data.len() as u64]];
+    write_streamv(h, shut, &iov, nosignal, gate, pair)
+}
+
+/// [`write_stream`] from a vector: one `socket_writev` for all the parts (a `writev`, a `sendmsg`).
+fn write_streamv(
+    h: u64,
+    shut: bool,
+    iov: &[[u64; 2]],
+    nosignal: bool,
+    gate: crate::descflags::Gate,
+    pair: bool,
 ) -> isize {
     let r = if shut {
         if !nosignal {
@@ -1463,7 +1485,7 @@ fn write_stream(
         }
         Err(32) // EPIPE
     } else {
-        crate::sig::stream_write(h, data, nosignal, gate)
+        crate::sig::stream_writev(h, iov, nosignal, gate, pair)
     };
     match r {
         Ok(w) => w as isize,
@@ -1474,21 +1496,24 @@ fn write_stream(
     }
 }
 
-/// `send` on a `socketpair`'s end (`None`: `fd` is not one).
-pub fn pair_send(fd: c_int, data: &[u8], nosignal: bool, dontwait: bool) -> Option<isize> {
+/// `send` on a `socketpair`'s end, from a vector (`None`: `fd` is not one).
+pub fn pair_sendv(fd: c_int, iov: &[[u64; 2]], nosignal: bool, dontwait: bool) -> Option<isize> {
     let s = pair_of(fd)?;
-    let (h, shut) = (s.h, s.shut_wr.load(Ordering::Relaxed));
+    let (h, shut, pair) = (s.h, s.shut_wr.load(Ordering::Relaxed), s.pair);
     let gate = s.flags.gate().dontwait(dontwait);
     drop(s); // (as in `read`)
-    Some(write_stream(h, shut, data, nosignal, gate))
+    Some(write_streamv(h, shut, iov, nosignal, gate, pair))
 }
 
-/// `recv` on a `socketpair`'s end (`None`: `fd` is not one).
-pub unsafe fn pair_recv(fd: c_int, buf: *mut u8, n: usize, dontwait: bool) -> Option<isize> {
+/// `recv` on a `socketpair`'s end, into a vector (`None`: `fd` is not one). `peek` is `MSG_PEEK` and `waitall` `MSG_WAITALL`.
+pub fn pair_recvv(
+    fd: c_int,
+    iov: &[[u64; 2]],
+    peek: bool,
+    waitall: bool,
+    dontwait: bool,
+) -> Option<isize> {
     let s = pair_of(fd)?;
-    if n == 0 {
-        return Some(0);
-    }
     let h = s.h;
     if let Err(e) = s.share() {
         errno::set(e);
@@ -1496,7 +1521,106 @@ pub unsafe fn pair_recv(fd: c_int, buf: *mut u8, n: usize, dontwait: bool) -> Op
     }
     let gate = s.flags.gate().dontwait(dontwait);
     drop(s); // (as in `read`)
-    Some(read_stream(fd, h, buf, n, gate, true))
+    Some(read_streamv(h, iov, peek, waitall && !peek, gate, true))
+}
+
+/// Read from a stream's handle into a vector (`readv`, `recvmsg`): one `socket_readv` for all the parts, and with `waitall` (`MSG_WAITALL`) as many as it takes to fill them, unless the
+/// stream ends, a handler runs or an error comes after something was read. `pair` is a `socketpair`'s end (`SHUT_RD` ends a read).
+fn read_streamv(
+    h: u64,
+    iov: &[[u64; 2]],
+    peek: bool,
+    waitall: bool,
+    gate: crate::descflags::Gate,
+    pair: bool,
+) -> isize {
+    let Some(total) = crate::sig::iov_total(iov) else {
+        return efail(22) as isize;
+    };
+    let mut done = 0usize;
+    loop {
+        let window;
+        let part = if done == 0 {
+            iov
+        } else {
+            match crate::sig::iov_window(iov, done, total - done) {
+                Ok(w) => {
+                    window = w;
+                    &window[..]
+                }
+                Err(e) => {
+                    return if done > 0 {
+                        done as isize
+                    } else {
+                        efail(e) as isize
+                    }
+                }
+            }
+        };
+        match crate::sig::stream_readv(h, part, peek, gate, pair) {
+            Ok(n) => {
+                done += n;
+                if n == 0 || !waitall || done >= total {
+                    return done as isize;
+                }
+            }
+            Err(e) => {
+                return if done > 0 {
+                    done as isize
+                } else {
+                    efail(e) as isize
+                }
+            }
+        }
+    }
+}
+
+/// `readv` of a pipe's end, a `socketpair`'s end or a socket, as one call that moves one message's worth (`None`: the parts are read one after the other: a file, a terminal,
+/// a descriptor of a kind that is not a stream).
+pub(crate) fn readv_entry(fd: c_int, iov: &[[u64; 2]]) -> Option<isize> {
+    match lookup(fd)? {
+        Entry::Stream(s) if !s.tty => {
+            if s.kind == Kind::PipeWrite {
+                errno::set(9);
+                return Some(-1);
+            }
+            let (h, pair) = (s.h, s.pair);
+            if pair {
+                if let Err(e) = s.share() {
+                    errno::set(e);
+                    return Some(-1);
+                }
+            }
+            let gate = s.flags.gate();
+            drop(s); // (as in `read`)
+            Some(read_streamv(h, iov, false, false, gate, pair))
+        }
+        Entry::Socket(s) => Some(crate::socket::sock_recvv(
+            &s,
+            iov,
+            crate::socket::RecvFlags::default(),
+            None,
+        )),
+        _ => None,
+    }
+}
+
+/// `writev` to a pipe's end, a `socketpair`'s end or a socket, as one write (`None`: a file or another kind: the parts are written one after the other).
+pub(crate) fn writev_entry(fd: c_int, iov: &[[u64; 2]]) -> Option<isize> {
+    match lookup(fd)? {
+        Entry::Stream(s) => {
+            if s.kind == Kind::PipeRead {
+                errno::set(9);
+                return Some(-1);
+            }
+            let (h, shut, pair) = (s.h, s.shut_wr.load(Ordering::Relaxed), s.pair);
+            let gate = s.flags.gate();
+            drop(s); // (as in `read`)
+            Some(write_streamv(h, shut, iov, false, gate, pair))
+        }
+        Entry::Socket(s) => Some(crate::socket::send_signallingv(s, iov, false, None, false)),
+        _ => None,
+    }
 }
 
 /// `writev` to a file, at one hold of the position, so that the mode looked at is the mode written in (`None`: `fd` is not a file). Appending, the
@@ -2202,6 +2326,97 @@ pub extern "C" fn fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
     }
 }
 
+/// `ioctl(FIONREAD)` and `ioctl(SIOCOUTQ)` (SKT4): the bytes a pipe's end, a `socketpair`'s end or a socket has queued to read, and the bytes it wrote that the other end has not taken
+/// (the SOCKET topic of its kernel socket, read in one hold of the pair). A pipe has no `SIOCOUTQ` (`ENOTTY`, as Linux's). A terminal and the other kinds answer what they did before (`ENOTTY`).
+pub(crate) unsafe fn ioctl_count(fd: c_int, outq: bool, out: *mut c_int) -> c_int {
+    let n = match lookup(fd) {
+        None => return efail(9),
+        Some(Entry::Stream(s)) if !s.tty => {
+            if outq && matches!(s.kind, Kind::PipeRead | Kind::PipeWrite) {
+                return efail(25);
+            }
+            let r = match rt::sys::socket_record(s.h) {
+                Ok(r) => r,
+                Err(_) => return efail(9),
+            };
+            // (a pipe's write end counts what its peer holds, as Linux counts the pipe's)
+            let n = if outq || s.kind == Kind::PipeWrite {
+                r.peer_written.saturating_sub(r.peer_read)
+            } else {
+                r.queued
+            };
+            n.min(c_int::MAX as u64) as c_int
+        }
+        Some(Entry::Socket(s)) => match crate::socket::sock_count(&s, outq) {
+            Ok(n) => n,
+            Err(e) => return efail(e),
+        },
+        Some(_) => return efail(25),
+    };
+    if out.is_null() {
+        return efail(14);
+    }
+    *out = n;
+    0
+}
+
+const F_SETPIPE_SZ: c_int = 1031;
+const F_GETPIPE_SZ: c_int = 1032;
+/// `/proc/sys/fs/pipe-max-size`: the largest a pipe can be made without privilege. There is no privilege here, so it is the largest there is.
+const PIPE_MAX_SIZE: c_int = 1 << 20;
+
+/// `F_SETPIPE_SZ` and `F_GETPIPE_SZ` (SKT4) on a pipe's end. The size is the capacity of the pipe's read end (`socket_set_capacity`, IPK2), which only a holder of the read end can set:
+/// a write end answers `F_GETPIPE_SZ` from what the other end could take, and `F_SETPIPE_SZ` with `EPERM` (the kernel gives a writer no way to size the reader's queue). Linux rounds a
+/// size up to a power of two (at least one page) and refuses more than the maximum (`EPERM`) and less than what is queued (`EBUSY`).
+fn pipe_size(s: &Stream, cmd: c_int, arg: c_int) -> c_int {
+    if !matches!(s.kind, Kind::PipeRead | Kind::PipeWrite) {
+        return efail(9); // EBADF, as for any descriptor that is not a pipe
+    }
+    let Ok(r) = rt::sys::socket_record(s.h) else {
+        return efail(9);
+    };
+    if cmd == F_GETPIPE_SZ {
+        let cap = if s.kind == Kind::PipeRead {
+            r.capacity
+        } else {
+            // (the read end's capacity: what is queued there and what it could still take)
+            let n = r.peer_written.saturating_sub(r.peer_read) + r.peer_room;
+            // (a reader that has closed has no room to report: the default, which is what a pipe is unless its reader resized it)
+            if n == 0 {
+                rt::abi::limits::SOCKET_CAPACITY_DEFAULT as u64
+            } else {
+                n
+            }
+        };
+        return cap
+            .next_multiple_of(rt::abi::limits::SOCKET_PAGE as u64)
+            .min(c_int::MAX as u64) as c_int;
+    }
+    if arg < 0 {
+        return efail(22);
+    }
+    if arg > PIPE_MAX_SIZE {
+        return efail(1); // EPERM
+    }
+    if s.kind == Kind::PipeWrite {
+        return efail(1); // EPERM: see above
+    }
+    let size = (arg as u32)
+        .max(rt::abi::limits::SOCKET_PAGE as u32)
+        .next_power_of_two();
+    if u64::from(size) < r.queued {
+        return efail(16); // EBUSY
+    }
+    let c = rt::sys::socket_set_capacity(s.h, u64::from(size));
+    if c.status != 0 {
+        return efail(match Status::from_code(c.status) {
+            Some(Status::NoMemory | Status::Quota) => 12,
+            _ => 22,
+        });
+    }
+    size as c_int
+}
+
 /// `fcntl` on a standard stream, a pipe's end or a `socketpair`'s: the access mode and `O_NONBLOCK`.
 fn stream_fcntl(s: &Stream, cmd: c_int, arg: c_int) -> c_int {
     const O_NONBLOCK: c_int = 0o4000;
@@ -2219,6 +2434,7 @@ fn stream_fcntl(s: &Stream, cmd: c_int, arg: c_int) -> c_int {
             0
         }
         1 | 2 => 0, // F_GETFD / F_SETFD
+        F_SETPIPE_SZ | F_GETPIPE_SZ => pipe_size(s, cmd, arg),
         _ => fail(-4),
     }
 }

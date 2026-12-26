@@ -390,7 +390,7 @@ fn get(fd: c_int) -> Result<SockRef, c_int> {
     }
 }
 
-unsafe fn addr_in(addr: *const c_void, len: u32) -> Result<([u8; 4], u16), c_int> {
+pub(crate) unsafe fn addr_in(addr: *const c_void, len: u32) -> Result<([u8; 4], u16), c_int> {
     if addr.is_null() {
         return Err(EINVAL);
     }
@@ -398,7 +398,12 @@ unsafe fn addr_in(addr: *const c_void, len: u32) -> Result<([u8; 4], u16), c_int
     sockshim::parse_sockaddr_in(b)
 }
 
-unsafe fn put_addr(addr: *mut c_void, len: *mut u32, a: ([u8; 4], u16)) {
+/// Whether the address names the family `AF_UNSPEC` (a datagram socket's disconnect).
+unsafe fn family_is_unspec(addr: *const c_void, len: u32) -> bool {
+    !addr.is_null() && len >= 2 && core::ptr::read_unaligned(addr as *const u16) == 0
+}
+
+pub(crate) unsafe fn put_addr(addr: *mut c_void, len: *mut u32, a: ([u8; 4], u16)) {
     if addr.is_null() || len.is_null() {
         return;
     }
@@ -461,16 +466,34 @@ pub unsafe extern "C" fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_
         Ok(s) => s,
         Err(e) => return fail(e),
     };
-    let (a, port) = match addr_in(addr, len) {
-        Ok(x) => x,
-        Err(e) => return fail(e),
+    // (`connect` of a datagram socket to `AF_UNSPEC` disconnects it: its address is not read)
+    let (a, port) = if !sock.stream && family_is_unspec(addr, len) {
+        ([0; 4], 0)
+    } else {
+        match addr_in(addr, len) {
+            Ok(x) => x,
+            Err(e) => return fail(e),
+        }
     };
     if !sock.stream {
         if let Err(e) = ensure_udp(&sock) {
             return fail(e);
         }
-        sock.rx.lock().peer = Some((a, port));
-        sock.tx.lock().peer = Some((a, port));
+        // the stack keeps the peer and drops the others' datagrams (NET-SPEC 6.6); the library keeps it only as the destination of a send
+        let ep = sock.endpoint();
+        let Some(Ep::Udp(u)) = ep.as_deref() else {
+            return fail(EINVAL);
+        };
+        let peer = if family_is_unspec(addr, len) {
+            None
+        } else {
+            Some((a, port))
+        };
+        if let Err(e) = u.connect(peer) {
+            return fail(errno_of_net(e));
+        }
+        sock.rx.lock().peer = peer;
+        sock.tx.lock().peer = peer;
         return 0;
     }
     let ctl = sock.ctl.lock();
@@ -520,6 +543,7 @@ pub unsafe extern "C" fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_
             if linger == Linger::Abort {
                 let _ = st.set_option(proto::net::option::LINGER_ABORT, 1);
             }
+            size_receive_end(&st, rcv);
             Arc::new(Ep::Stream(st))
         }
         Err(e) => return fail(e),
@@ -555,6 +579,15 @@ pub unsafe extern "C" fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_
                 }
             }
         }
+    }
+}
+
+/// `SO_RCVBUF`'s other half (SKT4, OD442 (2)): the stack keeps the size the program stored for its own receive buffer, and the library's end of the connection holds as many bytes
+/// as `getsockopt` reports (the stored size doubled, as Linux does), so that a large window is not throttled by the kernel socket's 64 KiB. The stack never grows this end itself.
+/// With nothing stored the end keeps its default.
+fn size_receive_end(st: &Stream, stored: u32) {
+    if stored != 0 {
+        let _ = st.set_capacity(u64::from(stored) * 2);
     }
 }
 
@@ -638,6 +671,8 @@ pub unsafe extern "C" fn accept4(
         }
     };
     let remote = stream.remote();
+    // (the listener's `SO_RCVBUF` is the accepted connection's)
+    size_receive_end(&stream, sock.shared.lock().rcv_buf);
     let new = SockObj::new(
         true,
         flags & sockshim::SOCK_NONBLOCK != 0,
@@ -674,6 +709,104 @@ fn connected(st: &Stream, nonblock: bool, deadline: u64, ms: u64) -> Result<(), 
     }
 }
 
+/// What a receive was asked for (`recv`'s flags, `readv`'s none).
+#[derive(Clone, Copy, Default)]
+pub struct RecvFlags {
+    /// `MSG_DONTWAIT`: this call does not wait, whatever the descriptor's mode.
+    pub dontwait: bool,
+    /// `MSG_PEEK`: the bytes (a datagram) are copied and stay queued.
+    pub peek: bool,
+    /// `MSG_WAITALL` (a stream): wait for every byte asked for, unless the stream ends, a signal's handler runs or an error comes.
+    pub waitall: bool,
+    /// `MSG_TRUNC`: a datagram's result is its whole length, even when only a part of it fitted.
+    pub trunc: bool,
+}
+
+/// What a receive learned beside its bytes.
+#[derive(Default)]
+pub struct RecvInfo {
+    /// A datagram's source.
+    pub from: Option<([u8; 4], u16)>,
+    /// A datagram was longer than the buffers (`MSG_TRUNC` in `msg_flags`).
+    pub truncated: bool,
+}
+
+/// Copy `src` over the segments `iov`, by the kernel (a private socket pair: written whole at one end, read into the segments from the other), so that a bad address is
+/// `EFAULT` and not a fault of the program, as Linux has it. How many bytes went: the segments' room or `src`, whichever is less.
+fn scatter(src: &[u8], iov: &[[u64; 2]]) -> Result<usize, c_int> {
+    use rt::abi::status::Status;
+    let Some(room) = crate::sig::iov_total(iov) else {
+        return Err(EINVAL);
+    };
+    let n = src.len().min(room);
+    if n == 0 {
+        return Ok(0);
+    }
+    let c = rt::sys::socket_create();
+    if c.status != 0 {
+        return Err(ENOMEM);
+    }
+    let (w, r) = (c.a1 as u64, c.a2 as u64);
+    let out = (|| {
+        let wr = rt::sys::socket_write(w, src.as_ptr(), n);
+        if wr.status != 0 || wr.a1 != n {
+            return Err(ENOMEM);
+        }
+        let got = rt::sys::socket_xferv(r, false, iov, 0);
+        match Status::from_code(got.status) {
+            Some(Status::Ok) => Ok(got.a1.min(n)),
+            Some(Status::InvalidArgs) => Err(EFAULT),
+            _ => Err(5),
+        }
+    })();
+    rt::sys::handle_close(w);
+    rt::sys::handle_close(r);
+    out
+}
+
+/// The segments `iov` joined into `out`, by the kernel (as [`scatter`]): `EFAULT` for a bad address. `out` is as long as the segments' sum.
+fn gather(iov: &[[u64; 2]], out: &mut [u8]) -> Result<(), c_int> {
+    use rt::abi::status::Status;
+    if out.is_empty() {
+        return Ok(());
+    }
+    let c = rt::sys::socket_create();
+    if c.status != 0 {
+        return Err(ENOMEM);
+    }
+    let (w, r) = (c.a1 as u64, c.a2 as u64);
+    let res = (|| {
+        let put = rt::sys::socket_xferv(w, true, iov, 0);
+        match Status::from_code(put.status) {
+            Some(Status::Ok) if put.a1 == out.len() => {}
+            Some(Status::InvalidArgs) => return Err(EFAULT),
+            _ => return Err(5),
+        }
+        let got = rt::sys::socket_read(r, out.as_mut_ptr(), out.len());
+        if got.status == 0 && got.a1 == out.len() {
+            Ok(())
+        } else {
+            Err(5)
+        }
+    })();
+    rt::sys::handle_close(w);
+    rt::sys::handle_close(r);
+    res
+}
+
+/// The pending error of a datagram endpoint, taken: `ECONNREFUSED` if a port unreachable came back from its peer, once for every holder (the stack takes
+/// it, and the endpoint's error bit goes down). Nothing if the bit is down or another holder took the error first.
+fn udp_take_error(u: &Udp) -> Result<(), c_int> {
+    if !u.error_pending() {
+        return Ok(());
+    }
+    match u.query(true) {
+        Ok(q) if q.error != 0 => Err(sockshim::errno_of_status(q.error)),
+        Ok(_) => Ok(()),
+        Err(e) => Err(errno_of_net(e)),
+    }
+}
+
 /// Receive on a socket descriptor (`read`, `recv`, `recvfrom`). `from` receives the datagram's source.
 pub fn sock_recv(
     sock: &SockRef,
@@ -681,52 +814,138 @@ pub fn sock_recv(
     dontwait: bool,
     from: Option<&mut Option<([u8; 4], u16)>>,
 ) -> isize {
+    let mut info = RecvInfo::default();
+    let r = sock_recvv(
+        sock,
+        &[[buf.as_mut_ptr() as u64, buf.len() as u64]],
+        RecvFlags {
+            dontwait,
+            ..RecvFlags::default()
+        },
+        Some(&mut info),
+    );
+    if r >= 0 {
+        if let (Some(f), Some(a)) = (from, info.from) {
+            *f = Some(a);
+        }
+    }
+    r
+}
+
+/// [`sock_recv`] into a vector (`readv`, `recvmsg`): a stream's bytes are scattered by `socket_readv` (SKT4), a datagram over the segments, the rest dropped (`info.truncated`).
+pub fn sock_recvv(
+    sock: &SockRef,
+    iov: &[[u64; 2]],
+    fl: RecvFlags,
+    mut info: Option<&mut RecvInfo>,
+) -> isize {
+    let Some(total) = crate::sig::iov_total(iov) else {
+        return failn(EINVAL);
+    };
     if sock.shut_rd.load(Ordering::Relaxed) {
         return 0;
     }
     let (ep, _, ms) = SockObj::half(&sock.rx);
-    let nonblock = sock.nonblocking() || dontwait;
+    let nonblock = sock.nonblocking() || fl.dontwait;
     let deadline = deadline_of(ms);
     match ep.as_deref() {
         Some(Ep::Stream(st)) => {
             if let Err(e) = connected(st, nonblock, deadline, ms) {
                 return failn(e);
             }
+            if total == 0 {
+                return 0;
+            }
+            // (a peek ends at the first look: it takes nothing, so going on would see the same bytes)
+            let all = fl.waitall && !fl.peek;
+            let mut done = 0;
+            // (`MSG_TRUNC` on a stream discards the bytes instead of copying them, so the buffer may be NULL: they are read into a scratch buffer, a page a call at most)
+            let mut scratch = [0u8; 4096];
             loop {
-                match st.try_read(buf) {
-                    Ok(n) => return n as isize,
-                    Err(NetError::WouldBlock) => {
-                        if nonblock {
-                            return failn(EAGAIN);
+                let window;
+                let discard = [[
+                    scratch.as_mut_ptr() as u64,
+                    (total - done).min(scratch.len()) as u64,
+                ]];
+                let part = if fl.trunc && !fl.peek {
+                    &discard[..]
+                } else if done == 0 && total <= rt::abi::limits::SOCKET_IO_MAX {
+                    iov
+                } else {
+                    match crate::sig::iov_window(iov, done, rt::abi::limits::SOCKET_IO_MAX) {
+                        Ok(w) => {
+                            window = w;
+                            &window[..]
                         }
-                        if let Err(e) = wait_on(st.read_wait(), deadline, ms) {
-                            return failn(e);
+                        Err(e) => return if done > 0 { done as isize } else { failn(e) },
+                    }
+                };
+                match st.try_readv(part, fl.peek) {
+                    Ok(n) => {
+                        done += n;
+                        if n == 0 || !all || done >= total {
+                            return done as isize;
                         }
                     }
-                    Err(e) => return failn(errno_of_stream(e)),
+                    Err(NetError::WouldBlock) => {
+                        if nonblock {
+                            return if done > 0 {
+                                done as isize
+                            } else {
+                                failn(EAGAIN)
+                            };
+                        }
+                        if let Err(e) = wait_on(st.read_wait(), deadline, ms) {
+                            return if done > 0 { done as isize } else { failn(e) };
+                        }
+                    }
+                    Err(NetError::Sys(s)) if s == rt::abi::status::Status::InvalidArgs.code() => {
+                        return if done > 0 {
+                            done as isize
+                        } else {
+                            failn(EFAULT)
+                        };
+                    }
+                    Err(e) => {
+                        return if done > 0 {
+                            done as isize
+                        } else {
+                            failn(errno_of_stream(e))
+                        }
+                    }
                 }
             }
         }
+        // (the stack filters a connected socket's datagrams: whatever arrives is for this socket)
         Some(Ep::Udp(u)) => loop {
-            match u.try_recv() {
+            // a socket whose peer sent a port unreachable (a pending error stays through a disconnect, as Linux's `sk_err` does) fails the call with `ECONNREFUSED` before it reads (Linux's `sk_err`, taken first)
+            if let Err(e) = udp_take_error(u) {
+                return failn(e);
+            }
+            let mut dg = [0u8; proto::net::limits::UDP_MAX];
+            match u.try_recv_into(&mut dg, fl.peek) {
                 Ok(d) => {
-                    // (the peer as it is now: a `connect` of another thread may have set it while this one waited)
-                    let peer = sock.rx.lock().peer;
-                    if peer.is_some_and(|p| p != (d.src, d.port)) {
-                        continue; // a connected UDP socket sees only its peer's datagrams
+                    let have = d.len.min(dg.len());
+                    let n = match scatter(&dg[..have], iov) {
+                        Ok(n) => n,
+                        Err(e) => return failn(e),
+                    };
+                    let truncated = d.len > n;
+                    if let Some(i) = info.as_deref_mut() {
+                        i.from = Some((d.src, d.port));
+                        i.truncated = truncated;
                     }
-                    let n = d.payload.len().min(buf.len());
-                    buf[..n].copy_from_slice(&d.payload[..n]);
-                    if let Some(f) = from {
-                        *f = Some((d.src, d.port));
-                    }
-                    return n as isize;
+                    return if fl.trunc && truncated {
+                        d.len as isize
+                    } else {
+                        n as isize
+                    };
                 }
                 Err(NetError::WouldBlock) => {
                     if nonblock {
                         return failn(EAGAIN);
                     }
-                    if let Err(e) = wait_on(u.recv_wait(), deadline, ms) {
+                    if let Err(e) = wait_on(u.recv_wait_with_error(), deadline, ms) {
                         return failn(e);
                     }
                 }
@@ -748,7 +967,24 @@ pub fn send_signalling(
     to: Option<([u8; 4], u16)>,
     nosignal: bool,
 ) -> isize {
-    let r = sock_send(&sock, data, dontwait, to);
+    send_signallingv(
+        sock,
+        &[[data.as_ptr() as u64, data.len() as u64]],
+        dontwait,
+        to,
+        nosignal,
+    )
+}
+
+/// [`send_signalling`] from a vector (`writev`, `sendmsg`).
+pub fn send_signallingv(
+    sock: SockRef,
+    iov: &[[u64; 2]],
+    dontwait: bool,
+    to: Option<([u8; 4], u16)>,
+    nosignal: bool,
+) -> isize {
+    let r = sock_sendv(&sock, iov, dontwait, to);
     let broken = r < 0 && errno::get() == EPIPE;
     drop(sock);
     if broken && !nosignal {
@@ -758,7 +994,16 @@ pub fn send_signalling(
     r
 }
 
-pub fn sock_send(sock: &SockRef, data: &[u8], dontwait: bool, to: Option<([u8; 4], u16)>) -> isize {
+/// Send on a socket descriptor from a vector (`write`, `send`, `sendto`, `writev`, `sendmsg`): a stream's bytes are gathered by `socket_writev` (SKT4), a datagram is the segments joined.
+pub fn sock_sendv(
+    sock: &SockRef,
+    iov: &[[u64; 2]],
+    dontwait: bool,
+    to: Option<([u8; 4], u16)>,
+) -> isize {
+    let Some(total) = crate::sig::iov_total(iov) else {
+        return failn(EINVAL);
+    };
     if let Err(e) = ensure_udp(sock) {
         return failn(e);
     }
@@ -770,19 +1015,32 @@ pub fn sock_send(sock: &SockRef, data: &[u8], dontwait: bool, to: Option<([u8; 4
             if let Err(e) = connected(st, nonblock, deadline, ms) {
                 return failn(e);
             }
-            if data.is_empty() {
+            if total == 0 {
                 return 0;
             }
             // the errno of a write that failed: a reset is ECONNRESET, a stack that closed after a clean end EPIPE
             let errno_of = |e: NetError| match e {
                 NetError::Stack(12) if st.was_reset() => ECONNRESET,
                 NetError::Stack(12) => EPIPE,
+                NetError::Sys(s) if s == rt::abi::status::Status::InvalidArgs.code() => EFAULT,
                 e => errno_of_stream(e),
             };
             // blocking: all of it (the C contract of a blocking send); nonblocking: what fits
             let mut done = 0;
-            while done < data.len() {
-                match st.try_write(&data[done..]) {
+            while done < total {
+                let window;
+                let part = if done == 0 && total <= rt::abi::limits::SOCKET_IO_MAX {
+                    iov
+                } else {
+                    match crate::sig::iov_window(iov, done, rt::abi::limits::SOCKET_IO_MAX) {
+                        Ok(w) => {
+                            window = w;
+                            &window[..]
+                        }
+                        Err(e) => return if done > 0 { done as isize } else { failn(e) },
+                    }
+                };
+                match st.try_writev(part) {
                     Ok(n) => {
                         done += n;
                         if nonblock {
@@ -814,14 +1072,23 @@ pub fn sock_send(sock: &SockRef, data: &[u8], dontwait: bool, to: Option<([u8; 4
             done as isize
         }
         Some(Ep::Udp(u)) => {
+            // a socket whose peer sent a port unreachable (a pending error stays through a disconnect, as Linux's `sk_err` does) fails the next call with `ECONNREFUSED`, and the datagram is not sent
+            if let Err(e) = udp_take_error(u) {
+                return failn(e);
+            }
             let Some((a, p)) = to.or(peer) else {
                 return failn(EDESTADDRREQ);
             };
-            if data.len() > proto::net::limits::UDP_MAX {
+            if total > proto::net::limits::UDP_MAX {
                 return failn(EMSGSIZE);
             }
-            match u.send_to(a, p, data) {
-                Ok(()) => data.len() as isize,
+            // (a datagram is one message: the segments are joined, and the sum is at most UDP_MAX)
+            let mut joined = [0u8; proto::net::limits::UDP_MAX];
+            if let Err(e) = gather(iov, &mut joined[..total]) {
+                return failn(e);
+            }
+            match u.send_to(a, p, &joined[..total]) {
+                Ok(()) => total as isize,
                 Err(e) => failn(errno_of_net(e)),
             }
         }
@@ -829,15 +1096,113 @@ pub fn sock_send(sock: &SockRef, data: &[u8], dontwait: bool, to: Option<([u8; 4
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn send(fd: c_int, buf: *const c_void, n: usize, flags: c_int) -> isize {
-    sendto(fd, buf, n, flags, core::ptr::null(), 0)
+pub(crate) const MSG_PEEK: c_int = 2;
+pub(crate) const MSG_TRUNC: c_int = 0x20;
+pub(crate) const MSG_DONTWAIT: c_int = 0x40;
+const MSG_EOR: c_int = 0x80;
+pub(crate) const MSG_WAITALL: c_int = 0x100;
+pub(crate) const MSG_NOSIGNAL: c_int = 0x4000;
+const MSG_MORE: c_int = 0x8000;
+const MSG_DONTROUTE: c_int = 4;
+const MSG_CONFIRM: c_int = 0x800;
+/// `recvmmsg` only: wait for the first message and take the others that are there.
+pub(crate) const MSG_WAITFORONE: c_int = 0x10000;
+/// `recvmsg` only: the descriptors of an `SCM_RIGHTS` message are close-on-exec (none arrive before SKT8, so it says nothing yet).
+const MSG_CMSG_CLOEXEC: c_int = 0x4000_0000;
+
+/// What a `send` flag word asks for: `(dontwait, nosignal)`. `MSG_OOB` has no meaning for these sockets (`EOPNOTSUPP`); the flags that only hint (`MSG_MORE`, `MSG_EOR`,
+/// `MSG_DONTROUTE`, `MSG_CONFIRM`) are taken and change nothing, as on a stream or a loopback that has no use for them.
+pub(crate) fn send_flags(flags: c_int) -> Result<(bool, bool), c_int> {
+    if flags & !(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_MORE | MSG_EOR | MSG_DONTROUTE | MSG_CONFIRM)
+        != 0
+    {
+        return Err(EOPNOTSUPP);
+    }
+    Ok((flags & MSG_DONTWAIT != 0, flags & MSG_NOSIGNAL != 0))
 }
 
-const MSG_DONTWAIT: c_int = 0x40;
-const MSG_NOSIGNAL: c_int = 0x4000;
-const MSG_OOB: c_int = 1;
-const MSG_PEEK: c_int = 2;
+/// What a `recv` flag word asks for. `MSG_OOB` and `MSG_ERRQUEUE` are `EOPNOTSUPP`; `MSG_NOSIGNAL` says nothing of a receive and Linux takes it.
+pub(crate) fn recv_flags(flags: c_int) -> Result<RecvFlags, c_int> {
+    if flags
+        & !(MSG_PEEK
+            | MSG_TRUNC
+            | MSG_DONTWAIT
+            | MSG_WAITALL
+            | MSG_NOSIGNAL
+            | MSG_WAITFORONE
+            | MSG_CMSG_CLOEXEC)
+        != 0
+    {
+        return Err(EOPNOTSUPP);
+    }
+    Ok(RecvFlags {
+        dontwait: flags & MSG_DONTWAIT != 0,
+        peek: flags & MSG_PEEK != 0,
+        waitall: flags & MSG_WAITALL != 0,
+        trunc: flags & MSG_TRUNC != 0,
+    })
+}
+
+/// Send `iov` on the socket or `socketpair` end `fd`, to `to` for a datagram: `sendto`, `sendmsg`.
+pub(crate) unsafe fn send_fd(
+    fd: c_int,
+    iov: &[[u64; 2]],
+    flags: c_int,
+    to: Option<([u8; 4], u16)>,
+) -> isize {
+    let (dontwait, nosignal) = match send_flags(flags) {
+        Ok(f) => f,
+        Err(e) => {
+            // (a descriptor that is not a socket is `ENOTSOCK` before a flag is `EOPNOTSUPP`)
+            return match get(fd) {
+                Err(e2) if !crate::fd::is_pair(fd) => failn(e2),
+                _ => failn(e),
+            };
+        }
+    };
+    if crate::fd::is_pair(fd) {
+        // (a stream: no address)
+        if to.is_some() {
+            return failn(EISCONN);
+        }
+        if let Some(r) = crate::fd::pair_sendv(fd, iov, nosignal, dontwait) {
+            return r;
+        }
+    }
+    let sock = match get(fd) {
+        Ok(s) => s,
+        Err(e) => return failn(e),
+    };
+    send_signallingv(sock, iov, dontwait, to, nosignal)
+}
+
+/// Receive into `iov` from the socket or `socketpair` end `fd`: `recvfrom`, `recvmsg`. A datagram's source and whether it was cut are in `info`.
+pub(crate) unsafe fn recv_fd(
+    fd: c_int,
+    iov: &[[u64; 2]],
+    flags: c_int,
+    info: &mut RecvInfo,
+) -> isize {
+    let fl = match recv_flags(flags) {
+        Ok(f) => f,
+        Err(e) => {
+            return match get(fd) {
+                Err(e2) if !crate::fd::is_pair(fd) => failn(e2),
+                _ => failn(e),
+            };
+        }
+    };
+    if crate::fd::is_pair(fd) {
+        if let Some(r) = crate::fd::pair_recvv(fd, iov, fl.peek, fl.waitall, fl.dontwait) {
+            return r;
+        }
+    }
+    let sock = match get(fd) {
+        Ok(s) => s,
+        Err(e) => return failn(e),
+    };
+    sock_recvv(&sock, iov, fl, Some(info))
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn sendto(
@@ -848,36 +1213,13 @@ pub unsafe extern "C" fn sendto(
     to: *const c_void,
     tolen: u32,
 ) -> isize {
-    if crate::fd::is_pair(fd) {
-        // (a stream: no address)
-        if flags & !(MSG_NOSIGNAL | MSG_DONTWAIT) != 0 {
-            return failn(EOPNOTSUPP);
-        }
+    // (a stream's end takes no address: `EISCONN` when one is given and not empty)
+    let dest = if crate::fd::is_pair(fd) {
         if !to.is_null() && tolen != 0 {
-            return failn(106); // EISCONN
+            return failn(EISCONN);
         }
-        let data: &[u8] = if n == 0 {
-            &[]
-        } else {
-            core::slice::from_raw_parts(buf as *const u8, n)
-        };
-        if let Some(r) = crate::fd::pair_send(
-            fd,
-            data,
-            flags & MSG_NOSIGNAL != 0,
-            flags & MSG_DONTWAIT != 0,
-        ) {
-            return r;
-        }
-    }
-    let sock = match get(fd) {
-        Ok(s) => s,
-        Err(e) => return failn(e),
-    };
-    if flags & MSG_OOB != 0 {
-        return failn(EOPNOTSUPP);
-    }
-    let dest = if to.is_null() {
+        None
+    } else if to.is_null() {
         None
     } else {
         match addr_in(to, tolen) {
@@ -885,18 +1227,13 @@ pub unsafe extern "C" fn sendto(
             Err(e) => return failn(e),
         }
     };
-    let data: &[u8] = if n == 0 {
-        &[]
-    } else {
-        core::slice::from_raw_parts(buf as *const u8, n)
-    };
-    send_signalling(
-        sock,
-        data,
-        flags & MSG_DONTWAIT != 0,
-        dest,
-        flags & MSG_NOSIGNAL != 0,
-    )
+    let iov = [[buf as u64, n as u64]];
+    send_fd(fd, &iov, flags, dest)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn send(fd: c_int, buf: *const c_void, n: usize, flags: c_int) -> isize {
+    sendto(fd, buf, n, flags, core::ptr::null(), 0)
 }
 
 #[no_mangle]
@@ -920,38 +1257,50 @@ pub unsafe extern "C" fn recvfrom(
     from: *mut c_void,
     fromlen: *mut u32,
 ) -> isize {
-    if crate::fd::is_pair(fd) {
-        // (`MSG_NOSIGNAL` says nothing of a `recv`, and Linux takes it)
-        if flags & !(MSG_NOSIGNAL | MSG_DONTWAIT) != 0 {
-            return failn(EOPNOTSUPP);
-        }
-        if let Some(r) = crate::fd::pair_recv(fd, buf as *mut u8, n, flags & MSG_DONTWAIT != 0) {
-            // (a pair's end has no address)
-            if r >= 0 && !fromlen.is_null() {
-                *fromlen = 0;
-            }
-            return r;
-        }
-    }
-    let sock = match get(fd) {
-        Ok(s) => s,
-        Err(e) => return failn(e),
-    };
-    if flags & (MSG_OOB | MSG_PEEK) != 0 {
-        return failn(EOPNOTSUPP);
-    }
-    if n == 0 {
-        return 0;
-    }
-    let out = core::slice::from_raw_parts_mut(buf as *mut u8, n);
-    let mut src = None;
-    let r = sock_recv(&sock, out, flags & MSG_DONTWAIT != 0, Some(&mut src));
+    let iov = [[buf as u64, n as u64]];
+    let mut info = RecvInfo::default();
+    let r = recv_fd(fd, &iov, flags, &mut info);
     if r >= 0 {
-        if let Some(a) = src {
+        if let Some(a) = info.from {
             put_addr(from, fromlen, a);
+        } else if crate::fd::is_pair(fd) && !fromlen.is_null() {
+            // (a pair's end has no address)
+            *fromlen = 0;
         }
     }
     r
+}
+
+/// `ioctl(FIONREAD)` (`outq` false) and `ioctl(SIOCOUTQ)` (`outq` true) of a socket (SKT4): a stream's are the SOCKET topic of its end (the bytes the stack has queued for the program and
+/// not yet read; the bytes the program wrote and the stack has not yet taken), a datagram socket's `FIONREAD` is the size of the next datagram (a channel peek) and its `SIOCOUTQ` 0 (a send is
+/// one message to the stack). A listener or an unconnected socket is `EINVAL`, as Linux's is.
+pub(crate) fn sock_count(sock: &SockRef, outq: bool) -> Result<c_int, c_int> {
+    let clamp = |n: u64| n.min(c_int::MAX as u64) as c_int;
+    match sock.endpoint().as_deref() {
+        Some(Ep::Stream(st)) => {
+            let r = rt::sys::socket_record(st.socket()).map_err(|_| EBADF)?;
+            Ok(clamp(if outq {
+                r.peer_written.saturating_sub(r.peer_read)
+            } else {
+                r.queued
+            }))
+        }
+        Some(Ep::Udp(u)) => {
+            if outq {
+                return Ok(0);
+            }
+            // (the stack filters a connected socket's datagrams: whatever is at the front is for this socket)
+            let mut none = [0u8; 0];
+            match u.try_recv_into(&mut none, true) {
+                Ok(d) => Ok(clamp(d.len as u64)),
+                Err(NetError::WouldBlock) => Ok(0),
+                Err(e) => Err(errno_of_net(e)),
+            }
+        }
+        Some(Ep::Listener(_)) => Err(EINVAL),
+        // (nothing yet: a socket not connected or not yet used holds nothing, as on Linux)
+        _ => Ok(0),
+    }
 }
 
 #[no_mangle]
@@ -1018,7 +1367,11 @@ pub unsafe extern "C" fn getpeername(fd: c_int, addr: *mut c_void, len: *mut u32
     };
     let a = match sock.endpoint().as_deref() {
         Some(Ep::Stream(st)) => st.remote(),
-        Some(Ep::Udp(_)) => sock.tx.lock().peer,
+        // (the stack's record, not this process's copy: a descriptor shared across a `fork` may have been connected elsewhere since)
+        Some(Ep::Udp(u)) => match u.query(false) {
+            Ok(q) if q.remote != ([0; 4], 0) => Some(q.remote),
+            _ => None,
+        },
         _ => None,
     };
     match a {
@@ -1076,6 +1429,11 @@ pub unsafe extern "C" fn setsockopt(
             let v = proto::net::stored_buf(v);
             sock.shared.lock().rcv_buf = v;
             tell(proto::net::option::RCV_BUF, v);
+            if let Some(ep) = stream() {
+                if let Ep::Stream(st) = &*ep {
+                    size_receive_end(st, v);
+                }
+            }
         }
         SetOpt::RcvTimeoutMs(ms) => sock.rx.lock().ms = ms,
         SetOpt::SndTimeoutMs(ms) => sock.tx.lock().ms = ms,
@@ -1126,12 +1484,18 @@ pub unsafe extern "C" fn getsockopt(
         }
         (opt::SOL_SOCKET, opt::SO_ERROR) => {
             // the stack's pending error, taken once: the first holder of the socket to ask has it and the rest read 0 (a failed connect's reason, a
-            // reset's). A socket with no stream endpoint has none (a datagram endpoint's is SKT5's).
+            // reset's).
             match sock.endpoint().as_deref() {
                 Some(Ep::Stream(st)) => match st.query(true) {
                     Ok(q) if q.error != 0 => sockshim::errno_of_status(q.error),
                     Ok(_) => 0,
                     Err(e) => errno_of_stream(e),
+                },
+                // a datagram endpoint's: a port unreachable from its connected peer (`ECONNREFUSED`), taken once, as a stream's error is
+                Some(Ep::Udp(u)) => match u.query(true) {
+                    Ok(q) if q.error != 0 => sockshim::errno_of_status(q.error),
+                    Ok(_) => 0,
+                    Err(e) => errno_of_net(e),
                 },
                 _ => 0,
             }

@@ -34,7 +34,6 @@ const SIG_BLOCK: c_int = 0;
 const SIG_UNBLOCK: c_int = 1;
 const SIG_SETMASK: c_int = 2;
 const EINTR: c_int = 4;
-const ENOBUFS: c_int = 105;
 
 /// The exit code of a program ended by the default action of signal `sig`.
 pub const SIGNALED_BASE: i32 = -2000;
@@ -604,6 +603,41 @@ fn sleep_on(h: u64, mask: u32, until: u64) -> Option<Wait> {
 
 const EAGAIN: c_int = 11;
 
+/// The bytes a vector of `(address, length)` pairs names, or `None` if they do not fit in an `isize` (`EINVAL`, as `readv` has it).
+pub(crate) fn iov_total(iov: &[[u64; 2]]) -> Option<usize> {
+    let mut total: usize = 0;
+    for v in iov {
+        total = total.checked_add(usize::try_from(v[1]).ok()?)?;
+    }
+    (total <= isize::MAX as usize).then_some(total)
+}
+
+/// The part of `iov` that begins `skip` bytes in and is at most `max` bytes long, with no empty segment: what a call that the kernel limits to
+/// `SOCKET_IO_MAX` is given, and what a call that is to go on after a short count is given. `Err(ENOMEM)` with no room to make it.
+pub(crate) fn iov_window(
+    iov: &[[u64; 2]],
+    skip: usize,
+    max: usize,
+) -> Result<Vec<[u64; 2]>, c_int> {
+    let mut out: Vec<[u64; 2]> = Vec::new();
+    out.try_reserve(iov.len()).map_err(|_| 12)?;
+    let (mut skip, mut room) = (skip as u64, max as u64);
+    for v in iov {
+        if room == 0 {
+            break;
+        }
+        if skip >= v[1] {
+            skip -= v[1];
+            continue;
+        }
+        let take = (v[1] - skip).min(room);
+        out.push([v[0] + skip, take]);
+        room -= take;
+        skip = 0;
+    }
+    Ok(out)
+}
+
 /// Read from a stream socket; `Ok(0)` is end of stream; `Err(errno)`. The flags of the description (`gate`, DSC3) are asked only when the kernel says nothing is
 /// there: `O_NONBLOCK` makes that `EAGAIN`. With `pair` (a `socketpair`'s end,
 /// whose `gate` is of a shared description) `SHUT_RD` ends the read with what was queued, and a sleep ends when it is made, by any holder.
@@ -613,12 +647,45 @@ pub fn stream_read(
     gate: crate::descflags::Gate,
     pair: bool,
 ) -> Result<usize, c_int> {
+    stream_readv(
+        h,
+        &[[buf.as_mut_ptr() as u64, buf.len() as u64]],
+        false,
+        gate,
+        pair,
+    )
+}
+
+/// [`stream_read`] into a vector (`socket_readv`, IPK3): one call moves at most `SOCKET_IO_MAX` bytes, the first that many of the vector. With `peek` (`MSG_PEEK`) the bytes are
+/// copied and stay queued; a peek waits as a read does, for the first byte or the end.
+pub fn stream_readv(
+    h: u64,
+    iov: &[[u64; 2]],
+    peek: bool,
+    gate: crate::descflags::Gate,
+    pair: bool,
+) -> Result<usize, c_int> {
     use crate::descflags::{NONBLOCK, SHUT_RD};
-    if buf.is_empty() {
+    let Some(total) = iov_total(iov) else {
+        return Err(22);
+    };
+    if total == 0 {
         return Ok(0);
     }
+    let window;
+    let iov = if total > rt::abi::limits::SOCKET_IO_MAX {
+        window = iov_window(iov, 0, rt::abi::limits::SOCKET_IO_MAX)?;
+        &window[..]
+    } else {
+        iov
+    };
+    let flags = if peek {
+        rt::abi::socket_read_flags::PEEK
+    } else {
+        0
+    };
     loop {
-        let r = sys::socket_read(h, buf.as_mut_ptr(), buf.len());
+        let r = sys::socket_xferv(h, false, iov, flags);
         match r.status() {
             Some(Status::Ok) => return Ok(r.a1),
             Some(Status::PeerClosed) => return Ok(0),
@@ -642,62 +709,88 @@ pub fn stream_read(
                     _ => {}
                 }
             }
+            // (a buffer that is not the caller's memory)
+            Some(Status::InvalidArgs) => return Err(14),
             _ => return Err(5),
         }
     }
 }
 
-/// Write to a stream socket, waiting for room: the number written, which is less than `data.len()` only if a signal's handler
-/// interrupted after something was written; `Err(EPIPE)` for a closed stream, `Err(EINTR)` if nothing was written.
-/// With `nosignal` (`MSG_NOSIGNAL`) a write that no one will read raises no `SIGPIPE`. With `O_NONBLOCK` in the description's flags (`gate`, DSC3, asked only when there is no room) what does not fit
-/// now is not waited for: the number that did, or `EAGAIN` for none.
-pub fn stream_write(
+/// Write to a stream socket from a vector (`socket_writev`, IPK3), waiting for room: the number written, which is less than the total only if a signal's handler
+/// interrupted after something was written (or, with `O_NONBLOCK` in the description's flags (`gate`, DSC3, asked only when there is no room), what did not fit is not waited for);
+/// `Err(EPIPE)` for a closed stream, `Err(EINTR)` if nothing was written, `Err(EAGAIN)` for a nonblocking write that took nothing.
+/// With `nosignal` (`MSG_NOSIGNAL`) a write that no one will read raises no `SIGPIPE`. A total of at most `PIPE_BUF` is queued whole or not at all (`ATOMIC`,
+/// OD429), so it is never interleaved with another writer's. With `pair` (a `socketpair`'s end) a peer that shut its read side (`SHUT_RD`, which sets
+/// [`sockshim::PEER_SHUT_RD`] on this end) fails the write with `EPIPE`, before any byte is queued.
+pub fn stream_writev(
     h: u64,
-    data: &[u8],
+    iov: &[[u64; 2]],
     nosignal: bool,
     gate: crate::descflags::Gate,
+    pair: bool,
 ) -> Result<usize, c_int> {
+    let Some(total) = iov_total(iov) else {
+        return Err(22);
+    };
+    let broken = |nosignal: bool| {
+        if !nosignal {
+            sigpipe();
+        }
+        Err(32)
+    };
     let mut done = 0;
-    while done < data.len() {
-        let n = (data.len() - done).min(rt::abi::limits::SOCKET_IO_MAX);
+    while done < total {
+        if pair && sys::object_signals(h).a1 as u32 & sockshim::PEER_SHUT_RD != 0 {
+            return if done > 0 { Ok(done) } else { broken(nosignal) };
+        }
+        let n = (total - done).min(rt::abi::limits::SOCKET_IO_MAX);
         // (IPK2, OD429: a write of at most PIPE_BUF bytes is queued whole or not at all, so that it is never interleaved with another's, as POSIX says of a pipe)
         let flags = if done == 0 && n <= rt::abi::limits::PIPE_BUF {
             rt::abi::socket_write_flags::ATOMIC
         } else {
             0
         };
-        let r = sys::socket_write_flags(h, data[done..].as_ptr(), n, flags);
+        let window;
+        let part = if done == 0 && n == total {
+            iov
+        } else {
+            match iov_window(iov, done, n) {
+                Ok(w) => {
+                    window = w;
+                    &window[..]
+                }
+                Err(e) => return if done > 0 { Ok(done) } else { Err(e) },
+            }
+        };
+        let r = sys::socket_xferv(h, true, part, flags);
         match r.status() {
             Some(Status::Ok) => {
                 done += r.a1;
             }
             // (`BadState`: this end was shut for writing, by another process that holds it: the flag here does not say)
-            Some(Status::PeerClosed | Status::BadState) => {
-                if !nosignal {
-                    sigpipe();
-                }
-                return Err(32);
-            }
-            Some(Status::ShouldWait) if gate.flags() & crate::descflags::NONBLOCK != 0 => {
-                return if done > 0 { Ok(done) } else { Err(EAGAIN) };
-            }
+            Some(Status::PeerClosed | Status::BadState) => return broken(nosignal),
             Some(Status::ShouldWait) => {
-                let e = match wait_any(&[(h, sg::WRITABLE | sg::PEER_CLOSED)], u64::MAX, true) {
+                // (the peer shut its read side while this waited for room: the bit says so, and the write ends)
+                if pair && sys::object_signals(h).a1 as u32 & sockshim::PEER_SHUT_RD != 0 {
+                    continue;
+                }
+                if gate.flags() & crate::descflags::NONBLOCK != 0 {
+                    return if done > 0 { Ok(done) } else { Err(EAGAIN) };
+                }
+                let mask =
+                    sg::WRITABLE | sg::PEER_CLOSED | if pair { sockshim::PEER_SHUT_RD } else { 0 };
+                let e = match wait_any(&[(h, mask)], u64::MAX, true) {
                     Wait::Interrupted => EINTR,
                     Wait::NoRoom => 12,
                     _ => continue,
                 };
                 return if done > 0 { Ok(done) } else { Err(e) };
             }
-            // (a refusal for room fails at once, with what was written: no nap and look again, NR13. ENOMEM for the machine, ENOBUFS for the job's quota)
-            Some(Status::NoMemory) | Some(Status::Quota) => {
-                let e = if r.status() == Some(Status::Quota) {
-                    ENOBUFS
-                } else {
-                    12
-                };
-                return if done > 0 { Ok(done) } else { Err(e) };
-            }
+            // (a refusal for room fails at once, with what was written: no nap and look again, NR13. A socket write is never QUOTA now, IPK2: the pages are the maker's, and an
+            // end with none left still takes PIPE_BUF)
+            Some(Status::NoMemory) => return if done > 0 { Ok(done) } else { Err(12) },
+            // (a buffer that is not the caller's memory)
+            Some(Status::InvalidArgs) => return if done > 0 { Ok(done) } else { Err(14) },
             _ => return Err(5),
         }
     }
