@@ -3,9 +3,9 @@
 //!
 //! * A **bound** socket is one channel: its read end is in the owner's description (`rd`), its write end in the file-tree node of its name (`fd::bind_node`, `MKSOCK`).
 //!   `connect` asks the node's server once (`CONNSOCK`) for a duplicate of that write end and goes on alone.
-//! * **Stream**: `connect` makes a kernel socket pair and a side-channel pair and writes one **hello** to the listener's channel, carrying the peer's halves; `accept` is one
+//! * **Stream**: `connect` makes a kernel socket pair that carries rights (OD464: a stream's `SCM_RIGHTS` ride in the socket, there is no side channel) and writes one **hello** to the listener's channel, carrying the peer's half; `accept` is one
 //!   `channel_read` of the listener's channel. The connected end is a [`fd::Stream`] (a kernel socket, as a `socketpair`'s end is), so reads, writes, `poll`, `shutdown` and the
-//!   rest are the stream code's: [`fd::lookup`] gives it for the descriptor, and this file keeps only what a stream does not have (the names, the side channel, `listen`).
+//!   rest are the stream code's: [`fd::lookup`] gives it for the descriptor, and this file keeps only what a stream does not have (the names, `listen`).
 //! * **Datagram** and **sequenced packet**: an end is a channel end; one message is one record (the sender's name, then the bytes). A `socketpair` is a channel pair; a bound datagram
 //!   socket reads its own end and writes to the name's.
 //! * **The backlog**: the listener sets its channel's capacity to the least capacity plus `backlog` hellos' cost; the kernel's WRITABLE on a connector's end is then up while fewer
@@ -91,7 +91,7 @@ const BUF_DEFAULT: i32 = 212_992;
 
 // ---------------------------------------------------------------------------------------------------------- the object
 
-/// A connected stream: its kernel socket (a [`fd::Stream`], which owns the handle), the side channel (SKT8's), and the two names.
+/// A connected stream: its kernel socket (a [`fd::Stream`], which owns the handle), and the two names.
 #[derive(Clone)]
 struct StreamEnd {
     s: Arc<fd::Stream>,
@@ -360,13 +360,13 @@ impl UnixObj {
         }
     }
 
-    /// The end of a connection made of the kernel socket `h` and the side channel `side`: the description's own flags go on being the description event's (the stream takes a duplicate of it,
+    /// The end of a connection made of the kernel socket `h`: the description's own flags go on being the description event's (the stream takes a duplicate of it,
     /// so that `O_NONBLOCK` and `SHUT_RD` stay shared by every holder across the connect).
-    fn stream_end(&self, h: u64, side: u64, local: Addr, peer: Addr) -> StreamEnd {
-        let s = fd::pair_stream(h, side, self.flags.get(NONBLOCK), self.uid);
+    fn stream_end(&self, h: u64, local: Addr, peer: Addr) -> StreamEnd {
+        let s = fd::pair_stream(h, self.flags.get(NONBLOCK), self.uid);
         if let Some(ev) = self.flags.event() {
             let d = rt::sys::handle_duplicate(ev, Rights::SAME.0);
-            if d.status == 0 && !s.flags.take_event(d.a1 as u64, &[h, side]) {
+            if d.status == 0 && !s.flags.take_event(d.a1 as u64, &[h]) {
                 rt::sys::handle_close(d.a1 as u64);
             }
         }
@@ -411,9 +411,6 @@ impl UnixObj {
         }
         if let State::Stream(e) = &g.state {
             known.push((koid_of(e.s.h), e.s.h));
-            if let Some(sd) = &e.s.side {
-                known.push((koid_of(sd.h), sd.h));
-            }
         }
         let mut hs: Vec<u64> = Vec::new();
         let mut fresh: Vec<u64> = Vec::new();
@@ -440,7 +437,7 @@ impl UnixObj {
                 }
             } else {
                 // (the halves are the stream's now: not in `owned`)
-                let end = self.stream_end(hs[0], hs[1], rs.local, peer.unwrap_or(Addr::Unnamed));
+                let end = self.stream_end(hs[0], rs.local, peer.unwrap_or(Addr::Unnamed));
                 g.state = State::Stream(end);
             }
         } else {
@@ -734,7 +731,7 @@ pub fn socket(ty: c_int, protocol: c_int) -> c_int {
     }
 }
 
-/// `socketpair(AF_UNIX, ty, 0)`: a stream pair is a kernel socket pair (and a side channel, SKT8's), a datagram or sequenced-packet pair a channel pair.
+/// `socketpair(AF_UNIX, ty, 0)`: a stream pair is a kernel socket pair made to carry rights (SKT8, OD464), a datagram or sequenced-packet pair a channel pair.
 pub unsafe fn socketpair(ty: c_int, protocol: c_int, fds: *mut c_int) -> c_int {
     let (t, nonblock) = match unixshim::check_socket_args(ty, protocol) {
         Ok(x) => x,
@@ -766,10 +763,10 @@ pub unsafe fn socketpair(ty: c_int, protocol: c_int, fds: *mut c_int) -> c_int {
 fn make_pair(t: Ty, nonblock: bool) -> Result<(UnixRef, UnixRef), c_int> {
     match t {
         Ty::Stream => {
-            let (s0, s1, side0, side1) = make_stream_halves()?;
-            let mk = |h: u64, side: u64| {
+            let (s0, s1) = make_stream_halves()?;
+            let mk = |h: u64| {
                 let u = UnixObj::new(Ty::Stream, nonblock, State::Fresh, Vec::new());
-                let s = fd::pair_stream(h, side, nonblock, u.uid);
+                let s = fd::pair_stream(h, nonblock, u.uid);
                 u.st.lock().state = State::Stream(StreamEnd {
                     s,
                     local: Addr::Unnamed,
@@ -777,7 +774,7 @@ fn make_pair(t: Ty, nonblock: bool) -> Result<(UnixRef, UnixRef), c_int> {
                 });
                 u
             };
-            Ok((mk(s0, side0), mk(s1, side1)))
+            Ok((mk(s0), mk(s1)))
         }
         _ => {
             let c = rt::sys::channel_create();
@@ -804,19 +801,14 @@ fn make_pair(t: Ty, nonblock: bool) -> Result<(UnixRef, UnixRef), c_int> {
     }
 }
 
-/// The halves of a stream connection: two kernel sockets and two side channels' ends `(s0, s1, side0, side1)`. Nothing is left open on a failure.
-fn make_stream_halves() -> Result<(u64, u64, u64, u64), c_int> {
-    let s = rt::sys::socket_create();
+/// The halves of a stream connection: two kernel sockets made to carry rights (`socket_create` with `RIGHTS`: each end holds a ring of rights records, and the maker, the connector, pays
+/// for both). Nothing is left open on a failure.
+fn make_stream_halves() -> Result<(u64, u64), c_int> {
+    let s = rt::sys::socket_create_flags(0, rt::abi::socket_create_flags::RIGHTS);
     if s.status != 0 {
         return Err(EMFILE);
     }
-    let c = rt::sys::channel_create();
-    if c.status != 0 {
-        rt::sys::handle_close(s.a1 as u64);
-        rt::sys::handle_close(s.a2 as u64);
-        return Err(EMFILE);
-    }
-    Ok((s.a1 as u64, s.a2 as u64, c.a1 as u64, c.a2 as u64))
+    Ok((s.a1 as u64, s.a2 as u64))
 }
 
 // ---------------------------------------------------------------------------------------------------------- waiting
@@ -1022,13 +1014,7 @@ fn make_bound(u: &UnixRef, a: &Addr) -> Result<(), c_int> {
         return Err(e);
     }
     let mut g = u.st.lock();
-    // (the side channel of a connected stream stays the last of the owned handles: `describe` finds it there)
-    if matches!(g.state, State::Stream(_)) && !g.owned.is_empty() {
-        let at = g.owned.len() - 1;
-        g.owned.insert(at, rd);
-    } else {
-        g.owned.push(rd);
-    }
+    g.owned.push(rd);
     // (a socket that is already connected keeps its connection and takes the name)
     match &mut g.state {
         State::Stream(e) => {
@@ -1251,9 +1237,9 @@ fn connect_stream(u: &UnixRef, a: &Addr, w: u64) -> Result<(), c_int> {
         let mut hs = [0u64; 2];
         let (mine, theirs) = match kind {
             HelloKind::Stream => {
-                let (s0, s1, c0, c1) = make_stream_halves()?;
-                hs = [s1, c1];
-                (s0, c0)
+                let (s0, s1) = make_stream_halves()?;
+                hs[0] = s1;
+                (s0, 0)
             }
             HelloKind::SeqPacket => {
                 let c = rt::sys::channel_create();
@@ -1318,7 +1304,7 @@ fn connect_stream(u: &UnixRef, a: &Addr, w: u64) -> Result<(), c_int> {
         };
         match kind {
             HelloKind::Stream => {
-                let end = u.stream_end(mine, theirs, local, a.clone());
+                let end = u.stream_end(mine, local, a.clone());
                 g.state = State::Stream(end);
             }
             HelloKind::SeqPacket => {
@@ -1463,7 +1449,7 @@ fn build_accepted(
     match kind {
         HelloKind::Stream => {
             let u = UnixObj::new(Ty::Stream, nonblock, State::Fresh, Vec::new());
-            let s = fd::pair_stream(hs[0], hs[1], nonblock, u.uid);
+            let s = fd::pair_stream(hs[0], nonblock, u.uid);
             // (T410: an accepted socket inherits the listener's mark, as on Linux)
             let lw = l.lowat.load(Ordering::Relaxed);
             u.lowat.store(lw, Ordering::Relaxed);
@@ -2437,16 +2423,12 @@ impl UnixObj {
                 peer: None,
                 handles: [rd, 0],
             },
-            State::Stream(e) => {
-                // (the side channel belongs to the stream)
-                let side = e.s.side.as_ref().map_or(0, |s| s.h);
-                Described {
-                    role: role::STREAM,
-                    local: e.local,
-                    peer: Some(e.peer),
-                    handles: [e.s.h, side],
-                }
-            }
+            State::Stream(e) => Described {
+                role: role::STREAM,
+                local: e.local,
+                peer: Some(e.peer),
+                handles: [e.s.h, 0],
+            },
             State::Msg(m) => {
                 let (role, handles) = match (m.rx, m.tx) {
                     (0, 0) => (role::MSG_NONE, [0, 0]),
@@ -2505,10 +2487,9 @@ pub(crate) fn from_record(
             alloc::vec![handles[0]],
         ),
         role::STREAM => {
-            // (the kernel socket and the side channel belong to the stream)
-            let side = *handles.get(1)?;
+            // (the kernel socket belongs to the stream)
             let u = UnixObj::new(Ty::Stream, nonblock, State::Fresh, Vec::new());
-            let s = fd::pair_stream(handles[0], side, nonblock, u.uid);
+            let s = fd::pair_stream(*handles.first()?, nonblock, u.uid);
             if !ev.is_some_and(|e| s.flags.take_event(e, handles)) {
                 if let Some(e) = ev {
                     rt::sys::handle_close(e);
@@ -2685,7 +2666,7 @@ fn scatter(u: &UnixRef, src: &[u8], iov: &[[u64; 2]]) -> Result<usize, c_int> {
     scatter_via(&u.scratch, src, iov)
 }
 
-/// [`scatter`] through the scratch pair in `slot` (a description's own: `UnixObj::scratch`, or a connected stream's `unixrights::Side`).
+/// [`scatter`] through the scratch pair in `slot` (a description's own: `UnixObj::scratch`).
 pub(crate) fn scatter_via(
     slot: &Mutex<Option<Scratch>>,
     src: &[u8],

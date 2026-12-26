@@ -777,7 +777,7 @@ fn a_role_with_the_record_bit_has_one_handle_more() {
         (0u8, 0usize),
         (1, 1),
         (2, 1),
-        (3, 2),
+        (3, 1),
         (4, 1),
         (5, 2),
         (6, 1),
@@ -801,7 +801,7 @@ fn a_role_with_the_record_bit_has_one_handle_more() {
             peer: None,
             opts: Default::default(),
         },
-        &[10, 11, 12],
+        &[10, 11],
     )
     .unwrap();
     let msgs = w.finish().unwrap();
@@ -817,7 +817,7 @@ fn a_role_with_the_record_bit_has_one_handle_more() {
 #[test]
 fn an_af_unix_socket_round_trips_with_the_handles_its_role_has() {
     let mut w = Writer::new();
-    // role 3, a connected stream: its socket and its side channel, and the flags' event after them
+    // role 3, a connected stream: its socket (one handle: its rights ride in it), and the flags' event after it
     w.description(
         flags::SHARED | flags::NONBLOCK | flags::UNIX_SHUT_WR,
         &[4, 5],
@@ -834,7 +834,7 @@ fn an_af_unix_socket_round_trips_with_the_handles_its_role_has() {
                 reuse: true,
             },
         },
-        &[10, 11, 12],
+        &[10, 12],
     )
     .unwrap();
     // role 1, bound, not shared
@@ -878,7 +878,7 @@ fn an_af_unix_socket_round_trips_with_the_handles_its_role_has() {
         "unix 1 3 UnixOpts { rcv_ms: 1500, snd_ms: 250, rcvbuf: 65536, sndbuf: 4096, reuse: true } \u{1}\0/run/a \u{1}\0/run/b"
     );
     // (the event is the entry's own field, not one of its handles)
-    assert_eq!(s.accepted[0].3, vec![10, 11]);
+    assert_eq!(s.accepted[0].3, vec![10]);
     assert_eq!(s.accepted[1].3, vec![13]);
 }
 
@@ -886,10 +886,10 @@ fn an_af_unix_socket_round_trips_with_the_handles_its_role_has() {
 fn an_af_unix_record_with_the_wrong_number_of_handles_or_a_bad_role_is_refused_and_its_handles_closed(
 ) {
     for (role, handles, ty) in [
-        (3u8, vec![1u64], 1u8), // a stream needs two
-        (0, vec![1], 1),        // a fresh socket none
-        (9, vec![], 1),         // no such role
-        (1, vec![1], 3),        // no such type
+        (3u8, vec![1u64, 2], 1u8), // a stream needs one
+        (0, vec![1], 1),           // a fresh socket none
+        (9, vec![], 1),            // no such role
+        (1, vec![1], 3),           // no such type
     ] {
         let mut w = Writer::new();
         w.description(
@@ -914,4 +914,50 @@ fn an_af_unix_record_with_the_wrong_number_of_handles_or_a_bad_role_is_refused_a
         closed.sort_unstable();
         assert_eq!(closed, handles);
     }
+}
+
+#[test]
+fn a_message_without_the_records_whose_handles_were_skipped() {
+    use fdbundle::without_skipped;
+    // records of pipes, with one handle each (or two), and some handles skipped (0)
+    let pipe = |way: u8| -> Raw {
+        (2, 1, 5, 0, 1, {
+            let mut b = 3u32.to_le_bytes().to_vec();
+            b.push(way);
+            b
+        })
+    };
+    let a = raw(2, &[pipe(0), pipe(1)]);
+    // nothing skipped: the message is the same
+    let st = without_skipped(&a, &[10, 11]).unwrap();
+    assert_eq!(
+        (
+            st.message.bytes.clone(),
+            st.message.handles.clone(),
+            st.dropped,
+            st.unused.clone()
+        ),
+        (a.clone(), vec![10, 11], false, vec![])
+    );
+    // the first skipped: its record is left out, the count is lowered, the other handle stays
+    let st = without_skipped(&a, &[0, 11]).unwrap();
+    assert!(st.dropped && st.unused.is_empty());
+    assert_eq!(st.message.handles, vec![11]);
+    assert_eq!(st.message.bytes, raw(1, &[pipe(1)]));
+    // a record with two handles of which one is skipped: the other is handed back to be closed
+    let two: Raw = (2, 2, 5, 0, 1, {
+        let mut b = 3u32.to_le_bytes().to_vec();
+        b.push(2);
+        b
+    });
+    let b = raw(2, &[two, pipe(0)]);
+    let st = without_skipped(&b, &[20, 0, 22]).unwrap();
+    assert_eq!(
+        (st.unused.clone(), st.message.handles.clone(), st.dropped),
+        (vec![20], vec![22], true)
+    );
+    // a message that is not well formed, or names more handles than there are, is refused whole
+    assert!(without_skipped(&b[..10], &[1, 2, 3]).is_none());
+    assert!(without_skipped(&b, &[1]).is_none());
+    assert!(without_skipped(&[0u8; 8], &[]).is_none());
 }

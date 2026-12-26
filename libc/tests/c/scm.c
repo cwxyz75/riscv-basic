@@ -309,6 +309,45 @@ static void many(void) {
     close(sv[1]);
 }
 
+/* ---- many sets of rights queued at once ---- */
+
+/* 65 one-byte messages, each with a descriptor, to a nonblocking socket, all received in order with their own bytes. Linux queues the 65 at once. This system holds 64 sets of rights for each end
+ * and answers the next send `EAGAIN` (nothing sent, the descriptor still the sender's) until one is received, so the program sends on and receives when it is told to: the transcript is the same. */
+static void many_sets(void) {
+    int sv[2], p[2];
+    struct got g;
+    char buf[8];
+    CHECK(pair(SOCK_STREAM, sv) == 0 && pipe(p) == 0, "a stream pair and a pipe for many sets of rights");
+    fcntl(sv[0], F_SETFL, fcntl(sv[0], F_GETFL) | O_NONBLOCK);
+    int sent = 0, got = 0, bad = 0;
+    while (got < 65 && !bad) {
+        if (sent < 65) {
+            char c = (char)('A' + sent % 26);
+            ssize_t r = send_fds(sv[0], &p[0], 1, &c, 1, 0);
+            if (r == 1) {
+                sent++;
+                continue;
+            }
+            if (!(r < 0 && errno == EAGAIN)) {
+                bad = 1;
+                break;
+            }
+        }
+        recv_fds(sv[1], buf, 1, CMSG_SPACE(sizeof(int)), MSG_DONTWAIT, &g);
+        if (g.n != 1 || g.nfds != 1 || buf[0] != (char)('A' + got % 26)) {
+            bad = 1;
+            break;
+        }
+        got++;
+        close_all(&g);
+    }
+    CHECK(!bad && sent == 65 && got == 65, "65 one-byte messages each with a descriptor are all received, each with its own byte");
+    close(p[0]);
+    close(p[1]);
+    close(sv[0]);
+    close(sv[1]);
+}
+
 /* ---- where the rights are in the stream ---- */
 
 static void placement(void) {
@@ -338,25 +377,16 @@ static void placement(void) {
     close(p[0]);
     close(p[1]);
 
-    /* a buffer that spans them: the rights come in the call that reads their byte, whether or not the call reads the bytes before it, and no other call has any */
+    /* a buffer that spans them: Linux's read takes the bytes before the rights and goes on to the message that has them, and ends there (it never glues the next message to a message that
+     * carried descriptors): "12" and "3" with the descriptor in one call, then "45" with none */
     CHECK(pipe(p) == 0, "another pipe");
     CHECK(write(sv[0], "12", 2) == 2 && send_fds(sv[0], &p[1], 1, "3", 1, 0) == 1 && write(sv[0], "45", 2) == 2, "bytes, a byte with a descriptor, bytes");
-    int total = 0, calls_with = 0, at_byte = 0;
-    char all[16];
-    for (int i = 0; i < 6 && total < 5; i++) {
-        if (!ready(sv[1])) break;
-        recv_fds(sv[1], buf, sizeof buf, CMSG_SPACE(sizeof(int)), 0, &g);
-        if (g.n <= 0) break;
-        memcpy(all + total, buf, (size_t)g.n);
-        if (g.nfds) {
-            calls_with++;
-            at_byte = total < 3 && total + g.n >= 3;
-        }
-        total += (int)g.n;
-        close_all(&g);
-    }
-    CHECK(total == 5 && memcmp(all, "12345", 5) == 0, "the five bytes come in order");
-    CHECK(calls_with == 1 && at_byte, "one call has the rights, and it is the call that has their byte");
+    CHECK(ready(sv[1]), "the bytes are there");
+    recv_fds(sv[1], buf, sizeof buf, CMSG_SPACE(sizeof(int)), 0, &g);
+    CHECK(g.n == 3 && memcmp(buf, "123", 3) == 0 && g.nfds == 1, "one call has the bytes before the rights and the byte with them, and the rights");
+    close_all(&g);
+    recv_fds(sv[1], buf, sizeof buf, CMSG_SPACE(sizeof(int)), 0, &g);
+    CHECK(g.n == 2 && memcmp(buf, "45", 2) == 0 && g.nfds == 0, "the bytes after them come in the next call, with none");
     close(p[0]);
     close(p[1]);
 
@@ -479,29 +509,53 @@ static void os_only(void) {
     c->cmsg_type = SCM_CREDENTIALS;
     c->cmsg_len = CMSG_LEN(sizeof(struct ucred));
     CHECKQ(sendmsg(sv[0], &m, 0) < 0 && errno == EINVAL, "SCM_CREDENTIALS is EINVAL until SGN6");
-    /* a full side channel: a nonblocking send with rights is EAGAIN and sends nothing, and a sender that tries again does not send them twice */
+    /* a full ring of rights records (64 for each end): a nonblocking send with rights is EAGAIN and sends nothing, the descriptor stays the sender's, and a send goes once one was received */
     int fl = fcntl(sv[0], F_GETFL);
     fcntl(sv[0], F_SETFL, fl | O_NONBLOCK);
-    char big[32 * 1024];
     int sent = 0, refused = 0;
-    for (int i = 0; i < 64; i++) {
-        ssize_t r = send_fds(sv[0], &p[0], 1, big, sizeof big, 0);
-        if (r == (ssize_t)sizeof big) sent++;
+    for (int i = 0; i < 70; i++) {
+        ssize_t r = send_fds(sv[0], &p[0], 1, "r", 1, 0);
+        if (r == 1) sent++;
         else if (r < 0 && errno == EAGAIN) {
             refused = 1;
             break;
         } else break;
     }
-    CHECKQ(refused && sent >= 1, "a full side channel is EAGAIN");
+    CHECKQ(refused && sent == 64, "the ring of rights records holds 64: the next send is EAGAIN");
+    CHECKQ(fcntl(p[0], F_GETFD) >= 0, "a refused send leaves the descriptor with the sender");
     int got = 0;
+    recv_fds(sv[1], buf, 1, CMSG_SPACE(sizeof(int)), MSG_DONTWAIT, &g);
+    got += g.nfds;
+    close_all(&g);
+    CHECKQ(send_fds(sv[0], &p[0], 1, "r", 1, 0) == 1, "a send goes once a record was received");
+    sent++;
     for (;;) {
-        char tmp[40 * 1024];
-        recv_fds(sv[1], tmp, sizeof tmp, CMSG_SPACE(sizeof(int)), MSG_DONTWAIT, &g);
+        recv_fds(sv[1], buf, 1, CMSG_SPACE(sizeof(int)), MSG_DONTWAIT, &g);
         if (g.n <= 0) break;
         got += g.nfds;
         close_all(&g);
     }
-    CHECKQ(got == sent, "every set sent was received once, none for the refused sends");
+    CHECKQ(got == sent, "every set sent was received once, none for the refused send");
+    /* a stream receive is one kernel call (OD464: no side channel to look at): a `recvmsg` that asks for rights and finds bytes only is one `socket_readv` (the first call of the process's count
+     * starts it; the one before it makes the description's flags event, which the call shares) */
+    {
+        extern unsigned long long __os_syscall_count(void);
+        char c;
+        CHECKQ(write(sv[0], "x", 1) == 1, "a byte for the count of calls");
+        recv_fds(sv[1], &c, 1, CMSG_SPACE(sizeof(int)), MSG_DONTWAIT, &g);
+        CHECKQ(write(sv[0], "y", 1) == 1, "another byte");
+        (void)__os_syscall_count();
+        unsigned long long before = __os_syscall_count();
+        recv_fds(sv[1], &c, 1, CMSG_SPACE(sizeof(int)), MSG_DONTWAIT, &g);
+        unsigned long long used = __os_syscall_count() - before;
+        CHECKQ(g.n == 1 && c == 'y' && used == 1, "a stream receive of bytes is one system call");
+        CHECKQ(send_fds(sv[0], &p[0], 1, "z", 1, 0) == 1, "a byte with a descriptor");
+        before = __os_syscall_count();
+        recv_fds(sv[1], &c, 1, CMSG_SPACE(sizeof(int)), MSG_DONTWAIT, &g);
+        used = __os_syscall_count() - before;
+        CHECKQ(g.n == 1 && g.nfds == 1 && used <= 6, "a stream receive with a descriptor is the socket's read and the bundle's reads");
+        close_all(&g);
+    }
     (void)buf;
     close(p[0]);
     close(p[1]);
@@ -614,7 +668,7 @@ static int self_mode(void) {
             if (connect(c, (struct sockaddr *)&a, sizeof a) == 0) {
                 int s = accept(l, NULL, NULL);
                 int both[2] = {l, s};
-                /* (the listener and the accepted end go to the accepted end's own peer-side queue: the client's side channel; and the client's end goes to the accepted end) */
+                /* (the listener and the accepted end go into the connection's own queue; and the client's end goes to the accepted end) */
                 CHECKQ(send_fds(s, both, 2, "t", 1, 0) == 1, "a listener and the connection's end are sent over the connection");
                 int cc = c;
                 CHECKQ(send_fds(c, &cc, 1, "u", 1, 0) == 1, "the client's end is sent over the connection to the server's end");
@@ -647,6 +701,7 @@ int scm_test(int argc, char **argv) {
     }
     kinds();
     many();
+    many_sets();
     placement();
     unwanted();
 #ifndef STANDALONE

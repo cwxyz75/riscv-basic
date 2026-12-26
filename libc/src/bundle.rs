@@ -431,6 +431,41 @@ pub(crate) fn send(p: &mut Passing) -> Result<u64, c_int> {
     Ok(theirs)
 }
 
+/// A bundle of the one message `msg`: the end of a new channel that holds it, for a receiver (the copy a `MSG_PEEK` of rights makes of the front message of a bundle, whose queue its own
+/// is, OD466 (2)). The handles of `msg` are the channel's once this returns `Ok`; on an error they are closed here.
+pub(crate) fn seal(msg: &fdbundle::Message) -> Result<u64, c_int> {
+    let fail = |e: c_int| {
+        for &h in &msg.handles {
+            sys::handle_close(h);
+        }
+        Err(e)
+    };
+    let c = sys::channel_create();
+    if c.status != 0 {
+        return fail(24);
+    }
+    let (ours, theirs) = (c.a1 as u64, c.a2 as u64);
+    let cost = msg.bytes.len() + MSG_COST + HANDLE_COST * msg.handles.len();
+    if sys::channel_set_capacity(theirs, cost.max(CAPACITY_FLOOR) as u64).status != 0 {
+        sys::handle_close(ours);
+        sys::handle_close(theirs);
+        return fail(12);
+    }
+    let r = sys::channel_write(
+        ours,
+        msg.bytes.as_ptr(),
+        msg.bytes.len(),
+        msg.handles.as_ptr(),
+        msg.handles.len(),
+    );
+    sys::handle_close(ours);
+    if r.status != 0 {
+        sys::handle_close(theirs);
+        return fail(12);
+    }
+    Ok(theirs)
+}
+
 /// What the start has to do last.
 enum Later {
     Regs(u32, Vec<Reg>),

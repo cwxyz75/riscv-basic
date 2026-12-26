@@ -1,51 +1,34 @@
-//! `SCM_RIGHTS` over AF_UNIX (SKT8, OD392, OD408; S9-SPEC 9.2): this file applies `unixshim::rights` to the library's calls. The decisions (the side message, the control messages, the
-//! order of a receive's steps) are in that crate and host-tested against a model; this file is the machine under them.
+//! `SCM_RIGHTS` over AF_UNIX (SKT8, OD392, OD408, OD464; S9-SPEC 9.2): this file applies `unixshim::streamrights` and `unixshim::rights` to the library's calls. The rule (where a
+//! stream's rights are, what a receive asks of the kernel, `MSG_CTRUNC`, the end of `MSG_WAITALL`) is in that crate and host-tested against a model; this file is the machine under it.
 //!
 //! * **What is sent** is a descriptor bundle ([`crate::bundle`], DSC2): a channel holding the records and handles of every descriptor, so up to 253 descriptors are one handle. A
-//!   **message socket** (datagram, sequenced packet) writes the handle in the record's own message (`unix.rs`). A **stream** writes it in its **side channel**, in one message with the
-//!   bytes sent with it and the count of bytes the socket had queued, so one `channel_write` sends both or neither ([`sendmsg`]).
-//! * **The receiver of a stream** ([`recv`]) reads the socket's counts, peeks the side channel, and reads the socket only up to the front message's offset; a message that is due is
-//!   taken and given with its bytes. Every call that reads a connected AF_UNIX stream goes through it (`fd.rs` asks the stream for its [`Side`]).
+//!   **message socket** (datagram, sequenced packet) writes the handle in the record's own message (`unix.rs`). A **stream** is a socket pair made to carry rights
+//!   (`socket_create` with `RIGHTS`): [`sendmsg`] is **one `socket_writev`** that queues the bytes and the bundle's handle together, or neither, and the bundle sits in the receiving
+//!   end's ring of at most 64 records until a read takes the record whose first byte it reads. There is no side channel, no second queue to watch, and nothing to count.
+//! * **The receiver** ([`recv`], `recvmsg`, and a `MSG_WAITALL` receive) is one `socket_readv` with the flag `RIGHTS` (it always asks: a `recvmsg` must know a record came, to say
+//!   `MSG_CTRUNC` when it has no room); a plain `read` or `recv` asks nothing, and the kernel closes the handle of the record it takes (Linux's `read()` drops descriptors). A call
+//!   ends at the end of the bytes written with a record, so it takes at most one.
+//! * **`MSG_PEEK`** returns the bytes and a **duplicate** of the record's bundle handle, which shares the bundle's queue; [`Bundle::duplicate`] makes it independent: it peeks the front
+//!   message of the bundle with `channel_read` PEEK|DUP, which duplicates each handle of the message into this process's table (a handle without DUPLICATE is skipped, and its record
+//!   left out: `MSG_CTRUNC`), and writes the message to a new bundle. A bundle of more than one message is copied for its first message only (`MSG_CTRUNC` for the rest).
 //!
-//! **What a read leaves of a side message (D33).** A call whose buffer holds only part of a side message's bytes takes **a prefix of the message from the kernel's queue**
-//! (`channel_read` with PARTIAL, named by the token a peek gave) and the rest **stays in that queue**, first, with no rights: so no part of a message is anywhere but the side
-//! channel, and every holder of the description (a `fork` child, a process that was sent it, a started program) reads the rest, in order, whichever took the first part. Its bytes are
-//! copied to the program's buffer before they are taken from the queue, so a bad buffer (`EFAULT`) leaves the message whole, and a holder that was overtaken by another takes nothing
-//! twice (it forgets its copy and looks again). The rights arrive with the first byte, once. The side channel is the same whether or not `unixd` is there: a read asks it for nothing.
+//! **Locks.** None of this file's own: the kernel's read claim orders two readers, and a write queues its bytes and its record in one take of the pair's locks, so two writers' rights are
+//! never early, late, lost or doubled. A blocked receive or send holds the handles and the description's state, not the descriptor, so a `longjmp` out of the wait leaves nothing open.
 //!
-//! **Locks.** `Side::send` (the description's send lock) is held over the read of the socket's count and the write of the message, never over a wait for room. There is no read lock: the
-//! queue is the state, and the kernel orders two holders' reads. `Side::scratch` is a leaf (the copy to and from the program's memory). **Two processes** that share the description
-//! may split the bytes between them, as on Linux, and the channel gives each side message (or each part of one) to one of them; a reader that takes bytes while another takes the
-//! message looks again from the counts. **While another process's read of a prefix of a side message is between its take and its commit
-//! (D34, ABI 41.3) the end is busy** (`PREFIX_FREE` is down, and a peek of a prefix is BAD_STATE): this receive does not look past the held message and does not read the socket, it
-//! waits for `PREFIX_FREE` (`Got::BlockSide`: the wait of one call of the kernel's, which waits for nothing; a non-blocking description waits for it too, as Linux's read waits for the
-//! socket's lock) and looks again, so the rest of a message is never given after the bytes that follow it. **The read of the socket is UP TO a position** (`socket_readv`'s UPTO, D35, ABI 41.4: the side message's offset, or what the counts say was written): whatever another holder has read since the counts, this read takes only bytes before it (none, and a success of 0 bytes, if the socket has been read that far: the counts are read again), so bytes are never read past the offset of a message the receiver meant to stop at, each holder's view of the stream only goes forward, and no lost race is an error or a retry. Two processes that write at once may likewise queue each other's bytes between the offset and the message, and the rights
-//! are given late. A plain `write` or the rest of a long `sendmsg` does not take `Side::send` (it would hold it over the wait for room), so a second **thread** of one process may do the
-//! same: the rights are given late, never early or twice or lost.
-//!
-//! **What a hostile peer can do.** It can queue junk or a well-formed message with an offset it never wrote: the receiver drops it with its rights, and no read waits for it. A front
-//! message is a continuation only when the kernel says part of it was read (its token): a message with no handle is not taken for one. It can keep its end of a bundle open: a received
-//! bundle is read for at most `SCM_MAX_FD` + 8 messages and never waited for, and what it holds beyond 253 descriptions is closed. The records of a received bundle are not believed where
-//! they name this program's own namespace: a directory's path is dropped, and a pidfd's pid and koid are the kernel's answer for its handle. A blocked receive or send holds the handles
-//! and a `Weak` link, not the description, so a `longjmp` out of the wait leaves nothing open.
+//! **What a hostile peer can do.** It can send a handle that is no bundle (a received bundle is read for at most `SCM_MAX_FD` + 8 messages and never waited for, and what holds beyond 253
+//! descriptions is closed), or keep its end of a bundle open (the same bound). The records of a received bundle are not believed where they name this program's own namespace: a
+//! directory's path is dropped, and a pidfd's pid and koid are the kernel's answer for its handle.
 use crate::descflags::{Gate, SHUT_RD};
 use crate::errno;
 use crate::fd::{self, Entry, Passing};
-use crate::unix::{gather_via, scatter_via, Scratch};
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::{c_int, c_void};
-use rt::abi::channel_read_flags::{token_delivered, TOKEN_SHIFT};
 use rt::abi::signals as sg;
 use rt::abi::status::Status;
-use rt::sync::Mutex;
 use sockshim::errno::*;
-use unixshim::rights::{
-    self, Counts, Delivered, Front, Got, RecvWire, SendWire, SCM_MAX_FD, SIDE_BYTES_MAX,
-    SIDE_HEADER,
-};
-
-const EIO: c_int = 5;
+use unixshim::rights::SCM_MAX_FD;
+use unixshim::streamrights::{self, Ask, Bundle as BundleRule, ReadOut, ReadWire, RightsOut};
 
 /// The bundle's channel end, which closes (and with it every handle still queued in it) when this goes.
 pub(crate) struct Bundle(pub(crate) u64);
@@ -65,60 +48,44 @@ impl Drop for Bundle {
     }
 }
 
-/// A connected stream's side channel and what goes with it.
-pub(crate) struct Side {
-    /// This end of the side channel (the peer's write is its read). Closed with the description's stream.
-    pub(crate) h: u64,
-    /// The description's send lock.
-    send: Mutex<()>,
-    /// The scratch pair of the copies to and from the program's memory.
-    scratch: Mutex<Option<Scratch>>,
-}
-
-impl Side {
-    pub(crate) fn new(h: u64) -> Arc<Side> {
-        Arc::new(Side {
-            h,
-            send: Mutex::new(()),
-            scratch: Mutex::new(None),
-        })
+impl BundleRule for Bundle {
+    /// A bundle that came from a socket holds at least one descriptor (a sender sends rights only for some), which is all a receive needs to know before it reads the bundle: whether the
+    /// control buffer has room for one. How many it holds is found when the bundle is read ([`crate::bundle::receive_rights`]).
+    fn descriptors(&self) -> usize {
+        1
     }
 
-    /// Something is here to read that the socket's signals do not say: a side message, or what of one a read left.
-    pub(crate) fn readable(&self) -> bool {
-        rt::sys::object_signals(self.h).a1 as u32 & sg::READABLE != 0
-    }
-
-    /// What a call that is told of the stream's description's side takes.
-    pub(crate) fn reference(self: &Arc<Self>) -> SideRef {
-        SideRef {
-            side: Arc::downgrade(self),
-            h: self.h,
+    fn duplicate(&self) -> Option<(Bundle, bool)> {
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.try_reserve_exact(fdbundle::MAX_MESSAGE_BYTES).ok()?;
+        bytes.resize(fdbundle::MAX_MESSAGE_BYTES, 0);
+        let mut hs = [0u64; fdbundle::MAX_MESSAGE_HANDLES];
+        let r = rt::sys::channel_peek_dup(
+            self.0,
+            bytes.as_mut_ptr(),
+            bytes.len(),
+            hs.as_mut_ptr(),
+            hs.len(),
+        );
+        if r.status != 0 {
+            return None;
         }
-    }
-}
-
-/// What a blocked receive holds of a side channel: not the channel's state (a signal's handler may `longjmp` out of the wait, which would leave the `Arc` held for good, the
-/// side channel open and every bundle queued in it never closed), but a weak link and the handle's number. Each pass upgrades it for the length of the pass, and the wait holds none.
-#[derive(Clone)]
-pub(crate) struct SideRef {
-    side: Weak<Side>,
-    h: u64,
-}
-
-impl Drop for Side {
-    fn drop(&mut self) {
-        Scratch::discard(self.scratch.get_mut());
-        rt::sys::handle_close(self.h);
-    }
-}
-
-fn status_errno(r: &rt::Ret) -> c_int {
-    match Status::from_code(r.status) {
-        Some(Status::ShouldWait) => EAGAIN,
-        Some(Status::PeerClosed) => EPIPE,
-        Some(Status::NoMemory | Status::Quota) => ENOBUFS,
-        _ => EIO,
+        let (nb, nh) = (r.a1.min(bytes.len()), r.a2.min(hs.len()));
+        // (a bundle is read for its first message only: what a bundle holds after it is not copied, and the call says `MSG_CTRUNC`)
+        let more = rt::sys::channel_record(self.0).map_or(true, |i| i.queued_messages > 1);
+        let close_all = |hs: &[u64]| {
+            for &h in hs.iter().filter(|&&h| h != 0) {
+                rt::sys::handle_close(h);
+            }
+        };
+        let Some(st) = fdbundle::without_skipped(&bytes[..nb], &hs[..nh]) else {
+            close_all(&hs[..nh]);
+            return None;
+        };
+        close_all(&st.unused);
+        // (the handles of the copy are the new bundle's now, or closed)
+        let b = crate::bundle::seal(&st.message).ok()?;
+        Some((Bundle(b), st.dropped || more))
     }
 }
 
@@ -127,200 +94,65 @@ fn status_errno(r: &rt::Ret) -> c_int {
 /// What a receive gives besides bytes.
 #[derive(Default)]
 pub(crate) struct Received {
-    /// The bundle of rights that were due.
+    /// The bundle of rights that were due (a peek's: an independent copy).
     pub rights: Option<Bundle>,
-    /// A `MSG_PEEK` met rights, which stay queued.
+    /// A descriptor was cut: `MSG_CTRUNC` (a peek that could not copy them all, or no room in the descriptor table).
     pub cut: bool,
 }
 
-struct RecvW<'a> {
-    side: &'a Side,
+/// One `socket_readv` of the stream end `sock` into a window of the caller's buffers.
+struct SockWire {
     sock: u64,
-    iov: &'a [[u64; 2]],
-    done: usize,
-    total: usize,
 }
 
-/// What a peek of the side channel found.
-enum Peeked {
-    /// An empty queue.
-    Empty,
-    /// Another reader's read of a prefix holds a message (BAD_STATE: a peek has no token to be wrong, so this is the only way it gets it): wait for PREFIX_FREE.
-    Busy,
-    /// The front: `(bytes it still has, handles, token)`.
-    Front(usize, usize, u64),
-}
+impl ReadWire for SockWire {
+    type H = Bundle;
+    type Out = [[u64; 2]];
 
-/// A peek of the side channel's front.
-fn peek_front(side: &Side, buf: &mut [u8]) -> Result<Peeked, c_int> {
-    let r = rt::sys::channel_peek_part(side.h, buf.as_mut_ptr(), buf.len());
-    match Status::from_code(r.status) {
-        Some(Status::Ok) => Ok(Peeked::Front(
-            r.a1,
-            r.a2 & 0xff,
-            (r.a2 as u64) >> TOKEN_SHIFT,
-        )),
-        Some(Status::ShouldWait | Status::PeerClosed) => Ok(Peeked::Empty),
-        Some(Status::BadState) => Ok(Peeked::Busy),
-        _ => Err(EIO),
-    }
-}
-
-impl RecvWire for RecvW<'_> {
-    type R = Bundle;
-
-    fn counts(&mut self) -> Result<Counts, c_int> {
-        // (the signals first: an end that was marked before the record was read is the end of what the record counts)
-        let s = rt::sys::object_signals(self.sock).a1 as u32;
-        let eof = s & (sg::PEER_CLOSED | sg::WRITE_CLOSED) != 0;
-        let r = rt::sys::socket_record(self.sock).map_err(|_| EIO)?;
-        Ok(Counts {
-            written: r.written,
-            read: r.read,
-            eof,
-        })
-    }
-
-    fn front(&mut self) -> Result<Front, c_int> {
-        let mut head = [0u8; SIDE_HEADER];
-        let (size, handles, token) = match peek_front(self.side, &mut head)? {
-            Peeked::Empty => return Ok(Front::None),
-            Peeked::Busy => return Ok(Front::Busy),
-            Peeked::Front(size, handles, token) => (size, handles, token),
+    fn read(
+        &mut self,
+        out: &mut [[u64; 2]],
+        peek: bool,
+        ask: bool,
+    ) -> Result<ReadOut<Bundle>, c_int> {
+        let flags = if peek {
+            rt::abi::socket_read_flags::PEEK
+        } else {
+            0
+        } | if ask {
+            rt::abi::socket_read_flags::RIGHTS
+        } else {
+            0
         };
-        // (a message a read took the first part of: only the kernel says so, by the token)
-        Ok(rights::classify(
-            &head,
-            size,
-            handles,
-            token_delivered(token) > 0,
-            token,
-        ))
-    }
-
-    fn front_bytes(
-        &mut self,
-        token: u64,
-        skip: usize,
-        max: usize,
-    ) -> Result<Option<Vec<u8>>, c_int> {
-        let mut buf: Vec<u8> = Vec::new();
-        buf.try_reserve_exact(skip + max).map_err(|_| ENOMEM)?;
-        buf.resize(skip + max, 0);
-        match peek_front(self.side, &mut buf)? {
-            Peeked::Front(size, _, t) if t == token => {
-                let have = size.min(buf.len());
-                buf.truncate(have);
-                Ok(Some(buf.split_off(skip.min(have))))
-            }
-            // (another reader took it, or a part of it, since the look)
-            _ => Ok(None),
-        }
-    }
-
-    fn consume(
-        &mut self,
-        token: u64,
-        upto: usize,
-        rights: bool,
-    ) -> Result<Option<Option<Bundle>>, c_int> {
-        let mut buf: Vec<u8> = Vec::new();
-        buf.try_reserve_exact(upto).map_err(|_| ENOMEM)?;
-        buf.resize(upto, 0);
-        let mut hs = [0u64; 1];
-        let r = rt::sys::channel_read_part(
-            self.side.h,
-            token,
-            buf.as_mut_ptr(),
-            upto,
-            hs.as_mut_ptr(),
-            usize::from(rights),
-        );
-        match Status::from_code(r.status) {
-            Some(Status::Ok) => {
-                if rights {
-                    if r.a2 != 1 {
-                        return Err(EIO);
-                    }
-                    Ok(Some(Some(Bundle(hs[0]))))
-                } else {
-                    Ok(Some(None))
-                }
-            }
-            // (not the front any more: another reader took it)
-            Some(Status::BadState | Status::ShouldWait | Status::PeerClosed) => Ok(None),
-            // (a message that cannot be read in part, a call's request shaped like a side message: it is not ours, dropped as junk, and the receive looks again)
-            Some(Status::BufferTooSmall) => self.discard(token, r.a1, r.a2).map(|_| None),
-            Some(Status::NoMemory) => Err(ENOMEM),
-            Some(Status::Quota) => Err(EMFILE),
-            _ => Err(EIO),
-        }
-    }
-
-    fn discard(&mut self, token: u64, size: usize, handles: usize) -> Result<bool, c_int> {
-        let mut buf: Vec<u8> = Vec::new();
-        buf.try_reserve_exact(size.max(1)).map_err(|_| ENOMEM)?;
-        buf.resize(size.max(1), 0);
-        let mut hs = [0u64; rt::abi::limits::MAX_MSG_HANDLES];
-        let r = rt::sys::channel_read_part(
-            self.side.h,
-            token,
-            buf.as_mut_ptr(),
-            size,
-            hs.as_mut_ptr(),
-            handles.min(hs.len()),
-        );
-        match Status::from_code(r.status) {
-            Some(Status::Ok) => {
-                for &h in &hs[..r.a2.min(hs.len())] {
-                    rt::sys::handle_close(h);
-                }
-                Ok(true)
-            }
-            Some(Status::BadState | Status::ShouldWait | Status::PeerClosed) => Ok(false),
-            _ => Err(EIO),
-        }
-    }
-
-    fn put(&mut self, bytes: &[u8]) -> Result<usize, c_int> {
-        let n = bytes.len().min(self.total - self.done);
-        if n == 0 {
-            return Ok(0);
-        }
-        let window = crate::sig::iov_window(self.iov, self.done, n)?;
-        let got = scatter_via(&self.side.scratch, &bytes[..n], &window)?;
-        self.done += got;
-        Ok(got)
-    }
-
-    fn rewind(&mut self, n: usize) {
-        self.done = self.done.saturating_sub(n);
-    }
-
-    fn room(&self) -> usize {
-        self.total - self.done
-    }
-
-    fn socket_read(&mut self, max: usize, peek: bool, upto: u64) -> Result<usize, c_int> {
-        let n = max
-            .min(self.total - self.done)
-            .min(rt::abi::limits::SOCKET_IO_MAX);
-        let window = crate::sig::iov_window(self.iov, self.done, n)?;
-        // (UP TO the position the counts and the side message name: another holder's read since cannot carry this one past it, D35)
-        let flags = rt::abi::socket_read_flags::upto(upto)
-            | if peek {
-                rt::abi::socket_read_flags::PEEK
-            } else {
-                0
-            };
-        let r = rt::sys::socket_xferv(self.sock, false, &window, flags);
+        let r = rt::sys::socket_xferv(self.sock, false, out, flags);
         match r.status() {
             Some(Status::Ok) => {
-                self.done += r.a1;
-                Ok(r.a1)
+                let rights = if !ask || r.a2 == 0 {
+                    RightsOut::None
+                } else if peek {
+                    if r.a2 as u64 == rt::abi::socket_read_flags::PEEK_REFUSED {
+                        RightsOut::Cut
+                    } else {
+                        // (the kernel's duplicate shares the bundle's queue: the caller gets a copy of its own)
+                        let shared = Bundle(r.a2 as u64);
+                        match shared.duplicate() {
+                            Some((d, skipped)) => RightsOut::Dup(d, skipped),
+                            None => RightsOut::Cut,
+                        }
+                    }
+                } else {
+                    RightsOut::Taken(Bundle(r.a2 as u64))
+                };
+                Ok(ReadOut { n: r.a1, rights })
             }
-            Some(Status::PeerClosed) => Ok(0),
+            Some(Status::PeerClosed) => Ok(ReadOut {
+                n: 0,
+                rights: RightsOut::None,
+            }),
             Some(Status::ShouldWait) => Err(EAGAIN),
+            // (the handle table has no room for the record's handle: nothing was taken)
+            Some(Status::Quota) => Err(EMFILE),
+            Some(Status::NoMemory) => Err(ENOMEM),
             // (a buffer that is not the caller's memory)
             Some(Status::InvalidArgs) => Err(EFAULT),
             _ => Err(EIO),
@@ -328,17 +160,19 @@ impl RecvWire for RecvW<'_> {
     }
 }
 
+const EIO: c_int = 5;
+
 /// Read a connected AF_UNIX stream into `iov`, waiting as the description's flags say (`gate`): the bytes, 0 at the end of the stream, or the errno. What was due besides the bytes is
-/// in `got`. `waitall` (`MSG_WAITALL`) goes on until `iov` is full, the stream ends, or rights were given (a call that gives rights ends there, as Linux's does).
+/// in `got`. `ask` is what the call asks of the rights ([`Ask`]); with `waitall` the call goes on until `iov` is full, the stream ends, or a read delivered rights (a call that gives
+/// rights ends there, as Linux's does).
 pub(crate) fn recv(
-    side_ref: &SideRef,
     sock: u64,
     iov: &[[u64; 2]],
-    peek: bool,
-    waitall: bool,
+    ask: Ask,
     gate: Gate,
     got: &mut Received,
 ) -> Result<usize, c_int> {
+    let (peek, waitall) = (ask.peek, ask.waitall);
     let Some(total) = crate::sig::iov_total(iov) else {
         return Err(EINVAL);
     };
@@ -347,12 +181,11 @@ pub(crate) fn recv(
     }
     let deadline = gate.rcv_deadline();
     let mut done = 0usize;
-    // (T410, D32: one wait of the reader for READABLE as the count it is given (the socket's own signals, and the side channel's: a message may be all that wakes it), the count
-    // the wait's own and the end's mark written by no one. The count is `len` capped by the kernel at the end's mark, or the whole `len` for `MSG_PEEK | MSG_WAITALL`)
+    // (T410, D32: one wait of the reader for READABLE as the count it is given, the count the wait's own and the end's mark written by no one. The count is `len` capped by the kernel at
+    // the end's mark, or the whole `len` for `MSG_PEEK | MSG_WAITALL`)
     let wait_for = |need: u64| -> Result<(), c_int> {
         let own = (sock, sg::READABLE | sg::PEER_CLOSED | sg::WRITE_CLOSED);
-        let sidew = (side_ref.h, sg::READABLE);
-        let mut items: Vec<(u64, u32)> = alloc::vec![own, sidew];
+        let mut items: Vec<(u64, u32)> = alloc::vec![own];
         items.extend(gate.shut_rd_binding());
         match crate::sig::wait_any_bytes(&items, &[need], deadline, deadline == u64::MAX) {
             crate::sig::Wait::Interrupted => Err(EINTR),
@@ -381,34 +214,25 @@ pub(crate) fn recv(
         .err();
     }
     loop {
-        // (the description was closed under the call: there is nothing to read)
-        let Some(side) = side_ref.side.upgrade() else {
-            return if done > 0 { Ok(done) } else { Err(EBADF) };
-        };
-        let mut w = RecvW {
-            side: &side,
-            sock,
+        let mut window = crate::sig::iov_window(
             iov,
             done,
-            total,
-        };
-        let r = rights::recv(&mut w, peek);
-        done = w.done;
-        // (nothing of the description is held from here: the wait below may be left by a `longjmp`)
-        drop(side);
+            (total - done).min(rt::abi::limits::SOCKET_IO_MAX),
+        )?;
+        let r = streamrights::recv(&mut SockWire { sock }, &mut window[..], ask);
         match r {
-            Ok(Got::Data { n, rights }) => {
-                match rights {
-                    Delivered::Taken(b) => got.rights = Some(b),
-                    Delivered::Pending => got.cut = true,
-                    Delivered::None => {}
+            Ok(g) => {
+                done += g.n;
+                let go_on = waitall && streamrights::waitall_continues(done, total, &g, peek);
+                got.cut |= g.ctrunc;
+                if let Some((b, _)) = g.rights {
+                    got.rights = Some(b);
                 }
-                if n == 0 || done >= total || !waitall || peek || got.rights.is_some() || got.cut {
+                if !go_on {
                     return Ok(done);
                 }
             }
-            Ok(Got::Eof) => return Ok(done),
-            Ok(Got::Block) => {
+            Err(EAGAIN) => {
                 if done > 0 && !waitall {
                     return Ok(done);
                 }
@@ -436,29 +260,6 @@ pub(crate) fn recv(
                 if let Err(e) = waited {
                     // (bytes queued below the count are still taken, as Linux's loop does: look once more, and the error is told only if the read finds nothing)
                     late = Some(e);
-                    continue;
-                }
-            }
-            Ok(Got::BlockSide) => {
-                if done > 0 && !waitall {
-                    return Ok(done);
-                }
-                // (another reader holds a message of the side channel for the length of one call of the kernel's, which waits for nothing: this call waits for PREFIX_FREE, which is up
-                // when none does, and then looks again. A non-blocking description waits too: Linux's read waits for the socket's lock as long. Only a signal ends it, with EINTR)
-                if gate.flags() & SHUT_RD != 0 {
-                    // (the binding of SHUT_RD is a level: a wait that names it ends at once for as long as the end is shut, which would be a poll)
-                    return Ok(done);
-                }
-                let mut items: Vec<(u64, u32)> = alloc::vec![(side_ref.h, sg::PREFIX_FREE)];
-                items.extend(gate.shut_rd_binding());
-                match crate::sig::wait_any(&items, u64::MAX, true) {
-                    crate::sig::Wait::Interrupted => {
-                        return if done > 0 { Ok(done) } else { Err(EINTR) }
-                    }
-                    crate::sig::Wait::NoRoom => {
-                        return if done > 0 { Ok(done) } else { Err(ENOMEM) }
-                    }
-                    crate::sig::Wait::Timeout | crate::sig::Wait::Ready(_) => {}
                 }
             }
             Err(e) => return if done > 0 { Ok(done) } else { Err(e) },
@@ -466,17 +267,22 @@ pub(crate) fn recv(
     }
 }
 
-/// `read`, `readv`, `recv` of a connected AF_UNIX stream whose caller has no use for rights: any that arrive are closed. `-1` and `errno`, or the count.
+/// `read`, `readv`, `recv` of a connected AF_UNIX stream whose caller has no control buffer: any rights that arrive are closed. `-1` and `errno`, or the count. Only a `MSG_WAITALL`
+/// receive comes here (it must end at a read that delivered rights); the others are the stream code's plain read, which asks nothing.
 pub(crate) fn read_into(
-    side: &SideRef,
     sock: u64,
     iov: &[[u64; 2]],
     peek: bool,
     waitall: bool,
     gate: Gate,
 ) -> isize {
+    let ask = Ask {
+        peek,
+        waitall,
+        ctl_room: None,
+    };
     let mut got = Received::default();
-    match recv(side, sock, iov, peek, waitall, gate, &mut got) {
+    match recv(sock, iov, ask, gate, &mut got) {
         Ok(n) => n as isize,
         Err(e) => {
             errno::set(e);
@@ -485,12 +291,19 @@ pub(crate) fn read_into(
     }
 }
 
-/// `recvmsg` of a connected AF_UNIX stream (`None`: `fd` is not one): the count or `-1`, and what came with it.
-pub(crate) fn recvmsg(fd: c_int, iov: &[[u64; 2]], flags: c_int) -> Option<(isize, Received)> {
+/// `recvmsg` of a connected AF_UNIX stream (`None`: `fd` is not one): the count or `-1`, and what came with it. `ctl_room` is the bytes of the control buffer.
+pub(crate) fn recvmsg(
+    fd: c_int,
+    iov: &[[u64; 2]],
+    flags: c_int,
+    ctl_room: usize,
+) -> Option<(isize, Received)> {
     let Some(Entry::Stream(s)) = fd::lookup(fd) else {
         return None;
     };
-    let side = s.side.as_ref()?.reference();
+    if !s.rights {
+        return None;
+    }
     let fl = match crate::socket::recv_flags(flags) {
         Ok(f) => f,
         Err(e) => {
@@ -506,8 +319,13 @@ pub(crate) fn recvmsg(fd: c_int, iov: &[[u64; 2]], flags: c_int) -> Option<(isiz
     let sock = s.h;
     // (as in `read`: a blocked receive holds the handles and the description's own state, not the descriptor)
     drop(s);
+    let ask = Ask {
+        peek: fl.peek,
+        waitall: fl.waitall,
+        ctl_room: Some(ctl_room),
+    };
     let mut got = Received::default();
-    let r = match recv(&side, sock, iov, fl.peek, fl.waitall, gate, &mut got) {
+    let r = match recv(sock, iov, ask, gate, &mut got) {
         Ok(n) => n as isize,
         Err(e) => {
             errno::set(e);
@@ -517,135 +335,30 @@ pub(crate) fn recvmsg(fd: c_int, iov: &[[u64; 2]], flags: c_int) -> Option<(isiz
     Some((r, got))
 }
 
-/// What is queued to read beside the socket's bytes: the bytes of the front side message (what is left of one a read took a part of, or a whole one's after its header).
-pub(crate) fn extra_queued(side: &Side) -> u64 {
-    let mut head = [0u8; SIDE_HEADER];
-    match peek_front(side, &mut head) {
-        Ok(Peeked::Front(size, handles, token)) => {
-            match rights::classify(&head, size, handles, token_delivered(token) > 0, token) {
-                Front::Cont { .. } => size as u64,
-                Front::Fresh { size, .. } => (size - SIDE_HEADER) as u64,
-                _ => 0,
-            }
-        }
-        _ => 0,
-    }
-}
-
 // ---------------------------------------------------------------------------------------------------------- send
 
-struct SendW<'a> {
-    side: &'a Side,
-    sock: u64,
-}
-
-impl SendWire for SendW<'_> {
-    type R = Bundle;
-
-    fn peer_written(&mut self) -> Result<u64, c_int> {
-        rt::sys::socket_record(self.sock)
-            .map(|r| r.peer_written)
-            .map_err(|_| EIO)
-    }
-
-    fn queue(&mut self, side: &[u8], rights: Bundle) -> Result<(), (c_int, Bundle)> {
-        let hs = [rights.0];
-        let r = rt::sys::channel_write(self.side.h, side.as_ptr(), side.len(), hs.as_ptr(), 1);
-        if r.status == 0 {
-            // (the handle is the channel's now)
-            let _ = rights.into_raw();
-            Ok(())
-        } else {
-            Err((status_errno(&r), rights))
-        }
-    }
-}
-
-/// Send the first bytes of `iov` with `rights` on a connected AF_UNIX stream, then the rest as a write of the socket. The count of bytes sent, or the errno.
+/// Send `iov` with `rights` on a connected AF_UNIX stream: one `socket_writev` that queues the bytes it takes and the bundle's handle together (a short write keeps the record with the
+/// bytes it took), then the rest as a write that follows, short if it cannot all go and never an error once the rights are sent. The count of bytes sent, or the errno; the bundle is
+/// closed (dropped) when nothing was sent.
 fn send_stream(
-    side_ref: &SideRef,
     sock: u64,
     iov: &[[u64; 2]],
     rights: Bundle,
     nosignal: bool,
     gate: Gate,
 ) -> Result<usize, c_int> {
-    let Some(total) = crate::sig::iov_total(iov) else {
-        return Err(EINVAL);
-    };
     // (rights with no byte are refused, as on Linux)
-    if total == 0 {
-        return Err(EINVAL);
+    match crate::sig::iov_total(iov) {
+        None | Some(0) => return Err(EINVAL),
+        Some(_) => {}
     }
-    let first = total.min(SIDE_BYTES_MAX);
-    let mut bytes: Vec<u8> = Vec::new();
-    bytes.try_reserve_exact(first).map_err(|_| ENOMEM)?;
-    bytes.resize(first, 0);
-    let window = crate::sig::iov_window(iov, 0, first)?;
-    {
-        let side = side_ref.side.upgrade().ok_or(EBADF)?;
-        gather_via(&side.scratch, &window, &mut bytes)?;
+    let mut h = rights.into_raw();
+    let r = crate::sig::stream_writev_rights(sock, iov, nosignal, gate, true, &mut h);
+    if h != 0 {
+        // (the kernel did not take it: nothing was queued with it, and the handle is still ours to close)
+        rt::sys::handle_close(h);
     }
-    let deadline = gate.snd_deadline();
-    let mut rights = rights;
-    loop {
-        // (the peer shut its read side, or is gone: nothing is sent, and no bundle is left in a channel nobody reads)
-        if rt::sys::object_signals(sock).a1 as u32 & (sockshim::PEER_SHUT_RD | sg::PEER_CLOSED) != 0
-        {
-            return broken(nosignal);
-        }
-        // (the description is held for the one pass, and not over the wait: a handler may `longjmp` out of it)
-        let r = {
-            let side = side_ref.side.upgrade().ok_or(EBADF)?;
-            let _lock = side.send.lock();
-            rights::send(&mut SendW { side: &side, sock }, &bytes, rights)
-        };
-        match r {
-            Ok(_) => break,
-            Err((e, back)) => {
-                rights = back;
-                match e {
-                    EAGAIN => {
-                        // (nothing was sent: a full side channel is waited for, or is `EAGAIN`, and the rights are not sent twice)
-                        if gate.flags() & crate::descflags::NONBLOCK != 0 {
-                            return Err(EAGAIN);
-                        }
-                        let w = crate::sig::wait_any(
-                            &[(side_ref.h, sg::WRITABLE | sg::PEER_CLOSED)],
-                            deadline,
-                            deadline == u64::MAX,
-                        );
-                        match w {
-                            crate::sig::Wait::Interrupted => return Err(EINTR),
-                            crate::sig::Wait::NoRoom => return Err(ENOMEM),
-                            crate::sig::Wait::Timeout => return Err(EAGAIN),
-                            crate::sig::Wait::Ready(_) => {}
-                        }
-                    }
-                    EPIPE => return broken(nosignal),
-                    e => return Err(e),
-                }
-            }
-        }
-    }
-    if first == total {
-        return Ok(first);
-    }
-    // the rest, as a write that follows: short if it cannot all go, and never an error once the rights are sent
-    let Ok(rest) = crate::sig::iov_window(iov, first, total - first) else {
-        return Ok(first);
-    };
-    match crate::sig::stream_writev(sock, &rest, nosignal, gate, true) {
-        Ok(k) => Ok(first + k),
-        Err(_) => Ok(first),
-    }
-}
-
-fn broken(nosignal: bool) -> Result<usize, c_int> {
-    if !nosignal {
-        crate::sig::sigpipe();
-    }
-    Err(EPIPE)
+    r
 }
 
 /// The descriptors `fds` as one bundle: `Err` for a number that is not open (`EBADF`), or a kind that cannot be passed (an epoll set: another process's numbers are not this one's, so
@@ -710,15 +423,15 @@ pub(crate) unsafe fn sendmsg(
             }
             return fail(EPIPE);
         }
-        let gate = s.flags.gate().dontwait(dontwait);
-        let (sock, side) = (s.h, s.side.as_ref().map(|x| x.reference()));
-        let Some(side) = side else {
+        if !s.rights {
             return fail(EINVAL);
-        };
-        // (a blocked send holds the handles and the weak link, not the descriptions: as in `read`)
+        }
+        let gate = s.flags.gate().dontwait(dontwait);
+        let sock = s.h;
+        // (a blocked send holds the handles, not the descriptions: as in `read`)
         drop(s);
         drop(u);
-        match send_stream(&side, sock, iov, bundle, nosignal, gate) {
+        match send_stream(sock, iov, bundle, nosignal, gate) {
             Ok(n) => n as isize,
             Err(e) => fail(e),
         }

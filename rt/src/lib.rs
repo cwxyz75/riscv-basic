@@ -635,6 +635,27 @@ pub mod sys {
             ],
         )
     }
+    /// `channel_read` with PEEK and DUP (OQ2, OD466 (2)): the front message's bytes (at most `max_bytes`) copied and its handles **duplicated** into the caller's table, their numbers written to
+    /// `handles` in order (0 for a handle without DUPLICATE: skipped); the message stays queued. `a1` is the message's whole size, `a2` its handle count.
+    pub fn channel_peek_dup(
+        ch: u64,
+        bytes: *mut u8,
+        max_bytes: usize,
+        handles: *mut u64,
+        max_handles: usize,
+    ) -> Ret {
+        syscall(
+            CHANNEL_READ,
+            [
+                ch as usize,
+                bytes as usize,
+                max_bytes,
+                handles as usize,
+                max_handles,
+                (abi::channel_read_flags::PEEK | abi::channel_read_flags::DUP) as usize,
+            ],
+        )
+    }
     /// `channel_read` with raw flags (the sixth argument), for the tests of its errors.
     pub fn channel_read_flags(ch: u64, bytes: *mut u8, max_bytes: usize, flags: u64) -> Ret {
         syscall(
@@ -1789,6 +1810,17 @@ pub mod sys {
         } else {
             socket_readv(socket, args.as_ptr(), abi::socket_vec::ARGS_BYTES)
         }
+    }
+    /// One `socket_writev` over the buffers `iov` that queues `rights` (a handle: 0 for none) as a rights record with the bytes it writes (OD464): the bytes written in `a1` (at least one when
+    /// `rights` is not 0; a short write keeps the record with the bytes it took). A refusal leaves the handle where it was.
+    pub fn socket_writev_rights(socket: u64, iov: &[[u64; 2]], flags: u64, rights: u64) -> Ret {
+        let args = [
+            abi::socket_vec::ARGS_V1,
+            iov.as_ptr() as u64,
+            iov.len() as u64,
+            flags,
+        ];
+        socket_writev(socket, args.as_ptr(), abi::socket_vec::ARGS_BYTES, rights)
     }
     /// `socket_read` with the flag PEEK, over one buffer: the bytes copied, none taken.
     pub fn socket_peek(socket: u64, buf: *mut u8, max: usize) -> Ret {

@@ -1,5 +1,5 @@
 //! `sendmsg`, `recvmsg`, `sendmmsg` and `recvmmsg` (SKT4): the vectored socket calls, each a loop over the one-message calls of `socket.rs` (`send_fd`, `recv_fd`), which move a
-//! message's segments in one `socket_writev` or `socket_readv`. **Ancillary data** (SKT8) is `SCM_RIGHTS` over AF_UNIX (`unixrights.rs`, `unixshim::rights`): a `sendmsg` whose control
+//! message's segments in one `socket_writev` or `socket_readv`. **Ancillary data** (SKT8) is `SCM_RIGHTS` over AF_UNIX (`unixrights.rs`, `unixshim::streamrights`): a `sendmsg` whose control
 //! holds one sends the descriptors with the message, and a `recvmsg` with room for them installs them. Any other control message of `SOL_SOCKET` is `EINVAL` (`SCM_CREDENTIALS` too,
 //! until the process server vouches for a sender, SGN6), and a `recvmsg` of another socket returns `msg_controllen` 0. `readv` and `writev` are in `search.rs`.
 
@@ -141,8 +141,13 @@ unsafe fn recv_one(fd: c_int, m: &mut MsgHdr, flags: c_int) -> isize {
             }
             return r;
         }
-        // (a connected stream: its side channel's rights come with the bytes)
-        if let Some((r, got)) = crate::unixrights::recvmsg(fd, iov, flags) {
+        // (a connected stream: its rights come with the bytes, in the socket)
+        let room = if m.msg_control.is_null() {
+            0
+        } else {
+            m.msg_controllen
+        };
+        if let Some((r, got)) = crate::unixrights::recvmsg(fd, iov, flags, room) {
             if r >= 0 {
                 m.msg_flags = 0;
                 m.msg_namelen = 0;
