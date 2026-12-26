@@ -197,6 +197,20 @@ fn a_big_prefix_held_for_its_copy_is_skipped_and_leaves_the_rest_at_the_front() 
         0,
         "busy: PREFIX_FREE down"
     );
+    // (the stored word, which wakes the observers, is the derived one while the prefix is held: a stale PREFIX_FREE would never wake the reader that waits for it, or never stop one)
+    w.objs
+        .obs_audit()
+        .expect("the stored words while a prefix is held");
+    // a reader that waits for the level (a port bound to it) is not woken while the end is busy, and is by the commit
+    let port = w.ok(nr::PORT_CREATE, [0; 6]).0.unwrap();
+    w.ok(
+        nr::PORT_BIND,
+        [port, y, abi::signals::PREFIX_FREE as u64, 7, 0, 0],
+    );
+    let readable = |w: &mut World| {
+        w.ok(nr::OBJECT_SIGNALS, [port, 0, 0, 0, 0, 0]).0.unwrap() as u32 & abi::signals::READABLE
+    };
+    assert_eq!(readable(&mut w), 0, "no packet while busy");
     assert_eq!(
         w.err(nr::CHANNEL_READ, [y, PEEKED, 0, 0, 0, PEEK | PARTIAL]),
         Status::BadState,
@@ -222,6 +236,14 @@ fn a_big_prefix_held_for_its_copy_is_skipped_and_leaves_the_rest_at_the_front() 
         sig(&mut w) & abi::signals::PREFIX_FREE,
         0,
         "the commit raises PREFIX_FREE"
+    );
+    w.objs
+        .obs_audit()
+        .expect("the stored words after the commit");
+    assert_ne!(
+        readable(&mut w),
+        0,
+        "the commit wakes the reader that waits for PREFIX_FREE"
     );
     assert_eq!(w.peek(DST, 5000), m1[..5000]);
     // the rest of m1 is queued, first

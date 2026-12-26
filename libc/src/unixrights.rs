@@ -411,6 +411,10 @@ pub(crate) fn recv(
                 }
                 // (another reader holds a message of the side channel for the length of one call of the kernel's, which waits for nothing: this call waits for PREFIX_FREE, which is up
                 // when none does, and then looks again. A non-blocking description waits too: Linux's read waits for the socket's lock as long. Only a signal ends it, with EINTR)
+                if gate.flags() & SHUT_RD != 0 {
+                    // (the binding of SHUT_RD is a level: a wait that names it ends at once for as long as the end is shut, which would be a poll)
+                    return Ok(done);
+                }
                 let mut items: Vec<(u64, u32)> = alloc::vec![(side_ref.h, sg::PREFIX_FREE)];
                 items.extend(gate.shut_rd_binding());
                 match crate::sig::wait_any(&items, u64::MAX, true) {

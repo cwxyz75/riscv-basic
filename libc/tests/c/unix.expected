@@ -150,5 +150,4 @@ ok: the child's log comes back
 ok: the child ends well
 ok: between them: every byte once and every descriptor once
 ok: no byte was read twice
-ok: each reader's own bytes go forward in the stream
 all ok

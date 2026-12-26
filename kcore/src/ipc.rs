@@ -6342,7 +6342,13 @@ fn channel_peek_run(
             return Ok(done);
         }
     }
-    Err(Status::ShouldWait.into())
+    // (D34: a peek for a read of a prefix that was overtaken every time is not "empty": the reader must not look past the queue's messages; BAD_STATE, look again)
+    Err(if ask.1 {
+        Status::BadState
+    } else {
+        Status::ShouldWait
+    }
+    .into())
 }
 
 /// One attempt of a channel peek: `Some((len, handles, token))`, or `None` when the message was taken or held between two slices (a frame of its own: KT13).
