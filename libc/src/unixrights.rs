@@ -17,7 +17,7 @@
 //! queue is the state, and the kernel orders two holders' reads. `Side::scratch` is a leaf (the copy to and from the program's memory). **Two processes** that share the description
 //! may split the bytes between them, as on Linux, and the channel gives each side message (or each part of one) to one of them; a reader that takes bytes while another takes the
 //! message looks again from the counts. The one thing a second process can do is read bytes past a message another reads, between that one's counts and its read: the rights are then
-//! given a call late (never early, never twice, never lost). **Known limit (owner question, D33 review):** while another process's read of a *prefix* of a side message is between its
+//! given a call late (never early, never twice, never lost). **Known limit (owner question D34):** while another process's read of a *prefix* of a side message is between its
 //! take and its commit (one syscall), a second reader does not see that message and may return socket bytes that lie past it, so the rest of the message can then arrive after bytes
 //! that follow it in the stream. Two processes that write at once may likewise queue each other's bytes between the offset and the message, and the rights
 //! are given late. A plain `write` or the rest of a long `sendmsg` does not take `Side::send` (it would hold it over the wait for room), so a second **thread** of one process may do the
