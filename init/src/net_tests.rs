@@ -3882,7 +3882,7 @@ pub fn four_processes_accept_from_one_listener_and_lose_none() -> Outcome {
         configure_static(&mut cfg)?;
         let net = f.connect(b"net")?;
         let l = net
-            .listen_stream_with(8103, 128, 0, (4096, 4096), t(3000))
+            .listen_stream_with(8103, N as usize, 0, (4096, 4096), t(3000))
             .map_err(|_| msg_at(line!()))?;
         let mut hands = Vec::new();
         for _ in 0..PROCS {
@@ -3989,6 +3989,9 @@ fn gone_or_refused(fault: &[u8], port: u16, status: i32) -> Outcome {
             0,
             "the connection waits"
         );
+        // (what the data and its acknowledgement hold has settled, and the figure is read once before to settle the stack's own answer to the question)
+        let _ = netd_counter(&mut cfg, pn::netd_stat::POOL_USED)?;
+        nap(300)?;
         let before = netd_counter(&mut cfg, pn::netd_stat::POOL_USED)?;
         let (c1, s1, got, _) = accept_by_hand(lch)?;
         ensure_eq!(got, status, "the first accept's answer");
@@ -4005,8 +4008,11 @@ fn gone_or_refused(fault: &[u8], port: u16, status: i32) -> Outcome {
             0,
             "the bit is up: the connection still waits"
         );
+        nap(300)?;
+        let after = netd_counter(&mut cfg, pn::netd_stat::POOL_USED)?;
+        println!("pool use before the match {before}, after the put-back {after}");
         ensure_eq!(
-            netd_counter(&mut cfg, pn::netd_stat::POOL_USED)?,
+            after,
             before,
             "the pool's use is what it was before the match"
         );
