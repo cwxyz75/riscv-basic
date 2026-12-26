@@ -795,5 +795,13 @@ int unix_test(int argc, char **argv) {
 }
 
 #ifdef STANDALONE
-int main(int argc, char **argv) { return unix_test(argc, argv); }
+int main(int argc, char **argv) {
+    /* (the host's program is run as `unix run [DIR]`: the dispatch name `ctest` gives is put first, so that the mode and the directory are where `unix_test` looks for them) */
+    if (argc > 1 && strcmp(argv[1], "unix") == 0) return unix_test(argc, argv);
+    char *a[8] = {argv[0], "unix", NULL};
+    int n = 2;
+    for (int i = 1; i < argc && n < 7; i++) a[n++] = argv[i];
+    a[n] = NULL;
+    return unix_test(n, a);
+}
 #endif

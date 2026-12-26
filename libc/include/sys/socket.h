@@ -29,6 +29,8 @@ typedef unsigned short sa_family_t;
 #define SO_OOBINLINE 10
 #define SO_LINGER 13
 #define SO_REUSEPORT 15
+#define SO_PASSCRED 16
+#define SO_PEERCRED 17
 #define SO_RCVTIMEO 20
 #define SO_SNDTIMEO 21
 #define SO_ACCEPTCONN 30
@@ -53,7 +55,10 @@ typedef unsigned short sa_family_t;
 #define SOMAXCONN 4096
 struct sockaddr { sa_family_t sa_family; char sa_data[14]; };
 struct linger { int l_onoff; int l_linger; };
-/* sendmsg and recvmsg (SKT4): the vectored calls. There is no ancillary data yet (SKT8): a received message has msg_controllen 0, and one sent with control data is EINVAL. */
+/* sendmsg and recvmsg (SKT4): the vectored calls. Ancillary data (SKT8) is SCM_RIGHTS over AF_UNIX: up to SCM_MAX_FD descriptors of any kind but an epoll set (EINVAL) travel with a
+ * message, and arrive as new descriptors at the lowest free numbers (MSG_CMSG_CLOEXEC: close-on-exec); a control buffer too small cuts them (MSG_CTRUNC). A stream's message carries at
+ * least one byte. SO_PEERCRED, SO_PASSCRED and SCM_CREDENTIALS are not here yet (ENOPROTOOPT, EINVAL: the process server vouches for a sender, SGN6); a sender's uid and gid will be the
+ * session's and are not authority. */
 struct msghdr {
     void *msg_name;
     socklen_t msg_namelen;
@@ -65,10 +70,15 @@ struct msghdr {
 };
 struct mmsghdr { struct msghdr msg_hdr; unsigned int msg_len; };
 struct cmsghdr { size_t cmsg_len; int cmsg_level; int cmsg_type; };
+#define SCM_RIGHTS 1
+#define SCM_CREDENTIALS 2
+#define SCM_MAX_FD 253
+struct ucred { int pid; unsigned int uid; unsigned int gid; };
 #define CMSG_ALIGN(len) (((len) + sizeof(size_t) - 1) & ~(sizeof(size_t) - 1))
 #define CMSG_DATA(cmsg) ((unsigned char *)((struct cmsghdr *)(cmsg) + 1))
 #define CMSG_SPACE(len) (CMSG_ALIGN(sizeof(struct cmsghdr)) + CMSG_ALIGN(len))
 #define CMSG_LEN(len) (CMSG_ALIGN(sizeof(struct cmsghdr)) + (len))
+#define CMSG_NXTHDR(mhdr, cmsg) ((cmsg)->cmsg_len < sizeof(struct cmsghdr) || CMSG_ALIGN((cmsg)->cmsg_len) + sizeof(struct cmsghdr) > (size_t)(((unsigned char *)(mhdr)->msg_control + (mhdr)->msg_controllen) - (unsigned char *)(cmsg)) ? (struct cmsghdr *)0 : (struct cmsghdr *)((unsigned char *)(cmsg) + CMSG_ALIGN((cmsg)->cmsg_len)))
 #define CMSG_FIRSTHDR(mhdr) ((mhdr)->msg_controllen >= sizeof(struct cmsghdr) ? (struct cmsghdr *)(mhdr)->msg_control : (struct cmsghdr *)0)
 int socket(int domain, int type, int protocol);
 int socketpair(int domain, int type, int protocol, int sv[2]);

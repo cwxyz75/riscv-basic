@@ -19,6 +19,7 @@ use crate::descflags::{Shared, NONBLOCK, SHUT_RD};
 use crate::errno;
 use crate::fd::{self, Entry};
 use crate::poll::{Look, Watchers};
+use crate::unixrights::Bundle;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::ffi::{c_int, c_void};
@@ -355,8 +356,8 @@ fn make_pair(t: Ty, nonblock: bool) -> Result<(UnixRef, UnixRef), c_int> {
         Ty::Stream => {
             let (s0, s1, side0, side1) = make_stream_halves()?;
             let mk = |h: u64, side: u64| {
-                let u = UnixObj::new(Ty::Stream, nonblock, State::Fresh, alloc::vec![side]);
-                let s = fd::pair_stream(h, nonblock, u.uid);
+                let u = UnixObj::new(Ty::Stream, nonblock, State::Fresh, Vec::new());
+                let s = fd::pair_stream(h, side, nonblock, u.uid);
                 u.st.lock().state = State::Stream(StreamEnd {
                     s,
                     local: Addr::Unnamed,
@@ -856,8 +857,7 @@ fn connect_stream(u: &UnixRef, a: &Addr, w: u64) -> Result<(), c_int> {
         let nonblock_now = u.flags.get(NONBLOCK);
         match kind {
             HelloKind::Stream => {
-                let st = fd::pair_stream(mine, nonblock_now, u.uid);
-                g.owned.push(theirs);
+                let st = fd::pair_stream(mine, theirs, nonblock_now, u.uid);
                 g.state = State::Stream(StreamEnd {
                     s: st,
                     local,
@@ -1014,8 +1014,8 @@ fn build_accepted(
 ) -> Result<UnixRef, c_int> {
     match kind {
         HelloKind::Stream => {
-            let u = UnixObj::new(Ty::Stream, nonblock, State::Fresh, alloc::vec![hs[1]]);
-            let s = fd::pair_stream(hs[0], nonblock, u.uid);
+            let u = UnixObj::new(Ty::Stream, nonblock, State::Fresh, Vec::new());
+            let s = fd::pair_stream(hs[0], hs[1], nonblock, u.uid);
             // (T410: an accepted socket inherits the listener's mark, as on Linux)
             let lw = l.lowat.load(Ordering::Relaxed);
             u.lowat.store(lw, Ordering::Relaxed);
@@ -1248,16 +1248,30 @@ pub struct UnixInfo {
     /// The sender's address as `struct sockaddr_un` bytes; empty for an unnamed sender.
     pub from: Vec<u8>,
     pub truncated: bool,
+    /// The bundle of rights that came with the message (SKT8), and whether a `MSG_PEEK` met rights that stay queued.
+    pub(crate) rights: Option<Bundle>,
+    pub(crate) cut: bool,
 }
 
 /// Send `iov` on `u` (`send`, `sendto`, `sendmsg`, `write`): to `to` for a datagram socket that names one.
 pub unsafe fn sendv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, to: Option<Addr>) -> isize {
+    sendv_with(u, iov, flags, to, None)
+}
+
+/// [`sendv`] of a message that carries rights (SKT8): a message socket's record holds the bundle's handle. The bundle is closed unless the message is sent.
+pub(crate) unsafe fn sendv_with(
+    u: &UnixRef,
+    iov: &[[u64; 2]],
+    flags: c_int,
+    to: Option<Addr>,
+    rights: Option<Bundle>,
+) -> isize {
     let Some(total) = crate::sig::iov_total(iov) else {
         return failn(EINVAL);
     };
     let dontwait = flags & MSG_DONTWAIT != 0;
     let nosignal = flags & MSG_NOSIGNAL != 0;
-    let r = send_inner(u, iov, total, dontwait, to);
+    let r = send_inner(u, iov, total, dontwait, to, rights);
     if r < 0 && errno::get() == EPIPE && u.ty != Ty::Dgram && !nosignal {
         crate::sig::sigpipe();
         errno::set(EPIPE);
@@ -1271,6 +1285,7 @@ unsafe fn send_inner(
     total: usize,
     dontwait: bool,
     to: Option<Addr>,
+    rights: Option<Bundle>,
 ) -> isize {
     // (the state is copied and the use of its write end counted at one hold: a reconnect then keeps the end open until this send is over)
     let (st, used) = {
@@ -1281,7 +1296,7 @@ unsafe fn send_inner(
         }
         (g.state.clone(), used)
     };
-    let r = send_inner_with(u, st, iov, total, dontwait, to);
+    let r = send_inner_with(u, st, iov, total, dontwait, to, rights);
     if used {
         u.st.lock().release();
     }
@@ -1295,6 +1310,7 @@ unsafe fn send_inner_with(
     total: usize,
     dontwait: bool,
     to: Option<Addr>,
+    rights: Option<Bundle>,
 ) -> isize {
     let m = match &st {
         State::Msg(m) => Some(m),
@@ -1340,6 +1356,7 @@ unsafe fn send_inner_with(
         u.ty == Ty::Dgram,
         // (the peer's `shutdown(SHUT_RD)` is told by the bit on the end of the connected peer, not on the end of another name)
         m.is_some_and(|m| m.pair) && !own_tx,
+        rights,
     );
     if own_tx {
         rt::sys::handle_close(tx);
@@ -1371,6 +1388,7 @@ unsafe fn send_to_channel(
     dontwait: bool,
     datagram: bool,
     pair: bool,
+    mut rights: Option<Bundle>,
 ) -> isize {
     if total > unixshim::DGRAM_MAX {
         return failn(EMSGSIZE);
@@ -1403,9 +1421,23 @@ unsafe fn send_to_channel(
         if pair && s & bits::PEER_SHUT_RD != 0 {
             return failn(EPIPE);
         }
-        let r = rt::sys::channel_write(tx, msg.as_ptr(), msg.len(), core::ptr::null(), 0);
+        // (the bundle's handle rides in the record: sent whole or not at all, so a send that waits and tries again does not send the rights twice)
+        let hs = [rights.as_ref().map_or(0, |b| b.0)];
+        let r = rt::sys::channel_write(
+            tx,
+            msg.as_ptr(),
+            msg.len(),
+            hs.as_ptr(),
+            usize::from(rights.is_some()),
+        );
         match Status::from_code(r.status) {
-            Some(Status::Ok) => return total as isize,
+            Some(Status::Ok) => {
+                if let Some(b) = rights.take() {
+                    // (the channel's now)
+                    let _ = b.into_raw();
+                }
+                return total as isize;
+            }
             Some(Status::ShouldWait) => {
                 if nonblock {
                     return failn(EAGAIN);
@@ -1428,9 +1460,19 @@ unsafe fn send_to_channel(
     }
 }
 
-/// Take one record from `rx`: its sender and bytes; `peek` leaves it queued. `Ok(None)`: none waits. A record no sender here would write is dropped (anything may be written to a
-/// node's handle).
-fn take_record(rx: u64, peek: bool) -> Result<Option<(Addr, Vec<u8>)>, c_int> {
+/// A message socket's record taken from its channel.
+struct Record {
+    from: Addr,
+    data: Vec<u8>,
+    /// The bundle of rights that rode with it (SKT8).
+    rights: Option<Bundle>,
+    /// A peek met a record that has rights: they stay queued.
+    pending: bool,
+}
+
+/// Take one record from `rx`: its sender and bytes, and the bundle that rode with it; `peek` leaves it queued. `Ok(None)`: none waits. A record no sender here would write is dropped (anything
+/// may be written to a node's handle), with its handles closed.
+fn take_record(rx: u64, peek: bool) -> Result<Option<Record>, c_int> {
     loop {
         let mut hs = [0u64; rt::abi::limits::MAX_MSG_HANDLES];
         // the size first, so that a message of 64 KiB costs a buffer of its own size and a short one a short buffer
@@ -1450,11 +1492,7 @@ fn take_record(rx: u64, peek: bool) -> Result<Option<(Addr, Vec<u8>)>, c_int> {
             };
             match Status::from_code(r.status) {
                 Some(Status::Ok) => {
-                    if !peek {
-                        for &h in &hs[..r.a2.min(hs.len())] {
-                            rt::sys::handle_close(h);
-                        }
-                    }
+                    let nh = if peek { 0 } else { r.a2.min(hs.len()) };
                     let n = r.a1;
                     if n > buf.len() {
                         // (a peek of a larger message: ask again with room)
@@ -1465,9 +1503,21 @@ fn take_record(rx: u64, peek: bool) -> Result<Option<(Addr, Vec<u8>)>, c_int> {
                     match unixshim::decode_dgram(&buf) {
                         Some((from, at)) => {
                             buf.drain(..at);
-                            return Ok(Some((from, buf)));
+                            // (the first handle is the bundle; any other is not the sender's: closed)
+                            for &h in hs.iter().take(nh).skip(1) {
+                                rt::sys::handle_close(h);
+                            }
+                            return Ok(Some(Record {
+                                from,
+                                data: buf,
+                                rights: (nh > 0).then(|| Bundle(hs[0])),
+                                pending: peek && r.a2 > 0,
+                            }));
                         }
                         None => {
+                            for &h in &hs[..nh] {
+                                rt::sys::handle_close(h);
+                            }
                             // junk: take it out of the queue, and look again
                             if peek {
                                 let _ = take_record_whole(rx, &mut hs);
@@ -1488,7 +1538,7 @@ fn take_record(rx: u64, peek: bool) -> Result<Option<(Addr, Vec<u8>)>, c_int> {
 }
 
 /// Read a message of any size from `rx` and drop it, its handles closed.
-fn take_record_whole(rx: u64, hs: &mut [u64]) -> bool {
+pub(crate) fn take_record_whole(rx: u64, hs: &mut [u64]) -> bool {
     let mut big: Vec<u8> = Vec::new();
     if big
         .try_reserve_exact(rt::abi::limits::MAX_MSG_BYTES)
@@ -1560,11 +1610,19 @@ pub unsafe fn recvv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, info: &mut Unix
             None => 0,
         };
         match take_record(rx, peek) {
-            Ok(Some((from, data))) => {
+            Ok(Some(Record {
+                from,
+                data,
+                rights,
+                pending,
+            })) => {
                 let n = match scatter(u, &data, iov) {
                     Ok(n) => n,
                     Err(e) => return failn(e),
                 };
+                // (a message that has rights gives them whether or not its bytes were all read)
+                info.rights = rights;
+                info.cut = pending;
                 info.from = if from == Addr::Unnamed {
                     Vec::new()
                 } else {
@@ -1631,6 +1689,29 @@ pub(crate) unsafe fn send_msg(
     name: *const c_void,
     namelen: u32,
 ) -> isize {
+    send_msg_with(u, iov, flags, name, namelen, None)
+}
+
+/// [`send_msg`] with a bundle of rights (SKT8), which is closed unless the message is sent.
+pub(crate) unsafe fn send_msg_rights(
+    u: &UnixRef,
+    iov: &[[u64; 2]],
+    flags: c_int,
+    name: *const c_void,
+    namelen: u32,
+    rights: Bundle,
+) -> isize {
+    send_msg_with(u, iov, flags, name, namelen, Some(rights))
+}
+
+unsafe fn send_msg_with(
+    u: &UnixRef,
+    iov: &[[u64; 2]],
+    flags: c_int,
+    name: *const c_void,
+    namelen: u32,
+    rights: Option<Bundle>,
+) -> isize {
     let (dontwait, nosignal) = match crate::socket::send_flags(flags) {
         Ok(f) => f,
         Err(e) => return failn(e),
@@ -1643,11 +1724,12 @@ pub(crate) unsafe fn send_msg(
             Err(e) => return failn(e),
         }
     };
-    sendv(
+    sendv_with(
         u,
         iov,
         if dontwait { MSG_DONTWAIT } else { 0 } | if nosignal { MSG_NOSIGNAL } else { 0 },
         to,
+        rights,
     )
 }
 
@@ -1660,17 +1742,29 @@ pub(crate) unsafe fn recv_msg(
     name: *mut c_void,
     namelen: *mut u32,
 ) -> (isize, bool) {
-    if let Err(e) = crate::socket::recv_flags(flags) {
-        return (failn(e), false);
-    }
+    let (r, info) = recv_msg_full(u, iov, flags, name, namelen);
+    (r, info.truncated)
+}
+
+/// [`recv_msg`] with what came with the message (SKT8): the bundle of rights, or that a peek met them.
+pub(crate) unsafe fn recv_msg_full(
+    u: &UnixRef,
+    iov: &[[u64; 2]],
+    flags: c_int,
+    name: *mut c_void,
+    namelen: *mut u32,
+) -> (isize, UnixInfo) {
     let mut info = UnixInfo::default();
+    if let Err(e) = crate::socket::recv_flags(flags) {
+        return (failn(e), info);
+    }
     let r = recvv(u, iov, flags, &mut info);
     if r >= 0 && !name.is_null() && !namelen.is_null() {
         let n = (*namelen as usize).min(info.from.len());
         core::ptr::copy_nonoverlapping(info.from.as_ptr(), name as *mut u8, n);
         *namelen = info.from.len() as u32;
     }
-    (r, info.truncated)
+    (r, info)
 }
 
 /// `read` and `write` of a descriptor of a socket that is not a connected stream.
@@ -1860,8 +1954,8 @@ impl UnixObj {
                 handles: [rd, 0],
             },
             State::Stream(e) => {
-                // (the side channel is the only handle that is not the stream's; it is the last of the owned ones)
-                let side = self.st.lock().owned.last().copied().unwrap_or(0);
+                // (the side channel belongs to the stream)
+                let side = e.s.side.as_ref().map_or(0, |s| s.h);
                 Described {
                     role: role::STREAM,
                     local: e.local,
@@ -1920,14 +2014,10 @@ pub(crate) fn from_record(
             alloc::vec![handles[0]],
         ),
         role::STREAM => {
-            // (the kernel socket belongs to the stream; the side channel to the description)
-            let u = UnixObj::new(
-                Ty::Stream,
-                nonblock,
-                State::Fresh,
-                alloc::vec![*handles.get(1)?],
-            );
-            let s = fd::pair_stream(handles[0], nonblock, u.uid);
+            // (the kernel socket and the side channel belong to the stream)
+            let side = *handles.get(1)?;
+            let u = UnixObj::new(Ty::Stream, nonblock, State::Fresh, Vec::new());
+            let s = fd::pair_stream(handles[0], side, nonblock, u.uid);
             if !ev.is_some_and(|e| s.flags.take_event(e, handles)) {
                 if let Some(e) = ev {
                     rt::sys::handle_close(e);
@@ -2056,7 +2146,7 @@ impl UnixObj {
 /// it), so that a buffer that is not the program's memory is `EFAULT` and not a fault of the program, as Linux has it. One `socket_writev` or `socket_readv` moves the segments (the kernel
 /// reads the vector once and checks every segment), so a datagram costs two calls here besides the channel's. The pair is the description's: one thread uses it at a time (the lock is held for
 /// the two calls, which never wait), another thread's datagram of the same socket takes the next turn; sockets are not slowed by one another.
-struct Scratch {
+pub(crate) struct Scratch {
     w: u64,
     r: u64,
 }
@@ -2084,7 +2174,7 @@ impl Scratch {
     }
 
     /// Give the pair up (it may hold bytes a failed call left): the next datagram makes another.
-    fn discard(slot: &mut Option<Scratch>) {
+    pub(crate) fn discard(slot: &mut Option<Scratch>) {
         if let Some(sc) = slot.take() {
             rt::sys::handle_close(sc.w);
             rt::sys::handle_close(sc.r);
@@ -2094,6 +2184,15 @@ impl Scratch {
 
 /// Copy `src` over the segments `iov` through the description's scratch pair. How many bytes went: the segments' room or `src`, whichever is less.
 fn scatter(u: &UnixRef, src: &[u8], iov: &[[u64; 2]]) -> Result<usize, c_int> {
+    scatter_via(&u.scratch, src, iov)
+}
+
+/// [`scatter`] through the scratch pair in `slot` (a description's own: `UnixObj::scratch`, or a connected stream's `unixrights::Side`).
+pub(crate) fn scatter_via(
+    slot: &Mutex<Option<Scratch>>,
+    src: &[u8],
+    iov: &[[u64; 2]],
+) -> Result<usize, c_int> {
     use rt::abi::status::Status;
     let Some(room) = crate::sig::iov_total(iov) else {
         return Err(EINVAL);
@@ -2102,7 +2201,7 @@ fn scatter(u: &UnixRef, src: &[u8], iov: &[[u64; 2]]) -> Result<usize, c_int> {
     if n == 0 {
         return Ok(0);
     }
-    let mut slot = u.scratch.lock();
+    let mut slot = slot.lock();
     let (w, r) = Scratch::pair(&mut slot)?;
     let wr = rt::sys::socket_write(w, src.as_ptr(), n);
     if wr.status != 0 || wr.a1 != n {
@@ -2133,11 +2232,20 @@ fn scatter(u: &UnixRef, src: &[u8], iov: &[[u64; 2]]) -> Result<usize, c_int> {
 
 /// The segments `iov` joined into `out` through the description's scratch pair: `EFAULT` for a bad address. `out` is as long as the segments' sum.
 fn gather(u: &UnixRef, iov: &[[u64; 2]], out: &mut [u8]) -> Result<(), c_int> {
+    gather_via(&u.scratch, iov, out)
+}
+
+/// [`gather`] through the scratch pair in `slot`.
+pub(crate) fn gather_via(
+    slot: &Mutex<Option<Scratch>>,
+    iov: &[[u64; 2]],
+    out: &mut [u8],
+) -> Result<(), c_int> {
     use rt::abi::status::Status;
     if out.is_empty() {
         return Ok(());
     }
-    let mut slot = u.scratch.lock();
+    let mut slot = slot.lock();
     let (w, r) = Scratch::pair(&mut slot)?;
     let put = rt::sys::socket_xferv(w, true, iov, 0);
     match Status::from_code(put.status) {

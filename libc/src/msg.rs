@@ -1,6 +1,7 @@
 //! `sendmsg`, `recvmsg`, `sendmmsg` and `recvmmsg` (SKT4): the vectored socket calls, each a loop over the one-message calls of `socket.rs` (`send_fd`, `recv_fd`), which move a
-//! message's segments in one `socket_writev` or `socket_readv`. **No ancillary data until SKT8**: a `recvmsg` returns `msg_controllen` 0, and a `sendmsg` with control data is
-//! `EINVAL`, as Linux's is for a control message it does not know. `readv` and `writev` are in `search.rs`.
+//! message's segments in one `socket_writev` or `socket_readv`. **Ancillary data** (SKT8) is `SCM_RIGHTS` over AF_UNIX (`unixrights.rs`, `unixshim::rights`): a `sendmsg` whose control
+//! holds one sends the descriptors with the message, and a `recvmsg` with room for them installs them. Any other control message of `SOL_SOCKET` is `EINVAL` (`SCM_CREDENTIALS` too,
+//! until the process server vouches for a sender, SGN6), and a `recvmsg` of another socket returns `msg_controllen` 0. `readv` and `writev` are in `search.rs`.
 
 use crate::errno;
 use crate::socket::{
@@ -55,9 +56,20 @@ unsafe fn send_one(fd: c_int, m: &MsgHdr, flags: c_int) -> isize {
         Ok(v) => v,
         Err(e) => return failn(e),
     };
-    // (control data is SKT8's: a message that carries some is refused, as Linux refuses one it does not know)
+    // (the control messages: `SCM_RIGHTS` of descriptors, which another kind of socket does not know)
     if !m.msg_control.is_null() && m.msg_controllen != 0 {
-        return failn(EINVAL);
+        // (a length no slice can have is `EINVAL`, as Linux's `msg_controllen` bound is)
+        if m.msg_controllen > isize::MAX as usize {
+            return failn(EINVAL);
+        }
+        let ctl = core::slice::from_raw_parts(m.msg_control as *const u8, m.msg_controllen);
+        match unixshim::rights::parse_control(ctl) {
+            Ok(fds) if !fds.is_empty() => {
+                return crate::unixrights::sendmsg(fd, iov, flags, m.msg_name, m.msg_namelen, &fds)
+            }
+            Ok(_) => {}
+            Err(e) => return failn(e),
+        }
     }
     if let Some(u) = crate::fd::unix_of(fd) {
         if !u.is_connected_stream() {
@@ -78,6 +90,42 @@ unsafe fn send_one(fd: c_int, m: &MsgHdr, flags: c_int) -> isize {
     send_fd(fd, iov, flags, to)
 }
 
+/// `MSG_CTRUNC`: the control data was cut.
+const MSG_CTRUNC: c_int = 8;
+/// `MSG_CMSG_CLOEXEC`: the descriptors of an `SCM_RIGHTS` message are close-on-exec.
+const MSG_CMSG_CLOEXEC: c_int = 0x4000_0000;
+
+/// What a `recvmsg` gives of the control: the descriptors of `rights` installed (as many as the buffer holds, `MSG_CTRUNC` for the rest) as one `SCM_RIGHTS` message, `msg_controllen` the bytes
+/// of it. `cut`: a `MSG_PEEK` met rights, which stay queued and are not given. A message that had rights and no room for them closes them and says `MSG_CTRUNC`, as Linux does.
+unsafe fn give_control(
+    m: &mut MsgHdr,
+    rights: Option<crate::unixrights::Bundle>,
+    cut: bool,
+    flags: c_int,
+) {
+    let room = if m.msg_control.is_null() {
+        0
+    } else {
+        m.msg_controllen
+    };
+    m.msg_controllen = 0;
+    let mut cut = cut;
+    if let Some(b) = rights {
+        let (fds, c) =
+            crate::bundle::receive_rights(b.into_raw(), room, flags & MSG_CMSG_CLOEXEC != 0);
+        cut |= c;
+        if !fds.is_empty() {
+            let used = unixshim::rights::plan_control(room, fds.len()).used;
+            let out = core::slice::from_raw_parts_mut(m.msg_control as *mut u8, used);
+            unixshim::rights::write_control(out, &fds);
+            m.msg_controllen = used;
+        }
+    }
+    if cut {
+        m.msg_flags |= MSG_CTRUNC;
+    }
+}
+
 unsafe fn recv_one(fd: c_int, m: &mut MsgHdr, flags: c_int) -> isize {
     let iov = match segments(m) {
         Ok(v) => v,
@@ -85,11 +133,20 @@ unsafe fn recv_one(fd: c_int, m: &mut MsgHdr, flags: c_int) -> isize {
     };
     if let Some(u) = crate::fd::unix_of(fd) {
         if !u.is_connected_stream() {
-            let (r, truncated) =
-                crate::unix::recv_msg(&u, iov, flags, m.msg_name, &mut m.msg_namelen);
+            let (r, info) =
+                crate::unix::recv_msg_full(&u, iov, flags, m.msg_name, &mut m.msg_namelen);
             if r >= 0 {
-                m.msg_flags = if truncated { MSG_TRUNC } else { 0 };
-                m.msg_controllen = 0;
+                m.msg_flags = if info.truncated { MSG_TRUNC } else { 0 };
+                give_control(m, info.rights, info.cut, flags);
+            }
+            return r;
+        }
+        // (a connected stream: its side channel's rights come with the bytes)
+        if let Some((r, got)) = crate::unixrights::recvmsg(fd, iov, flags) {
+            if r >= 0 {
+                m.msg_flags = 0;
+                m.msg_namelen = 0;
+                give_control(m, got.rights, got.cut, flags);
             }
             return r;
         }

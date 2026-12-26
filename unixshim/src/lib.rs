@@ -12,6 +12,8 @@
 
 extern crate alloc;
 
+pub mod rights;
+
 use alloc::vec::Vec;
 use sockshim::{reported, Local, POLLHUP, POLLIN, POLLOUT, POLLRDHUP};
 

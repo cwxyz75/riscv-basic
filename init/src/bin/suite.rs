@@ -65326,6 +65326,9 @@ fn ctest_case_with(
     Ok(ctest_case_out(args, extra_pages, ipc_bytes, spawns, false)?.0)
 }
 
+/// Set by a test whose program leaves objects that only the collector can free: `ctest_case_bundle` then waits for the collector to settle before it reads the job.
+static CTEST_COLLECTED: AtomicBool = AtomicBool::new(false);
+
 /// [`ctest_case_with`], and with `capture` the program's standard output too (what it and the programs it started printed, read when they have all ended).
 fn ctest_case_out(
     args: &[&[u8]],
@@ -65441,6 +65444,11 @@ fn ctest_case_bundle(
         Vec::new()
     };
     sys::handle_close(out_mine);
+    // (a program that left objects holding each other (SKT8: a socket queued in itself) has them freed by the collector, not by its end: the collector's pass, which the end asked
+    // for, is waited for before the job is read)
+    if CTEST_COLLECTED.load(Ordering::SeqCst) {
+        settle_collector()?;
+    }
     // (a child that was left behind is ended with its parent: the job is empty, and every charge is back)
     job_settled(j, R::Processes, 0)?;
     job_is(j, R::Threads, 0)?;
@@ -65685,6 +65693,64 @@ fn a_c_program_uses_unix_sockets_as_linux_does() -> Outcome {
     ensure_eq!(text, want, "the transcript, line for line");
     ensure_eq!(code, 0, "ctest unix exits 0 (see unix.c)");
     Ok(())
+}
+
+/// SKT8: a C program of this library passes every kind of descriptor over AF_UNIX as Linux does (`ctest scm run`; the transcript is `scm.expected`, held to a Linux host by `--wait-self-test`):
+/// a file, a pipe, a socket, a listener and a memfd, 253 at once and 254 refused, the bytes before rights read short, `MSG_PEEK` with rights pending, `FIONREAD`, `MSG_CTRUNC`, `MSG_CMSG_CLOEXEC`,
+/// datagrams and sequenced packets, and the differences the OS has (an epoll set, rights with no byte, `SO_PEERCRED`). The job holds nothing when the program ends.
+fn a_c_program_passes_descriptors_over_unix_sockets_as_linux_does() -> Outcome {
+    let want = include_str!("../../../libc/tests/c/scm.expected");
+    let (code, out) = ctest_case_out(&[b"ctest", b"scm", b"run"], u64::MAX, None, true, true)?;
+    let text = String::from_utf8_lossy(&out).into_owned();
+    if text != want || code != 0 {
+        for line in text.lines() {
+            let mut l = b"skt8: c|".to_vec();
+            l.extend_from_slice(&line.as_bytes()[..line.len().min(200)]);
+            sys::debug_write(&l);
+        }
+    }
+    ensure_eq!(text, want, "the transcript, line for line");
+    ensure_eq!(code, 0, "ctest scm exits 0 (see scm.c)");
+    Ok(())
+}
+
+/// One run of `ctest scm <mode>` whose output must end `all ok` and whose exit code is 0 (the program's own checks), the job empty after it.
+fn scm_mode(mode: &[u8]) -> Outcome {
+    let (code, out) = ctest_case_out(&[b"ctest", b"scm", mode], u64::MAX, None, true, true)?;
+    let text = String::from_utf8_lossy(&out).into_owned();
+    if code != 0 || text.contains("FAIL") {
+        for line in text.lines() {
+            let mut l = b"skt8: m|".to_vec();
+            l.extend_from_slice(&line.as_bytes()[..line.len().min(200)]);
+            sys::debug_write(&l);
+        }
+    }
+    ensure!(
+        !text.contains("FAIL") && text.ends_with("all ok\n"),
+        "ctest scm printed a failure"
+    );
+    ensure_eq!(code, 0, "ctest scm exits 0");
+    Ok(())
+}
+
+/// SKT8: a listener passed to a worker in a message (not by the fork) is accepted from there: the client connected to its name is served by the worker.
+fn a_listener_passed_to_a_worker_accepts() -> Outcome {
+    scm_mode(b"worker")
+}
+
+/// SKT8 (the ticket's "never received"): descriptors sent over a stream, a datagram pair and a sequenced-packet pair whose receivers never read them are closed when the sockets are (the pipe's
+/// write end the messages held has no holder, so its reader sees the end), and the job holds no handle, page or kernel byte when the program ends.
+fn handles_never_received_are_closed() -> Outcome {
+    scm_mode(b"never")
+}
+
+/// SKT8 (INVARIANTS IF1): an end sent over its own peer, a stream end over its own side channel, a listener and a connection's ends sent over the connection are objects queued in each other
+/// or in themselves; every descriptor is closed and the collector frees them (the rig settles the collector before it reads the job: no handle, page or kernel byte is left).
+fn a_socket_queued_in_itself_is_collected() -> Outcome {
+    CTEST_COLLECTED.store(true, Ordering::SeqCst);
+    let r = scm_mode(b"self");
+    CTEST_COLLECTED.store(false, Ordering::SeqCst);
+    r
 }
 
 /// SKT7 (OD398): a connect to a listener that is full waits for an accept (`ctest unix fullwait`): the blocking connect of a child does not return while the listener's one place is taken, and does when the
@@ -75490,6 +75556,22 @@ pub fn app_main() -> i32 {
         (
             "a_unix_stream_moves_a_mebibyte_with_no_message_to_a_server",
             a_unix_stream_moves_a_mebibyte_with_no_message_to_a_server,
+        ),
+        (
+            "a_c_program_passes_descriptors_over_unix_sockets_as_linux_does",
+            a_c_program_passes_descriptors_over_unix_sockets_as_linux_does,
+        ),
+        (
+            "a_listener_passed_to_a_worker_accepts",
+            a_listener_passed_to_a_worker_accepts,
+        ),
+        (
+            "handles_never_received_are_closed",
+            handles_never_received_are_closed,
+        ),
+        (
+            "a_socket_queued_in_itself_is_collected",
+            a_socket_queued_in_itself_is_collected,
         ),
         (
             "a_connect_to_a_full_listener_waits_for_an_accept",
