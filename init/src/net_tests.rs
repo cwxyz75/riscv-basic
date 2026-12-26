@@ -2513,6 +2513,12 @@ pub fn netd_refuses_a_socket_pair_that_carries_rights() -> Outcome {
             Err(bad),
             "either end of a rights pair"
         );
+        let w2 = sys::object_wait(pr2.a1 as u64, sig::PEER_CLOSED, t(3000));
+        ensure_eq!(
+            w2.status,
+            0,
+            "the stack closed the other end it refused too"
+        );
         // a plain pair is served as before
         let plain = sys::socket_create();
         ensure_eq!(plain.status, 0, "a plain pair");
@@ -2529,7 +2535,7 @@ pub fn netd_refuses_a_socket_pair_that_carries_rights() -> Outcome {
         );
         ensure_eq!(up.status, 0, "an outcome");
         ensure!(up.a1 as u32 & proto::net::bits::CONNECTED != 0, "connected");
-        for h in [e1, e2, e3, ra, rb, pr2.a1 as u64, plain.a2 as u64] {
+        for h in [e1, e2, e3, rb, pr2.a1 as u64, plain.a2 as u64] {
             sys::handle_close(h);
         }
         Ok(())
