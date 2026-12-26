@@ -1391,3 +1391,25 @@ fn a_call_resumed_through_another_handle_is_abandoned_with_that_handle() {
         let _ = kept;
     }
 }
+
+/// D33: a call's request is never read in part (a reply id is read with it, whole): a read of a prefix with a smaller buffer is BUFFER_TOO_SMALL with the sizes, the request
+/// stays queued whole, and the read that fits takes it with its reply id. Mutation: `Message::splittable` always true fails this.
+#[test]
+fn a_calls_request_is_not_read_in_part() {
+    let mut w = world();
+    let id = w.call(1, true);
+    let ((len, _, token), _) = channel_peek_part(&mut w.reg.cx(), &w.server, w.b, 0).unwrap();
+    assert_eq!(len, 3);
+    assert_eq!(
+        channel_read_part(&mut w.reg.cx(), &mut w.server, w.b, (1, 4), token).err(),
+        Some(ReadError::TooSmall {
+            bytes: 3,
+            handles: 0
+        })
+    );
+    let got = channel_read_part(&mut w.reg.cx(), &mut w.server, w.b, (3, 4), token).unwrap();
+    assert_eq!(
+        (&got.data[..], got.lent.map(|t| t.id)),
+        (&b"ask"[..], Some(id))
+    );
+}

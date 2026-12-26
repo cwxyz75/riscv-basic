@@ -180,6 +180,13 @@ fn run(seed: u64) {
             !q.is_empty(),
             "{ctx}: READABLE"
         );
+        if q.is_empty() {
+            // (nothing queued: the peer has all the room again, whatever the prefix reads gave back on the way)
+            assert!(
+                ipc::signals_of(&reg, &table, x).unwrap() & signals::WRITABLE != 0,
+                "{ctx}: WRITABLE"
+            );
+        }
         let yo = table.get(y).unwrap().obj;
         let sum: usize = q.iter().map(cost).sum();
         assert_eq!(

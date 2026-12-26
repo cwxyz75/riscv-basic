@@ -821,26 +821,34 @@ impl HeldRead {
     fn commit_part(&mut self, v: &mut View<'_, KObj>, jobs: &mut dyn JobsAt) -> Received {
         let window = self.window as usize;
         if let Src::Queue(serial) = self.src {
-            let _ = v.with_pair_settled(self.me, self.peer, |_, ms, _| {
-                let job = ms.job();
-                let done = match ms.obj.as_mut() {
-                    Some(KObj::Channel(c)) => part_out(c, serial, window),
-                    _ => None,
-                };
-                if let (Some(credit), Some(j)) = (done, job) {
-                    jobs.at(|jl| jl.credit(j, Resource::IpcBytes, credit as u64));
-                }
-                Settled {
-                    out: (),
-                    changed: done.is_some(),
-                    asserted: if done.is_some() {
-                        abi::signals::READABLE
-                    } else {
-                        0
-                    },
-                    arrived: None,
-                }
+            let shared = v.shared();
+            let me = self.me;
+            let (_, mark) = shared.marked_after(me, || {
+                v.with_pair_settled(me, self.peer, |_, ms, _| {
+                    let job = ms.job();
+                    let done = match ms.obj.as_mut() {
+                        Some(KObj::Channel(c)) => part_out(c, serial, window),
+                        _ => None,
+                    };
+                    if let (Some(credit), Some(j)) = (done, job) {
+                        jobs.at(|jl| jl.credit(j, Resource::IpcBytes, credit as u64));
+                    }
+                    Settled {
+                        out: (),
+                        changed: done.is_some(),
+                        asserted: if done.is_some() {
+                            abi::signals::READABLE
+                        } else {
+                            0
+                        },
+                        arrived: None,
+                    }
+                })
             });
+            // (AVR1, as `read_commit`: the room this commit made is looked at after it: a kernel write refused for want of room is flushed by the call)
+            if mark != 0 {
+                v.answer().set_flush(mark);
+            }
         }
         // (the bytes delivered: the vector the read held, cut to them; what is behind them is the message's own)
         self.data.truncate(window);
@@ -858,6 +866,7 @@ impl HeldRead {
 #[inline(never)]
 fn part_out(c: &mut Channel, serial: u64, window: usize) -> Option<usize> {
     let m = c.queue.get_mut(&serial).filter(|m| m.held)?;
+    debug_assert!(m.handles.is_empty(), "the handles moved before the commit");
     debug_assert_eq!(
         m.taken, window,
         "the rest was put in the message by keep_rest"

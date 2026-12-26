@@ -872,7 +872,9 @@ fn read_flags<M: PhysMem>(a: &[u64; 6], c: &Ctx<'_, M>) -> Result<(bool, Option<
     let low = f & ((1 << abi::channel_read_flags::TOKEN_SHIFT) - 1);
     let token = f >> abi::channel_read_flags::TOKEN_SHIFT;
     let part = low & abi::channel_read_flags::PARTIAL != 0;
-    if low & !abi::channel_read_flags::ALL != 0 || (token != 0 && !part) {
+    let peek = low & abi::channel_read_flags::PEEK != 0;
+    // (a peek names no message: its token is what it returns, so one sent with it is refused, not ignored)
+    if low & !abi::channel_read_flags::ALL != 0 || (token != 0 && (!part || peek)) {
         return Err(Status::InvalidArgs);
     }
     Ok((

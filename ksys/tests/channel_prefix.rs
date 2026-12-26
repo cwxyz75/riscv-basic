@@ -74,8 +74,15 @@ fn the_flag_word_is_checked_after_the_handle() {
         w.err(nr::CHANNEL_READ, [9999, DST, 8, 0, 0, 1 << 20]),
         Status::BadHandle
     );
-    // a bit no version defines, a token with no PARTIAL, and a token with PEEK alone
-    for flags in [4, 8, 0x80, 1 << TOKEN_SHIFT, PEEK | (1 << TOKEN_SHIFT)] {
+    // a bit no version defines, a token with no PARTIAL, with PEEK alone, and with PEEK and PARTIAL (a peek names no message)
+    for flags in [
+        4,
+        8,
+        0x80,
+        1 << TOKEN_SHIFT,
+        PEEK | (1 << TOKEN_SHIFT),
+        PEEK | PARTIAL | (1 << TOKEN_SHIFT),
+    ] {
         assert_eq!(
             w.err(nr::CHANNEL_READ, [y, DST, 8, DST_HANDLES, 4, flags]),
             Status::InvalidArgs,

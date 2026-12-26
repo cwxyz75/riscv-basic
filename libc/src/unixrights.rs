@@ -17,7 +17,9 @@
 //! queue is the state, and the kernel orders two holders' reads. `Side::scratch` is a leaf (the copy to and from the program's memory). **Two processes** that share the description
 //! may split the bytes between them, as on Linux, and the channel gives each side message (or each part of one) to one of them; a reader that takes bytes while another takes the
 //! message looks again from the counts. The one thing a second process can do is read bytes past a message another reads, between that one's counts and its read: the rights are then
-//! given a call late (never early, never twice, never lost). Two processes that write at once may likewise queue each other's bytes between the offset and the message, and the rights
+//! given a call late (never early, never twice, never lost). **Known limit (owner question, D33 review):** while another process's read of a *prefix* of a side message is between its
+//! take and its commit (one syscall), a second reader does not see that message and may return socket bytes that lie past it, so the rest of the message can then arrive after bytes
+//! that follow it in the stream. Two processes that write at once may likewise queue each other's bytes between the offset and the message, and the rights
 //! are given late. A plain `write` or the rest of a long `sendmsg` does not take `Side::send` (it would hold it over the wait for room), so a second **thread** of one process may do the
 //! same: the rights are given late, never early or twice or lost.
 //!
@@ -230,6 +232,10 @@ impl RecvWire for RecvW<'_> {
             }
             // (not the front any more: another reader took it)
             Some(Status::BadState | Status::ShouldWait | Status::PeerClosed) => Ok(None),
+            // (a message that cannot be read in part, a call's request shaped like a side message: it is not ours, dropped as junk, and the receive looks again)
+            Some(Status::BufferTooSmall) => self.discard(token, r.a1, r.a2).map(|_| None),
+            Some(Status::NoMemory) => Err(ENOMEM),
+            Some(Status::Quota) => Err(EMFILE),
             _ => Err(EIO),
         }
     }
