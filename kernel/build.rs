@@ -103,6 +103,7 @@ fn main() {
         "free",
         "nproc",
         "memd",
+        "unixd",
     ] {
         let src = built.join(name);
         println!("cargo:rerun-if-changed={}", src.display());

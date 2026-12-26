@@ -11,6 +11,7 @@ pub const SYSTEM: &[&[u8]] = &[
     b"net-priv",
     b"net-config",
     b"memd",
+    b"unix",
 ];
 
 /// Is `name` a system service?

@@ -266,13 +266,17 @@ fn describe(
             .map_err(error)
         }
         Entry::Unix(u) => {
-            u.share()?;
+            // (a description that can still change is given its record first, and the receiver holds the record's handle too, D31)
+            u.cross()?;
             let d = u.describe();
-            let n = fdbundle::unix_role_handles(d.role).ok_or(22)?;
+            let n = fdbundle::unix_role_handles(d.role & !fdbundle::UNIX_RECORD).ok_or(22)?;
             let mut hs: Vec<u64> = Vec::new();
-            hs.try_reserve(3).map_err(|_| 12)?;
+            hs.try_reserve(4).map_err(|_| 12)?;
             for &h in &d.handles[..n] {
                 hs.push(made.dup(h, Rights::SAME.0)?);
+            }
+            if d.role & fdbundle::UNIX_RECORD != 0 {
+                hs.push(made.dup(u.record_handle(), Rights::SAME.0)?);
             }
             let ev = made.dup(u.flag_event().ok_or(12)?, Rights::SAME.0)?;
             hs.push(ev);

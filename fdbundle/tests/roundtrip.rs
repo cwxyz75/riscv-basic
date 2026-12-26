@@ -771,6 +771,50 @@ fn a_socket_with_the_wrong_handles_or_body_is_refused() {
     assert_eq!((s.accepted.len(), s.closed.clone()), (0, vec![1]));
 }
 #[test]
+fn a_role_with_the_record_bit_has_one_handle_more() {
+    use fdbundle::{unix_role_handles, UNIX_RECORD};
+    for (role, n) in [
+        (0u8, 0usize),
+        (1, 1),
+        (2, 1),
+        (3, 2),
+        (4, 1),
+        (5, 2),
+        (6, 1),
+        (7, 1),
+        (8, 0),
+    ] {
+        assert_eq!(unix_role_handles(role), Some(n));
+        assert_eq!(unix_role_handles(role | UNIX_RECORD), Some(n + 1));
+    }
+    assert_eq!(unix_role_handles(9), None);
+    assert_eq!(unix_role_handles(9 | UNIX_RECORD), None);
+    // a record's role with its `R` is accepted by the decoder with the count the role says
+    let mut w = Writer::new();
+    w.description(
+        0,
+        &[4],
+        &Body::Unix {
+            ty: 1,
+            role: 3 | UNIX_RECORD,
+            local: b"",
+            peer: None,
+            opts: Default::default(),
+        },
+        &[10, 11, 12],
+    )
+    .unwrap();
+    let msgs = w.finish().unwrap();
+    let mut d = Decoder::new();
+    let mut s = Sink::default();
+    for m in &msgs {
+        s.read(&mut d, m);
+    }
+    assert!(s.closed.is_empty());
+    assert_eq!(s.accepted.len(), 1);
+}
+
+#[test]
 fn an_af_unix_socket_round_trips_with_the_handles_its_role_has() {
     let mut w = Writer::new();
     // role 3, a connected stream: its socket and its side channel, and the flags' event after them

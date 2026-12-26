@@ -770,6 +770,282 @@ static int fouraccept(void) {
     return failures ? 1 : 0;
 }
 
+
+/* `ctest unix afterfork` (D31, D33): what one holder of a description does after `fork` is seen by the other. The description is the one open file description both processes hold, as on Linux
+ * (the host's program is checked against a Linux host). Every wait is bounded, so that a failure is a failed check. */
+static int child_done(pid_t kid) {
+    int st = 0;
+    int ok = waitpid(kid, &st, 0) == kid && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+    if (!ok) printf("note: the child's status was %d\n", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+    return ok;
+}
+
+/* (the byte a child says a step is done with: a bounded wait) */
+static int told(int fd, char want) {
+    char b = 0;
+    return ready(fd) && read(fd, &b, 1) == 1 && b == want;
+}
+
+static void bound_by_the_child(void) {
+    int s = socket(AF_UNIX, SOCK_STREAM, 0), up[2], down[2];
+    CHECK(pipe(up) == 0 && pipe(down) == 0, "two pipes");
+    pid_t kid = fork();
+    if (kid == 0) {
+        char b;
+        if (bind_path(s, "u_af1.sock") != 0 || listen(s, 4) != 0) _exit(2);
+        if (write(up[1], "b", 1) != 1) _exit(3);
+        _exit(read(down[0], &b, 1) == 1 ? 0 : 4);
+    }
+    CHECK(told(up[0], 'b'), "a child binds and listens a socket both hold");
+    struct sockaddr_un want, got;
+    socklen_t wl = path_addr(&want, "u_af1.sock"), gl = sizeof got;
+    CHECK(getsockname(s, (struct sockaddr *)&got, &gl) == 0 && gl == wl && strcmp(got.sun_path, want.sun_path) == 0, "the parent sees its name");
+    int c = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(connect_path(c, "u_af1.sock") == 0, "a client connects to it");
+    int a = accept(s, NULL, NULL);
+    CHECK(a >= 0 && write(c, "x", 1) == 1 && read_exact(a, (char[2]){0}, 1) == 1, "and the parent accepts it, on the listener the child made");
+    CHECK(bind_path(s, "u_af1b.sock") == -1 && errno == EINVAL, "a bind of what is bound already is EINVAL, whichever holder bound it");
+    CHECK(write(down[1], "d", 1) == 1 && child_done(kid), "the child ends well");
+    close(a);
+    close(c);
+    close(s);
+    unlink_leaf("u_af1.sock");
+    close(up[0]);
+    close(up[1]);
+    close(down[0]);
+    close(down[1]);
+}
+
+static void connected_by_the_child(void) {
+    int l = socket(AF_UNIX, SOCK_STREAM, 0), s = socket(AF_UNIX, SOCK_STREAM, 0), up[2], down[2];
+    CHECK(bind_path(l, "u_af2.sock") == 0 && listen(l, 4) == 0 && pipe(up) == 0 && pipe(down) == 0, "a listener, and a stream socket not connected");
+    pid_t kid = fork();
+    if (kid == 0) {
+        char b;
+        if (connect_path(s, "u_af2.sock") != 0) _exit(2);
+        if (write(up[1], "c", 1) != 1) _exit(3);
+        _exit(read(down[0], &b, 1) == 1 ? 0 : 4);
+    }
+    CHECK(told(up[0], 'c'), "a child connects the socket both hold");
+    struct sockaddr_un got, want;
+    socklen_t wl = path_addr(&want, "u_af2.sock"), gl = sizeof got;
+    CHECK(getpeername(s, (struct sockaddr *)&got, &gl) == 0 && gl == wl && strcmp(got.sun_path, want.sun_path) == 0, "the parent sees its peer");
+    int a = accept(l, NULL, NULL);
+    char b[4];
+    CHECK(a >= 0 && write(s, "hi", 2) == 2 && read_exact(a, b, 2) == 2 && memcmp(b, "hi", 2) == 0, "and writes to it");
+    CHECK(connect_path(s, "u_af2.sock") == -1 && errno == EISCONN, "a second connect is EISCONN, whichever holder connected");
+    CHECK(write(down[1], "d", 1) == 1 && child_done(kid), "the child ends well");
+    close(a);
+    close(s);
+    close(l);
+    unlink_leaf("u_af2.sock");
+}
+
+static void shut_by_the_child(void) {
+    int q[2], up[2], down[2];
+    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, q) == 0 && pipe(up) == 0 && pipe(down) == 0, "a sequenced-packet pair");
+    pid_t kid = fork();
+    if (kid == 0) {
+        char b;
+        if (shutdown(q[0], SHUT_WR) != 0 || write(up[1], "s", 1) != 1) _exit(2);
+        _exit(read(down[0], &b, 1) == 1 ? 0 : 3);
+    }
+    CHECK(told(up[0], 's'), "a child shuts the write half");
+    CHECK(send(q[0], "p", 1, 0) == -1 && errno == EPIPE, "the parent's send is EPIPE");
+    char b[2];
+    CHECK(recv(q[1], b, sizeof b, 0) == 0, "and the peer reads the end");
+    CHECK(write(down[1], "d", 1) == 1 && child_done(kid), "the child ends well");
+    close(q[0]);
+    close(q[1]);
+}
+
+static void bound_while_it_waits(void) {
+    int s = socket(AF_UNIX, SOCK_DGRAM, 0), up[2];
+    struct timeval tv = {20, 0};
+    CHECK(setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) == 0 && pipe(up) == 0, "a datagram socket, not bound, with a bounded receive");
+    pid_t kid = fork();
+    if (kid == 0) {
+        struct pollfd none = {-1, 0, 0};
+        poll(&none, 0, 300); /* (the parent is waiting by now) */
+        if (bind_path(s, "u_af4.sock") != 0) _exit(2);
+        int c = socket(AF_UNIX, SOCK_DGRAM, 0);
+        if (c < 0 || sendto(c, "go", 2, 0, NULL, 0) >= 0) _exit(3);
+        struct sockaddr_un a;
+        socklen_t n = path_addr(&a, "u_af4.sock");
+        _exit(sendto(c, "go", 2, 0, (struct sockaddr *)&a, n) == 2 ? 0 : 4);
+    }
+    char b[4];
+    CHECK(recv(s, b, sizeof b, 0) == 2 && memcmp(b, "go", 2) == 0, "a receive that waits for a name is ended by the child's bind, and gets what was sent to it");
+    CHECK(child_done(kid), "the child ends well");
+    close(s);
+    unlink_leaf("u_af4.sock");
+    close(up[0]);
+    close(up[1]);
+}
+
+static void dgram_connected_by_the_child(void) {
+    int s = socket(AF_UNIX, SOCK_DGRAM, 0), r = socket(AF_UNIX, SOCK_DGRAM, 0), up[2], down[2];
+    CHECK(bind_path(r, "u_af5.sock") == 0 && pipe(up) == 0 && pipe(down) == 0, "a receiver, and a datagram socket not connected");
+    pid_t kid = fork();
+    if (kid == 0) {
+        char b;
+        if (connect_path(s, "u_af5.sock") != 0 || write(up[1], "c", 1) != 1) _exit(2);
+        _exit(read(down[0], &b, 1) == 1 ? 0 : 3);
+    }
+    CHECK(told(up[0], 'c'), "a child connects the datagram socket both hold");
+    char b[4];
+    CHECK(send(s, "zz", 2, 0) == 2 && ready(r) && recv(r, b, sizeof b, 0) == 2, "the parent's send with no address goes to the peer the child set");
+    CHECK(write(down[1], "d", 1) == 1 && child_done(kid), "the child ends well");
+    close(s);
+    close(r);
+    unlink_leaf("u_af5.sock");
+}
+
+/* A read that took part of a message with a descriptor leaves the rest to every holder (D33): the parent takes 3 of 6 bytes and the descriptor, and the child reads the other 3. */
+static void remnant_of_a_message(void) {
+    int q[2], up[2], f[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, q) == 0 && pipe(up) == 0 && pipe(f) == 0, "a stream pair, and a pipe to send");
+    char data[] = "abcdef", ctl[CMSG_SPACE(sizeof(int))];
+    struct iovec iov = {data, 6};
+    struct msghdr m;
+    memset(&m, 0, sizeof m);
+    memset(ctl, 0, sizeof ctl);
+    m.msg_iov = &iov;
+    m.msg_iovlen = 1;
+    m.msg_control = ctl;
+    m.msg_controllen = sizeof ctl;
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &f[0], sizeof(int));
+    CHECK(sendmsg(q[1], &m, 0) == 6, "six bytes and a descriptor are sent");
+    pid_t kid = fork();
+    if (kid == 0) {
+        char b[4];
+        if (!told(up[0], 'r')) _exit(2);
+        _exit(ready(q[0]) && read_exact(q[0], b, 3) == 3 && memcmp(b, "def", 3) == 0 ? 0 : 3);
+    }
+    char b[4], rc[CMSG_SPACE(sizeof(int))];
+    struct iovec riov = {b, 3};
+    struct msghdr r;
+    memset(&r, 0, sizeof r);
+    r.msg_iov = &riov;
+    r.msg_iovlen = 1;
+    r.msg_control = rc;
+    r.msg_controllen = sizeof rc;
+    CHECK(recvmsg(q[0], &r, 0) == 3 && memcmp(b, "abc", 3) == 0 && CMSG_FIRSTHDR(&r) != NULL, "the parent reads three bytes, and gets the descriptor");
+    CHECK(write(up[1], "r", 1) == 1 && child_done(kid), "the child reads the other three, the parent's remnant");
+    close(q[0]);
+    close(q[1]);
+}
+
+/* A poll in one holder is ended by what another holder does to the socket: here a datagram socket, not bound, that the child binds and sends to. */
+static void poll_hears_the_child(void) {
+    int s = socket(AF_UNIX, SOCK_DGRAM, 0);
+    CHECK(s >= 0, "a datagram socket, not bound");
+    pid_t kid = fork();
+    if (kid == 0) {
+        struct pollfd none = {-1, 0, 0};
+        poll(&none, 0, 300); /* (the parent is polling by now) */
+        if (bind_path(s, "u_af7.sock") != 0) _exit(2);
+        int c = socket(AF_UNIX, SOCK_DGRAM, 0);
+        struct sockaddr_un a;
+        socklen_t n = path_addr(&a, "u_af7.sock");
+        _exit(c >= 0 && sendto(c, "go", 2, 0, (struct sockaddr *)&a, n) == 2 ? 0 : 3);
+    }
+    struct pollfd p = {s, POLLIN, 0};
+    char b[4];
+    CHECK(poll(&p, 1, 20000) == 1 && (p.revents & POLLIN), "a poll that waits on the socket is ended by the child's bind and send");
+    CHECK(recv(s, b, sizeof b, MSG_DONTWAIT) == 2 && memcmp(b, "go", 2) == 0, "and the parent reads what was sent");
+    CHECK(child_done(kid), "the child ends well");
+    close(s);
+    unlink_leaf("u_af7.sock");
+}
+
+/* A stream end that crossed to another process by SCM_RIGHTS is the same description there (D31, D33): the parent reads part of a message that came with a descriptor, and the process that was
+ * sent the end reads the rest. */
+static void remnant_after_scm(void) {
+    int q[2], cp[2], up[2], dn[2], f[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, q) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, cp) == 0 && pipe(up) == 0 && pipe(dn) == 0 && pipe(f) == 0,
+          "a stream pair, a pair to send it over, and pipes");
+    char data[] = "abcdef", ctl[CMSG_SPACE(sizeof(int))];
+    struct iovec iov = {data, 6};
+    struct msghdr m;
+    memset(&m, 0, sizeof m);
+    memset(ctl, 0, sizeof ctl);
+    m.msg_iov = &iov;
+    m.msg_iovlen = 1;
+    m.msg_control = ctl;
+    m.msg_controllen = sizeof ctl;
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &f[0], sizeof(int));
+    CHECK(sendmsg(q[1], &m, 0) == 6, "six bytes and a descriptor are sent");
+    pid_t kid = fork();
+    if (kid == 0) {
+        char b[4], x, rc[CMSG_SPACE(sizeof(int))];
+        close(q[0]); /* (what comes by the message is the way to the description) */
+        close(q[1]);
+        struct iovec riov = {&x, 1};
+        struct msghdr r;
+        memset(&r, 0, sizeof r);
+        r.msg_iov = &riov;
+        r.msg_iovlen = 1;
+        r.msg_control = rc;
+        r.msg_controllen = sizeof rc;
+        if (!ready(cp[1]) || recvmsg(cp[1], &r, 0) != 1 || CMSG_FIRSTHDR(&r) == NULL) _exit(2);
+        int e;
+        memcpy(&e, CMSG_DATA(CMSG_FIRSTHDR(&r)), sizeof e);
+        if (write(dn[1], "g", 1) != 1 || !told(up[0], 'r')) _exit(3);
+        _exit(ready(e) && read_exact(e, b, 3) == 3 && memcmp(b, "def", 3) == 0 ? 0 : 4);
+    }
+    char one = 'x', cc[CMSG_SPACE(sizeof(int))];
+    struct iovec oiov = {&one, 1};
+    struct msghdr o;
+    memset(&o, 0, sizeof o);
+    memset(cc, 0, sizeof cc);
+    o.msg_iov = &oiov;
+    o.msg_iovlen = 1;
+    o.msg_control = cc;
+    o.msg_controllen = sizeof cc;
+    struct cmsghdr *oc = CMSG_FIRSTHDR(&o);
+    oc->cmsg_level = SOL_SOCKET;
+    oc->cmsg_type = SCM_RIGHTS;
+    oc->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(oc), &q[0], sizeof(int));
+    CHECK(sendmsg(cp[0], &o, 0) == 1 && told(dn[0], 'g'), "the stream's read end is sent to the child");
+    char b[4], rc[CMSG_SPACE(sizeof(int))];
+    struct iovec riov = {b, 3};
+    struct msghdr r;
+    memset(&r, 0, sizeof r);
+    r.msg_iov = &riov;
+    r.msg_iovlen = 1;
+    r.msg_control = rc;
+    r.msg_controllen = sizeof rc;
+    CHECK(recvmsg(q[0], &r, 0) == 3 && memcmp(b, "abc", 3) == 0 && CMSG_FIRSTHDR(&r) != NULL, "the parent reads three bytes, and gets the descriptor");
+    CHECK(write(up[1], "r", 1) == 1 && child_done(kid), "the process that was sent the end reads the other three");
+    close(q[0]);
+    close(q[1]);
+    close(cp[0]);
+    close(cp[1]);
+}
+
+static int afterfork(void) {
+    bound_by_the_child();
+    connected_by_the_child();
+    shut_by_the_child();
+    bound_while_it_waits();
+    dgram_connected_by_the_child();
+    remnant_of_a_message();
+    poll_hears_the_child();
+    remnant_after_scm();
+    printf(failures ? "FAILED: %d\n" : "all ok\n", failures);
+    return failures ? 1 : 0;
+}
+
 int unix_test(int argc, char **argv) {
     const char *mode = argc > 2 ? argv[2] : "run";
     if (argc > 3) dir = argv[3];
@@ -778,8 +1054,9 @@ int unix_test(int argc, char **argv) {
     if (strcmp(mode, "mebibyte") == 0) return mebibyte();
     if (strcmp(mode, "fullwait") == 0) return fullwait();
     if (strcmp(mode, "fouraccept") == 0) return fouraccept();
+    if (strcmp(mode, "afterfork") == 0) return afterfork();
     if (strcmp(mode, "run") != 0) {
-        printf("usage: ctest unix run|mebibyte|fullwait|fouraccept [DIR]\n");
+        printf("usage: ctest unix run|mebibyte|fullwait|fouraccept|afterfork [DIR]\n");
         return 2;
     }
     pairs();

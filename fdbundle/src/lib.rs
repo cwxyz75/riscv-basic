@@ -250,15 +250,20 @@ const UNIX_OPTS_BYTES: usize = 25;
 
 /// How many handles an AF_UNIX record of `role` holds (the shared flags' event not counted), or `None` for a role that does not exist. The roles: 0 a socket that was only made, 1 bound, 2 listening
 /// (1 handle, the channel it reads), 3 a connected stream (its kernel socket and its side channel), 4 a message socket whose one channel end is both its reading and its writing end, 5 one
-/// that reads one channel and writes another (2), 6 one that only reads, 7 one that only writes (1), 8 neither.
+/// that reads one channel and writes another (2), 6 one that only reads, 7 one that only writes (1), 8 neither. **Bit 7 of the role** ([`UNIX_RECORD`], D31): the description has a record in `unixd`,
+/// and its handle `R` is one more, the last of the role's.
 pub const fn unix_role_handles(role: u8) -> Option<usize> {
-    match role {
-        0 | 8 => Some(0),
-        1 | 2 | 4 | 6 | 7 => Some(1),
-        3 | 5 => Some(2),
+    let more = (role >> 7) as usize;
+    match role & 0x7f {
+        0 | 8 => Some(more),
+        1 | 2 | 4 | 6 | 7 => Some(1 + more),
+        3 | 5 => Some(2 + more),
         _ => None,
     }
 }
+
+/// The bit of an AF_UNIX record's role that says the description has a record in `unixd` and holds `R`, the last of its handles (D31).
+pub const UNIX_RECORD: u8 = 0x80;
 const K_SOCKET: u16 = 13;
 
 /// Why a record or a message could not be written.

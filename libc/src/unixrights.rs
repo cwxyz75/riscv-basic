@@ -22,15 +22,21 @@
 //! The records of a received bundle are not believed where they name this program's own namespace: a directory's path is dropped, and a pidfd's pid and koid are the kernel's answer
 //! for its handle. A blocked receive or send holds the handles and a `Weak` link, not the description, so a `longjmp` out of the wait leaves nothing open.
 //!
-//! **A limit (D33).** A side message is taken whole; when a call's buffer holds only part of its bytes, the rest are kept in this process (`Side::st`), where another holder of the
-//! description, or one the socket is passed to, does not see them. A buffer as large as the sender's (at most 32 KiB) never meets it.
+//! **What a read leaves of a side message (D33).** A side message is taken whole; when a call's buffer holds only part of its bytes, the rest (with the bundle, if its rights were not
+//! given yet) is **the description's**: where the description has a record in `unixd` (`unix.rs`, D31: it is shared, by `fork`, a started program or `SCM_RIGHTS`) it is kept in the
+//! record's state (`unixshim::record::HeldMsg`, the bundle the record's third handle), so that every holder reads the rest, in order, whichever process took the message. A read of a
+//! shared stream that has to take a message first takes the record's claim ([`Side::pass`], inside `Side::st`), loads what the record holds, and ends with the claim committed, so no
+//! other holder reads bytes past a remnant that is not out yet; a reader that meets none pays nothing but one `object_signals` of the description's event (the remnant bit, up while the
+//! record holds one: the reads of the other holders, polls and waits are told by it). A description with no record (never shared, or no `/svc/unix`) keeps the remnant here, as before.
 use crate::descflags::{Gate, SHUT_RD};
 use crate::errno;
 use crate::fd::{self, Entry, Passing, Stream};
 use crate::unix::{gather_via, scatter_via, Scratch};
+use crate::unixrec;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::ffi::{c_int, c_void};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use rt::abi::signals as sg;
 use rt::abi::status::Status;
 use rt::sync::Mutex;
@@ -72,6 +78,10 @@ pub(crate) struct Side {
     scratch: Mutex<Option<Scratch>>,
     /// The stream this belongs to (to tell the sets that watch it of what no signal says).
     stream: Weak<Stream>,
+    /// This end's own handle of the description's record (D31; D33: where a remnant is kept), 0 for none. Not the description's own `R`: this may outlive it by a call.
+    rec: AtomicU64,
+    /// The record refused a remnant once: this holder keeps its remnants (the old way) from then on.
+    local_only: AtomicBool,
 }
 
 impl Side {
@@ -82,17 +92,267 @@ impl Side {
             send: Mutex::new(()),
             scratch: Mutex::new(None),
             stream,
+            rec: AtomicU64::new(0),
+            local_only: AtomicBool::new(false),
         })
+    }
+
+    /// This stream's description has the record `r` (a duplicate of its handle, which is this side's from now on). A first one only.
+    pub(crate) fn set_rec(&self, r: u64) {
+        if self
+            .rec
+            .compare_exchange(0, r, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            rt::sys::handle_close(r);
+        }
+    }
+
+    /// Give the description's record its remnant (D31 `give_record`): `make` is called, with this side's held message as the record's field and a duplicate of its bundle's handle
+    /// (`None` for no remnant), **while the read lock is held**, so that no read takes or leaves a message between the look and the record's making. It answers the record's `R`
+    /// (and whether the record took the remnant: then this copy goes, and with it its bundle's handle); the side keeps a duplicate of `R` for the passes that follow, or, when none
+    /// can be made, the record is let go and the remnant stays here. The caller holds the description's `ctl`.
+    pub(crate) fn hand_over(
+        &self,
+        make: impl FnOnce(Vec<u8>, Option<u64>) -> Result<(u64, bool), c_int>,
+    ) -> Result<u64, c_int> {
+        let mut g = self.st.lock();
+        let (field, rights) = match g.as_ref() {
+            None => (Vec::new(), None),
+            Some(h) => {
+                let rights = match &h.rights {
+                    Some(b) => {
+                        let d = rt::sys::handle_duplicate(b.0, rt::abi::rights::Rights::SAME.0);
+                        if d.status != 0 {
+                            return Err(EMFILE);
+                        }
+                        Some(d.a1 as u64)
+                    }
+                    None => None,
+                };
+                let field = unixshim::record::encode_held(&unixshim::record::HeldMsg {
+                    offset: h.offset,
+                    has_rights: rights.is_some(),
+                    bytes: h.bytes[h.at..].to_vec(),
+                });
+                (field, rights)
+            }
+        };
+        let (r, taken) = make(field, rights)?;
+        let d = rt::sys::handle_duplicate(r, rt::abi::rights::Rights::SAME.0);
+        if d.status != 0 {
+            // (the record is let go with its only handle, and takes the remnant's copy with it: the remnant stays here)
+            rt::sys::handle_close(r);
+            return Err(EMFILE);
+        }
+        self.set_rec(d.a1 as u64);
+        if taken {
+            *g = None;
+            // (the bit goes up before the read lock is let go: a reader that finds the copy gone finds the bit up)
+            if let Some(s) = self.stream.upgrade() {
+                s.flags.set_remnant(true);
+            }
+            drop(g);
+        }
+        Ok(r)
+    }
+
+    fn flags_gate(&self) -> Option<Gate> {
+        self.stream.upgrade().map(|s| s.flags.gate())
+    }
+
+    /// Whether the record holds a remnant (D33): one `object_signals` of the description's event.
+    fn remnant_up(&self) -> bool {
+        self.flags_gate().is_some_and(|g| g.remnant_up())
     }
 
     /// Something is here to read that the socket's signals do not say: a side message, or what of one was not all given.
     pub(crate) fn readable(&self) -> bool {
-        self.st.lock().is_some() || rt::sys::object_signals(self.h).a1 as u32 & sg::READABLE != 0
+        self.st.lock().is_some()
+            || rt::sys::object_signals(self.h).a1 as u32 & sg::READABLE != 0
+            || (self.rec.load(Ordering::SeqCst) != 0 && self.remnant_up())
+    }
+
+    /// The binding that tells a poll of the record's remnant (D33), if the description has a record: a level binding, which a poll reports while the bit is up, as it should (a remnant is
+    /// readable).
+    pub(crate) fn remnant_watch(&self) -> Option<(u64, u32)> {
+        if !self.shared() {
+            return None;
+        }
+        self.flags_gate()?.remnant_binding()
+    }
+
+    /// The binding that ends a blocked read's sleep when a remnant appears: [`Self::remnant_watch`], not while the bit is up (a level that is up ends every wait, and a remnant that is not
+    /// due yet is not readable).
+    pub(crate) fn remnant_binding(&self) -> Option<(u64, u32)> {
+        if self.remnant_up() {
+            None
+        } else {
+            self.remnant_watch()
+        }
     }
 
     fn notify(&self) {
         if let Some(s) = self.stream.upgrade() {
             s.changed(false);
+        }
+    }
+}
+
+impl Side {
+    /// Whether this side's description has a record that keeps its remnant (D33).
+    fn shared(&self) -> bool {
+        self.rec.load(Ordering::SeqCst) != 0 && !self.local_only.load(Ordering::Relaxed)
+    }
+
+    /// One receive pass (`rights::recv`) with the description's remnant where it belongs: in the record, when the description has one. `held` is this call's own: loaded from the
+    /// record when it holds a remnant, and written back to it, with the claim ended, before the pass returns. Whether a remnant is left (`kept`) is what the caller tells the sets of.
+    fn pass(
+        &self,
+        w: &mut RecvW,
+        held: &mut Option<Held<Bundle>>,
+        peek: bool,
+    ) -> (Result<Got<Bundle>, c_int>, bool) {
+        if !self.shared() {
+            let r = rights::recv(w, held, peek);
+            return (r, held.is_some());
+        }
+        let done0 = w.done;
+        let mut tries = 0;
+        let r = loop {
+            if w.claim.is_none() && self.remnant_up() {
+                if let Err(e) = w.take_claim() {
+                    return (Err(e), false);
+                }
+            }
+            if let Some(c) = w.claim.as_mut() {
+                if let Some(h) = c.loaded.take() {
+                    c.key = Some(key_of(&h));
+                    *held = Some(h);
+                }
+            }
+            let r = rights::recv(w, held, peek);
+            tries += 1;
+            if matches!(r, Err(e) if e == RELOAD) && tries < 8 {
+                continue;
+            }
+            break r;
+        };
+        let r = match r {
+            Err(e) if e == RELOAD => Err(EIO),
+            r => r,
+        };
+        match self.settle(w, held, peek) {
+            Ok(kept) => (r, kept),
+            Err(()) => {
+                // (the record could not take what this pass left, and it still holds what it held: the pass is undone, as far as the caller can tell: the bytes it scattered are not
+                // counted, and rights it took are closed with the value)
+                w.done = done0;
+                drop(r);
+                (Err(EIO), true)
+            }
+        }
+    }
+
+    /// End the pass's claim: the remnant, if any, is the record's, and what the pass found there is replaced. `Ok(true)` if the description has a remnant now. `Err` when the
+    /// record held a remnant and could not be given the change: it is as it was, and the pass is to be undone.
+    fn settle(
+        &self,
+        w: &mut RecvW,
+        held: &mut Option<Held<Bundle>>,
+        peek: bool,
+    ) -> Result<bool, ()> {
+        let Some(c) = w.claim.take() else {
+            // (nothing was taken from the side channel: a remnant, if one is here, is as it was)
+            return Ok(held.is_some());
+        };
+        let stream = self.stream.upgrade();
+        // (the bit is set while the claim is held, so that no other holder sees it say less than the record holds, or more, after the claim has gone)
+        let bit = |on: bool| {
+            if let Some(s) = &stream {
+                s.flags.set_remnant(on);
+            }
+        };
+        if peek && !w.took {
+            // (a peek that took nothing changes nothing: the record's own stays)
+            *held = None;
+            bit(c.had);
+            return Ok(c.had);
+        }
+        if !c.had && held.is_none() {
+            // (a message was taken and all given, or none was: the record says what it did)
+            bit(false);
+            return Ok(false);
+        }
+        if c.had && c.key.is_some() && c.key == held.as_ref().map(key_of) {
+            // (the remnant is as the record has it: nothing is committed, the claim ends with no change)
+            bit(true);
+            return Ok(true);
+        }
+        let Some(stream) = stream else {
+            return Ok(held.is_some());
+        };
+        // (what the record could not be given: with no remnant of its own the description keeps this one here, as one with no record does; with one, the pass is undone)
+        let had = c.had;
+        let failed = |hs: &[u64], held: &mut Option<Held<Bundle>>| {
+            for &h in hs {
+                rt::sys::handle_close(h);
+            }
+            stream.flags.set_remnant(had);
+            if had {
+                *held = None;
+                Err(())
+            } else {
+                self.local_only.store(true, Ordering::Relaxed);
+                Ok(held.is_some())
+            }
+        };
+        let mut hs: Vec<u64> = Vec::new();
+        // (the record's own copies of the stream's halves, when it has them, are replaced by the same)
+        let ok = c.base.by_holders
+            || [stream.h, self.h].iter().all(|&h| {
+                let d = rt::sys::handle_duplicate(h, rt::abi::rights::Rights::SAME.0);
+                (d.status == 0).then(|| hs.push(d.a1 as u64)).is_some()
+            });
+        let mut field = Vec::new();
+        let mut has = false;
+        if let Some(m) = held.as_ref() {
+            has = true;
+            let rights = m.rights.as_ref().map(|b| {
+                let d = rt::sys::handle_duplicate(b.0, rt::abi::rights::Rights::SAME.0);
+                (d.status == 0).then_some(d.a1 as u64)
+            });
+            if let Some(None) = rights {
+                return failed(&hs, held);
+            }
+            if let Some(Some(b)) = rights {
+                hs.push(b);
+            }
+            field = unixshim::record::encode_held(&unixshim::record::HeldMsg {
+                offset: m.offset,
+                has_rights: m.rights.is_some(),
+                bytes: m.bytes[m.at..].to_vec(),
+            });
+        }
+        let mut base = c.base.clone();
+        base.held = field;
+        let body = if ok {
+            unixshim::record::encode(&base)
+        } else {
+            None
+        };
+        let Some(body) = body else {
+            return failed(&hs, held);
+        };
+        // (lowered here, under the claim, and not after the commit: a lower after the claim has gone could undo another holder's raise. If the commit fails below, the bit is raised again)
+        stream.flags.set_remnant(has);
+        if c.claim.commit(false, &body, &hs).is_ok() {
+            // (the record's now: this copy, and with it the bundle's handle here, goes)
+            *held = None;
+            Ok(has)
+        } else {
+            // (the handles went with the failed call, which closed them)
+            failed(&[], held)
         }
     }
 }
@@ -118,6 +378,10 @@ impl Drop for Side {
     fn drop(&mut self) {
         Scratch::discard(self.scratch.get_mut());
         rt::sys::handle_close(self.h);
+        let r = *self.rec.get_mut();
+        if r != 0 {
+            rt::sys::handle_close(r);
+        }
     }
 }
 
@@ -147,7 +411,35 @@ struct RecvW<'a> {
     iov: &'a [[u64; 2]],
     done: usize,
     total: usize,
+    /// The record's claim, taken before a message is taken from the side channel (or at once, when the record holds a remnant), D33.
+    claim: Option<Claimed>,
+    /// A message was taken from the side channel in this pass (a peek that took one must still put it in the record).
+    took: bool,
 }
+
+/// The record's claim, and what it found.
+struct Claimed {
+    claim: unixrec::Claim,
+    base: unixshim::record::RecState,
+    /// A remnant the record held, not yet put in the pass's `held`.
+    loaded: Option<Held<Bundle>>,
+    /// The record held one.
+    had: bool,
+    /// The remnant as the pass loaded it: offset, bytes left, bytes length, and the bundle's handle. A pass that leaves it so commits nothing.
+    key: Option<(u64, usize, usize, u64)>,
+}
+
+fn key_of(h: &Held<Bundle>) -> (u64, usize, usize, u64) {
+    (
+        h.offset,
+        h.at,
+        h.bytes.len(),
+        h.rights.as_ref().map_or(0, |b| b.0),
+    )
+}
+
+/// What `rights::recv` is made to return when the claim it took found a remnant it must read first.
+const RELOAD: c_int = 0x4433;
 
 /// What reading the side channel's front gave.
 enum Read {
@@ -158,6 +450,91 @@ enum Read {
 }
 
 impl RecvW<'_> {
+    /// Take the record's claim (D33), if the description has a record, and read what it holds of a remnant.
+    fn take_claim(&mut self) -> Result<(), c_int> {
+        let r = self.side.rec.load(Ordering::SeqCst);
+        let f = match unixrec::claim(r, 0) {
+            Ok(c) => c,
+            Err(e) => return Err(e.errno()),
+        };
+        let mut c = f;
+        let Some(fetched) = c.fetched.take() else {
+            return Err(EIO);
+        };
+        let n = fetched.handles.len();
+        let close = |hs: &[u64]| {
+            for &h in hs {
+                rt::sys::handle_close(h);
+            }
+        };
+        let base = match unixshim::record::decode(&fetched.body) {
+            Some(b)
+                if b.role == crate::unix::role::STREAM
+                    && unixshim::record::decode_held(&b.held).is_ok_and(|m| {
+                        n == usize::from(!b.by_holders) * 2
+                            + usize::from(m.is_some_and(|m| m.has_rights))
+                    }) =>
+            {
+                b
+            }
+            _ => {
+                close(&fetched.handles);
+                return Err(EIO);
+            }
+        };
+        // (the stream's own handles, if the record holds them (a connect after it was made), are this holder's already: the copies go)
+        let halves = if base.by_holders { 0 } else { 2 };
+        close(&fetched.handles[..halves]);
+        let bundle = fetched.handles.get(halves).copied();
+        let loaded = match unixshim::record::decode_held(&base.held) {
+            Ok(None) => {
+                if let Some(b) = bundle {
+                    close(&[b]);
+                }
+                None
+            }
+            Ok(Some(m)) if m.has_rights == bundle.is_some() => Some(Held {
+                offset: m.offset,
+                bytes: m.bytes,
+                at: 0,
+                rights: bundle.map(Bundle),
+            }),
+            _ => {
+                if let Some(b) = bundle {
+                    close(&[b]);
+                }
+                return Err(EIO);
+            }
+        };
+        let had = loaded.is_some();
+        self.claim = Some(Claimed {
+            claim: c,
+            base,
+            loaded,
+            had,
+            key: None,
+        });
+        // (the bit is up from here to the claim's end, whether or not a remnant is left: a reader that finds the side channel empty and the bit up waits for this claim, so it
+        // reads no bytes that are past a message this one took. `settle` sets it to what is true, before it commits, while the claim is held)
+        if let Some(st) = self.side.stream.upgrade() {
+            st.flags.set_remnant(true);
+        }
+        Ok(())
+    }
+
+    /// A message is about to be taken from the side channel: the record's claim comes first, so that no other holder reads past what this call leaves of it. A remnant the record
+    /// held is read before anything is taken ([`RELOAD`]).
+    fn claim_before_taking(&mut self) -> Result<(), c_int> {
+        if self.claim.is_some() || !self.side.shared() {
+            return Ok(());
+        }
+        self.take_claim()?;
+        if self.claim.as_ref().is_some_and(|c| c.loaded.is_some()) {
+            return Err(RELOAD);
+        }
+        Ok(())
+    }
+
     fn read_front(&mut self) -> Result<Read, c_int> {
         // (read whole into a buffer of the largest message and classify what was read: a message that is too large for a side message is read by this call, so what it drops
         // is what it read, and never what another reader's call left at the front)
@@ -178,11 +555,14 @@ impl RecvW<'_> {
                 let nh = r.a2.min(hs.len());
                 let msg = rights::decode_side(&buf[..r.a1.min(buf.len())]).filter(|_| nh == 1);
                 match msg {
-                    Some((offset, bytes)) => Ok(Read::Message(SideMsg {
-                        offset,
-                        bytes: bytes.to_vec(),
-                        rights: Bundle(hs[0]),
-                    })),
+                    Some((offset, bytes)) => {
+                        self.took = true;
+                        Ok(Read::Message(SideMsg {
+                            offset,
+                            bytes: bytes.to_vec(),
+                            rights: Bundle(hs[0]),
+                        }))
+                    }
                     None => {
                         for &h in &hs[..nh] {
                             rt::sys::handle_close(h);
@@ -227,13 +607,23 @@ impl RecvWire for RecvW<'_> {
                     }
                     // (a message that is no side message is junk, since anything may be written to a channel one was given: it is read and dropped. Another reader may have dropped it
                     // already, and what is at the front now is read instead: if that is a side message, it is not lost, it is what this look found)
+                    self.claim_before_taking()?;
                     match self.read_front()? {
                         Read::Message(m) => return Ok(Front::Taken(m)),
                         Read::Dropped => {}
                         Read::Empty => return Ok(Front::None),
                     }
                 }
-                Some(Status::ShouldWait | Status::PeerClosed) => return Ok(Front::None),
+                Some(Status::ShouldWait | Status::PeerClosed) => {
+                    // (the channel is empty: a message that another holder has taken is that holder's remnant, and the bit is up from before the take: the remnant is read first)
+                    if self.claim.is_none() && self.side.shared() && self.side.remnant_up() {
+                        self.take_claim()?;
+                        if self.claim.as_ref().is_some_and(|c| c.loaded.is_some()) {
+                            return Err(RELOAD);
+                        }
+                    }
+                    return Ok(Front::None);
+                }
                 _ => return Err(EIO),
             }
         }
@@ -253,6 +643,7 @@ impl RecvWire for RecvW<'_> {
     }
 
     fn take(&mut self) -> Result<Option<SideMsg<Bundle>>, c_int> {
+        self.claim_before_taking()?;
         loop {
             match self.read_front()? {
                 Read::Message(m) => return Ok(Some(m)),
@@ -332,12 +723,14 @@ pub(crate) fn recv(
             iov,
             done,
             total,
+            claim: None,
+            took: false,
         };
         let (r, kept) = {
             let mut held = side.st.lock();
-            let r = rights::recv(&mut w, &mut held, peek);
-            (r, held.is_some())
+            side.pass(&mut w, &mut held, peek)
         };
+        let remnant_wait = side.remnant_binding();
         done = w.done;
         if kept && matches!(r, Ok(Got::Data { .. }) | Err(_)) {
             // (what is left of a message is readable, and no signal says so)
@@ -371,12 +764,11 @@ pub(crate) fn recv(
                 // (the socket's own signals, and the side channel's: a message may be all that wakes it)
                 let own = (sock, sg::READABLE | sg::PEER_CLOSED | sg::WRITE_CLOSED);
                 let sidew = (side_ref.h, sg::READABLE);
-                let w = match gate.shut_rd_binding() {
-                    Some(b) => {
-                        crate::sig::wait_any(&[own, sidew, b], deadline, deadline == u64::MAX)
-                    }
-                    None => crate::sig::wait_any(&[own, sidew], deadline, deadline == u64::MAX),
-                };
+                let mut items: Vec<(u64, u32)> = alloc::vec![own, sidew];
+                items.extend(gate.shut_rd_binding());
+                // (a remnant another holder leaves in the record is readable too)
+                items.extend(remnant_wait);
+                let w = crate::sig::wait_any(&items, deadline, deadline == u64::MAX);
                 match w {
                     crate::sig::Wait::Interrupted => {
                         return if done > 0 { Ok(done) } else { Err(EINTR) }
@@ -456,11 +848,24 @@ pub(crate) fn recvmsg(fd: c_int, iov: &[[u64; 2]], flags: c_int) -> Option<(isiz
 
 /// What is queued to read beside the socket's bytes: the front side message's bytes and what is left of one taken.
 pub(crate) fn extra_queued(side: &Side) -> u64 {
-    let held = side
+    let mut held = side
         .st
         .lock()
         .as_ref()
         .map_or(0, |h| (h.bytes.len() - h.at) as u64);
+    if side.shared() && side.remnant_up() {
+        // (the record's remnant, read without a claim: a size that another holder may be taking is as good as one that it just took)
+        if let Ok(Some(f)) = unixrec::get(side.rec.load(Ordering::SeqCst), 0) {
+            for &h in &f.handles {
+                rt::sys::handle_close(h);
+            }
+            if let Some(m) = unixshim::record::decode(&f.body)
+                .and_then(|b| unixshim::record::decode_held(&b.held).ok().flatten())
+            {
+                held += m.bytes.len() as u64;
+            }
+        }
+    }
     let mut head = [0u8; SIDE_HEADER];
     let r = rt::sys::channel_peek(side.h, head.as_mut_ptr(), head.len());
     let front = if r.status == 0 {

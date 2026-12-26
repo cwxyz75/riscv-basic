@@ -52,6 +52,7 @@ mod term;
 mod thread;
 mod time;
 mod unix;
+mod unixrec;
 mod unixrights;
 mod wchar;
 
