@@ -369,8 +369,7 @@ pub(crate) fn recv(
         late = crate::lowat::wait_queued_first(
             total,
             peek && waitall,
-            gate.local_flags()
-                .map(|f| f & crate::descflags::NONBLOCK == 0),
+            gate.may_wait(),
             &mut |n| {
                 crate::sig::probe_bytes(sock, sg::READABLE | sg::PEER_CLOSED | sg::WRITE_CLOSED, n)
             },

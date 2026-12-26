@@ -538,6 +538,7 @@ static void cost_test(void) {
     int sv[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "a pair of AF_UNIX streams");
     unsigned long own_nb1 = recv_calls_flags(sv[0], sv[1], 20, 1, MSG_DONTWAIT), own_nb4 = recv_calls_flags(sv[0], sv[1], 20, 4, MSG_DONTWAIT);
+    unsigned long own_tnb1 = recv_calls_flags(c, s, 20, 1, MSG_DONTWAIT), own_tnb4 = recv_calls_flags(c, s, 20, 4, MSG_DONTWAIT);
     unsigned long own_unix1 = recv_calls_of(sv[0], sv[1], 20, 1), own_unix4 = recv_calls_of(sv[0], sv[1], 20, 4);
     int gate[2];
     CHECK(pipe(gate) == 0, "a pipe to hold a child");
@@ -558,7 +559,7 @@ static void cost_test(void) {
     CHECK(own_unix1 != (unsigned long)-1 && shared_unix1 != (unsigned long)-1 && own_unix4 != (unsigned long)-1 && shared_unix4 != (unsigned long)-1, "AF_UNIX receives that find their bytes");
     CHECK(shared_unix1 <= own_unix1 && shared_unix4 <= own_unix4, "an AF_UNIX receive on a stream another process holds makes no more system calls than on one only this process holds");
     CHECK(own_unix4 <= own_unix1 + 20 && own_recv4 <= own_recv + 20, "a receive of 4 bytes that finds them costs at most one more system call than one of 1 byte (the probe of its count)");
-    CHECK(own_nb4 <= own_nb1, "a nonblocking receive of 4 bytes that finds them costs what one of 1 byte does: it asks nothing of the kernel before it reads");
+    CHECK(own_nb4 <= own_nb1 && own_tnb4 <= own_tnb1, "a MSG_DONTWAIT receive of 4 bytes that finds them costs what one of 1 byte does (AF_UNIX and TCP): it asks nothing of the kernel before it reads");
     CHECK(own_send != (unsigned long)-1 && shared_send != (unsigned long)-1, "sends that find room");
     CHECK(shared_send <= own_send, "a send on a socket another process holds makes no more system calls");
     /* a datagram socket: connected, then shared: its address-less sends are one system call each, as before */

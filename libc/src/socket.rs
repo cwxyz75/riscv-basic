@@ -1100,11 +1100,7 @@ pub fn sock_recvv(
             let mut late = crate::lowat::wait_queued_first(
                 total,
                 fl.peek && fl.waitall,
-                if fl.dontwait {
-                    Some(false)
-                } else {
-                    sock.flags.gate().local_flags().map(|f| f & NONBLOCK == 0)
-                },
+                sock.flags.gate().dontwait(fl.dontwait).may_wait(),
                 &mut |n| {
                     let (h, m) = st.read_wait();
                     crate::sig::probe_bytes(h, m, n)

@@ -264,6 +264,16 @@ impl Gate {
         f | if self.dontwait { NONBLOCK } else { 0 }
     }
 
+    /// Whether the call may wait, if that is known for nothing: `Some(false)` for `MSG_DONTWAIT` (the call says so, whoever holds the description) or a local `O_NONBLOCK`,
+    /// `Some(true)` for a local description that blocks, `None` when the event holds the flags and the call did not say (it costs an `object_signals`).
+    pub fn may_wait(&self) -> Option<bool> {
+        if self.dontwait {
+            Some(false)
+        } else {
+            self.local_flags().map(|f| f & NONBLOCK == 0)
+        }
+    }
+
     /// The flags if they are in the word (the description is local): free. None when the event holds them, which costs an `object_signals`.
     pub fn local_flags(&self) -> Option<u32> {
         (self.ev == 0).then_some(self.local | if self.dontwait { NONBLOCK } else { 0 })
