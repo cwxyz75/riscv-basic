@@ -1344,7 +1344,7 @@ const MSG_DONTROUTE: c_int = 4;
 const MSG_CONFIRM: c_int = 0x800;
 /// `recvmmsg` only: wait for the first message and take the others that are there.
 pub(crate) const MSG_WAITFORONE: c_int = 0x10000;
-/// `recvmsg` only: the descriptors of an `SCM_RIGHTS` message are close-on-exec (none arrive before SKT8, so it says nothing yet).
+/// `recvmsg` only: the descriptors of an `SCM_RIGHTS` message are close-on-exec.
 const MSG_CMSG_CLOEXEC: c_int = 0x4000_0000;
 
 /// What a `send` flag word asks for: `(dontwait, nosignal)`. `MSG_OOB` has no meaning for these sockets (`EOPNOTSUPP`); the flags that only hint (`MSG_MORE`, `MSG_EOR`,

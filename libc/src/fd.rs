@@ -138,6 +138,8 @@ pub struct Stream {
     pub(crate) shut_wr: AtomicBool,
     /// The sets to tell of what no signal says (the terminal's read-ahead, `shutdown`).
     watchers: Mutex<Watchers>,
+    /// A connected AF_UNIX stream socket's side channel (SKT8): the rights sent over it and the bytes sent with them.
+    pub(crate) side: Option<Arc<crate::unixrights::Side>>,
 }
 
 impl Stream {
@@ -159,7 +161,7 @@ impl Stream {
     }
 
     /// `news`: an `EPOLLET` registration is told ([`crate::poll::tell`]).
-    fn changed(&self, news: bool) {
+    pub(crate) fn changed(&self, news: bool) {
         let sets = self.watchers.lock().list();
         crate::poll::tell(sets, self.uid, news);
     }
@@ -182,11 +184,21 @@ impl Stream {
         } else {
             None
         };
-        let signals = rt::sys::object_signals(self.h).a1 as u32;
+        let mut signals = rt::sys::object_signals(self.h).a1 as u32;
         let mut watch = alloc::vec![Watch {
             object: self.h,
             mask: sockshim::signals_to_watch(self.kind, want, local),
         }];
+        // (a connected AF_UNIX stream: a side message, or what of one was not all given, is readable too)
+        if let Some(side) = &self.side {
+            if side.readable() {
+                signals |= rt::abi::signals::READABLE;
+            }
+            watch.push(Watch {
+                object: side.h,
+                mask: rt::abi::signals::READABLE,
+            });
+        }
         // (a `shutdown(SHUT_RD)` made by another process that holds the end: its event says so. Not while it is up: a level that is up ends every wait)
         if self.pair && !local.shut_rd {
             if let Some((object, mask)) = self.flags.gate().shut_rd_binding() {
@@ -542,8 +554,8 @@ pub(crate) fn close_quietly(fd: c_int) {
 }
 
 /// A kernel socket's end that is a connected AF_UNIX stream socket's (SKT7): a `socketpair`'s end, whose description number is the AF_UNIX socket's.
-pub(crate) fn pair_stream(h: u64, nonblock: bool, uid: u64) -> Arc<Stream> {
-    let s = Arc::new(Stream {
+pub(crate) fn pair_stream(h: u64, side: u64, nonblock: bool, uid: u64) -> Arc<Stream> {
+    let s = Arc::new_cyclic(|me| Stream {
         h,
         tty: false,
         kind: Kind::Duplex,
@@ -552,6 +564,7 @@ pub(crate) fn pair_stream(h: u64, nonblock: bool, uid: u64) -> Arc<Stream> {
         flags: Shared::new(0),
         shut_wr: AtomicBool::new(false),
         watchers: Mutex::new(Watchers::new()),
+        side: Some(crate::unixrights::Side::new(side, me.clone())),
     });
     s.flags.set(NONBLOCK, nonblock);
     s
@@ -575,6 +588,7 @@ pub(crate) fn stream(h: u64, tty: bool, kind: Kind, pair: bool) -> Entry {
         flags: Shared::new(0),
         shut_wr: AtomicBool::new(false),
         watchers: Mutex::new(Watchers::new()),
+        side: None,
     }))
 }
 
@@ -1378,6 +1392,12 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
             // A blocking stream read holds the handle, not the description: a signal's handler may `longjmp` out of it, which
             // would leave a held description open for good (a pipe whose end never closes).
             let (gate, pair) = (s.flags.gate(), s.pair);
+            // (a connected AF_UNIX stream reads its side channel too, SKT8)
+            if let Some(side) = s.side.clone() {
+                drop(s);
+                let iov = [[buf as u64, n as u64]];
+                return crate::unixrights::read_into(&side, h, &iov, false, false, gate);
+            }
             drop(s);
             read_stream(fd, h, buf as *mut u8, n, gate, pair)
         }
@@ -1556,7 +1576,18 @@ pub fn pair_recvv(
         return Some(-1);
     }
     let gate = s.flags.gate().dontwait(dontwait);
+    let side = s.side.clone();
     drop(s); // (as in `read`)
+    if let Some(side) = side {
+        return Some(crate::unixrights::read_into(
+            &side,
+            h,
+            iov,
+            peek,
+            waitall && !peek,
+            gate,
+        ));
+    }
     Some(read_streamv(h, iov, peek, waitall && !peek, gate, true))
 }
 
@@ -1628,7 +1659,13 @@ pub(crate) fn readv_entry(fd: c_int, iov: &[[u64; 2]]) -> Option<isize> {
                 }
             }
             let gate = s.flags.gate();
+            let side = s.side.clone();
             drop(s); // (as in `read`)
+            if let Some(side) = side {
+                return Some(crate::unixrights::read_into(
+                    &side, h, iov, false, false, gate,
+                ));
+            }
             Some(read_streamv(h, iov, false, false, gate, pair))
         }
         Entry::Socket(s) => Some(crate::socket::sock_recvv(
@@ -2384,11 +2421,15 @@ pub(crate) unsafe fn ioctl_count(fd: c_int, outq: bool, out: *mut c_int) -> c_in
                 Err(_) => return efail(9),
             };
             // (a pipe's write end counts what its peer holds, as Linux counts the pipe's)
-            let n = if outq || s.kind == Kind::PipeWrite {
+            let mut n = if outq || s.kind == Kind::PipeWrite {
                 r.peer_written.saturating_sub(r.peer_read)
             } else {
                 r.queued
             };
+            // (a connected AF_UNIX stream's bytes are the socket's and a side message's, SKT8)
+            if let (false, Some(side)) = (outq, &s.side) {
+                n = n.saturating_add(crate::unixrights::extra_queued(side));
+            }
             n.min(c_int::MAX as u64) as c_int
         }
         Some(Entry::Socket(s)) => match crate::socket::sock_count(&s, outq) {

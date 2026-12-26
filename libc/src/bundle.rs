@@ -433,21 +433,56 @@ enum Later {
     Cwd(Vec<u8>, u64),
 }
 
-/// Read the bundle `h` to its end and make what it holds the program's descriptors. Closes `h`. Returns whether the bundle gave the working directory (which
-/// the startup message's own, if any, is then not).
-pub(crate) fn receive(h: u64) -> bool {
+/// Where a bundle's descriptions go: a started program's own table at the numbers the records name, or (SCM_RIGHTS, SKT8) a table of the receive's own, whose numbers are the
+/// positions in the message and from which the receiver installs at the lowest free numbers.
+trait Sink {
+    fn install(&mut self, n: u32, e: Entry);
+    fn find(&self, n: u32) -> Option<Entry>;
+    /// A start's bundle: it may carry registrations of epoll sets and the working directory. Rights carry neither.
+    fn inherits(&self) -> bool;
+}
+
+struct Inherit;
+
+impl Sink for Inherit {
+    fn install(&mut self, n: u32, e: Entry) {
+        fd::install_inherited(n as usize, e);
+    }
+    fn find(&self, n: u32) -> Option<Entry> {
+        fd::lookup_raw(n as c_int)
+    }
+    fn inherits(&self) -> bool {
+        true
+    }
+}
+
+struct Collect(BTreeMap<u32, Entry>);
+
+impl Sink for Collect {
+    fn install(&mut self, n: u32, e: Entry) {
+        self.0.insert(n, e);
+    }
+    fn find(&self, n: u32) -> Option<Entry> {
+        self.0.get(&n).cloned()
+    }
+    fn inherits(&self) -> bool {
+        false
+    }
+}
+
+/// Read the bundle `h` to its end into `sink`. `rights`: the bundle came from another program over a socket, so it is not waited for (its sender may keep its end open; a bundle of
+/// ours is complete and closed before it is sent) and what cannot be read is the end of it. Closes `h`.
+fn drain(h: u64, rights: bool, sink: &mut dyn Sink, later: &mut Vec<Later>, have_cwd: &mut bool) {
     let mut bytes: Vec<u8> = Vec::new();
     if bytes
         .try_reserve_exact(fdbundle::MAX_MESSAGE_BYTES)
         .is_err()
     {
         sys::handle_close(h);
-        return false;
+        return;
     }
     bytes.resize(fdbundle::MAX_MESSAGE_BYTES, 0);
     let mut dec = Decoder::new();
-    let mut later: Vec<Later> = Vec::new();
-    let mut have_cwd = false;
     loop {
         let mut handles = [0u64; fdbundle::MAX_MESSAGE_HANDLES];
         let r = sys::channel_read(
@@ -462,14 +497,14 @@ pub(crate) fn receive(h: u64) -> bool {
             dec.message(
                 &bytes[..nb],
                 &handles[..nh],
-                &mut |e| take(e, &mut later, &mut have_cwd),
+                &mut |e| take(e, later, have_cwd, &mut *sink),
                 &mut |h| {
                     sys::handle_close(h);
                 },
             );
             continue;
         }
-        if r.status == rt::abi::status::Status::ShouldWait.code() {
+        if r.status == rt::abi::status::Status::ShouldWait.code() && !rights {
             // (the sender left its end before the program began: this waits for nothing but a message that is there or the end)
             let w = sys::object_wait(h, signals::READABLE | signals::PEER_CLOSED, u64::MAX);
             if w.status == 0 {
@@ -478,12 +513,20 @@ pub(crate) fn receive(h: u64) -> bool {
         }
         // (the end of the channel: the peer is closed and the queue empty. Any other answer, no room for the handles or the message, is a program that cannot have
         // what it was given, and does not run with part of it)
-        if r.status != rt::abi::status::Status::PeerClosed.code() {
+        if !rights && r.status != rt::abi::status::Status::PeerClosed.code() {
             crate::compat::_exit(rt::startup::EXIT_BAD_STARTUP);
         }
         break;
     }
     sys::handle_close(h);
+}
+
+/// Read the bundle `h` to its end and make what it holds the program's descriptors. Closes `h`. Returns whether the bundle gave the working directory (which
+/// the startup message's own, if any, is then not).
+pub(crate) fn receive(h: u64) -> bool {
+    let mut later: Vec<Later> = Vec::new();
+    let mut have_cwd = false;
+    drain(h, false, &mut Inherit, &mut later, &mut have_cwd);
     let mut cwd = false;
     for l in later {
         match l {
@@ -508,6 +551,39 @@ pub(crate) fn receive(h: u64) -> bool {
     cwd
 }
 
+/// The descriptors of a bundle that came over a socket (`SCM_RIGHTS`, SKT8), installed at the lowest free numbers in the order they were sent, close-on-exec if `cloexec`
+/// (`MSG_CMSG_CLOEXEC`): as many as a control buffer of `room` bytes holds. The numbers, and whether some were cut (`MSG_CTRUNC`: too few fit, or no number was free). The bundle comes
+/// from a program that is not this one: a record it does not understand is refused as at a start, and one that no right can give (the working directory, an epoll set's
+/// registrations) is refused too. Closes `h`, and with it every handle that was not installed.
+pub(crate) fn receive_rights(h: u64, room: usize, cloexec: bool) -> (Vec<c_int>, bool) {
+    let mut later: Vec<Later> = Vec::new();
+    let mut have_cwd = false;
+    let mut got = Collect(BTreeMap::new());
+    drain(h, true, &mut got, &mut later, &mut have_cwd);
+    let have = got.0.len();
+    let plan = unixshim::rights::plan_control(room, have);
+    let mut fds: Vec<c_int> = Vec::new();
+    if fds.try_reserve_exact(plan.fit).is_err() {
+        return (fds, true);
+    }
+    let mut cut = plan.truncated;
+    for (i, (_, e)) in core::mem::take(&mut got.0).into_iter().enumerate() {
+        if i >= plan.fit {
+            // (it is dropped, and its handles go with it)
+            continue;
+        }
+        match fd::install_cx(e, cloexec) {
+            Ok(n) => fds.push(n),
+            Err(_) => {
+                // (no number is free: the rest are cut, as Linux's `scm_detach_fds` cuts them)
+                cut = true;
+                break;
+            }
+        }
+    }
+    (fds, cut)
+}
+
 /// A description of one of the three kinds that takes the event of the flags its sender shares (one that cannot be taken is closed, and the record's own
 /// flag bits stand).
 fn special(sp: Arc<crate::fdkinds::Special>, event: Option<u64>, others: &[u64]) -> Entry {
@@ -521,7 +597,12 @@ fn special(sp: Arc<crate::fdkinds::Special>, event: Option<u64>, others: &[u64])
 
 /// One record: the description it holds at each of its numbers, or `Err` and the decoder closes its handles. Nothing is closed here: the handles are
 /// the decoder's until this returns `Ok`.
-fn take(e: fdbundle::Entry<'_>, later: &mut Vec<Later>, have_cwd: &mut bool) -> Result<(), ()> {
+fn take(
+    e: fdbundle::Entry<'_>,
+    later: &mut Vec<Later>,
+    have_cwd: &mut bool,
+    sink: &mut dyn Sink,
+) -> Result<(), ()> {
     let nonblock = e.flags & bf::NONBLOCK != 0;
     let entry = match &e.body {
         Body::Pipe { way } => {
@@ -631,9 +712,18 @@ fn take(e: fdbundle::Entry<'_>, later: &mut Vec<Later>, have_cwd: &mut bool) -> 
                 .ok_or(())?,
             )
         }
-        Body::Epoll => Entry::Epoll(crate::poll::new_set().map_err(|_| ())?),
-        Body::Alias { of } => fd::lookup_raw(*of as c_int).ok_or(())?,
+        Body::Epoll => {
+            // (a set cannot be rebuilt in a process with other numbers: none comes over a socket)
+            if !sink.inherits() {
+                return Err(());
+            }
+            Entry::Epoll(crate::poll::new_set().map_err(|_| ())?)
+        }
+        Body::Alias { of } => sink.find(*of).ok_or(())?,
         Body::EpollRegs { set, regs } => {
+            if !sink.inherits() {
+                return Err(());
+            }
             let mut v = Vec::new();
             v.try_reserve_exact(regs.len()).map_err(|_| ())?;
             v.extend(regs.iter());
@@ -642,7 +732,7 @@ fn take(e: fdbundle::Entry<'_>, later: &mut Vec<Later>, have_cwd: &mut bool) -> 
             return Ok(());
         }
         Body::Cwd { path } => {
-            if *have_cwd {
+            if *have_cwd || !sink.inherits() {
                 return Err(());
             }
             let mut p = Vec::new();
@@ -655,7 +745,7 @@ fn take(e: fdbundle::Entry<'_>, later: &mut Vec<Later>, have_cwd: &mut bool) -> 
         }
     };
     for n in e.numbers.iter() {
-        fd::install_inherited(n as usize, entry.clone());
+        sink.install(n, entry.clone());
     }
     Ok(())
 }

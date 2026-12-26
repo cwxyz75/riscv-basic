@@ -1,0 +1,100 @@
+ok: a stream pair to pass descriptors over
+ok: a file with five bytes
+ok: a file is sent with a byte
+ok: the byte is there
+ok: the byte arrives with one descriptor
+ok: a new number, nothing cut
+ok: the received descriptor is not close-on-exec
+ok: it is the regular file of five bytes
+ok: its bytes are the file's
+ok: the receiver writes through it
+ok: the sender reads what the receiver wrote
+ok: a pipe
+ok: the read end is sent
+ok: the byte is there (pipe)
+ok: the pipe's end arrives
+ok: a write to the pipe
+ok: it is read through the received end
+ok: another stream pair
+ok: one end is sent
+ok: the byte is there (socket)
+ok: the socket arrives
+ok: its peer writes to it
+ok: the received end reads it
+ok: and answers it
+ok: a listener bound to a path
+ok: the listener is sent
+ok: the byte is there (listener)
+ok: the listener arrives
+ok: a client connects to its name
+ok: the received listener is readable
+ok: the receiver accepts
+ok: and serves it
+ok: a memfd with six bytes
+ok: the memfd is sent
+ok: the byte is there (memfd)
+ok: the memfd arrives
+ok: its size is six
+ok: and its contents are the sender's
+ok: a stream pair for many descriptors
+ok: 253 descriptors of 253 different open descriptions
+ok: all 253 are sent in one message
+ok: and again, a second set
+ok: 254 is EINVAL
+ok: the first set is there
+ok: all 253 arrive, none cut
+ok: each pair of received ends is a working pipe
+ok: the second set arrives too
+ok: a stream pair for the placement of rights
+ok: a pipe to send
+ok: two plain bytes
+ok: a byte with a descriptor
+ok: two plain bytes more
+ok: bytes are there
+ok: FIONREAD counts all five bytes
+ok: a buffer that ends where the rights begin reads the bytes before them, with no rights
+ok: a peek of the byte with the rights sees the byte
+ok: the rights are still pending after the peek: the byte arrives with them
+ok: the descriptor is the pipe's write end
+ok: the bytes after the rights come after them, with none
+ok: the byte was written through the received end
+ok: another pipe
+ok: bytes, a byte with a descriptor, bytes
+ok: the five bytes come in order
+ok: one call has the rights, and it is the call that has their byte
+ok: a third pipe
+ok: four bytes with a descriptor
+ok: a buffer of two reads the first two with the rights
+ok: the rest follows with none
+ok: a fourth pipe
+ok: two descriptors with a byte
+ok: room for one of two: one arrives and the call says the control was cut
+ok: a descriptor with a byte
+ok: no control buffer: the call says it was cut
+ok: another with a byte
+ok: a control buffer with no room for a descriptor: cut
+ok: and one for close-on-exec
+ok: MSG_CMSG_CLOEXEC sets the bit on the received descriptor
+ok: a stream pair and a pipe
+ok: the write end is sent
+ok: a plain read takes the byte
+ok: and the rights it did not ask for were closed: the pipe has no writer
+ok: a pipe again
+ok: the write end is sent, and never received
+ok: the pipe's read end is still open
+ok: the receiver's close closed the rights queued for it
+ok: a datagram pair and a pipe
+ok: a datagram carries a descriptor
+ok: it arrives with the datagram
+ok: and works
+ok: another is sent
+ok: and read by `recv`
+ok: a datagram read with no control buffer closes them
+ok: a sequenced-packet pair and a pipe
+ok: a sequenced packet carries a descriptor
+ok: it arrives with the packet
+ok: and works
+ok: another is sent
+ok: and read by `recv`
+ok: a sequenced packet read with no control buffer closes them
+all ok
