@@ -1683,3 +1683,13 @@ It changes sections 4.4, 6, 8.2 to 8.5 and 9.2 to 9.4, and the amendment of 2026
     - **12:** the row "Posted accepts per listener" reads "Accept queue per listener: the backlog, at most `SOMAXCONN` 4096".
 
 17. **Sections 13 to 16.** Where they speak of posted accepts, `PeerFin`, `Reset` or `AcceptStarved` notices, read the accept queue, bit 2, bit 3 and the counter `tcp_listen_overflow`. Risk 7 ("Pre-posted accepts are unusual") and the two risk rows on posted accepts no longer apply. N18 is unchanged and now rests on item 6.
+
+## Amendment 2026-12-26: a reset that follows the peer's FIN ends the stream cleanly (T404, OD457) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("I accept all your recommendations; please update the specs", on the recommendations for T404 and T407). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes the last-but-one bullet of item 6 of the amendment of 2026-12-20 (fourth), and the rule of section 8.5 and the errno table where they say that a reset is an error whenever it arrives. Linux's `tcp_recvmsg` stops at a FIN (`SOCK_DONE`) before it looks at the socket's error, and the program has by then read every byte before the FIN.
+
+1. End-of-stream on the data socket is a **clean end-of-file if bit 2 (FIN) is up**, whether or not bit 3 (RESET) is also up. With bit 3 up and bit 2 not, or the socket peer-closed with neither bit, it is `ECONNRESET`. Every byte before the FIN is read first, as before.
+2. A write after a reset still fails (`EPIPE`, or `ECONNRESET` as the errno table says); only the read side changes.
+3. `proto::net::bits::is_clean_end` and INVARIANTS NET18 follow in the ticket T404.
