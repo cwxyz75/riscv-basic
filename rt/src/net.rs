@@ -588,6 +588,7 @@ impl Net {
             ch,
             port,
             bufs: (snd_buf, rcv_buf),
+            calls: AtomicU32::new(0),
         })
     }
 }
@@ -599,9 +600,26 @@ pub struct Listener {
     pub port: u16,
     /// The buffer sizes the listener's own accepts ask for (its `SO_SNDBUF` and `SO_RCVBUF`).
     bufs: (u32, u32),
+    /// The `Accept` calls this holder has made (a test counts them: SKT2 bounds the calls one connection costs).
+    calls: AtomicU32,
 }
 
 impl Listener {
+    /// A holder of a listener another process opened: `ch` is a duplicate of the listener's channel (its bit and its calls are the same object's).
+    pub fn from_channel(ch: u64, port: u16, bufs: (u32, u32)) -> Listener {
+        Listener {
+            ch,
+            port,
+            bufs,
+            calls: AtomicU32::new(0),
+        }
+    }
+
+    /// How many `Accept` calls this holder has made.
+    pub fn accept_calls(&self) -> u32 {
+        self.calls.load(Ordering::Relaxed)
+    }
+
     /// Wait (until `deadline`) for a connection and take it: a try and an `object_wait` (the C library waits through its own wait instead, which hears signals).
     pub fn accept(&self, deadline: u64) -> Result<Stream, NetError> {
         loop {
@@ -655,6 +673,7 @@ impl Listener {
         }
         let (smine, stheirs) = (pair.a1 as u64, pair.a2 as u64);
         let msg = pn::encode_accept(self.bufs.0, self.bufs.1);
+        self.calls.fetch_add(1, Ordering::Relaxed);
         // (a call: the stack owns the two halves once it has read the request, and closes them if it takes no connection)
         match ep_call_with(self.ch, &msg, &[ctheirs, stheirs], u64::MAX, true) {
             Ok((0, body)) => match pn::decode_accept_reply(&body) {

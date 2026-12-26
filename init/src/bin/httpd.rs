@@ -22,7 +22,6 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use http1::{
     content_type, parse_request, path_segments, response_head, AcceptPause, Deadlines, Method,
-    Verdict,
 };
 use proto::file::rights;
 use rt::abi::{port_flags, signals};
@@ -213,6 +212,10 @@ struct Server {
     pause: AcceptPause,
     /// The listener's one-shot binding is armed.
     listener_armed: bool,
+    /// How the listener is bound on the port now.
+    listener_watch: Watch,
+    /// The next report of an edge binding is the one it makes when it is bound, not an arrival.
+    edge_skip: bool,
 }
 
 impl Server {
@@ -386,13 +389,9 @@ impl Server {
     /// Take every connection that is waiting (until the job has no room for one more, or the stack has none), serving each as it comes.
     /// `Err(code)`: the stack is gone, or nothing can be accepted and nothing is running to end and make room.
     fn accept_all(&mut self, listener: &Listener, now: u64) -> Result<(), i32> {
-        let mut verdict = Verdict::Wait;
-        let mut why = "";
-        let mut status = 0;
         while self.pause.may_accept() {
             if !self.room() {
-                why = "no heap room for one more connection's rows";
-                verdict = self.pause.refused(self.conns.len());
+                self.pause.refused();
                 break;
             }
             match listener.try_accept() {
@@ -420,44 +419,66 @@ impl Server {
                 // a refused accept (the stack's pool, its heap, our account) is a plain failure of that call: stop asking until one of our connections
                 // ends, which gives back what we may have been refused for
                 Err(NetError::Stack(d)) => {
-                    why = "the stack refused the accept (its pool or heap is full, our account's limit, or a bad request)";
-                    status = d;
-                    verdict = self.pause.refused(self.conns.len());
+                    rt::println!("httpd: the stack refused an accept (status {d}): waiting for a connection of ours to end or the next to arrive");
+                    self.pause.refused();
                 }
                 Err(NetError::Sys(e)) => {
-                    why = "a channel or socket could not be made for the accept (job limit)";
-                    status = e;
-                    verdict = self.pause.refused(self.conns.len());
+                    rt::println!("httpd: a channel or socket could not be made for an accept (status {e}): waiting for a connection of ours to end or the next to arrive");
+                    self.pause.refused();
                 }
                 Err(_) => break,
             }
         }
-        if verdict == Verdict::Fail {
-            // nothing runs that could end and make room, and no notice will come (our handles and heap are given back by nothing but
-            // our own connections ending, and no connection runs): a refusal now is a failure now, and the log says which
-            rt::println!("httpd: refused with no connection running, and nothing can clear it: {why} (status {status})");
-            return Err(7);
+        // The stack's bit on the listener's channel, which it raises at every arrival and holds up while a connection waits: watched by level while the server
+        // asks, and by edge while it is paused for a refusal (it is up for the connection that was refused, so a level watch would wake at once and for nothing).
+        let want = if self.pause.watch_listener() {
+            Watch::Level
+        } else {
+            Watch::Edge
+        };
+        if self.listener_watch != want && self.listener_watch != Watch::None {
+            sys::port_unbind(self.t.port, KEY_LISTENER);
+            self.listener_watch = Watch::None;
+            self.listener_armed = false;
         }
-        // (the stack's bit on the listener's channel, which it raises while a connection waits: not while paused, when it is up for the connection
-        // that was refused)
-        if !self.listener_armed && self.pause.watch_listener() {
-            let r = sys::port_bind_flags(
-                self.t.port,
-                listener.channel(),
-                proto::net::LISTENER_WAITING | signals::PEER_CLOSED,
-                KEY_LISTENER,
-                port_flags::ONESHOT,
-            );
-            if r.status == 0 {
-                self.listener_armed = true;
+        if !self.listener_armed {
+            // (what an edge binding reports when it is made: the bit if it is up, and a closed peer, which is no arrival to skip)
+            let sigs = sys::object_signals(listener.channel()).a1 as u32;
+            let skip = sigs & proto::net::LISTENER_WAITING != 0 && sigs & signals::PEER_CLOSED == 0;
+            let r = if self.listener_watch == want {
+                // (already bound the right way: arm it again)
+                sys::port_rearm(self.t.port, KEY_LISTENER)
             } else {
-                // (already bound: arm it again)
-                let r = sys::port_rearm(self.t.port, KEY_LISTENER);
-                self.listener_armed = r.status == 0;
+                sys::port_bind_flags(
+                    self.t.port,
+                    listener.channel(),
+                    proto::net::LISTENER_WAITING | signals::PEER_CLOSED,
+                    KEY_LISTENER,
+                    match want {
+                        Watch::Level => port_flags::ONESHOT,
+                        _ => port_flags::ONESHOT | port_flags::EDGE,
+                    },
+                )
+            };
+            if r.status == 0 {
+                if self.listener_watch != want {
+                    // (an edge binding reports what is up when it is made, once: that report is no arrival)
+                    self.edge_skip = want == Watch::Edge && skip;
+                }
+                self.listener_watch = want;
+                self.listener_armed = true;
             }
         }
         Ok(())
     }
+}
+
+/// How the listener's bit is bound on the port.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Watch {
+    None,
+    Level,
+    Edge,
 }
 
 #[no_mangle]
@@ -523,6 +544,8 @@ pub fn app_main() -> i32 {
         finished: 0,
         pause: AcceptPause::new(),
         listener_armed: false,
+        listener_watch: Watch::None,
+        edge_skip: false,
     };
     // (connections that came before the binding existed are taken first)
     if let Err(code) = srv.accept_all(&listener, sys::clock_get()) {
@@ -543,6 +566,14 @@ pub fn app_main() -> i32 {
         for pk in &packets[..n.min(packets.len())] {
             if pk.key == KEY_LISTENER {
                 srv.listener_armed = false;
+                if srv.listener_watch == Watch::Edge {
+                    if srv.edge_skip {
+                        // (the report of the binding itself: arm again, which does not report the level)
+                        srv.edge_skip = false;
+                    } else {
+                        srv.pause.arrival();
+                    }
+                }
                 listener_fired = true;
                 continue;
             }

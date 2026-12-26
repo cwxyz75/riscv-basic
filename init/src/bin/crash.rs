@@ -1031,6 +1031,7 @@ pub fn app_main() -> i32 {
         // 'H' take the end that comes with the message; 'W' n: write 4*n KiB into the kept end (reply: bytes written, the last
         // status, the end's signals); 'R' drain the kept end (reply: bytes read); 'X' exit.
         70 => return socket_hand(),
+        174 => return accepter(),
         40 => return unmap_while_siblings_touch(),
         102 => return decommit_while_siblings_touch(),
         103 => return protect_while_siblings_write(),
@@ -3902,4 +3903,62 @@ fn big_stack_threads() -> i32 {
         }
     }
     0
+}
+
+/// SKT2: a process that takes connections from a listener another process opened (behaviour 174). Commands on the bootstrap channel: `'L'` with a handle (a
+/// duplicate of the listener's channel) and the port in bytes 1 and 2 makes the holder; `'R'` accepts until `idle` milliseconds (bytes 1 and 2) pass with
+/// nothing to accept, reading the four-byte number each client wrote, and answers with the count, the `Accept` calls made, and the sum of the numbers.
+fn accepter() -> i32 {
+    use rt::abi::signals as sig;
+    let reply = |tag: u8, a: u32, b: i32, c: u32| {
+        let mut m = [0u8; 13];
+        m[0] = tag;
+        m[1..5].copy_from_slice(&a.to_le_bytes());
+        m[5..9].copy_from_slice(&b.to_le_bytes());
+        m[9..13].copy_from_slice(&c.to_le_bytes());
+        rt::sys::channel_write(rt::BOOTSTRAP, m.as_ptr(), m.len(), core::ptr::null(), 0);
+    };
+    let mut listener: Option<rt::net::Listener> = None;
+    loop {
+        let w = rt::sys::object_wait(rt::BOOTSTRAP, sig::READABLE | sig::PEER_CLOSED, u64::MAX);
+        let mut m = [0u8; 8];
+        let mut h = [0u64; 1];
+        let r = rt::sys::channel_read(rt::BOOTSTRAP, m.as_mut_ptr(), 8, h.as_mut_ptr(), 1);
+        if r.status != 0 {
+            if w.a1 as u32 & sig::PEER_CLOSED != 0 {
+                return 0;
+            }
+            continue;
+        }
+        match m[0] {
+            b'L' if r.a2 == 1 => {
+                let port = u16::from_le_bytes([m[1], m[2]]);
+                listener = Some(rt::net::Listener::from_channel(h[0], port, (0, 0)));
+                reply(b'L', 0, 0, 0);
+            }
+            b'R' => {
+                let idle = u64::from(u16::from_le_bytes([m[1], m[2]]));
+                let (mut count, mut sum) = (0u32, 0u32);
+                if let Some(l) = &listener {
+                    while let Ok(s) = l.accept(rt::sys::clock_get() + idle) {
+                        let mut id = [0u8; 4];
+                        let mut got = 0;
+                        while got < 4 {
+                            match s.read(&mut id[got..], rt::sys::clock_get() + 10_000) {
+                                Ok(n) if n > 0 => got += n,
+                                _ => break,
+                            }
+                        }
+                        if got == 4 {
+                            count += 1;
+                            sum = sum.wrapping_add(u32::from_le_bytes(id));
+                        }
+                    }
+                }
+                let calls = listener.as_ref().map_or(0, |l| l.accept_calls());
+                reply(b'R', count, calls as i32, sum);
+            }
+            _ => reply(m[0], 0, -1, 0),
+        }
+    }
 }

@@ -349,16 +349,20 @@ fn httpd_deadlines_are_indexed() {
 }
 
 #[test]
-fn a_refused_accept_waits_for_a_connection_of_ours_to_end_and_never_watches_the_listener() {
+fn a_refused_accept_waits_for_our_own_event_and_never_ends_the_server() {
     let mut p = AcceptPause::new();
     assert!(p.may_accept() && p.watch_listener());
-    // refused while connections run: only the first to end clears it, and the listener is not watched meanwhile (its bit is up for the connection
-    // that was refused, so it would be ready at once and the server would spin)
-    assert_eq!(p.refused(3), Verdict::Wait);
+    // refused: the listener is watched by edge while paused (its bit is up for the connection that was refused: a level watch would spin)
+    p.refused();
     assert!(!p.may_accept());
     assert!(!p.watch_listener());
+    // one of ours ends, or a new connection arrives: ask again
     p.connection_ended();
     assert!(p.may_accept() && p.watch_listener());
-    // refused with nothing running: no event can clear it
-    assert_eq!(p.refused(0), Verdict::Fail);
+    p.refused();
+    p.arrival();
+    assert!(p.may_accept() && p.watch_listener());
+    // refused with nothing running is no failure: the server waits for an arrival
+    p.refused();
+    assert!(!p.may_accept());
 }
