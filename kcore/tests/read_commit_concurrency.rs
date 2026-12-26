@@ -528,6 +528,8 @@ fn stream_reads_lose_nothing_and_keep_the_order() {
 /// claim, yield, commit (one of them fails its first copy and aborts); the writer and the other reader run between the steps. A claim takes only the bytes before its bound, from the
 /// end's own count: **no reader is ever given a byte at or after its bound** (the bytes are the stream's positions), and between them the readers are given the stream once.
 fn socket_upto_model() {
+    // (the paths the model must reach, counted over all schedules: a claim up to a position the end had read to already, which is a success of no bytes; and a peek up to a position)
+    use std::sync::atomic::Ordering::Relaxed;
     let mut reg = kcore::ipc::KOwned::new();
     let mut table = HandleTable::new(64);
     let (s, t) = ipc::socket_create(&mut reg.cx(), &mut table).unwrap();
@@ -560,6 +562,10 @@ fn socket_upto_model() {
                     let Dom { reg, table, .. } = &mut *g;
                     match ipc::socket_claim_upto(&mut reg.cx(), table, rt, 5, Some(bound)) {
                         Ok(mut c) => {
+                            if c.n() == 0 {
+                                // (the end had been read up to the bound already: nothing is held, and the commit and abort of it change nothing)
+                                UPTO_ZERO.fetch_add(1, Relaxed);
+                            }
                             let bytes: Vec<u8> =
                                 c.slices().flatten().copied().take(c.n()).collect();
                             assert!(
@@ -592,6 +598,48 @@ fn socket_upto_model() {
             })
         })
         .collect();
+    // a peeker: a peek up to a counted position leaves the bytes queued and shows none at or after the position, whoever reads or writes meanwhile
+    let peeker = {
+        let d = d.clone();
+        thread::spawn(move || {
+            for _ in 0..8 {
+                let bound = {
+                    let g = d.lock().unwrap();
+                    let id = g.table.get(rt).unwrap().obj;
+                    ipc::socket_info(&g.reg.reg, id).unwrap().written
+                };
+                thread::yield_now();
+                let mut g = d.lock().unwrap();
+                let Dom { reg, table, .. } = &mut *g;
+                let mut seen: Vec<u8> = Vec::new();
+                let mut buf = [0u8; 7];
+                match ipc::socket_peek_copy_upto(
+                    &mut reg.cx(),
+                    table,
+                    rt,
+                    (7, Some(bound)),
+                    &mut buf,
+                    &mut |b: &[u8]| {
+                        seen.extend_from_slice(b);
+                        Ok(())
+                    },
+                ) {
+                    Ok(n) => {
+                        assert_eq!(n, seen.len());
+                        PEEKED.fetch_add(1, Relaxed);
+                        assert!(
+                            seen.iter().all(|&b| u64::from(b) < bound),
+                            "a peek up to a position shows no byte at or after it ({seen:?} up to {bound})"
+                        );
+                    }
+                    Err(Status::ShouldWait) => {}
+                    Err(e) => panic!("unexpected {e:?}"),
+                }
+                drop(g);
+                thread::yield_now();
+            }
+        })
+    };
     let writer = {
         let d = d.clone();
         let rest = data[12..].to_vec();
@@ -608,6 +656,7 @@ fn socket_upto_model() {
     for r in readers {
         r.join().unwrap();
     }
+    peeker.join().unwrap();
     writer.join().unwrap();
     let mut g = d.lock().unwrap();
     let Dom {
@@ -632,7 +681,20 @@ fn socket_upto_model() {
 fn reads_up_to_a_position_stop_there() {
     shuttle::check_random(socket_upto_model, 20000);
     shuttle::check_pct(socket_upto_model, 5000, 3);
+    // (not vacuous: the schedules did reach a claim that took no byte because the end had read to its bound, and peeks up to a position)
+    use std::sync::atomic::Ordering::Relaxed;
+    assert!(
+        UPTO_ZERO.load(Relaxed) > 0,
+        "no schedule reached the 0-byte success"
+    );
+    assert!(
+        PEEKED.load(Relaxed) > 0,
+        "no schedule reached a peek up to a position"
+    );
 }
+
+static UPTO_ZERO: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PEEKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[test]
 #[should_panic(expected = "every message delivered once")]
