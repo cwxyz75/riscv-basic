@@ -409,3 +409,47 @@ fn swept_cycles_and_handles_in_flight_are_credited() {
     w.jobs.release(j);
     assert!(!w.jobs.exists(j));
 }
+
+/// D33: a read of a prefix gives the receiving job back exactly what left the queue: after it the job is charged the cost of the rest (a message of what is left, with no handle),
+/// and the read of the rest brings it to nothing. Negative control `fault-prefix-keeps-charge` (the commit leaves the charge as it was) fails the first equality.
+#[test]
+fn a_read_of_a_prefix_credits_the_job_what_left_the_queue() {
+    use kcore::job::JobsAt;
+    let mut w = world();
+    let j = w
+        .jobs
+        .create(JobId::ROOT, limits(UNLIMITED, UNLIMITED))
+        .unwrap();
+    let (a, b) = w.channel(j).unwrap();
+    w.send(a, 20000).unwrap();
+    assert_eq!(
+        w.used(j, Resource::IpcBytes),
+        ipc::message_cost(20000, 0) as u64,
+        "the queued message is charged"
+    );
+    let ((_, _, token), _) = ipc::channel_peek_part(&mut w.reg.cx(), &w.table, b, 0).unwrap();
+    let held = ipc::channel_take_part(&mut w.reg.cx(), &w.table, b, None, (12000, 0), Some(token))
+        .unwrap();
+    let jobs: &mut dyn JobsAt = &mut w.jobs;
+    let got = ipc::channel_finish_with(
+        &mut w.reg.cx(),
+        &mut w.table,
+        held,
+        jobs,
+        |_, _| Ok(()),
+        ipc::as_ledger,
+    )
+    .unwrap();
+    assert_eq!(got.data.len(), 12000);
+    assert_eq!(
+        w.used(j, Resource::IpcBytes),
+        ipc::message_cost(8000, 0) as u64,
+        "after a prefix the job is charged for the rest alone"
+    );
+    ipc::channel_read_in(&mut w.reg.cx(), &mut w.table, b, 65536, 0, &mut w.jobs).unwrap();
+    assert_eq!(
+        w.used(j, Resource::IpcBytes),
+        0,
+        "the rest read: nothing is charged"
+    );
+}

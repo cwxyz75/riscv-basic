@@ -212,6 +212,11 @@ fn prefix_reader(
             let Dom { reg, table, .. } = &mut *g;
             match ipc::channel_peek_part(&mut reg.cx(), table, y, 0) {
                 Ok(((_, _, t), _)) => t,
+                // (D34: another reader of prefixes holds a message of the end: this one does not look past it. It waits for PREFIX_FREE, which the model's yield stands for)
+                Err(Status::BadState) => {
+                    thread::yield_now();
+                    continue;
+                }
                 Err(_) => return,
             }
         };
@@ -345,6 +350,13 @@ fn prefix_model(msgs: u8) {
         }
         delivered.push(r.data);
     }
+    // D34: the parts reach the readers in the order of the stream: the messages' ids never fall from one part to the next (a reader that looked past a message another held would
+    // have delivered a later message's part first)
+    let ids: Vec<u8> = delivered.iter().map(|c| c[0] >> 4).collect();
+    assert!(
+        ids.windows(2).all(|w| w[0] <= w[1]),
+        "the parts are delivered in the stream's order (no reader looks past a message a read of a prefix holds): {ids:?}"
+    );
     for id in 0..msgs {
         let bytes: Vec<u8> = delivered
             .iter()

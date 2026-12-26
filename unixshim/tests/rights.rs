@@ -60,6 +60,10 @@ struct Kernel {
     side: VecDeque<SideMsg>,
     side_cap: usize,
     next_serial: u64,
+    /// The serial of the message a read of a prefix holds, between its take and its commit (D34: the kernel's `part_busy`).
+    held: Option<u64>,
+    /// What the readers were given, in the order the kernel gave it (a socket read, a commit of a part): the stream, as the kernel delivered it.
+    log: Vec<u8>,
 }
 
 /// A message in the side channel's queue: what is left of its bytes (the header too, until a read took a part), its rights until a read took them, and what was delivered.
@@ -111,6 +115,14 @@ struct Shared {
     quiet: Cell<bool>,
     /// The next `put` fails with `EFAULT` (a bad buffer).
     fail_put: Cell<bool>,
+    /// The mutation of D34: the kernel does not say "busy", and a reader looks past the message another holds (as it did before the fix).
+    ignore_busy: Cell<bool>,
+    /// How many times a reader found the end busy (the window of D34 was met).
+    busy_seen: Cell<usize>,
+    /// The order check (D34): the other reader runs only where the receive reads no socket bytes in the same pass (the peek of a due message's bytes and its consume), not between a
+    /// pass's counts and its read of the socket. A reader that counted, and reads the socket after the other has read, reads past what it counted: that is the window **between a reader's
+    /// counts and its read** (the socket read has no absolute bound), a limit of its own, which a check of the stream's order would meet first.
+    ordered: Cell<bool>,
 }
 
 struct SendW<'a>(&'a Shared);
@@ -208,8 +220,13 @@ impl Shared {
         }
     }
 
-    /// The other actors run: the sender, and the other reader's whole call.
+    /// The other actors run: the sender, and the other reader's whole call (not in `ordered` mode: see there).
     fn chaos(&self, who: usize) {
+        self.chaos_at(who, !self.ordered.get());
+    }
+
+    /// `chaos`, with the other reader's call allowed or not.
+    fn chaos_at(&self, who: usize, nested: bool) {
         if self.quiet.get() {
             return;
         }
@@ -223,7 +240,7 @@ impl Shared {
                     self.sender_step();
                 }
             }
-            3 if self.two && self.depth.get() == 0 => {
+            3 if nested && self.two && self.depth.get() == 0 => {
                 self.depth.set(1);
                 self.read_once(1 - who);
                 self.depth.set(0);
@@ -285,7 +302,7 @@ impl Shared {
                 Some(true)
             }
             Got::Eof => Some(false),
-            Got::Block => None,
+            Got::Block | Got::BlockSide => None,
         }
     }
 }
@@ -313,23 +330,37 @@ impl RecvWire for RecvW<'_> {
     fn front(&mut self) -> Result<Front, i32> {
         self.sh.chaos(self.who);
         let k = self.sh.k.borrow();
-        Ok(k.side.front().map_or(Front::None, |m| {
-            classify(
-                &m.data[..m.data.len().min(SIDE_HEADER)],
-                m.data.len(),
-                usize::from(m.rights.is_some()),
-                m.delivered > 0,
-                m.token(),
-            )
-        }))
+        if k.held.is_some() && !self.sh.ignore_busy.get() {
+            self.sh.busy_seen.set(self.sh.busy_seen.get() + 1);
+            return Ok(Front::Busy);
+        }
+        Ok(k.side
+            .iter()
+            .find(|m| Some(m.serial) != k.held)
+            .map_or(Front::None, |m| {
+                classify(
+                    &m.data[..m.data.len().min(SIDE_HEADER)],
+                    m.data.len(),
+                    usize::from(m.rights.is_some()),
+                    m.delivered > 0,
+                    m.token(),
+                )
+            }))
     }
     fn front_bytes(&mut self, token: u64, skip: usize, max: usize) -> Result<Option<Vec<u8>>, i32> {
-        self.sh.chaos(self.who);
+        self.sh.chaos_at(self.who, true);
         let k = self.sh.k.borrow();
-        Ok(k.side.front().filter(|m| m.token() == token).map(|m| {
-            let end = m.data.len().min(skip + max);
-            m.data[skip.min(end)..end].to_vec()
-        }))
+        if k.held.is_some() && !self.sh.ignore_busy.get() {
+            return Ok(None);
+        }
+        Ok(k.side
+            .iter()
+            .find(|m| Some(m.serial) != k.held)
+            .filter(|m| m.token() == token)
+            .map(|m| {
+                let end = m.data.len().min(skip + max);
+                m.data[skip.min(end)..end].to_vec()
+            }))
     }
     fn consume(
         &mut self,
@@ -337,34 +368,70 @@ impl RecvWire for RecvW<'_> {
         upto: usize,
         rights: bool,
     ) -> Result<Option<Option<Rt>>, i32> {
-        self.sh.chaos(self.who);
+        self.sh.chaos_at(self.who, true);
+        let serial = {
+            let mut k = self.sh.k.borrow_mut();
+            if k.held.is_some() && !self.sh.ignore_busy.get() {
+                return Ok(None);
+            }
+            let held = k.held;
+            let Some(m) = k.side.iter().find(|m| Some(m.serial) != held) else {
+                return Ok(None);
+            };
+            if m.token() != token {
+                return Ok(None);
+            }
+            let serial = m.serial;
+            // (the take: the message is held, and the end is busy, until the commit)
+            k.held = Some(serial);
+            serial
+        };
+        // (between the take and the commit the kernel copies to the caller: the other reader's whole call may run here, and finds the end busy)
+        self.sh.chaos_at(self.who, true);
         let mut k = self.sh.k.borrow_mut();
-        if k.side.front().is_none_or(|m| m.token() != token) {
-            return Ok(None);
-        }
-        let m = k.side.front_mut().expect("front");
+        let at = k
+            .side
+            .iter()
+            .position(|m| m.serial == serial)
+            .expect("a held message stays");
+        let m = &mut k.side[at];
         assert_eq!(
             m.rights.is_some(),
             rights,
             "rights ride with the first part only"
         );
         let r = m.rights.take();
-        if upto >= m.data.len() {
-            k.side.pop_front();
+        let skip = if m.delivered == 0 { SIDE_HEADER } else { 0 };
+        let whole = upto >= m.data.len();
+        let end = upto.min(m.data.len());
+        let part: Vec<u8> = m.data[skip.min(end)..end].to_vec();
+        if whole {
+            k.side.remove(at);
         } else {
+            let m = &mut k.side[at];
             assert!(upto >= 1);
             m.data.drain(..upto);
             m.delivered += upto;
         }
+        k.held = None;
+        k.log.extend_from_slice(&part);
         Ok(Some(r))
     }
     fn discard(&mut self, token: u64, size: usize, handles: usize) -> Result<bool, i32> {
-        self.sh.chaos(self.who);
+        self.sh.chaos_at(self.who, true);
         let mut k = self.sh.k.borrow_mut();
-        if k.side.front().is_none_or(|m| m.token() != token) {
+        if k.held.is_some() && !self.sh.ignore_busy.get() {
             return Ok(false);
         }
-        let m = k.side.pop_front().expect("front");
+        let held = k.held;
+        let Some(at) = k
+            .side
+            .iter()
+            .position(|m| Some(m.serial) != held && m.token() == token)
+        else {
+            return Ok(false);
+        };
+        let m = k.side.remove(at).expect("it was found");
         assert_eq!(m.data.len(), size);
         assert_eq!(usize::from(m.rights.is_some()), handles);
         drop(m);
@@ -402,6 +469,7 @@ impl RecvWire for RecvW<'_> {
         } else {
             let v: Vec<u8> = k.queue.drain(..n).collect();
             k.read += n as u64;
+            k.log.extend_from_slice(&v);
             self.out.extend_from_slice(&v);
         }
         Ok(n)
@@ -419,6 +487,8 @@ fn world(seed: u64, two: bool, side_cap: usize, max_ops: usize, apart: bool) -> 
             side: VecDeque::new(),
             side_cap,
             next_serial: 0,
+            held: None,
+            log: Vec::new(),
         }),
         s: RefCell::new(Sender {
             apart,
@@ -435,6 +505,9 @@ fn world(seed: u64, two: bool, side_cap: usize, max_ops: usize, apart: bool) -> 
         max_ops,
         quiet: Cell::new(false),
         fail_put: Cell::new(false),
+        ignore_busy: Cell::new(false),
+        busy_seen: Cell::new(0),
+        ordered: Cell::new(false),
     }
 }
 
@@ -487,6 +560,11 @@ fn check_single_with(seed: u64, side_cap: usize, apart: bool) {
         .flat_map(|(c, _)| c.iter().copied())
         .collect();
     assert_eq!(got, s.expect, "seed {seed}: the stream");
+    assert_eq!(
+        sh.k.borrow().log,
+        s.expect,
+        "seed {seed}: the stream as the kernel gave it"
+    );
     // each set arrives once, in the call that gives its first byte, at its place
     let mut at = 0usize;
     let mut seen: Vec<u32> = Vec::new();
@@ -542,12 +620,28 @@ fn a_sender_that_writes_the_rights_apart_from_their_bytes_is_caught() {
     assert!(caught.is_err(), "the check did not notice");
 }
 
-#[test]
-fn two_readers_split_the_stream_and_every_set_arrives_once() {
-    for seed in 1..=3000 {
+/// Two readers over `seeds`: what they were given between them is the stream (every byte once), every set arrives once, and **in the order the kernel delivered**, the stream is exactly
+/// what the sender wrote (D34: a reader that looks past a message another holds between its take and its commit would return the bytes that follow it first). Returns how many times a
+/// reader found the end busy.
+fn check_two(seeds: std::ops::RangeInclusive<u64>, ordered: bool, ignore_busy: bool) -> usize {
+    let mut busy = 0;
+    for seed in seeds {
         let sh = world(seed, true, 3, 120, false);
+        sh.ignore_busy.set(ignore_busy);
+        sh.ordered.set(ordered);
         run(&sh);
+        busy += sh.busy_seen.get();
         let s = sh.s.borrow();
+        if ordered {
+            let k = sh.k.borrow();
+            let at = k.log.iter().zip(s.expect.iter()).position(|(a, b)| a != b);
+            assert!(
+                k.log == s.expect,
+                "seed {seed}: the readers were given the stream in its order (log {} bytes, expect {}, first difference at {at:?})",
+                k.log.len(),
+                s.expect.len()
+            );
+        }
         let mut got: Vec<u8> = Vec::new();
         let mut seen: Vec<u32> = Vec::new();
         for r in &sh.readers {
@@ -576,6 +670,32 @@ fn two_readers_split_the_stream_and_every_set_arrives_once() {
         drop(s);
         assert_eq!(sh.live.get(), 0, "seed {seed}: no rights left");
     }
+    busy
+}
+
+#[test]
+fn two_readers_split_the_stream_and_every_set_arrives_once() {
+    check_two(1..=3000, false, false);
+}
+
+/// D34: with the other reader running where a pass reads no socket bytes (the peek and the consume of a due message), the readers are given the stream in its order, and the end was
+/// busy often enough for that to mean something.
+#[test]
+fn two_readers_are_given_the_stream_in_its_order() {
+    let busy = check_two(1..=3000, true, false);
+    assert!(
+        busy > 100,
+        "the window between a take and its commit was met ({busy})"
+    );
+}
+
+/// The mutation check of D34: readers that look past the message another holds (the kernel not saying busy) are caught by the order of the stream.
+#[test]
+fn a_reader_that_looks_past_a_held_message_is_caught() {
+    let caught = std::panic::catch_unwind(|| {
+        check_two(1..=3000, true, true);
+    });
+    assert!(caught.is_err(), "the check did not notice");
 }
 
 #[test]

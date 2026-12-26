@@ -1340,6 +1340,10 @@ pub mod signals {
     /// PRIVATE child or read request made from a File of the VMO is alive, and so up from the claim (`pager_create_vmo`, which claims at creation, or `vmo_create_maker`, STR15)
     /// until `file_create` makes the first File. Signal bits are per object kind: this one is a VMO object's.
     pub const NO_HOLDERS: u32 = 1 << 13;
+    /// A channel end's, **once a read of a prefix has held a message of it** (before, the word is as it always was): no read of a **prefix** (`channel_read` with PARTIAL, D33/D34) is between its take and its commit on this end (level: up always but while such a read holds a
+    /// message of this end, from its take to its commit or abort, which is one call and never waits for the reader). A read of a prefix, or a peek with PARTIAL, made while one is in progress
+    /// is BAD_STATE, and the caller waits for this bit, which is up at once when none is. Signal bits are per object kind: this one is a channel end's.
+    pub const PREFIX_FREE: u32 = 1 << 14;
     /// User signals: bits 24 to 31, changed only by `object_signal` (an object's own) and `object_signal_peer` (the other end's of a channel or socket).
     pub const USER_MASK: u32 = 0xff00_0000;
     /// Every signal a wait or a port binding may name.
@@ -1357,6 +1361,7 @@ pub mod signals {
         | PRESSURE_CRITICAL
         | SIGNALED
         | NO_HOLDERS
+        | PREFIX_FREE
         | USER_MASK;
 }
 

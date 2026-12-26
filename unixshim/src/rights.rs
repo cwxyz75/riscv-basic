@@ -227,6 +227,9 @@ pub trait RecvWire {
 pub enum Front {
     /// Nothing is queued (or nothing a read could take).
     None,
+    /// Another reader's read of a prefix holds a message of the side channel, between its take and its commit (one call of the kernel's, which never waits for anything): this
+    /// reader does not look past it (the bytes of the stream that follow the message must not be returned before the rest of it), so the call waits for the end's PREFIX_FREE.
+    Busy,
     /// What is left of a side message a read took the first part of: bytes only, and **due** (it was when its first part was taken).
     Cont { token: u64 },
     /// A side message no read has touched, well formed (the version, the length the header says, exactly one handle): its offset.
@@ -282,6 +285,9 @@ pub enum Got<R> {
     Eof,
     /// Nothing can be given now: the caller waits for the socket's READABLE (or its end) or the side channel's READABLE.
     Block,
+    /// Another reader holds a message of the side channel (see [`Front::Busy`]): the caller waits for the side channel's PREFIX_FREE, which is up when no read of a prefix holds one, and
+    /// calls again. Not for the socket's signals: its bytes may be there, and must not be read yet.
+    BlockSide,
 }
 
 /// The most times one call looks again from the start because another reader got there first (each is another reader's progress; the bound only keeps a bug from spinning).
@@ -310,6 +316,7 @@ pub fn recv<W: RecvWire>(w: &mut W, peek: bool) -> Result<Got<W::R>, i32> {
         let c = w.counts()?;
         // 2. the front
         let (token, offset, size, fresh) = match w.front()? {
+            Front::Busy => return Ok(Got::BlockSide),
             Front::None => {
                 // no message: the socket, up to what was written when its counts were read
                 let limit = c.written.saturating_sub(c.read);
