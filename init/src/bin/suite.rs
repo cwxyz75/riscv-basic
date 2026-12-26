@@ -33006,7 +33006,7 @@ extern "C" fn count_waiter(arg: usize) -> ! {
     let seen = if r.status == 0 && r.a1 as u32 & sig::READABLE != 0 {
         1
     } else {
-        2 + r.status as u32
+        0x8000_0000 | (r.status as u32 & 0xffff)
     };
     CW_SEEN[i].store(seen, Ordering::SeqCst);
     sys::thread_exit(0)

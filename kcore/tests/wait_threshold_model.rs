@@ -506,6 +506,7 @@ fn a_count_above_what_the_queue_holds_is_met_when_the_writer_is_stuck() {
         .obs_register(1, obj, ObsKind::Count(READABLE, 1 << 20), v)
         .unwrap());
     let mut sent = 0usize;
+    let mut woken = false;
     loop {
         match w.write(0, 1000) {
             Ok(n) => sent += n,
@@ -517,6 +518,7 @@ fn a_count_above_what_the_queue_holds_is_met_when_the_writer_is_stuck() {
         let woke = note.threads.iter().count();
         w.reg.cx().recycle_notify(note);
         if woke > 0 {
+            woken = true;
             // woken by the write that left the writer stuck, never before
             assert_eq!(w.write(0, 1000), Err(Status::ShouldWait), "{sent} queued");
             break;
@@ -528,6 +530,10 @@ fn a_count_above_what_the_queue_holds_is_met_when_the_writer_is_stuck() {
             "{sent} queued: a count of 1 MiB is not met"
         );
     }
+    assert!(
+        woken,
+        "the write that left the writer stuck woke the waiter of 1 MiB"
+    );
     assert!(w.word(1) & READABLE != 0);
     assert_eq!(
         ipc::port_poll_many(&mut w.reg.cx(), &w.t, port, 4).unwrap(),
