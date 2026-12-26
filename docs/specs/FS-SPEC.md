@@ -346,3 +346,9 @@ It changes section 7.
 
 In the amendment of 2026-12-20 (F5), "So a program that writes faster than the disk meets its own job's limit, and waits there for its own pages to be written" becomes: "So a program that writes faster than the disk meets its own job's limit. Its write is refused, and
 the file library asks `fsd` to write pages back and tries again."
+
+## Amendment 2026-12-26: `unixd` is listed with the servers, as `/svc/unix` (D31, OD458) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("The other spec changes you had are approved as well", on the list of amendments that `unixd` needs). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+Section 7's list of servers gains one, beside `clockd`: **`unixd`**, on `rt::service`, published as `/svc/unix`. It keeps a record for each AF_UNIX description that two processes hold (S9-SPEC, amendment 2026-12-26 (fourth)). It has no files and no disk; `init` and the session start it as they start `clockd`. Its absence is not an error: local sockets then share their state by flags alone.

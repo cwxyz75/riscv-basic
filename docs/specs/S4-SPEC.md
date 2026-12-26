@@ -743,3 +743,12 @@ It changes item 4 of the amendment of 2026-12-20 (fourth), where "`Open` of a so
 1. **`Open` whose `b` word is `OPEN_NODE`** opens the **node itself**, to read or set its attributes (`chmod`, `chown`). A socket node is opened so, to a connection that answers `Stat`, the attribute operations and `Sync` only; anything else on it is `BAD_REQUEST`. It is refused if the flags mean data (`TRUNCATE`, `APPEND`, `DIRECTORY`) or the rights go beyond READ and WRITE. Like an open file, it keeps a node that is unlinked, and so its handle, until it is closed.
 2. **Every other `Open` of a socket node** is refused with `IS_SOCKET` (`ENXIO`) whatever its flags, as before; for a node that is not a socket the bit changes nothing.
 3. The bit's value is `proto::file::OPEN_NODE`, golden-tested. FILE-STATUS records the status's exception.
+
+## Amendment 2026-12-26 (second): a bundle's AF_UNIX record carries the description's record handle (D31, OD458) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("The other spec changes you had are approved as well", on the list of amendments that `unixd` needs). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes the descriptor bundle's record of an AF_UNIX socket (S9-SPEC 9.4, as amended on 2026-12-20, and the amendment of S4-SPEC of the same day, second).
+
+1. The **role** byte of a socket's record gains **bit 7** (`fdbundle::UNIX_RECORD`): the description has a record in `unixd` (S9-SPEC, amendment 2026-12-26 (fourth)), and the record's handle `R` is the **last** handle of the record.
+2. `fdbundle`'s `VERSION` is raised for it. A reader that does not know the bit refuses the bundle; no reader treats `R` as another handle.

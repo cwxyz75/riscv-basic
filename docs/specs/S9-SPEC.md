@@ -1713,3 +1713,15 @@ It changes item 13 of the amendment of 2026-12-20 (fourth), where `SIOCOUTQ` "an
 2. **`SIOCOUTQ` of a TCP socket** is the bytes the client's end holds that the stack has not yet taken, plus `unacked`: the bytes written and not yet acknowledged, as Linux's. A program that waits for it to reach 0 has had everything it wrote acknowledged. For a datagram socket it is the front message's size, as before.
 3. **`SIOCOUTQNSD`** is Linux's: the bytes not yet sent, so the bytes the client's end holds plus `unsent`. It is for TCP sockets only; on a datagram socket, a pipe, a `socketpair` end or an `AF_UNIX` socket it is `ENOTTY`; on a TCP listener or an unconnected TCP socket it is 0 or `EINVAL` as Linux's.
 4. **A difference from Linux that stands:** Linux counts a FIN that is not yet acknowledged in the send queue, so after `shutdown(SHUT_WR)` with the data acknowledged `SIOCOUTQ` is 1 until the FIN is. Here it is 0.
+
+## Amendment 2026-12-26 (fourth): the state of an AF_UNIX description that two processes hold is a record in `unixd` (D31, OD458) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("The other spec changes you had are approved as well", on the list of amendments that `unixd` needs). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes section 9.2, the row "no server in the data path" for AF_UNIX, and item 10 of the amendment of 2026-12-20 (fourth). The **data path** of a local socket still has no server: bytes go between the two programs. What changed is the **state** of a description (fresh, bound, listening, connected, shut down) once more than one process holds it.
+
+1. A description that is about to cross (`fork`, a descriptor bundle, `SCM_RIGHTS`) gets a **record** in the daemon `unixd`, published as `/svc/unix`. The record holds the description's state and the handles that state made, as the last holder committed them. Every holder holds the record's one handle, so the record goes with the last holder.
+2. A call that changes the state (`bind`, `listen`, `connect`, `shutdown`) takes the record's **claim**, a channel whose liveness is the lock: a holder that dies lets go, and waiting claims are answered in turn, with no timer. The call installs what the last holder committed, does its work and commits.
+3. A description that never crosses has no record. A connected stream, a bound datagram socket and a listener ask the record nothing for their data.
+4. **No `/svc/unix`, or a commit it fails:** the description is detached from its record and shared by its flags alone, as before; the call that failed stands and the other holders keep the last committed state.
+5. **Known limits:** a holder that is stopped while it holds a claim holds up the other holders' state-changing calls (no timer, CONCURRENCY); a record that holds a socket's ends closes after the last holder, so a peer's end-of-file may come late.

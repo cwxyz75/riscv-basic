@@ -642,3 +642,9 @@ It changes sections 4, 8, 9, 10, 14, 15 and 16.
     - UVI4, "A terminal's foreground job is a handle the shell gave it, and an event reaches only that job", becomes: "A terminal's foreground is a process group of its session, set through `pidd`, and a key's signal reaches only that group. The escape key cannot be turned off by a program."
     - New, **UVI9**: a signal is delivered once or stays pending; none is dropped, by a full connection or by a race with a sleep.
     - New, **UVI10**: no program can name a process outside its scope and the scopes nested inside it; a program in a new scope cannot name its starter or anything else outside.
+
+## Amendment 2026-12-26: `/svc/unix` is in the service directory (D31, OD458) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("The other spec changes you had are approved as well", on the list of amendments that `unixd` needs). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+Section 7's layout of `/svc` gains the name **`unix`**: the service that holds the state of local sockets that more than one process holds (S9-SPEC, amendment 2026-12-26 (fourth)). A program's view has it if the profile gives it, like any name (OD97). A program without the name still uses local sockets, and one that is given a socket by `fork`, `exec` or `SCM_RIGHTS` shares its state through the record the sender made; without the name it cannot make a new record, and the description is shared by its flags alone.
