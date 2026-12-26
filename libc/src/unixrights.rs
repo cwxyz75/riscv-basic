@@ -159,11 +159,13 @@ enum Read {
 
 impl RecvW<'_> {
     fn read_front(&mut self) -> Result<Read, c_int> {
+        // (read whole into a buffer of the largest message and classify what was read: a message that is too large for a side message is read by this call, so what it drops
+        // is what it read, and never what another reader's call left at the front)
         let mut buf: Vec<u8> = Vec::new();
-        buf.try_reserve_exact(SIDE_HEADER + SIDE_BYTES_MAX)
+        buf.try_reserve_exact(rt::abi::limits::MAX_MSG_BYTES)
             .map_err(|_| ENOMEM)?;
-        buf.resize(SIDE_HEADER + SIDE_BYTES_MAX, 0);
-        let mut hs = [0u64; 4];
+        buf.resize(rt::abi::limits::MAX_MSG_BYTES, 0);
+        let mut hs = [0u64; rt::abi::limits::MAX_MSG_HANDLES];
         let r = rt::sys::channel_read(
             self.side.h,
             buf.as_mut_ptr(),
@@ -190,15 +192,6 @@ impl RecvW<'_> {
                 }
             }
             Some(Status::ShouldWait | Status::PeerClosed) => Ok(Read::Empty),
-            Some(Status::BufferTooSmall) => {
-                // (larger than a side message can be: read whole and dropped, or it would stay at the front for ever)
-                let mut all = [0u64; rt::abi::limits::MAX_MSG_HANDLES];
-                if crate::unix::take_record_whole(self.side.h, &mut all) {
-                    Ok(Read::Dropped)
-                } else {
-                    Err(ENOMEM)
-                }
-            }
             _ => Err(EIO),
         }
     }
@@ -346,7 +339,7 @@ pub(crate) fn recv(
             (r, held.is_some())
         };
         done = w.done;
-        if kept && matches!(r, Ok(Got::Data { .. })) {
+        if kept && matches!(r, Ok(Got::Data { .. }) | Err(_)) {
             // (what is left of a message is readable, and no signal says so)
             side.notify();
         }

@@ -252,6 +252,8 @@ pub enum Got<R> {
 
 /// The most times one call looks again from the start because another reader got there first (each is another reader's progress; the bound only keeps a bug from spinning).
 const PASSES: usize = 64;
+/// The most junk messages one call drops (a side channel holds far fewer: the bound only keeps a bug from spinning).
+const DROPS: usize = 1 << 16;
 
 /// One receive, without waiting. See the module's description and the ticket's step list: (1) the counts, (2) a peek of the side channel, (3) a message that is due (its offset
 /// at or before `read`) is taken and its bytes and rights given, (4) otherwise the socket is read, at most up to the message's offset (or, with none, to `written` as read in
@@ -268,7 +270,11 @@ pub fn recv<W: RecvWire>(
             rights: Delivered::None,
         });
     }
-    for _ in 0..PASSES {
+    // (a message dropped as junk is a pass that was made for nothing of another reader's: it is not counted, and what a hostile sender can queue is bounded by the channel)
+    let mut passes = 0usize;
+    let mut drops = 0usize;
+    while passes < PASSES && drops < DROPS {
+        passes += 1;
         // 1. the counts
         let c = w.counts()?;
         // 2. the next message: a held one precedes the queue
@@ -285,6 +291,8 @@ pub fn recv<W: RecvWire>(
                         at: 0,
                         rights: Some(s.rights),
                     });
+                    passes -= 1;
+                    drops += 1;
                     continue;
                 }
             },
@@ -318,6 +326,8 @@ pub fn recv<W: RecvWire>(
                         });
                     }
                 }
+                passes -= 1;
+                drops += 1;
                 continue;
             }
         }
