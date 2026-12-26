@@ -553,6 +553,58 @@ fn a_streams_watched_signals_are_neither_too_many_nor_too_few() {
     assert!(pairs > 1000, "the table was walked: {pairs}");
 }
 
+/// A TCP stream that has something to report is woken for it, or told it by the look: some watched signal is up (a level binding fires at once), or the
+/// report is what is true whatever the kernel's signals are (`stream_events_always`). A connect refused before the registration was made had neither: the poll waited
+/// its whole timeout on a failed connect (the epoll test's "edge: refused" flake).
+#[test]
+fn a_stream_with_something_to_report_is_told_by_a_binding_or_the_look() {
+    use abi::signals as s;
+    use sockshim::stream_events_always;
+    let bits = [
+        CONNECTED,
+        FAILED,
+        FIN,
+        RESET,
+        s::READABLE,
+        s::WRITABLE,
+        s::PEER_CLOSED,
+        s::WRITE_CLOSED,
+    ];
+    let mut seen_refused = false;
+    for set in 0..1usize << bits.len() {
+        let now = (0..bits.len())
+            .filter(|i| set >> i & 1 != 0)
+            .fold(0, |m, i| m | bits[i]);
+        if !physical(now) {
+            continue;
+        }
+        for want in [POLLIN, POLLOUT, POLLIN | POLLOUT, POLLRDHUP] {
+            for lo in 0..4 {
+                let local = Local {
+                    shut_rd: lo & 1 != 0,
+                    shut_wr: lo & 2 != 0,
+                    ..Local::default()
+                };
+                if reported(events(Kind::Stream, now, local), want) == 0 {
+                    continue;
+                }
+                let mask = stream_signals_to_watch(want, local, now);
+                let always = reported(stream_events_always(now, local), want);
+                if now == FAILED | s::PEER_CLOSED && want == POLLOUT {
+                    seen_refused = true;
+                    assert_eq!(mask & now, 0, "the refused connect has no watch up");
+                    assert_ne!(always, 0, "a refused connect is told by the look");
+                }
+                assert!(
+                    mask & now != 0 || always != 0,
+                    "never told: want {want:#x} {local:?} signals {now:#x} (mask {mask:#x})"
+                );
+            }
+        }
+    }
+    assert!(seen_refused);
+}
+
 /// SKT4 (OD401 (2)): a `socketpair` end whose peer shut its read side is writable (a write does not wait: it fails with `EPIPE`), and the bit is one of the signals to watch.
 #[test]
 fn a_pair_end_whose_peer_shut_its_read_side_reports_pollout() {

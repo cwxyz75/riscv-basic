@@ -1100,6 +1100,7 @@ pub fn sock_recvv(
             let mut late = crate::lowat::wait_queued_first(
                 total,
                 fl.peek && fl.waitall,
+                sock.flags.gate().dontwait(fl.dontwait).may_wait(),
                 &mut |n| {
                     let (h, m) = st.read_wait();
                     crate::sig::probe_bytes(h, m, n)
@@ -1961,7 +1962,8 @@ pub fn look(sock: &SockObj, want: i16, edge: bool) -> Result<Look, c_int> {
             let signals = rt::sys::object_signals(st.socket()).a1 as u32;
             out = Look {
                 now: sockshim::events(Kind::Stream, signals, local),
-                always: sockshim::events(Kind::Stream, 0, local),
+                // (a failed or reset connection is ready whatever the kernel's bits do, and no binding says so once its bit is up: the look does)
+                always: sockshim::stream_events_always(signals, local),
                 watch: alloc::vec![Watch {
                     object: st.socket(),
                     mask: sockshim::stream_signals_to_watch(want, local, signals),

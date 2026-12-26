@@ -49,11 +49,14 @@ pub(crate) fn wait_queued(
 pub(crate) fn wait_queued_first(
     len: usize,
     all: bool,
+    may_wait: Option<bool>,
     probe: &mut dyn FnMut(u64) -> bool,
     blocking: &mut dyn FnMut() -> bool,
     wait: &mut dyn FnMut(u64) -> Result<(), c_int>,
 ) -> Result<bool, c_int> {
-    if len <= 1 {
+    // (`may_wait` is what the description's own word says for nothing: `Some(false)` for a call that may not wait (`O_NONBLOCK`, `MSG_DONTWAIT`), which then pays no probe, as a
+    // nonblocking read of any length is one system call; `None` when asking costs one (a description another process holds))
+    if len <= 1 || may_wait == Some(false) {
         return Ok(false);
     }
     // (a call that finds its count already queued pays one probe, which sleeps never and needs neither the description's flags (a system call when another process holds it) nor

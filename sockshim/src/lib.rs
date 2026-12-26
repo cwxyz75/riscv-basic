@@ -454,6 +454,13 @@ pub fn signals_to_watch(kind: Kind, want: i16, local: Local) -> u32 {
     .fold(0, |m, bit| m | bit)
 }
 
+/// What is true of a TCP stream whatever its socket's kernel signals say: its connection's own levels (`CONNECTED`, `CONNECT_FAILED`, `FIN`, `RESET`) are never cleared,
+/// so a failed connect or a reset is ready with no rise to wait for. A registration told nothing by a binding (a level whose watched signals are all down, or
+/// none: `stream_signals_to_watch` leaves out what cannot change what is reported) is still told this by its look.
+pub fn stream_events_always(signals: u32, local: Local) -> i16 {
+    events(Kind::Stream, signals & proto::net::bits::LEVELS, local)
+}
+
 /// `signals_to_watch` for a TCP stream, given the signals of its data socket now (SKT1): its answer depends on which of the stream's bits are up, so the
 /// baseline is what is up, not nothing. A kernel signal is watched when its rising changes what is reported (from the bits' state). A bit that is not up
 /// is watched when its rising changes what is reported with the socket's own signals as they are now, **or** with every one of them up (a connecting
