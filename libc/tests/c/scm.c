@@ -274,7 +274,7 @@ static void many(void) {
     /* (254 does not fit the control buffer of the helper: the call is made by hand) */
     {
         struct iovec iov = {"z", 1};
-        static char ctl[CMSG_SPACE(sizeof(int) * 254)];
+        char ctl[CMSG_SPACE(sizeof(int) * 254)]; /* (on the stack: a static is in the data of every `ctest` process, and `ctest fork bomb` pays it in each child) */
         struct msghdr m;
         memset(&m, 0, sizeof m);
         m.msg_iov = &iov;
@@ -482,7 +482,7 @@ static void os_only(void) {
     /* a full side channel: a nonblocking send with rights is EAGAIN and sends nothing, and a sender that tries again does not send them twice */
     int fl = fcntl(sv[0], F_GETFL);
     fcntl(sv[0], F_SETFL, fl | O_NONBLOCK);
-    static char big[32 * 1024];
+    char big[32 * 1024]; /* (on the stack: a static is in the data of every `ctest` process, and `ctest fork bomb` pays it in each child) */
     int sent = 0, refused = 0;
     for (int i = 0; i < 64; i++) {
         ssize_t r = send_fds(sv[0], &p[0], 1, big, sizeof big, 0);

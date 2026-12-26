@@ -65,9 +65,9 @@ fn a_write_refused_for_quota_or_memory_fails_at_once() {
         );
         assert!(!c.contains("nomem_since"), "{name} times a refusal");
     }
-    // write_all returns the refusal itself
+    // write_all returns the refusal itself (a socket write has no QUOTA refusal since SKT4: a refusal for the maker's limit is NoMemory or SHOULD_WAIT)
     let w = code(IO);
-    assert!(w.contains("Some(Status::Quota) => return Err(IoError::Quota)"));
+    assert!(!w.contains("Quota"), "a socket write has no QUOTA refusal");
     assert!(w.contains("Some(Status::NoMemory) => return Err(IoError::NoMemory)"));
 }
 
