@@ -527,11 +527,11 @@ static void rcvbuf_test(void) {
     }
     CHECK(sent > 65536 && queued > 65536 && queued <= sent, "with no reader, a receiver that asked for a large buffer holds more than 64 KiB");
 #ifndef STANDALONE
-    /* on the OS the receiver's own end is sized by the program (the reported 400,000, T409: its pages are the program's job's, not the stack's): it holds more than four times the default 64 KiB,
-     * and the figure is a ceiling, as Linux's is, not a promise: the program may count on three quarters of what it asked for and no more than all of it */
-    CHECK(queued > 262144 && queued <= got, "the receiver's end holds most of what it asked for, and no more: the figure is a ceiling");
+    /* on the OS the receiver's own end is sized by the program (the reported 400,000, T409: its pages are the program's job's, not the stack's) and holds all of it, to the page (the
+     * capacity is rounded up to 4,096): whatever sizes the stack delivers in, no page of the queue is left part empty (the kernel stages a write for the tail it finds) */
+    CHECK(queued >= got && queued < got + 4096, "the receiver's end holds what it asked for, to the page, and no more");
 #else
-    printf("ok: the receiver's end holds most of what it asked for, and no more: the figure is a ceiling\n");
+    printf("ok: the receiver's end holds what it asked for, to the page, and no more\n");
 #endif
     long total = 0;
     char buf[16384];

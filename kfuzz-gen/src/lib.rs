@@ -508,16 +508,8 @@ impl Gen {
                 c.args = [handle, self.below(4) * 4096, bytes, job, self.below(8), 0];
             }
             // (AC4: every creating call names the job it charges: a job the process holds now and then, else its own)
-            nr::CHANNEL_CREATE | nr::EVENT_CREATE => c.args = [self.job(m), 0, 0, 0, 0, 0],
-            // (T409: a socket's two ends are charged to the jobs of the first two words: the same one (0 for the second says so), or two)
-            nr::SOCKET_CREATE => {
-                let first = self.job(m);
-                let second = if self.below(2) == 0 {
-                    first
-                } else {
-                    self.job(m)
-                };
-                c.args = [first, second, 0, 0, 0, 0]
+            nr::CHANNEL_CREATE | nr::SOCKET_CREATE | nr::EVENT_CREATE => {
+                c.args = [self.job(m), 0, 0, 0, 0, 0]
             }
             // (IPF2: one port in four has a small concurrency limit, now and then 0, which is refused)
             nr::PORT_CREATE => {

@@ -78,6 +78,7 @@ fn write(
                         pages: &mut pages,
                         len,
                         reserve: false,
+                        head: &[],
                     },
                     &mut cx,
                 )
@@ -116,6 +117,7 @@ fn write(
                 pages: &mut pages,
                 len: n,
                 reserve: true,
+                head: &[],
             },
             &mut cx,
         );
@@ -130,6 +132,7 @@ fn write(
             pages: &mut pages,
             len: eff,
             reserve: false,
+            head: &[],
         },
         &mut cx,
     )
@@ -556,6 +559,7 @@ fn a_claimed_reserve_never_fails_for_the_maps_room() {
                 pages: &mut pages,
                 len: 100,
                 reserve: true,
+                head: &[],
             },
             &mut cx,
         );
