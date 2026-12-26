@@ -1285,7 +1285,7 @@ impl<E> RightsQ<E> {
     /// How many bytes a read that starts at stream position `front_pos` and would take at most `max` bytes may take, and whether it takes a record's first byte: `(n, hit)`.
     /// With the first record's first byte among the `max` (its position below `front_pos + max`) the read ends at the end of that record's span, or at `max` if that is sooner,
     /// and `hit`; otherwise it takes `max` and no record. So one read takes at most one record and never goes on past the bytes written with it. A record is never before `front_pos`
-    /// (each commit takes the record its bytes pass: [`RightsQ::take_front_if_before`]); one that is (a defect) is met at the read's first byte. `max` of 0 is `(0, false)`.
+    /// (each commit takes the record its bytes pass: [`RightsQ::take_front_if_before`]); one that is (a defect) is met at the read's first byte and ends the read at once after it. `max` of 0 is `(0, false)`.
     pub fn bound(&self, front_pos: u64, max: usize) -> (usize, bool) {
         let Some(r) = self.front() else {
             return (max, false);
@@ -1304,7 +1304,8 @@ impl<E> RightsQ<E> {
             .saturating_add(u64::from(r.span))
             .saturating_sub(front_pos);
         // (`min` with `max`, a `usize`, so the conversion cannot lose bits)
-        let n = to_end.min(max as u64) as usize;
+        // (a record behind the front, a defect, is delivered with the read's first byte: never a read of 0 bytes, which a stream reader takes for the end)
+        let n = to_end.max(1).min(max as u64) as usize;
         (n, true)
     }
 

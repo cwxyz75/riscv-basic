@@ -1143,7 +1143,7 @@ pub mod info {
         pub const WRITE: u64 = 1;
         /// The peer shut down its write side: this end reads the end of the stream once its queue is empty.
         pub const READ: u64 = 2;
-        /// The pair was made to carry rights ([`crate::socket_create_flags::RIGHTS`]; OQ1, OD464): this end holds a ring of rights records. **The kernel does not set it yet** (OQ2 does).
+        /// The pair was made to carry rights ([`crate::socket_create_flags::RIGHTS`]; OQ1, OD464): this end holds a ring of rights records. **The kernel does not set it yet** (OQ2 does). A kind bit, not a shutdown: a test for "any shutdown" masks it off (`shutdown & (WRITE | READ)`).
         pub const RIGHTS: u64 = 4;
     }
 
@@ -1565,7 +1565,7 @@ pub mod limits {
     /// [`crate::socket_create_flags::RIGHTS`] queues a record in the **peer's** ring, and past this many the write is SHOULD_WAIT and queues nothing. A count of records, each of one handle.
     pub const SOCKET_RIGHTS_MAX: usize = 64;
     /// What the ring of rights records of one socket end costs its maker in kernel bytes, charged for each end of a `RIGHTS` pair when the pair is made (OQ1, OD464): the ring's slots and
-    /// its header, with room over `kcore::sockbuf::RightsQ::cost` of the kernel's entry (the kernel holds the two together; a test pins it).
+    /// its header, with room over `kcore::sockbuf::RightsQ::cost` of the kernel's entry (OQ2 holds the two together with a test against the kernel's own entry; OQ1's test checks a stand-in of three words).
     pub const SOCKET_RIGHTS_BYTES: u64 = 4096;
     /// What one page of a socket end costs its maker in kernel bytes (IPK2): the block's 4,096 bytes and the page's share of the end's queue map. `kcore::sockbuf::PAGE_COST` is the figure the kernel charges, held equal by `kcore/tests/sockbuf_model.rs`.
     pub const SOCKET_PAGE_COST: u64 = 4364;

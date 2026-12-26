@@ -1760,7 +1760,7 @@ pub mod sys {
     }
     /// `socket_readv(socket, args, size)` (IPK3): `args` is the versioned record `abi::socket_vec::ARGS_BYTES` long (`version, iov, iov_count, flags`); `flags` may be
     /// `abi::socket_read_flags::PEEK` and `UPTO` (`socket_read_flags::upto(pos)`: the bytes before a stream position only, D35). The result is the bytes read in `a1`; **`a2` is the
-    /// rights handle** a read with `abi::socket_read_flags::RIGHTS` returns (OQ1, OD464: 0 for none), which the kernel does not write until OQ2, so a caller reads `a2` only of a
+    /// rights handle** a read with `abi::socket_read_flags::RIGHTS` returns (OQ1, OD464: 0 for none), which the kernel does not write until OQ2 (`a2` holds whatever the register held, not 0), so a caller reads `a2` only of a
     /// read that named the flag.
     pub fn socket_readv(socket: u64, args: *const u64, size: usize) -> Ret {
         syscall(
