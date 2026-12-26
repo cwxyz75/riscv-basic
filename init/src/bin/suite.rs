@@ -33129,7 +33129,8 @@ extern "C" fn count_waiter(arg: usize) -> ! {
 }
 
 /// Until the kernel has counted `n` more blocking waits than `base` (`debug_stat` 0: a thread that goes to sleep counts one, the wait it is registered in already judged): the
-/// threads are asleep, not about to be. A bound on the yields, not a wait.
+/// threads are asleep, not about to be. The counter is the kernel's whole count of blocking waits, so it is a lower bound on these threads' sleeps; the checks that follow read each
+/// thread's own flag too. A bound on the yields, not a wait.
 fn blocks_reach(base: u64, n: u64) -> bool {
     let end = sys::clock_get() + 10_000;
     while sys::debug_stat(0) < base + n {
@@ -33143,8 +33144,8 @@ fn blocks_reach(base: u64, n: u64) -> bool {
 
 /// D32: threads asleep in `object_wait_bytes` on one end with different counts, and an end whose mark no wait changes. The kernel's own count of waits that blocked proves each
 /// thread is asleep before any byte is written. Counts 3 and 8 (mark 4): a write that makes 3 wakes the first and not the second, one that makes 8 wakes the second. Then a
-/// third thread with the count 8 **capped at the mark** (4): it is woken by the bytes that reach the mark, below its count, and a change of the mark re-judges it. (The host
-/// model has the random walk; this is the machine's own sleep, wake and latched word.)
+/// third thread with the count 8 **capped at the mark** (4): it is woken by the bytes that reach the mark, below its count. (The host
+/// model has the random walk and the mark's change re-judging a capped wait; the counter is a lower bound on sleeps, so each "still asleep" check also reads its thread's flag; this is the machine's own sleep, wake and latched word.)
 fn two_threads_asleep_with_different_counts_are_woken_each_at_its_own_count() -> Outcome {
     let (a, b) = socket()?;
     let mut threads: [u64; 3] = [0; 3];
