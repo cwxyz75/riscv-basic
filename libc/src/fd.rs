@@ -3025,7 +3025,7 @@ pub(crate) fn chown_b(p: &[u8], uid: c_int, gid: c_int) -> c_int {
 pub extern "C" fn fchmod(fd: c_int, mode: u32) -> c_int {
     match lookup(fd) {
         Some(Entry::File(f)) if f.vmo != 0 => 0, // (a memfd keeps no mode of its own)
-        Some(Entry::Socket(_)) => 0,             // (nor does a socket's descriptor, as on Linux)
+        Some(Entry::Socket(_) | Entry::Unix(_)) => 0, // (nor does a socket's descriptor, as on Linux)
         Some(Entry::File(f)) => match conn(f.ch).attr_set(
             2,
             proto::file::ATTR_POSIX_MODE,
@@ -3045,7 +3045,7 @@ pub extern "C" fn fchmod(fd: c_int, mode: u32) -> c_int {
 pub extern "C" fn fchown(fd: c_int, uid: c_int, gid: c_int) -> c_int {
     match lookup(fd) {
         Some(Entry::File(f)) if f.vmo != 0 => 0,
-        Some(Entry::Socket(_)) => 0,
+        Some(Entry::Socket(_) | Entry::Unix(_)) => 0,
         Some(Entry::File(f)) => {
             let mut c = conn(f.ch);
             for (v, name) in [

@@ -1513,17 +1513,27 @@ pub fn look(u: &UnixObj, want: i16) -> Result<Look, c_int> {
             let rx = if m.rx != 0 { signals_of(m.rx) } else { 0 };
             let tx = has_tx.then(|| signals_of(m.tx));
             let mut watch = Vec::new();
-            if m.rx != 0 && rxm != 0 {
-                watch.push(Watch {
-                    object: m.rx,
-                    mask: rxm,
-                });
-            }
-            if has_tx && txm != 0 {
-                watch.push(Watch {
-                    object: m.tx,
-                    mask: txm,
-                });
+            if m.rx != 0 && m.rx == m.tx {
+                // (a pair's one handle carries both directions' signals: one binding)
+                if rxm | txm != 0 {
+                    watch.push(Watch {
+                        object: m.rx,
+                        mask: rxm | txm,
+                    });
+                }
+            } else {
+                if m.rx != 0 && rxm != 0 {
+                    watch.push(Watch {
+                        object: m.rx,
+                        mask: rxm,
+                    });
+                }
+                if has_tx && txm != 0 {
+                    watch.push(Watch {
+                        object: m.tx,
+                        mask: txm,
+                    });
+                }
             }
             // (a `shutdown(SHUT_RD)` by another process that holds the socket: its event says so)
             if !local.shut_rd {
