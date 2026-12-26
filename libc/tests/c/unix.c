@@ -35,6 +35,7 @@ static int failures;
             printf("FAIL: %s (errno %d)\n", what, errno);                                                             \
             failures++;                                                                                               \
         }                                                                                                             \
+        fflush(stdout);                                                                                               \
     } while (0)
 
 /* (a check only the OS makes: silent when it holds) */
@@ -240,7 +241,12 @@ static void streams_by_path(void) {
     CHECK(connect_path(c3, "u_a.sock") == 0 && write(c3, "3", 1) == 1 && connect_path(c4, "u_a.sock") == 0 && write(c4, "4", 1) == 1, "two waiting clients, each wrote a byte");
     int a3 = accept(srv, NULL, NULL), a4 = accept(srv, NULL, NULL);
     CHECK(read_exact(a3, b, 1) == 1 && b[0] == '3' && read_exact(a4, b, 1) == 1 && b[0] == '4', "accepted in the order they connected");
-    CHECK(accept4(srv, NULL, NULL, SOCK_NONBLOCK) == -1 && errno == EAGAIN, "a nonblocking accept with none waiting is EAGAIN");
+    {
+        int fl = fcntl(srv, F_GETFL);
+        fcntl(srv, F_SETFL, fl | O_NONBLOCK);
+        CHECK(accept(srv, NULL, NULL) == -1 && errno == EAGAIN, "a nonblocking accept with none waiting is EAGAIN");
+        fcntl(srv, F_SETFL, fl);
+    }
     close(a3);
     close(a4);
     close(c3);
