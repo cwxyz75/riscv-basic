@@ -327,7 +327,7 @@ pub struct Local {
     pub shut_wr: bool,
     /// A connection that was reset, or lost.
     pub failed: bool,
-    /// Bytes read ahead and not handed out yet (the terminal); for a listener, that no accept is posted.
+    /// Bytes read ahead and not handed out yet (the terminal).
     pub pending: bool,
 }
 
@@ -384,8 +384,8 @@ pub fn events(kind: Kind, signals: u32, local: Local) -> i16 {
             }
         }
         Kind::Listener => {
-            // (`pending`: no accept is posted, so a connection in the stack's queue sends no signal; the next `accept` posts or fails)
-            set(has(s::READABLE) || local.pending, POLLIN);
+            // (a connection waits: the stack's bit on the listener's channel, which it raises at every arrival and lowers when the queue is empty)
+            set(has(proto::net::LISTENER_WAITING), POLLIN);
             set(gone, POLLHUP);
         }
         Kind::Udp => {
@@ -430,6 +430,7 @@ pub fn signals_to_watch(kind: Kind, want: i16, local: Local) -> u32 {
         s::PEER_CLOSED,
         s::WRITE_CLOSED,
         s::TERMINATED,
+        proto::net::LISTENER_WAITING,
     ]
     .into_iter()
     .filter(|&bit| reported(events(kind, bit, local), want) != now)

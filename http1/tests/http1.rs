@@ -349,33 +349,16 @@ fn httpd_deadlines_are_indexed() {
 }
 
 #[test]
-fn a_refused_accept_waits_for_the_event_that_clears_it_and_never_ends_the_server_for_the_stacks_refusal(
-) {
+fn a_refused_accept_waits_for_a_connection_of_ours_to_end_and_never_watches_the_listener() {
     let mut p = AcceptPause::new();
-    assert!(p.may_accept());
-    // the stack's pool is full of other clients and nothing of ours runs: wait for its notice, do not end
-    assert_eq!(p.refused(Refusal::Stack, 0), Verdict::Wait);
-    assert!(!p.may_accept(), "no asking while it is refused");
-    assert!(p.watch_listener(), "the stack's notice is waited for");
-    p.listener_readable();
-    assert!(p.may_accept(), "the notice lets it ask again");
-    // refused again: the same
-    assert_eq!(p.refused(Refusal::Stack, 0), Verdict::Wait);
-    // our own handles are gone while connections run: only the first to end clears it, and the listener is not watched meanwhile
-    p.listener_readable();
-    assert_eq!(p.refused(Refusal::Local, 3), Verdict::Wait);
+    assert!(p.may_accept() && p.watch_listener());
+    // refused while connections run: only the first to end clears it, and the listener is not watched meanwhile (its bit is up for the connection
+    // that was refused, so it would be ready at once and the server would spin)
+    assert_eq!(p.refused(3), Verdict::Wait);
     assert!(!p.may_accept());
-    assert!(
-        !p.watch_listener(),
-        "watched, it would be ready at once and the server would spin"
-    );
-    p.listener_readable();
-    assert!(
-        !p.may_accept(),
-        "a message on the listener does not clear our own refusal"
-    );
+    assert!(!p.watch_listener());
     p.connection_ended();
-    assert!(p.may_accept());
-    // our own refusal with nothing running can never clear
-    assert_eq!(p.refused(Refusal::Local, 0), Verdict::Fail);
+    assert!(p.may_accept() && p.watch_listener());
+    // refused with nothing running: no event can clear it
+    assert_eq!(p.refused(0), Verdict::Fail);
 }

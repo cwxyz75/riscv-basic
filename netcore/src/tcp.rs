@@ -1,4 +1,4 @@
-//! TCP inside the core (S9-SPEC 5.9, 5.11, 5.13, 7.1): the connection table, listeners with posted accepts, TIME-WAIT
+//! TCP inside the core (S9-SPEC 5.9, 5.11, 5.13, 7.1): the connection table, listeners with their accept queues, TIME-WAIT
 //! records, orphans, the loopback queue, initial sequence numbers and ephemeral ports. Each connection is a `nettcp::Conn`;
 //! this module is what dispatches segments to it, wraps its segments in IP and gives the application side (`netd`) a small
 //! API: bytes in and out, time as an argument. It makes no kernel call and knows nothing about sockets.
@@ -125,15 +125,6 @@ pub enum ListenError {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum AcceptError {
-    NoSuchListener,
-    /// The heap has no room for the accept's rows: nothing was kept.
-    NoMemory,
-    /// An accept with this cookie is already posted.
-    Duplicate,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ResetReason {
     PeerReset,
     TimedOut,
@@ -155,13 +146,15 @@ pub enum TcpEvent {
         local: (Ip, u16),
         remote: (Ip, u16),
     },
-    /// A connection was established and no accept is posted: it waits in the listener's queue. Said once for each, so that a client that
-    /// watches the listener hears of every arrival (an edge for each connection, as Linux's wake-up on each one added to the accept queue).
+    /// A connection was established and waits in the listener's accept queue. Said once for each, so that a client that watches the listener
+    /// hears of every arrival (an edge for each connection, as Linux's wake-up on each one added to the accept queue).
     Queued { listener: ListenerId },
-    /// A posted accept became an established connection.
+    /// A connection left a listener's accept queue otherwise than by `tcp_accept` (the peer reset it while it waited): the owner looks at whether the queue
+    /// is empty now (`AcceptBit::settle`).
+    Dequeued { listener: ListenerId },
+    /// A queued connection was taken off the head of the queue (`tcp_accept`): said for an adapter that watches events, as the call's own answer says it too.
     Accepted {
         listener: ListenerId,
-        cookie: u32,
         conn: ConnId,
         local: (Ip, u16),
         remote: (Ip, u16),
@@ -174,8 +167,6 @@ pub enum TcpEvent {
     Reset { conn: ConnId, reason: ResetReason },
     /// A clean end (or TIME-WAIT began): the connection is gone from the table.
     Closed { conn: ConnId },
-    /// SYNs are being dropped because the listener's backlog is full or its owner refused the bytes (at most one a second per listener).
-    AcceptStarved { listener: ListenerId },
     /// The listener's owner admitted `bytes` for a passive connection (its half-open record at the SYN, its buffers at the handshake's last
     /// ACK): they are charged to the listener until the connection is `Released`, or until an accept takes the connection.
     Admitted {
@@ -187,6 +178,49 @@ pub enum TcpEvent {
     /// open, a TIME-WAIT conversion, a half-open one dropped): exactly once per connection, last. `admitted` is the sum of what the
     /// listener's owner admitted for it (0 for an active open). The adapter releases what it charged for it.
     Released { conn: ConnId, admitted: usize },
+}
+
+/// What the owner does to the bit that says a connection waits on a listener's channel (SKT2).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BitAction {
+    /// Raise it. Done at **every** arrival, even with the bit already up, so that a watcher that wants each edge (EPOLLET) hears each one.
+    Set,
+    /// Lower it: the queue is empty. Done **before** the answer of the call that emptied it, so that no caller wakes for a connection that was taken.
+    Clear,
+}
+
+/// The owner's record of the bit on one listener's channel: it is up exactly when the listener's accept queue is not empty. The owner feeds it the core's
+/// events and the queue's length, and does what it says; `tests/tcp.rs` holds the rule over random runs.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct AcceptBit {
+    up: bool,
+}
+
+impl AcceptBit {
+    pub fn new() -> AcceptBit {
+        AcceptBit::default()
+    }
+
+    /// Is the bit up (as far as the owner has done what this said)?
+    pub fn is_up(&self) -> bool {
+        self.up
+    }
+
+    /// A connection arrived in the queue (`TcpEvent::Queued`), or one was put back at its head: always `Set`.
+    pub fn arrival(&mut self) -> BitAction {
+        self.up = true;
+        BitAction::Set
+    }
+
+    /// The queue holds `queued` connections now (after a take, a `Dequeued`, or before an answer): `Clear` if it is empty and the bit is up.
+    pub fn settle(&mut self, queued: usize) -> Option<BitAction> {
+        if queued == 0 && self.up {
+            self.up = false;
+            Some(BitAction::Clear)
+        } else {
+            None
+        }
+    }
 }
 
 struct Entry {
@@ -261,18 +295,11 @@ struct Listener {
     backlog: usize,
     /// The buffers its connections are made with (the listener's own sizes; an accept's are adopted when it takes one).
     cfg: TcpConfig,
-    /// The posted accepts by the order they were posted (`next_seq`, which only grows): the oldest is the first row. A cancel removes a row
-    /// from both maps, each a lookup.
-    posted: BTreeMap<u64, (u32, TcpConfig)>,
-    /// The sequence number of the accept posted with a cookie.
-    posted_seq: BTreeMap<u32, u64>,
-    next_seq: u64,
     /// The established connections no accept has taken, oldest first.
     queue: BTreeMap<u64, ConnId>,
     next_qseq: u64,
     /// The connections in SYN-RECEIVED.
     half_open: BTreeSet<ConnId>,
-    last_starved: Option<Instant>,
 }
 
 /// `(local, local port, remote, remote port)`: a connection, or what remains of it.
@@ -400,6 +427,9 @@ fn is_loopback(a: Ip) -> bool {
     a[0] == 127
 }
 
+/// A connection taken from a listener's accept queue: its id, its local address and the peer's.
+pub type Taken = (ConnId, (Ip, u16), (Ip, u16));
+
 /// What the application learns about a connection.
 #[derive(Clone, Copy, Debug)]
 pub struct ConnInfo {
@@ -475,27 +505,9 @@ impl Core {
     pub fn tcp_orphan_oldest(&self) -> Option<ConnId> {
         self.tcp.orphans.first().map(|&(_, id)| id)
     }
-    pub fn tcp_posted_accepts(&self, l: ListenerId) -> usize {
-        self.tcp.listeners.get(&l).map_or(0, |l| l.posted.len())
-    }
     /// The established connections of listener `l` that no accept has taken yet.
     pub fn tcp_queued(&self, l: ListenerId) -> usize {
         self.tcp.listeners.get(&l).map_or(0, |l| l.queue.len())
-    }
-    /// Reset the connection that has waited the shortest time in listener `l`'s accept queue, if there is one (a step in the queue's map and the
-    /// reset's own): what the stack gives back when memory is gone and a post cannot be made, so that it can be made after it. Returns whether
-    /// one was reset. The connection's memory comes back with its `Released` event, as for any reset.
-    pub fn tcp_drop_newest_queued(&mut self, l: ListenerId) -> bool {
-        let Some(id) = self
-            .tcp
-            .listeners
-            .get(&l)
-            .and_then(|l| l.queue.last_key_value().map(|(_, &id)| id))
-        else {
-            return false;
-        };
-        self.tcp_abort(id);
-        true
     }
     /// The connections of listener `l` in SYN-RECEIVED.
     pub fn tcp_half_open(&self, l: ListenerId) -> usize {
@@ -659,13 +671,6 @@ impl Core {
             {
                 return Err(alloc::format!(
                     "listener {lid}: queue {queue:?}, a scan {scan:?}"
-                ));
-            }
-            let posted: BTreeSet<u32> = l.posted.values().map(|p| p.0).collect();
-            let seqs: BTreeSet<u32> = l.posted_seq.keys().copied().collect();
-            if posted != seqs || l.posted.len() != l.posted_seq.len() {
-                return Err(alloc::format!(
-                    "listener {lid}: the posted accepts' two maps"
                 ));
             }
         }
@@ -913,85 +918,43 @@ impl Core {
                 port,
                 backlog: backlog.max(1),
                 cfg,
-                posted: BTreeMap::new(),
-                posted_seq: BTreeMap::new(),
-                next_seq: 0,
                 queue: BTreeMap::new(),
                 next_qseq: 0,
                 half_open: BTreeSet::new(),
-                last_starved: None,
             },
         );
         self.tcp.listen_ports.insert(port, id);
         Ok(id)
     }
 
-    /// Post one accept: the oldest connection waiting for one takes it at once, or the next to be established does. There is no count: the
-    /// owner charges each, and a heap with no room for its rows refuses it (`NoMemory`).
-    pub fn tcp_post_accept(
-        &mut self,
-        l: ListenerId,
-        cookie: u32,
-        cfg: TcpConfig,
-    ) -> Result<(), AcceptError> {
-        use core::mem::size_of;
-        let room = self.tcp.room;
-        let lst = self
-            .tcp
+    /// The oldest connection waiting in listener `l`'s accept queue, without taking it (a step in the queue's map). `netd` looks, charges the caller, and
+    /// only then takes it with `tcp_accept`: a charge that is refused leaves the queue as it was.
+    pub fn tcp_queue_head(&self, l: ListenerId) -> Option<ConnId> {
+        self.tcp
             .listeners
-            .get_mut(&l)
-            .ok_or(AcceptError::NoSuchListener)?;
-        if lst.posted_seq.contains_key(&cookie) {
-            return Err(AcceptError::Duplicate);
-        }
-        if let Some((_, id)) = lst.queue.pop_first() {
-            self.tcp_hand_over(l, cookie, &cfg, id, true);
-            return Ok(());
-        }
-        if !trees_room(
-            room,
-            &[
-                (
-                    size_of::<u64>() + size_of::<(u32, TcpConfig)>(),
-                    lst.posted.len(),
-                ),
-                (size_of::<u32>() + size_of::<u64>(), lst.posted_seq.len()),
-            ],
-        ) {
-            return Err(AcceptError::NoMemory);
-        }
-        let seq = lst.next_seq;
-        lst.next_seq += 1;
-        lst.posted.insert(seq, (cookie, cfg));
-        lst.posted_seq.insert(cookie, seq);
-        Ok(())
+            .get(&l)?
+            .queue
+            .first_key_value()
+            .map(|(_, &id)| id)
     }
 
-    /// An established connection of listener `l` goes to the accept `cookie`: the owner is told, and the accept's limits are the
-    /// connection's (the sizes it asked for are wanted at once). `queued`: it waited in the queue, so a FIN that came meanwhile (held back
-    /// until now) is reported after the accept.
-    fn tcp_hand_over(
-        &mut self,
-        l: ListenerId,
-        cookie: u32,
-        cfg: &TcpConfig,
-        id: ConnId,
-        queued: bool,
-    ) {
-        let Some(e) = self.tcp.conns.get_mut(&id) else {
-            return;
-        };
+    /// Take the oldest connection of listener `l`'s accept queue (`None`: none waits). The connection is the owner's now, with the limits of `cfg` (the sizes
+    /// the caller asked for are wanted at once); a FIN that came while it waited (held back until now) is reported after the accept. Nothing waits for a
+    /// connection: a call that finds none is answered so.
+    pub fn tcp_accept(&mut self, l: ListenerId, cfg: &TcpConfig) -> Option<Taken> {
+        let (_, id) = self.tcp.listeners.get_mut(&l)?.queue.pop_first()?;
+        let e = self.tcp.conns.get_mut(&id)?;
         e.from = None;
         e.in_queue = false;
         e.conn.adopt(cfg);
         let tuple = e.conn.tuple;
-        let fin = queued && e.conn.peer_closed();
+        let fin = e.conn.peer_closed();
+        let (local, remote) = ((tuple.local, tuple.lport), (tuple.remote, tuple.rport));
         self.tcp.events.push(TcpEvent::Accepted {
             listener: l,
-            cookie,
             conn: id,
-            local: (tuple.local, tuple.lport),
-            remote: (tuple.remote, tuple.rport),
+            local,
+            remote,
         });
         if fin {
             self.tcp.events.push(TcpEvent::PeerFin { conn: id });
@@ -999,9 +962,10 @@ impl Core {
         self.tcp_note_want(id);
         self.tcp_arrived(id);
         self.tcp_touch(id);
+        Some((id, local, remote))
     }
 
-    /// Close a listener: its posted accepts vanish, and the connections it holds that no accept has taken (half-open and in the queue) are
+    /// Close a listener: the connections it holds that no accept has taken (half-open and in the queue) are
     /// reset, as Linux does; established ones an accept took are the owner's and stay. It reads its own connections and no other.
     pub fn tcp_close_listener(&mut self, l: ListenerId) {
         let Some(gone) = self.tcp.listeners.remove(&l) else {
@@ -1131,19 +1095,6 @@ impl Core {
         }
     }
 
-    /// Withdraw a posted accept no connection has taken yet (its owner closed it). Returns whether it was still posted. Two lookups: it reads
-    /// no connection.
-    pub fn tcp_cancel_accept(&mut self, lid: ListenerId, cookie: u32) -> bool {
-        let Some(l) = self.tcp.listeners.get_mut(&lid) else {
-            return false;
-        };
-        let Some(seq) = l.posted_seq.remove(&cookie) else {
-            return false;
-        };
-        l.posted.remove(&seq);
-        true
-    }
-
     /// Reset the connection now (the client's abort, or `SO_LINGER` zero).
     pub fn tcp_abort(&mut self, id: ConnId) {
         if let Some(e) = self.tcp.conns.get_mut(&id) {
@@ -1222,6 +1173,7 @@ impl Core {
                     l.half_open.remove(&id);
                     if e.in_queue {
                         l.queue.remove(&e.qseq);
+                        self.tcp.events.push(TcpEvent::Dequeued { listener: lid });
                     }
                 }
             }
@@ -1401,8 +1353,7 @@ impl Core {
     }
 
     /// A SYN for listener `lid`: a connection in SYN-RECEIVED with no buffers, a half-open record the listener's owner admits, if the
-    /// listener's backlog has room (Linux's request sock). Otherwise the SYN is dropped silently and counted, and the listener is told at
-    /// most once a second; the peer's retransmission asks again.
+    /// listener's backlog has room (Linux's request sock). Otherwise the SYN is dropped silently and counted; the peer's retransmission asks again.
     fn tcp_syn(
         &mut self,
         lid: ListenerId,
@@ -1420,19 +1371,9 @@ impl Core {
         let full = l.half_open.len() + l.queue.len() >= l.backlog;
         let cfg = l.cfg;
         let half_rows = (size_of::<ConnId>(), l.half_open.len());
-        let starve = |this: &mut Self| {
-            this.counters.tcp_listen_overflow += 1;
-            if let Some(l) = this.tcp.listeners.get_mut(&lid) {
-                if l.last_starved.is_none_or(|t| now.saturating_sub(t) >= SEC) {
-                    l.last_starved = Some(now);
-                    this.tcp
-                        .events
-                        .push(TcpEvent::AcceptStarved { listener: lid });
-                }
-            }
-        };
         if full {
-            return starve(self);
+            self.counters.tcp_listen_overflow += 1;
+            return;
         }
         // the heap must have room for everything the record puts in the stack's tables, before the owner is asked or anything is made
         if !self.tcp_room_for_conn() || !trees_room(self.tcp.room, &[half_rows]) {
@@ -1441,7 +1382,8 @@ impl Core {
         }
         let bytes = self.tcp.conn_bytes;
         if !adm.admit(lid, bytes, Admit::Record) {
-            return starve(self);
+            self.counters.tcp_listen_overflow += 1;
+            return;
         }
         let tuple = Tuple {
             local: dst,
@@ -1579,39 +1521,30 @@ impl Core {
                     e.established = true;
                     let (local, remote) = ((tuple.local, tuple.lport), (tuple.remote, tuple.rport));
                     match e.from {
-                        // a passive connection is established: the oldest posted accept takes it, or it waits in the queue (the
-                        // queue has a place for it: `tcp_syn` made it)
+                        // a passive connection is established: it waits in the queue (it has a place: `tcp_syn` made it)
                         Some(listener) => {
                             let Some(l) = self.tcp.listeners.get_mut(&listener) else {
                                 continue;
                             };
                             l.half_open.remove(&id);
-                            match l.posted.pop_first() {
-                                Some((_, (cookie, cfg))) => {
-                                    l.posted_seq.remove(&cookie);
-                                    self.tcp_hand_over(listener, cookie, &cfg, id, false);
-                                }
-                                None => {
-                                    // (a row of the queue may need a node, which the heap may refuse: the connection is reset then)
-                                    if tree_room(
-                                        self.tcp.room,
-                                        core::mem::size_of::<(u64, ConnId)>(),
-                                        l.queue.len(),
-                                    ) {
-                                        let q = l.next_qseq;
-                                        l.next_qseq += 1;
-                                        l.queue.insert(q, id);
-                                        e.qseq = q;
-                                        e.in_queue = true;
-                                        self.tcp.events.push(TcpEvent::Queued { listener });
-                                    } else {
-                                        self.counters.tcp_no_memory += 1;
-                                        e.conn.abort();
-                                        if !e.queued {
-                                            e.queued = true;
-                                            self.tcp.work.push(id);
-                                        }
-                                    }
+                            // (a row of the queue may need a node, which the heap may refuse: the connection is reset then)
+                            if tree_room(
+                                self.tcp.room,
+                                core::mem::size_of::<(u64, ConnId)>(),
+                                l.queue.len(),
+                            ) {
+                                let q = l.next_qseq;
+                                l.next_qseq += 1;
+                                l.queue.insert(q, id);
+                                e.qseq = q;
+                                e.in_queue = true;
+                                self.tcp.events.push(TcpEvent::Queued { listener });
+                            } else {
+                                self.counters.tcp_no_memory += 1;
+                                e.conn.abort();
+                                if !e.queued {
+                                    e.queued = true;
+                                    self.tcp.work.push(id);
                                 }
                             }
                         }
