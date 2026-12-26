@@ -1237,8 +1237,8 @@ fn read_input(cx: &mut Ctx, a: [u64; 6], vectored: bool) -> Option<(Vec<kcore::i
         return Some((Vec::new(), a[2] as usize));
     }
     let (flags, iov, total) = hot_vector(cx, a)?;
-    (flags & !abi::socket_read_flags::ALL == 0 && flags & abi::socket_read_flags::PEEK == 0)
-        .then_some((iov, total))
+    // (PEEK and AT, with the count they carry, are the full path's: a hot read has no flags)
+    (flags == 0).then_some((iov, total))
 }
 
 /// `socket_write(h, bytes, n, flags)` or `socket_writev(h, args, size)`: the bytes staged page by page with no lock, the write in one take of the pair (the caller's

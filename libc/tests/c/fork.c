@@ -293,36 +293,6 @@ static int refused(void) {
     return mark == 5 ? 0 : 2;
 }
 
-/* A fork bomb: fork until it is refused (the children wait on a pipe), say how many forks worked and why the next did not, then end every child.
- * It stops at the process limit of the job it runs in (the suite gives it one), with
- * EAGAIN, or ENOMEM if its memory runs out first: the suite reads the line. */
-static int bomb(void) {
-    int fds[2];
-    if (pipe(fds)) return 1;
-    static pid_t kids[300];
-    int n = 0, err = 0;
-    for (; n < 300; n++) {
-        errno = 0;
-        pid_t p = fork();
-        if (p == 0) { char c; read(fds[0], &c, 1); _exit(0); }
-        if (p < 0) { err = errno; break; }
-        kids[n] = p;
-    }
-    printf("forks %d errno %d\n", n, err);
-    fflush(stdout);
-    for (int i = 0; i < n; i++) kill(kids[i], SIGKILL);
-    for (int i = 0; i < n; i++) {
-        int st;
-        if (waitpid(kids[i], &st, 0) != kids[i]) return 3;
-    }
-    if (err != EAGAIN && err != ENOMEM) return 2;
-    /* with the children gone, a fork works again */
-    pid_t p = fork();
-    if (p == 0) _exit(0);
-    if (p < 0 || wait_code(p) != 0) return 4;
-    return 0;
-}
-
 /* A thread bomb (QDEF1): make threads, each waiting for the gate, until `pthread_create` is refused, say how many worked and why the next did not, then
  * open the gate and join them all. In a job that allows N threads the main thread is one of them, so N - 1 are made and the next is EAGAIN. */
 static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
@@ -742,7 +712,6 @@ int fork_test(const char *which, const char *dir) {
     if (!strcmp(which, "truncmapped")) return truncmapped(dir);
     if (!strcmp(which, "threads")) return threadbomb();
     if (!strcmp(which, "refused")) return refused();
-    if (!strcmp(which, "bomb")) return bomb();
     if (!strcmp(which, "snapshot")) return snapshot();
     if (!strcmp(which, "shared")) return shared();
     if (!strcmp(which, "offsets")) return offsets();

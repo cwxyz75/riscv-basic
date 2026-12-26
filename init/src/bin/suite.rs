@@ -36162,6 +36162,39 @@ fn the_vectored_socket_calls_answer_in_the_documented_order() -> Outcome {
         Some(S::ShouldWait),
         "nothing queued"
     );
+    // D35 (ABI 41.4): a read UP TO a stream position takes only the bytes before it, and none (with a success of 0) when the end has read that far, before the answers of an empty
+    // queue; position bits with no UPTO are an unknown flag
+    {
+        use abi::socket_read_flags::{upto, PEEK};
+        let r = sys::socket_readv(b, rec(&seg, upto(0)).as_ptr(), ARGS_BYTES);
+        ensure_eq!(
+            (st(r), r.a1),
+            (Some(S::Ok), 0),
+            "nothing queued, up to 0: read that far"
+        );
+        ensure_eq!(
+            st(sys::socket_write(a, b"abcdefgh".as_ptr(), 8)),
+            Some(S::Ok),
+            "eight bytes"
+        );
+        let r = sys::socket_readv(b, rec(&seg, upto(3) | PEEK).as_ptr(), ARGS_BYTES);
+        ensure_eq!(
+            (st(r), r.a1),
+            (Some(S::Ok), 3),
+            "a peek up to 3 (the buffer holds 8)"
+        );
+        ensure_eq!(
+            st(sys::socket_readv(b, rec(&seg, 5 << 8).as_ptr(), ARGS_BYTES)),
+            Some(S::InvalidArgs),
+            "position bits with no UPTO"
+        );
+        let r = sys::socket_readv(b, rec(&seg, upto(5)).as_ptr(), ARGS_BYTES);
+        ensure_eq!((st(r), r.a1), (Some(S::Ok), 5), "a read up to 5");
+        let r = sys::socket_readv(b, rec(&seg, upto(5)).as_ptr(), ARGS_BYTES);
+        ensure_eq!((st(r), r.a1), (Some(S::Ok), 0), "read up to 5 already");
+        let r = sys::socket_readv(b, rec(&seg, upto(100)).as_ptr(), ARGS_BYTES);
+        ensure_eq!((st(r), r.a1), (Some(S::Ok), 3), "the rest, from the count");
+    }
     sys::handle_close(ro);
     sys::handle_close(wo);
     ensure_eq!(st(sys::socket_shutdown(a)), Some(S::Ok), "shut");
@@ -68331,14 +68364,14 @@ fn via_launcher(
     Ok((code, got))
 }
 
-/// "forks N errno E" as `ctest fork bomb` prints it.
+/// "forks N errno E" as `forkbomb` prints it.
 fn bomb_line(out: &[u8]) -> Result<(u64, u64), Detail> {
     let text = core::str::from_utf8(out).map_err(|_| msg_at(line!()))?;
     let mut w = text.split_whitespace();
     let (a, n, b, e) = (w.next(), w.next(), w.next(), w.next());
     ensure!(
         a == Some("forks") && b == Some("errno"),
-        "ctest fork bomb printed {text:?}"
+        "forkbomb printed {text:?}"
     );
     let n = n
         .and_then(|x| x.parse().ok())
@@ -68371,35 +68404,41 @@ fn a_program_lowered_to_one_process_gets_eagain_from_fork() -> Outcome {
 }
 
 /// OD247, OD406, QDEF1: a fork bomb stops at the allowance the request names (three processes: the program and two children, then `EAGAIN`) and never
-/// above the job the launcher makes the program's under: with that job at 32 processes, a request for 20 gives 19 children, one for none of its own the
-/// parent's 31, and one above the parent's (the wire's 65535) the parent's too. (32, not 64: a child of `ctest` costs the machine about 3 MiB of commit, its parent's whole
-/// writable footprint, and 63 of them are most of the 207 MiB the 256 MiB boot leaves the program; the limit is what the test is about, and more children only run the machine
-/// out of memory first, as `ctest` grew: 59 forks, then `ENOMEM`.) The program's job has no limit of its own (no 256, no objects).
+/// above the job the launcher makes the program's under: with that job at 64 processes, a request for 40 gives 39 children, one for none of its own the
+/// parent's 63, and one above the parent's (the wire's 65535) the parent's too. The program's job has no limit of its own (no 256, no objects). The program is `forkbomb`,
+/// a small one of its own: a child is a snapshot of its parent and costs what the parent's writable memory is, so the test must not depend on the size of `ctest`.
 fn a_fork_bomb_stops_at_the_allowance() -> Outcome {
-    let under_32 = (32, u64::MAX, u64::MAX, u64::MAX);
-    for (request, want) in [(3, 2), (20, 19), (0, 31), (u16::MAX, 31)] {
-        let (code, out) = ctest_fork_via_launcher_in(b"bomb", request, under_32)?;
-        ensure_eq!(
-            code,
-            0,
-            "ctest fork bomb exits 0 with a request of {request}"
-        );
+    let under_64 = (64, u64::MAX, u64::MAX, u64::MAX);
+    for (request, want) in [(3, 2), (40, 39), (0, 63), (u16::MAX, 63)] {
+        let (code, out) = forkbomb_via_launcher(request, under_64)?;
+        ensure_eq!(code, 0, "forkbomb exits 0 with a request of {request}");
         ensure_eq!(
             bomb_line(&out)?,
             (want, 11),
-            "forks, then EAGAIN, for a request of {request} under 32 processes"
+            "forks, then EAGAIN, for a request of {request} under 64 processes"
         );
     }
     Ok(())
 }
 
-/// QDEF1: a program the launcher starts has the limits of the job above it and none of its own: under 32 processes a fork bomb makes 31 children, under 300
-/// threads a thread bomb makes 299 beside its main thread (and the 300th is `EAGAIN`), and under 40960 pages (160 MiB) a memory hog is refused above the
-/// 136 MiB that the launcher's job used to allow (and `rt`'s heap cap of 128 MiB before that).
+/// The program `forkbomb` started by the launcher as `ctest_fork_via_launcher_in` starts `ctest`.
+fn forkbomb_via_launcher(
+    processes: u16,
+    limits: (u64, u64, u64, u64),
+) -> Result<(i64, Vec<u8>), Detail> {
+    via_launcher(
+        b"bin/forkbomb",
+        vec![b"forkbomb".to_vec()],
+        false,
+        processes,
+        limits,
+    )
+}
+
 fn a_launched_program_inherits_its_parents_limits() -> Outcome {
-    let (code, out) = ctest_fork_via_launcher_in(b"bomb", 0, (32, u64::MAX, u64::MAX, u64::MAX))?;
-    ensure_eq!(code, 0, "ctest fork bomb exits 0 under 32 processes");
-    ensure_eq!(bomb_line(&out)?, (31, 11), "the parent's 32, inherited");
+    let (code, out) = forkbomb_via_launcher(0, (64, u64::MAX, u64::MAX, u64::MAX))?;
+    ensure_eq!(code, 0, "forkbomb exits 0 under 64 processes");
+    ensure_eq!(bomb_line(&out)?, (63, 11), "the parent's 64, inherited");
     let (code, out) =
         ctest_fork_via_launcher_in(b"threads", 0, (u64::MAX, 300, u64::MAX, u64::MAX))?;
     ensure_eq!(code, 0, "ctest fork threads exits 0 under 300 threads");

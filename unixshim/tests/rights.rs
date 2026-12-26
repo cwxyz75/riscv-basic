@@ -11,7 +11,7 @@
 //!
 //! **Mutation checks** (run by hand when the receiver is changed; the result is in the pull request): reading the side channel's front before the counts (step 2 before step 1) fails
 //! `one_reader_sees_the_stream_in_order`; the sender writing the rights apart from their bytes (a socket write, then a side message with one byte) fails `rights_arrive_with_their_bytes`;
-//! a receiver that does not forget its copy when `consume` says the message went (no `rewind`) fails `two_readers_split_the_stream_and_every_set_arrives_once`; one that takes a front
+//! a receiver that does not forget its copy when `consume` says the message went (no `rewind`) fails `two_readers_are_given_the_stream_in_its_order`; one that takes a front
 //! with no handle for a continuation fails `a_message_with_no_handle_is_junk_not_a_continuation`.
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -119,10 +119,10 @@ struct Shared {
     ignore_busy: Cell<bool>,
     /// How many times a reader found the end busy (the window of D34 was met).
     busy_seen: Cell<usize>,
-    /// The order check (D34): the other reader runs only where the receive reads no socket bytes in the same pass (the peek of a due message's bytes and its consume), not between a
-    /// pass's counts and its read of the socket. A reader that counted, and reads the socket after the other has read, reads past what it counted: that is the window **between a reader's
-    /// counts and its read** (the socket read has no absolute bound), a limit of its own, which a check of the stream's order would meet first.
-    ordered: Cell<bool>,
+    /// The mutation of D35: the socket read has no bound (as it was before the fix): a reader that counted, and reads the socket after the other has read, reads past what it counted.
+    ignore_at: Cell<bool>,
+    /// How many times the bound of a socket read shortened it (the window of D35 was met).
+    stale_seen: Cell<usize>,
 }
 
 struct SendW<'a>(&'a Shared);
@@ -220,9 +220,9 @@ impl Shared {
         }
     }
 
-    /// The other actors run: the sender, and the other reader's whole call (not in `ordered` mode: see there).
+    /// The other actors run: the sender, and the other reader's whole call.
     fn chaos(&self, who: usize) {
-        self.chaos_at(who, !self.ordered.get());
+        self.chaos_at(who, true);
     }
 
     /// `chaos`, with the other reader's call allowed or not.
@@ -452,10 +452,23 @@ impl RecvWire for RecvW<'_> {
     fn room(&self) -> usize {
         self.room - self.out.len()
     }
-    fn socket_read(&mut self, max: usize, peek: bool) -> Result<usize, i32> {
+    fn socket_read(&mut self, max: usize, peek: bool, upto: u64) -> Result<usize, i32> {
         self.sh.chaos(self.who);
         let mut k = self.sh.k.borrow_mut();
-        let n = max.min(self.room - self.out.len()).min(k.queue.len());
+        // (D35: the read is UP TO the position the receiver meant to stop at: bytes the other reader has read since the counts are not this one's, and none at or after the position are)
+        let room = max.min(self.room - self.out.len());
+        let avail = if self.sh.ignore_at.get() {
+            usize::MAX
+        } else {
+            usize::try_from(upto.saturating_sub(k.read)).unwrap_or(usize::MAX)
+        };
+        if avail < room.min(k.queue.len()) {
+            self.sh.stale_seen.set(self.sh.stale_seen.get() + 1);
+        }
+        if avail == 0 {
+            return Ok(0);
+        }
+        let n = room.min(avail).min(k.queue.len());
         if n == 0 {
             return if k.sender_closed && k.queue.is_empty() {
                 Ok(0)
@@ -507,7 +520,8 @@ fn world(seed: u64, two: bool, side_cap: usize, max_ops: usize, apart: bool) -> 
         fail_put: Cell::new(false),
         ignore_busy: Cell::new(false),
         busy_seen: Cell::new(0),
-        ordered: Cell::new(false),
+        ignore_at: Cell::new(false),
+        stale_seen: Cell::new(0),
     }
 }
 
@@ -623,16 +637,20 @@ fn a_sender_that_writes_the_rights_apart_from_their_bytes_is_caught() {
 /// Two readers over `seeds`: what they were given between them is the stream (every byte once), every set arrives once, and **in the order the kernel delivered**, the stream is exactly
 /// what the sender wrote (D34: a reader that looks past a message another holds between its take and its commit would return the bytes that follow it first). Returns how many times a
 /// reader found the end busy.
-fn check_two(seeds: std::ops::RangeInclusive<u64>, ordered: bool, ignore_busy: bool) -> usize {
-    let mut busy = 0;
+fn check_two(
+    seeds: std::ops::RangeInclusive<u64>,
+    (ignore_busy, ignore_at): (bool, bool),
+) -> (usize, usize) {
+    let (mut busy, mut stale) = (0, 0);
     for seed in seeds {
         let sh = world(seed, true, 3, 120, false);
         sh.ignore_busy.set(ignore_busy);
-        sh.ordered.set(ordered);
+        sh.ignore_at.set(ignore_at);
         run(&sh);
         busy += sh.busy_seen.get();
+        stale += sh.stale_seen.get();
         let s = sh.s.borrow();
-        if ordered {
+        {
             let k = sh.k.borrow();
             let at = k.log.iter().zip(s.expect.iter()).position(|(a, b)| a != b);
             assert!(
@@ -670,22 +688,22 @@ fn check_two(seeds: std::ops::RangeInclusive<u64>, ordered: bool, ignore_busy: b
         drop(s);
         assert_eq!(sh.live.get(), 0, "seed {seed}: no rights left");
     }
-    busy
+    (busy, stale)
 }
 
-#[test]
-fn two_readers_split_the_stream_and_every_set_arrives_once() {
-    check_two(1..=3000, false, false);
-}
-
-/// D34: with the other reader running where a pass reads no socket bytes (the peek and the consume of a due message), the readers are given the stream in its order, and the end was
-/// busy often enough for that to mean something.
+/// Two readers, the other running at every step of a call (between its counts and its read of the socket too): what they were given between them is the stream, every set arrives
+/// once, and **in the order the kernel delivered** the stream is exactly what the sender wrote. The end was busy (D34) and the socket read refused for its position (D35) often enough
+/// for that to mean something.
 #[test]
 fn two_readers_are_given_the_stream_in_its_order() {
-    let busy = check_two(1..=3000, true, false);
+    let (busy, stale) = check_two(1..=3000, (false, false));
     assert!(
         busy > 100,
         "the window between a take and its commit was met ({busy})"
+    );
+    assert!(
+        stale > 100,
+        "the window between a reader's counts and its read of the socket was met ({stale})"
     );
 }
 
@@ -693,7 +711,16 @@ fn two_readers_are_given_the_stream_in_its_order() {
 #[test]
 fn a_reader_that_looks_past_a_held_message_is_caught() {
     let caught = std::panic::catch_unwind(|| {
-        check_two(1..=3000, true, true);
+        check_two(1..=3000, (true, false));
+    });
+    assert!(caught.is_err(), "the check did not notice");
+}
+
+/// The mutation check of D35: a socket read with no bound (it reads from wherever the stream is, and as far as its length) is caught by the order.
+#[test]
+fn a_read_with_no_bound_is_caught() {
+    let caught = std::panic::catch_unwind(|| {
+        check_two(1..=3000, (false, true));
     });
     assert!(caught.is_err(), "the check did not notice");
 }

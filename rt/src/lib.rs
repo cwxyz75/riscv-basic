@@ -1753,7 +1753,7 @@ pub mod sys {
         syscall(SOCKET_READ, [socket as usize, buf as usize, max, 0, 0, 0])
     }
     /// `socket_readv(socket, args, size)` (IPK3): `args` is the versioned record `abi::socket_vec::ARGS_BYTES` long (`version, iov, iov_count, flags`); `flags` may be
-    /// `abi::socket_read_flags::PEEK`.
+    /// `abi::socket_read_flags::PEEK` and `UPTO` (`socket_read_flags::upto(pos)`: the bytes before a stream position only, D35).
     pub fn socket_readv(socket: u64, args: *const u64, size: usize) -> Ret {
         syscall(
             SOCKET_READV,

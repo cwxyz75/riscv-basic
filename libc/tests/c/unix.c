@@ -457,7 +457,7 @@ static void datagrams(void) {
     }
 #ifndef STANDALONE
     {
-        /* (on the heap, not static: a static buffer is in the data every `ctest` process owns, and a fork bomb of `ctest fork` pays it in every child) */
+        /* (on the heap, not static: a buffer this size is not a thing every `ctest` process should carry in its data) */
         enum { BIG = 70000 };
         char *big = calloc(BIG, 1);
         CHECKQ(big != NULL, "a buffer for the big datagrams");
@@ -659,7 +659,7 @@ static void two_acceptors(void) {
  * socket pair, and no server is asked for any of them). Prints nothing. */
 static int mebibyte(void) {
     enum { N = 32768 };
-    /* (on the heap, made before the first round: a static buffer is in the data every `ctest` process owns, and a fork bomb of `ctest fork` pays it in every child) */
+    /* (on the heap, made before the first round, so that nothing is made for the first time inside the window) */
     char *out = malloc(N), *in = malloc(N);
     char turn;
     if (out == NULL || in == NULL) return 9;
@@ -1001,8 +1001,8 @@ static void partly_read_in_turn(void) {
 }
 
 /* D34: two holders of one stream read it at once, a few bytes a call, while it holds side messages with descriptors: a partly read message's rest is read by whoever is next and no byte
- * is lost or doubled; a reader that finds the end busy with the other's read waits for it (it never reads the bytes that follow the message first), (the order of the stream, between and
- * within the readers, is the models' to check: no program of one process can see it, and the window of stale counts, D35, can show a reader earlier bytes after later ones). */
+ * is lost or doubled; a reader that finds the end busy with the other's read waits for it (it never reads the bytes that follow the message first), and each reader's own view of the
+ * stream only goes forward (D35: a read of the socket is bounded by the position the receiver means to stop at). (The order *between* the readers is the model's to check: no program of one process can see it.) */
 #define TWO_SETS 5
 #define TWO_PER (40 + 8)
 static int read_stream_bits(int s, unsigned char *log, int cap, int step, int *fds) {
@@ -1087,15 +1087,18 @@ static void two_readers_at_once(void) {
     CHECK(mn + kn == (int)sizeof all && myfds + kfds == TWO_SETS, "between them: every byte once and every descriptor once");
     unsigned char seen[sizeof all];
     memset(seen, 0, sizeof seen);
-    int once = 1;
+    int once = 1, forward = 1;
     for (int pass = 0; pass < 2; pass++) {
         unsigned char *l = pass ? theirs : mine;
-        int n = pass ? kn : mn;
+        int n = pass ? kn : mn, last = -1;
         for (int i = 0; i < n; i++) {
             if (seen[l[i]]++) once = 0;
+            if ((int)l[i] <= last) forward = 0;
+            last = l[i];
         }
     }
     CHECK(once, "no byte was read twice");
+    CHECK(forward, "each reader's own bytes go forward in the stream");
     close(q[0]);
 }
 
