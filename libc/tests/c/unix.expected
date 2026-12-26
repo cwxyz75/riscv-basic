@@ -135,4 +135,12 @@ ok: and the peer reads it after the fork
 ok: a receive timeout on a connected stream
 ok: is read back
 ok: and ends a read that waits with EAGAIN
+ok: a stream pair, and pipes
+ok: 24 bytes and a descriptor are sent
+ok: and three more, with none
+ok: the parent reads one byte, and gets the descriptor
+ok: the child reads nine of the rest
+ok: the parent reads the next eight, one call
+ok: the parent reads what is left of the message, and the bytes after it follow in order
+ok: the child ends well
 all ok
