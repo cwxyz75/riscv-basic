@@ -457,9 +457,13 @@ static void datagrams(void) {
     }
 #ifndef STANDALONE
     {
-        static char big[70000];
+        /* (on the heap, not static: a static buffer is in the data every `ctest` process owns, and a fork bomb of `ctest fork` pays it in every child) */
+        enum { BIG = 70000 };
+        char *big = calloc(BIG, 1);
+        CHECKQ(big != NULL, "a buffer for the big datagrams");
         CHECKQ(sendto(d2, big, 65536, 0, (struct sockaddr *)&a1, l1) == -1 && errno == EMSGSIZE, "a datagram of 64 KiB is EMSGSIZE (its header takes room)");
-        CHECKQ(sendto(d2, big, 60000, 0, (struct sockaddr *)&a1, l1) == 60000 && recv(d1, big, sizeof big, 0) == 60000, "60,000 bytes go");
+        CHECKQ(sendto(d2, big, 60000, 0, (struct sockaddr *)&a1, l1) == 60000 && recv(d1, big, BIG, 0) == 60000, "60,000 bytes go");
+        free(big);
     }
 #endif
     close(d1);
@@ -654,8 +658,11 @@ static void two_acceptors(void) {
  * (`a_unix_stream_moves_a_mebibyte_with_no_message_to_a_server` counts the machine's `channel_call` and `channel_write` entries between its two turns: the bytes go through the kernel's
  * socket pair, and no server is asked for any of them). Prints nothing. */
 static int mebibyte(void) {
-    static char out[32768], in[32768];
+    enum { N = 32768 };
+    /* (on the heap, made before the first round: a static buffer is in the data every `ctest` process owns, and a fork bomb of `ctest fork` pays it in every child) */
+    char *out = malloc(N), *in = malloc(N);
     char turn;
+    if (out == NULL || in == NULL) return 9;
     int srv = socket(AF_UNIX, SOCK_STREAM, 0), cli = socket(AF_UNIX, SOCK_STREAM, 0);
     if (srv < 0 || cli < 0) return 10;
     if (bind_path(srv, "u_mib.sock") != 0) return 11;
@@ -667,16 +674,18 @@ static int mebibyte(void) {
     if (write(cli, "w", 1) != 1 || read_exact(acc, in, 1) != 1) return 4;
     if (write(1, "r", 1) != 1 || read(0, &turn, 1) != 1) return 5;
     for (int i = 0; i < 32; i++) {
-        memset(out, 'a' + i % 26, sizeof out);
+        memset(out, 'a' + i % 26, N);
         out[i] = 'z';
-        if (write(cli, out, sizeof out) != (ssize_t)sizeof out) return 6;
-        if (read_exact(acc, in, sizeof in) != (int)sizeof in || memcmp(in, out, sizeof in) != 0) return 7;
+        if (write(cli, out, N) != (ssize_t)N) return 6;
+        if (read_exact(acc, in, N) != (int)N || memcmp(in, out, N) != 0) return 7;
     }
     if (write(1, "d", 1) != 1 || read(0, &turn, 1) != 1) return 8;
     close(acc);
     close(cli);
     close(srv);
     unlink_leaf("u_mib.sock");
+    free(out);
+    free(in);
     return 0;
 }
 
