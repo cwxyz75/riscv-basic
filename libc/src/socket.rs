@@ -12,6 +12,14 @@
 //! **A stream's state is not kept here** (SKT1): whether it is connected, failed, finished or reset is the bits of its socket, which every holder sees;
 //! the addresses, the options and the pending error are the stack's, asked with `Query`.
 //!
+//! **Across `fork`, `exec` and `posix_spawn` (SKT3)** a socket is a descriptor like any other: a connection, a listener and a datagram endpoint are handles of the stack's
+//! own objects, and the child (or the started program, by the descriptor bundle, `K_SOCKET`) holds duplicates; the stack's record of it (addresses, pending error,
+//! options) is the one both see, asked with `Query`. The flags (`O_NONBLOCK`, `shutdown(SHUT_RD)`) are the description's event, shared as for any descriptor.
+//! What a process remembers of a socket (the time-outs, a positive `SO_LINGER` time) is **copied, not shared** (Linux shares them: the one difference). An address-less
+//! `send` of a datagram socket another process holds asks the stack for the peer. A process started with a socket and no `/svc/net` view can use it and
+//! make no new one. Two processes blocked in `recvfrom` do not spin: the channel's READABLE counts only what a read can take (NR8), so no lock orders the readers.
+//! An epoll set is each process's own (OD400(7)): an edge is told to the set of every process that holds the description.
+//!
 //! **Threads (LSC4).** A blocking call holds no lock while it waits: it takes a reference to the socket's endpoint and waits on the
 //! endpoint's own objects, so that a `send`, a `recv`, an `accept` and a `poll` of one socket from several threads never wait for one
 //! another. A socket's locks (only `ctl` is ever held while another is taken: `ctl`, then one of `shared`, `rx`, `tx`, or a
@@ -24,6 +32,7 @@
 //!   which change what the socket is: held over their requests to the stack (each waits for the answer) so that two of them do not
 //!   both open an endpoint, never over the wait for a connection, and by no call that only moves data or asks for readiness.
 
+use crate::descflags::{self, NONBLOCK, SHUT_RD};
 use crate::errno;
 use crate::poll::{Look, Watchers};
 use alloc::boxed::Box;
@@ -138,18 +147,6 @@ pub(crate) fn release_for_exec() {
     }
 }
 
-/// In a `fork` child: the connection to the stack is the parent's and is forgotten (opened afresh at the first use); the sockets are gone.
-pub(crate) fn fork_child() {
-    crate::fd::forget_sockets();
-    // (dropping an endpoint closes this process's handles to it and says nothing to the stack: the parent's connections go on)
-    let net = NET.swap(core::ptr::null_mut(), Ordering::AcqRel);
-    if !net.is_null() {
-        // Closed and not freed: `fork` from a signal handler leaves the call it interrupted holding a reference.
-        // SAFETY: a published `Net` is never freed.
-        unsafe { &*net }.hang_up();
-    }
-}
-
 fn errno_of_net(e: NetError) -> c_int {
     match e {
         NetError::Stack(s) => sockshim::errno_of_status(s),
@@ -170,6 +167,19 @@ fn errno_of_net(e: NetError) -> c_int {
 /// never restarted).
 fn wait_on((object, mask): (u64, u32), deadline: u64, ms: u64) -> Result<(), c_int> {
     match crate::sig::wait_any(&[(object, mask)], deadline, ms == 0) {
+        crate::sig::Wait::Ready(_) => Ok(()),
+        crate::sig::Wait::Timeout => Err(EAGAIN),
+        crate::sig::Wait::Interrupted => Err(EINTR),
+        crate::sig::Wait::NoRoom => Err(ENOMEM),
+    }
+}
+
+/// [`wait_on`] for a receive: the wait also ends when another process that holds the socket calls `shutdown(SHUT_RD)` (the description event's bit, DSC3), as it does when this process does.
+fn wait_to_read(sock: &SockObj, own: (u64, u32), deadline: u64, ms: u64) -> Result<(), c_int> {
+    let Some(shut) = sock.flags.gate().shut_rd_binding() else {
+        return wait_on(own, deadline, ms);
+    };
+    match crate::sig::wait_any(&[own, shut], deadline, ms == 0) {
         crate::sig::Wait::Ready(_) => Ok(()),
         crate::sig::Wait::Timeout => Err(EAGAIN),
         crate::sig::Wait::Interrupted => Err(EINTR),
@@ -235,8 +245,10 @@ impl Shared {
 /// A socket's description: what the descriptors that share it point to. The last reference closes it.
 pub struct SockObj {
     stream: bool,
-    nonblock: AtomicBool,
-    shut_rd: AtomicBool,
+    /// `O_NONBLOCK` and `shutdown(SHUT_RD)`: the description's, so shared by every process that holds it (DSC3): the flags while only this process has the socket, the
+    /// description event once it has crossed to another (`fork`, a started program's bundle).
+    flags: descflags::Shared,
+    /// `shutdown(SHUT_WR)`: the stack ends the stream for every holder, so the mark here is each process's own, for `poll`.
     shut_wr: AtomicBool,
     /// Its number among the open descriptions ([`crate::poll::next_uid`]).
     uid: u64,
@@ -256,8 +268,7 @@ impl SockObj {
         };
         Arc::new(SockObj {
             stream,
-            nonblock: AtomicBool::new(nonblock),
-            shut_rd: AtomicBool::new(false),
+            flags: descflags::Shared::new(if nonblock { NONBLOCK } else { 0 }),
             shut_wr: AtomicBool::new(false),
             uid: crate::poll::next_uid(),
             ctl: Mutex::new(()),
@@ -285,7 +296,22 @@ impl SockObj {
     }
 
     fn nonblocking(&self) -> bool {
-        self.nonblock.load(Ordering::Relaxed)
+        self.flags.get(NONBLOCK)
+    }
+
+    fn shut_rd(&self) -> bool {
+        self.flags.get(SHUT_RD)
+    }
+
+    /// Make the flags the description event's, if they are not yet (a `fork` or a started program is about to give the socket to another process).
+    pub fn share(&self) -> Result<(), c_int> {
+        self.flags.share(|| self.changed())
+    }
+
+    /// Whether another process may hold this description (its flags are the event's): what a process remembers of the socket (the peer of a datagram socket) may then be stale,
+    /// and the stack's record is asked.
+    fn is_shared(&self) -> bool {
+        self.flags.event().is_some()
     }
 
     /// What the socket is now (`poll`, the names, the options).
@@ -320,11 +346,6 @@ impl SockObj {
         self.tx.lock().ep = None;
         self.changed();
     }
-
-    /// In a `fork` child: the description is given up without a word to the stack (the connection is the parent's): its close waits for nothing.
-    pub fn forget(&self) {
-        self.shared.lock().linger = Linger::Off;
-    }
 }
 
 impl Drop for SockObj {
@@ -358,6 +379,137 @@ impl Drop for SockObj {
 }
 
 pub type SockRef = Arc<SockObj>;
+
+// ---------------------------------------------------------------------------------------------------- crossing to a started program
+
+/// What a socket gives a program that is started with it (SKT3, [`crate::bundle`]): the record's body, the flag bits, and the handles of its endpoint to duplicate (the
+/// channel, and for a connection the socket). The description event of the flags is made by the caller, as for a pipe. `None`: nothing of the socket's can be given (a
+/// listener, a connection or a datagram endpoint is always something).
+pub(crate) struct Carry {
+    pub body: fdbundle::SocketBody,
+    /// The flag bits of the record (without `SHARED`).
+    pub flags: u32,
+    pub handles: [u64; 2],
+}
+
+impl SockObj {
+    /// The socket as a bundle record has it. The program started opens no new endpoint for it: what a socket with no endpoint carries is its kind and its options.
+    pub(crate) fn carry(&self) -> Carry {
+        use fdbundle::{flags as bf, SockKind};
+        let (ep, bound, snd_buf, rcv_buf, nodelay, linger, linger_secs) = {
+            let s = self.shared.lock();
+            (
+                s.ep.clone(),
+                s.bound,
+                s.snd_buf,
+                s.rcv_buf,
+                s.nodelay,
+                s.linger,
+                s.linger_secs,
+            )
+        };
+        let (kind, handles) = match ep.as_deref() {
+            None if self.stream => (SockKind::Stream, [0, 0]),
+            None => (SockKind::Datagram, [0, 0]),
+            Some(Ep::Stream(st)) => (SockKind::Connection, [st.channel(), st.socket()]),
+            Some(Ep::Listener(l)) => (SockKind::Listener, [l.channel(), 0]),
+            Some(Ep::Udp(u)) => (SockKind::Udp, [u.channel(), 0]),
+        };
+        let now = self.flags.flags();
+        let mut flags = 0;
+        for (on, bit) in [
+            (now & NONBLOCK != 0, bf::NONBLOCK),
+            (now & SHUT_RD != 0, bf::SOCK_SHUT_RD),
+            (self.shut_wr.load(Ordering::Relaxed), bf::SOCK_SHUT_WR),
+        ] {
+            if on {
+                flags |= bit;
+            }
+        }
+        Carry {
+            body: fdbundle::SocketBody {
+                kind,
+                rcv_ms: self.rx.lock().ms,
+                snd_ms: self.tx.lock().ms,
+                linger: match linger {
+                    Linger::Off => 0,
+                    Linger::Abort => 1,
+                    Linger::Wait(_) => 2,
+                },
+                linger_secs: match linger {
+                    Linger::Wait(n) => n,
+                    _ => u32::try_from(linger_secs).unwrap_or(0),
+                },
+                snd_buf,
+                rcv_buf,
+                nodelay,
+                bound,
+            },
+            flags,
+            handles,
+        }
+    }
+
+    /// The description event of the flags, once shared.
+    pub(crate) fn flags_event(&self) -> Option<u64> {
+        self.flags.event()
+    }
+
+    /// The flags of a socket that came in a bundle: the description event's, when the record had one that can be taken; else the record's own bits.
+    pub(crate) fn take_flags(&self, event: Option<u64>, others: &[u64], flags: u32) {
+        use fdbundle::flags as bf;
+        if let Some(ev) = event {
+            if self.flags.take_event(ev, others) {
+                return;
+            }
+            rt::sys::handle_close(ev);
+        }
+        self.flags.set(NONBLOCK, flags & bf::NONBLOCK != 0);
+        self.flags.set(SHUT_RD, flags & bf::SOCK_SHUT_RD != 0);
+    }
+}
+
+/// A socket made of a bundle record (SKT3): the handles are this process's now. A socket with no endpoint can make one (it needs the program's own view of `/svc/net`).
+pub(crate) fn from_bundle(k: &fdbundle::SocketBody, flags: u32, handles: &[u64]) -> SockRef {
+    use fdbundle::{flags as bf, SockKind};
+    let port = k.bound.map_or(0, |b| b.1);
+    let ep = match k.kind {
+        SockKind::Stream | SockKind::Datagram => None,
+        SockKind::Connection => Some(Arc::new(Ep::Stream(Stream::from_handles(
+            handles[0], handles[1],
+        )))),
+        SockKind::Listener => Some(Arc::new(Ep::Listener(Listener::from_channel(
+            handles[0],
+            port,
+            (k.snd_buf, k.rcv_buf),
+        )))),
+        SockKind::Udp => Some(Arc::new(Ep::Udp(Udp::from_channel(handles[0], port)))),
+    };
+    let stream = !matches!(k.kind, SockKind::Datagram | SockKind::Udp);
+    let sock = SockObj::new(stream, flags & bf::NONBLOCK != 0, ep);
+    {
+        let mut s = sock.shared.lock();
+        s.bound = k.bound;
+        s.snd_buf = k.snd_buf;
+        s.rcv_buf = k.rcv_buf;
+        s.nodelay = k.nodelay;
+        s.linger = match k.linger {
+            1 => Linger::Abort,
+            2 => Linger::Wait(k.linger_secs),
+            _ => Linger::Off,
+        };
+        s.linger_secs = if k.linger == 2 {
+            k.linger_secs as i32
+        } else {
+            0
+        };
+    }
+    sock.rx.lock().ms = k.rcv_ms;
+    sock.tx.lock().ms = k.snd_ms;
+    sock.shut_wr
+        .store(flags & bf::SOCK_SHUT_WR != 0, Ordering::Relaxed);
+    sock
+}
 
 fn deadline_of(ms: u64) -> u64 {
     if ms == 0 {
@@ -842,7 +994,7 @@ pub fn sock_recvv(
     let Some(total) = crate::sig::iov_total(iov) else {
         return failn(EINVAL);
     };
-    if sock.shut_rd.load(Ordering::Relaxed) {
+    if sock.shut_rd() {
         return 0;
     }
     let (ep, _, ms) = SockObj::half(&sock.rx);
@@ -895,8 +1047,12 @@ pub fn sock_recvv(
                                 failn(EAGAIN)
                             };
                         }
-                        if let Err(e) = wait_on(st.read_wait(), deadline, ms) {
+                        if let Err(e) = wait_to_read(sock, st.read_wait(), deadline, ms) {
                             return if done > 0 { done as isize } else { failn(e) };
+                        }
+                        // (a `shutdown(SHUT_RD)` by another holder ended the wait)
+                        if sock.shut_rd() {
+                            return done as isize;
                         }
                     }
                     Err(NetError::Sys(s)) if s == rt::abi::status::Status::InvalidArgs.code() => {
@@ -945,8 +1101,11 @@ pub fn sock_recvv(
                     if nonblock {
                         return failn(EAGAIN);
                     }
-                    if let Err(e) = wait_on(u.recv_wait_with_error(), deadline, ms) {
+                    if let Err(e) = wait_to_read(sock, u.recv_wait_with_error(), deadline, ms) {
                         return failn(e);
+                    }
+                    if sock.shut_rd() {
+                        return 0;
                     }
                 }
                 Err(e) => return failn(errno_of_net(e)),
@@ -1076,6 +1235,16 @@ pub fn sock_sendv(
             if let Err(e) = udp_take_error(u) {
                 return failn(e);
             }
+            // (the peer of a datagram socket another process may hold is the stack's record, not this process's copy: that one may have been connected elsewhere since, SKT3)
+            let peer = match to {
+                Some(_) => None,
+                None if sock.is_shared() => match u.query(false) {
+                    Ok(q) if q.remote != ([0; 4], 0) => Some(q.remote),
+                    Ok(_) => None,
+                    Err(e) => return failn(errno_of_net(e)),
+                },
+                None => peer,
+            };
             let Some((a, p)) = to.or(peer) else {
                 return failn(EDESTADDRREQ);
             };
@@ -1316,7 +1485,7 @@ pub extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
         return fail(EINVAL);
     }
     if how == 0 || how == 2 {
-        sock.shut_rd.store(true, Ordering::Relaxed);
+        sock.flags.set(SHUT_RD, true);
     }
     if how >= 1 {
         match sock.endpoint().as_deref() {
@@ -1560,8 +1729,7 @@ pub fn sock_fcntl(sock: &SockRef, cmd: c_int, arg: c_int) -> c_int {
     match cmd {
         F_GETFL => 2 | if sock.nonblocking() { O_NONBLOCK } else { 0 },
         F_SETFL => {
-            sock.nonblock
-                .store(arg & O_NONBLOCK != 0, Ordering::Relaxed);
+            sock.flags.set(NONBLOCK, arg & O_NONBLOCK != 0);
             0
         }
         1 | 2 => 0, // F_GETFD / F_SETFD
@@ -1575,7 +1743,7 @@ pub fn sock_fcntl(sock: &SockRef, cmd: c_int, arg: c_int) -> c_int {
 /// progress holds it up (LSC4).
 pub fn look(sock: &SockObj, want: i16, edge: bool) -> Result<Look, c_int> {
     let local = Local {
-        shut_rd: sock.shut_rd.load(Ordering::Relaxed),
+        shut_rd: sock.shut_rd(),
         shut_wr: sock.shut_wr.load(Ordering::Relaxed),
         ..Local::default()
     };
@@ -1621,6 +1789,12 @@ pub fn look(sock: &SockObj, want: i16, edge: bool) -> Result<Look, c_int> {
             }
         }
         None => {}
+    }
+    // (a `shutdown(SHUT_RD)` by another process that holds the socket: its event says so. Not while it is up: a level that is up ends every wait)
+    if !local.shut_rd {
+        if let Some((object, mask)) = sock.flags.gate().shut_rd_binding() {
+            out.watch.push(Watch { object, mask });
+        }
     }
     Ok(out)
 }

@@ -1,0 +1,7 @@
+ok: a connection over the loopback
+ok: a lingering close of 5 s and a receive time-out of 0.2 s on the server's end
+ok: a program started with the connection as 0, 1 and 2
+ok: the client writes a line
+ok: the program's output, its error output, its options and its stdio came over the connection
+ok: the program ended with success, having seen a socket at 0
+done

@@ -659,6 +659,42 @@ fn an_orphan_finishes_its_data_and_one_with_nobody_to_read_is_reset_after_twenty
     );
 }
 
+/// SKT3 (a defect SKT2's review found): a client that has written and closed has its FIN acknowledged before its owner's last handle goes (the stack shut the write side down at
+/// the socket's end, the peer's ACK came, and only then was the connection released). The connection is in FIN-WAIT-2 then, with nothing unacknowledged: it is an orphan
+/// that finishes, and not a connection to reset. The peer, which has not accepted it yet, still has the data and the FIN.
+#[test]
+fn a_release_after_the_fin_was_acknowledged_is_an_orphan_and_resets_nothing() {
+    let mut n = Net::clean();
+    let (a, b) = connected(&mut n);
+    assert_eq!(n.a.core.tcp_write(a, b"1234"), 4);
+    n.a.core.tcp_shutdown_write(a);
+    n.run_until("a's data and FIN were acknowledged", |n| {
+        n.a.core.tcp_info(a).map(|i| i.state) == Some(nettcp::conn::State::FinWait2)
+    });
+    n.a.core.tcp_release(a, n.now);
+    assert_eq!(
+        n.a.core.tcp_orphan_count(),
+        1,
+        "a waits for b's FIN as an orphan"
+    );
+    n.run_for(100 * MS);
+    assert!(
+        !has_event(&n.b, |e| matches!(e, TcpEvent::Reset { .. })),
+        "b was not reset"
+    );
+    assert_eq!(n.b.core.tcp_readable(b), 4, "the data is still there");
+    assert!(n.b.core.tcp_info(b).is_some(), "and so is the connection");
+    // b reads, closes, and the two end cleanly
+    let mut buf = [0u8; 8];
+    assert_eq!(n.b.core.tcp_read(b, &mut buf), 4);
+    assert_eq!(&buf[..4], b"1234");
+    n.b.core.tcp_shutdown_write(b);
+    n.run_for(100 * MS);
+    assert_eq!(n.a.core.tcp_orphan_count(), 0);
+    assert_eq!(n.a.core.counters().tcp_orphan_reset, 0);
+    n.a.core.tcp_check_indices().unwrap();
+}
+
 /// `n` connections a -> b:80, established, left alone; the ids of a's ends. b has one listener and the accepts are posted as they are needed.
 fn up_connections(n: &mut Net, count: usize) -> Vec<ConnId> {
     let l = n.b.core.tcp_listen(None, 80).unwrap();

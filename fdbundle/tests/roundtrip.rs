@@ -25,6 +25,7 @@ fn name(b: &Body<'_>) -> String {
         Body::Signal { mask } => format!("signal {mask:x}"),
         Body::Pid { pid, koid } => format!("pid {pid} {koid}"),
         Body::Memfd => "memfd".into(),
+        Body::Socket(k) => format!("socket {k:?}"),
         Body::Epoll => "epoll".into(),
         Body::EpollRegs { set, regs } => format!("regs {set} {}", regs.len()),
         Body::Alias { of } => format!("alias {of}"),
@@ -608,4 +609,152 @@ fn the_shared_flags_event_is_the_last_handle() {
     );
     closed.sort();
     assert_eq!(closed, vec![205, 206], "the file's two handles are closed");
+}
+
+fn sock(kind: SockKind) -> SocketBody {
+    SocketBody {
+        kind,
+        rcv_ms: 1500,
+        snd_ms: 250,
+        linger: 2,
+        linger_secs: 7,
+        snd_buf: 8192,
+        rcv_buf: 16384,
+        nodelay: true,
+        bound: Some(([10, 0, 2, 15], 8080)),
+    }
+}
+
+/// SKT3: a network socket's record holds the handles its kind needs (none, one or two), then the description event when its flags are shared.
+#[test]
+fn a_socket_round_trips_with_the_handles_its_kind_needs() {
+    let kinds = [
+        (SockKind::Stream, 0),
+        (SockKind::Datagram, 0),
+        (SockKind::Listener, 1),
+        (SockKind::Udp, 1),
+        (SockKind::Connection, 2),
+    ];
+    for shared in [false, true] {
+        let mut w = Writer::new();
+        let mut next = 300u64;
+        let mut want = Vec::new();
+        for (i, (kind, n)) in kinds.iter().enumerate() {
+            let hs: Vec<u64> = (0..*n + usize::from(shared))
+                .map(|k| next + k as u64)
+                .collect();
+            next += 10;
+            let fl = flags::NONBLOCK | flags::SOCK_SHUT_WR | if shared { flags::SHARED } else { 0 };
+            w.description(fl, &[10 + i as u32], &Body::Socket(sock(*kind)), &hs)
+                .unwrap();
+            want.push((*kind, hs));
+        }
+        let msgs = w.finish().unwrap();
+        let mut d = Decoder::new();
+        let mut got = Vec::new();
+        let mut closed = Vec::new();
+        for m in &msgs {
+            d.message(
+                &m.bytes,
+                &m.handles,
+                &mut |e: Entry<'_>| {
+                    let Body::Socket(k) = e.body else {
+                        panic!("not a socket")
+                    };
+                    assert_eq!(k, sock(k.kind));
+                    assert_eq!(e.flags, flags::NONBLOCK | flags::SOCK_SHUT_WR);
+                    let mut hs = e.handles.to_vec();
+                    hs.extend(e.event);
+                    assert_eq!(e.event.is_some(), shared);
+                    got.push((k.kind, hs));
+                    Ok(())
+                },
+                &mut |h| closed.push(h),
+            );
+        }
+        assert_eq!(got, want);
+        assert!(closed.is_empty());
+    }
+}
+
+/// A socket record that names the wrong number of handles for its kind, a kind that does not exist or a flag it does not have is refused, and its handles are closed.
+#[test]
+fn a_socket_with_the_wrong_handles_or_body_is_refused() {
+    let mut body = Vec::new();
+    {
+        let mut w = Writer::new();
+        w.description(0, &[3], &Body::Socket(sock(SockKind::Udp)), &[1])
+            .unwrap();
+        let m = w.finish().unwrap().remove(0);
+        // (the record's body: after the message header, the record header and the one number)
+        body.extend_from_slice(&m.bytes[8 + 16 + 4..]);
+    }
+    assert_eq!(body.len(), 38);
+    // two handles for a datagram endpoint
+    let bytes = raw(
+        1,
+        &[(
+            12,
+            2,
+            4 + 38,
+            0,
+            1,
+            [vec![3, 0, 0, 0], body.clone()].concat(),
+        )],
+    );
+    let (s, _) = run(&bytes, &[1, 2]);
+    assert_eq!((s.accepted.len(), s.closed.clone()), (0, vec![1, 2]));
+    // the right one
+    let bytes = raw(
+        1,
+        &[(
+            12,
+            1,
+            4 + 38,
+            0,
+            1,
+            [vec![3, 0, 0, 0], body.clone()].concat(),
+        )],
+    );
+    let (s, _) = run(&bytes, &[1]);
+    assert_eq!((s.accepted.len(), s.closed.clone()), (1, vec![]));
+    // a kind that does not exist, a linger that does not exist
+    for (at, v) in [(0usize, 9u8), (1, 3), (2, 2), (3, 2)] {
+        let mut b = body.clone();
+        b[at] = v;
+        let bytes = raw(1, &[(12, 1, 4 + 38, 0, 1, [vec![3, 0, 0, 0], b].concat())]);
+        let (s, _) = run(&bytes, &[1]);
+        assert_eq!(
+            (s.accepted.len(), s.closed.clone()),
+            (0, vec![1]),
+            "byte {at}"
+        );
+    }
+    // a body of the wrong size; a flag a socket does not have
+    let bytes = raw(
+        1,
+        &[(
+            12,
+            1,
+            4 + 37,
+            0,
+            1,
+            [vec![3, 0, 0, 0], body[..37].to_vec()].concat(),
+        )],
+    );
+    let (s, _) = run(&bytes, &[1]);
+    assert_eq!((s.accepted.len(), s.closed.clone()), (0, vec![1]));
+    let bytes = raw(
+        1,
+        &[(
+            12,
+            1,
+            4 + 38,
+            flags::FILE_READ,
+            1,
+            [vec![3, 0, 0, 0], body].concat(),
+        )],
+    );
+    let (s, _) = run(&bytes, &[1]);
+    assert_eq!((s.accepted.len(), s.closed.clone()), (0, vec![1]));
 }

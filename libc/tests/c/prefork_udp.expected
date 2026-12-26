@@ -1,0 +1,8 @@
+ok: a datagram socket
+ok: a pipe for the second receiver's answer
+ok: the parent received one datagram
+ok: and waited for it in a few system calls: a blocked receiver does not spin while another holds the socket
+ok: the other process received the other datagram: each datagram went to one of them
+ok: the other receiver did not spin either
+ok: both children ended
+done

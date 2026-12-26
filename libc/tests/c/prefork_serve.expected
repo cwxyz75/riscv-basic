@@ -1,0 +1,8 @@
+ok: a listener
+ok: a program started by posix_spawn, with the listener's number
+ok: a client writes
+ok: the started program accepted from the inherited listener and answered
+ok: a second client writes
+ok: the started program served the second connection
+ok: and ended with success
+done

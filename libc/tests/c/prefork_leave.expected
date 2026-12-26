@@ -1,0 +1,9 @@
+ok: a connection over the loopback
+ok: SO_LINGER {1, 0} on the server's end: its last close is a reset
+ok: a child saw the option and closed its copy
+ok: the parent still writes
+ok: and the client reads it: the child's close was no reset
+ok: a child that only exited
+ok: its exit was none either
+ok: the client sees the parent's FIN
+done

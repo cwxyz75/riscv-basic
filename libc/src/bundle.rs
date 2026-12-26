@@ -5,7 +5,7 @@
 //! a description at several numbers is one record; each description gives the handles it holds as **duplicates with the rights it has**, a file a new
 //! connection of its own and a duplicate of its stream (the offset and the append mode are the stream's, shared); the records are written into a channel the
 //! sender made, with the capacity they need, which the sender then lets go of: the bundle is whole before the new program runs, nobody waits for it, and the
-//! shell and the launcher, which pass the other end on as the role `Descriptors`, never read it. A network socket is not in the bundle yet (SKT3).
+//! shell and the launcher, which pass the other end on as the role `Descriptors`, never read it. A network socket is a record of its own (SKT3): the handles of its endpoint, duplicated, and the description event of its flags; the program started holds the same objects at the stack.
 //!
 //! **Receiving** ([`receive`]): before `main` the new program reads the channel to its end (the last message and the closed peer) and installs what is in it
 //! at the numbers the records name, **over** the standard streams the startup message gave. A record that is refused (the decoder's rules, or a handle that
@@ -75,14 +75,14 @@ impl Made {
     }
 }
 
-/// The identity of a description, or `None` for a kind the bundle does not carry (a socket, until SKT3).
+/// The identity of a description, or `None` for a kind the bundle does not carry.
 fn identity(e: &Entry) -> Option<usize> {
     Some(match e {
         Entry::Stream(a) => Arc::as_ptr(a) as *const () as usize,
         Entry::File(a) => Arc::as_ptr(a) as *const () as usize,
         Entry::Epoll(a) => Arc::as_ptr(a) as *const () as usize,
         Entry::Special(a) => Arc::as_ptr(a) as *const () as usize,
-        Entry::Socket(_) => return None,
+        Entry::Socket(a) => Arc::as_ptr(a) as *const () as usize,
     })
 }
 
@@ -244,7 +244,26 @@ fn describe(
         Entry::Epoll(_) => w
             .description(0, &g.numbers, &Body::Epoll, &[])
             .map_err(error),
-        Entry::Socket(_) => Ok(()),
+        Entry::Socket(sock) => {
+            // (the flags are the description's, shared with the program started; the endpoint's handles are duplicates with the rights they have: the program holds the same
+            // objects, the stack's record of them is the one for both)
+            sock.share()?;
+            let c = sock.carry();
+            let ev = made.dup(sock.flags_event().ok_or(12)?, Rights::SAME.0)?;
+            let mut hs = [0u64; 3];
+            let n = c.body.kind.handles();
+            for (i, h) in c.handles[..n].iter().enumerate() {
+                hs[i] = made.dup(*h, Rights::SAME.0)?;
+            }
+            hs[n] = ev;
+            w.description(
+                c.flags | bf::SHARED,
+                &g.numbers,
+                &Body::Socket(c.body),
+                &hs[..n + 1],
+            )
+            .map_err(error)
+        }
     }
 }
 
@@ -293,7 +312,8 @@ pub(crate) fn send(p: &mut Passing) -> Result<u64, c_int> {
                             .ok()
                             .is_some_and(|i| {
                                 let e = &p.entries[i].1;
-                                matches!(e, Entry::Stream(_) | Entry::Special(_)) && e.uid() == uid
+                                matches!(e, Entry::Stream(_) | Entry::Special(_) | Entry::Socket(_))
+                                    && e.uid() == uid
                             })
                 })
                 .map(|(fd, _, events, data)| Reg {
@@ -532,6 +552,12 @@ fn take(e: fdbundle::Entry<'_>, later: &mut Vec<Later>, have_cwd: &mut bool) -> 
             e.handles,
         ),
         Body::Memfd => Entry::File(Arc::new(fd::File::memfd(e.handles[0], e.handles[1]))),
+        Body::Socket(k) => {
+            let n = k.kind.handles();
+            let sock = crate::socket::from_bundle(k, e.flags, &e.handles[..n]);
+            sock.take_flags(e.event, e.handles, e.flags);
+            Entry::Socket(sock)
+        }
         Body::Epoll => Entry::Epoll(crate::poll::new_set().map_err(|_| ())?),
         Body::Alias { of } => fd::lookup(*of as c_int).ok_or(())?,
         Body::EpollRegs { set, regs } => {
