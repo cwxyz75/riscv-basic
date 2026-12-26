@@ -50,8 +50,15 @@ enum Actor {
     },
 }
 
-/// One atomic step of actor `a` (`naive`: the old protocol, a store and a call with no check and no resend); false when it is done.
-fn step(w: &mut World, a: &mut Actor, naive: bool) -> bool {
+const NAIVE: u8 = 1; // the old protocol: no re-check after a call, no resend by a connect
+const NO_CHECK: u8 = 2; // only the re-check after a call is removed
+const NO_RESEND: u8 = 4; // only the connect's resend is removed
+
+/// One atomic step of actor `a`: a hold of the library's lock (a read, a store, a check) or one call to the stack, never both: `false` when it is done.
+fn step(w: &mut World, a: &mut Actor, mode: u8) -> bool {
+    let naive = mode & NAIVE != 0;
+    let check = mode & (NAIVE | NO_CHECK) == 0;
+    let resend = mode & (NAIVE | NO_RESEND) == 0;
     match a {
         Actor::Set {
             v,
@@ -61,6 +68,7 @@ fn step(w: &mut World, a: &mut Actor, naive: bool) -> bool {
             tell,
         } => match *step {
             0 => {
+                // (store, bump and the endpoint check are one hold)
                 w.copy.nodelay = *v;
                 *g = bump(&mut w.copy);
                 *tell = w.copy.has_ep;
@@ -68,22 +76,20 @@ fn step(w: &mut World, a: &mut Actor, naive: bool) -> bool {
                 true
             }
             1 => {
+                // (the read of the generation and the value is a hold of its own; the call is the next step, so another store can come between)
                 let (gg, val) = read(&w.copy, Opt::NoDelay);
                 *g = gg;
-                *sent = val;
-                if naive {
-                    *sent = *v;
-                }
-                w.stack = *sent;
-                *step = if naive { 9 } else { 2 };
+                *sent = if naive { *v } else { val };
+                *step = 2;
                 true
             }
             2 => {
-                if unchanged(&w.copy, *g) {
-                    *step = 9;
-                } else {
-                    *step = 1;
-                }
+                w.stack = *sent;
+                *step = if check { 3 } else { 9 };
+                true
+            }
+            3 => {
+                *step = if unchanged(&w.copy, *g) { 9 } else { 1 };
                 true
             }
             _ => false,
@@ -92,7 +98,7 @@ fn step(w: &mut World, a: &mut Actor, naive: bool) -> bool {
             step,
             g0,
             v0,
-            resend,
+            resend: again,
             g,
             sent,
         } => match *step {
@@ -111,24 +117,27 @@ fn step(w: &mut World, a: &mut Actor, naive: bool) -> bool {
             }
             2 => {
                 w.copy.has_ep = true;
-                *step = if naive { 9 } else { 3 };
+                *step = if resend { 3 } else { 9 };
                 true
             }
             3 => {
-                *resend = !unchanged(&w.copy, *g0);
-                *step = if *resend { 4 } else { 9 };
+                *again = !unchanged(&w.copy, *g0);
+                *step = if *again { 4 } else { 9 };
                 true
             }
             4 => {
                 let (gg, val) = read(&w.copy, Opt::NoDelay);
                 *g = gg;
                 *sent = val;
-                w.stack = val;
                 *step = 5;
                 true
             }
             5 => {
-                // (the same loop as a `setsockopt`'s: until no store overlapped the call)
+                w.stack = *sent;
+                *step = if check { 6 } else { 9 };
+                true
+            }
+            6 => {
                 *step = if unchanged(&w.copy, *g) { 9 } else { 4 };
                 true
             }
@@ -137,8 +146,8 @@ fn step(w: &mut World, a: &mut Actor, naive: bool) -> bool {
     }
 }
 
-/// Runs every interleaving of the actors; returns how many ended with the stack differing from the copy.
-fn explore(w: World, actors: Vec<Actor>, naive: bool, runs: &mut u32) -> u32 {
+/// Runs every interleaving of the actors under `mode`; returns how many ended with the stack differing from the copy.
+fn explore(w: World, actors: Vec<Actor>, naive: u8, runs: &mut u32) -> u32 {
     let mut any = false;
     let mut bad = 0;
     for i in 0..actors.len() {
@@ -194,16 +203,16 @@ fn a_setsockopt_racing_a_connect_leaves_the_stack_with_the_last_value() {
         tell: false,
     };
     let mut runs = 0;
-    assert_eq!(explore(world(), vec![c, s1], false, &mut runs), 0);
-    assert_eq!(explore(world(), vec![c, s0, s1], false, &mut runs), 0);
-    assert_eq!(explore(attached(), vec![s1, s0], false, &mut runs), 0);
-    assert_eq!(explore(attached(), vec![s1, s0, s1], false, &mut runs), 0);
+    assert_eq!(explore(world(), vec![c, s1], 0, &mut runs), 0);
+    assert_eq!(explore(world(), vec![c, s0, s1], 0, &mut runs), 0);
+    assert_eq!(explore(attached(), vec![s1, s0], 0, &mut runs), 0);
+    assert_eq!(explore(attached(), vec![s1, s0, s1], 0, &mut runs), 0);
     assert!(runs > 100, "{runs} interleavings");
     // (a connect before which a setsockopt has already stored)
     let mut w = world();
     w.copy.nodelay = 1;
     w.copy.gen = 1;
-    assert_eq!(explore(w, vec![c, s0], false, &mut runs), 0);
+    assert_eq!(explore(w, vec![c, s0], 0, &mut runs), 0);
 }
 
 #[test]
@@ -232,8 +241,8 @@ fn the_old_protocol_loses_an_option_in_some_interleaving() {
         tell: false,
     };
     let mut runs = 0;
-    assert!(explore(world(), vec![c, s1], true, &mut runs) > 0);
-    assert!(explore(attached(), vec![s1, s0], true, &mut runs) > 0);
+    assert!(explore(world(), vec![c, s1], NAIVE, &mut runs) > 0);
+    assert!(explore(attached(), vec![s1, s0], NAIVE, &mut runs) > 0);
 }
 
 #[test]
@@ -261,4 +270,37 @@ fn converge_calls_again_only_for_a_store_that_overlapped_the_call() {
     // a refusal ends it
     let r: Result<(), u8> = converge(|| (0, 0), |_| true, |_| Err(7));
     assert_eq!(r, Err(7));
+}
+
+#[test]
+fn each_half_of_the_protocol_is_needed() {
+    // (a call that a second store overlaps needs the re-check; a store between a connect's read and its attach needs the resend)
+    let c = Actor::Connect {
+        step: 0,
+        g0: 0,
+        v0: 0,
+        resend: false,
+        g: 0,
+        sent: 0,
+    };
+    let s1 = Actor::Set {
+        v: 1,
+        step: 0,
+        g: 0,
+        sent: 0,
+        tell: false,
+    };
+    let s0 = Actor::Set {
+        v: 0,
+        step: 0,
+        g: 0,
+        sent: 0,
+        tell: false,
+    };
+    let mut runs = 0;
+    assert!(explore(attached(), vec![s1, s0], NO_CHECK, &mut runs) > 0);
+    assert!(explore(world(), vec![c, s1], NO_RESEND, &mut runs) > 0);
+    // (and the whole of each passes with the other half removed where that half is not what the case needs)
+    assert_eq!(explore(attached(), vec![s1, s0], NO_RESEND, &mut runs), 0);
+    assert_eq!(explore(world(), vec![c, s1], NO_CHECK, &mut runs), 0);
 }

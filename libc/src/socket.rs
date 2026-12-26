@@ -309,7 +309,14 @@ fn push_option(
     optsync::converge(
         || optsync::read(&*sock.shared.lock(), o),
         |g| optsync::unchanged(&*sock.shared.lock(), g),
-        |v| st.set_option(option_code(o), v).map_err(errno_of_net),
+        |v| {
+            st.set_option(option_code(o), v).map_err(errno_of_net)?;
+            // (the library's own receive end follows the same value, so that the last call to the stack and the last sizing are one value's)
+            if o == sockshim::optsync::Opt::RcvBuf {
+                size_receive_end(st, v);
+            }
+            Ok(())
+        },
     )
 }
 
@@ -338,15 +345,25 @@ fn set_kept(
         return Ok(());
     };
     if let Err(e) = push_option(sock, st, o) {
-        let mut sh = sock.shared.lock();
-        if optsync::unchanged(&*sh, g) {
-            (
-                sh.snd_buf,
-                sh.rcv_buf,
-                sh.nodelay,
-                sh.linger,
-                sh.linger_secs,
-            ) = prev;
+        let undone = {
+            let mut sh = sock.shared.lock();
+            let undone = optsync::unchanged(&*sh, g);
+            if undone {
+                (
+                    sh.snd_buf,
+                    sh.rcv_buf,
+                    sh.nodelay,
+                    sh.linger,
+                    sh.linger_secs,
+                ) = prev;
+                // (the generation moves, so a call of another `setsockopt` or of a `connect` that has read the refused value sends the restored one again)
+                optsync::bump(&mut *sh);
+            }
+            undone
+        };
+        // (the refused call may have been applied before it failed: the restored value is sent too, and its own failure adds nothing: the stack is not answering)
+        if undone {
+            let _ = push_option(sock, st, o);
         }
         return Err(e);
     }
@@ -1864,11 +1881,6 @@ pub unsafe extern "C" fn setsockopt(
             let v = proto::net::stored_buf(v);
             if let Err(e) = set_kept(&sock, sockshim::optsync::Opt::RcvBuf, |sh| sh.rcv_buf = v) {
                 return fail(e);
-            }
-            if let Some(ep) = stream() {
-                if let Ep::Stream(st) = &*ep {
-                    size_receive_end(st, v);
-                }
             }
         }
         SetOpt::RcvTimeoutMs(ms) => sock.rx.lock().ms = ms,

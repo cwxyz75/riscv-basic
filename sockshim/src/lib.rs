@@ -500,7 +500,7 @@ pub fn stream_signals_to_watch(want: i16, local: Local, now: u32) -> u32 {
 /// How a stream's options reach the stack when `setsockopt` and `connect` race on one descriptor (SC1b). The invariant: **once every `setsockopt` and a
 /// `connect` have returned, the stack's value of each option the stack keeps equals the last value a `setsockopt` accepted** (the library's own copy, under its
 /// lock). The library never holds a lock across a call to the stack (CONCURRENCY rule 4), so the copy and the stack are two places and this protocol keeps
-/// them together:
+/// them together (the loop of step 2 is lock-free, not wait-free: it runs again only when a store landed during a call, so it ends once stores stop):
 ///
 /// 1. A `setsockopt` changes the copy and calls [`bump`] in **one** hold of the lock that also says whether the socket has an endpoint, so it is wholly
 ///    before or wholly after the endpoint becomes the socket's.
