@@ -524,6 +524,110 @@ fn stream_reads_lose_nothing_and_keep_the_order() {
     shuttle::check_pct(|| socket_model(Protocol::PeekCopyCommit), 5000, 3);
 }
 
+/// D35: two readers of one stream read AT the position they counted (the end's `read`), in a loop of count, yield, claim, yield, commit; the writer and the other reader run between
+/// the steps. A claim at a position the end has moved past is BAD_STATE and takes nothing, so every chunk a reader is given **begins at the position it counted** (the bytes are the
+/// stream's positions: a chunk that begins later is bytes past what the reader meant to stop at), and between them the readers are given the stream once.
+fn socket_at_model() {
+    let mut reg = kcore::ipc::KOwned::new();
+    let mut table = HandleTable::new(64);
+    let (s, t) = ipc::socket_create(&mut reg.cx(), &mut table).unwrap();
+    let rt = table
+        .duplicate(&mut reg.cx(), t, abi::rights::Rights::SOCKET)
+        .unwrap();
+    let data: Vec<u8> = (0..STREAM).collect();
+    ipc::socket_write(&mut reg.cx(), &table, s, &data[..12]).unwrap();
+    let d = Arc::new(Mutex::new(Dom {
+        reg,
+        table,
+        jobs: Jobs::new(),
+        delivered: Vec::new(),
+    }));
+    let readers: Vec<_> = (0..2)
+        .map(|_| {
+            let d = d.clone();
+            thread::spawn(move || {
+                for _ in 0..8 {
+                    let count = {
+                        let g = d.lock().unwrap();
+                        let id = g.table.get(rt).unwrap().obj;
+                        ipc::socket_info(&g.reg.reg, id).unwrap().read
+                    };
+                    thread::yield_now();
+                    let mut g = d.lock().unwrap();
+                    let Dom {
+                        reg, table, jobs, ..
+                    } = &mut *g;
+                    match ipc::socket_claim_at(&mut reg.cx(), table, rt, 5, Some(count)) {
+                        Ok(mut c) => {
+                            let bytes: Vec<u8> = c.slices().flatten().copied().take(c.n()).collect();
+                            assert_eq!(
+                                bytes.first().copied().map(u64::from),
+                                Some(count),
+                                "a read AT its count begins at it (a read that begins later gives bytes past what it meant to stop at)"
+                            );
+                            drop(g);
+                            thread::yield_now();
+                            let mut g = d.lock().unwrap();
+                            let Dom {
+                                reg, jobs, delivered, ..
+                            } = &mut *g;
+                            ipc::socket_commit(&mut reg.cx(), &mut c, jobs).unwrap();
+                            delivered.push(bytes);
+                        }
+                        Err(Status::BadState | Status::ShouldWait) => {
+                            let _ = jobs;
+                            drop(g);
+                            thread::yield_now();
+                        }
+                        Err(_) => return,
+                    }
+                }
+            })
+        })
+        .collect();
+    let writer = {
+        let d = d.clone();
+        let rest = data[12..].to_vec();
+        thread::spawn(move || {
+            for chunk in rest.chunks(6) {
+                let mut g = d.lock().unwrap();
+                let Dom { reg, table, .. } = &mut *g;
+                ipc::socket_write(&mut reg.cx(), table, s, chunk).unwrap();
+                drop(g);
+                thread::yield_now();
+            }
+        })
+    };
+    for r in readers {
+        r.join().unwrap();
+    }
+    writer.join().unwrap();
+    let mut g = d.lock().unwrap();
+    let Dom {
+        reg,
+        table,
+        jobs,
+        delivered,
+    } = &mut *g;
+    let mut all: Vec<u8> = delivered.concat();
+    all.sort();
+    let rest = ipc::socket_read_in(&mut reg.cx(), table, t, 64, jobs).unwrap_or_default();
+    all.extend_from_slice(&rest);
+    all.sort();
+    assert_eq!(all, data, "every byte once");
+    table.drain(&mut reg.cx());
+    while !reg.release_step(1 << 20) {}
+    assert_eq!(reg.live(), 0);
+}
+
+/// D35. With `--features fault-socket-at-ignored` (a claim that does not check its position) shuttle must find a schedule where a reader is given bytes that begin after its count:
+/// the assertion `a read AT its count begins at it` (`make os-models`).
+#[test]
+fn reads_at_a_position_begin_there() {
+    shuttle::check_random(socket_at_model, 20000);
+    shuttle::check_pct(socket_at_model, 5000, 3);
+}
+
 #[test]
 #[should_panic(expected = "every message delivered once")]
 fn negative_control_take_then_copy_loses_a_message() {

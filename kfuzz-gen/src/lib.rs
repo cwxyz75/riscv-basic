@@ -631,7 +631,17 @@ impl Gen {
                 let rec = self.ptr(64);
                 let (b1, b2) = (self.ptr(len.max(1)), self.ptr2(len.max(1)));
                 let mut count = [2u64, 2, 2, 1, 0][self.below(5) as usize];
-                let flags = [0, 1, 1 << 9][self.below(3) as usize];
+                // (D35: a read AT a count: 0 (the end's own until something is read) or a small one, with PEEK too, and count bits with no AT)
+                let at_count = self.below(200) * u64::from(self.below(2) == 0);
+                let flags = [
+                    0,
+                    1,
+                    1 << 9,
+                    abi::socket_read_flags::at(at_count),
+                    abi::socket_read_flags::at(at_count) | abi::socket_read_flags::PEEK,
+                    abi::socket_read_flags::at(0),
+                    5 << abi::socket_read_flags::AT_SHIFT,
+                ][self.below(7) as usize];
                 // (now and then a malformed call: a record of the wrong size or version, a count over the limit, a buffer in no memory or past the address space, a total over one call's)
                 let (mut size, mut version, mut seg) = (32u64, 1u64, (b1, first, b2, len - first));
                 match self.below(12) {

@@ -19,9 +19,7 @@
 //! message looks again from the counts. **While another process's read of a prefix of a side message is between its take and its commit
 //! (D34, ABI 41.3) the end is busy** (`PREFIX_FREE` is down, and a peek of a prefix is BAD_STATE): this receive does not look past the held message and does not read the socket, it
 //! waits for `PREFIX_FREE` (`Got::BlockSide`: the wait of one call of the kernel's, which waits for nothing; a non-blocking description waits for it too, as Linux's read waits for the
-//! socket's lock) and looks again, so the rest of a message is never given after the bytes that follow it. The one thing a second process can still do is read bytes past a message
-//! another reads **between that one's counts and its read of the socket** (the read has no bound but its length): the rights are then given a call late (never early, never twice, never
-//! lost), and the stream's bytes came out of order for that once (D35). Two processes that write at once may likewise queue each other's bytes between the offset and the message, and the rights
+//! socket's lock) and looks again, so the rest of a message is never given after the bytes that follow it. **The read of the socket is AT the bytes the counts said the socket had read** (`socket_readv`'s AT, D35, ABI 41.4): another holder's read between this receive's counts and its read makes the kernel answer BAD_STATE with nothing taken, and the receive reads the counts again (progress of that holder's), so bytes are never read past the offset of a message the receiver meant to stop at, and each holder's view of the stream only goes forward. Two processes that write at once may likewise queue each other's bytes between the offset and the message, and the rights
 //! are given late. A plain `write` or the rest of a long `sendmsg` does not take `Side::send` (it would hold it over the wait for room), so a second **thread** of one process may do the
 //! same: the rights are given late, never early or twice or lost.
 //!
@@ -303,16 +301,18 @@ impl RecvWire for RecvW<'_> {
         self.total - self.done
     }
 
-    fn socket_read(&mut self, max: usize, peek: bool) -> Result<usize, c_int> {
+    fn socket_read(&mut self, max: usize, peek: bool, at: u64) -> Result<usize, c_int> {
         let n = max
             .min(self.total - self.done)
             .min(rt::abi::limits::SOCKET_IO_MAX);
         let window = crate::sig::iov_window(self.iov, self.done, n)?;
-        let flags = if peek {
-            rt::abi::socket_read_flags::PEEK
-        } else {
-            0
-        };
+        // (AT the bytes the counts said the socket had read: another holder's read since makes this one BAD_STATE, and the counts are read again: D35)
+        let flags = rt::abi::socket_read_flags::at(at)
+            | if peek {
+                rt::abi::socket_read_flags::PEEK
+            } else {
+                0
+            };
         let r = rt::sys::socket_xferv(self.sock, false, &window, flags);
         match r.status() {
             Some(Status::Ok) => {
@@ -320,6 +320,8 @@ impl RecvWire for RecvW<'_> {
                 Ok(r.a1)
             }
             Some(Status::PeerClosed) => Ok(0),
+            // (the socket has been read by another holder since the counts: nothing was taken; the counts are read again, which is progress of that holder's)
+            Some(Status::BadState) => Ok(0),
             Some(Status::ShouldWait) => Err(EAGAIN),
             // (a buffer that is not the caller's memory)
             Some(Status::InvalidArgs) => Err(EFAULT),

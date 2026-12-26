@@ -36096,6 +36096,47 @@ fn the_vectored_socket_calls_answer_in_the_documented_order() -> Outcome {
         Some(S::ShouldWait),
         "nothing queued"
     );
+    // D35 (ABI 41.4): a read AT the bytes the end has read (0 here) takes them; at another count it is BAD_STATE and takes nothing, before the answers of an empty queue; count bits
+    // with no AT are an unknown flag
+    {
+        use abi::socket_read_flags::{at, PEEK};
+        ensure_eq!(
+            st(sys::socket_readv(b, rec(&seg, at(3)).as_ptr(), ARGS_BYTES)),
+            Some(S::BadState),
+            "a read at another count, nothing queued"
+        );
+        ensure_eq!(
+            st(sys::socket_write(a, b"abcdefgh".as_ptr(), 8)),
+            Some(S::Ok),
+            "eight bytes"
+        );
+        ensure_eq!(
+            st(sys::socket_readv(b, rec(&seg, at(3)).as_ptr(), ARGS_BYTES)),
+            Some(S::BadState),
+            "a read at another count"
+        );
+        ensure_eq!(
+            st(sys::socket_readv(
+                b,
+                rec(&seg, at(0) | PEEK).as_ptr(),
+                ARGS_BYTES
+            )),
+            Some(S::Ok),
+            "a peek at the count"
+        );
+        ensure_eq!(
+            st(sys::socket_readv(b, rec(&seg, 5 << 8).as_ptr(), ARGS_BYTES)),
+            Some(S::InvalidArgs),
+            "count bits with no AT"
+        );
+        let r = sys::socket_readv(b, rec(&seg, at(0)).as_ptr(), ARGS_BYTES);
+        ensure_eq!((st(r), r.a1), (Some(S::Ok), 8), "a read at the count");
+        ensure_eq!(
+            st(sys::socket_readv(b, rec(&seg, at(0)).as_ptr(), ARGS_BYTES)),
+            Some(S::BadState),
+            "the count moved"
+        );
+    }
     sys::handle_close(ro);
     sys::handle_close(wo);
     ensure_eq!(st(sys::socket_shutdown(a)), Some(S::Ok), "shut");

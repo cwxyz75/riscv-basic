@@ -1829,7 +1829,7 @@ pub fn socket_read(
     jobs: &mut dyn JobsAt,
     mut copy: impl FnMut(&ReadClaim) -> Result<(), Status>,
 ) -> Result<usize, HotError> {
-    let mut claim = socket_claim_in(v, table, h, max)?;
+    let mut claim = socket_claim_in(v, table, h, (max, None))?;
     let n = claim.n();
     if n == 0 {
         return Ok(0);

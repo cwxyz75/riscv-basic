@@ -2044,8 +2044,36 @@ pub mod socket_capacity_flags {
 pub mod socket_read_flags {
     /// Copy the bytes without taking them: the end, its counts and its signals are as they were, and a read that runs beside it is not told to wait or to start again.
     pub const PEEK: u64 = 1;
-    /// Every bit this version defines.
-    pub const ALL: u64 = PEEK;
+    /// A read **at** a position of the stream (D35, ABI 41.4): the caller names the bytes this end has read so far (what the SOCKET topic's `read` said, modulo 2^[`AT_BITS`]) in
+    /// the bits from [`AT_SHIFT`] up; if the end has read another number of bytes the call is BAD_STATE and changes nothing (another holder's read made progress since the caller
+    /// counted: it counts again and looks again), so a read that is made starts exactly where the caller's counts say. Checked first, before SHOULD_WAIT and PEER_CLOSED. With
+    /// PEEK too (the check is made at the peek's first slice).
+    pub const AT: u64 = 2;
+    /// Where the count starts in the flags.
+    pub const AT_SHIFT: u32 = 8;
+    /// The count's width in bits (the stream's position modulo 2^56 is compared: 72 petabytes).
+    pub const AT_BITS: u32 = 56;
+    /// The bits of the count (before the shift).
+    pub const AT_MASK: u64 = (1 << AT_BITS) - 1;
+    /// Every flag bit this version defines (the bits from [`AT_SHIFT`] up are the count's, and only with [`AT`]).
+    pub const ALL: u64 = PEEK | AT;
+    /// The flag and count of a read at `taken` bytes read.
+    pub const fn at(taken: u64) -> u64 {
+        AT | ((taken & AT_MASK) << AT_SHIFT)
+    }
+    /// The count a read names, if it names one (`None`: no AT, or count bits with no AT, which is INVALID_ARGS before this is asked).
+    pub const fn at_of(flags: u64) -> Option<u64> {
+        if flags & AT != 0 {
+            Some(flags >> AT_SHIFT)
+        } else {
+            None
+        }
+    }
+    /// Whether `flags` is well formed: only the defined bits, and count bits only with [`AT`].
+    pub const fn valid(flags: u64) -> bool {
+        flags & !(PEEK | AT | (AT_MASK << AT_SHIFT)) == 0
+            && (flags & AT != 0 || flags >> AT_SHIFT == 0)
+    }
 }
 
 /// `channel_read`'s flags (the sixth argument, IPK3; SYSCALLS.md).

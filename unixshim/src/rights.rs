@@ -218,8 +218,10 @@ pub trait RecvWire {
     fn rewind(&mut self, n: usize);
     /// Room left in the caller's buffers.
     fn room(&self) -> usize;
-    /// Read at most `max` bytes of the socket into the caller's buffers (`peek`: leave them queued). `Ok(0)`: the stream is over; `Err(EAGAIN)`: none can be taken now.
-    fn socket_read(&mut self, max: usize, peek: bool) -> Result<usize, i32>;
+    /// Read at most `max` bytes of the socket into the caller's buffers (`peek`: leave them queued), **at** the position the counts said: `at` is the bytes the socket had read when
+    /// they were read (D35, `socket_read_flags::AT`), and a read of a socket that has read another number since takes nothing. `Ok(0)`: nothing was taken (the stream is over, or the
+    /// position moved: either way the counts are read again); `Err(EAGAIN)`: none can be taken now.
+    fn socket_read(&mut self, max: usize, peek: bool, at: u64) -> Result<usize, i32>;
 }
 
 /// What looking at the side channel's front found.
@@ -323,7 +325,7 @@ pub fn recv<W: RecvWire>(w: &mut W, peek: bool) -> Result<Got<W::R>, i32> {
                 if limit == 0 {
                     return Ok(if c.eof { Got::Eof } else { Got::Block });
                 }
-                match socket(w, limit, peek)? {
+                match socket(w, limit, peek, c.read)? {
                     Some(got) => return Ok(got),
                     None => continue,
                 }
@@ -364,7 +366,7 @@ pub fn recv<W: RecvWire>(w: &mut W, peek: bool) -> Result<Got<W::R>, i32> {
                 // (the counts are older than the message: look again)
                 continue;
             }
-            match socket(w, limit, peek)? {
+            match socket(w, limit, peek, c.read)? {
                 Some(got) => return Ok(got),
                 None => continue,
             }
@@ -413,9 +415,14 @@ pub fn recv<W: RecvWire>(w: &mut W, peek: bool) -> Result<Got<W::R>, i32> {
 }
 
 /// Read the socket for [`recv`]: `Some` for bytes (or the end), `None` to look again (what was counted went to another reader).
-fn socket<W: RecvWire>(w: &mut W, limit: u64, peek: bool) -> Result<Option<Got<W::R>>, i32> {
+fn socket<W: RecvWire>(
+    w: &mut W,
+    limit: u64,
+    peek: bool,
+    at: u64,
+) -> Result<Option<Got<W::R>>, i32> {
     let max = usize::try_from(limit).unwrap_or(usize::MAX);
-    match w.socket_read(max, peek) {
+    match w.socket_read(max, peek, at) {
         Ok(0) => Ok(None),
         Ok(n) => Ok(Some(Got::Data {
             n,
