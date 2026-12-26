@@ -1143,7 +1143,7 @@ pub mod info {
         pub const WRITE: u64 = 1;
         /// The peer shut down its write side: this end reads the end of the stream once its queue is empty.
         pub const READ: u64 = 2;
-        /// The pair was made to carry rights ([`crate::socket_create_flags::RIGHTS`]; OQ1, OD464): this end holds a ring of rights records. **The kernel does not set it yet** (OQ2 does). A kind bit, not a shutdown: a test for "any shutdown" masks it off (`shutdown & (WRITE | READ)`).
+        /// The pair was made to carry rights ([`crate::socket_create_flags::RIGHTS`]; OQ1, OD464): this end holds a ring of rights records (set by the kernel since OQ2). A kind bit, not a shutdown: a test for "any shutdown" masks it off (`shutdown & (WRITE | READ)`).
         pub const RIGHTS: u64 = 4;
     }
 
@@ -1170,7 +1170,7 @@ pub mod info {
             /// This end's low-water mark in bytes (`socket_set_watermark`, T410; 1 until set): READABLE rises only once this many bytes are queued, or the stream has ended.
             watermark,
             /// The rights records queued for this end to read (OQ1, OD464; at most [`crate::limits::SOCKET_RIGHTS_MAX`]): each is one handle, delivered with the read that takes its first byte.
-            /// 0 for a pair made without [`crate::socket_create_flags::RIGHTS`]. **The kernel reports 0 until OQ2.**
+            /// 0 for a pair made without [`crate::socket_create_flags::RIGHTS`].
             rights,
         }
     }
@@ -2048,8 +2048,7 @@ pub mod user {
     pub const STACK_ARENA_END: u64 = crate::arch::USER_STACK_ARENA_END;
 }
 
-/// `socket_create`'s flags (the second argument, after the job; OQ1, OD464, the one-queue plan 2.2). **Not yet accepted by the kernel** (OQ2 makes it so, with the behaviour; until then
-/// the register is ignored, as it always was, and every caller passes 0).
+/// `socket_create`'s flags (the second argument, after the job; OQ1, OD464, the one-queue plan 2.2). Accepted by the kernel since OQ2 (another bit is INVALID_ARGS).
 pub mod socket_create_flags {
     /// Make a pair whose ends can hold **rights records**: `socket_writev` with a handle (its fourth argument) queues the handle in the peer's end at the position of the first byte
     /// written with it, and `socket_readv` with [`crate::socket_read_flags::RIGHTS`] returns it. The maker is charged [`crate::limits::SOCKET_RIGHTS_BYTES`] more for each end,

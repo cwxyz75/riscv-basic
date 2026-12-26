@@ -35753,6 +35753,24 @@ fn an_empty_socket_takes_a_write_at_a_spent_quota() -> Outcome {
         Some(S::ShouldWait),
         "with a byte unread the next waits: not QUOTA"
     );
+    // (the vectored form is the same code: a byte unread, the next waits, never QUOTA)
+    let seg = [[block.as_ptr() as u64, 1u64]];
+    let rec = [
+        rt::abi::socket_vec::ARGS_V1,
+        seg.as_ptr() as u64,
+        seg.len() as u64,
+        0,
+    ];
+    ensure_eq!(
+        st(sys::socket_writev(
+            a,
+            rec.as_ptr(),
+            rt::abi::socket_vec::ARGS_BYTES,
+            0
+        )),
+        Some(S::ShouldWait),
+        "a vectored write waits the same way: not QUOTA"
+    );
     ensure_eq!(
         sys::object_signals(a).a1 as u32 & sig::WRITABLE,
         0,
@@ -36305,6 +36323,47 @@ fn rights_never_read_are_closed_with_the_end() -> Outcome {
         waited += 5;
     }
     sys::handle_close(c0);
+    Ok(())
+}
+
+/// OQ2 review: a pair's ring holds `SOCKET_RIGHTS_MAX` records. The write that would be the next is SHOULD_WAIT with nothing queued and **its handle still the sender's**; the
+/// writer's WRITABLE falls with that refusal (and only then), and **rises when a read takes a record** (the ring's wait clears: the writer needs no timer); the write then succeeds.
+fn a_full_ring_refuses_the_write_and_a_record_leaving_raises_writable() -> Outcome {
+    use abi::socket_read_flags::RIGHTS;
+    let (x, y) = rights_socket()?;
+    let writable = |h: u64| sys::object_signals(h).a1 as u32 & sig::WRITABLE != 0;
+    for i in 0..abi::limits::SOCKET_RIGHTS_MAX {
+        let e = event()?;
+        ensure_eq!(send_with(x, b"a", e).status, 0, "record {i} of the ring");
+    }
+    ensure!(writable(x), "a full ring alone does not lower WRITABLE");
+    let e = event()?;
+    ensure_eq!(
+        st(send_with(x, b"b", e)),
+        Some(S::ShouldWait),
+        "the 65th record is refused"
+    );
+    ensure!(!writable(x), "the refusal lowers WRITABLE");
+    ensure_eq!(
+        sys::object_signals(e).status,
+        0,
+        "the refused write's handle is still the sender's"
+    );
+    let (bytes, h, _) = recv_with(y, 8, RIGHTS)?;
+    ensure_eq!(
+        (bytes.as_slice(), h != 0),
+        (&b"a"[..], true),
+        "one record leaves"
+    );
+    sys::handle_close(h);
+    ensure!(writable(x), "a record leaving raises WRITABLE");
+    ensure_eq!(
+        send_with(x, b"b", e).status,
+        0,
+        "the write that was refused now succeeds"
+    );
+    sys::handle_close(x);
+    sys::handle_close(y);
     Ok(())
 }
 
@@ -75922,6 +75981,10 @@ pub fn app_main() -> i32 {
         (
             "rights_never_read_are_closed_with_the_end",
             rights_never_read_are_closed_with_the_end,
+        ),
+        (
+            "a_full_ring_refuses_the_write_and_a_record_leaving_raises_writable",
+            a_full_ring_refuses_the_write_and_a_record_leaving_raises_writable,
         ),
         (
             "a_socket_queued_in_itself_through_its_own_rights_is_collected",

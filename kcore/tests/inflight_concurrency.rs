@@ -326,6 +326,36 @@ fn socket_model() {
     let mut rtable = HandleTable::new(16);
     let e = setup.remove_for_transfer(&mut reg, qb).unwrap();
     let qb = rtable.insert(&mut reg, e.obj, e.rights).unwrap();
+    // (OQ2 review, SW1: `sb` is held by its own ring alone, through a duplicate of its handle, once the one who read it out of `pb` has closed its handle: garbage a pass gathers.
+    // The peeker copied its entry out of `pb`'s ring before that read, and takes its reference after the pass has gathered `sb`: the reference must shade it, or the pass
+    // dooms it first and the peeker's table names a dead object)
+    let (pa, pb) = socket_create_rights(&mut reg.cx(), &mut setup).unwrap();
+    let (sa, sb) = socket_create_rights(&mut reg.cx(), &mut setup).unwrap();
+    let sb2 = setup
+        .duplicate(&mut reg.cx(), sb, abi::rights::Rights::SAME)
+        .unwrap();
+    socket_write_rights(&mut reg.cx(), &mut setup, sa, sb2, b"y").unwrap();
+    socket_write_rights(&mut reg.cx(), &mut setup, pa, sb, b"z").unwrap();
+    setup.close(&mut reg.cx(), sa).unwrap();
+    let peeked_entry = {
+        let mut buf = [0u8; 8];
+        kcore::ipc::socket_peek_rights(
+            &mut reg.cx(),
+            &setup,
+            pb,
+            (8, None),
+            &mut buf,
+            &mut |_: &[u8]| Ok(()),
+        )
+        .unwrap()
+        .1
+        .expect("the peek shows the record")
+    };
+    let ptable = HandleTable::new(16);
+    {
+        let (_, h) = kcore::ipc::socket_read_rights(&mut reg.cx(), &mut setup, pb, 8).unwrap();
+        setup.close(&mut reg.cx(), h.unwrap()).unwrap();
+    }
     let mut wtable = HandleTable::new(16);
     let (wa, _wb) = socket_create_rights(&mut reg.cx(), &mut wtable).unwrap();
     let ev = event_create(&mut reg.cx(), &mut wtable).unwrap();
@@ -333,11 +363,16 @@ fn socket_model() {
     let reg = Arc::new(Mutex::new(reg));
     let rooted = Arc::new(AtomicBool::new(false));
     let first = Arc::new(AtomicBool::new(false));
+    // (the peeker takes its reference once the pass floods and the pass waits for it: shuttle's schedules are random, so the order that matters is forced; under loom every order of
+    // the steps is explored, so no step waits for another, which would only add branches)
+    let peeked = Arc::new(AtomicBool::new(false));
 
     let collector = {
         let shared = shared.clone();
         let rooted = rooted.clone();
         let first = first.clone();
+        #[cfg_attr(loom, allow(unused_variables))]
+        let peeked = peeked.clone();
         thread::spawn(move || {
             let timers = TimerSet::new();
             let reach = Reach {
@@ -363,6 +398,11 @@ fn socket_model() {
                     rooted.store(true, Ordering::SeqCst);
                 }
                 if pass.flooding() {
+                    #[cfg(shuttle)]
+                    while !(first.load(Ordering::SeqCst) && peeked.load(Ordering::SeqCst)) {
+                        thread::yield_now();
+                    }
+                    #[cfg(loom)]
                     while !first.load(Ordering::SeqCst) {
                         thread::yield_now();
                     }
@@ -381,6 +421,8 @@ fn socket_model() {
             }
         })
     };
+    #[cfg(shuttle)]
+    let rooted_p = rooted.clone();
     let reader = {
         let reg = reg.clone();
         let first = first.clone();
@@ -394,6 +436,7 @@ fn socket_model() {
             rtable
         })
     };
+    // (OQ2 review: a peek with RIGHTS is two steps with no lock between them, as the call is: the entry copied out of the ring, then the duplicate)
     let writer = {
         let reg = reg.clone();
         thread::spawn(move || {
@@ -402,6 +445,29 @@ fn socket_model() {
             drop(g);
             wtable
         })
+    };
+    // (the test's own thread is the peeker, beside the collector, the reader and the writer: a thread more makes loom's search longer than its branches allow)
+    let ptable = {
+        let mut ptable = ptable;
+        #[cfg(shuttle)]
+        while !rooted_p.load(Ordering::SeqCst) {
+            thread::yield_now();
+        }
+        let e = peeked_entry;
+        // (the call's steps, `socket_dup_entry`, with the lock let go between the reference and the insert: the pass may end between them, as it may in the kernel, where no one lock
+        // covers both)
+        let took = {
+            let mut g = reg.lock().unwrap();
+            ptable.reserve(1).unwrap();
+            kcore::ipc::socket_dup_take(&mut g.cx(), e.obj)
+        };
+        peeked.store(true, Ordering::SeqCst);
+        thread::yield_now();
+        if took {
+            let mut g = reg.lock().unwrap();
+            ptable.insert(&mut g.cx(), e.obj, e.rights).unwrap();
+        }
+        ptable
     };
     collector.join().unwrap();
     let rtable = reader.join().unwrap();
@@ -412,7 +478,7 @@ fn socket_model() {
         n += 1;
         assert!(n < 1000);
     }
-    for t in [&setup, &rtable, &wtable] {
+    for t in [&setup, &rtable, &wtable, &ptable] {
         for o in t.objects() {
             assert!(
                 reg.is_alive(o),
@@ -430,7 +496,7 @@ fn socket_model() {
         );
     }
     drop(reg);
-    let _ = (rtable, wtable, setup);
+    let _ = (rtable, wtable, setup, ptable);
 }
 
 /// OQ2: the same pass beside reads of socket rights and a write of one (`fault-socket-rights-no-shade` must be caught by it).

@@ -114,7 +114,7 @@ fn the_work_under_the_lock_does_not_depend_on_the_capacity() {
     }
 }
 
-/// OQ2: a pair made without RIGHTS pays nothing for the rights: a plain write and a plain read take the same slot locks as on a pair made with RIGHTS that holds no record (the
+/// OQ2: a pair made without RIGHTS pays nothing for the rights: a plain write and a plain read take the same slot locks (pinned: 3 and 6) as on a pair made with RIGHTS that holds no record (the
 /// ring's test is one `Option` and one length, under the lock the call already holds), and a write that carries a handle takes the same as a plain one (the record is queued in the
 /// take that queues the bytes: no lock of its own).
 #[test]
@@ -150,21 +150,25 @@ fn a_plain_pair_takes_the_locks_it_took_before_rights() {
     r.unwrap();
     let (r, rights_read) = takes(|| socket_read(&mut reg, &t, ry, 8));
     r.unwrap();
+    // (absolute counts, pinned: a comparison of the two pairs in one build cannot see both gain a take. The numbers are the ones observed on the pair's two ends before rights: a write is one
+    // take of the pair's locks and its settle, a read the claim's and the commit's)
     assert_eq!(
-        plain_write, rights_write,
-        "a write on a pair with RIGHTS takes more locks"
+        (plain_write, rights_write),
+        (3, 3),
+        "a write's slot takes (plain pair, pair with RIGHTS)"
     );
     assert_eq!(
-        plain_read, rights_read,
-        "a read on a pair with RIGHTS takes more locks"
+        (plain_read, rights_read),
+        (6, 6),
+        "a read's slot takes (plain pair, pair with RIGHTS)"
     );
     let e = event_create(&mut reg, &mut t).unwrap();
     let (r, carrying) = takes(|| socket_write_rights(&mut reg, &mut t, rx, e, b"abc"));
     r.unwrap();
     // (the handle's detach and finish are the table's: they look at the object as a channel write's handles do, so the count is the plain write's plus what they add: none of its own for the record)
-    assert!(
-        carrying >= plain_write && carrying <= plain_write + 4,
-        "a write that carries a handle took {carrying} locks, a plain one {plain_write}"
+    assert_eq!(
+        carrying, 6,
+        "a write that carries a handle: the plain write's 3 and the table's detach and finish, none for the record"
     );
     eprintln!(
         "slot takes: plain write {plain_write}, read {plain_read}, carrying write {carrying}"

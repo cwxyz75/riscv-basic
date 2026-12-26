@@ -841,15 +841,28 @@ impl SockBuf {
             r => r,
         };
         // (a claimed reserve the write did not link goes back, whatever the answer)
-        if own && self.claimed {
-            if let Payload::Pages { pages, .. } = &mut src {
-                if let Some(p) = pages.take_first() {
-                    self.return_reserve(p);
-                }
-            }
-        }
+        self.give_back(&mut src);
         self.refresh();
         r
+    }
+
+    /// The reserve a refused write claimed goes back (OQ2 review: a write the caller's own end refuses before it reaches [`SockBuf::write`], a full ring of rights records or a
+    /// shut write side, must give it back as a write does, or the end's reserve is lost and its heap-less writers wait for ever). `true` if a page went back. Nothing
+    /// for a payload that is not the claimed reserve's.
+    pub fn give_back(&mut self, src: &mut Payload<'_>) -> bool {
+        if !matches!(src, Payload::Pages { reserve: true, .. }) || !self.claimed {
+            return false;
+        }
+        let Payload::Pages { pages, .. } = src else {
+            return false;
+        };
+        match pages.take_first() {
+            Some(p) => {
+                self.return_reserve(p);
+                true
+            }
+            None => false,
+        }
     }
 
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: t <= len, the pages and the bytes are bounded by SOCKET_IO_MAX

@@ -349,28 +349,44 @@ fn a_peek_with_rights_duplicates_the_handle_and_moves_nothing() {
     assert!(dup != 0 && dup != rf::PEEK_REFUSED);
     assert_eq!(w.handles.len(), live + 1, "one handle more");
     assert_eq!(socket_info(&mut w, y), before, "nothing moved");
-    // a peek that stops before the record has none to give
-    let (bytes, none) = recv(&mut w, y, 64, rf::PEEK | rf::RIGHTS).unwrap();
+    // a second peek makes another duplicate of the same record (the record is still queued: a peek moves nothing)
+    let (bytes, dup2) = recv(&mut w, y, 64, rf::PEEK | rf::RIGHTS).unwrap();
     assert_eq!(bytes, b"abcd");
-    assert_ne!(none, 0);
+    assert!(dup2 != 0 && dup2 != rf::PEEK_REFUSED && dup2 != dup);
+    assert_eq!(w.handles.len(), live + 2);
     // the read takes the original
     let (_, h) = recv(&mut w, y, 64, rf::RIGHTS).unwrap();
-    assert_ne!(h, 0);
-    assert_ne!(h, dup);
-    // a peek without RIGHTS makes no handle
+    assert!(h != 0 && h != dup && h != dup2);
+    // a peek without RIGHTS makes no handle and answers no handle word; it leaves the record for the read that follows
     let e3 = event(&mut w);
     assert_eq!(send(&mut w, x, b"ef", 0, e3), Ok(2));
     let live = w.handles.len();
-    let (_, third) = recv(&mut w, y, 64, rf::PEEK).unwrap();
+    let (bytes, none) = recv(&mut w, y, 64, rf::PEEK).unwrap();
+    assert_eq!((bytes.as_slice(), none), (&b"ef"[..], 0));
     assert_eq!(w.handles.len(), live);
-    let _ = third;
-    // a peek that reaches no record's first byte
+    let (_, third) = recv(&mut w, y, 64, rf::RIGHTS).unwrap();
+    assert_ne!(third, 0, "the plain peek left the record");
+    // a peek that stops before the record's first byte has no handle to give (and is not refused): "xx" with no record, then "gh" with one at its first byte
+    assert_eq!(send(&mut w, x, b"xx", 0, 0), Ok(2));
     let e4 = event(&mut w);
     assert_eq!(send(&mut w, x, b"gh", 0, e4), Ok(2));
-    let (_, third) = recv(&mut w, y, 64, rf::RIGHTS).unwrap();
-    assert_ne!(third, 0);
-    let (bytes, third) = recv(&mut w, y, 64, rf::PEEK | rf::RIGHTS).unwrap();
-    assert_eq!((bytes.as_slice(), third), (&b"gh"[..], third));
+    let live = w.handles.len();
+    let (bytes, none) = recv(&mut w, y, 2, rf::PEEK | rf::RIGHTS).unwrap();
+    assert_eq!((bytes.as_slice(), none), (&b"xx"[..], 0));
+    assert_eq!(
+        w.handles.len(),
+        live,
+        "no duplicate of a record the bytes do not reach"
+    );
+    // (a read of the same two bytes takes none either)
+    let (bytes, none) = recv(&mut w, y, 2, rf::RIGHTS).unwrap();
+    assert_eq!((bytes.as_slice(), none), (&b"xx"[..], 0));
+    // and one that reaches it names it
+    let (bytes, dup4) = recv(&mut w, y, 64, rf::PEEK | rf::RIGHTS).unwrap();
+    assert_eq!(bytes, b"gh");
+    assert!(dup4 != 0 && dup4 != rf::PEEK_REFUSED);
+    let (_, taken) = recv(&mut w, y, 64, rf::RIGHTS).unwrap();
+    assert_ne!(taken, 0);
 }
 
 #[test]
@@ -486,4 +502,33 @@ fn channel_read_peek_dup_duplicates_each_handle_and_leaves_the_message() {
         ),
         Status::Quota
     );
+}
+
+/// OQ2 review: a read of 6,000 bytes with RIGHTS is left to the caller to copy (OD161: claim, copy, commit); the handle table fills between the claim and the commit (another thread
+/// of the process makes handles): the commit says QUOTA, **nothing is taken** (the bytes and the record are queued as they were), and the same read made again with room gets both.
+#[test]
+fn a_deferred_read_whose_table_filled_meanwhile_is_quota_and_takes_nothing() {
+    let mut w = world_with(16);
+    let (x, y) = rights_pair(&mut w);
+    let e = event(&mut w);
+    let data = vec![9u8; 5000];
+    assert_eq!(send(&mut w, x, &data, 0, e), Ok(5000));
+    let a = args(&mut w, y, rf::RIGHTS, (BASE + 0x2000, 6000), 0);
+    let (r, d) = w.call_split(nr::SOCKET_READV, a, None, true);
+    r.expect("handled").expect("claimed");
+    let d = d.expect("a big read is left for the caller");
+    w.copy_out(&d).unwrap();
+    let mut filler = Vec::new();
+    while w.handles.room() > 0 {
+        filler.push(event(&mut w));
+    }
+    let r = w.commit(d).expect("a commit answers");
+    assert_eq!(r.unwrap_err().0, Status::Quota);
+    let info = socket_info(&mut w, y);
+    assert_eq!((info.queued, info.rights), (5000, 1), "nothing was taken");
+    // (room again: the same read takes the bytes and the handle)
+    w.ok(nr::HANDLE_CLOSE, [filler[0], 0, 0, 0, 0, 0]);
+    let (bytes, h) = recv(&mut w, y, 8000, rf::RIGHTS).unwrap();
+    assert_eq!(bytes, data);
+    assert_ne!(h, 0);
 }
