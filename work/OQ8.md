@@ -5,7 +5,7 @@ title: "TEST-TOOLS and TESTING rows, shard lists, the epic's ABI folded to 41.0,
 area: testing
 horizon: long
 epic: sockets
-blocked_by: [OQ5, OQ6, OQ7]
+blocked_by: [OQ5, OQ6, OQ7, SC1, SC3, SC4]
 refs: [OD464, OD465, OD466, D32, SKT8]
 ---
 
