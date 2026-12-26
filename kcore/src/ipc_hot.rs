@@ -529,13 +529,21 @@ fn queue_hold(
         // (a read of a prefix of a longer message: it delivers `max.0` bytes, and the commit leaves the rest queued)
         h.window = u32::try_from(max.0).unwrap_or(u32::MAX);
     }
-    if let (true, Some(h)) = (part.is_some(), held.as_mut()) {
-        // (D34: the end is busy with a read of a prefix until it commits or aborts: the word's PREFIX_FREE falls)
-        h.prefix = true;
-        c.queue.part_busy = true;
+    if part.is_some() && mark_busy(c, held.as_mut()) {
         return Ok(true);
     }
     Ok(c.hold_changed_word())
+}
+
+/// D34: the end is busy with a read of a prefix (`held`) until it commits or aborts: the word's PREFIX_FREE falls. Whether the end's word changed (it did: it was up, or the end has it from now). A frame of
+/// its own (KT13).
+#[inline(never)]
+fn mark_busy(c: &mut Channel, held: Option<&mut HeldRead>) -> bool {
+    let Some(h) = held else { return false };
+    h.prefix = true;
+    c.queue.part_busy = true;
+    c.queue.part_used = true;
+    true
 }
 
 /// D34: BAD_STATE for a read of a prefix (`prefix`) while another holds a message of the end (`Queue::part_busy`). A frame of its own (KT13).

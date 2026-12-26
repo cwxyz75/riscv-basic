@@ -64,6 +64,9 @@ pub struct Queue {
     /// A read of a prefix (`channel_read` with PARTIAL, D33/D34) holds a message of this end, from its take to its commit or abort: the level PREFIX_FREE is down, and a read of a prefix or a
     /// peek with PARTIAL is BAD_STATE, so that no such reader looks past the message (a reader of the stream's bytes would then return the bytes that follow it before the rest of it).
     part_busy: bool,
+    /// A read of a prefix has held a message of this end (once): from then on the end's word shows PREFIX_FREE while none holds one. Before, the word is as it was always (no program that
+    /// never reads a prefix sees a new bit in its signals); a reader that waits for the level was told BAD_STATE by a read that held, so the end has it.
+    part_used: bool,
 }
 
 impl core::ops::Deref for Queue {
@@ -4867,7 +4870,7 @@ fn signal_word(o: &KObj, peer: Option<&KObj>) -> u32 {
             // read holds (`held_msgs`) or has out (`lent_hold`) is not takeable; it comes back, or it is taken for good, and the settle of either says so)
             // (the user bits, whatever the peer: a set before a close is in the word the close's settle stores, K1-ORDER)
             s |= c.user;
-            if !c.queue.part_busy {
+            if c.queue.part_used && !c.queue.part_busy {
                 s |= signals::PREFIX_FREE;
             }
             if c.takeable() > 0 {
