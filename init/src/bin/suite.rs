@@ -76410,8 +76410,7 @@ pub fn app_main() -> i32 {
     ];
     // Shard `d` (8) is the next slowest of what was left of shard `a` (the epic gate of run 50431842414: smoke a took 570 of its 600 seconds, 405 of them the boot). The list is in
     // `scripts/os_boot_test.py` too. None of them is a test whose marker the boot script looks for in shard `a` (the disks, the interrupts, the transcripts).
-    const SHARD_D: [&str; 26] = [
-        "memfsd_tmp_is_sized_from_the_ram_of_the_machine",
+    const SHARD_D: [&str; 25] = [
         "a_c_program_passes_linux_sized_arguments",
         "a_server_out_of_memory_refuses_and_lives",
         "a_c_programs_mmap_rounds_leak_no_objects",
@@ -76442,7 +76441,7 @@ pub fn app_main() -> i32 {
     ];
     // Shard `f` (9) is 86 mid-sized tests of what was left of shard `a` (the streams epic's gate, run 51744664572: smoke a was cancelled at its 10 minutes; 91 of a's 249 s on a developer's machine).
     // The list is in `scripts/os_boot_test.py` too. None of them is a test whose marker the boot script looks for in shard `a`.
-    const SHARD_F: [&str; 86] = [
+    const SHARD_F: [&str; 87] = [
         "proc_meminfo_shows_commit_cache_and_swap",
         "a_net_request_lends_its_priority_to_the_stack",
         "a_writer_at_its_jobs_limit_copies_a_file_larger_than_the_limit",
@@ -76529,6 +76528,8 @@ pub fn app_main() -> i32 {
         "a_kernel_copy_into_a_range_being_replaced_waits_for_the_replace",
         "unrelated_families_do_not_contend",
         "a_write_larger_than_one_grant_is_written_whole_when_the_server_gives_leave_in_part",
+        // (from shard d: the red ipc-kernel epic gate, runs 51874585350 and 51879287360: `smoke d` was cut at its 10 minutes, 360 s into its boot, with its last test about to end)
+        "memfsd_tmp_is_sized_from_the_ram_of_the_machine",
     ];
     /// The names of the Kernel tests, one per line (comments start with `#`); the harness reads the same file.
     const KERNEL_TESTS: &str = include_str!("../../ktests.txt");
