@@ -41,6 +41,8 @@ const DRAIN: u64 = 1000;
 const PIECE: usize = 16 * 1024;
 /// The listener's key on the port; a connection's keys are `id << 1` (its socket readable) and `id << 1 | 1` (room to write).
 const KEY_LISTENER: u64 = 0;
+/// The edge binding of the listener's bit (the connections' keys are `id << 1 | write` with ids from 1: this one is the write key of id 0).
+const KEY_EDGE: u64 = 1;
 
 /// A file being sent. `Fs` is a bare handle and closes nothing when it is dropped: this closes the file's channel, whichever way the
 /// connection ends (a finished one, a reset, a timeout). A file left open for each connection used up the file server's connections
@@ -212,10 +214,6 @@ struct Server {
     pause: AcceptPause,
     /// The listener's one-shot binding is armed.
     listener_armed: bool,
-    /// How the listener is bound on the port now.
-    listener_watch: Watch,
-    /// The next report of an edge binding is the one it makes when it is bound, not an arrival.
-    edge_skip: bool,
 }
 
 impl Server {
@@ -429,56 +427,27 @@ impl Server {
                 Err(_) => break,
             }
         }
-        // The stack's bit on the listener's channel, which it raises at every arrival and holds up while a connection waits: watched by level while the server
-        // asks, and by edge while it is paused for a refusal (it is up for the connection that was refused, so a level watch would wake at once and for nothing).
-        let want = if self.pause.watch_listener() {
-            Watch::Level
-        } else {
-            Watch::Edge
-        };
-        if self.listener_watch != want && self.listener_watch != Watch::None {
-            sys::port_unbind(self.t.port, KEY_LISTENER);
-            self.listener_watch = Watch::None;
-            self.listener_armed = false;
-        }
-        if !self.listener_armed {
-            // (what an edge binding reports when it is made: the bit if it is up, and a closed peer, which is no arrival to skip)
-            let sigs = sys::object_signals(listener.channel()).a1 as u32;
-            let skip = sigs & proto::net::LISTENER_WAITING != 0 && sigs & signals::PEER_CLOSED == 0;
-            let r = if self.listener_watch == want {
-                // (already bound the right way: arm it again)
-                sys::port_rearm(self.t.port, KEY_LISTENER)
-            } else {
-                sys::port_bind_flags(
-                    self.t.port,
-                    listener.channel(),
-                    proto::net::LISTENER_WAITING | signals::PEER_CLOSED,
-                    KEY_LISTENER,
-                    match want {
-                        Watch::Level => port_flags::ONESHOT,
-                        _ => port_flags::ONESHOT | port_flags::EDGE,
-                    },
-                )
-            };
+        // The stack's bit on the listener's channel, which it raises while a connection waits: watched by level while the server asks. While it is paused for a
+        // refusal the bit is up for the connection that was refused, so the level is not watched (it would wake the server at once, for nothing): the edge
+        // binding `KEY_EDGE` made at the start hears each arrival then.
+        if !self.listener_armed && self.pause.watch_listener() {
+            let r = sys::port_bind_flags(
+                self.t.port,
+                listener.channel(),
+                proto::net::LISTENER_WAITING | signals::PEER_CLOSED,
+                KEY_LISTENER,
+                port_flags::ONESHOT,
+            );
             if r.status == 0 {
-                if self.listener_watch != want {
-                    // (an edge binding reports what is up when it is made, once: that report is no arrival)
-                    self.edge_skip = want == Watch::Edge && skip;
-                }
-                self.listener_watch = want;
                 self.listener_armed = true;
+            } else {
+                // (already bound: arm it again)
+                let r = sys::port_rearm(self.t.port, KEY_LISTENER);
+                self.listener_armed = r.status == 0;
             }
         }
         Ok(())
     }
-}
-
-/// How the listener's bit is bound on the port.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Watch {
-    None,
-    Level,
-    Edge,
 }
 
 #[no_mangle]
@@ -544,9 +513,20 @@ pub fn app_main() -> i32 {
         finished: 0,
         pause: AcceptPause::new(),
         listener_armed: false,
-        listener_watch: Watch::None,
-        edge_skip: false,
     };
+    // The listener's bit by edge, for good: it is listed once for any number of arrivals until the port reports it, so no arrival is missed between a report
+    // and the next look, and it is heard only by a paused server (see `accept_all`).
+    let r = sys::port_bind_flags(
+        srv.t.port,
+        listener.channel(),
+        proto::net::LISTENER_WAITING | signals::PEER_CLOSED,
+        KEY_EDGE,
+        port_flags::EDGE,
+    );
+    if r.status != 0 {
+        rt::println!("httpd: cannot watch the listener (status {})", r.status);
+        return 8;
+    }
     // (connections that came before the binding existed are taken first)
     if let Err(code) = srv.accept_all(&listener, sys::clock_get()) {
         return code;
@@ -566,14 +546,12 @@ pub fn app_main() -> i32 {
         for pk in &packets[..n.min(packets.len())] {
             if pk.key == KEY_LISTENER {
                 srv.listener_armed = false;
-                if srv.listener_watch == Watch::Edge {
-                    if srv.edge_skip {
-                        // (the report of the binding itself: arm again, which does not report the level)
-                        srv.edge_skip = false;
-                    } else {
-                        srv.pause.arrival();
-                    }
-                }
+                listener_fired = true;
+                continue;
+            }
+            if pk.key == KEY_EDGE {
+                // (an arrival, or the report the binding made when it was bound: heard by a paused server, and taken for nothing by one that is asking)
+                srv.pause.arrival();
                 listener_fired = true;
                 continue;
             }

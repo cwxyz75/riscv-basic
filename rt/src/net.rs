@@ -774,24 +774,31 @@ impl Listener {
         let msg = pn::encode_accept(self.bufs.0, self.bufs.1);
         self.calls.fetch_add(1, Ordering::Relaxed);
         // (a call: the stack owns the two halves once it has read the request, and closes them if it takes no connection)
-        match ep_call_with(self.ch, &msg, &[ctheirs, stheirs], u64::MAX, true) {
-            Ok((0, body)) => match pn::decode_accept_reply(&body) {
-                Some(t) => Ok(Stream::accepted(cmine, smine, t)),
+        match ep_call_raw(self.ch, &msg, &[ctheirs, stheirs], u64::MAX, true) {
+            Ok((rep, len)) => match pn::decode_ep_reply(&rep[..len]) {
+                Some((0, body)) => match pn::decode_accept_reply(body) {
+                    Some(t) => Ok(Stream::accepted(cmine, smine, t)),
+                    None => {
+                        sys::handle_close(cmine);
+                        sys::handle_close(smine);
+                        Err(NetError::Garbled)
+                    }
+                },
+                Some((status, _)) => {
+                    sys::handle_close(cmine);
+                    sys::handle_close(smine);
+                    if status == pn::status::NONE_WAITING {
+                        Err(NetError::WouldBlock)
+                    } else {
+                        Err(NetError::Stack(status))
+                    }
+                }
                 None => {
                     sys::handle_close(cmine);
                     sys::handle_close(smine);
                     Err(NetError::Garbled)
                 }
             },
-            Ok((status, _)) => {
-                sys::handle_close(cmine);
-                sys::handle_close(smine);
-                if status == pn::status::NONE_WAITING {
-                    Err(NetError::WouldBlock)
-                } else {
-                    Err(NetError::Stack(status))
-                }
-            }
             Err(e) => {
                 sys::handle_close(cmine);
                 sys::handle_close(smine);
@@ -1179,6 +1186,22 @@ fn ep_call_with(
     deadline: u64,
     resume_kept: bool,
 ) -> Result<(i32, FVec<u8>), NetError> {
+    let (rep, len) = ep_call_raw(ch, req, send, deadline, resume_kept)?;
+    let Some((status, body)) = pn::decode_ep_reply(&rep[..len]) else {
+        return Err(NetError::Garbled);
+    };
+    Ok((status, FVec::try_from_slice(body)?))
+}
+
+/// The call of `ep_call_with`, answering the reply's bytes as they came (the buffer and the length used): nothing is made after the answer has been read, so
+/// a caller that must not lose it (an accept) decodes it in place.
+fn ep_call_raw(
+    ch: u64,
+    req: &[u8],
+    send: &[u64],
+    deadline: u64,
+    resume_kept: bool,
+) -> Result<(FVec<u8>, usize), NetError> {
     let Some(mut rep) = FVec::try_with_capacity(64)
         .ok()
         .and_then(|mut v: FVec<u8>| {
@@ -1195,17 +1218,13 @@ fn ep_call_with(
     if resume_kept {
         // (an accept whose request the stack has read is not given up on a signal: the stack answers at once, and the connection it matched to the call is the
         // caller's from the answer on, so the call is waited for again until it ends)
-        while let Err(rpc::CallError::Interrupted(id) | rpc::CallError::Kept(_, id)) = r {
+        // (only a signal's interrupt is waited out: a kept reply that could not be copied would fail the same way again, and is the plain failure it is)
+        while let Err(rpc::CallError::Interrupted(id)) = r {
             r = rpc::resume(ch, id, &mut rep, &mut [], deadline);
         }
     }
     match r {
-        Ok((len, _)) => {
-            let Some((status, body)) = pn::decode_ep_reply(&rep[..len]) else {
-                return Err(NetError::Garbled);
-            };
-            Ok((status, FVec::try_from_slice(body)?))
-        }
+        Ok((len, _)) => Ok((rep, len)),
         Err(e) => {
             for &h in send {
                 sys::handle_close(h);
