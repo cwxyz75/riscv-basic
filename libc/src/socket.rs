@@ -1135,14 +1135,14 @@ pub fn sock_recvv(
                                 failn(EAGAIN)
                             };
                         }
-                        if let Some(e) = late.filter(|_| done == 0) {
-                            return failn(e);
+                        if let Some(e) = late {
+                            return if done > 0 { done as isize } else { failn(e) };
                         }
                         // (T410: the wait is for what is still needed, `total - done`, not for the end's whole mark: a `MSG_WAITALL` that has read part of it must hear the last bytes)
                         let waited = crate::lowat::wait_queued(
                             st.socket(),
                             total - done,
-                            false,
+                            fl.peek && fl.waitall,
                             &mut || true,
                             &mut || wait_to_read(sock, st.read_wait(), deadline, ms),
                         );

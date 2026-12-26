@@ -735,9 +735,13 @@ pub fn stream_readv(
                 }
                 // (T410: the wait of a read that found nothing is for what this call needs, not for the end's whole mark)
                 if pair {
-                    match crate::lowat::wait_queued(h, total, false, &mut || true, &mut || {
-                        pair_wait(h, &gate, deadline)
-                    }) {
+                    match crate::lowat::wait_queued(
+                        h,
+                        total,
+                        peek && waitall,
+                        &mut || true,
+                        &mut || pair_wait(h, &gate, deadline),
+                    ) {
                         Ok(true) => continue,
                         Ok(false) => {}
                         Err(e) => return Err(e),

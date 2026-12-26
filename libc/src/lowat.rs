@@ -35,7 +35,7 @@ impl Drop for Restore {
 /// PEER_CLOSED or WRITE_CLOSED (its deadline, its handlers and its other bindings: `Err` is the errno the call fails with); `blocking` says whether the call may wait at all (`O_NONBLOCK`,
 /// `MSG_DONTWAIT`: a call that may not takes what is there, as Linux's does). With `target` at most 1 nothing waits
 ///
-/// `Ok(true)`: it waited (the caller reads next); `Ok(false)`: nothing to add (the target is queued, the stream ended, the call may not wait, or the mark is 1: the caller's own read and wait
+/// `Ok(true)`: it waited, or the target is queued (the caller reads next); `Ok(false)`: nothing to add (the target is queued, the stream ended, the call may not wait, or the mark is 1: the caller's own read and wait
 /// are right). Used for the wait before a read **and** for every wait after a read that found nothing (another reader may have taken the bytes, or a `MSG_WAITALL` is part way), so
 /// the wait is never for a mark higher than what the call needs.
 ///
@@ -62,7 +62,11 @@ pub(crate) fn wait_queued(
     let len = len.min(rt::abi::limits::SOCKET_IO_MAX);
     let target = if all { len } else { len.min(mark) };
     // (`blocking` is asked only now, when a wait is the question: for a description another process shares it costs a system call)
-    if rec.queued as usize >= target || ended(&rec) || !blocking() {
+    // (the target is queued already: `Ok(true)`, so a caller that came here after a read found nothing reads again and does not wait for a mark above what it needs)
+    if rec.queued as usize >= target {
+        return Ok(true);
+    }
+    if ended(&rec) || !blocking() {
         return Ok(false);
     }
     let _back = if target != mark {
