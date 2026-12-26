@@ -50,6 +50,7 @@ mod string;
 mod term;
 mod thread;
 mod time;
+mod unix;
 mod wchar;
 
 pub use start::run_main;

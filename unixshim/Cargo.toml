@@ -1,0 +1,13 @@
+[package]
+name = "unixshim"
+version = "0.1.0"
+edition = "2021"
+description = "OS track SKT7: the pure decisions of AF_UNIX sockets (sockaddr_un parsing and formatting, the hello and datagram message headers, the abstract name's node, the backlog, errno tables, poll masks), host-tested; libc/src/unix.rs applies them"
+
+[dependencies]
+abi = { path = "../abi" }
+proto = { path = "../proto" }
+sockshim = { path = "../sockshim" }
+
+[dev-dependencies]
+kcore = { path = "../kcore", features = ["std-cells"] }

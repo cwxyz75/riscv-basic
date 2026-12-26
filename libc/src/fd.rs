@@ -452,6 +452,8 @@ pub(crate) enum Entry {
     File(Arc<File>),
     /// A socket (S9 step 6).
     Socket(crate::socket::SockRef),
+    /// An AF_UNIX socket (SKT7): a connected stream is its kernel socket's [`Stream`] for every call that has no meaning of its own here ([`lookup`] gives that).
+    Unix(crate::unix::UnixRef),
     /// An epoll set (EPL1).
     Epoll(Arc<crate::poll::Set>),
     /// An eventfd, a timerfd or a signalfd (EPL2).
@@ -464,6 +466,7 @@ impl Entry {
         match self {
             Entry::Stream(s) => s.uid(),
             Entry::Socket(s) => s.uid(),
+            Entry::Unix(s) => s.uid(),
             Entry::Special(s) => s.uid(),
             Entry::File(_) | Entry::Epoll(_) => 0,
         }
@@ -501,9 +504,48 @@ static FDS: Mutex<Tables> = Mutex::new(Tables {
     vfork: None,
 });
 
-/// The description behind `fd`, held for as long as the caller keeps it.
-pub(crate) fn lookup(fd: c_int) -> Option<Entry> {
+/// The description behind `fd` exactly as the table has it, held for as long as the caller keeps it.
+pub(crate) fn lookup_raw(fd: c_int) -> Option<Entry> {
     FDS.lock().get(usize::try_from(fd).ok()?).cloned()
+}
+
+/// The description behind `fd` as the calls that move bytes and ask for readiness see it: an AF_UNIX stream socket that is connected is its kernel socket's [`Stream`] (a
+/// `socketpair`'s end: reads, writes, `shutdown`, `poll`, `fcntl` and the rest are the stream code's, SKT7); any other is itself. The table's lock is gone before the socket's own is taken.
+pub(crate) fn lookup(fd: c_int) -> Option<Entry> {
+    match lookup_raw(fd)? {
+        Entry::Unix(u) => Some(u.io_entry().unwrap_or(Entry::Unix(u))),
+        e => Some(e),
+    }
+}
+
+/// The AF_UNIX socket behind `fd`, if it is one (connected or not).
+pub(crate) fn unix_of(fd: c_int) -> Option<crate::unix::UnixRef> {
+    match lookup_raw(fd)? {
+        Entry::Unix(u) => Some(u),
+        _ => None,
+    }
+}
+
+/// Close descriptor `fd` and say nothing (a refused call's cleanup).
+pub(crate) fn close_quietly(fd: c_int) {
+    let old = usize::try_from(fd).ok().and_then(|i| FDS.lock().take(i));
+    drop(old);
+}
+
+/// A kernel socket's end that is a connected AF_UNIX stream socket's (SKT7): a `socketpair`'s end, whose description number is the AF_UNIX socket's.
+pub(crate) fn pair_stream(h: u64, nonblock: bool, uid: u64) -> Arc<Stream> {
+    let s = Arc::new(Stream {
+        h,
+        tty: false,
+        kind: Kind::Duplex,
+        pair: true,
+        uid,
+        flags: Shared::new(0),
+        shut_wr: AtomicBool::new(false),
+        watchers: Mutex::new(Watchers::new()),
+    });
+    s.flags.set(NONBLOCK, nonblock);
+    s
 }
 
 /// The open file behind `fd`.
@@ -741,7 +783,7 @@ pub fn is_pair(fd: c_int) -> bool {
     pair_of(fd).is_some()
 }
 
-/// `socketpair(AF_UNIX, SOCK_STREAM)`: the kernel's two-way socket, both ends.  `SOCK_CLOEXEC` marks both descriptors close-on-exec.
+/// `socketpair(AF_UNIX, type, 0)` (SKT7): a stream pair is a kernel socket pair, a datagram or sequenced-packet pair a channel pair (`unix.rs`). `SOCK_CLOEXEC` marks both descriptors close-on-exec.
 #[no_mangle]
 pub unsafe extern "C" fn socketpair(
     domain: c_int,
@@ -754,25 +796,11 @@ pub unsafe extern "C" fn socketpair(
         errno::set(97); // EAFNOSUPPORT
         return -1;
     }
-    if kind & !(sockshim::SOCK_CLOEXEC | sockshim::SOCK_NONBLOCK) != sockshim::SOCK_STREAM
-        || protocol != 0
-    {
-        errno::set(22);
+    if fds.is_null() {
+        errno::set(14); // EFAULT
         return -1;
     }
-    let nonblock = kind & sockshim::SOCK_NONBLOCK != 0;
-    let end = |h| {
-        let e = stream(h, false, Kind::Duplex, true);
-        if let Entry::Stream(s) = &e {
-            s.flags.set(NONBLOCK, nonblock);
-        }
-        e
-    };
-    two(
-        fds,
-        |a, b| (end(a), end(b)),
-        kind & sockshim::SOCK_CLOEXEC != 0,
-    )
+    crate::unix::socketpair(kind, protocol, fds)
 }
 
 /// The socket behind `fd`: `Ok(None)` for a descriptor that is not a socket, `Err(())` for one that is not open.
@@ -862,6 +890,7 @@ pub fn fork_prepare() -> Result<(), c_int> {
         let r = match e {
             Entry::Stream(s) => s.share(),
             Entry::Special(s) => s.share(),
+            Entry::Unix(u) => u.share(),
             _ => Ok(()),
         };
         if r.is_err() {
@@ -1316,7 +1345,7 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
     // which have no room for one record)
     let readable = match &entry {
         Entry::Stream(s) => s.kind != Kind::PipeWrite,
-        Entry::Socket(_) => true,
+        Entry::Socket(_) | Entry::Unix(_) => true,
         Entry::File(f) => f.readable,
         Entry::Epoll(_) | Entry::Special(_) => false,
     };
@@ -1351,6 +1380,7 @@ pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
             let out = core::slice::from_raw_parts_mut(buf as *mut u8, n);
             crate::socket::sock_recv(&s, out, false, None)
         }
+        Entry::Unix(u) => crate::unix::read(&u, buf, n),
         Entry::Special(s) => s.read(buf as *mut u8, n),
         Entry::File(f) => {
             if !f.readable {
@@ -1426,6 +1456,7 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize
             write_stream(h, shut, data, false, gate, pair)
         }
         Entry::Socket(s) => crate::socket::send_signalling(s, data, false, None, false),
+        Entry::Unix(u) => crate::unix::write(&u, buf, n),
         Entry::Special(s) => s.write(data),
         Entry::File(f) => {
             if !f.writable {
@@ -1601,6 +1632,11 @@ pub(crate) fn readv_entry(fd: c_int, iov: &[[u64; 2]]) -> Option<isize> {
             crate::socket::RecvFlags::default(),
             None,
         )),
+        Entry::Unix(u) => {
+            let mut info = crate::unix::UnixInfo::default();
+            // SAFETY: the caller's vectors, as for `readv`.
+            Some(unsafe { crate::unix::recvv(&u, iov, 0, &mut info) })
+        }
         _ => None,
     }
 }
@@ -1619,6 +1655,8 @@ pub(crate) fn writev_entry(fd: c_int, iov: &[[u64; 2]]) -> Option<isize> {
             Some(write_streamv(h, shut, iov, false, gate, pair))
         }
         Entry::Socket(s) => Some(crate::socket::send_signallingv(s, iov, false, None, false)),
+        // SAFETY: the caller's vectors, as for `writev`.
+        Entry::Unix(u) => Some(unsafe { crate::unix::sendv(&u, iov, 0, None) }),
         _ => None,
     }
 }
@@ -2296,6 +2334,7 @@ pub extern "C" fn fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
     }
     match lookup(fd) {
         Some(Entry::Socket(s)) => crate::socket::sock_fcntl(&s, cmd, arg as c_int),
+        Some(Entry::Unix(u)) => crate::unix::fcntl(&u, cmd, arg as c_int),
         Some(Entry::Stream(s)) => stream_fcntl(&s, cmd, arg as c_int),
         Some(Entry::Special(s)) => s.fcntl(cmd, arg as c_int),
         Some(Entry::File(f)) => match cmd {
@@ -2348,6 +2387,10 @@ pub(crate) unsafe fn ioctl_count(fd: c_int, outq: bool, out: *mut c_int) -> c_in
             n.min(c_int::MAX as u64) as c_int
         }
         Some(Entry::Socket(s)) => match crate::socket::sock_count(&s, outq) {
+            Ok(n) => n,
+            Err(e) => return efail(e),
+        },
+        Some(Entry::Unix(u)) => match crate::unix::count(&u, outq) {
             Ok(n) => n,
             Err(e) => return efail(e),
         },
@@ -2522,6 +2565,74 @@ pub(crate) fn mkdir_b(p: &[u8], _mode: c_int) -> c_int {
         }
         Err(e) => fail(e),
     }
+}
+
+/// The path of the node of an AF_UNIX name and the flags `MKSOCK` is given: a path is itself; an abstract name is a node in a hidden directory of the session's `/run`, which goes
+/// when its owner does (`WITH_OWNER`).
+fn sock_node_path(a: &unixshim::Addr) -> Option<(Vec<u8>, u8)> {
+    match a {
+        unixshim::Addr::Path(p) => Some((p.clone(), 0)),
+        unixshim::Addr::Abstract(n) => Some((
+            unixshim::abstract_node_path(n),
+            proto::file::sock::WITH_OWNER,
+        )),
+        unixshim::Addr::Unnamed => None,
+    }
+}
+
+/// `bind` of an AF_UNIX socket (SKT7): make the socket node of `a` holding `handle`, the write end of the socket's channel, which **this takes whether or not it succeeds** (the server keeps it, or
+/// it is closed here). The errno is Linux's: a name that is taken is `EADDRINUSE`.
+pub(crate) fn bind_node(a: &unixshim::Addr, ty: u8, handle: u64) -> Result<(), c_int> {
+    let Some((path, flags)) = sock_node_path(a) else {
+        rt::sys::handle_close(handle);
+        return Err(22);
+    };
+    if flags != 0 {
+        // (the hidden directory is made at the first abstract bind; it exists already the other times)
+        let made = with_parent(
+            &[b"/run/".as_slice(), unixshim::ABSTRACT_DIR].concat(),
+            rights::READ | rights::WRITE,
+            |d, name| Ok(d.mkdir(name)?),
+        );
+        if let Err(e) = made {
+            if e != ps::EXISTS {
+                rt::sys::handle_close(handle);
+                return Err(unixshim::bind_errno(e).unwrap_or_else(|| errno_of(e)));
+            }
+        }
+    }
+    let mode = 0o777 & !UMASK.load(Ordering::Relaxed);
+    let taken = core::cell::Cell::new(false);
+    let r = with_parent(&path, rights::READ | rights::WRITE, |d, name| {
+        taken.set(true);
+        d.mksock(name, mode, ty, flags, handle)
+            .map_err(|e| e.status())
+    });
+    if !taken.get() {
+        rt::sys::handle_close(handle);
+    }
+    r.map_err(|e| unixshim::bind_errno(e).unwrap_or_else(|| errno_of(e)))
+}
+
+/// `connect` and `sendto` of an AF_UNIX socket (SKT7): ask the server of the node of `a` once for the socket's channel: the node's type and a duplicate of its write end. The errno is
+/// Linux's: a node that is not a socket is `ECONNREFUSED`, a missing one `ENOENT`.
+pub(crate) fn connect_node(a: &unixshim::Addr) -> Result<(u8, u64), c_int> {
+    let Some((path, _)) = sock_node_path(a) else {
+        return Err(22);
+    };
+    let table = TABLE.lock().clone();
+    pathres::open_following(&table, &path, |h, rel| {
+        dir_view(h).connsock_stop(rel).map_err(stop_of)
+    })
+    .map(|(found, _)| found)
+    .map_err(|f| {
+        let s = status_of(f);
+        // (an abstract name nobody holds is refused, as Linux's is: it has no file for `ENOENT` to be about)
+        if s == ps::NOT_FOUND && matches!(a, unixshim::Addr::Abstract(_)) {
+            return 111; // ECONNREFUSED
+        }
+        unixshim::connect_errno(s).unwrap_or_else(|| errno_of(s))
+    })
 }
 
 #[repr(C)]
@@ -2838,7 +2949,7 @@ pub unsafe extern "C" fn fstat(fd: c_int, out: *mut Stat) -> c_int {
             (*out).st_mode = 0o600;
             0
         }
-        Some(Entry::Socket(_)) => {
+        Some(Entry::Socket(_) | Entry::Unix(_)) => {
             let info = proto::file::StatInfo {
                 kind: 1,
                 size: 0,
@@ -2919,7 +3030,7 @@ pub(crate) fn chown_b(p: &[u8], uid: c_int, gid: c_int) -> c_int {
 pub extern "C" fn fchmod(fd: c_int, mode: u32) -> c_int {
     match lookup(fd) {
         Some(Entry::File(f)) if f.vmo != 0 => 0, // (a memfd keeps no mode of its own)
-        Some(Entry::Socket(_)) => 0,             // (nor does a socket's descriptor, as on Linux)
+        Some(Entry::Socket(_) | Entry::Unix(_)) => 0, // (nor does a socket's descriptor, as on Linux)
         Some(Entry::File(f)) => match conn(f.ch).attr_set(
             2,
             proto::file::ATTR_POSIX_MODE,
@@ -2939,7 +3050,7 @@ pub extern "C" fn fchmod(fd: c_int, mode: u32) -> c_int {
 pub extern "C" fn fchown(fd: c_int, uid: c_int, gid: c_int) -> c_int {
     match lookup(fd) {
         Some(Entry::File(f)) if f.vmo != 0 => 0,
-        Some(Entry::Socket(_)) => 0,
+        Some(Entry::Socket(_) | Entry::Unix(_)) => 0,
         Some(Entry::File(f)) => {
             let mut c = conn(f.ch);
             for (v, name) in [

@@ -1,0 +1,1854 @@
+//! AF_UNIX sockets (SKT7, OD398, OD434; S9-SPEC 9.2 as amended on 2026-12-20). The decisions (addresses, message headers, the backlog, errno tables, poll masks) are in the host-tested
+//! `unixshim` crate; this file applies them to channels and kernel sockets. **No server is in the data path.**
+//!
+//! * A **bound** socket is one channel: its read end is in the owner's description (`rd`), its write end in the file-tree node of its name (`fd::bind_node`, `MKSOCK`).
+//!   `connect` asks the node's server once (`CONNSOCK`) for a duplicate of that write end and goes on alone.
+//! * **Stream**: `connect` makes a kernel socket pair and a side-channel pair and writes one **hello** to the listener's channel, carrying the peer's halves; `accept` is one
+//!   `channel_read` of the listener's channel. The connected end is a [`fd::Stream`] (a kernel socket, as a `socketpair`'s end is), so reads, writes, `poll`, `shutdown` and the
+//!   rest are the stream code's: [`fd::lookup`] gives it for the descriptor, and this file keeps only what a stream does not have (the names, the side channel, `listen`).
+//! * **Datagram** and **sequenced packet**: an end is a channel end; one message is one record (the sender's name, then the bytes). A `socketpair` is a channel pair; a bound datagram
+//!   socket reads its own end and writes to the name's.
+//! * **The backlog**: the listener sets its channel's capacity to the least capacity plus `backlog` hellos' cost; the kernel's WRITABLE on a connector's end is then up while fewer
+//!   than `backlog + 1` hellos wait, so a connector waits for it (`unixshim::capacity_for`). Connectors that pass the check together may queue more: the backlog is exact to within the
+//!   number of processes connecting at that moment.
+//!
+//! **Locks.** `ctl` is held by `bind`, `listen` and `connect` over their requests (never over a wait for a connection); `st` (the state) is held only to read or replace it, never over a
+//! call. A description is held by every call that uses it, so a handle it owns is closed only when its last holder lets go (`Drop`).
+
+use crate::descflags::{Shared, NONBLOCK, SHUT_RD};
+use crate::errno;
+use crate::fd::{self, Entry};
+use crate::poll::{Look, Watchers};
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::ffi::{c_int, c_void};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use rt::abi::rights::Rights;
+use rt::abi::signals as sig;
+use rt::abi::status::Status;
+use rt::sync::Mutex;
+use sockshim::errno::*;
+use sockshim::Local;
+use unixshim::errno::EPROTOTYPE;
+use unixshim::{bits, Addr, HelloKind, MsgKind, Ty};
+use waitcore::bindset::Watch;
+
+const NEVER: u64 = u64::MAX;
+
+fn fail(e: c_int) -> c_int {
+    errno::set(e);
+    -1
+}
+
+fn failn(e: c_int) -> isize {
+    errno::set(e);
+    -1
+}
+
+fn now() -> u64 {
+    rt::sys::clock_get()
+}
+
+fn deadline_of(ms: u64) -> u64 {
+    if ms == 0 {
+        NEVER
+    } else {
+        now().saturating_add(ms)
+    }
+}
+
+/// What a node's server keeps of a socket's channel: the rights `CONNSOCK` promises (WRITE, WAIT, INSPECT, SIGNAL_PEER, TRANSFER, DUPLICATE), never READ: a connector cannot take
+/// another's messages.
+const NODE_RIGHTS: u32 = Rights::WRITE.0
+    | Rights::WAIT.0
+    | Rights::INSPECT.0
+    | Rights::SIGNAL_PEER.0
+    | Rights::TRANSFER.0
+    | Rights::DUPLICATE.0;
+
+/// `SOL_SOCKET` options that are not in `sockshim::opt`.
+const SO_ACCEPTCONN: c_int = 30;
+const SO_PROTOCOL: c_int = 38;
+const SO_DOMAIN: c_int = 39;
+/// Linux's default for `SO_RCVBUF` and `SO_SNDBUF` of an AF_UNIX socket (`net.core.rmem_default`).
+const BUF_DEFAULT: i32 = 212_992;
+
+// ---------------------------------------------------------------------------------------------------------- the object
+
+/// A connected stream: its kernel socket (a [`fd::Stream`], which owns the handle), the side channel (SKT8's), and the two names.
+#[derive(Clone)]
+struct StreamEnd {
+    s: Arc<fd::Stream>,
+    local: Addr,
+    peer: Addr,
+}
+
+/// A message socket's end: the channel it reads (`rx`, 0 for none) and the one it writes (`tx`, 0 for none; the same handle as `rx` for a pair). `pair` says that the channel's other end
+/// is another socket's whole end (a `socketpair`, a connected sequenced-packet socket), whose user bits carry the half-closes.
+#[derive(Clone)]
+struct MsgEnd {
+    rx: u64,
+    tx: u64,
+    pair: bool,
+    local: Addr,
+    peer: Option<Addr>,
+}
+
+#[derive(Clone)]
+enum State {
+    Fresh,
+    Bound { addr: Addr, rd: u64 },
+    Listening { addr: Addr, rd: u64 },
+    Stream(StreamEnd),
+    Msg(MsgEnd),
+}
+
+struct Inner {
+    state: State,
+    /// Every handle this description owns that a [`fd::Stream`] does not: closed when it goes.
+    owned: Vec<u64>,
+    /// Sends under way on the connected peer's write end (a datagram socket's `tx`), and the ends a reconnect replaced while some were: closed by the last of them.
+    users: usize,
+    retired: Vec<u64>,
+}
+
+/// A socket's description: what the descriptors that share it point to.
+pub struct UnixObj {
+    ty: Ty,
+    uid: u64,
+    /// `O_NONBLOCK` and `SHUT_RD` of a socket that is not a connected stream (a connected stream's are its [`fd::Stream`]'s).
+    flags: Shared,
+    shut_wr: AtomicBool,
+    rcv_ms: AtomicU64,
+    snd_ms: AtomicU64,
+    rcvbuf: AtomicU32,
+    sndbuf: AtomicU32,
+    reuse: AtomicBool,
+    watchers: Mutex<Watchers>,
+    ctl: Mutex<()>,
+    st: Mutex<Inner>,
+}
+
+impl UnixObj {
+    fn new(ty: Ty, nonblock: bool, state: State, owned: Vec<u64>) -> Arc<UnixObj> {
+        Arc::new(UnixObj {
+            ty,
+            uid: crate::poll::next_uid(),
+            flags: Shared::new(if nonblock { NONBLOCK } else { 0 }),
+            shut_wr: AtomicBool::new(false),
+            rcv_ms: AtomicU64::new(0),
+            snd_ms: AtomicU64::new(0),
+            rcvbuf: AtomicU32::new(0),
+            sndbuf: AtomicU32::new(0),
+            reuse: AtomicBool::new(false),
+            watchers: Mutex::new(Watchers::new()),
+            ctl: Mutex::new(()),
+            st: Mutex::new(Inner {
+                state,
+                owned,
+                users: 0,
+                retired: Vec::new(),
+            }),
+        })
+    }
+
+    pub fn uid(&self) -> u64 {
+        self.uid
+    }
+
+    pub fn ty(&self) -> Ty {
+        self.ty
+    }
+
+    fn state(&self) -> State {
+        self.st.lock().state.clone()
+    }
+
+    /// The description as the stream code sees it, when it is a connected stream.
+    pub(crate) fn io_entry(&self) -> Option<Entry> {
+        match &self.st.lock().state {
+            State::Stream(e) => Some(Entry::Stream(e.s.clone())),
+            _ => None,
+        }
+    }
+
+    /// Whether this is a stream socket whose connection is made (its calls are the stream code's).
+    pub(crate) fn is_connected_stream(&self) -> bool {
+        matches!(self.st.lock().state, State::Stream(_))
+    }
+
+    fn nonblocking(&self) -> bool {
+        self.flags.get(NONBLOCK)
+    }
+
+    pub fn watch(&self, set: &Weak<crate::poll::Set>) {
+        self.watchers.lock().add(set);
+        // (a connected stream's own `shutdown` rings its stream's watchers)
+        if let State::Stream(e) = &self.st.lock().state {
+            e.s.watch(set);
+        }
+    }
+
+    /// Tell the sets that watch the socket to look again (its state or its half-closes changed).
+    fn changed(&self) {
+        let sets = self.watchers.lock().list();
+        crate::poll::tell(sets, self.uid, true);
+    }
+
+    /// Make the flags the description event's (a `fork` or a start is about to give the description to another process).
+    pub fn share(&self) -> Result<(), c_int> {
+        if let State::Stream(e) = &self.st.lock().state {
+            return e.s.share();
+        }
+        self.flags.share(|| self.changed())
+    }
+
+    /// The event of the flags and what a bundle record needs (`bundle.rs`).
+    pub(crate) fn flag_event(&self) -> Option<u64> {
+        match &self.st.lock().state {
+            State::Stream(e) => e.s.flags.event(),
+            _ => self.flags.event(),
+        }
+    }
+
+    /// `(nonblock, shut_rd, shut_wr)` as they are now.
+    pub(crate) fn flag_bits(&self) -> (bool, bool, bool) {
+        let (f, w) = match &self.st.lock().state {
+            State::Stream(e) => (e.s.flags.flags(), e.s.shut_wr.load(Ordering::Relaxed)),
+            _ => (self.flags.flags(), self.shut_wr.load(Ordering::Relaxed)),
+        };
+        (f & NONBLOCK != 0, f & SHUT_RD != 0, w)
+    }
+}
+
+impl Drop for UnixObj {
+    fn drop(&mut self) {
+        // (no call can be under way: each holds a reference)
+        let g = self.st.get_mut();
+        for &h in g.owned.iter().chain(g.retired.iter()) {
+            rt::sys::handle_close(h);
+        }
+    }
+}
+
+impl Inner {
+    /// A connected datagram socket's write end is replaced or dropped: closed now, or by the last send that uses it.
+    fn retire(&mut self, h: u64) {
+        if h == 0 {
+            return;
+        }
+        if let Some(i) = self.owned.iter().position(|&x| x == h) {
+            self.owned.swap_remove(i);
+        }
+        if self.users == 0 {
+            rt::sys::handle_close(h);
+        } else {
+            self.retired.push(h);
+        }
+    }
+
+    /// A send that used the write end is over.
+    fn release(&mut self) {
+        self.users = self.users.saturating_sub(1);
+        if self.users == 0 {
+            for h in self.retired.drain(..) {
+                rt::sys::handle_close(h);
+            }
+        }
+    }
+}
+
+pub type UnixRef = Arc<UnixObj>;
+
+// ---------------------------------------------------------------------------------------------------------- creation
+
+/// `socket(AF_UNIX, ty, protocol)`.
+pub fn socket(ty: c_int, protocol: c_int) -> c_int {
+    let (t, nonblock) = match unixshim::check_socket_args(ty, protocol) {
+        Ok(x) => x,
+        Err(e) => return fail(e),
+    };
+    let u = UnixObj::new(t, nonblock, State::Fresh, Vec::new());
+    match fd::install_cx(Entry::Unix(u), ty & sockshim::SOCK_CLOEXEC != 0) {
+        Ok(n) => n,
+        Err(e) => fail(e),
+    }
+}
+
+/// `socketpair(AF_UNIX, ty, 0)`: a stream pair is a kernel socket pair (and a side channel, SKT8's), a datagram or sequenced-packet pair a channel pair.
+pub unsafe fn socketpair(ty: c_int, protocol: c_int, fds: *mut c_int) -> c_int {
+    let (t, nonblock) = match unixshim::check_socket_args(ty, protocol) {
+        Ok(x) => x,
+        Err(e) => return fail(e),
+    };
+    let ends = match make_pair(t, nonblock) {
+        Ok(p) => p,
+        Err(e) => return fail(e),
+    };
+    let (a, b) = ends;
+    let cloexec = ty & sockshim::SOCK_CLOEXEC != 0;
+    let first = match fd::install_cx(Entry::Unix(a), cloexec) {
+        Ok(n) => n,
+        Err(e) => return fail(e),
+    };
+    match fd::install_cx(Entry::Unix(b), cloexec) {
+        Ok(n) => {
+            *fds = first;
+            *fds.add(1) = n;
+            0
+        }
+        Err(e) => {
+            fd::close_quietly(first);
+            fail(e)
+        }
+    }
+}
+
+fn make_pair(t: Ty, nonblock: bool) -> Result<(UnixRef, UnixRef), c_int> {
+    match t {
+        Ty::Stream => {
+            let (s0, s1, side0, side1) = make_stream_halves()?;
+            let mk = |h: u64, side: u64| {
+                let u = UnixObj::new(Ty::Stream, nonblock, State::Fresh, alloc::vec![side]);
+                let s = fd::pair_stream(h, nonblock, u.uid);
+                u.st.lock().state = State::Stream(StreamEnd {
+                    s,
+                    local: Addr::Unnamed,
+                    peer: Addr::Unnamed,
+                });
+                u
+            };
+            Ok((mk(s0, side0), mk(s1, side1)))
+        }
+        _ => {
+            let c = rt::sys::channel_create();
+            if c.status != 0 {
+                return Err(EMFILE);
+            }
+            let (h0, h1) = (c.a1 as u64, c.a2 as u64);
+            let mk = |h: u64| {
+                UnixObj::new(
+                    t,
+                    nonblock,
+                    State::Msg(MsgEnd {
+                        rx: h,
+                        tx: h,
+                        pair: true,
+                        local: Addr::Unnamed,
+                        peer: Some(Addr::Unnamed),
+                    }),
+                    alloc::vec![h],
+                )
+            };
+            Ok((mk(h0), mk(h1)))
+        }
+    }
+}
+
+/// The halves of a stream connection: two kernel sockets and two side channels' ends `(s0, s1, side0, side1)`. Nothing is left open on a failure.
+fn make_stream_halves() -> Result<(u64, u64, u64, u64), c_int> {
+    let s = rt::sys::socket_create();
+    if s.status != 0 {
+        return Err(EMFILE);
+    }
+    let c = rt::sys::channel_create();
+    if c.status != 0 {
+        rt::sys::handle_close(s.a1 as u64);
+        rt::sys::handle_close(s.a2 as u64);
+        return Err(EMFILE);
+    }
+    Ok((s.a1 as u64, s.a2 as u64, c.a1 as u64, c.a2 as u64))
+}
+
+// ---------------------------------------------------------------------------------------------------------- waiting
+
+/// Wait on `items` until one has a signal, `deadline` passes or a handler runs (`socket::wait_on`, with several objects).
+fn wait_items(items: &[(u64, u32)], deadline: u64, ms: u64) -> Result<(), c_int> {
+    match crate::sig::wait_any(items, deadline, ms == 0) {
+        crate::sig::Wait::Ready(_) => Ok(()),
+        crate::sig::Wait::Timeout => Err(EAGAIN),
+        crate::sig::Wait::Interrupted => Err(EINTR),
+        crate::sig::Wait::NoRoom => Err(ENOMEM),
+    }
+}
+
+fn signals_of(h: u64) -> u32 {
+    rt::sys::object_signals(h).a1 as u32
+}
+
+// ---------------------------------------------------------------------------------------------------------- the one-time probe
+
+/// What the kernel's queue costs, learned once: `(least capacity, cost of a stream's hello, cost of a sequenced-packet's)`. The least capacity is the smallest that
+/// `channel_set_capacity` accepts (found by halving, on a scratch channel); a hello's cost is what a scratch channel's queue reports for one message of the hello's shape.
+static PROBED: AtomicU64 = AtomicU64::new(0);
+static MIN_CAPACITY: AtomicU64 = AtomicU64::new(0);
+static HELLO_COST: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+fn probe() -> Result<(), c_int> {
+    if PROBED.load(Ordering::Acquire) != 0 {
+        return Ok(());
+    }
+    let c = rt::sys::channel_create();
+    if c.status != 0 {
+        return Err(EMFILE);
+    }
+    let (w, r) = (c.a1 as u64, c.a2 as u64);
+    let result = (|| -> Result<(), c_int> {
+        // the least capacity: the smallest the kernel accepts
+        let (mut lo, mut hi) = (1u64, 1u64 << 20);
+        if rt::sys::channel_set_capacity(r, hi).status != 0 {
+            return Err(ENOBUFS);
+        }
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if rt::sys::channel_set_capacity(r, mid).status == 0 {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        MIN_CAPACITY.store(lo, Ordering::Relaxed);
+        // the cost of a hello: one message of the hello's size with its handles, in the queue of `r`
+        let hello = [0u8; unixshim::HELLO_BYTES];
+        for (i, kind) in [HelloKind::Stream, HelloKind::SeqPacket]
+            .into_iter()
+            .enumerate()
+        {
+            let mut hs = [0u64; 2];
+            let mut made = 0;
+            for slot in hs.iter_mut().take(kind.handles()) {
+                let e = rt::sys::event_create();
+                if e.status != 0 {
+                    for &h in &hs[..made] {
+                        rt::sys::handle_close(h);
+                    }
+                    return Err(EMFILE);
+                }
+                *slot = e.a1 as u64;
+                made += 1;
+            }
+            let wr =
+                rt::sys::channel_write(w, hello.as_ptr(), hello.len(), hs.as_ptr(), kind.handles());
+            if wr.status != 0 {
+                for &h in &hs[..made] {
+                    rt::sys::handle_close(h);
+                }
+                return Err(ENOBUFS);
+            }
+            let cost = rt::sys::channel_record(r)
+                .map(|i| i.queued_cost)
+                .map_err(|_| ENOBUFS)?;
+            HELLO_COST[i].store(cost, Ordering::Relaxed);
+            // (take the message out again, closing what it carried)
+            let mut b = [0u8; unixshim::HELLO_BYTES];
+            let mut got = [0u64; 2];
+            let rd = rt::sys::channel_read(r, b.as_mut_ptr(), b.len(), got.as_mut_ptr(), 2);
+            if rd.status == 0 {
+                for &h in &got[..rd.a2.min(2)] {
+                    rt::sys::handle_close(h);
+                }
+            }
+        }
+        Ok(())
+    })();
+    rt::sys::handle_close(w);
+    rt::sys::handle_close(r);
+    result?;
+    PROBED.store(1, Ordering::Release);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------------------- bind and listen
+
+fn addr_arg(addr: *const c_void, len: u32) -> Result<Addr, c_int> {
+    if addr.is_null() {
+        return Err(EFAULT);
+    }
+    if len as usize > unixshim::SOCKADDR_UN_MAX {
+        return Err(EINVAL);
+    }
+    // SAFETY: the caller's buffer of `len` bytes (a bad address faults the program).
+    let b = unsafe { core::slice::from_raw_parts(addr as *const u8, len as usize) };
+    unixshim::parse_sockaddr_un(b)
+}
+
+/// The name an `bind` to the unnamed address makes (Linux's autobind): an abstract name of five hex digits, tried again while taken.
+fn autobind_name(n: u32) -> Addr {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut v = alloc::vec![0u8];
+    for shift in (0..5).rev() {
+        v.push(HEX[((n >> (shift * 4)) & 15) as usize]);
+    }
+    Addr::Abstract(v)
+}
+
+/// `bind(fd, addr, len)`.
+pub unsafe fn bind(u: &UnixRef, addr: *const c_void, len: u32) -> c_int {
+    let a = match addr_arg(addr, len) {
+        Ok(a) => a,
+        Err(e) => return fail(e),
+    };
+    let _ctl = u.ctl.lock();
+    if !matches!(u.st.lock().state, State::Fresh) {
+        return fail(EINVAL);
+    }
+    let made = if a == Addr::Unnamed {
+        // (a 20-bit space, started where the clock is: another socket's name is skipped)
+        let start = (now() as u32) & 0xf_ffff;
+        let mut found = Err(EADDRINUSE);
+        for i in 0..64u32 {
+            let name = autobind_name(start.wrapping_add(i) & 0xf_ffff);
+            match make_bound(u, &name) {
+                Err(EADDRINUSE) => continue,
+                r => {
+                    found = r.map(|_| ());
+                    break;
+                }
+            }
+        }
+        found
+    } else {
+        make_bound(u, &a).map(|_| ())
+    };
+    match made {
+        Ok(()) => 0,
+        Err(e) => fail(e),
+    }
+}
+
+/// Make the channel and the node of `a` and the socket's state. The caller holds `ctl`.
+fn make_bound(u: &UnixRef, a: &Addr) -> Result<(), c_int> {
+    let c = rt::sys::channel_create();
+    if c.status != 0 {
+        return Err(EMFILE);
+    }
+    let (rd, w) = (c.a1 as u64, c.a2 as u64);
+    // the node's end: write, wait, inspect, signal-peer, transfer and duplicate, never read
+    let d = rt::sys::handle_duplicate(w, NODE_RIGHTS);
+    rt::sys::handle_close(w);
+    if d.status != 0 {
+        rt::sys::handle_close(rd);
+        return Err(EMFILE);
+    }
+    // (`MKSOCK` takes the handle, success or not)
+    if let Err(e) = fd::bind_node(a, u.ty.node_type(), d.a1 as u64) {
+        rt::sys::handle_close(rd);
+        return Err(e);
+    }
+    let mut g = u.st.lock();
+    g.owned.push(rd);
+    g.state = if u.ty.is_message() && u.ty == Ty::Dgram {
+        State::Msg(MsgEnd {
+            rx: rd,
+            tx: 0,
+            pair: false,
+            local: a.clone(),
+            peer: None,
+        })
+    } else {
+        State::Bound {
+            addr: a.clone(),
+            rd,
+        }
+    };
+    drop(g);
+    u.changed();
+    Ok(())
+}
+
+/// `listen(fd, backlog)`.
+pub fn listen(u: &UnixRef, backlog: c_int) -> c_int {
+    if u.ty == Ty::Dgram {
+        return fail(EOPNOTSUPP);
+    }
+    let _ctl = u.ctl.lock();
+    let (addr, rd) = match u.state() {
+        State::Bound { addr, rd } | State::Listening { addr, rd } => (addr, rd),
+        _ => return fail(EINVAL),
+    };
+    if let Err(e) = probe() {
+        return fail(e);
+    }
+    let kind = HelloKind::of_ty(u.ty).unwrap_or(HelloKind::Stream);
+    let cost = HELLO_COST[match kind {
+        HelloKind::Stream => 0,
+        HelloKind::SeqPacket => 1,
+    }]
+    .load(Ordering::Relaxed);
+    let cap = unixshim::capacity_for(
+        unixshim::clamp_backlog(backlog),
+        cost,
+        MIN_CAPACITY.load(Ordering::Relaxed),
+    );
+    if rt::sys::channel_set_capacity(rd, cap).status != 0 {
+        return fail(ENOBUFS);
+    }
+    // (the "listening" bit: for those who hold the write end)
+    if rt::sys::object_signal_peer(rd, 0, bits::LISTENING).status != 0 {
+        return fail(ENOBUFS);
+    }
+    u.st.lock().state = State::Listening { addr, rd };
+    u.changed();
+    0
+}
+
+// ---------------------------------------------------------------------------------------------------------- connect
+
+/// What `connect` and `sendto` get from a name: the node's type and a duplicate of its channel's write end.
+fn reach(a: &Addr) -> Result<(Ty, u64), c_int> {
+    let (ty, h) = fd::connect_node(a)?;
+    match Ty::of_node_type(ty) {
+        Some(t) => Ok((t, h)),
+        None => {
+            rt::sys::handle_close(h);
+            Err(ECONNREFUSED)
+        }
+    }
+}
+
+/// `connect(fd, addr, len)`.
+pub unsafe fn connect(u: &UnixRef, addr: *const c_void, len: u32) -> c_int {
+    // (a datagram socket's `AF_UNSPEC` disconnects it)
+    if u.ty == Ty::Dgram && !addr.is_null() && len >= 2 {
+        let fam = core::ptr::read_unaligned(addr as *const u16);
+        if fam == 0 {
+            return disconnect(u);
+        }
+    }
+    let a = match addr_arg(addr, len).and_then(Addr::named) {
+        Ok(a) => a,
+        Err(e) => return fail(e),
+    };
+    let ctl = u.ctl.lock();
+    match u.state() {
+        State::Stream(_) => return fail(EISCONN),
+        State::Listening { .. } => return fail(EINVAL),
+        State::Msg(m) if m.pair => return fail(EISCONN),
+        _ => {}
+    }
+    let (ty, w) = match reach(&a) {
+        Ok(x) => x,
+        Err(e) => return fail(e),
+    };
+    if ty != u.ty {
+        rt::sys::handle_close(w);
+        return fail(EPROTOTYPE);
+    }
+    if u.ty == Ty::Dgram {
+        return connect_dgram(u, &a, w);
+    }
+    // a stream or sequenced-packet connect: the writer waits for room in the listener's queue, then writes the hello
+    drop(ctl);
+    let r = connect_stream(u, &a, w);
+    rt::sys::handle_close(w);
+    match r {
+        Ok(()) => 0,
+        Err(e) => fail(e),
+    }
+}
+
+fn disconnect(u: &UnixRef) -> c_int {
+    let _ctl = u.ctl.lock();
+    let mut g = u.st.lock();
+    if let State::Msg(m) = &mut g.state {
+        if !m.pair && m.tx != 0 {
+            let old = m.tx;
+            m.tx = 0;
+            m.peer = None;
+            g.retire(old);
+        }
+    }
+    0
+}
+
+fn connect_dgram(u: &UnixRef, a: &Addr, w: u64) -> c_int {
+    if signals_of(w) & sig::PEER_CLOSED != 0 {
+        rt::sys::handle_close(w);
+        return fail(ECONNREFUSED);
+    }
+    let mut g = u.st.lock();
+    g.owned.push(w);
+    let (rx, local, old) = match &g.state {
+        State::Msg(m) => (m.rx, m.local.clone(), if m.pair { 0 } else { m.tx }),
+        _ => (0, Addr::Unnamed, 0),
+    };
+    g.retire(old);
+    g.state = State::Msg(MsgEnd {
+        rx,
+        tx: w,
+        pair: false,
+        local,
+        peer: Some(a.clone()),
+    });
+    drop(g);
+    u.changed();
+    0
+}
+
+fn connect_stream(u: &UnixRef, a: &Addr, w: u64) -> Result<(), c_int> {
+    let nonblock = u.nonblocking();
+    let ms = u.snd_ms.load(Ordering::Relaxed);
+    let deadline = deadline_of(ms);
+    let local = match u.state() {
+        State::Bound { addr, .. } => addr,
+        _ => Addr::Unnamed,
+    };
+    let kind = HelloKind::of_ty(u.ty).ok_or(EOPNOTSUPP)?;
+    let hello = unixshim::encode_hello(kind, &local)?;
+    loop {
+        let s = signals_of(w);
+        if s & sig::PEER_CLOSED != 0 || s & bits::LISTENING == 0 {
+            return Err(ECONNREFUSED);
+        }
+        // room: WRITABLE is up while fewer than `backlog + 1` connections wait
+        if s & sig::WRITABLE == 0 {
+            if nonblock {
+                return Err(EAGAIN);
+            }
+            wait_items(&[(w, sig::WRITABLE | sig::PEER_CLOSED)], deadline, ms)?;
+            continue;
+        }
+        // the connector pays for what it makes
+        let mut hs = [0u64; 2];
+        let (mine, theirs) = match kind {
+            HelloKind::Stream => {
+                let (s0, s1, c0, c1) = make_stream_halves()?;
+                hs = [s1, c1];
+                (s0, c0)
+            }
+            HelloKind::SeqPacket => {
+                let c = rt::sys::channel_create();
+                if c.status != 0 {
+                    return Err(EMFILE);
+                }
+                hs[0] = c.a2 as u64;
+                (c.a1 as u64, 0)
+            }
+        };
+        let n = kind.handles();
+        let r = rt::sys::channel_write(w, hello.as_ptr(), hello.len(), hs.as_ptr(), n);
+        if r.status != 0 {
+            // (nothing was sent: what was made is closed)
+            for &h in &hs[..n] {
+                rt::sys::handle_close(h);
+            }
+            rt::sys::handle_close(mine);
+            if theirs != 0 {
+                rt::sys::handle_close(theirs);
+            }
+            match Status::from_code(r.status) {
+                // a racing connector took the room: wait again
+                Some(Status::ShouldWait) => {
+                    if nonblock {
+                        return Err(EAGAIN);
+                    }
+                    wait_items(&[(w, sig::WRITABLE | sig::PEER_CLOSED)], deadline, ms)?;
+                    continue;
+                }
+                _ => return Err(unixshim::write_errno(r.status, true)),
+            }
+        }
+        // connected: the halves we kept are the socket's (unless another thread connected it meanwhile: this one's halves go, and its message with them)
+        let mut g = u.st.lock();
+        if matches!(g.state, State::Stream(_) | State::Listening { .. })
+            || matches!(&g.state, State::Msg(m) if m.pair)
+        {
+            drop(g);
+            rt::sys::handle_close(mine);
+            if theirs != 0 {
+                rt::sys::handle_close(theirs);
+            }
+            return Err(EISCONN);
+        }
+        let nonblock_now = u.flags.get(NONBLOCK);
+        match kind {
+            HelloKind::Stream => {
+                let st = fd::pair_stream(mine, nonblock_now, u.uid);
+                g.owned.push(theirs);
+                g.state = State::Stream(StreamEnd {
+                    s: st,
+                    local,
+                    peer: a.clone(),
+                });
+            }
+            HelloKind::SeqPacket => {
+                g.owned.push(mine);
+                g.state = State::Msg(MsgEnd {
+                    rx: mine,
+                    tx: mine,
+                    pair: true,
+                    local,
+                    peer: Some(a.clone()),
+                });
+            }
+        }
+        drop(g);
+        u.changed();
+        return Ok(());
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------- accept
+
+/// `accept4(fd, addr, len, flags)`.
+pub unsafe fn accept4(u: &UnixRef, addr: *mut c_void, len: *mut u32, flags: c_int) -> c_int {
+    let (listener, rd) = match u.state() {
+        State::Listening { addr, rd } => (addr, rd),
+        _ => return fail(EINVAL),
+    };
+    let ms = u.rcv_ms.load(Ordering::Relaxed);
+    let deadline = deadline_of(ms);
+    let nonblock = u.nonblocking();
+    let new = loop {
+        match take_hello(rd) {
+            Ok(Some((kind, from, hs))) => {
+                break build_accepted(
+                    u,
+                    kind,
+                    &listener,
+                    from,
+                    hs,
+                    flags & sockshim::SOCK_NONBLOCK != 0,
+                );
+            }
+            Ok(None) => {
+                if nonblock {
+                    return fail(EAGAIN);
+                }
+                // READABLE means exactly that a connection waits; any process that holds the listener may take it, and a loser comes back here
+                if let Err(e) = wait_items(&[(rd, sig::READABLE)], deadline, ms) {
+                    return fail(e);
+                }
+            }
+            Err(e) => return fail(e),
+        }
+    };
+    let new = match new {
+        Ok(n) => n,
+        Err(e) => return fail(e),
+    };
+    let peer = new.peer_addr();
+    match fd::install_cx(Entry::Unix(new), flags & sockshim::SOCK_CLOEXEC != 0) {
+        Ok(n) => {
+            if let Some(p) = peer {
+                put_addr(addr, len, &p);
+            }
+            n
+        }
+        Err(e) => fail(e),
+    }
+}
+
+/// One hello from the listener's channel: `Ok(None)` when none waits. A message that is not a hello (anything may be written to the node) is dropped, its handles closed.
+fn take_hello(rd: u64) -> Result<Option<(HelloKind, Addr, [u64; 2])>, c_int> {
+    loop {
+        let mut b = [0u8; unixshim::HELLO_BYTES];
+        let mut hs = [0u64; rt::abi::limits::MAX_MSG_HANDLES];
+        let r = rt::sys::channel_read(rd, b.as_mut_ptr(), b.len(), hs.as_mut_ptr(), hs.len());
+        match Status::from_code(r.status) {
+            Some(Status::Ok) => {
+                let nh = r.a2.min(hs.len());
+                let got = &hs[..nh];
+                let ok = (r.a1 == unixshim::HELLO_BYTES)
+                    .then(|| unixshim::decode_hello(&b))
+                    .flatten()
+                    .filter(|(k, _)| k.handles() == nh);
+                match ok {
+                    Some((k, from)) => {
+                        let mut out = [0u64; 2];
+                        out[..nh].copy_from_slice(got);
+                        return Ok(Some((k, from, out)));
+                    }
+                    None => {
+                        for &h in got {
+                            rt::sys::handle_close(h);
+                        }
+                    }
+                }
+            }
+            Some(Status::ShouldWait) => return Ok(None),
+            Some(Status::BufferTooSmall) => {
+                // a message larger than a hello: read it whole and drop it, or it would stay at the head of the queue for ever
+                let mut big: Vec<u8> = Vec::new();
+                if big.try_reserve_exact(r.a1.max(1)).is_err() {
+                    return Err(ENOMEM);
+                }
+                big.resize(r.a1.max(1), 0);
+                let r2 = rt::sys::channel_read(
+                    rd,
+                    big.as_mut_ptr(),
+                    big.len(),
+                    hs.as_mut_ptr(),
+                    hs.len(),
+                );
+                if r2.status == 0 {
+                    for &h in &hs[..r2.a2.min(hs.len())] {
+                        rt::sys::handle_close(h);
+                    }
+                }
+            }
+            Some(Status::PeerClosed) => return Ok(None),
+            _ => return Err(unixshim::write_errno(r.status, false)),
+        }
+    }
+}
+
+fn build_accepted(
+    l: &UnixRef,
+    kind: HelloKind,
+    listener: &Addr,
+    from: Addr,
+    hs: [u64; 2],
+    nonblock: bool,
+) -> Result<UnixRef, c_int> {
+    match kind {
+        HelloKind::Stream => {
+            let u = UnixObj::new(Ty::Stream, nonblock, State::Fresh, alloc::vec![hs[1]]);
+            let s = fd::pair_stream(hs[0], nonblock, u.uid);
+            u.st.lock().state = State::Stream(StreamEnd {
+                s,
+                local: listener.clone(),
+                peer: from,
+            });
+            Ok(u)
+        }
+        HelloKind::SeqPacket => Ok(UnixObj::new(
+            l.ty,
+            nonblock,
+            State::Msg(MsgEnd {
+                rx: hs[0],
+                tx: hs[0],
+                pair: true,
+                local: listener.clone(),
+                peer: Some(from),
+            }),
+            alloc::vec![hs[0]],
+        )),
+    }
+}
+
+impl UnixObj {
+    fn peer_addr(&self) -> Option<Addr> {
+        match &self.st.lock().state {
+            State::Stream(e) => Some(e.peer.clone()),
+            State::Msg(m) => m.peer.clone(),
+            _ => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------- names
+
+/// Write `a` as a `struct sockaddr_un` at `addr`, `*len` bytes of room, and say its whole length in `*len` (as `getsockname` does).
+pub(crate) unsafe fn put_addr(addr: *mut c_void, len: *mut u32, a: &Addr) {
+    if addr.is_null() || len.is_null() {
+        return;
+    }
+    let b = unixshim::format_sockaddr_un(a);
+    let n = (*len as usize).min(b.len());
+    core::ptr::copy_nonoverlapping(b.as_ptr(), addr as *mut u8, n);
+    *len = b.len() as u32;
+}
+
+pub unsafe fn getsockname(u: &UnixRef, addr: *mut c_void, len: *mut u32) -> c_int {
+    let a = match u.state() {
+        State::Fresh => Addr::Unnamed,
+        State::Bound { addr, .. } | State::Listening { addr, .. } => addr,
+        State::Stream(e) => e.local,
+        State::Msg(m) => m.local,
+    };
+    put_addr(addr, len, &a);
+    0
+}
+
+pub unsafe fn getpeername(u: &UnixRef, addr: *mut c_void, len: *mut u32) -> c_int {
+    match u.peer_addr() {
+        Some(p) => {
+            put_addr(addr, len, &p);
+            0
+        }
+        None => fail(ENOTCONN),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------- options
+
+pub unsafe fn setsockopt(
+    u: &UnixRef,
+    level: c_int,
+    name: c_int,
+    val: *const c_void,
+    len: u32,
+) -> c_int {
+    let bytes: &[u8] = if val.is_null() {
+        &[]
+    } else {
+        core::slice::from_raw_parts(val as *const u8, (len as usize).min(64))
+    };
+    use sockshim::SetOpt;
+    match sockshim::set_option(level, name, bytes) {
+        // (a connected stream's reads and writes are the descriptor code's, which has no timeout: refused, not accepted and ignored)
+        Ok(SetOpt::RcvTimeoutMs(_) | SetOpt::SndTimeoutMs(_))
+            if matches!(u.state(), State::Stream(_)) =>
+        {
+            return fail(ENOPROTOOPT)
+        }
+        Ok(SetOpt::RcvTimeoutMs(ms)) => u.rcv_ms.store(ms, Ordering::Relaxed),
+        Ok(SetOpt::SndTimeoutMs(ms)) => u.snd_ms.store(ms, Ordering::Relaxed),
+        Ok(SetOpt::SndBuf(v)) => u.sndbuf.store(v, Ordering::Relaxed),
+        Ok(SetOpt::RcvBuf(v)) => {
+            u.rcvbuf.store(v, Ordering::Relaxed);
+            // the kernel queue this end reads from takes the size (twice what was stored, as `getsockopt` reports it)
+            let want = u64::from(v).saturating_mul(2);
+            match u.state() {
+                State::Stream(e) => {
+                    let _ = rt::sys::socket_set_capacity(e.s.h, want);
+                }
+                State::Msg(m) if m.rx != 0 => {
+                    let _ = rt::sys::channel_set_capacity(m.rx, want);
+                }
+                _ => {}
+            }
+        }
+        // (TCP's options and the linger have no meaning here, and are accepted as Linux accepts them on a socket that has none)
+        Ok(_) => {}
+        Err(e) => return fail(e),
+    }
+    if level == sockshim::opt::SOL_SOCKET && name == sockshim::opt::SO_REUSEADDR {
+        u.reuse
+            .store(bytes.len() >= 4 && bytes[..4] != [0; 4], Ordering::Relaxed);
+    }
+    0
+}
+
+pub unsafe fn getsockopt(
+    u: &UnixRef,
+    level: c_int,
+    name: c_int,
+    val: *mut c_void,
+    len: *mut u32,
+) -> c_int {
+    use sockshim::opt::*;
+    if val.is_null() || len.is_null() || (*len as usize) < 4 {
+        return fail(EINVAL);
+    }
+    if level != SOL_SOCKET {
+        return fail(ENOPROTOOPT);
+    }
+    if name == SO_RCVTIMEO || name == SO_SNDTIMEO {
+        if (*len as usize) < 16 {
+            return fail(EINVAL);
+        }
+        let ms = if name == SO_RCVTIMEO {
+            u.rcv_ms.load(Ordering::Relaxed)
+        } else {
+            u.snd_ms.load(Ordering::Relaxed)
+        };
+        let tv = [(ms / 1000) as i64, ((ms % 1000) * 1000) as i64];
+        core::ptr::copy_nonoverlapping(tv.as_ptr() as *const u8, val as *mut u8, 16);
+        *len = 16;
+        return 0;
+    }
+    let v: i32 = match name {
+        SO_TYPE => u.ty.socket_type(),
+        SO_ERROR => 0,
+        SO_ACCEPTCONN => i32::from(matches!(u.state(), State::Listening { .. })),
+        SO_DOMAIN => i32::from(unixshim::AF_UNIX),
+        SO_PROTOCOL => 0,
+        SO_REUSEADDR => i32::from(u.reuse.load(Ordering::Relaxed)),
+        SO_RCVBUF => match u.rcvbuf.load(Ordering::Relaxed) {
+            0 => BUF_DEFAULT,
+            v => (v as i32).saturating_mul(2),
+        },
+        SO_SNDBUF => match u.sndbuf.load(Ordering::Relaxed) {
+            0 => BUF_DEFAULT,
+            v => (v as i32).saturating_mul(2),
+        },
+        _ => return fail(ENOPROTOOPT),
+    };
+    core::ptr::copy_nonoverlapping(v.to_ne_bytes().as_ptr(), val as *mut u8, 4);
+    *len = 4;
+    0
+}
+
+// ---------------------------------------------------------------------------------------------------------- shutdown
+
+pub fn shutdown(u: &UnixRef, how: c_int) -> c_int {
+    if !(0..=2).contains(&how) {
+        return fail(EINVAL);
+    }
+    let m = match u.state() {
+        State::Msg(m) => m,
+        // (an unconnected datagram socket has nothing to shut; a stream's own `shutdown` is the stream code's)
+        State::Fresh if u.ty == Ty::Dgram => return 0,
+        _ => return fail(ENOTCONN),
+    };
+    if u.ty != Ty::Dgram && !m.pair {
+        return fail(ENOTCONN);
+    }
+    if how == 0 || how == 2 {
+        u.flags.set(SHUT_RD, true);
+        if m.pair {
+            rt::sys::object_signal_peer(m.rx, 0, bits::PEER_SHUT_RD);
+        }
+    }
+    if how >= 1 {
+        u.shut_wr.store(true, Ordering::Relaxed);
+        if m.pair {
+            // (after the last message this end sent: the peer reads the end once its queue is empty)
+            rt::sys::object_signal_peer(m.rx, 0, bits::PEER_SHUT_WR);
+        }
+    }
+    u.changed();
+    0
+}
+
+// ---------------------------------------------------------------------------------------------------------- messages
+
+/// `MSG_*` the message calls look at.
+const MSG_PEEK: c_int = 2;
+const MSG_TRUNC: c_int = 0x20;
+const MSG_DONTWAIT: c_int = 0x40;
+const MSG_NOSIGNAL: c_int = 0x4000;
+
+/// What a `recvmsg` learns beside its bytes (`socket::RecvInfo`'s unix half).
+#[derive(Default)]
+pub struct UnixInfo {
+    /// The sender's address as `struct sockaddr_un` bytes; empty for an unnamed sender.
+    pub from: Vec<u8>,
+    pub truncated: bool,
+}
+
+/// Send `iov` on `u` (`send`, `sendto`, `sendmsg`, `write`): to `to` for a datagram socket that names one.
+pub unsafe fn sendv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, to: Option<Addr>) -> isize {
+    let Some(total) = crate::sig::iov_total(iov) else {
+        return failn(EINVAL);
+    };
+    let dontwait = flags & MSG_DONTWAIT != 0;
+    let nosignal = flags & MSG_NOSIGNAL != 0;
+    let r = send_inner(u, iov, total, dontwait, to);
+    if r < 0 && errno::get() == EPIPE && u.ty != Ty::Dgram && !nosignal {
+        crate::sig::sigpipe();
+        errno::set(EPIPE);
+    }
+    r
+}
+
+unsafe fn send_inner(
+    u: &UnixRef,
+    iov: &[[u64; 2]],
+    total: usize,
+    dontwait: bool,
+    to: Option<Addr>,
+) -> isize {
+    // (the state is copied and the use of its write end counted at one hold: a reconnect then keeps the end open until this send is over)
+    let (st, used) = {
+        let mut g = u.st.lock();
+        let used = matches!(&g.state, State::Msg(m) if !m.pair && m.tx != 0);
+        if used {
+            g.users += 1;
+        }
+        (g.state.clone(), used)
+    };
+    let r = send_inner_with(u, st, iov, total, dontwait, to);
+    if used {
+        u.st.lock().release();
+    }
+    r
+}
+
+unsafe fn send_inner_with(
+    u: &UnixRef,
+    st: State,
+    iov: &[[u64; 2]],
+    total: usize,
+    dontwait: bool,
+    to: Option<Addr>,
+) -> isize {
+    let m = match &st {
+        State::Msg(m) => Some(m),
+        _ => None,
+    };
+    match (&st, u.ty) {
+        // (a stream socket that is not connected, or a listener)
+        (State::Stream(_), _) => return failn(EISCONN),
+        (_, Ty::Stream) => return failn(if to.is_some() { EOPNOTSUPP } else { ENOTCONN }),
+        _ => {}
+    }
+    let local = m.map_or(Addr::Unnamed, |m| m.local.clone());
+    // the destination: the name given, or the peer's channel
+    let (tx, own_tx) = match (&to, m) {
+        (Some(_), Some(m)) if m.pair => return failn(EISCONN),
+        (Some(_), None) if u.ty != Ty::Dgram => return failn(ENOTCONN),
+        (Some(a), _) => match reach(a) {
+            Ok((Ty::Dgram, w)) if u.ty == Ty::Dgram => (w, true),
+            Ok((_, w)) => {
+                rt::sys::handle_close(w);
+                return failn(EPROTOTYPE);
+            }
+            Err(e) => return failn(e),
+        },
+        (None, Some(m)) if m.tx != 0 => (m.tx, false),
+        (None, _) => {
+            // (Linux's AF_UNIX answers ENOTCONN for a datagram socket too: `unix_dgram_sendmsg`)
+            return failn(ENOTCONN);
+        }
+    };
+    let r = send_to_channel(
+        u,
+        tx,
+        &local,
+        iov,
+        total,
+        dontwait,
+        u.ty == Ty::Dgram,
+        m.is_some_and(|m| m.pair),
+    );
+    if own_tx {
+        rt::sys::handle_close(tx);
+    }
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn send_to_channel(
+    u: &UnixRef,
+    tx: u64,
+    local: &Addr,
+    iov: &[[u64; 2]],
+    total: usize,
+    dontwait: bool,
+    datagram: bool,
+    pair: bool,
+) -> isize {
+    if total > unixshim::DGRAM_MAX {
+        return failn(EMSGSIZE);
+    }
+    if u.shut_wr.load(Ordering::Relaxed) {
+        return failn(EPIPE);
+    }
+    // the record: the sender's name, then the bytes (no lock is held while they are copied)
+    let mut msg: Vec<u8> = Vec::new();
+    if msg
+        .try_reserve_exact(unixshim::DGRAM_HEADER_MAX + total)
+        .is_err()
+    {
+        return failn(ENOBUFS);
+    }
+    if let Err(e) = unixshim::encode_dgram_header(local, &mut msg) {
+        return failn(e);
+    }
+    for v in iov {
+        if v[1] > 0 {
+            msg.extend_from_slice(core::slice::from_raw_parts(
+                v[0] as *const u8,
+                v[1] as usize,
+            ));
+        }
+    }
+    let ms = u.snd_ms.load(Ordering::Relaxed);
+    let deadline = deadline_of(ms);
+    let nonblock = dontwait || u.nonblocking();
+    loop {
+        let s = signals_of(tx);
+        if pair && s & bits::PEER_SHUT_RD != 0 {
+            return failn(EPIPE);
+        }
+        let r = rt::sys::channel_write(tx, msg.as_ptr(), msg.len(), core::ptr::null(), 0);
+        match Status::from_code(r.status) {
+            Some(Status::Ok) => return total as isize,
+            Some(Status::ShouldWait) => {
+                if nonblock {
+                    return failn(EAGAIN);
+                }
+                // a full receiver: wait for room
+                if let Err(e) = wait_items(
+                    &[(tx, sig::WRITABLE | sig::PEER_CLOSED | bits::PEER_SHUT_RD)],
+                    deadline,
+                    ms,
+                ) {
+                    return failn(e);
+                }
+            }
+            Some(Status::PeerClosed) => {
+                return failn(if datagram && !pair {
+                    ECONNREFUSED
+                } else {
+                    EPIPE
+                });
+            }
+            _ => return failn(unixshim::write_errno(r.status, false)),
+        }
+    }
+}
+
+/// Take one record from `rx`: its sender and bytes; `peek` leaves it queued. `Ok(None)`: none waits. A record no sender here would write is dropped (anything may be written to a
+/// node's handle).
+fn take_record(rx: u64, peek: bool) -> Result<Option<(Addr, Vec<u8>)>, c_int> {
+    loop {
+        let mut hs = [0u64; rt::abi::limits::MAX_MSG_HANDLES];
+        // the size first, so that a message of 64 KiB costs a buffer of its own size and a short one a short buffer
+        let mut size = 0usize;
+        let mut buf: Vec<u8> = Vec::new();
+        for _ in 0..4 {
+            let want = size.max(64);
+            buf.clear();
+            if buf.try_reserve_exact(want).is_err() {
+                return Err(ENOMEM);
+            }
+            buf.resize(want, 0);
+            let r = if peek {
+                rt::sys::channel_peek(rx, buf.as_mut_ptr(), buf.len())
+            } else {
+                rt::sys::channel_read(rx, buf.as_mut_ptr(), buf.len(), hs.as_mut_ptr(), hs.len())
+            };
+            match Status::from_code(r.status) {
+                Some(Status::Ok) => {
+                    if !peek {
+                        for &h in &hs[..r.a2.min(hs.len())] {
+                            rt::sys::handle_close(h);
+                        }
+                    }
+                    let n = r.a1;
+                    if n > buf.len() {
+                        // (a peek of a larger message: ask again with room)
+                        size = n;
+                        continue;
+                    }
+                    buf.truncate(n);
+                    match unixshim::decode_dgram(&buf) {
+                        Some((from, at)) => {
+                            buf.drain(..at);
+                            return Ok(Some((from, buf)));
+                        }
+                        None => {
+                            // junk: take it out of the queue, and look again
+                            if peek {
+                                let _ = take_record_whole(rx, &mut hs);
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some(Status::BufferTooSmall) => {
+                    size = r.a1.max(want * 2);
+                    continue;
+                }
+                Some(Status::ShouldWait | Status::PeerClosed) => return Ok(None),
+                _ => return Err(unixshim::write_errno(r.status, false)),
+            }
+        }
+    }
+}
+
+/// Read a message of any size from `rx` and drop it, its handles closed.
+fn take_record_whole(rx: u64, hs: &mut [u64]) -> bool {
+    let mut big: Vec<u8> = Vec::new();
+    if big
+        .try_reserve_exact(rt::abi::limits::MAX_MSG_BYTES)
+        .is_err()
+    {
+        return false;
+    }
+    big.resize(rt::abi::limits::MAX_MSG_BYTES, 0);
+    let r = rt::sys::channel_read(rx, big.as_mut_ptr(), big.len(), hs.as_mut_ptr(), hs.len());
+    if r.status == 0 {
+        for &h in &hs[..r.a2.min(hs.len())] {
+            rt::sys::handle_close(h);
+        }
+        return true;
+    }
+    false
+}
+
+/// Receive into `iov` (`recv`, `recvfrom`, `recvmsg`, `read`).
+pub unsafe fn recvv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, info: &mut UnixInfo) -> isize {
+    let Some(_total) = crate::sig::iov_total(iov) else {
+        return failn(EINVAL);
+    };
+    let st = u.state();
+    let (rx, mend) = match &st {
+        State::Msg(m) => (m.rx, Some(m.clone())),
+        State::Stream(_) => return failn(EINVAL), // (the stream code's)
+        // (a datagram socket that was never bound or connected has nothing to read from: it waits, or is `EAGAIN`)
+        _ if u.ty == Ty::Dgram => (0, None),
+        _ => return failn(ENOTCONN),
+    };
+    let peek = flags & MSG_PEEK != 0;
+    let nonblock = flags & MSG_DONTWAIT != 0 || u.nonblocking();
+    let ms = u.rcv_ms.load(Ordering::Relaxed);
+    let deadline = deadline_of(ms);
+    loop {
+        // (a `shutdown(SHUT_RD)` ends every read)
+        if u.flags.get(SHUT_RD) {
+            return 0;
+        }
+        if rx == 0 {
+            // an unbound datagram socket that is not connected has nothing to read from, now or ever
+            if nonblock {
+                return failn(EAGAIN);
+            }
+            if let Err(e) = wait_items(&[], deadline, ms) {
+                return failn(e);
+            }
+            continue;
+        }
+        // (the signals are read **before** the queue: the end that was marked before an empty look is the end of the messages)
+        let s = match &mend {
+            Some(m) => rx_trusted(m, u.ty, signals_of(rx)),
+            None => 0,
+        };
+        match take_record(rx, peek) {
+            Ok(Some((from, data))) => {
+                let n = scatter(&data, iov);
+                info.from = if from == Addr::Unnamed {
+                    Vec::new()
+                } else {
+                    unixshim::format_sockaddr_un(&from)
+                };
+                info.truncated = n < data.len();
+                return if flags & MSG_TRUNC != 0 {
+                    data.len() as isize
+                } else {
+                    n as isize
+                };
+            }
+            Ok(None) => {
+                if s & (sig::PEER_CLOSED | bits::PEER_SHUT_WR) != 0 {
+                    return 0;
+                }
+                if nonblock {
+                    return failn(EAGAIN);
+                }
+                // (the description's flags are shared before the wait: a `shutdown(SHUT_RD)` by another thread rings the event)
+                if let Err(e) = u.share() {
+                    return failn(e);
+                }
+                let gate = u.flags.gate();
+                // (only what `rx_trusted` counts: a level that is not an end must not end the wait, or it would spin)
+                let mut items = alloc::vec![(
+                    rx,
+                    sig::READABLE
+                        | mend.as_ref().map_or(0, |m| {
+                            rx_trusted(m, u.ty, sig::PEER_CLOSED | bits::PEER_SHUT_WR)
+                        })
+                )];
+                if let Some(b) = gate.shut_rd_binding() {
+                    items.push(b);
+                }
+                if let Err(e) = wait_items(&items, deadline, ms) {
+                    return failn(e);
+                }
+            }
+            Err(e) => return failn(e),
+        }
+    }
+}
+
+/// The signals of a message socket's read end that mean something about its peer. On a socket that is not one of a pair (a bound datagram socket) the end's `PEER_CLOSED`
+/// is only the node's holders going away and its user bits are set by any connector, so neither is the end of the messages; on a datagram pair a closed peer is not an end
+/// either (Linux blocks), an explicit `shutdown` of the peer is.
+fn rx_trusted(m: &MsgEnd, ty: Ty, rx: u32) -> u32 {
+    if !m.pair {
+        rx & !(sig::PEER_CLOSED | bits::PEER_SHUT_WR)
+    } else if ty == Ty::Dgram {
+        rx & !sig::PEER_CLOSED
+    } else {
+        rx
+    }
+}
+
+unsafe fn scatter(src: &[u8], iov: &[[u64; 2]]) -> usize {
+    let mut done = 0;
+    for v in iov {
+        if done == src.len() {
+            break;
+        }
+        let n = (v[1] as usize).min(src.len() - done);
+        if n > 0 {
+            core::ptr::copy_nonoverlapping(src[done..].as_ptr(), v[0] as *mut u8, n);
+            done += n;
+        }
+    }
+    done
+}
+
+/// `sendto` and `sendmsg` of a socket that is not a connected stream: `name` is the destination (or none).
+pub(crate) unsafe fn send_msg(
+    u: &UnixRef,
+    iov: &[[u64; 2]],
+    flags: c_int,
+    name: *const c_void,
+    namelen: u32,
+) -> isize {
+    let (dontwait, nosignal) = match crate::socket::send_flags(flags) {
+        Ok(f) => f,
+        Err(e) => return failn(e),
+    };
+    let to = if name.is_null() || namelen == 0 {
+        None
+    } else {
+        match addr_arg(name, namelen).and_then(Addr::named) {
+            Ok(a) => Some(a),
+            Err(e) => return failn(e),
+        }
+    };
+    sendv(
+        u,
+        iov,
+        if dontwait { MSG_DONTWAIT } else { 0 } | if nosignal { MSG_NOSIGNAL } else { 0 },
+        to,
+    )
+}
+
+/// `recvfrom` and `recvmsg` of a socket that is not a connected stream: the sender's name goes to `name` (`*namelen` bytes of room; 0 when the sender has none). The second is whether the
+/// message was cut.
+pub(crate) unsafe fn recv_msg(
+    u: &UnixRef,
+    iov: &[[u64; 2]],
+    flags: c_int,
+    name: *mut c_void,
+    namelen: *mut u32,
+) -> (isize, bool) {
+    if let Err(e) = crate::socket::recv_flags(flags) {
+        return (failn(e), false);
+    }
+    let mut info = UnixInfo::default();
+    let r = recvv(u, iov, flags, &mut info);
+    if r >= 0 && !name.is_null() && !namelen.is_null() {
+        let n = (*namelen as usize).min(info.from.len());
+        core::ptr::copy_nonoverlapping(info.from.as_ptr(), name as *mut u8, n);
+        *namelen = info.from.len() as u32;
+    }
+    (r, info.truncated)
+}
+
+/// `read` and `write` of a descriptor of a socket that is not a connected stream.
+pub unsafe fn read(u: &UnixRef, buf: *mut c_void, n: usize) -> isize {
+    let iov = [[buf as u64, n as u64]];
+    let mut info = UnixInfo::default();
+    if matches!(
+        u.state(),
+        State::Stream(_) | State::Fresh | State::Bound { .. } | State::Listening { .. }
+    ) && u.ty == Ty::Stream
+    {
+        return failn(EINVAL);
+    }
+    recvv(u, &iov, 0, &mut info)
+}
+
+pub unsafe fn write(u: &UnixRef, buf: *const c_void, n: usize) -> isize {
+    let iov = [[buf as u64, n as u64]];
+    sendv(u, &iov, 0, None)
+}
+
+// ---------------------------------------------------------------------------------------------------------- fcntl, ioctl
+
+pub fn fcntl(u: &UnixRef, cmd: c_int, arg: c_int) -> c_int {
+    const O_NONBLOCK: c_int = 0o4000;
+    match cmd {
+        3 => 2 | if u.nonblocking() { O_NONBLOCK } else { 0 },
+        4 => {
+            u.flags.set(NONBLOCK, arg & O_NONBLOCK != 0);
+            0
+        }
+        1 | 2 => 0,
+        _ => fail(EINVAL),
+    }
+}
+
+/// `FIONREAD` (`outq` false) and `SIOCOUTQ`: a message socket's `FIONREAD` is the size of the next message's bytes, its `SIOCOUTQ` 0 (a send is one message to the peer's queue); a socket that
+/// is not connected holds nothing.
+pub fn count(u: &UnixRef, outq: bool) -> Result<c_int, c_int> {
+    match u.state() {
+        State::Msg(m) if m.rx != 0 => {
+            if outq {
+                return Ok(0);
+            }
+            let mut probe = [0u8; unixshim::DGRAM_HEADER_MAX];
+            let r = rt::sys::channel_peek(m.rx, probe.as_mut_ptr(), probe.len());
+            if r.status != 0 {
+                return Ok(0);
+            }
+            let header =
+                unixshim::decode_dgram(&probe[..r.a1.min(probe.len())]).map_or(0, |(_, at)| at);
+            Ok(r.a1.saturating_sub(header).min(c_int::MAX as usize) as c_int)
+        }
+        State::Listening { .. } => Err(EINVAL),
+        _ => Ok(0),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------- poll
+
+/// What `poll` and epoll are told of the socket, asked for `want`.
+pub fn look(u: &UnixObj, want: i16) -> Result<Look, c_int> {
+    let st = u.state();
+    let local = Local {
+        shut_rd: u.flags.get(SHUT_RD),
+        shut_wr: u.shut_wr.load(Ordering::Relaxed),
+        ..Local::default()
+    };
+    match st {
+        State::Stream(e) => Ok(e.s.look(want)),
+        State::Fresh | State::Bound { .. } => {
+            // (a stream that was never connected is hung up; a datagram socket can always send)
+            let now = if u.ty == Ty::Dgram {
+                sockshim::POLLOUT
+            } else {
+                sockshim::POLLOUT | sockshim::POLLHUP
+            };
+            Ok(Look {
+                now,
+                always: now,
+                watch: Vec::new(),
+            })
+        }
+        State::Listening { rd, .. } => {
+            let (rxm, _) = unixshim::signals_to_watch(MsgKind::Listener, want, false, local);
+            let rx = signals_of(rd);
+            Ok(Look {
+                now: unixshim::events(MsgKind::Listener, rx, None, local),
+                always: 0,
+                watch: alloc::vec![Watch {
+                    object: rd,
+                    mask: rxm
+                }],
+            })
+        }
+        State::Msg(m) => {
+            let has_tx = m.tx != 0;
+            let (rxm, txm) = unixshim::signals_to_watch(MsgKind::Message, want, has_tx, local);
+            let rx = if m.rx != 0 {
+                rx_trusted(&m, u.ty, signals_of(m.rx))
+            } else {
+                0
+            };
+            let tx = has_tx.then(|| signals_of(m.tx));
+            let mut watch = Vec::new();
+            if m.rx != 0 && m.rx == m.tx {
+                // (a pair's one handle carries both directions' signals: one binding)
+                if rxm | txm != 0 {
+                    watch.push(Watch {
+                        object: m.rx,
+                        mask: rxm | txm,
+                    });
+                }
+            } else {
+                if m.rx != 0 && rxm != 0 {
+                    watch.push(Watch {
+                        object: m.rx,
+                        mask: rxm,
+                    });
+                }
+                if has_tx && txm != 0 {
+                    watch.push(Watch {
+                        object: m.tx,
+                        mask: txm,
+                    });
+                }
+            }
+            // (a `shutdown(SHUT_RD)` by another process that holds the socket: its event says so)
+            if !local.shut_rd {
+                if let Some((object, mask)) = u.flags.gate().shut_rd_binding() {
+                    watch.push(Watch { object, mask });
+                }
+            }
+            Ok(Look {
+                now: unixshim::events(MsgKind::Message, rx, tx, local),
+                always: unixshim::events(MsgKind::Message, 0, has_tx.then_some(0), local),
+                watch,
+            })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------- the bundle (DSC2)
+
+/// What a description is, for a bundle record: `(role, local, peer, handles)`. `handles` are the ones a duplicate is made of, in the record's order.
+pub(crate) struct Described {
+    pub role: u8,
+    pub local: Addr,
+    pub peer: Option<Addr>,
+    pub handles: [u64; 2],
+}
+
+pub(crate) mod role {
+    pub const FRESH: u8 = 0;
+    pub const BOUND: u8 = 1;
+    pub const LISTENING: u8 = 2;
+    pub const STREAM: u8 = 3;
+    pub const MSG_PAIR: u8 = 4;
+    pub const MSG_SPLIT: u8 = 5;
+    pub const MSG_RX: u8 = 6;
+    pub const MSG_TX: u8 = 7;
+    pub const MSG_NONE: u8 = 8;
+}
+
+impl UnixObj {
+    pub(crate) fn describe(&self) -> Described {
+        match self.state() {
+            State::Fresh => Described {
+                role: role::FRESH,
+                local: Addr::Unnamed,
+                peer: None,
+                handles: [0; 2],
+            },
+            State::Bound { addr, rd } => Described {
+                role: role::BOUND,
+                local: addr,
+                peer: None,
+                handles: [rd, 0],
+            },
+            State::Listening { addr, rd } => Described {
+                role: role::LISTENING,
+                local: addr,
+                peer: None,
+                handles: [rd, 0],
+            },
+            State::Stream(e) => {
+                // (the side channel is the only handle that is not the stream's; it is the last of the owned ones)
+                let side = self.st.lock().owned.last().copied().unwrap_or(0);
+                Described {
+                    role: role::STREAM,
+                    local: e.local,
+                    peer: Some(e.peer),
+                    handles: [e.s.h, side],
+                }
+            }
+            State::Msg(m) => {
+                let (role, handles) = match (m.rx, m.tx) {
+                    (0, 0) => (role::MSG_NONE, [0, 0]),
+                    (a, b) if a == b => (role::MSG_PAIR, [a, 0]),
+                    (a, 0) => (role::MSG_RX, [a, 0]),
+                    (0, b) => (role::MSG_TX, [b, 0]),
+                    (a, b) => (role::MSG_SPLIT, [a, b]),
+                };
+                Described {
+                    role,
+                    local: m.local,
+                    peer: m.peer,
+                    handles,
+                }
+            }
+        }
+    }
+}
+
+/// Make a description from a bundle record: the role's handles are this process's now. `nonblock`, `shut_rd` and `shut_wr` are the record's own bits (used when it has no
+/// shared event); `ev` is the shared flags' event, taken if it can be.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn from_record(
+    ty: Ty,
+    role: u8,
+    local: Addr,
+    peer: Option<Addr>,
+    handles: &[u64],
+    ev: Option<u64>,
+    nonblock: bool,
+    shut_rd: bool,
+    shut_wr: bool,
+) -> Option<UnixRef> {
+    let (state, owned): (State, Vec<u64>) = match role {
+        role::FRESH => (State::Fresh, Vec::new()),
+        role::BOUND => (
+            State::Bound {
+                addr: local.clone(),
+                rd: *handles.first()?,
+            },
+            alloc::vec![handles[0]],
+        ),
+        role::LISTENING => (
+            State::Listening {
+                addr: local.clone(),
+                rd: *handles.first()?,
+            },
+            alloc::vec![handles[0]],
+        ),
+        role::STREAM => {
+            // (the kernel socket belongs to the stream; the side channel to the description)
+            let u = UnixObj::new(
+                Ty::Stream,
+                nonblock,
+                State::Fresh,
+                alloc::vec![*handles.get(1)?],
+            );
+            let s = fd::pair_stream(handles[0], nonblock, u.uid);
+            if !ev.is_some_and(|e| s.flags.take_event(e, handles)) {
+                if let Some(e) = ev {
+                    rt::sys::handle_close(e);
+                }
+                s.flags.set(NONBLOCK, nonblock);
+                s.flags.set(SHUT_RD, shut_rd);
+            }
+            s.shut_wr.store(shut_wr, Ordering::Relaxed);
+            u.st.lock().state = State::Stream(StreamEnd {
+                s,
+                local,
+                peer: peer.unwrap_or(Addr::Unnamed),
+            });
+            return Some(u);
+        }
+        role::MSG_PAIR => (
+            State::Msg(MsgEnd {
+                rx: *handles.first()?,
+                tx: handles[0],
+                pair: peer.is_some() && ty != Ty::Dgram || peer == Some(Addr::Unnamed),
+                local: local.clone(),
+                peer: peer.clone(),
+            }),
+            alloc::vec![handles[0]],
+        ),
+        role::MSG_SPLIT => (
+            State::Msg(MsgEnd {
+                rx: *handles.first()?,
+                tx: *handles.get(1)?,
+                pair: false,
+                local: local.clone(),
+                peer: peer.clone(),
+            }),
+            alloc::vec![handles[0], handles[1]],
+        ),
+        role::MSG_RX => (
+            State::Msg(MsgEnd {
+                rx: *handles.first()?,
+                tx: 0,
+                pair: false,
+                local: local.clone(),
+                peer: None,
+            }),
+            alloc::vec![handles[0]],
+        ),
+        role::MSG_TX => (
+            State::Msg(MsgEnd {
+                rx: 0,
+                tx: *handles.first()?,
+                pair: false,
+                local: local.clone(),
+                peer: peer.clone(),
+            }),
+            alloc::vec![handles[0]],
+        ),
+        role::MSG_NONE => (
+            State::Msg(MsgEnd {
+                rx: 0,
+                tx: 0,
+                pair: false,
+                local: local.clone(),
+                peer: None,
+            }),
+            Vec::new(),
+        ),
+        _ => return None,
+    };
+    let u = UnixObj::new(ty, nonblock, state, owned);
+    if !ev.is_some_and(|e| u.flags.take_event(e, handles)) {
+        if let Some(e) = ev {
+            rt::sys::handle_close(e);
+        }
+        u.flags.set(NONBLOCK, nonblock);
+        u.flags.set(SHUT_RD, shut_rd);
+    }
+    u.shut_wr.store(shut_wr, Ordering::Relaxed);
+    Some(u)
+}

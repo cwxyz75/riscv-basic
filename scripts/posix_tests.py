@@ -27,6 +27,7 @@ every case with `main` renamed, runs it, and prints the transcript the OS's `cte
     posix_tests.py --memfd-c          print the host's transcript of `libc/tests/c/memfd.c` (`ctest memfd run`, DSC5; a Linux host's: macOS has no `memfd_create`)
     posix_tests.py --msgs-c           print the host's transcript of `libc/tests/c/msgs.c` (`ctest msgs run`, SKT4; a Linux host's: `msgs.expected`)
     posix_tests.py --msgs-rcvbuf-c    print the host's transcript of `ctest msgs rcvbuf` (SO_RCVBUF holds more than 64 KiB; `msgs_rcvbuf.expected`)
+    posix_tests.py --unix-c           print the host's transcript of `libc/tests/c/unix.c` (`ctest unix run`, SKT7; a Linux host's: `unix.expected`)
     posix_tests.py --pipes-c          print the host's transcript of `libc/tests/c/pipes.c` (`ctest pipes run`, SKT4; a Linux host's: `pipes.expected`)
     posix_tests.py --cloexec-c        print the host's transcript of `libc/tests/c/cloexec.c` (`ctest cloexec flags`, DSC1; a Linux host's)
     posix_tests.py --wait-self-test   (the epic gate, job `host (rest, 2)`) run the programs of the waiting calls on a Linux host and require their committed transcripts
@@ -349,6 +350,8 @@ def wait_self_test():
     wait_c_expected("msgs", "run")
     wait_c_expected("msgs", "msgs", "rcvbuf", expected="msgs_rcvbuf.expected")
     wait_c_expected("pipes", "run")
+    # SKT7: AF_UNIX streams, datagrams and sequenced packets by path, abstract name and socketpair (Linux is the oracle; run in /tmp)
+    wait_c_expected("unix", "run", "/tmp")
     wait_c_expected("limits")
     # STR13: the locks program on the host is the oracle of the OS's locks: it must pass there
     host_locks_c_transcript()
@@ -516,6 +519,8 @@ if __name__ == "__main__":
         print("\n".join(host_wait_c_transcript("msgs", "run")))
     elif "--msgs-rcvbuf-c" in sys.argv:
         print("\n".join(host_wait_c_transcript("msgs", "msgs", "rcvbuf")))
+    elif "--unix-c" in sys.argv:
+        print("\n".join(host_wait_c_transcript("unix", "run", "/tmp")))
     elif "--pipes-c" in sys.argv:
         print("\n".join(host_wait_c_transcript("pipes", "run")))
     elif "--paths-c" in sys.argv:

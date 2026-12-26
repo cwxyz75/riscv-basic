@@ -18,6 +18,7 @@ kshared = { path = "../kshared" }
 waitcore = { path = "../waitcore" }
 libm = "0.2"
 sockshim = { path = "../sockshim" }
+unixshim = { path = "../unixshim" }
 pathres = { path = "../pathres" }
 mapcore = { path = "../mapcore" }
 fdtable = { path = "../fdtable" }

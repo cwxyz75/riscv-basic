@@ -65,6 +65,9 @@ pub mod flags {
     /// record is the description's event, whose user bits are the flags, and those bits, not these, are what the description's flags are. A pipe's end, an
     /// eventfd, a timerfd, a signalfd or a pidfd can have it; a record of another kind that has it is refused.
     pub const SHARED: u32 = 1 << 31;
+    /// An AF_UNIX socket (SKT7): `O_NONBLOCK`, and the two halves shut.
+    pub const UNIX_SHUT_RD: u32 = 1 << 3;
+    pub const UNIX_SHUT_WR: u32 = 1 << 4;
     /// A pidfd whose process was known to be over when the record was made (no handle: it was not kept).
     pub const PID_ENDED: u32 = 1 << 1;
 }
@@ -144,6 +147,14 @@ pub enum Body<'a> {
     Pid { pid: u32, koid: u64 },
     /// A memfd (DSC5): its VMO and its stream (2 handles, in that order). The seals are the VMO's own, whoever holds it.
     Memfd,
+    /// An AF_UNIX socket (SKT7): `ty` (1 stream, 2 datagram, 5 sequenced packet), `role` (what it is and so which handles it holds, see [`unix_role_handles`]), its own name and its peer's, as
+    /// `struct sockaddr_un` bytes (at most [`MAX_UNIX_ADDR`] each; the peer's only when `has_peer`).
+    Unix {
+        ty: u8,
+        role: u8,
+        local: &'a [u8],
+        peer: Option<&'a [u8]>,
+    },
     /// An epoll set (no handle). Its registrations follow, in [`Body::EpollRegs`] records, which the receiver applies last.
     Epoll,
     /// Registrations of the epoll set at descriptor `set`.
@@ -165,6 +176,22 @@ const K_ALIAS: u16 = 8;
 const K_CWD: u16 = 9;
 const K_PID: u16 = 10;
 const K_MEMFD: u16 = 11;
+const K_UNIX: u16 = 12;
+
+/// The longest `struct sockaddr_un` a record carries (the family and 108 bytes of path).
+pub const MAX_UNIX_ADDR: usize = 110;
+
+/// How many handles an AF_UNIX record of `role` holds (the shared flags' event not counted), or `None` for a role that does not exist. The roles: 0 a socket that was only made, 1 bound, 2 listening
+/// (1 handle, the channel it reads), 3 a connected stream (its kernel socket and its side channel), 4 a message socket whose one channel end is both its reading and its writing end, 5 one
+/// that reads one channel and writes another (2), 6 one that only reads, 7 one that only writes (1), 8 neither.
+pub const fn unix_role_handles(role: u8) -> Option<usize> {
+    match role {
+        0 | 8 => Some(0),
+        1 | 2 | 4 | 6 | 7 => Some(1),
+        3 | 5 => Some(2),
+        _ => None,
+    }
+}
 
 /// Why a record or a message could not be written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -329,6 +356,30 @@ impl Writer {
                 K_PID
             }
             Body::Memfd => K_MEMFD,
+            Body::Unix {
+                ty,
+                role,
+                local,
+                peer,
+            } => {
+                let p = peer.unwrap_or(&[]);
+                if local.len() > MAX_UNIX_ADDR || p.len() > MAX_UNIX_ADDR {
+                    return Err(Error::TooBig);
+                }
+                put(
+                    &mut b,
+                    &[
+                        *ty,
+                        *role,
+                        local.len() as u8,
+                        u8::from(peer.is_some()),
+                        p.len() as u8,
+                    ],
+                )?;
+                put(&mut b, local)?;
+                put(&mut b, p)?;
+                K_UNIX
+            }
             Body::Epoll => K_EPOLL,
             Body::EpollRegs { .. } | Body::Alias { .. } | Body::Cwd { .. } => {
                 return Err(Error::Invalid)
@@ -517,7 +568,7 @@ impl Decoder {
         // (the shared flags' event is a handle beyond the kind's own)
         let shared = flags & flags::SHARED != 0;
         let (flags, handles, event) =
-            if shared && matches!(kind, K_PIPE | K_EVENT | K_TIMER | K_SIGNAL | K_PID) {
+            if shared && matches!(kind, K_PIPE | K_EVENT | K_TIMER | K_SIGNAL | K_PID | K_UNIX) {
                 match handles.split_last() {
                     Some((&ev, rest)) => (flags & !flags::SHARED, rest, Some(ev)),
                     None => return false,
@@ -558,6 +609,14 @@ impl Decoder {
                 true,
             ),
             K_MEMFD => (handles.len() == 2, 0, true),
+            // (the role says how many handles; `body` checks the role itself, and here the count is made to agree)
+            K_UNIX => (
+                body.get(1)
+                    .and_then(|&r| unix_role_handles(r))
+                    .is_some_and(|n| n == handles.len()),
+                flags::NONBLOCK | flags::UNIX_SHUT_RD | flags::UNIX_SHUT_WR,
+                true,
+            ),
             K_EPOLL => (handles.is_empty(), 0, true),
             K_ALIAS => (handles.is_empty(), 0, true),
             K_EPOLL_REGS => (handles.is_empty(), 0, false),
@@ -654,6 +713,28 @@ impl Decoder {
                     K_EVENT => Body::Event,
                     K_MEMFD => Body::Memfd,
                     _ => Body::Epoll,
+                }
+            }
+            K_UNIX => {
+                if b.len() < 5 {
+                    return None;
+                }
+                let (ty, role, ln, has, pn) = (b[0], b[1], b[2] as usize, b[3], b[4] as usize);
+                if !matches!(ty, 1 | 2 | 5)
+                    || unix_role_handles(role).is_none()
+                    || has > 1
+                    || (has == 0 && pn != 0)
+                    || ln > MAX_UNIX_ADDR
+                    || pn > MAX_UNIX_ADDR
+                    || b.len() != 5 + ln + pn
+                {
+                    return None;
+                }
+                Body::Unix {
+                    ty,
+                    role,
+                    local: &b[5..5 + ln],
+                    peer: (has == 1).then(|| &b[5 + ln..]),
                 }
             }
             K_PID => {
