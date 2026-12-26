@@ -32937,7 +32937,8 @@ fn socket_set_capacity_checks_its_arguments() -> Outcome {
 /// count are the host model's: `kcore/tests/wait_threshold_model.rs`.)
 fn object_wait_bytes_checks_its_arguments_and_waits_at_its_own_count() -> Outcome {
     let (a, b) = socket()?;
-    let e = event()?;
+    // (a channel end carries READ and WAIT, so the kind is what is wrong with it: an event has no READ, which would be ACCESS_DENIED first)
+    let (e, e2) = channel()?;
     let readable = |h: u64| sys::object_signals(h).a1 as u32 & sig::READABLE != 0;
     let later = |ms: u64| sys::clock_get() + ms;
     ensure_eq!(
@@ -33000,7 +33001,7 @@ fn object_wait_bytes_checks_its_arguments_and_waits_at_its_own_count() -> Outcom
     ensure_eq!(
         sys::object_wait_bytes(e, sig::READABLE, 4, 0, later(10)).status,
         S::WrongType.code(),
-        "an event"
+        "a channel end"
     );
     // the end's mark is 2; the waits' counts are their own
     ensure_eq!(
@@ -33053,7 +33054,7 @@ fn object_wait_bytes_checks_its_arguments_and_waits_at_its_own_count() -> Outcom
     ensure_eq!(
         st(sys::port_bind_bytes(p, e, sig::READABLE, 7, 0, 4)),
         Some(S::WrongType),
-        "a count on an event"
+        "a count on a channel end"
     );
     ensure_eq!(
         st(sys::port_bind_bytes(p, b, sig::READABLE, 7, 0, 5)),
@@ -33096,7 +33097,7 @@ fn object_wait_bytes_checks_its_arguments_and_waits_at_its_own_count() -> Outcom
         2,
         "still the mark that was set"
     );
-    for h in [a, b, e, no_wait, p] {
+    for h in [a, b, e, e2, no_wait, p] {
         sys::handle_close(h);
     }
     Ok(())
