@@ -457,9 +457,13 @@ static void datagrams(void) {
     }
 #ifndef STANDALONE
     {
-        static char big[70000];
+        /* (on the heap, not static: a static buffer is in the data every `ctest` process owns, and a fork bomb of `ctest fork` pays it in every child) */
+        enum { BIG = 70000 };
+        char *big = calloc(BIG, 1);
+        CHECKQ(big != NULL, "a buffer for the big datagrams");
         CHECKQ(sendto(d2, big, 65536, 0, (struct sockaddr *)&a1, l1) == -1 && errno == EMSGSIZE, "a datagram of 64 KiB is EMSGSIZE (its header takes room)");
-        CHECKQ(sendto(d2, big, 60000, 0, (struct sockaddr *)&a1, l1) == 60000 && recv(d1, big, sizeof big, 0) == 60000, "60,000 bytes go");
+        CHECKQ(sendto(d2, big, 60000, 0, (struct sockaddr *)&a1, l1) == 60000 && recv(d1, big, BIG, 0) == 60000, "60,000 bytes go");
+        free(big);
     }
 #endif
     close(d1);
@@ -654,8 +658,11 @@ static void two_acceptors(void) {
  * (`a_unix_stream_moves_a_mebibyte_with_no_message_to_a_server` counts the machine's `channel_call` and `channel_write` entries between its two turns: the bytes go through the kernel's
  * socket pair, and no server is asked for any of them). Prints nothing. */
 static int mebibyte(void) {
-    static char out[32768], in[32768];
+    enum { N = 32768 };
+    /* (on the heap, made before the first round: a static buffer is in the data every `ctest` process owns, and a fork bomb of `ctest fork` pays it in every child) */
+    char *out = malloc(N), *in = malloc(N);
     char turn;
+    if (out == NULL || in == NULL) return 9;
     int srv = socket(AF_UNIX, SOCK_STREAM, 0), cli = socket(AF_UNIX, SOCK_STREAM, 0);
     if (srv < 0 || cli < 0) return 10;
     if (bind_path(srv, "u_mib.sock") != 0) return 11;
@@ -667,16 +674,18 @@ static int mebibyte(void) {
     if (write(cli, "w", 1) != 1 || read_exact(acc, in, 1) != 1) return 4;
     if (write(1, "r", 1) != 1 || read(0, &turn, 1) != 1) return 5;
     for (int i = 0; i < 32; i++) {
-        memset(out, 'a' + i % 26, sizeof out);
+        memset(out, 'a' + i % 26, N);
         out[i] = 'z';
-        if (write(cli, out, sizeof out) != (ssize_t)sizeof out) return 6;
-        if (read_exact(acc, in, sizeof in) != (int)sizeof in || memcmp(in, out, sizeof in) != 0) return 7;
+        if (write(cli, out, N) != (ssize_t)N) return 6;
+        if (read_exact(acc, in, N) != (int)N || memcmp(in, out, N) != 0) return 7;
     }
     if (write(1, "d", 1) != 1 || read(0, &turn, 1) != 1) return 8;
     close(acc);
     close(cli);
     close(srv);
     unlink_leaf("u_mib.sock");
+    free(out);
+    free(in);
     return 0;
 }
 
@@ -901,7 +910,7 @@ static void dgram_connected_by_the_child(void) {
     unlink_leaf("u_af5.sock");
 }
 
-/* A read that took part of a message with a descriptor leaves the rest to every holder (D33): the parent takes 3 of 6 bytes and the descriptor, and the child reads the other 3. */
+/* A read that took part of a message with a descriptor leaves the rest in the side channel's queue, for every holder (D33): the parent takes 3 of 6 bytes and the descriptor, and the child reads the other 3. */
 static void remnant_of_a_message(void) {
     int q[2], up[2], f[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, q) == 0 && pipe(up) == 0 && pipe(f) == 0, "a stream pair, and a pipe to send");
@@ -936,6 +945,57 @@ static void remnant_of_a_message(void) {
     r.msg_controllen = sizeof rc;
     CHECK(recvmsg(q[0], &r, 0) == 3 && memcmp(b, "abc", 3) == 0 && CMSG_FIRSTHDR(&r) != NULL, "the parent reads three bytes, and gets the descriptor");
     CHECK(write(up[1], "r", 1) == 1 && child_done(kid), "the child reads the other three, the parent's remnant");
+    close(q[0]);
+    close(q[1]);
+}
+
+/* D33: a message with a descriptor, read a byte or a few at a time by two holders in turn (the parent, the child, the parent...): every byte arrives once and in order, the descriptor with the
+ * first. The same with or without `unixd` (the rest of the message is in the kernel's queue, not in a process or a record). */
+static void partly_read_in_turn(void) {
+    int q[2], up[2], dn[2], f[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, q) == 0 && pipe(up) == 0 && pipe(dn) == 0 && pipe(f) == 0, "a stream pair, and pipes");
+    char data[24], ctl[CMSG_SPACE(sizeof(int))];
+    for (int i = 0; i < 24; i++) data[i] = (char)('a' + i);
+    struct iovec iov = {data, 24};
+    struct msghdr m;
+    memset(&m, 0, sizeof m);
+    memset(ctl, 0, sizeof ctl);
+    m.msg_iov = &iov;
+    m.msg_iovlen = 1;
+    m.msg_control = ctl;
+    m.msg_controllen = sizeof ctl;
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &f[0], sizeof(int));
+    CHECK(sendmsg(q[1], &m, 0) == 24, "24 bytes and a descriptor are sent");
+    CHECK(write(q[1], "XYZ", 3) == 3, "and three more, with none");
+    pid_t kid = fork();
+    if (kid == 0) {
+        char b[8];
+        /* (the child reads 5, then 1 at a time for 4, after the parent's 1) */
+        if (!told(up[0], '1')) _exit(2);
+        if (read_exact(q[0], b, 5) != 5 || memcmp(b, "bcdef", 5) != 0) _exit(3);
+        for (int i = 0; i < 4; i++)
+            if (read_exact(q[0], b, 1) != 1 || b[0] != 'g' + i) _exit(4);
+        if (write(dn[1], "2", 1) != 1 || !told(up[0], '3')) _exit(5);
+        if (read_exact(q[0], b, 3) != 3 || memcmp(b, "stu", 3) != 0) _exit(6);
+        _exit(write(dn[1], "4", 1) == 1 ? 0 : 7);
+    }
+    char b[16], rc[CMSG_SPACE(sizeof(int))];
+    struct iovec riov = {b, 1};
+    struct msghdr r;
+    memset(&r, 0, sizeof r);
+    r.msg_iov = &riov;
+    r.msg_iovlen = 1;
+    r.msg_control = rc;
+    r.msg_controllen = sizeof rc;
+    CHECK(recvmsg(q[0], &r, 0) == 1 && b[0] == 'a' && CMSG_FIRSTHDR(&r) != NULL, "the parent reads one byte, and gets the descriptor");
+    CHECK(write(up[1], "1", 1) == 1 && told(dn[0], '2'), "the child reads nine of the rest");
+    CHECK(read_exact(q[0], b, 8) == 8 && memcmp(b, "klmnopqr", 8) == 0 && write(up[1], "3", 1) == 1, "the parent reads the next eight, one call");
+    CHECK(told(dn[0], '4') && read_exact(q[0], b, 6) == 6 && memcmp(b, "vwxXYZ", 6) == 0, "the parent reads what is left of the message, and the bytes after it follow in order");
+    CHECK(child_done(kid), "the child ends well");
     close(q[0]);
     close(q[1]);
 }
@@ -1040,6 +1100,7 @@ static int afterfork(void) {
     bound_while_it_waits();
     dgram_connected_by_the_child();
     remnant_of_a_message();
+    partly_read_in_turn();
     poll_hears_the_child();
     remnant_after_scm();
     printf(failures ? "FAILED: %d\n" : "all ok\n", failures);
@@ -1067,6 +1128,7 @@ int unix_test(int argc, char **argv) {
     packets_by_path();
     two_acceptors();
     kinds_differ();
+    partly_read_in_turn();
     printf(failures ? "FAILED: %d\n" : "all ok\n", failures);
     return failures ? 1 : 0;
 }

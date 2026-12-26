@@ -25,12 +25,6 @@ const AUX_BOUND: u32 = 8;
 /// [`AUX_BOUND`] as the event's signal bit.
 pub const BOUND_BIT: u32 = bit(AUX_BOUND);
 
-/// The description event's bit for "a stream's side message is held in the record, part given" (D33): up while the record holds a remnant, so that a reader in another process, or a
-/// poll, looks at the record. Not a flag: it is not in `shared::ALL`.
-const AUX_REMNANT: u32 = 16;
-/// [`AUX_REMNANT`] as the event's signal bit.
-pub const REMNANT_BIT: u32 = bit(AUX_REMNANT);
-
 /// The description event's bit that a commit to the record pulses (D31): a poll that watches a state another holder may change (a socket not yet bound, listening or connected) is
 /// woken by it and looks again. Never left up: a level that was up would end every wait.
 /// Two bits, exactly one of them up once a commit has been made, and each commit flips them: a watcher reads which is up (before it looks at the state) and binds the other, so that a commit
@@ -188,17 +182,6 @@ impl Shared {
         }
     }
 
-    /// Raise or lower the "remnant" bit (D33), if the description has an event.
-    pub fn set_remnant(&self, on: bool) {
-        if let Some(ev) = self.event() {
-            if on {
-                sys::object_signal(ev, 0, REMNANT_BIT);
-            } else {
-                sys::object_signal(ev, REMNANT_BIT, 0);
-            }
-        }
-    }
-
     /// What a call takes at its start, for the flags it may need later.
     pub fn gate(&self) -> Gate {
         let timeouts = self.1.load(Ordering::Relaxed);
@@ -310,16 +293,6 @@ impl Gate {
                 CHANGED_A
             },
         ))
-    }
-
-    /// Is the record's remnant bit up (D33)? One `object_signals`, and only for a description with an event.
-    pub fn remnant_up(&self) -> bool {
-        self.ev != 0 && sys::object_signals(self.ev).a1 as u32 & REMNANT_BIT != 0
-    }
-
-    /// The binding that ends a read's sleep when the remnant bit rises (not while it is up: a level that is up ends every wait).
-    pub fn remnant_binding(&self) -> Option<(u64, u32)> {
-        (self.ev != 0).then_some((self.ev, REMNANT_BIT))
     }
 
     /// The binding that ends a read's sleep when `SHUT_RD` is made: the event and the signal, if the description is shared.

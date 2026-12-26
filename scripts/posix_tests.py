@@ -312,7 +312,12 @@ def host_wait_c_transcript(name, *args):
         cc = subprocess.run(["cc", "-O1", "-w", "-DSTANDALONE", "-o", exe, os.path.join(ROOT, "libc", "tests", "c", name + ".c"), "-lpthread"], capture_output=True, text=True)
         if cc.returncode != 0:
             raise SystemExit(f"could not build the host {name} program: " + cc.stderr[-600:])
-        run = subprocess.run([exe, *args], capture_output=True, text=True, timeout=60, cwd=d)
+        try:
+            run = subprocess.run([exe, *args], capture_output=True, text=True, timeout=60, cwd=d)
+        except subprocess.TimeoutExpired as e:
+            # (what it printed before it stopped says where: a hang is a failure that names its line)
+            out = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+            raise SystemExit(f"the host {name} program did not end in 60 s; it had printed:\n{out[-1500:]}")
         if run.returncode != 0:
             raise SystemExit(f"the host {name} program exited {run.returncode}: {run.stdout[-600:]}")
         return run.stdout.splitlines()

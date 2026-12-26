@@ -6,8 +6,13 @@
 //! stream, each set arriving in the call that gives its first byte, at that byte's place, once; two readers (two processes that share the description) split it, each set still
 //! arriving once with the front of its bytes. Every set of rights (a counted token) is delivered or dropped: none is left.
 //!
+//! The side channel is modelled as the kernel's queue **with prefix reads** (D33): `consume` takes the first bytes of the front message (all its rights with them) and leaves the rest
+//! queued, first, with the bytes it still has and a count of what was delivered, which the token says. No reader keeps anything: what a call does not take is in the queue.
+//!
 //! **Mutation checks** (run by hand when the receiver is changed; the result is in the pull request): reading the side channel's front before the counts (step 2 before step 1) fails
-//! `one_reader_sees_the_stream_in_order`; the sender writing the rights apart from their bytes (a socket write, then a side message with one byte) fails `rights_arrive_with_their_bytes`.
+//! `one_reader_sees_the_stream_in_order`; the sender writing the rights apart from their bytes (a socket write, then a side message with one byte) fails `rights_arrive_with_their_bytes`;
+//! a receiver that does not forget its copy when `consume` says the message went (no `rewind`) fails `two_readers_split_the_stream_and_every_set_arrives_once`; one that takes a front
+//! with no handle for a continuation fails `a_message_with_no_handle_is_junk_not_a_continuation`.
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -52,8 +57,23 @@ struct Kernel {
     written: u64,
     read: u64,
     sender_closed: bool,
-    side: VecDeque<(Vec<u8>, Rt)>,
+    side: VecDeque<SideMsg>,
     side_cap: usize,
+    next_serial: u64,
+}
+
+/// A message in the side channel's queue: what is left of its bytes (the header too, until a read took a part), its rights until a read took them, and what was delivered.
+struct SideMsg {
+    data: Vec<u8>,
+    rights: Option<Rt>,
+    serial: u64,
+    delivered: usize,
+}
+
+impl SideMsg {
+    fn token(&self) -> u64 {
+        (self.serial << 16) | self.delivered as u64
+    }
 }
 
 struct Set {
@@ -74,7 +94,6 @@ struct Sender {
 
 #[derive(Default)]
 struct Reader {
-    held: Option<Held<Rt>>,
     chunks: Vec<(Vec<u8>, Option<u32>)>,
     peeks: usize,
 }
@@ -88,6 +107,10 @@ struct Shared {
     two: bool,
     live: Rc<Cell<i64>>,
     max_ops: usize,
+    /// No other actor runs between the steps of a call (a test that sets up the queue by hand).
+    quiet: Cell<bool>,
+    /// The next `put` fails with `EFAULT` (a bad buffer).
+    fail_put: Cell<bool>,
 }
 
 struct SendW<'a>(&'a Shared);
@@ -101,7 +124,14 @@ impl SendWire for SendW<'_> {
         if k.side.len() >= k.side_cap {
             return Err((EAGAIN, rights));
         }
-        k.side.push_back((side.to_vec(), rights));
+        let serial = k.next_serial;
+        k.next_serial += 1;
+        k.side.push_back(SideMsg {
+            data: side.to_vec(),
+            rights: Some(rights),
+            serial,
+            delivered: 0,
+        });
         Ok(())
     }
 }
@@ -180,6 +210,9 @@ impl Shared {
 
     /// The other actors run: the sender, and the other reader's whole call.
     fn chaos(&self, who: usize) {
+        if self.quiet.get() {
+            return;
+        }
         let mut rng = self.rng.borrow_mut();
         let pick = rng.below(8);
         drop(rng);
@@ -214,7 +247,14 @@ impl Shared {
             out: Vec::new(),
             room,
         };
-        let got = recv(&mut w, &mut rd.held, peek).expect("recv");
+        let got = recv(&mut w, peek);
+        let got = match got {
+            Ok(g) => g,
+            Err(e) => {
+                assert_eq!(e, EFAULT, "only the injected failure");
+                return Some(true);
+            }
+        };
         let out = w.out;
         match got {
             Got::Data { n, rights } => {
@@ -270,34 +310,77 @@ impl RecvWire for RecvW<'_> {
             eof,
         })
     }
-    fn front(&mut self) -> Result<Front<Rt>, i32> {
+    fn front(&mut self) -> Result<Front, i32> {
         self.sh.chaos(self.who);
         let k = self.sh.k.borrow();
-        Ok(k.side.front().map_or(Front::None, |(b, _)| {
-            Front::Offset(decode_side_header(b).expect("a side message").0)
+        Ok(k.side.front().map_or(Front::None, |m| {
+            classify(
+                &m.data[..m.data.len().min(SIDE_HEADER)],
+                m.data.len(),
+                usize::from(m.rights.is_some()),
+                m.delivered > 0,
+                m.token(),
+            )
         }))
     }
-    fn front_bytes(&mut self) -> Result<Vec<u8>, i32> {
+    fn front_bytes(&mut self, token: u64, skip: usize, max: usize) -> Result<Option<Vec<u8>>, i32> {
+        self.sh.chaos(self.who);
         let k = self.sh.k.borrow();
-        let (b, _) = k.side.front().expect("a front");
-        Ok(decode_side(b).expect("a side message").1.to_vec())
+        Ok(k.side.front().filter(|m| m.token() == token).map(|m| {
+            let end = m.data.len().min(skip + max);
+            m.data[skip.min(end)..end].to_vec()
+        }))
     }
-    fn take(&mut self) -> Result<Option<Side<Rt>>, i32> {
+    fn consume(
+        &mut self,
+        token: u64,
+        upto: usize,
+        rights: bool,
+    ) -> Result<Option<Option<Rt>>, i32> {
         self.sh.chaos(self.who);
         let mut k = self.sh.k.borrow_mut();
-        Ok(k.side.pop_front().map(|(b, rights)| {
-            let (offset, bytes) = decode_side(&b).expect("a side message");
-            Side {
-                offset,
-                bytes: bytes.to_vec(),
-                rights,
-            }
-        }))
+        if k.side.front().is_none_or(|m| m.token() != token) {
+            return Ok(None);
+        }
+        let m = k.side.front_mut().expect("front");
+        assert_eq!(
+            m.rights.is_some(),
+            rights,
+            "rights ride with the first part only"
+        );
+        let r = m.rights.take();
+        if upto >= m.data.len() {
+            k.side.pop_front();
+        } else {
+            assert!(upto >= 1);
+            m.data.drain(..upto);
+            m.delivered += upto;
+        }
+        Ok(Some(r))
+    }
+    fn discard(&mut self, token: u64, size: usize, handles: usize) -> Result<bool, i32> {
+        self.sh.chaos(self.who);
+        let mut k = self.sh.k.borrow_mut();
+        if k.side.front().is_none_or(|m| m.token() != token) {
+            return Ok(false);
+        }
+        let m = k.side.pop_front().expect("front");
+        assert_eq!(m.data.len(), size);
+        assert_eq!(usize::from(m.rights.is_some()), handles);
+        drop(m);
+        Ok(true)
     }
     fn put(&mut self, bytes: &[u8]) -> Result<usize, i32> {
+        if self.sh.fail_put.replace(false) {
+            return Err(EFAULT);
+        }
         let n = bytes.len().min(self.room - self.out.len());
         self.out.extend_from_slice(&bytes[..n]);
         Ok(n)
+    }
+    fn rewind(&mut self, n: usize) {
+        let len = self.out.len();
+        self.out.truncate(len - n);
     }
     fn room(&self) -> usize {
         self.room - self.out.len()
@@ -335,6 +418,7 @@ fn world(seed: u64, two: bool, side_cap: usize, max_ops: usize, apart: bool) -> 
             sender_closed: false,
             side: VecDeque::new(),
             side_cap,
+            next_serial: 0,
         }),
         s: RefCell::new(Sender {
             apart,
@@ -349,6 +433,8 @@ fn world(seed: u64, two: bool, side_cap: usize, max_ops: usize, apart: bool) -> 
         two,
         live,
         max_ops,
+        quiet: Cell::new(false),
+        fail_put: Cell::new(false),
     }
 }
 
@@ -366,11 +452,7 @@ fn run(sh: &Shared) {
             0
         };
         match sh.read_once(who) {
-            Some(false) => {
-                if sh.readers[who].borrow().held.is_none() {
-                    over[who] = true;
-                }
-            }
+            Some(false) => over[who] = true,
             Some(true) => over[who] = false,
             None => {}
         }
@@ -425,7 +507,6 @@ fn check_single_with(seed: u64, side_cap: usize, apart: bool) {
     want.sort();
     seen.sort();
     assert_eq!(seen, want, "seed {seed}: every set once");
-    assert!(rd.held.is_none());
     drop(rd);
     drop(s);
     assert_eq!(sh.live.get(), 0, "seed {seed}: no rights left");
@@ -471,7 +552,6 @@ fn two_readers_split_the_stream_and_every_set_arrives_once() {
         let mut seen: Vec<u32> = Vec::new();
         for r in &sh.readers {
             let r = r.borrow();
-            assert!(r.held.is_none(), "seed {seed}: a remnant was left");
             for (chunk, id) in &r.chunks {
                 got.extend_from_slice(chunk);
                 if let Some(id) = id {
@@ -643,7 +723,12 @@ fn a_message_at_an_offset_never_written_is_dropped_with_its_rights() {
             let mut m = Vec::new();
             encode_side(off, b"junk", &mut m);
             let r = Rt::new(900, &sh.live);
-            k.side.push_back((m, r));
+            k.side.push_back(SideMsg {
+                data: m,
+                rights: Some(r),
+                serial: 0,
+                delivered: 0,
+            });
             k.sender_closed = true;
         }
         run(&sh);
@@ -653,4 +738,132 @@ fn a_message_at_an_offset_never_written_is_dropped_with_its_rights() {
             "none of its bytes were given"
         );
     }
+}
+
+/// A side message queued by hand, with `n` payload bytes `0..n` (as the sender's `send` would make it) and one set of rights, at offset 0 (due at once).
+fn queue_by_hand(sh: &Shared, n: usize, id: u32) {
+    let bytes: Vec<u8> = (0..n).map(|i| i as u8).collect();
+    let mut m = Vec::new();
+    encode_side(0, &bytes, &mut m);
+    let mut k = sh.k.borrow_mut();
+    let serial = k.next_serial;
+    k.next_serial += 1;
+    k.side.push_back(SideMsg {
+        data: m,
+        rights: Some(Rt::new(id, &sh.live)),
+        serial,
+        delivered: 0,
+    });
+}
+
+fn read_with_room(sh: &Shared, who: usize, room: usize) -> (Vec<u8>, Option<u32>) {
+    let mut w = RecvW {
+        sh,
+        who,
+        out: Vec::new(),
+        room,
+    };
+    match recv(&mut w, false).expect("recv") {
+        Got::Data { n, rights } => {
+            assert_eq!(n, w.out.len());
+            let id = match rights {
+                Delivered::Taken(r) => Some(r.id),
+                _ => None,
+            };
+            (w.out, id)
+        }
+        _ => panic!("data was due"),
+    }
+}
+
+/// D33: a side message read in part by one holder leaves the rest in the queue, so the next holder, whichever it is, gives every byte once and in order, and the rights came once, with the
+/// first byte.
+#[test]
+fn a_partly_read_side_message_is_read_by_two_holders_in_turn() {
+    for room in [1usize, 3, 7, 16, 100] {
+        let sh = world(1, true, 3, 0, false);
+        sh.quiet.set(true);
+        queue_by_hand(&sh, 200, 5);
+        sh.k.borrow_mut().sender_closed = true;
+        let mut got: Vec<u8> = Vec::new();
+        let mut rights = Vec::new();
+        let mut who = 0;
+        while !sh.k.borrow().side.is_empty() {
+            let (b, r) = read_with_room(&sh, who, room);
+            if let Some(id) = r {
+                assert!(got.is_empty(), "the rights come with the first byte");
+                rights.push(id);
+            }
+            got.extend(b);
+            // (the other holder takes the next part: the first one may be gone, or have passed the description on)
+            who = 1 - who;
+        }
+        assert_eq!(
+            got,
+            (0..200).map(|i| i as u8).collect::<Vec<u8>>(),
+            "room {room}"
+        );
+        assert_eq!(rights, vec![5]);
+        assert_eq!(sh.live.get(), 0);
+    }
+}
+
+/// D33: a copy to the caller's buffer that fails leaves the whole message queued (nothing was taken), and the next call gives it all.
+#[test]
+fn a_bad_buffer_leaves_the_side_message_queued() {
+    let sh = world(2, false, 3, 0, false);
+    sh.quiet.set(true);
+    queue_by_hand(&sh, 40, 9);
+    sh.k.borrow_mut().sender_closed = true;
+    sh.fail_put.set(true);
+    let mut w = RecvW {
+        sh: &sh,
+        who: 0,
+        out: Vec::new(),
+        room: 8,
+    };
+    assert!(matches!(recv(&mut w, false), Err(e) if e == EFAULT));
+    {
+        let k = sh.k.borrow();
+        let m = k.side.front().expect("still queued");
+        assert_eq!(
+            (m.data.len(), m.delivered, m.rights.is_some()),
+            (SIDE_HEADER + 40, 0, true)
+        );
+    }
+    let (b, r) = read_with_room(&sh, 0, 64);
+    assert_eq!((b.len(), r), (40, Some(9)));
+}
+
+/// A message with no handle is junk (it is dropped), never a continuation: the kernel says a message was partly read, the bytes never do. Also one that looks well formed but has two.
+#[test]
+fn a_message_with_no_handle_is_junk_not_a_continuation() {
+    let sh = world(3, false, 3, 0, false);
+    sh.quiet.set(true);
+    {
+        let mut k = sh.k.borrow_mut();
+        let mut m = Vec::new();
+        encode_side(0, b"hello", &mut m);
+        // (well formed, but no handle: not a message the sender made)
+        k.side.push_back(SideMsg {
+            data: m,
+            rights: None,
+            serial: 0,
+            delivered: 0,
+        });
+        k.side.push_back(SideMsg {
+            data: b"raw bytes that no sender wrote".to_vec(),
+            rights: None,
+            serial: 1,
+            delivered: 0,
+        });
+        k.next_serial = 2;
+        k.sender_closed = true;
+    }
+    queue_by_hand(&sh, 4, 6);
+    let (b, r) = read_with_room(&sh, 0, 64);
+    // (the two were dropped, the honest one given)
+    assert_eq!((b, r), (vec![0, 1, 2, 3], Some(6)));
+    assert!(sh.k.borrow().side.is_empty());
+    assert_eq!(sh.live.get(), 0);
 }

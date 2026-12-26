@@ -733,7 +733,7 @@ pub mod port_flags {
     /// the last report and the binding is then quiet until the next such mutation, whatever the level. With `ONESHOT` it is reported once and disarmed until
     /// `port_rearm`, which does not report the level. A binding made EDGE reports the bits of its mask that are set when it is made, once.
     pub const EDGE: u64 = 2;
-    /// The binding carries its own **byte count** (D32, ABI 41.1): the call's sixth word, 1 to `u32::MAX`, is the count, and the binding's READABLE means "at least that many
+    /// The binding carries its own **byte count** (D32, ABI 41.2): the call's sixth word, 1 to `u32::MAX`, is the count, and the binding's READABLE means "at least that many
     /// bytes are queued, or the stream has ended, or the peer can add no more", whatever the end's low-water mark (`SO_RCVLOWAT`, which only the end's own READABLE follows).
     /// The mask must name READABLE and the object must be a stream socket end. Without the flag the sixth word is not read.
     pub const BYTES: u64 = 4;
@@ -1727,7 +1727,7 @@ pub mod syscall {
         /// A bit set before the caller closes its end (or shuts the socket down) is seen no later than PEER_CLOSED (WRITE_CLOSED): INVARIANTS K1-ORDER.
         OBJECT_SIGNAL_PEER = 19,
         OBJECT_WAIT = 33,
-        /// `object_wait_bytes(handle, mask, deadline, bytes)` (D32, ABI 41.1): `object_wait` of a stream socket end whose READABLE means **at least `bytes` queued** (1 to `u32::MAX`; or
+        /// `object_wait_bytes(handle, mask, deadline, bytes)` (D32, ABI 41.2): `object_wait` of a stream socket end whose READABLE means **at least `bytes` queued** (1 to `u32::MAX`; or
         /// the stream has ended, or the peer can add no more) for this wait alone: the end's low-water mark (`socket_set_watermark`) is neither read nor written, so a wait is never a
         /// write to the end, and a waiter killed in it leaves nothing behind. `mask` must name READABLE (INVALID_ARGS); WRONG_TYPE for an object that is not a socket end.
         OBJECT_WAIT_BYTES = 5,
@@ -2047,8 +2047,30 @@ pub mod socket_read_flags {
 pub mod channel_read_flags {
     /// Copy the front message's bytes without taking it: nothing is held and no handle moves; the call returns the message's whole size and its handle count.
     pub const PEEK: u64 = 1;
-    /// Every bit this version defines.
-    pub const ALL: u64 = PEEK;
+    /// A read of a **prefix** (D33, ABI 41.1): a message with more bytes than `max_bytes` is not BUFFER_TOO_SMALL; the call delivers its first `max_bytes` bytes (and all its
+    /// handles) and the rest stays queued, first, as a message of its own with no handles. The caller names the message it means by its [`token`] in the bits from
+    /// [`TOKEN_SHIFT`] up (BAD_STATE, nothing changed, when the oldest message a read could take is another). With PEEK: the peek also returns the front message's token
+    /// (`a2 = handles | token << TOKEN_SHIFT`), and copies the bytes the message still has.
+    pub const PARTIAL: u64 = 2;
+    /// Every flag bit this version defines (the bits from [`TOKEN_SHIFT`] up are the token's).
+    pub const ALL: u64 = PEEK | PARTIAL;
+    /// Where the token starts in `a5` (and in a PEEK with PARTIAL's `a2`).
+    pub const TOKEN_SHIFT: u32 = 8;
+    /// The token's width in bits.
+    pub const TOKEN_BITS: u32 = 56;
+    /// The bits of the token.
+    pub const TOKEN_MASK: u64 = (1 << TOKEN_BITS) - 1;
+    /// The bits of a token that are the bytes already delivered (a message has at most `limits::MAX_MSG_BYTES`, 65,536, so a message partly read has delivered at most 65,535).
+    pub const DELIVERED_BITS: u32 = 16;
+    /// The token of a queued message: its number among those its end has queued (the low bits of it) and the bytes already delivered of it by reads of a prefix (0 for a message no
+    /// read has taken a part of). Two looks at the same message with no read between give the same token; any read that takes a message or a part of it changes the front's.
+    pub const fn token(serial: u64, delivered: usize) -> u64 {
+        ((serial << DELIVERED_BITS) | (delivered as u64 & ((1 << DELIVERED_BITS) - 1))) & TOKEN_MASK
+    }
+    /// The bytes already delivered, from a token.
+    pub const fn token_delivered(token: u64) -> usize {
+        (token & ((1 << DELIVERED_BITS) - 1)) as usize
+    }
 }
 
 /// The record `socket_readv` and `socket_writev` take (IPK3): `version`, `iov`, `iov_count`, `flags` (four words); its `size` argument is [`ARGS_BYTES`].

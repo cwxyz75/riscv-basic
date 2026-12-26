@@ -11580,6 +11580,102 @@ fn channel_syscall_errors() -> Outcome {
     Ok(())
 }
 
+/// D33 (ABI 41.1): `channel_read` with PARTIAL takes a prefix of a message and its handles, and leaves the rest queued, first, with no handles; a token that is not the front's is BAD_STATE.
+fn channel_read_prefix_keeps_the_rest_queued() -> Outcome {
+    use rt::abi::channel_read_flags as f;
+    let (a, b) = channel()?;
+    let e = event()?;
+    let list = [e];
+    ensure_eq!(
+        st(sys::channel_write(
+            a,
+            b"abcdefgh".as_ptr(),
+            8,
+            list.as_ptr(),
+            1
+        )),
+        Some(S::Ok),
+        "write"
+    );
+    ensure_eq!(
+        st(sys::channel_write(
+            a,
+            b"next".as_ptr(),
+            4,
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "write the second"
+    );
+    let mut buf = [0u8; 16];
+    let mut hs = [0u64; 2];
+    let r = sys::channel_peek_part(b, buf.as_mut_ptr(), 4);
+    ensure_eq!(
+        (
+            r.status,
+            r.a1,
+            r.a2 & 0xFF,
+            f::token_delivered(r.a2 as u64 >> f::TOKEN_SHIFT)
+        ),
+        (0, 8, 1, 0),
+        "the peek: the bytes the message has, its handle, nothing delivered"
+    );
+    ensure_eq!(&buf[..4], b"abcd", "the peek copies the bytes");
+    let t0 = r.a2 as u64 >> f::TOKEN_SHIFT;
+    let r = sys::channel_read_part(b, t0, buf.as_mut_ptr(), 3, hs.as_mut_ptr(), 0);
+    ensure_eq!(
+        (r.status, r.a1, r.a2),
+        (S::BufferTooSmall.code(), 8, 1),
+        "no room for the handle: the sizes, nothing taken"
+    );
+    let r = sys::channel_read_part(b, t0, buf.as_mut_ptr(), 3, hs.as_mut_ptr(), 2);
+    ensure_eq!(
+        (r.status, r.a1, r.a2),
+        (0, 3, 1),
+        "the prefix, with the handle"
+    );
+    ensure_eq!(&buf[..3], b"abc", "the prefix's bytes");
+    let r = sys::channel_peek_part(b, buf.as_mut_ptr(), 16);
+    let t1 = r.a2 as u64 >> f::TOKEN_SHIFT;
+    ensure_eq!(
+        (r.status, r.a1, r.a2 & 0xFF, f::token_delivered(t1)),
+        (0, 5, 0, 3),
+        "the rest is the front: no handle, three bytes delivered"
+    );
+    ensure_eq!(&buf[..5], b"defgh", "the rest's bytes");
+    let r = sys::channel_read_part(b, t0, buf.as_mut_ptr(), 16, hs.as_mut_ptr(), 2);
+    ensure_eq!(
+        r.status,
+        S::BadState.code(),
+        "the old token names nothing now"
+    );
+    let r = sys::channel_read(b, buf.as_mut_ptr(), 4, hs.as_mut_ptr(), 2);
+    ensure_eq!(
+        (r.status, r.a1, r.a2),
+        (S::BufferTooSmall.code(), 5, 0),
+        "a plain read of the rest is sized by what is left"
+    );
+    let r = sys::channel_read_part(b, t1, buf.as_mut_ptr(), 16, hs.as_mut_ptr(), 0);
+    ensure_eq!((r.status, r.a1, r.a2), (0, 5, 0), "the rest, whole");
+    ensure_eq!(&buf[..5], b"defgh", "the rest");
+    let r = sys::channel_read(b, buf.as_mut_ptr(), 16, hs.as_mut_ptr(), 2);
+    ensure_eq!(
+        (r.status, r.a1, r.a2),
+        (0, 4, 0),
+        "the message behind it was never touched"
+    );
+    // a token with no PARTIAL, and a bit no version defines
+    let r = sys::channel_read_flags(b, buf.as_mut_ptr(), 16, 1 << f::TOKEN_SHIFT);
+    ensure_eq!(r.status, S::InvalidArgs.code(), "a token with no PARTIAL");
+    ensure_eq!(
+        st(sys::handle_close(hs[0])),
+        Some(S::Ok),
+        "the handle that came with the prefix is the reader's"
+    );
+    Ok(())
+}
+
 fn channel_buffer_too_small_keeps_message() -> Outcome {
     let (a, b) = channel()?;
     let e = event()?;
@@ -43670,8 +43766,8 @@ fn memfsd_frees_an_unlinked_file_after_a_forked_private_mapping() -> Outcome {
             rt::io::nap(20);
             let now = job_use(mj, R::Pages)?.0;
             ensure!(
-                now >= base + 60,
-                "the fork holds the file after its parent ({base} to {now})"
+                now + 16 >= held,
+                "the fork holds the file after its parent ({held} held, now {now})"
             );
             end_fork()?;
         } else {
@@ -43679,20 +43775,21 @@ fn memfsd_frees_an_unlinked_file_after_a_forked_private_mapping() -> Outcome {
             rt::io::nap(20);
             let now = job_use(mj, R::Pages)?.0;
             ensure!(
-                now >= base + 60,
-                "the copy holds the file after the fork ({base} to {now})"
+                now + 16 >= held,
+                "the copy holds the file after the fork ({held} held, now {now})"
             );
             end_copy()?;
         }
         let until = sys::clock_get() + 2000;
         loop {
             let now = job_use(mj, R::Pages)?.0;
-            if now < base + 16 {
+            // (the file's 64 pages come back; memfsd's heap may have mapped one more chunk while the file was made, and keeps it, as before the baseline)
+            if now + 60 <= held {
                 break;
             }
             ensure!(
                 sys::clock_get() < until,
-                "the file's pages came back (parent first: {parent_first}; {base}, now {now})"
+                "the file's pages came back (parent first: {parent_first}; {held} held, now {now})"
             );
             rt::io::nap(2);
         }
@@ -68208,12 +68305,14 @@ fn a_program_lowered_to_one_process_gets_eagain_from_fork() -> Outcome {
 }
 
 /// OD247, OD406, QDEF1: a fork bomb stops at the allowance the request names (three processes: the program and two children, then `EAGAIN`) and never
-/// above the job the launcher makes the program's under: with that job at 64 processes, a request for 40 gives 39 children, one for none of its own the
-/// parent's 63, and one above the parent's (the wire's 65535) the parent's too. The program's job has no limit of its own (no 256, no objects).
+/// above the job the launcher makes the program's under: with that job at 32 processes, a request for 20 gives 19 children, one for none of its own the
+/// parent's 31, and one above the parent's (the wire's 65535) the parent's too. (32, not 64: a child of `ctest` costs the machine about 3 MiB of commit, its parent's whole
+/// writable footprint, and 63 of them are most of the 207 MiB the 256 MiB boot leaves the program; the limit is what the test is about, and more children only run the machine
+/// out of memory first, as `ctest` grew: 59 forks, then `ENOMEM`.) The program's job has no limit of its own (no 256, no objects).
 fn a_fork_bomb_stops_at_the_allowance() -> Outcome {
-    let under_64 = (64, u64::MAX, u64::MAX, u64::MAX);
-    for (request, want) in [(3, 2), (40, 39), (0, 63), (u16::MAX, 63)] {
-        let (code, out) = ctest_fork_via_launcher_in(b"bomb", request, under_64)?;
+    let under_32 = (32, u64::MAX, u64::MAX, u64::MAX);
+    for (request, want) in [(3, 2), (20, 19), (0, 31), (u16::MAX, 31)] {
+        let (code, out) = ctest_fork_via_launcher_in(b"bomb", request, under_32)?;
         ensure_eq!(
             code,
             0,
@@ -68222,19 +68321,19 @@ fn a_fork_bomb_stops_at_the_allowance() -> Outcome {
         ensure_eq!(
             bomb_line(&out)?,
             (want, 11),
-            "forks, then EAGAIN, for a request of {request} under 64 processes"
+            "forks, then EAGAIN, for a request of {request} under 32 processes"
         );
     }
     Ok(())
 }
 
-/// QDEF1: a program the launcher starts has the limits of the job above it and none of its own: under 64 processes a fork bomb makes 63 children, under 300
+/// QDEF1: a program the launcher starts has the limits of the job above it and none of its own: under 32 processes a fork bomb makes 31 children, under 300
 /// threads a thread bomb makes 299 beside its main thread (and the 300th is `EAGAIN`), and under 40960 pages (160 MiB) a memory hog is refused above the
 /// 136 MiB that the launcher's job used to allow (and `rt`'s heap cap of 128 MiB before that).
 fn a_launched_program_inherits_its_parents_limits() -> Outcome {
-    let (code, out) = ctest_fork_via_launcher_in(b"bomb", 0, (64, u64::MAX, u64::MAX, u64::MAX))?;
-    ensure_eq!(code, 0, "ctest fork bomb exits 0 under 64 processes");
-    ensure_eq!(bomb_line(&out)?, (63, 11), "the parent's 64, inherited");
+    let (code, out) = ctest_fork_via_launcher_in(b"bomb", 0, (32, u64::MAX, u64::MAX, u64::MAX))?;
+    ensure_eq!(code, 0, "ctest fork bomb exits 0 under 32 processes");
+    ensure_eq!(bomb_line(&out)?, (31, 11), "the parent's 32, inherited");
     let (code, out) =
         ctest_fork_via_launcher_in(b"threads", 0, (u64::MAX, 300, u64::MAX, u64::MAX))?;
     ensure_eq!(code, 0, "ctest fork threads exits 0 under 300 threads");
@@ -74682,6 +74781,10 @@ pub fn app_main() -> i32 {
         (
             "channel_buffer_too_small_keeps_message",
             channel_buffer_too_small_keeps_message,
+        ),
+        (
+            "channel_read_prefix_keeps_the_rest_queued",
+            channel_read_prefix_keeps_the_rest_queued,
         ),
         (
             "buffers_are_validated_before_a_read",
