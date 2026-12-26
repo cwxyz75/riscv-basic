@@ -1092,6 +1092,23 @@ fn open_bytes(path: &[u8], flags: c_int) -> c_int {
     }
 }
 
+/// A descriptor number made ready for a call that waits before it has what to put there (`accept`): `Err` is the `errno` of a full table. The number is not in use by anything until
+/// [`fill_reserved`] gives it its entry, and [`cancel_reserved`] gives it back.
+pub(crate) fn reserve_fd() -> Result<usize, c_int> {
+    FDS.lock().reserve(limit()).map_err(table_errno)
+}
+
+/// The entry of a number [`reserve_fd`] made.
+pub(crate) fn fill_reserved(slot: usize, e: Entry, cloexec: bool) -> c_int {
+    FDS.lock().fill_cx(slot, e, cloexec);
+    slot as c_int
+}
+
+/// A number [`reserve_fd`] made, given back.
+pub(crate) fn cancel_reserved(slot: usize) {
+    FDS.lock().cancel(slot);
+}
+
 /// `open`'s work without the descriptor: the open file description, or the `errno`. (`posix_spawn`'s `addopen` opens into a table of its own.)
 fn open_entry(table: Option<&pathres::Table>, path: &[u8], flags: c_int) -> Result<Entry, c_int> {
     let access = flags & 3;

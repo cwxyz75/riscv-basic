@@ -89,11 +89,14 @@ fn is_flag_event(ev: u64, others: &[u64]) -> bool {
 }
 
 /// The flags of one description.
-pub struct Shared(AtomicU64);
+pub struct Shared(AtomicU64, AtomicU64);
 
 impl Shared {
     pub const fn new(flags: u32) -> Shared {
-        Shared(AtomicU64::new(shared::local(flags & shared::ALL)))
+        Shared(
+            AtomicU64::new(shared::local(flags & shared::ALL)),
+            AtomicU64::new(0),
+        )
     }
 
     /// The flags of a description another process shares, from its event (`ev`, which is ours: the handle is closed with this): the description's flags are the
@@ -149,18 +152,28 @@ impl Shared {
 
     /// What a call takes at its start, for the flags it may need later.
     pub fn gate(&self) -> Gate {
+        let timeouts = self.1.load(Ordering::Relaxed);
         match decode(self.0.load(Ordering::SeqCst)) {
             Word::Local(f) => Gate {
                 ev: 0,
                 local: f,
                 dontwait: false,
+                timeouts,
             },
             Word::Shared(ev) => Gate {
                 ev,
                 local: 0,
                 dontwait: false,
+                timeouts,
             },
         }
+    }
+
+    /// `SO_RCVTIMEO` and `SO_SNDTIMEO` of the description, in milliseconds (0: none), for the stream reads and writes that wait. They are this process's own: a
+    /// description another process holds has its own copy of them, as the options of a descriptor that crossed `fork` are copies.
+    pub fn set_timeouts(&self, rcv_ms: u64, snd_ms: u64) {
+        let w = (rcv_ms.min(u64::from(u32::MAX)) << 32) | snd_ms.min(u64::from(u32::MAX));
+        self.1.store(w, Ordering::Relaxed);
     }
 }
 
@@ -180,6 +193,8 @@ pub struct Gate {
     local: u32,
     /// The call itself says not to wait (`MSG_DONTWAIT`).
     dontwait: bool,
+    /// `SO_RCVTIMEO` (high half) and `SO_SNDTIMEO` (low half) in milliseconds.
+    timeouts: u64,
 }
 
 impl Gate {
@@ -187,6 +202,24 @@ impl Gate {
     pub const fn dontwait(mut self, on: bool) -> Gate {
         self.dontwait |= on;
         self
+    }
+
+    /// The deadline of a read that waits (the clock's value past which it gives up), `u64::MAX` for none.
+    pub fn rcv_deadline(&self) -> u64 {
+        Self::deadline(self.timeouts >> 32)
+    }
+
+    /// The deadline of a write that waits.
+    pub fn snd_deadline(&self) -> u64 {
+        Self::deadline(self.timeouts & u64::from(u32::MAX))
+    }
+
+    fn deadline(ms: u64) -> u64 {
+        if ms == 0 {
+            u64::MAX
+        } else {
+            sys::clock_get().saturating_add(ms)
+        }
     }
 
     /// The flags: one `object_signals` when shared. Asked only when the call has met `SHOULD_WAIT`. `O_NONBLOCK` is up for a call that must not wait.

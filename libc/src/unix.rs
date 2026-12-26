@@ -34,6 +34,7 @@ use unixshim::{bits, Addr, HelloKind, MsgKind, Ty};
 use waitcore::bindset::Watch;
 
 const NEVER: u64 = u64::MAX;
+const EIO: c_int = 5;
 
 fn fail(e: c_int) -> c_int {
     errno::set(e);
@@ -781,6 +782,12 @@ fn connect_stream(u: &UnixRef, a: &Addr, w: u64) -> Result<(), c_int> {
                     local,
                     peer: a.clone(),
                 });
+                if let State::Stream(e) = &g.state {
+                    e.s.flags.set_timeouts(
+                        u.rcv_ms.load(Ordering::Relaxed),
+                        u.snd_ms.load(Ordering::Relaxed),
+                    );
+                }
             }
             HelloKind::SeqPacket => {
                 g.owned.push(mine);
@@ -811,50 +818,51 @@ pub unsafe fn accept4(u: &UnixRef, addr: *mut c_void, len: *mut u32, flags: c_in
     let ms = u.rcv_ms.load(Ordering::Relaxed);
     let deadline = deadline_of(ms);
     let nonblock = u.nonblocking();
-    // (a nonblocking accept with nothing waiting makes no descriptor to give it back)
-    if nonblock && signals_of(rd) & sig::READABLE == 0 {
-        return fail(EAGAIN);
-    }
-    let new = UnixObj::new(
-        u.ty,
-        flags & sockshim::SOCK_NONBLOCK != 0,
-        State::Fresh,
-        Vec::new(),
-    );
-    let n = match fd::install_cx(
-        Entry::Unix(new.clone()),
-        flags & sockshim::SOCK_CLOEXEC != 0,
-    ) {
-        Ok(n) => n,
+    // (the number is reserved and nothing is in it until the connection is taken: no other thread can close, duplicate or inherit a half-made socket)
+    let slot = match fd::reserve_fd() {
+        Ok(s) => s,
         Err(e) => return fail(e),
     };
-    loop {
+    let new = loop {
         match take_hello(rd) {
             Ok(Some((kind, from, hs))) => {
-                fill_accepted(&new, kind, &listener, from, hs);
-                break;
+                break build_accepted(
+                    u,
+                    kind,
+                    &listener,
+                    from,
+                    hs,
+                    flags & sockshim::SOCK_NONBLOCK != 0,
+                );
             }
             Ok(None) => {
                 if nonblock {
-                    fd::close_quietly(n);
+                    fd::cancel_reserved(slot);
                     return fail(EAGAIN);
                 }
                 // READABLE means exactly that a connection waits; any process that holds the listener may take it, and a loser comes back here
                 if let Err(e) = wait_items(&[(rd, sig::READABLE)], deadline, ms) {
-                    fd::close_quietly(n);
+                    fd::cancel_reserved(slot);
                     return fail(e);
                 }
             }
             Err(e) => {
-                fd::close_quietly(n);
+                fd::cancel_reserved(slot);
                 return fail(e);
             }
         }
-    }
+    };
+    let new = match new {
+        Ok(n) => n,
+        Err(e) => {
+            fd::cancel_reserved(slot);
+            return fail(e);
+        }
+    };
     if let Some(p) = new.peer_addr() {
         put_addr(addr, len, &p);
     }
-    n
+    fd::fill_reserved(slot, Entry::Unix(new), flags & sockshim::SOCK_CLOEXEC != 0)
 }
 
 /// One hello from the listener's channel: `Ok(None)` when none waits. A message that is not a hello (anything may be written to the node) is dropped, its handles closed.
@@ -911,33 +919,38 @@ fn take_hello(rd: u64) -> Result<Option<(HelloKind, Addr, [u64; 2])>, c_int> {
     }
 }
 
-/// The state of a socket `accept` made, from the hello it took: the halves it carried are its own.
-fn fill_accepted(new: &UnixRef, kind: HelloKind, listener: &Addr, from: Addr, hs: [u64; 2]) {
-    let nonblock = new.flags.get(NONBLOCK);
-    let mut g = new.st.lock();
+fn build_accepted(
+    l: &UnixRef,
+    kind: HelloKind,
+    listener: &Addr,
+    from: Addr,
+    hs: [u64; 2],
+    nonblock: bool,
+) -> Result<UnixRef, c_int> {
     match kind {
         HelloKind::Stream => {
-            g.owned.push(hs[1]);
-            let s = fd::pair_stream(hs[0], nonblock, new.uid);
-            g.state = State::Stream(StreamEnd {
+            let u = UnixObj::new(Ty::Stream, nonblock, State::Fresh, alloc::vec![hs[1]]);
+            let s = fd::pair_stream(hs[0], nonblock, u.uid);
+            u.st.lock().state = State::Stream(StreamEnd {
                 s,
                 local: listener.clone(),
                 peer: from,
             });
+            Ok(u)
         }
-        HelloKind::SeqPacket => {
-            g.owned.push(hs[0]);
-            g.state = State::Msg(MsgEnd {
+        HelloKind::SeqPacket => Ok(UnixObj::new(
+            l.ty,
+            nonblock,
+            State::Msg(MsgEnd {
                 rx: hs[0],
                 tx: hs[0],
                 pair: true,
                 local: listener.clone(),
                 peer: Some(from),
-            });
-        }
+            }),
+            alloc::vec![hs[0]],
+        )),
     }
-    drop(g);
-    new.changed();
 }
 
 impl UnixObj {
@@ -1000,14 +1013,15 @@ pub unsafe fn setsockopt(
     };
     use sockshim::SetOpt;
     match sockshim::set_option(level, name, bytes) {
-        // (a connected stream's reads and writes are the descriptor code's, which has no timeout: refused, not accepted and ignored)
-        Ok(SetOpt::RcvTimeoutMs(_) | SetOpt::SndTimeoutMs(_))
-            if matches!(u.state(), State::Stream(_)) =>
-        {
-            return fail(ENOPROTOOPT)
+        // (a connected stream's reads and writes are the descriptor code's: the timeouts are given to it too)
+        Ok(SetOpt::RcvTimeoutMs(ms)) => {
+            u.rcv_ms.store(ms, Ordering::Relaxed);
+            u.sync_timeouts();
         }
-        Ok(SetOpt::RcvTimeoutMs(ms)) => u.rcv_ms.store(ms, Ordering::Relaxed),
-        Ok(SetOpt::SndTimeoutMs(ms)) => u.snd_ms.store(ms, Ordering::Relaxed),
+        Ok(SetOpt::SndTimeoutMs(ms)) => {
+            u.snd_ms.store(ms, Ordering::Relaxed);
+            u.sync_timeouts();
+        }
         Ok(SetOpt::SndBuf(v)) => u.sndbuf.store(v, Ordering::Relaxed),
         Ok(SetOpt::RcvBuf(v)) => {
             u.rcvbuf.store(v, Ordering::Relaxed);
@@ -1225,6 +1239,20 @@ unsafe fn send_inner_with(
     );
     if own_tx {
         rt::sys::handle_close(tx);
+    } else if r < 0 && u.ty == Ty::Dgram && errno::get() == ECONNREFUSED {
+        // (a connected datagram socket whose peer is gone is refused once and is then not connected, as `unix_dgram_sendmsg` leaves it)
+        let mut g = u.st.lock();
+        let gone = match &mut g.state {
+            State::Msg(m) if m.tx == tx && !m.pair => {
+                m.tx = 0;
+                m.peer = None;
+                true
+            }
+            _ => false,
+        };
+        if gone {
+            g.retire(tx);
+        }
     }
     r
 }
@@ -1380,31 +1408,36 @@ pub unsafe fn recvv(u: &UnixRef, iov: &[[u64; 2]], flags: c_int, info: &mut Unix
     let Some(_total) = crate::sig::iov_total(iov) else {
         return failn(EINVAL);
     };
-    let st = u.state();
-    let (rx, mend) = match &st {
-        State::Msg(m) => (m.rx, Some(m.clone())),
-        State::Stream(_) => return failn(EINVAL), // (the stream code's)
-        // (a datagram socket that was never bound or connected has nothing to read from: it waits, or is `EAGAIN`)
-        _ if u.ty == Ty::Dgram => (0, None),
-        // (`unix_stream_read_generic` answers EINVAL for a stream socket that is not connected, a listener too; `unix_seqpacket_recvmsg` ENOTCONN)
-        _ if u.ty == Ty::Stream => return failn(EINVAL),
-        _ => return failn(ENOTCONN),
-    };
     let peek = flags & MSG_PEEK != 0;
     let nonblock = flags & MSG_DONTWAIT != 0 || u.nonblocking();
     let ms = u.rcv_ms.load(Ordering::Relaxed);
     let deadline = deadline_of(ms);
     loop {
+        // (the state is read each time round: another thread may bind or connect the socket meanwhile)
+        let st = u.state();
+        let (rx, mend) = match &st {
+            State::Msg(m) => (m.rx, Some(m.clone())),
+            State::Stream(_) => return failn(EINVAL), // (the stream code's)
+            // (a datagram socket that was never bound or connected has nothing to read from: it waits, or is `EAGAIN`)
+            _ if u.ty == Ty::Dgram => (0, None),
+            // (`unix_stream_read_generic` answers EINVAL for a stream socket that is not connected, a listener too; `unix_seqpacket_recvmsg` ENOTCONN)
+            _ if u.ty == Ty::Stream => return failn(EINVAL),
+            _ => return failn(ENOTCONN),
+        };
         // (a `shutdown(SHUT_RD)` ends every read)
         if u.flags.get(SHUT_RD) {
             return 0;
         }
         if rx == 0 {
-            // an unbound datagram socket that is not connected has nothing to read from, now or ever
+            // an unbound datagram socket that is not connected has nothing to read from, until another thread binds it
             if nonblock {
                 return failn(EAGAIN);
             }
-            if let Err(e) = wait_items(&[], deadline, ms) {
+            if let Err(e) = u.share() {
+                return failn(e);
+            }
+            let items: Vec<(u64, u32)> = u.flags.gate().shut_rd_binding().into_iter().collect();
+            if let Err(e) = wait_items(&items, deadline, ms) {
                 return failn(e);
             }
             continue;
@@ -1471,7 +1504,8 @@ fn rx_trusted(m: &MsgEnd, ty: Ty, rx: u32) -> u32 {
     if !m.pair {
         rx & !(sig::PEER_CLOSED | bits::PEER_SHUT_WR)
     } else if ty == Ty::Dgram {
-        rx & !sig::PEER_CLOSED
+        // (a datagram pair's peer going away or shutting its write side tells nothing here: `unix_shutdown` tells only streams and sequenced packets)
+        rx & !(sig::PEER_CLOSED | bits::PEER_SHUT_WR)
     } else {
         rx
     }
@@ -1793,6 +1827,7 @@ pub(crate) fn from_record(
                 peer: peer.unwrap_or(Addr::Unnamed),
             });
             u.set_opts(&opts);
+            u.sync_timeouts();
             return Some(u);
         }
         role::MSG_PAIR => (
@@ -1861,6 +1896,16 @@ pub(crate) fn from_record(
 }
 
 impl UnixObj {
+    /// Give a connected stream's own reads and writes the description's timeouts.
+    fn sync_timeouts(&self) {
+        if let State::Stream(e) = &self.st.lock().state {
+            e.s.flags.set_timeouts(
+                self.rcv_ms.load(Ordering::Relaxed),
+                self.snd_ms.load(Ordering::Relaxed),
+            );
+        }
+    }
+
     /// The options a started program keeps.
     pub(crate) fn opts(&self) -> fdbundle::UnixOpts {
         fdbundle::UnixOpts {
@@ -1892,7 +1937,7 @@ fn socket_write_all(w: u64, ptr: *const u8, len: usize) -> Result<(), c_int> {
         match Status::from_code(r.status) {
             Some(Status::Ok) if r.a1 > 0 => done += r.a1,
             Some(Status::InvalidArgs) => return Err(EFAULT),
-            _ => return Err(5),
+            _ => return Err(EIO),
         }
     }
     Ok(())
@@ -1907,7 +1952,7 @@ fn socket_read_all(r: u64, ptr: *mut u8, len: usize) -> Result<(), c_int> {
         match Status::from_code(g.status) {
             Some(Status::Ok) if g.a1 > 0 => done += g.a1,
             Some(Status::InvalidArgs) => return Err(EFAULT),
-            _ => return Err(5),
+            _ => return Err(EIO),
         }
     }
     Ok(())
@@ -1940,7 +1985,7 @@ fn scatter(src: &[u8], iov: &[[u64; 2]]) -> Result<usize, c_int> {
     if n == 0 {
         return Ok(0);
     }
-    let (w, r) = scratch_pair(n)?;
+    let (w, r) = scratch_pair(n + rt::abi::limits::SOCKET_PAGE)?;
     let out = (|| {
         socket_write_all(w, src.as_ptr(), n)?;
         let mut left = n;
@@ -1966,7 +2011,8 @@ fn gather(iov: &[[u64; 2]], out: &mut [u8]) -> Result<(), c_int> {
     if out.is_empty() {
         return Ok(());
     }
-    let (w, r) = scratch_pair(out.len())?;
+    // (bytes written in small pieces hold a page each: room for a page more than the bytes for each segment)
+    let (w, r) = scratch_pair(out.len() + (iov.len() + 1) * rt::abi::limits::SOCKET_PAGE)?;
     let res = (|| {
         for v in iov {
             if v[1] > 0 {

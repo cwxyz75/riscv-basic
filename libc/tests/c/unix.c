@@ -524,6 +524,16 @@ static void kinds_differ(void) {
     close(d2);
     unlink_leaf("u_k.sock");
     unlink_leaf("u_k2.sock");
+    {
+        struct timeval tv = {0, 100000};
+        struct timeval got;
+        socklen_t gl = sizeof got;
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, p) == 0 && setsockopt(p[0], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) == 0, "a receive timeout on a connected stream");
+        CHECK(getsockopt(p[0], SOL_SOCKET, SO_RCVTIMEO, &got, &gl) == 0 && got.tv_sec == 0 && got.tv_usec == 100000, "is read back");
+        CHECK(read(p[0], b, sizeof b) == -1 && errno == EAGAIN, "and ends a read that waits with EAGAIN");
+        close(p[0]);
+        close(p[1]);
+    }
 }
 
 static void two_acceptors(void) {

@@ -125,4 +125,7 @@ ok: a datagram socket connected before it is bound can be bound
 ok: and still sends to its peer
 ok: a datagram from a bad address is EFAULT
 ok: a datagram read into a bad address is EFAULT
+ok: a receive timeout on a connected stream
+ok: is read back
+ok: and ends a read that waits with EAGAIN
 all ok
