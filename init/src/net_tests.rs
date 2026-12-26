@@ -2442,6 +2442,108 @@ pub fn net_stream_quotas_and_bad_handles() -> Outcome {
     r
 }
 
+/// OQ5 (S9-SPEC 8.3, OD464): the stack refuses a socket pair made to carry rights (`BadHandle`, the handle closed), so it never meets a rights record; a plain pair
+/// is still served.
+pub fn netd_refuses_a_socket_pair_that_carries_rights() -> Outcome {
+    let Some(mut f) = start_full()? else {
+        sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
+        return Ok(());
+    };
+    let r = (|| -> Outcome {
+        let t = |n: u64| sys::clock_get() + n;
+        let mut cfg = f.connect(b"net-config")?;
+        configure_static(&mut cfg)?;
+        let server = f.connect(b"net")?;
+        let mut client = f.connect(b"net")?;
+        let _l = server
+            .listen_stream(7104, 2, 0, t(3000))
+            .map_err(|_| msg_at(line!()))?;
+        let open_raw = |net: &mut rt::net::Net| -> Result<u64, Detail> {
+            let c = sys::channel_create();
+            ensure_eq!(c.status, 0, "an endpoint channel");
+            let (mine, theirs) = (c.a1 as u64, c.a2 as u64);
+            let req = proto::net::Request::Open {
+                kind: 3,
+                local_port: 0,
+                local_addr: [0; 4],
+                oflags: 0,
+                backlog: 0,
+                snd_buf: 0,
+                rcv_buf: 0,
+            };
+            let (st, _) = net
+                .call_with(&req, &[theirs], t(3000))
+                .map_err(|_| msg_at(line!()))?;
+            ensure_eq!(st, 0, "a stream endpoint opened");
+            Ok(mine)
+        };
+        let try_connect = |mine: u64, h: u64| -> Result<Result<(), i32>, Detail> {
+            let msg = proto::net::encode_connect([10, 0, 2, 15], 7104, 0, 0);
+            let mut rep = [0u8; 64];
+            let (n, _) = rt::rpc::call(mine, &msg, &[h], &mut rep, &mut [], t(10_000))
+                .map_err(|_| msg_at(line!()))?;
+            let Some((status, _)) = proto::net::decode_ep_reply(&rep[..n]) else {
+                return Err(msg_at(line!()));
+            };
+            Ok(if status == 0 { Ok(()) } else { Err(status) })
+        };
+        let bad = proto::net::status::BAD_HANDLE;
+        // a pair made to carry rights: refused, and the stack's end of it is closed (its peer reads PEER_CLOSED)
+        let pr = sys::socket_create_flags(0, rt::abi::socket_create_flags::RIGHTS);
+        ensure_eq!(pr.status, 0, "a pair made to carry rights");
+        let (ra, rb) = (pr.a1 as u64, pr.a2 as u64);
+        let e1 = open_raw(&mut client)?;
+        ensure_eq!(
+            try_connect(e1, ra)?,
+            Err(bad),
+            "a socket pair made to carry rights"
+        );
+        let w = sys::object_wait(rb, sig::PEER_CLOSED, t(3000));
+        ensure_eq!(w.status, 0, "the stack closed the handle it refused");
+        ensure!(
+            w.a1 as u32 & sig::PEER_CLOSED != 0,
+            "the peer end saw PEER_CLOSED"
+        );
+        // the other end of such a pair is refused as well
+        let pr2 = sys::socket_create_flags(0, rt::abi::socket_create_flags::RIGHTS);
+        ensure_eq!(pr2.status, 0, "another pair made to carry rights");
+        let e2 = open_raw(&mut client)?;
+        ensure_eq!(
+            try_connect(e2, pr2.a2 as u64)?,
+            Err(bad),
+            "either end of a rights pair"
+        );
+        let w2 = sys::object_wait(pr2.a1 as u64, sig::PEER_CLOSED, t(3000));
+        ensure_eq!(
+            w2.status,
+            0,
+            "the stack closed the other end it refused too"
+        );
+        // a plain pair is served as before
+        let plain = sys::socket_create();
+        ensure_eq!(plain.status, 0, "a plain pair");
+        let e3 = open_raw(&mut client)?;
+        ensure_eq!(
+            try_connect(e3, plain.a1 as u64)?,
+            Ok(()),
+            "a plain pair is served"
+        );
+        let up = sys::object_wait(
+            plain.a2 as u64,
+            proto::net::bits::CONNECTED | proto::net::bits::CONNECT_FAILED,
+            t(10_000),
+        );
+        ensure_eq!(up.status, 0, "an outcome");
+        ensure!(up.a1 as u32 & proto::net::bits::CONNECTED != 0, "connected");
+        for h in [e1, e2, e3, rb, pr2.a1 as u64, plain.a2 as u64] {
+            sys::handle_close(h);
+        }
+        Ok(())
+    })();
+    f.close();
+    r
+}
+
 /// NLIM2: netd's budget is Linux's from the machine, and a default stream's buffers are Linux's autotuned ones: 16 MiB over loopback
 /// with default buffers turns window scaling on, grows the receive buffer past 64 KiB (a grant, counted), arrives byte for byte, and gives
 /// every byte of the pool back.
