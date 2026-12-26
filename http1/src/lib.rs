@@ -430,22 +430,13 @@ impl Deadlines {
 }
 
 /// Where a refused accept leaves a server (NLIM3, SKT2): it stops asking, and the stack has no event to say that asking may succeed (a shortage is a plain
-/// failure, and nothing waits for room: OD451), so it asks again when one of its own connections ends, which gives back what a refusal for its own handles or
-/// heap, or the stack's pool, may have been waiting on. The listener is **not** watched while it is paused: its bit is up while a connection waits, and the
-/// server would be woken at once for what it has just been refused. With nothing running there is no event to wait for, and the server ends (the supervisor
-/// starts it again) rather than wait for ever.
+/// failure, and nothing waits for room: OD451). It asks again at the next event of its own: one of its connections ends (which gives back what a refusal for
+/// its handles or heap may have been waiting on), or a connection arrives at the listener (an edge of the stack's bit: the new client is what the server is for,
+/// and the shortage may have passed). While paused the listener's bit is watched by edge and not by level: it is up for the connection that was refused, and a
+/// level watch would wake the server at once, for nothing. With nothing running the server waits on the listener alone: it does not end, and it does not poll.
 #[derive(Default)]
 pub struct AcceptPause {
     paused: bool,
-}
-
-/// What a server does after a refusal.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Verdict {
-    /// Keep running: wait on the port (the connections' events, the next deadline).
-    Wait,
-    /// No event can come: end with a failure.
-    Fail,
 }
 
 impl AcceptPause {
@@ -458,23 +449,23 @@ impl AcceptPause {
         !self.paused
     }
 
-    /// Should the listener's bit be watched: yes unless the server is paused for a refusal.
+    /// Should the listener's bit be watched by level (yes) or by edge (while paused for a refusal)?
     pub fn watch_listener(&self) -> bool {
         !self.paused
     }
 
-    /// An accept was refused while `running` connections run.
-    pub fn refused(&mut self, running: usize) -> Verdict {
+    /// An accept was refused.
+    pub fn refused(&mut self) {
         self.paused = true;
-        if running == 0 {
-            Verdict::Fail
-        } else {
-            Verdict::Wait
-        }
     }
 
     /// A connection ended: what it held is free.
     pub fn connection_ended(&mut self) {
+        self.paused = false;
+    }
+
+    /// A connection arrived at the listener while the server was paused: ask again.
+    pub fn arrival(&mut self) {
         self.paused = false;
     }
 }
