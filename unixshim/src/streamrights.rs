@@ -7,13 +7,13 @@
 //!   * a **send** queues its bytes and one record, or nothing; at least one byte; a short write keeps the record with the bytes it took (its span is those bytes); a ring of
 //!     [`RECORDS_MAX`] records that is full refuses the write (`EAGAIN`, nothing queued, the handle still the sender's);
 //!   * a **receive** takes the record with the read that takes its first byte, **ends at the end of that record's span** (so it takes one record and never goes into later bytes), and
-//!     a read of bytes before a record stops at them only when it is short of the record's first byte;
+//!     a read that ends before a record's first byte does not take the record;
 //!   * a **peek** moves nothing and returns a duplicate of the record's handle where the handle allows it ([`Bundle::duplicate`]), or says it could not ([`RightsOut::Cut`]).
 //! * [`send`] and [`recv`] are what libc decides on top of the kernel's two calls ([`Wire`]): when to ask for the handle, what the control buffer's room makes of it
 //!   ([`crate::rights::plan_control`]), `MSG_CTRUNC`, and the end of `MSG_WAITALL` ([`waitall_continues`]).
 //!
 //! A receive that asks for no rights (`read`, `recv` with no control and no `MSG_WAITALL`) leaves the kernel to close them, as Linux's `read()` drops descriptors.
-use crate::errno::{EAGAIN, EINVAL};
+use crate::errno::{EAGAIN, EINVAL, EMFILE, EPIPE};
 use crate::rights::{plan_control, ControlPlan};
 use alloc::collections::VecDeque;
 
@@ -24,8 +24,9 @@ pub const RECORDS_MAX: usize = abi::limits::SOCKET_RIGHTS_MAX;
 pub trait Bundle: Sized {
     /// How many descriptors the bundle holds.
     fn descriptors(&self) -> usize;
-    /// An independent copy (a peek's), or `None` if the handle may not be duplicated (no DUPLICATE) or the copy failed.
-    fn duplicate(&self) -> Option<Self>;
+    /// An independent copy (a peek's) and whether some descriptors were left out of it (a handle in the bundle without DUPLICATE is skipped: `MSG_CTRUNC`), or `None` if the
+    /// bundle's own handle may not be duplicated or the copy failed.
+    fn duplicate(&self) -> Option<(Self, bool)>;
 }
 
 /// What a read of the socket says of the record it met.
@@ -35,8 +36,8 @@ pub enum RightsOut<H> {
     None,
     /// The read took the record: the handle is the caller's.
     Taken(H),
-    /// A peek met the record: a duplicate, which the caller owns; the record stays queued.
-    Dup(H),
+    /// A peek met the record: a duplicate, which the caller owns, and whether some descriptors were skipped in it (`MSG_CTRUNC`); the record stays queued.
+    Dup(H, bool),
     /// A peek met a record whose handle could not be duplicated: nothing moves, and the call says `MSG_CTRUNC`.
     Cut,
 }
@@ -80,6 +81,8 @@ pub struct Model<H> {
     /// The bytes ever taken (the stream position of the first queued byte).
     read: u64,
     closed: bool,
+    /// The reader's handle table has no room for a handle (a read that asks for the record is `EMFILE`, QUOTA, and takes nothing).
+    pub table_full: bool,
 }
 
 impl<H: Bundle> Model<H> {
@@ -91,6 +94,7 @@ impl<H: Bundle> Model<H> {
             written: 0,
             read: 0,
             closed: false,
+            table_full: false,
         }
     }
 
@@ -116,6 +120,9 @@ impl<H: Bundle> Model<H> {
         if rights.is_some() && bytes.is_empty() {
             // (a record is at a byte: a write of none is refused, and the handle stays the sender's)
             return Err((EINVAL, rights));
+        }
+        if self.closed {
+            return Err((EPIPE, rights));
         }
         if rights.is_some() && self.recs.len() >= RECORDS_MAX {
             return Err((EAGAIN, rights));
@@ -165,13 +172,17 @@ impl<H: Bundle> Model<H> {
                 n = n.min(to_end);
             }
         }
+        if hit && ask && self.table_full {
+            // (room for the handle is reserved before anything is claimed: nothing was taken)
+            return Err(EMFILE);
+        }
         for (i, b) in self.bytes.iter().take(n).enumerate() {
             out[i] = *b;
         }
         let rights = if peek {
             match (hit, ask) {
                 (true, true) => match self.recs.front().and_then(|r| r.h.duplicate()) {
-                    Some(d) => RightsOut::Dup(d),
+                    Some((d, skipped)) => RightsOut::Dup(d, skipped),
                     None => RightsOut::Cut,
                 },
                 _ => RightsOut::None,
@@ -253,11 +264,25 @@ pub struct Got<H> {
 
 /// One receive, without waiting: one `socket_readv`, and what its answer means for the control buffer.
 pub fn recv<W: Wire>(w: &mut W, out: &mut [u8], ask: Ask) -> Result<Got<W::H>, i32> {
-    let r = w.read(out, ask.peek, ask.wants_handle())?;
+    let r = match w.read(out, ask.peek, ask.wants_handle()) {
+        Ok(r) => r,
+        // The handle table has no room for the handle (QUOTA, nothing taken): as Linux with a full descriptor table, the bytes are returned and the rights are cut. The read is made again
+        // without asking, so the kernel closes the record's handle (a peek leaves it), and `MSG_CTRUNC` is set. (The record was in the read's span, or the first call would not have failed.)
+        Err(EMFILE) if ask.wants_handle() => {
+            let r = w.read(out, ask.peek, false)?;
+            return Ok(Got {
+                n: r.n,
+                rights: None,
+                ctrunc: ask.ctl_room.is_some(),
+                delivered: !ask.peek,
+            });
+        }
+        Err(e) => return Err(e),
+    };
     let (h, cut, delivered) = match r.rights {
         RightsOut::None => (None, false, false),
         RightsOut::Taken(h) => (Some(h), false, true),
-        RightsOut::Dup(h) => (Some(h), false, false),
+        RightsOut::Dup(h, skipped) => (Some(h), skipped, false),
         RightsOut::Cut => (None, true, false),
     };
     let rights = h.map(|h| {

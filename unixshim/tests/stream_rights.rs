@@ -2,13 +2,15 @@
 //! every byte a sender queued, and the first byte and the end of the span of every set of rights. Whatever a reader is given must agree with it: a set of rights arrives **once**, in
 //! the read that takes its first byte, and that read ends at the end of the bytes written with it; none is early, late, lost, doubled or left behind.
 //!
+//! Two readers here are two callers of one serial model: what the kernel's read claim does when two reads are in flight at once is OQ2's shuttle test, not this one.
+//!
 //! **Mutation check** (the negative control `fault-rights-early`, in the Makefile's host controls): a read that stops exactly short of a record's first byte delivers the record, which is
 //! rights before their byte; it fails `one_reader_sees_the_stream_in_order` (and the two-reader walk).
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use unixshim::errno::*;
-use unixshim::rights::{CMSG_HDR, SCM_MAX_FD};
+use unixshim::rights::CMSG_HDR;
 use unixshim::streamrights::*;
 
 struct Rng(u64);
@@ -30,6 +32,8 @@ struct Rt {
     id: u32,
     fds: usize,
     dup_ok: bool,
+    /// a descriptor of the bundle that cannot be duplicated (the copy has one fewer)
+    skip: bool,
     live: Rc<Cell<i64>>,
 }
 impl Rt {
@@ -39,6 +43,7 @@ impl Rt {
             id,
             fds,
             dup_ok,
+            skip: false,
             live: live.clone(),
         }
     }
@@ -52,9 +57,11 @@ impl Bundle for Rt {
     fn descriptors(&self) -> usize {
         self.fds
     }
-    fn duplicate(&self) -> Option<Rt> {
-        self.dup_ok
-            .then(|| Rt::new(self.id, self.fds, self.dup_ok, &self.live))
+    fn duplicate(&self) -> Option<(Rt, bool)> {
+        self.dup_ok.then(|| {
+            let fds = if self.skip { self.fds - 1 } else { self.fds };
+            (Rt::new(self.id, fds, self.dup_ok, &self.live), self.skip)
+        })
     }
 }
 
@@ -86,7 +93,20 @@ fn receive(
 ) -> Result<Got<Rt>, i32> {
     let mut buf = vec![0u8; max];
     let start = a.consumed;
+    // what the rule allows: as many bytes as were asked and queued, ended at the span of the first record whose first byte is among them
+    let mut expect = max.min((a.queued - start) as usize);
+    if let Some((first, span_end)) = a
+        .spans
+        .values()
+        .filter(|(f, _)| *f >= start)
+        .min_by_key(|(f, _)| *f)
+    {
+        if *first < start + expect as u64 {
+            expect = expect.min((*span_end - start) as usize);
+        }
+    }
     let got = recv(s, &mut buf, ask)?;
+    assert_eq!(got.n, expect, "a read at {start} of up to {max}");
     for (i, b) in buf[..got.n].iter().enumerate() {
         assert_eq!(
             *b,
@@ -152,7 +172,7 @@ fn send_some(
                 a.spans.insert(id, (a.queued, a.queued + took as u64));
             }
             a.queued += took as u64;
-            // (a short write: the rest goes as a write with none)
+            // (a short write: the rest goes as a write with none; the model queue is then full, so it is refused here and the sender would wait. `a_short_write_keeps...` covers the follow-up)
             if took < n {
                 let rest: Vec<u8> = (took..n)
                     .map(|i| byte(a.queued + (i - took) as u64))
@@ -190,10 +210,11 @@ fn walk(seed: u64, readers: usize) {
         } else {
             let reader = rng.below(readers as u64) as usize;
             let max = 1 + rng.below(50) as usize;
-            let msg = rng.below(3) != 0;
+            // (reader 1 only ever makes plain `read`s: the rights it meets are closed by the kernel, and the other reader's go to it)
+            let msg = reader == 0 && rng.below(3) != 0;
             let ask = Ask {
                 peek: rng.below(5) == 0,
-                waitall: rng.below(6) == 0,
+                waitall: reader == 0 && rng.below(6) == 0,
                 ctl_room: msg.then(|| [0usize, 16, 20, 40, 100][rng.below(5) as usize]),
             };
             match receive(&mut s, &mut a, reader, max, ask, &mut seen) {
@@ -237,7 +258,7 @@ fn one_reader_sees_the_stream_in_order() {
 }
 
 #[test]
-fn two_readers_split_the_stream_and_each_set_of_rights_goes_to_one() {
+fn two_readers_with_different_asks_split_the_stream_and_each_set_of_rights_goes_to_one() {
     for seed in 1000..1300 {
         walk(seed, 2);
     }
@@ -361,12 +382,6 @@ fn a_control_buffer_with_too_little_room_closes_the_descriptors_and_says_ctrunc(
         (2, true, false, false)
     );
     assert_eq!((s.records(), live.get()), (0, 0));
-    // the most a bundle carries is one handle's worth of Linux's limit
-    assert_eq!(plan_room_for(SCM_MAX_FD), CMSG_HDR + 4 * SCM_MAX_FD);
-}
-
-fn plan_room_for(fds: usize) -> usize {
-    CMSG_HDR + 4 * fds
 }
 
 #[test]
@@ -572,4 +587,47 @@ fn a_connected_streams_bundle_record_holds_one_handle_from_the_one_queue_version
         }
     }
     assert_eq!(unix_role_handles(3), Some(2), "what libc builds today");
+}
+
+#[test]
+fn a_peek_that_skips_a_descriptor_says_ctrunc_and_a_full_table_cuts_the_rights() {
+    let live = Rc::new(Cell::new(0));
+    let mut buf = [0u8; 8];
+    let peek = Ask {
+        peek: true,
+        waitall: false,
+        ctl_room: Some(100),
+    };
+    // a bundle with one descriptor that cannot be duplicated: the others are returned, and MSG_CTRUNC
+    let mut s: Sock = Model::new(64);
+    let mut b = Rt::new(1, 3, true, &live);
+    b.skip = true;
+    send(&mut s, b"x", Some(b)).unwrap();
+    let g = recv(&mut s, &mut buf, peek).unwrap();
+    let (d, plan) = g.rights.unwrap();
+    assert_eq!((d.fds, plan.fit, g.ctrunc, s.records()), (2, 2, true, 1));
+    drop(d);
+    // the table has no room: the bytes come, the record is dropped (the kernel closes it), MSG_CTRUNC, and the call counts as one that delivered rights
+    s.table_full = true;
+    let g = recv(&mut s, &mut buf, ask_ctl(100)).unwrap();
+    assert_eq!(
+        (g.n, g.rights.is_none(), g.ctrunc, g.delivered),
+        (1, true, true, true)
+    );
+    assert_eq!((s.records(), s.taken()), (0, 1));
+    assert_eq!(live.get(), 0);
+    // a peek in the same state leaves the record
+    send(&mut s, b"y", Some(Rt::new(2, 1, true, &live))).unwrap();
+    let g = recv(&mut s, &mut buf, peek).unwrap();
+    assert_eq!(
+        (g.n, g.rights.is_none(), g.ctrunc, g.delivered, s.records()),
+        (1, true, true, false, 1)
+    );
+    // after the end of the writer a write is refused and keeps its handle
+    s.close();
+    let (e, back) = send(&mut s, b"z", Some(Rt::new(3, 1, true, &live))).unwrap_err();
+    assert_eq!((e, back.is_some()), (EPIPE, true));
+    drop(back);
+    drop(s);
+    assert_eq!(live.get(), 0);
 }
