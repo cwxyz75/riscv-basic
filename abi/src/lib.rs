@@ -2039,8 +2039,30 @@ pub mod socket_read_flags {
 pub mod channel_read_flags {
     /// Copy the front message's bytes without taking it: nothing is held and no handle moves; the call returns the message's whole size and its handle count.
     pub const PEEK: u64 = 1;
-    /// Every bit this version defines.
-    pub const ALL: u64 = PEEK;
+    /// A read of a **prefix** (D33, ABI 41.1): a message with more bytes than `max_bytes` is not BUFFER_TOO_SMALL; the call delivers its first `max_bytes` bytes (and all its
+    /// handles) and the rest stays queued, first, as a message of its own with no handles. The caller names the message it means by its [`token`] in the bits from
+    /// [`TOKEN_SHIFT`] up (BAD_STATE, nothing changed, when the oldest message a read could take is another). With PEEK: the peek also returns the front message's token
+    /// (`a2 = handles | token << TOKEN_SHIFT`), and copies the bytes the message still has.
+    pub const PARTIAL: u64 = 2;
+    /// Every flag bit this version defines (the bits from [`TOKEN_SHIFT`] up are the token's).
+    pub const ALL: u64 = PEEK | PARTIAL;
+    /// Where the token starts in `a5` (and in a PEEK with PARTIAL's `a2`).
+    pub const TOKEN_SHIFT: u32 = 8;
+    /// The token's width in bits.
+    pub const TOKEN_BITS: u32 = 56;
+    /// The bits of the token.
+    pub const TOKEN_MASK: u64 = (1 << TOKEN_BITS) - 1;
+    /// The bits of a token that are the bytes already delivered (a message has at most `limits::MAX_MSG_BYTES`, 65,536, so a message partly read has delivered at most 65,535).
+    pub const DELIVERED_BITS: u32 = 16;
+    /// The token of a queued message: its number among those its end has queued (the low bits of it) and the bytes already delivered of it by reads of a prefix (0 for a message no
+    /// read has taken a part of). Two looks at the same message with no read between give the same token; any read that takes a message or a part of it changes the front's.
+    pub const fn token(serial: u64, delivered: usize) -> u64 {
+        ((serial << DELIVERED_BITS) | (delivered as u64 & ((1 << DELIVERED_BITS) - 1))) & TOKEN_MASK
+    }
+    /// The bytes already delivered, from a token.
+    pub const fn token_delivered(token: u64) -> usize {
+        (token & ((1 << DELIVERED_BITS) - 1)) as usize
+    }
 }
 
 /// The record `socket_readv` and `socket_writev` take (IPK3): `version`, `iov`, `iov_count`, `flags` (four words); its `size` argument is [`ARGS_BYTES`].

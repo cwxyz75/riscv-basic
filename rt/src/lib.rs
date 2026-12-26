@@ -630,6 +630,45 @@ pub mod sys {
             ],
         )
     }
+    /// `channel_read` with PEEK and PARTIAL (D33, ABI 41.1): the front message's bytes it still has (at most `max_bytes`) copied, nothing taken. `a1` is the number of bytes the
+    /// message still has, `a2` its handle count in the low bits and its **token** from `abi::channel_read_flags::TOKEN_SHIFT` up (see [`channel_read_part`]).
+    pub fn channel_peek_part(ch: u64, bytes: *mut u8, max_bytes: usize) -> Ret {
+        syscall(
+            CHANNEL_READ,
+            [
+                ch as usize,
+                bytes as usize,
+                max_bytes,
+                0,
+                0,
+                (abi::channel_read_flags::PEEK | abi::channel_read_flags::PARTIAL) as usize,
+            ],
+        )
+    }
+    /// `channel_read` with PARTIAL (D33, ABI 41.1): the first `max_bytes` bytes of the message the peek gave `token` for, and all its handles, if it is still the oldest
+    /// message a read could take (BAD_STATE, nothing changed, when it is not); a message with no more than `max_bytes` bytes is taken whole. What is left stays queued, first.
+    /// `a1` is the bytes delivered, `a2` the handles.
+    pub fn channel_read_part(
+        ch: u64,
+        token: u64,
+        bytes: *mut u8,
+        max_bytes: usize,
+        handles: *mut u64,
+        max_handles: usize,
+    ) -> Ret {
+        syscall(
+            CHANNEL_READ,
+            [
+                ch as usize,
+                bytes as usize,
+                max_bytes,
+                handles as usize,
+                max_handles,
+                (abi::channel_read_flags::PARTIAL | (token << abi::channel_read_flags::TOKEN_SHIFT))
+                    as usize,
+            ],
+        )
+    }
     /// `channel_reply(ch, reply_id, bytes, nbytes, handles, nhandles)` (CALL2): the reply to the call `reply_id` (what `channel_read` returned in `a3` for its
     /// request), staged in the call's record, never in the caller's queue. CALLER_GONE when the call has ended (the handles are closed).
     pub fn channel_reply(
