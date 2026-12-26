@@ -89,7 +89,7 @@ static void refusals(void) {
         CHECK(setsockopt(s, SOL_SOCKET, SO_RCVBUF, &want, sizeof want) == 0 && getsockopt(s, SOL_SOCKET, SO_RCVBUF, &v, &vl) == 0 && v == 425984, "SO_RCVBUF set to 1000000 reads back 425984 (twice rmem_max)");
     }
     char b[4];
-    CHECK(recv(s, b, 4, MSG_PEEK) < 0 && errno == EOPNOTSUPP, "MSG_PEEK is EOPNOTSUPP");
+    CHECK(recv(s, b, 4, MSG_PEEK) < 0 && errno == ENOTCONN, "MSG_PEEK on an unconnected stream is ENOTCONN (peek is supported, SKT4)");
     CHECK(send(s, b, 4, MSG_OOB) < 0 && errno == EOPNOTSUPP, "MSG_OOB is EOPNOTSUPP");
     CHECK(recv(s, b, 4, 0) < 0 && errno == ENOTCONN, "recv on an unconnected stream is ENOTCONN");
     CHECK(listen(s, 4) < 0 && errno == EDESTADDRREQ, "listen without bind is EDESTADDRREQ");
