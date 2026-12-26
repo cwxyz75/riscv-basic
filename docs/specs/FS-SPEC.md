@@ -352,3 +352,9 @@ the file library asks `fsd` to write pages back and tries again."
 **This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("The other spec changes you had are approved as well", on the list of amendments that `unixd` needs). The approval covers this amendment and no other. An agent may not amend a spec without it.
 
 Section 7's list of servers gains one, beside `clockd`: **`unixd`**, on `rt::service`, published as `/svc/unix`. It keeps a record for each AF_UNIX description that two processes hold (S9-SPEC, amendment 2026-12-26 (fourth)). It has no files and no disk; `init` and the session start it as they start `clockd`. Its absence is not an error: local sockets then share their state by flags alone.
+
+## Amendment 2026-12-26 (second): `unixd`'s record is state only (OD465) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("You may change the specs as you've described", on the one-queue plan whose amendment text is in `docs/records/onequeue-plan-2026-12-26.md`). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+In section 7's list, `unixd` "keeps a record for each AF_UNIX description that two processes hold" gains: the record is state only; the handles are in the record's channel.

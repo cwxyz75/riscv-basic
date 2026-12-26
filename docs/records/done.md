@@ -603,3 +603,5 @@ deletes the item's file from `work/` and appends its line here. The first rows a
 | 2026-12-26 | D31 | "A description of an AF_UNIX socket is shared after `fork`: its state is a record held in a server, as SKT3 did for IP sockets" | sockets epic: built, verified at the epic gate |
 | 2026-12-26 | UV9 | /run and AF_UNIX | /run and AF_UNIX: built by the sockets epic (SKT6, SKT7) |
 | 2026-12-26 | T357 | NET-SPEC 5.5's doorbell rule (ring only if the ring was empty) loses a wakeup; the code does not follow it | the doorbell is the channel's own signal bit (SKT9, NET-SPEC amended 2026-12-20) |
+| 2026-12-26 | D33 | "A stream read that takes a side message and gives only part of its bytes leaves the rest in the reading process: what carries it when the description moves" | superseded by one-queue sockets (OD464): the remnant is gone with the side channel |
+| 2026-12-26 | D36 | "Kept: two processes that sendmsg with rights to one stream at once may queue each other's bytes between a side message's offset and the message (OD463); close it" | superseded by one-queue sockets (OD464): rights are queued with their bytes in one take |

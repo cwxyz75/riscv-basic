@@ -1725,3 +1725,32 @@ It changes section 9.2, the row "no server in the data path" for AF_UNIX, and it
 3. A description that never crosses has no record. A connected stream, a bound datagram socket and a listener ask the record nothing for their data.
 4. **No `/svc/unix`, or a commit it fails:** the description is detached from its record and shared by its flags alone, as before; the call that failed stands and the other holders keep the last committed state.
 5. **Known limits:** a holder that is stopped while it holds a claim holds up the other holders' state-changing calls (no timer, CONCURRENCY); a record that holds a socket's ends closes after the last holder, so a peer's end-of-file may come late.
+
+## Amendment 2026-12-26 (fifth): a stream's rights travel in its socket; no side channel (OD464, OD466) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("You may change the specs as you've described", on the one-queue plan whose amendment text is in `docs/records/onequeue-plan-2026-12-26.md`). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes items 10, 11, 12 and 13 of the amendment of 2026-12-20 (fourth).
+
+1. **Item 10, the table.** "`connect`, stream" reads: `ConnSock` for the name's channel; then a socket pair made to carry rights, and one message `{hello, address}` with the listener's end. The connector pays for the pair. "`socketpair`, stream" reads: a socket pair made to carry rights.
+2. **Item 11, streams.** The four bullets from "Streams: the bytes sent with the rights travel with them, in the side channel" to "Two processes writing one stream at once" are replaced by these.
+   - **The rights are queued in the socket, at the place of the first byte sent with them.** One `socket_writev` queues the bytes and the bundle's handle, or neither. A short write queues the rights with the bytes it took, and the rest follows as a write with none.
+   - **The receiver** makes one `socket_readv`. The call that takes the first byte sent with the rights returns them, and it ends at the last byte sent with them: it may begin with earlier bytes, and it never goes on into later ones. No call returns the rights of two sends. This is Linux's rule.
+   - A call with no room for the descriptors, or one that did not ask (`read`, `recv`), closes them; `recvmsg` sets `MSG_CTRUNC`.
+   - Two processes reading one stream may split its bytes, as on Linux; each byte and each bundle goes to one of them. Two processes writing at once each have their bytes and their rights queued together: rights are never early, late, lost or doubled.
+   - An end holds at most 64 bundles not yet received. A sender past that waits for WRITABLE, or gets `EAGAIN` with nothing sent.
+   - "`poll` watches READABLE of both channels. `FIONREAD` counts both. `MSG_PEEK` peeks both" reads: `poll` watches the socket. `FIONREAD` is the socket's count. **`MSG_PEEK` returns the bytes and, as Linux, duplicates of the descriptors**: the rights stay queued for the read that takes their byte. A descriptor that cannot be duplicated (its handle lacks DUPLICATE) is not returned and the call sets `MSG_CTRUNC`.
+3. **Item 12, the `poll` table.** The row "AF_UNIX stream" reads: as a stream.
+4. **Message sockets are unchanged:** the bundle's handle rides in the record's own message. The rule for every type is one: rights ride in the queue that carries their data.
+5. **Section 8.3.** The stack also refuses a socket pair made to carry rights (`BadHandle`, the handle closed).
+
+## Amendment 2026-12-26 (sixth): `unixd`'s record holds no handles (OD465, OD466) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("You may change the specs as you've described", on the one-queue plan whose amendment text is in `docs/records/onequeue-plan-2026-12-26.md`). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes items 1 and 5 of the amendment of 2026-12-26 (fourth).
+
+1. Item 1's "The record holds the description's state and the handles that state made" reads: the record holds the description's state. **The handles that state made are kept in the queue of the record's own channel**, the end every holder holds, and nowhere in the daemon.
+2. A holder reads them by **duplicating them from that queue without taking them** (`channel_read` with PEEK and DUP, KERNEL-V1-SPEC, amendment 2026-12-26). A holder that dies at any point loses nothing.
+3. So a description that is queued in a socket only it reaches is held by queues alone, and the kernel's collector frees it and its record.
+4. Item 5's second limit ("a record that holds a socket's ends closes after the last holder, so a peer's end-of-file may come late") is deleted. The first limit stands.

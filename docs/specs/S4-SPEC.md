@@ -752,3 +752,9 @@ It changes the descriptor bundle's record of an AF_UNIX socket (S9-SPEC 9.4, as 
 
 1. The **role** byte of a socket's record gains **bit 7** (`fdbundle::UNIX_RECORD`): the description has a record in `unixd` (S9-SPEC, amendment 2026-12-26 (fourth)), and the record's handle `R` is the **last** handle of the record.
 2. `fdbundle`'s `VERSION` is raised for it. A reader that does not know the bit refuses the bundle; no reader treats `R` as another handle.
+
+## Amendment 2026-12-26 (third): a connected stream's bundle record carries one handle (OD464) — **user-approved**
+
+**This amendment was made with the project owner's explicit permission, given in conversation on 2026-12-26** ("You may change the specs as you've described", on the one-queue plan whose amendment text is in `docs/records/onequeue-plan-2026-12-26.md`). The approval covers this amendment and no other. An agent may not amend a spec without it.
+
+It changes the amendment of 2026-12-20 (second) and that of 2026-12-26 (second). The record of a connected AF_UNIX stream (role 3) carries **one** handle, its socket, where it carried two. The record's handle `R`, when bit 7 is set, is still the last. `fdbundle`'s `VERSION` is raised.
