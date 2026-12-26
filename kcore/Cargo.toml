@@ -334,6 +334,8 @@ fault-lent-peer-closed = []
 fault-prefix-keeps-charge = []
 # D33: a read of a prefix that does not check its token (`read_commit_concurrency`'s prefix model must fail it under shuttle).
 fault-prefix-no-token-check = []
+# D34: a read of a prefix, and a peek with PARTIAL, that look past a message another read of a prefix holds (`read_commit_concurrency`'s prefix model must fail it under shuttle: a later message's part delivered before the rest of an earlier one).
+fault-prefix-busy-ignored = []
 
 # ORG1's negative controls. `dying_list_concurrency` (shuttle) must fail with `fault-dying-shared`: the registry keeps **one** list of destructions all calls share, a
 # section's end leaves what it holds there and the next section puts its own copy back over it (a take-out and a put-back: a reference another call pushed

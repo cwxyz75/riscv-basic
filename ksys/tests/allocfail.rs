@@ -90,6 +90,32 @@ fn scenarios() -> Vec<Scenario> {
             },
         },
         Scenario {
+            // (D33) a read of a prefix: the rest is made before the commit (`keep_rest`), so a failure at any allocation is NO_MEMORY with the message whole, first, with its
+            // handle, its token the one it had and the end not busy (the audit checks that)
+            name: "channel_read_prefix",
+            run: |w, go| {
+                let (x, y) = w.pair(nr::CHANNEL_CREATE);
+                let e = w.ok(nr::EVENT_CREATE, [0; 6]).0.unwrap();
+                let m: Vec<u8> = (0..6000u32).map(|i| i as u8).collect();
+                w.poke(BASE, &m);
+                w.poke(BASE + 0xF000, &e.to_le_bytes());
+                w.ok(nr::CHANNEL_WRITE, [x, BASE, 6000, BASE + 0xF000, 1, 0]);
+                let peek = abi::channel_read_flags::PEEK | abi::channel_read_flags::PARTIAL;
+                let token = w
+                    .ok(nr::CHANNEL_READ, [y, BASE + 0x200, 0, 0, 0, peek])
+                    .1
+                    .unwrap()
+                    >> abi::channel_read_flags::TOKEN_SHIFT;
+                let flags = abi::channel_read_flags::PARTIAL
+                    | token << abi::channel_read_flags::TOKEN_SHIFT;
+                vec![go(
+                    w,
+                    nr::CHANNEL_READ,
+                    [y, BASE + 0x3800, 100, BASE + 0xE000, 4, flags],
+                )]
+            },
+        },
+        Scenario {
             // (OD161, T285) a big read as the kernel makes it: claimed, copied out to a lazily backed destination, committed; a failure at any
             // step is NO_MEMORY with the message still queued (the same read, made again with memory, succeeds)
             name: "channel_read_big_deferred",

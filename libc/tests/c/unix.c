@@ -991,6 +991,108 @@ static void partly_read_in_turn(void) {
     close(q[1]);
 }
 
+/* D34: two holders of one stream read it at once, a few bytes a call, while it holds side messages with descriptors: a partly read message's rest is read by whoever is next and no byte
+ * is lost or doubled; a reader that finds the end busy with the other's read waits for it (it never reads the bytes that follow the message first), and each reader's own view of the
+ * stream only goes forward. (The order *between* the readers is the model's to check: no program of one process can see it.) */
+#define TWO_SETS 6
+#define TWO_PER (40 + 8)
+static int read_stream_bits(int s, unsigned char *log, int cap, int step, int *fds) {
+    int n = 0;
+    char ctl[CMSG_SPACE(4 * sizeof(int))];
+    for (int i = 0;; i++) {
+        unsigned char b[8];
+        struct iovec iov = {b, (size_t)(1 + (i * step) % 7)};
+        struct msghdr m;
+        memset(&m, 0, sizeof m);
+        m.msg_iov = &iov;
+        m.msg_iovlen = 1;
+        m.msg_control = ctl;
+        m.msg_controllen = sizeof ctl;
+        ssize_t r = recvmsg(s, &m, 0);
+        if (r < 0) return -1;
+        if (r == 0) return n;
+        for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c))
+            if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+                int k = (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int)), fd;
+                for (int j = 0; j < k; j++) {
+                    memcpy(&fd, CMSG_DATA(c) + j * sizeof(int), sizeof fd);
+                    close(fd);
+                    (*fds)++;
+                }
+            }
+        for (ssize_t j = 0; j < r; j++) {
+            if (n >= cap) return -1;
+            log[n++] = b[j];
+        }
+    }
+}
+
+static void two_readers_at_once(void) {
+    int q[2], f[2], res[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, q) == 0 && pipe(f) == 0 && pipe(res) == 0, "a stream pair, and pipes");
+    unsigned char all[TWO_SETS * TWO_PER];
+    for (int i = 0; i < (int)sizeof all; i++) all[i] = (unsigned char)i;
+    int ok = 1;
+    for (int k = 0; k < TWO_SETS; k++) {
+        char ctl[CMSG_SPACE(sizeof(int))];
+        struct iovec iov = {all + k * TWO_PER, 40};
+        struct msghdr m;
+        memset(&m, 0, sizeof m);
+        memset(ctl, 0, sizeof ctl);
+        m.msg_iov = &iov;
+        m.msg_iovlen = 1;
+        m.msg_control = ctl;
+        m.msg_controllen = sizeof ctl;
+        struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        c->cmsg_len = CMSG_LEN(sizeof(int));
+        int fd = dup(f[0]);
+        memcpy(CMSG_DATA(c), &fd, sizeof fd);
+        ok = ok && sendmsg(q[1], &m, 0) == 40 && write(q[1], all + k * TWO_PER + 40, 8) == 8;
+        close(fd);
+    }
+    CHECK(ok, "six messages of forty bytes with a descriptor each, and eight plain bytes after each, are sent");
+    close(q[1]);
+    pid_t kid = fork();
+    if (kid == 0) {
+        unsigned char log[sizeof all];
+        int fds = 0, n = read_stream_bits(q[0], log, (int)sizeof log, 5, &fds);
+        if (n < 0) _exit(2);
+        unsigned char out[sizeof all + 4];
+        memcpy(out, &n, 4);
+        memcpy(out + 4, log, (size_t)n);
+        /* (the count of descriptors, then the log) */
+        if (write(res[1], &fds, 4) != 4 || write(res[1], out, (size_t)n + 4) != n + 4) _exit(3);
+        _exit(0);
+    }
+    unsigned char mine[sizeof all];
+    int myfds = 0, mn = read_stream_bits(q[0], mine, (int)sizeof mine, 3, &myfds);
+    CHECK(mn >= 0, "the parent reads to the end of the stream");
+    int kfds = -1, kn = -1;
+    unsigned char theirs[sizeof all];
+    CHECK(ready(res[0]) && read_exact(res[0], (char *)&kfds, 4) == 4 && read_exact(res[0], (char *)&kn, 4) == 4 && kn >= 0 && kn <= (int)sizeof theirs &&
+              read_exact(res[0], (char *)theirs, kn) == kn,
+          "the child's log comes back");
+    CHECK(child_done(kid), "the child ends well");
+    CHECK(mn + kn == (int)sizeof all && myfds + kfds == TWO_SETS, "between them: every byte once and every descriptor once");
+    unsigned char seen[sizeof all];
+    memset(seen, 0, sizeof seen);
+    int once = 1, forward = 1;
+    for (int pass = 0; pass < 2; pass++) {
+        unsigned char *l = pass ? theirs : mine;
+        int n = pass ? kn : mn, last = -1;
+        for (int i = 0; i < n; i++) {
+            if (seen[l[i]]++) once = 0;
+            if ((int)l[i] <= last) forward = 0;
+            last = l[i];
+        }
+    }
+    CHECK(once, "no byte was read twice");
+    CHECK(forward, "each reader's own bytes go forward in the stream");
+    close(q[0]);
+}
+
 /* A poll in one holder is ended by what another holder does to the socket: here a datagram socket, not bound, that the child binds and sends to. */
 static void poll_hears_the_child(void) {
     int s = socket(AF_UNIX, SOCK_DGRAM, 0);
@@ -1092,6 +1194,7 @@ static int afterfork(void) {
     dgram_connected_by_the_child();
     remnant_of_a_message();
     partly_read_in_turn();
+    two_readers_at_once();
     poll_hears_the_child();
     remnant_after_scm();
     printf(failures ? "FAILED: %d\n" : "all ok\n", failures);
@@ -1120,6 +1223,7 @@ int unix_test(int argc, char **argv) {
     two_acceptors();
     kinds_differ();
     partly_read_in_turn();
+    two_readers_at_once();
     printf(failures ? "FAILED: %d\n" : "all ok\n", failures);
     return failures ? 1 : 0;
 }

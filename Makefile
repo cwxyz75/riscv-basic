@@ -632,6 +632,8 @@ os-models-jobs-swap:
 os-models-host-controls-rest:
 	# D33's negative controls: the commit of a read of a prefix that leaves the queue's cost as the whole message had it (`channel_prefix`'s model), and a read of a prefix that does not check its token (`read_commit_concurrency`'s prefix model, shuttle)
 	@scripts/neg_control.sh 'fault-prefix-keeps-charge was not caught by channel_prefix' cargo test -p kcore --features fault-prefix-keeps-charge --test channel_prefix --target-dir target/neg-prefix
+	@scripts/neg_control.sh 'fault-prefix-keeps-charge was not caught by job_ipc_quota' cargo test -p kcore --features fault-prefix-keeps-charge --test job_ipc_quota --target-dir target/neg-prefix
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-prefix-busy-ignored was not caught by read_commit_concurrency' cargo test -p kcore --release --features fault-prefix-busy-ignored --test read_commit_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-prefix-no-token-check was not caught by read_commit_concurrency' cargo test -p kcore --release --features fault-prefix-no-token-check --test read_commit_concurrency --target-dir target/neg-shuttle
 	# OF3's negative controls: a taken user packet that stays queued, one that is not credited, a binding that is not moved behind the others, a touch of a bound object that wakes no port waiter, and WRITABLE for some room
 	@scripts/neg_control.sh 'fault-port-packet-twice was not caught by port_model' cargo test -p kcore --features fault-port-packet-twice --test port_model --target-dir target/neg-port

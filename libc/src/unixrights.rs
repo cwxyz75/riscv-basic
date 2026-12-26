@@ -16,10 +16,12 @@
 //! **Locks.** `Side::send` (the description's send lock) is held over the read of the socket's count and the write of the message, never over a wait for room. There is no read lock: the
 //! queue is the state, and the kernel orders two holders' reads. `Side::scratch` is a leaf (the copy to and from the program's memory). **Two processes** that share the description
 //! may split the bytes between them, as on Linux, and the channel gives each side message (or each part of one) to one of them; a reader that takes bytes while another takes the
-//! message looks again from the counts. The one thing a second process can do is read bytes past a message another reads, between that one's counts and its read: the rights are then
-//! given a call late (never early, never twice, never lost). **Known limit (owner question D34):** while another process's read of a *prefix* of a side message is between its
-//! take and its commit (one syscall), a second reader does not see that message and may return socket bytes that lie past it, so the rest of the message can then arrive after bytes
-//! that follow it in the stream. Two processes that write at once may likewise queue each other's bytes between the offset and the message, and the rights
+//! message looks again from the counts. **While another process's read of a prefix of a side message is between its take and its commit
+//! (D34, ABI 41.2) the end is busy** (`PREFIX_FREE` is down, and a peek of a prefix is BAD_STATE): this receive does not look past the held message and does not read the socket, it
+//! waits for `PREFIX_FREE` (`Got::BlockSide`: the wait of one call of the kernel's, which waits for nothing; a non-blocking description waits for it too, as Linux's read waits for the
+//! socket's lock) and looks again, so the rest of a message is never given after the bytes that follow it. The one thing a second process can still do is read bytes past a message
+//! another reads **between that one's counts and its read of the socket** (the read has no bound but its length): the rights are then given a call late (never early, never twice, never
+//! lost), and the stream's bytes came out of order for that once (D35). Two processes that write at once may likewise queue each other's bytes between the offset and the message, and the rights
 //! are given late. A plain `write` or the rest of a long `sendmsg` does not take `Side::send` (it would hold it over the wait for room), so a second **thread** of one process may do the
 //! same: the rights are given late, never early or twice or lost.
 //!
@@ -141,12 +143,27 @@ struct RecvW<'a> {
     total: usize,
 }
 
-/// A peek of the side channel's front: `(bytes it still has, handles, token)`, or `None` for an empty queue.
-fn peek_front(side: &Side, buf: &mut [u8]) -> Result<Option<(usize, usize, u64)>, c_int> {
+/// What a peek of the side channel found.
+enum Peeked {
+    /// An empty queue.
+    Empty,
+    /// Another reader's read of a prefix holds a message (BAD_STATE: a peek has no token to be wrong, so this is the only way it gets it): wait for PREFIX_FREE.
+    Busy,
+    /// The front: `(bytes it still has, handles, token)`.
+    Front(usize, usize, u64),
+}
+
+/// A peek of the side channel's front.
+fn peek_front(side: &Side, buf: &mut [u8]) -> Result<Peeked, c_int> {
     let r = rt::sys::channel_peek_part(side.h, buf.as_mut_ptr(), buf.len());
     match Status::from_code(r.status) {
-        Some(Status::Ok) => Ok(Some((r.a1, r.a2 & 0xff, (r.a2 as u64) >> TOKEN_SHIFT))),
-        Some(Status::ShouldWait | Status::PeerClosed) => Ok(None),
+        Some(Status::Ok) => Ok(Peeked::Front(
+            r.a1,
+            r.a2 & 0xff,
+            (r.a2 as u64) >> TOKEN_SHIFT,
+        )),
+        Some(Status::ShouldWait | Status::PeerClosed) => Ok(Peeked::Empty),
+        Some(Status::BadState) => Ok(Peeked::Busy),
         _ => Err(EIO),
     }
 }
@@ -168,8 +185,10 @@ impl RecvWire for RecvW<'_> {
 
     fn front(&mut self) -> Result<Front, c_int> {
         let mut head = [0u8; SIDE_HEADER];
-        let Some((size, handles, token)) = peek_front(self.side, &mut head)? else {
-            return Ok(Front::None);
+        let (size, handles, token) = match peek_front(self.side, &mut head)? {
+            Peeked::Empty => return Ok(Front::None),
+            Peeked::Busy => return Ok(Front::Busy),
+            Peeked::Front(size, handles, token) => (size, handles, token),
         };
         // (a message a read took the first part of: only the kernel says so, by the token)
         Ok(rights::classify(
@@ -191,7 +210,7 @@ impl RecvWire for RecvW<'_> {
         buf.try_reserve_exact(skip + max).map_err(|_| ENOMEM)?;
         buf.resize(skip + max, 0);
         match peek_front(self.side, &mut buf)? {
-            Some((size, _, t)) if t == token => {
+            Peeked::Front(size, _, t) if t == token => {
                 let have = size.min(buf.len());
                 buf.truncate(have);
                 Ok(Some(buf.split_off(skip.min(have))))
@@ -386,6 +405,24 @@ pub(crate) fn recv(
                     crate::sig::Wait::Ready(_) => {}
                 }
             }
+            Ok(Got::BlockSide) => {
+                if done > 0 && !waitall {
+                    return Ok(done);
+                }
+                // (another reader holds a message of the side channel for the length of one call of the kernel's, which waits for nothing: this call waits for PREFIX_FREE, which is up
+                // when none does, and then looks again. A non-blocking description waits too: Linux's read waits for the socket's lock as long. Only a signal ends it, with EINTR)
+                let mut items: Vec<(u64, u32)> = alloc::vec![(side_ref.h, sg::PREFIX_FREE)];
+                items.extend(gate.shut_rd_binding());
+                match crate::sig::wait_any(&items, u64::MAX, true) {
+                    crate::sig::Wait::Interrupted => {
+                        return if done > 0 { Ok(done) } else { Err(EINTR) }
+                    }
+                    crate::sig::Wait::NoRoom => {
+                        return if done > 0 { Ok(done) } else { Err(ENOMEM) }
+                    }
+                    crate::sig::Wait::Timeout | crate::sig::Wait::Ready(_) => {}
+                }
+            }
             Err(e) => return if done > 0 { Ok(done) } else { Err(e) },
         }
     }
@@ -454,7 +491,7 @@ pub(crate) fn recvmsg(fd: c_int, iov: &[[u64; 2]], flags: c_int) -> Option<(isiz
 pub(crate) fn extra_queued(side: &Side) -> u64 {
     let mut head = [0u8; SIDE_HEADER];
     match peek_front(side, &mut head) {
-        Ok(Some((size, handles, token))) => {
+        Ok(Peeked::Front(size, handles, token)) => {
             match rights::classify(&head, size, handles, token_delivered(token) > 0, token) {
                 Front::Cont { .. } => size as u64,
                 Front::Fresh { size, .. } => (size - SIDE_HEADER) as u64,

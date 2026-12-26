@@ -336,6 +336,8 @@ pub struct HeldRead {
     window: u32,
     /// The handles `move_handles` put in the reader's table, in the message's order.
     handles: Vec<Handle>,
+    /// A read of a prefix (PARTIAL, D34): it holds its end's `part_busy` from its take to its commit or abort, which clear it and raise PREFIX_FREE.
+    prefix: bool,
     /// Set by the read's end: a held read dropped without one would leave its message skipped by every read until its end goes, so the drop asserts it in
     /// the builds that check.
     done: bool,
@@ -518,13 +520,31 @@ fn queue_hold(
     if c.peer != peer {
         return Err(HotError::Full(Full::Route));
     }
+    // (D34: a read of a prefix does not look past a message another read of a prefix holds, which would let a reader of the stream's bytes return those that follow it before the rest
+    // of it; BAD_STATE: the caller waits for PREFIX_FREE, which is up when none holds one. Before anything else: before SHOULD_WAIT and PEER_CLOSED too)
+    refuse_if_busy(c, part.is_some())?;
     let (src, split) = read_pick_part(c, None, max, (room, &|| shared.lent_wanted(me)), part)?;
     once_hold(c, src, me, held)?;
     if let (true, Some(h)) = (split, held.as_mut()) {
         // (a read of a prefix of a longer message: it delivers `max.0` bytes, and the commit leaves the rest queued)
         h.window = u32::try_from(max.0).unwrap_or(u32::MAX);
     }
+    if let (true, Some(h)) = (part.is_some(), held.as_mut()) {
+        // (D34: the end is busy with a read of a prefix until it commits or aborts: the word's PREFIX_FREE falls)
+        h.prefix = true;
+        c.queue.part_busy = true;
+        return Ok(true);
+    }
     Ok(c.hold_changed_word())
+}
+
+/// D34: BAD_STATE for a read of a prefix (`prefix`) while another holds a message of the end (`Queue::part_busy`). A frame of its own (KT13).
+#[inline(never)]
+fn refuse_if_busy(c: &Channel, prefix: bool) -> Result<(), Status> {
+    if prefix && c.queue.part_busy && !cfg!(feature = "fault-prefix-busy-ignored") {
+        return Err(Status::BadState);
+    }
+    Ok(())
 }
 
 /// The message a read takes, under the end's lock, and its sizes checked: TOO_SMALL, then QUOTA for the table's room. `reply`: the reply of that call, which is
@@ -628,6 +648,7 @@ fn hold(c: &mut Channel, me: ObjId, src: Src) -> Result<HeldRead, HotError> {
         window: u32::try_from(data.len()).unwrap_or(u32::MAX),
         data,
         handles: Vec::new(),
+        prefix: false,
         done: false,
     };
     if matches!(src, Src::Queue(_)) {
@@ -705,7 +726,7 @@ impl HeldRead {
     pub fn abort(mut self, v: &mut View<'_, KObj>) {
         self.done = true;
         let mut data = Some(core::mem::take(&mut self.data));
-        let src = self.src;
+        let (src, prefix) = (self.src, self.prefix);
         let _ = v.with_pair_settled(self.me, self.peer, |_, ms, _| {
             let back = match ms.obj.as_mut() {
                 Some(KObj::Channel(c)) => match c.msg_at(src).filter(|m| m.held) {
@@ -720,6 +741,9 @@ impl HeldRead {
                         if matches!(src, Src::Queue(_)) {
                             c.held_msgs = c.held_msgs.saturating_sub(1);
                         }
+                        if prefix {
+                            c.queue.part_busy = false;
+                        }
                         true
                     }
                     None => false,
@@ -727,10 +751,12 @@ impl HeldRead {
                 _ => false,
             };
             let queued = back && matches!(src, Src::Queue(_));
+            let freed = back && prefix;
             Settled {
                 out: (),
-                changed: queued,
-                asserted: if queued { abi::signals::READABLE } else { 0 },
+                changed: queued || freed,
+                asserted: if queued { abi::signals::READABLE } else { 0 }
+                    | if freed { abi::signals::PREFIX_FREE } else { 0 },
                 arrived: None,
             }
         });
@@ -803,7 +829,13 @@ impl HeldRead {
         if self.is_split() {
             return self.commit_part(v, jobs);
         }
-        let lent = read_commit(v, (self.me, self.peer), self.src, jobs, donate);
+        let lent = read_commit(
+            v,
+            (self.me, self.peer),
+            (self.src, self.prefix),
+            jobs,
+            donate,
+        );
         Received {
             data: core::mem::take(&mut self.data),
             handles: core::mem::take(&mut self.handles),
@@ -837,7 +869,7 @@ impl HeldRead {
                         out: (),
                         changed: done.is_some(),
                         asserted: if done.is_some() {
-                            abi::signals::READABLE
+                            abi::signals::READABLE | abi::signals::PREFIX_FREE
                         } else {
                             0
                         },
@@ -885,6 +917,7 @@ fn part_out(c: &mut Channel, serial: u64, window: usize) -> Option<usize> {
     let freed = before.saturating_sub(after);
     c.queued_cost = c.queued_cost.saturating_sub(freed);
     c.held_msgs = c.held_msgs.saturating_sub(1);
+    c.queue.part_busy = false;
     // (no handles in it any more: it is not a carrier)
     c.queue.carriers.remove(&serial);
     Some(freed)
@@ -996,7 +1029,7 @@ fn entries_back(
 fn read_commit(
     v: &mut View<'_, KObj>,
     (me, peer): (ObjId, Option<ObjId>),
-    src: Src,
+    (src, prefix): (Src, bool),
     jobs: &mut dyn JobsAt,
     donate: &mut dyn FnMut(CallTag),
 ) -> Option<CallTag> {
@@ -1027,10 +1060,14 @@ fn read_commit(
             if let Some(tag) = caller {
                 mark_read(ps, tag.id, reader);
             }
+            // (D34: a read of a prefix that takes its message whole ends the end's busy state)
+            if prefix {
+                c.queue.part_busy = false;
+            }
             Settled {
                 out: caller,
-                changed: matches!(src, Src::Queue(_)),
-                asserted: 0,
+                changed: matches!(src, Src::Queue(_)) || prefix,
+                asserted: if prefix { abi::signals::PREFIX_FREE } else { 0 },
                 arrived: None,
             }
         })

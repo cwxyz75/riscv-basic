@@ -900,7 +900,14 @@ fn channel_peek<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     let mut copy = |off: usize, bytes: &[u8]| {
         copy_to_user_in(aspace, &mut *mem, base.wrapping_add(off as u64), bytes)
     };
-    match ipc::channel_peek_copy(objs, handles, h(a, 0), a[2] as usize, &mut buf, &mut copy) {
+    match ipc::channel_peek_copy(
+        objs,
+        handles,
+        h(a, 0),
+        (a[2] as usize, with_token),
+        &mut buf,
+        &mut copy,
+    ) {
         Ok((bytes, nh, token)) => {
             let a2 = if with_token {
                 nh as u64 | (token << abi::channel_read_flags::TOKEN_SHIFT)
