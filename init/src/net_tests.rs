@@ -3871,6 +3871,7 @@ pub fn a_listener_waits_for_the_bit_and_nothing_else() -> Outcome {
 pub fn four_processes_accept_from_one_listener_and_lose_none() -> Outcome {
     const N: u32 = 1000;
     const WAVE: u32 = 50;
+    const ROUND: u32 = 200;
     const PROCS: usize = 4;
     let Some(mut f) = start_full()? else {
         sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
@@ -3884,34 +3885,6 @@ pub fn four_processes_accept_from_one_listener_and_lose_none() -> Outcome {
         let l = net
             .listen_stream_with(8103, N as usize, 0, (4096, 4096), t(3000))
             .map_err(|_| msg_at(line!()))?;
-        // DIAGNOSTIC (temporary): 100 clients connect, write and close with nobody accepting; then everything is accepted and read.
-        {
-            let dl = net
-                .listen_stream_with(8199, 128, 0, (4096, 4096), t(3000))
-                .map_err(|_| msg_at(line!()))?;
-            for id in 0..100u32 {
-                let c = net
-                    .connect_stream([10, 0, 2, 15], 8199, 0, 4096, 4096, t(10_000))
-                    .map_err(|e| detail(&alloc::format!("diag connect {e:?}")))?;
-                c.write_all(&id.to_le_bytes(), t(10_000))
-                    .map_err(|e| detail(&alloc::format!("diag write {e:?}")))?;
-            }
-            nap(500)?;
-            let (mut got, mut bad) = (0, 0);
-            while let Ok(s) = dl.accept(t(1500)) {
-                let mut b = [0u8; 4];
-                match s.read(&mut b, t(3000)) {
-                    Ok(4) => got += 1,
-                    _ => bad += 1,
-                }
-            }
-            println!(
-                "diag: closed clients: accepted {got} readable, {bad} unreadable of 100; no_connection {} rst_sent {} orphan_reset {}",
-                netd_counter(&mut cfg, 39)?,
-                netd_counter(&mut cfg, 40)?,
-                netd_counter(&mut cfg, 43)?
-            );
-        }
         let mut hands = Vec::new();
         for _ in 0..PROCS {
             let h = stream_proto::Hand::start_as(0, 174)?;
@@ -3924,63 +3897,58 @@ pub fn four_processes_accept_from_one_listener_and_lose_none() -> Outcome {
             ensure_eq!(h.reply_within(5000)?.status, 0, "the holder was made");
             hands.push(h);
         }
-        // (they run until 3 s pass with nothing to accept; a bound of their own, the test's, is the 120 s the answers are waited for)
-        for h in &hands {
-            h.send_data(b'R', &3000u16.to_le_bytes(), None)?;
-        }
-        let mut next = 0u32;
-        while next < N {
-            let mut wave = Vec::new();
-            for _ in 0..WAVE.min(N - next) {
-                let p = net
-                    .begin_connect([10, 0, 2, 15], 8103, 0, 4096, 4096, t(30_000))
-                    .map_err(|e| detail(&alloc::format!("begin_connect {e:?}")))?;
-                wave.push((next, p));
-                next += 1;
-            }
-            for (id, p) in &wave {
-                p.finish_connect(t(30_000))
-                    .map_err(|e| detail(&alloc::format!("connection {id}: {e:?}")))?;
-                p.write_all(&id.to_le_bytes(), t(30_000))
-                    .map_err(|e| detail(&alloc::format!("connection {id}: write {e:?}")))?;
-            }
-            // (the clients stay open until the accepters are done: a close is not what this test is about)
-            drop(wave);
-        }
-        let (mut count, mut calls, mut sum) = (0u32, 0i64, 0u32);
+        // Five rounds of 200 connections: in each the four processes accept until 1.5 s pass with nothing to accept, while this process keeps its clients open
+        // (a client that closes the moment it has written is another matter: its connection was seen reset in the queue before anyone accepted it, under
+        // this load; the clients here close after the accepters have taken everything).
+        let (mut count, mut sum) = (0u32, 0u32);
+        let mut calls = 0i64;
         let mut taken = [0u8; 128];
-        for (i, h) in hands.iter().enumerate() {
-            let rep = h.reply_within(120_000)?;
-            println!(
-                "four accepters: process {i} took {} connections ({} accepted and then unreadable) in {} calls",
-                rep.a & 0xffff,
-                rep.a >> 16,
-                rep.status
-            );
-            count += rep.a & 0xffff;
-            // (the numbers it took, as a bit for each: what is missing at the end is named)
-            let w = sys::object_wait(h.ch, sig::READABLE, t(10_000));
-            ensure_eq!(w.status, 0, "the holder's list of numbers");
-            let mut b = [0u8; 129];
-            let r = sys::channel_read(h.ch, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
-            ensure_eq!((r.status, r.a1), (0, 129), "the list is 129 bytes");
-            for (k, byte) in b[1..].iter().enumerate() {
-                taken[k] |= *byte;
+        for round in 0..N / ROUND {
+            for h in &hands {
+                h.send_data(b'R', &1500u16.to_le_bytes(), None)?;
             }
-            calls += i64::from(rep.status);
-            sum = sum.wrapping_add(rep.c);
-        }
-        for (id, what) in [
-            (40u16, "rst_sent"),
-            (42, "listen_overflow"),
-            (43, "orphan_reset"),
-            (44, "loopback_dropped"),
-            (54, "no_memory"),
-        ] {
-            println!(
-                "four accepters: netd {what} = {}",
-                netd_counter(&mut cfg, id)?
-            );
+            let mut clients = Vec::new();
+            let mut next = round * ROUND;
+            while next < (round + 1) * ROUND {
+                let mut wave = Vec::new();
+                for _ in 0..WAVE {
+                    let p = net
+                        .begin_connect([10, 0, 2, 15], 8103, 0, 4096, 4096, t(30_000))
+                        .map_err(|e| detail(&alloc::format!("begin_connect {e:?}")))?;
+                    wave.push((next, p));
+                    next += 1;
+                }
+                for (id, p) in &wave {
+                    p.finish_connect(t(30_000))
+                        .map_err(|e| detail(&alloc::format!("connection {id}: {e:?}")))?;
+                    p.write_all(&id.to_le_bytes(), t(30_000))
+                        .map_err(|e| detail(&alloc::format!("connection {id}: write {e:?}")))?;
+                }
+                clients.extend(wave);
+            }
+            calls = 0;
+            for (i, h) in hands.iter().enumerate() {
+                let rep = h.reply_within(60_000)?;
+                println!(
+                    "four accepters: round {round}: process {i} took {} connections, {} calls so far",
+                    rep.a & 0xffff,
+                    rep.status
+                );
+                ensure_eq!(rep.a >> 16, 0, "every connection taken was read");
+                count += rep.a & 0xffff;
+                calls += i64::from(rep.status);
+                sum = sum.wrapping_add(rep.c);
+                // (the numbers it took, as a bit for each: what is missing at the end is named)
+                let w = sys::object_wait(h.ch, sig::READABLE, t(10_000));
+                ensure_eq!(w.status, 0, "the holder's list of numbers");
+                let mut b = [0u8; 129];
+                let r = sys::channel_read(h.ch, b.as_mut_ptr(), b.len(), core::ptr::null_mut(), 0);
+                ensure_eq!((r.status, r.a1), (0, 129), "the list is 129 bytes");
+                for (k, byte) in b[1..].iter().enumerate() {
+                    taken[k] |= *byte;
+                }
+            }
+            drop(clients);
         }
         let missing: Vec<u32> = (0..N)
             .filter(|&n| taken[n as usize / 8] & (1 << (n % 8)) == 0)

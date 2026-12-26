@@ -2013,7 +2013,6 @@ impl Netd {
             }
             TcpEvent::Dequeued { listener } => {
                 // (the peer reset a connection that waited: if it was the last, the bit comes down)
-                rt::println!("netd: DIAG dequeued a waiting connection");
                 if let Some(&lkey) = self.listeners.get(&listener) {
                     self.settle_bit(lkey, listener);
                 }
