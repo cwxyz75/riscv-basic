@@ -552,8 +552,24 @@ impl Gen {
                     max,
                     self.ptr2(16),
                     self.below(5),
-                    // (IPK3: the flags of a read: none, PEEK, or a bit the call does not know)
-                    [0, 0, 1, 1 << 9][self.below(4) as usize],
+                    // (IPK3: the flags of a read: none, PEEK, or a bit the call does not know; D33: PEEK and PARTIAL (the peek that gives the token), and a read of a prefix
+                    // with a token that is a guess (a message's number among the first few, and a count of bytes delivered of 0 to 2), so that it is sometimes the front's)
+                    {
+                        use abi::channel_read_flags as f;
+                        let token = f::token(self.below(5), self.below(3) as usize);
+                        [
+                            0,
+                            0,
+                            1,
+                            1 << 9,
+                            f::PEEK | f::PARTIAL,
+                            f::PARTIAL | (token << f::TOKEN_SHIFT),
+                            f::PARTIAL | (token << f::TOKEN_SHIFT),
+                            f::PARTIAL,
+                            (token << f::TOKEN_SHIFT),
+                            f::PEEK | f::PARTIAL | f::TOKEN_MASK << f::TOKEN_SHIFT,
+                        ][self.below(10) as usize]
+                    },
                 ]
             }
             nr::CHANNEL_REPLY => {

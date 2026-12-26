@@ -630,6 +630,13 @@ pub mod sys {
             ],
         )
     }
+    /// `channel_read` with raw flags (the sixth argument), for the tests of its errors.
+    pub fn channel_read_flags(ch: u64, bytes: *mut u8, max_bytes: usize, flags: u64) -> Ret {
+        syscall(
+            CHANNEL_READ,
+            [ch as usize, bytes as usize, max_bytes, 0, 0, flags as usize],
+        )
+    }
     /// `channel_read` with PEEK and PARTIAL (D33, ABI 41.1): the front message's bytes it still has (at most `max_bytes`) copied, nothing taken. `a1` is the number of bytes the
     /// message still has, `a2` its handle count in the low bits and its **token** from `abi::channel_read_flags::TOKEN_SHIFT` up (see [`channel_read_part`]).
     pub fn channel_peek_part(ch: u64, bytes: *mut u8, max_bytes: usize) -> Ret {

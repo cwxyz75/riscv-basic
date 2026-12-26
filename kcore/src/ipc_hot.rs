@@ -236,6 +236,7 @@ pub fn kernel_write(
         out: 0,
         taken: 0,
         held: false,
+        delivered: 0,
         // (AVR1: the kernel's own request: free on an end that kept room for it)
         free: true,
     });
@@ -329,7 +330,10 @@ pub struct HeldRead {
     peer: Option<ObjId>,
     src: Src,
     data: Vec<u8>,
-    nhandles: usize,
+    nhandles: u32,
+    /// The bytes this read delivers: all of `data`, or (a read of a prefix of a longer message, D33) its first `window`. Narrow with `nhandles` so that this grows the record
+    /// by nothing (KT13: the frames that carry it are at their budget).
+    window: u32,
     /// The handles `move_handles` put in the reader's table, in the message's order.
     handles: Vec<Handle>,
     /// Set by the read's end: a held read dropped without one would leave its message skipped by every read until its end goes, so the drop asserts it in
@@ -348,7 +352,7 @@ impl core::fmt::Debug for HeldRead {
         f.debug_struct("HeldRead")
             .field("me", &self.me)
             .field("src", &self.src)
-            .field("bytes", &self.data.len())
+            .field("bytes", &self.window)
             .field("handles", &self.nhandles)
             .finish()
     }
@@ -359,6 +363,9 @@ impl core::fmt::Debug for HeldRead {
 /// again under `HT`), its bytes moved out and the message held. The errors and their order are `ipc::channel_read_in`'s (BAD_HANDLE, WRONG_TYPE,
 /// ACCESS_DENIED, SHOULD_WAIT or PEER_CLOSED, `TooSmall` for BUFFER_TOO_SMALL with the sizes, QUOTA). Nothing is allocated and nothing is copied to the
 /// user under the lock. A frame of its own (KT13).
+///
+/// `part` (D33): the call is a read of a prefix and names the message it means by its token (the queue's oldest message only: a call's reply is read whole); see
+/// [`read_pick_part`]. The held read then delivers `max.0` bytes of a longer message, and [`HeldRead::keep_rest`] makes what stays queued.
 #[inline(never)]
 pub fn read_begin(
     v: &mut View<'_, KObj>,
@@ -368,10 +375,39 @@ pub fn read_begin(
     max: (usize, usize),
     room: usize,
 ) -> Result<HeldRead, HotError> {
+    read_begin_part(v, table, ch, reply, max, (room, None))
+}
+
+/// [`read_begin`] with `part` (a frame of its own: KT13).
+#[inline(never)]
+pub fn read_begin_part(
+    v: &mut View<'_, KObj>,
+    table: &dyn Lookup,
+    ch: Handle,
+    reply: Option<u64>,
+    max: (usize, usize),
+    (room, part): (usize, Option<u64>),
+) -> Result<HeldRead, HotError> {
     // (matches, not `?`: the frame keeps one copy of what each step hands on, KT13)
     match read_end(v, table, ch) {
-        Ok(me) => read_take(v, me, reply, max, room),
+        Ok(me) => match read_take(v, me, reply, max, (room, part)) {
+            Ok(h) if h.is_split() => split_ready(v, h),
+            r => r,
+        },
         Err(e) => Err(e),
+    }
+}
+
+/// A read of a prefix has its message held: the rest it leaves queued is made now ([`HeldRead::keep_rest`]); with no memory for it the read is ended with nothing taken and
+/// NO_MEMORY. A frame of its own (KT13).
+#[inline(never)]
+fn split_ready(v: &mut View<'_, KObj>, mut h: HeldRead) -> Result<HeldRead, HotError> {
+    match h.keep_rest(v) {
+        Ok(()) => Ok(h),
+        Err(e) => {
+            h.abort(v);
+            Err(e.into())
+        }
     }
 }
 
@@ -397,10 +433,10 @@ fn read_take(
     me: ObjId,
     reply: Option<u64>,
     max: (usize, usize),
-    room: usize,
+    (room, part): (usize, Option<u64>),
 ) -> Result<HeldRead, HotError> {
     if reply.is_none() {
-        return queue_take(v, me, max, room);
+        return queue_take(v, me, max, &(room, part));
     }
     // (a call's reply is staged in its record, not in the queue: holding it changes no signal word)
     let shared = v.shared();
@@ -423,13 +459,13 @@ fn queue_take(
     v: &mut View<'_, KObj>,
     me: ObjId,
     max: (usize, usize),
-    room: usize,
+    ask: &(usize, Option<u64>),
 ) -> Result<HeldRead, HotError> {
     let mut peer = v.shared().peer_hint(me).filter(|&p| p != me);
     let mut held = None;
     // (a hint that is not the peer under the lock is replaced by the peer the end names: it changes at most once, to none, when the peer is destroyed)
     loop {
-        match queue_settle(v, (me, peer), (max, room), &mut held) {
+        match queue_settle(v, (me, peer), (max, ask), &mut held) {
             None => return Err(Status::BadHandle.into()),
             Some(Err(HotError::Full(Full::Route))) => peer = peer_now(v, me),
             Some(Err(e)) => return Err(e),
@@ -453,7 +489,7 @@ fn peer_now(v: &mut View<'_, KObj>, me: ObjId) -> Option<ObjId> {
 fn queue_settle(
     v: &mut View<'_, KObj>,
     (me, peer): (ObjId, Option<ObjId>),
-    ask: ((usize, usize), usize),
+    ask: ((usize, usize), &(usize, Option<u64>)),
     held: &mut Option<HeldRead>,
 ) -> Option<Result<(), HotError>> {
     v.with_pair_settled(me, peer, |cx, ms, _| {
@@ -473,7 +509,7 @@ fn queue_hold(
     shared: &crate::object::Shared<KObj>,
     ms: &mut crate::object::Slot<KObj>,
     (me, peer): (ObjId, Option<ObjId>),
-    (max, room): ((usize, usize), usize),
+    (max, &(room, part)): ((usize, usize), &(usize, Option<u64>)),
     held: &mut Option<HeldRead>,
 ) -> Result<bool, HotError> {
     let Some(KObj::Channel(c)) = ms.obj.as_mut() else {
@@ -482,8 +518,12 @@ fn queue_hold(
     if c.peer != peer {
         return Err(HotError::Full(Full::Route));
     }
-    let src = read_pick(c, None, max, (room, &|| shared.lent_wanted(me)))?;
+    let (src, split) = read_pick_part(c, None, max, (room, &|| shared.lent_wanted(me)), part)?;
     once_hold(c, src, me, held)?;
+    if let (true, Some(h)) = (split, held.as_mut()) {
+        // (a read of a prefix of a longer message: it delivers `max.0` bytes, and the commit leaves the rest queued)
+        h.window = u32::try_from(max.0).unwrap_or(u32::MAX);
+    }
     Ok(c.hold_changed_word())
 }
 
@@ -493,9 +533,24 @@ fn queue_hold(
 pub(crate) fn read_pick(
     c: &Channel,
     reply: Option<u64>,
+    max: (usize, usize),
+    ask: (usize, &dyn Fn() -> bool),
+) -> Result<Src, HotError> {
+    read_pick_part(c, reply, max, ask, None).map(|(src, _)| src)
+}
+
+/// [`read_pick`] for a read that may take a prefix (D33): `part` is the token the caller names (the queue's oldest message only). Nothing to take is the errors of a read; then a
+/// message with another token is BAD_STATE (nothing changed: the caller looks again); then a message with more than `max_bytes` bytes that may be read in part (`Message::splittable`,
+/// and `max_bytes` at least 1, so a message partly read has delivered a byte) is picked with `true`, its handles to fit `max_handles` and the table's `room` as a whole one's do.
+/// A frame of its own (KT13).
+#[inline(never)]
+pub(crate) fn read_pick_part(
+    c: &Channel,
+    reply: Option<u64>,
     (max_bytes, max_handles): (usize, usize),
     (room, lent): (usize, &dyn Fn() -> bool),
-) -> Result<Src, HotError> {
+    part: Option<u64>,
+) -> Result<(Src, bool), HotError> {
     let (found, m) = match reply {
         Some(id) => match c
             .calls
@@ -537,7 +592,14 @@ pub(crate) fn read_pick(
             )
         }
     };
-    if m.data.len() > max_bytes || m.handles.len() > max_handles {
+    if let Some(token) = part {
+        // (the negative control `fault-prefix-no-token-check` reads whatever is first)
+        if m.token() != token && !cfg!(feature = "fault-prefix-no-token-check") {
+            return Err(Status::BadState.into());
+        }
+    }
+    let split = part.is_some() && m.data.len() > max_bytes && max_bytes > 0 && m.splittable();
+    if (m.data.len() > max_bytes && !split) || m.handles.len() > max_handles {
         return Err(HotError::TooSmall {
             bytes: m.data.len(),
             handles: m.handles.len(),
@@ -546,7 +608,7 @@ pub(crate) fn read_pick(
     if m.handles.len() > room {
         return Err(Status::Quota.into());
     }
-    Ok(found)
+    Ok((found, split))
 }
 
 /// The picked message `src` held under the end's lock: its bytes moved out (nothing is freed or allocated), its entries left in it, and (a queued one) counted
@@ -562,7 +624,8 @@ fn hold(c: &mut Channel, me: ObjId, src: Src) -> Result<HeldRead, HotError> {
         me,
         peer,
         src,
-        nhandles: m.handles.len(),
+        nhandles: u32::try_from(m.handles.len()).unwrap_or(u32::MAX),
+        window: u32::try_from(data.len()).unwrap_or(u32::MAX),
         data,
         handles: Vec::new(),
         done: false,
@@ -574,23 +637,60 @@ fn hold(c: &mut Channel, me: ObjId, src: Src) -> Result<HeldRead, HotError> {
 }
 
 impl HeldRead {
-    /// The message's bytes, for the caller's copy (with no lock held).
+    /// The bytes this read delivers, for the caller's copy (with no lock held): the message's, or a prefix of them (a read of a prefix of a longer message, D33).
     pub fn data(&self) -> &[u8] {
-        &self.data
+        self.data.get(..self.window as usize).unwrap_or(&self.data)
+    }
+
+    /// Whether this read takes only a prefix of its message (D33).
+    pub fn is_split(&self) -> bool {
+        (self.window as usize) < self.data.len()
+    }
+
+    /// A read of a prefix makes what the message keeps (its bytes after the ones this read delivers) **before** the commit, outside every lock, and puts it in the message while the
+    /// read holds it: the held message's `data` is empty, and now holds the rest, with `taken` the bytes this read delivers, so that its length and cost are what they were
+    /// (`Message::len` is `data.len() + taken`). The commit then has only to say that `taken` is gone: it allocates and frees nothing under a lock, and cannot fail once the
+    /// handles have moved. NO_MEMORY: nothing changed (the read is still held: the caller aborts it). A read of a whole message has nothing to make. An end destroyed meanwhile
+    /// freed the message with the rest in it.
+    #[inline(never)]
+    pub fn keep_rest(&mut self, v: &View<'_, KObj>) -> Result<(), Status> {
+        if !self.is_split() {
+            return Ok(());
+        }
+        let window = self.window as usize;
+        let tail = self.data.get(window..).unwrap_or(&[]);
+        let mut rest: Vec<u8> = Vec::new();
+        rest.try_reserve_exact(tail.len())
+            .map_err(|_| Status::NoMemory)?;
+        rest.extend_from_slice(tail);
+        let mut rest = Some(rest);
+        let src = self.src;
+        v.with_obj(self.me, |o| {
+            let KObj::Channel(c) = o else { return };
+            if let Some(m) = c.msg_at(src).filter(|m| m.held) {
+                debug_assert!(m.data.is_empty(), "a held message's bytes are out");
+                // (the empty vector the hold left is what is replaced: nothing is freed under the lock)
+                m.data = rest.take().unwrap_or_default();
+                m.taken = window;
+            }
+        });
+        // (`rest` is still ours when the end went: dropped here, outside the lock)
+        drop(rest);
+        Ok(())
     }
 
     /// How many handles the message carries.
     pub fn handles(&self) -> usize {
-        self.nhandles
+        self.nhandles as usize
     }
 
     /// The list of the handles' numbers made roomy for them, **before** the caller takes its table's lock, so that `move_handles` allocates nothing
     /// under `HT` but the table's own growth (OSP4 part 3, review n9). NO_MEMORY: nothing changed (the read is still held).
     pub fn reserve_handles(&mut self) -> Result<(), Status> {
         let n = self.nhandles;
-        if self.handles.capacity() < n {
+        if self.handles.capacity() < n as usize {
             self.handles
-                .try_reserve_exact(n)
+                .try_reserve_exact(n as usize)
                 .map_err(|_| Status::NoMemory)?;
         }
         Ok(())
@@ -610,7 +710,11 @@ impl HeldRead {
             let back = match ms.obj.as_mut() {
                 Some(KObj::Channel(c)) => match c.msg_at(src).filter(|m| m.held) {
                     Some(m) => {
-                        m.data = data.take().unwrap_or_default();
+                        // (a read of a prefix had put the rest in the message: the whole message replaces it, and the rest is dropped with `data`'s remains, outside the section)
+                        data = Some(core::mem::replace(
+                            &mut m.data,
+                            data.take().unwrap_or_default(),
+                        ));
                         m.taken = 0;
                         m.held = false;
                         if matches!(src, Src::Queue(_)) {
@@ -669,7 +773,7 @@ impl HeldRead {
         // (the list `reserve_handles` made roomy, if the caller made it)
         let mut handles: Vec<Handle> = core::mem::take(&mut self.handles);
         handles.clear();
-        handle_room(table, self.nhandles, &mut handles)?;
+        handle_room(table, self.nhandles as usize, &mut handles)?;
         // (`None`: the end went with the message, nothing to put back, nothing to take)
         let list = entries_out(v, self.me, self.src).ok_or(Status::BadHandle)?;
         insert_entries(v, table, &list, &mut handles);
@@ -696,6 +800,9 @@ impl HeldRead {
         donate: &mut dyn FnMut(CallTag),
     ) -> Received {
         self.done = true;
+        if self.is_split() {
+            return self.commit_part(v, jobs);
+        }
         let lent = read_commit(v, (self.me, self.peer), self.src, jobs, donate);
         Received {
             data: core::mem::take(&mut self.data),
@@ -703,6 +810,75 @@ impl HeldRead {
             lent,
         }
     }
+}
+
+impl HeldRead {
+    /// The commit of a read of a prefix (D33), in one take of the end's and its peer's locks: the message **stays queued, first**, with the bytes after those this read delivered
+    /// (put there by [`HeldRead::keep_rest`]) and no handles (they are in the reader's table), not held; the charge of what left it (the handles' block, the delivered bytes' share)
+    /// is given back to the receiving job and taken off the end's queue cost, and the pair is settled (the message is takeable again: READABLE asserted, as a put-back does; the room
+    /// may make the peer WRITABLE). The bytes this read copied are freed by the caller's drop, outside the section. What was delivered. A frame of its own (KT13).
+    #[inline(never)]
+    fn commit_part(&mut self, v: &mut View<'_, KObj>, jobs: &mut dyn JobsAt) -> Received {
+        let window = self.window as usize;
+        if let Src::Queue(serial) = self.src {
+            let _ = v.with_pair_settled(self.me, self.peer, |_, ms, _| {
+                let job = ms.job();
+                let done = match ms.obj.as_mut() {
+                    Some(KObj::Channel(c)) => part_out(c, serial, window),
+                    _ => None,
+                };
+                if let (Some(credit), Some(j)) = (done, job) {
+                    jobs.at(|jl| jl.credit(j, Resource::IpcBytes, credit as u64));
+                }
+                Settled {
+                    out: (),
+                    changed: done.is_some(),
+                    asserted: if done.is_some() {
+                        abi::signals::READABLE
+                    } else {
+                        0
+                    },
+                    arrived: None,
+                }
+            });
+        }
+        // (the bytes delivered: the vector the read held, cut to them; what is behind them is the message's own)
+        self.data.truncate(window);
+        Received {
+            data: core::mem::take(&mut self.data),
+            handles: core::mem::take(&mut self.handles),
+            lent: None,
+        }
+    }
+}
+
+/// The held message `serial` of `c` after a read of a prefix: the first `window` bytes were delivered (its token changes), its handles are out for good, and it is queued and
+/// takeable. The charge that left it (`Some(bytes)`: what the receiving job is credited and the queue's cost is lowered by), or `None` when the message is not there (its end was
+/// destroyed and credited it). Allocates and frees nothing. A frame of its own (KT13).
+#[inline(never)]
+fn part_out(c: &mut Channel, serial: u64, window: usize) -> Option<usize> {
+    let m = c.queue.get_mut(&serial).filter(|m| m.held)?;
+    debug_assert_eq!(
+        m.taken, window,
+        "the rest was put in the message by keep_rest"
+    );
+    let before = m.charged();
+    m.taken = 0;
+    m.out = 0;
+    m.held = false;
+    m.delivered = m.delivered.saturating_add(window);
+    // (the negative control `fault-prefix-keeps-charge` leaves the queue's cost and the job's charge as the whole message had them)
+    let after = if cfg!(feature = "fault-prefix-keeps-charge") {
+        before
+    } else {
+        m.charged()
+    };
+    let freed = before.saturating_sub(after);
+    c.queued_cost = c.queued_cost.saturating_sub(freed);
+    c.held_msgs = c.held_msgs.saturating_sub(1);
+    // (no handles in it any more: it is not a carrier)
+    c.queue.carriers.remove(&serial);
+    Some(freed)
 }
 
 /// Room for `n` handles in the reader's table (QUOTA when it has none: it shrank since the take), made, and in the list of their numbers. A frame of its
