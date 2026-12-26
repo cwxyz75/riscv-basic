@@ -460,17 +460,18 @@ fn a_streams_events_follow_linuxs_rules_for_every_state() {
     );
 }
 
-/// The end of the byte stream and the reset, from the bits: clean only with the peer's FIN seen and no reset; a stack that died is a reset.
+/// The end of the byte stream and the reset, from the bits: clean with the peer's FIN seen, even if a reset followed (T404); a reset without a FIN, or a stack
+/// that died, is not.
 #[test]
-fn the_end_of_a_stream_is_clean_only_with_its_fin_and_no_reset() {
+fn the_end_of_a_stream_is_clean_with_its_fin_even_if_a_reset_followed() {
     use abi::signals as s;
     use proto::net::bits::{is_clean_end, is_reset};
     assert!(is_clean_end(CONNECTED | FIN | s::PEER_CLOSED));
     assert!(!is_reset(CONNECTED | FIN | s::PEER_CLOSED));
     assert!(!is_clean_end(CONNECTED | RESET | s::PEER_CLOSED));
     assert!(is_reset(CONNECTED | RESET | s::PEER_CLOSED));
-    // a reset after the FIN (the peer's RST while its data was being read): the reset wins
-    assert!(!is_clean_end(CONNECTED | FIN | RESET | s::PEER_CLOSED));
+    // a reset after the FIN (the peer's RST while its data was being read): the FIN wins for the read (the stream ended cleanly), the RESET bit stays up
+    assert!(is_clean_end(CONNECTED | FIN | RESET | s::PEER_CLOSED));
     assert!(is_reset(CONNECTED | FIN | RESET));
     // the stack died: the socket peer-closed with neither bit
     assert!(is_reset(CONNECTED | s::PEER_CLOSED));

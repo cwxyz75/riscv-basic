@@ -5582,9 +5582,9 @@ pub fn a_lingering_close_after_a_clean_finish_does_not_wait() -> Outcome {
     r
 }
 
-/// A reset that follows the peer's FIN loses none of the bytes before it (S9-SPEC item 6; T404 asks whether Linux's 0 is wanted instead): the reader gets
-/// every byte, and then the reset as an error, never a clean end.
-pub fn a_reset_after_the_fin_leaves_the_bytes_and_then_the_reset() -> Outcome {
+/// A reset that follows the peer's FIN loses none of the bytes before it and does not spoil the end (S9-SPEC item 6 as amended 2026-12-26, T404; Linux's
+/// `SOCK_DONE` before the socket error): the reader gets every byte, and then a clean 0. The RESET bit is up all the same (a write would fail).
+pub fn a_reset_after_the_fin_leaves_the_bytes_and_a_clean_end() -> Outcome {
     let Some(mut f) = start_full()? else {
         sys::debug_write(b"s9: no network device on this machine: net tests skipped\n");
         return Ok(());
@@ -5611,7 +5611,7 @@ pub fn a_reset_after_the_fin_leaves_the_bytes_and_then_the_reset() -> Outcome {
         );
         let (got, clean) = read_to_the_end(&c, t(3000))?;
         ensure_eq!(got, 100, "every byte before the FIN is read");
-        ensure!(!clean, "and then the reset, not a clean end");
+        ensure!(clean, "and then a clean end of the stream, not an error");
         ensure!(c.was_reset(), "the RESET bit is up");
         Ok(())
     })();

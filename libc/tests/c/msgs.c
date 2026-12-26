@@ -312,6 +312,59 @@ static void datagram_test(void) {
 
 /* ---- a TCP stream over loopback ---- */
 
+#ifndef STANDALONE
+/* SIOCOUTQ and SIOCOUTQNSD of a TCP socket count what was written and not acknowledged (T408), not only what the stack has not yet taken from the program's end of the
+ * connection (a kernel socket of 64 KiB). With the peer not reading, the writer fills the client's end, the stack's send buffer and the peer's receive path; the stack's send
+ * buffer holds bytes the program's end no longer does, and they are counted. Once the peer reads every byte they are acknowledged and the figure is 0. */
+static void outq_test(int c, int s) {
+    int fl = fcntl(c, F_GETFL), fls = fcntl(s, F_GETFL);
+    fcntl(c, F_SETFL, fl | O_NONBLOCK);
+    static char blk[16384];
+    memset(blk, 'q', sizeof blk);
+    long sent = 0;
+    int still = 0;
+    int q = 0, qn = 0, last = -1;
+    /* write until nothing moves for a second (the path is slow: a stream's bytes cross the stack in pieces) */
+    for (int i = 0; i < 120 && still < 4; i++) {
+        long before = sent;
+        for (;;) {
+            ssize_t n = write(c, blk, sizeof blk);
+            if (n <= 0) break;
+            sent += n;
+        }
+        msleep(250);
+        int cur = 0;
+        ioctl(c, SIOCOUTQ, &cur);
+        still = (cur == last && sent == before) ? still + 1 : 0;
+        last = cur;
+    }
+    SILENT(ioctl(c, SIOCOUTQ, &q) == 0 && ioctl(c, SIOCOUTQNSD, &qn) == 0, "SIOCOUTQ and SIOCOUTQNSD of a TCP socket");
+    SILENT(sent > 65536 && q > 65536 && q <= sent, "SIOCOUTQ counts the bytes the stack holds unacknowledged as well as those in the program's end");
+    SILENT(qn <= q, "SIOCOUTQNSD is no more than SIOCOUTQ");
+    int one = 0;
+    SILENT(ioctl(s, SIOCOUTQNSD, &one) == 0, "SIOCOUTQNSD of the accepted TCP socket is answered");
+    /* the peer reads every byte: all are acknowledged, and the writer's figure falls to 0 */
+    static char buf[16384];
+    long got = 0;
+    fcntl(s, F_SETFL, fls | O_NONBLOCK);
+    while (got < sent) {
+        ssize_t k = read(s, buf, sizeof buf);
+        if (k > 0) got += k;
+        else msleep(20);
+    }
+    int after = -1;
+    for (int i = 0; i < 100; i++) {
+        after = -1;
+        ioctl(c, SIOCOUTQ, &after);
+        if (after == 0) break;
+        msleep(50);
+    }
+    SILENT(got == sent && after == 0, "with every byte read by the peer, SIOCOUTQ is 0");
+    fcntl(c, F_SETFL, fl);
+    fcntl(s, F_SETFL, fls);
+}
+#endif
+
 static void tcp_test(void) {
     int l = bound_to(SOCK_STREAM, TCP_PORT);
     struct sockaddr_in sa = loopback(TCP_PORT);
@@ -349,6 +402,9 @@ static void tcp_test(void) {
     struct iovec w2[2] = {{"first ", 6}, {"second", 6}};
     CHECK(writev(s, w2, 2) == 12, "writev on a TCP stream");
     CHECK(recv(c, rest, 12, MSG_WAITALL) == 12 && memcmp(rest, "first second", 12) == 0, "all 12 arrive");
+#ifndef STANDALONE
+    outq_test(c, s);
+#endif
     close(c);
     close(s);
     close(l);

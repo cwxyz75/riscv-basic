@@ -2371,10 +2371,13 @@ pub extern "C" fn fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
 }
 
 /// `ioctl(FIONREAD)` and `ioctl(SIOCOUTQ)` (SKT4): the bytes a pipe's end, a `socketpair`'s end or a socket has queued to read, and the bytes it wrote that the other end has not taken
-/// (the SOCKET topic of its kernel socket, read in one hold of the pair). A pipe has no `SIOCOUTQ` (`ENOTTY`, as Linux's). A terminal and the other kinds answer what they did before (`ENOTTY`).
-pub(crate) unsafe fn ioctl_count(fd: c_int, outq: bool, out: *mut c_int) -> c_int {
+/// (the SOCKET topic of its kernel socket, read in one hold of the pair); a TCP socket's `SIOCOUTQ` adds what the stack holds unacknowledged, and `nsd` (`SIOCOUTQNSD`) is the bytes not yet sent
+/// (T408). A pipe has no `SIOCOUTQ` (`ENOTTY`, as Linux's). A terminal and the other kinds answer what they did before (`ENOTTY`).
+pub(crate) unsafe fn ioctl_count(fd: c_int, outq: bool, nsd: bool, out: *mut c_int) -> c_int {
     let n = match lookup(fd) {
         None => return efail(9),
+        // (`SIOCOUTQNSD` is a TCP socket's: the rest have no such request)
+        Some(Entry::Stream(_) | Entry::Unix(_)) if nsd => return efail(25),
         Some(Entry::Stream(s)) if !s.tty => {
             if outq && matches!(s.kind, Kind::PipeRead | Kind::PipeWrite) {
                 return efail(25);
@@ -2391,7 +2394,7 @@ pub(crate) unsafe fn ioctl_count(fd: c_int, outq: bool, out: *mut c_int) -> c_in
             };
             n.min(c_int::MAX as u64) as c_int
         }
-        Some(Entry::Socket(s)) => match crate::socket::sock_count(&s, outq) {
+        Some(Entry::Socket(s)) => match crate::socket::sock_count(&s, outq, nsd) {
             Ok(n) => n,
             Err(e) => return efail(e),
         },

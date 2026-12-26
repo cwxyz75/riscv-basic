@@ -1289,13 +1289,15 @@ mod streams {
             snd_buf: 4096,
             rcv_buf: 8192,
             error: pn::status::CONN_RESET,
+            unacked: 300,
+            unsent: 100,
         };
         let b = pn::encode_query_reply(&q);
         assert_eq!(
             b,
             [
                 2, 1, 0, 0, 10, 0, 2, 15, 0x40, 0x9c, 80, 0, 10, 0, 2, 2, 0, 0x10, 0, 0, 0, 0x20,
-                0, 0, 12, 0, 0, 0
+                0, 0, 12, 0, 0, 0, 0x2c, 1, 0, 0, 100, 0, 0, 0
             ]
         );
         assert_eq!(pn::decode_query_reply(&b), Some(q));
@@ -1305,6 +1307,11 @@ mod streams {
         }
         let mut x = b.clone();
         x[1] = 4;
+        assert_eq!(pn::decode_query_reply(&x), None);
+        // (the bytes not yet sent are part of the bytes not yet acknowledged)
+        let mut x = b.clone();
+        x[32] = 0x2d;
+        x[33] = 1;
         assert_eq!(pn::decode_query_reply(&x), None);
         let r = pn::encode_ep_reply(-3, &b);
         assert_eq!(pn::decode_ep_reply(&r), Some((-3, &b[..])));
